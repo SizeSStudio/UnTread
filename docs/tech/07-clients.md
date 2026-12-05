@@ -150,7 +150,8 @@ agent 输出、消息、邮件、diff、工具结果一律当不可信：
   - 缓存：`src/files/cache.native.ts`，`Paths.cache/viewed/<sha>` 加 `index.json`，14 天或 200 MB 清旧的；`personal` 用 `src/files/memory.ts` 的内存缓存（图片给 `data:` URI）。
   - HTML：`src/files/HtmlView.native.tsx`，`react-native-webview` 14.0.1，`source={{ html, baseUrl }}`，`baseUrl` 为 `https://f-<sha256(路径或 blob) 前 24 位>.untread.invalid/`（每个文件一个固定源，localStorage 跨次保留，`.invalid` 不会解析，相对资源不加载）。开 `javaScriptEnabled`、`domStorageEnabled`；不设 `onMessage`、不注入脚本（页面里没有 `window.ReactNativeWebView`）；`allowFileAccess`、`allowFileAccessFromFileURLs`、`allowUniversalAccessFromFileURLs` 全关，`mixedContentMode="never"`，不开新窗口，第三方 / 共享 cookie 关，定位关。`onShouldStartLoadWithRequest` 只放行本页、本页锚点、`about:`、`data:` 和子框架，别的跳转经外链确认交给系统浏览器。页面里绝对 `https` 资源照常加载。`test/files.test.ts` 查这些属性，并断言 App 里只有这一个文件用 WebView。SVG 用 `SvgView`（关 JS）画。
   - 图片：`ZoomImage.tsx`（PanResponder：双指 1–6 倍、拖动、双击 2.5 倍）；md：`Markdown` + `FileHooksCtx`（`base` 为当前文件，相对图片和链接据此解析）；txt：按空行分段的等宽文字。
-  - 批注：`src/files/AnnotateBar.tsx`，锚点是引用（md / txt 点段落）、位置（图片上点，记 0–1 相对坐标）或整页（HTML、SVG）。文本由 `clients/shared/src/files/annotate.ts` 拼，`task:<id>` 的 lane 走 `actions.steerTask`，别的走 `actions.sendMessage`，和在那里打字是同一条写入；回执、拒绝原话显示。
+  - 批注：`src/files/AnnotateBar.tsx`，锚点是引用（md / txt 点段落）、位置（图片上点，记 0–1 相对坐标）或整页（HTML、SVG）。文本由 `clients/shared/src/files/annotate.ts` 拼，`task:<id>` 的 lane 走 `actions.steerTask`，别的走 `actions.sendMessage`，和在那里打字是同一条写入；回执、拒绝原话显示。查看页正文和批注条在 `KeyboardRoom` 里，软键盘弹起不挡输入框。
+  - 验收：`e2e/flows/E7-7…E7-10`：回答里的缩略图点开全屏、工具行「查看 notes.md」读 md（含相对图片）、「查看 page.html」两次打开 localStorage 计数递增、任务里打开 md 引一段写批注发出，测试台节点收到的插话里有文件、引用和批注。虚构文件由测试台（`scripts/clients-e2e-hub.ts` 的 `files` / `tool_file`）在临时目录生成。
 
 ## 任务和节点（W4）
 

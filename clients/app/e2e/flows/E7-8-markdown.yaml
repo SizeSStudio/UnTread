@@ -1,0 +1,40 @@
+appId: app.sbot.client
+# E7-8 看文件·md：点工具调用行的「查看 notes.md」→ 拉过来渲染成阅读页，文件里相对路径的图片照常显示。
+name: E7-8-markdown
+---
+- runFlow: common/home.yaml
+# a long conversation may still be moving when the row is found (a tap on a moving list only stops it):
+# tap again until the next screen shows
+- repeat:
+    times: 4
+    while:
+      notVisible:
+        id: file-markdown
+    commands:
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - tapOn:
+          id: tool-file-open
+          text: 查看 notes.md
+          optional: true
+      - extendedWaitUntil:
+          visible:
+            id: file-markdown
+          timeout: 4000
+          optional: true
+- extendedWaitUntil:
+    visible:
+      id: file-markdown
+    timeout: 15000
+- assertVisible:
+    text: 虚构周报（测试用）
+- assertVisible:
+    text: .*用来测试点段落引用.*
+# shot.png next to notes.md, written as a relative path
+- extendedWaitUntil:
+    visible:
+      id: local-picture-img
+    timeout: 15000
+- takeScreenshot: E7-8-markdown
+- tapOn:
+    id: file-back

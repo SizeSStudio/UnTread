@@ -10,6 +10,7 @@ import type { LocalFileRef } from '../../../shared/src/files/refs.ts'
 import { Markdown } from '../render/Markdown.tsx'
 import { parseMarkdown } from '../render/md.ts'
 import { FileHooksCtx, type FileHooks } from '../render/files.ts'
+import { KeyboardRoom } from '../ui/KeyboardRoom.tsx'
 import { Btn } from '../ui/kit.tsx'
 import { AnnotateBar } from './AnnotateBar.tsx'
 import { openInBrowser } from './cache'
@@ -103,21 +104,24 @@ export function FileViewer({ params }: { params: Params }) {
         {f.s === 'ok' && (kind === 'html' || f.got.meta.mime === 'image/svg+xml') ? <Btn small label="用浏览器打开" onPress={browser} testID="file-browser" /> : null}
         {f.s === 'ok' && !annotating ? <Btn small variant="primary" label="批注" onPress={startAnnotate} testID="file-annotate" /> : null}
       </View>
-      {msg ? <Text testID="file-msg" className="text-muted-foreground text-xs px-4 py-1">{msg}</Text> : null}
-      {f.s === 'ok' && f.got.offline ? <Text testID="file-offline" className="text-warning text-xs px-4 py-1 bg-secondary">没连上主：显示的是这台设备上缓存的副本，可能不是最新</Text> : null}
-      {f.s === 'loading' ? <Text testID="file-loading" className="text-muted-foreground p-6">正在拉 {name}…</Text>
-        : f.s === 'fail' ? (
-          <View className="p-6 gap-3">
-            <Text testID="file-error" className="text-destructive">{f.error}</Text>
-            {src?.via === 'file' ? <Text selectable className="text-muted-foreground text-xs">{src.path}</Text> : null}
-            {!permanent ? <Btn small label="重试" onPress={f.retry} testID="file-retry" /> : null}
-          </View>
-        ) : src ? (
-          <View className="flex-1">
-            <Body got={f.got} uri={f.uri} src={src} annotating={annotating} anchor={anchor} setAnchor={setAnchor} origin={origin} open={open} />
-          </View>
-        ) : null}
-      {annotating ? <AnnotateBar file={file} anchor={anchor} hint={HINT[kind] ?? '写批注'} lane={params.lane} onDone={() => { setAnnotating(false); setAnchor(null) }} /> : null}
+      {/* the 批注 bar stays above the soft keyboard (edge-to-edge Android doesn't resize the window) */}
+      <KeyboardRoom>
+        {msg ? <Text testID="file-msg" className="text-muted-foreground text-xs px-4 py-1">{msg}</Text> : null}
+        {f.s === 'ok' && f.got.offline ? <Text testID="file-offline" className="text-warning text-xs px-4 py-1 bg-secondary">没连上主：显示的是这台设备上缓存的副本，可能不是最新</Text> : null}
+        {f.s === 'loading' ? <Text testID="file-loading" className="text-muted-foreground p-6">正在拉 {name}…</Text>
+          : f.s === 'fail' ? (
+            <View className="p-6 gap-3">
+              <Text testID="file-error" className="text-destructive">{f.error}</Text>
+              {src?.via === 'file' ? <Text selectable className="text-muted-foreground text-xs">{src.path}</Text> : null}
+              {!permanent ? <Btn small label="重试" onPress={f.retry} testID="file-retry" /> : null}
+            </View>
+          ) : src ? (
+            <View className="flex-1">
+              <Body got={f.got} uri={f.uri} src={src} annotating={annotating} anchor={anchor} setAnchor={setAnchor} origin={origin} open={open} />
+            </View>
+          ) : null}
+        {annotating ? <AnnotateBar file={file} anchor={anchor} hint={HINT[kind] ?? '写批注'} lane={params.lane} onDone={() => { setAnnotating(false); setAnchor(null) }} /> : null}
+      </KeyboardRoom>
     </View>
   )
 }
