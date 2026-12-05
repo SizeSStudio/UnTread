@@ -113,6 +113,7 @@ agent 输出、消息、邮件、diff、工具结果一律当不可信：
 
 - markdown-it 开 `html: false`、`linkify: true`；渲染器只认白名单 token：段落、标题、强调、加粗、删除线、行内代码、代码块、引用、列表、表格、分隔线、链接、图片、换行、文本。别的 token 按纯文本显示。
 - 图片、视频、HTML 不发任何网络请求：远程 `http(s)`、协议相对与内联 `data:` 图片一律不加载，显示占位框和地址，点了按链接处理（`data:` 图片不显示 ※，理由：省一条解码路径）。Web/桌面端对 Markdown 中的本机绝对路径或本地 `file://` 图片（PNG / JPEG / WebP / GIF / SVG），在流式块闭合后经已认证 Noise NK 连接分片拉取 `GET /api/v1/local-image` 并以同源内存 `blob:` URL 受控渲染，失败或受限路径渲染纯 React 占位卡片（含原因、原始路径与重试按钮，#143）。
+- 安卓 App（2026-12-06，§触6.4「看文件」）：本机路径的图片经注入的缩略图组件（`src/files/LocalPicture.tsx`）显示，md 链接、行内代码和正文里的本机路径点了进查看页 `/file`。`src/render/` 里仍没有任何会加载东西的组件（`test/render.test.ts`），这些能力由屏幕经 `src/render/files.ts` 的 `FileHooksCtx` 注入。
 - 点链接先弹确认，显示完整地址（标出和链接文字不一致的情况）；只放行 `http`、`https`、`mailto` ※；确认后交给系统浏览器（安卓 `Linking.openURL`，桌面经 bridge 的 `shell.openExternal`）。
 - 流式时 remend 补出来的半截链接、图片是死的：不可点，等这段写完再变成链接。
 - 验证：P11 抓包，渲染一组恶意样本（远程图片、`<img>`、`<script>`、iframe、CSS url、`javascript:` 链接、超长 URL）时外部请求数必须为 0，不过就挡住这一波（08）。
@@ -139,11 +140,17 @@ agent 输出、消息、邮件、diff、工具结果一律当不可信：
 - `ChatList.native.tsx`：Legend List，倒序、贴底、往上翻时不被新消息拽回去（离底超过一屏就停止跟随，显示「有新消息」）。
 - `ChatList.web.tsx`：Legend List（P11 里跨消息选字、贴底、不拽回都过）。
 
-## agent 做的 HTML（D14）
+## agent 做的 HTML（D14）与看文件（§触6.4）
 
-- 事件体（`body` 或 `body.html`）里带 `{ ref: "blob:<sha>", name, size }` 且文件名是 `*.html?` ※，时间线显示一行「用浏览器打开」，绝不在应用内渲染。
+- 事件体（`body` 或 `body.html`）里带 `{ ref: "blob:<sha>", name, size }` 且文件名是 `*.html?` ※，时间线显示一行：安卓有「查看」（App 内查看页）和「用浏览器打开」，桌面只有「用浏览器打开」。都不内嵌在回答里。
 - 桌面：渲染进程经 Noise 连接分片拉 `/api/v1/blobs/<sha>`（上限 20 MiB），交 bridge 的 `html.open(sha, bytes)`；主进程校验 sha256 与大小边界、校验目录非符号链接且归当前用户、原子写入 `<temp>/sbot-html/<sha>.html`（0600，干净十六进制文件名），`shell.openPath` 交给系统浏览器，启动时清掉 24 小时前的 ※（主进程不碰 Noise 连接）。
-- 安卓：写到 App 私有缓存目录，经 `FileProvider` 只读分享，`ACTION_VIEW` 交给浏览器；24 小时后清（§触6.4 的例外）；该原生路由随安卓构建接上，未接上之前提示在桌面打开 ※。系统选择框里会有只能看的「HTML Viewer」，优先交给默认浏览器（P11）。
+- 安卓「用浏览器打开」：`expo-file-system` 写到 `Paths.cache/html/<sha>.html`，`File.preview({ mimeType: 'text/html' })`（`ACTION_VIEW` + `FileProvider` 只读授权）交给浏览器；24 小时后清（§触6.4 的例外）。系统选择框里会有只能看的「HTML Viewer」，优先交给默认浏览器（P11）。
+- **查看页** `app/file.tsx` → `src/files/Viewer.tsx`，参数 `via=file|image|blob`、`path` 或 `sha`、`lane`（批注发回哪里、任务的节点）、`personal=1`。拉取用 `clients/shared/src/files/pull.ts` 的 `pullLocal`：先 `len=0` 探一下拿 sha256 和大小，缓存里有同 sha 的直接用，否则按 512 KiB 分片带 `if_match` 拉，整份校验 sha256；断线时按来源查缓存。失败原话显示，`remote_node`、被挡下、太大不给重试。
+  - 主：`GET /api/v1/local-file`（`hub/src/api/local-file.ts`），允许 md / markdown / html / htm / txt 与图片；防线复用 `local-image`（允许根目录、敏感路径黑名单、realpath 复查、`O_NOFOLLOW` + fstat dev/ino、大小上限、魔数与 SVG 审计；文本要是合法 UTF-8 且不含 NUL）。带 `task` 时节点不是本机的回 409 `remote_node`。
+  - 缓存：`src/files/cache.native.ts`，`Paths.cache/viewed/<sha>` 加 `index.json`，14 天或 200 MB 清旧的；`personal` 用 `src/files/memory.ts` 的内存缓存（图片给 `data:` URI）。
+  - HTML：`src/files/HtmlView.native.tsx`，`react-native-webview` 14.0.1，`source={{ html, baseUrl }}`，`baseUrl` 为 `https://f-<sha256(路径或 blob) 前 24 位>.untread.invalid/`（每个文件一个固定源，localStorage 跨次保留，`.invalid` 不会解析，相对资源不加载）。开 `javaScriptEnabled`、`domStorageEnabled`；不设 `onMessage`、不注入脚本（页面里没有 `window.ReactNativeWebView`）；`allowFileAccess`、`allowFileAccessFromFileURLs`、`allowUniversalAccessFromFileURLs` 全关，`mixedContentMode="never"`，不开新窗口，第三方 / 共享 cookie 关，定位关。`onShouldStartLoadWithRequest` 只放行本页、本页锚点、`about:`、`data:` 和子框架，别的跳转经外链确认交给系统浏览器。页面里绝对 `https` 资源照常加载。`test/files.test.ts` 查这些属性，并断言 App 里只有这一个文件用 WebView。SVG 用 `SvgView`（关 JS）画。
+  - 图片：`ZoomImage.tsx`（PanResponder：双指 1–6 倍、拖动、双击 2.5 倍）；md：`Markdown` + `FileHooksCtx`（`base` 为当前文件，相对图片和链接据此解析）；txt：按空行分段的等宽文字。
+  - 批注：`src/files/AnnotateBar.tsx`，锚点是引用（md / txt 点段落）、位置（图片上点，记 0–1 相对坐标）或整页（HTML、SVG）。文本由 `clients/shared/src/files/annotate.ts` 拼，`task:<id>` 的 lane 走 `actions.steerTask`，别的走 `actions.sendMessage`，和在那里打字是同一条写入；回执、拒绝原话显示。
 
 ## 任务和节点（W4）
 
