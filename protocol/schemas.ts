@@ -20,6 +20,7 @@ import * as ledgers from "./api/ledgers.ts";
 import * as itself from "./api/itself.ts";
 import * as traces from "./api/traces.ts";
 import * as localImage from "./api/local-image.ts";
+import * as localFile from "./api/local-file.ts";
 import * as plan from "./plan.ts";
 
 /** Every exported zod schema of a W5+ route file, as `<prefix>.<ExportName>`: renaming an export counts as removing it. */
@@ -91,6 +92,7 @@ export const SCHEMAS: Record<string, z.ZodType> = {
   ...exported("api.itself", itself),
   ...exported("api.traces", traces),
   ...exported("api.local_image", localImage),
+  ...exported("api.local_file", localFile),
 };
 
 /** Routes implemented so far ("METHOD path"). 02's table is the plan; this is what exists. */
@@ -100,7 +102,7 @@ export const ROUTES: readonly string[] = [
   // W2b: read-only
   "POST /api/v1/bootstrap", "POST /api/v1/stream", "POST /api/v1/stream/expand", "POST /api/v1/stream/collapse",
   "GET /api/v1/threads", "GET /api/v1/threads/:id/items", "GET /api/v1/approvals", "GET /api/v1/devices",
-  "GET /api/v1/blobs/:sha", "GET /api/v1/local-image",
+  "GET /api/v1/blobs/:sha", "GET /api/v1/local-image", "GET /api/v1/local-file",
   // W2a: device writes (W3a: exposed over paired clients via client_ops too)
   "PATCH /api/v1/devices/:id", "DELETE /api/v1/devices/:id", "POST /api/v1/devices/invites",
   // W3a: writes (threads, messages/inputs, run stop, approvals)
