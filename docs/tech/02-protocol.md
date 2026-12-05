@@ -111,6 +111,7 @@ type Pair   = { t: "pair"; secret: string; public_key: string; name: string; pla
 | `PUT /api/v1/ease { on }` | 省心一键（§寸6，W3 加） | 确认后才算 |
 | `GET /api/v1/blobs/:sha` | 拉大载荷 | — |
 | `GET /api/v1/local-image?path=&offset=&len=&if_match=` | 受控只读本地图片代理：仅限已认证 `client` 角色按 512 KiB 分片读取允许根目录内通过路径黑名单、魔数与 SVG 审计的本机图片（最大 10 MiB，SVG 1 MiB，#143） | — |
+| `GET /api/v1/local-file?path=&offset=&len=&if_match=&task=` | 受控只读本地文件（2026-12-06，§触6.4「看文件」）：与 local-image 同一套防线（已配对 `client`、允许根目录、敏感路径黑名单、realpath、`O_NOFOLLOW`、dev/ino 校验），放开 `.md` `.markdown` `.txt`（5 MiB）、`.html` `.htm`（20 MiB）与图片（同 local-image 上限）；首片（offset 0，`len=0` 即探测）校验全文件（文本须严格 UTF-8、无 NUL；图片魔数与 SVG 审计）并带全文件 `sha256`，续片必须带首片的 `if_match`；带 `task` 且该任务的 session 在别的节点上时回 409 `{code: "remote_node", node}`，不读主这台的盘 | — |
 | W5 读参觉改：`GET /api/v1/morning`、`/tidy`、`/topics`、`/notes`、`/persons/:id`、`/relations`、`/graph`、`/imports`、`/self/{items,pages,page,charts,profile}`、`/lenses`、`/disagreements`、`/suggestions`、`/dismissals` 及其写 | 今天、整理、人和因缘、导入、它对我的看法、`self/`、命盘、镜头、对不上、建议、不要了（`protocol/api/ledgers.ts`） | 见 `WRITES` |
 | W5 它自己：`GET /api/v1/overview`、`/runs`、`/runs/:id/requests`、`/config`、`/config/changes`、`/secrets`、`/models`、`/sources`、`/jobs`、`/dream`、`/health`、`/groups`、`/memory/*` 及其写；`DELETE /api/v1/secrets/:name` | 状态、运行和链路、配置、密钥、模型、信息源、定时、dream、体检、群、记忆（`protocol/api/itself.ts`） | 见 `WRITES` |
 | `GET /api/v1/system/storage`、`POST /api/v1/system/storage/prune` | 本机存储分项观测（主权核心 / 本机可重建索引与缓存 / 加密备份）与白名单缓存安全清理（`protocol/api/status.ts`，#145） | 确认后才算 |
