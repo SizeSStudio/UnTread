@@ -1,0 +1,50 @@
+appId: app.sbot.client
+# E7-7 看文件·图片 (08 §触6.4)：回复里的本机截图出缩略图（经 local-image 拉），点开全屏，双击放大（双指缩放同一套变换，Maestro 做不了双指）；
+# 测试台在系统临时目录里造虚构文件。
+name: E7-7-image
+---
+- runFlow: common/home.yaml
+- runScript:
+    file: scripts/bench.js
+    env:
+      ROUTE: /files
+- extendedWaitUntil:
+    visible:
+      id: local-picture-img
+    timeout: 20000
+- takeScreenshot: E7-7-thumbnail
+# a long conversation may still be moving when the row is found (a tap on a moving list only stops it):
+# tap again until the next screen shows
+- repeat:
+    times: 4
+    while:
+      notVisible:
+        id: zoom-image
+    commands:
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - tapOn:
+          id: local-picture
+          optional: true
+      - extendedWaitUntil:
+          visible:
+            id: zoom-image
+          timeout: 4000
+          optional: true
+- extendedWaitUntil:
+    visible:
+      id: zoom-image
+    timeout: 15000
+- assertVisible:
+    id: file-name
+    text: shot.png
+# Maestro has no two-finger pinch: a double tap zooms the same transform to 2.5×
+- doubleTapOn:
+    id: zoom-image
+- takeScreenshot: E7-7-fullscreen
+- tapOn:
+    id: file-back
+- extendedWaitUntil:
+    visible:
+      id: first-screen
+    timeout: 10000

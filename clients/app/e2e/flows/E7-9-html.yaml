@@ -1,0 +1,63 @@
+appId: app.sbot.client
+# E7-9 看文件·html：点工具调用行的「查看 page.html」→ App 内 WebView 打开，页面脚本运行；关掉再开，
+# localStorage 还在（按文件固定的源）。「用浏览器打开」按钮在。
+name: E7-9-html
+---
+- runFlow: common/home.yaml
+# a long conversation may still be moving when the row is found (a tap on a moving list only stops it):
+# tap again until the next screen shows
+- repeat:
+    times: 4
+    while:
+      notVisible:
+        id: html-view
+    commands:
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - tapOn:
+          id: tool-file-open
+          text: 查看 page.html
+          optional: true
+      - extendedWaitUntil:
+          visible:
+            id: html-view
+          timeout: 4000
+          optional: true
+- extendedWaitUntil:
+    visible:
+      id: html-view
+    timeout: 15000
+- extendedWaitUntil:
+    visible:
+      text: 脚本已运行，第 1 次打开
+    timeout: 15000
+- assertVisible:
+    id: file-browser
+- takeScreenshot: E7-9-html
+- tapOn:
+    id: file-back
+# a long conversation may still be moving when the row is found (a tap on a moving list only stops it):
+# tap again until the next screen shows
+- repeat:
+    times: 4
+    while:
+      notVisible:
+        id: html-view
+    commands:
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - tapOn:
+          id: tool-file-open
+          text: 查看 page.html
+          optional: true
+      - extendedWaitUntil:
+          visible:
+            id: html-view
+          timeout: 4000
+          optional: true
+- extendedWaitUntil:
+    visible:
+      text: 脚本已运行，第 2 次打开
+    timeout: 15000
+- tapOn:
+    id: file-back

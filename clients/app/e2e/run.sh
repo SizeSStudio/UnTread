@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run the phone's Maestro suite (flows/E7-1…E7-6) against a fresh test bench: the real relay + hub with fictional data
+# Run the phone's Maestro suite (flows/E7-1…E7-10) against a fresh test bench: the real relay + hub with fictional data
 # on a throwaway home (hub.ts), on an emulator or device that adb can see, with the app already installed.
 #
 #   bash clients/app/e2e/run.sh [extra maestro args, e.g. --test-output-dir out]

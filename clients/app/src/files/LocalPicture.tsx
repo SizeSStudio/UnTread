@@ -22,7 +22,10 @@ export function LocalPicture({ refOf, alt }: { refOf: LocalFileRef; alt: string 
       ) : f.s === 'ok' ? (
         <Image testID="local-picture-img" source={{ uri: f.uri }} resizeMode="contain" style={{ width: 300, height: 180 }} />
       ) : f.s === 'loading' ? (
-        <Text className="text-muted-foreground text-xs p-3">正在拉图片 {refOf.name}…</Text>
+        // the thumbnail's own size, so the conversation doesn't jump (and move what I'm about to tap) when it arrives
+        <View style={{ width: 300, height: 180 }} className="items-center justify-center">
+          <Text className="text-muted-foreground text-xs p-3">正在拉图片 {refOf.name}…</Text>
+        </View>
       ) : (
         <View className="p-3 gap-1">
           <Text testID="local-picture-error" className="text-destructive text-xs">{f.error}</Text>
