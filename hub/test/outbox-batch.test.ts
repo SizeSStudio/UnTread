@@ -89,8 +89,11 @@ test("GET /api/v1/approvals/delivery: sent / stuck / retryable for the batch, wi
     // without ids: the cards approved in the last 24 h
     assert.equal(deliverySummary(db).items.length, 5);
     assert.equal(deliverySummary(db, { since: Date.now() + 60_000 }).items.length, 0);
-    // bad ids are refused
+    // bad ids (including comma-only / empty ?ids=,,,) are refused with 400; omitted ids stays 200
     assert.equal((await api.dispatch(req("GET", "/api/v1/approvals/delivery", { query: { ids: "1,x" } }), CLIENT)).status, 400);
+    assert.equal((await api.dispatch(req("GET", "/api/v1/approvals/delivery", { query: { ids: ",,," } }), CLIENT)).status, 400);
+    assert.equal((await api.dispatch(req("GET", "/api/v1/approvals/delivery", { query: { ids: "" } }), CLIENT)).status, 400);
+    assert.equal((await api.dispatch(req("GET", "/api/v1/approvals/delivery"), CLIENT)).status, 200);
   } finally {
     ctx.done();
   }

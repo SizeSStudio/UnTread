@@ -108,9 +108,17 @@ export function widening(file: string, before: unknown, after: unknown): string[
   if (file === "groups.yaml") {
     const bd = String(b.default ?? "always"), ad = String(a.default ?? "always");
     if ((ACT_RANK[ad] ?? 0) > (ACT_RANK[bd] ?? 0)) out.push(`群默认 ${bd} → ${ad}`);
-    for (const [id, g] of Object.entries(isObj(a.groups) ? a.groups : {}) as [string, Obj][]) {
-      const old = b.groups?.[id]?.activation;
-      if (old && g?.activation && (ACT_RANK[g.activation] ?? 0) > (ACT_RANK[old] ?? 0)) out.push(`${g.name || id}：${old} → ${g.activation}`);
+    const bg: Obj = isObj(b.groups) ? b.groups : {}, ag: Obj = isObj(a.groups) ? a.groups : {};
+    for (const id of new Set([...Object.keys(bg), ...Object.keys(ag)])) {
+      const oldExplicit = typeof bg[id]?.activation === "string" ? bg[id].activation : undefined;
+      const newExplicit = typeof ag[id]?.activation === "string" ? ag[id].activation : undefined;
+      if (!oldExplicit && !newExplicit) continue;
+      const oldAct = oldExplicit ?? bd;
+      const newAct = newExplicit ?? ad;
+      if ((ACT_RANK[newAct] ?? 0) > (ACT_RANK[oldAct] ?? 0)) {
+        const label = ag[id]?.name || bg[id]?.name || id;
+        out.push(`${label}：${oldAct} → ${newAct}`);
+      }
     }
   }
 

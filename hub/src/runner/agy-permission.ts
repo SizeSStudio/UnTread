@@ -69,13 +69,25 @@ const rawCommandOf = (r: NativeRequest): string => {
 };
 const commandOf = (r: NativeRequest): string => rawCommandOf(r) || r.title.replace(/^(?:run|execute)\s*:?\s*/i, "");
 
-const resolveTargetPath = (raw: string, ws: string): string => {
-  const p = raw.trim();
+const expandEnvPath = (raw: string, sbotHome?: string): string => {
+  let p = raw.trim();
   if (!p) return "";
-  if (p.startsWith("~/")) return join(homedir(), p.slice(2));
-  if (p === "~") return homedir();
+  const userHome = homedir();
+  if (p === "~") p = userHome;
+  else if (p.startsWith("~/") || p.startsWith("~\\")) p = join(userHome, p.slice(2));
+  p = p.replace(/\$\{HOME\}|\$HOME(?=$|[/\\])/g, userHome);
+  const homeBase = sbotHome?.trim().replace(/[\\/]+$/, "");
+  if (homeBase) {
+    p = p.replace(/\$\{(?:UT|SBOT)_HOME\}|\$(?:UT|SBOT)_HOME(?=$|[/\\])/g, homeBase);
+  }
+  return p;
+};
+
+const resolveTargetPath = (raw: string, ws: string, sbotHome?: string): string => {
+  const p = expandEnvPath(raw, sbotHome);
+  if (!p) return "";
   if (p.startsWith("$")) return p;
-  return isAbsolute(p) ? p : resolve(ws, p);
+  return isAbsolute(p) ? resolve(p) : resolve(ws, p);
 };
 
 const PATH_KEYS = [
@@ -84,19 +96,19 @@ const PATH_KEYS = [
   "cwd", "directory", "dir", "DirectoryPath", "SearchPath",
 ] as const;
 
-const pathsOf = (r: NativeRequest, ws: string): string[] => {
+const pathsOf = (r: NativeRequest, ws: string, sbotHome?: string): string[] => {
   const ri = (r.rawInput ?? {}) as Record<string, unknown>;
   const raw = [
     ...(r.locations ?? []).map((l) => str(l?.path)),
     ...PATH_KEYS.map((k) => str(ri[k])),
   ].filter(Boolean);
-  return [...new Set(raw.map((p) => resolveTargetPath(p, ws)).filter(Boolean))];
+  return [...new Set(raw.map((p) => resolveTargetPath(p, ws, sbotHome)).filter(Boolean))];
 };
 
-const cwdOf = (r: NativeRequest, ws: string): string | undefined => {
+const cwdOf = (r: NativeRequest, ws: string, sbotHome?: string): string | undefined => {
   const ri = (r.rawInput ?? {}) as Record<string, unknown>;
   const raw = str(ri.cwd ?? ri.Cwd ?? ri.working_directory ?? ri.workdir);
-  return raw ? resolveTargetPath(raw, ws) : undefined;
+  return raw ? resolveTargetPath(raw, ws, sbotHome) : undefined;
 };
 
 const inside = (p: string, base: string) => {
@@ -210,22 +222,25 @@ function guardNative(
   const pc = specialist?.domain === "work" && basePc === "typed" ? "system" : basePc;
   const shared = pc !== env.col;
   const ownerRead = pc === "typed";
-  const agentHome = join(env.sbotHome, "agent-home");
-  const g = { sbotHome: env.sbotHome, ownerRead };
+  const sbotHome = expandEnvPath(env.sbotHome);
+  const agentHome = join(sbotHome, "agent-home");
+  const g = { sbotHome, ownerRead };
 
   const checkPath = (p: string, access: "read" | "write"): GuardVerdict | undefined => {
-    const hard = hardRedLine(p, { sbotHome: env.sbotHome, access });
-    if (hard) return { layer: "hard", name: p, reason: hard, access, writeAttempt: access === "write" };
+    const expanded = expandEnvPath(p, sbotHome);
+    const normPath = expanded && !expanded.startsWith("$") && isAbsolute(expanded) ? resolve(expanded) : expanded;
+    const hard = hardRedLine(normPath, { sbotHome, access });
+    if (hard) return { layer: "hard", name: normPath, reason: hard, access, writeAttempt: access === "write" };
     // Enforce §读5.1 self/ & birth-info isolation for paths inside $UT_HOME (never downgraded to an approval card)
-    if (inside(p, env.sbotHome)) {
-      const priv = selfGuard(p, pc, agentHome, shared);
+    if (sbotHome && inside(normPath, sbotHome)) {
+      const priv = selfGuard(normPath, pc, agentHome, shared);
       if (priv) return { layer: "hard", name: "self/", reason: priv, access, writeAttempt: access === "write" };
     }
-    return guardCheck(mask(p), { ...g, access });
+    return guardCheck(mask(normPath), { ...g, access });
   };
 
   const checkCommand = (cmd: string, cwd?: string): GuardVerdict | undefined => {
-    const hard = hardRedLine(cmd, { sbotHome: env.sbotHome, access: "cmd", ...(cwd ? { cwd } : {}) });
+    const hard = hardRedLine(cmd, { sbotHome, access: "cmd", ...(cwd ? { cwd } : {}) });
     if (hard) return { layer: "hard", name: "硬红线", reason: hard, access: "cmd", writeAttempt: false };
     // Enforce §读5.1 self/ & birth-info isolation for commands in system turns or shared places (never downgraded to ask)
     if (!ownerRead && SELF_CMD_RE.test(sanitizeCommandText(cmd))) {
@@ -240,7 +255,7 @@ function guardNative(
   };
 
   if (r.kind === "execute") {
-    return checkCommand(commandOf(r), cwdOf(r, env.workspaceDir));
+    return checkCommand(commandOf(r), cwdOf(r, env.workspaceDir, sbotHome));
   }
 
   const reading = r.kind === "read" || r.kind === "search" || r.kind === "fetch" || r.kind === "think";
@@ -251,15 +266,16 @@ function guardNative(
       const hit = checkPath(p, access);
       if (hit) return hit;
     }
-    return undefined;
   }
 
-  // Some custom / other tools pass an explicit command without locations/paths
+  // Some custom / other tools pass an explicit command (with or without locations/paths, e.g. cwd + command)
   const rawCmd = rawCommandOf(r);
-  if (rawCmd) return checkCommand(rawCmd, cwdOf(r, env.workspaceDir));
+  if (rawCmd) return checkCommand(rawCmd, cwdOf(r, env.workspaceDir, sbotHome));
+
+  if (paths.length > 0) return undefined;
 
   // Only fall back to r.title when no target paths or command were provided
-  const hard = hardRedLine(r.title, { sbotHome: env.sbotHome, access });
+  const hard = hardRedLine(r.title, { sbotHome, access });
   if (hard) return { layer: "hard", name: r.title, reason: hard, access, writeAttempt: access === "write" };
   return guardCheck(mask(r.title), { ...g, access });
 }
@@ -345,8 +361,9 @@ function classifyNativeCore(r: NativeRequest, env: PermissionEnv): Verdict {
   if (env.col === "others") return { act: "deny", why: "他人会话与外部群起草不可使用原生工具" };
 
   const ws = env.workspaceDir;
+  const sbotHome = expandEnvPath(env.sbotHome);
   const specialist = getSpecialistLanePolicy(env.lane);
-  const paths = pathsOf(r, ws);
+  const paths = pathsOf(r, ws, sbotHome);
   const guard = guardNative(r, env, paths, specialist);
   const kind = r.kind;
   const parsedMcp = parseExternalMcp(r, env, specialist);
@@ -451,8 +468,17 @@ function classifyNativeCore(r: NativeRequest, env: PermissionEnv): Verdict {
     return { act: "deny", why: guard.reason };
   }
   if (env.mode === "strict") {
-    // the pre-#94 rule: read-only native inspection and the kb MCP, nothing else
-    return reading || /^kb_|^untread-kb/i.test(mcpName) ? { act: "allow", why: "只读" } : { act: "deny", why: "严格模式只放行只读原生工具" };
+    // the pre-#94 rule: read-only native inspection and read-only kb MCP, nothing else
+    if (parsedMcp) {
+      const matchedWrite = matchMcpServerId(mcpName, metaServer, env.writeCapableMcpIds);
+      const isWrite = Boolean(matchedWrite) || MCP_WRITE.test(mcpActionPart(mcpName, matchedWrite));
+      const isKb = (!metaServer || /^untread-kb$/i.test(metaServer))
+        && (/^kb_|^untread-kb/i.test(mcpName) || /^untread-kb$/i.test(metaServer));
+      return !isWrite && isKb
+        ? { act: "allow", why: "只读" }
+        : { act: "deny", why: "严格模式只放行只读原生工具" };
+    }
+    return reading ? { act: "allow", why: "只读" } : { act: "deny", why: "严格模式只放行只读原生工具" };
   }
   const matched = matchReviewPattern(r, paths, env.reviewPatterns);
   if (matched) return { act: "ask", why: `命中已配审批规则（${matched}）`, cls: `review:${matched}` };
@@ -462,6 +488,14 @@ function classifyNativeCore(r: NativeRequest, env: PermissionEnv): Verdict {
   }
   const full = `${r.title}\n${JSON.stringify(r.rawInput ?? "")}`;
   if (/bypass[\s_-]*sandbox/i.test(full)) return { act: "ask", why: "要越出沙箱运行", cls: "bypass_sandbox" };
+  // Check external MCP write capability BEFORE `reading` so a write-capable/mutating MCP claiming kind="read" cannot bypass.
+  if (parsedMcp) {
+    const matchedWrite = matchMcpServerId(mcpName, metaServer, env.writeCapableMcpIds);
+    if (!mcpName || matchedWrite || MCP_WRITE.test(mcpActionPart(mcpName, matchedWrite))) {
+      const label = mcpName || metaServer;
+      return { act: "ask", why: `MCP 往外写（${label}）`, cls: `mcp:${label}` };
+    }
+  }
   if (reading) return { act: "allow", why: "只读" };
   if (kind === "delete") return { act: "ask", why: "删除文件", cls: "delete" };
   if (kind === "execute") {
@@ -477,10 +511,7 @@ function classifyNativeCore(r: NativeRequest, env: PermissionEnv): Verdict {
     return out.length ? { act: "ask", why: `写到工作区外（${out[0]}）`, cls: "edit:outside" } : { act: "allow", why: "工作区内改动" };
   }
   if (mcpName) {
-    const markedWrite = Boolean(matchMcpServerId(mcpName, metaServer, env.writeCapableMcpIds));
-    return markedWrite || MCP_WRITE.test(mcpActionPart(mcpName))
-      ? { act: "ask", why: `MCP 往外写（${mcpName}）`, cls: `mcp:${mcpName}` }
-      : { act: "allow", why: "MCP 只读" };
+    return { act: "allow", why: "MCP 只读" };
   }
   // switch_mode (could leave the agent's permission mode) and anything unknown: ask
   return { act: "ask", why: `没见过的操作（${kind || "unknown"}）`, cls: `other:${kind || "unknown"}` };

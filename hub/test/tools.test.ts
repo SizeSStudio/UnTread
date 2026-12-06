@@ -9,7 +9,7 @@ import { openDb, type Db, type Row } from "../src/db/db.ts";
 import type { Home } from "../src/home.ts";
 import { registerBuiltinTools } from "../src/tools/builtin.ts";
 import { callTool, toolNamed, toolsFor, type ToolCtx } from "../src/tools/registry.ts";
-import { commandGuard, selfGuard } from "../src/tools/guard.ts";
+import { commandGuard, isReadOnlyCommand, selfGuard } from "../src/tools/guard.ts";
 import { redact, StreamRedactor } from "../src/tools/redact.ts";
 import { colOf, ownerTyped, sourceLabel, type Col } from "../src/turn.ts";
 
@@ -416,4 +416,38 @@ test("#112 commandGuard: peripheral dirs & root ls pass; core subdirs stay guard
   ]) {
     assert.match(commandGuard(bad, me) ?? "", /硬红线/, `must hard-deny: ${bad}`);
   }
+});
+
+test("#246 isReadOnlyCommand returns false when 0 executable command segments are checked", () => {
+  for (const emptyOrNoExec of [
+    "",
+    "   ",
+    "\t\n",
+    ";;;",
+    "&&",
+    "FOO=bar",
+    "A=1 B=2",
+    "FOO=1; BAR=2",
+    "> /dev/null",
+    "2>/dev/null",
+    "2>&1",
+    "FOO=1 2>&1 >/dev/null",
+  ]) {
+    assert.equal(isReadOnlyCommand(emptyOrNoExec), false, `must be false: ${JSON.stringify(emptyOrNoExec)}`);
+  }
+
+  for (const validRo of [
+    "ls",
+    "ls -la 2>/dev/null",
+    "FOO=1 cat /tmp/a.txt",
+    "A=1\ngit status",
+    "cat /tmp/a.txt | head -n 5",
+    "sqlite3 -readonly /tmp/x.db 'select 1'",
+  ]) {
+    assert.equal(isReadOnlyCommand(validRo), true, `must be true: ${JSON.stringify(validRo)}`);
+  }
+
+  // Env-assign-only touching Hub core state must not vacuously pass commandGuard as read-only
+  const home = "/home/fake/ut";
+  assert.ok(commandGuard(`TARGET=${home}/config/models.yaml`, { sbotHome: home, ownerRead: true }));
 });

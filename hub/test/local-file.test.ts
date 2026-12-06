@@ -288,4 +288,24 @@ describe("GET /api/v1/local-file", () => {
       rmSync(p, { force: true });
     }
   });
+
+  it("#246 rejects unpaired clients with 403 even when devices table is empty (keeps cli working)", () => {
+    const emptyHome = tempHome("local-file-empty-dev");
+    const emptyDb = openDb(emptyHome.db);
+    try {
+      const p = join(tmp, "empty-dev-check.md");
+      writeFileSync(p, "# test");
+      const emptyDeps: LocalFileDeps = {
+        db: emptyDb,
+        blobs: emptyHome.blobs,
+        home: emptyHome,
+        envDirs: { homedir: home, tmpdir: tmp },
+      };
+      assert.equal(serveLocalFile(emptyDeps, reqOf({ path: p }), { device_id: "unpaired_client", role: "client" }).status, 403);
+      assert.equal(serveLocalFile(emptyDeps, reqOf({ path: p }), CLI).status, 200);
+    } finally {
+      emptyDb.close();
+      rmSync(emptyHome.root, { recursive: true, force: true });
+    }
+  });
 });

@@ -559,6 +559,7 @@ export function isReadOnlyCommand(cmd: string): boolean {
   // a redirect into a file writes; fd duplication (2>&1) and /dev/null don't
   const noSafe = cmd.replace(/\d*>&\d+/g, "").replace(/\d*>>?\s*\/dev\/null/g, "");
   if (/>/.test(noSafe)) return false;
+  let checked = 0;
   for (const seg of noSafe.split(/\|\||&&|[|;\n&]/)) {
     const words = seg.trim().split(/\s+/).filter(Boolean);
     while (words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[0]!)) words.shift();
@@ -567,8 +568,9 @@ export function isReadOnlyCommand(cmd: string): boolean {
     if (!READONLY.has(bin)) return false;
     const check = READONLY_ARGS[bin];
     if (check && !check(words.slice(1).join(" "))) return false;
+    checked++;
   }
-  return true;
+  return checked > 0;
 }
 
 const SWEEP_RE = /\.\.|\b(keys|run)\b|(^|[\s;&|])(cd|pushd)\s|\s(?!-readonly\b)-[a-zA-Z]*[rR][a-zA-Z]*\b|--recursive|(^|[\s;&|])(find|tree|du|rg)\s/;

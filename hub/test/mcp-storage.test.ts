@@ -763,3 +763,66 @@ test("storage: inspectStorage is symlink-safe & read-only on kb.sqlite; pruneSto
 
   db.close();
 });
+
+test("#246 mcp-inject: omitted col fails closed to 0 external MCPs and explicit engines: [] matches 0 engines", () => {
+  const conf = {
+    inject_untread: true,
+    conflict_policy: "untread" as const,
+    soft_tool_limit: 40,
+    servers: [
+      {
+        id: "all-engines",
+        enabled: true,
+        group: "custom" as const,
+        transport: "stdio" as const,
+        command: "node",
+        args: ["all.js"],
+        allow_in_jobs: true,
+        write_capable: false,
+        estimated_tools: 2,
+      },
+      {
+        id: "no-engines",
+        enabled: true,
+        group: "custom" as const,
+        transport: "stdio" as const,
+        command: "node",
+        args: ["none.js"],
+        engines: [],
+        allow_in_jobs: true,
+        write_capable: false,
+        estimated_tools: 2,
+      },
+      {
+        id: "claude-only",
+        enabled: true,
+        group: "custom" as const,
+        transport: "stdio" as const,
+        command: "node",
+        args: ["claude.js"],
+        engines: ["claude" as const],
+        allow_in_jobs: true,
+        write_capable: false,
+        estimated_tools: 2,
+      },
+    ],
+  };
+
+  // Omitted col must fail closed (0 external MCPs, built-in bridge forced on) — never default to "typed"
+  const omittedCol = compileMcpBundle({ engine: "agy", conf });
+  assert.deepEqual(omittedCol.servers, []);
+  assert.deepEqual(omittedCol.writeCapableIds, []);
+  assert.equal(omittedCol.injectUntread, true);
+
+  const undefinedCol = compileMcpBundle({ engine: "claude", col: undefined, conf });
+  assert.deepEqual(undefinedCol.servers, []);
+
+  // Explicit engines: [] matches 0 engines across every engine; only engines === undefined matches all
+  for (const engine of ["agy", "claude", "codex", "pi", "acp"] as const) {
+    const bundle = compileMcpBundle({ engine, col: "typed", conf });
+    const ids = bundle.servers.map((s) => s.id);
+    assert.ok(ids.includes("all-engines"), `${engine} should include server with engines === undefined`);
+    assert.ok(!ids.includes("no-engines"), `${engine} must NOT include server with explicit engines: []`);
+    assert.equal(ids.includes("claude-only"), engine === "claude", `${engine} claude-only match`);
+  }
+});
