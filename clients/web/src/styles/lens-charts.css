@@ -1,0 +1,1216 @@
+/* UnTread Lens Visual Chart Components — Porcelain-Slate (素瓷靛水) & Cold Mountain Silver Ink (寒山银墨).
+   Strictly built on workbench.css design tokens & light-dark() mineral pigments; zero remote assets. */
+
+:root {
+  /* Muted mineral Five-Element accents (Song porcelain / mineral ink, calibrated for both light & dark) */
+  --ut-el-wood-ink: light-dark(#2a6650, #70ba9c);
+  --ut-el-wood-bg: light-dark(rgba(42, 102, 80, 0.085), rgba(112, 186, 156, 0.13));
+  --ut-el-wood-border: light-dark(rgba(42, 102, 80, 0.22), rgba(112, 186, 156, 0.28));
+  --ut-el-wood-bar: light-dark(#3b7d65, #5ca88a);
+
+  --ut-el-fire-ink: light-dark(#9a4334, #e08d7d);
+  --ut-el-fire-bg: light-dark(rgba(154, 67, 52, 0.085), rgba(224, 141, 125, 0.13));
+  --ut-el-fire-border: light-dark(rgba(154, 67, 52, 0.22), rgba(224, 141, 125, 0.28));
+  --ut-el-fire-bar: light-dark(#b05646, #cf7e6f);
+
+  --ut-el-earth-ink: light-dark(#875f27, #d8af70);
+  --ut-el-earth-bg: light-dark(rgba(135, 95, 39, 0.09), rgba(216, 175, 112, 0.13));
+  --ut-el-earth-border: light-dark(rgba(135, 95, 39, 0.22), rgba(216, 175, 112, 0.28));
+  --ut-el-earth-bar: light-dark(#a47738, #c49c5f);
+
+  --ut-el-metal-ink: light-dark(#4c5b6a, #b6c4d2);
+  --ut-el-metal-bg: light-dark(rgba(76, 91, 106, 0.085), rgba(182, 196, 210, 0.13));
+  --ut-el-metal-border: light-dark(rgba(76, 91, 106, 0.22), rgba(182, 196, 210, 0.26));
+  --ut-el-metal-bar: light-dark(#6c7d8e, #98a8b8);
+
+  --ut-el-water-ink: light-dark(#1b4b6b, #6cb2e0);
+  --ut-el-water-bg: light-dark(rgba(27, 75, 107, 0.085), rgba(108, 178, 224, 0.14));
+  --ut-el-water-border: light-dark(rgba(27, 75, 107, 0.22), rgba(108, 178, 224, 0.28));
+  --ut-el-water-bar: light-dark(#2a6085, #5aa0ce);
+
+  /* Hexagram ink & moving-line cinnabar accent */
+  --ut-hex-ink: light-dark(#1a2c3a, #dfe7ef);
+  --ut-hex-ink-muted: light-dark(#526475, #8f9fae);
+  --ut-hex-moving: light-dark(#a64a32, #e2927a);
+  --ut-hex-moving-bg: light-dark(rgba(166, 74, 50, 0.075), rgba(226, 146, 122, 0.12));
+}
+
+/* ── Shared Lens Card Shell ─────────────────────────────────────────────────────────────── */
+.ut-lens-card {
+  container-type: inline-size;
+  container-name: ut-lens;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-card);
+  box-shadow: var(--specular-top), var(--shadow-card);
+  color: var(--ink-primary);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.ut-lens-card[data-compact="true"] {
+  padding: 12px;
+  gap: 10px;
+}
+
+.ut-lens-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ut-lens-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.ut-lens-title {
+  font-size: 15px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink-primary);
+  line-height: 1.35;
+}
+
+.ut-lens-card[data-compact="true"] .ut-lens-title {
+  font-size: 14px;
+}
+
+.ut-lens-meta-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+  line-height: 1.5;
+  margin-top: 3px;
+}
+
+.ut-lens-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.ut-lens-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  font-size: 11.5px;
+  line-height: 1.4;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  white-space: nowrap;
+}
+
+.ut-lens-pill-accent {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+  color: var(--accent);
+  font-weight: 500;
+}
+
+.ut-lens-seal {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--r-micro);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--ink-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ut-lens-section-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-tertiary);
+  letter-spacing: 0.02em;
+}
+
+/* Five-element semantic tone utilities */
+.ut-el-wood { --el-ink: var(--ut-el-wood-ink); --el-bg: var(--ut-el-wood-bg); --el-border: var(--ut-el-wood-border); --el-bar: var(--ut-el-wood-bar); }
+.ut-el-fire { --el-ink: var(--ut-el-fire-ink); --el-bg: var(--ut-el-fire-bg); --el-border: var(--ut-el-fire-border); --el-bar: var(--ut-el-fire-bar); }
+.ut-el-earth { --el-ink: var(--ut-el-earth-ink); --el-bg: var(--ut-el-earth-bg); --el-border: var(--ut-el-earth-border); --el-bar: var(--ut-el-earth-bar); }
+.ut-el-metal { --el-ink: var(--ut-el-metal-ink); --el-bg: var(--ut-el-metal-bg); --el-border: var(--ut-el-metal-border); --el-bar: var(--ut-el-metal-bar); }
+.ut-el-water { --el-ink: var(--ut-el-water-ink); --el-bg: var(--ut-el-water-bg); --el-border: var(--ut-el-water-border); --el-bar: var(--ut-el-water-bar); }
+.ut-el-neutral { --el-ink: var(--ink-secondary); --el-bg: var(--bg-subtle); --el-border: var(--border-subtle); --el-bar: var(--ink-tertiary); }
+
+.ut-el-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: var(--r-pill);
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--el-ink);
+  background: var(--el-bg);
+  border: 1px solid var(--el-border);
+  font-weight: 500;
+}
+
+/* Four Transformations (四化) seals */
+.ut-sihua {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  min-width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+  flex-shrink: 0;
+}
+.ut-sihua-lu { color: var(--ut-el-wood-ink); background: var(--ut-el-wood-bg); border: 1px solid var(--ut-el-wood-border); }
+.ut-sihua-quan { color: var(--ut-el-earth-ink); background: var(--ut-el-earth-bg); border: 1px solid var(--ut-el-earth-border); }
+.ut-sihua-ke { color: var(--ut-el-water-ink); background: var(--ut-el-water-bg); border: 1px solid var(--ut-el-water-border); }
+.ut-sihua-ji { color: var(--ut-el-fire-ink); background: var(--ut-el-fire-bg); border: 1px solid var(--ut-el-fire-border); }
+
+/* ── Bazi Four Pillars Card ─────────────────────────────────────────────────────────────── */
+.ut-bazi-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.ut-bazi-pillars {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.ut-bazi-pillar {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 6px 8px;
+  border-radius: var(--r-inset);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  text-align: center;
+  min-width: 0;
+}
+
+.ut-bazi-pillar[data-anchor="day"] {
+  background: var(--bg-elevated);
+  border-color: var(--accent-ring);
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+
+.ut-bazi-pillar-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+}
+
+.ut-bazi-pillar-label {
+  font-size: 11px;
+  color: var(--ink-tertiary);
+  line-height: 1.2;
+}
+
+.ut-bazi-tengod {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.ut-bazi-pillar[data-anchor="day"] .ut-bazi-tengod {
+  color: var(--accent);
+}
+
+.ut-bazi-glyph-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  padding: 4px 0;
+}
+
+.ut-bazi-glyph {
+  display: inline-flex;
+  align-items: baseline;
+  justify-content: center;
+  gap: 3px;
+  padding: 3px 8px;
+  border-radius: var(--r-micro);
+  color: var(--el-ink);
+  background: var(--el-bg);
+  border: 1px solid var(--el-border);
+  min-width: 44px;
+}
+
+.ut-bazi-glyph-char {
+  font-size: 21px;
+  font-weight: 600;
+  line-height: 1.15;
+}
+
+.ut-bazi-glyph-el {
+  font-size: 10px;
+  opacity: 0.85;
+  line-height: 1;
+}
+
+.ut-bazi-hidden {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  width: 100%;
+  padding-top: 5px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.ut-bazi-hidden-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.ut-bazi-hidden-stem {
+  font-weight: 600;
+  color: var(--el-ink);
+}
+
+.ut-bazi-hidden-god {
+  color: var(--ink-tertiary);
+}
+
+.ut-bazi-pillar-foot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  width: 100%;
+  padding-top: 5px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11px;
+  color: var(--ink-tertiary);
+  line-height: 1.35;
+}
+
+.ut-bazi-lifestage {
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+
+/* Five elements bar */
+.ut-bazi-el-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ut-bazi-el-bar {
+  display: flex;
+  width: 100%;
+  height: 8px;
+  border-radius: var(--r-pill);
+  overflow: hidden;
+  background: var(--bg-track);
+  gap: 1.5px;
+}
+
+.ut-bazi-el-seg {
+  height: 100%;
+  background: var(--el-bar);
+  min-width: 2px;
+  transition: width var(--dur-base) var(--ease-ui);
+}
+
+.ut-bazi-el-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 10px;
+  font-size: 11.5px;
+}
+
+.ut-bazi-el-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ink-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ut-bazi-el-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--el-bar);
+  flex-shrink: 0;
+}
+
+.ut-bazi-favorable {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  padding: 6px 10px;
+  border-radius: var(--r-inset);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  line-height: 1.5;
+}
+
+/* DaYun horizontal rail + LiuNian/LiuYue */
+.ut-bazi-dayun-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ut-bazi-dayun-rail {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+  scrollbar-width: thin;
+}
+
+.ut-bazi-dayun-item {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 6px 9px;
+  min-width: 62px;
+  border-radius: var(--r-inset);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--ink-primary);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  transition: border-color var(--dur-fast) var(--ease-ui), background-color var(--dur-fast) var(--ease-ui);
+}
+
+.ut-bazi-dayun-item:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-surface-hover);
+}
+
+.ut-bazi-dayun-item[data-active="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent-ring);
+}
+
+.ut-bazi-dayun-item[data-selected="true"] {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.ut-bazi-dayun-gz {
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+.ut-bazi-dayun-age {
+  font-size: 10.5px;
+  color: var(--ink-tertiary);
+}
+
+.ut-bazi-dayun-god {
+  font-size: 10.5px;
+  color: var(--ink-secondary);
+}
+
+.ut-bazi-dayun-detail {
+  padding: 8px 10px;
+  border-radius: var(--r-inset);
+  background: var(--bg-subtle);
+  border: 1px solid var(--accent-ring);
+  font-size: 12px;
+  color: var(--ink-secondary);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Compact Bazi adjustments */
+.ut-lens-card[data-compact="true"] .ut-bazi-pillars { gap: 5px; }
+.ut-lens-card[data-compact="true"] .ut-bazi-pillar { padding: 7px 4px 6px; gap: 4px; }
+.ut-lens-card[data-compact="true"] .ut-bazi-glyph { padding: 2px 5px; min-width: 36px; }
+.ut-lens-card[data-compact="true"] .ut-bazi-glyph-char { font-size: 17px; }
+.ut-lens-card[data-compact="true"] .ut-bazi-hidden-row { font-size: 10.5px; }
+.ut-lens-card[data-compact="true"] .ut-bazi-pillar-foot { font-size: 10.5px; }
+
+@container ut-lens (max-width: 360px) {
+  .ut-bazi-pillars { gap: 4px; }
+  .ut-bazi-pillar { padding: 6px 3px 5px; }
+  .ut-bazi-glyph { min-width: 32px; padding: 2px 4px; }
+  .ut-bazi-glyph-char { font-size: 16px; }
+  .ut-bazi-hidden-god { display: none; }
+}
+
+/* ── Ziwei 4×4 12-Palace Square Grid ────────────────────────────────────────────────────── */
+.ut-ziwei-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-rows: repeat(4, minmax(104px, auto));
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-inset);
+  overflow: hidden;
+  background: var(--border-subtle);
+  gap: 1px;
+}
+
+.ut-lens-card[data-compact="true"] .ut-ziwei-grid {
+  grid-template-rows: repeat(4, minmax(84px, auto));
+}
+
+.ut-ziwei-center {
+  grid-row: 2 / span 2;
+  grid-column: 2 / span 2;
+  background: var(--bg-elevated);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ut-lens-card[data-compact="true"] .ut-ziwei-center {
+  padding: 8px;
+  gap: 5px;
+}
+
+.ut-ziwei-cell {
+  background: var(--bg-surface);
+  padding: 7px 7px 6px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 5px;
+  text-align: left;
+  border: 0;
+  position: relative;
+  min-width: 0;
+  color: var(--ink-primary);
+  transition: background-color var(--dur-fast) var(--ease-ui), box-shadow var(--dur-fast) var(--ease-ui), opacity var(--dur-fast) var(--ease-ui);
+}
+
+.ut-ziwei-cell:hover {
+  background: var(--bg-surface-hover);
+}
+
+.ut-ziwei-grid[data-has-active="true"] .ut-ziwei-cell:not([data-sanfang]),
+.ut-ziwei-list-grid[data-has-active="true"] .ut-ziwei-cell:not([data-sanfang]) {
+  opacity: 0.72;
+}
+
+.ut-ziwei-cell[data-sanfang="trine"],
+.ut-ziwei-cell[data-sanfang="opposite"] {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 1.5px var(--accent-ring);
+}
+
+.ut-ziwei-cell[data-sanfang="self"] {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+.ut-ziwei-stars-major {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 5px;
+  align-items: center;
+}
+
+.ut-ziwei-star-major {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  line-height: 1.25;
+}
+
+.ut-ziwei-star-bright {
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--ink-tertiary);
+}
+
+.ut-ziwei-stars-aux {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  align-items: center;
+}
+
+.ut-ziwei-star-aux {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 10.5px;
+  line-height: 1.3;
+  color: var(--ink-secondary);
+}
+
+.ut-ziwei-star-aux[data-kind="malefic"] {
+  color: var(--ut-el-fire-ink);
+}
+
+.ut-ziwei-star-aux[data-kind="other"] {
+  color: var(--ink-tertiary);
+}
+
+.ut-ziwei-cell-foot {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 4px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+  margin-top: auto;
+}
+
+.ut-ziwei-branch-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.ut-ziwei-gz {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-secondary);
+  line-height: 1.2;
+}
+
+.ut-ziwei-daxian {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--ink-tertiary);
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+}
+
+.ut-ziwei-palace-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.ut-ziwei-palace-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  white-space: nowrap;
+}
+
+.ut-ziwei-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  height: 15px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.ut-ziwei-badge-ming {
+  background: var(--accent);
+  color: var(--accent-ink);
+}
+
+.ut-ziwei-badge-shen {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-ring);
+}
+
+.ut-ziwei-badge-focus {
+  background: var(--ut-el-earth-bg);
+  color: var(--ut-el-earth-ink);
+  border: 1px solid var(--ut-el-earth-border);
+}
+
+.ut-ziwei-sihua-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 8px;
+  font-size: 11.5px;
+}
+
+.ut-ziwei-sihua-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--ink-secondary);
+  min-width: 0;
+}
+
+.ut-ziwei-sanfang-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11px;
+  color: var(--ink-tertiary);
+}
+
+.ut-ziwei-detail-strip {
+  padding: 9px 11px;
+  border-radius: var(--r-inset);
+  background: var(--bg-subtle);
+  border: 1px solid var(--accent-ring);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+}
+
+/* Narrow / compact responsive fallback for Ziwei so it never overflows horizontally */
+.ut-lens-card[data-compact="true"] .ut-ziwei-cell { padding: 5px; gap: 3px; }
+.ut-lens-card[data-compact="true"] .ut-ziwei-star-major { font-size: 11px; }
+.ut-lens-card[data-compact="true"] .ut-ziwei-star-aux { font-size: 10px; }
+.ut-lens-card[data-compact="true"] .ut-ziwei-palace-name { font-size: 10.5px; }
+
+.ut-ziwei-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ut-ziwei-list-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.ut-ziwei-list .ut-ziwei-center {
+  grid-row: auto;
+  grid-column: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-inset);
+}
+
+.ut-ziwei-list .ut-ziwei-cell {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-inset);
+}
+
+@container ut-lens (max-width: 440px) {
+  .ut-ziwei-cell { padding: 5px 4px; }
+  .ut-ziwei-star-major { font-size: 11px; }
+  .ut-ziwei-palace-name { font-size: 10.5px; }
+  .ut-ziwei-center { padding: 8px; }
+  .ut-ziwei-sihua-grid { grid-template-columns: 1fr; gap: 3px; }
+}
+
+@container ut-lens (max-width: 340px) {
+  .ut-ziwei-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: auto;
+  }
+  .ut-ziwei-grid .ut-ziwei-center {
+    grid-row: 1 !important;
+    grid-column: 1 / -1 !important;
+  }
+  .ut-ziwei-grid .ut-ziwei-cell {
+    grid-row: auto !important;
+    grid-column: auto !important;
+  }
+}
+
+/* ── HexagramCard (Zhouyi / Liuyao) ─────────────────────────────────────────────────────── */
+.ut-hex-stage {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 16px;
+  flex-wrap: wrap;
+  padding: 12px 14px;
+  border-radius: var(--r-inset);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.ut-lens-card[data-compact="true"] .ut-hex-stage {
+  padding: 10px;
+  gap: 10px;
+}
+
+.ut-hex-figure {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.ut-hex-svg {
+  display: block;
+  flex-shrink: 0;
+}
+
+.ut-hex-caption {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ut-hex-name-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ut-hex-name {
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  line-height: 1.3;
+}
+
+.ut-lens-card[data-compact="true"] .ut-hex-name {
+  font-size: 14.5px;
+}
+
+.ut-hex-num {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.ut-hex-trigram {
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.ut-hex-arrow {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  color: var(--ink-tertiary);
+  font-size: 11px;
+  padding: 0 2px;
+}
+
+.ut-hex-quote {
+  padding: 10px 12px;
+  border-left: 2.5px solid var(--accent);
+  background: var(--bg-subtle);
+  border-radius: 0 var(--r-inset) var(--r-inset) 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 13px;
+  line-height: 1.65;
+  color: var(--ink-primary);
+}
+
+.ut-hex-quote-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  margin-right: 6px;
+}
+
+.ut-hex-summary-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--ink-secondary);
+}
+
+.ut-hex-rule {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-ring);
+  padding: 5px 10px;
+  border-radius: var(--r-inset);
+  line-height: 1.5;
+}
+
+.ut-hex-nuclear-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  transition: border-color var(--dur-fast) var(--ease-ui), background-color var(--dur-fast) var(--ease-ui);
+}
+
+.ut-hex-nuclear-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-surface-hover);
+}
+
+.ut-hex-disclosure-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 11px;
+  border-radius: var(--r-inset);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  transition: background-color var(--dur-fast) var(--ease-ui), border-color var(--dur-fast) var(--ease-ui), color var(--dur-fast) var(--ease-ui);
+}
+
+.ut-hex-disclosure-btn:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.ut-hex-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-inset);
+  background: var(--bg-surface);
+}
+
+.ut-hex-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  line-height: 1.45;
+  text-align: left;
+}
+
+.ut-hex-table th {
+  padding: 6px 8px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--ink-tertiary);
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  white-space: nowrap;
+}
+
+.ut-hex-table td {
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+  vertical-align: top;
+  color: var(--ink-primary);
+}
+
+.ut-hex-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.ut-hex-table tr[data-moving="true"] {
+  background: var(--ut-hex-moving-bg);
+}
+
+.ut-hex-table tr[data-moving="true"] td:first-child {
+  box-shadow: inset 2.5px 0 0 var(--ut-hex-moving);
+}
+
+.ut-hex-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px;
+  height: 17px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.ut-hex-mark-shi {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border: 1px solid var(--accent-ring);
+}
+
+.ut-hex-mark-ying {
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+  border: 1px solid var(--border-strong);
+}
+
+.ut-hex-mark-void {
+  background: var(--ut-el-earth-bg);
+  color: var(--ut-el-earth-ink);
+  border: 1px solid var(--ut-el-earth-border);
+}
+
+/* Calm 700ms bottom-to-top ink-stroke cast reveal (6 lines * 90ms stagger + 250ms stroke = 700ms) */
+@keyframes utHexInkReveal {
+  0% {
+    opacity: 0;
+    transform: scaleX(0.18);
+  }
+  100% {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+}
+
+.ut-hex-svg[data-animate-cast="true"] .ut-hex-stroke {
+  transform-box: fill-box;
+  transform-origin: left center;
+  opacity: 0;
+  animation: utHexInkReveal 250ms var(--ease-ui) forwards;
+  animation-delay: var(--hex-delay, 0ms);
+}
+
+/* ── CityPicker & ShichenPicker ─────────────────────────────────────────────────────────── */
+.ut-city-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  position: relative;
+  min-width: 0;
+}
+
+.ut-city-input-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.ut-city-input-icon {
+  position: absolute;
+  left: 10px;
+  color: var(--ink-tertiary);
+  pointer-events: none;
+}
+
+.ut-city-input {
+  width: 100%;
+  padding: 7px 32px 7px 30px;
+  border-radius: var(--r-inset);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-size: 13px;
+  line-height: 1.4;
+  transition: border-color var(--dur-fast) var(--ease-ui), box-shadow var(--dur-fast) var(--ease-ui);
+}
+
+.ut-city-input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+  outline: none;
+}
+
+.ut-city-input:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ut-city-clear-btn {
+  position: absolute;
+  right: 6px;
+  padding: 3px;
+  border: 0;
+  background: transparent;
+  color: var(--ink-tertiary);
+  border-radius: var(--r-micro);
+}
+
+.ut-city-clear-btn:hover {
+  color: var(--ink-primary);
+  background: var(--bg-subtle);
+}
+
+.ut-city-dropdown {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 4px);
+  z-index: 40;
+  max-height: 228px;
+  overflow-y: auto;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--r-inset);
+  box-shadow: var(--shadow-md);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ut-city-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--r-micro);
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  text-align: left;
+  transition: background-color var(--dur-fast) var(--ease-ui);
+}
+
+.ut-city-option:hover,
+.ut-city-option[data-highlighted="true"] {
+  background: var(--accent-soft);
+}
+
+.ut-city-option-meta {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.ut-city-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.ut-city-advanced-panel {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding: 10px;
+  border-radius: var(--r-inset);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.ut-shichen-grid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.ut-shichen-grid[data-compact="true"] {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.ut-shichen-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 5px 4px;
+  border-radius: var(--r-micro);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--ink-primary);
+  font-variant-numeric: tabular-nums;
+  transition: border-color var(--dur-fast) var(--ease-ui), background-color var(--dur-fast) var(--ease-ui);
+}
+
+.ut-shichen-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--bg-surface-hover);
+}
+
+.ut-shichen-btn[data-active="true"] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.ut-shichen-label {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.ut-shichen-range {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--ink-tertiary);
+  line-height: 1.2;
+}
+
+/* ── Strict Reduced-Motion Overrides ────────────────────────────────────────────────────── */
+@media (prefers-reduced-motion: reduce) {
+  .ut-hex-svg[data-animate-cast="true"] .ut-hex-stroke {
+    animation: none !important;
+    opacity: 1 !important;
+    transform: none !important;
+  }
+  .ut-ziwei-cell,
+  .ut-bazi-el-seg,
+  .ut-bazi-dayun-item,
+  .ut-hex-nuclear-chip,
+  .ut-hex-disclosure-btn,
+  .ut-city-input,
+  .ut-city-option,
+  .ut-shichen-btn {
+    transition: none !important;
+  }
+}
+
+:root[data-motion="off"] .ut-hex-svg[data-animate-cast="true"] .ut-hex-stroke {
+  animation: none !important;
+  opacity: 1 !important;
+  transform: none !important;
+}
