@@ -330,9 +330,18 @@ export function statusOf(hub: Pick<Hub, "db" | "startedAt" | "hubKey" | "link">)
     version: VERSION, hub_sha: revision().sha, protocol: { current: PROTOCOL.current, min: PROTOCOL.min },
     hub_key_fingerprint: hub.hubKey.fingerprint, hub_pk: hub.hubKey.publicB64u,
     started_at: hub.startedAt, db_version: hub.db.userVersion(),
-    relay: { enabled: consoleConf().relay.enabled, connected: hub.link.relay?.connected ?? false },
+    relay: relayStatus(hub),
     trace_summary: { blocked: tc.blocked, failed: tc.failed },
   });
+}
+
+/** S7-M2: `remote` only once relay.remote is filled in, so a hub without one reads as it did before. */
+function relayStatus(hub: Pick<Hub, "link">): StatusRes["relay"] {
+  const r = consoleConf().relay;
+  return {
+    enabled: r.enabled, connected: hub.link.relay?.connected ?? false,
+    ...(r.remote.enabled || r.remote.url ? { remote: { enabled: r.remote.enabled, connected: hub.link.remote?.connected ?? false } } : {}),
+  };
 }
 
 /**
@@ -496,7 +505,7 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
     const hub: Hub = {
       h, db, startedAt, admin: undefined as unknown as Server, proxy, outbox, node, dispatcher, runner, api, hubKey, link, nodes, tasks,
       async close() {
-        await link.relay?.close();
+        await Promise.all(link.links().map((l) => l.close()));
         tasks.stopLoop();
         clearInterval(sweeper);
         stopAutoTitle();
@@ -538,14 +547,26 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
 /**
  * 06 「开关」: the link to the relay is off unless console.yaml relay.enabled (turning it on is a widening, config/
  * widening.ts). Read at boot ※: flipping it takes effect on the next start. RELAY_TOKEN stays in secrets.ts memory.
+ * S7-M2: a second link to relay.remote (for the phone), under its own switch and its own RELAY_REMOTE_TOKEN — a
+ * separate token because `ut up` rewrites RELAY_TOKEN for the loopback relay on every start. Off = no socket at all.
  */
 function startRelayLink(hub: Hub) {
   const r = consoleConf().relay;
-  if (!r.enabled) return;
-  const token = secret("RELAY_TOKEN");
-  if (!r.url || !token) { log("link", "relay.enabled but relay.url or RELAY_TOKEN is missing; not connecting"); return; }
-  const relay = new RelayLink({
-    db: hub.db, hubKey: hub.hubKey, url: r.url, token,
+  if (r.enabled) {
+    const token = secret("RELAY_TOKEN");
+    if (!r.url || !token) log("link", "relay.enabled but relay.url or RELAY_TOKEN is missing; not connecting");
+    else (hub.link.relay = relayLink(hub, r.url, token, "main")).start();
+  }
+  if (r.remote.enabled) {
+    const token = secret("RELAY_REMOTE_TOKEN");
+    if (!r.remote.url || !token) log("link", "relay.remote.enabled but relay.remote.url or RELAY_REMOTE_TOKEN is missing; not connecting");
+    else (hub.link.remote = relayLink(hub, r.remote.url, token, "remote")).start();
+  }
+}
+
+function relayLink(hub: Hub, url: string, token: string, label: "main" | "remote"): RelayLink {
+  return new RelayLink({
+    db: hub.db, hubKey: hub.hubKey, url, token, label,
     // a channel's `req` frames: straight to the api dispatcher (it authorizes); the session is the stream's conn
     // a node's channel also carries the hub's requests down (Session.request): it is that node's peer
     handle: (req, caller, conn) => hub.api.dispatch(req, { ...caller, conn, ...(caller.role === "node" ? { peer: conn as unknown as NodePeer } : {}) }),
@@ -556,8 +577,6 @@ function startRelayLink(hub: Hub) {
     },
     onPaired: hub.link.onPaired, onNewIp: hub.link.onNewIp,
   });
-  hub.link.relay = relay;
-  relay.start();
 }
 
 if (import.meta.main) {

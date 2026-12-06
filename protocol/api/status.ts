@@ -12,7 +12,11 @@ export const StatusRes = z.object({
   hub_pk: z.string().optional(),
   started_at: z.number().int(),
   /** W2a: is the link to the relay on (console.yaml relay.enabled) and up right now */
-  relay: z.object({ enabled: z.boolean(), connected: z.boolean() }).optional(),
+  relay: z.object({
+    enabled: z.boolean(), connected: z.boolean(),
+    /** S7-M2: the second, remote relay (console.yaml relay.remote) — for phones while the main one is loopback */
+    remote: z.object({ enabled: z.boolean(), connected: z.boolean() }).optional(),
+  }).optional(),
   db_version: z.number().int(),
   /** #117: active blocked / failed glue-layer action traces (optional additive summary) */
   trace_summary: z.object({

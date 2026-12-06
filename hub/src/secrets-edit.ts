@@ -22,11 +22,11 @@ import { refreshKnown } from "./tools/redact.ts";
  */
 type SecretInfo = z.infer<typeof SecretInfoSchema>;
 
-export const UNSETTABLE: ReadonlySet<string> = new Set(["RELAY_TOKEN"]);
+export const UNSETTABLE: ReadonlySet<string> = new Set(["RELAY_TOKEN", "RELAY_REMOTE_TOKEN"]);
 
 /** Names the hub's code reads directly (not through a config reference). */
 const BUILTIN: Record<string, string> = {
-  RELAY_TOKEN: "relay", FEISHU_APP_ID: "channel:feishu", FEISHU_APP_SECRET: "channel:feishu",
+  RELAY_TOKEN: "relay", RELAY_REMOTE_TOKEN: "relay:remote", FEISHU_APP_ID: "channel:feishu", FEISHU_APP_SECRET: "channel:feishu",
   FCM_PROJECT_ID: "push:fcm", FCM_CLIENT_EMAIL: "push:fcm", FCM_PRIVATE_KEY: "push:fcm",
 };
 

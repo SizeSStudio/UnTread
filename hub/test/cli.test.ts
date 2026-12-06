@@ -16,6 +16,7 @@ test("parseArgs: the commands 03 lists", () => {
   assert.deepEqual(parseArgs(["restore", "--force", "-i", "k", "f"]), { cmd: "restore", file: "f", identity: "k", force: true });
   assert.deepEqual(parseArgs(["pair"]), { cmd: "pair", role: "client" });
   assert.deepEqual(parseArgs(["pair", "--node"]), { cmd: "pair", role: "node" });
+  assert.deepEqual(parseArgs(["pair", "--phone"]), { cmd: "pair", role: "client", phone: true });
   assert.deepEqual(parseArgs(["devices"]), { cmd: "devices" });
   assert.deepEqual(parseArgs(["devices", "rm", "d1"]), { cmd: "devices-rm", id: "d1" });
   assert.equal((parseArgs(["chat"]) as { wave: string }).wave, "W3");
@@ -26,7 +27,7 @@ test("parseArgs: the commands 03 lists", () => {
   assert.deepEqual(parseArgs(["import", "config", "--pick", "--old-home", "/x/home"]), { cmd: "import", sub: "config", oldHome: "/x/home" });
   assert.deepEqual(parseArgs(["import", "status"]), { cmd: "import", sub: "status" });
   for (const bad of [["import"], ["import", "anything"], ["import", "config"], ["import", "plan"], ["import", "run", "--old-db", "/x"], ["import", "plan", "--old-db", "/x", "--days", "0"], ["import", "plan", "--old-db", "/x", "--bogus"]]) assert.throws(() => parseArgs(bad), Usage, bad.join(" "));
-  for (const bad of [["restore", "f"], ["restore"], ["upgrade"], ["devices", "x"], ["pair", "-x"], ["pair", "--node", "--node"], ["devices", "rm"], ["nope"], ["status", "x"]]) assert.throws(() => parseArgs(bad), Usage, bad.join(" "));
+  for (const bad of [["restore", "f"], ["restore"], ["upgrade"], ["devices", "x"], ["pair", "-x"], ["pair", "--node", "--node"], ["pair", "--phone", "--node"], ["devices", "rm"], ["nope"], ["status", "x"]]) assert.throws(() => parseArgs(bad), Usage, bad.join(" "));
   assert.deepEqual(parseArgs([]), { cmd: "help" });
 });
 

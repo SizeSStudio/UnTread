@@ -12,6 +12,14 @@
 - **没做**：任务跑在远端节点时那台机器上的文件读不到（节点 `fs/read` 本来就拒远端），页面写「文件在 <节点> 上，暂不能远程读」；超过上限的文件只说太大；HTML 的相对资源不加载。
 - **设备权限**：App 新增原生依赖 `react-native-webview`、`expo-file-system`（不加新的系统权限）。
 
+### 第二中继：主同时连本机回环中继和 VPS 中继，给手机用（S7-M2，2026-12-05）
+更新 §触6.7、`tech/06-relay.md`「开关」：
+- **`console.yaml` 加 `relay.remote { enabled, url }`**（`hub/src/config/{schemas,load,form-specs,widening}.ts`）：第二个中继，地址规则同 `relay.url`；默认关，打开或改地址算放宽。令牌单独一个 `RELAY_REMOTE_TOKEN`（`ut up` 每次重写 `RELAY_TOKEN`，不能共用），和 `RELAY_TOKEN` 一样客户端改不了、不给插件和 MCP（`own-secrets.ts`、`schemas.ts`、`secrets-edit.ts`）。
+- **主开第二条 `RelayLink`**（`hub/src/main.ts` 中继启动段、`hub/src/link/{service,relay-link}.ts`）：独立的 WS、sid 表和会话；`online`、删设备、关机对两条都做。开关关着时不发起任何连接（`hub/test/link-remote-off.test.ts`）；两条同时在线时各自的设备互不影响、主不在远端中继上时手机收 4404（`hub/test/link-two-relays.test.ts`）。
+- **配对码按设备类型带中继地址**：协议纯加法 `InviteReq.device?: "desktop" | "phone"`、`InviteRes.relay_kind?`、`StatusRes.relay.remote?`；`ut pair --phone`、飞书私聊 `/pair phone`。手机码优先带远端中继，没有就用不是回环的主中继，否则拒绝出码。
+- **部署说明** `deploy/relay/remote-for-phone.md`：VPS 上起只转密文的中继、公网入口、本机打开开关、手机重新配对，全部由我手动做。
+- 动到设备配对和公网入口；默认关，不放宽任何权限。客户端「加一台」还没有选「手机」的入口（`clients/` 另一条线在改），在那之前用 `ut pair --phone` 或 `/pair phone`。
+
 ### 设置 › 主节点 › 加一台：分电脑和手机，手机要远端中继（S5，2026-12-05）
 更新 §触6.7「配对」：
 - **缘由**：设置里只有 VPS 常驻时才有「邀请新设备」，出的码带桌面用的中继；主在 Mac 上时那是回环地址，手机连不上。S7-M2（#211）给主加了给手机用的远端中继，但旧主会把 `device` 字段静默丢掉，照样回一个带回环中继的码。

@@ -32,7 +32,7 @@ import { approvalView, headSeq, inputView, runView, threadView } from "./views.t
 export interface Runs { activeRun(lane: string): string | undefined; stopLane(lane: string): boolean }
 /** The link module's device writes (link/service.ts LinkService). */
 export interface DeviceWrites {
-  invite(role: "client" | "node", by: Actor): InviteRes;
+  invite(role: "client" | "node", by: Actor, device?: "desktop" | "phone"): InviteRes;
   remove(id: string, by: Actor): { name: string; role: string; dropped: number; runs: number; channels: number } | undefined;
   /** errors invite() throws that are the caller's to fix (no relay.url yet): 409 */
   refusal?(e: unknown): string | undefined;
@@ -299,7 +299,7 @@ export function writeRoutes(d: WriteDeps): { method: Req["method"]; path: string
       const b = parse(InviteReq, req.body);
       if (!b) return bad("role 要是 client 或 node");
       if (!d.devices) return bad("no link here", 404);
-      try { return { status: 200, body: d.devices.invite(b.role, actorOf(c.device_id)) }; }
+      try { return { status: 200, body: d.devices.invite(b.role, actorOf(c.device_id), b.device) }; }
       catch (e) { const why = d.devices.refusal?.(e); if (why) return bad(why, 409); throw e; }
     }, (out) => (out.status === 200
       // the pairing code is a secret: never kept in client_ops; a retry is told to ask again ※

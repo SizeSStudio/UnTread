@@ -265,7 +265,11 @@ export const selfMonth = (): "gregorian" | "solar_term" => (obj("self.yaml").mon
 export function consoleConf() {
   const c = obj("console.yaml");
   return {
-    relay: { enabled: c.relay?.enabled === true, url: typeof c.relay?.url === "string" ? (c.relay.url as string) : undefined },
+    relay: {
+      enabled: c.relay?.enabled === true, url: typeof c.relay?.url === "string" ? (c.relay.url as string) : undefined,
+      // S7-M2: the second (remote) relay; off unless its own switch is on, whatever the main one says
+      remote: { enabled: c.relay?.remote?.enabled === true, url: typeof c.relay?.remote?.url === "string" ? (c.relay.remote.url as string) : undefined },
+    },
     mcp_open: c.mcp_open === true,
     mcp_local: c.mcp_local === true,
     fcm: { enabled: c.fcm?.enabled === true },

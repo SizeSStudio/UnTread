@@ -210,3 +210,25 @@ test("#162 mcp.yaml allow_in_jobs defaults to false and parses boolean cleanly",
   assert.equal(cfg.servers.find((s) => s.id === "job-on")?.allow_in_jobs, true);
   useConfigDir(undefined);
 });
+
+test("S7-M2 relay.remote: same URL rules as relay.url, off by default, turning it on or moving it is a widening", () => {
+  const ok = (v: unknown) => parseConfig("console.yaml", { relay: { remote: v } }).success;
+  assert.equal(ok({ enabled: true, url: "wss://relay.example.com/v1/hub" }), true);
+  assert.equal(ok({ enabled: false, url: "ws://127.0.0.1:7841/v1/hub" }), true, "loopback ws:// for tests and smoke");
+  assert.equal(ok({ url: "ws://relay.example.com/v1/hub" }), false, "plain ws:// only to loopback");
+  assert.equal(ok({ url: "wss://relay.example.com/v1/peer" }), false, "must end in /hub");
+  assert.equal(ok({ enabled: "yes" }), false);
+  const dir = tempHome("console-remote").config;
+  useConfigDir(dir);
+  assert.deepEqual(consoleConf().relay.remote, { enabled: false, url: undefined }, "nothing written: off");
+  writeFileSync(join(dir, "console.yaml"), "relay:\n  remote:\n    url: wss://relay.example.com/v1/hub\n");
+  useConfigDir(dir);
+  assert.deepEqual(consoleConf().relay.remote, { enabled: false, url: "wss://relay.example.com/v1/hub" }, "a url alone doesn't turn it on");
+  const w = (b: unknown, a: unknown) => widening("console.yaml", b, a);
+  assert.match(w({}, { relay: { remote: { enabled: true, url: "wss://relay.example.com/v1/hub" } } }).join("\n"), /远端中继/);
+  assert.match(w({ relay: { remote: { enabled: true, url: "wss://a.example.com/v1/hub" } } }, { relay: { remote: { enabled: true, url: "wss://b.example.com/v1/hub" } } }).join("\n"), /远端中继换了地址/);
+  assert.equal(w({}, { relay: { remote: { url: "wss://relay.example.com/v1/hub" } } }).length, 0, "filling the address while off is not a widening");
+  assert.equal(w({ relay: { remote: { enabled: true } } }, { relay: { remote: { enabled: false } } }).length, 0, "turning it off is quiet");
+  // the main relay's checks don't fire for the remote one, and vice versa
+  assert.equal(w({ relay: { enabled: true, url: "ws://127.0.0.1:7840/v1/hub" } }, { relay: { enabled: true, url: "ws://127.0.0.1:7840/v1/hub", remote: { enabled: false } } }).length, 0);
+});
