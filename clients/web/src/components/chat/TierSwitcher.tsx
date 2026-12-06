@@ -94,7 +94,7 @@ export function TierSwitcher({
           data-testid="tier-switcher-trigger"
           disabled={disabled}
           title={`当前档位：${active.label}${active.model ? ` · ${active.model}` : ''}${isAgyHarness ? ' · agy 订阅' : ''}${easeOn ? ' · 省心模式已开' : ''}`}
-          className={`h-8 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-[13px] transition-colors whitespace-nowrap disabled:opacity-50 ${
+          className={`h-8 px-2.5 rounded-lg inline-flex items-center gap-1.5 min-w-0 max-w-full text-sm transition-colors whitespace-nowrap disabled:opacity-50 ${
             open
               ? 'bg-[var(--bg-subtle)] text-[var(--ink-primary)]'
               : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]'
@@ -106,7 +106,7 @@ export function TierSwitcher({
               aria-label="省心模式已开启"
             />
           ) : null}
-          <span className="max-w-[175px] truncate">{compactTriggerText}</span>
+          <span className="min-w-0 max-w-[175px] truncate">{compactTriggerText}</span>
           <Icon
             name="chevronDown"
             size={13}
@@ -160,7 +160,7 @@ export function TierSwitcher({
                       </span>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
-                          <span className="text-[13px] font-medium">{opt.label}</span>
+                          <span className="text-sm font-medium">{opt.label}</span>
                           <span className="font-mono text-xs text-[var(--ink-tertiary)]">{opt.tier}</span>
                         </div>
                         <div className="text-xs text-[var(--ink-tertiary)] truncate mt-0.5">
@@ -184,7 +184,7 @@ export function TierSwitcher({
                     className="w-full px-1.5 py-1.5 rounded-[var(--r-micro)] text-left flex items-center justify-between gap-2 data-[highlighted]:bg-[var(--bg-subtle)] transition-colors outline-none cursor-pointer data-[disabled]:opacity-50 data-[disabled]:cursor-not-allowed"
                   >
                     <div className="min-w-0">
-                      <div className="text-[13px] font-medium text-[var(--ink-primary)]">省心模式</div>
+                      <div className="text-sm font-medium text-[var(--ink-primary)]">省心模式</div>
                       <div className="text-xs text-[var(--ink-tertiary)]">只推必须你拍板的事项，减少打扰</div>
                     </div>
                     <span
@@ -225,7 +225,7 @@ export function TierSwitcher({
           aria-pressed={thinking}
           onClick={() => onToggleThinking(!thinking)}
           title={thinking ? '深度思考已开启（消耗更多推理 Token）' : '点击开启深度思考'}
-          className={`h-8 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-[13px] whitespace-nowrap transition-colors disabled:opacity-50 ${
+          className={`h-8 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-sm whitespace-nowrap transition-colors disabled:opacity-50 ${
             thinking
               ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
               : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]'

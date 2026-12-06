@@ -116,6 +116,7 @@ export function TaskInspector({ id, onSelect }: { id: string; onSelect: (sel: In
           </div>
           <button
             type="button"
+            data-testid="task-waiting-approval-open"
             onClick={() => onSelect({ kind: 'approval', id: task.waiting_approval! })}
             className="ut-btn-primary px-2.5 py-1 text-xs font-medium shrink-0"
           >

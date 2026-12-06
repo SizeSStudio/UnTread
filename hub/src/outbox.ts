@@ -127,6 +127,14 @@ export function toOutlet(db: Db, group: OutletGroup, payload: string, o: { kind?
 
 const MAX_ATTEMPTS = 4;
 const backoff = (attempts: number) => 2 ** attempts * 5_000;   // 10 s, 20 s, 40 s
+/** how often a row parked as awaiting_auth asks its plugin again; the plugin caches its own probe (feishu: 10 s) */
+export const AUTH_RECHECK_MS = 30_000;
+
+/** `awaiting_auth:<code>: …` (channels/types.ts SendResult) → the code; null for any other error */
+export function awaitAuthCode(error: string | null | undefined): string | null {
+  const m = /^awaiting_auth:([a-z_]{1,40})(?::|$)/.exec(String(error ?? ""));
+  return m ? m[1]! : null;
+}
 
 const rowOf = (r: Row): OutboxRow => ({
   id: Number(r.id), approval_id: (r.approval_id as number | null) ?? null, run_id: (r.run_id as string | null) ?? null,
@@ -136,7 +144,8 @@ const rowOf = (r: Row): OutboxRow => ({
   send_by: (r.send_by as number | null) ?? null, attempts: Number(r.attempts),
 });
 
-export type Settled = (row: OutboxRow, status: "sent" | "failed" | "unknown" | "expired" | "unrouted", detail?: string) => void;
+/** awaiting_auth is not final: listeners hear it once, when a row is first parked (not on every recheck) */
+export type Settled = (row: OutboxRow, status: "sent" | "failed" | "unknown" | "expired" | "unrouted" | "awaiting_auth", detail?: string) => void;
 
 function traceTargetOf(row: OutboxRow): { traceId: string; category: TraceCategory; stage: string; approvalId?: number } {
   if (row.approval_id != null) {
@@ -234,8 +243,8 @@ export class Outbox {
   async idle() { while (this.#busy) await new Promise((r) => setTimeout(r, 5)); }
 
   async drain() {
-    const rows = this.db.all("SELECT * FROM outbox WHERE status = 'queued' AND COALESCE(next_try, 0) <= ? ORDER BY id LIMIT 50", Date.now());
-    for (const r of rows) await this.#one(rowOf(r));
+    const rows = this.db.all("SELECT * FROM outbox WHERE status IN ('queued', 'awaiting_auth') AND COALESCE(next_try, 0) <= ? ORDER BY id LIMIT 50", Date.now());
+    for (const r of rows) await this.#one(rowOf(r), r.status === "awaiting_auth");
   }
 
   #settle(row: OutboxRow, status: Parameters<Settled>[1], detail?: string) {
@@ -243,7 +252,8 @@ export class Outbox {
     for (const fn of this.#settled) { try { fn(row, status, detail); } catch { /* listeners never stop delivery */ } }
   }
 
-  async #one(row: OutboxRow) {
+  /** parked = the row sits in awaiting_auth: it is asked again without going through `sending` (no status churn) */
+  async #one(row: OutboxRow, parked = false) {
     const db = this.db;
     const t0 = Date.now();
     const { traceId, category, stage, approvalId } = traceTargetOf(row);
@@ -296,7 +306,10 @@ export class Outbox {
       });
       return this.#settle(row, "unrouted");
     }
-    db.run("UPDATE outbox SET status = 'sending', attempts = attempts + 1 WHERE id = ?", row.id);
+    // a parked row keeps its status while asked again, so a recheck every 30 s doesn't emit approval events; after a
+    // crash mid-send it is asked again with the same idem_key, as recover() does for `sending`
+    if (parked) db.run("UPDATE outbox SET attempts = attempts + 1 WHERE id = ?", row.id);
+    else db.run("UPDATE outbox SET status = 'sending', attempts = attempts + 1 WHERE id = ?", row.id);
     let res: SendResult;
     try { res = await ch.send(row); } catch (e) { res = { ok: false, error: String((e as Error)?.message ?? e), retry: true }; }
     const elapsed = Date.now() - t0;
@@ -317,11 +330,35 @@ export class Outbox {
         ...(isPendingCard ? { blocker_reason: `审批 #${approvalId} 卡片已投递至 ${row.channel}，等待用户决定` } : {}),
         duration_ms: elapsed,
         refs: [...baseRefs, ...(res.msg_id ? [res.msg_id] : [])],
-        detail: { channel: row.channel, kind: row.kind, as_identity: row.as_identity, shadow: !!res.shadow },
+        detail: { channel: row.channel, kind: row.kind, as_identity: row.as_identity, shadow: !!res.shadow, ...(parked ? { resumed_after_auth: true } : {}) },
       });
       return this.#settle(row, "sent");
     }
     const err = res.error.slice(0, 500);
+    if (res.await_auth) {
+      // nothing went out: the attempt doesn't count, the row waits for authorisation and is asked again later
+      const next = Date.now() + AUTH_RECHECK_MS;
+      if (parked) {
+        db.run("UPDATE outbox SET attempts = ?, next_try = ?, error = ? WHERE id = ? AND status = 'awaiting_auth'", row.attempts, next, err, row.id);
+        return;
+      }
+      db.run("UPDATE outbox SET status = 'awaiting_auth', attempts = ?, next_try = ?, error = ? WHERE id = ?", row.attempts, next, err, row.id);
+      log("outbox", "send waits for authorisation", { id: row.id, code: awaitAuthCode(err) });
+      recordTrace(db, {
+        trace_id: traceId,
+        category,
+        actor: row.channel,
+        stage,
+        status: "blocked",
+        summary: `${row.channel} 发信身份未授权，已留置等授权，授权后自动发出`,
+        blocker_reason: `发信身份当前不可用（${awaitAuthCode(err) ?? "auth"}），未发出；授权恢复后按原幂等键自动续发一次`,
+        action_hint: "settings:connectors",
+        duration_ms: elapsed,
+        refs: baseRefs,
+        detail: { channel: row.channel, kind: row.kind, as_identity: row.as_identity, code: awaitAuthCode(err) },
+      });
+      return this.#settle(row, "awaiting_auth", err);
+    }
     const { blocker, hint } = deliveryBlocker(row, err);
     if (res.unknown) {   // §底3.3: it may have gone out; sending again could say it twice
       db.run("UPDATE outbox SET status = 'unknown', error = ? WHERE id = ?", err, row.id);

@@ -25,6 +25,7 @@ import {
   type SpecialistProfile,
 } from '../../lib/sidebar-topology.ts'
 import { displayExecutorHost, isLocalOnlyNodes } from '../../lib/task-capsule.ts'
+import { useWaitingCount } from '../../lib/waiting.ts'
 import { usePersistedBool, type InspectorSelection, type NavTab, type OpenSettingsHandler } from '../../lib/workbench.ts'
 import type { ConnStatusMeta } from './WorkbenchTitlebar.tsx'
 import type { Rec } from '../../../../shared/src/store/store.ts'
@@ -151,6 +152,8 @@ export function WorkbenchSidebar({
   const tasks = useList(store, 'task')
   const runs = useList(store, 'run')
   const pendingApprovals = useList(store, 'approval', (r) => r.data.status === 'pending')
+  // 办事's badge is the one 「等你」 number (lib/waiting.ts): same as the chat dock and 办事 › 等你点头, not just cards
+  const waitingCount = useWaitingCount(store)
 
   const onlineNodesCount = useMemo(() => nodes.filter((n) => n.data.status === 'online').length, [nodes])
   const localOnly = useMemo(() => isLocalOnlyNodes(nodes.map((n) => n.data)), [nodes])
@@ -800,7 +803,7 @@ export function WorkbenchSidebar({
       <nav data-motion-group className="shrink-0 px-2 flex flex-col gap-0.5" aria-label="主导航">
         {NAV_ITEMS.map((item) => {
           const active = activeTab === item.id
-          const badge = item.id === 'work' ? pendingApprovals.length : 0
+          const badge = item.id === 'work' ? waitingCount : 0
           return (
             <button
               key={item.id}
@@ -821,7 +824,11 @@ export function WorkbenchSidebar({
               <Icon name={item.icon} size={15} />
               <span className="flex-1 text-left">{item.label}</span>
               {badge > 0 ? (
-                <span className="px-1.5 py-0.5 rounded-full text-[11px] font-medium ut-num bg-[var(--status-warn)] text-white leading-none">
+                <span
+                  data-testid={`nav-${item.id}-badge`}
+                  title={`等你 ${badge}`}
+                  className="px-1.5 py-0.5 rounded-full text-[11px] font-medium ut-num bg-[var(--status-warn)] text-white leading-none"
+                >
                   {badge}
                 </span>
               ) : (

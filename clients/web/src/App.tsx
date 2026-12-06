@@ -4,6 +4,8 @@ import type { Thread } from '../../../protocol/api/entities.ts'
 import { actions, store, usePairing } from './conn/client.ts'
 import { useList } from './store/hooks.ts'
 import { useAppRuntime, useDesktopNotifications } from './lib/runtime.tsx'
+import { OPEN_SETTINGS_EVENT } from './lib/approvals.ts'
+import { parseActionHint } from './lib/traces.ts'
 import { parseSpecialistsFromForm, type SpecialistProfile } from './lib/sidebar-topology.ts'
 import { useHubGet, type InspectorSelection, type NavTab, type OpenSettingsOpts, type SettingsPane } from './lib/workbench.ts'
 import { AppToaster, TooltipProvider } from './components/ui.tsx'
@@ -172,6 +174,17 @@ function WorkbenchApp() {
     setSettingsPane(pane)
     setActiveTab('settings')
   }, [])
+
+  // A card deep in a list (外发卡「去授权」) asks for a settings pane by its action_hint, without threading a prop
+  // through every view; only hints parseActionHint accepts open anything.
+  useEffect(() => {
+    const onOpen = (e: Event) => {
+      const t = parseActionHint((e as CustomEvent<{ hint?: string }>).detail?.hint)
+      if (t) handleOpenSettings(t.pane, t.configFile ? { configFile: t.configFile } : undefined)
+    }
+    window.addEventListener(OPEN_SETTINGS_EVENT, onOpen)
+    return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen)
+  }, [handleOpenSettings])
 
   return (
     <WorkbenchShell

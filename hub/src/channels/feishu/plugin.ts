@@ -17,7 +17,7 @@ import { contentText, postContent, renderCard, renderSendApprovalCard, type Feis
 import { describeError, sayToLog, type Say } from "./logger.ts";
 import { SdkBackend, parseMentions } from "./sdk.ts";
 import { CardStream, closeOrphanCards } from "./stream.ts";
-import { larkCli, sendAsUser, type Lark } from "./user.ts";
+import { larkCli, sendAsUser, userSendBlocker, userSendBlockOfError, type Lark, type UserSendBlock } from "./user.ts";
 import { Observer } from "./observer.ts";
 import { OWNER_DM_KEY, OWNER_DM_LANE, ownerDmChat } from "./state.ts";
 import { isQuiet, QuietViolation } from "../../import/quiet.ts";
@@ -26,6 +26,14 @@ import { recordTraceAmbient } from "../../audit/traces.ts";
 export { OWNER_DM_KEY, OWNER_DM_LANE, ownerDmChat };
 
 export const CARD_LANE = "card";
+
+const USER_PROBE_MS = 10_000;
+
+/** send-as-me can't go now (no / expired authorisation): the outbox parks it as awaiting_auth (types.ts SendResult) */
+function awaitingAuth(o: OutboxRow, b: UserSendBlock): SendResult {
+  log("feishu", "send as the user waits for authorisation", { outbox: o.id, code: b.code });
+  return { ok: false, error: `awaiting_auth:${b.code}: ${b.detail}`, await_auth: true };
+}
 
 /**
  * 底线 check right before sending in my name: an approval id on the outbox row is not enough. The approval must be an
@@ -228,6 +236,8 @@ export interface FeishuOpts {
   botOpenId?: string;
   /** bounded timeout for fetching a missing topic root message (default 1500 ms) */
   rootFetchTimeoutMs?: number;
+  /** how long a user-identity probe is reused before sending as me (default 10 s; tests use 0) */
+  userProbeMs?: number;
 }
 
 class NoStream implements StreamHandle {
@@ -252,6 +262,7 @@ export class FeishuChannel implements ChannelPlugin {
   #botOpenId?: string;
   #botInfoTried = false;
   #rootChecked = new Set<string>();
+  #userProbe?: { at: number; block: UserSendBlock | null };
   readonly lark: Lark;
 
   constructor(o: FeishuOpts = {}) {
@@ -654,6 +665,15 @@ export class FeishuChannel implements ChannelPlugin {
 
   // ---- send ----
 
+  /** one `lark-cli auth status` per USER_PROBE_MS at most: nine parked cards rechecked together cost one probe */
+  async #userBlocker(): Promise<UserSendBlock | null> {
+    const p = this.#userProbe;
+    if (p && Date.now() - p.at < (this.#o.userProbeMs ?? USER_PROBE_MS)) return p.block;
+    const block = await userSendBlocker(this.lark);
+    this.#userProbe = { at: Date.now(), block };
+    return block;
+  }
+
   render(c: Card): FeishuCard { return renderCard(c); }
 
   async send(o: OutboxRow): Promise<SendResult> {
@@ -672,8 +692,18 @@ export class FeishuChannel implements ChannelPlugin {
         log("feishu", "send as the user refused", { outbox: o.id, err: String((e as Error).message).slice(0, 200) });
         return { ok: false, error: String((e as Error).message), retry: false };
       }
+      // no user identity: park the row instead of burning its attempts; nothing was sent, the outbox asks again later
+      const blocked = await this.#userBlocker();
+      if (blocked) return awaitingAuth(o, blocked);
       // a failure here is retried by the outbox; lark-cli gets the row's idempotency key, so a repeat is dropped
-      return { ok: true, msg_id: (await sendAsUser(this.lark, { chat_id: chat, msg_id: replyTo, in_thread: inThread }, o.payload, o.idem_key)) ?? undefined };
+      try {
+        return { ok: true, msg_id: (await sendAsUser(this.lark, { chat_id: chat, msg_id: replyTo, in_thread: inThread }, o.payload, o.idem_key)) ?? undefined };
+      } catch (e) {
+        const b = userSendBlockOfError(String((e as Error)?.message ?? e));
+        if (!b) throw e;
+        this.#userProbe = { at: Date.now(), block: b };   // don't trust a "ready" probe that the send just contradicted
+        return awaitingAuth(o, b);
+      }
     }
     if (o.kind === "card" && replace) {
       await this.patchCard(replace, cardFor(o.payload));

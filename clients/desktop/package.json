@@ -8,7 +8,7 @@
   "scripts": {
     "install-electron": "node ../node_modules/electron/install.js",
     "build:icon": "node ../scripts/build-icon.ts",
-    "package:mac": "node ../scripts/stage-desktop.ts && electron-packager stage UnTread --platform=darwin --arch=arm64 --icon=assets/icon.icns --out=release --overwrite --prune=false --no-asar --no-osx-sign",
+    "package:mac": "node ../scripts/stage-desktop.ts && electron-packager stage UnTread --platform=darwin --arch=arm64 --icon=assets/icon.icns --extend-info=assets/Info.extend.plist --out=release --overwrite --prune=false --no-asar --no-osx-sign",
     "sign:mac": "node ../scripts/sign-mac.ts",
     "start": "electron .",
     "selftest": "electron . --selftest"

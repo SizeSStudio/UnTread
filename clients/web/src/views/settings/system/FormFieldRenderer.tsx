@@ -19,6 +19,7 @@ import {
   commitWizardEntry,
   deleteMapEntry,
   directErrorForPath,
+  flattensGroup,
   hasSubtreeErrors,
   pathKey,
   readKvEntries,
@@ -35,6 +36,7 @@ import {
   validateMapKey,
   validateWizardStep,
   visibleMapEntries,
+  withLabelPrefix,
 } from '../../../lib/form-renderer.ts'
 import { Icon } from '../../../lib/icons.tsx'
 
@@ -54,6 +56,8 @@ export interface FormFieldRendererProps {
   depth?: number
   hideHeader?: boolean
   collapsibleGroup?: boolean
+  /** settings search target: groups on the way to this dotted path open themselves */
+  focusPk?: string
 }
 
 // A field renders only from the subtree at `path` plus any errors in that subtree. Comparing subtreeErrorsSignature
@@ -69,7 +73,8 @@ function sameField(a: FormFieldRendererProps, b: FormFieldRendererProps): boolea
     a.openWizardSignal !== b.openWizardSignal ||
     a.depth !== b.depth ||
     a.hideHeader !== b.hideHeader ||
-    a.collapsibleGroup !== b.collapsibleGroup
+    a.collapsibleGroup !== b.collapsibleGroup ||
+    a.focusPk !== b.focusPk
   ) {
     return false
   }
@@ -601,6 +606,7 @@ function FormFieldRendererImpl({
   depth = 0,
   hideHeader = false,
   collapsibleGroup = false,
+  focusPk,
 }: FormFieldRendererProps) {
   const val = getAt(rootValues, path)
   const pk = pathKey(path)
@@ -618,6 +624,13 @@ function FormFieldRendererImpl({
   const [inlineMapKey, setInlineMapKey] = useState('')
   const [inlineMapErr, setInlineMapErr] = useState<string | null>(null)
   const prevSignalRef = useRef(openWizardSignal)
+  // Only the groups on the way to the search target get it, so the rest keep their memoised rows.
+  const focusInside = Boolean(focusPk && focusPk.startsWith(`${pk}.`))
+  const childFocus = focusInside ? focusPk : undefined
+
+  useEffect(() => {
+    if (focusInside) setGroupOpen(true)
+  }, [focusInside, focusPk])
 
   useEffect(() => {
     if (openWizardSignal > prevSignalRef.current && field.add?.steps?.length && !effectiveReadonly) {
@@ -639,6 +652,42 @@ function FormFieldRendererImpl({
   if (field.type === 'group' && field.fields) {
     const visibleChildren = field.fields.filter((child) => (showAdvanced || !child.advanced) && visible(child, val, field.fields))
     const allGroupChildren = visibleChildren.length >= 3 && visibleChildren.every((c) => c.type === 'group')
+
+    // 1Z. Third level and deeper: no header, no indent; the fields join the parent's rows as 「组 · 字段」.
+    if (flattensGroup(depth)) {
+      const prefix = field.label ? `${field.label} · ` : ''
+      return (
+        <div data-testid={`ff-field-${pk}`} data-flattened="" className="flex flex-col divide-y divide-[var(--border-subtle)]/70">
+          {/* the group's note stays, as a caption line rather than a header */}
+          {field.help ? (
+            <div className="px-3.5 py-2 text-xs text-[var(--ink-tertiary)] leading-relaxed">
+              {field.label}：{field.help}
+            </div>
+          ) : null}
+          {directErr ? (
+            <div className="px-3.5 py-2">
+              <FieldErrorBanner pk={pk} message={directErr} />
+            </div>
+          ) : null}
+          {visibleChildren.map((child) => (
+            <FormFieldRenderer
+              key={child.key}
+              field={withLabelPrefix(child, prefix)}
+              path={[...path, ...keyPath(child)]}
+              rootValues={rootValues}
+              setRootValues={setRootValues}
+              contextOptions={contextOptions}
+              errors={errors}
+              readonly={effectiveReadonly}
+              showAdvanced={showAdvanced}
+              isNewEntry={isNewEntry}
+              depth={depth}
+              focusPk={childFocus}
+            />
+          ))}
+        </div>
+      )
+    }
 
     // 1A. Section-root group (sole field inside a SettingsSection): unwrap directly so there is no redundant wrapper layer
     if (hideHeader && depth === 0) {
@@ -663,6 +712,7 @@ function FormFieldRendererImpl({
               isNewEntry={isNewEntry}
               depth={0}
               collapsibleGroup={allGroupChildren}
+              focusPk={childFocus}
             />
           ))}
         </div>
@@ -732,6 +782,7 @@ function FormFieldRendererImpl({
                     showAdvanced={showAdvanced}
                     isNewEntry={isNewEntry}
                     depth={depth + 1}
+                    focusPk={childFocus}
                   />
                 ))}
               </div>
@@ -741,16 +792,10 @@ function FormFieldRendererImpl({
       )
     }
 
-    // 1C. Flat inline sub-group (zero nested card, zero cumulative left-rail stacking)
+    // 1C. Flat inline sub-group at the section's top level (depth 0): a header row, no card, no left rail
     return (
       <div data-testid={`ff-field-${pk}`} className="flex flex-col">
-        <div
-          className={
-            depth > 0
-              ? 'px-3.5 pt-3 pb-1 flex flex-col gap-0.5'
-              : 'px-4 pt-3.5 pb-1.5 bg-[var(--bg-subtle)]/35 border-b border-[var(--border-subtle)]/60 flex flex-col gap-0.5'
-          }
-        >
+        <div className="px-4 pt-3.5 pb-1.5 bg-[var(--bg-subtle)]/35 border-b border-[var(--border-subtle)]/60 flex flex-col gap-0.5">
           <div className="text-[13px] font-semibold text-[var(--ink-secondary)]">{field.label}</div>
           {field.help ? <div className="text-xs text-[var(--ink-tertiary)] leading-relaxed">{field.help}</div> : null}
           <FieldErrorBanner pk={pk} message={directErr} />
@@ -769,6 +814,7 @@ function FormFieldRendererImpl({
               showAdvanced={showAdvanced}
               isNewEntry={isNewEntry}
               depth={depth + 1}
+              focusPk={childFocus}
             />
           ))}
         </div>

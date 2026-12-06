@@ -1,29 +1,33 @@
 // Pairing (06 「配对」): paste the link or the v1. code, open a sstudiobot://pair link, or scan it (Android).
 import { useEffect, useState } from 'react'
 import { Pressable, ScrollView, Text, TextInput, View } from 'react-native'
-import { useRouter } from 'expo-router'
+import { useLocalSearchParams, useRouter } from 'expo-router'
 import { defaultName, pair, useConn, usePairing } from '../src/conn/client.ts'
 import { bridge } from '../src/bridge.ts'
 import { device } from '../src/device/device'
-import { onIncomingLink, takeIncomingLink } from '../src/pair/incoming.ts'
+import { clearIncomingLink, onIncomingLink, peekIncomingLink } from '../src/pair/incoming.ts'
+import { afterPair } from '../src/push/itemLink.ts'
 import { Scanner } from '../src/pair/Scanner'
 import { Icon } from '../src/ui/Icon'
 
 export default function Pair() {
   const router = useRouter()
+  // S7-M3: opened from an item link on an unpaired device: once paired, back to that card instead of the main chat
+  const { next } = useLocalSearchParams<{ next?: string }>()
   const s = useConn()
   const paired = usePairing()
-  const [code, setCode] = useState(() => takeIncomingLink() ?? '')
+  const [code, setCode] = useState(() => peekIncomingLink() ?? '')
   const [name, setName] = useState(defaultName)
   const [msg, setMsg] = useState('')
   const [busy, setBusy] = useState(false)
-  useEffect(() => onIncomingLink(() => setCode(takeIncomingLink() ?? '')), [])
-  useEffect(() => { if (busy && s.s === 'live') router.replace('/') }, [busy, s.s, router])
+  useEffect(() => onIncomingLink(setCode), [])
+  useEffect(() => { if (busy && s.s === 'live') router.replace(afterPair(next) as never) }, [busy, s.s, router, next])
   useEffect(() => { if (s.s === 'pair_failed') { setBusy(false); setMsg(`主没收这个码：${s.why}`) } }, [s])
 
   const accept = async (text = code) => {
     setMsg('')
     setBusy(true)
+    clearIncomingLink()
     const r = await pair(text, name).catch((e: unknown) => ({ ok: false as const, error: String((e as Error)?.message ?? e) }))
     if (!r.ok) { setBusy(false); setMsg(r.error) }
     else setMsg('配对中…')

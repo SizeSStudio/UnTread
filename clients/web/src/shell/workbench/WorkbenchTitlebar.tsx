@@ -156,6 +156,7 @@ export function WorkbenchTitlebar({
           <button
             type="button"
             data-testid="conn-status-pill"
+            data-conn={connState.s}
             onClick={() => setDiagOpen((v) => !v)}
             title="查看连接诊断、运行形态与主节点版本"
             className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 hover:border-[var(--border-strong)] text-xs text-[var(--ink-secondary)] transition-colors"

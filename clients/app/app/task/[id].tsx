@@ -17,6 +17,7 @@ import { keyInfo, shouldSend } from '../../src/render/ime.ts'
 import { useEntity, useList, useWrites } from '../../src/store/hooks.ts'
 import { DiffBlob, shaOf } from '../../src/task/DiffBlob.tsx'
 import { agentsOf, can, steerHint, steerOutcome, taskLine } from '../../src/task/status.ts'
+import { STEP_MARK, summarizeSteps } from '../../src/task/steps.ts'
 import { Btn, Refusal, Row } from '../../src/ui/kit.tsx'
 import { useLinkGate } from '../../src/ui/linkGate.tsx'
 import { useViewing } from '../../src/ui/presence.tsx'
@@ -74,6 +75,21 @@ export default function TaskPage() {
   )
 }
 
+/** The executor's live plan (#195): progress in one line, every step under it. */
+function Steps({ t }: { t: Task }) {
+  const s = useMemo(() => summarizeSteps(t.steps), [t.steps])
+  if (!s) return null
+  return (
+    <View testID="task-steps" className="rounded-lg border border-border bg-card px-3 py-2 gap-1">
+      <Text testID="task-steps-line" className="text-foreground text-[13px] font-medium">{s.line}</Text>
+      {s.steps.map((x, i) => (
+        <Text key={i} selectable className={`text-[13px] ${x.status === 'in_progress' ? 'text-foreground' : x.status === 'failed' ? 'text-destructive' : 'text-muted-foreground'}`}
+          style={x.status === 'skipped' ? { textDecorationLine: 'line-through' } : undefined}>{STEP_MARK[x.status]} {x.title}</Text>
+      ))}
+    </View>
+  )
+}
+
 function Head({ t }: { t: Task }) {
   const node = useEntity(store, 'node', t.node ?? undefined)?.data
   const line = taskLine(t, node?.name)
@@ -94,6 +110,7 @@ function Head({ t }: { t: Task }) {
         <Pressable onPress={() => setOpen(!open)}><Text className="text-muted-foreground text-xs">{open ? '收起' : '详情'}</Text></Pressable>
       </Row>
       {line.detail ? <Text selectable testID="task-detail" className="text-muted-foreground text-xs">{line.detail}</Text> : null}
+      <Steps t={t} />
       {t.queued_steers ? <Text testID="task-queued-steers" className="text-muted-foreground text-xs">还有 {t.queued_steers} 句插话排着，下一轮开头交给它</Text> : null}
       <Row wrap>
         {c.stop ? <Btn small label="停这一轮" busy={busy} onPress={() => void actions.stopTask(t.id)} testID="task-stop" /> : null}

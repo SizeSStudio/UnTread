@@ -11,6 +11,7 @@ import { measureConf } from "../config/load.ts";
 import type { Ease, Read } from "../../../protocol/api/push.ts";
 import type { Db, Row } from "../db/db.ts";
 import { localMidnight } from "../time.ts";
+import { deliveryInfo } from "../approvals.ts";
 import { redact, redactDeep } from "../tools/redact.ts";
 
 const PREVIEW = 2048;
@@ -153,7 +154,7 @@ export function approvalView(db: Db, blobs: string, r: Row): Approval {
     context: json(r.context_json), context_blob: blobRef(blobs, r.context_ref), refs: json(r.refs_json), checks: json(r.checks_json),
     expires_at: int(r.expires_at), decided_by: str(r.decided_by), decided_at: int(r.decided_at), decide_note: str(r.decide_note),
     final_text: str(r.final_text), result: str(r.result), matter_id: int(r.matter_id),
-    delivery: out ? { status: String(out.status), error: red(out.error), ts: int(out.ts) } : null,
+    delivery: out ? { status: String(out.status), error: red(out.error), ts: int(out.ts), ...deliveryInfo(str(r.channel), String(out.status), str(out.error)) } : null,
     ts: Number(r.ts),
     snooze: sn?.snooze ?? null,
     snooze_until: sn ? int(sn.not_before) : null,

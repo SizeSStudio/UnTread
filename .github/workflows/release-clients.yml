@@ -103,7 +103,7 @@ jobs:
           retention-days: 7
 
   android:
-    name: debug Android APK
+    name: Android APK (arm64 release)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -141,23 +141,33 @@ jobs:
         run: npm -w app run prebuild
       - name: verify FCM config is absent
         run: test ! -e clients/app/google-services.json
-      - name: build debug APK
+      # A release build: the JS bundle is inside (a debug APK loads it from Metro, so on a phone it showed nothing),
+      # arm64-v8a only (every phone it is for; the four-ABI debug APK was ~300 MB), R8 plus resource shrinking.
+      # Signed with the project's debug key as the Expo template does: installable, not a store signature.
+      - name: build release APK (arm64)
         working-directory: clients/app/android
-        run: ./gradlew assembleDebug --no-daemon --no-parallel
-      - name: name and scan APK
+        run: ./gradlew assembleRelease --no-daemon --no-parallel -PreactNativeArchitectures=arm64-v8a -Pandroid.enableShrinkResourcesInReleaseBuilds=true
+      - name: name, check and scan APK
         env:
           VERSION: ${{ steps.version.outputs.value }}
+          MAX_BYTES: 60000000
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          apk=$(find clients/app/android/app/build/outputs/apk/debug -type f -name '*.apk' -print -quit)
+          apk=$(find clients/app/android/app/build/outputs/apk/release -type f -name '*.apk' -print -quit)
           test -n "$apk"
-          out="artifacts/UnTread-${VERSION}-debug.apk"
+          out="artifacts/UnTread-${VERSION}-arm64.apk"
           cp "$apk" "$out"
+          size=$(wc -c < "$out" | tr -d ' ')
+          echo "APK: $size bytes"
+          if [ "$size" -gt "$MAX_BYTES" ]; then echo "APK is over $MAX_BYTES bytes" >&2; exit 1; fi
+          abis=$(unzip -Z1 "$out" | sed -n 's#^lib/\([^/]*\)/.*#\1#p' | sort -u | tr '\n' ' ')
+          if [ "$abis" != "arm64-v8a " ]; then echo "APK has native libs for: $abis(only arm64-v8a expected)" >&2; exit 1; fi
+          unzip -Z1 "$out" | grep -qx 'assets/index.android.bundle' || { echo "APK has no JS bundle inside" >&2; exit 1; }
           bash scripts/leak-guard.sh --dir clients/app/android/app/build/outputs
           rm -rf artifacts/apk-check
           mkdir -p artifacts/apk-check
-          unzip -q "$out" -d artifacts/apk-check
+          unzip -o -q "$out" -d artifacts/apk-check
           bash scripts/leak-guard.sh --dir artifacts/apk-check
           bash scripts/leak-guard.sh --dir artifacts
       - uses: actions/upload-artifact@v4
@@ -209,5 +219,5 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1 || gh release create "$TAG" --repo "$REPOSITORY" --target "$GITHUB_SHA" --title "UnTread clients $TAG" --notes "Unsigned test-client artifacts with SHA256SUMS.txt for in-app verification. macOS is unsigned and Android is a debug APK."
+          gh release view "$TAG" --repo "$REPOSITORY" >/dev/null 2>&1 || gh release create "$TAG" --repo "$REPOSITORY" --target "$GITHUB_SHA" --title "UnTread clients $TAG" --notes "Unsigned test-client artifacts with SHA256SUMS.txt for in-app verification. macOS is unsigned; Android is an arm64 release APK signed with the public debug key."
           gh release upload "$TAG" --repo "$REPOSITORY" artifacts/*.dmg artifacts/*.apk artifacts/SHA256SUMS.txt --clobber

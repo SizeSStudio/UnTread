@@ -15,6 +15,9 @@ export const taskLane = (id: string) => `task:${id}`;
 /** what a worktree's 清理 button watches */
 export const worktreeRef = (node: string, path: string) => `worktree:${node}:${path}`;
 
+/** what the 「全部重试」 button watches */
+export const RETRY_STUCK_TARGET = "approvals:retry-stuck";
+
 export type Actions = ReturnType<typeof makeActions>;
 
 export function makeActions(w: Writes, store: Store, me: () => string | null, now: () => number = Date.now) {
@@ -113,6 +116,11 @@ export function makeActions(w: Writes, store: Store, me: () => string | null, no
     retryApproval(id: string): Promise<WriteResult> {
       return w.write({ method: "POST", path: `/api/v1/approvals/${enc(id)}/retry`, body: {}, target: refOf("approval", id) });
     },
+    /** 「全部重试」 (S3): the hub re-queues only this batch's approved sends that are not out and may be retried; it
+     *  never approves a card. `ids`: the batch the screen shows (protocol ApprovalsRetryStuckReq, at most 200). */
+    retryStuck(ids: string[]): Promise<WriteResult> {
+      return w.write({ method: "POST", path: "/api/v1/approvals/retry-stuck", body: { ids: ids.slice(0, 200) }, target: RETRY_STUCK_TARGET });
+    },
 
     // ── devices ─────────────────────────────────────────────────────────────────────────────────────────────
     renameDevice(id: string, name: string): Promise<WriteResult> {
@@ -121,8 +129,9 @@ export function makeActions(w: Writes, store: Store, me: () => string | null, no
     removeDevice(id: string): Promise<WriteResult> {
       return w.write({ method: "DELETE", path: `/api/v1/devices/${enc(id)}`, target: refOf("device", id) });
     },
-    invite(): Promise<WriteResult> {
-      return w.write({ method: "POST", path: "/api/v1/devices/invites", body: { role: "client" }, target: "invite" });
+    /** `body` defaults to a desktop code; 加一台 › 手机 passes `{ role, device: "phone" }` (S7-M2 #211, ignored by older hubs). */
+    invite(body: { role: "client"; device?: "phone" } = { role: "client" }): Promise<WriteResult> {
+      return w.write({ method: "POST", path: "/api/v1/devices/invites", body, target: "invite" });
     },
     setPushToken(token: string | null): Promise<WriteResult> {
       return w.write({ method: "PUT", path: "/api/v1/devices/self/push-token", body: { token }, target: "push" });

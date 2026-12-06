@@ -215,6 +215,7 @@ test("POST /api/v1/approvals/:id/retry: full state admission matrix, in-place ou
 test("POST /api/v1/approvals/:id/retry: client_ops idempotency prevents double send & extends expired send_by for Feishu approvedAsSent", async () => {
   const sentCalls: { args: string[]; stdin?: string }[] = [];
   const fakeLark: Lark = async (args, stdin) => {
+    if (args[0] === "auth") return "{}";   // the user-identity probe, not a send
     sentCalls.push({ args, stdin });
     return JSON.stringify({ data: { message_id: "om_user_sent_01" } });
   };

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { z } from 'zod'
 import type { FormPayload } from '../../../../protocol/api/config-form.ts'
-import type { Approval, Input, Item, Thread } from '../../../../protocol/api/entities.ts'
+import type { Input, Item, Thread } from '../../../../protocol/api/entities.ts'
 import type { ModelsRes } from '../../../../protocol/api/itself.ts'
 import type { MorningRes } from '../../../../protocol/api/ledgers.ts'
 import { ThreadItemsRes } from '../../../../protocol/api/read.ts'
@@ -14,11 +14,7 @@ import { SetupBanner, type SetupIssueKind } from '../components/chat/SetupBanner
 import type { SlashCommand } from '../components/chat/SlashPopover.tsx'
 import { DEFAULT_TIER_META, type ChatTier, type TierOption } from '../components/chat/TierSwitcher.tsx'
 import { prepareDraftAttachments, type DraftAttachment } from '../components/chat/attachments.ts'
-import {
-  compareActiveApprovals,
-  isRetainedApproval,
-  useDismissedDeliveries,
-} from '../lib/approvals.ts'
+import { useDismissedDeliveries } from '../lib/approvals.ts'
 import {
   canSteerTaskThread,
   chatDraftStore,
@@ -70,20 +66,7 @@ export function ChatView({
   const laneRuns = useList(store, 'run', (r) => r.data.lane === thread?.lane)
   const nodes = useList(store, 'node')
   const matters = useList(store, 'matter')
-  const allApprovals = useList(store, 'approval')
-  const { dismissed: dismissedDeliveries, dismiss: dismissDelivery } = useDismissedDeliveries()
-
-  const crossLanePendingApprovals = useMemo(() => {
-    const inTimeline = new Set(
-      rows
-        .filter((r) => r.entity === 'approval')
-        .map((r) => (r.rec.data as Approval).id),
-    )
-    return allApprovals
-      .map((r) => r.data)
-      .filter((a) => isRetainedApproval(a, dismissedDeliveries) && !inTimeline.has(a.id))
-      .sort(compareActiveApprovals)
-  }, [allApprovals, dismissedDeliveries, rows])
+  const { dismiss: dismissDelivery } = useDismissedDeliveries()
 
   const activeRun = useMemo(
     () => laneRuns.find((r) => r.data.status === 'running')?.data,
@@ -574,7 +557,7 @@ export function ChatView({
                 </button>
               )}
               {specialistId && !activeSpecialist ? (
-                <span className="px-1.5 py-0.5 rounded-[var(--r-micro)] bg-[var(--status-pending-bg)] text-[var(--status-warn)] text-[11px] shrink-0">
+                <span className="px-1.5 py-0.5 rounded-[var(--r-micro)] bg-[var(--status-pending-bg)] text-[var(--status-warn)] text-xs shrink-0">
                   已停用
                 </span>
               ) : null}
@@ -584,7 +567,7 @@ export function ChatView({
                 <>
                   <span
                     data-testid="specialist-mode-pill"
-                    className={`px-1.5 py-0.5 rounded-[var(--r-micro)] text-[11px] shrink-0 ${
+                    className={`px-1.5 py-0.5 rounded-[var(--r-micro)] text-xs shrink-0 ${
                       activeSpecialist?.readonly === false
                         ? 'bg-[var(--status-pending-bg)] text-[var(--status-warn)]'
                         : 'bg-[var(--bg-subtle)] text-[var(--ink-secondary)]'
@@ -594,7 +577,7 @@ export function ChatView({
                   </span>
                   <span
                     data-testid="specialist-domain-pill"
-                    className="px-1.5 py-0.5 rounded-[var(--r-micro)] bg-[var(--bg-subtle)] text-[11px] text-[var(--ink-tertiary)] shrink-0"
+                    className="px-1.5 py-0.5 rounded-[var(--r-micro)] bg-[var(--bg-subtle)] text-xs text-[var(--ink-tertiary)] shrink-0"
                   >
                     {thread.domain === 'personal' ? '私人域' : '工作域 · 隔离 self/'}
                   </span>
@@ -602,7 +585,7 @@ export function ChatView({
                     type="button"
                     data-testid="specialist-header-config"
                     onClick={() => onOpenSettings('config', { configFile: 'specialists.yaml' })}
-                    className="text-[11px] text-[var(--ink-tertiary)] hover:text-[var(--accent)] transition-colors shrink-0"
+                    className="text-xs text-[var(--ink-tertiary)] hover:text-[var(--accent)] transition-colors shrink-0"
                     title="编辑专项幕僚配置（specialists.yaml）"
                   >
                     配置
@@ -621,7 +604,7 @@ export function ChatView({
           {specialistId && activeSpecialist?.description ? (
             <div
               data-testid="specialist-description-strip"
-              className="px-5 pb-1.5 text-[11.5px] text-[var(--ink-tertiary)] truncate"
+              className="px-5 pb-1.5 text-xs text-[var(--ink-tertiary)] truncate"
             >
               {activeSpecialist.description}
             </div>
@@ -646,7 +629,6 @@ export function ChatView({
 
       {/* Zero-Jump Pending Approval Dock (handle Feishu/node/background approvals without leaving ChatView) */}
       <PendingApprovalDock
-        approvals={crossLanePendingApprovals}
         onSelect={onSelect}
         onDismissDelivery={dismissDelivery}
       />

@@ -19,7 +19,6 @@ import {
   findPrependAnchor,
   segmentKey,
   shouldAdjustScrollForSizeChange,
-  timelineBottomLayout,
 } from '../../lib/chat-timeline.ts'
 import { BrandMark, Icon } from '../../lib/icons.tsx'
 import { capsuleStage, displayExecutorHost, isLocalOnlyNodes } from '../../lib/task-capsule.ts'
@@ -44,6 +43,7 @@ export type ChatTimelineProps = {
   lastOwnerText: string | null
   nextBefore: string | null | undefined
   paging: boolean
+  /** no longer read: the bottom padding follows the composer's measured height, queue included */
   queuedCount?: number
   /** Monotonically incremented by ChatView when user sends a new message so viewport sticks back to bottom. */
   scrollToBottomSeq?: number
@@ -87,7 +87,6 @@ function ChatTimelineViewport({
   lastOwnerText,
   nextBefore,
   paging,
-  queuedCount = 0,
   scrollToBottomSeq = 0,
   missingModels,
   missingProfile,
@@ -361,7 +360,10 @@ function ChatTimelineViewport({
     onLoadOlder()
   }
 
-  const { bottomPadCls, scrollPillBottomCls } = timelineBottomLayout(queuedCount)
+  // The composer floats over the timeline and publishes its height as --composer-h (ChatComposer); 10rem is the
+  // one-line composer, used until it has measured itself.
+  const bottomPadStyle = { paddingBottom: 'max(10rem, calc(var(--composer-h, 0px) + 1rem))' }
+  const scrollPillStyle = { bottom: 'calc(var(--composer-h, 9rem) + 0.5rem)' }
   const isEmpty = rows.length === 0 && live.length === 0
 
   const renderSegment = (seg: ChatTimelineSegment) => {
@@ -495,10 +497,10 @@ function ChatTimelineViewport({
         data-testid="chat-timeline-scroll"
         className="relative flex-1 overflow-y-auto px-5"
       >
-        {/* Keep vertical padding inside a child of contentRef so queuedCount padding changes
+        {/* Keep vertical padding inside a child of contentRef so composer-height padding changes
             update contentRef's contentRect.height and notify use-stick-to-bottom's ResizeObserver. */}
         <div ref={bindContentRef} className="mx-auto w-full max-w-[780px]">
-          <div className={`flex flex-col pt-5 ${bottomPadCls}`}>
+          <div className="flex flex-col pt-5" style={bottomPadStyle}>
             {nextBefore ? (
               <div className="flex justify-center mb-4">
                 <button
@@ -516,7 +518,7 @@ function ChatTimelineViewport({
             {isEmpty ? (
               <div className="py-16 flex flex-col items-center text-center">
                 <BrandMark size={38} />
-                <h2 className="mt-4 text-[18px] font-semibold tracking-tight text-[var(--ink-primary)]">
+                <h2 className="mt-4 text-h2 font-semibold tracking-tight text-[var(--ink-primary)]">
                   {thread?.title || '开始一段清净的对话'}
                 </h2>
                 <p className="mt-1.5 text-xs text-[var(--ink-secondary)] max-w-[420px] leading-relaxed">
@@ -601,7 +603,7 @@ function ChatTimelineViewport({
                   </span>
                 ) : null}
                 {activeRun.model ? (
-                  <span className="font-mono text-[11.5px] opacity-70 truncate max-w-[220px]">
+                  <span className="font-mono text-xs opacity-70 truncate max-w-[220px]">
                     · {activeRun.model}
                   </span>
                 ) : null}
@@ -653,7 +655,7 @@ function ChatTimelineViewport({
 
       {/* Floating Scroll-to-Bottom Pill */}
       {!isAtBottom ? (
-        <div className={`absolute ${scrollPillBottomCls} left-1/2 -translate-x-1/2 z-10`}>
+        <div className="absolute left-1/2 -translate-x-1/2 z-10" style={scrollPillStyle}>
           <button
             type="button"
             data-testid="scroll-to-bottom-pill"

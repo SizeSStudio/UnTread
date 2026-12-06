@@ -6,13 +6,20 @@
   "engines": { "node": ">=24 <25" },
   "scripts": {
     "test": "node --test --test-timeout=120000 'shared/test/*.test.ts' 'app/test/*.test.ts' 'web/test/*.test.ts' 'desktop/test/*.test.ts'",
-    "typecheck": "tsc -p shared/tsconfig.json && tsc -p app/tsconfig.json && tsc -p web/tsconfig.json && tsc -p desktop/tsconfig.json",
+    "typecheck": "tsc -p shared/tsconfig.json && tsc -p app/tsconfig.json && tsc -p web/tsconfig.json && tsc -p desktop/tsconfig.json && tsc -p e2e/tsconfig.json",
     "web": "npm -w web run build",
     "app:web": "npm -w app run export:web",
     "desktop:web": "rm -rf desktop/web && cp -R web/dist desktop/web",
     "desktop": "npm -w desktop start",
     "selftest": "npm -w desktop run selftest",
     "lock-check": "node scripts/lock-check.ts",
-    "bundle-report": "node scripts/bundle-report.ts web/dist"
+    "bundle-report": "node scripts/bundle-report.ts web/dist",
+    "e2e": "npm run web && npm run e2e:test",
+    "e2e:test": "playwright test -c e2e/playwright.config.ts",
+    "e2e:browser": "playwright install chromium",
+    "install:local": "node scripts/install-local.ts"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.2"
   }
 }

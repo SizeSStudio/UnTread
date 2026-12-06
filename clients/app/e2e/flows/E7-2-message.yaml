@@ -1,0 +1,26 @@
+appId: app.sbot.client
+# E7-2 输入"你好"发送 → 消息出现，测试台的流式回复完整显示
+name: E7-2-message
+---
+- runFlow: common/home.yaml
+- tapOn:
+    id: composer-input
+- inputText: 你好
+- tapOn:
+    id: composer-send
+- hideKeyboard
+- extendedWaitUntil:
+    visible:
+      id: input-text
+      text: 你好
+    timeout: 15000
+- runScript:
+    file: scripts/bench.js
+    env:
+      ROUTE: /reply
+      BODY: '{"text":"你好，这是测试台的回复，分几段流过来，最后一段在这里。"}'
+- extendedWaitUntil:
+    visible:
+      text: .*最后一段在这里.*
+    timeout: 15000
+- takeScreenshot: E7-2-reply

@@ -4,7 +4,9 @@
 //
 // Usage:
 //   node scripts/living-refresh.ts [--repo <dir>] [--living-dir <dir>] [--ref origin/main]
-//     [--no-fetch] [--sync-main] [--no-commit] [--notify] [--force]
+//     [--no-fetch] [--sync-main] [--no-commit] [--notify] [--force] [--no-restart]
+//   With --sync-main, launchd hub/node/relay running from this checkout are restarted (when the hub is idle) once
+//   the fast-forward changed code they load; --no-restart or UT_LIVING_NO_RESTART=1 turns that off.
 //   node scripts/living-refresh.ts --install-local [--interval 300] [--no-launchd]
 //   node scripts/living-refresh.ts --uninstall-local
 
@@ -27,6 +29,15 @@ import { scanArchitecture } from "./arch-scan.ts";
 import type { ArchSnapshot } from "./arch-scan.ts";
 import { renderArchHtml } from "./living/arch-html.ts";
 import { renderStoriesHtml } from "./living/stories-html.ts";
+import {
+  launchdHost,
+  launchdIdleProbe,
+  syncServices,
+  type IdleProbe,
+  type RestartEvent,
+  type RestartState,
+  type ServiceHost,
+} from "./living/service-restart.ts";
 import { checkStories } from "./stories-check.ts";
 import type { StoriesReport } from "./stories-check.ts";
 
@@ -44,6 +55,12 @@ export type RefreshOptions = {
   noCommit?: boolean;
   notify?: boolean;
   force?: boolean;
+  /** with syncMain: restart stale launchd daemons (default on; off with false or UT_LIVING_NO_RESTART=1) */
+  restartServices?: boolean;
+  serviceHost?: ServiceHost;
+  idleProbe?: IdleProbe;
+  now?: number;
+  log?: (line: string) => void;
 };
 
 export type RefreshResult = {
@@ -62,6 +79,7 @@ export type RefreshResult = {
   brokenStories: string[];
   fetchWarning: string | null;
   notified: string[];
+  restarts: RestartEvent[];
 };
 
 export type InstallOptions = {
@@ -91,6 +109,8 @@ type RefreshState = {
   touchedNotes: string[];
   driftedStories: string[];
   brokenStories: string[];
+  /** launchd daemons: which commit each running pid loaded, and since when a restart has been deferred */
+  restarts?: RestartState;
 };
 
 type PinsFile = {
@@ -292,6 +312,7 @@ export function refreshLiving(opts: RefreshOptions): RefreshResult {
       brokenStories: [],
       fetchWarning: null,
       notified: [],
+      restarts: [],
     };
   }
 
@@ -319,7 +340,25 @@ export function refreshLiving(opts: RefreshOptions): RefreshResult {
     const shortSha = targetSha.slice(0, 7);
     const displayBranch = deriveDisplayBranch(repoDir, resolvedRef);
 
+    const headBefore = runGit(repoDir, ["rev-parse", "HEAD"]).stdout;
     const syncedMain = opts.syncMain && displayBranch === "main" ? tryFastForwardMain(repoDir, targetSha) : false;
+
+    // Every round, not only the one that fast-forwarded: a restart deferred for a busy hub is retried here.
+    let restarts: RestartEvent[] = [];
+    if (opts.syncMain && opts.restartServices !== false && process.env.UT_LIVING_NO_RESTART !== "1") {
+      const st = readJsonFile<RefreshState>(statePath);
+      const out = syncServices({
+        repoDir,
+        state: st?.restarts ?? {},
+        host: opts.serviceHost ?? launchdHost(),
+        idle: opts.idleProbe ?? launchdIdleProbe,
+        fallbackBaseSha: syncedMain ? headBefore : null,
+        ...(opts.now != null ? { now: opts.now } : {}),
+        ...(opts.log ? { log: opts.log } : {}),
+      });
+      restarts = out.events;
+      writeFileSync(statePath, JSON.stringify({ ...(st ?? {}), restarts: out.state }, null, 2) + "\n", "utf8");
+    }
 
     const prevArch = readJsonFile<{ git?: { sha?: string } }>(join(livingDir, "arch-reality.json"));
     const prevStories = readJsonFile<{ git?: { sha?: string } }>(join(livingDir, "stories-report.json"));
@@ -350,6 +389,7 @@ export function refreshLiving(opts: RefreshOptions): RefreshResult {
         brokenStories: [],
         fetchWarning,
         notified: [],
+        restarts,
       };
     }
 
@@ -471,6 +511,7 @@ export function refreshLiving(opts: RefreshOptions): RefreshResult {
       touchedNotes,
       driftedStories,
       brokenStories,
+      ...(prevState?.restarts ? { restarts: prevState.restarts } : {}),
     };
     writeFileSync(statePath, JSON.stringify(nextState, null, 2) + "\n", "utf8");
 
@@ -524,6 +565,7 @@ export function refreshLiving(opts: RefreshOptions): RefreshResult {
       brokenStories,
       fetchWarning,
       notified,
+      restarts,
     };
   } finally {
     releaseLock(lockPath);
@@ -731,6 +773,7 @@ type CliArgs = {
   noCommit: boolean;
   notify: boolean;
   force: boolean;
+  noRestart: boolean;
   installLocal: boolean;
   uninstallLocal: boolean;
   noLaunchd: boolean;
@@ -746,6 +789,7 @@ function parseCli(argv: string[]): CliArgs {
   let noCommit = false;
   let notify = false;
   let force = false;
+  let noRestart = false;
   let installLocal = false;
   let uninstallLocal = false;
   let noLaunchd = false;
@@ -761,6 +805,7 @@ function parseCli(argv: string[]): CliArgs {
     else if (a === "--no-commit") noCommit = true;
     else if (a === "--notify") notify = true;
     else if (a === "--force") force = true;
+    else if (a === "--no-restart") noRestart = true;
     else if (a === "--install-local") installLocal = true;
     else if (a === "--uninstall-local") uninstallLocal = true;
     else if (a === "--no-launchd") noLaunchd = true;
@@ -778,6 +823,7 @@ function parseCli(argv: string[]): CliArgs {
     noCommit,
     notify,
     force,
+    noRestart,
     installLocal,
     uninstallLocal,
     noLaunchd,
@@ -813,6 +859,7 @@ if (import.meta.main) {
     noCommit: cli.noCommit,
     notify: cli.notify,
     force: cli.force,
+    restartServices: !cli.noRestart,
   });
 
   if (res.fetchWarning) console.error(`living-refresh warn: ${res.fetchWarning}`);

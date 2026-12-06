@@ -48,9 +48,11 @@ export interface OutboxRow {
 /**
  * What send() answers; the outbox acts on it (outbox.ts): ok → sent; unknown → may have gone out, never retried
  * (§底3.3); retry:false → failed for good; otherwise retried with backoff. A throw counts as a retryable failure.
- * shadow = ok but nothing was sent (shadow mode only logged it).
+ * shadow = ok but nothing was sent (shadow mode only logged it). await_auth = nothing was sent because the identity it
+ * must go out as isn't authorised (yet); the outbox parks the row as `awaiting_auth` and asks again later, same row.
+ * Its error starts `awaiting_auth:<code>:` (code e.g. user_auth_missing) so the hub can say why without channel wording.
  */
-export type SendResult = { ok: true; msg_id?: string; shadow?: true } | { ok: false; error: string; retry?: boolean; unknown?: boolean };
+export type SendResult = { ok: true; msg_id?: string; shadow?: true } | { ok: false; error: string; retry?: boolean; unknown?: boolean; await_auth?: true };
 
 /** Channel-neutral card model (03 「approvals」); each plugin renders it its own way. */
 export interface CardOption { id: string; label: string; recommended?: boolean; cost?: string }

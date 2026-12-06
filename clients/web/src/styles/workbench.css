@@ -42,9 +42,11 @@
   --accent-soft: light-dark(rgba(27, 75, 107, 0.09), rgba(99, 172, 224, 0.14));
   --accent-ring: light-dark(rgba(27, 75, 107, 0.24), rgba(99, 172, 224, 0.30));
 
-  --user-bubble-bg: light-dark(#1b4b6b, #1d364a);
-  --user-bubble-ink: light-dark(#f7fafc, #eef2f6);
-  --user-bubble-border: light-dark(rgba(27, 75, 107, 0.18), rgba(99, 172, 224, 0.24));
+  /* My messages are a quiet raised surface, not a filled accent block: the reply is what I read, and a solid
+     indigo bubble was the loudest thing on the page (S2). */
+  --user-bubble-bg: light-dark(#ffffff, #1b222a);
+  --user-bubble-ink: var(--ink-primary);
+  --user-bubble-border: light-dark(rgba(20, 36, 48, 0.10), rgba(255, 255, 255, 0.08));
 
   --status-online: light-dark(#2e7d63, #4da88a);
   --status-ok: light-dark(#2e7d63, #4da88a);
@@ -93,14 +95,52 @@
 
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
-/* Keep root html at standard 16px so Tailwind rem utilities (text-xs=12px, text-sm=14px) and 4px spacing scale render accurately,
-   and scale the whole interface smoothly with the user's font-size preference. */
-:root { font-size: 16px; --text-body-size: 15px; --msg-gap: 0.5rem; }
-:root[data-font-size="compact"] { font-size: 15px; --text-body-size: 14px; }
-:root[data-font-size="default"] { font-size: 16px; --text-body-size: 15px; }
-:root[data-font-size="comfortable"] { font-size: 17px; --text-body-size: 16.5px; }
+/* Type scale (S2). A few semantic steps instead of per-component pixel values, and the 字号 preference moves all of
+   them together. The tokens are pixels so a step means the same everywhere; the root size still follows the
+   preference (15/16/17px) so rem spacing breathes with it, as before.
+     --fs-chat  conversation text: messages, composer             (default 16, never under 15)
+     --fs-ui    controls and secondary prose (Tailwind text-sm)   (default 14)
+     --fs-meta  meta, labels, timestamps (Tailwind text-xs)       (default 13, never under 12)
+     --fs-code  code blocks and tool arguments                    (default 13)
+   text-xs / text-sm are remapped onto these, so the many existing text-xs uses grow with the default and follow
+   the preference; text-chat / text-code are the new chat-only utilities (see @theme below). */
+:root {
+  font-size: 16px;
+  --fs-chat: 16px; --fs-ui: 14px; --fs-meta: 13px; --fs-code: 13px;
+  --fs-h1: 20px; --fs-h2: 18px; --fs-h3: 16px;
+  --msg-gap: 0.5rem;
+}
+:root[data-font-size="compact"] {
+  font-size: 15px;
+  --fs-chat: 15px; --fs-ui: 13px; --fs-meta: 12px; --fs-code: 12.5px;
+  --fs-h1: 18px; --fs-h2: 16.5px; --fs-h3: 15px;
+}
+:root[data-font-size="comfortable"] {
+  font-size: 17px;
+  --fs-chat: 17.5px; --fs-ui: 15px; --fs-meta: 14px; --fs-code: 14px;
+  --fs-h1: 22px; --fs-h2: 19.5px; --fs-h3: 17.5px;
+}
+/* kept for callers outside the chat area that still read it */
+:root { --text-body-size: var(--fs-chat); }
 :root[data-density="compact"] { --msg-gap: 0.25rem; }
 :root[data-density="comfortable"] { --msg-gap: 0.625rem; }
+
+@theme inline {
+  --text-xs: var(--fs-meta);
+  --text-xs--line-height: 1.5;
+  --text-sm: var(--fs-ui);
+  --text-sm--line-height: 1.55;
+  --text-chat: var(--fs-chat);
+  --text-chat--line-height: 1.7;
+  --text-code: var(--fs-code);
+  --text-code--line-height: 1.6;
+  --text-h1: var(--fs-h1);
+  --text-h1--line-height: 1.4;
+  --text-h2: var(--fs-h2);
+  --text-h2--line-height: 1.45;
+  --text-h3: var(--fs-h3);
+  --text-h3--line-height: 1.5;
+}
 
 @layer base {
   html, body, #root {
@@ -117,7 +157,7 @@
   }
 
   body, #root {
-    font-size: 0.875rem;
+    font-size: var(--fs-ui);
   }
 
   ::selection { background: var(--selection-bg); }
@@ -204,7 +244,7 @@
   align-items: center;
   justify-content: center;
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: max(12px, calc(var(--fs-meta) - 1px));
   line-height: 1;
   padding: 3px 6px;
   border-radius: 5px;
@@ -449,6 +489,13 @@ dialog.ut-dialog::backdrop {
   0% { transform: scale(0.9); opacity: 0.55; }
   70% { transform: scale(2.1); opacity: 0; }
   100% { transform: scale(2.1); opacity: 0; }
+}
+
+/* Settings search: the field a search result led to, marked for a moment (ConfigPane sets and clears the attribute) */
+[data-search-hit] {
+  background: var(--accent-soft);
+  box-shadow: inset 3px 0 0 var(--accent);
+  transition: background-color var(--dur-slow) ease;
 }
 
 /* Subtle porcelain-slate scrollbars */

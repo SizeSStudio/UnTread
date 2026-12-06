@@ -1,0 +1,53 @@
+appId: app.sbot.client
+# E7-4 测试台停掉 hub → 显示"主不在线"；离线发一条 → 恢复 hub → 消息只出现一次
+name: E7-4-offline
+---
+- runFlow: common/home.yaml
+- runScript:
+    file: scripts/bench.js
+    env:
+      ROUTE: /offline
+      BODY: '{"on":true}'
+- extendedWaitUntil:
+    visible:
+      id: hub-offline
+    timeout: 30000
+- assertVisible:
+    id: conn-pill-text
+    text: 主不在线
+- tapOn:
+    id: composer-input
+- inputText: 离线时写的一条
+- tapOn:
+    id: composer-send
+- hideKeyboard
+- extendedWaitUntil:
+    visible:
+      text: .*主不在线，上线后补发.*
+    timeout: 10000
+- takeScreenshot: E7-4-offline
+- runScript:
+    file: scripts/bench.js
+    env:
+      ROUTE: /offline
+      BODY: '{"on":false}'
+- tapOn:
+    id: conn-action
+    optional: true
+- extendedWaitUntil:
+    visible:
+      id: conn-pill-text
+      text: 在线
+    timeout: 60000
+- extendedWaitUntil:
+    notVisible:
+      text: .*上线后补发.*
+    timeout: 15000
+- assertVisible:
+    id: input-text
+    text: 离线时写的一条
+# resent once with the same client_op_id: exactly one bubble, not two
+- assertNotVisible:
+    text: 离线时写的一条
+    index: 1
+- takeScreenshot: E7-4-back

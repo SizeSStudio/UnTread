@@ -1,0 +1,29 @@
+appId: app.sbot.client
+# E7-1 打开配对链接 → 进入主对话，显示已连接
+name: E7-1-pair
+---
+- launchApp:
+    clearState: true
+# tapped from outside with the app closed (a cold start: the link is the launch intent)
+- stopApp
+- openLink: ${LINK}
+# the link opens the pair screen with the code filled in
+- extendedWaitUntil:
+    visible:
+      id: pair-input
+      text: (untread|sstudiobot)://pair#v1\..*
+    timeout: 30000
+- tapOn:
+    id: pair-accept
+- extendedWaitUntil:
+    visible:
+      id: first-screen
+    timeout: 30000
+- extendedWaitUntil:
+    visible:
+      id: conn-pill-text
+      text: 在线
+    timeout: 30000
+- assertVisible:
+    id: composer-input
+- takeScreenshot: E7-1-paired

@@ -50,7 +50,7 @@ export interface LocalImageRoute { method: Req["method"]; path: string; fn: Rout
 
 const bad = (error: string, status = 400): Out => ({ status, body: { error } });
 
-const EXT_TO_MIME: Readonly<Record<string, LocalImageMime>> = {
+export const EXT_TO_MIME: Readonly<Record<string, LocalImageMime>> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
@@ -164,12 +164,12 @@ function addHubDeniedRoots(denied: Set<string>, hubRoot: string, explicit?: Part
   }
 }
 
-interface PolicyRoots {
+export interface PolicyRoots {
   allowed: string[];
   denied: string[];
 }
 
-function buildPolicyRoots(d: LocalImageDeps): PolicyRoots {
+export function buildPolicyRoots(d: Pick<LocalImageDeps, "blobs" | "home" | "envDirs">): PolicyRoots {
   const userHome = resolve(d.envDirs?.homedir ?? osHomedir());
   const sysTmp = resolve(d.envDirs?.tmpdir ?? osTmpdir());
 
@@ -251,13 +251,13 @@ function hitsDeniedRule(targetPath: string, deniedRoots: readonly string[]): boo
   return false;
 }
 
-function isPathAllowed(targetPath: string, policy: PolicyRoots): boolean {
+export function isPathAllowed(targetPath: string, policy: PolicyRoots): boolean {
   if (!policy.allowed.some((root) => isInsideAllowedDir(targetPath, root))) return false;
   if (hitsDeniedRule(targetPath, policy.denied)) return false;
   return true;
 }
 
-function readExact(fd: number, len: number, position: number): Buffer {
+export function readExact(fd: number, len: number, position: number): Buffer {
   const buf = Buffer.allocUnsafe(len);
   let done = 0;
   while (done < len) {
@@ -268,7 +268,7 @@ function readExact(fd: number, len: number, position: number): Buffer {
   return done === len ? buf : buf.subarray(0, done);
 }
 
-function detectRasterMime(buf: Buffer): LocalImageMime | null {
+export function detectRasterMime(buf: Buffer): LocalImageMime | null {
   if (
     buf.length >= 8 &&
     buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
@@ -412,9 +412,10 @@ export function validateSafeSvg(buf: Buffer): boolean {
   return true;
 }
 
-function verifyCaller(d: LocalImageDeps, caller: Caller): Out | null {
+/** Shared with local-file.ts: `what` only changes the wording of the refusals. */
+export function verifyCaller(d: Pick<LocalImageDeps, "db" | "strictDevices">, caller: Caller, what = "本地图片"): Out | null {
   if (caller.role !== "client" || !caller.device_id) {
-    return bad("无权访问本地图片", 403);
+    return bad(`无权访问${what}`, 403);
   }
   if (caller.device_id === "cli") return null;
 
@@ -424,12 +425,12 @@ function verifyCaller(d: LocalImageDeps, caller: Caller): Out | null {
   );
   if (dev) {
     if (dev.removed_at !== null || dev.role !== "client") {
-      return bad("设备无权访问本地图片", 403);
+      return bad(`设备无权访问${what}`, 403);
     }
     return null;
   }
   if (d.strictDevices === true || d.db.one<{ ok: number }>("SELECT 1 AS ok FROM devices LIMIT 1") !== undefined) {
-    return bad("未配对设备无权访问本地图片", 403);
+    return bad(`未配对设备无权访问${what}`, 403);
   }
   return null;
 }

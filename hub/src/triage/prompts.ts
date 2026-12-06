@@ -10,6 +10,7 @@ import { localStamp } from "../time.ts";
 import { ownerFeishu, ownerName } from "../ledgers/conf.ts";
 import { rootId } from "../ledgers/matters.ts";
 import { LEVEL_ZH } from "../ledgers/events.ts";
+import { placeName, scrubIds, senderName } from "./names.ts";
 import { tunedRaw, tunedSection } from "../memory/tuning.ts";
 
 export const ACTIONS = ["ignore", "archive", "notify", "draft", "escalate"];
@@ -137,7 +138,7 @@ const MSG_TYPE_ZH: Record<string, string> = {
  * matters / topics block (events.ts): live state, so replay leaves it out and compares prompts on the messages alone.
  */
 export function triageUserText(chat: string, ctx: Msg[], todo: Msg[], owner = ownerFeishu(), extra = ""): string {
-  const who = (r: Msg) => r.sender_kind === "owner" ? `${ownerName()}（他本人）` : `${fenced(rawOf(r).sender_name ?? "?")}${r.sender_kind === "bot" ? "（机器人）" : ""}`;
+  const who = (r: Msg) => r.sender_kind === "owner" ? `${ownerName()}（他本人）` : `${fenced(senderName(r) ?? "?")}${r.sender_kind === "bot" ? "（机器人）" : ""}`;
   const to = (r: Msg) => {
     const a = addressOf(r, owner);
     return a.me ? " [@我]" : a.others.length ? ` [@别人：${a.others.map((o) => fenced(o.bot ? `${o.name}（机器人）` : o.name)).join("、")}]` : "";
@@ -153,7 +154,8 @@ export function triageUserText(chat: string, ctx: Msg[], todo: Msg[], owner = ow
   };
   const typeOf = (r: Msg) => { const t = MSG_TYPE_ZH[String(rawOf(r).msg_type ?? "")]; return t ? `〔${t}〕` : ""; };
   const line = (r: Msg, i?: number) => `${i === undefined ? "" : `[${i}] `}${localStamp(r.ts).slice(11)} ${who(r)}：${quoted(r)}${typeOf(r)}${fenced(String(r.text).slice(0, 500))}${to(r)}`;
-  return `${placeLabel(todo[0]!)}：${rawOf(todo[0]!).chat_name ?? chat}\n\n之前的消息（参考）：\n<untrusted>\n${ctx.map((r) => line(r)).join("\n") || "（无）"}\n</untrusted>\n\n新消息：\n<untrusted>\n${todo.map((r, i) => line(r, i)).join("\n")}\n</untrusted>${extra ? `\n\n${extra}` : ""}`;
+  // S4: the place by name (「未命名群聊」 when unknown), never its id: a model shown an id echoes it into what he reads
+  return `${placeLabel(todo[0]!)}：${fenced(placeName(chat, todo[0]!.surface, rawOf(todo[0]!).chat_name))}\n\n之前的消息（参考）：\n<untrusted>\n${ctx.map((r) => line(r)).join("\n") || "（无）"}\n</untrusted>\n\n新消息：\n<untrusted>\n${todo.map((r, i) => line(r, i)).join("\n")}\n</untrusted>${extra ? `\n\n${extra}` : ""}`;
 }
 /** the messages Triage saw before `firstTs` in this chat (context rows), as classify picks them */
 export const triageContext = (chat: string, firstTs: number) =>
@@ -303,10 +305,12 @@ export function buildNoticeBatch(rows: Msg[], now = Date.now()): NoticeBatch {
       : e.state === "dropped" ? "dropped"
       : approvalId != null ? "drafted"
       : "open";
-    const place = String(e.place ?? raw.chat_name ?? "?").trim() || "?";
-    const actor = String(e.actor ?? raw.sender_name ?? "").trim() || undefined;
-    const summary = cleanClip(e.summary || latestMsg?.triage_note || latestMsg?.text || "", 200);
-    const excerpt = latestMsg?.text ? cleanClip(latestMsg.text, 240) : undefined;
+    // S4: names, never raw ids — the event path stores no chat / sender name, and a summary can echo an id
+    const where = { chat: chatId, surface };
+    const place = placeName(chatId, surface, e.place ?? raw.chat_name);
+    const actor = scrubIds(String(e.actor ?? "").trim() || (latestMsg && latestMsg.sender_kind !== "owner" ? senderName(latestMsg) ?? "" : ""), where) || undefined;
+    const summary = cleanClip(scrubIds(e.summary || latestMsg?.triage_note || latestMsg?.text || "", where), 200);
+    const excerpt = latestMsg?.text ? cleanClip(scrubIds(latestMsg.text, where), 240) || undefined : undefined;
     const link = typeof e.link === "string" && e.link ? e.link : (typeof raw.link === "string" && raw.link ? raw.link : undefined);
     items.push({
       key: `e:${eid}`,
@@ -339,10 +343,11 @@ export function buildNoticeBatch(rows: Msg[], now = Date.now()): NoticeBatch {
     const canDraft = surface === "feishu:group" || surface === "feishu:p2p";
     const approvalId = existingSendApproval(msgId);
     const level = atMeOf(r) ? "reply" : "fyi";
-    const place = String(raw.chat_name ?? "?").trim() || "?";
-    const actor = typeof raw.sender_name === "string" && raw.sender_name.trim() ? raw.sender_name.trim() : undefined;
-    const summary = cleanClip(r.triage_note || r.text, 200);
-    const excerpt = cleanClip(r.text, 240) || undefined;
+    const where = { chat: r.chat_id, surface };
+    const place = placeName(r.chat_id, surface, raw.chat_name);
+    const actor = senderName(r);
+    const summary = cleanClip(scrubIds(r.triage_note || r.text, where), 200);
+    const excerpt = cleanClip(scrubIds(r.text, where), 240) || undefined;
     const link = typeof raw.link === "string" && raw.link ? raw.link : undefined;
     items.push({
       key: `m:${msgId}`,
@@ -387,6 +392,9 @@ export function buildNoticeBatch(rows: Msg[], now = Date.now()): NoticeBatch {
 }
 
 
+/** S4: what happens after he answers (§读2.5 怎么关); the card says the same (`AFTER_REPLY_HINT`, cards.ts) */
+export const AFTER_REPLY_TEXT = "回完不用回来说：在飞书里直接回复，这件会自动关掉。";
+
 /**
  * One notice for a batch of notify messages (§读2.5): one line per event, asks first, grouped by matter / topic so the
  * same thing said in three chats reads as one thing. Messages without an event (older rows) keep the old line.
@@ -395,7 +403,7 @@ export function noticeText(rows: Msg[]): string {
   const evIds = [...new Set(rows.map((r) => r.event_id).filter(Boolean))];
   const evs = evIds.length ? all(`SELECT e.*, m.title FROM events e LEFT JOIN matters m ON m.id=e.matter_id WHERE e.id IN (${evIds.map(() => "?").join(",")})`, ...evIds) : [];
   const open = (l: string) => l === "reply" || l === "decide";
-  const evLine = (e: Msg) => `- ${localStamp(e.ts).slice(11)} 「${e.place ?? "?"}」${e.actor ? `${e.actor}：` : ""}${e.summary}${e.level !== "fyi" ? `〔${LEVEL_ZH[e.level]}〕` : ""}${e.state === "done" ? "（你已回）" : ""}${e.link ? ` [打开](${e.link})` : ""}`;
+  const evLine = (e: Msg) => `- ${localStamp(e.ts).slice(11)} 「${placeName(e.place_id, undefined, e.place)}」${e.actor ? `${scrubIds(e.actor)}：` : ""}${scrubIds(e.summary, { chat: e.place_id })}${e.level !== "fyi" ? `〔${LEVEL_ZH[e.level]}〕` : ""}${e.state === "done" ? "（你已回）" : ""}${e.link ? ` [打开](${e.link})` : ""}`;
   const groups = new Map<string, Msg[]>();
   for (const e of evs.sort((a, b) => Number(open(b.level)) - Number(open(a.level)) || a.ts - b.ts)) {
     const root = e.matter_id ? rootId(e.matter_id) ?? e.matter_id : null;   // 子事 read under their 主线
@@ -406,10 +414,10 @@ export function noticeText(rows: Msg[]): string {
   for (const [k, es] of groups) if (k) blocks.push(`${k}\n${es.map(evLine).join("\n")}`);
   const loose = [...(groups.get("") ?? []).map(evLine), ...rows.filter((r) => !r.event_id).map((r) => {
     const raw = rawOf(r);
-    return `- ${localStamp(r.ts).slice(11)} 「${raw.chat_name ?? "?"}」${raw.sender_name ?? "?"}：${r.triage_note || String(r.text).slice(0, 80)}${raw.link ? ` [打开](${raw.link})` : ""}`;
+    return `- ${localStamp(r.ts).slice(11)} 「${placeName(r.chat_id, r.surface, raw.chat_name)}」${senderName(r) ?? "某人"}：${scrubIds(r.triage_note || String(r.text).slice(0, 80), { chat: r.chat_id, surface: r.surface })}${raw.link ? ` [打开](${raw.link})` : ""}`;
   })];
   if (loose.length) blocks.push(`${blocks.length ? "**其它**\n" : ""}${loose.join("\n")}`);
   const asks = evs.filter((e) => open(e.level) && e.state === "open").length;
   const n = evs.length + rows.filter((r) => !r.event_id).length;
-  return `**有 ${n} 件你可能要知道的**${asks ? `（要你回 / 拍板 ${asks}）` : ""}\n${blocks.join("\n\n")}`;
+  return `**有 ${n} 件你可能要知道的**${asks ? `（要你回 / 拍板 ${asks}）` : ""}\n${blocks.join("\n\n")}${asks ? `\n\n${AFTER_REPLY_TEXT}` : ""}`;
 }

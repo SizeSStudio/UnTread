@@ -4,13 +4,14 @@ import { useMemo } from 'react'
 import { Link, useRouter } from 'expo-router'
 import { Pressable, Text, useWindowDimensions, View } from 'react-native'
 import { bridge } from '../../src/bridge.ts'
-import { store, useConn, usePairing } from '../../src/conn/client.ts'
+import { store, useConn, useHubPresence, usePairing } from '../../src/conn/client.ts'
 import { Composer } from '../../src/chat/Composer.tsx'
 import { Timeline } from '../../src/chat/Timeline.tsx'
 import { useList } from '../../src/store/hooks.ts'
 import { BrandMark } from '../../src/ui/BrandMark'
 import { DESKTOP_BREAKPOINT } from '../../src/ui/DesktopShell.tsx'
 import { Icon } from '../../src/ui/Icon'
+import { KeyboardRoom } from '../../src/ui/KeyboardRoom.tsx'
 import { useViewing } from '../../src/ui/presence.tsx'
 
 const MAIN = 'console:main'
@@ -74,7 +75,10 @@ export default function Chat() {
   const main = threads.find((t) => t.data.lane === MAIN)
   useViewing(main ? `thread:${main.data.id}` : null)
 
+  const hub = useHubPresence()
   const live = connState.s === 'live'
+  const pill = live ? { dot: 'bg-success', text: '在线' } : hub.offline ? { dot: 'bg-destructive', text: '主不在线' }
+    : connState.s === 'sync' ? { dot: 'bg-warning', text: '同步中' } : { dot: 'bg-warning', text: '连接中' }
 
   return (
     <View testID="first-screen" className="flex-1 bg-background">
@@ -84,9 +88,9 @@ export default function Chat() {
           {!isDesktop ? <BrandMark size={24} /> : null}
           <Text className="text-foreground text-[15px] font-semibold tracking-tight">主对话</Text>
           {paired ? (
-            <View className="flex-row items-center gap-1.5 px-2 py-0.5 rounded-md bg-secondary">
-              <View className={`w-1.5 h-1.5 rounded-full ${live ? 'bg-success' : 'bg-warning'}`} />
-              <Text className="text-muted-foreground text-[11px]">{live ? '在线' : '同步中'}</Text>
+            <View testID="conn-pill" className="flex-row items-center gap-1.5 px-2 py-0.5 rounded-md bg-secondary">
+              <View className={`w-1.5 h-1.5 rounded-full ${pill.dot}`} />
+              <Text testID="conn-pill-text" className="text-muted-foreground text-xs">{pill.text}</Text>
             </View>
           ) : null}
         </View>
@@ -122,10 +126,10 @@ export default function Chat() {
       {!paired && !main ? (
         <UnpairedWelcome />
       ) : (
-        <>
+        <KeyboardRoom>
           <Timeline lane={MAIN} threadId={main?.data.id} />
           {main ? <Composer thread={main.data} /> : null}
-        </>
+        </KeyboardRoom>
       )}
     </View>
   )

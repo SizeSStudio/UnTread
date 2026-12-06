@@ -9,6 +9,7 @@ import { Timeline } from '../../src/chat/Timeline.tsx'
 import { useEntity, useWrites } from '../../src/store/hooks.ts'
 import { Btn, Refusal, Row } from '../../src/ui/kit.tsx'
 import { useViewing } from '../../src/ui/presence.tsx'
+import { KeyboardRoom } from '../../src/ui/KeyboardRoom.tsx'
 
 export default function Thread() {
   const { id } = useLocalSearchParams<{ id: string }>()
@@ -45,10 +46,10 @@ export default function Thread() {
       </View>
       <View className="px-3"><Refusal op={refusal} onDismiss={(oid) => writes.dismiss(oid)} /></View>
       {d ? (
-        <>
+        <KeyboardRoom>
           <Timeline lane={d.lane} threadId={d.id} />
           <Composer thread={d} />
-        </>
+        </KeyboardRoom>
       ) : <Text className="text-muted-foreground p-6">没有这个线程（或者还没同步到）</Text>}
     </View>
   )

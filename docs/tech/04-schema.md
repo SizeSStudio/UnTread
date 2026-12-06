@@ -259,7 +259,7 @@ CREATE TABLE outbox(
   as_identity TEXT NOT NULL DEFAULT 'bot', -- bot|user
   target_json TEXT NOT NULL,         -- {surface, chat_id, thread_id?, …}
   payload TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'queued', -- queued|streaming|sending|sent|failed|unknown|expired|unrouted（streaming 照 card.ts；unrouted = 没有在跑的渠道插件）
+  status TEXT NOT NULL DEFAULT 'queued', -- queued|streaming|sending|sent|failed|unknown|expired|unrouted|awaiting_auth（streaming 照 card.ts；unrouted = 没有在跑的渠道插件；awaiting_auth = 要用的身份没授权，没发，等授权后原行续发，error 以 `awaiting_auth:<code>:` 开头）
   attempts INTEGER NOT NULL DEFAULT 0,
   idem_key TEXT UNIQUE,
   send_by INTEGER, next_try INTEGER,

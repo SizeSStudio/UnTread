@@ -34,6 +34,41 @@ export const ApprovalsQuery = z.object({ status: z.string().optional() });
 export const ApprovalsRes = z.object({ seq, approvals: z.array(Approval) });
 export type ApprovalsRes = z.infer<typeof ApprovalsRes>;
 
+/**
+ * GET /api/v1/approvals/delivery?ids=1,2,3&since=<ms> — how a batch of approved `send` cards went out: one line for
+ * the client ("已发 1，卡住 2", with the reasons) and what 「全部重试」 would take. `ids` (comma-separated, at most 200)
+ * is the batch the client shows; without it, cards approved since `since` (default the last 24 h). Only approved sends
+ * that have an outbox row count; pending cards are not part of a batch.
+ */
+export const ApprovalsDeliveryQuery = z.object({ ids: z.string().max(2600).optional(), since: uint.optional() });
+export const DeliveryItem = z.object({
+  approval_id: z.string(),
+  title: z.string(),
+  /** the outbox status (Delivery.status) */
+  status: z.string(),
+  reason: z.string().nullable(),
+  reason_code: z.string().nullable(),
+  action_hint: z.string().nullable(),
+  retryable: z.boolean(),
+});
+export type DeliveryItem = z.infer<typeof DeliveryItem>;
+export const DeliverySummary = z.object({
+  /** delivered */
+  sent: z.number().int().nonnegative(),
+  /** queued / sending / streaming: on its way, nothing to do */
+  in_flight: z.number().int().nonnegative(),
+  /** not out and not on its way: failed, unrouted, awaiting_auth, unknown, expired */
+  stuck: z.number().int().nonnegative(),
+  /** of `stuck`, what 「全部重试」 takes (failed, unrouted, awaiting_auth); unknown may have gone out, expired is past send_by */
+  retryable: z.number().int().nonnegative(),
+  /** stuck cards grouped by the sentence a person reads, most first */
+  reasons: z.array(z.object({ reason: z.string(), reason_code: z.string().nullable(), action_hint: z.string().nullable(), count: z.number().int().positive() })),
+  items: z.array(DeliveryItem),
+});
+export type DeliverySummary = z.infer<typeof DeliverySummary>;
+export const ApprovalsDeliveryRes = DeliverySummary.extend({ seq });
+export type ApprovalsDeliveryRes = z.infer<typeof ApprovalsDeliveryRes>;
+
 /** GET /api/v1/devices?all=1 (removed ones too) */
 export const DevicesQuery = z.object({ all: z.string().optional() });
 export const DevicesRes = z.object({ seq, devices: z.array(Device) });

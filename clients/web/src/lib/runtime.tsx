@@ -4,6 +4,7 @@ import { boot, conn, presence, store, useConn, writes } from '../conn/client.ts'
 import { refusalText, type Op } from '../../../shared/src/conn/writes.ts'
 import { webDevice as device } from '../../../shared/src/device/web.ts'
 import { useList, useWrites } from '../store/hooks.ts'
+import { useWaitingCount } from './waiting.ts'
 
 export { conn, useConn }
 
@@ -53,12 +54,13 @@ export function useViewing(ref: string | null) {
 }
 
 /**
- * Sync pending approval count to Electron Dock badge and fire native OS notifications
- * when a new pending approval arrives while the window is hidden or unfocused.
+ * Sync the 「等你」 count (lib/waiting.ts: the same number as the chat dock and 办事) to the Electron Dock badge, and
+ * fire native OS notifications when a new pending approval arrives while the window is hidden or unfocused.
  */
 export function useDesktopNotifications(onNavigateRef: (ref: string) => void) {
   const c = useConn()
   const pendingApprovals = useList(store, 'approval', (r) => r.data.status === 'pending')
+  const waitingCount = useWaitingCount(store)
   const seenRef = useRef<Set<string> | null>(null)
   const navRef = useRef(onNavigateRef)
   navRef.current = onNavigateRef
@@ -72,12 +74,12 @@ export function useDesktopNotifications(onNavigateRef: (ref: string) => void) {
     })
   }, [])
 
-  // Keep macOS Dock badge synced with pending approval count
+  // Keep the macOS Dock badge on the 「等你」 count
   useEffect(() => {
     const notify = bridge?.notify
     if (!notify?.badge) return
-    void notify.badge(pendingApprovals.length).catch(() => {})
-  }, [pendingApprovals.length])
+    void notify.badge(waitingCount).catch(() => {})
+  }, [waitingCount])
 
   // Notify on newly arriving pending approvals when unfocused/hidden (never spam on initial bootstrap)
   useEffect(() => {

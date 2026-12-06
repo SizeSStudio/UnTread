@@ -1,5 +1,5 @@
 // UnTread 4-Tab IA: 对话 · 办事 · 回看 · 自己 (du / can / threads / waiting / tasks remain mounted as hidden routes
-// so all deep links, push notifications, and sub-page routes keep working seamlessly).
+// with no button in the bar, so all deep links, push notifications, and sub-page routes keep working).
 // On desktop (>= 840px) DesktopShell renders the left sidebar and hides this bottom bar.
 import { useWindowDimensions } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -9,6 +9,10 @@ import { DESKTOP_BREAKPOINT } from '../../src/ui/DesktopShell.tsx'
 import { Icon } from '../../src/ui/Icon'
 
 const str = (c: unknown) => (typeof c === 'string' ? c : undefined)
+
+// Routes that are tabs but get no button in the bar. Not `href: null`: since expo-router 58 that marks the route
+// hidden, and navigating to a hidden tab redirects to the first one, so 等你 / 任务 / 线程 opened the main chat.
+const OFF_BAR = { tabBarButton: () => null, tabBarItemStyle: { display: 'none' as const } }
 
 export default function TabsLayout() {
   const { width } = useWindowDimensions()
@@ -48,11 +52,11 @@ export default function TabsLayout() {
       <Tabs.Screen name="ban" options={{ title: '办事', tabBarIcon: ({ color }) => <Icon name="ban" size={18} color={str(color)} /> }} />
       <Tabs.Screen name="jue" options={{ title: '回看', tabBarIcon: ({ color }) => <Icon name="jue" size={18} color={str(color)} /> }} />
       <Tabs.Screen name="gai" options={{ title: '自己', tabBarIcon: ({ color }) => <Icon name="gai" size={18} color={str(color)} /> }} />
-      <Tabs.Screen name="du" options={{ title: '读', href: null }} />
-      <Tabs.Screen name="can" options={{ title: '参', href: null }} />
-      <Tabs.Screen name="threads" options={{ title: '线程', href: null }} />
-      <Tabs.Screen name="waiting" options={{ title: '等你', href: null }} />
-      <Tabs.Screen name="tasks" options={{ title: '任务', href: null }} />
+      <Tabs.Screen name="du" options={{ title: '读', ...OFF_BAR }} />
+      <Tabs.Screen name="can" options={{ title: '参', ...OFF_BAR }} />
+      <Tabs.Screen name="threads" options={{ title: '线程', ...OFF_BAR }} />
+      <Tabs.Screen name="waiting" options={{ title: '等你', ...OFF_BAR }} />
+      <Tabs.Screen name="tasks" options={{ title: '任务', ...OFF_BAR }} />
     </Tabs>
   )
 }

@@ -73,11 +73,11 @@ export function AssistantMessage({ item }: { item: Item }) {
   const tree = useMemo(() => parseMarkdown(rawText), [rawText])
 
   return (
-    <article data-testid={`msg-assistant-${item.id}`} className="group py-2.5">
-      <div className="min-w-0 leading-[1.7]">
+    <article data-testid={`msg-assistant-${item.id}`} className="group pt-1">
+      <div data-testid="assistant-body" className="min-w-0 leading-[1.7]">
         <Markdown tree={tree} />
       </div>
-      <div className="mt-1.5 flex items-center gap-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+      <div className="h-7 flex items-center gap-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
         <CopyButton text={rawText} />
         <span className="text-xs text-[var(--ink-tertiary)] ut-num">{fmtTime(item.ts)}</span>
       </div>
@@ -91,7 +91,7 @@ export function LiveStreamBubble({ text }: { text: string }) {
   const tree = useMemo(() => parserRef.current!.update(text), [text])
 
   return (
-    <article data-testid="live-stream" className="py-2.5">
+    <article data-testid="live-stream" className="pt-1 pb-2">
       <div className="min-w-0 leading-[1.7]">
         <Markdown tree={tree} />
       </div>
@@ -116,7 +116,7 @@ export function UserMessage({
   const canWithdraw = !isOptimistic && input.status === 'received'
 
   return (
-    <div data-testid={`msg-user-${input.id}`} className="group flex flex-col items-end my-2.5">
+    <div data-testid={`msg-user-${input.id}`} className="group flex flex-col items-end mt-2 mb-3">
       {attachments.length > 0 ? (
         <div className="mb-1.5 flex flex-wrap justify-end gap-1.5 max-w-[78%]">
           {attachments.map((att, idx) => {
@@ -161,17 +161,24 @@ export function UserMessage({
           })}
         </div>
       ) : null}
-      <div
-        style={{
-          background: 'var(--user-bubble-bg)',
-          color: 'var(--user-bubble-ink)',
-          borderColor: 'var(--user-bubble-border)',
-        }}
-        className="max-w-[78%] px-4 py-2.5 rounded-[var(--r-card)] border text-[14.5px] leading-[1.6] whitespace-pre-wrap break-words select-text shadow-[var(--shadow-sm)]"
-      >
-        {text}
-      </div>
-      <div className="mt-1 flex items-center gap-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
+      {/* The bubble and its hover actions share a row: actions sit to the left of the bubble's last line instead of
+          reserving an empty line under every message, which made the gaps around bubbles uneven. */}
+      <div className="relative flex max-w-[78%] min-w-0">
+        <div
+          data-testid="user-bubble"
+          style={{
+            background: 'var(--user-bubble-bg)',
+            color: 'var(--user-bubble-ink)',
+            borderColor: 'var(--user-bubble-border)',
+          }}
+          className="min-w-0 px-4 py-2.5 rounded-[18px] rounded-br-md border text-chat leading-[1.6] whitespace-pre-wrap break-words select-text"
+        >
+          {text}
+        </div>
+        <div
+          data-testid="user-msg-actions"
+          className="absolute right-full bottom-0.5 mr-1.5 flex items-center gap-1.5 whitespace-nowrap opacity-0 pointer-events-none group-hover:opacity-100 group-hover:pointer-events-auto focus-within:opacity-100 focus-within:pointer-events-auto transition-opacity"
+        >
         {canWithdraw ? (
           <button
             type="button"
@@ -185,6 +192,7 @@ export function UserMessage({
         <span className="text-xs text-[var(--ink-tertiary)] ut-num">
           {isOptimistic ? '发送中…' : fmtTime(input.ts)}
         </span>
+        </div>
       </div>
     </div>
   )

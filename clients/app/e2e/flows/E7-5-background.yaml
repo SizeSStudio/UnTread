@@ -1,0 +1,32 @@
+appId: app.sbot.client
+# E7-5 切后台 30 秒再回来 → 期间测试台发的两条消息都补上，不重复
+name: E7-5-background
+---
+- runFlow: common/home.yaml
+- runScript:
+    file: scripts/bench.js
+    env:
+      ROUTE: /later
+      BODY: '{"texts":["后台时到的第一条","后台时到的第二条"],"delay_ms":6000}'
+- pressKey: Home
+# 30 s in the background: wait for something that never shows, and carry on
+- extendedWaitUntil:
+    visible:
+      id: never-shown-e7-5
+    timeout: 30000
+    optional: true
+- launchApp:
+    stopApp: false
+- extendedWaitUntil:
+    visible:
+      text: .*后台时到的第二条.*
+    timeout: 30000
+- assertVisible:
+    text: .*后台时到的第一条.*
+- assertNotVisible:
+    text: .*后台时到的第一条.*
+    index: 1
+- assertNotVisible:
+    text: .*后台时到的第二条.*
+    index: 1
+- takeScreenshot: E7-5-caught-up

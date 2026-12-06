@@ -72,7 +72,8 @@ async function setup(o: { mode?: "live" | "shadow"; out?: string; commitCheck?: 
   setAdminSink(() => {});
   const b = new FakeBackend();
   const larkCalls: { args: string[]; stdin?: string }[] = [];
-  const lark: Lark = async (args, stdin) => { larkCalls.push({ args, stdin }); return JSON.stringify({ data: { message_id: "om_fakeasme0001" } }); };
+  // `auth status` is the user-identity probe before sending as me, not a send: "{}" names no identity, so it doesn't block
+  const lark: Lark = async (args, stdin) => { if (args[0] === "auth") return "{}"; larkCalls.push({ args, stdin }); return JSON.stringify({ data: { message_id: "om_fakeasme0001" } }); };
   const p = new FeishuChannel({ backend: () => b, lark, observe: false, say: () => {} });
   registerChannel(p);
   await p.start(channelHost(db));

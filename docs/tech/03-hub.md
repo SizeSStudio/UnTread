@@ -118,7 +118,7 @@
   ```
   `client` 指客户端的「等你 N」和时间线；推到哪还要过 `push` 的路由表。
 - 投递：`outbox` 行带 `channel`、`target_json`、`idem_key`；出口按渠道插件的 `send()`；`approval_id` 唯一，一个审批最多发一次；`send_by` 到了作废；结果不确定标 `unknown`，不重发（§底3.3）。
-- 插件按 id 登记在 `channels/registry.ts`（`registerChannel`，只这一处），outbox 按 `row.channel` 找它调 `send()`；登记只要 `id`、`caps`、`send`，`start`/`stop` 有就调。`client` 出口内建：投递就是写一行 `messages`。出口组里没在跑插件的出口跳过（记日志）；行写进去了但找不到插件的标 `unrouted` ※，不丢、不重试。同一个 `idem_key` 只写一行；失败按 10、20、40 秒退避，最多 4 次；重启时 `sending` 的回 `queued`，带原 `idem_key` 再发，由插件认重复。写一行就踢一下投递，不等 5 秒的轮询。
+- 插件按 id 登记在 `channels/registry.ts`（`registerChannel`，只这一处），outbox 按 `row.channel` 找它调 `send()`；登记只要 `id`、`caps`、`send`，`start`/`stop` 有就调。`client` 出口内建：投递就是写一行 `messages`。出口组里没在跑插件的出口跳过（记日志）；行写进去了但找不到插件的标 `unrouted` ※，不丢、不重试。同一个 `idem_key` 只写一行；失败按 10、20、40 秒退避，最多 4 次；重启时 `sending` 的回 `queued`，带原 `idem_key` 再发，由插件认重复。写一行就踢一下投递，不等 5 秒的轮询。插件答 `await_auth`（要用的身份没授权，没发）的行标 `awaiting_auth`：不算一次尝试，每 30 秒（`AUTH_RECHECK_MS`）原地再问插件一次，问的时候不经 `sending`、不改 `status`（不刷 approval 事件）；第一次进 `awaiting_auth` 时 `onSettled` 听到一次，之后的复查不再通知；`send_by` 照常作废（§底3.3）。
 
 ## channels（ChannelPlugin，veto 4）
 
@@ -139,7 +139,7 @@ interface ChannelHost {                         // channels/host.ts：messages �
 }
 type SendResult =                              // outbox 照它处理：ok → sent；unknown → 不重发（§底3.3）；retry:false → 直接 failed；
   | { ok: true; msg_id?: string; shadow?: true }   //   其余按退避重试；send() 抛错算可重试。shadow = 没发，只记了日志
-  | { ok: false; error: string; retry?: boolean; unknown?: boolean };
+  | { ok: false; error: string; retry?: boolean; unknown?: boolean; await_auth?: true };   // await_auth → awaiting_auth，error 以 `awaiting_auth:<code>:` 开头
 interface OutboxRow { id; approval_id; run_id; lane; channel; kind: "text" | "card"; card_id; as_identity: "bot" | "user";
   target: Record<string, unknown>; payload; idem_key; send_by; attempts }   // target 已解析；idem_key 总有
 ```
@@ -154,7 +154,7 @@ interface OutboxRow { id; approval_id; run_id; lane; channel; kind: "text" | "ca
 - 插件跑在主上（飞书：用主自己的登录），或跑在节点上（以后微信在 Windows 节点）：节点上的插件经 `/node/v1/channel/*`（02）和主往返：收到的走 `ingest` 上来，主要发的走 `send` 下去；主侧是一个代理插件 ※。主只看 `caps`。
 - 飞书插件：长连接收事件，3 秒内确认；卡片回调校验 `operator_id` 是 owner；消息按 `message_id`、卡片回调按 `event_id` 去重（04）；user 身份轮询群（§读2.2）；CardKit 流式卡片；飞书邮箱（只读，回邮件走审批 D8）；确定性命令 `/stop /new /cancel /tasks /approvals /todo /help /pair /devices /model /usage /job /improve /group`（不经模型，§触6.6）。
 - W3a 补齐的命令（§触6.9 并行 F，`channels/commands.ts`）：`/approvals` 列等批的、`/approvals <编号>` 把卡再发到这里（发出后记进 `cards_json`，别处决定也会改这张）；`/todo` 列等我回的、要我拍板的、要跟进的；`/tasks` 列没结束的任务；`/help`；`/cancel` 停这一轮并撤掉我排在后面的输入（别人的照旧轮到）。私聊、管理群、工作台话题都能用；管理群和工作台是共享的地方，私人的卡和消息只说「私人的一条」，不出标题和正文（§读5.1）。在审批卡的话题里回复 = 让它改稿（`cardReplies`，只认 payload 里我的 operator，`requestRedraft` 再对一遍）。
-- 飞书后端（P9 ※，11-28 用线上应用真测确认，08）：bot 身份用官方 Node SDK 的低层 `WSClient` + `EventDispatcher`（不用 `LarkChannel`），CardKit 在进程内调。必须做到：订阅的每种类型都注册处理函数（没注册的照样确认后丢）；传自己的 `logger`（SDK 默认日志会带出 `app_secret` 和令牌）；设 `pingTimeout`、`handshakeTimeoutMs`，接 `onError`，`onError` 后自己隔 1–10 分钟重开（SDK 对 endpoint 的大多数回码永久放弃）；非 `event` 帧要报出来（SDK 悄悄丢，`watchFrames`）；重连后补漏消息（点击补不回来）；更新点过的卡先关流式。W1e 用 SDK 1.77.0 实现了 `feishu/sdk.ts`；它自己的日志会把带 `app_secret` 的原始请求交出去（`hub/test/feishu-sdk.test.ts` 钉住了），所以一律传 `safeSdkLogger`（打码 + 只留状态码）。user 身份轮询、查已读、飞书邮箱和以我名义发（批准后）※ 仍走主机器上装的 lark-cli（`feishu/user.ts` 的 `Lark` 类型，测试里换假的）：SDK 的 user 令牌要自己做 OAuth 和刷新，W1 不值得；以后换只动这一个文件。以我名义只发纯文本；发之前对 `approvals` 行：`kind=send`、`status=approved`、`as_identity=user`、没过 `send_by`，正文正好等于 `final_text ?? draft`，chat 和回复的那条消息和 `target_json` 一致（三种 target 形状同一个解析），有一项不对就返回 `retry:false`、什么都不发。我在飞书里发的、点的进 inbox 时 payload 带 `owner: true`（W1d 的 `ownerTyped` 认它），别人的消息只 `record`，从不带。
+- 飞书后端（P9 ※，11-28 用线上应用真测确认，08）：bot 身份用官方 Node SDK 的低层 `WSClient` + `EventDispatcher`（不用 `LarkChannel`），CardKit 在进程内调。必须做到：订阅的每种类型都注册处理函数（没注册的照样确认后丢）；传自己的 `logger`（SDK 默认日志会带出 `app_secret` 和令牌）；设 `pingTimeout`、`handshakeTimeoutMs`，接 `onError`，`onError` 后自己隔 1–10 分钟重开（SDK 对 endpoint 的大多数回码永久放弃）；非 `event` 帧要报出来（SDK 悄悄丢，`watchFrames`）；重连后补漏消息（点击补不回来）；更新点过的卡先关流式。W1e 用 SDK 1.77.0 实现了 `feishu/sdk.ts`；它自己的日志会把带 `app_secret` 的原始请求交出去（`hub/test/feishu-sdk.test.ts` 钉住了），所以一律传 `safeSdkLogger`（打码 + 只留状态码）。user 身份轮询、查已读、飞书邮箱和以我名义发（批准后）※ 仍走主机器上装的 lark-cli（`feishu/user.ts` 的 `Lark` 类型，测试里换假的）：SDK 的 user 令牌要自己做 OAuth 和刷新，W1 不值得；以后换只动这一个文件。以我名义只发纯文本；发之前对 `approvals` 行：`kind=send`、`status=approved`、`as_identity=user`、没过 `send_by`，正文正好等于 `final_text ?? draft`，chat 和回复的那条消息和 `target_json` 一致（三种 target 形状同一个解析），有一项不对就返回 `retry:false`、什么都不发。核对过了再看 user 身份：`lark-cli auth status` 明确说 user 身份不在、refresh 过期或没装 lark-cli（`userSendBlocker`，探测结果缓存 10 秒），或发送时报的是授权类错误（`userSendBlockOfError`：99991663/99991668/99991677/99991672 等），就答 `await_auth`（code：`lark_cli_missing`、`user_auth_missing`、`user_auth_expired`、`user_scope_missing`）；探测超时或读不懂不拦，照常发。我在飞书里发的、点的进 inbox 时 payload 带 `owner: true`（W1d 的 `ownerTyped` 认它），别人的消息只 `record`，从不带。
 
 ## sources（SourcePlugin）
 

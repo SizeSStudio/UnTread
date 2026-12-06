@@ -360,6 +360,36 @@ export function commitWizardEntry(
   return { nextValue: base, entryKey: key }
 }
 
+/**
+ * Nesting cap (plan §6 S5): inside a settings section a group is the deepest level with a header of its own. A group
+ * found at depth ≥ 1 (inside another group or a list/map row) is not drawn as a third level: its fields join the
+ * parent's rows, labelled 「组 · 字段」.
+ */
+export function flattensGroup(depth: number): boolean {
+  return depth >= 1
+}
+
+const relabelled = new WeakMap<FormField, Map<string, FormField>>()
+
+/**
+ * `field` with `prefix` in front of its label. Cached per (field, prefix) so the memoised renderer still sees the same
+ * object on every render and does not redraw the row.
+ */
+export function withLabelPrefix(field: FormField, prefix: string): FormField {
+  if (!prefix) return field
+  let byPrefix = relabelled.get(field)
+  if (!byPrefix) {
+    byPrefix = new Map()
+    relabelled.set(field, byPrefix)
+  }
+  let out = byPrefix.get(prefix)
+  if (!out) {
+    out = { ...field, label: `${prefix}${field.label}` }
+    byPrefix.set(prefix, out)
+  }
+  return out
+}
+
 /** Canonical dotted string key for a form path. */
 export function pathKey(path: Path): string {
   return path.map(String).join('.')

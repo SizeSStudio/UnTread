@@ -22,7 +22,8 @@ export default function Root() {
   const s = useConn()
   useEffect(() => { void boot() }, [])
   // a sstudiobot://pair link from the OS (Electron: via main; Android: Linking) opens the pair screen, filled in
-  useEffect(() => device.onLink((l) => { setIncomingLink(l); router.push('/pair') }), [router])
+  // (navigate, not push: expo-router may already have opened /pair for the same URL, and a second one on top was empty)
+  useEffect(() => device.onLink((l) => { setIncomingLink(l); router.navigate('/pair') }), [router])
   // a tapped notification opens its item (Android; inert without FCM)
   useEffect(() => setupNotifications((route) => router.push(route as never)), [router])
   return (

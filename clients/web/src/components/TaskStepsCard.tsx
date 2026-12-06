@@ -161,7 +161,7 @@ export function TaskStepsCard({
                 <span
                   aria-label={stepStatusLabel(step.status)}
                   title={stepStatusLabel(step.status)}
-                  className={`w-3.5 text-center font-mono text-[11px] leading-[1.35] shrink-0 select-none ${glyphToneClass(
+                  className={`w-3.5 text-center font-mono text-xs leading-[1.35] shrink-0 select-none ${glyphToneClass(
                     step.status,
                   )}`}
                 >
@@ -225,7 +225,7 @@ export function TaskStepsCard({
               <span
                 aria-label={stepStatusLabel(step.status)}
                 title={stepStatusLabel(step.status)}
-                className={`w-3.5 text-center font-mono text-[11px] leading-[1.35] shrink-0 select-none ${glyphToneClass(
+                className={`w-3.5 text-center font-mono text-xs leading-[1.35] shrink-0 select-none ${glyphToneClass(
                   step.status,
                 )}`}
               >

@@ -26,10 +26,10 @@ import { pullBlob } from '../html/pull.ts'
 import { DiffView } from '../task/DiffView'
 import { decodeText, shaOf, splitDiff } from '../task/diff.ts'
 import { answersOf, detailOf, pick, type Picks, type Question } from './permission.ts'
+import { deliveryLine, hasContext, sendCardView, type DeliveryTone } from './sendCard.ts'
 
 const KIND: Record<string, string> = { send: '发出去', plan: '计划', glance: '看一眼', ask: '问我', proposal: '提案', rollback: '回滚' }
 const STATUS: Record<string, string> = { pending: '等你', approved: '批了', rejected: '拒了', expired: '过期了', superseded: '换了新稿', invalidated: '作废了' }
-const DELIVERY: Record<string, string> = { queued: '排着', streaming: '在发', sending: '在发', sent: '发出去了', failed: '没发出去', unknown: '不知道发没发出去', expired: '过期没发', unrouted: '没有出口' }
 const SNOOZE: Record<string, string> = { tonight: '今晚', morning: '明早', monday: '周一' }
 
 type Option = { id: string; label: string; kind: string }
@@ -100,10 +100,7 @@ export function ApprovalCard({ rec }: { rec: Rec<'approval'> }) {
         </Text>
       </View>
       {a.title ? <Text selectable className="text-foreground text-[15px] font-semibold tracking-tight">{a.title}</Text> : null}
-      {a.kind === 'send' && (a.channel || a.target) ? (
-        <Text selectable className="text-muted-foreground text-xs">发到 {a.channel ?? ''} {plain(a.target, 200)}{a.as_identity === 'user' ? ' · 以我的名义' : ''}</Text>
-      ) : null}
-      {hasDraft && a.draft !== null ? (
+      {a.kind === 'send' ? <SendSections a={a} /> : hasDraft && a.draft !== null ? (
         <View testID="approval-draft" className="rounded-xl bg-secondary border border-border/70 p-3"><Text selectable className="text-foreground text-[14px]" style={{ lineHeight: 22 }}>{a.draft}</Text></View>
       ) : null}
       {node ? <RequestDetail a={a} /> : null}
@@ -254,15 +251,51 @@ function RequestDetail({ a }: { a: Approval }) {
   )
 }
 
+/** A send card in three parts (sendCard.ts): where it came from, what goes out, what happens after. */
+function SendSections({ a }: { a: Approval }) {
+  const v = useMemo(() => sendCardView(a), [a])
+  const pending = a.status === 'pending'
+  return (
+    <View className="gap-2.5">
+      {hasContext(v) ? (
+        <View testID="send-context" className="gap-1">
+          <Text className="text-muted-foreground text-xs">来龙去脉{v.context.origin ? ` · ${v.context.origin}` : ''}</Text>
+          {v.context.place || v.context.sender ? (
+            <Text selectable className="text-foreground text-[13px]">{[v.context.place, v.context.sender ? `${v.context.sender} 说` : null].filter(Boolean).join(' · ')}</Text>
+          ) : null}
+          {v.context.trigger ? <Text selectable className="text-muted-foreground text-[13px] border-l-2 border-border pl-2" style={{ lineHeight: 20 }}>{v.context.trigger}</Text> : null}
+        </View>
+      ) : null}
+      <View testID="send-payload" className="gap-1">
+        <Text selectable className="text-muted-foreground text-xs">发到 {v.payload.to} · <Text className={v.payload.asMe ? 'text-warning' : 'text-muted-foreground'}>{v.payload.identity}</Text></Text>
+        <View testID="approval-draft" className="rounded-xl bg-secondary border border-border/70 p-3">
+          <Text selectable className="text-foreground text-[15px]" style={{ lineHeight: 23 }}>{v.payload.text}</Text>
+        </View>
+        {v.payload.checks.length ? <Text selectable className="text-warning text-xs">承诺检查：{v.payload.checks.join('；')}</Text> : null}
+      </View>
+      {pending ? (
+        <View testID="send-after" className="gap-0.5">
+          <Text className="text-muted-foreground text-xs">{v.after.onApprove}</Text>
+          <Text className="text-muted-foreground text-xs">{v.after.onReject}</Text>
+        </View>
+      ) : null}
+    </View>
+  )
+}
+
+const TONE: Record<DeliveryTone, string> = { going: 'text-muted-foreground', ok: 'text-success', bad: 'text-destructive' }
+
 function Outcome({ a }: { a: Approval }) {
   const answer = plain(a.answer, 400)
+  const delivery = a.kind === 'send' ? deliveryLine(a) : null
   return (
     <View className="gap-0.5">
       {a.decided_at ? <Text className="text-muted-foreground text-xs">{STATUS[a.status] ?? a.status} · {time(a.decided_at)}{a.decided_by ? ` · ${a.decided_by}` : ''}</Text> : null}
       {a.decide_note ? <Text selectable className="text-muted-foreground text-xs">{a.decide_note}</Text> : null}
       {answer ? <Text selectable className="text-muted-foreground text-xs">答：{answer}</Text> : null}
-      {a.delivery ? <Text className="text-muted-foreground text-xs">{DELIVERY[a.delivery.status] ?? a.delivery.status}{a.delivery.error ? `：${a.delivery.error}` : ''}</Text> : null}
-      {a.result ? <Text selectable className="text-muted-foreground text-xs">{a.result}</Text> : null}
+      {delivery ? <Text testID="approval-delivery" selectable className={`text-[13px] font-medium ${TONE[delivery.tone]}`}>{delivery.text}</Text> : null}
+      {/* a send card's result is the bare delivery status, which the line above already says in words */}
+      {a.result && !delivery ? <Text selectable className="text-muted-foreground text-xs">{a.result}</Text> : null}
     </View>
   )
 }

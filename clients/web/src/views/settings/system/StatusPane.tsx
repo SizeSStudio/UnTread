@@ -1,7 +1,8 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { z } from 'zod'
 import type { HealthRes, OverviewRes, UsageRes } from '../../../../../../protocol/api/itself.ts'
 import type { StoragePruneRes, StorageRes } from '../../../../../../protocol/api/status.ts'
+import { bridge, type AppBuildInfo } from '../../../../../shared/src/bridge.ts'
 import { useHubMeta, w5 } from '../../../conn/client.ts'
 import { ActionTracePanel } from '../../../components/ActionTracePanel.tsx'
 import { EmptyCard, SettingsPageHeader, SettingsRow, SettingsSection, StatusPill } from '../../../components/ui.tsx'
@@ -9,6 +10,17 @@ import { Icon } from '../../../lib/icons.tsx'
 import { fmtTime } from '../../../lib/runtime.tsx'
 import { fmtStorageBytes, formatPruneSummary, storageTierMeta } from '../../../lib/storage.ts'
 import { useHubGet, type InspectorSelection, type OpenSettingsHandler } from '../../../lib/workbench.ts'
+
+/** S0: this desktop build's commit (bridge `app.info`); null while loading or on a build without it. */
+function useAppBuildInfo(): AppBuildInfo | null {
+  const [info, setInfo] = useState<AppBuildInfo | null>(null)
+  useEffect(() => {
+    let live = true
+    bridge?.app?.info().then((v) => { if (live) setInfo(v) }, () => {})
+    return () => { live = false }
+  }, [])
+  return info
+}
 
 type OverviewData = z.infer<typeof OverviewRes>
 type HealthData = z.infer<typeof HealthRes>
@@ -25,6 +37,7 @@ export function StatusPane({
   onOpenSettings?: OpenSettingsHandler
 } = {}) {
   const hubMeta = useHubMeta()
+  const build = useAppBuildInfo()
   const { data: ov, loading: ovLoading, reload: reloadOv } = useHubGet<OverviewData>('/api/v1/overview')
   const { data: usage, reload: reloadUsage } = useHubGet<UsageRes>('/api/v1/usage', { days: '14' })
   const { data: health, reload: reloadHealth } = useHubGet<HealthData>('/api/v1/health', { weeks: '6' })
@@ -67,10 +80,23 @@ export function StatusPane({
         description="实时监控主节点健康探针、本机存储分层、近 14 天模型费用分布与自我改进周体检指标。"
         actions={
           <div className="flex items-center gap-2">
+            {build ? (
+              <span
+                data-testid="status-client-sha"
+                data-sha={build.short ?? ''}
+                title={build.sha ? `客户端 v${build.version} · ${build.sha}${build.dirty ? '（构建时有未提交改动）' : ''}${build.builtAt ? ` · 构建于 ${build.builtAt}` : ''}` : '这个构建没有记录提交号'}
+              >
+                <StatusPill tone="neutral" dot>
+                  <span className="font-mono">客户端 {build.short ?? '未知'}{build.dirty ? '+改动' : ''}</span>
+                </StatusPill>
+              </span>
+            ) : null}
             {hubMeta ? (
-              <StatusPill tone="neutral" dot>
-                <span className="font-mono">Hub {hubMeta.hub_sha.slice(0, 7)}</span>
-              </StatusPill>
+              <span data-testid="status-hub-sha" data-sha={hubMeta.hub_sha} title={`主节点 ${hubMeta.hub_sha}`}>
+                <StatusPill tone="neutral" dot>
+                  <span className="font-mono">Hub {hubMeta.hub_sha.slice(0, 7)}</span>
+                </StatusPill>
+              </span>
             ) : null}
             <button
               type="button"

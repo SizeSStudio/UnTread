@@ -132,10 +132,22 @@ export type Item = z.infer<typeof Item>;
 
 /** The outbox row behind a send approval: did it go out (04 §2 cl_outbox_u). */
 export const Delivery = z.object({
-  /** queued | streaming | sending | sent | failed | unknown | expired | unrouted */
+  /**
+   * queued | streaming | sending | sent | failed | unknown | expired | unrouted | awaiting_auth. awaiting_auth: not sent
+   * and not failed — the identity it goes out as (sending as me) isn't authorised; the hub rechecks on its own and sends
+   * it once, same idempotency key, when authorisation is back.
+   */
   status: z.string(),
   error: text.nullable(),
   ts: ms.nullable(),
+  /** why it isn't out, in words for the card (awaiting_auth, failed, unrouted, unknown, expired while waiting); null = nothing to explain */
+  reason: text.nullable().optional(),
+  /** machine code behind `reason`: lark_cli_missing | user_auth_missing | user_auth_expired | user_scope_missing | unrouted */
+  reason_code: z.string().nullable().optional(),
+  /** where to fix it: `settings:connectors` (the same hints as traces' action_hint) */
+  action_hint: z.string().nullable().optional(),
+  /** POST /api/v1/approvals/:id/retry takes it (failed, unrouted, awaiting_auth) */
+  retryable: z.boolean().optional(),
 });
 export type Delivery = z.infer<typeof Delivery>;
 

@@ -11,6 +11,7 @@ import {
 import { device } from '../device/device'
 import { pushPref, tokenSource } from '../push/notify'
 import { setupCrypto } from './crypto'
+import { INITIAL_PRESENCE, nextPresence, type HubPresence } from './offline.ts'
 
 const rt = createClientRuntime({
   device,
@@ -37,6 +38,19 @@ export const {
 
 export function useConn(): ConnState {
   return useSyncExternalStore((f) => conn.subscribe(f), () => conn.state, () => conn.state)
+}
+
+// whether the hub is away (4404) across the retries, and when it was last live (offline.ts)
+let hubPresence: HubPresence = INITIAL_PRESENCE
+const presenceSubs = new Set<() => void>()
+conn.subscribe((st) => {
+  const next = nextPresence(hubPresence, st.s, Date.now())
+  if (next.offline === hubPresence.offline && next.lastLive === hubPresence.lastLive && next.live === hubPresence.live) return
+  hubPresence = next
+  for (const f of presenceSubs) f()
+})
+export function useHubPresence(): HubPresence {
+  return useSyncExternalStore((f) => { presenceSubs.add(f); return () => { presenceSubs.delete(f) } }, () => hubPresence, () => hubPresence)
 }
 
 export function useHubMeta(): HubMeta | null {

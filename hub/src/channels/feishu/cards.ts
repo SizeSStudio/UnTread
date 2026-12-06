@@ -5,8 +5,10 @@ import type { Card } from "../types.ts";
 import type { SendCardMeta } from "../../approvals.ts";
 import { LEVEL_ZH, KIND_ZH } from "../../ledgers/events.ts";
 import { noticeCounts, type NoticeBatch, type NoticeItem } from "../../triage/prompts.ts";
+import { UNNAMED_GROUP, scrubIds } from "../../triage/names.ts";
 import { localStamp } from "../../time.ts";
 import { redact } from "../../tools/redact.ts";
+import { channelsConf } from "../../config/load.ts";
 
 export type FeishuCard = Record<string, unknown>;
 export type Color = "blue" | "green" | "red" | "grey" | "orange" | "yellow" | "wathet" | "turquoise";
@@ -53,9 +55,46 @@ export function safeUrl(u: unknown): string | undefined {
   return undefined;
 }
 
+/**
+ * S7-M3 (§触6.3 「手机通知」 first step): an urgent card can say 「在 App 里打开」. The link is the App's own scheme
+ * (app.json; the hub mints untread://pair too) and carries the entity type and id only, never any content: the App
+ * opens /item/<ref> and shows the hub's state for that ref, the same landing a tapped phone notification uses.
+ */
+export const APP_ITEM_PREFIX = "untread://item/";
+/** what the App's item page opens (clients/app/app/item/[ref].tsx): its 等你 card, a conversation, a task */
+const APP_ENTITIES = new Set(["approval", "thread", "task"]);
+const APP_ID = /^[A-Za-z0-9_-]{1,64}$/;
+/** a Feishu chat, user or message id is never an App id: one in a link would put instance data in front of Feishu */
+const RAW_CHANNEL_ID = /^(?:oc|ou|on|om|omt|cli)_/;
+
+/** untread://item/<entity>:<id>, or undefined for anything that isn't a plain id of a type the App opens */
+export function appItemLink(entity: string, id: unknown): string | undefined {
+  if (!APP_ENTITIES.has(entity)) return undefined;
+  const s = typeof id === "number" ? (Number.isSafeInteger(id) && id > 0 ? String(id) : "") : typeof id === "string" ? id : "";
+  return APP_ID.test(s) && !RAW_CHANNEL_ID.test(s) ? `${APP_ITEM_PREFIX}${entity}:${s}` : undefined;
+}
+
+/** channels.yaml feishu.app_links, default off: a new way in from Feishu (§底 「新入口默认关」), and the phone only
+ *  reaches the hub once the second relay is on (S7-M2). A config that can't be read counts as off. */
+function appLinksOn(): boolean {
+  try { return channelsConf().feishu.app_links; } catch { return false; }
+}
+
+/** the 「在 App 里打开」 button, when switched on and the id is clean */
+export function appButton(entity: string, id: unknown): unknown | undefined {
+  if (!appLinksOn()) return undefined;
+  const u = appItemLink(entity, id);
+  return u ? linkButton("在 App 里打开", u, "default") : undefined;
+}
+
 const MAX_NOTICE_ITEMS = 12;
 
 const stripAngle = (s: string) => s.replace(/[<>]/g, "");
+/** S4: the last guard before a reminder goes out: no raw channel id (oc_ / ou_ / om_ …) in anything he reads */
+const shown = (s: unknown) => redact(scrubIds(s));
+const groupName = (place: string | undefined) => place && place !== "?" ? place : UNNAMED_GROUP;
+/** what happens after he answers (§读2.5 怎么关): no need to come back to this card */
+export const AFTER_REPLY_HINT = "回完不用回来点：在飞书里直接回复，这件会自动关掉；不用回的点「不是事 / 忽略」。";
 
 function noticePlaceLabel(it: NoticeItem): string {
   if (it.surface === "feishu:p2p") {
@@ -64,15 +103,15 @@ function noticePlaceLabel(it: NoticeItem): string {
   if (it.surface?.startsWith("source:")) {
     return `信息源「${it.place || it.surface.slice(7)}」`;
   }
-  return it.place && it.place !== "?" ? `群「${it.place}」` : "飞书群";
+  return `群「${groupName(it.place)}」`;
 }
 
 function noticeHeading(it: NoticeItem): string {
   if (it.matterId != null && it.matterTitle) return `事 #${it.matterId} ${it.matterTitle}`;
   if (it.topic) return it.topic;
-  if (it.surface === "feishu:p2p") return `私聊 · ${it.actor || it.place}`;
+  if (it.surface === "feishu:p2p") return `私聊 · ${it.actor || (it.place && it.place !== "?" ? it.place : "对方")}`;
   if (it.surface?.startsWith("source:")) return `信息源 · ${it.place}`;
-  return `群 · ${it.place}`;
+  return `群 · ${groupName(it.place)}`;
 }
 
 /**
@@ -111,11 +150,12 @@ export function triageNoticeCard(batch: NoticeBatch): FeishuCard {
   const doneCount = counts.total - openCount;
   const subtitle = openCount > 0 && doneCount > 0 ? `本批共 ${counts.total} 件 · 已处理 ${doneCount} 件` : undefined;
   const elements: unknown[] = [];
-  const shown = batch.items.slice(0, MAX_NOTICE_ITEMS);
+  const visible = batch.items.slice(0, MAX_NOTICE_ITEMS);
+  let asks = 0;
 
-  shown.forEach((it, idx) => {
+  visible.forEach((it, idx) => {
     if (idx > 0) elements.push(hr());
-    const heading = redact(noticeHeading(it));
+    const heading = shown(noticeHeading(it));
     elements.push(md(`**${heading}**`));
 
     const levelZh = LEVEL_ZH[it.level] ?? (it.level === "escalate" ? "紧急" : it.level);
@@ -128,11 +168,16 @@ export function triageNoticeCard(batch: NoticeBatch): FeishuCard {
       levelZh,
       kindZh && kindZh !== "信息" ? kindZh : "",
     ].filter(Boolean);
-    elements.push(md(stripAngle(redact(metaParts.join(" · "))), true));
+    elements.push(md(stripAngle(shown(metaParts.join(" · "))), true));
 
-    const summary = redact(it.summary || "").trim();
-    const excerpt = redact(it.excerpt || "").trim();
-    if (summary && (!excerpt || summary !== excerpt)) {
+    const summary = shown(it.summary || "").trim();
+    const excerpt = shown(it.excerpt || "").trim();
+    // S4: an open ask says plainly what he is asked for; the quoted line below is what was actually said
+    const ask = (it.level === "reply" || it.level === "decide" || it.level === "escalate") && (it.status === "open" || it.status === "drafting");
+    if (ask) asks++;
+    if (summary && ask) {
+      elements.push(md(`**${levelZh}：${summary}**`));
+    } else if (summary && (!excerpt || summary !== excerpt)) {
       elements.push(md(summary));
     }
     if (excerpt) {
@@ -178,6 +223,8 @@ export function triageNoticeCard(batch: NoticeBatch): FeishuCard {
       if (url) elements.push(buttons(linkButton("打开原对话", url, "default")));
     }
   });
+
+  if (asks) elements.push(md(AFTER_REPLY_HINT, true));
 
   if (batch.items.length > MAX_NOTICE_ITEMS) {
     elements.push(hr());
@@ -286,9 +333,8 @@ export function renderSendApprovalCard(c: SendApprovalCardInput): FeishuCard {
       button("不用回", { ...base, o: "reject" }, "danger"),
     ];
     elements.push(buttons(...row1));
-    if (url) {
-      elements.push(buttons(linkButton("打开原对话", url, "default")));
-    }
+    const links = [url ? linkButton("打开原对话", url, "default") : undefined, appButton("approval", c.approval_id)].filter(Boolean);
+    if (links.length) elements.push(buttons(...links));
     elements.push(md("要改字：点「改一改」或直接在卡片下「回复话题」说出怎么改。", true));
   }
 
@@ -318,6 +364,9 @@ export function renderCard(c: Card): FeishuCard {
     els.push(buttons(...c.options.map((o) => button(o.cost ? `${o.label}（${o.cost}）` : o.label, { ...(c.value ?? {}), o: o.id },
       o.recommended ? "primary_filled" : "default"))));
   }
+  // a pending approval (plugin.ts cardFor sets value {k:"appr", id} only while it waits): 等你回、审批 open in the App too
+  const app = c.value?.k === "appr" ? appButton("approval", c.value.id) : undefined;
+  if (app) els.push(buttons(app));
   return card({ title: c.title, color: c.tone ?? "blue", elements: els });
 }
 

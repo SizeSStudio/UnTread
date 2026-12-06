@@ -18,6 +18,7 @@ import type { Pairing, ProgressStep, SaveModelProfileReq } from '../shared/src/b
 import { PAIR_ERROR_TEXT, readPairCode } from '../shared/src/conn/pairCode.ts'
 import { classifyLink } from '../shared/src/render/links.ts'
 import { initializeEmpty, migrateLocal, pairExisting, preflight, provisionEmpty, restartHub, upgradeHub } from './bootstrap.ts'
+import { readBuildInfo } from './build-info.ts'
 import { cleanupHtmlCache, HTML_DIR_NAME, openHtmlFile } from './html.ts'
 import { backendOf, BackendRefused, canHoldKeys, DeviceKeys } from './keys.ts'
 import { LocalHubManager } from './local-hub.ts'
@@ -269,6 +270,10 @@ function registerBridge() {
     setTimeout(() => win?.webContents.reload(), 50)
   })
   handle('pair.takeLink', () => { const l = incomingLink; incomingLink = null; return l })
+
+  // read once: the stamp from packaging, or git HEAD when run from a checkout (never in a packaged app)
+  const buildInfo = readBuildInfo(here, app.getVersion(), { fromCheckout: !app.isPackaged, repoDir: path.resolve(here, '../..') })
+  handle('app.info', () => buildInfo)
 
   handle('link.open', async (url: unknown) => {
     const v = classifyLink(String(url)) // the renderer checked already; check again here, where it counts

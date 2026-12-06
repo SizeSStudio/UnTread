@@ -284,6 +284,8 @@ export function channelsConf() {
       admin_chat: f.admin_chat as string | undefined, workbench_chat: f.workbench_chat as string | undefined, mode: (f.mode === "shadow" ? "shadow" : "live") as "live" | "shadow",
       // #94: the workbench is a group only I am in → its topics see personal things like my DM (turn.ts seesPersonal)
       workbench_private: f.workbench_private === true,
+      // S7-M3: the 「在 App 里打开」 button on urgent cards (cards.ts appButton); a new way in, so off by default
+      app_links: f.app_links === true,
     },
   };
 }

@@ -2,6 +2,16 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### 安卓上直接看截图、md、html 并批注；agent 的 HTML 改在 App 里开（D14 改，2026-12-06）
+更新 §触6.3「agent 做的 HTML」、§触6.4（「不落盘」的例外，新增「看文件」）、§触6.8 XSS 一行、§触6.10 D14、「照旧」：
+- **缘由**：我说「后面哪怕远程看，各种截图呀，md 文件呀，html 呀肯定是要可以在安卓上直接看和审阅的呀」。原来本机图片只有桌面能显示，md、txt 路径点不开，agent 做的 HTML 按 D14 只交给系统浏览器、安卓上还没接上。
+- **改成**：主加只读 `GET /api/v1/local-file`（md、markdown、html、htm、txt 和图片；防线照 `local-image`，#240）；`clients/shared/src/files/` 认路径、按 sha 拉取与缓存、拼批注（#241）；安卓 App 加查看页 `/file`：图片全屏缩放，md 阅读页（相对图片照显、相对链接接着看），txt 分段，HTML 在 App 内 WebView 打开，「用浏览器打开」留作第二条路。回复里的本机图片出缩略图，路径、行内代码里的路径、工具调用的 `file_path` 都能点开。
+- **D14 改了什么**：从「不在 App 里渲染」改为「不内嵌在回答里，安卓上单独一页用 WebView 开」。WebView 开 JS 和按文件隔离的 localStorage，不给 JS 桥、不许读 `file://` / `content://`、不许弹窗和混合内容；页面里的绝对 `https` 资源（CDN）照浏览器那样加载，跳出这一页经外链确认交给浏览器。这放宽了「agent 输出不加载远程资源」，只对我点开的 HTML 文件，是我这次明说的。桌面不变。
+- **批注**：md、txt 点段落引用，图片点位置记相对坐标，HTML 整页；作为我的一条普通消息经插话 / 发消息发回来源任务或对话。不新增审批类型，不放宽闸门。
+- **落盘**：看过的文件按 sha 存 App 私有缓存（14 天、200 MB），断线能开；`personal` 对话里的只放内存，硬规则不变。
+- **没做**：任务跑在远端节点时那台机器上的文件读不到（节点 `fs/read` 本来就拒远端），页面写「文件在 <节点> 上，暂不能远程读」；超过上限的文件只说太大；HTML 的相对资源不加载。
+- **设备权限**：App 新增原生依赖 `react-native-webview`、`expo-file-system`（不加新的系统权限）。
+
 ### 第二中继：主同时连本机回环中继和 VPS 中继，给手机用（S7-M2，2026-12-05）
 更新 §触6.7、`tech/06-relay.md`「开关」：
 - **`console.yaml` 加 `relay.remote { enabled, url }`**（`hub/src/config/{schemas,load,form-specs,widening}.ts`）：第二个中继，地址规则同 `relay.url`；默认关，打开或改地址算放宽。令牌单独一个 `RELAY_REMOTE_TOKEN`（`ut up` 每次重写 `RELAY_TOKEN`，不能共用），和 `RELAY_TOKEN` 一样客户端改不了、不给插件和 MCP（`own-secrets.ts`、`schemas.ts`、`secrets-edit.ts`）。
@@ -9,6 +19,104 @@
 - **配对码按设备类型带中继地址**：协议纯加法 `InviteReq.device?: "desktop" | "phone"`、`InviteRes.relay_kind?`、`StatusRes.relay.remote?`；`ut pair --phone`、飞书私聊 `/pair phone`。手机码优先带远端中继，没有就用不是回环的主中继，否则拒绝出码。
 - **部署说明** `deploy/relay/remote-for-phone.md`：VPS 上起只转密文的中继、公网入口、本机打开开关、手机重新配对，全部由我手动做。
 - 动到设备配对和公网入口；默认关，不放宽任何权限。客户端「加一台」还没有选「手机」的入口（`clients/` 另一条线在改），在那之前用 `ut pair --phone` 或 `/pair phone`。
+
+### 设置 › 主节点 › 加一台：分电脑和手机，手机要远端中继（S5，2026-12-05）
+更新 §触6.7「配对」：
+- **缘由**：设置里只有 VPS 常驻时才有「邀请新设备」，出的码带桌面用的中继；主在 Mac 上时那是回环地址，手机连不上。S7-M2（#211）给主加了给手机用的远端中继，但旧主会把 `device` 字段静默丢掉，照样回一个带回环中继的码。
+- **改成**：已配对时设置 › 主节点里有一节「加一台」（`views/settings/system/AddDeviceSection.tsx`），本机和 VPS 两种形态都有，取代 VPS 卡上的「邀请新设备」。选电脑照旧出码；手机只在 `GET /api/v1/status` 报出 `relay.remote.enabled` 时可选，否则置灰并说明「需开启远端中继」；远端中继开着没连上时出码并提示。手机码请求带 `device: "phone"`，回包没有 `relay_kind` 就当旧主处理，不显示码（`lib/add-device.ts`）。
+- **没动协议**：#211 的 `InviteReq.device`、`InviteRes.relay_kind`、`StatusRes.relay.remote` 在客户端按可选字段读，#211 合入前后都能用；在它合入前手机一直是置灰。
+- **限制**：主在 VPS 上、没配 `relay.remote` 时，主中继本来手机就够得着，但状态不报，手机仍置灰；这时用电脑那个码在手机上配即可。
+- 验收：E2E `clients/e2e/tests/e5-add-phone.spec.ts`（测试台的 hub 不认识 `device`：没有远端中继时手机置灰；报出远端中继后能选手机，出的回环码不显示），单测 `clients/web/test/add-device.test.ts`。测试台加了 `GET /api/v1/status`、设备写入和 `relay_remote` 命令，虚构数据。
+### 一批外发卡一句「已发 N，卡住 M」和「全部重试」（S3 客户端，2026-12-05）
+更新 §底3.3（批次汇总一条下加「客户端」）：
+- **缘由**：一次来多张外发卡，发不出去的要逐张点重试，也看不出这批整体怎样（4 天 9 张只发出 4 张）。hub 已有批次汇总和 `retry-stuck`（#213），客户端没接。
+- **做法**（`clients/web/src/components/DeliveryBatchBar.tsx`，用在 `views/chat/PendingApprovalDock.tsx` 顶部条、`views/work/ApprovalsTab.tsx` 顶部）：批次取客户端见过的已批外发卡（去掉我收起的异常，最多 200），投递状态一变就读 `GET /api/v1/approvals/delivery?ids=…`；有卡住时显示「已发 N，卡住 M」、按原因分组和「全部重试」，按下调 `POST /api/v1/approvals/retry-stuck`（`clients/shared` `actions.retryStuck`，确认型写），回执写清重新排队和跳过的张数与原因，失败也显示。纯逻辑在 `lib/approvals.ts`（`deliveryBatchIds`、`deliveryBatchLine`、`retryStuckReceipt`）。
+- 只有等授权的卡时，「等你」条用警示色而不是失败色。
+- **不放宽审批**：待批卡不在批次里，「全部重试」只发 `ids`，从不调 `decide`；E3-2 断言重试后另一张待批卡仍待批、没有投递行。
+- 验收：`clients/e2e/tests/e3-delivery-batch.spec.ts`（E3-2：3 张卡 2 张发送失败 →「已发 1，卡住 2」和原因 → 通道恢复后全部重试，有回执，3 张都发出）。
+
+### 外发卡批准前说清发不发得出去，等授权不显示成失败（S3 客户端，2026-12-05）
+更新 §底3.3（等授权一条下加「卡上的发送条件」）：
+- **缘由**：hub 已把个人身份不可用时的外发卡留置为 `awaiting_auth` 并在授权后续发（#210），但卡上没有说明：批准前看不出发不出去，批准后等授权的卡只显示「已批准」。
+- **批准前**（`clients/web/src/components/ApprovalCard.tsx`、`lib/approvals.ts` `knownSendAsMeBlock`）：以我名义经飞书发的待批卡，已知个人身份不可用时显示原因和「去授权（设置 › 外部连接）」，批准按钮下写「授权后自动发送」。已知只认别的卡正以个人身份类原因等授权，或连接状态 `lark_user_ready` 为假；读不到状态不拦。状态读取屏上共用，最短 15 秒一次（回到窗口 3 秒，有卡离开等授权时立刻）。
+- **批准后**：`awaiting_auth` 的卡头是「等授权 · 授权后自动发出」（警示色，不是失败色），横幅写原因、去授权入口和「已授权，现在就发」（`retry`）；发送失败横幅在 `action_hint` 有值时也给去设置的入口。卡根节点带 `data-delivery`。
+- **去授权入口**：卡发 `ut:open-settings` 窗口事件，`App.tsx` 按 `parseActionHint` 打开对应设置页，不经各视图层层传参。
+- **测试台**（`scripts/clients-e2e-hub.ts` 文件末尾）：连接状态读的 lark-cli 换成一次性 home 里的替身脚本（只答 `--version` 和 `auth status`，测试台不再跑真 lark-cli），新命令 `feishu_user`、`feishu_flaky`、`delivery`；`clients/e2e/tests/e3-send-condition.spec.ts`（E3-1、E3-1b）。
+- **不放宽审批**：仍一卡一批；提示只是说明，不改变批准本身。
+### 设置：表单最多两层，搜索按字段名找到具体一项（S5，2026-12-05）
+更新 §触5.6：
+- **缘由**：设置页的搜索只匹配页面标题和关键词，知道字段名（「单次输出上限」「max_tokens」）也只能落到一整页再自己翻；`models.yaml` 的档位 › 价格、档位 › 备用模型 › 价格画成三到四层标题，越往里越难认。
+- **改成**：组里的组不再单起一层，字段并进上一层，名字是「组 · 字段」（`lib/form-renderer.ts` `flattensGroup`）。搜索框加「配置项」结果：按各表单字段的中文名、YAML 键匹配（`lib/settings-search.ts`），点了打开「高级配置」对应文件、开高级字段、展开沿途的组、滚到并标出那一项。`self.yaml` 不取、不进索引。
+- **限制**：列表和映射行里的字段不进索引；列表行展开后的内容不受两层限制（行本身就是一层）。读不到的表单在结果下方写明哪几个文件搜不到。
+- 验收：E2E `E5-3`（`clients/e2e/tests/e5-3-settings-search.spec.ts`），单测 `clients/web/test/settings-search.test.ts`，虚构数据。
+
+### 飞书紧急卡带「在 App 里打开」，默认关（S7-M3，2026-12-05）
+更新 §触6.3 系统通知（同步 `tech/07-clients.md`）：
+- **缘由**：手机通知第一步先不上 FCM。紧急类本来就推飞书，在飞书卡上给一个打开 App 对应那张卡的链接，零新外部服务。
+- **做法**（`hub/src/channels/feishu/cards.ts`）：待批的审批卡（等你回 `ask`、外发和其余审批；卡上写着有效期）多一个 `open_url` 按钮，链接 `untread://item/<类型>:<编号>`。只认 App 打得开的类型（`approval`、`thread`、`task`）和纯编号，`oc_`、`ou_` 这类飞书 ID 一律不进链接；已处理的卡不带。卡片正文、`personal` 的一句话都不变。
+- **开关**：`channels.yaml` `feishu.app_links`，默认关。理由：从飞书进 App 是新入口；第二中继（S7-M2）开之前手机连不上主；桌面只认配对链接；自定义 scheme 按钮还没在真飞书上验。
+- **App**：`item/[ref]` 等 `boot()` 读完配对再决定，没配对转配对页，配好回到那张卡。
+- **没做**：推队列发飞书的那一行文字（`push/queue.ts` 经 `toOutlet` 发纯文本）不带链接；分拣提醒卡（别人在飞书里等我回）不带，它在飞书里回就行，App 的等你页也不列它。
+- 验收：`hub/test/s7-app-link.test.ts`（卡含链接、不含 `oc_` 和正文、默认关时没有），Maestro `E7-6-deeplink`（深链冷启动、后台唤起进对应卡，未配对落配对页），虚构数据。
+
+### 「等你 N」只有一个数：待批、外发异常、任务等我、事等我回合并计数（S1，2026-12-05）
+更新 §触6.1 第 4 条：
+- **缘由**：要我动的事散在对话页顶部条、办事 › 等你点头、侧栏后台任务、在办的事、飞书提醒五处；侧栏和 Dock 角标只数待批审批，任务等回答、事等我回、外发卡等授权都不计数，几处数字对不上。
+- **改成**：`clients/web/src/lib/waiting.ts` 把待批的卡、外发异常（发送失败、通道未接、等授权 `awaiting_auth`、回执不明；我收起的不算）、任务等我（中断、久无输出、卡不在手上的提问）、事等我回合成一个有序列表和一个数，顺序是外发异常 → 待批 → 任务 → 事，同类新的在前。任务有待批的卡、事有待批的卡或父事已在列时不重复计。已批准、正在发出的卡不计数。
+- 接入：Electron Dock 角标；`awaiting_auth` 的卡和发送失败一样留在对话页和办事页可见（`lib/approvals.ts`）；对话页顶部条显示「等你 N」和按类的一句摘要，点开列出全部（原来只列 3 张、只含审批，且排除了时间线里已有的卡），可滚动；办事页「等你点头」标签和页头用同一个数，卡下面列出任务和事。侧栏角标由 S6 接入（导出 `useWaitingCount(store)`）。
+- **键盘**（`components/ApprovalCard.tsx`）：选中卡片后 A 批准这一张（和按钮同一个决定，不批量、不放宽任何审批）、R 打开拒绝原因（回车确认、Esc 回到卡）、J / K 或 ↓ / ↑ 换张，批完焦点落到下一张；只在卡片本身有焦点时生效，焦点在输入框或按钮上不触发；按钮上和卡底有快捷键提示。E2E 测试台加了假飞书通道（`feishu_channel`，什么也不往外发），用来造发出去和等授权两种结果。
+
+### 客户端改写成现状：桌面是 `clients/web`，手机是三屏伴侣，两端共用 `clients/shared`（S8，2026-12-05）
+更新 §触6.2、§触6.3、§触6.9（同步 `tech/07-clients.md`、`README.md` 的 clients 一行）：
+- **缘由**：§触6.2、§触6.3 还写「一套 RN 界面，桌面用 RN Web 构建」。实际桌面一直加载 `clients/web`（React DOM + Vite，`desktop:web` 拷 `web/dist`），约 3.5 万行、迭代很快；`clients/app` 约 8 千行，按一套界面把手机追平维护不了。
+- **改成**：两套界面，共用 `clients/shared`（连接、store、写操作、markdown 和 diff 解析、链接判定、设备密钥接口）。手机只做主对话、等你、任务进度三屏，设置、知识库工作台、回看全量、复杂排障留在桌面；真机跑不通时的备选是保留 Expo 壳和原生件、对话时间线换成内嵌 web 渲染。
+- **§触6.3 没选的**：手机用 WebView / Capacitor 壳装 `clients/web` 不选，真实理由是桌面三栏要整体改响应式、还要另写安卓 bridge；PWA 仍不选（浏览器里没有可用的密钥存储）。
+- **§触6.9**：「追平」只指桌面；桌面验收场景在 `clients/e2e`（Playwright，跑 `web/dist`，真中继和主，虚构数据）。
+- `tech/07-clients.md`：目录补 `shared/`、`web/`、`e2e/`，框架、Electron 产物来源、CI 步骤改成现状，记下 `app.info` bridge 与 `install-local.ts`；`style-src 'unsafe-inline'` 的原理由（RN Web）已不直接成立，能否收紧另测。
+
+### 停机错过的定时推送恢复后补发一次（S4，2026-12-05）
+更新 §底4.1（同步 `hub/seed/config/jobs.yaml` 注释）：
+- **缘由**：晚到 15 分钟以上的 schedule 一律记 `missed` 不跑，合盖过夜后早上的日运推送连着两天没收到。
+- **补发**（`hub/src/timers/schedule.ts`）：只看最近一个已到期的周期，到期不满 12 小时就在恢复后补发一次，文本开头写「【补发：本该 MM-DD HH:MM 发，当时不在线】」，`job.<name>.last` 记 `catchup: true`，代码任务同样补跑一次并记录。去重键仍是 `任务名:原到期时间`，同一周期不会发两次。
+- **仍记 missed**：更早的周期、超过 12 小时的，以及补发时已进入夜间静默、原定时间又不在夜里的非 `urgent` 对话类任务。补发遇到活跃静默窗口照常顺延，顺延上限从补发时刻起算。
+- 回归用例 `hub/test/s4-timer-catchup.test.ts`，虚构数据。
+
+### 寒暄不再变成事：纯问好、道谢、表情的事件压到「知道就行」并算噪音（S4，2026-12-05）
+更新 §读3.2：
+- **缘由**：两个人在群里互相问好、道谢，模型把它记成「要你回 / 要盯」，事件一直开着，自动整理据此建了事。
+- **判定**（`isSmallTalk`，`hub/src/ledgers/events.ts`）：去掉 @、表情和标点后只剩寒暄词（你好、在吗、哈哈、谢谢、好的、收到、早、晚安、辛苦了……）或只有表情，算寒暄；带别的内容的不算。
+- **分拣**（`hub/src/triage/triage.ts`）：事件里的消息全是寒暄时，等级压到「知道就行」，不起草不上报；只有 @ 了我的那条仍提醒，其余归档。
+- **整理**：`isBroadcastNoiseEvent` 把全是寒暄的事件当噪音，自动整理两层都跳过，`watch` 也不再默认开着。
+- 回归用例 `hub/test/s4-smalltalk.test.ts`，虚构数据。
+
+### 提醒不再出现群 ID：按名字称呼地方和人，说清要回什么、回完会怎样（S4，2026-12-05）
+更新 §读2.4：
+- **缘由**：bot 入驻群的消息经事件推送入库，原始记录里没有群名和发送人名。分拣提示词的头一行因此写成 `群：oc_…`，模型把 ID 抄进摘要；提醒卡片显示「群 · ?」，转交主 agent 和起草的提示词也退回群 ID。
+- **取名**（`hub/src/triage/names.ts`）：群列表 → 同群别的消息 → 私聊对方；人名查同一发送人别的消息；查不到写「未命名群聊」/「私聊」。`scrubIds` 把文本里残留的 ID 换成名字（人取不到名写「某人」，消息与话题 ID 去掉）。
+- **接入**：`triageUserText`、事件入账（place / actor / summary）、`buildNoticeBatch`、`noticeText`、`escalate`、起草提示词与审批卡标题（`hub/src/triage/{prompts,triage}.ts`），早报与工具读到的 `eventLine`（`hub/src/ledgers/events.ts`）；飞书卡片出卡前再过一遍（`hub/src/channels/feishu/cards.ts`）。发送目标仍用原 ID，不受影响。
+- **卡片上下文**：开着的要你回 / 拍板单独一行「要你回：摘要」，下引原话；末尾一句回完会怎样。
+- 回归用例 `hub/test/s4-notice-names.test.ts`，虚构数据。
+
+### 已回过的不再提醒「要你回」：停机期间的本人回复、话题回复与私聊引用（S4，2026-12-05）
+更新 §读2.5「怎么关」：
+- **停机 / 合盖超过 6 小时**：观察器原来只回看 6 小时，期间我在飞书里回的话整段丢掉，问题第二天仍出现在早报的「等你回」。现在别人的旧消息照旧不补，我自己的话按发送人往回补到 72 小时，补进来照常 `markReplied`（`hub/src/channels/feishu/observer.ts`）。
+- **话题回复**：飞书消息有人回复后才带话题号，先入库的问题原消息没有，我在话题里回复因此谁也关不掉。我在不认识的话题里说话时，观察器用 `+messages-mget` 把这处还开着的问题再取一次，带上该话题号的补上 `thread_id`，每个话题每个进程只查一次，查不到维持原样（`threadRootCandidates` / `setMessageThread`，`hub/src/ledgers/events.ts`）。
+- **私聊**：引用对方一句不算事的话、或在私聊的另一个话题里说，按「私聊里说的话算回应最新的一件」处理；引用别的问题仍只算那件，群里规则不变（`answerKind`）。
+- 回归用例 `hub/test/s4-replied-closes.test.ts`，虚构数据。
+
+### 外发卡批次汇总与「全部重试」（S3，2026-12-05）
+更新 §底3.3（同步 `tech/02-protocol.md`）：
+- **协议纯加法**：`protocol/api/read.ts` 新增 `ApprovalsDeliveryQuery`、`DeliveryItem`、`DeliverySummary`、`ApprovalsDeliveryRes`；`protocol/api/write.ts` 新增 `ApprovalsRetryStuckReq`、`ApprovalsRetryStuckRes`，`WRITES` 登记 `POST /api/v1/approvals/retry-stuck`（`confirmed`）；`protocol/schemas.ts` 登记两条路由。
+- **后端（`hub/src/approvals.ts`）**：`deliverySummary()` 按客户端给的 `ids`（或近 24 小时 / `since`）汇总已批 `send` 卡的已发、在路上、卡住、可重试数与分组原因；`retryStuck()` 逐张调 `retryApproval()`，只收 `failed` / `unrouted` / `awaiting_auth`，`unknown`、`expired` 进 `skipped`，待批卡不在批次里。路由接在 `hub/src/api/index.ts`（读）与 `hub/src/api/writes.ts`（写，`client_ops` 幂等）。
+- **不放宽审批**：「全部重试」不批准任何卡，每张照旧过 `retryApproval` 的准入与正文快照核对。
+
+### 外发卡等授权续发：个人身份不可用时不算失败，授权后自动发一次（S3，2026-12-05）
+更新 §底3.3（同步 `tech/02-protocol.md`、`tech/03-hub.md`、`tech/04-schema.md`）：
+- **缘由**：4 天里 9 张外发卡只发出 4 张，原因是飞书个人身份授权缺失或过期；批准后才失败、失败后要逐张重试。
+- **等授权态（`hub/src/outbox.ts`、`hub/src/channels/feishu/{plugin,user}.ts`、`hub/src/channels/types.ts`）**：以我名义发送先过原有逐项核对（核对不过照旧 `failed`），再探 user 身份（`userSendBlocker`，10 秒缓存；探测失败不拦）或识别授权类发送错误（`userSendBlockOfError`）。不可用时 `SendResult` 加法字段 `await_auth`，outbox 把行标 `awaiting_auth`、不计尝试次数；每 30 秒原地复查（不改状态、不刷事件），授权恢复后原行原 `idem_key` 发出一次；过 `send_by` 作废并回执原文。
+- **客户端可见（协议纯加法）**：`Delivery` 新增可选 `reason`、`reason_code`、`action_hint`、`retryable`（`hub/src/approvals.ts` `deliveryInfo`，`hub/src/api/views.ts` 填入）；`bootstrap()` 的留置列表纳入 `awaiting_auth`；`POST /api/v1/approvals/:id/retry` 也收 `awaiting_auth`（立刻再问一次）。
+- **回执与提醒**：进入等授权时落一条本地 `run_items`（`name='approval_delivery_awaiting_auth'`）；用户本人飞书私聊 30 分钟内只提醒一次。
+- **不放宽审批**：仍一卡一批；只续发已批准的卡，正文、目标与幂等键不变。
 
 ### 贯通任务实时分步骤清单：三大执行器统一翻译与轻量折叠步骤条（#195，2026-12-04）
 更新 `tech/02-protocol.md`、`tech/04-schema.md`：

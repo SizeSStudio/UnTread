@@ -17,7 +17,8 @@
 #                      repo: the repo C-tier proposals are worked on in (a task on the default node, PR back to the card).
 #       improve_review → the two-week look-back on proposals that went live; each gets a one-click rollback card.
 # A run that fails on the upstream (429, 5xx, network) is retried for 2 hours, never into the job's next firing; retry_hours: N changes that (§底4.3).
-# A job more than 15 minutes late (the hub was down) is recorded as missed, not run. /job in the DM lists them; /job <name> runs one now.
+# A job more than 15 minutes late (the hub was down, the Mac asleep): its latest period is sent once on recovery, marked 补发,
+# if it fell due less than 12 hours ago; older periods are recorded as missed. /job in the DM lists them; /job <name> runs one now.
 
 dream:      { every: day, at: "03:00", do: dream, max_delete: 0.2, max_add: 6, archive_days: 90 }
 backup:     { every: day, at: "03:30", do: backup }

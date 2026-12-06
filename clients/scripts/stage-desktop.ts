@@ -8,6 +8,7 @@ import { execFileSync } from 'node:child_process'
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { gitStamp, writeBuildStamp } from '../desktop/build-info.ts'
 
 const SEMVER_RE = /^(?:client-v|v)?(\d+)\.(\d+)\.(\d+)$/
 
@@ -145,6 +146,12 @@ export function stageDesktop(): void {
   }
   cpSync(webDir, path.join(stageDir, 'clients/desktop/web'), { recursive: true })
 
+  // 3b) Which commit this is (desktop/build-info.ts): main shows it in 设置 › 运行状态. No git, no stamp: the app
+  //     then says it doesn't know, rather than showing a guess.
+  const stamp = gitStamp(repoDir)
+  if (stamp) writeBuildStamp(path.join(stageDir, 'clients/desktop'), stamp)
+  else console.warn('stage-desktop: not a git checkout; the build carries no commit stamp')
+
   // 4) Resolve transitive production dependencies for hub + relay + node + protocol from root node_modules
   //    (automatically excludes devDependencies and @anthropic-ai/claude-agent-sdk-* platform binaries, keeping pure-JS @anthropic-ai/claude-agent-sdk)
   const rootNm = path.join(repoDir, 'node_modules')
@@ -216,7 +223,7 @@ export function stageDesktop(): void {
     ) + '\n',
   )
 
-  console.log(`stage-desktop: staged ${pkg.productName ?? 'UnTread'} v${appVersion} (${resolved.size} prod packages) into ${path.relative(repoDir, stageDir)}`)
+  console.log(`stage-desktop: staged ${pkg.productName ?? 'UnTread'} v${appVersion}${stamp ? ` @ ${stamp.short}${stamp.dirty ? '+dirty' : ''}` : ''} (${resolved.size} prod packages) into ${path.relative(repoDir, stageDir)}`)
 }
 
 if (import.meta.main) {

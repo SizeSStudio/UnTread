@@ -24,7 +24,8 @@ export function AppearancePane() {
     { id: 'system', title: '跟随系统', subtitle: '自动同步 macOS 外观模式', previewBg: 'linear-gradient(135deg, #F4F6F8 50%, #0E1115 50%)', previewAccent: '#1B4B6B' },
   ]
 
-  const previewFontSize = prefs.fontSize === 'compact' ? '14px' : prefs.fontSize === 'comfortable' ? '16.5px' : '15px'
+  // mirrors --fs-chat in styles/workbench.css; the preview itself uses the real token (text-chat)
+  const chatPx = prefs.fontSize === 'compact' ? '15px' : prefs.fontSize === 'comfortable' ? '17.5px' : '16px'
   const previewGap = prefs.density === 'compact' ? 'gap-2' : 'gap-3'
 
   return (
@@ -39,7 +40,7 @@ export function AppearancePane() {
         <div className="px-4 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-rail)]/80 flex items-center justify-between text-xs text-[var(--ink-secondary)]">
           <span>实时界面预览 · {resolved === 'dark' ? '寒山银墨' : '素瓷靛水'}</span>
           <span className="font-mono ut-num">
-            {prefs.fontSize} · {prefs.density} · {prefs.sendKey === 'enter' ? 'Enter 发送' : '⌘Enter 发送'}
+            正文 {chatPx} · {prefs.density} · {prefs.sendKey === 'enter' ? 'Enter 发送' : '⌘Enter 发送'}
           </span>
         </div>
         <div className={`p-4 bg-[var(--bg-canvas)] flex flex-col ${previewGap}`}>
@@ -48,14 +49,14 @@ export function AppearancePane() {
               style={{
                 background: 'var(--user-bubble-bg)',
                 color: 'var(--user-bubble-ink)',
-                fontSize: previewFontSize,
+                borderColor: 'var(--user-bubble-border)',
               }}
-              className="px-3.5 py-2 rounded-[var(--r-card)] max-w-[78%] leading-relaxed shadow-[var(--shadow-sm)]"
+              className="px-4 py-2.5 rounded-[18px] rounded-br-md border max-w-[78%] text-chat"
             >
               帮我把飞书群聊里的跟进事项归到这周主线里，先别对外回复。
             </div>
           </div>
-          <div style={{ fontSize: previewFontSize }} className="text-[var(--ink-primary)] leading-relaxed max-w-[85%]">
+          <div className="text-chat text-[var(--ink-primary)] max-w-[85%]">
             已经归入「本周主线」，待回复的 2 条草稿已放进 <strong className="font-medium">办事 · 等你点头</strong>，等你确认后再发出。
           </div>
           <div className="ut-composer px-3.5 py-2 flex items-center justify-between text-xs text-[var(--ink-secondary)]">
@@ -107,7 +108,7 @@ export function AppearancePane() {
       <SettingsSection title="排版与输入习惯">
         <SettingsRow
           title="界面与正文字号"
-          description="同步调整对话正文与全局工作台界面的阅读字号"
+          description="对话正文、按钮与说明文字一起放大缩小（标准档正文 16px、说明 13px）"
           control={
             <SegmentedControl<FontSizePref>
               value={prefs.fontSize}

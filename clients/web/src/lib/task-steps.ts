@@ -1,6 +1,6 @@
 // Pure view-model helpers for live plan step checklists (#195).
 // Plain TypeScript without JSX/React so `node --test` exercises every branch directly.
-import type { Item, Task } from '../../../../protocol/api/entities.ts'
+import type { Input, Item, Task } from '../../../../protocol/api/entities.ts'
 import { normalizePlanSteps, type PlanStep, type PlanStepStatus } from '../../../../protocol/plan.ts'
 import type { TimelineRow } from '../../../shared/src/store/store.ts'
 import type { CapsuleStageInfo } from './task-capsule.ts'
@@ -259,6 +259,15 @@ export function formatTaskStepSubtitle(
 }
 
 /**
+ * The engine's wake-up for the conversation that dispatched a task (PD-04, hub tasks/engine-finish.ts
+ * notifyOriginLaneOnTaskEnd): an instruction to the main agent, not something I said. The task's capsule already
+ * shows the end and the agent's reply is the report, so the timeline leaves it out instead of drawing it as my bubble.
+ */
+export function isTaskWakeUp(inp: Pick<Input, 'kind' | 'source'>): boolean {
+  return inp.kind === 'task' && inp.source === 'task_done'
+}
+
+/**
  * Group timeline rows into segments while hoisting each run's single `plan` item cleanly
  * above that run's WorkLog / output without splitting consecutive tool calls.
  */
@@ -319,6 +328,8 @@ export function buildTimelineSegments(rows: readonly TimelineRow[]): ChatTimelin
     } else if (row.entity === 'task') {
       flushTools()
       taskBuf.push(row)
+    } else if (row.entity === 'input' && isTaskWakeUp(row.rec.data as Input)) {
+      continue
     } else {
       flushTools()
       flushTasks()

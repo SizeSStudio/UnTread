@@ -15,6 +15,7 @@ import { all, emit, one, run, tx } from "../db/ambient.ts";
 type Row = Record<string, any>;
 import { log } from "../log.ts";
 import { localStamp } from "../time.ts";
+import { placeName, scrubIds } from "../triage/names.ts";
 import { matterReviewConf } from "./conf.ts";
 import { MAIN_OPEN, OPEN_MATTER, familyIds, inList, liveId, rootId } from "./matters.ts";
 
@@ -71,6 +72,23 @@ export function isMutedByDismissal(fps: readonly string[]): boolean {
   );
 }
 
+// S4: pleasantries — greetings, thanks, acknowledgements, laughter, stickers — made of nothing but these words
+const SMALL_TALK_RE = /^(?:大家好|你好|您好|hello|hi|hey|嗨|哈喽|在吗|在么|在嘛|在不在|哈+|呵+|嘿+|嘻+|谢谢你|谢谢您|谢谢|谢啦|多谢|感谢|thx|thanks|thankyou|好的|好滴|好嘞|好哒|好|ok|okay|嗯+|恩+|噢+|哦+|喔+|收到|了解|明白|早上好|上午好|中午好|下午好|晚上好|早安|午安|晚安|早|辛苦|拜拜|再见|bye|了|啦|呀|啊|呢|吧|哒)+$/;
+const PICTURE = () => /\[[^[\]\s]{1,8}\]|\p{Extended_Pictographic}/gu;
+
+/**
+ * True when a message is only small talk: 「你好」「在吗」「哈哈」「谢谢」「收到」「早」, an emoji or a sticker code like
+ * 「[微笑]」 (mentions aside). Anything with content beyond that (「收到，下午三点评审」) is not.
+ */
+export function isSmallTalk(text: unknown): boolean {
+  const s = String(text ?? "").replace(/@\S+/g, " ").trim();
+  if (!s) return false;
+  const hadPicture = PICTURE().test(s);
+  const rest = s.replace(PICTURE(), "").replace(/[\p{P}\p{S}\p{Z}\s\uFE0F\u200D]/gu, "").toLowerCase();
+  if (!rest) return hadPicture;
+  return rest.length <= 20 && SMALL_TALK_RE.test(rest);
+}
+
 /** Deterministic broadcast noise guard: pure bot broadcasts & periodic digest/CI reports never become matters or tidy questions. */
 export function isBroadcastNoiseEvent(e: {
   level?: string | null;
@@ -99,8 +117,10 @@ export function isBroadcastNoiseEvent(e: {
   }
   if (msgIds.size) {
     const ids = [...msgIds];
-    const rows = all(`SELECT sender_kind FROM messages WHERE id IN (${ids.map(() => "?").join(",")})`, ...ids);
+    const rows = all(`SELECT sender_kind, text FROM messages WHERE id IN (${ids.map(() => "?").join(",")})`, ...ids);
     if (rows.length > 0 && rows.every((r) => r.sender_kind === "bot")) return true;
+    // S4: an event made only of pleasantries is no matter and nothing to watch
+    if (rows.length > 0 && rows.every((r) => isSmallTalk(r.text))) return true;
   }
 
   const kind = String(e.kind ?? "");
@@ -185,12 +205,21 @@ const MAX_BETWEEN = 3;
  * @-ing someone else is not a response.
  */
 function answerKind(w: Word, said: Said[], chat: string): "direct" | "plain" | null {
-  if (w.replyTo) return said.some((m) => m.id === w.replyTo) ? "direct" : null;
+  const conv = said.some(oneConversation);
+  if (w.replyTo) {
+    if (said.some((m) => m.id === w.replyTo)) return "direct";
+    // S4: in a DM, quoting one of the peer's lines that is no ask ("在吗") is still his answer there; a quote of
+    // another ask answers that one, and in a group a quote of something else never counts
+    if (!conv || one("SELECT 1 FROM messages WHERE id=? AND event_id IS NOT NULL", w.replyTo)) return null;
+  }
   const last = said.reduce((a, b) => (later(b, a) ? b : a));
   if (!later(w, last)) return null;
-  if (w.thread) return said.some((m) => m.thread === w.thread || m.id === w.thread) ? "direct" : null;
+  if (w.thread) {
+    if (said.some((m) => m.thread === w.thread || m.id === w.thread)) return "direct";
+    return conv ? "plain" : null;   // S4: a DM thread is still the same one-to-one conversation
+  }
+  if (conv) return "plain";
   if (said.every((m) => m.thread)) return null;   // asked in a thread, he spoke in the main chat
-  if (said.some(oneConversation)) return "plain";
   if (said.some((m) => m.surface?.startsWith("source:"))) return null;   // a feed: only reply_to / thread tie his word to an item
   if (w.mentions?.length) return said.some((m) => m.sender && w.mentions!.includes(m.sender)) ? "plain" : null;
   const mine = new Set(said.map((m) => m.id));
@@ -198,6 +227,19 @@ function answerKind(w: Word, said: Said[], chat: string): "direct" | "plain" | n
     .map(saidOf).filter((m) => !mine.has(m.id) && later(m, last) && later(w, m));
   return others.length <= MAX_BETWEEN ? "plain" : null;
 }
+
+/**
+ * S4: a Feishu message only carries its thread id once someone has replied in the thread, so an ask stored before
+ * that has none and his word in the thread would answer nothing. Asks still open in this chat that might be the root
+ * of a thread (no thread id yet); the observer looks them up and fills it in with `setMessageThread`.
+ */
+export function threadRootCandidates(chat: string, limit = 50): string[] {
+  return all(`SELECT m.id FROM messages m JOIN events e ON e.id=m.event_id
+      WHERE m.chat_id=? AND m.thread_id IS NULL AND m.id LIKE 'om_%' AND e.state='open' AND e.level IN ('reply','decide')
+      ORDER BY m.ts DESC LIMIT ?`, chat, limit).map((r) => String(r.id));
+}
+export const setMessageThread = (ids: readonly string[], thread: string) =>
+  ids.length ? Number(run(`UPDATE messages SET thread_id=? WHERE thread_id IS NULL AND id IN (${ids.map(() => "?").join(",")})`, thread, ...ids).changes) : 0;
 
 const PLAIN_BURST_MS = 30 * 60_000;
 /** #161: one person's split messages in a DM (「子账号」「抢机器」「让 X 去搞一下？」) are one turn; a quote of one closes them all */
@@ -655,10 +697,12 @@ export function eventsQuery(o: { matter?: number; topic?: string; from?: number;
 
 const STATE_ZH: Record<string, string> = { open: "等他", seen: "", done: "已处理", dropped: "不用了" };
 export function eventLine(e: Record<string, any>, o: { date?: boolean; tag?: boolean } = {}): string {
-  const where = [e.place ? `「${e.place}」` : "", e.actor ? `${e.actor}：` : ""].join("");
+  // S4: an event stored with no place (the bot's event path) or a summary echoing an id still reads by name
+  const place = e.place || String(e.place_id ?? "").startsWith("oc_") ? placeName(e.place_id, undefined, e.place) : "";
+  const where = [place ? `「${place}」` : "", e.actor ? `${scrubIds(e.actor)}：` : ""].join("");
   const hang = e.matter_id ? `（事 #${e.matter_id}）` : e.topic ? `（话头：${e.topic}）` : "";
   const st = STATE_ZH[e.state] ? ` [${STATE_ZH[e.state]}]` : "";
-  return `${o.date === false ? "" : `${localStamp(e.ts).slice(5, 16)} `}[${LEVEL_ZH[e.level] ?? e.level}·${KIND_ZH[e.kind] ?? e.kind}] ${where}${e.summary}${hang}${st}${o.tag === false ? "" : ` ‹event:${e.id}›`}`;
+  return `${o.date === false ? "" : `${localStamp(e.ts).slice(5, 16)} `}[${LEVEL_ZH[e.level] ?? e.level}·${KIND_ZH[e.kind] ?? e.kind}] ${where}${scrubIds(e.summary, { chat: e.place_id })}${hang}${st}${o.tag === false ? "" : ` ‹event:${e.id}›`}`;
 }
 
 /** asks still waiting on him (newest first), from the last `days` days (excludes asks on closed/dropped matters) */

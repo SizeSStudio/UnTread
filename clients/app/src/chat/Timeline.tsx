@@ -2,15 +2,19 @@
 // borderless prose for assistant replies, warm bubbles for user messages, sleek collapsible tool pills,
 // live approval cards, and a welcoming empty state with quick starters.
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
-import { Pressable, Text, View, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native'
+import { LogBox, Pressable, Text, View, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native'
 import type { LegendListRef } from '@legendapp/list/react-native'
-import { Link } from 'expo-router'
+import { Link, useRouter } from 'expo-router'
 import { ThreadItemsRes } from '../../../../protocol/api/read.ts'
-import type { Item, Task } from '../../../../protocol/api/entities.ts'
+import type { Input, Item, Task } from '../../../../protocol/api/entities.ts'
 import { normalizePlanSteps } from '../../../../protocol/plan.ts'
-import { actions, conn, store, useConn, writes } from '../conn/client.ts'
+import { actions, conn, store, useConn, useHubPresence, writes } from '../conn/client.ts'
 import { refOf } from '../conn/actions.ts'
-import { htmlRefOf, openHtml } from '../html/open.ts'
+import { toolFileRefs, type LocalFileRef } from '../../../shared/src/files/refs.ts'
+import { LocalPicture } from '../files/LocalPicture.tsx'
+import { FileOriginCtx, fileHref, paramsOfBlob, paramsOfRef, useFileOrigin, type FileOrigin } from '../files/open.ts'
+import { htmlRefOf, openHtml, showsHtmlInApp } from '../html/open.ts'
+import { FileHooksCtx, type FileHooks } from '../render/files.ts'
 import { useList, useTimeline, useWrites } from '../store/hooks.ts'
 import type { Live, Rec, TimelineRow } from '../store/store.ts'
 import { Icon } from '../ui/Icon'
@@ -21,6 +25,10 @@ import { ApprovalCard } from './ApprovalCard.tsx'
 import { CodeBlock } from '../render/CodeBlock.tsx'
 import { Markdown } from '../render/Markdown.tsx'
 import { parseMarkdown, StreamingMarkdown } from '../render/md.ts'
+
+// LegendList warns when its first scroll to the end gives up on a short or still-growing list. Harmless here (it
+// re-anchors on the next item), but in a dev build its toast sits over the tab bar and takes the taps meant for it.
+if (__DEV__) LogBox.ignoreLogs(['LegendList bootstrap initial scroll aborted'])
 import { ChatList } from './ChatList'
 import { DiffBlob, shaOf } from '../task/DiffBlob.tsx'
 import { DiffView } from '../task/DiffView'
@@ -39,6 +47,10 @@ const Md = memo(function Md({ text }: { text: string }) {
   return <Markdown tree={tree} />
 })
 
+function isTaskWakeUp(inp: Pick<Input, 'kind' | 'source'>): boolean {
+  return inp.kind === 'task' && inp.source === 'task_done'
+}
+
 const INPUT_STATUS: Record<string, string> = { failed: '出错了', dropped: '撤回了', interrupted: '被打断了' }
 
 function Column({ children }: { children: ReactElement | (ReactElement | null)[] }) {
@@ -50,7 +62,9 @@ function InputRow({ rec, busyLane }: { rec: Rec<'input'>; busyLane: boolean }) {
   const target = refOf('input', d.id)
   const { op, refusal, busy } = useWrites(writes, (w) => ({ op: rec.pending ? w.op(rec.pending) : undefined, refusal: w.refusal(target), busy: w.busy(target) }))
   const queued = !rec.pending && d.status === 'received' && busyLane
-  const state = rec.pending ? (op?.state === 'queued' ? '等连上' : '发送中') : queued ? '排队中' : INPUT_STATUS[d.status] ?? ''
+  const away = useHubPresence().offline
+  // written while the hub was away or the line was down: the write layer resends it once live (same client_op_id)
+  const state = rec.pending ? (op?.state === 'queued' ? (away ? '主不在线，上线后补发' : '等连上后补发') : '发送中') : queued ? '排队中' : INPUT_STATUS[d.status] ?? ''
   return (
     <Column>
       <View
@@ -62,7 +76,7 @@ function InputRow({ rec, busyLane }: { rec: Rec<'input'>; busyLane: boolean }) {
         } ${rec.pending ? 'opacity-70' : ''}`}
       >
         {!d.owner && d.sender_name ? <Text className="text-muted-foreground text-xs font-medium mb-1">{d.sender_name}</Text> : null}
-        <Text selectable className={`text-[14.5px] ${d.owner ? 'text-user-bubble-foreground' : 'text-foreground'}`} style={{ lineHeight: 23 }}>
+        <Text testID="input-text" selectable className={`text-[14.5px] ${d.owner ? 'text-user-bubble-foreground' : 'text-foreground'}`} style={{ lineHeight: 23 }}>
           {d.text ?? `（${d.kind}）`}
         </Text>
         <View className="flex-row items-center gap-2 mt-1.5">
@@ -91,13 +105,35 @@ function InputRow({ rec, busyLane }: { rec: Rec<'input'>; busyLane: boolean }) {
 
 function HtmlOpen({ body }: { body: unknown }) {
   const h = htmlRefOf(body)
+  const origin = useFileOrigin()
+  const router = useRouter()
   const [msg, setMsg] = useState('')
   if (!h) return null
   return (
     <View className="mt-2 rounded-xl border border-border bg-secondary px-3 py-2 flex-row items-center gap-2">
       <Text className="text-muted-foreground text-xs flex-1" numberOfLines={1}>{h.name} · {Math.ceil(h.size / 1024)} KB</Text>
-      <Btn small label="用浏览器打开" onPress={() => { setMsg('…'); void openHtml(h).then((r) => setMsg(r.ok ? '' : r.error), () => setMsg('没拉到，连上后再试')) }} testID="html-open" />
+      {showsHtmlInApp() ? <Btn small variant="primary" label="查看" onPress={() => router.push(fileHref(paramsOfBlob(h, origin)) as never)} testID="html-view-open" /> : null}
+      <Btn small label="用浏览器打开" onPress={() => { setMsg('…'); void openHtml(h, origin?.personal ?? true).then((r) => setMsg(r.ok ? '' : r.error), () => setMsg('没拉到，连上后再试')) }} testID="html-open" />
       {msg ? <Text className="text-muted-foreground text-xs">{msg}</Text> : null}
+    </View>
+  )
+}
+
+/** the files a tool call names (Write's file_path, a screenshot's path…): one tap opens each in the viewer */
+function ToolFiles({ args }: { args: unknown }) {
+  const refs = useMemo(() => toolFileRefs(args), [args])
+  const origin = useFileOrigin()
+  const router = useRouter()
+  if (!refs.length) return null
+  const open = (r: LocalFileRef) => router.push(fileHref(paramsOfRef(r, origin)) as never)
+  return (
+    <View className="mt-1.5 flex-row flex-wrap gap-1.5">
+      {refs.map((r) => (
+        <Pressable key={r.path} testID="tool-file-open" accessibilityRole="button" onPress={() => open(r)}
+          className="px-2 py-1 rounded-md border border-border bg-card hover:bg-muted max-w-full">
+          <Text className="text-foreground text-xs" numberOfLines={1}>查看 {r.name}</Text>
+        </Pressable>
+      ))}
     </View>
   )
 }
@@ -123,6 +159,7 @@ function ToolRow({ d, live }: { d: Item; live?: Live }) {
             {open ? '▾' : '▸'} 工具 · {d.name ?? '执行'}{running ? '（运行中…）' : failed ? '（出错）' : ''}{d.truncated ? ' · 已截断' : ''}
           </Text>
         </Pressable>
+        {d.status !== 'running' ? <ToolFiles args={body?.args} /> : null}
         {open ? (
           <View className="mt-2 gap-1.5">
             {body?.preview !== undefined ? <CodeBlock text={body.preview} lang="" open={false} /> : null}
@@ -266,9 +303,19 @@ export function Timeline({ lane, threadId }: { lane: string; threadId: string | 
     if (threadId && !threadId.startsWith('op:') && newest > 0 && fg && liveConn) void actions.markRead('thread', threadId, newest)
   }, [threadId, newest, fg, liveConn])
   const data = useMemo<Row[]>(() => [
-    ...rows.map((row) => ({ key: `${row.entity}:${row.id}`, kind: 'row' as const, row })),
+    // the engine's wake-up after a task ends is an instruction to the main agent, not something I said (same as web)
+    ...rows.filter((row) => !(row.entity === 'input' && isTaskWakeUp(row.rec.data as Input)))
+      .map((row) => ({ key: `${row.entity}:${row.id}`, kind: 'row' as const, row })),
     ...live.map((l) => ({ key: `live:${l.run}:${l.item}`, kind: 'live' as const, live: l })),
   ], [rows, live])
+  // where a file opened from here came from: 批注 go back to this lane; anything not known to be work stays off the disk
+  const domain = store.threadByLane(lane)?.data.domain
+  const origin = useMemo<FileOrigin>(() => ({ lane, personal: domain !== 'work' }), [lane, domain])
+  const router = useRouter()
+  const hooks = useMemo<FileHooks>(() => ({
+    open: (r) => router.push(fileHref(paramsOfRef(r, origin)) as never),
+    Picture: LocalPicture,
+  }), [router, origin])
   const listRef = useRef<LegendListRef>(null)
   const atBottom = useRef(true)
   const [unseen, setUnseen] = useState(false)
@@ -321,6 +368,8 @@ export function Timeline({ lane, threadId }: { lane: string; threadId: string | 
   }
 
   return (
+    <FileOriginCtx.Provider value={origin}>
+    <FileHooksCtx.Provider value={hooks}>
     <View className="flex-1">
       <ChatList ref={listRef} data={data} renderItem={render as never} onScroll={onScroll} ListHeaderComponent={header} />
       {unseen ? (
@@ -332,5 +381,7 @@ export function Timeline({ lane, threadId }: { lane: string; threadId: string | 
         </Pressable>
       ) : null}
     </View>
+    </FileHooksCtx.Provider>
+    </FileOriginCtx.Provider>
   )
 }

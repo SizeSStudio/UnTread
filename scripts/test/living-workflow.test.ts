@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { scanArchitecture } from "../arch-scan.ts";
 import { renderArchHtml } from "../living/arch-html.ts";
@@ -16,6 +17,17 @@ import {
   stripHookBlock,
   uninstallLocalTriggers,
 } from "../living-refresh.ts";
+import {
+  headAt,
+  hubDbIdle,
+  MAX_DEFER_MS,
+  parseEtime,
+  parseLaunchctlList,
+  serviceFiles,
+  syncServices,
+  type RestartState,
+  type ServiceHost,
+} from "../living/service-restart.ts";
 import { checkStories } from "../stories-check.ts";
 
 const REPO = resolve(import.meta.dirname, "../..");
@@ -501,4 +513,286 @@ test("living-refresh scans main via ephemeral worktree when repo is on another b
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+// ── launchd daemon restarts after --sync-main (scripts/living/service-restart.ts); launchctl is always a fake here ──
+
+type FakeJob = { pid: number | null; programArgs: string[] };
+function fakeHost(jobs: Record<string, FakeJob>, startedAt: (pid: number) => number | null = () => null) {
+  const kicks: string[] = [];
+  let nextPid = 9000;
+  const host: ServiceHost = {
+    job: (label) => jobs[label] ?? null,
+    startedAt,
+    kickstart: (label) => {
+      kicks.push(label);
+      const j = jobs[label];
+      if (j) j.pid = nextPid++;
+      return { ok: true };
+    },
+  };
+  return { host, kicks };
+}
+
+function serviceRepo(tmp: string) {
+  const git = (args: string[], cwd = join(tmp, "repo")) =>
+    execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const repoDir = join(tmp, "repo");
+  const put = (rel: string, body: string) => {
+    mkdirSync(join(repoDir, rel, ".."), { recursive: true });
+    writeFileSync(join(repoDir, rel), body);
+  };
+  mkdirSync(repoDir, { recursive: true });
+  git(["init", "-b", "main"]);
+  git(["config", "user.name", "UT Test"]);
+  git(["config", "user.email", "ut@localhost"]);
+  put("protocol/frames.ts", "export const F = 1;\n");
+  put("protocol/envelope.ts", "export const E = 1;\n");
+  put("hub/src/main.ts", 'import { F } from "../../protocol/frames.ts";\nimport { K } from "../../kb/src/config.ts";\nexport const H = F + K;\n');
+  put("kb/src/config.ts", "export const K = 1;\n");
+  put("kb/src/cli.ts", "export const CLI = 1;\n");
+  put("relay/src/main.ts", 'import { E } from "../../protocol/envelope.ts";\nexport const R = E;\n');
+  put("node/src/main.ts", "export const N = 1;\n");
+  git(["add", "."]);
+  git(["commit", "-m", "init"]);
+  const commit = (rel: string, body: string) => {
+    put(rel, body);
+    git(["add", rel]);
+    git(["commit", "-m", `touch ${rel}`]);
+    return git(["rev-parse", "HEAD"]);
+  };
+  const jobs = (): Record<string, FakeJob> => ({
+    "com.untread.hub": { pid: 101, programArgs: ["/usr/bin/node", join(repoDir, "hub/src/main.ts")] },
+    "com.untread.relay": { pid: 102, programArgs: ["/usr/bin/node", join(repoDir, "relay/src/main.ts")] },
+    "com.untread.node": { pid: 103, programArgs: ["/usr/bin/node", join(repoDir, "node/src/main.ts")] },
+  });
+  return { repoDir, git, put, commit, jobs, sha: () => git(["rev-parse", "HEAD"]) };
+}
+
+test("service-restart: per-service file sets follow the real import graph", () => {
+  const hub = serviceFiles(REPO, "hub");
+  assert.ok(hub.closure.has("hub/src/main.ts"));
+  assert.ok([...hub.closure].some((f) => f.startsWith("protocol/")), "hub loads protocol/");
+  assert.ok([...hub.closure].some((f) => f.startsWith("executors/")), "hub loads executors/");
+  assert.ok(hub.closure.has("kb/src/config.ts"), "hub loads kb/src/config.ts");
+  assert.ok(![...hub.closure].some((f) => f.startsWith("relay/") || f.startsWith("node/") || f.startsWith("clients/")));
+  assert.ok(hub.owns("hub/src/db/v1.sql") && hub.owns("hub/import/PROMPT.md") && hub.owns("package.json"));
+  assert.ok(!hub.owns("hub/test/db.test.ts") && !hub.owns("docs/DESIGN.md") && !hub.owns("kb/src/cli.ts"));
+
+  const relay = serviceFiles(REPO, "relay");
+  const relayOutside = [...relay.closure].filter((f) => !f.startsWith("relay/"));
+  assert.deepEqual(relayOutside, ["protocol/envelope.ts"], "relay only reaches protocol/envelope.ts");
+
+  const node = serviceFiles(REPO, "node");
+  assert.ok([...node.closure].some((f) => f.startsWith("executors/")));
+  assert.ok(![...node.closure].some((f) => f.startsWith("hub/")));
+});
+
+test("service-restart: defers while the hub is busy, forces after the cap, restarts idle, ignores unrelated changes", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ut-svc-restart-"));
+  try {
+    const r = serviceRepo(tmp);
+    const c1 = r.sha();
+    const jobs = r.jobs();
+    const { host, kicks } = fakeHost(jobs);
+    const lines: string[] = [];
+    const log = (l: string) => lines.push(l);
+    let state: RestartState = {
+      "com.untread.hub": { pid: 101, sha: c1 },
+      "com.untread.relay": { pid: 102, sha: c1 },
+      "com.untread.node": { pid: 103, sha: c1 },
+    };
+    const busy = () => ({ idle: false, reason: "1 run(s) running, 0 input(s) processing" });
+    const idle = () => ({ idle: true, reason: "hub idle" });
+    const t0 = 1_800_000_000_000;
+
+    // protocol/frames.ts is in hub's closure only
+    const c2 = r.commit("protocol/frames.ts", "export const F = 2;\n");
+    let out = syncServices({ repoDir: r.repoDir, state, host, idle: busy, now: t0, log });
+    assert.deepEqual(kicks, []);
+    assert.deepEqual(out.events.map((e) => [e.service, e.action]), [["hub", "deferred"]]);
+    assert.deepEqual(out.events[0]!.files, ["protocol/frames.ts"]);
+    assert.deepEqual(out.state["com.untread.hub"], { pid: 101, sha: c1, pendingSince: t0 });
+    assert.deepEqual(out.state["com.untread.relay"], { pid: 102, sha: c2 }, "relay unaffected, marked current");
+    assert.match(lines.at(-1)!, /com\.untread\.hub deferred \(1 run\(s\) running.*\| protocol\/frames\.ts$/);
+    state = out.state;
+
+    // still busy an hour later: the deferral keeps its original start
+    out = syncServices({ repoDir: r.repoDir, state, host, idle: busy, now: t0 + 60 * 60_000, log });
+    assert.deepEqual(kicks, []);
+    assert.equal(out.state["com.untread.hub"]?.pendingSince, t0);
+    state = out.state;
+
+    // past the 2h cap: restart anyway, logged before and after
+    lines.length = 0;
+    out = syncServices({ repoDir: r.repoDir, state, host, idle: busy, now: t0 + MAX_DEFER_MS + 1, log });
+    assert.deepEqual(kicks, ["com.untread.hub"]);
+    assert.equal(out.events[0]?.action, "restarted");
+    assert.equal(out.events[0]?.forced, true);
+    assert.deepEqual(out.state["com.untread.hub"], { pid: 9000, sha: c2 });
+    assert.equal(lines.length, 2);
+    assert.match(lines[0]!, /com\.untread\.hub restarting pid=101 \(still busy after 2h00m .*restarting anyway\)/);
+    assert.match(lines[1]!, /com\.untread\.hub restarted pid=9000 on [0-9a-f]{7}$/);
+    state = out.state;
+
+    // tests and docs are not loaded by anything: no restart
+    r.commit("hub/test/x.test.ts", "// test\n");
+    r.commit("docs/notes.md", "notes\n");
+    r.commit("kb/src/cli.ts", "export const CLI = 2;\n");
+    out = syncServices({ repoDir: r.repoDir, state, host, idle, now: t0 + MAX_DEFER_MS + 2, log });
+    assert.equal(kicks.length, 1);
+    assert.deepEqual(out.events, []);
+    state = out.state;
+
+    // a file hub reads by path at runtime (its own dir) while idle: restarted right away
+    const c4 = r.commit("hub/src/db/v9.sql", "-- new\n");
+    out = syncServices({ repoDir: r.repoDir, state, host, idle, now: t0 + MAX_DEFER_MS + 3, log });
+    assert.deepEqual(kicks, ["com.untread.hub", "com.untread.hub"]);
+    assert.equal(out.events[0]?.forced, false);
+    assert.deepEqual(out.state["com.untread.hub"], { pid: 9001, sha: c4 });
+    state = out.state;
+
+    // protocol/envelope.ts: relay and nothing else (hub doesn't import it in this fixture)
+    r.commit("protocol/envelope.ts", "export const E = 2;\n");
+    out = syncServices({ repoDir: r.repoDir, state, host, idle, now: t0 + MAX_DEFER_MS + 4, log });
+    assert.deepEqual(out.events.map((e) => e.service), ["relay"]);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("service-restart: base comes from the HEAD reflog by process start; leaves foreign, missing and off-main jobs alone", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ut-svc-restart-"));
+  try {
+    const r = serviceRepo(tmp);
+    const c1 = r.sha();
+    assert.equal(headAt(r.repoDir, Date.now() + 60_000), c1);
+    assert.equal(headAt(r.repoDir, 0), null, "started before any reflog entry: unknown");
+
+    // started before the fast-forward → base is the old HEAD; no record needed
+    const startedEarly = Date.now() + 1000;
+    const later = Date.now() + 5000;
+    const { host, kicks } = fakeHost(r.jobs(), () => startedEarly);
+    // reflog entries are in whole seconds; put the new commit's entry after the process start
+    execFileSync("git", ["commit", "--allow-empty", "-m", "noop"], { cwd: r.repoDir, stdio: "ignore", env: { ...process.env, GIT_COMMITTER_DATE: `${Math.floor(later / 1000)} +0000` } });
+    r.put("hub/src/main.ts", 'import { F } from "../../protocol/frames.ts";\nexport const H = F + 2;\n');
+    execFileSync("git", ["commit", "-am", "hub change"], { cwd: r.repoDir, stdio: "ignore", env: { ...process.env, GIT_COMMITTER_DATE: `${Math.floor(later / 1000)} +0000` } });
+    const reflogBase = headAt(r.repoDir, startedEarly);
+    // git writes the reflog with the committer date when GIT_COMMITTER_DATE is set
+    assert.equal(reflogBase, c1);
+    const out = syncServices({ repoDir: r.repoDir, state: {}, host, idle: () => ({ idle: true, reason: "hub idle" }), log: () => {} });
+    assert.deepEqual(kicks, ["com.untread.hub"]);
+    assert.deepEqual(out.events.map((e) => e.service), ["hub"]);
+
+    // entry outside this checkout, job missing, not running: untouched
+    const foreign = fakeHost({
+      "com.untread.hub": { pid: 5, programArgs: ["/usr/bin/node", "/elsewhere/hub/src/main.ts"] },
+      "com.untread.relay": { pid: null, programArgs: ["/usr/bin/node", join(r.repoDir, "relay/src/main.ts")] },
+    });
+    const none = syncServices({ repoDir: r.repoDir, state: {}, host: foreign.host, idle: () => ({ idle: true, reason: "" }), fallbackBaseSha: c1, log: () => {} });
+    assert.deepEqual(foreign.kicks, []);
+    assert.deepEqual(none.events, []);
+
+    // feature branch or dirty tracked files: never restart into them
+    const st = { "com.untread.hub": { pid: 101, sha: c1 } };
+    r.git(["checkout", "-q", "-b", "feat/x"]);
+    const feat = fakeHost(r.jobs());
+    syncServices({ repoDir: r.repoDir, state: st, host: feat.host, idle: () => ({ idle: true, reason: "" }), log: () => {} });
+    r.git(["checkout", "-q", "main"]);
+    r.put("hub/src/main.ts", "// dirty\n");
+    syncServices({ repoDir: r.repoDir, state: st, host: feat.host, idle: () => ({ idle: true, reason: "" }), log: () => {} });
+    assert.deepEqual(feat.kicks, []);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("service-restart: refreshLiving --sync-main restarts after a fast-forward, keeps state, honours the off switch", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ut-svc-refresh-"));
+  try {
+    const up = serviceRepo(join(tmp, "up"));
+    const checkout = join(tmp, "checkout");
+    execFileSync("git", ["clone", "-q", up.repoDir, checkout], { stdio: "ignore" });
+    const before = up.sha();
+    up.commit("hub/src/extra.ts", "export const X = 1;\n");
+    const after = up.commit("hub/src/main.ts", 'import { X } from "./extra.ts";\nexport const H = X;\n');
+    execFileSync("git", ["fetch", "-q", "origin"], { cwd: checkout, stdio: "ignore" });
+
+    const jobs: Record<string, FakeJob> = {
+      "com.untread.hub": { pid: 101, programArgs: ["/usr/bin/node", join(checkout, "hub/src/main.ts")] },
+    };
+    const lines: string[] = [];
+    const livingDir = join(checkout, ".ut-work", "living");
+
+    // switched off: fast-forwards but never kicks
+    const off = fakeHost(jobs);
+    const r0 = refreshLiving({ repoDir: checkout, livingDir, ref: "origin/main", noFetch: true, syncMain: true, noCommit: true,
+      restartServices: false, serviceHost: off.host, idleProbe: () => ({ idle: true, reason: "hub idle" }), log: (l) => lines.push(l) });
+    assert.equal(r0.syncedMain, true);
+    assert.deepEqual(off.kicks, []);
+    assert.deepEqual(r0.restarts, []);
+
+    // back to the old HEAD and run again with restarts on: no reflog-placeable start → base is the pre-ff HEAD
+    execFileSync("git", ["reset", "-q", "--hard", before], { cwd: checkout, stdio: "ignore" });
+    const on = fakeHost(jobs);
+    const r1 = refreshLiving({ repoDir: checkout, livingDir, ref: "origin/main", noFetch: true, syncMain: true, noCommit: true,
+      serviceHost: on.host, idleProbe: () => ({ idle: true, reason: "hub idle" }), log: (l) => lines.push(l) });
+    assert.equal(r1.syncedMain, true);
+    assert.equal(r1.targetSha, after);
+    assert.deepEqual(on.kicks, ["com.untread.hub"]);
+    assert.deepEqual(r1.restarts.map((e) => [e.service, e.action]), [["hub", "restarted"]]);
+    assert.ok(lines.some((l) => l.includes("com.untread.hub restarting pid=101")));
+    assert.ok(lines.some((l) => l.includes("com.untread.hub restarted pid=9000")));
+
+    // the state survives the refresh's own state write, and the next round is a no-op
+    const statePath = join(checkout, ".git", "ut-living-refresh-state.json");
+    const saved = JSON.parse(readFileSync(statePath, "utf8")) as { restarts?: RestartState; lastTargetSha?: string };
+    assert.equal(saved.lastTargetSha, after);
+    assert.deepEqual(saved.restarts?.["com.untread.hub"], { pid: 9000, sha: after });
+    const r2 = refreshLiving({ repoDir: checkout, livingDir, ref: "origin/main", noFetch: true, syncMain: true, noCommit: true,
+      serviceHost: on.host, idleProbe: () => ({ idle: true, reason: "hub idle" }), log: (l) => lines.push(l) });
+    assert.equal(r2.status, "up_to_date");
+    assert.deepEqual(r2.restarts, []);
+    assert.equal(on.kicks.length, 1);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("service-restart: idle probe reads runs/inbox read-only; launchctl and ps output parsing", () => {
+  const tmp = mkdtempSync(join(tmpdir(), "ut-svc-idle-"));
+  try {
+    const dbPath = join(tmp, "ut.db");
+    const db = new DatabaseSync(dbPath);
+    db.exec("CREATE TABLE runs(id TEXT PRIMARY KEY, status TEXT NOT NULL); CREATE TABLE inbox(id INTEGER PRIMARY KEY, status TEXT NOT NULL);");
+    db.exec("INSERT INTO runs VALUES ('r1', 'done'); INSERT INTO inbox(status) VALUES ('done');");
+    assert.deepEqual(hubDbIdle(dbPath), { idle: true, reason: "hub idle" });
+    db.exec("INSERT INTO runs VALUES ('r2', 'running');");
+    assert.equal(hubDbIdle(dbPath).idle, false);
+    db.exec("UPDATE runs SET status = 'done'; INSERT INTO inbox(status) VALUES ('processing');");
+    assert.deepEqual(hubDbIdle(dbPath), { idle: false, reason: "0 run(s) running, 1 input(s) processing" });
+    db.close();
+    assert.equal(hubDbIdle(join(tmp, "missing.db")).idle, false, "unknown counts as busy (until the cap)");
+    assert.equal(hubDbIdle(null).idle, false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+
+  const listed = parseLaunchctlList([
+    "{",
+    '\t"LimitLoadToSessionType" = "Aqua";',
+    '\t"Label" = "com.untread.hub";',
+    '\t"PID" = 20758;',
+    '\t"ProgramArguments" = (',
+    '\t\t"/opt/homebrew/bin/node";',
+    '\t\t"/Users/demo/repo/hub/src/main.ts";',
+    "\t);",
+    "};",
+  ].join("\n"));
+  assert.deepEqual(listed, { pid: 20758, programArgs: ["/opt/homebrew/bin/node", "/Users/demo/repo/hub/src/main.ts"] });
+  assert.equal(parseLaunchctlList('{\n\t"Label" = "x";\n};').pid, null);
+  assert.equal(parseEtime("04:02"), 242);
+  assert.equal(parseEtime("01:00:00"), 3600);
+  assert.equal(parseEtime("2-03:04:05"), 2 * 86400 + 3 * 3600 + 4 * 60 + 5);
+  assert.equal(parseEtime("bogus"), null);
 });

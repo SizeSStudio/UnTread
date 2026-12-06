@@ -5,7 +5,7 @@
 // session: durable, so an answer given while the node is away still arrives when it is back).
 import type { Db, Row } from "./db/db.ts";
 import { gateConf, jobsConf, peopleConf } from "./config/load.ts";
-import { enqueue, toOutlet, type OutboxRow, type OutletGroup } from "./outbox.ts";
+import { awaitAuthCode, enqueue, toOutlet, type OutboxRow, type OutletGroup, type Settled } from "./outbox.ts";
 import { enqueue as pushEnqueue } from "./push/queue.ts";
 import { ingest } from "./inbox.ts";
 import { localStamp, wallTime } from "./time.ts";
@@ -966,10 +966,23 @@ function channelDisplayName(ch: string | null | undefined): string {
   return CHANNEL_NAMES[k] ?? k;
 }
 
+/** awaiting_auth codes (channels/feishu/user.ts UserSendBlockCode) → what I read on the card */
+const AWAIT_AUTH_REASONS: Record<string, string> = {
+  lark_cli_missing: "主节点未安装 lark-cli，个人身份发送不可用",
+  user_auth_missing: "个人身份未授权",
+  user_auth_expired: "个人身份授权已过期",
+  user_scope_missing: "个人身份缺少发消息权限，需要重新授权",
+};
+
 /** Human-readable Chinese reason for outbox delivery failures (shared semantics with desktop UI). */
 export function humanizeDeliveryError(channel: string | null | undefined, status: string, error?: string | null): string {
   const name = channelDisplayName(channel);
   const raw = String(error ?? "").trim();
+  const authCode = awaitAuthCode(raw);
+  if (status === "awaiting_auth" || authCode) {
+    const why = AWAIT_AUTH_REASONS[authCode ?? ""] ?? "个人身份未授权";
+    return `${name}${why}，${status === "expired" ? "授权没在发送时限内恢复，已作废" : "已留置，授权后自动发出"}`;
+  }
   if (status === "unrouted" || /no channel plugin/i.test(raw)) {
     return `未启用或未连接「${name}」通道插件`;
   }
@@ -992,8 +1005,36 @@ export function humanizeDeliveryError(channel: string | null | undefined, status
   return `${name}通道返回异常：${safe}`;
 }
 
+/** What a client shows about one approved send's delivery (protocol Delivery's optional fields). */
+export interface DeliveryInfo {
+  /** null when there is nothing to explain (queued, sending, sent) */
+  reason: string | null;
+  /** awaiting_auth code, `unrouted`, or null */
+  reason_code: string | null;
+  /** where to fix it: `settings:connectors` for auth and connection problems */
+  action_hint: string | null;
+  /** POST /approvals/:id/retry would take it: approved but not out, and not possibly out (unknown) or past send_by */
+  retryable: boolean;
+}
+
+/** Retry takes these delivery states (retryApproval); awaiting_auth: "ask again now" on top of the automatic recheck. */
+const RETRYABLE = new Set(["failed", "unrouted", "awaiting_auth"]);
+
+export function deliveryInfo(channel: string | null | undefined, status: string, error?: string | null): DeliveryInfo {
+  const code = awaitAuthCode(error);
+  const explain = status === "failed" || status === "unrouted" || status === "unknown" || status === "awaiting_auth" || (status === "expired" && !!code);
+  return {
+    reason: explain ? humanizeDeliveryError(channel, status, error) : null,
+    reason_code: code ?? (status === "unrouted" ? "unrouted" : null),
+    action_hint: code || status === "unrouted" || (status === "failed" && /scope|permission|auth|token|login|lark-cli|bot identity/i.test(String(error ?? "")))
+      ? "settings:connectors" : null,
+    retryable: RETRYABLE.has(status),
+  };
+}
+
 /**
- * Re-queue an approved `send` card whose outbox delivery ended in `failed` or `unrouted` (§底3.3).
+ * Re-queue an approved `send` card whose outbox delivery ended in `failed` or `unrouted` (§底3.3), or ask a card
+ * parked in `awaiting_auth` again right now (it is also rechecked on its own every 30 s).
  * Never inserts a second outbox row (preserves `id`, `approval_id`, `idem_key`), never mutates approved text or target,
  * and strictly refuses `unknown`, `sent`, `sending`, `streaming`, `queued`, `expired`, and non-`approved`/non-`send` cards.
  */
@@ -1061,7 +1102,7 @@ export function retryApproval(
     if (prevStatus === "expired") {
       return blockRetry("gone", "这条消息已超过发送时限作废，请复制原文手动处理");
     }
-    if (prevStatus !== "failed" && prevStatus !== "unrouted") {
+    if (!RETRYABLE.has(prevStatus)) {
       return blockRetry("decided", `当前发件箱状态为 ${prevStatus}，不能重试发送`);
     }
 
@@ -1088,7 +1129,7 @@ export function retryApproval(
               error = NULL,
               send_by = ?,
               ts = ?
-        WHERE id = ? AND approval_id = ? AND status IN ('failed', 'unrouted')`,
+        WHERE id = ? AND approval_id = ? AND status IN ('failed', 'unrouted', 'awaiting_auth')`,
       nextSendBy, cycleTs, obId, id,
     ).changes);
     if (updated !== 1) return no("decided", "发件箱状态已变化，请刷新后重试");
@@ -1110,6 +1151,84 @@ export function retryApproval(
   });
 }
 
+// ───────── a batch of approved sends: summary and 「全部重试」 (S3) ─────────
+
+/** at most this many cards in one batch (the GET's ids and the POST's ids are capped the same) */
+const BATCH_MAX = 200;
+const IN_FLIGHT = new Set(["queued", "sending", "streaming"]);
+
+export interface DeliveryBatch { ids?: number[]; since?: number; now?: number }
+export interface DeliveryItem { approval_id: string; title: string; status: string; reason: string | null; reason_code: string | null; action_hint: string | null; retryable: boolean }
+export interface DeliverySummary {
+  sent: number; in_flight: number; stuck: number; retryable: number;
+  reasons: { reason: string; reason_code: string | null; action_hint: string | null; count: number }[];
+  items: DeliveryItem[];
+}
+
+/** approved sends with their outbox row: the given ids, or those approved since `since` (default 24 h) */
+function batchRows(db: Db, b: DeliveryBatch): Row[] {
+  const sql = `SELECT a.id, a.title, a.channel, o.status AS ob_status, o.error AS ob_error
+                 FROM approvals a JOIN outbox o ON o.approval_id = a.id
+                WHERE a.kind = 'send' AND a.status = 'approved'`;
+  if (b.ids) {
+    const ids = [...new Set(b.ids)].slice(0, BATCH_MAX);
+    if (!ids.length) return [];
+    return db.all<Row>(`${sql} AND a.id IN (${ids.map(() => "?").join(",")}) ORDER BY a.id`, ...ids);
+  }
+  const since = b.since ?? (b.now ?? Date.now()) - 24 * HOUR;
+  return db.all<Row>(`${sql} AND COALESCE(a.decided_at, a.ts) >= ? ORDER BY a.id LIMIT ?`, since, BATCH_MAX);
+}
+
+/** "已发 N，卡住 M" and why, for the cards a client shows together (GET /api/v1/approvals/delivery) */
+export function deliverySummary(db: Db, b: DeliveryBatch = {}): DeliverySummary {
+  const out: DeliverySummary = { sent: 0, in_flight: 0, stuck: 0, retryable: 0, reasons: [], items: [] };
+  const groups = new Map<string, DeliverySummary["reasons"][number]>();
+  for (const r of batchRows(db, b)) {
+    const status = String(r.ob_status);
+    const info = deliveryInfo(r.channel as string | null, status, r.ob_error as string | null);
+    out.items.push({ approval_id: String(r.id), title: clip(String(r.title ?? ""), 80), status, ...info });
+    if (status === "sent") { out.sent++; continue; }
+    if (IN_FLIGHT.has(status)) { out.in_flight++; continue; }
+    out.stuck++;
+    if (info.retryable) out.retryable++;
+    const reason = info.reason ?? humanizeDeliveryError(r.channel as string | null, status, r.ob_error as string | null);
+    const g = groups.get(reason);
+    if (g) g.count++;
+    else groups.set(reason, { reason, reason_code: info.reason_code, action_hint: info.action_hint, count: 1 });
+  }
+  out.reasons = [...groups.values()].sort((x, y) => y.count - x.count);
+  return out;
+}
+
+/**
+ * 「全部重试」: retryApproval card by card, only for approved sends that are not out and may be retried (failed,
+ * unrouted, awaiting_auth). Each card keeps its own approval, text, target and idem_key; nothing is approved here,
+ * and unknown (may have gone out), expired and sent cards are reported as skipped, never re-queued.
+ */
+export function retryStuck(
+  db: Db,
+  r: DeliveryBatch & { by: Decider },
+): { ok: true; retried: string[]; skipped: { id: string; error: string }[]; summary: DeliverySummary } | Refused {
+  if (!isMe(db, r.by)) return no("not_me", "只有本人能重试发送");
+  return db.tx(() => {
+    const retried: string[] = [], skipped: { id: string; error: string }[] = [];
+    for (const row of batchRows(db, r)) {
+      const status = String(row.ob_status);
+      if (status === "sent" || IN_FLIGHT.has(status)) continue;
+      const id = Number(row.id);
+      if (!RETRYABLE.has(status)) {
+        skipped.push({ id: String(id), error: status === "unknown" ? "回执不明，可能已发出，不重试" : status === "expired" ? "已过发送时限作废" : `投递态 ${status} 不能重试` });
+        continue;
+      }
+      const res = retryApproval(db, id, { by: r.by, now: r.now });
+      if (res.ok) retried.push(String(id));
+      else skipped.push({ id: String(id), error: res.error });
+    }
+    if (retried.length) log("approvals", "batch retry queued", { n: retried.length, skipped: skipped.length });
+    return { ok: true as const, retried, skipped, summary: deliverySummary(db, r) };
+  });
+}
+
 function targetDescription(a: Row, row: OutboxRow): string {
   const ch = channelDisplayName(String(a.channel ?? row.channel ?? ""));
   const ctx = contextOf(a);
@@ -1124,22 +1243,27 @@ function targetDescription(a: Row, row: OutboxRow): string {
   return `${ch} · ${to}（${idLabel}）`;
 }
 
+/** at most one owner DM about cards waiting for authorisation per this window: a batch of nine is one nudge, not nine */
+const AWAIT_AUTH_DM_WINDOW = 30 * 60_000;
+const AWAIT_AUTH_DM_KEY = "outbox.await_auth.dm_at";
+
 /**
- * Outbox settled listener: when an approved `send` ends in `failed`, `unrouted`, or `unknown`,
- * write an immediate local `run_items` receipt (safe client thread or `console:main` fallback, never external group)
- * and optionally enqueue a best-effort Feishu owner DM fallback with 4-layer anti-loop guards.
+ * Outbox settled listener: when an approved `send` ends in `failed`, `unrouted`, or `unknown`, is parked in
+ * `awaiting_auth`, or expires while parked, write an immediate local `run_items` receipt (safe client thread or
+ * `console:main` fallback, never external group) and optionally enqueue a best-effort Feishu owner DM fallback with
+ * 4-layer anti-loop guards (awaiting_auth DMs are also throttled to one per AWAIT_AUTH_DM_WINDOW).
  */
 export function handleApprovalDeliverySettled(
   db: Db,
   blobs: string,
   row: OutboxRow,
-  status: "sent" | "failed" | "unknown" | "expired" | "unrouted",
+  status: Parameters<Settled>[1],
   detail?: string,
 ): void {
   // Guard 1: source isolation — only approved `send` text rows, never delivery notices themselves.
   if (row.approval_id == null || row.kind !== "text") return;
   if (row.idem_key.startsWith("delivery-notice:")) return;
-  if (status !== "failed" && status !== "unrouted" && status !== "unknown") return;
+  if (status === "sent") return;
 
   const a = db.one<Row>("SELECT * FROM approvals WHERE id = ?", row.approval_id);
   if (!a || String(a.kind) !== "send") return;
@@ -1147,6 +1271,11 @@ export function handleApprovalDeliverySettled(
   const ob = db.one<{ ts: number | null; error: string | null }>("SELECT ts, error FROM outbox WHERE id = ?", row.id);
   const cycleTs = Number(ob?.ts ?? 0);
   const rawErr = detail ?? (ob?.error ? String(ob.error) : null);
+  // expired: only when it ran out while waiting for authorisation (an ordinary send_by expiry stays quiet, as before)
+  const authExpired = status === "expired" && awaitAuthCode(ob?.error) != null;
+  if (status === "expired" && !authExpired) return;
+  const waiting = status === "awaiting_auth";
+  const noticeName = waiting ? "approval_delivery_awaiting_auth" : "approval_delivery_failed";
 
   // Safe client lane resolution: only personal/work client threads (`general`, `matter`, `task`), never external chats.
   let clientLane = "console:main";
@@ -1161,11 +1290,11 @@ export function handleApprovalDeliverySettled(
   const approvalId = Number(a.id);
   const dup = db.one(
     `SELECT 1 FROM run_items
-      WHERE lane = ? AND kind = 'notice' AND name = 'approval_delivery_failed'
+      WHERE lane = ? AND kind = 'notice' AND name = ?
         AND json_extract(body_json, '$.approval_id') = ?
         AND json_extract(body_json, '$.cycle_ts') = ?
       LIMIT 1`,
-    clientLane, approvalId, cycleTs,
+    clientLane, noticeName, approvalId, cycleTs,
   );
   if (dup) return;
 
@@ -1174,7 +1303,25 @@ export function handleApprovalDeliverySettled(
   const reasonDesc = humanizeDeliveryError(channelId, status, rawErr);
   const targetDesc = targetDescription(a, row);
   const approvedText = redact(String(a.final_text ?? a.draft ?? ""));
-  const receiptText = status === "unknown"
+  const receiptText = waiting
+    ? [
+        `⏸ 对外发送等授权：审批 #${approvalId}「${title}」`,
+        `原因：${reasonDesc}`,
+        `目标：${targetDesc}`,
+        "",
+        "这条消息还没发出，也没有算作失败。到客户端「设置 › 外部连接」完成授权后会自动发出一次（同一条不会发两遍）；也可以在卡上点「重试发送」立即再试。",
+      ].join("\n")
+    : authExpired
+    ? [
+        `⚠️ 对外发送已作废：审批 #${approvalId}「${title}」`,
+        `原因：${reasonDesc}`,
+        `目标：${targetDesc}`,
+        "",
+        "这条消息没有发出。若仍需发送，请复制下方已批准原文手动发出：",
+        "—— 已批准原文 ——",
+        approvedText,
+      ].join("\n")
+    : status === "unknown"
     ? [
         `⚠️ 对外发送回执不明：审批 #${approvalId}「${title}」`,
         `原因：${reasonDesc}`,
@@ -1202,7 +1349,7 @@ export function handleApprovalDeliverySettled(
       lane: clientLane,
       run_id: a.run_id ? String(a.run_id) : `approval:${approvalId}`,
       kind: "notice",
-      name: "approval_delivery_failed",
+      name: noticeName,
       body: {
         text: receiptText,
         ref: `approval:${approvalId}`,
@@ -1211,7 +1358,7 @@ export function handleApprovalDeliverySettled(
         approved_text: approvedText,
         cycle_ts: cycleTs,
       },
-      status: "error",
+      status: waiting ? "done" : "error",
     });
   });
 
@@ -1226,7 +1373,15 @@ export function handleApprovalDeliverySettled(
     dmChat && (rowTargetChat === dmChat || (row.channel === "feishu" && row.target?.to === "dm")),
   );
   if (feishuReady && dmChat && !feishuBroken && !isSelfDmTarget) {
-    const noticeIdemKey = `delivery-notice:approval:${approvalId}:cycle:${cycleTs}`;
+    let noticeIdemKey = `delivery-notice:approval:${approvalId}:cycle:${cycleTs}`;
+    let dmText = receiptText;
+    if (waiting) {
+      const last = Number(db.kvGet(AWAIT_AUTH_DM_KEY) ?? 0);
+      if (now - last < AWAIT_AUTH_DM_WINDOW) return;
+      db.kvSet(AWAIT_AUTH_DM_KEY, String(now));
+      noticeIdemKey = `delivery-notice:await-auth:${now}`;
+      dmText = `有外发卡在等飞书个人身份授权（审批 #${approvalId}「${title}」等），还没发出。到客户端「设置 › 外部连接」授权后会自动发出，不用逐张重试。`;
+    }
     try {
       enqueue(db, {
         channel: "feishu",
@@ -1234,7 +1389,7 @@ export function handleApprovalDeliverySettled(
         as_identity: "bot",
         approval_id: null,
         target: { to: "dm", chat: dmChat, surface: "feishu:dm" },
-        payload: receiptText,
+        payload: dmText,
         lane: OWNER_DM_LANE,
         idem_key: noticeIdemKey,
       });

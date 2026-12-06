@@ -1,0 +1,52 @@
+appId: app.sbot.client
+# E7-6 飞书卡上「在 App 里打开」(S7-M3)：深链 untread://item/approval:<id> → 进入那张卡（等你页的同一张）；
+# 没配对的设备打开同一个链接 → 落到配对页。Maestro 的 openLink 在安卓上就是
+# `adb shell am start -a android.intent.action.VIEW -d <link>`，和点飞书卡上的按钮一样，交给系统按 scheme 唤起。
+# 放在最后：第二段清掉了配对。
+name: E7-6-deeplink
+---
+- runFlow: common/home.yaml
+- runScript:
+    file: scripts/bench.js
+    env:
+      ROUTE: /send-card
+      BODY: '{"draft":"下周二下午三点评审，我会到。"}'
+- evalScript: ${output.itemLink = 'untread://item/approval:' + output.bench.approval_id}
+# from outside with the app closed (a cold start: the link is the launch intent)
+- stopApp
+- openLink: ${output.itemLink}
+- extendedWaitUntil:
+    visible:
+      id: item
+    timeout: 30000
+- extendedWaitUntil:
+    visible:
+      id: approval-card
+    timeout: 30000
+# the card the link named, from the hub's state: its draft and its decision buttons
+- assertVisible:
+    text: 下周二下午三点评审，我会到。
+- assertVisible:
+    id: send-payload
+- assertVisible:
+    id: approval-approve
+- takeScreenshot: E7-6-card
+# the same link with the app already running (in the background) lands on the same card
+- pressKey: Home
+- openLink: ${output.itemLink}
+- extendedWaitUntil:
+    visible:
+      text: 下周二下午三点评审，我会到。
+    timeout: 15000
+# an unpaired device: the same link goes to the pair screen, not an empty card
+- launchApp:
+    clearState: true
+- stopApp
+- openLink: ${output.itemLink}
+- extendedWaitUntil:
+    visible:
+      id: pair-input
+    timeout: 30000
+- assertNotVisible:
+    id: approval-card
+- takeScreenshot: E7-6-unpaired

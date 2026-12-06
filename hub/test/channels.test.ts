@@ -40,7 +40,8 @@ class FakeBackend implements Backend {
 
 function fakeLark() {
   const calls: { args: string[]; stdin?: string }[] = [];
-  const lark: Lark = async (args, stdin) => { calls.push({ args, stdin }); return JSON.stringify({ data: { message_id: "om_asuser0001" } }); };
+  // `auth status` is the user-identity probe before sending as me, not a send: "{}" names no identity, so it doesn't block
+  const lark: Lark = async (args, stdin) => { if (args[0] === "auth") return "{}"; calls.push({ args, stdin }); return JSON.stringify({ data: { message_id: "om_asuser0001" } }); };
   return { lark, calls };
 }
 

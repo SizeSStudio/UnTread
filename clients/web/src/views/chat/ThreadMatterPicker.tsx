@@ -35,7 +35,7 @@ export function ThreadMatterPicker({ thread, matters }: { thread: Thread; matter
         value={current == null ? '' : String(current)}
         disabled={busy}
         onChange={(e) => void move(e.target.value ? Number(e.target.value) : null)}
-        className="max-w-[14rem] px-1.5 py-0.5 rounded-[var(--r-micro)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[11px] text-[var(--ink-secondary)] hover:border-[var(--border-strong)] focus:outline-none focus:border-[var(--accent)] truncate"
+        className="max-w-[14rem] px-1.5 py-0.5 rounded-[var(--r-micro)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs text-[var(--ink-secondary)] hover:border-[var(--border-strong)] focus:outline-none focus:border-[var(--accent)] truncate"
       >
         <option value="">不归属主线</option>
         {current != null && !listed ? <option value={String(current)}>{currentTitle}</option> : null}
@@ -49,7 +49,7 @@ export function ThreadMatterPicker({ thread, matters }: { thread: Thread; matter
           </optgroup>
         ))}
       </select>
-      {err ? <span className="text-[10.5px] text-[var(--status-danger)] truncate max-w-[12rem]" title={err}>{err}</span> : null}
+      {err ? <span className="text-xs text-[var(--status-danger)] truncate max-w-[12rem]" title={err}>{err}</span> : null}
     </span>
   )
 }

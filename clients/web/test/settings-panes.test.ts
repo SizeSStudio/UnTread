@@ -11,6 +11,7 @@ import {
   buildHarnessTierSaveDraft,
   composeTierModelSpec,
   describeTierDefault,
+  effectiveTier,
   ensureModelChoices,
   formatModelOptionLabel,
   initTierDrafts,
@@ -162,6 +163,31 @@ describe('ModelsPane five-tier pure helpers (models/helpers.ts)', () => {
   })
 })
 
+describe('effectiveTier mirrors the hub fallback (resolveAgyTierModel) for the S5 tier table', () => {
+  const empty = { model: '', thought: '' } as const
+  it('uses a tier\'s own entry, else chat/expert → chat, light/bulk → light, work → carbon', () => {
+    const tiers = {
+      chat: { model: 'fic-alpha', thought: '' as const },
+      work: { ...empty },
+      light: { model: 'fic-gamma', thought: 'low' as const },
+      expert: { ...empty },
+      bulk: { model: 'fic-beta', thought: 'medium' as const },
+    }
+    assert.deepEqual(effectiveTier('chat', tiers, 'high'), { model: 'fic-alpha', thought: 'high', inherited: false })
+    assert.deepEqual(effectiveTier('expert', tiers, 'high'), { model: 'fic-alpha', thought: 'high', inherited: true })
+    assert.deepEqual(effectiveTier('work', tiers, 'medium'), { model: 'gemini-4-carbon', thought: 'medium', inherited: true })
+    assert.deepEqual(effectiveTier('light', tiers, 'high'), { model: 'fic-gamma', thought: 'low', inherited: false })
+    assert.deepEqual(effectiveTier('bulk', tiers, 'high'), { model: 'fic-beta', thought: 'medium', inherited: false })
+    // bulk empty: follows light, including light's thought suffix
+    assert.deepEqual(effectiveTier('bulk', { ...tiers, bulk: { ...empty } }, 'high'), { model: 'fic-gamma', thought: 'low', inherited: true })
+  })
+  it('falls back to the built-in defaults when chat and light are empty too', () => {
+    const none = { chat: { ...empty }, work: { ...empty }, light: { ...empty }, expert: { ...empty }, bulk: { ...empty } }
+    assert.deepEqual(effectiveTier('chat', none, 'high'), { model: 'gemini-4-neon', thought: 'high', inherited: true })
+    assert.deepEqual(effectiveTier('light', none, 'high'), { model: 'gemini-4-hydrogen', thought: 'low', inherited: true })
+  })
+})
+
 describe('ConnectorsPane MCP registry summary (connectors/helpers.ts)', () => {
   it('returns safe defaults for empty or malformed mcp.yaml values', () => {
     const empty = summarizeMcpRegistry(null)
@@ -228,7 +254,9 @@ describe('Settings pane contracts, five-tier models UX (#197), MCP entry (#151),
     for (const token of [
       'refresh-agy-models-btn',
       'harness-selector-card',
+      'tier-table',
       'tier-row-',
+      'tier-engine-',
       'tier-model-select-',
       'tier-thought-select-',
       'triage-via-harness-switch',

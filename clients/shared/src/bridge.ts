@@ -77,6 +77,19 @@ export type SaveModelProfileReq = {
   tiers: Record<string, { endpoint: string; model: string; price?: ModelTierPrice; thinking_budget?: number }>
 }
 
+/** Which build of the desktop app this is (desktop/build-info.ts). sha null: a packaged build without a stamp. */
+export type AppBuildInfo = {
+  version: string
+  sha: string | null
+  /** as `git rev-parse --short HEAD` printed it at build time */
+  short: string | null
+  /** built from a tree with uncommitted changes to tracked files */
+  dirty: boolean
+  builtAt: string | null
+  /** stamp: written when packaging; checkout: a run from a git checkout (`electron .`); unknown: neither */
+  source: 'stamp' | 'checkout' | 'unknown'
+}
+
 export type LocalKbMount = { path: string; domain: string; category: string }
 
 export type LocalKbInfo = {
@@ -100,6 +113,8 @@ export type UtBridge = {
     onLink(cb: (link: string) => void): void
   }
   link: { open(url: string): Promise<boolean> }
+  /** S0: read-only identity of this build (设置 › 运行状态). Older desktop builds don't have it. */
+  app?: { info(): Promise<AppBuildInfo> }
   /** W3: agent HTML → main checks sha256(bytes) = sha, writes <temp>/ut-html/<sha>.html, opens it in the system
    * browser; false = refused. Older desktop builds don't have it. */
   html?: { open(sha: string, bytes: Uint8Array): Promise<boolean> }

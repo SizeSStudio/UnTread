@@ -93,10 +93,10 @@ function renderBlock(n: MdNode, i: number, ask: AskLink): ReactNode {
     case 'h': {
       const cls =
         n.level === 1
-          ? 'text-[18px] font-semibold mt-4 mb-1.5 tracking-tight text-[var(--ink-primary)]'
+          ? 'text-h1 font-semibold mt-4 mb-1.5 tracking-tight text-[var(--ink-primary)]'
           : n.level === 2
-            ? 'text-[16px] font-semibold mt-3.5 mb-1 tracking-tight text-[var(--ink-primary)]'
-            : 'text-[14.5px] font-semibold mt-3 mb-1 text-[var(--ink-primary)]'
+            ? 'text-h2 font-semibold mt-3.5 mb-1 tracking-tight text-[var(--ink-primary)]'
+            : 'text-h3 font-semibold mt-3 mb-1 text-[var(--ink-primary)]'
       return (
         <div key={i} role="heading" aria-level={n.level} className={cls}>
           {renderInline(n.c, ask)}
@@ -105,12 +105,13 @@ function renderBlock(n: MdNode, i: number, ask: AskLink): ReactNode {
     }
     case 'p':
       return (
-        <p key={i} className="my-1.5 leading-[1.68] text-[length:var(--text-body-size)] text-[var(--ink-primary)]">
+        <p key={i} className="my-1.5 leading-[1.68] text-chat text-[var(--ink-primary)]">
           {renderInline(n.c, ask)}
         </p>
       )
     case 'pre':
-      return <CodeBlock key={i} text={n.text} lang={n.lang} open={n.open} />
+      // fenced code ends with a newline; drawn as-is it adds an empty last line to every block
+      return <CodeBlock key={i} text={n.text.replace(/\n+$/, '')} lang={n.lang} open={n.open} />
     case 'quote':
       return (
         <blockquote
@@ -122,7 +123,7 @@ function renderBlock(n: MdNode, i: number, ask: AskLink): ReactNode {
       )
     case 'ul':
       return (
-        <ul key={i} className="my-1.5 pl-5 list-disc space-y-1 text-[14.5px] leading-[1.65]">
+        <ul key={i} className="my-1.5 pl-5 list-disc space-y-1 text-chat leading-[1.65]">
           {n.c.map((li, j) => (
             <li key={j}>{li.t === 'li' ? li.c.map((c, k) => renderBlock(c, k, ask)) : renderBlock(li, j, ask)}</li>
           ))}
@@ -130,7 +131,7 @@ function renderBlock(n: MdNode, i: number, ask: AskLink): ReactNode {
       )
     case 'ol':
       return (
-        <ol key={i} start={n.start} className="my-1.5 pl-5 list-decimal space-y-1 text-[14.5px] leading-[1.65]">
+        <ol key={i} start={n.start} className="my-1.5 pl-5 list-decimal space-y-1 text-chat leading-[1.65]">
           {n.c.map((li, j) => (
             <li key={j}>{li.t === 'li' ? li.c.map((c, k) => renderBlock(c, k, ask)) : renderBlock(li, j, ask)}</li>
           ))}
@@ -141,7 +142,7 @@ function renderBlock(n: MdNode, i: number, ask: AskLink): ReactNode {
     case 'table':
       return (
         <div key={i} className="my-2.5 overflow-x-auto rounded-[var(--r-inset)] border border-[var(--border-subtle)]">
-          <table className="w-full text-left text-[13px] border-collapse">
+          <table className="w-full text-left text-sm border-collapse">
             {n.c.map((sec, sIdx) => {
               if (sec.t === 'thead') {
                 return (
@@ -196,7 +197,7 @@ function renderBlock(n: MdNode, i: number, ask: AskLink): ReactNode {
       return <div key={i}>{n.c.map((c, j) => renderBlock(c, j, ask))}</div>
     default:
       return (
-        <span key={i} className="text-[14.5px]">
+        <span key={i} className="text-chat">
           {renderInline([n], ask)}
         </span>
       )

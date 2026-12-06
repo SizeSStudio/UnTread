@@ -3,7 +3,7 @@
 import { useState } from 'react'
 import { Pressable, Text, View } from 'react-native'
 import { CameraView, useCameraPermissions } from 'expo-camera'
-import { PAIR_LINK_PREFIX } from '../../../../protocol/pair.ts'
+import { PAIR_LINK_PREFIXES } from '../../../../protocol/pair.ts'
 
 export function Scanner({ onCode }: { onCode: (text: string) => void }) {
   const [perm, ask] = useCameraPermissions()
@@ -21,7 +21,7 @@ export function Scanner({ onCode }: { onCode: (text: string) => void }) {
         style={{ flex: 1 }}
         facing="back"
         barcodeScannerSettings={{ barcodeTypes: ['qr'] }}
-        onBarcodeScanned={(r) => { if (r.data.startsWith(PAIR_LINK_PREFIX) || r.data.startsWith('v1.')) { setOn(false); onCode(r.data) } }}
+        onBarcodeScanned={(r) => { if (PAIR_LINK_PREFIXES.some((p) => r.data.startsWith(p)) || r.data.startsWith('v1.')) { setOn(false); onCode(r.data) } }}
       />
     </View>
   )

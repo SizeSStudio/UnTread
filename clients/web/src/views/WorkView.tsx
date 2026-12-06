@@ -17,6 +17,7 @@ import {
 } from '../lib/approvals.ts'
 import { MotionIndicator } from '../lib/motion.ts'
 import { useViewing } from '../lib/runtime.tsx'
+import { useWaitingCount } from '../lib/waiting.ts'
 import { isLocalOnlyNodes } from '../lib/task-capsule.ts'
 import { useHubGet, type InspectorSelection, type OpenSettingsHandler } from '../lib/workbench.ts'
 import { ApprovalsTab } from './work/ApprovalsTab.tsx'
@@ -105,6 +106,8 @@ export function WorkView({
         .sort((a, b) => b.data.ts - a.data.ts),
     [approvals, dismissedDeliveries],
   )
+  // 「等你」: the same number as the chat dock and the badges (lib/waiting.ts)
+  const waitingCount = useWaitingCount(store)
   const hasApprovalDeliveryAlert = useMemo(
     () => pendingApprovals.some((a) => hasAlertDelivery(a.data)),
     [pendingApprovals],
@@ -180,7 +183,7 @@ export function WorkView({
     tidyItems.length + openEvents.filter((e) => e.level === 'reply' || e.level === 'decide' || !e.matter_id).length
 
   const tabs: { id: WorkTab; label: string; count: number }[] = [
-    { id: 'approvals', label: '等你点头', count: pendingApprovals.length },
+    { id: 'approvals', label: '等你点头', count: waitingCount },
     { id: 'matters', label: '在办的事', count: shownMatters.length },
     { id: 'tasks', label: softTasksLabel ? '后台任务' : '任务与节点', count: tasks.filter((t) => !isEnded(t.data)).length },
     { id: 'tidy', label: '整理与收件', count: tidyBadgeCount },
@@ -238,6 +241,7 @@ export function WorkView({
                 <span>{t.label}</span>
                 {t.count > 0 ? (
                   <span
+                    data-testid={`work-tab-count-${t.id}`}
                     className={`px-1.5 rounded-full text-[10px] ut-num ${
                       t.id === 'approvals'
                         ? hasApprovalDeliveryAlert

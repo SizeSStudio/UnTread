@@ -116,6 +116,50 @@ export async function userIdentityReady(lark: Lark): Promise<boolean> {
   return (await readLarkAuthStatus(lark)).userReady;
 }
 
+/**
+ * Why sending as me can't happen right now. The code goes into outbox.error as `awaiting_user_auth:<code>` so the hub
+ * and clients can say why and where to fix it (approvals.ts deliveryInfo) without parsing lark-cli's own wording.
+ */
+export type UserSendBlockCode = "lark_cli_missing" | "user_auth_missing" | "user_auth_expired" | "user_scope_missing";
+export interface UserSendBlock { code: UserSendBlockCode; detail: string }
+
+/**
+ * Before sending as me: is the user identity there? Blocks only on positive evidence (lark-cli missing, or its status
+ * names the user identity as absent / expired). A probe that times out or answers something unreadable doesn't block:
+ * the send then runs and its own error is classified (userSendBlockOfError), so a flaky probe never parks a sendable card.
+ */
+export async function userSendBlocker(lark: Lark): Promise<UserSendBlock | null> {
+  let raw: string;
+  try { raw = await lark(["auth", "status"], undefined, 10_000); }
+  catch (e) {
+    const msg = String((e as Error)?.message ?? e);
+    return /未安装 lark-cli|ENOENT/i.test(msg) ? { code: "lark_cli_missing", detail: "lark-cli not installed" } : null;
+  }
+  let j: Record<string, any>;
+  try { j = JSON.parse(raw) as Record<string, any>; } catch { return null; }
+  const ids = j?.identities;
+  if (!ids || typeof ids !== "object") return null;
+  const u = ids.user as Record<string, any> | undefined;
+  if (!u) return { code: "user_auth_missing", detail: "no user identity in lark-cli auth status" };
+  if (u.status === "ready") return null;
+  if (u.status === "needs_refresh") {
+    // same rule as readLarkAuthStatus: a live refresh token means the next call refreshes it
+    if (!u.refreshExpiresAt || Date.parse(String(u.refreshExpiresAt)) > Date.now()) return null;
+    return { code: "user_auth_expired", detail: "user refresh token expired" };
+  }
+  if (typeof u.status === "string" && /expired/i.test(u.status)) return { code: "user_auth_expired", detail: `user identity ${u.status}` };
+  return { code: "user_auth_missing", detail: `user identity ${typeof u.status === "string" ? u.status.slice(0, 40) : "not ready"}` };
+}
+
+/** A lark-cli send error that means "authorise me again", not "try again later" (codes from the Feishu OpenAPI). */
+export function userSendBlockOfError(err: string): UserSendBlock | null {
+  if (/未安装 lark-cli|ENOENT/i.test(err)) return { code: "lark_cli_missing", detail: "lark-cli not installed" };
+  if (/99991672|99991679|scope|lack of permission|insufficient/i.test(err)) return { code: "user_scope_missing", detail: "user token lacks a scope" };
+  if (/99991677|refresh.?token.*(expired|invalid)|token.*expired/i.test(err)) return { code: "user_auth_expired", detail: "user token expired" };
+  if (/99991663|99991668|not logged in|auth login|unauthori[sz]ed|no user (identity|token)/i.test(err)) return { code: "user_auth_missing", detail: "user not logged in" };
+  return null;
+}
+
 /** send markdown as me; only called for an outbox row that carries an approval (approval cards, 底线) */
 export async function sendAsUser(lark: Lark, t: { chat_id?: string; msg_id?: string; in_thread?: boolean }, text: string, idem: string): Promise<string | null> {
   const args = t.msg_id

@@ -30,6 +30,7 @@ contextBridge.exposeInMainWorld('ut', {
     },
   },
   link: { open: (url) => ipcRenderer.invoke('link.open', String(url)) },
+  app: { info: () => ipcRenderer.invoke('app.info') },
   html: { open: (sha, bytes) => ipcRenderer.invoke('html.open', String(sha), bytes) },
   bootstrap: {
     preflight: (target) => ipcRenderer.invoke('bootstrap.preflight', { host: String(target?.host ?? '') }),

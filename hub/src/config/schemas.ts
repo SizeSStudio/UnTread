@@ -241,6 +241,8 @@ export const SCHEMAS: Record<string, z.ZodType> = {
       mode: z.enum(["live", "shadow"]).optional(),
       // #94: the workbench is a group only I am in; its topics then see personal things like my DM (turn.ts)
       workbench_private: z.boolean().optional(),
+      // S7-M3 (§触6.3): urgent cards carry an 「在 App 里打开」 untread://item/<entity>:<id> button; off unless I turn it on
+      app_links: z.boolean().optional(),
     }).passthrough().nullable().optional(),
   }).passthrough(),
   // 03 backup: who can read the nightly backup (an age public key; the private key never touches the hub)

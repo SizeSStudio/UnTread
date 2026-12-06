@@ -1,50 +1,46 @@
 import { useEffect, useState } from 'react'
 import type { Approval } from '../../../../../protocol/api/entities.ts'
 import { ApprovalCard } from '../../components/ApprovalCard.tsx'
-import { isInFlightDelivery } from '../../lib/approvals.ts'
+import { DeliveryBatchBar } from '../../components/DeliveryBatchBar.tsx'
+import { WaitingItemRow } from '../../components/WaitingItemRow.tsx'
+import { store } from '../../conn/client.ts'
+import { useWaiting, waitingSummary } from '../../lib/waiting.ts'
 import type { InspectorSelection } from '../../lib/workbench.ts'
 
+/**
+ * 「等你 N」 at the top of the chat (DESIGN §触6.1 第 4 条): every kind of thing waiting on me (lib/waiting.ts), all of
+ * them, in one scrolling list; the number is the same as 办事 and the badges. Approved sends on their way are listed
+ * under it, uncounted, so I see them leave.
+ */
 export function PendingApprovalDock({
-  approvals,
   onSelect,
   onDismissDelivery,
 }: {
-  approvals: Approval[]
+  /** ignored: the dock reads the whole waiting list itself (S1), including cards also shown in this timeline */
+  approvals?: Approval[]
   onSelect: (sel: InspectorSelection) => void
   onDismissDelivery: (approval: Approval) => void
 }) {
+  const { items, count, byKind, inFlight } = useWaiting(store)
   const [open, setOpen] = useState(false)
+  const empty = count === 0 && inFlight.length === 0
 
   useEffect(() => {
-    if (approvals.length === 0 && open) setOpen(false)
-  }, [approvals.length, open])
+    if (empty && open) setOpen(false)
+  }, [empty, open])
 
-  if (approvals.length === 0) return null
+  if (empty) return null
 
-  const hasFail = approvals.some(
-    (a) => a.status === 'approved' && a.kind === 'send' && (a.delivery?.status === 'failed' || a.delivery?.status === 'unrouted'),
-  )
-  const hasUnknown = approvals.some(
-    (a) => a.status === 'approved' && a.kind === 'send' && a.delivery?.status === 'unknown',
-  )
-  const hasPending = approvals.some((a) => a.status === 'pending')
-  const onlyInFlight = approvals.every((a) => isInFlightDelivery(a))
-  const n = approvals.length
-  const dockTitle = hasFail
-    ? (hasPending ? `等你点头 · 含外发异常（${n}）` : `外发失败待处理（${n}）`)
-    : hasUnknown
-      ? (hasPending ? `等你点头 · 含外发异常（${n}）` : `外发回执待核实（${n}）`)
-      : onlyInFlight
-        ? `正在对外发送（${n}）`
-        : `等你点头（${n}）`
-  const dockTone = hasFail
+  // a card waiting for authorisation goes out by itself once authorised: it waits on me, but isn't a failure (S3)
+  const hasProblem = items.some((it) => it.kind === 'delivery' && it.approval.delivery?.status !== 'awaiting_auth')
+  const tone = hasProblem
     ? {
         box: 'border-[var(--status-danger)]/35 bg-[var(--status-danger-bg)]/85',
         dot: 'bg-[var(--status-danger)]',
         sep: 'border-[var(--status-danger)]/20',
         btn: open ? '收起' : '立即处理',
       }
-    : onlyInFlight
+    : count === 0
       ? {
           box: 'border-[var(--accent)]/30 bg-[var(--accent-soft)]/70',
           dot: 'bg-[var(--accent)] animate-pulse',
@@ -57,40 +53,68 @@ export function PendingApprovalDock({
           sep: 'border-[var(--status-warn)]/20',
           btn: open ? '收起' : '就地处理',
         }
+  const summary = count > 0 ? waitingSummary(byKind) : `正在对外发送（${inFlight.length}）`
 
   return (
     <div
       data-testid="chat-pending-approval-dock"
-      className={`mx-5 mt-2.5 shrink-0 rounded-[var(--r-card)] border overflow-hidden ${dockTone.box}`}
+      data-waiting={count}
+      className={`mx-5 mt-2.5 shrink-0 rounded-[var(--r-card)] border overflow-hidden ${tone.box}`}
     >
       <div className="px-3.5 py-2 flex items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2 min-w-0">
-          <span className={`w-2 h-2 rounded-full shrink-0 ${dockTone.dot}`} />
-          <span className="font-medium text-[var(--ink-primary)] shrink-0">{dockTitle}</span>
-          <span className="text-[var(--ink-secondary)] truncate">
-            {approvals[0]!.title || '待确认事项'}
-          </span>
+          <span className={`w-2 h-2 rounded-full shrink-0 ${tone.dot}`} />
+          {count > 0 ? (
+            <span className="font-medium text-[var(--ink-primary)] shrink-0">
+              等你 <span data-testid="waiting-count" className="ut-num">{count}</span>
+            </span>
+          ) : null}
+          <span data-testid="waiting-summary" className="text-[var(--ink-secondary)] truncate">{summary}</span>
         </div>
         <button
           type="button"
           data-testid="toggle-approval-dock"
+          aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
           className="ut-btn-primary px-2.5 py-1 text-xs font-medium shrink-0"
         >
-          {dockTone.btn}
+          {tone.btn}
         </button>
       </div>
+      {/* approved sends that didn't go out: one line and 全部重试, without opening the list (S3) */}
+      <div className="px-3 pb-2 empty:hidden">
+        <DeliveryBatchBar compact />
+      </div>
       {open ? (
-        <div className={`px-3 pb-3 pt-1 max-h-[340px] overflow-y-auto flex flex-col gap-2 border-t ${dockTone.sep} bg-[var(--bg-canvas)]/95`}>
-          {approvals.slice(0, 3).map((a) => (
-            <ApprovalCard
-              key={a.id}
-              approval={a}
-              compact
-              onInspect={() => onSelect({ kind: 'approval', id: a.id })}
-              onDismissDelivery={() => onDismissDelivery(a)}
-            />
-          ))}
+        <div
+          data-testid="waiting-list"
+          data-approval-scope
+          className={`px-3 pb-3 pt-1 max-h-[min(60vh,560px)] overflow-y-auto overscroll-contain flex flex-col gap-2 border-t ${tone.sep} bg-[var(--bg-canvas)]/95`}
+        >
+          {/* one keyed list: a card I just approved keeps its element (and focus ring) as it moves to 发送中 */}
+          {[
+            ...items.map((it) =>
+              it.kind === 'approval' || it.kind === 'delivery' ? (
+                <ApprovalCard
+                  key={it.key}
+                  approval={it.approval}
+                  compact
+                  onInspect={() => onSelect({ kind: 'approval', id: it.approval.id })}
+                  onDismissDelivery={() => onDismissDelivery(it.approval)}
+                />
+              ) : (
+                <WaitingItemRow key={it.key} item={it} onSelect={onSelect} />
+              ),
+            ),
+            ...inFlight.map((a) => (
+              <ApprovalCard
+                key={`approval:${a.id}`}
+                approval={a}
+                compact
+                onInspect={() => onSelect({ kind: 'approval', id: a.id })}
+              />
+            )),
+          ]}
         </div>
       ) : null}
     </div>

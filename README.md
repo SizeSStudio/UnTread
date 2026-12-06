@@ -16,7 +16,7 @@ The post-rebuild system is split into five new top-level areas:
 | [`hub/`](hub/) | The single hub process: storage, runs, model proxy, tools and gates, approvals, channels, outbox, tasks, configuration, and the API inside the encrypted connection. |
 | [`node/`](node/) | A node daemon that connects to the hub and runs existing agents such as Claude Code, Codex, pi, or ACP through adapters. It also handles task sessions, permissions, worktrees, CI, and local execution where enabled. |
 | [`relay/`](relay/) | An optional ciphertext-only WebSocket relay. It forwards encrypted traffic and records metadata only; it is not the trust boundary. |
-| [`clients/`](clients/) | The Expo-based Android app and Electron desktop client, sharing one client design and using paired device keys. |
+| [`clients/`](clients/) | Two UIs over one shared layer: the Electron desktop client runs `clients/web` (React + Vite); the Android app in `clients/app` is a three-screen Expo companion (main chat, waiting for you, task progress). Both use `clients/shared` (connection, store, writes, rendering logic, device-key interface) and paired device keys. |
 
 `core/` is frozen legacy code during migration. It is retained for the W7 transition and historical reference, is not the setup path, and is planned for removal only after the cutover and its stability period. The canonical dependency direction is that `hub/`, `node/`, `relay/`, and `clients/` depend on `protocol/`, not on one another; see [`docs/tech/README.md`](docs/tech/README.md).
 

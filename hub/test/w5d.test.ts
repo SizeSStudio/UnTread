@@ -287,6 +287,8 @@ test("#116 lens multi-executor: agy auto/explicit selection, fallback, probe rea
     const task = s.taskFor()!.id;
     const jobText = ((await s.fake.tool(task, "a1", "kb_read", { path: "job.md" })).body as any).text as string;
     assert.match(jobText, /2026-12-03/);
+    assert.match(jobText, /每日一卦 · 周易精读/);
+    assert.match(jobText, /今日周易小课/);
     await s.fake.tool(task, "a2", "submit_reading", {
       reading: "地天泰九二动，今日事宜顺势推进，沟通先听再说，重点落在收口一件核心事项（虚构日运）。",
       notice: ["下午会议别急着拍板，留出核对空间"],
@@ -301,6 +303,9 @@ test("#116 lens multi-executor: agy auto/explicit selection, fallback, probe rea
     assert.equal(row.period, "2026-12-03");
     assert.match(row.reading, /地天泰九二动/);
     assert.ok(row.frozen_hash);
+    const pushedNow = s.db.one<{ n: number }>("SELECT COUNT(*) AS n FROM inbox WHERE source = 'lens' AND source_msg_id = ?", `${id}:done`)!.n;
+    const deferredNight = s.db.one<{ n: number }>("SELECT COUNT(*) AS n FROM timers WHERE kind = 'followup' AND note LIKE ?", `%解读 #${id}%`)!.n;
+    assert.equal(pushedNow + deferredNight, 1, "daily lens reading must schedule or enqueue one standalone delivery");
   } finally { s.done(); }
 });
 

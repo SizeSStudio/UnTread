@@ -1,12 +1,27 @@
 # 07 客户端（`clients/`）
 
-设计在 §触6.1–§触6.5、§触6.8；这里定栈、目录、渲染规矩、壳和 CI。安卓用 Expo，桌面用 Electron 装同一份网页产物，一套界面。iOS、网页端不做。
+设计在 §触6.1–§触6.5、§触6.8；这里定栈、目录、渲染规矩、壳和 CI。两套界面，共用 `clients/shared`（2026-12-05 改，§触6.3）：桌面是 Electron 装 `clients/web`（React DOM + Vite）的产物；安卓是 Expo 的三屏伴侣（主对话、等你、任务进度），不追平桌面。iOS、网页端不做（浏览器里打开 `web/dist` 配不了对，密钥只在 Electron 主进程）。
+
+下面 `app/` 一节的路由、`src/w5` 等记的是 W3–W5 时「一套界面」的布局：那时桌面也跑 `app/` 的 RN Web 构建。现在这些路由大多还在代码里，手机按三屏收窄（S7），桌面以 `web/` 为准；纯逻辑已挪进 `shared/src/`，`app/src/` 下同名目录多是 RN 一侧的薄封装（如 `store/store.ts` 只是转出 `shared` 的）。
 
 ## 目录
 
 ```
 clients/                 npm workspace，自己的 lockfile；Node 24 构建（Expo 58 拒奇数版本）
-  app/                   Expo + expo-router
+  shared/                两端共用、零界面框架（import-check 只许它 import 自己和 protocol/）：
+    src/conn/            连接状态机（WS → Noise → auth → bootstrap → stream）、写层（writes.ts，离线排队）、actions、在场、配对码
+    src/store/           规范化 store（基线 + 乐观叠层）
+    src/render/          markdown（markdown-it 白名单）、代码高亮、链接判定、输入法
+    src/task/ src/w5/    diff 切分、任务状态措辞；读参觉改的写操作、读、配置、表单、上传、日期、隐私等纯逻辑
+    src/push/ src/html/  推送四渠道规则；agent 做的 HTML 拉取与校验
+    src/device/          设备密钥接口；web.ts 调 Electron bridge，没有 bridge 一律拒
+    bridge.ts            `window.ut` 的类型（desktop 的 preload 与页面之间的约定）
+  web/                   桌面界面：React 19 + Vite 7 + Tailwind 4，`@base-ui/react`、`@tanstack/react-virtual`、
+                         `react-resizable-panels`、`@pierre/diffs`、lucide-react；src/shell/（三栏工作台、侧栏、命令面板、检查器）、
+                         src/views/（对话、办事、回看、它自己、设置、自检）。`npm run web` 出 web/dist，`desktop:web` 拷进 desktop/web
+  e2e/                   桌面端到端：Playwright（Chromium）开 web/dist，假 `window.ut`（Node 侧按 desktop/main.ts 的语义），
+                         每个用例一个 `scripts/clients-e2e-hub.ts`（真中继 + 真主 + 假节点，虚构数据）；写法见 e2e/README.md
+  app/                   安卓：Expo + expo-router，三屏伴侣（主对话、等你、任务进度）
     app/                 路由：(tabs)/ 对话 · 办 · 读 · 参 · 觉 · 改；self/（它自己：提案、节点、用量、配置、设备、连接、信息源）；pair.tsx
                          W3 有 对话 · 线程 · 等你、thread/[id]、item/[ref]、self/（省心、手机通知、设备）、pair、selftest（P11 ③ 恶意样本，桌面自检用）；
                          W4 加 任务（(tabs)/tasks）、task/[id]、task/new（派活）、self/nodes；
@@ -31,7 +46,9 @@ clients/                 npm workspace，自己的 lockfile；Node 24 构建（E
     global.css           coss 变量 → Tailwind 4 `@theme`
   desktop/
     main.ts  preload.cjs  protocol.ts  keys.ts  html.ts    preload 是 CJS：sandbox 下的 preload 不能是 ESM
-  scripts/               lock-check.ts（两份 lockfile 比对）、bundle-report.ts（产物大小、产物里的 ws 地址）
+    build-info.ts        这次构建是哪个提交：stage-desktop 写的 build-info.json，从 checkout 跑时读 git
+  scripts/               lock-check.ts（两份 lockfile 比对）、bundle-report.ts（产物大小、产物里的 ws 地址）、
+                         stage-desktop.ts（打包前的 stage，写提交戳）、sign-mac.ts、install-local.ts（本机一条命令构建、打包、装）
 ```
 
 - `protocol/` 在仓库根，客户端经 Metro 的 `watchFolders` 引进来；`protocol/` 用到的 `zod`、`@noble/*` 从 `clients/node_modules` 解析。两份 lockfile 里这几个包的版本必须一样，CI 比对 ※（理由：同一份 schema 两边解析结果不同会出怪错）。
@@ -41,7 +58,7 @@ clients/                 npm workspace，自己的 lockfile；Node 24 构建（E
 
 | 用途 | 包和版本 | 备注 |
 |---|---|---|
-| 框架 | Expo SDK 58、expo-router、react-native-web `~0.21.4` | 我们的代码不用 RN Web 私有属性 |
+| 框架 | 桌面：React 19、Vite 7（`web/`）；安卓：Expo SDK 58、expo-router（`app/`，仍带 react-native-web `~0.21.4`，桌面不再用它） | 我们的代码不用 RN Web 私有属性 |
 | 样式 | Uniwind 1.14 + Tailwind 4 | 组件抄 react-native-reusables 的 Uniwind 版，需要时加 `@rn-primitives/*` |
 | 主题 | coss ui 的变量 | 原样：中性灰、黑色主按钮、圆角 10px、明暗两套；只借变量，不引 coss 的 React 组件（它是 DOM 的） |
 | markdown | markdown-it 15.0.3、markdown-it-cjk-friendly 3.0.0、remend 1.5.1 | token → RN 组件的渲染器自己写，只做映射，越薄越好 |
@@ -96,6 +113,7 @@ agent 输出、消息、邮件、diff、工具结果一律当不可信：
 
 - markdown-it 开 `html: false`、`linkify: true`；渲染器只认白名单 token：段落、标题、强调、加粗、删除线、行内代码、代码块、引用、列表、表格、分隔线、链接、图片、换行、文本。别的 token 按纯文本显示。
 - 图片、视频、HTML 不发任何网络请求：远程 `http(s)`、协议相对与内联 `data:` 图片一律不加载，显示占位框和地址，点了按链接处理（`data:` 图片不显示 ※，理由：省一条解码路径）。Web/桌面端对 Markdown 中的本机绝对路径或本地 `file://` 图片（PNG / JPEG / WebP / GIF / SVG），在流式块闭合后经已认证 Noise NK 连接分片拉取 `GET /api/v1/local-image` 并以同源内存 `blob:` URL 受控渲染，失败或受限路径渲染纯 React 占位卡片（含原因、原始路径与重试按钮，#143）。
+- 安卓 App（2026-12-06，§触6.4「看文件」）：本机路径的图片经注入的缩略图组件（`src/files/LocalPicture.tsx`）显示，md 链接、行内代码和正文里的本机路径点了进查看页 `/file`。`src/render/` 里仍没有任何会加载东西的组件（`test/render.test.ts`），这些能力由屏幕经 `src/render/files.ts` 的 `FileHooksCtx` 注入。
 - 点链接先弹确认，显示完整地址（标出和链接文字不一致的情况）；只放行 `http`、`https`、`mailto` ※；确认后交给系统浏览器（安卓 `Linking.openURL`，桌面经 bridge 的 `shell.openExternal`）。
 - 流式时 remend 补出来的半截链接、图片是死的：不可点，等这段写完再变成链接。
 - 验证：P11 抓包，渲染一组恶意样本（远程图片、`<img>`、`<script>`、iframe、CSS url、`javascript:` 链接、超长 URL）时外部请求数必须为 0，不过就挡住这一波（08）。
@@ -122,11 +140,18 @@ agent 输出、消息、邮件、diff、工具结果一律当不可信：
 - `ChatList.native.tsx`：Legend List，倒序、贴底、往上翻时不被新消息拽回去（离底超过一屏就停止跟随，显示「有新消息」）。
 - `ChatList.web.tsx`：Legend List（P11 里跨消息选字、贴底、不拽回都过）。
 
-## agent 做的 HTML（D14）
+## agent 做的 HTML（D14）与看文件（§触6.4）
 
-- 事件体（`body` 或 `body.html`）里带 `{ ref: "blob:<sha>", name, size }` 且文件名是 `*.html?` ※，时间线显示一行「用浏览器打开」，绝不在应用内渲染。
+- 事件体（`body` 或 `body.html`）里带 `{ ref: "blob:<sha>", name, size }` 且文件名是 `*.html?` ※，时间线显示一行：安卓有「查看」（App 内查看页）和「用浏览器打开」，桌面只有「用浏览器打开」。都不内嵌在回答里。
 - 桌面：渲染进程经 Noise 连接分片拉 `/api/v1/blobs/<sha>`（上限 20 MiB），交 bridge 的 `html.open(sha, bytes)`；主进程校验 sha256 与大小边界、校验目录非符号链接且归当前用户、原子写入 `<temp>/sbot-html/<sha>.html`（0600，干净十六进制文件名），`shell.openPath` 交给系统浏览器，启动时清掉 24 小时前的 ※（主进程不碰 Noise 连接）。
-- 安卓：写到 App 私有缓存目录，经 `FileProvider` 只读分享，`ACTION_VIEW` 交给浏览器；24 小时后清（§触6.4 的例外）；该原生路由随安卓构建接上，未接上之前提示在桌面打开 ※。系统选择框里会有只能看的「HTML Viewer」，优先交给默认浏览器（P11）。
+- 安卓「用浏览器打开」：`expo-file-system` 写到 `Paths.cache/html/<sha>.html`，`File.preview({ mimeType: 'text/html' })`（`ACTION_VIEW` + `FileProvider` 只读授权）交给浏览器；24 小时后清（§触6.4 的例外）。系统选择框里会有只能看的「HTML Viewer」，优先交给默认浏览器（P11）。
+- **查看页** `app/file.tsx` → `src/files/Viewer.tsx`，参数 `via=file|image|blob`、`path` 或 `sha`、`lane`（批注发回哪里、任务的节点）、`personal=1`。拉取用 `clients/shared/src/files/pull.ts` 的 `pullLocal`：先 `len=0` 探一下拿 sha256 和大小，缓存里有同 sha 的直接用，否则按 512 KiB 分片带 `if_match` 拉，整份校验 sha256；断线时按来源查缓存。失败原话显示，`remote_node`、被挡下、太大不给重试。
+  - 主：`GET /api/v1/local-file`（`hub/src/api/local-file.ts`），允许 md / markdown / html / htm / txt 与图片；防线复用 `local-image`（允许根目录、敏感路径黑名单、realpath 复查、`O_NOFOLLOW` + fstat dev/ino、大小上限、魔数与 SVG 审计；文本要是合法 UTF-8 且不含 NUL）。带 `task` 时节点不是本机的回 409 `remote_node`。
+  - 缓存：`src/files/cache.native.ts`，`Paths.cache/viewed/<sha>` 加 `index.json`，14 天或 200 MB 清旧的；`personal` 用 `src/files/memory.ts` 的内存缓存（图片给 `data:` URI）。
+  - HTML：`src/files/HtmlView.native.tsx`，`react-native-webview` 14.0.1，`source={{ html, baseUrl }}`，`baseUrl` 为 `https://f-<sha256(路径或 blob) 前 24 位>.untread.invalid/`（每个文件一个固定源，localStorage 跨次保留，`.invalid` 不会解析，相对资源不加载）。开 `javaScriptEnabled`、`domStorageEnabled`；不设 `onMessage`、不注入脚本（页面里没有 `window.ReactNativeWebView`）；`allowFileAccess`、`allowFileAccessFromFileURLs`、`allowUniversalAccessFromFileURLs` 全关，`mixedContentMode="never"`，不开新窗口，第三方 / 共享 cookie 关，定位关。`onShouldStartLoadWithRequest` 只放行本页、本页锚点、`about:`、`data:` 和子框架，别的跳转经外链确认交给系统浏览器。页面里绝对 `https` 资源照常加载。`test/files.test.ts` 查这些属性，并断言 App 里只有这一个文件用 WebView。SVG 用 `SvgView`（关 JS）画。
+  - 图片：`ZoomImage.tsx`（PanResponder：双指 1–6 倍、拖动、双击 2.5 倍）；md：`Markdown` + `FileHooksCtx`（`base` 为当前文件，相对图片和链接据此解析）；txt：按空行分段的等宽文字。
+  - 批注：`src/files/AnnotateBar.tsx`，锚点是引用（md / txt 点段落）、位置（图片上点，记 0–1 相对坐标）或整页（HTML、SVG）。文本由 `clients/shared/src/files/annotate.ts` 拼，`task:<id>` 的 lane 走 `actions.steerTask`，别的走 `actions.sendMessage`，和在那里打字是同一条写入；回执、拒绝原话显示。查看页正文和批注条在 `KeyboardRoom` 里，软键盘弹起不挡输入框。
+  - 验收：`e2e/flows/E7-7…E7-10`：回答里的缩略图点开全屏、工具行「查看 notes.md」读 md（含相对图片）、「查看 page.html」两次打开 localStorage 计数递增、任务里打开 md 引一段写批注发出，测试台节点收到的插话里有文件、引用和批注。虚构文件由测试台（`scripts/clients-e2e-hub.ts` 的 `files` / `tool_file`）在临时目录生成。
 
 ## 任务和节点（W4）
 
@@ -223,8 +248,8 @@ agent 输出、消息、邮件、diff、工具结果一律当不可信：
 ## Electron（`desktop/`）
 
 - `BrowserWindow`：`contextIsolation: true`、`sandbox: true`、`nodeIntegration: false`、`webSecurity: true`。`will-navigate` 一律拦；`setWindowOpenHandler` 一律拒，链接走 bridge；`session.setPermissionRequestHandler` 全拒 ※（桌面不扫码、不用摄像头和麦克风）。
-- **自定义协议**：`sbot-app://app/`，第一次发版前定死 ※。`protocol.registerSchemesAsPrivileged` 设 `standard`、`secure`、`supportFetchAPI`；`protocol.handle` 只从包内 `web/` 目录读：解码后 `path.normalize`，不在 `web/` 里就 404；没有扩展名的请求回 `index.html`。网页产物用 `expo export -p web`，`web.output = "single"`，网页上关异步路由。
-- **CSP** 由 `protocol.handle` 的响应头给（不写在 HTML 里）：`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'none'; object-src 'none'; frame-src 'none'; connect-src 'self' wss://<配对时存的中继主机>`。中继主机来自主进程存的配对信息，包里没有任何实例地址。`style-src 'unsafe-inline'` 去不掉（P3）：RN Web 运行时往 `<style id="react-native-stylesheet">` 里 `insertRule`，Uniwind 也注入 `<style>`，没有它布局全坏。`public/index.html` 用自定义模板，不带内联 `<style>`（Expo 默认那段根重置挪进 `global.css`）。
+- **自定义协议**：`sbot-app://app/`，第一次发版前定死 ※。`protocol.registerSchemesAsPrivileged` 设 `standard`、`secure`、`supportFetchAPI`；`protocol.handle` 只从包内 `web/` 目录读：解码后 `path.normalize`，不在 `web/` 里就 404；没有扩展名的请求回 `index.html`。包内 `web/` 是 `clients/web` 的 Vite 产物（`npm run web` → `desktop:web` 拷过去；原来是 `app/` 的 `expo export -p web`）。
+- **CSP** 由 `protocol.handle` 的响应头给（不写在 HTML 里）：`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'none'; object-src 'none'; frame-src 'none'; connect-src 'self' wss://<配对时存的中继主机>`。中继主机来自主进程存的配对信息，包里没有任何实例地址。`style-src 'unsafe-inline'` 现在仍开着（`main.ts` 传 `unsafeInlineStyle: true`）；当初去不掉的原因（P3）是 RN Web 运行时往 `<style id="react-native-stylesheet">` 里 `insertRule`、Uniwind 也注入 `<style>`。桌面换成 `web/` 后这条理由不再直接成立，能否收紧要另测。
 - **密钥**：`keys.ts` 在主进程用 `node:crypto` 生成 Ed25519，`safeStorage.encryptStringAsync` 后存 `userData/device.key`（同步版 Electron 45 起废弃）；后端 Mac 是钥匙串、Windows 是 DPAPI，Linux 看 `safeStorage.getSelectedStorageBackend()`，是 `basic_text` 就拒绝配对并说明（06）。
 - **bridge**（`preload.cjs` 的 `contextBridge`，就这几个；主进程只认自己窗口里 `sbot-app://app/` 发来的调用）：
   - `device.publicKey()`、`device.sign(handshakeHash, challenge, purpose)`：`purpose` 是 `auth` 或 `pair`，主进程按它加 `AUTH_PREFIX` / `PAIR_PREFIX`（`protocol/pair.ts`），页面拿不到别的签名用途
@@ -232,6 +257,7 @@ agent 输出、消息、邮件、diff、工具结果一律当不可信：
   - `pair.save(pairing)`：只收和内存里那张码对得上、`device_id` 是本机的配对信息，写 `userData/pairing.json`（主公钥、中继、`device_id`、角色，0600）；`pair.current()`；`pair.forget()` 删配对信息和私钥
   - `pair.onLink(cb)`：系统用 `sstudiobot://` 唤起时把链接交给页面（主进程先存着，页面 `takeLink` 取）
   - `link.open(url)`：主进程再查一遍协议白名单，`shell.openExternal`
+  - `app.info()`：只读的构建标识（版本、提交、是否有未提交改动、构建时间、来源），设置 › 运行状态显示客户端和主的提交
   - `html.open(sha, bytes)`：主进程核对 64 位小写 hex、非空且 ≤ 20 MiB、sha256 吻合后原子写 `<temp>/sbot-html/<sha>.html` 并 `shell.openPath`（同 `fromApp` 校验，不改 CSP 与 `webRequest`）
   - `notify(title, body, ref)`：桌面通知那一波再加
 - 出站：`webRequest` 再拦一层，不是 `ut-app://app/` 或同源内存 `blob:ut-app://app/` 的请求只放行连配对中继的 WebSocket ※。权限请求、权限检查一律否。
@@ -241,7 +267,7 @@ agent 输出、消息、邮件、diff、工具结果一律当不可信：
 ## 安卓
 
 - **设备密钥**（P4 定细节）：`modules/device-key` 本地模块。API ≥ 33 且 Keystore 支持 Ed25519：在 Keystore（有 StrongBox 就用）里生成，不可导出；否则 noble 在 JS 里生成，Keystore 里一把不可导出的 AES-GCM 包起来，密文存 App 私有目录。JS 只拿到 `publicKey()`、`sign()`。模块同时提供 `getPref` / `setPref` 存少量界面偏好（如手机通知开关，键名限 `[a-z_]{1,32}`、值限 200 字，不存内容与密钥）※。
-- **FCM**：没交过令牌时先发 `PUT /api/v1/devices/self/push-token { token: null }` 探测，主答 `fcm_enabled: true` 才向系统要通知权限与 `getDevicePushTokenAsync()` 令牌 ※；令牌变了再交。`google-services.json` 是实例数据，`prebuild` 从 `~/.config/sbot/` 拷进来（gitignored），没有时 `app.config.ts` 设 `extra.fcm = false`，推送模块完全不触发 ※。通知渠道四个：等我回（`wait`）、审批（`approval`）、任务（`task`）、知道就好（`fyi`）。点通知 → `sstudiobot://item/<ref>` 显示主上的状态，不用通知载荷；`personal` 通知只显示「有一条私人的」。App 设置里能关手机通知（关了发 `push-token` 空值，主改推渠道）。
+- **FCM**：没交过令牌时先发 `PUT /api/v1/devices/self/push-token { token: null }` 探测，主答 `fcm_enabled: true` 才向系统要通知权限与 `getDevicePushTokenAsync()` 令牌 ※；令牌变了再交。`google-services.json` 是实例数据，`prebuild` 从 `~/.config/sbot/` 拷进来（gitignored），没有时 `app.config.ts` 设 `extra.fcm = false`，推送模块完全不触发 ※。通知渠道四个：等我回（`wait`）、审批（`approval`）、任务（`task`）、知道就好（`fyi`）。点通知 → `sstudiobot://item/<ref>` 显示主上的状态，不用通知载荷；飞书卡上的「在 App 里打开」（S7-M3，`channels.yaml` `feishu.app_links`，默认关）是 `untread://item/<ref>`，落到同一页；`item/[ref]` 先等 `boot()` 读完存着的配对，没配对就转 `/pair?next=<ref>`，配好回到那张卡（`src/push/itemLink.ts`，验收 `e2e/flows/E7-6-deeplink.yaml`）；`personal` 通知只显示「有一条私人的」。App 设置里能关手机通知（关了发 `push-token` 空值，主改推渠道）。
 - **配对**：扫码（expo-camera）、系统唤起 `sstudiobot://pair#…`、「粘贴配对码」三条路。
 - 构建：本机 `expo prebuild` + Gradle，不用 EAS 云构建、不用 EAS Update；侧载（D10），手动发版（D11）。GitHub Actions 的客户端发布工作流在没有 `google-services.json` 时运行同一套 prebuild，产出 unsigned/debug APK；不放签名密钥或 Firebase 文件。
 - 安全区：Android 15 起强制 edge-to-edge，根布局用 `useSafeAreaInsets` 留顶部（第三方组件不认 Uniwind 的 `className`，`SafeAreaView` 写 `flex-1` 会塌成 0 高）；状态栏图标颜色跟应用主题走（P11）。
@@ -252,9 +278,10 @@ agent 输出、消息、邮件、diff、工具结果一律当不可信：
 改了 `clients/` 或 `protocol/` 时跑：
 
 1. Node 24；`npm ci --ignore-scripts`（`clients/`，还有根目录的，e2e 要起真的中继和主）；`scripts/lock-check.ts` 比对 `zod`、`@noble/*` 和根 lockfile 一致。
-2. `tsc --noEmit`（app、desktop 各一份 tsconfig）；`node --test`（store、连接状态机、markdown 白名单映射、链接判定、配对码、桌面密钥；e2e 经真的中继和主的 `RelayLink` 跑配对、bootstrap、流、断线补齐、4404、4410，W4 起还有派活到一个假节点、步骤和 diff、看一眼和多题问我卡、插话、换机器 409、清理、取消，主那边在 `scripts/clients-e2e-hub.ts` 子进程里，因为 `clients/` 不能 import `hub/`、`relay/`）。
-3. `expo export -p web`；`scripts/bundle-report.ts` 记下产物大小（P11 基线：首屏 gzip 1204 KiB，全部 gzip 2.9 MiB；涨超过 20% 标红不拦 ※），产物里出现回环和 `.example` / `.invalid` / `.test` 以外的 `ws(s)://` 地址就不过；`leak-guard.sh --dir app/dist` 用同一套规则扫产物，只去掉邮箱那条（压缩后的代码里满是长得像邮箱的串）。
-4. 装 Electron 二进制（`install.js`，按 electron 包自带的 `checksums.json` 校验），`xvfb-run` 跑 `--selftest`（上面）。Ubuntu 24.04 默认不许非特权 user namespace，CI 里用 sysctl 放开，不给 Electron 加 `--no-sandbox`。
-5. 常规 clients job 不出安卓 APK；客户端发布工作流另在 Ubuntu 上生成没有 FCM 的 debug APK，并在 macOS 上打包 unsigned DMG。两者都先扫产物，不带实例地址或密钥。
+2. `tsc --noEmit`（shared、app、web、desktop、e2e 各一份 tsconfig）；`node --test`（store、连接状态机、markdown 白名单映射、链接判定、配对码、桌面密钥；e2e 经真的中继和主的 `RelayLink` 跑配对、bootstrap、流、断线补齐、4404、4410，W4 起还有派活到一个假节点、步骤和 diff、看一眼和多题问我卡、插话、换机器 409、清理、取消，主那边在 `scripts/clients-e2e-hub.ts` 子进程里，因为 `clients/` 不能 import `hub/`、`relay/`）。
+3. `npm run web`（`web/` 的 Vite 构建）；`scripts/bundle-report.ts web/dist` 记下产物大小（P11 基线：首屏 gzip 1204 KiB，全部 gzip 2.9 MiB；涨超过 20% 标红不拦 ※），产物里出现回环和 `.example` / `.invalid` / `.test` 以外的 `ws(s)://` 地址就不过；`leak-guard.sh --dir web/dist` 用同一套规则扫产物，只去掉邮箱那条（压缩后的代码里满是长得像邮箱的串）。
+4. 桌面 e2e：`npx playwright install --with-deps chromium`（单独一步），`npm run e2e:test` 跑 `clients/e2e`；失败时上传 test-results 和报告（留 7 天）。
+5. 装 Electron 二进制（`install.js`，按 electron 包自带的 `checksums.json` 校验），`xvfb-run` 跑 `--selftest`（上面）。Ubuntu 24.04 默认不许非特权 user namespace，CI 里用 sysctl 放开，不给 Electron 加 `--no-sandbox`。
+6. 常规 clients job 不出安卓 APK；客户端发布工作流另在 Ubuntu 上生成没有 FCM 的 debug APK，并在 macOS 上打包 unsigned DMG。两者都先扫产物，不带实例地址或密钥。
 
 `clients/` 合进 `main` 不重启主（01 部署，`sbot-deploy` 先改好才合）。

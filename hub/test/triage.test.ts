@@ -131,7 +131,8 @@ test("draft: runs in others' scope with the chat fenced, checked, and only ever 
 test("a draft that says 【不回复】 becomes a notice; escalate lands in my DM lane fenced, a source can't escalate", async () => {
   await ambientHome("triage-escalate", CONF);
   kvSet("channels.feishu.owner_dm_chat", DM);
-  const quiet = say({ text: "收到", mentions: [OWNER] });
+  // S4: a bare 「收到」 is small talk and never drafted; a line with a little more still reaches the drafter
+  const quiet = say({ text: "收到，我先看下", mentions: [OWNER] });
   await new Triage({ complete: model(["draft"]).complete, notice: () => {}, runDraft: async () => "【不回复】只是确认", submitSend: () => { throw new Error("must not file"); } }).tick();
   assert.match(msg(quiet).w, /只是确认/);
 

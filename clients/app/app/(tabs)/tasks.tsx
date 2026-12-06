@@ -7,6 +7,7 @@ import { conn, store, useConn } from '../../src/conn/client.ts'
 import { refOf } from '../../src/conn/actions.ts'
 import { useList } from '../../src/store/hooks.ts'
 import { taskLine, taskRank } from '../../src/task/status.ts'
+import { summarizeSteps } from '../../src/task/steps.ts'
 import { Icon } from '../../src/ui/Icon'
 
 const TONE: Record<string, string> = { you: 'text-warning', run: 'text-foreground', wait: 'text-muted-foreground', done: 'text-success', bad: 'text-destructive' }
@@ -44,6 +45,7 @@ export default function Tasks() {
         <View className="w-full max-w-[780px] self-center gap-2.5">
           {rows.length ? rows.map(({ t }) => {
             const line = taskLine(t, name(t.node))
+            const steps = summarizeSteps(t.steps)
             return (
               <Link key={t.id} href={{ pathname: '/task/[id]', params: { id: t.id } }} asChild>
                 <Pressable testID="task-row" className="rounded-2xl p-4 border border-border bg-card hover:bg-muted/40 gap-1.5">
@@ -55,6 +57,7 @@ export default function Tasks() {
                   </View>
                   <Text className="text-foreground text-[14.5px] leading-6" numberOfLines={2}>{t.goal}</Text>
                   {line.detail ? <Text className="text-muted-foreground text-xs" numberOfLines={1}>{line.detail}</Text> : null}
+                  {steps ? <Text testID="task-row-steps" className="text-muted-foreground text-xs" numberOfLines={1}>{steps.line}</Text> : null}
                 </Pressable>
               </Link>
             )

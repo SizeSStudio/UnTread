@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { z } from 'zod'
 import type { FormFieldError, FormPayload } from '../../../../../../protocol/api/config-form.ts'
 import type { ConfigListRes, ConfigRawRes, ConfigRefused } from '../../../../../../protocol/api/itself.ts'
@@ -21,7 +21,18 @@ type ConfigListData = z.infer<typeof ConfigListRes>
 type ConfigRawData = z.infer<typeof ConfigRawRes>
 type ConfigRefusedData = z.infer<typeof ConfigRefused>
 
-export function ConfigPane({ initialFile }: { initialFile?: string | null }) {
+/** A field picked in the settings search; `n` changes on every pick so picking the same field again scrolls again. */
+export type ConfigFocus = { file: string; pk: string; label: string; advanced: boolean; n: number }
+
+const FIELD_TESTIDS = ['ff-field-', 'ff-list-', 'ff-map-']
+const HIT_MS = 2400
+
+function findField(pk: string): HTMLElement | null {
+  const v = CSS.escape(pk)
+  return document.querySelector<HTMLElement>(FIELD_TESTIDS.map((t) => `[data-testid="${t}${v}"]`).join(','))
+}
+
+export function ConfigPane({ initialFile, focus = null }: { initialFile?: string | null; focus?: ConfigFocus | null }) {
   const { data: listRes } = useHubGet<ConfigListData>('/api/v1/config')
   const [selectedFile, setSelectedFile] = useState<string>(initialFile || 'models.yaml')
   const [rawMode, setRawMode] = useState(false)
@@ -34,6 +45,13 @@ export function ConfigPane({ initialFile }: { initialFile?: string | null }) {
   useEffect(() => {
     if (initialFile) setSelectedFile(initialFile)
   }, [initialFile])
+
+  useEffect(() => {
+    if (!focus) return
+    setSelectedFile(focus.file)
+    setRawMode(false)
+    if (focus.advanced) setShowAdvanced(true)
+  }, [focus])
 
   const files = listRes?.files ?? []
   useEffect(() => {
@@ -59,6 +77,36 @@ export function ConfigPane({ initialFile }: { initialFile?: string | null }) {
   useEffect(() => { if (isOwnerProfile && rawMode) setRawMode(false) }, [isOwnerProfile, rawMode])
   useEffect(() => { if (formRes) { setFormValues(formRes.values); setFieldErrors([]) } }, [formRes])
   useEffect(() => { if (rawRes) setRawYaml(rawRes.yaml) }, [rawRes])
+
+  // Scroll to the searched field once its form is drawn. Groups on the way open themselves (focusPk) one render
+  // later, so look for it over a few frames; a field hidden by another option's value is never drawn: say so.
+  const scrolledFor = useRef(0)
+  const formFile = formRes?.file
+  useEffect(() => {
+    if (!focus || effectiveRaw || formFile !== focus.file || scrolledFor.current === focus.n) return
+    scrolledFor.current = focus.n
+    let frames = 0
+    let raf = 0
+    let clearHit: ReturnType<typeof setTimeout> | undefined
+    const tryScroll = () => {
+      const el = findField(focus.pk)
+      if (el) {
+        el.scrollIntoView({ block: 'center' })
+        el.setAttribute('data-search-hit', '')
+        clearHit = setTimeout(() => el.removeAttribute('data-search-hit'), HIT_MS)
+      } else if (++frames < 20) {
+        raf = requestAnimationFrame(tryScroll)
+      } else {
+        toast.message(`「${focus.label}」现在不显示：它取决于同一组里另一项的取值`)
+      }
+    }
+    raf = requestAnimationFrame(tryScroll)
+    return () => {
+      cancelAnimationFrame(raf)
+      if (clearHit) clearTimeout(clearHit)
+    }
+  }, [focus, formFile, effectiveRaw])
+  const focusPk = focus && focus.file === selectedFile ? focus.pk : undefined
 
   const targetKey = isOwnerProfile ? 'profile' : `config:${selectedFile}`
   const { busy, refusal } = useTarget(targetKey)
@@ -198,6 +246,7 @@ export function ConfigPane({ initialFile }: { initialFile?: string | null }) {
                       showAdvanced={showAdvanced}
                       readonly={Boolean(formRes.broken)}
                       hideHeader={singleStructured}
+                      focusPk={focusPk}
                     />
                   ))}
                 </SettingsSection>

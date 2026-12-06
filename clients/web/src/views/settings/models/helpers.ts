@@ -224,3 +224,43 @@ export function describeTierDefault(
 ): string {
   return TIER_META[tier].defaultHint
 }
+
+/** What hub/src/runner/agy-acp.ts resolveAgyTierModel falls back to when a tier has no tier_models entry. */
+const HUB_TIER_FALLBACK: Record<TierKey, (chat: string, light: string) => string> = {
+  chat: (chat) => chat || DEFAULT_CHAT_MODEL,
+  work: () => 'gemini-4-carbon',
+  light: (_chat, light) => light || DEFAULT_TRIAGE_MODEL,
+  expert: (chat) => chat || DEFAULT_CHAT_MODEL,
+  bulk: (_chat, light) => light || DEFAULT_TRIAGE_MODEL,
+}
+
+export type TierEffective = {
+  /** base model id the tier runs on */
+  model: string
+  /** the thought level it runs at */
+  thought: ThoughtLevel
+  /** true when the row is empty and the model comes from the fallback (跟随默认) */
+  inherited: boolean
+}
+
+/**
+ * The model and thought level a tier actually runs on, as the hub resolves it (resolveAgyTierModel): its own entry,
+ * else the fallback (chat and expert → the chat model, light and bulk → the light model, work → carbon); the thought
+ * level from the spec's suffix, else the default. Mirrors the save draft: chat → harness.model, light → triage_model.
+ */
+export function effectiveTier(tier: TierKey, tiers: TierDraftMap, defaultThought: ThoughtLevel): TierEffective {
+  const own = composeTierModelSpec(tiers[tier].model, tiers[tier].thought)
+  const chat = splitTierModelSpec(composeTierModelSpec(tiers.chat.model, tiers.chat.thought)).model
+  const light = composeTierModelSpec(tiers.light.model, tiers.light.thought)
+  const spec = own || HUB_TIER_FALLBACK[tier](chat, light)
+  const parsed = splitTierModelSpec(spec)
+  return { model: parsed.model, thought: parsed.thought || defaultThought, inherited: !own }
+}
+
+/** Display name for a model id from the catalog, else the id itself. */
+export function modelDisplayName(id: string, choices: ReadonlyArray<AgyModelChoice>): string {
+  const hit = choices.find((m) => m.id === id)
+  return hit ? formatModelOptionLabel(hit, choices) : id
+}
+
+export const THOUGHT_SHORT: Record<ThoughtLevel, string> = { low: '低', medium: '中', high: '高', xhigh: '极高' }

@@ -11,3 +11,5 @@ out/
 *.apk
 *.aab
 app/google-services.json
+e2e/test-results/
+e2e/playwright-report/

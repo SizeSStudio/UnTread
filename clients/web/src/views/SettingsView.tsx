@@ -1,7 +1,12 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { z } from 'zod'
+import type { FormPayload } from '../../../../protocol/api/config-form.ts'
+import type { ConfigListRes } from '../../../../protocol/api/itself.ts'
+import { conn, useConn } from '../conn/client.ts'
 import { Icon, type IconName } from '../lib/icons.tsx'
 import { useViewing } from '../lib/runtime.tsx'
-import type { InspectorSelection, OpenSettingsHandler, SettingsPane } from '../lib/workbench.ts'
+import { fieldPlace, fieldPlaceShort, indexFormFields, matchFields, type FieldHit } from '../lib/settings-search.ts'
+import { useHubGet, type InspectorSelection, type OpenSettingsHandler, type SettingsPane } from '../lib/workbench.ts'
 import { ConnectorsPane } from './settings/ConnectorsPane.tsx'
 import { JobsPane, MemoryPane } from './settings/JobsMemoryPane.tsx'
 import { ModelsPane } from './settings/ModelsPane.tsx'
@@ -14,6 +19,7 @@ import {
   ShortcutsPane,
   StatusPane,
 } from './settings/SystemPanes.tsx'
+import type { ConfigFocus } from './settings/system/ConfigPane.tsx'
 
 type PaneDef = {
   id: SettingsPane
@@ -39,6 +45,46 @@ const PANES: PaneDef[] = [
 
 const GROUPS: PaneDef['group'][] = ['客户端偏好', '接入与能力', '安全与主节点']
 
+/**
+ * Field names of every structured config form, fetched the first time the search box is used. self.yaml (owner
+ * profile, birth data) is never fetched for this: it is edited from 读 › 命盘, not searched from here.
+ */
+function useConfigFieldIndex(enabled: boolean): { index: FieldHit[]; failed: string[] } {
+  const c = useConn()
+  const [wanted, setWanted] = useState(false)
+  useEffect(() => {
+    if (enabled) setWanted(true)
+  }, [enabled])
+  const { data: list, error: listError } = useHubGet<z.infer<typeof ConfigListRes>>(wanted ? '/api/v1/config' : null)
+  const [state, setState] = useState<{ index: FieldHit[]; failed: string[] }>({ index: [], failed: [] })
+  const filesKey = (list?.files ?? []).filter((f) => f.form && !f.owner).map((f) => f.file).join('\n')
+  useEffect(() => {
+    if (!filesKey || c.s !== 'live') return
+    let active = true
+    const files = filesKey.split('\n')
+    void Promise.all(
+      files.map(async (file) => {
+        try {
+          const r = await conn.request('GET', `/api/v1/config/${encodeURIComponent(file)}/form`)
+          return r.status === 200 ? { file, hits: indexFormFields((r.body as FormPayload).spec) } : { file, hits: null }
+        } catch {
+          return { file, hits: null }
+        }
+      }),
+    ).then((rs) => {
+      if (!active) return
+      setState({
+        index: rs.flatMap((r) => r.hits ?? []),
+        failed: rs.filter((r) => r.hits === null).map((r) => r.file),
+      })
+    })
+    return () => {
+      active = false
+    }
+  }, [filesKey, c.s])
+  return listError ? { index: state.index, failed: ['配置文件列表'] } : state
+}
+
 export function SettingsView({
   activePane,
   onSelectPane,
@@ -56,6 +102,15 @@ export function SettingsView({
   const [search, setSearch] = useState('')
   const [highlightSecret, setHighlightSecret] = useState<string | null>(null)
   const [targetConfigFile, setTargetConfigFile] = useState<string | null>(initialConfigFile)
+  const [configFocus, setConfigFocus] = useState<ConfigFocus | null>(null)
+  const focusN = useRef(0)
+  const fieldIndex = useConfigFieldIndex(search.trim() !== '')
+
+  // A search target lives only while 高级配置 stays open; otherwise reopening it (or a jump to another file from
+  // another pane) would be pulled back to the old field.
+  useEffect(() => {
+    if (activePane !== 'config') setConfigFocus(null)
+  }, [activePane])
 
   useEffect(() => {
     if (initialConfigFile) setTargetConfigFile(initialConfigFile)
@@ -76,6 +131,14 @@ export function SettingsView({
         p.keywords.toLowerCase().includes(q),
     )
   }, [search])
+  const fieldHits = useMemo(() => matchFields(fieldIndex.index, search), [fieldIndex.index, search])
+
+  const jumpToField = (hit: FieldHit) => {
+    focusN.current += 1
+    setTargetConfigFile(hit.file)
+    setConfigFocus({ file: hit.file, pk: hit.pk, label: hit.label, advanced: hit.advanced, n: focusN.current })
+    onSelectPane('config')
+  }
 
   const jumpToSecret = (name: string) => {
     setHighlightSecret(name)
@@ -116,7 +179,7 @@ export function SettingsView({
         </div>
 
         <nav className="flex-1 overflow-y-auto px-2.5 pb-4 flex flex-col gap-4" aria-label="设置导航">
-          {filtered.length === 0 ? (
+          {filtered.length === 0 && fieldHits.length === 0 ? (
             <div className="px-2.5 py-4 text-[13px] text-[var(--ink-tertiary)] text-center">无匹配设置项</div>
           ) : (
             GROUPS.map((group) => {
@@ -154,6 +217,29 @@ export function SettingsView({
               )
             })
           )}
+          {fieldHits.length > 0 ? (
+            <div className="flex flex-col gap-1" data-testid="settings-field-hits">
+              <div className="px-2.5 pt-2 pb-1 text-xs font-medium text-[var(--ink-tertiary)]">配置项</div>
+              {fieldHits.map((h) => (
+                <button
+                  key={`${h.file}:${h.pk}`}
+                  type="button"
+                  data-testid={`settings-field-hit-${h.file}:${h.pk}`}
+                  title={`${fieldPlace(h)} › ${h.label}`}
+                  onClick={() => jumpToField(h)}
+                  className="w-full text-left px-3 py-1.5 rounded-[var(--r-inset)] border border-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] transition-colors flex flex-col gap-0.5"
+                >
+                  <span className="text-sm text-[var(--ink-primary)] truncate">{h.label}</span>
+                  <span className="text-xs text-[var(--ink-tertiary)] truncate">{fieldPlaceShort(h)}</span>
+                </button>
+              ))}
+            </div>
+          ) : null}
+          {search.trim() && fieldIndex.failed.length > 0 ? (
+            <div className="px-2.5 text-xs text-[var(--status-warn)]" data-testid="settings-field-index-failed">
+              没读到 {fieldIndex.failed.join('、')} 的字段，这几个文件的配置项搜不到
+            </div>
+          ) : null}
         </nav>
       </aside>
 
@@ -178,7 +264,7 @@ export function SettingsView({
           {activePane === 'status' ? (
             <StatusPane selection={selection} onSelect={onSelect} onOpenSettings={openSettings} />
           ) : null}
-          {activePane === 'config' ? <ConfigPane initialFile={targetConfigFile} /> : null}
+          {activePane === 'config' ? <ConfigPane initialFile={targetConfigFile} focus={configFocus} /> : null}
         </div>
       </div>
     </div>

@@ -21,7 +21,8 @@ import { appendJournal } from "../memory/pages.ts";
 import { localNow, localStamp } from "../time.ts";
 import { seesPersonal } from "../turn.ts";
 import { guardText } from "../memory/self-guard.ts";
-import { OWNER_LANE } from "../timers/schedule.ts";
+import { addFollowup, OWNER_LANE, ownerTurn } from "../timers/schedule.ts";
+import { inNightWindow, nightEnd } from "../push/queue.ts";
 import { isoWeek, monthOf, periodOk, today } from "../ledgers/life.ts";
 import { ownerName } from "../ledgers/conf.ts";
 import { setLensNames } from "../api/ledger-views.ts";
@@ -341,7 +342,16 @@ function jobOf(r: Row): LensJob {
     r.horizon && r.horizon !== "matter" ? `这是${HORIZON_ZH[r.horizon] ?? r.horizon}看法，时间段：${r.period}。留意点和回看日期都落在这个时间段里。` : "",
     routine ? `这是按时间段的例行起卦：所问之事就是这段时间本身，不用收窄问题。只起一卦，用 ${cast}，不重起。` : "",
     r.lens === "liuyao" && !routine ? `没有别的说法时用 ${cast} 起卦。` : "",
-    r.horizon === "day" ? "写短：看法 300 字以内，留意点 1 条，回看点最多 1 条。" : r.horizon === "week" ? "看法 600 字以内，留意点最多 2 条，回看点最多 2 条。" : "",
+    r.horizon === "day" && r.lens === "liuyao"
+      ? [
+          "这是每天单独推送给他的【每日一卦 · 周易精读】，他希望借此系统学一点周易知识。看法写到 800～1400 字（留意点 1～2 条，回看点 1 条），按以下 5 块展开：",
+          "1. 卦象总览：写清本卦、之卦、互卦、动爻与天/人/地层位，用画面把上下卦及动变过程立起来；",
+          "2. 观象拆解：讲透本卦、互卦、之卦各自的卦象含义和过渡逻辑；",
+          "3. 原文辞句与白话精讲：引用本卦卦辞、之卦卦辞及关键动爻爻辞原文，逐句白话拆解，并讲清楚按先秦观象系辞规则（静卦/单动/多动贞悔合看/大象校正）为何这样取辞；",
+          "4. 落到今天：结合工作、家庭、身体、心，给出一句落地的今日断语与具体留意；",
+          "5. 今日周易小课：挑 1 个与本卦直接相关的可迁移周易基础知识（如卦序承接、互卦取法、三才层位、大象辞或常见易学概念），讲透讲活。",
+        ].join("\n")
+      : r.horizon === "day" ? "写短：看法 300 字以内，留意点 1 条，回看点最多 1 条。" : r.horizon === "week" ? "看法 600 字以内，留意点最多 2 条，回看点最多 2 条。" : "",
     profile.notes ? `对这门镜头的要求：${profile.notes}` : "",
     `问题：${r.question}`,
     matter ? `这是一件事：#${r.matter_id}「${matter.title}」。` : "",
@@ -402,6 +412,19 @@ async function runOne(r: Row, startedAt?: number, executor?: string | null) {
     // R1 (§读5.1): the whole view only where I read alone; elsewhere a line or two, the rest waits for my DM / a client
     const body = seesPersonal(lane) ? readingText(done) : guardText("summary", readingText(done));
     notify(r, `【镜头结果：解读 #${r.id}】下面是${LENSES[r.lens]!.zh}的看法，已经写进解读账本（写下后不改）。\n\n${body}\n\n怎么说：这是一种看法，结合生活去感受，不是结论。${seesPersonal(lane) ? "这里是私聊或客户端，可以直接给看。" : "这里不是私聊：只说一两句留意点，全文请到私聊或客户端看。"}到了回看日期，复盘时会拿出来。`, "done");
+  } else if (r.horizon === "day") {
+    const done = one("SELECT * FROM readings WHERE id=?", r.id);
+    const turn = ownerTurn("job@lens");
+    const lane = turn.lane ?? OWNER_LANE;
+    const body = seesPersonal(lane) ? readingText(done) : guardText("summary", readingText(done));
+    const msg = `【每日一卦 · 周易精读：解读 #${r.id}（${r.period ?? today()}）】下面是今早单独推送的${LENSES[r.lens]!.zh}深度解读，已经写进解读账本（写下后不改）。\n\n${body}\n\n怎么说：把上面的卦象总览、观象拆解、原文辞句与白话精讲、今日留意以及「今日周易小课」完整、有层次地直接发给用户，不要过度压缩；结尾简短注明这是一种看法，结合生活去感受，不打分。`;
+    const now = Date.now();
+    if (inNightWindow(now)) {
+      addFollowup({ lane, turn, due: nightEnd(now), note: msg, by: "agent" });
+    } else {
+      ingest(db(), { lane, kind: "timer", source: "lens", source_msg_id: `${r.id}:done`, turn, payload: { text: msg, ts: now, quota: false }, ts: now });
+      kickInbox();
+    }
   }
 }
 

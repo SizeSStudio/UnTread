@@ -1,0 +1,54 @@
+appId: app.sbot.client
+# E7-3 测试台造一张外发卡 → 顶部「等你 1」→ 点进去批准 → 卡变已批准、计数消失
+name: E7-3-send-card
+---
+- runFlow: common/home.yaml
+- runScript:
+    file: scripts/bench.js
+    env:
+      ROUTE: /send-card
+      BODY: '{"draft":"周四上午十点可以，到时见。"}'
+- extendedWaitUntil:
+    visible:
+      id: waiting-link
+      text: .*等你 1.*
+    timeout: 15000
+- tapOn:
+    id: waiting-link
+# the three parts: where it came from, what goes out as whom, what happens after
+- assertVisible:
+    id: send-context
+- assertVisible:
+    text: .*虚构项目群.*
+- assertVisible:
+    id: send-payload
+- assertVisible:
+    text: 周四上午十点可以，到时见。
+- assertVisible:
+    id: send-after
+- takeScreenshot: E7-3-card
+- tapOn:
+    id: approval-approve
+# approved: it leaves 等你定 and shows under 处理过的; the bench has no Feishu outlet, so the delivery line has to say
+# it didn't go out and why
+- extendedWaitUntil:
+    visible:
+      text: 没有等你定的事项
+    timeout: 15000
+- tapOn: 处理过的
+- extendedWaitUntil:
+    visible:
+      id: approval-delivery
+      text: .*没发出去.*
+    timeout: 15000
+- assertVisible:
+    text: .*批了.*
+- takeScreenshot: E7-3-approved
+- tapOn:
+    text: 对话
+- extendedWaitUntil:
+    visible:
+      id: first-screen
+    timeout: 10000
+- assertNotVisible:
+    id: waiting-link

@@ -3,7 +3,7 @@
     "name": "SStudioBot",
     "slug": "sstudiobot",
     "version": "0.1.0",
-    "scheme": "sstudiobot",
+    "scheme": ["sstudiobot", "untread"],
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
     "android": { "package": "app.sbot.client", "allowBackup": false },
@@ -12,7 +12,8 @@
       ["expo-router", { "asyncRoutes": { "web": false, "default": false } }],
       ["expo-camera", { "cameraPermission": "扫配对码", "microphonePermission": false, "recordAudioAndroid": false }],
       "react-native-quick-crypto",
-      "./plugins/with-min-sdk"
+      "./plugins/with-min-sdk",
+      "./plugins/with-loopback-cleartext"
     ],
     "experiments": { "typedRoutes": false }
   }

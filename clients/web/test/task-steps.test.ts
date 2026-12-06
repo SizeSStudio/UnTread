@@ -11,6 +11,7 @@ import { capsuleStage } from '../src/lib/task-capsule.ts'
 import {
   buildTimelineSegments,
   extractPlanSteps,
+  isTaskWakeUp,
   formatTaskStepSubtitle,
   stepGlyph,
   summarizePlanSteps,
@@ -215,6 +216,29 @@ test('buildTimelineSegments hoists each run plan above its WorkLog without split
     segs.map((s) => (s.kind === 'row' ? `${s.row.entity}:${s.row.id}` : s.kind === 'tools' ? `tools:${s.items.length}` : `plan:${s.steps.length}`)),
     ['input:in-1', 'plan:2', 'tools:2', 'item:it-a1', 'input:in-2', 'item:it-a2'],
   )
+})
+
+test('buildTimelineSegments leaves out the engine wake-up to the dispatching conversation (task_done), keeps my lines', () => {
+  const wake: TimelineRow = {
+    ...makeInputRow('in-w', 1500, '【后台任务完成】任务 t1（本机 · claude）已完成。\n请用简洁自然的人话向用户汇报'),
+  }
+  const wakeInput = { ...(wake.rec.data as Input), kind: 'task', source: 'task_done', owner: false, device_id: null }
+  wake.rec = { seq: 1, data: wakeInput }
+  const rows: TimelineRow[] = [
+    makeInputRow('in-1', 1000, '帮我跑一下演示仓库的测试'),
+    makeItemRow({ id: 'it-a1', run_id: 'r1', kind: 'assistant', ts: 1010, body: { text: '已经派出去了。' } }),
+    wake,
+    makeItemRow({ id: 'it-a2', run_id: 'r2', kind: 'assistant', ts: 1510, body: { text: '测试全过了。' } }),
+  ]
+  const segs = buildTimelineSegments(rows)
+  assert.deepEqual(
+    segs.map((s) => (s.kind === 'row' ? `${s.row.entity}:${s.row.id}` : s.kind)),
+    ['input:in-1', 'item:it-a1', 'item:it-a2'],
+  )
+  assert.equal(isTaskWakeUp(wakeInput), true)
+  // other task inputs (an answer or a CI wake-up going into a task's own lane) still show
+  assert.equal(isTaskWakeUp({ kind: 'task', source: 'approval' }), false)
+  assert.equal(isTaskWakeUp({ kind: 'user', source: 'client' }), false)
 })
 
 test('static guardrails: TaskStepsCard, TaskStatusCapsule, TaskInspector, ChatTimeline keep zero raw HTML & PD-02 hygiene', () => {

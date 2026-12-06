@@ -20,6 +20,7 @@ import { agentProbesOf, agentsOf, nodeStatusText } from '../../../../../shared/s
 import { ModalSheet, SettingsPageHeader, SettingsRow, SettingsSection, StatusPill, toast } from '../../../components/ui.tsx'
 import { Icon } from '../../../lib/icons.tsx'
 import { fmtTime } from '../../../lib/runtime.tsx'
+import { AddDeviceSection } from './AddDeviceSection.tsx'
 
 // ── 5. Host Mode, VPS Migration & Devices Pane ───────────────────────────────────────────────────────────
 
@@ -73,7 +74,6 @@ export function DevicesPane() {
   const [localBusy, setLocalBusy] = useState(false)
   const [localErr, setLocalErr] = useState<string | null>(null)
 
-  const [inviteCode, setInviteCode] = useState<string | null>(null)
   const [pairInput, setPairInput] = useState('')
   const [devName, setDevName] = useState(() => defaultName())
   const [pairErr, setPairErr] = useState<string | null>(null)
@@ -297,20 +297,6 @@ export function DevicesPane() {
     }).catch(() => {})
   }
 
-  const [inviteErr, setInviteErr] = useState<string | null>(null)
-  const [inviteCopied, setInviteCopied] = useState(false)
-
-  const createInvite = async () => {
-    setInviteErr(null)
-    const r = await actions.invite()
-    if (r.ok) {
-      const b = r.body as { link?: string; code?: string } | null
-      setInviteCode(b?.link ?? b?.code ?? null)
-    } else {
-      setInviteErr(r.error || '生成邀请码失败（请确认主节点已配置中继地址）')
-    }
-  }
-
   const doPair = async () => {
     if (!pairInput.trim()) return
     setPairErr(null)
@@ -420,9 +406,6 @@ export function DevicesPane() {
               }
               control={
                 <div className="flex flex-wrap items-center gap-1.5">
-                  <button type="button" onClick={() => void createInvite()} className="ut-btn-primary px-3 py-1.5 text-xs font-medium">
-                    邀请新设备
-                  </button>
                   {bridge?.bootstrap?.upgrade && remoteHost ? (
                     <button
                       type="button"
@@ -450,31 +433,6 @@ export function DevicesPane() {
               }
             >
               {sshErr ? <div className="text-xs text-[var(--status-danger)]">{sshErr}</div> : null}
-              {inviteErr ? (
-                <div className="px-3 py-2 rounded-[var(--r-inset)] bg-[var(--status-danger-bg)] text-xs text-[var(--status-danger)]">
-                  {inviteErr}
-                </div>
-              ) : null}
-              {inviteCode ? (
-                <div className="p-3 rounded-[var(--r-inset)] bg-[var(--accent-soft)]/50 border border-[var(--accent)]/30 flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-xs font-semibold text-[var(--accent)]">一次性设备邀请码（仅在本人设备粘贴）</div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(inviteCode).then(() => {
-                          setInviteCopied(true)
-                          window.setTimeout(() => setInviteCopied(false), 1600)
-                        })
-                      }}
-                      className="ut-btn-sec px-2 py-0.5 text-xs"
-                    >
-                      {inviteCopied ? '已复制' : '复制邀请码'}
-                    </button>
-                  </div>
-                  <div className="font-mono text-xs break-all select-text text-[var(--ink-primary)]">{inviteCode}</div>
-                </div>
-              ) : null}
               {localStatus && localStatus.migratedBackups.length > 0 ? (
                 <div className="mt-2 p-2.5 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 text-xs text-[var(--ink-secondary)]">
                   <div className="font-medium text-[var(--ink-primary)] mb-1">本机只读迁移备份</div>
@@ -865,7 +823,10 @@ export function DevicesPane() {
         </SettingsSection>
       ) : null}
 
-      {/* 5. Paired Client Devices */}
+      {/* 5. 加一台: a pairing code for another of my devices (电脑 / 手机) */}
+      {pairing ? <AddDeviceSection /> : null}
+
+      {/* 6. Paired Client Devices */}
       {devices.length > 0 ? (
         <SettingsSection title={`已授权设备（${devices.length}）`}>
           {devices.map((r) => {

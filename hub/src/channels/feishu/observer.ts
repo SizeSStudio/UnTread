@@ -9,7 +9,7 @@ import { readConfigFile, saveConfigText } from "../../config/write.ts";
 import { all, db as ambientDb, kvGet, kvSet, one, run } from "../../db/ambient.ts";
 import { recordTrace, recordTraceAmbient } from "../../audit/traces.ts";
 import type { Db } from "../../db/db.ts";
-import { markReplied, markRepliedByReaction, openFeishuEventMessages } from "../../ledgers/events.ts";
+import { markReplied, markRepliedByReaction, openFeishuEventMessages, setMessageThread, threadRootCandidates } from "../../ledgers/events.ts";
 import { log } from "../../log.ts";
 import { channel } from "../registry.ts";
 import { button, buttons, card, md, type FeishuCard } from "./cards.ts";
@@ -24,6 +24,8 @@ const REACTION_BATCH_SIZE = 20;
 const REACTION_PAGE_SIZE = 10;
 const MAX_REACTION_PAGES = 5;
 const REACTION_LOOKBACK_DAYS = 14;
+// S4: after a longer outage his own words are still fetched this far back (others' stay skipped past 6 h)
+const GAP_OWNER_MS = 72 * 3600_000;
 const REACTION_SCOPE_ERR_RE = /missing_scope|no_permission|im:message\.reactions:read|99991672|99991679/i;
 export const ACT_LABEL: Record<Activation, string> = { always: "全部", when_mentioned: "只看@我", digest: "只出摘要", disabled: "关闭" };
 
@@ -266,6 +268,7 @@ export class Observer {
   #reactionScopeWarned = false;
   #reviewTraceLogged = false;
   #tracedDisabled = new Set<string>();
+  #threadsLooked = new Set<string>();
   #lark: Lark;
   #plugin: FeishuChannel;
 
@@ -273,6 +276,26 @@ export class Observer {
 
   start() { this.#timer = setInterval(() => void this.tick(), POLL_MS); void this.tick(); }
   stop() { clearInterval(this.#timer); }
+
+  /**
+   * S4: his word in a thread whose root we stored before the thread existed (a root only carries its thread id once
+   * there are replies). Re-read the chat's open asks once per thread; the one that now has this thread id is the root.
+   * A failed lookup only means the old behaviour: the word counts for nothing and the ask stays open.
+   */
+  async #findThreadRoot(chat: string, thread: string) {
+    if (this.#threadsLooked.has(thread)) return;
+    if (this.#threadsLooked.size >= 500) this.#threadsLooked.clear();
+    this.#threadsLooked.add(thread);
+    const ids = threadRootCandidates(chat);
+    if (!ids.length) return;
+    try {
+      const d = JSON.parse(await this.#lark(["im", "+messages-mget", "--as", "user", "--message-ids", ids.join(","), "--no-reactions", "--json"], undefined, 60_000));
+      const roots = ((d.data ?? d).messages ?? []).filter((x: any) => x?.thread_id === thread).map((x: any) => String(x.message_id));
+      if (setMessageThread(roots, thread)) log("observer", "thread root found", { n: roots.length });
+    } catch (e) {
+      log("observer", "thread root lookup failed", { err: String((e as Error)?.message ?? e).slice(0, 200) });
+    }
+  }
 
   async tick() {
     if (this.#busy) return;
@@ -379,16 +402,25 @@ export class Observer {
   async poll() {
     const end = Date.now();
     const cursor = Number(kvGet("observer.cursor") ?? end);
-    const start = Math.max(cursor - 120_000, end - 6 * 3600_000);
+    const from = cursor - 120_000;
+    const start = Math.max(from, end - 6 * 3600_000);
     // the search API rejects fractional seconds
     const iso = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, "+00:00");
     // Keep --no-reactions so missing im:message.reactions:read never breaks core message polling; delayed and live
     // reactions are checked separately in pollOpenReactions() with graceful degradation (and inline m.reactions if present).
-    const out = await this.#lark(["im", "+messages-search", "--as", "user", "--query", "", "--start", iso(start),
-      "--end", iso(end), "--page-all", "--page-size", "50", "--page-limit", "40", "--no-reactions", "--json"], undefined, 120_000);
-    const rows: any[] = JSON.parse(out).data?.messages ?? [];
-    const { admin_chat, workbench_chat } = channelsConf().feishu;
+    const search = async (a: number, b: number, more: string[] = []) => JSON.parse(await this.#lark(["im", "+messages-search", "--as", "user", "--query", "",
+      "--start", iso(a), "--end", iso(b), ...more, "--page-all", "--page-size", "50", "--page-limit", "40", "--no-reactions", "--json"], undefined, 120_000)).data?.messages ?? [];
     const owner = ownerFeishu();
+    // S4: down (or asleep) longer than the window: others' old messages stay skipped, but his own words from the gap
+    // still come in, so what he answered meanwhile is not reminded as 「要你回」 the next morning. Optional: a failure
+    // here is logged and the normal window still runs.
+    let gap: any[] = [];
+    if (owner && from < start) {
+      try { gap = (await search(Math.max(from, end - GAP_OWNER_MS), start, ["--sender", owner])).filter((m: any) => m.sender?.id === owner); }
+      catch (e) { log("observer", "gap search for own words failed", { err: String((e as Error)?.message ?? e).slice(0, 200) }); }
+    }
+    const rows: any[] = [...gap, ...await search(start, end)];
+    const { admin_chat, workbench_chat } = channelsConf().feishu;
     const src = sourcesConf(), dm = src.feishu.dm, ack = src.feishu.reaction_ack, botDm = ownerDmChat();
     let added = 0, unknownChat = false;
     for (const m of rows) {
@@ -454,6 +486,7 @@ export class Observer {
       added++;
       if (isOwner) {
         observerHooks.ownerMessage(m.chat_id, ts, m.message_id);
+        if (m.thread_id) await this.#findThreadRoot(m.chat_id, m.thread_id);
         markReplied(m.chat_id, ts, m.reply_to, { id: m.message_id, thread: m.thread_id, pos: Number(m.message_position) || undefined, mentions });
       }
     }

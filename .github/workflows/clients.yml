@@ -1,6 +1,7 @@
 name: clients
 # docs/tech/07 「CI」: the app's TS, the store / connection / render tests, the end-to-end test against the real relay
-# and hub, the web export (size, nothing instance-shaped in it) and one headless start of the desktop shell.
+# and hub, the web export (size, nothing instance-shaped in it), the desktop E2E (Playwright on Chromium against
+# web/dist + the same real relay and hub, clients/e2e) and one headless start of the desktop shell.
 on:
   pull_request:
     paths: ["clients/**", "protocol/**", "scripts/clients-e2e-hub.ts", "scripts/leak-guard.sh", ".github/workflows/clients.yml"]
@@ -38,6 +39,22 @@ jobs:
         run: node scripts/bundle-report.ts web/dist
       - name: nothing instance-shaped in the bundle
         run: bash ../scripts/leak-guard.sh --dir web/dist
+      # Playwright's Chromium and its system libraries: a step of its own, so a download failure reads as that and
+      # not as a failing scene; the browser goes to the runner's cache, never into the bundle
+      - name: e2e browser (Chromium for Playwright)
+        run: npx playwright install --with-deps chromium
+      - name: desktop e2e (web/dist + fake bridge + real relay and hub, clients/e2e)
+        run: npm run e2e:test
+      - name: e2e report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: clients-e2e-report
+          path: |
+            clients/e2e/test-results/
+            clients/e2e/playwright-report/
+          retention-days: 7
+          if-no-files-found: ignore
       - name: electron binary (install.js checks it against the SHASUMS256 the electron package ships)
         run: node node_modules/electron/install.js
       - name: desktop selftest (evil samples, zero external requests, CSP canary)

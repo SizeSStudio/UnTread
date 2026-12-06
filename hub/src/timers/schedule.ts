@@ -1,7 +1,8 @@
 // Scheduler (§底4.1, 03 「timers 和 Sentinel」), ported from core/src/timers.ts. One table, three kinds:
 //   - followup: one-off, set by the main agent; when due a `timer` event goes into its lane, then it is done
-//   - schedule: one row per jobs.yaml entry (hot-reloaded); when due it fires and moves to the next time. Missed while
-//     the hub was down (> GRACE late) → recorded `missed`, not run; previous firing still going → `skipped`
+//   - schedule: one row per jobs.yaml entry (hot-reloaded); when due it fires and moves to the next time. Fell due while
+//     the hub was down (> GRACE late): the latest period is caught up once, marked 补发, if it is under CATCHUP_MS old;
+//     older periods and anything staler are recorded `missed`, not run; previous firing still going → `skipped`
 //   - task: written by the task engine (W2); fired the same way as followups, as `task` inbox rows
 // A timer never runs a model itself: it writes inbox rows (deduped `timer_id:due_at`) or calls a code handler.
 //
@@ -24,6 +25,8 @@ import { recordTraceAmbient } from "../audit/traces.ts";
 const TICK_MS = 30_000;
 const MIN = 60_000;
 const GRACE_MS = 15 * MIN;
+/** S4: how stale a period may be and still be caught up on recovery (the morning push after the Mac slept overnight) */
+const CATCHUP_MS = 12 * 60 * MIN;
 const RECENT_TOPIC_MS = 30 * MIN;
 export const OWNER_LANE = OWNER_DM_LANE;
 export const CONSOLE_MAIN_LANE = "console:main";
@@ -37,6 +40,8 @@ export interface DeferredState {
   reason: string;
   lane: string;
   last_active: number;
+  /** S4: set when this run is a catch-up; the quiet-window ceiling counts from here, not from the long-gone due time */
+  catchup_at?: number;
 }
 
 const deferredKey = (name: string) => `job.${name}.deferred`;
@@ -104,6 +109,17 @@ export function nextDue(j: JobSpec, after = Date.now()): number | undefined {
     if (t && t > after) return t;
   }
   return undefined;
+}
+
+/** S4: the latest due time of a job at or before `now`, starting from `due` (a period that already fell due) */
+export function latestDue(j: JobSpec, due: number, now: number): number {
+  let latest = due;
+  for (let i = 0; i < 400; i++) {
+    const n = nextDue(j, latest);
+    if (!n || n > now) break;
+    latest = n;
+  }
+  return latest;
 }
 
 /**
@@ -274,7 +290,20 @@ export class Scheduler {
     const rawDeferred = readDeferred(name);
     const deferred = rawDeferred && rawDeferred.deferred_until === t.due_at ? rawDeferred : undefined;
     if (rawDeferred && !deferred) run("DELETE FROM kv WHERE k=?", deferredKey(name));
-    const origDue = deferred ? deferred.orig_due : Number(t.due_at);
+    let origDue = deferred ? deferred.orig_due : Number(t.due_at);
+    // S4: the hub was down / the Mac asleep. Only the latest period that fell due counts (older ones stay missed), and
+    // it is caught up once — keyed to its own due time, so the same period never goes out twice — while it is fresh.
+    let catchupAt = deferred?.catchup_at;
+    if (!deferred && now - origDue > GRACE_MS) {
+      const latest = latestDue(j, origDue, now);
+      if (latest > origDue) log("timer", "job missed", { job: name, due: localStamp(origDue), later_period: localStamp(latest) });
+      origDue = latest;
+      if (now - origDue > GRACE_MS && now - origDue <= CATCHUP_MS) catchupAt = now;
+      // a push that would only arrive inside the night quiet window (§触1.1) stays missed instead of waking him
+      const talks = j.do === "event" || j.do === "morning" || !!this.#o.texts?.[j.do];
+      if (catchupAt && talks && !isUrgentJob(j) && !inNightWindow(origDue) && inNightWindow(now)) catchupAt = undefined;
+    }
+    const catchupNote = catchupAt ? `【补发：本该 ${localStamp(origDue).slice(5, 16)} 发，当时不在线】` : undefined;
     const next = nextDue(j, Math.max(now, origDue));
     const pushCfg = gateConf().push;
     const quietMs = Math.max(0, pushCfg.quiet_minutes) * MIN;
@@ -283,14 +312,15 @@ export class Scheduler {
     const advance = (outcome: string, more: Record<string, unknown> = {}, logExtra: Record<string, unknown> = {}) => {
       run("DELETE FROM kv WHERE k=?", deferredKey(name));
       run("UPDATE timers SET due_at=?, fired_at=? WHERE id=?", next ?? now + 86400_000, now, t.id);
-      this.#last(name, { at: now, due: origDue, outcome, ...more });
+      this.#last(name, { at: now, due: origDue, outcome, ...(catchupAt ? { catchup: true } : {}), ...more });
       log("timer", `job ${outcome}`, { job: name, next: next ? localStamp(next) : null, ...logExtra });
     };
 
     // Active quiet-window deferrals must not be falsely dropped as `missed` when total deferral exceeds GRACE_MS (15m).
+    const base = catchupAt ?? origDue;
     const isMissed = deferred
-      ? now - t.due_at > GRACE_MS && now > origDue + maxDelayMs + GRACE_MS
-      : now - t.due_at > GRACE_MS;
+      ? now - t.due_at > GRACE_MS && now > base + maxDelayMs + GRACE_MS
+      : now - origDue > GRACE_MS && !catchupAt;
     if (isMissed) {
       advance("missed", deferred ? { orig_due: origDue, deferred_count: deferred.count } : {});
       this.#notRun(name, j, origDue, "主当时不在线，错过了");
@@ -313,7 +343,7 @@ export class Scheduler {
     if (isEvent && !isUrgentJob(j)) {
       const turn = ownerTurn(`job@${name}`);
       const lane = j.lane ?? turn.lane ?? CONSOLE_MAIN_LANE;
-      const deadline = origDue + maxDelayMs;
+      const deadline = base + maxDelayMs;
 
       // Crossed into the night quiet window due to deferral (§触1.1): record clearly and skip this cycle.
       if (deferred && !inNightWindow(origDue) && inNightWindow(now)) {
@@ -362,6 +392,7 @@ export class Scheduler {
             reason,
             lane,
             last_active: lastActive || now,
+            ...(catchupAt ? { catchup_at: catchupAt } : {}),
           };
           kvSet(deferredKey(name), JSON.stringify(state));
           run("UPDATE timers SET due_at=? WHERE id=?", deferredUntil, t.id);
@@ -444,6 +475,12 @@ export class Scheduler {
       }
     }
 
+    if (catchupNote) {
+      topicHint = topicHint ? `${catchupNote}\n${topicHint}` : catchupNote;
+      eventExtra.catchup = { orig_due: origDue };
+      auditMore.catchup = true;
+    }
+
     if (j.check) {
       advance("checking", auditMore);
       void this.#checkThenFire(name, j, origDue, next, eventExtra, topicHint, auditMore);
@@ -451,7 +488,7 @@ export class Scheduler {
     }
     if (!isEvent) {
       advance("started");
-      this.#startHandler(name, j, h!, origDue, now, 0, retryDeadline(origDue, next, j.retry_hours));
+      this.#startHandler(name, j, h!, origDue, now, 0, retryDeadline(origDue, next, j.retry_hours), catchupAt ? { catchup: true } : {});
       return false;
     }
     const { outcome, ...more } = this.#tryEvent(name, j, `${name}:${origDue}`, now, j.quota ?? (j.do === "event"), eventExtra, topicHint);
@@ -527,7 +564,7 @@ export class Scheduler {
     } finally { this.#busy.delete(name); }
     const h = this.#o.handlers?.[j.do];
     if (h && !(j.do === "event" || j.do === "morning" || this.#o.texts?.[j.do])) {
-      this.#startHandler(name, j, h, due, this.#now(), 0, retryDeadline(due, next, j.retry_hours));
+      this.#startHandler(name, j, h, due, this.#now(), 0, retryDeadline(due, next, j.retry_hours), lastExtra.catchup ? { catchup: true } : {});
       return;
     }
     const now = this.#now();
@@ -537,9 +574,9 @@ export class Scheduler {
     else this.#notRun(name, j, due, whyNot(r.outcome));
   }
 
-  #startHandler(name: string, j: JobSpec, h: JobHandler, due: number, at: number, tries: number, deadline: number) {
+  #startHandler(name: string, j: JobSpec, h: JobHandler, due: number, at: number, tries: number, deadline: number, mark: Record<string, unknown> = {}) {
     this.#busy.add(name);
-    const last = (o: Record<string, unknown>) => this.#last(name, { at, due, ...o });
+    const last = (o: Record<string, unknown>) => this.#last(name, { at, due, ...mark, ...o });
     void h(name, j)
       .then(() => { run("DELETE FROM kv WHERE k=?", `job.${name}.retry`); last({ outcome: "done", ended: Date.now() }); })
       .catch((e) => {

@@ -5,8 +5,9 @@ import type { Approval } from '../../../../protocol/api/entities.ts'
 import { classifyLink, type LinkVerdict } from '../../../shared/src/render/links.ts'
 
 export const IN_FLIGHT_DELIVERY = new Set(['queued', 'streaming', 'sending'])
-export const ALERT_DELIVERY = new Set(['failed', 'unrouted', 'unknown'])
-export const RETAINED_DELIVERY = new Set(['queued', 'streaming', 'sending', 'failed', 'unrouted', 'unknown'])
+// awaiting_auth: not out because sending as me isn't authorised; it waits on me like a failure does (lib/waiting.ts)
+export const ALERT_DELIVERY = new Set(['failed', 'unrouted', 'awaiting_auth', 'unknown'])
+export const RETAINED_DELIVERY = new Set(['queued', 'streaming', 'sending', 'failed', 'unrouted', 'awaiting_auth', 'unknown'])
 
 export const DISMISSED_STORAGE_KEY = 'ut.dismissedApprovalDeliveries.v1'
 const MAX_DISMISSED_KEYS = 200
@@ -54,6 +55,118 @@ export function describeDeliveryError(
   }
   const safe = raw ? raw.replace(/\s+/g, ' ').slice(0, 200) : '投递返回异常'
   return `${name}通道返回异常：${safe}`
+}
+
+// ── Sending as me: is it known not to go out, before I approve (S3, DESIGN §底3.3) ─────────────────────────────
+
+/** Why sending as me can't happen right now (the hub's `Delivery.reason_code` for awaiting_auth) and where to fix it. */
+export type SendAsMeBlock = {
+  reason_code: 'lark_cli_missing' | 'user_auth_missing' | 'user_auth_expired' | 'user_scope_missing'
+  /** one line for the card */
+  title: string
+  /** `settings:connectors` (parseActionHint) */
+  action_hint: string
+}
+
+const SEND_AS_ME_TITLES: Record<SendAsMeBlock['reason_code'], string> = {
+  user_auth_missing: '飞书个人身份未授权',
+  user_auth_expired: '飞书个人身份授权已过期',
+  user_scope_missing: '飞书个人身份缺少发消息权限',
+  lark_cli_missing: '主节点没装 lark-cli，飞书个人身份不可用',
+}
+
+function blockOf(code: string | null | undefined): SendAsMeBlock | null {
+  if (!code || !(code in SEND_AS_ME_TITLES)) return null
+  const c = code as SendAsMeBlock['reason_code']
+  return { reason_code: c, title: SEND_AS_ME_TITLES[c], action_hint: 'settings:connectors' }
+}
+
+/** A card that goes out as me through 飞书: the only kind the personal identity decides. */
+export function sendsAsMe(a: Pick<Approval, 'kind' | 'as_identity' | 'channel'>): boolean {
+  return a.kind === 'send' && a.as_identity === 'user' && String(a.channel ?? '').toLowerCase() === 'feishu'
+}
+
+/**
+ * What is already known to stop a card sent as me, from what the client has: another approved card parked
+ * `awaiting_auth` on a personal-identity code (the hub's own verdict, newest first), else the connector status
+ * (`GET /api/v1/connectors/feishu/status`). Null means nothing is known against it — not a promise that it will go out;
+ * an unknown status (older hub, request failed) never blocks.
+ */
+export function knownSendAsMeBlock(
+  status: { lark_cli_installed: boolean; lark_user_ready: boolean } | null,
+  approvals: readonly Approval[],
+): SendAsMeBlock | null {
+  const parked = approvals
+    .filter((a) => a.status === 'approved' && sendsAsMe(a) && a.delivery?.status === 'awaiting_auth')
+    .sort((x, y) => (y.delivery?.ts ?? y.ts) - (x.delivery?.ts ?? x.ts))
+  for (const a of parked) {
+    const b = blockOf(a.delivery?.reason_code)
+    if (b) return b
+  }
+  if (!status || status.lark_user_ready) return null
+  return blockOf(status.lark_cli_installed ? 'user_auth_missing' : 'lark_cli_missing')
+}
+
+/** The card's line while an approved send waits for authorisation: never worded as a failure. */
+export function awaitingAuthLines(d: NonNullable<Approval['delivery']>): { title: string; reason: string | null } {
+  const b = blockOf(d.reason_code)
+  return { title: '等授权，授权后自动发出', reason: d.reason?.trim() || b?.title || null }
+}
+
+// ── A batch of approved sends: one line and 「全部重试」 (S3, GET /api/v1/approvals/delivery, POST …/retry-stuck) ──────
+
+/**
+ * The batch the screen speaks for: approved sends with an outbox row that this client has seen (sent ones from this
+ * session included, so 「已发 N」 counts them), minus the delivery problems I put away. Oldest first, at most 200 (the
+ * hub's limit). Pending cards are never part of a batch.
+ */
+export function deliveryBatchIds(approvals: readonly Approval[], dismissed: Record<string, string>): string[] {
+  return approvals
+    .filter((a) => a.kind === 'send' && a.status === 'approved' && a.delivery != null && /^\d{1,12}$/.test(a.id))
+    .filter((a) => !(ALERT_DELIVERY.has(a.delivery!.status) && dismissed[a.id] === deliveryDismissSig(a)))
+    .map((a) => a.id)
+    .sort((x, y) => Number(x) - Number(y))
+    .slice(-200)
+}
+
+/** Changes whenever a card of the batch changes delivery state: when to ask the hub for the summary again. */
+export function deliveryBatchSig(approvals: readonly Approval[], ids: readonly string[]): string {
+  const byId = new Map(approvals.map((a) => [a.id, a]))
+  return ids.map((id) => `${id}:${deliveryDismissSig(byId.get(id) ?? { delivery: null })}`).join(',')
+}
+
+export type DeliveryBatchSummary = {
+  sent: number
+  in_flight: number
+  stuck: number
+  retryable: number
+  reasons: { reason: string; reason_code: string | null; action_hint: string | null; count: number }[]
+}
+
+/** 「已发 1，卡住 2」 (and what is still on its way). */
+export function deliveryBatchLine(s: DeliveryBatchSummary): string {
+  return `已发 ${s.sent}，卡住 ${s.stuck}${s.in_flight > 0 ? `，在发 ${s.in_flight}` : ''}`
+}
+
+/** The receipt of 「全部重试」: what was re-queued and what was left alone and why; never silent. */
+export function retryStuckReceipt(r: { ok: true; retried: string[]; skipped: { id: string; error: string }[] } | { ok: false; error: string }): string {
+  if (!r.ok) return `全部重试没成功：${r.error}`
+  const parts: string[] = []
+  if (r.retried.length) parts.push(`已重新排队 ${r.retried.length} 张，正在发出`)
+  if (r.skipped.length) {
+    const why = [...new Set(r.skipped.map((s) => s.error))].slice(0, 2).join('；')
+    parts.push(`跳过 ${r.skipped.length} 张（${why}）`)
+  }
+  return parts.length ? parts.join('；') : '这批没有可以重试的卡'
+}
+
+/** Window event the shell listens to (App.tsx) so a card anywhere can open 设置 at the pane an action_hint names. */
+export const OPEN_SETTINGS_EVENT = 'ut:open-settings'
+
+/** Ask the shell to open the settings pane an action_hint names (e.g. `settings:connectors`). */
+export function requestOpenSettings(hint: string): void {
+  if (typeof window === 'undefined' || typeof CustomEvent !== 'function') return
+  window.dispatchEvent(new CustomEvent(OPEN_SETTINGS_EVENT, { detail: { hint } }))
 }
 
 export function deliveryDismissSig(a: Pick<Approval, 'delivery'>): string {

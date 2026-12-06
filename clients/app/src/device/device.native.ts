@@ -4,7 +4,7 @@
 import * as Linking from 'expo-linking'
 import { ed25519 } from '@noble/curves/ed25519.js'
 import DeviceKey from '../../modules/device-key/index.ts'
-import { AUTH_PREFIX, b64u, fromB64u, PAIR_LINK_PREFIX, PAIR_PREFIX, signedBytes } from '../../../../protocol/pair.ts'
+import { AUTH_PREFIX, b64u, fromB64u, PAIR_LINK_PREFIXES, PAIR_PREFIX, signedBytes } from '../../../../protocol/pair.ts'
 import type { Pairing } from '../conn/machine.ts'
 import { PAIR_ERROR_TEXT, readPairCode } from '../conn/pairCode.ts'
 import type { DeviceApi } from './types.ts'
@@ -68,7 +68,8 @@ export const device: DeviceApi = {
     key = null
   },
   onLink(cb) {
-    const take = (url: string | null) => { if (url?.startsWith(PAIR_LINK_PREFIX)) cb(url) }
+    // the hub mints untread://pair#… now (desktop too); older links say sstudiobot://pair#…: both carry the same code
+    const take = (url: string | null) => { if (url && PAIR_LINK_PREFIXES.some((p) => url.startsWith(p))) cb(url) }
     void Linking.getInitialURL().then(take)
     const sub = Linking.addEventListener('url', (e) => take(e.url))
     return () => sub.remove()

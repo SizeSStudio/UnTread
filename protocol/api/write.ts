@@ -17,6 +17,7 @@
 // (body: Conflict, with the current entity), 410 expired / superseded / invalidated (same body).
 import { z } from "zod";
 import { Approval, Input, Learned, MatterOp, Proposal, Run, SelfItem, Thread, Tidy } from "./entities.ts";
+import { DeliverySummary } from "./read.ts";
 
 const ms = z.number().int();
 const version = z.number().int().positive();
@@ -168,6 +169,23 @@ export const ApprovalRetryReq = z.object({});
 export type ApprovalRetryReq = z.infer<typeof ApprovalRetryReq>;
 
 /**
+ * POST /api/v1/approvals/retry-stuck — 「全部重试」: the same retry as above, card by card, for the batch's approved
+ * sends that are not out and may be retried (failed, unrouted, awaiting_auth). Never approves anything, never touches
+ * a pending, rejected, unknown, expired or sent card. `ids` / `since` pick the batch as GET /approvals/delivery does.
+ */
+export const ApprovalsRetryStuckReq = z.object({ ids: z.array(z.string().regex(/^\d{1,12}$/)).max(200).optional(), since: ms.optional() });
+export type ApprovalsRetryStuckReq = z.infer<typeof ApprovalsRetryStuckReq>;
+export const ApprovalsRetryStuckRes = z.object({
+  /** approval ids re-queued */
+  retried: z.array(z.string()),
+  /** stuck cards left alone, with why (unknown, expired, changed meanwhile) */
+  skipped: z.array(z.object({ id: z.string(), error: z.string() })),
+  /** the batch after the retries were queued */
+  summary: DeliverySummary,
+});
+export type ApprovalsRetryStuckRes = z.infer<typeof ApprovalsRetryStuckRes>;
+
+/**
  * Every write route and how a client shows it. `locked`: it also carries a version and may answer 409 with the
  * current entity (decide is confirmed and locked at once, 02's table). Only grows.
  */
@@ -182,6 +200,7 @@ export const WRITES: Readonly<Record<string, { kind: WriteKind; locked?: true }>
   "POST /api/v1/approvals/:id/redraft": { kind: "confirmed", locked: true },
   "POST /api/v1/approvals/:id/snooze": { kind: "optimistic" },
   "POST /api/v1/approvals/:id/retry": { kind: "confirmed", locked: true },
+  "POST /api/v1/approvals/retry-stuck": { kind: "confirmed" },
   "PATCH /api/v1/devices/:id": { kind: "confirmed" },
   "DELETE /api/v1/devices/:id": { kind: "confirmed" },
   "POST /api/v1/devices/invites": { kind: "confirmed" },

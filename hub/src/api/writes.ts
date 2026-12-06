@@ -8,15 +8,15 @@
 // invalidated; 409 and 410 bring the entity as it is now (Conflict).
 import type { z } from "zod";
 import {
-  ApprovalRetryReq, DecideReq, DraftReq, MessageReq, RedraftReq, SnoozeReq, ThreadCreateReq, ThreadPatchReq,
-  type ApprovalRes, type Conflict, type InputRes, type MessageRes, type RunStopRes, type SnoozeRes, type ThreadRes,
+  ApprovalRetryReq, ApprovalsRetryStuckReq, DecideReq, DraftReq, MessageReq, RedraftReq, SnoozeReq, ThreadCreateReq, ThreadPatchReq,
+  type ApprovalRes, type ApprovalsRetryStuckRes, type Conflict, type InputRes, type MessageRes, type RunStopRes, type SnoozeRes, type ThreadRes,
 } from "../../../protocol/api/write.ts";
 import { DeviceRename, InviteReq, type InviteRes } from "../../../protocol/api/devices.ts";
 import type { Req } from "../../../protocol/frames.ts";
 import type { Db, Row } from "../db/db.ts";
 import { putBlob } from "../blobs.ts";
 import { specialistById } from "../config/load.ts";
-import { choose, decide, editDraft, requestRedraft, retryApproval, snoozeApproval, type Decider, type Refused } from "../approvals.ts";
+import { choose, decide, editDraft, requestRedraft, retryApproval, retryStuck, snoozeApproval, type Decider, type Refused } from "../approvals.ts";
 import { triggerOutbox } from "../outbox.ts";
 import { ingest, withdraw } from "../inbox.ts";
 import { redact } from "../tools/redact.ts";
@@ -282,6 +282,16 @@ export function writeRoutes(d: WriteDeps): { method: Req["method"]; path: string
       const res = retryApproval(db, id, { by: by(c) });
       if (!res.ok) return refusedOut(id, res);
       return { ...approvalOut(id), after: () => triggerOutbox() };
+    }) },
+
+    // S3 「全部重试」: retryApproval card by card for the batch's approved, retryable sends; approves nothing
+    { method: "POST", path: "/api/v1/approvals/retry-stuck", fn: op("approval.retry_stuck", (req, c) => {
+      const b = parse(ApprovalsRetryStuckReq, req.body);
+      if (!b) return bad("body: { ids?: string[], since?: ms }");
+      const res = retryStuck(db, { by: by(c), ids: b.ids?.map(Number), since: b.since });
+      if (!res.ok) return bad(res.error, STATUS[res.code]);
+      const body: ApprovalsRetryStuckRes = { retried: res.retried, skipped: res.skipped, summary: res.summary };
+      return { status: 200, body, after: () => triggerOutbox() };
     }) },
 
     // ── devices (06; moved here from hub-admin.sock's own route in W3) ──

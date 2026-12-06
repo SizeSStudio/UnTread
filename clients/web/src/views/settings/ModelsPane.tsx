@@ -105,7 +105,7 @@ export function ModelsPane({
     return false
   }
 
-  const saveHarnessConfig = async (draft: HarnessObj) => {
+  const saveHarnessConfig = async (draft: HarnessObj, note?: string) => {
     setSaving(true)
     setLocalErr(null)
     try {
@@ -115,9 +115,7 @@ export function ModelsPane({
         tier_models: draft.tier_models,
       }
       await saveModelsValues({ ...formValues, harness: nextHarness }, undefined, () => {
-        toast.success(
-          `已保存模型与档位配置（主对话：${nextHarness.tier_models?.chat || nextHarness.model} · 轻量档：${nextHarness.tier_models?.light || nextHarness.triage_model}），下一轮立刻生效`,
-        )
+        toast.success(note ? `已保存：${note}，下一轮生效` : '已保存模型与档位，下一轮生效')
       })
     } finally {
       setSaving(false)
@@ -145,7 +143,7 @@ export function ModelsPane({
     <div className="flex flex-col gap-6">
       <SettingsPageHeader
         title="模型与档位"
-        description="按任务场景为各档位分配本机 Antigravity (agy) 模型与思考深度，并指定后台任务与断网镜头执行器。"
+        description="每档用哪个模型、想多深，在下表直接改，改完立即保存。"
         actions={
           <button
             type="button"
@@ -181,7 +179,7 @@ export function ModelsPane({
             liveHarness={liveHarness}
             saving={saving}
             cfgBusy={Boolean(cfgBusy)}
-            onSaveHarness={(draft) => void saveHarnessConfig(draft)}
+            onSaveHarness={(draft, note) => void saveHarnessConfig(draft, note)}
           />
 
           <ExecutorRoutingSection

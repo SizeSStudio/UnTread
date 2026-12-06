@@ -1,24 +1,38 @@
 // sstudiobot://item/<ref> — where a tapped notification lands (07 「安卓」, protocol/api/push.ts PushData). Only the
 // ref comes from the link: what is shown and decided here is the hub's state (the store, or a fresh GET), never what
 // the notification said. A personal one is no different: its content only ever comes from the hub, on this device.
+// S7-M3: the 「在 App 里打开」 button on an urgent Feishu card lands here too (untread://item/<ref>); on a device that
+// isn't paired yet it goes to the pair screen, which comes back here once paired.
 import { useEffect, useState } from 'react'
 import { Link, Redirect, useLocalSearchParams } from 'expo-router'
 import { ScrollView, Text } from 'react-native'
-import { Ref } from '../../../../protocol/api/push.ts'
 import { ApprovalsRes } from '../../../../protocol/api/read.ts'
-import { actions, conn, store } from '../../src/conn/client.ts'
+import { actions, boot, conn, store, usePairing } from '../../src/conn/client.ts'
 import { ApprovalCard } from '../../src/chat/ApprovalCard.tsx'
 import { useConn } from '../../src/conn/client.ts'
 import { useEntity } from '../../src/store/hooks.ts'
 import { useViewing } from '../../src/ui/presence.tsx'
 import { refRoute } from '../../src/w5/refs.ts'
+import { itemGate, linkRef } from '../../src/push/itemLink.ts'
 
 export default function ItemPage() {
   const { ref: raw } = useLocalSearchParams<{ ref: string }>()
-  const ref = Ref.safeParse(raw).success ? raw! : null
+  const ref = linkRef(raw)
   const [entity, id] = ref ? [ref.slice(0, ref.indexOf(':')), ref.slice(ref.indexOf(':') + 1)] : ['', '']
-  useViewing(ref)
+  const paired = usePairing()
+  // a cold start from the link renders before boot has read the stored pairing: wait for it before deciding
+  const [booted, setBooted] = useState(false)
+  useEffect(() => {
+    let on = true
+    const done = () => { if (on) setBooted(true) }
+    void boot().then(done, done)
+    return () => { on = false }
+  }, [])
+  const gate = itemGate(booted, paired != null)
+  useViewing(gate === 'open' ? ref : null)
   if (!ref) return <Shell><Text className="text-muted-foreground">这个链接不对</Text></Shell>
+  if (gate === 'pair') return <Redirect href={{ pathname: '/pair', params: { next: ref } }} />
+  if (gate === 'wait') return <Shell><Text className="text-muted-foreground">正在打开…</Text></Shell>
   if (entity === 'thread') return <Redirect href={{ pathname: '/thread/[id]', params: { id } }} />
   if (entity === 'approval') return <ApprovalItem id={id} />
   if (entity === 'task') return <Redirect href={{ pathname: '/task/[id]', params: { id } }} />

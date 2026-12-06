@@ -281,6 +281,7 @@ export const FORM_SPECS: Record<string, FormSpec> = {
         { key: "admin_chat", type: "picker", label: "管理群", help: "审批卡片、配置改动、巡检告警都发到这里。换群后这些都跟着走，选错会收不到审批。", optionsFrom: "chats", widen: { when: "change", note: "审批卡片和所有管理通知都会发到新群，群里的人都能看到。" } },
         { key: "workbench_chat", type: "picker", label: "工作台", help: "你在这个话题群里开的话题，每个都是一条独立的工作会话。", optionsFrom: "chats", widen: { when: "change", note: "工作会话的内容会发到新群，群里的人都能看到。" } },
         bool("workbench_private", "工作台只有我", "工作台群里只有你和机器人时打开：你在工作台话题里亲手发的那一轮，跟私聊一样能看整份 self/、用全部知识库、记笔记、切省心。群里有别人时别开。默认关。", { default: false, advanced: true, widen: { when: "on", note: "工作台话题会像私聊一样看到你的个人内容；群里的人也能看到回复。" } }),
+        bool("app_links", "卡上带「在 App 里打开」", "等你回、审批这类紧急卡片上多一个按钮，点了在手机或电脑上的 UnTread 里打开同一张卡。链接里只有卡的类型和编号，没有内容。手机要先能连上主（第二中继）才有用。默认关。", { default: false, advanced: true }),
         { key: "mode", type: "segment", label: "收发", help: "live 是真的收发；shadow 不连长连接、不收卡片回调、发出去的只记日志，测试用。默认 live。", default: "live",
           options: [{ value: "live", label: "真的收发" }, { value: "shadow", label: "只记日志" }], advanced: true, widen: { when: "change", note: "飞书的收发方式变了；从 shadow 改成 live 会开始真的发消息。" } },
       ])] },

@@ -136,6 +136,7 @@ test('preload.cjs keeps the bridge narrow (no models.probe or modelVault.revealF
   assert.equal(channels.includes('models.probe'), false, 'models.probe IPC must stay removed (P0)')
   assert.equal(channels.includes('modelVault.revealForRestore'), false, 'modelVault.revealForRestore IPC must stay removed (P0)')
   assert.deepEqual(channels.sort(), [
+    'app.info', // read-only build identity (S0)
     'bootstrap.connectExisting', 'bootstrap.initialize', 'bootstrap.migrateLocal', 'bootstrap.preflight',
     'bootstrap.provision', 'bootstrap.restart', 'bootstrap.tunnelStatus', 'bootstrap.upgrade',
     'device.publicKey', 'device.sign',

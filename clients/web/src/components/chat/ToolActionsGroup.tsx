@@ -67,6 +67,7 @@ function ToolRow({
     <div>
       <button
         type="button"
+        data-testid={`tool-row-${item.id}`}
         onClick={toggle}
         aria-expanded={open}
         className="w-full flex items-center gap-2 px-1.5 py-1 text-left hover:bg-[var(--bg-subtle)]/65 transition-colors rounded-[var(--r-micro)]"
@@ -76,13 +77,13 @@ function ToolRow({
           {friendly}
         </span>
         {head.arg ? (
-          <span className="font-mono text-[11.5px] text-[var(--ink-tertiary)] truncate min-w-0 flex-1">
+          <span className="font-mono text-xs text-[var(--ink-tertiary)] truncate min-w-0 flex-1">
             {head.arg}
           </span>
         ) : (
           <span className="flex-1" />
         )}
-        <span className="text-[11.5px] font-mono text-[var(--ink-tertiary)] ut-num shrink-0">
+        <span className="text-xs font-mono text-[var(--ink-tertiary)] ut-num shrink-0">
           {duration}
         </span>
         <Icon
@@ -96,13 +97,13 @@ function ToolRow({
         <div className="pl-3.5 pr-1 pb-2 pt-1 flex flex-col gap-2">
           {argsText ? (
             <div>
-              <div className="text-[11px] text-[var(--ink-tertiary)] mb-0.5">输入参数</div>
+              <div className="text-xs text-[var(--ink-tertiary)] mb-0.5">输入参数</div>
               <CodeBlock text={argsText} lang="json" />
             </div>
           ) : null}
           {resultText ? (
             <div>
-              <div className="text-[11px] text-[var(--ink-tertiary)] mb-0.5">
+              <div className="text-xs text-[var(--ink-tertiary)] mb-0.5">
                 返回结果{item.truncated ? '（已截断）' : ''}
               </div>
               <CodeBlock text={resultText} lang="text" />
@@ -179,7 +180,7 @@ export function ToolActionsGroup({
             <>
               <span className="shrink-0">{summary.runningVerb}</span>
               {summary.runningHead.arg ? (
-                <span className="font-mono text-[11.5px] text-[var(--ink-tertiary)] truncate max-w-[260px]">
+                <span className="font-mono text-xs text-[var(--ink-tertiary)] truncate max-w-[260px]">
                   {summary.runningHead.arg}
                 </span>
               ) : null}
