@@ -4,13 +4,16 @@
 //
 // Targets (what a screen shows 处理中 / a refusal next to) are `<entity>:<id>` like the W3 ones, plus `secret:<NAME>`,
 // `config:<file>`, `profile`, `body-sync`, `body-upload:<upload_id>`, `group:<id>`, `job:<name>`, `source:<id>`.
-import type { Body, Event, Note, Outlook, Reading, Crosscheck, SelfItem, Suggestion } from "../../../../protocol/api/entities.ts";
+import type {
+  BaziChartData, Body, ChartData, Crosscheck, Event, LiuyaoChartData, Note, Outlook, Reading, SelfItem, Suggestion, ZiweiChartData,
+} from "../../../../protocol/api/entities.ts";
 import type { ArtifactPatchReq } from "../../../../protocol/api/artifacts.ts";
 import type { CompactReq } from "../../../../protocol/api/diagnostics.ts";
 import type {
-  BodyConfirmReq, BodyNoteReq, BodySyncDaysReq, BodyUploadReq, CrosscheckRevisitReq, EventPatchReq, MatterCreateReq, MatterKbBindReq, MatterRegroupReq, MatterStageReq, NoteReq,
-  Person, PersonMergeReq, PersonPatchReq, PersonSplitReq, ReadingAskReq, Relation, RelationReq, RevisitReq, SelfItemCreateReq, SelfItemPatchReq,
-  SelfMarkReq, SuggestionActReq,
+  BodyConfirmReq, BodyNoteReq, BodySyncDaysReq, BodyUploadReq, CitiesRes, CityItem, CrosscheckCreateReq, CrosscheckRevisitReq, DueRevisit,
+  EventPatchReq, LensPreviewReq, LensPreviewRes, MatterCreateReq, MatterKbBindReq, MatterRegroupReq, MatterStageReq, MirrorFeedbackReq,
+  MirrorFeedbackRes, MirrorHypothesis, MirrorRes, NoteReq, Person, PersonMergeReq, PersonPatchReq, PersonSplitReq, ReadingAskReq,
+  Relation, RelationReq, RevisitReq, SelfItemCreateReq, SelfItemPatchReq, SelfMarkReq, SuggestionActReq,
 } from "../../../../protocol/api/ledgers.ts";
 import type { KbClaimGovernanceReq, ProposalDecideReq } from "../../../../protocol/api/itself.ts";
 import type { RoomMessageCreateReq, RoomPatchReq } from "../../../../protocol/api/rooms.ts";
@@ -18,6 +21,11 @@ import type { TaskPatchReq } from "../../../../protocol/api/tasks.ts";
 import type { z } from "zod";
 import type { Store } from "../store/store.ts";
 import type { WriteResult, Writes } from "../conn/writes.ts";
+export { fetchCities, fetchMirror, previewLens, type Got, type PostConn, type ReadConn } from "./fetch.ts";
+export type {
+  BaziChartData, ChartData, CitiesRes, CityItem, CrosscheckCreateReq, DueRevisit, LensPreviewReq, LensPreviewRes,
+  LiuyaoChartData, MirrorFeedbackReq, MirrorFeedbackRes, MirrorHypothesis, MirrorRes, ReadingAskReq, ZiweiChartData,
+};
 
 const enc = encodeURIComponent;
 type In<T extends z.ZodType> = z.input<T>;
@@ -192,9 +200,13 @@ export function makeW5Actions(w: Writes, _store: Store, now: () => number = Date
       return w.write({ method: "POST", path: "/api/v1/self/profile/rollback", body: { sha, ...(ack ? { ack } : {}) }, target: "profile" });
     },
 
-    // ── 参: readings, crosschecks; 觉: outlooks ───────────────────────────────────────────────────────────────
+    // ── 参: readings, mirror, crosschecks; 觉: outlooks ───────────────────────────────────────────────────────
+    /** ask a lens now (optional method, cast_method, mode, revisit_at, changed_because, matter_id, horizon) */
     askReading(req: In<typeof ReadingAskReq>): Promise<WriteResult> {
       return w.write({ method: "POST", path: "/api/v1/readings", body: req, target: "reading-ask" });
+    },
+    submitMirrorFeedback(req: In<typeof MirrorFeedbackReq>): Promise<WriteResult> {
+      return w.write({ method: "POST", path: "/api/v1/lenses/mirror/feedback", body: req, target: `mirror:${req.hypothesis_id}` });
     },
     reviseReading(id: string, req: In<typeof RevisitReq>): Promise<WriteResult> {
       return w.write({
@@ -204,6 +216,9 @@ export function makeW5Actions(w: Writes, _store: Store, now: () => number = Date
           fn: (b) => (b ? { ...(b as Reading), revisits: [...(b as Reading).revisits, { id: `op:${op}`, claim_idx: req.claim_idx ?? null, ts: now(), text: req.text, feeling: req.feeling ?? null, src: "owner@client" }] } : b),
         }],
       });
+    },
+    createCrosscheck(req: In<typeof CrosscheckCreateReq>): Promise<WriteResult> {
+      return w.write({ method: "POST", path: "/api/v1/crosschecks", body: req, target: "crosscheck-create" });
     },
     reviseCrosscheck(id: string, req: In<typeof CrosscheckRevisitReq>): Promise<WriteResult> {
       return w.write({

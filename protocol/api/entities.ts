@@ -655,6 +655,183 @@ export const Revisit = z.object({
 });
 export type Revisit = z.infer<typeof Revisit>;
 
+/** Structured Four-Pillar Bazi (八字) chart payload produced by built-in deterministic engine. */
+export const BaziChartData = z.object({
+  kind: z.literal("bazi"),
+  calendar: z.enum(["solar", "lunar"]),
+  solarDate: z.string(),
+  trueSolarTime: z.string(),
+  lunarLabel: z.string(),
+  gender: z.enum(["male", "female"]),
+  place: z.string().optional(),
+  dayMaster: z.object({
+    stem: z.string(),
+    element: z.string(),
+    polarity: z.string(),
+    strength: z.string(),
+    favorable: z.array(z.string()),
+  }),
+  pillars: z.array(z.object({
+    key: z.string(),
+    label: z.string(),
+    stem: z.string(),
+    branch: z.string(),
+    stemElement: z.string(),
+    branchElement: z.string(),
+    tenGod: z.string(),
+    hiddenStems: z.array(z.object({
+      stem: z.string(),
+      element: z.string(),
+      tenGod: z.string(),
+    })),
+    nayin: z.string(),
+    lifeStage: z.string(),
+  })),
+  elements: z.array(z.object({
+    element: z.string(),
+    count: z.number(),
+    percent: z.number(),
+  })),
+  voidBranches: z.tuple([z.string(), z.string()]),
+  dayunStartAge: z.number(),
+  dayun: z.array(z.object({
+    stem: z.string(),
+    branch: z.string(),
+    startAge: z.number(),
+    endAge: z.number(),
+    startYear: z.number(),
+    tenGod: z.string(),
+    active: z.boolean().optional(),
+  })),
+  liunian: z.object({
+    year: z.number(),
+    stem: z.string(),
+    branch: z.string(),
+    tenGod: z.string(),
+  }).optional(),
+  liuyue: z.object({
+    month: z.number(),
+    term: z.string(),
+    stem: z.string(),
+    branch: z.string(),
+    tenGod: z.string(),
+  }).optional(),
+});
+export type BaziChartData = z.infer<typeof BaziChartData>;
+
+/** Structured 12-Palace Ziwei Doushu / Zhanbu (紫微/紫占) chart payload produced by built-in deterministic engine. */
+export const ZiweiChartData = z.object({
+  kind: z.literal("ziwei"),
+  mode: z.string(),
+  solarDate: z.string(),
+  trueSolarTime: z.string().optional(),
+  lunarLabel: z.string(),
+  gender: z.string().optional(),
+  place: z.string().optional(),
+  bureau: z.string(),
+  mingBranch: z.string(),
+  shenBranch: z.string(),
+  mingMaster: z.string(),
+  shenMaster: z.string(),
+  yearStem: z.string(),
+  sihua: z.object({
+    lu: z.string(),
+    quan: z.string(),
+    ke: z.string(),
+    ji: z.string(),
+  }),
+  palaces: z.array(z.object({
+    branch: z.string(),
+    stem: z.string(),
+    name: z.string(),
+    isMing: z.boolean().optional(),
+    isShen: z.boolean().optional(),
+    daxian: z.string().optional(),
+    majorStars: z.array(z.object({
+      name: z.string(),
+      brightness: z.string().optional(),
+      sihua: z.string().optional(),
+    })),
+    auxStars: z.array(z.object({
+      name: z.string(),
+      kind: z.string(),
+      sihua: z.string().optional(),
+    })),
+    sanfang: z.array(z.string()),
+  })),
+  focus: z.object({
+    year: z.number().optional(),
+    month: z.number().optional(),
+    liunianBranch: z.string().optional(),
+    liuyueBranch: z.string().optional(),
+  }).optional(),
+});
+export type ZiweiChartData = z.infer<typeof ZiweiChartData>;
+
+/** Structured Liuyao / Zhouyi (六爻) hexagram chart payload produced by built-in deterministic engine. */
+export const LiuyaoChartData = z.object({
+  kind: z.literal("liuyao"),
+  castMethod: z.string(),
+  castTime: z.string(),
+  ganzhi: z.object({
+    year: z.string(),
+    month: z.string(),
+    day: z.string(),
+    hour: z.string(),
+  }),
+  voidBranches: z.tuple([z.string(), z.string()]),
+  question: z.string().optional(),
+  primary: z.object({
+    name: z.string(),
+    shortName: z.string(),
+    number: z.number(),
+    palace: z.string(),
+    palaceElement: z.string(),
+    upperTrigram: z.string(),
+    lowerTrigram: z.string(),
+    guaCi: z.string(),
+    xiangCi: z.string(),
+    plainSummary: z.string(),
+  }),
+  transformed: z.object({
+    name: z.string(),
+    shortName: z.string(),
+    number: z.number(),
+    upperTrigram: z.string(),
+    lowerTrigram: z.string(),
+    guaCi: z.string(),
+    plainSummary: z.string(),
+  }).optional(),
+  nuclear: z.object({
+    name: z.string(),
+    shortName: z.string(),
+    number: z.number(),
+  }).optional(),
+  lines: z.array(z.object({
+    position: z.number(),
+    label: z.string(),
+    value: z.number(),
+    yinYang: z.string(),
+    moving: z.boolean(),
+    changedTo: z.string().optional(),
+    branch: z.string(),
+    element: z.string(),
+    relative: z.string(),
+    spirit: z.string(),
+    isShi: z.boolean().optional(),
+    isYing: z.boolean().optional(),
+    isVoid: z.boolean().optional(),
+    yaoCi: z.string(),
+  })),
+  movingPositions: z.array(z.number()),
+  ruleHint: z.string(),
+});
+export type LiuyaoChartData = z.infer<typeof LiuyaoChartData>;
+
+/** Structured visual chart payload discriminated by `kind`. */
+export const ChartData = z.discriminatedUnion("kind", [BaziChartData, ZiweiChartData, LiuyaoChartData]);
+export type ChartData = z.infer<typeof ChartData>;
+
 /** readings + reading_revisits (04 §8), entity `reading`: one lens's view, frozen once done (§参1). */
 export const Reading = z.object({
   id: rowId,
@@ -684,6 +861,12 @@ export const Reading = z.object({
   requested_by: z.string().nullable(),
   done_at: ms.nullable(),
   revisits: z.array(Revisit),
+  /** structured chart payload from built-in deterministic engines (bazi | ziwei | liuyao) */
+  chart_data: ChartData.optional(),
+  /** offline_llm | local_engine */
+  interpretation_mode: z.string().optional(),
+  /** human-readable method label */
+  method_label: z.string().optional(),
 });
 export type Reading = z.infer<typeof Reading>;
 
