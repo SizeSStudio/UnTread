@@ -203,8 +203,9 @@ ${skill("outlook")}`;
 /** 事收 (§觉4): queued into the matter's own lane when it reaches 收 */
 export function queueMatterReview(id: number) {
   const m = one("SELECT * FROM matters WHERE id=?", id);
-  if (!m?.lane) return;
-  const turn = one("SELECT turn_ctx_json FROM inbox WHERE lane=? AND turn_ctx_json IS NOT NULL ORDER BY id DESC LIMIT 1", m.lane)?.turn_ctx_json;
+  if (!m) return;
+  const lane = String(m.lane || OWNER_LANE);
+  const turn = one("SELECT turn_ctx_json FROM inbox WHERE lane=? AND turn_ctx_json IS NOT NULL ORDER BY id DESC LIMIT 1", lane)?.turn_ctx_json;
   const text = `${header(`事收复盘：事 #${id}「${m.title}」`)}
 
 ## 事的页面（${m.file_path ?? `matters/${id}.md`}：发心、方向、过程都在这里）
@@ -229,9 +230,9 @@ ${endorsed()}
 ${skill("review")}`;
   let parsed: unknown;
   try { parsed = turn ? JSON.parse(turn) : undefined; } catch { parsed = undefined; }
-  ingest(db(), { lane: m.lane, kind: "timer", source: "matter", source_msg_id: `${id}:review`, turn: parsed as never,
+  ingest(db(), { lane, kind: "timer", source: "matter", source_msg_id: `${id}:review`, turn: parsed as never,
     payload: { text, ts: Date.now(), quota: false }, ts: Date.now() });
-  log("reflect", "matter review queued", { matter: id, lane: m.lane });
+  log("reflect", "matter review queued", { matter: id, lane });
 }
 
 // ───────────── 未聊 is written by code (§觉4) ─────────────

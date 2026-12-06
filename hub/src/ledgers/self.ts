@@ -64,6 +64,23 @@ export function profileSpec(): FormSpec {
         { key: "birth_time_uncertain", type: "bool", label: "出生时间不确定", help: "勾选后可用时辰或正午 12:00 兜底排盘。", advanced: true },
       ] }] },
       { title: "镜头", fields: [{ key: "lenses", type: "group", label: "镜头", fields: Object.keys(LENSES).map(lensField) }] },
+      {
+        title: "深度解读隐私开关",
+        help: "默认仅在本机完成排盘初解，或走本机断网执行器 / 本机回环 Ollama。开启下方选项属于权限放宽，保存时会要求二次确认。",
+        fields: [
+          {
+            key: "anonymized_cloud_deep_read",
+            type: "bool",
+            label: "允许脱敏盘面结构走主模型深度解读（不传生辰、出生地、姓名与自省笔记，默认关闭）",
+            help: "默认关闭。开启后，当本机断网执行器与本地回环 Ollama 均不可用时，仅将剥离了出生日期/时间/城市/农历/姓名/大运起始年份与自省笔记的纯抽象盘面结构发往主模型做深度解读。",
+            default: false,
+            widen: {
+              when: "on",
+              note: "开启后，脱敏后的抽象盘面结构（不含生辰、出生地、姓名与自省笔记）将发往主模型做深度解读。",
+            },
+          },
+        ],
+      },
     ],
   };
 }
@@ -77,6 +94,7 @@ export async function profileForm(): Promise<FormPayload> {
   const values: Obj = {};
   if (v.birth !== undefined) values.birth = v.birth;
   if (v.lenses !== undefined) values.lenses = v.lenses;
+  if (v.anonymized_cloud_deep_read !== undefined) values.anonymized_cloud_deep_read = v.anonymized_cloud_deep_read;
   return {
     file: FILE, hash: f.hash, exists: f.exists, spec: profileSpec(), values,
     // the rest of the file is the 分寸 form's, not unknown to this one
@@ -99,8 +117,8 @@ function fillCity(after: Obj, draft: unknown) {
 
 export interface ProfileWrite { source: Source; actor?: string }
 
-/** PUT /api/v1/self/profile and the self_profile tool: hash-locked, validated by self.yaml's schema (birthIssues) */
-export async function saveProfileForm(db: Db, req: { values: unknown; hash: string }, o: ProfileWrite) {
+/** PUT /api/v1/self/profile and the self_profile tool: hash-locked, validated by self.yaml's schema (birthIssues) + widening ack */
+export async function saveProfileForm(db: Db, req: { values: unknown; hash: string; ack?: readonly string[] }, o: ProfileWrite) {
   const cur = readConfigFile(FILE), { v: before, broken } = parseOr(cur.text);
   if (broken) throw new ConfigError("self.yaml 现在解析不了，先在原文里修好", 422);
   const after = mergeDraft(profileSpec(), before, req.values);
@@ -115,16 +133,26 @@ export async function saveProfileForm(db: Db, req: { values: unknown; hash: stri
   }
   let text: string;
   try { text = renderYaml(cur.text, before, after); } catch (e) { throw new ConfigError(String((e as Error)?.message ?? e)); }
-  const r = await saveConfigText(db, FILE, text, req.hash, { source: o.source, actor: o.actor, what: "profile" });
+  const r = await saveConfigText(db, FILE, text, req.hash, {
+    source: o.source,
+    actor: o.actor,
+    what: "profile",
+    ...(req.ack !== undefined ? { ack: req.ack } : {}),
+  });
   return { ...(await profileForm()), changed: r.changed, widened: r.widened };
 }
 
-export async function rollbackProfile(db: Db, sha: string, o: ProfileWrite) {
+export async function rollbackProfile(db: Db, sha: string, o: ProfileWrite & { ack?: readonly string[] }) {
   if (!/^[0-9a-f]{6,40}$/.test(sha)) throw new ConfigError("版本号不对");
   let text: string;
   try { text = await git(configDir(), "show", `${sha}:${FILE}`); } catch { throw new ConfigError(`版本 ${sha} 里没有 ${FILE}`, 404); }
   const cur = readConfigFile(FILE);
-  const r = await saveConfigText(db, FILE, text, cur.hash, { source: o.source, actor: o.actor, what: `rollback to ${sha.slice(0, 12)}` });
+  const r = await saveConfigText(db, FILE, text, cur.hash, {
+    source: o.source,
+    actor: o.actor,
+    what: `rollback to ${sha.slice(0, 12)}`,
+    ...(o.ack !== undefined ? { ack: o.ack } : {}),
+  });
   return { ...(await profileForm()), changed: r.changed, widened: r.widened };
 }
 

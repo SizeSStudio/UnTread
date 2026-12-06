@@ -2,6 +2,16 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### 镜头深度解读回退链（回环 Ollama / 脱敏云端 opt-in）、例行看法开箱可用、镜像口吻/功课与事项起局/事收接口（#282，2026-12-06）
+更新 §参3（`docs/design/03-cross.md`）：
+- **缘由**：没有本机断网执行器在线时，定时例行看法（`lens_day` / `lens_week` / `lens_month`）长期卡在 `queued`；同时希望在守住 §参3 / §读5.1 零静默放宽底线的前提下，支持本机回环 Ollama 深度解读，以及经用户明确二次确认后的脱敏抽象盘面主模型深度综合，并补齐初识镜像的口吻/功课建议与事项起局/事收闭环接口。
+- **改动**：
+  - **定时例行看法开箱可用**（`hub/src/lens/lens.ts`）：`queueHorizonReadings()` 改传 `mode: "auto"`，有深度执行器时走深度解读，否则立即由内置 `local_engine` 同步落账；保留 `requestReading()` 默认 `mode ?? "llm"` 不动。`LensAnswer` 扩展 `interpretation_mode?` 并在 `runOne` 透传落库。
+  - **本机回环 Ollama 深度解读（`local_ollama`）**：`models.yaml` 新增 `local_lens: { enabled, base_url, model }`（默认关，schema + `form-specs.ts` 双向同步），运行期以 `assertLoopbackUrl` 强校验 `http://`、无 userinfo、`redirect: "error"` 与 `dns.lookup(..., { all: true })` 全部解析为 `127.x.x.x` / `::1`，零外网出站。
+  - **显式 opt-in 脱敏盘面云端综合（`anonymized_llm`）**：`self.yaml` 顶层新增 `anonymized_cloud_deep_read`（**默认关闭**，在 `OWN_PAGE` + `profileSpec()` 中以中文警示标出），并在 `widening.ts` 中将 `false → true` 纳入权限放宽门禁（`PUT /api/v1/self/profile` 未带 `ack` 返回 `409 need_ack`，确认后发管理通知）。仅由 `anonymizeChartForCloud` 剥离全部生辰/日期/时间/城市/农历/性别/大运起年/起卦时间/年干支/姓名/`self/*` 与 `lens-notes.md` 后，将抽象结构与脱敏问题送主模型 `chat` 档。
+  - **初识镜像口吻与月度功课建议**：`buildMirrorGuidance` 生成严格零盘面字眼（§寸7）的 `voice_suggestion`（对齐 `VOICE_PREFS`）与温和月度 `practice_suggestion`，结合 `self_items` 已有反馈校准并在 `GET /api/v1/lenses/mirror` 返回。
+  - **事项起局与事收复盘接口**：`POST /api/v1/matters` 接收可选 `close_condition` / `intention`（写 `## 发心`）/ `direction`（写 `## 方向`）；新增 owner-only `POST /api/v1/matters/:id/review`，关闭/搁置事项并按需调用 `submitReview` 落档或 `queueMatterReview` 进对话深聊复盘。
+
 ### v0.27 方向修订：工作域多 Agent 作战室、应用内隔离 HTML/Widget 预览、看板与任务 DAG（2026-12-06）
 更新 `DESIGN.md`、§办1.6、§办3.4、§触6.1、§触6.3、§触6.8、§触6.10（D14）、§附1、§附4、`tech/04-schema.md`：
 - **缘由**：守住 §0 第一性原理（单一成长陪伴主 agent、`self/` 与个人域隐私隔离、L2 外发审批卡、密钥只写不读）的同时，v0.26 中几项早年收紧过窄的限制已影响日常工作协同与交互体验：多角色工作协同缺少共享空间与任务依赖编排、agent 生成的图表/交互原型只能跳系统浏览器查看、事项/任务/知识库主张缺少看板与依赖图视角、排障与迁移缺少开箱即用的工具与门禁。

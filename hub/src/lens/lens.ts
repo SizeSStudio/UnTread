@@ -91,6 +91,8 @@ export interface LensAnswer {
   claims?: { claim: string; revisit_at?: string; look_for?: string }[];
   /** chart files worth freezing for this profile version (birth methods only, first time) */
   keep_files?: Record<string, string>;
+  /** Which deep interpretation pathway answered (defaults to "offline_llm"). */
+  interpretation_mode?: string;
 }
 export type LensRunner = (job: LensJob) => Promise<LensAnswer>;
 
@@ -515,9 +517,12 @@ async function runOne(r: Row, startedAt?: number, executor?: string | null) {
   }
   const reading = a.reading.slice(0, 6000), nj = JSON.stringify(notice), cj = JSON.stringify(claims);
   const frozen = createHash("sha256").update([reading, nj, cj, chartRef ?? ""].join("\u0000")).digest("hex");
+  const interpMode = typeof a.interpretation_mode === "string" && a.interpretation_mode.trim()
+    ? a.interpretation_mode.trim()
+    : "offline_llm";
   run("UPDATE readings SET status='done', reading=?, notice_json=?, claims_json=?, chart_ref=?, interpretation_mode=?, frozen_hash=?, error=NULL, done_at=? WHERE id=?",
-    reading, nj, cj, chartRef, "offline_llm", frozen, Date.now(), r.id);
-  run("INSERT INTO signals(ts, kind, role, value_json, src) VALUES(?,?,?,?,?)", Date.now(), "reading_done", "lens", JSON.stringify({ reading: r.id, lens: r.lens, method: r.method, interpretation_mode: "offline_llm" }), "model");
+    reading, nj, cj, chartRef, interpMode, frozen, Date.now(), r.id);
+  run("INSERT INTO signals(ts, kind, role, value_json, src) VALUES(?,?,?,?,?)", Date.now(), "reading_done", "lens", JSON.stringify({ reading: r.id, lens: r.lens, method: r.method, interpretation_mode: interpMode }), "model");
   emit("reading", r.id);
   recordTraceAmbient({
     trace_id: `lens:${r.id}`,
@@ -528,10 +533,10 @@ async function runOne(r: Row, startedAt?: number, executor?: string | null) {
     summary: `镜头解读 #${r.id}（${LENSES[r.lens]!.zh} · ${r.method}）已完成并落账（${claims.length} 条回看点）`,
     duration_ms: startedAt != null ? Date.now() - startedAt : null,
     refs: [`reading:${r.id}`, ...(r.matter_id ? [`matter:${r.matter_id}`] : [])],
-    detail: { lens: r.lens, method: r.method, interpretation_mode: "offline_llm", claims_count: claims.length, notice_count: notice.length, frozen: true },
+    detail: { lens: r.lens, method: r.method, interpretation_mode: interpMode, claims_count: claims.length, notice_count: notice.length, frozen: true },
   });
   void appendJournal(`解读 #${r.id}（${LENSES[r.lens]!.zh} ${r.method}${r.period ? ` ${r.period}` : ""}）写下：${notice.join("；") || reading.slice(0, 120)}`, { src: "lens" });
-  log("lens", "done", { id: r.id, claims: claims.length });
+  log("lens", "done", { id: r.id, mode: interpMode, claims: claims.length });
   if (r.requested_by !== "job") {
     const done = one("SELECT * FROM readings WHERE id=?", r.id);
     const lane = String(r.origin_lane ?? OWNER_LANE);
@@ -582,7 +587,8 @@ export function queueHorizonReadings(horizon: "day" | "week" | "month", now = Da
   const { birth, lenses } = selfLensConf();
   for (const [lens, def] of Object.entries(LENSES)) for (const [method, m] of Object.entries(def.methods)) {
     if (m.horizon !== horizon || lenses[lens]?.enabled === false || (m.birth && !birthReady(birth))) continue;
-    try { ids.push(requestReading({ lens, method, question: PERIOD_ASK[horizon]!(period), period, requestedBy: "job" })); }
+    // mode: "auto" uses a ready deep runner when available, or completes immediately via local_engine out-of-the-box
+    try { ids.push(requestReading({ lens, method, question: PERIOD_ASK[horizon]!(period), period, mode: "auto", requestedBy: "job" })); }
     catch (e) { log("lens", "period reading skipped", { lens, method, err: String((e as Error)?.message ?? e).slice(0, 120) }); }
   }
   return ids;

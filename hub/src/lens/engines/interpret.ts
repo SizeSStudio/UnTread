@@ -457,3 +457,227 @@ export function buildFirstImpressionMirror(
 
   return [h1, h2, h3];
 }
+
+// ───────────── Mirror → VOICE.md & self/practice.md Guidance (§寸7) ─────────────
+
+/** Exact VOICE_PREFS identifiers from clients/web/src/lib/voice.ts. */
+export type MirrorVoicePrefId = "shorter" | "firmer" | "gentler" | "reasons" | "casual" | "prose";
+
+export interface MirrorFeedbackInput {
+  hypothesis_id: string;
+  feeling: string;
+  owner_note?: string;
+}
+
+export interface MirrorVoiceSuggestionData {
+  recommended_prefs: MirrorVoicePrefId[];
+  rationale: string;
+  draft_rules: string[];
+}
+
+export interface MirrorPracticeSuggestionData {
+  title: string;
+  body: string;
+  markdown_snippet: string;
+}
+
+export interface MirrorGuidance {
+  voice_suggestion: MirrorVoiceSuggestionData;
+  practice_suggestion: MirrorPracticeSuggestionData;
+}
+
+const VOICE_RULE_BY_PREF: Record<MirrorVoicePrefId, string> = {
+  shorter: "先给结论和最要紧的一两点，三五句能说清的不拉长篇幅。",
+  firmer: "遇到取舍直接给判断和利弊，少铺垫、少用含糊词稀释。",
+  gentler: "压力大或疲惫时先稳住节奏接住状态，再把事实和建议摊开说。",
+  reasons: "给判断时顺手附上一两句现实依据，方便对照核验。",
+  casual: "像熟悉的朋友商量事情那样自然表达，不用公文腔或说教口吻。",
+  prose: "用连贯整句把重点讲透，简单问题不拆成冗长列表。",
+};
+
+const VOICE_LABEL_BY_PREF: Record<MirrorVoicePrefId, string> = {
+  shorter: "再短一点",
+  firmer: "别太软",
+  gentler: "语气缓一点",
+  reasons: "多给依据",
+  casual: "口语一点",
+  prose: "少用列表",
+};
+
+function addPrefUnique(list: MirrorVoicePrefId[], pref: MirrorVoicePrefId) {
+  if (pref === "firmer") {
+    const idx = list.indexOf("gentler");
+    if (idx >= 0) list.splice(idx, 1);
+  } else if (pref === "gentler") {
+    const idx = list.indexOf("firmer");
+    if (idx >= 0) list.splice(idx, 1);
+  }
+  if (!list.includes(pref)) list.push(pref);
+}
+
+/**
+ * Derive a §寸7-compliant communication style suggestion (ZERO chart terms / pillars / stars)
+ * and a calm monthly practice suggestion from natal mirror structure + owner feedback.
+ */
+export function buildMirrorGuidance(
+  bazi: BaziChartData,
+  ziwei: ZiweiChartData,
+  _hypotheses: readonly MirrorHypothesis[],
+  feedbackList: readonly MirrorFeedbackInput[] = [],
+  now = new Date(),
+): MirrorGuidance {
+  const dm = bazi.dayMaster;
+  const domGod = dominantTenGod(bazi);
+  const ming = findPalaceByBranch(ziwei, ziwei.mingBranch) ?? ziwei.palaces[0]!;
+  const mingEff = effectiveMajorStars(ziwei, ming);
+  const leadStar = mingEff.stars[0] ?? "天机";
+
+  const decisiveScore =
+    (["甲", "庚", "丙"].includes(dm.stem) ? 1 : 0) +
+    (["武曲", "七杀", "破军", "紫微"].includes(leadStar) ? 1 : 0) +
+    (["七杀", "比肩", "偏财"].includes(domGod) ? 1 : 0);
+
+  const analyticalScore =
+    (["丁", "辛", "癸", "己"].includes(dm.stem) ? 1 : 0) +
+    (["天机", "巨门", "太阴", "天梁"].includes(leadStar) ? 1 : 0) +
+    (["偏印", "正印", "正官"].includes(domGod) ? 1 : 0);
+
+  const gentleNeed =
+    dm.strength === "偏弱" ||
+    ["乙", "丁", "癸"].includes(dm.stem) ||
+    ["天同", "太阴", "天梁"].includes(leadStar);
+
+  const proseNeed =
+    ["乙", "壬", "戊"].includes(dm.stem) ||
+    ["天同", "天府", "天相", "贪狼"].includes(leadStar) ||
+    ["食神", "伤官"].includes(domGod);
+
+  const basePrefs: MirrorVoicePrefId[] = [];
+  if (decisiveScore >= 2) {
+    addPrefUnique(basePrefs, "firmer");
+    addPrefUnique(basePrefs, "shorter");
+    if (analyticalScore >= 1) addPrefUnique(basePrefs, "reasons");
+  } else if (analyticalScore >= 2) {
+    addPrefUnique(basePrefs, "reasons");
+    addPrefUnique(basePrefs, gentleNeed ? "gentler" : "shorter");
+  } else if (gentleNeed) {
+    addPrefUnique(basePrefs, "gentler");
+    addPrefUnique(basePrefs, "prose");
+  } else if (proseNeed) {
+    addPrefUnique(basePrefs, "casual");
+    addPrefUnique(basePrefs, "prose");
+  } else {
+    addPrefUnique(basePrefs, "shorter");
+    addPrefUnique(basePrefs, "reasons");
+  }
+
+  // §寸1: owner's own feedback words take precedence over lens-derived baseline preferences
+  const ownerPrefs: MirrorVoicePrefId[] = [];
+  let resonantCount = 0;
+  let notQuiteCount = 0;
+  let noteMatched = false;
+
+  for (const fb of feedbackList) {
+    if (fb.feeling === "resonant") resonantCount++;
+    else if (fb.feeling === "not_quite") notQuiteCount++;
+    const note = (fb.owner_note ?? "").trim();
+    if (!note) continue;
+    if (/直接|干脆|利落|别绕|果断|少废话|直说/.test(note)) {
+      addPrefUnique(ownerPrefs, "firmer");
+      noteMatched = true;
+    }
+    if (/温和|缓一点|别太冲|先接住|柔和|耐心|慢一点/.test(note)) {
+      addPrefUnique(ownerPrefs, "gentler");
+      noteMatched = true;
+    }
+    if (/简短|短一点|精简|少说|抓重点/.test(note)) {
+      addPrefUnique(ownerPrefs, "shorter");
+      noteMatched = true;
+    }
+    if (/依据|理由|原因|逻辑|说清|细一点|框架/.test(note)) {
+      addPrefUnique(ownerPrefs, "reasons");
+      noteMatched = true;
+    }
+    if (/口语|像朋友|自然|别太正式|别端着|轻松/.test(note)) {
+      addPrefUnique(ownerPrefs, "casual");
+      noteMatched = true;
+    }
+    if (/少用列表|整句|自然段|别列一堆/.test(note)) {
+      addPrefUnique(ownerPrefs, "prose");
+      noteMatched = true;
+    }
+  }
+
+  const prefs: MirrorVoicePrefId[] = [];
+  if (noteMatched) {
+    for (const p of ownerPrefs) addPrefUnique(prefs, p);
+    for (const p of basePrefs) {
+      if (prefs.length >= 3) break;
+      if ((p === "firmer" && prefs.includes("gentler")) || (p === "gentler" && prefs.includes("firmer"))) continue;
+      addPrefUnique(prefs, p);
+    }
+  } else if (notQuiteCount > resonantCount) {
+    addPrefUnique(prefs, "reasons");
+    addPrefUnique(prefs, "prose");
+  } else {
+    for (const p of basePrefs) addPrefUnique(prefs, p);
+  }
+
+  const finalPrefs = prefs.slice(0, 3);
+  const pickedLabels = finalPrefs.map((p) => VOICE_LABEL_BY_PREF[p]).join("、");
+  const rationale =
+    noteMatched
+      ? `已结合你刚才写下的补充感受做了校准，建议把沟通口吻落在「${pickedLabels}」，让日常交流更贴合你的推进节奏。`
+      : resonantCount > 0 && resonantCount >= notQuiteCount
+        ? `结合你标记贴合的初识观察，建议日常沟通偏向「${pickedLabels}」：重点清晰、减少多余拉扯，需要你拍板时一目了然。`
+        : notQuiteCount > resonantCount
+          ? `你对初识观察保留了不同感受，先给一个偏稳妥的起手口吻（${pickedLabels}），按你平时的聊天习惯随时增减。`
+          : `根据你日常偏好的推进与消化节奏，建议先试「${pickedLabels}」这组口吻；一切以你实际聊起来顺手为准。`;
+
+  const draft_rules = finalPrefs.map((p) => VOICE_RULE_BY_PREF[p]);
+
+  // Grounded, calm monthly practice suggestion aligned with primary rhythm (no fatalism, no scoring)
+  const ym = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
+  let practiceTitle: string;
+  let practiceAction: string;
+  let practiceNotice: string;
+  if (decisiveScore >= 2) {
+    practiceTitle = "重要拍板前留十分钟缓冲";
+    practiceAction = "每逢高优先级选择或情绪上头时，先把结论写下来放十分钟，确认有没有漏掉身边人的步调再发出去。";
+    practiceNotice = "观察这一个月里，留出缓冲的那几次是否减少了返工和无谓摩擦。";
+  } else if (analyticalScore >= 2) {
+    practiceTitle = "把反复推演落成三行事实";
+    practiceAction = "感觉脑子里同一个问题转了超过两圈时，停下来在纸上只写三行：已知事实、待核实的一件事、今天可做的小动作。";
+    practiceNotice = "留意写下来之后，心里的紧绷感有没有明显落下去，启动是不是更顺一点。";
+  } else if (gentleNeed) {
+    practiceTitle = "每天保住一段不被打断的恢复空档";
+    practiceAction = "在日程里固定留出 20 分钟不看消息、不接新任务的安静空档，允许自己先收口手头一件事再谈下一件。";
+    practiceNotice = "月末回看，精力更稳的那几天，通常对应着怎样的作息和边界。";
+  } else {
+    practiceTitle = "给并行事项设一个收口锚点";
+    practiceAction = "每周初只圈定一两件必须收尾的主线，其余新点子先放进备忘，不在同一周同时铺开太多条线。";
+    practiceNotice = "留意少开新坑、把旧坑填实之后，整体的踏实感有没有上来。";
+  }
+
+  const practiceBody = `${practiceAction}${practiceNotice}这只是一条温和的月度小练习，月底复盘时觉得合手就留着，不合手随时换掉。`;
+  const markdown_snippet = [
+    `### ${ym} 功课：${practiceTitle}`,
+    `- 做法：${practiceAction}`,
+    `- 留意：${practiceNotice}`,
+    `- 回看：月底复盘时核对这条有没有真的帮上忙，不合手就换掉。`,
+  ].join("\n");
+
+  return {
+    voice_suggestion: {
+      recommended_prefs: finalPrefs,
+      rationale,
+      draft_rules,
+    },
+    practice_suggestion: {
+      title: practiceTitle,
+      body: practiceBody,
+      markdown_snippet,
+    },
+  };
+}
+

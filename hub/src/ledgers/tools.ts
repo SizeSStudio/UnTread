@@ -515,7 +515,7 @@ export function registerLedgerTools() {
       const said = (r: { changed: boolean }) => (r.changed ? "改好了，可以回滚。以前的看法不动。\n" : "没有变化。\n");
       if (a.action === "rollback") {
         if (!a.sha) return "error: rollback 要带 sha（get 里的历史）";
-        return show(said(await rollbackProfile(ctx.db, a.sha, { source: "chat", actor: `run:${ctx.run_id}` })));
+        return show(said(await rollbackProfile(ctx.db, a.sha, { source: "chat", actor: `run:${ctx.run_id}`, ack: [] })));
       }
       const values: Record<string, unknown> = {};
       if (a.clear_birth) values.birth = null;
@@ -529,7 +529,7 @@ export function registerLedgerTools() {
       }
       if (!Object.keys(values).length) return "error: set 要带 birth、clear、clear_birth 或 lenses";
       const cur = await profileForm();
-      return show(said(await saveProfileForm(ctx.db, { values, hash: cur.hash }, { source: "chat", actor: `run:${ctx.run_id}` })));
+      return show(said(await saveProfileForm(ctx.db, { values, hash: cur.hash, ack: [] }, { source: "chat", actor: `run:${ctx.run_id}` })));
     },
   });
 

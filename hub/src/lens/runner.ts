@@ -1,30 +1,38 @@
-// The lens runner (DESIGN §参3, docs/tech/03 · 05): one reading = one task on the hub's own node ("local"), opened
-// offline (node adapters/offline.ts: no shell, no files, no web, nothing from the machine's settings) with exactly two
-// tools, both answered here on the hub:
-//   kb_read        the job's material, read-only: job.md, self.yaml (birth methods only), lens-notes.md, the charts the
-//                  scripts made (lens/chart.ts), the skills' own text
-//   submit_reading the answer → lens.ts books it (frozen; charts frozen per profile version from what the scripts made)
-// It goes through the W4 task machinery (tasks/engine.ts TaskProfile "lens"), not a channel of its own. Local only ※:
-// the material can hold birth data and must not leave the hub's machine. Supports every local executor that declares
-// restricted offline support (`agy`, `claude`, or any node agent advertising `offline: true`), selected via
-// `models.yaml executors.lens` (`auto | agy | claude | codex | pi`).
+// The lens runner (DESIGN §参3, docs/tech/03 · 05): priority chain for deep contextual lens interpretation:
+//   1. Local offline node (`agy` / `claude` / `offline: true` adapter) → `interpretation_mode: "offline_llm"`
+//      (one task on the hub's own node "local", opened offline with only `kb_read` and `submit_reading`)
+//   2. Local loopback Ollama / OpenAI-compatible endpoint (`models.yaml local_lens.enabled && base_url && model`)
+//      → `interpretation_mode: "local_ollama"` (strict http:// loopback + DNS IP verification + redirect:"error")
+//   3. Explicit opt-in anonymized-structure cloud synthesis (`self.yaml anonymized_cloud_deep_read === true`)
+//      → `interpretation_mode: "anonymized_llm"` (abstract chart structure + redacted question ONLY, zero PII)
+//   4. Otherwise `ready()` returns an honest reason and `mode: "auto"` falls back cleanly to synchronous `local_engine`.
 import type { Db, Row } from "../db/db.ts";
 import type { TaskEngine, TaskProfile } from "../tasks/engine.ts";
 import type { NodeRegistry } from "../tasks/nodes.ts";
 import type { Hello } from "../../../protocol/node/hello.ts";
 import type { LensExecutorStatus } from "../../../protocol/api/ledgers.ts";
 import type { ToolCall, ToolCallRes } from "../../../protocol/node/v1.ts";
-import { executorsConf, harnessConf, type ExecutorChoice, type HarnessKind } from "../config/load.ts";
+import { executorsConf, harnessConf, localLensConf, peopleConf, selfLensConf, type ExecutorChoice, type HarnessKind } from "../config/load.ts";
+import { ownerName } from "../ledgers/conf.ts";
 import { log } from "../log.ts";
+import { openaiChatUrl } from "../proxy.ts";
+import { jsonOf, type TierCall } from "../triage/complete.ts";
 import { chartFiles, kbFiles, skillFiles } from "./chart.ts";
-import { getBuiltinLensGuide } from "./engines/index.ts";
+import { getBuiltinLensGuide, type ChartData } from "./engines/index.ts";
 import type { LensAnswer, LensJob, LensRunner } from "./lens.ts";
 import { recordTrace } from "../audit/traces.ts";
+import { anonymizeChartForCloud, redactQuestionForCloud, type AnonymizedLensPayload } from "./anonymize.ts";
+import { assertLoopbackUrl, isLoopbackIp, loopbackUrlError, type LoopbackDnsLookup } from "./loopback.ts";
+
+export { anonymizeChartForCloud, redactQuestionForCloud, assertLoopbackUrl, isLoopbackIp, loopbackUrlError };
+export type { AnonymizedLensPayload, LoopbackDnsLookup };
 
 export const LENS_NODE = "local";
 /** Built-in adapters that guarantee restricted offline mode (for backwards compatibility with older nodes omitting `AgentInfo.offline`). */
 const KNOWN_OFFLINE_AGENTS = new Set(["claude", "agy"]);
 const TIMEOUT_MS = 20 * 60_000;
+const LOCAL_OLLAMA_TIMEOUT_MS = 3 * 60_000;
+const LOCAL_OLLAMA_MAX_BYTES = 4 * 1024 * 1024;
 const READ_MAX = 60_000;
 const LIVE = "('queued','running','waiting','waiting_node','interrupted')";
 
@@ -48,6 +56,24 @@ const TOOLS = [
   },
 ];
 
+const JSON_CONTRACT_INSTRUCTION = [
+  "请仅返回一个合法的 JSON 对象（不要输出多余说明），字段如下：",
+  "{",
+  '  "reading": "看法正文（写清楚排盘/卦象依据与生活对照提示，不打分、不说死、不下判词，至少 80 字）",',
+  '  "notice": ["留意点 1", "留意点 2"],',
+  '  "claims": [{ "claim": "可在约定日期回看的观察点", "revisit_at": "YYYY-MM-DD", "look_for": "到时留意什么现实信号" }]',
+  "}",
+].join("\n");
+
+const DAILY_LIUYAO_FORMAT_HINT = [
+  "这是【每日一卦 · 周易精读】，看法建议写到 800～1400 字（留意点 1～2 条，回看点 1 条），按 5 块展开：",
+  "1. 卦象总览（本卦、之卦、互卦、动爻与三才层位）；",
+  "2. 观象拆解（本卦、互卦、之卦的意象与过渡逻辑）；",
+  "3. 原文辞句与白话精讲（引述本卦/之卦卦辞与关键动爻爻辞，讲清取辞依据）；",
+  "4. 落到今天（工作、家庭、身体、心的具体留意）；",
+  "5. 今日周易小课（挑 1 个与本卦直接相关的可迁移周易基础知识）。",
+].join("\n");
+
 interface Pending { reading: number; files: Record<string, string>; keep: Record<string, string>; ok: (a: LensAnswer) => void; bad: (e: Error) => void; timer: NodeJS.Timeout; done: boolean }
 
 export interface LensRunnerDeps {
@@ -56,8 +82,15 @@ export interface LensRunnerDeps {
   nodes: Pick<NodeRegistry, "online" | "acceptsWork" | "helloOf">;
   plugin?: string;
   timeoutMs?: number;
+  localTimeoutMs?: number;
   /** tests: the scripts' part (default lens/chart.ts) */
   charts?: typeof chartFiles;
+  /** Optional chat-tier completion for explicit opt-in anonymized cloud synthesis (`self.yaml anonymized_cloud_deep_read: true`). */
+  cloudComplete?: TierCall;
+  /** Optional fetch override for tests (loopback Ollama HTTP requests). */
+  fetch?: typeof fetch;
+  /** Optional dns.lookup override for tests (assertLoopbackUrl). */
+  dnsLookup?: LoopbackDnsLookup;
 }
 
 const PREFACE = [
@@ -71,6 +104,54 @@ const PREFACE = [
 function supportsOffline(a: { kind: string; offline?: boolean }): boolean {
   if (typeof a.offline === "boolean") return a.offline;
   return KNOWN_OFFLINE_AGENTS.has(a.kind);
+}
+
+function parseJsonAnswer(text: string): Record<string, unknown> {
+  // Strip optional reasoning model <think>...</think> wrappers before extracting JSON
+  const cleaned = text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+  const parsed = jsonOf(cleaned);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("模型返回不是合法的镜头 JSON 对象");
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function normalizeLensAnswer(raw: unknown, mode: string, keepFiles?: Record<string, string>): LensAnswer {
+  const obj = typeof raw === "string"
+    ? parseJsonAnswer(raw)
+    : (raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : null);
+  if (!obj || typeof obj.reading !== "string" || obj.reading.trim().length < 20) {
+    throw new Error("模型未交回有效的看法正文（reading 至少 20 字）");
+  }
+  const notice = Array.isArray(obj.notice) ? obj.notice.map(String).filter((x) => x.trim()) : [];
+  const claims = Array.isArray(obj.claims)
+    ? (obj.claims as unknown[])
+        .filter((c): c is { claim: string; revisit_at?: string; look_for?: string } =>
+          Boolean(c && typeof c === "object" && typeof (c as { claim?: unknown }).claim === "string"))
+        .map((c) => ({
+          claim: c.claim,
+          ...(typeof c.revisit_at === "string" ? { revisit_at: c.revisit_at } : {}),
+          ...(typeof c.look_for === "string" ? { look_for: c.look_for } : {}),
+        }))
+    : [];
+  return {
+    reading: obj.reading.trim(),
+    notice,
+    claims,
+    ...(keepFiles && Object.keys(keepFiles).length ? { keep_files: keepFiles } : {}),
+    interpretation_mode: mode,
+  };
+}
+
+function parseStoredChartData(raw: unknown): ChartData | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed = JSON.parse(raw) as { kind?: unknown } | null;
+    if (parsed && (parsed.kind === "bazi" || parsed.kind === "ziwei" || parsed.kind === "liuyao")) {
+      return parsed as ChartData;
+    }
+  } catch { /* ignore */ }
+  return null;
 }
 
 /**
@@ -139,7 +220,9 @@ export function nodeLensRunner(d: LensRunnerDeps): {
 } {
   const pending = new Map<string, Pending>();
   const timeoutMs = d.timeoutMs ?? TIMEOUT_MS;
+  const localTimeoutMs = d.localTimeoutMs ?? LOCAL_OLLAMA_TIMEOUT_MS;
   const charts = d.charts ?? chartFiles;
+  const fetchFn = d.fetch ?? fetch;
 
   const finish = (task: string, f: (p: Pending) => void) => {
     const p = pending.get(task);
@@ -174,6 +257,7 @@ export function nodeLensRunner(d: LensRunnerDeps): {
           claims: Array.isArray(args.claims) ? args.claims as LensAnswer["claims"] : [],
           // only what the scripts made is frozen, never a file the model wrote
           ...(Object.keys(p.keep).length ? { keep_files: p.keep } : {}),
+          interpretation_mode: "offline_llm",
         };
         finish(String(task.id), (x) => x.ok(a));
         return { text: "收到了，已经写进解读账本。这次就到这里，不用再做别的。" };
@@ -188,14 +272,217 @@ export function nodeLensRunner(d: LensRunnerDeps): {
   };
   d.engine.registerProfile("lens", profile);
 
-  const status = (): LensExecutorStatus => {
+  const offlineNodeStatus = (): LensExecutorStatus => {
     const configured = executorsConf().lens;
     if (!d.nodes.online(LENS_NODE)) return { configured, active: null, ready: false, reason: "本机节点不在线" };
     if (!d.nodes.acceptsWork(LENS_NODE)) return { configured, active: null, ready: false, reason: "本机节点版本太旧，要先升级" };
     return resolveLensExecutor(d.nodes.helloOf(LENS_NODE));
   };
 
+  /**
+   * Priority chain:
+   *   1. Local offline node (agy / claude) → offline_llm
+   *   2. Local loopback Ollama/OpenAI-compatible endpoint → local_ollama
+   *   3. Explicit opt-in anonymized-structure cloud synthesis → anonymized_llm
+   *   4. Not ready (returns honest reason; mode="auto" falls back cleanly to local_engine)
+   */
+  const status = (): LensExecutorStatus => {
+    const offline = offlineNodeStatus();
+    if (offline.ready && offline.active) return offline;
+
+    const ll = localLensConf();
+    let localLensErr: string | null = null;
+    if (ll.enabled) {
+      if (!ll.base_url || !ll.model) {
+        localLensErr = "已开启本地回环镜头模型，但尚未填全 base_url 与 model";
+      } else {
+        localLensErr = loopbackUrlError(ll.base_url);
+        if (!localLensErr) {
+          return { configured: offline.configured, active: "local_ollama", ready: true, reason: null };
+        }
+      }
+    }
+
+    if (selfLensConf().anonymized_cloud_deep_read === true && d.cloudComplete) {
+      return { configured: offline.configured, active: "anonymized_llm", ready: true, reason: null };
+    }
+
+    const reason = localLensErr
+      ? `${offline.reason ?? "本机断网执行器未就绪"}；${localLensErr}`
+      : offline.reason;
+    return { configured: offline.configured, active: null, ready: false, reason };
+  };
+
   const ready = (): string | null => status().reason;
+
+  async function runLocalOllama(job: LensJob, t0: number): Promise<LensAnswer> {
+    const ll = localLensConf();
+    if (!ll.enabled || !ll.base_url || !ll.model) {
+      throw new Error("本地回环镜头模型未启用或未填全 base_url 与 model");
+    }
+    const validatedUrl = await assertLoopbackUrl(ll.base_url, { lookup: d.dnsLookup });
+    const readingId = job.reading.id;
+    const traceId = `lens:${readingId}`;
+
+    const made = await charts(job, d.plugin ? { plugin: d.plugin, allowBuiltinFallback: true } : {});
+    const guide = getBuiltinLensGuide(job.lens, job.method) ?? "";
+    const sf = skillFiles(job.skills, d.plugin);
+    const skillText = Object.entries(sf)
+      .slice(0, 4)
+      .map(([k, v]) => `### ${k}\n${v.slice(0, 8000)}`)
+      .join("\n\n");
+
+    const chartSections = Object.entries({ ...job.files, ...made.files })
+      .filter(([k]) => k !== "lens-notes.md")
+      .slice(0, 8)
+      .map(([k, v]) => `### ${k}\n${v.slice(0, 16_000)}`)
+      .join("\n\n");
+
+    const systemPrompt = [
+      guide,
+      skillText,
+      JSON_CONTRACT_INSTRUCTION,
+    ].filter(Boolean).join("\n\n");
+
+    const userPrompt = [
+      job.prompt,
+      chartSections ? `## 排盘与材料\n${chartSections}` : "",
+      job.files["lens-notes.md"] ? `## 镜头历史笔记（lens-notes.md）\n${job.files["lens-notes.md"].slice(0, 8000)}` : "",
+    ].filter(Boolean).join("\n\n");
+
+    const chatUrl = openaiChatUrl(`${validatedUrl.origin}${validatedUrl.pathname}`);
+    recordTrace(d.db, {
+      trace_id: traceId,
+      category: "lens",
+      actor: "local_ollama",
+      stage: "dispatch",
+      status: "running",
+      summary: `镜头解读 #${readingId} 已派发至本机回环模型 ${ll.model}`,
+      duration_ms: Date.now() - t0,
+      refs: [`reading:${readingId}`],
+      detail: { model: ll.model, origin: validatedUrl.origin, loopback: true },
+    });
+    log("lens", "local_ollama", { reading: readingId, model: ll.model, origin: validatedUrl.origin });
+
+    const res = await fetchFn(chatUrl, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(localTimeoutMs),
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: ll.model,
+        stream: false,
+        temperature: 0.4,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+      }),
+    });
+    if (!res.ok) throw new Error(`本地回环模型返回 HTTP ${res.status}`);
+    const rawText = await res.text();
+    if (rawText.length > LOCAL_OLLAMA_MAX_BYTES) throw new Error("本地回环模型返回内容过大");
+    let body: { choices?: Array<{ message?: { content?: unknown } }> };
+    try {
+      body = JSON.parse(rawText) as { choices?: Array<{ message?: { content?: unknown } }> };
+    } catch {
+      throw new Error("本地回环模型未返回合法 JSON 响应");
+    }
+    const rawContent = body?.choices?.[0]?.message?.content;
+    const content = typeof rawContent === "string"
+      ? rawContent
+      : Array.isArray(rawContent)
+        ? rawContent.map((part: unknown) => {
+            if (typeof part === "string") return part;
+            if (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string") {
+              return (part as { text: string }).text;
+            }
+            return "";
+          }).join("\n")
+        : "";
+    if (!content.trim()) throw new Error("本地回环模型未返回正文内容");
+    return normalizeLensAnswer(content, "local_ollama", made.charts);
+  }
+
+  async function runAnonymizedCloud(job: LensJob, t0: number): Promise<LensAnswer> {
+    if (selfLensConf().anonymized_cloud_deep_read !== true || !d.cloudComplete) {
+      throw new Error("脱敏盘面云端深度解读未开启或主模型不可用");
+    }
+    const readingId = job.reading.id;
+    const traceId = `lens:${readingId}`;
+
+    // Resolve structured ChartData purely locally; NEVER forward job.prompt, job.files, self.yaml, or lens-notes.md!
+    let chartData = parseStoredChartData(job.reading.chart_data_json);
+    let keepFiles: Record<string, string> | undefined;
+    const needsBirthFreeze = job.lens === "bazi" || (job.lens === "ziwei" && job.method !== "zhanbu");
+    const hasFrozen = Object.keys(job.files).some((k) => k.startsWith("charts/"));
+    if (!chartData || (needsBirthFreeze && !hasFrozen)) {
+      const made = await charts(job, d.plugin ? { plugin: d.plugin, allowBuiltinFallback: true } : {});
+      if (Object.keys(made.charts).length) keepFiles = made.charts;
+      if (!chartData) {
+        const jsonCandidate = made.files["charts/chart.json"] ?? made.files["cast.json"] ?? made.files["event/chart.json"];
+        chartData = parseStoredChartData(jsonCandidate);
+      }
+    }
+    if (!chartData) {
+      throw new Error("缺少结构化盘面数据，无法执行脱敏云端深度解读");
+    }
+
+    const ownerNames = [ownerName(), peopleConf().owner?.name]
+      .filter((n): n is string => typeof n === "string" && n.trim().length >= 2 && n.trim() !== "我");
+    const birthRaw = selfLensConf().birth as { place?: unknown; date?: unknown; time?: unknown } | null;
+    const extraPlaces = typeof birthRaw?.place === "string" && birthRaw.place.trim() ? [birthRaw.place.trim()] : [];
+    const extraDates = [birthRaw?.date, birthRaw?.time].filter((v): v is string => typeof v === "string" && v.trim().length >= 4);
+    const anonymized = anonymizeChartForCloud(chartData, String(job.reading.question ?? ""), ownerNames, {
+      places: extraPlaces,
+      dates: extraDates,
+    });
+
+    const guide = getBuiltinLensGuide(job.lens, job.method) ?? "";
+    const horizonFormat = job.reading.horizon === "day" && job.lens === "liuyao"
+      ? DAILY_LIUYAO_FORMAT_HINT
+      : job.reading.horizon === "day"
+        ? "当日看法尽量凝练：看法 300 字以内，留意点 1 条，回看点最多 1 条。"
+        : job.reading.horizon === "week"
+          ? "本周看法控制在 600 字以内，留意点最多 2 条，回看点最多 2 条。"
+          : "";
+
+    const systemPrompt = [
+      guide,
+      "【隐私说明】下方仅提供已剥离生辰、出生地、姓名与自省笔记的纯抽象盘面结构，请仅据此做温和、平实、可对照生活的深度结构解读。",
+      horizonFormat,
+      JSON_CONTRACT_INSTRUCTION,
+    ].filter(Boolean).join("\n\n");
+
+    const userPrompt = [
+      `镜头：${job.lens} · 方法：${job.method}`,
+      "以下是脱敏后的抽象盘面结构与脱敏问题（JSON）：",
+      JSON.stringify(anonymized, null, 2),
+    ].join("\n\n");
+
+    recordTrace(d.db, {
+      trace_id: traceId,
+      category: "lens",
+      actor: "anonymized_llm",
+      stage: "dispatch",
+      status: "running",
+      summary: `镜头解读 #${readingId} 已脱敏派发至主模型（chat 档）深度综合`,
+      duration_ms: Date.now() - t0,
+      refs: [`reading:${readingId}`],
+      detail: { anonymized: true, tier: "chat", lens: job.lens, method: job.method },
+    });
+    log("lens", "anonymized_llm", { reading: readingId, lens: job.lens, method: job.method });
+
+    const answer = await d.cloudComplete({
+      tier: "chat",
+      system: systemPrompt,
+      user: userPrompt,
+      maxTokens: 3000,
+      json: true,
+      requester: "lens:anonymized",
+    });
+    return normalizeLensAnswer(answer, "anonymized_llm", keepFiles);
+  }
 
   const run: LensRunner = async (job: LensJob) => {
     const t0 = Date.now();
@@ -218,6 +505,14 @@ export function nodeLensRunner(d: LensRunnerDeps): {
       });
       throw new Error(reason);
     }
+
+    if (st.active === "local_ollama") {
+      return await runLocalOllama(job, t0);
+    }
+    if (st.active === "anonymized_llm") {
+      return await runAnonymizedCloud(job, t0);
+    }
+
     const chosen = st.active;
     const made = await charts(job, d.plugin ? { plugin: d.plugin, allowBuiltinFallback: true } : {});
     const sf = skillFiles(job.skills, d.plugin);

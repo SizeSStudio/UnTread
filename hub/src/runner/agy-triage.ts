@@ -198,7 +198,9 @@ export function agyComplete(pool: AgyTriagePool, timeoutMs = 120_000): TierCall 
         ? cfg.tier_models[o.tier] || cfg.triage_model || "gemini-4-hydrogen-low"
         : o.tier === "work"
           ? cfg.tier_models.work || "gemini-4-carbon-medium"
-          : cfg.tier_models.expert || `${cfg.model || "gemini-4-neon"}-high`;
+          : o.tier === "chat"
+            ? cfg.tier_models.chat || `${cfg.model || "gemini-4-neon"}-${cfg.thought_level || "high"}`
+            : cfg.tier_models.expert || `${cfg.model || "gemini-4-neon"}-high`;
     const text = await pool.prompt(model, composePrompt(o.system, o.user, o.json), timeoutMs);
     log("agy-triage", "completed", { tier: o.tier, model, requester: o.requester ?? "triage", chars: text.length });
     return o.json === false ? text : jsonOf(text);

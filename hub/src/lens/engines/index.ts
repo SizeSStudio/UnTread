@@ -103,8 +103,14 @@ export {
 
 export {
   buildFirstImpressionMirror,
+  buildMirrorGuidance,
   interpretChart,
   type InterpretOptions,
+  type MirrorFeedbackInput,
+  type MirrorGuidance,
+  type MirrorPracticeSuggestionData,
+  type MirrorVoicePrefId,
+  type MirrorVoiceSuggestionData,
 } from "./interpret.ts";
 
 export {
