@@ -1,15 +1,45 @@
 import { useMemo, useState } from 'react'
 import type { Crosscheck, Outlook, Reading } from '../../../../../protocol/api/entities.ts'
+import { sourceSlotName } from '../../../../shared/src/w5/labels.ts'
 import { Icon } from '../../lib/icons.tsx'
 import { fmtTime } from '../../lib/runtime.tsx'
-import type { InspectorSelection } from '../../lib/workbench.ts'
+import { localDateStr, type InspectorSelection } from '../../lib/workbench.ts'
+import '../../styles/lens-reflect.css'
+import {
+  formatReadingLensMethod,
+  formatReadingStatusLabel,
+  hasDueRevisit,
+  interpretationModeShortTag,
+  summarizeChartData,
+} from './lens-reflect-helpers.ts'
 
-const SOURCE_SLOT_ZH: Record<string, string> = {
+export const SOURCE_SLOT_ZH: Readonly<Record<string, string>> = {
+  ai: sourceSlotName('ai') || '模型判断',
   facts: '事实痕迹',
   lens: '镜头读盘',
   body: '身体节律',
   others: '他人反馈',
   mine: '我的原话',
+}
+
+function LockGlyph() {
+  return (
+    <svg
+      width={11}
+      height={11}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      style={{ display: 'block', flexShrink: 0 }}
+    >
+      <rect x="4" y="11" width="16" height="10" rx="2" />
+      <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+    </svg>
+  )
 }
 
 export function OutlooksAndCrosschecksSection({
@@ -18,14 +48,17 @@ export function OutlooksAndCrosschecksSection({
   readings,
   selection,
   onSelect,
+  today,
 }: {
   allOutlooks: Outlook[]
   crosschecks: Crosscheck[]
   readings: Reading[]
   selection: InspectorSelection
   onSelect: (sel: InspectorSelection) => void
+  today?: string
 }) {
   const [horizon, setHorizon] = useState<'all' | 'day' | 'week' | 'month'>('all')
+  const effectiveToday = today ?? localDateStr(0)
 
   const outlooks = useMemo(
     () => allOutlooks.filter((o) => horizon === 'all' || o.horizon === horizon),
@@ -126,7 +159,7 @@ export function OutlooksAndCrosschecksSection({
                         key={s.slot}
                         className="px-1.5 py-0.5 rounded-[var(--r-micro)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 text-xs text-[var(--ink-secondary)]"
                       >
-                        {SOURCE_SLOT_ZH[s.slot] ?? s.slot}
+                        {SOURCE_SLOT_ZH[s.slot] ?? sourceSlotName(s.slot) ?? s.slot}
                         {s.refs.length > 0 ? ` (${s.refs.length})` : ''}
                       </span>
                     ))}
@@ -179,22 +212,68 @@ export function OutlooksAndCrosschecksSection({
 
             {readings.slice(0, 8).map((r) => {
               const selected = selection?.kind === 'reading' && selection.id === r.id
+              const lensMethodText = formatReadingLensMethod(r)
+              const chartSummary = summarizeChartData(r.chart_data)
+              const modeShort = interpretationModeShortTag(r.interpretation_mode)
+              const isFrozen = Boolean(r.frozen_hash?.trim())
+              const isDue = hasDueRevisit(r, effectiveToday)
               return (
                 <button
                   key={`rd-${r.id}`}
                   type="button"
+                  data-testid={`reading-row-${r.id}`}
                   onClick={() => onSelect({ kind: 'reading', id: r.id })}
                   className={`ut-card ut-card-hover p-3.5 text-left flex items-center justify-between gap-3 ${
                     selected ? 'border-[var(--accent)] ring-1 ring-[var(--accent)]/30' : ''
                   }`}
                 >
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 text-xs text-[var(--ink-tertiary)]">
-                      <span className="font-medium text-[var(--ink-secondary)]">{r.lens_name || r.lens}</span>
-                      <span>· {r.status}</span>
-                      <span className="ut-num">{fmtTime(r.ts)}</span>
+                  <div className="min-w-0 flex-1 flex flex-col gap-1.5">
+                    <div className="ut-reading-meta-strip">
+                      <span className="ut-reading-lens-tag" data-testid="reading-lens-method">
+                        {lensMethodText}
+                      </span>
+                      {chartSummary ? (
+                        <span
+                          className="ut-reading-chart-chip"
+                          data-testid="reading-chart-summary"
+                          title={chartSummary}
+                        >
+                          {chartSummary}
+                        </span>
+                      ) : null}
+                      {isFrozen ? (
+                        <span
+                          className="ut-reading-lock-pill"
+                          data-testid="reading-frozen-pill"
+                          title={`原文已冻结 #${r.frozen_hash!.slice(0, 8)}`}
+                        >
+                          <LockGlyph />
+                          <span>已冻结</span>
+                        </span>
+                      ) : null}
+                      {modeShort ? (
+                        <span
+                          className="ut-reading-mode-tag"
+                          data-mode={r.interpretation_mode}
+                          data-testid="reading-mode-tag"
+                        >
+                          {modeShort}
+                        </span>
+                      ) : null}
+                      {isDue ? (
+                        <span className="ut-reading-due-badge" data-testid="reading-due-badge">
+                          待回看
+                        </span>
+                      ) : null}
+                      {r.status !== 'done' ? (
+                        <span className="text-[var(--ink-tertiary)]">· {formatReadingStatusLabel(r.status)}</span>
+                      ) : null}
+                      {r.revisits.length > 0 ? (
+                        <span className="text-[var(--ink-tertiary)]">· 已回看 {r.revisits.length}</span>
+                      ) : null}
+                      <span className="ml-auto ut-num">{fmtTime(r.ts)}</span>
                     </div>
-                    <div className="text-[13.5px] font-medium text-[var(--ink-primary)] truncate mt-0.5">
+                    <div className="text-[13.5px] font-medium text-[var(--ink-primary)] truncate">
                       {r.question || r.period || `读盘 #${r.id}`}
                     </div>
                   </div>
