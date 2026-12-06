@@ -9,21 +9,24 @@ import { useEntity } from '../../store/hooks.ts'
 import { refToInspectorSelection } from '../../components/DisagreementsSection.tsx'
 import {
   formatFrozenSeal,
-  formatInterpretationLabel,
   LensChartCard,
 } from '../../components/lens/index.ts'
+import { ShareLensCardModal } from '../../components/lens/ShareLensCardModal.tsx'
 import { Icon } from '../../lib/icons.tsx'
 import { fmtTime, RefusalBanner, useTarget } from '../../lib/runtime.tsx'
 import { localDateStr, type InspectorSelection } from '../../lib/workbench.ts'
 import { Markdown } from '../../render/Markdown.tsx'
 import '../../styles/lens-reflect.css'
+import '../../styles/matter-flows.css'
 import {
   buildClaimRevisitPayload,
   buildCrosscheckPayloadFromReading,
   CLAIM_FEELING_OPTIONS,
   formatReadingLensMethod,
   formatRevisitFeelingLabel,
+  interpretationModeBadge,
   isClaimDue,
+  latestRevisitNoteForShare,
   revisitsForClaim,
   sortRevisitsChronological,
   type ClaimFeeling,
@@ -121,12 +124,14 @@ export function ReflectInspector({
   onSelect,
   today,
   initialCrosscheckOpen = false,
+  initialShareOpen = false,
 }: {
   kind: 'crosscheck' | 'reading' | 'outlook' | 'review'
   id: string
   onSelect: (sel: InspectorSelection) => void
   today?: string
   initialCrosscheckOpen?: boolean
+  initialShareOpen?: boolean
 }) {
   const cc = useEntity(store, 'crosscheck', kind === 'crosscheck' ? id : undefined)?.data
   const rd = useEntity(store, 'reading', kind === 'reading' ? id : undefined)?.data
@@ -139,6 +144,7 @@ export function ReflectInspector({
   const [note, setNote] = useState('')
   const [claimNotes, setClaimNotes] = useState<Record<number, string>>({})
   const [openClaimNoteIdx, setOpenClaimNoteIdx] = useState<number | null>(null)
+  const [shareOpen, setShareOpen] = useState(initialShareOpen)
 
   const [ccOpen, setCcOpen] = useState(initialCrosscheckOpen)
   const [ccQuestion, setCcQuestion] = useState('')
@@ -155,13 +161,14 @@ export function ReflectInspector({
     setNote('')
     setClaimNotes({})
     setOpenClaimNoteIdx(null)
+    setShareOpen(initialShareOpen)
     setCcOpen(initialCrosscheckOpen)
     setCcQuestion('')
     setCcFacts('')
     setCcAgreements('')
     setCcDivergences('')
     setCcCreatedId(null)
-  }, [kind, id, initialCrosscheckOpen])
+  }, [kind, id, initialCrosscheckOpen, initialShareOpen])
 
   const submitFeeling = async () => {
     if (kind === 'crosscheck' && cc) {
@@ -224,6 +231,11 @@ export function ReflectInspector({
 
   const sortedRevisits = useMemo(
     () => (rd ? sortRevisitsChronological(rd.revisits) : []),
+    [rd],
+  )
+
+  const latestRevisitNote = useMemo(
+    () => (rd ? latestRevisitNoteForShare(rd.revisits) : null),
     [rd],
   )
 
@@ -320,20 +332,35 @@ export function ReflectInspector({
   if (kind === 'reading' && rd) {
     const lensMethodText = formatReadingLensMethod(rd)
     const sealText = formatFrozenSeal(rd.frozen_hash)
-    const modeLabel = formatInterpretationLabel(rd.interpretation_mode)
+    const modeBadge = interpretationModeBadge(rd.interpretation_mode)
+    const modeDisplayText =
+      modeBadge?.mode === 'local_ollama' || modeBadge?.mode === 'anonymized_llm'
+        ? modeBadge.shortLabel
+        : modeBadge?.label ?? null
 
     return (
       <div className="flex flex-col gap-3.5" data-testid="inspector-reading-pane">
-        {/* Reading header + verification seal & interpretation mode */}
+        {/* Reading header + verification seal, interpretation mode & privacy-safe share button */}
         <div className="flex flex-col gap-1.5">
-          <div className="text-xs text-[var(--ink-tertiary)] flex items-center gap-1.5 flex-wrap">
-            <span className="font-medium text-[var(--ink-secondary)]">{lensMethodText}</span>
-            <span>· {rd.period || fmtTime(rd.ts)}</span>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="text-xs text-[var(--ink-tertiary)] flex items-center gap-1.5 flex-wrap">
+              <span className="font-medium text-[var(--ink-secondary)]">{lensMethodText}</span>
+              <span>· {rd.period || fmtTime(rd.ts)}</span>
+            </div>
+            <button
+              type="button"
+              data-testid="inspector-share-card-btn"
+              onClick={() => setShareOpen(true)}
+              className="ut-inspector-share-btn"
+            >
+              <Icon name="image" size={12} />
+              <span>导出脱敏分享图</span>
+            </button>
           </div>
           <h3 className="text-[15px] font-semibold leading-snug text-[var(--ink-primary)]">
             {rd.question || '冻结读盘记录'}
           </h3>
-          {(sealText || modeLabel) ? (
+          {(sealText || modeDisplayText) ? (
             <div className="ut-inspector-seal-bar" data-testid="inspector-seal-bar">
               {sealText ? (
                 <span className="ut-inspector-seal" data-testid="inspector-frozen-seal">
@@ -341,13 +368,15 @@ export function ReflectInspector({
                   <span>{sealText}</span>
                 </span>
               ) : null}
-              {modeLabel ? (
+              {modeDisplayText && modeBadge ? (
                 <span
                   className="ut-reading-mode-tag"
-                  data-mode={rd.interpretation_mode}
+                  data-mode={modeBadge.mode}
+                  data-short-label={modeBadge.shortLabel}
+                  title={modeBadge.label}
                   data-testid="inspector-mode-pill"
                 >
-                  {modeLabel}
+                  {modeDisplayText}
                 </span>
               ) : null}
             </div>
@@ -611,6 +640,17 @@ export function ReflectInspector({
             </div>
           ) : null}
         </div>
+
+        <ShareLensCardModal
+          open={shareOpen}
+          onClose={() => setShareOpen(false)}
+          chart={rd.chart_data ?? null}
+          title={lensMethodText}
+          question={rd.question}
+          notices={rd.notice}
+          frozenHash={rd.frozen_hash}
+          revisitNote={latestRevisitNote}
+        />
       </div>
     )
   }

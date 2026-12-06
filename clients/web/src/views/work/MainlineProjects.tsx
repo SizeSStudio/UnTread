@@ -13,6 +13,7 @@ import {
 } from '../../lib/matter-detail.ts'
 import { fmtTime } from '../../lib/runtime.tsx'
 import type { InspectorSelection } from '../../lib/workbench.ts'
+import { MatterLaunchDrawer } from './MatterLaunchDrawer.tsx'
 
 const domainOf = (m: Matter): 'work' | 'personal' => (m.domain === 'personal' ? 'personal' : 'work')
 const titleOf = (m: Matter) => m.title || `事项 #${m.id}`
@@ -87,6 +88,7 @@ export function MainlineProjects({
   onSelect,
   onNewMatterThread,
   onReloadAll,
+  onOpenLaunchDrawer,
 }: {
   matters: Matter[]
   threads: Thread[]
@@ -96,10 +98,12 @@ export function MainlineProjects({
   onSelect: (sel: InspectorSelection) => void
   onNewMatterThread?: (matterId: number, domain: 'work' | 'personal') => void
   onReloadAll: () => void
+  onOpenLaunchDrawer?: () => void
 }) {
   const { projects, loose } = useMemo(() => groupMattersByMainline(matters, threads), [matters, threads])
   const [expanded, setExpanded] = useState<Record<string, boolean>>({})
   const [creatingIn, setCreatingIn] = useState<string | null>(null)   // mainline id, or 'new' for a new mainline
+  const [localLaunchOpen, setLocalLaunchOpen] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
   const [err, setErr] = useState<string | null>(null)
 
@@ -155,17 +159,28 @@ export function MainlineProjects({
         <div className="text-xs font-medium text-[var(--ink-secondary)]">
           主线 <span className="text-[11px] text-[var(--ink-tertiary)] ut-num">· {projects.length}</span>
         </div>
-        {creatingIn === 'new' ? null : (
+        <div className="flex items-center gap-1">
           <button
             type="button"
-            data-testid="mainline-new"
-            onClick={() => setCreatingIn('new')}
-            className="ut-btn-ghost px-2 py-0.5 text-[11px] inline-flex items-center gap-1"
+            data-testid="mainline-launch-new"
+            onClick={() => (onOpenLaunchDrawer ? onOpenLaunchDrawer() : setLocalLaunchOpen(true))}
+            className="ut-btn-ghost px-2 py-0.5 text-[11px] text-[var(--accent)] hover:bg-[var(--accent-soft)] inline-flex items-center gap-1"
           >
-            <Icon name="plus" size={11} />
-            <span>新建主线</span>
+            <Icon name="sparkle" size={11} />
+            <span>起局新建</span>
           </button>
-        )}
+          {creatingIn === 'new' ? null : (
+            <button
+              type="button"
+              data-testid="mainline-new"
+              onClick={() => setCreatingIn('new')}
+              className="ut-btn-ghost px-2 py-0.5 text-[11px] inline-flex items-center gap-1"
+            >
+              <Icon name="plus" size={11} />
+              <span>新建主线</span>
+            </button>
+          )}
+        </div>
       </div>
       {creatingIn === 'new' ? (
         <InlineCreate
@@ -345,6 +360,18 @@ export function MainlineProjects({
             )
           })}
         </section>
+      ) : null}
+
+      {!onOpenLaunchDrawer ? (
+        <MatterLaunchDrawer
+          open={localLaunchOpen}
+          onClose={() => setLocalLaunchOpen(false)}
+          onCreated={() => onReloadAll()}
+          onOpenMatter={(id) => {
+            if (onOpenMatter) onOpenMatter(id)
+            else onSelect({ kind: 'matter', id })
+          }}
+        />
       ) : null}
     </div>
   )

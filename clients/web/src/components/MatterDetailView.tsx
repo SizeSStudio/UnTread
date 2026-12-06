@@ -26,6 +26,7 @@ import { ApprovalCard } from './ApprovalCard.tsx'
 import { CompactDispatchBar } from './CompactDispatchBar.tsx'
 import { KbBindingBar, MatterTimeline } from './MatterTimeline.tsx'
 import { StatusPill } from './ui.tsx'
+import { MatterClosureDrawer } from '../views/work/MatterClosureDrawer.tsx'
 
 export type MatterDetailViewProps = {
   matterId: string
@@ -58,6 +59,7 @@ export function MatterDetailView({
   const [renaming, setRenaming] = useState(false)
   const [titleDraft, setTitleDraft] = useState('')
   const [dispatchOpen, setDispatchOpen] = useState(false)
+  const [closureOpen, setClosureOpen] = useState(false)
   const [timelineTick, setTimelineTick] = useState(0)
   const [kbBindings, setKbBindings] = useState<MatterTimelineRes['bindings']>([])
 
@@ -86,6 +88,7 @@ export function MatterDetailView({
   useEffect(() => {
     setRenaming(false)
     setDispatchOpen(false)
+    setClosureOpen(false)
     setKbBindings([])
     setMatterCue('')
     setMindCue('')
@@ -555,7 +558,17 @@ export function MatterDetailView({
               </div>
 
               <div className="pt-3 border-t border-[var(--border-subtle)] flex flex-col gap-2">
-                <div className="text-xs font-medium text-[var(--ink-tertiary)]">这件事的状态</div>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-medium text-[var(--ink-tertiary)]">这件事的状态</div>
+                  <button
+                    type="button"
+                    data-testid="matter-closure-open"
+                    onClick={() => setClosureOpen(true)}
+                    className="px-2 py-0.5 rounded-[var(--r-btn)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent)] hover:text-[var(--accent)] text-[11.5px] font-medium text-[var(--ink-secondary)] transition-colors"
+                  >
+                    事收复盘
+                  </button>
+                </div>
                 <div className="grid grid-cols-3 gap-1.5">
                   <button
                     type="button"
@@ -778,6 +791,23 @@ export function MatterDetailView({
           </aside>
         </div>
       </div>
+
+      <MatterClosureDrawer
+        open={closureOpen}
+        matter={matter}
+        childMatterIds={childIds}
+        events={mergedEvents}
+        recentNotes={recentReflections}
+        onClose={() => setClosureOpen(false)}
+        onCompleted={() => {
+          setClosureOpen(false)
+          handleRefreshAll()
+        }}
+        onSelectReading={(readingId) => {
+          setClosureOpen(false)
+          onSelect({ kind: 'reading', id: readingId })
+        }}
+      />
     </div>
   )
 }
