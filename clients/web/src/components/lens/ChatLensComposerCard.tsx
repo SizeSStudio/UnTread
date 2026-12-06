@@ -107,10 +107,23 @@ export function ChatLensComposerCard({
   const liveReading = useEntity(store, 'reading', readingSnapshot?.id)?.data
   const activeReading = liveReading ?? readingSnapshot
 
-  // Sync external slash invocations cleanly
+  // Sync external slash invocations cleanly without clobbering initialReading on mount
+  const prevInitialRef = useRef({ tab: initialTab, question: initialQuestion })
   useEffect(() => {
+    const prev = prevInitialRef.current
+    if (prev.tab === initialTab && prev.question === initialQuestion) return
+    prevInitialRef.current = { tab: initialTab, question: initialQuestion }
     setTab(initialTab)
     if (initialQuestion) setQuestion(initialQuestion)
+    setReadingSnapshot(null)
+    setDuzePrompt(null)
+    setCastErr(null)
+    setChangedBecause('')
+    setAnimateCast(false)
+    setCrosscheckOpen(false)
+    setCrosscheckSavedId(null)
+    setCrosscheckErr(null)
+    setPreviewErr(null)
   }, [initialTab, initialQuestion])
 
   // Escape closes card cleanly (never interrupting IME composition)

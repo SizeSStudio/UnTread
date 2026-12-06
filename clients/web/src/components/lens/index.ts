@@ -31,6 +31,7 @@ export {
   formatReadingChatPrompt,
   isDuplicateCastError,
   mergeBirthIntoProfileValues,
+  normalizeProfileValuesForSave,
   parseLensSlashInput,
   parseManualLongitude,
   parseManualTimezone,

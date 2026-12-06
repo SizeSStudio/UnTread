@@ -301,6 +301,44 @@ export function mergeBirthIntoProfileValues(
   }
 }
 
+function hasMeaningfulBirthValue(v: unknown): boolean {
+  if (v === undefined || v === null) return false
+  if (typeof v === 'string') return v.trim().length > 0
+  if (typeof v === 'number') return Number.isFinite(v)
+  if (typeof v === 'boolean') return v === true
+  return true
+}
+
+/**
+ * Normalize `/api/v1/self/profile` values before calling `w5.saveProfile`.
+ * When saving a brand-new `self.yaml` (no prior `birth` block) where the user filled
+ * date/time/city without clicking the already-selected calendar ("公历") or gender ("女")
+ * segmented controls, ensure `birth.calendar` and `birth.gender` are filled from
+ * `extractBirthDraft` so Hub validation does not reject with 422 "排盘需要性别".
+ * Leaves lenses-only or empty `birth` saves untouched.
+ */
+export function normalizeProfileValuesForSave(values: unknown): unknown {
+  if (!isRecord(values) || !isRecord(values.birth)) return values
+  const rawBirth = values.birth
+  if (!Object.values(rawBirth).some(hasMeaningfulBirthValue)) return values
+
+  const draft = extractBirthDraft(values)
+  const nextBirth: Record<string, unknown> = { ...rawBirth }
+  if (nextBirth.calendar !== 'solar' && nextBirth.calendar !== 'lunar') {
+    nextBirth.calendar = draft.calendar
+  }
+  if (nextBirth.gender !== 'female' && nextBirth.gender !== 'male') {
+    nextBirth.gender = draft.gender
+  }
+  if (nextBirth.calendar !== 'lunar') {
+    delete nextBirth.leap_month
+  }
+  return {
+    ...values,
+    birth: nextBirth,
+  }
+}
+
 // ── Reading & Chart Summary Helpers ───────────────────────────────────────────────────────────────────────────
 
 export function extractReadingFromBody(body: unknown): { reading: Reading | null; seq?: number } {

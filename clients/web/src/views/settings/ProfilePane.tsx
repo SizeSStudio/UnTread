@@ -12,6 +12,7 @@ import {
   ShichenPicker,
   ZiweiChartCard,
   extractBirthDraft,
+  normalizeProfileValuesForSave,
 } from '../../components/lens/index.ts'
 import {
   EmptyCard,
@@ -126,13 +127,14 @@ export function ProfilePane({
   }
 
   const doSave = async (kind: ProfileTab, values: unknown, ack?: string[]) => {
+    const payload = kind === 'birth' ? normalizeProfileValuesForSave(values) : values
     setSaving(true)
     setLocalErr(null)
     setFieldErrors([])
     const r =
       kind === 'identity'
-        ? await w5.saveConfigForm('people.yaml', values, peopleForm?.hash ?? '', ack)
-        : await w5.saveProfile(values, profileForm?.hash ?? '', ack)
+        ? await w5.saveConfigForm('people.yaml', payload, peopleForm?.hash ?? '', ack)
+        : await w5.saveProfile(payload, profileForm?.hash ?? '', ack)
     setSaving(false)
 
     const targetKey = kind === 'identity' ? 'config:people.yaml' : 'profile'
@@ -160,7 +162,7 @@ export function ProfilePane({
     if (body?.need_ack?.length) {
       const stale = writes.refusal(targetKey)
       if (stale) writes.dismiss(stale.id)
-      setPendingAck({ kind, keys: body.need_ack, values })
+      setPendingAck({ kind, keys: body.need_ack, values: payload })
       return
     }
     if (body?.errors?.length) setFieldErrors(body.errors)
@@ -375,6 +377,7 @@ export function ProfilePane({
                             <div className="flex items-center gap-3 flex-wrap">
                               <SegmentedControl<'solar' | 'lunar'>
                                 value={bDraft.calendar}
+                                disabled={readonly}
                                 onChange={(cal) => {
                                   setProfileValues((cur: unknown) => {
                                     let next = setAt(cur, ['birth', 'calendar'], cal)
@@ -408,6 +411,7 @@ export function ProfilePane({
                             <span className="text-xs font-medium text-[var(--ink-secondary)]">性别</span>
                             <SegmentedControl<'female' | 'male'>
                               value={bDraft.gender}
+                              disabled={readonly}
                               onChange={(g) => updateBirthField('gender', g)}
                               options={[
                                 { value: 'female', label: '女' },

@@ -29,6 +29,7 @@ import {
   formatReadingChatPrompt,
   isDuplicateCastError,
   mergeBirthIntoProfileValues,
+  normalizeProfileValuesForSave,
   parseLensSlashInput,
   parseManualLongitude,
   parseManualTimezone,
@@ -412,6 +413,62 @@ describe('Chat lens slash parsing, revisit dates, 渎则不告 detection, and Ci
     assert.ok(validateInlineBirthDraft(missingPlace)?.includes('城市'))
   })
 
+  it('normalizeProfileValuesForSave preserves visually selected gender/calendar on brand-new self.yaml without injecting empty birth', () => {
+    // Brand-new self.yaml: user filled date/time/city without clicking already-selected "女"/"公历"
+    const brandNew = normalizeProfileValuesForSave({
+      birth: {
+        date: '2030-03-15',
+        time: '09:30',
+        place: '杭州',
+        longitude: 120.155,
+        timezone: 8,
+      },
+      lenses: { liuyao: { enabled: true } },
+    }) as { birth?: Record<string, unknown>; lenses?: Record<string, unknown> }
+    assert.equal(brandNew.birth?.gender, 'female')
+    assert.equal(brandNew.birth?.calendar, 'solar')
+    assert.equal(brandNew.birth?.date, '2030-03-15')
+    assert.equal(brandNew.birth?.longitude, 120.155)
+    assert.deepEqual(brandNew.lenses, { liuyao: { enabled: true } })
+
+    // Explicit male + lunar + leap_month remain intact
+    const explicitLunar = normalizeProfileValuesForSave({
+      birth: {
+        calendar: 'lunar',
+        leap_month: true,
+        gender: 'male',
+        date: '2030-02-12',
+        time: '09:30',
+        place: '杭州',
+        longitude: 120.155,
+        timezone: 8,
+      },
+    }) as { birth?: Record<string, unknown> }
+    assert.equal(explicitLunar.birth?.calendar, 'lunar')
+    assert.equal(explicitLunar.birth?.leap_month, true)
+    assert.equal(explicitLunar.birth?.gender, 'male')
+
+    // Defaulting to solar strips any stray leap_month flag
+    const strayLeap = normalizeProfileValuesForSave({
+      birth: {
+        date: '2030-03-15',
+        time: '09:30',
+        leap_month: true,
+        longitude: 0,
+        timezone: 0,
+      },
+    }) as { birth?: Record<string, unknown> }
+    assert.equal(strayLeap.birth?.calendar, 'solar')
+    assert.equal(strayLeap.birth?.gender, 'female')
+    assert.equal('leap_month' in (strayLeap.birth ?? {}), false)
+
+    // Lenses-only save (no birth block) or all-empty birth object stays untouched
+    const lensesOnly = { lenses: { bazi: { enabled: false } } }
+    assert.deepEqual(normalizeProfileValuesForSave(lensesOnly), lensesOnly)
+    const emptyBirth = { birth: { date: undefined, time: '' }, lenses: { bazi: { enabled: false } } }
+    assert.deepEqual(normalizeProfileValuesForSave(emptyBirth), emptyBirth)
+  })
+
   it('reading summary, extraction, and chat prompt helpers produce clean grounded text', () => {
     const extracted = extractReadingFromBody({ seq: 42, reading: FICTIONAL_READING })
     assert.equal(extracted.seq, 42)
@@ -760,17 +817,27 @@ describe('Strict CSP, reduced-motion, and Chat/Profile wiring guardrails (Issue 
     assert.ok(mirrorCard.includes('w5.submitMirrorFeedback('))
     assert.ok(mirrorCard.includes('fetchMirror('))
 
-    // ChatLensComposerCard API wiring (askReading + previewLens + createCrosscheck + reduced motion)
+    // ChatLensComposerCard API wiring (askReading + previewLens + createCrosscheck + reduced motion + prop-change reset)
     assert.ok(lensComposer.includes('w5.askReading('))
     assert.ok(lensComposer.includes('previewLens('))
     assert.ok(lensComposer.includes('w5.createCrosscheck('))
     assert.ok(lensComposer.includes('prefersReducedMotion()'))
+    assert.ok(
+      lensComposer.includes('prevInitialRef') &&
+        lensComposer.includes('setReadingSnapshot(null)') &&
+        lensComposer.includes('setDuzePrompt(null)') &&
+        lensComposer.includes('setCastErr(null)'),
+      'ChatLensComposerCard must clear stale reading/duze/error state when slash props change while open',
+    )
 
-    // ProfilePane CityPicker + ShichenPicker + previewLens verification preview
+    // ProfilePane CityPicker + ShichenPicker + previewLens + brand-new birth normalization + readonly SegmentedControls
     assert.ok(profilePane.includes('<CityPicker'))
     assert.ok(profilePane.includes('<ShichenPicker'))
     assert.ok(profilePane.includes('previewLens('))
     assert.ok(profilePane.includes('<BaziChartCard') && profilePane.includes('<ZiweiChartCard'))
     assert.ok(profilePane.includes('w5.saveProfile('))
+    assert.ok(profilePane.includes('normalizeProfileValuesForSave('))
+    const readonlySegMatches = profilePane.match(/<SegmentedControl<[^>]+>\s+value=\{bDraft\.(?:calendar|gender)\}\s+disabled=\{readonly\}/g) ?? []
+    assert.equal(readonlySegMatches.length, 2, 'both calendar and gender SegmentedControls must receive disabled={readonly}')
   })
 })
