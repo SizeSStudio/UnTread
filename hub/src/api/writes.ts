@@ -328,8 +328,9 @@ export function writeRoutes(d: WriteDeps): { method: Req["method"]; path: string
     const ahead = db.one<{ n: number }>("SELECT COUNT(*) AS n FROM inbox WHERE lane = ? AND status = 'received' AND kind != 'command' AND id < ?", lane, Number(r.id))!.n;
     const queued = r.status === "received" && (!!d.runs?.activeRun(lane) || ahead > 0);
     if (fresh) log("api", "message from a client", { lane, input: r.id });
-    // seq only for the write that made it: a resend that hit the inbox key wrote nothing
-    return { status: 200, body: { input: inputView(r), queued, ahead } satisfies MessageRes, ...(fresh ? { seq: headSeq(db) } : {}) };
+    // Always return headSeq(db) — including on idempotent retries — so clients hold their `op:<id>` optimistic
+    // overlay until the stream has delivered both the real input row and the thread's last_item_at update.
+    return { status: 200, body: { input: inputView(r), queued, ahead } satisfies MessageRes, seq: headSeq(db) };
   }
 }
 

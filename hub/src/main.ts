@@ -489,9 +489,9 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
       }
 
       const token = issueToken(db, { run_id: roomRunId, tier, requester: "room" });
-      wakeCtx.onSteer(async (steerBriefing, steerMessage) => {
-        await runner.steer(roomLane, steerBriefing, steerMessage.seq);
-      });
+      wakeCtx.onSteer((steerBriefing, steerMessage) =>
+        runner.steer(roomLane, steerBriefing, steerMessage.seq),
+      );
 
       const turn = { channel: "client", surface: "room", lane: roomLane, src: "owner@client" };
       const toolCtx: ToolCtx = {
@@ -645,6 +645,7 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
     link.stopRun = (run, lane) => { if (dispatcher.activeRun(lane) === run) dispatcher.stopLane(lane); };
     // before anything can take new rows: what the last process left half done (§底1.2)
     dispatcher.recover();
+    rooms.recover();
     await node.listen(h.node);
     opened.push(node);
     // channels before the outbox drains: a row for a channel that isn't registered yet would be marked unrouted

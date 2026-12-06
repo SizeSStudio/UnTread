@@ -116,7 +116,7 @@ test("offline retry: a message resent with its op id is one input; another text 
   const again = await s.api.dispatch(req("POST", `/api/v1/threads/${t.id}/messages`, { text: "帮我看看下周的安排" }, op), CLIENT);
   assert.equal(again.status, 200);
   assert.equal(MessageRes.parse(again.body).input.id, m.input.id);
-  assert.equal(again.seq, undefined, "a resend wrote nothing");
+  assert.equal(again.seq, first.seq, "a resend still carries the input's change_log seq so clients don't drop op:<id> early");
   assert.equal(s.db.one<{ n: number }>("SELECT COUNT(*) AS n FROM inbox WHERE lane = ?", t.lane)!.n, 1);
   assert.equal(s.db.one<{ n: number }>("SELECT COUNT(*) AS n FROM messages WHERE lane = ?", t.lane)!.n, 1);
   assert.equal((await s.api.dispatch(req("POST", `/api/v1/threads/${t.id}/messages`, { text: "别的话" }, op), CLIENT)).status, 409);

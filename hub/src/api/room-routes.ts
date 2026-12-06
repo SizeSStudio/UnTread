@@ -192,6 +192,7 @@ export function roomRoutes(d: { db: Db; rooms: RoomService }): RoomRoute[] {
           try {
             const posted = await rooms.postMessage(m[1]!, {
               ...b,
+              ...(typeof req.client_op_id === "string" ? { client_op_id: req.client_op_id } : {}),
               author_kind: "owner",
               author_id: c.device_id === "cli" ? "owner@cli" : `device:${c.device_id}`,
               author_label: "Owner",

@@ -8,8 +8,10 @@ import { z } from "zod";
 import { AgentProbe } from "../node/hello.ts";
 import { PlanStep, PlanStepStatus } from "../plan.ts";
 import { Ease, Read } from "./push.ts";
+import { Room } from "./rooms.ts";
+import { Artifact } from "./artifacts.ts";
 
-export { PlanStep, PlanStepStatus };
+export { PlanStep, PlanStepStatus, Room, Artifact };
 
 const ms = z.number().int();
 const text = z.string();
@@ -831,6 +833,8 @@ export const W5_ENTITY_NAMES = Object.keys(W5_ENTITY_DATA) as W5EntityName[];
 export const ENTITY_DATA = {
   ...BASE_ENTITY_DATA,
   ...W5_ENTITY_DATA,
+  room: Room,
+  artifact: Artifact,
 } as const;
 export type EntityName = keyof typeof ENTITY_DATA;
 export const ENTITY_NAMES = Object.keys(ENTITY_DATA) as EntityName[];

@@ -169,6 +169,7 @@ export class Pump {
     for (const s of [...this.#streams.values()]) {
       try { this.#serve(s, cache, now); } catch (e) {
         log("api", "stream failed", { err: String((e as Error)?.message ?? e).slice(0, 200) });
+        this.#safeSend(s.conn, { t: "reset" });
         this.#streams.delete(s.conn);
       }
     }

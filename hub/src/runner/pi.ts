@@ -417,6 +417,7 @@ export class PiRunner implements Runner {
     let error: string | undefined;
     let aborted = false;
     let full = "";
+    const carriedUndelivered: number[] = [];
     let live: Live = { session, steered: [] };
 
     const executeAttempt = async () => {
@@ -464,6 +465,13 @@ export class PiRunner implements Runner {
     // If the provider rejected the transcript with HTTP 400 before emitting any text, repair JSONL and retry once.
     const currentFile = session.sessionFile ?? o.session_ref;
     if (!aborted && error && !full.trim() && isTranscript400Error(error) && currentFile && existsSync(currentFile)) {
+      // Preserve attempt-1 steers still sitting in session 1's queue before disposing it.
+      try {
+        const prevLeft = session.clearQueue().steering.length;
+        if (prevLeft > 0) carriedUndelivered.push(...live.steered.slice(-prevLeft));
+      } catch {
+        carriedUndelivered.push(...live.steered);
+      }
       session.dispose();
       const rep = repairSessionJsonl(currentFile);
       if (rep) {
@@ -489,7 +497,8 @@ export class PiRunner implements Runner {
 
     // steers still queued when the prompt ended were never seen by the model: FIFO, so they are the last ones
     const left = session.clearQueue().steering.length;
-    const undelivered = left > 0 ? live.steered.slice(-left) : [];
+    const attemptUndelivered = left > 0 ? live.steered.slice(-left) : [];
+    const undelivered = [...carriedUndelivered, ...attemptUndelivered];
     const output = session.getLastAssistantText() ?? "";
     const session_ref = session.sessionFile ?? o.session_ref ?? "";
     if (session_ref) this.#lastSessionRef.set(o.lane, session_ref);

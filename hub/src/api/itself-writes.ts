@@ -315,14 +315,32 @@ export function itselfWriteRoutes(d: ItselfWriteDeps): { method: Req["method"]; 
 
     { method: "POST", path: "/api/v1/proposals/(\\d{1,15})/decide", fn: (req, c, m) => withOp(db, c, req, "proposal.decide", () => {
       const b = parse(ProposalDecideReq, req.body);
-      if (!b) return bad("body: { action: approve|reject|rollback, note? }");
+      if (!b) return bad("body: { action: approve|reject|rollback, note?, draft_version? }");
+      const rawBody = req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : undefined;
+      let explicitDraftVersion: number | undefined;
+      if (rawBody && rawBody.draft_version !== undefined) {
+        const v = rawBody.draft_version;
+        if (typeof v !== "number" || !Number.isInteger(v) || v < 1) {
+          return bad("draft_version must be a positive integer");
+        }
+        explicitDraftVersion = v;
+      }
       const id = Number(m[1]);
       const p = db.one<Row>("SELECT * FROM proposals WHERE id = ?", id);
       if (!p) return bad("没有这条提案", 404);
       // on a card: the card's own decide (first answer from any end wins; the close hook moves the proposals)
       if (b.action !== "rollback" && p.status === "proposed" && p.approval_id != null) {
         const aid = Number(p.approval_id);
-        const res = decide(db, aid, { decision: b.action, by: { kind: "device", device_id: c.device_id, role: c.role }, ...(b.note ? { note: b.note } : {}) });
+        const card = db.one<{ draft_version: number }>("SELECT draft_version FROM approvals WHERE id = ?", aid);
+        const draftVersion = explicitDraftVersion ?? (card ? Number(card.draft_version) : undefined);
+        const res = decide(db, aid, {
+          decision: b.action,
+          by: { kind: "device", device_id: c.device_id, role: c.role },
+          ...(draftVersion !== undefined ? { draft_version: draftVersion } : {}),
+          ...(b.note ? { note: b.note } : {}),
+        });
         if (!res.ok) return { status: STATUS[res.code], body: { error: res.error, proposal: proposalOut(id) } };
         const dis = b.action === "reject" ? db.one<Row>("SELECT * FROM dismissals WHERE kind = 'proposal' AND ref = ?", `proposal:${id}`) : undefined;
         return { status: 200, body: { proposal: proposalOut(id), ...(dis ? { dismissal: dismissalView(dis) } : {}) } };
@@ -369,8 +387,19 @@ export function itselfWriteRoutes(d: ItselfWriteDeps): { method: Req["method"]; 
 
     { method: "POST", path: `/api/v1/config/${CONFIG_FILE}/rollback`, fn: (req, c, m) => withOpAsync(db, c, req, "config.rollback", () => cfg(async () => {
       const b = parse(ConfigRollbackReq, req.body);
-      if (!b) return bad("body: { sha, ack? }");
-      const r = await rollbackTo(db, m[1]!, b, ctx(c));
+      if (!b) return bad("body: { sha, ack?, hash? }");
+      const rawBody = req.body && typeof req.body === "object" && !Array.isArray(req.body)
+        ? (req.body as Record<string, unknown>)
+        : undefined;
+      const rawHash = rawBody?.expectedHash ?? rawBody?.hash;
+      let expectedHash: string | undefined;
+      if (rawHash !== undefined) {
+        if (typeof rawHash !== "string" || rawHash.length < 1 || rawHash.length > 100) {
+          return bad("hash must be a non-empty string (1–100 chars)");
+        }
+        expectedHash = rawHash;
+      }
+      const r = await rollbackTo(db, m[1]!, { ...b, ...(expectedHash !== undefined ? { expectedHash } : {}) }, ctx(c));
       if (r.ok && m[1] === "models.yaml") void kickLens();
       return saved(r, (x) => x);
     })) },

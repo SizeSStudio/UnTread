@@ -377,6 +377,7 @@ export class ArtifactService {
         taskId,
         now,
       );
+      this.#db.emit("artifact", artId);
       return artId;
     });
 
@@ -401,6 +402,7 @@ export class ArtifactService {
     if (sets.length > 0) {
       this.#db.tx(() => {
         this.#db.run(`UPDATE artifacts SET ${sets.join(", ")} WHERE id = ?`, ...params, existing.id);
+        this.#db.emit("artifact", existing.id);
       });
     }
     return this.mustGet(existing.id);
