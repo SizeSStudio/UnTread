@@ -15,6 +15,7 @@ import {
   type FallbackCityItem,
   type ShichenOption,
 } from './helpers.ts'
+import { parseManualLongitude, parseManualTimezone } from './chat-helpers.ts'
 
 export type CitySelection = {
   place: string
@@ -254,23 +255,25 @@ export function CityPicker({
 
   const commitManualLon = (raw: string) => {
     setManualLon(raw)
-    const parsed = Number(raw)
-    if (Number.isFinite(parsed) && parsed >= -180 && parsed <= 180) {
-      const tzVal = Number.isFinite(Number(manualTz)) ? Math.trunc(Number(manualTz)) : timezone
+    const parsed = parseManualLongitude(raw)
+    if (parsed !== null) {
+      const tzVal = parseManualTimezone(manualTz, timezone)
       onChange({
         place: query.trim() || place || '自定义坐标',
         longitude: parsed,
-        timezone: Math.max(-12, Math.min(14, tzVal)),
+        timezone: tzVal,
       })
     }
   }
 
   const commitManualTz = (raw: string) => {
     setManualTz(raw)
-    const parsed = Number(raw)
+    const trimmed = raw.trim()
+    if (!trimmed) return
+    const parsed = Number(trimmed)
     if (Number.isInteger(parsed) && parsed >= -12 && parsed <= 14) {
-      const lonVal = Number(manualLon)
-      if (Number.isFinite(lonVal) && lonVal >= -180 && lonVal <= 180) {
+      const lonVal = parseManualLongitude(manualLon)
+      if (lonVal !== null) {
         onChange({
           place: query.trim() || place || '自定义坐标',
           longitude: lonVal,

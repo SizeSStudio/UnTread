@@ -1,9 +1,18 @@
 import { useEffect, useMemo, useState } from 'react'
 import type { z } from 'zod'
 import type { FormFieldError, FormPayload } from '../../../../../protocol/api/config-form.ts'
+import type { BaziChartData, ZiweiChartData } from '../../../../../protocol/api/entities.ts'
 import type { ConfigRefused, ModelsRes } from '../../../../../protocol/api/itself.ts'
-import { w5, writes } from '../../conn/client.ts'
-import { keyPath, visible } from '../../../../shared/src/w5/form.ts'
+import { previewLens } from '../../../../shared/src/w5/fetch.ts'
+import { keyPath, setAt, visible } from '../../../../shared/src/w5/form.ts'
+import { conn, w5, writes } from '../../conn/client.ts'
+import {
+  BaziChartCard,
+  CityPicker,
+  ShichenPicker,
+  ZiweiChartCard,
+  extractBirthDraft,
+} from '../../components/lens/index.ts'
 import {
   EmptyCard,
   ModalSheet,
@@ -24,6 +33,18 @@ type ModelsData = z.infer<typeof ModelsRes>
 type ConfigRefusedData = z.infer<typeof ConfigRefused>
 
 type ProfileTab = 'identity' | 'birth'
+
+const CUSTOM_BIRTH_FIELD_KEYS = new Set([
+  'calendar',
+  'date',
+  'leap_month',
+  'time',
+  'shichen',
+  'gender',
+  'place',
+  'longitude',
+  'timezone',
+])
 
 export function ProfilePane({
   onSelectPane,
@@ -49,6 +70,11 @@ export function ProfilePane({
     keys: string[]
     values: unknown
   } | null>(null)
+  const [previewTab, setPreviewTab] = useState<'bazi' | 'ziwei'>('bazi')
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewErr, setPreviewErr] = useState<string | null>(null)
+  const [previewBazi, setPreviewBazi] = useState<BaziChartData | null>(null)
+  const [previewZiwei, setPreviewZiwei] = useState<ZiweiChartData | null>(null)
 
   useEffect(() => { if (peopleForm) { setPeopleValues(peopleForm.values); setFieldErrors([]) } }, [peopleForm])
   useEffect(() => { if (profileForm) { setProfileValues(profileForm.values); setFieldErrors([]) } }, [profileForm])
@@ -74,6 +100,31 @@ export function ProfilePane({
     return Boolean(v?.birth?.date)
   }, [profileForm])
 
+  const loadBirthPreview = async () => {
+    if (!conn.live) return
+    setPreviewLoading(true)
+    setPreviewErr(null)
+    try {
+      const [baziRes, ziweiRes] = await Promise.all([
+        previewLens(conn, { lens: 'bazi', method: 'natal' }),
+        previewLens(conn, { lens: 'ziwei', method: 'natal' }),
+      ])
+      const nextBazi = baziRes.ok && baziRes.data.chart_data.kind === 'bazi' ? baziRes.data.chart_data : null
+      const nextZiwei = ziweiRes.ok && ziweiRes.data.chart_data.kind === 'ziwei' ? ziweiRes.data.chart_data : null
+      setPreviewBazi(nextBazi)
+      setPreviewZiwei(nextZiwei)
+      if (!nextBazi && !nextZiwei) {
+        setPreviewErr((!baziRes.ok ? baziRes.error : null) || (!ziweiRes.ok ? ziweiRes.error : null) || '暂未能生成命盘预览')
+      } else if (!nextBazi && nextZiwei) {
+        setPreviewTab('ziwei')
+      }
+    } catch (e) {
+      setPreviewErr(e instanceof Error ? e.message : '加载命盘预览失败')
+    } finally {
+      setPreviewLoading(false)
+    }
+  }
+
   const doSave = async (kind: ProfileTab, values: unknown, ack?: string[]) => {
     setSaving(true)
     setLocalErr(null)
@@ -95,6 +146,7 @@ export function ProfilePane({
         toast.success('已保存身份与认人信息（people.yaml）')
       } else {
         reloadProfile()
+        void loadBirthPreview()
         // §寸7 起头: after birth info, the voice is set together next — said out loud, not skipped silently
         if (voice.confirmed) toast.success('已保存出生信息与命盘视角（仅存在主节点 self.yaml）')
         else {
@@ -296,6 +348,228 @@ export function ProfilePane({
                 (f) => !f.advanced && visible(f, activeValues, sec.fields),
               )
               if (visibleFields.length === 0) return null
+
+              const birthGroupField =
+                tab === 'birth'
+                  ? visibleFields.find((f) => f.key === 'birth' && f.type === 'group')
+                  : undefined
+
+              if (birthGroupField) {
+                const bDraft = extractBirthDraft(activeValues)
+                const readonly = Boolean(activeForm.broken)
+                const updateBirthField = (key: string, value: unknown) => {
+                  setProfileValues((cur: unknown) => setAt(cur, ['birth', key], value))
+                }
+                const extraBirthFields = (birthGroupField.fields ?? []).filter(
+                  (f) => !f.advanced && !CUSTOM_BIRTH_FIELD_KEYS.has(f.key) && visible(f, bDraft, birthGroupField.fields ?? []),
+                )
+                const birthErrors = fieldErrors.filter((e) => e.path[0] === 'birth')
+                return (
+                  <div key={sec.title} className="flex flex-col gap-5">
+                    <SettingsSection title={sec.title} description={sec.help}>
+                      <div className="p-4 flex flex-col gap-4" data-testid="profile-birth-editor">
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                          {/* Calendar + Optional Leap Month */}
+                          <div className="flex flex-col gap-1.5">
+                            <span className="text-xs font-medium text-[var(--ink-secondary)]">历法</span>
+                            <div className="flex items-center gap-3 flex-wrap">
+                              <SegmentedControl<'solar' | 'lunar'>
+                                value={bDraft.calendar}
+                                onChange={(cal) => {
+                                  setProfileValues((cur: unknown) => {
+                                    let next = setAt(cur, ['birth', 'calendar'], cal)
+                                    if (cal !== 'lunar') next = setAt(next, ['birth', 'leap_month'], undefined)
+                                    return next
+                                  })
+                                }}
+                                options={[
+                                  { value: 'solar', label: '公历' },
+                                  { value: 'lunar', label: '农历' },
+                                ]}
+                              />
+                              {bDraft.calendar === 'lunar' ? (
+                                <label className="inline-flex items-center gap-1.5 text-xs text-[var(--ink-secondary)] select-none">
+                                  <input
+                                    type="checkbox"
+                                    disabled={readonly}
+                                    data-testid="profile-birth-leap"
+                                    checked={bDraft.leap_month}
+                                    onChange={(e) => updateBirthField('leap_month', e.target.checked ? true : undefined)}
+                                    className="rounded border-[var(--border-strong)] accent-[var(--accent)]"
+                                  />
+                                  <span>闰月</span>
+                                </label>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          {/* Gender */}
+                          <div className="flex flex-col gap-1.5">
+                            <span className="text-xs font-medium text-[var(--ink-secondary)]">性别</span>
+                            <SegmentedControl<'female' | 'male'>
+                              value={bDraft.gender}
+                              onChange={(g) => updateBirthField('gender', g)}
+                              options={[
+                                { value: 'female', label: '女' },
+                                { value: 'male', label: '男' },
+                              ]}
+                            />
+                          </div>
+
+                          {/* Date */}
+                          <label className="flex flex-col gap-1.5">
+                            <span className="text-xs font-medium text-[var(--ink-secondary)]">
+                              {bDraft.calendar === 'lunar' ? '农历日期（YYYY-MM-DD）' : '出生日期'}
+                            </span>
+                            <input
+                              type={bDraft.calendar === 'lunar' ? 'text' : 'date'}
+                              disabled={readonly}
+                              data-testid="profile-birth-date"
+                              value={bDraft.date}
+                              onChange={(e) => updateBirthField('date', e.target.value || undefined)}
+                              placeholder="1990-05-09"
+                              className="px-2.5 py-1.5 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-mono ut-num text-[var(--ink-primary)] focus:outline-none focus:border-[var(--accent)]"
+                            />
+                          </label>
+
+                          {/* Time */}
+                          <label className="flex flex-col gap-1.5">
+                            <span className="text-xs font-medium text-[var(--ink-secondary)]">
+                              出生时间（24 小时制）
+                            </span>
+                            <input
+                              type="time"
+                              disabled={readonly}
+                              data-testid="profile-birth-time"
+                              value={bDraft.time}
+                              onChange={(e) => {
+                                const val = e.target.value || undefined
+                                setProfileValues((cur: unknown) => {
+                                  let next = setAt(cur, ['birth', 'time'], val)
+                                  next = setAt(next, ['birth', 'shichen'], undefined)
+                                  return next
+                                })
+                              }}
+                              className="px-2.5 py-1.5 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-mono ut-num text-[var(--ink-primary)] focus:outline-none focus:border-[var(--accent)]"
+                            />
+                          </label>
+                        </div>
+
+                        {/* Collapsible ShichenPicker */}
+                        <ShichenPicker
+                          value={bDraft.shichen}
+                          time={bDraft.time}
+                          collapsible
+                          defaultOpen={false}
+                          disabled={readonly}
+                          onChange={(sc) => {
+                            setProfileValues((cur: unknown) => {
+                              let next = setAt(cur, ['birth', 'time'], sc.midpoint)
+                              next = setAt(next, ['birth', 'shichen'], sc.shichen)
+                              return next
+                            })
+                          }}
+                        />
+
+                        {/* Searchable CityPicker replacing raw manual longitude/place friction */}
+                        <div className="flex flex-col gap-1.5">
+                          <span className="text-xs font-medium text-[var(--ink-secondary)]">
+                            出生地与真太阳时经度
+                          </span>
+                          <CityPicker
+                            place={bDraft.place}
+                            longitude={bDraft.longitude}
+                            timezone={bDraft.timezone}
+                            disabled={readonly}
+                            onChange={(city) => {
+                              setProfileValues((cur: unknown) => {
+                                let next = setAt(cur, ['birth', 'place'], city.place)
+                                next = setAt(next, ['birth', 'longitude'], city.longitude)
+                                next = setAt(next, ['birth', 'timezone'], city.timezone)
+                                return next
+                              })
+                            }}
+                          />
+                        </div>
+
+                        {birthErrors.length > 0 ? (
+                          <div className="flex flex-col gap-1">
+                            {birthErrors.map((err) => (
+                              <div key={`${err.path.join('.')}-${err.message}`} className="text-xs text-[var(--status-danger)]">
+                                {err.message}
+                              </div>
+                            ))}
+                          </div>
+                        ) : null}
+
+                        {extraBirthFields.map((f) => (
+                          <FormFieldRenderer
+                            key={f.key}
+                            field={f}
+                            path={['birth', ...keyPath(f)]}
+                            rootValues={activeValues}
+                            setRootValues={setActiveValues}
+                            contextOptions={activeForm.context.options}
+                            errors={fieldErrors}
+                            showAdvanced={false}
+                            readonly={readonly}
+                          />
+                        ))}
+                      </div>
+                    </SettingsSection>
+
+                    {/* Compact instant Bazi / Ziwei verification preview via previewLens */}
+                    {(previewBazi || previewZiwei || previewLoading || previewErr || birthReady) ? (
+                      <SettingsSection
+                        title="命盘核对预览"
+                        description="保存出生信息后立即用内置排盘引擎核对真太阳时、四柱与十二宫（只读预览，不写入解读账本）。"
+                      >
+                        <div className="p-4 flex flex-col gap-3" data-testid="profile-birth-preview">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            {(previewBazi || previewZiwei) ? (
+                              <SegmentedControl<'bazi' | 'ziwei'>
+                                value={previewTab}
+                                onChange={setPreviewTab}
+                                options={[
+                                  { value: 'bazi', label: '八字四柱' },
+                                  { value: 'ziwei', label: '紫微十二宫' },
+                                ]}
+                              />
+                            ) : (
+                              <span className="text-xs text-[var(--ink-secondary)]">
+                                保存出生信息后自动刷新，也可手动核对当前已保存档案的排盘。
+                              </span>
+                            )}
+                            <button
+                              type="button"
+                              disabled={previewLoading}
+                              data-testid="profile-preview-refresh"
+                              onClick={() => void loadBirthPreview()}
+                              className="ut-btn-sec px-2.5 py-1 text-xs inline-flex items-center gap-1 shrink-0"
+                            >
+                              <Icon name="refresh" size={11} />
+                              <span>{previewLoading ? '排盘中…' : previewBazi || previewZiwei ? '刷新预览' : '预览当前命盘'}</span>
+                            </button>
+                          </div>
+
+                          {previewErr ? (
+                            <div className="text-xs text-[var(--status-danger)]">{previewErr}</div>
+                          ) : null}
+
+                          {previewTab === 'ziwei' && previewZiwei ? (
+                            <ZiweiChartCard chart={previewZiwei} compact />
+                          ) : previewBazi ? (
+                            <BaziChartCard chart={previewBazi} compact />
+                          ) : previewZiwei ? (
+                            <ZiweiChartCard chart={previewZiwei} compact />
+                          ) : null}
+                        </div>
+                      </SettingsSection>
+                    ) : null}
+                  </div>
+                )
+              }
+
               const singleStructured =
                 visibleFields.length === 1 &&
                 (visibleFields[0]!.type === 'group' ||

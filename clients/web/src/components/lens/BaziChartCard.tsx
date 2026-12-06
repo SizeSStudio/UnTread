@@ -240,27 +240,31 @@ export function BaziChartCard({
               {chart.dayun.map((d, idx) => {
                 const isSelected = selectedDayunIdx === idx
                 return (
-                  <button
+                  <div
                     key={`${d.startYear}-${d.stem}${d.branch}-${idx}`}
-                    type="button"
                     role="listitem"
-                    aria-pressed={isSelected}
-                    data-active={d.active ? 'true' : 'false'}
-                    data-selected={isSelected ? 'true' : 'false'}
-                    data-testid={`bazi-dayun-item-${idx}`}
-                    onClick={() => setSelectedDayunIdx((cur) => (cur === idx ? null : idx))}
-                    className="ut-bazi-dayun-item"
+                    className="shrink-0 flex"
                   >
-                    <span className="ut-bazi-dayun-age">{d.startAge}–{d.endAge}岁</span>
-                    <span className="ut-bazi-dayun-gz">
-                      {d.stem}
-                      {d.branch}
-                    </span>
-                    <span className="ut-bazi-dayun-god">
-                      {d.tenGod}
-                      {d.active ? ' · 当运' : ''}
-                    </span>
-                  </button>
+                    <button
+                      type="button"
+                      aria-pressed={isSelected}
+                      data-active={d.active ? 'true' : 'false'}
+                      data-selected={isSelected ? 'true' : 'false'}
+                      data-testid={`bazi-dayun-item-${idx}`}
+                      onClick={() => setSelectedDayunIdx((cur) => (cur === idx ? null : idx))}
+                      className="ut-bazi-dayun-item"
+                    >
+                      <span className="ut-bazi-dayun-age">{d.startAge}–{d.endAge}岁</span>
+                      <span className="ut-bazi-dayun-gz">
+                        {d.stem}
+                        {d.branch}
+                      </span>
+                      <span className="ut-bazi-dayun-god">
+                        {d.tenGod}
+                        {d.active ? ' · 当运' : ''}
+                      </span>
+                    </button>
+                  </div>
                 )
               })}
             </div>
