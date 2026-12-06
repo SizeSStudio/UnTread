@@ -16,7 +16,7 @@ import type { FormField, FormPayload, FormSpec } from "../../../protocol/api/con
 import { run } from "../db/ambient.ts";
 import type { Db } from "../db/db.ts";
 import { configDir } from "../config/load.ts";
-import { CITIES } from "../config/birth.ts";
+import { CITIES, SHICHEN_OPTIONS, resolveCity, resolveShichen } from "../config/birth.ts";
 import { mergeDraft, renderYaml } from "../config/form.ts";
 import { ConfigError, configHistory, readConfigFile, saveConfigText, type Source } from "../config/write.ts";
 import { home } from "../home.ts";
@@ -49,16 +49,19 @@ export function profileSpec(): FormSpec {
   return {
     file: FILE, title: "出生信息与镜头", summary: "只给你自己看（§读5.1）。改动是一次 git 提交，可以回滚；改动记录里只写改了几行。",
     sections: [
-      { title: "出生信息", help: "紫微这类镜头排盘要用。六爻不需要。", fields: [{ key: "birth", type: "group", label: "出生信息", fields: [
+      { title: "出生信息", help: "八字、紫微这类镜头排盘要用。六爻与紫占不需要。", fields: [{ key: "birth", type: "group", label: "出生信息", fields: [
         { key: "calendar", type: "segment", label: "历法", default: "solar", options: [{ value: "solar", label: "公历" }, { value: "lunar", label: "农历" }] },
         { key: "date", type: "text", label: "日期", placeholder: "1990-05-09", pattern: "^\\d{4}-\\d{2}-\\d{2}$", patternHint: "写成 1990-05-09" },
         { key: "leap_month", type: "bool", label: "闰月", showIf: { key: "calendar", in: ["lunar"] } },
-        { key: "time", type: "time", label: "时间", help: "24 小时制，比如 09:40。", placeholder: "09:40" },
+        { key: "time", type: "time", label: "时间", help: "24 小时制，比如 09:40；不确定时可改选下方时辰。", placeholder: "09:40" },
         { key: "gender", type: "segment", label: "性别", options: [{ value: "female", label: "女" }, { value: "male", label: "男" }] },
         { key: "place", type: "select", label: "出生地", help: "选城市会自动填经度和时区；不在列表里就直接写，再填经度。", open: true,
           options: CITIES.map((c) => ({ value: c.name, label: c.name })) },
         { key: "longitude", type: "number", label: "经度", help: "真太阳时要用。", min: -180, max: 180, advanced: true },
         { key: "timezone", type: "number", label: "时区", help: "-12 到 14 的整数；不填按出生地默认。", min: -12, max: 14, integer: true, advanced: true },
+        { key: "shichen", type: "select", label: "时辰", help: "记不清精确分钟时可选十二时辰，按该时辰中点排盘。", advanced: true,
+          options: SHICHEN_OPTIONS.map((s) => ({ value: s.id, label: `${s.label}（${s.range}）` })) },
+        { key: "birth_time_uncertain", type: "bool", label: "出生时间不确定", help: "勾选后可用时辰或正午 12:00 兜底排盘。", advanced: true },
       ] }] },
       { title: "镜头", fields: [{ key: "lenses", type: "group", label: "镜头", fields: Object.keys(LENSES).map(lensField) }] },
     ],
@@ -88,7 +91,7 @@ export async function profileForm(): Promise<FormPayload> {
 function fillCity(after: Obj, draft: unknown) {
   const d = isObj(draft) && isObj(draft.birth) ? draft.birth : undefined, b = after.birth;
   if (!d || !isObj(b) || !("place" in d)) return;
-  const city = CITIES.find((c) => c.name === b.place);
+  const city = resolveCity(typeof b.place === "string" ? b.place : undefined);
   if (!city) return;
   if (!("longitude" in d)) b.longitude = city.lon;
   if (!("timezone" in d)) { if (city.tz === undefined) delete b.timezone; else b.timezone = city.tz; }
@@ -102,7 +105,14 @@ export async function saveProfileForm(db: Db, req: { values: unknown; hash: stri
   if (broken) throw new ConfigError("self.yaml 现在解析不了，先在原文里修好", 422);
   const after = mergeDraft(profileSpec(), before, req.values);
   fillCity(after, req.values);
-  if (isObj(after.birth) && after.birth.calendar !== "lunar") delete after.birth.leap_month;
+  if (isObj(after.birth)) {
+    if (after.birth.calendar !== "lunar") delete after.birth.leap_month;
+    if (after.birth.shichen === "") delete after.birth.shichen;
+    else if (typeof after.birth.shichen === "string") {
+      const sc = resolveShichen(after.birth.shichen);
+      if (sc) after.birth.shichen = sc.id;
+    }
+  }
   let text: string;
   try { text = renderYaml(cur.text, before, after); } catch (e) { throw new ConfigError(String((e as Error)?.message ?? e)); }
   const r = await saveConfigText(db, FILE, text, req.hash, { source: o.source, actor: o.actor, what: "profile" });

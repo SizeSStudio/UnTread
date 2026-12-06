@@ -10,7 +10,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { LensExecutorStatus } from "../../../protocol/api/ledgers.ts";
+import type { Lens as LensInfo, LensExecutorStatus } from "../../../protocol/api/ledgers.ts";
 import { all, db, emit, one, run } from "../db/ambient.ts";
 import { selfLensConf } from "../config/load.ts";
 import { birthReady, chartInput, type Birth } from "../config/birth.ts";
@@ -25,41 +25,54 @@ import { addFollowup, OWNER_LANE, ownerTurn } from "../timers/schedule.ts";
 import { inNightWindow, nightEnd } from "../push/queue.ts";
 import { isoWeek, monthOf, periodOk, today } from "../ledgers/life.ts";
 import { ownerName } from "../ledgers/conf.ts";
-import { setLensNames } from "../api/ledger-views.ts";
+import { setLensMethodNames, setLensNames } from "../api/ledger-views.ts";
 import { latestTraceStep, recordTraceAmbient } from "../audit/traces.ts";
+import { computeLensChart } from "./chart.ts";
+import { interpretChart, type LiuyaoChartData } from "./engines/index.ts";
 
 type Row = Record<string, any>;
 const JOB_RETRY_HOURS = 12, RETRY_MS = 30 * 60_000;
 
-interface LensDef { zh: string; skills: string[]; methods: Record<string, { zh: string; birth: boolean; horizon?: string }> }
+interface LensMethodDef { label: string; zh: string; birth: boolean; horizon?: "day" | "week" | "month" | "year" }
+interface LensDef { zh: string; builtin: boolean; skills: string[]; methods: Record<string, LensMethodDef> }
 export const LENSES: Record<string, LensDef> = {
-  ziwei: {
-    zh: "紫微", skills: ["sbot-lens:ziwei-chart", "sbot-lens:ziwei-natal", "sbot-lens:ziwei-zhanbu"],
+  bazi: {
+    zh: "八字", builtin: true, skills: ["sbot-lens:bazi-chart"],
     methods: {
-      natal: { zh: "本命盘：围绕一个问题看本命", birth: true },
-      month: { zh: "流月：这个月的留意点（月前瞻用）", birth: true, horizon: "month" },
-      zhanbu: { zh: "紫占：用起念时间看一件具体的事", birth: false },
+      natal: { label: "四柱本命", zh: "四柱本命：看原局底色、五行平衡与当前大运", birth: true },
+      year: { label: "流年运势", zh: "流年运势：看这一年的干支互动与主线节奏", birth: true, horizon: "year" },
+      month: { label: "流月运势", zh: "流月运势：看当月节气切换后的短期节奏", birth: true, horizon: "month" },
+      day: { label: "日运", zh: "日运：结合原局看今天的节奏留意", birth: true, horizon: "day" },
+    },
+  },
+  ziwei: {
+    zh: "紫微", builtin: true, skills: ["sbot-lens:ziwei-chart", "sbot-lens:ziwei-natal", "sbot-lens:ziwei-zhanbu"],
+    methods: {
+      natal: { label: "本命盘", zh: "本命盘：围绕一个问题看本命", birth: true },
+      month: { label: "流月盘", zh: "流月：这个月的留意点（月前瞻用）", birth: true, horizon: "month" },
+      zhanbu: { label: "紫占", zh: "紫占：用起念时间看一件具体的事", birth: false },
     },
   },
   liuyao: {
-    zh: "六爻", skills: ["sbot-lens:liuyao-guanxiang"],
+    zh: "六爻", builtin: true, skills: ["sbot-lens:liuyao-guanxiang"],
     methods: {
-      cast: { zh: "观象系辞：为一件具体的事起卦", birth: false },
-      day: { zh: "日运：为这一天起一卦", birth: false, horizon: "day" },
-      week: { zh: "周运：为这一周起一卦", birth: false, horizon: "week" },
-      month: { zh: "月运：为这个月起一卦", birth: false, horizon: "month" },
+      cast: { label: "观象系辞", zh: "观象系辞：为一件具体的事起卦", birth: false },
+      day: { label: "日运", zh: "日运：为这一天起一卦", birth: false, horizon: "day" },
+      week: { label: "周运", zh: "周运：为这一周起一卦", birth: false, horizon: "week" },
+      month: { label: "月运", zh: "月运：为这个月起一卦", birth: false, horizon: "month" },
     },
   },
 };
 setLensNames((id) => LENSES[id]?.zh ?? (id === "agent" ? "只看事实" : null));
+setLensMethodNames((lens, method) => LENSES[lens]?.methods[method]?.label ?? null);
 
 /** how the 六爻 script may cast (methods that need nothing from me); dayan is the skill's own default */
 export const CAST_METHODS: Record<string, string> = { dayan: "大衍筮法", coins: "三钱法", time: "时间起卦", random: "程序随机" };
-const HORIZON_ZH: Record<string, string> = { day: "当日", week: "本周", month: "本月" };
+const HORIZON_ZH: Record<string, string> = { day: "当日", week: "本周", month: "本月", year: "本年" };
 /** 渎则不告: one per matter unless the matter itself changed. Routine period casts have their own one-per-period rule. */
 const ONE_PER_MATTER = new Set(["liuyao:cast", "ziwei:zhanbu"]);
 /** the method a lens uses when asked without one: the per-matter / per-question one */
-const DEFAULT_METHOD: Record<string, string> = { ziwei: "zhanbu", liuyao: "cast" };
+const DEFAULT_METHOD: Record<string, string> = { bazi: "natal", ziwei: "zhanbu", liuyao: "cast" };
 
 // ───────────── the runner (injected) ─────────────
 
@@ -105,13 +118,29 @@ export function profileVersion(lens: string, method: string): string {
   return `${lens}-${h.slice(0, 10)}`;
 }
 
+export type ReadingMode = "auto" | "llm" | "instant";
+
 export interface ReadingRequest {
   lens: string; method?: string; question: string; horizon?: string | null; period?: string | null; matterId?: number | null;
+  castMethod?: string; mode?: ReadingMode; revisitAt?: string;
   changedBecause?: string; originLane?: string; originTurn?: string | null; requestedBy: "job" | "owner" | "agent";
 }
 
 /** A user-facing refusal (400 on the api, the tool's answer to the model). */
 export class LensRefused extends Error {}
+
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const YEAR_PERIOD = /^\d{4}$/;
+const validHorizonPeriod = (horizon: string, period: string) =>
+  horizon === "year" ? YEAR_PERIOD.test(period) : periodOk(horizon, period);
+
+function targetDateForPeriod(horizon: string | null, period: string | null): string | undefined {
+  if (!period) return undefined;
+  if (horizon === "day" && DATE.test(period)) return period;
+  if (horizon === "month" && /^\d{4}-\d{2}$/.test(period)) return `${period}-15`;
+  if (horizon === "year" && YEAR_PERIOD.test(period)) return `${period}-06-15`;
+  return undefined;
+}
 
 export function requestReading(r: ReadingRequest): number {
   const def = LENSES[r.lens];
@@ -119,12 +148,23 @@ export function requestReading(r: ReadingRequest): number {
   const method = r.method ?? (r.horizon && r.horizon !== "matter" ? Object.keys(def.methods).find((k) => def.methods[k]!.horizon === r.horizon) : undefined) ?? DEFAULT_METHOD[r.lens]!;
   const m = def.methods[method];
   if (!m) throw new LensRefused(`${def.zh}没有 ${method}（有：${Object.entries(def.methods).map(([k, v]) => `${k}=${v.zh}`).join("；")}）`);
+  if (r.castMethod !== undefined && !CAST_METHODS[r.castMethod]) {
+    throw new LensRefused(`不支持的起卦方式：${r.castMethod}（有：${Object.keys(CAST_METHODS).join("、")}）`);
+  }
+  if (r.mode !== undefined && r.mode !== "auto" && r.mode !== "llm" && r.mode !== "instant") {
+    throw new LensRefused("mode 只能是 auto、llm 或 instant");
+  }
+  if (r.revisitAt !== undefined && r.revisitAt !== "" && !DATE.test(r.revisitAt)) {
+    throw new LensRefused("revisit_at 要写成 YYYY-MM-DD");
+  }
   const { birth, lenses } = selfLensConf();
   if (lenses[r.lens]?.enabled === false) throw new LensRefused(`${def.zh}在 self.yaml 里关掉了`);
   if (m.birth && !birthReady(birth)) throw new LensRefused("出生信息还没填全（要日期、时间、性别、出生地经度）。在私聊里说，或者在客户端的出生信息页填。不需要生辰的六爻、紫占现在就能看。");
   const horizon = m.horizon ?? (r.horizon && r.horizon !== "matter" ? r.horizon : null);
-  const period = horizon ? r.period ?? periodFor(horizon as "day" | "week" | "month") : r.period ?? (r.matterId ? `matter:${r.matterId}` : null);
-  if (horizon && !periodOk(horizon, period ?? "")) throw new LensRefused(`${HORIZON_ZH[horizon] ?? horizon}看法的 period 不对，要像 ${{ day: "2026-12-03", week: "2026-W49", month: "2026-12" }[horizon] ?? "2026-12"}`);
+  const period = horizon ? r.period ?? periodFor(horizon as "day" | "week" | "month" | "year") : r.period ?? (r.matterId ? `matter:${r.matterId}` : null);
+  if (horizon && !validHorizonPeriod(horizon, period ?? "")) {
+    throw new LensRefused(`${HORIZON_ZH[horizon] ?? horizon}看法的 period 不对，要像 ${{ day: "2026-12-03", week: "2026-W49", month: "2026-12", year: "2026" }[horizon] ?? "2026-12"}`);
+  }
   const version = profileVersion(r.lens, method);
   // per version: after a corrected birth time the old month view must not block the new chart's (§参1)
   if (horizon && !r.changedBecause && one("SELECT id FROM readings WHERE lens=? AND method=? AND horizon=? AND period=? AND profile_version=? AND status!='failed'", r.lens, method, horizon, period, version))
@@ -133,9 +173,91 @@ export function requestReading(r: ReadingRequest): number {
     const prev = one("SELECT id FROM readings WHERE lens=? AND method=? AND matter_id=? AND status!='failed'", r.lens, method, r.matterId);
     if (prev) throw new LensRefused(`这件事已经看过一次（解读 #${prev.id}），以第一次为准（渎则不告）。只有事情本身变了才再看，并写清楚变在哪。`);
   }
-  const id = Number(run(`INSERT INTO readings(ts, lens, method, profile_version, question, horizon, period, matter_id, status, origin_lane, origin_turn_json, requested_by)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, Date.now(), r.lens, method, version, r.question + (r.changedBecause ? `\n（再看的原因：${r.changedBecause}）` : ""),
-    horizon ?? (r.matterId ? "matter" : null), period, r.matterId ?? null, "queued", r.originLane ?? OWNER_LANE, r.originTurn ?? null, r.requestedBy).lastInsertRowid);
+
+  const now = Date.now();
+  const profileCast = lenses[r.lens]?.profile?.cast;
+  const castMethod = r.castMethod ?? (profileCast && CAST_METHODS[profileCast] ? profileCast : "dayan");
+  const computed = computeLensChart({
+    lens: r.lens,
+    method,
+    birth: m.birth ? (birth as Birth) : (birthReady(birth) ? (birth as Birth) : null),
+    question: r.question,
+    castMethod,
+    targetDate: targetDateForPeriod(horizon, period),
+    now,
+  });
+  const chartDataJson = JSON.stringify(computed.chartData);
+  const questionText = r.question + (r.changedBecause ? `\n（再看的原因：${r.changedBecause}）` : "");
+  const effectiveHorizon = horizon ?? (r.matterId ? "matter" : null);
+  // Direct internal / job callers omitting `mode` preserve offline-runner queueing; API / tool owner calls pass mode="auto".
+  const mode: ReadingMode = r.mode ?? "llm";
+  const useLocal = mode === "instant" || (mode === "auto" && !lensRunnerReady());
+
+  if (useLocal) {
+    const interp = interpretChart(computed.chartData, {
+      method,
+      question: r.question,
+      period: period ?? undefined,
+      revisitAt: r.revisitAt || undefined,
+      now: new Date(now),
+    });
+    const notice = (interp.notice ?? []).map(String).filter((x) => x.trim()).slice(0, 5).map((x) => x.slice(0, 300));
+    const claims = (interp.claims ?? [])
+      .filter((c) => c && typeof c.claim === "string")
+      .slice(0, 6)
+      .map((c) => ({
+        claim: c.claim.slice(0, 500),
+        ...(c.revisit_at && DATE.test(c.revisit_at) ? { revisit_at: c.revisit_at } : {}),
+        ...(c.look_for ? { look_for: String(c.look_for).slice(0, 300) } : {}),
+      }));
+    const charts = chartsDir(r.lens, version);
+    const chartRef: string | null = m.birth ? `self/charts/${r.lens}/${version}` : null;
+    const reading = interp.reading.slice(0, 6000);
+    const nj = JSON.stringify(notice);
+    const cj = JSON.stringify(claims);
+    const frozen = createHash("sha256").update([reading, nj, cj, chartRef ?? ""].join("\u0000")).digest("hex");
+
+    const id = Number(run(
+      `INSERT INTO readings(ts, lens, method, profile_version, question, horizon, period, matter_id, reading, notice_json, claims_json, chart_ref, chart_data_json, interpretation_mode, frozen_hash, status, origin_lane, origin_turn_json, requested_by, done_at)
+       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      now, r.lens, method, version, questionText, effectiveHorizon, period, r.matterId ?? null,
+      reading, nj, cj, chartRef, chartDataJson, "local_engine", frozen, "done",
+      r.originLane ?? OWNER_LANE, r.originTurn ?? null, r.requestedBy, now,
+    ).lastInsertRowid);
+
+    if (m.birth && !existsSync(charts)) {
+      mkdirSync(charts, { recursive: true });
+      writeFileSync(join(charts, "chart.txt"), computed.text);
+      writeFileSync(join(charts, "chart.json"), JSON.stringify(computed.chartData, null, 2));
+      writeFileSync(
+        join(charts, "README.md"),
+        `---\nvisibility: owner\n---\n# ${def.zh} 事实盘 ${version}\n\n冻结版本：排盘参数或出生信息变了会生成新版本，这里不改。来自解读 #${id}。\n`,
+      );
+    }
+
+    run("INSERT INTO signals(ts, kind, role, value_json, src) VALUES(?,?,?,?,?)",
+      now, "reading_done", "lens", JSON.stringify({ reading: id, lens: r.lens, method, interpretation_mode: "local_engine" }), "model");
+    emit("reading", id);
+    recordTraceAmbient({
+      trace_id: `lens:${id}`,
+      category: "lens",
+      actor: "local_engine",
+      stage: "finish",
+      status: "done",
+      summary: `镜头解读 #${id}（${def.zh} · ${method}${period ? ` · ${period}` : ""}）已完成本地初解并落账（${claims.length} 条回看点）`,
+      duration_ms: 0,
+      refs: [`reading:${id}`, ...(r.matterId ? [`matter:${r.matterId}`] : [])],
+      detail: { lens: r.lens, method, period: period ?? null, requested_by: r.requestedBy, interpretation_mode: "local_engine", claims_count: claims.length, notice_count: notice.length, frozen: true },
+    });
+    void appendJournal(`解读 #${id}（${def.zh} ${method}${period ? ` ${period}` : ""}，本地初解）写下：${notice.join("；") || reading.slice(0, 120)}`, { src: "lens" });
+    log("lens", "done", { id, lens: r.lens, method, mode: "local_engine", claims: claims.length });
+    return id;
+  }
+
+  const existingChartRef = m.birth && existsSync(chartsDir(r.lens, version)) ? `self/charts/${r.lens}/${version}` : null;
+  const id = Number(run(`INSERT INTO readings(ts, lens, method, profile_version, question, horizon, period, matter_id, chart_ref, chart_data_json, status, origin_lane, origin_turn_json, requested_by)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, now, r.lens, method, version, questionText,
+    effectiveHorizon, period, r.matterId ?? null, existingChartRef, chartDataJson, "queued", r.originLane ?? OWNER_LANE, r.originTurn ?? null, r.requestedBy).lastInsertRowid);
   emit("reading", id);
   recordTraceAmbient({
     trace_id: `lens:${id}`,
@@ -334,7 +456,12 @@ function jobOf(r: Row): LensJob {
   const charts = chartsDir(r.lens, r.profile_version);
   if (existsSync(charts)) for (const f of readdirSync(charts)) files[`charts/${f}`] = readFileSync(join(charts, f), "utf8");
   const matter = r.matter_id ? one("SELECT title FROM matters WHERE id=?", r.matter_id) : undefined;
-  const cast = profile.cast && CAST_METHODS[profile.cast] ? profile.cast : "dayan";
+  const savedCast = (() => {
+    if (r.lens !== "liuyao" || typeof r.chart_data_json !== "string") return undefined;
+    const parsed = parse<LiuyaoChartData | null>(r.chart_data_json, null);
+    return parsed?.kind === "liuyao" && CAST_METHODS[parsed.castMethod] ? parsed.castMethod : undefined;
+  })();
+  const cast = savedCast ?? (profile.cast && CAST_METHODS[profile.cast] ? profile.cast : "dayan");
   const routine = !!m.horizon && !m.birth;
   const prompt = [
     `现在 ${localNow()}。你是${ownerName()}的「${def.zh}」镜头。用对应的 skill（${def.skills.join("、")}）按它的方法看，最后按要求的格式交回。`,
@@ -365,7 +492,6 @@ function jobOf(r: Row): LensJob {
   return { reading: r, lens: r.lens, method: r.method, skills: def.skills, prompt, files, ...(r.lens === "liuyao" ? { cast } : {}) };
 }
 
-const DATE = /^\d{4}-\d{2}-\d{2}$/;
 async function runOne(r: Row, startedAt?: number, executor?: string | null) {
   if (!LENSES[r.lens]?.methods[r.method]) throw new Error(`没有这门镜头或方法：${r.lens} ${r.method}`);
   const job = jobOf(r);
@@ -389,9 +515,9 @@ async function runOne(r: Row, startedAt?: number, executor?: string | null) {
   }
   const reading = a.reading.slice(0, 6000), nj = JSON.stringify(notice), cj = JSON.stringify(claims);
   const frozen = createHash("sha256").update([reading, nj, cj, chartRef ?? ""].join("\u0000")).digest("hex");
-  run("UPDATE readings SET status='done', reading=?, notice_json=?, claims_json=?, chart_ref=?, frozen_hash=?, error=NULL, done_at=? WHERE id=?",
-    reading, nj, cj, chartRef, frozen, Date.now(), r.id);
-  run("INSERT INTO signals(ts, kind, role, value_json, src) VALUES(?,?,?,?,?)", Date.now(), "reading_done", "lens", JSON.stringify({ reading: r.id, lens: r.lens, method: r.method }), "model");
+  run("UPDATE readings SET status='done', reading=?, notice_json=?, claims_json=?, chart_ref=?, interpretation_mode=?, frozen_hash=?, error=NULL, done_at=? WHERE id=?",
+    reading, nj, cj, chartRef, "offline_llm", frozen, Date.now(), r.id);
+  run("INSERT INTO signals(ts, kind, role, value_json, src) VALUES(?,?,?,?,?)", Date.now(), "reading_done", "lens", JSON.stringify({ reading: r.id, lens: r.lens, method: r.method, interpretation_mode: "offline_llm" }), "model");
   emit("reading", r.id);
   recordTraceAmbient({
     trace_id: `lens:${r.id}`,
@@ -402,7 +528,7 @@ async function runOne(r: Row, startedAt?: number, executor?: string | null) {
     summary: `镜头解读 #${r.id}（${LENSES[r.lens]!.zh} · ${r.method}）已完成并落账（${claims.length} 条回看点）`,
     duration_ms: startedAt != null ? Date.now() - startedAt : null,
     refs: [`reading:${r.id}`, ...(r.matter_id ? [`matter:${r.matter_id}`] : [])],
-    detail: { lens: r.lens, method: r.method, claims_count: claims.length, notice_count: notice.length, frozen: true },
+    detail: { lens: r.lens, method: r.method, interpretation_mode: "offline_llm", claims_count: claims.length, notice_count: notice.length, frozen: true },
   });
   void appendJournal(`解读 #${r.id}（${LENSES[r.lens]!.zh} ${r.method}${r.period ? ` ${r.period}` : ""}）写下：${notice.join("；") || reading.slice(0, 120)}`, { src: "lens" });
   log("lens", "done", { id: r.id, claims: claims.length });
@@ -412,7 +538,7 @@ async function runOne(r: Row, startedAt?: number, executor?: string | null) {
     // R1 (§读5.1): the whole view only where I read alone; elsewhere a line or two, the rest waits for my DM / a client
     const body = seesPersonal(lane) ? readingText(done) : guardText("summary", readingText(done));
     notify(r, `【镜头结果：解读 #${r.id}】下面是${LENSES[r.lens]!.zh}的看法，已经写进解读账本（写下后不改）。\n\n${body}\n\n怎么说：这是一种看法，结合生活去感受，不是结论。${seesPersonal(lane) ? "这里是私聊或客户端，可以直接给看。" : "这里不是私聊：只说一两句留意点，全文请到私聊或客户端看。"}到了回看日期，复盘时会拿出来。`, "done");
-  } else if (r.horizon === "day") {
+  } else if (r.horizon === "day" && r.lens === "liuyao") {
     const done = one("SELECT * FROM readings WHERE id=?", r.id);
     const turn = ownerTurn("job@lens");
     const lane = turn.lane ?? OWNER_LANE;
@@ -440,11 +566,13 @@ const PERIOD_ASK: Record<string, (p: string) => string> = {
   day: (p) => `${p} 这一天最该留意什么（工作、家庭、身体、心）`,
   week: (p) => `${p} 这一周最该留意什么（工作、家庭、身体、心）`,
   month: (p) => `${p} 这个月整体的留意点（工作、家庭、身体、心）`,
+  year: (p) => `${p} 这一年整体的主线节奏与留意点（工作、家庭、身体、心）`,
 };
 /** which period a job firing now is about. On Sunday the week job looks at the coming week, like the Sunday review. */
-export function periodFor(horizon: "day" | "week" | "month", now = Date.now()): string {
+export function periodFor(horizon: "day" | "week" | "month" | "year", now = Date.now()): string {
   if (horizon === "day") return today(now);
   if (horizon === "month") return monthOf(now);
+  if (horizon === "year") return today(now).slice(0, 4);
   return isoWeek(new Date(`${today(now)}T12:00:00Z`).getUTCDay() === 0 ? now + 2 * 86400_000 : now);
 }
 
@@ -461,16 +589,41 @@ export function queueHorizonReadings(horizon: "day" | "week" | "month", now = Da
 }
 
 /** GET /api/v1/lenses */
-export function lensList(): { id: string; name: string; on: boolean; needs_birth: boolean; methods: string[]; unavailable: string | null }[] {
+export function lensList(): LensInfo[] {
   const { birth, lenses } = selfLensConf();
   const ready = birthReady(birth);
   return Object.entries(LENSES).map(([id, d]) => {
-    const needs = Object.values(d.methods).some((m) => m.birth);
+    const methodList = Object.values(d.methods);
+    const needs = methodList.some((m) => m.birth);
+    const allNeedBirth = methodList.every((m) => m.birth);
     const on = lenses[id]?.enabled !== false;
-    const wait = runner ? notReady() : null;
-    const why = !runner ? "镜头的运行环境还没接上（解读会排着，接上后才出结果）"
-      : wait ? `${wait}（解读会排着，好了再出结果）`
-      : needs && !ready ? "出生信息没填全：要生辰的方法用不了，其他的可以" : null;
-    return { id, name: d.zh, on, needs_birth: needs, methods: Object.keys(d.methods), unavailable: on ? why : "在出生信息页关掉了" };
+    let why: string | null = null;
+    if (!on) {
+      why = "在出生信息页关掉了";
+    } else if (d.builtin) {
+      // Built-in deterministic engines + calm local baseline interpreter always work out of the box;
+      // only lenses whose methods ALL require birth data wait for birth info.
+      why = allNeedBirth && !ready ? "填写出生信息后即可排盘" : null;
+    } else {
+      const wait = runner ? notReady() : null;
+      why = !runner ? "镜头的运行环境还没接上（解读会排着，接上后才出结果）"
+        : wait ? `${wait}（解读会排着，好了再出结果）`
+        : needs && !ready ? "填写出生信息后即可排盘" : null;
+    }
+    return {
+      id,
+      name: d.zh,
+      on,
+      needs_birth: needs,
+      methods: Object.keys(d.methods),
+      unavailable: why,
+      builtin: d.builtin,
+      methods_meta: Object.entries(d.methods).map(([mid, m]) => ({
+        id: mid,
+        label: m.label,
+        needs_birth: m.birth,
+        description: m.zh,
+      })),
+    };
   });
 }

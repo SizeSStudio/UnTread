@@ -369,11 +369,17 @@ test("routes: reads answer with seq; notes, persons, relations, readings, outloo
   assert.equal(r.status, 200);
   assert.equal(r.body.other.status, "merged");
 
-  // a reading I ask for: queued (no lens runner in tests); a revisit before it's done is refused
-  r = await call("POST", "/api/v1/readings", { lens: "liuyao", question: "虚构：这次搬家顺不顺", method: "cast" });
+  // a reading I ask for in explicit llm mode: queued (no lens runner in tests); a revisit before it's done is refused
+  r = await call("POST", "/api/v1/readings", { lens: "liuyao", question: "虚构：这次搬家顺不顺", method: "cast", mode: "llm" });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(r.body.reading.status, "queued");
+  assert.equal(r.body.reading.chart_data?.kind, "liuyao");
   assert.equal((await call("POST", `/api/v1/readings/${r.body.reading.id}/revisits`, { text: "还看不出来" })).status, 409);
+  // default auto mode falls back cleanly to local_engine with chart_data when no offline runner is ready
+  const autoR = await call("POST", "/api/v1/readings", { lens: "liuyao", question: "虚构：默认模式立即出初解", method: "cast" });
+  assert.equal(autoR.status, 200, JSON.stringify(autoR.body));
+  assert.equal(autoR.body.reading.status, "done");
+  assert.equal(autoR.body.reading.interpretation_mode, "local_engine");
   assert.equal((await call("POST", "/api/v1/readings", { lens: "nope", question: "虚构" })).status, 400);
 
   // an outlook and my revisit

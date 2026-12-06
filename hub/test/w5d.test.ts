@@ -114,7 +114,9 @@ test("lens: waits for the hub's node; then one offline Claude Code task with onl
     const id = requestReading({ lens: "liuyao", question, requestedBy: "owner" });
     await kickLens();
     assert.equal(s.reading(id).status, "queued", "no node yet: the reading waits");
-    assert.match(lensList().find((l) => l.id === "liuyao")!.unavailable ?? "", /节点不在线.*排着/);
+    assert.equal(lensList().find((l) => l.id === "liuyao")!.unavailable, null, "built-in liuyao stays available out of the box");
+    assert.equal(lensList().find((l) => l.id === "liuyao")!.builtin, true);
+    assert.match(lensExecutorStatus()?.reason ?? "", /节点不在线/);
     assert.equal(s.fake.opens().length, 0);
 
     // a node without an offline-capable executor doesn't take it either
@@ -129,8 +131,8 @@ test("lens: waits for the hub's node; then one offline Claude Code task with onl
     });
     await kickLens();
     assert.equal(s.reading(id).status, "queued");
-    assert.match(lensList()[0]!.unavailable ?? "", /没有可用的受限断网执行器.*claude-agent-sdk/);
     assert.equal(lensExecutorStatus()?.ready, false);
+    assert.match(lensExecutorStatus()?.reason ?? "", /没有可用的受限断网执行器.*claude-agent-sdk/);
 
     await s.fake.hello();
     void kickLens();

@@ -68,6 +68,93 @@ export function submitCrosscheck(o: CrosscheckInput): number {
   return id;
 }
 
+export interface SideBySideCrosscheckInput {
+  kind?: string;
+  question: string;
+  matterId?: number | null;
+  readingId?: number | null;
+  factsSummary: string;
+  lensSummary?: string | null;
+  agreements?: string | null;
+  divergences?: string | null;
+  blindSpots?: string | null;
+  suggestion?: string | null;
+}
+
+/**
+ * Create a frozen side-by-side crosscheck (facts + optional lens reading) from owner UI input.
+ * Auto-derives calm, plain-Chinese agreements / divergences / blind_spots / suggestion when omitted
+ * (DESIGN §参2: honest about missing slots, never proposes widening or new data sources).
+ */
+export function createSideBySideCrosscheck(o: SideBySideCrosscheckInput): number {
+  const question = o.question.trim();
+  const facts = o.factsSummary.trim();
+  if (!question) throw new CrosscheckError("question 不能为空", 400);
+  if (!facts) throw new CrosscheckError("facts_summary 不能为空", 400);
+
+  const kind = (o.kind?.trim() || (o.matterId ? "matter" : "ad_hoc")) as (typeof CROSSCHECK_KINDS)[number];
+  if (!CROSSCHECK_KINDS.includes(kind)) throw new CrosscheckError(`kind 只能是 ${CROSSCHECK_KINDS.join(" / ")}`, 400);
+
+  let lensSummary = o.lensSummary?.trim() || "";
+  const readingIds: number[] = [];
+  if (o.readingId != null) {
+    if (!Number.isInteger(o.readingId) || o.readingId <= 0) throw new CrosscheckError("reading_id 不对", 400);
+    const r = one("SELECT id, lens, method, reading, notice_json FROM readings WHERE id=?", o.readingId);
+    if (!r) throw new CrosscheckError(`没有解读 #${o.readingId}`, 404);
+    readingIds.push(o.readingId);
+    if (!lensSummary) {
+      let noticeText = "";
+      try {
+        const arr = JSON.parse(String(r.notice_json ?? "[]"));
+        if (Array.isArray(arr) && arr.length) noticeText = arr.map(String).join("；");
+      } catch { /* ignore */ }
+      const snippet = noticeText || String(r.reading ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+      lensSummary = snippet ? `[${r.lens}${r.method ? `·${r.method}` : ""}] ${snippet}` : `引用解读 #${o.readingId}`;
+    }
+  }
+
+  const sources: { slot: string; refs: string[] }[] = [
+    { slot: "facts", refs: [facts.slice(0, 120), ...(o.matterId ? [`matter:${o.matterId}`] : [])] },
+  ];
+  if (readingIds.length || lensSummary) {
+    sources.push({
+      slot: "lens",
+      refs: [...readingIds.map((id) => `reading:${id}`), ...(lensSummary ? [lensSummary.slice(0, 120)] : [])],
+    });
+  }
+
+  const agreements =
+    o.agreements?.trim() ||
+    (lensSummary
+      ? `事实侧记录：「${facts.slice(0, 160)}」；镜头侧参考：「${lensSummary.slice(0, 160)}」。可先对照两面在时间节点与当前节奏上的呼应处。`
+      : `当前记录的事实侧线索：「${facts.slice(0, 180)}」。`);
+  const divergences =
+    o.divergences?.trim() ||
+    (lensSummary
+      ? "事实线索与镜头视角各自独立，若有体感出入先如实留档，待约定节点结合实际结果再回看，不强行凑一致。"
+      : null);
+  const blindSpots =
+    o.blindSpots?.trim() ||
+    (lensSummary
+      ? "本次仅对照了事实与镜头两面，尚未纳入近期身体节律记录、相关人原话或后续进展反馈，回看时可结合亲身经历补全。"
+      : "本次仅记录了事实侧线索，尚未对照镜头参考、近期身体状态或相关人原话。");
+  const suggestion =
+    o.suggestion?.trim() ||
+    "先选一个最小、可验证的现实小步推进，到回看时记录真实感受（「说中了 / 一般 / 还没到」都算数）。";
+
+  return submitCrosscheck({
+    kind,
+    matterId: o.matterId ?? null,
+    question,
+    sources,
+    readingIds,
+    agreements,
+    divergences,
+    blindSpots,
+    suggestion,
+  });
+}
+
 /** my feeling and words; the frozen part stays. A second revisit adds to the words, it doesn't replace them. */
 export function revisitCrosscheck(id: number, o: { feeling: "resonant" | "neutral" | "not_yet"; text?: string }): Row {
   return tx(() => {

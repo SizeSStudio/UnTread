@@ -5,27 +5,32 @@
 // else is the pump (views.ts visibleTo) and R1 in the tool layer (memory/self-guard.ts).
 // A ledger refusal (no such row, already decided, sync off…) is a 4xx with its message; the business write is undone
 // with it (a savepoint inside the client_ops transaction), so a refusal never leaves half a change behind.
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import type { z } from "zod";
 import {
-  BodyConfirmReq, BodyNoteReq, BodyQuery, BodySyncDaysReq, BodySyncReq, BodyUploadReq, CrosscheckRevisitReq, CrosschecksQuery,
-  DismissalsQuery, DismissReq, EventPatchReq, EventsQuery, GraphPathQuery, GraphQuery, ImportApplyReq, ImportPreviewReq,
-  MatterCreateReq, MatterRegroupReq, MattersQuery, MatterStageReq, MorningQuery, NoteReq, OutlooksQuery, PersonMergeReq, PersonPatchReq, PersonSplitReq,
+  BodyConfirmReq, BodyNoteReq, BodyQuery, BodySyncDaysReq, BodySyncReq, BodyUploadReq, CitiesQuery, CrosscheckCreateReq, CrosscheckRevisitReq, CrosschecksQuery,
+  DismissalsQuery, DismissReq, EventPatchReq, EventsQuery, GraphPathQuery, GraphQuery, ImportApplyReq, ImportPreviewReq, LensPreviewReq,
+  MatterCreateReq, MatterRegroupReq, MattersQuery, MatterStageReq, MirrorFeedbackReq, MorningQuery, NoteReq, OutlooksQuery, PersonMergeReq, PersonPatchReq, PersonSplitReq,
   PersonsQuery, ReadingAskReq, ReadingsQuery, RelationActReq, RelationReq, ReviewsQuery, RevisitReq, SelfItemCreateReq,
   SelfItemPatchReq, SelfItemsQuery, SelfMarkReq, SelfPagePutReq, SelfPageQuery, SelfPageRollbackReq, SuggestionActReq, SuggestionsQuery,
   TidyActReq, TidyRunReq, TimelineQuery, TopicLinkReq, TopicQuery, TopicsQuery,
-  type GraphEdge as GraphEdgeS, type GraphNode as GraphNodeS, type ImportRow as ImportRowS, type Person, type Relation,
+  type GraphEdge as GraphEdgeS, type GraphNode as GraphNodeS, type ImportRow as ImportRowS, type MirrorHypothesis, type Person, type Relation,
 } from "../../../protocol/api/ledgers.ts";
 import { FormSaveReq } from "../../../protocol/api/itself.ts";
 import type { Req } from "../../../protocol/frames.ts";
 import type { Db, Row } from "../db/db.ts";
+import { SHICHEN_OPTIONS, birthIssues, birthReady, resolveCity, resolveShichen, searchCities, type Birth } from "../config/birth.ts";
+import { selfLensConf } from "../config/load.ts";
 import { ConfigError } from "../config/write.ts";
+import { home } from "../home.ts";
 import { BodyError, addBodyNote, bodyList, bodySync, confirmBody, deleteBody, setBodySync, syncDays, uploadChunk } from "../ledgers/body.ts";
-import { CrosscheckError, crosschecksList, disagreements, revisitCrosscheck } from "../ledgers/crosscheck.ts";
+import { CrosscheckError, createSideBySideCrosscheck, crosschecksList, disagreements, revisitCrosscheck } from "../ledgers/crosscheck.ts";
 import { eventsQuery, normTopic, topicCandidates } from "../ledgers/events.ts";
 import { addRelation, circleView, egoView, mergePersons, pathBetween, peopleList, personDetail, rebuildGraph, setPerson, setRelation, splitAlias } from "../ledgers/graph.ts";
 import { applyImport, importsList, previewImport, promptText, undoImport } from "../ledgers/imports.ts";
 import {
-  addNote, createSelfItem, dateMs, deleteSelfItem, editSelfItem, listSelfItems, markSelfItem, revisitOutlook, timeline, today,
+  addNote, createSelfItem, dateMs, deleteSelfItem, editSelfItem, listSelfItems, markSelfItem, renderSelf, revisitOutlook, timeline, today,
 } from "../ledgers/life.ts";
 import { attachMatters, closeMatter, createMainline, createMatter, detachMatter, eventAction, mergeMatters, pauseMatter, renameMatter, resumeMatter, topicToMatter, undoOp, type Actor } from "../ledgers/matter-ops.ts";
 import { OPEN_MATTER, familyIds } from "../ledgers/matters.ts";
@@ -36,7 +41,9 @@ import {
 } from "../ledgers/self.ts";
 import { SuggestError, actOnSuggestion, dismiss, dismissalView, dismissalsList, liftDismissal, suggestionsList } from "../ledgers/suggest.ts";
 import { TidyError, actOnTidy, runTidy, tidyWaiting, undoTidy } from "../ledgers/tidy.ts";
-import { LensRefused, lensExecutorStatus, lensList, periodFor, requestReading, revisitReading } from "../lens/lens.ts";
+import { ChartError, computeLensChart } from "../lens/chart.ts";
+import { buildBaziChart, buildFirstImpressionMirror, buildZiweiChart, interpretChart, type ChartData } from "../lens/engines/index.ts";
+import { CAST_METHODS, LENSES, LensRefused, lensExecutorStatus, lensList, periodFor, requestReading, revisitReading } from "../lens/lens.ts";
 import type { Caller } from "./authz.ts";
 import {
   bodyView, crosscheckView, eventView, matterOpView, matterView, noteView, outlookView, readingView, reviewView,
@@ -70,6 +77,7 @@ const CODED = [TidyError, BodyError, CrosscheckError, SuggestError, ConfigError]
 function refusal(e: unknown): Out | undefined {
   if (e instanceof PageConflict) return { status: 409, body: { error: e.message, hash: e.page.hash, page: e.page } };
   if (CODED.some((C) => e instanceof C)) { const x = e as Error & { status: number }; return bad(x.message, x.status); }
+  if (e instanceof ChartError) return bad(e.message, 400);
   if (e instanceof LensRefused) return bad(e.message, /^没有解读/.test(e.message) ? 404 : /还没出结果/.test(e.message) ? 409 : 400);
   // the ported ledgers (life, graph, matter-ops, imports) refuse with a plain Error; a TypeError and the like stay bugs,
   // and so does a system error (fs/sqlite set `code`): a missing file isn't the caller's mistake
@@ -628,6 +636,212 @@ export function ledgerRoutes(d: { db: Db; blobs: string }): LedgerRoute[] {
       return { status: 200, body: { lenses: lensList(), ...(executor ? { executor } : {}) } };
     }) },
 
+    // Read-only instant deterministic chart preview (writes nothing, no client_op_id; owner-only §读5.1 via /api/v1 client authz)
+    { method: "POST", path: "/api/v1/lenses/preview", fn: read((req) => {
+      const b = parse(LensPreviewReq, req.body);
+      if (!b) return bad("body: { lens, method?, cast_method?, question?, target_date?, birth? }");
+      const def = LENSES[b.lens];
+      if (!def) return bad(`没有这门镜头：${b.lens}（有：${Object.keys(LENSES).join("、")}）`);
+      const method = b.method ?? (b.lens === "bazi" ? "natal" : b.lens === "ziwei" ? (b.birth ? "natal" : "zhanbu") : "cast");
+      const m = def.methods[method];
+      if (!m) return bad(`${def.zh}没有 ${method}（有：${Object.keys(def.methods).join("、")}）`);
+      if (b.cast_method !== undefined && !CAST_METHODS[b.cast_method]) {
+        return bad(`不支持的起卦方式：${b.cast_method}（有：${Object.keys(CAST_METHODS).join("、")}）`);
+      }
+
+      let effectiveBirth: Birth | null = null;
+      if (b.birth !== undefined) {
+        const cand: Record<string, unknown> = { ...b.birth };
+        if (typeof cand.place === "string" && cand.longitude === undefined) {
+          const city = resolveCity(cand.place);
+          if (city) {
+            cand.longitude = city.lon;
+            if (cand.timezone === undefined && city.tz !== undefined) cand.timezone = city.tz;
+          }
+        }
+        if (typeof cand.shichen === "string") {
+          if (cand.shichen.trim() === "") delete cand.shichen;
+          else {
+            const sc = resolveShichen(cand.shichen);
+            if (sc) cand.shichen = sc.id;
+          }
+        }
+        const issues = birthIssues(cand);
+        if (m.birth && issues.length > 0) return bad(issues.map((i) => i.message).join("；"));
+        effectiveBirth = issues.length === 0 ? (cand as unknown as Birth) : null;
+      } else {
+        const saved = selfLensConf().birth;
+        if (m.birth && !birthReady(saved)) return bad("出生信息还没填全，请先在出生信息页填写日期、时间、性别和出生地");
+        effectiveBirth = birthReady(saved) ? saved : null;
+      }
+
+      const computed = computeLensChart({
+        lens: b.lens,
+        method,
+        birth: effectiveBirth,
+        question: b.question,
+        castMethod: b.cast_method,
+        targetDate: b.target_date,
+      });
+      const interp = interpretChart(computed.chartData, { method, question: b.question });
+      const summary = (() => {
+        const d: ChartData = computed.chartData;
+        const tip = interp.notice[0] ?? "";
+        if (d.kind === "bazi") {
+          return `四柱 ${d.pillars.map((p) => `${p.stem}${p.branch}`).join(" ")} · 日主${d.dayMaster.stem}${d.dayMaster.element}（${d.dayMaster.strength}）${tip ? `。${tip}` : ""}`;
+        }
+        if (d.kind === "ziwei") {
+          return `${d.bureau} · 命宫${d.mingBranch} / 身宫${d.shenBranch}${tip ? `。${tip}` : ""}`;
+        }
+        return `${d.primary.name}${d.transformed ? ` 之 ${d.transformed.name}` : "（静卦）"}：${d.primary.plainSummary}`;
+      })();
+      return { status: 200, body: { lens: b.lens, method, chart_data: computed.chartData, chart_text: computed.text, summary } };
+    }) },
+
+    { method: "GET", path: "/api/v1/lenses/cities", fn: read((req) => {
+      const q = parse(CitiesQuery, req.query);
+      if (!q) return bad("q is text; limit is a positive integer");
+      const limit = q.limit ? Math.min(Math.max(Number(q.limit), 1), 300) : 30;
+      return { status: 200, body: { cities: searchCities(q.q ?? "", limit), shichen: [...SHICHEN_OPTIONS] } };
+    }) },
+
+    // First-Impression Mirror (初识镜像): owner-only §读5.1
+    { method: "GET", path: "/api/v1/lenses/mirror", fn: read(() => {
+      const voiceFile = join(home().agentHome, "VOICE.md");
+      const voiceText = existsSync(voiceFile) ? readFileSync(voiceFile, "utf8") : "";
+      const voiceEdited = Boolean(row("SELECT 1 FROM config_changes WHERE file = 'VOICE.md' LIMIT 1"));
+      const voiceReady = voiceText.trim().length > 0 && (!voiceText.includes("还没和他一起定过") || voiceEdited);
+      const { birth } = selfLensConf();
+      if (!birthReady(birth)) {
+        return {
+          status: 200,
+          body: {
+            birth_ready: false,
+            hypotheses: [],
+            intro: "填写出生信息后，即可对照八字与紫微生成三段初识镜像，供你结合真实生活感受。",
+            voice_ready: voiceReady,
+          },
+        };
+      }
+      const now = new Date();
+      const baziOut = buildBaziChart(birth, { targetDate: now });
+      const ziweiOut = buildZiweiChart(birth, { mode: "natal", targetDate: now });
+      const rawHypotheses = buildFirstImpressionMirror(baziOut.chartData, ziweiOut.chartData, now);
+
+      const feedbackRows = rows("SELECT id, status, evidence_json, note FROM self_items WHERE evidence_json LIKE '%\"mirror:%' ORDER BY updated_at DESC, id DESC");
+      const fbById = new Map<string, { feedback: string; owner_note?: string }>();
+      for (const r of feedbackRows) {
+        let ev: string[] = [];
+        try {
+          const parsed = JSON.parse(String(r.evidence_json ?? "[]"));
+          if (Array.isArray(parsed)) ev = parsed.map(String);
+        } catch { continue; }
+        const hTag = ev.find((t) => t.startsWith("mirror:") && !t.startsWith("mirror_feeling:"));
+        if (!hTag) continue;
+        const hid = hTag.slice("mirror:".length);
+        if (fbById.has(hid)) continue;
+        const fTag = ev.find((t) => t.startsWith("mirror_feeling:"));
+        const fb = fTag ? fTag.slice("mirror_feeling:".length) : (String(r.status) === "endorsed" ? "resonant" : "not_quite");
+        const noteStr = typeof r.note === "string" && r.note.trim() ? r.note.trim() : undefined;
+        fbById.set(hid, { feedback: fb, ...(noteStr ? { owner_note: noteStr } : {}) });
+      }
+
+      const hypotheses: MirrorHypothesis[] = rawHypotheses.map((h) => {
+        const fb = fbById.get(h.id);
+        return fb ? { ...h, feedback: fb.feedback, ...(fb.owner_note ? { owner_note: fb.owner_note } : {}) } : h;
+      });
+      const latestNatal = row("SELECT id FROM readings WHERE lens IN ('bazi','ziwei') AND method = 'natal' AND status = 'done' ORDER BY id DESC LIMIT 1");
+      return {
+        status: 200,
+        body: {
+          birth_ready: true,
+          bazi: baziOut.chartData,
+          ziwei: ziweiOut.chartData,
+          hypotheses,
+          intro: "以下是根据你的出生信息，用八字与紫微合看生成的三段初识观察。只当一面镜子，贴或不贴都由你自己说了算。",
+          ...(latestNatal ? { reading_id: String(latestNatal.id) } : {}),
+          voice_ready: voiceReady,
+        },
+      };
+    }) },
+
+    // First-Impression Mirror feedback: confirmed write, owner-only §读5.1
+    { method: "POST", path: "/api/v1/lenses/mirror/feedback", fn: write("lens.mirror_feedback", (req, c) => {
+      const b = parse(MirrorFeedbackReq, req.body);
+      if (!b || !b.hypothesis_id.trim() || !b.hypothesis_text.trim()) {
+        return bad("body: { hypothesis_id, hypothesis_text, feeling: resonant|not_quite, note?, reading_id?, seed_self? }");
+      }
+      const hid = b.hypothesis_id.trim().slice(0, 80);
+      const htext = b.hypothesis_text.trim().slice(0, 500);
+      const noteClean = b.note?.trim() ? b.note.trim().slice(0, 300) : undefined;
+      const actor = who(c);
+
+      let revisitId: number | undefined;
+      if (b.reading_id !== undefined && b.reading_id.trim() !== "") {
+        if (!/^\d{1,15}$/.test(b.reading_id.trim())) return bad("reading_id 要是正整数");
+        const rid = Number(b.reading_id.trim());
+        const rvText = noteClean
+          ? `[初识镜像 ${hid}] ${noteClean}`
+          : `[初识镜像 ${hid}] ${b.feeling === "resonant" ? "说中了" : "不太像"}`;
+        revisitId = revisitReading(rid, {
+          text: rvText,
+          feeling: b.feeling === "resonant" ? "resonant" : "not_yet",
+          src: actor,
+        });
+      }
+
+      let selfItemId: number | undefined;
+      if (b.seed_self !== false) {
+        const now = Date.now();
+        const status = b.feeling === "resonant" ? "endorsed" : "candidate";
+        const note = noteClean ?? (b.feeling === "resonant" ? "初识镜像：说中了" : "初识镜像：不太像");
+        const mirrorTag = `mirror:${hid}`;
+        const existingRows = rows("SELECT id, evidence_json FROM self_items WHERE evidence_json LIKE ? ORDER BY id DESC", `%${mirrorTag}%`);
+        const existing = existingRows.find((r) => {
+          try {
+            const arr = JSON.parse(String(r.evidence_json ?? "[]"));
+            return Array.isArray(arr) && arr.map(String).includes(mirrorTag);
+          } catch { return false; }
+        });
+        const baseEvidence = [
+          mirrorTag,
+          `mirror_feeling:${b.feeling}`,
+          `said:${actor}`,
+          ...(b.reading_id?.trim() ? [`reading:${b.reading_id.trim()}`] : []),
+        ];
+        if (existing) {
+          let prevEv: string[] = [];
+          try {
+            const arr = JSON.parse(String(existing.evidence_json ?? "[]"));
+            if (Array.isArray(arr)) prevEv = arr.map(String).filter((t) => !t.startsWith("mirror_feeling:"));
+          } catch { prevEv = []; }
+          const mergedEv = [...new Set([...prevEv, ...baseEvidence])];
+          selfItemId = Number(existing.id);
+          db.run(
+            "UPDATE self_items SET text=?, side='nourish', status=?, evidence_json=?, owner_said=1, last_seen=?, updated_at=?, note=? WHERE id=?",
+            htext, status, JSON.stringify(mergedEv), now, now, note, selfItemId,
+          );
+          db.emit("self_item", selfItemId);
+        } else {
+          selfItemId = Number(db.run(
+            "INSERT INTO self_items(kind, side, text, status, evidence_json, owner_said, first_seen, last_seen, updated_at, note) VALUES('rhythm', 'nourish', ?, ?, ?, 1, ?, ?, ?, ?)",
+            htext, status, JSON.stringify(baseEvidence), now, now, now, note,
+          ).lastInsertRowid);
+          db.emit("self_item", selfItemId);
+        }
+        renderSelf();
+      }
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          ...(selfItemId !== undefined ? { self_item_id: String(selfItemId) } : {}),
+          ...(revisitId !== undefined ? { revisit_id: String(revisitId) } : {}),
+        },
+      };
+    }) },
+
     // ── 参: readings, crosschecks, disagreements ──
     { method: "GET", path: "/api/v1/readings", fn: read((req) => {
       const q = parse(ReadingsQuery, req.query);
@@ -649,8 +863,22 @@ export function ledgerRoutes(d: { db: Db; blobs: string }): LedgerRoute[] {
 
     { method: "POST", path: "/api/v1/readings", fn: write("reading.ask", (req) => {
       const b = parse(ReadingAskReq, req.body);
-      if (!b) return bad("body: { lens, question, horizon?, matter_id?, method? }");
-      const id = requestReading({ lens: b.lens, method: b.method, question: b.question, horizon: b.horizon, matterId: b.matter_id, requestedBy: "owner", originLane: "console:main" });
+      if (!b) return bad("body: { lens, question, horizon?, matter_id?, method?, cast_method?, mode?, revisit_at?, changed_because? }");
+      const mode = b.mode === undefined ? "auto" : (b.mode === "auto" || b.mode === "llm" || b.mode === "instant" ? b.mode : undefined);
+      if (!mode) return bad("mode 只能是 auto、llm 或 instant");
+      const id = requestReading({
+        lens: b.lens,
+        method: b.method,
+        question: b.question,
+        horizon: b.horizon,
+        matterId: b.matter_id,
+        castMethod: b.cast_method,
+        mode,
+        revisitAt: b.revisit_at,
+        changedBecause: b.changed_because,
+        requestedBy: "owner",
+        originLane: "console:main",
+      });
       return { status: 200, body: { seq: seq(), reading: readingView(db, blobs, row("SELECT * FROM readings WHERE id = ?", id)!) } };
     }) },
 
@@ -667,6 +895,34 @@ export function ledgerRoutes(d: { db: Db; blobs: string }): LedgerRoute[] {
       const LIMIT = 50;
       const got = crosschecksList({ kind: q.kind, matterId: q.matter_id ? Number(q.matter_id) : undefined, before: q.before ? Number(q.before) : undefined, limit: LIMIT });
       return { status: 200, body: { seq: seq(), crosschecks: got.map(crosscheckView), next_before: got.length === LIMIT ? String(got.at(-1)!.id) : null } };
+    }) },
+
+    { method: "POST", path: "/api/v1/crosschecks", fn: write("crosscheck.create", (req) => {
+      const b = parse(CrosscheckCreateReq, req.body);
+      if (!b) return bad("body: { question, facts_summary, kind?, matter_id?, reading_id?, lens_summary?, agreements?, divergences?, blind_spots?, suggestion? }");
+      let matterId: number | null = null;
+      if (b.matter_id !== undefined && b.matter_id.trim() !== "") {
+        if (!/^\d{1,15}$/.test(b.matter_id.trim())) return bad("matter_id 要是正整数");
+        matterId = Number(b.matter_id.trim());
+      }
+      let readingId: number | null = null;
+      if (b.reading_id !== undefined && b.reading_id.trim() !== "") {
+        if (!/^\d{1,15}$/.test(b.reading_id.trim())) return bad("reading_id 要是正整数");
+        readingId = Number(b.reading_id.trim());
+      }
+      const id = createSideBySideCrosscheck({
+        kind: b.kind,
+        question: b.question,
+        matterId,
+        readingId,
+        factsSummary: b.facts_summary,
+        lensSummary: b.lens_summary,
+        agreements: b.agreements,
+        divergences: b.divergences,
+        blindSpots: b.blind_spots,
+        suggestion: b.suggestion,
+      });
+      return { status: 200, body: { seq: seq(), crosscheck: crosscheckView(row("SELECT * FROM crosschecks WHERE id = ?", id)!) } };
     }) },
 
     { method: "GET", path: `/api/v1/crosschecks/${ID}`, fn: read((_q, _c, m) => {

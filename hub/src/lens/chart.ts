@@ -4,10 +4,21 @@
 // machine can read in /proc ※. The child gets a bare environment (PATH, a scratch HOME) and a scratch cwd.
 // No plugin, or a script that fails: the reading fails with that reason (a model never stands in for the script).
 import { execFile } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { birthReady, type Birth } from "../config/birth.ts";
 import { localStamp } from "../time.ts";
+import {
+  buildBaziChart,
+  buildZiweiChart,
+  buildZiweiZhanbu,
+  castLiuyao,
+  type ChartData,
+  type LiuyaoCastMethod,
+  type LiuyaoChartData,
+  type ZiweiChartData,
+} from "./engines/index.ts";
 import type { LensJob } from "./lens.ts";
 
 const SCRIPTS = {
@@ -15,11 +26,146 @@ const SCRIPTS = {
   ziwei: "skills/ziwei-chart/dist/src/cli/ziwei-chart.js",
 } as const;
 const USER_SKILL_ROOTS = [".agents", ".claude", ".gemini", ".codex"] as const;
+const VALID_CAST_METHODS = new Set<LiuyaoCastMethod>(["dayan", "coins", "time", "random"]);
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MONTH_ONLY_RE = /^\d{4}-\d{2}$/;
+const YEAR_ONLY_RE = /^\d{4}$/;
 const TIMEOUT_MS = 60_000;
 const FILE_MAX = 2_000_000;
 const KB_FILE_LIMIT = 120;
 
 const hasAnyLensScript = (dir: string): boolean => Object.values(SCRIPTS).some((rel) => existsSync(join(dir, rel)));
+
+/** Normalize date-only "YYYY-MM-DD" strings to noon ("YYYY-MM-DD 12:00") for engines expecting datetime strings. */
+export function normalizeLensTimestamp(input?: string | Date): string | Date | undefined {
+  if (input instanceof Date) return input;
+  if (typeof input !== "string") return undefined;
+  const s = input.trim();
+  if (!s) return undefined;
+  return DATE_ONLY_RE.test(s) ? `${s} 12:00` : s;
+}
+
+/** Normalize optional targetDate ("YYYY-MM" -> "YYYY-MM-15", "YYYY" -> "YYYY-06-15") for Bazi / Ziwei chart engines. */
+function normalizeTargetDate(input?: string | Date): string | Date | undefined {
+  if (input instanceof Date) return input;
+  if (typeof input !== "string") return undefined;
+  const s = input.trim();
+  if (!s) return undefined;
+  if (MONTH_ONLY_RE.test(s)) return `${s}-15`;
+  if (YEAR_ONLY_RE.test(s)) return `${s}-06-15`;
+  return s;
+}
+
+export interface ComputeLensChartOptions {
+  lens: string;
+  method?: string;
+  birth?: Birth | null;
+  question?: string;
+  castMethod?: string;
+  targetDate?: string | Date;
+  seed?: string | number;
+  now?: number;
+  /** Optional directory to persist frozen natal chart.txt / chart.json / README.md when not already frozen. */
+  freezeDir?: string;
+  /** Relative chart_ref string returned when freezeDir is provided (e.g. self/charts/bazi/<ver>). */
+  chartRefPath?: string;
+  /** Optional reading id & lens display name for README.md metadata. */
+  readingId?: number;
+  lensLabel?: string;
+  profileVersion?: string;
+}
+
+export interface ComputedLensChart {
+  text: string;
+  chartData: ChartData;
+  chartRef?: string;
+  source: "plugin" | "builtin";
+}
+
+function toCastMethod(raw?: string): LiuyaoCastMethod {
+  return raw && VALID_CAST_METHODS.has(raw as LiuyaoCastMethod) ? (raw as LiuyaoCastMethod) : "dayan";
+}
+
+/**
+ * Unified synchronous deterministic chart computation backed by UnTread's built-in engines
+ * (Bazi, Ziwei/Zhanbu, Liuyao). Zero network, zero subprocess.
+ */
+export function computeLensChart(opts: ComputeLensChartOptions): ComputedLensChart {
+  const lens = opts.lens;
+  const method = opts.method ?? (lens === "bazi" ? "natal" : lens === "ziwei" ? "zhanbu" : "cast");
+  const nowDate = opts.now != null ? new Date(opts.now) : new Date();
+  let text: string;
+  let chartData: ChartData;
+
+  if (lens === "bazi") {
+    if (!birthReady(opts.birth)) throw new ChartError("出生信息不全，排不了八字盘");
+    const out = buildBaziChart(opts.birth, { targetDate: normalizeTargetDate(opts.targetDate) ?? nowDate });
+    text = out.text;
+    chartData = out.chartData;
+  } else if (lens === "ziwei") {
+    if (method === "zhanbu") {
+      const ts = opts.targetDate !== undefined
+        ? normalizeLensTimestamp(opts.targetDate)
+        : opts.now != null
+          ? localStamp(opts.now).slice(0, 16)
+          : undefined;
+      const out = buildZiweiZhanbu({
+        timestamp: ts,
+        seed: opts.seed,
+        longitude: opts.birth?.longitude,
+        timezone: opts.birth?.timezone,
+        place: opts.birth?.place,
+      });
+      text = out.text;
+      chartData = out.chartData;
+    } else {
+      if (!birthReady(opts.birth)) throw new ChartError("出生信息不全，排不了紫微命盘");
+      const out = buildZiweiChart(opts.birth, {
+        mode: method === "month" ? "month" : "natal",
+        targetDate: normalizeTargetDate(opts.targetDate) ?? nowDate,
+      });
+      text = out.text;
+      chartData = out.chartData;
+    }
+  } else if (lens === "liuyao") {
+    const ts = opts.targetDate !== undefined
+      ? normalizeLensTimestamp(opts.targetDate)
+      : opts.now != null
+        ? localStamp(opts.now).slice(0, 16)
+        : undefined;
+    const out = castLiuyao({
+      method: toCastMethod(opts.castMethod),
+      question: opts.question,
+      timestamp: ts,
+      seed: opts.seed,
+      longitude: opts.birth?.longitude,
+      timezone: opts.birth?.timezone,
+    });
+    text = out.text;
+    chartData = out.chartData;
+  } else {
+    throw new ChartError(`不支持的内置排盘镜头：${lens}`);
+  }
+
+  let chartRef: string | undefined;
+  if (opts.freezeDir && opts.chartRefPath) {
+    if (!existsSync(opts.freezeDir)) {
+      mkdirSync(opts.freezeDir, { recursive: true });
+      writeFileSync(join(opts.freezeDir, "chart.txt"), text);
+      writeFileSync(join(opts.freezeDir, "chart.json"), JSON.stringify(chartData, null, 2));
+      const label = opts.lensLabel ?? lens;
+      const ver = opts.profileVersion ?? "";
+      const fromNote = opts.readingId != null ? `来自解读 #${opts.readingId}。` : "";
+      writeFileSync(
+        join(opts.freezeDir, "README.md"),
+        `---\nvisibility: owner\n---\n# ${label} 事实盘 ${ver}\n\n冻结版本：排盘参数或出生信息变了会生成新版本，这里不改。${fromNote}\n`,
+      );
+    }
+    chartRef = opts.chartRefPath;
+  }
+
+  return { text, chartData, ...(chartRef ? { chartRef } : {}), source: "builtin" };
+}
 
 /**
  * Candidate plugin / local skill roots in priority order:
@@ -109,22 +255,133 @@ function outFiles(dir: string, prefix: string): Record<string, string> {
   return out;
 }
 
+function birthFromJobSelfYaml(raw?: string): Birth | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as {
+      birth?: Birth;
+      chart_input?: { datetime?: string; longitude?: number; gender?: "male" | "female"; timezone?: number; place?: string };
+    } | null;
+    if (birthReady(parsed?.birth)) return parsed.birth;
+    const ci = parsed?.chart_input;
+    if (ci?.datetime && typeof ci.longitude === "number" && (ci.gender === "male" || ci.gender === "female")) {
+      const m = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2})/.exec(ci.datetime);
+      if (m) {
+        const synthesized: Birth = {
+          calendar: "solar",
+          date: m[1]!,
+          time: m[2]!,
+          gender: ci.gender,
+          longitude: ci.longitude,
+          ...(ci.timezone != null ? { timezone: ci.timezone } : {}),
+          ...(ci.place ? { place: ci.place } : {}),
+        };
+        if (birthReady(synthesized)) return synthesized;
+      }
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+function targetDateForJob(job: LensJob, now?: number): string | Date | undefined {
+  const period = typeof job.reading?.period === "string" ? job.reading.period : "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(period)) return period;
+  if (/^\d{4}-\d{2}$/.test(period)) return `${period}-15`;
+  if (/^\d{4}$/.test(period)) return `${period}-06-15`;
+  return now != null ? new Date(now) : undefined;
+}
+
+function builtinChartFiles(
+  job: LensJob,
+  o: { cast?: string; now?: number } = {},
+): { files: Record<string, string>; charts: Record<string, string> } {
+  const hasFrozen = Object.keys(job.files).some((k) => k.startsWith("charts/"));
+  if (job.lens === "liuyao") {
+    // Reuse precomputed lines + castTime when requestReading already persisted chart_data_json so the offline LLM
+    // interprets the exact same hexagram rendered in the UI.
+    let existing: LiuyaoChartData | undefined;
+    if (typeof job.reading?.chart_data_json === "string" && job.reading.chart_data_json) {
+      try {
+        const parsed = JSON.parse(job.reading.chart_data_json) as LiuyaoChartData;
+        if (parsed?.kind === "liuyao" && Array.isArray(parsed.lines) && parsed.lines.length === 6) existing = parsed;
+      } catch { /* ignore */ }
+    }
+    const out = existing
+      ? castLiuyao({
+          method: toCastMethod(existing.castMethod),
+          question: String(job.reading.question ?? existing.question ?? "").slice(0, 500),
+          timestamp: normalizeLensTimestamp(existing.castTime),
+          lines: existing.lines.map((l) => l.value),
+        })
+      : computeLensChart({
+          lens: "liuyao",
+          method: job.method,
+          question: String(job.reading.question ?? "").slice(0, 500),
+          castMethod: o.cast ?? job.cast ?? "dayan",
+          now: o.now,
+        });
+    const chartJson = JSON.stringify(out.chartData, null, 2);
+    return { files: { "cast.txt": out.text, "cast.json": chartJson }, charts: {} };
+  }
+
+  if (job.lens === "ziwei" && job.method === "zhanbu") {
+    const readingTs = typeof job.reading?.ts === "number" && Number.isFinite(job.reading.ts)
+      ? localStamp(job.reading.ts).slice(0, 16)
+      : undefined;
+    let existingTime: string | undefined;
+    if (!readingTs && typeof job.reading?.chart_data_json === "string" && job.reading.chart_data_json) {
+      try {
+        const parsed = JSON.parse(job.reading.chart_data_json) as ZiweiChartData;
+        if (parsed?.kind === "ziwei" && parsed.trueSolarTime) existingTime = parsed.trueSolarTime;
+      } catch { /* ignore */ }
+    }
+    const out = computeLensChart({
+      lens: "ziwei",
+      method: "zhanbu",
+      targetDate: readingTs ?? existingTime ?? (o.now != null ? localStamp(o.now).slice(0, 16) : undefined),
+      now: o.now,
+    });
+    return { files: { "event/chart.txt": out.text, "event/chart.json": JSON.stringify(out.chartData, null, 2) }, charts: {} };
+  }
+
+  if (hasFrozen) return { files: {}, charts: {} };
+  const birth = birthFromJobSelfYaml(job.files["self.yaml"]);
+  if (!birth) throw new ChartError("出生信息不全，排不了盘");
+  const out = computeLensChart({
+    lens: job.lens,
+    method: job.method,
+    birth,
+    targetDate: targetDateForJob(job, o.now),
+    now: o.now,
+  });
+  const charts = { "chart.txt": out.text, "chart.json": JSON.stringify(out.chartData, null, 2) };
+  return { files: { "charts/chart.txt": charts["chart.txt"], "charts/chart.json": charts["chart.json"] }, charts };
+}
+
 /**
- * The deterministic part of one lens job: what the scripts computed, as kb files.
- *   liuyao (every method)        → cast.txt (the cast, its 互卦 and the reading material, from qigua.mjs)
- *   ziwei with birth, no frozen  → charts/* (ziwei-chart build from chart_input; frozen by lens.ts for this version)
- *   ziwei zhanbu                 → event/* (an event chart for this moment)
+ * The deterministic part of one lens job: what external plugin scripts (when installed) or built-in engines computed, as kb files.
+ *   bazi (birth, no frozen)      → charts/* (built-in Bazi engine; frozen by lens.ts for this version)
+ *   liuyao (every method)        → cast.txt (external qigua.mjs or built-in Liuyao engine)
+ *   ziwei with birth, no frozen  → charts/* (external ziwei-chart or built-in Ziwei engine; frozen per version)
+ *   ziwei zhanbu                 → event/* (external ziwei-chart or built-in Ziwei Zhanbu engine)
  */
 export async function chartFiles(
   job: LensJob,
-  o: { plugin?: string; cast?: string; now?: number; env?: NodeJS.ProcessEnv } = {},
+  o: { plugin?: string; cast?: string; now?: number; env?: NodeJS.ProcessEnv; allowBuiltinFallback?: boolean } = {},
 ): Promise<{ files: Record<string, string>; charts: Record<string, string> }> {
+  if (job.lens === "bazi") {
+    return builtinChartFiles(job, { cast: o.cast, now: o.now });
+  }
   const lens = job.lens as keyof typeof SCRIPTS;
   const rel = SCRIPTS[lens];
   if (!rel) return { files: {}, charts: {} };
   const found = resolveScript(lens, o.plugin, o.env);
   if (!found) {
-    throw new ChartError(`这台主上没有排盘脚本（${rel}）：未找到镜头插件（deploy/lens / UT_LENS_PLUGIN）或本机 ~/.agents/skills/`);
+    // Explicit plugin dir stays strictly isolated unless caller opts into built-in fallback (lens-chart.test.ts contract).
+    if (o.plugin && !o.allowBuiltinFallback) {
+      throw new ChartError(`这台主上没有排盘脚本（${rel}）：未找到镜头插件（deploy/lens / UT_LENS_PLUGIN）或本机 ~/.agents/skills/`);
+    }
+    return builtinChartFiles(job, { cast: o.cast, now: o.now });
   }
   // Resolve symlinks so ESM CLI guards (`fileURLToPath(import.meta.url) === process.argv[1]`) match under ~/.agents/skills/*.
   const script = realpathSync(found);

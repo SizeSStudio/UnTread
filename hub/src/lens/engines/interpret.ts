@@ -18,7 +18,20 @@ export interface InterpretOptions {
   method?: string;
   question?: string;
   period?: string;
+  revisitAt?: string;
   now?: Date;
+}
+
+const DATE_ONLY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+function firstClause(text: string): string {
+  const trimmed = text.trim();
+  const idx = trimmed.search(/[，。；！？]/);
+  return idx > 0 ? trimmed.slice(0, idx) : trimmed;
+}
+
+function resolveRevisitDate(explicit: string | undefined, fallback: string): string {
+  return explicit && DATE_ONLY_RE.test(explicit.trim()) ? explicit.trim() : fallback;
 }
 
 const STEM_PROFILE: Record<string, { short: string; style: string; watch: string }> = {
@@ -196,14 +209,16 @@ function interpretBazi(b: BaziChartData, opts: InterpretOptions): LocalInterpret
       : `日柱空亡落 ${b.voidBranches.join("")}，遇到预期落空或延迟时先留出观察期。`,
   ];
 
-  const revisitDate =
-    method === "day" ? addDays(now, 1) : method === "month" ? monthEndDate(now) : addDays(now, 30);
+  const revisitDate = resolveRevisitDate(
+    opts.revisitAt,
+    method === "day" ? addDays(now, 1) : method === "month" ? monthEndDate(now) : addDays(now, 30),
+  );
 
   const claims: LocalClaim[] = [
     {
       claim: `近期在工作或人际推进中，更容易触发「${domGod}」与日主${dm.stem}${dm.element}的惯性反应，需要有意识留一点缓冲。`,
       revisit_at: revisitDate,
-      look_for: `回看这段时间最消耗心力的一两件事，是否和「${stemInfo.watch.slice(0, 20)}」有呼应。`,
+      look_for: `回看这段时间最消耗心力的一两件事，是否和「${firstClause(stemInfo.watch)}」有呼应。`,
     },
     {
       claim: b.liuyue
@@ -283,8 +298,10 @@ function interpretZiwei(z: ZiweiChartData, opts: InterpretOptions): LocalInterpr
       : `三方四正联动较紧时，重要决定先隔一晚再敲定。`,
   ];
 
-  const revisitDate =
-    method === "month" ? monthEndDate(now) : method === "zhanbu" ? addDays(now, 10) : addDays(now, 30);
+  const revisitDate = resolveRevisitDate(
+    opts.revisitAt,
+    method === "month" ? monthEndDate(now) : method === "zhanbu" ? addDays(now, 10) : addDays(now, 30),
+  );
 
   const claims: LocalClaim[] = [
     {
@@ -348,14 +365,16 @@ function interpretLiuyao(l: LiuyaoChartData, opts: InterpretOptions): LocalInter
       : `静卦重在把眼前这一步做踏实，不必为了求动而强行改线。`,
   ];
 
-  const revisitDate =
+  const revisitDate = resolveRevisitDate(
+    opts.revisitAt,
     method === "day"
       ? fmtDate(now)
       : method === "week"
         ? addDays(now, 7)
         : method === "month"
           ? monthEndDate(now)
-          : addDays(now, 10);
+          : addDays(now, 10),
+  );
 
   const claims: LocalClaim[] = [
     {

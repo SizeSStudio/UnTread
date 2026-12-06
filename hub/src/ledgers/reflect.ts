@@ -184,7 +184,7 @@ ${readingsForReview({ period: lastMonth, from: lastStart, to: lastEnd })}
 ${readingsForReview({ period: thisMonth })}
 
 ## 镜头笔记的开头（我以前回看镜头时的感受；决定镜头的话说多少）
-${["ziwei", "liuyao"].map((l) => `### ${l}\n${selfPage(`self/lens-notes/${l}.md`)}`).join("\n")}
+${["bazi", "ziwei", "liuyao"].map((l) => `### ${l}\n${selfPage(`self/lens-notes/${l}.md`)}`).join("\n")}
 
 ## 怎么做
 1. 回看上个月：月前瞻逐条问感受（outlook_revisit）；最后问一句「这个月的建议，哪些用上了，哪些没用？」。review_submit(kind=month, period=${lastMonth})。
