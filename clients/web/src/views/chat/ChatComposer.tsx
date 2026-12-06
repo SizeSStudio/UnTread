@@ -261,6 +261,8 @@ export function ChatComposer({
   onRemoveFoldedPaste,
   onExpandFoldedPaste,
   onPreviewImage,
+  lensOpen = false,
+  onToggleLens,
 }: {
   taRef: RefObject<HTMLTextAreaElement | null>
   connState: ReturnType<typeof useConn>
@@ -304,6 +306,8 @@ export function ChatComposer({
   onRemoveFoldedPaste?: (id: string) => void
   onExpandFoldedPaste?: (paste: FoldedPaste) => void
   onPreviewImage?: (img: { src: string; filename: string }) => void
+  lensOpen?: boolean
+  onToggleLens?: () => void
 }) {
   const prefs = usePrefs()
   const matterRecords = useList(store, 'matter')
@@ -800,6 +804,36 @@ export function ChatComposer({
                 <Icon name="sparkle" size={15} />
                 <span>思考</span>
               </button>
+              {onToggleLens ? (
+                <button
+                  type="button"
+                  data-testid="composer-lens-toggle"
+                  aria-label="问一卦 / 看命盘"
+                  aria-pressed={lensOpen}
+                  title="问一卦 / 看命盘"
+                  onClick={onToggleLens}
+                  className={`w-8 h-8 rounded-lg inline-flex items-center justify-center transition-colors shrink-0 ${
+                    lensOpen
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                      : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]'
+                  }`}
+                >
+                  <svg
+                    width={15}
+                    height={15}
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth={1.7}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="12" cy="12" r="9" />
+                    <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
+                  </svg>
+                </button>
+              ) : null}
             </div>
 
             {/* Right: quiet model selector + unified circular Send/Stop action */}

@@ -11,6 +11,45 @@ export {
   type ShichenSelection,
 } from './CityPicker.tsx'
 export {
+  FirstImpressionMirrorCard,
+  type FirstImpressionMirrorCardProps,
+} from './FirstImpressionMirrorCard.tsx'
+export {
+  ChatLensComposerCard,
+  type ChatLensComposerCardProps,
+} from './ChatLensComposerCard.tsx'
+export {
+  CHAT_LENS_TABS,
+  LIUYAO_CAST_METHOD_OPTIONS,
+  MIRROR_DISMISS_STORAGE_KEY,
+  NATAL_METHOD_OPTIONS,
+  REVISIT_PRESET_OPTIONS,
+  buildLensSummary,
+  computeRevisitDate,
+  extractBirthDraft,
+  extractReadingFromBody,
+  formatReadingChatPrompt,
+  isDuplicateCastError,
+  mergeBirthIntoProfileValues,
+  normalizeProfileValuesForSave,
+  parseLensSlashInput,
+  parseManualLongitude,
+  parseManualTimezone,
+  readMirrorDismissed,
+  slashToLensTab,
+  summarizeChartHeadline,
+  validateInlineBirthDraft,
+  writeMirrorDismissed,
+  type ChatLensTab,
+  type ChatLensTabMeta,
+  type InlineBirthDraft,
+  type LensSlashCommand,
+  type LensSlashParse,
+  type LiuyaoCastMethod,
+  type NatalLensMethod,
+  type RevisitPreset,
+} from './chat-helpers.ts'
+export {
   EARTHLY_BRANCHES,
   FALLBACK_CITIES,
   FIVE_ELEMENTS,

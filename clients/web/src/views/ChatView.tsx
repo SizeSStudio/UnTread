@@ -47,11 +47,20 @@ import {
   type InspectorSelection,
   type OpenSettingsHandler,
 } from '../lib/workbench.ts'
+import {
+  ChatLensComposerCard,
+  FirstImpressionMirrorCard,
+  parseLensSlashInput,
+  readMirrorDismissed,
+  slashToLensTab,
+  type ChatLensTab,
+} from '../components/lens/index.ts'
 import { ChatComposer } from './chat/ChatComposer.tsx'
 import { ChatTimeline } from './chat/ChatTimeline.tsx'
 import { PendingApprovalDock } from './chat/PendingApprovalDock.tsx'
 import { ThreadMatterPicker } from './chat/ThreadMatterPicker.tsx'
 import { UnpairedWelcome } from './chat/UnpairedWelcome.tsx'
+import { requestVoiceSetup } from './settings/VoiceSetup.tsx'
 
 type ModelsData = z.infer<typeof ModelsRes>
 
@@ -107,9 +116,10 @@ export function ChatView({
 
   useViewing(thread ? `thread:${thread.id}` : null)
 
-  // Live Hub data for TierSwitcher, SetupBanner & MorningNoticeCard
+  // Live Hub data for TierSwitcher, SetupBanner, MorningNoticeCard & FirstImpressionMirrorCard
   const { data: modelsData, reload: reloadModels } = useHubGet<ModelsData>(pairing ? '/api/v1/models' : null)
   const { data: peopleForm } = useHubGet<FormPayload>(pairing ? '/api/v1/config/people.yaml/form' : null)
+  const { data: profileForm, reload: reloadProfile } = useHubGet<FormPayload>(pairing ? '/api/v1/self/profile' : null)
   const { error: feishuStatusErr } = useHubGet<unknown>(pairing ? '/api/v1/connectors/feishu/status' : null)
   const { data: morningData } = useHubGet<MorningRes>(pairing ? '/api/v1/morning' : null)
 
@@ -120,6 +130,38 @@ export function ChatView({
     for (const o of morningData.outlooks ?? []) store.current('outlook', o, morningData.seq)
     for (const t of morningData.timers ?? []) store.current('timer', t, morningData.seq)
   }, [morningData])
+
+  const birthReady = useMemo(() => {
+    const b = (profileForm?.values as { birth?: { date?: string; gender?: string; longitude?: number } } | undefined)?.birth
+    return Boolean(b?.date && b?.gender && typeof b?.longitude === 'number' && Number.isFinite(b.longitude))
+  }, [profileForm])
+
+  // First-Impression Mirror & inline Chat Lens Composer state
+  const [mirrorDismissed, setMirrorDismissed] = useState<boolean>(() => readMirrorDismissed())
+  const [mirrorForcedOpen, setMirrorForcedOpen] = useState(false)
+  const [lensPanel, setLensPanel] = useState<{ open: boolean; tab: ChatLensTab; question: string }>({
+    open: false,
+    tab: 'liuyao',
+    question: '',
+  })
+
+  const openLensPanel = (tab: ChatLensTab, question = '') => {
+    setLensPanel({ open: true, tab, question })
+  }
+
+  const openReadingInInspector = (readingId: string) => {
+    onSelect({ kind: 'reading', id: readingId })
+    if (!store.get('reading', readingId) && conn.live) {
+      void conn
+        .request('GET', `/api/v1/readings/${encodeURIComponent(readingId)}`)
+        .then((res) => {
+          if (res.status !== 200) return
+          const body = res.body as { seq?: number; reading?: unknown } | null
+          if (body?.reading) store.current('reading', body.reading, body.seq)
+        })
+        .catch(() => {})
+    }
+  }
 
   // Local Keychain Model Vault summary for one-click restore in SetupBanner (never holds secrets in React state)
   const [savedModelProfile, setSavedModelProfile] = useState<SavedModelProfileSummary | null>(null)
@@ -510,6 +552,17 @@ export function ChatView({
     const pendingPastes = overrideText ? [] : foldedPastes
     const combinedInput = overrideText ?? composeDraftWithFoldedPastes(draft, pendingPastes)
     let rawText = combinedInput.trim()
+    const lensSlash = parseLensSlashInput(rawText)
+    if (lensSlash.matched) {
+      if (!overrideText) setDraft('')
+      setSlashDismissed(true)
+      if (lensSlash.command === 'mirror') {
+        setMirrorForcedOpen(true)
+      } else {
+        openLensPanel(slashToLensTab(lensSlash.command), lensSlash.question)
+      }
+      return
+    }
     const taskSlash = parseTaskSlashInput(rawText)
     if (taskSlash.matched) {
       if (!taskSlash.goal) {
@@ -642,6 +695,21 @@ export function ChatView({
         break
       case 'ease':
         void actions.setEase(!easeOn)
+        break
+      case 'gua':
+        openLensPanel('liuyao')
+        break
+      case 'zhanbu':
+        openLensPanel('zhanbu')
+        break
+      case 'bazi':
+        openLensPanel('bazi')
+        break
+      case 'ziwei':
+        openLensPanel('ziwei')
+        break
+      case 'mirror':
+        setMirrorForcedOpen(true)
         break
       case 'work':
       case 'expert':
@@ -825,7 +893,31 @@ export function ChatView({
       />
 
       {/* Quiet Collapsible Morning Notice (US-03 · zero placeholder when no facts) */}
-      <MorningNoticeCard data={morningData} onSelect={onSelect} />
+      <MorningNoticeCard
+        data={morningData}
+        onSelect={onSelect}
+        onOpenReading={openReadingInInspector}
+      />
+
+      {/* Calm Dismissible First-Impression Mirror Card (cold-start !birthReady or explicit /mirror) */}
+      {mirrorForcedOpen || (!mirrorDismissed && profileForm !== null && !birthReady && rows.length === 0) ? (
+        <div className="shrink-0 px-5 pt-2.5 max-h-[55vh] overflow-y-auto">
+          <FirstImpressionMirrorCard
+            onDismiss={() => {
+              setMirrorForcedOpen(false)
+              setMirrorDismissed(true)
+            }}
+            onBirthSaved={() => {
+              setMirrorForcedOpen(true)
+              reloadProfile()
+            }}
+            onOpenVoiceSetup={() => {
+              requestVoiceSetup()
+              onOpenSettings('profile')
+            }}
+          />
+        </div>
+      ) : null}
 
       {/* Scrollable Timeline + Floating Scroll-to-Bottom Pill + QuoteSelectionOverlay */}
       <ChatTimeline
@@ -856,6 +948,25 @@ export function ChatView({
         onSelect={onSelect}
         onOpenSettings={onOpenSettings}
       />
+
+      {/* Inline Chat-Native Divination & Natal Inquiry Card (/gua, /zhanbu, /bazi, /ziwei) */}
+      {lensPanel.open ? (
+        <div
+          className="ut-lens-composer-dock"
+          style={{ bottom: 'calc(var(--composer-h, 9.5rem) + 0.5rem)' }}
+        >
+          <ChatLensComposerCard
+            initialTab={lensPanel.tab}
+            initialQuestion={lensPanel.question}
+            matters={matterList}
+            birthReady={birthReady}
+            onClose={() => setLensPanel((prev) => ({ ...prev, open: false }))}
+            onInsertToComposer={handlePrefillPrompt}
+            onOpenMirror={() => setMirrorForcedOpen(true)}
+            onSelectReading={openReadingInInspector}
+          />
+        </div>
+      ) : null}
 
       {/* Floating Island Composer */}
       <ChatComposer
@@ -901,6 +1012,8 @@ export function ChatView({
         onSend={() => void send()}
         onOpenSettings={onOpenSettings}
         specialists={specialists}
+        lensOpen={lensPanel.open}
+        onToggleLens={() => setLensPanel((prev) => ({ ...prev, open: !prev.open }))}
       />
 
       <ImageLightbox

@@ -5,7 +5,8 @@
 // - At most 1 core outlook and 1 neutral reference reading — no lists, horoscopes, or quotes.
 // - All values are plain text only; callers render via React text nodes, never raw HTML.
 import type { Outlook, Reading, Timer } from '../../../../../protocol/api/entities.ts'
-import type { MorningRes } from '../../../../../protocol/api/ledgers.ts'
+import type { DueRevisit, MorningRes } from '../../../../../protocol/api/ledgers.ts'
+import { lensMethodName, lensName } from '../../../../shared/src/w5/labels.ts'
 
 export const MAX_MORNING_OUTLOOKS = 1
 export const MAX_MORNING_READINGS = 1
@@ -103,6 +104,18 @@ export interface MorningReadingItem {
   excerpt: string
 }
 
+export interface MorningDueRevisitItem {
+  readingId: string
+  lensLabel: string
+  methodLabel: string
+  question: string | null
+  claimIdx: number
+  claim: string
+  revisitAt: string
+  lookFor: string | null
+  frozenHashShort: string | null
+}
+
 export interface MorningBadge {
   key: string
   label: string
@@ -116,6 +129,8 @@ export interface MorningViewModel {
   outlook: MorningOutlookItem | null
   /** Strictly at most 1 neutral reference perspective (readings[0] with usable text). */
   reading: MorningReadingItem | null
+  /** Frozen readings whose revisit_at date has arrived or passed. */
+  dueRevisits: MorningDueRevisitItem[]
   easeLine: string | null
   badges: MorningBadge[]
   summaryParts: string[]
@@ -169,6 +184,27 @@ function normalizeTimers(timers: readonly Timer[]): MorningTimerItem[] {
     }))
 }
 
+function normalizeDueRevisits(items: readonly DueRevisit[]): MorningDueRevisitItem[] {
+  const out: MorningDueRevisitItem[] = []
+  for (const item of items) {
+    const claim = item.claim.trim()
+    if (!item.reading_id || !claim) continue
+    const hash = item.frozen_hash?.trim()
+    out.push({
+      readingId: item.reading_id,
+      lensLabel: lensName(item.lens) || item.lens || '视角',
+      methodLabel: lensMethodName(item.lens, item.method) || item.method || '',
+      question: item.question?.trim() || null,
+      claimIdx: item.claim_idx,
+      claim,
+      revisitAt: item.revisit_at.trim(),
+      lookFor: item.look_for?.trim() || null,
+      frozenHashShort: hash ? hash.slice(0, 8) : null,
+    })
+  }
+  return out.sort((a, b) => a.revisitAt.localeCompare(b.revisitAt))
+}
+
 /**
  * Build the restrained view model for 「今日留意」.
  * Returns null when there are no morning facts so ChatView renders zero placeholder.
@@ -179,6 +215,7 @@ export function buildMorningViewModel(data: MorningRes | null | undefined): Morn
   const timers = normalizeTimers(data.timers ?? [])
   const outlook = pickPrimaryOutlook(data.outlooks ?? [])
   const reading = pickPrimaryReading(data.readings ?? [])
+  const dueRevisits = normalizeDueRevisits(data.due_revisits ?? [])
   const easeLine = data.ease_line?.trim() || null
 
   const nightRows = (data.night ?? []).filter((row) => row.n > 0)
@@ -191,6 +228,7 @@ export function buildMorningViewModel(data: MorningRes | null | undefined): Morn
     timers.length > 0 ||
     outlook !== null ||
     reading !== null ||
+    dueRevisits.length > 0 ||
     nightTotal > 0 ||
     fyi > 0 ||
     tidyPending > 0 ||
@@ -213,6 +251,7 @@ export function buildMorningViewModel(data: MorningRes | null | undefined): Morn
 
   const summaryParts: string[] = []
   if (timers.length > 0) summaryParts.push(`今日提醒 ${timers.length}`)
+  if (dueRevisits.length > 0) summaryParts.push(`到期回看 ${dueRevisits.length}`)
   if (outlook) summaryParts.push('留意 1')
   if (reading) summaryParts.push('参考视角 1')
   if (nightTotal > 0) summaryParts.push(`夜里 ${nightTotal}`)
@@ -226,6 +265,7 @@ export function buildMorningViewModel(data: MorningRes | null | undefined): Morn
     timers,
     outlook,
     reading,
+    dueRevisits,
     easeLine,
     badges,
     summaryParts,

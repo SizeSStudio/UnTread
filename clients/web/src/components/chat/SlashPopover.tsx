@@ -10,7 +10,7 @@ export type SlashCommand = {
   name: string
   label: string
   description: string
-  group: '会话控制' | '切换档位' | '快捷跳转'
+  group: '会话控制' | '视角与占卜' | '切换档位' | '快捷跳转'
   icon: IconName
 }
 
@@ -20,6 +20,11 @@ export const DEFAULT_SLASH_COMMANDS: readonly SlashCommand[] = [
   { name: 'stop', label: '/stop', description: '立即中止当前正在生成的这一轮回复', group: '会话控制', icon: 'stop' },
   { name: 'cancel', label: '/cancel', description: '取消当前排队与执行中的请求', group: '会话控制', icon: 'close' },
   { name: 'ease', label: '/ease', description: '切换省心模式（只推必须你拍板的事项）', group: '会话控制', icon: 'bell' },
+  { name: 'gua', label: '/gua', description: '六爻起卦（问一件事，现场起卦）', group: '视角与占卜', icon: 'sparkle' },
+  { name: 'zhanbu', label: '/zhanbu', description: '紫微占卜（紫占事盘）', group: '视角与占卜', icon: 'moon' },
+  { name: 'bazi', label: '/bazi', description: '看八字命盘（四柱 / 五行 / 流月）', group: '视角与占卜', icon: 'sun' },
+  { name: 'ziwei', label: '/ziwei', description: '看紫微命盘（十二宫 / 大限 / 流月）', group: '视角与占卜', icon: 'globe' },
+  { name: 'mirror', label: '/mirror', description: '初识镜像（命盘初印象与自我校准）', group: '视角与占卜', icon: 'self' },
   { name: 'work', label: '/work', description: '将本轮切换为干活档 (work) 模型', group: '切换档位', icon: 'work' },
   { name: 'expert', label: '/expert', description: '将本轮切换为专家档 (expert) 模型', group: '切换档位', icon: 'sparkle' },
   { name: 'light', label: '/light', description: '将本轮切换为轻量档 (light) 模型', group: '切换档位', icon: 'cpu' },

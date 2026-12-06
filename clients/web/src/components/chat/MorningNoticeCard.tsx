@@ -12,16 +12,27 @@ import { buildMorningViewModel } from './morning.ts'
 export type MorningNoticeCardProps = {
   data: MorningRes | null
   onSelect?: (sel: InspectorSelection) => void
+  /** Optional handler to hydrate and open a reading directly in ReflectInspector. */
+  onOpenReading?: (readingId: string) => void
 }
 
-export function MorningNoticeCard({ data, onSelect }: MorningNoticeCardProps) {
+export function MorningNoticeCard({ data, onSelect, onOpenReading }: MorningNoticeCardProps) {
   const [open, setOpen] = useState(false)
   const panelId = useId()
   const model = useMemo(() => buildMorningViewModel(data), [data])
 
   if (!model) return null
 
-  const hasMainContent = model.timers.length > 0 || model.outlook !== null || model.reading !== null
+  const hasMainContent =
+    model.timers.length > 0 ||
+    model.dueRevisits.length > 0 ||
+    model.outlook !== null ||
+    model.reading !== null
+
+  const openReading = (readingId: string) => {
+    if (onOpenReading) onOpenReading(readingId)
+    else onSelect?.({ kind: 'reading', id: readingId })
+  }
 
   return (
     <div className="shrink-0 px-5 pt-2.5">
@@ -99,6 +110,56 @@ export function MorningNoticeCard({ data, onSelect }: MorningNoticeCardProps) {
               </div>
             ) : null}
 
+            {/* 到期回看的冻结旧判断 */}
+            {model.dueRevisits.length > 0 ? (
+              <div data-testid="morning-due-revisits" className="flex flex-col gap-1.5">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink-tertiary)]">
+                  <Icon name="shield" size={11} className="text-[var(--accent)] shrink-0" />
+                  <span>有 {model.dueRevisits.length} 条冻结的旧判断到了回看日</span>
+                </div>
+                <ul className="flex flex-col gap-1.5">
+                  {model.dueRevisits.map((item) => (
+                    <li
+                      key={`${item.readingId}-${item.claimIdx}`}
+                      data-testid={`morning-due-revisit-${item.readingId}-${item.claimIdx}`}
+                      className="px-2.5 py-2 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 flex items-start justify-between gap-2.5 text-xs"
+                    >
+                      <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+                        <div className="flex items-center gap-1.5 flex-wrap text-[11px] text-[var(--ink-tertiary)]">
+                          <span className="font-medium text-[var(--ink-secondary)]">
+                            {item.lensLabel}
+                            {item.methodLabel ? ` · ${item.methodLabel}` : ''}
+                          </span>
+                          <span className="font-mono ut-num">回看日 {item.revisitAt}</span>
+                          {item.frozenHashShort ? (
+                            <span className="font-mono ut-num">#{item.frozenHashShort}</span>
+                          ) : null}
+                        </div>
+                        <p className="m-0 text-[var(--ink-primary)] leading-relaxed break-words">
+                          {item.claim}
+                        </p>
+                        {item.lookFor ? (
+                          <span className="text-[11px] text-[var(--ink-secondary)] break-words">
+                            对照信号：{item.lookFor}
+                          </span>
+                        ) : null}
+                      </div>
+                      {(onSelect || onOpenReading) ? (
+                        <button
+                          type="button"
+                          data-testid={`morning-revisit-open-${item.readingId}`}
+                          onClick={() => openReading(item.readingId)}
+                          className="ut-btn-sec px-2 py-1 text-xs shrink-0"
+                        >
+                          去回看
+                        </button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ) : null}
+
             {/* 核心观察 / 前瞻（严格最多 1 条） */}
             {model.outlook ? (
               <div data-testid="morning-outlook" className="flex flex-col gap-1.5">
@@ -132,10 +193,10 @@ export function MorningNoticeCard({ data, onSelect }: MorningNoticeCardProps) {
               <div data-testid="morning-reading" className="flex flex-col gap-1">
                 <div className="flex items-center justify-between gap-2 text-xs text-[var(--ink-tertiary)]">
                   <span className="font-medium">一种参考视角 · {model.reading.sourceName}</span>
-                  {onSelect ? (
+                  {(onSelect || onOpenReading) ? (
                     <button
                       type="button"
-                      onClick={() => onSelect({ kind: 'reading', id: model.reading!.id })}
+                      onClick={() => openReading(model.reading!.id)}
                       className="text-xs text-[var(--accent)] hover:underline underline-offset-2"
                     >
                       打开原文
