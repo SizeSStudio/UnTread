@@ -218,6 +218,7 @@ export const WRITES: Readonly<Record<string, { kind: WriteKind; locked?: true }>
   // W5 读参觉改 (bodies in api/ledgers.ts). Previews (imports/preview, config form/preview, lenses/preview) write nothing: not here.
   "PATCH /api/v1/events/:id": { kind: "optimistic" },
   "POST /api/v1/matters/:id/regroup": { kind: "confirmed" },
+  "POST /api/v1/matters/:id/review": { kind: "confirmed" },
   "POST /api/v1/matters": { kind: "confirmed" },
   "POST /api/v1/matter-ops/:id/undo": { kind: "confirmed" },
   "POST /api/v1/matters/:id/kb": { kind: "confirmed" },

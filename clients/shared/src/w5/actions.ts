@@ -11,9 +11,10 @@ import type { ArtifactPatchReq } from "../../../../protocol/api/artifacts.ts";
 import type { CompactReq } from "../../../../protocol/api/diagnostics.ts";
 import type {
   BodyConfirmReq, BodyNoteReq, BodySyncDaysReq, BodyUploadReq, CitiesRes, CityItem, CrosscheckCreateReq, CrosscheckRevisitReq, DueRevisit,
-  EventPatchReq, LensPreviewReq, LensPreviewRes, MatterCreateReq, MatterKbBindReq, MatterRegroupReq, MatterStageReq, MirrorFeedbackReq,
-  MirrorFeedbackRes, MirrorHypothesis, MirrorRes, NoteReq, Person, PersonMergeReq, PersonPatchReq, PersonSplitReq, ReadingAskReq,
-  Relation, RelationReq, RevisitReq, SelfItemCreateReq, SelfItemPatchReq, SelfMarkReq, SuggestionActReq,
+  EventPatchReq, LensPreviewReq, LensPreviewRes, MatterCreateReq, MatterKbBindReq, MatterRegroupReq, MatterReviewReq, MatterReviewRes,
+  MatterStageReq, MirrorFeedbackReq, MirrorFeedbackRes, MirrorHypothesis, MirrorPracticeSuggestion, MirrorRes, MirrorVoiceSuggestion,
+  NoteReq, Person, PersonMergeReq, PersonPatchReq, PersonSplitReq, ReadingAskReq, Relation, RelationReq, RevisitReq, SelfItemCreateReq,
+  SelfItemPatchReq, SelfMarkReq, SuggestionActReq,
 } from "../../../../protocol/api/ledgers.ts";
 import type { KbClaimGovernanceReq, ProposalDecideReq } from "../../../../protocol/api/itself.ts";
 import type { RoomMessageCreateReq, RoomPatchReq } from "../../../../protocol/api/rooms.ts";
@@ -24,7 +25,8 @@ import type { WriteResult, Writes } from "../conn/writes.ts";
 export { fetchCities, fetchMirror, previewLens, type Got, type PostConn, type ReadConn } from "./fetch.ts";
 export type {
   BaziChartData, ChartData, CitiesRes, CityItem, CrosscheckCreateReq, DueRevisit, LensPreviewReq, LensPreviewRes,
-  LiuyaoChartData, MirrorFeedbackReq, MirrorFeedbackRes, MirrorHypothesis, MirrorRes, ReadingAskReq, ZiweiChartData,
+  LiuyaoChartData, MatterCreateReq, MatterReviewReq, MatterReviewRes, MirrorFeedbackReq, MirrorFeedbackRes, MirrorHypothesis,
+  MirrorPracticeSuggestion, MirrorRes, MirrorVoiceSuggestion, ReadingAskReq, ZiweiChartData,
 };
 
 const enc = encodeURIComponent;
@@ -46,9 +48,13 @@ export function makeW5Actions(w: Writes, _store: Store, now: () => number = Date
     regroup(matterId: string, req: In<typeof MatterRegroupReq>): Promise<WriteResult> {
       return w.write({ method: "POST", path: `/api/v1/matters/${enc(matterId)}/regroup`, body: req, target: `matter:${matterId}` });
     },
-    /** #160: open a matter by hand — a new mainline, or a 子事 under `parent_id` */
+    /** #160: open a matter by hand — a new mainline, or a 子事 under `parent_id` (optionally with close_condition / intention / direction) */
     createMatter(req: In<typeof MatterCreateReq>): Promise<WriteResult> {
       return w.write({ method: "POST", path: "/api/v1/matters", body: req, target: req.parent_id ? `matter:${req.parent_id}` : "matters" });
+    },
+    /** guided matter closure review (事收): close matter and/or record owner reflection or queue deep chat review */
+    submitMatterReview(id: string, body: In<typeof MatterReviewReq> = {}): Promise<WriteResult> {
+      return w.write({ method: "POST", path: `/api/v1/matters/${enc(id)}/review`, body, target: `matter:${id}` });
     },
     undoMatterOp(id: string): Promise<WriteResult> {
       return w.write({ method: "POST", path: `/api/v1/matter-ops/${enc(id)}/undo`, body: {}, target: `matter_op:${id}` });

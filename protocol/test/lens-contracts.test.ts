@@ -450,3 +450,104 @@ test("LensPreview, Cities, Mirror, MirrorFeedback, and CrosscheckCreate schemas 
   assert.equal(ccReq.facts_summary.length > 0, true);
   assert.equal(ledgers.CrosscheckCreateReq.safeParse({ question: "缺事实摘要" }).success, false);
 });
+
+test("Issue #281 additive MirrorRes suggestions, MatterCreateReq launch fields, and MatterReview contracts", () => {
+  // New schemas registered in SCHEMAS and JSON-schema convertible
+  for (const name of ["MirrorVoiceSuggestion", "MirrorPracticeSuggestion", "MatterReviewReq", "MatterReviewRes"] as const) {
+    const schema = ledgers[name];
+    assert.ok(schema instanceof z.ZodType, `${name} is exported`);
+    assert.equal(SCHEMAS[`api.ledgers.${name}`], schema, `api.ledgers.${name} registered`);
+    const js = z.toJSONSchema(schema, { unrepresentable: "any", io: "input" });
+    assert.equal(typeof js, "object", `${name} converts to JSON schema`);
+  }
+
+  // POST /api/v1/matters/:id/review registered in ROUTES and WRITES
+  assert.ok(ROUTES.includes("POST /api/v1/matters/:id/review"));
+  assert.equal(WRITES["POST /api/v1/matters/:id/review"]?.kind, "confirmed");
+  assert.equal(WRITES["POST /api/v1/matters/:id/review"]?.locked, undefined);
+
+  // MirrorRes remains backward compatible and accepts additive voice_suggestion / practice_suggestion
+  const legacyMirror = ledgers.MirrorRes.parse({
+    birth_ready: false,
+    hypotheses: [],
+  });
+  assert.equal(legacyMirror.voice_suggestion, undefined);
+  assert.equal(legacyMirror.practice_suggestion, undefined);
+
+  const richMirror = ledgers.MirrorRes.parse({
+    birth_ready: true,
+    bazi: FICTIONAL_BAZI,
+    hypotheses: [],
+    voice_suggestion: {
+      recommended_prefs: ["direct", "structured"],
+      rationale: "先给结论与边界，再展开细节更契合当下节奏。",
+      draft_rules: ["先给三点判断，再附依据"],
+    },
+    practice_suggestion: {
+      title: "每周一次边界检查",
+      body: "每逢周中停五分钟，确认当前主线没有临时扩范围。",
+      markdown_snippet: "## 周中边界检查\n- 核对本周主线收口条件\n",
+    },
+  });
+  assert.deepEqual(richMirror.voice_suggestion?.recommended_prefs, ["direct", "structured"]);
+  assert.equal(richMirror.voice_suggestion?.draft_rules?.length, 1);
+  assert.equal(richMirror.practice_suggestion?.title, "每周一次边界检查");
+
+  // draft_rules is optional on voice_suggestion
+  const voiceNoRules = ledgers.MirrorVoiceSuggestion.parse({
+    recommended_prefs: ["concise"],
+    rationale: "精炼直接。",
+  });
+  assert.equal(voiceNoRules.draft_rules, undefined);
+  assert.equal(ledgers.MirrorVoiceSuggestion.safeParse({ recommended_prefs: ["concise"] }).success, false);
+  assert.equal(ledgers.MirrorPracticeSuggestion.safeParse({ title: "标题", body: "正文" }).success, false);
+
+  // MatterCreateReq remains backward compatible and accepts additive close_condition / intention / direction
+  const legacyMatterCreate = ledgers.MatterCreateReq.parse({ title: "季度复盘" });
+  assert.equal(legacyMatterCreate.close_condition, undefined);
+  assert.equal(legacyMatterCreate.intention, undefined);
+  assert.equal(legacyMatterCreate.direction, undefined);
+
+  const launchMatterCreate = ledgers.MatterCreateReq.parse({
+    title: "新产品起局",
+    domain: "work",
+    why: "起局向导创建",
+    close_condition: "完成首批测试验证并定版",
+    intention: "把核心流程打磨到顺手可用",
+    direction: "先保主干体验，再补边缘配置",
+  });
+  assert.equal(launchMatterCreate.close_condition, "完成首批测试验证并定版");
+  assert.equal(launchMatterCreate.intention, "把核心流程打磨到顺手可用");
+  assert.equal(launchMatterCreate.direction, "先保主干体验，再补边缘配置");
+
+  // MatterReviewReq & MatterReviewRes validation
+  assert.deepEqual(ledgers.MatterReviewReq.parse({}), {});
+  for (const status of ["done", "dropped", "parked"] as const) {
+    assert.equal(ledgers.MatterReviewReq.parse({ status }).status, status);
+  }
+  assert.equal(ledgers.MatterReviewReq.safeParse({ status: "active" }).success, false);
+
+  const reviewReq = ledgers.MatterReviewReq.parse({
+    status: "done",
+    owner_words: "这次节奏比上回稳很多。",
+    feeling: "calm",
+    facts: "按原定日期交付，无返工。",
+    queue_chat: true,
+  });
+  assert.equal(reviewReq.queue_chat, true);
+  assert.equal(reviewReq.status, "done");
+
+  const minReviewRes = ledgers.MatterReviewRes.parse({ ok: true, matter_id: "42" });
+  assert.equal(minReviewRes.review_id, undefined);
+  assert.equal(minReviewRes.queued_chat, undefined);
+
+  const fullReviewRes = ledgers.MatterReviewRes.parse({
+    ok: true,
+    matter_id: "42",
+    review_id: 7,
+    queued_chat: true,
+  });
+  assert.equal(fullReviewRes.review_id, 7);
+  assert.equal(fullReviewRes.queued_chat, true);
+  assert.equal(ledgers.MatterReviewRes.safeParse({ ok: true }).success, false);
+});
