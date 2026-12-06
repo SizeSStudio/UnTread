@@ -11,12 +11,13 @@
 // never cut: a cut command could hide its tail), its diff as a diff, and a request too big for the card says so and
 // can be pulled in full. An ask with AskUserQuestion's questions is answered per question (`answers`), and only when
 // every one has an answer; the answer goes with the version on screen like any decision.
-import { useEffect, useMemo, useState } from 'react'
-import { Pressable, Text, TextInput, View } from 'react-native'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Clipboard, Pressable, Share, Text, TextInput, View } from 'react-native'
 import type { Approval } from '../../../../protocol/api/entities.ts'
 import { ApprovalRes } from '../../../../protocol/api/write.ts'
 import { actions, writes } from '../conn/client.ts'
 import { refOf } from '../conn/actions.ts'
+import type { Op } from '../conn/writes.ts'
 import { useWrites } from '../store/hooks.ts'
 import type { Rec } from '../store/store.ts'
 import { Btn, Refusal, Row } from '../ui/kit.tsx'
@@ -26,7 +27,29 @@ import { pullBlob } from '../html/pull.ts'
 import { DiffView } from '../task/DiffView'
 import { decodeText, shaOf, splitDiff } from '../task/diff.ts'
 import { answersOf, detailOf, pick, type Picks, type Question } from './permission.ts'
-import { deliveryLine, hasContext, sendCardView, type DeliveryTone } from './sendCard.ts'
+import { deliveryActionsOf, deliveryLine, hasContext, sendCardView, type DeliveryTone } from './sendCard.ts'
+
+async function copyToClipboard(text: string): Promise<boolean> {
+  if (!text) return false
+  try {
+    const navClip = typeof navigator !== 'undefined' ? navigator.clipboard : undefined
+    if (navClip?.writeText) {
+      await navClip.writeText(text)
+      return true
+    }
+  } catch { /* fall through to RN Clipboard */ }
+  try {
+    Clipboard.setString(text)
+    return true
+  } catch {
+    try {
+      await Share.share({ message: text })
+      return true
+    } catch {
+      return false
+    }
+  }
+}
 
 const KIND: Record<string, string> = { send: '发出去', plan: '计划', glance: '看一眼', ask: '问我', proposal: '提案', rollback: '回滚' }
 const STATUS: Record<string, string> = { pending: '等你', approved: '批了', rejected: '拒了', expired: '过期了', superseded: '换了新稿', invalidated: '作废了' }
@@ -46,7 +69,7 @@ const plain = (v: unknown, max = 2000): string => {
 
 type Mode = { m: 'view' } | { m: 'edit'; text: string; base: number } | { m: 'redraft'; note: string } | { m: 'reject'; note: string }
 
-export function ApprovalCard({ rec }: { rec: Rec<'approval'> }) {
+export function ApprovalCard({ rec, onDismissDelivery }: { rec: Rec<'approval'>; onDismissDelivery?: () => void }) {
   const a = rec.data
   const target = refOf('approval', a.id)
   const { busy, refusal } = useWrites(writes, (w) => ({ busy: w.busy(target), refusal: w.refusal(target) }))
@@ -112,42 +135,51 @@ export function ApprovalCard({ rec }: { rec: Rec<'approval'> }) {
       ) : null}
 
       {pending && mode.m === 'view' ? (
-        <Row wrap>
-          {questions.length ? null : node ? opts.map((o) => (
-            <Btn key={o.id} small label={o.label} variant={yes(o.kind) ? 'primary' : 'outline'} busy={busy} disabled={!canAct}
-              onPress={() => void actions.decide(a, seen, { action: 'answer', option_id: o.id })} testID={`approval-option-${o.id}`} />
-          )) : (
-            <>
-              <Btn small label={a.kind === 'send' ? '批准，发出去' : '批准'} variant="primary" busy={busy} disabled={!canAct}
-                onPress={() => void actions.decide(a, seen, { action: 'approve' })} testID="approval-approve" />
-              <Btn small label="拒绝" busy={busy} disabled={!canAct} onPress={() => setMode({ m: 'reject', note: '' })} testID="approval-reject" />
-            </>
-          )}
-          {editable ? <Btn small label="改稿" disabled={!canAct} onPress={() => setMode({ m: 'edit', text: a.draft ?? '', base: seen })} testID="approval-edit" /> : null}
-          {editable ? <Btn small label="改一下" disabled={!canAct} onPress={() => setMode({ m: 'redraft', note: '' })} testID="approval-redraft" /> : null}
-          {(['tonight', 'morning', 'monday'] as const).map((u) => (
-            <Btn key={u} small variant="ghost" label={`暂缓到${SNOOZE[u]}`} disabled={!canAct || a.snooze === u} onPress={() => void actions.snooze(a.id, u)} testID={`approval-snooze-${u}`} />
-          ))}
-        </Row>
-      ) : null}
-      {pending && mode.m === 'view' && questions.length ? (
-        <View testID="approval-questions" className="gap-2">
-          {questions.map((q, i) => <QuestionForm key={q.question} q={q} i={i} picks={picks} setPicks={setPicks} disabled={!canAct} />)}
-          <Row wrap>
-            <Btn small variant="primary" label={answers ? '答' : '每一问都答了才能发'} busy={busy} disabled={!canAct || !answers}
-              onPress={() => { if (answers) void actions.decide(a, seen, { action: 'answer', answers }) }} testID="approval-answers-send" />
-            {opts.filter((o) => !yes(o.kind)).map((o) => (
-              <Btn key={o.id} small label={o.label} busy={busy} disabled={!canAct}
-                onPress={() => void actions.decide(a, seen, { action: 'answer', option_id: o.id })} testID={`approval-option-${o.id}`} />
-            ))}
-          </Row>
+        <View className="gap-2.5">
+          {!questions.length || editable ? (
+            <Row wrap>
+              {questions.length ? null : node ? opts.map((o) => (
+                <Btn key={o.id} small label={o.label} variant={yes(o.kind) ? 'primary' : 'outline'} busy={busy} disabled={!canAct}
+                  onPress={() => void actions.decide(a, seen, { action: 'answer', option_id: o.id })} testID={`approval-option-${o.id}`} />
+              )) : (
+                <>
+                  <Btn small label={a.kind === 'send' ? '批准，发出去' : '批准'} variant="primary" busy={busy} disabled={!canAct}
+                    onPress={() => void actions.decide(a, seen, { action: 'approve' })} testID="approval-approve" />
+                  <Btn small label="拒绝" busy={busy} disabled={!canAct} onPress={() => setMode({ m: 'reject', note: '' })} testID="approval-reject" />
+                </>
+              )}
+              {editable ? <Btn small label="改稿" disabled={!canAct} onPress={() => setMode({ m: 'edit', text: a.draft ?? '', base: seen })} testID="approval-edit" /> : null}
+              {editable ? <Btn small label="改一下" disabled={!canAct} onPress={() => setMode({ m: 'redraft', note: '' })} testID="approval-redraft" /> : null}
+            </Row>
+          ) : null}
+          {questions.length ? (
+            <View testID="approval-questions" className="gap-2">
+              {questions.map((q, i) => <QuestionForm key={q.question} q={q} i={i} picks={picks} setPicks={setPicks} disabled={!canAct} />)}
+              <Row wrap>
+                <Btn small variant="primary" label={answers ? '答' : '每一问都答了才能发'} busy={busy} disabled={!canAct || !answers}
+                  onPress={() => { if (answers) void actions.decide(a, seen, { action: 'answer', answers }) }} testID="approval-answers-send" />
+                {opts.filter((o) => !yes(o.kind)).map((o) => (
+                  <Btn key={o.id} small label={o.label} busy={busy} disabled={!canAct}
+                    onPress={() => void actions.decide(a, seen, { action: 'answer', option_id: o.id })} testID={`approval-option-${o.id}`} />
+                ))}
+              </Row>
+            </View>
+          ) : null}
+          {a.kind === 'ask' && !questions.length ? (
+            <Row>
+              <TextInput value={answer} onChangeText={setAnswer} placeholder="自己答" placeholderTextColorClassName="accent-muted-foreground" maxLength={4000} className="flex-1 border border-border rounded-lg p-2 text-foreground" />
+              <Btn small label="答" busy={busy} disabled={!canAct || !answer.trim()} onPress={() => { void actions.decide(a, seen, { action: 'answer', text: answer.trim() }); setAnswer('') }} />
+            </Row>
+          ) : null}
+          {/* Snooze chips sit on their own separated row below primary actions to prevent fat-finger mis-taps. */}
+          <View testID="approval-snooze-row" className="pt-1.5 border-t border-border/60">
+            <Row wrap>
+              {(['tonight', 'morning', 'monday'] as const).map((u) => (
+                <Btn key={u} small variant="ghost" label={`暂缓到${SNOOZE[u]}`} disabled={!canAct || a.snooze === u} onPress={() => void actions.snooze(a.id, u)} testID={`approval-snooze-${u}`} />
+              ))}
+            </Row>
+          </View>
         </View>
-      ) : null}
-      {pending && mode.m === 'view' && a.kind === 'ask' && !questions.length ? (
-        <Row>
-          <TextInput value={answer} onChangeText={setAnswer} placeholder="自己答" placeholderTextColorClassName="accent-muted-foreground" maxLength={4000} className="flex-1 border border-border rounded-lg p-2 text-foreground" />
-          <Btn small label="答" busy={busy} disabled={!canAct || !answer.trim()} onPress={() => { void actions.decide(a, seen, { action: 'answer', text: answer.trim() }); setAnswer('') }} />
-        </Row>
       ) : null}
 
       {pending && mode.m === 'edit' ? (
@@ -180,7 +212,7 @@ export function ApprovalCard({ rec }: { rec: Rec<'approval'> }) {
       <Refusal op={refusal} onDismiss={(id) => writes.dismiss(id)}
         extra={refusal?.state === 'conflict' && mode.m === 'edit' ? <Text className="text-foreground text-xs">你写的还在框里；上面是现在的稿子。</Text> : null} />
 
-      {!pending ? <Outcome a={a} /> : null}
+      {!pending ? <Outcome a={a} busy={busy} onDismissDelivery={onDismissDelivery} /> : null}
     </View>
   )
 }
@@ -239,7 +271,7 @@ function RequestDetail({ a }: { a: Approval }) {
       {field('原样', d.raw)}
       {blob ? (
         <View className="gap-1">
-          <Pressable onPress={() => void pull()} testID="approval-request-full" accessibilityRole="button">
+          <Pressable hitSlop={8} onPress={() => void pull()} testID="approval-request-full" accessibilityRole="button">
             <Text className="text-foreground text-xs underline">
               上面只是开头：全文 {Math.ceil(blob.size / 1024)} KB{full.s === 'loading' ? ' · 在拉…' : full.s === 'error' ? ` · ${full.error}` : full.s === 'yes' ? '' : ' · 点开拉全文'}
             </Text>
@@ -285,15 +317,45 @@ function SendSections({ a }: { a: Approval }) {
 
 const TONE: Record<DeliveryTone, string> = { going: 'text-muted-foreground', ok: 'text-success', bad: 'text-destructive' }
 
-function Outcome({ a }: { a: Approval }) {
+function Outcome({ a, busy, onDismissDelivery }: { a: Approval; busy?: Op | undefined; onDismissDelivery?: () => void }) {
   const answer = plain(a.answer, 400)
   const delivery = a.kind === 'send' ? deliveryLine(a) : null
+  const recovery = useMemo(() => deliveryActionsOf(a), [a])
+  const [copied, setCopied] = useState(false)
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(() => () => { if (timer.current) clearTimeout(timer.current) }, [])
+
+  const onCopy = () => {
+    if (!recovery?.copyText) return
+    void copyToClipboard(recovery.copyText).then((ok) => {
+      if (!ok) return
+      setCopied(true)
+      if (timer.current) clearTimeout(timer.current)
+      timer.current = setTimeout(() => setCopied(false), 1800)
+    })
+  }
+
   return (
-    <View className="gap-0.5">
+    <View className="gap-1.5">
       {a.decided_at ? <Text className="text-muted-foreground text-xs">{STATUS[a.status] ?? a.status} · {time(a.decided_at)}{a.decided_by ? ` · ${a.decided_by}` : ''}</Text> : null}
       {a.decide_note ? <Text selectable className="text-muted-foreground text-xs">{a.decide_note}</Text> : null}
       {answer ? <Text selectable className="text-muted-foreground text-xs">答：{answer}</Text> : null}
       {delivery ? <Text testID="approval-delivery" selectable className={`text-[13px] font-medium ${TONE[delivery.tone]}`}>{delivery.text}</Text> : null}
+      {recovery && (recovery.canRetry || recovery.canCopy || (recovery.canDismiss && onDismissDelivery)) ? (
+        <View testID="approval-delivery-actions" className="pt-1">
+          <Row wrap>
+            {recovery.canRetry ? (
+              <Btn small variant="primary" label={recovery.retryLabel} busy={busy} onPress={() => void actions.retryApproval(a.id)} testID="approval-retry" />
+            ) : null}
+            {recovery.canCopy ? (
+              <Btn small variant="outline" label={copied ? '已复制原文' : '复制原文'} onPress={onCopy} testID="approval-copy" />
+            ) : null}
+            {recovery.canDismiss && onDismissDelivery ? (
+              <Btn small variant="ghost" label={recovery.dismissLabel} onPress={onDismissDelivery} testID="approval-dismiss-delivery" />
+            ) : null}
+          </Row>
+        </View>
+      ) : null}
       {/* a send card's result is the bare delivery status, which the line above already says in words */}
       {a.result && !delivery ? <Text selectable className="text-muted-foreground text-xs">{a.result}</Text> : null}
     </View>

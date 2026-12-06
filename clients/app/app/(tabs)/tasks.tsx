@@ -1,7 +1,7 @@
 // 任务 (DESIGN §触6.1 办): what waits on me first, then what finished since I last looked, then what runs, then the rest.
-import { useEffect, useMemo } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'expo-router'
-import { Pressable, ScrollView, Text, View } from 'react-native'
+import { Pressable, RefreshControl, ScrollView, Text, View } from 'react-native'
 import { TasksRes } from '../../../../protocol/api/tasks.ts'
 import { conn, store, useConn } from '../../src/conn/client.ts'
 import { refOf } from '../../src/conn/actions.ts'
@@ -16,14 +16,30 @@ export default function Tasks() {
   const all = useList(store, 'task')
   const reads = useList(store, 'read')
   const nodes = useList(store, 'node')
-  const live = useConn().s === 'live'
+  const connState = useConn()
+  const live = connState.s === 'live'
+  const [refreshing, setRefreshing] = useState(false)
+
+  const fetchTasks = useCallback(async () => {
+    const r = await conn.request('GET', '/api/v1/tasks', { query: { status: 'all' } })
+    const p = r.status === 200 ? TasksRes.safeParse(r.body) : null
+    if (p?.success) for (const t of p.data.tasks) store.current('task', t, p.data.seq)
+  }, [])
+
   useEffect(() => {
     if (!live) return
-    void conn.request('GET', '/api/v1/tasks', { query: { status: 'all' } }).then((r) => {
-      const p = r.status === 200 ? TasksRes.safeParse(r.body) : null
-      if (p?.success) for (const t of p.data.tasks) store.current('task', t, p.data.seq)
-    }, () => {})
-  }, [live])
+    void fetchTasks().catch(() => {})
+  }, [live, fetchTasks])
+
+  const onRefresh = useCallback(() => {
+    if (!live) {
+      if (connState.s === 'retry' || connState.s === 'waiting_hub') conn.retryNow()
+      return
+    }
+    setRefreshing(true)
+    void fetchTasks().catch(() => {}).finally(() => setRefreshing(false))
+  }, [live, connState.s, fetchTasks])
+
   const rows = useMemo(() => {
     const seen = new Map(reads.map((r) => [r.data.ref, r.data.upto_ts ?? r.data.read_at]))
     return all.map((r) => ({ t: r.data, rank: taskRank(r.data, seen.get(refOf('task', r.data.id)) ?? undefined) }))
@@ -41,7 +57,10 @@ export default function Tasks() {
           </Pressable>
         </Link>
       </View>
-      <ScrollView contentContainerClassName="py-5 px-5">
+      <ScrollView
+        contentContainerClassName="py-5 px-5"
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} />}
+      >
         <View className="w-full max-w-[780px] self-center gap-2.5">
           {rows.length ? rows.map(({ t }) => {
             const line = taskLine(t, name(t.node))

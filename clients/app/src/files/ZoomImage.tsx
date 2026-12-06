@@ -3,6 +3,7 @@
 // gesture library to set up for one screen.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Image, PanResponder, View, type GestureResponderEvent, type LayoutChangeEvent } from 'react-native'
+import { createTapDisambiguator, TAP_DISAMBIGUATE_MS } from './tap.ts'
 
 type Pt = { x: number; y: number }
 const dist = (e: GestureResponderEvent) => {
@@ -16,9 +17,18 @@ export function ZoomImage({ uri, onPoint, point }: { uri: string; onPoint?: (p: 
   const [t, setT] = useState({ s: 1, x: 0, y: 0 })
   const tRef = useRef(t)
   tRef.current = t
-  const g = useRef({ start: { s: 1, x: 0, y: 0 }, d0: 0, moved: false, lastTap: 0 })
+  const g = useRef({ start: { s: 1, x: 0, y: 0 }, d0: 0, moved: false })
   const onPointRef = useRef(onPoint)
   onPointRef.current = onPoint
+
+  const tapper = useMemo(() => createTapDisambiguator<Pt>({
+    delayMs: TAP_DISAMBIGUATE_MS,
+    onDouble: () => setT(tRef.current.s > 1 ? { s: 1, x: 0, y: 0 } : { s: 2.5, x: 0, y: 0 }),
+    onSingle: (pt) => onPointRef.current?.(pt),
+  }), [])
+
+  useEffect(() => () => tapper.cancel(), [tapper])
+  useEffect(() => { if (!onPoint) tapper.cancel() }, [onPoint, tapper])
 
   useEffect(() => { Image.getSize(uri, (w, h) => setNat({ w, h }), () => {}) }, [uri])
 
@@ -47,31 +57,35 @@ export function ZoomImage({ uri, onPoint, point }: { uri: string; onPoint?: (p: 
         const s = Math.min(6, Math.max(1, g.current.start.s * (d / g.current.d0)))
         setT({ ...tRef.current, s, ...(s === 1 ? { x: 0, y: 0 } : {}) })
         g.current.moved = true
+        tapper.cancel()
       } else if (tRef.current.s > 1) {
         setT({ s: tRef.current.s, x: g.current.start.x + gs.dx, y: g.current.start.y + gs.dy })
-        if (Math.abs(gs.dx) + Math.abs(gs.dy) > 6) g.current.moved = true
-      } else if (Math.abs(gs.dx) + Math.abs(gs.dy) > 6) g.current.moved = true
+        if (Math.abs(gs.dx) + Math.abs(gs.dy) > 6) {
+          g.current.moved = true
+          tapper.cancel()
+        }
+      } else if (Math.abs(gs.dx) + Math.abs(gs.dy) > 6) {
+        g.current.moved = true
+        tapper.cancel()
+      }
     },
     onPanResponderRelease: (e) => {
       if (g.current.moved) return
-      const now = Date.now()
-      if (now - g.current.lastTap < 280) {
-        g.current.lastTap = 0
-        setT(tRef.current.s > 1 ? { s: 1, x: 0, y: 0 } : { s: 2.5, x: 0, y: 0 })
-        return
+      let pt: Pt | null = null
+      if (onPointRef.current) {
+        // undo the transform (scale about the box centre, then translate) to get a point on the scale-1 picture
+        const { locationX, locationY } = e.nativeEvent
+        const f = fitRef.current, cur = tRef.current
+        if (f.w > 0 && f.h > 0) {
+          const cx = f.x + f.w / 2, cy = f.y + f.h / 2
+          const bx = (locationX - cur.x - cx) / cur.s + cx, by = (locationY - cur.y - cy) / cur.s + cy
+          const x = (bx - f.x) / f.w, y = (by - f.y) / f.h
+          if (x >= 0 && x <= 1 && y >= 0 && y <= 1) pt = { x, y }
+        }
       }
-      g.current.lastTap = now
-      const cb = onPointRef.current
-      if (!cb) return
-      // undo the transform (scale about the box centre, then translate) to get a point on the scale-1 picture
-      const { locationX, locationY } = e.nativeEvent
-      const f = fitRef.current, cur = tRef.current
-      const cx = f.x + f.w / 2 + 0, cy = f.y + f.h / 2
-      const bx = (locationX - cur.x - cx) / cur.s + cx, by = (locationY - cur.y - cy) / cur.s + cy
-      const x = (bx - f.x) / f.w, y = (by - f.y) / f.h
-      if (x >= 0 && x <= 1 && y >= 0 && y <= 1) cb({ x, y })
+      tapper.tap(pt)
     },
-  }), [])
+  }), [tapper])
 
   const onLayout = (e: LayoutChangeEvent) => setBox({ w: e.nativeEvent.layout.width, h: e.nativeEvent.layout.height })
   return (

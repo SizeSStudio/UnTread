@@ -96,7 +96,7 @@ export function FileViewer({ params }: { params: Params }) {
   return (
     <View testID="file-viewer" className="flex-1 bg-background">
       <View className="flex-row items-center gap-2 px-3 py-2 border-b border-border">
-        <Pressable testID="file-back" onPress={back} accessibilityRole="button" className="px-1"><Text className="text-muted-foreground text-lg">‹</Text></Pressable>
+        <Pressable testID="file-back" onPress={back} accessibilityRole="button" hitSlop={12} className="px-2 py-1 -ml-1"><Text className="text-muted-foreground text-lg">‹</Text></Pressable>
         <View className="flex-1 min-w-0">
           <Text testID="file-name" className="text-foreground font-semibold" numberOfLines={1}>{name}</Text>
           <Text className="text-muted-foreground text-[11px]" numberOfLines={1}>{KIND_NAME[kind] ?? '文件'}{src?.via === 'file' ? ` · ${src.path}` : ''}</Text>

@@ -1,13 +1,13 @@
 // The main conversation (lane console:main): compact UnTread v1.1 header with quick pills (今天, 等你 N),
 // welcoming onboarding surface when unpaired, centered editorial timeline, and floating island composer.
-import { useMemo } from 'react'
 import { Link, useRouter } from 'expo-router'
 import { Pressable, Text, useWindowDimensions, View } from 'react-native'
 import { bridge } from '../../src/bridge.ts'
-import { store, useConn, useHubPresence, usePairing } from '../../src/conn/client.ts'
+import { store, useBooted, useConn, useHubPresence, usePairing } from '../../src/conn/client.ts'
 import { Composer } from '../../src/chat/Composer.tsx'
 import { Timeline } from '../../src/chat/Timeline.tsx'
 import { useList } from '../../src/store/hooks.ts'
+import { useWaiting } from '../../src/useWaiting.ts'
 import { BrandMark } from '../../src/ui/BrandMark'
 import { DESKTOP_BREAKPOINT } from '../../src/ui/DesktopShell.tsx'
 import { Icon } from '../../src/ui/Icon'
@@ -67,11 +67,11 @@ function UnpairedWelcome() {
 export default function Chat() {
   const { width } = useWindowDimensions()
   const isDesktop = width >= DESKTOP_BREAKPOINT
+  const booted = useBooted()
   const paired = usePairing()
   const connState = useConn()
   const threads = useList(store, 'thread')
-  const approvals = useList(store, 'approval')
-  const waiting = useMemo(() => approvals.filter((a) => a.data.status === 'pending').length, [approvals])
+  const waitingCount = useWaiting(store).count
   const main = threads.find((t) => t.data.lane === MAIN)
   useViewing(main ? `thread:${main.data.id}` : null)
 
@@ -97,24 +97,31 @@ export default function Chat() {
 
         <View className="mac-no-drag flex-row items-center gap-2">
           <Link href="/today" testID="today-link" asChild>
-            <Pressable accessibilityRole="link" className="flex-row items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted">
+            <Pressable accessibilityRole="link" hitSlop={6} className="flex-row items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted">
               <View className="text-muted-foreground"><Icon name="sun" size={14} /></View>
               <Text className="text-foreground text-xs font-medium">今天</Text>
             </Pressable>
           </Link>
 
-          {waiting ? (
+          {waitingCount > 0 ? (
             <Link href="/waiting" testID="waiting-link" asChild>
-              <Pressable accessibilityRole="link" className="flex-row items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-warning hover:opacity-90">
+              <Pressable accessibilityRole="link" hitSlop={6} className="flex-row items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-warning hover:opacity-90">
                 <View className="text-warning-foreground"><Icon name="bell" size={14} /></View>
-                <Text className="text-warning-foreground text-xs font-semibold">等你 {waiting}</Text>
+                <Text className="text-warning-foreground text-xs font-semibold">等你 {waitingCount}</Text>
+              </Pressable>
+            </Link>
+          ) : paired ? (
+            <Link href="/waiting" testID="waiting-link-quiet" asChild>
+              <Pressable accessibilityRole="link" hitSlop={6} className="flex-row items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted">
+                <View className="text-muted-foreground"><Icon name="bell" size={13} /></View>
+                <Text className="text-muted-foreground text-xs font-medium">等你</Text>
               </Pressable>
             </Link>
           ) : null}
 
           {!isDesktop ? (
             <Link href="/self" asChild>
-              <Pressable accessibilityRole="link" className="flex-row items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted">
+              <Pressable accessibilityRole="link" hitSlop={6} className="flex-row items-center gap-1 px-2.5 py-1.5 rounded-lg border border-border bg-card hover:bg-muted">
                 <View className="text-muted-foreground"><Icon name="self" size={14} /></View>
                 <Text className="text-foreground text-xs font-medium">设置</Text>
               </Pressable>
@@ -123,7 +130,11 @@ export default function Chat() {
         </View>
       </View>
 
-      {!paired && !main ? (
+      {!booted && !paired && !main ? (
+        <View testID="boot-loading" className="flex-1 items-center justify-center px-6">
+          <Text className="text-muted-foreground text-xs">正在唤醒…</Text>
+        </View>
+      ) : !paired && !main ? (
         <UnpairedWelcome />
       ) : (
         <KeyboardRoom>

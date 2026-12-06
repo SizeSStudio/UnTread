@@ -30,6 +30,8 @@ export const {
   presence,
   push,
   boot,
+  isBooted,
+  subscribeBooted,
   pair,
   unpair,
   defaultName,
@@ -59,6 +61,10 @@ export function useHubMeta(): HubMeta | null {
 
 export function usePairing(): Pairing | null {
   return useSyncExternalStore((f) => rt.subscribePairing(f), () => rt.getPairing(), () => rt.getPairing())
+}
+
+export function useBooted(): boolean {
+  return useSyncExternalStore((f) => rt.subscribeBooted(f), () => rt.isBooted(), () => rt.isBooted())
 }
 
 export function usePush(): PushState {

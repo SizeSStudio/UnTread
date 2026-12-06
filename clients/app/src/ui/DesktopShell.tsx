@@ -8,7 +8,7 @@ import { Platform, Pressable, ScrollView, Text, useWindowDimensions, View } from
 import { usePathname, useRouter, type Href } from 'expo-router'
 import { store, useConn, usePairing } from '../conn/client.ts'
 import { useList } from '../store/hooks.ts'
-import { taskLine } from '../task/status.ts'
+import { useWaiting } from '../useWaiting.ts'
 import { bridge } from '../bridge.ts'
 import { BrandMark } from './BrandMark'
 import { CommandPalette } from './CommandPalette.tsx'
@@ -51,21 +51,13 @@ export function DesktopShell({ children }: { children: ReactNode }) {
   const connState = useConn()
   const paired = usePairing()
   const upd = useDesktopUpdater()
-  const approvals = useList(store, 'approval')
-  const tasks = useList(store, 'task')
-  const nodes = useList(store, 'node')
   const threads = useList(store, 'thread')
   const [paletteOpen, setPaletteOpen] = useState(false)
 
   const isDesktop = width >= DESKTOP_BREAKPOINT && pathname !== '/selftest'
   const isMacWeb = Platform.OS === 'web' && !!bridge
 
-  const waiting = useMemo(() => approvals.filter((a) => a.data.status === 'pending').length, [approvals])
-  const tasksAttention = useMemo(() => {
-    const nodeName = (id: string | null) => (id ? nodes.find((n) => n.data.id === id)?.data.name ?? id : '')
-    return tasks.filter((t) => taskLine(t.data, nodeName(t.data.node)).tone === 'you').length
-  }, [tasks, nodes])
-  const workBadge = waiting + tasksAttention
+  const workBadge = useWaiting(store).count
 
   const recentThreads = useMemo(
     () => threads
