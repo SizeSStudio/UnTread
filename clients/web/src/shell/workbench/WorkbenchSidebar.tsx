@@ -35,6 +35,7 @@ import {
   type NavTab,
   type OpenSettingsHandler,
 } from '../../lib/workbench.ts'
+import { resolveSidebarVisibility, type WorkbenchMode } from './companion-mode.ts'
 import type { ConnStatusMeta } from './WorkbenchTitlebar.tsx'
 import type { Rec } from '../../../../shared/src/store/store.ts'
 
@@ -119,6 +120,8 @@ export function WorkbenchSidebar({
   activeRoomId = null,
   onSelectRoom,
   onCreateRoom,
+  workbenchMode = 'pro',
+  onToggleWorkbenchMode,
 }: {
   activeTab: NavTab
   onNavigate: (tab: NavTab) => void
@@ -147,6 +150,8 @@ export function WorkbenchSidebar({
   activeRoomId?: string | null
   onSelectRoom?: (roomId: string) => void
   onCreateRoom?: () => void
+  workbenchMode?: WorkbenchMode
+  onToggleWorkbenchMode?: () => void
 }) {
   const [threadQuery, setThreadQuery] = useState('')
   const [groupByMatter, setGroupByMatter] = usePersistedBool(SIDEBAR_GROUP_BY_MATTER_KEY, true)
@@ -800,9 +805,17 @@ export function WorkbenchSidebar({
 
   const hasAnyTopics = partition.topicThreads.length > 0 || partition.archivedThreads.length > 0
   const hasAnyTasks = partition.activeTasks.length > 0 || partition.completedTasks.length > 0
+  const visibility = resolveSidebarVisibility(workbenchMode, {
+    hasActiveTasks: hasAnyTasks,
+    hasRooms: rooms.length > 0,
+    hasSpecialists: partition.specialistItems.length > 0 || partition.orphanSpecialistThreads.length > 0,
+  })
 
   return (
-    <div className="h-full min-h-0 overflow-hidden flex flex-col bg-[var(--bg-rail)] select-none">
+    <div
+      data-workbench-mode={workbenchMode}
+      className="h-full min-h-0 overflow-hidden flex flex-col bg-[var(--bg-rail)] select-none"
+    >
       {/* Search / Command trigger */}
       <div className="shrink-0 px-2.5 pt-2.5 pb-1.5">
         <button
@@ -885,7 +898,7 @@ export function WorkbenchSidebar({
       ) : null}
 
       {/* ── SECTION 1.5: 专项幕僚（PD-05 #189，轻声明式频道直连 + 快捷跳配置） ── */}
-      {pairing ? (
+      {pairing && visibility.showSpecialists ? (
         <section
           data-testid="sidebar-specialists-section"
           aria-label="专项幕僚"
@@ -938,7 +951,7 @@ export function WorkbenchSidebar({
       ) : null}
 
       {/* ── SECTION 1.75: 协作作战室（多 Agent 并行攻坚空间，v0.27） ── */}
-      {pairing ? (
+      {pairing && visibility.showRooms ? (
         <section
           data-testid="sidebar-rooms-section"
           aria-label="协作作战室"
@@ -1289,7 +1302,7 @@ export function WorkbenchSidebar({
       </section>
 
       {/* ── SECTION 3: 干活线程（独立折叠区，参考 Cindy/Orca） ── */}
-      {pairing ? (
+      {pairing && visibility.showTasks ? (
         <section
           data-testid="sidebar-tasks-section"
           aria-label="干活线程"
@@ -1389,7 +1402,7 @@ export function WorkbenchSidebar({
 
       {/* Footer: Local Always-On Service & Executor Strip + Settings */}
       <div className="shrink-0 p-2 border-t border-[var(--border-subtle)] flex flex-col gap-1">
-        {pairing ? (
+        {pairing && visibility.showServiceCard ? (
           <button
             type="button"
             data-testid="sidebar-service-card"
@@ -1450,6 +1463,21 @@ export function WorkbenchSidebar({
           <span>设置</span>
           <span className="ml-auto text-xs text-[var(--ink-tertiary)] font-mono">⌘,</span>
         </button>
+        {visibility.showSwitchToProHint && onToggleWorkbenchMode ? (
+          <button
+            type="button"
+            data-testid="sidebar-switch-to-pro"
+            onClick={() => {
+              onToggleWorkbenchMode()
+              onDismissPeek()
+            }}
+            title="切回专业工作台视图，展开专项幕僚、作战室与主节点状态"
+            className="w-full flex items-center justify-center gap-1.5 px-2 py-1 rounded-[var(--r-micro)] text-[11.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
+          >
+            <Icon name="sliders" size={11} />
+            <span>切到专业工作台</span>
+          </button>
+        ) : null}
       </div>
     </div>
   )
