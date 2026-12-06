@@ -13,6 +13,7 @@ import { isPrivateWorkbench } from "../turn.ts";
 
 // queueReply lives in reply.ts now (the others column needs the commitment check next to it)
 export { queueReply } from "../reply.ts";
+export { registerArtifactTools } from "../artifacts/widget.ts";
 
 const MEMORY_MAX = 12_000;
 

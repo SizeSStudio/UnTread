@@ -3,7 +3,7 @@
 // redacted on the way out like run errors are. Who may see which is PRIVACY in protocol/api/ledgers.ts: views.ts's
 // visibleTo is the wall, this file only shapes rows.
 import {
-  W5_ENTITY_NAMES, type Body, type Crosscheck, type Event, type Matter, type MatterOp, type Note, type Outlook, type Reading,
+  MatterBoardStage, W5_ENTITY_NAMES, type Body, type Crosscheck, type Event, type Matter, type MatterOp, type Note, type Outlook, type Reading,
   type Review, type Revisit, type SelfItem, type Suggestion, type Tidy, type Timer, type W5EntityName,
 } from "../../../protocol/api/entities.ts";
 import { PRIVACY, type Privacy } from "../../../protocol/api/ledgers.ts";
@@ -20,6 +20,11 @@ function json<T>(v: unknown, dflt: T): T {
 }
 const strs = (v: unknown): string[] => { const a = json<unknown>(v, []); return Array.isArray(a) ? a.map(String) : []; };
 const ints = (v: unknown): number[] => { const a = json<unknown>(v, []); return Array.isArray(a) ? a.map(Number).filter(Number.isFinite) : []; };
+const boardStageOf = (v: unknown): Matter["board_stage"] => {
+  if (typeof v !== "string" || !v) return null;
+  const parsed = MatterBoardStage.safeParse(v);
+  return parsed.success ? parsed.data : null;
+};
 
 export const eventView = (r: Row): Event => ({
   id: String(r.id), ts: Number(r.ts), source: String(r.source), ref: String(r.ref), place: str(r.place), actor: str(r.actor),
@@ -33,6 +38,7 @@ export function matterView(db: Db, r: Row, counts = true): Matter {
     close_condition: str(r.close_condition), keys: strs(r.keys_json), parent_id: int(r.parent_id), merged_into: int(r.merged_into),
     paused_at: int(r.paused_at), last_activity_at: int(r.last_activity_at), opened_at: int(r.opened_at), closed_at: int(r.closed_at),
     reviewed_at: int(r.reviewed_at),
+    board_stage: boardStageOf(r.board_stage),
   };
   if (!counts) return m;
   const id = Number(r.id);

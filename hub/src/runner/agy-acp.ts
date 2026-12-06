@@ -4,7 +4,7 @@
 // tools through a local per-lane stdio MCP shim (all privacy guards & L2 approval gates stay enforced in Hub).
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { createServer, type Server } from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,7 +17,15 @@ import { StreamRedactor } from "../tools/redact.ts";
 import { callTool, type ToolCtx, type ToolDef } from "../tools/registry.ts";
 import { onCardClosed, submitApproval, voidCard } from "../approvals.ts";
 import { classifyNative, NATIVE_OPTIONS, recordNativePermissionTrace, type PermissionMode } from "./agy-permission.ts";
-import { compileMcpForAgy, mcpSignature, recordMcpInjectTrace, toAcpMcpServers, type CompiledMcpBundle } from "./mcp-inject.ts";
+import { compileMcpForAgy, mcpSignature, recordMcpInjectTrace, type CompiledMcpBundle } from "./mcp-inject.ts";
+import {
+  bridgeHttpMcpServer,
+  bridgeStdioMcpServer,
+  UT_MCP_BRIDGE_TOKEN,
+  UT_MCP_BRIDGE_URL,
+  type McpBridgeLauncher,
+} from "./mcp-shim.ts";
+import type { CompactResult, ContextUsage } from "./compaction.ts";
 import { recordTrace } from "../audit/traces.ts";
 import type { RunAttachment, RunOpts, RunResult, Runner } from "./types.ts";
 
@@ -261,6 +269,9 @@ export function formatDeniedTurnNotice(denied: readonly DeniedEntry[]): string {
   return `这一轮有操作没放行：${items}。模型没再接着说。这些操作触发了安全边界限制，想继续的话，换个做法跟我说一声。`;
 }
 
+const DEFAULT_CANCEL_GRACE_MS = 10_000;
+const DEFAULT_MAX_RESIDENT_LANES = 8;
+
 interface ActiveTurn {
   tools: ToolDef[];
   ctx: ToolCtx;
@@ -278,7 +289,14 @@ interface ActiveTurn {
   fullText: string;
   /** most recent complete assistant message block emitted in this turn (preserved whole across internal blank lines) */
   lastMessage: string;
+  /** ordered inbox_ids accepted by steer() during this turn */
   steered: number[];
+  /** steered inbox_ids whose concurrent session/prompt has not settled yet */
+  pendingSteers: Set<number>;
+  /** steered inbox_ids whose concurrent session/prompt failed or was cancelled before consumption */
+  undeliveredSteers: Set<number>;
+  /** settlement promises for in-flight steer session/prompt RPCs */
+  steerPromises: Promise<void>[];
   usage: { input: number; output: number; cacheRead: number; cacheWrite: number };
 }
 
@@ -290,14 +308,19 @@ interface AcpLane {
   bridge: Server;
   bridgeUrl: string;
   bridgeToken: string;
+  shimClients: Set<ServerResponse>;
+  notifyToolsChanged: () => void;
   declaredTools: ToolDef[];
   declaredToolSig: string;
+  boundarySig: string;
+  hubToolsSig: string;
   sessionId: string;
   appliedModel?: string;
   appliedThought?: ThoughtLevel;
   caps: Record<string, any>;
   running: boolean;
   closed: boolean;
+  lastActive: number;
   stderr: string[];
   turn: ActiveTurn | null;
   idleTimer?: ReturnType<typeof setTimeout>;
@@ -328,6 +351,25 @@ function mcpSchemaOf(tools: ToolDef[]) {
     const { $schema: _s, ...inputSchema } = z.toJSONSchema(t.schema, { io: "input" }) as Record<string, unknown>;
     return { name: t.name, description: t.description, inputSchema };
   });
+}
+
+function hubToolsSignature(tools: ToolDef[]): string {
+  const sorted = [...tools].sort((a, b) => a.name.localeCompare(b.name));
+  return createHash("sha256").update(JSON.stringify(mcpSchemaOf(sorted))).digest("hex").slice(0, 16);
+}
+
+/**
+ * Antigravity attaches a synthetic `toolSummary` field to MCP tool calls. Strip it when the
+ * target tool's Zod schema does not declare `toolSummary` so `.strict()` schemas still pass.
+ */
+export function stripUndeclaredToolSummary(def: ToolDef, rawArgs: unknown): unknown {
+  if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return rawArgs;
+  if (!("toolSummary" in rawArgs)) return rawArgs;
+  const shape = (def.schema as { shape?: Record<string, unknown> })?.shape;
+  if (shape && "toolSummary" in shape) return rawArgs;
+  const copy: Record<string, unknown> = { ...(rawArgs as Record<string, unknown>) };
+  delete copy.toolSummary;
+  return copy;
 }
 
 /** AGENTS.md (#94, PD-01/PD-02): capability-first instructions matching permission_mode, followed by the 4 red lines. */
@@ -389,6 +431,10 @@ export interface AgyAcpRunnerOpts {
   approvalPollMs?: number;
   /** How long a waiting native permission request waits for its glance card (under session/prompt's 15 min). */
   approvalWaitMs?: number;
+  /** Grace period after `session/cancel` before force-killing a wedged `agy` process (default 10s). */
+  cancelGraceMs?: number;
+  /** Maximum number of resident warm lanes kept alive simultaneously (default 8, LRU eviction of oldest idle). */
+  maxResident?: number;
 }
 
 export class AgyAcpRunner implements Runner {
@@ -397,7 +443,10 @@ export class AgyAcpRunner implements Runner {
   readonly #idleMs: number;
   readonly #nodeExec: string;
   readonly #waitMs: number;
+  readonly #cancelGraceMs: number;
+  readonly #maxResident: number;
   #lanes = new Map<string, AcpLane>();
+  #contextUsage = new Map<string, ContextUsage>();
   #approvalWaiters = new Map<number, ApprovalWaiter>();
   #unsubApproval: (() => void) | null = null;
 
@@ -407,6 +456,8 @@ export class AgyAcpRunner implements Runner {
     this.#idleMs = opts.idleMs ?? IDLE_RELEASE_MS;
     this.#nodeExec = opts.nodeExec ?? process.execPath;
     this.#waitMs = opts.approvalWaitMs ?? 14 * 60_000;
+    this.#cancelGraceMs = opts.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
+    this.#maxResident = Math.max(1, opts.maxResident ?? DEFAULT_MAX_RESIDENT_LANES);
     mkdirSync(this.#lanesDir, { recursive: true });
     this.#unsubApproval = onCardClosed("glance", (_db, row) => {
       const aid = Number(row.id);
@@ -425,17 +476,88 @@ export class AgyAcpRunner implements Runner {
     return this.#approvalWaiters.size;
   }
 
+  /** Number of currently resident warm ACP lanes (for LRU cap assertions in tests). */
+  get residentLaneCount(): number {
+    return this.#lanes.size;
+  }
+
+  /** Lane keys currently resident in memory. */
+  residentLanes(): string[] {
+    return [...this.#lanes.keys()];
+  }
+
+  /** Latest ACP `usage_update` context utilization captured for a lane. */
+  getContextUsage(lane: string): ContextUsage | null {
+    return this.#contextUsage.get(lane) ?? null;
+  }
+
+  /** Request context compaction on a warm idle ACP lane between turns. */
+  async compact(lane: string, instructions?: string): Promise<CompactResult> {
+    const l = this.#lanes.get(lane);
+    if (!l || l.closed || !l.sessionId) {
+      return { ok: false, compacted: false, message: "当前会话暂无活跃的 Antigravity 上下文可压缩。" };
+    }
+    if (l.running) {
+      return { ok: false, compacted: false, message: "当前会话正在运行中，请等本轮结束后再执行 /compact。" };
+    }
+    try {
+      const r = await l.rpc.call(
+        "session/compact",
+        { sessionId: l.sessionId, ...(instructions ? { instructions } : {}) },
+        120_000,
+      );
+      l.lastActive = Date.now();
+      const summary = typeof r?.summary === "string" ? r.summary : undefined;
+      return {
+        ok: true,
+        compacted: true,
+        ...(summary ? { summary } : {}),
+        message: "已完成上下文压缩。",
+      };
+    } catch (e: any) {
+      if (e?.code === -32601 || /not found|unsupported|unhandled/i.test(String(e?.message ?? ""))) {
+        return {
+          ok: false,
+          compacted: false,
+          message: "当前 Antigravity ACP 版本不支持手动压缩，可用 /new 新开一段对话。",
+        };
+      }
+      return {
+        ok: false,
+        compacted: false,
+        message: `上下文压缩失败：${String(e?.message ?? e).slice(0, 160)}`,
+      };
+    }
+  }
+
   async steer(lane: string, text: string, inbox_id: number): Promise<boolean> {
     const l = this.#lanes.get(lane);
     if (!l || l.closed || !l.running || !l.turn) return false;
+    const turn = l.turn;
     try {
       // Official `agy acp` docs: sending a session/prompt while a turn runs steers that turn.
-      l.turn.steered.push(inbox_id);
-      void l.rpc.call("session/prompt", { sessionId: l.sessionId, prompt: [{ type: "text", text }] }, 120_000).catch((e) => {
-        log("agy-acp", "steer prompt rejected", { lane, err: String((e as Error)?.message ?? e).slice(0, 160) });
-      });
+      turn.steered.push(inbox_id);
+      turn.pendingSteers.add(inbox_id);
+      const p = l.rpc
+        .call("session/prompt", { sessionId: l.sessionId, prompt: [{ type: "text", text }] }, 120_000)
+        .then(
+          (r) => {
+            turn.pendingSteers.delete(inbox_id);
+            if (String(r?.stopReason ?? "") === "cancelled") {
+              turn.undeliveredSteers.add(inbox_id);
+            }
+          },
+          (e) => {
+            turn.pendingSteers.delete(inbox_id);
+            turn.undeliveredSteers.add(inbox_id);
+            log("agy-acp", "steer prompt rejected", { lane, inbox_id, err: String((e as Error)?.message ?? e).slice(0, 160) });
+          },
+        );
+      turn.steerPromises.push(p);
       return true;
     } catch {
+      turn.pendingSteers.delete(inbox_id);
+      turn.undeliveredSteers.add(inbox_id);
       return false;
     }
   }
@@ -465,21 +587,29 @@ export class AgyAcpRunner implements Runner {
       output: "", fullText: "", session_ref: o.session_ref ?? "", stop: "error", error, usage, tools: called, undelivered: [],
     });
 
-    const toolSig = `col:${o.ctx.col}|native:${includeNative ? 1 : 0}|tools:${o.tools.map((t) => t.name).sort().join(",")}|mcp:${mcpSignature(compiledMcp)}`;
+    if (!o.session_ref) this.#contextUsage.delete(o.lane);
+
+    const boundarySig = `col:${o.ctx.col}|native:${includeNative ? 1 : 0}|mcp:${mcpSignature(compiledMcp)}`;
+    const hubToolsSig = hubToolsSignature(o.tools);
+    const toolSig = `${boundarySig}|tools:${hubToolsSig}`;
     const existingLane = this.#lanes.get(laneKey);
     // If a lane's session rolled (/new cleared session_ref or switched to another session),
     // drop the warm process immediately so a fresh ACP session and clean sessionAllow start.
-    // Otherwise, if only the toolset or MCP registry/secrets changed, cycle the warm process and resume.
+    // If security boundaries or external MCPs changed, cycle the warm process and resume.
+    // If ONLY the Hub toolset changed, keep the warm process alive and emit `notifications/tools/list_changed` in-place!
     let resumeRef = keepWarm ? o.session_ref : undefined;
+    let notifyToolsChangedInPlace = false;
     if (keepWarm && existingLane && !existingLane.closed) {
       const expectedRef = existingLane.sessionId ? `${SESSION_PREFIX}${existingLane.sessionId}` : "";
       if (!o.session_ref || o.session_ref !== expectedRef) {
         this.#dropLane(laneKey);
-      } else if (existingLane.declaredToolSig !== toolSig) {
+      } else if (existingLane.boundarySig !== boundarySig) {
         if (existingLane.sessionId) resumeRef = expectedRef;
         this.#dropLane(laneKey);
+      } else if (existingLane.hubToolsSig !== hubToolsSig) {
+        notifyToolsChangedInPlace = true;
       }
-    } else if (existingLane && !existingLane.closed && existingLane.declaredToolSig !== toolSig) {
+    } else if (existingLane && !existingLane.closed && existingLane.boundarySig !== boundarySig) {
       this.#dropLane(laneKey);
     }
 
@@ -499,7 +629,19 @@ export class AgyAcpRunner implements Runner {
 
     let lane: AcpLane;
     try {
-      lane = await this.#ensureLane(laneKey, workspaceDir, cfg, o.tools, toolSig, compiledMcp, o.ctx.col, resumeRef);
+      lane = await this.#ensureLane(
+        laneKey,
+        workspaceDir,
+        cfg,
+        o.tools,
+        toolSig,
+        boundarySig,
+        hubToolsSig,
+        compiledMcp,
+        o.ctx.col,
+        keepWarm,
+        resumeRef,
+      );
     } catch (e) {
       return fail(`Antigravity (agy acp) 启动失败：${String((e as Error)?.message ?? e)}`);
     }
@@ -507,6 +649,12 @@ export class AgyAcpRunner implements Runner {
     if (lane.idleTimer) { clearTimeout(lane.idleTimer); lane.idleTimer = undefined; }
     lane.declaredTools = o.tools;
     lane.declaredToolSig = toolSig;
+    lane.boundarySig = boundarySig;
+    lane.hubToolsSig = hubToolsSig;
+    lane.lastActive = Date.now();
+    if (notifyToolsChangedInPlace) {
+      lane.notifyToolsChanged();
+    }
 
     const emit = (e: Parameters<RunOpts["onItem"]>[0]) => {
       try { o.onItem(e); } catch (err) { log("agy-acp", "onItem failed", { err: String((err as Error)?.message ?? err).slice(0, 200) }); }
@@ -530,6 +678,9 @@ export class AgyAcpRunner implements Runner {
       fullText: "",
       lastMessage: "",
       steered: [],
+      pendingSteers: new Set(),
+      undeliveredSteers: new Set(),
+      steerPromises: [],
       usage,
     };
     lane.turn = turn;
@@ -544,15 +695,29 @@ export class AgyAcpRunner implements Runner {
 
     let aborted = false;
     let error: string | undefined;
+    let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
     const onAbort = () => {
       aborted = true;
       lane.rpc.notify("session/cancel", { sessionId: lane.sessionId });
+      if (!cancelGraceTimer) {
+        cancelGraceTimer = setTimeout(() => {
+          cancelGraceTimer = undefined;
+          if (lane.closed || !lane.running) return;
+          log("agy-acp", "cancel grace expired; force-killing wedged agy process", {
+            lane: o.lane,
+            graceMs: this.#cancelGraceMs,
+          });
+          this.#forceKillLane(laneKey, lane);
+        }, this.#cancelGraceMs);
+        cancelGraceTimer.unref();
+      }
     };
     if (o.signal.aborted) onAbort();
     else o.signal.addEventListener("abort", onAbort, { once: true });
 
     try {
-      const prompt = buildAcpPromptBlocks(o.input, o.attachments, workspaceDir);
+      const promptInput = o.liveContext ? `${o.liveContext}\n\n${o.input}` : o.input;
+      const prompt = buildAcpPromptBlocks(promptInput, o.attachments, workspaceDir);
       const r = await lane.rpc.call("session/prompt", {
         sessionId: lane.sessionId,
         prompt,
@@ -594,13 +759,22 @@ export class AgyAcpRunner implements Runner {
       }
     } catch (e) {
       stream.flush();
-      error = String((e as Error)?.message ?? e);
+      if (!aborted) error = String((e as Error)?.message ?? e);
       // Drop broken lane process so next turn restarts cleanly
       this.#dropLane(laneKey);
     } finally {
+      if (cancelGraceTimer) { clearTimeout(cancelGraceTimer); cancelGraceTimer = undefined; }
       o.signal.removeEventListener("abort", onAbort);
+      // Give concurrent steer session/prompt calls a brief drain window if the turn completed normally.
+      if (!aborted && !lane.closed && turn.pendingSteers.size > 0 && turn.steerPromises.length > 0) {
+        await Promise.race([
+          Promise.allSettled(turn.steerPromises),
+          new Promise<void>((resolve) => { const t = setTimeout(resolve, 50); t.unref(); }),
+        ]);
+      }
       lane.running = false;
       lane.turn = null;
+      lane.lastActive = Date.now();
       this.#wakeLaneWaiters(laneKey);
       if (!keepWarm) {
         this.#dropLane(laneKey);
@@ -610,6 +784,7 @@ export class AgyAcpRunner implements Runner {
       }
     }
 
+    const undelivered = turn.steered.filter((id) => turn.undeliveredSteers.has(id) || turn.pendingSteers.has(id));
     const session_ref = lane.sessionId ? `${SESSION_PREFIX}${lane.sessionId}` : (o.session_ref ?? "");
     const output = (turn.lastMessage || turn.fullText).trim();
     return {
@@ -625,7 +800,7 @@ export class AgyAcpRunner implements Runner {
         cacheWrite: usage.cacheWrite + turn.usage.cacheWrite,
       },
       tools: called,
-      undelivered: [],
+      undelivered,
     };
   }
 
@@ -637,25 +812,73 @@ export class AgyAcpRunner implements Runner {
     this.#approvalWaiters.clear();
   }
 
+  #evictIdleIfFull(incomingKey: string) {
+    if (this.#lanes.size < this.#maxResident) return;
+    const candidates = [...this.#lanes.values()]
+      .filter((l) => l.lane !== incomingKey && !l.running && !l.closed)
+      .sort((a, b) => a.lastActive - b.lastActive);
+    for (const victim of candidates) {
+      if (this.#lanes.size < this.#maxResident) break;
+      log("agy-acp", "evicting oldest idle warm lane (maxResident cap)", {
+        evicted: victim.lane,
+        incoming: incomingKey,
+        maxResident: this.#maxResident,
+      });
+      this.#dropLane(victim.lane);
+    }
+  }
+
   async #ensureLane(
     key: string,
     workspaceDir: string,
     cfg: HarnessConf,
     initialTools: ToolDef[],
     toolSig: string,
+    boundarySig: string,
+    hubToolsSig: string,
     compiledMcp: CompiledMcpBundle,
     col: ActiveTurn["ctx"]["col"],
+    keepWarm: boolean,
     prevRef?: string,
   ): Promise<AcpLane> {
     const existing = this.#lanes.get(key);
     if (existing && !existing.closed) return existing;
 
+    if (keepWarm) this.#evictIdleIfFull(key);
+
     const bridgeToken = randomBytes(24).toString("hex");
+    const shimClients = new Set<ServerResponse>();
+    const notifyToolsChanged = () => {
+      for (const client of [...shimClients]) {
+        try {
+          client.write("event: tools_list_changed\ndata: {}\n\n");
+        } catch {
+          shimClients.delete(client);
+        }
+      }
+    };
+
     let laneRef: AcpLane | null = null;
     const bridge = createServer((req, res) => {
-      if (req.method !== "POST" || req.headers.authorization !== `Bearer ${bridgeToken}`) {
+      if (req.headers.authorization !== `Bearer ${bridgeToken}`) {
         res.writeHead(401, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "unauthorized" }));
+        return;
+      }
+      if (req.method === "GET" && (req.url === "/events" || req.url?.startsWith("/events?"))) {
+        res.writeHead(200, {
+          "content-type": "text/event-stream; charset=utf-8",
+          "cache-control": "no-cache",
+          connection: "keep-alive",
+        });
+        res.write(": ok\n\n");
+        shimClients.add(res);
+        req.once("close", () => { shimClients.delete(res); });
+        return;
+      }
+      if (req.method !== "POST") {
+        res.writeHead(405, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "method not allowed" }));
         return;
       }
       void readBody(req).then(async (raw) => {
@@ -687,7 +910,8 @@ export class AgyAcpRunner implements Runner {
           let text: string;
           let isError = false;
           try {
-            text = await callTool(def, msg.params?.arguments ?? {}, {
+            const cleanArgs = stripUndeclaredToolSummary(def, msg.params?.arguments ?? {});
+            text = await callTool(def, cleanArgs, {
               ...turn.ctx,
               call_id: callId,
               signal: turn.signal,
@@ -719,6 +943,69 @@ export class AgyAcpRunner implements Runner {
     const addr = bridge.address() as { port: number };
     const bridgeUrl = `http://127.0.0.1:${addr.port}/rpc`;
 
+    // Build credential-free `mcpServers` entries + in-memory `UT_MCP_BRIDGE_*` child process env.
+    // Antigravity persists `session/new` `mcpServers` JSON to its conversation DB, so NO secrets or
+    // bearer tokens ever enter `mcpServers[].env` or `mcpServers[].headers`.
+    const electronEnv = process.versions.electron || process.env.ELECTRON_RUN_AS_NODE === "1"
+      ? [{ name: "ELECTRON_RUN_AS_NODE", value: "1" }]
+      : [];
+    const bridgeEnv: Record<string, string> = {
+      [UT_MCP_BRIDGE_URL]: bridgeUrl,
+      [UT_MCP_BRIDGE_TOKEN]: bridgeToken,
+    };
+    const bridgeLauncher: McpBridgeLauncher = {
+      command: this.#nodeExec,
+      args: [MCP_SHIM],
+      env: electronEnv,
+    };
+    const mcpServers: Record<string, unknown>[] = [];
+    // Always keep UnTread's built-in bridge for non-user turns, and whenever inject_untread is enabled (default true).
+    if (compiledMcp.injectUntread || col !== "typed") {
+      mcpServers.push({
+        name: "untread",
+        command: this.#nodeExec,
+        args: [MCP_SHIM],
+        env: electronEnv,
+      });
+    }
+    // AR-07 / PD-01 three-tier isolation:
+    // - typed: all enabled external MCPs
+    // - system: ONLY read-only external MCPs with allow_in_jobs: true && !write_capable (filtered by compileMcpForAgy)
+    // - others: ALWAYS 0 external MCPs
+    if ((col === "typed" || col === "system") && compiledMcp.servers.length > 0) {
+      let stdioIdx = 0;
+      let httpIdx = 0;
+      for (const s of compiledMcp.servers) {
+        if (s.transport === "stdio") {
+          if (!s.command) continue;
+          // Wrap ALL external stdio MCPs via `mcp-shim exec` so secrets stay out of `mcpServers` JSON
+          // AND external stdio children never inherit `UT_MCP_BRIDGE_*` hub bridge credentials.
+          const bridged = bridgeStdioMcpServer(
+            bridgeLauncher,
+            { name: s.id, command: s.command, args: s.args, env: s.env },
+            stdioIdx++,
+          );
+          mcpServers.push(bridged.server);
+          Object.assign(bridgeEnv, bridged.env);
+        } else if (s.transport === "http") {
+          if (!s.url) continue;
+          const mergedHeaders: Record<string, string> = { ...(s.headers ?? {}) };
+          if (s.bearer_token) mergedHeaders.Authorization = `Bearer ${s.bearer_token}`;
+          if (Object.keys(mergedHeaders).length > 0) {
+            const bridged = bridgeHttpMcpServer(
+              bridgeLauncher,
+              { name: s.id, url: s.url, headers: mergedHeaders },
+              httpIdx++,
+            );
+            mcpServers.push(bridged.server);
+            Object.assign(bridgeEnv, bridged.env);
+          } else {
+            mcpServers.push({ type: "http", name: s.id, url: s.url, headers: [] });
+          }
+        }
+      }
+    }
+
     const includeNative = col === "typed" && cfg.include_default_customizations;
     const args = ["acp", "--stdio"];
     if (!includeNative) args.push("--include-default-customizations=false");
@@ -727,7 +1014,7 @@ export class AgyAcpRunner implements Runner {
     const proc = this.#spawn(cfg.binary || "agy", args, {
       cwd: workspaceDir,
       stdio: ["pipe", "pipe", "pipe"],
-      env: buildAgyChildEnv(),
+      env: { ...buildAgyChildEnv(), ...bridgeEnv },
     });
 
     const stderr: string[] = [];
@@ -750,6 +1037,10 @@ export class AgyAcpRunner implements Runner {
         if (!laneRef) return;
         laneRef.closed = true;
         this.#wakeLaneWaiters(laneRef.lane);
+        for (const client of [...laneRef.shimClients]) {
+          try { client.end(); } catch { /* ignore */ }
+        }
+        laneRef.shimClients.clear();
         try { laneRef.bridge.close(); } catch { /* ignore */ }
         if (this.#lanes.get(key) === laneRef) this.#lanes.delete(key);
       },
@@ -763,12 +1054,17 @@ export class AgyAcpRunner implements Runner {
       bridge,
       bridgeUrl,
       bridgeToken,
+      shimClients,
+      notifyToolsChanged,
       declaredTools: initialTools,
       declaredToolSig: toolSig,
+      boundarySig,
+      hubToolsSig,
       sessionId: "",
       caps: {},
       running: false,
       closed: false,
+      lastActive: Date.now(),
       stderr,
       turn: null,
       sessionAllow: new Set(),
@@ -782,31 +1078,6 @@ export class AgyAcpRunner implements Runner {
         clientInfo: { name: "UnTread", version: "0.1.0" },
       }, 30_000);
       lane.caps = init?.agentCapabilities ?? {};
-
-      const mcpEnv = [
-        { name: "UT_TOOL_URL", value: bridgeUrl },
-        { name: "UT_TOOL_TOKEN", value: bridgeToken },
-        ...(process.versions.electron || process.env.ELECTRON_RUN_AS_NODE === "1"
-          ? [{ name: "ELECTRON_RUN_AS_NODE", value: "1" }]
-          : []),
-      ];
-      const mcpServers: Record<string, unknown>[] = [];
-      // Always keep UnTread's built-in bridge for non-user turns, and whenever inject_untread is enabled (default true).
-      if (compiledMcp.injectUntread || col !== "typed") {
-        mcpServers.push({
-          name: "untread",
-          command: this.#nodeExec,
-          args: [MCP_SHIM],
-          env: mcpEnv,
-        });
-      }
-      // AR-07 / PD-01 three-tier isolation:
-      // - typed: all enabled external MCPs
-      // - system: ONLY read-only external MCPs with allow_in_jobs: true && !write_capable (filtered by compileMcpForAgy)
-      // - others: ALWAYS 0 external MCPs
-      if ((col === "typed" || col === "system") && compiledMcp.servers.length > 0) {
-        mcpServers.push(...toAcpMcpServers(compiledMcp.servers));
-      }
 
       let sessionId = "";
       if (prevRef && prevRef.startsWith(SESSION_PREFIX)) {
@@ -828,6 +1099,7 @@ export class AgyAcpRunner implements Runner {
         if (!sessionId) throw new Error("agy acp 未返回 sessionId");
       }
       lane.sessionId = sessionId;
+      lane.lastActive = Date.now();
       this.#lanes.set(key, lane);
       return lane;
     } catch (e) {
@@ -850,8 +1122,26 @@ export class AgyAcpRunner implements Runner {
   #onNotify(lane: AcpLane, method: string, params: any) {
     if (method !== "session/update") return;
     const up = params?.update ?? params;
+    if (!up) return;
+    lane.lastActive = Date.now();
+    if (up.sessionUpdate === "usage_update") {
+      const used = typeof up.used === "number" && Number.isFinite(up.used) ? up.used : null;
+      const window = typeof up.size === "number" && Number.isFinite(up.size) ? up.size : null;
+      const percent = used !== null && window !== null && window > 0
+        ? Math.round((used / window) * 1000) / 10
+        : null;
+      const logicalLane = lane.lane.includes("::ephemeral::") ? lane.lane.split("::ephemeral::")[0]! : lane.lane;
+      this.#contextUsage.set(logicalLane, {
+        used,
+        window,
+        percent,
+        updatedAt: Date.now(),
+        source: "agy-acp",
+      });
+      return;
+    }
     const turn = lane.turn;
-    if (!turn || !up) return;
+    if (!turn) return;
     if (up.sessionUpdate === "agent_message_chunk") {
       const text = typeof up.content?.text === "string" ? up.content.text : "";
       if (text) {
@@ -1042,13 +1332,37 @@ export class AgyAcpRunner implements Runner {
     this.#closeLane(lane);
   }
 
+  #closeShimClients(lane: AcpLane) {
+    for (const client of [...lane.shimClients]) {
+      try { client.end(); } catch { /* ignore */ }
+    }
+    lane.shimClients.clear();
+  }
+
   #closeLane(lane: AcpLane) {
     lane.closed = true;
     if (lane.idleTimer) { clearTimeout(lane.idleTimer); lane.idleTimer = undefined; }
     this.#wakeLaneWaiters(lane.lane);
     lane.rpc.close("agy acp lane closed");
+    this.#closeShimClients(lane);
     try { lane.bridge.close(); } catch { /* ignore */ }
     try { lane.proc.stdin?.end(); } catch { /* ignore */ }
     try { lane.proc.kill("SIGTERM"); } catch { /* ignore */ }
+  }
+
+  #forceKillLane(key: string, lane: AcpLane) {
+    if (this.#lanes.get(key) === lane) this.#lanes.delete(key);
+    lane.closed = true;
+    if (lane.idleTimer) { clearTimeout(lane.idleTimer); lane.idleTimer = undefined; }
+    this.#wakeLaneWaiters(lane.lane);
+    lane.rpc.close("agy acp cancel grace expired");
+    this.#closeShimClients(lane);
+    try { lane.bridge.close(); } catch { /* ignore */ }
+    try { lane.proc.stdin?.end(); } catch { /* ignore */ }
+    const pid = lane.proc.pid;
+    if (pid && process.platform !== "win32") {
+      try { process.kill(-pid, "SIGKILL"); } catch { /* not a process group leader; fall back to direct kill */ }
+    }
+    try { lane.proc.kill("SIGKILL"); } catch { /* ignore */ }
   }
 }

@@ -8,7 +8,7 @@
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { BACKUP_RE } from "../backup.ts";
-import { all, kvGet, kvSet, one } from "../db/ambient.ts";
+import { all, db, kvGet, kvSet, one } from "../db/ambient.ts";
 import { home } from "../home.ts";
 import { quietConf } from "../ledgers/conf.ts";
 import { log } from "../log.ts";
@@ -18,9 +18,14 @@ import { localMidnight, localStamp } from "../time.ts";
 
 const EVERY_MS = 5 * 60_000;
 const H = 3600_000;
+const STALE_TASK_MS = 20 * 60_000;
+
+export type TaskStaleKind = "waiting_node" | "interrupted" | "waiting_card" | "stuck_running";
 
 export interface Finding {
   key: string; text: string; again?: number; cat?: "alert_ops" | "alert_security";
+  /** Optional structured classification (e.g. 4-state task staleness). */
+  kind?: TaskStaleKind | "db_rollback" | "db_quick_check";
   /** whoever found it already told me then: that counts as the alert, and `again` runs from it */
   told?: number;
 }
@@ -35,6 +40,27 @@ export interface SentinelOpts {
 
 export async function checks(o: SentinelOpts = {}): Promise<Finding[]> {
   const now = o.now?.() ?? Date.now(), out: Finding[] = [];
+  // SQLite WAL silent-rollback / unclean-startup quick_check anomalies (db.ts)
+  const curDb = db();
+  if (curDb.rollbackInfo) {
+    const rb = curDb.rollbackInfo;
+    out.push({
+      key: `db.rollback.${rb.expected.count}`,
+      again: 24 * H,
+      cat: "alert_security",
+      kind: "db_rollback",
+      text: `检测到 SQLite 数据库回退（期望标记 #${rb.expected.count}，当前 ${rb.found ? `#${rb.found.count}` : "无"}）${rb.walBackupPath ? "，已备份原 WAL" : ""}，请立即核查磁盘与备份。`,
+    });
+  }
+  if (curDb.quickCheckResult && !curDb.quickCheckResult.ok) {
+    out.push({
+      key: "db.quick_check",
+      again: 12 * H,
+      cat: "alert_ops",
+      kind: "db_quick_check",
+      text: `SQLite 启动快速检查异常：${curDb.quickCheckResult.messages.slice(0, 2).join("；")}`,
+    });
+  }
   // approvals waiting a long time (expiry itself belongs to approvals)
   for (const a of all("SELECT id, title, ts, expires_at FROM approvals WHERE status='pending' AND ts < ?", now - 2 * H))
     out.push({ key: `appr.${a.id}`, again: 24 * H,
@@ -42,8 +68,87 @@ export async function checks(o: SentinelOpts = {}): Promise<Finding[]> {
   // conversational runs that look stuck (node tasks are watched through tasks.last_output_at)
   for (const r of all("SELECT id, lane, role, started FROM runs WHERE status='running' AND COALESCE(role,'') <> 'task' AND started < ?", now - 20 * 60_000))
     out.push({ key: `run.${r.id}`, text: `一轮对话（${r.role ?? "?"}，${r.lane ?? "?"}）跑了 ${Math.round((now - r.started) / 60_000)} 分钟还没结束，可能卡住了。` });
-  for (const t of all("SELECT id FROM tasks WHERE status='running' AND COALESCE(last_output_at, started, ts) < ?", now - 20 * 60_000))
-    out.push({ key: `task.${t.id}`, text: `任务 ${t.id} 20 分钟没有回传，需要看一眼。` });
+  // 4-state task staleness classification:
+  // 1) waiting_node (or running on an offline/non-online node)
+  // 2) interrupted (awaiting resume or cancel)
+  // 3) waiting (aged pending approval/question card or orphaned waiting state)
+  // 4) truly stuck online running
+  const taskRows = all(
+    `SELECT t.id, t.status, t.node, t.attempt, t.last_output_at, t.started, t.ts, n.status AS node_status
+       FROM tasks t
+       LEFT JOIN nodes n ON n.device_id = t.node
+      WHERE t.status IN ('waiting_node', 'interrupted', 'waiting', 'running')`,
+  );
+  for (const t of taskRows) {
+    const refTs = Number(t.last_output_at ?? t.started ?? t.ts ?? now);
+    const ageMs = Math.max(0, now - refTs);
+    const mins = Math.max(1, Math.round(ageMs / 60_000));
+    const status = String(t.status);
+    const nodeStatus = t.node_status == null ? null : String(t.node_status);
+    const nodeOffline = nodeStatus !== null && nodeStatus !== "online";
+
+    if (status === "waiting_node" || (status === "running" && nodeOffline)) {
+      const waitRef = Number(t.started ?? t.ts ?? now);
+      const waitAge = Math.max(0, now - waitRef);
+      if (waitAge > STALE_TASK_MS) {
+        const waitMins = Math.max(1, Math.round(waitAge / 60_000));
+        out.push({
+          key: `task.waiting_node.${t.id}`,
+          kind: "waiting_node",
+          again: 6 * H,
+          text: `任务 ${t.id} 等待节点 ${t.node ?? "?"} 上线已 ${waitMins} 分钟（节点当前离线）。`,
+        });
+      }
+      continue;
+    }
+
+    if (status === "interrupted") {
+      if (ageMs > STALE_TASK_MS) {
+        out.push({
+          key: `task.interrupted.${t.id}`,
+          kind: "interrupted",
+          again: 12 * H,
+          text: `任务 ${t.id} 已中断 ${mins} 分钟，等待继续或取消。`,
+        });
+      }
+      continue;
+    }
+
+    if (status === "waiting") {
+      const card = one(
+        "SELECT id, ts FROM approvals WHERE task_id = ? AND status = 'pending' AND kind IN ('glance', 'ask') ORDER BY id ASC LIMIT 1",
+        t.id,
+      );
+      if (card) {
+        const cardAge = Math.max(0, now - Number(card.ts ?? now));
+        if (cardAge > 2 * H) {
+          out.push({
+            key: `task.waiting.${t.id}`,
+            kind: "waiting_card",
+            again: 24 * H,
+            text: `任务 ${t.id} 正在等用户处理卡片 #${card.id}（已等 ${Math.max(1, Math.round(cardAge / H))} 小时）。`,
+          });
+        }
+      } else if (ageMs > STALE_TASK_MS) {
+        out.push({
+          key: `task.waiting.${t.id}`,
+          kind: "waiting_card",
+          again: 6 * H,
+          text: `任务 ${t.id} 处于等待状态已 ${mins} 分钟（未找到待处理卡片），需要看一眼。`,
+        });
+      }
+      continue;
+    }
+
+    // status === "running" && online (or unknown node in minimal fixtures)
+    if (ageMs > STALE_TASK_MS) {
+      out.push({
+        key: `task.${t.id}`,
+        kind: "stuck_running",
+        text: `任务 ${t.id}（节点 ${t.node ?? "local"} 在线）已 ${mins} 分钟没有回传，可能卡住了，需要看一眼。`,
+      });
+    }
+  }
   const bad = Number(one("SELECT COUNT(*) n FROM outbox WHERE status IN ('failed','unknown') AND ts > ?", now - 24 * H)?.n ?? 0);
   if (bad) out.push({ key: "outbox.failed", again: 12 * H, text: `过去 24 小时有 ${bad} 条消息没发出去（failed / unknown）。` });
   // LLM proxy error rate over 30 minutes

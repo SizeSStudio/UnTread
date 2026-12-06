@@ -12,6 +12,7 @@ import { compileMcpForNode, recordMcpInjectTrace, type CompiledMcpBundle } from 
 import type { SpecialistRunMeta } from "../tools/registry.ts";
 import { permissionOf } from "./engine-events.ts";
 import { notifyOriginLaneOnTaskEnd } from "./engine-finish.ts";
+import { loadTaskGraph } from "./graph.ts";
 import {
   errText, expectNodeResponse, getTask, HANDOFF_MAX, insertRunRow, isOrphanProfile, lane, mustTask, parseJson, profileOf,
   runId, TIMES, type EngineContext, type OpenSessionOpts,
@@ -173,8 +174,35 @@ export function buildTaskHandoff(db: Db, t: Row): string {
  */
 export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSessionOpts = {}) {
   const { db, nodes, h } = ctx.d;
+  if (ctx.inFlightOps.has(id)) return;
   const t = mustTask(db, id);
   if (t.status === "cancelled") return;
+
+  // v0.27 DAG gate: a fresh queued task waits until all direct + ancestor dependencies are resolved.
+  let effectiveBaseBranch = t.base_branch ? String(t.base_branch) : undefined;
+  if (t.status === "queued" && Number(t.attempt) === 0 && !o.resume) {
+    const graph = loadTaskGraph(db);
+    const gate = graph.gate(id);
+    if (gate.state !== "resolved") {
+      const blocking = gate.state === "broken"
+        ? gate.cancelled.map((x) => x.id)
+        : gate.waiting_on.map((x) => x.id);
+      db.kvSet(`task.waiting_deps:${id}`, JSON.stringify(blocking));
+      return;
+    }
+    db.run("DELETE FROM kv WHERE k IN (?, ?)", `task.waiting_deps:${id}`, `task.broken_deps:${id}`);
+    if (!effectiveBaseBranch) {
+      const chained = graph.chainedBaseBranch(id);
+      if (chained.kind === "branch") {
+        effectiveBaseBranch = chained.branch;
+        db.tx(() => {
+          db.run("UPDATE tasks SET base_branch = ? WHERE id = ? AND base_branch IS NULL", chained.branch, id);
+          db.emit("task", id);
+        });
+      }
+    }
+  }
+
   const node = String(t.node);
   if (!nodes.online(node) || !nodes.acceptsWork(node)) {
     const why = !nodes.online(node)
@@ -237,7 +265,18 @@ export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSes
   const busy = t.repo && !o.resume ? db.one("SELECT 1 FROM tasks WHERE node = ? AND repo = ? AND id != ? AND status IN ('running','waiting','waiting_node','interrupted')", node, String(t.repo), id) : undefined;
   const handoff = o.handoff || o.resume ? buildTaskHandoff(db, t) : undefined;
   const handoffRef = handoff ? putBlob(h.blobs, handoff) : null;
-  const prompt = o.prompt ?? (t.context ? `${String(t.goal)}\n\n${String(t.context)}` : String(t.goal));
+  let prompt = o.prompt ?? (t.context ? `${String(t.goal)}\n\n${String(t.context)}` : String(t.goal));
+  if (!o.prompt && Number(t.attempt) === 0) {
+    if (t.room_id && ctx.d.rooms) {
+      const roomCtx = ctx.d.rooms.roomContextForTask(String(t.room_id));
+      if (roomCtx?.promptBlock && !prompt.includes(roomCtx.promptBlock)) {
+        prompt = `${roomCtx.promptBlock}\n\n${prompt}`;
+      }
+    }
+    if (effectiveBaseBranch) {
+      prompt = `${prompt}\n\n[Base Branch: ${effectiveBaseBranch}]`;
+    }
+  }
   const cwd = String(t.workdir ?? t.repo ?? nodes.helloOf(node)?.cwd ?? "");
   db.tx(() => {
     db.run("UPDATE tasks SET status = 'running', attempt = ?, turn = 1, agent = ?, started = COALESCE(started, ?), ended = NULL, quota_until = NULL WHERE id = ?", attempt, agent, now, id);
@@ -442,12 +481,14 @@ export async function deliverTaskTurn(ctx: EngineContext, t: Row): Promise<boole
 /** A reopen that waited for the node (move / resume while it was away): done when it says hello (online → kick). */
 export function reopenPendingTasks(ctx: EngineContext, device: string) {
   const { db } = ctx.d;
+  const graph = loadTaskGraph(db);
   for (const t of db.all<{ id: string }>("SELECT id FROM tasks WHERE node = ? AND status = 'queued' AND quota_until IS NULL", device)) {
     const k = `task.reopen:${t.id}`, v = db.kvGet(k);
     if (!v) continue;
+    const cur = mustTask(db, t.id);
+    if (Number(cur.attempt) === 0 && !graph.isReady(t.id)) continue;
     db.run("DELETE FROM kv WHERE k = ?", k);
     const o = parseJson(v);
-    const cur = mustTask(db, t.id);
     if (o.quota && cur.session_ref) {
       void sendTaskTurn(ctx, cur, "（额度恢复了，接着做刚才没做完的）", { rollbackStatus: "interrupted" });
       continue;
@@ -458,4 +499,43 @@ export function reopenPendingTasks(ctx: EngineContext, device: string) {
       handoff: o.handoff === true,
     });
   }
+}
+
+/**
+ * Unblock queued unopened tasks (`status = 'queued'`, `attempt = 0`, `quota_until IS NULL`)
+ * whose direct and ancestor-inherited dependencies are now all satisfied.
+ */
+export function unblockReadyTasks(ctx: EngineContext, triggerTaskId?: string): string[] {
+  const { db } = ctx.d;
+  const candidates = db.all<{ id: string }>(
+    "SELECT id FROM tasks WHERE status = 'queued' AND attempt = 0 AND quota_until IS NULL ORDER BY ts ASC",
+  );
+  if (candidates.length === 0) return [];
+
+  const graph = loadTaskGraph(db);
+  const unblocked: string[] = [];
+
+  for (const cand of candidates) {
+    if (ctx.inFlightOps.has(cand.id)) continue;
+    const waitingKey = `task.waiting_deps:${cand.id}`;
+    const wasWaiting = db.kvGet(waitingKey) !== undefined;
+    const hasDeps = graph.heldBy(cand.id).length > 0;
+    if (!wasWaiting && !hasDeps) continue;
+    if (!graph.isReady(cand.id)) continue;
+
+    db.run("DELETE FROM kv WHERE k IN (?, ?)", waitingKey, `task.broken_deps:${cand.id}`);
+    recordTrace(db, {
+      trace_id: `task:${cand.id}`,
+      category: "task",
+      actor: triggerTaskId ? `task:${triggerTaskId}` : "dag",
+      stage: "dispatch",
+      status: "queued",
+      summary: `任务 ${cand.id} 前置依赖已全部满足，自动解锁启动`,
+      refs: [`task:${cand.id}`, ...(triggerTaskId ? [`task:${triggerTaskId}`] : [])],
+    });
+    unblocked.push(cand.id);
+    void openTaskSession(ctx, cand.id).catch((e) => log("tasks", "unblock open failed", { task: cand.id, err: errText(e) }));
+  }
+
+  return unblocked;
 }

@@ -11,29 +11,33 @@ import type { Row } from "../db/db.ts";
 import type { Out } from "../api/index.ts";
 import type { Hello } from "../../../protocol/node/hello.ts";
 import { SteerRes } from "../../../protocol/node/v1.ts";
-import type { TaskStart } from "../../../protocol/api/tasks.ts";
+import type { TaskPatchReq, TaskStart } from "../../../protocol/api/tasks.ts";
 import type { TurnContext } from "../turn.ts";
 import type { SpecialistRunMeta } from "../tools/registry.ts";
 import { ingest } from "../inbox.ts";
+import { itemStart } from "../items.ts";
 import { touchThread } from "../api/threads.ts";
 import { voidTaskCards } from "../approvals.ts";
 import { redact } from "../tools/redact.ts";
 import { log } from "../log.ts";
 import { recordTrace } from "../audit/traces.ts";
 import {
-  CI_RED_NOTIFY, errText, expectNodeResponse, getTask, lane, mustTask, parseJson, TaskError, TIMES,
-  type EngineContext, type EngineDeps, type TaskProfile,
+  CI_RED_NOTIFY, errText, expectNodeResponse, getTask, lane, mustTask, parseJson, runId, TaskError, TIMES,
+  type EngineContext, type EngineDeps, type RoomTaskBridge, type TaskProfile,
 } from "./engine-types.ts";
 import {
-  deliverTaskTurn, openTaskSession, reopenPendingTasks, resolveWorkerAgent, sendTaskTurn,
+  deliverTaskTurn, openTaskSession, reopenPendingTasks, resolveWorkerAgent, sendTaskTurn, unblockReadyTasks,
 } from "./engine-session.ts";
 import {
   answerFor, deliverApprovalAnswer, handlePermissionPost, handleTaskEvents, handleToolCall, permissionOf, pushNotice,
   refuseOpenCards,
 } from "./engine-events.ts";
 import {
-  cancelTask, cleanupTaskWorktree, handleNodeOffline, handleNodeReconcile, handleTimerOp, handleTurnEnd, stopTaskTurn,
+  cancelTask, cleanupTaskWorktree, flushCoalescedNotifications, handleNodeOffline, handleNodeReconcile,
+  handleTimerOp, handleTurnEnd, notifyBrokenDependents, stopTaskTurn,
 } from "./engine-finish.ts";
+import { loadTaskGraph } from "./graph.ts";
+import { TaskWatcher, type ExternalWatchSpec, type TaskWatchState } from "./watcher.ts";
 
 export {
   TIMES,
@@ -44,7 +48,7 @@ export {
   answerFor,
   pushNotice,
 };
-export type { EngineDeps, TaskProfile };
+export type { EngineDeps, RoomTaskBridge, TaskProfile, ExternalWatchSpec, TaskWatchState };
 
 export class TaskEngine {
   readonly #ctx: EngineContext;
@@ -53,12 +57,21 @@ export class TaskEngine {
   #again = false;
 
   constructor(d: EngineDeps) {
+    const watcher = new TaskWatcher({
+      db: d.db,
+      nodes: d.nodes,
+      probe: d.watchProbe,
+      now: d.now,
+    });
     this.#ctx = {
       d,
       stopping: new Set(),
       inFlightOps: new Set(),
       text: new Map(),
       profiles: new Map(),
+      watcher,
+      coalesce: new Map(),
+      onKick: () => this.kick(),
     };
     d.nodes.onReconcile = (dev, hello) => this.reconcile(dev, hello);
     d.nodes.onOnline = (dev, hello) => this.online(dev, hello);
@@ -75,7 +88,16 @@ export class TaskEngine {
     this.#timer = setInterval(() => this.kick(), everyMs);
     this.#timer.unref();
   }
-  stopLoop() { if (this.#timer) clearInterval(this.#timer); this.#timer = undefined; }
+  stopLoop() {
+    if (this.#timer) clearInterval(this.#timer);
+    this.#timer = undefined;
+    flushCoalescedNotifications(this.#ctx);
+  }
+
+  /** Flush any pending coalesced sibling-completion notifications immediately. */
+  flushCoalesced(): number {
+    return flushCoalescedNotifications(this.#ctx);
+  }
 
   /** Work through the task lanes now (also every second). Never overlaps itself. */
   kick() {
@@ -101,8 +123,8 @@ export class TaskEngine {
 
   // ── client side (03 task_start; protocol/api/tasks.ts) ──────────────────────────────────────────────────────
 
-  /** 派活. The task row is written first (status queued); opening the session follows without waiting. */
-  start(o: TaskStart & { device_id?: string; profile?: string; origin_turn?: TurnContext; specialist?: SpecialistRunMeta }): Row {
+  /** 派活. The task row is written first (status queued); opening the session follows unless DAG dependencies hold it. */
+  start(o: TaskStart & { device_id?: string; profile?: string; origin_turn?: TurnContext; specialist?: SpecialistRunMeta; room_mentions?: string[] }): Row {
     const { db, nodes } = this.#ctx.d;
     if (o.profile && !this.#ctx.profiles.has(o.profile)) throw new TaskError(400, `没有这种任务：${o.profile}`);
     const node = o.node ?? nodes.defaultNode();
@@ -136,10 +158,25 @@ export class TaskEngine {
           ...(o.origin_turn.device_id ? { device_id: o.origin_turn.device_id } : {}),
         })
       : null;
-    const id = db.tx(() => {
+
+    const { id, ready } = db.tx(() => {
       const n = Number(db.kvGet("task.seq") ?? "0") + 1;
-      db.kvSet("task.seq", String(n));
       const id = `t${n}`;
+
+      // v0.27 DAG validation (cycles, missing targets, cancelled deps, ancestor/descendant conflicts) before commit.
+      if (o.parent_id !== undefined || (o.depends_on && o.depends_on.length > 0)) {
+        try {
+          loadTaskGraph(db).validateMutation({
+            task_id: id,
+            parent_id: o.parent_id ?? null,
+            depends_on: o.depends_on,
+          });
+        } catch (err) {
+          throw new TaskError(400, errText(err));
+        }
+      }
+
+      db.kvSet("task.seq", String(n));
       let matterId: number | null = null;
       if (o.matter_id != null) {
         const exists = db.one<Row>("SELECT id FROM matters WHERE id = ?", o.matter_id);
@@ -151,9 +188,28 @@ export class TaskEngine {
           if (Number.isFinite(mid) && mid > 0) matterId = mid;
         }
       }
-      db.run("INSERT INTO tasks(id, origin_lane, origin_turn_json, goal, context, status, repo, node, agent, workdir, mode, matter_id, ts) VALUES (?,?,?,?,?, 'queued', ?,?,?,?,?,?,?)",
+      db.run(
+        `INSERT INTO tasks(id, origin_lane, origin_turn_json, goal, context, status, repo, node, agent, workdir, mode, matter_id, parent_id, base_branch, room_id, ts)
+         VALUES (?,?,?,?,?, 'queued', ?,?,?,?,?,?,?,?,?,?)`,
         id, o.origin_lane ?? null, originTurnJson, redact(o.goal), o.context != null ? redact(o.context) : null, o.repo ?? null, node, agent,
-        o.cwd ?? o.repo ?? null, o.mode ?? null, matterId, now);
+        o.cwd ?? o.repo ?? null, o.mode ?? null, matterId, o.parent_id ?? null, o.base_branch ?? null, o.room_id ?? null, now,
+      );
+
+      if (o.depends_on?.length) {
+        const seenDep = new Set<string>();
+        for (const dep of o.depends_on) {
+          if (seenDep.has(dep.task_id)) continue;
+          seenDep.add(dep.task_id);
+          db.run(
+            "INSERT INTO task_deps(task_id, depends_on_task_id, require_done, created_at) VALUES (?,?,?,?)",
+            id,
+            dep.task_id,
+            dep.require_done ? 1 : 0,
+            now,
+          );
+        }
+      }
+
       if (matterId != null) {
         db.run("UPDATE matters SET last_activity_at = ? WHERE id = ?", now, matterId);
         db.emit("matter", matterId);
@@ -166,26 +222,189 @@ export class TaskEngine {
         db.kvSet(`task.specialist:${id}`, JSON.stringify(o.specialist));
         if (o.specialist.readonly) db.kvSet(`task.permission:${id}`, "strict");
       }
+      if (o.room_mentions?.length) {
+        db.kvSet(`task.room_mentions:${id}`, JSON.stringify(o.room_mentions));
+      }
       touchThread(db, lane(id), now);
-      // 限1 (§办3.3): work on a machine other than the hub's own → tell user once, don't wait
-      if (node !== "local") pushNotice(db, `task:${id}:dispatched`, lane(id), `任务 ${id} 派到了「${nodes.name(node)}」：${redact(o.goal).slice(0, 80)}`);
-      recordTrace(db, {
-        trace_id: `task:${id}`,
-        category: "task",
-        actor: agent ?? "auto",
-        stage: "dispatch",
-        status: "queued",
-        summary: `任务 ${id} 已入队（${nodes.name(node)} · ${agent ?? "自动选择"}）：${redact(o.goal).slice(0, 80)}`,
-        blocker_reason: `等待节点「${nodes.name(node)}」开启执行会话`,
-        refs: [`task:${id}`],
-        detail: { node, agent, repo: o.repo ?? null, profile: o.profile ?? null },
-        ts: now,
-      });
-      return id;
+
+      const graph = loadTaskGraph(db);
+      const gate = graph.gate(id);
+      const isReady = gate.state === "resolved";
+      if (!isReady) {
+        const blocking = gate.state === "broken"
+          ? gate.cancelled.map((x) => x.id)
+          : gate.waiting_on.map((x) => x.id);
+        db.kvSet(`task.waiting_deps:${id}`, JSON.stringify(blocking));
+        recordTrace(db, {
+          trace_id: `task:${id}`,
+          category: "task",
+          actor: agent ?? "auto",
+          stage: "waiting_deps",
+          status: "blocked",
+          summary: `任务 ${id} 已入队，等待前置依赖完成（${blocking.join("、")}）`,
+          blocker_reason: `等待前置依赖：${blocking.join("、")}`,
+          refs: [`task:${id}`, ...blocking.map((b) => `task:${b}`)],
+          detail: { node, agent, repo: o.repo ?? null, waiting_on: blocking, parent_id: o.parent_id ?? null },
+          ts: now,
+        });
+      } else {
+        // 限1 (§办3.3): work on a machine other than the hub's own → tell user once, don't wait
+        if (node !== "local") pushNotice(db, `task:${id}:dispatched`, lane(id), `任务 ${id} 派到了「${nodes.name(node)}」：${redact(o.goal).slice(0, 80)}`);
+        recordTrace(db, {
+          trace_id: `task:${id}`,
+          category: "task",
+          actor: agent ?? "auto",
+          stage: "dispatch",
+          status: "queued",
+          summary: `任务 ${id} 已入队（${nodes.name(node)} · ${agent ?? "自动选择"}）：${redact(o.goal).slice(0, 80)}`,
+          blocker_reason: `等待节点「${nodes.name(node)}」开启执行会话`,
+          refs: [`task:${id}`],
+          detail: { node, agent, repo: o.repo ?? null, profile: o.profile ?? null },
+          ts: now,
+        });
+      }
+      return { id, ready: isReady };
     });
-    log("tasks", "started", { task: id, node: node.slice(0, 8), agent });
-    void openTaskSession(this.#ctx, id).catch((e) => log("tasks", "open failed", { task: id, err: errText(e) }));
+
+    log("tasks", "started", { task: id, node: node.slice(0, 8), agent, ready });
+    if (ready) {
+      void openTaskSession(this.#ctx, id).catch((e) => log("tasks", "open failed", { task: id, err: errText(e) }));
+    }
     return mustTask(db, id);
+  }
+
+  /**
+   * Update task status, review_state, DAG parent/dependencies (with cycle validation), or leave a review comment.
+   * `wake_worker` defaults to `false` for plain review notes and `true` when requesting rework (`changes_requested`).
+   */
+  async patchTask(id: string, patch: TaskPatchReq): Promise<Row> {
+    const { db } = this.#ctx.d;
+    const before = mustTask(db, id);
+    const now = Date.now();
+
+    if (patch.parent_id !== undefined || patch.depends_on !== undefined) {
+      try {
+        loadTaskGraph(db).validateMutation({
+          task_id: id,
+          ...(patch.parent_id !== undefined ? { parent_id: patch.parent_id } : {}),
+          ...(patch.depends_on !== undefined ? { depends_on: patch.depends_on } : {}),
+        });
+      } catch (err) {
+        throw new TaskError(400, errText(err));
+      }
+    }
+
+    const shouldWake = patch.wake_worker !== undefined
+      ? patch.wake_worker
+      : patch.review_state === "changes_requested";
+
+    db.tx(() => {
+      const sets: string[] = [];
+      const params: (string | number | null)[] = [];
+      if (patch.status !== undefined) {
+        sets.push("status = ?");
+        params.push(patch.status);
+        if (patch.status === "done" || patch.status === "failed" || patch.status === "cancelled") {
+          sets.push("ended = COALESCE(ended, ?)");
+          params.push(now);
+        }
+      }
+      if (patch.review_state !== undefined) {
+        sets.push("review_state = ?");
+        params.push(patch.review_state);
+      }
+      if (patch.parent_id !== undefined) {
+        sets.push("parent_id = ?");
+        params.push(patch.parent_id);
+      }
+      if (patch.base_branch !== undefined) {
+        sets.push("base_branch = ?");
+        params.push(patch.base_branch);
+      }
+      if (patch.room_id !== undefined) {
+        sets.push("room_id = ?");
+        params.push(patch.room_id);
+      }
+      if (sets.length > 0) {
+        db.run(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ?`, ...params, id);
+      }
+
+      if (patch.depends_on !== undefined) {
+        db.run("DELETE FROM task_deps WHERE task_id = ?", id);
+        const seen = new Set<string>();
+        for (const dep of patch.depends_on) {
+          if (seen.has(dep.task_id)) continue;
+          seen.add(dep.task_id);
+          db.run(
+            "INSERT INTO task_deps(task_id, depends_on_task_id, require_done, created_at) VALUES (?,?,?,?)",
+            id,
+            dep.task_id,
+            dep.require_done ? 1 : 0,
+            now,
+          );
+        }
+      }
+
+      if (patch.comment !== undefined) {
+        const cleanComment = redact(patch.comment.trim());
+        if (cleanComment) {
+          const rId = runId(id, Number(before.attempt ?? 0), Number(before.turn ?? 0));
+          itemStart(db, this.#ctx.d.h.blobs, {
+            lane: lane(id),
+            run_id: rId,
+            kind: "notice",
+            name: "review_comment",
+            body: {
+              text: cleanComment,
+              review_state: patch.review_state ?? before.review_state ?? null,
+              wake_worker: shouldWake,
+            },
+            status: "done",
+          });
+        }
+      }
+
+      const graph = loadTaskGraph(db);
+      const latest = mustTask(db, id);
+      if (latest.status === "queued" && Number(latest.attempt) === 0) {
+        const gate = graph.gate(id);
+        if (gate.state === "resolved") {
+          db.run("DELETE FROM kv WHERE k IN (?, ?)", `task.waiting_deps:${id}`, `task.broken_deps:${id}`);
+        } else {
+          const blocking = gate.state === "broken"
+            ? gate.cancelled.map((x) => x.id)
+            : gate.waiting_on.map((x) => x.id);
+          db.kvSet(`task.waiting_deps:${id}`, JSON.stringify(blocking));
+        }
+      }
+
+      db.emit("task", id);
+    });
+
+    if (patch.status === "cancelled" && before.status !== "cancelled") {
+      notifyBrokenDependents(this.#ctx, id);
+    }
+
+    const updated = mustTask(db, id);
+    if (shouldWake && updated.status !== "cancelled") {
+      const wakeText = patch.comment?.trim()
+        ? (patch.review_state === "changes_requested" ? `【评审要求修改】${patch.comment.trim()}` : patch.comment.trim())
+        : "【评审要求修改】请根据评审意见继续完善此任务。";
+      await this.steer(id, wakeText, { source: "review", refuseWaiting: false });
+    }
+
+    unblockReadyTasks(this.#ctx, id);
+    return mustTask(db, id);
+  }
+
+  /** Register a declarative external watch on `id` (releases live node session to 0 slots, schedules `watch` timer). */
+  setWatch(id: string, spec: ExternalWatchSpec): Promise<TaskWatchState> {
+    return this.#ctx.watcher!.register(id, spec);
+  }
+
+  /** Cancel an active external watch on `id`. */
+  clearWatch(id: string): void {
+    this.#ctx.watcher!.clear(id);
   }
 
   /**
@@ -309,7 +528,9 @@ export class TaskEngine {
   online(device: string, _hello?: Hello) {
     const { db } = this.#ctx.d;
     this.reopenPending(device);
+    const graph = loadTaskGraph(db);
     for (const t of db.all<{ id: string }>("SELECT id FROM tasks WHERE node = ? AND status = 'queued' AND quota_until IS NULL AND attempt = 0", device)) {
+      if (!graph.isReady(t.id)) continue;
       void openTaskSession(this.#ctx, t.id).catch((e) => log("tasks", "open failed", { task: t.id, err: errText(e) }));
     }
     this.kick();
@@ -326,6 +547,7 @@ export class TaskEngine {
 
   async #tick() {
     const { db } = this.#ctx.d;
+    unblockReadyTasks(this.#ctx);
     const rows = this.#deliverable();
     const seen = new Set<string>();
     for (const r of rows) {

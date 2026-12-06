@@ -179,12 +179,23 @@ export function taskView(blobs: string, r: Row, db?: Db, o: { detail?: boolean; 
     result: redactDeep(json(r.result_json)), diff_blob: blobRef(blobs, r.diff_ref), error: red(r.error), matter_id: int(r.matter_id),
     started: int(r.started), ended: int(r.ended), ts: Number(r.ts),
     ...(steps.length > 0 ? { steps } : {}),
+    parent_id: str(r.parent_id),
+    base_branch: str(r.base_branch),
+    room_id: str(r.room_id),
+    review_state: str(r.review_state),
+    watch_json: str(r.watch_json),
   };
   if (!db) return base;
   const id = String(r.id), now = o.now ?? Date.now();
   const stuck = r.status === "running" && r.quota_until == null && r.last_output_at != null && Number(r.last_output_at) < now - measureConf().stuck_minutes * 60_000;
   const waiting = db.one<{ id: number }>("SELECT id FROM approvals WHERE task_id = ? AND attempt = ? AND status = 'pending' AND kind IN ('glance','ask') ORDER BY id LIMIT 1", id, Number(r.attempt));
   const caps = r.node && r.agent ? ((json(db.one<{ caps_json: string }>("SELECT caps_json FROM nodes WHERE device_id = ?", String(r.node))?.caps_json) ?? {}) as Record<string, unknown>)[String(r.agent)] : undefined;
+  const dependsOn = db
+    .all<{ depends_on_task_id: string; require_done: number }>(
+      "SELECT depends_on_task_id, require_done FROM task_deps WHERE task_id = ? ORDER BY created_at ASC",
+      id,
+    )
+    .map((dep) => ({ task_id: String(dep.depends_on_task_id), require_done: Number(dep.require_done) !== 0 }));
   const t: Task = {
     ...base, workdir: str(r.workdir), mode: str(r.mode), session_ref: str(r.session_ref), last_output_at: int(r.last_output_at),
     needs_you: r.status === "interrupted" || stuck,
@@ -192,6 +203,7 @@ export function taskView(blobs: string, r: Row, db?: Db, o: { detail?: boolean; 
     queued_steers: Number(db.one<{ n: number }>("SELECT COUNT(*) AS n FROM inbox WHERE lane = ? AND status = 'received' AND kind = 'user'", `task:${id}`)?.n ?? 0),
     diff_stat: r.diff_ref ? diffStat(blobs, r.diff_ref) : null,
     prs: db.all<Row>("SELECT * FROM task_prs WHERE task_id = ? ORDER BY id", id).map(prView),
+    depends_on: dependsOn,
     ...(caps && typeof caps === "object" ? { caps: Object.fromEntries(Object.entries(caps).filter(([, v]) => typeof v === "boolean")) as Record<string, boolean> } : {}),
   };
   if (!o.detail) return t;

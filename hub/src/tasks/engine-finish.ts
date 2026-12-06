@@ -12,9 +12,12 @@ import { log } from "../log.ts";
 import { NodeOffline } from "./nodes.ts";
 import { recordTrace } from "../audit/traces.ts";
 import { pushNotice, refuseOpenCards } from "./engine-events.ts";
+import { unblockReadyTasks } from "./engine-session.ts";
+import { loadTaskGraph } from "./graph.ts";
+import { hasActiveWatch, recordWatchNotice } from "./watcher.ts";
 import {
   addTaskNotice, CI_RED_NOTIFY, errText, expectNodeResponse, FAILED_LOG_MAX, getTask, lane, mustTask, parseJson,
-  profileOf, runId, scheduleTaskTimer, TaskError, TIMES, type EngineContext, type OpenSessionOpts,
+  profileOf, runId, scheduleTaskTimer, TaskError, TIMES, type CoalesceEntry, type EngineContext, type OpenSessionOpts,
 } from "./engine-types.ts";
 
 export interface TaskPrSummary {
@@ -230,6 +233,178 @@ export function notifyOriginLaneOnTaskEnd(
   return false;
 }
 
+function flushCoalesceBucket(ctx: EngineContext, key: string): boolean {
+  const map = ctx.coalesce;
+  const bucket = map?.get(key);
+  if (!bucket) return false;
+  clearTimeout(bucket.timer);
+  map!.delete(key);
+  if (bucket.entries.length === 0) return false;
+
+  if (bucket.entries.length === 1) {
+    const e = bucket.entries[0]!;
+    return notifyOriginLaneOnTaskEnd(ctx, e.taskId, e.attempt, e.turn, e.status, e.error);
+  }
+
+  const { db, h, nodes } = ctx.d;
+  const now = Date.now();
+  const sorted = [...bucket.entries].sort((a, b) => a.taskId.localeCompare(b.taskId));
+  const doneCount = sorted.filter((e) => e.status === "done").length;
+  const failCount = sorted.length - doneCount;
+  const batchIdKey = sorted.map((e) => `${e.taskId}:${e.attempt}:${e.turn}:${e.status}`).join(",");
+  const sourceMsgId = `task-batch:${bucket.parentId ?? "lane"}:${batchIdKey}`;
+
+  const lines: string[] = [
+    `【后台任务批量汇总】${bucket.parentId ? `父任务 ${bucket.parentId} 下 ` : ""}共 ${sorted.length} 个并行任务结束（完成 ${doneCount}，失败 ${failCount}）：`,
+  ];
+  let originTurn: TurnContext | undefined;
+  for (const e of sorted) {
+    const cur = getTask(db, e.taskId);
+    if (!cur) continue;
+    if (!originTurn) originTurn = resolveOriginTurn(db, cur, bucket.originLane);
+    const run = runId(e.taskId, e.attempt, e.turn);
+    const { summary, prs } = extractTaskSummary(db, h.blobs, cur, { runId: run, fallbackError: e.error });
+    const nodeLabel = nodes.name(String(cur.node ?? "local"));
+    const agentLabel = cur.agent ? String(cur.agent) : "worker";
+    const goalText = redact(String(cur.goal ?? "")).replace(/\s+/g, " ").slice(0, 120);
+    const tag = e.status === "done" ? "完成" : "失败";
+    lines.push(`- **${e.taskId}** [${tag} · ${nodeLabel}/${agentLabel}]：${goalText}`);
+    lines.push(`  摘要：${summary.replace(/\s+/g, " ").slice(0, 300)}`);
+    if (prs.length) {
+      lines.push(`  PR：${prs.map((p) => p.url).join("、")}`);
+    }
+  }
+  lines.push("请向用户汇总这批任务的整体结果与下一步建议。");
+
+  const res = ingest(db, {
+    lane: bucket.originLane,
+    kind: "task",
+    source: "task_done",
+    source_msg_id: sourceMsgId,
+    ...(originTurn ? { turn: originTurn } : {}),
+    payload: {
+      text: redact(lines.join("\n")),
+      ts: now,
+      parent_id: bucket.parentId,
+      task_ids: sorted.map((e) => e.taskId),
+      coalesced: true,
+    },
+    ts: now,
+  });
+  if (!res.dup) {
+    queueMicrotask(() => kickInbox());
+    log("tasks", "notified origin lane (coalesced)", {
+      origin_lane: bucket.originLane,
+      parent_id: bucket.parentId,
+      tasks: sorted.map((e) => e.taskId),
+    });
+    return true;
+  }
+  return false;
+}
+
+/** Flush all pending sibling-completion coalesce buckets immediately (used by tests & shutdown). */
+export function flushCoalescedNotifications(ctx: EngineContext): number {
+  if (!ctx.coalesce || ctx.coalesce.size === 0) return 0;
+  let flushed = 0;
+  for (const key of [...ctx.coalesce.keys()]) {
+    if (flushCoalesceBucket(ctx, key)) flushed++;
+  }
+  return flushed;
+}
+
+function notifyOriginLaneOrCoalesce(
+  ctx: EngineContext,
+  id: string,
+  attempt: number,
+  turn: number,
+  status: "done" | "failed",
+  error?: string,
+): void {
+  const { db } = ctx.d;
+  if (db.kvGet(`task.profile:${id}`) === "lens") return;
+  const cur = getTask(db, id);
+  if (!cur) return;
+  const originLane = typeof cur.origin_lane === "string" ? cur.origin_lane.trim() : "";
+  if (!originLane || originLane.startsWith("task:") || originLane.startsWith("draft:")) return;
+
+  const parentId = typeof cur.parent_id === "string" && cur.parent_id.trim() ? cur.parent_id.trim() : null;
+  const windowMs = ctx.d.coalesceWindowMs !== undefined
+    ? Math.max(0, ctx.d.coalesceWindowMs)
+    : (parentId !== null ? 30 : 0);
+
+  if (windowMs === 0 || !ctx.coalesce) {
+    notifyOriginLaneOnTaskEnd(ctx, id, attempt, turn, status, error);
+    return;
+  }
+
+  const key = `${originLane}::${parentId ?? ""}`;
+  const entry: CoalesceEntry = { taskId: id, attempt, turn, status, ...(error !== undefined ? { error } : {}) };
+  const existing = ctx.coalesce.get(key);
+  if (existing) {
+    clearTimeout(existing.timer);
+    if (!existing.entries.some((e) => e.taskId === id && e.attempt === attempt && e.turn === turn && e.status === status)) {
+      existing.entries.push(entry);
+    }
+    existing.timer = setTimeout(() => flushCoalesceBucket(ctx, key), windowMs);
+    existing.timer.unref?.();
+    return;
+  }
+
+  const timer = setTimeout(() => flushCoalesceBucket(ctx, key), windowMs);
+  timer.unref?.();
+  ctx.coalesce.set(key, {
+    originLane,
+    parentId,
+    entries: [entry],
+    timer,
+  });
+}
+
+function postTaskCompletionToRoom(
+  ctx: EngineContext,
+  id: string,
+  attempt: number,
+  turn: number,
+  status: "done" | "failed",
+  error?: string,
+): void {
+  const { db, h, rooms } = ctx.d;
+  if (!rooms) return;
+  const cur = getTask(db, id);
+  if (!cur || !cur.room_id) return;
+  const roomId = String(cur.room_id);
+  const run = runId(id, attempt, turn);
+  const { summary, prs } = extractTaskSummary(db, h.blobs, cur, { runId: run, fallbackError: error });
+  const goalText = redact(String(cur.goal ?? "")).replace(/\s+/g, " ").slice(0, 160);
+  const lines = [
+    status === "done"
+      ? `任务 ${id} 已完成：${goalText}`
+      : `任务 ${id} 执行失败：${goalText}`,
+    summary,
+    ...(prs.length ? [`PR：${prs.map((p) => p.url).join("、")}`] : []),
+  ];
+
+  let mentions: string[] = [];
+  const rawMentions = db.kvGet(`task.room_mentions:${id}`);
+  if (rawMentions) {
+    try {
+      const parsed = JSON.parse(rawMentions);
+      if (Array.isArray(parsed)) mentions = parsed.filter((x): x is string => typeof x === "string");
+    } catch { /* ignore */ }
+  }
+  if (mentions.length === 0) {
+    const roomCtx = rooms.roomContextForTask(roomId);
+    if (roomCtx?.steward_id) mentions = [roomCtx.steward_id];
+  }
+
+  try {
+    rooms.postTaskUpdate(roomId, id, lines.join("\n"), mentions);
+  } catch (err) {
+    log("tasks", "room task update failed", { task: id, room: roomId, err: errText(err) });
+  }
+}
+
 /** Handle `turn_end` inside the events transaction: flush live text, finalize run & task status, schedule idle release. */
 export function handleTurnEnd(ctx: EngineContext, t: Row, attempt: number, stop: string, error?: string) {
   const { db } = ctx.d;
@@ -287,7 +462,10 @@ export function handleTurnEnd(ctx: EngineContext, t: Row, attempt: number, stop:
       ts: now,
     });
   } else {
-    db.run("UPDATE tasks SET status = 'done', ended = ?, error = NULL WHERE id = ?", now, id);
+    const nextReviewState = cur.review_state === "changes_requested"
+      ? "in_review"
+      : (typeof cur.review_state === "string" ? cur.review_state : null);
+    db.run("UPDATE tasks SET status = 'done', ended = ?, error = NULL, review_state = ? WHERE id = ?", now, nextReviewState, id);
     const prRefs = db.all<{ url: string }>("SELECT url FROM task_prs WHERE task_id = ?", id).map((x) => `pr:${x.url}`);
     recordTrace(db, {
       trace_id: `task:${id}`,
@@ -304,7 +482,18 @@ export function handleTurnEnd(ctx: EngineContext, t: Row, attempt: number, stop:
   const p = profileOf(ctx, id);
   if (p) { const t2 = getTask(db, id)!; queueMicrotask(() => p.ended(t2, stop, error)); }
   if (stop === "done" || stop === "error") {
-    notifyOriginLaneOnTaskEnd(ctx, id, attempt, Number(cur.turn), stop === "error" ? "failed" : "done", error);
+    const turnNum = Number(cur.turn);
+    const finStatus = stop === "error" ? "failed" : "done";
+    notifyOriginLaneOrCoalesce(ctx, id, attempt, turnNum, finStatus, error);
+    if (cur.room_id && ctx.d.rooms) {
+      queueMicrotask(() => postTaskCompletionToRoom(ctx, id, attempt, turnNum, finStatus, error));
+    }
+  }
+  if (stop === "done") {
+    queueMicrotask(() => {
+      unblockReadyTasks(ctx, id);
+      ctx.onKick?.();
+    });
   }
   db.run("UPDATE timers SET status = 'cancelled' WHERE task_id = ? AND kind = 'task' AND status = 'pending' AND json_extract(payload_json, '$.op') = 'release'", id);
   scheduleTaskTimer(db, id, now + TIMES.releaseAfterMs, { op: "release", attempt });
@@ -327,12 +516,72 @@ export async function stopTaskTurn(ctx: EngineContext, id: string): Promise<Row>
   return mustTask(db, id);
 }
 
+/** Notify downstream tasks whose dependency was broken because `cancelledTaskId` was cancelled. */
+export function notifyBrokenDependents(ctx: EngineContext, cancelledTaskId: string): string[] {
+  const { db, rooms } = ctx.d;
+  const graph = loadTaskGraph(db);
+  const broken = graph.brokenByCancelled(cancelledTaskId);
+  if (broken.length === 0) return [];
+
+  const notified: string[] = [];
+  const now = Date.now();
+
+  for (const dep of broken) {
+    const depRow = getTask(db, dep.id);
+    if (!depRow) continue;
+    const key = `task.broken_deps:${dep.id}`;
+    let existing: string[] = [];
+    const raw = db.kvGet(key);
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) existing = parsed.filter((x): x is string => typeof x === "string");
+      } catch { /* ignore */ }
+    }
+    const merged = [...new Set([...existing, cancelledTaskId])];
+    const msg = `前置依赖任务 ${cancelledTaskId} 已取消，任务 ${dep.id} 的依赖链路已断开并暂停启动；请移除该依赖边或取消本任务。`;
+
+    db.tx(() => {
+      db.kvSet(key, JSON.stringify(merged));
+      addTaskNotice(ctx.d, dep.id, runId(dep.id, Math.max(1, Number(depRow.attempt ?? 0)), Math.max(1, Number(depRow.turn ?? 0))), "task", msg);
+      recordTrace(db, {
+        trace_id: `task:${dep.id}`,
+        category: "task",
+        actor: `task:${cancelledTaskId}`,
+        stage: "broken_dep",
+        status: "blocked",
+        summary: `任务 ${dep.id} 因前置依赖 ${cancelledTaskId} 取消而阻塞`,
+        blocker_reason: msg,
+        refs: [`task:${dep.id}`, `task:${cancelledTaskId}`],
+        detail: { cancelled_dep: cancelledTaskId, broken_deps: merged },
+        ts: now,
+      });
+      db.emit("task", dep.id);
+    });
+    pushNotice(db, `task:${dep.id}:broken_dep:${cancelledTaskId}`, lane(dep.id), msg);
+
+    if (depRow.room_id && rooms) {
+      const roomId = String(depRow.room_id);
+      const roomCtx = rooms.roomContextForTask(roomId);
+      const mentions = roomCtx?.steward_id ? [roomCtx.steward_id] : [];
+      try {
+        rooms.postTaskUpdate(roomId, dep.id, msg, mentions);
+      } catch (err) {
+        log("tasks", "broken dep room update failed", { task: dep.id, room: roomId, err: errText(err) });
+      }
+    }
+    notified.push(dep.id);
+  }
+
+  return notified;
+}
+
 /** 取消: the task is not wanted. Its worktree becomes cleanable (user still presses 清理, §0.7). */
 export async function cancelTask(ctx: EngineContext, id: string): Promise<Row> {
   const { db, nodes } = ctx.d;
   const t = mustTask(db, id);
   if (t.status === "cancelled") return t;
-  const live = ["running", "waiting"].includes(String(t.status)) && t.session_ref && nodes.online(String(t.node));
+  const live = ["running", "waiting"].includes(String(t.status)) && t.session_ref && nodes.online(String(t.node)) && !hasActiveWatch(t);
   voidTaskCards(db, id, { status: "invalidated", by: "code:cancel" });
   db.tx(() => {
     const now = Date.now();
@@ -358,6 +607,7 @@ export async function cancelTask(ctx: EngineContext, id: string): Promise<Row> {
     reason: "任务已取消并标记工作树可清理",
     refs: [`task:${id}`],
   });
+  notifyBrokenDependents(ctx, id);
   return mustTask(db, id);
 }
 
@@ -401,19 +651,21 @@ export async function cleanupTaskWorktree(ctx: EngineContext, node: string, path
 export function handleNodeOffline(ctx: EngineContext, device: string) {
   const { db, nodes } = ctx.d;
   db.tx(() => {
-    for (const t of db.all<{ id: string }>("SELECT id FROM tasks WHERE node = ? AND status IN ('running','waiting')", device)) {
-      db.kvSet(`task.was:${t.id}`, String(db.one<{ status: string }>("SELECT status FROM tasks WHERE id = ?", t.id)!.status));
-      db.run("UPDATE tasks SET status = 'waiting_node' WHERE id = ?", t.id);
+    for (const t of db.all<Row>("SELECT id, status, watch_json FROM tasks WHERE node = ? AND status IN ('running','waiting')", device)) {
+      if (hasActiveWatch(t)) continue;
+      const tid = String(t.id);
+      db.kvSet(`task.was:${tid}`, String(t.status));
+      db.run("UPDATE tasks SET status = 'waiting_node' WHERE id = ?", tid);
       recordTrace(db, {
-        trace_id: `task:${t.id}`,
+        trace_id: `task:${tid}`,
         category: "task",
         actor: device,
         stage: "waiting_node",
         status: "blocked",
-        summary: `任务 ${t.id} 暂停：节点「${nodes.name(device)}」已离线`,
+        summary: `任务 ${tid} 暂停：节点「${nodes.name(device)}」已离线`,
         blocker_reason: `目标节点「${nodes.name(device)}」连接断开，任务等待节点重连`,
         action_hint: "settings:devices",
-        refs: [`task:${t.id}`],
+        refs: [`task:${tid}`],
       });
     }
   });
@@ -433,6 +685,8 @@ export function handleNodeReconcile(ctx: EngineContext, device: string, hello: H
       const id = String(t.id);
       // BUG-05B: skip tasks with an in-flight openSession/sendTurn RPC; let that RPC's commit/error path finalize state
       if (ctx.inFlightOps.has(id)) continue;
+      // v0.27 external watch intentionally released the live session to 0 slots; do not treat as a lost session
+      if (hasActiveWatch(t)) continue;
       const was = db.kvGet(`task.was:${id}`) ?? (t.status === "waiting_node" ? "running" : String(t.status));
       db.run("DELETE FROM kv WHERE k = ?", `task.was:${id}`);
       // a session that waited for this node to be opened (move, resume, quota): reopenPending does it
@@ -462,7 +716,7 @@ export interface TimerSessionOps {
   sendTurn: (t: Row, text: string, opts?: { rollbackStatus?: string }) => Promise<boolean>;
 }
 
-/** Handle scheduled task timer ops: quota `resume`, idle `release`, and PR `ci` polling. */
+/** Handle scheduled task timer ops: quota `resume`, idle `release`, PR `ci` polling, and declarative `watch`. */
 export async function handleTimerOp(
   ctx: EngineContext,
   t: Row,
@@ -502,6 +756,23 @@ export async function handleTimerOp(
     return;
   }
   if (op === "ci") return handleCiCheck(ctx, t, Number(p.pr_id), done);
+  if (op === "watch") {
+    if (!ctx.watcher) return done("dropped");
+    const outcome = await ctx.watcher.poll(id);
+    done();
+    if (outcome.woken && outcome.handoffPrompt) {
+      recordWatchNotice(ctx.d, t, outcome.handoffPrompt);
+      ingest(db, {
+        lane: lane(id),
+        kind: "task",
+        source: "watch",
+        source_msg_id: `watch:${id}:${outcome.state?.woken_at ?? Date.now()}`,
+        payload: { op: "turn", text: outcome.handoffPrompt },
+      });
+      ctx.onKick?.();
+    }
+    return;
+  }
   done("dropped");
 }
 

@@ -9,13 +9,28 @@
 // 3. `lens` profile tasks stay isolated from task_list and task_steer/stop/cancel; personal matters
 //    are never bound from shared places or exposed to non-private turns (§读5.1).
 import { z } from "zod";
+import { TaskDep } from "../../../protocol/api/entities.ts";
+import type { TaskPatchReq } from "../../../protocol/api/tasks.ts";
 import { enabledSpecialists, specialistById } from "../config/load.ts";
 import { resolveSpecialistInstructions } from "../config/specialists.ts";
 import type { Db, Row } from "../db/db.ts";
 import { extractTaskSummary, formatTaskDuration } from "../tasks/engine-finish.ts";
+import { parseWatchState, type ExternalWatchSpec, type TaskWatchState } from "../tasks/watcher.ts";
 import { privacyCol, seesPersonal, type TurnContext } from "../turn.ts";
 import { redact } from "./redact.ts";
 import { registerTool, toolNamed, type SpecialistRunMeta, type TaskNodeView, type TaskToolEngine, type ToolCtx } from "./registry.ts";
+
+interface TaskToolEngineExt extends TaskToolEngine {
+  start(o: Parameters<TaskToolEngine["start"]>[0] & {
+    parent_id?: string;
+    depends_on?: Array<{ task_id: string; require_done: boolean }>;
+    base_branch?: string;
+    room_id?: string;
+  }): Row;
+  patchTask?(id: string, patch: TaskPatchReq): Promise<Row>;
+  setWatch?(id: string, spec: ExternalWatchSpec): Promise<TaskWatchState>;
+  clearWatch?(id: string): void;
+}
 
 export interface TaskToolRuntime {
   tasks: TaskToolEngine;
@@ -42,10 +57,10 @@ const STATUS_ZH: Record<string, string> = {
 
 const OPEN_STATUSES = ["queued", "running", "waiting", "waiting_node", "interrupted"] as const;
 
-function engineOf(ctx: ToolCtx): TaskToolEngine {
+function engineOf(ctx: ToolCtx): TaskToolEngineExt {
   const eng = ctx.tasks ?? boundRuntime?.tasks;
   if (!eng) throw new Error("任务引擎尚未就绪，暂时无法操作后台任务");
-  return eng;
+  return eng as TaskToolEngineExt;
 }
 
 function nodeLabelOf(db: Db, nodes: TaskNodeView | undefined, nodeId: string): string {
@@ -86,7 +101,7 @@ export function registerTaskTools(): void {
     readOnly: false,
     cols: { typed: true, system: false, others: false },
     description:
-      "派发一个后台 Worker 任务去执行耗时工作（写/改代码、跑测试、深度调研、批处理、跨仓库/跨机或多线并行）。支持同一轮并行调用多次；自动绑定当前对话为回告目标并继承关联事项，立刻返回 task_id 不阻塞主对话，完工或失败会自动回告本对话。",
+      "派发一个后台 Worker 任务去执行耗时工作（写/改代码、跑测试、深度调研、批处理、跨仓库/跨机或多线并行）。支持同一轮并行调用多次、指定 DAG 父子层级与前置依赖（parent_id / depends_on / base_branch）以及绑定作战室（room_id）；自动绑定当前对话为回告目标并继承关联事项，立刻返回 task_id 不阻塞主对话。",
     schema: z.object({
       goal: z.string().trim().min(1).max(20_000).describe("清晰的任务目标与验收标准"),
       context: z.string().max(100_000).optional().describe("完整背景上下文（讨论结论、约束、参考路径/文档、不做项）"),
@@ -96,6 +111,10 @@ export function registerTaskTools(): void {
       matter_id: z.number().int().positive().optional().describe("关联事项 ID（省略时自动继承当前对话绑定的 matter_id）"),
       permission: z.enum(["strict", "workspace-auto"]).optional().describe("可选任务权限策略；不填沿用节点默认策略，绝不主动放宽"),
       specialist: z.string().trim().min(1).max(64).optional().describe("可选：点将已启用的专项幕僚 ID（如 compliance-auditor），自动注入角色规范、只读约束、默认执行器与 MCP 白名单"),
+      parent_id: z.string().trim().min(1).max(100).optional().describe("可选：父任务 ID（建立任务树层级，子任务自动继承父任务依赖）"),
+      depends_on: z.array(TaskDep).max(50).optional().describe("可选：前置依赖列表 [{task_id, require_done}]；require_done=false 在上游进 in_review 时即可解锁"),
+      base_branch: z.string().trim().min(1).max(200).optional().describe("可选：显式指定起始分支（省略且仅有单个同仓未完成 worktree 依赖时自动推导）"),
+      room_id: z.string().trim().min(1).max(100).optional().describe("可选：绑定的作战室 ID（只读注入作战室决议并在完工时回告房间）"),
     }),
     async exec(args, ctx) {
       const engine = engineOf(ctx);
@@ -184,6 +203,10 @@ export function registerTaskTools(): void {
         ...(matterId !== undefined ? { matter_id: matterId } : {}),
         ...(chosenPermission !== undefined ? { permission: chosenPermission } : {}),
         ...(specMeta ? { specialist: specMeta } : {}),
+        ...(args.parent_id !== undefined ? { parent_id: args.parent_id } : {}),
+        ...(args.depends_on !== undefined ? { depends_on: args.depends_on } : {}),
+        ...(args.base_branch !== undefined ? { base_branch: args.base_branch } : {}),
+        ...(args.room_id !== undefined ? { room_id: args.room_id } : {}),
         origin_lane: ctx.lane,
         origin_turn: sanitizeOriginTurn(ctx.turn),
       });
@@ -194,15 +217,20 @@ export function registerTaskTools(): void {
       const agentLabel = row.agent ? String(row.agent) : "自动选择";
       const status = String(row.status ?? "queued");
       const nodeOnline = nodes ? nodes.online(nodeId) : undefined;
+      const waitingDepsRaw = ctx.db.kvGet(`task.waiting_deps:${id}`);
 
       const lines = [
         `已派发后台任务 ${id}`,
         ...(specMeta
           ? [`- 专项幕僚：${specMeta.name} (${specMeta.id} · ${specMeta.readonly ? "只读" : "可写"} · ${specMeta.domain === "personal" ? "私人域" : "工作域"})`]
           : []),
-        `- 状态：${STATUS_ZH[status] ?? status} (${status})${nodeOnline === false ? "（目标节点当前离线，上线后自动启动）" : ""}`,
+        `- 状态：${STATUS_ZH[status] ?? status} (${status})${waitingDepsRaw ? `（等待前置依赖 ${waitingDepsRaw} 完成后自动启动）` : nodeOnline === false ? "（目标节点当前离线，上线后自动启动）" : ""}`,
         `- 节点 / 执行器：${nodeLabel} / ${agentLabel}`,
         ...(row.repo ? [`- 仓库目录：${String(row.repo)}`] : []),
+        ...(row.parent_id ? [`- 父任务：${String(row.parent_id)}`] : []),
+        ...(args.depends_on?.length ? [`- 前置依赖：${args.depends_on.map((d) => `${d.task_id}(${d.require_done ? "done" : "in_review"})`).join("、")}`] : []),
+        ...(row.base_branch ? [`- 基线分支：${String(row.base_branch)}`] : []),
+        ...(row.room_id ? [`- 作战室：${String(row.room_id)}`] : []),
         ...(row.matter_id != null ? [`- 关联事项：#${Number(row.matter_id)}`] : []),
         `- 回告会话：${ctx.lane}`,
         `任务已在后台异步启动，无需轮询等待；完工或失败会自动回告本对话，可立即回复用户并继续讨论。`,
@@ -290,6 +318,21 @@ export function registerTaskTools(): void {
         ];
         if (r.repo) lines.push(`  仓库：${redact(String(r.repo))}`);
         if (r.matter_id != null) lines.push(`  事项：#${Number(r.matter_id)}`);
+        if (r.parent_id) lines.push(`  父任务：${String(r.parent_id)}`);
+        const deps = ctx.db.all<{ depends_on_task_id: string; require_done: number }>(
+          "SELECT depends_on_task_id, require_done FROM task_deps WHERE task_id = ? ORDER BY created_at ASC",
+          id,
+        );
+        if (deps.length) {
+          lines.push(`  前置依赖：${deps.map((d) => `${d.depends_on_task_id}(${d.require_done ? "done" : "in_review"})`).join("、")}`);
+        }
+        if (r.review_state && r.review_state !== "none") lines.push(`  评审状态：${String(r.review_state)}`);
+        if (r.room_id) lines.push(`  作战室：${String(r.room_id)}`);
+        const watch = parseWatchState(r.watch_json);
+        if (watch?.active) {
+          const stLabel = watch.spec.states[watch.current_state]?.label ?? watch.current_state;
+          lines.push(`  外部监听：${watch.spec.kind} · ${stLabel} (${watch.current_state})`);
+        }
 
         if (st === "waiting") {
           const card = ctx.db.one<{ id: number; kind: string; title: string | null }>(
@@ -392,6 +435,38 @@ export function registerTaskTools(): void {
       assertNotLensTask(ctx.db, task_id);
       await engine.cancel(task_id);
       return `已取消任务 ${task_id}。如该任务创建了独立 worktree，已标记为可清理（需用户确认后手动清理）。`;
+    },
+  });
+
+  registerTool({
+    name: "task_patch",
+    level: "L1",
+    readOnly: false,
+    cols: { typed: true, system: false, others: false },
+    description:
+      "更新后台任务的状态、评审态（in_review / approved / changes_requested）、DAG 父任务与前置依赖（自动做循环检测），或附加评审备注（默认不唤醒执行器；请求返工或显式 wake_worker=true 时唤醒）。",
+    schema: z.object({
+      task_id: z.string().trim().min(1).max(40).describe("任务 ID，如 t12"),
+      status: z.enum(["queued", "running", "waiting", "waiting_node", "interrupted", "done", "failed", "cancelled"]).optional(),
+      review_state: z.enum(["none", "in_review", "changes_requested", "approved"]).nullable().optional(),
+      parent_id: z.string().max(100).nullable().optional(),
+      depends_on: z.array(TaskDep).max(50).optional(),
+      base_branch: z.string().max(200).nullable().optional(),
+      room_id: z.string().max(100).nullable().optional(),
+      comment: z.string().trim().min(1).max(20_000).optional().describe("评审意见或补充备注"),
+      wake_worker: z.boolean().optional().describe("是否唤醒 Worker 执行；仅留备注时默认 false，changes_requested 时默认 true"),
+    }),
+    async exec(args, ctx) {
+      const engine = engineOf(ctx);
+      assertNotLensTask(ctx.db, args.task_id);
+      if (typeof engine.patchTask !== "function") {
+        throw new Error("当前任务引擎不支持 task_patch");
+      }
+      const { task_id, ...patch } = args;
+      const row = await engine.patchTask(task_id, patch);
+      const st = String(row.status);
+      const rev = row.review_state ? ` · review=${String(row.review_state)}` : "";
+      return `已更新任务 ${task_id}（状态：${STATUS_ZH[st] ?? st} (${st})${rev}）。`;
     },
   });
 }

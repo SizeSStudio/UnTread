@@ -15,11 +15,11 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, relative, resolve } from "node:path";
 import type { Db, Row } from "./db/db.ts";
 import type { Home } from "./home.ts";
-import { measureConf, specialistById, TIERS, type Tier } from "./config/load.ts";
+import { harnessConf, measureConf, specialistById, TIERS, type Tier } from "./config/load.ts";
 import { resolveSpecialistInstructions } from "./config/specialists.ts";
 import { activeModelLabel } from "./runner/harness.ts";
 import { clearSpecialistLanePolicy, setSpecialistLanePolicy } from "./runner/agy-permission.ts";
-import { colOf, ownerTyped, payloadOf, seesPersonal, sourceLabel, turnOf, type TurnContext } from "./turn.ts";
+import { colOf, ownerTyped, payloadOf, seesPersonal, sourceLabel, turnOf, type Col, type TurnContext } from "./turn.ts";
 import { setKick } from "./inbox.ts";
 import { issueToken, revokeRun } from "./proxy.ts";
 import { classifyUpstream, nextAttempt, retryDeadline, type UpstreamFailure } from "./retry.ts";
@@ -31,11 +31,13 @@ import { itemStart, itemUpsertPlan } from "./items.ts";
 import { touchThread } from "./api/threads.ts";
 import { mainlineOf } from "./api/views.ts";
 import { promptFiles, systemPrompt, liveSourcesSection, liveTasksSection, type SpecialistPromptInfo } from "./runner/prompt.ts";
+import type { CompactResult, ContextUsage } from "./runner/compaction.ts";
 import { learnedSection } from "./improve/learned.ts";
 import { submitApproval, invalidateForOwnerMessage } from "./approvals.ts";
 import { getBlob, putBlob } from "./blobs.ts";
 import { localStamp } from "./time.ts";
 import { redact } from "./tools/redact.ts";
+import { isNoNews } from "./timers/schedule.ts";
 import type { StreamHandle } from "./channels/types.ts";
 import type { DraftJob } from "./triage/triage.ts";
 import type { ItemEvent, Role, RunResult, Runner } from "./runner/types.ts";
@@ -58,6 +60,44 @@ const hhmm = (ms: number) => new Date(ms).toLocaleString("sv-SE", { timeZone: TZ
 const isScheduled = (r: Row) => SCHEDULED.has(String(r.kind)) || r.source === "job";
 
 const MATTER_SUMMARY_MAX = 2_000;
+const HOUR_MS = 3600_000;
+
+type CapableRunner = Runner & {
+  getContextUsage?: (lane: string) => ContextUsage | null;
+  compact?: (lane: string, instructions?: string, opts?: { sessionRef?: string; tier?: Tier; token?: string }) => Promise<CompactResult>;
+  pi?: CapableRunner;
+  agy?: CapableRunner;
+};
+
+/**
+ * Build the volatile per-turn live sources & tasks context outside the static `systemPrompt` prefix so
+ * provider prompt caches stay warm across consecutive turns. Strictly returns `""` for `col === "others"`,
+ * and is passed to runners via `RunOpts.liveContext` so `RunOpts.input` remains pure `turnText(rows)`.
+ */
+export function buildTransientLiveContext(
+  db: Db,
+  nodes: TaskNodeView | undefined,
+  col: Col,
+  lane: string,
+  opts: { workOnly?: boolean; specialist?: boolean } = {},
+): string {
+  if (col === "others") return "";
+  const sections: string[] = [];
+  const src = liveSourcesSection(db, col, lane, { workOnly: opts.workOnly });
+  if (src) sections.push(src);
+  if (!opts.specialist) {
+    const tasks = liveTasksSection(db, nodes, col, undefined, lane);
+    if (tasks) sections.push(tasks);
+  }
+  if (sections.length === 0) return "";
+  const compact = sections
+    .join(" | ")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(" | ");
+  return `<live_context>${compact}</live_context>`;
+}
 
 /**
  * §触6.5: a `matter` thread brings its mainline's summary, children and recent events on every turn. Walks merged_into
@@ -291,11 +331,82 @@ export class Dispatcher {
     return true;
   }
 
+  /** Latest observed context utilization for `lane`, delegated to the active/configured runner. */
+  contextUsage(lane: string): ContextUsage | null {
+    const r = this.d.runner as CapableRunner;
+    if (typeof r.getContextUsage === "function") {
+      return r.getContextUsage(lane);
+    }
+    if (r.agy || r.pi) {
+      const sess = this.d.db.one<{ session_ref: string | null }>("SELECT session_ref FROM sessions WHERE key = ?", lane);
+      const preferAgy = sess?.session_ref
+        ? sess.session_ref.startsWith("agy:")
+        : (() => { try { return harnessConf().kind === "agy-acp"; } catch { return false; } })();
+      const first = preferAgy ? r.agy : r.pi;
+      const second = preferAgy ? r.pi : r.agy;
+      return first?.getContextUsage?.(lane) ?? second?.getContextUsage?.(lane) ?? null;
+    }
+    return null;
+  }
+
+  /** Manually compact a lane's session context between turns (for `/compact` and API routes). */
+  async compactLane(lane: string, instructions?: string): Promise<CompactResult> {
+    if (this.#active.has(lane)) {
+      return { ok: false, compacted: false, message: "当前会话正在运行中，请等本轮结束后再执行 /compact。" };
+    }
+    const { db } = this.d;
+    const sess = db.one<{ session_ref: string | null; tier: string | null }>(
+      "SELECT session_ref, tier FROM sessions WHERE key = ?",
+      lane,
+    );
+    const tier: Tier = sess?.tier && TIERS.includes(sess.tier as Tier) ? (sess.tier as Tier) : "chat";
+    const sessionRef = sess?.session_ref ?? undefined;
+    const r = this.d.runner as CapableRunner;
+
+    if (typeof r.compact === "function") {
+      const compactRunId = `cmp_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
+      const token = issueToken(db, { run_id: compactRunId, tier, requester: "main" });
+      try {
+        return await r.compact(lane, instructions, { sessionRef, tier, token });
+      } finally {
+        revokeRun(db, compactRunId);
+      }
+    }
+
+    if (r.agy || r.pi) {
+      const useAgy = sessionRef
+        ? sessionRef.startsWith("agy:")
+        : (() => { try { return harnessConf().kind === "agy-acp"; } catch { return false; } })();
+      if (useAgy && r.agy?.compact) {
+        return await r.agy.compact(lane, instructions);
+      }
+      if (r.pi?.compact) {
+        const compactRunId = `cmp_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
+        const token = issueToken(db, { run_id: compactRunId, tier, requester: "main" });
+        try {
+          return await r.pi.compact(lane, instructions, { sessionRef, tier, token });
+        } finally {
+          revokeRun(db, compactRunId);
+        }
+      }
+    }
+
+    return { ok: false, compacted: false, message: "当前运行引擎不支持手动压缩。" };
+  }
+
   async #tick() {
     const { db } = this.d;
+    // Promote owner-typed `/compact` user messages to command rows so `/compact` works consistently across all clients.
+    for (const r of db.all(
+      "SELECT * FROM inbox WHERE status = 'received' AND kind = 'user' AND lane NOT LIKE 'task:%' AND (lower(trim(json_extract(payload_json, '$.text'))) = '/compact' OR lower(trim(json_extract(payload_json, '$.text'))) LIKE '/compact %') ORDER BY id",
+    )) {
+      if (ownerTyped(r)) db.run("UPDATE inbox SET kind = 'command' WHERE id = ? AND status = 'received'", Number(r.id));
+    }
     // commands first: /stop must reach a running run
     // task:<id> lanes are the task engine's (tasks/engine.ts): their input goes to the agent on the node, not to pi
-    for (const r of db.all("SELECT * FROM inbox WHERE status = 'received' AND kind = 'command' AND lane NOT LIKE 'task:%' ORDER BY id")) this.#command(r);
+    for (const r of db.all("SELECT * FROM inbox WHERE status = 'received' AND kind = 'command' AND lane NOT LIKE 'task:%' ORDER BY id")) {
+      await this.#command(r);
+    }
     // a reply in an approval card's topic (even in DM or workbench when re-sent via /approvals <id>) is a redraft
     if (this.d.cardReply) {
       for (const r of db.all("SELECT * FROM inbox WHERE status = 'received' AND kind = 'user' AND lane NOT LIKE 'task:%' AND json_extract(payload_json, '$.root_id') IS NOT NULL ORDER BY id")) {
@@ -335,9 +446,10 @@ export class Dispatcher {
     }
   }
 
-  #command(r: Row) {
+  async #command(r: Row) {
     const { db } = this.d;
-    const text = String(payloadOf(r).text ?? "").trim().toLowerCase(), lane = String(r.lane), turn = replyTurn([r]);
+    const rawText = String(payloadOf(r).text ?? "").trim();
+    const text = rawText.toLowerCase(), lane = String(r.lane), turn = replyTurn([r]);
     const say = (t: string) => queueReply({ db, run_id: "", lane, turn }, t, false);
     if (text === "/stop") {
       const stopped = this.stopLane(lane);
@@ -372,6 +484,28 @@ export class Dispatcher {
       say("好，新开一段。");
       return;
     }
+    if (text === "/compact" || text.startsWith("/compact ")) {
+      if (this.#active.has(lane)) return;   // wait for current turn to finish before compacting
+      const earlier = db.one(
+        `SELECT 1 FROM inbox WHERE lane = ? AND status = 'received' AND kind != 'command' ${this.#noCards} AND COALESCE(not_before, 0) <= ? AND id < ? LIMIT 1`,
+        lane, Date.now(), Number(r.id),
+      );
+      if (earlier) return;
+      const claimed = Number(db.run("UPDATE inbox SET status = 'processing' WHERE id = ? AND status = 'received'", Number(r.id)).changes);
+      if (!claimed) return;
+      const instructions = rawText.slice("/compact".length).trim() || undefined;
+      let msg = "压缩上下文失败。";
+      try {
+        const res = await this.compactLane(lane, instructions);
+        msg = res.message;
+      } catch (e) {
+        msg = `压缩上下文失败：${redact(String((e as Error)?.message ?? e)).slice(0, 160)}`;
+      } finally {
+        db.run("UPDATE inbox SET status = 'done' WHERE id = ?", Number(r.id));
+      }
+      say(msg);
+      return;
+    }
     const p = payloadOf(r);
     const answer = typeof p.root_id === "string" && p.root_id && this.d.cardReply ? this.d.cardReply(r)
       ?? (typeof p.cmd === "string" ? this.d.command?.(p.cmd, String(p.arg ?? ""), lane) : undefined)
@@ -387,9 +521,12 @@ export class Dispatcher {
 
   async #steer(lane: string, a: Active) {
     const { db, runner } = this.d;
-    // Rows queued after a pending /new belong to the next session and must never be steered into the active run.
+    // Rows queued after a pending /new or /compact belong after that boundary and must never be steered into the active run.
     const cmd = db.one<{ id: number | null }>(
-      "SELECT MIN(id) AS id FROM inbox WHERE lane = ? AND status = 'received' AND kind = 'command' AND lower(trim(json_extract(payload_json, '$.text'))) = '/new'",
+      `SELECT MIN(id) AS id FROM inbox
+        WHERE lane = ? AND status = 'received' AND kind = 'command'
+          AND (lower(trim(json_extract(payload_json, '$.text'))) IN ('/new', '/compact')
+               OR lower(trim(json_extract(payload_json, '$.text'))) LIKE '/compact %')`,
       lane,
     )?.id ?? null;
     const rows = cmd != null
@@ -514,18 +651,23 @@ export class Dispatcher {
         }
         const workOnlySpecialist = specialistMeta?.domain === "work";
         const allowPersonalContext = !workOnlySpecialist && col === "typed" && seesPersonal(lane);
+        const liveContext = buildTransientLiveContext(db, this.d.nodes, col, lane, {
+          workOnly: workOnlySpecialist,
+          specialist: Boolean(specialistMeta),
+        });
+        const input = turnText(p.rows);
         res = await runner.run({
           lane, role: p.role, tier: p.tier, thinking: p.thinking, session_ref: p.session_ref,
           system: systemPrompt({
             files: promptFiles(h.agentHome, col, lane, { workOnly: workOnlySpecialist }),
             turn, src: p.src, col, lane,
+            now: new Date(Math.floor(t0 / HOUR_MS) * HOUR_MS),
             matter: matterContext(db, h.agentHome, lane, { workOnly: workOnlySpecialist }),
             learned: learnedSection(db, { mine: col !== "others", personal: allowPersonalContext }),
-            sources: liveSourcesSection(db, col, lane, { workOnly: workOnlySpecialist }),
-            tasks: specialistMeta ? undefined : liveTasksSection(db, this.d.nodes, col, undefined, lane),
             ...(specialistPrompt ? { specialist: specialistPrompt } : {}),
           }),
-          input: turnText(p.rows),
+          input,
+          ...(liveContext ? { liveContext } : {}),
           ...(attachments.length > 0 ? { attachments } : {}),
           tools: specialistMeta ? toolsForSpecialist(col, specialistMeta) : toolsFor(col),
           ctx, token, signal: a.ac.signal,
@@ -611,16 +753,21 @@ export class Dispatcher {
         lane, res.session_ref || null, ctx.turn.surface, p.tier, Date.now(), Date.now());
       db.run("UPDATE runs SET session_ref = ? WHERE id = ?", res.session_ref || null, p.run_id);
 
+      const allNoNewsJob = p.rows.length > 0 && p.rows.every((r) => isScheduled(r) && payloadOf(r).no_news === true);
       if (carded) {
         // the card already said it, ending included
       } else if (res.stop === "done") {
         if (ctx.replies === 0 && res.output.trim()) {
           const outText = res.output.trim();
-          if (ctx.turn.channel === "client" && !emittedAssistant) {
-            itemStart(db, this.d.h.blobs, { lane, run_id: p.run_id, kind: "assistant", body: { text: outText }, status: "done" });
-            notifyAssistantText = outText;
+          if (allNoNewsJob && isNoNews(outText)) {
+            log("dispatch", "suppressed no_news scheduled job reply", { run: p.run_id, lane });
+          } else {
+            if (ctx.turn.channel === "client" && !emittedAssistant) {
+              itemStart(db, this.d.h.blobs, { lane, run_id: p.run_id, kind: "assistant", body: { text: outText }, status: "done" });
+              notifyAssistantText = outText;
+            }
+            queueReply(ctx, outText);
           }
-          queueReply(ctx, outText);
         }
       } else if (res.stop === "aborted") {
         queueReply(ctx, "（已停下）");

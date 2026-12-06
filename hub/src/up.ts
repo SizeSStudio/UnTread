@@ -21,6 +21,7 @@ import { useCrypto } from "../../protocol/noise/crypto.ts";
 import { nodeAead, nodeDh } from "../../protocol/noise/node-crypto.ts";
 import { UT_PAIR_LINK_PREFIX } from "../../protocol/pair.ts";
 import { adminRequest } from "./admin-socket.ts";
+import type { WorkspaceRootSpec } from "./api/index.ts";
 import { ensureConfigRepo } from "./config/seed.ts";
 import { home, type Home } from "./home.ts";
 import { loadOrCreateHubKey } from "./link/keys.ts";
@@ -47,6 +48,8 @@ export interface UpOpts {
   nodeEntry?: string;
   /** Skip auto-spawning the local node child even when a kb.json config exists. */
   noLocalNode?: boolean;
+  /** Optional read-only workspace roots exposed to `/api/v1/workspace/{files,file}`. */
+  workspaceRoots?: readonly WorkspaceRootSpec[];
   /** Additional boot options (tests only). */
   bootOpts?: BootOpts;
 }
@@ -353,8 +356,17 @@ export async function startLocalUp(opts: UpOpts = {}): Promise<LocalUpHandle> {
     upsertConsoleRelay(h.config, relayUrl);
 
     // Boot hub pointing at this home
+    const cwdPath = resolve(process.cwd());
+    const userHomePath = resolve(homedir());
+    const defaultCwdRoots: WorkspaceRootSpec[] | undefined =
+      opts.workspaceRoots || opts.bootOpts?.workspaceRoots
+        ? undefined
+        : cwdPath !== "/" && cwdPath !== userHomePath && cwdPath !== h.root && existsSync(cwdPath)
+          ? [{ id: "workspace", label: basename(cwdPath) || "Workspace", path: cwdPath }]
+          : undefined;
     const bootOpts: BootOpts = {
       ...opts.bootOpts,
+      ...(opts.workspaceRoots ? { workspaceRoots: opts.workspaceRoots } : defaultCwdRoots ? { workspaceRoots: defaultCwdRoots } : {}),
       ...(opts.proxyPort !== undefined ? { proxyPort: opts.proxyPort } : requestedPort === 0 ? { proxyPort: 0 } : {}),
     };
     hub = await boot(h, bootOpts);
