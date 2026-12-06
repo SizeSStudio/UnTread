@@ -250,6 +250,8 @@ export class Push {
   #timer: ReturnType<typeof setInterval> | undefined;
   #running: Promise<void> | null = null;
   #again = false;
+  #nextNow: number | undefined = undefined;
+  #hasNextNow = false;
   #quietTraced = new Set<number>();
 
   constructor(d: PushDeps) {
@@ -271,12 +273,34 @@ export class Push {
 
   /** One pass at a time; a kick during a pass runs one more after it. */
   drain(now?: number): Promise<void> {
-    if (this.#running) { this.#again = true; return this.#running; }
-    this.#running = (async () => {
-      do { this.#again = false; await this.#pass(now ?? Date.now()); } while (this.#again && now === undefined);
-    })().catch((e) => log("push", "drain failed", { err: String((e as Error)?.message ?? e).slice(0, 200) }))
-      .finally(() => { this.#running = null; });
-    return this.#running;
+    if (this.#running) {
+      this.#again = true;
+      if (now !== undefined) { this.#nextNow = now; this.#hasNextNow = true; }
+      return this.#running;
+    }
+    const task = (async () => {
+      try {
+        let runNow = now;
+        do {
+          this.#again = false;
+          await this.#pass(runNow ?? Date.now());
+          if (this.#again && this.#hasNextNow) {
+            runNow = this.#nextNow;
+            this.#nextNow = undefined;
+            this.#hasNextNow = false;
+          }
+        } while (this.#again);
+      } catch (e) {
+        this.#again = false;
+        this.#nextNow = undefined;
+        this.#hasNextNow = false;
+        log("push", "drain failed", { err: String((e as Error)?.message ?? e).slice(0, 200) });
+      } finally {
+        this.#running = null;
+      }
+    })();
+    this.#running = task;
+    return task;
   }
 
   /** Is this row on my screen right now: its ref, its item, or the thread of its lane? */
@@ -490,6 +514,8 @@ export class Push {
     }
     let committed = false;
     let outletUsed = personal ? "main" : rule.outlet;
+    let delivered = false;
+    let nextState = "done";
     db.tx(() => {
       // still open? (read or decided while FCM was answering)
       const cur = db.one<{ state: string }>("SELECT state FROM push_queue WHERE id = ?", id);
@@ -501,10 +527,13 @@ export class Push {
         const ids = toOutlet(db, outletUsed, personal ? PRIVATE_CHANNEL : line + more, { lane: (r.lane as string | null) ?? undefined, idem: `push:${id}`, noClient: !rule.message });
         ways.push(...(ids.length ? ids.map((o) => ({ via: "channel", at: now, ok: true, outbox_id: o })) : [{ via: "channel", at: now, ok: false, why: "no channel running" }]));
       }
-      // an alert asks nothing of me once it is out: it doesn't stay open in 「N 条」
+      // an alert asks nothing of me once it is out: it doesn't stay open in 「N 条」;
+      // when 0 channels and 0 FCM delivered, never silently close an alert as `done`
       const open = rule.replay && !rule.message;
+      delivered = ways.some((w) => w.ok);
+      nextState = delivered ? (open ? "sent" : "done") : (open ? "sent" : "failed");
       db.run("UPDATE push_queue SET state = ?, sent_at = ?, sent_json = ?, closed_at = ? WHERE id = ?",
-        open ? "sent" : "done", now, JSON.stringify(ways), open ? null : now, id);
+        nextState, delivered ? now : null, JSON.stringify(ways), nextState === "sent" ? null : now, id);
       if (r.snooze && String(r.ref).startsWith("approval:")) db.emit("approval", String(r.ref).slice(9));
       committed = true;
     });
@@ -547,6 +576,6 @@ export class Push {
         });
       }
     }
-    log("push", "sent", { id, cat: r.cat, ways: ways.map((w) => `${w.via}:${w.ok ? "ok" : "no"}`).join(",") });
+    log("push", delivered ? "sent" : "undelivered", { id, cat: r.cat, state: nextState, ways: ways.map((w) => `${w.via}:${w.ok ? "ok" : "no"}`).join(",") });
   }
 }

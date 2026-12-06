@@ -369,3 +369,71 @@ test("Sentinel's alerts go through push: security → FCM and the admin chat (D1
   assert.match(morningFacts(s.db, wallTime(2026, 12, 3, 8, 30)).text, /上游 5xx 变多/);
   s.done();
 });
+
+test("concurrent kick() during drain(now) is never lost", async () => {
+  const s = await setup("w3b-concurrent-kick");
+  let firstEntered!: () => void;
+  const firstEnteredP = new Promise<void>((r) => { firstEntered = r; });
+  let releaseFirst!: () => void;
+  const firstWaitP = new Promise<void>((r) => { releaseFirst = r; });
+  let calls = 0;
+  s.fcm.send = async (token, m) => {
+    calls += 1;
+    s.fcm.sent.push({ token, m });
+    if (calls === 1) {
+      firstEntered();
+      await firstWaitP;
+    }
+    return "ok";
+  };
+
+  try {
+    enqueue(s.db, { cat: "task_end", ref: "task:t_k1:done", lane: "task:t_k1", text: "任务 k1 完成" }, DAY);
+    const draining = s.push.drain(DAY);
+    await firstEnteredP;
+
+    // Enqueue a second item and kick() while drain(DAY) is actively running!
+    enqueue(s.db, { cat: "task_end", ref: "task:t_k2:done", lane: "task:t_k2", text: "任务 k2 完成" }, DAY);
+    s.push.kick();
+
+    releaseFirst();
+    await draining;
+
+    assert.equal(row(s.db, "task_end", "task:t_k1:done").state, "sent");
+    assert.equal(row(s.db, "task_end", "task:t_k2:done").state, "sent", "concurrent kick() during drain(now) must drain newly enqueued row");
+    assert.equal(s.fcm.sent.length, 2);
+  } finally {
+    s.done();
+  }
+});
+
+test("alert with 0 channels and 0 FCM delivered is never silently marked done", async () => {
+  const s = await setup("w3b-undelivered-alert", {
+    fcm: false,
+    files: {
+      "channels.yaml": "outlets:\n  main: [feishu:dm]\n  admin: [feishu:chat:admin]\n",
+    },
+  });
+  // Unregister feishu so admin outlet yields 0 channels while FCM is off
+  unregisterChannel("feishu");
+  try {
+    const pidSec = enqueue(s.db, { cat: "alert_security", ref: "sentinel:sec:zero1", lane: "outlet:admin", text: "**🔔 巡检**\n- 虚构安全告警" }, DAY);
+    const pidOps = enqueue(s.db, { cat: "alert_ops", ref: "sentinel:ops:zero1", lane: "outlet:admin", text: "**🔔 巡检**\n- 虚构运维告警" }, DAY);
+    await s.push.drain(DAY);
+
+    for (const [pid, cat, ref] of [[pidSec, "alert_security", "sentinel:sec:zero1"], [pidOps, "alert_ops", "sentinel:ops:zero1"]] as const) {
+      const r = row(s.db, cat, ref);
+      assert.equal(r.state, "failed", `${cat} must not silently close as done when 0 channels & 0 FCM delivered`);
+      assert.equal(r.sent_at, null, `${cat} must not stamp sent_at when undelivered`);
+      assert.ok(String(r.sent_json).includes('"ok":false'));
+      const trace = s.db.one<{ status: string }>(
+        "SELECT status FROM action_traces WHERE trace_id = ? ORDER BY id DESC LIMIT 1",
+        `push:${pid}`,
+      );
+      assert.equal(trace?.status, "blocked");
+    }
+  } finally {
+    s.done();
+  }
+});
+

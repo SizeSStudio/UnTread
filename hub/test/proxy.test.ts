@@ -307,3 +307,182 @@ test("OpenAI Chat Completions adapter: non-streaming, streaming (with tool_calls
     await new Promise<void>((r) => oaiServer.close(() => r()));
   }
 });
+
+test("proxy fallback on 5xx/529 outage, network error, and upstream timeout; client abort propagates without triggering cooldown/fallback", async () => {
+  const http = await import("node:http");
+  const { cooldownKey } = await import("../src/proxy.ts");
+  type CooldownMap = Map<string, { until: number; reason: string }>;
+
+  let primaryMode: "503" | "529" | "400" | "hang" | "ok" = "503";
+  let primaryHits = 0;
+  let fallbackHits = 0;
+  let upstreamAbortedCount = 0;
+  let hangSeen!: () => void;
+  let hangSeenP = new Promise<void>((r) => { hangSeen = r; });
+
+  const primarySrv = http.createServer((req, res) => {
+    const parts: Buffer[] = [];
+    req.on("data", (c: Buffer) => parts.push(c)).on("end", () => {
+      primaryHits += 1;
+      if (primaryMode === "hang") {
+        hangSeen();
+        res.on("close", () => { if (!res.writableEnded) upstreamAbortedCount += 1; });
+        return; // intentionally never responds
+      }
+      if (primaryMode === "503" || primaryMode === "529") {
+        const code = Number(primaryMode);
+        res.writeHead(code, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "error", error: { type: "overloaded_error", message: `HTTP ${code} outage` } }));
+        return;
+      }
+      if (primaryMode === "400") {
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "bad prompt" } }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        id: "m_prim", type: "message", role: "assistant", model: "primary-m",
+        content: [{ type: "text", text: "from-primary" }], stop_reason: "end_turn",
+        usage: { input_tokens: 4, output_tokens: 2 },
+      }));
+    });
+  });
+
+  const fallbackSrv = http.createServer((req, res) => {
+    const parts: Buffer[] = [];
+    req.on("data", (c: Buffer) => parts.push(c)).on("end", () => {
+      fallbackHits += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        id: "m_fb", type: "message", role: "assistant", model: "fallback-m",
+        content: [{ type: "text", text: "from-fallback" }], stop_reason: "end_turn",
+        usage: { input_tokens: 4, output_tokens: 2 },
+      }));
+    });
+  });
+
+  // Closed port for guaranteed ECONNREFUSED network error
+  const deadSrv = http.createServer();
+  await new Promise<void>((r) => deadSrv.listen(0, "127.0.0.1", r));
+  const deadPort = (deadSrv.address() as { port: number }).port;
+  await new Promise<void>((r) => deadSrv.close(() => r()));
+
+  await new Promise<void>((r) => primarySrv.listen(0, "127.0.0.1", r));
+  await new Promise<void>((r) => fallbackSrv.listen(0, "127.0.0.1", r));
+  const primPort = (primarySrv.address() as { port: number }).port;
+  const fbPort = (fallbackSrv.address() as { port: number }).port;
+
+  const h = await w1dHome("proxy-fallback-timeout", {
+    models: [
+      "endpoints:",
+      `  prim: { base_url: "http://127.0.0.1:${primPort}", auth: x-api-key, key_ref: FAKE_LLM_KEY }`,
+      `  fb:   { base_url: "http://127.0.0.1:${fbPort}", auth: x-api-key, key_ref: FAKE_LLM_KEY }`,
+      `  dead: { base_url: "http://127.0.0.1:${deadPort}", auth: x-api-key, key_ref: FAKE_LLM_KEY }`,
+      "tiers:",
+      "  chat:  { endpoint: prim, model: primary-m, price: { in: 1, out: 2 }, fallback: { endpoint: fb, model: fallback-m } }",
+      "  work:  { endpoint: dead, model: dead-m, price: { in: 1, out: 2 }, fallback: { endpoint: fb, model: fallback-m } }",
+      "  light: { endpoint: prim, model: primary-light, price: { in: 1, out: 2 } }",
+      "",
+    ].join("\n"),
+  });
+  const db = openDb(h.db);
+  const cooldowns: CooldownMap = new Map();
+  let now = 1_710_000_000_000;
+  const srv = await startProxy(db, h.blobs, 0, { cooldowns, now: () => now, upstreamTimeoutMs: 120 });
+  const base = `http://127.0.0.1:${(srv.address() as { port: number }).port}/llm`;
+
+  try {
+    const chatTok = run(db, "r_fb_chat", { tier: "chat" });
+    const workTok = run(db, "r_fb_work", { tier: "work" });
+    const lightTok = run(db, "r_fb_light", { tier: "light" });
+
+    // 1) 503 outage -> switches to fallback & records cooldown; next request skips primary during cooldown
+    primaryMode = "503";
+    const r503 = await ask(base, chatTok, { model: "sbot-chat", stream: false });
+    assert.equal(r503.status, 200);
+    assert.equal(((await r503.json()) as any).content[0].text, "from-fallback");
+    assert.equal(primaryHits, 1);
+    assert.equal(fallbackHits, 1);
+    assert.ok(cooldowns.has(cooldownKey("prim", "primary-m")));
+
+    now += 5_000;
+    const rCd = await ask(base, chatTok, { model: "sbot-chat", stream: false });
+    assert.equal(rCd.status, 200);
+    assert.equal(((await rCd.json()) as any).content[0].text, "from-fallback");
+    assert.equal(primaryHits, 1, "primary skipped while in 503 outage cooldown");
+    assert.equal(fallbackHits, 2);
+
+    // 2) After cooldown expires, 529 outage -> switches to fallback & records cooldown
+    now += 60_000;
+    primaryMode = "529";
+    const r529 = await ask(base, chatTok, { model: "sbot-chat", stream: false });
+    assert.equal(r529.status, 200);
+    assert.equal(((await r529.json()) as any).content[0].text, "from-fallback");
+    assert.equal(primaryHits, 2);
+    assert.equal(fallbackHits, 3);
+    assert.match(cooldowns.get(cooldownKey("prim", "primary-m"))!.reason, /529/);
+
+    // 3) 400 client error must NOT trigger fallback or record cooldown
+    now += 60_000;
+    primaryMode = "400";
+    const r400 = await ask(base, chatTok, { model: "sbot-chat", stream: false });
+    assert.equal(r400.status, 400);
+    await r400.text();
+    assert.equal(primaryHits, 3);
+    assert.equal(fallbackHits, 3);
+    assert.equal(cooldowns.has(cooldownKey("prim", "primary-m")), false);
+
+    // 4) Network error (ECONNREFUSED) on primary -> switches to fallback & records cooldown
+    const rNet = await ask(base, workTok, { model: "sbot-work", stream: false });
+    assert.equal(rNet.status, 200);
+    assert.equal(((await rNet.json()) as any).content[0].text, "from-fallback");
+    assert.equal(fallbackHits, 4);
+    assert.ok(cooldowns.has(cooldownKey("dead", "dead-m")));
+
+    // 5) Upstream hang -> triggers upstreamTimeoutMs -> switches to fallback (and without fallback returns 504)
+    primaryMode = "hang";
+    const rHangFb = await ask(base, chatTok, { model: "sbot-chat", stream: false });
+    assert.equal(rHangFb.status, 200);
+    assert.equal(((await rHangFb.json()) as any).content[0].text, "from-fallback");
+    assert.equal(fallbackHits, 5);
+    assert.match(cooldowns.get(cooldownKey("prim", "primary-m"))!.reason, /timeout/i);
+
+    const rHangNoFb = await ask(base, lightTok, { model: "sbot-light", stream: false });
+    assert.equal(rHangNoFb.status, 504);
+    await rHangNoFb.text();
+
+    // 6) Client disconnect AbortSignal propagates to upstream without setting cooldown or calling fallback
+    now += 60_000;
+    cooldowns.clear();
+    upstreamAbortedCount = 0;
+    const fbBeforeAbort = fallbackHits;
+    hangSeenP = new Promise<void>((r) => { hangSeen = r; });
+    const ac = new AbortController();
+    const abortedReq = fetch(`${base}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-api-key": chatTok, "anthropic-version": "2023-06-01" },
+      body: JSON.stringify({ model: "sbot-chat", max_tokens: 32, stream: false, messages: [{ role: "user", content: "abort me" }] }),
+      signal: ac.signal,
+    }).catch(() => "client-aborted");
+    await hangSeenP;
+    ac.abort();
+    assert.equal(await abortedReq, "client-aborted");
+    const abortDeadline = Date.now() + 500;
+    while (upstreamAbortedCount === 0 && Date.now() < abortDeadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.ok(upstreamAbortedCount >= 1, "upstream request must be aborted when client disconnects");
+    assert.equal(fallbackHits, fbBeforeAbort, "client disconnect must not invoke fallback");
+    assert.equal(cooldowns.has(cooldownKey("prim", "primary-m")), false, "client disconnect must not cool down primary");
+  } finally {
+    await new Promise<void>((r) => srv.close(() => r()));
+    srv.closeAllConnections();
+    primarySrv.closeAllConnections();
+    fallbackSrv.closeAllConnections();
+    await new Promise<void>((r) => primarySrv.close(() => r()));
+    await new Promise<void>((r) => fallbackSrv.close(() => r()));
+    db.close();
+  }
+});
+

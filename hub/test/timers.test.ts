@@ -470,3 +470,47 @@ test("#119 morning job respects quiet window and defers until quiet", async () =
   assert.match(JSON.parse(String(rows[0]!.payload_json)).text, /话题边界提示/);
   assert.equal(lastOf("morning").outcome, "fired");
 });
+
+test("Sentinel.tick() re-entrancy guard prevents overlapping ticks from double-alerting or clobbering sentinel.state", async () => {
+  await ambientHome("sentinel-reentrancy");
+  const now = Date.now();
+  run("INSERT INTO outbox(channel, target_json, payload, status, ts) VALUES('feishu','{}','x','failed',?)", now - 1000);
+
+  let probeCalls = 0;
+  let releaseProbe!: () => void;
+  const probeEntered = new Promise<void>((r) => {
+    // resolved on first probe entry
+    releaseProbe = r;
+  });
+  let unblockProbe!: () => void;
+  const probeWait = new Promise<void>((r) => { unblockProbe = r; });
+
+  const sent: Array<[string, string]> = [];
+  const s = new Sentinel({
+    now: () => now,
+    userReady: async () => {
+      probeCalls += 1;
+      releaseProbe();
+      await probeWait;
+      return false;
+    },
+    alert: (cat, text) => { sent.push([cat, text]); },
+  });
+
+  // Fire three overlapping ticks while the first tick is awaiting userReady()
+  const p1 = s.tick();
+  await probeEntered;
+  const p2 = s.tick();
+  const p3 = s.tick();
+  unblockProbe();
+  await Promise.all([p1, p2, p3]);
+
+  assert.equal(probeCalls, 1, "overlapping ticks must share the in-flight tick instead of re-entering checks()");
+  assert.deepEqual(sent.map(([c]) => c), ["alert_security", "alert_ops"], "each category alerted exactly once");
+
+  // After completion, a subsequent tick executes cleanly (lock released)
+  await s.tick();
+  assert.equal(probeCalls, 2);
+  assert.equal(sent.length, 2, "state persisted cleanly so no duplicate alerts on next tick");
+});
+

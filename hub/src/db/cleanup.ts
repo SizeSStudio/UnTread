@@ -33,10 +33,60 @@ export function cleanupDaily(db: Db, now = Date.now()) {
   }));
 }
 
+const SHA64_RE = /^[0-9a-f]{64}$/i;
+const BLOB_REF_RE = /blob:([0-9a-f]{64})/gi;
+const JSON_SHA_FIELD_RE = /"(?:blob_sha|blob_ref)"\s*:\s*"(?:blob:)?([0-9a-f]{64})"/gi;
+
+function collectSha(out: Set<string>, v: unknown) {
+  if (typeof v !== "string") return;
+  const raw = v.startsWith("blob:") ? v.slice(5) : v;
+  if (SHA64_RE.test(raw)) out.add(raw.toLowerCase());
+}
+
+function collectJsonBlobs(out: Set<string>, raw: string, bareSha: boolean) {
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    const walk = (v: unknown) => {
+      if (typeof v === "string") {
+        if (bareSha || v.startsWith("blob:")) collectSha(out, v);
+        for (const m of v.matchAll(BLOB_REF_RE)) out.add(m[1]!.toLowerCase());
+      } else if (Array.isArray(v)) {
+        for (const item of v) walk(item);
+      } else if (v && typeof v === "object") {
+        for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+          if (k === "blob_sha" || k === "blob_ref") collectSha(out, val);
+          else walk(val);
+        }
+      }
+    };
+    walk(parsed);
+  } catch {
+    // Fallback for malformed JSON: still retain any blob:<sha> or blob_sha/blob_ref values.
+    for (const m of raw.matchAll(BLOB_REF_RE)) out.add(m[1]!.toLowerCase());
+    for (const m of raw.matchAll(JSON_SHA_FIELD_RE)) out.add(m[1]!.toLowerCase());
+  }
+}
+
 export function referencedBlobs(db: Db): Set<string> {
   const union = BLOB_REFS.map(([t, c]) => `SELECT ${c} AS r FROM ${t}`).join(" UNION ALL ");
   const rows = db.all<{ sha: string }>(`SELECT DISTINCT substr(r, 6) AS sha FROM (${union}) WHERE r LIKE 'blob:%'`);
-  return new Set(rows.map((r) => r.sha));
+  const out = new Set(rows.map((r) => r.sha));
+  // v6 artifacts store the entry SHA in `blob_sha` and per-file SHAs / `blob:<sha>` refs inside `files_json`.
+  if (db.one("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'artifacts'")) {
+    for (const a of db.all<{ blob_sha: string | null; files_json: string | null }>("SELECT blob_sha, files_json FROM artifacts")) {
+      collectSha(out, a.blob_sha);
+      if (typeof a.files_json === "string" && a.files_json) collectJsonBlobs(out, a.files_json, true);
+    }
+  }
+  // Message attachments persist CAS pointers in `inbox.payload_json` (`attachments[].blob_ref`).
+  if (db.one("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'inbox'")) {
+    for (const row of db.all<{ payload_json: string }>(
+      "SELECT payload_json FROM inbox WHERE payload_json LIKE '%blob:%' OR payload_json LIKE '%blob_ref%' OR payload_json LIKE '%blob_sha%'",
+    )) {
+      collectJsonBlobs(out, row.payload_json, false);
+    }
+  }
+  return out;
 }
 
 /**

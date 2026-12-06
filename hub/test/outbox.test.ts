@@ -116,3 +116,85 @@ test("an approved send settles the approval's result", async () => {
   assert.equal(db.one<{ r: string }>("SELECT result AS r FROM approvals WHERE id = 5")!.r, "sent");
   done();
 });
+
+test("bounded sendTimeoutMs prevents a wedged channel plugin from hanging Outbox forever", async () => {
+  const h = await w1dHome("outbox-timeout");
+  const db = openDb(h.db);
+  registerChannel({
+    id: "wedged",
+    caps: { cards: false },
+    send: () => new Promise<SendResult>(() => { /* intentionally never resolves */ }),
+  });
+  const ob = new Outbox(db, { sendTimeoutMs: 60 });
+  try {
+    const id = enqueue(db, { channel: "wedged", target: {}, payload: "hello" });
+    const t0 = Date.now();
+    await ob.drain();
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 1000, `drain must finish promptly after sendTimeoutMs, took ${elapsed}ms`);
+    const r = row(db, id);
+    assert.equal(r.status, "queued", "timeout is retryable on first attempt");
+    assert.equal(r.attempts, 1);
+    assert.match(String(r.error), /send timeout after 60ms/);
+    assert.ok(r.next_try! > Date.now());
+  } finally {
+    ob.stop();
+    unregisterChannel("wedged");
+    db.close();
+  }
+});
+
+test("slow external channel never head-of-line blocks client channel delivery", async () => {
+  const h = await w1dHome("outbox-no-hol");
+  const db = openDb(h.db);
+  let releaseExternal!: () => void;
+  let extStarted!: () => void;
+  const extStartedP = new Promise<void>((r) => { extStarted = r; });
+  const extDoneP = new Promise<SendResult>((resolve) => {
+    releaseExternal = () => resolve({ ok: true, msg_id: "ext_1" });
+  });
+  registerChannel({
+    id: "slowext",
+    caps: { cards: false },
+    send: () => {
+      extStarted();
+      return extDoneP;
+    },
+  });
+  const ob = new Outbox(db, { sendTimeoutMs: 5_000 });
+  ob.start(60_000);
+  try {
+    // 1) Enqueue slow external row FIRST, then client row SECOND
+    const extId = enqueue(db, { channel: "slowext", target: {}, payload: "slow external" });
+    await extStartedP;
+    const clientId1 = enqueue(db, { channel: "client", target: { chat: "c1" }, payload: "fast client 1", lane: "console:main" });
+
+    // Wait up to 500ms for client row to land while external channel is STILL blocked!
+    const deadline = Date.now() + 500;
+    while (row(db, clientId1).status !== "sent" && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(row(db, clientId1).status, "sent", "client row must deliver immediately while external channel is stalled");
+    assert.equal(row(db, extId).status, "sending", "external row is still in flight");
+
+    // 2) Enqueue another client row while external is STILL stalled -> also delivers immediately
+    const clientId2 = enqueue(db, { channel: "client", target: { chat: "c1" }, payload: "fast client 2", lane: "console:main" });
+    const deadline2 = Date.now() + 500;
+    while (row(db, clientId2).status !== "sent" && Date.now() < deadline2) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    assert.equal(row(db, clientId2).status, "sent");
+    assert.equal(db.one<{ n: number }>("SELECT COUNT(*) AS n FROM messages WHERE surface = 'client'")!.n, 2);
+
+    // 3) Unblock external channel and verify it finishes cleanly
+    releaseExternal();
+    await ob.idle();
+    assert.equal(row(db, extId).status, "sent");
+  } finally {
+    releaseExternal();
+    ob.stop();
+    unregisterChannel("slowext");
+    db.close();
+  }
+});
+

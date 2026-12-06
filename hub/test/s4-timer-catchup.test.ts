@@ -111,3 +111,52 @@ test("a code-handler job is caught up once too, and its record says so", async (
   await settle();
   assert.deepEqual(handled, ["daily_ledger"], "not again");
 });
+
+test("catchup_at is preserved in readDeferred() so quiet-deferred catch-up jobs survive restart without turning missed", async () => {
+  const { s, notRun, setDue } = await scheduler("s4-catchup-deferred-restart", "2026-12-04 10:20");
+  setDue("daily_fortune", "2026-12-04 07:50");
+  // Owner just chatted at 10:19 -> catch-up at 10:20 must defer to 10:24 with catchup_at = 10:20 persisted in kv
+  const t1019 = at("2026-12-04 10:19");
+  run(
+    "INSERT INTO inbox(lane, kind, source, source_msg_id, payload_json, ts) VALUES('feishu:dm:owner', 'user', 'feishu', 'm_c1', ?, ?)",
+    JSON.stringify({ owner: true, text: "刚聊完一句" }),
+    t1019,
+  );
+  s.tick();
+  await settle();
+  assert.equal(lastOf("daily_fortune").outcome, "deferred");
+  const saved = JSON.parse(kvGet("job.daily_fortune.deferred") ?? "null");
+  assert.equal(saved.catchup_at, at("2026-12-04 10:20"));
+
+  // Simulate hub restart with a fresh Scheduler at 10:24 while owner spoke again at 10:23:
+  // If catchup_at were dropped by readDeferred(), deadline would compute from 07:50 (+30m = 08:20) and misfire/expire!
+  let now = at("2026-12-04 10:24");
+  const t1023 = at("2026-12-04 10:23");
+  run(
+    "INSERT INTO inbox(lane, kind, source, source_msg_id, payload_json, ts) VALUES('feishu:dm:owner', 'user', 'feishu', 'm_c2', ?, ?)",
+    JSON.stringify({ owner: true, text: "再补一句" }),
+    t1023,
+  );
+  const s2 = new Scheduler({
+    now: () => now,
+    hooks: { notRun: (name, _j, _d, why) => { notRun.push({ name, why }); } },
+  });
+  s2.tick();
+  await settle();
+  assert.equal(lastOf("daily_fortune").outcome, "deferred", "must still defer under catchup_at + 30m ceiling");
+  const saved2 = JSON.parse(kvGet("job.daily_fortune.deferred") ?? "null");
+  assert.equal(saved2.catchup_at, at("2026-12-04 10:20"), "catchup_at must survive subsequent deferrals");
+
+  // Even if tick wakes up >15m after deferred_until (10:45 vs 10:28), still within catchup_at + max_delay + GRACE (11:05):
+  // must fire with 补发 instead of being falsely dropped as missed!
+  now = at("2026-12-04 10:45");
+  s2.tick();
+  await settle();
+  const rows = inboxOf("daily_fortune");
+  assert.equal(rows.length, 1, "deferred catch-up must fire instead of turning missed");
+  assert.match(String(JSON.parse(rows[0]!.payload_json).text), /补发/);
+  assert.equal(lastOf("daily_fortune").outcome, "fired");
+  assert.equal(lastOf("daily_fortune").catchup, true);
+  assert.equal(notRun.filter((n) => n.name === "daily_fortune").length, 0);
+});
+
