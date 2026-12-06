@@ -7,6 +7,8 @@ import { tempHome } from "./helpers.ts";
 import { CONFIG_FILES, DEFAULTS, parseConfig } from "../src/config/schemas.ts";
 import { ConfigInvalid, alertLines, cached, channelsConf, consoleConf, dreamConf, executorsConf, gateConf, harnessConf, loadAll, mcpConf, measureConf, parseText, sourcesConf, useConfigDir } from "../src/config/load.ts";
 import { widening } from "../src/config/widening.ts";
+import { isOwnSecret, ownSecrets } from "../src/config/own-secrets.ts";
+import { attachDiagnosticsSink } from "../src/log.ts";
 import { specProblems } from "../src/config/form.ts";
 import { SEED_CONFIG } from "../src/config/write.ts";
 
@@ -231,4 +233,111 @@ test("S7-M2 relay.remote: same URL rules as relay.url, off by default, turning i
   assert.equal(w({ relay: { remote: { enabled: true } } }, { relay: { remote: { enabled: false } } }).length, 0, "turning it off is quiet");
   // the main relay's checks don't fire for the remote one, and vice versa
   assert.equal(w({ relay: { enabled: true, url: "ws://127.0.0.1:7840/v1/hub" } }, { relay: { enabled: true, url: "ws://127.0.0.1:7840/v1/hub", remote: { enabled: false } } }).length, 0);
+});
+
+test("#246 widening(groups.yaml): catches adding a group broader than default and removing a restrictive per-group entry", () => {
+  const w = (b: unknown, a: unknown) => widening("groups.yaml", b, a);
+
+  // (a) Adding a new per-group entry with activation broader than b.default
+  const addedAlways = w(
+    { default: "disabled" },
+    { default: "disabled", groups: { oc_demo1: { name: "项目群", activation: "always" } } },
+  );
+  assert.ok(addedAlways.some((s) => s.includes("项目群") && s.includes("disabled → always")), JSON.stringify(addedAlways));
+
+  const addedMention = w(
+    { default: "digest" },
+    { default: "digest", groups: { oc_demo2: { activation: "when_mentioned" } } },
+  );
+  assert.ok(addedMention.some((s) => s.includes("oc_demo2") && s.includes("digest → when_mentioned")), JSON.stringify(addedMention));
+
+  // (b) Removing an existing restrictive per-group entry when a.default is broader
+  const removedDisabled = w(
+    { default: "always", groups: { oc_fin: { name: "财务群", activation: "disabled" } } },
+    { default: "always", groups: {} },
+  );
+  assert.ok(removedDisabled.some((s) => s.includes("财务群") && s.includes("disabled → always")), JSON.stringify(removedDisabled));
+
+  const removedImplicitDefault = w(
+    { groups: { oc_fin: { name: "财务群", activation: "disabled" } } },
+    {},
+  );
+  assert.ok(removedImplicitDefault.some((s) => s.includes("财务群") && s.includes("disabled → always")), JSON.stringify(removedImplicitDefault));
+
+  const removedActKeyOnly = w(
+    { default: "when_mentioned", groups: { oc_hr: { name: "人事群", activation: "disabled" } } },
+    { default: "when_mentioned", groups: { oc_hr: { name: "人事群" } } },
+  );
+  assert.ok(removedActKeyOnly.some((s) => s.includes("人事群") && s.includes("disabled → when_mentioned")), JSON.stringify(removedActKeyOnly));
+
+  // Tightening or matching default stays quiet
+  assert.deepEqual(w({ default: "always" }, { default: "always", groups: { oc_1: { activation: "disabled" } } }), []);
+  assert.deepEqual(w({ default: "always" }, { default: "always", groups: { oc_1: { activation: "always" } } }), []);
+  assert.deepEqual(w({ default: "disabled", groups: { oc_1: { activation: "always" } } }, { default: "disabled" }), []);
+  assert.deepEqual(w({ default: "disabled", groups: { oc_1: { activation: "disabled" } } }, { default: "disabled" }), []);
+});
+
+test("#246 ownSecrets: includes secret:-prefixed base_url refs and retains last-known set with warn log on models.yaml error", () => {
+  const h = tempHome("own-sec-246");
+  const other = tempHome("own-sec-246-other");
+  const entries: { level: string; source: string; message: string }[] = [];
+  const detach = attachDiagnosticsSink((e) => { entries.push({ level: e.level, source: e.source, message: e.message }); });
+  try {
+    useConfigDir(h.config);
+    const validYaml = [
+      "endpoints:",
+      "  bulk:",
+      "    base_url: secret:BULK_PRIVATE_URL",
+      "    auth: bearer",
+      "    key_ref: BULK_API_KEY",
+      "tiers:",
+      "  chat: { endpoint: bulk, model: m1 }",
+      "  work: { endpoint: bulk, model: m1 }",
+      "  light: { endpoint: bulk, model: m1 }",
+    ].join("\n") + "\n";
+    writeFileSync(join(h.config, "models.yaml"), validYaml);
+    loadAll();
+
+    const first = ownSecrets();
+    assert.equal(first.has("BULK_API_KEY"), true);
+    assert.equal(first.has("BULK_PRIVATE_URL"), true);
+    assert.equal(isOwnSecret("BULK_PRIVATE_URL"), true);
+
+    // Corrupt models.yaml and clear load.ts cache so modelsConf() throws on reload
+    writeFileSync(join(h.config, "models.yaml"), "endpoints: [broken\n");
+    useConfigDir(h.config);
+    entries.length = 0;
+
+    const retained = ownSecrets();
+    assert.equal(retained.has("BULK_API_KEY"), true, "must retain last-known key_ref on parse error");
+    assert.equal(retained.has("BULK_PRIVATE_URL"), true, "must retain last-known secret: base_url on parse error");
+    assert.ok(
+      entries.some((e) => e.level === "warn" && e.source === "config" && e.message.includes("models.yaml")),
+      `expected warn log on models.yaml load error, got ${JSON.stringify(entries)}`,
+    );
+
+    // Different config dir stays isolated (does not inherit h.config's secrets)
+    useConfigDir(other.config);
+    writeFileSync(
+      join(other.config, "models.yaml"),
+      "endpoints:\n  main: { base_url: https://api.example.invalid, auth: bearer, key_ref: OTHER_MODEL_KEY }\ntiers:\n  chat: { endpoint: main, model: m }\n  work: { endpoint: main, model: m }\n  light: { endpoint: main, model: m }\n",
+    );
+    const otherOwn = ownSecrets();
+    assert.equal(otherOwn.has("OTHER_MODEL_KEY"), true);
+    assert.equal(otherOwn.has("BULK_PRIVATE_URL"), false);
+
+    // Repair original models.yaml -> last-known updates cleanly
+    useConfigDir(h.config);
+    writeFileSync(
+      join(h.config, "models.yaml"),
+      validYaml.replace("BULK_API_KEY", "BULK_API_KEY_V2").replace("BULK_PRIVATE_URL", "BULK_PRIVATE_URL_V2"),
+    );
+    const refreshed = ownSecrets();
+    assert.equal(refreshed.has("BULK_API_KEY_V2"), true);
+    assert.equal(refreshed.has("BULK_PRIVATE_URL_V2"), true);
+    assert.equal(refreshed.has("BULK_API_KEY"), false);
+  } finally {
+    detach();
+    useConfigDir(undefined);
+  }
 });

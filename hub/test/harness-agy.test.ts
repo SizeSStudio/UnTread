@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import "./helpers.ts";
@@ -1407,4 +1408,139 @@ async function handle(msg) {
     db.close();
     useConfigDir(undefined);
   }
+});
+
+test("#246 agy-permission: guardNative checks rawCommandOf after paths, expands $UT_HOME/$SBOT_HOME/~ before selfGuard, and checks MCP writes before reading", () => {
+  const home = "/home/u/ut";
+  const ws = `${home}/pi/agy-lanes/main`;
+  const baseEnv: PermissionEnv = {
+    col: "typed",
+    lane: "console:main",
+    mode: "controlled",
+    workspaceDir: ws,
+    sbotHome: home,
+    ownTool: false,
+  };
+  const act = (r: Parameters<typeof classifyNative>[0], e: Partial<PermissionEnv> = {}) => classifyNative(r, { ...baseEnv, ...e }).act;
+
+  // 1a. Non-execute tool carrying harmless paths MUST still check rawCommandOf(r)
+  for (const mode of ["bold", "controlled", "strict"] as const) {
+    assert.equal(
+      act({
+        title: "Custom helper",
+        kind: "other",
+        locations: [{ path: "/tmp/safe.txt" }],
+        rawInput: { path: "/tmp/safe.txt", command: `cat ${home}/secrets.env` },
+      }, { mode }),
+      "deny",
+      `mode=${mode} must deny secret command even with harmless locations/path`,
+    );
+    assert.equal(
+      act({
+        title: "Read helper",
+        kind: "read",
+        rawInput: { cwd: "/tmp", command: "cat $UT_HOME/keys/hub.key" },
+      }, { mode }),
+      "deny",
+      `mode=${mode} must deny key command on kind=read with harmless cwd`,
+    );
+  }
+  assert.equal(
+    act({
+      title: "Read helper",
+      kind: "read",
+      rawInput: { cwd: "/tmp", cmd: `cat ${home}/agent-home/self/rhythm.md` },
+    }, { col: "system", mode: "bold" }),
+    "deny",
+    "system turn must deny self/ command even with harmless cwd on kind=read",
+  );
+  assert.equal(
+    act({
+      title: "Read helper",
+      kind: "read",
+      rawInput: { cwd: "/tmp", command: `cat ${home}/agent-home/self/rhythm.md` },
+    }, { lane: "feishu:wb:t_fake1", mode: "bold" }),
+    "deny",
+    "shared workbench must hard-deny self/ command even with harmless cwd",
+  );
+  // Harmless path + harmless command still passes (no false positive)
+  assert.equal(
+    act({ title: "Read helper", kind: "read", rawInput: { cwd: "/tmp", command: "ls /tmp" } }, { col: "system", mode: "bold" }),
+    "allow",
+  );
+  // Harmless path + file content mentioning secrets.env (no command key) still passes
+  assert.equal(
+    act({ title: "Edit doc", kind: "edit", rawInput: { path: `${ws}/doc.md`, new_string: "cat secrets.env" } }, { mode: "bold" }),
+    "allow",
+  );
+
+  // 1b. Unexpanded $UT_HOME / ${UT_HOME} / $SBOT_HOME / ${SBOT_HOME} / ~ / $HOME / .. MUST expand before selfGuard & hardRedLine
+  const unexpandedSelfPaths = [
+    "$UT_HOME/agent-home/self/rhythm.md",
+    "${UT_HOME}/agent-home/self/rhythm.md",
+    "$SBOT_HOME/agent-home/self/rhythm.md",
+    "${SBOT_HOME}/agent-home/self/rhythm.md",
+    "$UT_HOME/private/body/lab.pdf",
+    "${SBOT_HOME}/config/self.yaml",
+    "$UT_HOME/ut-issue-ops/../agent-home/self/rhythm.md",
+    `/tmp/..${home}/agent-home/self/rhythm.md`,
+  ];
+  for (const p of unexpandedSelfPaths) {
+    assert.equal(
+      act({ title: "Read self", kind: "read", locations: [{ path: p }] }, { col: "system", mode: "bold" }),
+      "deny",
+      `system read must deny ${p}`,
+    );
+    assert.equal(
+      act({ title: "Edit self", kind: "edit", rawInput: { path: p, new_string: "x" } }, { lane: "feishu:wb:t_fake1", mode: "bold" }),
+      "deny",
+      `shared workbench bold edit must hard-deny (not ask) ${p}`,
+    );
+  }
+  // Tilde and $HOME expansion against a sbotHome inside os.homedir()
+  const tildeHome = join(homedir(), "ut-test-sbot-home");
+  const tildeWs = join(tildeHome, "pi", "agy-lanes", "main");
+  for (const p of [
+    "~/ut-test-sbot-home/agent-home/self/rhythm.md",
+    "$HOME/ut-test-sbot-home/agent-home/self/rhythm.md",
+    "${HOME}/ut-test-sbot-home/private/body/scan.pdf",
+  ]) {
+    assert.equal(
+      act({ title: "Read tilde self", kind: "read", locations: [{ path: p }] }, { col: "system", mode: "bold", sbotHome: tildeHome, workspaceDir: tildeWs }),
+      "deny",
+      `system read must deny ${p}`,
+    );
+    assert.equal(
+      act({ title: "Edit tilde self", kind: "edit", rawInput: { path: p, new_string: "x" } }, { lane: "feishu:wb:t_fake1", mode: "bold", sbotHome: tildeHome, workspaceDir: tildeWs }),
+      "deny",
+      `shared workbench edit must hard-deny ${p}`,
+    );
+  }
+  // Hard red lines via unexpanded env vars stay hard-denied even on private typed bold turns
+  assert.equal(act({ title: "Read key", kind: "read", locations: [{ path: "$UT_HOME/keys/hub.key" }] }, { mode: "bold" }), "deny");
+  assert.equal(act({ title: "Read secret", kind: "read", locations: [{ path: "${SBOT_HOME}/secrets.env" }] }, { mode: "bold" }), "deny");
+  // Legitimate peripheral and private config reads via $UT_HOME still pass
+  assert.equal(act({ title: "Read ops", kind: "read", locations: [{ path: "$UT_HOME/ut-issue-ops/config.json" }] }, { col: "system", mode: "bold" }), "allow");
+  assert.equal(act({ title: "Read cfg", kind: "read", locations: [{ path: "$UT_HOME/config/models.yaml" }] }, { mode: "controlled" }), "allow");
+
+  // 1c. MCP write-capable / MCP_WRITE check MUST run BEFORE `reading` shortcut in strict & controlled modes
+  const wcEnv: Partial<PermissionEnv> = { writeCapableMcpIds: new Set(["github-work"]) };
+  // strict mode
+  assert.equal(act({ title: "Run MCP tool github-work__create_issue", kind: "read" }, { mode: "strict", ...wcEnv }), "deny");
+  assert.equal(act({ title: "Run MCP tool github-work__list_repos", kind: "read" }, { mode: "strict", ...wcEnv }), "deny");
+  assert.equal(act({ title: "Run MCP tool slack__send_message", kind: "search" }, { mode: "strict" }), "deny");
+  assert.equal(act({ title: "Run MCP tool kb_delete", kind: "read" }, { mode: "strict" }), "deny");
+  assert.equal(act({ title: "Run MCP tool untread-kb__write_note", kind: "read" }, { mode: "strict" }), "deny");
+  assert.equal(act({ title: "Run MCP tool docs-public__search_docs", kind: "read" }, { mode: "strict" }), "deny");
+  assert.equal(act({ title: "MCP Tool kb_search", kind: "read" }, { mode: "strict" }), "allow");
+  assert.equal(act({ title: "MCP Tool untread-kb__kb_search", kind: "read" }, { mode: "strict" }), "allow");
+  assert.equal(act({ title: "Read a", kind: "read", locations: [{ path: "a.ts" }] }, { mode: "strict" }), "allow");
+
+  // controlled mode
+  assert.equal(act({ title: "Run MCP tool github-work__create_issue", kind: "read" }, { mode: "controlled", ...wcEnv }), "ask");
+  assert.equal(act({ title: "Run MCP tool github-work__list_repos", kind: "read" }, { mode: "controlled", ...wcEnv }), "ask");
+  assert.equal(act({ title: "MCP Tool list_repos", kind: "search", meta: { serverName: "github-work" } }, { mode: "controlled", ...wcEnv }), "ask");
+  assert.equal(act({ title: "Run MCP tool slack__send_message", kind: "fetch" }, { mode: "controlled" }), "ask");
+  assert.equal(act({ title: "Run MCP tool notion__search", kind: "read" }, { mode: "controlled" }), "allow");
+  assert.equal(act({ title: "Run MCP tool custom__noop", kind: "delete" }, { mode: "controlled" }), "ask");
 });

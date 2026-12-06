@@ -418,8 +418,8 @@ export class Api {
   /** S3: how a batch of approved sends went out (protocol read.ts ApprovalsDeliveryQuery) */
   #approvalsDelivery(req: Req): Out {
     const q = parse(ApprovalsDeliveryQuery, req.query);
-    const ids = q?.ids?.split(",").filter(Boolean);
-    if (!q || (ids && !ids.every((x) => /^\d{1,12}$/.test(x)))) return bad("ids is comma-separated approval ids; since is ms");
+    const ids = q?.ids !== undefined ? q.ids.split(",").filter(Boolean) : undefined;
+    if (!q || (ids !== undefined && (ids.length === 0 || !ids.every((x) => /^\d{1,12}$/.test(x))))) return bad("ids is comma-separated approval ids; since is ms");
     const { db } = this;
     return db.tx(() => {
       const body: ApprovalsDeliveryRes = { seq: headSeq(db), ...deliverySummary(db, { ids: ids?.map(Number), since: q.since ? Number(q.since) : undefined }) };

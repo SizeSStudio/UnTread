@@ -447,4 +447,26 @@ describe("GET /api/v1/local-image security and chunked proxy", () => {
       rmSync(secretFile, { force: true });
     }
   });
+
+  it("19. #246 rejects unpaired clients with 403 even when devices table is empty (keeps cli working)", () => {
+    const emptyHome = tempHome("local-image-empty-dev");
+    const emptyDb = openDb(emptyHome.db);
+    try {
+      const p = join(fakeTmp, "empty-dev-check.png");
+      writeFileSync(p, PNG_1X1);
+      const emptyDeps: LocalImageDeps = {
+        db: emptyDb,
+        blobs: emptyHome.blobs,
+        home: emptyHome,
+        strictDevices: false,
+        envDirs: { homedir: fakeUserHome, tmpdir: fakeTmp },
+      };
+      assert.equal(serveLocalImage(emptyDeps, reqOf({ path: p }), { device_id: "unpaired_client", role: "client" }).status, 403);
+      assert.equal(serveLocalImage({ ...emptyDeps, strictDevices: undefined }, reqOf({ path: p }), { device_id: "unpaired_client", role: "client" }).status, 403);
+      assert.equal(serveLocalImage(emptyDeps, reqOf({ path: p }), CLI_CALLER).status, 200);
+    } finally {
+      emptyDb.close();
+      rmSync(emptyHome.root, { recursive: true, force: true });
+    }
+  });
 });

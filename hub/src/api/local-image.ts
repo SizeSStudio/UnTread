@@ -39,7 +39,7 @@ export interface LocalImageDeps {
   db: Db;
   blobs: string;
   home?: LocalImageHomeDeps;
-  /** True when LinkService is wired (production Hub): requires non-cli callers to exist & be live in `devices`. */
+  /** Retained for caller compatibility; non-cli callers always require a live paired client in `devices`. */
   strictDevices?: boolean;
   /** Test-only override for user home / tmp directories; defaults to os.homedir(), os.tmpdir(), and '/tmp'. */
   envDirs?: { homedir?: string; tmpdir?: string; extraAllowedRoots?: string[] };
@@ -423,14 +423,11 @@ export function verifyCaller(d: Pick<LocalImageDeps, "db" | "strictDevices">, ca
     "SELECT role, removed_at FROM devices WHERE id = ?",
     caller.device_id,
   );
-  if (dev) {
-    if (dev.removed_at !== null || dev.role !== "client") {
-      return bad(`设备无权访问${what}`, 403);
-    }
-    return null;
-  }
-  if (d.strictDevices === true || d.db.one<{ ok: number }>("SELECT 1 AS ok FROM devices LIMIT 1") !== undefined) {
+  if (!dev) {
     return bad(`未配对设备无权访问${what}`, 403);
+  }
+  if (dev.removed_at !== null || dev.role !== "client") {
+    return bad(`设备无权访问${what}`, 403);
   }
   return null;
 }

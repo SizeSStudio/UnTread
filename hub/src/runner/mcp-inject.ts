@@ -57,7 +57,7 @@ export interface CompileMcpOpts {
    * "node-wire" = /node/v1/sessions dispatch (NEVER resolves or sends Hub secrets.env plaintext; uses host_env_refs only).
    */
   channel?: "hub-local" | "node-wire";
-  /** Main conversation column: `typed` gets all enabled MCPs; `system` gets only `allow_in_jobs && !write_capable`; `others` gets 0. */
+  /** Main conversation column: `typed` gets all enabled MCPs; `system` gets only `allow_in_jobs && !write_capable`; `others` or omitted fails closed (0 external MCPs). */
   col?: Col;
   /** Offline (lens) task: always 0 external MCPs and forces built-in bridge on. */
   offline?: boolean;
@@ -122,8 +122,9 @@ export function compileMcpBundle(opts: CompileMcpOpts): CompiledMcpBundle {
   const own = opts.ownSecretNames ?? ownSecrets();
   const ownToolCount = Math.max(0, Math.round(opts.ownToolCount ?? 0));
 
-  // Hard isolation: offline sessions and external `others` turns ALWAYS receive 0 external MCP servers.
-  if (opts.offline || opts.col === "others") {
+  // Hard isolation: offline sessions, external `others` turns, and omitted/unknown `col` (fail-closed) ALWAYS receive 0 external MCP servers.
+  const col: Col = opts.col === "typed" || opts.col === "system" ? opts.col : "others";
+  if (opts.offline || col === "others") {
     return {
       engine: opts.engine,
       injectUntread: true,
@@ -141,7 +142,7 @@ export function compileMcpBundle(opts: CompileMcpOpts): CompiledMcpBundle {
     };
   }
 
-  const isSystemCol = opts.col === "system";
+  const isSystemCol = col === "system";
   const allowSet = opts.allowServerIds !== undefined
     ? new Set(opts.allowServerIds.map((id) => id.trim().toLowerCase()).filter(Boolean))
     : undefined;
@@ -164,7 +165,7 @@ export function compileMcpBundle(opts: CompileMcpOpts): CompiledMcpBundle {
     const lowId = s.id.toLowerCase();
     if (allowSet !== undefined && !allowSet.has(lowId)) continue;
     if (!MCP_ID_RE.test(s.id) || RESERVED_MCP_IDS.has(lowId) || seen.has(lowId)) continue;
-    if (s.engines?.length && !s.engines.includes(opts.engine)) continue;
+    if (s.engines !== undefined && !s.engines.includes(opts.engine)) continue;
     // Pi RPC extension only supports stdio MCP servers.
     if (opts.engine === "pi" && s.transport === "http") continue;
     if (opts.nativeNames && cfg.conflict_policy === "native" && opts.nativeNames.has(s.id)) {
