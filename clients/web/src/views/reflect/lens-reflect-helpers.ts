@@ -172,6 +172,47 @@ export function defaultMethodForLens(lens: AskLensOption, birthReady: boolean): 
   return lens.methods[0]?.id ?? ''
 }
 
+// ── NatalChartsPanel Auto-Fetch & Failed-Key Guard ────────────────────────────────────────────────────────────
+
+export type NatalPreviewLens = 'bazi' | 'ziwei'
+export type NatalPreviewMethod = 'natal' | 'month'
+export type NatalPreviewKey = `${NatalPreviewLens}:${NatalPreviewMethod}`
+export type NatalFailedKeyMap = Partial<Record<NatalPreviewKey, string>>
+
+export type NatalAutoFetchState = {
+  live: boolean
+  expanded: boolean
+  birthReady: boolean | null
+  key: NatalPreviewKey
+  charts: Partial<Record<NatalPreviewKey, unknown>>
+  loadingKey: NatalPreviewKey | null
+  failedKeys: NatalFailedKeyMap
+}
+
+/**
+ * Decide whether NatalChartsPanel's lazy-fetch effect should automatically request `key`.
+ * Returns `false` when `key` already has a cached chart, is currently loading, or has failed
+ * with a non-birth error (preventing an infinite POST retry loop until explicit 重试 or birth change).
+ */
+export function shouldAutoFetchNatalChart(state: NatalAutoFetchState): boolean {
+  if (!state.live || !state.expanded || state.birthReady !== true) return false
+  if (state.charts[state.key]) return false
+  if (state.loadingKey === state.key) return false
+  if (state.failedKeys[state.key]) return false
+  return true
+}
+
+/** Remove `key` from the failed-keys map (used on explicit manual 重试). */
+export function clearNatalFailedKey(
+  failedKeys: NatalFailedKeyMap,
+  key: NatalPreviewKey,
+): NatalFailedKeyMap {
+  if (!(key in failedKeys)) return failedKeys
+  const next: NatalFailedKeyMap = { ...failedKeys }
+  delete next[key]
+  return next
+}
+
 // ── Interpretation Engine Status & Revisit Date Presets ──────────────────────────────────────────────────────
 
 export type InterpretationStatusInfo = {

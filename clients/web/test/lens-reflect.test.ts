@@ -32,6 +32,7 @@ import {
   buildClaimRevisitPayload,
   buildCrosscheckPayloadFromReading,
   buildRevisitPresets,
+  clearNatalFailedKey,
   defaultMethodForLens,
   filterActiveMatters,
   formatReadingLensMethod,
@@ -45,6 +46,7 @@ import {
   methodNeedsBirth,
   resolveAskLensOptions,
   resolveInterpretationStatus,
+  shouldAutoFetchNatalChart,
   sortRevisitsChronological,
   summarizeChartData,
 } from '../src/views/reflect/lens-reflect-helpers.ts'
@@ -490,6 +492,109 @@ describe('lens-reflect-helpers pure logic', () => {
     assert.equal(sent[2]!.path, '/api/v1/crosschecks')
     assert.equal((sent[2]!.body as Record<string, unknown>).reading_id, 'rd-272')
   })
+
+  it('NatalChartsPanel auto-fetch guard stops retrying a failed preview key until explicit retry or birth reset', () => {
+    const charts = { 'bazi:natal': FICTIONAL_BAZI }
+    let failedKeys: Partial<Record<'bazi:natal' | 'bazi:month' | 'ziwei:natal' | 'ziwei:month', string>> = {}
+    let loadingKey: 'bazi:natal' | 'bazi:month' | 'ziwei:natal' | 'ziwei:month' | null = null
+    let fetchCount = 0
+
+    // Simulate useEffect evaluation for a given key & failed non-birth response
+    const evaluateEffect = (key: 'bazi:natal' | 'bazi:month' | 'ziwei:natal' | 'ziwei:month') => {
+      if (
+        shouldAutoFetchNatalChart({
+          live: true,
+          expanded: true,
+          birthReady: true,
+          key,
+          charts,
+          loadingKey,
+          failedKeys,
+        })
+      ) {
+        fetchCount += 1
+        // Simulate previewLens start -> 500 failure -> loadingKey back to null
+        loadingKey = key
+        assert.equal(
+          shouldAutoFetchNatalChart({
+            live: true,
+            expanded: true,
+            birthReady: true,
+            key,
+            charts,
+            loadingKey,
+            failedKeys,
+          }),
+          false,
+          'must not double-fetch while in-flight',
+        )
+        failedKeys = { ...failedKeys, [key]: '500 服务暂时不可用' }
+        loadingKey = null
+      }
+    }
+
+    // 1. First switch to bazi:month triggers exactly 1 fetch and fails
+    evaluateEffect('bazi:month')
+    assert.equal(fetchCount, 1)
+    assert.equal(failedKeys['bazi:month'], '500 服务暂时不可用')
+
+    // 2. Subsequent effect re-runs after loadingKey returns to null MUST NOT re-trigger auto-fetch
+    for (let i = 0; i < 5; i++) evaluateEffect('bazi:month')
+    assert.equal(fetchCount, 1, 'failed preview key must not infinitely re-trigger auto-fetch')
+
+    // 3. Switching to a different uncached tab (ziwei:month) still auto-fetches once cleanly
+    evaluateEffect('ziwei:month')
+    assert.equal(fetchCount, 2)
+    evaluateEffect('ziwei:month')
+    assert.equal(fetchCount, 2)
+
+    // 4. Explicit retry clears the failed flag for bazi:month, allowing a single new fetch
+    failedKeys = clearNatalFailedKey(failedKeys, 'bazi:month')
+    assert.equal('bazi:month' in failedKeys, false)
+    assert.equal(failedKeys['ziwei:month'], '500 服务暂时不可用')
+    assert.equal(
+      shouldAutoFetchNatalChart({
+        live: true,
+        expanded: true,
+        birthReady: true,
+        key: 'bazi:month',
+        charts,
+        loadingKey: null,
+        failedKeys,
+      }),
+      true,
+    )
+    evaluateEffect('bazi:month')
+    assert.equal(fetchCount, 3)
+    evaluateEffect('bazi:month')
+    assert.equal(fetchCount, 3)
+
+    // 5. Cached key or collapsed panel never triggers auto-fetch
+    assert.equal(
+      shouldAutoFetchNatalChart({
+        live: true,
+        expanded: true,
+        birthReady: true,
+        key: 'bazi:natal',
+        charts,
+        loadingKey: null,
+        failedKeys: {},
+      }),
+      false,
+    )
+    assert.equal(
+      shouldAutoFetchNatalChart({
+        live: true,
+        expanded: false,
+        birthReady: true,
+        key: 'bazi:month',
+        charts,
+        loadingKey: null,
+        failedKeys: {},
+      }),
+      false,
+    )
+  })
 })
 
 // ── 2. Vite SSR Component Render Verification ────────────────────────────────────────────────────────────────
@@ -522,7 +627,7 @@ describe('ReflectView lens components SSR rendering', () => {
     await server?.close()
   })
 
-  it('NatalChartsPanel renders quiet CTA when birth is unset, live Bazi/Ziwei cards when ready, and collapsed summary', () => {
+  it('NatalChartsPanel renders quiet CTA when birth is unset, live Bazi/Ziwei cards when ready, error retry state, and collapsed summary', () => {
     const emptyHtml = renderToStaticMarkup(
       React.createElement(natalMod.NatalChartsPanel, {
         initialBirthReady: false,
@@ -559,6 +664,19 @@ describe('ReflectView lens components SSR rendering', () => {
     )
     assert.ok(ziweiHtml.includes('data-testid="ziwei-chart-card"'))
     assert.ok(ziweiHtml.includes('土五局') && ziweiHtml.includes('紫微'))
+
+    const errHtml = renderToStaticMarkup(
+      React.createElement(natalMod.NatalChartsPanel, {
+        initialBirthReady: true,
+        initialLens: 'bazi',
+        initialMethod: 'month',
+        initialFailedKeys: { 'bazi:month': '主节点排盘服务暂时超时' },
+        onOpenSettings: () => {},
+      }),
+    )
+    assert.ok(errHtml.includes('data-testid="natal-charts-error"'))
+    assert.ok(errHtml.includes('主节点排盘服务暂时超时'))
+    assert.ok(errHtml.includes('data-testid="natal-retry-btn"') && errHtml.includes('重试'))
 
     const collapsedHtml = renderToStaticMarkup(
       React.createElement(natalMod.NatalChartsPanel, {
@@ -770,5 +888,13 @@ describe('Strict CSP, tone, and reduced-motion guardrails for Issue #272 files',
     assert.ok(css.includes('var(--bg-surface)') && css.includes('var(--accent-soft)'))
     assert.ok(css.includes('light-dark('))
     assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'))
+  })
+
+  it('NatalChartsPanel guards lazy-fetch with shouldAutoFetchNatalChart and per-key failedKeys', () => {
+    const src = readFileSync(path.join(webSrc, 'views/reflect/NatalChartsPanel.tsx'), 'utf8')
+    assert.ok(src.includes('shouldAutoFetchNatalChart('))
+    assert.ok(src.includes('clearNatalFailedKey('))
+    assert.ok(src.includes('failedKeys'))
+    assert.ok(src.includes('prevBirthReadyRef'))
   })
 })

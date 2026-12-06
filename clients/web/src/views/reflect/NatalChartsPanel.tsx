@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { BaziChartData, ZiweiChartData } from '../../../../../protocol/api/entities.ts'
 import type { Lens } from '../../../../../protocol/api/ledgers.ts'
 import { fetchMirror, previewLens } from '../../../../shared/src/w5/fetch.ts'
@@ -7,11 +7,21 @@ import { conn, useConn } from '../../conn/client.ts'
 import { Icon } from '../../lib/icons.tsx'
 import { usePersistedBool, type SettingsPane } from '../../lib/workbench.ts'
 import '../../styles/lens-reflect.css'
-import { inferBirthReady, isBirthUnavailableText, summarizeChartData } from './lens-reflect-helpers.ts'
+import {
+  clearNatalFailedKey,
+  inferBirthReady,
+  isBirthUnavailableText,
+  shouldAutoFetchNatalChart,
+  summarizeChartData,
+  type NatalFailedKeyMap,
+  type NatalPreviewKey,
+  type NatalPreviewLens,
+  type NatalPreviewMethod,
+} from './lens-reflect-helpers.ts'
 
-export type NatalLensKind = 'bazi' | 'ziwei'
-export type NatalMethodKind = 'natal' | 'month'
-export type NatalChartKey = `${NatalLensKind}:${NatalMethodKind}`
+export type NatalLensKind = NatalPreviewLens
+export type NatalMethodKind = NatalPreviewMethod
+export type NatalChartKey = NatalPreviewKey
 export type NatalChartCache = Partial<Record<NatalChartKey, BaziChartData | ZiweiChartData>>
 
 export type NatalChartsPanelProps = {
@@ -21,6 +31,7 @@ export type NatalChartsPanelProps = {
   /** Optional initial state for SSR/unit verification or preloaded caches. */
   initialBirthReady?: boolean | null
   initialCharts?: NatalChartCache
+  initialFailedKeys?: NatalFailedKeyMap
   initialLens?: NatalLensKind
   initialMethod?: NatalMethodKind
   defaultExpanded?: boolean
@@ -32,6 +43,7 @@ export function NatalChartsPanel({
   onBirthReadyChange,
   initialBirthReady = null,
   initialCharts,
+  initialFailedKeys,
   initialLens = 'bazi',
   initialMethod = 'natal',
   defaultExpanded = true,
@@ -43,11 +55,12 @@ export function NatalChartsPanel({
   const [birthReady, setBirthReady] = useState<boolean | null>(initialBirthReady)
   const [charts, setCharts] = useState<NatalChartCache>(() => initialCharts ?? {})
   const [loadingKey, setLoadingKey] = useState<NatalChartKey | null>(null)
-  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [failedKeys, setFailedKeys] = useState<NatalFailedKeyMap>(() => initialFailedKeys ?? {})
   const [mirrorAttempted, setMirrorAttempted] = useState<boolean>(initialBirthReady !== null)
 
   const currentKey: NatalChartKey = `${activeLens}:${activeMethod}`
   const activeChart = charts[currentKey] ?? null
+  const activeError = failedKeys[currentKey] ?? null
 
   const updateBirthReady = useCallback(
     (next: boolean) => {
@@ -60,66 +73,123 @@ export function NatalChartsPanel({
   const loadPreviewFor = useCallback(
     async (lens: NatalLensKind, method: NatalMethodKind) => {
       const key: NatalChartKey = `${lens}:${method}`
+      setFailedKeys((prev) => clearNatalFailedKey(prev, key))
       setLoadingKey(key)
-      setErrorMsg(null)
-      const res = await previewLens(conn, { lens, method })
-      setLoadingKey((cur) => (cur === key ? null : cur))
-      if (res.ok) {
-        const data = res.data.chart_data
-        if (data.kind === 'bazi' || data.kind === 'ziwei') {
-          setCharts((prev) => ({ ...prev, [key]: data }))
-          updateBirthReady(true)
+      try {
+        const res = await previewLens(conn, { lens, method })
+        if (res.ok) {
+          const data = res.data.chart_data
+          if (data.kind === 'bazi' || data.kind === 'ziwei') {
+            setCharts((prev) => ({ ...prev, [key]: data }))
+            updateBirthReady(true)
+            return
+          }
+          setFailedKeys((prev) => ({ ...prev, [key]: '暂不支持展示该排盘类型' }))
+          return
         }
-        return
+        if (isBirthUnavailableText(res.error)) {
+          updateBirthReady(false)
+          return
+        }
+        setFailedKeys((prev) => ({ ...prev, [key]: res.error || '加载命盘预览失败' }))
+      } catch (err) {
+        const msg = err instanceof Error && err.message ? err.message : '加载命盘预览失败'
+        setFailedKeys((prev) => ({ ...prev, [key]: msg }))
+      } finally {
+        setLoadingKey((cur) => (cur === key ? null : cur))
       }
-      if (isBirthUnavailableText(res.error)) {
-        updateBirthReady(false)
-        return
-      }
-      setErrorMsg(res.error)
     },
     [updateBirthReady],
   )
+
+  // Reset failed preview flags when birth readiness actually changes (e.g. after updating birth info in Settings).
+  const prevBirthReadyRef = useRef(birthReady)
+  useEffect(() => {
+    if (prevBirthReadyRef.current === birthReady) return
+    prevBirthReadyRef.current = birthReady
+    setFailedKeys({})
+  }, [birthReady])
+
+  // If `/api/v1/lenses` flips from birth-unavailable to ready while mounted, reset cache & failed keys so charts load cleanly.
+  const lensesBirthReady = lenses.length > 0 ? inferBirthReady(null, lenses) : null
+  useEffect(() => {
+    if (lensesBirthReady === true && birthReady === false) {
+      setFailedKeys({})
+      setCharts({})
+      setBirthReady(null)
+      setMirrorAttempted(false)
+    }
+  }, [lensesBirthReady, birthReady])
 
   // Initial load via fetchMirror (gives both birth_ready and natal Bazi/Ziwei in one round-trip).
   useEffect(() => {
     if (connState.s !== 'live' || mirrorAttempted) return
     let active = true
+    const key: NatalChartKey = `${activeLens}:${activeMethod}`
     setMirrorAttempted(true)
-    setLoadingKey(`${activeLens}:${activeMethod}`)
-    void fetchMirror(conn).then(async (res) => {
-      if (!active) return
-      if (res.ok) {
-        const nextCache: NatalChartCache = {}
-        if (res.data.bazi) nextCache['bazi:natal'] = res.data.bazi
-        if (res.data.ziwei) nextCache['ziwei:natal'] = res.data.ziwei
-        if (Object.keys(nextCache).length > 0) {
-          setCharts((prev) => ({ ...nextCache, ...prev }))
+    setLoadingKey(key)
+    void fetchMirror(conn)
+      .then(async (res) => {
+        if (!active) return
+        if (res.ok) {
+          const nextCache: NatalChartCache = {}
+          if (res.data.bazi) nextCache['bazi:natal'] = res.data.bazi
+          if (res.data.ziwei) nextCache['ziwei:natal'] = res.data.ziwei
+          if (Object.keys(nextCache).length > 0) {
+            setCharts((prev) => ({ ...nextCache, ...prev }))
+          }
+          updateBirthReady(res.data.birth_ready)
+          setLoadingKey(null)
+          return
         }
-        updateBirthReady(res.data.birth_ready)
-        setLoadingKey(null)
-        return
-      }
-      // Fallback to direct previewLens when mirror route is unavailable.
-      if (active) {
-        await loadPreviewFor(activeLens, activeMethod)
-      }
-    })
+        // Fallback to direct previewLens when mirror route is unavailable.
+        if (active) {
+          await loadPreviewFor(activeLens, activeMethod)
+        }
+      })
+      .catch((err: unknown) => {
+        if (!active) return
+        const msg = err instanceof Error && err.message ? err.message : '加载命盘预览失败'
+        setFailedKeys((prev) => ({ ...prev, [key]: msg }))
+        setLoadingKey((cur) => (cur === key ? null : cur))
+      })
     return () => {
       active = false
     }
   }, [connState.s, mirrorAttempted, activeLens, activeMethod, updateBirthReady, loadPreviewFor])
 
   // Lazy-fetch switched tab (e.g. 流月 or missing natal lens) when expanded and birth is ready.
+  // Guarded by `shouldAutoFetchNatalChart` so a failed key never triggers an infinite retry loop.
   useEffect(() => {
-    if (connState.s !== 'live' || !expanded || birthReady !== true) return
-    if (charts[currentKey] || loadingKey === currentKey) return
+    if (
+      !shouldAutoFetchNatalChart({
+        live: connState.s === 'live',
+        expanded,
+        birthReady,
+        key: currentKey,
+        charts,
+        loadingKey,
+        failedKeys,
+      })
+    ) {
+      return
+    }
     void loadPreviewFor(activeLens, activeMethod)
-  }, [connState.s, expanded, birthReady, charts, currentKey, loadingKey, activeLens, activeMethod, loadPreviewFor])
+  }, [
+    connState.s,
+    expanded,
+    birthReady,
+    charts,
+    currentKey,
+    loadingKey,
+    failedKeys,
+    activeLens,
+    activeMethod,
+    loadPreviewFor,
+  ])
 
   // If lenses list explicitly tells us birth info is missing before mirror resolves, respect it quietly.
-  const effectiveBirthReady =
-    birthReady !== null ? birthReady : lenses.length > 0 ? inferBirthReady(null, lenses) : null
+  const effectiveBirthReady = birthReady !== null ? birthReady : lensesBirthReady
 
   if (effectiveBirthReady === false) {
     return (
@@ -246,11 +316,15 @@ export function NatalChartsPanel({
             <div className="ut-natal-status-note" data-testid="natal-charts-loading">
               正在推演{activeLens === 'bazi' ? '八字四柱' : '紫微十二宫'}（{activeMethod === 'natal' ? '本命' : '流月'}）…
             </div>
-          ) : errorMsg ? (
-            <div className="ut-natal-status-note flex items-center justify-center gap-3 flex-wrap">
-              <span>{errorMsg}</span>
+          ) : activeError ? (
+            <div
+              data-testid="natal-charts-error"
+              className="ut-natal-status-note flex items-center justify-center gap-3 flex-wrap"
+            >
+              <span>{activeError}</span>
               <button
                 type="button"
+                data-testid="natal-retry-btn"
                 onClick={() => void loadPreviewFor(activeLens, activeMethod)}
                 className="text-[var(--accent)] hover:underline font-medium"
               >
