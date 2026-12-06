@@ -12,12 +12,55 @@ export {
 } from './CityPicker.tsx'
 export {
   FirstImpressionMirrorCard,
+  PRACTICE_PAGE_PATH,
+  appendPracticeSnippet,
+  buildMirrorVoiceSeed,
+  savePracticeSuggestionWithConflictRetry,
   type FirstImpressionMirrorCardProps,
+  type SavePracticeResult,
 } from './FirstImpressionMirrorCard.tsx'
 export {
   ChatLensComposerCard,
   type ChatLensComposerCardProps,
 } from './ChatLensComposerCard.tsx'
+export {
+  InlineReadingCard,
+  extractInlineReadingSummary,
+  extractReadingIdsFromToolItems,
+  type InlineReadingCardProps,
+} from './InlineReadingCard.tsx'
+export {
+  ShareLensCardModal,
+  type ShareLensCardModalProps,
+} from './ShareLensCardModal.tsx'
+export {
+  CLIPBOARD_FALLBACK_HINT,
+  SHARE_CARD_PALETTES,
+  buildShareCardFilename,
+  copyCanvasToClipboard,
+  downloadShareCardPng,
+  exportCanvasAsPngBlob,
+  renderShareCardToCanvas,
+  sanitizeSharePayload,
+  type ClipboardCopyResult,
+  type ElementTone,
+  type RenderShareCardOptions,
+  type RenderShareCardResult,
+  type SanitizeShareOptions,
+  type SanitizedBaziChart,
+  type SanitizedBaziPillar,
+  type SanitizedLiuyaoChart,
+  type SanitizedLiuyaoLine,
+  type SanitizedSharePayload,
+  type SanitizedZiweiChart,
+  type SanitizedZiweiGridCell,
+  type SanitizedZiweiPalace,
+  type SanitizedZiweiStar,
+  type ShareCardInput,
+  type ShareCardMirrorHypothesis,
+  type ShareCardPalette,
+  type ShareCardTheme,
+} from './share-card-canvas.ts'
 export {
   CHAT_LENS_TABS,
   LIUYAO_CAST_METHOD_OPTIONS,

@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { FormPayload } from '../../../../../protocol/api/config-form.ts'
 import type { MirrorHypothesis, MirrorRes } from '../../../../../protocol/api/ledgers.ts'
 import { fetchMirror, type ReadConn } from '../../../../shared/src/w5/fetch.ts'
 import { conn as defaultConn, w5 } from '../../conn/client.ts'
 import { Icon } from '../../lib/icons.tsx'
+import type { VoiceSetupSeed } from '../../views/settings/VoiceSetup.tsx'
 import { toast } from '../ui.tsx'
 import '../../styles/lens-chat.css'
 import { BaziChartCard } from './BaziChartCard.tsx'
 import { CityPicker, ShichenPicker } from './CityPicker.tsx'
+import { ShareLensCardModal } from './ShareLensCardModal.tsx'
 import { ZiweiChartCard } from './ZiweiChartCard.tsx'
 import {
   extractBirthDraft,
@@ -16,6 +19,8 @@ import {
   writeMirrorDismissed,
   type InlineBirthDraft,
 } from './chat-helpers.ts'
+
+export const PRACTICE_PAGE_PATH = 'self/practice.md'
 
 export type FirstImpressionMirrorCardProps = {
   /** Optional pre-loaded MirrorRes (used in SSR tests or hydrated handoffs). */
@@ -26,7 +31,7 @@ export type FirstImpressionMirrorCardProps = {
   persistDismiss?: boolean
   onDismiss?: () => void
   onBirthSaved?: () => void
-  onOpenVoiceSetup?: () => void
+  onOpenVoiceSetup?: (seed?: VoiceSetupSeed) => void
   className?: string
 }
 
@@ -37,12 +42,186 @@ type SettledFeedback = {
   note?: string
 }
 
+type SelfPagePayload = {
+  path?: string
+  text: string
+  hash: string
+}
+
+function parseSelfPagePayload(body: unknown): SelfPagePayload | null {
+  if (!body || typeof body !== 'object') return null
+  const rec = body as { text?: unknown; hash?: unknown; path?: unknown }
+  if (typeof rec.text !== 'string' || typeof rec.hash !== 'string') return null
+  return {
+    path: typeof rec.path === 'string' ? rec.path : undefined,
+    text: rec.text,
+    hash: rec.hash,
+  }
+}
+
+/**
+ * Build a privacy-safe VoiceSetupSeed from mirror.voice_suggestion + owner's own calibration notes.
+ * Strictly omits all chart text, pillars, stars, and hypothesis source cues (§寸7).
+ */
+export function buildMirrorVoiceSeed(
+  mirror: MirrorRes | null | undefined,
+  settledById: Record<string, SettledFeedback> = {},
+): VoiceSetupSeed | undefined {
+  if (!mirror) return undefined
+  const recommendedPrefs = (mirror.voice_suggestion?.recommended_prefs ?? [])
+    .map((p) => p.trim())
+    .filter(Boolean)
+  const rationale = mirror.voice_suggestion?.rationale?.trim() || ''
+
+  const seenNotes = new Set<string>()
+  const ownerNotes: string[] = []
+  const pushNote = (raw: string | undefined) => {
+    const clean = raw?.trim()
+    if (!clean || seenNotes.has(clean)) return
+    seenNotes.add(clean)
+    ownerNotes.push(clean)
+  }
+  for (const h of mirror.hypotheses ?? []) {
+    pushNote(settledById[h.id]?.note)
+    pushNote(h.owner_note)
+  }
+  for (const fb of Object.values(settledById)) {
+    pushNote(fb.note)
+  }
+
+  if (recommendedPrefs.length === 0 && !rationale && ownerNotes.length === 0) {
+    return undefined
+  }
+  return {
+    ...(recommendedPrefs.length > 0 ? { recommendedPrefs } : {}),
+    ...(rationale ? { rationale } : {}),
+    ...(ownerNotes.length > 0 ? { ownerNotes } : {}),
+  }
+}
+
+/**
+ * Cleanly append a practice markdown snippet onto existing `self/practice.md` text without clobbering.
+ * Detects exact existing matches to prevent duplicate appends on retry/conflict reload.
+ */
+export function appendPracticeSnippet(
+  existingText: string,
+  snippet: string,
+): { nextText: string; alreadyPresent: boolean } {
+  const cleanSnippet = snippet.replace(/\r\n?/g, '\n').trim()
+  if (!cleanSnippet) {
+    return { nextText: existingText, alreadyPresent: false }
+  }
+  const normalized = existingText.replace(/\r\n?/g, '\n')
+  const trimmedEnd = normalized.trimEnd()
+  if (!trimmedEnd) {
+    return { nextText: `${cleanSnippet}\n`, alreadyPresent: false }
+  }
+  if (normalized.includes(cleanSnippet)) {
+    return {
+      nextText: normalized.endsWith('\n') ? normalized : `${normalized}\n`,
+      alreadyPresent: true,
+    }
+  }
+  return {
+    nextText: `${trimmedEnd}\n\n${cleanSnippet}\n`,
+    alreadyPresent: false,
+  }
+}
+
+export type PracticePutResult =
+  | { ok: true; status?: number; body?: unknown }
+  | { ok: false; status?: number; error?: string; body?: unknown }
+
+export type SavePracticeResult = {
+  ok: boolean
+  alreadyPresent?: boolean
+  retriedAfterConflict?: boolean
+  error?: string
+}
+
+/**
+ * Read current `self/practice.md`, append the user-approved snippet cleanly, and hash-lock save.
+ * Handles 409 version conflict by reloading the latest page and retrying once cleanly.
+ */
+export async function savePracticeSuggestionWithConflictRetry(opts: {
+  conn: ReadConn
+  putSelfPage: (path: string, text: string, hash: string) => Promise<PracticePutResult>
+  snippet: string
+}): Promise<SavePracticeResult> {
+  const cleanSnippet = opts.snippet.trim()
+  if (!cleanSnippet) {
+    return { ok: false, error: '先留一句想记入当下功课的文字再确认' }
+  }
+
+  const readLatestPage = async (): Promise<{ ok: true; page: SelfPagePayload } | { ok: false; error: string }> => {
+    const res = await opts.conn.request('GET', '/api/v1/self/page', {
+      query: { path: PRACTICE_PAGE_PATH },
+    })
+    if (res.status !== 200) {
+      const msg = (res.body as { error?: string } | null)?.error || '读取 self/practice.md 失败，请稍后重试'
+      return { ok: false, error: msg }
+    }
+    const parsed = parseSelfPagePayload(res.body)
+    if (!parsed) {
+      return { ok: false, error: '未能解析 self/practice.md 当前内容' }
+    }
+    return { ok: true, page: parsed }
+  }
+
+  const firstRead = await readLatestPage()
+  if (!firstRead.ok) return { ok: false, error: firstRead.error }
+
+  const firstMerge = appendPracticeSnippet(firstRead.page.text, cleanSnippet)
+  if (firstMerge.alreadyPresent) {
+    return { ok: true, alreadyPresent: true }
+  }
+
+  const firstPut = await opts.putSelfPage(PRACTICE_PAGE_PATH, firstMerge.nextText, firstRead.page.hash)
+  if (firstPut.ok) {
+    return { ok: true }
+  }
+
+  if (firstPut.status === 409) {
+    // Reload authoritative latest page (preferring fresh GET, falling back to conflict payload page).
+    const reloadRead = await readLatestPage()
+    const conflictPage = parseSelfPagePayload((firstPut.body as { page?: unknown } | undefined)?.page)
+    const latest = reloadRead.ok ? reloadRead.page : conflictPage
+    if (!latest) {
+      return {
+        ok: false,
+        retriedAfterConflict: true,
+        error: 'self/practice.md 刚刚在别处被更新，且重新读取失败，请稍后再试',
+      }
+    }
+    const retryMerge = appendPracticeSnippet(latest.text, cleanSnippet)
+    if (retryMerge.alreadyPresent) {
+      return { ok: true, alreadyPresent: true, retriedAfterConflict: true }
+    }
+    const retryPut = await opts.putSelfPage(PRACTICE_PAGE_PATH, retryMerge.nextText, latest.hash)
+    if (retryPut.ok) {
+      return { ok: true, retriedAfterConflict: true }
+    }
+    return {
+      ok: false,
+      retriedAfterConflict: true,
+      error:
+        retryPut.status === 409
+          ? 'self/practice.md 刚刚再次被改动，已刷新最新版本，请再点一次「点头记入当下功课」确认写入。'
+          : retryPut.error || '重新同步后写入 self/practice.md 失败，请稍后重试',
+    }
+  }
+
+  const bodyErr = (firstPut.body as { error?: string } | undefined)?.error
+  return { ok: false, error: bodyErr || firstPut.error || '写入 self/practice.md 失败，请稍后重试' }
+}
+
 /**
  * Quiet, dismissible Porcelain-Slate cold-start card ("初识镜像"):
  * - When `!birth_ready`: compact inline Solar/Lunar birth entry with CityPicker + ShichenPicker
  *   that hash-lock saves `/api/v1/self/profile` and immediately reloads `/api/v1/lenses/mirror`.
  * - When `birth_ready`: compact Bazi + Ziwei visual preview + 3 plain-Chinese hypotheses with
- *   1-click calibration (`戳中了` / `不太像，我其实是…`) and calm CTA to draft `VOICE.md`.
+ *   1-click calibration (`戳中了` / `不太像，我其实是…`), optional practice suggestion loop,
+ *   local privacy-stripped share card export, and calm CTA to draft `VOICE.md`.
  */
 export function FirstImpressionMirrorCard({
   initialData,
@@ -84,6 +263,20 @@ export function FirstImpressionMirrorCard({
   const [submittingId, setSubmittingId] = useState<string | null>(null)
   const [feedbackErr, setFeedbackErr] = useState<string | null>(null)
 
+  // Collapsible self/practice.md 1-click approval state
+  const [practiceOpen, setPracticeOpen] = useState(true)
+  const [practiceDraft, setPracticeDraft] = useState(
+    () => initialData?.practice_suggestion?.markdown_snippet ?? '',
+  )
+  const [practiceEdited, setPracticeEdited] = useState(false)
+  const [savingPractice, setSavingPractice] = useState(false)
+  const [practiceSaved, setPracticeSaved] = useState(false)
+  const [practiceStatusNote, setPracticeStatusNote] = useState<string | null>(null)
+  const [practiceErr, setPracticeErr] = useState<string | null>(null)
+
+  // Privacy-stripped local ShareLensCardModal state
+  const [shareOpen, setShareOpen] = useState(false)
+
   const syncSettledFromRes = useCallback((res: MirrorRes) => {
     setSettledById((prev) => {
       const next = { ...prev }
@@ -96,7 +289,10 @@ export function FirstImpressionMirrorCard({
     })
     if (res.bazi) setChartTab((cur) => (cur === 'split' ? 'split' : 'bazi'))
     else if (res.ziwei) setChartTab('ziwei')
-  }, [])
+    if (res.practice_suggestion?.markdown_snippet) {
+      setPracticeDraft((cur) => (practiceEdited && cur.trim() ? cur : res.practice_suggestion!.markdown_snippet))
+    }
+  }, [practiceEdited])
 
   const reloadMirror = useCallback(async () => {
     if (!activeConn || !activeConn.live) {
@@ -231,9 +427,49 @@ export function FirstImpressionMirrorCard({
     }
   }
 
+  const handleSavePractice = async () => {
+    if (savingPractice) return
+    const snippet = practiceDraft.trim()
+    if (!snippet) {
+      setPracticeErr('先留一句想记入当下功课的文字再确认')
+      return
+    }
+    if (!activeConn || !activeConn.live) {
+      setPracticeErr('主节点暂未连上，连上后再点头记入即可')
+      return
+    }
+    setSavingPractice(true)
+    setPracticeErr(null)
+    setPracticeStatusNote(null)
+    try {
+      const res = await savePracticeSuggestionWithConflictRetry({
+        conn: activeConn,
+        putSelfPage: (path, text, hash) => w5.putSelfPage(path, text, hash),
+        snippet,
+      })
+      if (!res.ok) {
+        setPracticeErr(res.error || '写入 self/practice.md 失败，请稍后重试')
+        return
+      }
+      setPracticeSaved(true)
+      const note = res.alreadyPresent
+        ? '这条功课已在 self/practice.md 中，未重复写入'
+        : res.retriedAfterConflict
+          ? '已同步最新功课并记入 self/practice.md'
+          : '已记入当下功课（self/practice.md）'
+      setPracticeStatusNote(note)
+      toast.success(note)
+    } catch (e) {
+      setPracticeErr(e instanceof Error ? e.message : '写入 self/practice.md 时连接中断')
+    } finally {
+      setSavingPractice(false)
+    }
+  }
+
   const hasBazi = Boolean(data?.bazi)
   const hasZiwei = Boolean(data?.ziwei)
   const settledCount = Object.keys(settledById).length
+  const shareChart = chartTab === 'ziwei' && data?.ziwei ? data.ziwei : (data?.bazi ?? data?.ziwei ?? null)
 
   return (
     <section
@@ -262,16 +498,30 @@ export function FirstImpressionMirrorCard({
               : '填一次出生信息（仅保存在你的主节点 self.yaml，绝不外泄），即可立刻生成八字与紫微初盘并给出三条可校准的自我假设。'}
           </p>
         </div>
-        <button
-          type="button"
-          data-testid="mirror-dismiss-btn"
-          aria-label="收起初识镜像"
-          title="收起"
-          onClick={handleDismiss}
-          className="p-1 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors shrink-0"
-        >
-          <Icon name="close" size={14} />
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {data?.birth_ready ? (
+            <button
+              type="button"
+              data-testid="mirror-share-btn"
+              onClick={() => setShareOpen(true)}
+              className="ut-btn-sec px-2.5 py-1 text-xs inline-flex items-center gap-1 shrink-0"
+              title="生成 100% 本地脱敏分享卡片"
+            >
+              <Icon name="image" size={12} />
+              <span>导出脱敏图</span>
+            </button>
+          ) : null}
+          <button
+            type="button"
+            data-testid="mirror-dismiss-btn"
+            aria-label="收起初识镜像"
+            title="收起"
+            onClick={handleDismiss}
+            className="p-1 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors shrink-0"
+          >
+            <Icon name="close" size={14} />
+          </button>
+        </div>
       </header>
 
       <div className="ut-mirror-body">
@@ -650,6 +900,104 @@ export function FirstImpressionMirrorCard({
               </div>
             ) : null}
 
+            {/* Collapsible self/practice.md 1-click approval suggestion */}
+            {data.practice_suggestion ? (
+              <div className="ut-mirror-practice-card" data-testid="mirror-practice-card">
+                <button
+                  type="button"
+                  data-testid="mirror-practice-toggle"
+                  aria-expanded={practiceOpen}
+                  onClick={() => setPracticeOpen((v) => !v)}
+                  className="ut-mirror-practice-head"
+                >
+                  <span className="flex items-center gap-2 min-w-0 flex-1 text-left">
+                    <Icon name="self" size={13} className="text-[var(--accent)] shrink-0" />
+                    <span className="text-xs font-medium text-[var(--ink-primary)] truncate">
+                      这一阶段的一句参考功课（<code className="font-mono text-[11px]">self/practice.md</code>）
+                    </span>
+                    {practiceSaved ? (
+                      <span className="ut-mirror-settled-pill shrink-0" data-testid="mirror-practice-saved-pill">
+                        <Icon name="check" size={11} />
+                        <span>已记入</span>
+                      </span>
+                    ) : null}
+                  </span>
+                  <Icon
+                    name={practiceOpen ? 'chevronDown' : 'chevron'}
+                    size={13}
+                    className="text-[var(--ink-tertiary)] shrink-0"
+                  />
+                </button>
+
+                {practiceOpen ? (
+                  <div className="ut-mirror-practice-body" data-testid="mirror-practice-body-panel">
+                    <div className="flex flex-col gap-1">
+                      <div
+                        className="text-xs font-semibold text-[var(--ink-primary)]"
+                        data-testid="mirror-practice-title"
+                      >
+                        {data.practice_suggestion.title}
+                      </div>
+                      <p
+                        className="text-xs text-[var(--ink-secondary)] leading-relaxed m-0"
+                        data-testid="mirror-practice-body"
+                      >
+                        {data.practice_suggestion.body}
+                      </p>
+                    </div>
+
+                    <label className="flex flex-col gap-1">
+                      <span className="text-[11px] text-[var(--ink-tertiary)]">
+                        准备追加到 <code className="font-mono">self/practice.md</code> 的内容（可直接修改）
+                      </span>
+                      <textarea
+                        data-testid="mirror-practice-snippet"
+                        rows={3}
+                        value={practiceDraft}
+                        disabled={savingPractice}
+                        onChange={(e) => {
+                          setPracticeDraft(e.target.value)
+                          setPracticeEdited(true)
+                          setPracticeSaved(false)
+                          setPracticeStatusNote(null)
+                          setPracticeErr(null)
+                        }}
+                        className="ut-mirror-input ut-mirror-practice-textarea font-mono text-xs"
+                      />
+                    </label>
+
+                    {practiceErr ? (
+                      <div
+                        role="alert"
+                        data-testid="mirror-practice-error"
+                        className="px-2.5 py-1.5 rounded-[var(--r-inset)] bg-[var(--status-danger-bg)] border border-[var(--status-danger)]/25 text-xs text-[var(--status-danger)]"
+                      >
+                        {practiceErr}
+                      </div>
+                    ) : null}
+
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-[11px] text-[var(--ink-tertiary)]">
+                        {practiceStatusNote ?? '不会覆盖原有功课，只在你点头后追加到 self/practice.md 末尾。'}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid="mirror-practice-confirm"
+                        disabled={savingPractice || !practiceDraft.trim() || practiceSaved}
+                        onClick={() => void handleSavePractice()}
+                        className="ut-btn-primary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1 shrink-0"
+                      >
+                        <Icon name="check" size={12} />
+                        <span>
+                          {savingPractice ? '写入中…' : practiceSaved ? '已记入当下功课' : '点头记入当下功课'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+
             {/* Voice card CTA when !voice_ready */}
             {data.voice_ready === false && onOpenVoiceSetup ? (
               <div className="ut-mirror-voice-bar" data-testid="mirror-voice-cta-bar">
@@ -658,13 +1006,14 @@ export function FirstImpressionMirrorCard({
                     顺手定一下你受用的沟通口吻
                   </span>
                   <span className="text-[11.5px] text-[var(--ink-secondary)]">
-                    结合刚才的节奏印象拟一版语气草案，你点头确认后才会写进 VOICE.md。
+                    {data.voice_suggestion?.rationale?.trim() ||
+                      '结合刚才的节奏印象拟一版语气草案，你点头确认后才会写进 VOICE.md。'}
                   </span>
                 </div>
                 <button
                   type="button"
                   data-testid="mirror-voice-cta"
-                  onClick={onOpenVoiceSetup}
+                  onClick={() => onOpenVoiceSetup(buildMirrorVoiceSeed(data, settledById))}
                   className="ut-btn-primary px-3 py-1.5 text-xs font-medium shrink-0"
                 >
                   据此起草我的语气卡 (VOICE.md)
@@ -674,6 +1023,20 @@ export function FirstImpressionMirrorCard({
           </>
         )}
       </div>
+
+      {shareOpen && data?.birth_ready ? (() => {
+        const modal = (
+          <ShareLensCardModal
+            open={shareOpen}
+            onClose={() => setShareOpen(false)}
+            chart={shareChart}
+            title={shareChart ? undefined : '初识镜像 · 节奏留存'}
+            notices={data.intro ? [data.intro] : undefined}
+            mirrorHypotheses={data.hypotheses.map((h) => ({ title: h.title, body: h.body }))}
+          />
+        )
+        return typeof document !== 'undefined' ? createPortal(modal, document.body) : modal
+      })() : null}
     </section>
   )
 }

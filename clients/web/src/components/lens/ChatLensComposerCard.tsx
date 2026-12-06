@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import type { ChartData, Matter, Reading } from '../../../../../protocol/api/entities.ts'
 import type { LensPreviewRes } from '../../../../../protocol/api/ledgers.ts'
 import { isComposingKey } from '../../../../shared/src/render/ime.ts'
@@ -10,6 +11,7 @@ import { useEntity } from '../../store/hooks.ts'
 import { toast } from '../ui.tsx'
 import '../../styles/lens-chat.css'
 import { LensChartCard } from './LensChartCard.tsx'
+import { ShareLensCardModal } from './ShareLensCardModal.tsx'
 import {
   CHAT_LENS_TABS,
   LIUYAO_CAST_METHOD_OPTIONS,
@@ -102,6 +104,7 @@ export function ChatLensComposerCard({
   const [savingCrosscheck, setSavingCrosscheck] = useState(false)
   const [crosscheckSavedId, setCrosscheckSavedId] = useState<string | null>(null)
   const [crosscheckErr, setCrosscheckErr] = useState<string | null>(null)
+  const [shareOpen, setShareOpen] = useState(false)
 
   // Follow live reading entity updates from store (e.g., when offline LLM finishes after local chart returns)
   const liveReading = useEntity(store, 'reading', readingSnapshot?.id)?.data
@@ -124,11 +127,13 @@ export function ChatLensComposerCard({
     setCrosscheckSavedId(null)
     setCrosscheckErr(null)
     setPreviewErr(null)
+    setShareOpen(false)
   }, [initialTab, initialQuestion])
 
-  // Escape closes card cleanly (never interrupting IME composition)
+  // Escape closes card cleanly (never interrupting IME composition or an open ShareLensCardModal)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (shareOpen) return
       if (e.key === 'Escape' && !isComposingKey(e)) {
         e.preventDefault()
         onClose()
@@ -136,7 +141,7 @@ export function ChatLensComposerCard({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [onClose])
+  }, [onClose, shareOpen])
 
   const activeMatters = useMemo(
     () => matters.filter((m) => !CLOSED_MATTER_STATUSES.has(m.status)),
@@ -188,6 +193,7 @@ export function ChatLensComposerCard({
     setCrosscheckSavedId(null)
     setCrosscheckErr(null)
     setPreviewErr(null)
+    setShareOpen(false)
   }
 
   const runAskReading = async (overrideChangedBecause?: string) => {
@@ -733,20 +739,33 @@ export function ChatLensComposerCard({
           </div>
         ) : null}
 
-        {/* ── 2 Flagship Result Actions: Inline Crosscheck Split View + Continue in Chat ── */}
+        {/* ── Result Actions: Inline Crosscheck Split View + Privacy-Stripped Share Export + Continue in Chat ── */}
         {!casting && showResultActions ? (
           <div className="flex flex-col gap-2.5" data-testid="lens-result-actions">
             <div className="flex items-center justify-between gap-2 flex-wrap pt-1 border-t border-[var(--border-subtle)]">
-              <button
-                type="button"
-                data-testid="lens-crosscheck-toggle"
-                aria-expanded={crosscheckOpen}
-                onClick={() => setCrosscheckOpen((v) => !v)}
-                className="ut-btn-sec px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
-              >
-                <Icon name="sliders" size={12} />
-                <span>只看事实对照（交叉验证）</span>
-              </button>
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  data-testid="lens-crosscheck-toggle"
+                  aria-expanded={crosscheckOpen}
+                  onClick={() => setCrosscheckOpen((v) => !v)}
+                  className="ut-btn-sec px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+                >
+                  <Icon name="sliders" size={12} />
+                  <span>只看事实对照（交叉验证）</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="lens-share-btn"
+                  onClick={() => setShareOpen(true)}
+                  className="ut-btn-sec px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+                  title="生成 100% 本地脱敏分享卡片"
+                >
+                  <Icon name="image" size={12} />
+                  <span>导出脱敏图</span>
+                </button>
+              </div>
 
               <button
                 type="button"
@@ -819,6 +838,30 @@ export function ChatLensComposerCard({
           </div>
         ) : null}
       </div>
+
+      {shareOpen && showResultActions ? (() => {
+        const latestRevisit = activeReading?.revisits?.length
+          ? [...activeReading.revisits].reverse().find((rv) => rv.text?.trim())?.text ?? null
+          : null
+        const modal = (
+          <ShareLensCardModal
+            open={shareOpen}
+            onClose={() => setShareOpen(false)}
+            chart={activeChart}
+            question={activeReading?.question ?? (question.trim() || null)}
+            notices={
+              activeReading?.notice?.length
+                ? activeReading.notice
+                : preview?.summary
+                  ? [preview.summary]
+                  : undefined
+            }
+            frozenHash={activeReading?.frozen_hash ?? null}
+            revisitNote={latestRevisit}
+          />
+        )
+        return typeof document !== 'undefined' ? createPortal(modal, document.body) : modal
+      })() : null}
     </section>
   )
 }
