@@ -46,7 +46,8 @@ export interface ProposalDeps {
   now?: () => number;
 }
 let deps: ProposalDeps | undefined;
-export function initProposals(d: ProposalDeps | undefined) { deps = d; }
+let tickAgain = false;
+export function initProposals(d: ProposalDeps | undefined) { deps = d; if (!d) tickAgain = false; }
 const now = () => deps?.now?.() ?? Date.now();
 
 /** One proposal as the run validated it. B carries the whole new file; C only words. */
@@ -265,11 +266,28 @@ export const heldForReview = (db: Db): Row[] => db.all<Row>("SELECT * FROM propo
 // ── applying (outside any tx) ───────────────────────────────────────────────────────────────────────────────────
 
 let ticking: Promise<void> | undefined;
-/** Apply approved changes, follow C tasks and their PRs, carry out approved rollbacks. Never runs twice at once. */
+/** Apply approved changes, follow C tasks and their PRs, carry out approved rollbacks. Never runs twice at once; a wakeup during a pass triggers one more pass. */
 export function tick(): Promise<void> {
   if (!deps) return Promise.resolve();
-  ticking ??= run(deps).finally(() => { ticking = undefined; });
-  return ticking;
+  if (ticking) {
+    tickAgain = true;
+    return ticking;
+  }
+  const p = (async () => {
+    try {
+      do {
+        tickAgain = false;
+        const d = deps;
+        if (!d) break;
+        await run(d);
+      } while (tickAgain && deps);
+    } finally {
+      tickAgain = false;
+      ticking = undefined;
+    }
+  })();
+  ticking = p;
+  return p;
 }
 
 async function run(d: ProposalDeps) {
@@ -352,16 +370,26 @@ function followC(d: ProposalDeps, p: Row) {
   const pr = db.one<Row>("SELECT * FROM task_prs WHERE task_id = ? ORDER BY id DESC LIMIT 1", String(p.task_id));
   const task = db.one<Row>("SELECT status FROM tasks WHERE id = ?", String(p.task_id));
   if (!pr) {
-    if (task && ["done", "failed", "cancelled"].includes(String(task.status))) {
+    const taskStatus = task ? String(task.status) : null;
+    if (!task || ["done", "failed", "cancelled", "interrupted"].includes(taskStatus!)) {
+      const reason = !task
+        ? "关联任务不存在，未开出 PR"
+        : taskStatus === "interrupted"
+          ? "任务中断了，没开出 PR"
+          : "任务结束了，没开出 PR";
       db.tx(() => {
-        db.run("UPDATE proposals SET status = 'expired', decide_note = COALESCE(decide_note, '任务结束了，没开出 PR') WHERE id = ?", id);
+        db.run("UPDATE proposals SET status = 'expired', decide_note = COALESCE(decide_note, ?) WHERE id = ?", reason, id);
         if (p.rollback_of != null) {
           db.run("UPDATE proposals SET review_json = json_set(COALESCE(review_json, '{}'), '$.rollback_failed', ?) WHERE id = ?", now(), Number(p.rollback_of));
           db.emit("proposal", Number(p.rollback_of));
         }
         db.emit("proposal", id);
       });
-      notice(d, p, `提案 #${id}：任务 ${p.task_id} 结束了，没开出 PR ※。`);
+      notice(d, p, !task
+        ? `提案 #${id}：找不到关联任务 ${p.task_id}，未开出 PR ※。`
+        : taskStatus === "interrupted"
+          ? `提案 #${id}：任务 ${p.task_id} 中断了，没开出 PR ※。`
+          : `提案 #${id}：任务 ${p.task_id} 结束了，没开出 PR ※。`);
     }
     return;
   }

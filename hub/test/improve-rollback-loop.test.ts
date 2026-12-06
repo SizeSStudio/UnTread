@@ -163,3 +163,144 @@ test("BUG-15: rollback task finishing without opening a PR ('expired') marks par
     s.done();
   }
 });
+
+test("followC() handles interrupted and missing tasks so Tier-C and rollback child proposals never hang in approved", async () => {
+  const s = await setup("improve-followc-interrupted-missing");
+  try {
+    // 1) Rollback child whose task becomes 'interrupted' without opening a PR
+    const parent1 = seedLiveTierCWithApprovedRollback(s.db, "hub/src/tools/web.ts");
+    await tick();
+    await tick();
+    const child1 = s.db.one<Row>("SELECT * FROM proposals WHERE rollback_of = ?", parent1)!;
+    s.db.run("UPDATE tasks SET status = 'interrupted' WHERE id = ?", String(child1.task_id));
+
+    s.at(T0 + 6000);
+    await tick();
+    const child1After = s.db.one<Row>("SELECT status, decide_note FROM proposals WHERE id = ?", Number(child1.id))!;
+    assert.equal(child1After.status, "expired");
+    assert.match(String(child1After.decide_note), /中断/);
+    const parent1Rev = JSON.parse(
+      String(s.db.one<Row>("SELECT review_json FROM proposals WHERE id = ?", parent1)!.review_json ?? "{}"),
+    ) as Record<string, unknown>;
+    assert.equal(parent1Rev.rollback_failed, T0 + 6000);
+
+    // 2) Rollback child whose task row is missing from `tasks` table
+    const parent2 = seedLiveTierCWithApprovedRollback(s.db, "node/src/adapters/quota.ts");
+    await tick();
+    await tick();
+    const child2 = s.db.one<Row>("SELECT * FROM proposals WHERE rollback_of = ?", parent2)!;
+    s.db.run("DELETE FROM tasks WHERE id = ?", String(child2.task_id));
+
+    s.at(T0 + 7000);
+    await tick();
+    const child2After = s.db.one<Row>("SELECT status, decide_note FROM proposals WHERE id = ?", Number(child2.id))!;
+    assert.equal(child2After.status, "expired");
+    assert.match(String(child2After.decide_note), /不存在/);
+    const parent2Rev = JSON.parse(
+      String(s.db.one<Row>("SELECT review_json FROM proposals WHERE id = ?", parent2)!.review_json ?? "{}"),
+    ) as Record<string, unknown>;
+    assert.equal(parent2Rev.rollback_failed, T0 + 7000);
+
+    // 3) Regular Tier-C proposal whose task is interrupted also exits 'approved' cleanly
+    const regId = Number(
+      s.db.run(
+        `INSERT INTO proposals(ts, run_id, tier, target, route, problem, change, evidence_json, status, task_id)
+         VALUES (?, 'r_reg_c', 'C', 'hub/src/tools/web.ts', 'admin', '问题', '改动', '["e1"]', 'approved', 't_reg_int')`,
+        T0,
+      ).lastInsertRowid,
+    );
+    s.db.run("INSERT INTO tasks(id, goal, node, status, ts) VALUES ('t_reg_int', 'g', 'local', 'interrupted', ?)", T0);
+    await tick();
+    assert.equal(s.db.one<Row>("SELECT status FROM proposals WHERE id = ?", regId)!.status, "expired");
+  } finally {
+    s.done();
+  }
+});
+
+test("proposals.tick() re-runs when a wakeup arrives mid-tick instead of losing newly approved work", async () => {
+  const { h, db } = await ambientHome("improve-tick-again");
+  await ensureConfigRepo(h.config);
+  loadAll();
+  await ensureRepo(h.agentHome);
+  setAdminSink(() => {});
+  const { repoQueue } = await import("../src/memory/repo.ts");
+  const { putBlob } = await import("../src/blobs.ts");
+  const { tunedRaw, versionOf } = await import("../src/memory/tuning.ts");
+
+  let taskSeq = 0;
+  const started: string[] = [];
+  initProposals({
+    db,
+    blobs: h.blobs,
+    agentHome: h.agentHome,
+    now: () => T0,
+    startTask: ({ goal }) => {
+      const id = `t_again_${++taskSeq}`;
+      db.run("INSERT INTO tasks(id, goal, node, status, ts) VALUES (?, ?, 'local', 'running', ?)", id, goal, T0);
+      started.push(id);
+      return { id, node: "local" } as Row;
+    },
+  });
+
+  try {
+    // Seed an approved Tier-B proposal so tick() awaits repoQueue(h.agentHome).write(...)
+    const oldRaw = tunedRaw("tuning/triage.md");
+    const newRaw = `${oldRaw}\n# tick-again test line\n`;
+    const bId = Number(
+      db.run(
+        `INSERT INTO proposals(ts, run_id, tier, target, route, problem, change, evidence_json, old_ref, new_ref, old_version, new_version, status)
+         VALUES (?, 'r_b1', 'B', 'tuning/triage.md', 'admin', 'p', 'c', '["e1"]', ?, ?, ?, ?, 'approved')`,
+        T0,
+        putBlob(h.blobs, oldRaw),
+        putBlob(h.blobs, newRaw),
+        versionOf(oldRaw),
+        versionOf(newRaw),
+      ).lastInsertRowid,
+    );
+
+    // Hold repoQueue briefly so tick() is definitely suspended mid-pass when the second proposal arrives
+    let releaseQueue!: () => void;
+    let queueHeld!: () => void;
+    const queueHeldP = new Promise<void>((r) => { queueHeld = r; });
+    const queueHoldP = repoQueue(h.agentHome).write(async () => {
+      queueHeld();
+      await new Promise<void>((r) => { releaseQueue = r; });
+      return false;
+    }, () => null);
+    await queueHeldP;
+
+    const firstTick = tick();
+    // While tick() is suspended awaiting applyB (after its Tier-B SELECT already ran),
+    // insert a second approved Tier-B proposal and call tick()! Only a second pass via tickAgain will apply it.
+    const oldDraft = tunedRaw("tuning/draft.md");
+    const newDraft = `${oldDraft}\n# tick-again second tier-B line\n`;
+    const bId2 = Number(
+      db.run(
+        `INSERT INTO proposals(ts, run_id, tier, target, route, problem, change, evidence_json, old_ref, new_ref, old_version, new_version, status)
+         VALUES (?, 'r_b2', 'B', 'tuning/draft.md', 'admin', 'p2', 'c2', '["e2"]', ?, ?, ?, ?, 'approved')`,
+        T0,
+        putBlob(h.blobs, oldDraft),
+        putBlob(h.blobs, newDraft),
+        versionOf(oldDraft),
+        versionOf(newDraft),
+      ).lastInsertRowid,
+    );
+    const secondTick = tick();
+
+    releaseQueue();
+    await queueHoldP;
+    await Promise.all([firstTick, secondTick]);
+
+    assert.equal(db.one<Row>("SELECT status FROM proposals WHERE id = ?", bId)!.status, "live");
+    assert.equal(
+      db.one<Row>("SELECT status FROM proposals WHERE id = ?", bId2)!.status,
+      "live",
+      "mid-tick wakeup must re-run tick() and apply the second Tier-B proposal",
+    );
+    assert.equal(started.length, 0);
+  } finally {
+    initProposals(undefined);
+    db.close();
+  }
+});
+

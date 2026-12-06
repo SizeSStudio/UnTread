@@ -224,3 +224,111 @@ test("user identity probe blocks only on positive evidence; send errors are clas
   assert.equal(userSendBlockOfError("lark-cli im +messages-send failed: 99991663 invalid access token")?.code, "user_auth_missing");
   assert.equal(userSendBlockOfError("lark-cli im +messages-send failed: socket hang up"), null);
 });
+
+test("Outbox CAS: concurrent retryApproval() on awaiting_auth row is not clobbered by in-flight failure or unknown callback", async () => {
+  const { retryApproval } = await import("../src/approvals.ts");
+  clearChannels();
+  const home = await w1dHome("await-auth-cas-race");
+  const db = openDb(home.db);
+  setDb(db);
+  ensureMainThread(db);
+  db.run("INSERT INTO devices(id, role, name, public_key, created_at) VALUES (?, 'client', 'phone', ?, ?)", PHONE, Buffer.alloc(32, 5), Date.now());
+
+  let mode: "park" | "hold_fail" | "hold_unknown" | "ok" = "park";
+  let sendEntered!: () => void;
+  let sendEnteredP = new Promise<void>((r) => { sendEntered = r; });
+  let releaseSend!: () => void;
+  let sendWaitP = new Promise<void>((r) => { releaseSend = r; });
+  let sendCalls = 0;
+
+  registerChannel({
+    id: "feishu",
+    caps: { cards: true },
+    async send(row) {
+      sendCalls += 1;
+      if (mode === "park") {
+        return { ok: false, error: "awaiting_auth:user_auth_missing: not authed", await_auth: true };
+      }
+      if (mode === "hold_fail" || mode === "hold_unknown") {
+        const currentMode = mode;
+        sendEntered();
+        await sendWaitP;
+        if (currentMode === "hold_unknown") {
+          return { ok: false, error: "ambiguous stale timeout", unknown: true };
+        }
+        return { ok: false, error: "stale hard failure", retry: false };
+      }
+      return { ok: true, msg_id: `om_cas_ok_${row.id}` };
+    },
+  });
+
+  const outbox = new Outbox(db);
+  const settledEvents: Array<{ id: number; status: string }> = [];
+  outbox.onSettled((r, s) => settledEvents.push({ id: r.id, status: s }));
+
+  try {
+    // Case 1: in-flight parked recheck resolves as hard failure AFTER concurrent retryApproval()
+    const id1 = submitApproval(db, SPEC({ title: "CAS 并发重试测试 1" }));
+    assert.equal(approve(db, id1).ok, true);
+    await outbox.drain();
+    assert.equal(ob(db, id1).status, "awaiting_auth");
+
+    mode = "hold_fail";
+    db.run("UPDATE outbox SET next_try = 0 WHERE approval_id = ?", id1);
+    const drainInFlight1 = outbox.drain();
+    await sendEnteredP;
+
+    // Concurrent retryApproval() while parked recheck is still awaiting ch.send()
+    const retried1 = retryApproval(db, id1, { by: { kind: "device", device_id: PHONE } });
+    assert.equal(retried1.ok, true);
+    assert.equal(ob(db, id1).status, "queued");
+    assert.equal(db.one<{ result: string | null }>("SELECT result FROM approvals WHERE id = ?", id1)!.result, null);
+
+    // Now the stale in-flight recheck resolves with retry: false -> CAS MUST ignore it!
+    const settledBefore1 = settledEvents.length;
+    releaseSend();
+    await drainInFlight1;
+
+    assert.equal(ob(db, id1).status, "queued", "stale failure callback must not clobber retried queued row");
+    assert.equal(ob(db, id1).error, null);
+    assert.equal(db.one<{ result: string | null }>("SELECT result FROM approvals WHERE id = ?", id1)!.result, null);
+    assert.equal(settledEvents.length, settledBefore1, "stale failure must not emit settled event");
+
+    // Next drain delivers the retried row cleanly!
+    mode = "ok";
+    await outbox.drain();
+    assert.equal(ob(db, id1).status, "sent");
+    assert.equal(db.one<{ result: string | null }>("SELECT result FROM approvals WHERE id = ?", id1)!.result, "sent");
+
+    // Case 2: in-flight parked recheck resolves as `unknown` AFTER concurrent retryApproval()
+    mode = "park";
+    const id2 = submitApproval(db, SPEC({ title: "CAS 并发重试测试 2" }));
+    assert.equal(approve(db, id2).ok, true);
+    await outbox.drain();
+    assert.equal(ob(db, id2).status, "awaiting_auth");
+
+    sendEnteredP = new Promise<void>((r) => { sendEntered = r; });
+    sendWaitP = new Promise<void>((r) => { releaseSend = r; });
+    mode = "hold_unknown";
+    db.run("UPDATE outbox SET next_try = 0 WHERE approval_id = ?", id2);
+    const drainInFlight2 = outbox.drain();
+    await sendEnteredP;
+
+    const retried2 = retryApproval(db, id2, { by: { kind: "device", device_id: PHONE } });
+    assert.equal(retried2.ok, true);
+    releaseSend();
+    await drainInFlight2;
+
+    assert.equal(ob(db, id2).status, "queued", "stale unknown callback must not clobber retried queued row");
+    mode = "ok";
+    await outbox.drain();
+    assert.equal(ob(db, id2).status, "sent");
+    assert.ok(sendCalls >= 6);
+  } finally {
+    outbox.stop();
+    clearChannels();
+    setDb(undefined);
+    db.close();
+  }
+});
+

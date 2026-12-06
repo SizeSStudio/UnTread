@@ -180,13 +180,21 @@ export async function checks(o: SentinelOpts = {}): Promise<Finding[]> {
 export class Sentinel {
   #timer?: NodeJS.Timeout;
   #first?: NodeJS.Timeout;
+  #ticking?: Promise<void>;
   #o: SentinelOpts;
   constructor(o: SentinelOpts = {}) { this.#o = o; }
 
   start() { this.#timer = setInterval(() => void this.tick(), EVERY_MS); this.#first = setTimeout(() => void this.tick(), 60_000); }
   stop() { clearInterval(this.#timer); clearTimeout(this.#first); }
 
-  async tick() {
+  tick(): Promise<void> {
+    // Prevent overlapping ticks from racing on sentinel.state or emitting duplicate alerts.
+    if (this.#ticking) return this.#ticking;
+    this.#ticking = this.#runTick().finally(() => { this.#ticking = undefined; });
+    return this.#ticking;
+  }
+
+  async #runTick() {
     try {
       const now = this.#o.now?.() ?? Date.now();
       const found = await checks(this.#o);

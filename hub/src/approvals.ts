@@ -350,6 +350,64 @@ export function cardOf(a: Row): Card {
   } satisfies Card);
 }
 
+const targetAddressOf = (t: Record<string, unknown> | undefined): string =>
+  String(t?.chat_id ?? t?.chat ?? t?.to ?? t?.email ?? "").trim();
+
+/**
+ * Resolve the parent approval id for a `via === "lane"` redraft run when the L2 tool only passes `run_id` /
+ * `origin_lane` (without an explicit `redraft_of`), so `submitApproval` enforces the same atomic `pending`
+ * guard and supersession as `via === "triage"`.
+ */
+function resolveLaneRedraftOf(db: Db, spec: ApprovalSpec): number | undefined {
+  if (spec.redraft_of != null) return spec.redraft_of;
+  if (!spec.run_id) return undefined;
+  let rows: Array<{ redraft_of: number | null; approval_id: number | null }>;
+  try {
+    rows = db.all<{ redraft_of: number | null; approval_id: number | null }>(
+      `SELECT
+         CAST(json_extract(payload_json, '$.redraft_of') AS INTEGER) AS redraft_of,
+         CAST(json_extract(payload_json, '$.approval_id') AS INTEGER) AS approval_id
+       FROM inbox
+       WHERE run_id = ?
+         AND source = 'approval'
+         AND kind = 'approval'
+         AND (json_extract(payload_json, '$.redraft_of') IS NOT NULL OR json_extract(payload_json, '$.redraft') = 1)
+       ORDER BY id DESC`,
+      spec.run_id,
+    );
+  } catch {
+    return undefined;
+  }
+  const specTarget = targetAddressOf(spec.target);
+  for (const r of rows) {
+    const cid = r.redraft_of ?? r.approval_id;
+    if (cid == null || !Number.isInteger(cid) || cid <= 0) continue;
+    const parent = db.one<{
+      kind: string;
+      origin_lane: string | null;
+      channel: string | null;
+      trigger_msg_id: string | null;
+      target_json: string | null;
+    }>(
+      "SELECT kind, origin_lane, channel, trigger_msg_id, target_json FROM approvals WHERE id = ?",
+      cid,
+    );
+    if (!parent) return cid;
+    if (parent.kind !== spec.kind) continue;
+    if (spec.origin_lane && parent.origin_lane && parent.origin_lane !== spec.origin_lane) continue;
+    if (spec.channel && parent.channel && parent.channel !== spec.channel) continue;
+    if (spec.trigger?.msg_id && parent.trigger_msg_id && parent.trigger_msg_id !== spec.trigger.msg_id) continue;
+    if (specTarget && parent.target_json) {
+      try {
+        const parentTarget = targetAddressOf(JSON.parse(parent.target_json) as Record<string, unknown>);
+        if (parentTarget && parentTarget !== specTarget) continue;
+      } catch { /* ignore malformed target_json */ }
+    }
+    return cid;
+  }
+  return undefined;
+}
+
 /**
  * Write a pending approval and put its card on the admin outlets whose channel can show cards. Clients see it from
  * the approvals table itself, so no client row. Returns the id (「已提交审批 #N」).
@@ -374,24 +432,25 @@ export function submitApproval(db: Db, spec: ApprovalSpec): number {
     if (matter) s = { ...s, context: { ...s.context, matter } };
   }
   const result = db.tx((): { id: number; dropped: boolean } => {
-    if (s.redraft_of != null) {
-      const orig = db.one<{ status: string }>("SELECT status FROM approvals WHERE id = ?", s.redraft_of);
+    const redraftOf = resolveLaneRedraftOf(db, { ...s, kind: spec.kind });
+    if (redraftOf != null) {
+      const orig = db.one<{ status: string }>("SELECT status FROM approvals WHERE id = ?", redraftOf);
       if (!orig || orig.status !== "pending") {
         const origStatus = orig ? String(orig.status) : "missing";
         recordTrace(db, {
-          trace_id: `approval:${s.redraft_of}`,
+          trace_id: `approval:${redraftOf}`,
           category: "approval",
           actor: s.requester ?? "approvals",
           stage: "redraft",
           status: "blocked",
-          summary: `改稿提交已丢弃：原审批 #${s.redraft_of} 已离开待批态（${origStatus}）`,
-          blocker_reason: `竞态保护：原审批 #${s.redraft_of} 当前状态为 ${origStatus}，禁止为同一触发消息重复生成待批审批卡`,
-          refs: [`approval:${s.redraft_of}`, ...(s.run_id ? [`run:${s.run_id}`] : [])],
-          detail: { redraft_of: s.redraft_of, orig_status: origStatus, kind: s.kind },
+          summary: `改稿提交已丢弃：原审批 #${redraftOf} 已离开待批态（${origStatus}）`,
+          blocker_reason: `竞态保护：原审批 #${redraftOf} 当前状态为 ${origStatus}，禁止为同一触发消息重复生成待批审批卡`,
+          refs: [`approval:${redraftOf}`, ...(s.run_id ? [`run:${s.run_id}`] : [])],
+          detail: { redraft_of: redraftOf, orig_status: origStatus, kind: s.kind },
           ts: now,
         });
-        log("approvals", "redraft dropped: original no longer pending", { redraft_of: s.redraft_of, status: origStatus });
-        return { id: s.redraft_of, dropped: true };
+        log("approvals", "redraft dropped: original no longer pending", { redraft_of: redraftOf, status: origStatus });
+        return { id: redraftOf, dropped: true };
       }
     }
     const id = Number(db.run(
@@ -444,8 +503,8 @@ export function submitApproval(db: Db, spec: ApprovalSpec): number {
       detail: { kind: s.kind, channel: s.channel ?? null, outlet: s.outlet ?? "admin", card_outbox_count: cardOutboxIds.length },
       ts: now,
     });
-    if (s.redraft_of != null) {
-      supersede(db, s.redraft_of, id);
+    if (redraftOf != null) {
+      supersede(db, redraftOf, id);
     }
     // 改稿 (requestRedraft): the new draft from the same place replaces the card that asked for it ※ — same lane,
     // kind and trigger message, so a triage card for another chat never replaces it
@@ -698,7 +757,7 @@ export function requestRedraft(db: Db, id: number, r: { note: string; draft_vers
         lane, kind: "approval", source: "approval", source_msg_id: `${id}:redraft:${a.draft_version}:${notes.length}`,
         payload: {
           text: `（改稿）审批 #${id}「${a.title}」我要你改：${note}\n原稿：\n${a.draft ?? ""}\n按这个改完，用原来的工具重新提交（新卡会替掉这张）。`,
-          approval_id: id, redraft: true,
+          approval_id: id, redraft: true, redraft_of: id,
         },
       });
     }

@@ -240,3 +240,93 @@ test("BUG-10: leaving pending drops queued lane redraft inbox rows across decide
     done();
   }
 });
+
+test("BUG-10: via === 'lane' redraft carries redraft_of and submitApproval drops stale redraft when parent left pending", async () => {
+  const { db, done } = await setup("approvals-lane-redraft-race");
+  try {
+    // 1) Initial lane-originated send approval
+    const id1 = submitApproval(db, {
+      kind: "send",
+      title: "发到群「虚构协作群」",
+      draft: "初稿：明天上午对齐。",
+      channel: "feishu",
+      as_identity: "user",
+      origin_lane: "client:main",
+      target: { chat_id: "oc_fake_grp_lane", surface: "feishu:group" },
+      trigger: { chat: "oc_fake_grp_lane", msg_id: "om_lane_race_1", ts: 4000 },
+    });
+
+    // 2) User requests redraft via lane -> inbox payload must carry redraft_of: id1
+    const rr = requestRedraft(db, id1, { note: "改成下午三点", by: OWNER_DEVICE });
+    assert.deepEqual(rr, { ok: true, via: "lane" });
+    const inboxRow = db.one<{ id: number; payload_json: string }>(
+      "SELECT id, payload_json FROM inbox WHERE source = 'approval' AND source_msg_id LIKE ?",
+      `${id1}:redraft:%`,
+    )!;
+    const payload = JSON.parse(inboxRow.payload_json) as { approval_id?: number; redraft?: boolean; redraft_of?: number };
+    assert.equal(payload.redraft, true);
+    assert.equal(payload.redraft_of, id1, "via==='lane' redraft inbox payload must carry redraft_of");
+
+    // 3) Simulate Dispatcher picking up the redraft inbox row into a running run (`status = 'processing'`)
+    db.run("UPDATE inbox SET status = 'processing', run_id = 'r_lane_redraft_1' WHERE id = ?", inboxRow.id);
+
+    // 4) While the lane redraft run is in flight, owner approves card #1 (processing inbox row cannot be dropped)
+    assert.equal(decide(db, id1, { decision: "approve", by: OWNER_DEVICE }).ok, true);
+
+    // 5) In-flight lane redraft finishes and calls submitApproval via L2 tool (carries run_id & origin_lane, NO explicit redraft_of)
+    const ret = submitApproval(db, {
+      kind: "send",
+      title: "发到群「虚构协作群」",
+      draft: "改稿：明天下午三点对齐。",
+      channel: "feishu",
+      as_identity: "user",
+      origin_lane: "client:main",
+      run_id: "r_lane_redraft_1",
+      target: { chat_id: "oc_fake_grp_lane", surface: "feishu:group" },
+    });
+    assert.equal(ret, id1, "stale lane redraft must be dropped and return original id");
+    const cardsAfterRace = db.all<{ id: number; status: string }>("SELECT id, status FROM approvals ORDER BY id");
+    assert.equal(cardsAfterRace.length, 1, "must not insert a duplicate card after parent left pending");
+    assert.equal(cardsAfterRace[0]!.status, "approved");
+
+    const blockTrace = db.one<{ status: string }>(
+      "SELECT status FROM action_traces WHERE trace_id = ? AND stage = 'redraft' ORDER BY id DESC LIMIT 1",
+      `approval:${id1}`,
+    );
+    assert.equal(blockTrace?.status, "blocked");
+
+    // 6) Happy path: when parent card IS still pending, lane redraft run creates new card and supersedes parent atomically
+    const id2 = submitApproval(db, {
+      kind: "send",
+      title: "发到群「虚构协作群」",
+      draft: "初稿二",
+      channel: "feishu",
+      as_identity: "user",
+      origin_lane: "client:main",
+      target: { chat_id: "oc_fake_grp_lane2", surface: "feishu:group" },
+    });
+    assert.deepEqual(requestRedraft(db, id2, { note: "补一句谢谢", by: OWNER_DEVICE }), { ok: true, via: "lane" });
+    db.run(
+      "UPDATE inbox SET status = 'processing', run_id = 'r_lane_redraft_2' WHERE source = 'approval' AND source_msg_id LIKE ?",
+      `${id2}:redraft:%`,
+    );
+    const id3 = submitApproval(db, {
+      kind: "send",
+      title: "发到群「虚构协作群」",
+      draft: "改稿二：谢谢！",
+      channel: "feishu",
+      as_identity: "user",
+      origin_lane: "client:main",
+      run_id: "r_lane_redraft_2",
+      target: { chat_id: "oc_fake_grp_lane2", surface: "feishu:group" },
+    });
+    assert.notEqual(id3, id2);
+    const old2 = db.one<{ status: string; superseded_by: number | null }>("SELECT status, superseded_by FROM approvals WHERE id = ?", id2)!;
+    assert.equal(old2.status, "superseded");
+    assert.equal(old2.superseded_by, id3);
+    assert.equal(db.one<{ status: string }>("SELECT status FROM approvals WHERE id = ?", id3)!.status, "pending");
+  } finally {
+    done();
+  }
+});
+

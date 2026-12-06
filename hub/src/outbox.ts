@@ -200,16 +200,33 @@ function deliveryBlocker(row: OutboxRow, err: string): { blocker: string; hint: 
   };
 }
 
+export const DEFAULT_SEND_TIMEOUT_MS = 30_000;
+
+export interface OutboxOpts {
+  /** Bounded timeout for a single ch.send(row) call in ms (default: DEFAULT_SEND_TIMEOUT_MS). */
+  sendTimeoutMs?: number;
+}
+
+interface ChannelLane {
+  promise: Promise<void> | null;
+  again: boolean;
+}
+
 export class Outbox {
   readonly db: Db;
   readonly #client: OutChannel;
-  #busy = false;
-  #again = false;
+  readonly #sendTimeoutMs: number;
+  #lanes = new Map<string, ChannelLane>();
+  #started = false;
   #stopped = false;
   #timer: ReturnType<typeof setInterval> | undefined;
   #settled: Settled[] = [];
 
-  constructor(db: Db) { this.db = db; this.#client = clientChannel(db); }
+  constructor(db: Db, opts: OutboxOpts = {}) {
+    this.db = db;
+    this.#client = clientChannel(db);
+    this.#sendTimeoutMs = opts.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS;
+  }
 
   onSettled(fn: Settled) { this.#settled.push(fn); }
 
@@ -220,6 +237,7 @@ export class Outbox {
 
   start(everyMs = 5_000) {
     this.#stopped = false;
+    this.#started = true;
     const n = this.recover();
     if (n) log("outbox", "requeued rows left in sending", { n });
     this.#timer = setInterval(() => this.kick(), everyMs);
@@ -227,24 +245,143 @@ export class Outbox {
     setOutboxKick(() => this.kick());
     this.kick();
   }
-  stop() { if (this.#timer) clearInterval(this.#timer); this.#timer = undefined; this.#stopped = true; setOutboxKick(() => {}); }
+  stop() {
+    if (this.#timer) clearInterval(this.#timer);
+    this.#timer = undefined;
+    this.#started = false;
+    this.#stopped = true;
+    setOutboxKick(() => {});
+  }
+
+  #dueChannels(now = Date.now()): string[] {
+    const rows = this.db.all<{ channel: string }>(
+      "SELECT DISTINCT channel FROM outbox WHERE status IN ('queued', 'awaiting_auth') AND COALESCE(next_try, 0) <= ? ORDER BY CASE WHEN channel = 'client' THEN 0 ELSE 1 END, channel",
+      now,
+    );
+    return rows.map((r) => r.channel);
+  }
+
+  #kickChannel(channel: string) {
+    if (this.#stopped) return;
+    let lane = this.#lanes.get(channel);
+    if (!lane) {
+      lane = { promise: null, again: false };
+      this.#lanes.set(channel, lane);
+    }
+    if (lane.promise) {
+      lane.again = true;
+      return;
+    }
+    const p = outsideQuiet(() => (async () => {
+      try {
+        do {
+          lane!.again = false;
+          await this.#drainChannelOnce(channel);
+        } while (lane!.again && !this.#stopped);
+      } catch (e) {
+        lane!.again = false;
+        log("outbox", "drain error", { channel, err: String((e as Error)?.message ?? e).slice(0, 200) });
+      } finally {
+        lane!.promise = null;
+        if (!lane!.again) this.#lanes.delete(channel);
+      }
+    })());
+    lane.promise = p;
+  }
 
   kick() {
     if (this.#stopped) return;
-    if (this.#busy) { this.#again = true; return; }
-    this.#busy = true;
-    outsideQuiet(() => this.drain()).catch((e) => log("outbox", "drain error", { err: String((e as Error)?.message ?? e).slice(0, 200) })).finally(() => {
-      this.#busy = false;
-      if (this.#again) { this.#again = false; this.kick(); }
-    });
+    let channels: string[];
+    try {
+      channels = this.#dueChannels();
+    } catch (e) {
+      log("outbox", "kick query failed", { err: String((e as Error)?.message ?? e).slice(0, 200) });
+      return;
+    }
+    for (const ch of channels) this.#kickChannel(ch);
   }
 
-  /** Waits until a drain that is running (and one asked for meanwhile) is over. Tests and shutdown. */
-  async idle() { while (this.#busy) await new Promise((r) => setTimeout(r, 5)); }
+  /** Waits until all in-flight channel drains (and any requested follow-ups) are over. Tests and shutdown. */
+  async idle() {
+    while (true) {
+      const active = [...this.#lanes.values()]
+        .map((l) => l.promise)
+        .filter((p): p is Promise<void> => p !== null);
+      if (!active.length) return;
+      await Promise.allSettled(active);
+    }
+  }
 
-  async drain() {
-    const rows = this.db.all("SELECT * FROM outbox WHERE status IN ('queued', 'awaiting_auth') AND COALESCE(next_try, 0) <= ? ORDER BY id LIMIT 50", Date.now());
-    for (const r of rows) await this.#one(rowOf(r), r.status === "awaiting_auth");
+  /**
+   * Drain due rows across channels concurrently (each channel keeps strict FIFO order, so a slow external
+   * channel never head-of-line blocks `client` or another channel). Pass `channel` to drain a single channel.
+   */
+  async drain(channel?: string) {
+    const channels = channel ? [channel] : this.#dueChannels();
+    if (!channels.length) return;
+    await Promise.all(channels.map((ch) => this.#drainChannelLocked(ch)));
+  }
+
+  #drainChannelLocked(channel: string): Promise<void> {
+    let lane = this.#lanes.get(channel);
+    if (!lane) {
+      lane = { promise: null, again: false };
+      this.#lanes.set(channel, lane);
+    }
+    if (lane.promise) {
+      lane.again = true;
+      return lane.promise;
+    }
+    const p = (async () => {
+      try {
+        await this.#drainChannelOnce(channel);
+      } finally {
+        lane!.promise = null;
+        const rerun = lane!.again;
+        lane!.again = false;
+        if (!rerun) this.#lanes.delete(channel);
+        else if (!this.#stopped && this.#started) this.#kickChannel(channel);
+        else this.#lanes.delete(channel);
+      }
+    })();
+    lane.promise = p;
+    return p;
+  }
+
+  async #drainChannelOnce(channel: string) {
+    const rows = this.db.all(
+      "SELECT * FROM outbox WHERE channel = ? AND status IN ('queued', 'awaiting_auth') AND COALESCE(next_try, 0) <= ? ORDER BY id LIMIT 50",
+      channel,
+      Date.now(),
+    );
+    for (const r of rows) await this.#one(rowOf(r), r.status === "awaiting_auth", Number(r.ts ?? 0));
+  }
+
+  async #sendWithTimeout(ch: OutChannel, row: OutboxRow): Promise<SendResult> {
+    const ms = this.#sendTimeoutMs;
+    if (!(ms > 0 && Number.isFinite(ms))) return ch.send(row);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let p: Promise<SendResult>;
+    try {
+      p = Promise.resolve(ch.send(row));
+    } catch (e) {
+      return { ok: false, error: String((e as Error)?.message ?? e), retry: true };
+    }
+    // Avoid unhandled rejection if the timeout wins and the underlying plugin rejects later.
+    p.catch(() => {});
+    try {
+      return await Promise.race([
+        p,
+        new Promise<SendResult>((resolve) => {
+          timer = setTimeout(() => {
+            resolve({ ok: false, error: `channel "${row.channel}" send timeout after ${ms}ms`, retry: true });
+          }, ms);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   #settle(row: OutboxRow, status: Parameters<Settled>[1], detail?: string) {
@@ -253,13 +390,19 @@ export class Outbox {
   }
 
   /** parked = the row sits in awaiting_auth: it is asked again without going through `sending` (no status churn) */
-  async #one(row: OutboxRow, parked = false) {
+  async #one(row: OutboxRow, parked = false, rowTs = 0) {
     const db = this.db;
     const t0 = Date.now();
+    const expectedStatus = parked ? "awaiting_auth" : "queued";
+    const inflightStatus = parked ? "awaiting_auth" : "sending";
     const { traceId, category, stage, approvalId } = traceTargetOf(row);
     const baseRefs = [`outbox:${row.id}`, ...(approvalId != null ? [`approval:${approvalId}`] : [])];
     if (row.send_by && row.send_by < Date.now()) {
-      db.run("UPDATE outbox SET status = 'expired' WHERE id = ?", row.id);
+      const changed = Number(db.run(
+        "UPDATE outbox SET status = 'expired' WHERE id = ? AND status = ? AND COALESCE(ts, 0) = ?",
+        row.id, expectedStatus, rowTs,
+      ).changes);
+      if (!changed) return;
       log("outbox", "expired before sending", { id: row.id });
       recordTrace(db, {
         trace_id: traceId,
@@ -275,7 +418,11 @@ export class Outbox {
     }
     // the channel-send choke point: a row carrying the import's label is failed, never sent (import/quiet.ts)
     if (isImportRow(row.run_id, row.lane, row.idem_key)) {
-      db.run("UPDATE outbox SET status = 'failed', error = 'system@import never sends' WHERE id = ?", row.id);
+      const changed = Number(db.run(
+        "UPDATE outbox SET status = 'failed', error = 'system@import never sends' WHERE id = ? AND status = ? AND COALESCE(ts, 0) = ?",
+        row.id, expectedStatus, rowTs,
+      ).changes);
+      if (!changed) return;
       log("outbox", "row from system@import failed, not sent", { id: row.id });
       recordTrace(db, {
         trace_id: traceId,
@@ -291,7 +438,11 @@ export class Outbox {
     }
     const ch = row.channel === "client" ? this.#client : channelOf(row.channel);
     if (!ch) {
-      db.run("UPDATE outbox SET status = 'unrouted', error = ? WHERE id = ?", `no channel plugin "${row.channel}"`, row.id);
+      const changed = Number(db.run(
+        "UPDATE outbox SET status = 'unrouted', error = ? WHERE id = ? AND status = ? AND COALESCE(ts, 0) = ?",
+        `no channel plugin "${row.channel}"`, row.id, expectedStatus, rowTs,
+      ).changes);
+      if (!changed) return;
       log("outbox", "no plugin for channel", { id: row.id, channel: row.channel });
       recordTrace(db, {
         trace_id: traceId,
@@ -308,14 +459,23 @@ export class Outbox {
     }
     // a parked row keeps its status while asked again, so a recheck every 30 s doesn't emit approval events; after a
     // crash mid-send it is asked again with the same idem_key, as recover() does for `sending`
-    if (parked) db.run("UPDATE outbox SET attempts = attempts + 1 WHERE id = ?", row.id);
-    else db.run("UPDATE outbox SET status = 'sending', attempts = attempts + 1 WHERE id = ?", row.id);
+    const claimed = parked
+      ? Number(db.run("UPDATE outbox SET attempts = attempts + 1 WHERE id = ? AND status = 'awaiting_auth' AND COALESCE(ts, 0) = ?", row.id, rowTs).changes)
+      : Number(db.run("UPDATE outbox SET status = 'sending', attempts = attempts + 1 WHERE id = ? AND status = 'queued' AND COALESCE(ts, 0) = ?", row.id, rowTs).changes);
+    if (!claimed) return;
     let res: SendResult;
-    try { res = await ch.send(row); } catch (e) { res = { ok: false, error: String((e as Error)?.message ?? e), retry: true }; }
+    try { res = await this.#sendWithTimeout(ch, row); } catch (e) { res = { ok: false, error: String((e as Error)?.message ?? e), retry: true }; }
     const elapsed = Date.now() - t0;
     const attempts = row.attempts + 1;
     if (res.ok) {
-      db.run("UPDATE outbox SET status = 'sent', sent_msg_id = ?, error = NULL WHERE id = ?", res.msg_id ?? null, row.id);
+      const updated = Number(db.run(
+        "UPDATE outbox SET status = 'sent', sent_msg_id = ?, error = NULL WHERE id = ? AND status = ? AND COALESCE(ts, 0) = ?",
+        res.msg_id ?? null, row.id, inflightStatus, rowTs,
+      ).changes);
+      if (!updated) {
+        log("outbox", "stale send result ignored after concurrent state change", { id: row.id, channel: row.channel, expected: inflightStatus });
+        return;
+      }
       const isPendingCard = stage === "card_deliver" && approvalId != null
         && db.one<{ status: string }>("SELECT status FROM approvals WHERE id = ?", approvalId)?.status === "pending";
       recordTrace(db, {
@@ -339,10 +499,17 @@ export class Outbox {
       // nothing went out: the attempt doesn't count, the row waits for authorisation and is asked again later
       const next = Date.now() + AUTH_RECHECK_MS;
       if (parked) {
-        db.run("UPDATE outbox SET attempts = ?, next_try = ?, error = ? WHERE id = ? AND status = 'awaiting_auth'", row.attempts, next, err, row.id);
+        db.run(
+          "UPDATE outbox SET attempts = ?, next_try = ?, error = ? WHERE id = ? AND status = 'awaiting_auth' AND COALESCE(ts, 0) = ?",
+          row.attempts, next, err, row.id, rowTs,
+        );
         return;
       }
-      db.run("UPDATE outbox SET status = 'awaiting_auth', attempts = ?, next_try = ?, error = ? WHERE id = ?", row.attempts, next, err, row.id);
+      const updated = Number(db.run(
+        "UPDATE outbox SET status = 'awaiting_auth', attempts = ?, next_try = ?, error = ? WHERE id = ? AND status = 'sending' AND COALESCE(ts, 0) = ?",
+        row.attempts, next, err, row.id, rowTs,
+      ).changes);
+      if (!updated) return;
       log("outbox", "send waits for authorisation", { id: row.id, code: awaitAuthCode(err) });
       recordTrace(db, {
         trace_id: traceId,
@@ -361,7 +528,14 @@ export class Outbox {
     }
     const { blocker, hint } = deliveryBlocker(row, err);
     if (res.unknown) {   // §底3.3: it may have gone out; sending again could say it twice
-      db.run("UPDATE outbox SET status = 'unknown', error = ? WHERE id = ?", err, row.id);
+      const updated = Number(db.run(
+        "UPDATE outbox SET status = 'unknown', error = ? WHERE id = ? AND status = ? AND COALESCE(ts, 0) = ?",
+        err, row.id, inflightStatus, rowTs,
+      ).changes);
+      if (!updated) {
+        log("outbox", "stale unknown result ignored after concurrent state change", { id: row.id, channel: row.channel, expected: inflightStatus });
+        return;
+      }
       log("outbox", "send result unknown, not retried", { id: row.id });
       recordTrace(db, {
         trace_id: traceId,
@@ -378,7 +552,14 @@ export class Outbox {
       return this.#settle(row, "unknown", err);
     }
     const final = res.retry === false || attempts >= MAX_ATTEMPTS;
-    db.run("UPDATE outbox SET status = ?, error = ?, next_try = ? WHERE id = ?", final ? "failed" : "queued", err, final ? null : Date.now() + backoff(attempts), row.id);
+    const updated = Number(db.run(
+      "UPDATE outbox SET status = ?, error = ?, next_try = ? WHERE id = ? AND status = ? AND COALESCE(ts, 0) = ?",
+      final ? "failed" : "queued", err, final ? null : Date.now() + backoff(attempts), row.id, inflightStatus, rowTs,
+    ).changes);
+    if (!updated) {
+      log("outbox", "stale failure result ignored after concurrent state change", { id: row.id, channel: row.channel, expected: inflightStatus });
+      return;
+    }
     log("outbox", final ? "send failed for good" : "send failed, will retry", { id: row.id, attempts });
     recordTrace(db, {
       trace_id: traceId,

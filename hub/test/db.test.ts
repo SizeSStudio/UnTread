@@ -196,3 +196,49 @@ test("every _ref column is listed as a blob ref or as not a blob (04 §11)", () 
   for (const [t, c] of BLOB_REFS) assert.ok(db.all<Col>(`PRAGMA table_info(${t})`).some((x) => x.name === c), `${t}.${c} exists`);
   db.close();
 });
+
+test("blob GC retains artifacts (blob_sha + files_json SHAs/blob refs) and inbox attachment blob_ref", () => {
+  const h = tempHome("db-blobgc-artifacts-inbox");
+  const db = openDb(h.db);
+  mkdirSync(h.blobs, { recursive: true });
+  const sha = (c: string) => c.repeat(64);
+  const old = (Date.now() - 2 * DAY) / 1000;
+  // 1: artifact entry blob_sha, 2: artifact files_json bare blob_sha, 3: artifact files_json blob:<sha>,
+  // 4: inbox attachment blob_ref, 5: orphan that should be deleted
+  for (const c of ["1", "2", "3", "4", "5"]) {
+    writeFileSync(join(h.blobs, sha(c)), c);
+    utimesSync(join(h.blobs, sha(c)), old, old);
+  }
+  const filesJson = JSON.stringify([
+    { path: "index.html", size: 1, mime: "text/html", blob_sha: sha("1") },
+    { path: "app.js", size: 1, mime: "text/javascript", blob_sha: sha("2") },
+    { path: "data.json", size: 1, mime: "application/json", blob_ref: `blob:${sha("3")}` },
+  ]);
+  db.run(
+    `INSERT INTO artifacts(id, kind, name, title, version, entry, blob_sha, size, files_json, allow_network, ts)
+     VALUES ('art_1', 'site', 'demo', 'Demo', 1, 'index.html', ?, 3, ?, 1, ?)`,
+    sha("1"),
+    filesJson,
+    Date.now() - 2 * DAY,
+  );
+  db.run(
+    `INSERT INTO inbox(lane, kind, source, source_msg_id, payload_json, ts)
+     VALUES ('console:main', 'user', 'device:test', 'msg_att_1', ?, ?)`,
+    JSON.stringify({
+      text: "看下附件",
+      attachments: [{ name: "shot.png", mime: "image/png", size: 1, blob_ref: `blob:${sha("4")}` }],
+    }),
+    Date.now() - 2 * DAY,
+  );
+
+  const live = referencedBlobs(db);
+  for (const c of ["1", "2", "3", "4"]) assert.ok(live.has(sha(c)), `sha(${c}) must be referenced`);
+  assert.equal(live.has(sha("5")), false);
+
+  const res = blobGc(db, h.blobs);
+  assert.deepEqual(res.deleted, [sha("5")]);
+  for (const c of ["1", "2", "3", "4"]) assert.ok(existsSync(join(h.blobs, sha(c))), `blob ${c} must survive GC`);
+  assert.equal(existsSync(join(h.blobs, sha("5"))), false, "unreferenced orphan blob must be deleted");
+  db.close();
+});
+

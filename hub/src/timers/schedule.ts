@@ -60,6 +60,7 @@ function readDeferred(name: string): DeferredState | undefined {
       reason: typeof v.reason === "string" ? v.reason : "",
       lane: typeof v.lane === "string" ? v.lane : OWNER_LANE,
       last_active: typeof v.last_active === "number" ? v.last_active : 0,
+      ...(typeof v.catchup_at === "number" && Number.isFinite(v.catchup_at) ? { catchup_at: v.catchup_at } : {}),
     };
   } catch {
     return undefined;
