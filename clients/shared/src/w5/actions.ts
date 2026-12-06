@@ -5,12 +5,16 @@
 // Targets (what a screen shows 处理中 / a refusal next to) are `<entity>:<id>` like the W3 ones, plus `secret:<NAME>`,
 // `config:<file>`, `profile`, `body-sync`, `body-upload:<upload_id>`, `group:<id>`, `job:<name>`, `source:<id>`.
 import type { Body, Event, Note, Outlook, Reading, Crosscheck, SelfItem, Suggestion } from "../../../../protocol/api/entities.ts";
+import type { ArtifactPatchReq } from "../../../../protocol/api/artifacts.ts";
+import type { CompactReq } from "../../../../protocol/api/diagnostics.ts";
 import type {
-  BodyConfirmReq, BodyNoteReq, BodySyncDaysReq, BodyUploadReq, CrosscheckRevisitReq, EventPatchReq, MatterCreateReq, MatterKbBindReq, MatterRegroupReq, NoteReq,
-  PersonMergeReq, PersonPatchReq, PersonSplitReq, ReadingAskReq, RelationReq, RevisitReq, SelfItemCreateReq, SelfItemPatchReq,
+  BodyConfirmReq, BodyNoteReq, BodySyncDaysReq, BodyUploadReq, CrosscheckRevisitReq, EventPatchReq, MatterCreateReq, MatterKbBindReq, MatterRegroupReq, MatterStageReq, NoteReq,
+  Person, PersonMergeReq, PersonPatchReq, PersonSplitReq, ReadingAskReq, Relation, RelationReq, RevisitReq, SelfItemCreateReq, SelfItemPatchReq,
   SelfMarkReq, SuggestionActReq,
 } from "../../../../protocol/api/ledgers.ts";
-import type { ProposalDecideReq } from "../../../../protocol/api/itself.ts";
+import type { KbClaimGovernanceReq, ProposalDecideReq } from "../../../../protocol/api/itself.ts";
+import type { RoomMessageCreateReq, RoomPatchReq } from "../../../../protocol/api/rooms.ts";
+import type { TaskPatchReq } from "../../../../protocol/api/tasks.ts";
 import type { z } from "zod";
 import type { Store } from "../store/store.ts";
 import type { WriteResult, Writes } from "../conn/writes.ts";
@@ -74,9 +78,18 @@ export function makeW5Actions(w: Writes, _store: Store, now: () => number = Date
         }],
       });
     },
-    /** persons aren't stream entities: the page shows the answer's person (optimistic in the write table, no patch) */
+    /** optimistic: updates cached `person` row in Store when present, rolling back on refusal */
     patchPerson(id: string, patch: In<typeof PersonPatchReq>): Promise<WriteResult> {
-      return w.write({ method: "PATCH", path: `/api/v1/persons/${enc(id)}`, body: patch, target: `person:${id}` });
+      const next: Partial<Person> = {
+        ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
+        ...(patch.circle !== undefined ? { circle: patch.circle } : {}),
+        ...(patch.note !== undefined ? { note: patch.note } : {}),
+        ...(patch.hidden !== undefined ? { status: patch.hidden ? "hidden" : "active" } : {}),
+      };
+      return w.write({
+        method: "PATCH", path: `/api/v1/persons/${enc(id)}`, body: patch, target: `person:${id}`,
+        patches: () => [{ entity: "person", id, fn: merge<Person>(next) }],
+      });
     },
     mergePersons(req: In<typeof PersonMergeReq>): Promise<WriteResult> {
       return w.write({ method: "POST", path: "/api/v1/persons/merge", body: req, target: `person:${req.from}` });
@@ -87,8 +100,13 @@ export function makeW5Actions(w: Writes, _store: Store, now: () => number = Date
     addRelation(req: In<typeof RelationReq>): Promise<WriteResult> {
       return w.write({ method: "POST", path: "/api/v1/relations", body: req, target: `person:${req.a}` });
     },
+    /** optimistic: confirms (EXTRACTED) or drops cached `relation` row in Store when present */
     actRelation(id: string, action: "confirm" | "drop"): Promise<WriteResult> {
-      return w.write({ method: "POST", path: `/api/v1/relations/${enc(id)}`, body: { action }, target: `relation:${id}` });
+      const next: Partial<Relation> = action === "confirm" ? { conf: "EXTRACTED" } : { status: "dropped" };
+      return w.write({
+        method: "POST", path: `/api/v1/relations/${enc(id)}`, body: { action }, target: `relation:${id}`,
+        patches: () => [{ entity: "relation", id, fn: merge<Relation>(next) }],
+      });
     },
     rebuildGraph(): Promise<WriteResult> {
       return w.write({ method: "POST", path: "/api/v1/graph/rebuild", body: {}, target: "graph" });
@@ -209,12 +227,14 @@ export function makeW5Actions(w: Writes, _store: Store, now: () => number = Date
     },
     /**
      * 不要了 for suggestion:<id> | outlook:<id> | tidy:<id> | self_item:<id>. The thing itself moves at once (a suggestion
-     * shows dismissed, a tidy question goes away, a candidate shows dropped); the dismissal row is the hub's.
+     * shows dismissed, an outlook or tidy question goes away, a candidate shows dropped); the dismissal row is the hub's.
      */
     dismiss(ref: string, reason?: string): Promise<WriteResult> {
-      const [entity, id] = [ref.slice(0, ref.indexOf(":")), ref.slice(ref.indexOf(":") + 1)];
+      const sep = ref.indexOf(":");
+      const [entity, id] = sep > 0 ? [ref.slice(0, sep), ref.slice(sep + 1)] : ["", ""];
       const patches = () => {
         if (entity === "suggestion") return [{ entity: "suggestion" as const, id, fn: merge<Suggestion>({ status: "dismissed", decided_at: now() }) }];
+        if (entity === "outlook") return [{ entity: "outlook" as const, id, fn: () => null }];
         if (entity === "tidy") return [{ entity: "tidy" as const, id, fn: () => null }];
         if (entity === "self_item") return [{ entity: "self_item" as const, id, fn: merge<SelfItem>({ status: "dropped" }) }];
         return [];
@@ -273,6 +293,29 @@ export function makeW5Actions(w: Writes, _store: Store, now: () => number = Date
     /** #145: safe whitelisted Hub-side cache prune (confirmed idempotent write) */
     pruneStorage(): Promise<WriteResult> {
       return w.write({ method: "POST", path: "/api/v1/system/storage/prune", body: {}, target: "system:storage" });
+    },
+
+    // ── v0.27: war rooms, task DAG/patch, matter Kanban stage, KB governance, compaction, artifacts ──────────
+    patchRoom(id: string, patch: In<typeof RoomPatchReq>): Promise<WriteResult> {
+      return w.write({ method: "PATCH", path: `/api/v1/rooms/${enc(id)}`, body: patch, target: `room:${id}` });
+    },
+    postRoomMessage(id: string, req: In<typeof RoomMessageCreateReq>): Promise<WriteResult> {
+      return w.write({ method: "POST", path: `/api/v1/rooms/${enc(id)}/messages`, body: req, target: `room:${id}:messages` });
+    },
+    patchTask(id: string, patch: In<typeof TaskPatchReq>): Promise<WriteResult> {
+      return w.write({ method: "PATCH", path: `/api/v1/tasks/${enc(id)}`, body: patch, target: `task:${id}` });
+    },
+    patchMatterStage(id: string, req: In<typeof MatterStageReq>): Promise<WriteResult> {
+      return w.write({ method: "PATCH", path: `/api/v1/matters/${enc(id)}/stage`, body: req, target: `matter:${id}` });
+    },
+    kbClaimStage(req: In<typeof KbClaimGovernanceReq>): Promise<WriteResult> {
+      return w.write({ method: "POST", path: "/api/v1/memory/kb-claim-stage", body: req, target: `kb_claim:${req.claim_id}` });
+    },
+    compactThread(id: string, req: In<typeof CompactReq> = {}): Promise<WriteResult> {
+      return w.write({ method: "POST", path: `/api/v1/threads/${enc(id)}/compact`, body: req, target: `thread:${id}:compact` });
+    },
+    patchArtifact(id: string, patch: In<typeof ArtifactPatchReq>): Promise<WriteResult> {
+      return w.write({ method: "PATCH", path: `/api/v1/artifacts/${enc(id)}`, body: patch, target: `artifact:${id}` });
     },
   };
 }

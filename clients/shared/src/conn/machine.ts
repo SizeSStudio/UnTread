@@ -75,10 +75,14 @@ export interface ConnDeps {
   now?: () => number;
   /** handshake + auth + meta must finish within this (the relay itself gives the hub 10 s for message 2) */
   setupTimeoutMs?: number;
+  /** live-connection watchdog: fail & reconnect if no inbound frame arrives within this window while live (0 disables) */
+  beatTimeoutMs?: number;
+  /** per-request timeout for Connection.request / #req (0 disables; setup/sync frames use setupTimeoutMs instead) */
+  requestTimeoutMs?: number;
 }
 
-type Pending = { resolve: (r: Res) => void; reject: (e: Error) => void };
-type ReqOpts = { query?: Record<string, string>; body?: unknown; client_op_id?: string };
+type Pending = { resolve: (r: Res) => void; reject: (e: Error) => void; timer: unknown };
+export type ReqOpts = { query?: Record<string, string>; body?: unknown; client_op_id?: string; timeoutMs?: number };
 
 export type HubMeta = { hub_sha: string; protocol: { current: number; min: number } };
 
@@ -98,6 +102,8 @@ export class Connection {
   #timer: unknown = null;
   #setupTimer: unknown = null;
   #syncTimer: unknown = null;
+  #beatTimer: unknown = null;
+  #needsBootstrap = false;
   #expanded = new Set<string>();
   #gen = 0; // bumps per socket, so a late callback from an old socket does nothing
   #syncGen = 0; // bumps per #sync / reset / #dropSocket, so stale sync responses are dropped
@@ -108,6 +114,8 @@ export class Connection {
       clearTimeout: (t) => globalThis.clearTimeout(t as ReturnType<typeof setTimeout>),
       now: Date.now,
       setupTimeoutMs: 15_000,
+      beatTimeoutMs: 55_000,
+      requestTimeoutMs: 30_000,
       ...d,
     };
   }
@@ -123,7 +131,7 @@ export class Connection {
     this.#connect();
   }
 
-  stop(): void { this.#teardown(); this.#target = null; this.#setMeta(null); this.#set({ s: "stopped" }); }
+  stop(): void { this.#teardown(); this.#target = null; this.#needsBootstrap = false; this.#setMeta(null); this.#set({ s: "stopped" }); }
 
   /** Skip the wait (a "retry now" button, the app coming back to the foreground). */
   retryNow(): void {
@@ -180,7 +188,10 @@ export class Connection {
       if (this.#hs) return await this.#onHubHello(gen, bytes);
       if (!this.#transport) throw new Error("data before handshake");
       const whole = this.#transport.open(bytes);
-      if (!whole) return;
+      if (!whole) {
+        if (this.state.s === "live") this.#armBeatTimer(gen);
+        return;
+      }
       const f = parseFrame(new TextDecoder("utf-8", { fatal: true }).decode(whole));
       if (f) this.#onFrame(gen, f);
     } catch (e) {
@@ -212,7 +223,7 @@ export class Connection {
       this.#send({ t: "pair", secret: p.code.secret, public_key, name: p.name.slice(0, 100), platform: p.platform.slice(0, 40), sig });
     }
     // auth/pair has no reply of its own: the first `res` on this channel is the proof (a failure is a CLOSE "auth")
-    const meta = await this.#req("GET", "/api/v1/meta");
+    const meta = await this.#req("GET", "/api/v1/meta", { timeoutMs: 0 });
     if (gen !== this.#gen) return;
     if (meta.status !== 200) throw new Error(`meta ${meta.status}`);
     const m = MetaRes.parse(meta.body);
@@ -229,35 +240,42 @@ export class Connection {
     this.#setupTimer = null;
     this.#set({ s: "sync" });
     const syncGen = ++this.#syncGen;
-    await this.#sync(gen, !this.#d.store.loaded, syncGen);
+    await this.#sync(gen, !this.#d.store.loaded || this.#needsBootstrap, syncGen);
   }
 
-  /** bootstrap (when the store is empty or was reset) → stream { after } → live */
+  /** bootstrap (when the store is empty or a reset requires resync) → stream { after } → live */
   async #sync(gen: number, bootstrap: boolean, syncGen: number): Promise<void> {
     this.#armSyncTimer(gen);
     const store = this.#d.store;
     if (bootstrap) {
-      const b = await this.#req("POST", "/api/v1/bootstrap", { body: {} });
+      const b = await this.#req("POST", "/api/v1/bootstrap", { body: {}, timeoutMs: 0 });
       if (gen !== this.#gen || syncGen !== this.#syncGen) return;
       if (b.status !== 200) throw new Error(`bootstrap ${b.status}`);
       store.bootstrap(BootstrapRes.parse(b.body));
+      this.#needsBootstrap = false;
     }
-    const s = await this.#req("POST", "/api/v1/stream", { body: { after: store.seq } });
+    const s = await this.#req("POST", "/api/v1/stream", { body: { after: store.seq }, timeoutMs: 0 });
     if (gen !== this.#gen || syncGen !== this.#syncGen) return;
     if (s.status !== 200) throw new Error(`stream ${s.status}`);
     if (StreamRes.parse(s.body).reset) return; // a `reset` frame follows; #onFrame bootstraps again (keep #syncTimer armed)
     this.#clearSyncTimer();
     this.#backoff.reset();
     this.#set({ s: "live" });
+    this.#armBeatTimer(gen);
     for (const item of this.#expanded) void this.#req("POST", "/api/v1/stream/expand", { body: { item } }).catch(() => {});
   }
 
   #onFrame(gen: number, f: Frame): void {
     const store = this.#d.store;
+    if (this.state.s === "live" && f.t !== "reset") this.#armBeatTimer(gen);
     switch (f.t) {
       case "res": {
         const p = this.#pending.get(f.id);
-        if (p) { this.#pending.delete(f.id); p.resolve(f); }
+        if (p) {
+          if (p.timer !== null) { this.#d.clearTimeout(p.timer); p.timer = null; }
+          this.#pending.delete(f.id);
+          p.resolve(f);
+        }
         return;
       }
       case "ev": store.ev(f); return;
@@ -265,7 +283,9 @@ export class Connection {
       case "snapshot": store.snapshot(f); return;
       case "beat": store.beat(f.seq); return;
       case "reset": {
-        store.reset();
+        // Double-buffer: keep current rows visible until the fresh bootstrap swaps them atomically.
+        this.#clearBeatTimer();
+        this.#needsBootstrap = true;
         this.#set({ s: "sync" });
         const syncGen = ++this.#syncGen;
         void this.#sync(gen, true, syncGen).catch((e) => {
@@ -331,14 +351,28 @@ export class Connection {
   // ── plumbing ──────────────────────────────────────────────────────────────────────────────────────────────
   #req(method: Req["method"], path: string, opts: ReqOpts = {}): Promise<Res> {
     const id = this.#nextId++;
+    const timeoutMs = opts.timeoutMs ?? this.#d.requestTimeoutMs;
     return new Promise<Res>((resolve, reject) => {
-      this.#pending.set(id, { resolve, reject });
+      const entry: Pending = { resolve, reject, timer: null };
+      this.#pending.set(id, entry);
+      if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+        entry.timer = this.#d.setTimeout(() => {
+          if (this.#pending.get(id) !== entry) return;
+          this.#pending.delete(id);
+          entry.timer = null;
+          reject(new Error(`request timeout: ${method} ${path}`));
+        }, timeoutMs);
+      }
       try {
         this.#send({
           t: "req", id, method, path, ...(opts.query ? { query: opts.query } : {}), ...(opts.body !== undefined ? { body: opts.body } : {}),
           ...(opts.client_op_id ? { client_op_id: opts.client_op_id } : {}),
         });
-      } catch (e) { this.#pending.delete(id); reject(e instanceof Error ? e : new Error(String(e))); }
+      } catch (e) {
+        if (entry.timer !== null) { this.#d.clearTimeout(entry.timer); entry.timer = null; }
+        this.#pending.delete(id);
+        reject(e instanceof Error ? e : new Error(String(e)));
+      }
     });
   }
 
@@ -352,6 +386,7 @@ export class Connection {
     this.#d.clearTimeout(this.#setupTimer);
     this.#setupTimer = null;
     this.#clearSyncTimer();
+    this.#clearBeatTimer();
     this.#syncGen++;
     const sock = this.#sock;
     this.#sock = null;
@@ -359,7 +394,10 @@ export class Connection {
     this.#transport = null;
     this.#hs = null;
     this.#gen++;
-    for (const p of this.#pending.values()) p.reject(new Error("disconnected"));
+    for (const p of this.#pending.values()) {
+      if (p.timer !== null) { this.#d.clearTimeout(p.timer); p.timer = null; }
+      p.reject(new Error("disconnected"));
+    }
     this.#pending.clear();
     this.#nextId = 1;
     if (sock) {
@@ -372,12 +410,22 @@ export class Connection {
   #teardown(): void { this.#clearTimer(); this.#dropSocket(); }
   #clearTimer(): void { if (this.#timer !== null) { this.#d.clearTimeout(this.#timer); this.#timer = null; } }
   #clearSyncTimer(): void { if (this.#syncTimer !== null) { this.#d.clearTimeout(this.#syncTimer); this.#syncTimer = null; } }
+  #clearBeatTimer(): void { if (this.#beatTimer !== null) { this.#d.clearTimeout(this.#beatTimer); this.#beatTimer = null; } }
   #armSyncTimer(gen: number): void {
     this.#clearSyncTimer();
     this.#syncTimer = this.#d.setTimeout(() => {
       this.#syncTimer = null;
       this.#fail(gen, "sync timeout");
     }, this.#d.setupTimeoutMs);
+  }
+  #armBeatTimer(gen: number): void {
+    this.#clearBeatTimer();
+    const ms = this.#d.beatTimeoutMs;
+    if (!(ms > 0 && Number.isFinite(ms))) return;
+    this.#beatTimer = this.#d.setTimeout(() => {
+      this.#beatTimer = null;
+      this.#fail(gen, "beat timeout");
+    }, ms);
   }
 
   #set(s: ConnState): void {
