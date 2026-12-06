@@ -51,6 +51,8 @@ export function WorkbenchTitlebar({
   onNewThread,
   onToggleInspector,
   onOpenSettings,
+  waitingCount = 0,
+  onOpenTriage,
 }: {
   workspaceTitle: string
   activeTab: NavTab
@@ -68,6 +70,8 @@ export function WorkbenchTitlebar({
   onNewThread: (opts?: 'work' | 'personal' | { domain?: 'work' | 'personal'; matterId?: number }) => void
   onToggleInspector: () => void
   onOpenSettings: OpenSettingsHandler
+  waitingCount?: number
+  onOpenTriage?: () => void
 }) {
   const { resolved, toggle } = useTheme()
   const [diagOpen, setDiagOpen] = useState(false)
@@ -151,6 +155,20 @@ export function WorkbenchTitlebar({
 
       {/* Right cluster */}
       <div className="flex items-center gap-1.5 ut-no-drag shrink-0">
+        {waitingCount > 0 && onOpenTriage ? (
+          <button
+            type="button"
+            data-testid="titlebar-triage-btn"
+            onClick={onOpenTriage}
+            title="连续处理「等你」(⌘⇧W)"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-[var(--status-warn)]/35 bg-[var(--status-pending-bg)] text-xs font-medium text-[var(--status-warn)] hover:opacity-90 transition-opacity"
+          >
+            <span className="w-1.5 h-1.5 rounded-full bg-[var(--status-warn)]" />
+            <span className="ut-num">等你 {waitingCount}</span>
+            <span className="hidden md:inline font-mono text-[10.5px] opacity-80">⌘⇧W</span>
+          </button>
+        ) : null}
+
         {/* Connection Status Pill + Diagnostics Popover */}
         <div ref={diagRef} className="relative">
           <button

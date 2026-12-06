@@ -1,20 +1,127 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { z } from 'zod'
-import type { MemoryKbQueryRes, MemoryKbStatusRes } from '../../../../protocol/api/itself.ts'
+import type {
+  KbBoardClaim,
+  KbBoardRes,
+  KbClaimGovernanceReq,
+  KbClaimGovernanceRes,
+  KbGovernanceStage,
+  MemoryKbQueryRes,
+  MemoryKbStatusRes,
+} from '../../../../protocol/api/itself.ts'
 import { bridge, type LocalKbInfo } from '../../../shared/src/bridge.ts'
-import { conn } from '../conn/client.ts'
+import { newOpId } from '../../../shared/src/conn/writes.ts'
 import { isComposingKey } from '../../../shared/src/render/ime.ts'
 import { parseMarkdown } from '../../../shared/src/render/md.ts'
+import { conn } from '../conn/client.ts'
 import { Icon } from '../lib/icons.tsx'
 import { useHubGet } from '../lib/workbench.ts'
 import { Markdown } from '../render/Markdown.tsx'
-import { toast } from './ui.tsx'
+import { KanbanBoard, type KanbanColumnDef, type KanbanMoveResult } from './board/KanbanBoard.tsx'
+import { ModalSheet, toast } from './ui.tsx'
 
 type KbStatusData = z.infer<typeof MemoryKbStatusRes>
 type KbQueryData = z.infer<typeof MemoryKbQueryRes>
 
-type KbSubMode = 'search' | 'claims' | 'recent'
+type KbSubMode = 'board' | 'claims' | 'search' | 'recent'
 type ClaimFilter = 'all' | 'active' | 'disputed' | 'rejected'
+
+export type KbBoardColumnId = 'inbox' | 'active' | 'disputed' | 'verified' | 'rejected' | 'archived'
+
+export const KB_BOARD_FOLD_KEY = 'ut.kbBoardFold'
+
+export const KB_BOARD_COLUMNS: readonly KanbanColumnDef<KbBoardColumnId>[] = [
+  { id: 'inbox', label: '新摄入待整理', tone: 'neutral', emptyHint: '暂无新摄入待整理主张' },
+  { id: 'active', label: 'AI 推测待确认', tone: 'accent', emptyHint: '暂无 AI 推测待确认主张' },
+  { id: 'disputed', label: '有分歧 / 待互参', tone: 'warn', emptyHint: '暂无有分歧主张' },
+  { id: 'verified', label: '已沉淀可信', tone: 'ok', emptyHint: '暂无已核验可信主张' },
+  { id: 'rejected', label: '已放下 / 否决', tone: 'danger', defaultFolded: true, emptyHint: '暂无已否决主张' },
+  { id: 'archived', label: '已替代 / 归档', tone: 'neutral', defaultFolded: true, emptyHint: '暂无已归档主张' },
+]
+
+export function inferKbBoardColumn(claim: Pick<KbBoardClaim, 'stage' | 'kb_status'>): KbBoardColumnId {
+  switch (claim.stage) {
+    case 'inbox':
+      return 'inbox'
+    case 'active':
+      return 'active'
+    case 'disputed':
+      return 'disputed'
+    case 'verified':
+      return 'verified'
+    case 'rejected':
+      return 'rejected'
+    case 'superseded':
+    case 'archived':
+      return 'archived'
+    default: {
+      const s = (claim.kb_status || '').toLowerCase()
+      if (s === 'disputed') return 'disputed'
+      if (s === 'rejected') return 'rejected'
+      if (s === 'superseded' || s === 'archived') return 'archived'
+      if (s === 'verified') return 'verified'
+      if (s === 'active') return 'active'
+      return 'inbox'
+    }
+  }
+}
+
+export function kbGovernanceStageForColumn(col: KbBoardColumnId): KbGovernanceStage {
+  return col
+}
+
+const KB_STAGE_LABELS: Record<KbGovernanceStage, string> = {
+  inbox: '新摄入待整理',
+  active: 'AI 推测待确认',
+  disputed: '有分歧 / 待互参',
+  verified: '已沉淀可信',
+  superseded: '已替代',
+  rejected: '已放下 / 否决',
+  archived: '已归档',
+}
+
+const CLAIM_LINE_RE = /^-\s+\[([A-Za-z_]+)\]\s+\*\*(.+?)\*\*\s+\(([^,)]+)(?:,\s*([^)]*))?\):\s*(.+)$/
+
+/** Parse legacy `kb_claims` markdown output into structured `KbBoardClaim[]` when `/api/v1/memory/kb-board` is unavailable. */
+export function parseKbClaimsFallback(rawText: string): KbBoardClaim[] {
+  if (!rawText.trim()) return []
+  const out: KbBoardClaim[] = []
+  const lines = rawText.split(/\r?\n/)
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!.trim()
+    const m = CLAIM_LINE_RE.exec(line)
+    if (!m) continue
+    const rawStatus = m[1]!.toLowerCase()
+    const topic = m[2]!.trim()
+    const entityRaw = m[3]!.trim()
+    const dateRaw = (m[4] ?? '').trim()
+    let body = m[5]!.trim()
+    let supersededBy: string | null = null
+    const supMatch = /\s+→\s+_(.+)_$/.exec(body)
+    if (supMatch) {
+      supersededBy = supMatch[1]!.trim()
+      body = body.slice(0, supMatch.index).trim()
+    }
+    let stage: KbGovernanceStage = 'active'
+    if (rawStatus === 'disputed') stage = 'disputed'
+    else if (rawStatus === 'rejected') stage = 'rejected'
+    else if (rawStatus === 'superseded') stage = 'superseded'
+    else if (rawStatus === 'verified') stage = 'verified'
+    else if (rawStatus === 'hypothesis' || rawStatus === 'inbox' || rawStatus === 'new') stage = 'inbox'
+
+    out.push({
+      claim_id: `fallback:${i + 1}:${topic.slice(0, 40)}`,
+      entity_id: entityRaw && entityRaw !== '-' ? entityRaw : null,
+      topic,
+      text: body,
+      kb_status: rawStatus,
+      stage,
+      doc_date: dateRaw && dateRaw !== '-' ? dateRaw : null,
+      superseded_by: supersededBy,
+    })
+  }
+  return out
+}
 
 export function KbWorkbenchPanel() {
   const localKb = bridge?.localKb
@@ -30,6 +137,16 @@ export function KbWorkbenchPanel() {
   const [loading, setLoading] = useState(false)
   const [result, setResult] = useState<KbQueryData | null>(null)
 
+  // Governance Kanban Board state
+  const [boardLoading, setBoardLoading] = useState(false)
+  const [boardErr, setBoardErr] = useState<string | null>(null)
+  const [boardClaims, setBoardClaims] = useState<KbBoardClaim[]>([])
+  const [boardFallback, setBoardFallback] = useState(false)
+  const [previewClaim, setPreviewClaim] = useState<KbBoardClaim | null>(null)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewText, setPreviewText] = useState<string | null>(null)
+  const [previewErr, setPreviewErr] = useState<string | null>(null)
+
   const reloadLocalKb = useCallback(async () => {
     if (!localKb) return
     try {
@@ -41,9 +158,66 @@ export function KbWorkbenchPanel() {
     void reloadLocalKb()
   }, [reloadLocalKb])
 
+  const loadKbBoard = useCallback(
+    async (qText: string) => {
+      if (!kbStatus?.connected) return
+      setBoardLoading(true)
+      setBoardErr(null)
+      try {
+        const res = await conn.request('GET', '/api/v1/memory/kb-board', {
+          query: {
+            ...(qText.trim() ? { q: qText.trim() } : {}),
+            limit: '120',
+          },
+        })
+        if (res.status === 200) {
+          const data = res.body as KbBoardRes
+          setBoardClaims(Array.isArray(data.claims) ? data.claims : [])
+          setBoardFallback(false)
+          if (data.error) setBoardErr(data.error)
+          return
+        }
+        // Fallback gracefully to kb_claims grouping when hub hasn't mounted /api/v1/memory/kb-board yet.
+        if (res.status === 404 || res.status === 405 || res.status === 501) {
+          const fb = await conn.request('GET', '/api/v1/memory/kb-query', {
+            query: {
+              tool: 'kb_claims',
+              status: 'all',
+              ...(qText.trim() ? { q: qText.trim() } : {}),
+              limit: '30',
+            },
+          })
+          if (fb.status === 200) {
+            const fbData = fb.body as KbQueryData
+            if (fbData.ok) {
+              setBoardClaims(parseKbClaimsFallback(fbData.text ?? ''))
+              setBoardFallback(true)
+              return
+            }
+            setBoardErr(fbData.error || '拉取知识库主张失败')
+            return
+          }
+          setBoardErr(`拉取知识库看板失败（HTTP ${fb.status}）`)
+          return
+        }
+        const err = (res.body as { error?: string } | null)?.error
+        setBoardErr(err || `拉取知识库看板失败（HTTP ${res.status}）`)
+      } catch (e) {
+        setBoardErr(e instanceof Error ? e.message : '知识库看板请求失败')
+      } finally {
+        setBoardLoading(false)
+      }
+    },
+    [kbStatus?.connected],
+  )
+
   const runKbQuery = useCallback(
     async (nextMode: KbSubMode, qText: string, cFilter: ClaimFilter) => {
       if (!kbStatus?.connected) return
+      if (nextMode === 'board') {
+        await loadKbBoard(qText)
+        return
+      }
       const tool = nextMode === 'search' ? 'kb_search' : nextMode === 'claims' ? 'kb_claims' : 'kb_recent'
       if (tool === 'kb_search' && !qText.trim()) {
         setResult(null)
@@ -78,16 +252,108 @@ export function KbWorkbenchPanel() {
         setLoading(false)
       }
     },
-    [kbStatus?.connected],
+    [kbStatus?.connected, loadKbBoard],
   )
 
   useEffect(() => {
     if (!kbStatus?.connected) return
+    if (mode === 'board') {
+      void loadKbBoard(query)
+      return
+    }
     if (mode === 'claims' || mode === 'recent') {
       void runKbQuery(mode, query, claimFilter)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [kbStatus?.connected, mode, claimFilter])
+
+  const handleMoveClaimStage = useCallback(
+    async (claim: KbBoardClaim, targetCol: KbBoardColumnId): Promise<KanbanMoveResult> => {
+      const targetStage = kbGovernanceStageForColumn(targetCol)
+      const reqBody: KbClaimGovernanceReq = {
+        claim_id: claim.claim_id,
+        ...(claim.entity_id ? { entity_id: claim.entity_id } : {}),
+        stage: targetStage,
+      }
+      try {
+        const res = await conn.request('POST', '/api/v1/memory/kb-claim-stage', {
+          body: reqBody,
+          client_op_id: newOpId(),
+        })
+        if (res.status >= 200 && res.status < 300) {
+          const data = res.body as KbClaimGovernanceRes | undefined
+          setBoardClaims((prev) =>
+            prev.map((c) =>
+              c.claim_id === claim.claim_id
+                ? {
+                    ...c,
+                    stage: data?.stage ?? targetStage,
+                    updated_by: data?.updated_by ?? c.updated_by,
+                    updated_at: data?.updated_at ?? Date.now(),
+                  }
+                : c,
+            ),
+          )
+          setPreviewClaim((prev) =>
+            prev && prev.claim_id === claim.claim_id
+              ? { ...prev, stage: data?.stage ?? targetStage }
+              : prev,
+          )
+          toast.success(`已将主张「${claim.topic}」移至「${KB_STAGE_LABELS[targetStage]}」`)
+          return { ok: true }
+        }
+        const err = (res.body as { error?: string } | null)?.error
+        return { ok: false, error: err || `主张流转被拒绝（HTTP ${res.status}）` }
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : '连接中断，无法更新主张状态' }
+      }
+    },
+    [],
+  )
+
+  const handleOpenClaimPreview = useCallback(
+    async (claim: KbBoardClaim) => {
+      setPreviewClaim(claim)
+      setPreviewText(null)
+      setPreviewErr(null)
+      if (!kbStatus?.connected) return
+      setPreviewLoading(true)
+      try {
+        const searchTerm = [claim.topic, claim.entity_id ?? ''].filter(Boolean).join(' ').slice(0, 180)
+        const res = await conn.request('GET', '/api/v1/memory/kb-query', {
+          query: {
+            tool: 'kb_search',
+            q: searchTerm || claim.text.slice(0, 80),
+            limit: '5',
+          },
+        })
+        if (res.status === 200) {
+          const data = res.body as KbQueryData
+          if (data.ok && data.text) setPreviewText(data.text)
+          else if (!data.ok) setPreviewErr(data.error || '未能拉取来源原件片段')
+        } else {
+          setPreviewErr(`拉取来源片段失败（HTTP ${res.status}）`)
+        }
+      } catch (e) {
+        setPreviewErr(e instanceof Error ? e.message : '来源原件预览失败')
+      } finally {
+        setPreviewLoading(false)
+      }
+    },
+    [kbStatus?.connected],
+  )
+
+  const filteredBoardClaims = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    if (!q) return boardClaims
+    return boardClaims.filter(
+      (c) =>
+        c.topic.toLowerCase().includes(q) ||
+        c.text.toLowerCase().includes(q) ||
+        (c.entity_id ?? '').toLowerCase().includes(q) ||
+        (c.note ?? '').toLowerCase().includes(q),
+    )
+  }, [boardClaims, query])
 
   const handleMount = async () => {
     if (!localKb || mountBusy) return
@@ -134,7 +400,8 @@ export function KbWorkbenchPanel() {
         toast.success(r.summary || '知识库扫描已完成')
         reloadKbStatus()
         void reloadLocalKb()
-        if (mode !== 'search' || query.trim()) void runKbQuery(mode, query, claimFilter)
+        if (mode === 'board') void loadKbBoard(query)
+        else if (mode !== 'search' || query.trim()) void runKbQuery(mode, query, claimFilter)
       } else {
         setStatusErr(r.error || '扫描失败')
       }
@@ -162,6 +429,10 @@ export function KbWorkbenchPanel() {
   const resultTree = useMemo(
     () => (result?.ok && result.text ? parseMarkdown(result.text) : null),
     [result],
+  )
+  const previewTree = useMemo(
+    () => (previewText ? parseMarkdown(previewText) : null),
+    [previewText],
   )
 
   return (
@@ -206,6 +477,7 @@ export function KbWorkbenchPanel() {
               onClick={() => {
                 reloadKbStatus()
                 void reloadLocalKb()
+                if (mode === 'board' && kbStatus?.connected) void loadKbBoard(query)
               }}
               className="ut-btn-ghost px-2.5 py-1.5 text-xs inline-flex items-center gap-1"
             >
@@ -268,11 +540,12 @@ export function KbWorkbenchPanel() {
         ) : null}
       </div>
 
-      {/* Live Claims & Search Explorer */}
+      {/* Live Governance Board, Claims & Search Explorer */}
       <div className="ut-card p-4 flex flex-col gap-3">
         <div className="flex items-center justify-between gap-2 flex-wrap">
-          <div className="flex items-center gap-1 p-0.5 rounded-[var(--r-inset)] bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+          <div className="flex items-center gap-1 p-0.5 rounded-[var(--r-inset)] bg-[var(--bg-subtle)] border border-[var(--border-subtle)] flex-wrap">
             {([
+              { id: 'board', label: '治理看板' },
               { id: 'claims', label: '主张核验 Claims' },
               { id: 'search', label: '检索知识库' },
               { id: 'recent', label: '近期变更' },
@@ -316,6 +589,13 @@ export function KbWorkbenchPanel() {
                 </button>
               ))}
             </div>
+          ) : mode === 'board' && boardFallback ? (
+            <span
+              data-testid="kb-board-fallback-notice"
+              className="px-2 py-0.5 rounded-full text-[11px] border border-[var(--border-subtle)] bg-[var(--bg-subtle)] text-[var(--ink-tertiary)]"
+            >
+              kb_claims 兼容分组模式
+            </span>
           ) : null}
         </div>
 
@@ -336,7 +616,9 @@ export function KbWorkbenchPanel() {
               placeholder={
                 mode === 'search'
                   ? '输入关键词检索已挂载目录、笔记与工作账本…'
-                  : '按关键词过滤主张或实体（留空查看全部）…'
+                  : mode === 'board'
+                    ? '按主题、实体或主张正文筛选治理看板…'
+                    : '按关键词过滤主张或实体（留空查看全部）…'
               }
               className="flex-1 bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:outline-none"
             />
@@ -344,11 +626,11 @@ export function KbWorkbenchPanel() {
           <button
             type="button"
             data-testid="kb-query-submit"
-            disabled={!kbStatus?.connected || loading || (mode === 'search' && !query.trim())}
+            disabled={!kbStatus?.connected || loading || boardLoading || (mode === 'search' && !query.trim())}
             onClick={() => void runKbQuery(mode, query, claimFilter)}
             className="ut-btn-primary px-3 py-1.5 text-xs font-medium shrink-0"
           >
-            {loading ? '查询中…' : '查验'}
+            {loading || boardLoading ? '查询中…' : mode === 'board' ? '刷新看板' : '查验'}
           </button>
         </div>
 
@@ -357,6 +639,76 @@ export function KbWorkbenchPanel() {
           <div className="p-4 rounded-[var(--r-inset)] bg-[var(--bg-subtle)]/55 text-xs text-[var(--ink-tertiary)] leading-relaxed">
             本机知识库节点当前未在线。若已安装 Mac <code className="font-mono">launchd</code> 服务，请检查 <code className="font-mono">com.untread.node</code>；或点击上方「立即扫描」初始化本地索引。
           </div>
+        ) : mode === 'board' ? (
+          boardLoading ? (
+            <div className="p-4 text-xs text-[var(--ink-tertiary)] flex items-center gap-2">
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse" />
+              <span>正在拉取联邦知识库治理看板…</span>
+            </div>
+          ) : boardErr ? (
+            <div className="p-3 rounded-[var(--r-inset)] bg-[var(--status-danger-bg)] text-xs text-[var(--status-danger)]">
+              {boardErr}
+            </div>
+          ) : (
+            <KanbanBoard
+              boardId="kb-claims"
+              columns={KB_BOARD_COLUMNS}
+              items={filteredBoardClaims}
+              getItemId={(c) => c.claim_id}
+              getColumnId={inferKbBoardColumn}
+              persistFoldKey={KB_BOARD_FOLD_KEY}
+              emptyBoardHint="当前知识库暂无可治理的主张（Claims）；扫描仓库或文档后将自动汇总于此。"
+              onCardClick={(c) => void handleOpenClaimPreview(c)}
+              onMoveItem={handleMoveClaimStage}
+              renderCard={(c) => (
+                <div className="flex flex-col gap-1.5 min-w-0">
+                  <div className="flex items-center gap-1 flex-wrap min-w-0">
+                    <span
+                      data-testid={`kb-claim-topic-${c.claim_id}`}
+                      className="px-1.5 py-0.5 rounded-[var(--r-micro)] bg-[var(--accent-soft)] text-[var(--accent)] text-[10.5px] font-medium truncate max-w-[140px]"
+                      title={c.topic}
+                    >
+                      {c.topic}
+                    </span>
+                    {c.entity_id ? (
+                      <span
+                        data-testid={`kb-claim-entity-${c.claim_id}`}
+                        className="px-1.5 py-0.5 rounded-[var(--r-micro)] bg-[var(--bg-subtle)] border border-[var(--border-subtle)] font-mono text-[10px] text-[var(--ink-secondary)] truncate max-w-[120px]"
+                        title={c.entity_id}
+                      >
+                        {c.entity_id}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="text-[12.5px] text-[var(--ink-primary)] line-clamp-3 leading-relaxed">
+                    {c.text}
+                  </div>
+                  {c.note ? (
+                    <div className="text-[11px] text-[var(--ink-secondary)] line-clamp-1 italic">
+                      注：{c.note}
+                    </div>
+                  ) : null}
+                  <div className="flex items-center justify-between gap-1.5 text-[10.5px] text-[var(--ink-tertiary)]">
+                    <span className="ut-num truncate">
+                      {c.doc_date || c.kb_status}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid={`kb-claim-preview-btn-${c.claim_id}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void handleOpenClaimPreview(c)
+                      }}
+                      className="inline-flex items-center gap-0.5 text-[var(--accent)] hover:underline shrink-0"
+                    >
+                      <Icon name="book" size={10} />
+                      <span>来源预览</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            />
+          )
         ) : loading ? (
           <div className="p-4 text-xs text-[var(--ink-tertiary)] flex items-center gap-2">
             <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse" />
@@ -385,6 +737,69 @@ export function KbWorkbenchPanel() {
           </div>
         )}
       </div>
+
+      {/* Source Artifact Preview & Governance Quick Action Modal */}
+      <ModalSheet
+        open={previewClaim !== null}
+        title={previewClaim ? `主张来源预览 · ${previewClaim.topic}` : '主张来源预览'}
+        subtitle={previewClaim?.entity_id ? `实体：${previewClaim.entity_id}` : undefined}
+        width="640px"
+        onClose={() => setPreviewClaim(null)}
+      >
+        {previewClaim ? (
+          <div data-testid="kb-claim-preview-modal" className="flex flex-col gap-4 text-xs">
+            <div className="p-3.5 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 flex flex-col gap-2">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <span className="px-2 py-0.5 rounded-[var(--r-micro)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium">
+                  {previewClaim.topic}
+                </span>
+                {previewClaim.entity_id ? (
+                  <span className="px-2 py-0.5 rounded-[var(--r-micro)] bg-[var(--bg-surface)] border border-[var(--border-subtle)] font-mono text-[var(--ink-secondary)]">
+                    {previewClaim.entity_id}
+                  </span>
+                ) : null}
+                <span className="px-2 py-0.5 rounded-full bg-[var(--bg-surface)] border border-[var(--border-subtle)] text-[var(--ink-secondary)]">
+                  阶段：{KB_STAGE_LABELS[previewClaim.stage] ?? previewClaim.stage}
+                </span>
+                {previewClaim.doc_date ? (
+                  <span className="ml-auto text-[var(--ink-tertiary)] ut-num">{previewClaim.doc_date}</span>
+                ) : null}
+              </div>
+              <div className="text-[13px] text-[var(--ink-primary)] leading-relaxed whitespace-pre-wrap">
+                {previewClaim.text}
+              </div>
+              {previewClaim.superseded_by ? (
+                <div className="text-[var(--ink-secondary)]">已被替代：{previewClaim.superseded_by}</div>
+              ) : null}
+              {previewClaim.note ? (
+                <div className="text-[var(--ink-secondary)]">备注：{previewClaim.note}</div>
+              ) : null}
+            </div>
+
+            <div className="flex flex-col gap-2">
+              <div className="font-semibold text-[var(--ink-primary)]">关联原件片段预览</div>
+              {previewLoading ? (
+                <div className="p-3 text-[var(--ink-tertiary)] flex items-center gap-2">
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse" />
+                  <span>正在检索来源文档片段…</span>
+                </div>
+              ) : previewErr ? (
+                <div className="p-3 rounded-[var(--r-inset)] bg-[var(--status-danger-bg)] text-[var(--status-danger)]">
+                  {previewErr}
+                </div>
+              ) : previewTree ? (
+                <div className="p-3.5 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-canvas)] max-h-[300px] overflow-y-auto">
+                  <Markdown tree={previewTree} />
+                </div>
+              ) : (
+                <div className="p-3 rounded-[var(--r-inset)] bg-[var(--bg-subtle)]/45 text-[var(--ink-tertiary)]">
+                  未检索到对应原件片段。
+                </div>
+              )}
+            </div>
+          </div>
+        ) : null}
+      </ModalSheet>
 
       {/* Mounted Directories Management (Desktop Bridge) */}
       {localKb ? (
@@ -456,3 +871,4 @@ export function KbWorkbenchPanel() {
     </div>
   )
 }
+

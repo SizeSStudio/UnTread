@@ -5,6 +5,7 @@ import { isComposingKey } from '../../../../shared/src/render/ime.ts'
 import { actions, conn, store, type useConn } from '../../conn/client.ts'
 import { useList } from '../../store/hooks.ts'
 import { fmtBytes, type DraftAttachment } from '../../components/chat/attachments.ts'
+import { FoldedPasteBar, shouldFoldPaste, type FoldedPaste } from '../../components/chat/FoldedPasteChip.tsx'
 import {
   DEFAULT_SLASH_COMMANDS,
   filterSlashCommands,
@@ -253,6 +254,11 @@ export function ChatComposer({
   onSend,
   onOpenSettings,
   specialists = [],
+  foldedPastes = [],
+  onAddFoldedPaste,
+  onRemoveFoldedPaste,
+  onExpandFoldedPaste,
+  onPreviewImage,
 }: {
   taRef: RefObject<HTMLTextAreaElement | null>
   connState: ReturnType<typeof useConn>
@@ -291,6 +297,11 @@ export function ChatComposer({
   onSend: () => void
   onOpenSettings: (pane: SettingsPane) => void
   specialists?: readonly SpecialistProfile[]
+  foldedPastes?: readonly FoldedPaste[]
+  onAddFoldedPaste?: (text: string) => void
+  onRemoveFoldedPaste?: (id: string) => void
+  onExpandFoldedPaste?: (paste: FoldedPaste) => void
+  onPreviewImage?: (img: { src: string; filename: string }) => void
 }) {
   const prefs = usePrefs()
   const matterRecords = useList(store, 'matter')
@@ -407,7 +418,7 @@ export function ChatComposer({
     }
   }, [])
 
-  const canSend = Boolean(draft.trim() || attachments.length > 0)
+  const canSend = Boolean(draft.trim() || attachments.length > 0 || foldedPastes.length > 0)
   const sendTooltip = prefs.sendKey === 'enter' ? '发送 (Enter)' : '发送 (⌘Enter)'
 
   return (
@@ -609,11 +620,19 @@ export function ChatComposer({
                   className="inline-flex items-center gap-2 pl-1.5 pr-2 py-1 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 text-xs max-w-[230px]"
                 >
                   {att.previewDataUrl ? (
-                    <img
-                      src={att.previewDataUrl}
-                      alt={att.name}
-                      className="w-7 h-7 rounded-[var(--r-micro)] object-cover border border-[var(--border-subtle)] shrink-0"
-                    />
+                    <button
+                      type="button"
+                      data-testid={`composer-attachment-preview-${att.id}`}
+                      title={`点击大图查看 ${att.name}`}
+                      onClick={() => onPreviewImage?.({ src: att.previewDataUrl!, filename: att.name })}
+                      className="shrink-0 rounded-[var(--r-micro)] overflow-hidden hover:opacity-90 transition-opacity cursor-zoom-in"
+                    >
+                      <img
+                        src={att.previewDataUrl}
+                        alt={att.name}
+                        className="w-7 h-7 object-cover border border-[var(--border-subtle)] block"
+                      />
+                    </button>
                   ) : (
                     <div className="w-7 h-7 rounded-[var(--r-micro)] bg-[var(--accent-soft)] text-[var(--accent)] flex items-center justify-center shrink-0">
                       <Icon name="file" size={14} />
@@ -634,6 +653,13 @@ export function ChatComposer({
                 </div>
               ))}
             </div>
+          ) : null}
+          {foldedPastes.length > 0 && onRemoveFoldedPaste ? (
+            <FoldedPasteBar
+              pastes={foldedPastes}
+              onRemove={onRemoveFoldedPaste}
+              onExpandToDraft={onExpandFoldedPaste}
+            />
           ) : null}
           <textarea
             ref={taRef}
@@ -666,6 +692,14 @@ export function ChatComposer({
               if (files.length > 0) {
                 e.preventDefault()
                 onAddAttachmentFiles(files)
+                return
+              }
+              if (onAddFoldedPaste) {
+                const pastedText = e.clipboardData?.getData('text/plain') ?? ''
+                if (shouldFoldPaste(pastedText)) {
+                  e.preventDefault()
+                  onAddFoldedPaste(pastedText)
+                }
               }
             }}
             onKeyDown={(e) => {

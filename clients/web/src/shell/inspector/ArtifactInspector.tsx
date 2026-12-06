@@ -3,11 +3,13 @@
 // zero raw HTML sinks, zero external URLs, explicit SVG rejection, and strict URL.revokeObjectURL cleanup.
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { bridge } from '../../../../shared/src/bridge.ts'
-import { pullAndOpenHtml, pullBlob } from '../../../../shared/src/html/pull.ts'
+import { HTML_MAX, pullAndOpenHtml, pullBlob } from '../../../../shared/src/html/pull.ts'
 import { parseMarkdown } from '../../../../shared/src/render/md.ts'
 import { decodeText, shaOf, splitDiff } from '../../../../shared/src/task/diff.ts'
 import { fmtBytes } from '../../components/chat/attachments.ts'
 import { SafeBlobImage } from '../../components/SafeBlobImage.tsx'
+import { ArtifactPreviewModal } from '../../components/widgets/ArtifactPreviewModal.tsx'
+import { InlineWidgetFrame } from '../../components/widgets/InlineWidgetFrame.tsx'
 import { conn } from '../../conn/client.ts'
 import { Icon, type IconName } from '../../lib/icons.tsx'
 import type { ArtifactSelection, InspectorEntitySelection, InspectorSelection } from '../../lib/workbench.ts'
@@ -102,31 +104,31 @@ export function ArtifactInspector({
   const [copied, setCopied] = useState(false)
   const [htmlBusy, setHtmlBusy] = useState(false)
   const [htmlErr, setHtmlErr] = useState<string | null>(null)
+  const [fullscreenOpen, setFullscreenOpen] = useState(false)
   const blobHandleRef = useRef<ManagedBlobUrl | null>(null)
 
   useEffect(() => {
     setCopied(false)
     setHtmlErr(null)
     setHtmlBusy(false)
+    setFullscreenOpen(false)
 
     // Release any previous blob: URL immediately on switch before loading the next artifact.
     blobHandleRef.current?.revoke()
     blobHandleRef.current = null
 
-    if (
-      classification.mode === 'blocked_svg' ||
-      classification.mode === 'html_external' ||
-      classification.mode === 'unsupported'
-    ) {
+    if (classification.mode === 'blocked_svg' || classification.mode === 'unsupported') {
       setState({ status: 'idle' })
       return
     }
 
-    // Fast path for pre-loaded inline text (e.g. TaskInspector expanding an already-pulled diff).
+    const effectiveMaxBytes = classification.mode === 'html_external' ? HTML_MAX : maxBytes
+
+    // Fast path for pre-loaded inline text (e.g. TaskInspector expanding an already-pulled diff or inline HTML).
     if (classification.mode !== 'image' && typeof artifact.inlineText === 'string') {
       const byteLength = new TextEncoder().encode(artifact.inlineText).byteLength
-      if (byteLength > maxBytes) {
-        setState({ status: 'error', error: `内容超过 ${fmtBytes(maxBytes)} 预览上限` })
+      if (byteLength > effectiveMaxBytes) {
+        setState({ status: 'error', error: `内容超过 ${fmtBytes(effectiveMaxBytes)} 预览上限` })
         return
       }
       setState({ status: 'text', text: artifact.inlineText, byteLength })
@@ -134,14 +136,18 @@ export function ArtifactInspector({
     }
 
     if (!blobSha) {
-      setState({ status: 'error', error: '缺少有效的交付物内容引用' })
+      if (classification.mode === 'html_external') {
+        setState({ status: 'idle' })
+      } else {
+        setState({ status: 'error', error: '缺少有效的交付物内容引用' })
+      }
       return
     }
 
-    if (typeof artifact.size === 'number' && artifact.size > maxBytes) {
+    if (typeof artifact.size === 'number' && artifact.size > effectiveMaxBytes) {
       setState({
         status: 'error',
-        error: `文件体积 ${fmtBytes(artifact.size)} 超过 ${fmtBytes(maxBytes)} 右栏预览上限`,
+        error: `文件体积 ${fmtBytes(artifact.size)} 超过 ${fmtBytes(effectiveMaxBytes)} 右栏预览上限`,
       })
       return
     }
@@ -149,7 +155,7 @@ export function ArtifactInspector({
     let alive = true
     setState({ status: 'loading' })
 
-    void pullBlob(blobSha, maxBytes, { request: (m, p, o) => conn.request(m, p, o) }).then((res) => {
+    void pullBlob(blobSha, effectiveMaxBytes, { request: (m, p, o) => conn.request(m, p, o) }).then((res) => {
       if (!alive) return
       if (!res.ok) {
         setState({ status: 'error', error: res.error })
@@ -261,7 +267,7 @@ export function ArtifactInspector({
                       : 'bg-[var(--bg-subtle)] text-[var(--ink-secondary)]'
                   }`}
                 >
-                  {artifactModeLabel(classification)}
+                  {classification.mode === 'html_external' ? 'HTML 隔离预览' : artifactModeLabel(classification)}
                 </span>
                 {normalizedMime ? (
                   <span className="font-mono truncate max-w-[160px]" title={normalizedMime}>
@@ -301,32 +307,81 @@ export function ArtifactInspector({
           </div>
         </div>
       ) : classification.mode === 'html_external' ? (
-        <div
-          data-testid="artifact-html-external"
-          className="p-3.5 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--accent-soft)]/50 flex flex-col gap-2.5 text-xs leading-relaxed"
-        >
-          <div className="flex items-start gap-2.5">
-            <Icon name="external" size={15} className="text-[var(--accent)] shrink-0 mt-0.5" />
-            <div className="min-w-0">
-              <div className="font-medium text-[var(--ink-primary)]">HTML 产物仅限系统浏览器打开</div>
-              <p className="mt-1 text-[var(--ink-secondary)]">{classification.reason}</p>
+        <div data-testid="artifact-html-external" className="flex flex-col gap-2.5 min-w-0">
+          {state.status === 'loading' ? (
+            <div
+              data-testid="artifact-loading"
+              className="py-6 flex items-center justify-center gap-2 text-xs text-[var(--ink-tertiary)]"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse" />
+              <span>正在加载隔离 HTML 预览…</span>
             </div>
-          </div>
-          {blobSha ? (
-            <div className="flex items-center gap-2">
+          ) : state.status === 'text' ? (
+            <InlineWidgetFrame
+              id={`inspector-${artifact.id}`}
+              html={state.text}
+              title={artifact.name}
+              compact
+              maxHeight={640}
+              onExpandFullscreen={() => setFullscreenOpen(true)}
+              className="my-0"
+            />
+          ) : state.status === 'error' ? (
+            <div
+              data-testid="artifact-error"
+              className="p-3 rounded-[var(--r-inset)] border border-[var(--status-danger)]/25 bg-[var(--status-danger-bg)] text-xs text-[var(--status-danger)] flex items-start justify-between gap-2"
+            >
+              <span className="min-w-0 break-words leading-relaxed">{state.error}</span>
               <button
                 type="button"
-                data-testid="artifact-open-html-btn"
-                disabled={htmlBusy}
-                onClick={() => void handleOpenExternalHtml()}
-                className="ut-btn-primary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
+                data-testid="artifact-retry-btn"
+                onClick={() => setAttempt((n) => n + 1)}
+                className="ut-btn-sec px-2 py-1 text-xs shrink-0 text-[var(--ink-primary)]"
               >
-                <Icon name="external" size={12} />
-                <span>{htmlBusy ? '校验中…' : '在系统浏览器打开'}</span>
+                重试
               </button>
             </div>
           ) : null}
+
+          <div className="p-2.5 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-[var(--ink-secondary)]">隔离沙箱预览 · 支持切换联网/离线或系统浏览器打开</span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {state.status === 'text' || blobSha ? (
+                <button
+                  type="button"
+                  data-testid="artifact-html-fullscreen-btn"
+                  onClick={() => setFullscreenOpen(true)}
+                  className="ut-btn-sec px-2.5 py-1 text-xs font-medium"
+                >
+                  展开全屏预览
+                </button>
+              ) : null}
+              {blobSha ? (
+                <button
+                  type="button"
+                  data-testid="artifact-open-html-btn"
+                  disabled={htmlBusy}
+                  onClick={() => void handleOpenExternalHtml()}
+                  className="ut-btn-primary px-2.5 py-1 text-xs font-medium inline-flex items-center gap-1"
+                >
+                  <Icon name="external" size={11} />
+                  <span>{htmlBusy ? '校验中…' : '在系统浏览器打开'}</span>
+                </button>
+              ) : null}
+            </div>
+          </div>
           {htmlErr ? <div className="text-xs text-[var(--status-danger)]">{htmlErr}</div> : null}
+
+          <ArtifactPreviewModal
+            open={fullscreenOpen}
+            onClose={() => setFullscreenOpen(false)}
+            blobHtml={blobSha ? { sha: blobSha, name: artifact.name, size: artifact.size } : null}
+            inlineHtml={
+              !blobSha && state.status === 'text'
+                ? { id: `inspector-${artifact.id}`, title: artifact.name, html: state.text }
+                : null
+            }
+          />
         </div>
       ) : classification.mode === 'unsupported' ? (
         <div

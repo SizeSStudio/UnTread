@@ -1,10 +1,20 @@
-import { useMemo, useRef, useState } from 'react'
+import { Maximize2 } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { ArtifactBundleRes } from '../../../../../protocol/api/artifacts.ts'
 import type { Input, Item } from '../../../../../protocol/api/entities.ts'
 import { bridge } from '../../../../shared/src/bridge.ts'
-import { htmlRefOf, pullAndOpenHtml } from '../../../../shared/src/html/pull.ts'
+import { HTML_MAX, htmlRefOf, pullAndOpenHtml, pullBlob } from '../../../../shared/src/html/pull.ts'
 import { parseMarkdown, StreamingMarkdown } from '../../../../shared/src/render/md.ts'
+import { decodeText } from '../../../../shared/src/task/diff.ts'
 import { actions, conn } from '../../conn/client.ts'
 import { fmtBytes } from '../../components/chat/attachments.ts'
+import { ArtifactPreviewModal } from '../../components/widgets/ArtifactPreviewModal.tsx'
+import { InlineWidgetFrame } from '../../components/widgets/InlineWidgetFrame.tsx'
+import {
+  decodeBase64Utf8,
+  extractArtifactRefFromItem,
+  extractMessageWidgets,
+} from '../../components/widgets/widget-helpers.ts'
 import { Icon } from '../../lib/icons.tsx'
 import { fmtTime } from '../../lib/runtime.tsx'
 import type { InspectorSelection } from '../../lib/workbench.ts'
@@ -30,55 +40,276 @@ export function CopyButton({ text, label = '复制' }: { text: string; label?: s
   )
 }
 
-export function HtmlArtifactBar({ item }: { item: Item }) {
+export function HtmlArtifactBar({
+  item,
+  onSelect,
+  defaultExpanded = false,
+}: {
+  item: Item
+  onSelect?: (sel: InspectorSelection) => void
+  defaultExpanded?: boolean
+}) {
+  const htmlRef = useMemo(() => htmlRefOf(item.body), [item.body])
+  const artifactRef = useMemo(() => extractArtifactRefFromItem(item.body), [item.body])
+
+  const [expanded, setExpanded] = useState(defaultExpanded)
+  const [fullscreenOpen, setFullscreenOpen] = useState(false)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewHtml, setPreviewHtml] = useState<string | null>(null)
+  const [previewErr, setPreviewErr] = useState<string | null>(null)
+  const [previewAttempt, setPreviewAttempt] = useState(0)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
-  const htmlRef = useMemo(() => htmlRefOf(item.body), [item.body])
-  if (!htmlRef) return null
+
+  const displayName = artifactRef?.title || artifactRef?.name || htmlRef?.name || ''
+  const displaySize = artifactRef?.size ?? htmlRef?.size
+  const blobSha = htmlRef?.sha ?? artifactRef?.blobSha ?? null
+  const artifactId = artifactRef?.artifactId ?? null
+
+  useEffect(() => {
+    setPreviewHtml(null)
+    setPreviewErr(null)
+    setPreviewLoading(false)
+  }, [item.id, blobSha, artifactId])
+
+  useEffect(() => {
+    if (!expanded || previewHtml !== null) return
+    if (!artifactId && !blobSha) return
+    let alive = true
+    setPreviewLoading(true)
+    setPreviewErr(null)
+
+    const load = async () => {
+      try {
+        if (artifactId) {
+          const res = await conn.request('GET', `/api/v1/artifacts/${encodeURIComponent(artifactId)}/bundle`)
+          if (!alive) return
+          if (res.status === 200) {
+            const parsed = ArtifactBundleRes.safeParse(res.body)
+            if (parsed.success) {
+              const entryFile = parsed.data.files.find((f) => f.path === parsed.data.entry) ?? parsed.data.files[0]
+              const html = parsed.data.html ?? (entryFile ? decodeBase64Utf8(entryFile.data_b64) : '')
+              if (html) {
+                setPreviewHtml(html)
+                setPreviewLoading(false)
+                return
+              }
+            }
+          }
+        }
+        if (blobSha) {
+          const pulled = await pullBlob(blobSha, HTML_MAX, {
+            request: (m, p, o) => conn.request(m, p, o),
+          })
+          if (!alive) return
+          if (!pulled.ok) throw new Error(pulled.error)
+          setPreviewHtml(decodeText(pulled.bytes))
+          setPreviewLoading(false)
+          return
+        }
+        throw new Error('暂无法拉取该 HTML 产物内容')
+      } catch (e) {
+        if (!alive) return
+        setPreviewErr(e instanceof Error ? e.message : '加载预览失败')
+        setPreviewLoading(false)
+      }
+    }
+
+    void load()
+    return () => {
+      alive = false
+    }
+  }, [expanded, previewHtml, artifactId, blobSha, previewAttempt])
+
+  if (!htmlRef && !artifactRef) return null
 
   const openHtml = async () => {
+    if (!blobSha || busy) return
     setBusy(true)
     setErr(null)
-    const r = await pullAndOpenHtml(htmlRef, {
-      request: (m, p, o) => conn.request(m, p, o),
-      open: bridge?.html?.open,
-    })
+    const r = await pullAndOpenHtml(
+      { sha: blobSha, name: displayName || 'artifact.html', size: displaySize ?? 0 },
+      {
+        request: (m, p, o) => conn.request(m, p, o),
+        open: bridge?.html?.open,
+      },
+    )
     setBusy(false)
     if (!r.ok) setErr(r.error)
   }
 
   return (
-    <div className="my-1.5 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--accent-soft)]/50 overflow-hidden">
-      <div className="px-3 py-2 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-xs min-w-0">
-          <Icon name="external" size={13} className="text-[var(--accent)]" />
-          <span className="truncate font-medium text-[var(--ink-primary)]">{htmlRef.name}</span>
+    <div
+      data-testid={`html-artifact-bar-${item.id}`}
+      className="my-2 rounded-[var(--r-card)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-sm)] overflow-hidden"
+    >
+      <div className="px-3 py-2 bg-[var(--accent-soft)]/45 flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2 text-xs min-w-0 flex-1">
+          <Icon name="sparkle" size={13} className="text-[var(--accent)] shrink-0" />
+          <span className="truncate font-medium text-[var(--ink-primary)]" title={displayName}>
+            {displayName}
+          </span>
+          {artifactRef?.version ? (
+            <span className="px-1.5 py-0.5 rounded-[var(--r-micro)] bg-[var(--bg-surface)] text-[11px] text-[var(--ink-secondary)] ut-num shrink-0">
+              v{artifactRef.version}
+            </span>
+          ) : null}
+          {typeof displaySize === 'number' && displaySize > 0 ? (
+            <span className="text-[11px] text-[var(--ink-tertiary)] ut-num shrink-0">
+              {fmtBytes(displaySize)}
+            </span>
+          ) : null}
         </div>
-        <button type="button" disabled={busy} onClick={() => void openHtml()} className="ut-btn-primary px-2.5 py-1 text-xs shrink-0">
-          {busy ? '校验中…' : '在浏览器打开'}
-        </button>
+
+        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+          <button
+            type="button"
+            data-testid="html-artifact-toggle-preview"
+            onClick={() => setExpanded((v) => !v)}
+            className="ut-btn-sec px-2 py-1 text-xs inline-flex items-center gap-1"
+          >
+            <Icon name={expanded ? 'chevronDown' : 'chevron'} size={11} />
+            <span>{expanded ? '收起预览' : '展开预览'}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="html-artifact-fullscreen-btn"
+            onClick={() => setFullscreenOpen(true)}
+            className="ut-btn-primary px-2.5 py-1 text-xs inline-flex items-center gap-1"
+          >
+            <Maximize2 size={11} />
+            <span>全屏预览</span>
+          </button>
+
+          {onSelect && blobSha ? (
+            <button
+              type="button"
+              data-testid="html-artifact-inspect-btn"
+              onClick={() =>
+                onSelect({
+                  kind: 'artifact',
+                  id: `html:${item.id}`,
+                  name: displayName || 'artifact.html',
+                  mime: 'text/html',
+                  size: displaySize,
+                  blobRef: `blob:${blobSha}`,
+                  contentKind: 'html',
+                })
+              }
+              className="ut-btn-ghost px-2 py-1 text-xs"
+            >
+              右栏打开
+            </button>
+          ) : null}
+
+          {blobSha ? (
+            <button
+              type="button"
+              data-testid="html-artifact-open-external"
+              disabled={busy}
+              onClick={() => void openHtml()}
+              className="ut-btn-ghost px-2 py-1 text-xs inline-flex items-center gap-1"
+              title="在系统默认浏览器中打开"
+            >
+              <Icon name="external" size={11} />
+              <span>{busy ? '校验中…' : '系统浏览器'}</span>
+            </button>
+          ) : null}
+        </div>
       </div>
-      {err ? <div className="px-3 pb-1.5 text-xs text-[var(--status-danger)]">{err}</div> : null}
+
+      {err ? <div className="px-3 py-1.5 text-xs text-[var(--status-danger)]">{err}</div> : null}
+
+      {expanded ? (
+        <div data-testid="html-artifact-inline-preview" className="p-2.5 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55">
+          {previewLoading ? (
+            <div className="py-5 flex items-center justify-center gap-2 text-xs text-[var(--ink-tertiary)]">
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse" />
+              <span>正在拉取 HTML 产物…</span>
+            </div>
+          ) : previewErr ? (
+            <div className="p-2.5 rounded-[var(--r-inset)] border border-[var(--status-danger)]/25 bg-[var(--status-danger-bg)] text-xs text-[var(--status-danger)] flex items-center justify-between gap-2">
+              <span className="truncate">{previewErr}</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setPreviewErr(null)
+                  setPreviewHtml(null)
+                  setPreviewAttempt((n) => n + 1)
+                }}
+                className="ut-btn-sec px-2 py-0.5 text-xs shrink-0 text-[var(--ink-primary)]"
+              >
+                重试
+              </button>
+            </div>
+          ) : previewHtml ? (
+            <InlineWidgetFrame
+              id={`bar-${item.id}`}
+              html={previewHtml}
+              title={displayName || 'HTML 预览'}
+              initialAllowNetwork={artifactRef?.allowNetwork ?? true}
+              maxHeight={680}
+              onExpandFullscreen={() => setFullscreenOpen(true)}
+              className="my-0"
+            />
+          ) : null}
+        </div>
+      ) : null}
+
+      <ArtifactPreviewModal
+        open={fullscreenOpen}
+        onClose={() => setFullscreenOpen(false)}
+        artifactId={artifactId}
+        blobHtml={!artifactId && blobSha ? { sha: blobSha, name: displayName || 'artifact.html', size: displaySize } : null}
+        inlineHtml={!artifactId && !blobSha && previewHtml ? { id: `bar-${item.id}`, title: displayName || 'HTML 预览', html: previewHtml } : null}
+      />
     </div>
   )
 }
 
-export function AssistantMessage({ item }: { item: Item }) {
+export function AssistantMessage({
+  item,
+  onSendPrompt,
+  onSelect,
+}: {
+  item: Item
+  onSendPrompt?: (text: string) => void
+  onSelect?: (sel: InspectorSelection) => void
+}) {
   const rawText = useMemo(() => {
     const b = item.body as { text?: unknown; preview?: unknown } | null
     if (typeof b?.text === 'string') return b.text
     if (typeof b?.preview === 'string') return b.preview
     return ''
   }, [item.body])
-  const tree = useMemo(() => parseMarkdown(rawText), [rawText])
+  const extracted = useMemo(() => extractMessageWidgets(item), [item])
+  const tree = useMemo(() => parseMarkdown(extracted.markdown), [extracted.markdown])
+  const hasHtmlArtifact = useMemo(
+    () => Boolean(htmlRefOf(item.body) || extractArtifactRefFromItem(item.body)),
+    [item.body],
+  )
 
   return (
     <article data-testid={`msg-assistant-${item.id}`} className="group pt-1">
-      <div data-testid="assistant-body" className="min-w-0 leading-[1.7]">
-        <Markdown tree={tree} />
-      </div>
+      {extracted.markdown ? (
+        <div data-testid="assistant-body" className="min-w-0 leading-[1.7]">
+          <Markdown tree={tree} />
+        </div>
+      ) : null}
+      {extracted.widgets.map((widget) => (
+        <InlineWidgetFrame
+          key={widget.id}
+          id={widget.id}
+          html={widget.html}
+          title={widget.title}
+          initialAllowNetwork={widget.allowNetwork}
+          onSendPrompt={onSendPrompt}
+        />
+      ))}
+      {hasHtmlArtifact ? <HtmlArtifactBar item={item} onSelect={onSelect} /> : null}
       <div className="h-7 flex items-center gap-2 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
-        <CopyButton text={rawText} />
+        <CopyButton text={rawText || extracted.widgets.map((w) => w.html).join('\n\n')} />
         <span className="text-xs text-[var(--ink-tertiary)] ut-num">{fmtTime(item.ts)}</span>
       </div>
     </article>

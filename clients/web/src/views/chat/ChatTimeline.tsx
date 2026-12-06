@@ -8,6 +8,7 @@ import { conn } from '../../conn/client.ts'
 import { ApprovalCard } from '../../components/ApprovalCard.tsx'
 import { TaskStatusCapsule } from '../../components/TaskStatusCapsule.tsx'
 import { TaskStepsCard } from '../../components/TaskStepsCard.tsx'
+import { QuoteSelectionOverlay } from '../../components/chat/QuoteSelectionOverlay.tsx'
 import { ToolActionsGroup } from '../../components/chat/ToolActionsGroup.tsx'
 import { formatThinkingElapsed } from '../../lib/chat-ergonomics.ts'
 import {
@@ -23,7 +24,12 @@ import {
 import { BrandMark, Icon } from '../../lib/icons.tsx'
 import { capsuleStage, displayExecutorHost, isLocalOnlyNodes } from '../../lib/task-capsule.ts'
 import { buildTimelineSegments, type ChatTimelineSegment } from '../../lib/task-steps.ts'
-import type { InspectorSelection, SettingsPane } from '../../lib/workbench.ts'
+import {
+  isSafeLightboxSrc,
+  type FailedSendItem,
+  type InspectorSelection,
+  type SettingsPane,
+} from '../../lib/workbench.ts'
 import { AssistantMessage, CopyButton, HtmlArtifactBar, LiveStreamBubble, UserMessage } from './ChatMessageItems.tsx'
 
 const STARTERS = [
@@ -49,6 +55,13 @@ export type ChatTimelineProps = {
   scrollToBottomSeq?: number
   missingModels: boolean
   missingProfile: boolean
+  failedSends?: readonly FailedSendItem[]
+  onRetryFailedSend?: (item: FailedSendItem) => void
+  onEditFailedSend?: (item: FailedSendItem) => void
+  onDiscardFailedSend?: (id: string) => void
+  onQuoteText?: (selectedText: string) => void
+  onPrefillPrompt?: (text: string) => void
+  onPreviewImage?: (img: { src: string; filename: string }) => void
   onLoadOlder: () => void
   onSend: (text: string) => void
   onSelect: (sel: InspectorSelection) => void
@@ -90,6 +103,13 @@ function ChatTimelineViewport({
   scrollToBottomSeq = 0,
   missingModels,
   missingProfile,
+  failedSends = [],
+  onRetryFailedSend,
+  onEditFailedSend,
+  onDiscardFailedSend,
+  onQuoteText,
+  onPrefillPrompt,
+  onPreviewImage,
   onLoadOlder,
   onSend,
   onSelect,
@@ -131,8 +151,10 @@ function ChatTimelineViewport({
     escapedFromLock,
   } = useStickToBottom(TIMELINE_STICK_OPTIONS)
 
+  const timelineContainerRef = useRef<HTMLDivElement | null>(null)
   const bindScrollRef = useCallback(
     (node: HTMLDivElement | null) => {
+      timelineContainerRef.current = node
       scrollRef(node)
     },
     [scrollRef],
@@ -364,7 +386,7 @@ function ChatTimelineViewport({
   // one-line composer, used until it has measured itself.
   const bottomPadStyle = { paddingBottom: 'max(10rem, calc(var(--composer-h, 0px) + 1rem))' }
   const scrollPillStyle = { bottom: 'calc(var(--composer-h, 9rem) + 0.5rem)' }
-  const isEmpty = rows.length === 0 && live.length === 0
+  const isEmpty = rows.length === 0 && live.length === 0 && failedSends.length === 0
 
   const renderSegment = (seg: ChatTimelineSegment) => {
     if (seg.kind === 'plan') {
@@ -473,7 +495,7 @@ function ChatTimelineViewport({
           </div>
         )
       }
-      return <AssistantMessage item={it} />
+      return <AssistantMessage item={it} onSendPrompt={onPrefillPrompt} onSelect={onSelect} />
     }
     if (row.entity === 'approval') {
       const a = row.rec.data as Approval
@@ -495,6 +517,12 @@ function ChatTimelineViewport({
       <div
         ref={bindScrollRef}
         data-testid="chat-timeline-scroll"
+        onClick={(e) => {
+          if (!onPreviewImage) return
+          if (e.target instanceof HTMLImageElement && isSafeLightboxSrc(e.target.src)) {
+            onPreviewImage({ src: e.target.src, filename: e.target.alt || '图片' })
+          }
+        }}
         className="relative flex-1 overflow-y-auto px-5"
       >
         {/* Keep vertical padding inside a child of contentRef so composer-height padding changes
@@ -578,6 +606,64 @@ function ChatTimelineViewport({
               </div>
             ) : null}
 
+            {/* Inline failed optimistic message recovery: 重试 | 放回编辑 | 丢弃 */}
+            {failedSends.map((item) => (
+              <div
+                key={item.id}
+                data-testid={`failed-send-${item.id}`}
+                className="flex flex-col items-end mt-2 mb-3"
+              >
+                <div
+                  style={{
+                    background: 'var(--user-bubble-bg)',
+                    color: 'var(--user-bubble-ink)',
+                  }}
+                  className="max-w-[78%] min-w-0 px-4 py-2.5 rounded-[18px] rounded-br-md border border-[var(--status-danger)]/45 text-chat leading-[1.6] whitespace-pre-wrap break-words select-text opacity-85"
+                >
+                  {item.text}
+                </div>
+                <div
+                  role="alert"
+                  data-testid={`failed-send-actions-${item.id}`}
+                  className="mt-1 flex items-center justify-end flex-wrap gap-2 text-xs"
+                >
+                  <span className="text-[var(--status-danger)] max-w-[360px] truncate" title={item.error}>
+                    发送失败：{item.error}
+                  </span>
+                  {onRetryFailedSend ? (
+                    <button
+                      type="button"
+                      data-testid={`failed-send-retry-${item.id}`}
+                      onClick={() => onRetryFailedSend(item)}
+                      className="text-[var(--ink-primary)] underline underline-offset-2 hover:text-[var(--accent)]"
+                    >
+                      重试
+                    </button>
+                  ) : null}
+                  {onEditFailedSend ? (
+                    <button
+                      type="button"
+                      data-testid={`failed-send-edit-${item.id}`}
+                      onClick={() => onEditFailedSend(item)}
+                      className="text-[var(--ink-primary)] underline underline-offset-2 hover:text-[var(--accent)]"
+                    >
+                      放回编辑
+                    </button>
+                  ) : null}
+                  {onDiscardFailedSend ? (
+                    <button
+                      type="button"
+                      data-testid={`failed-send-discard-${item.id}`}
+                      onClick={() => onDiscardFailedSend(item.id)}
+                      className="text-[var(--ink-tertiary)] underline underline-offset-2 hover:text-[var(--status-danger)]"
+                    >
+                      丢弃
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+
             {!hasTimelinePlan && taskSteps && taskSteps.length > 0 ? (
               <TaskStepsCard
                 steps={taskSteps}
@@ -652,6 +738,11 @@ function ChatTimelineViewport({
           </div>
         </div>
       </div>
+
+      {/* Floating Quote Selection Overlay */}
+      {onQuoteText ? (
+        <QuoteSelectionOverlay containerRef={timelineContainerRef} onQuote={onQuoteText} />
+      ) : null}
 
       {/* Floating Scroll-to-Bottom Pill */}
       {!isAtBottom ? (
