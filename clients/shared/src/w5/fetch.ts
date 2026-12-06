@@ -3,11 +3,17 @@
 // doesn't fit the schema is refused rather than shown half-understood. Plain TS (tests).
 import type { z } from "zod";
 import type { Res, Req } from "../../../../protocol/frames.ts";
+import { CitiesRes, LensPreviewRes, MirrorRes, type LensPreviewReq } from "../../../../protocol/api/ledgers.ts";
 import type { EntityName, Store } from "../store/store.ts";
 
 export interface ReadConn {
   readonly live: boolean;
   request(method: Req["method"], path: string, opts?: { query?: Record<string, string> }): Promise<Res>;
+}
+
+export interface PostConn {
+  readonly live: boolean;
+  request(method: Req["method"], path: string, opts?: { body?: unknown }): Promise<Res>;
 }
 
 export type Got<T> = { ok: true; data: T } | { ok: false; status: number; error: string };
@@ -38,8 +44,8 @@ export function intoStore(store: Store, entity: EntityName, rows: readonly unkno
   for (const r of rows) store.current(entity, r, seq);
 }
 
-/** A POST that writes nothing (imports/preview, config form/preview): no client_op_id, not in WRITES. */
-export async function postParsed<S extends z.ZodType>(conn: ReadConn & { request(method: Req["method"], path: string, opts?: { body?: unknown }): Promise<Res> }, path: string, body: unknown, schema: S): Promise<Got<z.infer<S>>> {
+/** A POST that writes nothing (imports/preview, config form/preview, lenses/preview): no client_op_id, not in WRITES. */
+export async function postParsed<S extends z.ZodType>(conn: PostConn, path: string, body: unknown, schema: S): Promise<Got<z.infer<S>>> {
   if (!conn.live) return { ok: false, status: 0, error: "没连上主" };
   let res: Res;
   try { res = await conn.request("POST", path, { body }); } catch { return { ok: false, status: 0, error: "断了" }; }
@@ -49,4 +55,28 @@ export async function postParsed<S extends z.ZodType>(conn: ReadConn & { request
   }
   const p = schema.safeParse(res.body);
   return p.success ? { ok: true, data: p.data } : { ok: false, status: 200, error: "主回的和协议对不上" };
+}
+
+/** POST /api/v1/lenses/preview — instant deterministic chart preview (writes nothing). */
+export function previewLens(
+  conn: PostConn,
+  req: z.input<typeof LensPreviewReq>,
+): Promise<Got<z.infer<typeof LensPreviewRes>>> {
+  return postParsed(conn, "/api/v1/lenses/preview", req, LensPreviewRes);
+}
+
+/** GET /api/v1/lenses/cities — lookup birth cities and traditional shichen options. */
+export function fetchCities(
+  conn: ReadConn,
+  query?: string | { q?: string; limit?: number },
+): Promise<Got<z.infer<typeof CitiesRes>>> {
+  const q = typeof query === "string"
+    ? (query.trim() ? { q: query.trim() } : undefined)
+    : query;
+  return getParsed(conn, "/api/v1/lenses/cities", CitiesRes, q);
+}
+
+/** GET /api/v1/lenses/mirror — fetch First-Impression Mirror hypotheses and natal charts. */
+export function fetchMirror(conn: ReadConn): Promise<Got<z.infer<typeof MirrorRes>>> {
+  return getParsed(conn, "/api/v1/lenses/mirror", MirrorRes);
 }

@@ -15,7 +15,7 @@ export const lineKind = pick({
   outlook: "前瞻", revisit: "回看", review: "复盘",
 });
 export const horizonName = pick({ day: "今天", week: "这周", month: "这个月", matter: "这件事" });
-export const feelingName = pick({ resonant: "说中了", neutral: "一般", not_yet: "还没到" });
+export const feelingName = pick({ resonant: "说中了", neutral: "一般", not_yet: "还没到", not_quite: "不太像" });
 export const selfStatus = pick({ candidate: "候选", endorsed: "认", seeing_off: "送一程", faded: "淡了", let_go: "放下了", dropped: "不是我" });
 export const selfKind = pick({ habit: "习气", rhythm: "节律" });
 export const sideName = pick({ drain: "耗", nourish: "养" });
@@ -29,6 +29,25 @@ export const proposalStatus = pick({
   expired: "过期", superseded: "被新的换掉", conflict: "冲突",
 });
 export const readingStatus = pick({ queued: "排着", running: "在看", done: "好了", failed: "没成" });
+export const lensName = pick({ bazi: "八字", ziwei: "紫微", liuyao: "六爻", agent: "只看事实" });
+const LENS_METHODS: Record<string, Record<string, string>> = {
+  bazi: { natal: "四柱本命", year: "流年运势", month: "流月运势", day: "日运", liunian: "流年运势", liuyue: "流月运势" },
+  ziwei: { natal: "本命盘", year: "流年盘", month: "流月盘", zhanbu: "紫占" },
+  liuyao: { cast: "观象系辞", day: "日运", week: "周运", month: "月运" },
+};
+const GENERIC_LENS_METHODS: Record<string, string> = {
+  natal: "本命盘", zhanbu: "紫占", cast: "观象系辞", day: "日运", week: "周运", month: "月运", year: "流年",
+};
+export function lensMethodName(lens: string | null | undefined, method: string | null | undefined): string {
+  if (!method) return "";
+  if (lens && LENS_METHODS[lens]?.[method]) return LENS_METHODS[lens]![method]!;
+  return GENERIC_LENS_METHODS[method] ?? method;
+}
+export const castMethodName = pick({ coins: "三钱法", dayan: "大衍筮法", time: "时间起卦", random: "随机起卦" });
+export const interpretationModeLabel = pick({ offline_llm: "离线深度解读", local_engine: "本地排盘初解" });
+export const sourceSlotName = pick({
+  ai: "模型判断", lens: "镜头视角", facts: "客观事实", body: "身体信号", others: "他人反馈", mine: "我的直觉",
+});
 export const reviewKind = pick({ day: "日", week: "周", month: "月", matter: "事收" });
 export const bodyKind = pick({ daily_summary: "日汇总", checkup: "体检", symptom: "不舒服", note: "感受" });
 export const bodySource = pick({ owner_chat: "我说的", upload: "上传的", device_sync: "Health Connect" });

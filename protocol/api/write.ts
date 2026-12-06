@@ -215,7 +215,7 @@ export const WRITES: Readonly<Record<string, { kind: WriteKind; locked?: true }>
   "POST /api/v1/tasks/:id/cancel": { kind: "confirmed" },
   "POST /api/v1/tasks/:id/move": { kind: "confirmed" },
   "POST /api/v1/nodes/:id/worktrees/cleanup": { kind: "confirmed" },
-  // W5 读参觉改 (bodies in api/ledgers.ts). Previews (imports/preview, config form/preview) write nothing: not here.
+  // W5 读参觉改 (bodies in api/ledgers.ts). Previews (imports/preview, config form/preview, lenses/preview) write nothing: not here.
   "PATCH /api/v1/events/:id": { kind: "optimistic" },
   "POST /api/v1/matters/:id/regroup": { kind: "confirmed" },
   "POST /api/v1/matters": { kind: "confirmed" },
@@ -249,8 +249,10 @@ export const WRITES: Readonly<Record<string, { kind: WriteKind; locked?: true }>
   "POST /api/v1/self/page/rollback": { kind: "confirmed" },
   "PUT /api/v1/self/profile": { kind: "locked", locked: true },
   "POST /api/v1/self/profile/rollback": { kind: "confirmed" },
+  "POST /api/v1/lenses/mirror/feedback": { kind: "confirmed" },
   "POST /api/v1/readings": { kind: "confirmed" },
   "POST /api/v1/readings/:id/revisits": { kind: "optimistic" },
+  "POST /api/v1/crosschecks": { kind: "confirmed" },
   "POST /api/v1/crosschecks/:id/revisit": { kind: "optimistic" },
   "POST /api/v1/outlooks/:id/revisits": { kind: "optimistic" },
   "POST /api/v1/suggestions/:id/act": { kind: "confirmed" },

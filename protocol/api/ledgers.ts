@@ -11,7 +11,7 @@
 //              `route`, dismissals by `kind`, persons by `circle` (04 §8 notes).
 import { z } from "zod";
 import {
-  Body, Crosscheck, Event, Matter, MatterBoardStage, MatterOp, Note, Outlook, Proposal, Reading, Review, SelfItem, Suggestion, Tidy, Timer,
+  BaziChartData, Body, ChartData, Crosscheck, Event, Matter, MatterBoardStage, MatterOp, Note, Outlook, Proposal, Reading, Review, SelfItem, Suggestion, Tidy, Timer, ZiweiChartData,
 } from "./entities.ts";
 export { MatterBoardStage };
 import { Ease } from "./push.ts";
@@ -42,10 +42,25 @@ export const PRIVACY: Readonly<Record<string, Privacy>> = {
   // read views that aren't entities
   timeline: "personal", person: "row", graph: "row", self_page: "owner", chart: "owner", profile: "owner",
   practice: "owner", disagreement: "owner", morning: "owner", dismissal: "row", import: "personal",
-  matter_timeline: "row",
+  matter_timeline: "row", mirror: "owner", lens_preview: "owner",
 };
 
 // ── 今天: the morning brief and what goes with it (§触1.1, §觉2, §寸6) ────────────────────────────────────────────
+
+/** A reading claim whose revisit_at date is due (or overdue) and awaiting owner reflection. */
+export const DueRevisit = z.object({
+  reading_id: z.string(),
+  lens: z.string(),
+  method: z.string(),
+  question: z.string().nullable().optional(),
+  claim_idx: z.number(),
+  claim: z.string(),
+  revisit_at: z.string(),
+  look_for: z.string().nullable().optional(),
+  frozen_hash: z.string().nullable().optional(),
+  created_ts: z.string(),
+});
+export type DueRevisit = z.infer<typeof DueRevisit>;
 
 /**
  * GET /api/v1/morning?date= (default today, local). The brief itself is a run in the main lane (its items are in
@@ -71,6 +86,8 @@ export const MorningRes = z.object({
   suggestions_new: int.nonnegative(),
   /** follow-ups due today */
   timers: z.array(Timer),
+  /** reading claims due for revisit today or overdue */
+  due_revisits: z.array(DueRevisit).optional(),
 });
 export type MorningRes = z.infer<typeof MorningRes>;
 
@@ -544,7 +561,17 @@ export const Lens = z.object({
   id: z.string(), name: text, on: z.boolean(), needs_birth: z.boolean(), methods: z.array(z.string()),
   /** missing birth info, script not installed… */
   unavailable: text.nullable(),
+  /** true when backed by UnTread's built-in deterministic engine */
+  builtin: z.boolean().optional(),
+  /** structured metadata for each supported method */
+  methods_meta: z.array(z.object({
+    id: z.string(),
+    label: z.string(),
+    needs_birth: z.boolean().optional(),
+    description: z.string().optional(),
+  })).optional(),
 });
+export type Lens = z.infer<typeof Lens>;
 export const LensExecutorStatus = z.object({
   configured: z.string(),
   active: z.string().nullable(),
@@ -558,6 +585,88 @@ export const LensesRes = z.object({
   executor: LensExecutorStatus.optional(),
 });
 export type LensesRes = z.infer<typeof LensesRes>;
+
+/** POST /api/v1/lenses/preview — instant deterministic chart preview (writes nothing). */
+export const LensPreviewReq = z.object({
+  lens: z.string(),
+  method: z.string().optional(),
+  cast_method: z.string().optional(),
+  question: z.string().optional(),
+  target_date: z.string().optional(),
+  birth: z.record(z.string(), z.unknown()).optional(),
+});
+export type LensPreviewReq = z.infer<typeof LensPreviewReq>;
+export const LensPreviewRes = z.object({
+  lens: z.string(),
+  method: z.string(),
+  chart_data: ChartData,
+  chart_text: z.string(),
+  summary: z.string().optional(),
+});
+export type LensPreviewRes = z.infer<typeof LensPreviewRes>;
+
+/** GET /api/v1/lenses/cities?q=&limit= — birth city longitude/timezone lookup and traditional shichen options. */
+export const CitiesQuery = z.object({
+  q: z.string().max(100).optional(),
+  limit: uint.optional(),
+});
+export type CitiesQuery = z.infer<typeof CitiesQuery>;
+export const CityItem = z.object({
+  name: z.string(),
+  province: z.string().optional(),
+  lon: z.number(),
+  tz: z.number().optional(),
+});
+export type CityItem = z.infer<typeof CityItem>;
+export const CitiesRes = z.object({
+  cities: z.array(CityItem),
+  shichen: z.array(z.object({
+    id: z.string(),
+    label: z.string(),
+    range: z.string(),
+    midpoint: z.string(),
+  })),
+});
+export type CitiesRes = z.infer<typeof CitiesRes>;
+
+/** GET /api/v1/lenses/mirror — First-Impression Mirror (初识镜像) hypotheses from natal charts. */
+export const MirrorHypothesis = z.object({
+  id: z.string(),
+  index: z.number(),
+  title: z.string(),
+  body: z.string(),
+  source_cue: z.string(),
+  feedback: z.string().optional(),
+  owner_note: z.string().optional(),
+});
+export type MirrorHypothesis = z.infer<typeof MirrorHypothesis>;
+export const MirrorRes = z.object({
+  birth_ready: z.boolean(),
+  bazi: BaziChartData.optional(),
+  ziwei: ZiweiChartData.optional(),
+  hypotheses: z.array(MirrorHypothesis),
+  intro: z.string().optional(),
+  reading_id: z.string().optional(),
+  voice_ready: z.boolean().optional(),
+});
+export type MirrorRes = z.infer<typeof MirrorRes>;
+
+/** POST /api/v1/lenses/mirror/feedback — record owner resonance on a First-Impression Mirror hypothesis. */
+export const MirrorFeedbackReq = z.object({
+  hypothesis_id: z.string(),
+  hypothesis_text: z.string(),
+  feeling: z.enum(["resonant", "not_quite"]),
+  note: z.string().optional(),
+  reading_id: z.string().optional(),
+  seed_self: z.boolean().optional(),
+});
+export type MirrorFeedbackReq = z.infer<typeof MirrorFeedbackReq>;
+export const MirrorFeedbackRes = z.object({
+  ok: z.boolean(),
+  self_item_id: z.string().optional(),
+  revisit_id: z.string().optional(),
+});
+export type MirrorFeedbackRes = z.infer<typeof MirrorFeedbackRes>;
 
 // ── 参: readings, crosschecks, disagreements (§参1, §参2, §进3.1) ────────────────────────────────────────────────
 
@@ -574,7 +683,16 @@ export const ReadingAskReq = z.object({
   horizon: z.enum(["day", "week", "month", "matter"]).optional(),
   matter_id: z.number().int().positive().optional(),
   method: z.string().max(40).optional(),
+  /** liuyao casting method: coins | dayan | time | random */
+  cast_method: z.string().optional(),
+  /** interpretation mode: auto | llm | instant */
+  mode: z.string().optional(),
+  /** optional target revisit date */
+  revisit_at: z.string().optional(),
+  /** reason for re-casting/re-reading on the same matter or period */
+  changed_because: z.string().optional(),
 });
+export type ReadingAskReq = z.infer<typeof ReadingAskReq>;
 /** POST /api/v1/readings/:id/revisits — looking back: the whole reading, or claim `claim_idx`. Append-only. */
 export const RevisitReq = z.object({
   claim_idx: z.number().int().nonnegative().nullable().optional(),
@@ -586,6 +704,20 @@ export const RevisitReq = z.object({
 export const CrosschecksQuery = z.object({ kind: z.string().max(20).optional(), matter_id: uint.optional(), before: uint.optional() });
 export const CrosschecksRes = z.object({ seq, crosschecks: z.array(Crosscheck), next_before: z.string().nullable() });
 export const CrosscheckRes = z.object({ seq, crosscheck: Crosscheck });
+/** POST /api/v1/crosschecks — create a frozen side-by-side crosscheck from lens + facts in the UI. */
+export const CrosscheckCreateReq = z.object({
+  kind: z.string().optional(),
+  question: z.string(),
+  matter_id: z.string().optional(),
+  reading_id: z.string().optional(),
+  facts_summary: z.string(),
+  lens_summary: z.string().optional(),
+  agreements: z.string().optional(),
+  divergences: z.string().optional(),
+  blind_spots: z.string().optional(),
+  suggestion: z.string().optional(),
+});
+export type CrosscheckCreateReq = z.infer<typeof CrosscheckCreateReq>;
 /** POST /api/v1/crosschecks/:id/revisit — my feeling and words; the frozen part doesn't change. */
 export const CrosscheckRevisitReq = z.object({
   feeling: z.enum(["resonant", "neutral", "not_yet"]),
