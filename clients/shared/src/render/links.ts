@@ -12,7 +12,8 @@ export type LinkVerdict = {
 
 function hostOf(s: string): string | null {
   const t = s.trim()
-  const withScheme = /^[a-z][a-z0-9+.-]*:/i.test(t) ? t : `https://${t}`
+  // Require `://` so bare `host:port` isn't misparsed as a custom URL scheme (e.g. `good.com:` with empty hostname).
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(t) ? t : `https://${t}`
   try {
     const u = new URL(withScheme)
     return u.hostname ? u.hostname.toLowerCase() : null
@@ -21,7 +22,8 @@ function hostOf(s: string): string | null {
   }
 }
 
-const looksLikeAddress = (s: string) => /^\s*([a-z][a-z0-9+.-]*:\/\/)?[a-z0-9-]+(\.[a-z0-9-]+)+(\/\S*)?\s*$/i.test(s)
+const looksLikeAddress = (s: string) =>
+  /^\s*([a-z][a-z0-9+.-]*:\/\/)?[a-z0-9-]+(\.[a-z0-9-]+)+(:\d{1,5})?([/?#]\S*)?\s*$/i.test(s)
 
 export function classifyLink(href: string, text?: string): LinkVerdict {
   let u: URL

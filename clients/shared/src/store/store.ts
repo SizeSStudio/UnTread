@@ -14,10 +14,12 @@ import type { BootstrapRes } from "../../../../protocol/api/stream.ts";
 import type { ThreadItemsRes } from "../../../../protocol/api/read.ts";
 import type { z } from "zod";
 import { ENTITY_DATA, W5_ENTITY_DATA } from "../../../../protocol/api/entities.ts";
+import { Person, Relation } from "../../../../protocol/api/ledgers.ts";
 
 // W5 entities (读参觉改、它自己) are kept here too: pages put rows they GET into the store (store.current), and once the
 // W5 hub views merge W5_ENTITY_DATA into ENTITY_DATA the stream keeps the same rows fresh. Same names, no overlap.
-const STORE_DATA = { ...ENTITY_DATA, ...W5_ENTITY_DATA } as const;
+// `person` and `relation` aren't stream entities, but keeping their schemas here lets optimistic writes patch cached rows.
+const STORE_DATA = { ...ENTITY_DATA, ...W5_ENTITY_DATA, person: Person, relation: Relation } as const;
 export type EntityName = keyof typeof STORE_DATA;
 export type EntityData = { [K in EntityName]: z.infer<(typeof STORE_DATA)[K]> };
 
@@ -111,17 +113,22 @@ export class Store {
   version = (key: string): number => this.#versions.get(key) ?? 0;
 
   // ── writes (from the connection) ──────────────────────────────────────────────────────────────────────────
-  /** Empty the rows (a `reset` frame, or before a bootstrap). Pending writes' patches stay: they are still pending. */
-  reset(): void {
+  #clearData(): void {
     for (const [entity, rows] of this.#rows) for (const id of rows.keys()) this.#touchRow(entity, id, rows.get(id)!.data);
     this.#rows.clear(); this.#lanes.clear(); this.#live.clear(); this.#paging.clear();
     this.seq = 0; this.loaded = false;
     this.#mark("live");
+  }
+
+  /** Empty the rows (unpair, or manual reset). Pending writes' patches stay: they are still pending. */
+  reset(): void {
+    this.#clearData();
     this.#flush();
   }
 
+  /** Atomically replace all rows from a bootstrap snapshot in a single flush (no intermediate empty screen). */
   bootstrap(b: BootstrapRes): void {
-    this.reset();
+    this.#clearData();
     const put = (entity: EntityName, id: string, data: unknown) => this.#put(entity, id, b.seq, data);
     for (const t of b.threads) put("thread", t.id, t);
     for (const r of b.runs) put("run", r.id, r);
@@ -137,6 +144,7 @@ export class Store {
     }
     this.seq = b.seq;
     this.loaded = true;
+    this.#mark("seq");
     this.#settle();
     this.#flush();
   }
@@ -150,7 +158,8 @@ export class Store {
   }
 
   ev(e: Ev): void {
-    if (e.seq > this.seq) this.seq = e.seq;
+    // Always mark "seq" when the cursor advances so Writes.#settle() is notified even on early-return or skipped rows.
+    if (e.seq > this.seq) { this.seq = e.seq; this.#mark("seq"); }
     if (!isEntity(e.entity)) { this.#settle(); this.#flush(); return; } // unknown entity: ignore, but the cursor moved (02)
     const held = this.base(e.entity, e.id);
     if (held && held.seq >= e.seq) { this.#settle(); this.#flush(); return; }

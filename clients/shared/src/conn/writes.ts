@@ -164,7 +164,10 @@ export class Writes {
     const done = new Promise<WriteResult>((resolve) => this.#done.set(id, resolve));
     if (r.kind === "optimistic" && w.patches) this.#store.overlay(id, w.patches(id));
     this.#bump();
-    if (this.#conn.live) this.#send(op);
+    if (this.#conn.live) {
+      const blocked = op.target !== null && this.#hasQueuedTarget(op.target, op);
+      if (!blocked) this.#send(op);
+    }
     return done;
   }
 
@@ -187,8 +190,25 @@ export class Writes {
     );
   }
 
+  #hasQueuedTarget(target: string, exclude: Op): boolean {
+    for (const o of this.#ops.values()) if (o !== exclude && o.target === target && o.state === "queued") return true;
+    return false;
+  }
+
+  /** Flush queued writes: ops sharing a non-null target serialize in write order, while independent targets run concurrently. */
   #flushQueue(): void {
-    for (const op of this.#ops.values()) if (op.state === "queued") this.#send(op);
+    const inFlight = new Set<string>();
+    for (const op of this.#ops.values()) {
+      if (op.state === "sent" && op.target !== null) inFlight.add(op.target);
+    }
+    for (const op of this.#ops.values()) {
+      if (op.state !== "queued") continue;
+      if (op.target !== null) {
+        if (inFlight.has(op.target)) continue;
+        inFlight.add(op.target);
+      }
+      this.#send(op);
+    }
   }
 
   #send(op: Op): void {
@@ -211,6 +231,7 @@ export class Writes {
           this.#trimFailed();
           this.#bump();
           this.#finish(op.id, { ok: false, status: 0, error: "disconnected", op: op.id });
+          if (this.#conn.live) this.#flushQueue();
           return;
         }
         if (this.#conn.live && this.#liveGen === sentGen) {
@@ -222,11 +243,12 @@ export class Writes {
           this.#trimFailed();
           this.#bump();
           this.#finish(op.id, { ok: false, status: 0, error: msg, op: op.id });
+          if (this.#conn.live) this.#flushQueue();
           return;
         }
         op.state = "queued";
         this.#bump();
-        if (this.#conn.live && this.#liveGen !== sentGen) this.#send(op);
+        if (this.#conn.live && this.#liveGen !== sentGen) this.#flushQueue();
       },
     );
   }
@@ -243,6 +265,7 @@ export class Writes {
       this.#store.settleAt(op.id, res.seq);
       this.#bump();
       this.#settle();
+      if (this.#conn.live) this.#flushQueue();
       return;
     }
     // refused: roll back, and if the hub sent its current copy, show that (never ours over it)
@@ -260,6 +283,7 @@ export class Writes {
     this.#trimFailed();
     this.#bump();
     this.#finish(op.id, { ok: false, status: res.status, error: op.error, conflict: op.conflict, body: res.body, op: op.id });
+    if (this.#conn.live) this.#flushQueue();
   }
 
   /** answered ops whose seq the stream has reached are over */

@@ -282,6 +282,7 @@ describe("Client connection & offline writes state machine fixes (Issue #180)", 
       clearTimeout: clock.clearTimeout,
       now: clock.now,
       setupTimeoutMs: 5_000,
+      beatTimeoutMs: 0, // isolate #syncTimer cleanup assertion from the live beat watchdog
     });
     conn.subscribe((s) => states.push(s));
 
@@ -353,6 +354,7 @@ describe("Client connection & offline writes state machine fixes (Issue #180)", 
       clearTimeout: clock.clearTimeout,
       now: clock.now,
       setupTimeoutMs: 4_000,
+      beatTimeoutMs: 0, // isolate #syncTimer assertion from the live beat watchdog
     });
 
     conn.start({ pairing: harness.pairing });

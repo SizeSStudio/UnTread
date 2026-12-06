@@ -93,16 +93,28 @@ export function createClientRuntime(deps: ClientRuntimeDeps) {
       deps.device.platform
     ] ?? '这台设备'
 
-  let booted: Promise<void> | null = null
+  let bootDone = false
+  const bootedSubs = new Set<() => void>()
+  const markBooted = () => {
+    if (bootDone) return
+    bootDone = true
+    for (const f of bootedSubs) f()
+  }
+
+  let bootPromise: Promise<void> | null = null
   /** On launch: a stored pairing connects; on the desktop a code main is holding (after the CSP reload) pairs. */
   function boot(): Promise<void> {
-    booted ??= (async () => {
-      const p = await deps.device.pairing().catch(() => null)
-      if (p) { setPaired(p); conn.start({ pairing: p }); return }
-      const code = await deps.device.pendingPair().catch(() => null)
-      if (code) conn.start({ pair: { code, name: pendingName() ?? defaultName(), platform: deps.device.platform } })
+    bootPromise ??= (async () => {
+      try {
+        const p = await deps.device.pairing().catch(() => null)
+        if (p) { setPaired(p); conn.start({ pairing: p }); return }
+        const code = await deps.device.pendingPair().catch(() => null)
+        if (code) conn.start({ pair: { code, name: pendingName() ?? defaultName(), platform: deps.device.platform } })
+      } finally {
+        markBooted()
+      }
     })()
-    return booted
+    return bootPromise
   }
 
   /** Pair with a pasted / scanned / opened code. On the desktop the page reloads and boot() carries on. */
@@ -127,6 +139,12 @@ export function createClientRuntime(deps: ClientRuntimeDeps) {
   function subscribePairing(cb: () => void): () => void {
     pairedSubs.add(cb)
     return () => { pairedSubs.delete(cb) }
+  }
+
+  function isBooted(): boolean { return bootDone }
+  function subscribeBooted(cb: () => void): () => void {
+    bootedSubs.add(cb)
+    return () => { bootedSubs.delete(cb) }
   }
 
   /** Explicit user confirmation for Feishu group/DM observer activation (DESIGN §触2.5). */
@@ -155,7 +173,7 @@ export function createClientRuntime(deps: ClientRuntimeDeps) {
 
   return {
     cryptoBackend, store, conn, writes, actions, w5, presence, push,
-    boot, pair, unpair, defaultName, getPairing, subscribePairing, reviewFeishuGroups,
+    boot, isBooted, subscribeBooted, pair, unpair, defaultName, getPairing, subscribePairing, reviewFeishuGroups,
   }
 }
 

@@ -21,6 +21,16 @@ export const RETRY_STUCK_TARGET = "approvals:retry-stuck";
 export type Actions = ReturnType<typeof makeActions>;
 
 export function makeActions(w: Writes, store: Store, me: () => string | null, now: () => number = Date.now) {
+  /** Clamp optimistic Input.ts above the newest row on the lane so client clock skew behind Hub doesn't sort new bubbles above replies. */
+  const nextLaneTs = (lane: string): number => {
+    let latest = -Infinity;
+    for (const row of store.timeline(lane)) {
+      if (Number.isFinite(row.ts) && row.ts > latest) latest = row.ts;
+    }
+    const local = now();
+    return latest === -Infinity ? local : Math.max(local, latest + 1);
+  };
+
   return {
     // ── threads ─────────────────────────────────────────────────────────────────────────────────────────────
     /** A general thread; shown at once as `op:<id>` until the hub's row is in. */
@@ -75,13 +85,14 @@ export function makeActions(w: Writes, store: Store, me: () => string | null, no
             size: Math.floor((a.data_b64.replace(/=+$/, "").length * 3) / 4),
           }))
         : undefined;
+      const ts = nextLaneTs(thread.lane);
       return w.write({
         method: "POST", path: `/api/v1/threads/${enc(thread.id)}/messages`, body, target: refOf("lane", thread.lane),
         patches: (op) => [{
           entity: "input", id: `op:${op}`,
           fn: (): Input => ({
             id: `op:${op}`, lane: thread.lane, kind: "user", source: "client", status: "received", run_id: null,
-            device_id: me(), text, sender_name: null, owner: true, ts: now(),
+            device_id: me(), text, sender_name: null, owner: true, ts,
             ...(optAttachments ? { attachments: optAttachments } : {}),
           }),
         }],
@@ -148,13 +159,14 @@ export function makeActions(w: Writes, store: Store, me: () => string | null, no
      */
     steerTask(id: string, text: string): Promise<WriteResult> {
       const lane = taskLane(id);
+      const ts = nextLaneTs(lane);
       return w.write({
         method: "POST", path: `/api/v1/tasks/${enc(id)}/steer`, body: { text }, target: refOf("lane", lane),
         patches: (op) => [{
           entity: "input", id: `op:${op}`,
           fn: (): Input => ({
             id: `op:${op}`, lane, kind: "user", source: "client", status: "received", run_id: null,
-            device_id: me(), text, sender_name: null, owner: true, ts: now(),
+            device_id: me(), text, sender_name: null, owner: true, ts,
           }),
         }],
       });
@@ -183,9 +195,20 @@ export function makeActions(w: Writes, store: Store, me: () => string | null, no
       const held = store.get("read", ref)?.data;
       if (held && (upto_ts === undefined || (held.upto_ts ?? 0) >= upto_ts)) return null;
       const via = `device:${me() ?? "?"}`;
+      const at = now();
       return w.write({
         method: "POST", path: "/api/v1/reads", body: upto_ts === undefined ? { entity, id } : { entity, id, upto_ts }, target: refOf("read", ref),
-        patches: () => [{ entity: "read", id: ref, fn: (): Read => ({ ref, upto_ts: upto_ts ?? null, read_at: now(), via }) }],
+        patches: () => [{
+          entity: "read", id: ref,
+          fn: (b): Read => {
+            const base = b as Read | undefined;
+            if (upto_ts === undefined) {
+              return base ? { ...base, read_at: Math.max(base.read_at, at) } : { ref, upto_ts: null, read_at: at, via };
+            }
+            if (base && (base.upto_ts ?? 0) >= upto_ts) return base;
+            return { ref, upto_ts: Math.max(base?.upto_ts ?? 0, upto_ts), read_at: Math.max(base?.read_at ?? 0, at), via };
+          },
+        }],
       });
     },
     setEase(on: boolean): Promise<WriteResult> {
