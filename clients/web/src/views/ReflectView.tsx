@@ -5,6 +5,7 @@ import type {
   BodyRes as BodyResSchema,
   DisagreementsRes as DisagreementsResSchema,
   LensesRes as LensesResSchema,
+  MattersRes as MattersResSchema,
   ReviewsRes as ReviewsResSchema,
   SelfItemsRes as SelfItemsResSchema,
   TimelineRes,
@@ -33,11 +34,13 @@ import { useViewing } from '../lib/runtime.tsx'
 import { localDateStr, useHubGet, type InspectorSelection, type SettingsPane } from '../lib/workbench.ts'
 import { AskLensDrawer } from './reflect/AskLensDrawer.tsx'
 import { BodySection } from './reflect/BodySection.tsx'
+import { NatalChartsPanel } from './reflect/NatalChartsPanel.tsx'
 import { OutlooksAndCrosschecksSection } from './reflect/OutlooksAndCrosschecksSection.tsx'
 import { ReviewsSection } from './reflect/ReviewsSection.tsx'
 import { TimelineSection } from './reflect/TimelineSection.tsx'
 
 type LensesRes = z.infer<typeof LensesResSchema>
+type MattersRes = z.infer<typeof MattersResSchema>
 type ReviewsRes = z.infer<typeof ReviewsResSchema>
 type BodyRes = z.infer<typeof BodyResSchema>
 type DisagreementsRes = z.infer<typeof DisagreementsResSchema>
@@ -71,6 +74,7 @@ export function ReflectView({
   })
   const [selectedDate, setSelectedDate] = useState<string>(() => initialTarget ?? localDateStr(0))
   const [askOpen, setAskOpen] = useState(false)
+  const [birthReady, setBirthReady] = useState<boolean | null>(null)
 
   // Recomputed every render (cheap): the desktop app stays open past midnight, and a memoized
   // "today" would keep querying yesterday's window. The query key only changes when the date does.
@@ -115,6 +119,7 @@ export function ReflectView({
   const { data: endorsedSelfItemsRes } = useHubGet<SelfItemsRes>('/api/v1/self/items', { status: 'endorsed' })
   const { data: readingsRes, reload: reloadReadings } = useHubGet<ReadingsRes>('/api/v1/readings')
   const { data: lensesRes } = useHubGet<LensesRes>('/api/v1/lenses')
+  const { data: mattersRes } = useHubGet<MattersRes>('/api/v1/matters', { status: 'open' })
   const { data: timelineRes, reload: reloadTimeline } = useHubGet<TimelineRes>('/api/v1/timeline', {
     from: fromDate,
     to: toDate,
@@ -148,6 +153,9 @@ export function ReflectView({
   useEffect(() => {
     if (readingsRes?.readings) for (const r of readingsRes.readings) store.current('reading', r, readingsRes.seq)
   }, [readingsRes])
+  useEffect(() => {
+    if (mattersRes?.matters) for (const m of mattersRes.matters) store.current('matter', m, mattersRes.seq)
+  }, [mattersRes])
 
   const storeReviews = useList(store, 'review')
   const storeBody = useList(store, 'body')
@@ -347,6 +355,29 @@ export function ReflectView({
           <KbWorkbenchPanel />
         ) : (
           <>
+            {/* Ask a Lens inline drawer (immediately visible below header when toggled) */}
+            {askOpen ? (
+              <AskLensDrawer
+                lenses={lenses}
+                executor={lensesRes?.executor}
+                birthReady={birthReady}
+                today={toDate}
+                onSubmitted={() => {
+                  setAskOpen(false)
+                  reloadReadings()
+                }}
+                onClose={() => setAskOpen(false)}
+                onOpenSettings={onOpenSettings}
+              />
+            ) : null}
+
+            {/* Top Collapsible Permanent Natal & Monthly Charts Panel (八字四柱 / 紫微十二宫) */}
+            <NatalChartsPanel
+              lenses={lenses}
+              onOpenSettings={onOpenSettings}
+              onBirthReadyChange={setBirthReady}
+            />
+
             {/* Restrained Single-Line Factual Summary + Window Switcher (US-26, replaces 4-card KPI wall) */}
             <div
               data-testid="reflect-fact-strip"
@@ -387,18 +418,6 @@ export function ReflectView({
               onRecorded={handleCompareRecorded}
             />
 
-            {/* Ask a Lens inline drawer */}
-            {askOpen ? (
-              <AskLensDrawer
-                lenses={lenses}
-                onSubmitted={() => {
-                  setAskOpen(false)
-                  reloadReadings()
-                }}
-                onOpenSettings={onOpenSettings}
-              />
-            ) : null}
-
             {/* Section 00: Disagreements (对不上 · US-17，空态克制不占位) */}
             <DisagreementsSection
               data={liveDisagreements}
@@ -433,6 +452,7 @@ export function ReflectView({
               readings={readings}
               selection={selection}
               onSelect={onSelect}
+              today={toDate}
             />
 
             {/* Section 3: Timeline + Quick Life Note */}
