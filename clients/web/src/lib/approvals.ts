@@ -425,6 +425,23 @@ export function dismissApprovalDelivery(a: Pick<Approval, 'id' | 'delivery'>): v
   emitDismiss()
 }
 
+/** Restore a previously dismissed delivery alert card (for Undo Toast). */
+export function undismissApprovalDelivery(id: string): void {
+  if (!id || !(id in dismissState.dismissed)) return
+  const nextMap = { ...dismissState.dismissed }
+  delete nextMap[id]
+  let warning: string | null = null
+  if (typeof localStorage !== 'undefined') {
+    try {
+      localStorage.setItem(DISMISSED_STORAGE_KEY, JSON.stringify(nextMap))
+    } catch {
+      warning = STORAGE_WARNING_TEXT
+    }
+  }
+  dismissState = { dismissed: nextMap, storageWarning: warning }
+  emitDismiss()
+}
+
 /** Test helper: re-hydrate from localStorage (or clear in-memory map). */
 export function resetDismissedDeliveriesForTest(fromStorage = false): void {
   dismissState = {
@@ -438,6 +455,7 @@ export function useDismissedDeliveries(): {
   dismissed: Record<string, string>
   storageWarning: string | null
   dismiss: (a: Pick<Approval, 'id' | 'delivery'>) => void
+  undismiss: (id: string) => void
 } {
   const snap = useSyncExternalStore(
     (fn) => {
@@ -451,5 +469,232 @@ export function useDismissedDeliveries(): {
     dismissed: snap.dismissed,
     storageWarning: snap.storageWarning,
     dismiss: dismissApprovalDelivery,
+    undismiss: undismissApprovalDelivery,
   }
 }
+
+// ── Desktop Feel & Safety Helpers (#253: Coyote Time, Hitstop, Settled Cues, §读5.1 Privacy) ─────────────
+
+/** True when a pending approval's draft changed in the background after the user last saw it. */
+export function isApprovalDraftStale(a: Pick<Approval, 'status' | 'draft_version'>, seenVersion: number): boolean {
+  return a.status === 'pending' && a.draft_version !== seenVersion
+}
+
+/**
+ * Require a quiet inline 2nd confirmation click before approving when commitment/boundary checks fired.
+ * Note: `sendBlock` safely parks an approved send in `awaiting_auth` rather than transmitting immediately,
+ * so it stays 1-click while showing its inline pre-approval note (preserving E3-1).
+ */
+export function shouldRequireApproveConfirm(view: Pick<ApprovalView, 'payloadSection'>): boolean {
+  return view.payloadSection.checkHits.length > 0
+}
+
+/**
+ * Detect approved send cards that transitioned out of in-flight (`queued`/`streaming`/`sending`) into `sent`,
+ * returning newly delivered cards and the next in-flight ID set. Never fires on cold bootstrap for old `sent` cards.
+ */
+export function detectDeliveredSends(
+  prevInFlightIds: ReadonlySet<string>,
+  approvals: readonly Approval[],
+): { delivered: Approval[]; nextInFlightIds: Set<string> } {
+  const nextInFlightIds = new Set<string>()
+  const delivered: Approval[] = []
+  for (const a of approvals) {
+    if (isInFlightDelivery(a)) {
+      nextInFlightIds.add(a.id)
+    } else if (
+      prevInFlightIds.has(a.id) &&
+      a.kind === 'send' &&
+      a.status === 'approved' &&
+      a.delivery?.status === 'sent'
+    ) {
+      delivered.push(a)
+    }
+  }
+  return { delivered, nextInFlightIds }
+}
+
+export const PERSONAL_NOTIFICATION_BODY = '有一条私人事项等你确认'
+
+/** Whether an approval belongs to the personal domain (§读5.1) based on payload + optional store lookups. */
+export function isPersonalApproval(
+  a: Approval,
+  lookup?: {
+    threadDomain?: string | null
+    matterDomain?: string | null
+  },
+): boolean {
+  const rec = a as Record<string, unknown>
+  if (rec.domain === 'personal') return true
+  const ctx = asRecord(a.context)
+  if (ctx?.domain === 'personal') return true
+  if (lookup?.threadDomain === 'personal') return true
+  if (lookup?.matterDomain === 'personal') return true
+  if (a.origin_lane === 'console:main' || a.origin_lane === 'feishu:dm:owner') {
+    if (lookup?.threadDomain !== 'work') return true
+  }
+  const checks = asRecord(a.checks)
+  if (Array.isArray(checks?.hits)) {
+    for (const h of checks.hits) {
+      if (typeof h === 'string' && /私人信息|\bprivate\b/i.test(h)) return true
+    }
+  }
+  return false
+}
+
+/** Format Desktop OS notification body for a pending approval, redacting personal-domain drafts (§读5.1). */
+export function formatApprovalNotificationBody(
+  a: Approval,
+  lookup?: {
+    threadDomain?: string | null
+    matterDomain?: string | null
+  },
+): string {
+  if (isPersonalApproval(a, lookup)) return PERSONAL_NOTIFICATION_BODY
+  const raw = (a.title || a.draft || `审批 #${a.id}`).replace(/\s+/g, ' ').trim().slice(0, 96)
+  return raw || `审批 #${a.id}`
+}
+
+export const RECONNECT_BLIP_DEBOUNCE_MS = 1500
+export const TRANSIENT_RECONNECT_STATES = new Set(['connecting', 'handshake', 'auth', 'sync', 'retry'])
+export const TERMINAL_RECONNECT_STATES = new Set(['auth_failed', 'pair_failed', 'upgrade'])
+
+/**
+ * Delay before surfacing ReconnectingBanner: `null` when hidden, `0` when immediate (terminal auth/upgrade
+ * error or explicit uncached failure), or `RECONNECT_BLIP_DEBOUNCE_MS` on transient live-session blips.
+ */
+export function reconnectBannerDelayMs(args: {
+  connState: string
+  hadLiveSession: boolean
+  uncachedFailure?: boolean
+  hasPairing: boolean
+}): number | null {
+  if (!args.hasPairing) return null
+  if (args.connState === 'live' || args.connState === 'unpaired') return null
+  if (!args.hadLiveSession && !args.uncachedFailure) return null
+  if (args.uncachedFailure || TERMINAL_RECONNECT_STATES.has(args.connState)) return 0
+  if (TRANSIENT_RECONNECT_STATES.has(args.connState)) return RECONNECT_BLIP_DEBOUNCE_MS
+  return 0
+}
+
+export const HOVER_PEEK_ENTER_MS = 150
+export const HOVER_PEEK_LEAVE_MS = 250
+
+export const IME_COMPOSITION_GRACE_MS = 40
+
+/** True during the brief post-compositionend grace window so macOS candidate-confirm Enter does not submit. */
+export function isWithinImeGrace(
+  compositionEndedAtMs: number,
+  nowMs: number = Date.now(),
+  graceMs: number = IME_COMPOSITION_GRACE_MS,
+): boolean {
+  if (compositionEndedAtMs <= 0) return false
+  const elapsed = nowMs - compositionEndedAtMs
+  return elapsed >= 0 && elapsed < graceMs
+}
+
+export const QUOTE_SCROLL_DISMISS_PX = 8
+
+/** Ignore trackpad micro-inertia scrolls within `thresholdPx` before dismissing the floating Quote button. */
+export function shouldDismissQuoteOnScroll(
+  originTop: number,
+  originLeft: number,
+  curTop: number,
+  curLeft: number,
+  thresholdPx: number = QUOTE_SCROLL_DISMISS_PX,
+): boolean {
+  return Math.abs(curTop - originTop) > thresholdPx || Math.abs(curLeft - originLeft) > thresholdPx
+}
+
+export const TRIAGE_SETTLED_BEAT_MS = 200
+export const TRIAGE_SETTLED_BEAT_REDUCED_MS = 120
+
+/** Calm post-decision beat in WaitingTriageModal before advancing to the next waiting card. */
+export function triageSettledBeatMs(reducedMotion: boolean): number {
+  return reducedMotion ? TRIAGE_SETTLED_BEAT_REDUCED_MS : TRIAGE_SETTLED_BEAT_MS
+}
+
+export type WideningSeverity = 'danger' | 'warn'
+
+export type WideningDescription = {
+  key: string
+  title: string
+  consequence: string
+  severity: WideningSeverity
+}
+
+/** Translate Hub 409 `need_ack` widening items/keys into human-readable titles, consequences, and severity. */
+export function describeWideningItem(rawKey: string): WideningDescription {
+  const key = String(rawKey ?? '').trim()
+  if (/沙箱|sandbox/i.test(key)) {
+    return {
+      key,
+      title: '关闭终端沙箱隔离',
+      consequence: '代理执行的命令将不再受沙箱隔离约束，可直接触达宿主文件系统与环境。',
+      severity: 'danger',
+    }
+  }
+  if (/原生工具权限|需审批动作|permission_mode|review_patterns/i.test(key)) {
+    return {
+      key,
+      title: '放宽本机工具自动执行权限',
+      consequence: '代理会减少人工审批拦截，在对话轮次中直接执行更多本机读写或命令操作。',
+      severity: 'danger',
+    }
+  }
+  if (/只读保护|readonly|高权限\/外部写入|高权限\/可写|write_capable/i.test(key)) {
+    return {
+      key,
+      title: '开放文件或外部写入能力',
+      consequence: '对应角色或外部 MCP 将获得修改文件或对外执行写操作的权限。',
+      severity: 'danger',
+    }
+  }
+  if (/私人域|domain:\s*personal|私人群|workbench_private/i.test(key)) {
+    return {
+      key,
+      title: '扩大私人域（self/）访问范围',
+      consequence: '该角色或入口将可读取 self/、私人记忆与个人记录（放宽 §读5.1 隔离边界）。',
+      severity: 'danger',
+    }
+  }
+  if (/密钥|key_ref|secret|环境变量|host_env|公钥|备份|指挥它|owner\.ids/i.test(key)) {
+    return {
+      key,
+      title: '涉及密钥、备份解密或控制身份变更',
+      consequence: '新目标、插件或身份将可接触密钥、解密备份或直接指挥主节点，请确认目标完全可信。',
+      severity: 'danger',
+    }
+  }
+  if (/中继|relay|MCP 入口|mcp_open|mcp_local|FCM|shadow 改成 live|管理群|工作台|出口组|飞书私聊|新信息源|信息源|排除名单|外部 MCP/i.test(key)) {
+    return {
+      key,
+      title: '扩大外部连接、收发或信息读取范围',
+      consequence: '主节点将对外开放入口、真实收发外部消息，或开始读取与同步新的信息来源。',
+      severity: 'warn',
+    }
+  }
+  if (/主 Agent 引擎|harness\.kind|定制插件|include_default_customizations|新端点|换了地址|备用模型|换到端点|可推送仓库/i.test(key)) {
+    return {
+      key,
+      title: '切换主引擎、插件或模型路由',
+      consequence: '对话与任务将改走新的执行引擎、插件或计费端点，可能改变工具行为与费用去向。',
+      severity: 'warn',
+    }
+  }
+  if (/花费|预算|提醒线|上限|budget|daily_cost|daily_alert|proactive|主动消息|夜间|等待窗口|敏感词|审批有效期|建议条数|定时|archive_days|max_delete|max_add/i.test(key)) {
+    return {
+      key,
+      title: '放宽预算、额度或打扰节制线',
+      consequence: '可能会提高每日花费或输出提醒阈值，增加主动打扰频次，或放宽夜间整理限制。',
+      severity: 'warn',
+    }
+  }
+  return {
+    key,
+    title: '放宽系统安全或边界配置',
+    consequence: '此项改动会扩大权限、预算、信息读取或自动放行范围，保存后会记录到配置历史与管理通知。',
+    severity: 'warn',
+  }
+}
+

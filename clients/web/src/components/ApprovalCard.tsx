@@ -10,10 +10,13 @@ import {
   channelDisplayName,
   describeDeliveryError,
   IN_FLIGHT_DELIVERY,
+  isApprovalDraftStale,
   knownSendAsMeBlock,
   parseApprovalView,
   requestOpenSettings,
   sendsAsMe,
+  shouldRequireApproveConfirm,
+  undismissApprovalDelivery,
   type SendAsMeBlock,
 } from '../lib/approvals.ts'
 import { Icon } from '../lib/icons.tsx'
@@ -22,6 +25,7 @@ import { CodeBlock } from '../render/CodeBlock.tsx'
 import { DiffView } from '../render/DiffView.tsx'
 import { useLinkGate } from '../shell/LinkGate.tsx'
 import { useList } from '../store/hooks.ts'
+import { toast } from './toast.tsx'
 
 const KIND_LABEL: Record<string, string> = {
   send: '发消息确认',
@@ -221,29 +225,71 @@ function neighbourCard(el: HTMLElement, step: 1 | -1, wrapBack: boolean): HTMLEl
 export function ApprovalCard({
   approval: a,
   compact = false,
+  hideRefusalBanner = false,
   onInspect,
   onDismissDelivery,
+  onAckStaleVersion,
 }: {
   approval: Approval
   compact?: boolean
+  hideRefusalBanner?: boolean
   onInspect?: () => void
   onDismissDelivery?: () => void
+  onAckStaleVersion?: (version: number) => void
 }) {
   const askLink = useLinkGate()
   const { busy, refusal } = useTarget(`approval:${a.id}`)
   const isPending = a.status === 'pending'
   const detail = useMemo(() => detailOf(a.request), [a.request])
   const view = useMemo(() => parseApprovalView(a), [a])
+  const [seenVersion, setSeenVersion] = useState(a.draft_version)
   const [editing, setEditing] = useState(false)
   const [draftText, setDraftText] = useState(a.draft ?? '')
-  const [mode, setMode] = useState<'none' | 'redraft' | 'reject' | 'snooze'>('none')
+  const [mode, setMode] = useState<'none' | 'confirm_approve' | 'redraft' | 'reject' | 'snooze'>('none')
   const [note, setNote] = useState('')
   const [picks, setPicks] = useState<Picks>({})
   const [fullReq, setFullReq] = useState<string | null>(null)
   const [loadingBlob, setLoadingBlob] = useState(false)
   const [blobErr, setBlobErr] = useState<string | null>(null)
   const [expandContext, setExpandContext] = useState(false)
+  const [showFollowUp, setShowFollowUp] = useState(!compact)
+  const [cardFocused, setCardFocused] = useState(false)
+  const [settledCue, setSettledCue] = useState<'none' | 'ok' | 'accent'>('none')
   const rootRef = useRef<HTMLDivElement>(null)
+  const prevStatusRef = useRef(a.status)
+
+  // Reset seenVersion when switching cards or after the card leaves pending status.
+  useEffect(() => {
+    setSeenVersion(a.draft_version)
+    setMode('none')
+  }, [a.id])
+
+  useEffect(() => {
+    if (a.status !== 'pending') {
+      setSeenVersion(a.draft_version)
+      setMode('none')
+    }
+  }, [a.status, a.draft_version])
+
+  // Calm one-shot settled highlight when a pending card settles into approved/rejected.
+  useEffect(() => {
+    const prev = prevStatusRef.current
+    prevStatusRef.current = a.status
+    if (prev === 'pending' && a.status !== 'pending') {
+      setSettledCue(a.status === 'approved' ? 'ok' : 'accent')
+      const timer = window.setTimeout(() => setSettledCue('none'), 380)
+      return () => window.clearTimeout(timer)
+    }
+    return undefined
+  }, [a.status])
+
+  const isStaleDraft = isApprovalDraftStale(a, seenVersion)
+  const needsDoubleConfirm = shouldRequireApproveConfirm(view)
+
+  // Cancel any pending 2nd-step confirmation if the draft updates underneath.
+  useEffect(() => {
+    if (isStaleDraft && mode === 'confirm_approve') setMode('none')
+  }, [isStaleDraft, mode])
 
   // Keep draft editor synced only when draft_version changes and user is not mid-edit
   useEffect(() => {
@@ -336,30 +382,62 @@ export function ApprovalCard({
     else setBlobErr(r.error)
   }
 
-  /** true when the decision went through (the keyboard moves on only then) */
-  const handleApprove = async (): Promise<boolean> => {
+  /** Execute the approval decision against the draft version currently reviewed by the user. */
+  const executeApprove = async (): Promise<boolean> => {
+    if (isStaleDraft) return false
     if (isAsk) {
       if (!askAnswers) return false
-      return (await actions.decide(a, a.draft_version, { action: 'answer', answers: askAnswers })).ok
+      const r = await actions.decide(a, seenVersion, { action: 'answer', answers: askAnswers })
+      if (r.ok) {
+        setMode('none')
+        toast.success('回答已提交')
+      }
+      return r.ok
     }
     if (view.isDowngradedReminder) {
       const opts = Array.isArray(a.options) ? (a.options as { id?: string }[]) : []
       const firstId = typeof opts[0]?.id === 'string' ? opts[0].id : 'ok'
-      return (await actions.decide(a, a.draft_version, { action: 'answer', option_id: firstId })).ok
+      const r = await actions.decide(a, seenVersion, { action: 'answer', option_id: firstId })
+      if (r.ok) {
+        setMode('none')
+        toast.message('已标记知道了')
+      }
+      return r.ok
     }
     if (editing && draftText !== (a.draft ?? '')) {
-      const saved = await actions.saveDraft(a.id, draftText, a.draft_version)
+      const saved = await actions.saveDraft(a.id, draftText, seenVersion)
       if (!saved.ok) return false
       setEditing(false)
       const nextVersion =
         (saved.body as { approval?: { draft_version?: number } } | null)?.approval?.draft_version ??
-        a.draft_version + 1
-      return (await actions.decide(a, nextVersion, { action: 'approve' })).ok
+        seenVersion + 1
+      setSeenVersion(nextVersion)
+      const r = await actions.decide(a, nextVersion, { action: 'approve' })
+      if (r.ok) {
+        setMode('none')
+        toast.success(view.isSend ? (sendBlock ? '已批准，待授权后自动发出' : '已批准，正在对外发送…') : '已批准')
+      }
+      return r.ok
     }
-    return (await actions.decide(a, a.draft_version, { action: 'approve' })).ok
+    const r = await actions.decide(a, seenVersion, { action: 'approve' })
+    if (r.ok) {
+      setMode('none')
+      toast.success(view.isSend ? (sendBlock ? '已批准，待授权后自动发出' : '已批准，正在对外发送…') : '已批准')
+    }
+    return r.ok
   }
 
-  const canApprove = isPending && !busy && !(isAsk && !askAnswers)
+  /** true when the decision went through (the keyboard moves on only then) */
+  const handleApprove = async (): Promise<boolean> => {
+    if (isStaleDraft) return false
+    if (needsDoubleConfirm && mode !== 'confirm_approve') {
+      setMode('confirm_approve')
+      return false
+    }
+    return executeApprove()
+  }
+
+  const canApprove = isPending && !busy && !isStaleDraft && !(isAsk && !askAnswers)
   const canReject = isPending && !busy && !view.isDowngradedReminder
 
   /**
@@ -373,6 +451,11 @@ export function ApprovalCard({
     if (isComposingKey(e.nativeEvent)) return
     const el = e.currentTarget
     const key = e.key.length === 1 ? e.key.toLowerCase() : e.key
+    if (key === 'Escape' && mode === 'confirm_approve') {
+      e.preventDefault()
+      setMode('none')
+      return
+    }
     // a shortcut key on a card is never also typed into the composer (ChatView's type-to-focus skips prevented keys)
     if (key === 'a') {
       if (!isPending) return
@@ -395,38 +478,63 @@ export function ApprovalCard({
   }
 
   const handleSaveDraft = async () => {
-    const r = await actions.saveDraft(a.id, draftText, a.draft_version)
-    if (r.ok) setEditing(false)
+    const r = await actions.saveDraft(a.id, draftText, seenVersion)
+    if (r.ok) {
+      const nextVersion =
+        (r.body as { approval?: { draft_version?: number } } | null)?.approval?.draft_version ??
+        seenVersion + 1
+      setSeenVersion(nextVersion)
+      onAckStaleVersion?.(nextVersion)
+      setEditing(false)
+      toast.success('草稿已保存')
+    }
   }
 
   const handleRedraft = async () => {
     if (busy || !note.trim()) return
-    const r = await actions.redraft(a.id, note.trim(), a.draft_version)
+    const r = await actions.redraft(a.id, note.trim(), seenVersion)
     if (r.ok) {
       setNote('')
       setMode('none')
+      toast.message('已发给它重写')
     }
   }
 
   const handleReject = async () => {
     // Enter in the note field bypasses the disabled button: never send a second decision.
     if (busy) return
-    const r = await actions.decide(a, a.draft_version, { action: 'reject', ...(note.trim() ? { note: note.trim() } : {}) })
+    const r = await actions.decide(a, seenVersion, { action: 'reject', ...(note.trim() ? { note: note.trim() } : {}) })
     if (r.ok) {
       setNote('')
       setMode('none')
+      toast.message('已拒绝')
     }
   }
 
   const handleSnooze = async (until: 'tonight' | 'morning' | 'monday') => {
     const r = await actions.snooze(a.id, until)
-    if (r.ok) setMode('none')
+    if (r.ok) {
+      setMode('none')
+      toast.message('已暂缓，届时再提醒你')
+    }
   }
 
   const handleRetrySend = async () => {
     // awaiting_auth: ask the hub again now (it also rechecks by itself every 30 s)
     if (busy || !(isFailedDelivery || isAwaitingAuth)) return
-    await actions.retryApproval(a.id)
+    const r = await actions.retryApproval(a.id)
+    if (r.ok) toast.success('已重新排队发送')
+  }
+
+  const handleDismissDelivery = () => {
+    if (!onDismissDelivery) return
+    onDismissDelivery()
+    toast.message('已收起这条外发提醒', {
+      action: {
+        label: '撤销',
+        onClick: () => undismissApprovalDelivery(a.id),
+      },
+    })
   }
 
   const targetSummary = useMemo(() => {
@@ -522,8 +630,12 @@ export function ApprovalCard({
       data-approval-nav={isPending ? 'pending' : undefined}
       tabIndex={isPending ? 0 : -1}
       aria-keyshortcuts={isPending ? 'A R J K' : undefined}
+      onFocus={() => setCardFocused(true)}
+      onBlur={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setCardFocused(false)
+      }}
       onKeyDown={onCardKeyDown}
-      className={`ut-card flex flex-col gap-2.5 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/45 ${compact ? 'p-3.5' : 'p-4'} ${headerMeta.cardBorder}`}
+      className={`group ut-card flex flex-col gap-2.5 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]/45 ${compact ? 'p-3.5' : 'p-4'} ${headerMeta.cardBorder} ${settledCue === 'ok' ? 'ut-settled ut-settled-ok' : settledCue === 'accent' ? 'ut-settled' : ''}`}
     >
       {/* Header */}
       <div className="flex items-start justify-between gap-2">
@@ -677,22 +789,49 @@ export function ApprovalCard({
             </div>
           ) : null}
 
-          {/* Section 3: Follow-up on Approve / Reject / Timeout (shown while pending) */}
+          {/* Section 3: Follow-up on Approve / Reject / Timeout (collapsed behind toggle in compact mode) */}
           {isPending ? (
             <div
               data-testid={`approval-sec-followup-${a.id}`}
               className="rounded-[var(--r-inset)] border border-[var(--border-subtle)]/80 bg-[var(--bg-subtle)]/30 px-3 py-2 flex flex-col gap-1 text-xs text-[var(--ink-secondary)] leading-relaxed"
             >
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-xs font-semibold text-[var(--ink-secondary)]">批准或不批的后续</span>
-                {view.followUpSection.matterLabel ? (
-                  <span className="text-xs px-1.5 py-0.5 rounded-[var(--r-micro)] bg-[var(--accent-soft)] text-[var(--accent)]">
-                    关联：{view.followUpSection.matterLabel}
+              {compact ? (
+                <button
+                  type="button"
+                  data-testid={`approval-followup-toggle-${a.id}`}
+                  aria-expanded={showFollowUp}
+                  onClick={() => setShowFollowUp((v) => !v)}
+                  className="w-full flex items-center justify-between gap-2 flex-wrap text-left"
+                >
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--ink-secondary)]">
+                    <Icon name={showFollowUp ? 'chevronDown' : 'chevron'} size={12} className="text-[var(--ink-tertiary)]" />
+                    <span>批准或不批的后续</span>
                   </span>
-                ) : null}
-              </div>
-              <div className="break-words">· {view.followUpSection.onApprove}</div>
-              <div className="break-words">· {view.followUpSection.onTimeoutOrReject}</div>
+                  <span className="inline-flex items-center gap-1.5 shrink-0">
+                    {view.followUpSection.matterLabel ? (
+                      <span className="text-xs px-1.5 py-0.5 rounded-[var(--r-micro)] bg-[var(--accent-soft)] text-[var(--accent)]">
+                        关联：{view.followUpSection.matterLabel}
+                      </span>
+                    ) : null}
+                    <span className="text-xs text-[var(--ink-tertiary)]">{showFollowUp ? '收起' : '展开说明'}</span>
+                  </span>
+                </button>
+              ) : (
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="text-xs font-semibold text-[var(--ink-secondary)]">批准或不批的后续</span>
+                  {view.followUpSection.matterLabel ? (
+                    <span className="text-xs px-1.5 py-0.5 rounded-[var(--r-micro)] bg-[var(--accent-soft)] text-[var(--accent)]">
+                      关联：{view.followUpSection.matterLabel}
+                    </span>
+                  ) : null}
+                </div>
+              )}
+              {!compact || showFollowUp ? (
+                <>
+                  <div className="break-words">· {view.followUpSection.onApprove}</div>
+                  <div className="break-words">· {view.followUpSection.onTimeoutOrReject}</div>
+                </>
+              ) : null}
             </div>
           ) : null}
         </div>
@@ -899,7 +1038,7 @@ export function ApprovalCard({
                 <button
                   type="button"
                   data-testid={`dismiss-delivery-${a.id}`}
-                  onClick={onDismissDelivery}
+                  onClick={handleDismissDelivery}
                   className="ut-btn-ghost px-2.5 py-1.5 text-xs text-[var(--ink-secondary)] ml-auto"
                 >
                   已手动处理，收起
@@ -934,7 +1073,7 @@ export function ApprovalCard({
                 <button
                   type="button"
                   data-testid={`dismiss-delivery-${a.id}`}
-                  onClick={onDismissDelivery}
+                  onClick={handleDismissDelivery}
                   className="ut-btn-ghost px-2.5 py-1.5 text-xs text-[var(--ink-secondary)] ml-auto"
                 >
                   已确认，收起
@@ -974,7 +1113,32 @@ export function ApprovalCard({
         <div className="text-xs text-[var(--ink-secondary)]">备注：{a.decide_note}</div>
       ) : null}
 
-      <RefusalBanner op={refusal} />
+      {!hideRefusalBanner ? <RefusalBanner op={refusal} /> : null}
+
+      {/* Stale-draft guard: if draft_version updated in background, lock approve until user confirms reading */}
+      {isStaleDraft ? (
+        <div
+          data-testid={`approval-stale-${a.id}`}
+          className="ut-reveal rounded-[var(--r-inset)] border border-[var(--status-warn)]/35 bg-[var(--status-pending-bg)] px-3 py-2 flex items-center justify-between gap-2 flex-wrap text-xs text-[var(--status-warn)]"
+        >
+          <div className="flex items-start gap-1.5 min-w-0 leading-relaxed">
+            <Icon name="alert" size={13} className="mt-0.5 shrink-0" />
+            <span className="break-words">草稿已更新至第 {a.draft_version} 版，请先确认上方最新正文后再决定。</span>
+          </div>
+          <button
+            type="button"
+            data-testid={`approval-ack-stale-${a.id}`}
+            onClick={() => {
+              setSeenVersion(a.draft_version)
+              onAckStaleVersion?.(a.draft_version)
+              setMode('none')
+            }}
+            className="ut-btn-sec px-2.5 py-1 text-xs font-medium text-[var(--ink-primary)] shrink-0"
+          >
+            草稿刚更新，点此确认已看过
+          </button>
+        </div>
+      ) : null}
 
       {/* Action Bar */}
       {isPending ? (
@@ -983,7 +1147,7 @@ export function ApprovalCard({
             <button
               type="button"
               data-testid={`approve-${a.id}`}
-              disabled={Boolean(busy) || (isAsk && !askAnswers)}
+              disabled={Boolean(busy) || isStaleDraft || (isAsk && !askAnswers)}
               onClick={() => void handleApprove()}
               className="ut-btn-primary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
             >
@@ -996,8 +1160,12 @@ export function ApprovalCard({
                     : view.isDowngradedReminder
                       ? '知道了'
                       : editing && draftText !== (a.draft ?? '')
-                        ? '保存并批准'
-                        : '批准通过'}
+                        ? view.isSend
+                          ? '保存并批准发送'
+                          : '保存并批准'
+                        : view.isSend
+                          ? '批准并发送'
+                          : '批准通过'}
               </span>
               <kbd className="ut-kbd !py-0.5 !px-1 opacity-75" aria-hidden="true">A</kbd>
             </button>
@@ -1005,7 +1173,7 @@ export function ApprovalCard({
             {a.draft != null && !editing ? (
               <button
                 type="button"
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || isStaleDraft}
                 onClick={() => setEditing(true)}
                 className="ut-btn-ghost px-2.5 py-1.5 text-xs inline-flex items-center gap-1"
               >
@@ -1017,7 +1185,7 @@ export function ApprovalCard({
             {a.kind === 'send' || a.kind === 'plan' ? (
               <button
                 type="button"
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || isStaleDraft}
                 onClick={() => setMode(mode === 'redraft' ? 'none' : 'redraft')}
                 className="ut-btn-ghost px-2.5 py-1.5 text-xs"
               >
@@ -1050,13 +1218,52 @@ export function ApprovalCard({
             ) : null}
           </div>
 
+          {mode === 'confirm_approve' ? (
+            <div
+              data-testid={`approval-confirm-bar-${a.id}`}
+              className="ut-reveal rounded-[var(--r-inset)] border border-[var(--status-warn)]/35 bg-[var(--status-pending-bg)] px-3 py-2 flex items-center justify-between gap-2 flex-wrap text-xs"
+            >
+              <span className="text-[var(--status-warn)] leading-relaxed">
+                此草稿命中承诺与边界提醒，确认核对无误后{view.isSend ? '批准并发送' : '批准通过'}？
+              </span>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  data-testid={`approve-confirm-${a.id}`}
+                  disabled={Boolean(busy) || isStaleDraft}
+                  onClick={() => void executeApprove()}
+                  className="px-3 py-1 rounded-[var(--r-btn)] bg-[var(--status-warn)] text-white text-xs font-medium disabled:opacity-50"
+                >
+                  {busy ? '处理中…' : view.isSend ? '确认批准并发送' : '确认批准'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMode('none')}
+                  className="ut-btn-ghost px-2 py-1 text-xs"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          ) : null}
+
           {sendBlock ? (
             <div data-testid={`approve-note-${a.id}`} className="text-xs text-[var(--status-warn)] leading-relaxed">
               授权后自动发送：现在批准，这张卡先等授权；授权恢复后约 30 秒内自动发出一次，不用再点。
             </div>
           ) : null}
 
-          <div data-testid={`approval-keys-hint-${a.id}`} className="text-xs text-[var(--ink-tertiary)]">
+          <div
+            data-testid={`approval-keys-hint-${a.id}`}
+            data-focused={cardFocused ? 'true' : 'false'}
+            className={`text-xs text-[var(--ink-tertiary)] transition-opacity duration-150 ${
+              compact
+                ? cardFocused
+                  ? 'opacity-100'
+                  : 'opacity-0 group-focus-within:opacity-100 pointer-events-none select-none'
+                : ''
+            }`}
+          >
             选中卡片后：A 批准 · R 拒绝 · J / K 下一张 / 上一张
           </div>
 

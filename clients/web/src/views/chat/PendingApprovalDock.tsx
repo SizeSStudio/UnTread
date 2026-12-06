@@ -1,11 +1,14 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { Approval } from '../../../../../protocol/api/entities.ts'
 import { ApprovalCard } from '../../components/ApprovalCard.tsx'
 import { DeliveryBatchBar } from '../../components/DeliveryBatchBar.tsx'
 import { WaitingItemRow } from '../../components/WaitingItemRow.tsx'
+import { toast } from '../../components/toast.tsx'
 import { store } from '../../conn/client.ts'
+import { detectDeliveredSends, parseApprovalView } from '../../lib/approvals.ts'
 import { useWaiting, waitingSummary } from '../../lib/waiting.ts'
 import type { InspectorSelection } from '../../lib/workbench.ts'
+import { useList } from '../../store/hooks.ts'
 
 /**
  * 「等你 N」 at the top of the chat (DESIGN §触6.1 第 4 条): every kind of thing waiting on me (lib/waiting.ts), all of
@@ -22,8 +25,26 @@ export function PendingApprovalDock({
   onDismissDelivery: (approval: Approval) => void
 }) {
   const { items, count, byKind, inFlight } = useWaiting(store)
+  const allApprovals = useList(store, 'approval')
+  const inFlightIdsRef = useRef<Set<string>>(new Set())
   const [open, setOpen] = useState(false)
   const empty = count === 0 && inFlight.length === 0
+
+  // Watch in-flight send cards and emit a calm settled receipt once one completes (`sending -> sent`).
+  useEffect(() => {
+    const { delivered, nextInFlightIds } = detectDeliveredSends(
+      inFlightIdsRef.current,
+      allApprovals.map((r) => r.data),
+    )
+    inFlightIdsRef.current = nextInFlightIds
+    for (const a of delivered) {
+      const recipient = parseApprovalView(a).payloadSection.recipientLabel
+      toast.success('消息已送达', {
+        id: `delivered:${a.id}`,
+        description: recipient ? `已发给 ${recipient}` : undefined,
+      })
+    }
+  }, [allApprovals])
 
   useEffect(() => {
     if (empty && open) setOpen(false)

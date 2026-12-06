@@ -44,4 +44,11 @@ describe('ChatComposer 1.0 single-row layout & Stop/Send ergonomics (#171)', () 
     assert.ok(switcherSrc.includes('agy 订阅'))
     assert.match(cssSrc, /--r-composer:\s*18px;/)
   })
+
+  it('wires stop-run busy state via useTarget and guards post-compositionend Enter (#253)', () => {
+    assert.ok(composerSrc.includes('useTarget(activeRun ? `run:${activeRun.id}` : null)'))
+    assert.ok(composerSrc.includes('disabled={Boolean(stopBusy)}'))
+    assert.ok(composerSrc.includes('isWithinImeGrace'))
+    assert.ok(composerSrc.includes('useReconnectingBannerVisible'))
+  })
 })

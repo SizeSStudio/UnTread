@@ -3,14 +3,21 @@ import { Icon, type IconName } from '../lib/icons.tsx'
 
 export type ToastTone = 'default' | 'success' | 'error' | 'warning'
 
+export type ToastActionOption = {
+  label: string
+  onClick: () => void
+}
+
 export type ToastCallOptions = {
   description?: string
   timeout?: number
   id?: string
+  action?: ToastActionOption
 }
 
 type ToastMeta = {
   tone: ToastTone
+  action?: ToastActionOption
 }
 
 // Single global @base-ui/react toast manager: zero runtime <style> injection (strict CSP safe)
@@ -21,14 +28,30 @@ function pushToast(tone: ToastTone, message: string, opts?: ToastCallOptions): s
   const title = String(message ?? '').trim()
   if (!title) return ''
   const description = opts?.description ? String(opts.description).trim() : undefined
+  const rawAction = opts?.action
+  let action: ToastActionOption | undefined
+  if (rawAction && typeof rawAction.onClick === 'function') {
+    const label = String(rawAction.label ?? '').trim()
+    if (label) {
+      let invoked = false
+      action = {
+        label,
+        onClick: () => {
+          if (invoked) return
+          invoked = true
+          rawAction.onClick()
+        },
+      }
+    }
+  }
   return toastManager.add({
     id: opts?.id,
     title,
     description,
     type: tone,
-    timeout: opts?.timeout ?? (tone === 'error' ? 6000 : 3800),
+    timeout: opts?.timeout ?? (action ? 6000 : tone === 'error' ? 6000 : 3800),
     priority: tone === 'error' ? 'high' : 'low',
-    data: { tone },
+    data: { tone, ...(action ? { action } : {}) },
   })
 }
 
@@ -77,6 +100,7 @@ function ToastList() {
             item.data?.tone ??
             (item.type === 'success' || item.type === 'error' || item.type === 'warning' ? item.type : 'default')
           const meta = TONE_META[tone]
+          const action = item.data?.action
           return (
             <Toast.Root
               key={item.id}
@@ -99,6 +123,18 @@ function ToastList() {
                     <Toast.Description className="text-xs text-[var(--ink-secondary)] mt-0.5 leading-relaxed break-words" />
                   ) : null}
                 </div>
+                {action ? (
+                  <Toast.Action
+                    data-testid="app-toast-action"
+                    onClick={() => {
+                      toastManager.close(item.id)
+                      action.onClick()
+                    }}
+                    className="ut-btn-sec px-2 py-1 text-xs font-medium text-[var(--accent)] shrink-0 self-center"
+                  >
+                    {action.label}
+                  </Toast.Action>
+                ) : null}
                 <Toast.Close
                   aria-label="关闭通知"
                   className="p-1 -mr-1 -mt-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors shrink-0"

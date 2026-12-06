@@ -55,14 +55,18 @@ test('motion layer only animates compositor properties (transform / opacity)', (
   }
 })
 
-test('prefers-reduced-motion: global fallback drops translate/scale and keeps short fades', () => {
+test('prefers-reduced-motion: global fallback drops translate/scale, suppresses .animate-pulse, and keeps short fades', () => {
   const blocks = [...css.matchAll(/@media \(prefers-reduced-motion: reduce\) \{([\s\S]*?)\n\}/g)].map((m) => m[1]!)
   const global = blocks.find((b) => b.includes('.ut-pop'))
   assert.ok(global, 'global reduced-motion block covering .ut-pop/.ut-panel missing')
   assert.match(global, /\.ut-panel/)
   assert.match(global, /transform:\s*none !important/)
+  assert.match(global, /\.animate-pulse\s*\{\s*animation:\s*none !important;\s*\}/)
   assert.match(global, /--dur-base:\s*150ms/)
   assert.match(motionSrc, /prefersReducedMotion\(\)/)
+  // One-shot calm settled cue (#253) exists and animates opacity only.
+  assert.match(css, /\.ut-settled::after\s*\{/)
+  assert.match(css, /@keyframes utSettledFade\s*\{\s*0%\s*\{\s*opacity:\s*1;\s*\}\s*100%\s*\{\s*opacity:\s*0;\s*\}\s*\}/)
   // Window resize / breakpoint changes never animate.
   assert.match(css, /:root\[data-motion="off"\][^{]*\{\s*transition:\s*none !important;/)
 })

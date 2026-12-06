@@ -8,6 +8,7 @@ import { useList } from '../store/hooks.ts'
 import inkDark from '../assets/ink-hero-dark.jpg'
 import inkLight from '../assets/ink-hero-light.jpg'
 import { VoiceCard } from '../components/VoiceCard.tsx'
+import { toast } from '../components/toast.tsx'
 import { Icon } from '../lib/icons.tsx'
 import { MotionIndicator, useFlipList } from '../lib/motion.ts'
 import { fmtTime, RefusalBanner, useTarget, useViewing } from '../lib/runtime.tsx'
@@ -20,6 +21,8 @@ type SelfPagesRes = { pages: { path: string; title: string | null; editable: boo
 type SelfPageRes = { path: string; text: string; hash: string; mtime: number | null }
 type SelfItemsRes = { seq: number; items: SelfItem[] }
 type ProposalsRes = { seq: number; proposals: Proposal[] }
+type MarkableSelfStatus = 'endorsed' | 'dropped' | 'candidate' | 'seeing_off' | 'let_go'
+const MARKABLE_SELF_STATUSES = new Set<string>(['endorsed', 'dropped', 'candidate', 'seeing_off', 'let_go'])
 
 const LIFECYCLE = [
   { key: 'candidate', label: '看见' },
@@ -67,6 +70,44 @@ function HabitLoopCard({
   const isOptimistic = item.id.startsWith('op:')
   const stepIdx = stepIndexOf(item.status)
   const consent = CONSENT_BADGE[item.status]
+
+  const markWithUndo = async (nextStatus: MarkableSelfStatus, label: string, tone: 'success' | 'message' = 'message') => {
+    const prev = item.status
+    const undoStatus: MarkableSelfStatus | null = MARKABLE_SELF_STATUSES.has(prev) ? (prev as MarkableSelfStatus) : null
+    const r = await w5.markSelfItem(item.id, { status: nextStatus })
+    if (r.ok) {
+      const opts = undoStatus
+        ? { action: { label: '撤销', onClick: () => void w5.markSelfItem(item.id, { status: undoStatus }) } }
+        : undefined
+      if (tone === 'success') toast.success(label, opts)
+      else toast.message(label, opts)
+    }
+  }
+
+  const dismissWithUndo = async () => {
+    const prev = item.status
+    const undoStatus: MarkableSelfStatus | null = MARKABLE_SELF_STATUSES.has(prev) ? (prev as MarkableSelfStatus) : null
+    const r = await w5.dismiss(`self_item:${item.id}`)
+    if (r.ok) {
+      const dismissalId = (r.body as { dismissal?: { id?: string } } | null)?.dismissal?.id
+      toast.message(
+        '已标记为「不是这样」',
+        dismissalId || undoStatus
+          ? {
+              action: {
+                label: '撤销',
+                onClick: () => {
+                  void (async () => {
+                    if (dismissalId) await w5.liftDismissal(dismissalId)
+                    if (undoStatus) await w5.markSelfItem(item.id, { status: undoStatus })
+                  })()
+                },
+              },
+            }
+          : undefined,
+      )
+    }
+  }
 
   return (
     <div
@@ -186,7 +227,7 @@ function HabitLoopCard({
             <button
               type="button"
               disabled={Boolean(busy)}
-              onClick={() => void w5.markSelfItem(item.id, { status: 'endorsed' })}
+              onClick={() => void markWithUndo('endorsed', '已认可，开启场景轻提', 'success')}
               className="ut-btn-primary px-2.5 py-1 text-xs font-medium"
             >
               认可，我想改
@@ -196,7 +237,7 @@ function HabitLoopCard({
             <button
               type="button"
               disabled={Boolean(busy)}
-              onClick={() => void w5.markSelfItem(item.id, { status: 'seeing_off' })}
+              onClick={() => void markWithUndo('seeing_off', '已进入「送一程」静默陪伴', 'success')}
               className="ut-btn-primary px-2.5 py-1 text-xs font-medium"
               title="连续多次已能自己察觉后，停止主动提醒进入静默陪伴"
             >
@@ -208,7 +249,7 @@ function HabitLoopCard({
               <button
                 type="button"
                 disabled={Boolean(busy)}
-                onClick={() => void w5.markSelfItem(item.id, { status: 'let_go' })}
+                onClick={() => void markWithUndo('let_go', '已放下这条旧辙')}
                 className="ut-btn-primary px-2.5 py-1 text-xs font-medium"
               >
                 放下
@@ -216,7 +257,7 @@ function HabitLoopCard({
               <button
                 type="button"
                 disabled={Boolean(busy)}
-                onClick={() => void w5.markSelfItem(item.id, { status: 'endorsed' })}
+                onClick={() => void markWithUndo('endorsed', '已恢复场景轻提', 'success')}
                 className="ut-btn-sec px-2.5 py-1 text-xs"
               >
                 恢复轻提
@@ -227,7 +268,7 @@ function HabitLoopCard({
             type="button"
             data-testid={`habit-dismiss-${item.id}`}
             disabled={Boolean(busy)}
-            onClick={() => void w5.dismiss(`self_item:${item.id}`)}
+            onClick={() => void dismissWithUndo()}
             className="ut-btn-ghost px-2.5 py-1 text-xs ml-auto"
           >
             不是这样
@@ -262,6 +303,8 @@ export function SelfView({
   const [newKind, setNewKind] = useState<'habit' | 'rhythm'>('habit')
   const [newSide, setNewSide] = useState<'drain' | 'nourish' | ''>('drain')
   const [newText, setNewText] = useState('')
+  const [confirmVetoId, setConfirmVetoId] = useState<string | null>(null)
+  const [confirmProposalRollbackId, setConfirmProposalRollbackId] = useState<string | null>(null)
 
   const { data: pagesRes } = useHubGet<SelfPagesRes>('/api/v1/self/pages')
   const { data: pageRes, reload: reloadPage } = useHubGet<SelfPageRes>('/api/v1/self/page', { path: pagePath })
@@ -325,6 +368,7 @@ export function SelfView({
     const r = await w5.putSelfPage(pagePath, pageDraft, hash)
     if (r.ok) {
       setEditingPage(false)
+      toast.success('功课已保存')
       reloadPage()
     }
   }
@@ -337,7 +381,10 @@ export function SelfView({
       text,
       ...(newSide ? { side: newSide } : {}),
     })
-    if (r.ok) setNewText('')
+    if (r.ok) {
+      setNewText('')
+      toast.success('已记下一条觉察')
+    }
   }
 
   const stageCounts = useMemo(() => {
@@ -618,13 +665,43 @@ export function SelfView({
                       <span className="font-mono text-xs text-[var(--ink-tertiary)] mr-1.5">{l.kind}</span>
                       <span className="text-[var(--ink-primary)]">{l.text}</span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void w5.veto(l.id).then(() => reloadLearned())}
-                      className="text-xs text-[var(--status-danger)] hover:underline shrink-0"
-                    >
-                      否掉
-                    </button>
+                    {confirmVetoId === l.id ? (
+                      <div className="ut-reveal flex items-center gap-1 shrink-0">
+                        <span className="text-xs text-[var(--status-danger)]">确认否掉？</span>
+                        <button
+                          type="button"
+                          data-testid={`learned-veto-confirm-${l.id}`}
+                          onClick={() => {
+                            setConfirmVetoId(null)
+                            void w5.veto(l.id).then((r) => {
+                              if (r.ok) {
+                                toast.message('已否掉该条偏好')
+                                reloadLearned()
+                              }
+                            })
+                          }}
+                          className="px-2 py-0.5 rounded-[var(--r-btn)] bg-[var(--status-danger)] text-white text-xs font-medium"
+                        >
+                          确认
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmVetoId(null)}
+                          className="ut-btn-ghost px-1.5 py-0.5 text-xs"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid={`learned-veto-${l.id}`}
+                        onClick={() => setConfirmVetoId(l.id)}
+                        className="text-xs text-[var(--status-danger)] hover:underline shrink-0"
+                      >
+                        否掉
+                      </button>
+                    )}
                   </div>
                 ))
               )}
@@ -647,25 +724,76 @@ export function SelfView({
                       <span className="text-xs text-[var(--ink-tertiary)]">{p.status}</span>
                     </div>
                     {p.change ? <div className="text-[var(--ink-secondary)]">{p.change}</div> : null}
-                    <div className="flex gap-1.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
                       {p.status === 'proposed' || p.status === 'held' ? (
                         <>
-                          <button type="button" onClick={() => void w5.decideProposal(p.id, { action: 'approve' }).then(() => reloadProposals())} className="ut-btn-primary px-2.5 py-0.5 text-xs">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void w5.decideProposal(p.id, { action: 'approve' }).then((r) => {
+                                if (r.ok) {
+                                  toast.success('提案已批准')
+                                  reloadProposals()
+                                }
+                              })
+                            }
+                            className="ut-btn-primary px-2.5 py-0.5 text-xs"
+                          >
                             批准
                           </button>
-                          <button type="button" onClick={() => void w5.decideProposal(p.id, { action: 'reject' }).then(() => reloadProposals())} className="ut-btn-ghost px-2 py-0.5 text-xs">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void w5.decideProposal(p.id, { action: 'reject' }).then((r) => {
+                                if (r.ok) {
+                                  toast.message('提案已拒绝')
+                                  reloadProposals()
+                                }
+                              })
+                            }
+                            className="ut-btn-ghost px-2 py-0.5 text-xs"
+                          >
                             拒绝
                           </button>
                         </>
                       ) : p.status === 'live' || p.status === 'kept' ? (
-                        <button
-                          type="button"
-                          data-testid={`proposal-rollback-${p.id}`}
-                          onClick={() => void w5.decideProposal(p.id, { action: 'rollback' }).then(() => reloadProposals())}
-                          className="ut-btn-ghost px-2.5 py-0.5 text-xs text-[var(--status-danger)]"
-                        >
-                          一键回滚
-                        </button>
+                        confirmProposalRollbackId === p.id ? (
+                          <div className="ut-reveal flex items-center gap-1.5">
+                            <span className="text-xs text-[var(--status-danger)]">确认回滚此提案？</span>
+                            <button
+                              type="button"
+                              data-testid={`proposal-rollback-confirm-${p.id}`}
+                              onClick={() => {
+                                setConfirmProposalRollbackId(null)
+                                void w5.decideProposal(p.id, { action: 'rollback' }).then((r) => {
+                                  if (r.ok) {
+                                    toast.message('提案已回滚')
+                                    reloadProposals()
+                                  }
+                                })
+                              }}
+                              className="px-2.5 py-0.5 rounded-[var(--r-btn)] bg-[var(--status-danger)] text-white text-xs font-medium"
+                            >
+                              确认
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmProposalRollbackId(null)}
+                              className="ut-btn-ghost px-2 py-0.5 text-xs"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            data-testid={`proposal-rollback-${p.id}`}
+                            onClick={() => setConfirmProposalRollbackId(p.id)}
+                            className="ut-btn-ghost px-2.5 py-0.5 text-xs text-[var(--status-danger)]"
+                          >
+                            一键回滚
+                          </button>
+                        )
                       ) : null}
                     </div>
                   </div>

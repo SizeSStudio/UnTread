@@ -100,8 +100,12 @@ export function DevicesPane() {
 
   // Track which bootstrap flow currently owns progress events
   const [activeOp, setActiveOp] = useState<'migrate' | 'secondary' | null>(null)
+  const [confirmUnpair, setConfirmUnpair] = useState(false)
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null)
 
   useEffect(() => {
+    setConfirmUnpair(false)
+    setConfirmRevokeId(null)
     if (!pairing) {
       setPairMeta(null)
       return
@@ -344,9 +348,38 @@ export function DevicesPane() {
                       {localBusy ? '重启中…' : '重启本机主节点'}
                     </button>
                   ) : null}
-                  <button type="button" onClick={() => void unpair()} className="ut-btn-ghost px-2.5 py-1.5 text-xs text-[var(--status-danger)]">
-                    解除配对
-                  </button>
+                  {confirmUnpair ? (
+                    <div className="ut-reveal flex items-center gap-1.5">
+                      <span className="text-xs text-[var(--status-danger)]">确认解除配对？</span>
+                      <button
+                        type="button"
+                        data-testid="unpair-confirm-btn"
+                        onClick={() => {
+                          setConfirmUnpair(false)
+                          void unpair()
+                        }}
+                        className="px-2.5 py-1 rounded-[var(--r-btn)] bg-[var(--status-danger)] text-white text-xs font-medium"
+                      >
+                        确认
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmUnpair(false)}
+                        className="ut-btn-ghost px-2 py-1 text-xs"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="unpair-btn"
+                      onClick={() => setConfirmUnpair(true)}
+                      className="ut-btn-ghost px-2.5 py-1.5 text-xs text-[var(--status-danger)]"
+                    >
+                      解除配对
+                    </button>
+                  )}
                 </div>
               }
             >
@@ -426,9 +459,38 @@ export function DevicesPane() {
                       重启远端主节点
                     </button>
                   ) : null}
-                  <button type="button" onClick={() => void unpair()} className="ut-btn-ghost px-2.5 py-1.5 text-xs text-[var(--status-danger)]">
-                    解除配对
-                  </button>
+                  {confirmUnpair ? (
+                    <div className="ut-reveal flex items-center gap-1.5">
+                      <span className="text-xs text-[var(--status-danger)]">确认解除配对？</span>
+                      <button
+                        type="button"
+                        data-testid="unpair-confirm-btn"
+                        onClick={() => {
+                          setConfirmUnpair(false)
+                          void unpair()
+                        }}
+                        className="px-2.5 py-1 rounded-[var(--r-btn)] bg-[var(--status-danger)] text-white text-xs font-medium"
+                      >
+                        确认
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmUnpair(false)}
+                        className="ut-btn-ghost px-2 py-1 text-xs"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid="unpair-btn"
+                      onClick={() => setConfirmUnpair(true)}
+                      className="ut-btn-ghost px-2.5 py-1.5 text-xs text-[var(--status-danger)]"
+                    >
+                      解除配对
+                    </button>
+                  )}
                 </div>
               }
             >
@@ -846,13 +908,40 @@ export function DevicesPane() {
                 description={`最近活跃 ${fmtTime(d.last_seen)}${d.last_ip_masked ? ` · ${d.last_ip_masked}` : ''}`}
                 control={
                   !isMe && !d.removed_at ? (
-                    <button
-                      type="button"
-                      onClick={() => void actions.removeDevice(d.id)}
-                      className="ut-btn-ghost px-2.5 py-1 text-xs text-[var(--status-danger)]"
-                    >
-                      吊销
-                    </button>
+                    confirmRevokeId === d.id ? (
+                      <div className="ut-reveal flex items-center gap-1.5">
+                        <span className="text-xs text-[var(--status-danger)]">确认吊销？</span>
+                        <button
+                          type="button"
+                          data-testid={`revoke-device-confirm-${d.id}`}
+                          onClick={() => {
+                            setConfirmRevokeId(null)
+                            void actions.removeDevice(d.id).then((res) => {
+                              if (res.ok) toast.message(`已吊销设备「${d.name}」`)
+                            })
+                          }}
+                          className="px-2.5 py-1 rounded-[var(--r-btn)] bg-[var(--status-danger)] text-white text-xs font-medium"
+                        >
+                          确认
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmRevokeId(null)}
+                          className="ut-btn-ghost px-2 py-1 text-xs"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        data-testid={`revoke-device-${d.id}`}
+                        onClick={() => setConfirmRevokeId(d.id)}
+                        className="ut-btn-ghost px-2.5 py-1 text-xs text-[var(--status-danger)]"
+                      >
+                        吊销
+                      </button>
+                    )
                   ) : null
                 }
               />

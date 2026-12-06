@@ -4,9 +4,17 @@ import { ChevronLeft, ChevronRight, Inbox } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { isComposingKey } from '../../../shared/src/render/ime.ts'
 import { actions, store } from '../conn/client.ts'
-import { parseApprovalView, useDismissedDeliveries } from '../lib/approvals.ts'
+import {
+  isApprovalDraftStale,
+  parseApprovalView,
+  shouldRequireApproveConfirm,
+  triageSettledBeatMs,
+  useDismissedDeliveries,
+} from '../lib/approvals.ts'
 import { Icon } from '../lib/icons.tsx'
 import { formatWaitDuration } from '../lib/matter-detail.ts'
+import { prefersReducedMotion } from '../lib/motion.ts'
+import { RefusalBanner, useTarget } from '../lib/runtime.tsx'
 import { capsuleStage } from '../lib/task-capsule.ts'
 import { useWaiting, waitingSummary, type WaitingItem } from '../lib/waiting.ts'
 import {
@@ -48,9 +56,58 @@ export function WaitingTriageModal({
   const [rejecting, setRejecting] = useState(false)
   const [rejectNote, setRejectNote] = useState('')
   const [steerDraft, setSteerDraft] = useState('')
+  const [settledHold, setSettledHold] = useState<{
+    item: WaitingItem
+    label: string
+    tone: 'ok' | 'neutral'
+  } | null>(null)
+  const settledTimerRef = useRef<number | null>(null)
+  const seenVersionsRef = useRef<Map<string, number>>(new Map())
+
+  const clearSettledHold = useCallback(() => {
+    if (settledTimerRef.current !== null) {
+      window.clearTimeout(settledTimerRef.current)
+      settledTimerRef.current = null
+    }
+    setSettledHold(null)
+  }, [])
+
+  const triggerSettledBeat = useCallback(
+    (item: WaitingItem, label: string, tone: 'ok' | 'neutral') => {
+      if (settledTimerRef.current !== null) {
+        window.clearTimeout(settledTimerRef.current)
+      }
+      setSettledHold({ item, label, tone })
+      const waitMs = triageSettledBeatMs(prefersReducedMotion())
+      settledTimerRef.current = window.setTimeout(() => {
+        settledTimerRef.current = null
+        setSettledHold(null)
+      }, waitMs)
+    },
+    [],
+  )
 
   const index = clampTriageIndex(rawIdx, items.length)
-  const current: WaitingItem | undefined = items[index]
+  const liveCurrent: WaitingItem | undefined = items[index]
+  const current: WaitingItem | undefined = settledHold?.item ?? liveCurrent
+
+  const activeTarget = current
+    ? current.kind === 'approval' || current.kind === 'delivery'
+      ? `approval:${current.approval.id}`
+      : current.kind === 'task'
+        ? `lane:task:${current.task.id}`
+        : `matter:${current.matter.id}`
+    : null
+  const { refusal: activeRefusal } = useTarget(activeTarget)
+
+  useEffect(() => {
+    return () => {
+      if (settledTimerRef.current !== null) {
+        window.clearTimeout(settledTimerRef.current)
+        settledTimerRef.current = null
+      }
+    }
+  }, [])
 
   useEffect(() => {
     const d = dlgRef.current
@@ -60,11 +117,23 @@ export function WaitingTriageModal({
       setRejecting(false)
       setRejectNote('')
       setSteerDraft('')
+      clearSettledHold()
+      seenVersionsRef.current.clear()
       if (!d.open) d.showModal()
-    } else if (d.open) {
-      d.close()
+    } else {
+      clearSettledHold()
+      if (d.open) d.close()
     }
-  }, [open])
+  }, [open, clearSettledHold])
+
+  // Track the draft_version first seen per approval while this triage session is open
+  useEffect(() => {
+    if (!open || !liveCurrent || liveCurrent.kind !== 'approval') return
+    const id = liveCurrent.approval.id
+    if (!seenVersionsRef.current.has(id)) {
+      seenVersionsRef.current.set(id, liveCurrent.approval.draft_version)
+    }
+  }, [open, liveCurrent])
 
   // Reset per-item quick inputs when switching active waiting item
   useEffect(() => {
@@ -81,21 +150,24 @@ export function WaitingTriageModal({
 
   const step = useCallback(
     (delta: 1 | -1) => {
-      if (items.length <= 1) return
+      if (settledHold || items.length <= 1) return
       setRawIdx((prev) => stepTriageIndex(prev, delta, items.length))
     },
-    [items.length],
+    [items.length, settledHold],
   )
 
   const handleQuickApprove = useCallback(async () => {
-    if (!current || busy) return
+    if (!current || busy || settledHold) return
     if (current.kind === 'delivery') {
       const status = current.approval.delivery?.status
       if (status === 'failed' || status === 'unrouted' || status === 'awaiting_auth') {
         setBusy(true)
         try {
           const r = await actions.retryApproval(current.approval.id)
-          if (r.ok) toast.success('已重新排队发送')
+          if (r.ok) {
+            toast.success('已重新排队发送')
+            triggerSettledBeat(current, '已重新排队发送', 'ok')
+          }
         } finally {
           setBusy(false)
         }
@@ -109,25 +181,41 @@ export function WaitingTriageModal({
       toast.message('此项需在卡片内填写回答后提交')
       return
     }
+    const seenVer = seenVersionsRef.current.get(a.id) ?? a.draft_version
+    if (isApprovalDraftStale(a, seenVer)) {
+      toast.warning('草稿刚更新，请先在卡片内确认已看过')
+      return
+    }
     const view = parseApprovalView(a)
+    if (shouldRequireApproveConfirm(view)) {
+      toast.warning('此卡命中承诺与边界提醒，请在卡片内二次确认')
+      return
+    }
     setBusy(true)
     try {
       if (view.isDowngradedReminder) {
         const opts = Array.isArray(a.options) ? (a.options as { id?: string }[]) : []
         const firstId = typeof opts[0]?.id === 'string' ? opts[0].id : 'ok'
-        const r = await actions.decide(a, a.draft_version, { action: 'answer', option_id: firstId })
-        if (r.ok) toast.success('已确认处理')
+        const r = await actions.decide(a, seenVer, { action: 'answer', option_id: firstId })
+        if (r.ok) {
+          toast.success('已确认处理')
+          triggerSettledBeat(current, '已确认处理', 'ok')
+        }
       } else {
-        const r = await actions.decide(a, a.draft_version, { action: 'approve' })
-        if (r.ok) toast.success('已批准')
+        const r = await actions.decide(a, seenVer, { action: 'approve' })
+        if (r.ok) {
+          const label = view.isSend ? '已批准并排队发送' : '已批准'
+          toast.success(label)
+          triggerSettledBeat(current, label, 'ok')
+        }
       }
     } finally {
       setBusy(false)
     }
-  }, [current, busy])
+  }, [current, busy, settledHold, triggerSettledBeat])
 
   const handleConfirmReject = useCallback(async () => {
-    if (!current || current.kind !== 'approval' || busy) return
+    if (!current || current.kind !== 'approval' || busy || settledHold) return
     const a = current.approval
     if (a.status !== 'pending') return
     setBusy(true)
@@ -141,14 +229,15 @@ export function WaitingTriageModal({
         setRejecting(false)
         setRejectNote('')
         toast.message('已拒绝')
+        triggerSettledBeat(current, '已拒绝', 'neutral')
       }
     } finally {
       setBusy(false)
     }
-  }, [current, busy, rejectNote])
+  }, [current, busy, settledHold, rejectNote, triggerSettledBeat])
 
   const handleTaskSteer = async () => {
-    if (!current || current.kind !== 'task' || busy) return
+    if (!current || current.kind !== 'task' || busy || settledHold) return
     const text = steerDraft.trim()
     if (!text) return
     setBusy(true)
@@ -167,6 +256,8 @@ export function WaitingTriageModal({
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent) => {
+      // Hitstop guard: never allow key-repeat to cascade approvals across outbound cards.
+      if (e.repeat) return
       if (isComposingKey(e)) return
       if (e.metaKey || e.ctrlKey || e.altKey) return
 
@@ -177,6 +268,7 @@ export function WaitingTriageModal({
         return
       }
 
+      if (settledHold) return
       if (isFormInputFocused(e.target)) return
 
       const key = e.key.length === 1 ? e.key.toLowerCase() : e.key
@@ -204,7 +296,7 @@ export function WaitingTriageModal({
     }
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [open, rejecting, items.length, current, step, handleQuickApprove])
+  }, [open, rejecting, settledHold, items.length, current, step, handleQuickApprove])
 
   return (
     <dialog
@@ -286,6 +378,16 @@ export function WaitingTriageModal({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5 flex flex-col gap-3">
+          <RefusalBanner op={activeRefusal} />
+          {settledHold ? (
+            <div
+              data-testid="triage-settled-beat"
+              className={`ut-settled ${settledHold.tone === 'ok' ? 'ut-settled-ok border-[var(--status-ok)]/30 bg-[var(--status-online-bg)] text-[var(--status-ok)]' : 'border-[var(--border-strong)] bg-[var(--bg-subtle)] text-[var(--ink-secondary)]'} rounded-[var(--r-inset)] border px-3 py-2 flex items-center gap-2 text-xs font-medium`}
+            >
+              <Icon name="check" size={13} className="shrink-0" />
+              <span>{settledHold.label} · 即将切换下一项…</span>
+            </div>
+          ) : null}
           {!current ? (
             <div data-testid="waiting-triage-empty" className="py-12 flex flex-col items-center text-center gap-2">
               <div className="w-10 h-10 rounded-full bg-[var(--status-online-bg)] text-[var(--status-ok)] flex items-center justify-center">
@@ -300,7 +402,10 @@ export function WaitingTriageModal({
               </button>
             </div>
           ) : current.kind === 'approval' || current.kind === 'delivery' ? (
-            <div data-testid={`triage-item-${current.key}`} className="flex flex-col gap-3">
+            <div
+              data-testid={`triage-item-${current.key}`}
+              className={`flex flex-col gap-3 ${settledHold ? 'opacity-70 pointer-events-none transition-opacity' : ''}`}
+            >
               {rejecting && current.kind === 'approval' ? (
                 <div
                   data-testid="triage-reject-bar"
@@ -346,6 +451,10 @@ export function WaitingTriageModal({
               <ApprovalCard
                 key={current.key}
                 approval={current.approval}
+                hideRefusalBanner
+                onAckStaleVersion={(ver) => {
+                  seenVersionsRef.current.set(current.approval.id, ver)
+                }}
                 onInspect={() => {
                   onSelect({ kind: 'approval', id: current.approval.id })
                   onClose()

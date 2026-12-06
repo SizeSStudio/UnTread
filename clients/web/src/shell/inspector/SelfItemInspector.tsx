@@ -1,25 +1,43 @@
 import { useEffect, useState } from 'react'
 import { store, w5 } from '../../conn/client.ts'
 import { isComposingKey } from '../../../../shared/src/render/ime.ts'
+import { toast } from '../../components/toast.tsx'
 import { useEntity } from '../../store/hooks.ts'
 import { RefusalBanner, useTarget } from '../../lib/runtime.tsx'
 import { SectionLabel } from './SectionLabel.tsx'
+
+type MarkableSelfStatus = 'endorsed' | 'dropped' | 'candidate' | 'seeing_off' | 'let_go'
+const MARKABLE_SELF_STATUSES = new Set<string>(['endorsed', 'dropped', 'candidate', 'seeing_off', 'let_go'])
 
 export function SelfItemInspector({ id, onDeleted }: { id: string; onDeleted: () => void }) {
   const item = useEntity(store, 'self_item', id)?.data
   const { busy, refusal } = useTarget(`self_item:${id}`)
   const [note, setNote] = useState(item?.note ?? '')
+  const [confirmDelete, setConfirmDelete] = useState(false)
 
   useEffect(() => {
     setNote(item?.note ?? '')
+    setConfirmDelete(false)
   }, [item?.id, item?.note])
 
   if (!item) return <div className="p-4 text-xs text-[var(--ink-tertiary)]">记录已移除</div>
   const isOptimistic = item.id.startsWith('op:')
 
+  const markWithUndo = async (nextStatus: MarkableSelfStatus, label: string) => {
+    const prev = item.status
+    const undoStatus: MarkableSelfStatus | null = MARKABLE_SELF_STATUSES.has(prev) ? (prev as MarkableSelfStatus) : null
+    const r = await w5.markSelfItem(item.id, { status: nextStatus })
+    if (r.ok) {
+      toast.message(label, undoStatus
+        ? { action: { label: '撤销', onClick: () => void w5.markSelfItem(item.id, { status: undoStatus }) } }
+        : undefined)
+    }
+  }
+
   const saveNote = async () => {
     if (isOptimistic) return
-    await w5.patchSelfItem(item.id, { note: note.trim() || null })
+    const r = await w5.patchSelfItem(item.id, { note: note.trim() || null })
+    if (r.ok) toast.success('备注已保存')
   }
 
   return (
@@ -41,35 +59,66 @@ export function SelfItemInspector({ id, onDeleted }: { id: string; onDeleted: ()
 
       {/* State actions */}
       {!isOptimistic ? (
-        <div className="flex flex-wrap gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           {item.status === 'candidate' ? (
-            <button type="button" disabled={Boolean(busy)} onClick={() => void w5.markSelfItem(item.id, { status: 'endorsed' })} className="ut-btn-primary px-2.5 py-1 text-xs font-medium">
+            <button type="button" disabled={Boolean(busy)} onClick={() => void markWithUndo('endorsed', '已认可，开启场景轻提')} className="ut-btn-primary px-2.5 py-1 text-xs font-medium">
               认下来（愿改）
             </button>
           ) : null}
           {item.status === 'endorsed' ? (
-            <button type="button" disabled={Boolean(busy)} onClick={() => void w5.markSelfItem(item.id, { status: 'seeing_off' })} className="ut-btn-primary px-2.5 py-1 text-xs font-medium">
+            <button type="button" disabled={Boolean(busy)} onClick={() => void markWithUndo('seeing_off', '已进入「送一程」静默陪伴')} className="ut-btn-primary px-2.5 py-1 text-xs font-medium">
               送一程
             </button>
           ) : null}
           {item.status === 'seeing_off' || item.status === 'faded' ? (
-            <button type="button" disabled={Boolean(busy)} onClick={() => void w5.markSelfItem(item.id, { status: 'let_go' })} className="ut-btn-primary px-2.5 py-1 text-xs font-medium">
+            <button type="button" disabled={Boolean(busy)} onClick={() => void markWithUndo('let_go', '已放下这条旧辙')} className="ut-btn-primary px-2.5 py-1 text-xs font-medium">
               已放下
             </button>
           ) : null}
           {item.status !== 'dropped' ? (
-            <button type="button" disabled={Boolean(busy)} onClick={() => void w5.markSelfItem(item.id, { status: 'dropped' })} className="ut-btn-ghost px-2.5 py-1 text-xs">
+            <button type="button" disabled={Boolean(busy)} onClick={() => void markWithUndo('dropped', '已标记为「不是这样」')} className="ut-btn-ghost px-2.5 py-1 text-xs">
               不是这样
             </button>
           ) : null}
-          <button
-            type="button"
-            disabled={Boolean(busy)}
-            onClick={() => void w5.deleteSelfItem(item.id).then((r) => { if (r.ok) onDeleted() })}
-            className="ut-btn-ghost px-2.5 py-1 text-xs text-[var(--status-danger)] ml-auto"
-          >
-            删除
-          </button>
+          {confirmDelete ? (
+            <div className="ut-reveal flex items-center gap-1.5 ml-auto">
+              <span className="text-xs text-[var(--status-danger)]">确认删除？</span>
+              <button
+                type="button"
+                data-testid="self-item-delete-confirm"
+                disabled={Boolean(busy)}
+                onClick={() => {
+                  setConfirmDelete(false)
+                  void w5.deleteSelfItem(item.id).then((r) => {
+                    if (r.ok) {
+                      toast.message('已删除记录')
+                      onDeleted()
+                    }
+                  })
+                }}
+                className="px-2.5 py-1 rounded-[var(--r-btn)] bg-[var(--status-danger)] text-white text-xs font-medium disabled:opacity-50"
+              >
+                确认
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(false)}
+                className="ut-btn-ghost px-2 py-1 text-xs"
+              >
+                取消
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              data-testid="self-item-delete-btn"
+              disabled={Boolean(busy)}
+              onClick={() => setConfirmDelete(true)}
+              className="ut-btn-ghost px-2.5 py-1 text-xs text-[var(--status-danger)] ml-auto"
+            >
+              删除
+            </button>
+          )}
         </div>
       ) : null}
       <RefusalBanner op={refusal} />
