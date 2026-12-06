@@ -1,10 +1,13 @@
+import { useEffect, useMemo } from 'react'
 import type { MatterRes } from '../../../../../protocol/api/ledgers.ts'
+import { opKind } from '../../../../shared/src/w5/labels.ts'
 import { store, w5 } from '../../conn/client.ts'
-import { useEntity } from '../../store/hooks.ts'
+import { useEntity, useList } from '../../store/hooks.ts'
 import { MatterTimeline } from '../../components/MatterTimeline.tsx'
 import { Icon } from '../../lib/icons.tsx'
+import { matterDomainLabel, matterStatusMeta } from '../../lib/matter-detail.ts'
 import { fmtTime, RefusalBanner, useTarget } from '../../lib/runtime.tsx'
-import { useHubGet, type InspectorSelection } from '../../lib/workbench.ts'
+import { mergeStoreEvents, useHubGet, type InspectorSelection } from '../../lib/workbench.ts'
 import { SectionLabel } from './SectionLabel.tsx'
 
 export function MatterInspector({
@@ -17,9 +20,22 @@ export function MatterInspector({
   onSelectThread: (tid: string) => void
 }) {
   const storeRec = useEntity(store, 'matter', id)
+  const storeEvents = useList(store, 'event')
   const { data, loading, reload } = useHubGet<MatterRes>(`/api/v1/matters/${encodeURIComponent(id)}`)
   const matter = data?.matter ?? storeRec?.data
   const { busy, refusal } = useTarget(`matter:${id}`)
+
+  useEffect(() => {
+    if (data?.matter) store.current('matter', data.matter, data.seq)
+    if (data?.events) {
+      for (const ev of data.events) store.current('event', ev, data.seq)
+    }
+  }, [data])
+
+  const mergedEvents = useMemo(
+    () => mergeStoreEvents(data?.events, storeEvents),
+    [data?.events, storeEvents],
+  )
 
   if (!matter && loading) return <div className="p-4 text-xs text-[var(--ink-tertiary)]">加载事项中…</div>
   if (!matter) return <div className="p-4 text-xs text-[var(--ink-tertiary)]">未找到事项 #{id}</div>
@@ -34,9 +50,11 @@ export function MatterInspector({
       <div>
         <div className="flex items-center gap-2 mb-1">
           <span className="px-2 py-0.5 rounded-[var(--r-micro)] text-xs font-medium bg-[var(--accent-soft)] text-[var(--accent)]">
-            {matter.status}
+            {matterStatusMeta(matter.status).label}
           </span>
-          {matter.domain ? <span className="text-xs text-[var(--ink-tertiary)]">{matter.domain}</span> : null}
+          {matter.domain ? (
+            <span className="text-xs text-[var(--ink-tertiary)]">{matterDomainLabel(matter.domain)}</span>
+          ) : null}
         </div>
         <h3 className="text-[15px] font-semibold text-[var(--ink-primary)] leading-snug">
           {matter.title || `事项 #${matter.id}`}
@@ -89,11 +107,11 @@ export function MatterInspector({
         </div>
       ) : null}
 
-      {data?.events?.length ? (
+      {mergedEvents.length ? (
         <div>
-          <SectionLabel>相关事件 ({data.events.length})</SectionLabel>
+          <SectionLabel>相关事件 ({mergedEvents.length})</SectionLabel>
           <div className="flex flex-col gap-1.5">
-            {data.events.slice(0, 12).map((ev) => (
+            {mergedEvents.slice(0, 12).map((ev) => (
               <div key={ev.id} className="p-2.5 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs">
                 <div className="flex items-center justify-between gap-2 mb-1">
                   <span className="font-medium text-[var(--ink-secondary)]">{ev.actor || ev.source}</span>
@@ -133,7 +151,7 @@ export function MatterInspector({
               .slice(0, 5)
               .map((op) => (
                 <div key={op.id} className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[var(--r-inset)] bg-[var(--bg-subtle)] text-xs">
-                  <span className="truncate text-[var(--ink-secondary)]">{op.summary || op.kind}</span>
+                  <span className="truncate text-[var(--ink-secondary)]">{op.summary || opKind(op.kind)}</span>
                   <button
                     type="button"
                     onClick={() => void w5.undoMatterOp(op.id).then(() => reload())}

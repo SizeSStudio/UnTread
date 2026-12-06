@@ -1,19 +1,29 @@
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import { bridge, type LocalHubState, type Pairing as BridgePairing, type TunnelStatus } from '../../../../shared/src/bridge.ts'
-import { conn, type useConn, type useHubMeta, type usePairing } from '../../conn/client.ts'
+import { actions, conn, store, type useConn, type useHubMeta, type usePairing } from '../../conn/client.ts'
 import { BrandMark, Icon } from '../../lib/icons.tsx'
+import { useTarget } from '../../lib/runtime.tsx'
 import { useTheme } from '../../lib/theme.ts'
 import type { NavTab, OpenSettingsHandler } from '../../lib/workbench.ts'
+import { useEntity } from '../../store/hooks.ts'
 
 const IS_ELECTRON_MAC =
   typeof navigator !== 'undefined' && Boolean(bridge) && /Mac/i.test(navigator.userAgent)
 
 export type ConnStatusMeta = { label: string; dot: string; clickable: boolean }
 
+const TUNNEL_STATE_ZH: Record<string, string> = {
+  off: '未开启',
+  starting: '连接中',
+  up: '已连通',
+  reconnecting: '重连中',
+  error: '异常',
+}
+
 export function connStatusMeta(s: ReturnType<typeof useConn>): ConnStatusMeta {
   switch (s.s) {
     case 'live':
-      return { label: 'Noise NK · 已连通', dot: 'bg-[var(--status-ok)]', clickable: false }
+      return { label: '已加密连通', dot: 'bg-[var(--status-ok)]', clickable: false }
     case 'connecting':
     case 'handshake':
     case 'auth':
@@ -74,6 +84,9 @@ export function WorkbenchTitlebar({
   onOpenTriage?: () => void
 }) {
   const { resolved, toggle } = useTheme()
+  const ease = useEntity(store, 'ease', 'ease')?.data
+  const easeOn = ease?.on === true
+  const { busy: easeBusy } = useTarget('ease')
   const [diagOpen, setDiagOpen] = useState(false)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const diagRef = useRef<HTMLDivElement>(null)
@@ -169,6 +182,34 @@ export function WorkbenchTitlebar({
           </button>
         ) : null}
 
+        {/* Dedicated quiet 省心模式 toggle pill (separated from model tier dropdown) */}
+        {pairing ? (
+          <button
+            type="button"
+            data-testid="titlebar-ease-toggle"
+            aria-pressed={easeOn}
+            disabled={Boolean(easeBusy)}
+            onClick={() => void actions.setEase(!easeOn)}
+            title={
+              easeOn
+                ? '省心模式已开启：只推必须你拍板的事项，点击关闭'
+                : '省心模式已关闭：点击开启以减少非必要打扰'
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs transition-colors disabled:opacity-50 ${
+              easeOn
+                ? 'border-[var(--status-ok)]/35 bg-[var(--status-online-bg)] text-[var(--status-ok)] font-medium'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]'
+            }`}
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${
+                easeOn ? 'bg-[var(--status-ok)]' : 'bg-[var(--ink-tertiary)]/60'
+              }`}
+            />
+            <span>省心</span>
+          </button>
+        ) : null}
+
         {/* Connection Status Pill + Diagnostics Popover */}
         <div ref={diagRef} className="relative">
           <button
@@ -236,7 +277,7 @@ export function WorkbenchTitlebar({
                     </div>
                     <div className="text-xs text-[var(--ink-secondary)] leading-snug">
                       {localStatus?.managedBy === 'launchd'
-                        ? '独立于客户端生命周期，关闭窗口后后端仍持续在线 · 回环 Noise NK'
+                        ? '独立于客户端生命周期，关闭窗口后后端仍持续在线 · 本地加密回环'
                         : '随桌面端启动 · 可运行 scripts/install-mac-services.sh 升级为 launchd 常驻'}
                     </div>
                   </div>
@@ -271,7 +312,7 @@ export function WorkbenchTitlebar({
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[var(--ink-tertiary)]">SSH 隧道</span>
                     <span className="font-mono">
-                      {tunnel.state}{tunnel.host ? ` · ${tunnel.host}` : ''}
+                      {TUNNEL_STATE_ZH[tunnel.state] ?? tunnel.state}{tunnel.host ? ` · ${tunnel.host}` : ''}
                     </span>
                   </div>
                 ) : null}
@@ -316,11 +357,16 @@ export function WorkbenchTitlebar({
           type="button"
           data-testid="theme-toggle"
           onClick={toggle}
-          title={resolved === 'dark' ? '切到浅色 · 素瓷靛水' : '切到深色 · 寒山银墨'}
+          aria-label={resolved === 'dark' ? '切到浅色主题' : '切到深色主题'}
+          title={
+            resolved === 'dark'
+              ? '当前深色（寒山银墨）· 点击切到浅色（素瓷靛水）'
+              : '当前浅色（素瓷靛水）· 点击切到深色（寒山银墨）'
+          }
           className="inline-flex items-center gap-1 px-2 py-1 rounded-[var(--r-inset)] text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
         >
           <Icon name={resolved === 'dark' ? 'sun' : 'moon'} size={14} />
-          <span className="hidden sm:inline">{resolved === 'dark' ? '素瓷' : '寒山'}</span>
+          <span className="hidden sm:inline">{resolved === 'dark' ? '切浅色' : '切深色'}</span>
         </button>
 
         {activeTab !== 'settings' ? (

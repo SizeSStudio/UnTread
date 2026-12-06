@@ -10,6 +10,7 @@ import { TaskStatusCapsule } from '../../components/TaskStatusCapsule.tsx'
 import { TaskStepsCard } from '../../components/TaskStepsCard.tsx'
 import { QuoteSelectionOverlay } from '../../components/chat/QuoteSelectionOverlay.tsx'
 import { ToolActionsGroup } from '../../components/chat/ToolActionsGroup.tsx'
+import { fmtBytes } from '../../components/chat/attachments.ts'
 import { formatThinkingElapsed } from '../../lib/chat-ergonomics.ts'
 import {
   TIMELINE_INITIAL_RECT,
@@ -26,6 +27,8 @@ import { capsuleStage, displayExecutorHost, isLocalOnlyNodes } from '../../lib/t
 import { buildTimelineSegments, type ChatTimelineSegment } from '../../lib/task-steps.ts'
 import {
   isSafeLightboxSrc,
+  scrollToBottomPillMeta,
+  selectAssistantLiveStreams,
   type FailedSendItem,
   type InspectorSelection,
   type SettingsPane,
@@ -40,6 +43,8 @@ const STARTERS = [
 
 export type ChatTimelineProps = {
   thread: Thread | undefined
+  /** Whether the initial bootstrap snapshot has loaded (prevents starter clicks from creating stray threads). */
+  storeLoaded?: boolean
   taskSteps?: readonly PlanStep[]
   rows: TimelineRow[]
   live: Live[]
@@ -91,6 +96,7 @@ export function ChatTimeline(props: ChatTimelineProps) {
 
 function ChatTimelineViewport({
   thread,
+  storeLoaded = true,
   taskSteps,
   rows,
   live,
@@ -116,9 +122,10 @@ function ChatTimelineViewport({
   onOpenSettings,
 }: ChatTimelineProps) {
   const localOnly = useMemo(() => isLocalOnlyNodes(nodes.map((n) => n.data)), [nodes])
+  const assistantLive = useMemo(() => selectAssistantLiveStreams(live), [live])
 
   // Track live ticking seconds while the model is thinking before the first stream token arrives.
-  const isThinking = Boolean(activeRun && live.length === 0)
+  const isThinking = Boolean(activeRun && assistantLive.length === 0)
   const thinkingFallbackRef = useRef<{ runId: string | null; ts: number }>({ runId: null, ts: Date.now() })
   if (activeRun && thinkingFallbackRef.current.runId !== activeRun.id) {
     thinkingFallbackRef.current = { runId: activeRun.id, ts: Date.now() }
@@ -382,11 +389,31 @@ function ChatTimelineViewport({
     onLoadOlder()
   }
 
+  // Track newly appended tail messages while detached from bottom so the pill can show 「有新消息」.
+  const tailRowId = rows.length > 0 ? rows[rows.length - 1]!.id : null
+  const lastTailRowIdRef = useRef<string | null>(tailRowId)
+  const [unreadBelowCount, setUnreadBelowCount] = useState(0)
+  useEffect(() => {
+    if (isAtBottom) {
+      lastTailRowIdRef.current = tailRowId
+      if (unreadBelowCount !== 0) setUnreadBelowCount(0)
+      return
+    }
+    if (tailRowId && tailRowId !== lastTailRowIdRef.current) {
+      if (lastTailRowIdRef.current !== null) {
+        setUnreadBelowCount((n) => n + 1)
+      }
+      lastTailRowIdRef.current = tailRowId
+    }
+  }, [isAtBottom, tailRowId, unreadBelowCount])
+
   // The composer floats over the timeline and publishes its height as --composer-h (ChatComposer); 10rem is the
   // one-line composer, used until it has measured itself.
   const bottomPadStyle = { paddingBottom: 'max(10rem, calc(var(--composer-h, 0px) + 1rem))' }
   const scrollPillStyle = { bottom: 'calc(var(--composer-h, 9rem) + 0.5rem)' }
-  const isEmpty = rows.length === 0 && live.length === 0 && failedSends.length === 0
+  const isEmpty = rows.length === 0 && assistantLive.length === 0 && failedSends.length === 0
+  const isStreaming = Boolean(activeRun || assistantLive.length > 0)
+  const scrollPill = scrollToBottomPillMeta({ isStreaming, unreadCount: unreadBelowCount })
 
   const renderSegment = (seg: ChatTimelineSegment) => {
     if (seg.kind === 'plan') {
@@ -550,15 +577,25 @@ function ChatTimelineViewport({
                   {thread?.title || '开始一段清净的对话'}
                 </h2>
                 <p className="mt-1.5 text-xs text-[var(--ink-secondary)] max-w-[420px] leading-relaxed">
-                  直接聊当下要办的事、让它把重活派给后台执行、或者回看这一段日子的脉络。输入 <code className="font-mono">/</code> 可呼出斜杠命令。
+                  {storeLoaded
+                    ? (
+                      <>
+                        直接聊当下要办的事、让它把重活派给后台执行、或者回看这一段日子的脉络。输入 <code className="font-mono">/</code> 可呼出斜杠命令。
+                      </>
+                    )
+                    : '正在同步对话与历史记录…'}
                 </p>
                 <div className="mt-6 flex flex-wrap justify-center gap-2 max-w-[620px]">
                   {STARTERS.map((s) => (
                     <button
                       key={s}
                       type="button"
-                      onClick={() => onSend(s)}
-                      className="ut-card ut-card-hover px-3.5 py-2 text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] text-left"
+                      disabled={!storeLoaded}
+                      onClick={() => {
+                        if (!storeLoaded) return
+                        onSend(s)
+                      }}
+                      className="ut-card ut-card-hover px-3.5 py-2 text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] text-left disabled:opacity-50 disabled:cursor-wait"
                     >
                       {s}
                     </button>
@@ -613,6 +650,27 @@ function ChatTimelineViewport({
                 data-testid={`failed-send-${item.id}`}
                 className="flex flex-col items-end mt-2 mb-3"
               >
+                {item.attachments && item.attachments.length > 0 ? (
+                  <div
+                    data-testid={`failed-send-attachments-${item.id}`}
+                    className="mb-1.5 flex flex-wrap justify-end gap-1.5 max-w-[78%]"
+                  >
+                    {item.attachments.map((att) => (
+                      <span
+                        key={att.id}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--r-inset)] border border-[var(--status-danger)]/30 bg-[var(--bg-surface)] text-xs text-[var(--ink-secondary)] opacity-90"
+                      >
+                        <Icon
+                          name={att.mime.startsWith('image/') ? 'image' : 'file'}
+                          size={12}
+                          className="text-[var(--accent)] shrink-0"
+                        />
+                        <span className="truncate max-w-[180px] text-[var(--ink-primary)]">{att.name}</span>
+                        <span className="text-xs text-[var(--ink-tertiary)] ut-num shrink-0">{fmtBytes(att.size)}</span>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
                 <div
                   style={{
                     background: 'var(--user-bubble-bg)',
@@ -672,11 +730,24 @@ function ChatTimelineViewport({
               />
             ) : null}
 
-            {live.map((l) => (
-              <LiveStreamBubble key={`${l.run}:${l.item}`} text={l.text} />
-            ))}
+            {assistantLive.map((l) =>
+              l.stale ? (
+                <div key={`${l.run}:${l.item}`}>
+                  {l.text ? <LiveStreamBubble text={l.text} /> : null}
+                  <div
+                    data-testid="live-stream-stale"
+                    className="py-1.5 inline-flex items-center gap-1.5 text-xs text-[var(--ink-tertiary)]"
+                  >
+                    <span className="inline-block w-1.5 h-1.5 rounded-full bg-[var(--status-warn)] animate-pulse" />
+                    <span>正在续接…</span>
+                  </div>
+                </div>
+              ) : (
+                <LiveStreamBubble key={`${l.run}:${l.item}`} text={l.text} />
+              ),
+            )}
 
-            {activeRun && live.length === 0 ? (
+            {activeRun && assistantLive.length === 0 ? (
               <div data-testid="run-thinking" className="py-2.5 flex items-center gap-1.5 text-xs text-[var(--ink-tertiary)]">
                 <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
                 <span>正在思考</span>
@@ -750,11 +821,22 @@ function ChatTimelineViewport({
           <button
             type="button"
             data-testid="scroll-to-bottom-pill"
-            onClick={() => void scrollToBottom('smooth')}
-            className="px-3.5 py-1.5 rounded-full text-xs font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)]/95 backdrop-blur-md border border-[var(--border-strong)] inline-flex items-center gap-1.5 shadow-[var(--shadow-md)] hover:border-[var(--accent)]/55 transition-colors cursor-pointer"
+            data-cue={isStreaming ? 'streaming' : unreadBelowCount > 0 ? 'unread' : 'idle'}
+            onClick={() => {
+              setUnreadBelowCount(0)
+              void scrollToBottom('smooth')
+            }}
+            className={`px-3.5 py-1.5 rounded-full text-xs font-medium backdrop-blur-md border inline-flex items-center gap-1.5 shadow-[var(--shadow-md)] transition-colors cursor-pointer ${
+              scrollPill.highlight
+                ? 'bg-[var(--bg-elevated)]/95 border-[var(--accent)]/55 text-[var(--accent)] hover:border-[var(--accent)]'
+                : 'bg-[var(--bg-elevated)]/95 border-[var(--border-strong)] text-[var(--ink-primary)] hover:border-[var(--accent)]/55'
+            }`}
           >
+            {isStreaming ? (
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
+            ) : null}
             <Icon name="arrowDown" size={13} />
-            <span>回到底部</span>
+            <span>{scrollPill.label}</span>
           </button>
         </div>
       ) : null}

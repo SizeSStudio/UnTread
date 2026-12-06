@@ -3,7 +3,8 @@
 import { Minimize2 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CompactRes, ContextUsageRes, type ContextUsageRes as ContextUsageData } from '../../../../../protocol/api/diagnostics.ts'
-import { conn, useConn } from '../../conn/client.ts'
+import { conn, useConn, w5 } from '../../conn/client.ts'
+import { useTarget } from '../../lib/runtime.tsx'
 import { contextRingTone, formatTokenCount } from '../../lib/workbench.ts'
 import { FloatingPopover, toast } from '../ui.tsx'
 
@@ -12,6 +13,12 @@ export { contextRingTone, formatTokenCount }
 const RING_SIZE = 20
 const RING_RADIUS = 7.5
 const RING_CIRCUMFERENCE = 2 * Math.PI * RING_RADIUS
+
+const USAGE_SOURCE_LABELS: Record<string, string> = {
+  provider: '模型实报',
+  estimate: '估算',
+  session: '会话统计',
+}
 
 export function ContextRing({
   threadId,
@@ -27,12 +34,17 @@ export function ContextRing({
   const [compactingLocal, setCompactingLocal] = useState(false)
   const [compactFeedback, setCompactFeedback] = useState<string | null>(null)
   const prevActiveRunRef = useRef(activeRun)
+  const activeThreadRef = useRef(threadId)
+  activeThreadRef.current = threadId
   const triggerRef = useRef<HTMLButtonElement>(null)
+  const { busy: compactTargetBusy } = useTarget(threadId ? `thread:${threadId}:compact` : null)
 
   const fetchUsage = useCallback(async () => {
-    if (!threadId || connState.s !== 'live') return
+    const targetId = threadId
+    if (!targetId || connState.s !== 'live') return
     try {
-      const res = await conn.request('GET', `/api/v1/threads/${encodeURIComponent(threadId)}/context`)
+      const res = await conn.request('GET', `/api/v1/threads/${encodeURIComponent(targetId)}/context`)
+      if (activeThreadRef.current !== targetId) return
       if (res.status === 404 || res.status === 501) {
         setUnsupported(true)
         setUsage(null)
@@ -46,17 +58,21 @@ export function ContextRing({
         }
       }
     } catch {
-      // Silently ignore transient transport drops; next live transition refreshes.
+      // Silently ignore transient transport drops; keep previous usage visible until next live refresh.
     }
   }, [threadId, connState.s])
 
-  // Fetch when thread or connection changes
+  // Reset only when switching threads (never blank previous usage during transient reconnects)
   useEffect(() => {
     setUsage(null)
     setUnsupported(false)
     setCompactFeedback(null)
     setOpen(false)
-    void fetchUsage()
+  }, [threadId])
+
+  // Refresh quietly whenever threadId changes or connection returns to live
+  useEffect(() => {
+    if (connState.s === 'live') void fetchUsage()
   }, [threadId, connState.s, fetchUsage])
 
   // Refresh right after an active run finishes so the arc reflects the newest turn
@@ -78,14 +94,12 @@ export function ContextRing({
   }, [usage?.compacting, threadId, connState.s, fetchUsage])
 
   const handleCompact = async () => {
-    if (!threadId || compactingLocal || usage?.compacting || activeRun) return
+    if (!threadId || compactingLocal || compactTargetBusy || usage?.compacting || activeRun) return
     setCompactingLocal(true)
     setCompactFeedback(null)
     try {
-      const res = await conn.request('POST', `/api/v1/threads/${encodeURIComponent(threadId)}/compact`, {
-        body: {},
-      })
-      if (res.status >= 200 && res.status < 300) {
+      const res = await w5.compactThread(threadId, {})
+      if (res.ok) {
         const parsed = CompactRes.safeParse(res.body)
         if (parsed.success && parsed.data.ok) {
           const msg =
@@ -101,8 +115,7 @@ export function ContextRing({
         setCompactFeedback(errMsg)
         return
       }
-      const rawErr = (res.body as { error?: string } | null)?.error
-      setCompactFeedback(rawErr || `压缩失败（${res.status}）`)
+      setCompactFeedback(res.error || `压缩失败（${res.status}）`)
     } catch (e) {
       setCompactFeedback(e instanceof Error ? e.message : '连接中断，未能压缩上下文')
     } finally {
@@ -115,7 +128,7 @@ export function ContextRing({
   const pct = Math.min(100, Math.max(0, usage.pct))
   const roundedPct = Math.round(pct)
   const tone = contextRingTone(pct)
-  const isCompacting = Boolean(usage.compacting || compactingLocal)
+  const isCompacting = Boolean(usage.compacting || compactingLocal || compactTargetBusy)
   const dashOffset = RING_CIRCUMFERENCE * (1 - pct / 100)
 
   const strokeColor =
@@ -214,7 +227,7 @@ export function ContextRing({
         <span>
           {formatTokenCount(usage.used)} / {formatTokenCount(usage.window)} tokens
         </span>
-        <span className="font-mono text-[var(--ink-tertiary)]">{usage.source}</span>
+        <span className="text-[var(--ink-tertiary)]">{USAGE_SOURCE_LABELS[usage.source] ?? usage.source}</span>
       </div>
 
       {tone !== 'normal' ? (

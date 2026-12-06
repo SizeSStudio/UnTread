@@ -8,7 +8,7 @@ import { ArtifactBundleRes, ArtifactsRes, type Artifact, type ArtifactBundleFile
 import { bridge, type StagedArtifact } from '../../../../shared/src/bridge.ts'
 import { HTML_MAX, pullAndOpenHtml, pullBlob } from '../../../../shared/src/html/pull.ts'
 import { decodeText } from '../../../../shared/src/task/diff.ts'
-import { conn } from '../../conn/client.ts'
+import { conn, w5 } from '../../conn/client.ts'
 import { Icon } from '../../lib/icons.tsx'
 import { usePresence } from '../../lib/motion.ts'
 import { useTheme } from '../../lib/theme.ts'
@@ -342,11 +342,10 @@ export function ArtifactPreviewModal({
       setReloadNonce((n) => n + 1)
     }
     if (selectedId) {
-      void conn
-        .request('PATCH', `/api/v1/artifacts/${encodeURIComponent(selectedId)}`, {
-          body: { allow_network: next },
-        })
-        .catch(() => {})
+      const res = await w5.patchArtifact(selectedId, { allow_network: next })
+      if (!res.ok) {
+        toast.error(res.error || '保存联网策略失败，当前仅对本次预览生效')
+      }
     }
   }
 

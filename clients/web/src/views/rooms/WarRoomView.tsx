@@ -28,7 +28,7 @@ import {
   participantToneFor,
   resolveRoomWakeTargets,
 } from '../../components/widgets/widget-helpers.ts'
-import { conn, store, useConn } from '../../conn/client.ts'
+import { conn, store, useConn, w5 } from '../../conn/client.ts'
 import { Icon } from '../../lib/icons.tsx'
 import {
   applyMentionSelection,
@@ -39,7 +39,7 @@ import {
 import { fmtTime, useViewing } from '../../lib/runtime.tsx'
 import type { SpecialistProfile } from '../../lib/sidebar-topology.ts'
 import { capsuleStage } from '../../lib/task-capsule.ts'
-import type { InspectorSelection } from '../../lib/workbench.ts'
+import { defaultWarRoomMembersOpen, type InspectorSelection } from '../../lib/workbench.ts'
 import { Markdown } from '../../render/Markdown.tsx'
 import { useList } from '../../store/hooks.ts'
 import { AnchoredSteerPopover } from './AnchoredSteerPopover.tsx'
@@ -65,6 +65,8 @@ export type WarRoomViewProps = {
   onSelectRoom?: (roomId: string) => void
   /** Optional pre-loaded specialists (falls back to fetching specialists.yaml/form). */
   specialists?: readonly SpecialistProfile[]
+  /** Optional hint whether the Workbench right Inspector is currently open (collapses members rail by default). */
+  inspectorOpen?: boolean
 }
 
 const POLL_ACTIVE_MS = 2_500
@@ -78,12 +80,29 @@ function mergeMessages(prev: readonly RoomMessage[], incoming: readonly RoomMess
   return [...byId.values()].sort((a, b) => (a.seq !== b.seq ? a.seq - b.seq : a.ts - b.ts))
 }
 
+function readInitialMembersOpen(inspectorOpenProp: boolean | undefined): boolean {
+  let persistedInspectorRaw: string | null = null
+  try {
+    persistedInspectorRaw = typeof localStorage !== 'undefined' ? localStorage.getItem('ut.inspectorOpen') : null
+  } catch {
+    persistedInspectorRaw = null
+  }
+  const hasInspectorDom =
+    typeof document !== 'undefined' && Boolean(document.querySelector('[data-testid="inspector-pane"]'))
+  return defaultWarRoomMembersOpen({
+    inspectorOpenProp,
+    hasInspectorDom,
+    persistedInspectorRaw,
+  })
+}
+
 export function WarRoomView({
   roomId,
   onBack,
   onSelect,
   onSelectRoom,
   specialists,
+  inspectorOpen,
 }: WarRoomViewProps) {
   useViewing(roomId ? `room:${roomId}` : 'rooms')
   const connState = useConn()
@@ -98,7 +117,7 @@ export function WarRoomView({
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [loadErr, setLoadErr] = useState<string | null>(null)
 
-  const [membersOpen, setMembersOpen] = useState(true)
+  const [membersOpen, setMembersOpen] = useState(() => readInitialMembersOpen(inspectorOpen))
   const [createOpen, setCreateOpen] = useState(false)
   const [steeringMsgId, setSteeringMsgId] = useState<string | null>(null)
   const [editingTitle, setEditingTitle] = useState(false)
@@ -112,12 +131,18 @@ export function WarRoomView({
   const [mentionTrigger, setMentionTrigger] = useState<MentionTrigger | null>(null)
   const [mentionIdx, setMentionIdx] = useState(0)
   const [atBottom, setAtBottom] = useState(true)
+  const [unreadBelowCount, setUnreadBelowCount] = useState(0)
 
   const isComposingRef = useRef(false)
   const taRef = useRef<HTMLTextAreaElement>(null)
   const composerBoxRef = useRef<HTMLDivElement>(null)
   const scrollRef = useRef<HTMLDivElement>(null)
   const lastSeqRef = useRef(0)
+  const roomIdRef = useRef(roomId)
+  roomIdRef.current = roomId
+  const optSeqRef = useRef(0)
+  const atBottomRef = useRef(atBottom)
+  atBottomRef.current = atBottom
 
   const mattersById = useMemo(
     () => new Map(matterRecs.map((r) => [r.data.id, r.data])),
@@ -133,6 +158,7 @@ export function WarRoomView({
     if (!el) return
     el.scrollTo({ top: el.scrollHeight, behavior: smooth ? 'smooth' : 'auto' })
     setAtBottom(true)
+    setUnreadBelowCount(0)
   }, [])
 
   // Fetch room list when no specific roomId is active.
@@ -142,6 +168,7 @@ export function WarRoomView({
     setLoadErr(null)
     try {
       const res = await conn.request('GET', '/api/v1/rooms', { query: { status: 'active' } })
+      if (roomIdRef.current !== null) return
       if (res.status >= 200 && res.status < 300) {
         const parsed = RoomsRes.safeParse(res.body)
         if (parsed.success) setRoomsList(parsed.data.rooms)
@@ -152,7 +179,7 @@ export function WarRoomView({
         setLoadErr(msg || `加载作战室列表失败（${res.status}）`)
       }
     } catch (e) {
-      setLoadErr(e instanceof Error ? e.message : '连接中断')
+      if (roomIdRef.current === null) setLoadErr(e instanceof Error ? e.message : '连接中断')
     } finally {
       setLoading(false)
     }
@@ -161,13 +188,15 @@ export function WarRoomView({
   // Fetch single room + recent transcript.
   const fetchRoomDetail = useCallback(
     async (opts?: { silent?: boolean }) => {
-      if (!roomId || connState.s !== 'live') return
+      const targetId = roomId
+      if (!targetId || connState.s !== 'live') return
       if (!opts?.silent) {
         setLoading(true)
         setLoadErr(null)
       }
       try {
-        const res = await conn.request('GET', `/api/v1/rooms/${encodeURIComponent(roomId)}`)
+        const res = await conn.request('GET', `/api/v1/rooms/${encodeURIComponent(targetId)}`)
+        if (roomIdRef.current !== targetId) return
         if (res.status >= 200 && res.status < 300) {
           const parsed = RoomDetailRes.safeParse(res.body)
           if (parsed.success) {
@@ -175,7 +204,7 @@ export function WarRoomView({
             if (parsed.data.messages) {
               setMessages((prev) => {
                 const merged = mergeMessages(prev, parsed.data.messages!)
-                const maxSeq = merged.reduce((mx, m) => Math.max(mx, m.seq), 0)
+                const maxSeq = merged.reduce((mx, m) => (m.id.startsWith('opt:') ? mx : Math.max(mx, m.seq)), 0)
                 lastSeqRef.current = Math.max(lastSeqRef.current, maxSeq)
                 return merged
               })
@@ -190,7 +219,9 @@ export function WarRoomView({
           )
         }
       } catch (e) {
-        if (!opts?.silent) setLoadErr(e instanceof Error ? e.message : '连接中断')
+        if (!opts?.silent && roomIdRef.current === targetId) {
+          setLoadErr(e instanceof Error ? e.message : '连接中断')
+        }
       } finally {
         if (!opts?.silent) setLoading(false)
       }
@@ -199,14 +230,16 @@ export function WarRoomView({
   )
 
   const pollDeltaMessages = useCallback(async () => {
-    if (!roomId || connState.s !== 'live') return
+    const targetId = roomId
+    if (!targetId || connState.s !== 'live') return
     try {
       const query: Record<string, string> = { limit: '100' }
       if (lastSeqRef.current > 0) query.after_seq = String(lastSeqRef.current)
       const [detailRes, msgRes] = await Promise.all([
-        conn.request('GET', `/api/v1/rooms/${encodeURIComponent(roomId)}`),
-        conn.request('GET', `/api/v1/rooms/${encodeURIComponent(roomId)}/messages`, { query }),
+        conn.request('GET', `/api/v1/rooms/${encodeURIComponent(targetId)}`),
+        conn.request('GET', `/api/v1/rooms/${encodeURIComponent(targetId)}/messages`, { query }),
       ])
+      if (roomIdRef.current !== targetId) return
       if (detailRes.status === 200) {
         const parsedDetail = RoomDetailRes.safeParse(detailRes.body)
         if (parsedDetail.success) setRoom(parsedDetail.data.room)
@@ -215,9 +248,15 @@ export function WarRoomView({
         const parsedMsgs = RoomMessagesRes.safeParse(msgRes.body)
         if (parsedMsgs.success) {
           if (parsedMsgs.data.messages.length > 0) {
+            const incoming = parsedMsgs.data.messages
             setMessages((prev) => {
-              const merged = mergeMessages(prev, parsedMsgs.data.messages)
-              const maxSeq = merged.reduce((mx, m) => Math.max(mx, m.seq), 0)
+              const prevIds = new Set(prev.map((m) => m.id))
+              const newlyAdded = incoming.filter((m) => !prevIds.has(m.id)).length
+              if (newlyAdded > 0 && !atBottomRef.current) {
+                setUnreadBelowCount((n) => n + newlyAdded)
+              }
+              const merged = mergeMessages(prev, incoming)
+              const maxSeq = merged.reduce((mx, m) => (m.id.startsWith('opt:') ? mx : Math.max(mx, m.seq)), 0)
               lastSeqRef.current = Math.max(lastSeqRef.current, maxSeq)
               return merged
             })
@@ -232,24 +271,34 @@ export function WarRoomView({
     }
   }, [roomId, connState.s])
 
-  // Initial load on roomId / live transition.
+  // Reset room state ONLY when switching roomId (never wipe messages on transient connState.s reconnects!).
   useEffect(() => {
     setSteeringMsgId(null)
     setEditingTitle(false)
     setSendErr(null)
+    setLoadErr(null)
     setNextBeforeSeq(null)
+    setAtBottom(true)
+    setUnreadBelowCount(0)
     lastSeqRef.current = 0
+    setRoom(null)
+    setMessages([])
+  }, [roomId])
+
+  // Fetch initial detail or quietly delta-sync on reconnect when connection is live.
+  useEffect(() => {
+    if (connState.s !== 'live') return
     if (!roomId) {
-      setRoom(null)
-      setMessages([])
       void fetchRoomsList()
       return
     }
-    setMessages([])
-    void fetchRoomDetail().then(() => {
-      // Also pull paginated messages list to capture next_before_seq cleanly.
+    if (lastSeqRef.current === 0) {
+      void fetchRoomDetail().then(() => {
+        void pollDeltaMessages()
+      })
+    } else {
       void pollDeltaMessages()
-    })
+    }
   }, [roomId, connState.s, fetchRoomsList, fetchRoomDetail, pollDeltaMessages])
 
   const hasActiveActivity = useMemo(() => {
@@ -269,15 +318,20 @@ export function WarRoomView({
     return () => window.clearInterval(timer)
   }, [roomId, connState.s, hasActiveActivity, pollDeltaMessages])
 
-  // Stick to bottom as new messages arrive when reader hasn't scrolled up.
+  // Stick to bottom as new messages arrive or the latest agent message grows while reader hasn't scrolled up.
+  const lastMsg = messages[messages.length - 1]
+  const tailStickSig = lastMsg ? `${messages.length}:${lastMsg.id}:${lastMsg.text.length}:${lastMsg.status}` : '0'
   useEffect(() => {
     if (atBottom && messages.length > 0) {
       scrollToBottom(false)
     }
-  }, [messages.length, atBottom, scrollToBottom])
+  }, [tailStickSig, atBottom, messages.length, scrollToBottom])
 
   const handleLoadOlder = async () => {
     if (!roomId || nextBeforeSeq == null || loadingOlder) return
+    const el = scrollRef.current
+    const prevScrollHeight = el?.scrollHeight ?? 0
+    const prevScrollTop = el?.scrollTop ?? 0
     setLoadingOlder(true)
     try {
       const res = await conn.request('GET', `/api/v1/rooms/${encodeURIComponent(roomId)}/messages`, {
@@ -288,6 +342,14 @@ export function WarRoomView({
         if (parsed.success) {
           setMessages((prev) => mergeMessages(parsed.data.messages, prev))
           setNextBeforeSeq(parsed.data.next_before_seq ?? null)
+          if (el) {
+            window.requestAnimationFrame(() => {
+              const cur = scrollRef.current
+              if (!cur) return
+              const delta = cur.scrollHeight - prevScrollHeight
+              if (delta > 0) cur.scrollTop = prevScrollTop + delta
+            })
+          }
         }
       }
     } finally {
@@ -379,12 +441,16 @@ export function WarRoomView({
     const nextTitle = titleDraft.trim()
     setEditingTitle(false)
     if (!nextTitle || nextTitle === room.title) return
-    const res = await conn.request('PATCH', `/api/v1/rooms/${encodeURIComponent(room.id)}`, {
-      body: { title: nextTitle },
-    })
-    if (res.status >= 200 && res.status < 300) {
+    const prevTitle = room.title
+    const targetRoomId = room.id
+    setRoom((cur) => (cur && cur.id === targetRoomId ? { ...cur, title: nextTitle } : cur))
+    const res = await w5.patchRoom(targetRoomId, { title: nextTitle })
+    if (res.ok) {
       const parsed = RoomRes.safeParse(res.body)
       if (parsed.success) setRoom(parsed.data.room)
+    } else {
+      setRoom((cur) => (cur && cur.id === targetRoomId ? { ...cur, title: prevTitle } : cur))
+      toast.error(res.error || `重命名作战室失败（${res.status}）`)
     }
   }
 
@@ -393,32 +459,53 @@ export function WarRoomView({
     const trimmed = draft.trim()
     if (!trimmed) return
 
+    const targetRoomId = room.id
     const mentions = parseRoomMentions(trimmed, room.participants)
     const kind = isDecision ? 'decision' : mentions.length > 0 ? 'mention' : 'message'
+    const optId = `opt:${Date.now().toString(36)}:${++optSeqRef.current}`
+    const optimisticMsg: RoomMessage = {
+      id: optId,
+      room_id: targetRoomId,
+      seq: lastSeqRef.current + 1_000_000 + optSeqRef.current,
+      author_kind: 'owner',
+      author_id: 'owner',
+      author_label: '我',
+      kind,
+      text: trimmed,
+      mentions,
+      reply_to_id: null,
+      task_id: null,
+      status: 'queued',
+      meta_json: null,
+      ts: Date.now(),
+    }
 
     setSending(true)
     setSendErr(null)
+    setDraft('')
+    setIsDecision(false)
+    setMentionTrigger(null)
+    setMessages((prev) => mergeMessages(prev, [optimisticMsg]))
+    scrollToBottom(true)
+
     try {
-      const res = await conn.request('POST', `/api/v1/rooms/${encodeURIComponent(room.id)}/messages`, {
-        body: {
-          text: trimmed,
-          kind,
-          ...(mentions.length > 0 ? { mentions } : {}),
-          mode: 'queue',
-        },
+      const res = await w5.postRoomMessage(targetRoomId, {
+        text: trimmed,
+        kind,
+        ...(mentions.length > 0 ? { mentions } : {}),
+        mode: 'queue',
       })
-      if (res.status < 200 || res.status >= 300) {
-        const msg = (res.body as { error?: string } | null)?.error
-        setSendErr(msg ? `${res.status}: ${msg}` : `发送失败（${res.status}）`)
+      if (!res.ok) {
+        setMessages((prev) => prev.filter((m) => m.id !== optId))
+        setDraft((cur) => (cur.trim() ? cur : trimmed))
+        setSendErr(res.error || `发送失败（${res.status}）`)
         return
       }
       const parsed = RoomMessageCreateRes.safeParse(res.body)
-      setDraft('')
-      setIsDecision(false)
-      setMentionTrigger(null)
       if (parsed.success) {
         setMessages((prev) => {
-          const merged = mergeMessages(prev, [parsed.data.message])
+          const withoutOpt = prev.filter((m) => m.id !== optId)
+          const merged = mergeMessages(withoutOpt, [parsed.data.message])
           lastSeqRef.current = Math.max(lastSeqRef.current, parsed.data.message.seq)
           return merged
         })
@@ -426,10 +513,14 @@ export function WarRoomView({
           const labels = parsed.data.woken.map((id) => participantsById.get(id)?.label ?? id)
           toast.message(`已唤醒 ${labels.join('、')}`)
         }
+      } else {
+        setMessages((prev) => prev.filter((m) => m.id !== optId))
       }
       scrollToBottom(true)
       window.setTimeout(() => void pollDeltaMessages(), 650)
     } catch (e) {
+      setMessages((prev) => prev.filter((m) => m.id !== optId))
+      setDraft((cur) => (cur.trim() ? cur : trimmed))
       setSendErr(e instanceof Error ? e.message : '网络中断，未能发送')
     } finally {
       setSending(false)
@@ -743,7 +834,9 @@ export function WarRoomView({
               const el = scrollRef.current
               if (!el) return
               const dist = el.scrollHeight - el.scrollTop - el.clientHeight
-              setAtBottom(dist < 64)
+              const nextAtBottom = dist < 64
+              setAtBottom(nextAtBottom)
+              if (nextAtBottom) setUnreadBelowCount(0)
             }}
             className="flex-1 overflow-y-auto px-5 py-4"
           >
@@ -810,6 +903,7 @@ export function WarRoomView({
                   // Owner message
                   if (msg.author_kind === 'owner') {
                     const isDec = msg.kind === 'decision'
+                    const isOptimistic = msg.id.startsWith('opt:')
                     return (
                       <div
                         key={msg.id}
@@ -847,12 +941,18 @@ export function WarRoomView({
                             color: 'var(--user-bubble-ink)',
                             borderColor: isDec ? 'var(--accent-ring)' : 'var(--user-bubble-border)',
                           }}
-                          className="max-w-[82%] px-4 py-2.5 rounded-[18px] rounded-br-md border text-chat leading-[1.6] whitespace-pre-wrap break-words select-text"
+                          className={`max-w-[82%] px-4 py-2.5 rounded-[18px] rounded-br-md border text-chat leading-[1.6] whitespace-pre-wrap break-words select-text ${
+                            isOptimistic ? 'opacity-80' : ''
+                          }`}
                         >
                           {msg.text}
                         </div>
                         <span className="text-[11px] text-[var(--ink-tertiary)] ut-num pr-1">
-                          {fmtTime(msg.ts)}
+                          {isOptimistic
+                            ? connState.s === 'live'
+                              ? '发送中…'
+                              : '等待重连后送达…'
+                            : fmtTime(msg.ts)}
                         </span>
                       </div>
                     )
@@ -1064,11 +1164,25 @@ export function WarRoomView({
             <div className="absolute left-1/2 -translate-x-1/2 bottom-[132px] z-10">
               <button
                 type="button"
+                data-testid="room-scroll-to-bottom"
                 onClick={() => scrollToBottom(true)}
-                className="px-3 py-1 rounded-full text-xs font-medium text-[var(--ink-primary)] bg-[var(--bg-elevated)]/95 border border-[var(--border-strong)] shadow-[var(--shadow-md)] inline-flex items-center gap-1"
+                className={`px-3 py-1 rounded-full text-xs font-medium bg-[var(--bg-elevated)]/95 border shadow-[var(--shadow-md)] inline-flex items-center gap-1.5 transition-colors ${
+                  unreadBelowCount > 0 || hasActiveActivity
+                    ? 'border-[var(--accent)]/55 text-[var(--accent)] hover:border-[var(--accent)]'
+                    : 'border-[var(--border-strong)] text-[var(--ink-primary)] hover:border-[var(--accent)]/55'
+                }`}
               >
+                {hasActiveActivity ? (
+                  <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
+                ) : null}
                 <Icon name="arrowDown" size={12} />
-                <span>回到底部</span>
+                <span>
+                  {unreadBelowCount > 0
+                    ? `有 ${unreadBelowCount} 条新消息`
+                    : hasActiveActivity
+                      ? '成员回复中 · 回到底部'
+                      : '回到底部'}
+                </span>
               </button>
             </div>
           ) : null}

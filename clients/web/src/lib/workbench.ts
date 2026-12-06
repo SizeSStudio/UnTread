@@ -2,6 +2,15 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { conn, useConn } from '../conn/client.ts'
 
 export type NavTab = 'chat' | 'work' | 'reflect' | 'self' | 'settings'
+export type WorkTab = 'approvals' | 'matters' | 'tasks' | 'tidy'
+export const WORK_TAB_EVENT = 'ut:work-tab'
+
+/** Ask App.tsx to open WorkView directly on a specific sub-tab (works even before WorkView mounts). */
+export function dispatchWorkTab(tab: WorkTab): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent<{ tab: WorkTab }>(WORK_TAB_EVENT, { detail: { tab } }))
+}
+
 export type SettingsPane =
   | 'profile'
   | 'appearance'
@@ -94,7 +103,73 @@ export function usePersistedBool(key: string, initial: boolean) {
   return [val, set] as const
 }
 
-/** Clean typed GET helper over Noise NK `conn.request`. Re-fetches when connection becomes live or key changes. */
+// ── Bounded RAM-Only SWR Cache for useHubGet (never touches localStorage/disk) ────────────────────────────────
+
+export const HUB_GET_CACHE_LIMIT = 64
+
+export type MemorySwrCache<V = unknown> = {
+  /** Pure read without mutating LRU order (safe during React render). */
+  peek: (key: string) => { hit: true; value: V } | { hit: false }
+  /** Read and promote entry to most-recently-used. */
+  get: (key: string) => { hit: true; value: V } | { hit: false }
+  set: (key: string, value: V) => void
+  delete: (key: string) => void
+  clear: () => void
+  size: () => number
+}
+
+export function createMemorySwrCache<V = unknown>(maxEntries = HUB_GET_CACHE_LIMIT): MemorySwrCache<V> {
+  const map = new Map<string, V>()
+  const cap = Math.max(1, Math.floor(maxEntries))
+  return {
+    peek(key: string) {
+      if (!map.has(key)) return { hit: false } as const
+      return { hit: true, value: map.get(key)! } as const
+    },
+    get(key: string) {
+      if (!map.has(key)) return { hit: false } as const
+      const value = map.get(key)!
+      map.delete(key)
+      map.set(key, value)
+      return { hit: true, value } as const
+    },
+    set(key: string, value: V) {
+      if (map.has(key)) map.delete(key)
+      map.set(key, value)
+      while (map.size > cap) {
+        const oldest = map.keys().next().value
+        if (oldest === undefined) break
+        map.delete(oldest)
+      }
+    },
+    delete(key: string) {
+      map.delete(key)
+    },
+    clear() {
+      map.clear()
+    },
+    size() {
+      return map.size
+    },
+  }
+}
+
+const hubGetCache = createMemorySwrCache<unknown>(HUB_GET_CACHE_LIMIT)
+let hubGetCacheResetWired = false
+
+function ensureHubGetCacheResetOnUnpair(): void {
+  if (hubGetCacheResetWired) return
+  hubGetCacheResetWired = true
+  conn.subscribe((s) => {
+    if (s.s === 'stopped') hubGetCache.clear()
+  })
+}
+
+export function clearHubGetCache(): void {
+  hubGetCache.clear()
+}
+
+/** Clean typed GET helper over Noise NK `conn.request` with bounded in-memory SWR cache (RAM only). */
 export function useHubGet<T>(
   path: string | null,
   query?: Record<string, string>,
@@ -103,26 +178,54 @@ export function useHubGet<T>(
   const c = useConn()
   // Results are tagged with the resource they came from: after path/query changes, the previous
   // resource's data must not be shown (or saved/acted on) as if it belonged to the new one.
-  // Reloads and reconnects keep the same key, so they still refresh in place without a flash.
+  // Switching back to a previously visited resource hits the RAM-only SWR cache immediately
+  // and refreshes quietly in the background without an empty/loading flash.
   const qKey = query ? JSON.stringify(query) : ''
   const resKey = path ? `${path}?${qKey}` : null
-  const [result, setResult] = useState<{ key: string | null; data: T | null; error: string | null }>({ key: null, data: null, error: null })
-  const [loading, setLoading] = useState(false)
-  const [tick, setTick] = useState(0)
   const parseRef = useRef(parse)
   parseRef.current = parse
+
+  const readCached = (key: string | null, touch: boolean): { hit: boolean; data: T | null } => {
+    if (!key) return { hit: false, data: null }
+    const entry = touch ? hubGetCache.get(key) : hubGetCache.peek(key)
+    if (!entry.hit) return { hit: false, data: null }
+    try {
+      const parsed = parseRef.current ? parseRef.current(entry.value) : (entry.value as T)
+      return { hit: true, data: parsed }
+    } catch {
+      return { hit: false, data: null }
+    }
+  }
+
+  const [result, setResult] = useState<{ key: string | null; data: T | null; error: string | null }>(() => {
+    const cached = readCached(resKey, false)
+    return cached.hit ? { key: resKey, data: cached.data, error: null } : { key: null, data: null, error: null }
+  })
+  const [loading, setLoading] = useState(false)
+  const [tick, setTick] = useState(0)
 
   const reload = useCallback(() => setTick((t) => t + 1), [])
 
   useEffect(() => {
+    ensureHubGetCacheResetOnUnpair()
+    const key = resKey
+    const cached = readCached(key, true)
     if (!path || c.s !== 'live') {
+      if (cached.hit) {
+        setResult((r) => (r.key === key && r.data !== null ? r : { key, data: cached.data, error: null }))
+      }
       setLoading(false)
       return
     }
-    const key = resKey
     let active = true
-    setLoading(true)
-    setResult((r) => (r.key === key ? { ...r, error: null } : { key, data: null, error: null }))
+    setLoading(!cached.hit)
+    setResult((r) =>
+      r.key === key
+        ? { ...r, error: null }
+        : cached.hit
+          ? { key, data: cached.data, error: null }
+          : { key, data: null, error: null },
+    )
     void conn
       .request('GET', path, query ? { query } : undefined)
       .then((res) => {
@@ -130,6 +233,7 @@ export function useHubGet<T>(
         if (res.status >= 200 && res.status < 300) {
           try {
             const parsed = parseRef.current ? parseRef.current(res.body) : (res.body as T)
+            if (key) hubGetCache.set(key, res.body)
             setResult({ key, data: parsed, error: null })
           } catch (e) {
             setResult((r) => ({ ...r, key, error: e instanceof Error ? e.message : '数据解析失败' }))
@@ -154,7 +258,12 @@ export function useHubGet<T>(
   }, [path, qKey, c.s, tick])
 
   const fresh = result.key !== null && result.key === resKey
-  return { data: fresh ? result.data : null, loading, error: fresh ? result.error : null, reload }
+  let data: T | null = fresh ? result.data : null
+  if (!fresh && resKey) {
+    const cached = readCached(resKey, false)
+    if (cached.hit) data = cached.data
+  }
+  return { data, loading: fresh ? loading : !data && loading, error: fresh ? result.error : null, reload }
 }
 
 /** Local YYYY-MM-DD date string shifted by offsetDays (0 = today, -6 = 6 days ago). */
@@ -351,6 +460,15 @@ export function isSafeLightboxSrc(src: string | null | undefined): boolean {
 
 // ── Failed Optimistic Delivery Recovery Helpers ───────────────────────────────────────────────────────────────
 
+export type FailedSendAttachment = {
+  id: string
+  name: string
+  mime: string
+  data_b64: string
+  size: number
+  previewDataUrl?: string
+}
+
 export type FailedSendItem = {
   id: string
   text: string
@@ -358,6 +476,7 @@ export type FailedSendItem = {
   ts: number
   tier: 'chat' | 'work' | 'light' | 'expert'
   thinking: boolean
+  attachments?: FailedSendAttachment[]
 }
 
 export function mergeFailedIntoDraft(currentDraft: string, failedText: string): string {
@@ -365,6 +484,24 @@ export function mergeFailedIntoDraft(currentDraft: string, failedText: string): 
   if (!cleanFailed) return currentDraft
   if (!currentDraft.trim()) return cleanFailed
   return `${cleanFailed}\n\n${currentDraft}`
+}
+
+/** Re-attach failed send files/images when returning a failed message to composer without duplicating or exceeding cap. */
+export function mergeFailedAttachments<T extends FailedSendAttachment>(
+  current: readonly T[],
+  recovered: readonly T[] | undefined,
+  maxCount = 4,
+): T[] {
+  if (!recovered || recovered.length === 0) return [...current]
+  const seen = new Set(current.map((a) => a.id))
+  const next: T[] = [...current]
+  for (const item of recovered) {
+    if (next.length >= maxCount) break
+    if (seen.has(item.id)) continue
+    seen.add(item.id)
+    next.push(item)
+  }
+  return next
 }
 
 // ── Global Command Palette Search & Recent History Helpers ────────────────────────────────────────────────────
@@ -595,4 +732,58 @@ export function shouldShowReconnectingBanner(args: {
   if (args.connState === 'live' || args.connState === 'unpaired') return false
   return Boolean(args.hadLiveSession || args.uncachedFailure)
 }
+
+// ── Issue #254 Perceived Latency, Optimistic Overlay & Information Scent Helpers ─────────────────────────────
+
+/** Overlay live/optimistic `store` event records onto GET-fetched event arrays so w5.patchEvent shows immediately. */
+export function mergeStoreEvents<E extends { id: string }>(
+  fetched: readonly E[] | undefined,
+  storeEvents: readonly { data: E }[],
+): E[] {
+  if (!fetched || fetched.length === 0) return []
+  if (storeEvents.length === 0) return [...fetched]
+  const byId = new Map(storeEvents.map((r) => [r.data.id, r.data]))
+  return fetched.map((ev) => byId.get(ev.id) ?? ev)
+}
+
+/** Filter out expanded tool live streams (`tool !== undefined`) so ChatTimeline only renders assistant bubbles. */
+export function selectAssistantLiveStreams<T extends { tool?: string }>(live: readonly T[]): T[] {
+  return live.filter((l) => l.tool === undefined)
+}
+
+/** Compute clear scroll-to-bottom pill copy & tone when scrolled up during streaming or new incoming messages. */
+export function scrollToBottomPillMeta(args: {
+  isStreaming: boolean
+  unreadCount: number
+}): { label: string; highlight: boolean } {
+  if (args.isStreaming) return { label: '正在回复', highlight: true }
+  if (args.unreadCount > 0) return { label: '有新消息', highlight: true }
+  return { label: '回到底部', highlight: false }
+}
+
+const APPROVAL_KIND_LABELS: Record<string, string> = {
+  send: '发消息确认',
+  plan: '行动方案确认',
+  glance: '节点授权',
+  ask: '节点提问',
+  proposal: '改进提案',
+  rollback: '回滚确认',
+}
+
+export function approvalKindLabel(kind: string): string {
+  return APPROVAL_KIND_LABELS[kind] ?? kind
+}
+
+/** Collapse WarRoom's members rail by default when the shell Inspector is open so layout stays ≤ 3 columns. */
+export function defaultWarRoomMembersOpen(args: {
+  inspectorOpenProp?: boolean
+  hasInspectorDom?: boolean
+  persistedInspectorRaw?: string | null
+}): boolean {
+  if (args.inspectorOpenProp !== undefined) return !args.inspectorOpenProp
+  if (args.hasInspectorDom) return false
+  if (args.persistedInspectorRaw === '0') return true
+  return false
+}
+
 

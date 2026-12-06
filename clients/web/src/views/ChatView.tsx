@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { z } from 'zod'
 import type { FormPayload } from '../../../../protocol/api/config-form.ts'
 import type { Input, Item, Thread } from '../../../../protocol/api/entities.ts'
@@ -8,8 +8,9 @@ import { ThreadItemsRes } from '../../../../protocol/api/read.ts'
 import { bridge, type SavedModelProfileSummary } from '../../../shared/src/bridge.ts'
 import { refusalText } from '../../../shared/src/conn/writes.ts'
 import { isComposingKey } from '../../../shared/src/render/ime.ts'
-import { actions, conn, store, useConn, useHubMeta, usePairing, writes } from '../conn/client.ts'
+import { actions, conn, store, useBooted, useConn, useHubMeta, usePairing, writes } from '../conn/client.ts'
 import { useEntity, useList, useTimeline } from '../store/hooks.ts'
+import { toast } from '../components/ui.tsx'
 import { ContextRing } from '../components/chat/ContextRing.tsx'
 import {
   composeDraftWithFoldedPastes,
@@ -38,6 +39,7 @@ import { formatTaskSlashPrompt, parseTaskSlashInput } from '../lib/task-capsule.
 import type { SpecialistProfile } from '../lib/sidebar-topology.ts'
 import {
   COMPOSER_INSERT_EVENT,
+  mergeFailedAttachments,
   mergeFailedIntoDraft,
   mergeQuoteIntoDraft,
   useHubGet,
@@ -66,9 +68,11 @@ export function ChatView({
   onSelect: (sel: InspectorSelection) => void
   onOpenSettings: OpenSettingsHandler
 }) {
+  const booted = useBooted()
   const pairing = usePairing()
   const connState = useConn()
   const hubMeta = useHubMeta()
+  const storeLoaded = useSyncExternalStore(store.subscribe, () => store.loaded, () => store.loaded)
   const thread = useEntity(store, 'thread', threadId ?? undefined)?.data
   const threadTask = useEntity(store, 'task', thread?.task_id ?? undefined)?.data
   const specialistId = thread?.specialist_id?.trim() || null
@@ -465,13 +469,18 @@ export function ChatView({
   const loadOlder = async () => {
     if (!thread || !nextBefore || paging) return
     setPaging(true)
-    const res = await conn.request('GET', `/api/v1/threads/${encodeURIComponent(thread.id)}/items`, {
-      query: { before: nextBefore },
-    })
-    setPaging(false)
-    if (res.status === 200) {
-      const parsed = ThreadItemsRes.safeParse(res.body)
-      if (parsed.success) store.page(thread.id, parsed.data)
+    try {
+      const res = await conn.request('GET', `/api/v1/threads/${encodeURIComponent(thread.id)}/items`, {
+        query: { before: nextBefore },
+      })
+      if (res.status === 200) {
+        const parsed = ThreadItemsRes.safeParse(res.body)
+        if (parsed.success) store.page(thread.id, parsed.data)
+      }
+    } catch {
+      toast.error('连接中断，未能加载更早消息，可稍后重试')
+    } finally {
+      setPaging(false)
     }
   }
 
@@ -491,8 +500,13 @@ export function ChatView({
     })
   }
 
-  const send = async (overrideText?: string, overrideTier?: ChatTier, overrideThinking?: boolean) => {
-    const pendingAtt = overrideText ? [] : attachments
+  const send = async (
+    overrideText?: string,
+    overrideTier?: ChatTier,
+    overrideThinking?: boolean,
+    overrideAttachments?: DraftAttachment[],
+  ) => {
+    const pendingAtt = overrideAttachments !== undefined ? overrideAttachments : (overrideText ? [] : attachments)
     const pendingPastes = overrideText ? [] : foldedPastes
     const combinedInput = overrideText ?? composeDraftWithFoldedPastes(draft, pendingPastes)
     let rawText = combinedInput.trim()
@@ -509,6 +523,11 @@ export function ChatView({
     setSendErr(null)
     let targetThread: Thread | undefined = thread
     if (!targetThread) {
+      // Never spawn a stray thread before bootstrap has delivered existing threads.
+      if (!store.loaded) {
+        setSendErr('正在同步对话列表，请稍候重试')
+        return
+      }
       const created = await actions.createThread({ domain: 'work' })
       if (!created.ok) {
         setSendErr(created.error || '新建对话失败，请检查与主节点的连接状态')
@@ -553,7 +572,15 @@ export function ChatView({
         ...prev,
         [tid]: [
           ...(prev[tid] ?? []).filter((x) => x.id !== failId),
-          { id: failId, text, error: errText, ts: Date.now(), tier: useTier, thinking: useThinking },
+          {
+            id: failId,
+            text,
+            error: errText,
+            ts: Date.now(),
+            tier: useTier,
+            thinking: useThinking,
+            ...(pendingAtt.length > 0 ? { attachments: pendingAtt } : {}),
+          },
         ],
       }))
     }
@@ -562,13 +589,16 @@ export function ChatView({
   const handleRetryFailedSend = (item: FailedSendItem) => {
     if (thread) clearFailedSend(thread.id, item.id)
     writes.dismiss(item.id)
-    void send(item.text, item.tier, item.thinking)
+    void send(item.text, item.tier, item.thinking, item.attachments ?? [])
   }
 
   const handleEditFailedSend = (item: FailedSendItem) => {
     if (thread) clearFailedSend(thread.id, item.id)
     writes.dismiss(item.id)
     setDraft(mergeFailedIntoDraft(draftRef.current, item.text))
+    if (item.attachments && item.attachments.length > 0) {
+      setAttachments((prev) => mergeFailedAttachments(prev, item.attachments))
+    }
     setSlashDismissed(true)
     focusComposerEnd()
   }
@@ -626,6 +656,17 @@ export function ChatView({
         onOpenSettings('connectors')
         break
     }
+  }
+
+  if (!booted && !pairing) {
+    return (
+      <div
+        data-testid="chat-boot-placeholder"
+        className="h-full flex flex-col items-center justify-center bg-[var(--bg-canvas)] text-xs text-[var(--ink-tertiary)] select-none"
+      >
+        <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)]/60 animate-pulse" />
+      </div>
+    )
   }
 
   if (!pairing) {
@@ -789,6 +830,7 @@ export function ChatView({
       {/* Scrollable Timeline + Floating Scroll-to-Bottom Pill + QuoteSelectionOverlay */}
       <ChatTimeline
         thread={thread}
+        storeLoaded={storeLoaded}
         taskSteps={threadTask?.steps}
         rows={rows}
         live={live}

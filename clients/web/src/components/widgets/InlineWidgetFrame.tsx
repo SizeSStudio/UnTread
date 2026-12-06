@@ -151,9 +151,10 @@ export function InlineWidgetFrame({
     return () => window.removeEventListener('message', onMessage)
   }, [id, maxHeight])
 
-  // Browser fallback document (only rebuilt when widget content or network mode changes).
+  // Browser or degraded-desktop fallback document (rebuilt when widget content, network mode, or stageErr changes).
+  const useFallbackFrame = !hasDesktopBridge || Boolean(stageErr)
   const fallbackSrcDoc = useMemo(() => {
-    if (hasDesktopBridge) return null
+    if (!useFallbackFrame) return null
     const snap = initialThemeRef.current ?? { theme: resolvedTheme, vars: readLiveThemeVars(resolvedTheme) }
     return buildFallbackWidgetDoc(html, snap.vars, {
       id,
@@ -161,7 +162,7 @@ export function InlineWidgetFrame({
       allowNetwork,
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasDesktopBridge, id, html, allowNetwork])
+  }, [useFallbackFrame, id, html, allowNetwork])
 
   const handleToggleNetwork = async () => {
     const next = !allowNetwork
@@ -263,19 +264,12 @@ export function InlineWidgetFrame({
         </div>
       </div>
 
-      {/* Body: Source View OR Sandboxed Widget Frame */}
+      {/* Body: Source View OR Sandboxed Widget Frame (degrades to fallbackSrcDoc on stageErr) */}
       {showSource ? (
         <div data-testid="widget-source-view" className="px-3 py-1 bg-[var(--bg-canvas)] max-h-[480px] overflow-y-auto">
           <CodeBlock text={html} lang="html" />
         </div>
-      ) : stageErr ? (
-        <div
-          data-testid="widget-stage-error"
-          className="px-3.5 py-3 text-xs text-[var(--status-danger)] bg-[var(--status-danger-bg)]"
-        >
-          {stageErr}
-        </div>
-      ) : hasDesktopBridge ? (
+      ) : hasDesktopBridge && !stageErr ? (
         staged ? (
           <iframe
             key={`${staged.token}:${reloadNonce}`}
@@ -300,6 +294,7 @@ export function InlineWidgetFrame({
           key={`fallback:${allowNetwork ? 'on' : 'off'}:${reloadNonce}`}
           ref={iframeRef}
           data-testid="widget-iframe"
+          data-fallback={stageErr ? 'stage-error' : undefined}
           title={displayTitle}
           srcDoc={fallbackSrcDoc ?? ''}
           sandbox={WIDGET_IFRAME_SANDBOX}

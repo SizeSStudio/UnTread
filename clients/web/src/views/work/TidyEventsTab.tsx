@@ -33,6 +33,7 @@ export function TidyEventsTab({
   tidyRunBusy,
   tidyRunBanner,
   tidyRunErr,
+  selection,
   onChangeEventView,
   onChangeEventSourceFilter,
   onRunTidyNow,
@@ -56,6 +57,7 @@ export function TidyEventsTab({
   tidyRunBusy: boolean
   tidyRunBanner: string | null
   tidyRunErr: string | null
+  selection?: InspectorSelection
   onChangeEventView: (v: 'open' | 'all') => void
   onChangeEventSourceFilter: (f: 'all' | 'feishu' | 'mail' | 'other') => void
   onRunTidyNow: () => void
@@ -301,11 +303,24 @@ export function TidyEventsTab({
               const canLinkTopic = Boolean(ev.topic && !ev.matter_id && shownMatters.length > 0)
               const isLinking = linkingEventId === ev.id
               const isUrgent = ev.state === 'open' && (ev.level === 'decide' || ev.level === 'reply')
+              const selected = selection?.kind === 'event' && selection.id === ev.id
               return (
                 <div
                   key={ev.id}
+                  role="button"
+                  tabIndex={0}
                   data-testid={`work-event-${ev.id}`}
-                  className={`ut-card p-3.5 flex flex-col gap-2 ${isUrgent ? 'border-l-2 border-l-[var(--status-warn)]' : ''}`}
+                  onClick={() => onSelect({ kind: 'event', id: ev.id })}
+                  onKeyDown={(e) => {
+                    if (e.target !== e.currentTarget) return
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      onSelect({ kind: 'event', id: ev.id })
+                    }
+                  }}
+                  className={`ut-card ut-card-hover cursor-pointer p-3.5 flex flex-col gap-2 text-left transition-colors ${
+                    isUrgent ? 'border-l-2 border-l-[var(--status-warn)]' : ''
+                  } ${selected ? 'border-[var(--accent)] ring-1 ring-[var(--accent)]/30' : ''}`}
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
@@ -329,7 +344,8 @@ export function TidyEventsTab({
                         {ev.matter_id ? (
                           <button
                             type="button"
-                            onClick={() => {
+                            onClick={(e) => {
+                              e.stopPropagation()
                               if (onOpenMatter) onOpenMatter(String(ev.matter_id))
                               else onSelect({ kind: 'matter', id: String(ev.matter_id) })
                             }}
@@ -351,7 +367,10 @@ export function TidyEventsTab({
                         <button
                           type="button"
                           data-testid={`event-watch-${ev.id}`}
-                          onClick={() => void w5.patchEvent(ev.id, { level: 'watch', state: 'open' }).then(() => onReloadEvents())}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            void w5.patchEvent(ev.id, { level: 'watch', state: 'open' }).then(() => onReloadEvents())
+                          }}
                           className="ut-btn-sec px-2.5 py-1 text-xs"
                         >
                           标为要盯
@@ -360,7 +379,8 @@ export function TidyEventsTab({
                       {canLinkTopic ? (
                         <button
                           type="button"
-                          onClick={() => {
+                          onClick={(e) => {
+                            e.stopPropagation()
                             setLinkingEventId(isLinking ? null : ev.id)
                             setLinkTargetMatterId(shownMatters[0]?.id ?? '')
                           }}
@@ -373,14 +393,20 @@ export function TidyEventsTab({
                         <>
                           <button
                             type="button"
-                            onClick={() => void w5.patchEvent(ev.id, { state: 'done' }).then(() => onReloadEvents())}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void w5.patchEvent(ev.id, { state: 'done' }).then(() => onReloadEvents())
+                            }}
                             className="ut-btn-primary px-2.5 py-1 text-xs"
                           >
                             已办
                           </button>
                           <button
                             type="button"
-                            onClick={() => void w5.patchEvent(ev.id, { state: 'seen' }).then(() => onReloadEvents())}
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              void w5.patchEvent(ev.id, { state: 'seen' }).then(() => onReloadEvents())
+                            }}
                             className="ut-btn-ghost px-2 py-1 text-xs"
                           >
                             已看
@@ -391,7 +417,10 @@ export function TidyEventsTab({
                   </div>
 
                   {isLinking && ev.topic ? (
-                    <div className="pt-2 border-t border-[var(--border-subtle)] flex items-center gap-2 flex-wrap text-xs">
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="pt-2 border-t border-[var(--border-subtle)] flex items-center gap-2 flex-wrap text-xs"
+                    >
                       <span className="text-[var(--ink-secondary)]">
                         将话头 <span className="font-mono">#{ev.topic}</span> 归入事项：
                       </span>

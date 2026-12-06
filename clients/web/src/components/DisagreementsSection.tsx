@@ -96,7 +96,7 @@ export function DisagreementsSection({
             </span>
           </div>
           <p className="text-xs text-[var(--ink-tertiary)] mt-0.5">
-            不推送打扰、不替你裁决；两边出处与日期摆在这里，点开表态或回看后消解（§0.2）
+            不推送打扰、不替你裁决；两边出处与日期摆在这里，点开表态或回看后消解
           </p>
         </div>
         <button

@@ -1,10 +1,9 @@
 import { useCallback, useMemo, useRef, useState } from 'react'
 import type { Matter, MatterBoardStage, Thread } from '../../../../../protocol/api/entities.ts'
-import { newOpId } from '../../../../shared/src/conn/writes.ts'
 import { KanbanBoard, type KanbanColumnDef, type KanbanMoveResult } from '../../components/board/KanbanBoard.tsx'
 import { PlanDagView, type PlanDagNode, type PlanDagTone } from '../../components/board/PlanDagView.tsx'
 import { toast } from '../../components/ui.tsx'
-import { conn, store, w5 } from '../../conn/client.ts'
+import { store, w5 } from '../../conn/client.ts'
 import { Icon } from '../../lib/icons.tsx'
 import {
   formatMatterFollowupMeta,
@@ -182,11 +181,8 @@ export function MattersTab({
   const handleMoveMatterStage = useCallback(
     async (matter: Matter, targetStage: MatterBoardStage): Promise<KanbanMoveResult> => {
       try {
-        const res = await conn.request('PATCH', `/api/v1/matters/${encodeURIComponent(matter.id)}/stage`, {
-          body: { board_stage: targetStage, why: '看板流转' },
-          client_op_id: newOpId(),
-        })
-        if (res.status >= 200 && res.status < 300) {
+        const res = await w5.patchMatterStage(matter.id, { board_stage: targetStage, why: '看板流转' })
+        if (res.ok) {
           const updated = (res.body as { matter?: Matter } | null)?.matter
           if (updated) store.current('matter', updated, res.seq)
           if (targetStage === 'done' && matterFilter === 'open') {
@@ -209,8 +205,7 @@ export function MattersTab({
           }
           return { ok: false, error: fallback.error || '更新事项阶段失败' }
         }
-        const err = (res.body as { error?: string } | null)?.error
-        return { ok: false, error: err || `流转被拒绝（HTTP ${res.status}）` }
+        return { ok: false, error: res.error || `流转被拒绝（HTTP ${res.status}）` }
       } catch (e) {
         return { ok: false, error: e instanceof Error ? e.message : '连接中断，无法更新阶段' }
       }

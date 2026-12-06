@@ -7,7 +7,15 @@ import { useAppRuntime, useDesktopNotifications } from './lib/runtime.tsx'
 import { OPEN_SETTINGS_EVENT } from './lib/approvals.ts'
 import { parseActionHint } from './lib/traces.ts'
 import { parseSpecialistsFromForm, type SpecialistProfile } from './lib/sidebar-topology.ts'
-import { useHubGet, type InspectorSelection, type NavTab, type OpenSettingsOpts, type SettingsPane } from './lib/workbench.ts'
+import {
+  WORK_TAB_EVENT,
+  useHubGet,
+  type InspectorSelection,
+  type NavTab,
+  type OpenSettingsOpts,
+  type SettingsPane,
+  type WorkTab,
+} from './lib/workbench.ts'
 import { AppToaster, TooltipProvider } from './components/ui.tsx'
 import { LinkGateProvider } from './shell/LinkGate.tsx'
 import { WorkbenchShell } from './shell/WorkbenchShell.tsx'
@@ -30,6 +38,7 @@ function WorkbenchApp() {
   const [settingsConfigFile, setSettingsConfigFile] = useState<string | null>(null)
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null)
   const [activeMatterId, setActiveMatterId] = useState<string | null>(null)
+  const [workTabReq, setWorkTabReq] = useState<{ tab: WorkTab; seq: number }>({ tab: 'approvals', seq: 0 })
   const [selection, setSelection] = useState<InspectorSelection>(null)
   const [incomingPairLink, setIncomingPairLink] = useState<string | null>(null)
 
@@ -51,6 +60,12 @@ function WorkbenchApp() {
     setActiveTab('chat')
   }, [])
 
+  const handleOpenWorkTab = useCallback((tab: WorkTab) => {
+    setActiveMatterId(null)
+    setWorkTabReq((prev) => ({ tab, seq: prev.seq + 1 }))
+    setActiveTab('work')
+  }, [])
+
   const handleNavigateRef = useCallback((ref: string) => {
     const idx = ref.indexOf(':')
     if (idx <= 0) return
@@ -58,10 +73,10 @@ function WorkbenchApp() {
     const id = ref.slice(idx + 1)
     if (!id) return
     if (kind === 'approval') {
-      setActiveTab('work')
+      handleOpenWorkTab('approvals')
       setSelection({ kind: 'approval', id })
     } else if (kind === 'task') {
-      setActiveTab('work')
+      handleOpenWorkTab('tasks')
       setSelection({ kind: 'task', id })
     } else if (kind === 'matter') {
       handleOpenMatter(id)
@@ -69,7 +84,7 @@ function WorkbenchApp() {
       setActiveThreadId(id)
       setActiveTab('chat')
     }
-  }, [handleOpenMatter])
+  }, [handleOpenMatter, handleOpenWorkTab])
 
   useAppRuntime(onPairLink)
   useDesktopNotifications(handleNavigateRef)
@@ -186,6 +201,18 @@ function WorkbenchApp() {
     return () => window.removeEventListener(OPEN_SETTINGS_EVENT, onOpen)
   }, [handleOpenSettings])
 
+  // Deep-link requests targeting a specific WorkView sub-tab (Sidebar service card / Focus / CommandPalette).
+  useEffect(() => {
+    const onWorkTab = (e: Event) => {
+      const tab = (e as CustomEvent<{ tab?: WorkTab }>).detail?.tab
+      if (tab === 'approvals' || tab === 'matters' || tab === 'tasks' || tab === 'tidy') {
+        handleOpenWorkTab(tab)
+      }
+    }
+    window.addEventListener(WORK_TAB_EVENT, onWorkTab)
+    return () => window.removeEventListener(WORK_TAB_EVENT, onWorkTab)
+  }, [handleOpenWorkTab])
+
   return (
     <WorkbenchShell
       activeTab={activeTab}
@@ -214,6 +241,8 @@ function WorkbenchApp() {
           selection={selection}
           onSelect={setSelection}
           onOpenSettings={handleOpenSettings}
+          requestedTab={workTabReq.tab}
+          requestedTabSeq={workTabReq.seq}
           activeMatterId={activeMatterId}
           onOpenMatter={handleOpenMatter}
           onOpenThread={handleOpenThread}

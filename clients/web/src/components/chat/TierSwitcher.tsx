@@ -29,11 +29,13 @@ export type TierSwitcherProps = {
   onToggleThinking: (next: boolean) => void
   /** Optional shortcut to jump straight into Settings → Models. */
   onOpenModels?: () => void
-  /** Optional engine indicator & ease-mode toggle surfaced inside the popover instead of cluttering the bar. */
+  /** Optional engine indicator (legacy ease props kept backwards-compatible; live ease toggle moved to WorkbenchTitlebar). */
   isAgyHarness?: boolean
   easeOn?: boolean
   easeBusy?: boolean
   onToggleEase?: () => void
+  /** Opt-in flag to render ease toggle inside this dropdown (defaults to false; WorkbenchTitlebar owns the toggle). */
+  showEaseInMenu?: boolean
   /** When true, caller renders the thinking toggle separately in the left tool group. */
   hideThinkingToggle?: boolean
   disabled?: boolean
@@ -61,6 +63,7 @@ export function TierSwitcher({
   easeOn = false,
   easeBusy = false,
   onToggleEase,
+  showEaseInMenu = false,
   hideThinkingToggle = false,
   disabled = false,
 }: TierSwitcherProps) {
@@ -93,19 +96,13 @@ export function TierSwitcher({
         <Menu.Trigger
           data-testid="tier-switcher-trigger"
           disabled={disabled}
-          title={`当前档位：${active.label}${active.model ? ` · ${active.model}` : ''}${isAgyHarness ? ' · agy 订阅' : ''}${easeOn ? ' · 省心模式已开' : ''}`}
+          title={`当前档位：${active.label}${active.model ? ` · ${active.model}` : ''}${isAgyHarness ? ' · agy 订阅' : ''}`}
           className={`h-8 px-2.5 rounded-lg inline-flex items-center gap-1.5 min-w-0 max-w-full text-sm transition-colors whitespace-nowrap disabled:opacity-50 ${
             open
               ? 'bg-[var(--bg-subtle)] text-[var(--ink-primary)]'
               : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]'
           }`}
         >
-          {easeOn ? (
-            <span
-              className="w-1.5 h-1.5 rounded-full bg-[var(--status-ok)] shrink-0"
-              aria-label="省心模式已开启"
-            />
-          ) : null}
           <span className="min-w-0 max-w-[175px] truncate">{compactTriggerText}</span>
           <Icon
             name="chevronDown"
@@ -117,7 +114,7 @@ export function TierSwitcher({
         <Menu.Portal>
           <Menu.Positioner side="top" align="end" sideOffset={8} collisionPadding={8} className="z-50 outline-none">
             <Menu.Popup
-              aria-label="对话档位与偏好"
+              aria-label="对话档位与模型"
               data-testid="tier-switcher-menu"
               className="ut-pop ut-pop-up origin-[var(--transform-origin)] w-[304px] ut-card shadow-[var(--shadow-lg)] overflow-hidden py-1 outline-none"
             >
@@ -174,7 +171,7 @@ export function TierSwitcher({
                 })}
               </Menu.RadioGroup>
 
-              {onToggleEase ? (
+              {showEaseInMenu && onToggleEase ? (
                 <div className="px-1.5 py-1.5 border-t border-[var(--border-subtle)]">
                   <Menu.Item
                     closeOnClick={false}

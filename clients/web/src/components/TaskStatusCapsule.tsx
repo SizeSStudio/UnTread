@@ -154,7 +154,7 @@ export function TaskStatusCapsule({
             }}
             className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-[var(--r-micro)] text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
           >
-            <span>看摘要</span>
+            <span>查看详情</span>
             <Icon name="chevron" size={11} />
           </button>
         </div>

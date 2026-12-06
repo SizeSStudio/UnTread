@@ -4,10 +4,13 @@ import { SearchRes, type SearchHit, type SearchScope } from '../../../../protoco
 import { isComposingKey } from '../../../shared/src/render/ime.ts'
 import { conn, store, useConn } from '../conn/client.ts'
 import { Icon, type IconName } from '../lib/icons.tsx'
+import { matterStatusMeta } from '../lib/matter-detail.ts'
 import { MotionIndicator } from '../lib/motion.ts'
 import type { SpecialistProfile } from '../lib/sidebar-topology.ts'
+import { capsuleStage } from '../lib/task-capsule.ts'
 import { useTheme } from '../lib/theme.ts'
 import {
+  dispatchWorkTab,
   highlightMatchSegments,
   loadRecentVisited,
   parseSearchHitRef,
@@ -92,12 +95,18 @@ function hitKindLabel(kind: string): string {
   switch (kind) {
     case 'message':
       return '消息'
+    case 'thread':
+      return '对话'
     case 'page':
       return '知识库'
     case 'task':
       return '任务'
     case 'matter':
       return '事项'
+    case 'approval':
+      return '审批'
+    case 'event':
+      return '事件'
     case 'room':
       return '作战室'
     case 'room_message':
@@ -281,10 +290,14 @@ export function CommandPalette({
     } else if (kind === 'matter') {
       recordRecentVisited({ kind: 'matter', id, title: hit.title })
       if (onOpenMatter) onOpenMatter(id)
-      else onNavigate('work')
+      else {
+        dispatchWorkTab('matters')
+        onNavigate('work')
+      }
     } else if (kind === 'task') {
       recordRecentVisited({ kind: 'task', id, title: hit.title })
       onSelect?.({ kind: 'task', id })
+      dispatchWorkTab('tasks')
       onNavigate('work')
     } else if (kind === 'page') {
       recordRecentVisited({ kind: 'page', id, title: hit.title })
@@ -292,6 +305,7 @@ export function CommandPalette({
       else onOpenSettings('memory')
     } else if (kind === 'approval') {
       onSelect?.({ kind: 'approval', id })
+      dispatchWorkTab('approvals')
       onNavigate('work')
     }
   }
@@ -305,9 +319,13 @@ export function CommandPalette({
       onSelectRoom?.(rec.id)
     } else if (rec.kind === 'matter') {
       if (onOpenMatter) onOpenMatter(rec.id)
-      else onNavigate('work')
+      else {
+        dispatchWorkTab('matters')
+        onNavigate('work')
+      }
     } else if (rec.kind === 'task') {
       onSelect?.({ kind: 'task', id: rec.id })
+      dispatchWorkTab('tasks')
       onNavigate('work')
     } else if (rec.kind === 'page') {
       if (onOpenFile) onOpenFile(rec.id)
@@ -456,8 +474,8 @@ export function CommandPalette({
         .slice(0, scope === 'tasks' ? 20 : 6)
       for (const t of sortedTasks) {
         const label = t.data.goal || `任务 ${t.data.id.slice(0, 6)}`
-        const hint = t.data.status
-        if (matchText(label, '后台任务', `${hint} ${t.data.agent ?? ''}`)) {
+        const hint = capsuleStage(t.data).label
+        if (matchText(label, '后台任务', `${hint} ${t.data.status} ${t.data.agent ?? ''}`)) {
           out.push({
             id: `task-${t.data.id}`,
             group: '后台任务',
@@ -467,6 +485,7 @@ export function CommandPalette({
             run: () => {
               recordRecentVisited({ kind: 'task', id: t.data.id, title: label })
               onSelect?.({ kind: 'task', id: t.data.id })
+              dispatchWorkTab('tasks')
               onNavigate('work')
             },
           })
@@ -502,16 +521,20 @@ export function CommandPalette({
         .slice(0, scope === 'matters' ? 20 : 8)
         .map((m) => {
           const label = m.data.title || `事项 #${m.data.id}`
+          const statusLabel = matterStatusMeta(m.data.status).label
           return {
             id: `m-${m.data.id}`,
             group: '在办事项',
             label,
-            hint: m.data.status,
+            hint: statusLabel,
             icon: 'work' as IconName,
             run: () => {
               recordRecentVisited({ kind: 'matter', id: m.data.id, title: label })
               if (onOpenMatter) onOpenMatter(m.data.id)
-              else onNavigate('work')
+              else {
+                dispatchWorkTab('matters')
+                onNavigate('work')
+              }
             },
           }
         })
