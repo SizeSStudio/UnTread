@@ -9,6 +9,7 @@ import { useEntity, useList, useTimeline } from '../../store/hooks.ts'
 import { fmtBytes } from '../../components/chat/attachments.ts'
 import { Icon } from '../../lib/icons.tsx'
 import { TaskStepsCard } from '../../components/TaskStepsCard.tsx'
+import { toast } from '../../components/toast.tsx'
 import { fmtTime, RefusalBanner, useTarget } from '../../lib/runtime.tsx'
 import { displayExecutorHost, isLocalOnlyNodes } from '../../lib/task-capsule.ts'
 import type { InspectorSelection } from '../../lib/workbench.ts'
@@ -38,6 +39,11 @@ export function TaskInspector({ id, onSelect }: { id: string; onSelect: (sel: In
   const [diffText, setDiffText] = useState<string | null>(null)
   const [loadingDiff, setLoadingDiff] = useState(false)
   const [diffErr, setDiffErr] = useState<string | null>(null)
+  const [confirmCancel, setConfirmCancel] = useState(false)
+
+  useEffect(() => {
+    setConfirmCancel(false)
+  }, [id, task?.status])
 
   const diffSha = shaOf(task?.diff_blob?.ref)
   useEffect(() => {
@@ -126,26 +132,58 @@ export function TaskInspector({ id, onSelect }: { id: string; onSelect: (sel: In
       ) : null}
 
       {/* Controls */}
-      <div className="flex flex-wrap gap-1.5">
+      <div className="flex flex-wrap items-center gap-1.5">
         {perms.stop ? (
           <button
             type="button"
             disabled={Boolean(busy)}
-            onClick={() => void actions.stopTask(task.id)}
+            onClick={() =>
+              void actions.stopTask(task.id).then((r) => {
+                if (r.ok) toast.message('已暂停这一轮任务')
+              })
+            }
             className="ut-btn-ghost px-2.5 py-1 text-xs"
           >
             暂停这一轮
           </button>
         ) : null}
         {perms.cancel ? (
-          <button
-            type="button"
-            disabled={Boolean(busy)}
-            onClick={() => void actions.cancelTask(task.id)}
-            className="ut-btn-ghost px-2.5 py-1 text-xs text-[var(--status-danger)]"
-          >
-            取消任务
-          </button>
+          confirmCancel ? (
+            <div className="ut-reveal flex items-center gap-1.5 flex-wrap">
+              <span className="text-xs text-[var(--status-danger)]">确认取消任务？</span>
+              <button
+                type="button"
+                data-testid="task-cancel-confirm"
+                disabled={Boolean(busy)}
+                onClick={() => {
+                  setConfirmCancel(false)
+                  void actions.cancelTask(task.id).then((r) => {
+                    if (r.ok) toast.message('任务已取消')
+                  })
+                }}
+                className="px-2.5 py-1 rounded-[var(--r-btn)] bg-[var(--status-danger)] text-white text-xs font-medium disabled:opacity-50"
+              >
+                确认
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmCancel(false)}
+                className="ut-btn-ghost px-2 py-1 text-xs"
+              >
+                取消
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              data-testid="task-cancel-btn"
+              disabled={Boolean(busy)}
+              onClick={() => setConfirmCancel(true)}
+              className="ut-btn-ghost px-2.5 py-1 text-xs text-[var(--status-danger)]"
+            >
+              取消任务
+            </button>
+          )
         ) : null}
       </div>
       <RefusalBanner op={refusal} />

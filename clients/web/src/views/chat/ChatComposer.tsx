@@ -15,6 +15,8 @@ import {
 } from '../../components/chat/SlashPopover.tsx'
 import { TierSwitcher, type ChatTier, type TierOption } from '../../components/chat/TierSwitcher.tsx'
 import { FloatingPopover } from '../../components/ui.tsx'
+import { useReconnectingBannerVisible } from '../../components/ReconnectingBanner.tsx'
+import { isWithinImeGrace } from '../../lib/approvals.ts'
 import { summarizeQueuedInput } from '../../lib/chat-ergonomics.ts'
 import { Icon } from '../../lib/icons.tsx'
 import {
@@ -26,7 +28,7 @@ import {
   type MentionTag,
 } from '../../lib/mention.ts'
 import { usePrefs } from '../../lib/prefs.ts'
-import { RefusalBanner } from '../../lib/runtime.tsx'
+import { RefusalBanner, useTarget } from '../../lib/runtime.tsx'
 import type { SpecialistProfile } from '../../lib/sidebar-topology.ts'
 import type { SettingsPane } from '../../lib/workbench.ts'
 
@@ -306,10 +308,13 @@ export function ChatComposer({
   const prefs = usePrefs()
   const matterRecords = useList(store, 'matter')
   const matters = useMemo(() => matterRecords.map((r) => r.data), [matterRecords])
+  const { busy: stopBusy, refusal: stopRefusal } = useTarget(activeRun ? `run:${activeRun.id}` : null)
+  const topReconnectingVisible = useReconnectingBannerVisible()
   const [dragActive, setDragActive] = useState(false)
   const [caret, setCaret] = useState<{ start: number; end: number }>({ start: draft.length, end: draft.length })
   const [composing, setComposing] = useState(false)
   const composingRef = useRef(false)
+  const compositionEndedAtRef = useRef(0)
   const [mentionIdx, setMentionIdx] = useState(0)
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -420,6 +425,13 @@ export function ChatComposer({
 
   const canSend = Boolean(draft.trim() || attachments.length > 0 || foldedPastes.length > 0)
   const sendTooltip = prefs.sendKey === 'enter' ? '发送 (Enter)' : '发送 (⌘Enter)'
+  const showOfflineComposerHint =
+    !topReconnectingVisible &&
+    connState.s !== 'live' &&
+    connState.s !== 'sync' &&
+    connState.s !== 'connecting' &&
+    connState.s !== 'handshake' &&
+    connState.s !== 'auth'
 
   return (
     <div ref={dockRef} className="absolute bottom-0 inset-x-0 px-5 pb-4 pt-6 pointer-events-none bg-gradient-to-t from-[var(--bg-canvas)] via-[var(--bg-canvas)]/92 to-transparent">
@@ -543,7 +555,7 @@ export function ChatComposer({
             </div>
           </div>
         ) : null}
-        {connState.s !== 'live' && connState.s !== 'sync' && connState.s !== 'connecting' && connState.s !== 'handshake' && connState.s !== 'auth' ? (
+        {showOfflineComposerHint ? (
           <div className="mb-2 px-3 py-1.5 rounded-[var(--r-inset)] bg-[var(--status-pending-bg)] border border-[var(--status-warn)]/25 text-xs text-[var(--status-warn)] flex items-center justify-between gap-2">
             <span>主节点暂未连上，发送的消息会先排队，重连后自动送达。</span>
             <button type="button" onClick={() => conn.retryNow()} className="underline underline-offset-2 shrink-0">
@@ -552,6 +564,7 @@ export function ChatComposer({
           </div>
         ) : null}
         <RefusalBanner op={refusal} className="mb-2" />
+        <RefusalBanner op={stopRefusal} className="mb-2" />
 
         {/* Slash Command Popover */}
         <SlashPopover
@@ -675,11 +688,13 @@ export function ChatComposer({
               if (!composingRef.current) syncCaretFromEl(e.currentTarget)
             }}
             onCompositionStart={() => {
+              compositionEndedAtRef.current = 0
               composingRef.current = true
               setComposing(true)
             }}
             onCompositionEnd={(e) => {
               composingRef.current = false
+              compositionEndedAtRef.current = Date.now()
               setComposing(false)
               syncCaretFromEl(e.currentTarget)
             }}
@@ -703,6 +718,8 @@ export function ChatComposer({
               }
             }}
             onKeyDown={(e) => {
+              const imeBusy = composingRef.current || isComposingKey(e.nativeEvent) || isWithinImeGrace(compositionEndedAtRef.current)
+              if (imeBusy && e.key === 'Enter') return
               if (
                 handleSlashKeyDown(e, {
                   open: slashMatch !== null,
@@ -721,7 +738,7 @@ export function ChatComposer({
               if (
                 handleMentionKeyDown(e, {
                   open: mentionOpen,
-                  isComposing: composingRef.current,
+                  isComposing: imeBusy,
                   filteredCount: mentionCandidates.length,
                   focusedIndex: mentionIdx,
                   onFocusedIndexChange: setMentionIdx,
@@ -736,7 +753,7 @@ export function ChatComposer({
               ) {
                 return
               }
-              if (composingRef.current || isComposingKey(e.nativeEvent)) return
+              if (imeBusy) return
               const shouldSend =
                 prefs.sendKey === 'enter'
                   ? e.key === 'Enter' && !e.shiftKey
@@ -804,12 +821,15 @@ export function ChatComposer({
                 <button
                   type="button"
                   data-testid="stop-run"
-                  aria-label="停止生成"
-                  title="停止生成"
+                  data-stopping={stopBusy ? 'true' : undefined}
+                  aria-busy={Boolean(stopBusy) || undefined}
+                  aria-label={stopBusy ? '正在停止生成' : '停止生成'}
+                  title={stopBusy ? '正在停止当前生成…' : '停止生成'}
+                  disabled={Boolean(stopBusy)}
                   onClick={() => void actions.stopRun(activeRun.id)}
-                  className="w-8 h-8 rounded-full bg-[var(--ink-primary)] text-[var(--bg-surface)] hover:opacity-85 active:scale-[0.97] transition-[opacity,transform] inline-flex items-center justify-center shrink-0"
+                  className="w-8 h-8 rounded-full bg-[var(--ink-primary)] text-[var(--bg-surface)] hover:opacity-85 active:scale-[0.97] disabled:opacity-55 disabled:cursor-wait transition-[opacity,transform] inline-flex items-center justify-center shrink-0"
                 >
-                  <span className="w-2.5 h-2.5 rounded-[2px] bg-current" />
+                  <span className={`w-2.5 h-2.5 rounded-[2px] bg-current ${stopBusy ? 'animate-pulse' : ''}`} />
                 </button>
               ) : (
                 <>
@@ -817,12 +837,15 @@ export function ChatComposer({
                     <button
                       type="button"
                       data-testid="stop-run"
-                      aria-label="停止当前生成"
-                      title="停止当前生成"
+                      data-stopping={stopBusy ? 'true' : undefined}
+                      aria-busy={Boolean(stopBusy) || undefined}
+                      aria-label={stopBusy ? '正在停止当前生成' : '停止当前生成'}
+                      title={stopBusy ? '正在停止当前生成…' : '停止当前生成'}
+                      disabled={Boolean(stopBusy)}
                       onClick={() => void actions.stopRun(activeRun.id)}
-                      className="w-8 h-8 rounded-full border border-[var(--border-strong)] text-[var(--status-danger)] hover:bg-[var(--status-danger-bg)] transition-colors inline-flex items-center justify-center shrink-0"
+                      className="w-8 h-8 rounded-full border border-[var(--border-strong)] text-[var(--status-danger)] hover:bg-[var(--status-danger-bg)] disabled:opacity-55 disabled:cursor-wait transition-colors inline-flex items-center justify-center shrink-0"
                     >
-                      <span className="w-2.5 h-2.5 rounded-[2px] bg-current" />
+                      <span className={`w-2.5 h-2.5 rounded-[2px] bg-current ${stopBusy ? 'animate-pulse' : ''}`} />
                     </button>
                   ) : null}
                   <button

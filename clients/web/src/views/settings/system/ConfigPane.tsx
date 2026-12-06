@@ -13,6 +13,8 @@ import {
   Switch,
   toast,
 } from '../../../components/ui.tsx'
+import { describeWideningItem } from '../../../lib/approvals.ts'
+import { Icon } from '../../../lib/icons.tsx'
 import { fmtTime, RefusalBanner, useTarget } from '../../../lib/runtime.tsx'
 import { useHubGet } from '../../../lib/workbench.ts'
 import { FormFieldRenderer } from './FormFieldRenderer.tsx'
@@ -41,10 +43,15 @@ export function ConfigPane({ initialFile, focus = null }: { initialFile?: string
   const [rawYaml, setRawYaml] = useState('')
   const [needAck, setNeedAck] = useState<string[] | null>(null)
   const [fieldErrors, setFieldErrors] = useState<FormFieldError[]>([])
+  const [confirmRollbackSha, setConfirmRollbackSha] = useState<string | null>(null)
 
   useEffect(() => {
     if (initialFile) setSelectedFile(initialFile)
   }, [initialFile])
+
+  useEffect(() => {
+    setConfirmRollbackSha(null)
+  }, [selectedFile])
 
   useEffect(() => {
     if (!focus) return
@@ -267,66 +274,131 @@ export function ConfigPane({ initialFile, focus = null }: { initialFile?: string
       {/* History Rollback */}
       {history.length > 0 ? (
         <SettingsSection title="版本历史">
-          {history.slice(0, 6).map((h) => (
-            <SettingsRow
-              key={h.sha}
-              icon="git"
-              title={h.subject}
-              badge={<span className="font-mono text-xs text-[var(--ink-tertiary)]">{h.sha.slice(0, 7)}</span>}
-              description={fmtTime(h.at)}
-              control={
-                <button
-                  type="button"
-                  onClick={() =>
-                    void (isOwnerProfile
-                      ? w5.rollbackProfile(h.sha)
-                      : w5.rollbackConfig(selectedFile, h.sha)
-                    ).then((r) => {
-                      if (r.ok) {
-                        toast.success(`已回滚 ${selectedFile} 到 ${h.sha.slice(0, 7)}`)
-                        reloadForm()
-                        reloadRaw()
-                      } else {
-                        toast.error(r.error || '回滚配置失败')
-                      }
-                    })
-                  }
-                  className="ut-btn-sec px-3 py-1.5 text-[13px]"
-                >
-                  回滚到此版本
-                </button>
-              }
-            />
-          ))}
+          {history.slice(0, 6).map((h) => {
+            const shortSha = h.sha.slice(0, 7)
+            const askingRollback = confirmRollbackSha === h.sha
+            return (
+              <SettingsRow
+                key={h.sha}
+                icon="git"
+                title={h.subject}
+                badge={<span className="font-mono text-xs text-[var(--ink-tertiary)]">{shortSha}</span>}
+                description={fmtTime(h.at)}
+                control={
+                  askingRollback ? (
+                    <div className="ut-reveal flex items-center gap-1.5">
+                      <span className="text-xs text-[var(--ink-secondary)]">确认回滚到此版本？</span>
+                      <button
+                        type="button"
+                        data-testid={`config-rollback-confirm-${shortSha}`}
+                        disabled={Boolean(busy)}
+                        onClick={() => {
+                          setConfirmRollbackSha(null)
+                          void (isOwnerProfile
+                            ? w5.rollbackProfile(h.sha)
+                            : w5.rollbackConfig(selectedFile, h.sha)
+                          ).then((r) => {
+                            if (r.ok) {
+                              toast.success(`已回滚 ${selectedFile} 到 ${shortSha}`)
+                              reloadForm()
+                              reloadRaw()
+                            } else {
+                              toast.error(r.error || '回滚配置失败')
+                            }
+                          })
+                        }}
+                        className="px-2.5 py-1 rounded-[var(--r-btn)] bg-[var(--status-warn)] text-white text-xs font-medium disabled:opacity-50"
+                      >
+                        确认
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmRollbackSha(null)}
+                        className="ut-btn-ghost px-2 py-1 text-xs"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      data-testid={`config-rollback-${shortSha}`}
+                      disabled={Boolean(busy)}
+                      onClick={() => setConfirmRollbackSha(h.sha)}
+                      className="ut-btn-sec px-3 py-1.5 text-[13px]"
+                    >
+                      回滚到此版本
+                    </button>
+                  )
+                }
+              />
+            )
+          })}
         </SettingsSection>
       ) : null}
 
       {/* WidenAck Native Modal Confirmation */}
-      <ModalSheet
-        open={needAck !== null}
-        title="确认放宽边界限制"
-        subtitle="以下配置改动会扩大权限、预算或自动放行范围，需要你本人二次确认"
-        width="520px"
-        onClose={() => setNeedAck(null)}
-      >
-        <div className="flex flex-col gap-4">
-          <ul className="list-disc pl-5 text-[13px] font-mono text-[var(--ink-primary)] space-y-1.5">
-            {(needAck ?? []).map((k) => <li key={k}>{k}</li>)}
-          </ul>
-          <div className="flex justify-end gap-2 pt-3 border-t border-[var(--border-subtle)]">
-            <button type="button" onClick={() => setNeedAck(null)} className="ut-btn-ghost px-3.5 py-1.5 text-[13px]">
-              取消
-            </button>
-            <button
-              type="button"
-              onClick={() => void doSave(needAck ?? undefined)}
-              className="ut-btn-primary px-4 py-1.5 text-[13px] font-medium"
-            >
-              确认放宽并保存
-            </button>
-          </div>
-        </div>
-      </ModalSheet>
+      {(() => {
+        const ackItems = (needAck ?? []).map(describeWideningItem)
+        const hasDanger = ackItems.some((it) => it.severity === 'danger')
+        return (
+          <ModalSheet
+            open={needAck !== null}
+            title="确认放宽边界限制"
+            subtitle="以下配置改动会扩大权限、预算或自动放行范围，请核对具体后果后再确认"
+            width="560px"
+            onClose={() => setNeedAck(null)}
+          >
+            <div className="flex flex-col gap-4">
+              <div className="flex flex-col gap-2">
+                {ackItems.map((item) => {
+                  const danger = item.severity === 'danger'
+                  return (
+                    <div
+                      key={item.key}
+                      data-testid="config-widen-ack-item"
+                      className={`rounded-[var(--r-inset)] border px-3 py-2.5 flex items-start gap-2 text-xs ${
+                        danger
+                          ? 'border-[var(--status-danger)]/35 bg-[var(--status-danger-bg)]'
+                          : 'border-[var(--status-warn)]/35 bg-[var(--status-pending-bg)]'
+                      }`}
+                    >
+                      <Icon
+                        name="alert"
+                        size={14}
+                        className={`mt-0.5 shrink-0 ${danger ? 'text-[var(--status-danger)]' : 'text-[var(--status-warn)]'}`}
+                      />
+                      <div className="min-w-0 flex-1 flex flex-col gap-1">
+                        <div className={`font-semibold leading-snug ${danger ? 'text-[var(--status-danger)]' : 'text-[var(--status-warn)]'}`}>
+                          {item.title}
+                        </div>
+                        <div className="text-[var(--ink-secondary)] leading-relaxed">{item.consequence}</div>
+                        <div className="font-mono text-[11.5px] text-[var(--ink-tertiary)] break-all pt-0.5">{item.key}</div>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+              <div className="flex justify-end gap-2 pt-3 border-t border-[var(--border-subtle)]">
+                <button type="button" onClick={() => setNeedAck(null)} className="ut-btn-ghost px-3.5 py-1.5 text-[13px]">
+                  取消
+                </button>
+                <button
+                  type="button"
+                  data-testid="config-widen-ack-confirm"
+                  disabled={Boolean(busy)}
+                  onClick={() => void doSave(needAck ?? undefined)}
+                  className={`px-4 py-1.5 rounded-[var(--r-btn)] text-white text-[13px] font-medium transition-opacity hover:opacity-90 disabled:opacity-45 ${
+                    hasDanger ? 'bg-[var(--status-danger)]' : 'bg-[var(--status-warn)]'
+                  }`}
+                >
+                  确认后果并保存
+                </button>
+              </div>
+            </div>
+          </ModalSheet>
+        )
+      })()}
     </div>
   )
 }

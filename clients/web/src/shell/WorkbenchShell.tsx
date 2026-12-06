@@ -6,8 +6,9 @@ import { bridge, type LocalHubState, type Pairing as BridgePairing, type TunnelS
 import { ReconnectingBanner } from '../components/ReconnectingBanner.tsx'
 import { WaitingTriageModal } from '../components/WaitingTriageModal.tsx'
 import { LocalFilePreviewModal } from '../components/chat/LocalFilePreviewModal.tsx'
-import { store, useConn, useHubMeta, usePairing } from '../conn/client.ts'
-import { useList } from '../store/hooks.ts'
+import { store, useConn, useHubMeta, usePairing, writes } from '../conn/client.ts'
+import { useList, useWrites } from '../store/hooks.ts'
+import { HOVER_PEEK_ENTER_MS, HOVER_PEEK_LEAVE_MS } from '../lib/approvals.ts'
 import { buildMatterLookups, defaultSidebarThreadTitle, shouldShowWorkbenchInspector } from '../lib/matter-detail.ts'
 import type { SpecialistProfile } from '../lib/sidebar-topology.ts'
 import { usePresence } from '../lib/motion.ts'
@@ -77,10 +78,56 @@ export function WorkbenchShell({
   const [createRoomOpen, setCreateRoomOpen] = useState(false)
   const [previewFilePath, setPreviewFilePath] = useState<string | null>(null)
   const [hoverPeek, setHoverPeek] = useState(false)
+  const hoverPeekTimerRef = useRef<number | null>(null)
   const [narrowWindow, setNarrowWindow] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth < 1040 : false,
   )
   const [inspectorManualInMatter, setInspectorManualInMatter] = useState(false)
+
+  const offlineFailureOp = useWrites(writes, (w) => {
+    const ops = w.ops()
+    for (let i = ops.length - 1; i >= 0; i--) {
+      const op = ops[i]!
+      if (op.state === 'failed' && op.status === 0) return op
+    }
+    return undefined
+  })
+  const uncachedFailure =
+    Boolean(pairing) && c.s !== 'live' && offlineFailureOp
+      ? offlineFailureOp.error || '操作未能发出，请检查与主节点的连接'
+      : null
+  const clearOfflineFailure = useCallback(() => {
+    if (offlineFailureOp) writes.dismiss(offlineFailureOp.id)
+  }, [offlineFailureOp])
+
+  const clearHoverPeekTimer = useCallback(() => {
+    if (hoverPeekTimerRef.current !== null) {
+      window.clearTimeout(hoverPeekTimerRef.current)
+      hoverPeekTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleHoverPeek = useCallback(
+    (next: boolean) => {
+      clearHoverPeekTimer()
+      hoverPeekTimerRef.current = window.setTimeout(() => {
+        hoverPeekTimerRef.current = null
+        setHoverPeek(next)
+      }, next ? HOVER_PEEK_ENTER_MS : HOVER_PEEK_LEAVE_MS)
+    },
+    [clearHoverPeekTimer],
+  )
+
+  const dismissHoverPeek = useCallback(() => {
+    clearHoverPeekTimer()
+    setHoverPeek(false)
+  }, [clearHoverPeekTimer])
+
+  useEffect(() => {
+    if (!sidebarCollapsed) dismissHoverPeek()
+  }, [sidebarCollapsed, dismissHoverPeek])
+
+  useEffect(() => clearHoverPeekTimer, [clearHoverPeekTimer])
 
   // Live SSH tunnel status, local launchd daemon state, and pairing mode metadata
   const [tunnel, setTunnel] = useState<TunnelStatus | null>(null)
@@ -467,7 +514,7 @@ export function WorkbenchShell({
       connMeta={connMeta}
       cmdOpen={cmdOpen}
       onOpenCommandPalette={() => setCmdOpen(true)}
-      onDismissPeek={() => setHoverPeek(false)}
+      onDismissPeek={dismissHoverPeek}
       rooms={activeRooms}
       activeRoomId={activeRoomId}
       onSelectRoom={handleSelectRoom}
@@ -506,14 +553,16 @@ export function WorkbenchShell({
         <ReconnectingBanner
           connState={c}
           hasPairing={Boolean(pairing)}
+          uncachedFailure={uncachedFailure}
+          onClearFailure={clearOfflineFailure}
           onOpenSettings={handleOpenSettings}
         />
 
         {/* Left-edge Hover-Peek overlay kept outside Group so Group children stay strictly Panel/Separator */}
         {sidebarCollapsed ? (
           <div
-            onMouseEnter={() => setHoverPeek(true)}
-            onMouseLeave={() => setHoverPeek(false)}
+            onMouseEnter={() => scheduleHoverPeek(true)}
+            onMouseLeave={() => scheduleHoverPeek(false)}
             className="absolute inset-y-0 left-0 z-30 flex"
           >
             <div className="w-2 h-full" />

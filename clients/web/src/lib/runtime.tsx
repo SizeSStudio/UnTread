@@ -11,6 +11,7 @@ import {
   type FreezeStepKey,
 } from '../components/UpdateFreezeOverlay.tsx'
 import { useList, useWrites } from '../store/hooks.ts'
+import { formatApprovalNotificationBody } from './approvals.ts'
 import { useWaitingCount } from './waiting.ts'
 
 export { conn, useConn }
@@ -88,7 +89,8 @@ export function useDesktopNotifications(onNavigateRef: (ref: string) => void) {
     void notify.badge(waitingCount).catch(() => {})
   }, [waitingCount])
 
-  // Notify on newly arriving pending approvals when unfocused/hidden (never spam on initial bootstrap)
+  // Notify on newly arriving pending approvals when unfocused/hidden (never spam on initial bootstrap;
+  // strictly redact personal-domain drafts per §读5.1).
   useEffect(() => {
     if (c.s !== 'live') return
     const currentIds = new Set(pendingApprovals.map((r) => r.data.id))
@@ -102,7 +104,9 @@ export function useDesktopNotifications(onNavigateRef: (ref: string) => void) {
       for (const r of pendingApprovals) {
         if (seenRef.current.has(r.data.id)) continue
         const a = r.data
-        const body = (a.title || a.draft || `审批 #${a.id}`).replace(/\s+/g, ' ').slice(0, 96)
+        const threadDomain = a.origin_lane ? store.threadByLane(a.origin_lane)?.data.domain ?? null : null
+        const matterDomain = a.matter_id != null ? store.get('matter', String(a.matter_id))?.data.domain ?? null : null
+        const body = formatApprovalNotificationBody(a, { threadDomain, matterDomain })
         void notify.show({
           title: 'UnTread · 等你点头',
           body,

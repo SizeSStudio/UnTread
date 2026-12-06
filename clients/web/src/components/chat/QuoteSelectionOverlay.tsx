@@ -2,6 +2,7 @@
 // Uses onMouseDown preventDefault + QuotePressGuard so pressing the button never clears selection before quoting.
 import { CornerDownRight } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
+import { shouldDismissQuoteOnScroll } from '../../lib/approvals.ts'
 import { createQuotePressGuard, formatQuoteMarkdown } from '../../lib/workbench.ts'
 
 export { createQuotePressGuard, formatQuoteMarkdown }
@@ -64,9 +65,11 @@ export function QuoteSelectionOverlay({
   const [anchor, setAnchor] = useState<AnchorBox | null>(null)
   const guardRef = useRef(createQuotePressGuard())
   const overlayRef = useRef<HTMLDivElement>(null)
+  const scrollOriginRef = useRef<{ top: number; left: number } | null>(null)
 
   const dismiss = useCallback(() => {
     guardRef.current.reset()
+    scrollOriginRef.current = null
     setAnchor(null)
   }, [])
 
@@ -79,6 +82,7 @@ export function QuoteSelectionOverlay({
     const next = findSelectionAnchor(container)
     if (next) {
       guardRef.current.reset()
+      scrollOriginRef.current = { top: container.scrollTop, left: container.scrollLeft }
       setAnchor(next)
       return
     }
@@ -86,6 +90,7 @@ export function QuoteSelectionOverlay({
       return
     }
     guardRef.current.reset()
+    scrollOriginRef.current = null
     setAnchor(null)
   }, [containerRef, dismiss])
 
@@ -99,7 +104,11 @@ export function QuoteSelectionOverlay({
       window.requestAnimationFrame(syncSelection)
     }
     const onScroll = () => {
-      if (!guardRef.current.isPressing()) {
+      if (guardRef.current.isPressing() || !container) return
+      const origin = scrollOriginRef.current
+      if (!origin) return
+      if (shouldDismissQuoteOnScroll(origin.top, origin.left, container.scrollTop, container.scrollLeft)) {
+        scrollOriginRef.current = null
         setAnchor(null)
       }
     }

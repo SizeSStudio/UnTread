@@ -448,6 +448,8 @@ dialog.ut-dialog::backdrop {
   .ut-btn-primary:active:not(:disabled),
   .ut-btn-sec:active:not(:disabled) { transform: none; }
   .ut-switch-thumb, .ut-chevron { transition: none !important; }
+  .animate-pulse { animation: none !important; }
+  .ut-settled::after { animation-duration: 150ms; }
   :root .ut-pulse span { animation-name: utPulseFade; }
   .ut-status-pulse::after { animation: none; opacity: 0.25; transform: scale(1.45); }
 }
@@ -496,6 +498,30 @@ dialog.ut-dialog::backdrop {
   background: var(--accent-soft);
   box-shadow: inset 3px 0 0 var(--accent);
   transition: background-color var(--dur-slow) ease;
+}
+
+/* Calm one-shot settled cue (~320ms gentle accent/ok tint fade, mirroring [data-search-hit]; #253) */
+.ut-settled {
+  position: relative;
+}
+.ut-settled::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: var(--ut-settled-bg, var(--accent-soft));
+  box-shadow: inset 3px 0 0 var(--ut-settled-edge, var(--accent));
+  opacity: 0;
+  animation: utSettledFade 320ms var(--ease-ui) 1;
+}
+.ut-settled-ok {
+  --ut-settled-bg: var(--status-online-bg);
+  --ut-settled-edge: var(--status-ok);
+}
+@keyframes utSettledFade {
+  0% { opacity: 1; }
+  100% { opacity: 0; }
 }
 
 /* Subtle porcelain-slate scrollbars */

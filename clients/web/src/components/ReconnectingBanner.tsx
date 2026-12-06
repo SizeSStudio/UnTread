@@ -1,10 +1,31 @@
 // Non-shifting floating ReconnectingBanner anchored at top of workspace (`position: absolute; top: 0`).
-// Quietly appears only after a live session drops or an uncached action fails while disconnected; never shifts layout.
-import { useEffect, useState } from 'react'
+// Quietly appears only after a live session drops past the transient blip debounce or an uncached action fails while disconnected; never shifts layout.
+import { useEffect, useState, useSyncExternalStore } from 'react'
 import { conn, type ConnState } from '../conn/client.ts'
+import { RECONNECT_BLIP_DEBOUNCE_MS, reconnectBannerDelayMs } from '../lib/approvals.ts'
 import { shouldShowReconnectingBanner, type OpenSettingsHandler } from '../lib/workbench.ts'
 
 export { shouldShowReconnectingBanner }
+
+// Tiny reactive flag so ChatComposer can suppress its duplicate offline strip while this banner is visible.
+let bannerVisibleState = false
+const bannerSubs = new Set<() => void>()
+function publishBannerVisible(next: boolean): void {
+  if (bannerVisibleState === next) return
+  bannerVisibleState = next
+  for (const fn of bannerSubs) fn()
+}
+
+export function useReconnectingBannerVisible(): boolean {
+  return useSyncExternalStore(
+    (fn) => {
+      bannerSubs.add(fn)
+      return () => bannerSubs.delete(fn)
+    },
+    () => bannerVisibleState,
+    () => false,
+  )
+}
 
 export function ReconnectingBanner({
   connState,
@@ -20,6 +41,7 @@ export function ReconnectingBanner({
   onOpenSettings?: OpenSettingsHandler
 }) {
   const [hadLiveSession, setHadLiveSession] = useState(() => connState.s === 'live')
+  const [debouncedVisible, setDebouncedVisible] = useState(false)
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   useEffect(() => {
@@ -33,12 +55,41 @@ export function ReconnectingBanner({
     }
   }, [connState.s, hasPairing, onClearFailure])
 
-  const visible = shouldShowReconnectingBanner({
+  const baseVisible = shouldShowReconnectingBanner({
     connState: connState.s,
     hadLiveSession,
     uncachedFailure: Boolean(uncachedFailure),
     hasPairing,
   })
+  const delayMs = reconnectBannerDelayMs({
+    connState: connState.s,
+    hadLiveSession,
+    uncachedFailure: Boolean(uncachedFailure),
+    hasPairing,
+  })
+  const immediate = baseVisible && delayMs === 0
+
+  // Single debounce timer across transient connecting/handshake/auth/sync/retry transitions so a brief
+  // sleep/wake blip (< 1.5s) never flashes the banner, while multi-step slow drops still surface at 1.5s.
+  useEffect(() => {
+    if (!baseVisible) {
+      setDebouncedVisible(false)
+      return
+    }
+    if (immediate) {
+      setDebouncedVisible(true)
+      return
+    }
+    const id = window.setTimeout(() => setDebouncedVisible(true), RECONNECT_BLIP_DEBOUNCE_MS)
+    return () => window.clearTimeout(id)
+  }, [baseVisible, immediate])
+
+  const visible = baseVisible && (immediate || debouncedVisible)
+
+  useEffect(() => {
+    publishBannerVisible(visible)
+    return () => publishBannerVisible(false)
+  }, [visible])
 
   useEffect(() => {
     if (!visible || (connState.s !== 'retry' && connState.s !== 'waiting_hub')) return

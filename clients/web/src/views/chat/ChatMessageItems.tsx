@@ -6,7 +6,7 @@ import { bridge } from '../../../../shared/src/bridge.ts'
 import { HTML_MAX, htmlRefOf, pullAndOpenHtml, pullBlob } from '../../../../shared/src/html/pull.ts'
 import { parseMarkdown, StreamingMarkdown } from '../../../../shared/src/render/md.ts'
 import { decodeText } from '../../../../shared/src/task/diff.ts'
-import { actions, conn } from '../../conn/client.ts'
+import { actions, conn, useConn, writes } from '../../conn/client.ts'
 import { fmtBytes } from '../../components/chat/attachments.ts'
 import { ArtifactPreviewModal } from '../../components/widgets/ArtifactPreviewModal.tsx'
 import { InlineWidgetFrame } from '../../components/widgets/InlineWidgetFrame.tsx'
@@ -20,6 +20,7 @@ import { fmtTime } from '../../lib/runtime.tsx'
 import type { InspectorSelection } from '../../lib/workbench.ts'
 import { Markdown } from '../../render/Markdown.tsx'
 import { isHtmlArtifact } from '../../shell/inspector/artifact-helpers.ts'
+import { useWrites } from '../../store/hooks.ts'
 
 export function CopyButton({ text, label = '复制' }: { text: string; label?: string }) {
   const [copied, setCopied] = useState(false)
@@ -334,6 +335,26 @@ export function LiveStreamBubble({ text }: { text: string }) {
   )
 }
 
+function OptimisticSendStatus({ opId }: { opId: string }) {
+  const connState = useConn()
+  const opState = useWrites(writes, (w) => w.op(opId)?.state)
+  const waitingReconnect = opState === 'queued' || connState.s !== 'live'
+  return (
+    <div
+      data-testid="user-msg-pending-status"
+      data-pending-state={waitingReconnect ? 'queued' : 'sending'}
+      className="mt-1 inline-flex items-center gap-1.5 text-xs text-[var(--ink-tertiary)]"
+    >
+      <span
+        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+          waitingReconnect ? 'bg-[var(--status-warn)]' : 'bg-[var(--accent)] animate-pulse'
+        }`}
+      />
+      <span>{waitingReconnect ? '等待连上后补发' : '发送中…'}</span>
+    </div>
+  )
+}
+
 export function UserMessage({
   input,
   onSelect,
@@ -420,11 +441,14 @@ export function UserMessage({
           </button>
         ) : null}
         <CopyButton text={text} />
-        <span className="text-xs text-[var(--ink-tertiary)] ut-num">
-          {isOptimistic ? '发送中…' : fmtTime(input.ts)}
-        </span>
+        {!isOptimistic ? (
+          <span className="text-xs text-[var(--ink-tertiary)] ut-num">
+            {fmtTime(input.ts)}
+          </span>
+        ) : null}
         </div>
       </div>
+      {isOptimistic ? <OptimisticSendStatus opId={input.id.slice(3)} /> : null}
     </div>
   )
 }
