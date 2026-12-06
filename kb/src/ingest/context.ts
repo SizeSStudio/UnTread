@@ -258,15 +258,22 @@ export function createIngestContext(db: DatabaseSync, cfg: KbConfig, rootDir: st
 }
 
 export function beginTx(ctx: IngestContext): void {
-  if (!ctx.inTx) {
-    ctx.db.exec("BEGIN;");
+  if (!ctx.inTx && !ctx.db.isTransaction) {
+    ctx.db.exec("BEGIN IMMEDIATE;");
     ctx.inTx = true;
   }
 }
 
 export function commitTx(ctx: IngestContext): void {
   if (ctx.inTx) {
-    ctx.db.exec("COMMIT;");
+    if (ctx.db.isTransaction) ctx.db.exec("COMMIT;");
+    ctx.inTx = false;
+  }
+}
+
+export function rollbackTx(ctx: IngestContext): void {
+  if (ctx.inTx || ctx.db.isTransaction) {
+    try { ctx.db.exec("ROLLBACK;"); } catch { /* ignore */ }
     ctx.inTx = false;
   }
 }

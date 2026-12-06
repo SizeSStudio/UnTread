@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { domainDefaultSensitivity } from "../db.ts";
+import { safeJsonStringArray } from "../query.ts";
 import type { ArtifactKind } from "../types.ts";
 import { beginTx, commitTx, type IngestContext } from "./context.ts";
 import { batchExtractPython, gz, ungz } from "./parse-binary.ts";
@@ -79,7 +80,7 @@ export function indexPendingFiles(ctx: IngestContext): void {
       }
       cachedBinary.set(pf.uri, {
         text: hitText,
-        headings: JSON.parse(hit.headings_json || "[]") as string[],
+        headings: safeJsonStringArray(hit.headings_json),
         status: hit.parse_status,
         note: String(hit.parse_note || ""),
       });
@@ -88,14 +89,20 @@ export function indexPendingFiles(ctx: IngestContext): void {
     }
   }
 
-  const pyExtractor = join(rootDir, "scripts", "extract_doc.py");
-  commitTx(ctx);
-  const freshlyExtracted = batchExtractPython(
-    pyExtractor,
-    toExtract.map((f) => f.uri),
-    cfg.ocrBinaryPath,
-  );
-  beginTx(ctx);
+  let freshlyExtracted = new Map<string, { ok: boolean; text: string; headings?: string[]; meta?: Record<string, unknown>; error?: string }>();
+  if (toExtract.length > 0) {
+    const pyExtractor = join(rootDir, "scripts", "extract_doc.py");
+    commitTx(ctx);
+    try {
+      freshlyExtracted = batchExtractPython(
+        pyExtractor,
+        toExtract.map((f) => f.uri),
+        cfg.ocrBinaryPath,
+      );
+    } finally {
+      beginTx(ctx);
+    }
+  }
   for (const pf of toExtract) {
     const ex = freshlyExtracted.get(pf.uri);
     if (!ex || !ex.ok) {

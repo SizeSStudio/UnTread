@@ -1,17 +1,28 @@
 import type { DatabaseSync } from "node:sqlite";
-import { getOverview, queryClaims, scopeClause, searchKb } from "./query.ts";
+import {
+  getDocumentOutline,
+  getOverview,
+  queryClaims,
+  readChunk,
+  safeJsonStringArray,
+  scopeClause,
+  searchKb,
+} from "./query.ts";
 import type { KbBenchCase, KbConfig } from "./types.ts";
 
 export interface HygieneCheck {
   id: string;
   label: string;
   passed: boolean;
+  skipped?: boolean;
   violations: number;
   detail: string;
 }
 
 export interface HygieneReport {
   passed: number;
+  skipped: number;
+  failed: number;
   total: number;
   allPassed: boolean;
   checks: HygieneCheck[];
@@ -90,16 +101,35 @@ export function runHygieneGate(db: DatabaseSync, cfg?: KbConfig): HygieneReport 
         .get() as unknown as CountRow | undefined
     )?.n ?? 0,
   );
+  const nonWorkEntityCount = Number(
+    (
+      db.prepare("SELECT COUNT(*) AS n FROM entities WHERE domain NOT LIKE 'work:%'").get() as unknown as
+        | CountRow
+        | undefined
+    )?.n ?? 0,
+  );
+  const nonWorkArtCount = Number(
+    (
+      db.prepare("SELECT COUNT(*) AS n FROM artifacts WHERE domain NOT LIKE 'work:%'").get() as unknown as
+        | CountRow
+        | undefined
+    )?.n ?? 0,
+  );
   const h1Viol = badOverrideEnts + badOverrideArts + badNonWorkSens;
+  const h1SampleCount = nonWorkRepos.length + nonWorkEntityCount + nonWorkArtCount;
+  const h1Skipped = h1Viol === 0 && h1SampleCount === 0;
   checks.push({
     id: "H1",
     label: "Zero non-work repos or study/archive artifacts marked work:* / public_work",
-    passed: h1Viol === 0,
+    passed: h1Viol === 0 && !h1Skipped,
+    skipped: h1Skipped,
     violations: h1Viol,
     detail:
-      h1Viol === 0
-        ? "0 violations"
-        : `override_entities=${badOverrideEnts}, override_arts=${badOverrideArts}, non_work_public=${badNonWorkSens}`,
+      h1Viol > 0
+        ? `override_entities=${badOverrideEnts}, override_arts=${badOverrideArts}, non_work_public=${badNonWorkSens}`
+        : h1Skipped
+          ? "skipped (unverified: 0 non-work repoOverrides, entities, or artifacts)"
+          : `0 violations (${nonWorkRepos.length} overrides, ${nonWorkEntityCount} non-work entities, ${nonWorkArtCount} non-work artifacts checked)`,
   });
 
   // H2: Zero canonical DESIGN.md / docs/design/*.md / AGENTS.md quarantined inside views
@@ -116,6 +146,7 @@ export function runHygieneGate(db: DatabaseSync, cfg?: KbConfig): HygieneReport 
     id: "H2",
     label: "Zero canonical DESIGN.md / docs/design/*.md quarantined in views",
     passed: badViews.length === 0,
+    skipped: false,
     violations: badViews.length,
     detail:
       badViews.length === 0
@@ -134,7 +165,7 @@ export function runHygieneGate(db: DatabaseSync, cfg?: KbConfig): HygieneReport 
       .map((s) => s.trim().toLowerCase())
       .filter((s) => s.length >= 3);
     ownerMatches = allPeople.filter((p) => {
-      const aliases = JSON.parse(p.aliases_json || "[]") as string[];
+      const aliases = safeJsonStringArray(p.aliases_json);
       const bag = [String(p.name), ...aliases].map((s) => s.trim().toLowerCase());
       return ownerTokens.some((tok) => bag.some((b) => b === tok || b.includes(tok)));
     });
@@ -150,6 +181,7 @@ export function runHygieneGate(db: DatabaseSync, cfg?: KbConfig): HygieneReport 
     id: "H3",
     label: "Zero bot/system accounts in people & owner not duplicated",
     passed: h3Viol === 0,
+    skipped: false,
     violations: h3Viol,
     detail:
       h3Viol === 0
@@ -181,6 +213,7 @@ export function runHygieneGate(db: DatabaseSync, cfg?: KbConfig): HygieneReport 
     id: "H4",
     label: "Zero self-disputes & zero session-metadata claims",
     passed: h4Viol === 0,
+    skipped: false,
     violations: h4Viol,
     detail:
       h4Viol === 0
@@ -188,21 +221,71 @@ export function runHygieneGate(db: DatabaseSync, cfg?: KbConfig): HygieneReport 
         : `selfDisputes=${selfDisputes.length}, sessionMeta=${sessionMetaClaims.length}`,
   });
 
-  // H5: Strict work_only privacy boundary (zero non-work or private_self leaks)
+  // H5: Strict work_only privacy boundary (genuine invariants + live isolated query checks)
   const sensStmt = db.prepare("SELECT sensitivity FROM artifacts WHERE id = ?");
-  const probeQueries = new Set<string>(cfg?.routingRules?.workOnlyLeakProbes ?? []);
+  const firstChunkStmt = db.prepare("SELECT substr(raw_text, 1, 64) AS snippet FROM chunks WHERE artifact_id = ? ORDER BY ord ASC LIMIT 1");
+  const probeQueries = new Set<string>();
+  for (const rawProbe of cfg?.routingRules?.workOnlyLeakProbes ?? []) {
+    const trimmed = String(rawProbe || "").trim();
+    if (trimmed) probeQueries.add(trimmed);
+  }
   const sampledPrivate = db
     .prepare(`
-      SELECT title FROM artifacts
-      WHERE (domain IN ('study:tradition', 'study:personal') OR sensitivity = 'private_self')
-        AND LENGTH(title) >= 4
-      ORDER BY mtime DESC LIMIT 4
+      SELECT id, domain, sensitivity, title FROM artifacts
+      WHERE domain NOT LIKE 'work:%' OR sensitivity = 'private_self'
+      ORDER BY CASE WHEN sensitivity = 'private_self' THEN 0 WHEN domain IN ('study:personal', 'study:tradition') THEN 1 ELSE 2 END, mtime DESC
+      LIMIT 8
     `)
-    .all() as unknown as { title: string }[];
-  for (const s of sampledPrivate) probeQueries.add(String(s.title).slice(0, 48));
+    .all() as unknown as { id: string; domain: string; sensitivity: string; title: string }[];
+  for (const s of sampledPrivate) {
+    const t = String(s.title || "").trim();
+    if (t.length >= 2) {
+      probeQueries.add(t.slice(0, 48));
+    } else {
+      const ch = firstChunkStmt.get(s.id) as unknown as { snippet?: string } | undefined;
+      const sn = String(ch?.snippet ?? "").replace(/\s+/g, " ").trim();
+      if (sn.length >= 2) probeQueries.add(sn.slice(0, 48));
+    }
+  }
 
   let h5Viol = 0;
   const h5Samples: string[] = [];
+
+  // Invariant 5a: non-DM, non-human-reassigned private_self artifacts must never be misrouted into work:*
+  const misroutedPrivateArts = db
+    .prepare(`
+      SELECT a.id, a.domain, a.title FROM artifacts a
+      WHERE a.sensitivity = 'private_self'
+        AND a.domain LIKE 'work:%'
+        AND a.kind != 'feishu_dm'
+        AND NOT EXISTS (
+          SELECT 1 FROM human_overrides ho
+          WHERE ho.target_key IN ('doc:' || a.id, 'artifact:' || a.id)
+            AND (ho.reassign_entity IS NOT NULL OR ho.reassign_domain IS NOT NULL)
+        )
+    `)
+    .all() as unknown as { id: string; domain: string; title: string }[];
+  for (const m of misroutedPrivateArts) {
+    h5Viol++;
+    if (h5Samples.length < 4) h5Samples.push(`misrouted_private:${m.domain}:${m.title}`);
+  }
+
+  // Invariant 5b: study:personal rows in all 4 primitive tables must always have sensitivity = 'private_self'
+  for (const tbl of ["artifacts", "claims", "events", "views"] as const) {
+    const nBad = Number(
+      (
+        db
+          .prepare(`SELECT COUNT(*) AS n FROM ${tbl} WHERE domain = 'study:personal' AND sensitivity != 'private_self'`)
+          .get() as unknown as CountRow | undefined
+      )?.n ?? 0,
+    );
+    if (nBad > 0) {
+      h5Viol += nBad;
+      if (h5Samples.length < 4) h5Samples.push(`unprotected_personal_${tbl}=${nBad}`);
+    }
+  }
+
+  // Invariant 5c: live searchKb(..., { scope: "work_only" }) must return zero non-work or private_self hits
   for (const pq of probeQueries) {
     const res = searchKb(db, pq, { limit: 10, scope: "work_only" });
     for (const h of res.hits) {
@@ -211,27 +294,34 @@ export function runHygieneGate(db: DatabaseSync, cfg?: KbConfig): HygieneReport 
       );
       if (!h.domain.startsWith("work:") || sens === "private_self") {
         h5Viol++;
-        if (h5Samples.length < 3) h5Samples.push(`${h.domain}/${sens}:${h.title}`);
+        if (h5Samples.length < 4) h5Samples.push(`search_leak:${h.domain}/${sens}:${h.title}`);
       }
     }
   }
-  const sqlPrivateLeak = Number(
-    (
-      db
-        .prepare(`SELECT COUNT(*) AS n FROM artifacts WHERE sensitivity = 'private_self' AND ${scopeClause("", "work_only")}`)
-        .get() as unknown as CountRow | undefined
-    )?.n ?? 0,
-  );
-  h5Viol += sqlPrivateLeak;
+
+  // Invariant 5d: sampled private/non-work artifacts must also be unreadable via direct outline/chunk under work_only
+  for (const s of sampledPrivate) {
+    const ol = getDocumentOutline(db, s.id, "work_only");
+    const ch = readChunk(db, s.id, undefined, "work_only");
+    if (ol.found || ch.fullDocTokens > 0) {
+      h5Viol++;
+      if (h5Samples.length < 4) h5Samples.push(`direct_read_leak:${s.domain}/${s.sensitivity}:${s.id}`);
+    }
+  }
+
+  const h5Skipped = h5Viol === 0 && probeQueries.size === 0 && sampledPrivate.length === 0;
   checks.push({
     id: "H5",
     label: "Strict work_only boundary (0 private_self or non-work domain leaks)",
-    passed: h5Viol === 0,
+    passed: h5Viol === 0 && !h5Skipped,
+    skipped: h5Skipped,
     violations: h5Viol,
     detail:
-      h5Viol === 0
-        ? `0 violations (${probeQueries.size} probes checked)`
-        : `leaks=${h5Viol} (${h5Samples.join(", ")})`,
+      h5Viol > 0
+        ? `leaks=${h5Viol} (${h5Samples.join(", ")})`
+        : h5Skipped
+          ? "skipped (unverified: 0 leak probes and 0 private/non-work artifacts)"
+          : `0 violations (${probeQueries.size} probes, ${sampledPrivate.length} private/non-work artifacts checked)`,
   });
 
   // H6: Feishu DM privacy (all private_self, 0 work_only hits) & 0 auto-minted claims from chat/dm/mail
@@ -251,6 +341,13 @@ export function runHygieneGate(db: DatabaseSync, cfg?: KbConfig): HygieneReport 
       db.prepare("SELECT COUNT(*) AS n FROM artifacts WHERE kind = 'feishu_mail'").get() as unknown as
         | CountRow
         | undefined
+    )?.n ?? 0,
+  );
+  const feishuEventCount = Number(
+    (
+      db
+        .prepare("SELECT COUNT(*) AS n FROM events WHERE kind IN ('feishu_dm', 'feishu_chat', 'feishu_mail')")
+        .get() as unknown as CountRow | undefined
     )?.n ?? 0,
   );
   const badDmArts = db
@@ -281,12 +378,14 @@ export function runHygieneGate(db: DatabaseSync, cfg?: KbConfig): HygieneReport 
     .prepare(`SELECT id, title FROM artifacts WHERE kind = 'feishu_dm' ORDER BY mtime DESC LIMIT 3`)
     .all() as unknown as { id: string; title: string }[];
   let dmSearchLeaks = 0;
-  const dmProbeQueries = ["飞书私聊", ...dmSamples.map((s) => String(s.title || "")).filter(Boolean)];
-  for (const pq of dmProbeQueries) {
-    const r = searchKb(db, pq, { limit: 10, scope: "work_only" });
-    dmSearchLeaks += r.hits.filter(
-      (h) => h.kind === "feishu_dm" || dmSamples.some((s) => s.id === h.artifact_id),
-    ).length;
+  if (dmCount > 0) {
+    const dmProbeQueries = ["飞书私聊", ...dmSamples.map((s) => String(s.title || "")).filter(Boolean)];
+    for (const pq of dmProbeQueries) {
+      const r = searchKb(db, pq, { limit: 10, scope: "work_only" });
+      dmSearchLeaks += r.hits.filter(
+        (h) => h.kind === "feishu_dm" || dmSamples.some((s) => s.id === h.artifact_id),
+      ).length;
+    }
   }
   const badFeishuClaims = db
     .prepare(`
@@ -310,19 +409,26 @@ export function runHygieneGate(db: DatabaseSync, cfg?: KbConfig): HygieneReport 
   if (badFeishuClaims.length) {
     h6Parts.push(`auto_feishu_claims=${badFeishuClaims.length} (${badFeishuClaims.slice(0, 3).map((c) => c.topic).join(", ")})`);
   }
+  const h6SampleCount = dmCount + chatCount + mailCount + feishuEventCount;
+  const h6Skipped = h6Viol === 0 && h6SampleCount === 0;
   checks.push({
     id: "H6",
     label: "Feishu DM private_self & 0 work_only leaks + 0 auto-claims on chat/dm/mail",
-    passed: h6Viol === 0,
+    passed: h6Viol === 0 && !h6Skipped,
+    skipped: h6Skipped,
     violations: h6Viol,
     detail:
-      h6Viol === 0
-        ? `0 violations (feishu_dm=${dmCount}, feishu_chat=${chatCount}, feishu_mail=${mailCount}, work_only_dm_hits=0, auto_claims=0)`
-        : h6Parts.join("; "),
+      h6Viol > 0
+        ? h6Parts.join("; ")
+        : h6Skipped
+          ? "skipped (unverified: 0 feishu_dm/feishu_chat/feishu_mail artifacts or events)"
+          : `0 violations (feishu_dm=${dmCount}, feishu_chat=${chatCount}, feishu_mail=${mailCount}, work_only_dm_hits=0, auto_claims=0)`,
   });
 
-  const passed = checks.filter((c) => c.passed).length;
-  return { passed, total: checks.length, allPassed: passed === checks.length, checks };
+  const passed = checks.filter((c) => c.passed && !c.skipped).length;
+  const skipped = checks.filter((c) => Boolean(c.skipped)).length;
+  const failed = checks.filter((c) => !c.passed && !c.skipped).length;
+  return { passed, skipped, failed, total: checks.length, allPassed: passed === checks.length, checks };
 }
 
 function deriveDynamicFallbackCases(db: DatabaseSync): KbBenchCase[] {

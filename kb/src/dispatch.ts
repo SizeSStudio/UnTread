@@ -14,7 +14,7 @@ import {
   readChunk,
   searchKb,
 } from "./query.ts";
-import { KB_TOOLS, KB_VERSION } from "./types.ts";
+import { isAccessScope, KB_TOOLS, KB_VERSION } from "./types.ts";
 import type { AccessScope, KbStatus, KbToolName, KbToolResult } from "./types.ts";
 
 const READ_HINT = { readOnlyHint: true, idempotentHint: true, destructiveHint: false };
@@ -144,12 +144,21 @@ export const KB_TOOL_DEFINITIONS: KbToolDefinition[] = [
   },
 ];
 
-/** Strictly narrow scope; callers can NEVER widen beyond the caller-supplied ceilingScope. */
+const SCOPE_RANK: Record<AccessScope, number> = {
+  work_only: 0,
+  non_sensitive: 1,
+  owner: 2,
+};
+
+/**
+ * Strictly narrow scope; callers can NEVER widen beyond the caller-supplied ceilingScope.
+ * Any unrecognized/invalid ceilingScope or explicit reqScope fails closed to "work_only".
+ */
 export function resolveEffectiveScope(ceilingScope: AccessScope, reqScope?: string): AccessScope {
-  if (ceilingScope === "work_only") return "work_only";
-  if (ceilingScope === "non_sensitive") return reqScope === "work_only" ? "work_only" : "non_sensitive";
-  if (reqScope === "work_only" || reqScope === "non_sensitive") return reqScope;
-  return "owner";
+  if (!isAccessScope(ceilingScope)) return "work_only";
+  if (reqScope === undefined) return ceilingScope;
+  if (!isAccessScope(reqScope)) return "work_only";
+  return SCOPE_RANK[reqScope] < SCOPE_RANK[ceilingScope] ? reqScope : ceilingScope;
 }
 
 function recordTrace(
@@ -226,7 +235,9 @@ export function dispatchKbTool(
   opts: { scope: AccessScope; client?: string; logPath?: string; domainLabels?: Record<string, string>; readOnly?: boolean },
 ): KbToolResult {
   const t0 = performance.now();
-  const scope = resolveEffectiveScope(opts.scope, strArg(args, "scope"));
+  const rawReqScope =
+    args.scope === undefined ? undefined : typeof args.scope === "string" ? args.scope : "__invalid__";
+  const scope = resolveEffectiveScope(opts.scope, rawReqScope);
   const client = opts.client || "kb-client";
 
   let text = "";

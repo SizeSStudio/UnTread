@@ -2,8 +2,8 @@
 // fixes their order, which matters: aliases are built after repos/projects register, files index before sessions
 // route against the discovered repos, and pruning runs after every source has touched what it still sees.
 import type { DatabaseSync } from "node:sqlite";
-import { compactDb } from "./db.ts";
-import { beginTx, commitTx, createIngestContext } from "./ingest/context.ts";
+import { compactDb, withDbIngestLock, withDbWriteLock } from "./db.ts";
+import { beginTx, commitTx, createIngestContext, rollbackTx } from "./ingest/context.ts";
 import { indexPendingFiles } from "./ingest/files.ts";
 import { finishRun, linkAndEvolveClaims, pruneVanished, registerPeople } from "./ingest/finalize.ts";
 import { loadAliasMatchers, makeAliasResolver, makeSessionRouter } from "./ingest/routing.ts";
@@ -14,7 +14,7 @@ import {
   ingestProjectHubs,
   ingestWikiMounts,
 } from "./ingest/sources/mounts.ts";
-import { ingestOnlineSources } from "./ingest/sources/online.ts";
+import { applyOnlineSources, fetchOnlineSources, type FetchedOnlineSource } from "./ingest/sources/online.ts";
 import { ingestRepos } from "./ingest/sources/repos.ts";
 import { ingestSessions } from "./ingest/sources/sessions.ts";
 import type { IngestOptions, IngestStats } from "./ingest/types.ts";
@@ -28,33 +28,52 @@ export type { IngestOptions, IngestStats } from "./ingest/types.ts";
 // bulk and the 2 MB default keeps evicting them; the connection's own setting is restored afterwards.
 const INGEST_CACHE_KIB = 32_768;
 
-export async function runIngest(db: DatabaseSync, cfg: KbConfig, rootDir: string, opts: IngestOptions = {}): Promise<IngestStats> {
-  const prevCache = Number((db.prepare("PRAGMA cache_size").get() as { cache_size?: number } | undefined)?.cache_size);
-  db.exec(`PRAGMA cache_size = -${INGEST_CACHE_KIB}`);
-  try {
-    return await ingestPhases(db, cfg, rootDir, opts);
-  } finally {
-    if (Number.isFinite(prevCache)) db.exec(`PRAGMA cache_size = ${prevCache}`);
-  }
+export function runIngest(
+  db: DatabaseSync,
+  cfg: KbConfig,
+  rootDir: string,
+  opts: IngestOptions = {},
+): Promise<IngestStats> {
+  return withDbIngestLock(db, async () => {
+    // Phase 1: Fetch online source plugins asynchronously BEFORE acquiring any SQLite write lock or transaction.
+    const fetchedOnline = await fetchOnlineSources(cfg, rootDir, opts);
+
+    // Phase 2: Execute all DB mutations synchronously under the shared per-connection write mutex (zero await inside tx).
+    return withDbWriteLock(db, () => {
+      const prevCache = Number((db.prepare("PRAGMA cache_size").get() as { cache_size?: number } | undefined)?.cache_size);
+      db.exec(`PRAGMA cache_size = -${INGEST_CACHE_KIB}`);
+      try {
+        return ingestSyncPhases(db, cfg, rootDir, opts, fetchedOnline);
+      } finally {
+        if (Number.isFinite(prevCache)) db.exec(`PRAGMA cache_size = ${prevCache}`);
+      }
+    });
+  });
 }
 
-async function ingestPhases(db: DatabaseSync, cfg: KbConfig, rootDir: string, opts: IngestOptions): Promise<IngestStats> {
+function ingestSyncPhases(
+  db: DatabaseSync,
+  cfg: KbConfig,
+  rootDir: string,
+  opts: IngestOptions,
+  fetchedOnline: FetchedOnlineSource[],
+): IngestStats {
   const ctx = createIngestContext(db, cfg, rootDir, opts);
-  seedEntities(ctx);
 
   beginTx(ctx);
-  if (opts.forceReindex) {
-    db.exec("DELETE FROM chunks_fts; DELETE FROM chunks; DELETE FROM claims WHERE human_locked = 0;");
-    if (opts.skipOnline) {
-      db.exec("DELETE FROM views WHERE source_artifact IS NULL OR source_artifact NOT LIKE 'art:online:%';");
-    } else {
-      db.exec("DELETE FROM views;");
-    }
-    ctx.chunksCleared = true;
-  }
-  db.exec("DELETE FROM events WHERE event_key IS NULL AND agent != 'human';");
-
   try {
+    seedEntities(ctx);
+    if (opts.forceReindex) {
+      db.exec("DELETE FROM chunks_fts; DELETE FROM chunks; DELETE FROM claims WHERE human_locked = 0;");
+      if (opts.skipOnline) {
+        db.exec("DELETE FROM views WHERE source_artifact IS NULL OR source_artifact NOT LIKE 'art:online:%';");
+      } else {
+        db.exec("DELETE FROM views;");
+      }
+      ctx.chunksCleared = true;
+    }
+    db.exec("DELETE FROM events WHERE event_key IS NULL AND agent != 'human';");
+
     ingestRepos(ctx);
     ingestProjectHubs(ctx);
     ingestExtraRootFiles(ctx);
@@ -65,17 +84,17 @@ async function ingestPhases(db: DatabaseSync, cfg: KbConfig, rootDir: string, op
     ingestFolderMounts(ctx, aliases);
     indexPendingFiles(ctx);
     ingestSessions(ctx, makeSessionRouter(ctx.routing, ctx.repoCanonicalByName, aliases));
-    await ingestOnlineSources(ctx);
+    applyOnlineSources(ctx, fetchedOnline);
     registerPeople(ctx);
     const prunedVanished = pruneVanished(ctx);
     linkAndEvolveClaims(ctx);
-    commitTx(ctx);
+    // Record meta stats (last_ingest_at, last_stats, online_sources_status) inside the same transaction so commit is atomic.
     const stats = finishRun(ctx, prunedVanished);
     commitTx(ctx);
     if (opts.forceReindex) compactDb(db);
     return stats;
   } catch (e) {
-    if (ctx.inTx) db.exec("ROLLBACK;");
+    rollbackTx(ctx);
     throw e;
   }
 }

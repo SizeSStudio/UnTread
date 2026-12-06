@@ -103,9 +103,12 @@ if (cmd === "ingest") {
     console.log("Failed queries (ontology_boosted):");
     for (const r of failedRows) console.log(`  [FAIL] ${r.id} (${r.label}) "${r.query}" -> top1=${r.ontTop1}`);
   }
-  console.log(`=== Data Hygiene Gate (${rep.hygiene.passed}/${rep.hygiene.total} ${rep.hygiene.allPassed ? "PASS" : "FAIL"}) ===`);
+  const skipNote = rep.hygiene.skipped > 0 ? `, ${rep.hygiene.skipped} skipped` : "";
+  const gateStatus = rep.hygiene.failed > 0 ? "FAIL" : rep.hygiene.skipped > 0 ? "PARTIAL" : "PASS";
+  console.log(`=== Data Hygiene Gate (${rep.hygiene.passed}/${rep.hygiene.total} ${gateStatus}${skipNote}) ===`);
   for (const c of rep.hygiene.checks) {
-    console.log(`  [${c.passed ? "PASS" : "FAIL"}] ${c.id}: ${c.label} — ${c.detail}`);
+    const tag = c.skipped ? "SKIP" : c.passed ? "PASS" : "FAIL";
+    console.log(`  [${tag}] ${c.id}: ${c.label} — ${c.detail}`);
   }
 } else if (cmd === "mcp-logs") {
   const t = getMcpTelemetry(db);
@@ -125,6 +128,7 @@ if (cmd === "ingest") {
   console.log(`Exported standalone console: ${snapshotOut}`);
 } else if (cmd === "serve") {
   const port = Number(rest.find((x) => /^\d+$/.test(x)) ?? 7842);
+  // Both startInspectorServer and startLocalWatchers share `db` and coordinate writes/ingests via per-db mutexes in db.ts.
   startInspectorServer(db, tplPath, port, { cfg, rootDir: kbRoot, snapshotOut });
   if (!rest.includes("--no-watch")) {
     startLocalWatchers(db, cfg, kbRoot, tplPath, snapshotOut);

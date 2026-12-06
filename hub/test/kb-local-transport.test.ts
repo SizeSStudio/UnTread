@@ -427,3 +427,54 @@ test("Case 4: others column is hard-denied at hub with 0 local queries and 0 fal
     db.close();
   }
 });
+
+test("Case 5: localStatus reflects external WAL commits immediately without 2s stale cache, and invalid args.scope fails closed to work_only", async () => {
+  const h = await w1dHome("kb-local-wal-cache");
+  const { dbPath } = await seedLocalKb(h);
+  const transport = createLocalKbTransport({ homeRoot: h.root, env: {} });
+
+  // Hold a separate WAL writer connection open so commits append to kb.sqlite-wal without checkpointing kb.sqlite.
+  const writer = new DatabaseSync(dbPath);
+  writer.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
+
+  try {
+    const st0 = transport.localStatus();
+    assert.ok(st0 && st0.ready);
+    const baseCount = st0.artifacts;
+
+    // Seed a study:personal artifact in WAL mode (committed ONLY to -wal, inside the 2s STATUS_CACHE_MS window)
+    writer.prepare(
+      `INSERT INTO artifacts(id, kind, category, domain, mount_id, uri, title, summary, mtime, bytes, parsed_chars, headings_json, sensitivity)
+       VALUES ('art:wal:commit1', 'markdown', 'wiki_note', 'study:personal', 'wal', '/tmp/wal1.md', 'WAL Private Doc', 'wal', ?, 64, 64, '[]', 'private_self')`,
+    ).run(Date.now());
+
+    // Immediately call localStatus() well within 2s -> MUST observe baseCount + 1 via -wal/-shm fingerprint
+    const st1 = transport.localStatus();
+    assert.equal(st1?.artifacts, baseCount + 1, "localStatus must reflect new WAL commit immediately without waiting 2s");
+
+    // Also test a commit right after PASSIVE checkpoint (WAL frame overwritten without growing -wal file size)
+    writer.exec("PRAGMA wal_checkpoint(PASSIVE);");
+    writer.prepare(
+      `INSERT INTO artifacts(id, kind, category, domain, mount_id, uri, title, summary, mtime, bytes, parsed_chars, headings_json, sensitivity)
+       VALUES ('art:wal:commit2', 'markdown', 'repo_doc', 'work:main', 'wal', '/tmp/wal2.md', 'WAL Work Doc', 'wal', ?, 64, 64, '[]', 'public_work')`,
+    ).run(Date.now());
+
+    const st2 = transport.localStatus();
+    assert.equal(st2?.artifacts, baseCount + 2, "localStatus must reflect WAL commit immediately even after PASSIVE checkpoint");
+
+    // Invalid explicit args.scope ("work-only" typo) under owner ceiling MUST fail closed to work_only
+    const res = await transport.request(LOCAL_KB_DEVICE_ID, "POST", "/node/v1/kb/query", {
+      tool: "kb_overview",
+      scope: "owner",
+      args: { scope: "work-only" },
+    });
+    assert.equal(res.status, 200);
+    const body = res.body as KbQueryRes;
+    assert.equal(body.ok, true);
+    assert.equal(body.scope, "work_only", "invalid explicit args.scope must fail closed to work_only");
+    assert.ok(!body.text.includes("study:personal"), "fail-closed work_only must hide study:personal");
+  } finally {
+    writer.close();
+    transport.close();
+  }
+});

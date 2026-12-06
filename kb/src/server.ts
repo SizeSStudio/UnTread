@@ -1,10 +1,11 @@
 import { execFile } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import type { IncomingMessage } from "node:http";
+import type { IncomingMessage, Server } from "node:http";
 import { createServer } from "node:http";
 import { dirname } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { runBench } from "./bench.ts";
+import { withDbWriteLock } from "./db.ts";
 import { runIngest } from "./ingest.ts";
 import {
   addEntityAlias,
@@ -20,6 +21,9 @@ import {
   queryClaims,
   queryViews,
   readChunk,
+  safeJsonObject,
+  safeJsonParse,
+  safeJsonStringArray,
   saveHumanOverride,
   searchKb,
 } from "./query.ts";
@@ -68,14 +72,31 @@ interface CountRow {
 }
 
 export function buildSnapshotPayload(db: DatabaseSync, cfg?: KbConfig) {
+  const ownTx = !db.isTransaction;
+  if (ownTx) db.exec("BEGIN DEFERRED;");
+  try {
+    return buildSnapshotPayloadInTx(db, cfg);
+  } finally {
+    if (ownTx && db.isTransaction) {
+      try {
+        db.exec("COMMIT;");
+      } catch {
+        try { db.exec("ROLLBACK;"); } catch { /* ignore */ }
+      }
+    }
+  }
+}
+
+function buildSnapshotPayloadInTx(db: DatabaseSync, cfg?: KbConfig) {
   const statsRaw = (db.prepare("SELECT val FROM meta WHERE key='last_stats'").get() as unknown as MetaValRow | undefined)?.val;
   const lastIngestAt =
     (db.prepare("SELECT val FROM meta WHERE key='last_ingest_at'").get() as unknown as MetaValRow | undefined)?.val ?? "";
   const onlineRaw = (
     db.prepare("SELECT val FROM meta WHERE key='online_sources_status'").get() as unknown as MetaValRow | undefined
   )?.val;
-  const onlineSourcesStatus = onlineRaw ? (JSON.parse(onlineRaw) as unknown[]) : [];
-  const stats = statsRaw ? (JSON.parse(statsRaw) as Record<string, unknown>) : {};
+  const onlineParsed = safeJsonParse<unknown>(onlineRaw, []);
+  const onlineSourcesStatus = Array.isArray(onlineParsed) ? onlineParsed : [];
+  const stats = safeJsonObject(statsRaw);
   const overview = getOverview(db, "owner", cfg?.routingRules?.domainLabels);
   const bench = runBench(db, cfg);
   const mcpTelemetry = getMcpTelemetry(db);
@@ -93,8 +114,8 @@ export function buildSnapshotPayload(db: DatabaseSync, cfg?: KbConfig) {
       .all() as unknown as SnapshotEntityRow[]
   ).map((e) => ({
     ...e,
-    aliases: JSON.parse(e.aliases_json || "[]") as string[],
-    meta: JSON.parse(e.meta_json || "{}") as Record<string, unknown>,
+    aliases: safeJsonStringArray(e.aliases_json),
+    meta: safeJsonObject(e.meta_json),
   }));
 
   const artifacts = db
@@ -254,9 +275,9 @@ export function startInspectorServer(
   templatePath: string,
   port = 7842,
   reingestCtx?: { cfg: KbConfig; rootDir: string; snapshotOut: string },
-): void {
+): Server {
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
+    const url = new URL(req.url ?? "/", `http://127.0.0.1:${port || 7842}`);
     res.setHeader("Access-Control-Allow-Origin", "*");
     if (req.method === "OPTIONS") {
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
@@ -363,34 +384,57 @@ export function startInspectorServer(
       return;
     }
     if (url.pathname === "/api/override" && req.method === "POST") {
-      const body = await readJsonBody(req);
-      const resBody =
-        body.action === "delete"
-          ? deleteHumanOverride(db, String(body.target_key ?? ""))
-          : saveHumanOverride(db, {
-              targetKey: String(body.target_key ?? ""),
-              targetKind: String(body.target_kind ?? ""),
-              verdict: String(body.verdict ?? ""),
-              reassignEntity: body.reassign_entity ? String(body.reassign_entity) : undefined,
-              claimStatus: body.claim_status ? String(body.claim_status) : undefined,
-              note: body.note ? String(body.note) : "",
-            });
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify(resBody));
+      try {
+        const body = await readJsonBody(req);
+        const resBody = await withDbWriteLock(db, () =>
+          body.action === "delete"
+            ? deleteHumanOverride(db, String(body.target_key ?? ""))
+            : saveHumanOverride(db, {
+                targetKey: String(body.target_key ?? ""),
+                targetKind: String(body.target_kind ?? ""),
+                verdict: String(body.verdict ?? ""),
+                reassignEntity: body.reassign_entity ? String(body.reassign_entity) : undefined,
+                claimStatus: body.claim_status ? String(body.claim_status) : undefined,
+                note: body.note ? String(body.note) : "",
+              }),
+        );
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(resBody));
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: message }));
+      }
       return;
     }
     if (url.pathname === "/api/entity/alias" && req.method === "POST") {
-      const body = await readJsonBody(req);
-      const out = addEntityAlias(db, String(body.entity_id ?? ""), String(body.alias ?? ""));
-      res.writeHead(out.ok ? 200 : 400, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify(out));
+      try {
+        const body = await readJsonBody(req);
+        const out = await withDbWriteLock(db, () =>
+          addEntityAlias(db, String(body.entity_id ?? ""), String(body.alias ?? "")),
+        );
+        res.writeHead(out.ok ? 200 : 400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(out));
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: message }));
+      }
       return;
     }
     if (url.pathname === "/api/entity/merge" && req.method === "POST") {
-      const body = await readJsonBody(req);
-      const out = mergeEntities(db, String(body.source_id ?? ""), String(body.target_id ?? ""));
-      res.writeHead(out.ok ? 200 : 400, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify(out));
+      try {
+        const body = await readJsonBody(req);
+        const out = await withDbWriteLock(db, () =>
+          mergeEntities(db, String(body.source_id ?? ""), String(body.target_id ?? "")),
+        );
+        res.writeHead(out.ok ? 200 : 400, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(out));
+      } catch (e) {
+        const message = e instanceof Error ? e.message : String(e);
+        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ ok: false, error: message }));
+      }
       return;
     }
     if (url.pathname === "/api/mcp-logs") {
@@ -460,7 +504,9 @@ export function startInspectorServer(
     if (url.pathname === "/api/reingest" && req.method === "POST" && reingestCtx) {
       try {
         const stats = await runIngest(db, reingestCtx.cfg, reingestCtx.rootDir);
-        exportStandaloneHtml(db, templatePath, reingestCtx.snapshotOut, reingestCtx.cfg);
+        await withDbWriteLock(db, () =>
+          exportStandaloneHtml(db, templatePath, reingestCtx.snapshotOut, reingestCtx.cfg),
+        );
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ok: true, stats }));
       } catch (e) {
@@ -475,6 +521,9 @@ export function startInspectorServer(
     res.end(JSON.stringify({ error: "not found" }));
   });
   server.listen(port, "127.0.0.1", () => {
-    console.log(`UnTread KB Console listening at http://127.0.0.1:${port}`);
+    const addr = server.address();
+    const actualPort = typeof addr === "object" && addr ? addr.port : port;
+    console.log(`UnTread KB Console listening at http://127.0.0.1:${actualPort}`);
   });
+  return server;
 }

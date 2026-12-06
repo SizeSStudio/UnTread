@@ -3,8 +3,9 @@
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolvePluginScriptPath } from "../../config.ts";
-import type { ArtifactKind, KbOnlineSourceConfig } from "../../types.ts";
+import type { ArtifactKind, KbConfig, KbOnlineSourceConfig } from "../../types.ts";
 import { beginTx, commitTx, type IngestContext } from "../context.ts";
+import type { IngestOptions, OnlineSourceStatus } from "../types.ts";
 import { parsePluginSensitivity } from "../util.ts";
 import { recordPerson, upsertArtifactFull } from "../writer.ts";
 
@@ -154,16 +155,30 @@ function runOnlinePlugin(
   });
 }
 
-export async function ingestOnlineSources(ctx: IngestContext): Promise<void> {
-  const { db, cfg, opts, rootDir, runId, onlineStatuses, n } = ctx;
-  const { defaultWorkDomain } = ctx.routing;
-  const { upsertView, insertEvent } = ctx.st;
-  // 8b. Online Channel Source Plugins
-  if (!opts.skipOnline) {
-    for (const src of cfg.onlineSources ?? []) {
-      const ts0 = performance.now();
-      if (!src.enabled) {
-        onlineStatuses.push({
+export interface FetchedOnlineSource {
+  src: KbOnlineSourceConfig;
+  elapsedMs: number;
+  statusOverride?: OnlineSourceStatus;
+  res?: OnlinePluginRunResult;
+}
+
+/**
+ * Fetch all enabled online source plugins asynchronously without touching SQLite or holding any transaction.
+ */
+export async function fetchOnlineSources(
+  cfg: KbConfig,
+  rootDir: string,
+  opts: IngestOptions,
+): Promise<FetchedOnlineSource[]> {
+  if (opts.skipOnline) return [];
+  const fetched: FetchedOnlineSource[] = [];
+  for (const src of cfg.onlineSources ?? []) {
+    const ts0 = performance.now();
+    if (!src.enabled) {
+      fetched.push({
+        src,
+        elapsedMs: 0,
+        statusOverride: {
           id: src.id,
           name: src.name,
           enabled: false,
@@ -171,12 +186,16 @@ export async function ingestOnlineSources(ctx: IngestContext): Promise<void> {
           count: 0,
           elapsedMs: 0,
           note: src.note || "默认关闭，待配置启用",
-        });
-        continue;
-      }
-      const scriptAbs = resolvePluginScriptPath(src.script, rootDir, rootDir);
-      if (!existsSync(scriptAbs)) {
-        onlineStatuses.push({
+        },
+      });
+      continue;
+    }
+    const scriptAbs = resolvePluginScriptPath(src.script, rootDir, rootDir);
+    if (!existsSync(scriptAbs)) {
+      fetched.push({
+        src,
+        elapsedMs: 0,
+        statusOverride: {
           id: src.id,
           name: src.name,
           enabled: true,
@@ -184,116 +203,139 @@ export async function ingestOnlineSources(ctx: IngestContext): Promise<void> {
           count: 0,
           elapsedMs: 0,
           note: `插件缺失: ${src.script}`,
-        });
-        continue;
-      }
-      const timeoutMs = Math.max(100, src.timeoutMs ?? 28_000);
-      const env = buildOnlinePluginEnv(src);
-      // Release SQLite write transaction while awaiting async child process so concurrent readers/writers never stall.
-      commitTx(ctx);
-      let res: OnlinePluginRunResult;
+        },
+      });
+      continue;
+    }
+    const timeoutMs = Math.max(100, src.timeoutMs ?? 28_000);
+    const env = buildOnlinePluginEnv(src);
+    const res = await runOnlinePlugin(scriptAbs, env, timeoutMs);
+    const elapsedMs = Math.round(performance.now() - ts0);
+    fetched.push({ src, elapsedMs, res });
+  }
+  return fetched;
+}
+
+/** Apply already-fetched online source payloads synchronously inside the caller's write transaction. */
+export function applyOnlineSources(ctx: IngestContext, fetched: FetchedOnlineSource[]): void {
+  const { db, opts, runId, onlineStatuses, n } = ctx;
+  const { defaultWorkDomain } = ctx.routing;
+  const { upsertView, insertEvent } = ctx.st;
+
+  if (opts.skipOnline) {
+    db.prepare("UPDATE artifacts SET last_seen_run = ? WHERE category = 'online_source'").run(runId);
+    return;
+  }
+
+  for (const entry of fetched) {
+    const { src, elapsedMs, statusOverride, res } = entry;
+    if (statusOverride) {
+      onlineStatuses.push(statusOverride);
+      continue;
+    }
+    if (!res) continue;
+    const timeoutMs = Math.max(100, src.timeoutMs ?? 28_000);
+    if (!res.timedOut && res.code === 2) {
+      onlineStatuses.push({
+        id: src.id,
+        name: src.name,
+        enabled: true,
+        status: "unconfigured",
+        count: 0,
+        elapsedMs,
+        note: (res.stderr || src.note || "待配置凭证").trim().slice(0, 140),
+      });
+      continue;
+    }
+    let cnt = 0;
+    for (const line of (res.stdout || "").split("\n")) {
+      if (!line.trim()) continue;
+      let it: Record<string, unknown>;
       try {
-        res = await runOnlinePlugin(scriptAbs, env, timeoutMs);
-      } finally {
-        beginTx(ctx);
-      }
-      const elapsedMs = Math.round(performance.now() - ts0);
-      if (!res.timedOut && res.code === 2) {
-        onlineStatuses.push({
-          id: src.id,
-          name: src.name,
-          enabled: true,
-          status: "unconfigured",
-          count: 0,
-          elapsedMs,
-          note: (res.stderr || src.note || "待配置凭证").trim().slice(0, 140),
-        });
+        it = JSON.parse(line) as Record<string, unknown>;
+      } catch {
         continue;
       }
-      let cnt = 0;
-      for (const line of (res.stdout || "").split("\n")) {
-        if (!line.trim()) continue;
-        let it: Record<string, unknown>;
-        try {
-          it = JSON.parse(line) as Record<string, unknown>;
-        } catch {
-          continue;
-        }
-        if (!it.id || !it.title) continue;
-        cnt++;
-        n.onlineSourcesIndexed++;
-        const aid = `art:online:${String(it.id)}`;
-        const dom = String(it.domain || defaultWorkDomain);
-        const kind = (String(it.kind || "markdown")) as ArtifactKind;
-        const itemSens = parsePluginSensitivity(it.sensitivity, kind, dom);
-        const eid = it.entity_hint ? String(it.entity_hint) : null;
-        const mtime = Number(it.ts) || Date.now();
-        if (it.is_view) {
-          upsertView.run(
-            `online:${String(it.id)}`,
-            dom,
-            eid,
-            String(it.observer || src.id),
-            String(it.title),
-            String(it.summary || it.text || ""),
-            aid,
-            itemSens,
-          );
-          continue;
-        }
-        if (Array.isArray(it.people)) {
-          for (const person of it.people) recordPerson(ctx, String(person), dom, `online:${src.id}`, aid);
-        }
-        const rawBody = String(it.text || it.summary || it.title);
-        upsertArtifactFull(ctx, {
-          id: aid,
-          kind,
-          category: "online_source",
-          domain: dom,
-          entityId: eid,
-          mountId: `online:${src.id}`,
-          uri: String(it.link || it.id),
-          title: String(it.title),
-          summary: String(it.summary || "").slice(0, 140),
-          mtime,
-          bytes: Buffer.byteLength(rawBody),
-          text: rawBody,
-          headings: [String(it.title)],
-          parseNote: `source=${src.id}${it.rev ? ` rev=${String(it.rev)}` : ""}`,
-          sensitivity: itemSens,
-        });
-        const evTs = new Date(mtime).toISOString().slice(0, 16).replace("T", " ");
-        if (kind === "git_pr" || kind === "git_mr" || kind === "jira_issue" || kind === "sdlc_item") {
-          insertEvent.run(`online:${String(it.id)}`, "decision", dom, eid, evTs, src.id, String(it.title).slice(0, 140), aid, 0, itemSens);
-        } else if (kind === "feishu_chat" || kind === "feishu_dm" || kind === "feishu_mail") {
-          const evSummary = String(it.event_summary || it.summary || it.title).slice(0, 140);
-          insertEvent.run(`online:${String(it.id)}`, kind, dom, eid, evTs, src.id, evSummary, aid, 0, itemSens);
-        }
+      if (!it.id || !it.title) continue;
+      cnt++;
+      n.onlineSourcesIndexed++;
+      const aid = `art:online:${String(it.id)}`;
+      const dom = String(it.domain || defaultWorkDomain);
+      const kind = String(it.kind || "markdown") as ArtifactKind;
+      const itemSens = parsePluginSensitivity(it.sensitivity, kind, dom);
+      const eid = it.entity_hint ? String(it.entity_hint) : null;
+      const mtime = Number(it.ts) || Date.now();
+      if (it.is_view) {
+        upsertView.run(
+          `online:${String(it.id)}`,
+          dom,
+          eid,
+          String(it.observer || src.id),
+          String(it.title),
+          String(it.summary || it.text || ""),
+          aid,
+          itemSens,
+        );
+        continue;
       }
-      if (res.timedOut) {
-        onlineStatuses.push({
-          id: src.id,
-          name: src.name,
-          enabled: true,
-          status: cnt > 0 ? "partial" : "error",
-          count: cnt,
-          elapsedMs,
-          note: `插件执行超时 (${timeoutMs}ms)`,
-        });
-      } else {
-        const noteText = (res.spawnError || res.stderr || (res.truncated ? "输出超出上限已截断" : "")).trim().slice(0, 120) || src.note || "";
-        onlineStatuses.push({
-          id: src.id,
-          name: src.name,
-          enabled: true,
-          status: res.code === 0 && !res.truncated ? (cnt > 0 ? "ok" : "empty") : (res.spawnError && cnt === 0 ? "error" : "partial"),
-          count: cnt,
-          elapsedMs,
-          note: noteText,
-        });
+      if (Array.isArray(it.people)) {
+        for (const person of it.people) recordPerson(ctx, String(person), dom, `online:${src.id}`, aid);
+      }
+      const rawBody = String(it.text || it.summary || it.title);
+      upsertArtifactFull(ctx, {
+        id: aid,
+        kind,
+        category: "online_source",
+        domain: dom,
+        entityId: eid,
+        mountId: `online:${src.id}`,
+        uri: String(it.link || it.id),
+        title: String(it.title),
+        summary: String(it.summary || "").slice(0, 140),
+        mtime,
+        bytes: Buffer.byteLength(rawBody),
+        text: rawBody,
+        headings: [String(it.title)],
+        parseNote: `source=${src.id}${it.rev ? ` rev=${String(it.rev)}` : ""}`,
+        sensitivity: itemSens,
+      });
+      const evTs = new Date(mtime).toISOString().slice(0, 16).replace("T", " ");
+      if (kind === "git_pr" || kind === "git_mr" || kind === "jira_issue" || kind === "sdlc_item") {
+        insertEvent.run(`online:${String(it.id)}`, "decision", dom, eid, evTs, src.id, String(it.title).slice(0, 140), aid, 0, itemSens);
+      } else if (kind === "feishu_chat" || kind === "feishu_dm" || kind === "feishu_mail") {
+        const evSummary = String(it.event_summary || it.summary || it.title).slice(0, 140);
+        insertEvent.run(`online:${String(it.id)}`, kind, dom, eid, evTs, src.id, evSummary, aid, 0, itemSens);
       }
     }
-  } else {
-    db.prepare("UPDATE artifacts SET last_seen_run = ? WHERE category = 'online_source'").run(runId);
+    if (res.timedOut) {
+      onlineStatuses.push({
+        id: src.id,
+        name: src.name,
+        enabled: true,
+        status: cnt > 0 ? "partial" : "error",
+        count: cnt,
+        elapsedMs,
+        note: `插件执行超时 (${timeoutMs}ms)`,
+      });
+    } else {
+      const noteText = (res.spawnError || res.stderr || (res.truncated ? "输出超出上限已截断" : "")).trim().slice(0, 120) || src.note || "";
+      onlineStatuses.push({
+        id: src.id,
+        name: src.name,
+        enabled: true,
+        status: res.code === 0 && !res.truncated ? (cnt > 0 ? "ok" : "empty") : (res.spawnError && cnt === 0 ? "error" : "partial"),
+        count: cnt,
+        elapsedMs,
+        note: noteText,
+      });
+    }
   }
+}
+
+export async function ingestOnlineSources(ctx: IngestContext): Promise<void> {
+  const wasInTx = ctx.inTx;
+  if (wasInTx) commitTx(ctx);
+  const fetched = await fetchOnlineSources(ctx.cfg, ctx.rootDir, ctx.opts);
+  if (wasInTx) beginTx(ctx);
+  applyOnlineSources(ctx, fetched);
 }
