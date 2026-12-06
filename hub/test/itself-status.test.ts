@@ -273,6 +273,7 @@ test("health: weekly windows oldest first, the numbers from metricsWindow", asyn
   assert.equal(cur.rounds, 2);
   // Sunday 11-22 and Tuesday 11-17 are last week
   assert.deepEqual([r.weeks[1]!.values.rejected, r.weeks[1]!.values.expert, r.weeks[1]!.values.failed_runs, cur.expert], [1, 1, 1, 0]);
+  assert.ok(r.metrics.length > 0, "expected health metrics");
   assert.ok(r.metrics.every((m) => m.key in cur));
   const m = metricsWindow(db, NOW - DAY, NOW);
   assert.equal(m.total, 0.5);

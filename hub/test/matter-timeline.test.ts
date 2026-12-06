@@ -187,6 +187,7 @@ test("one line per matter: comms, chat, code, decision and task strands together
   assert.equal(v.overview.status, "active");
 
   // KB asked at owner scope with rows, per bound entity
+  assert.ok(kb.calls.length > 0, "expected KB calls");
   assert.ok(kb.calls.every((c) => c.scope === "owner" && c.args?.rows === true));
   assert.ok(kb.calls.some((c) => c.tool === "kb_timeline" && c.args?.entity_id === "ent:repo:alpha"));
 
@@ -203,6 +204,7 @@ test("one line per matter: comms, chat, code, decision and task strands together
   assert.equal(p1.items.length, 4);
   assert.ok(p1.next_before_ts);
   const p2 = MatterTimelineRes.parse((await call("GET", `/api/v1/matters/${main}/timeline`, undefined, { limit: "200", before_ts: String(p1.next_before_ts) })).body);
+  assert.ok(p2.items.length > 0, "expected non-empty second page");
   assert.ok(p2.items.every((x) => x.ts < p1.next_before_ts!));
   assert.equal(p2.next_before_ts, null);
 

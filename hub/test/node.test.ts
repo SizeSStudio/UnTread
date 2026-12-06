@@ -105,6 +105,8 @@ test("hub.sock: its own dir 0750 (group = the node account's), socket 0660; run/
   process.env.SBOT_NODE_GROUP = String(process.getgid!());
   const link = new NodeLink("dev");
   try {
+    const { ensureRunDir } = await import("../src/admin-socket.ts");
+    ensureRunDir(h.run);
     const sock = await link.listen(h.node);
     assert.equal(sock, nodeSocketPath(h.node));
     assert.ok(!sock.startsWith(h.run), "not under run/");
@@ -113,12 +115,14 @@ test("hub.sock: its own dir 0750 (group = the node account's), socket 0660; run/
     assert.equal(file.mode & 0o777, 0o660);
     assert.equal(dir.gid, process.getgid!());
     assert.equal(file.gid, process.getgid!());
-    if (existsSync(h.run)) assert.equal(statSync(h.run).mode & 0o777, 0o700);
-    // a loosened dir is put back
+    assert.equal(existsSync(h.run), true, "run/ must exist before checking its permissions");
+    assert.equal(statSync(h.run).mode & 0o777, 0o700);
+    // a loosened dir is put back without affecting run/
     const { chmodSync } = await import("node:fs");
     chmodSync(h.node, 0o777);
     ensureNodeDir(h.node);
     assert.equal(statSync(h.node).mode & 0o777, 0o750);
+    assert.equal(statSync(h.run).mode & 0o777, 0o700);
   } finally {
     if (before === undefined) delete process.env.SBOT_NODE_GROUP; else process.env.SBOT_NODE_GROUP = before;
     await link.close();

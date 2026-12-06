@@ -27,10 +27,11 @@ VARIABLES
   opSecretHeld,   \* BOOLEAN (plaintext secret still retained in op.body)
   opSentGen,      \* 0..2
   syncStalled,    \* BOOLEAN (network blackhole during sync)
+  stallDone,      \* BOOLEAN (at most one blackhole stall per trace so reconnect can complete)
   sameGenFailed   \* BOOLEAN (request rejected while still live on same liveGen)
 
 vars == <<connState, syncTimerOn, sync1Active, sync2Active, storeSeq, resetSent,
-          liveGen, opState, opSensitive, opSecretHeld, opSentGen, syncStalled, sameGenFailed>>
+          liveGen, opState, opSensitive, opSecretHeld, opSentGen, syncStalled, stallDone, sameGenFailed>>
 
 TypeOK ==
   /\ connState \in {"sync", "live", "retry"}
@@ -45,6 +46,7 @@ TypeOK ==
   /\ opSecretHeld \in BOOLEAN
   /\ opSentGen \in 0..2
   /\ syncStalled \in BOOLEAN
+  /\ stallDone \in BOOLEAN
   /\ sameGenFailed \in BOOLEAN
 
 Init ==
@@ -60,9 +62,10 @@ Init ==
   /\ opSecretHeld = FALSE
   /\ opSentGen = 0
   /\ syncStalled = FALSE
+  /\ stallDone = FALSE
   /\ sameGenFailed = FALSE
 
-\* ── 1. Sync & Reset interleavings (machine.ts:226-265) ──────────────────────
+\* ── 1. Sync & Reset interleavings (machine.ts:226-295) ──────────────────────
 \* Hub sends reset frame while sync1 is in flight (server epoch moves to 2)
 RecvResetDuringSync ==
   /\ connState = "sync"
@@ -73,9 +76,9 @@ RecvResetDuringSync ==
   /\ storeSeq' = 0
   /\ sync2Active' = TRUE
   /\ syncTimerOn' = IF BugMode = "bug11a" THEN FALSE ELSE TRUE
-  /\ UNCHANGED <<connState, sync1Active, liveGen, opState, opSensitive, opSecretHeld, opSentGen, syncStalled, sameGenFailed>>
+  /\ UNCHANGED <<connState, sync1Active, liveGen, opState, opSensitive, opSecretHeld, opSentGen, syncStalled, stallDone, sameGenFailed>>
 
-\* Sync2 (newer, seq=2) finishes bootstrap + stream and enters live
+\* Sync2 (newer, seq=2) finishes bootstrap + stream, enters live, and flushes any queued op
 Sync2Finish ==
   /\ sync2Active
   /\ ~syncStalled
@@ -83,7 +86,11 @@ Sync2Finish ==
   /\ storeSeq' = 2
   /\ connState' = "live"
   /\ syncTimerOn' = FALSE
-  /\ UNCHANGED <<sync1Active, resetSent, liveGen, opState, opSensitive, opSecretHeld, opSentGen, syncStalled, sameGenFailed>>
+  /\ IF opState = "queued"
+     THEN /\ opState' = "sent"
+          /\ opSentGen' = liveGen
+     ELSE UNCHANGED <<opState, opSentGen>>
+  /\ UNCHANGED <<sync1Active, resetSent, liveGen, opSensitive, opSecretHeld, syncStalled, stallDone, sameGenFailed>>
 
 \* Sync1 (older, seq=1) finishes bootstrap + stream
 Sync1Finish ==
@@ -95,19 +102,29 @@ Sync1Finish ==
        /\ storeSeq' = 1
        /\ connState' = "live"
        /\ syncTimerOn' = FALSE
+       /\ IF opState = "queued"
+          THEN /\ opState' = "sent"
+               /\ opSentGen' = liveGen
+          ELSE UNCHANGED <<opState, opSentGen>>
      ELSE \* Fixed: syncGen mismatch (resetSent => sync1 superseded) drops stale response!
        IF resetSent
-       THEN UNCHANGED <<storeSeq, connState, syncTimerOn>>
+       THEN UNCHANGED <<storeSeq, connState, syncTimerOn, opState, opSentGen>>
        ELSE /\ storeSeq' = 1
             /\ connState' = "live"
             /\ syncTimerOn' = FALSE
-  /\ UNCHANGED <<sync2Active, resetSent, liveGen, opState, opSensitive, opSecretHeld, opSentGen, syncStalled, sameGenFailed>>
+            /\ IF opState = "queued"
+               THEN /\ opState' = "sent"
+                    /\ opSentGen' = liveGen
+               ELSE UNCHANGED <<opState, opSentGen>>
+  /\ UNCHANGED <<sync2Active, resetSent, liveGen, opSensitive, opSecretHeld, syncStalled, stallDone, sameGenFailed>>
 
 \* Network stalls during sync (no response ever arrives for bootstrap/stream)
 SyncStall ==
   /\ connState = "sync"
   /\ ~syncStalled
+  /\ ~stallDone
   /\ syncStalled' = TRUE
+  /\ stallDone' = TRUE
   /\ UNCHANGED <<connState, syncTimerOn, sync1Active, sync2Active, storeSeq, resetSent,
                  liveGen, opState, opSensitive, opSecretHeld, opSentGen, sameGenFailed>>
 
@@ -121,9 +138,19 @@ SyncTimeout ==
   /\ sync1Active' = FALSE
   /\ sync2Active' = FALSE
   /\ syncStalled' = FALSE
-  /\ UNCHANGED <<storeSeq, resetSent, liveGen, opState, opSensitive, opSecretHeld, opSentGen, sameGenFailed>>
+  /\ UNCHANGED <<storeSeq, resetSent, liveGen, opState, opSensitive, opSecretHeld, opSentGen, stallDone, sameGenFailed>>
 
-\* ── 2. Writes queue & sensitive secret handling (writes.ts:159, 194-210) ────
+\* Reconnect re-enters "sync" (arms watchdog, bumps liveGen up to 2, starts fresh sync coroutine)
+ReconnectStartSync ==
+  /\ connState = "retry"
+  /\ connState' = "sync"
+  /\ syncTimerOn' = IF BugMode = "bug11a" THEN FALSE ELSE TRUE
+  /\ sync1Active' = ~resetSent
+  /\ sync2Active' = resetSent
+  /\ liveGen' = IF liveGen < 2 THEN liveGen + 1 ELSE 2
+  /\ UNCHANGED <<storeSeq, resetSent, opState, opSensitive, opSecretHeld, opSentGen, syncStalled, stallDone, sameGenFailed>>
+
+\* ── 2. Writes queue, settling & sensitive secret handling (writes.ts) ───────
 StartNormalWrite ==
   /\ connState = "live"
   /\ opState = "none"
@@ -131,7 +158,7 @@ StartNormalWrite ==
   /\ opSensitive' = FALSE
   /\ opSecretHeld' = FALSE
   /\ opSentGen' = liveGen
-  /\ UNCHANGED <<connState, syncTimerOn, sync1Active, sync2Active, storeSeq, resetSent, liveGen, syncStalled, sameGenFailed>>
+  /\ UNCHANGED <<connState, syncTimerOn, sync1Active, sync2Active, storeSeq, resetSent, liveGen, syncStalled, stallDone, sameGenFailed>>
 
 StartSensitiveWrite ==
   /\ connState = "live"
@@ -140,13 +167,17 @@ StartSensitiveWrite ==
   /\ opSensitive' = TRUE
   /\ opSecretHeld' = TRUE
   /\ opSentGen' = liveGen
-  /\ UNCHANGED <<connState, syncTimerOn, sync1Active, sync2Active, storeSeq, resetSent, liveGen, syncStalled, sameGenFailed>>
+  /\ UNCHANGED <<connState, syncTimerOn, sync1Active, sync2Active, storeSeq, resetSent, liveGen, syncStalled, stallDone, sameGenFailed>>
 
-\* Socket disconnects while a write is in flight
+\* Socket disconnects while a write is in flight (bounded to liveGen < 2 so reconnect can settle)
 DisconnectMidWrite ==
   /\ connState = "live"
+  /\ liveGen < 2
   /\ opState = "sent"
   /\ connState' = "retry"
+  /\ sync1Active' = FALSE
+  /\ sync2Active' = FALSE
+  /\ syncTimerOn' = FALSE
   /\ IF opSensitive /\ BugMode # "bug12a"
      THEN \* Fixed: sensitive write fails immediately on disconnect & zeroes body (never queued!)
        /\ opState' = "failed"
@@ -154,20 +185,7 @@ DisconnectMidWrite ==
      ELSE \* Non-sensitive (or buggy sensitive in bug12a): re-queues for reconnect!
        /\ opState' = "queued"
        /\ UNCHANGED opSecretHeld
-  /\ UNCHANGED <<syncTimerOn, sync1Active, sync2Active, storeSeq, resetSent, liveGen, opSensitive, opSentGen, syncStalled, sameGenFailed>>
-
-\* Reconnect succeeds -> re-syncs latest storeSeq, liveGen bumps, flushes queued ops
-ReconnectLive ==
-  /\ connState = "retry"
-  /\ liveGen < 2
-  /\ connState' = "live"
-  /\ storeSeq' = IF resetSent THEN 2 ELSE IF storeSeq = 0 THEN 1 ELSE storeSeq
-  /\ liveGen' = liveGen + 1
-  /\ IF opState = "queued"
-     THEN /\ opState' = "sent"
-          /\ opSentGen' = liveGen + 1
-     ELSE UNCHANGED <<opState, opSentGen>>
-  /\ UNCHANGED <<syncTimerOn, sync1Active, sync2Active, resetSent, opSensitive, opSecretHeld, syncStalled, sameGenFailed>>
+  /\ UNCHANGED <<storeSeq, resetSent, liveGen, opSensitive, opSentGen, syncStalled, stallDone, sameGenFailed>>
 
 \* Request rejects (e.g. send throw / timeout) WHILE connection is still live on SAME liveGen!
 RejectSameGenWhileLive ==
@@ -181,15 +199,31 @@ RejectSameGenWhileLive ==
        opState' = "queued"
      ELSE \* Fixed: fail op cleanly (drop overlay, settle promise) when rejected on live conn with same liveGen
        opState' = "failed"
-  /\ UNCHANGED <<connState, syncTimerOn, sync1Active, sync2Active, storeSeq, resetSent, liveGen, opSensitive, opSecretHeld, opSentGen, syncStalled>>
+  /\ UNCHANGED <<connState, syncTimerOn, sync1Active, sync2Active, storeSeq, resetSent, liveGen, opSensitive, opSecretHeld, opSentGen, syncStalled, stallDone>>
 
-\* Normal hub response & stream settle
-WriteAnswerAndSettle ==
+\* Hub answers the write -> enters "settling" while waiting for stream event / settle timer; secret cleared
+WriteAnswer ==
   /\ connState = "live"
   /\ opState = "sent"
-  /\ opState' = "done"
+  /\ opState' = "settling"
   /\ opSecretHeld' = FALSE
-  /\ UNCHANGED <<connState, syncTimerOn, sync1Active, sync2Active, storeSeq, resetSent, liveGen, opSensitive, opSentGen, syncStalled, sameGenFailed>>
+  /\ UNCHANGED <<connState, syncTimerOn, sync1Active, sync2Active, storeSeq, resetSent, liveGen, opSensitive, opSentGen, syncStalled, stallDone, sameGenFailed>>
+
+\* Stream confirms write (or settle watchdog finishes) -> "done"
+WriteSettle ==
+  /\ connState = "live"
+  /\ opState = "settling"
+  /\ opState' = "done"
+  /\ UNCHANGED <<connState, syncTimerOn, sync1Active, sync2Active, storeSeq, resetSent, liveGen, opSensitive, opSecretHeld, opSentGen, syncStalled, stallDone, sameGenFailed>>
+
+\* Genuine intended terminal state: connection live, no sync in flight, write settled to done/failed
+Terminated ==
+  /\ connState = "live"
+  /\ ~sync1Active
+  /\ ~sync2Active
+  /\ ~syncStalled
+  /\ opState \in {"done", "failed"}
+  /\ UNCHANGED vars
 
 Next ==
   \/ RecvResetDuringSync
@@ -197,15 +231,25 @@ Next ==
   \/ Sync1Finish
   \/ SyncStall
   \/ SyncTimeout
+  \/ ReconnectStartSync
   \/ StartNormalWrite
   \/ StartSensitiveWrite
   \/ DisconnectMidWrite
-  \/ ReconnectLive
   \/ RejectSameGenWhileLive
-  \/ WriteAnswerAndSettle
+  \/ WriteAnswer
+  \/ WriteSettle
+  \/ Terminated
 
-\* Weak fairness on watchdog & progress steps (for temporal liveness checks!)
-Spec == Init /\ [][Next]_vars /\ WF_vars(SyncTimeout)
+\* Weak fairness on watchdog, reconnect/sync completion & write settlement
+Fairness ==
+  /\ WF_vars(SyncTimeout)
+  /\ WF_vars(ReconnectStartSync)
+  /\ WF_vars(Sync1Finish)
+  /\ WF_vars(Sync2Finish)
+  /\ WF_vars(WriteAnswer)
+  /\ WF_vars(WriteSettle)
+
+Spec == Init /\ [][Next]_vars /\ Fairness
 
 \* ── Safety Invariants ───────────────────────────────────────────────────────
 \* 1. Store sequence must NEVER regress from a fresher reset bootstrap (seq=2) back to stale seq=1 (BUG-11B)
@@ -231,8 +275,17 @@ Safety ==
   /\ Inv_SensitiveNeverQueued
   /\ Inv_NoLiveQueuedStranding
 
-\* Temporal Liveness: whenever sync stalls, connection eventually leaves "sync" (recovers to retry)
+\* ── Temporal Liveness ───────────────────────────────────────────────────────
+\* 1. Whenever sync stalls, connection eventually leaves "sync" (recovers to retry)
 Liveness_SyncEventuallyExitsStall ==
   []((connState = "sync" /\ syncStalled) => <>(connState # "sync"))
+
+\* 2. Any retry eventually reconnects through sync to live
+Liveness_ReconnectReachesLive ==
+  []((connState = "retry") => <>(connState = "live"))
+
+\* 3. Any queued/sent/settling write eventually settles to done or failed (catches bug12b & settling hang)
+Liveness_WriteEventuallySettles ==
+  []((opState \in {"queued", "sent", "settling"}) => <>(opState \in {"done", "failed"}))
 
 =============================================================================

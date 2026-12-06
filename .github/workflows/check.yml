@@ -24,7 +24,9 @@ jobs:
       - name: server syntax (erasable TypeScript only)
         run: |
           set -e
-          for f in $(git ls-files 'protocol/*.ts' 'hub/*.ts' 'node/*.ts' 'relay/*.ts' 'kb/*.ts' 'scripts/*.ts'); do
+          files=$(git ls-files 'protocol/*.ts' 'executors/*.ts' 'hub/*.ts' 'node/*.ts' 'relay/*.ts' 'kb/*.ts' 'scripts/*.ts')
+          if [ -z "$files" ]; then echo "::error::server syntax: git ls-files matched 0 files"; exit 1; fi
+          for f in $files; do
             node --check "$f" || { echo "::error file=$f::syntax"; exit 1; }
           done
       - name: typecheck
@@ -40,13 +42,17 @@ jobs:
       - name: syntax (TypeScript is run by type stripping, so only erasable syntax is allowed)
         run: |
           set -e
-          for f in $(git ls-files 'core/src/*.ts' 'core/protocol/*.ts' 'core/test/*.ts' 'core/console/*.js' 'core/console/**/*.js'); do
+          files=$(git ls-files 'core/src/*.ts' 'core/protocol/*.ts' 'core/test/*.ts' 'core/console/*.js' 'core/console/**/*.js')
+          if [ -z "$files" ]; then echo "::error::core syntax: git ls-files matched 0 files"; exit 1; fi
+          for f in $files; do
             node --check "$f" || { echo "::error file=$f::syntax"; exit 1; }
           done
       - name: shell scripts
         run: |
           set -e
-          for f in $(git ls-files '*.sh') deploy/worker/worker-exec deploy/worker/task-mkdir; do bash -n "$f"; done
+          sh_files=$(git ls-files '*.sh')
+          if [ -z "$sh_files" ]; then echo "::error::shell scripts: git ls-files matched 0 files"; exit 1; fi
+          for f in $sh_files deploy/worker/worker-exec deploy/worker/task-mkdir; do bash -n "$f"; done
       - name: sbot-deploy (tree-hash check, rollback; stubbed systemd, temp dirs only)
         run: |
           sudo groupadd -f sbot

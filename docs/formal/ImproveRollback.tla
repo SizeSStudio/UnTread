@@ -66,12 +66,23 @@ RevertFailedTerminal ==
        rollbackFailed' = TRUE
   /\ UNCHANGED <<origStatus, rollbackApproved, revertSpawns>>
 
+\* Genuine intended terminal states: original rolled back cleanly OR revert failed & parent marked rollback_failed
+Terminated ==
+  /\ ( (origStatus = "rolled_back" /\ revertStatus = "kept")
+       \/ (rollbackFailed /\ revertStatus \in {"rejected", "expired"}) )
+  /\ UNCHANGED vars
+
 Next ==
   \/ TickSpawnRevert
   \/ RevertPrMerged
   \/ RevertFailedTerminal
+  \/ Terminated
 
-Spec == Init /\ [][Next]_vars
+Fairness ==
+  /\ WF_vars(TickSpawnRevert)
+  /\ WF_vars(RevertPrMerged \/ RevertFailedTerminal)
+
+Spec == Init /\ [][Next]_vars /\ Fairness
 
 \* ── Safety Invariant ────────────────────────────────────────────────────────
 \* One approved rollback request must NEVER spawn more than 1 revert proposal/task!
@@ -81,5 +92,11 @@ Inv_AtMostOneRevertPerApproval ==
 Safety ==
   /\ TypeOK
   /\ Inv_AtMostOneRevertPerApproval
+
+\* ── Temporal Liveness ───────────────────────────────────────────────────────
+\* An approved rollback request eventually reaches a clean terminal state (rolled_back or rollback_failed).
+Liveness_RollbackEventuallyTerminates ==
+  <>( (origStatus = "rolled_back" /\ revertStatus = "kept")
+      \/ (rollbackFailed /\ revertStatus \in {"rejected", "expired"}) )
 
 =============================================================================

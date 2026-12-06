@@ -10,7 +10,7 @@ import { join, relative, resolve, dirname, sep } from "node:path";
 
 const UNITS = ["protocol", "executors", "hub", "node", "relay", "clients", "core", "kb", "scripts"] as const;
 type Unit = (typeof UNITS)[number];
-const CLIENT_SUBS = ["shared", "app", "web", "desktop", "scripts"] as const;
+const CLIENT_SUBS = ["shared", "app", "web", "desktop", "scripts", "e2e"] as const;
 type ClientSub = (typeof CLIENT_SUBS)[number];
 const SKIP = new Set(["node_modules", ".expo", "dist", "build", "out", ".git", "android", "ios", "stage", "release"]);
 const EXT = /\.(m?[jt]sx?)$/;
@@ -49,6 +49,7 @@ const CLIENT_ALLOWED: Record<ClientSub, readonly ClientSub[]> = {
   web: ["web", "shared"],
   desktop: ["desktop", "shared"],  // clients/desktop/test/** may also import scripts (packaging tests)
   scripts: ["scripts", "shared", "desktop"],
+  e2e: ["e2e", "shared", "desktop"],  // e2e harness drives desktop/shared helpers and spawns hub/web as processes
 };
 const HUB_KB_READONLY = new Set([
   "kb/src/config.ts",
@@ -146,29 +147,53 @@ export function checkFile(root: string, file: string, src: string): Problem[] {
   return probs;
 }
 
-function* walk(dir: string, root: string): Generator<string> {
+function* walk(dir: string, root: string, optionalTop = false): Generator<string> {
   let names: string[];
-  try { names = readdirSync(dir); } catch { return; }
+  try {
+    names = readdirSync(dir);
+  } catch (e) {
+    if (optionalTop && (e as NodeJS.ErrnoException)?.code === "ENOENT") return;
+    throw new Error(`import-check: cannot read directory ${dir}: ${(e as Error).message}`);
+  }
   for (const n of names) {
     if (SKIP.has(n)) continue;
     const p = join(dir, n);
     if (toPosix(relative(root, p)) === "clients/desktop/web") continue;
     const st = statSync(p);
-    if (st.isDirectory()) yield* walk(p, root);
+    if (st.isDirectory()) yield* walk(p, root, false);
     else if (EXT.test(n)) yield p;
   }
 }
 
 export function checkTree(root: string): Problem[] {
+  try {
+    readdirSync(root);
+  } catch (e) {
+    throw new Error(`import-check: cannot read root ${root}: ${(e as Error).message}`);
+  }
   const probs: Problem[] = [];
-  for (const u of UNITS) for (const f of walk(join(root, u), root)) probs.push(...checkFile(root, f, readFileSync(f, "utf8")));
+  let scanned = 0;
+  for (const u of UNITS) {
+    for (const f of walk(join(root, u), root, true)) {
+      scanned++;
+      probs.push(...checkFile(root, f, readFileSync(f, "utf8")));
+    }
+  }
+  if (scanned === 0) {
+    throw new Error(`import-check: 0 source files scanned under ${root}`);
+  }
   return probs;
 }
 
 if (import.meta.main) {
   const root = resolve(process.argv[2] ?? ".");
-  const probs = checkTree(root);
-  for (const p of probs) console.log(`::error file=${p.file}::${p.spec}: ${p.why}`);
-  console.log(probs.length ? `import-check: ${probs.length} problem(s)` : "import-check: clean");
-  process.exit(probs.length ? 1 : 0);
+  try {
+    const probs = checkTree(root);
+    for (const p of probs) console.log(`::error file=${p.file}::${p.spec}: ${p.why}`);
+    console.log(probs.length ? `import-check: ${probs.length} problem(s)` : "import-check: clean");
+    process.exit(probs.length ? 1 : 0);
+  } catch (e) {
+    console.log(`::error::${(e as Error).message}`);
+    process.exit(1);
+  }
 }

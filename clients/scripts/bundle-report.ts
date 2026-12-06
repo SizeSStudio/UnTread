@@ -15,6 +15,11 @@ const files = (d: string): string[] => readdirSync(d).flatMap((n) => {
   return statSync(p).isDirectory() ? files(p) : [p];
 });
 const all = files(dist).filter((f) => /\.(js|css|html)$/.test(f));
+const jsFiles = all.filter((f) => f.endsWith(".js"));
+if (jsFiles.length === 0) {
+  console.log(`::error::bundle-report: 0 .js files found under ${dist}`);
+  process.exit(1);
+}
 const gz = (f: string) => gzipSync(readFileSync(f), { level: 9 }).length;
 const first = all.filter((f) => /[\\/]entry-[^\\/]+\.js$/.test(f) || f.endsWith(".css") || f.endsWith("index.html"));
 const size = { first: first.reduce((n, f) => n + gz(f), 0), all: all.reduce((n, f) => n + gz(f), 0) };
@@ -29,7 +34,7 @@ for (const k of ["first", "all"] as const) {
 
 // ws:// / wss:// literals: only loopback and the reserved example names (tests, samples) may appear
 const ok = /^(localhost|127\.0\.0\.1|\[::1\]|[a-z0-9.-]*\.?(example|invalid|test))(:\d+)?$/;
-for (const f of all.filter((f) => f.endsWith(".js"))) {
+for (const f of jsFiles) {
   for (const m of readFileSync(f, "utf8").matchAll(/wss?:\/\/([A-Za-z0-9.:_[\]-]+)/g)) {
     if (!ok.test(m[1])) { console.log(`::error file=${path.relative(dist, f)}::a socket address is built in: ${m[0]}`); bad = true; }
   }

@@ -1,7 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkFile, specifiers } from "../import-check.ts";
+import { checkFile, checkTree, specifiers } from "../import-check.ts";
 
 const R = "/repo";
 const probs = (file: string, src: string) => checkFile(R, join(R, file), src).map((p) => p.why);
@@ -47,6 +49,10 @@ test("clients sub-workspace allowed directions", () => {
     probs("clients/shared/src/store/store.ts", `import type { Frame } from "../../../../protocol/frames.ts"; import { z } from "zod"; import { sha256 } from "@noble/hashes/sha2.js"; import MarkdownIt from "markdown-it";`),
     [],
   );
+  assert.deepEqual(
+    probs("clients/e2e/harness/bridge.ts", `import type { PairCode } from "../../../protocol/pair.ts"; import { readBuildInfo } from "../../desktop/build-info.ts"; import { readPairCode } from "../../shared/src/conn/pairCode.ts"; import { Hub } from "./hub.ts";`),
+    [],
+  );
 });
 
 test("forbidden directions", () => {
@@ -84,6 +90,10 @@ test("clients sub-workspace forbidden directions and zero-framework shared guard
   assert.match(probs("clients/desktop/main.ts", `import a from "../scripts/stage-desktop.ts";`)[0]!, /clients\/desktop\/ must not import clients\/scripts\//);
   assert.match(probs("clients/app/src/x.tsx", `import a from "../../web/src/App.tsx";`)[0]!, /clients\/app\/ must not import clients\/web\//);
   assert.match(probs("clients/shared/src/x.ts", `import a from "../../app/src/bridge.ts";`)[0]!, /clients\/shared\/ must not import clients\/app\//);
+  assert.match(probs("clients/e2e/tests/x.spec.ts", `import a from "../../app/src/conn/client.ts";`)[0]!, /clients\/e2e\/ must not import clients\/app\//);
+  assert.match(probs("clients/e2e/tests/x.spec.ts", `import a from "../../web/src/App.tsx";`)[0]!, /clients\/e2e\/ must not import clients\/web\//);
+  assert.match(probs("clients/e2e/tests/x.spec.ts", `import a from "../../../hub/src/main.ts";`)[0]!, /clients\/ must not import hub\//);
+  assert.match(probs("clients/web/src/App.tsx", `import a from "../../e2e/harness/hub.ts";`)[0]!, /clients\/web\/ must not import clients\/e2e\//);
 
   for (const pkg of [
     "react",
@@ -113,4 +123,14 @@ test("server and clients/shared relative imports require explicit extensions", (
     probs("clients/shared/src/x.ts", `import a from "./a.ts"; import b from "./b.js"; import c from "./c.json";`),
     [],
   );
+});
+
+test("checkTree fails non-vacuously on unreadable or empty roots", () => {
+  assert.throws(() => checkTree("/definitely/does/not/exist/untread-import-check"), /cannot read root/);
+  const empty = mkdtempSync(join(tmpdir(), "ut-import-empty-"));
+  try {
+    assert.throws(() => checkTree(empty), /0 source files scanned/);
+  } finally {
+    rmSync(empty, { recursive: true, force: true });
+  }
 });

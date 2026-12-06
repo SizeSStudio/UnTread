@@ -2,8 +2,9 @@
 
 本目录归档 UnTread 核心分布式与异步状态机的 **6 套 TLA+ 形式化规范**及对应的 `*_fixed.cfg` 验证配置。
 
-所有规范均已使用 Leslie Lamport 官方 **TLC2 Version 2.19**（`tla2tools.jar`）完成穷举验证：
-- 先以现网逻辑逐项复现 **19 条最小反例路径**（含 1 条时序活性违例 BUG-11A，以及 2 条由 TLC 穷举自行揭露的新竞态 BUG-05B / BUG-08B）；
+所有规范均已使用 Leslie Lamport 官方 **TLC2 Version 2.19**（`tla2tools.jar`）在**开启默认死锁检测（不使用 `-deadlock`）**的情况下完成穷举验证：
+- 先以现网逻辑逐项复现 **19 条最小反例路径**（含时序活性违例与死锁反例，以及 2 条由 TLC 穷举自行揭露的新竞态 BUG-05B / BUG-08B）；
+- 6 套规范均仅在合法业务终态提供显式 `Terminated` stuttering 自环，并全部配置了弱/强公平性与真实 Temporal Liveness 属性；
 - 修复写入代码与模型后，6 套 `*_fixed.cfg` 全状态空间穷举均达到 **0 Safety 违例、0 Temporal Liveness 违例、0 死锁**。
 
 ## 复跑环境与命令
@@ -18,7 +19,7 @@ curl -fsSL -o /tmp/tla2tools.jar \
   https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
 ```
 
-### 2. 复跑全部 6 套已验模型
+### 2. 复跑全部 6 套已验模型（开启死锁与活性检测）
 
 在 `docs/formal/` 目录下执行：
 
@@ -27,23 +28,23 @@ cd docs/formal
 for m in TaskLifecycle DispatcherInbox ApprovalOutbox ClientConnWrites AgyWarmLane ImproveRollback; do
   echo "=== Verifying ${m} ==="
   java -XX:+UseParallelGC -cp /tmp/tla2tools.jar tlc2.TLC \
-    -workers auto -deadlock \
+    -workers auto -metadir "/tmp/tlc-meta/${m}" \
     -config "${m}_fixed.cfg" "${m}.tla"
 done
 ```
 
 > 注：如需单独复现某条漏洞反例，可临时将对应配置中的 `CONSTANT BugMode = "fixed"` 改为模型顶部注释列出的漏洞标识（如 `"bug11a"`、`"bug05b"`），运行 TLC 即可输出最小反例 trace。
 
-## 6 套模型穷举验证统计（`BugMode = "fixed"`）
+## 6 套模型穷举验证统计（`BugMode = "fixed"`，无 `-deadlock`）
 
 | 模型文件 | 建模模块 | 验证属性 | 生成状态 | 不同状态 | 搜索深度 | TLC 结论 |
 |---|---|---|---|---|---|---|
-| `TaskLifecycle.tla` | 分布式任务引擎 × 节点会话 × Worktree × 权限卡 | `Safety` | 796 | 266 | 15 | 0 错误（穷举通过） |
-| `DispatcherInbox.tla` | Hub 收件箱 × 调度器 × `/new` 屏障 | `Safety` | 34 | 23 | 9 | 0 错误（穷举通过） |
-| `ApprovalOutbox.tla` | 审批卡 × 改稿（Redraft）× 决定 × 发件箱 | `Safety` | 45 | 34 | 7 | 0 错误（穷举通过） |
-| `ClientConnWrites.tla` | 客户端 Noise NK 连接 × Sync/Reset × 离线写队列 | `Safety` + `Liveness_SyncEventuallyExitsStall` | 71 | 55 | 8 | 0 错误（Safety + Liveness 双通过） |
-| `AgyWarmLane.tla` | Hub Agy-ACP 热通道 × `/new` 换代 × 原生权限等待器 | `Safety` | 20 | 19 | 8 | 0 错误（穷举通过） |
-| `ImproveRollback.tla` | 自我改进提案 × Tier-C 回滚循环 | `Safety` | 5 | 5 | 3 | 0 错误（穷举通过） |
+| `TaskLifecycle.tla` | 分布式任务引擎 × 节点会话 × Worktree × 权限卡 | `Safety` + `Liveness_InFlightAndWaitingSettle` + 无死锁 | 1875 | 620 | 19 | 0 错误（Safety + Liveness + Deadlock 全通过） |
+| `DispatcherInbox.tla` | Hub 收件箱 × 调度器 × `/new` 屏障 | `Safety` + `Liveness_AllInputsEventuallyComplete` + 无死锁 | 107 | 61 | 12 | 0 错误（Safety + Liveness + Deadlock 全通过） |
+| `ApprovalOutbox.tla` | 审批卡 × 改稿（Redraft）× 决定 × 发件箱 | `Safety` + `Liveness_RedraftAndOutboxSettle` + 无死锁 | 60 | 35 | 7 | 0 错误（Safety + Liveness + Deadlock 全通过） |
+| `ClientConnWrites.tla` | 客户端 Noise NK 连接 × Sync/Reset × 离线写队列 | `Safety` + `Liveness_SyncEventuallyExitsStall` + `Liveness_ReconnectReachesLive` + `Liveness_WriteEventuallySettles` + 无死锁 | 168 | 111 | 10 | 0 错误（Safety + Liveness + Deadlock 全通过） |
+| `AgyWarmLane.tla` | Hub Agy-ACP 热通道 × `/new` 换代 × 原生权限等待器 | `Safety` + `Liveness_WaiterAndRotation` + 无死锁 | 21 | 16 | 8 | 0 错误（Safety + Liveness + Deadlock 全通过） |
+| `ImproveRollback.tla` | 自我改进提案 × Tier-C 回滚循环 | `Safety` + `Liveness_RollbackEventuallyTerminates` + 无死锁 | 8 | 5 | 3 | 0 错误（Safety + Liveness + Deadlock 全通过） |
 
 ## 19 处已修复漏洞与 Issue 映射
 

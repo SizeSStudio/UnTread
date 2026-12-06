@@ -202,6 +202,7 @@ test("(f) group @me → draft run → commitment check → send approval as me �
       assert.equal(c.ctx.col, "others");
       assert.match(c.ctx.src, /^group:oc_/);
       assert.equal(c.session_ref, undefined, "a fresh session");
+      assert.ok(c.tools.length > 0, "expected read-only tools for draft run");
       assert.ok(c.tools.every((t) => t.readOnly && t.cols.others), `read-only others tools only: ${c.tools.map((t) => t.name)}`);
       assert.ok(!c.tools.some((t) => t.name === "reply" || t.name === "send"));
       assert.equal(c.ctx.turn.channel, "draft", "a turn no plugin routes");
