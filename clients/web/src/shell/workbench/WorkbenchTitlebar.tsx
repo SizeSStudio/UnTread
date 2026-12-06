@@ -6,6 +6,7 @@ import { useTarget } from '../../lib/runtime.tsx'
 import { useTheme } from '../../lib/theme.ts'
 import type { NavTab, OpenSettingsHandler } from '../../lib/workbench.ts'
 import { useEntity } from '../../store/hooks.ts'
+import type { WorkbenchMode } from './companion-mode.ts'
 
 const IS_ELECTRON_MAC =
   typeof navigator !== 'undefined' && Boolean(bridge) && /Mac/i.test(navigator.userAgent)
@@ -63,6 +64,8 @@ export function WorkbenchTitlebar({
   onOpenSettings,
   waitingCount = 0,
   onOpenTriage,
+  workbenchMode = 'pro',
+  onToggleWorkbenchMode,
 }: {
   workspaceTitle: string
   activeTab: NavTab
@@ -82,6 +85,8 @@ export function WorkbenchTitlebar({
   onOpenSettings: OpenSettingsHandler
   waitingCount?: number
   onOpenTriage?: () => void
+  workbenchMode?: WorkbenchMode
+  onToggleWorkbenchMode?: () => void
 }) {
   const { resolved, toggle } = useTheme()
   const ease = useEntity(store, 'ease', 'ease')?.data
@@ -179,6 +184,31 @@ export function WorkbenchTitlebar({
             <span className="w-1.5 h-1.5 rounded-full bg-[var(--status-warn)]" />
             <span className="ut-num">等你 {waitingCount}</span>
             <span className="hidden md:inline font-mono text-[10.5px] opacity-80">⌘⇧W</span>
+          </button>
+        ) : null}
+
+        {/* Progressive workspace mode toggle: 素净陪伴 vs 专业工作台 (default 'pro' keeps E2E/visual baselines identical) */}
+        {onToggleWorkbenchMode ? (
+          <button
+            type="button"
+            data-testid="titlebar-mode-toggle"
+            data-workbench-mode={workbenchMode}
+            aria-pressed={workbenchMode === 'calm'}
+            aria-label="切换素净陪伴 / 专业工作台视图"
+            onClick={onToggleWorkbenchMode}
+            title={
+              workbenchMode === 'calm'
+                ? '当前素净陪伴 · 点击切换素净陪伴 / 专业工作台视图'
+                : '当前专业工作台 · 点击切换素净陪伴 / 专业工作台视图'
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border text-xs transition-colors ${
+              workbenchMode === 'calm'
+                ? 'border-[var(--accent)]/35 bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                : 'border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 text-[var(--ink-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--ink-primary)]'
+            }`}
+          >
+            <Icon name={workbenchMode === 'calm' ? 'self' : 'sliders'} size={12} />
+            <span>{workbenchMode === 'calm' ? '素净' : '工作台'}</span>
           </button>
         ) : null}
 

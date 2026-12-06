@@ -30,6 +30,13 @@ import { CreateRoomModal } from '../views/rooms/CreateRoomModal.tsx'
 import { WarRoomView } from '../views/rooms/WarRoomView.tsx'
 import { CommandPalette } from './CommandPalette.tsx'
 import { InspectorPane } from './InspectorPane.tsx'
+import {
+  readWorkbenchMode,
+  shouldShowInspectorPane,
+  toggleWorkbenchMode,
+  writeWorkbenchMode,
+  type WorkbenchMode,
+} from './workbench/companion-mode.ts'
 import { WorkbenchSidebar } from './workbench/WorkbenchSidebar.tsx'
 import { connStatusMeta, WorkbenchTitlebar } from './workbench/WorkbenchTitlebar.tsx'
 
@@ -71,6 +78,7 @@ export function WorkbenchShell({
   const [inspectorW, setInspectorW, resetInspectorW] = usePersistedWidth('ut.inspectorW', 328, 280, 460)
   const [sidebarCollapsed, setSidebarCollapsed] = usePersistedBool('ut.sidebarCollapsed', false)
   const [inspectorOpen, setInspectorOpen] = usePersistedBool('ut.inspectorOpen', true)
+  const [workbenchMode, setWorkbenchModeState] = useState<WorkbenchMode>(() => readWorkbenchMode())
   const [cmdOpen, setCmdOpen] = useState(false)
   const [triageOpen, setTriageOpen] = useState(false)
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null)
@@ -83,6 +91,15 @@ export function WorkbenchShell({
     typeof window !== 'undefined' ? window.innerWidth < 1040 : false,
   )
   const [inspectorManualInMatter, setInspectorManualInMatter] = useState(false)
+  const [inspectorManualInCalm, setInspectorManualInCalm] = useState(false)
+
+  const handleToggleWorkbenchMode = useCallback(() => {
+    setWorkbenchModeState((prev) => {
+      const next = toggleWorkbenchMode(prev)
+      writeWorkbenchMode(next)
+      return next
+    })
+  }, [])
 
   const offlineFailureOp = useWrites(writes, (w) => {
     const ops = w.ops()
@@ -297,15 +314,17 @@ export function WorkbenchShell({
     }
   }, [selection, activeTab, activeMatterId, inWarRoom, setInspectorOpen])
 
-  // Reset manual inspector override whenever switching matter or leaving wide-canvas matter view
+  // Reset manual inspector overrides whenever switching mode, matter, or leaving wide-canvas matter view
   useEffect(() => {
     setInspectorManualInMatter(false)
-  }, [activeMatterId, activeTab, inWarRoom])
+    setInspectorManualInCalm(false)
+  }, [workbenchMode, activeMatterId, activeTab, inWarRoom])
 
   // Inspector enter/exit presence (docked vs. narrow-window overlay) + focus hand-off.
-  // Keep Settings spacious 2-pane by default, and keep single-matter wide canvas free of a duplicate MatterTimeline.
+  // Keep Settings spacious 2-pane by default, keep single-matter wide canvas free of a duplicate MatterTimeline,
+  // and auto-collapse idle InspectorPane in Calm Companion mode until something is selected (or explicitly toggled).
   const inWideMatterCanvas = !inWarRoom && activeTab === 'work' && activeMatterId != null
-  const inspectorShown = inWarRoom
+  const baseInspectorShown = inWarRoom
     ? inspectorOpen
     : shouldShowWorkbenchInspector({
         activeTab,
@@ -314,16 +333,21 @@ export function WorkbenchShell({
         inspectorOpen,
         inspectorManualInMatter,
       })
+  const inspectorShown =
+    shouldShowInspectorPane(workbenchMode, baseInspectorShown, selection !== null) ||
+    (workbenchMode === 'calm' && inspectorManualInCalm && baseInspectorShown)
   const handleCloseInspector = useCallback(() => {
     setInspectorManualInMatter(false)
+    setInspectorManualInCalm(false)
     if (inWideMatterCanvas) {
       if (selection) onSelect(null)
       else setInspectorOpen(false)
       return
     }
+    if (workbenchMode === 'calm' && selection === null) return
     setInspectorOpen(false)
     if (!inWarRoom && activeTab === 'settings' && selection?.kind === 'trace') onSelect(null)
-  }, [inWideMatterCanvas, inWarRoom, activeTab, selection, onSelect, setInspectorOpen])
+  }, [inWideMatterCanvas, inWarRoom, activeTab, selection, onSelect, setInspectorOpen, workbenchMode])
   const docked = usePresence(inspectorShown && !narrowWindow)
   const overlay = usePresence(inspectorShown && narrowWindow)
   const inspectorHostRef = useRef<HTMLDivElement>(null)
@@ -335,17 +359,29 @@ export function WorkbenchShell({
     if (inWideMatterCanvas) {
       if (inspectorShown) {
         setInspectorManualInMatter(false)
+        setInspectorManualInCalm(false)
         if (selection) onSelect(null)
       } else {
         focusInspectorRef.current = true
         setInspectorOpen(true)
         setInspectorManualInMatter(true)
+        if (workbenchMode === 'calm') setInspectorManualInCalm(true)
+      }
+      return
+    }
+    if (workbenchMode === 'calm' && selection === null) {
+      if (inspectorShown) {
+        setInspectorManualInCalm(false)
+      } else {
+        focusInspectorRef.current = true
+        setInspectorOpen(true)
+        setInspectorManualInCalm(true)
       }
       return
     }
     if (!inspectorOpen) focusInspectorRef.current = true
     setInspectorOpen((v) => !v)
-  }, [inWideMatterCanvas, inspectorShown, selection, onSelect, inspectorOpen, setInspectorOpen])
+  }, [inWideMatterCanvas, inspectorShown, selection, onSelect, inspectorOpen, setInspectorOpen, workbenchMode])
   useEffect(() => {
     if (inspectorShown) {
       const active = document.activeElement
@@ -425,7 +461,7 @@ export function WorkbenchShell({
       ) {
         // defaultPrevented: a local Escape (popover, inline edit, menu) already consumed it.
         if (selection) onSelect(null)
-        else if (narrowWindow && inspectorOpen) setInspectorOpen(false)
+        else if (narrowWindow && inspectorShown) handleCloseInspector()
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -437,13 +473,13 @@ export function WorkbenchShell({
     previewFilePath,
     selection,
     narrowWindow,
-    inspectorOpen,
+    inspectorShown,
+    handleCloseInspector,
     handleNavigate,
     handleNewThread,
     handleOpenSettings,
     onSelect,
     setSidebarCollapsed,
-    setInspectorOpen,
     toggleInspector,
   ])
 
@@ -519,11 +555,16 @@ export function WorkbenchShell({
       activeRoomId={activeRoomId}
       onSelectRoom={handleSelectRoom}
       onCreateRoom={() => setCreateRoomOpen(true)}
+      workbenchMode={workbenchMode}
+      onToggleWorkbenchMode={handleToggleWorkbenchMode}
     />
   )
 
   return (
-    <div className="h-full w-full flex flex-col bg-[var(--bg-canvas)] text-[var(--ink-primary)] overflow-hidden">
+    <div
+      data-workbench-mode={workbenchMode}
+      className="h-full w-full flex flex-col bg-[var(--bg-canvas)] text-[var(--ink-primary)] overflow-hidden"
+    >
       <WorkbenchTitlebar
         workspaceTitle={workspaceTitle}
         activeTab={activeTab}
@@ -543,6 +584,8 @@ export function WorkbenchShell({
         onOpenSettings={handleOpenSettings}
         waitingCount={waitingCount}
         onOpenTriage={() => setTriageOpen(true)}
+        workbenchMode={workbenchMode}
+        onToggleWorkbenchMode={handleToggleWorkbenchMode}
       />
 
       <UpdateBanner />
