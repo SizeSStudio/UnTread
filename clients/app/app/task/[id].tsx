@@ -61,7 +61,11 @@ export default function TaskPage() {
   return (
     <View testID="task" className="flex-1 bg-background">
       <View className="flex-row items-center gap-2 px-3 py-2 border-b border-border">
-        <Link href="/tasks" className="text-muted-foreground">‹</Link>
+        <Link href="/tasks" asChild>
+          <Pressable testID="task-back" accessibilityRole="link" hitSlop={12} className="px-2 py-1 -ml-1">
+            <Text className="text-muted-foreground text-lg">‹</Text>
+          </Pressable>
+        </Link>
         <Text selectable className="text-foreground font-semibold flex-1" numberOfLines={2}>{full?.goal ?? '任务'}</Text>
       </View>
       {full ? (
@@ -107,7 +111,9 @@ function Head({ t }: { t: Task }) {
         <Text className="text-muted-foreground text-xs flex-1">
           {[node?.name ?? t.node, t.agent, t.attempt > 1 ? `第 ${t.attempt} 次` : '', t.turn ? `第 ${t.turn} 轮` : ''].filter(Boolean).join(' · ')}
         </Text>
-        <Pressable onPress={() => setOpen(!open)}><Text className="text-muted-foreground text-xs">{open ? '收起' : '详情'}</Text></Pressable>
+        <Pressable accessibilityRole="button" hitSlop={10} onPress={() => setOpen(!open)} className="px-1.5 py-0.5">
+          <Text className="text-muted-foreground text-xs">{open ? '收起' : '详情'}</Text>
+        </Pressable>
       </Row>
       {line.detail ? <Text selectable testID="task-detail" className="text-muted-foreground text-xs">{line.detail}</Text> : null}
       <Steps t={t} />
@@ -121,7 +127,7 @@ function Head({ t }: { t: Task }) {
       <Refusal op={refusal} onDismiss={(oid) => writes.dismiss(oid)} />
       {t.prs?.length ? t.prs.map((p) => (
         <Row key={p.id}>
-          <Pressable testID="task-pr" onPress={() => gate(classifyLink(p.url), p.url)} className="flex-1">
+          <Pressable testID="task-pr" accessibilityRole="link" hitSlop={8} onPress={() => gate(classifyLink(p.url), p.url)} className="flex-1 py-0.5">
             <Text className="text-foreground text-xs underline" numberOfLines={1}>{p.repo ? `${p.repo}#${p.number ?? ''}` : p.url}</Text>
           </Pressable>
           <Text className="text-muted-foreground text-xs">{p.state === 'open' ? CI[p.ci ?? 'none'] ?? p.ci : p.state === 'merged' ? '合了' : '关了'}</Text>

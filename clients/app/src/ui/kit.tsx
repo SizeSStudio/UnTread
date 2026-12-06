@@ -48,7 +48,7 @@ export function Refusal({ op, onDismiss, extra }: { op: Op | undefined; onDismis
     <View testID="refusal" className="rounded-xl border border-destructive/40 bg-destructive/5 px-3 py-2.5 gap-1.5">
       <Text className="text-destructive text-xs leading-5">{refusalText(op.status ?? 0)}{op.error ? `（${op.error}）` : ''}</Text>
       {extra}
-      <Pressable onPress={() => onDismiss(op.id)} className="self-end px-2 py-0.5 rounded hover:bg-muted">
+      <Pressable hitSlop={10} accessibilityRole="button" onPress={() => onDismiss(op.id)} className="self-end px-2 py-0.5 rounded hover:bg-muted">
         <Text className="text-muted-foreground text-xs font-medium">知道了</Text>
       </Pressable>
     </View>

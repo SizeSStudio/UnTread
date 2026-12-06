@@ -3,7 +3,7 @@
 // and untrusted markdown rendering (render/md.ts whitelist, never HTML).
 import { useMemo, useState, type ReactNode } from 'react'
 import { Link, useRouter, type Href } from 'expo-router'
-import { Pressable, ScrollView, Text, TextInput, View } from 'react-native'
+import { Pressable, RefreshControl, ScrollView, Text, TextInput, View } from 'react-native'
 import { bridge } from '../bridge.ts'
 import { Markdown } from '../render/Markdown.tsx'
 import { parseMarkdown } from '../render/md.ts'
@@ -12,13 +12,15 @@ import { writes } from '../conn/client.ts'
 import { Icon } from './Icon'
 import { Btn, Refusal, Row } from './kit.tsx'
 
-export function Page({ title, subtitle, back, right, children, testID }: {
+export function Page({ title, subtitle, back, right, children, testID, onRefresh, refreshing }: {
   title: string
   subtitle?: string
   back?: { href: Href; label: string }
   right?: ReactNode
   children: ReactNode
   testID?: string
+  onRefresh?: () => void
+  refreshing?: boolean
 }) {
   const router = useRouter()
   return (
@@ -30,6 +32,7 @@ export function Page({ title, subtitle, back, right, children, testID }: {
         className="flex-1 bg-background"
         contentContainerClassName="px-6 pt-3 pb-20 items-center"
         keyboardShouldPersistTaps="handled"
+        refreshControl={onRefresh ? <RefreshControl refreshing={Boolean(refreshing)} onRefresh={onRefresh} /> : undefined}
       >
         <View className="w-full max-w-[820px] gap-4">
           {back ? (

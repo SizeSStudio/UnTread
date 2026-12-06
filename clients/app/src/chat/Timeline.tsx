@@ -6,7 +6,7 @@ import { LogBox, Pressable, Text, View, type NativeScrollEvent, type NativeSynth
 import type { LegendListRef } from '@legendapp/list/react-native'
 import { Link, useRouter } from 'expo-router'
 import { ThreadItemsRes } from '../../../../protocol/api/read.ts'
-import type { Input, Item, Task } from '../../../../protocol/api/entities.ts'
+import type { Item, Task } from '../../../../protocol/api/entities.ts'
 import { normalizePlanSteps } from '../../../../protocol/plan.ts'
 import { actions, conn, store, useConn, useHubPresence, writes } from '../conn/client.ts'
 import { refOf } from '../conn/actions.ts'
@@ -19,7 +19,7 @@ import { useList, useTimeline, useWrites } from '../store/hooks.ts'
 import type { Live, Rec, TimelineRow } from '../store/store.ts'
 import { Icon } from '../ui/Icon'
 import { BrandMark } from '../ui/BrandMark'
-import { Btn, Refusal, Row as HRow } from '../ui/kit.tsx'
+import { Btn, Refusal } from '../ui/kit.tsx'
 import { useForeground } from '../ui/presence.tsx'
 import { ApprovalCard } from './ApprovalCard.tsx'
 import { CodeBlock } from '../render/CodeBlock.tsx'
@@ -35,8 +35,9 @@ import { DiffView } from '../task/DiffView'
 import { splitDiff } from '../task/diff.ts'
 import { taskLine } from '../task/status.ts'
 import type { ChatRow } from './types.ts'
+import { groupTimelineRows, liveKeyOfItem, summarizeWorkLog, worklogFileRefs, type TimelineSegment } from './worklog.ts'
 
-type Row = ChatRow & ({ kind: 'row'; row: TimelineRow } | { kind: 'live'; live: Live })
+type Row = ChatRow & TimelineSegment
 
 const time = (ts: number) => new Date(ts).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
 const json = (v: unknown) => { try { return JSON.stringify(v, null, 2) ?? '' } catch { return String(v) } }
@@ -46,10 +47,6 @@ const Md = memo(function Md({ text }: { text: string }) {
   const tree = useMemo(() => parseMarkdown(text), [text])
   return <Markdown tree={tree} />
 })
-
-function isTaskWakeUp(inp: Pick<Input, 'kind' | 'source'>): boolean {
-  return inp.kind === 'task' && inp.source === 'task_done'
-}
 
 const INPUT_STATUS: Record<string, string> = { failed: '出错了', dropped: '撤回了', interrupted: '被打断了' }
 
@@ -88,6 +85,7 @@ function InputRow({ rec, busyLane }: { rec: Rec<'input'>; busyLane: boolean }) {
               testID="input-withdraw"
               disabled={Boolean(busy)}
               accessibilityRole="button"
+              hitSlop={12}
               onPress={() => void actions.withdrawInput(d.id)}
               className={`px-1.5 py-0.5 rounded-md ${busy ? 'opacity-45' : 'hover:opacity-80'}`}
             >
@@ -120,8 +118,7 @@ function HtmlOpen({ body }: { body: unknown }) {
 }
 
 /** the files a tool call names (Write's file_path, a screenshot's path…): one tap opens each in the viewer */
-function ToolFiles({ args }: { args: unknown }) {
-  const refs = useMemo(() => toolFileRefs(args), [args])
+function ToolFiles({ refs }: { refs: readonly LocalFileRef[] }) {
   const origin = useFileOrigin()
   const router = useRouter()
   if (!refs.length) return null
@@ -129,7 +126,7 @@ function ToolFiles({ args }: { args: unknown }) {
   return (
     <View className="mt-1.5 flex-row flex-wrap gap-1.5">
       {refs.map((r) => (
-        <Pressable key={r.path} testID="tool-file-open" accessibilityRole="button" onPress={() => open(r)}
+        <Pressable key={r.path} testID="tool-file-open" accessibilityRole="button" hitSlop={6} onPress={() => open(r)}
           className="px-2 py-1 rounded-md border border-border bg-card hover:bg-muted max-w-full">
           <Text className="text-foreground text-xs" numberOfLines={1}>查看 {r.name}</Text>
         </Pressable>
@@ -138,36 +135,77 @@ function ToolFiles({ args }: { args: unknown }) {
   )
 }
 
-function ToolRow({ d, live }: { d: Item; live?: Live }) {
-  const [open, setOpen] = useState(false)
-  const key = d.live_key ?? d.id
-  const toggle = () => {
-    const next = !open
-    setOpen(next)
-    if (d.status === 'running') void (next ? conn.expand(key) : conn.collapse(key))
-  }
+function ToolRow({ d, live, defaultOpen = false, nested = false }: { d: Item; live?: Live; defaultOpen?: boolean; nested?: boolean }) {
+  const [open, setOpen] = useState(defaultOpen)
+  const key = liveKeyOfItem(d)
+  useEffect(() => {
+    if (!open || d.status !== 'running') return
+    void conn.expand(key)
+    return () => { void conn.collapse(key) }
+  }, [open, d.status, key])
   const body = d.body as { args?: unknown; result?: unknown; preview?: string; diff?: unknown } | null
+  const fileRefs = useMemo(() => (d.status !== 'running' ? toolFileRefs(body?.args) : []), [d.status, body?.args])
   const diff = useMemo(() => (open && typeof body?.diff === 'string' ? splitDiff(body.diff) : null), [open, body?.diff])
   const running = d.status === 'running'
   const failed = d.status === 'error'
+  const card = (
+    <View testID="tool-row" className={nested ? 'rounded-lg border border-border/70 bg-card/70 px-2.5 py-1.5' : 'my-1 rounded-xl border border-border bg-secondary/70 px-3 py-2'}>
+      <Pressable onPress={() => setOpen((v) => !v)} accessibilityRole="button" accessibilityState={{ expanded: open }} hitSlop={8} className="flex-row items-center gap-2">
+        <View className={`w-1.5 h-1.5 rounded-full ${running ? 'bg-accent' : failed ? 'bg-destructive' : 'bg-success'}`} />
+        <Text className="text-muted-foreground text-xs font-medium flex-1">
+          {open ? '▾' : '▸'} 工具 · {d.name ?? '执行'}{running ? '（运行中…）' : failed ? '（出错）' : ''}{d.truncated ? ' · 已截断' : ''}
+        </Text>
+      </Pressable>
+      <ToolFiles refs={fileRefs} />
+      {open ? (
+        <View className="mt-2 gap-1.5">
+          {body?.preview !== undefined ? <CodeBlock text={body.preview} lang="" open={false} /> : null}
+          {body?.args !== undefined ? <CodeBlock text={json(body.args)} lang="json" open={false} /> : null}
+          {live?.text ? <CodeBlock text={live.text} lang="" open /> : body?.result !== undefined ? <CodeBlock text={typeof body.result === 'string' ? body.result : json(body.result)} lang="" open={false} /> : null}
+          {diff ? <DiffView diff={diff} testID="tool-diff" /> : null}
+          <HtmlOpen body={d.body} />
+          {d.blob ? <Text className="text-muted-foreground text-xs">全文 {Math.ceil(d.blob.size / 1024)} KB 存于主实例</Text> : null}
+        </View>
+      ) : null}
+    </View>
+  )
+  return nested ? card : <Column>{card}</Column>
+}
+
+/** Collapsible WorkLog row (DESIGN §触6.1): folds consecutive tool steps into one quiet summary line. */
+function WorkLogRow({ items, toolLive }: { items: readonly Item[]; toolLive: ReadonlyMap<string, Live> }) {
+  const [open, setOpen] = useState(false)
+  const summary = useMemo(() => summarizeWorkLog(items), [items])
+  const collapsedFiles = useMemo(() => (open ? [] : worklogFileRefs(items)), [open, items])
+  const dotCls = summary.running ? 'bg-accent' : summary.failed > 0 ? 'bg-destructive' : 'bg-success'
   return (
     <Column>
-      <View className="my-1 rounded-xl border border-border bg-secondary/70 px-3 py-2">
-        <Pressable onPress={toggle} accessibilityRole="button" className="flex-row items-center gap-2">
-          <View className={`w-1.5 h-1.5 rounded-full ${running ? 'bg-accent' : failed ? 'bg-destructive' : 'bg-success'}`} />
-          <Text className="text-muted-foreground text-xs font-medium flex-1">
-            {open ? '▾' : '▸'} 工具 · {d.name ?? '执行'}{running ? '（运行中…）' : failed ? '（出错）' : ''}{d.truncated ? ' · 已截断' : ''}
+      <View testID="worklog-group" className="my-1 rounded-xl border border-border bg-secondary/70 px-3 py-2">
+        <Pressable
+          testID="worklog-toggle"
+          accessibilityRole="button"
+          accessibilityState={{ expanded: open }}
+          hitSlop={8}
+          onPress={() => setOpen((v) => !v)}
+          className="flex-row items-center gap-2"
+        >
+          <View className={`w-1.5 h-1.5 rounded-full ${dotCls}`} />
+          <Text className={`text-xs font-medium flex-1 ${summary.failed > 0 && !summary.running ? 'text-destructive' : 'text-muted-foreground'}`}>
+            {open ? '▾' : '▸'} {summary.label}
           </Text>
         </Pressable>
-        {d.status !== 'running' ? <ToolFiles args={body?.args} /> : null}
+        {!open ? <ToolFiles refs={collapsedFiles} /> : null}
         {open ? (
-          <View className="mt-2 gap-1.5">
-            {body?.preview !== undefined ? <CodeBlock text={body.preview} lang="" open={false} /> : null}
-            {body?.args !== undefined ? <CodeBlock text={json(body.args)} lang="json" open={false} /> : null}
-            {live?.text ? <CodeBlock text={live.text} lang="" open /> : body?.result !== undefined ? <CodeBlock text={typeof body.result === 'string' ? body.result : json(body.result)} lang="" open={false} /> : null}
-            {diff ? <DiffView diff={diff} testID="tool-diff" /> : null}
-            <HtmlOpen body={d.body} />
-            {d.blob ? <Text className="text-muted-foreground text-xs">全文 {Math.ceil(d.blob.size / 1024)} KB 存于主实例</Text> : null}
+          <View testID="worklog-steps" className="mt-2 pl-2.5 border-l border-border gap-1.5">
+            {items.map((it) => (
+              <ToolRow
+                key={it.id}
+                d={it}
+                live={toolLive.get(liveKeyOfItem(it))}
+                defaultOpen={items.length === 1}
+                nested
+              />
+            ))}
           </View>
         ) : null}
       </View>
@@ -260,7 +298,7 @@ function LiveRow({ l }: { l: Live }) {
       <Column>
         <View className="my-1 rounded-xl border border-border bg-secondary/70 px-3 py-2 flex-row items-center gap-2">
           <View className="w-1.5 h-1.5 rounded-full bg-accent" />
-          <Text className="text-muted-foreground text-xs">工具 {l.tool} 正在执行…</Text>
+          <Text className="text-muted-foreground text-xs">正在执行 {l.tool}…</Text>
         </View>
       </Column>
     )
@@ -280,8 +318,9 @@ function LiveRow({ l }: { l: Live }) {
   )
 }
 
-function renderRow(item: Row, busyLane: boolean): ReactElement {
+function renderRow(item: Row, busyLane: boolean, toolLive: ReadonlyMap<string, Live>): ReactElement {
   if (item.kind === 'live') return <LiveRow l={item.live} />
+  if (item.kind === 'worklog') return <WorkLogRow items={item.items} toolLive={toolLive} />
   const { row } = item
   switch (row.entity) {
     case 'input': return <InputRow rec={row.rec as Rec<'input'>} busyLane={busyLane} />
@@ -295,19 +334,14 @@ export function Timeline({ lane, threadId }: { lane: string; threadId: string | 
   const { rows, live } = useTimeline(store, lane)
   const runs = useList(store, 'run')
   const busyLane = useMemo(() => runs.some((r) => r.data.lane === lane && r.data.status === 'running'), [runs, lane])
-  const render = useCallback(({ item }: { item: Row }) => renderRow(item, busyLane), [busyLane])
   const liveConn = useConn().s === 'live'
   const fg = useForeground()
   const newest = useMemo(() => rows.reduce((m, r) => (r.rec.pending ? m : Math.max(m, r.ts)), 0), [rows])
   useEffect(() => {
     if (threadId && !threadId.startsWith('op:') && newest > 0 && fg && liveConn) void actions.markRead('thread', threadId, newest)
   }, [threadId, newest, fg, liveConn])
-  const data = useMemo<Row[]>(() => [
-    // the engine's wake-up after a task ends is an instruction to the main agent, not something I said (same as web)
-    ...rows.filter((row) => !(row.entity === 'input' && isTaskWakeUp(row.rec.data as Input)))
-      .map((row) => ({ key: `${row.entity}:${row.id}`, kind: 'row' as const, row })),
-    ...live.map((l) => ({ key: `live:${l.run}:${l.item}`, kind: 'live' as const, live: l })),
-  ], [rows, live])
+  const { segments: data, toolLive } = useMemo(() => groupTimelineRows(rows, live), [rows, live])
+  const render = useCallback(({ item }: { item: Row }) => renderRow(item, busyLane, toolLive), [busyLane, toolLive])
   // where a file opened from here came from: 批注 go back to this lane; anything not known to be work stays off the disk
   const domain = store.threadByLane(lane)?.data.domain
   const origin = useMemo<FileOrigin>(() => ({ lane, personal: domain !== 'work' }), [lane, domain])
@@ -331,21 +365,49 @@ export function Timeline({ lane, threadId }: { lane: string; threadId: string | 
     if (atBottom.current) setUnseen(false)
   }, [])
 
-  const [paging, setPaging] = useState<string | null>(null)
+  const [paging, setPaging] = useState(false)
+  const pagingRef = useRef(false)
+  const [pagingErr, setPagingErr] = useState<string | null>(null)
+  const pagingThread = useRef(threadId)
+  useEffect(() => {
+    pagingThread.current = threadId
+    pagingRef.current = false
+    setPaging(false)
+    setPagingErr(null)
+  }, [threadId])
+
   const before = threadId ? store.nextBefore(threadId) : null
   const older = async () => {
-    if (!threadId || !before || paging) return
-    setPaging('正在加载更早的消息…')
+    if (!threadId || !before || pagingRef.current) return
+    const targetThread = threadId
+    pagingRef.current = true
+    setPaging(true)
+    setPagingErr(null)
     try {
-      const r = await conn.request('GET', `/api/v1/threads/${encodeURIComponent(threadId)}/items`, { query: { before, limit: '50' } })
+      const r = await conn.request('GET', `/api/v1/threads/${encodeURIComponent(targetThread)}/items`, { query: { before, limit: '50' } })
       if (r.status !== 200) throw new Error(String(r.status))
-      store.page(threadId, ThreadItemsRes.parse(r.body))
-      setPaging(null)
-    } catch { setPaging('没拉到，连上后再试') }
+      store.page(targetThread, ThreadItemsRes.parse(r.body))
+    } catch {
+      if (pagingThread.current === targetThread) setPagingErr('没拉到，点此重试')
+    } finally {
+      if (pagingThread.current === targetThread) {
+        pagingRef.current = false
+        setPaging(false)
+      }
+    }
   }
   const header = before ? (
-    <Pressable onPress={() => void older()} className="self-center my-3 px-3.5 py-1.5 rounded-full border border-border bg-card hover:bg-muted">
-      <Text className="text-muted-foreground text-xs font-medium">{paging ?? '加载更早的消息'}</Text>
+    <Pressable
+      testID="timeline-load-older"
+      disabled={paging}
+      accessibilityRole="button"
+      hitSlop={8}
+      onPress={() => void older()}
+      className={`self-center my-3 px-3.5 py-1.5 rounded-full border bg-card ${pagingErr ? 'border-destructive/50' : 'border-border'} ${paging ? 'opacity-60' : 'hover:bg-muted'}`}
+    >
+      <Text className={`text-xs font-medium ${pagingErr ? 'text-destructive' : 'text-muted-foreground'}`}>
+        {paging ? '正在加载更早的消息…' : pagingErr ?? '加载更早的消息'}
+      </Text>
     </Pressable>
   ) : <View className="h-3" />
 
@@ -359,7 +421,7 @@ export function Timeline({ lane, threadId }: { lane: string; threadId: string | 
           <Text className="text-foreground text-[17px] font-semibold tracking-tight">随时可以开始</Text>
           <Text className="text-muted-foreground text-[13px] text-center leading-5">
             {lane === 'console:main'
-              ? '在下方输入框直接和你的主实例对话；也可以前往左侧「它自己 · 设置」配置模型与密钥。'
+              ? '在下方输入框直接和你的主实例对话；需要调整连接、模型或偏好时，可打开「设置」。'
               : '还没有内容，在下方说点什么开始这个线程。'}
           </Text>
         </View>

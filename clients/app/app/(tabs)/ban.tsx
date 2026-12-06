@@ -1,21 +1,29 @@
-// 办事 (UnTread 4-Tab IA): unified workbench — 等你点头 (inline approvals), 在办的事 (reuses MatterLine),
-// 任务与节点 (active tasks with fixed taskLine filter), and compact secondary links preserving all testIDs.
-import { useMemo } from 'react'
+// 办事 (UnTread 4-Tab IA): unified workbench — 等你点头 (inline approvals & delivery recovery), 在办的事 (reuses MatterLine),
+// 任务与节点 (active tasks with fixed taskLine filter), pull-to-refresh, and compact secondary links preserving all testIDs.
+import { useCallback, useMemo, useState } from 'react'
 import { Link } from 'expo-router'
 import { Pressable, Text, View } from 'react-native'
 import { MattersRes, TidyRes } from '../../../../protocol/api/ledgers.ts'
-import { store, usePairing } from '../../src/conn/client.ts'
+import { ApprovalsRes } from '../../../../protocol/api/read.ts'
+import { TasksRes } from '../../../../protocol/api/tasks.ts'
+import { conn, store, useBooted, useConn, usePairing } from '../../src/conn/client.ts'
 import { ApprovalCard } from '../../src/chat/ApprovalCard.tsx'
 import { useList } from '../../src/store/hooks.ts'
 import { isEnded, taskLine, taskRank } from '../../src/task/status.ts'
 import { Icon } from '../../src/ui/Icon'
 import { ActionLink, GetLine, Go, Muted, Page, Section, UnpairedNotice } from '../../src/ui/page.tsx'
+import { dismissDelivery, useWaiting } from '../../src/useWaiting.ts'
+import { waitingSummary } from '../../src/waiting.ts'
 import { intoStore } from '../../src/w5/fetch.ts'
 import { useGet } from '../../src/w5/useGet.ts'
 import { MatterLine } from '../ban/matters.tsx'
 
 export default function Ban() {
+  const booted = useBooted()
   const paired = usePairing()
+  const connState = useConn()
+  const live = connState.s === 'live'
+  const [refreshing, setRefreshing] = useState(false)
   const approvals = useList(store, 'approval')
   const tasks = useList(store, 'task')
   const nodes = useList(store, 'node')
@@ -23,14 +31,17 @@ export default function Ban() {
   const sugg = useList(store, 'suggestion', (r) => r.data.status === 'new')
   const timers = useList(store, 'timer', (r) => r.data.status === 'pending')
 
-  useGet(paired ? '/api/v1/tidy' : null, TidyRes, undefined, (d) => intoStore(store, 'tidy', d.items, d.seq))
+  const tidyGet = useGet(paired ? '/api/v1/tidy' : null, TidyRes, undefined, (d) => intoStore(store, 'tidy', d.items, d.seq))
   const m = useGet(paired ? '/api/v1/matters' : null, MattersRes, { status: 'open' }, (d) => intoStore(store, 'matter', d.matters, d.seq))
   const matters = useList(store, 'matter', (r) => r.data.status === 'open')
 
-  const pendingApprovals = useMemo(() => approvals
-    .filter((a) => a.data.status === 'pending')
-    .sort((a, b) => Number(!!a.data.snooze) - Number(!!b.data.snooze) || (a.data.expires_at ?? Infinity) - (b.data.expires_at ?? Infinity) || a.data.ts - b.data.ts),
-  [approvals])
+  const waiting = useWaiting(store)
+  const approvalRecs = useMemo(() => new Map(approvals.map((r) => [r.data.id, r])), [approvals])
+  const waitingCards = useMemo(
+    () => waiting.items.filter((it): it is Extract<typeof it, { kind: 'delivery' | 'approval' }> => it.kind === 'delivery' || it.kind === 'approval'),
+    [waiting.items],
+  )
+  const waitingSummaryLine = waitingSummary(waiting.byKind)
 
   const openMatters = useMemo(() => matters
     .map((r) => r.data)
@@ -46,20 +57,52 @@ export default function Ban() {
   [tasks])
   const youTasks = useMemo(() => activeTasks.filter((t) => taskLine(t, nodeName(t.node)).tone === 'you').length, [activeTasks, nodes])
 
+  const onRefresh = useCallback(() => {
+    if (!live) {
+      if (connState.s === 'retry' || connState.s === 'waiting_hub') conn.retryNow()
+      return
+    }
+    setRefreshing(true)
+    tidyGet.reload()
+    m.reload()
+    void Promise.allSettled([
+      conn.request('GET', '/api/v1/approvals', { query: { status: 'all' } }).then((r) => {
+        const p = r.status === 200 ? ApprovalsRes.safeParse(r.body) : null
+        if (p?.success) intoStore(store, 'approval', p.data.approvals, p.data.seq)
+      }),
+      conn.request('GET', '/api/v1/tasks', { query: { status: 'all' } }).then((r) => {
+        const p = r.status === 200 ? TasksRes.safeParse(r.body) : null
+        if (p?.success) intoStore(store, 'task', p.data.tasks, p.data.seq)
+      }),
+    ]).finally(() => setRefreshing(false))
+  }, [live, connState.s, tidyGet.reload, m.reload])
+
+  const restCount = waiting.count - Math.min(waitingCards.length, 3)
+
   return (
-    <Page title="办事" subtitle="等你点头 · 在办的事 · 节点与任务" testID="ban">
-      {!paired ? <UnpairedNotice hint="连上你的主实例后，对外发件审批、跨天事项和本机节点任务都会汇集在这里。" /> : null}
+    <Page title="办事" subtitle="等你点头 · 在办的事 · 节点与任务" testID="ban" onRefresh={onRefresh} refreshing={refreshing}>
+      {booted && !paired ? <UnpairedNotice hint="连上你的主实例后，对外发件审批、跨天事项和本机节点任务都会汇集在这里。" /> : null}
 
       {/* 1. Unified Waiting Queue */}
       <Section
-        title={`等你点头${pendingApprovals.length ? ` · ${pendingApprovals.length}` : ''}`}
+        title={`等你点头${waiting.count ? ` · ${waiting.count}` : ''}`}
         right={<ActionLink href="/waiting" label="全部 / 已处理" testID="go-waiting" />}
       >
-        {pendingApprovals.length ? (
+        {waiting.count ? (
           <View className="gap-1">
-            {pendingApprovals.slice(0, 3).map((rec) => <ApprovalCard key={rec.data.id} rec={rec} />)}
-            {pendingApprovals.length > 3 ? (
-              <Muted>还有 {pendingApprovals.length - 3} 张待处理，点右上「全部 / 已处理」查看。</Muted>
+            {waitingSummaryLine ? <Muted>{waitingSummaryLine}</Muted> : null}
+            {waitingCards.slice(0, 3).map((it) => {
+              const rec = approvalRecs.get(it.approval.id) ?? { seq: 0, data: it.approval }
+              return (
+                <ApprovalCard
+                  key={it.key}
+                  rec={rec}
+                  onDismissDelivery={it.kind === 'delivery' ? () => dismissDelivery(it.approval) : undefined}
+                />
+              )
+            })}
+            {restCount > 0 ? (
+              <Muted>还有 {restCount} 项待处理，点右上「全部 / 已处理」查看。</Muted>
             ) : null}
           </View>
         ) : (

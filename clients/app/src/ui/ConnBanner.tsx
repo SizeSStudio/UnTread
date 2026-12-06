@@ -5,16 +5,31 @@
 import { useEffect, useState } from 'react'
 import { Pressable, Text, View } from 'react-native'
 import { useRouter } from 'expo-router'
-import { conn, unpair, useConn, useHubPresence, usePairing } from '../conn/client.ts'
+import { conn, unpair, useBooted, useConn, useHubPresence, usePairing } from '../conn/client.ts'
 import { lastLiveText } from '../conn/offline.ts'
 import { bridge } from '../bridge.ts'
+import { CONN_BLIP_DEBOUNCE_MS, shouldDebounceConnBanner } from './connBannerLogic.ts'
 
 export function ConnBanner() {
   const s = useConn()
+  const booted = useBooted()
   const paired = usePairing()
   const hub = useHubPresence()
   const router = useRouter()
   const [, tick] = useState(0)
+  const away = hub.offline && s.s !== 'live' && s.s !== 'auth_failed' && s.s !== 'pair_failed' && s.s !== 'upgrade'
+  const debounceTransient = shouldDebounceConnBanner(s.s, away, hub.lastLive !== null)
+  const [showTransient, setShowTransient] = useState(false)
+
+  useEffect(() => {
+    if (!debounceTransient) {
+      setShowTransient(false)
+      return
+    }
+    const t = setTimeout(() => setShowTransient(true), CONN_BLIP_DEBOUNCE_MS)
+    return () => clearTimeout(t)
+  }, [debounceTransient])
+
   useEffect(() => {
     if (s.s !== 'retry' && s.s !== 'waiting_hub') return
     const t = setInterval(() => tick((n) => n + 1), 1000)
@@ -22,9 +37,10 @@ export function ConnBanner() {
   }, [s.s])
   const wait = 'at' in s ? Math.max(0, Math.ceil((s.at - Date.now()) / 1000)) : 0
 
+  if (debounceTransient && !showTransient) return null
+
   let text: string | null = null
   let action: { label: string; run: () => void } | null = null
-  const away = hub.offline && s.s !== 'live' && s.s !== 'auth_failed' && s.s !== 'pair_failed' && s.s !== 'upgrade'
   if (away) {
     const last = lastLiveText(hub.lastLive)
     text = `主不在线${last ? `，${last}` : ''}。现在写的会排着，上线后自动补发`
@@ -32,7 +48,7 @@ export function ConnBanner() {
   } else switch (s.s) {
     case 'live': return null
     case 'idle': case 'stopped':
-      if (paired) return null
+      if (!booted || paired) return null
       text = '还没配对'; action = { label: '去配对', run: () => router.push('/pair') }; break
     case 'connecting': case 'handshake': case 'auth': text = '连接中…'; break
     case 'sync': text = '同步中…'; break

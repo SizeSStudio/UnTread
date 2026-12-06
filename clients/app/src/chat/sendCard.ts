@@ -71,7 +71,39 @@ export const hasContext = (v: SendCardView) => Boolean(v.context.place || v.cont
 /** queued / sending: still going; sent: done; the rest: it did not go out and the card has to say why. */
 export type DeliveryTone = 'going' | 'ok' | 'bad'
 const GOING = new Set(['queued', 'streaming', 'sending'])
-const BAD = new Set(['failed', 'unrouted', 'unknown', 'expired'])
+const BAD = new Set(['failed', 'unrouted', 'unknown', 'expired', 'awaiting_auth'])
+const RETRYABLE_STATUS = new Set(['failed', 'unrouted', 'awaiting_auth'])
+const COPYABLE_STATUS = new Set(['failed', 'unrouted', 'awaiting_auth', 'unknown', 'expired'])
+
+export interface DeliveryActions {
+  canRetry: boolean
+  retryLabel: string
+  canCopy: boolean
+  copyText: string
+  /** Dismissing hides the delivery anomaly from 「等你」 (useful for unknown / manually sent). */
+  canDismiss: boolean
+  dismissLabel: string
+}
+
+/** Recovery actions on an approved send card's delivery outcome (§底3.3: never retry `unknown`). */
+export function deliveryActionsOf(a: Pick<Approval, 'kind' | 'status' | 'draft' | 'final_text' | 'delivery'>): DeliveryActions | null {
+  if (a.kind !== 'send' || a.status !== 'approved' || !a.delivery) return null
+  const st = a.delivery.status
+  if (!COPYABLE_STATUS.has(st)) return null
+  const copyText = (a.final_text ?? a.draft ?? '').trim()
+  const canRetry = RETRYABLE_STATUS.has(st) && a.delivery.retryable !== false
+  const retryLabel = st === 'awaiting_auth' ? '已授权，重试发送' : '重试发送'
+  const canDismiss = st === 'failed' || st === 'unrouted' || st === 'awaiting_auth' || st === 'unknown'
+  const dismissLabel = st === 'unknown' ? '已确认，收起' : '已手动处理，收起'
+  return {
+    canRetry,
+    retryLabel,
+    canCopy: copyText.length > 0,
+    copyText,
+    canDismiss,
+    dismissLabel,
+  }
+}
 
 /** The approved card's delivery in one line (aligned with the hub's humanizeDeliveryError and the desktop card). */
 export function deliveryLine(a: Pick<Approval, 'channel' | 'delivery'>): { tone: DeliveryTone; text: string } | null {
@@ -81,6 +113,10 @@ export function deliveryLine(a: Pick<Approval, 'channel' | 'delivery'>): { tone:
   if (GOING.has(d.status)) return { tone: 'going', text: d.status === 'queued' ? '排队等发…' : '正在发…' }
   if (d.status === 'sent') return { tone: 'ok', text: `已经发到${name}` }
   if (!BAD.has(d.status)) return { tone: 'bad', text: d.status }
+  if (d.status === 'awaiting_auth') {
+    const reason = str(d.reason) ?? str(d.error)
+    return { tone: 'bad', text: reason ? `等授权，授权后自动发出：${reason}` : `等「${name}」授权，授权后自动发出` }
+  }
   const raw = String(d.error ?? '').trim()
   let why: string
   if (d.status === 'unrouted' || /no channel plugin/i.test(raw)) why = `主上没有接「${name}」的出口`

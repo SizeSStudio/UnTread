@@ -6,9 +6,12 @@ import Constants from 'expo-constants'
 import * as N from 'expo-notifications'
 import DeviceKey from '../../modules/device-key/index.ts'
 import { CHANNELS, presentation, tapRoute, type PushPref, type TokenSource } from './push.ts'
+import { createResponseDeduper } from './responseDedupe.ts'
 
 const built = (Constants.expoConfig?.extra as { fcm?: unknown } | undefined)?.fcm === true
 const IMPORTANCE = { high: N.AndroidImportance.HIGH, default: N.AndroidImportance.DEFAULT, low: N.AndroidImportance.LOW } as const
+// Survives root-layout remounts so getLastNotificationResponseAsync() never replays a tap we already handled.
+const handledResponses = createResponseDeduper()
 
 export const tokenSource: TokenSource = {
   available: built,
@@ -34,6 +37,7 @@ export const pushPref: PushPref = {
 
 export function setupNotifications(open: (route: string) => void): () => void {
   if (!built) return () => {}
+  let active = true
   for (const c of CHANNELS) void N.setNotificationChannelAsync(c.id, { name: c.name, importance: IMPORTANCE[c.importance] })
   // In front: show only what the rules allow. A personal push, or one whose data doesn't parse, is swapped for a local
   // one that says no more than presentation() does (in the background the hub's own text already says only that).
@@ -50,8 +54,12 @@ export function setupNotifications(open: (route: string) => void): () => void {
     },
   })
   // a tap opens the item by its ref; what's shown there is the hub's state, not this payload
-  const take = (r: N.NotificationResponse | null) => { if (r) open(tapRoute(r.notification.request.content.data)) }
+  const take = (r: N.NotificationResponse | null) => {
+    if (!active || !r) return
+    if (!handledResponses.claim(r)) return
+    open(tapRoute(r.notification.request.content.data))
+  }
   void N.getLastNotificationResponseAsync().then(take)
   const sub = N.addNotificationResponseReceivedListener(take)
-  return () => sub.remove()
+  return () => { active = false; sub.remove() }
 }
