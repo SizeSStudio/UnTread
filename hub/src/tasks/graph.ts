@@ -33,12 +33,18 @@ export interface HeldEdge extends GraphEdge {
   inherited: boolean;
 }
 
-export type EdgeState = "resolved" | "waiting" | "cancelled";
+export type EdgeState = "resolved" | "waiting" | "cancelled" | "failed" | "missing";
 
 export type TaskGate =
   | { state: "resolved" }
   | { state: "waiting"; waiting_on: GraphTask[] }
-  | { state: "broken"; cancelled: GraphTask[]; waiting_on: GraphTask[] };
+  | {
+      state: "broken";
+      cancelled: GraphTask[];
+      failed: GraphTask[];
+      missing: string[];
+      waiting_on: GraphTask[];
+    };
 
 export type ChainedBaseResult =
   | { kind: "none" }
@@ -118,7 +124,7 @@ export class TaskGraph {
     }
 
     for (const edge of edges) {
-      if (!this.#tasks.has(edge.task_id) || !this.#tasks.has(edge.depends_on_id)) continue;
+      if (!this.#tasks.has(edge.task_id)) continue;
       const normalized: GraphEdge = {
         task_id: edge.task_id,
         depends_on_id: edge.depends_on_id,
@@ -126,7 +132,9 @@ export class TaskGraph {
       };
       this.#edges.push(normalized);
       pushToMap(this.#out, normalized.task_id, normalized);
-      pushToMap(this.#in, normalized.depends_on_id, normalized);
+      if (this.#tasks.has(normalized.depends_on_id)) {
+        pushToMap(this.#in, normalized.depends_on_id, normalized);
+      }
     }
   }
 
@@ -216,13 +224,17 @@ export class TaskGraph {
   }
 
   /** Effective completion posture of a task, deriving from subtasks when it is a parent. */
-  #effectiveCompletion(id: string, visiting = new Set<string>()): "cancelled" | "done" | "in_review" | "waiting" {
+  #effectiveCompletion(
+    id: string,
+    visiting = new Set<string>(),
+  ): "missing" | "cancelled" | "failed" | "done" | "in_review" | "waiting" {
     const task = this.#tasks.get(id);
-    if (!task) return "waiting";
+    if (!task) return "missing";
     if (task.status === "cancelled") return "cancelled";
 
     const children = this.childrenOf(id);
     if (children.length === 0 || visiting.has(id)) {
+      if (task.status === "failed") return "failed";
       if (isLeafDone(task)) return "done";
       if (isLeafInReview(task)) return "in_review";
       return "waiting";
@@ -233,7 +245,8 @@ export class TaskGraph {
     visiting.delete(id);
 
     const live = childStates.filter((s) => s !== "cancelled");
-    if (live.length === 0) return "waiting";
+    if (live.length === 0) return "cancelled";
+    if (live.some((s) => s === "failed")) return "failed";
     if (live.every((s) => s === "done")) return "done";
     if (live.every((s) => s === "done" || s === "in_review")) return "in_review";
     return "waiting";
@@ -242,7 +255,9 @@ export class TaskGraph {
   /** Evaluate a single dependency edge against the upstream task's effective state. */
   stateOf(edge: Pick<GraphEdge, "depends_on_id" | "require_done">): EdgeState {
     const eff = this.#effectiveCompletion(edge.depends_on_id);
+    if (eff === "missing") return "missing";
     if (eff === "cancelled") return "cancelled";
+    if (eff === "failed") return "failed";
     if (eff === "done") return "resolved";
     if (eff === "in_review" && !edge.require_done) return "resolved";
     return "waiting";
@@ -250,37 +265,76 @@ export class TaskGraph {
 
   /** Evaluate all direct and inherited dependencies for `taskId`. */
   gate(taskId: string): TaskGate {
+    if (!this.#tasks.has(taskId)) {
+      return { state: "broken", cancelled: [], failed: [], missing: [taskId], waiting_on: [] };
+    }
     const waitingOn: GraphTask[] = [];
     const cancelled: GraphTask[] = [];
+    const failed: GraphTask[] = [];
+    const missing: string[] = [];
     for (const edge of this.heldBy(taskId)) {
       const st = this.stateOf(edge);
       const target = this.#tasks.get(edge.depends_on_id);
-      if (!target) continue;
+      if (!target || st === "missing") {
+        missing.push(edge.depends_on_id);
+        continue;
+      }
       if (st === "waiting") waitingOn.push(target);
       else if (st === "cancelled") cancelled.push(target);
+      else if (st === "failed") failed.push(target);
     }
-    if (cancelled.length > 0) return { state: "broken", cancelled, waiting_on: waitingOn };
+    if (cancelled.length > 0 || failed.length > 0 || missing.length > 0) {
+      return { state: "broken", cancelled, failed, missing, waiting_on: waitingOn };
+    }
     if (waitingOn.length > 0) return { state: "waiting", waiting_on: waitingOn };
     return { state: "resolved" };
   }
 
-  /** True iff every direct and ancestor-inherited dependency of `taskId` is resolved. */
+  /** True iff `taskId` exists and every direct and ancestor-inherited dependency of `taskId` is resolved. */
   isReady(taskId: string): boolean {
-    return this.gate(taskId).state === "resolved";
+    return this.#tasks.has(taskId) && this.gate(taskId).state === "resolved";
   }
 
-  // ── Cancellation Impact & Chained Worktree Branch ───────────────────────────────────────────────────────────
+  // ── Cancellation / Failure Impact & Chained Worktree Branch ─────────────────────────────────────────────────
+
+  #affectedByState(taskId: string, state: "cancelled" | "failed"): Set<string> {
+    const affected = new Set<string>([taskId]);
+    for (const anc of this.ancestorsOf(taskId)) {
+      if (this.#effectiveCompletion(anc.id) === state) {
+        affected.add(anc.id);
+      }
+    }
+    return affected;
+  }
 
   /**
    * Downstream tasks (excluding already-done/cancelled ones) whose direct or inherited dependency
-   * was broken because `cancelledTaskId` was cancelled.
+   * was broken because `cancelledTaskId` (or an ancestor parent whose subtasks are all cancelled) was cancelled.
    */
   brokenByCancelled(cancelledTaskId: string): GraphTask[] {
+    const affected = this.#affectedByState(cancelledTaskId, "cancelled");
     const out: GraphTask[] = [];
     for (const task of this.#tasks.values()) {
-      if (task.id === cancelledTaskId) continue;
+      if (affected.has(task.id)) continue;
       if (task.status === "cancelled" || task.status === "done") continue;
-      if (this.heldBy(task.id).some((e) => e.depends_on_id === cancelledTaskId)) {
+      if (this.heldBy(task.id).some((e) => affected.has(e.depends_on_id))) {
+        out.push(task);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Downstream tasks (excluding already-done/cancelled ones) whose direct or inherited dependency
+   * is blocked because `failedTaskId` (or an ancestor parent containing it) entered `failed`.
+   */
+  brokenByFailed(failedTaskId: string): GraphTask[] {
+    const affected = this.#affectedByState(failedTaskId, "failed");
+    const out: GraphTask[] = [];
+    for (const task of this.#tasks.values()) {
+      if (affected.has(task.id)) continue;
+      if (task.status === "cancelled" || task.status === "done") continue;
+      if (this.heldBy(task.id).some((e) => affected.has(e.depends_on_id))) {
         out.push(task);
       }
     }
@@ -330,7 +384,7 @@ export class TaskGraph {
     if (this.dependenciesOf(taskId).some((e) => e.depends_on_id === dependsOnId)) {
       return;
     }
-    if (target.status === "cancelled") {
+    if (target.status === "cancelled" || this.#effectiveCompletion(dependsOnId) === "cancelled") {
       throw new Error(`任务 ${labelOf(target)} 已取消，${labelOf(task)} 不能依赖它`);
     }
     if (this.ancestorsOf(taskId).some((t) => t.id === dependsOnId)) {
@@ -422,7 +476,7 @@ export class TaskGraph {
       }
       // Reject brand-new edges pointing at cancelled tasks (existing unchanged edges are allowed to remain until removed).
       const alreadyExisted = existing && this.dependenciesOf(id).some((e) => e.depends_on_id === dep.depends_on_id);
-      if (!alreadyExisted && target.status === "cancelled") {
+      if (!alreadyExisted && (target.status === "cancelled" || this.#effectiveCompletion(dep.depends_on_id) === "cancelled")) {
         throw new Error(`任务 ${labelOf(target)} 已取消，${id} 不能依赖它`);
       }
     }
@@ -569,6 +623,7 @@ export class TaskGraph {
   #effectiveWaits(id: string): string[] {
     const out = new Set<string>();
     for (const edge of this.heldBy(id)) {
+      if (!this.#tasks.has(edge.depends_on_id)) continue;
       const leaves = this.descendantsOf(edge.depends_on_id).filter((t) => !this.hasChildren(t.id));
       if (leaves.length === 0) {
         out.add(edge.depends_on_id);

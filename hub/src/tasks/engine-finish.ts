@@ -14,7 +14,7 @@ import { recordTrace } from "../audit/traces.ts";
 import { pushNotice, refuseOpenCards } from "./engine-events.ts";
 import { unblockReadyTasks } from "./engine-session.ts";
 import { loadTaskGraph } from "./graph.ts";
-import { hasActiveWatch, recordWatchNotice } from "./watcher.ts";
+import { hasActiveWatch, parseWatchState, recordWatchNotice } from "./watcher.ts";
 import {
   addTaskNotice, CI_RED_NOTIFY, errText, expectNodeResponse, FAILED_LOG_MAX, getTask, lane, mustTask, parseJson,
   profileOf, runId, scheduleTaskTimer, TaskError, TIMES, type CoalesceEntry, type EngineContext, type OpenSessionOpts,
@@ -494,6 +494,10 @@ export function handleTurnEnd(ctx: EngineContext, t: Row, attempt: number, stop:
       unblockReadyTasks(ctx, id);
       ctx.onKick?.();
     });
+  } else if (stop === "error") {
+    queueMicrotask(() => {
+      notifyFailedDependents(ctx, id);
+    });
   }
   db.run("UPDATE timers SET status = 'cancelled' WHERE task_id = ? AND kind = 'task' AND status = 'pending' AND json_extract(payload_json, '$.op') = 'release'", id);
   scheduleTaskTimer(db, id, now + TIMES.releaseAfterMs, { op: "release", attempt });
@@ -516,13 +520,15 @@ export async function stopTaskTurn(ctx: EngineContext, id: string): Promise<Row>
   return mustTask(db, id);
 }
 
-/** Notify downstream tasks whose dependency was broken because `cancelledTaskId` was cancelled. */
-export function notifyBrokenDependents(ctx: EngineContext, cancelledTaskId: string): string[] {
+function notifyBlockedDependents(ctx: EngineContext, upstreamTaskId: string, reason: "cancelled" | "failed"): string[] {
   const { db, rooms } = ctx.d;
   const graph = loadTaskGraph(db);
-  const broken = graph.brokenByCancelled(cancelledTaskId);
+  const broken = reason === "cancelled"
+    ? graph.brokenByCancelled(upstreamTaskId)
+    : graph.brokenByFailed(upstreamTaskId);
   if (broken.length === 0) return [];
 
+  const upstreamLineage = new Set<string>([upstreamTaskId, ...graph.ancestorsOf(upstreamTaskId).map((a) => a.id)]);
   const notified: string[] = [];
   const now = Date.now();
 
@@ -538,8 +544,29 @@ export function notifyBrokenDependents(ctx: EngineContext, cancelledTaskId: stri
         if (Array.isArray(parsed)) existing = parsed.filter((x): x is string => typeof x === "string");
       } catch { /* ignore */ }
     }
-    const merged = [...new Set([...existing, cancelledTaskId])];
-    const msg = `前置依赖任务 ${cancelledTaskId} 已取消，任务 ${dep.id} 的依赖链路已断开并暂停启动；请移除该依赖边或取消本任务。`;
+    const matchedTargets = [...new Set(
+      graph.heldBy(dep.id)
+        .map((e) => e.depends_on_id)
+        .filter((tid) => upstreamLineage.has(tid)),
+    )];
+    const recordedTargets = matchedTargets.length > 0 ? matchedTargets : [upstreamTaskId];
+    const direct = recordedTargets.includes(upstreamTaskId);
+    const merged = [...new Set([...existing, ...recordedTargets])];
+    const targetLabel = recordedTargets.join("、");
+    const msg = reason === "cancelled"
+      ? (direct
+          ? `前置依赖任务 ${upstreamTaskId} 已取消，任务 ${dep.id} 的依赖链路已断开并暂停启动；请移除该依赖边或取消本任务。`
+          : `前置依赖父任务 ${targetLabel} 的所有子任务均已取消（最后取消 ${upstreamTaskId}），任务 ${dep.id} 的依赖链路已断开并暂停启动；请移除该依赖边或取消本任务。`)
+      : (direct
+          ? `前置依赖任务 ${upstreamTaskId} 执行失败，任务 ${dep.id} 暂停启动；请修复重试上游、移除该依赖边或取消本任务。`
+          : `前置依赖父任务 ${targetLabel} 的子任务 ${upstreamTaskId} 执行失败，任务 ${dep.id} 暂停启动；请修复重试上游、移除该依赖边或取消本任务。`);
+    const summary = reason === "cancelled"
+      ? (direct
+          ? `任务 ${dep.id} 因前置依赖 ${upstreamTaskId} 取消而阻塞`
+          : `任务 ${dep.id} 因前置父任务 ${targetLabel} 子任务全部取消而阻塞`)
+      : (direct
+          ? `任务 ${dep.id} 因前置依赖 ${upstreamTaskId} 失败而阻塞`
+          : `任务 ${dep.id} 因前置父任务 ${targetLabel} 子任务 ${upstreamTaskId} 失败而阻塞`);
 
     db.tx(() => {
       db.kvSet(key, JSON.stringify(merged));
@@ -547,18 +574,26 @@ export function notifyBrokenDependents(ctx: EngineContext, cancelledTaskId: stri
       recordTrace(db, {
         trace_id: `task:${dep.id}`,
         category: "task",
-        actor: `task:${cancelledTaskId}`,
+        actor: `task:${upstreamTaskId}`,
         stage: "broken_dep",
         status: "blocked",
-        summary: `任务 ${dep.id} 因前置依赖 ${cancelledTaskId} 取消而阻塞`,
+        summary,
         blocker_reason: msg,
-        refs: [`task:${dep.id}`, `task:${cancelledTaskId}`],
-        detail: { cancelled_dep: cancelledTaskId, broken_deps: merged },
+        refs: [`task:${dep.id}`, ...new Set([`task:${upstreamTaskId}`, ...recordedTargets.map((t) => `task:${t}`)])],
+        detail: {
+          reason,
+          ...(reason === "cancelled" ? { cancelled_dep: upstreamTaskId } : { failed_dep: upstreamTaskId }),
+          affected_targets: recordedTargets,
+          broken_deps: merged,
+        },
         ts: now,
       });
       db.emit("task", dep.id);
     });
-    pushNotice(db, `task:${dep.id}:broken_dep:${cancelledTaskId}`, lane(dep.id), msg);
+    const noticeRef = reason === "cancelled"
+      ? `task:${dep.id}:broken_dep:${upstreamTaskId}`
+      : `task:${dep.id}:failed_dep:${upstreamTaskId}`;
+    pushNotice(db, noticeRef, lane(dep.id), msg);
 
     if (depRow.room_id && rooms) {
       const roomId = String(depRow.room_id);
@@ -576,25 +611,82 @@ export function notifyBrokenDependents(ctx: EngineContext, cancelledTaskId: stri
   return notified;
 }
 
+/** Notify downstream tasks whose dependency was broken because `cancelledTaskId` (or its parent) was cancelled. */
+export function notifyBrokenDependents(ctx: EngineContext, cancelledTaskId: string): string[] {
+  return notifyBlockedDependents(ctx, cancelledTaskId, "cancelled");
+}
+
+/** Notify downstream tasks whose dependency is blocked because `failedTaskId` (or its parent) entered `failed`. */
+export function notifyFailedDependents(ctx: EngineContext, failedTaskId: string): string[] {
+  return notifyBlockedDependents(ctx, failedTaskId, "failed");
+}
+
 /** 取消: the task is not wanted. Its worktree becomes cleanable (user still presses 清理, §0.7). */
 export async function cancelTask(ctx: EngineContext, id: string): Promise<Row> {
   const { db, nodes } = ctx.d;
   const t = mustTask(db, id);
   if (t.status === "cancelled") return t;
-  const live = ["running", "waiting"].includes(String(t.status)) && t.session_ref && nodes.online(String(t.node)) && !hasActiveWatch(t);
+  const watch = parseWatchState(t.watch_json);
+  const watchActive = watch?.active === true;
+  const nodeId = String(t.node);
+  const sessionRef = t.session_ref ? String(t.session_ref) : null;
+  const live = ["running", "waiting"].includes(String(t.status)) && !!sessionRef && nodes.online(nodeId) && !watchActive;
+  const sessionRow = sessionRef
+    ? db.one<{ proc: string }>(
+        "SELECT proc FROM task_sessions WHERE task_id = ? AND node = ? AND session_ref = ?",
+        id,
+        nodeId,
+        sessionRef,
+      )
+    : undefined;
+  const shouldReleaseSession = !!sessionRef && nodes.online(nodeId) && !watchActive && (live || sessionRow?.proc === "live");
+
   voidTaskCards(db, id, { status: "invalidated", by: "code:cancel" });
   db.tx(() => {
     const now = Date.now();
-    db.run("UPDATE tasks SET status = 'cancelled', ended = ?, quota_until = NULL WHERE id = ?", now, id);
+    const nextWatchJson: string | null = watch && watch.active
+      ? JSON.stringify({ ...watch, active: false })
+      : (typeof t.watch_json === "string" ? t.watch_json : null);
+    db.run(
+      "UPDATE tasks SET status = 'cancelled', ended = COALESCE(ended, ?), quota_until = NULL, watch_json = ? WHERE id = ?",
+      now,
+      nextWatchJson,
+      id,
+    );
     db.run("UPDATE inbox SET status = 'dropped' WHERE lane = ? AND status = 'received'", lane(id));
     db.run("UPDATE timers SET status = 'cancelled' WHERE task_id = ? AND kind = 'task' AND status = 'pending'", id);
     db.run("UPDATE worktrees SET state = 'cleanable', cleanable_at = ? WHERE task_id = ? AND state IN ('in_use','kept')", now, id);
     db.run("UPDATE runs SET status = 'aborted', stop_reason = 'cancelled', ended = ? WHERE task_id = ? AND status = 'running'", now, id);
+    db.run("DELETE FROM kv WHERE k IN (?, ?)", `task.reopen:${id}`, `task.was:${id}`);
+    db.emit("task", id);
   });
-  if (live) {
+  if (live && sessionRef) {
     ctx.stopping.add(id);
-    try { await nodes.request(String(t.node), "POST", `/node/v1/sessions/${encodeURIComponent(String(t.session_ref))}/interrupt`, {}); }
-    catch (e) { log("tasks", "cancel: interrupt failed", { task: id, err: errText(e) }); }
+    try {
+      await nodes.request(nodeId, "POST", `/node/v1/sessions/${encodeURIComponent(sessionRef)}/interrupt`, {});
+    } catch (e) {
+      log("tasks", "cancel: interrupt failed", { task: id, err: errText(e) });
+    } finally {
+      ctx.stopping.delete(id);
+    }
+  }
+  if (shouldReleaseSession && sessionRef) {
+    try {
+      const r = await nodes.request(nodeId, "DELETE", `/node/v1/sessions/${encodeURIComponent(sessionRef)}`, undefined);
+      if (r.status === 200) {
+        db.tx(() => {
+          db.run(
+            "UPDATE task_sessions SET proc = 'released', released_at = COALESCE(released_at, ?) WHERE task_id = ? AND node = ? AND session_ref = ?",
+            Date.now(),
+            id,
+            nodeId,
+            sessionRef,
+          );
+        });
+      }
+    } catch (e) {
+      log("tasks", "cancel: release session failed", { task: id, err: errText(e) });
+    }
   }
   profileOf(ctx, id)?.ended(mustTask(db, id), "interrupted", "cancelled");
   recordTrace(db, {
@@ -608,6 +700,7 @@ export async function cancelTask(ctx: EngineContext, id: string): Promise<Row> {
     refs: [`task:${id}`],
   });
   notifyBrokenDependents(ctx, id);
+  unblockReadyTasks(ctx, id);
   return mustTask(db, id);
 }
 
@@ -689,7 +782,7 @@ export function handleNodeReconcile(ctx: EngineContext, device: string, hello: H
       if (hasActiveWatch(t)) continue;
       const was = db.kvGet(`task.was:${id}`) ?? (t.status === "waiting_node" ? "running" : String(t.status));
       db.run("DELETE FROM kv WHERE k = ?", `task.was:${id}`);
-      // a session that waited for this node to be opened (move, resume, quota): reopenPending does it
+      // a session that waited for this node to be opened (move, resume, quota, initial open offline): reopenPending does it
       if (db.kvGet(`task.reopen:${id}`) || !t.session_ref) { db.run("UPDATE tasks SET status = 'queued' WHERE id = ?", id); continue; }
       const s = held?.get(String(t.session_ref));
       if (held && (!s || s.state === "released")) { lost.push(t); continue; }
@@ -712,7 +805,7 @@ export function handleNodeReconcile(ctx: EngineContext, device: string, hello: H
 }
 
 export interface TimerSessionOps {
-  openSession: (id: string, o?: OpenSessionOpts) => Promise<void>;
+  openSession: (id: string, o?: OpenSessionOpts) => Promise<boolean | void>;
   sendTurn: (t: Row, text: string, opts?: { rollbackStatus?: string }) => Promise<boolean>;
 }
 
@@ -761,7 +854,9 @@ export async function handleTimerOp(
     const outcome = await ctx.watcher.poll(id);
     done();
     if (outcome.woken && outcome.handoffPrompt) {
-      recordWatchNotice(ctx.d, t, outcome.handoffPrompt);
+      const latest = getTask(db, id);
+      if (!latest || latest.status === "cancelled") return;
+      recordWatchNotice(ctx.d, latest, outcome.handoffPrompt);
       ingest(db, {
         lane: lane(id),
         kind: "task",

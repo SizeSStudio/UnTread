@@ -11,7 +11,7 @@ import { recordTrace } from "../audit/traces.ts";
 import { compileMcpForNode, recordMcpInjectTrace, type CompiledMcpBundle } from "../runner/mcp-inject.ts";
 import type { SpecialistRunMeta } from "../tools/registry.ts";
 import { permissionOf } from "./engine-events.ts";
-import { notifyOriginLaneOnTaskEnd } from "./engine-finish.ts";
+import { handleNodeReconcile, notifyFailedDependents, notifyOriginLaneOnTaskEnd } from "./engine-finish.ts";
 import { loadTaskGraph } from "./graph.ts";
 import {
   errText, expectNodeResponse, getTask, HANDOFF_MAX, insertRunRow, isOrphanProfile, lane, mustTask, parseJson, profileOf,
@@ -172,11 +172,17 @@ export function buildTaskHandoff(db: Db, t: Row): string {
  * Open (or resume) the task's session: attempt + 1, turn 1. `resume`: the session_ref to resume; `handoff`: write
  * a handoff (moved machine or agent). The node's answer gives session_ref, the workdir and a worktree it made.
  */
-export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSessionOpts = {}) {
+export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSessionOpts = {}): Promise<boolean> {
   const { db, nodes, h } = ctx.d;
-  if (ctx.inFlightOps.has(id)) return;
+  if (ctx.inFlightOps.has(id)) return false;
   const t = mustTask(db, id);
-  if (t.status === "cancelled") return;
+  if (t.status === "cancelled") return false;
+
+  const reopenPayload = JSON.stringify({
+    ...(o.resume ? { resume: o.resume } : {}),
+    ...(o.prompt ? { prompt: o.prompt } : {}),
+    ...(o.handoff ? { handoff: true } : {}),
+  });
 
   // v0.27 DAG gate: a fresh queued task waits until all direct + ancestor dependencies are resolved.
   let effectiveBaseBranch = t.base_branch ? String(t.base_branch) : undefined;
@@ -185,10 +191,10 @@ export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSes
     const gate = graph.gate(id);
     if (gate.state !== "resolved") {
       const blocking = gate.state === "broken"
-        ? gate.cancelled.map((x) => x.id)
+        ? [...gate.cancelled.map((x) => x.id), ...gate.failed.map((x) => x.id), ...gate.missing]
         : gate.waiting_on.map((x) => x.id);
       db.kvSet(`task.waiting_deps:${id}`, JSON.stringify(blocking));
-      return;
+      return false;
     }
     db.run("DELETE FROM kv WHERE k IN (?, ?)", `task.waiting_deps:${id}`, `task.broken_deps:${id}`);
     if (!effectiveBaseBranch) {
@@ -208,7 +214,12 @@ export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSes
     const why = !nodes.online(node)
       ? `目标节点「${nodes.name(node)}」当前离线，任务等待节点上线后自动启动`
       : `目标节点「${nodes.name(node)}」版本过旧，请先升级节点程序`;
-    db.tx(() => { db.run("UPDATE tasks SET status = 'waiting_node' WHERE id = ? AND status = 'queued'", id); });
+    db.tx(() => {
+      db.run("UPDATE tasks SET status = 'waiting_node' WHERE id = ? AND status = 'queued'", id);
+      if (!o.fromInbox && (o.resume || o.handoff || o.prompt || Number(t.attempt) > 0)) {
+        db.kvSet(`task.reopen:${id}`, reopenPayload);
+      }
+    });
     recordTrace(db, {
       trace_id: `task:${id}`,
       category: "task",
@@ -220,8 +231,7 @@ export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSes
       action_hint: "settings:devices",
       refs: [`task:${id}`],
     });
-    if (o.resume || o.handoff) db.kvSet(`task.reopen:${id}`, JSON.stringify(o));
-    return;
+    return false;
   }
   const attempt = Number(t.attempt) + 1, now = Date.now();
   if (isOrphanProfile(ctx, id)) {
@@ -237,7 +247,8 @@ export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSes
       action_hint: "settings:devices",
       refs: [`task:${id}`],
     });
-    return;
+    notifyFailedDependents(ctx, id);
+    return false;
   }
   const prof = profileOf(ctx, id);
   const hello = nodes.helloOf(node);
@@ -259,14 +270,16 @@ export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSes
     });
     if (prof) prof.ended(mustTask(db, id), "error", msg);
     else notifyOriginLaneOnTaskEnd(ctx, id, attempt, 1, "failed", msg);
-    return;
+    notifyFailedDependents(ctx, id);
+    return false;
   }
   // a second task in the same repo on the same node gets a worktree (§办3.4)
   const busy = t.repo && !o.resume ? db.one("SELECT 1 FROM tasks WHERE node = ? AND repo = ? AND id != ? AND status IN ('running','waiting','waiting_node','interrupted')", node, String(t.repo), id) : undefined;
   const handoff = o.handoff || o.resume ? buildTaskHandoff(db, t) : undefined;
   const handoffRef = handoff ? putBlob(h.blobs, handoff) : null;
   let prompt = o.prompt ?? (t.context ? `${String(t.goal)}\n\n${String(t.context)}` : String(t.goal));
-  if (!o.prompt && Number(t.attempt) === 0) {
+  // Include room context and base branch on initial session open (including reconnect retries before any session_ref existed).
+  if (!o.prompt && (Number(t.attempt) === 0 || (!t.session_ref && !o.resume && !o.handoff))) {
     if (t.room_id && ctx.d.rooms) {
       const roomCtx = ctx.d.rooms.roomContextForTask(String(t.room_id));
       if (roomCtx?.promptBlock && !prompt.includes(roomCtx.promptBlock)) {
@@ -316,6 +329,8 @@ export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSes
   };
   let r: SessionOpenRes;
   let cancelledInFlight = false;
+  let offlineDuringOpen = false;
+  let reopenOnReconnect = false;
   ctx.inFlightOps.add(id);
   try {
     try {
@@ -327,7 +342,14 @@ export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSes
         db.run("UPDATE runs SET status = 'failed', error = ?, ended = ? WHERE id = ? AND status = 'running'", err, Date.now(), runId(id, attempt, 1));
         if (off) {
           const upd = db.run("UPDATE tasks SET status = 'waiting_node' WHERE id = ? AND status IN ('running', 'waiting_node')", id);
-          if (Number(upd.changes) === 1 && (o.resume || o.handoff)) db.kvSet(`task.reopen:${id}`, JSON.stringify(o));
+          if (Number(upd.changes) === 1) {
+            offlineDuringOpen = true;
+            // L-1: persist task.reopen even for initial open (o={}) so attempt>=1 with session_ref=NULL is automatically reopened on reconnect.
+            if (!o.fromInbox) {
+              db.kvSet(`task.reopen:${id}`, reopenPayload);
+              reopenOnReconnect = true;
+            }
+          }
         } else {
           db.run("UPDATE tasks SET status = 'failed', error = ?, ended = ? WHERE id = ? AND status IN ('running', 'waiting_node')", err, Date.now(), id);
         }
@@ -347,7 +369,8 @@ export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSes
       log("tasks", "open failed", { task: id, err: errText(e) });
       if (prof && !off) prof.ended(mustTask(db, id), "error", errText(e));
       else if (!prof && !off) notifyOriginLaneOnTaskEnd(ctx, id, attempt, 1, "failed", err);
-      return;
+      if (!off) notifyFailedDependents(ctx, id);
+      return false;
     }
     const doneAt = Date.now();
     db.tx(() => {
@@ -384,13 +407,31 @@ export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSes
     });
   } finally {
     ctx.inFlightOps.delete(id);
+    // If the node already reconnected while the old RPC was rejecting with NodeOffline, recover immediately
+    // because handleNodeReconcile skipped this task while it was in inFlightOps.
+    if (offlineDuringOpen && nodes.online(node) && nodes.acceptsWork(node)) {
+      if (reopenOnReconnect) {
+        db.tx(() => {
+          db.run("UPDATE tasks SET status = 'queued' WHERE id = ? AND status = 'waiting_node'", id);
+        });
+        queueMicrotask(() => reopenPendingTasks(ctx, node));
+      } else if (o.fromInbox) {
+        const latestHello = nodes.helloOf(node);
+        if (latestHello) {
+          queueMicrotask(() => {
+            handleNodeReconcile(ctx, node, latestHello);
+            ctx.onKick?.();
+          });
+        }
+      }
+    }
   }
   if (cancelledInFlight) {
     const enc = encodeURIComponent(r.session_ref);
     await nodes.request(node, "POST", `/node/v1/sessions/${enc}/interrupt`, {}).catch(() => {});
     await nodes.request(node, "DELETE", `/node/v1/sessions/${enc}`, undefined).catch(() => {});
     log("tasks", "session open cancelled in flight", { task: id, attempt });
-    return;
+    return false;
   }
   recordTrace(db, {
     trace_id: `task:${id}`,
@@ -404,6 +445,7 @@ export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSes
     detail: { node, agent, attempt, fresh: !!r.fresh, worktree: r.worktree?.branch ?? null },
   });
   log("tasks", "session open", { task: id, attempt, fresh: !!r.fresh });
+  return true;
 }
 
 /** One turn into the current session (user message, CI wake-up, quota resume). */
@@ -462,23 +504,31 @@ export async function deliverTaskTurn(ctx: EngineContext, t: Row): Promise<boole
   const { db, nodes } = ctx.d;
   const id = String(t.id), st = String(t.status), node = String(t.node);
   if (!nodes.online(node)) return false;
+  if (ctx.inFlightOps.has(id)) return false;
   if (st === "running" || st === "waiting" || st === "waiting_node") return false;   // next turn
   if (st === "queued" && (t.quota_until != null || Number(t.attempt) === 0)) return false;
   // every message waiting now goes in one turn, in order
   const all = db.all<Row>("SELECT * FROM inbox WHERE lane = ? AND status = 'received' AND (kind = 'user' OR (kind = 'task' AND json_extract(payload_json, '$.op') = 'turn')) ORDER BY id", lane(id));
+  if (all.length === 0) return false;
   const text = all.map((x) => String(parseJson(x.payload_json).text ?? "")).filter(Boolean).join("\n\n");
   if (st === "interrupted" || !t.session_ref) {
-    // 「我再答时续上」(§办3.3): the same session, resumed; user message is the prompt
-    for (const x of all) db.run("UPDATE inbox SET status = 'done' WHERE id = ?", Number(x.id));
-    await openTaskSession(ctx, id, { resume: t.session_ref ? String(t.session_ref) : undefined, prompt: text, handoff: !t.session_ref });
+    // 「我再答时续上」(§办3.3): mark inbox done ONLY after openTaskSession actually accepts & opens the session (L-10).
+    const opened = await openTaskSession(ctx, id, {
+      resume: t.session_ref ? String(t.session_ref) : undefined,
+      prompt: text,
+      handoff: !t.session_ref,
+      fromInbox: true,
+    });
+    if (!opened) return false;
+    for (const x of all) db.run("UPDATE inbox SET status = 'done' WHERE id = ? AND status = 'received'", Number(x.id));
     return true;
   }
   if (!(await sendTaskTurn(ctx, t, text))) return false;
-  for (const x of all) db.run("UPDATE inbox SET status = 'done' WHERE id = ?", Number(x.id));
+  for (const x of all) db.run("UPDATE inbox SET status = 'done' WHERE id = ? AND status = 'received'", Number(x.id));
   return true;
 }
 
-/** A reopen that waited for the node (move / resume while it was away): done when it says hello (online → kick). */
+/** A reopen that waited for the node (move / resume / initial open offline): done when it says hello (online → kick). */
 export function reopenPendingTasks(ctx: EngineContext, device: string) {
   const { db } = ctx.d;
   const graph = loadTaskGraph(db);
@@ -486,9 +536,10 @@ export function reopenPendingTasks(ctx: EngineContext, device: string) {
     const k = `task.reopen:${t.id}`, v = db.kvGet(k);
     if (!v) continue;
     const cur = mustTask(db, t.id);
-    if (Number(cur.attempt) === 0 && !graph.isReady(t.id)) continue;
-    db.run("DELETE FROM kv WHERE k = ?", k);
     const o = parseJson(v);
+    const isInitialOpen = !cur.session_ref && o.handoff !== true && typeof o.resume !== "string";
+    if ((Number(cur.attempt) === 0 || isInitialOpen) && !graph.isReady(t.id)) continue;
+    db.run("DELETE FROM kv WHERE k = ?", k);
     if (o.quota && cur.session_ref) {
       void sendTaskTurn(ctx, cur, "（额度恢复了，接着做刚才没做完的）", { rollbackStatus: "interrupted" });
       continue;

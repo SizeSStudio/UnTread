@@ -9,7 +9,7 @@ import { PROTOCOL } from "../../protocol/version.ts";
 import { ambientHome } from "./helpers.ts";
 import { createApi, type DispatchCaller } from "../src/api/index.ts";
 import { authorize } from "../src/link/roles.ts";
-import { NodeRegistry } from "../src/tasks/nodes.ts";
+import { NodeOffline, NodeRegistry } from "../src/tasks/nodes.ts";
 import { TaskEngine, TaskError } from "../src/tasks/engine.ts";
 import { nodeRoutes } from "../src/tasks/node-api.ts";
 import { nodeTools } from "../src/tasks/tools.ts";
@@ -622,3 +622,311 @@ test("BUG-06: deliverApprovalAnswer (gone & ok) and TaskEngine.steer never resur
   await steerPromiseD;
   assert.equal(s.task(idD).status, "running");
 });
+
+// ── #249 L-1: Initial openTaskSession NodeOffline -> reconnect must NOT strand task in queued (attempt=1) ───
+
+test("#249 L-1: initial openTaskSession failing with NodeOffline persists task.reopen and auto-opens on reconnect", async () => {
+  const s = await setup();
+  await s.fake.hello();
+
+  const openGate = deferred<{ status: number; body?: unknown }>();
+  let openCalls = 0;
+  s.fake.on["POST /node/v1/sessions"] = (b) => {
+    openCalls++;
+    if (openCalls === 1) return openGate.promise;
+    return {
+      status: 200,
+      body: {
+        session_ref: `s-${b.task_id}-${b.attempt}`,
+        workdir: b.cwd,
+      },
+    };
+  };
+
+  const t = s.engine.start({ goal: "首次建 session 途中节点断线", base_branch: "sbot/base-1" });
+  const id = String(t.id);
+  await until(() => openCalls === 1);
+  assert.equal(s.task(id).status, "running");
+  assert.equal(s.task(id).attempt, 1);
+  assert.equal(s.task(id).session_ref, null);
+
+  // Node disconnects while initial POST /node/v1/sessions is in flight
+  s.nodes.gone("local");
+  openGate.reject(new NodeOffline("local"));
+
+  await until(() => s.task(id).status === "waiting_node" && !!s.db.kvGet(`task.reopen:${id}`));
+  assert.equal(s.task(id).attempt, 1);
+  assert.equal(s.task(id).session_ref, null);
+  assert.equal(s.db.one<any>("SELECT status FROM runs WHERE id = ?", `tr_${id}_1_1`)!.status, "failed");
+
+  // Node reconnects -> handleNodeReconcile + reopenPendingTasks must auto-open attempt=2 (not strand in queued!)
+  await s.fake.hello({ sessions: [] });
+  await until(() => s.task(id).session_ref === `s-${id}-2`);
+
+  assert.equal(s.task(id).status, "running");
+  assert.equal(s.task(id).attempt, 2);
+  assert.equal(s.db.kvGet(`task.reopen:${id}`), undefined, "task.reopen must be consumed");
+  assert.equal(s.db.one<any>("SELECT status FROM runs WHERE id = ?", `tr_${id}_2_1`)!.status, "running");
+  const secondOpen = s.fake.sent(/POST \/node\/v1\/sessions$/)[1]!.body;
+  assert.match(String(secondOpen.prompt), /\[Base Branch: sbot\/base-1\]/, "base branch preserved on reconnect retry");
+});
+
+// ── #249 L-10: deliverTaskTurn must NOT mark inbox done when inFlightOps skips or openTaskSession fails ────
+
+test("#249 L-10: deliverTaskTurn keeps inbox rows received when openTaskSession fails (500 / NodeOffline) or is skipped by inFlightOps", async () => {
+  const s = await setup();
+  await s.fake.hello();
+
+  // Subcase A: openTaskSession fails with HTTP 500 -> inbox stays received and delivers once node recovers
+  const idA = await s.started("L-10 失败不吞消息");
+  await s.fake.events(idA, 1, [{ k: "turn_end", stop: "interrupted" }]);
+  assert.equal(s.task(idA).status, "interrupted");
+
+  let failOpen = true;
+  s.fake.on["POST /node/v1/sessions"] = (b) => {
+    if (failOpen) return { status: 500, body: { error: "temporary node error" } };
+    return { status: 200, body: { session_ref: b.resume_ref ?? `s-${b.task_id}-${b.attempt}`, workdir: b.cwd } };
+  };
+
+  await s.engine.steer(idA, "千万别丢的指令 A");
+  await until(() => s.task(idA).status === "failed");
+  const inboxAfterFail = s.db.one<any>("SELECT status FROM inbox WHERE lane = ? AND kind = 'user'", `task:${idA}`)!;
+  assert.equal(inboxAfterFail.status, "received", "inbox row must stay received when openTaskSession fails");
+
+  // Node recovers; restore interrupted & kick -> message is delivered and THEN marked done
+  failOpen = false;
+  s.db.run("UPDATE tasks SET status = 'interrupted' WHERE id = ?", idA);
+  await s.engine.idle();
+  const inboxAfterOk = s.db.one<any>("SELECT status FROM inbox WHERE lane = ? AND kind = 'user'", `task:${idA}`)!;
+  assert.equal(inboxAfterOk.status, "done");
+  const okOpen = s.fake.sent(/POST \/node\/v1\/sessions$/).at(-1)!.body;
+  assert.equal(okOpen.prompt, "千万别丢的指令 A");
+
+  // Subcase B: openTaskSession fails with NodeOffline -> inbox stays received, delivered ONCE on reconnect
+  const idB = await s.started("L-10 断线重连不丢不重");
+  await s.fake.events(idB, 1, [{ k: "turn_end", stop: "interrupted" }]);
+  const offlineGate = deferred<{ status: number; body?: unknown }>();
+  let bOpenCalls = 0;
+  s.fake.on["POST /node/v1/sessions"] = (b) => {
+    bOpenCalls++;
+    if (bOpenCalls === 1) return offlineGate.promise;
+    return { status: 200, body: { session_ref: b.resume_ref ?? `s-${b.task_id}-${b.attempt}`, workdir: b.cwd } };
+  };
+
+  await s.engine.steer(idB, "断线期间保留的指令 B");
+  await until(() => bOpenCalls === 1);
+  s.nodes.gone("local");
+  offlineGate.reject(new NodeOffline("local"));
+
+  await until(() => s.task(idB).status === "waiting_node");
+  assert.equal(s.db.kvGet(`task.reopen:${idB}`), undefined, "fromInbox open must not write duplicate task.reopen");
+  assert.equal(
+    s.db.one<any>("SELECT status FROM inbox WHERE lane = ? AND kind = 'user'", `task:${idB}`)!.status,
+    "received",
+  );
+
+  // Reconnect without session -> reconciles to interrupted -> kick delivers inbox row ONCE
+  await s.fake.hello({ sessions: [] });
+  await until(() => s.db.one<any>("SELECT status FROM inbox WHERE lane = ? AND kind = 'user'", `task:${idB}`)!.status === "done");
+  assert.equal(bOpenCalls, 2, "must open exactly once on reconnect without duplicate delivery");
+  assert.equal(s.fake.sent(/POST \/node\/v1\/sessions$/).at(-1)!.body.prompt, "断线期间保留的指令 B");
+
+  // Subcase C: inFlightOps skips openTaskSession -> inbox row must NOT be marked done
+  const { deliverTaskTurn } = await import("../src/tasks/engine-session.ts");
+  const idC = await s.started("L-10 inFlightOps 跳过不吞消息");
+  await s.fake.events(idC, 1, [{ k: "turn_end", stop: "interrupted" }]);
+  s.db.run(
+    "INSERT INTO inbox(lane, kind, source, source_msg_id, payload_json, status, ts) VALUES (?, 'user', 'test', 'inflight-msg-1', ?, 'received', ?)",
+    `task:${idC}`,
+    JSON.stringify({ text: "在途期间别吞我" }),
+    Date.now(),
+  );
+  const resSkipped = await deliverTaskTurn(
+    {
+      d: { db: s.db, h: s.h, nodes: s.nodes },
+      stopping: new Set(),
+      inFlightOps: new Set([idC]),
+      text: new Map(),
+      profiles: new Map(),
+    },
+    s.task(idC),
+  );
+  assert.equal(resSkipped, false);
+  assert.equal(
+    s.db.one<any>("SELECT status FROM inbox WHERE source_msg_id = 'inflight-msg-1'")!.status,
+    "received",
+    "inFlightOps early return must leave inbox row received",
+  );
+});
+
+// ── #249 patchTask(status='cancelled') full cleanup & cancelTask stopping/session release ───────────────────
+
+test("#249 patchTask(status='cancelled') delegates to full cancelTask cleanup and cancelTask cleans stopping + releases session on interrupt failure", async () => {
+  const s = await setup();
+  await s.fake.hello();
+
+  // First task occupies repo so second task gets a worktree
+  await s.started("占位任务", { repo: "/home/demo/repo-patch-cancel" });
+  const id = await s.started("待 patchTask 取消的任务", { repo: "/home/demo/repo-patch-cancel" });
+  const down = s.engine.start({
+    goal: "依赖 patchTask 取消任务的下游",
+    depends_on: [{ task_id: id, require_done: true }],
+  });
+  const downId = String(down.id);
+
+  // Create pending approval card, pending timer, and queued inbox message on `id`
+  const perm = await s.fake.post("/node/v1/permissions", {
+    task_id: id,
+    attempt: 1,
+    request_id: "perm-patch-cancel",
+    title: "确认执行",
+    detail: {},
+    options: [{ id: "allow_once", label: "允许", kind: "allow_once" }],
+  });
+  const aid = (perm.body as any).approval_id as number;
+  s.db.run(
+    "INSERT INTO timers(kind, lane, due_at, payload_json, status, created_by, task_id, ts) VALUES ('task', ?, ?, ?, 'pending', 'code', ?, ?)",
+    `task:${id}`,
+    Date.now() + 60_000,
+    JSON.stringify({ op: "release", attempt: 1 }),
+    id,
+    Date.now(),
+  );
+  s.db.run(
+    "INSERT INTO inbox(lane, kind, source, source_msg_id, payload_json, status, ts) VALUES (?, 'user', 'test', 'patch-cancel-msg', ?, 'received', ?)",
+    `task:${id}`,
+    JSON.stringify({ text: "取消前排队的指令" }),
+    Date.now(),
+  );
+
+  // Simulate interrupt throwing an error to verify cancelTask cleans stopping in finally AND still releases session via DELETE!
+  s.fake.on["POST interrupt"] = () => {
+    throw new Error("interrupt transport glitch");
+  };
+
+  await s.engine.patchTask(id, { status: "cancelled", comment: "通过看板取消" });
+
+  assert.equal(s.task(id).status, "cancelled");
+  assert.equal(s.db.one<any>("SELECT status FROM approvals WHERE id = ?", aid)!.status, "invalidated", "approval card must be invalidated");
+  assert.equal(s.db.one<any>("SELECT status FROM inbox WHERE source_msg_id = 'patch-cancel-msg'")!.status, "dropped", "inbox must be dropped");
+  assert.equal(s.db.all("SELECT id FROM timers WHERE task_id = ? AND status = 'pending'", id).length, 0, "pending timers must be cancelled");
+  assert.equal(
+    s.db.one<any>("SELECT state FROM worktrees WHERE task_id = ?", id)!.state,
+    "cleanable",
+    "worktree must become cleanable",
+  );
+  assert.equal(s.db.one<any>("SELECT status FROM runs WHERE task_id = ?", id)!.status, "aborted", "running run must be aborted");
+  assert.equal(
+    s.fake.sent(new RegExp(`DELETE /node/v1/sessions/s-${id}-1$`)).length,
+    1,
+    "live node session must be released via DELETE even when interrupt fails",
+  );
+  assert.equal(
+    s.db.one<any>("SELECT proc FROM task_sessions WHERE task_id = ? AND session_ref = ?", id, `s-${id}-1`)!.proc,
+    "released",
+  );
+  assert.deepEqual(JSON.parse(s.db.kvGet(`task.broken_deps:${downId}`) ?? "[]"), [id], "broken dependents must be notified");
+  const reviewNote = s.db.one<any>("SELECT body_json FROM run_items WHERE lane = ? AND name = 'review_comment'", `task:${id}`);
+  assert.ok(reviewNote && String(reviewNote.body_json).includes("通过看板取消"), "accompanying comment preserved");
+
+  // Also verify direct cancelTask on a `done` task with a still-live session releases it via DELETE,
+  // and verify ctx.stopping is strictly cleaned up in finally when interrupt fails.
+  const { cancelTask } = await import("../src/tasks/engine-finish.ts");
+  const idStop = await s.started("验证 stopping finally 清理");
+  const stoppingSet = new Set<string>();
+  s.fake.on["POST interrupt"] = () => {
+    throw new Error("interrupt boom");
+  };
+  await cancelTask(
+    {
+      d: { db: s.db, h: s.h, nodes: s.nodes },
+      stopping: stoppingSet,
+      inFlightOps: new Set(),
+      text: new Map(),
+      profiles: new Map(),
+    },
+    idStop,
+  );
+  assert.equal(stoppingSet.has(idStop), false, "cancelTask must remove id from ctx.stopping in finally even when interrupt fails");
+  assert.equal(s.fake.sent(new RegExp(`DELETE /node/v1/sessions/s-${idStop}-1$`)).length, 1);
+
+  s.fake.on["POST interrupt"] = () => ({ status: 200, body: {} });
+  const idDone = await s.started("完成后取消释放会话");
+  await s.fake.events(idDone, 1, [{ k: "turn_end", stop: "done" }]);
+  assert.equal(s.db.one<any>("SELECT proc FROM task_sessions WHERE task_id = ?", idDone)!.proc, "live");
+  await s.engine.cancel(idDone);
+  assert.equal(s.fake.sent(new RegExp(`DELETE /node/v1/sessions/s-${idDone}-1$`)).length, 1);
+  assert.equal(s.db.one<any>("SELECT proc FROM task_sessions WHERE task_id = ?", idDone)!.proc, "released");
+});
+
+// ── #249 handleTaskEvents: reject gapped/out-of-order batches before advancing acked ────────────────────────
+
+test("#249 handleTaskEvents: rejects gapped from_seq > acked + 1 and intra-batch seq gaps without skipping earlier events", async () => {
+  const s = await setup();
+  await s.fake.hello();
+  const id = await s.started("事件序号防空洞测试");
+
+  // 1. Out-of-order batch starting at seq=2 before seq=0 -> must return 409 and NOT advance acked or apply event
+  const gap0 = await s.fake.post(`/node/v1/tasks/${id}/events`, {
+    attempt: 1,
+    from_seq: 2,
+    events: [{ seq: 2, ts: Date.now(), e: { k: "message", item: "m2", text: "超前到达" } }],
+  });
+  assert.equal(gap0.status, 409);
+  assert.equal((gap0.body as any).expected_from_seq, 0);
+  assert.equal(s.db.kvGet(`task.ev:${id}:1`), undefined, "acked must not advance on gapped batch");
+  assert.equal(s.db.all("SELECT id FROM run_items WHERE lane = ?", `task:${id}`).length, 0);
+
+  // 2. Deliver seq 0 and 1 contiguously -> accepted, acked = 1
+  const ok01 = await s.fake.post(`/node/v1/tasks/${id}/events`, {
+    attempt: 1,
+    from_seq: 0,
+    events: [
+      { seq: 0, ts: Date.now(), e: { k: "message", item: "m0", text: "第0条" } },
+      { seq: 1, ts: Date.now(), e: { k: "message", item: "m1", text: "第1条" } },
+    ],
+  });
+  assert.equal(ok01.status, 200);
+  assert.equal((ok01.body as any).acked, 1);
+
+  // 3. Batch with gap (from_seq=3 when acked=1, missing seq=2) -> must return 409 and keep acked=1
+  const gap2 = await s.fake.post(`/node/v1/tasks/${id}/events`, {
+    attempt: 1,
+    from_seq: 3,
+    events: [{ seq: 3, ts: Date.now(), e: { k: "message", item: "m3", text: "跳号消息" } }],
+  });
+  assert.equal(gap2.status, 409);
+  assert.equal((gap2.body as any).expected_from_seq, 2);
+  assert.equal(s.db.kvGet(`task.ev:${id}:1`), "1");
+
+  // 4. Intra-batch stray seq gap: [seq=2, seq=99 (corrupt), seq=4] -> applies seq=2, stops before gap (acked=2, seq=4 NOT applied)
+  const intra = await s.fake.post(`/node/v1/tasks/${id}/events`, {
+    attempt: 1,
+    from_seq: 2,
+    events: [
+      { seq: 2, ts: Date.now(), e: { k: "message", item: "m2", text: "第2条" } },
+      { seq: 99, ts: Date.now(), e: { k: "message", item: "m99", text: "乱号" } },
+      { seq: 4, ts: Date.now(), e: { k: "message", item: "m4", text: "第4条" } },
+    ],
+  });
+  assert.equal(intra.status, 200);
+  assert.equal((intra.body as any).acked, 2);
+  assert.equal(s.db.kvGet(`task.ev:${id}:1`), "2");
+
+  // 5. Deliver seq=3 and seq=4 in order -> all 5 messages present in exact order!
+  const ok34 = await s.fake.post(`/node/v1/tasks/${id}/events`, {
+    attempt: 1,
+    from_seq: 3,
+    events: [
+      { seq: 3, ts: Date.now(), e: { k: "message", item: "m3", text: "第3条" } },
+      { seq: 4, ts: Date.now(), e: { k: "message", item: "m4", text: "第4条" } },
+    ],
+  });
+  assert.equal(ok34.status, 200);
+  assert.equal((ok34.body as any).acked, 4);
+  const texts = s.db
+    .all<any>("SELECT body_json FROM run_items WHERE lane = ? AND kind = 'assistant' ORDER BY id", `task:${id}`)
+    .map((r) => JSON.parse(String(r.body_json)).text);
+  assert.deepEqual(texts, ["第0条", "第1条", "第2条", "第3条", "第4条"]);
+});
+

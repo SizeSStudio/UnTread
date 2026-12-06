@@ -18,7 +18,7 @@ import { refreshKnown } from "../src/tools/redact.ts";
 import { setAdminSink } from "../src/notify.ts";
 import type { NodePeer } from "../src/link/session.ts";
 import { NodeRegistry } from "../src/tasks/nodes.ts";
-import { TaskEngine } from "../src/tasks/engine.ts";
+import { TaskEngine, TaskError } from "../src/tasks/engine.ts";
 import { nodeRoutes } from "../src/tasks/node-api.ts";
 import { nodeTools } from "../src/tasks/tools.ts";
 import { Scheduler } from "../src/timers/schedule.ts";
@@ -28,6 +28,8 @@ import {
   parseWatchState,
   probeHttpJson,
   stepWatch,
+  summarizeCiRollup,
+  validateWatchSpec,
   type ExternalWatchSpec,
   type WatchProbeResult,
 } from "../src/tasks/watcher.ts";
@@ -372,3 +374,226 @@ test("TaskEngine + TaskWatcher: setWatch releases live session to 0 slots, survi
     db.close();
   }
 });
+
+test("#249 watcher: evaluateMatch & validateWatchSpec reject vacuous empty all/any; summarizeCiRollup never returns vacuous green", () => {
+  // 1. evaluateMatch guard against vacuous true on empty all/any
+  assert.equal(evaluateMatch({ ci: "green" }, { all: [] }), false);
+  assert.equal(evaluateMatch({ ci: "green" }, { any: [] }), false);
+
+  // 2. validateWatchSpec rejects empty all/any, nested empty all/any, and malformed match objects
+  const makeSpec = (match: unknown): ExternalWatchSpec => ({
+    kind: "http",
+    target: "https://status.example.invalid/job/1",
+    initial: "wait",
+    states: {
+      wait: { label: "等待", interval_ms: 5_000 },
+      done: { label: "完成", interval_ms: 5_000, wake: true, match: match as any },
+    },
+    timeout_ms: 60_000,
+    max_probe_failures: 3,
+    handoff: "ok",
+  });
+
+  for (const bad of [
+    { all: [] },
+    { any: [] },
+    { not: { all: [] } },
+    { all: [{ any: [] }] },
+    {},
+    { path: "" },
+    { path: "ci", gt: Number.NaN },
+  ]) {
+    assert.throws(
+      () => validateWatchSpec(makeSpec(bad)),
+      (err: unknown) => err instanceof TaskError && err.status === 400,
+      `validateWatchSpec must reject ${JSON.stringify(bad)}`,
+    );
+  }
+
+  // 3. summarizeCiRollup never returns vacuous "green" on malformed or unrecognized entries
+  assert.equal(summarizeCiRollup(undefined), "none");
+  assert.equal(summarizeCiRollup(null), "none");
+  assert.equal(summarizeCiRollup([]), "none");
+  assert.equal(summarizeCiRollup([null]), "none");
+  assert.equal(summarizeCiRollup([{}]), "none");
+  assert.equal(summarizeCiRollup([null, {}, { name: "only-name" }]), "none");
+  assert.equal(summarizeCiRollup([123, "ok"]), "none");
+
+  assert.equal(summarizeCiRollup([{ status: "COMPLETED", conclusion: "" }]), "pending");
+  assert.equal(summarizeCiRollup([{ status: "COMPLETED" }]), "pending");
+  assert.equal(summarizeCiRollup([{ conclusion: "MYSTERY_STATE" }]), "pending");
+  assert.equal(summarizeCiRollup([{ status: "UNKNOWN_STATUS" }]), "pending");
+  assert.equal(summarizeCiRollup([{ status: "IN_PROGRESS", conclusion: null }]), "pending");
+  assert.equal(summarizeCiRollup([{ state: "PENDING" }]), "pending");
+  assert.equal(summarizeCiRollup([{ status: "COMPLETED", conclusion: "SUCCESS" }, null]), "pending");
+  assert.equal(summarizeCiRollup([{ status: "COMPLETED", conclusion: "SUCCESS" }, {}]), "pending");
+  assert.equal(summarizeCiRollup([{ status: "COMPLETED", conclusion: "SUCCESS" }, { conclusion: "UNRECOGNIZED" }]), "pending");
+
+  assert.equal(
+    summarizeCiRollup([
+      { status: "COMPLETED", conclusion: "SUCCESS" },
+      { state: "SUCCESS" },
+      { status: "COMPLETED", conclusion: "SKIPPED" },
+      { status: "COMPLETED", conclusion: "NEUTRAL" },
+    ]),
+    "green",
+  );
+  assert.equal(
+    summarizeCiRollup([
+      { conclusion: "UNRECOGNIZED" },
+      { status: "COMPLETED", conclusion: "FAILURE" },
+    ]),
+    "red",
+  );
+});
+
+test("#249 watcher: concurrent cancel/clearWatch during register() or poll() never resurrects watch_json, timers, or wakes", async () => {
+  const { h, db } = await ambientHome("task-watcher-race", { "people.yaml": "owner:\n  name: 小测\n" });
+  useConfigDir(h.config);
+  loadAll();
+  refreshKnown();
+  setAdminSink(() => {});
+
+  let fakeNow = 1_700_000_000_000;
+  let probeResolve: ((r: WatchProbeResult) => void) | undefined;
+  let probeStarted = false;
+
+  const nodes = new NodeRegistry({ db, hubSha: () => "hubsha1111", tools: nodeTools });
+  const engine = new TaskEngine({
+    db,
+    h,
+    nodes,
+    now: () => fakeNow,
+    watchProbe: () => {
+      probeStarted = true;
+      return new Promise<WatchProbeResult>((resolve) => {
+        probeResolve = resolve;
+      });
+    },
+  });
+  const api = createApi({
+    db,
+    blobs: h.blobs,
+    hubSha: () => "hubsha1111",
+    authorize,
+    tasks: engine,
+    node: nodeRoutes({ blobs: h.blobs, nodes, engine }),
+  });
+
+  let deleteGate: (() => void) | undefined;
+  let deleteStarted = false;
+  const node = new FakeNode("local", api);
+  const origReq = node.request.bind(node);
+  node.request = async (method, path, body) => {
+    if (method === "DELETE" && deleteGate === undefined && path.includes("race-reg")) {
+      deleteStarted = true;
+      await new Promise<void>((resolve) => {
+        deleteGate = resolve;
+      });
+    }
+    return origReq(method, path, body);
+  };
+  await node.hello();
+
+  const makeSpec = (): ExternalWatchSpec => ({
+    kind: "http",
+    target: "https://status.example.invalid/deploy/race",
+    initial: "waiting",
+    states: {
+      waiting: { label: "等待", interval_ms: 5_000 },
+      ready: { label: "就绪", interval_ms: 5_000, wake: true, match: { path: "done", eq: true } },
+    },
+    timeout_ms: 300_000,
+    max_probe_failures: 3,
+    handoff: "wake up",
+  });
+
+  try {
+    // Subcase A: cancel() arrives while register() is awaiting DELETE /node/v1/sessions/:ref
+    const tReg = engine.start({ goal: "注册监听竞态取消" });
+    const idReg = String(tReg.id);
+    await until(() => !!db.one("SELECT session_ref FROM tasks WHERE id = ?", idReg)?.session_ref);
+    // Point session_ref so FakeNode delays DELETE
+    db.run("UPDATE tasks SET session_ref = ? WHERE id = ?", "s-race-reg-1", idReg);
+
+    const regPromise = engine.setWatch(idReg, makeSpec());
+    await until(() => deleteStarted, 3000, "register DELETE started");
+    await engine.cancel(idReg);
+    assert.equal(db.one<any>("SELECT status FROM tasks WHERE id = ?", idReg)!.status, "cancelled");
+    deleteGate!();
+
+    await assert.rejects(
+      () => regPromise,
+      (err: unknown) => err instanceof TaskError && err.status === 409,
+      "register() must fail with 409 when task was cancelled during session release",
+    );
+    assert.equal(
+      db.all("SELECT id FROM timers WHERE task_id = ? AND status = 'pending'", idReg).length,
+      0,
+      "cancelled task must have ZERO pending watch timers scheduled",
+    );
+    assert.equal(parseWatchState(db.one<any>("SELECT watch_json FROM tasks WHERE id = ?", idReg)!.watch_json)?.active ?? false, false);
+
+    // Subcase B: cancel() arrives while poll() is awaiting probe (non-wake AND wake results)
+    for (const probeOutcome of [{ ok: true, data: { done: false } } as WatchProbeResult, { ok: true, data: { done: true } } as WatchProbeResult]) {
+      probeStarted = false;
+      probeResolve = undefined;
+      const tPoll = engine.start({ goal: `轮询竞态取消 ${JSON.stringify(probeOutcome)}` });
+      const idPoll = String(tPoll.id);
+      await until(() => !!db.one("SELECT session_ref FROM tasks WHERE id = ?", idPoll)?.session_ref);
+      await engine.setWatch(idPoll, makeSpec());
+
+      db.run("UPDATE timers SET due_at = ? WHERE task_id = ? AND status = 'pending'", Date.now() - 1, idPoll);
+      new Scheduler().tick();
+      engine.kick();
+      await until(() => probeStarted, 3000, "poll probe started");
+
+      await engine.cancel(idPoll);
+      probeResolve!(probeOutcome);
+      await engine.idle();
+
+      const row = db.one<any>("SELECT status, watch_json FROM tasks WHERE id = ?", idPoll)!;
+      assert.equal(row.status, "cancelled", "poll must not overwrite cancelled status");
+      assert.equal(parseWatchState(row.watch_json)?.active ?? false, false, "poll must not resurrect watch_json.active");
+      assert.equal(
+        db.all("SELECT id FROM timers WHERE task_id = ? AND status = 'pending'", idPoll).length,
+        0,
+        "poll must not schedule another watch timer after cancel",
+      );
+      assert.equal(
+        db.all("SELECT id FROM inbox WHERE lane = ? AND source = 'watch'", `task:${idPoll}`).length,
+        0,
+        "poll must not ingest a watch wake turn into a cancelled task",
+      );
+    }
+
+    // Subcase C: clearWatch() arrives while poll() is awaiting probe (must not re-activate watch or schedule timer)
+    probeStarted = false;
+    probeResolve = undefined;
+    const tClear = engine.start({ goal: "轮询竞态 clearWatch" });
+    const idClear = String(tClear.id);
+    await until(() => !!db.one("SELECT session_ref FROM tasks WHERE id = ?", idClear)?.session_ref);
+    await engine.setWatch(idClear, makeSpec());
+
+    db.run("UPDATE timers SET due_at = ? WHERE task_id = ? AND status = 'pending'", Date.now() - 1, idClear);
+    new Scheduler().tick();
+    engine.kick();
+    await until(() => probeStarted, 3000, "clearWatch poll probe started");
+
+    engine.clearWatch(idClear);
+    probeResolve!({ ok: true, data: { done: false } });
+    await engine.idle();
+
+    const clearedRow = db.one<any>("SELECT watch_json FROM tasks WHERE id = ?", idClear)!;
+    assert.equal(parseWatchState(clearedRow.watch_json)?.active, false, "cleared watch must stay inactive after in-flight poll completes");
+    assert.equal(
+      db.all("SELECT id FROM timers WHERE task_id = ? AND status = 'pending'", idClear).length,
+      0,
+      "cleared watch must not reschedule another timer",
+    );
+  } finally {
+    engine.stopLoop();
+    db.close();
+  }
+});
+
