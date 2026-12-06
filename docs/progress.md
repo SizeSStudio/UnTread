@@ -317,6 +317,7 @@ M3 拆三段：**M3a** 记忆底座 + 定时 + 巡检（本节）；**M3b** 控�
 - [ ] 删：当场断通道、排队的输入作废、发起的 run 停掉；新设备、删设备、新 IP 段在客户端和渠道通知一句
 - [ ] `console.yaml` 连中继的开关，打开走 `widening()`
 - [ ] agent 做的 HTML：对话里一行，点了交给系统浏览器；安卓先存文件再交
+- [x] 看文件（2026-12-06，§触6.4）：安卓 App 里直接看本机截图、md、txt、html 和 agent 的 HTML，能批注回来源任务或对话；主上 `GET /api/v1/local-file`
 - [ ] 飞书：`/pair [node]`、`/devices`、`/devices rm <id>`；回邮件起草 → 审批卡 → 批了发
 - [ ] 系统通知（D15，§触6.3）：FCM 令牌经通道交给主；主用 FCM HTTP v1 发（服务账号密钥按 `secrets.env`），`personal` 只发「有一条私人的」；FCM 收下了不推飞书，没令牌或令牌失效推飞书；安卓通知渠道按类别分；`console.yaml` 开关默认关；Electron 在后台经通道弹
 - [ ] spike（§触6.9 P1.5）：开着 FlClash 时 FCM 收得到、Hermes 上的 Noise 速度、Keystore、Electron 密钥放 IndexedDB 还是系统钥匙串、HTML 交给浏览器后 localStorage 存得住

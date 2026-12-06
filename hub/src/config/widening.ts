@@ -157,6 +157,10 @@ export function widening(file: string, before: unknown, after: unknown): string[
     // 06 「开关」: each switch opens something to the outside
     if (a.relay?.enabled === true && b.relay?.enabled !== true) out.push(`打开了中继${a.relay?.url ? `：${a.relay.url}` : ""}，配对过的设备可以从外网连进来`);
     else if (a.relay?.enabled === true && a.relay?.url !== b.relay?.url) out.push(`中继换了地址：${a.relay?.url ?? "（没填）"}`);
+    // S7-M2: the remote relay is a second public way in, with its own switch
+    const ar: Obj = a.relay?.remote ?? {}, br: Obj = b.relay?.remote ?? {};
+    if (ar.enabled === true && br.enabled !== true) out.push(`打开了远端中继${ar.url ? `：${ar.url}` : ""}，手机等配对过的设备可以经这个公网中继连进来`);
+    else if (ar.enabled === true && ar.url !== br.url) out.push(`远端中继换了地址：${ar.url ?? "（没填）"}`);
     if (a.mcp_open === true && b.mcp_open !== true) out.push("打开了 MCP 入口");
     if (a.mcp_local === true && b.mcp_local !== true && a.mcp_open !== true) out.push("打开了本机 MCP 入口：这台机器上的 agent 可以经 MCP 调它的工具");
     if (a.fcm?.enabled === true && b.fcm?.enabled !== true) out.push("打开了 FCM 推送，通知会经 Google 的推送服务发到手机");

@@ -54,7 +54,7 @@
 
 ### 以后
 
-直连（同一局域网、tailnet）用同一套握手和应用帧，只是不经中继；走哪条路不改变谁能做什么。多个中继以后再说。
+直连（同一局域网、tailnet）用同一套握手和应用帧，只是不经中继；走哪条路不改变谁能做什么。第二个中继见下面「开关」的 `relay.remote`（S7-M2）；更多个以后再说。
 
 ## 主的密钥
 
@@ -123,9 +123,19 @@
 relay:
   enabled: false        # 打开走 widening()，管理通知一句（我定了开，§触6.10）
   url: wss://<中继域名>/v1/hub
+  remote:               # S7-M2：第二个中继，给手机（主在 Mac 上、url 是本机回环中继时）
+    enabled: false      # 默认关；打开、改地址都走 widening()
+    url: wss://<中继域名>/v1/hub
 mcp_open: false         # 反向开放 MCP（02）
 fcm: { enabled: false } # 07
 ```
 
 - `url` 必须以 `/v1/hub` 结尾 ※；配对码里的 `relay` 是把它换成 `/v1/peer` 得来的，客户端再加 `?hub=`。`ws://` 只许回环（同机中继、测试、冒烟）※。
 - 开关在启动时读 ※：改了下次启动生效。`enabled` 但缺 `url` 或 `RELAY_TOKEN` 就不连，记一行。没填 `url` 时出码会被拒（码里没有中继地址）；填了但没开，码照出，提示现在连不上。
+- **第二中继 `relay.remote`**（S7-M2，2026-12-05）：主在 Mac 上时桌面走本机回环中继，手机够不着它；主再连一个 VPS 上的中继给手机。
+  - 一个独立的 `RelayLink`：自己的 WS、自己的 sid 表和会话，两条连接上的设备互不影响（一边断了、删设备只断那台的通道）。设备表只有一张：同一台设备从哪条中继连进来都认。
+  - 自己的开关 `relay.remote.enabled`（默认关；关着时主不往这个地址发起任何连接，有测试）和自己的令牌 `RELAY_REMOTE_TOKEN` ※：`ut up` 每次启动都重写 `RELAY_TOKEN`，共用的话 VPS 上 `relay.yaml` 的 `token_hash` 每次都对不上。它和 `RELAY_TOKEN` 一样算主自己的密钥，客户端改不了，不给插件和 MCP。
+  - 出码按设备类型选中继：`POST /api/v1/devices/invites { role, device? }`，`device: "phone"` 带 `relay.remote.url`；没填就用 `relay.url`，但它是回环地址时拒绝出码（手机连不上）。不带 `device` 或 `desktop` 照旧带 `relay.url`。回执多一个 `relay_kind: "main" | "remote"`；`relay_enabled` 是所选那个中继的开关。`ut pair --phone`、飞书私聊 `/pair phone` 同一条路。
+  - 主不在 VPS 中继上（Mac 睡眠、没开主、开关关了）时，手机照常收到中继的 4404，显示「等主上线」。
+  - `GET /api/v1/status` 的 `relay` 在填了 `relay.remote` 后多一个 `remote: { enabled, connected }`。
+  - VPS 上怎么起、本机怎么开：`deploy/relay/remote-for-phone.md`。

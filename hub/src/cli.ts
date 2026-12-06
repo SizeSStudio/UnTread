@@ -24,7 +24,7 @@ export type Cmd =
   | { cmd: "status" }
   | { cmd: "diagnose"; bundle: boolean; outFile?: string }
   | { cmd: "restore"; file: string; identity: string; force: boolean }
-  | { cmd: "pair"; role: "client" | "node" }
+  | { cmd: "pair"; role: "client" | "node"; phone?: boolean }
   | { cmd: "devices" }
   | { cmd: "devices-rm"; id: string }
   | { cmd: "later"; name: string; wave: string }
@@ -39,7 +39,7 @@ const USAGE = `ut <命令>
   status                                    版本、提交、协议、主公钥指纹、中继、数据库版本
   diagnose [--bundle [路径]]                 离线诊断摘要，或导出已脱敏的诊断包 JSON
   restore <文件> --identity <私钥文件> [--force]  从备份恢复到 $UT_HOME（hub 要先停）
-  pair [--node]                             配对码（二维码 + 链接，10 分钟、用一次）
+  pair [--node | --phone]                   配对码（二维码 + 链接，10 分钟、用一次）；--phone 带远端中继地址
   devices [rm <id>]                         列出设备；删一台（id 前 6 位以上）
   chat                                      W3
   upgrade --ref <sha>                       W4
@@ -123,8 +123,8 @@ export function parseArgs(argv: string[]): Cmd {
     return { cmd: "restore", file, identity, force };
   }
   if (cmd === "pair") {
-    if (rest.length > 1 || rest.some((a) => a !== "--node")) throw new Usage("pair 只认 --node");
-    return { cmd: "pair", role: rest.length ? "node" : "client" };
+    if (rest.length > 1 || rest.some((a) => a !== "--node" && a !== "--phone")) throw new Usage("pair 只认 --node 或 --phone");
+    return rest[0] === "--phone" ? { cmd: "pair", role: "client", phone: true } : { cmd: "pair", role: rest.length ? "node" : "client" };
   }
   if (cmd === "devices") {
     if (!rest.length) return { cmd: "devices" };
@@ -215,6 +215,7 @@ export async function run(argv: string[], out: Print = (s) => process.stdout.wri
           `主公钥    ${s.hub_key_fingerprint ? shortFingerprint(s.hub_key_fingerprint) : "还没有"}`,
           ...(s.hub_pk ? [`          relay.yaml 的 hub_pk: ${s.hub_pk}（公钥，不是秘密）`] : []),
           `中继      ${!s.relay ? "?" : !s.relay.enabled ? "关（console.yaml relay.enabled）" : s.relay.connected ? "开，已连上" : "开，没连上"}`,
+          ...(s.relay?.remote?.enabled ? [`远端中继  ${s.relay.remote.connected ? "开，已连上" : "开，没连上"}`] : []),
           `启动于    ${new Date(Number(s.started_at)).toISOString()}`,
           `数据库    v${s.db_version}`,
         ].join("\n"));
@@ -248,7 +249,7 @@ export async function run(argv: string[], out: Print = (s) => process.stdout.wri
       return 0;
     }
     case "pair": {
-      const r = await admin(err, "POST", "/api/v1/devices/invites", { role: c.role });
+      const r = await admin(err, "POST", "/api/v1/devices/invites", { role: c.role, ...(c.phone ? { device: "phone" } : {}) });
       if (!r) return 1;
       const inv = r as InviteRes;
       const link = `${UT_PAIR_LINK_PREFIX}${inv.code}`;
@@ -256,7 +257,7 @@ export async function run(argv: string[], out: Print = (s) => process.stdout.wri
       out(renderUnicodeCompact(link, { border: 2 }));
       out(link);
       out(`\n${c.role === "node" ? "节点：ut-node pair '<链接>'。" : "用 UnTread 桌面端或 App 扫码，或直接粘贴链接。"}10 分钟内有效（到 ${new Date(inv.expires).toLocaleString()}），只能用一次。`);
-      if (!inv.relay_enabled) out("注意：中继还没开（console.yaml relay.enabled），现在用这个码连不上。");
+      if (!inv.relay_enabled) out(`注意：中继还没开（console.yaml ${inv.relay_kind === "remote" ? "relay.remote.enabled" : "relay.enabled"}），现在用这个码连不上。`);
       return 0;
     }
     case "devices": {

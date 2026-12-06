@@ -1,0 +1,123 @@
+appId: app.sbot.client
+# E7-10 批注回任务：任务时间线里点开 md → 「批注」→ 点一段引用 → 写批注发送 → 作为我的插话发回这个任务，
+# 测试台的节点收到的插话里有文件、引用和批注。
+name: E7-10-annotate
+---
+- runFlow: common/home.yaml
+- runScript:
+    file: scripts/bench.js
+    env:
+      ROUTE: /files-task
+- evalScript: ${output.task = output.bench.task}
+- extendedWaitUntil:
+    visible:
+      text: 虚构任务：整理本周周报
+    timeout: 20000
+# a long conversation may still be moving when the row is found (a tap on a moving list only stops it):
+# tap again until the next screen shows
+- repeat:
+    times: 4
+    while:
+      notVisible:
+        id: task
+    commands:
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - tapOn:
+          id: task-card
+          optional: true
+      - extendedWaitUntil:
+          visible:
+            id: task
+          timeout: 4000
+          optional: true
+- extendedWaitUntil:
+    visible:
+      id: task
+    timeout: 15000
+- extendedWaitUntil:
+    visible:
+      id: tool-file-open
+      text: 查看 notes.md
+    timeout: 20000
+# a long conversation may still be moving when the row is found (a tap on a moving list only stops it):
+# tap again until the next screen shows
+- repeat:
+    times: 4
+    while:
+      notVisible:
+        id: file-markdown
+    commands:
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - tapOn:
+          id: tool-file-open
+          text: 查看 notes.md
+          optional: true
+      - extendedWaitUntil:
+          visible:
+            id: file-markdown
+          timeout: 4000
+          optional: true
+- extendedWaitUntil:
+    visible:
+      id: file-markdown
+    timeout: 15000
+- tapOn:
+    id: file-annotate
+- tapOn:
+    text: .*用来测试点段落引用.*
+- assertVisible:
+    id: annotate-anchor
+    text: .*引用：「本周完成了看文件的演示稿.*
+# the bar moves up when the quote lands and again when the keyboard opens; a tap mid-move leaves the field unfocused
+# and the text goes nowhere: type until 「发送批注」 is enabled. (No hideKeyboard: on Android it presses back, which can
+# close the viewer; the bar sits above the keyboard, KeyboardRoom.)
+- repeat:
+    times: 4
+    while:
+      notVisible:
+        id: annotate-send
+        enabled: true
+    commands:
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - tapOn:
+          id: annotate-input
+      - waitForAnimationToEnd:
+          timeout: 3000
+      - eraseText: 20
+      - inputText: 这段改成按周写
+- assertVisible:
+    id: annotate-input
+    text: 这段改成按周写
+- takeScreenshot: E7-10-annotate
+- tapOn:
+    id: annotate-send
+- extendedWaitUntil:
+    visible:
+      id: annotate-result
+      text: 已发到任务.*
+    timeout: 15000
+- runScript:
+    file: scripts/steers.js
+- takeScreenshot: E7-10-sent
+- tapOn:
+    id: file-back
+# my 批注 is in the task's own thread as what I said
+- extendedWaitUntil:
+    visible:
+      id: input-text
+      text: .*【批注】.*
+    timeout: 15000
+# leave the task page for the main chat (the next flow starts from the 对话 tab, which the task page has no bar for);
+# back only while not there, so it never backs out of the app
+- repeat:
+    times: 3
+    while:
+      notVisible:
+        id: first-screen
+    commands:
+      - back
+      - waitForAnimationToEnd:
+          timeout: 3000

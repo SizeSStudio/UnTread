@@ -10,7 +10,7 @@
 - `clients/` 可以用框架和构建：依赖尽量少、锁版本、`npm ci --ignore-scripts`；构建只在 CI 和本机，不在服务器上跑；产物里不嵌实例地址。
 - 整体重写在新目录 `protocol/`、`hub/`、`node/`、`relay/`、`clients/`（`docs/tech/`）；`core/` 冻结，只修线上故障，W7 切换后删。
 - 依赖方向：`hub/`、`node/`、`relay/`、`clients/` 只 import `protocol/`，彼此不 import；`relay/` 只 import `protocol/envelope.ts`；`core/` 和新目录互不 import（`scripts/import-check.ts` 查）。`/api/v1`、`/node/v1` 内协议只做加法（`scripts/protocol-check.ts` 查）。
-- 客户端主壳（`ut-app://`）把 agent 输出、消息、邮件、diff 都当不可信内容：不渲染原始 HTML，不加载远程资源；agent 产出的 HTML 制品与内嵌生成式 Widget 仅在无 `preload`、无 IPC、跨源隔离的 `ut-artifact://` 沙箱 iframe 中渲染（默认联网、可按件切离线 CSP，DESIGN §触6.3 D14）。
+- 客户端主壳（`ut-app://`）把 agent 输出、消息、邮件、diff 都当不可信内容：不渲染原始 HTML，不加载远程资源。仅有的两项我拍板放开（2026-12-06）：① 桌面端 agent 产出的 HTML 制品与内嵌生成式 Widget 仅在无 `preload`、无 IPC、跨源隔离的 `ut-artifact://` 沙箱 iframe 中渲染（默认联网、可按件切离线 CSP，DESIGN §触6.3 D14）；② 安卓上我点开的 HTML 文件在单独一页的 WebView 中打开（无 JS 桥、无文件访问、按文件隔离源，见 design/08 §触6.4「看文件」）。
 - 注释写“为什么”，简短。
 
 ## 流程

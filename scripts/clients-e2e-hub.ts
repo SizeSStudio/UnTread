@@ -40,8 +40,10 @@ import { loadAll, useConfigDir } from "../hub/src/config/load.ts";
 import { refreshKnown } from "../hub/src/tools/redact.ts";
 import { setAdminSink } from "../hub/src/notify.ts";
 import { refreshAgyDetection } from "../hub/src/runner/agy-acp.ts";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { crc32, deflateSync } from "node:zlib";
 import { Dispatcher } from "../hub/src/dispatch.ts";
 import { callTool, toolNamed } from "../hub/src/tools/registry.ts";
 import { registerTaskTools, setTaskRuntime } from "../hub/src/tools/tasks.ts";
@@ -152,6 +154,43 @@ linkUp();
 const until = async (f: () => boolean) => { while (!f()) await new Promise((r) => setTimeout(r, 10)); };
 await until(() => link!.connected);
 
+/** A PNG drawn here (no image library): two colour bands and a white square, so a zoom and a tapped point show. */
+function demoPng(w: number, hgt: number): Buffer {
+  const raw = Buffer.alloc((w * 3 + 1) * hgt);
+  for (let y = 0; y < hgt; y++) {
+    raw[y * (w * 3 + 1)] = 0;
+    for (let x = 0; x < w; x++) {
+      const sq = Math.abs(x - w / 2) < w / 8 && Math.abs(y - hgt / 2) < hgt / 8;
+      const [r, g, b] = sq ? [255, 255, 255] : y < hgt / 2 ? [40, 90, 200] : [240, 140, 40];
+      raw.set([r, g, b], y * (w * 3 + 1) + 1 + x * 3);
+    }
+  }
+  const chunk = (type: string, data: Buffer) => {
+    const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+    const td = Buffer.concat([Buffer.from(type, "latin1"), data]);
+    const crc = Buffer.alloc(4); crc.writeUInt32BE(crc32(td) >>> 0);
+    return Buffer.concat([len, td, crc]);
+  };
+  const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(hgt, 4); ihdr.set([8, 2, 0, 0, 0], 8);
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", ihdr), chunk("IDAT", deflateSync(raw)), chunk("IEND", Buffer.alloc(0))]);
+}
+
+let files: Record<string, string> | null = null;
+function demoFiles(): Record<string, string> {
+  if (files) return files;
+  const dir = mkdtempSync(join(tmpdir(), "ut-e2e-files-"));
+  const f = { dir, png: join(dir, "shot.png"), md: join(dir, "notes.md"), html: join(dir, "page.html"), txt: join(dir, "log.txt") };
+  writeFileSync(f.png, demoPng(320, 200));
+  writeFileSync(f.md, "# 虚构周报（测试用）\n\n本周完成了看文件的演示稿，这一段用来测试点段落引用。\n\n![截图](shot.png)\n\n另见 [演示网页](page.html)。\n");
+  writeFileSync(f.html, `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>虚构仪表盘</title>
+<h1>虚构仪表盘</h1><p id="js">脚本没运行</p>
+<script>const n = Number(localStorage.getItem("opens") || 0) + 1; localStorage.setItem("opens", String(n)); document.getElementById("js").textContent = "脚本已运行，第 " + n + " 次打开";</script>
+`);
+  writeFileSync(f.txt, "第一段：虚构的运行日志。\n\n第二段：一切正常。\n");
+  files = f;
+  return f;
+}
+
 type Ctl = { id: number; cmd: string; [k: string]: unknown };
 const say = (v: unknown) => process.stdout.write(JSON.stringify(v) + "\n");
 
@@ -249,6 +288,16 @@ async function control(c: Ctl): Promise<object> {
       const t = engine.start({ goal: String(c.goal), node: "local", agent: String(c.agent ?? "claude"), ...(c.repo ? { repo: String(c.repo) } : {}), ...(c.origin_lane ? { origin_lane: String(c.origin_lane) } : {}) });
       api.pump.kick();
       return { task: String(t.id) };
+    }
+    /** 看文件 (08 §触6.4): fictional files in a fresh dir under the system temp dir (an allowed root of local-file) */
+    case "files": return demoFiles();
+    /** a finished tool call naming files (its args), as a coding agent's Write would leave it */
+    case "tool_file": {
+      const args = (c.args ?? {}) as Record<string, unknown>;
+      const item = itemStart(db, h.blobs, { lane: String(c.lane), run_id: String(c.run), kind: "tool", name: String(c.name ?? "Write"), call_id: `call_${randomBytes(3).toString("hex")}`, body: { args }, status: "running" });
+      itemEnd(db, h.blobs, item, "done", { args, result: "ok" });
+      api.pump.kick();
+      return { item };
     }
     case "state": return {
       online: link?.connected ?? false,

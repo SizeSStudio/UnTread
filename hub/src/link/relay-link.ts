@@ -1,6 +1,7 @@
 // The hub's side of the relay (docs/tech/03 「link」, 06): one registered WS to wss://…/v1/hub carrying every
 // session, multiplexed by sid. Reconnects with 1, 2, 5, 10, 30 s backoff. Off unless console.yaml relay.enabled;
-// main.ts decides that. The relay is untrusted: a malformed envelope or an unknown sid is dropped, never trusted.
+// main.ts decides that. S7-M2: the hub may hold a second one to a remote relay (relay.remote) — a separate instance
+// with its own sid space and sessions, so the two never see each other's devices. The relay is untrusted: a malformed envelope or an unknown sid is dropped, never trusted.
 import { WebSocket, type RawData } from "ws";
 import { CLOSE, DATA, ENVELOPE_MAX, OPEN, decodeEnvelope, encodeEnvelope, jsonPayload, readJsonPayload } from "../../../protocol/envelope.ts";
 import type { Db } from "../db/db.ts";
@@ -18,7 +19,9 @@ export type RelayLinkOpts = {
   db: Db; hubKey: HubKey; handle: Handler;
   /** a channel ended (the api drops its streams) */
   closed?(conn: Conn): void;
-  url: string;                      // console.yaml relay.url (…/v1/hub)
+  url: string;                      // console.yaml relay.url or relay.remote.url (…/v1/hub)
+  /** "main" | "remote" (S7-M2): only for the log, so two links' lines can be told apart */
+  label?: string;
   token: string;                    // RELAY_TOKEN from secrets.env; sent as a header, never logged
   onPaired?(p: Paired): void;
   onNewIp?(deviceId: string, ipMasked: string): void;
@@ -74,14 +77,14 @@ export class RelayLink {
     ws.on("open", () => {
       this.#attempt = 0;
       this.connected = true;
-      log("link", "registered with the relay");
+      log("link", "registered with the relay", { relay: this.#o.label ?? "main" });
     });
     ws.on("unexpected-response", (_req, res) => {
       // 401: relay.yaml doesn't list this key with this token; 429/403: the relay is protecting itself
-      log("link", "relay refused registration", { status: res.statusCode });
+      log("link", "relay refused registration", { relay: this.#o.label ?? "main", status: res.statusCode });
       ws.terminate();
     });
-    ws.on("error", (e) => log("link", "relay connection error", { err: String((e as NodeJS.ErrnoException).code ?? "").slice(0, 40) }));
+    ws.on("error", (e) => log("link", "relay connection error", { relay: this.#o.label ?? "main", err: String((e as NodeJS.ErrnoException).code ?? "").slice(0, 40) }));
     ws.on("close", () => {
       if (this.#ws === ws) this.#ws = undefined;
       const was = this.connected;
@@ -90,7 +93,7 @@ export class RelayLink {
       for (const s of this.#sessions.values()) s.gone();
       this.#sessions.clear();
       this.#byDevice.clear();
-      if (was) log("link", "relay connection lost");
+      if (was) log("link", "relay connection lost", { relay: this.#o.label ?? "main" });
       if (this.#stopped) return;
       const wait = BACKOFF_S[Math.min(this.#attempt++, BACKOFF_S.length - 1)]! * 1000;
       this.#timer = setTimeout(() => this.#connect(), wait);

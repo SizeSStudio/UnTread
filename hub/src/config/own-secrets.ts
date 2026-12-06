@@ -6,6 +6,7 @@ export const CORE_OWN_SECRETS: ReadonlySet<string> = new Set([
   "FEISHU_APP_ID",
   "FEISHU_APP_SECRET",
   "RELAY_TOKEN",
+  "RELAY_REMOTE_TOKEN",
 ]);
 
 /** Collect all secret names owned by the Hub itself (core credentials + all configured model endpoint key_refs). */

@@ -16,6 +16,24 @@
   - 事项扩展可选 `board_stage`（`triage|active|waiting|review|paused|done`，`PATCH /api/v1/matters/:id/stage`）；知识库新增 `kb_claim_governance` 与 `/api/v1/memory/kb-board` / `kb-claim-stage` 看板治理；新增 `/api/v1/search`、`/api/v1/workspace/{files,file}`、`/api/v1/diagnostics/{overview,logs,problems,bundle}`、`/api/v1/mcp/test` 及 `/api/v1/threads/:id/{context,compact}`。
   - 数据库升级至 `v6.sql`（全部 `STRICT`）；`migrate.ts` 在对已有文件库执行待跑迁移前自动尽力做 `VACUUM INTO` 快照（`pre-migrate-v<from>-<ts>.db`，保留最新 3 份）；新增 `scripts/check-migrations-frozen.sh` 并接入 `.github/workflows/check.yml` 防止已发版 SQL 迁移被篡改。
 
+### 安卓上直接看截图、md、html 并批注；agent 的 HTML 改在 App 里开（D14 改，2026-12-06）
+更新 §触6.3「agent 做的 HTML」、§触6.4（「不落盘」的例外，新增「看文件」）、§触6.8 XSS 一行、§触6.10 D14、「照旧」：
+- **缘由**：我说「后面哪怕远程看，各种截图呀，md 文件呀，html 呀肯定是要可以在安卓上直接看和审阅的呀」。原来本机图片只有桌面能显示，md、txt 路径点不开，agent 做的 HTML 按 D14 只交给系统浏览器、安卓上还没接上。
+- **改成**：主加只读 `GET /api/v1/local-file`（md、markdown、html、htm、txt 和图片；防线照 `local-image`，#240）；`clients/shared/src/files/` 认路径、按 sha 拉取与缓存、拼批注（#241）；安卓 App 加查看页 `/file`：图片全屏缩放，md 阅读页（相对图片照显、相对链接接着看），txt 分段，HTML 在 App 内 WebView 打开，「用浏览器打开」留作第二条路。回复里的本机图片出缩略图，路径、行内代码里的路径、工具调用的 `file_path` 都能点开。
+- **D14 改了什么**：从「不在 App 里渲染」改为「不内嵌在回答里，安卓上单独一页用 WebView 开」。WebView 开 JS 和按文件隔离的 localStorage，不给 JS 桥、不许读 `file://` / `content://`、不许弹窗和混合内容；页面里的绝对 `https` 资源（CDN）照浏览器那样加载，跳出这一页经外链确认交给浏览器。这放宽了「agent 输出不加载远程资源」，只对我点开的 HTML 文件，是我这次明说的。桌面不变。
+- **批注**：md、txt 点段落引用，图片点位置记相对坐标，HTML 整页；作为我的一条普通消息经插话 / 发消息发回来源任务或对话。不新增审批类型，不放宽闸门。
+- **落盘**：看过的文件按 sha 存 App 私有缓存（14 天、200 MB），断线能开；`personal` 对话里的只放内存，硬规则不变。
+- **没做**：任务跑在远端节点时那台机器上的文件读不到（节点 `fs/read` 本来就拒远端），页面写「文件在 <节点> 上，暂不能远程读」；超过上限的文件只说太大；HTML 的相对资源不加载。
+- **设备权限**：App 新增原生依赖 `react-native-webview`、`expo-file-system`（不加新的系统权限）。
+
+### 第二中继：主同时连本机回环中继和 VPS 中继，给手机用（S7-M2，2026-12-05）
+更新 §触6.7、`tech/06-relay.md`「开关」：
+- **`console.yaml` 加 `relay.remote { enabled, url }`**（`hub/src/config/{schemas,load,form-specs,widening}.ts`）：第二个中继，地址规则同 `relay.url`；默认关，打开或改地址算放宽。令牌单独一个 `RELAY_REMOTE_TOKEN`（`ut up` 每次重写 `RELAY_TOKEN`，不能共用），和 `RELAY_TOKEN` 一样客户端改不了、不给插件和 MCP（`own-secrets.ts`、`schemas.ts`、`secrets-edit.ts`）。
+- **主开第二条 `RelayLink`**（`hub/src/main.ts` 中继启动段、`hub/src/link/{service,relay-link}.ts`）：独立的 WS、sid 表和会话；`online`、删设备、关机对两条都做。开关关着时不发起任何连接（`hub/test/link-remote-off.test.ts`）；两条同时在线时各自的设备互不影响、主不在远端中继上时手机收 4404（`hub/test/link-two-relays.test.ts`）。
+- **配对码按设备类型带中继地址**：协议纯加法 `InviteReq.device?: "desktop" | "phone"`、`InviteRes.relay_kind?`、`StatusRes.relay.remote?`；`ut pair --phone`、飞书私聊 `/pair phone`。手机码优先带远端中继，没有就用不是回环的主中继，否则拒绝出码。
+- **部署说明** `deploy/relay/remote-for-phone.md`：VPS 上起只转密文的中继、公网入口、本机打开开关、手机重新配对，全部由我手动做。
+- 动到设备配对和公网入口；默认关，不放宽任何权限。客户端「加一台」还没有选「手机」的入口（`clients/` 另一条线在改），在那之前用 `ut pair --phone` 或 `/pair phone`。
+
 ### 设置 › 主节点 › 加一台：分电脑和手机，手机要远端中继（S5，2026-12-05）
 更新 §触6.7「配对」：
 - **缘由**：设置里只有 VPS 常驻时才有「邀请新设备」，出的码带桌面用的中继；主在 Mac 上时那是回环地址，手机连不上。S7-M2（#211）给主加了给手机用的远端中继，但旧主会把 `device` 字段静默丢掉，照样回一个带回环中继的码。

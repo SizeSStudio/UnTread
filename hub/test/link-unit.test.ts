@@ -11,7 +11,7 @@ import { b64u, decodePairCode, deviceIdOf, encodePairLink, fromB64u, type PairCo
 import { authorize, roleCheck } from "../src/link/roles.ts";
 import { hubKeyPath, loadOrCreateHubKey } from "../src/link/keys.ts";
 import { createInvite, redeemInvite, INVITE_MS } from "../src/link/pairing.ts";
-import { peerUrlOf } from "../src/link/service.ts";
+import { LinkError, peerUrlOf, relayForInvite } from "../src/link/service.ts";
 import { openDb } from "../src/db/db.ts";
 
 useCrypto({ aead: nodeAead, dh: nodeDh });
@@ -100,4 +100,18 @@ test("redeemInvite: once, in time, the right role, a new key; a failure is audit
     assert.equal(db.one<{ n: number }>("SELECT COUNT(*) AS n FROM device_audit WHERE action = 'pair_failed'")!.n, 5);
     assert.equal(db.one<{ n: number }>("SELECT COUNT(*) AS n FROM devices")!.n, 2);
   } finally { db.close(); }
+});
+
+test("S7-M2 relayForInvite: a phone gets the remote relay, else a reachable main one, never a loopback one", () => {
+  const conf = (url?: string, remote?: string, enabled = false, remoteOn = false) => ({ enabled, url, remote: { enabled: remoteOn, url: remote } });
+  const loop = "ws://127.0.0.1:7840/v1/hub", vps = "wss://relay.example.com/v1/hub";
+  assert.deepEqual(relayForInvite(conf(loop, vps, true, false), "phone"), { url: "wss://relay.example.com/v1/peer", enabled: false, kind: "remote" });
+  assert.deepEqual(relayForInvite(conf(loop, vps, true, true), "phone"), { url: "wss://relay.example.com/v1/peer", enabled: true, kind: "remote" });
+  assert.deepEqual(relayForInvite(conf(loop, vps, true, true)), { url: "ws://127.0.0.1:7840/v1/peer", enabled: true, kind: "main" }, "no device: main, as before");
+  assert.deepEqual(relayForInvite(conf(loop, vps, true, true), "desktop"), { url: "ws://127.0.0.1:7840/v1/peer", enabled: true, kind: "main" });
+  // a hub on a server: its only relay is public, so the phone uses it
+  assert.deepEqual(relayForInvite(conf(vps, undefined, true), "phone"), { url: "wss://relay.example.com/v1/peer", enabled: true, kind: "main" });
+  for (const l of [loop, "ws://localhost:7840/v1/hub", "ws://[::1]:7840/v1/hub"]) assert.throws(() => relayForInvite(conf(l, undefined, true), "phone"), LinkError, l);
+  assert.throws(() => relayForInvite(conf(undefined, undefined), "phone"), LinkError);
+  assert.throws(() => relayForInvite(conf(undefined, vps)), LinkError, "the main relay still needs its url for a desktop code");
 });

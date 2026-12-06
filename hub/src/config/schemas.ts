@@ -36,7 +36,7 @@ export const MCP_CONFLICT_POLICIES = ["untread", "native"] as const;
 /** Reserved built-in bridge names that user entries must not shadow (case-insensitive) */
 export const RESERVED_MCP_IDS = new Set(["untread", "ut", "sbot", "untread-kb", "ut-kb", "sbot-kb"]);
 /** Core link/channel secrets statically refused at schema time (runtime also enforces full ownSecrets() incl. model key_refs) */
-export const FORBIDDEN_MCP_SECRETS = new Set(["RELAY_TOKEN", "FEISHU_APP_ID", "FEISHU_APP_SECRET", "FCM_PRIVATE_KEY"]);
+export const FORBIDDEN_MCP_SECRETS = new Set(["RELAY_TOKEN", "RELAY_REMOTE_TOKEN", "FEISHU_APP_ID", "FEISHU_APP_SECRET", "FCM_PRIVATE_KEY"]);
 export const MCP_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/i;
 
 const envVarName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]{0,63}$/, "合法环境变量名（字母或下划线开头）");
@@ -137,6 +137,8 @@ const measure = z.object({
   stuck_minutes: z.number().min(1).optional(), tidy_wait_minutes: z.number().min(0).optional(),
 }).passthrough();
 
+// wss:// to a host; plain ws:// only to loopback (a relay on the same machine, tests and smoke) ※
+const relayHubUrl = z.string().regex(/^(wss:\/\/[^\s/]+|ws:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?)\/\S*\/hub$/, "wss://主机名/…/v1/hub");
 const outlet = z.string().regex(/^(client|[a-z][a-z0-9_-]*(:[A-Za-z0-9_:.-]+)?)$/, "client 或 渠道[:目标]，比如 feishu:dm");
 
 export const SCHEMAS: Record<string, z.ZodType> = {
@@ -219,8 +221,12 @@ export const SCHEMAS: Record<string, z.ZodType> = {
   "repos.yaml": z.record(z.string(), z.object({ url: z.string().min(1), branch: z.string().optional() }).passthrough()).nullable(),
   // 06 「开关」: every switch here opens something to the outside, so all default off and turning one on is a widening
   "console.yaml": z.object({
-    // wss:// to a host; plain ws:// only to loopback (a relay on the same machine, tests and smoke) ※
-    relay: z.object({ enabled: z.boolean().optional(), url: z.string().regex(/^(wss:\/\/[^\s/]+|ws:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?)\/\S*\/hub$/, "wss://主机名/…/v1/hub").optional() }).passthrough().optional(),
+    relay: z.object({
+      enabled: z.boolean().optional(), url: relayHubUrl.optional(),
+      // S7-M2: a second relay the hub also registers with (a VPS one for the phone while `url` is the loopback one);
+      // its own switch, own token (RELAY_REMOTE_TOKEN), off by default. Turning it on is a widening.
+      remote: z.object({ enabled: z.boolean().optional(), url: relayHubUrl.optional() }).passthrough().optional(),
+    }).passthrough().optional(),
     mcp_open: z.boolean().optional(),
     // #94: only the node on the hub's own machine may call the MCP ad hoc (system column, like a task); remote nodes still need mcp_open
     mcp_local: z.boolean().optional(),

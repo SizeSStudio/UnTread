@@ -42,12 +42,12 @@ function ctl(cmd: string, args: Record<string, unknown> = {}, ms = 15_000): Prom
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 /** A main-conversation reply streamed in a few deltas, then the final message (what a run would do). */
-async function reply(text: string) {
-  const { run } = await ctl('run', { lane: MAIN })
+async function reply(text: string, lane = MAIN) {
+  const { run } = await ctl('run', { lane })
   const parts = text.match(/.{1,4}/gsu) ?? [text]
   let sofar = ''
-  for (const p of parts) { sofar += p; await ctl('delta', { run, lane: MAIN, text: p }); await sleep(60) }
-  await ctl('message', { run, lane: MAIN, text: sofar })
+  for (const p of parts) { sofar += p; await ctl('delta', { run, lane, text: p }); await sleep(60) }
+  await ctl('message', { run, lane, text: sofar })
   await ctl('end_run', { run })
   return { run }
 }
@@ -62,6 +62,31 @@ async function invite() {
 const port = await relayPort
 try { execFileSync(ADB, ['reverse', `tcp:${port}`, `tcp:${port}`], { stdio: 'ignore' }) }
 catch { console.error(`bench: adb reverse tcp:${port} failed; is an emulator up?`) }
+
+/**
+ * 看文件 (E7-7…E7-10): fictional files on this machine, and a reply in `lane` that points at them the ways an agent
+ * does — a markdown picture, a markdown link, a path in inline code — plus finished Writes naming the md and html
+ * files. (Links inside a paragraph are spans of one TextView on Android, which Maestro can't target; the flows open
+ * md and html from the Write rows, the paragraph links were checked by hand.)
+ */
+async function filesReply(lane: string) {
+  const f = await ctl('files') as Record<string, string>
+  const { run } = await ctl('run', { lane })
+  await ctl('tool_file', { lane, run, name: 'Write', args: { file_path: f.md } })
+  await ctl('tool_file', { lane, run, name: 'Write', args: { file_path: f.html } })
+  await ctl('message', { run, lane, text: `截图在这里：\n\n![截图](${f.png})\n\n周报写好了：[notes.md](${f.md})，演示网页在 \`${f.html}\`。` })
+  await ctl('end_run', { run })
+  return f
+}
+
+/** a task on the fake node, started from the main conversation, whose own thread has the files reply */
+async function filesTask() {
+  await ctl('node_hello')
+  const { task } = await ctl('task_start', { goal: '虚构任务：整理本周周报', origin_lane: MAIN }) as { task: string }
+  await sleep(500)
+  const f = await filesReply(`task:${task}`)
+  return { task, ...f }
+}
 
 type Body = Record<string, unknown>
 const routes: Record<string, (b: Body) => Promise<unknown>> = {
@@ -80,6 +105,13 @@ const routes: Record<string, (b: Body) => Promise<unknown>> = {
     draft: String(b.draft ?? '周四上午十点可以，到时见。'),
   }),
   '/offline': (b) => ctl('offline', { on: b.on !== false }),
+  '/files': (b) => filesReply(String(b.lane ?? MAIN)),
+  '/files-task': () => filesTask(),
+  // what the hub passed down to the node as 插话 (the 批注 flow checks its text)
+  '/steers': async () => {
+    const r = await ctl('node_sent', { re: 'steer$' }) as { got: { body: { text?: string } }[] }
+    return { texts: r.got.map((g) => String(g.body?.text ?? '')) }
+  },
   '/state': () => ctl('state'),
   '/ctl': (b) => ctl(String(b.cmd), b),
 }

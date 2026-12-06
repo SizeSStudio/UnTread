@@ -307,6 +307,10 @@ export const FORM_SPECS: Record<string, FormSpec> = {
       { title: "中继", fields: [group("relay", "中继", "配对过的设备经中继从外网连进来，内容端到端加密，中继看不到。", [
         bool("enabled", "用中继", "默认关。", { default: false, widen: { when: "on", note: "配对过的设备可以从外网连进来。" } }),
         text("url", "地址", "wss:// 加主机名和路径，以 /v1/hub 结尾。", { placeholder: "wss://relay.example.com/v1/hub", widen: { when: "change", note: "设备改从这个中继连进来。" } }),
+        group("remote", "远端中继（给手机）", "主同时再连一个公网上的中继（比如 VPS 上的），上面那个留给本机桌面。给手机出的配对码带这个地址。令牌在 secrets.env 的 RELAY_REMOTE_TOKEN，只能在这台机器上改。改了下次启动生效。", [
+          bool("enabled", "用远端中继", "默认关。关着时主不往这个地址发起任何连接。", { default: false, widen: { when: "on", note: "手机等配对过的设备可以经这个公网中继连进来。" } }),
+          text("url", "地址", "wss:// 加主机名和路径，以 /v1/hub 结尾。", { placeholder: "wss://relay.example.com/v1/hub", widen: { when: "change", note: "手机改从这个中继连进来。" } }),
+        ]),
       ])] },
       { title: "其他", fields: [
         bool("mcp_local", "本机 MCP 入口", "只让这台机器上的节点（本机的 Antigravity、Claude Code、Codex 经 ut-node mcp）直接调它的工具，按定时任务那一列给权限（看不到 self/，对外发照样走审批卡）。别的机器不受影响。默认关。", { default: false, widen: { when: "on", note: "本机的其他 agent 可以经 MCP 调它的工具。" } }),
