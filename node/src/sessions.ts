@@ -60,10 +60,13 @@ export interface SessionDeps {
   /** something the hub sees in status changed (quota, draining) */
   onStatus(): void;
   log(msg: string, f?: Record<string, unknown>): void;
+  /** Retry backoff schedule (ms) when POST /node/v1/permissions hits a transient error/non-200. */
+  permRetryMs?: number[];
 }
 
 const TEXT_MS = 80;
 const DIFF_INLINE = 16 * 1024;
+const PERM_RETRY_MS = [1_000, 2_000, 5_000, 10_000, 30_000];
 
 /** The agent's environment: ours without the node's own variables or an outer agent session's markers. */
 export function childEnv(env = process.env): Record<string, string> {
@@ -84,8 +87,13 @@ export class Sessions {
   readonly #file: string;
   readonly outbox: Outbox;
   #seqs: Record<string, number> = {};
-  /** permissions the hub hasn't got yet (it was away): sent again after the next hello */
+  /** permissions the hub hasn't got yet (it was away or failed transiently): retried with backoff and after hello */
   readonly #unsent = new Map<string, { s: Sess; r: PermissionRequest }>();
+  readonly #permInFlight = new Set<string>();
+  #permRetryTimer: NodeJS.Timeout | undefined;
+  #permRetryAttempt = 0;
+  #connGen = 0;
+  #closed = false;
   /** session refs currently inside turn() to prevent concurrent #revive/startTurn races (BUG-07) */
   readonly #turnInFlight = new Set<string>();
   /** sessions currently inside createSession/resumeSession so sbot-node mcp tools/list during handshake finds s.key */
@@ -379,6 +387,7 @@ export class Sessions {
     if (!s) return { status: 200, body: { released: true } };
     if (s.live && (s.state === "running" || s.state === "waiting")) return { status: 409, body: { error: s.state === "waiting" ? "它在等你回答，不放" : "这一轮还在跑，不放" } };
     s.unsub?.();
+    if (s.textTimer) { clearTimeout(s.textTimer); s.textTimer = undefined; }
     if (s.live) await this.#adapters.get(s.agent)?.release(ref).catch(() => {});
     s.live = false;
     s.state = "idle";   // the agent keeps the session; the next turn resumes it (hub: task_sessions.proc released)
@@ -400,6 +409,7 @@ export class Sessions {
       const { option_id, text, answers } = b.data;
       await a.respondToPermission(s.ref, requestId, { ...(option_id ? { option_id } : {}), ...(text ? { text } : {}), ...(answers ? { answers } : {}) });
       this.#unsent.delete(requestId);
+      if (!this.#unsent.size) this.#clearPermRetry();
       if (s.state === "waiting" && !a.getPendingPermissions(s.ref).length) { s.state = "running"; this.#save(); }
       return { status: 200, body: { ok: true } };
     }
@@ -411,7 +421,10 @@ export class Sessions {
   async #on(s: Sess, e: AgentEvent) {
     if (e.k === "text") {
       s.text.set(e.item, (s.text.get(e.item) ?? "") + e.delta);
-      s.textTimer ??= setTimeout(() => { s.textTimer = undefined; this.#flushText(s); }, TEXT_MS);
+      if (!s.textTimer) {
+        s.textTimer = setTimeout(() => { s.textTimer = undefined; this.#flushText(s); }, TEXT_MS);
+        s.textTimer.unref();
+      }
       return;
     }
     this.#flushText(s);
@@ -491,17 +504,55 @@ export class Sessions {
     throw new Error("blob upload did not finish");
   }
 
+  #clearPermRetry() {
+    if (this.#permRetryTimer) { clearTimeout(this.#permRetryTimer); this.#permRetryTimer = undefined; }
+    this.#permRetryAttempt = 0;
+  }
+
+  #schedulePermRetry() {
+    if (this.#closed || !this.#unsent.size || !this.#d.online() || this.#permRetryTimer) return;
+    const delays = this.#d.permRetryMs?.length ? this.#d.permRetryMs : PERM_RETRY_MS;
+    const wait = delays[Math.min(this.#permRetryAttempt++, delays.length - 1)]!;
+    this.#permRetryTimer = setTimeout(() => {
+      this.#permRetryTimer = undefined;
+      this.#flushPermissions();
+    }, wait);
+    this.#permRetryTimer.unref();
+  }
+
+  #flushPermissions() {
+    for (const { s, r } of [...this.#unsent.values()]) {
+      const a = this.#adapters.get(s.agent);
+      if (s.live && a?.getPendingPermissions(s.ref).some((x) => x.id === r.id)) void this.#postPermission(s, r);
+      else this.#unsent.delete(r.id);
+    }
+    if (!this.#unsent.size) this.#clearPermRetry();
+  }
+
   async #postPermission(s: Sess, r: PermissionRequest) {
     this.#unsent.set(r.id, { s, r });
-    if (!this.#d.online()) return;
-    let res: { status: number; body?: unknown };
+    if (this.#closed || !this.#d.online() || this.#permInFlight.has(r.id)) return;
+    this.#permInFlight.add(r.id);
+    const gen = this.#connGen;
+    let res: { status: number; body?: unknown } | undefined;
     try {
       res = await this.#d.request("POST", "/node/v1/permissions", {
         task_id: s.task_id, attempt: s.attempt, session_ref: s.ref, request_id: r.id, kind: r.kind, title: r.title, detail: r.detail, options: r.options,
       });
-    } catch { return; }   // the hub went away: sent again after the next hello
-    if (res.status !== 200) return;
+    } catch {
+      res = undefined;
+    } finally {
+      this.#permInFlight.delete(r.id);
+    }
+    if (!res || res.status !== 200) {
+      if (this.#unsent.has(r.id) && this.#d.online() && !this.#closed) {
+        if (gen !== this.#connGen) void this.#postPermission(s, r);
+        else this.#schedulePermRetry();
+      }
+      return;
+    }
     this.#unsent.delete(r.id);
+    if (!this.#unsent.size) this.#clearPermRetry();
     if ((res.body as { stale?: boolean } | undefined)?.stale) {
       // an old attempt: nobody will be asked, so the agent hears no
       const a = this.#adapters.get(s.agent);
@@ -515,15 +566,17 @@ export class Sessions {
 
   /** After a hello: what couldn't reach the hub goes now. */
   reconnected(send: Send) {
+    this.#connGen++;
+    this.#clearPermRetry();
     this.outbox.connect(send);
-    for (const { s, r } of [...this.#unsent.values()]) {
-      const a = this.#adapters.get(s.agent);
-      if (s.live && a?.getPendingPermissions(s.ref).some((x) => x.id === r.id)) void this.#postPermission(s, r);
-      else this.#unsent.delete(r.id);
-    }
+    this.#flushPermissions();
   }
 
-  disconnected() { this.outbox.connect(undefined); }
+  disconnected() {
+    this.#connGen++;
+    this.#clearPermRetry();
+    this.outbox.connect(undefined);
+  }
 
   #exited(ref: string, why: string) {
     const s = this.#byRef.get(ref);
@@ -531,9 +584,11 @@ export class Sessions {
     // the adapter already sent turn_end interrupted if a turn was running; wait for it to go through
     void s.chain.then(() => {
       s.unsub?.();
+      if (s.textTimer) { clearTimeout(s.textTimer); s.textTimer = undefined; }
       s.live = false;
       s.state = s.state === "idle" ? "idle" : "released";
       for (const [id, u] of this.#unsent) if (u.s === s) this.#unsent.delete(id);
+      if (!this.#unsent.size) this.#clearPermRetry();
       this.#save();
       this.#d.log("agent exited", { task: s.task_id, why: why.slice(0, 200) });
     });
@@ -554,7 +609,11 @@ export class Sessions {
 
   /** Everything this node process started stops (SIGTERM). */
   async closeAll() {
+    this.#closed = true;
+    this.#clearPermRetry();
+    this.outbox.close();
     for (const s of this.#byRef.values()) {
+      if (s.textTimer) { clearTimeout(s.textTimer); s.textTimer = undefined; }
       if (!s.live) continue;
       s.unsub?.();
       await this.#adapters.get(s.agent)?.release(s.ref).catch(() => {});

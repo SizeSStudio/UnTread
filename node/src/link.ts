@@ -4,7 +4,7 @@
 // Peer and resolve when the connection is gone.
 import { createConnection } from "node:net";
 import { encodeLen, FrameReader } from "../../protocol/lenframe.ts";
-import { finishInitiator, startInitiator, type HubHello, type Transport } from "../../protocol/noise/channel.ts";
+import { finishInitiator, NoiseProtocolError, startInitiator, type HubHello, type Transport } from "../../protocol/noise/channel.ts";
 import { encodeFrame } from "../../protocol/frames.ts";
 import { AUTH_PREFIX, PAIR_PREFIX, b64u, fromB64u, signedBytes } from "../../protocol/pair.ts";
 import { PROTOCOL } from "../../protocol/version.ts";
@@ -12,6 +12,7 @@ import { Peer, type Serve } from "./peer.ts";
 
 export type Logger = (msg: string, fields?: Record<string, unknown>) => void;
 export type Conn = { peer: Peer; done: Promise<{ code?: number; reason?: string }> };
+export const RELAY_HANDSHAKE_MS = 15_000;
 
 /** hub.sock: resolves once connected (rejects if it can't). */
 export function connectLocal(path: string, serve: Serve): Promise<Conn> {
@@ -41,7 +42,7 @@ export interface Signer { publicKey: Uint8Array; deviceId: string; sign(msg: Uin
  * Node 24's own WebSocket client, so no `ws` dependency on the node.
  */
 export function connectRelay(
-  o: { relay: string; hubPk: string; signer: Signer; pair?: { secret: string; name: string; platform: string } },
+  o: { relay: string; hubPk: string; signer: Signer; pair?: { secret: string; name: string; platform: string }; timeoutMs?: number },
   serve: Serve,
 ): Promise<Conn> {
   return new Promise((resolve, reject) => {
@@ -51,19 +52,46 @@ export function connectRelay(
     let t: Transport | undefined;
     let peer: Peer | undefined;
     let settled = false;
+    let timer: NodeJS.Timeout | undefined;
     let endDone!: (x: { code?: number; reason?: string }) => void;
     const done = new Promise<{ code?: number; reason?: string }>((res) => (endDone = res));
+    const clearTimer = () => { if (timer) { clearTimeout(timer); timer = undefined; } };
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimer();
+      reject(err);
+      try { ws.close(); } catch { /* ignore */ }
+    };
+    const timeoutMs = o.timeoutMs ?? RELAY_HANDSHAKE_MS;
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => fail(new Error("relay 握手超时")), timeoutMs);
+      timer.unref();
+    }
     const sendText = (text: string) => {
       if (!t || ws.readyState !== WebSocket.OPEN) return;
-      for (const piece of t.seal(new TextEncoder().encode(text))) ws.send(piece);
+      let pieces: Uint8Array[];
+      try {
+        pieces = t.seal(new TextEncoder().encode(text));
+      } catch (e) {
+        const err = e instanceof NoiseProtocolError ? e : e instanceof Error ? e : new Error(String(e));
+        if (!settled) { fail(err); return; }
+        try { ws.close(4400, "protocol"); } catch { /* ignore */ }
+        peer?.ended();
+        return;
+      }
+      for (const piece of pieces) {
+        if (ws.readyState !== WebSocket.OPEN) break;
+        ws.send(piece);
+      }
     };
-    ws.addEventListener("open", () => ws.send(message));
+    ws.addEventListener("open", () => { if (!settled) ws.send(message); });
     ws.addEventListener("message", (ev) => {
       const data = new Uint8Array(ev.data as ArrayBuffer);
       if (!t) {
         let hello: HubHello;
         try { const r = finishInitiator(hs, data); t = r.transport; hello = r.hello; }
-        catch (e) { settled = true; reject(e); ws.close(); return; }
+        catch (e) { fail(e instanceof Error ? e : new Error(String(e))); return; }
         const challenge = fromB64u(hello.challenge);
         if (o.pair) {
           const sig = o.signer.sign(signedBytes(PAIR_PREFIX, t.handshakeHash, challenge));
@@ -72,6 +100,8 @@ export function connectRelay(
           const sig = o.signer.sign(signedBytes(AUTH_PREFIX, t.handshakeHash, challenge));
           sendText(encodeFrame({ t: "auth", device_id: o.signer.deviceId, sig: b64u(sig) }));
         }
+        if (settled) return;
+        clearTimer();
         peer = new Peer(sendText, () => ws.close(1000), serve);
         settled = true;
         resolve({ peer, done });
@@ -82,10 +112,16 @@ export function connectRelay(
       if (bytes) peer?.onText(new TextDecoder().decode(bytes));
     });
     ws.addEventListener("close", (ev) => {
+      clearTimer();
+      t?.destroy();
+      t = undefined;
       peer?.ended();
       if (!settled) { settled = true; reject(Object.assign(new Error(`relay closed ${ev.code}`), { code: ev.code })); }
       endDone({ code: ev.code, reason: ev.reason });
     });
-    ws.addEventListener("error", () => { if (!settled) { settled = true; reject(new Error("relay 连不上")); } });
+    ws.addEventListener("error", () => {
+      clearTimer();
+      if (!settled) { settled = true; reject(new Error("relay 连不上")); }
+    });
   });
 }

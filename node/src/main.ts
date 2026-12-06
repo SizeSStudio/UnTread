@@ -1,7 +1,7 @@
 // The node daemon (05 main.ts): connect to the hub (local hub.sock, or the relay with this device's key), say hello
 // with the agents, capabilities and the sessions it still holds, serve the hub's requests, reconnect with 1, 2, 5,
 // 10, 30 s backoff (03). A removed or unknown device (4410 / 4401) stops: it has to be paired again.
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { homedir, platform } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -71,7 +71,7 @@ export function targetOf(env = process.env): Target {
 
 /** stop.exit is set by runNode: stops the agents it started, then exits (SIGTERM). */
 export type Stop = { now: boolean; exit?: (code: number) => Promise<void> };
-export interface NodeOpts { target: Target; stop?: Stop; agents?: Found[]; agentProbes?: AgentProbe[]; env?: NodeJS.ProcessEnv }
+export interface NodeOpts { target: Target; stop?: Stop; agents?: Found[]; agentProbes?: AgentProbe[]; env?: NodeJS.ProcessEnv; helloTimeoutMs?: number; backoffMs?: number[] }
 
 function isPidAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -83,17 +83,57 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+const LOCK_WAIT = new Int32Array(new SharedArrayBuffer(4));
+
 /** Single-instance guard per stateDir so a second daemon (e.g. stray worktree) cannot steal ctl.sock or fight on hub.sock. */
 export function acquireNodeLock(state: string, selfPid = process.pid): () => void {
   const lockFile = join(state, "node.pid");
-  if (existsSync(lockFile)) {
-    const raw = readFileSync(lockFile, "utf8").trim();
+  const maxAttempts = 6;
+  let acquired = false;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let fd: number | undefined;
+    try {
+      fd = openSync(lockFile, "wx", 0o600);
+      try {
+        writeFileSync(fd, `${selfPid}\n`, "utf8");
+      } catch (writeErr) {
+        closeSync(fd);
+        fd = undefined;
+        try { unlinkSync(lockFile); } catch { /* ignore */ }
+        throw writeErr;
+      }
+      acquired = true;
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== "EEXIST") throw e;
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+    let raw: string;
+    try {
+      raw = readFileSync(lockFile, "utf8").trim();
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+      throw e;
+    }
     const existing = Number.parseInt(raw, 10);
     if (Number.isInteger(existing) && existing > 0 && existing !== selfPid && isPidAlive(existing)) {
       throw new Error(`节点状态目录已被运行中的进程占用（PID ${existing}，lock=${lockFile}）`);
     }
+    // Another process may have just created the file with wx and is about to write its PID; wait briefly before reclaiming.
+    if (!raw && attempt < 3) {
+      Atomics.wait(LOCK_WAIT, 0, 0, 20);
+      continue;
+    }
+    try {
+      unlinkSync(lockFile);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
+    }
   }
-  writeFileSync(lockFile, `${selfPid}\n`, { mode: 0o600 });
+  if (!acquired) {
+    throw new Error(`节点状态目录已被占用（lock=${lockFile}）`);
+  }
   let released = false;
   return () => {
     if (released) return;
@@ -140,11 +180,14 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
     mcpCommand: { command: process.execPath, args: [CLI, "mcp"], ctl: ctlPath(state) },
     request, online: () => !!peer && !peer.closed && helloOk, helloTools: () => tools, log,
     onStatus: () => {
-      statusTimer ??= setTimeout(() => {
-        statusTimer = undefined;
-        if (!peer || !helloOk) return;
-        void request("POST", "/node/v1/status", { sessions: sessions.states(), quotas: sessions.quotas, state: sessions.draining ? "draining" : "online" }).catch(() => {});
-      }, 200);
+      if (!statusTimer) {
+        statusTimer = setTimeout(() => {
+          statusTimer = undefined;
+          if (!peer || !helloOk) return;
+          void request("POST", "/node/v1/status", { sessions: sessions.states(), quotas: sessions.quotas, state: sessions.draining ? "draining" : "online" }).catch(() => {});
+        }, 200);
+        statusTimer.unref();
+      }
     },
   });
   const ctl = await serveCtl(ctlPath(state), {
@@ -243,6 +286,7 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
 
   async function shutdown(code: number) {
     stop.now = true;
+    if (statusTimer) { clearTimeout(statusTimer); statusTimer = undefined; }
     await sessions.closeAll();
     kb.close();
     ctl.close();
@@ -263,6 +307,7 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
   const signer = o.target.kind === "remote" ? loadKey(keyStore(configDir(env), env)) : undefined;
   if (o.target.kind === "remote" && !signer) throw new Error("没有设备密钥：重新配对（sbot-node pair）");
 
+  const schedule = o.backoffMs?.length ? o.backoffMs : BACKOFF.map((s) => s * 1000);
   let removed = false;
   try {
     for (let i = 0; !stop.now; i++) {
@@ -280,7 +325,7 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
       if (conn) {
         peer = conn.peer;
         try {
-          const r = await conn.peer.request("POST", "/node/v1/hello", hello());
+          const r = await conn.peer.request("POST", "/node/v1/hello", hello(), o.helloTimeoutMs);
           const res = r.status === 200 ? HelloRes.safeParse(r.body) : undefined;
           if (res?.success) {
             helloOk = true;
@@ -293,8 +338,14 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
             });
             log("hello ok", { agents: agents.map((a) => a.kind).join(","), sessions: sessions.helloSessions().length });
             if (res.data.accepts_work === false || res.data.target_sha !== me) void maybeUpgrade(res.data.target_sha);
-          } else log("hello refused", { status: r.status });
-        } catch (e) { log("hello failed", { err: String((e as Error)?.message ?? e).slice(0, 200) }); }
+          } else {
+            log("hello refused", { status: r.status });
+            conn.peer.close();
+          }
+        } catch (e) {
+          log("hello failed", { err: String((e as Error)?.message ?? e).slice(0, 200) });
+          conn.peer.close();
+        }
         const end = await conn.done;
         helloOk = false;
         peer = undefined;
@@ -303,9 +354,10 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
       }
       if (stop.now) break;
       if (Date.now() - t0 > 60_000) i = 0;   // it was up a while: start the backoff over
-      await new Promise((r) => setTimeout(r, BACKOFF[Math.min(i, BACKOFF.length - 1)]! * 1000));
+      await new Promise((r) => setTimeout(r, schedule[Math.min(i, schedule.length - 1)]!));
     }
   } finally {
+    if (statusTimer) { clearTimeout(statusTimer); statusTimer = undefined; }
     await sessions.closeAll();
     kb.close();
     ctl.close();

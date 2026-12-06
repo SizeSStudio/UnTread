@@ -12,6 +12,8 @@ import type { Conn } from "../api/index.ts";
 import { log } from "../log.ts";
 
 const BACKOFF_S = [1, 2, 5, 10, 30];
+const DEFAULT_PING_MS = 25_000;
+const DEFAULT_PONG_TIMEOUT_MS = 10_000;
 /** Above this much unsent on the one relay WS, streams hold events and drop deltas (the relay pauses at 8 MiB) ※. */
 const WRITABLE_MAX = 4 * 1024 * 1024;
 
@@ -25,6 +27,12 @@ export type RelayLinkOpts = {
   token: string;                    // RELAY_TOKEN from secrets.env; sent as a header, never logged
   onPaired?(p: Paired): void;
   onNewIp?(deviceId: string, ipMasked: string): void;
+  /** Keepalive ping interval in ms (default 25_000; 0 disables). */
+  pingIntervalMs?: number;
+  /** Max time waiting for pong/activity after a ping before terminating the socket. */
+  pongTimeoutMs?: number;
+  /** Reconnect backoff schedule in ms (tests). */
+  backoffMs?: number[];
 };
 
 export class RelayLink {
@@ -34,6 +42,8 @@ export class RelayLink {
   #byDevice = new Map<string, Set<Session>>();
   #attempt = 0;
   #timer: NodeJS.Timeout | undefined;
+  #pingTimer: NodeJS.Timeout | undefined;
+  #pongTimer: NodeJS.Timeout | undefined;
   #stopped = false;
   connected = false;
 
@@ -54,16 +64,23 @@ export class RelayLink {
   /** Tests and status. */
   sessions() { return this.#sessions.size; }
 
+  #clearKeepalive() {
+    if (this.#pingTimer) { clearInterval(this.#pingTimer); this.#pingTimer = undefined; }
+    if (this.#pongTimer) { clearTimeout(this.#pongTimer); this.#pongTimer = undefined; }
+  }
+
   async close() {
     this.#stopped = true;
-    clearTimeout(this.#timer);
+    if (this.#timer) { clearTimeout(this.#timer); this.#timer = undefined; }
+    this.#clearKeepalive();
     const ws = this.#ws;
     if (!ws) return;
     await new Promise<void>((res) => {
       if (ws.readyState === WebSocket.CLOSED) return res();
-      ws.once("close", () => res());
+      const kill = setTimeout(() => { ws.terminate(); res(); }, 2000);
+      kill.unref();
+      ws.once("close", () => { clearTimeout(kill); res(); });
       ws.close(1001, "shutdown");
-      setTimeout(() => { ws.terminate(); res(); }, 2000).unref();
     });
   }
 
@@ -74,11 +91,33 @@ export class RelayLink {
       maxPayload: ENVELOPE_MAX, perMessageDeflate: false, handshakeTimeout: 15_000,
     });
     this.#ws = ws;
+    const pingMs = this.#o.pingIntervalMs ?? DEFAULT_PING_MS;
+    const pongMs = this.#o.pongTimeoutMs ?? Math.min(DEFAULT_PONG_TIMEOUT_MS, pingMs || DEFAULT_PONG_TIMEOUT_MS);
+    const markAlive = () => {
+      if (this.#ws === ws && this.#pongTimer) { clearTimeout(this.#pongTimer); this.#pongTimer = undefined; }
+    };
     ws.on("open", () => {
       this.#attempt = 0;
       this.connected = true;
       log("link", "registered with the relay", { relay: this.#o.label ?? "main" });
+      this.#clearKeepalive();
+      if (pingMs > 0) {
+        this.#pingTimer = setInterval(() => {
+          if (this.#ws !== ws || ws.readyState !== WebSocket.OPEN || this.#pongTimer) return;
+          try { ws.ping(); } catch { ws.terminate(); return; }
+          this.#pongTimer = setTimeout(() => {
+            if (this.#ws !== ws) return;
+            this.#clearKeepalive();
+            log("link", "relay keepalive timeout", { relay: this.#o.label ?? "main" });
+            ws.terminate();
+          }, pongMs);
+          this.#pongTimer.unref();
+        }, pingMs);
+        this.#pingTimer.unref();
+      }
     });
+    ws.on("pong", markAlive);
+    ws.on("ping", markAlive);
     ws.on("unexpected-response", (_req, res) => {
       // 401: relay.yaml doesn't list this key with this token; 429/403: the relay is protecting itself
       log("link", "relay refused registration", { relay: this.#o.label ?? "main", status: res.statusCode });
@@ -86,7 +125,10 @@ export class RelayLink {
     });
     ws.on("error", (e) => log("link", "relay connection error", { relay: this.#o.label ?? "main", err: String((e as NodeJS.ErrnoException).code ?? "").slice(0, 40) }));
     ws.on("close", () => {
-      if (this.#ws === ws) this.#ws = undefined;
+      if (this.#ws === ws) {
+        this.#ws = undefined;
+        this.#clearKeepalive();
+      }
       const was = this.connected;
       this.connected = false;
       // every session was a channel through this WS; they are gone with it
@@ -95,11 +137,13 @@ export class RelayLink {
       this.#byDevice.clear();
       if (was) log("link", "relay connection lost", { relay: this.#o.label ?? "main" });
       if (this.#stopped) return;
-      const wait = BACKOFF_S[Math.min(this.#attempt++, BACKOFF_S.length - 1)]! * 1000;
+      const schedule = this.#o.backoffMs?.length ? this.#o.backoffMs : BACKOFF_S.map((s) => s * 1000);
+      const wait = schedule[Math.min(this.#attempt++, schedule.length - 1)]!;
       this.#timer = setTimeout(() => this.#connect(), wait);
       this.#timer.unref();
     });
     ws.on("message", (data: RawData, isBinary: boolean) => {
+      markAlive();
       const env = isBinary ? decodeEnvelope(data as Buffer) : null;
       if (!env) return;
       if (env.type === OPEN) this.#open(ws, env.sid, env.payload);

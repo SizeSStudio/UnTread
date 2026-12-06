@@ -53,11 +53,16 @@ type Pending = { resolve: (r: Res) => void; reject: (e: Error) => void };
 /** What main.ts plugs in: every `req` from the local node, as the caller `{ device_id: "local", role: "node" }`. */
 export type LocalHandler = (req: Req, peer: { request: NodeLink["peerRequest"] }) => Promise<{ status: number; body?: unknown }>;
 
+export const DEFAULT_EXEC_TIMEOUT_MS = 10 * 60_000;
+export const DEFAULT_FS_TIMEOUT_MS = 30_000;
+
 export class NodeLink implements NodeClient {
   #server: Server | undefined;
   #sock: Socket | undefined;
   #pending = new Map<number, Pending>();
   #next = 1;
+  #execTimeoutMs: number;
+  #fsTimeoutMs: number;
   hello: Hello | undefined;
   readonly targetSha: string;
   /** set by main.ts (W4); without it only hello is served, as before */
@@ -65,7 +70,11 @@ export class NodeLink implements NodeClient {
   /** the node's connection ended (tasks/nodes.ts marks it offline) */
   onGone: (() => void) | undefined;
 
-  constructor(targetSha: string) { this.targetSha = targetSha; }
+  constructor(targetSha: string, opts?: { execTimeoutMs?: number; fsTimeoutMs?: number }) {
+    this.targetSha = targetSha;
+    this.#execTimeoutMs = opts?.execTimeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS;
+    this.#fsTimeoutMs = opts?.fsTimeoutMs ?? DEFAULT_FS_TIMEOUT_MS;
+  }
 
   async listen(nodeDir: string): Promise<string> {
     const path = nodeSocketPath(nodeDir);
@@ -92,13 +101,24 @@ export class NodeLink implements NodeClient {
     while (!this.connected()) { if (Date.now() > end) throw new Error("local node did not connect"); await new Promise((r) => setTimeout(r, 20)); }
   }
 
+  #rejectPending(reason: string) {
+    for (const [id, p] of [...this.#pending]) {
+      this.#pending.delete(id);
+      p.reject(new Error(reason));
+    }
+  }
+
   #accept(sock: Socket) {
-    // one local node; a newer connection replaces an older one (the node restarted)
-    if (this.#sock && !this.#sock.destroyed) this.#sock.destroy();
+    // one local node; a newer connection replaces an older one (the node restarted).
+    // Reject in-flight requests BEFORE swapping #sock so the old socket's late close early-return cannot strand them.
+    const prev = this.#sock;
+    this.#rejectPending("本机节点断开了");
     this.#sock = sock;
     this.hello = undefined;
+    if (prev && !prev.destroyed) prev.destroy();
     const r = new FrameReader();
     sock.on("data", (chunk) => {
+      if (this.#sock !== sock) return;
       let texts: string[];
       try { texts = r.push(chunk); } catch { sock.destroy(); return; }
       for (const t of texts) {
@@ -113,7 +133,7 @@ export class NodeLink implements NodeClient {
       if (this.#sock !== sock) return;
       this.#sock = undefined;
       this.hello = undefined;
-      for (const [id, p] of this.#pending) { this.#pending.delete(id); p.reject(new Error("本机节点断开了")); }
+      this.#rejectPending("本机节点断开了");
       log("node-link", "node disconnected");
       try { this.onGone?.(); } catch (e) { log("node-link", "onGone failed", { err: String((e as Error)?.message ?? e).slice(0, 200) }); }
     };
@@ -169,32 +189,41 @@ export class NodeLink implements NodeClient {
     if (!o.timeoutMs) return this.request(method, path, body, o.signal);
     const ac = new AbortController();
     const onAbort = () => ac.abort();
-    o.signal?.addEventListener("abort", onAbort, { once: true });
+    if (o.signal?.aborted) ac.abort();
+    else o.signal?.addEventListener("abort", onAbort, { once: true });
     const timer = setTimeout(() => ac.abort(), o.timeoutMs);
     timer.unref();
     return this.request(method, path, body, ac.signal).catch((e) => { throw ac.signal.aborted && !o.signal?.aborted ? new Error("本机节点没回应") : e; })
       .finally(() => { clearTimeout(timer); o.signal?.removeEventListener("abort", onAbort); });
   };
 
-  async exec(o: { cmd: string; cwd: string; env?: Record<string, string>; stdin?: string }, signal?: AbortSignal) {
-    const r = await this.request("POST", "/node/v1/exec", o, signal);
+  async exec(o: { cmd: string; cwd: string; env?: Record<string, string>; stdin?: string; timeoutMs?: number }, signal?: AbortSignal) {
+    const { timeoutMs, ...body } = o;
+    const r = await this.peerRequest("POST", "/node/v1/exec", body, { timeoutMs: timeoutMs ?? this.#execTimeoutMs, signal });
     if (r.status !== 200) throw new Error(`exec ${r.status}: ${JSON.stringify(r.body).slice(0, 200)}`);
     return ExecRes.parse(r.body);
   }
 
-  async readFile(path: string, o: { offset?: number; len?: number } = {}) {
-    const r = await this.request("POST", "/node/v1/fs/read", { path, ...o });
+  async readFile(path: string, o: { offset?: number; len?: number; timeoutMs?: number; signal?: AbortSignal } = {}) {
+    const { timeoutMs, signal, ...rest } = o;
+    const r = await this.peerRequest("POST", "/node/v1/fs/read", { path, ...rest }, { timeoutMs: timeoutMs ?? this.#fsTimeoutMs, signal });
     if (r.status !== 200) throw new Error(`读不了 ${path}：${(r.body as { error?: string })?.error ?? r.status}`);
     const b = FsReadRes.parse(r.body);
     return { data: Buffer.from(b.data_b64, "base64"), total: b.total };
   }
 
-  async writeFile(path: string, data: Buffer, append?: boolean) {
-    const r = await this.request("POST", "/node/v1/fs/write", { path, data_b64: data.toString("base64"), ...(append ? { append } : {}) });
+  async writeFile(path: string, data: Buffer, append?: boolean, o: { timeoutMs?: number; signal?: AbortSignal } = {}) {
+    const r = await this.peerRequest(
+      "POST",
+      "/node/v1/fs/write",
+      { path, data_b64: data.toString("base64"), ...(append ? { append } : {}) },
+      { timeoutMs: o.timeoutMs ?? this.#fsTimeoutMs, signal: o.signal },
+    );
     if (r.status !== 200) throw new Error(`写不了 ${path}：${(r.body as { error?: string })?.error ?? r.status}`);
   }
 
   async close() {
+    this.#rejectPending("本机节点断开了");
     this.#sock?.destroy();
     await new Promise<void>((res) => (this.#server ? this.#server.close(() => res()) : res()));
   }
