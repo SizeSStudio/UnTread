@@ -51,7 +51,7 @@ export class RoomError extends Error {
   }
 }
 
-export type RoomSteerHandler = (briefingText: string, steerMessage: RoomMessage) => Promise<void> | void;
+export type RoomSteerHandler = (briefingText: string, steerMessage: RoomMessage) => Promise<boolean | void> | boolean | void;
 
 export interface RoomWakeContext {
   room: Room;
@@ -97,6 +97,8 @@ export interface RoomPostOpts extends RoomMessageCreateReq {
   author_kind?: RoomMessageAuthorKind;
   author_id?: string;
   author_label?: string;
+  /** Optional client idempotency key; deduplicates per (room_id, client_op_id) atomically inside tx. */
+  client_op_id?: string;
 }
 
 export interface RoomPostResult extends RoomMessageCreateRes {
@@ -437,9 +439,6 @@ export class RoomService {
 
   async postMessage(roomId: string, req: RoomPostOpts): Promise<RoomPostResult> {
     const room = this.mustRoom(roomId);
-    if (room.status === "archived") {
-      throw new RoomError(409, `作战室 ${roomId} 已归档，无法继续发言`);
-    }
     const cleanText = redact(req.text.trim());
     if (!cleanText) throw new RoomError(400, "消息内容不能为空");
 
@@ -448,6 +447,19 @@ export class RoomService {
     const authorLabel = redact(req.author_label ?? (authorKind === "owner" ? "Owner" : authorId));
     const kind: RoomMessageKind = req.kind ?? (req.mode === "steer" ? "steer" : "message");
     const extraMeta = parseJsonObj(req.meta_json);
+    delete extraMeta.client_op_id;
+    const clientOpId = typeof req.client_op_id === "string" && req.client_op_id.trim()
+      ? req.client_op_id.trim()
+      : undefined;
+
+    if (clientOpId) {
+      const existing = this.#findMessageByOpId(roomId, clientOpId);
+      if (existing) return this.#dedupedPostResult(existing, authorId, cleanText);
+    }
+
+    if (room.status === "archived") {
+      throw new RoomError(409, `作战室 ${roomId} 已归档，无法继续发言`);
+    }
 
     // Combine explicit `req.mentions` and `@mentions` parsed from text (never auto-add strangers).
     const selfExclude = authorKind === "agent" ? authorId : undefined;
@@ -527,9 +539,14 @@ export class RoomService {
       : msgId;
 
     const queuedReplies: RoomMessage[] = [];
-    const message = this.#db.tx(() => {
+    const txRes = this.#db.tx((): { dup: RoomMessage } | { row: RoomMessage } => {
+      if (clientOpId) {
+        const dup = this.#findMessageByOpId(roomId, clientOpId);
+        if (dup) return { dup };
+      }
       const meta: Record<string, unknown> = {
         ...extraMeta,
+        ...(clientOpId ? { client_op_id: clientOpId } : {}),
         root_message_id: rootMessageId,
         woke: plannedWake,
         joined: plannedJoin,
@@ -563,8 +580,12 @@ export class RoomService {
 
       this.#db.run("UPDATE rooms SET updated_at = ? WHERE id = ?", now, roomId);
       this.#db.emit("room", roomId);
-      return row;
+      return { row };
     });
+    if ("dup" in txRes) {
+      return this.#dedupedPostResult(txRes.dup, authorId, cleanText);
+    }
+    const message = txRes.row;
 
     // Deliver mid-turn steers directly into active running turns; fall back to queue if a turn ended in flight.
     const steeredIds: string[] = [];
@@ -1026,7 +1047,116 @@ export class RoomService {
     }
   }
 
+  /**
+   * Reconcile war room rows left in-flight by a previous Hub crash:
+   * - Move orphaned `queued`/`working` room_messages to `error` so peer briefing watermarks never stay pinned forever.
+   * - Reset orphaned `working` room_participants back to `idle`.
+   * - Emit `room` change_log notifications for affected rooms.
+   */
+  recover(): { messages: number; participants: number; rooms: number } {
+    const now = this.#now();
+    const activeReplyIds = new Set([...this.#running.values()].map((t) => t.replyId));
+    const activeKeys = new Set(this.#running.keys());
+
+    const out = this.#db.tx(() => {
+      const affectedRooms = new Set<string>();
+      let messages = 0;
+      let participants = 0;
+
+      const stuckMsgs = this.#db.all<Row>(
+        "SELECT id, room_id, status, text, meta_json FROM room_messages WHERE status IN ('queued', 'working') ORDER BY seq ASC",
+      );
+      for (const r of stuckMsgs) {
+        const id = String(r.id);
+        if (activeReplyIds.has(id)) continue;
+        const roomId = String(r.room_id);
+        const priorStatus = String(r.status);
+        const existingText = String(r.text ?? "").trim();
+        const nextText = existingText || "[已中断] Hub 重启，上一轮回复未完成";
+        const meta = {
+          ...parseJsonObj(r.meta_json),
+          interrupted: true,
+          recovered_from: priorStatus,
+          recovered_at: now,
+        };
+        this.#db.run(
+          "UPDATE room_messages SET status = 'error', text = ?, meta_json = ? WHERE id = ?",
+          nextText,
+          JSON.stringify(meta),
+          id,
+        );
+        affectedRooms.add(roomId);
+        messages++;
+      }
+
+      const stuckParts = this.#db.all<Row>(
+        "SELECT room_id, agent_id FROM room_participants WHERE status = 'working'",
+      );
+      for (const p of stuckParts) {
+        const roomId = String(p.room_id);
+        const agentId = String(p.agent_id);
+        if (activeKeys.has(chainKey(roomId, agentId))) continue;
+        const res = this.#db.run(
+          "UPDATE room_participants SET status = 'idle' WHERE room_id = ? AND agent_id = ? AND status = 'working'",
+          roomId,
+          agentId,
+        );
+        if (Number(res.changes) > 0) {
+          affectedRooms.add(roomId);
+          participants++;
+        }
+      }
+
+      for (const roomId of affectedRooms) {
+        this.#db.run("UPDATE rooms SET updated_at = ? WHERE id = ?", now, roomId);
+        this.#db.emit("room", roomId);
+      }
+
+      return { messages, participants, rooms: affectedRooms.size };
+    });
+
+    if (out.messages || out.participants) {
+      log("rooms", "recovered", out);
+    }
+    return out;
+  }
+
   // ── Internal Execution Chains & Helpers ─────────────────────────────────────────────────────────────────────
+
+  #findMessageByOpId(roomId: string, clientOpId: string): RoomMessage | undefined {
+    const row = this.#db.one<Row>(
+      `SELECT * FROM room_messages
+       WHERE room_id = ?
+         AND json_extract(meta_json, '$.client_op_id') = ?
+       ORDER BY seq ASC
+       LIMIT 1`,
+      roomId,
+      clientOpId,
+    );
+    return row ? messageFromRow(row) : undefined;
+  }
+
+  #dedupedPostResult(existing: RoomMessage, authorId: string, cleanText: string): RoomPostResult {
+    if (existing.author_id !== authorId || existing.text !== cleanText) {
+      throw new RoomError(409, "这个 client_op_id 已经用在另一条消息上了");
+    }
+    const meta = parseJsonObj(existing.meta_json);
+    const woke = Array.isArray(meta.woke) ? meta.woke.filter((x): x is string => typeof x === "string") : [];
+    const joined = Array.isArray(meta.joined) ? meta.joined.filter((x): x is string => typeof x === "string") : [];
+    const woken = [...new Set([...woke, ...joined])];
+    const routeReason = typeof meta.route_reason === "string" ? (meta.route_reason as RouteReason) : "no_route";
+    const unknownMentions = Array.isArray(meta.unknown_mentions)
+      ? meta.unknown_mentions.filter((x): x is string => typeof x === "string")
+      : [];
+    return {
+      message: existing,
+      woken,
+      queued: false,
+      steered: joined.length > 0,
+      route_reason: routeReason,
+      ...(unknownMentions.length ? { unknown_mentions: unknownMentions } : {}),
+    };
+  }
 
   #hydrateRoom(r: Row): Room {
     const participants = this.#db
@@ -1256,7 +1386,8 @@ export class RoomService {
 
     try {
       if (active.steerHandler) {
-        await active.steerHandler(briefing.text, steerMessage);
+        const accepted = await active.steerHandler(briefing.text, steerMessage);
+        if (accepted === false) return false;
       } else if (this.#onSteer) {
         const accepted = await this.#onSteer({
           room,

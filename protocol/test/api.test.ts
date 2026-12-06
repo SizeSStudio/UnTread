@@ -12,6 +12,10 @@ const thread = { id: "th_k3x9a1b2", lane: "console:main", kind: "general", domai
 test("every entity is registered for protocol-check", () => {
   assert.deepEqual([...ENTITIES].sort(), [...ENTITY_NAMES].sort());
   for (const e of ENTITY_NAMES) assert.equal(SCHEMAS[`entity.${e}`], ENTITY_DATA[e]);
+  assert.ok(ENTITY_NAMES.includes("room"));
+  assert.ok(ENTITY_NAMES.includes("artifact"));
+  assert.equal(SCHEMAS["entity.room"], ENTITY_DATA.room);
+  assert.equal(SCHEMAS["entity.artifact"], ENTITY_DATA.artifact);
 });
 
 test("unknown fields and unknown status values don't break an older client", () => {

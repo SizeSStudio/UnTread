@@ -86,13 +86,31 @@ export function onConfigSaved(fn: ConfigSavedListener): () => void {
   return () => { configSavedListeners.delete(fn); };
 }
 
-export async function saveConfigText(db: Db, file: string, text: string, hash: string, o: SaveOpts): Promise<SaveResult> {
+/**
+ * Run an atomic read-modify-validate-commit-audit-reread cycle inside the config repo's serial write queue so
+ * concurrent saves never interleave `config_changes` rows or return a later writer's file snapshot.
+ */
+export async function updateConfigFile(
+  db: Db,
+  file: string,
+  build: (cur: ConfigFile) => { text: string; hash?: string } | null,
+  o: SaveOpts,
+): Promise<SaveResult> {
   if (!CONFIG_FILES.includes(file)) throw new ConfigError("unknown config file", 404);
   const dir = configDir();
-  const { sha, result } = await repoQueue(dir).write((wt) => {
+  const { result } = await repoQueue(dir).write(async (wt) => {
     const cur = readConfigFile(file);
-    if (cur.hash !== hash) throw new ConfigError("这个文件在你打开之后被改过了（卡片、命令或别处）。刷新后再改。", 409);
-    if (text === cur.text && cur.exists) return { changed: false, widened: [] as string[] };
+    const plan = build(cur);
+    if (plan === null) {
+      return { changed: false as const, widened: [] as string[], sha: null as string | null, diff: "", after: cur, lines: 0 };
+    }
+    if (plan.hash !== undefined && cur.hash !== plan.hash) {
+      throw new ConfigError("这个文件在你打开之后被改过了（卡片、命令或别处）。刷新后再改。", 409);
+    }
+    const text = plan.text;
+    if (text === cur.text && cur.exists) {
+      return { changed: false as const, widened: [] as string[], sha: null as string | null, diff: "", after: cur, lines: 0 };
+    }
     if (text.length > MAX) throw new ConfigError("too large");
     let parsed: unknown;
     try { parsed = parseText(file, text); } catch (e) {
@@ -106,32 +124,43 @@ export async function saveConfigText(db: Db, file: string, text: string, hash: s
     const widened = [...base, ...(o.widenMore?.(before, parsed) ?? []).filter((w) => !base.includes(w))];
     if (o.ack && widened.some((w) => !o.ack!.includes(w))) throw new NeedAck(widened);
     writeFileSync(join(wt, file), text);
-    return { changed: true, widened };
-  }, (r) => (r.changed ? `${file}: ${o.what ?? "edit"} (via ${o.source})` : null));
+    let sha: string | null = null;
+    if ((await git(wt, "status", "--porcelain")).trim()) {
+      await git(wt, "add", "-A");
+      await git(wt, "commit", "-q", "-m", `${file}: ${o.what ?? "edit"} (via ${o.source})`);
+      sha = (await git(wt, "rev-parse", "HEAD")).trim();
+    }
+    let diff = "";
+    if (sha) {
+      try {
+        diff = (await git(wt, "show", "--format=", "--unified=0", "--no-color", sha, "--", file))
+          .split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l)).join("\n");
+      } catch { /* first commit edge cases: leave the diff empty */ }
+    }
+    const lines = diff ? diff.split("\n").length : 0;
+    // self.yaml holds birth data, which lives only in self.yaml (底线); config_changes syncs to every device via change_log,
+    // so its row only says that it changed (04 config_changes.diff)
+    const stored = file === "self.yaml" ? `(${lines} 行，私人内容不记)` : diff.slice(0, 4000);
+    db.run("INSERT INTO config_changes(ts, file, diff, source, actor) VALUES (?, ?, ?, ?, ?)", Date.now(), file, stored, o.source, o.actor ?? null);
+    const after = readConfigFile(file);
+    return { changed: true as const, widened, sha, diff, after, lines };
+  }, () => null);
 
-  if (!result.changed) return { ...readConfigFile(file), changed: false, widened: [], sha: null, diff: "" };
-  let diff = "";
-  if (sha) {
-    try {
-      diff = (await git(dir, "show", "--format=", "--unified=0", "--no-color", sha, "--", file))
-        .split("\n").filter((l) => /^[+-]/.test(l) && !/^(\+\+\+|---)/.test(l)).join("\n");
-    } catch { /* first commit edge cases: leave the diff empty */ }
-  }
-  const n = diff ? diff.split("\n").length : 0;
-  // self.yaml holds birth data, which lives only in self.yaml (底线); config_changes syncs to every device via change_log,
-  // so its row only says that it changed (04 config_changes.diff)
-  const stored = file === "self.yaml" ? `(${n} 行，私人内容不记)` : diff.slice(0, 4000);
-  db.run("INSERT INTO config_changes(ts, file, diff, source, actor) VALUES (?, ?, ?, ?, ?)", Date.now(), file, stored, o.source, o.actor ?? null);
-  log("config", "saved", { file, lines: n, source: o.source });
+  if (!result.changed) return { ...result.after, changed: false, widened: [], sha: null, diff: "" };
+  log("config", "saved", { file, lines: result.lines, source: o.source });
   const who = WHO[o.source] ?? o.source;
   // §读5.1: the admin outlet includes a group, so self.yaml's content stays out of it; it only hears that the file changed
-  const lines = diff.split("\n").slice(0, 24).map((l) => l.slice(0, 140));
+  const lines = result.diff.split("\n").slice(0, 24).map((l) => l.slice(0, 140));
   await notify.admin(file === "self.yaml"
-    ? `⚙️ **${who}改了 self.yaml**（${n} 行；私人内容，这里不显示，去客户端或私聊看）`
-    : `⚙️ **${who}改了 ${file}**\n\`\`\`\n${lines.join("\n")}${n > 24 ? "\n…" : ""}\n\`\`\``);
+    ? `⚙️ **${who}改了 self.yaml**（${result.lines} 行；私人内容，这里不显示，去客户端或私聊看）`
+    : `⚙️ **${who}改了 ${file}**\n\`\`\`\n${lines.join("\n")}${result.lines > 24 ? "\n…" : ""}\n\`\`\``);
   if (result.widened.length) await notify.admin(`⚠️ **放宽了限制**（${who}，${file}）\n${result.widened.map((w) => `- ${w}`).join("\n")}`);
   for (const fn of configSavedListeners) {
     try { await fn(file); } catch (e) { log("config", "onConfigSaved hook failed", { file, err: String((e as Error)?.message ?? e).slice(0, 200) }); }
   }
-  return { ...readConfigFile(file), changed: true, widened: result.widened, sha, diff };
+  return { ...result.after, changed: true, widened: result.widened, sha: result.sha, diff: result.diff };
+}
+
+export async function saveConfigText(db: Db, file: string, text: string, hash: string, o: SaveOpts): Promise<SaveResult> {
+  return updateConfigFile(db, file, () => ({ text, hash }), o);
 }

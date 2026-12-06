@@ -4,7 +4,9 @@
 // Text goes out as data: nothing here renders HTML or follows a link.
 import { existsSync, openSync, readFileSync, readSync, closeSync, statSync } from "node:fs";
 import { join } from "node:path";
-import type { Approval, BlobRef, ConfigChange, Device, DiffStat, EntityData, EntityName, Input, Item, Learned, Node, Proposal, Run, Task, TaskPr, TaskSession, Thread, TimelineEntry, Worktree } from "../../../protocol/api/entities.ts";
+import type { Approval, Artifact, BlobRef, ConfigChange, Device, DiffStat, EntityData, EntityName, Input, Item, Learned, Node, Proposal, Room, Run, Task, TaskPr, TaskSession, Thread, TimelineEntry, Worktree } from "../../../protocol/api/entities.ts";
+import type { ArtifactFile } from "../../../protocol/api/artifacts.ts";
+import type { RoomParticipant } from "../../../protocol/api/rooms.ts";
 import { normalizePlanSteps } from "../../../protocol/plan.ts";
 import { LEDGER_ENTITIES, LEDGER_SOURCE, W5_ENTITIES, ledgerFromRow, privacyOf, type LedgerEntityName } from "./ledger-views.ts";
 import { measureConf } from "../config/load.ts";
@@ -310,6 +312,85 @@ export const configChangeView = (r: Row): ConfigChange => ({
   id: String(r.id), ts: int(r.ts), file: str(r.file), diff: str(r.diff), source: str(r.source), actor: str(r.actor),
 });
 
+// ── v0.27: War Rooms & Artifacts (v6.sql) ────────────────────────────────────────────────────────────────────────
+
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+export function roomView(db: Db, r: Row): Room {
+  const participants: RoomParticipant[] = db
+    .all<Row>("SELECT * FROM room_participants WHERE room_id = ? ORDER BY joined_at ASC, agent_id ASC", String(r.id))
+    .map((p) => ({
+      agent_id: String(p.agent_id),
+      kind: String(p.kind) as RoomParticipant["kind"],
+      label: String(p.label),
+      node_id: str(p.node_id),
+      agent_type: str(p.agent_type),
+      specialist_id: str(p.specialist_id),
+      session_ref: str(p.session_ref),
+      last_seq: Number(p.last_seq ?? 0),
+      status: String(p.status ?? "idle") as RoomParticipant["status"],
+      joined_at: Number(p.joined_at),
+    }));
+  return {
+    id: String(r.id),
+    title: String(r.title),
+    goal: str(r.goal),
+    matter_id: int(r.matter_id),
+    repo: str(r.repo),
+    node_id: str(r.node_id),
+    steward_id: String(r.steward_id),
+    status: String(r.status) as Room["status"],
+    wake_budget: Number(r.wake_budget),
+    created_at: Number(r.created_at),
+    updated_at: Number(r.updated_at),
+    participants,
+  };
+}
+
+export function artifactView(r: Row): Artifact {
+  const rawFiles = json(r.files_json);
+  let files: ArtifactFile[] | undefined;
+  if (Array.isArray(rawFiles)) {
+    files = [];
+    for (const item of rawFiles) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      if (
+        typeof rec.path === "string"
+        && typeof rec.mime === "string"
+        && typeof rec.blob_sha === "string"
+        && SHA256_RE.test(rec.blob_sha)
+        && typeof rec.size === "number"
+        && Number.isFinite(rec.size)
+        && rec.size >= 0
+      ) {
+        files.push({
+          path: rec.path,
+          size: Math.trunc(rec.size),
+          mime: rec.mime,
+          blob_sha: rec.blob_sha,
+        });
+      }
+    }
+  }
+  return {
+    id: String(r.id),
+    kind: String(r.kind) as Artifact["kind"],
+    name: String(r.name),
+    title: str(r.title),
+    version: Number(r.version),
+    entry: String(r.entry),
+    blob_sha: String(r.blob_sha),
+    size: Number(r.size),
+    ...(files ? { files } : {}),
+    allow_network: Number(r.allow_network) !== 0,
+    thread_id: str(r.thread_id),
+    room_id: str(r.room_id),
+    task_id: str(r.task_id),
+    ts: Number(r.ts),
+  };
+}
+
 /** The table and key behind each entity the stream carries (the rest of W5 is LEDGER_SOURCE in ledger-views.ts). */
 const SOURCE: Record<Exclude<EntityName, LedgerEntityName>, { sql: string; key: (ref: string) => string | number }> = {
   thread: { sql: "SELECT * FROM threads WHERE id = ?", key: (r) => r },
@@ -326,6 +407,8 @@ const SOURCE: Record<Exclude<EntityName, LedgerEntityName>, { sql: string; key: 
   learned: { sql: "SELECT * FROM learned_items WHERE id = ?", key: Number },
   proposal: { sql: "SELECT * FROM proposals WHERE id = ?", key: Number },
   config: { sql: "SELECT * FROM config_changes WHERE id = ?", key: Number },
+  room: { sql: "SELECT * FROM rooms WHERE id = ?", key: (r) => r },
+  artifact: { sql: "SELECT * FROM artifacts WHERE id = ?", key: (r) => r },
 };
 
 // LEDGER_SOURCE is only read inside functions: ledger-views.ts imports blobRef from here (a cycle at load time)
@@ -347,6 +430,8 @@ export function fromRow<E extends EntityName>(db: Db, blobs: string, entity: E, 
     case "learned": return learnedView(r) as EntityData[E];
     case "proposal": return proposalView(blobs, r) as EntityData[E];
     case "config": return configChangeView(r) as EntityData[E];
+    case "room": return roomView(db, r) as EntityData[E];
+    case "artifact": return artifactView(r) as EntityData[E];
     default: return ledgerFromRow(db, blobs, entity as LedgerEntityName, r) as EntityData[E];
   }
   throw new Error(`no view for ${String(entity)}`);

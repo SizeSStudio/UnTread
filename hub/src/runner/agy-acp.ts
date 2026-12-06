@@ -270,6 +270,7 @@ export function formatDeniedTurnNotice(denied: readonly DeniedEntry[]): string {
 }
 
 const DEFAULT_CANCEL_GRACE_MS = 10_000;
+const DEFAULT_KILL_GRACE_MS = 5_000;
 const DEFAULT_MAX_RESIDENT_LANES = 8;
 
 interface ActiveTurn {
@@ -289,6 +290,8 @@ interface ActiveTurn {
   fullText: string;
   /** most recent complete assistant message block emitted in this turn (preserved whole across internal blank lines) */
   lastMessage: string;
+  /** true once the main prompt ended and run() is draining in-flight steer RPCs (rejects new steers) */
+  draining: boolean;
   /** ordered inbox_ids accepted by steer() during this turn */
   steered: number[];
   /** steered inbox_ids whose concurrent session/prompt has not settled yet */
@@ -324,6 +327,7 @@ interface AcpLane {
   stderr: string[];
   turn: ActiveTurn | null;
   idleTimer?: ReturnType<typeof setTimeout>;
+  killTimer?: ReturnType<typeof setTimeout>;
   /** 本会话允许 (#94): risk classes allowed on a card; used only on user-typed turns, gone with the warm process */
   sessionAllow: Set<string>;
 }
@@ -433,6 +437,10 @@ export interface AgyAcpRunnerOpts {
   approvalWaitMs?: number;
   /** Grace period after `session/cancel` before force-killing a wedged `agy` process (default 10s). */
   cancelGraceMs?: number;
+  /** Bounded wait for in-flight steer `session/prompt` RPCs in `run()` finally before dropping a wedged lane (default cancelGraceMs). */
+  steerDrainMs?: number;
+  /** Grace period after `SIGTERM` in `#closeLane` before escalating to `SIGKILL` (default 5s). */
+  killGraceMs?: number;
   /** Maximum number of resident warm lanes kept alive simultaneously (default 8, LRU eviction of oldest idle). */
   maxResident?: number;
 }
@@ -444,6 +452,8 @@ export class AgyAcpRunner implements Runner {
   readonly #nodeExec: string;
   readonly #waitMs: number;
   readonly #cancelGraceMs: number;
+  readonly #steerDrainMs: number;
+  readonly #killGraceMs: number;
   readonly #maxResident: number;
   #lanes = new Map<string, AcpLane>();
   #contextUsage = new Map<string, ContextUsage>();
@@ -457,6 +467,8 @@ export class AgyAcpRunner implements Runner {
     this.#nodeExec = opts.nodeExec ?? process.execPath;
     this.#waitMs = opts.approvalWaitMs ?? 14 * 60_000;
     this.#cancelGraceMs = opts.cancelGraceMs ?? DEFAULT_CANCEL_GRACE_MS;
+    this.#steerDrainMs = opts.steerDrainMs ?? this.#cancelGraceMs;
+    this.#killGraceMs = opts.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
     this.#maxResident = Math.max(1, opts.maxResident ?? DEFAULT_MAX_RESIDENT_LANES);
     mkdirSync(this.#lanesDir, { recursive: true });
     this.#unsubApproval = onCardClosed("glance", (_db, row) => {
@@ -491,7 +503,7 @@ export class AgyAcpRunner implements Runner {
     return this.#contextUsage.get(lane) ?? null;
   }
 
-  /** Request context compaction on a warm idle ACP lane between turns. */
+  /** Request context compaction on a warm idle ACP lane between turns (guarded by lane.running). */
   async compact(lane: string, instructions?: string): Promise<CompactResult> {
     const l = this.#lanes.get(lane);
     if (!l || l.closed || !l.sessionId) {
@@ -500,13 +512,14 @@ export class AgyAcpRunner implements Runner {
     if (l.running) {
       return { ok: false, compacted: false, message: "当前会话正在运行中，请等本轮结束后再执行 /compact。" };
     }
+    l.running = true;
+    if (l.idleTimer) { clearTimeout(l.idleTimer); l.idleTimer = undefined; }
     try {
       const r = await l.rpc.call(
         "session/compact",
         { sessionId: l.sessionId, ...(instructions ? { instructions } : {}) },
         120_000,
       );
-      l.lastActive = Date.now();
       const summary = typeof r?.summary === "string" ? r.summary : undefined;
       return {
         ok: true,
@@ -527,12 +540,19 @@ export class AgyAcpRunner implements Runner {
         compacted: false,
         message: `上下文压缩失败：${String(e?.message ?? e).slice(0, 160)}`,
       };
+    } finally {
+      l.running = false;
+      l.lastActive = Date.now();
+      if (!l.closed && this.#lanes.get(lane) === l) {
+        l.idleTimer = setTimeout(() => this.#dropLane(lane), this.#idleMs);
+        l.idleTimer.unref();
+      }
     }
   }
 
   async steer(lane: string, text: string, inbox_id: number): Promise<boolean> {
     const l = this.#lanes.get(lane);
-    if (!l || l.closed || !l.running || !l.turn) return false;
+    if (!l || l.closed || !l.running || !l.turn || l.turn.draining) return false;
     const turn = l.turn;
     try {
       // Official `agy acp` docs: sending a session/prompt while a turn runs steers that turn.
@@ -593,6 +613,9 @@ export class AgyAcpRunner implements Runner {
     const hubToolsSig = hubToolsSignature(o.tools);
     const toolSig = `${boundarySig}|tools:${hubToolsSig}`;
     const existingLane = this.#lanes.get(laneKey);
+    if (existingLane && !existingLane.closed && existingLane.running) {
+      return fail("当前会话正在运行或压缩中，请稍候重试");
+    }
     // If a lane's session rolled (/new cleared session_ref or switched to another session),
     // drop the warm process immediately so a fresh ACP session and clean sessionAllow start.
     // If security boundaries or external MCPs changed, cycle the warm process and resume.
@@ -646,6 +669,10 @@ export class AgyAcpRunner implements Runner {
       return fail(`Antigravity (agy acp) 启动失败：${String((e as Error)?.message ?? e)}`);
     }
 
+    if (lane.running) {
+      return fail("当前会话正在运行或压缩中，请稍候重试");
+    }
+
     if (lane.idleTimer) { clearTimeout(lane.idleTimer); lane.idleTimer = undefined; }
     lane.declaredTools = o.tools;
     lane.declaredToolSig = toolSig;
@@ -677,6 +704,7 @@ export class AgyAcpRunner implements Runner {
       textBuf: "",
       fullText: "",
       lastMessage: "",
+      draining: false,
       steered: [],
       pendingSteers: new Set(),
       undeliveredSteers: new Set(),
@@ -763,14 +791,48 @@ export class AgyAcpRunner implements Runner {
       // Drop broken lane process so next turn restarts cleanly
       this.#dropLane(laneKey);
     } finally {
+      turn.draining = true;
       if (cancelGraceTimer) { clearTimeout(cancelGraceTimer); cancelGraceTimer = undefined; }
       o.signal.removeEventListener("abort", onAbort);
-      // Give concurrent steer session/prompt calls a brief drain window if the turn completed normally.
-      if (!aborted && !lane.closed && turn.pendingSteers.size > 0 && turn.steerPromises.length > 0) {
-        await Promise.race([
-          Promise.allSettled(turn.steerPromises),
-          new Promise<void>((resolve) => { const t = setTimeout(resolve, 50); t.unref(); }),
-        ]);
+      // Await active steer RPCs (bounded safely) BEFORE releasing lane.running so the next turn cannot overlap an
+      // in-flight steer session/prompt. Drop the warm lane if a steer RPC remains wedged past the drain budget.
+      if (!lane.closed && turn.pendingSteers.size > 0 && turn.steerPromises.length > 0) {
+        const drainTimeoutMs = aborted ? Math.min(this.#cancelGraceMs, 2_000) : this.#steerDrainMs;
+        let drainTimer: ReturnType<typeof setTimeout> | undefined;
+        let timedOut = false;
+        const onDrainAbort = () => {
+          aborted = true;
+          lane.rpc.notify("session/cancel", { sessionId: lane.sessionId });
+        };
+        if (!aborted) o.signal.addEventListener("abort", onDrainAbort, { once: true });
+        try {
+          await Promise.race([
+            Promise.allSettled(turn.steerPromises),
+            new Promise<void>((resolve) => {
+              drainTimer = setTimeout(() => { timedOut = true; resolve(); }, drainTimeoutMs);
+              drainTimer.unref();
+            }),
+          ]);
+        } finally {
+          if (drainTimer) clearTimeout(drainTimer);
+          o.signal.removeEventListener("abort", onDrainAbort);
+        }
+        stream.flush();
+        const drainTail = turn.textBuf.trim();
+        if (drainTail) {
+          turn.fullText = turn.fullText ? `${turn.fullText}\n\n${drainTail}` : drainTail;
+          turn.lastMessage = drainTail;
+          emit({ k: "message", text: drainTail });
+          turn.textBuf = "";
+        }
+        if (timedOut && turn.pendingSteers.size > 0 && !lane.closed) {
+          log("agy-acp", "steer drain timed out; dropping lane to prevent overlapping RPCs", {
+            lane: o.lane,
+            pending: [...turn.pendingSteers],
+            drainTimeoutMs,
+          });
+          this.#dropLane(laneKey);
+        }
       }
       lane.running = false;
       lane.turn = null;
@@ -1342,18 +1404,37 @@ export class AgyAcpRunner implements Runner {
   #closeLane(lane: AcpLane) {
     lane.closed = true;
     if (lane.idleTimer) { clearTimeout(lane.idleTimer); lane.idleTimer = undefined; }
+    if (lane.killTimer) { clearTimeout(lane.killTimer); lane.killTimer = undefined; }
     this.#wakeLaneWaiters(lane.lane);
     lane.rpc.close("agy acp lane closed");
     this.#closeShimClients(lane);
     try { lane.bridge.close(); } catch { /* ignore */ }
     try { lane.proc.stdin?.end(); } catch { /* ignore */ }
     try { lane.proc.kill("SIGTERM"); } catch { /* ignore */ }
+    if (lane.proc.exitCode === null && lane.proc.signalCode === null) {
+      const clearKill = () => {
+        if (lane.killTimer) { clearTimeout(lane.killTimer); lane.killTimer = undefined; }
+      };
+      lane.proc.once("exit", clearKill);
+      lane.killTimer = setTimeout(() => {
+        lane.killTimer = undefined;
+        lane.proc.removeListener("exit", clearKill);
+        if (lane.proc.exitCode !== null || lane.proc.signalCode !== null) return;
+        const pid = lane.proc.pid;
+        if (pid && process.platform !== "win32") {
+          try { process.kill(-pid, "SIGKILL"); } catch { /* not a process group leader; fall back to direct kill */ }
+        }
+        try { lane.proc.kill("SIGKILL"); } catch { /* ignore */ }
+      }, this.#killGraceMs);
+      lane.killTimer.unref();
+    }
   }
 
   #forceKillLane(key: string, lane: AcpLane) {
     if (this.#lanes.get(key) === lane) this.#lanes.delete(key);
     lane.closed = true;
     if (lane.idleTimer) { clearTimeout(lane.idleTimer); lane.idleTimer = undefined; }
+    if (lane.killTimer) { clearTimeout(lane.killTimer); lane.killTimer = undefined; }
     this.#wakeLaneWaiters(lane.lane);
     lane.rpc.close("agy acp cancel grace expired");
     this.#closeShimClients(lane);

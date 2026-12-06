@@ -193,7 +193,7 @@ export function replyTurn(rows: Row[]): TurnContext {
   return { channel: "outlet:main", surface: "outlet" };
 }
 
-type Active = { run_id: string; ac: AbortController; stopped: boolean; done: Promise<void> };
+type Active = { run_id: string; ac: AbortController; stopped: boolean; finished: boolean; done: Promise<void> };
 
 export interface DispatchDeps {
   db: Db; h: Home; runner: Runner; node?: NodeClient; kbNodes?: KbNodeTransport; nodes?: TaskNodeView; tasks?: TaskToolEngine; batchMax?: number; onItem?: (run_id: string, lane: string, e: ItemEvent) => void;
@@ -221,6 +221,7 @@ export interface DispatchDeps {
 export class Dispatcher {
   readonly d: DispatchDeps;
   #active = new Map<string, Active>();
+  #compacting = new Map<string, Promise<unknown>>();
   #drafts = new Set<Promise<unknown>>();
   #timer: ReturnType<typeof setInterval> | undefined;
   #ticking = false;
@@ -293,8 +294,8 @@ export class Dispatcher {
     this.#closed = true;
     if (this.#timer) clearInterval(this.#timer);
     setKick(() => {});
-    const all = [...[...this.#active.values()].map((a) => a.done), ...this.#drafts];
-    await Promise.race([Promise.all(all), new Promise((r) => setTimeout(r, ms).unref?.())]);
+    const all = [...[...this.#active.values()].map((a) => a.done), ...this.#compacting.values(), ...this.#drafts];
+    await Promise.race([Promise.allSettled(all), new Promise((r) => setTimeout(r, ms).unref?.())]);
   }
 
   kick() {
@@ -311,10 +312,10 @@ export class Dispatcher {
   async idle(timeoutMs = 20_000) {
     const end = Date.now() + timeoutMs;
     for (;;) {
-      await Promise.all([...[...this.#active.values()].map((a) => a.done), ...this.#drafts]);
+      await Promise.allSettled([...[...this.#active.values()].map((a) => a.done), ...this.#compacting.values(), ...this.#drafts]);
       await new Promise((r) => setTimeout(r, 20));
       const waiting = this.d.db.one<{ n: number }>("SELECT COUNT(*) AS n FROM inbox WHERE status = 'received' AND lane NOT LIKE 'task:%' AND COALESCE(not_before, 0) <= ?", Date.now())!.n;
-      if (!this.#active.size && !this.#drafts.size && !this.#ticking && !waiting) return;
+      if (!this.#active.size && !this.#compacting.size && !this.#drafts.size && !this.#ticking && !waiting) return;
       if (Date.now() > end) throw new Error("dispatcher not idle");
       if (waiting && !this.#ticking) this.kick();
     }
@@ -349,11 +350,25 @@ export class Dispatcher {
     return null;
   }
 
-  /** Manually compact a lane's session context between turns (for `/compact` and API routes). */
+  /** Manually compact a lane's session context between turns (for `/compact` and API routes), locked per lane. */
   async compactLane(lane: string, instructions?: string): Promise<CompactResult> {
     if (this.#active.has(lane)) {
       return { ok: false, compacted: false, message: "当前会话正在运行中，请等本轮结束后再执行 /compact。" };
     }
+    if (this.#compacting.has(lane)) {
+      return { ok: false, compacted: false, message: "当前会话正在压缩上下文中，请稍候。" };
+    }
+    const job = Promise.resolve().then(() => this.#doCompactLane(lane, instructions));
+    this.#compacting.set(lane, job);
+    try {
+      return await job;
+    } finally {
+      if (this.#compacting.get(lane) === job) this.#compacting.delete(lane);
+      this.kick();
+    }
+  }
+
+  async #doCompactLane(lane: string, instructions?: string): Promise<CompactResult> {
     const { db } = this.d;
     const sess = db.one<{ session_ref: string | null; tier: string | null }>(
       "SELECT session_ref, tier FROM sessions WHERE key = ?",
@@ -427,6 +442,7 @@ export class Dispatcher {
     const lanes = db.all<{ lane: string }>(
       `SELECT DISTINCT lane FROM inbox WHERE status = 'received' AND kind != 'command' AND lane NOT LIKE 'task:%' ${this.#noCards} AND COALESCE(not_before, 0) <= ?`, Date.now());
     for (const { lane } of lanes) {
+      if (this.#compacting.has(lane)) continue;
       const a = this.#active.get(lane);
       if (a) { await this.#steer(lane, a); continue; }
       this.#start(lane);
@@ -470,7 +486,7 @@ export class Dispatcher {
       return;
     }
     if (text === "/new") {
-      if (this.#active.has(lane)) return;   // after the current run, so the next message lands in the new session
+      if (this.#active.has(lane) || this.#compacting.has(lane)) return;   // after the current run/compaction, so the next message lands in the new session
       // Do not roll the session ahead of earlier due inputs still waiting to start on this lane.
       const earlier = db.one(
         `SELECT 1 FROM inbox WHERE lane = ? AND status = 'received' AND kind != 'command' ${this.#noCards} AND COALESCE(not_before, 0) <= ? AND id < ? LIMIT 1`,
@@ -485,25 +501,34 @@ export class Dispatcher {
       return;
     }
     if (text === "/compact" || text.startsWith("/compact ")) {
-      if (this.#active.has(lane)) return;   // wait for current turn to finish before compacting
+      if (this.#active.has(lane) || this.#compacting.has(lane)) return;   // wait for current turn/compaction to finish
       const earlier = db.one(
         `SELECT 1 FROM inbox WHERE lane = ? AND status = 'received' AND kind != 'command' ${this.#noCards} AND COALESCE(not_before, 0) <= ? AND id < ? LIMIT 1`,
         lane, Date.now(), Number(r.id),
       );
       if (earlier) return;
-      const claimed = Number(db.run("UPDATE inbox SET status = 'processing' WHERE id = ? AND status = 'received'", Number(r.id)).changes);
+      const claimed = Number(db.run("UPDATE inbox SET status = 'processing', tries = tries + 1 WHERE id = ? AND status = 'received'", Number(r.id)).changes);
       if (!claimed) return;
       const instructions = rawText.slice("/compact".length).trim() || undefined;
-      let msg = "压缩上下文失败。";
-      try {
-        const res = await this.compactLane(lane, instructions);
-        msg = res.message;
-      } catch (e) {
-        msg = `压缩上下文失败：${redact(String((e as Error)?.message ?? e)).slice(0, 160)}`;
-      } finally {
-        db.run("UPDATE inbox SET status = 'done' WHERE id = ?", Number(r.id));
-      }
-      say(msg);
+      const inboxId = Number(r.id);
+      // Run compaction under the lane-level lock without holding global `#ticking` across a 120s RPC.
+      const job = Promise.resolve().then(async () => {
+        let msg = "压缩上下文失败。";
+        try {
+          const res = await this.#doCompactLane(lane, instructions);
+          msg = res.message;
+        } catch (e) {
+          msg = `压缩上下文失败：${redact(String((e as Error)?.message ?? e)).slice(0, 160)}`;
+        } finally {
+          db.run("UPDATE inbox SET status = 'done' WHERE id = ?", inboxId);
+        }
+        say(msg);
+      }).catch((e) => log("dispatch", "compact command failed", { lane, err: String((e as Error)?.message ?? e).slice(0, 200) }))
+        .finally(() => {
+          if (this.#compacting.get(lane) === job) this.#compacting.delete(lane);
+          this.kick();
+        });
+      this.#compacting.set(lane, job);
       return;
     }
     const p = payloadOf(r);
@@ -534,12 +559,18 @@ export class Dispatcher {
       : db.all("SELECT * FROM inbox WHERE lane = ? AND status = 'received' AND kind = 'user' ORDER BY id", lane);
     for (const r of rows) {
       if (!ownerTyped(r)) continue;   // only what I type is steered in; everything else waits its turn
+      if (this.#active.get(lane) !== a || a.finished) return;
       if (!(await runner.steer(lane, turnText([r]), Number(r.id)))) return;
-      db.run("UPDATE inbox SET status = 'processing', run_id = ?, tries = tries + 1 WHERE id = ? AND status = 'received'", a.run_id, Number(r.id));
+      if (this.#active.get(lane) !== a || a.finished) return;
+      db.run(
+        "UPDATE inbox SET status = 'processing', run_id = ?, tries = tries + 1 WHERE id = ? AND status = 'received' AND EXISTS (SELECT 1 FROM runs WHERE id = ? AND status = 'running')",
+        a.run_id, Number(r.id), a.run_id,
+      );
     }
   }
 
   #start(lane: string) {
+    if (this.#active.has(lane) || this.#compacting.has(lane)) return;
     const { db, h } = this.d;
     const max = this.d.batchMax ?? BATCH_MAX;
     const breaker = db.kvGet(`breaker.${lane}`);
@@ -571,10 +602,10 @@ export class Dispatcher {
     });
     if (!picked) return;
     const ac = new AbortController();
-    const a: Active = { run_id: picked.run_id, ac, stopped: false, done: Promise.resolve() };
+    const a: Active = { run_id: picked.run_id, ac, stopped: false, finished: false, done: Promise.resolve() };
     this.#active.set(lane, a);
     a.done = this.#execute(lane, picked, a).catch((e) => log("dispatch", "run crashed", { run: picked.run_id, err: String((e as Error)?.message ?? e).slice(0, 300) }))
-      .finally(() => { this.#active.delete(lane); this.kick(); });
+      .finally(() => { a.finished = true; this.#active.delete(lane); this.kick(); });
   }
 
   async #execute(lane: string, p: { rows: Row[]; run_id: string; src: string; tier: Tier; thinking?: boolean; role: Role; session_ref?: string }, a: Active) {
@@ -701,8 +732,10 @@ export class Dispatcher {
         try { await replyGated(ctx, res.output.trim()); } catch (e) { log("dispatch", "gated reply failed", { run: p.run_id, err: String((e as Error)?.message ?? e).slice(0, 200) }); }
         ctx.replies++;
       }
+      a.finished = true;
       this.#finish(lane, p, res, ctx, t0, carded, emittedAssistant);
     } catch (e) {
+      a.finished = true;
       // Last-resort safeguard: even if #closeCard or #finish throws, never leave orphan running/processing rows.
       const errMsg = String((e as Error)?.message ?? e);
       try { revokeRun(db, p.run_id); } catch { /* ignore */ }

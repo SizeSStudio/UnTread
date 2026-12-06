@@ -17,7 +17,7 @@ import { evaluateForm, formSpec, formWidening, unknownFields, type FormResult, t
 import { configDir, TIERS, type Tier } from "./load.ts";
 import { CONFIG_FILES } from "./schemas.ts";
 import { widening } from "./widening.ts";
-import { ConfigError, NeedAck, configHistory, readConfigFile, saveConfigText, type SaveResult } from "./write.ts";
+import { ConfigError, NeedAck, configHistory, readConfigFile, saveConfigText, updateConfigFile, type ConfigFile as RawConfigFile, type SaveResult } from "./write.ts";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 
@@ -55,6 +55,27 @@ async function save(db: Db, file: string, text: string, hash: string, ack: reado
   } catch (e) { return { ok: false, refused: refusal(e, file) }; }
 }
 
+async function update(
+  db: Db,
+  file: string,
+  build: (cur: RawConfigFile) => { text: string; hash?: string } | null,
+  ack: readonly string[] | undefined,
+  c: EditCtx,
+  what: string,
+  widenMore?: (b: unknown, a: unknown) => string[],
+): Promise<Saved<SaveResult>> {
+  try {
+    const r = await updateConfigFile(db, file, build, {
+      source: "console",
+      actor: c.actor,
+      what,
+      ...(ack !== undefined ? { ack } : {}),
+      ...(widenMore ? { widenMore } : {}),
+    });
+    return { ok: true, body: r };
+  } catch (e) { return { ok: false, refused: refusal(e, file) }; }
+}
+
 // ── reads ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
 export function listConfig(): ConfigFile[] {
@@ -87,12 +108,15 @@ export async function putRaw(db: Db, file: string, b: { yaml: string; hash: stri
   return r.ok ? { ok: true as const, body: { file, hash: r.body.hash, changed: r.body.changed, widened: r.body.widened } } : r;
 }
 
-/** Back to the file as it was at `sha` (a new commit; the same widening rules as any edit). */
-export async function rollbackTo(db: Db, file: string, b: { sha: string; ack?: string[] }, c: EditCtx) {
+/** Back to the file as it was at `sha` (a new commit; the same widening rules as any edit, with optional hash CAS). */
+export async function rollbackTo(db: Db, file: string, b: { sha: string; ack?: string[]; expectedHash?: string; hash?: string }, c: EditCtx) {
   editable(file);
   let text: string;
   try { text = await git(configDir(), "show", `${b.sha}:${file}`); } catch { throw new ConfigError("这个版本里没有这个文件", 404); }
-  const r = await save(db, file, text, readConfigFile(file).hash, b.ack, c, `rollback to ${b.sha.slice(0, 12)}`);
+  const expectedHash = b.expectedHash ?? b.hash;
+  const r = expectedHash !== undefined
+    ? await save(db, file, text, expectedHash, b.ack, c, `rollback to ${b.sha.slice(0, 12)}`)
+    : await update(db, file, () => ({ text }), b.ack ?? [], c, `rollback to ${b.sha.slice(0, 12)}`);
   return r.ok ? { ok: true as const, body: { file, hash: r.body.hash, changed: r.body.changed, widened: r.body.widened } } : r;
 }
 
@@ -162,24 +186,29 @@ export async function setTierModel(db: Db, tier: string, b: { model: string; has
 const MODE_TO_ACT = { off: "disabled", mention: "when_mentioned", always: "always" } as const;
 
 /**
- * POST /api/v1/groups/:id { mode, ack } — groups.yaml groups.<id>.activation. Listening more is a widening:
- * refused until `ack: true`, and then only the lines the first try reported are acknowledged (anything new that
- * appears meanwhile is refused again).
+ * POST /api/v1/groups/:id { mode, ack } — groups.yaml groups.<id>.activation. The entire read-modify-write runs inside
+ * `repoQueue` so concurrent per-group mode toggles serialize cleanly without spurious hash conflicts. Listening more is
+ * a widening: refused (409 need_ack) unless `ack: true` is passed by the caller.
  */
 export async function setGroupMode(db: Db, id: string, b: { mode: "off" | "mention" | "always"; ack?: boolean }, name: string | null, c: EditCtx) {
   editable("groups.yaml");
   const act = MODE_TO_ACT[b.mode];
-  const attempt = async (ack: string[]) => {
-    const cur = readConfigFile("groups.yaml");
-    const doc = parseDocument(cur.text);
-    if (doc.errors.length) throw new ConfigError("groups.yaml 现在读不了，先在原文里修好", 422);
-    if (doc.getIn(["groups", id, "activation"]) === act) return { ok: true as const, body: null };
-    if (!doc.hasIn(["groups", id])) doc.setIn(["groups", id], doc.createNode({ name: name ?? "", activation: act }));
-    else doc.setIn(["groups", id, "activation"], act);
-    return save(db, "groups.yaml", doc.toString(), cur.hash, ack, c, `${name || id} → ${act}`, widenMoreOf("groups.yaml", c));
-  };
-  const first = await attempt([]);
-  if (first.ok || !b.ack || !first.refused.body.need_ack) return { ...first, widened: first.ok && first.body ? first.body.widened : [] };
-  const second = await attempt(first.refused.body.need_ack);
-  return { ...second, widened: second.ok && second.body ? second.body.widened : [] };
+  const r = await update(
+    db,
+    "groups.yaml",
+    (cur) => {
+      const doc = parseDocument(cur.text);
+      if (doc.errors.length) throw new ConfigError("groups.yaml 现在读不了，先在原文里修好", 422);
+      if (doc.getIn(["groups", id, "activation"]) === act) return null;
+      if (!doc.hasIn(["groups", id])) doc.setIn(["groups", id], doc.createNode({ name: name ?? "", activation: act }));
+      else doc.setIn(["groups", id, "activation"], act);
+      return { text: doc.toString() };
+    },
+    b.ack ? undefined : [],
+    c,
+    `${name || id} → ${act}`,
+    widenMoreOf("groups.yaml", c),
+  );
+  if (!r.ok) return { ...r, widened: [] as string[] };
+  return { ok: true as const, body: r.body.changed ? r.body : null, widened: r.body.widened };
 }
