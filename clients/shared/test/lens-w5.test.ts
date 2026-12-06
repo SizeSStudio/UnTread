@@ -279,6 +279,8 @@ test("W5 Chinese display label helpers for lenses, methods, casting, interpretat
   assert.equal(castMethodName("custom"), "custom");
 
   assert.equal(interpretationModeLabel("offline_llm"), "离线深度解读");
+  assert.equal(interpretationModeLabel("local_ollama"), "本机模型深解");
+  assert.equal(interpretationModeLabel("anonymized_llm"), "脱敏结构深解");
   assert.equal(interpretationModeLabel("local_engine"), "本地排盘初解");
   assert.equal(interpretationModeLabel("future_mode"), "future_mode");
 
@@ -292,4 +294,95 @@ test("W5 Chinese display label helpers for lenses, methods, casting, interpretat
 
   assert.equal(feelingName("resonant"), "说中了");
   assert.equal(feelingName("not_quite"), "不太像");
+});
+
+test("Issue #281 W5 actions: createMatter launch fields, submitMatterReview, and fetchMirror suggestions", async () => {
+  assert.deepEqual(routeOf("POST", "/api/v1/matters/42/review"), {
+    route: "POST /api/v1/matters/:id/review",
+    kind: "confirmed",
+    locked: false,
+  });
+
+  const { store, conn, writes, w5 } = setup();
+
+  // 1. createMatter with additive launch fields (close_condition, intention, direction)
+  const pCreate = w5.createMatter({
+    title: "秋季工具箱整理",
+    domain: "work",
+    why: "起局向导",
+    close_condition: "核心流程跑通并归档旧草稿",
+    intention: "减少重复摩擦",
+    direction: "先理清主线再逐项收尾",
+  });
+  assert.equal(conn.sent[0]!.method, "POST");
+  assert.equal(conn.sent[0]!.path, "/api/v1/matters");
+  assert.deepEqual(conn.sent[0]!.body, {
+    title: "秋季工具箱整理",
+    domain: "work",
+    why: "起局向导",
+    close_condition: "核心流程跑通并归档旧草稿",
+    intention: "减少重复摩擦",
+    direction: "先理清主线再逐项收尾",
+  });
+  assert.equal(writes.busy("matters")?.state, "sent");
+  conn.answer(0, 200, { matter: { id: "42", title: "秋季工具箱整理" }, op: { id: "1" } }, 11);
+  store.beat(11);
+  const rCreate = await pCreate;
+  assert.equal(rCreate.ok, true);
+
+  // 2. submitMatterReview with full review payload
+  const pReview = w5.submitMatterReview("42", {
+    status: "done",
+    owner_words: "按计划收口，整体平稳。",
+    feeling: "grounded",
+    facts: "三项关键检查点均按期完成。",
+    queue_chat: true,
+  });
+  assert.equal(conn.sent[1]!.method, "POST");
+  assert.equal(conn.sent[1]!.path, "/api/v1/matters/42/review");
+  assert.ok(conn.sent[1]!.client_op_id);
+  assert.deepEqual(conn.sent[1]!.body, {
+    status: "done",
+    owner_words: "按计划收口，整体平稳。",
+    feeling: "grounded",
+    facts: "三项关键检查点均按期完成。",
+    queue_chat: true,
+  });
+  assert.equal(writes.busy("matter:42")?.state, "sent");
+  conn.answer(1, 200, { ok: true, matter_id: "42", review_id: 9, queued_chat: true }, 12);
+  store.beat(12);
+  const rReview = await pReview;
+  assert.equal(rReview.ok, true);
+  assert.deepEqual(rReview.body, { ok: true, matter_id: "42", review_id: 9, queued_chat: true });
+
+  // 3. submitMatterReview with default empty body
+  const pEmpty = w5.submitMatterReview("42");
+  assert.equal(conn.sent[2]!.path, "/api/v1/matters/42/review");
+  assert.deepEqual(conn.sent[2]!.body, {});
+  conn.answer(2, 200, { ok: true, matter_id: "42" }, 13);
+  store.beat(13);
+  assert.equal((await pEmpty).ok, true);
+
+  // 4. fetchMirror parses additive voice_suggestion & practice_suggestion
+  const pMir = fetchMirror(conn);
+  conn.answer(3, 200, {
+    birth_ready: true,
+    hypotheses: [{ id: "h1", index: 0, title: "先定结构", body: "习惯先看边界再动手。", source_cue: "测试线索" }],
+    voice_suggestion: {
+      recommended_prefs: ["direct", "calm"],
+      rationale: "直接先给要点更省心。",
+      draft_rules: ["不堆砌客套"],
+    },
+    practice_suggestion: {
+      title: "收尾前复核一次",
+      body: "每次收事前停两分钟回顾发心。",
+      markdown_snippet: "## 收尾复核\n- 对照发心与事实\n",
+    },
+  });
+  const rMir = await pMir;
+  assert.equal(rMir.ok, true);
+  if (rMir.ok) {
+    assert.deepEqual(rMir.data.voice_suggestion?.recommended_prefs, ["direct", "calm"]);
+    assert.equal(rMir.data.practice_suggestion?.title, "收尾前复核一次");
+  }
 });

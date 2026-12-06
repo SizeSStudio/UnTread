@@ -138,6 +138,7 @@ export const ROUTES: readonly string[] = [
   // W5a: 读参觉改 (ledgers)
   "GET /api/v1/morning",
   "GET /api/v1/matters", "GET /api/v1/matters/:id", "POST /api/v1/matters/:id/regroup", "PATCH /api/v1/matters/:id/stage",
+  "POST /api/v1/matters/:id/review",
   "POST /api/v1/matter-ops/:id/undo",
   // #160: a matter (mainline or 子事) opened by hand
   "POST /api/v1/matters",

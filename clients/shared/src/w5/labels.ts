@@ -44,7 +44,12 @@ export function lensMethodName(lens: string | null | undefined, method: string |
   return GENERIC_LENS_METHODS[method] ?? method;
 }
 export const castMethodName = pick({ coins: "三钱法", dayan: "大衍筮法", time: "时间起卦", random: "随机起卦" });
-export const interpretationModeLabel = pick({ offline_llm: "离线深度解读", local_engine: "本地排盘初解" });
+export const interpretationModeLabel = pick({
+  offline_llm: "离线深度解读",
+  local_ollama: "本机模型深解",
+  anonymized_llm: "脱敏结构深解",
+  local_engine: "本地排盘初解",
+});
 export const sourceSlotName = pick({
   ai: "模型判断", lens: "镜头视角", facts: "客观事实", body: "身体信号", others: "他人反馈", mine: "我的直觉",
 });

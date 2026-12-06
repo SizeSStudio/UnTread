@@ -141,10 +141,32 @@ export const MatterCreateReq = z.object({
   parent_id: z.number().int().positive().optional(),
   domain: z.enum(["work", "personal"]).optional(),
   why: z.string().max(500).optional(),
+  close_condition: z.string().optional(),
+  intention: z.string().optional(),
+  direction: z.string().optional(),
 });
 export type MatterCreateReq = z.infer<typeof MatterCreateReq>;
 export const MatterOpRes = z.object({ matter: Matter.nullable(), op: MatterOp.nullable() });
 export type MatterOpRes = z.infer<typeof MatterOpRes>;
+/**
+ * POST /api/v1/matters/:id/review — guided matter closure review (事收): optionally closes the matter
+ * (done / dropped / parked), books owner reflection and facts as a matter review, or queues a deep chat review.
+ */
+export const MatterReviewReq = z.object({
+  status: z.enum(["done", "dropped", "parked"]).optional(),
+  owner_words: z.string().optional(),
+  feeling: z.string().optional(),
+  facts: z.string().optional(),
+  queue_chat: z.boolean().optional(),
+});
+export type MatterReviewReq = z.infer<typeof MatterReviewReq>;
+export const MatterReviewRes = z.object({
+  ok: z.boolean(),
+  matter_id: z.string(),
+  review_id: z.number().optional(),
+  queued_chat: z.boolean().optional(),
+});
+export type MatterReviewRes = z.infer<typeof MatterReviewRes>;
 /** POST /api/v1/matter-ops/:id/undo — 409 when already undone. */
 export const MatterOpUndoRes = z.object({ op: MatterOp });
 
@@ -640,6 +662,18 @@ export const MirrorHypothesis = z.object({
   owner_note: z.string().optional(),
 });
 export type MirrorHypothesis = z.infer<typeof MirrorHypothesis>;
+export const MirrorVoiceSuggestion = z.object({
+  recommended_prefs: z.array(z.string()),
+  rationale: z.string(),
+  draft_rules: z.array(z.string()).optional(),
+});
+export type MirrorVoiceSuggestion = z.infer<typeof MirrorVoiceSuggestion>;
+export const MirrorPracticeSuggestion = z.object({
+  title: z.string(),
+  body: z.string(),
+  markdown_snippet: z.string(),
+});
+export type MirrorPracticeSuggestion = z.infer<typeof MirrorPracticeSuggestion>;
 export const MirrorRes = z.object({
   birth_ready: z.boolean(),
   bazi: BaziChartData.optional(),
@@ -648,6 +682,8 @@ export const MirrorRes = z.object({
   intro: z.string().optional(),
   reading_id: z.string().optional(),
   voice_ready: z.boolean().optional(),
+  voice_suggestion: MirrorVoiceSuggestion.optional(),
+  practice_suggestion: MirrorPracticeSuggestion.optional(),
 });
 export type MirrorRes = z.infer<typeof MirrorRes>;
 
