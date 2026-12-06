@@ -136,7 +136,8 @@ test('preload.cjs keeps the bridge narrow (no models.probe or modelVault.revealF
   assert.equal(channels.includes('models.probe'), false, 'models.probe IPC must stay removed (P0)')
   assert.equal(channels.includes('modelVault.revealForRestore'), false, 'modelVault.revealForRestore IPC must stay removed (P0)')
   assert.deepEqual(channels.sort(), [
-    'app.info', // read-only build identity (S0)
+    'app.info', 'app.openDataDir', // read-only build identity (S0) + reveal local data directory
+    'artifact.revoke', 'artifact.setNetwork', 'artifact.stageSite', 'artifact.stageWidget', // isolated ut-artifact:// preview/widget store
     'bootstrap.connectExisting', 'bootstrap.initialize', 'bootstrap.migrateLocal', 'bootstrap.preflight',
     'bootstrap.provision', 'bootstrap.restart', 'bootstrap.tunnelStatus', 'bootstrap.upgrade',
     'device.publicKey', 'device.sign',
@@ -147,7 +148,7 @@ test('preload.cjs keeps the bridge narrow (no models.probe or modelVault.revealF
     'modelVault.list', 'modelVault.remove', 'modelVault.restoreToLocalHub', 'modelVault.save',
     'notify.badge', 'notify.show',
     'pair.accept', 'pair.cancel', 'pair.current', 'pair.forget', 'pair.pending', 'pair.save', 'pair.takeLink',
-    'updater.check', 'updater.download', 'updater.state',
+    'updater.check', 'updater.download', 'updater.quitAndInstall', 'updater.state',
   ])
 })
 

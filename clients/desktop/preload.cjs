@@ -30,8 +30,45 @@ contextBridge.exposeInMainWorld('ut', {
     },
   },
   link: { open: (url) => ipcRenderer.invoke('link.open', String(url)) },
-  app: { info: () => ipcRenderer.invoke('app.info') },
+  app: {
+    info: () => ipcRenderer.invoke('app.info'),
+    openDataDir: (scope) =>
+      ipcRenderer.invoke('app.openDataDir', scope === 'local-hub' || scope === 'userData' ? scope : undefined),
+  },
   html: { open: (sha, bytes) => ipcRenderer.invoke('html.open', String(sha), bytes) },
+  artifact: {
+    stageSite: (req) =>
+      ipcRenderer.invoke('artifact.stageSite', {
+        id: String(req?.id ?? ''),
+        ...(req?.version !== undefined ? { version: req.version } : {}),
+        ...(typeof req?.entry === 'string' ? { entry: req.entry } : {}),
+        files: Array.isArray(req?.files)
+          ? req.files.map((f) => ({
+              path: String(f?.path ?? ''),
+              ...(f?.bytes != null && ArrayBuffer.isView(f.bytes) ? { bytes: f.bytes } : {}),
+              ...(typeof f?.base64 === 'string' ? { base64: f.base64 } : {}),
+              ...(typeof f?.mime === 'string' ? { mime: f.mime } : {}),
+            }))
+          : [],
+        ...(typeof req?.allowNetwork === 'boolean' ? { allowNetwork: req.allowNetwork } : {}),
+      }),
+    stageWidget: (req) =>
+      ipcRenderer.invoke('artifact.stageWidget', {
+        id: String(req?.id ?? ''),
+        html: String(req?.html ?? ''),
+        ...(req?.themeVars && typeof req.themeVars === 'object'
+          ? {
+              themeVars: Object.fromEntries(
+                Object.entries(req.themeVars).map(([k, v]) => [String(k), String(v)]),
+              ),
+            }
+          : {}),
+        ...(req?.theme === 'light' || req?.theme === 'dark' ? { theme: req.theme } : {}),
+        ...(typeof req?.allowNetwork === 'boolean' ? { allowNetwork: req.allowNetwork } : {}),
+      }),
+    setNetwork: (token, allowNetwork) => ipcRenderer.invoke('artifact.setNetwork', String(token ?? ''), Boolean(allowNetwork)),
+    revoke: (token) => ipcRenderer.invoke('artifact.revoke', String(token ?? '')),
+  },
   bootstrap: {
     preflight: (target) => ipcRenderer.invoke('bootstrap.preflight', { host: String(target?.host ?? '') }),
     initialize: (target, confirmation) => ipcRenderer.invoke('bootstrap.initialize', { host: String(target?.host ?? '') }, String(confirmation ?? '')),
@@ -86,6 +123,7 @@ contextBridge.exposeInMainWorld('ut', {
     state: () => ipcRenderer.invoke('updater.state'),
     check: () => ipcRenderer.invoke('updater.check'),
     download: () => ipcRenderer.invoke('updater.download'),
+    quitAndInstall: () => ipcRenderer.invoke('updater.quitAndInstall'),
     onStatus: (cb) => {
       const fn = (_e, st) => cb(st)
       ipcRenderer.on('updater.status', fn)

@@ -15,8 +15,9 @@ import { promisify } from 'node:util'
 const execFileAsync = promisify(execFile)
 
 export const GITHUB_REPO = 'SizeSStudio/UnTread'
-export const RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=10`
+export const RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=100`
 export const RELEASES_PAGE = `https://github.com/${GITHUB_REPO}/releases`
+export const MAX_RELEASE_PAGES = 3
 const MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024 // 512 MiB hard ceiling
 const MAX_REDIRECTS = 5
 
@@ -98,6 +99,7 @@ export function pickReleaseUpdate(
   releases: GitHubRelease[],
   currentVersion: string,
   platform: NodeJS.Platform = process.platform,
+  extraHosts?: ReadonlySet<string>,
 ): FoundRelease | null {
   if (platform !== 'darwin') return null
   let best: FoundRelease | null = null
@@ -112,12 +114,27 @@ export function pickReleaseUpdate(
     const dmg = assets.find(
       (a) => a.name === `UnTread-${ver}-unsigned.dmg` || (a.name.startsWith(`UnTread-${ver}`) && a.name.endsWith('.dmg')),
     )
-    if (!dmg || !isAllowedDownloadUrl(dmg.browser_download_url)) continue
-    const sums = assets.find((a) => a.name === 'SHA256SUMS.txt' && isAllowedDownloadUrl(a.browser_download_url))
-    const releaseUrl = r.html_url && isAllowedDownloadUrl(r.html_url) ? r.html_url : `${RELEASES_PAGE}/tag/${encodeURIComponent(r.tag_name)}`
+    if (!dmg || !isAllowedDownloadUrl(dmg.browser_download_url, extraHosts)) continue
+    const sums = assets.find((a) => a.name === 'SHA256SUMS.txt' && isAllowedDownloadUrl(a.browser_download_url, extraHosts))
+    const releaseUrl = r.html_url && isAllowedDownloadUrl(r.html_url, extraHosts) ? r.html_url : `${RELEASES_PAGE}/tag/${encodeURIComponent(r.tag_name)}`
     best = { version: ver, releaseUrl, assetName: dmg.name, assetUrl: dmg.browser_download_url, sumsUrl: sums?.browser_download_url ?? null }
   }
   return best
+}
+
+/** Parse RFC 8288 HTTP Link header and return the URL for `rel="next"`, or null if absent. */
+export function parseNextLink(linkHeader: string | null | undefined): string | null {
+  if (!linkHeader) return null
+  for (const part of linkHeader.split(',')) {
+    const m = /^\s*<([^>]+)>\s*(?:;(.*))?$/.exec(part)
+    if (!m) continue
+    const url = m[1]!.trim()
+    const params = m[2] ?? ''
+    if (/(?:^|;)\s*rel\s*=\s*(?:"next"|next)(?:\s*;|\s*$)/i.test(params)) {
+      return url
+    }
+  }
+  return null
 }
 
 /** Detect if we are running from a packaged UnTread.app bundle (returns `/…/UnTread.app` or null in dev mode). */
@@ -149,6 +166,43 @@ export async function safeFetch(
     return res
   }
   throw new Error('更新重定向次数过多')
+}
+
+/**
+ * Fetch GitHub Releases across up to `maxPages` pages (default 3) following RFC 8288 `Link: rel="next"` headers.
+ * Every next-page URL is validated against the HTTPS GitHub host allowlist so non-client tags never hide desktop updates.
+ */
+export async function fetchReleases(opts?: {
+  apiUrl?: string
+  maxPages?: number
+  extraHosts?: ReadonlySet<string>
+}): Promise<GitHubRelease[]> {
+  const maxPages = Math.max(1, opts?.maxPages ?? MAX_RELEASE_PAGES)
+  const all: GitHubRelease[] = []
+  let nextUrl: string | null = opts?.apiUrl ?? RELEASES_API
+  for (let page = 0; page < maxPages && nextUrl; page++) {
+    let res: Response
+    try {
+      res = await safeFetch(nextUrl, {
+        headers: { accept: 'application/vnd.github+json' },
+        extraHosts: opts?.extraHosts,
+      })
+    } catch (e) {
+      if (page > 0 && all.length > 0) break
+      throw e
+    }
+    const batch = (await res.json()) as unknown
+    if (Array.isArray(batch)) {
+      all.push(...(batch as GitHubRelease[]))
+    }
+    const next = parseNextLink(res.headers.get('link'))
+    if (next && isAllowedDownloadUrl(next, opts?.extraHosts)) {
+      nextUrl = next
+    } else {
+      nextUrl = null
+    }
+  }
+  return all
 }
 
 /** Download a file to `destDir/<fileName>`, verify exact SHA-256 against `expectedSha`, and clean up on any error. */
@@ -250,7 +304,12 @@ open -a "$dst"
 export class DesktopUpdater {
   #state: UpdateState
   #found: FoundRelease | null = null
+  #downloadedDmg: string | null = null
+  #swapLaunched = false
   #cacheDir: string
+  #apiUrl: string
+  #extraHosts?: ReadonlySet<string>
+  #platform: NodeJS.Platform
   #onChange?: (s: UpdateState) => void
   #openPath: (file: string) => Promise<string>
   #quitApp: () => void
@@ -259,11 +318,17 @@ export class DesktopUpdater {
   constructor(opts: {
     currentVersion: string
     cacheDir: string
+    apiUrl?: string
+    extraHosts?: ReadonlySet<string>
+    platform?: NodeJS.Platform
     onChange?: (s: UpdateState) => void
     openPath: (file: string) => Promise<string>
     quitApp: () => void
   }) {
     this.#cacheDir = opts.cacheDir
+    this.#apiUrl = opts.apiUrl ?? RELEASES_API
+    this.#extraHosts = opts.extraHosts
+    this.#platform = opts.platform ?? process.platform
     this.#onChange = opts.onChange
     this.#openPath = opts.openPath
     this.#quitApp = opts.quitApp
@@ -290,9 +355,16 @@ export class DesktopUpdater {
     this.#busy = true
     this.#set({ status: 'checking', error: null, progressPct: null })
     try {
-      const res = await safeFetch(RELEASES_API, { headers: { accept: 'application/vnd.github+json' } })
-      const releases = (await res.json()) as GitHubRelease[]
-      const found = pickReleaseUpdate(Array.isArray(releases) ? releases : [], this.#state.currentVersion)
+      const releases = await fetchReleases({
+        apiUrl: this.#apiUrl,
+        maxPages: MAX_RELEASE_PAGES,
+        extraHosts: this.#extraHosts,
+      })
+      const found = pickReleaseUpdate(releases, this.#state.currentVersion, this.#platform, this.#extraHosts)
+      if (!found || found.version !== this.#found?.version) {
+        this.#downloadedDmg = null
+        this.#swapLaunched = false
+      }
       this.#found = found
       if (!found) {
         this.#set({ status: 'up_to_date', latestVersion: this.#state.currentVersion, releaseUrl: RELEASES_PAGE, assetName: null, error: null })
@@ -305,6 +377,25 @@ export class DesktopUpdater {
       this.#busy = false
     }
     return this.state()
+  }
+
+  async #applyDownloadedDmg(dmgPath: string): Promise<void> {
+    this.#set({ status: 'installing', progressPct: 100 })
+    const bundle = detectAppBundlePath(process.execPath, this.#platform)
+    let canSwap = false
+    if (bundle) {
+      try { accessSync(path.dirname(bundle), fsConst.W_OK); canSwap = true } catch { canSwap = false }
+    }
+    if (canSwap && bundle) {
+      await launchMacAppSwap(dmgPath, bundle)
+      this.#swapLaunched = true
+      this.#set({ status: 'ready', progressPct: 100 })
+      setTimeout(() => this.#quitApp(), 150)
+    } else {
+      const err = await this.#openPath(dmgPath)
+      if (err) throw new Error('校验已通过，但无法自动打开 DMG')
+      this.#set({ status: 'ready', progressPct: 100 })
+    }
   }
 
   /** Download the available update, strictly verify SHA-256, and either swap+relaunch (packaged .app) or open the DMG. */
@@ -322,34 +413,42 @@ export class DesktopUpdater {
     this.#busy = true
     this.#set({ status: 'downloading', progressPct: 0, error: null })
     try {
-      const sumsRes = await safeFetch(target.sumsUrl)
+      const sumsRes = await safeFetch(target.sumsUrl, { extraHosts: this.#extraHosts })
       const expectedSha = parseSha256Sums(await sumsRes.text(), target.assetName)
       if (!expectedSha) throw new Error('SHA256SUMS.txt 中未找到该安装包的校验和')
 
       const dmgPath = await downloadAndVerify(target.assetUrl, this.#cacheDir, target.assetName, expectedSha, {
+        extraHosts: this.#extraHosts,
         onProgress: (pct) => this.#set({ status: 'downloading', progressPct: pct }),
       })
-
-      this.#set({ status: 'installing', progressPct: 100 })
-      const bundle = detectAppBundlePath()
-      let canSwap = false
-      if (bundle) {
-        try { accessSync(path.dirname(bundle), fsConst.W_OK); canSwap = true } catch { canSwap = false }
-      }
-      if (canSwap && bundle) {
-        await launchMacAppSwap(dmgPath, bundle)
-        this.#set({ status: 'ready', progressPct: 100 })
-        setTimeout(() => this.#quitApp(), 150)
-      } else {
-        const err = await this.#openPath(dmgPath)
-        if (err) throw new Error('校验已通过，但无法自动打开 DMG')
-        this.#set({ status: 'ready', progressPct: 100 })
-      }
+      this.#downloadedDmg = dmgPath
+      await this.#applyDownloadedDmg(dmgPath)
     } catch (e) {
       this.#set({ status: 'error', progressPct: null, error: e instanceof Error ? e.message : '下载或安装更新失败' })
     } finally {
       this.#busy = false
     }
     return this.state()
+  }
+
+  /** Complete an already-verified update (relaunch swapped .app or open verified DMG), or download and install if not yet fetched. */
+  async quitAndInstall(): Promise<UpdateState> {
+    if (this.#busy) return this.state()
+    if (this.#swapLaunched) {
+      this.#quitApp()
+      return this.state()
+    }
+    if (this.#downloadedDmg && existsSync(this.#downloadedDmg)) {
+      this.#busy = true
+      try {
+        await this.#applyDownloadedDmg(this.#downloadedDmg)
+      } catch (e) {
+        this.#set({ status: 'error', progressPct: null, error: e instanceof Error ? e.message : '安装更新失败' })
+      } finally {
+        this.#busy = false
+      }
+      return this.state()
+    }
+    return this.downloadAndInstall()
   }
 }
