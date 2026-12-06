@@ -499,3 +499,62 @@ export const MemoryKbQueryRes = z.object({
   error: z.string().optional(),
 });
 export type MemoryKbQueryRes = z.infer<typeof MemoryKbQueryRes>;
+
+// ── KB Claim Governance Kanban Board (v0.27) ────────────────────────────────────────────────────────────────────
+
+export const KbGovernanceStage = z.enum(["inbox", "active", "disputed", "verified", "superseded", "rejected", "archived"]);
+export type KbGovernanceStage = z.infer<typeof KbGovernanceStage>;
+
+export const KbBoardClaim = z.object({
+  claim_id: z.string(),
+  entity_id: z.string().nullable().optional(),
+  topic: text,
+  text,
+  kb_status: z.string(),
+  stage: KbGovernanceStage,
+  note: text.nullable().optional(),
+  doc_date: z.string().nullable().optional(),
+  superseded_by: text.nullable().optional(),
+  updated_by: z.string().nullable().optional(),
+  updated_at: ms.nullable().optional(),
+});
+export type KbBoardClaim = z.infer<typeof KbBoardClaim>;
+
+/** GET /api/v1/memory/kb-board?entity_id=&stage=&q=&limit= — Kanban governance view over KB claims. */
+export const KbBoardQuery = z.object({
+  entity_id: z.string().max(240).optional(),
+  stage: KbGovernanceStage.optional(),
+  q: z.string().max(200).optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+});
+export type KbBoardQuery = z.infer<typeof KbBoardQuery>;
+
+export const KbBoardRes = z.object({
+  seq,
+  connected: z.boolean(),
+  error: text.nullable().optional(),
+  stages: z.array(KbGovernanceStage),
+  claims: z.array(KbBoardClaim),
+  counts: z.record(z.string(), int.nonnegative()),
+});
+export type KbBoardRes = z.infer<typeof KbBoardRes>;
+
+/** POST /api/v1/memory/kb-claim-stage — move a KB claim to a governance stage with optional owner note. */
+export const KbClaimGovernanceReq = z.object({
+  claim_id: z.string().trim().min(1).max(240),
+  entity_id: z.string().trim().max(240).optional(),
+  stage: KbGovernanceStage,
+  note: z.string().max(2000).optional(),
+});
+export type KbClaimGovernanceReq = z.infer<typeof KbClaimGovernanceReq>;
+
+export const KbClaimGovernanceRes = z.object({
+  ok: z.boolean(),
+  claim_id: z.string(),
+  entity_id: z.string().nullable(),
+  stage: KbGovernanceStage,
+  note: text.nullable(),
+  updated_by: z.string(),
+  updated_at: ms,
+});
+export type KbClaimGovernanceRes = z.infer<typeof KbClaimGovernanceRes>;

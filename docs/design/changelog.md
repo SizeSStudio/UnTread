@@ -2,6 +2,20 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.27 方向修订：工作域多 Agent 作战室、应用内隔离 HTML/Widget 预览、看板与任务 DAG（2026-12-06）
+更新 `DESIGN.md`、§办1.6、§办3.4、§触6.1、§触6.3、§触6.8、§触6.10（D14）、§附1、§附4、`tech/04-schema.md`：
+- **缘由**：守住 §0 第一性原理（单一成长陪伴主 agent、`self/` 与个人域隐私隔离、L2 外发审批卡、密钥只写不读）的同时，v0.26 中几项早年收紧过窄的限制已影响日常工作协同与交互体验：多角色工作协同缺少共享空间与任务依赖编排、agent 生成的图表/交互原型只能跳系统浏览器查看、事项/任务/知识库主张缺少看板与依赖图视角、排障与迁移缺少开箱即用的工具与门禁。
+- **工作域多 Agent 协同作战室 + 任务 DAG（§办1.6、§办3.4）**：
+  - 新增仅限 `work` 域的 `rooms` / `room_participants` / `room_messages` 表与 `/api/v1/rooms/**` 协议（主 agent、专项幕僚、节点执行器同室协同，显式 `@mention` + `wake_budget` 防空转，支持 `queue` / `steer` 插话，严禁触碰 `self/` 与个人域）。
+  - 扩展 `tasks` 与 `/api/v1/tasks/:id`（`PATCH`）/`watch`：新增 `parent_id`、`task_deps`（`depends_on`，支持 `require_done` 按完成或进入评审解锁）、`base_branch`、`room_id`、`review_state`、`watch_json`。
+- **应用内隔离 HTML 制品与内嵌生成式组件（D14 修订，§触6.3、§触6.8）**：
+  - 新增 `artifacts` 表与 `/api/v1/artifacts/**` 协议（`site` / `widget` / `file`，版本化落入 Hub blobs）。
+  - Electron 以独立自定义协议 `ut-artifact://`（无 `preload`、无 `nodeIntegration`、无 `contextBridge`，永不命中 `fromApp()`）承载应用内 HTML 站点与对话内嵌生成式 Widget；默认开启外网（`allow_network: true`）以直接加载 CDN 图表/样式/图片/API，支持按件实时切换为严格离线 CSP（`allow_network: false`）。
+  - 主壳 `ut-app://app/` 上的 Markdown、diff、消息、邮件与审批卡**照旧**严格禁用原始 HTML 与远程图片，`--selftest` 门禁与主壳 CSP 不放宽。
+- **看板、Plan DAG、全局检索与运维排障（§触6.1、`v6.sql`、`migrate.ts`）**：
+  - 事项扩展可选 `board_stage`（`triage|active|waiting|review|paused|done`，`PATCH /api/v1/matters/:id/stage`）；知识库新增 `kb_claim_governance` 与 `/api/v1/memory/kb-board` / `kb-claim-stage` 看板治理；新增 `/api/v1/search`、`/api/v1/workspace/{files,file}`、`/api/v1/diagnostics/{overview,logs,problems,bundle}`、`/api/v1/mcp/test` 及 `/api/v1/threads/:id/{context,compact}`。
+  - 数据库升级至 `v6.sql`（全部 `STRICT`）；`migrate.ts` 在对已有文件库执行待跑迁移前自动尽力做 `VACUUM INTO` 快照（`pre-migrate-v<from>-<ts>.db`，保留最新 3 份）；新增 `scripts/check-migrations-frozen.sh` 并接入 `.github/workflows/check.yml` 防止已发版 SQL 迁移被篡改。
+
 ### 设置 › 主节点 › 加一台：分电脑和手机，手机要远端中继（S5，2026-12-05）
 更新 §触6.7「配对」：
 - **缘由**：设置里只有 VPS 常驻时才有「邀请新设备」，出的码带桌面用的中继；主在 Mac 上时那是回环地址，手机连不上。S7-M2（#211）给主加了给手机用的远端中继，但旧主会把 `device` 字段静默丢掉，照样回一个带回环中继的码。

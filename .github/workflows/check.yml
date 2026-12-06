@@ -10,6 +10,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -31,6 +33,8 @@ jobs:
         run: node scripts/import-check.ts
       - name: protocol only grows
         run: node scripts/protocol-check.ts
+      - name: migrations frozen
+        run: bash scripts/check-migrations-frozen.sh
       - name: server tests
         run: npm test
       - name: syntax (TypeScript is run by type stripping, so only erasable syntax is allowed)

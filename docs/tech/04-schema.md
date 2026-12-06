@@ -411,11 +411,18 @@ CREATE TABLE tasks(
   matter_id INTEGER,
   mirrors_json TEXT,                 -- 渠道上的镜像 [{channel, chat, root_msg, thread}]（旧 wb_root_msg、wb_thread）
   steps_json TEXT,                   -- v5 (#195)：任务最新规范化分步骤清单 JSON（PlanStep[]），整表覆盖并显式 emit("task", id)
+  parent_id TEXT,                    -- v6 (v0.27)：父任务 id（Plan DAG 层级）
+  base_branch TEXT,                  -- v6 (v0.27)：派生分支基线
+  room_id TEXT,                      -- v6 (v0.27)：关联协同作战室 id
+  review_state TEXT,                 -- v6 (v0.27)：none|in_review|changes_requested|approved
+  watch_json TEXT,                   -- v6 (v0.27)：后台 PR/CI/评论盯守配置 JSON
   started INTEGER, ended INTEGER,
   ts INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX tasks_status ON tasks(status);
 CREATE INDEX tasks_node ON tasks(node, status);
+CREATE INDEX tasks_parent ON tasks(parent_id);
+CREATE INDEX tasks_room ON tasks(room_id);
 ```
 - `waiting`：等我。对应 `approvals` 里 kind=glance|ask、task_id 和 attempt 对得上的 pending 行。
 - `waiting_node`：等这台机器（失联）。
@@ -706,10 +713,12 @@ CREATE TABLE matters(
   merged_into INTEGER,
   paused_at INTEGER,                 -- 进「先搁着」的时刻（§寸5）
   last_activity_at INTEGER,          -- 最近一次动静；触发器维护（§10.3）
-  opened_at INTEGER, closed_at INTEGER, reviewed_at INTEGER
+  opened_at INTEGER, closed_at INTEGER, reviewed_at INTEGER,
+  board_stage TEXT                   -- v6 (v0.27)：看板列覆盖 triage|active|waiting|review|paused|done
 ) STRICT;
 CREATE INDEX matters_parent ON matters(parent_id);
 CREATE INDEX matters_active ON matters(status, last_activity_at);
+CREATE INDEX matters_board_stage ON matters(board_stage, last_activity_at);
 ```
 - ※ 沉降层（§寸4）和浮出（§寸5）按 `last_activity_at` 算，不另存：
   ```sql
@@ -1235,6 +1244,119 @@ CREATE INDEX action_traces_status_ts ON action_traces(status, ts);
 ```
 - 胶水层 6 类核心链路（分拣、推送/发件、审批、镜头、任务、守卫）的只追加过程审计流；写入统一经 `hub/src/audit/traces.ts` 脱敏且不抛错，严禁落盘密钥、token、生辰全文或 `self/` 私人正文（§读5.1）。
 - 只读接口 `GET /api/v1/traces` 与 `GET /api/v1/traces/:traceId` 按 `trace_id` 聚合与下钻，不进高频 `change_log` 流。
+
+### 9.6 协同作战室、任务 DAG、应用内制品与知识库治理（v6，v0.27）
+
+**rooms**　新（v6，v0.27）· 保留 · 显式 / 按需拉 · 仅 work 域（严禁接触 `self/` 与个人域）· 不删
+```sql
+CREATE TABLE rooms(
+  id TEXT PRIMARY KEY,               -- rm_<id>
+  title TEXT NOT NULL,
+  goal TEXT,
+  matter_id INTEGER,
+  repo TEXT,
+  node_id TEXT,
+  steward_id TEXT NOT NULL DEFAULT 'main',
+  status TEXT NOT NULL DEFAULT 'active', -- active|archived
+  wake_budget INTEGER NOT NULL DEFAULT 12,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX rooms_status_updated ON rooms(status, updated_at);
+CREATE INDEX rooms_matter ON rooms(matter_id);
+```
+
+**room_participants**　新（v6，v0.27）· 保留 · 显式 / 按需拉 · 仅 work 域 · 随房删
+```sql
+CREATE TABLE room_participants(
+  room_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL,            -- main | specialist:<id> | node:<node_id>:<agent>
+  kind TEXT NOT NULL,                -- main|specialist|node_agent
+  label TEXT NOT NULL,
+  node_id TEXT,
+  agent_type TEXT,
+  specialist_id TEXT,
+  session_ref TEXT,
+  last_seq INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'idle', -- idle|working|waiting|error
+  joined_at INTEGER NOT NULL,
+  PRIMARY KEY(room_id, agent_id)
+) STRICT;
+CREATE INDEX room_participants_status ON room_participants(room_id, status);
+```
+
+**room_messages**　新（v6，v0.27）· 保留 · 按需拉 · 仅 work 域 · 不删
+```sql
+CREATE TABLE room_messages(
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,              -- 房间内单调递增序号（1, 2, ...）
+  author_kind TEXT NOT NULL,         -- owner|agent|system
+  author_id TEXT NOT NULL,
+  author_label TEXT NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'message', -- message|mention|task_card|decision|steer
+  text TEXT NOT NULL,
+  mentions_json TEXT NOT NULL DEFAULT '[]',
+  reply_to_id TEXT,
+  task_id TEXT,
+  status TEXT NOT NULL DEFAULT 'done', -- queued|working|done|error
+  meta_json TEXT,
+  ts INTEGER NOT NULL
+) STRICT;
+CREATE UNIQUE INDEX room_messages_room_seq ON room_messages(room_id, seq);
+CREATE INDEX room_messages_room_ts ON room_messages(room_id, ts);
+CREATE INDEX room_messages_task ON room_messages(task_id);
+```
+
+**task_deps**　新（v6，v0.27）· 保留 · 显式（task）· 同 tasks · 随任务删
+```sql
+CREATE TABLE task_deps(
+  task_id TEXT NOT NULL,
+  depends_on_task_id TEXT NOT NULL,
+  require_done INTEGER NOT NULL DEFAULT 1, -- 1 = 需 done，0 = 进 review/in_review 即可解锁
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY(task_id, depends_on_task_id)
+) STRICT;
+CREATE INDEX task_deps_dep ON task_deps(depends_on_task_id);
+```
+
+**artifacts**　新（v6，v0.27）· 保留 · 按需拉 · 随关联 thread/room/task · 不删
+```sql
+CREATE TABLE artifacts(
+  id TEXT PRIMARY KEY,               -- art_<id>
+  kind TEXT NOT NULL,                -- site|widget|file
+  name TEXT NOT NULL,
+  title TEXT,
+  version INTEGER NOT NULL DEFAULT 1,
+  entry TEXT NOT NULL,               -- 入口相对路径，如 index.html
+  blob_sha TEXT NOT NULL,            -- 入口内容 SHA-256（blobs/<sha>）
+  size INTEGER NOT NULL DEFAULT 0,
+  files_json TEXT,                   -- 多文件清单 JSON [{path, size, mime, blob_sha}]
+  allow_network INTEGER NOT NULL DEFAULT 1, -- 默认 1（允许隔离 iframe 出网加载 CDN/图片/API），可按件切换为 0 离线沙箱
+  thread_id TEXT,
+  room_id TEXT,
+  task_id TEXT,
+  ts INTEGER NOT NULL
+) STRICT;
+CREATE INDEX artifacts_thread ON artifacts(thread_id, ts);
+CREATE INDEX artifacts_room ON artifacts(room_id, ts);
+CREATE INDEX artifacts_task ON artifacts(task_id, ts);
+CREATE INDEX artifacts_name_ver ON artifacts(name, version);
+```
+
+**kb_claim_governance**　新（v6，v0.27）· 保留 · 按需拉 · 工作 / 个人按实体 · 不删
+```sql
+CREATE TABLE kb_claim_governance(
+  claim_id TEXT PRIMARY KEY,
+  entity_id TEXT,
+  stage TEXT NOT NULL DEFAULT 'active', -- inbox|active|disputed|verified|superseded|rejected|archived
+  note TEXT,
+  updated_by TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX kb_claim_gov_stage ON kb_claim_governance(stage, updated_at);
+CREATE INDEX kb_claim_gov_entity ON kb_claim_governance(entity_id);
+```
 
 ## 10 change_log 触发器
 
