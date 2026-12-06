@@ -93,6 +93,12 @@ ApproveCard2 ==
   /\ outbox2' = "queued"
   /\ UNCHANGED <<card1, redraftJob, outbox1, sentCount>>
 
+\* User rejects card2 if it exists and is pending
+CloseCard2NoSend ==
+  /\ card2 = "pending"
+  /\ card2' = "rejected"
+  /\ UNCHANGED <<card1, redraftJob, outbox1, outbox2, sentCount>>
+
 \* Outbox delivers outbox1 (idempotent across crash/recover via idem_key)
 Outbox1StartSend ==
   /\ outbox1 = "queued"
@@ -127,6 +133,15 @@ Outbox2Deliver ==
   /\ sentCount' = sentCount + 1
   /\ UNCHANGED <<card1, card2, redraftJob, outbox1>>
 
+\* Genuine intended terminal state: all cards decided/closed, redraft settled, approved outboxes sent
+Terminated ==
+  /\ card1 # "pending"
+  /\ card2 # "pending"
+  /\ redraftJob \in {"none", "done", "dropped"}
+  /\ outbox1 \in {"none", "sent"}
+  /\ outbox2 \in {"none", "sent"}
+  /\ UNCHANGED vars
+
 Next ==
   \/ RequestRedraft
   \/ StartRedraft
@@ -134,14 +149,24 @@ Next ==
   \/ CloseCard1NoSend
   \/ RedraftSubmit
   \/ ApproveCard2
+  \/ CloseCard2NoSend
   \/ Outbox1StartSend
   \/ Outbox1CrashRecover
   \/ Outbox1Deliver
   \/ Outbox1FailAndRetry
   \/ RetryApprovedCard1
   \/ Outbox2Deliver
+  \/ Terminated
 
-Spec == Init /\ [][Next]_vars
+Fairness ==
+  /\ WF_vars(StartRedraft)
+  /\ WF_vars(RedraftSubmit)
+  /\ WF_vars(Outbox1StartSend)
+  /\ WF_vars(RetryApprovedCard1)
+  /\ SF_vars(Outbox1Deliver)
+  /\ WF_vars(Outbox2Deliver)
+
+Spec == Init /\ [][Next]_vars /\ Fairness
 
 \* ── Safety Invariants ───────────────────────────────────────────────────────
 \* At most ONE message may EVER be sent in the user's name for the same trigger message!
@@ -162,5 +187,12 @@ Safety ==
   /\ Inv_AtMostOnceSendPerTrigger
   /\ Inv_NoRedraftAfterClose
   /\ Inv_OnlyApprovedSends
+
+\* ── Temporal Liveness ───────────────────────────────────────────────────────
+\* Any queued/running redraft eventually settles (done or dropped), and every approved outbox eventually delivers.
+Liveness_RedraftAndOutboxSettle ==
+  /\ []((redraftJob \in {"queued", "running"}) => <>(redraftJob \in {"done", "dropped"}))
+  /\ []((outbox1 = "queued") => <>(outbox1 = "sent"))
+  /\ []((outbox2 = "queued") => <>(outbox2 = "sent"))
 
 =============================================================================

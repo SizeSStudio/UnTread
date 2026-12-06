@@ -176,6 +176,7 @@ test("lens: waits for the hub's node; then one offline Claude Code task with onl
     assert.ok(r.frozen_hash);
     assert.equal(r.chart_ref, null, "nothing to freeze for 六爻");
     const lane = s.db.all<any>("SELECT kind, name FROM run_items WHERE lane = ?", `task:${task}`);
+    assert.ok(lane.length > 0, "expected tool run_items in task lane");
     assert.ok(lane.every((x) => x.kind === "tool"), `only the steps' names: ${JSON.stringify(lane)}`);
     const blobs = JSON.stringify(s.db.all("SELECT * FROM run_items WHERE lane = ?", `task:${task}`));
     assert.ok(!blobs.includes(question) && !blobs.includes("泰卦九二"), "no text or tool payloads in the lane");

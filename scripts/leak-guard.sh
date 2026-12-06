@@ -16,15 +16,76 @@ pat+='|sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9]{32,}'                           
 pat+='|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}'                               # GitHub tokens
 pat+='|AKIA[0-9A-Z]{16}'
 allow='noreply@anthropic\.com|sbot@localhost|ut@localhost|@[a-z-]+/|git@github\.com'
+hits=""
+file_count=0
 if [ -n "$dir" ]; then
-  hits=$(grep -rnIEo "$pat" "$dir" 2>/dev/null | cut -c1-200)
+  if ! raw_count=$(find "$dir" -type f -print0 | tr -dc '\0' | wc -c); then
+    echo "leak-guard: failed to enumerate files in $dir" >&2
+    exit 2
+  fi
+  file_count=$(printf '%s' "$raw_count" | tr -d '[:space:]')
+  if [ "${file_count:-0}" -le 0 ]; then
+    echo "leak-guard: 0 files scanned in $dir" >&2
+    exit 2
+  fi
+  grep_out=$(grep -rnIEo "$pat" "$dir")
+  rc=$?
+  if [ "$rc" -ge 2 ]; then
+    echo "leak-guard: grep failed scanning $dir (exit $rc)" >&2
+    exit "$rc"
+  fi
+  if [ "$rc" -eq 0 ] && [ -n "$grep_out" ]; then
+    hits=$(printf '%s\n' "$grep_out" | cut -c1-200)
+  fi
 else
   pat+='|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}'                                       # email addresses
-  hits=$(git ls-files -z | grep -zv '^scripts/leak-guard\.sh$' | xargs -0 grep -nIEo "$pat" 2>/dev/null | grep -vE "$allow")
+  tmp_list=$(mktemp) || exit 2
+  trap 'rm -f "$tmp_list"' EXIT
+  if ! git ls-files -z > "$tmp_list"; then
+    echo "leak-guard: git ls-files failed" >&2
+    exit 2
+  fi
+  batch=()
+  run_grep_batch() {
+    [ "${#batch[@]}" -eq 0 ] && return 0
+    local out rc
+    out=$(grep -nIEo "$pat" -- "${batch[@]}")
+    rc=$?
+    if [ "$rc" -ge 2 ]; then
+      echo "leak-guard: grep failed (exit $rc)" >&2
+      exit "$rc"
+    fi
+    if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+      hits+="${hits:+$'\n'}${out}"
+    fi
+    batch=()
+  }
+  while IFS= read -r -d '' f; do
+    [ "$f" = "scripts/leak-guard.sh" ] && continue
+    file_count=$((file_count + 1))
+    batch+=("$f")
+    if [ "${#batch[@]}" -ge 500 ]; then
+      run_grep_batch
+    fi
+  done < "$tmp_list"
+  run_grep_batch
+  if [ "$file_count" -le 0 ]; then
+    echo "leak-guard: 0 tracked files scanned" >&2
+    exit 2
+  fi
+  if [ -n "$hits" ]; then
+    filtered=$(printf '%s\n' "$hits" | grep -vE "$allow")
+    rc=$?
+    if [ "$rc" -ge 2 ]; then
+      echo "leak-guard: allowlist filter failed (exit $rc)" >&2
+      exit "$rc"
+    fi
+    hits="$filtered"
+  fi
 fi
 if [ -n "$hits" ]; then
   echo "leak-guard: these look like instance data or credentials; move them to config/secrets on the server:" >&2
   echo "$hits" >&2
   exit 1
 fi
-echo "leak-guard: clean${dir:+ ($dir)}"
+echo "leak-guard: clean${dir:+ ($dir)} ($file_count files)"

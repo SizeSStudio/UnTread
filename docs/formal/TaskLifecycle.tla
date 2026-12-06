@@ -30,18 +30,19 @@ VARIABLES
   nodeLive,          \* BOOLEAN
   nodePendingPerm,   \* BOOLEAN
   openInFlight,      \* BOOLEAN
-  turnInFlight,      \* "none" | "normal" | "quota"
+  turnInFlight,      \* "none" | "normal" | "quota" | "resume"
   cleanupInFlight,   \* 0..2
   cleanup1Saved,     \* "none" | "kept" | "deleting"
   cleanup2Saved,     \* "none" | "kept" | "deleting"
+  cleanup2Tried,     \* BOOLEAN: bounds concurrent cleanup2 CAS attempt to keep state space finite
   permInFlight,      \* "none" | "waiting_snap"
-  quotaFailed,       \* BOOLEAN
+  quotaFailed,       \* BOOLEAN: last quota-resume attempt failed and no subsequent recovery turn succeeded
   nodeTurnFailed,    \* BOOLEAN
   stalePermRejected  \* BOOLEAN
 
 vars == <<taskStatus, wasCancelled, sessionRef, procState, wtState,
           nodeOnline, nodeSess, nodeLive, nodePendingPerm,
-          openInFlight, turnInFlight, cleanupInFlight, cleanup1Saved, cleanup2Saved,
+          openInFlight, turnInFlight, cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried,
           permInFlight, quotaFailed, nodeTurnFailed, stalePermRejected>>
 
 TypeOK ==
@@ -55,10 +56,11 @@ TypeOK ==
   /\ nodeLive \in BOOLEAN
   /\ nodePendingPerm \in BOOLEAN
   /\ openInFlight \in BOOLEAN
-  /\ turnInFlight \in {"none", "normal", "quota"}
+  /\ turnInFlight \in {"none", "normal", "quota", "resume"}
   /\ cleanupInFlight \in 0..2
   /\ cleanup1Saved \in {"none", "kept", "deleting"}
   /\ cleanup2Saved \in {"none", "kept", "deleting"}
+  /\ cleanup2Tried \in BOOLEAN
   /\ permInFlight \in {"none", "waiting_snap"}
   /\ quotaFailed \in BOOLEAN
   /\ nodeTurnFailed \in BOOLEAN
@@ -79,6 +81,7 @@ Init ==
   /\ cleanupInFlight = 0
   /\ cleanup1Saved = "none"
   /\ cleanup2Saved = "none"
+  /\ cleanup2Tried = FALSE
   /\ permInFlight = "none"
   /\ quotaFailed = FALSE
   /\ nodeTurnFailed = FALSE
@@ -93,7 +96,7 @@ StartOpenSession ==
   /\ openInFlight' = TRUE
   /\ UNCHANGED <<wasCancelled, sessionRef, procState, wtState, nodeOnline,
                  nodeSess, nodeLive, nodePendingPerm, turnInFlight,
-                 cleanupInFlight, cleanup1Saved, cleanup2Saved, permInFlight,
+                 cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried, permInFlight,
                  quotaFailed, nodeTurnFailed, stalePermRejected>>
 
 FinishOpenSessionOk ==
@@ -107,7 +110,7 @@ FinishOpenSessionOk ==
        /\ nodeSess' = "running"
        /\ nodeLive' = TRUE
        /\ UNCHANGED <<taskStatus, wasCancelled, nodeOnline, nodePendingPerm, turnInFlight,
-                      cleanupInFlight, cleanup1Saved, cleanup2Saved, permInFlight,
+                      cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried, permInFlight,
                       quotaFailed, nodeTurnFailed, stalePermRejected>>
      ELSE \* Fixed: re-check tasks.status in DB tx; if cancelled, tear down node session & mark wt kept
        IF taskStatus = "cancelled"
@@ -118,7 +121,7 @@ FinishOpenSessionOk ==
          /\ nodeSess' = "idle"
          /\ nodeLive' = FALSE
          /\ UNCHANGED <<taskStatus, wasCancelled, nodeOnline, nodePendingPerm, turnInFlight,
-                        cleanupInFlight, cleanup1Saved, cleanup2Saved, permInFlight,
+                        cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried, permInFlight,
                         quotaFailed, nodeTurnFailed, stalePermRejected>>
        ELSE
          /\ sessionRef' = "ref1"
@@ -127,12 +130,12 @@ FinishOpenSessionOk ==
          /\ nodeSess' = "running"
          /\ nodeLive' = TRUE
          /\ UNCHANGED <<taskStatus, wasCancelled, nodeOnline, nodePendingPerm, turnInFlight,
-                        cleanupInFlight, cleanup1Saved, cleanup2Saved, permInFlight,
+                        cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried, permInFlight,
                         quotaFailed, nodeTurnFailed, stalePermRejected>>
 
 \* ── 2. cancelTask (engine-finish.ts:113-131) ────────────────────────────────
 CancelTask ==
-  /\ taskStatus \in {"queued", "running", "waiting", "waiting_node"}
+  /\ taskStatus \in {"queued", "running", "waiting", "waiting_node", "interrupted"}
   /\ taskStatus' = "cancelled"
   /\ wasCancelled' = TRUE
   /\ IF sessionRef = "ref1" /\ procState = "live"
@@ -143,7 +146,7 @@ CancelTask ==
           /\ wtState' = IF wtState = "in_use" THEN "kept" ELSE wtState
      ELSE /\ UNCHANGED <<procState, nodeLive, nodeSess, nodePendingPerm, wtState>>
   /\ UNCHANGED <<sessionRef, nodeOnline, openInFlight, turnInFlight,
-                 cleanupInFlight, cleanup1Saved, cleanup2Saved, permInFlight,
+                 cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried, permInFlight,
                  quotaFailed, nodeTurnFailed, stalePermRejected>>
 
 \* ── 3. Node turn completes -> idle / done ───────────────────────────────────
@@ -158,21 +161,23 @@ NodeTurnFinish ==
           /\ wtState' = IF wtState = "in_use" THEN "kept" ELSE wtState
      ELSE UNCHANGED <<taskStatus, wtState>>
   /\ UNCHANGED <<wasCancelled, sessionRef, procState, nodeOnline, nodeLive,
-                 openInFlight, turnInFlight, cleanupInFlight, cleanup1Saved, cleanup2Saved,
+                 openInFlight, turnInFlight, cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried,
                  permInFlight, quotaFailed, nodeTurnFailed, stalePermRejected>>
 
-\* ── 4. sendTaskTurn & quota resume (engine-session.ts:305-329, 365-368; engine-finish.ts:249-253) ─
+\* ── 4. sendTaskTurn, quota resume & interrupted recovery (engine-session.ts; engine-finish.ts) ─
 StartNormalTurn ==
   /\ taskStatus = "done"
   /\ sessionRef = "ref1"
   /\ nodeOnline
   /\ turnInFlight = "none"
   /\ ~openInFlight
+  /\ cleanupInFlight = 0
+  /\ wtState # "deleted"
   /\ taskStatus' = "running"
   /\ turnInFlight' = "normal"
   /\ UNCHANGED <<wasCancelled, sessionRef, procState, wtState, nodeOnline,
                  nodeSess, nodeLive, nodePendingPerm, openInFlight,
-                 cleanupInFlight, cleanup1Saved, cleanup2Saved, permInFlight,
+                 cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried, permInFlight,
                  quotaFailed, nodeTurnFailed, stalePermRejected>>
 
 StartQuotaResume ==
@@ -181,6 +186,8 @@ StartQuotaResume ==
   /\ nodeOnline
   /\ turnInFlight = "none"
   /\ ~openInFlight
+  /\ cleanupInFlight = 0
+  /\ wtState # "deleted"
   /\ IF BugMode = "bug04"
      THEN \* Buggy: engine-finish.ts:250 sets status='done' BEFORE calling sendTaskTurn
        /\ taskStatus' = "running"
@@ -190,11 +197,42 @@ StartQuotaResume ==
        /\ turnInFlight' = "quota"
   /\ UNCHANGED <<wasCancelled, sessionRef, procState, wtState, nodeOnline,
                  nodeSess, nodeLive, nodePendingPerm, openInFlight,
-                 cleanupInFlight, cleanup1Saved, cleanup2Saved, permInFlight,
+                 cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried, permInFlight,
                  quotaFailed, nodeTurnFailed, stalePermRejected>>
 
+\* Post-interrupted explicit recovery turn (engine-session.ts:514) — keeps Inv_QuotaFailureNotDone non-vacuous!
+ResumeInterrupted ==
+  /\ taskStatus = "interrupted"
+  /\ sessionRef = "ref1"
+  /\ nodeOnline
+  /\ turnInFlight = "none"
+  /\ ~openInFlight
+  /\ cleanupInFlight = 0
+  /\ wtState # "deleted"
+  /\ taskStatus' = "running"
+  /\ turnInFlight' = "resume"
+  /\ UNCHANGED <<wasCancelled, sessionRef, procState, wtState, nodeOnline,
+                 nodeSess, nodeLive, nodePendingPerm, openInFlight,
+                 cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried, permInFlight,
+                 quotaFailed, nodeTurnFailed, stalePermRejected>>
+
+\* sendTaskTurn succeeds on node -> node begins running turn (clears stale nodeTurnFailed / quotaFailed)
+FinishTurnOk ==
+  /\ turnInFlight \in {"normal", "quota", "resume"}
+  /\ nodeOnline
+  /\ turnInFlight' = "none"
+  /\ IF taskStatus = "running" /\ ~wasCancelled /\ nodeLive
+     THEN /\ nodeSess' = "running"
+          /\ nodeTurnFailed' = FALSE
+          /\ quotaFailed' = FALSE
+          /\ wtState' = IF wtState = "kept" THEN "in_use" ELSE wtState
+     ELSE UNCHANGED <<nodeSess, nodeTurnFailed, quotaFailed, wtState>>
+  /\ UNCHANGED <<taskStatus, wasCancelled, sessionRef, procState, nodeOnline, nodeLive,
+                 nodePendingPerm, openInFlight, cleanupInFlight, cleanup1Saved, cleanup2Saved,
+                 cleanup2Tried, permInFlight, stalePermRejected>>
+
 FinishTurnFail ==
-  /\ turnInFlight \in {"normal", "quota"}
+  /\ turnInFlight \in {"normal", "quota", "resume"}
   /\ turnInFlight' = "none"
   /\ IF turnInFlight = "quota"
      THEN /\ quotaFailed' = TRUE
@@ -203,6 +241,11 @@ FinishTurnFail ==
              ELSE IF taskStatus = "running"
                   THEN taskStatus' = "interrupted"
                   ELSE UNCHANGED taskStatus
+     ELSE IF turnInFlight = "resume"
+     THEN /\ UNCHANGED quotaFailed
+          /\ IF taskStatus = "running"
+             THEN taskStatus' = "interrupted"
+             ELSE UNCHANGED taskStatus
      ELSE /\ UNCHANGED quotaFailed
           /\ IF BugMode = "bug02"
              THEN taskStatus' = "done" \* Buggy: unconditional rollback resurrects cancelled task!
@@ -211,7 +254,7 @@ FinishTurnFail ==
                   ELSE UNCHANGED taskStatus
   /\ UNCHANGED <<wasCancelled, sessionRef, procState, wtState, nodeOnline,
                  nodeSess, nodeLive, nodePendingPerm, openInFlight,
-                 cleanupInFlight, cleanup1Saved, cleanup2Saved, permInFlight,
+                 cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried, permInFlight,
                  nodeTurnFailed, stalePermRejected>>
 
 \* ── 5. Node permission request & stale auto-reject + deliverApprovalAnswer / steer (BUG-06 & BUG-07) ─
@@ -224,7 +267,7 @@ NodeRaisePermission ==
   /\ nodePendingPerm' = TRUE
   /\ IF taskStatus = "running" THEN taskStatus' = "waiting" ELSE UNCHANGED taskStatus
   /\ UNCHANGED <<wasCancelled, sessionRef, procState, wtState, nodeOnline, nodeLive,
-                 openInFlight, turnInFlight, cleanupInFlight, cleanup1Saved, cleanup2Saved,
+                 openInFlight, turnInFlight, cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried,
                  permInFlight, quotaFailed, nodeTurnFailed, stalePermRejected>>
 
 StartDeliverPermOrSteer ==
@@ -233,7 +276,7 @@ StartDeliverPermOrSteer ==
   /\ permInFlight' = "waiting_snap"
   /\ UNCHANGED <<taskStatus, wasCancelled, sessionRef, procState, wtState,
                  nodeOnline, nodeSess, nodeLive, nodePendingPerm, openInFlight,
-                 turnInFlight, cleanupInFlight, cleanup1Saved, cleanup2Saved,
+                 turnInFlight, cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried,
                  quotaFailed, nodeTurnFailed, stalePermRejected>>
 
 FinishDeliverPermGoneOrOk ==
@@ -246,7 +289,7 @@ FinishDeliverPermGoneOrOk ==
        IF taskStatus = "waiting" THEN taskStatus' = "running" ELSE UNCHANGED taskStatus
   /\ UNCHANGED <<wasCancelled, sessionRef, procState, wtState, nodeOnline,
                  nodeSess, nodeLive, nodePendingPerm, openInFlight, turnInFlight,
-                 cleanupInFlight, cleanup1Saved, cleanup2Saved,
+                 cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried,
                  quotaFailed, nodeTurnFailed, stalePermRejected>>
 
 NodeStalePermissionAutoReject ==
@@ -262,13 +305,14 @@ NodeStalePermissionAutoReject ==
        nodeSess' = "running"
   /\ UNCHANGED <<taskStatus, wasCancelled, sessionRef, procState, wtState,
                  nodeOnline, nodeLive, openInFlight, turnInFlight,
-                 cleanupInFlight, cleanup1Saved, cleanup2Saved, permInFlight,
+                 cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried, permInFlight,
                  quotaFailed, nodeTurnFailed>>
 
 NodeStartTurnThrows ==
   /\ nodeLive
   /\ nodeSess = "idle"
   /\ ~nodeTurnFailed
+  /\ wtState # "deleted"
   /\ nodeTurnFailed' = TRUE
   /\ IF BugMode = "bug07"
      THEN \* Buggy: node/src/sessions.ts:315-318 sets s.state='running' before await startTurn; throw leaves it stuck!
@@ -277,7 +321,7 @@ NodeStartTurnThrows ==
        nodeSess' = "idle"
   /\ UNCHANGED <<taskStatus, wasCancelled, sessionRef, procState, wtState,
                  nodeOnline, nodeLive, nodePendingPerm, openInFlight, turnInFlight,
-                 cleanupInFlight, cleanup1Saved, cleanup2Saved, permInFlight,
+                 cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried, permInFlight,
                  quotaFailed, stalePermRejected>>
 
 \* ── 6. Node disconnect & handleNodeReconcile (engine-finish.ts:208, BUG-05) ──
@@ -290,7 +334,7 @@ NodeDisconnect ==
   /\ nodeSess' = IF nodeSess = "waiting" THEN "idle" ELSE nodeSess
   /\ nodePendingPerm' = FALSE
   /\ UNCHANGED <<taskStatus, wasCancelled, sessionRef, procState, wtState, nodeLive,
-                 openInFlight, turnInFlight, cleanupInFlight, cleanup1Saved, cleanup2Saved,
+                 openInFlight, turnInFlight, cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried,
                  permInFlight, quotaFailed, nodeTurnFailed, stalePermRejected>>
 
 NodeReconnectReconcile ==
@@ -299,51 +343,74 @@ NodeReconnectReconcile ==
   /\ IF ~wasCancelled /\ taskStatus \in {"running", "waiting", "waiting_node"} /\ nodeLive
      THEN IF BugMode = "bug05a"
           THEN \* Buggy: engine-finish.ts:208 `s?.state === 'waiting' || was === 'waiting'`
-            taskStatus' = IF nodeSess = "waiting" \/ taskStatus = "waiting"
-                          THEN "waiting"
-                          ELSE IF nodeSess = "idle" THEN "done" ELSE "running"
+            /\ taskStatus' = IF nodeSess = "waiting" \/ taskStatus = "waiting"
+                             THEN "waiting"
+                             ELSE IF nodeSess = "idle" THEN "done" ELSE "running"
+            /\ UNCHANGED wtState
           ELSE IF BugMode = "bug05b"
           THEN \* Buggy: does NOT skip tasks with in-flight sendTaskTurn -> marks unexecuted turn 'done'!
-            taskStatus' = IF nodeSess = "waiting"
-                          THEN "waiting"
-                          ELSE IF nodeSess = "idle" THEN "done" ELSE "running"
+            /\ taskStatus' = IF nodeSess = "waiting"
+                             THEN "waiting"
+                             ELSE IF nodeSess = "idle" THEN "done" ELSE "running"
+            /\ UNCHANGED wtState
           ELSE \* Fixed: skip reconcile when turnInFlight # "none" (let in-flight RPC settle), & trust nodeSess!
             IF turnInFlight # "none"
-            THEN UNCHANGED taskStatus
-            ELSE taskStatus' = IF nodeSess = "waiting"
-                               THEN "waiting"
-                               ELSE IF nodeSess = "idle" THEN "done" ELSE "running"
-     ELSE UNCHANGED taskStatus
-  /\ UNCHANGED <<wasCancelled, sessionRef, procState, wtState, nodeSess, nodeLive,
+            THEN UNCHANGED <<taskStatus, wtState>>
+            ELSE /\ taskStatus' = IF nodeSess = "waiting"
+                                  THEN "waiting"
+                                  ELSE IF nodeSess = "idle" THEN "done" ELSE "running"
+                 /\ wtState' = IF nodeSess = "idle" /\ wtState = "in_use" THEN "kept" ELSE wtState
+     ELSE UNCHANGED <<taskStatus, wtState>>
+  /\ UNCHANGED <<wasCancelled, sessionRef, procState, nodeSess, nodeLive,
                  nodePendingPerm, openInFlight, turnInFlight, cleanupInFlight,
-                 cleanup1Saved, cleanup2Saved, permInFlight, quotaFailed,
-                 nodeTurnFailed, stalePermRejected>>
+                 cleanup1Saved, cleanup2Saved, cleanup2Tried, permInFlight,
+                 quotaFailed, nodeTurnFailed, stalePermRejected>>
 
 \* ── 7. cleanupTaskWorktree concurrency (engine-finish.ts:152-164, BUG-03) ───
 StartCleanup1 ==
   /\ wtState = "kept"
   /\ cleanupInFlight = 0
+  /\ taskStatus \in {"done", "cancelled", "interrupted"}
+  /\ turnInFlight = "none"
+  /\ ~openInFlight
   /\ cleanupInFlight' = 1
   /\ cleanup1Saved' = wtState
   /\ wtState' = "deleting"
   /\ UNCHANGED <<taskStatus, wasCancelled, sessionRef, procState, nodeOnline,
                  nodeSess, nodeLive, nodePendingPerm, openInFlight, turnInFlight,
-                 cleanup2Saved, permInFlight, quotaFailed, nodeTurnFailed, stalePermRejected>>
+                 cleanup2Saved, cleanup2Tried, permInFlight, quotaFailed, nodeTurnFailed, stalePermRejected>>
 
+\* Second concurrent cleanup request: genuinely exercises SQL CAS `WHERE state = 'kept'`!
 StartCleanup2 ==
   /\ cleanupInFlight = 1
+  /\ ~cleanup2Tried
+  /\ wtState \in {"kept", "deleting"}
+  /\ cleanup2Tried' = TRUE
   /\ IF BugMode = "bug03"
      THEN \* Buggy: engine-finish.ts:152 allows re-entry when w.state = 'deleting'
-       /\ wtState = "deleting"
        /\ cleanupInFlight' = 2
        /\ cleanup2Saved' = wtState \* captures "deleting"!
        /\ wtState' = "deleting"
-     ELSE \* Fixed: atomic CAS UPDATE ... WHERE state = 'kept' rejects 2nd concurrent cleanup!
-       /\ FALSE
-       /\ UNCHANGED <<cleanupInFlight, cleanup2Saved, wtState>>
+     ELSE \* Fixed: atomic CAS UPDATE ... WHERE state = 'kept' succeeds iff wtState='kept', else 0 rows (rejected)
+       IF wtState = "kept"
+       THEN /\ cleanupInFlight' = 2
+            /\ cleanup2Saved' = "kept"
+            /\ wtState' = "deleting"
+       ELSE UNCHANGED <<cleanupInFlight, cleanup2Saved, wtState>>
   /\ UNCHANGED <<taskStatus, wasCancelled, sessionRef, procState, nodeOnline,
                  nodeSess, nodeLive, nodePendingPerm, openInFlight, turnInFlight,
                  cleanup1Saved, permInFlight, quotaFailed, nodeTurnFailed, stalePermRejected>>
+
+FinishCleanup1Ok ==
+  /\ cleanupInFlight >= 1
+  /\ cleanup1Saved # "none"
+  /\ wtState = "deleting"
+  /\ wtState' = "deleted"
+  /\ cleanup1Saved' = "none"
+  /\ cleanupInFlight' = cleanupInFlight - 1
+  /\ UNCHANGED <<taskStatus, wasCancelled, sessionRef, procState, nodeOnline,
+                 nodeSess, nodeLive, nodePendingPerm, openInFlight, turnInFlight,
+                 cleanup2Saved, cleanup2Tried, permInFlight, quotaFailed, nodeTurnFailed, stalePermRejected>>
 
 FinishCleanup1Fail ==
   /\ cleanupInFlight >= 1
@@ -353,7 +420,7 @@ FinishCleanup1Fail ==
   /\ cleanupInFlight' = cleanupInFlight - 1
   /\ UNCHANGED <<taskStatus, wasCancelled, sessionRef, procState, nodeOnline,
                  nodeSess, nodeLive, nodePendingPerm, openInFlight, turnInFlight,
-                 cleanup2Saved, permInFlight, quotaFailed, nodeTurnFailed, stalePermRejected>>
+                 cleanup2Saved, cleanup2Tried, permInFlight, quotaFailed, nodeTurnFailed, stalePermRejected>>
 
 FinishCleanup2Fail ==
   /\ cleanupInFlight >= 1
@@ -363,7 +430,7 @@ FinishCleanup2Fail ==
   /\ cleanupInFlight' = cleanupInFlight - 1
   /\ UNCHANGED <<taskStatus, wasCancelled, sessionRef, procState, nodeOnline,
                  nodeSess, nodeLive, nodePendingPerm, openInFlight, turnInFlight,
-                 cleanup1Saved, permInFlight, quotaFailed, nodeTurnFailed, stalePermRejected>>
+                 cleanup1Saved, cleanup2Tried, permInFlight, quotaFailed, nodeTurnFailed, stalePermRejected>>
 
 \* Pause for quota (to reach waiting_node legitimately; quota ends the active node turn -> nodeSess = 'idle')
 HitQuotaPause ==
@@ -376,8 +443,21 @@ HitQuotaPause ==
   /\ nodePendingPerm' = FALSE
   /\ UNCHANGED <<wasCancelled, sessionRef, procState, wtState, nodeOnline,
                  nodeLive, openInFlight, turnInFlight,
-                 cleanupInFlight, cleanup1Saved, cleanup2Saved, permInFlight,
+                 cleanupInFlight, cleanup1Saved, cleanup2Saved, cleanup2Tried, permInFlight,
                  quotaFailed, nodeTurnFailed, stalePermRejected>>
+
+\* Genuine intended terminal states: task settled (done/cancelled), no in-flight ops, online, worktree none/deleted
+Terminated ==
+  /\ taskStatus \in {"done", "cancelled"}
+  /\ ~openInFlight
+  /\ turnInFlight = "none"
+  /\ permInFlight = "none"
+  /\ cleanupInFlight = 0
+  /\ nodeOnline
+  /\ ~nodePendingPerm
+  /\ nodeSess \in {"none", "idle"}
+  /\ wtState \in {"none", "deleted"}
+  /\ UNCHANGED vars
 
 Next ==
   \/ StartOpenSession
@@ -386,6 +466,8 @@ Next ==
   \/ NodeTurnFinish
   \/ StartNormalTurn
   \/ StartQuotaResume
+  \/ ResumeInterrupted
+  \/ FinishTurnOk
   \/ FinishTurnFail
   \/ NodeRaisePermission
   \/ StartDeliverPermOrSteer
@@ -396,11 +478,22 @@ Next ==
   \/ NodeReconnectReconcile
   \/ StartCleanup1
   \/ StartCleanup2
+  \/ FinishCleanup1Ok
   \/ FinishCleanup1Fail
   \/ FinishCleanup2Fail
   \/ HitQuotaPause
+  \/ Terminated
 
-Spec == Init /\ [][Next]_vars
+Fairness ==
+  /\ WF_vars(FinishOpenSessionOk)
+  /\ WF_vars(FinishTurnOk \/ FinishTurnFail)
+  /\ WF_vars(StartDeliverPermOrSteer)
+  /\ WF_vars(FinishDeliverPermGoneOrOk)
+  /\ WF_vars(NodeReconnectReconcile)
+  /\ WF_vars(StartQuotaResume)
+  /\ WF_vars(FinishCleanup1Ok \/ FinishCleanup1Fail)
+
+Spec == Init /\ [][Next]_vars /\ Fairness
 
 \* ── Safety Invariants ───────────────────────────────────────────────────────
 Inv_CancelledClean ==
@@ -427,5 +520,16 @@ Safety ==
   /\ Inv_QuotaFailureNotDone
   /\ Inv_NoReconcileWaitingDeadlock
   /\ Inv_NodeSessionConsistent
+
+\* ── Temporal Liveness ───────────────────────────────────────────────────────
+\* Every in-flight RPC, offline reconnect, cleanup lock, and waiting/waiting_node pause eventually resolves.
+Liveness_InFlightAndWaitingSettle ==
+  /\ [](openInFlight => <>(~openInFlight))
+  /\ []((turnInFlight # "none") => <>(turnInFlight = "none"))
+  /\ []((permInFlight # "none") => <>(permInFlight = "none"))
+  /\ []((~nodeOnline) => <>(nodeOnline))
+  /\ []((cleanupInFlight > 0) => <>(cleanupInFlight = 0 /\ wtState # "deleting"))
+  /\ []((taskStatus = "waiting") => <>(taskStatus # "waiting"))
+  /\ []((taskStatus = "waiting_node") => <>(taskStatus # "waiting_node"))
 
 =============================================================================

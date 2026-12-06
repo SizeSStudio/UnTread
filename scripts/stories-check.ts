@@ -192,13 +192,18 @@ export function checkStories(codeDir: string, livingDir: string, opts?: CheckSto
     } else if (checkedCodeRefs.length === 0) {
       health = "unmapped";
       driftSummary = "尚未绑定实现代码（待立项）";
+    } else if (!validSha) {
+      health = "drifted";
+      driftSummary = s.verifiedSha
+        ? `verifiedSha（${s.verifiedSha}）在 git 中无效或无法解析，无法确认代码未漂移，请复核并更新基线`
+        : "缺少 verifiedSha 基线提交，无法确认代码未漂移，请复核并补充基线";
     } else if (driftedList.length > 0) {
       health = "drifted";
       const totalC = driftedList.reduce((acc, r) => acc + r.commitsSinceVerified, 0);
       driftSummary = `自 ${s.verifiedSha} 后有 ${driftedList.length} 个关联文件变动（共 ${totalC} 次提交），请复核体验是否一致`;
     } else {
       health = "fresh";
-      driftSummary = `与 ${s.verifiedSha || shortSha} 代码一致`;
+      driftSummary = `与 ${s.verifiedSha} 代码一致`;
     }
 
     return {

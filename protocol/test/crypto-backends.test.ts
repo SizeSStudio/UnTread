@@ -54,8 +54,21 @@ test("X25519: a low-order peer key never yields a usable secret", () => {
     const me = d.generateKeyPair();
     for (const pk of lowOrder) {
       let out: Uint8Array | null = null;
-      try { out = d.dh(me.secretKey, pk); } catch { /* rejected */ }
-      if (out) assert.ok(out.every((b) => b === 0), "low-order key gave a non-zero secret");
+      let err: unknown = null;
+      try { out = d.dh(me.secretKey, pk); } catch (e) { err = e; }
+      if (out) {
+        assert.equal(out.length, 32, "X25519 output must be 32 bytes");
+        assert.ok(out.every((b) => b === 0), "low-order key gave a non-zero secret");
+      } else {
+        assert.ok(err instanceof Error, `expected Error, got ${String(err)}`);
+        assert.ok(!(err instanceof TypeError) && !(err instanceof ReferenceError), `unexpected JS runtime error: ${err.name}: ${err.message}`);
+        const code = (err as { code?: unknown }).code;
+        assert.ok(
+          /invalid.*key|low[- ]?order|all[- ]?zero|derivation|point/i.test(err.message)
+            || (typeof code === "string" && /^ERR_(?:OSSL|CRYPTO)_/.test(code)),
+          `unexpected crypto rejection error: ${err.name} (${String(code ?? "")}): ${err.message}`,
+        );
+      }
     }
   }
 });

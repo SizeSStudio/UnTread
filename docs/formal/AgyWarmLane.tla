@@ -106,6 +106,7 @@ StartTurnGen2 ==
   /\ ~turnActive
   /\ turnActive' = TRUE
   /\ turnGen' = 2
+  /\ permCardStatus' = IF permCardStatus # "pending" THEN "none" ELSE permCardStatus
   /\ IF BugMode = "bug13"
      THEN \* Buggy (agy-acp.ts:466-473, 639): reuses warmExists s1 & retains gen1's warmAllowGen!
        UNCHANGED <<warmExists, warmSessionId, warmAllowGen>>
@@ -113,7 +114,17 @@ StartTurnGen2 ==
        /\ warmExists' = TRUE
        /\ warmSessionId' = "s2"
        /\ warmAllowGen' = 0
-  /\ UNCHANGED <<dbGen, dbSessionRef, permCardStatus, waiterParked>>
+  /\ UNCHANGED <<dbGen, dbSessionRef, waiterParked>>
+
+\* Genuine intended terminal state: gen 2 turn finished cleanly with no parked waiter or pending card
+Terminated ==
+  /\ dbGen = 2
+  /\ turnGen = 2
+  /\ ~turnActive
+  /\ dbSessionRef = warmSessionId
+  /\ ~waiterParked
+  /\ permCardStatus # "pending"
+  /\ UNCHANGED vars
 
 Next ==
   \/ StartTurnGen1
@@ -122,8 +133,15 @@ Next ==
   \/ FinishTurn
   \/ CommandNew
   \/ StartTurnGen2
+  \/ Terminated
 
-Spec == Init /\ [][Next]_vars
+Fairness ==
+  /\ WF_vars(StartTurnGen1)
+  /\ WF_vars(FinishTurn)
+  /\ WF_vars(CommandNew)
+  /\ WF_vars(StartTurnGen2)
+
+Spec == Init /\ [][Next]_vars /\ Fairness
 
 \* ── Safety Invariants ───────────────────────────────────────────────────────
 \* 1. After /new (turnGen = 2), MUST NOT reuse old session s1 or leak gen1's sessionAllow! (BUG-13)
@@ -138,5 +156,11 @@ Safety ==
   /\ TypeOK
   /\ Inv_NewSessionIsolated
   /\ Inv_NoOrphanPermissionWaiter
+
+\* ── Temporal Liveness ───────────────────────────────────────────────────────
+\* Any parked permission waiter eventually wakes & resolves, and /new rotation eventually completes cleanly on s2.
+Liveness_WaiterAndRotation ==
+  /\ [](waiterParked => <>(~waiterParked /\ permCardStatus # "pending"))
+  /\ <>(dbGen = 2 /\ turnGen = 2 /\ ~turnActive /\ warmSessionId = "s2")
 
 =============================================================================

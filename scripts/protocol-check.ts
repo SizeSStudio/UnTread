@@ -1,8 +1,8 @@
 // v1 only grows (docs/tech/01 CI, 02 「版本」, IZ-10): compare protocol/schemas.ts with the snapshot saved at the
-// last App release. Removed schema / field / route / entity, a narrowed type, a removed enum value, or a field that
-// became required fails. No snapshot yet (before the first release): print, don't block.
-//   node scripts/protocol-check.ts            check against protocol/snapshot.json
-//   node scripts/protocol-check.ts --write    write the snapshot (run when an App release is cut)
+// last App release. Removed schema / field / route / entity, a narrowed type, a removed enum value, a field that
+// became required, breaking non-union → union switches, or narrowing additionalProperties to false fails.
+//   node scripts/protocol-check.ts                  check against protocol/snapshot.json (fails if missing)
+//   node scripts/protocol-check.ts --write|--update write the snapshot (run when an App release is cut)
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { z } from "zod";
 import { SCHEMAS, ROUTES, ENTITIES } from "../protocol/schemas.ts";
@@ -27,6 +27,20 @@ const tagOf = (s: J): string | undefined => {
   return undefined;
 };
 
+/** Whether union `nv` accepts every value that non-union `prev` accepted. */
+function unionCovers(prev: J, nv: J[], at: string): boolean {
+  if (nv.some((n) => narrowings(prev, n, at).length === 0)) return true;
+  if (Array.isArray(prev.enum)) {
+    const baseType = prev.type !== undefined ? { type: prev.type } : {};
+    return (prev.enum as unknown[]).every((v) => nv.some((n) => narrowings({ ...baseType, const: v }, n, at).length === 0));
+  }
+  const pt = types(prev);
+  if (pt && pt.size > 1) {
+    return [...pt].every((t) => nv.some((n) => narrowings({ ...prev, type: t }, n, at).length === 0));
+  }
+  return false;
+}
+
 /** Every way `next` accepts less than `prev` did. */
 export function narrowings(prev: J, next: J, at: string): string[] {
   const out: string[] = [];
@@ -41,6 +55,13 @@ export function narrowings(prev: J, next: J, at: string): string[] {
       if (!match) out.push(`${at}: union variant ${tag ?? i} removed`);
       else out.push(...narrowings(p, match, `${at}|${tag ?? i}`));
     });
+    return out;
+  }
+  if (nv) {
+    if (!unionCovers(prev, nv, at)) {
+      const pt = types(prev);
+      out.push(`${at}: non-union (${pt ? [...pt].join("|") : Array.isArray(prev.enum) ? "enum" : "any"}) changed to union that rejects previous values`);
+    }
     return out;
   }
   const pt = types(prev), nt = types(next);
@@ -62,8 +83,11 @@ export function narrowings(prev: J, next: J, at: string): string[] {
   const preq = new Set((prev.required as string[] | undefined) ?? []);
   for (const k of (next.required as string[] | undefined) ?? []) if (!preq.has(k)) out.push(`${at}.${k}: became required`);
   if (prev.items && next.items) out.push(...narrowings(prev.items as J, next.items as J, `${at}[]`));
-  if (prev.additionalProperties && typeof prev.additionalProperties === "object" && next.additionalProperties && typeof next.additionalProperties === "object")
+  if (prev.additionalProperties !== false && next.additionalProperties === false) {
+    out.push(`${at}: additionalProperties narrowed to false`);
+  } else if (prev.additionalProperties && typeof prev.additionalProperties === "object" && next.additionalProperties && typeof next.additionalProperties === "object") {
     out.push(...narrowings(prev.additionalProperties as J, next.additionalProperties as J, `${at}{}`));
+  }
   return out;
 }
 
@@ -81,11 +105,12 @@ export function compare(prev: Snapshot, next: Snapshot): string[] {
 if (import.meta.main) {
   const file = new URL("../protocol/snapshot.json", import.meta.url);
   const now = current();
-  if (process.argv.includes("--write")) {
+  if (process.argv.includes("--write") || process.argv.includes("--update")) {
     writeFileSync(file, JSON.stringify(now, null, 1) + "\n");
     console.log(`protocol-check: wrote snapshot (${Object.keys(now.schemas).length} schemas, ${now.routes.length} routes)`);
   } else if (!existsSync(file)) {
-    console.log(`protocol-check: no snapshot yet (no App release); ${Object.keys(now.schemas).length} schemas, ${now.routes.length} routes — not blocking`);
+    console.log(`::error::protocol-check: missing protocol/snapshot.json (run with --write or --update to generate)`);
+    process.exit(1);
   } else {
     const probs = compare(JSON.parse(readFileSync(file, "utf8")) as Snapshot, now);
     for (const p of probs) console.log(`::error::protocol narrowed: ${p}`);

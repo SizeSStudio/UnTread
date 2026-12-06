@@ -129,8 +129,9 @@ test("arch-scan produces real codebase metrics and clean self-contained HTML", (
   }
 });
 
-test("stories-check resolves real symbols and flags broken references", () => {
+test("stories-check resolves real symbols, flags broken references, and rejects missing/invalid verifiedSha as drifted", () => {
   const tmp = mkdtempSync(join(tmpdir(), "ut-stories-test-"));
+  const headSha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: REPO, encoding: "utf8" }).trim();
   try {
     writeFileSync(
       join(tmp, "stories.json"),
@@ -148,7 +149,39 @@ test("stories-check resolves real symbols and flags broken references", () => {
             toneAndMeasure: "分寸",
             status: "verified",
             platforms: ["desktop"],
+            verifiedSha: headSha,
+            codeRefs: [{ file: "scripts/import-check.ts", symbol: "checkTree", note: "依赖检查" }],
+            testRefs: [],
+            feedback: "",
+            issue: "",
+          },
+          {
+            id: "US-NO-SHA",
+            surface: "系统与渠道",
+            ring: "底座",
+            title: "缺失基线校验",
+            scenario: "场景",
+            expectedResponse: "期望",
+            toneAndMeasure: "分寸",
+            status: "verified",
+            platforms: ["desktop"],
             verifiedSha: "",
+            codeRefs: [{ file: "scripts/import-check.ts", symbol: "checkTree", note: "依赖检查" }],
+            testRefs: [],
+            feedback: "",
+            issue: "",
+          },
+          {
+            id: "US-BAD-SHA",
+            surface: "系统与渠道",
+            ring: "底座",
+            title: "无效基线校验",
+            scenario: "场景",
+            expectedResponse: "期望",
+            toneAndMeasure: "分寸",
+            status: "verified",
+            platforms: ["desktop"],
+            verifiedSha: "deadbeef1234",
             codeRefs: [{ file: "scripts/import-check.ts", symbol: "checkTree", note: "依赖检查" }],
             testRefs: [],
             feedback: "",
@@ -164,7 +197,7 @@ test("stories-check resolves real symbols and flags broken references", () => {
             toneAndMeasure: "分寸",
             status: "verified",
             platforms: ["desktop"],
-            verifiedSha: "",
+            verifiedSha: headSha,
             codeRefs: [{ file: "scripts/import-check.ts", symbol: "nonExistentSymbol999", note: "故意断裂" }],
             testRefs: [],
             feedback: "",
@@ -190,12 +223,13 @@ test("stories-check resolves real symbols and flags broken references", () => {
       ].join("\n"),
     );
     const report = checkStories(REPO, tmp);
-    assert.equal(report.summary.total, 2);
-    assert.equal(report.summary.verified, 2);
+    assert.equal(report.summary.total, 4);
+    assert.equal(report.summary.verified, 4);
     assert.equal(report.summary.lived, 0, "missing livedStatus must default to untested");
-    assert.equal(report.summary.untested, 2);
+    assert.equal(report.summary.untested, 4);
     assert.equal(report.summary.friction, 0);
     assert.equal(report.summary.fresh, 1);
+    assert.equal(report.summary.drifted, 2);
     assert.equal(report.summary.broken, 1);
     assert.equal(report.model.surfaces.length, 5, "expected 5 product surfaces");
     assert.equal(report.model.rings.length, 7, "expected 7 ring/crosscut dimensions");
@@ -209,10 +243,17 @@ test("stories-check resolves real symbols and flags broken references", () => {
     assert.equal(report.model.decisions.workflowDecisions[0]?.id, "WF-01");
     assert.equal(report.model.decisions.redLines.length, 1);
     const okStory = report.stories.find((s) => s.id === "US-OK")!;
+    assert.equal(okStory.health, "fresh");
     assert.equal(okStory.livedStatus, "untested");
     assert.equal(okStory.livedNote, "");
     assert.equal(okStory.checkedCodeRefs[0]?.symbolFound, true);
     assert.ok((okStory.checkedCodeRefs[0]?.line ?? 0) > 1);
+    const noShaStory = report.stories.find((s) => s.id === "US-NO-SHA")!;
+    assert.equal(noShaStory.health, "drifted");
+    assert.match(noShaStory.driftSummary, /verifiedSha/);
+    const badShaStory = report.stories.find((s) => s.id === "US-BAD-SHA")!;
+    assert.equal(badShaStory.health, "drifted");
+    assert.match(badShaStory.driftSummary, /deadbeef1234/);
     const badStory = report.stories.find((s) => s.id === "US-BAD")!;
     assert.equal(badStory.health, "broken");
 

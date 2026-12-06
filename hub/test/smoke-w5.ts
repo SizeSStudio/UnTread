@@ -746,28 +746,34 @@ await row("#41 #42 #44", "配置：文件列表、原文编辑（比 hash）、�
   const ch = await get("/api/v1/config/changes", "ConfigChangesRes");
   check(ch.changes.some((x: any) => x.file === "gate.yaml"), "changes");
   const after = await get("/api/v1/config/gate.yaml", "ConfigRawRes");
-  const sha = after.history?.[1]?.sha ?? after.history?.at(-1)?.sha;
-  let rb = "无历史";
-  if (sha) {
-    const r = await ctl("cfgsave", { dev: "phone", file: "gate.yaml", yaml: "", hash: "" }).catch(() => null);
-    void r;
-    const b = await w5("rollbackConfig", "gate.yaml", sha);
-    rb = b.ok ? "回滚 200" : `回滚 ${b.status}${b.status === 409 ? "（放宽要确认）" : ""}`;
-    if (b.status === 409 && b.body?.need_ack) okW(await w5("rollbackConfig", "gate.yaml", sha, b.body.need_ack), "rollback with ack");
+  check(Array.isArray(after.history) && after.history.length > 0, `gate.yaml history missing: ${JSON.stringify(after.history)}`);
+  const sha = after.history[1]?.sha ?? after.history.at(-1)?.sha;
+  check(typeof sha === "string" && sha.length > 0, "gate.yaml rollback target sha missing");
+  const b = await w5("rollbackConfig", "gate.yaml", sha);
+  let rb: string;
+  if (b.ok) {
+    rb = "回滚 200";
+  } else {
+    check(b.status === 409 && Array.isArray(b.body?.need_ack) && b.body.need_ack.length > 0, `rollback failed: ${b.status} ${b.error ?? JSON.stringify(b.body)}`);
+    okW(await w5("rollbackConfig", "gate.yaml", sha, b.body.need_ack), "rollback with ack");
+    rb = "回滚 409（放宽要确认）→ 确认后 200";
   }
   return `${l.files.length} 个文件；原文存、旧 hash → stale；改动记录有 gate.yaml；${rb}`;
 });
 
 await row("#43", "配置：表单（预览、放宽要确认）", async () => {
-  const form = await get("/api/v1/config/jobs.yaml/form", "FormPayload" in {} ? "x" : "ConfigFormRes").catch(async () => null);
-  void form;
+  // ProfileRes is aliased to FormPayload in protocol/api/ledgers.ts (smoke-client.ts registers *Res schemas)
+  const form = await get("/api/v1/config/jobs.yaml/form", "ProfileRes");
+  check(form.file === "jobs.yaml" && form.spec?.file === "jobs.yaml", `jobs.yaml form invalid: ${JSON.stringify(form).slice(0, 200)}`);
   const raw = await get("/api/v1/config/jobs.yaml", "ConfigRawRes");
   const wider = raw.yaml.replace("max_delete: 0.2", "max_delete: 0.6");
   const s = await ctl("cfgsave", { dev: "phone", file: "jobs.yaml", yaml: wider, hash: raw.hash, tick: true });
   check(s.first.kind === "need_ack" && s.first.keys.length >= 1, `first ${JSON.stringify(s.first)}`);
   check(s.second?.kind === "saved", `second ${JSON.stringify(s.second)}`);
-  const fp = await getRaw("/api/v1/config/gate.yaml/form", "FormSaveRes");
-  return `放宽 max_delete → 409 need_ack [${s.first.keys}] → 勾上再发 → 存了；表单 GET ${fp.ok ? "过" : `(${(fp as any).status})`}`;
+  const fp = await getRaw("/api/v1/config/gate.yaml/form", "ProfileRes");
+  check(fp.ok, `gate.yaml form GET failed: ${fp.ok ? "" : `${fp.status} ${fp.error}`}`);
+  check(fp.data?.file === "gate.yaml" && fp.data?.spec?.file === "gate.yaml", `gate.yaml form invalid`);
+  return `放宽 max_delete → 409 need_ack [${s.first.keys}] → 勾上再发 → 存了；表单 GET 过`;
 });
 
 await row("#45", "群：列表、开关（放宽要确认）", async () => {

@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { z } from "zod";
-import { compare, current, type Snapshot } from "../protocol-check.ts";
+import { compare, current, narrowings, type Snapshot } from "../protocol-check.ts";
 
 const snap = (schemas: Record<string, z.ZodType>, routes: string[] = [], entities: string[] = []): Snapshot => ({
   schemas: Object.fromEntries(Object.entries(schemas).map(([k, s]) => [k, z.toJSONSchema(s, { unrepresentable: "any", io: "input" }) as Record<string, unknown>])),
@@ -26,6 +26,42 @@ test("removals and narrowings fail", () => {
   assert.match(p(A.extend({ a: z.string().max(3) })).join(), /maxLength/);
   assert.match(compare(snap({ A }), snap({})).join(), /A: schema removed/);
   assert.match(compare(snap({}, ["GET /x"], ["e"]), snap({})).join(), /route removed.*entity removed/);
+});
+
+test("non-union to union detects breaking switches and allows genuine widenings", () => {
+  // Breaking: string → anyOf[number, boolean]
+  assert.match(
+    narrowings({ type: "string" }, { anyOf: [{ type: "number" }, { type: "boolean" }] }, "S").join(),
+    /non-union.*changed to union/,
+  );
+  // Breaking: enum ["a","b"] → anyOf[const "a", const "c"]
+  assert.match(
+    narrowings({ type: "string", enum: ["a", "b"] }, { anyOf: [{ type: "string", const: "a" }, { type: "string", const: "c" }] }, "E").join(),
+    /non-union.*changed to union/,
+  );
+  // Breaking: string → anyOf[string with maxLength, number]
+  assert.match(
+    narrowings({ type: "string" }, { anyOf: [{ type: "string", maxLength: 3 }, { type: "number" }] }, "M").join(),
+    /non-union.*changed to union/,
+  );
+  // Allowed widening: string → anyOf[string, number]
+  assert.deepEqual(narrowings({ type: "string" }, { anyOf: [{ type: "string" }, { type: "number" }] }, "W"), []);
+  // Allowed widening: enum ["a","b"] → anyOf[const "a", const "b", const "c"]
+  assert.deepEqual(
+    narrowings({ type: "string", enum: ["a", "b"] }, { anyOf: [{ type: "string", const: "a" }, { type: "string", const: "b" }, { type: "string", const: "c" }] }, "EW"),
+    [],
+  );
+});
+
+test("additionalProperties narrowing to false fails, widening passes", () => {
+  const openObj = z.object({ a: z.string() });
+  const strictObj = z.strictObject({ a: z.string() });
+  assert.match(compare(snap({ O: openObj }), snap({ O: strictObj })).join(), /O: additionalProperties narrowed to false/);
+  assert.deepEqual(compare(snap({ O: strictObj }), snap({ O: openObj })), [], "strict → open widens");
+  assert.match(
+    narrowings({ type: "object", additionalProperties: { type: "string" } }, { type: "object", additionalProperties: false }, "R").join(),
+    /R: additionalProperties narrowed to false/,
+  );
 });
 
 test("unions match variants by their tag", () => {

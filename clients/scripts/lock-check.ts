@@ -16,6 +16,7 @@ const top = (file: string) => {
   }
   return out;
 };
+const REQUIRED = ["zod", "@noble/ciphers", "@noble/curves", "@noble/hashes"] as const;
 const root = top(path.join(here, "../../package-lock.json"));
 const clients = top(path.join(here, "../package-lock.json"));
 let bad = false;
@@ -24,7 +25,8 @@ for (const [name, v] of clients) {
   if (r !== undefined && r !== v) { console.log(`::error::${name}: clients ${v}, root ${r}`); bad = true; }
   else console.log(`${name} ${v}${r === undefined ? " (clients only)" : ""}`);
 }
-for (const name of ["zod", "@noble/ciphers", "@noble/curves", "@noble/hashes"]) {
+for (const name of REQUIRED) {
   if (!clients.has(name)) { console.log(`::error::${name} missing from clients/package-lock.json`); bad = true; }
+  if (!root.has(name)) { console.log(`::error::${name} missing from root package-lock.json`); bad = true; }
 }
 process.exit(bad ? 1 : 0);

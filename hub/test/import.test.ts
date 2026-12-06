@@ -429,6 +429,7 @@ test("tiers.bulk: sorting history goes to its model, plan prices a message from 
     assert.ok(r.llm.seen.length >= 3);
     assert.ok(r.llm.seen.every((x) => x.body.model === "qwen-fake-bulk"), JSON.stringify(r.llm.seen.map((x) => x.body.model)));
     const usage = r.hub.db.all<{ tier: string; model: string }>("SELECT tier, model FROM usage");
+    assert.ok(usage.length > 0, "expected bulk usage records");
     assert.ok(usage.every((u) => u.tier === "bulk" && u.model === "qwen-fake-bulk"), JSON.stringify(usage));
     // a token for light can't ask for bulk (nor the other way round past light, as for every tier)
     const n = r.llm.seen.length;
