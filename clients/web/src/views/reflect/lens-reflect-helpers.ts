@@ -216,7 +216,7 @@ export function clearNatalFailedKey(
 // ── Interpretation Engine Status & Revisit Date Presets ──────────────────────────────────────────────────────
 
 export type InterpretationStatusInfo = {
-  mode: 'offline_llm' | 'local_engine'
+  mode: 'offline_llm' | 'local_ollama' | 'anonymized_llm' | 'local_engine'
   label: string
   detail: string
   reason: string | null
@@ -226,6 +226,23 @@ export function resolveInterpretationStatus(
   executor?: LensExecutorStatus | null,
 ): InterpretationStatusInfo {
   if (executor?.ready) {
+    const active = (executor.active ?? '').trim().toLowerCase()
+    if (active === 'ollama' || active === 'local_ollama') {
+      return {
+        mode: 'local_ollama',
+        label: interpretationModeLabel('local_ollama') || '本机模型深解',
+        detail: '本机环回模型已就绪，排盘后仅在本机完成深度解读',
+        reason: null,
+      }
+    }
+    if (active === 'anonymized' || active === 'anonymized_llm' || active === 'cloud_anonymized') {
+      return {
+        mode: 'anonymized_llm',
+        label: interpretationModeLabel('anonymized_llm') || '脱敏结构深解',
+        detail: '已显式开启脱敏深解，仅发送去标识排盘结构',
+        reason: null,
+      }
+    }
     return {
       mode: 'offline_llm',
       label: interpretationModeLabel('offline_llm') || '离线深度解读',
@@ -287,12 +304,84 @@ export function formatReadingStatusLabel(status: string): string {
   return readingStatus(status) || status
 }
 
+export type InterpretationModeBadge = {
+  mode: string
+  /** Full descriptive Chinese label (from shared interpretationModeLabel). */
+  label: string
+  /** Compact pill label distinguishing deep pathways cleanly (本机深解 / 脱敏深解 / 离线深解 / 初解). */
+  shortLabel: string
+  tone: 'ok' | 'accent' | 'neutral'
+}
+
+export function interpretationModeBadge(mode: string | null | undefined): InterpretationModeBadge | null {
+  const clean = mode?.trim()
+  if (!clean) return null
+  if (clean === 'local_ollama') {
+    return {
+      mode: 'local_ollama',
+      label: interpretationModeLabel('local_ollama') || '本机模型深解',
+      shortLabel: '本机深解',
+      tone: 'ok',
+    }
+  }
+  if (clean === 'anonymized_llm') {
+    return {
+      mode: 'anonymized_llm',
+      label: interpretationModeLabel('anonymized_llm') || '脱敏结构深解',
+      shortLabel: '脱敏深解',
+      tone: 'accent',
+    }
+  }
+  if (clean === 'offline_llm') {
+    return {
+      mode: 'offline_llm',
+      label: interpretationModeLabel('offline_llm') || '离线深度解读',
+      shortLabel: '离线深解',
+      tone: 'ok',
+    }
+  }
+  if (clean === 'local_engine') {
+    return {
+      mode: 'local_engine',
+      label: interpretationModeLabel('local_engine') || '本地排盘初解',
+      shortLabel: '初解',
+      tone: 'neutral',
+    }
+  }
+  const full = interpretationModeLabel(clean) || clean
+  return {
+    mode: clean,
+    label: full,
+    shortLabel: full,
+    tone: 'neutral',
+  }
+}
+
 export function interpretationModeShortTag(mode: string | null | undefined): string | null {
   const clean = mode?.trim()
   if (!clean) return null
+  if (clean === 'local_ollama') return '本机深解'
+  if (clean === 'anonymized_llm') return '脱敏深解'
   if (clean === 'offline_llm') return '深解'
   if (clean === 'local_engine') return '初解'
   return interpretationModeLabel(clean) || clean
+}
+
+/** Pick the latest non-empty revisit note for ShareLensCardModal ("冻结原话 vs 事后回看对照"). */
+export function latestRevisitNoteForShare(revisits: readonly Revisit[] | null | undefined): string | null {
+  if (!revisits || revisits.length === 0) return null
+  const ordered = sortRevisitsChronological(revisits)
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const rev = ordered[i]!
+    const text = rev.text?.trim()
+    if (!text) continue
+    const feel = rev.feeling ? (feelingName(rev.feeling) || rev.feeling) : ''
+    if (feel && text !== feel && !text.startsWith(`${feel}：`)) {
+      return `${feel}：${text}`
+    }
+    return text
+  }
+  return null
 }
 
 /** Produce a calm 1-line summary tag from structured `ChartData` for reading rows & collapsed headers. */

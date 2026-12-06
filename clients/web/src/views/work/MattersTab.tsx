@@ -15,6 +15,7 @@ import { useFlipList } from '../../lib/motion.ts'
 import { fmtTime } from '../../lib/runtime.tsx'
 import { usePersistedBool, type InspectorSelection } from '../../lib/workbench.ts'
 import { MainlineProjects } from './MainlineProjects.tsx'
+import { MatterLaunchDrawer } from './MatterLaunchDrawer.tsx'
 
 /** #160: 在办的事 folds by 主线 (Project) unless he switched to the posture view */
 export const WORK_MATTERS_BY_MAINLINE_KEY = 'ut.workMattersByMainline'
@@ -139,6 +140,7 @@ export function MattersTab({
   onNewMatterThread?: (matterId: number, domain: 'work' | 'personal') => void
 }) {
   const [matterOpBusyId, setMatterOpBusyId] = useState<string | null>(null)
+  const [launchOpen, setLaunchOpen] = useState(false)
   const [byMainline, setByMainline] = usePersistedBool(WORK_MATTERS_BY_MAINLINE_KEY, true)
   const [viewMode, setViewModeState] = useState<MattersViewMode>(readPersistedView)
   const matterSections = useMemo(() => groupMattersByPosture(shownMatters), [shownMatters])
@@ -352,6 +354,15 @@ export function MattersTab({
         <div className="flex items-center gap-1.5">
           <button
             type="button"
+            data-testid="matters-launch-btn"
+            onClick={() => setLaunchOpen(true)}
+            className="ut-btn-sec px-2.5 py-1 text-xs inline-flex items-center gap-1 text-[var(--accent)]"
+          >
+            <Icon name="sparkle" size={12} />
+            <span>起局新建</span>
+          </button>
+          <button
+            type="button"
             data-testid="work-tidy-now-btn"
             disabled={tidyRunBusy}
             onClick={onRunTidyNow}
@@ -472,6 +483,7 @@ export function MattersTab({
           onSelect={onSelect}
           onNewMatterThread={onNewMatterThread}
           onReloadAll={onReloadAll}
+          onOpenLaunchDrawer={() => setLaunchOpen(true)}
         />
       ) : shownMatters.length === 0 ? (
         <div className="ut-card p-8 text-center flex flex-col items-center gap-2">
@@ -602,6 +614,16 @@ export function MattersTab({
           ))}
         </div>
       )}
+
+      <MatterLaunchDrawer
+        open={launchOpen}
+        onClose={() => setLaunchOpen(false)}
+        onCreated={() => onReloadAll()}
+        onOpenMatter={(id) => {
+          if (onOpenMatter) onOpenMatter(id)
+          else onSelect({ kind: 'matter', id })
+        }}
+      />
     </>
   )
 }
