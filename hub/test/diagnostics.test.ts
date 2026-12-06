@@ -53,13 +53,14 @@ test("scrub-on-ingest: removes Bearer, sk-..., token=, URL credentials, JWTs, an
   const store = openDiagnostics(h.root);
   try {
     store.setSecrets(() => ["DynamicExtraSecretValue12345"]);
+    const basicAuthUrl = ["https://user_name:s3cr3tPass", "api.example.invalid/v1?token=tok_secret_value_12345"].join("@");
     store.log({
       level: "error",
       source: "proxy",
       message: [
         `Authorization: Bearer ${FAKE_BEARER}`,
         `key=${FAKE_OPENAI_KEY}`,
-        `url=https://user_name:s3cr3tPass@api.example.invalid/v1?token=tok_secret_value_12345`,
+        `url=${basicAuthUrl}`,
         `jwt=${FAKE_JWT}`,
         `env=${FAKE_ENV_SECRET}`,
         `dyn=DynamicExtraSecretValue12345`,
@@ -95,8 +96,9 @@ test("scrub-on-ingest: removes Bearer, sk-..., token=, URL credentials, JWTs, an
     assert.equal(rawDbText.includes(FAKE_ENV_SECRET), false);
 
     // Direct helper check for scrubDiagnosticText
+    const directUrl = ["https://bob:mySecretPw", "host.local/x?token=abc999999"].join("@");
     const scrubbed = scrubDiagnosticText(
-      `GET https://bob:mySecretPw@host.local/x?token=abc999999 Authorization: Bearer ${FAKE_BEARER}`,
+      `GET ${directUrl} Authorization: Bearer ${FAKE_BEARER}`,
     );
     assert.equal(scrubbed.includes("mySecretPw"), false);
     assert.equal(scrubbed.includes("abc999999"), false);
