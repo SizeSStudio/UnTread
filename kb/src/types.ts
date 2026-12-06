@@ -57,7 +57,12 @@ export type EventKind =
   | "feishu_mail";
 export type ClaimStatus = "active" | "rejected" | "superseded" | "disputed" | "hypothesis";
 export type SensitivityLevel = "public_work" | "standard" | "private_self";
-export type AccessScope = "owner" | "non_sensitive" | "work_only";
+export const ACCESS_SCOPES = ["owner", "non_sensitive", "work_only"] as const;
+export type AccessScope = (typeof ACCESS_SCOPES)[number];
+
+export function isAccessScope(value: unknown): value is AccessScope {
+  return value === "owner" || value === "non_sensitive" || value === "work_only";
+}
 
 export interface SearchHit {
   artifact_id: string;

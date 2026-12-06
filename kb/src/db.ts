@@ -21,56 +21,187 @@ export function domainDefaultSensitivity(domain: string): SensitivityLevel {
   return "standard";
 }
 
-export function syncSensitivityByDomain(db: DatabaseSync): void {
-  // 1. CRITICAL: Private Feishu DMs (feishu_dm) are ALWAYS private_self, even when domain starts with work:
-  db.exec(`
-    UPDATE artifacts SET sensitivity = 'private_self'
-      WHERE kind = 'feishu_dm' AND sensitivity != 'private_self';
-    UPDATE events SET sensitivity = 'private_self'
-      WHERE sensitivity != 'private_self'
-        AND (
-          kind = 'feishu_dm'
-          OR artifact_id IN (SELECT id FROM artifacts WHERE kind = 'feishu_dm')
-          OR event_key LIKE '%feishu:dm:%'
-          OR event_key LIKE '%feishu_dm%'
-          OR artifact_id LIKE '%feishu:dm:%'
-          OR artifact_id LIKE '%feishu_dm%'
-        );
-    UPDATE claims SET sensitivity = 'private_self'
-      WHERE sensitivity != 'private_self'
-        AND source_artifact IN (SELECT id FROM artifacts WHERE kind = 'feishu_dm');
-    UPDATE views SET sensitivity = 'private_self'
-      WHERE sensitivity != 'private_self'
-        AND source_artifact IN (SELECT id FROM artifacts WHERE kind = 'feishu_dm');
-  `);
+const dbWriteLocks = new WeakMap<DatabaseSync, Promise<void>>();
+const dbIngestLocks = new WeakMap<DatabaseSync, Promise<void>>();
 
-  // 2. Align row-level sensitivity with domain boundaries across all 4 tables:
-  //   work:* -> public_work (NEVER overwrites explicit private_self or feishu_dm)
-  //   study:personal -> private_self
-  //   study:tradition / study:ai / ref:external / archive:legacy -> standard
-  db.exec(`
-    UPDATE artifacts SET sensitivity = 'public_work'
-      WHERE domain LIKE 'work:%' AND sensitivity = 'standard' AND kind != 'feishu_dm';
-    UPDATE events SET sensitivity = 'public_work'
-      WHERE domain LIKE 'work:%' AND sensitivity = 'standard'
-        AND kind != 'feishu_dm'
-        AND (artifact_id IS NULL OR artifact_id NOT IN (SELECT id FROM artifacts WHERE kind = 'feishu_dm'));
-    UPDATE claims SET sensitivity = 'public_work'
-      WHERE domain LIKE 'work:%' AND sensitivity = 'standard';
-    UPDATE views SET sensitivity = 'public_work'
-      WHERE domain LIKE 'work:%' AND sensitivity = 'standard';
-  `);
-  for (const tbl of ["artifacts", "events", "claims", "views"]) {
-    db.exec(`
-      UPDATE ${tbl} SET sensitivity = 'private_self'
-        WHERE domain = 'study:personal' AND sensitivity != 'private_self';
-      UPDATE ${tbl} SET sensitivity = 'standard'
-        WHERE domain NOT LIKE 'work:%' AND domain != 'study:personal' AND sensitivity = 'public_work';
-    `);
+function runSerialized<T>(
+  map: WeakMap<DatabaseSync, Promise<void>>,
+  db: DatabaseSync,
+  fn: () => Promise<T> | T,
+): Promise<T> {
+  const prev = map.get(db) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate);
+  map.set(db, tail);
+
+  return prev.then(async () => {
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (map.get(db) === tail) map.delete(db);
+    }
+  });
+}
+
+/** Serialize short DB write operations sharing one DatabaseSync connection so transactions never nest. */
+export function withDbWriteLock<T>(db: DatabaseSync, fn: () => Promise<T> | T): Promise<T> {
+  return runSerialized(dbWriteLocks, db, fn);
+}
+
+/** Serialize full ingest runs sharing one DatabaseSync connection without holding SQLite tx across async fetch. */
+export function withDbIngestLock<T>(db: DatabaseSync, fn: () => Promise<T> | T): Promise<T> {
+  return runSerialized(dbIngestLocks, db, fn);
+}
+
+function isQueryOnlyDb(db: DatabaseSync): boolean {
+  try {
+    const row = db.prepare("PRAGMA query_only").get() as { query_only?: number } | undefined;
+    return Number(row?.query_only ?? 0) === 1;
+  } catch {
+    return false;
   }
 }
 
-export function openDb(dbPath: string): DatabaseSync {
+function isReadOnlySqliteError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { errcode?: unknown }).errcode;
+  if (code === 8) return true; // SQLITE_READONLY
+  const msg = err instanceof Error ? err.message : String(err);
+  return /readonly database|attempt to write a readonly/i.test(msg);
+}
+
+/** Read-only probe checking whether any row across artifacts/events/claims/views needs sensitivity alignment. */
+export function needsSensitivitySync(db: DatabaseSync): boolean {
+  const row = db
+    .prepare(`
+      SELECT (
+        EXISTS (
+          SELECT 1 FROM artifacts
+          WHERE (kind = 'feishu_dm' AND sensitivity != 'private_self')
+             OR (domain LIKE 'work:%' AND sensitivity = 'standard' AND kind != 'feishu_dm')
+             OR (domain = 'study:personal' AND sensitivity != 'private_self')
+             OR (domain NOT LIKE 'work:%' AND domain != 'study:personal' AND sensitivity = 'public_work')
+        )
+        OR EXISTS (
+          SELECT 1 FROM events
+          WHERE (
+            sensitivity != 'private_self'
+            AND (
+              kind = 'feishu_dm'
+              OR artifact_id IN (SELECT id FROM artifacts WHERE kind = 'feishu_dm')
+              OR event_key LIKE '%feishu:dm:%'
+              OR event_key LIKE '%feishu_dm%'
+              OR artifact_id LIKE '%feishu:dm:%'
+              OR artifact_id LIKE '%feishu_dm%'
+            )
+          )
+          OR (
+            domain LIKE 'work:%' AND sensitivity = 'standard'
+            AND kind != 'feishu_dm'
+            AND (artifact_id IS NULL OR artifact_id NOT IN (SELECT id FROM artifacts WHERE kind = 'feishu_dm'))
+          )
+          OR (domain = 'study:personal' AND sensitivity != 'private_self')
+          OR (domain NOT LIKE 'work:%' AND domain != 'study:personal' AND sensitivity = 'public_work')
+        )
+        OR EXISTS (
+          SELECT 1 FROM claims
+          WHERE (sensitivity != 'private_self' AND source_artifact IN (SELECT id FROM artifacts WHERE kind = 'feishu_dm'))
+             OR (domain LIKE 'work:%' AND sensitivity = 'standard')
+             OR (domain = 'study:personal' AND sensitivity != 'private_self')
+             OR (domain NOT LIKE 'work:%' AND domain != 'study:personal' AND sensitivity = 'public_work')
+        )
+        OR EXISTS (
+          SELECT 1 FROM views
+          WHERE (sensitivity != 'private_self' AND source_artifact IN (SELECT id FROM artifacts WHERE kind = 'feishu_dm'))
+             OR (domain LIKE 'work:%' AND sensitivity = 'standard')
+             OR (domain = 'study:personal' AND sensitivity != 'private_self')
+             OR (domain NOT LIKE 'work:%' AND domain != 'study:personal' AND sensitivity = 'public_work')
+        )
+      ) AS needed
+    `)
+    .get() as { needed?: number } | undefined;
+  return Number(row?.needed ?? 0) === 1;
+}
+
+/**
+ * Align sensitivity columns with domain & DM redlines only when out-of-sync rows exist.
+ * Skips all writes on read-only / query_only DBs or when no rows need updating.
+ * Returns true if UPDATE statements were executed, false if skipped.
+ */
+export function syncSensitivityByDomain(db: DatabaseSync): boolean {
+  if (isQueryOnlyDb(db)) return false;
+  if (!needsSensitivitySync(db)) return false;
+
+  const ownTx = !db.isTransaction;
+  try {
+    if (ownTx) db.exec("BEGIN IMMEDIATE;");
+    // 1. CRITICAL: Private Feishu DMs (feishu_dm) are ALWAYS private_self, even when domain starts with work:
+    db.exec(`
+      UPDATE artifacts SET sensitivity = 'private_self'
+        WHERE kind = 'feishu_dm' AND sensitivity != 'private_self';
+      UPDATE events SET sensitivity = 'private_self'
+        WHERE sensitivity != 'private_self'
+          AND (
+            kind = 'feishu_dm'
+            OR artifact_id IN (SELECT id FROM artifacts WHERE kind = 'feishu_dm')
+            OR event_key LIKE '%feishu:dm:%'
+            OR event_key LIKE '%feishu_dm%'
+            OR artifact_id LIKE '%feishu:dm:%'
+            OR artifact_id LIKE '%feishu_dm%'
+          );
+      UPDATE claims SET sensitivity = 'private_self'
+        WHERE sensitivity != 'private_self'
+          AND source_artifact IN (SELECT id FROM artifacts WHERE kind = 'feishu_dm');
+      UPDATE views SET sensitivity = 'private_self'
+        WHERE sensitivity != 'private_self'
+          AND source_artifact IN (SELECT id FROM artifacts WHERE kind = 'feishu_dm');
+    `);
+
+    // 2. Align row-level sensitivity with domain boundaries across all 4 tables:
+    //   work:* -> public_work (NEVER overwrites explicit private_self or feishu_dm)
+    //   study:personal -> private_self
+    //   study:tradition / study:ai / ref:external / archive:legacy -> standard
+    db.exec(`
+      UPDATE artifacts SET sensitivity = 'public_work'
+        WHERE domain LIKE 'work:%' AND sensitivity = 'standard' AND kind != 'feishu_dm';
+      UPDATE events SET sensitivity = 'public_work'
+        WHERE domain LIKE 'work:%' AND sensitivity = 'standard'
+          AND kind != 'feishu_dm'
+          AND (artifact_id IS NULL OR artifact_id NOT IN (SELECT id FROM artifacts WHERE kind = 'feishu_dm'));
+      UPDATE claims SET sensitivity = 'public_work'
+        WHERE domain LIKE 'work:%' AND sensitivity = 'standard';
+      UPDATE views SET sensitivity = 'public_work'
+        WHERE domain LIKE 'work:%' AND sensitivity = 'standard';
+    `);
+    for (const tbl of ["artifacts", "events", "claims", "views"]) {
+      db.exec(`
+        UPDATE ${tbl} SET sensitivity = 'private_self'
+          WHERE domain = 'study:personal' AND sensitivity != 'private_self';
+        UPDATE ${tbl} SET sensitivity = 'standard'
+          WHERE domain NOT LIKE 'work:%' AND domain != 'study:personal' AND sensitivity = 'public_work';
+      `);
+    }
+    if (ownTx && db.isTransaction) db.exec("COMMIT;");
+    return true;
+  } catch (err) {
+    if (ownTx && db.isTransaction) {
+      try { db.exec("ROLLBACK;"); } catch { /* ignore */ }
+    }
+    if (isReadOnlySqliteError(err)) return false;
+    throw err;
+  }
+}
+
+export function openDb(dbPath: string, opts?: { readOnly?: boolean }): DatabaseSync {
+  if (opts?.readOnly) {
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    db.exec("PRAGMA busy_timeout = 2500; PRAGMA query_only = ON;");
+    return db;
+  }
   if (dbPath !== ":memory:") {
     mkdirSync(dirname(dbPath), { recursive: true });
   }
@@ -85,6 +216,7 @@ export function openDb(dbPath: string): DatabaseSync {
 }
 
 export function initSchema(db: DatabaseSync): void {
+  if (isQueryOnlyDb(db)) return;
   db.exec(`
     CREATE TABLE IF NOT EXISTS meta(
       key TEXT PRIMARY KEY,

@@ -1,20 +1,49 @@
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { domainDefaultSensitivity } from "./db.ts";
 import { estimateTokens, uniqueQueryTokens } from "./tokenize.ts";
+import { isAccessScope } from "./types.ts";
 import type { AccessScope, SearchHit } from "./types.ts";
+
+export function safeJsonParse<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== "string" || !raw.trim()) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+export function safeJsonObject(raw: unknown): Record<string, unknown> {
+  const parsed = safeJsonParse<unknown>(raw, null);
+  return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : {};
+}
+
+export function safeJsonStringArray(raw: unknown): string[] {
+  const parsed = safeJsonParse<unknown>(raw, null);
+  return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+}
+
+function normalizeQueryScope(scope: unknown): AccessScope {
+  if (scope === undefined) return "owner";
+  return isAccessScope(scope) ? scope : "work_only";
+}
 
 export function scopeClause(alias: string, scope: AccessScope = "owner"): string {
   const p = alias ? `${alias}.` : "";
-  if (scope === "work_only") return `(${p}domain LIKE 'work:%' AND ${p}sensitivity != 'private_self')`;
+  if (scope === "owner") return "1=1";
   if (scope === "non_sensitive") return `(${p}sensitivity != 'private_self')`;
-  return "1=1";
+  // Fail-closed to strictest work_only isolation on "work_only" or any invalid/unrecognized scope.
+  return `(${p}domain LIKE 'work:%' AND ${p}sensitivity != 'private_self')`;
 }
 
 export function entityScopeClause(alias: string, scope: AccessScope = "owner"): string {
   const p = alias ? `${alias}.` : "";
-  if (scope === "work_only") return `(${p}domain LIKE 'work:%')`;
+  if (scope === "owner") return "1=1";
   if (scope === "non_sensitive") return `(${p}domain != 'study:personal')`;
-  return "1=1";
+  // Fail-closed to strictest work_only isolation on "work_only" or any invalid/unrecognized scope.
+  return `(${p}domain LIKE 'work:%')`;
 }
 
 const DEFAULT_DOMAIN_LABELS: Record<string, string> = {
@@ -224,22 +253,22 @@ export interface EntityListRow {
 
 /** Bindable entities (repos, projects, orgs, topics) for a hub-side picker; people and bare domains are left out. */
 export function listEntities(db: DatabaseSync, scope: AccessScope = "owner", limit = 300): EntityListRow[] {
+  const effScope = normalizeQueryScope(scope);
   const rows = db
     .prepare(`
       SELECT id, kind, domain, name, aliases_json FROM entities e
-      WHERE e.kind NOT IN ('person', 'domain') AND ${entityScopeClause("e", scope)}
+      WHERE e.kind NOT IN ('person', 'domain') AND ${entityScopeClause("e", effScope)}
       ORDER BY CASE WHEN e.domain LIKE 'work:%' THEN 0 ELSE 1 END, e.name
       LIMIT ?
     `)
     .all(Math.max(1, Math.min(limit, 500))) as unknown as { id: string; kind: string; domain: string; name: string; aliases_json: string | null }[];
-  return rows.map((r) => {
-    let aliases: string[] = [];
-    try {
-      const v = JSON.parse(r.aliases_json || "[]") as unknown;
-      if (Array.isArray(v)) aliases = v.filter((x): x is string => typeof x === "string").slice(0, 12);
-    } catch { /* bad aliases_json: no aliases */ }
-    return { id: r.id, kind: r.kind, domain: r.domain, name: r.name, aliases };
-  });
+  return rows.map((r) => ({
+    id: r.id,
+    kind: r.kind,
+    domain: r.domain,
+    name: r.name,
+    aliases: safeJsonStringArray(r.aliases_json).slice(0, 12),
+  }));
 }
 
 interface EntityRecord {
@@ -290,16 +319,17 @@ interface BrowseViewRow {
 }
 
 export function browseTarget(db: DatabaseSync, target: string, scope: AccessScope = "owner") {
+  const effScope = normalizeQueryScope(scope);
   const cleanTarget = target.trim();
   const ent = cleanTarget
     ? (db
-        .prepare(`SELECT * FROM entities WHERE (id = ? OR LOWER(name) LIKE ?) AND ${entityScopeClause("", scope)} LIMIT 1`)
+        .prepare(`SELECT * FROM entities WHERE (id = ? OR LOWER(name) LIKE ?) AND ${entityScopeClause("", effScope)} LIMIT 1`)
         .get(cleanTarget, `%${cleanTarget.toLowerCase()}%`) as unknown as EntityRecord | undefined)
     : undefined;
   const byDomain = !ent;
   const where = byDomain ? "domain = ?" : "entity_id = ?";
   const arg = byDomain ? cleanTarget : ent.id;
-  const sc = scopeClause("", scope);
+  const sc = scopeClause("", effScope);
 
   const artifacts = db
     .prepare(`
@@ -339,8 +369,8 @@ export function browseTarget(db: DatabaseSync, target: string, scope: AccessScop
   ];
   if (!ent && artifacts.length === 0 && events.length === 0 && claims.length === 0 && views.length === 0) {
     lines.push(
-      scope !== "owner"
-        ? `- （当前权限域 \`${scope}\` 下无可见内容）`
+      effScope !== "owner"
+        ? `- （当前权限域 \`${effScope}\` 下无可见内容）`
         : `- （未找到匹配的实体或域，请先调用 \`kb_overview\` 查看可用目录）`,
     );
   }
@@ -386,10 +416,11 @@ export function getRecentDocs(
   db: DatabaseSync,
   opts: { days?: number; category?: string; domain?: string; entityId?: string; limit?: number; scope?: AccessScope } = {},
 ) {
+  const effScope = normalizeQueryScope(opts.scope);
   const days = Math.max(1, Math.min(opts.days ?? 7, 365));
   const limit = Math.max(1, Math.min(opts.limit ?? 25, 100));
   const since = Date.now() - days * 86400_000;
-  const where = ["a.mtime >= ?", "a.category != 'archive'", scopeClause("a", opts.scope ?? "owner")];
+  const where = ["a.mtime >= ?", "a.category != 'archive'", scopeClause("a", effScope)];
   const args: SQLInputValue[] = [since];
   if (opts.category) {
     where.push("a.category = ?");
@@ -406,7 +437,7 @@ export function getRecentDocs(
   const rows = db
     .prepare(`
       SELECT a.id, a.kind, a.category, a.domain, a.entity_id, e.name AS entity_name, a.title, a.summary, a.uri, a.mtime, a.parsed_chars
-      FROM artifacts a LEFT JOIN entities e ON e.id = a.entity_id AND ${entityScopeClause("e", opts.scope ?? "owner")}
+      FROM artifacts a LEFT JOIN entities e ON e.id = a.entity_id AND ${entityScopeClause("e", effScope)}
       WHERE ${where.join(" AND ")}
       ORDER BY a.mtime DESC
       LIMIT ?
@@ -503,8 +534,9 @@ export interface PersonResult extends PersonRow {
 }
 
 export function getPeople(db: DatabaseSync, query?: string, scope: AccessScope = "owner"): PersonResult[] {
-  const entSc = entityScopeClause("e", scope);
-  const artSc = scopeClause("a", scope);
+  const effScope = normalizeQueryScope(scope);
+  const entSc = entityScopeClause("e", effScope);
+  const artSc = scopeClause("a", effScope);
   const sql = query
     ? `SELECT e.*, (SELECT COUNT(*) FROM graph_edges g WHERE g.src = e.id) AS links FROM entities e WHERE e.kind = 'person' AND ${entSc} AND (e.name LIKE ? OR e.summary LIKE ? OR e.aliases_json LIKE ?) ORDER BY links DESC LIMIT 30`
     : `SELECT e.*, (SELECT COUNT(*) FROM graph_edges g WHERE g.src = e.id) AS links FROM entities e WHERE e.kind = 'person' AND ${entSc} ORDER BY links DESC LIMIT 40`;
@@ -520,7 +552,7 @@ export function getPeople(db: DatabaseSync, query?: string, scope: AccessScope =
   `);
   return rows.map((r) => {
     const rels = relStmt.all(r.id) as unknown as { dst: string; label: string }[];
-    return { ...r, meta: JSON.parse(r.meta_json || "{}") as Record<string, unknown>, related: rels };
+    return { ...r, meta: safeJsonObject(r.meta_json), related: rels };
   });
 }
 
@@ -581,7 +613,7 @@ export function searchKb(
   const t0 = performance.now();
   const limit = Math.max(1, Math.min(opts.limit ?? 8, 30));
   const mode = opts.mode ?? "ontology_boosted";
-  const scope = opts.scope ?? "owner";
+  const scope = normalizeQueryScope(opts.scope);
   const toks = uniqueQueryTokens(query);
   if (!toks.length) {
     return {
@@ -620,7 +652,7 @@ export function searchKb(
       )
       .all() as unknown as { id: string; domain: string; name: string; aliases_json: string }[];
     for (const e of ents) {
-      const aliases = JSON.parse(e.aliases_json || "[]") as string[];
+      const aliases = safeJsonStringArray(e.aliases_json);
       const nameL = String(e.name).toLowerCase();
       const nameHit =
         ql.length >= 2 &&
@@ -810,11 +842,12 @@ export function searchKb(
 }
 
 export function readChunk(db: DatabaseSync, artifactId: string, chunkId?: number, scope: AccessScope = "owner") {
+  const effScope = normalizeQueryScope(scope);
   const art = db
-    .prepare(`SELECT id, title, uri, domain, parsed_chars, headings_json FROM artifacts WHERE id = ? AND ${scopeClause("", scope)}`)
+    .prepare(`SELECT id, title, uri, domain, parsed_chars, headings_json FROM artifacts WHERE id = ? AND ${scopeClause("", effScope)}`)
     .get(artifactId) as unknown as OutlineArtRow | undefined;
   if (!art) return { markdown: `未找到原件: ${artifactId}`, estTokens: 10, fullDocTokens: 0, outline: [] as string[] };
-  const outline = JSON.parse(art.headings_json || "[]") as string[];
+  const outline = safeJsonStringArray(art.headings_json);
   const fullDocTokens = Math.ceil(Number(art.parsed_chars) * 0.62);
   const chunks = (
     chunkId != null
@@ -843,7 +876,7 @@ export function getFullDocument(db: DatabaseSync, artifactId: string) {
   if (text.length > 36_000) {
     text = text.slice(0, 36_000) + "\n\n…（控制台预览已截断，完整内容请点上方在本地打开）";
   }
-  return { ...art, headings: JSON.parse(String(art.headings_json || "[]")) as string[], text, truncated };
+  return { ...art, headings: safeJsonStringArray(art.headings_json), text, truncated };
 }
 
 export interface ClaimQueryRow {
@@ -868,7 +901,8 @@ export function queryClaims(
   includeRejected = true,
   opts: { status?: string; domain?: string; entityId?: string; scope?: AccessScope; limit?: number } = {},
 ): ClaimQueryRow[] {
-  const where = [scopeClause("c", opts.scope ?? "owner")];
+  const effScope = normalizeQueryScope(opts.scope);
+  const where = [scopeClause("c", effScope)];
   const args: SQLInputValue[] = [];
   if (opts.entityId) {
     where.push("c.entity_id = ?");
@@ -893,7 +927,7 @@ export function queryClaims(
   return db
     .prepare(`
       SELECT c.id, c.domain, c.entity_id, e.name AS entity_name, c.topic, c.text, c.status, c.doc_date, c.superseded_by, c.source_artifact, c.human_locked, c.sensitivity, c.updated_at
-      FROM claims c LEFT JOIN entities e ON e.id = c.entity_id AND ${entityScopeClause("e", opts.scope ?? "owner")}
+      FROM claims c LEFT JOIN entities e ON e.id = c.entity_id AND ${entityScopeClause("e", effScope)}
       WHERE ${where.join(" AND ")}
       ORDER BY CASE c.status WHEN 'disputed' THEN 0 WHEN 'superseded' THEN 1 WHEN 'active' THEN 2 WHEN 'hypothesis' THEN 3 ELSE 4 END, c.doc_date DESC, c.id DESC
       LIMIT ?
@@ -919,7 +953,8 @@ export function queryViews(
   topic?: string,
   opts: { observer?: string; domain?: string; scope?: AccessScope; limit?: number } = {},
 ): ViewQueryRow[] {
-  const where = [scopeClause("v", opts.scope ?? "owner")];
+  const effScope = normalizeQueryScope(opts.scope);
+  const where = [scopeClause("v", effScope)];
   const args: SQLInputValue[] = [];
   if (topic?.trim()) {
     const like = `%${topic.trim()}%`;
@@ -938,7 +973,7 @@ export function queryViews(
   return db
     .prepare(`
       SELECT v.*, e.name AS entity_name
-      FROM views v LEFT JOIN entities e ON e.id = v.entity_id AND ${entityScopeClause("e", opts.scope ?? "owner")}
+      FROM views v LEFT JOIN entities e ON e.id = v.entity_id AND ${entityScopeClause("e", effScope)}
       WHERE ${where.join(" AND ")}
       ORDER BY v.id DESC LIMIT ?
     `)
@@ -974,7 +1009,8 @@ export function getTimeline(
     limit?: number;
   } = {},
 ) {
-  const where = [scopeClause("ev", opts.scope ?? "owner")];
+  const effScope = normalizeQueryScope(opts.scope);
+  const where = [scopeClause("ev", effScope)];
   const args: SQLInputValue[] = [];
   if (opts.kind) {
     where.push("ev.kind = ?");
@@ -999,8 +1035,8 @@ export function getTimeline(
     args.push(like, like, like);
   }
   const lim = Math.max(1, Math.min(opts.limit ?? 150, 500));
-  const entSc = entityScopeClause("e", opts.scope ?? "owner");
-  const artSc = scopeClause("a", opts.scope ?? "owner");
+  const entSc = entityScopeClause("e", effScope);
+  const artSc = scopeClause("a", effScope);
   const total = Number(
     (
       db
@@ -1034,46 +1070,64 @@ export function getTimeline(
   return { total, items, markdown, estTokens: estimateTokens(markdown) };
 }
 
-export function deleteHumanOverride(db: DatabaseSync, targetKey: string) {
-  db.prepare("DELETE FROM human_overrides WHERE target_key = ?").run(targetKey);
-  if (targetKey.startsWith("claim:")) {
-    const cid = Number(targetKey.slice(6));
-    if (Number.isFinite(cid)) db.prepare("UPDATE claims SET human_locked = 0 WHERE id = ?").run(cid);
+function runSyncWriteTx<T>(db: DatabaseSync, fn: () => T): T {
+  const ownTx = !db.isTransaction;
+  if (ownTx) db.exec("BEGIN IMMEDIATE;");
+  try {
+    const out = fn();
+    if (ownTx && db.isTransaction) db.exec("COMMIT;");
+    return out;
+  } catch (e) {
+    if (ownTx && db.isTransaction) {
+      try { db.exec("ROLLBACK;"); } catch { /* ignore */ }
+    }
+    throw e;
   }
-  return { ok: true, deleted: targetKey };
+}
+
+export function deleteHumanOverride(db: DatabaseSync, targetKey: string) {
+  return runSyncWriteTx(db, () => {
+    db.prepare("DELETE FROM human_overrides WHERE target_key = ?").run(targetKey);
+    if (targetKey.startsWith("claim:")) {
+      const cid = Number(targetKey.slice(6));
+      if (Number.isFinite(cid)) db.prepare("UPDATE claims SET human_locked = 0 WHERE id = ?").run(cid);
+    }
+    return { ok: true, deleted: targetKey };
+  });
 }
 
 export function addEntityAlias(db: DatabaseSync, entityId: string, newAlias: string) {
   const clean = newAlias.trim();
   if (!clean) return { ok: false, error: "empty alias" };
-  const row = db.prepare("SELECT aliases_json FROM entities WHERE id = ?").get(entityId) as unknown as
-    | { aliases_json: string }
-    | undefined;
-  if (!row) return { ok: false, error: "entity not found" };
-  const arr = JSON.parse(row.aliases_json || "[]") as string[];
-  if (!arr.some((a) => a.toLowerCase() === clean.toLowerCase())) arr.push(clean);
-  const now = new Date().toISOString();
-  db.prepare("UPDATE entities SET aliases_json = ?, source = 'human', updated_at = ? WHERE id = ?").run(
-    JSON.stringify(arr),
-    now,
-    entityId,
-  );
-  return { ok: true, entityId, aliases: arr };
+  return runSyncWriteTx(db, () => {
+    const row = db.prepare("SELECT aliases_json FROM entities WHERE id = ?").get(entityId) as unknown as
+      | { aliases_json: string }
+      | undefined;
+    if (!row) return { ok: false, error: "entity not found" };
+    const arr = safeJsonStringArray(row.aliases_json);
+    if (!arr.some((a) => a.toLowerCase() === clean.toLowerCase())) arr.push(clean);
+    const now = new Date().toISOString();
+    db.prepare("UPDATE entities SET aliases_json = ?, source = 'human', updated_at = ? WHERE id = ?").run(
+      JSON.stringify(arr),
+      now,
+      entityId,
+    );
+    return { ok: true, entityId, aliases: arr };
+  });
 }
 
 export function mergeEntities(db: DatabaseSync, sourceId: string, targetId: string) {
   if (!sourceId || !targetId || sourceId === targetId) return { ok: false, error: "invalid merge pair" };
-  const src = db.prepare("SELECT * FROM entities WHERE id = ?").get(sourceId) as unknown as EntityRecord | undefined;
-  const dst = db.prepare("SELECT * FROM entities WHERE id = ?").get(targetId) as unknown as EntityRecord | undefined;
-  if (!src || !dst) return { ok: false, error: "entity not found" };
-  const now = new Date().toISOString();
+  return runSyncWriteTx(db, () => {
+    const src = db.prepare("SELECT * FROM entities WHERE id = ?").get(sourceId) as unknown as EntityRecord | undefined;
+    const dst = db.prepare("SELECT * FROM entities WHERE id = ?").get(targetId) as unknown as EntityRecord | undefined;
+    if (!src || !dst) return { ok: false, error: "entity not found" };
+    const now = new Date().toISOString();
 
-  const mergedAliases = new Set<string>(JSON.parse(dst.aliases_json || "[]") as string[]);
-  mergedAliases.add(String(src.name));
-  for (const al of JSON.parse(src.aliases_json || "[]") as string[]) mergedAliases.add(String(al));
+    const mergedAliases = new Set<string>(safeJsonStringArray(dst.aliases_json));
+    mergedAliases.add(String(src.name));
+    for (const al of safeJsonStringArray(src.aliases_json)) mergedAliases.add(String(al));
 
-  db.exec("BEGIN;");
-  try {
     db.prepare("UPDATE entities SET aliases_json = ?, source = 'human', updated_at = ? WHERE id = ?").run(
       JSON.stringify([...mergedAliases]),
       now,
@@ -1105,12 +1159,8 @@ export function mergeEntities(db: DatabaseSync, sourceId: string, targetId: stri
       `跨源实体合并：${src.name} (${sourceId}) -> ${dst.name} (${targetId})`,
       domainDefaultSensitivity(String(dst.domain)),
     );
-    db.exec("COMMIT;");
-  } catch (e) {
-    db.exec("ROLLBACK;");
-    throw e;
-  }
-  return { ok: true, sourceId, targetId, aliases: [...mergedAliases] };
+    return { ok: true, sourceId, targetId, aliases: [...mergedAliases] };
+  });
 }
 
 export function saveHumanOverride(
@@ -1124,105 +1174,107 @@ export function saveHumanOverride(
     note?: string;
   },
 ) {
-  const now = new Date().toISOString();
-  db.prepare(`
-    INSERT OR REPLACE INTO human_overrides(target_key, target_kind, verdict, reassign_entity, claim_status, note, updated_at)
-    VALUES(?, ?, ?, ?, ?, ?, ?)
-  `).run(o.targetKey, o.targetKind, o.verdict, o.reassignEntity || null, o.claimStatus || null, o.note || "", now);
+  return runSyncWriteTx(db, () => {
+    const now = new Date().toISOString();
+    db.prepare(`
+      INSERT OR REPLACE INTO human_overrides(target_key, target_kind, verdict, reassign_entity, claim_status, note, updated_at)
+      VALUES(?, ?, ?, ?, ?, ?, ?)
+    `).run(o.targetKey, o.targetKind, o.verdict, o.reassignEntity || null, o.claimStatus || null, o.note || "", now);
 
-  if ((o.targetKey.startsWith("doc:") || o.targetKey.startsWith("artifact:")) && o.reassignEntity) {
-    const aid = o.targetKey.replace(/^(doc|artifact):/, "");
-    const ent = db.prepare("SELECT domain FROM entities WHERE id = ?").get(o.reassignEntity) as unknown as
-      | { domain: string }
-      | undefined;
-    if (ent) {
-      const cur = db.prepare("SELECT kind, sensitivity FROM artifacts WHERE id = ?").get(aid) as unknown as
-        | { kind: string; sensitivity: string }
+    if ((o.targetKey.startsWith("doc:") || o.targetKey.startsWith("artifact:")) && o.reassignEntity) {
+      const aid = o.targetKey.replace(/^(doc|artifact):/, "");
+      const ent = db.prepare("SELECT domain FROM entities WHERE id = ?").get(o.reassignEntity) as unknown as
+        | { domain: string }
         | undefined;
-      const nextSens =
-        cur?.kind === "feishu_dm" || cur?.sensitivity === "private_self"
-          ? "private_self"
-          : domainDefaultSensitivity(String(ent.domain));
-      db.prepare("UPDATE artifacts SET entity_id = ?, domain = ?, sensitivity = ? WHERE id = ?").run(
-        o.reassignEntity,
-        ent.domain,
-        nextSens,
-        aid,
-      );
-      db.prepare("UPDATE chunks SET entity_id = ?, domain = ? WHERE artifact_id = ?").run(
-        o.reassignEntity,
-        ent.domain,
-        aid,
-      );
-      // Keep derived claims/views/events aligned with the reassigned artifact's boundary (never downgrading private_self).
-      db.prepare(
-        `UPDATE claims SET entity_id = ?, domain = ?, sensitivity = CASE WHEN sensitivity = 'private_self' THEN 'private_self' ELSE ? END WHERE source_artifact = ?`,
-      ).run(o.reassignEntity, ent.domain, nextSens, aid);
-      db.prepare(
-        `UPDATE views SET entity_id = ?, domain = ?, sensitivity = CASE WHEN sensitivity = 'private_self' THEN 'private_self' ELSE ? END WHERE source_artifact = ?`,
-      ).run(o.reassignEntity, ent.domain, nextSens, aid);
-      db.prepare(
-        `UPDATE events SET entity_id = ?, domain = ?, sensitivity = CASE WHEN sensitivity = 'private_self' OR kind = 'feishu_dm' THEN 'private_self' ELSE ? END WHERE artifact_id = ?`,
-      ).run(o.reassignEntity, ent.domain, nextSens, aid);
-    }
-  }
-  if (o.targetKey.startsWith("claim:")) {
-    const cid = Number(o.targetKey.slice(6));
-    if (Number.isFinite(cid)) {
-      const nextStatus = o.claimStatus || (o.verdict === "noise" ? "rejected" : o.verdict === "ok" ? "active" : null);
-      if (nextStatus) {
-        db.prepare("UPDATE claims SET status = ?, human_locked = 1, updated_at = ? WHERE id = ?").run(
-          nextStatus,
-          now,
-          cid,
+      if (ent) {
+        const cur = db.prepare("SELECT kind, sensitivity FROM artifacts WHERE id = ?").get(aid) as unknown as
+          | { kind: string; sensitivity: string }
+          | undefined;
+        const nextSens =
+          cur?.kind === "feishu_dm" || cur?.sensitivity === "private_self"
+            ? "private_self"
+            : domainDefaultSensitivity(String(ent.domain));
+        db.prepare("UPDATE artifacts SET entity_id = ?, domain = ?, sensitivity = ? WHERE id = ?").run(
+          o.reassignEntity,
+          ent.domain,
+          nextSens,
+          aid,
         );
+        db.prepare("UPDATE chunks SET entity_id = ?, domain = ? WHERE artifact_id = ?").run(
+          o.reassignEntity,
+          ent.domain,
+          aid,
+        );
+        // Keep derived claims/views/events aligned with the reassigned artifact's boundary (never downgrading private_self).
+        db.prepare(
+          `UPDATE claims SET entity_id = ?, domain = ?, sensitivity = CASE WHEN sensitivity = 'private_self' THEN 'private_self' ELSE ? END WHERE source_artifact = ?`,
+        ).run(o.reassignEntity, ent.domain, nextSens, aid);
+        db.prepare(
+          `UPDATE views SET entity_id = ?, domain = ?, sensitivity = CASE WHEN sensitivity = 'private_self' THEN 'private_self' ELSE ? END WHERE source_artifact = ?`,
+        ).run(o.reassignEntity, ent.domain, nextSens, aid);
+        db.prepare(
+          `UPDATE events SET entity_id = ?, domain = ?, sensitivity = CASE WHEN sensitivity = 'private_self' OR kind = 'feishu_dm' THEN 'private_self' ELSE ? END WHERE artifact_id = ?`,
+        ).run(o.reassignEntity, ent.domain, nextSens, aid);
       }
     }
-  }
-  let evDomain = "work:untread";
-  let evSens = "public_work";
-  if (o.targetKey.startsWith("doc:") || o.targetKey.startsWith("artifact:")) {
-    const aid = o.targetKey.replace(/^(doc|artifact):/, "");
-    const aRow = db.prepare("SELECT kind, domain, sensitivity FROM artifacts WHERE id = ?").get(aid) as unknown as
-      | { kind: string; domain: string; sensitivity: string }
-      | undefined;
-    if (aRow) {
-      if (aRow.kind === "feishu_dm" || aRow.sensitivity === "private_self") {
-        evDomain = aRow.domain;
-        evSens = "private_self";
-      } else if (!String(aRow.domain).startsWith("work:")) {
-        evDomain = aRow.domain;
-        evSens = aRow.sensitivity || domainDefaultSensitivity(aRow.domain);
-      }
-    }
-  } else if (o.targetKey.startsWith("claim:")) {
-    const cid = Number(o.targetKey.slice(6));
-    if (Number.isFinite(cid)) {
-      const cRow = db.prepare("SELECT domain, sensitivity FROM claims WHERE id = ?").get(cid) as unknown as
-        | { domain: string; sensitivity: string }
-        | undefined;
-      if (cRow) {
-        if (cRow.sensitivity === "private_self" || cRow.domain === "study:personal") {
-          evDomain = cRow.domain;
-          evSens = "private_self";
-        } else if (!String(cRow.domain).startsWith("work:")) {
-          evDomain = cRow.domain;
-          evSens = cRow.sensitivity || domainDefaultSensitivity(cRow.domain);
+    if (o.targetKey.startsWith("claim:")) {
+      const cid = Number(o.targetKey.slice(6));
+      if (Number.isFinite(cid)) {
+        const nextStatus = o.claimStatus || (o.verdict === "noise" ? "rejected" : o.verdict === "ok" ? "active" : null);
+        if (nextStatus) {
+          db.prepare("UPDATE claims SET status = ?, human_locked = 1, updated_at = ? WHERE id = ?").run(
+            nextStatus,
+            now,
+            cid,
+          );
         }
       }
     }
-  }
-  db.prepare(`
-    INSERT OR IGNORE INTO events(event_key, kind, domain, entity_id, ts, agent, summary, artifact_id, decision_cues, sensitivity)
-    VALUES(?, 'decision', ?, NULL, ?, 'human', ?, NULL, 1, ?)
-  `).run(
-    `override:${o.targetKey}:${now}`,
-    evDomain,
-    now.slice(0, 16).replace("T", " "),
-    `人工核验 ${o.targetKey} -> ${o.verdict}${o.note ? ` (${o.note})` : ""}`,
-    evSens,
-  );
-  return { ok: true, updatedAt: now };
+    let evDomain = "work:untread";
+    let evSens = "public_work";
+    if (o.targetKey.startsWith("doc:") || o.targetKey.startsWith("artifact:")) {
+      const aid = o.targetKey.replace(/^(doc|artifact):/, "");
+      const aRow = db.prepare("SELECT kind, domain, sensitivity FROM artifacts WHERE id = ?").get(aid) as unknown as
+        | { kind: string; domain: string; sensitivity: string }
+        | undefined;
+      if (aRow) {
+        if (aRow.kind === "feishu_dm" || aRow.sensitivity === "private_self") {
+          evDomain = aRow.domain;
+          evSens = "private_self";
+        } else if (!String(aRow.domain).startsWith("work:")) {
+          evDomain = aRow.domain;
+          evSens = aRow.sensitivity || domainDefaultSensitivity(aRow.domain);
+        }
+      }
+    } else if (o.targetKey.startsWith("claim:")) {
+      const cid = Number(o.targetKey.slice(6));
+      if (Number.isFinite(cid)) {
+        const cRow = db.prepare("SELECT domain, sensitivity FROM claims WHERE id = ?").get(cid) as unknown as
+          | { domain: string; sensitivity: string }
+          | undefined;
+        if (cRow) {
+          if (cRow.sensitivity === "private_self" || cRow.domain === "study:personal") {
+            evDomain = cRow.domain;
+            evSens = "private_self";
+          } else if (!String(cRow.domain).startsWith("work:")) {
+            evDomain = cRow.domain;
+            evSens = cRow.sensitivity || domainDefaultSensitivity(cRow.domain);
+          }
+        }
+      }
+    }
+    db.prepare(`
+      INSERT OR IGNORE INTO events(event_key, kind, domain, entity_id, ts, agent, summary, artifact_id, decision_cues, sensitivity)
+      VALUES(?, 'decision', ?, NULL, ?, 'human', ?, NULL, 1, ?)
+    `).run(
+      `override:${o.targetKey}:${now}`,
+      evDomain,
+      now.slice(0, 16).replace("T", " "),
+      `人工核验 ${o.targetKey} -> ${o.verdict}${o.note ? ` (${o.note})` : ""}`,
+      evSens,
+    );
+    return { ok: true, updatedAt: now };
+  });
 }
 
 export interface McpCallRow {

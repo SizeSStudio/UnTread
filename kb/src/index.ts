@@ -2,7 +2,7 @@ import { loadKbConfig, resolveKbConfigPath } from "./config.ts";
 import { openDb } from "./db.ts";
 import type { OpenedKb } from "./types.ts";
 
-export { KB_TOOLS, KB_VERSION } from "./types.ts";
+export { ACCESS_SCOPES, isAccessScope, KB_TOOLS, KB_VERSION } from "./types.ts";
 export type {
   AccessScope,
   ArtifactKind,
@@ -27,13 +27,25 @@ export type {
 } from "./types.ts";
 
 export { expandHome, KB_ROOT, loadKbConfig, resolveKbConfigPath, resolvePluginScriptPath } from "./config.ts";
-export { compactDb, deleteArtifactAndChunks, domainDefaultSensitivity, initSchema, openDb, syncSensitivityByDomain } from "./db.ts";
+export {
+  compactDb,
+  deleteArtifactAndChunks,
+  domainDefaultSensitivity,
+  initSchema,
+  needsSensitivitySync,
+  openDb,
+  syncSensitivityByDomain,
+  withDbIngestLock,
+  withDbWriteLock,
+} from "./db.ts";
 export { dispatchKbTool, getKbStatus, isKbToolName, KB_TOOL_DEFINITIONS, resolveEffectiveScope } from "./dispatch.ts";
 export { runIngest } from "./ingest.ts";
 export { runBench, runHygieneGate } from "./bench.ts";
-export { startMcpServer } from "./mcp.ts";
+export type { BenchReport, HygieneCheck, HygieneReport } from "./bench.ts";
+export { resolveMcpEnvScope, startMcpServer } from "./mcp.ts";
 export { buildSnapshotPayload, exportStandaloneHtml, startInspectorServer } from "./server.ts";
 export { startLocalWatchers } from "./watch.ts";
+export type { LocalWatcherOptions } from "./watch.ts";
 export {
   addEntityAlias,
   browseTarget,
@@ -46,23 +58,27 @@ export {
   getPeople,
   getRecentDocs,
   getTimeline,
+  listEntities,
   mergeEntities,
   queryClaims,
   queryViews,
   readChunk,
+  safeJsonObject,
+  safeJsonParse,
+  safeJsonStringArray,
   saveHumanOverride,
   scopeClause,
   searchKb,
 } from "./query.ts";
 
-export function openKb(configPath?: string, opts?: { fallbackExample?: boolean }): OpenedKb {
+export function openKb(configPath?: string, opts?: { fallbackExample?: boolean; readOnly?: boolean }): OpenedKb {
   const loaded = loadKbConfig(configPath, opts);
   if (!loaded) {
     throw new Error(
       "KB config not found. Set UNTREAD_KB_CONFIG, place kb.json in $UT_HOME or ~/.config/ut/kb.json, or pass --config <path>.",
     );
   }
-  const db = openDb(loaded.cfg.dbPath);
+  const db = openDb(loaded.cfg.dbPath, opts?.readOnly ? { readOnly: true } : undefined);
   return {
     ...loaded,
     db,

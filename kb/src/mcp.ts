@@ -1,7 +1,7 @@
 import { createInterface } from "node:readline";
 import type { DatabaseSync } from "node:sqlite";
 import { dispatchKbTool, isKbToolName, KB_TOOL_DEFINITIONS } from "./dispatch.ts";
-import { KB_VERSION } from "./types.ts";
+import { isAccessScope, KB_VERSION } from "./types.ts";
 import type { AccessScope } from "./types.ts";
 
 interface JsonRpcRequest {
@@ -14,6 +14,18 @@ interface JsonRpcRequest {
   };
 }
 
+/**
+ * Resolve UNTREAD_KB_SCOPE for stdio MCP server.
+ * Unset defaults to "owner" (local developer CLI); any unrecognized or empty value fails closed to "work_only".
+ */
+export function resolveMcpEnvScope(raw: string | undefined): AccessScope {
+  if (raw === undefined) return "owner";
+  const trimmed = raw.trim();
+  if (isAccessScope(trimmed)) return trimmed;
+  console.error(`[kb-mcp] invalid UNTREAD_KB_SCOPE=${JSON.stringify(raw)}; failing closed to work_only`);
+  return "work_only";
+}
+
 function send(msg: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(msg) + "\n");
 }
@@ -24,9 +36,7 @@ export function startMcpServer(
   opts?: { domainLabels?: Record<string, string> },
 ): void {
   let clientName = process.env.UNTREAD_KB_CLIENT || "mcp-client";
-  const envScopeRaw = String(process.env.UNTREAD_KB_SCOPE || "owner");
-  const envScope: AccessScope =
-    envScopeRaw === "work_only" || envScopeRaw === "non_sensitive" ? envScopeRaw : "owner";
+  const envScope: AccessScope = resolveMcpEnvScope(process.env.UNTREAD_KB_SCOPE);
   process.stdout.on("error", (err: NodeJS.ErrnoException) => {
     if (err?.code === "EPIPE") process.exit(0);
   });

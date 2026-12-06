@@ -1,9 +1,15 @@
 import { existsSync, watch } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { expandHome } from "./config.ts";
+import { withDbWriteLock } from "./db.ts";
 import { runIngest } from "./ingest.ts";
 import { exportStandaloneHtml } from "./server.ts";
 import type { KbConfig } from "./types.ts";
+
+export interface LocalWatcherOptions {
+  debounceMs?: number;
+  runIngestFn?: typeof runIngest;
+}
 
 /**
  * Real-time debounced filesystem watcher (macOS FSEvents via node:fs watch recursive).
@@ -16,6 +22,7 @@ export function startLocalWatchers(
   tplPath?: string,
   snapshotOut?: string,
   onSync?: (summary: string) => void,
+  opts?: LocalWatcherOptions,
 ): { close: () => void; watchedCount: number } {
   const configuredDirs =
     cfg.watchDirs && cfg.watchDirs.length > 0
@@ -28,20 +35,38 @@ export function startLocalWatchers(
         ];
 
   const dirs = [...new Set(configuredDirs.map(expandHome))].filter((d) => existsSync(d));
+  const debounceMs = Math.max(0, opts?.debounceMs ?? 5000);
+  const runSync = opts?.runIngestFn ?? runIngest;
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   let running = false;
+  let pendingRerun = false;
+  let closed = false;
   const changedFiles = new Set<string>();
 
+  const schedule = (delayMs: number) => {
+    if (closed) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      void trigger();
+    }, delayMs);
+  };
+
   const trigger = async () => {
-    if (running) return;
+    if (closed) return;
+    if (running) {
+      pendingRerun = true;
+      return;
+    }
     running = true;
+    pendingRerun = false;
     const sample = [...changedFiles].slice(0, 3).join(", ");
     changedFiles.clear();
     try {
-      const st = await runIngest(db, cfg, kbRoot, { skipOnline: true });
-      if (tplPath && snapshotOut && existsSync(tplPath)) {
-        exportStandaloneHtml(db, tplPath, snapshotOut, cfg);
+      const st = await runSync(db, cfg, kbRoot, { skipOnline: true });
+      if (!closed && tplPath && snapshotOut && existsSync(tplPath)) {
+        await withDbWriteLock(db, () => exportStandaloneHtml(db, tplPath, snapshotOut, cfg));
       }
       const msg = `[watch] incremental sync (${sample}) -> ${st.artifacts} arts, ${st.claims} claims in ${st.elapsedMs}ms`;
       console.log(msg);
@@ -51,6 +76,11 @@ export function startLocalWatchers(
       console.error("[watch] sync error:", message);
     } finally {
       running = false;
+      // Re-trigger immediately if file changes arrived while this ingest was running.
+      if (!closed && (pendingRerun || changedFiles.size > 0)) {
+        pendingRerun = false;
+        schedule(0);
+      }
     }
   };
 
@@ -59,6 +89,7 @@ export function startLocalWatchers(
     try {
       const w = watch(d, { recursive: true }, (_ev, fn) => {
         if (
+          closed ||
           !fn ||
           fn.startsWith(".") ||
           fn.includes("node_modules") ||
@@ -69,19 +100,27 @@ export function startLocalWatchers(
         }
         if (!/\.(md|pdf|docx|xlsx|pptx|html|txt)$/i.test(fn)) return;
         changedFiles.add(fn);
-        if (timer) clearTimeout(timer);
-        timer = setTimeout(() => { void trigger(); }, 5000);
+        if (running) {
+          pendingRerun = true;
+          return;
+        }
+        schedule(debounceMs);
       });
       closers.push(() => w.close());
     } catch {
       // ignore unwatched dir
     }
   }
-  console.log(`[watch] listening on ${closers.length} live directories (5s debounce)`);
+  console.log(`[watch] listening on ${closers.length} live directories (${debounceMs}ms debounce)`);
   return {
     watchedCount: closers.length,
     close: () => {
-      if (timer) clearTimeout(timer);
+      closed = true;
+      pendingRerun = false;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
       for (const c of closers) c();
     },
   };

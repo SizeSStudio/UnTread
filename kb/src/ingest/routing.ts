@@ -1,5 +1,6 @@
 // Config-driven routing: owner identity, personal/tradition/session/wiki rules, and alias + session resolvers.
 import type { DatabaseSync } from "node:sqlite";
+import { safeJsonStringArray } from "../query.ts";
 import type { KbConfig } from "../types.ts";
 import type { Route } from "./types.ts";
 import {
@@ -124,7 +125,7 @@ export function loadAliasMatchers(db: DatabaseSync): AliasMatcher[] {
       "SELECT id, domain, name, aliases_json FROM entities WHERE kind != 'person' AND domain NOT IN ('archive:legacy', 'ref:external')",
     )
     .all() as unknown as { id: string; domain: string; name: string; aliases_json: string }[]) {
-    const aliases = JSON.parse(r.aliases_json || "[]") as string[];
+    const aliases = safeJsonStringArray(r.aliases_json);
     const seen = new Set<string>();
     for (const al of [r.name, ...aliases]) {
       const clean = String(al || "").trim().toLowerCase();

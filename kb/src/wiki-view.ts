@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { safeJsonObject, safeJsonStringArray } from "./query.ts";
 
 interface DomainAggRow {
   domain: string;
@@ -377,7 +378,7 @@ export function buildGitWikiView(
   `);
 
   for (const e of nonPeople.slice(0, 60)) {
-    const aliases = JSON.parse(e.aliases_json || "[]") as string[];
+    const aliases = safeJsonStringArray(e.aliases_json);
     const arts = getEntityArts.all(e.id) as unknown as ArtPreviewRow[];
     const cls = getEntityClaims.all(e.id) as unknown as ClaimViewRow[];
     const evs = getEntityEvents.all(e.id) as unknown as EventViewRow[];
@@ -429,8 +430,8 @@ export function buildGitWikiView(
       "",
       ...(people.length
         ? people.map((p) => {
-            const m = JSON.parse(p.meta_json || "{}") as { sources?: unknown };
-            const aliases = (JSON.parse(p.aliases_json || "[]") as string[]).filter(
+            const m = safeJsonObject(p.meta_json) as { sources?: unknown };
+            const aliases = safeJsonStringArray(p.aliases_json).filter(
               (a) => a && a.toLowerCase() !== String(p.name).toLowerCase(),
             );
             const aliasPart = aliases.length ? ` · 别名: ${aliases.join(" / ")}` : "";

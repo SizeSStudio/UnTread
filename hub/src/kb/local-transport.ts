@@ -3,12 +3,12 @@
 // - Opens kb.sqlite via short-lived SQLITE_OPEN_READONLY + PRAGMA query_only = ON handles so external
 //   reindexing / VACUUM / atomic replacement never encounters WAL pinning or stale inodes.
 // - Falls back seamlessly to remote `/node/v1/kb/query` when local KB is absent, disabled, or unready.
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expandHome, loadKbConfig } from "../../../kb/src/config.ts";
-import { dispatchKbTool, getKbStatus } from "../../../kb/src/dispatch.ts";
+import { dispatchKbTool, getKbStatus, resolveEffectiveScope } from "../../../kb/src/dispatch.ts";
 import { KbQueryReq, type KbCapability, type KbQueryRes, type KbScope } from "../../../protocol/node/kb.ts";
 import { NodeOffline } from "../tasks/nodes.ts";
 import type { KbNodeTransport } from "../tools/registry.ts";
@@ -18,12 +18,6 @@ export const LOCAL_KB_DEVICE_ID = "local";
 const STATUS_CACHE_MS = 2_000;
 const DISABLED_FLAGS = new Set(["0", "false", "off", "remote"]);
 const EMPTY_CFG_FLAGS = new Set(["", "off", "none"]);
-
-const SCOPE_RANK: Record<KbScope, number> = {
-  work_only: 0,
-  non_sensitive: 1,
-  owner: 2,
-};
 
 export interface LocalKbTransportOpts {
   homeRoot?: string;
@@ -121,6 +115,43 @@ export function resolveHubLocalKbConfig(opts: LocalKbTransportOpts = {}): string
   return null;
 }
 
+function fileStamp(p: string): string | null {
+  try {
+    const st = statSync(p, { bigint: true });
+    return `${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+  } catch {
+    return null;
+  }
+}
+
+function shmHeaderStamp(p: string): string {
+  let fd: number | undefined;
+  try {
+    fd = openSync(p, "r");
+    const buf = Buffer.alloc(48);
+    const n = readSync(fd, buf, 0, 48, 0);
+    return buf.subarray(0, n).toString("hex");
+  } catch {
+    return "missing";
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Fingerprint main DB, -wal file (mtime/size/inode), and -shm WalIndexHdr so WAL commits
+ * invalidate localStatus immediately without waiting for the 2s TTL or a checkpoint.
+ */
+function dbStateStamp(dbPath: string): string | null {
+  const main = fileStamp(dbPath);
+  if (main === null) return null;
+  const wal = fileStamp(`${dbPath}-wal`) ?? "missing";
+  const shm = shmHeaderStamp(`${dbPath}-shm`);
+  return `${main}|${wal}|${shm}`;
+}
+
 function withReadOnlyKbDb<T>(dbPath: string, fn: (db: DatabaseSync) => T): T {
   if (!dbPath || dbPath === ":memory:" || !existsSync(dbPath)) {
     throw new LocalKbUnavailable("kb.sqlite does not exist");
@@ -140,7 +171,7 @@ export function createLocalKbTransport(opts: LocalKbTransportOpts = {}): LocalKb
   let statusCache: {
     configPath: string;
     dbPath: string;
-    mtimeMs: number;
+    stamp: string;
     at: number;
     status: KbCapability;
   } | null = null;
@@ -165,10 +196,8 @@ export function createLocalKbTransport(opts: LocalKbTransportOpts = {}): LocalKb
       statusCache = null;
       return undefined;
     }
-    let mtimeMs: number;
-    try {
-      mtimeMs = statSync(dbPath).mtimeMs;
-    } catch {
+    const stamp = dbStateStamp(dbPath);
+    if (stamp === null) {
       statusCache = null;
       return undefined;
     }
@@ -177,14 +206,16 @@ export function createLocalKbTransport(opts: LocalKbTransportOpts = {}): LocalKb
       statusCache &&
       statusCache.configPath === cfgPath &&
       statusCache.dbPath === dbPath &&
-      statusCache.mtimeMs === mtimeMs &&
+      statusCache.stamp === stamp &&
       now - statusCache.at < STATUS_CACHE_MS
     ) {
       return statusCache.status;
     }
     try {
       const st = withReadOnlyKbDb(dbPath, (db) => getKbStatus(db));
-      statusCache = { configPath: cfgPath, dbPath, mtimeMs, at: now, status: st };
+      // Re-sample stamp after read in case a concurrent WAL commit landed mid-query.
+      const postStamp = dbStateStamp(dbPath) ?? stamp;
+      statusCache = { configPath: cfgPath, dbPath, stamp: postStamp, at: now, status: st };
       return st;
     } catch {
       statusCache = null;
@@ -225,14 +256,11 @@ export function createLocalKbTransport(opts: LocalKbTransportOpts = {}): LocalKb
           };
         }
         const req = parsed.data;
-        // Defense in depth: args.scope may only narrow below req.scope, never widen above hub's ceiling.
+        // Defense in depth: args.scope may only narrow below req.scope, and invalid explicit scope fails closed to work_only.
         const safeArgs: Record<string, unknown> = { ...(req.args ?? {}) };
         const rawArgScope =
-          typeof safeArgs.scope === "string" && safeArgs.scope in SCOPE_RANK
-            ? (safeArgs.scope as KbScope)
-            : undefined;
-        const effectiveScope: KbScope =
-          rawArgScope && SCOPE_RANK[rawArgScope] < SCOPE_RANK[req.scope] ? rawArgScope : req.scope;
+          safeArgs.scope === undefined ? undefined : typeof safeArgs.scope === "string" ? safeArgs.scope : "__invalid__";
+        const effectiveScope: KbScope = resolveEffectiveScope(req.scope, rawArgScope);
         delete safeArgs.scope;
 
         const fallbackOrUnavailable = async (): Promise<{ status: number; body?: unknown }> => {
