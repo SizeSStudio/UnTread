@@ -59,7 +59,7 @@ export function PendingApprovalDock({
     <div
       data-testid="chat-pending-approval-dock"
       data-waiting={count}
-      className={`mx-5 mt-2.5 shrink-0 rounded-[var(--r-card)] border overflow-hidden ${tone.box}`}
+      className={`relative mx-5 mt-2.5 shrink-0 rounded-[var(--r-card)] border overflow-hidden ${open ? 'z-20 shadow-md' : 'z-10'} ${tone.box}`}
     >
       <div className="px-3.5 py-2 flex items-center justify-between gap-2 text-xs">
         <div className="flex items-center gap-2 min-w-0">
@@ -89,7 +89,7 @@ export function PendingApprovalDock({
         <div
           data-testid="waiting-list"
           data-approval-scope
-          className={`px-3 pb-3 pt-1 max-h-[min(60vh,560px)] overflow-y-auto overscroll-contain flex flex-col gap-2 border-t ${tone.sep} bg-[var(--bg-canvas)]/95`}
+          className={`px-3 pb-3 pt-1 max-h-[min(56vh,520px)] overflow-y-auto overscroll-contain flex flex-col gap-2 border-t ${tone.sep} bg-[var(--bg-canvas)]/95`}
         >
           {/* one keyed list: a card I just approved keeps its element (and focus ring) as it moves to 发送中 */}
           {[

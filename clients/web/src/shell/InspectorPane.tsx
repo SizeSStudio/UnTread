@@ -1,7 +1,9 @@
+import { useEffect, useState } from 'react'
 import { store } from '../conn/client.ts'
 import { useEntity } from '../store/hooks.ts'
 import { TraceInspector } from '../components/ActionTracePanel.tsx'
 import { ApprovalCard } from '../components/ApprovalCard.tsx'
+import { WorkspaceFilesPane } from '../components/chat/WorkspaceFilesPane.tsx'
 import { Icon } from '../lib/icons.tsx'
 import type { InspectorSelection, NavTab, OpenSettingsHandler } from '../lib/workbench.ts'
 import { ArtifactInspector } from './inspector/ArtifactInspector.tsx'
@@ -30,6 +32,8 @@ const SELECTION_TITLES: Record<NonNullable<InspectorSelection>['kind'], string> 
   artifact: '交付物预览',
 }
 
+type InspectorTab = 'details' | 'files'
+
 export function InspectorPane({
   selection,
   activeMatterId,
@@ -52,6 +56,13 @@ export function InspectorPane({
   onOpenSettings?: OpenSettingsHandler
 }) {
   const approval = useEntity(store, 'approval', selection?.kind === 'approval' ? selection.id : undefined)?.data
+  const [paneTab, setPaneTab] = useState<InspectorTab>('details')
+
+  // Switching to a newly inspected entity brings the Details view into focus automatically.
+  const selectionKey = selection ? `${selection.kind}:${selection.id}` : null
+  useEffect(() => {
+    if (selectionKey) setPaneTab('details')
+  }, [selectionKey])
 
   return (
     <aside
@@ -60,41 +71,82 @@ export function InspectorPane({
       aria-label="检查器"
       className="h-full flex flex-col bg-[var(--bg-rail)] border-l border-[var(--border-subtle)] select-none outline-none"
     >
-      <div className="h-[42px] shrink-0 px-3.5 flex items-center justify-between border-b border-[var(--border-subtle)]">
-        <div className="flex items-center gap-2 min-w-0">
-          {selection ? (
-            <button
-              type="button"
-              onClick={onClear}
-              className="text-xs text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] transition-colors"
-            >
-              概览
-            </button>
-          ) : null}
-          {selection ? <span className="text-[var(--ink-tertiary)]">/</span> : null}
-          <span className="text-[13px] font-semibold text-[var(--ink-primary)] truncate">
-            {selection ? SELECTION_TITLES[selection.kind] : '当下焦点'}
-          </span>
+      <div className="h-[42px] shrink-0 px-3 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)]">
+        {/* Compact Inspector Mode Toggle: 详情 | 工作区文件 */}
+        <div
+          data-testid="inspector-mode-tabs"
+          className="inline-flex items-center p-0.5 rounded-[var(--r-micro)] bg-[var(--bg-track)] border border-[var(--border-subtle)] shrink-0"
+        >
+          <button
+            type="button"
+            data-testid="inspector-tab-details"
+            aria-pressed={paneTab === 'details'}
+            onClick={() => setPaneTab('details')}
+            className={`px-2 py-0.5 rounded-[4px] text-xs font-medium transition-colors ${
+              paneTab === 'details'
+                ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-sm)]'
+                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+            }`}
+          >
+            详情
+          </button>
+          <button
+            type="button"
+            data-testid="inspector-tab-files"
+            aria-pressed={paneTab === 'files'}
+            onClick={() => setPaneTab('files')}
+            className={`px-2 py-0.5 rounded-[4px] text-xs font-medium transition-colors ${
+              paneTab === 'files'
+                ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-[var(--shadow-sm)]'
+                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+            }`}
+          >
+            工作区文件
+          </button>
         </div>
+
         <button
           type="button"
           data-testid="inspector-close"
           onClick={onClose}
           title="收起检查器 (⌘\)"
           aria-label="收起检查器"
-          className="p-1 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)]"
+          className="p-1 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] shrink-0"
         >
           <Icon name="close" size={14} />
         </button>
       </div>
 
-      {/* Keyed by selection: switching items fades the new body in (panel stays opaque, no
+      {/* Contextual sub-header when in Details tab */}
+      {paneTab === 'details' ? (
+        <div className="shrink-0 px-3.5 py-2 flex items-center gap-1.5 border-b border-[var(--border-subtle)]/70 bg-[var(--bg-surface)]/35 text-xs">
+          {selection ? (
+            <>
+              <button
+                type="button"
+                onClick={onClear}
+                className="text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] transition-colors shrink-0"
+              >
+                概览
+              </button>
+              <span className="text-[var(--ink-tertiary)]">/</span>
+            </>
+          ) : null}
+          <span className="font-semibold text-[var(--ink-primary)] truncate">
+            {selection ? SELECTION_TITLES[selection.kind] : '当下焦点'}
+          </span>
+        </div>
+      ) : null}
+
+      {/* Keyed by tab + selection: switching items fades the new body in (panel stays opaque, no
           ghosting) and drops per-item draft state such as a half-typed steer/note. */}
       <div
-        key={selection ? `${selection.kind}:${selection.id}` : 'focus'}
+        key={paneTab === 'files' ? 'workspace-files' : selection ? `${selection.kind}:${selection.id}` : 'focus'}
         className="ut-fade flex-1 overflow-y-auto p-3.5 select-text"
       >
-        {!selection ? (
+        {paneTab === 'files' ? (
+          <WorkspaceFilesPane />
+        ) : !selection ? (
           <DefaultFocusSummary onSelect={onSelect} onNavigate={onNavigate} onOpenMatter={onOpenMatter} />
         ) : selection.kind === 'approval' ? (
           approval ? <ApprovalCard approval={approval} /> : <div className="text-xs text-[var(--ink-tertiary)]">审批不存在</div>

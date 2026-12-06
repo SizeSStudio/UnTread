@@ -38,10 +38,20 @@ import { ledgerRoutes } from "./ledger-routes.ts";
 import { matterTimelineRoutes } from "./matter-timeline.ts";
 import { localImageRoutes, type LocalImageHomeDeps } from "./local-image.ts";
 import { localFileRoutes } from "./local-file.ts";
+import { roomRoutes } from "./room-routes.ts";
+import { artifactRoutes } from "./artifact-routes.ts";
+import { searchRoutes } from "./search-routes.ts";
+import { workspaceFileRoutes, type WorkspaceRootSpec } from "./workspace-files.ts";
+import { diagnosticsRoutes, type ContextRuns } from "./diagnostics-routes.ts";
+import { kbGovernanceRoutes } from "./kb-governance.ts";
+import { ArtifactService } from "../artifacts/service.ts";
+import type { DiagnosticsRuntime } from "../diagnostics/index.ts";
+import { RoomService } from "../rooms/service.ts";
+import type { McpTestEntry, McpTestOpts, McpTestResult } from "../runner/mcp-test.ts";
 import type { KbNodeTransport } from "../tools/registry.ts";
 import { Push } from "../push/queue.ts";
 
-export type { Caller, Conn, Out };
+export type { Caller, Conn, Out, WorkspaceRootSpec };
 /**
  * A caller on a connection that can carry a stream (the link); the admin socket and tests may leave `conn` out.
  * `peer`: a node's connection, for the hub's requests back down (only role `node` has one).
@@ -49,6 +59,8 @@ export type { Caller, Conn, Out };
 export interface DispatchCaller extends Caller { conn?: Conn; peer?: NodePeer }
 /** Node → hub routes (tasks/node-api.ts). The caller is a `node`: authorize() already said so. */
 export type NodeRoutes = (req: Req, caller: DispatchCaller) => Promise<Out>;
+
+export interface ApiRuns extends Runs, ContextRuns {}
 
 export interface ApiDeps {
   db: Db;
@@ -59,8 +71,8 @@ export interface ApiDeps {
   pump?: PumpOpts;
   /** default: link/roles.ts (main.ts passes it explicitly) */
   authorize?: Authorize;
-  /** the dispatcher (queue position, stop); missing: stop says stopped:false */
-  runs?: Runs;
+  /** the dispatcher (queue position, stop, contextUsage, compactLane); missing: stop says stopped:false */
+  runs?: ApiRuns;
   /** the link's invites and removal; missing: those routes 404 */
   devices?: DeviceWrites;
   redraftTriage?: (approvalId: number) => void;
@@ -72,8 +84,21 @@ export interface ApiDeps {
   push?: Push;
   /** 它自己 (W5b): status reads always; the writes only when `writes` says where secrets.env and agent-home are */
   itself?: { status?: Omit<StatusDeps, "db" | "blobs">; writes?: Omit<ItselfWriteDeps, "db" | "blobs"> };
-  /** the KB node (#107 matter timeline); missing: the timeline has the hub's own strands only */
+  /** the KB node (#107 matter timeline & v0.27 KB governance); missing: local/offline fallback only */
   kbNodes?: KbNodeTransport;
+  /** v0.27: Multi-Agent War Rooms service; missing: a DB-backed default RoomService is created */
+  rooms?: RoomService;
+  /** v0.27: In-App HTML Artifacts & Widgets service; missing: a DB+blobs default ArtifactService is created */
+  artifacts?: ArtifactService;
+  /** v0.27: Diagnostics runtime (logs.sqlite store + pulse + bundle export) */
+  diagnostics?: DiagnosticsRuntime;
+  /** v0.27: Read-only workspace file browser roots (defaults to agentHome when `home` is provided) */
+  workspaceRoots?: () => readonly WorkspaceRootSpec[];
+  /** v0.27: Hub start timestamp & version string for diagnostics overview */
+  startedAt?: number;
+  version?: string;
+  /** v0.27: Optional override for POST /api/v1/mcp/test (for unit tests) */
+  mcpTester?: (entry: McpTestEntry, opts?: McpTestOpts) => Promise<McpTestResult>;
   /** low-frequency route hit telemetry (ARCH-05); flushed to kv on interval, threshold, or stop() */
   routeHits?: { flushEveryMs?: number; flushThreshold?: number };
 }
@@ -119,6 +144,7 @@ type Handler = (req: Req, caller: DispatchCaller, m: RegExpExecArray) => Out | P
 
 export class Api {
   readonly db: Db; readonly blobs: string; readonly pump: Pump; readonly push: Push;
+  readonly rooms: RoomService; readonly artifacts: ArtifactService;
   readonly #d: ApiDeps;
   readonly #authorize: Authorize;
   readonly #routes: { method: Req["method"]; key: string; re: RegExp; fn: Handler }[];
@@ -136,6 +162,10 @@ export class Api {
     this.#hitThreshold = Math.max(1, d.routeHits?.flushThreshold ?? ROUTE_HITS_FLUSH_THRESHOLD);
     this.pump = new Pump(d.db, d.blobs, d.pump);
     this.push = d.push ?? new Push({ db: d.db });
+    this.rooms = d.rooms ?? new RoomService({ db: d.db });
+    this.artifacts = d.artifacts ?? new ArtifactService({ db: d.db, blobs: d.blobs });
+    const defaultWorkspaceRoots = (): readonly WorkspaceRootSpec[] =>
+      d.home?.agentHome ? [{ id: "agent-home", label: "Agent Home", path: d.home.agentHome }] : [];
     const r = (method: Req["method"], path: string, fn: Handler) => ({
       method,
       key: `${method} ${normalizeRouteTemplate(path)}`,
@@ -158,7 +188,7 @@ export class Api {
       ...localImageRoutes({ db: d.db, blobs: d.blobs, home: d.home, strictDevices: Boolean(d.devices) }).map((w) => r(w.method, w.path, w.fn)),
       ...localFileRoutes({ db: d.db, blobs: d.blobs, home: d.home, strictDevices: Boolean(d.devices) }).map((w) => r(w.method, w.path, w.fn)),
       ...writeRoutes({ db: d.db, blobs: d.blobs, runs: d.runs, devices: d.devices, redraftTriage: d.redraftTriage }).map((w) => r(w.method, w.path, w.fn)),
-      ...(d.tasks ? taskWriteRoutes({ db: d.db, blobs: d.blobs, engine: d.tasks }) : []).map((w) => r(w.method, w.path, w.fn)),
+      ...(d.tasks ? taskWriteRoutes({ db: d.db, blobs: d.blobs, engine: d.tasks, agentHome: d.home?.agentHome }) : []).map((w) => r(w.method, w.path, w.fn)),
       r("GET", "/api/v1/tasks", (q) => this.#tasks(q)),
       r("GET", "/api/v1/tasks/(t\\d{1,15})", (_q, _c, m) => this.#task(m[1]!)),
       r("GET", "/api/v1/nodes", () => this.#nodes()),
@@ -169,6 +199,22 @@ export class Api {
       ...ledgerRoutes({ db: d.db, blobs: d.blobs }).map((w) => r(w.method, w.path, w.fn)),
       // 单事全貌 (#107): matter ↔ KB entity bindings, one timeline per matter / project
       ...matterTimelineRoutes({ db: d.db, kbNodes: d.kbNodes }).map((w) => r(w.method, w.path, w.fn)),
+      // v0.27: Multi-Agent War Rooms, HTML Artifacts/Widgets, Global Search, Workspace Files, Diagnostics, MCP Test, Compaction, KB Governance
+      ...roomRoutes({ db: d.db, rooms: this.rooms }).map((w) => r(w.method, w.path, w.fn)),
+      ...artifactRoutes({ db: d.db, artifacts: this.artifacts }).map((w) => r(w.method, w.path, w.fn)),
+      ...searchRoutes({ db: d.db, agentHome: () => d.home?.agentHome ?? d.itself?.status?.memoryDir?.() }).map((w) => r(w.method, w.path, w.fn)),
+      ...workspaceFileRoutes({ roots: d.workspaceRoots ?? defaultWorkspaceRoots }).map((w) => r(w.method, w.path, w.fn)),
+      ...diagnosticsRoutes({
+        db: d.db,
+        blobs: d.blobs,
+        home: d.home,
+        diagnostics: d.diagnostics,
+        runs: d.runs,
+        startedAt: d.startedAt,
+        version: d.version,
+        mcpTester: d.mcpTester,
+      }).map((w) => r(w.method, w.path, w.fn)),
+      ...kbGovernanceRoutes({ db: d.db, kbNodes: d.kbNodes }).map((w) => r(w.method, w.path, w.fn)),
       // 胶水层行为轨迹 (#117): read-only action trace groups & step drill-down timeline
       r("GET", "/api/v1/traces", (q) => this.#traces(q)),
       r("GET", "/api/v1/traces/([^/]{1,160})", (_q, _c, m) => this.#traceDetail(m[1]!)),

@@ -259,6 +259,13 @@ export const TaskPr = z.object({
 });
 export type TaskPr = z.infer<typeof TaskPr>;
 
+/** v0.27: a dependency edge between two tasks (require_done: false unlocks on review_state/in_review). */
+export const TaskDep = z.object({
+  task_id: z.string(),
+  require_done: z.boolean(),
+});
+export type TaskDep = z.infer<typeof TaskDep>;
+
 /** tasks (04 §4). */
 export const Task = z.object({
   id: z.string(),
@@ -304,6 +311,13 @@ export const Task = z.object({
   prs: z.array(TaskPr).optional(),
   /** #195: live structured plan steps snapshot reported by the task's executor (whole-list overwrite) */
   steps: z.array(PlanStep).optional(),
+  // v0.27: Task DAG, War Room binding, review state, and watch config (all optional)
+  parent_id: z.string().nullable().optional(),
+  depends_on: z.array(TaskDep).optional(),
+  base_branch: z.string().nullable().optional(),
+  room_id: z.string().nullable().optional(),
+  review_state: z.string().nullable().optional(),
+  watch_json: z.string().nullable().optional(),
 });
 export type Task = z.infer<typeof Task>;
 
@@ -415,6 +429,10 @@ export const Event = z.object({
 });
 export type Event = z.infer<typeof Event>;
 
+/** v0.27: explicit Kanban board column override for matters (optional; falls back to derived status/waiting posture). */
+export const MatterBoardStage = z.enum(["triage", "active", "waiting", "review", "paused", "done"]);
+export type MatterBoardStage = z.infer<typeof MatterBoardStage>;
+
 /** matters (04 §3). `parent_id` = the mainline it sits under (one level); computed counts are optional. */
 export const Matter = z.object({
   id: rowId,
@@ -450,6 +468,8 @@ export const Matter = z.object({
   auto_created: z.boolean().optional(),
   /** latest undoable matter_op id by auto_tidy touching this matter */
   last_auto_op_id: rowId.nullable().optional(),
+  /** v0.27: optional Kanban board stage column */
+  board_stage: MatterBoardStage.nullable().optional(),
 });
 export type Matter = z.infer<typeof Matter>;
 

@@ -27,10 +27,27 @@ export const CI_RED_NOTIFY = 3;
 export const FAILED_LOG_MAX = 20_000;
 export const HANDOFF_MAX = 12_000;
 
+/** Minimal bridge interface implemented by RoomService for Room ↔ Task bidirectional integration (Eta #1079). */
+export interface RoomTaskBridge {
+  roomContextForTask(roomId: string): { promptBlock: string; steward_id?: string } | undefined;
+  postTaskUpdate(roomId: string, taskId: string, text: string, mentions?: readonly string[]): unknown;
+}
+
 export interface EngineDeps {
   db: Db; h: Home; nodes: NodeRegistry;
   /** live assistant text to the event pump (api.pump.onItem); already redacted */
   onItem?: (run: string, lane: string, e: ItemEvent) => void;
+  /** Optional War Room bridge for read-only room context injection and task→room completion updates. */
+  rooms?: RoomTaskBridge;
+  /** Optional sibling-completion coalescing window in ms (0 disables; defaults to 0 for standalone tasks and 30ms for parent-grouped tasks). */
+  coalesceWindowMs?: number;
+  /** Optional custom probe for TaskWatcher (e.g. deterministic tests). */
+  watchProbe?: (
+    spec: import("./watcher.ts").ExternalWatchSpec,
+    signal: AbortSignal,
+  ) => Promise<import("./watcher.ts").WatchProbeResult>;
+  /** Optional clock override (used by TaskWatcher). */
+  now?: () => number;
 }
 
 /**
@@ -62,6 +79,21 @@ export interface LiveText {
   red: StreamRedactor;
 }
 
+export interface CoalesceEntry {
+  taskId: string;
+  attempt: number;
+  turn: number;
+  status: "done" | "failed";
+  error?: string;
+}
+
+export interface CoalesceBucket {
+  originLane: string;
+  parentId: string | null;
+  entries: CoalesceEntry[];
+  timer: ReturnType<typeof setTimeout>;
+}
+
 /** Shared mutable runtime state passed from TaskEngine facade to internal sub-modules. */
 export interface EngineContext {
   readonly d: EngineDeps;
@@ -72,6 +104,12 @@ export interface EngineContext {
   /** live assistant text per (task, attempt, item) */
   readonly text: Map<string, LiveText>;
   readonly profiles: Map<string, TaskProfile>;
+  /** Optional declarative external watcher instance owned by TaskEngine. */
+  readonly watcher?: import("./watcher.ts").TaskWatcher;
+  /** Optional sibling-completion coalescing buckets keyed by `${originLane}::${parentId ?? ""}`. */
+  readonly coalesce?: Map<string, CoalesceBucket>;
+  /** Optional kick hook invoked when watch wake-up or DAG unblock enqueues work. */
+  readonly onKick?: () => void;
 }
 
 export interface OpenSessionOpts {

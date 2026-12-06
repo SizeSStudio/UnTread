@@ -4,9 +4,12 @@
 //
 // ※ `restore` and `up` do not go through an already-running hub socket: `restore` runs with the hub stopped (it replaces
 // the DB under it), and `up` starts a local loopback relay + hub in one command.
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import { home } from "./home.ts";
 import { adminRequest } from "./admin-socket.ts";
 import { BackupError, restore } from "./backup.ts";
+import { buildDiagnosticsBundle, formatDiagnoseSummary } from "./diagnostics/bundle.ts";
 import { renderUnicodeCompact } from "uqr";
 import { shortFingerprint } from "./link/keys.ts";
 import type { InviteRes } from "../../protocol/api/devices.ts";
@@ -19,6 +22,7 @@ import { startLocalUp } from "./up.ts";
 export type Cmd =
   | { cmd: "up"; home?: string; port?: number; noPair: boolean }
   | { cmd: "status" }
+  | { cmd: "diagnose"; bundle: boolean; outFile?: string }
   | { cmd: "restore"; file: string; identity: string; force: boolean }
   | { cmd: "pair"; role: "client" | "node"; phone?: boolean }
   | { cmd: "devices" }
@@ -33,6 +37,7 @@ export class Usage extends Error {}
 const USAGE = `ut <命令>
   up [--home <目录>] [--port <n>] [--no-pair]  本机一键启动（回环中继 + 主节点 + 一次性配对链接）
   status                                    版本、提交、协议、主公钥指纹、中继、数据库版本
+  diagnose [--bundle [路径]]                 离线诊断摘要，或导出已脱敏的诊断包 JSON
   restore <文件> --identity <私钥文件> [--force]  从备份恢复到 $UT_HOME（hub 要先停）
   pair [--node | --phone]                   配对码（二维码 + 链接，10 分钟、用一次）；--phone 带远端中继地址
   devices [rm <id>]                         列出设备；删一台（id 前 6 位以上）
@@ -77,6 +82,31 @@ export function parseArgs(argv: string[]): Cmd {
   if (cmd === "status") {
     if (rest.length) throw new Usage("status 不带参数");
     return { cmd: "status" };
+  }
+  if (cmd === "diagnose") {
+    let bundle = false;
+    let outFile: string | undefined;
+    for (let i = 0; i < rest.length; i++) {
+      const a = rest[i]!;
+      if (a === "--bundle") {
+        if (bundle) throw new Usage("diagnose 只能指定一次 --bundle");
+        bundle = true;
+        const next = rest[i + 1];
+        if (next && !next.startsWith("-")) {
+          outFile = next;
+          i++;
+        }
+      } else if (a.startsWith("--bundle=")) {
+        if (bundle) throw new Usage("diagnose 只能指定一次 --bundle");
+        bundle = true;
+        const val = a.slice("--bundle=".length);
+        if (!val) throw new Usage("--bundle= 后面要跟文件路径");
+        outFile = val;
+      } else {
+        throw new Usage(`diagnose 不认识的参数 ${a}`);
+      }
+    }
+    return { cmd: "diagnose", bundle, ...(outFile !== undefined ? { outFile } : {}) };
   }
   if (cmd === "restore") {
     let file: string | undefined, identity: string | undefined, force = false;
@@ -191,6 +221,32 @@ export async function run(argv: string[], out: Print = (s) => process.stdout.wri
         ].join("\n"));
         return 0;
       } catch (e) { err(String((e as Error).message)); return 1; }
+    }
+    case "diagnose": {
+      let h;
+      try {
+        h = home();
+      } catch (e) {
+        err(String((e as Error)?.message ?? e));
+        return 1;
+      }
+      const built = buildDiagnosticsBundle({ dataDir: h.root, dbPath: h.db });
+      if (!c.bundle) {
+        out(formatDiagnoseSummary(built.bundle));
+        return 0;
+      }
+      const target = c.outFile ? resolve(c.outFile) : resolve(process.cwd(), built.filename);
+      try {
+        mkdirSync(dirname(target), { recursive: true });
+        writeFileSync(target, built.json, { encoding: "utf8", mode: 0o600 });
+      } catch (e) {
+        err(`诊断包写入失败：${String((e as Error)?.message ?? e)}`);
+        return 1;
+      }
+      out(
+        `已导出脱敏诊断包：${target}（${built.bytes} bytes，${built.bundle.logs.length} 条日志，${built.bundle.problems.length} 类问题；已脱敏 $HOME 与密钥）`,
+      );
+      return 0;
     }
     case "pair": {
       const r = await admin(err, "POST", "/api/v1/devices/invites", { role: c.role, ...(c.phone ? { device: "phone" } : {}) });

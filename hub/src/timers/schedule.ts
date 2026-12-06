@@ -15,7 +15,7 @@ import { ingest } from "../inbox.ts";
 import { log } from "../log.ts";
 import * as notify from "../notify.ts";
 import { inNightWindow, lastOwnerTs, OWNER_LANES } from "../push/queue.ts";
-import { localStamp, parseLocal } from "../time.ts";
+import { localStamp, parseLocal, wallTime } from "../time.ts";
 import type { TurnContext } from "../turn.ts";
 import { OWNER_DM_KEY, OWNER_DM_LANE } from "../channels/feishu/state.ts";
 import { classifyUpstream, failureText, nextAttempt, retryDeadline } from "../retry.ts";
@@ -95,10 +95,291 @@ function buildTopicBoundaryNote(o: {
 /** what the jobs page and Sentinel show of an error: one line, no keys */
 const errLine = (e: unknown) => redact(String((e as Error)?.message ?? e)).split("\n")[0]!.slice(0, 200);
 
-const whyNot = (outcome: string) => (outcome === "nothing to say" ? "没有要说的" : outcome === "failed" ? BROKE : "还不知道主会话");
+/** Extended job schedule spec supporting hourly (`every: "hour"` / `interval_hours`), 5-field `cron`, `no_news`, and `handoff`. */
+export interface ScheduleJobSpec {
+  every?: "hour" | "day" | "week" | "month";
+  at?: string;
+  weekday?: number;
+  day?: number;
+  interval_hours?: number;
+  minute?: number;
+  cron?: string;
+  do: string;
+  lane?: string;
+  text?: string;
+  quota?: boolean;
+  urgent?: boolean;
+  retry_hours?: number;
+  enabled?: boolean;
+  check?: string;
+  no_news?: boolean;
+  handoff?: boolean;
+  [k: string]: unknown;
+}
 
-/** next firing strictly after `after`, in my timezone */
-export function nextDue(j: JobSpec, after = Date.now()): number | undefined {
+export const NO_NEWS_TOKEN = "NO_NEWS";
+const NO_NEWS_RE = /^(?:\[?NO_NEWS\]?|无新动态|无新增|无更新|暂无新动态|暂无更新|nothing\s+new|no\s+news)[。!！.\s]*$/i;
+const HANDOFF_MAX_CHARS = 4_000;
+
+/** Per-job private `kv` key storing structured handoff notes between scheduled runs. */
+export const handoffKey = (name: string) => `job.${name}.handoff`;
+
+/** Read a job's private handoff note from `kv` (if any). */
+export function getJobHandoff(name: string): string | undefined {
+  const v = kvGet(handoffKey(name));
+  return v && v.trim() ? v : undefined;
+}
+
+/** Save (or clear when empty/null) a job's private handoff note in `kv` (redacted & bounded). */
+export function setJobHandoff(name: string, note: string | null | undefined): void {
+  const key = handoffKey(name);
+  if (note == null || !note.trim()) {
+    run("DELETE FROM kv WHERE k=?", key);
+    return;
+  }
+  const clean = redact(note.trim()).slice(0, HANDOFF_MAX_CHARS);
+  kvSet(key, clean);
+}
+
+/** Clear a job's private handoff note from `kv`. */
+export function clearJobHandoff(name: string): void {
+  run("DELETE FROM kv WHERE k=?", handoffKey(name));
+}
+
+/** True when text represents a "nothing new / no news" signal that should suppress user disturbance. */
+export function isNoNews(text: string | undefined | null): boolean {
+  if (text == null) return true;
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  return NO_NEWS_RE.test(trimmed);
+}
+
+const whyNot = (outcome: string) =>
+  outcome === "no_news" ? "无新动态，已静默跳过"
+    : outcome === "nothing to say" ? "没有要说的"
+      : outcome === "failed" ? BROKE
+        : "还不知道主会话";
+
+interface CronField {
+  any: boolean;
+  values: Set<number>;
+}
+
+export interface ParsedCron {
+  minute: CronField;
+  hour: CronField;
+  dom: CronField;
+  month: CronField;
+  dow: CronField;
+}
+
+const MONTH_NAMES: Record<string, number> = {
+  jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6,
+  jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12,
+};
+const DOW_NAMES: Record<string, number> = {
+  sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6,
+};
+
+function parseCronField(
+  raw: string,
+  min: number,
+  max: number,
+  names?: Record<string, number>,
+  mapSevenToZero = false,
+): CronField | undefined {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  const values = new Set<number>();
+  let any = false;
+
+  const parseAtom = (tok: string): number | undefined => {
+    if (names && tok in names) return names[tok]!;
+    if (!/^\d+$/.test(tok)) return undefined;
+    let n = Number(tok);
+    if (mapSevenToZero && n === 7) n = 0;
+    if (n < min || n > max) return undefined;
+    return n;
+  };
+
+  for (const part of trimmed.split(",")) {
+    if (!part) return undefined;
+    const pieces = part.split("/");
+    if (pieces.length > 2) return undefined;
+    const [rangeStr, stepStr] = pieces as [string, string | undefined];
+    let step = 1;
+    if (stepStr !== undefined) {
+      if (!/^\d+$/.test(stepStr)) return undefined;
+      step = Number(stepStr);
+      if (step <= 0) return undefined;
+    }
+
+    if (rangeStr === "*") {
+      if (step === 1 && trimmed === "*") any = true;
+      for (let v = min; v <= max; v += step) values.add(v);
+      continue;
+    }
+
+    if (rangeStr.includes("-")) {
+      const bounds = rangeStr.split("-");
+      if (bounds.length !== 2) return undefined;
+      const start = parseAtom(bounds[0]!);
+      let end = parseAtom(bounds[1]!);
+      if (start === undefined || end === undefined) return undefined;
+      if (mapSevenToZero && bounds[1] === "7") end = 7;
+      if (start > end) return undefined;
+      for (let v = start; v <= end; v += step) {
+        values.add(mapSevenToZero && v === 7 ? 0 : v);
+      }
+      continue;
+    }
+
+    const single = parseAtom(rangeStr);
+    if (single === undefined) return undefined;
+    if (stepStr !== undefined) {
+      for (let v = single; v <= max; v += step) {
+        values.add(mapSevenToZero && v === 7 ? 0 : v);
+      }
+    } else {
+      values.add(single);
+    }
+  }
+
+  return values.size > 0 ? { any, values } : undefined;
+}
+
+/** Parse a standard 5-field cron expression (`min hour dom month dow`). */
+export function parseCron(expr: string): ParsedCron | undefined {
+  const parts = expr.trim().split(/\s+/);
+  if (parts.length !== 5) return undefined;
+  const minute = parseCronField(parts[0]!, 0, 59);
+  const hour = parseCronField(parts[1]!, 0, 23);
+  const dom = parseCronField(parts[2]!, 1, 31);
+  const month = parseCronField(parts[3]!, 1, 12, MONTH_NAMES);
+  const dow = parseCronField(parts[4]!, 0, 6, DOW_NAMES, true);
+  if (!minute || !hour || !dom || !month || !dow) return undefined;
+  return { minute, hour, dom, month, dow };
+}
+
+function daysInMonth(y: number, mo: number): number {
+  return new Date(Date.UTC(y, mo, 0)).getUTCDate();
+}
+
+function weekdayOf(y: number, mo: number, d: number): number {
+  return new Date(Date.UTC(y, mo - 1, d, 12, 0)).getUTCDay();
+}
+
+function firstAtOrAfter(sorted: readonly number[], target: number): number | undefined {
+  for (const v of sorted) if (v >= target) return v;
+  return undefined;
+}
+
+/** Next firing strictly after `after` for a 5-field cron expression in local timezone `TZ`. */
+export function nextCronDue(expr: string, after = Date.now()): number | undefined {
+  const cron = parseCron(expr);
+  if (!cron) return undefined;
+  const sortedMin = [...cron.minute.values].sort((a, b) => a - b);
+  const sortedHour = [...cron.hour.values].sort((a, b) => a - b);
+
+  const startMs = Math.floor(after / 60_000) * 60_000 + 60_000;
+  const stamp = localStamp(startMs);
+  let y = Number(stamp.slice(0, 4));
+  let mo = Number(stamp.slice(5, 7));
+  let d = Number(stamp.slice(8, 10));
+  let h = Number(stamp.slice(11, 13));
+  let mi = Number(stamp.slice(14, 16));
+  const maxYear = y + 5;
+
+  const advanceMonth = () => {
+    mo += 1;
+    if (mo > 12) { mo = 1; y += 1; }
+    d = 1; h = 0; mi = 0;
+  };
+  const advanceDay = () => {
+    d += 1;
+    if (d > daysInMonth(y, mo)) advanceMonth();
+    else { h = 0; mi = 0; }
+  };
+
+  while (y <= maxYear) {
+    if (!cron.month.values.has(mo)) { advanceMonth(); continue; }
+    if (d > daysInMonth(y, mo)) { advanceMonth(); continue; }
+    const domMatch = cron.dom.values.has(d);
+    const dowMatch = cron.dow.values.has(weekdayOf(y, mo, d));
+    const dayOk = (!cron.dom.any && !cron.dow.any) ? (domMatch || dowMatch) : (domMatch && dowMatch);
+    if (!dayOk) { advanceDay(); continue; }
+
+    const hHit = firstAtOrAfter(sortedHour, h);
+    if (hHit === undefined) { advanceDay(); continue; }
+    if (hHit > h) { h = hHit; mi = 0; }
+
+    const mHit = firstAtOrAfter(sortedMin, mi);
+    if (mHit === undefined) {
+      h += 1; mi = 0;
+      if (h >= 24) advanceDay();
+      continue;
+    }
+
+    const ts = wallTime(y, mo, d, h, mHit);
+    if (ts > after) return ts;
+    mi = mHit + 1;
+    if (mi >= 60) {
+      h += 1; mi = 0;
+      if (h >= 24) advanceDay();
+    }
+  }
+  return undefined;
+}
+
+function nextHourlyDue(j: ScheduleJobSpec, after: number): number | undefined {
+  const rawStep = j.interval_hours ?? 1;
+  if (typeof rawStep !== "number" || !Number.isFinite(rawStep) || rawStep < 1) return undefined;
+  const stepHours = Math.floor(rawStep);
+
+  let targetMin = 0;
+  let anchorHour = 0;
+  if (typeof j.minute === "number" && Number.isInteger(j.minute) && j.minute >= 0 && j.minute <= 59) {
+    targetMin = j.minute;
+  } else if (typeof j.at === "string" && j.at.trim()) {
+    const at = j.at.trim();
+    const minOnly = /^:([0-5]\d)$/.exec(at);
+    const fullHm = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(at);
+    if (minOnly) {
+      targetMin = Number(minOnly[1]);
+    } else if (fullHm) {
+      anchorHour = Number(fullHm[1]) % stepHours;
+      targetMin = Number(fullHm[2]);
+    } else {
+      return undefined;
+    }
+  }
+
+  const stamp = localStamp(after);
+  const y = Number(stamp.slice(0, 4));
+  const mo = Number(stamp.slice(5, 7));
+  const d = Number(stamp.slice(8, 10));
+  const h = Number(stamp.slice(11, 13));
+  const baseHourMs = wallTime(y, mo, d, h, 0);
+  const maxSteps = stepHours * 48 + 48;
+
+  for (let delta = 0; delta <= maxSteps; delta++) {
+    const probe = localStamp(baseHourMs + delta * 3600_000);
+    const hh = Number(probe.slice(11, 13));
+    if (stepHours > 1 && (((hh - anchorHour) % stepHours) + stepHours) % stepHours !== 0) continue;
+    const ts = parseLocal(`${probe.slice(0, 10)} ${String(hh).padStart(2, "0")}:${String(targetMin).padStart(2, "0")}`);
+    if (ts && ts > after) return ts;
+  }
+  return undefined;
+}
+
+/** next firing strictly after `after`, in my timezone (supports 5-field `cron`, `every: "hour"` / `interval_hours`, and `day`/`week`/`month`) */
+export function nextDue(j: ScheduleJobSpec, after = Date.now()): number | undefined {
+  if (typeof j.cron === "string" && j.cron.trim()) {
+    return nextCronDue(j.cron, after);
+  }
+  if (j.every === "hour" || (typeof j.interval_hours === "number" && j.interval_hours > 0)) {
+    return nextHourlyDue(j, after);
+  }
   if (!/^\d{1,2}:\d{2}$/.test(String(j.at ?? ""))) return undefined;
   for (let d = 0; d <= 62; d++) {
     const date = localStamp(after + d * 86400_000).slice(0, 10);
@@ -112,9 +393,9 @@ export function nextDue(j: JobSpec, after = Date.now()): number | undefined {
 }
 
 /** S4: the latest due time of a job at or before `now`, starting from `due` (a period that already fell due) */
-export function latestDue(j: JobSpec, due: number, now: number): number {
+export function latestDue(j: ScheduleJobSpec, due: number, now: number): number {
   let latest = due;
-  for (let i = 0; i < 400; i++) {
+  for (let i = 0; i < 5000; i++) {
     const n = nextDue(j, latest);
     if (!n || n > now) break;
     latest = n;
@@ -499,17 +780,21 @@ export class Scheduler {
         category: "push",
         actor: "scheduler",
         stage: "deliver",
-        status: outcome === "fired" ? "done" : "failed",
+        status: outcome === "fired" || outcome === "no_news" ? "done" : "failed",
         summary: outcome === "fired"
           ? `定时任务「${name}」静默窗结束后已补发投递`
-          : `定时任务「${name}」静默窗结束后未能触发（${outcome}）`,
-        ...(outcome !== "fired" ? { blocker_reason: whyNot(outcome), action_hint: "settings:jobs" } : { reason: String(auditMore.reason ?? "静默窗口已满，已按话题边界补发") }),
+          : outcome === "no_news"
+            ? `定时任务「${name}」无新动态，已静默跳过`
+            : `定时任务「${name}」静默窗结束后未能触发（${outcome}）`,
+        ...(outcome !== "fired" && outcome !== "no_news"
+          ? { blocker_reason: whyNot(outcome), action_hint: "settings:jobs" }
+          : { reason: outcome === "no_news" ? "无新动态，已静默跳过" : String(auditMore.reason ?? "静默窗口已满，已按话题边界补发") }),
         duration_ms: Math.max(0, now - origDue),
         refs: [`job:${name}`],
         ts: now,
       });
     }
-    if (outcome !== "fired") this.#notRun(name, j, origDue, whyNot(outcome));
+    if (outcome !== "fired" && outcome !== "no_news") this.#notRun(name, j, origDue, whyNot(outcome));
     return outcome === "fired";
   }
 
@@ -520,22 +805,44 @@ export class Scheduler {
   }
 
   /** #putEvent with a throw (building the text, say) as the outcome `failed`: out of the tick it would take the hub down, and the jobs page has to show it */
-  #tryEvent(name: string, j: JobSpec, key: string, now: number, quota: boolean, extra: Record<string, unknown> = {}, topicHint?: string): { outcome: string; err?: string } {
+  #tryEvent(name: string, j: ScheduleJobSpec, key: string, now: number, quota: boolean, extra: Record<string, unknown> = {}, topicHint?: string): { outcome: string; err?: string } {
     try { return { outcome: this.#putEvent(name, j, key, now, quota, extra, topicHint) }; }
     catch (e) { return { outcome: "failed", err: this.#failed(name, e) }; }
   }
 
   /** an event job's inbox row; returns the outcome */
-  #putEvent(name: string, j: JobSpec, key: string, now: number, quota: boolean, extra: Record<string, unknown> = {}, topicHint?: string): string {
+  #putEvent(name: string, j: ScheduleJobSpec, key: string, now: number, quota: boolean, extra: Record<string, unknown> = {}, topicHint?: string): string {
     const texts = this.#o.texts ?? {};
-    const rawText = texts[j.do] ? texts[j.do]!(name, j) : j.text;
+    const rawText = texts[j.do] ? texts[j.do]!(name, j as JobSpec) : j.text;
     const turn = ownerTurn(`job@${name}`);
     if (!rawText) return "nothing to say";
-    const text = topicHint ? `${topicHint}\n\n${rawText}` : rawText;
+    if (j.no_news !== false && isNoNews(rawText)) return "no_news";
+    const handoff = getJobHandoff(name);
+    const parts: string[] = [];
+    if (topicHint) parts.push(topicHint);
+    parts.push(rawText);
+    if (handoff) parts.push(`【上次交接（${handoffKey(name)}）】\n${handoff}`);
+    const text = parts.join("\n\n");
     const lane = j.lane ?? turn.lane ?? CONSOLE_MAIN_LANE;
-    const opened = this.#hook("opened", () => this.#o.hooks?.opened?.(name, j, key));
-    ingest(db(), { lane, kind: "timer", source: "job", source_msg_id: key, turn: { ...turn, lane },
-      payload: { text, ts: now, job: name, quota, ...extra, ...opened }, ts: now });
+    const opened = this.#hook("opened", () => this.#o.hooks?.opened?.(name, j as JobSpec, key));
+    ingest(db(), {
+      lane,
+      kind: "timer",
+      source: "job",
+      source_msg_id: key,
+      turn: { ...turn, lane },
+      payload: {
+        text,
+        ts: now,
+        job: name,
+        quota,
+        ...(j.no_news === true ? { no_news: true } : {}),
+        ...(handoff ? { handoff } : {}),
+        ...extra,
+        ...opened,
+      },
+      ts: now,
+    });
     return "fired";
   }
 
@@ -571,7 +878,7 @@ export class Scheduler {
     const r = this.#tryEvent(name, j, `${name}:${due}`, now, j.quota ?? (j.do === "event"), extra, topicHint);
     this.#last(name, { at: now, due, ...lastExtra, ...r });
     if (r.outcome === "fired") this.#o.onFire?.();
-    else this.#notRun(name, j, due, whyNot(r.outcome));
+    else if (r.outcome !== "no_news") this.#notRun(name, j, due, whyNot(r.outcome));
   }
 
   #startHandler(name: string, j: JobSpec, h: JobHandler, due: number, at: number, tries: number, deadline: number, mark: Record<string, unknown> = {}) {
@@ -630,6 +937,7 @@ export class Scheduler {
     }
     last({ ...r, ended: Date.now() });
     if (r.outcome === "done") return `${name} 跑完了`;
+    if (r.outcome === "no_news") return "无新动态，已静默跳过";
     if (r.outcome !== "fired") return "没有可发的内容，或者还不知道私聊会话";
     this.#o.onFire?.();
     return `${name} 已投进会话`;

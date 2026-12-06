@@ -6,7 +6,7 @@
 //               ut-app:// and every CSP violation, exit 0 only if both are zero (the CI `clients` job runs this).
 import {
   app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, nativeTheme, Notification, protocol, safeStorage, screen, session, shell,
-  type MenuItemConstructorOptions, type WebContents,
+  type MenuItemConstructorOptions, type WebContents, type WebFrameMain,
 } from 'electron'
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
@@ -14,9 +14,13 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { PAIR_LINK_PREFIXES, type PairCode } from '../../protocol/pair.ts'
-import type { Pairing, ProgressStep, SaveModelProfileReq } from '../shared/src/bridge.ts'
+import type { Pairing, ProgressStep, SaveModelProfileReq, StageArtifactSiteReq, StageArtifactWidgetReq } from '../shared/src/bridge.ts'
 import { PAIR_ERROR_TEXT, readPairCode } from '../shared/src/conn/pairCode.ts'
 import { classifyLink } from '../shared/src/render/links.ts'
+import {
+  ARTIFACT_DIR_NAME, ARTIFACT_SCHEME, ARTIFACT_SCHEME_PRIVILEGE, ArtifactStageStore,
+  classifyArtifactRequest, cleanupStaleArtifactCache, makeArtifactHandler,
+} from './artifact-protocol.ts'
 import { initializeEmpty, migrateLocal, pairExisting, preflight, provisionEmpty, restartHub, upgradeHub } from './bootstrap.ts'
 import { readBuildInfo } from './build-info.ts'
 import { cleanupHtmlCache, HTML_DIR_NAME, openHtmlFile } from './html.ts'
@@ -39,7 +43,10 @@ const SELFTEST = process.argv.includes('--selftest')
 const isPairLink = (url: string | undefined): url is string =>
   typeof url === 'string' && PAIR_LINK_PREFIXES.some((prefix) => url.startsWith(prefix))
 
-protocol.registerSchemesAsPrivileged([{ scheme: SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true } }])
+protocol.registerSchemesAsPrivileged([
+  { scheme: SCHEME, privileges: { standard: true, secure: true, supportFetchAPI: true } },
+  ARTIFACT_SCHEME_PRIVILEGE,
+])
 if (SELFTEST) {
   // Never touch the host's real macOS Keychain during headless selftests (prevents OS Keychain popups).
   app.commandLine.appendSwitch('use-mock-keychain')
@@ -102,6 +109,11 @@ const getUpdater = () => (updater ??= new DesktopUpdater({
   quitApp: () => { quitting = true; tunnel?.stop(false); app.quit() },
 }))
 
+let artifacts: ArtifactStageStore | null = null
+const getArtifacts = () => (artifacts ??= new ArtifactStageStore({
+  baseDir: path.join(SELFTEST ? app.getPath('userData') : app.getPath('temp'), ARTIFACT_DIR_NAME),
+}))
+
 async function acceptPairLink(
   link: string,
   navigateHome = false,
@@ -142,7 +154,14 @@ function createWindow(): BrowserWindow {
     ...(existsSync(APP_ICON) ? { icon: APP_ICON } : {}),
     backgroundColor: dark ? '#0e1115' : '#f4f6f8',
     ...(mac ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 16, y: 16 } } : {}),
-    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false, webSecurity: true, preload: path.join(here, 'preload.cjs') },
+    webPreferences: {
+      contextIsolation: true,
+      sandbox: true,
+      nodeIntegration: false,
+      nodeIntegrationInSubFrames: false,
+      webSecurity: true,
+      preload: path.join(here, 'preload.cjs'),
+    },
   })
   if (saved.isMaximized && !SELFTEST) w.maximize()
 
@@ -195,8 +214,9 @@ function createWindow(): BrowserWindow {
   return w
 }
 
-/** Only calls from our own page count (a frame or a navigation elsewhere can't use the bridge). */
-const fromApp = (sender: WebContents, frameUrl: string | undefined) => sender === win?.webContents && (frameUrl ?? '').startsWith(ORIGIN + '/')
+/** Only calls from our own main frame count (an artifact subframe or a navigation elsewhere can never use the bridge). */
+const fromApp = (sender: WebContents, frame: WebFrameMain | null | undefined) =>
+  sender === win?.webContents && frame?.parent == null && (frame?.url ?? '').startsWith(ORIGIN + '/')
 
 function onDeepLink(url: string | undefined) {
   if (!isPairLink(url)) return
@@ -221,7 +241,7 @@ app.on('web-contents-created', (_e, wc) => {
 // ── the bridge's other end ────────────────────────────────────────────────────────────────────────────────────
 function handle<A extends unknown[], R>(channel: string, fn: (...args: A) => R | Promise<R>) {
   ipcMain.handle(channel, (e, ...args) => {
-    if (!fromApp(e.sender, e.senderFrame?.url)) throw new Error('not from the app')
+    if (!fromApp(e.sender, e.senderFrame)) throw new Error('not from the app')
     return fn(...(args as A))
   })
 }
@@ -274,6 +294,25 @@ function registerBridge() {
   // read once: the stamp from packaging, or git HEAD when run from a checkout (never in a packaged app)
   const buildInfo = readBuildInfo(here, app.getVersion(), { fromCheckout: !app.isPackaged, repoDir: path.resolve(here, '../..') })
   handle('app.info', () => buildInfo)
+  handle('app.openDataDir', async (scope: unknown) => {
+    if (SELFTEST) return { ok: false as const, error: 'selftest disabled' }
+    const userDataDir = app.getPath('userData')
+    const localHubDir = getLocalHub().dataDir
+    const target =
+      scope === 'userData'
+        ? userDataDir
+        : scope === 'local-hub'
+          ? localHubDir
+          : existsSync(localHubDir)
+            ? localHubDir
+            : userDataDir
+    if (!existsSync(target)) {
+      return { ok: false as const, error: '数据目录尚未创建' }
+    }
+    const err = await shell.openPath(target)
+    if (err) return { ok: false as const, error: err }
+    return { ok: true as const, path: target }
+  })
 
   handle('link.open', async (url: unknown) => {
     const v = classifyLink(String(url)) // the renderer checked already; check again here, where it counts
@@ -287,6 +326,20 @@ function registerBridge() {
   const htmlDir = () => path.join(SELFTEST ? app.getPath('userData') : app.getPath('temp'), HTML_DIR_NAME)
   handle('html.open', (sha: unknown, bytes: unknown) =>
     openHtmlFile(sha, bytes, { dir: htmlDir(), openPath: SELFTEST ? async () => '' : (file) => shell.openPath(file) }),
+  )
+
+  // Isolated ut-artifact:// preview & inline Generative UI widgets (never receives preload/IPC, never satisfies fromApp)
+  handle('artifact.stageSite', (raw: unknown) =>
+    getArtifacts().stageSite((raw && typeof raw === 'object' ? raw : { id: '', files: [] }) as StageArtifactSiteReq),
+  )
+  handle('artifact.stageWidget', (raw: unknown) =>
+    getArtifacts().stageWidget((raw && typeof raw === 'object' ? raw : { id: '', html: '' }) as StageArtifactWidgetReq),
+  )
+  handle('artifact.setNetwork', (token: unknown, allowNetwork: unknown) =>
+    getArtifacts().setNetwork(String(token ?? ''), Boolean(allowNetwork)),
+  )
+  handle('artifact.revoke', (token: unknown) =>
+    getArtifacts().revoke(String(token ?? '')),
   )
 
   // Mac-only SSH setup (W7): main process runs static scripts, manages the loopback SSH tunnel, and consumes the
@@ -431,6 +484,7 @@ function registerBridge() {
   handle('updater.state', () => getUpdater().state())
   handle('updater.check', () => (SELFTEST ? getUpdater().state() : getUpdater().check()))
   handle('updater.download', () => (SELFTEST ? getUpdater().state() : getUpdater().downloadAndInstall()))
+  handle('updater.quitAndInstall', () => (SELFTEST ? getUpdater().state() : getUpdater().quitAndInstall()))
 
   // Encrypted OS-keychain model provider & tier archive (zero plaintext keys cross IPC; restore stays inside main)
   handle('modelVault.list', () => (SELFTEST ? [] : getModelVault().list()))
@@ -500,6 +554,7 @@ app.whenReady().then(async () => {
   backend = SELFTEST ? 'mock-keychain' : await backendOf(safeStorage, process.platform)
   if (!SELFTEST) {
     void cleanupHtmlCache(path.join(app.getPath('temp'), HTML_DIR_NAME))
+    void cleanupStaleArtifactCache(path.join(app.getPath('temp'), ARTIFACT_DIR_NAME))
     // One-time read-only snapshot of existing local-hub model config into encrypted model-vault.enc
     await getModelVault().seedFromLocalHub(path.join(app.getPath('userData'), 'local-hub')).catch(() => {})
     const current = readPairing()
@@ -527,6 +582,24 @@ app.whenReady().then(async () => {
   ses.setPermissionCheckHandler(() => false)
   const external: string[] = []
   ses.webRequest.onBeforeRequest((d, cb) => {
+    const art = classifyArtifactRequest(
+      {
+        url: d.url,
+        frame: d.frame,
+        initiatorOrigin: d.initiatorOrigin,
+        appOrigin: ORIGIN,
+        selftest: SELFTEST,
+      },
+      getArtifacts(),
+    )
+    if (art === 'deny-app-cross') {
+      cb({ cancel: true })
+      return
+    }
+    if (art === 'allow-artifact' || art === 'allow-external') {
+      cb({ cancel: false })
+      return
+    }
     const own = d.url.startsWith(ORIGIN + '/') || d.url.startsWith('blob:' + ORIGIN + '/') || d.url.startsWith('devtools:')
     if (!own) external.push(`${d.resourceType} ${d.url.slice(0, 120)}`)
     // a connection only to the paired relay's exact scheme + host; everything else is dropped here as well as by the CSP
@@ -535,6 +608,7 @@ app.whenReady().then(async () => {
     cb({ cancel: !own && !okWs })
   })
   protocol.handle(SCHEME, makeHandler(WEB, csp))
+  protocol.handle(ARTIFACT_SCHEME, makeArtifactHandler(getArtifacts()))
   registerBridge()
   if (process.platform === 'darwin') {
     if (!SELFTEST && existsSync(APP_ICON)) {
@@ -616,6 +690,7 @@ app.whenReady().then(async () => {
   } catch (e) {
     console.error('selftest:', e instanceof Error ? e.message : String(e))
   }
+  artifacts?.cleanup()
   rmSync(app.getPath('userData'), { recursive: true, force: true })
   app.exit(code)
 })
@@ -633,6 +708,7 @@ app.on('activate', () => {
 let localStopped = false
 app.on('before-quit', (e) => {
   quitting = true
+  artifacts?.cleanup()
   tunnel?.stop(false)
   if (localHub && !localStopped) {
     e.preventDefault()

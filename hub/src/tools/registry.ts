@@ -55,6 +55,10 @@ export interface TaskToolEngine {
     permission?: "strict" | "workspace-auto";
     matter_id?: number;
     specialist?: SpecialistRunMeta;
+    parent_id?: string;
+    depends_on?: Array<{ task_id: string; require_done: boolean }>;
+    base_branch?: string;
+    room_id?: string;
   }): Row;
   steer(
     id: string,

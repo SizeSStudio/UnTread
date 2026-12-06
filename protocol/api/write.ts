@@ -273,6 +273,19 @@ export const WRITES: Readonly<Record<string, { kind: WriteKind; locked?: true }>
   "POST /api/v1/connectors/feishu/sync-lark": { kind: "confirmed" },
   "POST /api/v1/connectors/feishu/groups/review": { kind: "confirmed" },
   "POST /api/v1/system/storage/prune": { kind: "confirmed" },
+  // v0.27: War Rooms, Artifacts, Task DAG/Patch/Watch, Matter Kanban Stage, KB Governance, Context Compaction
+  "POST /api/v1/rooms": { kind: "confirmed" },
+  "PATCH /api/v1/rooms/:id": { kind: "optimistic" },
+  "POST /api/v1/rooms/:id/members": { kind: "confirmed" },
+  "DELETE /api/v1/rooms/:id/members/:agentId": { kind: "confirmed" },
+  "POST /api/v1/rooms/:id/messages": { kind: "optimistic" },
+  "POST /api/v1/artifacts": { kind: "confirmed" },
+  "PATCH /api/v1/artifacts/:id": { kind: "confirmed" },
+  "PATCH /api/v1/tasks/:id": { kind: "confirmed" },
+  "POST /api/v1/tasks/:id/watch": { kind: "confirmed" },
+  "PATCH /api/v1/matters/:id/stage": { kind: "confirmed" },
+  "POST /api/v1/memory/kb-claim-stage": { kind: "confirmed" },
+  "POST /api/v1/threads/:id/compact": { kind: "confirmed" },
 };
 
 /**

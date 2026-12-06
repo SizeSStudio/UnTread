@@ -100,6 +100,36 @@ export type LocalKbInfo = {
   hasInspector: boolean
 }
 
+export type ArtifactSiteFile = {
+  path: string
+  bytes?: Uint8Array
+  base64?: string
+  mime?: string
+}
+
+export type StageArtifactSiteReq = {
+  id: string
+  version?: number | string
+  entry?: string
+  files: ArtifactSiteFile[]
+  allowNetwork?: boolean
+}
+
+export type StageArtifactWidgetReq = {
+  id: string
+  html: string
+  themeVars?: Record<string, string>
+  theme?: 'light' | 'dark'
+  allowNetwork?: boolean
+}
+
+export type StagedArtifact = {
+  token: string
+  url: string
+  origin: string
+  allowNetwork: boolean
+}
+
 export type UtBridge = {
   device: { publicKey(): Promise<string>; sign(handshakeHash: string, challenge: string, purpose: SigPurpose): Promise<string> }
   pair: {
@@ -113,11 +143,21 @@ export type UtBridge = {
     onLink(cb: (link: string) => void): void
   }
   link: { open(url: string): Promise<boolean> }
-  /** S0: read-only identity of this build (设置 › 运行状态). Older desktop builds don't have it. */
-  app?: { info(): Promise<AppBuildInfo> }
+  /** S0: read-only identity of this build (设置 › 运行状态) + reveal local data directory in OS file manager. */
+  app?: {
+    info(): Promise<AppBuildInfo>
+    openDataDir?: (scope?: 'local-hub' | 'userData') => Promise<{ ok: true; path: string } | { ok: false; error: string }>
+  }
   /** W3: agent HTML → main checks sha256(bytes) = sha, writes <temp>/ut-html/<sha>.html, opens it in the system
    * browser; false = refused. Older desktop builds don't have it. */
   html?: { open(sha: string, bytes: Uint8Array): Promise<boolean> }
+  /** Isolated ut-artifact:// in-app HTML preview & inline Generative UI widget runtime (never gets preload/IPC). */
+  artifact?: {
+    stageSite(req: StageArtifactSiteReq): Promise<StagedArtifact>
+    stageWidget(req: StageArtifactWidgetReq): Promise<StagedArtifact>
+    setNetwork(token: string, allowNetwork: boolean): Promise<boolean>
+    revoke(token: string): Promise<boolean>
+  }
   /** W7 Mac-only SSH setup & managed loopback tunnel; main process returns redacted, structured results only. */
   bootstrap?: {
     preflight(target: { host: string }): Promise<BootstrapResult>
@@ -151,6 +191,7 @@ export type UtBridge = {
     state(): Promise<UpdateState>
     check(): Promise<UpdateState>
     download(): Promise<UpdateState>
+    quitAndInstall?: () => Promise<UpdateState>
     onStatus(cb: (st: UpdateState) => void): () => void
   }
   /** Encrypted OS-keychain model provider & tier archive; restore runs strictly in main process (zero plaintext keys over IPC). */

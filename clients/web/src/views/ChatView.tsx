@@ -6,9 +6,17 @@ import type { ModelsRes } from '../../../../protocol/api/itself.ts'
 import type { MorningRes } from '../../../../protocol/api/ledgers.ts'
 import { ThreadItemsRes } from '../../../../protocol/api/read.ts'
 import { bridge, type SavedModelProfileSummary } from '../../../shared/src/bridge.ts'
+import { refusalText } from '../../../shared/src/conn/writes.ts'
 import { isComposingKey } from '../../../shared/src/render/ime.ts'
-import { actions, conn, store, useConn, useHubMeta, usePairing } from '../conn/client.ts'
+import { actions, conn, store, useConn, useHubMeta, usePairing, writes } from '../conn/client.ts'
 import { useEntity, useList, useTimeline } from '../store/hooks.ts'
+import { ContextRing } from '../components/chat/ContextRing.tsx'
+import {
+  composeDraftWithFoldedPastes,
+  createFoldedPaste,
+  type FoldedPaste,
+} from '../components/chat/FoldedPasteChip.tsx'
+import { ImageLightbox } from '../components/chat/ImageLightbox.tsx'
 import { MorningNoticeCard } from '../components/chat/MorningNoticeCard.tsx'
 import { SetupBanner, type SetupIssueKind } from '../components/chat/SetupBanner.tsx'
 import type { SlashCommand } from '../components/chat/SlashPopover.tsx'
@@ -28,7 +36,15 @@ import { Icon } from '../lib/icons.tsx'
 import { useTarget, useViewing } from '../lib/runtime.tsx'
 import { formatTaskSlashPrompt, parseTaskSlashInput } from '../lib/task-capsule.ts'
 import type { SpecialistProfile } from '../lib/sidebar-topology.ts'
-import { useHubGet, type InspectorSelection, type OpenSettingsHandler } from '../lib/workbench.ts'
+import {
+  COMPOSER_INSERT_EVENT,
+  mergeFailedIntoDraft,
+  mergeQuoteIntoDraft,
+  useHubGet,
+  type FailedSendItem,
+  type InspectorSelection,
+  type OpenSettingsHandler,
+} from '../lib/workbench.ts'
 import { ChatComposer } from './chat/ChatComposer.tsx'
 import { ChatTimeline } from './chat/ChatTimeline.tsx'
 import { PendingApprovalDock } from './chat/PendingApprovalDock.tsx'
@@ -117,6 +133,10 @@ export function ChatView({
   const [slashDismissed, setSlashDismissed] = useState(false)
   const [dismissedBanners, setDismissedBanners] = useState<Set<SetupIssueKind>>(() => new Set())
   const [attachments, setAttachments] = useState<DraftAttachment[]>([])
+  const [foldedPastes, setFoldedPastes] = useState<FoldedPaste[]>([])
+  const pasteCounterRef = useRef(0)
+  const [failedSendsByThread, setFailedSendsByThread] = useState<Record<string, FailedSendItem[]>>({})
+  const [lightbox, setLightbox] = useState<{ src: string; filename: string } | null>(null)
   const [sendErr, setSendErr] = useState<string | null>(null)
   const [busyQueuedId, setBusyQueuedId] = useState<string | null>(null)
   const [steerFeedback, setSteerFeedback] = useState<string | null>(null)
@@ -152,9 +172,26 @@ export function ChatView({
     })
   }
 
-  // Restore saved per-thread draft whenever user switches threads. Pending attachments and an open
-  // title editor belong to the thread they were started in: drop them so they can't be sent to /
-  // saved on the newly selected thread.
+  const addFoldedPaste = (text: string) => {
+    pasteCounterRef.current += 1
+    const item = createFoldedPaste(text, pasteCounterRef.current)
+    setFoldedPastes((prev) => [...prev, item])
+  }
+
+  const removeFoldedPaste = (id: string) => {
+    setFoldedPastes((prev) => prev.filter((p) => p.id !== id))
+  }
+
+  const expandFoldedPaste = (paste: FoldedPaste) => {
+    setFoldedPastes((prev) => prev.filter((p) => p.id !== paste.id))
+    const cur = draftRef.current
+    const next = cur.trim() ? `${cur.trimEnd()}\n\n${paste.text}` : paste.text
+    setDraft(next)
+    focusComposerEnd()
+  }
+
+  // Restore saved per-thread draft whenever user switches threads. Pending attachments, folded pastes,
+  // and an open title editor belong to the thread they were started in: drop them on thread switch.
   useEffect(() => {
     const restored = chatDraftStore.get(draftKey)
     draftRef.current = restored
@@ -162,9 +199,46 @@ export function ChatView({
     setSlashDismissed(false)
     setSlashIdx(0)
     setAttachments([])
+    setFoldedPastes([])
+    pasteCounterRef.current = 0
     setEditingTitle(false)
     setBusyQueuedId(null)
     setSteerFeedback(null)
+  }, [draftKey])
+
+  // Receive `@path/to/file` insertions dispatched from WorkspaceFilesPane or LocalFilePreviewModal.
+  useEffect(() => {
+    const onInsert = (e: Event) => {
+      const ev = e as CustomEvent<{ text?: string }>
+      const snippet = ev.detail?.text
+      if (!snippet) return
+      ev.preventDefault()
+      const ta = taRef.current
+      const cur = draftRef.current
+      if (ta) {
+        const start = ta.selectionStart ?? cur.length
+        const end = ta.selectionEnd ?? start
+        const before = cur.slice(0, start)
+        const after = cur.slice(end)
+        const leadSpace = before.length > 0 && !/\s$/.test(before) ? ' ' : ''
+        const inserted = `${leadSpace}${snippet}`
+        const next = `${before}${inserted}${after}`
+        const cursor = before.length + inserted.length
+        setDraft(next)
+        requestAnimationFrame(() => {
+          const el = taRef.current
+          if (!el) return
+          el.focus({ preventScroll: true })
+          el.setSelectionRange(cursor, cursor)
+        })
+        return
+      }
+      const leadSpace = cur.length > 0 && !/\s$/.test(cur) ? ' ' : ''
+      setDraft(`${cur}${leadSpace}${snippet}`)
+      focusComposerEnd()
+    }
+    window.addEventListener(COMPOSER_INSERT_EVENT, onInsert)
+    return () => window.removeEventListener(COMPOSER_INSERT_EVENT, onInsert)
   }, [draftKey])
 
   // Auto-dismiss transient steer feedback so the composer stays uncluttered.
@@ -401,9 +475,27 @@ export function ChatView({
     }
   }
 
-  const send = async (overrideText?: string, overrideTier?: ChatTier) => {
+  const currentFailedSends = thread ? (failedSendsByThread[thread.id] ?? []) : []
+
+  const clearFailedSend = (tid: string, id: string) => {
+    setFailedSendsByThread((prev) => {
+      const list = prev[tid]
+      if (!list) return prev
+      const next = list.filter((x) => x.id !== id)
+      if (next.length === 0) {
+        const copy = { ...prev }
+        delete copy[tid]
+        return copy
+      }
+      return { ...prev, [tid]: next }
+    })
+  }
+
+  const send = async (overrideText?: string, overrideTier?: ChatTier, overrideThinking?: boolean) => {
     const pendingAtt = overrideText ? [] : attachments
-    let rawText = (overrideText ?? draft).trim()
+    const pendingPastes = overrideText ? [] : foldedPastes
+    const combinedInput = overrideText ?? composeDraftWithFoldedPastes(draft, pendingPastes)
+    let rawText = combinedInput.trim()
     const taskSlash = parseTaskSlashInput(rawText)
     if (taskSlash.matched) {
       if (!taskSlash.goal) {
@@ -432,12 +524,17 @@ export function ChatView({
     if (!overrideText) {
       setDraft('')
       if (pendingAtt.length > 0) setAttachments([])
+      if (pendingPastes.length > 0) {
+        setFoldedPastes([])
+        pasteCounterRef.current = 0
+      }
     }
     setScrollToBottomSeq((n) => n + 1)
     const useTier = overrideTier ?? selectedTier
-    await actions.sendMessage(targetThread, text, {
+    const useThinking = overrideThinking ?? thinking
+    const writeRes = await actions.sendMessage(targetThread, text, {
       tier: useTier,
-      thinking,
+      thinking: useThinking,
       ...(pendingAtt.length > 0
         ? {
             attachments: pendingAtt.map((a) => ({
@@ -448,6 +545,51 @@ export function ChatView({
           }
         : {}),
     })
+    if (!writeRes.ok) {
+      const tid = targetThread.id
+      const failId = writeRes.op && writeRes.op !== '-' ? writeRes.op : `fail-${Date.now().toString(36)}`
+      const errText = writeRes.error || refusalText(writeRes.status)
+      setFailedSendsByThread((prev) => ({
+        ...prev,
+        [tid]: [
+          ...(prev[tid] ?? []).filter((x) => x.id !== failId),
+          { id: failId, text, error: errText, ts: Date.now(), tier: useTier, thinking: useThinking },
+        ],
+      }))
+    }
+  }
+
+  const handleRetryFailedSend = (item: FailedSendItem) => {
+    if (thread) clearFailedSend(thread.id, item.id)
+    writes.dismiss(item.id)
+    void send(item.text, item.tier, item.thinking)
+  }
+
+  const handleEditFailedSend = (item: FailedSendItem) => {
+    if (thread) clearFailedSend(thread.id, item.id)
+    writes.dismiss(item.id)
+    setDraft(mergeFailedIntoDraft(draftRef.current, item.text))
+    setSlashDismissed(true)
+    focusComposerEnd()
+  }
+
+  const handleDiscardFailedSend = (id: string) => {
+    if (thread) clearFailedSend(thread.id, id)
+    writes.dismiss(id)
+  }
+
+  const handleQuoteText = (selectedText: string) => {
+    setDraft(mergeQuoteIntoDraft(draftRef.current, selectedText))
+    setSlashDismissed(true)
+    focusComposerEnd()
+  }
+
+  const handlePrefillPrompt = (promptText: string) => {
+    const clean = promptText.trim()
+    if (!clean) return
+    setDraft(clean)
+    setSlashDismissed(true)
+    focusComposerEnd()
   }
 
   const executeSlash = (cmd: SlashCommand) => {
@@ -497,7 +639,7 @@ export function ChatView({
 
   return (
     <div className="h-full flex flex-col relative overflow-hidden">
-      {/* Subtle Thread Context Header (inline rename + specialist badge/domain hints) */}
+      {/* Subtle Thread Context Header (inline rename + specialist badge/domain hints + live ContextRing) */}
       {thread && thread.lane !== 'console:main' ? (
         <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90">
           <div className="px-5 py-2 flex items-center justify-between gap-3 text-xs">
@@ -599,6 +741,7 @@ export function ChatView({
                   </span>
                 </>
               )}
+              <ContextRing threadId={thread.id} activeRun={Boolean(activeRun)} />
             </span>
           </div>
           {specialistId && activeSpecialist?.description ? (
@@ -609,6 +752,13 @@ export function ChatView({
               {activeSpecialist.description}
             </div>
           ) : null}
+        </div>
+      ) : thread ? (
+        <div
+          data-testid="main-thread-context-bar"
+          className="shrink-0 px-5 pt-1.5 flex items-center justify-end empty:hidden"
+        >
+          <ContextRing threadId={thread.id} activeRun={Boolean(activeRun)} />
         </div>
       ) : null}
 
@@ -636,7 +786,7 @@ export function ChatView({
       {/* Quiet Collapsible Morning Notice (US-03 · zero placeholder when no facts) */}
       <MorningNoticeCard data={morningData} onSelect={onSelect} />
 
-      {/* Scrollable Timeline + Floating Scroll-to-Bottom Pill */}
+      {/* Scrollable Timeline + Floating Scroll-to-Bottom Pill + QuoteSelectionOverlay */}
       <ChatTimeline
         thread={thread}
         taskSteps={threadTask?.steps}
@@ -652,6 +802,13 @@ export function ChatView({
         scrollToBottomSeq={scrollToBottomSeq}
         missingModels={missingModels}
         missingProfile={missingProfile}
+        failedSends={currentFailedSends}
+        onRetryFailedSend={handleRetryFailedSend}
+        onEditFailedSend={handleEditFailedSend}
+        onDiscardFailedSend={handleDiscardFailedSend}
+        onQuoteText={handleQuoteText}
+        onPrefillPrompt={handlePrefillPrompt}
+        onPreviewImage={setLightbox}
         onLoadOlder={() => void loadOlder()}
         onSend={(t) => void send(t)}
         onSelect={onSelect}
@@ -683,6 +840,11 @@ export function ChatView({
         attachments={attachments}
         onAddAttachmentFiles={(files) => void addAttachmentFiles(files)}
         onRemoveAttachment={(id) => setAttachments((prev) => prev.filter((x) => x.id !== id))}
+        foldedPastes={foldedPastes}
+        onAddFoldedPaste={addFoldedPaste}
+        onRemoveFoldedPaste={removeFoldedPaste}
+        onExpandFoldedPaste={expandFoldedPaste}
+        onPreviewImage={setLightbox}
         selectedTier={selectedTier}
         onChangeTier={setSelectedTier}
         tierOptions={tierOptions}
@@ -697,6 +859,13 @@ export function ChatView({
         onSend={() => void send()}
         onOpenSettings={onOpenSettings}
         specialists={specialists}
+      />
+
+      <ImageLightbox
+        open={lightbox !== null}
+        src={lightbox?.src ?? null}
+        filename={lightbox?.filename}
+        onClose={() => setLightbox(null)}
       />
     </div>
   )

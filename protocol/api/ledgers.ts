@@ -11,8 +11,9 @@
 //              `route`, dismissals by `kind`, persons by `circle` (04 §8 notes).
 import { z } from "zod";
 import {
-  Body, Crosscheck, Event, Matter, MatterOp, Note, Outlook, Proposal, Reading, Review, SelfItem, Suggestion, Tidy, Timer,
+  Body, Crosscheck, Event, Matter, MatterBoardStage, MatterOp, Note, Outlook, Proposal, Reading, Review, SelfItem, Suggestion, Tidy, Timer,
 } from "./entities.ts";
+export { MatterBoardStage };
 import { Ease } from "./push.ts";
 import { FormPayload } from "./config-form.ts";
 
@@ -101,8 +102,18 @@ export const MatterRegroupReq = z.object({
   status: z.string().max(20).optional(),
   title: z.string().trim().min(1).max(200).optional(),
   why: z.string().max(500).optional(),
+  /** v0.27: optional Kanban board stage override applied alongside regroup/status updates */
+  board_stage: MatterBoardStage.nullable().optional(),
 });
 export type MatterRegroupReq = z.infer<typeof MatterRegroupReq>;
+/** PATCH /api/v1/matters/:id/stage — move a matter to a Kanban board stage (null clears override). */
+export const MatterStageReq = z.object({
+  board_stage: MatterBoardStage.nullable(),
+  why: z.string().max(500).optional(),
+});
+export type MatterStageReq = z.infer<typeof MatterStageReq>;
+export const MatterStageRes = z.object({ matter: Matter, op: MatterOp.nullable().optional() });
+export type MatterStageRes = z.infer<typeof MatterStageRes>;
 /**
  * POST /api/v1/matters (#160) — open a matter by hand: a new mainline, or with `parent_id` a 子事 under that mainline
  * (a 子事's id means its mainline; the 子事 takes the mainline's domain, `domain` is ignored then). Logged in

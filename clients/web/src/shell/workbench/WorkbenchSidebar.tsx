@@ -1,5 +1,7 @@
+import { Users } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Thread } from '../../../../../protocol/api/entities.ts'
+import type { Room } from '../../../../../protocol/api/rooms.ts'
 import type { LocalHubState, Pairing as BridgePairing } from '../../../../shared/src/bridge.ts'
 import { isComposingKey } from '../../../../shared/src/render/ime.ts'
 import { actions, store, type useConn, type usePairing } from '../../conn/client.ts'
@@ -107,6 +109,10 @@ export function WorkbenchSidebar({
   cmdOpen,
   onOpenCommandPalette,
   onDismissPeek,
+  rooms = [],
+  activeRoomId = null,
+  onSelectRoom,
+  onCreateRoom,
 }: {
   activeTab: NavTab
   onNavigate: (tab: NavTab) => void
@@ -131,10 +137,15 @@ export function WorkbenchSidebar({
   cmdOpen: boolean
   onOpenCommandPalette: () => void
   onDismissPeek: () => void
+  rooms?: readonly Room[]
+  activeRoomId?: string | null
+  onSelectRoom?: (roomId: string) => void
+  onCreateRoom?: () => void
 }) {
   const [threadQuery, setThreadQuery] = useState('')
   const [groupByMatter, setGroupByMatter] = usePersistedBool(SIDEBAR_GROUP_BY_MATTER_KEY, true)
   const [specialistsCollapsed, setSpecialistsCollapsed] = usePersistedBool(SIDEBAR_SPECIALISTS_COLLAPSED_KEY, false)
+  const [roomsCollapsed, setRoomsCollapsed] = usePersistedBool('ut.sidebarRoomsCollapsed', false)
   const [tasksCollapsed, setTasksCollapsed] = usePersistedBool(SIDEBAR_TASKS_COLLAPSED_KEY, false)
   const [showCompletedTasks, setShowCompletedTasks] = useState(false)
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
@@ -312,7 +323,7 @@ export function WorkbenchSidebar({
       item.channelKind === 'feishu_dm' ||
       item.channelKind === 'feishu_wb' ||
       item.channelKind === 'feishu'
-    const isSelected = activeTab === 'chat' && activeThreadId === t.id
+    const isSelected = activeRoomId == null && activeTab === 'chat' && activeThreadId === t.id
     const relTime = formatCompactRelativeTime(item.activityTs, nowMs)
     const canSettleChannel = !isMain && !isFeishuDm
     const hasHoverActions = !isMain
@@ -428,7 +439,7 @@ export function WorkbenchSidebar({
 
   const renderTopicRow = (item: SidebarThreadItem, isArchived: boolean, mainlineId?: number) => {
     const t: Thread = item.thread
-    const isSelected = activeTab === 'chat' && activeThreadId === t.id
+    const isSelected = activeRoomId == null && activeTab === 'chat' && activeThreadId === t.id
     const isRenaming = renamingId === t.id
     const relTime = formatCompactRelativeTime(item.activityTs, nowMs)
     // #160: inside a mainline folder, name the 子事 a thread is filed under
@@ -696,6 +707,7 @@ export function WorkbenchSidebar({
   const renderSpecialistRow = (item: SidebarSpecialistItem) => {
     const sp = item.specialist
     const isSelected =
+      activeRoomId == null &&
       activeTab === 'chat' &&
       activeThreadId != null &&
       item.threads.some((t) => t.thread.id === activeThreadId)
@@ -802,7 +814,7 @@ export function WorkbenchSidebar({
       {/* Primary 4-Tab Nav (strictly unchanged: 对话 · 办事 · 回看 · 自己) */}
       <nav data-motion-group className="shrink-0 px-2 flex flex-col gap-0.5" aria-label="主导航">
         {NAV_ITEMS.map((item) => {
-          const active = activeTab === item.id
+          const active = activeRoomId == null && activeTab === item.id
           const badge = item.id === 'work' ? waitingCount : 0
           return (
             <button
@@ -871,7 +883,7 @@ export function WorkbenchSidebar({
         <section
           data-testid="sidebar-specialists-section"
           aria-label="专项幕僚"
-          className="shrink-0 max-h-[24%] mt-1.5 pt-1.5 border-t border-[var(--border-subtle)] flex flex-col"
+          className="shrink-0 max-h-[20%] mt-1.5 pt-1.5 border-t border-[var(--border-subtle)] flex flex-col"
         >
           <div className="shrink-0 px-3 pb-1 flex items-center justify-between gap-1">
             <button
@@ -914,6 +926,119 @@ export function WorkbenchSidebar({
                 <Icon name="plus" size={11} className="shrink-0" />
                 <span className="truncate">新建专项角色</span>
               </button>
+            </div>
+          ) : null}
+        </section>
+      ) : null}
+
+      {/* ── SECTION 1.75: 协作作战室（多 Agent 并行攻坚空间，v0.27） ── */}
+      {pairing ? (
+        <section
+          data-testid="sidebar-rooms-section"
+          aria-label="协作作战室"
+          className="shrink-0 max-h-[20%] mt-1.5 pt-1.5 border-t border-[var(--border-subtle)] flex flex-col"
+        >
+          <div className="shrink-0 px-3 pb-1 flex items-center justify-between gap-1">
+            <button
+              type="button"
+              data-testid="sidebar-rooms-toggle"
+              aria-expanded={!roomsCollapsed}
+              onClick={() => setRoomsCollapsed((v) => !v)}
+              className="flex-1 min-w-0 flex items-center gap-1.5 text-xs text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] transition-colors"
+            >
+              <Icon name={roomsCollapsed ? 'chevron' : 'chevronDown'} size={10} className="shrink-0" />
+              <span className="font-medium truncate">协作作战室</span>
+              {rooms.length > 0 ? (
+                <span className="text-[11px] font-mono ut-num text-[var(--ink-tertiary)]">
+                  {rooms.length}
+                </span>
+              ) : null}
+            </button>
+            {onCreateRoom ? (
+              <button
+                type="button"
+                data-testid="sidebar-new-room"
+                onClick={() => {
+                  onCreateRoom()
+                  onDismissPeek()
+                }}
+                title="新建多 Agent 协同作战室"
+                aria-label="新建作战室"
+                className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] shrink-0"
+              >
+                <Icon name="plus" size={13} />
+              </button>
+            ) : null}
+          </div>
+
+          {!roomsCollapsed ? (
+            <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-1 flex flex-col gap-0.5">
+              {rooms
+                .filter((r) => {
+                  const q = threadQuery.trim().toLowerCase()
+                  if (!q) return true
+                  return r.title.toLowerCase().includes(q) || (r.goal?.toLowerCase().includes(q) ?? false)
+                })
+                .map((room) => {
+                  const isSelected = activeRoomId === room.id
+                  const roomLight: SidebarStatusLight = room.participants.some((p) => p.status === 'error')
+                    ? 'error'
+                    : room.participants.some((p) => p.status === 'waiting')
+                      ? 'waiting'
+                      : room.participants.some((p) => p.status === 'working')
+                        ? 'running'
+                        : 'idle'
+                  return (
+                    <button
+                      key={room.id}
+                      type="button"
+                      data-testid={`sidebar-room-row-${room.id}`}
+                      onClick={() => {
+                        onSelectRoom?.(room.id)
+                        onDismissPeek()
+                      }}
+                      title={room.goal ? `${room.title}\n${room.goal}` : room.title}
+                      className={`group w-full flex items-center gap-2 px-2 py-1 rounded-[var(--r-inset)] text-[13px] text-left transition-colors ${
+                        isSelected
+                          ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-[var(--shadow-sm)] border border-[var(--border-subtle)]'
+                          : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] border border-transparent'
+                      }`}
+                    >
+                      <span
+                        className={`w-5 h-5 rounded-[var(--r-micro)] inline-flex items-center justify-center shrink-0 ${
+                          isSelected
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                            : 'bg-[var(--bg-subtle)] text-[var(--ink-secondary)]'
+                        }`}
+                      >
+                        <Users size={11} />
+                      </span>
+                      <span className="flex-1 min-w-0 truncate">{room.title}</span>
+                      <StatusLightDot
+                        light={roomLight}
+                        title={roomLight === 'running' ? '成员推进中' : roomLight === 'waiting' ? '等待介入' : roomLight === 'error' ? '成员异常' : null}
+                        testId={`room-status-${room.id}`}
+                      />
+                      <span className="text-[11px] font-mono ut-num text-[var(--ink-tertiary)] shrink-0">
+                        {room.participants.length}
+                      </span>
+                    </button>
+                  )
+                })}
+              {onCreateRoom ? (
+                <button
+                  type="button"
+                  data-testid="sidebar-create-room-btn"
+                  onClick={() => {
+                    onCreateRoom()
+                    onDismissPeek()
+                  }}
+                  className="w-full px-2 py-1 rounded-[var(--r-inset)] text-left flex items-center gap-1.5 text-[12px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
+                >
+                  <Icon name="plus" size={11} className="shrink-0" />
+                  <span className="truncate">新建作战室</span>
+                </button>
+              ) : null}
             </div>
           ) : null}
         </section>

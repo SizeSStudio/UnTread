@@ -9,7 +9,7 @@ import type { z } from "zod";
 import {
   BodyConfirmReq, BodyNoteReq, BodyQuery, BodySyncDaysReq, BodySyncReq, BodyUploadReq, CrosscheckRevisitReq, CrosschecksQuery,
   DismissalsQuery, DismissReq, EventPatchReq, EventsQuery, GraphPathQuery, GraphQuery, ImportApplyReq, ImportPreviewReq,
-  MatterCreateReq, MatterRegroupReq, MattersQuery, MorningQuery, NoteReq, OutlooksQuery, PersonMergeReq, PersonPatchReq, PersonSplitReq,
+  MatterCreateReq, MatterRegroupReq, MattersQuery, MatterStageReq, MorningQuery, NoteReq, OutlooksQuery, PersonMergeReq, PersonPatchReq, PersonSplitReq,
   PersonsQuery, ReadingAskReq, ReadingsQuery, RelationActReq, RelationReq, ReviewsQuery, RevisitReq, SelfItemCreateReq,
   SelfItemPatchReq, SelfItemsQuery, SelfMarkReq, SelfPagePutReq, SelfPageQuery, SelfPageRollbackReq, SuggestionActReq, SuggestionsQuery,
   TidyActReq, TidyRunReq, TimelineQuery, TopicLinkReq, TopicQuery, TopicsQuery,
@@ -192,7 +192,7 @@ export function ledgerRoutes(d: { db: Db; blobs: string }): LedgerRoute[] {
 
     { method: "POST", path: `/api/v1/matters/${ID}/regroup`, fn: write("matter.regroup", (req, c, m) => {
       const b = parse(MatterRegroupReq, req.body);
-      if (!b) return bad("body: { op: attach|merge|detach|main|status|rename, target?, status?, title?, why? }");
+      if (!b) return bad("body: { op: attach|merge|detach|main|status|rename, target?, status?, title?, why?, board_stage? }");
       const id = idOf(m), cur = matterRow(id);
       if (!cur) return bad("没有这件事", 404);
       const a = actor(c, b.why);
@@ -215,8 +215,52 @@ export function ledgerRoutes(d: { db: Db; blobs: string }): LedgerRoute[] {
           break;
         case "rename": if (!b.title) return bad("rename 要 title"); op = renameMatter(id, b.title, a); break;
       }
+      if (b.board_stage !== undefined) {
+        db.run("UPDATE matters SET board_stage = ?, last_activity_at = ? WHERE id = ?", b.board_stage, Date.now(), result);
+        db.emit("matter", result);
+      }
       const after = matterRow(result), o = opRow(op);
       return { status: 200, body: { matter: after ? matterView(db, after) : null, op: o ? matterOpView(o) : null } };
+    }) },
+
+    { method: "PATCH", path: `/api/v1/matters/${ID}/stage`, fn: write("matter.stage", (req, _c, m) => {
+      const b = parse(MatterStageReq, req.body);
+      if (!b) return bad("body: { board_stage: triage|active|waiting|review|paused|done|null, why? }");
+      const id = idOf(m), cur = matterRow(id);
+      if (!cur) return bad("没有这件事", 404);
+      if (String(cur.status) === "merged") return bad("已合并的事项不可调整看板阶段", 409);
+      const now = Date.now();
+      const curStatus = String(cur.status);
+      let nextStatus = curStatus;
+      let pausedAt = int(cur.paused_at);
+      let closedAt = int(cur.closed_at);
+
+      if (b.board_stage === "paused") {
+        nextStatus = "paused";
+        pausedAt = pausedAt ?? now;
+      } else if (b.board_stage === "done") {
+        if (curStatus !== "dropped" && curStatus !== "reviewed") {
+          nextStatus = "done";
+          closedAt = closedAt ?? now;
+        }
+      } else if (b.board_stage !== null && (curStatus === "paused" || curStatus === "done" || curStatus === "closing")) {
+        nextStatus = "active";
+        pausedAt = null;
+        closedAt = null;
+      }
+
+      db.run(
+        "UPDATE matters SET board_stage = ?, status = ?, paused_at = ?, closed_at = ?, last_activity_at = ? WHERE id = ?",
+        b.board_stage,
+        nextStatus,
+        pausedAt,
+        closedAt,
+        now,
+        id,
+      );
+      db.emit("matter", id);
+      const after = matterRow(id)!;
+      return { status: 200, body: { matter: matterView(db, after), op: null } };
     }) },
 
     { method: "POST", path: `/api/v1/matter-ops/${ID}/undo`, fn: write("matter_op.undo", (_q, c, m) => {

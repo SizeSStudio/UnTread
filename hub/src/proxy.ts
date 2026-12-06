@@ -488,10 +488,63 @@ const readBody = (req: http.IncomingMessage) => new Promise<Buffer>((ok, bad) =>
   req.on("data", (c: Buffer) => parts.push(c)).on("end", () => ok(Buffer.concat(parts))).on("error", bad);
 });
 
+export interface ModelCooldown {
+  until: number;
+  reason: string;
+}
+
+export interface ProxyOpts {
+  cooldowns?: Map<string, ModelCooldown>;
+  now?: () => number;
+}
+
+const DEFAULT_429_COOLDOWN_MS = 60_000;
+const DEFAULT_LIMIT_COOLDOWN_MS = 5 * 60_000;
+const MAX_COOLDOWN_MS = 6 * 3600_000;
+
+export const cooldownKey = (endpoint: string, model: string): string => `${endpoint}\0${model}`;
+
+/** Parse HTTP `Retry-After` header (delta-seconds or HTTP-date) into cooldown milliseconds. */
+export function parseRetryAfterMs(header: string | null | undefined, now = Date.now()): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    if (!Number.isFinite(secs) || secs <= 0) return undefined;
+    return Math.max(1_000, Math.min(MAX_COOLDOWN_MS, Math.ceil(secs * 1000)));
+  }
+  const at = Date.parse(trimmed);
+  if (!Number.isFinite(at) || at <= now) return undefined;
+  return Math.max(1_000, Math.min(MAX_COOLDOWN_MS, at - now));
+}
+
 /** A usage limit can come as an HTTP error or as the first event of a 200 stream: read just enough to tell. */
-async function peekLimit(up: Response): Promise<{ limited: boolean; chunks: AsyncIterable<Uint8Array> | null; drop: () => void }> {
+async function peekLimit(
+  up: Response,
+  now = Date.now(),
+): Promise<{
+  limited: boolean;
+  rateLimited: boolean;
+  resetAt?: number;
+  retryAfterMs?: number;
+  reason?: string;
+  chunks: AsyncIterable<Uint8Array> | null;
+  drop: () => void;
+}> {
+  const retryAfterMs = parseRetryAfterMs(up.headers.get("retry-after"), now);
   const sse = (up.headers.get("content-type") ?? "").includes("event-stream");
-  if (!up.body || (up.ok && !sse)) return { limited: false, chunks: up.body as unknown as AsyncIterable<Uint8Array> | null, drop: () => {} };
+  if (!up.body || (up.ok && !sse)) {
+    const rateLimited = up.status === 429;
+    return {
+      limited: false,
+      rateLimited,
+      retryAfterMs,
+      ...(rateLimited ? { reason: "HTTP 429 rate limit" } : {}),
+      chunks: up.body as unknown as AsyncIterable<Uint8Array> | null,
+      drop: () => {},
+    };
+  }
   const reader = up.body.getReader(), head: Uint8Array[] = [], dec = new TextDecoder();
   let text = "", ended = false;
   while (text.length < 64_000 && (!up.ok || !/data:[^\n]*\n\r?\n/.test(text))) {
@@ -501,9 +554,22 @@ async function peekLimit(up: Response): Promise<{ limited: boolean; chunks: Asyn
     head.push(r.value);
     text += dec.decode(r.value, { stream: true });
   }
-  const limited = (!up.ok || /"type"\s*:\s*"error"/.test(text)) && classifyUpstream(text)?.kind === "limit";
+  const classified = (!up.ok || /"type"\s*:\s*"error"/.test(text)) ? classifyUpstream(text, now) : undefined;
+  const limited = classified?.kind === "limit";
+  const rateLimited = up.status === 429;
+  const resetAt = classified?.kind === "limit" ? classified.resetAt : undefined;
+  const reason = limited
+    ? "usage limit"
+    : rateLimited
+      ? (retryAfterMs ? `HTTP 429 (Retry-After ${Math.ceil(retryAfterMs / 1000)}s)` : "HTTP 429 rate limit")
+      : undefined;
   return {
-    limited, drop: () => { void reader.cancel().catch(() => {}); },
+    limited,
+    rateLimited,
+    resetAt,
+    retryAfterMs,
+    reason,
+    drop: () => { void reader.cancel().catch(() => {}); },
     chunks: (async function* () {
       yield* head;
       while (!ended) { const { value, done } = await reader.read(); if (done) return; yield value; }
@@ -513,7 +579,10 @@ async function peekLimit(up: Response): Promise<{ limited: boolean; chunks: Asyn
 
 type TokenRow = { hash: string; run_id: string; tier: string; requester_id: string; budget_output: number; spent_output: number; status: string };
 
-export function proxyHandler(db: Db, blobs: string) {
+export function proxyHandler(db: Db, blobs: string, opts: ProxyOpts = {}) {
+  const cooldowns = opts.cooldowns ?? new Map<string, ModelCooldown>();
+  const nowFn = opts.now ?? Date.now;
+
   return async function handle(req: http.IncomingMessage, res: http.ServerResponse) {
     const url = req.url ?? "/";
     if (!url.startsWith("/llm/")) return deny(res, 404, "not_found_error", "not found");
@@ -620,32 +689,95 @@ export function proxyHandler(db: Db, blobs: string) {
                      VALUES (?, 'proxy', ?,?,?,?,?,?,?,?,?,?,?,?,?)`, Date.now(), run?.device_id ?? null, t.run_id, tier, endpoint, model, t.requester_id,
         u.input, u.output, u.cache_read, u.cache_write, cost, status, ms).lastInsertRowid);
 
-    let t0 = Date.now();
-    let up: Response;
-    try { up = await send(primary, body); } catch (e) {
-      log("proxy", "upstream unreachable", { run: t.run_id, err: String((e as Error)?.message ?? e).slice(0, 200) });
-      return deny(res, 502, "api_error", "upstream unreachable");
-    }
-    let used = { endpoint: tc.endpoint, model: tc.model, price: tc.price, api: primary.api };
-    let chunks = up.body as unknown as AsyncIterable<Uint8Array> | null;
+    const primaryKey = cooldownKey(tc.endpoint, tc.model);
     const fb = tc.fallback as { model?: string; endpoint?: string; price?: TierConf["price"] } | undefined;
-    if (fb?.model && j) {
-      const seen = await peekLimit(up);
-      chunks = seen.chunks;
-      if (seen.limited) {
-        const endpoint = fb.endpoint ?? tc.endpoint, to = target(endpoint), b2 = to ? buildPayload(fb.model, to.api) : undefined;
-        let alt: Response | undefined;
+    const now = nowFn();
+    const activeCooldown = cooldowns.get(primaryKey);
+    if (activeCooldown && activeCooldown.until <= now) {
+      cooldowns.delete(primaryKey);
+    }
+
+    let t0 = Date.now();
+    let up: Response | undefined;
+    let used = { endpoint: tc.endpoint, model: tc.model, price: tc.price, api: primary.api };
+    let chunks: AsyncIterable<Uint8Array> | null = null;
+
+    // If primary (endpoint, model) is in cooldown and a fallback exists, route directly to fallback
+    // without burning a doomed primary round-trip.
+    if (fb?.model && j && activeCooldown && activeCooldown.until > now) {
+      const fbEndpoint = fb.endpoint ?? tc.endpoint;
+      const fbTarget = target(fbEndpoint);
+      if (fbTarget) {
+        const fbBody = buildPayload(fb.model, fbTarget.api);
         try {
-          alt = to ? await send(to, b2) : undefined;
-          if (alt && !alt.ok) { log("proxy", "fallback refused too", { tier, status: alt.status }); await alt.body?.cancel(); alt = undefined; }
-        } catch (e) { alt = undefined; log("proxy", "fallback unreachable", { tier, err: String((e as Error)?.message ?? e).slice(0, 200) }); }
-        if (alt && to) {
-          book(up.ok ? 429 : up.status, tc.endpoint, tc.model, { input: 0, output: 0, cache_read: 0, cache_write: 0 }, null, Date.now() - t0);
-          log("proxy", "usage limit, using the tier's fallback", { tier, run: t.run_id });
-          seen.drop();
-          t0 = Date.now(); up = alt; chunks = alt.body as unknown as AsyncIterable<Uint8Array>; body = b2;
-          used = { endpoint, model: fb.model, price: fb.price ?? tc.price, api: to.api };
+          const alt = await send(fbTarget, fbBody);
+          if (alt.ok) {
+            log("proxy", "primary in cooldown, routed directly to fallback", {
+              tier,
+              run: t.run_id,
+              primary: tc.model,
+              fallback: fb.model,
+              until: activeCooldown.until,
+              reason: activeCooldown.reason,
+            });
+            up = alt;
+            chunks = alt.body as unknown as AsyncIterable<Uint8Array> | null;
+            body = fbBody;
+            used = { endpoint: fbEndpoint, model: fb.model, price: fb.price ?? tc.price, api: fbTarget.api };
+          } else {
+            log("proxy", "cooldown fallback refused; trying primary", { tier, status: alt.status });
+            await alt.body?.cancel();
+          }
+        } catch (e) {
+          log("proxy", "cooldown fallback unreachable; trying primary", { tier, err: String((e as Error)?.message ?? e).slice(0, 200) });
         }
+      }
+    }
+
+    if (!up) {
+      try { up = await send(primary, body); } catch (e) {
+        log("proxy", "upstream unreachable", { run: t.run_id, err: String((e as Error)?.message ?? e).slice(0, 200) });
+        return deny(res, 502, "api_error", "upstream unreachable");
+      }
+      chunks = up.body as unknown as AsyncIterable<Uint8Array> | null;
+
+      if (fb?.model && j) {
+        const checkNow = nowFn();
+        const seen = await peekLimit(up, checkNow);
+        chunks = seen.chunks;
+        if (seen.limited || seen.rateLimited) {
+          const until = seen.retryAfterMs !== undefined
+            ? checkNow + seen.retryAfterMs
+            : seen.resetAt && seen.resetAt > checkNow
+              ? Math.min(seen.resetAt, checkNow + MAX_COOLDOWN_MS)
+              : checkNow + (seen.limited ? DEFAULT_LIMIT_COOLDOWN_MS : DEFAULT_429_COOLDOWN_MS);
+          cooldowns.set(primaryKey, { until, reason: seen.reason ?? "rate/usage limit" });
+
+          const endpoint = fb.endpoint ?? tc.endpoint, to = target(endpoint), b2 = to ? buildPayload(fb.model, to.api) : undefined;
+          let alt: Response | undefined;
+          try {
+            alt = to ? await send(to, b2) : undefined;
+            if (alt && !alt.ok) { log("proxy", "fallback refused too", { tier, status: alt.status }); await alt.body?.cancel(); alt = undefined; }
+          } catch (e) { alt = undefined; log("proxy", "fallback unreachable", { tier, err: String((e as Error)?.message ?? e).slice(0, 200) }); }
+          if (alt && to) {
+            book(up.ok ? 429 : up.status, tc.endpoint, tc.model, { input: 0, output: 0, cache_read: 0, cache_write: 0 }, null, Date.now() - t0);
+            log("proxy", "usage/rate limit, using the tier's fallback", { tier, run: t.run_id, cooldownUntil: until });
+            seen.drop();
+            t0 = Date.now(); up = alt; chunks = alt.body as unknown as AsyncIterable<Uint8Array>; body = b2;
+            used = { endpoint, model: fb.model, price: fb.price ?? tc.price, api: to.api };
+          }
+        } else if (up.ok) {
+          cooldowns.delete(primaryKey);
+        }
+      } else if (up.status === 429) {
+        const checkNow = nowFn();
+        const ra = parseRetryAfterMs(up.headers.get("retry-after"), checkNow);
+        cooldowns.set(primaryKey, {
+          until: checkNow + (ra ?? DEFAULT_429_COOLDOWN_MS),
+          reason: ra ? `HTTP 429 (Retry-After ${Math.ceil(ra / 1000)}s)` : "HTTP 429 rate limit",
+        });
+      } else if (up.ok) {
+        cooldowns.delete(primaryKey);
       }
     }
 
@@ -727,8 +859,8 @@ export function proxyHandler(db: Db, blobs: string) {
 export const proxyPort = (env: NodeJS.ProcessEnv = process.env) =>
   Number(env.UT_PROXY_PORT ?? env.UT_PORT ?? env.SBOT_PROXY_PORT ?? env.SBOT_PORT ?? 7811);
 
-export function startProxy(db: Db, blobs: string, port = proxyPort()): Promise<http.Server> {
-  const handle = proxyHandler(db, blobs);
+export function startProxy(db: Db, blobs: string, port = proxyPort(), opts: ProxyOpts = {}): Promise<http.Server> {
+  const handle = proxyHandler(db, blobs, opts);
   const server = http.createServer((req, res) => {
     handle(req, res).catch((e) => {
       log("proxy", "handler error", { err: String((e as Error)?.message ?? e).slice(0, 200) });

@@ -14,17 +14,24 @@ if [ -z "$ENVF" ]; then
 fi
 # shellcheck disable=SC1090
 if [ -f "$ENVF" ]; then set -a; . "$ENVF"; set +a; fi
-REPO="${UT_DEPLOY_REPO:-${SBOT_DEPLOY_REPO:-https://github.com/SizeSStudio/SStudioBot.git}}"
+REPO="${UT_DEPLOY_REPO:-${SBOT_DEPLOY_REPO:-https://github.com/SizeSStudio/UnTread.git}}"
 BRANCH="${UT_DEPLOY_BRANCH:-${SBOT_DEPLOY_BRANCH:-main}}"
 APP="${UT_DEPLOY_APP:-${SBOT_DEPLOY_APP:-/srv/data/ut-hub-app}}"
+DATA="${UT_DEPLOY_DATA:-${UT_HOME:-${SBOT_HOME:-/srv/data/ut-hub}}}"
 UNIT="${UT_DEPLOY_UNIT:-${SBOT_DEPLOY_UNIT:-ut-hub.service}}"
 PATHS="${UT_DEPLOY_PATHS:-${SBOT_DEPLOY_PATHS:-hub protocol executors kb}}"
 TREEF="$APP/current.tree"
 LAYOUT="${UT_DEPLOY_LAYOUT:-${SBOT_DEPLOY_LAYOUT:-workspace}}"
 WS="${UT_DEPLOY_WORKSPACES:-${SBOT_DEPLOY_WORKSPACES:-hub protocol executors kb}}"
 UP="${UT_DEPLOY_UP:-${SBOT_DEPLOY_UP:-\"msg\":\"hub up\"}}"
+SNAP_KEEP="${UT_DEPLOY_SNAP_KEEP:-3}"
+HEALTH_POLLS="${UT_DEPLOY_HEALTH_POLLS:-90}"
+HEALTH_SETTLE="${UT_DEPLOY_HEALTH_SETTLE:-15}"
+HEALTH_STEP="${UT_DEPLOY_HEALTH_STEP:-2}"
 SVC_GROUP="${UT_DEPLOY_GROUP:-ut}"
 getent group "$SVC_GROUP" >/dev/null 2>&1 || SVC_GROUP=sbot
+SVC_USER="${UT_DEPLOY_USER:-ut}"
+if [ "$(id -u)" = 0 ] && ! id -u "$SVC_USER" >/dev/null 2>&1; then SVC_USER=sbot; fi
 
 case "$LAYOUT" in core|workspace) ;; *) echo "ut-deploy: DEPLOY_LAYOUT must be core or workspace" >&2; exit 2 ;; esac
 [ "$LAYOUT" = core ] || [ -n "$WS" ] || { echo "ut-deploy: workspace layout needs DEPLOY_WORKSPACES" >&2; exit 2; }
@@ -43,14 +50,120 @@ while [ $# -gt 0 ]; do
     *) echo "usage: ut-deploy [--if-new] [--ref <sha>] [--force] [--no-restart] [--status]" >&2; exit 2 ;;
   esac
 done
-[ "$(id -u)" = 0 ] || { echo "ut-deploy: run as root" >&2; exit 2; }
+[ "$(id -u)" = 0 ] || [ "${UT_DEPLOY_ALLOW_NONROOT:-0}" = 1 ] || { echo "ut-deploy: run as root" >&2; exit 2; }
 
-install -d -o root -g "$SVC_GROUP" -m 0750 "$APP" "$APP/releases" "$APP/deps"
+if [ "$(id -u)" = 0 ]; then
+  install -d -o root -g "$SVC_GROUP" -m 0750 "$APP" "$APP/releases" "$APP/deps"
+else
+  install -d -m 0750 "$APP" "$APP/releases" "$APP/deps"
+fi
 exec 9>"$APP/.lock"
 flock -n 9 || { echo "ut-deploy: another deploy is running"; exit 0; }
 
 say() { echo "ut-deploy: $*"; }
 note() { echo "$(date -Is) $*" >> "$APP/deploys.log"; }
+own_svc() { [ "$(id -u)" != 0 ] || chown "$SVC_USER:$SVC_GROUP" "$@"; }
+
+db_path() {
+  if [ -f "$DATA/db/ut.db" ]; then echo "$DATA/db/ut.db"
+  elif [ -f "$DATA/db/sbot.db" ]; then echo "$DATA/db/sbot.db"
+  fi
+}
+
+# Stop $UNIT cleanly and snapshot SQLite via VACUUM INTO before switching `current`; keep latest $SNAP_KEEP.
+snapshot_db() {
+  DB_FILE="$(db_path)"
+  DB_SNAP=""
+  [ -n "$DB_FILE" ] || return 0
+  if systemctl is-active -q "$UNIT" 2>/dev/null; then
+    say "stopping $UNIT before DB snapshot"
+    systemctl stop "$UNIT" || true
+  fi
+  local snap_dir="$DATA/backups"
+  local ts prev_tag snap tmp
+  ts=$(date '+%Y%m%dT%H%M%S')
+  prev_tag="${prev:+${prev:0:12}}"
+  prev_tag="${prev_tag:-init}"
+  snap="$snap_dir/upgrade-${ts}-${prev_tag}.db"
+  tmp="${snap}.tmp.$$"
+  mkdir -p "$snap_dir"
+  chmod 0700 "$snap_dir"
+  own_svc "$snap_dir"
+  if ! node -e '
+    const { DatabaseSync } = require("node:sqlite");
+    const [src, dst] = process.argv.slice(1);
+    const db = new DatabaseSync(src, { readOnly: true });
+    try { db.prepare("VACUUM INTO ?").run(dst); } finally { db.close(); }
+    const copy = new DatabaseSync(dst, { readOnly: true });
+    try {
+      const qc = copy.prepare("PRAGMA quick_check").get();
+      if (!qc || qc.quick_check !== "ok") {
+        console.error("snapshot quick_check failed:", qc);
+        process.exit(1);
+      }
+    } finally { copy.close(); }
+  ' "$DB_FILE" "$tmp"; then
+    rm -f "$tmp"
+    echo "ut-deploy: failed to snapshot $DB_FILE before upgrade" >&2
+    return 1
+  fi
+  chmod 0600 "$tmp"
+  own_svc "$tmp"
+  mv -f "$tmp" "$snap"
+  DB_SNAP="$snap"
+  say "saved pre-upgrade DB snapshot: $snap"
+  ls -1t "$snap_dir"/upgrade-*.db 2>/dev/null | tail -n "+$((SNAP_KEEP + 1))" | xargs -r rm -f
+}
+
+# Restore the pre-upgrade DB snapshot atomically, clear -wal/-shm, and stamp db.mark/mark.json cleanly.
+restore_db_snapshot() {
+  systemctl stop "$UNIT" 2>/dev/null || true
+  if [ -z "${DB_SNAP:-}" ] || [ ! -f "$DB_SNAP" ] || [ -z "${DB_FILE:-}" ]; then
+    return 0
+  fi
+  local restore_tmp="${DB_FILE}.restore.$$"
+  cp -p "$DB_SNAP" "$restore_tmp"
+  chmod 0600 "$restore_tmp"
+  own_svc "$restore_tmp"
+  rm -f "${DB_FILE}-wal" "${DB_FILE}-shm"
+  mv -f "$restore_tmp" "$DB_FILE"
+  rm -f "${DB_FILE}-wal" "${DB_FILE}-shm"
+  node -e '
+    const fs = require("node:fs");
+    const path = require("node:path");
+    const { DatabaseSync } = require("node:sqlite");
+    const dbFile = process.argv[1];
+    const markPath = path.join(path.dirname(dbFile), "mark.json");
+    let floor = 0;
+    if (fs.existsSync(markPath)) {
+      try {
+        const m = JSON.parse(fs.readFileSync(markPath, "utf8"));
+        if (m && Number.isSafeInteger(m.count) && m.count > floor) floor = m.count;
+      } catch {}
+    }
+    const db = new DatabaseSync(dbFile);
+    try {
+      const hasKv = db.prepare("SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?").get("table", "kv");
+      if (!hasKv) {
+        fs.rmSync(markPath, { force: true });
+      } else {
+        const row = db.prepare("SELECT v FROM kv WHERE k = ?").get("db.mark");
+        let cur = 0;
+        if (row && typeof row.v === "string") {
+          try { const p = JSON.parse(row.v); if (p && Number.isSafeInteger(p.count)) cur = p.count; } catch {}
+        }
+        const next = { count: Math.max(cur, floor, 0) + 1, at: Date.now() };
+        db.prepare("INSERT INTO kv(k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run("db.mark", JSON.stringify(next));
+        const part = markPath + ".part." + process.pid;
+        fs.writeFileSync(part, JSON.stringify(next) + "\n", { mode: 0o600 });
+        fs.renameSync(part, markPath);
+      }
+    } finally { db.close(); }
+  ' "$DB_FILE" || true
+  own_svc "$DB_FILE"
+  [ -f "$(dirname "$DB_FILE")/mark.json" ] && own_svc "$(dirname "$DB_FILE")/mark.json"
+  say "restored DB snapshot $(basename "$DB_SNAP") -> $DB_FILE"
+}
 
 G=(git -C "$APP/src.git" -c core.hooksPath=/dev/null)
 [ -d "$APP/src.git" ] || git init -q --bare "$APP/src.git"
@@ -115,23 +228,29 @@ if [ ! -d "$APP/deps/$h/node_modules" ]; then
   mv -T "$tmp" "$APP/deps/$h"
 fi
 ln -sfn "$up/deps/$h/node_modules" "$base/node_modules"
-chown -hR "root:$SVC_GROUP" "$rel" "$APP/deps/$h"
+[ "$(id -u)" != 0 ] || chown -hR "root:$SVC_GROUP" "$rel" "$APP/deps/$h"
 chmod -R u=rwX,g=rX,o= "$rel" "$APP/deps/$h"
 
 switch() { ln -sfn "releases/$1" "$APP/.current-new" && mv -Tf "$APP/.current-new" "$APP/current"; }
 healthy() {
   local since="$1" pid t
-  for t in $(seq 1 90); do
+  for t in $(seq 1 "$HEALTH_POLLS"); do
     if journalctl -u "$UNIT" --since "$since" -o cat 2>/dev/null | grep -- "$UP" >/dev/null; then
-      pid=$(systemctl show -p MainPID --value "$UNIT"); sleep 15
+      pid=$(systemctl show -p MainPID --value "$UNIT"); sleep "$HEALTH_SETTLE"
       [ "$(systemctl is-active "$UNIT")" = active ] && [ "$(systemctl show -p MainPID --value "$UNIT")" = "$pid" ]
       return
     fi
     [ "$(systemctl is-failed "$UNIT")" = failed ] && return 1
-    sleep 2
+    sleep "$HEALTH_STEP"
   done
   return 1
 }
+
+DB_FILE=""
+DB_SNAP=""
+if [ "$restart" = 1 ]; then
+  snapshot_db
+fi
 switch "$sha"
 if [ "$restart" = 0 ]; then echo "$want" > "$TREEF"; note "$sha switched (no restart) prev=$prev $want"; say "switched; restart $UNIT to run it"; exit 0; fi
 since=$(date '+%Y-%m-%d %H:%M:%S')
@@ -142,11 +261,14 @@ fi
 journalctl -u "$UNIT" --since "$since" -o cat --no-pager 2>/dev/null | tail -n 30 >&2 || true
 if [ -n "$prev" ] && [ -d "$APP/releases/$prev" ]; then
   say "${sha:0:7} did not come up; rolling back to ${prev:0:7}" >&2
+  restore_db_snapshot
   pb="$APP/releases/$prev"; [ "$LAYOUT" = core ] && pb="$pb/core"
-  echo "$sha" > "$pb/ROLLBACK_FROM"; chgrp "$SVC_GROUP" "$pb/ROLLBACK_FROM"
+  echo "$sha" > "$pb/ROLLBACK_FROM"
+  [ "$(id -u)" != 0 ] || chgrp "$SVC_GROUP" "$pb/ROLLBACK_FROM"
   switch "$prev"; since=$(date '+%Y-%m-%d %H:%M:%S'); systemctl restart "$UNIT"
   if healthy "$since"; then note "$sha FAILED, rolled back to $prev $want"; else note "$sha FAILED, rollback to $prev also unhealthy $want"; fi
 else
+  restore_db_snapshot
   echo none > "$TREEF"
   note "$sha FAILED, nothing to roll back to $want"
 fi

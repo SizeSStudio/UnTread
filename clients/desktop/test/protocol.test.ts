@@ -48,4 +48,7 @@ test('CSP: connect-src gets the relay only after pairing (wss anywhere, ws loopb
   assert.match(buildCsp({ relayUrl: 'ws://relay.example/v1/peer', unsafeInlineStyle: true }), /connect-src 'self';/)
   assert.doesNotMatch(buildCsp({ unsafeInlineStyle: false }), /unsafe-inline/)
   assert.match(buildCsp({ unsafeInlineStyle: true }), /img-src 'self' data: blob:;/)
+  assert.match(buildCsp({ unsafeInlineStyle: true }), /frame-src ut-artifact: blob:;/)
+  assert.doesNotMatch(buildCsp({ unsafeInlineStyle: true }), /frame-src[^;]*https?:/)
+  assert.match(buildCsp({ unsafeInlineStyle: true, allowArtifactFrames: false }), /frame-src 'none';/)
 })

@@ -2,9 +2,9 @@
 // → proxy → inbox.recover → hub.sock (local node) → channels, timers, Sentinel, sources, triage → outbox, dispatcher →
 // api (read-only /api/v1 + event pump, W2b) → hub-admin.sock → the relay link (only when console.yaml relay.enabled)
 // → "hub up" → notices through the admin outlet. Shutdown is the reverse. push comes in W3.
-import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Server } from "node:net";
 import { PROTOCOL } from "../../protocol/version.ts";
@@ -14,7 +14,8 @@ import { openDb, type Db } from "./db/db.ts";
 import { home as homeOf, larkHomeEnv, type Home } from "./home.ts";
 import { log } from "./log.ts";
 import * as notify from "./notify.ts";
-import { backupConf, channelsConf, loadAll, useConfigDir } from "./config/load.ts";
+import { backupConf, channelsConf, loadAll, reposConf, specialistById, TIERS, useConfigDir, type Tier } from "./config/load.ts";
+import { resolveSpecialistInstructions } from "./config/specialists.ts";
 import { ensureAgentHome, ensureConfigRepo, seedNotice } from "./config/seed.ts";
 import { onConfigSaved } from "./config/write.ts";
 import { addDefaultJobs } from "./config/default-jobs.ts";
@@ -24,7 +25,7 @@ import { onSecretWritten } from "./secrets-edit.ts";
 import { redact, refreshKnown } from "./tools/redact.ts";
 import { setRedactor } from "./log.ts";
 import { Outbox, enqueue, parseOutlet, toOutlet } from "./outbox.ts";
-import { startProxy } from "./proxy.ts";
+import { issueToken, revokeRun, startProxy } from "./proxy.ts";
 import { NodeLink } from "./node-link.ts";
 import { Dispatcher } from "./dispatch.ts";
 import { createThreadAutoTitler } from "./api/auto-title.ts";
@@ -32,13 +33,18 @@ import { proxyCommitChecker } from "./commit-check.ts";
 import { HarnessRunner, harnessCommitChecker, harnessComplete } from "./runner/harness.ts";
 import { AgyTriagePool } from "./runner/agy-triage.ts";
 import { refreshAgyDetection } from "./runner/agy-acp.ts";
+import { clearSpecialistLanePolicy, setSpecialistLanePolicy } from "./runner/agy-permission.ts";
+import { promptFiles, systemPrompt, type SpecialistPromptInfo } from "./runner/prompt.ts";
 import { harnessConf } from "./config/load.ts";
 import type { Runner } from "./runner/types.ts";
 import { registerBuiltinTools } from "./tools/builtin.ts";
 import { createLocalKbTransport } from "./kb/local-transport.ts";
 import { registerKbTools, setKbNodes } from "./tools/kb.ts";
 import { registerTaskTools, setTaskRuntime } from "./tools/tasks.ts";
-import { allTools } from "./tools/registry.ts";
+import { allTools, toolsFor, toolsForSpecialist, WORK_SPECIALIST_FORBIDDEN_TOOLS, type SpecialistRunMeta, type ToolCtx } from "./tools/registry.ts";
+import { ArtifactService, registerArtifactTools, setArtifactRuntime } from "./artifacts/index.ts";
+import { startDiagnostics, type DiagnosticsRuntime } from "./diagnostics/index.ts";
+import { RoomService, registerRoomTools, setRoomRuntime, type RoomWakeContext, type RoomWakeResult } from "./rooms/index.ts";
 import { handleApprovalDeliverySettled, invalidateForOwnerMessage, submitApproval, sweepApprovals } from "./approvals.ts";
 import { kickInbox } from "./inbox.ts";
 import { setDb } from "./db/ambient.ts";
@@ -63,7 +69,7 @@ import { holdNotice, isQuiet } from "./import/quiet.ts";
 import { proxyComplete } from "./triage/complete.ts";
 import { runBackup } from "./backup.ts";
 import { nodeCheck } from "./check.ts";
-import { createApi, type Api } from "./api/index.ts";
+import { createApi, type Api, type WorkspaceRootSpec } from "./api/index.ts";
 import { Push, morningFacts, enqueue as pushEnqueue } from "./push/queue.ts";
 import { httpFcm } from "./push/fcm.ts";
 import { OWNER_LANE } from "./timers/schedule.ts";
@@ -82,6 +88,7 @@ import { nodeRoutes } from "./tasks/node-api.ts";
 import { nodeTools } from "./tasks/tools.ts";
 import { runSourceNow } from "./sources/index.ts";
 import { initProposals, review as improveReview, tick as improveTick } from "./improve/proposals.ts";
+import { learnedSection } from "./improve/learned.ts";
 import { runImprove, type ImproveJob } from "./improve/run.ts";
 import { proxyLlm } from "./improve/llm.ts";
 import { jobsConf } from "./config/load.ts";
@@ -114,6 +121,7 @@ export interface Hub {
   h: Home; db: Db; admin: Server; startedAt: number;
   proxy: import("node:http").Server; outbox: Outbox; node: NodeLink; dispatcher: Dispatcher; runner: Runner; api: Api;
   hubKey: HubKey; link: LinkService; nodes: NodeRegistry; tasks: TaskEngine;
+  diagnostics: DiagnosticsRuntime; rooms: RoomService; artifacts: ArtifactService;
   close(): Promise<void>;
 }
 
@@ -127,6 +135,8 @@ export interface BootOpts {
   lensCharts?: typeof chartFiles;
   /** tests hand `sbot import` fake Feishu readers and a fake model; the hub builds them from lark-cli, secrets and the proxy */
   importDeps?: (proxyBase: string) => import("./import/routes.ts").ImportCtx["deps"];
+  /** Optional read-only workspace roots exposed through `/api/v1/workspace/{files,file}`. */
+  workspaceRoots?: readonly WorkspaceRootSpec[];
 }
 
 /** A triage draft (triage.ts) filed as W1d's send approval: the only way it leaves, and only as me after I approve. */
@@ -380,10 +390,18 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
     loadSecrets(h.secrets, h.keys);
     refreshKnown();
     setRedactor(redact);
+    const diagnostics = startDiagnostics(h.root, { dbPath: h.db });
+    opened.push({ close: () => diagnostics.close({ clean: false }) });
     if (!allTools().length) registerBuiltinTools();
     registerLedgerTools();
     registerKbTools();
     registerTaskTools();
+    registerRoomTools();
+    registerArtifactTools();
+
+    const artifacts = new ArtifactService({ db, blobs: h.blobs });
+    setArtifactRuntime(artifacts);
+    opened.push({ close: () => setArtifactRuntime(undefined) });
 
     const outbox = new Outbox(db);
     outbox.onSettled((row, st, detail) => handleApprovalDeliverySettled(db, h.blobs, row, st, detail));
@@ -404,9 +422,173 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
     setKbNodes(kbTransport);
     opened.push({ close: () => { setKbNodes(undefined); kbTransport.close(); } });
     let pumpItem: ((run: string, lane: string, e: import("./runner/types.ts").ItemEvent) => void) | undefined;
-    const tasks = new TaskEngine({ db, h, nodes, onItem: (run, lane, e) => pumpItem?.(run, lane, e) });
+    let tasksRef: TaskEngine | undefined;
+    const wakeRoomParticipant = async (wakeCtx: RoomWakeContext): Promise<RoomWakeResult> => {
+      const { room, participant, trigger, briefing } = wakeCtx;
+      if (participant.kind === "node_agent") {
+        if (!tasksRef) {
+          return { text: "后台任务引擎尚未就绪，暂时无法派发节点智能体任务。" };
+        }
+        const dispatched = tasksRef.start({
+          goal: trigger.text,
+          context: briefing.text,
+          node: participant.node_id ?? room.node_id ?? undefined,
+          agent: participant.agent_type ?? undefined,
+          repo: room.repo ?? undefined,
+          room_id: room.id,
+          matter_id: room.matter_id ?? undefined,
+          origin_lane: `room:${room.id}`,
+          room_mentions: [room.steward_id],
+        });
+        const taskId = String(dispatched.id);
+        const taskStatus = String(dispatched.status);
+        return {
+          text: `已为 ${participant.label} 派发后台任务 ${taskId}（状态：${taskStatus}），执行完成后将自动回告本作战室。`,
+          meta: { task_id: taskId, status: taskStatus },
+        };
+      }
+
+      // `main` and `specialist` participants run strictly in work domain (§读5.1: zero personal/self data).
+      const roomLane = `room:${room.id}:${participant.agent_id}`;
+      const roomRunId = `rmr_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
+      let specialistMeta: SpecialistRunMeta | undefined;
+      let specialistPrompt: SpecialistPromptInfo | undefined;
+      let tier: Tier = "chat";
+      let specialistPolicySet = false;
+
+      if (participant.kind === "specialist") {
+        const spId = participant.specialist_id?.trim();
+        const sp = spId ? specialistById(spId) : undefined;
+        if (!sp || !sp.enabled) {
+          throw new Error(`专项幕僚「${spId ?? participant.label}」未启用或不存在，无法在作战室中唤醒`);
+        }
+        const resolved = resolveSpecialistInstructions(sp, h.agentHome);
+        specialistMeta = {
+          id: sp.id,
+          name: sp.name,
+          domain: "work",
+          readonly: sp.readonly,
+          mcp_servers: [...sp.mcp_servers],
+        };
+        specialistPrompt = {
+          id: sp.id,
+          name: sp.name,
+          description: sp.description,
+          instructions: resolved.text,
+          domain: "work",
+          readonly: sp.readonly,
+        };
+        if (sp.tier && TIERS.includes(sp.tier)) tier = sp.tier;
+        setSpecialistLanePolicy(roomLane, {
+          id: sp.id,
+          domain: "work",
+          readonly: sp.readonly,
+          allowedMcpIds: new Set(sp.mcp_servers),
+        });
+        specialistPolicySet = true;
+      }
+
+      const token = issueToken(db, { run_id: roomRunId, tier, requester: "room" });
+      wakeCtx.onSteer(async (steerBriefing, steerMessage) => {
+        await runner.steer(roomLane, steerBriefing, steerMessage.seq);
+      });
+
+      const turn = { channel: "client", surface: "room", lane: roomLane, src: "owner@client" };
+      const toolCtx: ToolCtx = {
+        db,
+        h,
+        run_id: roomRunId,
+        lane: roomLane,
+        src: "owner@client",
+        col: "typed",
+        turn,
+        node,
+        kbNodes: kbTransport,
+        tasks: tasksRef,
+        taskNodes: nodes,
+        replies: 0,
+        signal: wakeCtx.signal,
+        ...(specialistMeta ? { specialist: specialistMeta } : {}),
+      };
+      const tools = specialistMeta
+        ? toolsForSpecialist("typed", specialistMeta)
+        : toolsFor("typed").filter((t) => !WORK_SPECIALIST_FORBIDDEN_TOOLS.has(t.name));
+
+      try {
+        const res = await runner.run({
+          lane: roomLane,
+          role: "main",
+          tier,
+          session_ref: participant.session_ref ?? undefined,
+          system: systemPrompt({
+            files: promptFiles(h.agentHome, "typed", roomLane, { workOnly: true }),
+            turn,
+            src: "owner@client",
+            col: "typed",
+            lane: roomLane,
+            learned: learnedSection(db, { mine: true, personal: false }),
+            ...(specialistPrompt ? { specialist: specialistPrompt } : {}),
+          }),
+          input: briefing.text,
+          tools,
+          ctx: toolCtx,
+          token,
+          onItem: (e) => pumpItem?.(roomRunId, roomLane, e),
+          signal: wakeCtx.signal,
+        });
+        if (res.stop === "error" && res.error) {
+          throw new Error(res.error);
+        }
+        return {
+          text: (res.output || res.fullText || "").trim() || "（本轮无文本输出）",
+          ...(res.session_ref ? { session_ref: res.session_ref } : {}),
+        };
+      } finally {
+        if (specialistPolicySet) clearSpecialistLanePolicy(roomLane);
+        revokeRun(db, roomRunId);
+      }
+    };
+    const rooms = new RoomService({ db, onWakeParticipant: wakeRoomParticipant });
+    setRoomRuntime(rooms);
+    opened.push({ close: () => setRoomRuntime(undefined) });
+
+    const tasks = new TaskEngine({ db, h, nodes, rooms, onItem: (run, lane, e) => pumpItem?.(run, lane, e) });
+    tasksRef = tasks;
     setTaskRuntime({ tasks, nodes });
     opened.push({ close: () => setTaskRuntime(undefined) });
+
+    const resolveWorkspaceRoots = (): WorkspaceRootSpec[] => {
+      const list: WorkspaceRootSpec[] = [];
+      const seen = new Set<string>();
+      const addRoot = (id: string, label: string, dirPath: string) => {
+        const abs = resolve(dirPath);
+        if (seen.has(abs) || !existsSync(abs)) return;
+        try {
+          if (!statSync(abs).isDirectory()) return;
+        } catch {
+          return;
+        }
+        seen.add(abs);
+        list.push({ id, label, path: abs });
+      };
+      for (const spec of o.workspaceRoots ?? []) addRoot(spec.id, spec.label, spec.path);
+      const envRoots = (process.env.UT_WORKSPACE_ROOTS ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      envRoots.forEach((p, idx) => addRoot(`workspace-${idx + 1}`, basename(p) || `Workspace ${idx + 1}`, p));
+      try {
+        for (const [slug, spec] of Object.entries(reposConf())) {
+          if (typeof spec?.url === "string" && existsSync(spec.url)) {
+            addRoot(`repo:${slug}`, slug, spec.url);
+          }
+        }
+      } catch {
+        // repos.yaml optional
+      }
+      addRoot("agent-home", "Agent Home", h.agentHome);
+      return list;
+    };
     // the one role check (link/roles.ts) at the dispatcher's entry, for every transport
     // triage is started with the channels below; a redraft for one of its cards goes to it (approvals.requestRedraft)
     const side: { triage?: Triage; scheduler?: Scheduler } = {};
@@ -420,8 +602,16 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
     const push = new Push({ db, fcm: httpFcm(o.fcmFetch), replying: (l) => !!late.d?.activeRun(l) });
     const api = createApi({ push,
       db, blobs: h.blobs, home: h, hubSha: () => revision().sha, status: () => statusOf({ db, startedAt, hubKey, link }), authorize,
-      runs: { activeRun: (l) => late.d?.activeRun(l), stopLane: (l) => late.d?.stopLane(l) ?? false },
+      runs: {
+        activeRun: (l) => late.d?.activeRun(l),
+        stopLane: (l) => late.d?.stopLane(l) ?? false,
+        contextUsage: (l) => late.d?.contextUsage(l) ?? null,
+        compactLane: (l, ins) => late.d
+          ? late.d.compactLane(l, ins)
+          : Promise.resolve({ ok: false, compacted: false, message: "当前运行调度器尚未就绪" }),
+      },
       devices: link, redraftTriage, tasks, kbNodes: kbTransport,
+      rooms, artifacts, diagnostics, workspaceRoots: resolveWorkspaceRoots, startedAt, version: VERSION,
       node: nodeRoutes({ blobs: h.blobs, nodes, engine: tasks }),
       itself: {
         status: {
@@ -504,6 +694,7 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
 
     const hub: Hub = {
       h, db, startedAt, admin: undefined as unknown as Server, proxy, outbox, node, dispatcher, runner, api, hubKey, link, nodes, tasks,
+      diagnostics, rooms, artifacts,
       async close() {
         await Promise.all(link.links().map((l) => l.close()));
         tasks.stopLoop();
@@ -519,6 +710,8 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
         await outbox.idle();
         feishuAuthFlows.closeAll();
         await stopSide();
+        setRoomRuntime(undefined);
+        setArtifactRuntime(undefined);
         setTaskRuntime(undefined);
         setKbNodes(undefined);
         kbTransport.close();
@@ -527,6 +720,7 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
         await new Promise<void>((res) => proxy.close(() => res()));
         proxy.closeAllConnections?.();
         await new Promise<void>((res) => hub.admin.close(() => res()));
+        diagnostics.close({ clean: true });
         db.close();
       },
     };

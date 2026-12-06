@@ -24,13 +24,19 @@ export function relayOrigin(relayUrl: string | null | undefined): string | null 
   return null
 }
 
-export type CspOptions = { relayUrl?: string | null; relayHost?: string | null; unsafeInlineStyle: boolean }
+export type CspOptions = {
+  relayUrl?: string | null
+  relayHost?: string | null
+  unsafeInlineStyle: boolean
+  allowArtifactFrames?: boolean
+}
 
 // CSP 由响应头给，不写在 HTML 里（T33）。relay 地址来自主进程存的配对信息，包里没有实例地址。
 export function buildCsp(o: CspOptions): string {
   const connect = ["'self'"]
   const origin = o.relayUrl ? relayOrigin(o.relayUrl) : (o.relayHost ? `wss://${o.relayHost}` : null)
   if (origin) connect.push(origin)
+  const frameSrc = o.allowArtifactFrames === false ? "frame-src 'none'" : 'frame-src ut-artifact: blob:'
   return [
     "default-src 'self'",
     "script-src 'self'",
@@ -38,7 +44,7 @@ export function buildCsp(o: CspOptions): string {
     "img-src 'self' data: blob:",
     "media-src 'none'",
     "object-src 'none'",
-    "frame-src 'none'",
+    frameSrc,
     `connect-src ${connect.join(' ')}`,
     "base-uri 'none'",
     "form-action 'none'",

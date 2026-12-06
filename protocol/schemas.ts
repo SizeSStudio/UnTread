@@ -22,6 +22,10 @@ import * as traces from "./api/traces.ts";
 import * as localImage from "./api/local-image.ts";
 import * as localFile from "./api/local-file.ts";
 import * as plan from "./plan.ts";
+import * as rooms from "./api/rooms.ts";
+import * as artifacts from "./api/artifacts.ts";
+import * as search from "./api/search.ts";
+import * as diagnostics from "./api/diagnostics.ts";
 
 /** Every exported zod schema of a W5+ route file, as `<prefix>.<ExportName>`: renaming an export counts as removing it. */
 function exported(prefix: string, mod: Record<string, unknown>): Record<string, z.ZodType> {
@@ -70,6 +74,8 @@ export const SCHEMAS: Record<string, z.ZodType> = {
   "api.tasks.start": tasks.TaskStart, "api.tasks.start.res": tasks.TaskStartRes,
   "api.tasks.steer": tasks.TaskSteer, "api.tasks.steer.res": tasks.TaskSteerRes,
   "api.tasks.move": tasks.TaskMove, "api.tasks.action.res": tasks.TaskActionRes,
+  "api.tasks.dep": tasks.TaskDep, "api.tasks.patch": tasks.TaskPatchReq,
+  "api.tasks.watch": tasks.TaskWatchReq, "api.tasks.watch.res": tasks.TaskWatchRes,
   "api.worktrees.cleanup": tasks.WorktreeCleanupReq, "api.worktrees.cleanup.res": tasks.WorktreeCleanupRes,
   "node.agent_event": nv1.AgentEvent, "node.event": nv1.NodeEvent,
   "node.task_events": nv1.TaskEvents, "node.task_events.res": nv1.TaskEventsRes,
@@ -93,6 +99,11 @@ export const SCHEMAS: Record<string, z.ZodType> = {
   ...exported("api.traces", traces),
   ...exported("api.local_image", localImage),
   ...exported("api.local_file", localFile),
+  // v0.27: War Rooms, HTML Artifacts/Widgets, Global Search/Workspace, Diagnostics/MCP Test/Compaction
+  ...exported("api.rooms", rooms),
+  ...exported("api.artifacts", artifacts),
+  ...exported("api.search", search),
+  ...exported("api.diagnostics", diagnostics),
 };
 
 /** Routes implemented so far ("METHOD path"). 02's table is the plan; this is what exists. */
@@ -117,11 +128,13 @@ export const ROUTES: readonly string[] = [
   "POST /api/v1/presence", "POST /api/v1/reads", "PUT /api/v1/devices/self/push-token", "PUT /api/v1/ease",
   // W4a: task and node reads; task writes (W3a write layer, client_ops)
   "GET /api/v1/tasks", "GET /api/v1/tasks/:id", "GET /api/v1/nodes",
-  "POST /api/v1/tasks", "POST /api/v1/tasks/:id/steer", "POST /api/v1/tasks/:id/stop",
+  "POST /api/v1/tasks", "PATCH /api/v1/tasks/:id", "POST /api/v1/tasks/:id/watch",
+  "POST /api/v1/tasks/:id/steer", "POST /api/v1/tasks/:id/stop",
   "POST /api/v1/tasks/:id/cancel", "POST /api/v1/tasks/:id/move", "POST /api/v1/nodes/:id/worktrees/cleanup",
   // W5a: 读参觉改 (ledgers)
   "GET /api/v1/morning",
-  "GET /api/v1/matters", "GET /api/v1/matters/:id", "POST /api/v1/matters/:id/regroup", "POST /api/v1/matter-ops/:id/undo",
+  "GET /api/v1/matters", "GET /api/v1/matters/:id", "POST /api/v1/matters/:id/regroup", "PATCH /api/v1/matters/:id/stage",
+  "POST /api/v1/matter-ops/:id/undo",
   // #160: a matter (mainline or 子事) opened by hand
   "POST /api/v1/matters",
   // #107: matter ↔ KB entity, one timeline per matter / project
@@ -155,6 +168,7 @@ export const ROUTES: readonly string[] = [
   "GET /api/v1/dream", "GET /api/v1/health",
   "GET /api/v1/memory/log", "GET /api/v1/memory/pages", "GET /api/v1/memory/page", "GET /api/v1/memory/search",
   "GET /api/v1/memory/kb-status", "GET /api/v1/memory/kb-query", "POST /api/v1/memory/kb-query",
+  "GET /api/v1/memory/kb-board", "POST /api/v1/memory/kb-claim-stage",
   "GET /api/v1/memory/commits/:sha", "POST /api/v1/memory/rollback",
   "GET /api/v1/models", "POST /api/v1/models/probe", "PUT /api/v1/models/:tier",
   "GET /api/v1/groups", "POST /api/v1/groups/:id",
@@ -168,6 +182,19 @@ export const ROUTES: readonly string[] = [
   "POST /api/v1/connectors/feishu/groups/review",
   "POST /api/v1/connectors/feishu/qr/start",
   "GET /api/v1/connectors/feishu/qr/:id", "POST /api/v1/connectors/feishu/qr/:id/apply",
+  // v0.27: Multi-Agent War Rooms (work domain)
+  "GET /api/v1/rooms", "POST /api/v1/rooms", "GET /api/v1/rooms/:id", "PATCH /api/v1/rooms/:id",
+  "POST /api/v1/rooms/:id/members", "DELETE /api/v1/rooms/:id/members/:agentId",
+  "GET /api/v1/rooms/:id/messages", "POST /api/v1/rooms/:id/messages",
+  // v0.27: In-App HTML Artifacts & Inline Widgets
+  "GET /api/v1/artifacts", "POST /api/v1/artifacts", "GET /api/v1/artifacts/:id", "PATCH /api/v1/artifacts/:id",
+  "GET /api/v1/artifacts/:id/bundle",
+  // v0.27: Global Full-Text Search & Read-Only Workspace Files
+  "GET /api/v1/search", "GET /api/v1/workspace/files", "GET /api/v1/workspace/file",
+  // v0.27: Diagnostics, MCP Test & Thread Context Compaction
+  "GET /api/v1/diagnostics/overview", "GET /api/v1/diagnostics/logs", "GET /api/v1/diagnostics/problems",
+  "POST /api/v1/diagnostics/bundle", "POST /api/v1/mcp/test",
+  "GET /api/v1/threads/:id/context", "POST /api/v1/threads/:id/compact",
   // /node/v1: node → hub (served by the hub), then hub → node (served by the node, W4b)
   "POST /node/v1/hello", "POST /node/v1/status",
   "POST /node/v1/tasks/:id/events", "POST /node/v1/permissions", "POST /node/v1/tool-calls", "POST /node/v1/blobs",
