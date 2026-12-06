@@ -20,6 +20,7 @@ type Peer = {
   replied: boolean;              // the hub has sent its first DATA for this sid
   tokens: number; refilled: number;  // device → hub byte bucket
   overSince: number;             // when its send buffer went over peer_buffer_max (0 = it isn't)
+  pausedSince: number;           // when backpressure paused reading from this peer (0 = not paused)
   inBytes: number; outBytes: number; alive: boolean;
 };
 type HubConn = { ws: WebSocket; pk: string; peers: Map<number, Peer>; nextSid: number; paused: boolean; alive: boolean };
@@ -180,7 +181,7 @@ export async function startRelay(initial: RelayConf, log: Log = jsonLog): Promis
     const now = Date.now();
     const p: Peer = {
       ws, sid, ip, ipm: maskIp(ip), opened: now, replied: false, tokens: L().session_burst_bytes, refilled: now,
-      overSince: 0, inBytes: 0, outBytes: 0, alive: true,
+      overSince: 0, pausedSince: hub.paused ? now : 0, inBytes: 0, outBytes: 0, alive: true,
     };
     hub.peers.set(sid, p);
     if (hub.paused) ws.pause();
@@ -233,6 +234,7 @@ export async function startRelay(initial: RelayConf, log: Log = jsonLog): Promis
   // one readable place instead of spreading timers over every message.
   const tick = setInterval(() => {
     const now = Date.now(), l = L();
+    const maxPauseMs = Math.max(l.ping_s * 4, l.peer_buffer_s * 4) * 1000;
     for (const hub of hubs.values()) {
       // the hub's WS is backed up: stop reading from every device of this hub until it drains
       hub.paused = hub.ws.bufferedAmount > l.hub_buffer_max;
@@ -240,13 +242,16 @@ export async function startRelay(initial: RelayConf, log: Log = jsonLog): Promis
         p.tokens = Math.min(l.session_burst_bytes, p.tokens + ((now - p.refilled) / 1000) * l.session_bytes_per_s);
         p.refilled = now;
         const hold = hub.paused || p.tokens < 0;
-        if (hold && !p.ws.isPaused) p.ws.pause();
-        else if (!hold && p.ws.isPaused) p.ws.resume();
+        if (hold && !p.ws.isPaused) { p.ws.pause(); p.pausedSince = now; }
+        else if (!hold && p.ws.isPaused) { p.ws.resume(); p.pausedSince = 0; p.alive = true; }
         if (!p.replied && now - p.opened > l.first_reply_ms) { dropPeer(hub, p, C_TIMEOUT, "timeout", true); continue; }
         if (p.ws.bufferedAmount > l.peer_buffer_max) {
           p.overSince ||= now;
-          if (now - p.overSince > l.peer_buffer_s * 1000) dropPeer(hub, p, C_SLOW, "slow", true, true);
+          if (now - p.overSince > l.peer_buffer_s * 1000) { dropPeer(hub, p, C_SLOW, "slow", true, true); continue; }
         } else p.overSince = 0;
+        if (p.ws.isPaused && p.pausedSince && now - p.pausedSince > maxPauseMs) {
+          dropPeer(hub, p, C_SLOW, "slow", true, true);
+        }
       }
     }
   }, 250);
@@ -256,6 +261,8 @@ export async function startRelay(initial: RelayConf, log: Log = jsonLog): Promis
       if (!hub.alive) { hub.ws.terminate(); continue; }
       hub.alive = false; hub.ws.ping();
       for (const p of [...hub.peers.values()]) {
+        // When relay backpressure paused reading from this peer, pong frames cannot be read; don't falsely kill it.
+        if (p.ws.isPaused) { p.alive = true; continue; }
         if (!p.alive) { p.ws.terminate(); continue; }
         p.alive = false; p.ws.ping();
       }

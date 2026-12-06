@@ -175,7 +175,7 @@ export class Session implements Conn, NodePeer {
       const onAbort = () => { done(); this.send({ t: "cancel", id }); reject(new Error("已停下")); };
       if (o.signal?.aborted) return reject(new Error("已停下"));
       o.signal?.addEventListener("abort", onAbort, { once: true });
-      if (o.timeoutMs) { timer = setTimeout(() => { done(); reject(new Error("节点没回应")); }, o.timeoutMs); timer.unref(); }
+      if (o.timeoutMs) { timer = setTimeout(() => { done(); this.send({ t: "cancel", id }); reject(new Error("节点没回应")); }, o.timeoutMs); timer.unref(); }
       this.#pending.set(id, { resolve: (r) => { done(); resolve(r); }, reject: (e) => { done(); reject(e); } });
       this.send({ t: "req", id, method, path, ...(body === undefined ? {} : { body }) });
     });
@@ -186,7 +186,19 @@ export class Session implements Conn, NodePeer {
   /** One application frame to the device (split into Noise messages as needed). Never throws (Conn). */
   send(f: Frame) {
     if (this.state !== "open" || !this.#t) return;
-    for (const piece of this.#t.seal(new TextEncoder().encode(encodeFrame(f)))) this.#d.send(piece);
+    let pieces: Uint8Array[];
+    try {
+      pieces = this.#t.seal(new TextEncoder().encode(encodeFrame(f)));
+    } catch (e) {
+      log("link", "send failed", {
+        device: this.who?.device_id?.slice(0, 8),
+        t: f.t,
+        err: String((e as Error)?.message ?? e).slice(0, 120),
+      });
+      this.close(C_PROTOCOL, "protocol");
+      return;
+    }
+    for (const piece of pieces) this.#d.send(piece);
   }
 
   #fail() { this.close(C_AUTH, "auth"); }

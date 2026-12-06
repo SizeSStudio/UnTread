@@ -227,3 +227,49 @@ test("backpressure: a device that doesn't read is closed (4429); a backed-up hub
     fast.ws.close(); h.ws.close();
   } finally { await r.close(); }
 });
+
+test("backpressure-paused peer is not falsely killed for missing pong and resumes cleanly", async () => {
+  const { r, base } = await relay({ ping_s: 0.12, session_burst_bytes: 512, session_bytes_per_s: 4096, peer_buffer_s: 2 });
+  try {
+    const h = await hubConn(base);
+    await until(() => r.stats().hubs === 1);
+    const p = await peerConn(base);
+    await until(() => h.msgs.length === 1);
+    const sid = envs(h)[0]!.sid;
+    // Hub replies once so first_reply_ms is satisfied.
+    h.ws.send(encodeEnvelope(DATA, sid, new Uint8Array([1, 2, 3])));
+    await until(() => p.msgs.length === 1);
+    // Burst sends tokens negative (~ -3584 bytes -> paused ~0.9s across >6 ping_s ticks).
+    p.ws.send(Buffer.alloc(4096, 0x41));
+    await until(() => r.stats().paused === 1, 2000, "peer paused by token bucket");
+    // Wait across multiple ping_s periods while paused.
+    await new Promise((res) => setTimeout(res, 500));
+    assert.equal(r.stats().peers, 1, "healthy paused peer survived ping ticks");
+    // Wait for token bucket to refill and peer to resume.
+    await until(() => r.stats().paused === 0, 4000, "peer resumed after token refill");
+    assert.equal(r.stats().peers, 1);
+    // Verify traffic still flows after resume.
+    p.ws.send(Buffer.from([9, 8, 7]));
+    await until(() => envs(h).some((e) => e.type === DATA && e.sid === sid && e.payload.length === 3), 2000, "post-resume data delivered");
+    p.ws.close(); h.ws.close();
+  } finally { await r.close(); }
+});
+
+test("prolonged backpressure pause beyond grace bound still evicts peer with 4429", async () => {
+  const { r, base } = await relay({ ping_s: 0.1, peer_buffer_s: 0.15, session_burst_bytes: 512, session_bytes_per_s: 256 });
+  try {
+    const h = await hubConn(base);
+    await until(() => r.stats().hubs === 1);
+    const p = await peerConn(base);
+    await until(() => h.msgs.length === 1);
+    const sid = envs(h)[0]!.sid;
+    h.ws.send(encodeEnvelope(DATA, sid, new Uint8Array([1])));
+    await until(() => p.msgs.length === 1);
+    // Burst pushes tokens so negative (~ -9488 at 256 B/s -> ~37s) that pause exceeds maxPauseMs (~600ms).
+    p.ws.send(Buffer.alloc(10_000, 0x42));
+    await until(() => r.stats().paused === 1, 2000, "peer paused");
+    await until(() => envs(h).some((e) => e.type === CLOSE && e.sid === sid && (readJsonPayload(e.payload) as { code: number }).code === 4429), 4000, "prolonged pause evicted with 4429");
+    h.ws.close();
+  } finally { await r.close(); }
+});
+

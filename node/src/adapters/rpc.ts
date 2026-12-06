@@ -37,10 +37,27 @@ export function spawnAgent(cmd: string, args: string[], o: { cwd: string; env: R
   return { proc, exited, stderrTail: () => tail };
 }
 
-/** Kill the process group, quietly. */
-export function killTree(proc: ChildProcess | undefined, sig: NodeJS.Signals = "SIGTERM") {
-  if (!proc?.pid || proc.exitCode !== null) return;
-  try { if (process.platform !== "win32") process.kill(-proc.pid, sig); else proc.kill(sig); } catch { try { proc.kill(sig); } catch { /* gone */ } }
+export const KILL_GRACE_MS = 5_000;
+
+function sendSignal(proc: ChildProcess, sig: NodeJS.Signals) {
+  if (!proc.pid) return;
+  try { if (process.platform !== "win32") process.kill(-proc.pid, sig); else proc.kill(sig); }
+  catch { try { proc.kill(sig); } catch { /* gone */ } }
+}
+
+/** Kill the process group, quietly; escalates SIGTERM → SIGKILL after graceMs if still alive. */
+export function killTree(proc: ChildProcess | undefined, sig: NodeJS.Signals = "SIGTERM", graceMs = KILL_GRACE_MS) {
+  if (!proc?.pid || proc.exitCode !== null || proc.signalCode !== null) return;
+  sendSignal(proc, sig);
+  if (sig === "SIGKILL" || graceMs <= 0) return;
+  const onExit = () => clearTimeout(timer);
+  const timer = setTimeout(() => {
+    proc.off("exit", onExit);
+    if (proc.exitCode !== null || proc.signalCode !== null) return;
+    sendSignal(proc, "SIGKILL");
+  }, graceMs);
+  timer.unref();
+  proc.once("exit", onExit);
 }
 
 /**
