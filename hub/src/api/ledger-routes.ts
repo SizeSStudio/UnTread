@@ -11,7 +11,7 @@ import type { z } from "zod";
 import {
   BodyConfirmReq, BodyNoteReq, BodyQuery, BodySyncDaysReq, BodySyncReq, BodyUploadReq, CitiesQuery, CrosscheckCreateReq, CrosscheckRevisitReq, CrosschecksQuery,
   DismissalsQuery, DismissReq, EventPatchReq, EventsQuery, GraphPathQuery, GraphQuery, ImportApplyReq, ImportPreviewReq, LensPreviewReq,
-  MatterCreateReq, MatterRegroupReq, MattersQuery, MatterStageReq, MirrorFeedbackReq, MorningQuery, NoteReq, OutlooksQuery, PersonMergeReq, PersonPatchReq, PersonSplitReq,
+  MatterCreateReq, MatterRegroupReq, MatterReviewReq, MattersQuery, MatterStageReq, MirrorFeedbackReq, MorningQuery, NoteReq, OutlooksQuery, PersonMergeReq, PersonPatchReq, PersonSplitReq,
   PersonsQuery, ReadingAskReq, ReadingsQuery, RelationActReq, RelationReq, ReviewsQuery, RevisitReq, SelfItemCreateReq,
   SelfItemPatchReq, SelfItemsQuery, SelfMarkReq, SelfPagePutReq, SelfPageQuery, SelfPageRollbackReq, SuggestionActReq, SuggestionsQuery,
   TidyActReq, TidyRunReq, TimelineQuery, TopicLinkReq, TopicQuery, TopicsQuery,
@@ -22,28 +22,29 @@ import type { Req } from "../../../protocol/frames.ts";
 import type { Db, Row } from "../db/db.ts";
 import { SHICHEN_OPTIONS, birthIssues, birthReady, resolveCity, resolveShichen, searchCities, type Birth } from "../config/birth.ts";
 import { selfLensConf } from "../config/load.ts";
-import { ConfigError } from "../config/write.ts";
+import { ConfigError, NeedAck } from "../config/write.ts";
 import { home } from "../home.ts";
+import { kickInbox } from "../inbox.ts";
 import { BodyError, addBodyNote, bodyList, bodySync, confirmBody, deleteBody, setBodySync, syncDays, uploadChunk } from "../ledgers/body.ts";
 import { CrosscheckError, createSideBySideCrosscheck, crosschecksList, disagreements, revisitCrosscheck } from "../ledgers/crosscheck.ts";
 import { eventsQuery, normTopic, topicCandidates } from "../ledgers/events.ts";
 import { addRelation, circleView, egoView, mergePersons, pathBetween, peopleList, personDetail, rebuildGraph, setPerson, setRelation, splitAlias } from "../ledgers/graph.ts";
 import { applyImport, importsList, previewImport, promptText, undoImport } from "../ledgers/imports.ts";
 import {
-  addNote, createSelfItem, dateMs, deleteSelfItem, editSelfItem, listSelfItems, markSelfItem, renderSelf, revisitOutlook, timeline, today,
+  addNote, createSelfItem, dateMs, deleteSelfItem, editSelfItem, listSelfItems, markSelfItem, renderSelf, revisitOutlook, submitReview, timeline, today,
 } from "../ledgers/life.ts";
 import { attachMatters, closeMatter, createMainline, createMatter, detachMatter, eventAction, mergeMatters, pauseMatter, renameMatter, resumeMatter, topicToMatter, undoOp, type Actor } from "../ledgers/matter-ops.ts";
 import { OPEN_MATTER, familyIds } from "../ledgers/matters.ts";
 import { morningView } from "../ledgers/morning.ts";
-import { openReviews } from "../ledgers/reflect.ts";
+import { openReviews, queueMatterReview } from "../ledgers/reflect.ts";
 import {
   PageConflict, profileForm, rollbackProfile, rollbackSelfPage, saveProfileForm, selfCharts, selfPage, selfPageHistory, selfPages, writeSelfPage,
 } from "../ledgers/self.ts";
 import { SuggestError, actOnSuggestion, dismiss, dismissalView, dismissalsList, liftDismissal, suggestionsList } from "../ledgers/suggest.ts";
 import { TidyError, actOnTidy, runTidy, tidyWaiting, undoTidy } from "../ledgers/tidy.ts";
 import { ChartError, computeLensChart } from "../lens/chart.ts";
-import { buildBaziChart, buildFirstImpressionMirror, buildZiweiChart, interpretChart, type ChartData } from "../lens/engines/index.ts";
-import { CAST_METHODS, LENSES, LensRefused, lensExecutorStatus, lensList, periodFor, requestReading, revisitReading } from "../lens/lens.ts";
+import { buildBaziChart, buildFirstImpressionMirror, buildMirrorGuidance, buildZiweiChart, interpretChart, type ChartData, type MirrorFeedbackInput } from "../lens/engines/index.ts";
+import { CAST_METHODS, LENSES, LensRefused, kickLens, lensExecutorStatus, lensList, periodFor, requestReading, revisitReading } from "../lens/lens.ts";
 import type { Caller } from "./authz.ts";
 import {
   bodyView, crosscheckView, eventView, matterOpView, matterView, noteView, outlookView, readingView, reviewView,
@@ -191,11 +192,88 @@ export function ledgerRoutes(d: { db: Db; blobs: string }): LedgerRoute[] {
 
     { method: "POST", path: "/api/v1/matters", fn: write("matter.create", (req, c) => {
       const b = parse(MatterCreateReq, req.body);
-      if (!b) return bad("body: { title, parent_id?, domain?: work|personal, why? }");
+      if (!b) return bad("body: { title, parent_id?, domain?: work|personal, why?, close_condition?, intention?, direction? }");
       if (b.parent_id != null && !matterRow(b.parent_id)) return bad("没有这件事", 404);
-      const r = createMatter({ title: b.title, domain: b.domain, parentId: b.parent_id }, actor(c, b.why));
+      const r = createMatter(
+        {
+          title: b.title,
+          domain: b.domain,
+          parentId: b.parent_id,
+          closeCondition: b.close_condition,
+          intention: b.intention,
+          direction: b.direction,
+        },
+        actor(c, b.why),
+      );
       const after = matterRow(r.id), o = opRow(r.op);
       return { status: 200, body: { matter: after ? matterView(db, after) : null, op: o ? matterOpView(o) : null } };
+    }) },
+
+    // Guided matter closure review (事收, owner-only §读5.1)
+    { method: "POST", path: `/api/v1/matters/${ID}/review`, fn: write("matter.review", (req, c, m) => {
+      const b = parse(MatterReviewReq, req.body);
+      if (!b) return bad("body: { status?: done|dropped|parked, owner_words?, feeling?, facts?, queue_chat? }");
+      const id = idOf(m), cur = matterRow(id);
+      if (!cur) return bad("没有这件事", 404);
+      const curStatus = String(cur.status);
+      if (curStatus === "merged") return bad("已合并的事项不能复盘", 409);
+
+      const targetStatus = b.status ?? "done";
+      const ownerWordsRaw = b.owner_words?.trim() ?? "";
+      const feelingRaw = b.feeling?.trim() ?? "";
+      const isOpen = ["open", "active", "paused", "closing"].includes(curStatus);
+
+      if (targetStatus === "parked") {
+        if (["open", "active", "closing"].includes(curStatus)) {
+          pauseMatter(id, actor(c, feelingRaw || ownerWordsRaw || undefined));
+        }
+      } else if (isOpen) {
+        closeMatter(id, targetStatus, actor(c));
+      }
+
+      let reviewId: number | undefined;
+      if (ownerWordsRaw || feelingRaw) {
+        const words: string[] = [];
+        if (ownerWordsRaw) {
+          for (const line of ownerWordsRaw.split(/\n+/).map((s) => s.trim()).filter(Boolean)) words.push(line);
+        }
+        if (feelingRaw) {
+          words.push(ownerWordsRaw ? `感受：${feelingRaw}` : feelingRaw);
+        }
+        const facts = b.facts?.trim() || `事 #${id}「${String(cur.title ?? "")}」（状态：${targetStatus}${cur.close_condition ? `；原定收的条件：${cur.close_condition}` : ""}）`;
+        const rv = submitReview({
+          kind: "matter",
+          period: `matter:${id}`,
+          matterId: id,
+          facts,
+          ownerWords: words,
+          noticings: [],
+          questions: [],
+          runId: `owner:${who(c)}:${Date.now().toString(36)}`,
+        });
+        reviewId = rv.id;
+        if (targetStatus === "parked") {
+          db.run("UPDATE matters SET status = 'paused', paused_at = COALESCE(paused_at, ?) WHERE id = ?", Date.now(), id);
+        }
+        db.emit("matter", id);
+      }
+
+      let queuedChat = false;
+      if (b.queue_chat === true) {
+        queueMatterReview(id);
+        queuedChat = true;
+      }
+
+      return {
+        status: 200,
+        body: {
+          ok: true,
+          matter_id: String(id),
+          ...(reviewId !== undefined ? { review_id: reviewId } : {}),
+          ...(queuedChat ? { queued_chat: true } : {}),
+        },
+        ...(queuedChat ? { after: () => { kickInbox(); } } : {}),
+      };
     }) },
 
     { method: "POST", path: `/api/v1/matters/${ID}/regroup`, fn: write("matter.regroup", (req, c, m) => {
@@ -618,7 +696,12 @@ export function ledgerRoutes(d: { db: Db; blobs: string }): LedgerRoute[] {
     { method: "PUT", path: "/api/v1/self/profile", fn: writeAsync("self_profile.put", async (req, c) => {
       const b = parse(FormSaveReq, req.body);
       if (!b) return bad("body: { values, hash, ack? }");
-      try { return { status: 200, body: await saveProfileForm(db, { values: b.values, hash: b.hash }, { source: "console", actor: via(c) }) }; } catch (e) {
+      try {
+        const res = await saveProfileForm(db, { values: b.values, hash: b.hash, ack: b.ack ?? [] }, { source: "console", actor: via(c) });
+        if (res.changed) void kickLens();
+        return { status: 200, body: res };
+      } catch (e) {
+        if (e instanceof NeedAck) return { status: 409, body: { error: e.message, need_ack: e.need } };
         // stale: the hash it is at now, so the client can show what changed (ConfigRefused)
         if (e instanceof ConfigError && e.status === 409) return { status: 409, body: { error: e.message, hash: (await profileForm()).hash } };
         throw e;
@@ -626,9 +709,18 @@ export function ledgerRoutes(d: { db: Db; blobs: string }): LedgerRoute[] {
     }) },
 
     { method: "POST", path: "/api/v1/self/profile/rollback", fn: writeAsync("self_profile.rollback", async (req, c) => {
-      const sha = (req.body as { sha?: unknown } | undefined)?.sha;
-      if (typeof sha !== "string") return bad("body: { sha }");
-      return { status: 200, body: await rollbackProfile(db, sha, { source: "console", actor: via(c) }) };
+      const body = req.body as { sha?: unknown; ack?: unknown } | undefined;
+      const sha = body?.sha;
+      if (typeof sha !== "string") return bad("body: { sha, ack? }");
+      const ack = Array.isArray(body?.ack) ? body.ack.filter((x): x is string => typeof x === "string") : [];
+      try {
+        const res = await rollbackProfile(db, sha, { source: "console", actor: via(c), ack });
+        if (res.changed) void kickLens();
+        return { status: 200, body: res };
+      } catch (e) {
+        if (e instanceof NeedAck) return { status: 409, body: { error: e.message, need_ack: e.need } };
+        throw e;
+      }
     }) },
 
     { method: "GET", path: "/api/v1/lenses", fn: read(() => {
@@ -750,6 +842,12 @@ export function ledgerRoutes(d: { db: Db; blobs: string }): LedgerRoute[] {
         const fb = fbById.get(h.id);
         return fb ? { ...h, feedback: fb.feedback, ...(fb.owner_note ? { owner_note: fb.owner_note } : {}) } : h;
       });
+      const feedbackList: MirrorFeedbackInput[] = [...fbById.entries()].map(([hid, fb]) => ({
+        hypothesis_id: hid,
+        feeling: fb.feedback,
+        ...(fb.owner_note ? { owner_note: fb.owner_note } : {}),
+      }));
+      const guidance = buildMirrorGuidance(baziOut.chartData, ziweiOut.chartData, hypotheses, feedbackList, now);
       const latestNatal = row("SELECT id FROM readings WHERE lens IN ('bazi','ziwei') AND method = 'natal' AND status = 'done' ORDER BY id DESC LIMIT 1");
       return {
         status: 200,
@@ -761,6 +859,8 @@ export function ledgerRoutes(d: { db: Db; blobs: string }): LedgerRoute[] {
           intro: "以下是根据你的出生信息，用八字与紫微合看生成的三段初识观察。只当一面镜子，贴或不贴都由你自己说了算。",
           ...(latestNatal ? { reading_id: String(latestNatal.id) } : {}),
           voice_ready: voiceReady,
+          voice_suggestion: guidance.voice_suggestion,
+          practice_suggestion: guidance.practice_suggestion,
         },
       };
     }) },

@@ -2,9 +2,23 @@
 // validated against these before it is written. Unknown keys pass through, so a newer file never breaks an older hub.
 // Changing a key = change this file, form-specs.ts and widening.ts in the same PR; hub/test/config.test.ts fails when
 // the schema and the form drift apart in either direction.
+import { isIP } from "node:net";
 import { z } from "zod";
 import { birthIssues } from "./birth.ts";
 import { SPECIALIST_DOMAINS, SPECIALIST_ID_RE, SPECIALIST_TIERS, validateSpecialistInstructions } from "./specialists.ts";
+
+/** Synchronous loopback-only http:// check for models.yaml local_lens.base_url (zero external egress, §参3). */
+function localLensUrlError(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let u: URL;
+  try { u = new URL(trimmed); } catch { return "本地回环端点 URL 格式无效"; }
+  if (u.protocol !== "http:") return "本地回环端点仅允许 http:// 回环地址（禁止 https 或其他协议）";
+  if (u.username || u.password) return "本地回环端点 URL 严禁包含用户名或密码";
+  const bare = u.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (bare === "localhost" || bare === "::1" || (isIP(bare) === 4 && bare.startsWith("127."))) return null;
+  return "本地回环端点仅允许 localhost、127.x.x.x 或 [::1]，禁止外网或局域网地址";
+}
 
 const price = z.object({ in: z.number().min(0), out: z.number().min(0), cache_read: z.number().min(0).optional(), cache_write: z.number().min(0).optional() });
 const tier = z.object({
@@ -79,6 +93,11 @@ export const DEFAULTS = {
     executors: {
       worker: "auto" as (typeof EXECUTOR_CHOICES)[number],
       lens: "auto" as (typeof EXECUTOR_CHOICES)[number],
+    },
+    local_lens: {
+      enabled: false,
+      base_url: "",
+      model: "",
     },
   },
   dream: { max_delete: 0.2, max_add: 6, archive_days: 90 },
@@ -166,6 +185,16 @@ export const SCHEMAS: Record<string, z.ZodType> = {
       worker: z.enum(EXECUTOR_CHOICES).optional(),
       lens: z.enum(EXECUTOR_CHOICES).optional(),
     }).passthrough().optional(),
+    local_lens: z.object({
+      enabled: z.boolean().optional(),
+      base_url: z.string().optional(),
+      model: z.string().optional(),
+    }).passthrough().superRefine((ll, ctx) => {
+      if (ll.base_url) {
+        const err = localLensUrlError(ll.base_url);
+        if (err) ctx.addIssue({ code: "custom", path: ["base_url"], message: err });
+      }
+    }).optional(),
     endpoints: z.record(z.string(), z.object({ base_url: z.string().min(1), auth: z.enum(["bearer", "x-api-key"]), key_ref: secretName }).passthrough()).optional(),
     tiers: z.object({ chat: tier.optional(), work: tier.optional(), light: tier.optional(), expert: tier.optional(), bulk: tier.optional() }).passthrough().optional(),
     // R7: both are alert lines now; nothing is refused when they are reached
@@ -263,6 +292,8 @@ export const SCHEMAS: Record<string, z.ZodType> = {
       enabled: z.boolean().optional(),
       profile: z.object({ cast: z.enum(["dayan", "coins", "time", "random"]).optional(), notes: z.string().max(500).optional() }).passthrough().optional(),
     }).passthrough()).optional(),
+    // §参3 / §读5.1: explicit opt-in to send strictly anonymized chart structures to hub's chat tier (default OFF; flipping to true is a widening)
+    anonymized_cloud_deep_read: z.boolean().default(false).optional(),
   }).passthrough().nullable(),
   // §读2.1 信息源
   "sources.yaml": z.object({
@@ -410,7 +441,7 @@ export const LEGACY: Record<string, Record<string, string>> = {
 };
 /** Keys the schema names that have their own page instead of the generic form. */
 export const OWN_PAGE: Record<string, Record<string, string>> = {
-  "self.yaml": { birth: "生活 › 出生信息", lenses: "镜头设置" },
+  "self.yaml": { birth: "生活 › 出生信息", lenses: "镜头设置", anonymized_cloud_deep_read: "生活 › 出生信息与镜头" },
 };
 
 export function parseConfig(file: string, value: unknown) {

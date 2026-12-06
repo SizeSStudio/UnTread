@@ -409,6 +409,11 @@ export const FORM_SPECS: Record<string, FormSpec> = {
             { value: "pi", label: "Pi (pi · 不支持断网镜头)" },
           ] },
       ])] },
+      { title: "本地回环镜头模型（Ollama / OpenAI 兼容）", advanced: true, help: "可选：仅连接本机回环地址（http://127.0.0.1 / localhost / [::1]）上的本地模型做深度镜头解读，零外网出站（§参3）。", fields: [group("local_lens", "本地回环镜头模型", "本机断网执行器（agy / claude）不在线时，若开启此项且填好回环地址与模型名，将优先用本机 Ollama / OpenAI 兼容服务做深度解读。", [
+        bool("enabled", "启用本地回环镜头解读", "默认关闭。仅允许本机 http:// 回环端点，不发任何外网请求。", { default: DEFAULTS.models.local_lens.enabled }),
+        text("base_url", "回环端点地址", "仅限 http://127.0.0.1、http://localhost 或 http://[::1] 地址，禁止外网地址与账号密码。", { placeholder: "http://127.0.0.1:11434" }),
+        text("model", "本地模型名", "本机已拉取的模型名（如 qwen2.5:14b、deepseek-r1:14b）。", { placeholder: "qwen2.5:14b" }),
+      ])] },
       { title: "提醒线", help: "到了只提醒，调用照常（R7）。", fields: [group("budgets", "提醒线", "", [
         num("daily_cost", "每天花费提醒线", "今天花到这个数就提醒你。不填就不提醒。", { unit: "美元/天", usage: "cost_today", widen: { when: "up", clearing: true, note: "要花得更多才会提醒你。" } }),
         num("run_output_tokens", "每轮输出提醒线", `一轮对话输出超过这么多 token 就提醒你。默认 ${DEFAULTS.models.run_output_tokens}。`, { default: DEFAULTS.models.run_output_tokens, unit: "token", widen: { when: "up", note: "单轮对话要输出得更多才会提醒你。" } }),

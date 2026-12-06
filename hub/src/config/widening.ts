@@ -334,5 +334,12 @@ export function widening(file: string, before: unknown, after: unknown): string[
       }
     }
   }
+
+  if (file === "self.yaml") {
+    // §参3 / §读5.1: sending anonymized abstract chart structures to the cloud chat model is off by default; turning it on widens outbound scope
+    if (a.anonymized_cloud_deep_read === true && b.anonymized_cloud_deep_read !== true) {
+      out.push("开启了脱敏盘面结构云端深度解读（anonymized_cloud_deep_read）：剥离生辰、出生地、姓名与自省笔记后的抽象盘面结构将发往主模型");
+    }
+  }
   return out;
 }

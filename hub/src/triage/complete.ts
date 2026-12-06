@@ -19,8 +19,8 @@ export function jsonOf(text: string): unknown {
 }
 
 /** one JSON-answering model call on a tier, through the proxy (triage: light; ledgers and dream: expert; `sbot import`
- *  re-normalizing old material: work). `user` may be content blocks (ledgers/body.ts), passed through as they are. */
-export type TierCall = (o: { tier: "light" | "work" | "expert" | "bulk"; system: string; user: string | unknown[]; maxTokens?: number; json?: boolean; requester?: string }) => Promise<any>;
+ *  re-normalizing old material: work; opt-in anonymized lens synthesis: chat). `user` may be content blocks (ledgers/body.ts), passed through as they are. */
+export type TierCall = (o: { tier: "chat" | "light" | "work" | "expert" | "bulk"; system: string; user: string | unknown[]; maxTokens?: number; json?: boolean; requester?: string }) => Promise<any>;
 
 /** `label` starts the token's run_id (`triage:…`; `sbot import` passes its own, so its spend is findable in `usage`) */
 export function proxyCall(db: Db, proxyBase: string, timeoutMs = 120_000, label = "triage:"): TierCall {

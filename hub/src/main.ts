@@ -656,8 +656,11 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
     opened.push({ close: () => setLedgerComplete(undefined) });
     // readings a crash left running go back to the queue; the queue runs once a runner is set (lens/lens.ts ※)
     recoverLens();
-    // W5d: readings run as offline tasks on the hub's own node (lens/runner.ts); they wait while it is away
-    const lens = nodeLensRunner({ db, engine: tasks, nodes, ...(o.lensCharts ? { charts: o.lensCharts } : {}) });
+    // W5d + #282: offline local node → loopback Ollama → explicit opt-in anonymized cloud → synchronous local_engine
+    const lens = nodeLensRunner({
+      db, engine: tasks, nodes, cloudComplete: ledgerModel,
+      ...(o.lensCharts ? { charts: o.lensCharts } : {}),
+    });
     lens.recover();
     setLensRunner(lens.run, pluginVersion(), lens.ready, lens.status);
     opened.push({ close: () => { setLensRunner(undefined); tasks.registerProfile("lens", undefined); } });

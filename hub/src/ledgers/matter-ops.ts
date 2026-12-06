@@ -150,14 +150,29 @@ export function createMainline(title: string, ids: number[], a: Actor): { op: nu
  * A matter opened by hand (#160): a new 主线, or — with `parentId` — a 子事 straight under that 主线 (given a 子事, its
  * 主线; one level only). A 子事 takes its 主线's domain. Undo removes it again (or drops it once something hangs on it).
  */
-export function createMatter(o: { title: string; domain?: "work" | "personal"; parentId?: number }, a: Actor): { op: number; id: number } {
+export function createMatter(
+  o: {
+    title: string;
+    domain?: "work" | "personal";
+    parentId?: number;
+    closeCondition?: string;
+    intention?: string;
+    direction?: string;
+  },
+  a: Actor,
+): { op: number; id: number } {
   const clean = String(o.title ?? "").replace(/\s+/g, " ").trim().slice(0, 60);
   if (!clean) throw new Error("事要有个名字");
+  const closeCond = typeof o.closeCondition === "string" ? o.closeCondition.replace(/\s+/g, " ").trim().slice(0, 300) : "";
+  const intention = typeof o.intention === "string" ? o.intention.trim().slice(0, 2000) : "";
+  const direction = typeof o.direction === "string" ? o.direction.trim().slice(0, 2000) : "";
   const r = tx(() => {
     const P = o.parentId != null ? openRow(rootId(o.parentId) ?? o.parentId) : null;
     const domain: "work" | "personal" = P ? (P.domain === "personal" ? "personal" : "work") : (o.domain ?? "work");
-    const M = openMatter({ title: clean, domain, lane: OWNER_LANE });
+    const M = openMatter({ title: clean, domain, lane: OWNER_LANE, ...(closeCond ? { close_condition: closeCond } : {}) });
     if (P) run("UPDATE matters SET parent_id=? WHERE id=?", P.id, M.id);
+    if (intention) noteMatter(M.id, "发心", intention, a.by);
+    if (direction) noteMatter(M.id, "方向", direction, a.by);
     const id = begin("create", P ? `在 ${label(P)} 下新建子事 #${M.id}「${clean}」` : `新建 #${M.id}「${clean}」`, a);
     finish(id, [`m${M.id}`, ...(P ? [`m${P.id}`] : [])], { matter: M.id, parent: P?.id ?? null, created: true });
     emit("matter", M.id);

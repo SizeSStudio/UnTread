@@ -155,8 +155,13 @@ export interface ExecutorsConf {
   worker: ExecutorChoice;
   lens: ExecutorChoice;
 }
+export interface LocalLensConf {
+  enabled: boolean;
+  base_url: string;
+  model: string;
+}
 export interface TierConf { endpoint: string; model: string; price?: { in: number; out: number; cache_read?: number; cache_write?: number }; context?: number; max_tokens?: number; thinking_budget?: number; daily_alert?: number; fallback?: Obj }
-export interface ModelsConf { harness?: Partial<HarnessConf>; executors?: Partial<ExecutorsConf>; endpoints?: Record<string, EndpointSpec>; tiers?: Partial<Record<Tier, TierConf>>; budgets?: { run_output_tokens?: number; daily_cost?: number } }
+export interface ModelsConf { harness?: Partial<HarnessConf>; executors?: Partial<ExecutorsConf>; local_lens?: Partial<LocalLensConf>; endpoints?: Record<string, EndpointSpec>; tiers?: Partial<Record<Tier, TierConf>>; budgets?: { run_output_tokens?: number; daily_cost?: number } }
 export function modelsConf(): ModelsConf {
   const m = cached("models.yaml");
   if (!isObj(m)) throw new Error("models.yaml is missing");
@@ -201,6 +206,16 @@ export function executorsConf(): ExecutorsConf {
   return {
     worker: isExecutorChoice(ex.worker) ? ex.worker : d.worker,
     lens: isExecutorChoice(ex.lens) ? ex.lens : d.lens,
+  };
+}
+export function localLensConf(): LocalLensConf {
+  const m = isObj(cached("models.yaml")) ? (cached("models.yaml") as ModelsConf) : undefined;
+  const ll = isObj(m?.local_lens) ? m.local_lens : {};
+  const d = DEFAULTS.models.local_lens;
+  return {
+    enabled: ll.enabled === true,
+    base_url: typeof ll.base_url === "string" ? ll.base_url.trim() : d.base_url,
+    model: typeof ll.model === "string" ? ll.model.trim() : d.model,
   };
 }
 export function tierConf(t: Tier): TierConf {
@@ -255,10 +270,18 @@ export function measureConf() {
     stuck_minutes: num(m.stuck_minutes, d.stuck_minutes), tidy_wait_minutes: num(m.tidy_wait_minutes, d.tidy_wait_minutes),
   };
 }
-/** self.yaml's birth block and lens switches (lens/lens.ts); raw: birthIssues / birthReady check them */
-export const selfLensConf = (): { birth: unknown; lenses: Record<string, { enabled?: boolean; profile?: { cast?: string; notes?: string } }> } => {
+/** self.yaml's birth block, lens switches, and explicit cloud deep-read opt-in (lens/lens.ts & lens/runner.ts) */
+export const selfLensConf = (): {
+  birth: unknown;
+  lenses: Record<string, { enabled?: boolean; profile?: { cast?: string; notes?: string } }>;
+  anonymized_cloud_deep_read: boolean;
+} => {
   const s = obj("self.yaml");
-  return { birth: s.birth ?? null, lenses: isObj(s.lenses) ? (s.lenses as Record<string, { enabled?: boolean }>) : {} };
+  return {
+    birth: s.birth ?? null,
+    lenses: isObj(s.lenses) ? (s.lenses as Record<string, { enabled?: boolean }>) : {},
+    anonymized_cloud_deep_read: s.anonymized_cloud_deep_read === true,
+  };
 };
 export const selfMonth = (): "gregorian" | "solar_term" => (obj("self.yaml").month === "solar_term" ? "solar_term" : "gregorian");
 

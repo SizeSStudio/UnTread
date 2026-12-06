@@ -67,6 +67,11 @@
 - **lens**：三件套。只给只读工具就没有外传通道，全平台都能断网跑，不靠 Linux 沙箱。
   - **确定性脚本排盘**：八字、紫微、六爻的盘由脚本算，不让模型算。
   - **断网受限执行器解读**（#116 解耦原写死的 Claude Code 绑定）：主自己节点上的一个任务（走 §办3 的任务机制，不另开通道），按 `models.yaml executors.lens`（`auto | agy | claude | codex | pi`，默认 `auto`）在所有支持受限断网模式的本机执行器（`agy` / `claude` 或节点声明 `offline: true` 的适配器）中按优先级挑选并自动回退；`claude` 关闭内置工具与本机设置，`agy` 启动 `agy acp --stdio --include-default-customizations=false` 且在 `session/request_permission` 仅放行本次 session 的 hub MCP 工具（`kb_read` / `submit_reading`）、其余原生工具/shell/文件/联网请求全部直接硬拒不发卡。只在主自己的节点 ※：材料可能带出生信息，不出主这台机器。`codex` / `pi` 等无法保证受限断网的适配器仍由节点 422 拒接，并在 UI 与 `/api/v1/lenses` 明确透出原因与切换建议。
+  - **深度解读回退链（#282，严守 §参3 / §读5.1 零静默放宽）**：
+    1. **本机断网执行器**（`interpretation_mode: "offline_llm"`）：首选上述 `agy` / `claude` 受限断网任务。
+    2. **本机回环 Ollama / OpenAI 兼容模型**（`interpretation_mode: "local_ollama"`）：可选在 `models.yaml` 配置 `local_lens: { enabled, base_url, model }`（默认关闭）。同时在 schema 与运行期强校验 `assertLoopbackUrl`（仅允许 `http://` 协议、禁止 userinfo、禁止重定向 `redirect: "error"`，并对主机名执行 `dns.lookup(..., { all: true })` 逐条校验解析结果全为 `127.x.x.x` 或 `::1`），确保零外网出站，完整保持生辰与自省笔记不出本机。
+    3. **显式开启的脱敏盘面云端深度解读**（`interpretation_mode: "anonymized_llm"`）：可选在 `self.yaml` 顶层配置 `anonymized_cloud_deep_read: true`（**默认关闭**，开启属于权限放宽，经 `widening.ts` 触发 `409 need_ack` 二次确认与管理通知）。开启且本机断网执行器与回环 Ollama 均不可用时，由纯函数 `anonymizeChartForCloud` 彻底剥离 `birth`、`solarDate`、`trueSolarTime`、`lunarLabel`、`place`、`gender`、`dayunStartAge`、`dayun[].startYear`、`liunian.year`、`castTime`、`ganzhi.year`、主人姓名、`self/*` 页面与 `lens-notes.md`，仅将纯抽象结构（八字干支/五行/十神、紫微十二宫星曜/四化/五行局、六爻卦象二进制/爻位/动爻）与脱敏问题交由主模型 `chat` 档综合。
+    4. **开箱即用本地排盘初解**（`interpretation_mode: "local_engine"`）：以上三条深度路径均未就绪时，客户端/工具调用与定时例行看法（`lens_day` / `lens_week` / `lens_month`，`mode: "auto"`）直接以内置零联网引擎同步完成并落账冻结；显式指定 `mode: "llm"` 仍排队等待深度执行器。
   - **只读 `kb_read`**：读这次的材料（脚本排好的盘、`lens-notes`、skill 的说明、要生辰时的 `self.yaml` 切片），在主上答；没有 bash、没有文件写、没有网络。排盘、起卦在开 session 之前由主跑脚本 ※。
   - **断网**：它可能拿到出生信息，不能有任何外传通道。需要生辰的方法才拿到 `config/self.yaml`（含换算好的 `chart_input`）。
   - 输出：用 `submit_reading` 交回统一格式的结果（§参1）。无特权的活复用 `sbot-w`（R5）。
