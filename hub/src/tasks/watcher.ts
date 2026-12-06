@@ -177,10 +177,10 @@ function deepEqual(a: unknown, b: unknown): boolean {
  */
 export function evaluateMatch(data: unknown, match: JsonMatchSpec): boolean {
   if ("all" in match) {
-    return match.all.every((sub) => evaluateMatch(data, sub));
+    return Array.isArray(match.all) && match.all.length > 0 && match.all.every((sub) => evaluateMatch(data, sub));
   }
   if ("any" in match) {
-    return match.any.some((sub) => evaluateMatch(data, sub));
+    return Array.isArray(match.any) && match.any.length > 0 && match.any.some((sub) => evaluateMatch(data, sub));
   }
   if ("not" in match) {
     return !evaluateMatch(data, match.not);
@@ -299,6 +299,48 @@ export function stepWatch(
   };
 }
 
+const MAX_MATCH_DEPTH = 16;
+
+function validateMatchSpec(match: unknown, stateName: string, depth = 0): void {
+  if (depth > MAX_MATCH_DEPTH) {
+    throw new TaskError(400, `外部监听状态 ${stateName} 的 match 嵌套层数过多`);
+  }
+  if (!match || typeof match !== "object" || Array.isArray(match)) {
+    throw new TaskError(400, `外部监听状态 ${stateName} 的 match 必须是对象`);
+  }
+  const m = match as Record<string, unknown>;
+  if ("all" in m) {
+    if (!Array.isArray(m.all) || m.all.length === 0) {
+      throw new TaskError(400, `外部监听状态 ${stateName} 的 match.all 必须是非空数组`);
+    }
+    for (const sub of m.all) validateMatchSpec(sub, stateName, depth + 1);
+    return;
+  }
+  if ("any" in m) {
+    if (!Array.isArray(m.any) || m.any.length === 0) {
+      throw new TaskError(400, `外部监听状态 ${stateName} 的 match.any 必须是非空数组`);
+    }
+    for (const sub of m.any) validateMatchSpec(sub, stateName, depth + 1);
+    return;
+  }
+  if ("not" in m) {
+    validateMatchSpec(m.not, stateName, depth + 1);
+    return;
+  }
+  if (typeof m.path !== "string" || !m.path.trim()) {
+    throw new TaskError(400, `外部监听状态 ${stateName} 的 match 缺少有效的 path / all / any / not`);
+  }
+  if ("in" in m && m.in !== undefined && !Array.isArray(m.in)) {
+    throw new TaskError(400, `外部监听状态 ${stateName} 的 match.in 必须是数组`);
+  }
+  if ("gt" in m && m.gt !== undefined && (typeof m.gt !== "number" || !Number.isFinite(m.gt))) {
+    throw new TaskError(400, `外部监听状态 ${stateName} 的 match.gt 必须是有限数字`);
+  }
+  if ("lt" in m && m.lt !== undefined && (typeof m.lt !== "number" || !Number.isFinite(m.lt))) {
+    throw new TaskError(400, `外部监听状态 ${stateName} 的 match.lt 必须是有限数字`);
+  }
+}
+
 /** Validate an `ExternalWatchSpec` before persisting or scheduling timers. */
 export function validateWatchSpec(spec: ExternalWatchSpec): void {
   if (!spec || typeof spec !== "object") {
@@ -333,6 +375,9 @@ export function validateWatchSpec(spec: ExternalWatchSpec): void {
     }
     if (typeof st.interval_ms !== "number" || !Number.isFinite(st.interval_ms) || st.interval_ms <= 0) {
       throw new TaskError(400, `外部监听状态 ${name} 的 interval_ms 必须大于 0`);
+    }
+    if (st.match !== undefined) {
+      validateMatchSpec(st.match, name);
     }
   }
   if (typeof spec.timeout_ms !== "number" || !Number.isFinite(spec.timeout_ms) || spec.timeout_ms <= 0) {
@@ -426,30 +471,52 @@ export async function probeHttpJson(
   }
 }
 
-function summarizeCiRollup(rollup: unknown): "green" | "red" | "pending" | "none" {
+const CI_RED_CONCLUSIONS = new Set([
+  "FAILURE",
+  "TIMED_OUT",
+  "CANCELLED",
+  "ACTION_REQUIRED",
+  "ERROR",
+  "STARTUP_FAILURE",
+]);
+const CI_GREEN_CONCLUSIONS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
+const CI_DONE_STATUSES = new Set(["COMPLETED"]);
+
+export function summarizeCiRollup(rollup: unknown): "green" | "red" | "pending" | "none" {
   if (!Array.isArray(rollup) || rollup.length === 0) return "none";
+  let recognizedChecks = 0;
   let hasPending = false;
+  let hasMalformed = false;
   for (const item of rollup) {
-    if (!item || typeof item !== "object") continue;
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      hasMalformed = true;
+      continue;
+    }
     const rec = item as Record<string, unknown>;
-    const conclusion = String(rec.conclusion ?? rec.state ?? "").toUpperCase();
-    const status = String(rec.status ?? "").toUpperCase();
-    if (
-      ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "ERROR", "STARTUP_FAILURE"].includes(conclusion)
-    ) {
+    const rawConclusion = rec.conclusion ?? rec.state;
+    const rawStatus = rec.status;
+    const conclusion = typeof rawConclusion === "string" ? rawConclusion.trim().toUpperCase() : "";
+    const status = typeof rawStatus === "string" ? rawStatus.trim().toUpperCase() : "";
+    if (!conclusion && !status) {
+      hasMalformed = true;
+      continue;
+    }
+    recognizedChecks++;
+    if (CI_RED_CONCLUSIONS.has(conclusion)) {
       return "red";
     }
-    if (
-      status &&
-      !["COMPLETED"].includes(status) &&
-      !["SUCCESS", "NEUTRAL", "SKIPPED"].includes(conclusion)
-    ) {
+    if (status && !CI_DONE_STATUSES.has(status)) {
       hasPending = true;
-    } else if (["PENDING", "QUEUED", "IN_PROGRESS", "EXPECTED"].includes(conclusion)) {
-      hasPending = true;
+      continue;
     }
+    if (CI_GREEN_CONCLUSIONS.has(conclusion)) {
+      continue;
+    }
+    // Missing conclusion on COMPLETED, explicit pending states, or unrecognized conclusion/status -> pending (never vacuously green).
+    hasPending = true;
   }
-  return hasPending ? "pending" : "green";
+  if (recognizedChecks === 0) return "none";
+  return hasPending || hasMalformed ? "pending" : "green";
 }
 
 /** Bounded read-only GitHub PR probe via `gh pr view --json` (no shell interpolation). */
@@ -603,14 +670,15 @@ export class TaskWatcher {
       wake_reason: null,
     };
 
-    this.#db.tx(() => {
-      this.#db.run(
-        "UPDATE timers SET status = 'cancelled' WHERE task_id = ? AND kind = 'task' AND status = 'pending' AND json_extract(payload_json, '$.op') IN ('watch', 'release')",
-        taskId,
-      );
-      this.#db.run(
+    const registered = this.#db.tx(() => {
+      const upd = this.#db.run(
         "UPDATE tasks SET status = 'waiting', watch_json = ? WHERE id = ? AND status != 'cancelled'",
         JSON.stringify(state),
+        taskId,
+      );
+      if (Number(upd.changes) !== 1) return false;
+      this.#db.run(
+        "UPDATE timers SET status = 'cancelled' WHERE task_id = ? AND kind = 'task' AND status = 'pending' AND json_extract(payload_json, '$.op') IN ('watch', 'release')",
         taskId,
       );
       scheduleTaskTimer(this.#db, taskId, now + initialDef.interval_ms, { op: "watch" });
@@ -626,7 +694,11 @@ export class TaskWatcher {
         detail: { kind: spec.kind, target: redact(spec.target), initial: spec.initial },
         ts: now,
       });
+      return true;
     });
+    if (!registered) {
+      throw new TaskError(409, "已取消的任务不能注册外部监听");
+    }
 
     return state;
   }
@@ -702,15 +774,30 @@ export class TaskWatcher {
       wake_reason: step.wake ? step.reason : null,
     };
 
+    const isStillCurrentWatch = (): boolean => {
+      const latest = getTask(this.#db, taskId);
+      if (!latest || latest.status === "cancelled") return false;
+      const latestWatch = parseWatchState(latest.watch_json);
+      return !!latestWatch && latestWatch.active && latestWatch.started_at === watch.started_at;
+    };
+
     if (!step.wake) {
       const stateDef = watch.spec.states[step.nextState] ?? watch.spec.states[watch.spec.initial]!;
-      this.#db.tx(() => {
-        this.#db.run("UPDATE tasks SET watch_json = ? WHERE id = ?", JSON.stringify(nextWatch), taskId);
+      const persisted = this.#db.tx(() => {
+        if (!isStillCurrentWatch()) return false;
+        const upd = this.#db.run(
+          "UPDATE tasks SET watch_json = ? WHERE id = ? AND status != 'cancelled'",
+          JSON.stringify(nextWatch),
+          taskId,
+        );
+        if (Number(upd.changes) !== 1) return false;
         scheduleTaskTimer(this.#db, taskId, now + stateDef.interval_ms, { op: "watch" });
         if (step.changed || step.reason === "probe_failed") {
           this.#db.emit("task", taskId);
         }
+        return true;
       });
+      if (!persisted) return { active: false, woken: false };
       return { active: true, woken: false, step, state: nextWatch };
     }
 
@@ -718,16 +805,18 @@ export class TaskWatcher {
     const attempt = Number(task.attempt ?? 0);
     const turn = Number(task.turn ?? 0);
 
-    this.#db.tx(() => {
+    const woken = this.#db.tx(() => {
+      if (!isStillCurrentWatch()) return false;
       this.#db.run(
         "UPDATE timers SET status = 'cancelled' WHERE task_id = ? AND kind = 'task' AND status = 'pending' AND json_extract(payload_json, '$.op') = 'watch'",
         taskId,
       );
-      this.#db.run(
-        "UPDATE tasks SET watch_json = ?, status = CASE WHEN status = 'waiting' THEN 'interrupted' ELSE status END WHERE id = ?",
+      const upd = this.#db.run(
+        "UPDATE tasks SET watch_json = ?, status = CASE WHEN status = 'waiting' THEN 'interrupted' ELSE status END WHERE id = ? AND status != 'cancelled'",
         JSON.stringify(nextWatch),
         taskId,
       );
+      if (Number(upd.changes) !== 1) return false;
       this.#db.emit("task", taskId);
       recordTrace(this.#db, {
         trace_id: `task:${taskId}`,
@@ -745,7 +834,9 @@ export class TaskWatcher {
         },
         ts: now,
       });
+      return true;
     });
+    if (!woken) return { active: false, woken: false };
 
     // Optional notice in task lane if a run exists (does not depend on blobs if watcher used standalone).
     if (attempt > 0 && turn > 0) {

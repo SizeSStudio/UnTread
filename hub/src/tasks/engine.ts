@@ -34,7 +34,7 @@ import {
 } from "./engine-events.ts";
 import {
   cancelTask, cleanupTaskWorktree, flushCoalescedNotifications, handleNodeOffline, handleNodeReconcile,
-  handleTimerOp, handleTurnEnd, notifyBrokenDependents, stopTaskTurn,
+  handleTimerOp, handleTurnEnd, notifyFailedDependents, stopTaskTurn,
 } from "./engine-finish.ts";
 import { loadTaskGraph } from "./graph.ts";
 import { TaskWatcher, type ExternalWatchSpec, type TaskWatchState } from "./watcher.ts";
@@ -232,7 +232,7 @@ export class TaskEngine {
       const isReady = gate.state === "resolved";
       if (!isReady) {
         const blocking = gate.state === "broken"
-          ? gate.cancelled.map((x) => x.id)
+          ? [...gate.cancelled.map((x) => x.id), ...gate.failed.map((x) => x.id), ...gate.missing]
           : gate.waiting_on.map((x) => x.id);
         db.kvSet(`task.waiting_deps:${id}`, JSON.stringify(blocking));
         recordTrace(db, {
@@ -276,6 +276,7 @@ export class TaskEngine {
   /**
    * Update task status, review_state, DAG parent/dependencies (with cycle validation), or leave a review comment.
    * `wake_worker` defaults to `false` for plain review notes and `true` when requesting rework (`changes_requested`).
+   * Requesting `status: "cancelled"` delegates to `cancelTask()` so live sessions, cards, timers, watches & worktrees are never leaked.
    */
   async patchTask(id: string, patch: TaskPatchReq): Promise<Row> {
     const { db } = this.#ctx.d;
@@ -294,17 +295,20 @@ export class TaskEngine {
       }
     }
 
-    const shouldWake = patch.wake_worker !== undefined
-      ? patch.wake_worker
-      : patch.review_state === "changes_requested";
+    const cancelling = patch.status === "cancelled";
+    const shouldWake = !cancelling && (
+      patch.wake_worker !== undefined
+        ? patch.wake_worker
+        : patch.review_state === "changes_requested"
+    );
 
     db.tx(() => {
       const sets: string[] = [];
       const params: (string | number | null)[] = [];
-      if (patch.status !== undefined) {
+      if (patch.status !== undefined && !cancelling) {
         sets.push("status = ?");
         params.push(patch.status);
-        if (patch.status === "done" || patch.status === "failed" || patch.status === "cancelled") {
+        if (patch.status === "done" || patch.status === "failed") {
           sets.push("ended = COALESCE(ended, ?)");
           params.push(now);
         }
@@ -364,25 +368,31 @@ export class TaskEngine {
         }
       }
 
-      const graph = loadTaskGraph(db);
-      const latest = mustTask(db, id);
-      if (latest.status === "queued" && Number(latest.attempt) === 0) {
-        const gate = graph.gate(id);
-        if (gate.state === "resolved") {
-          db.run("DELETE FROM kv WHERE k IN (?, ?)", `task.waiting_deps:${id}`, `task.broken_deps:${id}`);
-        } else {
-          const blocking = gate.state === "broken"
-            ? gate.cancelled.map((x) => x.id)
-            : gate.waiting_on.map((x) => x.id);
-          db.kvSet(`task.waiting_deps:${id}`, JSON.stringify(blocking));
+      if (!cancelling) {
+        const graph = loadTaskGraph(db);
+        const latest = mustTask(db, id);
+        if (latest.status === "queued" && Number(latest.attempt) === 0) {
+          const gate = graph.gate(id);
+          if (gate.state === "resolved") {
+            db.run("DELETE FROM kv WHERE k = ?", `task.broken_deps:${id}`);
+          } else {
+            const blocking = gate.state === "broken"
+              ? [...gate.cancelled.map((x) => x.id), ...gate.failed.map((x) => x.id), ...gate.missing]
+              : gate.waiting_on.map((x) => x.id);
+            db.kvSet(`task.waiting_deps:${id}`, JSON.stringify(blocking));
+          }
         }
       }
 
       db.emit("task", id);
     });
 
-    if (patch.status === "cancelled" && before.status !== "cancelled") {
-      notifyBrokenDependents(this.#ctx, id);
+    if (cancelling) {
+      return await cancelTask(this.#ctx, id);
+    }
+
+    if (patch.status === "failed" && before.status !== "failed") {
+      notifyFailedDependents(this.#ctx, id);
     }
 
     const updated = mustTask(db, id);

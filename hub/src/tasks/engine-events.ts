@@ -75,22 +75,42 @@ export function handleTaskEvents(
   if (b.data.attempt > Number(t.attempt)) return { status: 409, body: { error: "attempt 比主上的新" } };
   const key = `task.ev:${id}:${b.data.attempt}`;
   let acked = Number(db.kvGet(key) ?? "-1");
+  if (b.data.from_seq > acked + 1) {
+    return {
+      status: 409,
+      body: { error: "事件序号不连续（存在空洞）", expected_from_seq: acked + 1 },
+    };
+  }
   const now = Date.now();
+  let appliedCount = 0;
+  let seqMismatchAtStart = false;
   db.tx(() => {
     for (const [i, ne] of b.data.events.entries()) {
       const seq = b.data.from_seq + i;
-      if (ne.seq !== seq) continue;          // the batch must be contiguous; a stray seq is skipped, not trusted
+      if (ne.seq !== seq) {
+        if (i === 0 && acked < 0) seqMismatchAtStart = true;
+        break;          // stop at first non-contiguous seq so later events cannot skip a gap
+      }
       if (seq <= acked) continue;
+      if (seq !== acked + 1) break;
       const e = AgentEvent.safeParse(ne.e);
       if (e.success) applyAgentEvent(ctx, device, t, b.data.attempt, e.data, hooks.onTurnEnd);   // unknown kinds skip that event only (05)
       acked = seq;
+      appliedCount++;
     }
+    if (seqMismatchAtStart) return;
     db.kvSet(key, String(acked));
     // last_output_at makes no event of its own (04 §10.1); the steps do
     db.run("UPDATE tasks SET last_output_at = ? WHERE id = ?", now, id);
     db.run("UPDATE task_sessions SET last_output_at = ? WHERE task_id = ? AND node = ? AND session_ref = ?", now, id, device, String(getTask(db, id)?.session_ref ?? ""));
   });
-  if (b.data.events.length) hooks.onEvents();
+  if (seqMismatchAtStart) {
+    return {
+      status: 409,
+      body: { error: "事件序号不连续（存在空洞）", expected_from_seq: acked + 1 },
+    };
+  }
+  if (appliedCount > 0) hooks.onEvents();
   return { status: 200, body: { acked: Math.max(acked, 0) } };
 }
 

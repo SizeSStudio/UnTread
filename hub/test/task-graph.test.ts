@@ -389,3 +389,141 @@ test("TaskEngine patchTask (wake_worker default false vs rework true), cancel br
     db.close();
   }
 });
+
+test("#249 TaskGraph (pure): all-cancelled parent -> cancelled, failed upstream -> broken, nonexistent taskId & dangling edges fail closed", () => {
+  // 1. Parent whose children are ALL cancelled must have effective state "cancelled" (not "waiting"),
+  //    breaking downstream dependents via gate() and brokenByCancelled().
+  const tasks: GraphTask[] = [
+    { id: "p1", status: "queued", parent_id: null },
+    { id: "c1", status: "cancelled", parent_id: "p1" },
+    { id: "c2", status: "cancelled", parent_id: "p1" },
+    { id: "d1", status: "queued", parent_id: null },
+    { id: "d1_sub", status: "queued", parent_id: "d1" },
+    // Upstream failed leaf & parent with a failed child
+    { id: "f_leaf", status: "failed", parent_id: null },
+    { id: "d_fail", status: "queued", parent_id: null },
+    { id: "p_fail", status: "queued", parent_id: null },
+    { id: "pf_c1", status: "failed", parent_id: "p_fail" },
+    { id: "pf_c2", status: "done", parent_id: "p_fail" },
+    { id: "d_pfail", status: "queued", parent_id: null },
+    // Dangling dependency edge target (missing from tasks list)
+    { id: "d_dangle", status: "queued", parent_id: null },
+    { id: "d_dangle_child", status: "queued", parent_id: "d_dangle" },
+  ];
+  const edges: GraphEdge[] = [
+    { task_id: "d1", depends_on_id: "p1", require_done: true },
+    { task_id: "d_fail", depends_on_id: "f_leaf", require_done: false },
+    { task_id: "d_pfail", depends_on_id: "p_fail", require_done: true },
+    { task_id: "d_dangle", depends_on_id: "t_missing_999", require_done: true },
+  ];
+  const g = new TaskGraph(tasks, edges);
+
+  // All-cancelled parent
+  assert.equal(g.stateOf({ depends_on_id: "p1", require_done: true }), "cancelled");
+  assert.equal(g.isReady("d1"), false);
+  const d1Gate = g.gate("d1");
+  assert.equal(d1Gate.state, "broken");
+  if (d1Gate.state === "broken") {
+    assert.deepEqual(d1Gate.cancelled.map((t) => t.id), ["p1"]);
+  }
+  assert.deepEqual(
+    g.brokenByCancelled("c2").map((t) => t.id).sort(),
+    ["d1", "d1_sub"],
+    "cancelling last live subtask must report downstream dependents of parent as broken",
+  );
+  // Adding a brand-new edge targeting an effectively-cancelled parent must be rejected
+  assert.throws(() => g.checkEdge("d_fail", "p1"), /已取消/);
+
+  // Failed upstream (leaf & parent)
+  assert.equal(g.stateOf({ depends_on_id: "f_leaf", require_done: false }), "failed");
+  assert.equal(g.isReady("d_fail"), false);
+  const failGate = g.gate("d_fail");
+  assert.equal(failGate.state, "broken");
+  if (failGate.state === "broken") {
+    assert.deepEqual(failGate.failed.map((t) => t.id), ["f_leaf"]);
+  }
+  assert.deepEqual(g.brokenByFailed("f_leaf").map((t) => t.id), ["d_fail"]);
+
+  assert.equal(g.stateOf({ depends_on_id: "p_fail", require_done: true }), "failed");
+  assert.equal(g.isReady("d_pfail"), false);
+  assert.deepEqual(g.brokenByFailed("pf_c1").map((t) => t.id), ["d_pfail"]);
+
+  // Nonexistent task ID must NEVER be vacuously ready
+  assert.equal(g.isReady("t_nonexistent"), false);
+  const missingGate = g.gate("t_nonexistent");
+  assert.equal(missingGate.state, "broken");
+  if (missingGate.state === "broken") {
+    assert.deepEqual(missingGate.missing, ["t_nonexistent"]);
+  }
+
+  // Dangling edge to missing upstream must NOT be silently dropped (fails closed for task & child)
+  assert.equal(g.isReady("d_dangle"), false);
+  assert.equal(g.isReady("d_dangle_child"), false);
+  const dangleGate = g.gate("d_dangle");
+  assert.equal(dangleGate.state, "broken");
+  if (dangleGate.state === "broken") {
+    assert.deepEqual(dangleGate.missing, ["t_missing_999"]);
+  }
+});
+
+test("#249 TaskEngine DAG: upstream failure and all-cancelled parent subtasks notify downstream dependents; removing dep unblocks", async () => {
+  const s = await setupEngine();
+  try {
+    // 1. Upstream task fails via turn_end: error -> downstream dependent is notified instead of silently stalling
+    const up = s.engine.start({ goal: "会失败的上游任务" });
+    const upId = String(up.id);
+    await until(() => !!s.db.one("SELECT session_ref FROM tasks WHERE id = ?", upId)?.session_ref, 3000, "up session");
+
+    const downFail = s.engine.start({
+      goal: "依赖失败上游的下游",
+      depends_on: [{ task_id: upId, require_done: true }],
+    });
+    const downFailId = String(downFail.id);
+
+    await s.node.events(upId, 1, [{ k: "turn_end", stop: "error", error: "build failed" }]);
+    await until(() => !!s.db.kvGet(`task.broken_deps:${downFailId}`), 3000, "downFail broken_deps notice");
+
+    assert.deepEqual(JSON.parse(s.db.kvGet(`task.broken_deps:${downFailId}`) ?? "[]"), [upId]);
+    const failNotice = s.db.one<any>("SELECT body_json FROM run_items WHERE lane = ? AND kind = 'notice'", `task:${downFailId}`);
+    assert.ok(failNotice && String(failNotice.body_json).includes(upId) && String(failNotice.body_json).includes("失败"));
+    const failTrace = s.db.one<any>("SELECT * FROM action_traces WHERE trace_id = ? AND stage = 'broken_dep'", `task:${downFailId}`);
+    assert.ok(failTrace, "failed upstream must record a broken_dep trace on downstream");
+
+    // Removing the broken dependency via patchTask automatically unblocks and starts downstream!
+    await s.engine.patchTask(downFailId, { depends_on: [] });
+    await until(() => !!s.db.one("SELECT session_ref FROM tasks WHERE id = ?", downFailId)?.session_ref, 3000, "downFail unblocked after dep removal");
+    assert.equal(s.db.kvGet(`task.broken_deps:${downFailId}`), undefined);
+
+    // 2. Parent with 2 subtasks: cancelling the last live subtask notifies downstream depending on the parent
+    const parent = s.engine.start({ goal: "父任务容器" });
+    const parentId = String(parent.id);
+    await until(() => !!s.db.one("SELECT session_ref FROM tasks WHERE id = ?", parentId)?.session_ref, 3000, "parent session");
+
+    const sub1 = s.engine.start({ goal: "子任务 1", parent_id: parentId });
+    const sub2 = s.engine.start({ goal: "子任务 2", parent_id: parentId });
+    const sub1Id = String(sub1.id);
+    const sub2Id = String(sub2.id);
+    await until(() => !!s.db.one("SELECT session_ref FROM tasks WHERE id = ?", sub1Id)?.session_ref);
+    await until(() => !!s.db.one("SELECT session_ref FROM tasks WHERE id = ?", sub2Id)?.session_ref);
+
+    const downParent = s.engine.start({
+      goal: "等待父任务的下游",
+      depends_on: [{ task_id: parentId, require_done: true }],
+    });
+    const downParentId = String(downParent.id);
+
+    // Cancelling only sub1 leaves sub2 live -> downstream NOT broken yet
+    await s.engine.cancel(sub1Id);
+    assert.equal(s.db.kvGet(`task.broken_deps:${downParentId}`), undefined, "1 of 2 subtasks cancelled must not break downstream");
+
+    // Cancelling sub2 makes ALL subtasks cancelled -> parent effectively cancelled -> downstream notified!
+    await s.engine.cancel(sub2Id);
+    assert.deepEqual(JSON.parse(s.db.kvGet(`task.broken_deps:${downParentId}`) ?? "[]"), [parentId]);
+    const parentNotice = s.db.one<any>("SELECT body_json FROM run_items WHERE lane = ? AND kind = 'notice'", `task:${downParentId}`);
+    assert.ok(parentNotice && String(parentNotice.body_json).includes(parentId) && String(parentNotice.body_json).includes(sub2Id));
+  } finally {
+    s.engine.stopLoop();
+    s.db.close();
+  }
+});
+

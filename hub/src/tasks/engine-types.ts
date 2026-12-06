@@ -116,6 +116,8 @@ export interface OpenSessionOpts {
   resume?: string;
   prompt?: string;
   handoff?: boolean;
+  /** True when invoked by deliverTaskTurn with queued inbox rows that remain pending until open succeeds. */
+  fromInbox?: boolean;
 }
 
 export const lane = (id: string) => `task:${id}`;
