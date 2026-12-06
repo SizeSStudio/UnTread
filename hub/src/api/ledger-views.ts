@@ -3,7 +3,7 @@
 // redacted on the way out like run errors are. Who may see which is PRIVACY in protocol/api/ledgers.ts: views.ts's
 // visibleTo is the wall, this file only shapes rows.
 import {
-  MatterBoardStage, W5_ENTITY_NAMES, type Body, type Crosscheck, type Event, type Matter, type MatterOp, type Note, type Outlook, type Reading,
+  ChartData, MatterBoardStage, W5_ENTITY_NAMES, type Body, type Crosscheck, type Event, type Matter, type MatterOp, type Note, type Outlook, type Reading,
   type Review, type Revisit, type SelfItem, type Suggestion, type Tidy, type Timer, type W5EntityName,
 } from "../../../protocol/api/entities.ts";
 import { PRIVACY, type Privacy } from "../../../protocol/api/ledgers.ts";
@@ -168,14 +168,22 @@ const revisitView = (r: Row, claims: boolean): Revisit => ({
   id: String(r.id), ...(claims ? { claim_idx: int(r.claim_idx) } : {}), ts: int(r.ts), text: str(r.text), feeling: str(r.feeling), src: str(r.src),
 });
 
-/** The lens display names; lens/lens.ts fills it (LENSES) so this file doesn't import the engine. */
+/** The lens display names & method labels; lens/lens.ts fills them (LENSES) so this file doesn't import the engine. */
 let lensName: (id: string) => string | null = () => null;
+let lensMethodName: (lens: string, method: string) => string | null = () => null;
 export const setLensNames = (fn: typeof lensName) => { lensName = fn; };
+export const setLensMethodNames = (fn: typeof lensMethodName) => { lensMethodName = fn; };
 
 export function readingView(db: Db, blobs: string, r: Row): Reading {
   const claims = json<unknown>(r.claims_json, []);
+  const rawChart = json<unknown>(r.chart_data_json, undefined);
+  const parsedChart = rawChart !== undefined ? ChartData.safeParse(rawChart) : undefined;
+  const chartData = parsedChart?.success ? parsedChart.data : undefined;
+  const interpMode = typeof r.interpretation_mode === "string" && r.interpretation_mode.trim() ? r.interpretation_mode.trim() : undefined;
+  const methodStr = str(r.method);
+  const methodLabel = methodStr ? lensMethodName(String(r.lens), methodStr) ?? undefined : undefined;
   return {
-    id: String(r.id), ts: Number(r.ts), lens: String(r.lens), lens_name: lensName(String(r.lens)), method: str(r.method),
+    id: String(r.id), ts: Number(r.ts), lens: String(r.lens), lens_name: lensName(String(r.lens)), method: methodStr,
     profile_version: str(r.profile_version), question: str(r.question), horizon: str(r.horizon), period: str(r.period),
     matter_id: int(r.matter_id), outlook_id: int(r.outlook_id), reading: str(r.reading), notice: strs(r.notice_json),
     claims: Array.isArray(claims)
@@ -187,6 +195,9 @@ export function readingView(db: Db, blobs: string, r: Row): Reading {
     chart_ref: blobRef(blobs, r.chart_ref), frozen_hash: str(r.frozen_hash), status: String(r.status), error: red(r.error),
     requested_by: str(r.requested_by), done_at: int(r.done_at),
     revisits: db.all<Row>("SELECT * FROM reading_revisits WHERE reading_id = ? ORDER BY ts, id", Number(r.id)).map((x) => revisitView(x, true)),
+    ...(chartData ? { chart_data: chartData } : {}),
+    ...(interpMode ? { interpretation_mode: interpMode } : {}),
+    ...(methodLabel ? { method_label: methodLabel } : {}),
   };
 }
 

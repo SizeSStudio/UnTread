@@ -17,6 +17,7 @@ import type { ToolCall, ToolCallRes } from "../../../protocol/node/v1.ts";
 import { executorsConf, harnessConf, type ExecutorChoice, type HarnessKind } from "../config/load.ts";
 import { log } from "../log.ts";
 import { chartFiles, kbFiles, skillFiles } from "./chart.ts";
+import { getBuiltinLensGuide } from "./engines/index.ts";
 import type { LensAnswer, LensJob, LensRunner } from "./lens.ts";
 import { recordTrace } from "../audit/traces.ts";
 
@@ -218,12 +219,20 @@ export function nodeLensRunner(d: LensRunnerDeps): {
       throw new Error(reason);
     }
     const chosen = st.active;
-    const made = await charts(job, d.plugin ? { plugin: d.plugin } : {});
+    const made = await charts(job, d.plugin ? { plugin: d.plugin, allowBuiltinFallback: true } : {});
+    const sf = skillFiles(job.skills, d.plugin);
+    const kf = kbFiles(job.lens, d.plugin);
+    const builtinGuides: Record<string, string> = {};
+    if (Object.keys(sf).length === 0 && Object.keys(kf).length === 0) {
+      const guide = getBuiltinLensGuide(job.lens, job.method);
+      if (guide) builtinGuides[`skills/${job.lens}-builtin/GUIDE.md`] = `${guide}\n`;
+    }
     const files: Record<string, string> = {
       "job.md": PREFACE + job.prompt + "\n",
       ...job.files, ...made.files,
-      ...skillFiles(job.skills, d.plugin),
-      ...kbFiles(job.lens, d.plugin),
+      ...sf,
+      ...kf,
+      ...builtinGuides,
     };
     // goal stays generic: the material (and any birth data) is only behind kb_read, never in the task row or lane
     const t = d.engine.start({

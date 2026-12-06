@@ -44,6 +44,7 @@ import { ArtifactService } from "../src/artifacts/service.ts";
 import { registerArtifactTools, setArtifactRuntime } from "../src/artifacts/widget.ts";
 import { useConfigDir } from "../src/config/load.ts";
 import { openDb } from "../src/db/db.ts";
+import { LATEST } from "../src/db/migrate.ts";
 import { startDiagnostics } from "../src/diagnostics/index.ts";
 import { home } from "../src/home.ts";
 import { boot } from "../src/main.ts";
@@ -829,7 +830,7 @@ describe("v0.27 Global Search, Workspace File Browser, Diagnostics, MCP Test & C
       assert.equal(ovRes.status, 200);
       const ov = DiagnosticsOverviewRes.parse(ovRes.body);
       assert.equal(ov.version, "0.27.0-test");
-      assert.equal(ov.db_version, 6);
+      assert.equal(ov.db_version, LATEST);
       assert.equal(ov.log_errors_24h, 2);
       assert.ok(ov.backups.some((b) => b.name === "ut-2026-12-05.tar.age"));
 
@@ -946,7 +947,7 @@ describe("v0.27 Global Search, Workspace File Browser, Diagnostics, MCP Test & C
       // Diagnostics overview works immediately after boot
       const ov = await hub.api.dispatch(req("GET", "/api/v1/diagnostics/overview"), CLIENT);
       assert.equal(ov.status, 200);
-      assert.equal(DiagnosticsOverviewRes.parse(ov.body).db_version, 6);
+      assert.equal(DiagnosticsOverviewRes.parse(ov.body).db_version, LATEST);
 
       // Room participant wake through live main.ts wakeRoomParticipant
       const created = await hub.api.dispatch(

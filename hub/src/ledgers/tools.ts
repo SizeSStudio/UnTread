@@ -15,7 +15,7 @@ import { ACT_LABEL, groupsReviewSummary } from "../channels/feishu/observer.ts";
 import { colAccess, guardText, refuseWhole } from "../memory/self-guard.ts";
 import { OWNER_SRC, resolveCite } from "../memory/pages.ts";
 import { registerTool, toolNamed, type ToolCtx } from "../tools/registry.ts";
-import { CAST_METHODS, LENSES, LensRefused, readingsQuery, requestReading, revisitReading } from "../lens/lens.ts";
+import { CAST_METHODS, LENSES, LensRefused, readingText, readingsQuery, requestReading, revisitReading } from "../lens/lens.ts";
 import { addBodyNote } from "./body.ts";
 import { CROSSCHECK_KINDS, SLOTS, revisitCrosscheck, submitCrosscheck } from "./crosscheck.ts";
 import {
@@ -323,16 +323,31 @@ export function registerLedgerTools() {
 
   registerTool({
     name: "lens_reading", level: "L1", readOnly: false, cols: { typed: true, system: false, others: false },
-    description: `请一门镜头看一看：在后台跑（几分钟），结果回到这个对话，并先写进解读账本。镜头：${Object.entries(LENSES).map(([k, d]) => `${k}=${d.zh}（${Object.entries(d.methods).map(([m, v]) => `${m}: ${v.zh}`).join("；")}）`).join(" · ")}。我要看时用，或起局时我想为这件事起一卦。cast / zhanbu：一件具体的事一次（渎则不告），事情本身变了才再看（changed_because）。day / week / month 要 period，不需要生辰；定时任务每段已经看过一次，先用 readings_query 查。要生辰的方法用 self_profile 里的；缺什么在私聊里问我。`,
+    description: `请一门镜头看一看（内置八字 bazi、紫微 ziwei、六爻 liuyao 确定性排盘，本机离线执行器在线时走深度解读，否则立即给出本地排盘初解并落账）。镜头：${Object.entries(LENSES).map(([k, d]) => `${k}=${d.zh}（${Object.entries(d.methods).map(([m, v]) => `${m}: ${v.zh}`).join("；")}）`).join(" · ")}。我要看时用，或起局时我想为这件事起一卦。cast / zhanbu：一件具体的事一次（渎则不告），事情本身变了才再看（changed_because）。可选 cast_method（六爻起卦方式：${Object.keys(CAST_METHODS).join("/")}）与 revisit_at（YYYY-MM-DD 约定回看日期）。day / week / month / year 可带 period；定时任务每段已经看过一次，先用 readings_query 查。要生辰的方法用 self_profile 里的；缺什么在私聊里问我。`,
     schema: z.object({
-      lens: z.string().max(40), method: z.string().max(40), question: z.string().min(4).max(1000).describe("具体的事，尽量用我的话"),
-      matter_id: z.number().int().positive().optional(), horizon: z.enum(["month", "week", "day"]).optional(), period: z.string().max(20).optional(),
+      lens: z.enum(["bazi", "ziwei", "liuyao"]).or(z.string().max(40)),
+      method: z.string().max(40).optional(),
+      question: z.string().min(4).max(1000).describe("具体的事，尽量用我的话"),
+      matter_id: z.number().int().positive().optional(),
+      horizon: z.enum(["year", "month", "week", "day"]).optional(),
+      period: z.string().max(20).optional(),
+      cast_method: z.enum(["dayan", "coins", "time", "random"]).optional().describe("六爻起卦方法"),
+      revisit_at: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().describe("约定回看日期 YYYY-MM-DD"),
       changed_because: z.string().max(300).optional(),
     }),
     async exec(a, ctx) {
       try {
-        const id = requestReading({ lens: a.lens, method: a.method, question: a.question, matterId: a.matter_id, horizon: a.horizon, period: a.period,
-          changedBecause: a.changed_because, originLane: ctx.lane, originTurn: JSON.stringify(ctx.turn), requestedBy: "owner" });
+        const id = requestReading({
+          lens: a.lens, method: a.method, question: a.question, matterId: a.matter_id,
+          horizon: a.horizon, period: a.period, castMethod: a.cast_method, revisitAt: a.revisit_at,
+          mode: "auto", changedBecause: a.changed_because,
+          originLane: ctx.lane, originTurn: JSON.stringify(ctx.turn), requestedBy: "owner",
+        });
+        const row = one("SELECT * FROM readings WHERE id=?", id);
+        if (row?.status === "done") {
+          const text = guardText(access(ctx), readingText(row, access(ctx) === "whole"));
+          return `已写入解读账本（本地排盘初解，写下后不改）：\n\n${text}`;
+        }
         return `已排上：解读 #${id}，结果会回到这个对话。先跟我说一声在看，不要编结果。`;
       } catch (e) {
         if (e instanceof LensRefused) return `error: ${e.message}`;
@@ -484,8 +499,10 @@ export function registerLedgerTools() {
         date: z.string().max(10).optional().describe("1990-05-09，按 calendar 的历法"), time: z.string().max(5).optional().describe("24 小时制，09:40"),
         calendar: z.enum(["solar", "lunar"]).optional(), leap_month: z.boolean().optional(), gender: z.enum(["male", "female"]).optional(),
         place: z.string().max(60).optional(), longitude: z.number().optional(), timezone: z.number().int().optional(),
+        shichen: z.string().max(20).optional().describe("传统十二时辰（如 chen / 辰时）"),
+        birth_time_uncertain: z.boolean().optional().describe("出生时间不确定标记"),
       }).optional(),
-      clear: z.array(z.enum(["place", "timezone", "leap_month", "calendar"])).default([]).describe("要去掉的出生信息字段"),
+      clear: z.array(z.enum(["place", "timezone", "leap_month", "calendar", "shichen", "birth_time_uncertain"])).default([]).describe("要去掉的出生信息字段"),
       clear_birth: z.boolean().default(false).describe("整份去掉出生信息；只在我这么说时"),
       lenses: z.record(z.string(), z.object({ enabled: z.boolean().optional(), cast: z.enum(["", ...Object.keys(CAST_METHODS)] as [string, ...string[]]).optional(), notes: z.string().max(500).optional() })).optional(),
       sha: z.string().max(40).optional().describe("rollback 用"),
