@@ -32,6 +32,10 @@ export const KEY_ARG_BY_TOOL: Record<string, readonly string[]> = {
   task_steer: ['task_id', 'message', 'text', 'id'],
   task_stop: ['task_id', 'id'],
   task_cancel: ['task_id', 'id'],
+  lens_reading: ['question', 'lens', 'method'],
+  readings_query: ['lens', 'period', 'matter_id'],
+  reading_revisit: ['text', 'feeling', 'reading_id'],
+  crosscheck_submit: ['question', 'kind'],
 }
 
 export const TOOL_LABEL_ZH: Record<string, string> = {
@@ -59,6 +63,10 @@ export const TOOL_LABEL_ZH: Record<string, string> = {
   task_cancel: '取消后台任务',
   matter_list: '查事项列表',
   matter_update: '更新事项',
+  lens_reading: '排盘解读',
+  readings_query: '查解读账本',
+  reading_revisit: '记解读回看',
+  crosscheck_submit: '写互参对照',
   send: '起草外发',
   reply: '回复',
 }
@@ -70,6 +78,33 @@ export function bareToolName(name: string): string {
 export function friendlyToolName(name: string): string {
   const bare = bareToolName(name)
   return TOOL_LABEL_ZH[bare] ?? bare
+}
+
+const LENS_READING_ID_RE = /解读\s*#(\d{1,15})(?!\d)/
+
+/**
+ * Extract unique completed `lens_reading` reading IDs from a tool segment.
+ * Matches both sync local-engine and async queued tool outputs while rejecting `error:` results.
+ */
+export function extractReadingIdsFromToolItems(items: readonly Item[]): string[] {
+  const seen = new Set<string>()
+  const ids: string[] = []
+  for (const item of items) {
+    if (item.kind !== 'tool' || item.status !== 'done') continue
+    if (bareToolName(item.name ?? '') !== 'lens_reading') continue
+    const body = asObj(item.body)
+    const rawResult = body?.result
+    if (typeof rawResult !== 'string') continue
+    const trimmed = rawResult.trimStart()
+    if (!trimmed || /^error:/i.test(trimmed)) continue
+    const match = LENS_READING_ID_RE.exec(trimmed)
+    const id = match?.[1]
+    if (id && !seen.has(id)) {
+      seen.add(id)
+      ids.push(id)
+    }
+  }
+  return ids
 }
 
 function asObj(v: unknown): Record<string, unknown> | null {

@@ -8,6 +8,7 @@ import {
   VOICE_PATH,
   VOICE_PREFS,
   composeVoiceDraft,
+  ownWordsLines,
   togglePref,
   voiceConfirmed,
   voiceSamples,
@@ -19,15 +20,86 @@ type PageRes = { path: string; text: string; hash: string; mtime: number | null 
 export type VoiceHistoryRes = { path: string; entries: { sha: string; at: number; subject: string; via: string | null }[] }
 type Receipt = { sha: string | null; changed: boolean }
 
+export type VoiceSetupSeed = {
+  recommendedPrefs?: string[]
+  rationale?: string
+  ownerNotes?: string[]
+}
+
+export type ResolvedVoiceSetupSeed = {
+  prefs: VoicePrefId[]
+  words: string
+  rationale: string
+  hasSeed: boolean
+}
+
+export const VOICE_SEED_BANNER_TEXT =
+  '已按你的初识镜像与校准反馈预选（可自由增删，你点头确认后才会写入 VOICE.md；不含盘面原文）'
+
+const VALID_VOICE_PREF_IDS = new Set<string>(VOICE_PREFS.map((p) => p.id))
+
+/**
+ * Pure seed normalizer: keeps only valid VOICE_PREFS ids (respecting opposite-pair rules via togglePref)
+ * and the user's own calibration words (never chart text).
+ */
+export function resolveVoiceSetupSeed(seed: VoiceSetupSeed | null | undefined): ResolvedVoiceSetupSeed {
+  if (!seed) return { prefs: [], words: '', rationale: '', hasSeed: false }
+  let prefs: VoicePrefId[] = []
+  for (const raw of seed.recommendedPrefs ?? []) {
+    const id = typeof raw === 'string' ? raw.trim() : ''
+    if (!id || !VALID_VOICE_PREF_IDS.has(id)) continue
+    const prefId = id as VoicePrefId
+    if (!prefs.includes(prefId)) {
+      prefs = togglePref(prefs, prefId)
+    }
+  }
+  const seenNotes = new Set<string>()
+  const uniqueNotes: string[] = []
+  for (const raw of seed.ownerNotes ?? []) {
+    const clean = typeof raw === 'string' ? raw.trim() : ''
+    if (!clean || seenNotes.has(clean)) continue
+    seenNotes.add(clean)
+    uniqueNotes.push(clean)
+  }
+  const words = ownWordsLines(uniqueNotes.join('\n')).join('\n')
+  const rationale = typeof seed.rationale === 'string' ? seed.rationale.trim() : ''
+  return {
+    prefs,
+    words,
+    rationale,
+    hasSeed: prefs.length > 0 || words.length > 0 || rationale.length > 0,
+  }
+}
+
 const today = () => {
   const d = new Date()
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
-// 「去确定口吻」 in 自己 opens the settings pane with this flow already open (consumed once by ProfilePane)
+// 「去确定口吻」 in 自己 / 初识镜像 opens the settings pane with this flow already open (consumed once by ProfilePane)
 let openNext = false
-export const requestVoiceSetup = () => { openNext = true }
-export const takeVoiceSetupRequest = () => { const v = openNext; openNext = false; return v }
+let pendingSeed: VoiceSetupSeed | null = null
+export const requestVoiceSetup = (seed?: VoiceSetupSeed | null) => {
+  openNext = true
+  pendingSeed = seed
+    ? {
+        ...(seed.recommendedPrefs ? { recommendedPrefs: [...seed.recommendedPrefs] } : {}),
+        ...(seed.rationale ? { rationale: seed.rationale } : {}),
+        ...(seed.ownerNotes ? { ownerNotes: [...seed.ownerNotes] } : {}),
+      }
+    : null
+}
+export const takeVoiceSetupRequest = () => {
+  const v = openNext
+  openNext = false
+  return v
+}
+export const takeVoiceSetupSeed = (): VoiceSetupSeed | null => {
+  const s = pendingSeed
+  pendingSeed = null
+  return s
+}
+export const peekVoiceSetupSeed = (): VoiceSetupSeed | null => pendingSeed
 
 /** VOICE.md as the hub has it, and whether it was set together yet (lib/voice.ts voiceConfirmed) */
 export function useVoiceState() {
@@ -50,23 +122,37 @@ export function useVoiceState() {
  */
 export function VoiceSetup({
   birthReady,
+  initialSeed,
   onClose,
   onSaved,
 }: {
   birthReady: boolean
+  initialSeed?: VoiceSetupSeed | null
   onClose: () => void
   onSaved: () => void
 }) {
   const voice = useVoiceState()
-  const [prefs, setPrefs] = useState<VoicePrefId[]>([])
-  const [words, setWords] = useState('')
-  const [draft, setDraft] = useState('')
+  const [appliedSeed] = useState<ResolvedVoiceSetupSeed>(() =>
+    resolveVoiceSetupSeed(initialSeed !== undefined ? initialSeed : peekVoiceSetupSeed()),
+  )
+  const [prefs, setPrefs] = useState<VoicePrefId[]>(() => appliedSeed.prefs)
+  const [words, setWords] = useState(() => appliedSeed.words)
+  const [draft, setDraft] = useState(() =>
+    composeVoiceDraft({ prefs: appliedSeed.prefs, words: appliedSeed.words, date: today() }),
+  )
   const [handEdited, setHandEdited] = useState(false)
   const [receipt, setReceipt] = useState<Receipt | null>(null)
   const [err, setErr] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const target = `self_page:${VOICE_PATH}`
   const { busy, refusal } = useTarget(target)
+
+  // Clear pending module-level seed after mount so later manual opens start clean (StrictMode-safe).
+  useEffect(() => {
+    if (initialSeed === undefined && pendingSeed !== null) {
+      pendingSeed = null
+    }
+  }, [initialSeed])
 
   const composed = useMemo(() => composeVoiceDraft({ prefs, words, date: today() }), [prefs, words])
   // follow the picks until I edit the draft by hand; then only the 「按上面重新生成」 button replaces it
@@ -124,6 +210,21 @@ export function VoiceSetup({
     >
       <div data-testid="voice-setup" className="p-4 flex flex-col gap-4 text-xs">
         {!voice.loaded ? <div className="text-[var(--ink-tertiary)]">正在读取 VOICE.md…</div> : null}
+
+        {appliedSeed.hasSeed ? (
+          <div
+            data-testid="voice-seed-banner"
+            className="px-3 py-2.5 rounded-[var(--r-inset)] border border-[var(--accent)]/30 bg-[var(--accent-soft)] text-xs text-[var(--ink-primary)] flex flex-col gap-1"
+          >
+            <div className="flex items-center gap-1.5 font-medium text-[var(--accent)]">
+              <Icon name="sparkle" size={12} className="shrink-0" />
+              <span>{VOICE_SEED_BANNER_TEXT}</span>
+            </div>
+            {appliedSeed.rationale ? (
+              <div className="text-[var(--ink-secondary)] leading-relaxed">{appliedSeed.rationale}</div>
+            ) : null}
+          </div>
+        ) : null}
 
         <div className="flex flex-col gap-2">
           <div className="font-medium text-[var(--ink-primary)]">1. 你受用哪种说法？（可多选，可不选）</div>

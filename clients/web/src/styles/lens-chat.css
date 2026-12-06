@@ -403,6 +403,143 @@
   }
 }
 
+/* ── Mirror Practice Suggestion Collapsible Card (self/practice.md) ─────────────────────── */
+.ut-mirror-practice-card {
+  border-radius: var(--r-inset);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  overflow: hidden;
+  transition: border-color var(--dur-fast) var(--ease-ui);
+}
+
+.ut-mirror-practice-card:hover {
+  border-color: var(--border-strong);
+}
+
+.ut-mirror-practice-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  background: light-dark(rgba(27, 75, 107, 0.028), rgba(99, 172, 224, 0.05));
+  border: 0;
+  color: var(--ink-primary);
+  cursor: pointer;
+  transition: background-color var(--dur-fast) var(--ease-ui);
+}
+
+.ut-mirror-practice-head:hover {
+  background: light-dark(rgba(27, 75, 107, 0.05), rgba(99, 172, 224, 0.09));
+}
+
+.ut-mirror-practice-body {
+  padding: 12px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ut-mirror-practice-textarea {
+  resize: vertical;
+  min-height: 68px;
+  line-height: 1.55;
+}
+
+/* ── Chat Timeline Inline Reading Card (InlineReadingCard) ──────────────────────────────── */
+.ut-inline-reading-card {
+  margin: 8px 0;
+  border-radius: var(--r-card);
+  border: 1px solid var(--border-subtle);
+  background: light-dark(
+    linear-gradient(180deg, #ffffff 0%, #f9fbfd 100%),
+    linear-gradient(180deg, #171d24 0%, #141920 100%)
+  );
+  box-shadow: var(--specular-top), var(--shadow-sm);
+  color: var(--ink-primary);
+  overflow: hidden;
+  container-type: inline-size;
+  container-name: ut-inline-reading;
+}
+
+.ut-inline-reading-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+}
+
+.ut-inline-reading-head {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: light-dark(rgba(27, 75, 107, 0.025), rgba(99, 172, 224, 0.045));
+}
+
+.ut-inline-reading-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--accent-ring);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.ut-inline-reading-question {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ut-inline-reading-body {
+  padding: 10px 12px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.ut-inline-reading-summary {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.ut-inline-reading-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.ut-inline-reading-crosscheck {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--r-inset);
+  border: 1px solid var(--accent-ring);
+  background: var(--bg-subtle);
+}
+
 /* ── Strict Reduced-Motion Overrides ────────────────────────────────────────────────────── */
 @media (prefers-reduced-motion: reduce) {
   .ut-cast-ritual-ring {
@@ -413,6 +550,8 @@
   .ut-mirror-input,
   .ut-mirror-seg-btn,
   .ut-mirror-hyp-item,
+  .ut-mirror-practice-card,
+  .ut-mirror-practice-head,
   .ut-lens-tab,
   .ut-lens-chip {
     transition: none !important;
@@ -423,4 +562,9 @@
   animation: none !important;
   opacity: 1 !important;
   transform: none !important;
+}
+
+:root[data-motion="off"] .ut-mirror-practice-card,
+:root[data-motion="off"] .ut-mirror-practice-head {
+  transition: none !important;
 }

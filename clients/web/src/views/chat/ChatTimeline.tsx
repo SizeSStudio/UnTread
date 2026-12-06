@@ -1,9 +1,11 @@
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { useStickToBottom } from 'use-stick-to-bottom'
-import type { Approval, Input, Item, Run, Task, Thread } from '../../../../../protocol/api/entities.ts'
+import type { Approval, Input, Item, Reading, Run, Task, Thread } from '../../../../../protocol/api/entities.ts'
 import type { PlanStep } from '../../../../../protocol/plan.ts'
 import type { Live, Rec, TimelineRow } from '../../../../shared/src/store/store.ts'
+import { lensMethodName, lensName } from '../../../../shared/src/w5/labels.ts'
 import { conn } from '../../conn/client.ts'
 import { ApprovalCard } from '../../components/ApprovalCard.tsx'
 import { TaskStatusCapsule } from '../../components/TaskStatusCapsule.tsx'
@@ -11,7 +13,9 @@ import { TaskStepsCard } from '../../components/TaskStepsCard.tsx'
 import { QuoteSelectionOverlay } from '../../components/chat/QuoteSelectionOverlay.tsx'
 import { ToolActionsGroup } from '../../components/chat/ToolActionsGroup.tsx'
 import { fmtBytes } from '../../components/chat/attachments.ts'
-import { formatThinkingElapsed } from '../../lib/chat-ergonomics.ts'
+import { InlineReadingCard } from '../../components/lens/InlineReadingCard.tsx'
+import { ShareLensCardModal } from '../../components/lens/ShareLensCardModal.tsx'
+import { extractReadingIdsFromToolItems, formatThinkingElapsed } from '../../lib/chat-ergonomics.ts'
 import {
   TIMELINE_INITIAL_RECT,
   TIMELINE_STICK_OPTIONS,
@@ -67,6 +71,7 @@ export type ChatTimelineProps = {
   onQuoteText?: (selectedText: string) => void
   onPrefillPrompt?: (text: string) => void
   onPreviewImage?: (img: { src: string; filename: string }) => void
+  onInspectReading?: (readingId: string) => void
   onLoadOlder: () => void
   onSend: (text: string) => void
   onSelect: (sel: InspectorSelection) => void
@@ -116,11 +121,13 @@ function ChatTimelineViewport({
   onQuoteText,
   onPrefillPrompt,
   onPreviewImage,
+  onInspectReading,
   onLoadOlder,
   onSend,
   onSelect,
   onOpenSettings,
 }: ChatTimelineProps) {
+  const [shareReading, setShareReading] = useState<Reading | null>(null)
   const localOnly = useMemo(() => isLocalOnlyNodes(nodes.map((n) => n.data)), [nodes])
   const assistantLive = useMemo(() => selectAssistantLiveStreams(live), [live])
 
@@ -426,6 +433,7 @@ function ChatTimelineViewport({
       )
     }
     if (seg.kind === 'tools') {
+      const readingIds = extractReadingIdsFromToolItems(seg.items)
       return (
         <div>
           <ToolActionsGroup
@@ -437,6 +445,14 @@ function ChatTimelineViewport({
           />
           {seg.items.map((it) => (
             <HtmlArtifactBar key={`html-${it.id}`} item={it} />
+          ))}
+          {readingIds.map((rid) => (
+            <InlineReadingCard
+              key={`reading-${rid}`}
+              readingId={rid}
+              onInspectReading={onInspectReading ?? ((id) => onSelect({ kind: 'reading', id }))}
+              onShareReading={setShareReading}
+            />
           ))}
         </div>
       )
@@ -840,6 +856,31 @@ function ChatTimelineViewport({
           </button>
         </div>
       ) : null}
+
+      {shareReading ? (() => {
+        const latestRevisit = [...shareReading.revisits].reverse().find((rv) => rv.text?.trim())?.text ?? null
+        const fallbackTitle = shareReading.chart_data
+          ? undefined
+          : [
+              shareReading.lens_name?.trim() || lensName(shareReading.lens),
+              shareReading.method_label?.trim() || lensMethodName(shareReading.lens, shareReading.method),
+            ]
+              .filter(Boolean)
+              .join(' · ') || undefined
+        const modal = (
+          <ShareLensCardModal
+            open
+            onClose={() => setShareReading(null)}
+            chart={shareReading.chart_data ?? null}
+            title={fallbackTitle}
+            question={shareReading.question ?? null}
+            notices={shareReading.notice}
+            frozenHash={shareReading.frozen_hash}
+            revisitNote={latestRevisit}
+          />
+        )
+        return typeof document !== 'undefined' ? createPortal(modal, document.body) : modal
+      })() : null}
     </>
   )
 }

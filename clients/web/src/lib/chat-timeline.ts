@@ -2,7 +2,11 @@
 // Plain TypeScript (no React/JSX) so `node --test` verifies virtualization sizing,
 // prepend anchor preservation, and dynamic-height scroll-adjustment rules directly.
 import type { Input, Item } from '../../../../protocol/api/entities.ts'
+import { extractReadingIdsFromToolItems } from './chat-ergonomics.ts'
 import type { ChatTimelineSegment } from './task-steps.ts'
+
+/** Estimated extra vertical height (px) per inline lens_reading card inside a tools segment. */
+export const INLINE_READING_CARD_HEIGHT = 280
 
 /** Extra items rendered above and below the visible viewport to keep fast scrolls tear-free. */
 export const TIMELINE_OVERSCAN = 8
@@ -72,7 +76,10 @@ function estimateWrappedLines(text: string, charsPerLine: number): number {
  */
 export function estimateSegmentHeight(seg: ChatTimelineSegment): number {
   if (seg.kind === 'plan') return 40
-  if (seg.kind === 'tools') return 36
+  if (seg.kind === 'tools') {
+    const readingCount = extractReadingIdsFromToolItems(seg.items).length
+    return readingCount > 0 ? 36 + readingCount * INLINE_READING_CARD_HEIGHT : 36
+  }
   if (seg.kind === 'tasks') {
     return seg.rows.length === 1 ? 92 : 34 + seg.rows.length * 82
   }

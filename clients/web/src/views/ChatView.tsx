@@ -911,8 +911,8 @@ export function ChatView({
               setMirrorForcedOpen(true)
               reloadProfile()
             }}
-            onOpenVoiceSetup={() => {
-              requestVoiceSetup()
+            onOpenVoiceSetup={(seed) => {
+              requestVoiceSetup(seed)
               onOpenSettings('profile')
             }}
           />
@@ -943,6 +943,7 @@ export function ChatView({
         onQuoteText={handleQuoteText}
         onPrefillPrompt={handlePrefillPrompt}
         onPreviewImage={setLightbox}
+        onInspectReading={openReadingInInspector}
         onLoadOlder={() => void loadOlder()}
         onSend={(t) => void send(t)}
         onSelect={onSelect}
