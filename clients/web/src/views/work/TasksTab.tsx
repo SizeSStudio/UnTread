@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { Task, TaskDep } from '../../../../../protocol/api/entities.ts'
+import type { Node, Task, TaskDep } from '../../../../../protocol/api/entities.ts'
 import type { TaskPatchReq } from '../../../../../protocol/api/tasks.ts'
-import { newOpId } from '../../../../shared/src/conn/writes.ts'
 import type { Rec } from '../../../../shared/src/store/store.ts'
 import { agentProbesOf, isEnded, nodeStatusText, quotaLines, taskLine, taskRank } from '../../../../shared/src/task/status.ts'
 import { CompactDispatchBar } from '../../components/CompactDispatchBar.tsx'
@@ -9,7 +8,7 @@ import { TaskStatusCapsule } from '../../components/TaskStatusCapsule.tsx'
 import { KanbanBoard, type KanbanColumnDef, type KanbanMoveResult } from '../../components/board/KanbanBoard.tsx'
 import { PlanDagView, type PlanDagNode, type PlanDagTone } from '../../components/board/PlanDagView.tsx'
 import { toast } from '../../components/ui.tsx'
-import { conn, store } from '../../conn/client.ts'
+import { store, w5 } from '../../conn/client.ts'
 import { Icon } from '../../lib/icons.tsx'
 import { capsuleStage, displayExecutorHost, formatTaskDuration, isLocalOnlyNodes, shortRepoName } from '../../lib/task-capsule.ts'
 import { formatTaskStepSubtitle } from '../../lib/task-steps.ts'
@@ -29,6 +28,16 @@ export const TASK_BOARD_COLUMNS: readonly KanbanColumnDef<TaskBoardColumn>[] = [
   { id: 'done', label: '已完成', tone: 'ok', emptyHint: '暂无已完成任务' },
   { id: 'failed_cancelled', label: '已取消 / 失败', tone: 'danger', defaultFolded: true, emptyHint: '暂无取消或失败任务' },
 ]
+
+/** True when every registered execution node is online and every reported agent probe is available. */
+export function areAllExecutorsHealthy(nodes: readonly Node[]): boolean {
+  if (nodes.length === 0) return true
+  return nodes.every((nd) => {
+    if (nd.status !== 'online') return false
+    const probes = agentProbesOf(nd)
+    return probes.every((p) => p.available)
+  })
+}
 
 export function inferTaskBoardColumn(t: Task): TaskBoardColumn {
   if (t.status === 'failed' || t.status === 'cancelled') return 'failed_cancelled'
@@ -111,8 +120,12 @@ export function TasksTab({
   const [taskFilter, setTaskFilter] = useState<'all' | 'you' | 'run' | 'done'>('all')
   const [viewMode, setViewModeState] = useState<TasksViewMode>(readPersistedTasksView)
   const [dispatchOpen, setDispatchOpen] = useState(false)
+  const [executorsManualOpen, setExecutorsManualOpen] = useState<boolean | null>(null)
   const [depOverrides, setDepOverrides] = useState<Record<string, TaskDep[]>>({})
-  const localOnly = useMemo(() => isLocalOnlyNodes(nodes.map((n) => n.data)), [nodes])
+  const nodeDatas = useMemo(() => nodes.map((n) => n.data), [nodes])
+  const localOnly = useMemo(() => isLocalOnlyNodes(nodeDatas), [nodeDatas])
+  const allExecutorsHealthy = useMemo(() => areAllExecutorsHealthy(nodeDatas), [nodeDatas])
+  const executorsExpanded = executorsManualOpen ?? !allExecutorsHealthy
 
   const setViewMode = useCallback((next: TasksViewMode) => {
     setViewModeState(next)
@@ -186,17 +199,13 @@ export function TasksTab({
     async (task: Task, targetCol: TaskBoardColumn): Promise<KanbanMoveResult> => {
       const patch = taskPatchForBoardColumn(task, targetCol)
       try {
-        const res = await conn.request('PATCH', `/api/v1/tasks/${encodeURIComponent(task.id)}`, {
-          body: patch,
-          client_op_id: newOpId(),
-        })
-        if (res.status >= 200 && res.status < 300) {
+        const res = await w5.patchTask(task.id, patch)
+        if (res.ok) {
           const updated = (res.body as { task?: Task } | null)?.task
           if (updated) store.current('task', updated, res.seq)
           return { ok: true }
         }
-        const err = (res.body as { error?: string } | null)?.error
-        return { ok: false, error: err || `任务流转被拒绝（HTTP ${res.status}）` }
+        return { ok: false, error: res.error || `任务流转被拒绝（HTTP ${res.status}）` }
       } catch (e) {
         return { ok: false, error: e instanceof Error ? e.message : '连接中断，无法更新任务状态' }
       }
@@ -208,11 +217,8 @@ export function TasksTab({
     async (toId: string, nextDeps: TaskDep[], okMsg: string) => {
       setDepOverrides((prev) => ({ ...prev, [toId]: nextDeps }))
       try {
-        const res = await conn.request('PATCH', `/api/v1/tasks/${encodeURIComponent(toId)}`, {
-          body: { depends_on: nextDeps } satisfies TaskPatchReq,
-          client_op_id: newOpId(),
-        })
-        if (res.status >= 200 && res.status < 300) {
+        const res = await w5.patchTask(toId, { depends_on: nextDeps })
+        if (res.ok) {
           const updated = (res.body as { task?: Task } | null)?.task
           if (updated) store.current('task', updated, res.seq)
           toast.success(okMsg)
@@ -223,8 +229,7 @@ export function TasksTab({
           delete next[toId]
           return next
         })
-        const err = (res.body as { error?: string } | null)?.error
-        return { ok: false, error: err || `更新依赖失败（HTTP ${res.status}）` }
+        return { ok: false, error: res.error || `更新依赖失败（HTTP ${res.status}）` }
       } catch (e) {
         setDepOverrides((prev) => {
           const next = { ...prev }
@@ -363,62 +368,118 @@ export function TasksTab({
         onDispatched={(id) => onSelect({ kind: 'task', id })}
       />
 
-      {/* Connected Execution Hosts Strip */}
+      {/* Connected Execution Hosts Strip (collapsed into a quiet 1-line summary when all executors are healthy) */}
       {nodes.length > 0 ? (
         <div
           data-testid="tasks-executor-strip"
-          className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5"
+          data-expanded={executorsExpanded ? 'true' : 'false'}
+          className="flex flex-col gap-2"
         >
-          {nodes.map((n) => {
-            const nd = n.data
-            const online = nd.status === 'online'
-            const probes = agentProbesOf(nd)
-            const unavailable = probes.filter((p) => !p.available && p.reason)
-            const quotas = quotaLines(nd)
-            const hostLabel = displayExecutorHost(nd.id, nd.name, localOnly) ?? nd.name
-            return (
-              <div key={nd.id} className="ut-card p-3 flex flex-col gap-1.5" data-testid={`work-node-card-${nd.id}`}>
-                <div className="flex items-center gap-2">
-                  <span className={`w-2 h-2 rounded-full ${online ? 'bg-[var(--status-ok)]' : 'bg-[var(--ink-tertiary)]'}`} />
-                  <span className="text-xs font-semibold text-[var(--ink-primary)] truncate" title={nd.name}>
-                    {hostLabel}
+          <button
+            type="button"
+            data-testid="tasks-executor-toggle"
+            aria-expanded={executorsExpanded}
+            onClick={() => setExecutorsManualOpen((prev) => !(prev ?? !allExecutorsHealthy))}
+            className={`w-full px-3 py-2 rounded-[var(--r-inset)] border text-xs flex items-center justify-between gap-2 transition-colors ${
+              allExecutorsHealthy
+                ? 'border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)] text-[var(--ink-secondary)]'
+                : 'border-[var(--status-warn)]/35 bg-[var(--status-pending-bg)] text-[var(--ink-primary)]'
+            }`}
+          >
+            <span className="inline-flex items-center gap-2 min-w-0 truncate">
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  allExecutorsHealthy ? 'bg-[var(--status-ok)]' : 'bg-[var(--status-warn)]'
+                }`}
+              />
+              <span className="font-medium text-[var(--ink-primary)] shrink-0">
+                {localOnly
+                  ? allExecutorsHealthy
+                    ? '本机执行器就绪'
+                    : '本机执行器需检查'
+                  : allExecutorsHealthy
+                    ? `执行节点 ${nodeDatas.filter((d) => d.status === 'online').length}/${nodeDatas.length} 全部在线`
+                    : `执行节点 ${nodeDatas.filter((d) => d.status === 'online').length}/${nodeDatas.length}（存在未就绪项）`}
+              </span>
+              {(() => {
+                const runningTotal = nodeDatas.reduce((sum, d) => sum + (d.running || 0), 0)
+                const readyKinds = Array.from(
+                  new Set(
+                    nodeDatas.flatMap((d) =>
+                      agentProbesOf(d)
+                        .filter((p) => p.available)
+                        .map((p) => p.kind),
+                    ),
+                  ),
+                )
+                return (
+                  <span className="text-[var(--ink-tertiary)] truncate">
+                    {runningTotal > 0 ? `· 运行中 ${runningTotal}` : ''}
+                    {readyKinds.length > 0 ? ` · ${readyKinds.join(' / ')}` : ''}
                   </span>
-                  <span className="ml-auto text-xs text-[var(--ink-tertiary)]">{nodeStatusText(nd.status)}</span>
-                </div>
-                <div className="text-xs text-[var(--ink-secondary)] flex flex-wrap gap-1.5">
-                  <span>运行中 {nd.running}</span>
-                  {nd.cleanable > 0 ? <span>· 可清理 {nd.cleanable}</span> : null}
-                </div>
-                {probes.length > 0 ? (
-                  <div className="flex flex-wrap gap-1">
-                    {probes.map((p) => (
-                      <span
-                        key={p.kind}
-                        title={p.reason ?? p.bin ?? undefined}
-                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--r-micro)] font-mono text-xs border ${
-                          p.available
-                            ? 'border-[var(--status-ok)]/25 bg-[var(--status-online-bg)]/55 text-[var(--ink-primary)]'
-                            : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 text-[var(--ink-tertiary)]'
-                        }`}
-                      >
-                        <span className={`w-1 h-1 rounded-full ${p.available ? 'bg-[var(--status-ok)]' : 'bg-[var(--status-warn)]'}`} />
-                        <span>{p.kind}</span>
-                        {!p.available ? <span className="font-sans text-xs text-[var(--status-warn)]">未就绪</span> : null}
+                )
+              })()}
+            </span>
+            <span className="inline-flex items-center gap-1 text-[var(--ink-tertiary)] shrink-0">
+              <span>{executorsExpanded ? '收起' : '展开详情'}</span>
+              <Icon name={executorsExpanded ? 'chevronDown' : 'chevron'} size={11} />
+            </span>
+          </button>
+
+          {executorsExpanded ? (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {nodes.map((n) => {
+                const nd = n.data
+                const online = nd.status === 'online'
+                const probes = agentProbesOf(nd)
+                const unavailable = probes.filter((p) => !p.available && p.reason)
+                const quotas = quotaLines(nd)
+                const hostLabel = displayExecutorHost(nd.id, nd.name, localOnly) ?? nd.name
+                return (
+                  <div key={nd.id} className="ut-card p-3 flex flex-col gap-1.5" data-testid={`work-node-card-${nd.id}`}>
+                    <div className="flex items-center gap-2">
+                      <span className={`w-2 h-2 rounded-full ${online ? 'bg-[var(--status-ok)]' : 'bg-[var(--ink-tertiary)]'}`} />
+                      <span className="text-xs font-semibold text-[var(--ink-primary)] truncate" title={nd.name}>
+                        {hostLabel}
                       </span>
-                    ))}
+                      <span className="ml-auto text-xs text-[var(--ink-tertiary)]">{nodeStatusText(nd.status)}</span>
+                    </div>
+                    <div className="text-xs text-[var(--ink-secondary)] flex flex-wrap gap-1.5">
+                      <span>运行中 {nd.running}</span>
+                      {nd.cleanable > 0 ? <span>· 可清理 {nd.cleanable}</span> : null}
+                    </div>
+                    {probes.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {probes.map((p) => (
+                          <span
+                            key={p.kind}
+                            title={p.reason ?? p.bin ?? undefined}
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[var(--r-micro)] font-mono text-xs border ${
+                              p.available
+                                ? 'border-[var(--status-ok)]/25 bg-[var(--status-online-bg)]/55 text-[var(--ink-primary)]'
+                                : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 text-[var(--ink-tertiary)]'
+                            }`}
+                          >
+                            <span className={`w-1 h-1 rounded-full ${p.available ? 'bg-[var(--status-ok)]' : 'bg-[var(--status-warn)]'}`} />
+                            <span>{p.kind}</span>
+                            {!p.available ? <span className="font-sans text-xs text-[var(--status-warn)]">未就绪</span> : null}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                    {unavailable.length > 0 ? (
+                      <div className="text-xs text-[var(--ink-tertiary)] line-clamp-2 leading-snug" title={unavailable.map((p) => `${p.kind}：${p.reason}`).join('\n')}>
+                        {unavailable[0]!.kind}：{unavailable[0]!.reason}
+                      </div>
+                    ) : null}
+                    {quotas.length > 0 ? (
+                      <div className="text-xs text-[var(--ink-tertiary)]">{quotas[0]}</div>
+                    ) : null}
                   </div>
-                ) : null}
-                {unavailable.length > 0 ? (
-                  <div className="text-xs text-[var(--ink-tertiary)] line-clamp-2 leading-snug" title={unavailable.map((p) => `${p.kind}：${p.reason}`).join('\n')}>
-                    {unavailable[0]!.kind}：{unavailable[0]!.reason}
-                  </div>
-                ) : null}
-                {quotas.length > 0 ? (
-                  <div className="text-xs text-[var(--ink-tertiary)]">{quotas[0]}</div>
-                ) : null}
-              </div>
-            )
-          })}
+                )
+              })}
+            </div>
+          ) : null}
         </div>
       ) : null}
 

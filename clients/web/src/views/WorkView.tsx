@@ -19,19 +19,25 @@ import { MotionIndicator } from '../lib/motion.ts'
 import { useViewing } from '../lib/runtime.tsx'
 import { useWaitingCount } from '../lib/waiting.ts'
 import { isLocalOnlyNodes } from '../lib/task-capsule.ts'
-import { useHubGet, type InspectorSelection, type OpenSettingsHandler } from '../lib/workbench.ts'
+import {
+  mergeStoreEvents,
+  useHubGet,
+  type InspectorSelection,
+  type OpenSettingsHandler,
+  type WorkTab,
+} from '../lib/workbench.ts'
 import { ApprovalsTab } from './work/ApprovalsTab.tsx'
 import { MattersTab } from './work/MattersTab.tsx'
 import { TasksTab } from './work/TasksTab.tsx'
 import { TidyEventsTab } from './work/TidyEventsTab.tsx'
 import { WorkRuntimeStrip } from './work/WorkRuntimeStrip.tsx'
 
-type WorkTab = 'approvals' | 'matters' | 'tasks' | 'tidy'
-
 export function WorkView({
   selection,
   onSelect,
   onOpenSettings,
+  requestedTab,
+  requestedTabSeq = 0,
   activeMatterId = null,
   onOpenMatter,
   onOpenThread,
@@ -40,13 +46,15 @@ export function WorkView({
   selection: InspectorSelection
   onSelect: (sel: InspectorSelection) => void
   onOpenSettings?: OpenSettingsHandler
+  requestedTab?: WorkTab
+  requestedTabSeq?: number
   activeMatterId?: string | null
   onOpenMatter?: (id: string | null) => void
   onOpenThread?: (threadId: string) => void
   onNewMatterThread?: (matterId: number, domain: 'work' | 'personal') => void
 }) {
   useViewing('work')
-  const [tab, setTab] = useState<WorkTab>('approvals')
+  const [tab, setTab] = useState<WorkTab>(requestedTab ?? 'approvals')
   const [showTraces, setShowTraces] = useState(false)
   const [matterFilter, setMatterFilter] = useState<'open' | 'all'>('open')
   const [eventView, setEventView] = useState<'auto' | 'open' | 'all'>('auto')
@@ -56,11 +64,19 @@ export function WorkView({
   const [tidyRunBanner, setTidyRunBanner] = useState<string | null>(null)
   const [tidyRunErr, setTidyRunErr] = useState<string | null>(null)
 
+  useEffect(() => {
+    if (requestedTabSeq > 0 && requestedTab) {
+      setShowTraces(false)
+      setTab(requestedTab)
+    }
+  }, [requestedTab, requestedTabSeq])
+
   const connState = useConn()
   const approvals = useList(store, 'approval')
   const tasks = useList(store, 'task')
   const nodes = useList(store, 'node')
   const reads = useList(store, 'read')
+  const storeEvents = useList(store, 'event')
   const threadRecs = useList(store, 'thread')
   const threads = useMemo(() => threadRecs.map((r) => r.data), [threadRecs])
 
@@ -91,6 +107,12 @@ export function WorkView({
     }
   }, [tidyRes])
 
+  useEffect(() => {
+    if (eventsRes?.events) {
+      for (const ev of eventsRes.events) store.current('event', ev, eventsRes.seq)
+    }
+  }, [eventsRes])
+
   const { dismissed: dismissedDeliveries, storageWarning: dismissStorageWarning, dismiss: dismissDelivery } = useDismissedDeliveries()
   const pendingApprovals = useMemo(
     () =>
@@ -120,7 +142,10 @@ export function WorkView({
   }, [mattersRes, storeMatters, matterFilter])
 
   const tidyItems: Tidy[] = tidyRes?.items ?? []
-  const allEvents: Event[] = eventsRes?.events ?? []
+  const allEvents: Event[] = useMemo(
+    () => mergeStoreEvents(eventsRes?.events, storeEvents),
+    [eventsRes?.events, storeEvents],
+  )
   const openEvents: Event[] = useMemo(() => allEvents.filter((e) => e.state === 'open'), [allEvents])
   const effectiveEventView: 'open' | 'all' =
     eventView === 'auto' ? (openEvents.length === 0 && allEvents.length > 0 ? 'all' : 'open') : eventView
@@ -289,7 +314,7 @@ export function WorkView({
             <div className="flex flex-col gap-3">
               <div className="flex items-center justify-between gap-2 flex-wrap">
                 <div>
-                  <div className="text-sm font-semibold text-[var(--ink-primary)]">胶水层行为轨迹</div>
+                  <div className="text-sm font-semibold text-[var(--ink-primary)]">执行与审计轨迹</div>
                   <div className="text-xs text-[var(--ink-tertiary)] mt-0.5">
                     分拣、推送、审批、镜头、任务与守卫全链路留痕；点击任意条目在右侧检查器查看时间线。
                   </div>
@@ -365,6 +390,7 @@ export function WorkView({
               tidyRunBusy={tidyRunBusy}
               tidyRunBanner={tidyRunBanner}
               tidyRunErr={tidyRunErr}
+              selection={selection}
               onChangeEventView={setEventView}
               onChangeEventSourceFilter={setEventSourceFilter}
               onRunTidyNow={() => void handleRunTidyNow()}

@@ -559,15 +559,20 @@ app.whenReady().then(async () => {
     await getModelVault().seedFromLocalHub(path.join(app.getPath('userData'), 'local-hub')).catch(() => {})
     const current = readPairing()
     if (current?.mode === 'local') {
-      try {
-        const started = await getLocalHub().ensureStarted()
-        if (started.relayUrl !== current.relay) {
-          const updated: Pairing = { ...current, relay: started.relayUrl }
-          await writeFile(pairingFile(), JSON.stringify(updated), { mode: 0o600 })
-        }
-      } catch {
-        // Error state is captured in localHub.status() for the UI
-      }
+      // Start local Hub+Relay asynchronously so createWindow() opens immediately (matching SSH tunnel).
+      void getLocalHub()
+        .ensureStarted()
+        .then(async (started) => {
+          const latest = readPairing()
+          if (latest?.mode === 'local' && started.relayUrl !== latest.relay) {
+            const updated: Pairing = { ...latest, relay: started.relayUrl }
+            await writeFile(pairingFile(), JSON.stringify(updated), { mode: 0o600 })
+            win?.webContents.reload()
+          }
+        })
+        .catch(() => {
+          // Error state is captured in localHub.status() for the UI
+        })
     } else if (current?.relay?.startsWith('ws://')) {
       getTunnel().resume()
     } else if (!current) {

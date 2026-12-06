@@ -10,10 +10,9 @@ import type {
   MemoryKbStatusRes,
 } from '../../../../protocol/api/itself.ts'
 import { bridge, type LocalKbInfo } from '../../../shared/src/bridge.ts'
-import { newOpId } from '../../../shared/src/conn/writes.ts'
 import { isComposingKey } from '../../../shared/src/render/ime.ts'
 import { parseMarkdown } from '../../../shared/src/render/md.ts'
-import { conn } from '../conn/client.ts'
+import { conn, w5 } from '../conn/client.ts'
 import { Icon } from '../lib/icons.tsx'
 import { useHubGet } from '../lib/workbench.ts'
 import { Markdown } from '../render/Markdown.tsx'
@@ -276,11 +275,8 @@ export function KbWorkbenchPanel() {
         stage: targetStage,
       }
       try {
-        const res = await conn.request('POST', '/api/v1/memory/kb-claim-stage', {
-          body: reqBody,
-          client_op_id: newOpId(),
-        })
-        if (res.status >= 200 && res.status < 300) {
+        const res = await w5.kbClaimStage(reqBody)
+        if (res.ok) {
           const data = res.body as KbClaimGovernanceRes | undefined
           setBoardClaims((prev) =>
             prev.map((c) =>
@@ -302,8 +298,7 @@ export function KbWorkbenchPanel() {
           toast.success(`已将主张「${claim.topic}」移至「${KB_STAGE_LABELS[targetStage]}」`)
           return { ok: true }
         }
-        const err = (res.body as { error?: string } | null)?.error
-        return { ok: false, error: err || `主张流转被拒绝（HTTP ${res.status}）` }
+        return { ok: false, error: res.error || `主张流转被拒绝（HTTP ${res.status}）` }
       } catch (e) {
         return { ok: false, error: e instanceof Error ? e.message : '连接中断，无法更新主张状态' }
       }
@@ -468,7 +463,7 @@ export function KbWorkbenchPanel() {
             <p className="text-xs text-[var(--ink-tertiary)] mt-1">
               {kbStatus?.kb?.lastIngestAt
                 ? `最近索引同步：${kbStatus.kb.lastIngestAt.slice(0, 16).replace('T', ' ')} · 只读渐进检索与结构化 Claims 主张追踪`
-                : '本地多目录只读索引（仓库、文档、Wiki 与个人账本），严格按 §读5.1 分域隔离。'}
+                : '本地多目录只读索引（仓库、文档、Wiki 与个人账本），严格按工作与个人分域隔离。'}
             </p>
           </div>
           <div className="flex items-center gap-1.5 flex-wrap">
@@ -690,7 +685,7 @@ export function KbWorkbenchPanel() {
                   ) : null}
                   <div className="flex items-center justify-between gap-1.5 text-[10.5px] text-[var(--ink-tertiary)]">
                     <span className="ut-num truncate">
-                      {c.doc_date || c.kb_status}
+                      {c.doc_date || KB_STAGE_LABELS[c.stage] || c.kb_status}
                     </span>
                     <button
                       type="button"

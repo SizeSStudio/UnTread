@@ -8,6 +8,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { MatterRes, MatterTimelineRes, TimelineRes } from '../../../../protocol/api/ledgers.ts'
 import { store, w5 } from '../conn/client.ts'
 import { isComposingKey } from '../../../shared/src/render/ime.ts'
+import { opKind } from '../../../shared/src/w5/labels.ts'
 import { useEntity, useList } from '../store/hooks.ts'
 import { Icon } from '../lib/icons.tsx'
 import {
@@ -20,7 +21,7 @@ import {
   selectMatterThreads,
 } from '../lib/matter-detail.ts'
 import { fmtTime, RefusalBanner, useTarget } from '../lib/runtime.tsx'
-import { localDateStr, useHubGet, type InspectorSelection } from '../lib/workbench.ts'
+import { localDateStr, mergeStoreEvents, useHubGet, type InspectorSelection } from '../lib/workbench.ts'
 import { ApprovalCard } from './ApprovalCard.tsx'
 import { CompactDispatchBar } from './CompactDispatchBar.tsx'
 import { KbBindingBar, MatterTimeline } from './MatterTimeline.tsx'
@@ -50,6 +51,7 @@ export function MatterDetailView({
   const allThreads = useList(store, 'thread')
   const allApprovals = useList(store, 'approval')
   const storeNotes = useList(store, 'note')
+  const storeEvents = useList(store, 'event')
   const { busy: matterBusy, refusal: matterRefusal } = useTarget(`matter:${matterId}`)
   const { busy: noteBusy, refusal: noteRefusal } = useTarget('notes')
 
@@ -92,6 +94,9 @@ export function MatterDetailView({
 
   useEffect(() => {
     if (data?.matter) store.current('matter', data.matter, data.seq)
+    if (data?.events) {
+      for (const ev of data.events) store.current('event', ev, data.seq)
+    }
   }, [data])
 
   const childIds = useMemo(
@@ -152,14 +157,19 @@ export function MatterDetailView({
     [data?.ops],
   )
 
+  const mergedEvents = useMemo(
+    () => mergeStoreEvents(data?.events, storeEvents),
+    [data?.events, storeEvents],
+  )
+
   const openWaitMeEvents = useMemo(
-    () => (data?.events ?? []).filter((e) => e.state === 'open' && (e.level === 'decide' || e.level === 'reply')).slice(0, 3),
-    [data?.events],
+    () => mergedEvents.filter((e) => e.state === 'open' && (e.level === 'decide' || e.level === 'reply')).slice(0, 3),
+    [mergedEvents],
   )
 
   const openWaitThemEvents = useMemo(
-    () => (data?.events ?? []).filter((e) => e.state === 'open' && e.level === 'watch').slice(0, 3),
-    [data?.events],
+    () => mergedEvents.filter((e) => e.state === 'open' && e.level === 'watch').slice(0, 3),
+    [mergedEvents],
   )
 
   const handleRefreshAll = useCallback(() => {
@@ -752,7 +762,7 @@ export function MatterDetailView({
                       key={op.id}
                       className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-[var(--r-inset)] bg-[var(--bg-subtle)] text-xs"
                     >
-                      <span className="truncate text-[var(--ink-secondary)]">{op.summary || op.kind}</span>
+                      <span className="truncate text-[var(--ink-secondary)]">{op.summary || opKind(op.kind)}</span>
                       <button
                         type="button"
                         onClick={() => void w5.undoMatterOp(op.id).then(() => handleRefreshAll())}

@@ -95,9 +95,12 @@ describe('Issue #204 UI primitives architecture contracts', () => {
     assert.ok(switcherSrc.includes('Menu.RadioGroup'))
     assert.ok(switcherSrc.includes('Menu.RadioItem'))
     assert.equal(switcherSrc.includes("addEventListener('mousedown'"), false)
-    for (const tid of ['tier-switcher-trigger', 'tier-switcher-menu', 'composer-ease-toggle']) {
+    for (const tid of ['tier-switcher-trigger', 'tier-switcher-menu']) {
       assert.ok(switcherSrc.includes(`data-testid="${tid}"`), `TierSwitcher missing ${tid}`)
     }
+    assert.ok(switcherSrc.includes('showEaseInMenu = false'), 'TierSwitcher should keep ease toggle out of model dropdown by default')
+    const titlebarSrc = readWeb('src/shell/workbench/WorkbenchTitlebar.tsx')
+    assert.ok(titlebarSrc.includes('data-testid="titlebar-ease-toggle"'), 'WorkbenchTitlebar must host the dedicated 省心 toggle pill')
     assert.ok(switcherSrc.includes('data-testid={`tier-option-${opt.tier}`}'))
 
     assert.ok(slashSrc.includes('FloatingPopover'))

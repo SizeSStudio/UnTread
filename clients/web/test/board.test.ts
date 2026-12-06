@@ -271,6 +271,25 @@ describe('KanbanBoard & PlanDagView runtime logic and SSR smoke tests', () => {
       tasksMod.TASK_BOARD_COLUMNS.filter((c: { defaultFolded?: boolean }) => c.defaultFolded).map((c: { id: string }) => c.id),
       ['failed_cancelled'],
     )
+    assert.equal(tasksMod.areAllExecutorsHealthy([]), true)
+    assert.equal(
+      tasksMod.areAllExecutorsHealthy([
+        { id: 'local', name: 'local', status: 'online', agents: [{ kind: 'codex' }], agent_probes: [{ kind: 'codex', available: true }] },
+      ]),
+      true,
+    )
+    assert.equal(
+      tasksMod.areAllExecutorsHealthy([
+        { id: 'local', name: 'local', status: 'offline', agents: [], agent_probes: [] },
+      ]),
+      false,
+    )
+    assert.equal(
+      tasksMod.areAllExecutorsHealthy([
+        { id: 'local', name: 'local', status: 'online', agents: [], agent_probes: [{ kind: 'claude', available: false, reason: 'missing' }] },
+      ]),
+      false,
+    )
 
     // KB Governance board mapping & legacy kb_claims markdown fallback parser
     const sampleClaims: Pick<KbBoardClaim, 'stage' | 'kb_status'>[] = [
@@ -351,31 +370,28 @@ describe('Wave 3 Kanban Board & Plan DAG static contracts, API wiring, and secur
   const tasksSrc = readWeb('src/views/work/TasksTab.tsx')
   const kbSrc = readWeb('src/components/KbWorkbenchPanel.tsx')
 
-  it('wires all three surfaces to their protocol APIs with client_op_id and graceful fallbacks', () => {
-    // MattersTab: List | Board | Plan switcher, PATCH stage + w5.regroup fallback, legacy testids intact
+  it('wires all three surfaces to their protocol APIs through the w5 write queue with graceful fallbacks', () => {
+    // MattersTab: List | Board | Plan switcher, w5.patchMatterStage + w5.regroup fallback, legacy testids intact
     assert.ok(mattersSrc.includes('data-testid="matters-view-switcher"'))
-    assert.ok(mattersSrc.includes('PATCH') && mattersSrc.includes('/api/v1/matters/') && mattersSrc.includes('/stage'))
+    assert.ok(mattersSrc.includes('w5.patchMatterStage('))
     assert.ok(mattersSrc.includes('w5.regroup('))
-    assert.ok(mattersSrc.includes('client_op_id: newOpId()'))
     assert.ok(mattersSrc.includes('<KanbanBoard'))
     assert.ok(mattersSrc.includes('<PlanDagView'))
     assert.ok(mattersSrc.includes('data-testid="work-matters-by-mainline"'))
 
-    // TasksTab: List | Board | Plan (DAG) switcher, PATCH /api/v1/tasks/:id for status & depends_on, legacy testids intact
+    // TasksTab: List | Board | Plan (DAG) switcher, w5.patchTask for status & depends_on, legacy testids intact
     assert.ok(tasksSrc.includes('data-testid="tasks-view-switcher"'))
-    assert.ok(tasksSrc.includes('PATCH') && tasksSrc.includes('/api/v1/tasks/'))
+    assert.ok(tasksSrc.includes('w5.patchTask('))
     assert.ok(tasksSrc.includes('depends_on: nextDeps'))
-    assert.ok(tasksSrc.includes('client_op_id: newOpId()'))
     assert.ok(tasksSrc.includes('<KanbanBoard'))
     assert.ok(tasksSrc.includes('<PlanDagView'))
     assert.ok(tasksSrc.includes('data-testid="tasks-dispatch-toggle"'))
 
-    // KbWorkbenchPanel: 治理看板 mode, GET /api/v1/memory/kb-board + kb_claims fallback, POST /api/v1/memory/kb-claim-stage, preview modal
+    // KbWorkbenchPanel: 治理看板 mode, GET /api/v1/memory/kb-board + kb_claims fallback, w5.kbClaimStage, preview modal
     assert.ok(kbSrc.includes('data-testid={`kb-mode-${t.id}`}'))
     assert.ok(kbSrc.includes("{ id: 'board', label: '治理看板' }"))
     assert.ok(kbSrc.includes("'/api/v1/memory/kb-board'"))
-    assert.ok(kbSrc.includes("'/api/v1/memory/kb-claim-stage'"))
-    assert.ok(kbSrc.includes('client_op_id: newOpId()'))
+    assert.ok(kbSrc.includes('w5.kbClaimStage('))
     assert.ok(kbSrc.includes('<KanbanBoard'))
     assert.ok(kbSrc.includes('data-testid="kb-claim-preview-modal"'))
   })

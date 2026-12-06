@@ -1,4 +1,4 @@
-import { Users } from 'lucide-react'
+import { Archive, Users } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Thread } from '../../../../../protocol/api/entities.ts'
 import type { Room } from '../../../../../protocol/api/rooms.ts'
@@ -28,7 +28,13 @@ import {
 } from '../../lib/sidebar-topology.ts'
 import { displayExecutorHost, isLocalOnlyNodes } from '../../lib/task-capsule.ts'
 import { useWaitingCount } from '../../lib/waiting.ts'
-import { usePersistedBool, type InspectorSelection, type NavTab, type OpenSettingsHandler } from '../../lib/workbench.ts'
+import {
+  dispatchWorkTab,
+  usePersistedBool,
+  type InspectorSelection,
+  type NavTab,
+  type OpenSettingsHandler,
+} from '../../lib/workbench.ts'
 import type { ConnStatusMeta } from './WorkbenchTitlebar.tsx'
 import type { Rec } from '../../../../shared/src/store/store.ts'
 
@@ -428,7 +434,7 @@ export function WorkbenchSidebar({
                 }}
                 className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--status-ok)] hover:bg-[var(--status-online-bg)]"
               >
-                <Icon name="check" size={12} />
+                <Archive size={12} aria-hidden="true" />
               </button>
             ) : null}
           </div>
@@ -570,7 +576,7 @@ export function WorkbenchSidebar({
                     : 'hover:text-[var(--status-ok)] hover:bg-[var(--status-online-bg)]'
                 }`}
               >
-                <Icon name={isArchived ? 'refresh' : 'check'} size={isArchived ? 11 : 12} />
+                {isArchived ? <Icon name="refresh" size={11} /> : <Archive size={12} aria-hidden="true" />}
               </button>
             </div>
           </>
@@ -675,7 +681,7 @@ export function WorkbenchSidebar({
                 }}
                 className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--status-ok)] hover:bg-[var(--status-online-bg)] transition-colors"
               >
-                <Icon name="check" size={12} />
+                <Archive size={12} aria-hidden="true" />
               </button>
             ) : null}
             {canUnsettle ? (
@@ -1388,6 +1394,7 @@ export function WorkbenchSidebar({
             type="button"
             data-testid="sidebar-service-card"
             onClick={() => {
+              dispatchWorkTab('tasks')
               onNavigate('work')
               onDismissPeek()
             }}
