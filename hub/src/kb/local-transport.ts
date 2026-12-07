@@ -41,6 +41,42 @@ class LocalKbUnavailable extends Error {
   }
 }
 
+const SQLITE_READONLY_RECOVERY = 264;
+
+class LocalKbRecoveryNeeded extends Error {
+  readonly errcode = SQLITE_READONLY_RECOVERY;
+  constructor(dbPath: string) {
+    super(
+      `本机知识库 SQLite WAL 需要恢复 (SQLITE_READONLY_RECOVERY / 264): ${dbPath}；只读连接不会静默切写，请运行 ut kb recover`,
+    );
+    this.name = "LocalKbRecoveryNeeded";
+  }
+}
+
+function hasUnrecoveredWalWithoutShm(dbPath: string): boolean {
+  if (!dbPath || dbPath === ":memory:") return false;
+  const walPath = `${dbPath}-wal`;
+  const shmPath = `${dbPath}-shm`;
+  if (!existsSync(walPath) || existsSync(shmPath)) return false;
+  try {
+    return statSync(walPath).size > 0;
+  } catch {
+    return false;
+  }
+}
+
+function isRoRecoveryError(err: unknown, dbPath: string): boolean {
+  if (err instanceof LocalKbRecoveryNeeded) return true;
+  if (!err || typeof err !== "object") return false;
+  const e = err as { errcode?: unknown; errstr?: unknown; message?: unknown };
+  const code = Number(e.errcode);
+  if (code === SQLITE_READONLY_RECOVERY) return true;
+  const text = `${String(e.errstr ?? "")} ${String(e.message ?? "")}`;
+  if (/readonly.*recovery|SQLITE_READONLY_RECOVERY|unable to open.*shm/i.test(text)) return true;
+  if ((code === 8 || code === 14) && existsSync(`${dbPath}-wal`)) return true;
+  return false;
+}
+
 function canonPath(p: string): string {
   const abs = resolve(p);
   try { return realpathSync(abs); } catch { return abs; }
@@ -156,12 +192,23 @@ function withReadOnlyKbDb<T>(dbPath: string, fn: (db: DatabaseSync) => T): T {
   if (!dbPath || dbPath === ":memory:" || !existsSync(dbPath)) {
     throw new LocalKbUnavailable("kb.sqlite does not exist");
   }
-  const db = new DatabaseSync(dbPath, { readOnly: true });
+  if (hasUnrecoveredWalWithoutShm(dbPath)) {
+    throw new LocalKbRecoveryNeeded(dbPath);
+  }
+  let db: DatabaseSync | null = null;
   try {
+    db = new DatabaseSync(dbPath, { readOnly: true });
     db.exec("PRAGMA busy_timeout = 2500; PRAGMA query_only = ON;");
     return fn(db);
+  } catch (err) {
+    if (isRoRecoveryError(err, dbPath)) {
+      throw new LocalKbRecoveryNeeded(dbPath);
+    }
+    throw err;
   } finally {
-    try { db.close(); } catch { /* ignore */ }
+    if (db) {
+      try { db.close(); } catch { /* ignore */ }
+    }
   }
 }
 
@@ -263,13 +310,13 @@ export function createLocalKbTransport(opts: LocalKbTransportOpts = {}): LocalKb
         const effectiveScope: KbScope = resolveEffectiveScope(req.scope, rawArgScope);
         delete safeArgs.scope;
 
-        const fallbackOrUnavailable = async (): Promise<{ status: number; body?: unknown }> => {
+        const fallbackOrUnavailable = async (unavailableMsg?: string): Promise<{ status: number; body?: unknown }> => {
           statusCache = null;
           const fb = opts.fallback?.kbNode();
           if (fb && opts.fallback) {
             return opts.fallback.request(fb.deviceId, method, path, body, timeoutMs);
           }
-          return { status: 503, body: { error: "本机知识库未配置或未就绪" } };
+          return { status: 503, body: { error: unavailableMsg ?? "本机知识库未配置或未就绪" } };
         };
 
         const cfgPath = resolveHubLocalKbConfig(opts);
@@ -291,6 +338,7 @@ export function createLocalKbTransport(opts: LocalKbTransportOpts = {}): LocalKb
           }
           return { status: 200, body: res };
         } catch (err) {
+          if (err instanceof LocalKbRecoveryNeeded) return fallbackOrUnavailable(err.message);
           if (err instanceof LocalKbUnavailable) return fallbackOrUnavailable();
           return fallbackOrUnavailable();
         }

@@ -338,4 +338,169 @@ describe("Wave 1 end-to-end ingest", () => {
       opened.close();
     }
   });
+
+  it("excludes stale auto ghost entities from loadAliasMatchers, cleans empty legacyIds, refreshes dirBindings on Run 2+, prevents cross-domain folds, and gates owns_project on real DB kind", async () => {
+    const root = makeTempDir("kb-w0pre-routing-");
+    const reposDir = join(root, "repos");
+    const workProjectsDir = join(root, "work-projects");
+    const personalProjectsDir = join(root, "personal-projects");
+    const dataDir = join(root, "data");
+    mkdirSync(dataDir, { recursive: true });
+
+    gitRepo(join(reposDir, "core-svc"));
+
+    doc(join(workProjectsDir, "2026-03-01-launch-event", "agenda.md"), "# Launch agenda\nSynthetic.\n");
+    doc(join(workProjectsDir, "2026-04-01-launch-event", "recap.md"), "# Launch recap\nSynthetic.\n");
+    doc(join(workProjectsDir, "bound-to-repo", "notes.md"), "# Bound repo notes\nSynthetic.\n");
+    doc(join(workProjectsDir, "product-y", "spec.md"), "# Product Y spec\nSynthetic.\n");
+    doc(join(workProjectsDir, "2026-05-01-private-journal", "work-copy.md"), "# Work copy\nSynthetic.\n");
+    doc(join(workProjectsDir, "2026-06-01-redirected-pkg", "plan.md"), "# Redirected pkg\nSynthetic.\n");
+    doc(join(personalProjectsDir, "2026-05-01-harbor", "personal-diary.md"), "# Personal diary\nSynthetic.\n");
+
+    const pluginPath = join(root, "mock-online.mjs");
+    const now = Date.now();
+    const items = [
+      { id: "g:stale", kind: "feishu_doc", domain: "work:main", entity_hint: "ent:org:acme", title: "周报 PRJ77777 ghost-alias 进展", ts: now },
+      { id: "g:human", kind: "feishu_doc", domain: "work:main", entity_hint: "ent:org:acme", title: "周报 PRJ88888 进展", ts: now },
+      { id: "g:bound", kind: "feishu_doc", domain: "work:main", entity_hint: "ent:org:acme", title: "product-y 评审纪要", ts: now },
+    ];
+    writeFileSync(
+      pluginPath,
+      `for (const it of ${JSON.stringify(items)}) process.stdout.write(JSON.stringify(it) + "\\n");\n`,
+      "utf8",
+    );
+
+    const cfgPath = join(root, "kb.json");
+    const cfg: KbConfig = {
+      dbPath: join(dataDir, "kb.sqlite"),
+      snapshotHtmlPath: join(dataDir, "snapshot.html"),
+      mcpLogPath: join(dataDir, "mcp.jsonl"),
+      sessionLookbackDays: 30,
+      maxFileBytes: 5_000_000,
+      excludePatterns: ["/(?:\\.git|node_modules)/"],
+      seedEntities: [
+        { id: "ent:org:acme", kind: "org", domain: "work:main", name: "Acme Core", summary: "Synthetic org", aliases: ["Acme"] },
+        { id: "ent:proj:harbor", kind: "project", domain: "work:main", name: "Harbor", summary: "Work project", aliases: ["harbor"] },
+        { id: "ent:proj:private-journal", kind: "project", domain: "study:personal", name: "private-journal", summary: "Personal journal", aliases: ["private-journal"] },
+      ],
+      routingRules: { defaultWorkDomain: "work:main", defaultWorkEntityId: "ent:org:acme" },
+      repoRoots: [{ path: reposDir, domain: "work:main", org: "Acme", parentEntityId: "ent:org:acme" }],
+      projectHubMounts: [
+        {
+          id: "work-hub",
+          path: workProjectsDir,
+          domain: "work:main",
+          org: "Acme",
+          category: "office_doc",
+          parentEntityId: "ent:org:acme",
+          dirBindings: {
+            "bound-to-repo": "ent:repo:core-svc",
+            "product-y": "ent:topic:product-y",
+          },
+        },
+        {
+          id: "personal-hub",
+          path: personalProjectsDir,
+          domain: "study:personal",
+          org: "Personal",
+          category: "wiki_note",
+        },
+      ],
+      wikiMounts: [],
+      agentLogSources: [],
+      onlineSources: [{ id: "mock-online", name: "Mock Online", script: pluginPath, enabled: true, timeoutMs: 10_000 }],
+    };
+    writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
+
+    const opened = openKb(cfgPath);
+    try {
+      const { db } = opened;
+      // 1. Stale auto ghost entity with strong-key + name alias (must NOT match in loadAliasMatchers)
+      db.prepare(
+        `INSERT INTO entities(id, kind, domain, name, summary, aliases_json, meta_json, source, updated_at)
+         VALUES('ent:proj:2025-01-01-ghost', 'project', 'work:main', 'ghost-alias', '', '["ghost-alias","PRJ77777"]', '{}', 'auto', '2020-01-01T00:00:00.000Z')`,
+      ).run();
+      // 2. Human-authored entity with old updated_at (MUST remain active in loadAliasMatchers)
+      db.prepare(
+        `INSERT INTO entities(id, kind, domain, name, summary, aliases_json, meta_json, source, updated_at)
+         VALUES('ent:proj:human-kept', 'project', 'work:main', 'Human Kept', '', '["PRJ88888"]', '{}', 'human', '2020-01-01T00:00:00.000Z')`,
+      ).run();
+      // 3. Stale auto legacyIds ghost entities: one empty (should be pruned), one with a human_locked claim (must survive)
+      db.prepare(
+        `INSERT INTO entities(id, kind, domain, name, summary, aliases_json, meta_json, source, updated_at)
+         VALUES('ent:proj:2026-03-01-launch-event', 'project', 'work:main', '2026-03-01-launch-event', '', '[]', '{}', 'auto', '2020-01-01T00:00:00.000Z'),
+               ('ent:proj:2026-04-01-launch-event', 'project', 'work:main', '2026-04-01-launch-event', '', '[]', '{}', 'auto', '2020-01-01T00:00:00.000Z')`,
+      ).run();
+      db.prepare(
+        `INSERT INTO claims(claim_key, domain, entity_id, topic, text, status, human_locked, sensitivity)
+         VALUES('locked:legacy', 'work:main', 'ent:proj:2026-04-01-launch-event', 'Lock', 'Pinned claim', 'active', 1, 'public_work')`,
+      ).run();
+      // 4. Existing auto topic target for dirBindings (simulates Run 2 where ent:topic:product-y is auto with stale updated_at)
+      db.prepare(
+        `INSERT INTO entities(id, kind, domain, name, summary, aliases_json, meta_json, source, updated_at)
+         VALUES('ent:topic:product-y', 'topic', 'work:main', 'product-y', '', '["product-y"]', '{}', 'auto', '2020-01-01T00:00:00.000Z')`,
+      ).run();
+      // 5. Merge redirect for step-3 new entity canonicalization
+      db.prepare(
+        `INSERT INTO human_overrides(target_key, target_kind, verdict, reassign_entity, updated_at)
+         VALUES('merge:ent:proj:redirected-pkg', 'entity', 'merged', 'ent:proj:harbor', '2026-01-01T00:00:00.000Z')`,
+      ).run();
+
+      // Run 1
+      await runIngest(db, opened.cfg, opened.kbRoot);
+      const run1ProductY = db.prepare("SELECT kind, updated_at FROM entities WHERE id = 'ent:topic:product-y'").get() as { kind: string; updated_at: string };
+      assert.equal(run1ProductY.kind, "topic");
+      assert.notEqual(run1ProductY.updated_at, "2020-01-01T00:00:00.000Z", "auto dirBindings entity updated_at must refresh");
+
+      // Wait briefly so Run 2 gets a distinct timestamp, then run incremental Run 2
+      await new Promise((r) => setTimeout(r, 15));
+      await runIngest(db, opened.cfg, opened.kbRoot);
+      const run2ProductY = db.prepare("SELECT kind, updated_at FROM entities WHERE id = 'ent:topic:product-y'").get() as { kind: string; updated_at: string };
+      assert.equal(run2ProductY.kind, "topic");
+      assert.notEqual(run2ProductY.updated_at, run1ProductY.updated_at, "Run 2+ must keep refreshing auto dirBindings entity");
+
+      const onlineEnt = (id: string) =>
+        (db.prepare("SELECT entity_id FROM artifacts WHERE id = ?").get(`art:online:${id}`) as { entity_id: string | null } | undefined)?.entity_id;
+      assert.equal(onlineEnt("g:stale"), "ent:org:acme", "stale auto ghost entity must NOT hijack online routing");
+      assert.equal(onlineEnt("g:human"), "ent:proj:human-kept", "source='human' entity stays routable");
+      assert.equal(onlineEnt("g:bound"), "ent:topic:product-y", "dirBindings auto entity stays routable on Run 2+");
+
+      // Empty auto legacyIds ghost entity pruned; locked-claim legacy entity preserved
+      assert.equal(db.prepare("SELECT id FROM entities WHERE id = 'ent:proj:2026-03-01-launch-event'").get(), undefined);
+      assert.ok(db.prepare("SELECT id FROM entities WHERE id = 'ent:proj:2026-04-01-launch-event'").get());
+
+      // owns_project gated on real DB kind (no bogus edge to repo or topic)
+      const hasOwnsProj = (dst: string) =>
+        Boolean(db.prepare("SELECT 1 FROM graph_edges WHERE src = 'ent:org:acme' AND dst = ? AND rel = 'owns_project'").get(dst));
+      assert.equal(hasOwnsProj("ent:repo:core-svc"), false, "binding to repo must not emit owns_project");
+      assert.equal(hasOwnsProj("ent:topic:product-y"), false, "binding to topic must not emit owns_project");
+      assert.equal(hasOwnsProj("ent:proj:launch-event"), true);
+
+      // Cross-domain fold guard: work folder never folds into study:personal entity, and study:personal never folds into work entity
+      const artRow = (likeUri: string) =>
+        db.prepare("SELECT domain, entity_id FROM artifacts WHERE uri LIKE ?").get(`%${likeUri}`) as
+          | { domain: string; entity_id: string | null }
+          | undefined;
+      assert.equal(artRow("2026-05-01-private-journal/work-copy.md")?.domain, "work:main");
+      assert.notEqual(artRow("2026-05-01-private-journal/work-copy.md")?.entity_id, "ent:proj:private-journal");
+      assert.equal(
+        (db.prepare("SELECT domain FROM entities WHERE id = 'ent:proj:private-journal'").get() as { domain: string }).domain,
+        "study:personal",
+        "work folder must not overwrite study:personal entity domain",
+      );
+      assert.equal(artRow("2026-05-01-harbor/personal-diary.md")?.domain, "study:personal");
+      assert.notEqual(artRow("2026-05-01-harbor/personal-diary.md")?.entity_id, "ent:proj:harbor");
+      assert.equal(
+        (db.prepare("SELECT domain FROM entities WHERE id = 'ent:proj:harbor'").get() as { domain: string }).domain,
+        "work:main",
+        "personal folder must not overwrite work:main entity domain",
+      );
+
+      // Step-3 canonicalization via merge override routes redirected-pkg -> ent:proj:harbor
+      assert.equal(artRow("2026-06-01-redirected-pkg/plan.md")?.entity_id, "ent:proj:harbor");
+      assert.equal(db.prepare("SELECT id FROM entities WHERE id = 'ent:proj:redirected-pkg'").get(), undefined);
+    } finally {
+      opened.close();
+    }
+  });
 });

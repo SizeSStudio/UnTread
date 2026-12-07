@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
 import type { DatabaseSync } from "node:sqlite";
+import { withReadOnlyDb } from "./db.ts";
 import { dispatchKbTool, isKbToolName, KB_TOOL_DEFINITIONS } from "./dispatch.ts";
 import { isAccessScope, KB_VERSION } from "./types.ts";
 import type { AccessScope } from "./types.ts";
@@ -30,8 +31,13 @@ function send(msg: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify(msg) + "\n");
 }
 
+/**
+ * Start stdio MCP server.
+ * Passing a `dbPath` string (default from cli.ts) opens a short-lived read-only SQLite connection per
+ * tools/call and closes it immediately in finally, so idle MCP sessions hold zero FDs and never pin WAL frames.
+ */
 export function startMcpServer(
-  db: DatabaseSync,
+  dbOrPath: DatabaseSync | string,
   logPath?: string,
   opts?: { domainLabels?: Record<string, string> },
 ): void {
@@ -77,12 +83,23 @@ export function startMcpServer(
           send({ jsonrpc: "2.0", id, error: { code: -32601, message: `Unknown tool: ${name}` } });
           return;
         }
-        const res = dispatchKbTool(db, name, args, {
-          scope: envScope,
-          client: clientName,
-          logPath,
-          domainLabels: opts?.domainLabels,
-        });
+        const res =
+          typeof dbOrPath === "string"
+            ? withReadOnlyDb(dbOrPath, (roDb) =>
+                dispatchKbTool(roDb, name, args, {
+                  scope: envScope,
+                  client: clientName,
+                  logPath,
+                  domainLabels: opts?.domainLabels,
+                  readOnly: true,
+                }),
+              )
+            : dispatchKbTool(dbOrPath, name, args, {
+                scope: envScope,
+                client: clientName,
+                logPath,
+                domainLabels: opts?.domainLabels,
+              });
         if (!res.ok) {
           send({ jsonrpc: "2.0", id, error: { code: -32000, message: res.error || "tool execution failed" } });
           return;

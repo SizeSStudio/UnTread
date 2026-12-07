@@ -2,6 +2,7 @@
 // a worker thread spawns them, bounded, and this thread blocks on Atomics.wait. Each result matches runGit exactly:
 // trimmed stdout, "" on non-zero exit, signal, the 4 s timeout, spawn error or >1 MiB output. If the worker path
 // fails in any way, every query is re-run serially through runGit, so output never depends on which path ran.
+import { spawn } from "node:child_process";
 import { MessageChannel, receiveMessageOnPort, Worker } from "node:worker_threads";
 import { runGit } from "./util.ts";
 
@@ -80,4 +81,70 @@ export function runGitBatch(jobs: GitJob[]): string[] {
     }
   }
   return jobs.map((j) => runGit(j.cwd, j.args));
+}
+
+function runGitOneAsync(job: GitJob): Promise<string> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | null = null;
+    let child: ReturnType<typeof spawn>;
+    const done = (val: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolve(val);
+    };
+    const terminate = () => {
+      try { child.kill("SIGTERM"); } catch { /* ignore */ }
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          try { child.kill("SIGKILL"); } catch { /* ignore */ }
+        }, 1_000);
+        killTimer.unref();
+      }
+    };
+    try {
+      child = spawn("git", ["-C", job.cwd, ...job.args], { stdio: ["ignore", "pipe", "ignore"] });
+    } catch {
+      resolve("");
+      return;
+    }
+    const timer = setTimeout(() => {
+      terminate();
+      done("");
+    }, PER_CALL_TIMEOUT_MS);
+    timer.unref();
+    const chunks: Buffer[] = [];
+    let size = 0;
+    child.stdout?.on("data", (b: Buffer) => {
+      size += b.length;
+      if (size > MAX_STDOUT) {
+        terminate();
+        done("");
+      } else {
+        chunks.push(b);
+      }
+    });
+    child.once("error", () => done(""));
+    child.once("close", (code, signal) => {
+      done(code === 0 && !signal ? Buffer.concat(chunks).toString("utf8").trim() : "");
+    });
+  });
+}
+
+/** Async bounded-concurrency git batch for Phase 1 so the event loop stays responsive for lease heartbeats. */
+export async function runGitBatchAsync(jobs: GitJob[], opts?: { shouldAbort?: () => boolean }): Promise<string[]> {
+  if (jobs.length === 0) return [];
+  const out = new Array<string>(jobs.length).fill("");
+  let next = 0;
+  const lane = async () => {
+    while (next < jobs.length) {
+      if (opts?.shouldAbort?.()) return;
+      const i = next++;
+      out[i] = await runGitOneAsync(jobs[i]!);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, jobs.length) }, lane));
+  return out;
 }

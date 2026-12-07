@@ -1,6 +1,6 @@
 // Node-local Knowledge Base bridge (protocol/node/kb.ts <-> kb/src/index.ts).
-// Lazily opens kb.sqlite when a kb.json config exists, advertises Hello.kb, serves strictly read-only
-// POST /node/v1/kb/query (enforcing the hub-computed scope ceiling), and manages local watchers cleanly.
+// Uses short-lived read-only SQLite handles per status()/query() call (closed immediately in finally) so the node
+// daemon never pins WAL frames; local file watcher opens a writable handle only during active debounced ingests.
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -9,10 +9,14 @@ import {
   dispatchKbTool,
   expandHome,
   getKbStatus,
-  openKb,
+  KB_TOOLS,
+  KB_VERSION,
+  KbReadOnlyRecoveryError,
+  loadKbConfig,
   resolveKbConfigPath,
   startLocalWatchers,
-  type OpenedKb,
+  withReadOnlyDb,
+  type LoadedKbConfig,
 } from "../../kb/src/index.ts";
 
 export interface NodeKb {
@@ -96,31 +100,39 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
   const env = opts.env ?? process.env;
   const log = opts.log ?? (() => {});
   const configPath = resolveNodeKbConfig(opts.configPath, env);
-  let opened: OpenedKb | null = null;
+  let loaded: LoadedKbConfig | null = null;
   let watcher: { close: () => void; watchedCount: number } | null = null;
   let failed = false;
+  let closed = false;
 
-  const ensureOpen = (): OpenedKb | null => {
-    if (opened) return opened;
+  const ensureConfig = (): LoadedKbConfig | null => {
+    if (closed) return null;
+    if (loaded) return loaded;
     if (!configPath || failed) return null;
     try {
-      opened = openKb(configPath);
+      const cfg = loadKbConfig(configPath);
+      if (!cfg) {
+        failed = true;
+        return null;
+      }
+      loaded = cfg;
       const shouldWatch =
         opts.watch !== false &&
         env.UT_KB_WATCH !== "0" &&
         env.SBOT_KB_WATCH !== "0" &&
-        Array.isArray(opened.cfg.watchDirs) &&
-        opened.cfg.watchDirs.length > 0;
+        Array.isArray(loaded.cfg.watchDirs) &&
+        loaded.cfg.watchDirs.length > 0;
       if (shouldWatch) {
         try {
-          const tplPath = join(opened.kbRoot, "ui", "inspector.html");
-          const snapOut = opened.cfg.snapshotHtmlPath
-            ? expandTilde(opened.cfg.snapshotHtmlPath, opened.configDir)
+          const tplPath = join(loaded.kbRoot, "ui", "inspector.html");
+          const snapOut = loaded.cfg.snapshotHtmlPath
+            ? expandTilde(loaded.cfg.snapshotHtmlPath, loaded.configDir)
             : undefined;
+          // Pass dbPath string so watcher opens a writable handle only during active ingest runs (0 open FDs while idle).
           watcher = startLocalWatchers(
-            opened.db,
-            opened.cfg,
-            opened.kbRoot,
+            loaded.cfg.dbPath,
+            loaded.cfg,
+            loaded.kbRoot,
             existsSync(tplPath) ? tplPath : undefined,
             snapOut,
           );
@@ -129,25 +141,42 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
           log("kb watcher failed (non-fatal)", { err: String((e as Error)?.message ?? e).slice(0, 200) });
         }
       }
-      return opened;
+      return loaded;
     } catch (e) {
       failed = true;
-      log("kb open failed (non-fatal)", { err: String((e as Error)?.message ?? e).slice(0, 200) });
+      log("kb config load failed (non-fatal)", { err: String((e as Error)?.message ?? e).slice(0, 200) });
       return null;
     }
   };
 
   return {
     get enabled() {
-      return Boolean(configPath) && !failed;
+      return Boolean(configPath) && !failed && !closed;
     },
 
     status(): KbCapability | undefined {
-      const kb = ensureOpen();
+      const kb = ensureConfig();
       if (!kb) return undefined;
+      if (!existsSync(kb.cfg.dbPath)) {
+        return {
+          ready: false,
+          version: KB_VERSION,
+          artifacts: 0,
+          entities: 0,
+          claims: 0,
+          events: 0,
+          views: 0,
+          lastIngestAt: "",
+          tools: [...KB_TOOLS],
+        };
+      }
       try {
-        return getKbStatus(kb.db);
+        return withReadOnlyDb(kb.cfg.dbPath, (db) => getKbStatus(db));
       } catch (e) {
+        if (e instanceof KbReadOnlyRecoveryError) {
+          log("kb WAL requires recovery; read-only handle will not switch to read-write", { err: e.message });
+          return undefined;
+        }
         log("kb status failed", { err: String((e as Error)?.message ?? e).slice(0, 200) });
         return undefined;
       }
@@ -161,8 +190,8 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
           body: { error: `bad kb query: ${parsed.error.issues.slice(0, 3).map((i) => `${i.path.join(".") || "body"} ${i.message}`).join("; ")}` },
         };
       }
-      const kb = ensureOpen();
-      if (!kb) {
+      const kb = ensureConfig();
+      if (!kb || !existsSync(kb.cfg.dbPath)) {
         return { status: 503, body: { error: "本机知识库未配置或未就绪" } };
       }
       const req = parsed.data;
@@ -177,13 +206,21 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
 
       const logPath = kb.cfg.mcpLogPath ? expandTilde(kb.cfg.mcpLogPath, kb.configDir) : undefined;
       try {
-        const res: KbQueryRes = dispatchKbTool(kb.db, req.tool, safeArgs, {
-          scope: effectiveScope,
-          client: req.client ?? "untread-hub",
-          ...(logPath ? { logPath } : {}),
-        });
+        const res: KbQueryRes = withReadOnlyDb(kb.cfg.dbPath, (db) =>
+          dispatchKbTool(db, req.tool, safeArgs, {
+            scope: effectiveScope,
+            client: req.client ?? "untread-hub",
+            domainLabels: kb.cfg.routingRules?.domainLabels,
+            readOnly: true,
+            ...(logPath ? { logPath } : {}),
+          }),
+        );
         return { status: 200, body: res };
       } catch (e) {
+        if (e instanceof KbReadOnlyRecoveryError) {
+          log("kb query blocked by WAL recovery state", { tool: req.tool, err: e.message });
+          return { status: 503, body: { error: e.message } };
+        }
         const msg = String((e as Error)?.message ?? e).slice(0, 200);
         log("kb query failed", { tool: req.tool, err: msg });
         return { status: 500, body: { error: `kb query failed: ${msg}` } };
@@ -191,10 +228,10 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
     },
 
     close(): void {
+      closed = true;
       try { watcher?.close(); } catch { /* ignore */ }
       watcher = null;
-      try { opened?.close(); } catch { /* ignore */ }
-      opened = null;
+      loaded = null;
     },
   };
 }

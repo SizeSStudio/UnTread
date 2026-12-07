@@ -174,6 +174,8 @@ export interface KbConfig {
   snapshotHtmlPath: string;
   mcpLogPath: string;
   wikiViewDir?: string;
+  /** Opt-in flag for legacy static Git wiki-view/ markdown generation (default false). */
+  enableLegacyWikiView?: boolean;
   ocrBinaryPath?: string;
   watchDirs?: string[];
   sessionLookbackDays: number;

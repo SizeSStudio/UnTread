@@ -120,13 +120,30 @@ export interface AliasMatcher {
   asciiRe: RegExp | null;
 }
 
-export function loadAliasMatchers(db: DatabaseSync): AliasMatcher[] {
+export function loadAliasMatchers(
+  db: DatabaseSync,
+  currentRunIso?: string,
+  canonicalEntity?: (id: string) => string,
+): AliasMatcher[] {
   const out: { id: string; domain: string; alias: string; asciiRe: RegExp | null }[] = [];
-  for (const r of db
-    .prepare(
-      "SELECT id, domain, name, aliases_json FROM entities WHERE kind != 'person' AND domain NOT IN ('archive:legacy', 'ref:external')",
-    )
-    .all() as unknown as { id: string; domain: string; name: string; aliases_json: string }[]) {
+  const rows = (
+    currentRunIso
+      ? db
+          .prepare(
+            `SELECT id, domain, name, aliases_json FROM entities
+             WHERE kind != 'person' AND domain NOT IN ('archive:legacy', 'ref:external')
+               AND (source = 'human' OR updated_at = ?)`,
+          )
+          .all(currentRunIso)
+      : db
+          .prepare(
+            "SELECT id, domain, name, aliases_json FROM entities WHERE kind != 'person' AND domain NOT IN ('archive:legacy', 'ref:external')",
+          )
+          .all()
+  ) as unknown as { id: string; domain: string; name: string; aliases_json: string }[];
+  for (const r of rows) {
+    // Skip merged/redirected entity rows so superseded aliases never hijack routing.
+    if (canonicalEntity && canonicalEntity(r.id) !== r.id) continue;
     const aliases = safeJsonStringArray(r.aliases_json);
     const seen = new Set<string>();
     for (const al of [r.name, ...aliases]) {

@@ -4,8 +4,10 @@
 //
 // ※ `restore` and `up` do not go through an already-running hub socket: `restore` runs with the hub stopped (it replaces
 // the DB under it), and `up` starts a local loopback relay + hub in one command.
+import { spawn } from "node:child_process";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { home } from "./home.ts";
 import { adminRequest } from "./admin-socket.ts";
 import { BackupError, restore } from "./backup.ts";
@@ -30,6 +32,7 @@ export type Cmd =
   | { cmd: "later"; name: string; wave: string }
   | ImportCmd
   | ConfigCmd
+  | { cmd: "kb"; args: string[] }
   | { cmd: "help" };
 
 export class Usage extends Error {}
@@ -50,7 +53,8 @@ const USAGE = `ut <命令>
   import status                             导入进度
   import verify --old-db <副本> [--old-home <目录>]   对账表，只出数字
   config show <文件>                         看 config/ 里的一个文件
-  config edit <文件>                         用 $EDITOR 改，和客户端的编辑器同一条存法；放宽的要确认`;
+  config edit <文件>                         用 $EDITOR 改，和客户端的编辑器同一条存法；放宽的要确认
+  kb <ingest|compact|recover|...>           管理本机知识库（扫描、压缩回收 WAL、崩溃恢复、只读检索等）`;
 
 const LATER: Record<string, string> = { chat: "W3", upgrade: "W4" };
 
@@ -133,6 +137,7 @@ export function parseArgs(argv: string[]): Cmd {
   }
   if (cmd === "import") return parseImport(rest, (m) => new Usage(m));
   if (cmd === "config") return parseConfig(rest, (m) => new Usage(m));
+  if (cmd === "kb") return { cmd: "kb", args: rest };
   if (cmd === "upgrade") {
     if (rest[0] !== "--ref" || !rest[1] || rest.length !== 2) throw new Usage("upgrade --ref <sha>");
   } else if (cmd === "chat") {
@@ -168,6 +173,42 @@ export async function run(argv: string[], out: Print = (s) => process.stdout.wri
     case "later": err(`ut ${c.name}: not yet (${c.wave})`); return 3;
     case "import": return importCmd(c, { out, err, admin: (m, p, b) => admin(err, m, p, b), io });
     case "config": return configCmd(c, { out, err, ...(io ? { io } : {}) });
+    case "kb": {
+      const kbCliPath = fileURLToPath(new URL("../../kb/src/cli.ts", import.meta.url));
+      const isRawStdio = c.args.includes("mcp") || c.args.includes("serve");
+      return new Promise<number>((resolveCode) => {
+        let settled = false;
+        const finish = (code: number) => {
+          if (settled) return;
+          settled = true;
+          resolveCode(code);
+        };
+        const child = spawn(process.execPath, [kbCliPath, ...c.args], {
+          stdio: isRawStdio ? "inherit" : ["inherit", "pipe", "pipe"],
+        });
+        if (!isRawStdio) {
+          let outBuf = "";
+          let errBuf = "";
+          child.stdout?.on("data", (chunk: Buffer) => { outBuf += chunk.toString("utf8"); });
+          child.stderr?.on("data", (chunk: Buffer) => { errBuf += chunk.toString("utf8"); });
+          child.once("close", (code) => {
+            if (settled) return;
+            const trimmedOut = outBuf.replace(/\n$/, "");
+            const trimmedErr = errBuf.replace(/\n$/, "");
+            if (trimmedOut) out(trimmedOut);
+            if (trimmedErr) err(trimmedErr);
+            finish(code ?? 1);
+          });
+        } else {
+          child.once("close", (code) => finish(code ?? 1));
+        }
+        child.once("error", (e) => {
+          if (settled) return;
+          err(`ut kb 执行失败：${e.message}`);
+          finish(1);
+        });
+      });
+    }
     case "up": {
       let handle;
       try {

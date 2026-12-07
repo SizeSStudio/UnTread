@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolvePluginScriptPath } from "../../config.ts";
 import type { ArtifactKind, KbConfig, KbOnlineSourceConfig } from "../../types.ts";
-import { beginTx, commitTx, type IngestContext } from "../context.ts";
+import type { IngestContext } from "../context.ts";
 import type { AliasResolver } from "../routing.ts";
 import type { IngestOptions, OnlineSourceStatus, Route } from "../types.ts";
 import { parsePluginSensitivity } from "../util.ts";
@@ -239,24 +239,31 @@ export function refineOnlineRoute(
 
 /** Apply already-fetched online source payloads synchronously inside the caller's write transaction. */
 export function applyOnlineSources(ctx: IngestContext, fetched: FetchedOnlineSource[], aliases?: AliasResolver): void {
-  const { db, opts, runId, onlineStatuses, n } = ctx;
+  const { opts, onlineStatuses, n } = ctx;
   const { defaultWorkDomain, defaultWorkEntityId } = ctx.routing;
   const { upsertView, insertEvent } = ctx.st;
 
   if (opts.skipOnline) {
-    db.prepare("UPDATE artifacts SET last_seen_run = ? WHERE category = 'online_source'").run(runId);
+    // Do NOT add online:* scopes to completedScopes -> existing online artifacts remain untouched without dirty writes.
+    ctx.allOnlineSucceeded = false;
     return;
   }
 
+  let allSucceeded = true;
   for (const entry of fetched) {
     const { src, elapsedMs, statusOverride, res } = entry;
     if (statusOverride) {
       onlineStatuses.push(statusOverride);
+      if (src.enabled) allSucceeded = false;
       continue;
     }
-    if (!res) continue;
+    if (!res) {
+      allSucceeded = false;
+      continue;
+    }
     const timeoutMs = Math.max(100, src.timeoutMs ?? 28_000);
     if (!res.timedOut && res.code === 2) {
+      allSucceeded = false;
       onlineStatuses.push({
         id: src.id,
         name: src.name,
@@ -335,6 +342,13 @@ export function applyOnlineSources(ctx: IngestContext, fetched: FetchedOnlineSou
         insertEvent.run(`online:${String(it.id)}`, kind, dom, eid, evTs, src.id, evSummary, aid, 0, itemSens);
       }
     }
+    const completedCleanly = !res.timedOut && !res.truncated && !res.spawnError && res.code === 0;
+    if (completedCleanly) {
+      // Only mark online scope complete when plugin finished cleanly; timeouts/errors fail closed and preserve prior docs.
+      ctx.completedScopes.add(`online:${src.id}`);
+    } else {
+      allSucceeded = false;
+    }
     if (res.timedOut) {
       onlineStatuses.push({
         id: src.id,
@@ -351,19 +365,12 @@ export function applyOnlineSources(ctx: IngestContext, fetched: FetchedOnlineSou
         id: src.id,
         name: src.name,
         enabled: true,
-        status: res.code === 0 && !res.truncated ? (cnt > 0 ? "ok" : "empty") : (res.spawnError && cnt === 0 ? "error" : "partial"),
+        status: completedCleanly ? (cnt > 0 ? "ok" : "empty") : (res.spawnError && cnt === 0 ? "error" : "partial"),
         count: cnt,
         elapsedMs,
         note: noteText,
       });
     }
   }
-}
-
-export async function ingestOnlineSources(ctx: IngestContext): Promise<void> {
-  const wasInTx = ctx.inTx;
-  if (wasInTx) commitTx(ctx);
-  const fetched = await fetchOnlineSources(ctx.cfg, ctx.rootDir, ctx.opts);
-  if (wasInTx) beginTx(ctx);
-  applyOnlineSources(ctx, fetched);
+  ctx.allOnlineSucceeded = allSucceeded;
 }

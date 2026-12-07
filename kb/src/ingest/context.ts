@@ -81,12 +81,16 @@ export function prepareStatements(db: DatabaseSync) {
   const getChunkIds = db.prepare("SELECT cid FROM chunks WHERE artifact_id = ?");
   const delFtsByRowid = db.prepare("DELETE FROM chunks_fts WHERE rowid = ?");
   const delChunksByArt = db.prepare("DELETE FROM chunks WHERE artifact_id = ?");
-  const getCache = db.prepare("SELECT mtime, bytes, text, text_gz, headings_json, parse_status, parse_note FROM parse_cache WHERE uri = ?");
+  const getCache = db.prepare(
+    "SELECT mtime, bytes, text, text_gz, headings_json, parse_status, parse_note, cached_at FROM parse_cache WHERE uri = ?",
+  );
   const putCache = db.prepare(`
-    INSERT OR REPLACE INTO parse_cache(uri, mtime, bytes, text, text_gz, headings_json, parse_status, parse_note)
-    VALUES(?, ?, ?, '', ?, ?, ?, ?)
+    INSERT OR REPLACE INTO parse_cache(uri, mtime, bytes, text, text_gz, headings_json, parse_status, parse_note, cached_at)
+    VALUES(?, ?, ?, '', ?, ?, ?, ?, ?)
   `);
   const getEntityDomain = db.prepare("SELECT domain FROM entities WHERE id = ?");
+  const getEntityInfo = db.prepare("SELECT kind, domain, source, updated_at FROM entities WHERE id = ?");
+  const getChunksTextByArt = db.prepare("SELECT raw_text FROM chunks WHERE artifact_id = ? ORDER BY ord ASC");
   const delOwnsRepoEdge = db.prepare("DELETE FROM graph_edges WHERE src = ? AND dst = ? AND rel = 'owns_repo'");
   const moveEdgeSrc = db.prepare("UPDATE OR IGNORE graph_edges SET src = ? WHERE src = ?");
   const delEdgesBySrc = db.prepare("DELETE FROM graph_edges WHERE src = ?");
@@ -95,6 +99,12 @@ export function prepareStatements(db: DatabaseSync) {
   const delNonHumanEntity = db.prepare("DELETE FROM entities WHERE id = ? AND source != 'human'");
   const delEdgesTouching = db.prepare("DELETE FROM graph_edges WHERE src = ? OR dst = ?");
   const delEntity = db.prepare("DELETE FROM entities WHERE id = ?");
+  const countArtifactsByEntity = db.prepare("SELECT COUNT(*) AS n FROM artifacts WHERE entity_id = ?");
+  const countLockedClaimsByEntity = db.prepare("SELECT COUNT(*) AS n FROM claims WHERE entity_id = ? AND human_locked = 1");
+  const countOverridesByEntity = db.prepare("SELECT COUNT(*) AS n FROM human_overrides WHERE reassign_entity = ?");
+  const repointEventsEntity = db.prepare("UPDATE events SET entity_id = ? WHERE entity_id = ?");
+  const repointClaimsEntity = db.prepare("UPDATE claims SET entity_id = ? WHERE entity_id = ?");
+  const repointViewsEntity = db.prepare("UPDATE views SET entity_id = ? WHERE entity_id = ?");
   return {
     upsertEntity,
     insertArtifact,
@@ -115,6 +125,8 @@ export function prepareStatements(db: DatabaseSync) {
     getCache,
     putCache,
     getEntityDomain,
+    getEntityInfo,
+    getChunksTextByArt,
     delOwnsRepoEdge,
     moveEdgeSrc,
     delEdgesBySrc,
@@ -123,6 +135,12 @@ export function prepareStatements(db: DatabaseSync) {
     delNonHumanEntity,
     delEdgesTouching,
     delEntity,
+    countArtifactsByEntity,
+    countLockedClaimsByEntity,
+    countOverridesByEntity,
+    repointEventsEntity,
+    repointClaimsEntity,
+    repointViewsEntity,
   };
 }
 
@@ -152,6 +170,7 @@ export interface IngestContext {
   opts: IngestOptions;
   t0: number;
   runId: string;
+  nowMs: number;
   nowIso: string;
   routing: Routing;
   overrides: Map<string, OverrideRow>;
@@ -165,16 +184,26 @@ export interface IngestContext {
   pendingLinks: { srcArt: string; target: string }[];
   seenUris: Set<string>;
   pendingFiles: PendingFile[];
+  completedScopes: Set<string>;
+  completedRepoRoots: string[];
+  allOnlineSucceeded: boolean;
   n: IngestCounters;
   onlineStatuses: OnlineSourceStatus[];
   chunksCleared: boolean;
   inTx: boolean;
 }
 
-export function createIngestContext(db: DatabaseSync, cfg: KbConfig, rootDir: string, opts: IngestOptions): IngestContext {
-  const t0 = performance.now();
-  const runId = `run_${Date.now().toString(36)}`;
-  const nowIso = new Date().toISOString();
+export function createIngestContext(
+  db: DatabaseSync,
+  cfg: KbConfig,
+  rootDir: string,
+  opts: IngestOptions,
+  extra?: { runId?: string; t0?: number; nowMs?: number },
+): IngestContext {
+  const t0 = extra?.t0 ?? performance.now();
+  const nowMs = extra?.nowMs ?? Date.now();
+  const runId = extra?.runId ?? `run_${nowMs.toString(36)}`;
+  const nowIso = new Date(nowMs).toISOString();
   const routing = compileRouting(cfg);
 
   // Load human overrides first so manual entity reassignments & locked verdicts ALWAYS win
@@ -185,7 +214,7 @@ export function createIngestContext(db: DatabaseSync, cfg: KbConfig, rootDir: st
 
   const existingById = new Map<string, ExistingArtifactRow>();
   for (const r of db
-    .prepare("SELECT id, uri, mtime, bytes, entity_id, domain, parsed_chars, content_sha256, parse_status, parse_note, sensitivity FROM artifacts")
+    .prepare("SELECT id, uri, mtime, bytes, entity_id, domain, mount_id, parsed_chars, content_sha256, parse_status, parse_note, sensitivity FROM artifacts")
     .all() as unknown as ExistingArtifactRow[]) {
     existingById.set(String(r.id), r);
   }
@@ -220,6 +249,7 @@ export function createIngestContext(db: DatabaseSync, cfg: KbConfig, rootDir: st
     opts,
     t0,
     runId,
+    nowMs,
     nowIso,
     routing,
     overrides,
@@ -233,6 +263,9 @@ export function createIngestContext(db: DatabaseSync, cfg: KbConfig, rootDir: st
     pendingLinks: [],
     seenUris: new Set(),
     pendingFiles: [],
+    completedScopes: new Set(),
+    completedRepoRoots: [],
+    allOnlineSucceeded: !opts.skipOnline,
     n: {
       incrementalSkipped: 0,
       incrementalUpdated: 0,

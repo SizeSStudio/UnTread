@@ -1,8 +1,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createConnection } from "node:net";
-import { statSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { tempHome } from "./helpers.ts";
 import { Usage, parseArgs, run } from "../src/cli.ts";
 import { FRAME_MAX, FrameReader, adminRequest, adminSocketPath, encodeLen, startAdminSocket } from "../src/admin-socket.ts";
@@ -26,6 +27,8 @@ test("parseArgs: the commands 03 lists", () => {
   assert.equal((parseArgs(["import", "verify", "--old-db", "rel.db"]) as { oldDb: string }).oldDb.startsWith("/"), true);
   assert.deepEqual(parseArgs(["import", "config", "--pick", "--old-home", "/x/home"]), { cmd: "import", sub: "config", oldHome: "/x/home" });
   assert.deepEqual(parseArgs(["import", "status"]), { cmd: "import", sub: "status" });
+  assert.deepEqual(parseArgs(["kb", "compact"]), { cmd: "kb", args: ["compact"] });
+  assert.deepEqual(parseArgs(["kb", "--config", "/x/kb.json", "recover"]), { cmd: "kb", args: ["--config", "/x/kb.json", "recover"] });
   for (const bad of [["import"], ["import", "anything"], ["import", "config"], ["import", "plan"], ["import", "run", "--old-db", "/x"], ["import", "plan", "--old-db", "/x", "--days", "0"], ["import", "plan", "--old-db", "/x", "--bogus"]]) assert.throws(() => parseArgs(bad), Usage, bad.join(" "));
   for (const bad of [["restore", "f"], ["restore"], ["upgrade"], ["devices", "x"], ["pair", "-x"], ["pair", "--node", "--node"], ["pair", "--phone", "--node"], ["devices", "rm"], ["nope"], ["status", "x"]]) assert.throws(() => parseArgs(bad), Usage, bad.join(" "));
   assert.deepEqual(parseArgs([]), { cmd: "help" });
@@ -86,4 +89,44 @@ test("frames: oversize length drops the connection; split chunks reassemble", as
     });
     assert.ok(closed);
   } finally { await new Promise<void>((res) => server.close(() => res())); }
+});
+
+test("ut kb compact runs kb/src/cli.ts compact and truncates WAL to 0 bytes", async () => {
+  const h = tempHome("cli-kb-compact");
+  const kbDir = join(h.root, "kb");
+  mkdirSync(kbDir, { recursive: true });
+  const dbPath = join(kbDir, "kb.sqlite");
+  const cfgPath = join(kbDir, "kb.json");
+  writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      dbPath,
+      snapshotHtmlPath: join(kbDir, "snap.html"),
+      mcpLogPath: join(kbDir, "mcp.jsonl"),
+      sessionLookbackDays: 7,
+      maxFileBytes: 1_000_000,
+      excludePatterns: [],
+      repoRoots: [],
+      wikiMounts: [],
+      agentLogSources: [],
+    }),
+    "utf8",
+  );
+  // Seed minimal WAL DB with uncheckpointed frames via ut kb ingest then write WAL frames
+  const out1: string[] = [];
+  const err1: string[] = [];
+  const code1 = await run(["kb", "--config", cfgPath, "ingest", "--skip-online"], (s) => out1.push(s), (s) => err1.push(s));
+  assert.equal(code1, 0, err1.join("\n"));
+
+  const w = new DatabaseSync(dbPath);
+  w.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+  w.prepare("INSERT OR REPLACE INTO meta(key, val) VALUES ('pad', ?)").run("x".repeat(8000));
+  w.close();
+
+  const out2: string[] = [];
+  const err2: string[] = [];
+  const code2 = await run(["kb", "--config", cfgPath, "compact"], (s) => out2.push(s), (s) => err2.push(s));
+  assert.equal(code2, 0, err2.join("\n"));
+  assert.match(out2.join("\n"), /wal=0 B/);
+  assert.equal(existsSync(`${dbPath}-wal`) ? statSync(`${dbPath}-wal`).size : 0, 0);
 });
