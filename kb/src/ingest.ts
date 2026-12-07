@@ -84,7 +84,7 @@ function ingestSyncPhases(
     ingestFolderMounts(ctx, aliases);
     indexPendingFiles(ctx);
     ingestSessions(ctx, makeSessionRouter(ctx.routing, ctx.repoCanonicalByName, aliases));
-    applyOnlineSources(ctx, fetchedOnline);
+    applyOnlineSources(ctx, fetchedOnline, aliases);
     registerPeople(ctx);
     const prunedVanished = pruneVanished(ctx);
     linkAndEvolveClaims(ctx);
