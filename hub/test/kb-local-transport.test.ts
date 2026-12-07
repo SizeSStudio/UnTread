@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
@@ -475,6 +475,46 @@ test("Case 5: localStatus reflects external WAL commits immediately without 2s s
     assert.ok(!body.text.includes("study:personal"), "fail-closed work_only must hide study:personal");
   } finally {
     writer.close();
+    transport.close();
+  }
+});
+
+test("Case 6: Hub LocalKbTransport refuses RW fallback on WAL-without-shm crash state, guides ut kb recover, and recovers cleanly", async () => {
+  const h = await w1dHome("kb-local-wal-crash");
+  const { cfgPath, dbPath } = await seedLocalKb(h);
+  const transport = createLocalKbTransport({ homeRoot: h.root, env: {} });
+
+  // Simulate crash: uncheckpointed -wal without -shm
+  const w = new DatabaseSync(dbPath);
+  w.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+  w.prepare("INSERT OR REPLACE INTO meta(key, val) VALUES ('hub_crash_test', 'alive')").run();
+  const crashed = join(h.root, "kb", "crashed.sqlite");
+  copyFileSync(dbPath, crashed);
+  copyFileSync(`${dbPath}-wal`, `${crashed}-wal`);
+  w.close();
+  rmSync(dbPath, { force: true });
+  rmSync(`${dbPath}-wal`, { force: true });
+  rmSync(`${dbPath}-shm`, { force: true });
+  renameSync(crashed, dbPath);
+  renameSync(`${crashed}-wal`, `${dbPath}-wal`);
+  assert.ok(existsSync(`${dbPath}-wal`) && statSync(`${dbPath}-wal`).size > 0);
+  assert.equal(existsSync(`${dbPath}-shm`), false);
+
+  try {
+    assert.equal(transport.localStatus(), undefined);
+    const res = await transport.request(LOCAL_KB_DEVICE_ID, "POST", "/node/v1/kb/query", {
+      tool: "kb_overview",
+      scope: "owner",
+    });
+    assert.equal(res.status, 503);
+    assert.match(JSON.stringify(res.body), /ut kb recover/);
+    assert.equal(existsSync(`${dbPath}-shm`), false, "Hub RO transport must not create -shm in crash state");
+
+    // Recover via kb CLI recover subcommand and verify transport immediately resumes
+    await execFileAsync(process.execPath, [KB_CLI_PATH, "--config", cfgPath, "recover"]);
+    const st = transport.localStatus();
+    assert.equal(st?.ready, true);
+  } finally {
     transport.close();
   }
 });

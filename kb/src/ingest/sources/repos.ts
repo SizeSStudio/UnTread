@@ -5,8 +5,9 @@ import { expandHome } from "../../config.ts";
 import { domainDefaultSensitivity } from "../../db.ts";
 import type { DocCategory, KbConfig, KbRepoOverride } from "../../types.ts";
 import type { IngestContext } from "../context.ts";
-import { runGitBatch } from "../git-batch.ts";
-import { DOC_ALL_EXTS, GENERIC_ALIAS_STOP, runGit, walkFiles } from "../util.ts";
+import { runGitBatchAsync } from "../git-batch.ts";
+import type { Routing } from "../routing.ts";
+import { DOC_ALL_EXTS, GENERIC_ALIAS_STOP, walkFiles } from "../util.ts";
 import { enqueueFile, recordPerson, registerEntity, upsertArtifactFull } from "../writer.ts";
 
 type RepoRoot = KbConfig["repoRoots"][number];
@@ -20,6 +21,37 @@ interface RepoCandidate {
   repoPath: string;
   isGit: boolean;
   depth: number;
+}
+
+export interface DiscoveredRepoFile {
+  id: string;
+  uri: string;
+  mtime: number;
+  bytes: number;
+  ext: string;
+}
+
+export interface DiscoveredRepo {
+  rootSpec: RepoRoot;
+  name: string;
+  relPath: string;
+  repoPath: string;
+  isGit: boolean;
+  depth: number;
+  key: string;
+  remote: string;
+  upstreamRemote: string;
+  branch: string;
+  rawLog: string;
+  stack: string[];
+  topEntries: string[];
+  repoMtime: number;
+  files: DiscoveredRepoFile[];
+}
+
+export interface DiscoveredReposResult {
+  healthyRoots: string[];
+  repos: DiscoveredRepo[];
 }
 
 /**
@@ -60,14 +92,28 @@ function hasRepoDocs(dir: string): boolean {
   );
 }
 
-function collectRepoCandidates(rootSpec: RepoRoot, isExcluded: (p: string) => boolean): RepoCandidate[] {
+function collectRepoCandidates(
+  rootSpec: RepoRoot,
+  isExcluded: (p: string) => boolean,
+): { healthy: boolean; base: string; candidates: RepoCandidate[] } {
   const base = expandHome(rootSpec.path);
-  if (!existsSync(base)) return [];
+  if (!existsSync(base)) return { healthy: false, base, candidates: [] };
+  try {
+    readdirSync(base);
+  } catch {
+    return { healthy: false, base, candidates: [] };
+  }
   const maxDepth = Math.max(1, Math.floor(rootSpec.maxDepth ?? 1));
   const excl = new Set(rootSpec.excludeDirs ?? []);
   const out: RepoCandidate[] = [];
   const visit = (dir: string, relPrefix: string, depth: number): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
       if (!entry.isDirectory() || entry.name.startsWith(".") || entry.name.startsWith("__")) continue;
       const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
       if (excl.has(entry.name) || excl.has(relPath)) continue;
@@ -88,7 +134,7 @@ function collectRepoCandidates(rootSpec: RepoRoot, isExcluded: (p: string) => bo
     }
   };
   visit(base, "", 1);
-  return out;
+  return { healthy: true, base, candidates: out };
 }
 
 /**
@@ -114,33 +160,134 @@ const REPO_GIT_QUERIES: string[][] = [
   ["log", "-n", "12", "--first-parent", "--date=short", "--pretty=format:%ad\t%h\t%an\t%ae\t%s"],
 ];
 
-function fetchRepoGitInfo(repoPaths: string[]): Map<string, string[]> {
+async function fetchRepoGitInfoAsync(
+  repoPaths: string[],
+  opts?: { shouldAbort?: () => boolean },
+): Promise<Map<string, string[]>> {
   const jobs = repoPaths.flatMap((cwd) => REPO_GIT_QUERIES.map((args) => ({ cwd, args })));
-  const out = runGitBatch(jobs);
+  const out = await runGitBatchAsync(jobs, opts);
   const byRepo = new Map<string, string[]>();
   repoPaths.forEach((p, i) => byRepo.set(p, out.slice(i * REPO_GIT_QUERIES.length, (i + 1) * REPO_GIT_QUERIES.length)));
   return byRepo;
 }
 
-export function ingestRepos(ctx: IngestContext): void {
-  const { cfg, opts, runId, existingById, repoCanonicalByName, n } = ctx;
-  const { excludeRes, isExcluded, isOwnerIdentity, isWorkColleagueEmail, ownedRemoteRes } = ctx.routing;
-  const { insertEdge, touchSeen, insertEvent, delOwnsRepoEdge } = ctx.st;
-  // 1. Local Git Repositories
-  const repoOverrides: Record<string, KbRepoOverride> = cfg.repoOverrides ?? {};
-  const candidates = cfg.repoRoots.flatMap((rootSpec) => collectRepoCandidates(rootSpec, isExcluded));
+/** Phase 1 (lock-free): walk repo roots, query git asynchronously, and stat repo docs without touching SQLite. */
+export async function discoverRepos(
+  cfg: KbConfig,
+  routing: Routing,
+  opts?: { shouldAbort?: () => boolean },
+): Promise<DiscoveredReposResult> {
+  const { excludeRes, isExcluded } = routing;
+  const healthyRoots: string[] = [];
+  const candidates: RepoCandidate[] = [];
+  for (const rootSpec of cfg.repoRoots) {
+    const scanned = collectRepoCandidates(rootSpec, isExcluded);
+    if (scanned.healthy) healthyRoots.push(scanned.base);
+    candidates.push(...scanned.candidates);
+  }
   const repoKeys = assignRepoKeys(candidates);
+  const gitInfo = await fetchRepoGitInfoAsync(
+    candidates.filter((c) => c.isGit).map((c) => c.repoPath),
+    opts,
+  );
+  if (opts?.shouldAbort?.()) return { healthyRoots, repos: [] };
 
-  // All git queries up front and concurrently (they are read-only and independent); same output as one by one.
-  const gitInfo = fetchRepoGitInfo(candidates.filter((c) => c.isGit).map((c) => c.repoPath));
+  const repos: DiscoveredRepo[] = [];
   for (const cand of candidates) {
     const { rootSpec, name, relPath, repoPath, isGit, depth } = cand;
     const key = repoKeys.get(cand) ?? name;
+    const [remote = "", upstreamRemote = "", branch = "", rawLog = ""] = isGit ? (gitInfo.get(repoPath) ?? []) : [];
+
+    const stack: string[] = [];
+    if (existsSync(join(repoPath, "package.json"))) {
+      try {
+        const pkg = JSON.parse(readFileSync(join(repoPath, "package.json"), "utf8")) as { name?: string };
+        stack.push(`Node/JS${pkg.name ? ` (${pkg.name})` : ""}`);
+      } catch {
+        stack.push("Node/JS");
+      }
+    }
+    if (existsSync(join(repoPath, "pyproject.toml")) || existsSync(join(repoPath, "requirements.txt"))) {
+      stack.push("Python");
+    }
+    if (existsSync(join(repoPath, "Cargo.toml"))) stack.push("Rust");
+    if (existsSync(join(repoPath, "go.mod"))) stack.push("Go");
+    if (existsSync(join(repoPath, "hub")) && existsSync(join(repoPath, "clients"))) {
+      stack.push("Hub+Clients Monorepo");
+    }
+
+    let topEntries: string[] = [];
+    try {
+      topEntries = readdirSync(repoPath)
+        .filter((x) => !x.startsWith(".") && x !== "node_modules")
+        .sort((a, b) => a.localeCompare(b))
+        .slice(0, 20);
+    } catch {
+      topEntries = [];
+    }
+
+    let repoMtime = Date.now();
+    try {
+      repoMtime = Math.floor(statSync(repoPath).mtimeMs);
+    } catch {
+      // ignore stat failure
+    }
+
+    const files: DiscoveredRepoFile[] = [];
+    for (const fp of walkFiles(repoPath, excludeRes, 5, DOC_ALL_EXTS)) {
+      try {
+        const st = statSync(fp);
+        files.push({
+          id: `art:repo:${key}:${relative(repoPath, fp).replace(/\\/g, "/")}`,
+          uri: fp,
+          mtime: Math.floor(st.mtimeMs),
+          bytes: st.size,
+          ext: extname(fp).toLowerCase(),
+        });
+      } catch {
+        // ignore vanished file mid-scan
+      }
+    }
+
+    repos.push({
+      rootSpec,
+      name,
+      relPath,
+      repoPath,
+      isGit,
+      depth,
+      key,
+      remote,
+      upstreamRemote,
+      branch,
+      rawLog,
+      stack,
+      topEntries,
+      repoMtime,
+      files,
+    });
+  }
+  return { healthyRoots, repos };
+}
+
+/** Phase 2 (atomic tx): apply discovered repos into SQLite and queue their files. */
+export function applyDiscoveredRepos(ctx: IngestContext, discovered: DiscoveredReposResult): void {
+  const { cfg, opts, runId, existingById, repoCanonicalByName, n } = ctx;
+  const { isOwnerIdentity, isWorkColleagueEmail, ownedRemoteRes } = ctx.routing;
+  const { insertEdge, touchSeen, insertEvent, delOwnsRepoEdge } = ctx.st;
+
+  for (const rootPath of discovered.healthyRoots) {
+    ctx.completedRepoRoots.push(rootPath);
+  }
+
+  const repoOverrides: Record<string, KbRepoOverride> = cfg.repoOverrides ?? {};
+  for (const cand of discovered.repos) {
+    const { rootSpec, name, relPath, repoPath, isGit, depth, key, remote, upstreamRemote, branch, rawLog, stack, topEntries, repoMtime, files } = cand;
     n.reposDiscovered++;
+    const mountId = `repo:${key}`;
+    ctx.completedScopes.add(mountId);
+
     const override = repoOverrides[relPath] ?? repoOverrides[key];
-    const [remote = "", upstreamRemote = "", branch = "", rawLog = ""] = isGit
-      ? (gitInfo.get(repoPath) ?? REPO_GIT_QUERIES.map((args) => runGit(repoPath, args)))
-      : [];
     const rawCommitLines = isGit ? rawLog.split("\n").filter(Boolean) : [];
     const parsedCommits = rawCommitLines.map((line) => {
       const [dt = "", sha = "", author = "", email = "", ...rest] = line.split("\t");
@@ -168,27 +315,6 @@ export function ingestRepos(ctx: IngestContext): void {
             ? "Personal Infra"
             : rootSpec.org;
 
-    const stack: string[] = [];
-    if (existsSync(join(repoPath, "package.json"))) {
-      try {
-        const pkg = JSON.parse(readFileSync(join(repoPath, "package.json"), "utf8")) as { name?: string };
-        stack.push(`Node/JS${pkg.name ? ` (${pkg.name})` : ""}`);
-      } catch {
-        stack.push("Node/JS");
-      }
-    }
-    if (existsSync(join(repoPath, "pyproject.toml")) || existsSync(join(repoPath, "requirements.txt"))) {
-      stack.push("Python");
-    }
-    if (existsSync(join(repoPath, "Cargo.toml"))) stack.push("Rust");
-    if (existsSync(join(repoPath, "go.mod"))) stack.push("Go");
-    if (existsSync(join(repoPath, "hub")) && existsSync(join(repoPath, "clients"))) {
-      stack.push("Hub+Clients Monorepo");
-    }
-
-    const topEntries = readdirSync(repoPath)
-      .filter((x) => !x.startsWith(".") && x !== "node_modules")
-      .slice(0, 20);
     const aliases = [
       ...new Set([
         name,
@@ -229,10 +355,7 @@ export function ingestRepos(ctx: IngestContext): void {
     if (parentOrg) {
       insertEdge.run(parentOrg, entityId, "owns_repo", 1.0);
     } else if (rootSpec.parentEntityId) {
-      delOwnsRepoEdge.run(
-        rootSpec.parentEntityId,
-        entityId,
-      );
+      delOwnsRepoEdge.run(rootSpec.parentEntityId, entityId);
     }
 
     const commitLog = parsedCommits.slice(0, 6);
@@ -250,7 +373,6 @@ export function ingestRepos(ctx: IngestContext): void {
     ]
       .filter(Boolean)
       .join("\n");
-    const repoMtime = Math.floor(statSync(repoPath).mtimeMs);
     const prevCard = existingById.get(cardId);
     if (
       !opts.forceReindex &&
@@ -268,7 +390,7 @@ export function ingestRepos(ctx: IngestContext): void {
         category: repoCategory,
         domain,
         entityId,
-        mountId: `repo:${key}`,
+        mountId,
         uri: repoPath,
         title: `${displayName} 仓库概览`,
         summary: repoSummary.slice(0, 140),
@@ -305,18 +427,17 @@ export function ingestRepos(ctx: IngestContext): void {
       }
     }
 
-    for (const fp of walkFiles(repoPath, excludeRes, 5, DOC_ALL_EXTS)) {
-      const st = statSync(fp);
+    for (const f of files) {
       enqueueFile(ctx, {
-        id: `art:repo:${key}:${relative(repoPath, fp).replace(/\\/g, "/")}`,
-        uri: fp,
-        mountId: `repo:${key}`,
+        id: f.id,
+        uri: f.uri,
+        mountId,
         domain,
         entityId,
         category: repoCategory,
-        mtime: Math.floor(st.mtimeMs),
-        bytes: st.size,
-        ext: extname(fp).toLowerCase(),
+        mtime: f.mtime,
+        bytes: f.bytes,
+        ext: f.ext,
       });
     }
   }

@@ -1,10 +1,18 @@
 import type { DocCategory } from "../types.ts";
 
+export interface PruneCircuitBreakerTrip {
+  scope: string;
+  priorCount: number;
+  vanishedCount: number;
+  ratio: number;
+}
+
 export interface IngestStats {
   elapsedMs: number;
   incrementalSkipped: number;
   incrementalUpdated: number;
   prunedVanished: number;
+  pruneCircuitBreakers: PruneCircuitBreakerTrip[];
   duplicatesDetected: number;
   entities: number;
   peopleDiscovered: number;
@@ -38,6 +46,22 @@ export interface IngestStats {
 export interface IngestOptions {
   skipOnline?: boolean;
   forceReindex?: boolean;
+  /** Opt-in flag to generate legacy static wiki-view/ markdown files (default false). */
+  enableLegacyWikiView?: boolean;
+  /** Allow pruning when vanished items exceed maxPruneRatio (default false; mass-prune circuit breaker). */
+  allowMassPrune?: boolean;
+  /** Maximum allowed vanished ratio per non-empty scope before refusing prune (default 0.30). */
+  maxPruneRatio?: number;
+  /** Cross-process SQLite ingest_lease TTL in ms (default 60_000). */
+  leaseTtlMs?: number;
+  /** Lease heartbeat renewal interval in ms during Phase 1 (default 15_000). */
+  heartbeatIntervalMs?: number;
+  /** Maximum OCR extraction attempts for an unchanged low-text PDF (default 3). */
+  ocrMaxAttempts?: number;
+  /** Backoff delays in ms between OCR retry attempts (default [60_000, 300_000, 1_800_000]). */
+  ocrRetryBackoffMs?: number[];
+  /** Skip Phase 3 post-commit maintenance (default false). */
+  skipMaintenance?: boolean;
 }
 
 export interface PendingFile {
@@ -66,6 +90,7 @@ export interface ExistingArtifactRow {
   bytes: number;
   entity_id: string | null;
   domain: string;
+  mount_id: string;
   parsed_chars: number;
   content_sha256: string;
   parse_status: string;
@@ -81,6 +106,7 @@ export interface ParseCacheRow {
   headings_json: string;
   parse_status: "ok" | "partial" | "error";
   parse_note: string;
+  cached_at?: number;
 }
 
 export interface CountRow {

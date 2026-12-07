@@ -1,16 +1,33 @@
-// End of run: people entities, pruning of vanished artifacts, event domain/sensitivity sync, wikilinks, claim
-// evolution, the git-readable wiki view and the stats/meta record.
-import { basename, dirname, join } from "node:path";
+// End of run: people entities, completedScopes-only pruning with 30% mass-prune circuit breaker,
+// legacy ghost entity cleanup, event domain/sensitivity sync, wikilinks, claim evolution, and atomic stats/meta record.
+import { basename } from "node:path";
 import { runTemporalClaimEvolution } from "../claims.ts";
 import { deleteArtifactAndChunks } from "../db.ts";
-import { buildGitWikiView } from "../wiki-view.ts";
+import { safeJsonObject } from "../query.ts";
 import type { IngestContext } from "./context.ts";
-import type { CountRow, IngestStats, SumRow } from "./types.ts";
+import type { CountRow, IngestStats, PruneCircuitBreakerTrip, SumRow } from "./types.ts";
 import { isNonPersonName } from "./util.ts";
 import { registerEntity } from "./writer.ts";
 
+export const DEFAULT_MAX_PRUNE_RATIO = 0.3;
+
+export interface PruneVanishedResult {
+  prunedVanished: number;
+  pruneCircuitBreakers: PruneCircuitBreakerTrip[];
+}
+
+function normPath(p: string): string {
+  return p.replace(/\\/g, "/").replace(/\/+$/, "");
+}
+
+function isInsideRoot(uri: string, root: string): boolean {
+  const u = normPath(uri);
+  const r = normPath(root);
+  return u === r || u.startsWith(`${r}/`);
+}
+
 export function registerPeople(ctx: IngestContext): void {
-  const { db, opts, peopleSeen } = ctx;
+  const { db, peopleSeen } = ctx;
   const { ownerEntityId, ownerLegacyIds } = ctx.routing;
   const { moveEdgeSrc, delEdgesBySrc, moveEdgeDst, delEdgesByDst, delNonHumanEntity, delEdgesTouching, delEntity } = ctx.st;
   // 9. Register auto-discovered People entities, canonicalize owner, prune stale bots / external strangers
@@ -49,7 +66,8 @@ export function registerPeople(ctx: IngestContext): void {
     const isBot = isNonPersonName(name);
     const isLegacySplitOwner = ownerLegacyIds.has(pid);
     const onlyExternalGit = srcs.length > 0 && srcs.every((s) => s.startsWith("git:") && !peopleSeen.has(pid));
-    const unseenFullRun = !opts.skipOnline && !peopleSeen.has(pid);
+    // Only prune unseen collaborators when ALL enabled online sources succeeded cleanly (fail-closed on timeout/error).
+    const unseenFullRun = ctx.allOnlineSucceeded && !peopleSeen.has(pid);
     if (isBot || isLegacySplitOwner || onlyExternalGit || unseenFullRun) {
       delEdgesTouching.run(pid, pid);
       delEntity.run(pid);
@@ -57,21 +75,90 @@ export function registerPeople(ctx: IngestContext): void {
   }
 }
 
-/** Returns how many artifacts vanished this run. */
-export function pruneVanished(ctx: IngestContext): number {
-  const { db, opts, runId } = ctx;
+/**
+ * Prune vanished artifacts ONLY inside scopes that completed cleanly in this run, guarded by a 30%
+ * per-scope mass-prune circuit breaker to prevent mass wipes when a mount/source returns unexpectedly empty.
+ */
+export function pruneVanished(ctx: IngestContext): PruneVanishedResult {
+  const { db, opts, runId, existingById, completedScopes, completedRepoRoots } = ctx;
   const { delUnlockedClaimsByArt, delViewsByArt, delFeishuEventsByArt } = ctx.st;
-  // 10. Prune vanished artifacts & orphaned claims/views/events + sync event domains/sensitivity
-  const vanished = db
-    .prepare("SELECT id FROM artifacts WHERE last_seen_run != ?")
-    .all(runId) as unknown as { id: string }[];
-  for (const v of vanished) {
-    const vid = String(v.id);
-    deleteArtifactAndChunks(db, vid);
-    delUnlockedClaimsByArt.run(vid);
-    delViewsByArt.run(vid);
-    delFeishuEventsByArt.run(vid);
+
+  const maxPruneRatio = Math.max(0, Math.min(1, opts.maxPruneRatio ?? DEFAULT_MAX_PRUNE_RATIO));
+  const allowMassPrune = Boolean(opts.allowMassPrune);
+
+  const priorByMount = new Map<string, number>();
+  const priorByRepoRoot = new Map<string, number>();
+  for (const prev of existingById.values()) {
+    priorByMount.set(prev.mount_id, (priorByMount.get(prev.mount_id) ?? 0) + 1);
+    if (prev.mount_id.startsWith("repo:")) {
+      for (const root of completedRepoRoots) {
+        if (isInsideRoot(prev.uri, root)) {
+          priorByRepoRoot.set(root, (priorByRepoRoot.get(root) ?? 0) + 1);
+          break;
+        }
+      }
+    }
   }
+
+  const vanishedRows = db
+    .prepare("SELECT id, mount_id, uri FROM artifacts WHERE last_seen_run != ?")
+    .all(runId) as unknown as { id: string; mount_id: string; uri: string }[];
+
+  const vanishedByScope = new Map<string, { ids: string[]; priorCount: number }>();
+  for (const v of vanishedRows) {
+    const vid = String(v.id);
+    const mountId = String(v.mount_id || "");
+    if (completedScopes.has(mountId)) {
+      const rec = vanishedByScope.get(mountId) ?? { ids: [], priorCount: priorByMount.get(mountId) ?? 0 };
+      rec.ids.push(vid);
+      vanishedByScope.set(mountId, rec);
+      continue;
+    }
+    // Whole repo directory removed inside a healthy, readable repoRoot: evaluate against that repoRoot's total prior count.
+    if (mountId.startsWith("repo:")) {
+      const matchedRoot = completedRepoRoots.find((root) => isInsideRoot(String(v.uri || ""), root));
+      if (matchedRoot) {
+        const scopeKey = `repo-root:${matchedRoot}`;
+        const rec = vanishedByScope.get(scopeKey) ?? { ids: [], priorCount: priorByRepoRoot.get(matchedRoot) ?? 0 };
+        rec.ids.push(vid);
+        vanishedByScope.set(scopeKey, rec);
+      }
+    }
+  }
+
+  let prunedVanished = 0;
+  const pruneCircuitBreakers: PruneCircuitBreakerTrip[] = [];
+
+  for (const [scope, { ids, priorCount }] of vanishedByScope.entries()) {
+    if (ids.length === 0) continue;
+    const ratio = priorCount > 0 ? ids.length / priorCount : 0;
+    if (!allowMassPrune && priorCount > 0 && ratio > maxPruneRatio) {
+      pruneCircuitBreakers.push({ scope, priorCount, vanishedCount: ids.length, ratio });
+      console.warn(
+        `[kb-ingest] mass-prune circuit breaker tripped for scope "${scope}": ${ids.length}/${priorCount} (${(ratio * 100).toFixed(1)}%) exceeds ${(maxPruneRatio * 100).toFixed(0)}% threshold; preserving all existing rows.`,
+      );
+      continue;
+    }
+    for (const vid of ids) {
+      deleteArtifactAndChunks(db, vid);
+      delUnlockedClaimsByArt.run(vid);
+      delViewsByArt.run(vid);
+      delFeishuEventsByArt.run(vid);
+      prunedVanished++;
+    }
+  }
+
+  // Clean orphaned claims/views whose source_artifact was deleted (preserves all human_locked claims and protected artifacts).
+  db.exec(`
+    DELETE FROM claims
+    WHERE human_locked = 0
+      AND source_artifact IS NOT NULL
+      AND source_artifact NOT IN (SELECT id FROM artifacts);
+    DELETE FROM views
+    WHERE source_artifact IS NOT NULL
+      AND source_artifact NOT IN (SELECT id FROM artifacts);
+  `);
+
   if (!opts.skipOnline) {
     db.exec(`
       DELETE FROM events
@@ -111,7 +198,59 @@ export function pruneVanished(ctx: IngestContext): number {
         AND sensitivity != 'private_self'
         AND kind != 'feishu_dm';
   `);
-  return vanished.length;
+
+  pruneLegacyGhostEntities(ctx);
+  return { prunedVanished, pruneCircuitBreakers };
+}
+
+/**
+ * Remove superseded `source='auto'` ghost entities listed in active entities' `meta_json.legacyIds`
+ * (e.g. old dated `ent:proj:2026-*` ids) once they have 0 artifacts, 0 human-locked claims, and 0 override refs.
+ */
+export function pruneLegacyGhostEntities(ctx: IngestContext): number {
+  const { db, nowIso } = ctx;
+  const {
+    getEntityInfo,
+    countArtifactsByEntity,
+    countLockedClaimsByEntity,
+    countOverridesByEntity,
+    repointEventsEntity,
+    repointClaimsEntity,
+    repointViewsEntity,
+    delEdgesTouching,
+    delEntity,
+  } = ctx.st;
+
+  const freshRows = db
+    .prepare("SELECT id, meta_json FROM entities WHERE updated_at = ? AND kind != 'person'")
+    .all(nowIso) as unknown as { id: string; meta_json: string }[];
+
+  let pruned = 0;
+  for (const row of freshRows) {
+    const meta = safeJsonObject(row.meta_json) as { legacyIds?: unknown };
+    if (!Array.isArray(meta.legacyIds)) continue;
+    for (const rawLid of meta.legacyIds) {
+      const lid = String(rawLid || "").trim();
+      if (!lid || lid === row.id) continue;
+      const info = getEntityInfo.get(lid) as
+        | { kind: string; domain: string; source: string; updated_at: string }
+        | undefined;
+      if (!info || info.source !== "auto" || info.updated_at === nowIso) continue;
+      const artCnt = Number((countArtifactsByEntity.get(lid) as unknown as CountRow | undefined)?.n ?? 0);
+      if (artCnt > 0) continue;
+      const lockedCnt = Number((countLockedClaimsByEntity.get(lid) as unknown as CountRow | undefined)?.n ?? 0);
+      if (lockedCnt > 0) continue;
+      const ovCnt = Number((countOverridesByEntity.get(lid) as unknown as CountRow | undefined)?.n ?? 0);
+      if (ovCnt > 0) continue;
+      repointEventsEntity.run(row.id, lid);
+      repointClaimsEntity.run(row.id, lid);
+      repointViewsEntity.run(row.id, lid);
+      delEdgesTouching.run(lid, lid);
+      delEntity.run(lid);
+      pruned++;
+    }
+  }
+  return pruned;
 }
 
 export function linkAndEvolveClaims(ctx: IngestContext): void {
@@ -126,12 +265,10 @@ export function linkAndEvolveClaims(ctx: IngestContext): void {
   runTemporalClaimEvolution(db);
 }
 
-/** Builds the wiki view, then computes and records run stats (caller commits). */
-export function finishRun(ctx: IngestContext, prunedVanished: number): IngestStats {
+/** Computes and records run stats atomically inside Phase 2's transaction (legacy wiki-view runs in Phase 3 only if opted in). */
+export function finishRun(ctx: IngestContext, pruneRes: PruneVanishedResult): IngestStats {
   const { db, cfg, opts, t0, nowIso, onlineStatuses, n } = ctx;
-  // 12. Compile Git-readable Markdown Views (outside public repo!)
-  const wikiViewDir = cfg.wikiViewDir || join(dirname(cfg.dbPath), "wiki-view");
-  const viewRes = buildGitWikiView(db, wikiViewDir);
+  const enableWikiView = opts.enableLegacyWikiView ?? cfg.enableLegacyWikiView ?? false;
 
   const countOf = (tbl: string) =>
     Number((db.prepare(`SELECT COUNT(*) AS n FROM ${tbl}`).get() as unknown as CountRow | undefined)?.n ?? 0);
@@ -158,7 +295,8 @@ export function finishRun(ctx: IngestContext, prunedVanished: number): IngestSta
     elapsedMs: Math.round(performance.now() - t0),
     incrementalSkipped: n.incrementalSkipped,
     incrementalUpdated: n.incrementalUpdated,
-    prunedVanished,
+    prunedVanished: pruneRes.prunedVanished,
+    pruneCircuitBreakers: pruneRes.pruneCircuitBreakers,
     duplicatesDetected: Number(
       (
         db.prepare("SELECT COUNT(*) AS n FROM artifacts WHERE duplicate_of IS NOT NULL").get() as unknown as
@@ -209,8 +347,8 @@ export function finishRun(ctx: IngestContext, prunedVanished: number): IngestSta
     aiArtifactsIndexed: n.aiArtifactsIndexed,
     archiveIndexed,
     onlineSourcesIndexed: n.onlineSourcesIndexed,
-    wikiViewPages: viewRes.pagesWritten,
-    wikiViewCommit: viewRes.commitSha,
+    wikiViewPages: 0,
+    wikiViewCommit: enableWikiView ? "pending" : "disabled",
   };
   const setMeta = db.prepare("INSERT OR REPLACE INTO meta(key, val) VALUES(?, ?)");
   setMeta.run("last_ingest_at", nowIso);

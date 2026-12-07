@@ -1,7 +1,7 @@
 import { existsSync, watch } from "node:fs";
 import type { DatabaseSync } from "node:sqlite";
 import { expandHome } from "./config.ts";
-import { withDbWriteLock } from "./db.ts";
+import { IngestLeaseBusyError, openDb, withDbWriteLock } from "./db.ts";
 import { runIngest } from "./ingest.ts";
 import { exportStandaloneHtml } from "./server.ts";
 import type { KbConfig } from "./types.ts";
@@ -14,9 +14,11 @@ export interface LocalWatcherOptions {
 /**
  * Real-time debounced filesystem watcher (macOS FSEvents via node:fs watch recursive).
  * Watches directories declared in `cfg.watchDirs` (or falls back to configured mount paths).
+ * When passed a `dbPath` string, opens a writable SQLite handle only during active ingest runs and closes
+ * it in finally so an idle daemon holds zero open DB/WAL file descriptors.
  */
 export function startLocalWatchers(
-  db: DatabaseSync,
+  dbOrPath: DatabaseSync | string,
   cfg: KbConfig,
   kbRoot: string,
   tplPath?: string,
@@ -63,6 +65,8 @@ export function startLocalWatchers(
     pendingRerun = false;
     const sample = [...changedFiles].slice(0, 3).join(", ");
     changedFiles.clear();
+    const ownedDb = typeof dbOrPath === "string" ? openDb(dbOrPath) : null;
+    const db = ownedDb ?? (dbOrPath as DatabaseSync);
     try {
       const st = await runSync(db, cfg, kbRoot, { skipOnline: true });
       if (!closed && tplPath && snapshotOut && existsSync(tplPath)) {
@@ -72,9 +76,16 @@ export function startLocalWatchers(
       console.log(msg);
       onSync?.(msg);
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      console.error("[watch] sync error:", message);
+      if (e instanceof IngestLeaseBusyError) {
+        console.log(`[watch] skipped sync (${sample}): ingest lease held by pid=${e.holder.ownerPid}`);
+      } else {
+        const message = e instanceof Error ? e.message : String(e);
+        console.error("[watch] sync error:", message);
+      }
     } finally {
+      if (ownedDb) {
+        try { ownedDb.close(); } catch { /* ignore */ }
+      }
       running = false;
       // Re-trigger immediately if file changes arrived while this ingest was running.
       if (!closed && (pendingRerun || changedFiles.size > 0)) {

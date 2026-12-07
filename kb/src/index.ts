@@ -28,15 +28,40 @@ export type {
 
 export { expandHome, KB_ROOT, loadKbConfig, resolveKbConfigPath, resolvePluginScriptPath } from "./config.ts";
 export {
+  acquireIngestLease,
+  assertLeaseHeldInTx,
   compactDb,
+  DEFAULT_HEARTBEAT_INTERVAL_MS,
+  DEFAULT_LEASE_TTL_MS,
   deleteArtifactAndChunks,
   domainDefaultSensitivity,
+  hasUnrecoveredWalWithoutShm,
+  IngestLeaseBusyError,
+  IngestLeaseLostError,
   initSchema,
+  isLocalPidAlive,
+  isReadOnlyRecoveryError,
+  KbReadOnlyRecoveryError,
   needsSensitivitySync,
   openDb,
+  PARSE_CACHE_RETENTION_MS,
+  recoverDb,
+  releaseIngestLease,
+  renewIngestLease,
+  runPostIngestMaintenance,
+  SQLITE_READONLY_RECOVERY,
   syncSensitivityByDomain,
+  WAL_JOURNAL_SIZE_LIMIT_BYTES,
   withDbIngestLock,
   withDbWriteLock,
+  withReadOnlyDb,
+} from "./db.ts";
+export type {
+  CompactDbResult,
+  IngestLease,
+  IngestLeaseHolder,
+  PostIngestMaintenanceResult,
+  RecoverDbResult,
 } from "./db.ts";
 export { dispatchKbTool, getKbStatus, isKbToolName, KB_TOOL_DEFINITIONS, resolveEffectiveScope } from "./dispatch.ts";
 export { runIngest } from "./ingest.ts";

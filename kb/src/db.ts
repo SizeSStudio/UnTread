@@ -1,7 +1,149 @@
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
+import { hostname } from "node:os";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SensitivityLevel } from "./types.ts";
+
+export const WAL_JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024; // 64 MiB
+export const DEFAULT_LEASE_TTL_MS = 60_000;
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 15_000;
+export const PARSE_CACHE_RETENTION_MS = 7 * 86_400_000;
+export const SQLITE_READONLY_RECOVERY = 264;
+
+export interface IngestLeaseHolder {
+  ownerRunId: string;
+  ownerPid: number;
+  ownerHost: string;
+  epoch: number;
+  acquiredAt: number;
+  heartbeatAt: number;
+  leaseUntil: number;
+}
+
+export interface IngestLease {
+  runId: string;
+  pid: number;
+  host: string;
+  epoch: number;
+  leaseUntil: number;
+}
+
+export class IngestLeaseBusyError extends Error {
+  readonly code = "INGEST_LEASE_BUSY";
+  readonly holder: IngestLeaseHolder;
+  constructor(holder: IngestLeaseHolder) {
+    super(
+      `KB ingest lease is currently held by run=${holder.ownerRunId} (pid=${holder.ownerPid}, host=${holder.ownerHost}, epoch=${holder.epoch}, lease_until=${new Date(holder.leaseUntil).toISOString()})`,
+    );
+    this.name = "IngestLeaseBusyError";
+    this.holder = holder;
+  }
+}
+
+export class IngestLeaseLostError extends Error {
+  readonly code = "INGEST_LEASE_LOST";
+  readonly lease: IngestLease;
+  constructor(lease: IngestLease) {
+    super(
+      `KB ingest lease was lost before commit (run=${lease.runId}, pid=${lease.pid}, epoch=${lease.epoch}); transaction aborted without modifying DB.`,
+    );
+    this.name = "IngestLeaseLostError";
+    this.lease = lease;
+  }
+}
+
+export class KbReadOnlyRecoveryError extends Error {
+  readonly errcode = SQLITE_READONLY_RECOVERY;
+  readonly dbPath: string;
+  constructor(dbPath: string, cause?: unknown) {
+    super(
+      `KB SQLite requires WAL recovery (SQLITE_READONLY_RECOVERY / 264) for ${dbPath}; read-only handles will not switch to read-write. Run "ut kb recover" (or "npm run kb -- recover") or wait for the single writer.`,
+    );
+    this.name = "KbReadOnlyRecoveryError";
+    this.dbPath = dbPath;
+    if (cause !== undefined) (this as { cause?: unknown }).cause = cause;
+  }
+}
+
+export function isLocalPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "EPERM";
+  }
+}
+
+/** True when a crash left a non-empty -wal without its -shm index; RO readers must not recover/write it. */
+export function hasUnrecoveredWalWithoutShm(dbPath: string): boolean {
+  if (!dbPath || dbPath === ":memory:") return false;
+  const walPath = `${dbPath}-wal`;
+  const shmPath = `${dbPath}-shm`;
+  if (!existsSync(walPath) || existsSync(shmPath)) return false;
+  try {
+    return statSync(walPath).size > 0;
+  } catch {
+    return false;
+  }
+}
+
+export function isReadOnlyRecoveryError(err: unknown, dbPath?: string): boolean {
+  if (err instanceof KbReadOnlyRecoveryError) return true;
+  if (!err || typeof err !== "object") return false;
+  const e = err as { errcode?: unknown; errstr?: unknown; message?: unknown };
+  const code = Number(e.errcode);
+  if (code === SQLITE_READONLY_RECOVERY) return true;
+  const text = `${String(e.errstr ?? "")} ${String(e.message ?? "")}`;
+  if (/readonly.*recovery|SQLITE_READONLY_RECOVERY|unable to open.*shm/i.test(text)) return true;
+  if ((code === 8 || code === 14) && dbPath && existsSync(`${dbPath}-wal`)) return true;
+  return false;
+}
+
+export function withReadOnlyDb<T>(dbPath: string, fn: (db: DatabaseSync) => T): T {
+  if (!dbPath || dbPath === ":memory:" || !existsSync(dbPath)) {
+    throw new Error(`KB database not found: ${dbPath}`);
+  }
+  if (hasUnrecoveredWalWithoutShm(dbPath)) {
+    throw new KbReadOnlyRecoveryError(dbPath);
+  }
+  let db: DatabaseSync | null = null;
+  try {
+    db = openDb(dbPath, { readOnly: true });
+    return fn(db);
+  } catch (err) {
+    if (isReadOnlyRecoveryError(err, dbPath)) {
+      throw new KbReadOnlyRecoveryError(dbPath, err);
+    }
+    throw err;
+  } finally {
+    if (db) {
+      try { db.close(); } catch { /* ignore */ }
+    }
+  }
+}
+
+function getMainDbFilePath(db: DatabaseSync): string {
+  try {
+    const rows = db.prepare("PRAGMA database_list").all() as unknown as { name?: string; file?: string }[];
+    const main = rows.find((r) => r.name === "main");
+    return typeof main?.file === "string" ? main.file : "";
+  } catch {
+    return "";
+  }
+}
+
+function readWalSizeBytes(dbFile: string): number {
+  if (!dbFile) return 0;
+  try {
+    const walPath = `${dbFile}-wal`;
+    return existsSync(walPath) ? statSync(walPath).size : 0;
+  } catch {
+    return 0;
+  }
+}
 
 interface TableInfoRow {
   name: string;
@@ -198,9 +340,23 @@ export function syncSensitivityByDomain(db: DatabaseSync): boolean {
 
 export function openDb(dbPath: string, opts?: { readOnly?: boolean }): DatabaseSync {
   if (opts?.readOnly) {
-    const db = new DatabaseSync(dbPath, { readOnly: true });
-    db.exec("PRAGMA busy_timeout = 2500; PRAGMA query_only = ON;");
-    return db;
+    if (hasUnrecoveredWalWithoutShm(dbPath)) {
+      throw new KbReadOnlyRecoveryError(dbPath);
+    }
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      db.exec("PRAGMA busy_timeout = 2500; PRAGMA query_only = ON;");
+      return db;
+    } catch (err) {
+      if (db) {
+        try { db.close(); } catch { /* ignore */ }
+      }
+      if (isReadOnlyRecoveryError(err, dbPath)) {
+        throw new KbReadOnlyRecoveryError(dbPath, err);
+      }
+      throw err;
+    }
   }
   if (dbPath !== ":memory:") {
     mkdirSync(dirname(dbPath), { recursive: true });
@@ -208,8 +364,16 @@ export function openDb(dbPath: string, opts?: { readOnly?: boolean }): DatabaseS
   const db = new DatabaseSync(dbPath);
   db.exec("PRAGMA busy_timeout = 15000;");
   if (dbPath !== ":memory:") {
+    try {
+      const pc = Number((db.prepare("PRAGMA page_count").get() as { page_count?: number } | undefined)?.page_count ?? 0);
+      if (pc === 0) db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+    } catch {
+      // ignore on older or busy DBs; compactDb will switch auto_vacuum on VACUUM
+    }
     db.exec("PRAGMA journal_mode = WAL;");
     db.exec("PRAGMA synchronous = NORMAL;");
+    db.exec(`PRAGMA journal_size_limit = ${WAL_JOURNAL_SIZE_LIMIT_BYTES};`);
+    db.exec("PRAGMA wal_autocheckpoint = 1000;");
   }
   initSchema(db);
   return db;
@@ -222,6 +386,19 @@ export function initSchema(db: DatabaseSync): void {
       key TEXT PRIMARY KEY,
       val TEXT NOT NULL
     );
+
+    -- Cross-process single-writer CAS lease for KB ingest / compact / recover
+    CREATE TABLE IF NOT EXISTS ingest_lease(
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      owner_run_id TEXT NOT NULL DEFAULT '',
+      owner_pid INTEGER NOT NULL DEFAULT 0,
+      owner_host TEXT NOT NULL DEFAULT '',
+      epoch INTEGER NOT NULL DEFAULT 0,
+      acquired_at INTEGER NOT NULL DEFAULT 0,
+      heartbeat_at INTEGER NOT NULL DEFAULT 0,
+      lease_until INTEGER NOT NULL DEFAULT 0
+    );
+    INSERT OR IGNORE INTO ingest_lease(id) VALUES (1);
 
     -- Primitive 1: Persistent Entity Registry (person | org | repo | project | topic | domain)
     CREATE TABLE IF NOT EXISTS entities(
@@ -361,7 +538,8 @@ export function initSchema(db: DatabaseSync): void {
       text_gz BLOB,
       headings_json TEXT NOT NULL DEFAULT '[]',
       parse_status TEXT NOT NULL DEFAULT 'ok',
-      parse_note TEXT NOT NULL DEFAULT ''
+      parse_note TEXT NOT NULL DEFAULT '',
+      cached_at INTEGER NOT NULL DEFAULT 0
     );
 
     -- Persistent Human Overrides (writeback from Console / MCP; governs search, entity routing, claims)
@@ -417,6 +595,7 @@ export function initSchema(db: DatabaseSync): void {
   ensureCol("claims", "sensitivity", "sensitivity TEXT NOT NULL DEFAULT 'standard'");
   ensureCol("views", "sensitivity", "sensitivity TEXT NOT NULL DEFAULT 'standard'");
   ensureCol("parse_cache", "text_gz", "text_gz BLOB");
+  ensureCol("parse_cache", "cached_at", "cached_at INTEGER NOT NULL DEFAULT 0");
 
   // Migrate legacy content-bearing chunks_fts to contentless_delete=1 FTS5
   const ftsRow = db
@@ -458,7 +637,160 @@ export function initSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_claims_source ON claims(source_artifact);
     CREATE INDEX IF NOT EXISTS idx_views_source ON views(source_artifact);
     CREATE INDEX IF NOT EXISTS idx_events_artifact ON events(artifact_id);
+    CREATE INDEX IF NOT EXISTS idx_artifacts_mount ON artifacts(mount_id);
   `);
+}
+
+interface LeaseRow {
+  owner_run_id: string;
+  owner_pid: number;
+  owner_host: string;
+  epoch: number;
+  acquired_at: number;
+  heartbeat_at: number;
+  lease_until: number;
+}
+
+/**
+ * Atomically acquire the cross-process single-writer ingest lease via CAS on singleton row id=1.
+ * Reclaims automatically when unlocked, expired (`now > lease_until`), or same-host PID is dead.
+ */
+export function acquireIngestLease(
+  db: DatabaseSync,
+  runId: string,
+  opts?: { ttlMs?: number; pid?: number; host?: string; nowMs?: number },
+): { acquired: true; lease: IngestLease } | { acquired: false; holder: IngestLeaseHolder } {
+  const ttlMs = Math.max(100, opts?.ttlMs ?? DEFAULT_LEASE_TTL_MS);
+  const pid = opts?.pid ?? process.pid;
+  const host = opts?.host ?? hostname();
+  const now = opts?.nowMs ?? Date.now();
+  const ownTx = !db.isTransaction;
+
+  try {
+    if (ownTx) db.exec("BEGIN IMMEDIATE;");
+    db.exec("INSERT OR IGNORE INTO ingest_lease(id) VALUES (1);");
+    const row = db
+      .prepare(
+        "SELECT owner_run_id, owner_pid, owner_host, epoch, acquired_at, heartbeat_at, lease_until FROM ingest_lease WHERE id = 1",
+      )
+      .get() as unknown as LeaseRow | undefined;
+    const ownerRunId = String(row?.owner_run_id ?? "");
+    const ownerPid = Number(row?.owner_pid ?? 0);
+    const ownerHost = String(row?.owner_host ?? "");
+    const currentEpoch = Number(row?.epoch ?? 0);
+    const acquiredAt = Number(row?.acquired_at ?? 0);
+    const heartbeatAt = Number(row?.heartbeat_at ?? 0);
+    const leaseUntil = Number(row?.lease_until ?? 0);
+
+    const isUnlocked = ownerRunId === "";
+    const isExpired = now > leaseUntil;
+    const isDeadLocalHolder = ownerHost === host && ownerPid > 0 && !isLocalPidAlive(ownerPid);
+
+    if (!isUnlocked && !isExpired && !isDeadLocalHolder) {
+      if (ownTx && db.isTransaction) db.exec("COMMIT;");
+      return {
+        acquired: false,
+        holder: {
+          ownerRunId,
+          ownerPid,
+          ownerHost,
+          epoch: currentEpoch,
+          acquiredAt,
+          heartbeatAt,
+          leaseUntil,
+        },
+      };
+    }
+
+    const nextEpoch = currentEpoch + 1;
+    const nextUntil = now + ttlMs;
+    const res = db
+      .prepare(`
+        UPDATE ingest_lease
+        SET owner_run_id = ?, owner_pid = ?, owner_host = ?, epoch = ?, acquired_at = ?, heartbeat_at = ?, lease_until = ?
+        WHERE id = 1 AND epoch = ?
+      `)
+      .run(runId, pid, host, nextEpoch, now, now, nextUntil, currentEpoch);
+    if (Number(res.changes) !== 1) {
+      if (ownTx && db.isTransaction) db.exec("ROLLBACK;");
+      const fresh = db
+        .prepare(
+          "SELECT owner_run_id, owner_pid, owner_host, epoch, acquired_at, heartbeat_at, lease_until FROM ingest_lease WHERE id = 1",
+        )
+        .get() as unknown as LeaseRow | undefined;
+      return {
+        acquired: false,
+        holder: {
+          ownerRunId: String(fresh?.owner_run_id ?? ""),
+          ownerPid: Number(fresh?.owner_pid ?? 0),
+          ownerHost: String(fresh?.owner_host ?? ""),
+          epoch: Number(fresh?.epoch ?? nextEpoch),
+          acquiredAt: Number(fresh?.acquired_at ?? 0),
+          heartbeatAt: Number(fresh?.heartbeat_at ?? 0),
+          leaseUntil: Number(fresh?.lease_until ?? 0),
+        },
+      };
+    }
+    if (ownTx && db.isTransaction) db.exec("COMMIT;");
+    return {
+      acquired: true,
+      lease: { runId, pid, host, epoch: nextEpoch, leaseUntil: nextUntil },
+    };
+  } catch (err) {
+    if (ownTx && db.isTransaction) {
+      try { db.exec("ROLLBACK;"); } catch { /* ignore */ }
+    }
+    throw err;
+  }
+}
+
+/** Renew lease heartbeat; returns false if lease was preempted by another writer. */
+export function renewIngestLease(
+  db: DatabaseSync,
+  lease: IngestLease,
+  ttlMs: number = DEFAULT_LEASE_TTL_MS,
+  nowMs?: number,
+): boolean {
+  const now = nowMs ?? Date.now();
+  const nextUntil = now + Math.max(100, ttlMs);
+  const res = db
+    .prepare(`
+      UPDATE ingest_lease
+      SET heartbeat_at = ?, lease_until = ?
+      WHERE id = 1 AND owner_run_id = ? AND epoch = ?
+    `)
+    .run(now, nextUntil, lease.runId, lease.epoch);
+  if (Number(res.changes) === 1) {
+    lease.leaseUntil = nextUntil;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Epoch fencing guard: run as the first statement inside Phase 2's BEGIN IMMEDIATE transaction.
+ * Because SQLite holds the exclusive writer lock until COMMIT/ROLLBACK, returning true guarantees
+ * no other writer can modify the DB before this transaction finishes.
+ */
+export function assertLeaseHeldInTx(
+  db: DatabaseSync,
+  lease: IngestLease,
+  ttlMs: number = DEFAULT_LEASE_TTL_MS,
+  nowMs?: number,
+): boolean {
+  return renewIngestLease(db, lease, ttlMs, nowMs);
+}
+
+/** Zero-TOCTOU conditional release: clears owner fields only if runId and epoch still match, keeping epoch monotonic. */
+export function releaseIngestLease(db: DatabaseSync, lease: IngestLease): boolean {
+  const res = db
+    .prepare(`
+      UPDATE ingest_lease
+      SET owner_run_id = '', owner_pid = 0, owner_host = '', lease_until = 0
+      WHERE id = 1 AND owner_run_id = ? AND epoch = ?
+    `)
+    .run(lease.runId, lease.epoch);
+  return Number(res.changes) === 1;
 }
 
 export function deleteArtifactAndChunks(db: DatabaseSync, artifactId: string): void {
@@ -476,8 +808,103 @@ export function deleteArtifactAndChunks(db: DatabaseSync, artifactId: string): v
   db.prepare("DELETE FROM artifacts WHERE id = ?").run(artifactId);
 }
 
-export function compactDb(db: DatabaseSync): void {
+export interface PostIngestMaintenanceResult {
+  parseCachePruned: number;
+  walBusy: number;
+  walLog: number;
+  walCheckpointed: number;
+  walBytesAfter: number;
+}
+
+/**
+ * Phase 3 post-commit maintenance (must run outside any transaction):
+ * orphan parse_cache 7d GC, bounded FTS5 merge, 64 MiB journal limit, WAL TRUNCATE checkpoint, incremental_vacuum.
+ */
+export function runPostIngestMaintenance(
+  db: DatabaseSync,
+  opts?: { parseCacheRetentionMs?: number; nowMs?: number },
+): PostIngestMaintenanceResult {
+  if (db.isTransaction || isQueryOnlyDb(db)) {
+    return { parseCachePruned: 0, walBusy: 0, walLog: 0, walCheckpointed: 0, walBytesAfter: 0 };
+  }
+  const retentionMs = Math.max(0, opts?.parseCacheRetentionMs ?? PARSE_CACHE_RETENTION_MS);
+  const cutoff = (opts?.nowMs ?? Date.now()) - retentionMs;
+
+  let parseCachePruned = 0;
+  try {
+    const gcRes = db
+      .prepare(`
+        DELETE FROM parse_cache
+        WHERE uri NOT IN (SELECT uri FROM artifacts)
+          AND (cached_at = 0 OR cached_at < ?)
+      `)
+      .run(cutoff);
+    parseCachePruned = Number(gcRes.changes ?? 0);
+  } catch {
+    // ignore GC failures on minimal/test schemas
+  }
+
+  try {
+    db.exec("INSERT INTO chunks_fts(chunks_fts, rank) VALUES('merge', -8);");
+  } catch {
+    // ignore FTS merge failures
+  }
+
+  const dbFile = getMainDbFilePath(db);
+  if (!dbFile) {
+    return { parseCachePruned, walBusy: 0, walLog: 0, walCheckpointed: 0, walBytesAfter: 0 };
+  }
+
+  let walBusy = 0;
+  let walLog = 0;
+  let walCheckpointed = 0;
+  try {
+    db.exec(`PRAGMA journal_size_limit = ${WAL_JOURNAL_SIZE_LIMIT_BYTES};`);
+  } catch {
+    // ignore
+  }
+  try {
+    const ck = db.prepare("PRAGMA wal_checkpoint(TRUNCATE);").get() as
+      | { busy?: number; log?: number; checkpointed?: number }
+      | undefined;
+    walBusy = Number(ck?.busy ?? 0);
+    walLog = Number(ck?.log ?? 0);
+    walCheckpointed = Number(ck?.checkpointed ?? 0);
+  } catch {
+    // ignore
+  }
+  try {
+    db.exec("PRAGMA incremental_vacuum(2000);");
+  } catch {
+    // ignore
+  }
+  return {
+    parseCachePruned,
+    walBusy,
+    walLog,
+    walCheckpointed,
+    walBytesAfter: readWalSizeBytes(dbFile),
+  };
+}
+
+export interface CompactDbResult {
+  walBusy: number;
+  walLog: number;
+  walCheckpointed: number;
+  walBytesAfter: number;
+  dbBytesAfter: number;
+}
+
+export function compactDb(db: DatabaseSync): CompactDbResult {
   syncSensitivityByDomain(db);
+  const dbFile = getMainDbFilePath(db);
+  if (dbFile) {
+    try {
+      db.exec(`PRAGMA journal_size_limit = ${WAL_JOURNAL_SIZE_LIMIT_BYTES};`);
+    } catch {
+      // ignore
+    }
+  }
   try {
     db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize');");
   } catch {
@@ -488,10 +915,81 @@ export function compactDb(db: DatabaseSync): void {
   } catch {
     // ignore
   }
+  if (dbFile) {
+    try {
+      db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+    } catch {
+      // ignore
+    }
+  }
   db.exec("VACUUM;");
+  let walBusy = 0;
+  let walLog = 0;
+  let walCheckpointed = 0;
+  if (dbFile) {
+    try {
+      const ck = db.prepare("PRAGMA wal_checkpoint(TRUNCATE);").get() as
+        | { busy?: number; log?: number; checkpointed?: number }
+        | undefined;
+      walBusy = Number(ck?.busy ?? 0);
+      walLog = Number(ck?.log ?? 0);
+      walCheckpointed = Number(ck?.checkpointed ?? 0);
+    } catch {
+      // ignore
+    }
+  }
+  const dbBytesAfter = dbFile && existsSync(dbFile) ? statSync(dbFile).size : 0;
+  return {
+    walBusy,
+    walLog,
+    walCheckpointed,
+    walBytesAfter: readWalSizeBytes(dbFile),
+    dbBytesAfter,
+  };
+}
+
+export interface RecoverDbResult {
+  dbPath: string;
+  quickCheck: string;
+  walBusy: number;
+  walLog: number;
+  walCheckpointed: number;
+  walBytesAfter: number;
+}
+
+/**
+ * Single-writer WAL recovery (e.g. after a crash left -wal without -shm and RO readers returned SQLITE_READONLY_RECOVERY).
+ * Acquires ingest_lease so it never races an active writer, checkpoints WAL to 0 bytes, and runs quick_check.
+ */
+export function recoverDb(dbPath: string, opts?: { leaseTtlMs?: number }): RecoverDbResult {
+  if (!dbPath || dbPath === ":memory:" || !existsSync(dbPath)) {
+    throw new Error(`KB database not found: ${dbPath}`);
+  }
+  const db = openDb(dbPath);
+  const runId = `recover_${Date.now().toString(36)}_${process.pid}`;
+  let acquiredLease: IngestLease | null = null;
   try {
-    db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
-  } catch {
-    // ignore
+    const res = acquireIngestLease(db, runId, { ttlMs: opts?.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS });
+    if (!res.acquired) throw new IngestLeaseBusyError(res.holder);
+    acquiredLease = res.lease;
+    db.exec(`PRAGMA journal_size_limit = ${WAL_JOURNAL_SIZE_LIMIT_BYTES};`);
+    const ck = db.prepare("PRAGMA wal_checkpoint(TRUNCATE);").get() as
+      | { busy?: number; log?: number; checkpointed?: number }
+      | undefined;
+    const qcRow = db.prepare("PRAGMA quick_check;").get() as { quick_check?: string } | undefined;
+    const quickCheck = String(qcRow?.quick_check ?? "unknown");
+    return {
+      dbPath,
+      quickCheck,
+      walBusy: Number(ck?.busy ?? 0),
+      walLog: Number(ck?.log ?? 0),
+      walCheckpointed: Number(ck?.checkpointed ?? 0),
+      walBytesAfter: readWalSizeBytes(dbPath),
+    };
+  } finally {
+    if (acquiredLease) {
+      try { releaseIngestLease(db, acquiredLease); } catch { /* ignore */ }
+    }
+    try { db.close(); } catch { /* ignore */ }
   }
 }

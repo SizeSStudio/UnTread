@@ -1,12 +1,14 @@
 // End-to-end tests for /node/v1/kb/query and Hello.kb on sbot-node (100% synthetic/fictional data).
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { KbCapability, KbQueryRes } from "../../protocol/node/kb.ts";
-import { openKb } from "../../kb/src/index.ts";
+import { compactDb, openKb, recoverDb } from "../../kb/src/index.ts";
 import { cjkTokenize } from "../../kb/src/tokenize.ts";
+import { createNodeKb } from "../src/kb.ts";
 import { FakeHub, until } from "./fakes/fake-hub.ts";
 import { runNode, type Stop } from "../src/main.ts";
 
@@ -223,4 +225,59 @@ test("KB config discovery prioritizes $UT_HOME/kb.json -> ~/.config/ut/kb.json -
   writeFileSync(join(utHome, "kb.json"), "{}");
   assert.equal(resolveKbConfigPath(undefined, { HOME: fakeHome, UT_HOME: utHome, SBOT_HOME: sbotHome }), join(utHome, "kb.json"));
   assert.equal(resolveNodeKbConfig(undefined, { HOME: fakeHome, UT_HOME: utHome, SBOT_HOME: sbotHome }), join(utHome, "kb.json"));
+});
+
+test("createNodeKb uses short-lived RO handles (never pins WAL on compact) and refuses RW fallback on WAL-without-shm crash state", () => {
+  const kbRoot = mkdtempSync(join(tmpdir(), "sbn-kb-ro-"));
+  const cfgPath = createSyntheticKb(kbRoot);
+  const dbPath = join(kbRoot, "kb.sqlite");
+  const nodeKb = createNodeKb({ configPath: cfgPath, watch: false });
+  try {
+    // Query once and leave nodeKb alive & idle
+    assert.equal(nodeKb.status()?.ready, true);
+    const q = nodeKb.query({ tool: "kb_search", args: { query: "Nimbus Relay" }, scope: "work_only" });
+    assert.equal(q.status, 200);
+
+    // Writer appends WAL frames and compacts while nodeKb is still alive -> walBusy === 0 & walBytesAfter === 0!
+    const w = new DatabaseSync(dbPath);
+    w.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+    for (let i = 0; i < 20; i++) {
+      w.prepare("INSERT OR REPLACE INTO meta(key, val) VALUES (?, ?)").run(`n_pad_${i}`, "z".repeat(2000));
+    }
+    const cRes = compactDb(w);
+    assert.equal(cRes.walBusy, 0, "idle NodeKb must not pin WAL frames");
+    assert.equal(cRes.walBytesAfter, 0);
+    w.close();
+
+    // Simulate crash state (-wal present, -shm missing) -> NodeKb refuses RW fallback and guides `ut kb recover`
+    const w2 = new DatabaseSync(dbPath);
+    w2.exec("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;");
+    w2.prepare("INSERT OR REPLACE INTO meta(key, val) VALUES ('crash_node', 'ok')").run();
+    const crashed = join(kbRoot, "crashed.sqlite");
+    copyFileSync(dbPath, crashed);
+    copyFileSync(`${dbPath}-wal`, `${crashed}-wal`);
+    w2.close();
+    rmSync(dbPath, { force: true });
+    rmSync(`${dbPath}-wal`, { force: true });
+    rmSync(`${dbPath}-shm`, { force: true });
+    renameSync(crashed, dbPath);
+    renameSync(`${crashed}-wal`, `${dbPath}-wal`);
+    assert.ok(existsSync(`${dbPath}-wal`) && statSync(`${dbPath}-wal`).size > 0);
+    assert.equal(existsSync(`${dbPath}-shm`), false);
+
+    assert.equal(nodeKb.status(), undefined);
+    const blocked = nodeKb.query({ tool: "kb_overview", args: {}, scope: "owner" });
+    assert.equal(blocked.status, 503);
+    assert.match(JSON.stringify(blocked.body), /ut kb recover/);
+    assert.equal(existsSync(`${dbPath}-shm`), false, "NodeKb RO handle must not create -shm in crash state");
+
+    // Recover and confirm NodeKb works immediately
+    const rec = recoverDb(dbPath);
+    assert.equal(rec.quickCheck, "ok");
+    assert.equal(rec.walBytesAfter, 0);
+    assert.equal(nodeKb.status()?.ready, true);
+  } finally {
+    nodeKb.close();
+    rmSync(kbRoot, { recursive: true, force: true });
+  }
 });
