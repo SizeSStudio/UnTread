@@ -116,6 +116,12 @@ test("user-facing screens, index.html, and Maestro e2e flows are aligned to UnTr
     assert.match(content, /^appId:\s*com\.untread\.client\s*$/m, `${path.basename(file)} must target com.untread.client`);
     assert.doesNotMatch(content, /app\.sbot\.client/, `${path.basename(file)} must not reference app.sbot.client`);
   }
+
+  // Native module manifests must not hardcode legacy app.sbot.* (causes INSTALL_PARSE_FAILED_MANIFEST_MALFORMED).
+  const bodyManifest = readFileSync(path.join(APP_DIR, "modules/body-input/android/src/main/AndroidManifest.xml"), "utf8");
+  assert.doesNotMatch(bodyManifest, /app\.sbot\./, "body-input AndroidManifest must not hardcode app.sbot.*");
+  assert.match(bodyManifest, /android:name="\$\{applicationId\}\.PermissionsRationale"/, "body-input PermissionsRationale alias name must track ${applicationId}");
+  assert.match(bodyManifest, /android:targetActivity="\$\{applicationId\}\.MainActivity"/, "body-input PermissionsRationale alias must target ${applicationId}.MainActivity");
 });
 
 test("google-services.ts prefers ~/.config/ut, falls back to ~/.config/sbot, and cleans stale copies when absent", () => {
