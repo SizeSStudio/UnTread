@@ -6,7 +6,7 @@
 //   - resume: session/resume when the agent says sessionCapabilities.resume, else session/load (its history replay is
 //     swallowed: the session is bound only after the load returns), else the caller opens a fresh one
 //   - no in-turn steering: steer() is false, the hub sends it as the next turn and the UI says so
-//   - a request for our own sbot tool (title `sbot:` / `mcp__sbot__`) is answered by the node; the gate is on the hub
+//   - a request for our own untread tool (title `untread:` / `mcp__untread__`, plus legacy `sbot:` / `ut:`) is answered by the node; the gate is on the hub
 //   - no fs/terminal client capabilities: the agent uses its own tools, which ask through session/request_permission
 //   - #94: the session's policy (policy.ts) lets workspace work run and shows me 允许本次 / 本任务允许同类 / 拒绝 for
 //     the rest; the agent's own allow_always is never chosen
@@ -38,7 +38,7 @@ const buildAcpServers = (x: OpenOpts, engineKind: string): Record<string, unknow
   const out: Record<string, unknown>[] = [];
   if (x.offline || x.injectUntreadMcp !== false) {
     out.push({
-      name: "sbot",
+      name: "untread",
       command: x.mcp.command,
       args: x.mcp.args,
       env: Object.entries(x.mcp.env).map(([name, value]) => ({ name, value })),

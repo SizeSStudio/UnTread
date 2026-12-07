@@ -103,9 +103,9 @@ async function codex(m: any) {
   if (m.id !== undefined) send({ id: m.id, error: { code: -32601, message: "no such method" } });
 }
 
-/** Start the sbot MCP the way Codex would (from thread/start's config) and call its `echo` tool. */
+/** Start the untread MCP the way Codex would (from thread/start's config) and call its `echo` tool. */
 async function mcpCall(conf: any): Promise<string> {
-  const p = spawn(conf["mcp_servers.sbot.command"], conf["mcp_servers.sbot.args"], { env: { ...process.env, ...conf["mcp_servers.sbot.env"] }, stdio: ["pipe", "pipe", "inherit"] });
+  const p = spawn(conf["mcp_servers.untread.command"], conf["mcp_servers.untread.args"], { env: { ...process.env, ...conf["mcp_servers.untread.env"] }, stdio: ["pipe", "pipe", "inherit"] });
   let out = "";
   const got = new Map<number, (r: any) => void>();
   p.stdout.setEncoding("utf8");
@@ -141,10 +141,10 @@ async function acp(m: any) {
       const text = String(m.params.prompt[0].text);
       if (text.includes("OFFLINE_MIX")) {
         const calls = [
-          { id: "o1", title: "Run MCP tool kb_read", kind: "other", rawInput: { path: "job.md" } },
-          { id: "o2", title: "mcp_sbot_submit_reading", kind: "other", rawInput: { reading: "ok" } },
+          { id: "o1", title: "Run MCP tool lens_read", kind: "other", rawInput: { path: "job.md" } },
+          { id: "o2", title: "mcp_untread_submit_reading", kind: "other", rawInput: { reading: "ok" } },
           { id: "o3", title: "rm -rf /", kind: "execute", rawInput: { command: "rm -rf /" } },
-          { id: "o4", title: "kb_read", kind: "execute", rawInput: { command: "kb_read" } },
+          { id: "o4", title: "lens_read", kind: "execute", rawInput: { command: "lens_read" } },
           { id: "o5", title: "https://example.invalid", kind: "fetch", rawInput: { url: "https://example.invalid" } },
         ];
         const results: string[] = [];

@@ -2,6 +2,14 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### Node MCP 统一命名 `"untread"`、镜头工具去撞名 `lens_read` 与前端前缀统一清洗（Wave 0-A，2026-12-07）
+更新 §办1.1、§办3.2（`docs/design/01-do.md`）、§参3（`docs/design/03-cross.md`）：
+- **缘由**：Node 侧 5 处 MCP Server 仍遗留 `"sbot"`，且断网镜头材料读取工具 `kb_read` 与知识库工具家族撞名，前端仅剥离 `mcp_untread_`，导致界面直接暴露 `mcp_sbot_kb_read`。
+- **改动**：
+  - Node 侧 `mcp.ts`、`adapters/{acp,claude,codex,pi-ext}.ts` 全部统一为 `"untread"`（Claude `allowedTools` 同步切为 `mcp__untread__*`，Codex `mcp_servers.untread.*` 与 elicitation 自有判定同步收口，`sessions.ts` / `pi.ts` 发出 `UT_NODE_*`）；`childEnv`（`UT|SBOT`）与 6 个保留 MCP ID 双拦守卫及 `SBOT_NODE_*` 读回退全部完整保留，零权限放宽。
+  - `hub/src/lens/runner.ts` 镜头只读工具由 `kb_read` 更名为 `lens_read`（同步更新提示词、任务 goal 与 `OFFLINE_DENY` 文案），不缓存其回答进 `kv`。
+  - `clients/shared/src/chat/tool-names.ts` 统一剥离 6 种历史内置前缀（`mcp_sbot_`、`mcp_untread_`、`mcp__sbot__`、`mcp__untread__`、`mcp_ut_`、`mcp__ut__` 及 `-kb`/ACP/Codex 形态），同时保留外部 MCP 前缀；`lens_read` 与历史 `kb_read` 均映射为「读镜头材料」，`submit_reading` 映射为「提交镜头解读」，Web WorkLog、`TaskInspector` 与 App WorkLog/Timeline 共用同一实现。
+
 ### 镜头深度解读回退链（回环 Ollama / 脱敏云端 opt-in）、例行看法开箱可用、镜像口吻/功课与事项起局/事收接口（#282，2026-12-06）
 更新 §参3（`docs/design/03-cross.md`）：
 - **缘由**：没有本机断网执行器在线时，定时例行看法（`lens_day` / `lens_week` / `lens_month`）长期卡在 `queued`；同时希望在守住 §参3 / §读5.1 零静默放宽底线的前提下，支持本机回环 Ollama 深度解读，以及经用户明确二次确认后的脱敏抽象盘面主模型深度综合，并补齐初识镜像的口吻/功课建议与事项起局/事收闭环接口。

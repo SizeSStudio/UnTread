@@ -2,8 +2,8 @@
 // hub-admin.sock the way the CLI does, checks on the real process:
 //   lens  — a reading waits while the hub's node is away; the real node daemon (node/test/fakes/lens-node.ts, spawned)
 //           connects on the local socket, the hub opens an offline session there; Claude Code is a stand-in query()
-//           that reports the options the adapter gave it and calls kb_read / submit_reading through the node's real
-//           sbot MCP program; the reading goes queued → running → done, nothing of it in the task's lane.
+//           that reports the options the adapter gave it and calls lens_read / submit_reading through the node's real
+//           untread MCP program; the reading goes queued → running → done, nothing of it in the task's lane.
 //           The chart scripts are the plugin's own when it is installed on this machine, else a stand-in.
 //   dream — journal lines (mine, someone else's) → POST /api/v1/jobs/dream/run with a scripted runner: R1 refuses a
 //           self/ read, a person page and a habit candidate go in, GET /api/v1/dream shows the three numbers and the
@@ -100,9 +100,9 @@ ok(fin.status === "done", "queued → done through the node");
 const opts = JSON.parse((out.find((l) => l.startsWith("LENS-OPTS ")) ?? "LENS-OPTS null").slice(10));
 ok(opts && Array.isArray(opts.tools) && opts.tools.length === 0, "the node opened Claude Code with no built-in tools");
 ok(Array.isArray(opts.settingSources) && opts.settingSources.length === 0 && opts.strictMcpConfig === true, "no machine settings, only the hub's MCP");
-ok(JSON.stringify(opts.allowed) === JSON.stringify(["mcp__sbot__kb_read", "mcp__sbot__submit_reading"]) && opts.bash === "deny", "allowed: the two lens tools; anything else denied");
+ok(JSON.stringify(opts.allowed) === JSON.stringify(["mcp__untread__lens_read", "mcp__untread__submit_reading"]) && opts.bash === "deny", "allowed: the two lens tools; anything else denied");
 const run = JSON.parse((out.find((l) => l.startsWith("LENS-RUN ")) ?? "LENS-RUN null").slice(9));
-ok(run && JSON.stringify(run.names) === JSON.stringify(["kb_read", "submit_reading"]) && run.submitted, `over the sbot MCP: tools ${run?.names}, ${run?.files} files, job.md ${run?.job} chars`);
+ok(run && JSON.stringify(run.names) === JSON.stringify(["lens_read", "submit_reading"]) && run.submitted, `over the untread MCP: tools ${run?.names}, ${run?.files} files, job.md ${run?.job} chars`);
 ok(/地天泰/.test(fin.reading) && JSON.parse(fin.claims_json).length === 1 && !!fin.frozen_hash, "the reading is booked and frozen");
 const task = db.one<{ id: string; goal: string }>("SELECT t.id, t.goal FROM tasks t JOIN kv ON kv.k = 'task.profile:' || t.id WHERE kv.v = 'lens'")!;
 ok(!task.goal.includes(question), "the question isn't in the task row");

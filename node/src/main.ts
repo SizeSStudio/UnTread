@@ -53,7 +53,7 @@ export const log: Logger = (msg, fields = {}) => {
   process.stderr.write(JSON.stringify({ t: new Date().toISOString(), mod: "node", msg, ...fields }) + "\n");
 };
 
-/** The pairing on this machine (written by `sbot-node pair`): the hub's key and the relay. No secret in it. */
+/** The pairing on this machine (written by `ut-node pair`): the hub's key and the relay. No secret in it. */
 export type HubJson = { hub_pk: string; relay: string; device_id: string; paired_at: number };
 export const hubJsonPath = (dir = configDir()) => join(dir, "hub.json");
 export function readHubJson(dir = configDir()): HubJson | undefined {
@@ -305,7 +305,7 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
   }
 
   const signer = o.target.kind === "remote" ? loadKey(keyStore(configDir(env), env)) : undefined;
-  if (o.target.kind === "remote" && !signer) throw new Error("没有设备密钥：重新配对（sbot-node pair）");
+  if (o.target.kind === "remote" && !signer) throw new Error("没有设备密钥：重新配对（ut-node pair）");
 
   const schedule = o.backoffMs?.length ? o.backoffMs : BACKOFF.map((s) => s * 1000);
   let removed = false;

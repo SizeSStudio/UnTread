@@ -1,6 +1,6 @@
 // The lens runner (DESIGN §参3, docs/tech/03 · 05): priority chain for deep contextual lens interpretation:
 //   1. Local offline node (`agy` / `claude` / `offline: true` adapter) → `interpretation_mode: "offline_llm"`
-//      (one task on the hub's own node "local", opened offline with only `kb_read` and `submit_reading`)
+//      (one task on the hub's own node "local", opened offline with only `lens_read` and `submit_reading`)
 //   2. Local loopback Ollama / OpenAI-compatible endpoint (`models.yaml local_lens.enabled && base_url && model`)
 //      → `interpretation_mode: "local_ollama"` (strict http:// loopback + DNS IP verification + redirect:"error")
 //   3. Explicit opt-in anonymized-structure cloud synthesis (`self.yaml anonymized_cloud_deep_read === true`)
@@ -38,7 +38,7 @@ const LIVE = "('queued','running','waiting','waiting_node','interrupted')";
 
 const TOOLS = [
   {
-    name: "kb_read",
+    name: "lens_read",
     description: "读这次镜头的材料（只读）。不带 path：列出有哪些文件。带 path：读那个文件（长文件用 offset 接着读）。先读 job.md。",
     schema: { type: "object", properties: { path: { type: "string" }, offset: { type: "integer", minimum: 0 } }, additionalProperties: false },
   },
@@ -94,7 +94,7 @@ export interface LensRunnerDeps {
 }
 
 const PREFACE = [
-  "这是一次镜头解读的 session。你只有两个工具：kb_read（读这次的材料，只读）和 submit_reading（交回看法）。",
+  "这是一次镜头解读的 session。你只有两个工具：lens_read（读这次的材料，只读）和 submit_reading（交回看法）。",
   "没有 shell、没有文件读写、没有网络，也不需要。排盘、起卦都已经由脚本做完，结果在材料里；不要自己排、自己算。",
   "skills/ 下是这门镜头的方法说明，按它的方法看。看完调用一次 submit_reading 就结束。",
   "",
@@ -238,7 +238,7 @@ export function nodeLensRunner(d: LensRunnerDeps): {
       const p = pending.get(String(task.id));
       if (!p || p.done) return { text: "error: 这次镜头已经结束了", is_error: true };
       const args = (c.args && typeof c.args === "object" ? c.args : {}) as Record<string, unknown>;
-      if (c.name === "kb_read") {
+      if (c.name === "lens_read") {
         if (args.path == null || args.path === "") {
           return { text: Object.entries(p.files).map(([k, v]) => `${k}（${v.length} 字）`).join("\n") };
         }
@@ -264,8 +264,8 @@ export function nodeLensRunner(d: LensRunnerDeps): {
       }
       return { text: `error: 这个 session 没有 ${c.name}`, is_error: true };
     },
-    // kb_read answers carry birth methods and charts: read-only, safe to run again, so no copy is kept in kv
-    cache: (name: string) => name !== "kb_read",
+    // lens_read answers carry birth methods and charts: read-only, safe to run again, so no copy is kept in kv
+    cache: (name: string) => name !== "lens_read",
     ended(task: Row, stop: string, error?: string) {
       finish(String(task.id), (p) => p.bad(new Error(error ? `镜头 session 断了：${error}` : `镜头 session 结束了，没交回看法（${stop}）`)));
     },
@@ -529,9 +529,9 @@ export function nodeLensRunner(d: LensRunnerDeps): {
       ...kf,
       ...builtinGuides,
     };
-    // goal stays generic: the material (and any birth data) is only behind kb_read, never in the task row or lane
+    // goal stays generic: the material (and any birth data) is only behind lens_read, never in the task row or lane
     const t = d.engine.start({
-      goal: `镜头解读 #${job.reading.id}：先用 kb_read 读 job.md，按里面的要求看，最后用 submit_reading 交回。`,
+      goal: `镜头解读 #${job.reading.id}：先用 lens_read 读 job.md，按里面的要求看，最后用 submit_reading 交回。`,
       node: LENS_NODE, agent: chosen, profile: "lens",
     });
     const id = String(t.id);

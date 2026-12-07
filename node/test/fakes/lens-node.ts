@@ -41,13 +41,13 @@ const fakeQuery: QueryFn = ({ prompt, options }) => {
         tools: o.tools, settingSources: o.settingSources, strictMcpConfig: o.strictMcpConfig, permissionMode: o.permissionMode,
         mcp: Object.keys(o.mcpServers ?? {}), allowed: o.allowedTools, bash: probe?.behavior,
       })}`);
-      const mcp = mcpClient(o.mcpServers.sbot);
+      const mcp = mcpClient(o.mcpServers.untread);
       try {
         await mcp.rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "fake-claude", version: "0" } });
         const list = await mcp.rpc("tools/list");
         const names = (list.result?.tools ?? []).map((t: { name: string }) => t.name);
-        const files = await mcp.rpc("tools/call", { name: "kb_read", arguments: {} });
-        const job = await mcp.rpc("tools/call", { name: "kb_read", arguments: { path: "job.md" } });
+        const files = await mcp.rpc("tools/call", { name: "lens_read", arguments: {} });
+        const job = await mcp.rpc("tools/call", { name: "lens_read", arguments: { path: "job.md" } });
         const sub = await mcp.rpc("tools/call", { name: "submit_reading", arguments: {
           reading: "（虚构的看法）卦里地天泰，九二动：眼下的变动有人帮衬，宜包容、先探路，不宜急于求成。",
           notice: ["谈条件时别一口答应（虚构）"], claims: [{ claim: "两周内会有一次面谈（虚构）", revisit_at: "2026-12-12" }],

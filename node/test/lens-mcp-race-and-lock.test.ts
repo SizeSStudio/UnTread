@@ -1,6 +1,6 @@
 // Regression tests for:
 // 1. Sessions.byKey() resolving session tools DURING adapter.createSession() / resumeSession()
-//    so `sbot-node mcp` tools/list during `agy acp` session/new returns kb_read & submit_reading instead of [].
+//    so `ut-node mcp` tools/list during `agy acp` session/new returns lens_read & submit_reading instead of [].
 // 2. acquireNodeLock() preventing duplicate local node daemons from stealing ctl.sock / hub.sock.
 // Fictional data only.
 import { test } from "node:test";
@@ -17,7 +17,7 @@ test("Sessions.byKey() exposes lens tools during createSession() and resumeSessi
   const stateDir = tmp("state-");
   const cwd = tmp("cwd-");
   const lensTools = [
-    { name: "kb_read", description: "read lens material", schema: { type: "object" } },
+    { name: "lens_read", description: "read lens material", schema: { type: "object" } },
     { name: "submit_reading", description: "submit lens reading", schema: { type: "object" } },
   ];
 
@@ -30,7 +30,9 @@ test("Sessions.byKey() exposes lens tools during createSession() and resumeSessi
     kind: "agy",
     caps: () => ({ steer: false, resume: true, rewind: false, permissions: true, ask: false }),
     async createSession(o: any) {
-      const key = String(o.mcp.env.SBOT_NODE_MCP_KEY ?? "");
+      assert.equal("SBOT_NODE_MCP_KEY" in o.mcp.env, false, "new runs must emit UT_NODE_MCP_KEY, not SBOT_NODE_MCP_KEY");
+      assert.equal("SBOT_NODE_CTL" in o.mcp.env, false, "new runs must emit UT_NODE_CTL, not SBOT_NODE_CTL");
+      const key = String(o.mcp.env.UT_NODE_MCP_KEY ?? "");
       const found = sessions.byKey(key);
       if (failNext) {
         seenDuringFailKey = key;
@@ -72,7 +74,7 @@ test("Sessions.byKey() exposes lens tools during createSession() and resumeSessi
     tools: lensTools,
   });
   assert.equal(res.status, 200);
-  assert.deepEqual(seenDuringCreate, ["kb_read", "submit_reading"]);
+  assert.deepEqual(seenDuringCreate, ["lens_read", "submit_reading"]);
 
   // After createSession fails, #opening must be cleaned up so stale keys cannot resolve
   failNext = true;

@@ -9,7 +9,10 @@ import type { Input, Item, Run, Task, Thread } from '../../../../protocol/api/en
 import type { WriteResult } from '../../../shared/src/conn/writes.ts'
 import type { TimelineRow } from '../../../shared/src/store/store.ts'
 import { isComposingKey } from '../../../shared/src/render/ime.ts'
+import { TOOL_LABEL_ZH, bareToolName, friendlyToolName } from '../../../shared/src/chat/tool-names.ts'
 import { steerOutcome } from '../../../shared/src/task/status.ts'
+
+export { TOOL_LABEL_ZH, bareToolName, friendlyToolName }
 
 // ── 1. WorkLog headlines, labels, and elapsed timers ──────────────────────────────────────────────────────────
 
@@ -23,6 +26,8 @@ export const KEY_ARG_BY_TOOL: Record<string, readonly string[]> = {
   kb_read_chunk: ['artifact_id', 'path'],
   kb_outline: ['artifact_id', 'path'],
   kb_browse: ['domain', 'kind'],
+  lens_read: ['path'],
+  kb_read: ['path'],
   bash: ['cmd', 'command'],
   send: ['to', 'channel'],
   reply: ['text'],
@@ -36,48 +41,6 @@ export const KEY_ARG_BY_TOOL: Record<string, readonly string[]> = {
   readings_query: ['lens', 'period', 'matter_id'],
   reading_revisit: ['text', 'feeling', 'reading_id'],
   crosscheck_submit: ['question', 'kind'],
-}
-
-export const TOOL_LABEL_ZH: Record<string, string> = {
-  memory_read: '读记忆',
-  memory_write: '写记忆',
-  memory_search: '查记忆',
-  kb_overview: '看知识库概览',
-  kb_search: '搜知识库',
-  kb_browse: '浏览知识库',
-  kb_claims: '核对事实声明',
-  kb_read_chunk: '读知识片段',
-  kb_outline: '看文档大纲',
-  kb_timeline: '看知识时间线',
-  kb_people: '查人物脉络',
-  kb_recent: '看近期更新',
-  kb_views: '看知识视图',
-  read_file: '读文件',
-  write_file: '写文件',
-  bash: '执行命令',
-  dispatch_task: '派发后台任务',
-  task_start: '派发后台任务',
-  task_list: '查看后台任务',
-  task_steer: '给后台任务插话',
-  task_stop: '暂停后台任务',
-  task_cancel: '取消后台任务',
-  matter_list: '查事项列表',
-  matter_update: '更新事项',
-  lens_reading: '排盘解读',
-  readings_query: '查解读账本',
-  reading_revisit: '记解读回看',
-  crosscheck_submit: '写互参对照',
-  send: '起草外发',
-  reply: '回复',
-}
-
-export function bareToolName(name: string): string {
-  return name.replace(/^mcp_untread_/, '')
-}
-
-export function friendlyToolName(name: string): string {
-  const bare = bareToolName(name)
-  return TOOL_LABEL_ZH[bare] ?? bare
 }
 
 const LENS_READING_ID_RE = /解读\s*#(\d{1,15})(?!\d)/

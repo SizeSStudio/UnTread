@@ -119,6 +119,30 @@ describe('WorkLog tool headlines (#186 alignment), elapsed timers, and summaries
     const mcpHead = toolHeadline(mkToolItem({ name: 'mcp_untread_kb_search', body: { args: { query: '季度复盘' } } }))
     assert.equal(mcpHead.arg, '季度复盘')
     assert.equal(friendlyToolName('mcp_untread_kb_search'), '搜知识库')
+
+    // All 6 historical built-in MCP prefixes + historical kb_read render clean Chinese labels without raw prefixes
+    for (const rawName of [
+      'mcp_sbot_kb_read',
+      'mcp_untread_lens_read',
+      'mcp__sbot__kb_read',
+      'mcp__untread__lens_read',
+      'mcp_ut_kb_read',
+      'mcp__ut__lens_read',
+      'lens_read',
+      'kb_read',
+    ]) {
+      const label = friendlyToolName(rawName)
+      assert.equal(label, '读镜头材料', rawName)
+      assert.equal(/mcp_|mcp__|sbot|kb_read/i.test(label), false)
+      const head = toolHeadline(mkToolItem({ name: rawName, body: { args: { path: 'job.md' } } }))
+      assert.equal(head.arg, 'job.md', `${rawName} extracts path arg`)
+    }
+    const historicalRunning = summarizeWorkLog(
+      [mkToolItem({ id: 'it-hist', name: 'mcp_sbot_kb_read', status: 'running', ts: 1_700_000_000_000, ended: null })],
+      1_700_000_003_200,
+    )
+    assert.equal(historicalRunning.headlineText, '正在读镜头材料 · 3s')
+    assert.equal(historicalRunning.headlineText.includes('mcp_sbot_'), false)
   })
 
   it('formats finished durations and live ticking elapsed seconds accurately', () => {

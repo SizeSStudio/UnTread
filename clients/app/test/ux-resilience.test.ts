@@ -193,6 +193,13 @@ test('worklog: groups consecutive tool rows with stable key, splits on non-tool 
     assert.equal(sum.failed, 1)
     assert.equal(sum.label, '处理了 1 步（1 步出错）')
   }
+
+  // Historical mcp_sbot_kb_read & new mcp_untread_lens_read render clean Chinese labels without raw prefixes
+  for (const raw of ['mcp_sbot_kb_read', 'mcp__sbot__kb_read', 'mcp_untread_lens_read', 'mcp__ut__lens_read', 'lens_read']) {
+    const sum = summarizeWorkLog([mkTool('tl', { status: 'running', name: raw })])
+    assert.equal(sum.activeName, '读镜头材料', raw)
+    assert.equal(sum.label, '正在执行 读镜头材料…', raw)
+  }
 })
 
 test('worklog: extracts deduplicated file refs from finished tools only', () => {
