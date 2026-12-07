@@ -11,6 +11,8 @@ Conflicts=sbot-core.service sbot-hub.service
 [Service]
 User=ut
 Group=ut
+# Wave 3 (KB-02): join ut-h so Hub can mmap kb.sqlite-shm (0660 ut-h:ut-h) read-only and chgrp kb-incoming staging files
+SupplementaryGroups=ut-h
 Slice=ut.slice
 WorkingDirectory=/srv/data/ut-hub-app/current
 Environment=UT_HOME=/srv/data/ut-hub

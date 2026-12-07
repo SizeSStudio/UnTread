@@ -2,31 +2,44 @@
 // Uses short-lived read-only SQLite handles per status()/query() call (closed immediately in finally) so the node
 // daemon never pins WAL frames; local file watcher opens a writable handle only during active debounced ingests.
 import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { z } from "zod";
 import {
   KbApplyL3Req,
   KbApplyMetaReq,
+  KbCommitBlobReq,
+  KbPushDeltaReq,
   KbQueryReq,
   type KbApplyL3Res,
   type KbApplyMetaRes,
   type KbCapability,
+  type KbCommitBlobRes,
+  type KbNotifyReq,
+  type KbPushDeltaRes,
   type KbQueryRes,
   type KbScope,
 } from "../../protocol/node/kb.ts";
 import {
+  ApplyDeltaError,
+  applyDeltaInTx,
+  CommitBlobError,
+  commitStagedBlob,
   dispatchKbTool,
   expandHome,
   getKbStatus,
   IngestLeaseBusyError,
+  isDeltaBatchApplied,
   KB_TOOLS,
   KB_VERSION,
   KbReadOnlyRecoveryError,
   loadKbConfig,
+  MAX_NOTIFY_DOCS,
   openDb,
   resolveKbConfigPath,
   startLocalWatchers,
+  verifyDeltaBlobsBeforeTx,
   withDbWriteLock,
   withReadOnlyDb,
   type KbConfig,
@@ -47,18 +60,34 @@ import {
   drainVaultUploadQueue,
   resolveIngestBlobStore,
 } from "../../kb/src/vault/ingest-hook.ts";
+import { createBlobStore } from "../../kb/src/vault/store.ts";
+import {
+  VaultInvalidKeyError,
+  VaultKeyMissingError,
+  VaultTooLargeError,
+  type BlobStore,
+  type VaultConfig,
+} from "../../kb/src/vault/types.ts";
 import { loadNodeSecrets } from "./config.ts";
 
 export const APPLY_META_LOCK_TIMEOUT_MS = 10_000;
 export const APPLY_L3_LOCK_TIMEOUT_MS = 30_000;
+export const APPLY_DELTA_LOCK_TIMEOUT_MS = 30_000;
 export const VAULT_DRAIN_INTERVAL_MS = 60_000;
+
+const KbApplyDeltaWireReq = KbPushDeltaReq.extend({
+  origin_node: z.string().min(1).max(128),
+});
 
 export interface NodeKb {
   readonly enabled: boolean;
+  config(): LoadedKbConfig | undefined;
   status(): KbCapability | undefined;
   query(body: unknown): { status: number; body: unknown };
   applyMeta(body: unknown): Promise<{ status: number; body: unknown }>;
   applyL3(body: unknown): Promise<{ status: number; body: unknown }>;
+  commitBlob(body: unknown): Promise<{ status: number; body: unknown }>;
+  applyDelta(body: unknown): Promise<{ status: number; body: unknown }>;
   drainVaultOnce(): Promise<void>;
   close(): void;
 }
@@ -74,9 +103,14 @@ export interface NodeKbOpts {
   configPath?: string;
   env?: NodeJS.ProcessEnv;
   watch?: boolean;
+  sockPath?: string;
+  kbIncomingDir?: string;
   log?: (msg: string, fields?: Record<string, unknown>) => void;
   applyMetaTimeoutMs?: number;
   applyL3TimeoutMs?: number;
+  applyDeltaTimeoutMs?: number;
+  notifyHub?: (req: KbNotifyReq) => Promise<void>;
+  onLocalSync?: () => void;
   writeOps?: NodeKbWriteOps;
 }
 
@@ -160,12 +194,33 @@ function isBusySqliteError(err: unknown): boolean {
   return /SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(String(e.message ?? ""));
 }
 
+function resolveKbIncomingDir(opts: NodeKbOpts, env: NodeJS.ProcessEnv): string {
+  if (opts.kbIncomingDir?.trim()) return resolve(opts.kbIncomingDir.trim());
+  if (env.UT_KB_INCOMING_DIR?.trim()) return resolve(env.UT_KB_INCOMING_DIR.trim());
+  if (opts.sockPath?.trim()) return join(dirname(dirname(resolve(opts.sockPath.trim()))), "kb-incoming");
+  const envSock = env.UT_NODE_SOCK ?? env.SBOT_NODE_SOCK;
+  if (envSock?.trim()) return join(dirname(dirname(resolve(envSock.trim()))), "kb-incoming");
+  const utHome = env.UT_HOME ?? env.SBOT_HOME;
+  if (utHome?.trim()) return join(resolve(expandHome(utHome.trim())), "kb-incoming");
+  return join(tmpdir(), "ut-kb-incoming");
+}
+
+function defaultVaultCfg(kb: LoadedKbConfig): VaultConfig {
+  if (kb.cfg.vault) return kb.cfg.vault;
+  return {
+    driver: "file",
+    localDir: join(dirname(kb.cfg.dbPath), "vault"),
+    spoolDir: join(dirname(kb.cfg.dbPath), "vault-spool"),
+  };
+}
+
 export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
   const env = opts.env ?? process.env;
   const log = opts.log ?? (() => {});
   const configPath = resolveNodeKbConfig(opts.configPath, env);
   const applyMetaTimeoutMs = opts.applyMetaTimeoutMs ?? APPLY_META_LOCK_TIMEOUT_MS;
   const applyL3TimeoutMs = opts.applyL3TimeoutMs ?? APPLY_L3_LOCK_TIMEOUT_MS;
+  const applyDeltaTimeoutMs = opts.applyDeltaTimeoutMs ?? APPLY_DELTA_LOCK_TIMEOUT_MS;
   const applyMetaFn = opts.writeOps?.applyDocMetaOverride ?? applyDocMetaOverride;
   const applyL3Fn = opts.writeOps?.applyL3Results ?? applyL3Results;
   const resolveStoreFn = opts.writeOps?.resolveIngestBlobStore ?? resolveIngestBlobStore;
@@ -230,7 +285,12 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
       );
       if (!resolvedStore) return;
       db = openDb(kb.cfg.dbPath);
-      await drainQueueFn(db, resolvedStore.store);
+      const summary = await drainQueueFn(db, resolvedStore.store);
+      db.close();
+      db = null;
+      if (summary && summary.uploaded > 0) {
+        opts.onLocalSync?.();
+      }
     } catch (e) {
       log("kb vault queue drain failed (non-fatal)", { err: String((e as Error)?.message ?? e).slice(0, 200) });
     } finally {
@@ -273,6 +333,7 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
             loaded.kbRoot,
             existsSync(tplPath) ? tplPath : undefined,
             snapOut,
+            opts.onLocalSync ? () => opts.onLocalSync?.() : undefined,
           );
           log("kb watcher started", { watched: watcher.watchedCount });
         } catch (e) {
@@ -292,9 +353,28 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
     }
   };
 
+  const openSyncBlobStore = (
+    kb: LoadedKbConfig,
+    getSecret: (k: string) => string | undefined,
+  ): { store: BlobStore; owned: boolean; vaultCfg: VaultConfig } => {
+    const resolved = resolveStoreFn(
+      kb.cfg,
+      { getSecret } as Parameters<typeof resolveIngestBlobStore>[1],
+    );
+    if (resolved) {
+      return { store: resolved.store, owned: resolved.owned, vaultCfg: defaultVaultCfg(kb) };
+    }
+    const vaultCfg = defaultVaultCfg(kb);
+    return { store: createBlobStore(vaultCfg, { getSecret }), owned: true, vaultCfg };
+  };
+
   return {
     get enabled() {
       return Boolean(configPath) && !failed && !closed;
+    },
+
+    config(): LoadedKbConfig | undefined {
+      return ensureConfig() ?? undefined;
     },
 
     status(): KbCapability | undefined {
@@ -447,6 +527,202 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
         log("kb apply-l3 failed", { count: parsed.data.items.length, err: msg });
         return { status: 500, body: { error: `kb apply-l3 failed: ${msg}`, code: "internal_error" } };
       }
+    },
+
+    async commitBlob(body: unknown): Promise<{ status: number; body: unknown }> {
+      const parsed = KbCommitBlobReq.safeParse(body);
+      if (!parsed.success) {
+        return {
+          status: 400,
+          body: {
+            error: `bad kb commit-blob: ${parsed.error.issues.slice(0, 3).map((i) => `${i.path.join(".") || "body"} ${i.message}`).join("; ")}`,
+            code: "invalid_request",
+          },
+        };
+      }
+      const kb = ensureConfig();
+      if (!kb) {
+        return { status: 503, body: { error: "本机知识库未配置或未就绪", code: "local_node_offline" } };
+      }
+
+      const stagingDir = resolveKbIncomingDir(opts, env);
+      const secrets = loadNodeSecrets(env);
+      const getSecret = (k: string) => secrets.get(k);
+      let opened: { store: BlobStore; owned: boolean; vaultCfg: VaultConfig } | null = null;
+      try {
+        opened = openSyncBlobStore(kb, getSecret);
+        const res: KbCommitBlobRes = await commitStagedBlob({
+          stagingDir,
+          ...parsed.data,
+          blobStore: opened.store,
+          vaultCfg: opened.vaultCfg,
+          getSecret,
+          spoolDir: opened.vaultCfg.spoolDir,
+        });
+        return { status: 200, body: res };
+      } catch (e) {
+        if (e instanceof CommitBlobError) {
+          return { status: e.status, body: { error: e.message, code: e.code } };
+        }
+        if (e instanceof VaultKeyMissingError) {
+          return { status: 503, body: { error: e.message, code: "vault_unavailable" } };
+        }
+        if (e instanceof VaultTooLargeError) {
+          return { status: 413, body: { error: e.message, code: "payload_too_large" } };
+        }
+        if (e instanceof VaultInvalidKeyError) {
+          return { status: 400, body: { error: e.message, code: "invalid_request" } };
+        }
+        const msg = String((e as Error)?.message ?? e).slice(0, 200);
+        log("kb commit-blob failed", { vault_key: parsed.data.vault_key, err: msg });
+        return { status: 503, body: { error: `kb commit-blob failed: ${msg}`, code: "vault_unavailable" } };
+      } finally {
+        if (opened?.owned) {
+          try { opened.store.close?.(); } catch { /* ignore */ }
+        }
+      }
+    },
+
+    async applyDelta(body: unknown): Promise<{ status: number; body: unknown }> {
+      const parsed = KbApplyDeltaWireReq.safeParse(body);
+      if (!parsed.success) {
+        return {
+          status: 400,
+          body: {
+            error: `bad kb apply-delta: ${parsed.error.issues.slice(0, 3).map((i) => `${i.path.join(".") || "body"} ${i.message}`).join("; ")}`,
+            code: "invalid_request",
+          },
+        };
+      }
+      const kb = ensureConfig();
+      if (!kb || !existsSync(kb.cfg.dbPath)) {
+        return { status: 503, body: { error: "本机知识库未配置或未就绪", code: "local_node_offline" } };
+      }
+
+      // Step 1: Fast read-only idempotency check before any Vault I/O or write lock
+      try {
+        const dup = withReadOnlyDb(kb.cfg.dbPath, (db) => isDeltaBatchApplied(db, parsed.data.batch_id));
+        if (dup) {
+          const dupRes: KbPushDeltaRes = {
+            ok: true,
+            duplicate: true,
+            applied: 0,
+            deleted: 0,
+            skipped_conflicts: [],
+          };
+          return { status: 200, body: dupRes };
+        }
+      } catch (e) {
+        if (e instanceof KbReadOnlyRecoveryError) {
+          return { status: 503, body: { error: e.message, code: "kb_busy" } };
+        }
+        if (isBusySqliteError(e)) {
+          return { status: 503, body: { error: (e as Error).message, code: "kb_busy" } };
+        }
+        throw e;
+      }
+
+      // Step 2: All-or-Nothing Blob Verification strictly BEFORE BEGIN IMMEDIATE (zero SQLite lock held)
+      const secrets = loadNodeSecrets(env);
+      const getSecret = (k: string) => secrets.get(k);
+      let opened: { store: BlobStore; owned: boolean; vaultCfg: VaultConfig } | null = null;
+      let verifyRes;
+      try {
+        const needsBlobStore = parsed.data.upserts.some((u) => u.blob_key !== "");
+        if (needsBlobStore) {
+          opened = openSyncBlobStore(kb, getSecret);
+        }
+        verifyRes = await verifyDeltaBlobsBeforeTx(parsed.data.upserts, opened?.store ?? null);
+      } catch (e) {
+        if (e instanceof ApplyDeltaError) {
+          return { status: e.status, body: { error: e.message, code: e.code } };
+        }
+        if (e instanceof VaultKeyMissingError) {
+          return { status: 503, body: { error: e.message, code: "vault_unavailable" } };
+        }
+        const msg = String((e as Error)?.message ?? e).slice(0, 200);
+        log("kb apply-delta blob verification failed", { batch_id: parsed.data.batch_id, err: msg });
+        return { status: 503, body: { error: `Vault 校验失败：${msg}`, code: "vault_unavailable" } };
+      } finally {
+        if (opened?.owned) {
+          try { opened.store.close?.(); } catch { /* ignore */ }
+        }
+      }
+
+      if (!verifyRes.ok) {
+        return {
+          status: 409,
+          body: {
+            ok: false,
+            error: "存在缺失或校验未通过的 Vault 原件，已中止批次且未记录 batch_id",
+            code: "missing_blobs",
+            missing_blobs: verifyRes.missing_blobs,
+          },
+        };
+      }
+
+      // Step 3: Atomic write inside bounded write-lock queue + withDbWriteLock + BEGIN IMMEDIATE
+      let txResult;
+      try {
+        txResult = await runWriteWithTimeout(applyDeltaTimeoutMs, async () => {
+          let db: DatabaseSync | null = null;
+          try {
+            db = openDb(kb.cfg.dbPath);
+            return await withDbWriteLock(db, () => applyDeltaInTx(db!, parsed.data, verifyRes.verified, kb.cfg));
+          } finally {
+            if (db) {
+              try { db.close(); } catch { /* ignore */ }
+            }
+          }
+        });
+      } catch (e) {
+        if (e instanceof ApplyDeltaError) {
+          return { status: e.status, body: { error: e.message, code: e.code } };
+        }
+        if (isBusySqliteError(e)) {
+          return { status: 503, body: { error: (e as Error).message, code: "kb_busy" } };
+        }
+        const msg = String((e as Error)?.message ?? e).slice(0, 200);
+        log("kb apply-delta failed", { batch_id: parsed.data.batch_id, err: msg });
+        return { status: 500, body: { error: `kb apply-delta failed: ${msg}`, code: "internal_error" } };
+      }
+
+      // Step 4: Notify Hub with <= 200 changed doc summaries (best-effort after commit)
+      if (!txResult.duplicate && txResult.updated_docs.length > 0 && opts.notifyHub) {
+        const now = Date.now();
+        const docs = txResult.updated_docs.slice(0, MAX_NOTIFY_DOCS).map((doc) => ({
+          id: doc.id,
+          entity_id: doc.entity_id,
+          domain: doc.domain,
+          title: doc.title,
+          doc_class: doc.doc_class,
+          lifecycle_status: doc.lifecycle_status,
+          doc_family_id: doc.doc_family_id,
+          inbox_state: doc.inbox_state,
+          vault_status: doc.vault_status,
+          version_label: doc.version_label,
+          version_count: Math.max(1, doc.version_count),
+          mtime: doc.mtime,
+          ts: now,
+        }));
+        try {
+          await opts.notifyHub({ docs });
+        } catch (e) {
+          log("kb notify after apply-delta failed (non-fatal)", {
+            batch_id: parsed.data.batch_id,
+            err: String((e as Error)?.message ?? e).slice(0, 200),
+          });
+        }
+      }
+
+      const wireRes: KbPushDeltaRes = {
+        ok: true,
+        duplicate: txResult.duplicate,
+        applied: txResult.applied,
+        deleted: txResult.deleted,
+        skipped_conflicts: txResult.skipped_conflicts,
+      };
+      return { status: 200, body: wireRes };
     },
 
     async drainVaultOnce(): Promise<void> {

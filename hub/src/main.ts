@@ -655,7 +655,7 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
       devices: link, redraftTriage, tasks, kbNodes: kbTransport, callLocalNode,
       wikiComplete: proxyCall(db, proxyBase, 90_000, "wiki_compile:"),
       rooms, artifacts, diagnostics, workspaceRoots: resolveWorkspaceRoots, startedAt, version: VERSION,
-      node: nodeRoutes({ db, blobs: h.blobs, nodes, engine: tasks, callLocalNode }),
+      node: nodeRoutes({ db, blobs: h.blobs, kbIncoming: h.kbIncoming, kbNodes: kbTransport, nodes, engine: tasks, callLocalNode }),
       itself: {
         status: {
           home: () => h,

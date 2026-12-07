@@ -203,6 +203,35 @@ export { applyDocMetaOverride, DocMetaError } from "./curation/override.ts";
 export type { ApplyDocMetaInput, ApplyDocMetaResult, ApplyDocMetaRule, DocMetaErrorCode } from "./curation/override.ts";
 export { applyL3Results } from "./curation/llm-classify.ts";
 export type { ApplyL3Item, ApplyL3Result } from "./curation/llm-classify.ts";
+export {
+  ApplyDeltaError,
+  applyDeltaInTx,
+  CommitBlobError,
+  commitStagedBlob,
+  DELTA_ONLINE_KINDS,
+  isDeltaBatchApplied,
+  isForbiddenOnlineDeltaDelete,
+  isForbiddenOnlineDeltaUpsert,
+  MAX_NOTIFY_DOCS,
+  SHA256_HEX_RE,
+  STAGING_ID_RE,
+  vaultKeyMatchesOriginalSha,
+  VERIFY_BLOBS_CONCURRENCY,
+  verifyDeltaBlobsBeforeTx,
+} from "./sync/apply-delta.ts";
+export type {
+  ApplyDeltaErrorCode,
+  ApplyDeltaInput,
+  ApplyDeltaTxResult,
+  CommitBlobErrorCode,
+  CommitStagedBlobInput,
+  CommitStagedBlobResult,
+  DeltaChunkInput,
+  DeltaDeleteItem,
+  DeltaUpsertItem,
+  VerifiedBlobInfo,
+  VerifyDeltaBlobsResult,
+} from "./sync/apply-delta.ts";
 
 export function openKb(configPath?: string, opts?: { fallbackExample?: boolean; readOnly?: boolean }): OpenedKb {
   const loaded = loadKbConfig(configPath, opts);
