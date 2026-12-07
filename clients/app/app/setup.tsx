@@ -147,7 +147,7 @@ export default function Setup() {
           <View className="rounded-2xl border border-border bg-card p-5 gap-2.5">
             <View className="flex-row items-center gap-2.5">
               <View className="w-8 h-8 rounded-xl bg-accent/15 items-center justify-center">
-                <View className="text-accent"><Icon name="server" size={16} /></View>
+                <Icon name="server" size={16} className="text-accent shrink-0" />
               </View>
               <View className="flex-1">
                 <Text className="text-foreground text-[15px] font-semibold">零终端全图形化部署与连接</Text>

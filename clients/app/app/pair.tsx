@@ -69,7 +69,7 @@ export default function Pair() {
             <View className="p-5 rounded-2xl border border-border bg-card gap-3">
               <View className="flex-row items-center gap-2.5">
                 <View className="w-8 h-8 rounded-xl bg-accent/15 items-center justify-center">
-                  <View className="text-accent"><Icon name="server" size={16} /></View>
+                  <Icon name="server" size={16} className="text-accent shrink-0" />
                 </View>
                 <View className="flex-1">
                   <Text className="text-foreground text-sm font-semibold">新 VPS 还没装好？</Text>
@@ -89,7 +89,7 @@ export default function Pair() {
           <View className="p-5 rounded-2xl border border-border bg-card gap-3.5">
             <View className="flex-row items-center gap-2.5">
               <View className="w-8 h-8 rounded-xl bg-secondary items-center justify-center">
-                <View className="text-foreground"><Icon name="key" size={16} /></View>
+                <Icon name="key" size={16} className="text-foreground shrink-0" />
               </View>
               <View className="flex-1">
                 <Text className="text-foreground text-sm font-semibold">粘贴一次性配对码</Text>

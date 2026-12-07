@@ -62,7 +62,7 @@ export function Composer({ thread }: { thread: Thread }) {
               onPress={() => { for (const r of running) void actions.stopRun(r.data.id) }}
               className={`flex-row items-center gap-1 px-2.5 py-1 rounded-lg border border-border bg-card hover:bg-muted ${stopBusy ? 'opacity-50' : ''}`}
             >
-              <View className="text-foreground"><Icon name="stop" size={11} /></View>
+              <Icon name="stop" size={11} className="text-foreground shrink-0" />
               <Text className="text-foreground text-xs font-medium">停止</Text>
             </Pressable>
           </View>
@@ -97,9 +97,7 @@ export function Composer({ thread }: { thread: Thread }) {
               onPress={send}
               className={`w-8 h-8 rounded-lg items-center justify-center ${canSend ? 'bg-primary hover:opacity-90' : 'bg-muted opacity-50'}`}
             >
-              <View className={canSend ? 'text-primary-foreground' : 'text-muted-foreground'}>
-                <Icon name="send" size={15} strokeWidth={2.1} />
-              </View>
+              <Icon name="send" size={15} strokeWidth={2.1} className={canSend ? 'text-primary-foreground' : 'text-muted-foreground'} />
             </Pressable>
           </View>
         </View>

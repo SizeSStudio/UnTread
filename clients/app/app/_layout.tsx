@@ -5,7 +5,7 @@ import { StatusBar } from 'expo-status-bar'
 import { View } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useUniwind } from 'uniwind'
-import { boot, useConn } from '../src/conn/client.ts'
+import { boot, conn, store, useConn, usePairing } from '../src/conn/client.ts'
 import { device } from '../src/device/device'
 import { setIncomingLink } from '../src/pair/incoming.ts'
 import { setupNotifications } from '../src/push/notify'
@@ -14,13 +14,23 @@ import { DesktopShell } from '../src/ui/DesktopShell.tsx'
 import { UpdateBanner } from '../src/ui/UpdateBanner.tsx'
 import { LinkGateProvider } from '../src/ui/linkGate.tsx'
 import { PresenceRoot } from '../src/ui/presence.tsx'
+import { prefetchOpenMatters } from '../src/waitingSync.ts'
 
 export default function Root() {
   const { theme } = useUniwind()
   const insets = useSafeAreaInsets()
   const router = useRouter()
   const s = useConn()
+  const paired = usePairing()
+  const live = s.s === 'live'
   useEffect(() => { void boot() }, [])
+  // Hydrate open matters as soon as the session goes live so the top-bar 「等你 N」 badge matches /waiting immediately.
+  useEffect(() => {
+    if (!paired || !live) return
+    let gone = false
+    void prefetchOpenMatters(conn, store, { cancelled: () => gone })
+    return () => { gone = true }
+  }, [paired, live])
   // a sstudiobot://pair link from the OS (Electron: via main; Android: Linking) opens the pair screen, filled in
   // (navigate, not push: expo-router may already have opened /pair for the same URL, and a second one on top was empty)
   useEffect(() => device.onLink((l) => { setIncomingLink(l); router.navigate('/pair') }), [router])

@@ -94,7 +94,7 @@ export default function ReadingPage() {
                 ) : null}
                 {sealLabel ? (
                   <View testID="reading-frozen-seal" className="flex-row items-center gap-1 px-2.5 py-1 rounded-full bg-success/12 border border-success/30">
-                    <View className="text-success"><Icon name="shield" size={12} /></View>
+                    <Icon name="shield" size={12} className="text-success shrink-0" />
                     <Text className="text-success text-[11px] font-medium">{sealLabel}</Text>
                   </View>
                 ) : null}

@@ -4,11 +4,11 @@
 // removed this device.
 import { useEffect, useState } from 'react'
 import { Pressable, Text, View } from 'react-native'
-import { useRouter } from 'expo-router'
+import { usePathname, useRouter } from 'expo-router'
 import { conn, unpair, useBooted, useConn, useHubPresence, usePairing } from '../conn/client.ts'
 import { lastLiveText } from '../conn/offline.ts'
 import { bridge } from '../bridge.ts'
-import { CONN_BLIP_DEBOUNCE_MS, shouldDebounceConnBanner } from './connBannerLogic.ts'
+import { CONN_BLIP_DEBOUNCE_MS, shouldDebounceConnBanner, shouldHideUnpairedBanner } from './connBannerLogic.ts'
 
 export function ConnBanner() {
   const s = useConn()
@@ -16,6 +16,7 @@ export function ConnBanner() {
   const paired = usePairing()
   const hub = useHubPresence()
   const router = useRouter()
+  const pathname = usePathname()
   const [, tick] = useState(0)
   const away = hub.offline && s.s !== 'live' && s.s !== 'auth_failed' && s.s !== 'pair_failed' && s.s !== 'upgrade'
   const debounceTransient = shouldDebounceConnBanner(s.s, away, hub.lastLive !== null)
@@ -48,7 +49,7 @@ export function ConnBanner() {
   } else switch (s.s) {
     case 'live': return null
     case 'idle': case 'stopped':
-      if (!booted || paired) return null
+      if (!booted || paired || shouldHideUnpairedBanner(s.s, away, pathname)) return null
       text = '还没配对'; action = { label: '去配对', run: () => router.push('/pair') }; break
     case 'connecting': case 'handshake': case 'auth': text = '连接中…'; break
     case 'sync': text = '同步中…'; break

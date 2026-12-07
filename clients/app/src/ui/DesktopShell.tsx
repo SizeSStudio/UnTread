@@ -27,9 +27,7 @@ function NavRow({ item, active, onPress }: { item: NavItem; active: boolean; onP
       accessibilityRole="button"
       className={`mac-no-drag flex-row items-center gap-2.5 px-3 py-2 rounded-lg ${active ? 'bg-card border border-border' : 'border border-transparent hover:bg-muted/70'}`}
     >
-      <View className={active ? 'text-primary' : 'text-muted-foreground'}>
-        <Icon name={item.icon} size={16} />
-      </View>
+      <Icon name={item.icon} size={16} className={active ? 'text-primary shrink-0' : 'text-muted-foreground shrink-0'} />
       <Text numberOfLines={1} className={`flex-1 text-[13.5px] ${active ? 'text-foreground font-semibold' : 'text-foreground/80 font-normal'}`}>
         {item.label}
       </Text>
@@ -112,7 +110,7 @@ export function DesktopShell({ children }: { children: ReactNode }) {
               accessibilityRole="button"
               className="mac-no-drag flex-row items-center gap-2 px-2.5 py-1.5 rounded-lg bg-card border border-border hover:border-muted-foreground/40"
             >
-              <View className="text-muted-foreground"><Icon name="search" size={13} /></View>
+              <Icon name="search" size={13} className="text-muted-foreground shrink-0" />
               <Text className="flex-1 text-muted-foreground text-[12px]">快速跳转或指令</Text>
               <View className="px-1.5 py-0.5 rounded-md bg-muted border border-border">
                 <Text className="text-muted-foreground text-[10px] font-mono">⌘K</Text>
@@ -133,7 +131,7 @@ export function DesktopShell({ children }: { children: ReactNode }) {
               accessibilityRole="button"
               className="mac-no-drag p-1 rounded-md hover:bg-muted"
             >
-              <View className="text-muted-foreground"><Icon name="plus" size={13} /></View>
+              <Icon name="plus" size={13} className="text-muted-foreground shrink-0" />
             </Pressable>
           </View>
           {recentThreads.length ? recentThreads.map((t) => {
@@ -145,7 +143,7 @@ export function DesktopShell({ children }: { children: ReactNode }) {
                 onPress={() => router.push(href)}
                 className={`mac-no-drag flex-row items-center gap-2 px-3 py-1.5 rounded-lg ${active ? 'bg-card border border-border' : 'hover:bg-muted/70'}`}
               >
-                <View className="text-muted-foreground"><Icon name="thread" size={13} /></View>
+                <Icon name="thread" size={13} className="text-muted-foreground shrink-0" />
                 <Text numberOfLines={1} className={`flex-1 text-[12.5px] ${active ? 'text-foreground font-medium' : 'text-muted-foreground'}`}>
                   {t.data.title || '未命名线程'}
                 </Text>
@@ -165,9 +163,7 @@ export function DesktopShell({ children }: { children: ReactNode }) {
             accessibilityRole="button"
             className={`mac-no-drag flex-row items-center gap-2.5 px-3 py-2 rounded-lg ${selfActive ? 'bg-card border border-border' : 'border border-transparent hover:bg-muted/70'}`}
           >
-            <View className={selfActive ? 'text-primary' : 'text-muted-foreground'}>
-              <Icon name="self" size={16} />
-            </View>
+            <Icon name="self" size={16} className={selfActive ? 'text-primary shrink-0' : 'text-muted-foreground shrink-0'} />
             <View className="flex-1">
               <Text className={`text-[13px] ${selfActive ? 'text-foreground font-semibold' : 'text-foreground/90'}`}>设置、视角与插件</Text>
               <View className="flex-row items-center gap-1.5 mt-0.5">

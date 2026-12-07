@@ -18,3 +18,26 @@ export function isTransientConnState(s: ConnState['s'], away: boolean): boolean 
 export function shouldDebounceConnBanner(s: ConnState['s'], away: boolean, hasBeenLive: boolean): boolean {
   return hasBeenLive && isTransientConnState(s, away)
 }
+
+/**
+ * True when the user is already on an onboarding/pairing route (/pair or /setup),
+ * where showing a top "还没配对 [去配对]" banner is redundant.
+ */
+export function isPairingRoute(pathname: string | null | undefined): boolean {
+  if (!pathname) return false
+  const clean = pathname.split(/[?#]/, 1)[0]!.replace(/\/+$/, '') || '/'
+  return clean === '/pair' || clean.startsWith('/pair/') || clean === '/setup' || clean.startsWith('/setup/')
+}
+
+/**
+ * Hides only the generic unpaired ("还没配对 [去配对]") prompt on /pair and /setup.
+ * Real error states (pair_failed, auth_failed), offline alerts, and retry states remain visible.
+ */
+export function shouldHideUnpairedBanner(
+  s: ConnState['s'],
+  away: boolean,
+  pathname: string | null | undefined,
+): boolean {
+  if (away) return false
+  return (s === 'idle' || s === 'stopped') && isPairingRoute(pathname)
+}

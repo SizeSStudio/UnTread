@@ -129,7 +129,7 @@ export function ReadingLine({ r }: { r: Reading }) {
           <Text numberOfLines={2} className="text-foreground text-[14px] font-medium flex-1 leading-5">
             {title}
           </Text>
-          <View className="text-muted-foreground"><Icon name="chevron" size={14} /></View>
+          <Icon name="chevron" size={14} className="text-muted-foreground shrink-0" />
         </View>
 
         <View className="flex-row flex-wrap items-center gap-1.5">

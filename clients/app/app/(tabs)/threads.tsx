@@ -71,7 +71,7 @@ export default function Threads() {
         ListEmptyComponent={(
           <View className="items-center justify-center py-16 gap-2.5">
             <View className="w-10 h-10 rounded-2xl bg-secondary items-center justify-center">
-              <View className="text-muted-foreground"><Icon name="thread" size={18} /></View>
+              <Icon name="thread" size={18} className="text-muted-foreground" />
             </View>
             <Text className="text-foreground text-sm font-medium">还没有其他线程</Text>
             <Text className="text-muted-foreground text-xs">可以按话题新建独立线程，私人线程仅保存在你的设备与主实例之间。</Text>
@@ -91,7 +91,7 @@ export default function Threads() {
                   {t.data.domain === 'personal' ? '私人 · ' : ''}{t.data.kind} · {temp ? '创建中…' : when(t.data.last_item_at ?? t.data.created_at)}
                 </Text>
               </View>
-              {!temp ? <View className="text-muted-foreground"><Icon name="chevron" size={15} /></View> : null}
+              {!temp ? <Icon name="chevron" size={15} className="text-muted-foreground shrink-0" /> : null}
             </View>
           )
           return temp ? card : (

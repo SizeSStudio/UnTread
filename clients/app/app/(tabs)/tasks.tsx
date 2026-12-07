@@ -52,7 +52,7 @@ export default function Tasks() {
         <Text className="text-foreground text-[15px] font-semibold tracking-tight flex-1">任务</Text>
         <Link href="/task/new" testID="task-new-link" asChild>
           <Pressable accessibilityRole="link" className="mac-no-drag flex-row items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary hover:opacity-90">
-            <View className="text-primary-foreground"><Icon name="plus" size={14} /></View>
+            <Icon name="plus" size={14} className="text-primary-foreground shrink-0" />
             <Text className="text-primary-foreground text-xs font-medium">派活</Text>
           </Pressable>
         </Link>
@@ -72,7 +72,7 @@ export default function Tasks() {
                     <Text className={`text-xs font-medium flex-1 ${TONE[line.tone] ?? 'text-muted-foreground'}`}>
                       {line.label}{t.agent ? ` · ${t.agent}` : ''}{t.node ? ` · ${name(t.node)}` : ''}
                     </Text>
-                    <View className="text-muted-foreground"><Icon name="chevron" size={14} /></View>
+                    <Icon name="chevron" size={14} className="text-muted-foreground shrink-0" />
                   </View>
                   <Text className="text-foreground text-[14.5px] leading-6" numberOfLines={2}>{t.goal}</Text>
                   {line.detail ? <Text className="text-muted-foreground text-xs" numberOfLines={1}>{line.detail}</Text> : null}
@@ -83,7 +83,7 @@ export default function Tasks() {
           }) : (
             <View className="items-center justify-center py-16 gap-2.5">
               <View className="w-10 h-10 rounded-2xl bg-secondary items-center justify-center">
-                <View className="text-muted-foreground"><Icon name="tasks" size={18} /></View>
+                <Icon name="tasks" size={18} className="text-muted-foreground" />
               </View>
               <Text className="text-foreground text-sm font-medium">还没有任务</Text>
               <Text className="text-muted-foreground text-xs">点击右上角「派活」即可委派后台任务给节点执行。</Text>

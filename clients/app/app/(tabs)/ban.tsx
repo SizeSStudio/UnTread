@@ -134,11 +134,11 @@ export default function Ban() {
                 <Link key={t.id} href={{ pathname: '/task/[id]', params: { id: t.id } }} asChild>
                   <Pressable className="rounded-xl border border-border bg-secondary/40 px-3.5 py-3 gap-1 hover:bg-muted/70">
                     <View className="flex-row items-center gap-2">
-                      <View className={line.tone === 'you' ? 'text-warning' : 'text-muted-foreground'}><Icon name="tasks" size={14} /></View>
+                      <Icon name="tasks" size={14} className={`${line.tone === 'you' ? 'text-warning' : 'text-muted-foreground'} shrink-0`} />
                       <Text className={`text-xs font-medium flex-1 ${line.tone === 'you' ? 'text-warning' : 'text-muted-foreground'}`}>
                         {line.label}{t.agent ? ` · ${t.agent}` : ''}
                       </Text>
-                      <View className="text-muted-foreground"><Icon name="chevron" size={14} /></View>
+                      <Icon name="chevron" size={14} className="text-muted-foreground shrink-0" />
                     </View>
                     <Text numberOfLines={2} className="text-foreground text-[13.5px] leading-5">{t.goal}</Text>
                     {line.detail ? <Muted n={1}>{line.detail}</Muted> : null}
