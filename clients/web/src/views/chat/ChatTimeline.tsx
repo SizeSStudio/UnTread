@@ -47,6 +47,8 @@ const STARTERS = [
 
 export type ChatTimelineProps = {
   thread: Thread | undefined
+  /** Active background task when viewing a task thread full-canvas (PD-08 M2). */
+  activeTask?: Task
   /** Whether the initial bootstrap snapshot has loaded (prevents starter clicks from creating stray threads). */
   storeLoaded?: boolean
   taskSteps?: readonly PlanStep[]
@@ -72,6 +74,7 @@ export type ChatTimelineProps = {
   onPrefillPrompt?: (text: string) => void
   onPreviewImage?: (img: { src: string; filename: string }) => void
   onInspectReading?: (readingId: string) => void
+  onOpenTaskThread?: (taskId: string, threadId: string | null) => void
   onLoadOlder: () => void
   onSend: (text: string) => void
   onSelect: (sel: InspectorSelection) => void
@@ -94,13 +97,15 @@ function measureBorderBoxHeight(el: HTMLDivElement, entry: ResizeObserverEntry |
 }
 
 export function ChatTimeline(props: ChatTimelineProps) {
-  // Keying the scrollable viewport on thread?.id resets both useStickToBottom (fresh initial:'instant'
+  // Keying the scrollable viewport on thread?.id (or task id) resets both useStickToBottom (fresh initial:'instant'
   // bottom lock with cleared escape state) and useVirtualizer (clean per-thread size cache) on switch.
-  return <ChatTimelineViewport key={props.thread?.id ?? '__none__'} {...props} />
+  const viewKey = props.thread?.id ?? (props.activeTask ? `task:${props.activeTask.id}` : '__none__')
+  return <ChatTimelineViewport key={viewKey} {...props} />
 }
 
 function ChatTimelineViewport({
   thread,
+  activeTask,
   storeLoaded = true,
   taskSteps,
   rows,
@@ -122,6 +127,7 @@ function ChatTimelineViewport({
   onPrefillPrompt,
   onPreviewImage,
   onInspectReading,
+  onOpenTaskThread,
   onLoadOlder,
   onSend,
   onSelect,
@@ -469,7 +475,10 @@ function ChatTimelineViewport({
             variant="inline"
             compact={compact}
             nodeName={hostLabel ?? undefined}
-            onInspect={() => onSelect({ kind: 'task', id: t.id })}
+            onInspect={() => {
+              if (onOpenTaskThread) onOpenTaskThread(t.id, null)
+              else onSelect({ kind: 'task', id: t.id })
+            }}
           />
         )
       }
@@ -505,12 +514,63 @@ function ChatTimelineViewport({
     if (row.entity === 'item') {
       const it = row.rec.data as Item
       if (it.kind === 'notice') {
-        const body = (it.body as { text?: string; approved_text?: string } | null) ?? null
+        const body = (it.body as {
+          text?: string
+          approved_text?: string
+          diff_ref?: string
+          stat?: { files?: Array<{ path?: string; added?: number; removed?: number }>; added?: number; removed?: number } | null
+        } | null) ?? null
+        if (it.name === 'diff' && body?.diff_ref) {
+          const statFiles = Array.isArray(body.stat?.files) ? body.stat.files : []
+          const added = typeof body.stat?.added === 'number' ? body.stat.added : null
+          const removed = typeof body.stat?.removed === 'number' ? body.stat.removed : null
+          return (
+            <div
+              data-testid={`timeline-diff-notice-${it.id}`}
+              className="my-2 px-3.5 py-2.5 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <Icon name="git" size={14} className="text-[var(--accent)] shrink-0" />
+                <span className="font-medium text-[var(--ink-primary)] shrink-0">代码改动</span>
+                {statFiles.length > 0 ? (
+                  <span className="text-[var(--ink-secondary)] truncate font-mono">
+                    {statFiles.length} 个文件
+                    {statFiles[0]?.path ? ` · ${statFiles[0].path.split('/').pop()}` : ''}
+                  </span>
+                ) : null}
+                {added !== null || removed !== null ? (
+                  <span className="font-mono ut-num shrink-0 flex items-center gap-1">
+                    {added !== null ? <span className="text-[var(--status-ok)]">+{added}</span> : null}
+                    {removed !== null ? <span className="text-[var(--status-danger)]">-{removed}</span> : null}
+                  </span>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  onSelect({
+                    kind: 'artifact',
+                    id: `item-diff:${it.id}`,
+                    name: `代码改动 · ${String(it.id).slice(-6)}.diff`,
+                    mime: 'text/x-diff',
+                    blobRef: body.diff_ref,
+                    contentKind: 'diff',
+                  })
+                }
+                className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:underline shrink-0"
+              >
+                <span>查看 Diff</span>
+                <Icon name="arrowRight" size={12} />
+              </button>
+            </div>
+          )
+        }
         const txt = body?.text ?? ''
         const approvedText = typeof body?.approved_text === 'string' ? body.approved_text : ''
         const isDeliveryFail = it.name === 'approval_delivery_failed'
         const isRunErr = !isDeliveryFail && (it.status === 'error' || it.name === 'run_error')
         const isErr = isDeliveryFail || isRunErr
+        if (!txt.trim() && !isErr) return null
         return (
           <div
             data-testid={isDeliveryFail ? 'delivery-failed-notice' : isRunErr ? 'run-error-notice' : undefined}
@@ -587,48 +647,68 @@ function ChatTimelineViewport({
             ) : null}
 
             {isEmpty ? (
-              <div className="py-16 flex flex-col items-center text-center">
-                <BrandMark size={38} />
-                <h2 className="mt-4 text-h2 font-semibold tracking-tight text-[var(--ink-primary)]">
-                  {thread?.title || '开始一段清净的对话'}
-                </h2>
-                <p className="mt-1.5 text-xs text-[var(--ink-secondary)] max-w-[420px] leading-relaxed">
-                  {storeLoaded
-                    ? (
-                      <>
-                        直接聊当下要办的事、让它把重活派给后台执行、或者回看这一段日子的脉络。输入 <code className="font-mono">/</code> 可呼出斜杠命令。
-                      </>
-                    )
-                    : '正在同步对话与历史记录…'}
-                </p>
-                <div className="mt-6 flex flex-wrap justify-center gap-2 max-w-[620px]">
-                  {STARTERS.map((s) => (
-                    <button
-                      key={s}
-                      type="button"
-                      disabled={!storeLoaded}
-                      onClick={() => {
-                        if (!storeLoaded) return
-                        onSend(s)
-                      }}
-                      className="ut-card ut-card-hover px-3.5 py-2 text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] text-left disabled:opacity-50 disabled:cursor-wait"
-                    >
-                      {s}
-                    </button>
-                  ))}
+              activeTask ? (
+                <div data-testid="task-canvas-empty" className="py-12 flex flex-col items-center text-center">
+                  <div className="w-9 h-9 rounded-[var(--r-card)] bg-[var(--bg-subtle)] border border-[var(--border-subtle)] text-[var(--accent)] flex items-center justify-center">
+                    <Icon name="tasks" size={17} />
+                  </div>
+                  <h2 className="mt-3 text-base font-semibold text-[var(--ink-primary)] max-w-[520px] break-words">
+                    {activeTask.goal}
+                  </h2>
+                  <p className="mt-1.5 text-xs text-[var(--ink-secondary)] max-w-[440px] leading-relaxed">
+                    {activeTask.status === 'running'
+                      ? '后台 Agent 正在推进，执行步骤与消息会实时出现在这里；你可以直接在底部输入框插话补充要求。'
+                      : activeTask.status === 'done'
+                        ? '这项后台任务已结束。如需接着这个会话继续修改，可在底部输入框发一句。'
+                        : activeTask.status === 'failed'
+                          ? activeTask.error || '后台任务执行失败，可在底部输入框发一句重试或调整方向。'
+                          : '后台任务已排入队列，执行日志与产出将实时回传到这里。'}
+                  </p>
                 </div>
-                {missingModels || missingProfile ? (
-                  <button
-                    type="button"
-                    data-testid="empty-init-shortcut"
-                    onClick={() => onOpenSettings(missingModels ? 'models' : 'profile')}
-                    className="mt-5 text-xs text-[var(--accent)] hover:underline underline-offset-4 inline-flex items-center gap-1"
-                  >
-                    <span>{missingModels ? '先完成对话引擎与模型配置' : '补全个人资料与称呼'}</span>
-                    <Icon name="chevron" size={12} />
-                  </button>
-                ) : null}
-              </div>
+              ) : (
+                <div className="py-16 flex flex-col items-center text-center">
+                  <BrandMark size={38} />
+                  <h2 className="mt-4 text-h2 font-semibold tracking-tight text-[var(--ink-primary)]">
+                    {thread?.title || '开始一段清净的对话'}
+                  </h2>
+                  <p className="mt-1.5 text-xs text-[var(--ink-secondary)] max-w-[420px] leading-relaxed">
+                    {storeLoaded
+                      ? (
+                        <>
+                          直接聊当下要办的事、让它把重活派给后台执行、或者回看这一段日子的脉络。输入 <code className="font-mono">/</code> 可呼出斜杠命令。
+                        </>
+                      )
+                      : '正在同步对话与历史记录…'}
+                  </p>
+                  <div className="mt-6 flex flex-wrap justify-center gap-2 max-w-[620px]">
+                    {STARTERS.map((s) => (
+                      <button
+                        key={s}
+                        type="button"
+                        disabled={!storeLoaded}
+                        onClick={() => {
+                          if (!storeLoaded) return
+                          onSend(s)
+                        }}
+                        className="ut-card ut-card-hover px-3.5 py-2 text-xs text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] text-left disabled:opacity-50 disabled:cursor-wait"
+                      >
+                        {s}
+                      </button>
+                    ))}
+                  </div>
+                  {missingModels || missingProfile ? (
+                    <button
+                      type="button"
+                      data-testid="empty-init-shortcut"
+                      onClick={() => onOpenSettings(missingModels ? 'models' : 'profile')}
+                      className="mt-5 text-xs text-[var(--accent)] hover:underline underline-offset-4 inline-flex items-center gap-1"
+                    >
+                      <span>{missingModels ? '先完成对话引擎与模型配置' : '补全个人资料与称呼'}</span>
+                      <Icon name="chevron" size={12} />
+                    </button>
+                  ) : null}
+                </div>
+              )
             ) : segments.length > 0 ? (
               <div
                 ref={listRef}

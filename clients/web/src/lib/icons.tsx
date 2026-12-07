@@ -1,6 +1,8 @@
 import {
   AlignLeft,
+  Archive,
   ArrowDown,
+  ArrowRight,
   ArrowUp,
   Bell,
   Book,
@@ -13,16 +15,22 @@ import {
   Cpu,
   ExternalLink,
   File,
+  Folder,
+  FolderInput,
+  FolderOpen,
+  FolderPlus,
   GitBranch,
   Globe,
   Heart,
   Image,
+  Inbox,
   KeyRound,
   Keyboard,
   Leaf,
   Mail,
   MessageCircle,
   Moon,
+  MoreHorizontal,
   PanelLeft,
   PanelRight,
   Paperclip,
@@ -58,6 +66,7 @@ export type IconName =
   | 'arrowDown' | 'sliders' | 'pin' | 'edit' | 'trash'
   | 'plug' | 'cpu' | 'clock' | 'book' | 'play' | 'globe' | 'mail' | 'git' | 'terminal' | 'keyboard' | 'heart'
   | 'paperclip' | 'file' | 'image' | 'feishu'
+  | 'folder' | 'folderOpen' | 'folderPlus' | 'folderInput' | 'more' | 'inbox' | 'archive' | 'arrowRight'
 
 // Named lucide-react imports keep Vite tree-shaking tight while preserving the app-wide <Icon name={...} /> API.
 const LUCIDE_ICONS: Record<Exclude<IconName, 'feishu'>, LucideIcon> = {
@@ -108,6 +117,14 @@ const LUCIDE_ICONS: Record<Exclude<IconName, 'feishu'>, LucideIcon> = {
   paperclip: Paperclip,
   file: File,
   image: Image,
+  folder: Folder,
+  folderOpen: FolderOpen,
+  folderPlus: FolderPlus,
+  folderInput: FolderInput,
+  more: MoreHorizontal,
+  inbox: Inbox,
+  archive: Archive,
+  arrowRight: ArrowRight,
 }
 
 export function Icon({ name, size = 16, strokeWidth = 1.7, className }: {

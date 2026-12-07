@@ -1,21 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Group, Panel, Separator, usePanelRef } from 'react-resizable-panels'
+import type { Project } from '../../../../protocol/api/entities.ts'
 import type { MattersRes } from '../../../../protocol/api/ledgers.ts'
-import type { RoomsRes } from '../../../../protocol/api/rooms.ts'
+import type { ProjectsRes } from '../../../../protocol/api/projects.ts'
 import { bridge, type LocalHubState, type Pairing as BridgePairing, type TunnelStatus } from '../../../shared/src/bridge.ts'
 import { ReconnectingBanner } from '../components/ReconnectingBanner.tsx'
 import { WaitingTriageModal } from '../components/WaitingTriageModal.tsx'
 import { LocalFilePreviewModal } from '../components/chat/LocalFilePreviewModal.tsx'
+import { NewProjectThreadModal } from '../components/projects/NewProjectThreadModal.tsx'
+import { ProjectModal } from '../components/projects/ProjectModal.tsx'
 import { store, useConn, useHubMeta, usePairing, writes } from '../conn/client.ts'
 import { useList, useWrites } from '../store/hooks.ts'
 import { HOVER_PEEK_ENTER_MS, HOVER_PEEK_LEAVE_MS } from '../lib/approvals.ts'
 import { buildMatterLookups, defaultSidebarThreadTitle, shouldShowWorkbenchInspector } from '../lib/matter-detail.ts'
-import type { SpecialistProfile } from '../lib/sidebar-topology.ts'
+import { DEFAULT_SIDEBAR_WIDTH_PX, type SpecialistProfile } from '../lib/sidebar-topology.ts'
 import { usePresence } from '../lib/motion.ts'
 import { UpdateBanner } from '../lib/runtime.tsx'
 import { useWaitingCount } from '../lib/waiting.ts'
 import {
-  COMPOSER_INSERT_EVENT,
   recordRecentVisited,
   useHubGet,
   usePersistedBool,
@@ -26,8 +28,6 @@ import {
   type OpenSettingsOpts,
   type SettingsPane,
 } from '../lib/workbench.ts'
-import { CreateRoomModal } from '../views/rooms/CreateRoomModal.tsx'
-import { WarRoomView } from '../views/rooms/WarRoomView.tsx'
 import { CommandPalette } from './CommandPalette.tsx'
 import { InspectorPane } from './InspectorPane.tsx'
 import {
@@ -43,8 +43,12 @@ import { connStatusMeta, WorkbenchTitlebar } from './workbench/WorkbenchTitlebar
 export function WorkbenchShell({
   activeTab,
   onNavigate,
+  chatCanvasMode = 'thread',
+  onOpenWaiting,
   activeThreadId,
+  activeTaskId = null,
   onSelectThread,
+  onOpenTaskThread,
   onNewThread,
   specialists = [],
   onOpenSpecialist,
@@ -57,9 +61,13 @@ export function WorkbenchShell({
 }: {
   activeTab: NavTab
   onNavigate: (tab: NavTab) => void
+  chatCanvasMode?: 'thread' | 'waiting'
+  onOpenWaiting: () => void
   activeThreadId: string | null
+  activeTaskId?: string | null
   onSelectThread: (id: string) => void
-  onNewThread: (opts?: 'work' | 'personal' | { domain?: 'work' | 'personal'; matterId?: number }) => void
+  onOpenTaskThread: (taskId: string, threadId: string | null) => void
+  onNewThread: (opts?: 'work' | 'personal' | { domain?: 'work' | 'personal'; matterId?: number; projectId?: string }) => void
   specialists?: SpecialistProfile[]
   onOpenSpecialist?: (sp: SpecialistProfile, opts?: { forceNew?: boolean }) => void
   activeMatterId?: string | null
@@ -74,16 +82,18 @@ export function WorkbenchShell({
   const pairing = usePairing()
   const waitingCount = useWaitingCount(store)
 
-  const [sidebarW, setSidebarW, resetSidebarW] = usePersistedWidth('ut.sidebarW', 248, 210, 340)
+  const [sidebarW, setSidebarW, resetSidebarW] = usePersistedWidth('ut.sidebarW', DEFAULT_SIDEBAR_WIDTH_PX, 220, 380)
   const [inspectorW, setInspectorW, resetInspectorW] = usePersistedWidth('ut.inspectorW', 328, 280, 460)
   const [sidebarCollapsed, setSidebarCollapsed] = usePersistedBool('ut.sidebarCollapsed', false)
   const [inspectorOpen, setInspectorOpen] = usePersistedBool('ut.inspectorOpen', true)
   const [workbenchMode, setWorkbenchModeState] = useState<WorkbenchMode>(() => readWorkbenchMode())
   const [cmdOpen, setCmdOpen] = useState(false)
   const [triageOpen, setTriageOpen] = useState(false)
-  const [activeRoomId, setActiveRoomId] = useState<string | null>(null)
-  const [roomsViewOpen, setRoomsViewOpen] = useState(false)
-  const [createRoomOpen, setCreateRoomOpen] = useState(false)
+  const [projectModalState, setProjectModalState] = useState<{ open: boolean; project: Project | null }>({
+    open: false,
+    project: null,
+  })
+  const [newProjectThreadTarget, setNewProjectThreadTarget] = useState<Project | null>(null)
   const [previewFilePath, setPreviewFilePath] = useState<string | null>(null)
   const [hoverPeek, setHoverPeek] = useState(false)
   const hoverPeekTimerRef = useRef<number | null>(null)
@@ -153,8 +163,10 @@ export function WorkbenchShell({
 
   const allThreads = useList(store, 'thread')
   const allMatters = useList(store, 'matter')
+  const allProjects = useList(store, 'project')
+  const allTasks = useList(store, 'task')
 
-  // #124: hydrate all matters once paired so sidebar matter group headers never fall back to "事项 #N" on initial Chat load.
+  // #124: hydrate all matters once paired so WorkView / Matter lookups stay fresh on initial load.
   const { data: mattersRes } = useHubGet<MattersRes>(pairing ? '/api/v1/matters' : null, { status: 'all' })
   useEffect(() => {
     if (mattersRes?.matters) {
@@ -162,119 +174,77 @@ export function WorkbenchShell({
     }
   }, [mattersRes])
 
-  // Live Multi-Agent War Rooms list (degrades gracefully to [] on older hubs without /api/v1/rooms)
-  const { data: roomsRes, reload: reloadRooms } = useHubGet<RoomsRes>(
-    pairing ? '/api/v1/rooms' : null,
-    { status: 'active' },
-  )
-  const activeRooms = useMemo(() => roomsRes?.rooms ?? [], [roomsRes])
-  const inWarRoom = roomsViewOpen || activeRoomId !== null
+  // PD-08 M2 (#308): hydrate all Projects (including archived for reversible restore). Degrades cleanly on older hubs.
+  const { data: projectsRes } = useHubGet<ProjectsRes>(pairing ? '/api/v1/projects' : null, { status: 'all' })
+  useEffect(() => {
+    if (projectsRes?.projects) {
+      for (const p of projectsRes.projects) store.current('project', p, projectsRes.seq)
+    }
+  }, [projectsRes])
 
-  const { titleMap: matterTitleMap, domainMap: matterDomainMap } = useMemo(
+  const { titleMap: matterTitleMap } = useMemo(
     () => buildMatterLookups(allMatters.map((r) => r.data)),
     [allMatters],
   )
 
-  const exitWarRoom = useCallback(() => {
-    setActiveRoomId(null)
-    setRoomsViewOpen(false)
-  }, [])
-
   const handleNavigate = useCallback(
     (tab: NavTab) => {
-      exitWarRoom()
       onNavigate(tab)
     },
-    [exitWarRoom, onNavigate],
+    [onNavigate],
   )
 
   const handleSelectThread = useCallback(
     (id: string) => {
-      exitWarRoom()
       const found = store.get('thread', id)?.data
       if (found) {
         recordRecentVisited({ kind: 'thread', id, title: defaultSidebarThreadTitle(found) })
       }
       onSelectThread(id)
     },
-    [exitWarRoom, onSelectThread],
+    [onSelectThread],
+  )
+
+  const handleOpenTaskThread = useCallback(
+    (taskId: string, threadId: string | null) => {
+      const tk = store.get('task', taskId)?.data
+      recordRecentVisited({ kind: 'task', id: taskId, title: tk?.goal?.trim() || `任务 ${taskId.slice(0, 6)}` })
+      onOpenTaskThread(taskId, threadId)
+    },
+    [onOpenTaskThread],
   )
 
   const handleNewThread = useCallback(
-    (opts?: 'work' | 'personal' | { domain?: 'work' | 'personal'; matterId?: number }) => {
-      exitWarRoom()
+    (opts?: 'work' | 'personal' | { domain?: 'work' | 'personal'; matterId?: number; projectId?: string }) => {
       onNewThread(opts)
     },
-    [exitWarRoom, onNewThread],
+    [onNewThread],
   )
 
   const handleOpenSpecialist = useCallback(
     (sp: SpecialistProfile, opts?: { forceNew?: boolean }) => {
-      exitWarRoom()
       onOpenSpecialist?.(sp, opts)
     },
-    [exitWarRoom, onOpenSpecialist],
+    [onOpenSpecialist],
   )
 
   const handleOpenMatter = useCallback(
     (id: string | null) => {
-      exitWarRoom()
       if (id != null) {
         const title = matterTitleMap.get(Number(id)) ?? `事项 #${id}`
         recordRecentVisited({ kind: 'matter', id, title })
       }
       onOpenMatter?.(id)
     },
-    [exitWarRoom, matterTitleMap, onOpenMatter],
+    [matterTitleMap, onOpenMatter],
   )
 
   const handleOpenSettings = useCallback(
     (pane: SettingsPane, opts?: OpenSettingsOpts) => {
-      exitWarRoom()
       onOpenSettings(pane, opts)
     },
-    [exitWarRoom, onOpenSettings],
+    [onOpenSettings],
   )
-
-  const handleSelectRoom = useCallback(
-    (roomId: string) => {
-      setActiveRoomId(roomId)
-      setRoomsViewOpen(true)
-      const matched = activeRooms.find((r) => r.id === roomId)
-      if (matched) {
-        recordRecentVisited({ kind: 'room', id: roomId, title: matched.title })
-      }
-    },
-    [activeRooms],
-  )
-
-  // Fallback handler for `@path` insertions from WorkspaceFilesPane / LocalFilePreviewModal when WarRoomView is active.
-  useEffect(() => {
-    const onInsertFallback = (e: Event) => {
-      if (e.defaultPrevented) return
-      const ev = e as CustomEvent<{ text?: string }>
-      const snippet = ev.detail?.text
-      if (!snippet) return
-      const roomTa = document.querySelector<HTMLTextAreaElement>('[data-testid="room-composer-input"]')
-      if (!roomTa || roomTa.disabled) return
-      const cur = roomTa.value
-      const start = roomTa.selectionStart ?? cur.length
-      const end = roomTa.selectionEnd ?? start
-      const before = cur.slice(0, start)
-      const after = cur.slice(end)
-      const leadSpace = before.length > 0 && !/\s$/.test(before) ? ' ' : ''
-      const inserted = `${leadSpace}${snippet}`
-      const next = `${before}${inserted}${after}`
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
-      setter?.call(roomTa, next)
-      roomTa.dispatchEvent(new Event('input', { bubbles: true }))
-      const cursor = before.length + inserted.length
-      roomTa.focus({ preventScroll: true })
-      roomTa.setSelectionRange(cursor, cursor)
-    }
-    window.addEventListener(COMPOSER_INSERT_EVENT, onInsertFallback)
-    return () => window.removeEventListener(COMPOSER_INSERT_EVENT, onInsertFallback)
-  }, [])
 
   // Subscribe to SSH tunnel status updates from Electron main
   useEffect(() => {
@@ -309,30 +279,28 @@ export function WorkbenchShell({
 
   // Auto-open inspector when user clicks an entity to inspect (except matter when wide canvas is active)
   useEffect(() => {
-    if (selection && !(!inWarRoom && activeTab === 'work' && activeMatterId != null && selection.kind === 'matter')) {
+    if (selection && !(activeTab === 'work' && activeMatterId != null && selection.kind === 'matter')) {
       setInspectorOpen(true)
     }
-  }, [selection, activeTab, activeMatterId, inWarRoom, setInspectorOpen])
+  }, [selection, activeTab, activeMatterId, setInspectorOpen])
 
   // Reset manual inspector overrides whenever switching mode, matter, or leaving wide-canvas matter view
   useEffect(() => {
     setInspectorManualInMatter(false)
     setInspectorManualInCalm(false)
-  }, [workbenchMode, activeMatterId, activeTab, inWarRoom])
+  }, [workbenchMode, activeMatterId, activeTab])
 
   // Inspector enter/exit presence (docked vs. narrow-window overlay) + focus hand-off.
   // Keep Settings spacious 2-pane by default, keep single-matter wide canvas free of a duplicate MatterTimeline,
   // and auto-collapse idle InspectorPane in Calm Companion mode until something is selected (or explicitly toggled).
-  const inWideMatterCanvas = !inWarRoom && activeTab === 'work' && activeMatterId != null
-  const baseInspectorShown = inWarRoom
-    ? inspectorOpen
-    : shouldShowWorkbenchInspector({
-        activeTab,
-        activeMatterId,
-        selection,
-        inspectorOpen,
-        inspectorManualInMatter,
-      })
+  const inWideMatterCanvas = activeTab === 'work' && activeMatterId != null
+  const baseInspectorShown = shouldShowWorkbenchInspector({
+    activeTab,
+    activeMatterId,
+    selection,
+    inspectorOpen,
+    inspectorManualInMatter,
+  })
   const inspectorShown =
     shouldShowInspectorPane(workbenchMode, baseInspectorShown, selection !== null) ||
     (workbenchMode === 'calm' && inspectorManualInCalm && baseInspectorShown)
@@ -346,8 +314,8 @@ export function WorkbenchShell({
     }
     if (workbenchMode === 'calm' && selection === null) return
     setInspectorOpen(false)
-    if (!inWarRoom && activeTab === 'settings' && selection?.kind === 'trace') onSelect(null)
-  }, [inWideMatterCanvas, inWarRoom, activeTab, selection, onSelect, setInspectorOpen, workbenchMode])
+    if (activeTab === 'settings' && selection?.kind === 'trace') onSelect(null)
+  }, [inWideMatterCanvas, activeTab, selection, onSelect, setInspectorOpen, workbenchMode])
   const docked = usePresence(inspectorShown && !narrowWindow)
   const overlay = usePresence(inspectorShown && narrowWindow)
   const inspectorHostRef = useRef<HTMLDivElement>(null)
@@ -455,7 +423,8 @@ export function WorkbenchShell({
         e.key === 'Escape' &&
         !cmdOpen &&
         !triageOpen &&
-        !createRoomOpen &&
+        !projectModalState.open &&
+        newProjectThreadTarget === null &&
         previewFilePath === null &&
         !e.defaultPrevented
       ) {
@@ -469,7 +438,8 @@ export function WorkbenchShell({
   }, [
     cmdOpen,
     triageOpen,
-    createRoomOpen,
+    projectModalState.open,
+    newProjectThreadTarget,
     previewFilePath,
     selection,
     narrowWindow,
@@ -490,7 +460,7 @@ export function WorkbenchShell({
     (_layout: Record<string, number>, meta: { isUserInteraction: boolean }) => {
       if (!meta.isUserInteraction) return
       const sbPx = sidebarPanelRef.current?.getSize().inPixels
-      if (sbPx !== undefined && sbPx >= 200) setSidebarW(sbPx)
+      if (sbPx !== undefined && sbPx >= 210) setSidebarW(sbPx)
       const insPx = inspectorPanelRef.current?.getSize().inPixels
       if (insPx !== undefined && insPx >= 260) setInspectorW(insPx)
     },
@@ -499,7 +469,7 @@ export function WorkbenchShell({
 
   const handleResetSidebar = useCallback(() => {
     resetSidebarW()
-    sidebarPanelRef.current?.resize('248px')
+    sidebarPanelRef.current?.resize(`${DEFAULT_SIDEBAR_WIDTH_PX}px`)
   }, [resetSidebarW, sidebarPanelRef])
 
   const handleResetInspector = useCallback(() => {
@@ -509,13 +479,22 @@ export function WorkbenchShell({
 
   const connMeta = connStatusMeta(c)
   const activeThread = allThreads.find((t) => t.data.id === activeThreadId)?.data
-  const activeRoom = activeRooms.find((r) => r.id === activeRoomId) ?? null
-  const workspaceTitle = inWarRoom
-    ? activeRoom?.title ?? '多 Agent 协同作战室'
-    : activeTab === 'chat'
-      ? activeThread
-        ? defaultSidebarThreadTitle(activeThread)
-        : '对话'
+  const activeTask = activeTaskId ? allTasks.find((t) => t.data.id === activeTaskId)?.data : undefined
+  const activeProjectId = activeThread?.project_id ?? activeTask?.project_id ?? null
+  const activeProject = activeProjectId ? allProjects.find((p) => p.data.id === activeProjectId)?.data : undefined
+  const workspaceTitle =
+    activeTab === 'chat'
+      ? chatCanvasMode === 'waiting'
+        ? `等你（${waitingCount}）`
+        : activeTask
+          ? activeProject
+            ? `${activeProject.name} / ${activeTask.goal}`
+            : activeTask.goal
+          : activeThread
+            ? activeProject
+              ? `${activeProject.name} / ${defaultSidebarThreadTitle(activeThread)}`
+              : defaultSidebarThreadTitle(activeThread)
+            : '对话'
       : activeTab === 'work'
         ? activeMatterId != null
           ? matterTitleMap.get(Number(activeMatterId)) ?? `事项 #${activeMatterId}`
@@ -530,19 +509,18 @@ export function WorkbenchShell({
     <WorkbenchSidebar
       activeTab={activeTab}
       onNavigate={handleNavigate}
+      chatCanvasMode={chatCanvasMode}
+      onOpenWaiting={onOpenWaiting}
       activeThreadId={activeThreadId}
+      activeTaskId={activeTaskId}
       onSelectThread={handleSelectThread}
+      onOpenTaskThread={handleOpenTaskThread}
       onNewThread={handleNewThread}
+      onCreateProject={() => setProjectModalState({ open: true, project: null })}
+      onEditProject={(project) => setProjectModalState({ open: true, project })}
+      onNewProjectThread={(project) => setNewProjectThreadTarget(project)}
       specialists={specialists}
-      onOpenSpecialist={handleOpenSpecialist}
-      onOpenSettings={handleOpenSettings}
-      activeMatterId={activeMatterId}
-      onOpenMatter={handleOpenMatter}
-      selection={selection}
-      onSelect={onSelect}
       allThreads={allThreads}
-      matterTitleMap={matterTitleMap}
-      matterDomainMap={matterDomainMap}
       pairing={pairing}
       pairMeta={pairMeta}
       localStatus={localStatus}
@@ -551,10 +529,6 @@ export function WorkbenchShell({
       cmdOpen={cmdOpen}
       onOpenCommandPalette={() => setCmdOpen(true)}
       onDismissPeek={dismissHoverPeek}
-      rooms={activeRooms}
-      activeRoomId={activeRoomId}
-      onSelectRoom={handleSelectRoom}
-      onCreateRoom={() => setCreateRoomOpen(true)}
       workbenchMode={workbenchMode}
       onToggleWorkbenchMode={handleToggleWorkbenchMode}
     />
@@ -633,8 +607,8 @@ export function WorkbenchShell({
                 id="ut-sidebar-panel"
                 panelRef={sidebarPanelRef}
                 defaultSize={`${sidebarW}px`}
-                minSize="210px"
-                maxSize="340px"
+                minSize="220px"
+                maxSize="380px"
                 groupResizeBehavior="preserve-pixel-size"
                 className="h-full overflow-hidden"
               >
@@ -664,20 +638,7 @@ export function WorkbenchShell({
             className="min-w-0 h-full overflow-hidden"
           >
             <main className="w-full h-full overflow-hidden flex flex-col bg-[var(--bg-canvas)]">
-              {inWarRoom ? (
-                <WarRoomView
-                  roomId={activeRoomId}
-                  onBack={exitWarRoom}
-                  onSelect={onSelect}
-                  onSelectRoom={(id) => {
-                    handleSelectRoom(id)
-                    reloadRooms()
-                  }}
-                  specialists={specialists}
-                />
-              ) : (
-                children
-              )}
+              {children}
             </main>
           </Panel>
 
@@ -711,6 +672,7 @@ export function WorkbenchShell({
                       onSelect={onSelect}
                       onNavigate={handleNavigate}
                       onSelectThread={handleSelectThread}
+                      onOpenTaskThread={handleOpenTaskThread}
                       onOpenMatter={(id) => handleOpenMatter(id)}
                       onOpenSettings={handleOpenSettings}
                     />
@@ -745,6 +707,7 @@ export function WorkbenchShell({
                 onSelect={onSelect}
                 onNavigate={handleNavigate}
                 onSelectThread={handleSelectThread}
+                onOpenTaskThread={handleOpenTaskThread}
                 onOpenMatter={(id) => handleOpenMatter(id)}
                 onOpenSettings={handleOpenSettings}
               />
@@ -759,15 +722,16 @@ export function WorkbenchShell({
         onClose={() => setCmdOpen(false)}
         onNavigate={handleNavigate}
         onSelectThread={handleSelectThread}
+        onOpenTaskThread={handleOpenTaskThread}
+        onOpenWaiting={onOpenWaiting}
         onNewThread={handleNewThread}
+        onCreateProject={() => setProjectModalState({ open: true, project: null })}
+        onNewProjectThread={(project) => setNewProjectThreadTarget(project)}
         onOpenMatter={(id) => handleOpenMatter(id)}
         onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
         onToggleInspector={toggleInspector}
         onOpenSettings={handleOpenSettings}
-        rooms={activeRooms}
         specialists={specialists}
-        onSelectRoom={handleSelectRoom}
-        onCreateRoom={() => setCreateRoomOpen(true)}
         onOpenSpecialist={handleOpenSpecialist}
         onSelect={onSelect}
         onOpenTriage={() => setTriageOpen(true)}
@@ -783,16 +747,25 @@ export function WorkbenchShell({
         onOpenMatter={(id) => handleOpenMatter(id)}
       />
 
-      {/* Multi-Agent War Room Creation Modal */}
-      <CreateRoomModal
-        open={createRoomOpen}
-        onClose={() => setCreateRoomOpen(false)}
+      {/* Lightweight Create / Edit Project Modal (PD-08 M2) */}
+      <ProjectModal
+        open={projectModalState.open}
+        project={projectModalState.project}
+        onClose={() => setProjectModalState({ open: false, project: null })}
+      />
+
+      {/* Create Parallel Thread / Dispatch Agent under a Project (PD-08 M2) */}
+      <NewProjectThreadModal
+        open={newProjectThreadTarget !== null}
+        project={newProjectThreadTarget}
         specialists={specialists}
-        onCreated={(room) => {
-          setActiveRoomId(room.id)
-          setRoomsViewOpen(true)
-          reloadRooms()
-          recordRecentVisited({ kind: 'room', id: room.id, title: room.title })
+        onClose={() => setNewProjectThreadTarget(null)}
+        onCreatedThread={(tid) => {
+          handleSelectThread(tid)
+          handleNavigate('chat')
+        }}
+        onCreatedTask={(taskId, tid) => {
+          handleOpenTaskThread(taskId, tid)
         }}
       />
 

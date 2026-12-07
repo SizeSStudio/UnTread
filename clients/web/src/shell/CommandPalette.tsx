@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { Project } from '../../../../protocol/api/entities.ts'
 import type { Room } from '../../../../protocol/api/rooms.ts'
 import { SearchRes, type SearchHit, type SearchScope } from '../../../../protocol/api/search.ts'
 import { isComposingKey } from '../../../shared/src/render/ime.ts'
@@ -38,18 +39,18 @@ const SCOPE_CHIPS: { id: Exclude<PaletteScope, 'actions'>; label: string; prefix
   { id: 'all', label: '全部' },
   { id: 'messages', label: '消息' },
   { id: 'pages', label: '知识库' },
-  { id: 'tasks', label: '任务', prefix: '#' },
+  { id: 'tasks', label: 'Agent 线程', prefix: '#' },
   { id: 'matters', label: '事项' },
-  { id: 'rooms', label: '作战室', prefix: '@' },
+  { id: 'rooms', label: '角色', prefix: '@' },
 ]
 
 const SCOPE_BADGE_LABEL: Record<PaletteScope, string> = {
   all: '全部',
   messages: '消息',
   pages: '知识库',
-  tasks: '# 任务',
+  tasks: '# Agent 线程',
   matters: '事项',
-  rooms: '@ 作战室/幕僚',
+  rooms: '@ 专项角色',
   actions: '> 动作',
 }
 
@@ -151,7 +152,11 @@ export function CommandPalette({
   onClose,
   onNavigate,
   onSelectThread,
+  onOpenTaskThread,
+  onOpenWaiting,
   onNewThread,
+  onCreateProject,
+  onNewProjectThread,
   onOpenMatter,
   onToggleSidebar,
   onToggleInspector,
@@ -169,7 +174,11 @@ export function CommandPalette({
   onClose: () => void
   onNavigate: (tab: NavTab) => void
   onSelectThread: (threadId: string) => void
+  onOpenTaskThread?: (taskId: string, threadId: string | null) => void
+  onOpenWaiting?: () => void
   onNewThread: (domain?: 'work' | 'personal') => void
+  onCreateProject?: () => void
+  onNewProjectThread?: (project: Project) => void
   onOpenMatter?: (id: string) => void
   onToggleSidebar: () => void
   onToggleInspector: () => void
@@ -200,6 +209,7 @@ export function CommandPalette({
 
   const { resolved, toggle } = useTheme()
 
+  const projects = useList(store, 'project', (r) => r.data.status === 'active')
   const threads = useList(store, 'thread', (r) => r.data.status !== 'archived')
   const matters = useList(store, 'matter', (r) => r.data.status === 'open' || r.data.status === 'active')
   const tasks = useList(store, 'task')
@@ -296,9 +306,14 @@ export function CommandPalette({
       }
     } else if (kind === 'task') {
       recordRecentVisited({ kind: 'task', id, title: hit.title })
-      onSelect?.({ kind: 'task', id })
-      dispatchWorkTab('tasks')
-      onNavigate('work')
+      if (onOpenTaskThread) {
+        const th = threads.find((r) => r.data.task_id === id || r.data.lane === `task:${id}`)?.data
+        onOpenTaskThread(id, th?.id ?? null)
+      } else {
+        onSelect?.({ kind: 'task', id })
+        dispatchWorkTab('tasks')
+        onNavigate('work')
+      }
     } else if (kind === 'page') {
       recordRecentVisited({ kind: 'page', id, title: hit.title })
       if (onOpenFile) onOpenFile(id)
@@ -324,9 +339,14 @@ export function CommandPalette({
         onNavigate('work')
       }
     } else if (rec.kind === 'task') {
-      onSelect?.({ kind: 'task', id: rec.id })
-      dispatchWorkTab('tasks')
-      onNavigate('work')
+      if (onOpenTaskThread) {
+        const th = threads.find((r) => r.data.task_id === rec.id || r.data.lane === `task:${rec.id}`)?.data
+        onOpenTaskThread(rec.id, th?.id ?? null)
+      } else {
+        onSelect?.({ kind: 'task', id: rec.id })
+        dispatchWorkTab('tasks')
+        onNavigate('work')
+      }
     } else if (rec.kind === 'page') {
       if (onOpenFile) onOpenFile(rec.id)
       else onOpenSettings('memory')
@@ -339,6 +359,30 @@ export function CommandPalette({
       { id: 'nav-work', group: '工作台', label: '前往 办事（审批 · 事项 · 任务）', hint: '⌘2', icon: 'work', run: () => onNavigate('work') },
       { id: 'nav-reflect', group: '工作台', label: '前往 回看（前瞻 · 互参 · 时间线）', hint: '⌘3', icon: 'reflect', run: () => onNavigate('reflect') },
       { id: 'nav-self', group: '工作台', label: '前往 自己（当下功课 · 习气与节律）', hint: '⌘4', icon: 'self', run: () => onNavigate('self') },
+      ...(onOpenWaiting
+        ? [
+            {
+              id: 'nav-waiting-canvas',
+              group: '工作台',
+              label: '查看「等你」（跨项目统一阻塞队列）',
+              hint: '等你',
+              icon: 'bell' as IconName,
+              run: onOpenWaiting,
+            },
+          ]
+        : []),
+      ...(onCreateProject
+        ? [
+            {
+              id: 'act-new-project',
+              group: '快捷动作',
+              label: '新建项目（Project 容器）',
+              hint: '项目',
+              icon: 'folderPlus' as IconName,
+              run: onCreateProject,
+            },
+          ]
+        : []),
       ...(onOpenTriage
         ? [
             {
@@ -388,6 +432,8 @@ export function CommandPalette({
     onToggleSidebar,
     onToggleInspector,
     onOpenSettings,
+    onOpenWaiting,
+    onCreateProject,
     onOpenTriage,
     onCreateRoom,
   ])
@@ -431,7 +477,25 @@ export function CommandPalette({
       }
     }
 
-    // 3. Scoped local entities
+    // 3. Scoped local entities: Projects first
+    if (scope === 'all' && projects.length > 0) {
+      for (const pRec of projects.slice(0, 12)) {
+        const p = pRec.data
+        const hint = p.domain === 'personal' ? '私人项目' : '工作项目'
+        if (matchText(p.name, '项目', `${hint} ${p.workspace_path ?? ''}`)) {
+          out.push({
+            id: `project-${p.id}`,
+            group: '项目（Projects）',
+            label: p.name,
+            snippet: p.workspace_path ?? undefined,
+            hint: '新建线程',
+            icon: 'folder',
+            run: () => onNewProjectThread?.(p),
+          })
+        }
+      }
+    }
+
     if (scope === 'all' || scope === 'rooms') {
       for (const room of rooms) {
         const label = room.title || `作战室 ${room.id.slice(0, 6)}`
@@ -453,10 +517,10 @@ export function CommandPalette({
       }
       if (scope === 'rooms') {
         for (const sp of specialists) {
-          if (matchText(sp.name, '专项幕僚', sp.description)) {
+          if (matchText(sp.name, '专项角色', sp.description)) {
             out.push({
               id: `sp-${sp.id}`,
-              group: '专项幕僚',
+              group: '专项角色',
               label: sp.name,
               snippet: sp.description || undefined,
               hint: sp.readonly ? '只读' : '可写',
@@ -475,18 +539,23 @@ export function CommandPalette({
       for (const t of sortedTasks) {
         const label = t.data.goal || `任务 ${t.data.id.slice(0, 6)}`
         const hint = capsuleStage(t.data).label
-        if (matchText(label, '后台任务', `${hint} ${t.data.status} ${t.data.agent ?? ''}`)) {
+        if (matchText(label, '后台 Agent 线程', `${hint} ${t.data.status} ${t.data.agent ?? ''}`)) {
           out.push({
             id: `task-${t.data.id}`,
-            group: '后台任务',
+            group: '后台 Agent 线程',
             label,
             hint,
             icon: 'tasks',
             run: () => {
               recordRecentVisited({ kind: 'task', id: t.data.id, title: label })
-              onSelect?.({ kind: 'task', id: t.data.id })
-              dispatchWorkTab('tasks')
-              onNavigate('work')
+              if (onOpenTaskThread) {
+                const th = threads.find((r) => r.data.task_id === t.data.id || r.data.lane === `task:${t.data.id}`)?.data
+                onOpenTaskThread(t.data.id, th?.id ?? null)
+              } else {
+                onSelect?.({ kind: 'task', id: t.data.id })
+                dispatchWorkTab('tasks')
+                onNavigate('work')
+              }
             },
           })
         }
@@ -555,6 +624,7 @@ export function CommandPalette({
     recentItems,
     serverHits,
     rooms,
+    projects,
     specialists,
     tasks,
     threads,
@@ -654,7 +724,7 @@ export function CommandPalette({
                 execute(filtered[idx])
               }
             }}
-            placeholder="全文搜索消息、知识库、任务、事项、作战室，或输入 # / @ / > …"
+            placeholder="搜索项目、线程、消息、知识库、事项，或输入 # / @ / > …"
             className="flex-1 min-w-0 bg-transparent text-[14px] text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:outline-none"
           />
           {searching ? (
@@ -779,8 +849,8 @@ export function CommandPalette({
             <span>ESC 关闭</span>
           </div>
           <div className="flex items-center gap-2 font-mono">
-            <span># 任务</span>
-            <span>@ 作战室</span>
+            <span># Agent</span>
+            <span>@ 角色</span>
             <span>&gt; 动作</span>
           </div>
         </div>

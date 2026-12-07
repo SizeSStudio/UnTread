@@ -348,7 +348,7 @@ test('formatCompactRelativeTime, channel classification, and settled task storag
   assert.equal(capped[199], 't-249')
 })
 
-test('static guardrails: Issue #188 sidebar sections, 4-tab nav, Settle semantics (no trash icon), #187 vocabulary, and zero banned terms', () => {
+test('static guardrails: PD-08 3-block Orca sidebar sections, 4-tab nav, Settle semantics (no trash icon), #187 vocabulary, and zero banned terms', () => {
   const sidebarSrc = readFileSync(path.join(webSrc, 'shell/workbench/WorkbenchSidebar.tsx'), 'utf8')
   const shellSrc = readFileSync(path.join(webSrc, 'shell/WorkbenchShell.tsx'), 'utf8')
   const topologySrc = readFileSync(path.join(webSrc, 'lib/sidebar-topology.ts'), 'utf8')
@@ -358,38 +358,42 @@ test('static guardrails: Issue #188 sidebar sections, 4-tab nav, Settle semantic
   const navIds = [...navBlock.matchAll(/id:\s*'([^']+)'/g)].map((m) => m[1])
   assert.deepEqual(navIds, ['chat', 'work', 'reflect', 'self'])
 
-  // 2. All 3 semantic sections + new & legacy data-testids present
+  // 2. Strictly 3 semantic sidebar blocks (置顶 / 项目 / 未归类) and zero legacy Eta/technical drawers
   for (const tid of [
     'data-testid="sidebar-core-section"',
-    'data-testid="sidebar-core-channels"',
-    'data-testid="sidebar-topics-section"',
-    'data-testid="sidebar-tasks-section"',
-    'data-testid="sidebar-tasks-toggle"',
-    'data-testid={`sidebar-task-row-${item.id}`}',
-    'data-testid={`thread-row-${t.id}`}',
-    'data-testid={`thread-time-${t.id}`}',
-    'data-testid={`task-time-${item.id}`}',
-    'data-testid={`settle-task-${item.id}`}',
+    'data-testid="sidebar-waiting-entry"',
+    'data-testid="sidebar-projects-section"',
+    'data-testid="sidebar-new-project-btn"',
+    'data-testid="sidebar-ungrouped-section"',
     'data-testid="toggle-completed-tasks"',
-    'data-testid="toggle-group-by-matter"',
     'data-testid="toggle-archived-threads"',
     'data-testid="sidebar-service-card"',
   ]) {
     assert.ok(sidebarSrc.includes(tid), `WorkbenchSidebar must include ${tid}`)
   }
-  assert.ok(sidebarSrc.includes('thread-unread-${t.id}'), 'WorkbenchSidebar must preserve thread-unread-* testid')
-  assert.ok(sidebarSrc.includes('archive-thread-${t.id}'), 'WorkbenchSidebar must preserve archive-thread-* testid')
-  assert.ok(sidebarSrc.includes('unarchive-thread-${t.id}'), 'WorkbenchSidebar must preserve unarchive-thread-* testid')
+  for (const removedTid of [
+    'data-testid="sidebar-rooms-section"',
+    'data-testid="sidebar-specialists-section"',
+    'data-testid="sidebar-tasks-section"',
+  ]) {
+    assert.equal(sidebarSrc.includes(removedTid), false, `WorkbenchSidebar must remove ${removedTid}`)
+  }
+  assert.ok(sidebarSrc.includes('sidebar-task-row-${entry.id}'), 'WorkbenchSidebar must preserve sidebar-task-row-* testid')
+  assert.ok(sidebarSrc.includes('thread-row-${entry.id}'), 'WorkbenchSidebar must preserve thread-row-* testid')
+  assert.ok(sidebarSrc.includes('thread-unread-${entry.id}'), 'WorkbenchSidebar must preserve thread-unread-* testid')
+  assert.ok(sidebarSrc.includes('archive-thread-${entry.id}'), 'WorkbenchSidebar must preserve archive-thread-* testid')
+  assert.ok(sidebarSrc.includes('unarchive-thread-${entry.id}'), 'WorkbenchSidebar must preserve unarchive-thread-* testid')
+  assert.ok(sidebarSrc.includes('settle-task-${entry.id}'), 'WorkbenchSidebar must preserve settle-task-* testid')
 
   // 3. Settle (✓ 归置) replaces trash icon in sidebar
   assert.equal(/['"]trash['"]/.test(sidebarSrc), false, 'WorkbenchSidebar must use ✓ 归置 instead of trash icon')
   assert.ok(sidebarSrc.includes('归置'), 'WorkbenchSidebar must expose 归置 (Settle) semantics')
 
-  // 4. Reuses #187 local-only vocabulary helpers & passes selection/onSelect from WorkbenchShell
+  // 4. Reuses #187 local-only vocabulary helpers & 276px default sidebar width
   assert.ok(sidebarSrc.includes('isLocalOnlyNodes'))
   assert.ok(sidebarSrc.includes('displayExecutorHost'))
-  assert.ok(shellSrc.includes('selection={selection}'))
-  assert.ok(shellSrc.includes('onSelect={onSelect}'))
+  assert.ok(shellSrc.includes('DEFAULT_SIDEBAR_WIDTH_PX'))
+  assert.ok(shellSrc.includes('onOpenTaskThread={handleOpenTaskThread}'))
 
   // 5. Security & PD-02 tone red lines across all touched files
   for (const [name, src] of [

@@ -8,6 +8,7 @@ import { ThreadItemsRes } from '../../../../protocol/api/read.ts'
 import { bridge, type SavedModelProfileSummary } from '../../../shared/src/bridge.ts'
 import { refusalText } from '../../../shared/src/conn/writes.ts'
 import { isComposingKey } from '../../../shared/src/render/ime.ts'
+import { isEnded, steerHint, steerOutcome } from '../../../shared/src/task/status.ts'
 import { actions, conn, store, useBooted, useConn, useHubMeta, usePairing, writes } from '../conn/client.ts'
 import { useEntity, useList, useTimeline } from '../store/hooks.ts'
 import { toast } from '../components/ui.tsx'
@@ -36,7 +37,7 @@ import {
 import { Icon } from '../lib/icons.tsx'
 import { useTarget, useViewing } from '../lib/runtime.tsx'
 import { formatTaskSlashPrompt, parseTaskSlashInput } from '../lib/task-capsule.ts'
-import type { SpecialistProfile } from '../lib/sidebar-topology.ts'
+import { extractTaskIdFromThread, isTaskThread as isSidebarTaskThread, type SpecialistProfile } from '../lib/sidebar-topology.ts'
 import {
   COMPOSER_INSERT_EVENT,
   mergeFailedAttachments,
@@ -58,23 +59,36 @@ import {
 import { ChatComposer } from './chat/ChatComposer.tsx'
 import { ChatTimeline } from './chat/ChatTimeline.tsx'
 import { PendingApprovalDock } from './chat/PendingApprovalDock.tsx'
+import { TaskThreadHeader } from './chat/TaskThreadHeader.tsx'
 import { ThreadMatterPicker } from './chat/ThreadMatterPicker.tsx'
+import { ThreadProjectPicker } from './chat/ThreadProjectPicker.tsx'
 import { UnpairedWelcome } from './chat/UnpairedWelcome.tsx'
+import { WaitingQueueCanvas } from './chat/WaitingQueueCanvas.tsx'
 import { requestVoiceSetup } from './settings/VoiceSetup.tsx'
 
 type ModelsData = z.infer<typeof ModelsRes>
 
 export function ChatView({
   threadId,
+  taskId = null,
+  canvasMode = 'thread',
   incomingPairLink,
   specialists = [],
   onSelect,
+  onOpenThread,
+  onOpenTaskThread,
+  onOpenMatter,
   onOpenSettings,
 }: {
   threadId: string | null
+  taskId?: string | null
+  canvasMode?: 'thread' | 'waiting'
   incomingPairLink: string | null
   specialists?: SpecialistProfile[]
   onSelect: (sel: InspectorSelection) => void
+  onOpenThread?: (threadId: string) => void
+  onOpenTaskThread?: (taskId: string, threadId: string | null) => void
+  onOpenMatter?: (matterId: string) => void
   onOpenSettings: OpenSettingsHandler
 }) {
   const booted = useBooted()
@@ -82,8 +96,26 @@ export function ChatView({
   const connState = useConn()
   const hubMeta = useHubMeta()
   const storeLoaded = useSyncExternalStore(store.subscribe, () => store.loaded, () => store.loaded)
-  const thread = useEntity(store, 'thread', threadId ?? undefined)?.data
-  const threadTask = useEntity(store, 'task', thread?.task_id ?? undefined)?.data
+  const rawThread = useEntity(store, 'thread', threadId ?? undefined)?.data
+  const allThreadRecs = useList(store, 'thread')
+  const projectRecs = useList(store, 'project')
+  const projectList = useMemo(() => projectRecs.map((p) => p.data), [projectRecs])
+
+  // Resolve full-canvas background task thread even when opened via taskId before its thread record arrives.
+  const thread = useMemo(() => {
+    if (rawThread) return rawThread
+    if (!taskId) return undefined
+    return allThreadRecs.find((r) => r.data.task_id === taskId || r.data.lane === `task:${taskId}`)?.data
+  }, [rawThread, taskId, allThreadRecs])
+
+  const effectiveTaskId = useMemo(() => {
+    if (taskId) return taskId
+    if (thread && isSidebarTaskThread(thread)) return extractTaskIdFromThread(thread)
+    return null
+  }, [taskId, thread])
+
+  const threadTask = useEntity(store, 'task', effectiveTaskId ?? undefined)?.data
+  const activeLane = thread?.lane ?? (effectiveTaskId ? `task:${effectiveTaskId}` : undefined)
   const specialistId = thread?.specialist_id?.trim() || null
   const activeSpecialist = useMemo(
     () => (specialistId ? specialists.find((s) => s.id.toLowerCase() === specialistId.toLowerCase()) ?? null : null),
@@ -91,8 +123,8 @@ export function ChatView({
   )
   const ease = useEntity(store, 'ease', 'ease')?.data
   const easeOn = ease?.on === true
-  const { rows, live } = useTimeline(store, thread?.lane)
-  const laneRuns = useList(store, 'run', (r) => r.data.lane === thread?.lane)
+  const { rows, live } = useTimeline(store, activeLane)
+  const laneRuns = useList(store, 'run', (r) => r.data.lane === activeLane)
   const nodes = useList(store, 'node')
   const matters = useList(store, 'matter')
   const { dismiss: dismissDelivery } = useDismissedDeliveries()
@@ -111,10 +143,10 @@ export function ChatView({
     )
     return hasNotice ? undefined : top
   }, [laneRuns, activeRun, rows])
-  const { refusal } = useTarget(thread ? `lane:${thread.lane}` : null)
+  const { refusal } = useTarget(activeLane ? `lane:${activeLane}` : null)
   const { busy: easeBusy } = useTarget('ease')
 
-  useViewing(thread ? `thread:${thread.id}` : null)
+  useViewing(thread ? `thread:${thread.id}` : effectiveTaskId ? `task:${effectiveTaskId}` : null)
 
   // Live Hub data for TierSwitcher, SetupBanner, MorningNoticeCard & FirstImpressionMirrorCard
   const { data: modelsData, reload: reloadModels } = useHubGet<ModelsData>(pairing ? '/api/v1/models' : null)
@@ -168,7 +200,7 @@ export function ChatView({
   const [restoringModels, setRestoringModels] = useState(false)
   const [restoreModelsErr, setRestoreModelsErr] = useState<string | null>(null)
 
-  const draftKey = threadId ?? '__default__'
+  const draftKey = threadId ?? (effectiveTaskId ? `task:${effectiveTaskId}` : '__default__')
   const [draft, setDraftState] = useState(() => chatDraftStore.get(draftKey))
   const [draftStorageWarning, setDraftStorageWarning] = useState<string | null>(() => chatDraftStore.lastWarning())
   const draftRef = useRef(draft)
@@ -446,7 +478,7 @@ export function ChatView({
   }, [connState.s, hubMeta, feishuStatusErr])
 
   // Queued inputs waiting behind an active run or pending next turn on a task thread
-  const isTaskThread = thread?.kind === 'task' && Boolean(thread.task_id)
+  const isTaskThread = Boolean(effectiveTaskId)
   const canSteerQueued = canSteerTaskThread(thread, threadTask)
   const queuedInputs = useMemo(
     () =>
@@ -501,12 +533,13 @@ export function ChatView({
     return null
   }, [rows])
 
-  // Mark thread read as new items arrive
+  // Mark thread / task read as new items arrive
   useEffect(() => {
-    if (!thread || rows.length === 0) return
+    if (rows.length === 0) return
     const newest = rows[rows.length - 1]!.ts
-    void actions.markRead('thread', thread.id, newest)
-  }, [thread, rows])
+    if (thread) void actions.markRead('thread', thread.id, newest)
+    if (effectiveTaskId) void actions.markRead('task', effectiveTaskId, newest)
+  }, [thread, effectiveTaskId, rows])
 
   const loadOlder = async () => {
     if (!thread || !nextBefore || paging) return
@@ -574,6 +607,32 @@ export function ChatView({
     const text = rawText || (pendingAtt.length > 0 ? '请看附件' : '')
     if (!text) return
     setSendErr(null)
+
+    // PD-08 M2 full-canvas background Agent takeover: messages on task threads go through POST /api/v1/tasks/:id/steer.
+    if (isTaskThread && effectiveTaskId) {
+      if (threadTask?.status === 'cancelled') {
+        setSendErr('该后台任务已取消，无法再插话')
+        return
+      }
+      if (!overrideText) {
+        setDraft('')
+        if (pendingAtt.length > 0) setAttachments([])
+        if (pendingPastes.length > 0) {
+          setFoldedPastes([])
+          pasteCounterRef.current = 0
+        }
+      }
+      setScrollToBottomSeq((n) => n + 1)
+      const steerRes = await actions.steerTask(effectiveTaskId, text)
+      if (!steerRes.ok) {
+        setSendErr(steerRes.error || refusalText(steerRes.status))
+        if (!overrideText) setDraft(text)
+      } else {
+        setSteerFeedback(steerOutcome(steerRes.body as { applied?: unknown; queued?: unknown }))
+      }
+      return
+    }
+
     let targetThread: Thread | undefined = thread
     if (!targetThread) {
       // Never spawn a stray thread before bootstrap has delivered existing threads.
@@ -746,21 +805,53 @@ export function ChatView({
     )
   }
 
+  // PD-08 M2: pinned 「等你」 unified cross-project blocking queue in full main canvas
+  if (canvasMode === 'waiting') {
+    return (
+      <WaitingQueueCanvas
+        onSelect={onSelect}
+        onOpenThread={(tid) => onOpenThread?.(tid)}
+        onOpenTaskThread={(tkId, tid) => onOpenTaskThread?.(tkId, tid)}
+        onOpenMatter={onOpenMatter}
+      />
+    )
+  }
+
+  const threadProject = thread?.project_id ? projectList.find((p) => p.id === thread.project_id) ?? null : null
+  const taskComposerPlaceholder = threadTask
+    ? threadTask.status === 'cancelled'
+      ? '该任务已取消，无法再发送插话'
+      : isEnded(threadTask)
+        ? '接着这个后台会话再说一句（Enter 发送）…'
+        : `${steerHint(threadTask)}（Enter 直接插话）…`
+    : undefined
+
   return (
     <div className="h-full flex flex-col relative overflow-hidden">
-      {/* Subtle Thread Context Header (inline rename + specialist badge/domain hints + live ContextRing) */}
-      {thread && thread.lane !== 'console:main' ? (
+      {/* Full-canvas Background Agent Thread Header OR Subtle Discussion Thread Context Header */}
+      {isTaskThread && threadTask ? (
+        <TaskThreadHeader
+          task={threadTask}
+          thread={thread}
+          projects={projectList}
+          onSelect={onSelect}
+        />
+      ) : thread && thread.lane !== 'console:main' ? (
         <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/90">
           <div className="px-5 py-2 flex items-center justify-between gap-3 text-xs">
             <div className="flex items-center gap-2 min-w-0 flex-1">
+              <span className="text-xs text-[var(--ink-tertiary)] shrink-0">
+                {threadProject ? threadProject.name : '未归类'}
+              </span>
+              <span className="text-xs text-[var(--border-strong)] shrink-0">/</span>
               {specialistId ? (
                 <span
                   data-testid="specialist-header-badge"
                   className="inline-flex items-center gap-1 px-2 py-0.5 rounded-[var(--r-micro)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium shrink-0"
-                  title={activeSpecialist?.description || `专项幕僚 ${specialistId}`}
+                  title={activeSpecialist?.description || `专项角色 ${specialistId}`}
                 >
                   <Icon name={activeSpecialist?.readonly === false ? 'sliders' : 'shield'} size={11} />
-                  <span>专项幕僚</span>
+                  <span>专项角色</span>
                 </span>
               ) : null}
               {editingTitle ? (
@@ -814,6 +905,7 @@ export function ChatView({
               ) : null}
             </div>
             <span className="inline-flex items-center gap-2 shrink-0 min-w-0">
+              <ThreadProjectPicker thread={thread} projects={projectList} />
               {specialistId ? (
                 <>
                   <span
@@ -837,7 +929,7 @@ export function ChatView({
                     data-testid="specialist-header-config"
                     onClick={() => onOpenSettings('config', { configFile: 'specialists.yaml' })}
                     className="text-xs text-[var(--ink-tertiary)] hover:text-[var(--accent)] transition-colors shrink-0"
-                    title="编辑专项幕僚配置（specialists.yaml）"
+                    title="编辑专项角色配置（specialists.yaml）"
                   >
                     配置
                   </button>
@@ -871,36 +963,42 @@ export function ChatView({
         </div>
       ) : null}
 
-      {/* Keep top-of-chat uncluttered: surface only real blocking readiness issues (missingModels / hubDrift) */}
-      <SetupBanner
-        missingModels={missingModels && !dismissedBanners.has('missing_models')}
-        savedModelLabel={savedModelLabel}
-        restoringModels={restoringModels}
-        restoreError={restoreModelsErr}
-        missingProfile={false}
-        hubDrift={hubDrift && !dismissedBanners.has('hub_drift') ? hubDrift : null}
-        onRestoreModels={savedModelProfile ? () => void restoreModelsFromVault() : undefined}
-        onConfigureModels={() => onOpenSettings('models')}
-        onConfigureProfile={() => onOpenSettings('profile')}
-        onUpgradeHub={() => onOpenSettings('devices')}
-        onDismiss={(kind) => setDismissedBanners((prev) => new Set(prev).add(kind))}
-      />
+      {/* Keep top-of-chat uncluttered: surface only real blocking readiness issues on chat threads (not background task threads) */}
+      {!isTaskThread ? (
+        <SetupBanner
+          missingModels={missingModels && !dismissedBanners.has('missing_models')}
+          savedModelLabel={savedModelLabel}
+          restoringModels={restoringModels}
+          restoreError={restoreModelsErr}
+          missingProfile={false}
+          hubDrift={hubDrift && !dismissedBanners.has('hub_drift') ? hubDrift : null}
+          onRestoreModels={savedModelProfile ? () => void restoreModelsFromVault() : undefined}
+          onConfigureModels={() => onOpenSettings('models')}
+          onConfigureProfile={() => onOpenSettings('profile')}
+          onUpgradeHub={() => onOpenSettings('devices')}
+          onDismiss={(kind) => setDismissedBanners((prev) => new Set(prev).add(kind))}
+        />
+      ) : null}
 
-      {/* Zero-Jump Pending Approval Dock (handle Feishu/node/background approvals without leaving ChatView) */}
-      <PendingApprovalDock
-        onSelect={onSelect}
-        onDismissDelivery={dismissDelivery}
-      />
+      {/* Zero-Jump Pending Approval Dock (hidden on task threads where TaskThreadHeader surfaces inline approval) */}
+      {!isTaskThread ? (
+        <PendingApprovalDock
+          onSelect={onSelect}
+          onDismissDelivery={dismissDelivery}
+        />
+      ) : null}
 
       {/* Quiet Collapsible Morning Notice (US-03 · zero placeholder when no facts) */}
-      <MorningNoticeCard
-        data={morningData}
-        onSelect={onSelect}
-        onOpenReading={openReadingInInspector}
-      />
+      {!isTaskThread ? (
+        <MorningNoticeCard
+          data={morningData}
+          onSelect={onSelect}
+          onOpenReading={openReadingInInspector}
+        />
+      ) : null}
 
       {/* Calm Dismissible First-Impression Mirror Card (cold-start !birthReady or explicit /mirror) */}
-      {mirrorForcedOpen || (!mirrorDismissed && profileForm !== null && !birthReady && rows.length === 0) ? (
+      {!isTaskThread && (mirrorForcedOpen || (!mirrorDismissed && profileForm !== null && !birthReady && rows.length === 0)) ? (
         <div className="shrink-0 px-5 pt-2.5 max-h-[55vh] overflow-y-auto">
           <FirstImpressionMirrorCard
             onDismiss={() => {
@@ -922,8 +1020,9 @@ export function ChatView({
       {/* Scrollable Timeline + Floating Scroll-to-Bottom Pill + QuoteSelectionOverlay */}
       <ChatTimeline
         thread={thread}
+        activeTask={isTaskThread ? threadTask : undefined}
         storeLoaded={storeLoaded}
-        taskSteps={threadTask?.steps}
+        taskSteps={isTaskThread && threadTask ? undefined : threadTask?.steps}
         rows={rows}
         live={live}
         nodes={nodes}
@@ -944,6 +1043,7 @@ export function ChatView({
         onPrefillPrompt={handlePrefillPrompt}
         onPreviewImage={setLightbox}
         onInspectReading={openReadingInInspector}
+        onOpenTaskThread={onOpenTaskThread}
         onLoadOlder={() => void loadOlder()}
         onSend={(t) => void send(t)}
         onSelect={onSelect}
@@ -1015,6 +1115,9 @@ export function ChatView({
         specialists={specialists}
         lensOpen={lensPanel.open}
         onToggleLens={() => setLensPanel((prev) => ({ ...prev, open: !prev.open }))}
+        placeholder={taskComposerPlaceholder}
+        disabled={Boolean(isTaskThread && threadTask?.status === 'cancelled')}
+        taskExecutorLabel={isTaskThread && threadTask ? (threadTask.agent || 'Agent') : null}
       />
 
       <ImageLightbox

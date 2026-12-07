@@ -42,6 +42,7 @@ export function InspectorPane({
   onSelect,
   onNavigate,
   onSelectThread,
+  onOpenTaskThread,
   onOpenMatter,
   onOpenSettings,
 }: {
@@ -52,6 +53,7 @@ export function InspectorPane({
   onSelect: (sel: InspectorSelection) => void
   onNavigate: (tab: NavTab) => void
   onSelectThread: (tid: string) => void
+  onOpenTaskThread?: (taskId: string, threadId: string | null) => void
   onOpenMatter?: (matterId: string) => void
   onOpenSettings?: OpenSettingsHandler
 }) {
@@ -147,7 +149,12 @@ export function InspectorPane({
         {paneTab === 'files' ? (
           <WorkspaceFilesPane />
         ) : !selection ? (
-          <DefaultFocusSummary onSelect={onSelect} onNavigate={onNavigate} onOpenMatter={onOpenMatter} />
+          <DefaultFocusSummary
+            onSelect={onSelect}
+            onNavigate={onNavigate}
+            onOpenMatter={onOpenMatter}
+            onOpenTaskThread={onOpenTaskThread}
+          />
         ) : selection.kind === 'approval' ? (
           approval ? <ApprovalCard approval={approval} /> : <div className="text-xs text-[var(--ink-tertiary)]">审批不存在</div>
         ) : selection.kind === 'task' ? (

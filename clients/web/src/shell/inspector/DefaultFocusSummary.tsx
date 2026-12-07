@@ -16,10 +16,12 @@ export function DefaultFocusSummary({
   onSelect,
   onNavigate,
   onOpenMatter,
+  onOpenTaskThread,
 }: {
   onSelect: (sel: InspectorSelection) => void
   onNavigate: (tab: NavTab) => void
   onOpenMatter?: (matterId: string) => void
+  onOpenTaskThread?: (taskId: string, threadId: string | null) => void
 }) {
   const waiting = useWaiting(store)
   const tasks = useList(store, 'task', (r) => !isEnded(r.data))
@@ -84,7 +86,10 @@ export function DefaultFocusSummary({
                   <button
                     key={item.key}
                     type="button"
-                    onClick={() => onSelect({ kind: 'task', id: item.task.id })}
+                    onClick={() => {
+                    if (onOpenTaskThread) onOpenTaskThread(item.task.id, null)
+                    else onSelect({ kind: 'task', id: item.task.id })
+                  }}
                     className="w-full text-left px-3 py-2 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/40 transition-colors"
                   >
                     <div className="flex items-center gap-1.5 text-xs text-[var(--status-warn)] font-medium">
@@ -151,7 +156,10 @@ export function DefaultFocusSummary({
                 <button
                   key={r.data.id}
                   type="button"
-                  onClick={() => onSelect({ kind: 'task', id: r.data.id })}
+                  onClick={() => {
+                    if (onOpenTaskThread) onOpenTaskThread(r.data.id, null)
+                    else onSelect({ kind: 'task', id: r.data.id })
+                  }}
                   className="w-full text-left px-3 py-2 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent)]/40 transition-colors"
                 >
                   <div className="flex items-center justify-between text-xs">

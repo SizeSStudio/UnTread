@@ -104,44 +104,38 @@ test('persists calm/pro mode round-trip via ut.workbenchMode and toggles cleanly
   }
 })
 
-test('resolveSidebarVisibility keeps pro layout untouched and applies calm-mode visibility matrix', () => {
+test('resolveSidebarVisibility keeps 3-block Orca layout always visible and toggles calm auxiliary chrome', () => {
   const bools = [false, true] as const
 
   for (const hasActiveTasks of bools) {
-    for (const hasRooms of bools) {
-      for (const hasSpecialists of bools) {
-        const ctx = { hasActiveTasks, hasRooms, hasSpecialists }
+    for (const hasProjects of bools) {
+      const ctx = { hasActiveTasks, hasProjects }
 
-        // Pro mode: 100% existing behavior
-        const pro = resolveSidebarVisibility('pro', ctx)
-        assert.equal(pro.showNav, true)
-        assert.equal(pro.showCoreSection, true)
-        assert.equal(pro.showTopicsSection, true)
-        assert.equal(pro.showConnStatusPill, true)
-        assert.equal(pro.showComposerToolbar, true)
-        assert.equal(pro.showPendingApprovalDock, true)
-        assert.equal(pro.showSpecialists, true)
-        assert.equal(pro.showRooms, true)
-        assert.equal(pro.showTasks, true)
-        assert.equal(pro.showServiceCard, true)
-        assert.equal(pro.showSwitchToProHint, false)
-        assert.equal(pro.hasConcealedProChrome, false)
+      // Pro mode: all 3 sidebar blocks + bottom runtime service card
+      const pro = resolveSidebarVisibility('pro', ctx)
+      assert.equal(pro.showNav, true)
+      assert.equal(pro.showCoreSection, true)
+      assert.equal(pro.showProjectsSection, true)
+      assert.equal(pro.showUngroupedSection, true)
+      assert.equal(pro.showConnStatusPill, true)
+      assert.equal(pro.showComposerToolbar, true)
+      assert.equal(pro.showPendingApprovalDock, true)
+      assert.equal(pro.showServiceCard, true)
+      assert.equal(pro.showSwitchToProHint, false)
+      assert.equal(pro.hasConcealedProChrome, false)
 
-        // Calm mode: always keeps core navigation/chat/topics/connection/composer/approval visible,
-        // hides heavy engineering chrome, and auto-shows tasks whenever any task exists.
-        const calm = resolveSidebarVisibility('calm', ctx)
-        assert.equal(calm.showNav, true)
-        assert.equal(calm.showCoreSection, true)
-        assert.equal(calm.showTopicsSection, true)
-        assert.equal(calm.showConnStatusPill, true)
-        assert.equal(calm.showComposerToolbar, true)
-        assert.equal(calm.showPendingApprovalDock, true)
-        assert.equal(calm.showSpecialists, false)
-        assert.equal(calm.showRooms, false)
-        assert.equal(calm.showServiceCard, false)
-        assert.equal(calm.showTasks, hasActiveTasks)
-        assert.equal(calm.showSwitchToProHint, true)
-      }
+      // Calm mode: keeps all 3 sidebar blocks visible, conceals bottom service card & reveals switch-back hint
+      const calm = resolveSidebarVisibility('calm', ctx)
+      assert.equal(calm.showNav, true)
+      assert.equal(calm.showCoreSection, true)
+      assert.equal(calm.showProjectsSection, true)
+      assert.equal(calm.showUngroupedSection, true)
+      assert.equal(calm.showConnStatusPill, true)
+      assert.equal(calm.showComposerToolbar, true)
+      assert.equal(calm.showPendingApprovalDock, true)
+      assert.equal(calm.showServiceCard, false)
+      assert.equal(calm.showSwitchToProHint, true)
+      assert.equal(calm.hasConcealedProChrome, true)
     }
   }
 })
@@ -193,19 +187,17 @@ test('static guardrails: shell wiring, titlebar height safety, testids, and stri
   assert.ok(titlebarSrc.includes('工作台'))
   assert.ok(titlebarSrc.includes('data-testid="conn-status-pill"'), 'conn-status-pill must remain always visible')
 
-  // Sidebar visibility gating & 1-click return to pro mode
+  // Sidebar visibility gating & 1-click return to pro mode (3-block Orca IA)
   assert.ok(sidebarSrc.includes('resolveSidebarVisibility(workbenchMode,'))
-  assert.ok(sidebarSrc.includes('pairing && visibility.showSpecialists'))
-  assert.ok(sidebarSrc.includes('pairing && visibility.showRooms'))
-  assert.ok(sidebarSrc.includes('pairing && visibility.showTasks'))
   assert.ok(sidebarSrc.includes('pairing && visibility.showServiceCard'))
   assert.ok(sidebarSrc.includes('data-testid="sidebar-switch-to-pro"'))
   assert.ok(sidebarSrc.includes('切到专业工作台'))
-  // Always-visible sections must remain present
+  // Always-visible 3-block sections + nav must remain present
   for (const tid of [
     'data-testid={`nav-${item.id}`}',
     'data-testid="sidebar-core-section"',
-    'data-testid="sidebar-topics-section"',
+    'data-testid="sidebar-projects-section"',
+    'data-testid="sidebar-ungrouped-section"',
     'data-testid="nav-settings"',
   ]) {
     assert.ok(sidebarSrc.includes(tid), `WorkbenchSidebar must keep ${tid}`)

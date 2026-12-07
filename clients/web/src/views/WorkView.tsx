@@ -41,6 +41,7 @@ export function WorkView({
   activeMatterId = null,
   onOpenMatter,
   onOpenThread,
+  onOpenTaskThread,
   onNewMatterThread,
 }: {
   selection: InspectorSelection
@@ -51,6 +52,7 @@ export function WorkView({
   activeMatterId?: string | null
   onOpenMatter?: (id: string | null) => void
   onOpenThread?: (threadId: string) => void
+  onOpenTaskThread?: (taskId: string, threadId: string | null) => void
   onNewMatterThread?: (matterId: number, domain: 'work' | 'personal') => void
 }) {
   useViewing('work')
@@ -241,8 +243,8 @@ export function WorkView({
             <h1 className="text-[18px] font-semibold tracking-tight text-[var(--ink-primary)]">办事工作台</h1>
             <p className="text-xs text-[var(--ink-tertiary)] mt-0.5">
               {softTasksLabel
-                ? '审批授权、主线事项、后台任务与每日整理 · 点击任意条目在右侧检查器实时处理'
-                : '审批授权、主线事项、节点派活与每日整理 · 点击任意条目在右侧检查器实时处理'}
+                ? '聚焦等你点头与自动分拣出的在办事项收件箱 · 后台 Agent 线程点击直入主画布'
+                : '聚焦等你点头、自动分拣的在办事项收件箱与节点后台任务 · 点击任务直入主画布'}
             </p>
           </div>
           <div data-motion-group role="tablist" aria-label="办事分区" className="flex items-center gap-1 p-1 rounded-[var(--r-card)] bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
@@ -373,6 +375,7 @@ export function WorkView({
               reads={reads}
               selection={selection}
               onSelect={onSelect}
+              onOpenTaskThread={onOpenTaskThread}
             />
           ) : null}
 
