@@ -59,12 +59,15 @@ export interface NodeKb {
   query(body: unknown): { status: number; body: unknown };
   applyMeta(body: unknown): Promise<{ status: number; body: unknown }>;
   applyL3(body: unknown): Promise<{ status: number; body: unknown }>;
+  drainVaultOnce(): Promise<void>;
   close(): void;
 }
 
 export interface NodeKbWriteOps {
   applyDocMetaOverride?: (db: DatabaseSync, input: ApplyDocMetaInput, cfg?: KbConfig) => ApplyDocMetaResult | Promise<ApplyDocMetaResult>;
   applyL3Results?: (db: DatabaseSync, items: readonly ApplyL3Item[], cfg?: KbConfig) => ApplyL3Result | Promise<ApplyL3Result>;
+  resolveIngestBlobStore?: typeof resolveIngestBlobStore;
+  drainVaultUploadQueue?: typeof drainVaultUploadQueue;
 }
 
 export interface NodeKbOpts {
@@ -165,6 +168,8 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
   const applyL3TimeoutMs = opts.applyL3TimeoutMs ?? APPLY_L3_LOCK_TIMEOUT_MS;
   const applyMetaFn = opts.writeOps?.applyDocMetaOverride ?? applyDocMetaOverride;
   const applyL3Fn = opts.writeOps?.applyL3Results ?? applyL3Results;
+  const resolveStoreFn = opts.writeOps?.resolveIngestBlobStore ?? resolveIngestBlobStore;
+  const drainQueueFn = opts.writeOps?.drainVaultUploadQueue ?? drainVaultUploadQueue;
   let loaded: LoadedKbConfig | null = null;
   let watcher: { close: () => void; watchedCount: number } | null = null;
   let drainTimer: ReturnType<typeof setInterval> | null = null;
@@ -215,26 +220,24 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
   const runVaultDrainOnce = async (kb: LoadedKbConfig): Promise<void> => {
     if (closed || draining || !kb.cfg.vault || !existsSync(kb.cfg.dbPath)) return;
     draining = true;
-    const secrets = loadNodeSecrets(env);
-    const resolvedStore = resolveIngestBlobStore(
-      kb.cfg,
-      { getSecret: (k: string) => secrets.get(k) } as Parameters<typeof resolveIngestBlobStore>[1],
-    );
-    if (!resolvedStore) {
-      draining = false;
-      return;
-    }
+    let resolvedStore: ReturnType<typeof resolveIngestBlobStore> = null;
     let db: DatabaseSync | null = null;
     try {
+      const secrets = loadNodeSecrets(env);
+      resolvedStore = resolveStoreFn(
+        kb.cfg,
+        { getSecret: (k: string) => secrets.get(k) } as Parameters<typeof resolveIngestBlobStore>[1],
+      );
+      if (!resolvedStore) return;
       db = openDb(kb.cfg.dbPath);
-      await drainVaultUploadQueue(db, resolvedStore.store);
+      await drainQueueFn(db, resolvedStore.store);
     } catch (e) {
       log("kb vault queue drain failed (non-fatal)", { err: String((e as Error)?.message ?? e).slice(0, 200) });
     } finally {
       if (db) {
         try { db.close(); } catch { /* ignore */ }
       }
-      if (resolvedStore.owned) {
+      if (resolvedStore?.owned) {
         try { resolvedStore.store.close?.(); } catch { /* ignore */ }
       }
       draining = false;
@@ -444,6 +447,12 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
         log("kb apply-l3 failed", { count: parsed.data.items.length, err: msg });
         return { status: 500, body: { error: `kb apply-l3 failed: ${msg}`, code: "internal_error" } };
       }
+    },
+
+    async drainVaultOnce(): Promise<void> {
+      const kb = ensureConfig();
+      if (!kb) return;
+      await runVaultDrainOnce(kb);
     },
 
     close(): void {

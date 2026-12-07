@@ -198,12 +198,19 @@ describe("Wave 1-C Hub KB Docs, Detail, Doc-Meta & Real-Time Signal Sync", () =>
       const trickyId = "art:file:work/2026/架构方案 100%定稿.md";
       const siblingId = "art:file:work/2026/架构方案 v1.md";
 
-      // Seed Hub wiki page citing [art:<trickyId>] + bound matter in ut.db
+      // Seed Hub wiki pages citing `[<trickyId>]` (real compiled Wiki format without double `art:art:` prefix) + bound matter in ut.db
       const now = Date.now();
       mkdirSync(join(env.h.agentHome, "projects"), { recursive: true });
+      mkdirSync(join(env.h.agentHome, "topics"), { recursive: true });
       writeFileSync(
         join(env.h.agentHome, "projects", "aurora.md"),
-        `# Aurora 项目\n\n参考文档 [art:${trickyId}] 确定了网关规范。\n`,
+        `# Aurora 项目\n\n参考文档 [${trickyId}] 确定了网关规范。\n`,
+        "utf8",
+      );
+      // Distinct page with unrelated filename so citation join itself (not entity slug fallback) must match `[art:file:...]`.
+      writeFileSync(
+        join(env.h.agentHome, "topics", "gateway-notes.md"),
+        `# 网关笔记\n\n直接引用 [${trickyId}]。\n`,
         "utf8",
       );
       const mid = Number(
@@ -310,6 +317,7 @@ describe("Wave 1-C Hub KB Docs, Detail, Doc-Meta & Real-Time Signal Sync", () =>
       const docBody = KbDocRes.parse(docRes.body);
       assert.equal(docBody.doc.id, trickyId);
       assert.ok(docBody.relations.wiki_refs.some((w) => w.path === "projects/aurora.md" && w.rel_type === "cites_wiki"));
+      assert.ok(docBody.relations.wiki_refs.some((w) => w.path === "topics/gateway-notes.md" && w.rel_type === "cites_wiki"));
       assert.ok(docBody.relations.matters.some((m) => m.id === String(mid) && m.rel_type === "supports_matter"));
 
       // 404 on unknown artifact_id

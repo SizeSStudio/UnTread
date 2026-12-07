@@ -248,16 +248,22 @@ function resolveHubRelations(db: Db, artifactId: string, entityId: string | null
     });
   };
   try {
-    const artTag = `%[art:${escapeLike(artifactId)}]%`;
-    for (const r of db.all<Row>(
-      `SELECT p.path, p.title, p.visibility
-         FROM pages_fts f
-         JOIN pages p ON p.path = f.path
-        WHERE f.body LIKE ? ESCAPE '\\'
-        LIMIT 20`,
-      artTag,
-    )) {
-      addWiki(r);
+    // Real kb.sqlite artifact IDs already start with "art:" (compiled Wiki pages cite `[art:...]`).
+    // Match `[<artifactId>]` directly when prefixed, or both `[art:<id>]` and `[<id>]` otherwise.
+    const artTags = artifactId.startsWith("art:")
+      ? [`%[${escapeLike(artifactId)}]%`]
+      : [`%[art:${escapeLike(artifactId)}]%`, `%[${escapeLike(artifactId)}]%`];
+    for (const artTag of artTags) {
+      for (const r of db.all<Row>(
+        `SELECT p.path, p.title, p.visibility
+           FROM pages_fts f
+           JOIN pages p ON p.path = f.path
+          WHERE f.body LIKE ? ESCAPE '\\'
+          LIMIT 20`,
+        artTag,
+      )) {
+        addWiki(r);
+      }
     }
     if (entityId) {
       const entTag = `%entity_id: ${escapeLike(entityId)}%`;

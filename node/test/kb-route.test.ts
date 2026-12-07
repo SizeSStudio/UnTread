@@ -494,3 +494,64 @@ test("POST /node/v1/kb/apply-meta & apply-l3 are wired on local node over hub.so
     rmSync(kbRoot, { recursive: true, force: true });
   }
 });
+
+test("createNodeKb drainVaultOnce catches resolveIngestBlobStore throws cleanly and resets draining flag", async () => {
+  const kbRoot = mkdtempSync(join(tmpdir(), "sbn-kb-drain-"));
+  const cfgPath = createSyntheticKb(kbRoot);
+  // Enable vault block in kb.json so drainVaultOnce executes
+  const rawCfg = JSON.parse(await import("node:fs").then((fs) => fs.readFileSync(cfgPath, "utf8"))) as Record<string, unknown>;
+  rawCfg.vault = { driver: "file", localDir: join(kbRoot, "vault") };
+  writeFileSync(cfgPath, JSON.stringify(rawCfg, null, 2));
+
+  let resolveAttempts = 0;
+  let drainCalls = 0;
+  let closeCalls = 0;
+  const logged: string[] = [];
+
+  const nodeKb = createNodeKb({
+    configPath: cfgPath,
+    watch: false,
+    log: (msg) => logged.push(msg),
+    writeOps: {
+      resolveIngestBlobStore: () => {
+        resolveAttempts++;
+        if (resolveAttempts === 1) {
+          throw new Error("simulated VaultKeyMissingError during store init");
+        }
+        return {
+          owned: true,
+          store: {
+            driver: "file",
+            head: async () => ({ exists: false, bytes: 0 }),
+            getRange: async () => ({ data: Buffer.alloc(0), total: 0 }),
+            getStream: async () => { throw new Error("unused"); },
+            putBuffer: async () => ({ key: "", storedBytes: 0, skippedDuplicate: false }),
+            putFile: async () => ({ key: "", storedBytes: 0, skippedDuplicate: false }),
+            close: () => { closeCalls++; },
+          },
+        };
+      },
+      drainVaultUploadQueue: async () => {
+        drainCalls++;
+        return { processed: 0, uploaded: 0, retried: 0, failed: 0, droppedStale: 0 };
+      },
+    },
+  });
+
+  try {
+    // First call throws inside resolveIngestBlobStore -> must NOT reject unhandled and must reset `draining`
+    await assert.doesNotReject(() => nodeKb.drainVaultOnce());
+    assert.equal(resolveAttempts, 1);
+    assert.equal(drainCalls, 0);
+    assert.ok(logged.some((m) => m.includes("vault queue drain failed")));
+
+    // Second call runs normally (proving `draining` did not deadlock) and closes owned store
+    await assert.doesNotReject(() => nodeKb.drainVaultOnce());
+    assert.equal(resolveAttempts, 2);
+    assert.equal(drainCalls, 1);
+    assert.equal(closeCalls, 1);
+  } finally {
+    nodeKb.close();
+    rmSync(kbRoot, { recursive: true, force: true });
+  }
+});
