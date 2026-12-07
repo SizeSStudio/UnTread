@@ -1,6 +1,7 @@
 // Pure timeline row grouping & WorkLog summarization (DESIGN §触6.1): folds consecutive tool rows into one
 // collapsible summary line while attaching matching live streams cleanly without duplicating them as standalone rows.
 import type { Input, Item } from '../../../../protocol/api/entities.ts'
+import { friendlyToolName } from '../../../shared/src/chat/tool-names.ts'
 import { toolFileRefs, type LocalFileRef } from '../../../shared/src/files/refs.ts'
 import type { Live, TimelineRow } from '../../../shared/src/store/store.ts'
 
@@ -89,7 +90,7 @@ export function summarizeWorkLog(items: readonly Item[]): WorkLogSummary {
   const running = Boolean(runningItem)
   const failed = items.filter((it) => it.status === 'error').length
   const count = items.length
-  const activeName = runningItem ? (runningItem.name?.trim() || '执行') : null
+  const activeName = runningItem ? (friendlyToolName(runningItem.name ?? '') || '执行') : null
 
   let label: string
   if (running && activeName) {

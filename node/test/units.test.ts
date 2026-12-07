@@ -62,7 +62,7 @@ function fakeClaude() {
   return { seen, a: claudeAdapter({ query }) };
 }
 
-const mcp = { command: "node", args: ["cli.ts", "mcp"], env: { SBOT_NODE_CTL: "/x" }, tools: ["submit_report", "ask"] };
+const mcp = { command: "node", args: ["cli.ts", "mcp"], env: { UT_NODE_CTL: "/x" }, tools: ["submit_report", "ask"] };
 
 function collect(a: ReturnType<typeof claudeAdapter>, ref: string, done: (e: AgentEvent[]) => boolean): Promise<AgentEvent[]> {
   const got: AgentEvent[] = [];
@@ -75,10 +75,11 @@ test("claude: permissionMode default, only our own tools pre-allowed, user/proje
   const ev = await collect(a, ref, (g) => g.some((e) => e.k === "turn_end"));
   const o = seen.options;
   assert.equal(o.permissionMode, "default");
-  assert.deepEqual(o.allowedTools, ["mcp__sbot__submit_report", "mcp__sbot__ask"]);
+  assert.deepEqual(o.allowedTools, ["mcp__untread__submit_report", "mcp__untread__ask"]);
   assert.deepEqual(o.settingSources, ["user", "project", "local"]);
   assert.equal(o.sessionId, ref);
-  assert.deepEqual(o.mcpServers.sbot, { type: "stdio", command: "node", args: ["cli.ts", "mcp"], env: { SBOT_NODE_CTL: "/x" } });
+  assert.deepEqual(o.mcpServers.untread, { type: "stdio", command: "node", args: ["cli.ts", "mcp"], env: { UT_NODE_CTL: "/x" } });
+  assert.equal("sbot" in o.mcpServers, false);
   assert.equal(o.mcpServersDelivery, "initialize", "the MCP's env (its key) over stdin, not on the command line");
   assert.equal("dangerouslySkipPermissions" in o || "allowDangerouslySkipPermissions" in o, false);
   assert.deepEqual(ev.map((e) => e.k), ["text", "usage", "turn_end"]);
@@ -211,8 +212,8 @@ test("quota text: each agent's own words; reset times when the text has one", ()
   assert.equal(resetFromText("no time here", now), undefined);
 });
 
-test("the agent's environment: none of the node's SBOT_* variables, no outer Claude Code session markers", () => {
-  const e = childEnv({ PATH: "/bin", SBOT_NODE_MCP_KEY: "k", SBOT_HOME: "/h", CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "cli", CLAUDE_CODE_OAUTH_TOKEN: "own-login", LANG: "C" });
+test("the agent's environment: none of the node's UT_* or SBOT_* variables, no outer Claude Code session markers", () => {
+  const e = childEnv({ PATH: "/bin", UT_NODE_MCP_KEY: "uk", UT_HOME: "/uh", SBOT_NODE_MCP_KEY: "k", SBOT_HOME: "/h", CLAUDECODE: "1", CLAUDE_CODE_ENTRYPOINT: "cli", CLAUDE_CODE_OAUTH_TOKEN: "own-login", LANG: "C" });
   assert.deepEqual(e, { PATH: "/bin", CLAUDE_CODE_OAUTH_TOKEN: "own-login", LANG: "C" });
 });
 
@@ -241,7 +242,7 @@ test("device key (file store): 0600, the same id back, signatures check with the
   assert.notEqual(newKey(store).deviceId, pending.deviceId, "pairing again is a new device");
 });
 
-test("sbot MCP program: tools from the session (from the hub), a call carries its task; an unknown key gets nothing", async () => {
+test("untread MCP program: tools from the session (from the hub), a call carries its task; an unknown key gets nothing", async () => {
   const dir = tmp("sbm-");
   const calls: any[] = [];
   const srv = await serveCtl(join(dir, "ctl.sock"), {
@@ -250,11 +251,14 @@ test("sbot MCP program: tools from the session (from the hub), a call carries it
     call: async (b) => { calls.push(b); return { text: `做了 ${b.name}` }; },
   });
   assert.equal(statSync(join(dir, "ctl.sock")).mode & 0o777, 0o600);
-  const talk = async (key: string | undefined, lines: object[]) => {
+  const talk = async (key: string | undefined, lines: object[], legacyEnv = false) => {
     const i = new PassThrough(), o = new PassThrough();
     let out = "";
     o.on("data", (c) => (out += c));
-    const done = runMcp({ SBOT_NODE_CTL: join(dir, "ctl.sock"), ...(key ? { SBOT_NODE_MCP_KEY: key } : {}) }, i, o);
+    const mcpEnv = legacyEnv
+      ? { SBOT_NODE_CTL: join(dir, "ctl.sock"), ...(key ? { SBOT_NODE_MCP_KEY: key } : {}) }
+      : { UT_NODE_CTL: join(dir, "ctl.sock"), ...(key ? { UT_NODE_MCP_KEY: key } : {}) };
+    const done = runMcp(mcpEnv, i, o);
     for (const l of lines) i.write(JSON.stringify({ jsonrpc: "2.0", ...l }) + "\n");
     await new Promise((r) => setTimeout(r, 300));
     i.end();
@@ -267,10 +271,13 @@ test("sbot MCP program: tools from the session (from the hub), a call carries it
     { id: 2, method: "tools/list" },
     { id: 3, method: "tools/call", params: { name: "submit_report", arguments: { text: "好了" } } },
   ]);
-  assert.equal(r[0].result.serverInfo.name, "sbot");
+  assert.equal(r[0].result.serverInfo.name, "untread");
   assert.deepEqual(r[1].result.tools.map((t: any) => t.name), ["submit_report"]);
   assert.deepEqual(r[2].result.content, [{ type: "text", text: "做了 submit_report" }]);
   assert.deepEqual([calls[0].task_id, calls[0].attempt, calls[0].args], ["t9", 2, { text: "好了" }]);
+  const legacy = await talk("good", [{ id: 1, method: "initialize", params: { protocolVersion: "2025-06-18" } }, { id: 2, method: "tools/list" }], true);
+  assert.equal(legacy[0].result.serverInfo.name, "untread");
+  assert.deepEqual(legacy[1].result.tools.map((t: any) => t.name), ["submit_report"]);
   const adhoc = await talk(undefined, [{ id: 1, method: "tools/list" }, { id: 2, method: "tools/call", params: { name: "status", arguments: {} } }]);
   assert.deepEqual(adhoc[0].result.tools.map((t: any) => t.name), ["status"]);
   assert.equal(calls[1].task_id, undefined, "ad hoc: no task (the hub 403s it unless mcp_open)");

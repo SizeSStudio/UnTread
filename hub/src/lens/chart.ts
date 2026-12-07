@@ -442,7 +442,7 @@ export function skillFiles(skills: string[], explicitPlugin?: string, env: NodeJ
 }
 
 /**
- * Optional read-only KB markdown files (`kb/...`) exposed to offline `kb_read` sessions for lenses that consult
+ * Optional read-only KB markdown files (`kb/...`) exposed to offline `lens_read` sessions for lenses that consult
  * reference pages (e.g. ziwei star/palace/method docs). Skips dotfiles and `_reference`; stays isolated when
  * `explicitPlugin` is supplied.
  */

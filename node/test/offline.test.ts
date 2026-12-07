@@ -35,7 +35,7 @@ function fakeClaude() {
   };
   return { seen, a: claudeAdapter({ query }) };
 }
-const mcp = { command: "node", args: ["cli.ts", "mcp"], env: { SBOT_NODE_CTL: "/x" }, tools: ["kb_read", "submit_reading"] };
+const mcp = { command: "node", args: ["cli.ts", "mcp"], env: { UT_NODE_CTL: "/x" }, tools: ["lens_read", "submit_reading"] };
 
 test("claude offline: no built-in tools, no machine settings, only the hub's MCP, everything else denied", async () => {
   const { seen, a } = fakeClaude();
@@ -44,9 +44,9 @@ test("claude offline: no built-in tools, no machine settings, only the hub's MCP
   assert.deepEqual(o.tools, [], "every built-in tool off");
   assert.deepEqual(o.settingSources, [], "no user / project / local settings, CLAUDE.md, hooks or plugins");
   assert.equal(o.strictMcpConfig, true, "only the MCP servers we pass");
-  assert.deepEqual(Object.keys(o.mcpServers), ["sbot"]);
+  assert.deepEqual(Object.keys(o.mcpServers), ["untread"]);
   assert.equal(o.permissionMode, "default");
-  assert.deepEqual(o.allowedTools, ["mcp__sbot__kb_read", "mcp__sbot__submit_reading"]);
+  assert.deepEqual(o.allowedTools, ["mcp__untread__lens_read", "mcp__untread__submit_reading"]);
   for (const t of ["Bash", "Read", "Write", "WebFetch", "WebSearch"]) assert.ok(o.disallowedTools.includes(t), t);
   const v = await o.canUseTool("Bash", { command: "curl example.invalid" });
   assert.equal(v.behavior, "deny", "asked for anything else: denied, no card");
@@ -78,7 +78,7 @@ test("node: offline is refused for an agent that can't promise it, and without t
   const done = runNode({ target: { kind: "local", path: sock }, stop, agents, env: { ...process.env, SBOT_NODE_STATE: state, SBOT_NODE_CONFIG: join(root, "conf"), SBOT_LOG: "off", SBOT_NODE_CWD: root } });
   cleanups.push(async () => { stop.now = true; await hub.close(); await done; });
   await until(() => hub.hellos.length > 0, 10_000, "hello");
-  const tools = [{ name: "kb_read", description: "读材料", schema: { type: "object" } }];
+  const tools = [{ name: "lens_read", description: "读材料", schema: { type: "object" } }];
   for (const agent of ["pi", "codex"]) {
     assert.ok(!OFFLINE.has(agent));
     const r = await hub.request("POST", "/node/v1/sessions", { task_id: agent === "pi" ? "t1" : "t2", attempt: 1, agent, cwd: root, prompt: "镜头（虚构）", tools, offline: true });
@@ -89,26 +89,31 @@ test("node: offline is refused for an agent that can't promise it, and without t
   assert.equal(r.status, 422);
 });
 
-test("#116 isOwnAcpTool: matches sbot/ut/MCP hub tool titles and blocks native mutating spoofing in offline mode", () => {
-  const lensTools = new Set(["kb_read", "submit_reading"]);
-  assert.equal(isOwnAcpTool({ kind: "other" }, "sbot:kb_read", lensTools, true), true);
+test("#116 isOwnAcpTool: matches untread/sbot/ut/MCP hub tool titles and blocks native mutating spoofing in offline mode", () => {
+  const lensTools = new Set(["lens_read", "submit_reading"]);
+  assert.equal(isOwnAcpTool({ kind: "other" }, "untread:lens_read", lensTools, true), true);
+  assert.equal(isOwnAcpTool({ kind: "other" }, "mcp__untread__submit_reading", lensTools, true), true);
+  assert.equal(isOwnAcpTool({ kind: "other" }, "mcp_untread_lens_read", lensTools, true), true);
+  assert.equal(isOwnAcpTool({ kind: "other" }, "sbot:lens_read", lensTools, true), true);
   assert.equal(isOwnAcpTool({ kind: "other" }, "mcp__sbot__submit_reading", lensTools, true), true);
-  assert.equal(isOwnAcpTool({ kind: "other" }, "mcp_sbot_kb_read", lensTools, true), true);
-  assert.equal(isOwnAcpTool({ kind: "other" }, "Run MCP tool kb_read", lensTools, true), true);
-  assert.equal(isOwnAcpTool({ kind: "other" }, "Run MCP tool mcp_sbot_submit_reading", lensTools, true), true);
-  assert.equal(isOwnAcpTool({ kind: "other" }, "kb_read", lensTools, true), true);
+  assert.equal(isOwnAcpTool({ kind: "other" }, "mcp_sbot_lens_read", lensTools, true), true);
+  assert.equal(isOwnAcpTool({ kind: "other" }, "Run MCP tool lens_read", lensTools, true), true);
+  assert.equal(isOwnAcpTool({ kind: "other" }, "Run MCP tool mcp_untread_submit_reading", lensTools, true), true);
+  assert.equal(isOwnAcpTool({ kind: "other" }, "lens_read", lensTools, true), true);
   assert.equal(isOwnAcpTool({ kind: "other", _meta: { toolName: "submit_reading" } }, "tool", lensTools, true), true);
   // Offline blocks any non-session tool or native action even with matching prefix/name
+  assert.equal(isOwnAcpTool({ kind: "other" }, "untread:send", lensTools, true), false);
   assert.equal(isOwnAcpTool({ kind: "other" }, "sbot:send", lensTools, true), false);
-  assert.equal(isOwnAcpTool({ kind: "execute" }, "kb_read", lensTools, true), false);
-  assert.equal(isOwnAcpTool({ kind: "execute" }, "Run MCP tool kb_read", lensTools, true), false);
+  assert.equal(isOwnAcpTool({ kind: "execute" }, "lens_read", lensTools, true), false);
+  assert.equal(isOwnAcpTool({ kind: "execute" }, "Run MCP tool lens_read", lensTools, true), false);
   assert.equal(isOwnAcpTool({ kind: "fetch" }, "https://example.invalid", lensTools, true), false);
   // Normal session still allows prefixed own tools
+  assert.equal(isOwnAcpTool({ kind: "other" }, "untread:submit_report", new Set(["submit_report"]), false), true);
   assert.equal(isOwnAcpTool({ kind: "other" }, "sbot:submit_report", new Set(["submit_report"]), false), true);
   assert.equal(isOwnAcpTool({ kind: "execute" }, "rm -rf build", new Set(["submit_report"]), false), false);
 });
 
-test("#116 agy adapter: normal task asks permission; offline lens passes --include-default-customizations=false, allows kb_read/submit_reading, hard-denies others without cards", async () => {
+test("#116 agy adapter: normal task asks permission; offline lens passes --include-default-customizations=false, allows lens_read/submit_reading, hard-denies others without cards", async () => {
   assert.ok(OFFLINE.has("agy"));
   const root = mkdtempSync(join(tmpdir(), "sbn-agy-"));
   const hub = new FakeHub();
@@ -142,9 +147,9 @@ test("#116 agy adapter: normal task asks permission; offline lens passes --inclu
   assert.equal(hub.hellos[0].agents[0].offline, true);
   assert.equal(hub.hellos[0].agent_probes[0].kind, "agy");
 
-  // 1) Offline lens session: appends --include-default-customizations=false, allows kb_read/submit_reading, hard-denies shell/fetch without any card
+  // 1) Offline lens session: appends --include-default-customizations=false, allows lens_read/submit_reading, hard-denies shell/fetch without any card
   const lensTools = [
-    { name: "kb_read", description: "读材料", schema: { type: "object" } },
+    { name: "lens_read", description: "读材料", schema: { type: "object" } },
     { name: "submit_reading", description: "交回看法", schema: { type: "object" } },
   ];
   const offOpen = await hub.request("POST", "/node/v1/sessions", {
@@ -154,10 +159,10 @@ test("#116 agy adapter: normal task asks permission; offline lens passes --inclu
   await until(() => hub.ended("t10"), 10_000, "t10 turn_end");
   assert.equal(hub.permissions.length, 0, "offline mode must NEVER open an approval card");
   const offText = hub.ev("t10").filter((e) => e.k === "text").map((e: any) => e.delta).join("");
-  assert.match(offText, /o1=ao/, "Run MCP tool kb_read allowed");
-  assert.match(offText, /o2=ao/, "mcp_sbot_submit_reading allowed");
+  assert.match(offText, /o1=ao/, "Run MCP tool lens_read allowed");
+  assert.match(offText, /o2=ao/, "mcp_untread_submit_reading allowed");
   assert.match(offText, /o3=ro/, "rm -rf / hard-rejected");
-  assert.match(offText, /o4=ro/, "execute spoofed as kb_read hard-rejected");
+  assert.match(offText, /o4=ro/, "execute spoofed as lens_read hard-rejected");
   assert.match(offText, /o5=ro/, "web fetch hard-rejected");
   const logAfterOffline = existsSync(fakeLog) ? readFileSync(fakeLog, "utf8") : "";
   assert.match(logAfterOffline, /--include-default-customizations=false/);

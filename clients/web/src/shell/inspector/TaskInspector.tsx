@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { actions, conn, store } from '../../conn/client.ts'
+import { formatTaskStepLabel } from '../../../../shared/src/chat/tool-names.ts'
 import { pullBlob } from '../../../../shared/src/html/pull.ts'
 import { isComposingKey } from '../../../../shared/src/render/ime.ts'
 import { classifyLink } from '../../../../shared/src/render/links.ts'
@@ -414,12 +415,7 @@ export function TaskInspector({ id, onSelect }: { id: string; onSelect: (sel: In
           <div className="flex flex-col gap-1.5">
             {rows.slice(-15).map((r) => {
               const d = r.rec.data as Record<string, unknown>
-              const label =
-                r.entity === 'input'
-                  ? String(d.text ?? '')
-                  : r.entity === 'item'
-                    ? `${String(d.name ?? d.kind ?? '步骤')} · ${String(d.status ?? '')}`
-                    : `${r.entity} #${r.id}`
+              const label = formatTaskStepLabel(r.entity, r.id, d)
               return (
                 <div key={`${r.entity}-${r.id}`} className="px-2.5 py-1.5 rounded-[var(--r-inset)] bg-[var(--bg-subtle)]/60 text-xs text-[var(--ink-secondary)] break-words">
                   <div className="flex items-center justify-between gap-2 text-xs text-[var(--ink-tertiary)] mb-0.5">

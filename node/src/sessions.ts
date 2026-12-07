@@ -51,7 +51,7 @@ export interface SessionDeps {
   defaultCwd: string;
   /** #94: node.yaml worker_permission, for sessions the hub opens without one; absent = strict */
   workerPermission?: "strict" | "workspace-auto";
-  /** the `sbot-node mcp` program, as an agent starts it */
+  /** the `ut-node mcp` program, as an agent starts it */
   mcpCommand: { command: string; args: string[]; ctl: string };
   /** the hub's current link (undefined while it is away) */
   request(method: "POST", path: string, body: unknown, timeoutMs?: number): Promise<{ status: number; body?: unknown }>;
@@ -96,7 +96,7 @@ export class Sessions {
   #closed = false;
   /** session refs currently inside turn() to prevent concurrent #revive/startTurn races (BUG-07) */
   readonly #turnInFlight = new Set<string>();
-  /** sessions currently inside createSession/resumeSession so sbot-node mcp tools/list during handshake finds s.key */
+  /** sessions currently inside createSession/resumeSession so ut-node mcp tools/list during handshake finds s.key */
   readonly #opening = new Map<string, Sess>();
   quotas: Record<string, unknown> = {};
   draining = false;
@@ -194,8 +194,8 @@ export class Sessions {
       command: m.command,
       args: m.args,
       env: {
-        SBOT_NODE_CTL: m.ctl,
-        SBOT_NODE_MCP_KEY: s.key,
+        UT_NODE_CTL: m.ctl,
+        UT_NODE_MCP_KEY: s.key,
         ...(isElectron ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
       },
       tools: s.tools.map((t) => t.name),

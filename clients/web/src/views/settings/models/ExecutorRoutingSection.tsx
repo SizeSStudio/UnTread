@@ -103,7 +103,7 @@ export function ExecutorRoutingSection({
 
         {lensExecutor === 'codex' || lensExecutor === 'pi' ? (
           <div className="px-3 py-2 rounded-[var(--r-inset)] bg-[var(--status-pending-bg)] border border-[var(--status-warn)]/25 text-xs text-[var(--status-warn)] leading-relaxed">
-            {lensExecutor} 暂不支持断网受限模式（仅允许 kb_read / submit_reading），保存后镜头解读将保持排队；建议选择「自动」、agy 或 claude。
+            {lensExecutor} 暂不支持断网受限模式（仅允许 lens_read / submit_reading），保存后镜头解读将保持排队；建议选择「自动」、agy 或 claude。
           </div>
         ) : null}
 

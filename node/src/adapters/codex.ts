@@ -3,7 +3,7 @@
 // approvalPolicy `untrusted` (asks for anything not on its own trusted list) under strict, `on-request` under
 // workspace-auto (#94: the sandbox runs the work in the workspace, Codex asks only to step outside it — those always
 // come to me as a card; only 本任务允许同类 skips one).
-// The sbot MCP goes in thread/start's and thread/resume's `config`; ~/.codex/config.toml is left alone.
+// The untread MCP goes in thread/start's and thread/resume's `config`; ~/.codex/config.toml is left alone.
 import { normalizePlanSteps } from "../../../protocol/plan.ts";
 import { Channel, Table, errText, toMs, type AgentAdapter, type Answer, type OpenOpts } from "./types.ts";
 import { TaskPolicy, type WorkerAsk } from "./policy.ts";
@@ -11,7 +11,7 @@ import { JsonRpc, killTree, spawnAgent, type Spawned } from "./rpc.ts";
 import { looksLikeQuota, resetFromText } from "./quota.ts";
 import { dedupeExternalMcp, detectNativeMcpNames, toCodexMcpConfig, writeCapableMcpSet } from "./mcp-translate.ts";
 
-type S = { ch: Channel; pol: TaskPolicy; rpc: JsonRpc; sp: Spawned; turnId?: string; running: boolean; changes: Map<string, unknown>; resetsAt?: number; released: boolean; interrupting: boolean; end(): void };
+type S = { ch: Channel; pol: TaskPolicy; rpc: JsonRpc; sp: Spawned; turnId?: string; running: boolean; changes: Map<string, unknown>; resetsAt?: number; released: boolean; interrupting: boolean; injectedUntread: boolean; end(): void };
 
 export interface CodexOpts { bin: string; args?: string[]; model?: string }
 
@@ -86,9 +86,10 @@ export function codexAdapter(o: CodexOpts): AgentAdapter {
         writeCapableMcp: writeCapableMcpSet(ext),
       }),
       rpc, sp, running: false, changes: new Map(), released: false, interrupting: false,
+      injectedUntread: x.offline || x.injectUntreadMcp !== false,
       end: () => { sp.proc.stdin?.end(); setTimeout(() => killTree(sp.proc), 3000).unref(); },
     };
-    try { await rpc.call("initialize", { clientInfo: { name: "sbot_node", title: "sbot node", version: "1" } }); }
+    try { await rpc.call("initialize", { clientInfo: { name: "untread_node", title: "UnTread node", version: "1" } }); }
     catch (e) { killTree(sp.proc); throw new Error(`codex app-server 起不来：${errText(e)} ${sp.stderrTail().slice(-500)}`); }
     rpc.notify("initialized", {});
     return s;
@@ -111,7 +112,7 @@ export function codexAdapter(o: CodexOpts): AgentAdapter {
   const params = (x: OpenOpts) => {
     const { config: extConfig } = resolveCodexMcp(x);
     const baseConfig: Record<string, unknown> = x.offline || x.injectUntreadMcp !== false
-      ? { "mcp_servers.sbot.command": x.mcp.command, "mcp_servers.sbot.args": x.mcp.args, "mcp_servers.sbot.env": x.mcp.env }
+      ? { "mcp_servers.untread.command": x.mcp.command, "mcp_servers.untread.args": x.mcp.args, "mcp_servers.untread.env": x.mcp.env }
       : {};
     return {
       cwd: x.cwd,
@@ -147,7 +148,7 @@ export function codexAdapter(o: CodexOpts): AgentAdapter {
     }
     if (m === "mcpServer/elicitation/request") {
       // our own MCP: the hub's gate decides, the node says yes (08 P6); anyone else's goes to me like any request
-      if (p?.serverName === "sbot") return { action: "accept", content: {}, _meta: null };
+      if (s.injectedUntread && p?.serverName === "untread") return { action: "accept", content: {}, _meta: null };
       return ask(s, { tool: "mcp", name: String(p?.serverName ?? "") }, `MCP「${String(p?.serverName ?? "")}」要确认`, { tool: "mcp", server: p?.serverName, message: p?.message }, { action: "accept", content: {}, _meta: null }, { action: "decline", content: null, _meta: null });
     }
     if (m === "item/tool/requestUserInput") {

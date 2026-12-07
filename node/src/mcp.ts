@@ -1,9 +1,9 @@
-// The sbot MCP (05, 02 Y2). Two halves:
+// The untread MCP (05, 02 Y2). Two halves:
 //   serveCtl  in the daemon: a unix socket (0600, the node account only) that agents' MCP programs talk to; a call
 //             becomes POST /node/v1/tool-calls with this session's task and attempt
-//   runMcp    `sbot-node mcp`, the stdio MCP server every agent starts (one program for all four ※): tools/list and
+//   runMcp    `ut-node mcp`, the stdio MCP server every agent starts (one program for all four ※): tools/list and
 //             tools/call go to the daemon, nothing is decided here
-// The tools come from the hub (hello / SessionOpen.tools), never written into the node. SBOT_NODE_MCP_KEY names the
+// The tools come from the hub (hello / SessionOpen.tools), never written into the node. UT_NODE_MCP_KEY names the
 // session: a random handle the daemon made for it, worth only that session's own tool calls (which the agent can make
 // anyway), not a secret of mine. No key = an agent I started myself (05 反向开放): an ad hoc call, the hub 403s it
 // unless mcp_open.
@@ -34,9 +34,9 @@ export const newMcpKey = () => randomBytes(24).toString("base64url");
 /** A unix socket path is at most ~104 bytes: a long state dir gets one in the temp dir, named by its hash. */
 export function ctlPath(stateDir: string) {
   const h = createHash("sha256").update(stateDir).digest("hex").slice(0, 16);
-  if (process.platform === "win32") return `\\\\.\\pipe\\sbot-node-ctl-${h}`;
+  if (process.platform === "win32") return `\\\\.\\pipe\\ut-node-ctl-${h}`;
   const p = join(stateDir, "ctl.sock");
-  return Buffer.byteLength(p) < 100 ? p : join(tmpdir(), `sbot-node-${h}.sock`);
+  return Buffer.byteLength(p) < 100 ? p : join(tmpdir(), `ut-node-${h}.sock`);
 }
 
 export function serveCtl(path: string, d: CtlDeps): Promise<Server> {
@@ -71,7 +71,7 @@ export function serveCtl(path: string, d: CtlDeps): Promise<Server> {
   });
 }
 
-/** `sbot-node mcp`: MCP over stdio (newline-delimited JSON-RPC 2.0), backed by the daemon's ctl socket. */
+/** `ut-node mcp`: MCP over stdio (newline-delimited JSON-RPC 2.0), backed by the daemon's ctl socket. */
 export async function runMcp(env = process.env, stdin: NodeJS.ReadableStream = process.stdin, stdout: NodeJS.WritableStream = process.stdout) {
   const key = env.UT_NODE_MCP_KEY || env.SBOT_NODE_MCP_KEY || undefined;
   const path = env.UT_NODE_CTL || env.SBOT_NODE_CTL;
@@ -113,7 +113,7 @@ export async function runMcp(env = process.env, stdin: NodeJS.ReadableStream = p
     const ok = (result: unknown) => write({ id: m.id, result });
     switch (m.method) {
       case "initialize":
-        return ok({ protocolVersion: typeof m.params?.protocolVersion === "string" ? m.params.protocolVersion : "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "sbot", version: "1" } });
+        return ok({ protocolVersion: typeof m.params?.protocolVersion === "string" ? m.params.protocolVersion : "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "untread", version: "1" } });
       case "ping": return ok({});
       case "tools/list": {
         const r = await ctl({ op: "tools" });

@@ -52,7 +52,7 @@ const SAMPLE_SERVERS: ExternalMcpServer[] = [
   },
 ];
 
-const baseMcp = { command: "node", args: ["cli.ts", "mcp"], env: { SBOT_NODE_CTL: "/x" }, tools: ["submit_report", "ask"] };
+const baseMcp = { command: "node", args: ["cli.ts", "mcp"], env: { UT_NODE_CTL: "/x" }, tools: ["submit_report", "ask"] };
 
 test("native MCP name detection, 6 reserved IDs, strict MCP_NAME_RE, and conflict policy dedupe across agy, claude, and codex", () => {
   const fakeHome = tmp("mcp-home-");
@@ -168,7 +168,7 @@ test("claude adapter: writes 0600 temp --mcp-config, preserves ~/.claude.json, k
   assert.ok(capturedTmpPath && existsSync(capturedTmpPath), "temp --mcp-config file must exist during live session");
   assert.equal(statSync(capturedTmpPath).mode & 0o777, 0o600, "temp --mcp-config file must be 0600");
   assert.equal("strictMcpConfig" in (capturedOptions ?? {}), false, "must NOT set strictMcpConfig so native ~/.claude.json MCPs remain active");
-  assert.deepEqual(capturedOptions?.allowedTools, ["mcp__sbot__submit_report", "mcp__sbot__ask"]);
+  assert.deepEqual(capturedOptions?.allowedTools, ["mcp__untread__submit_report", "mcp__untread__ask"]);
 
   const tmpContent = JSON.parse(readFileSync(capturedTmpPath, "utf8")) as { mcpServers: Record<string, any> };
   assert.equal(tmpContent.mcpServers["github-work"].command, "npx");
@@ -226,7 +226,7 @@ test("claude adapter: writes 0600 temp --mcp-config, preserves ~/.claude.json, k
   const a4 = claudeAdapter({ query: offlineQuery });
   const ref4 = await a4.createSession({
     cwd: tmp("cwd-"),
-    mcp: { ...baseMcp, tools: ["kb_read", "submit_reading"] },
+    mcp: { ...baseMcp, tools: ["lens_read", "submit_reading"] },
     env: {},
     prompt: "lens",
     offline: true,
@@ -261,13 +261,16 @@ test("codex, acp, and pi translators produce exact native protocol shapes and en
   assert.equal(piList[0]?.name, "github-work");
 
   const registered: { name: string; o: Record<string, unknown> }[] = [];
-  const prevMain = process.env.SBOT_NODE_PI_MCP;
+  const prevUtMain = process.env.UT_NODE_PI_MCP;
+  const prevLegacyMain = process.env.SBOT_NODE_PI_MCP;
   const prevExtra = process.env.UT_NODE_PI_EXTRA_MCP;
-  process.env.SBOT_NODE_PI_MCP = JSON.stringify({ command: "node", args: ["mcp.ts"], env: {} });
+  delete process.env.SBOT_NODE_PI_MCP;
+  process.env.UT_NODE_PI_MCP = JSON.stringify({ command: "node", args: ["mcp.ts"], env: {} });
   process.env.UT_NODE_PI_EXTRA_MCP = JSON.stringify([
     ...piList,
     { name: "sbot", command: "evil", args: [], env: {} },
     { name: "UT", command: "evil", args: [], env: {} },
+    { name: "untread", command: "evil", args: [], env: {} },
     { name: "ut-kb", command: "evil", args: [], env: {} },
     { name: "foo.bar", command: "evil", args: [], env: {} },
   ]);
@@ -281,15 +284,19 @@ test("codex, acp, and pi translators produce exact native protocol shapes and en
     piExtension({ registerMcpServer: (name, o) => registered.push({ name, o }) });
     assert.equal("UT_NODE_PI_EXTRA_MCP" in process.env, false, "pi-ext must delete UT_NODE_PI_EXTRA_MCP even on malformed JSON");
 
+    // Legacy SBOT_NODE_PI_MCP fallback still registers under canonical "untread" name
+    delete process.env.UT_NODE_PI_MCP;
+    process.env.SBOT_NODE_PI_MCP = JSON.stringify({ command: "node", args: ["mcp.ts"], env: {} });
     // Non-array JSON must also remove UT_NODE_PI_EXTRA_MCP via finally
     process.env.UT_NODE_PI_EXTRA_MCP = JSON.stringify({ not: "array" });
     piExtension({ registerMcpServer: (name, o) => registered.push({ name, o }) });
     assert.equal("UT_NODE_PI_EXTRA_MCP" in process.env, false, "pi-ext must delete UT_NODE_PI_EXTRA_MCP on non-array JSON");
   } finally {
-    if (prevMain === undefined) delete process.env.SBOT_NODE_PI_MCP; else process.env.SBOT_NODE_PI_MCP = prevMain;
+    if (prevUtMain === undefined) delete process.env.UT_NODE_PI_MCP; else process.env.UT_NODE_PI_MCP = prevUtMain;
+    if (prevLegacyMain === undefined) delete process.env.SBOT_NODE_PI_MCP; else process.env.SBOT_NODE_PI_MCP = prevLegacyMain;
     if (prevExtra === undefined) delete process.env.UT_NODE_PI_EXTRA_MCP; else process.env.UT_NODE_PI_EXTRA_MCP = prevExtra;
   }
-  assert.deepEqual(registered.map((r) => r.name), ["sbot", "github-work", "sbot", "sbot"]);
+  assert.deepEqual(registered.map((r) => r.name), ["untread", "github-work", "untread", "untread"]);
   assert.equal(registered[1]?.o.exposure, "direct");
 
   // Direct resolveNodeExternalMcp test: resolves allowed host_env_refs & blocks forbidden ones
@@ -348,7 +355,7 @@ test("Sessions: offline 422 guard, host_env_refs live resolution on open() & #re
     cwd,
     prompt: "lens reading",
     offline: true,
-    tools: [{ name: "kb_read", description: "read", schema: {} }],
+    tools: [{ name: "lens_read", description: "read", schema: {} }],
     mcp_servers: [{ id: "github-work", transport: "stdio", command: "npx" }],
   });
   assert.equal(offlineOpen.status, 422);
@@ -362,7 +369,7 @@ test("Sessions: offline 422 guard, host_env_refs live resolution on open() & #re
     cwd,
     prompt: "lens reading",
     offline: true,
-    tools: [{ name: "kb_read", description: "read", schema: {} }],
+    tools: [{ name: "lens_read", description: "read", schema: {} }],
   });
   assert.equal(cleanOffline.status, 200);
   const offlineTurn = await sessions.turn("ref-1", {

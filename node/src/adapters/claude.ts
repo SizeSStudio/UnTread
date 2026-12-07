@@ -7,12 +7,12 @@
 //     approves), which would answer for me
 //   - settingSources user/project/local, but the workspace trust is never pre-recorded (P5–P8 ※): project rules and
 //     hooks only load for a workspace already trusted on this machine, so in practice only my user-level rules apply
-//   - allowedTools holds only our own mcp__sbot__* tools (a tool listed there skips canUseTool); the gate is on the hub
+//   - allowedTools holds only our own mcp__untread__* tools (a tool listed there skips canUseTool); the gate is on the hub
 //   - AskUserQuestion is caught in canUseTool and becomes an `ask`; the answers go back in updatedInput.answers
-//   - mcpServersDelivery "initialize": the sbot MCP's env (its session key) goes over stdin, never on the CLI's command
+//   - mcpServersDelivery "initialize": the untread MCP's env (its session key) goes over stdin, never on the CLI's command
 //     line where other users of the machine can read it (needs a CLI at least as new as the SDK's own: older ones stop
 //     at startup, loudly)
-// The sbot MCP is the same stdio program the other agents use ※ (05 had in-process; one implementation for all four).
+// The untread MCP is the same stdio program the other agents use ※ (05 had in-process; one implementation for all four).
 // On a Linux node with worker-exec configured, the CLI starts through it (sbot-h --host, or sbot-w sandbox).
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
@@ -150,12 +150,12 @@ export function claudeAdapter(o: ClaudeOpts = {}): AgentAdapter {
       systemPrompt: { type: "preset", preset: "claude_code" },
       permissionMode: "default",
       settingSources: ["user", "project", "local"],
-      mcpServers: { sbot: { type: "stdio", command: x.mcp.command, args: x.mcp.args, env: x.mcp.env } },
+      mcpServers: { untread: { type: "stdio", command: x.mcp.command, args: x.mcp.args, env: x.mcp.env } },
       mcpServersDelivery: "initialize",
       // External MCP servers go via a 0600 temp --mcp-config file (never argv secrets, no strictMcpConfig so ~/.claude.json stays intact).
       ...(mcpTmp ? { extraArgs: { "mcp-config": mcpTmp.filePath } } : {}),
       // External MCP tools are intentionally NOT added to allowedTools so they always flow through canUseTool / TaskPolicy.
-      allowedTools: x.mcp.tools.map((n) => `mcp__sbot__${n}`),
+      allowedTools: x.mcp.tools.map((n) => `mcp__untread__${n}`),
       canUseTool: (name: string, input: Record<string, unknown>) => canUse(s, name, input),
       stderr: () => {},   // the CLI's own log is not ours to keep (it may quote the repo)
       ...(o.workerExec && process.platform === "linux" ? { spawnClaudeCodeProcess: viaWorkerExec(o.workerExec, x.mode, (pid) => { s.pid = pid; }) } : {}),

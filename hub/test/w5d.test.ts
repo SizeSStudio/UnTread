@@ -107,7 +107,7 @@ async function lensSetup(tag: string, self = "") {
 
 // ── the lens runner ──────────────────────────────────────────────────────────────────────────────────────────────
 
-test("lens: waits for the hub's node; then one offline Claude Code task with only kb_read / submit_reading; queued → done", async () => {
+test("lens: waits for the hub's node; then one offline Claude Code task with only lens_read / submit_reading; queued → done", async () => {
   const s = await lensSetup("w5d-lens");
   try {
     const question = "这次换工作的事怎么看（虚构）";
@@ -140,28 +140,34 @@ test("lens: waits for the hub's node; then one offline Claude Code task with onl
     const open = s.fake.opens()[0]!.body;
     assert.equal(open.offline, true, "opened offline (node adapters/offline.ts)");
     assert.equal(open.agent, "claude");
-    assert.deepEqual(open.tools.map((t: { name: string }) => t.name), ["kb_read", "submit_reading"], "only the lens's two tools, no sbot MCP");
-    assert.ok(!JSON.stringify(open).includes(question), "the question is only behind kb_read, not in the session open");
+    assert.deepEqual(open.tools.map((t: { name: string }) => t.name), ["lens_read", "submit_reading"], "only the lens's two tools, no kb_read or sbot MCP");
+    assert.ok(!JSON.stringify(open).includes("kb_read"), "new lens runs must never emit kb_read");
+    assert.ok(!JSON.stringify(open).includes("mcp_sbot_"), "new lens runs must never emit mcp_sbot_");
+    assert.ok(!JSON.stringify(open).includes(question), "the question is only behind lens_read, not in the session open");
     assert.equal(s.reading(id).status, "running");
     assert.deepEqual(s.made, ["liuyao:cast"], "the script cast before the session");
     const task = s.taskFor()!.id;
-    assert.ok(!String(s.db.one<any>("SELECT goal FROM tasks WHERE id = ?", task)!.goal).includes(question));
+    const goal = String(s.db.one<any>("SELECT goal FROM tasks WHERE id = ?", task)!.goal);
+    assert.ok(!goal.includes(question));
+    assert.ok(goal.includes("lens_read") && !goal.includes("kb_read"), "task goal references lens_read only");
 
-    // kb_read: the list, job.md, the cast, a bad path; an unknown tool
-    const list = (await s.fake.tool(task, "c1", "kb_read", {})).body as any;
+    // lens_read: the list, job.md, the cast, a bad path; legacy kb_read rejected as unknown tool
+    const list = (await s.fake.tool(task, "c1", "lens_read", {})).body as any;
     assert.match(list.text, /job\.md/); assert.match(list.text, /cast\.txt/); assert.match(list.text, /lens-notes\.md/);
     assert.ok(!/self\.yaml/.test(list.text), "六爻 needs no birth data: none in the material");
-    const job = (await s.fake.tool(task, "c2", "kb_read", { path: "job.md" })).body as any;
+    const job = (await s.fake.tool(task, "c2", "lens_read", { path: "job.md" })).body as any;
     assert.ok(job.text.includes(question)); assert.match(job.text, /cast\.txt/); assert.match(job.text, /没有 shell/);
-    assert.match(((await s.fake.tool(task, "c3", "kb_read", { path: "./cast.txt" })).body as any).text, /地天泰/);
-    // the material stays behind kb_read: no copy of an answer is kept in kv for a retry
-    assert.equal(s.db.one<any>("SELECT count(*) AS n FROM kv WHERE k LIKE ?", `task.tc:${task}:%`)!.n, 0, "kb_read answers aren't cached");
-    assert.equal(((await s.fake.tool(task, "c4", "kb_read", { path: "../../etc/passwd" })).body as any).is_error, true);
+    assert.ok(job.text.includes("lens_read") && !job.text.includes("kb_read"), "job.md preface references lens_read only");
+    assert.match(((await s.fake.tool(task, "c3", "lens_read", { path: "./cast.txt" })).body as any).text, /地天泰/);
+    // the material stays behind lens_read: no copy of an answer is kept in kv for a retry
+    assert.equal(s.db.one<any>("SELECT count(*) AS n FROM kv WHERE k LIKE ?", `task.tc:${task}:%`)!.n, 0, "lens_read answers aren't cached");
+    assert.equal(((await s.fake.tool(task, "c4", "lens_read", { path: "../../etc/passwd" })).body as any).is_error, true);
+    assert.equal(((await s.fake.tool(task, "c4b", "kb_read", {})).body as any).is_error, true, "legacy kb_read is not exposed on new runs");
     assert.equal(((await s.fake.tool(task, "c5", "Bash", { command: "id" })).body as any).is_error, true);
     assert.equal(((await s.fake.tool(task, "c6", "submit_reading", { reading: "太短" })).body as any).is_error, true);
 
     // a message from the agent never lands in the lane
-    await s.fake.events(task, [{ k: "message", item: "m1", text: `我看到问题是：${question}` }, { k: "tool_start", item: "c2", name: "kb_read", args: { path: "job.md" } }]);
+    await s.fake.events(task, [{ k: "message", item: "m1", text: `我看到问题是：${question}` }, { k: "tool_start", item: "c2", name: "lens_read", args: { path: "job.md" } }]);
     const sub = { reading: "泰卦九二动，眼下的变动有人帮衬，宜包容，不宜急于求成（虚构的看法）。", notice: ["留意谈条件时别一口答应"], claims: [{ claim: "两周内会有一次面谈", revisit_at: "2026-12-12" }] };
     const r1 = (await s.fake.tool(task, "c7", "submit_reading", sub)).body as any;
     assert.match(r1.text, /收到/);
@@ -169,7 +175,7 @@ test("lens: waits for the hub's node; then one offline Claude Code task with onl
     // the same call again (a node retry): the stored answer, not a second booking
     assert.deepEqual((await s.fake.tool(task, "c7", "submit_reading", sub)).body, r1);
     // a later call after the end
-    assert.equal(((await s.fake.tool(task, "c8", "kb_read", {})).body as any).is_error, true);
+    assert.equal(((await s.fake.tool(task, "c8", "lens_read", {})).body as any).is_error, true);
     await s.fake.events(task, [{ k: "turn_end", stop: "done" }]);
 
     const r = s.reading(id);
@@ -192,9 +198,9 @@ test("lens: 紫微本命 with (fictional) birth data — self.yaml in the materi
     const id = requestReading({ lens: "ziwei", method: "natal", question: "今年适合换城市吗（虚构）", requestedBy: "owner" });
     await until(() => s.fake.opens().length === 1);
     const task = s.taskFor()!.id;
-    const list = ((await s.fake.tool(task, "k1", "kb_read", {})).body as any).text as string;
+    const list = ((await s.fake.tool(task, "k1", "lens_read", {})).body as any).text as string;
     assert.match(list, /self\.yaml/); assert.match(list, /charts\/chart\.json/);
-    assert.match(((await s.fake.tool(task, "k2", "kb_read", { path: "self.yaml" })).body as any).text, /chart_input/);
+    assert.match(((await s.fake.tool(task, "k2", "lens_read", { path: "self.yaml" })).body as any).text, /chart_input/);
     // the model can't smuggle a file into the frozen chart: keep_files isn't in submit_reading's schema, and is ignored
     await s.fake.tool(task, "k3", "submit_reading", { reading: "命宫虚构星坐守，今年动中有成，换城市宜先探路再定（虚构的看法）。", keep_files: { "evil.md": "x" } });
     await until(() => s.reading(id).status === "done");
@@ -213,7 +219,7 @@ test("lens: the session ends without an answer → the reading fails (owner-aske
     const id = requestReading({ lens: "ziwei", method: "zhanbu", question: "这周的合作能谈成吗（虚构）", requestedBy: "owner" });
     await until(() => s.fake.opens().length === 1);
     const task = s.taskFor()!.id;
-    assert.match(((await s.fake.tool(task, "z1", "kb_read", {})).body as any).text, /event\/chart\.txt/);
+    assert.match(((await s.fake.tool(task, "z1", "lens_read", {})).body as any).text, /event\/chart\.txt/);
     await s.fake.events(task, [{ k: "turn_end", stop: "done" }]);
     await until(() => s.reading(id).status === "failed");
     assert.match(s.reading(id).error, /没交回看法/);
@@ -285,10 +291,10 @@ test("#116 lens multi-executor: agy auto/explicit selection, fallback, probe rea
     const open = s.fake.opens()[0]!.body;
     assert.equal(open.agent, "agy", "lens task dispatched to agy");
     assert.equal(open.offline, true, "lens task opened in restricted offline mode");
-    assert.deepEqual(open.tools.map((t: { name: string }) => t.name), ["kb_read", "submit_reading"]);
+    assert.deepEqual(open.tools.map((t: { name: string }) => t.name), ["lens_read", "submit_reading"]);
 
     const task = s.taskFor()!.id;
-    const jobText = ((await s.fake.tool(task, "a1", "kb_read", { path: "job.md" })).body as any).text as string;
+    const jobText = ((await s.fake.tool(task, "a1", "lens_read", { path: "job.md" })).body as any).text as string;
     assert.match(jobText, /2026-12-03/);
     assert.match(jobText, /每日一卦 · 周易精读/);
     assert.match(jobText, /今日周易小课/);

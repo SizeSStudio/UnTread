@@ -10,6 +10,7 @@ import type { Item, Task } from '../../../../protocol/api/entities.ts'
 import { normalizePlanSteps } from '../../../../protocol/plan.ts'
 import { actions, conn, store, useConn, useHubPresence, writes } from '../conn/client.ts'
 import { refOf } from '../conn/actions.ts'
+import { friendlyToolName } from '../../../shared/src/chat/tool-names.ts'
 import { toolFileRefs, type LocalFileRef } from '../../../shared/src/files/refs.ts'
 import { LocalPicture } from '../files/LocalPicture.tsx'
 import { FileOriginCtx, fileHref, paramsOfBlob, paramsOfRef, useFileOrigin, type FileOrigin } from '../files/open.ts'
@@ -153,7 +154,7 @@ function ToolRow({ d, live, defaultOpen = false, nested = false }: { d: Item; li
       <Pressable onPress={() => setOpen((v) => !v)} accessibilityRole="button" accessibilityState={{ expanded: open }} hitSlop={8} className="flex-row items-center gap-2">
         <View className={`w-1.5 h-1.5 rounded-full ${running ? 'bg-accent' : failed ? 'bg-destructive' : 'bg-success'}`} />
         <Text className="text-muted-foreground text-xs font-medium flex-1">
-          {open ? '▾' : '▸'} 工具 · {d.name ?? '执行'}{running ? '（运行中…）' : failed ? '（出错）' : ''}{d.truncated ? ' · 已截断' : ''}
+          {open ? '▾' : '▸'} 工具 · {(d.name ? friendlyToolName(d.name) : '') || '执行'}{running ? '（运行中…）' : failed ? '（出错）' : ''}{d.truncated ? ' · 已截断' : ''}
         </Text>
       </Pressable>
       <ToolFiles refs={fileRefs} />
@@ -298,7 +299,7 @@ function LiveRow({ l }: { l: Live }) {
       <Column>
         <View className="my-1 rounded-xl border border-border bg-secondary/70 px-3 py-2 flex-row items-center gap-2">
           <View className="w-1.5 h-1.5 rounded-full bg-accent" />
-          <Text className="text-muted-foreground text-xs">正在执行 {l.tool}…</Text>
+          <Text className="text-muted-foreground text-xs">正在执行 {friendlyToolName(l.tool) || '工具'}…</Text>
         </View>
       </Column>
     )

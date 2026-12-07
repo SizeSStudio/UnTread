@@ -1,7 +1,7 @@
 // pi: `pi --mode rpc` 1.6.1, JSONL (05, 08 P7). One process per session; session_ref is the session file
 // (get_state's sessionFile), resumed with `--session <file>`. pi has no permission requests: reported as
 // `permissions: false`, nothing pretends to ask (§办3.2). No `--mcp-config`: the node's extension (pi-ext.ts, `-e`)
-// registers the sbot MCP from SBOT_NODE_PI_MCP. `--no-approve`: project-local files of the repo are not loaded, the
+// registers the untread MCP from UT_NODE_PI_MCP. `--no-approve`: project-local files of the repo are not loaded, the
 // same reason Claude Code's workspace trust is not pre-recorded (P5–P8 ※).
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
@@ -70,7 +70,7 @@ export function piAdapter(o: PiOpts): AgentAdapter {
     const env: Record<string, string> = {
       ...x.env,
       ...(x.offline || x.injectUntreadMcp !== false
-        ? { SBOT_NODE_PI_MCP: JSON.stringify({ command: x.mcp.command, args: x.mcp.args, env: x.mcp.env }) }
+        ? { UT_NODE_PI_MCP: JSON.stringify({ command: x.mcp.command, args: x.mcp.args, env: x.mcp.env }) }
         : {}),
       ...(ext.length ? { UT_NODE_PI_EXTRA_MCP: JSON.stringify(ext) } : {}),
     };

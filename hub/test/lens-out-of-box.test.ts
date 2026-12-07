@@ -451,12 +451,12 @@ test("offline LLM priority: ready local node runs built-in Bazi chart + injects 
 
     await until(() => fake.opens().length === 1);
     const taskId = db.one<{ id: string }>("SELECT t.id FROM tasks t JOIN kv ON kv.k = 'task.profile:' || t.id WHERE kv.v = 'lens' ORDER BY t.ts DESC LIMIT 1")!.id;
-    const listText = ((await fake.tool(taskId, "b1", "kb_read", {})).body as any).text as string;
+    const listText = ((await fake.tool(taskId, "b1", "lens_read", {})).body as any).text as string;
     assert.match(listText, /charts\/chart\.txt/);
     assert.match(listText, /charts\/chart\.json/);
     assert.match(listText, /skills\/bazi-builtin\/GUIDE\.md/);
 
-    const guideText = ((await fake.tool(taskId, "b2", "kb_read", { path: "skills/bazi-builtin/GUIDE.md" })).body as any).text as string;
+    const guideText = ((await fake.tool(taskId, "b2", "lens_read", { path: "skills/bazi-builtin/GUIDE.md" })).body as any).text as string;
     assert.match(guideText, /八字（四柱命理）内置方法指引/);
 
     await fake.tool(taskId, "b3", "submit_reading", {
