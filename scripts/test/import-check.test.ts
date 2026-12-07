@@ -22,6 +22,7 @@ test("allowed directions", () => {
   assert.deepEqual(probs("kb/src/x.ts", `import type { KbScope } from "../../protocol/node/kb.ts";`), []);
   assert.deepEqual(probs("node/src/x.ts", `import { openKb } from "../../kb/src/index.ts";`), []);
   assert.deepEqual(probs("hub/src/kb/local-transport.ts", `import { dispatchKbTool, getKbStatus } from "../../../kb/src/dispatch.ts"; import { loadKbConfig } from "../../../kb/src/config.ts";`), []);
+  assert.deepEqual(probs("hub/src/api/kb-docs.ts", `import { createReadOnlyBlobStore } from "../../../kb/src/vault/read.ts"; import type { BlobReadOpts } from "../../../kb/src/vault/types.ts";`), []);
   assert.deepEqual(probs("hub/src/runner/agy-acp.ts", `import { AcpRpcClient, buildAgyChildEnv } from "../../../executors/acp-wire.ts";`), []);
   assert.deepEqual(probs("node/src/adapters/acp.ts", `import { AcpRpcClient, isOwnAcpToolTitle } from "../../../executors/acp-wire.ts";`), []);
   assert.deepEqual(probs("scripts/x.ts", `import { buildAgyChildEnv } from "../executors/acp-wire.ts";`), []);
@@ -60,6 +61,9 @@ test("forbidden directions", () => {
   assert.match(probs("hub/src/x.ts", `import a from "../../kb/src/index.ts";`)[0]!, /only import read-only kb modules/);
   assert.match(probs("hub/src/x.ts", `import a from "../../kb/src/db.ts";`)[0]!, /only import read-only kb modules/);
   assert.match(probs("hub/src/x.ts", `import a from "../../kb/src/ingest.ts";`)[0]!, /only import read-only kb modules/);
+  assert.match(probs("hub/src/x.ts", `import a from "../../kb/src/vault/store.ts";`)[0]!, /only import read-only kb modules.*vault\/read, vault\/types/);
+  assert.match(probs("hub/src/x.ts", `import a from "../../kb/src/vault/ingest-hook.ts";`)[0]!, /only import read-only kb modules/);
+  assert.match(probs("hub/src/x.ts", `import a from "../../kb/src/curation/override.ts";`)[0]!, /only import read-only kb modules/);
   assert.match(probs("hub/src/x.ts", `import a from "@ut/kb";`)[0]!, /only import read-only kb modules/);
   assert.match(probs("kb/src/x.ts", `import a from "../../hub/src/a.ts";`)[0]!, /kb\/ must not import hub\//);
   assert.match(probs("node/x.ts", `import a from "@ut/hub";`)[0]!, /must not import hub/);

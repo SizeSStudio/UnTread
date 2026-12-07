@@ -382,7 +382,7 @@ describe("kb 5 primitives, anti-laundering, privacy scope, dispatch & wiki-view"
       const privChunk = readChunk(opened.db, "art:test-personal:private-journal.md", undefined, "work_only");
       assert.equal(privChunk.fullDocTokens, 0);
 
-      // 5. dispatchKbTool enforces ceiling scope (cannot widen from work_only -> owner!) and covers all 10 KB_TOOLS
+      // 5. dispatchKbTool enforces ceiling scope (cannot widen from work_only -> owner!) and covers all 11 KB_TOOLS
       const attemptWiden = dispatchKbTool(
         opened.db,
         "kb_search",
@@ -404,6 +404,7 @@ describe("kb 5 primitives, anti-laundering, privacy scope, dispatch & wiki-view"
         ["kb_claims", { topic: "SQLite" }],
         ["kb_people", {}],
         ["kb_views", {}],
+        ["kb_evidence_bundle", { entity_id: "ent:repo:alpha-app" }],
       ];
       assert.equal(toolCalls.length, KB_TOOLS.length);
       for (const [toolName, args] of toolCalls) {

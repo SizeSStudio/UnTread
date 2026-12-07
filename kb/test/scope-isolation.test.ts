@@ -291,8 +291,8 @@ function assertNoForbiddenStrings(label: string, payload: string, forbidden: rea
   }
 }
 
-describe("kb privacy scope isolation across all 10 read-only tools", () => {
-  it("work_only blocks every personal/study/private/DM doc, chunk, claim, event, view, entity, and person across all 10 KB_TOOLS", () => {
+describe("kb privacy scope isolation across all 11 read-only tools", () => {
+  it("work_only blocks every personal/study/private/DM doc, chunk, claim, event, view, entity, and person across all 11 KB_TOOLS", () => {
     const db = openDb(":memory:");
     try {
       const ids = seedMultiTierDb(db);
@@ -321,9 +321,11 @@ describe("kb privacy scope isolation across all 10 read-only tools", () => {
         { tool: "kb_people", args: {}, label: "kb_people(all)" },
         { tool: "kb_people", args: { query: "Morgan" }, label: "kb_people(private query)" },
         { tool: "kb_views", args: {}, label: "kb_views(all)" },
+        { tool: "kb_evidence_bundle", args: { entity_id: "ent:repo:helios" }, label: "kb_evidence_bundle(work)" },
+        { tool: "kb_evidence_bundle", args: { entity_id: "ent:proj:sanctuary" }, label: "kb_evidence_bundle(private)" },
       ];
 
-      // Ensure all 10 tools in KB_TOOLS are tested
+      // Ensure all 11 tools in KB_TOOLS are tested
       const testedTools = new Set(calls.map((c) => c.tool));
       assert.deepEqual([...testedTools].sort(), [...KB_TOOLS].sort());
 

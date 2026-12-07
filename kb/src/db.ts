@@ -418,7 +418,7 @@ export function initSchema(db: DatabaseSync): void {
       updated_at TEXT NOT NULL DEFAULT ''
     );
 
-    -- Primitive 2: Incremental Federated Artifacts (with content sha256 dedup)
+    -- Primitive 2: Incremental Federated Artifacts (with content sha256 dedup, Wave 1 curation & Vault metadata)
     CREATE TABLE IF NOT EXISTS artifacts(
       id TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
@@ -438,7 +438,27 @@ export function initSchema(db: DatabaseSync): void {
       content_sha256 TEXT NOT NULL DEFAULT '',
       duplicate_of TEXT,
       last_seen_run TEXT NOT NULL DEFAULT '',
-      sensitivity TEXT NOT NULL DEFAULT 'standard'
+      sensitivity TEXT NOT NULL DEFAULT 'standard',
+      doc_class TEXT NOT NULL DEFAULT 'research_ref',
+      doc_class_confidence REAL NOT NULL DEFAULT 1.0,
+      entity_confidence REAL NOT NULL DEFAULT 1.0,
+      classification_source TEXT NOT NULL DEFAULT 'l2_rule',
+      classification_reason TEXT NOT NULL DEFAULT '',
+      inbox_state TEXT NOT NULL DEFAULT 'none',
+      doc_family_id TEXT NOT NULL DEFAULT '',
+      version_rank TEXT NOT NULL DEFAULT '{}',
+      version_label TEXT NOT NULL DEFAULT '',
+      lifecycle_status TEXT NOT NULL DEFAULT 'canonical',
+      lifecycle_source TEXT NOT NULL DEFAULT 'auto',
+      superseded_by TEXT,
+      blob_key TEXT NOT NULL DEFAULT '',
+      blob_sha256 TEXT NOT NULL DEFAULT '',
+      blob_encoding TEXT NOT NULL DEFAULT 'identity',
+      blob_bytes INTEGER NOT NULL DEFAULT 0,
+      original_bytes INTEGER NOT NULL DEFAULT 0,
+      blob_mime TEXT NOT NULL DEFAULT '',
+      vault_status TEXT NOT NULL DEFAULT 'none',
+      origin_node TEXT NOT NULL DEFAULT 'local'
     );
     CREATE INDEX IF NOT EXISTS idx_artifacts_domain ON artifacts(domain);
     CREATE INDEX IF NOT EXISTS idx_artifacts_entity ON artifacts(entity_id);
@@ -547,7 +567,7 @@ export function initSchema(db: DatabaseSync): void {
       cached_at INTEGER NOT NULL DEFAULT 0
     );
 
-    -- Persistent Human Overrides (writeback from Console / MCP; governs search, entity routing, claims)
+    -- Persistent Human Overrides (writeback from Console / MCP; governs search, entity routing, claims, curation)
     CREATE TABLE IF NOT EXISTS human_overrides(
       target_key TEXT PRIMARY KEY,
       target_kind TEXT NOT NULL,
@@ -556,7 +576,96 @@ export function initSchema(db: DatabaseSync): void {
       reassign_domain TEXT,
       claim_status TEXT,
       note TEXT NOT NULL DEFAULT '',
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      reassign_doc_class TEXT,
+      override_lifecycle TEXT,
+      pin_canonical INTEGER NOT NULL DEFAULT 0,
+      rule_pattern TEXT,
+      rule_match_field TEXT
+    );
+
+    -- Wave 1: In-place revision history per artifact (capped at 20 unpinned rows in SQLite; Vault blobs stay immutable)
+    CREATE TABLE IF NOT EXISTS artifact_versions(
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      artifact_id TEXT NOT NULL,
+      version_no INTEGER NOT NULL,
+      blob_key TEXT NOT NULL,
+      blob_sha256 TEXT NOT NULL,
+      blob_encoding TEXT NOT NULL DEFAULT 'identity',
+      blob_bytes INTEGER NOT NULL DEFAULT 0,
+      original_bytes INTEGER NOT NULL DEFAULT 0,
+      mtime INTEGER NOT NULL DEFAULT 0,
+      title TEXT NOT NULL DEFAULT '',
+      parse_note TEXT NOT NULL DEFAULT '',
+      pinned INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      UNIQUE(artifact_id, blob_sha256)
+    );
+    CREATE INDEX IF NOT EXISTS idx_artver_art ON artifact_versions(artifact_id, version_no DESC);
+    CREATE INDEX IF NOT EXISTS idx_artver_sha ON artifact_versions(blob_sha256);
+
+    -- Wave 1: Materialized document relation graph (family, cross-format export, people, repos, wikilinks)
+    CREATE TABLE IF NOT EXISTS doc_relations(
+      src_id TEXT NOT NULL,
+      dst_id TEXT NOT NULL,
+      rel_type TEXT NOT NULL,
+      weight REAL NOT NULL DEFAULT 1.0,
+      meta_json TEXT NOT NULL DEFAULT '{}',
+      updated_at TEXT NOT NULL DEFAULT '',
+      PRIMARY KEY (src_id, dst_id, rel_type)
+    );
+    CREATE INDEX IF NOT EXISTS idx_docrel_dst ON doc_relations(dst_id, rel_type);
+    CREATE INDEX IF NOT EXISTS idx_docrel_src_type ON doc_relations(src_id, rel_type);
+
+    -- Wave 1: Deterministic L3 LLM classification cache
+    CREATE TABLE IF NOT EXISTS doc_classification_cache(
+      cache_key TEXT PRIMARY KEY,
+      content_sha256 TEXT NOT NULL,
+      taxonomy_version TEXT NOT NULL,
+      model TEXT NOT NULL DEFAULT '',
+      entity_id TEXT,
+      doc_class TEXT NOT NULL,
+      confidence REAL NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      raw_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_cls_cache_sha ON doc_classification_cache(content_sha256);
+
+    -- Wave 1/2: Dirty entity queue driving incremental Layer 1 Wiki compilation
+    CREATE TABLE IF NOT EXISTS dirty_entities(
+      entity_id TEXT PRIMARY KEY,
+      domain TEXT NOT NULL,
+      reason TEXT NOT NULL DEFAULT '',
+      dirty_since TEXT NOT NULL,
+      last_touch_at TEXT NOT NULL,
+      change_count INTEGER NOT NULL DEFAULT 1,
+      last_compiled_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_dirty_domain ON dirty_entities(domain, last_touch_at DESC);
+
+    -- Wave 1: Offline/transient Vault upload retry queue
+    CREATE TABLE IF NOT EXISTS vault_upload_queue(
+      blob_key TEXT PRIMARY KEY,
+      artifact_id TEXT NOT NULL,
+      source_path TEXT NOT NULL,
+      is_spool INTEGER NOT NULL DEFAULT 0,
+      original_sha256 TEXT NOT NULL,
+      encoding TEXT NOT NULL,
+      sensitivity TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_retry_at INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_vault_q_retry ON vault_upload_queue(next_retry_at);
+
+    -- Wave 3: Idempotent edge-to-authority delta sync batch log
+    CREATE TABLE IF NOT EXISTS kb_delta_log(
+      batch_id TEXT PRIMARY KEY,
+      origin_node TEXT NOT NULL,
+      item_count INTEGER NOT NULL DEFAULT 0,
+      applied_at TEXT NOT NULL
     );
 
     -- Persistent MCP / Node KB query observation & telemetry log
@@ -602,6 +711,35 @@ export function initSchema(db: DatabaseSync): void {
   ensureCol("parse_cache", "text_gz", "text_gz BLOB");
   ensureCol("parse_cache", "cached_at", "cached_at INTEGER NOT NULL DEFAULT 0");
 
+  // Wave 1 additive columns on artifacts (idempotent migration for existing DBs)
+  ensureCol("artifacts", "doc_class", "doc_class TEXT NOT NULL DEFAULT 'research_ref'");
+  ensureCol("artifacts", "doc_class_confidence", "doc_class_confidence REAL NOT NULL DEFAULT 1.0");
+  ensureCol("artifacts", "entity_confidence", "entity_confidence REAL NOT NULL DEFAULT 1.0");
+  ensureCol("artifacts", "classification_source", "classification_source TEXT NOT NULL DEFAULT 'l2_rule'");
+  ensureCol("artifacts", "classification_reason", "classification_reason TEXT NOT NULL DEFAULT ''");
+  ensureCol("artifacts", "inbox_state", "inbox_state TEXT NOT NULL DEFAULT 'none'");
+  ensureCol("artifacts", "doc_family_id", "doc_family_id TEXT NOT NULL DEFAULT ''");
+  ensureCol("artifacts", "version_rank", "version_rank TEXT NOT NULL DEFAULT '{}'");
+  ensureCol("artifacts", "version_label", "version_label TEXT NOT NULL DEFAULT ''");
+  ensureCol("artifacts", "lifecycle_status", "lifecycle_status TEXT NOT NULL DEFAULT 'canonical'");
+  ensureCol("artifacts", "lifecycle_source", "lifecycle_source TEXT NOT NULL DEFAULT 'auto'");
+  ensureCol("artifacts", "superseded_by", "superseded_by TEXT");
+  ensureCol("artifacts", "blob_key", "blob_key TEXT NOT NULL DEFAULT ''");
+  ensureCol("artifacts", "blob_sha256", "blob_sha256 TEXT NOT NULL DEFAULT ''");
+  ensureCol("artifacts", "blob_encoding", "blob_encoding TEXT NOT NULL DEFAULT 'identity'");
+  ensureCol("artifacts", "blob_bytes", "blob_bytes INTEGER NOT NULL DEFAULT 0");
+  ensureCol("artifacts", "original_bytes", "original_bytes INTEGER NOT NULL DEFAULT 0");
+  ensureCol("artifacts", "blob_mime", "blob_mime TEXT NOT NULL DEFAULT ''");
+  ensureCol("artifacts", "vault_status", "vault_status TEXT NOT NULL DEFAULT 'none'");
+  ensureCol("artifacts", "origin_node", "origin_node TEXT NOT NULL DEFAULT 'local'");
+
+  // Wave 1 additive columns on human_overrides
+  ensureCol("human_overrides", "reassign_doc_class", "reassign_doc_class TEXT");
+  ensureCol("human_overrides", "override_lifecycle", "override_lifecycle TEXT");
+  ensureCol("human_overrides", "pin_canonical", "pin_canonical INTEGER NOT NULL DEFAULT 0");
+  ensureCol("human_overrides", "rule_pattern", "rule_pattern TEXT");
+  ensureCol("human_overrides", "rule_match_field", "rule_match_field TEXT");
+
   // Migrate legacy content-bearing chunks_fts to contentless_delete=1 FTS5
   const ftsRow = db
     .prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_fts'")
@@ -643,6 +781,13 @@ export function initSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_views_source ON views(source_artifact);
     CREATE INDEX IF NOT EXISTS idx_events_artifact ON events(artifact_id);
     CREATE INDEX IF NOT EXISTS idx_artifacts_mount ON artifacts(mount_id);
+    CREATE INDEX IF NOT EXISTS idx_artifacts_lifecycle ON artifacts(lifecycle_status);
+    CREATE INDEX IF NOT EXISTS idx_artifacts_family ON artifacts(doc_family_id);
+    CREATE INDEX IF NOT EXISTS idx_artifacts_class ON artifacts(doc_class);
+    CREATE INDEX IF NOT EXISTS idx_artifacts_inbox ON artifacts(inbox_state) WHERE inbox_state = 'pending';
+    CREATE INDEX IF NOT EXISTS idx_artifacts_entity_life ON artifacts(entity_id, lifecycle_status, doc_class, mtime DESC);
+    CREATE INDEX IF NOT EXISTS idx_artifacts_blob_sha ON artifacts(blob_sha256) WHERE blob_sha256 != '';
+    CREATE INDEX IF NOT EXISTS idx_artifacts_origin ON artifacts(origin_node, last_seen_run);
   `);
 }
 
@@ -810,6 +955,12 @@ export function deleteArtifactAndChunks(db: DatabaseSync, artifactId: string): v
   }
   db.prepare("DELETE FROM chunks WHERE artifact_id = ?").run(artifactId);
   db.prepare("DELETE FROM graph_edges WHERE src = ? OR dst = ?").run(artifactId, artifactId);
+  try {
+    db.prepare("DELETE FROM doc_relations WHERE src_id = ? OR dst_id = ?").run(artifactId, artifactId);
+    db.prepare("DELETE FROM vault_upload_queue WHERE artifact_id = ?").run(artifactId);
+  } catch {
+    // ignore on minimal schemas without Wave 1 tables
+  }
   db.prepare("DELETE FROM artifacts WHERE id = ?").run(artifactId);
 }
 

@@ -269,7 +269,7 @@ describe("kb incremental runIngest, deduplication, parse_cache & compactDb consi
 });
 
 describe("kb read-only concurrent queries & fault tolerance (empty DB, missing tables, malformed config)", () => {
-  it("supports concurrent read-only handles (readOnly: true + PRAGMA query_only = ON) across getKbStatus & all 10 tools without writing mcp_calls", async () => {
+  it("supports concurrent read-only handles (readOnly: true + PRAGMA query_only = ON) across getKbStatus & all 11 tools without writing mcp_calls", async () => {
     const { docsDir, cfgPath, dbPath, mcpLogPath } = buildFixture("kb-ro-conc-");
 
     writeFileSync(
@@ -294,6 +294,7 @@ describe("kb read-only concurrent queries & fault tolerance (empty DB, missing t
       ["kb_claims", { topic: "并发只读" }],
       ["kb_people", {}],
       ["kb_views", {}],
+      ["kb_evidence_bundle", { entity_id: "ent:org:polaris" }],
     ];
     assert.equal(toolCalls.length, KB_TOOLS.length);
 
@@ -374,7 +375,9 @@ describe("kb read-only concurrent queries & fault tolerance (empty DB, missing t
                 ? { artifact_id: "art:none" }
                 : tool === "kb_claims"
                   ? { topic: "none" }
-                  : {},
+                  : tool === "kb_evidence_bundle"
+                    ? { entity_id: "ent:none" }
+                    : {},
           { scope: "work_only", readOnly: true },
         );
         assert.equal(res.ok, true, `empty DB ${tool} should not crash: ${res.error}`);

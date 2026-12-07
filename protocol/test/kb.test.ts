@@ -6,7 +6,7 @@ import { MemoryKbStatusRes } from "../api/itself.ts";
 import { ROUTES, SCHEMAS } from "../schemas.ts";
 
 test("KB_TOOLS & KB_SCOPES contracts validate cleanly and reject unknown tools/scopes", () => {
-  assert.equal(KB_TOOLS.length, 10);
+  assert.equal(KB_TOOLS.length, 11);
   assert.deepEqual([...KB_SCOPES], ["owner", "non_sensitive", "work_only"]);
 
   for (const tool of KB_TOOLS) {
