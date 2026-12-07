@@ -1,4 +1,4 @@
-appId: app.sbot.client
+appId: com.untread.client
 # E7-2 输入"你好"发送 → 消息出现，测试台的流式回复完整显示
 name: E7-2-message
 ---

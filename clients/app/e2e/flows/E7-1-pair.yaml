@@ -1,4 +1,4 @@
-appId: app.sbot.client
+appId: com.untread.client
 # E7-1 打开配对链接 → 进入主对话，显示已连接
 name: E7-1-pair
 ---

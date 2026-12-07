@@ -1,4 +1,4 @@
-appId: app.sbot.client
+appId: com.untread.client
 # E7-6 飞书卡上「在 App 里打开」(S7-M3)：深链 untread://item/approval:<id> → 进入那张卡（等你页的同一张）；
 # 没配对的设备打开同一个链接 → 落到配对页。Maestro 的 openLink 在安卓上就是
 # `adb shell am start -a android.intent.action.VIEW -d <link>`，和点飞书卡上的按钮一样，交给系统按 scheme 唤起。

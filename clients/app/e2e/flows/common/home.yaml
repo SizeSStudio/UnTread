@@ -1,6 +1,6 @@
 # Back to the main chat (the 对话 tab) from wherever the previous flow left the app. Not hideKeyboard: with no
 # keyboard up it presses Back, which closes the app; the flows that type put the keyboard away themselves.
-appId: app.sbot.client
+appId: com.untread.client
 ---
 - launchApp:
     stopApp: false

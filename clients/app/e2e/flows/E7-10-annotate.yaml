@@ -1,4 +1,4 @@
-appId: app.sbot.client
+appId: com.untread.client
 # E7-10 批注回任务：任务时间线里点开 md → 「批注」→ 点一段引用 → 写批注发送 → 作为我的插话发回这个任务，
 # 测试台的节点收到的插话里有文件、引用和批注。
 name: E7-10-annotate

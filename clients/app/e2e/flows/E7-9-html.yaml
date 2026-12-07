@@ -1,4 +1,4 @@
-appId: app.sbot.client
+appId: com.untread.client
 # E7-9 看文件·html：点工具调用行的「查看 page.html」→ App 内 WebView 打开，页面脚本运行；关掉再开，
 # localStorage 还在（按文件固定的源）。「用浏览器打开」按钮在。
 name: E7-9-html
