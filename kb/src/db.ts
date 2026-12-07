@@ -947,7 +947,9 @@ export function deleteArtifactAndChunks(db: DatabaseSync, artifactId: string): v
   const cids = db.prepare("SELECT cid FROM chunks WHERE artifact_id = ?").all(artifactId) as unknown as {
     cid: number;
   }[];
+  // FTS5 contentless_delete=1 shadow rows (`chunks_fts_data`) use 64-bit segment IDs > Number.MAX_SAFE_INTEGER.
   const delFts = db.prepare("DELETE FROM chunks_fts WHERE rowid = ?");
+  delFts.setReadBigInts(true);
   const delVec = db.prepare("DELETE FROM chunk_vectors WHERE cid = ?");
   for (const r of cids) {
     delFts.run(r.cid);
