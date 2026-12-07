@@ -24,7 +24,7 @@ const ONLINE_ENV_ALLOWLIST = [
 ] as const;
 
 // Core sovereignty and API credential prefixes/names that online plugins must NEVER receive, even via allowEnv.
-const FORBIDDEN_ONLINE_ENV_RE =
+export const FORBIDDEN_ONLINE_ENV_RE =
   /^(?:ANTHROPIC_|OPENAI_|GEMINI_|GOOGLE_|DEEPSEEK_|ARK_|DASHSCOPE_|MOONSHOT_|MINIMAX_|XAI_|OPENROUTER_|FEISHU_|LARK_APP_|SBOT_|UT_|FCM_|AWS_|AZURE_|GCP_|GH_TOKEN$|GITHUB_TOKEN$|GITLAB_TOKEN$|GLAB_TOKEN$|RELAY_TOKEN$|CLAUDE_CODE_OAUTH_TOKEN$)/i;
 
 const VALID_ENV_NAME_RE = /^[A-Z][A-Z0-9_]{1,63}$/;
@@ -163,6 +163,106 @@ export interface FetchedOnlineSource {
   res?: OnlinePluginRunResult;
 }
 
+const SNAPSHOT_CORE_KEYS = new Set([
+  "id",
+  "kind",
+  "title",
+  "link",
+  "rev",
+  "ts",
+  "people",
+  "summary",
+  "text",
+  "raw_meta",
+]);
+
+function canonicalizeJsonValue(val: unknown): unknown {
+  if (Array.isArray(val)) return val.map(canonicalizeJsonValue);
+  if (val && typeof val === "object") {
+    const out: Record<string, unknown> = {};
+    const keys = Object.keys(val as Record<string, unknown>).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const k of keys) {
+      const v = (val as Record<string, unknown>)[k];
+      if (v !== undefined) out[k] = canonicalizeJsonValue(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+export interface OnlineSnapshotPayload {
+  schema: "ut-online-snapshot/1";
+  source: string;
+  id: string;
+  kind: ArtifactKind;
+  title: string;
+  link: string;
+  rev: unknown;
+  ts: number;
+  people: string[];
+  summary: string;
+  text: string;
+  raw_meta: Record<string, unknown>;
+}
+
+/** Build the deterministic canonical JSON snapshot for an online source record (Wave 1-A Vault archival). */
+export function buildOnlineSnapshotPayload(
+  sourceId: string,
+  item: Record<string, unknown>,
+  kind: ArtifactKind,
+): OnlineSnapshotPayload {
+  const extraMeta: Record<string, unknown> =
+    item.raw_meta && typeof item.raw_meta === "object" && !Array.isArray(item.raw_meta)
+      ? { ...(item.raw_meta as Record<string, unknown>) }
+      : {};
+  for (const [k, v] of Object.entries(item)) {
+    if (!SNAPSHOT_CORE_KEYS.has(k) && v !== undefined) {
+      extraMeta[k] = v;
+    }
+  }
+  const tsRaw = Number(item.ts);
+  return {
+    schema: "ut-online-snapshot/1",
+    source: sourceId,
+    id: String(item.id),
+    kind,
+    title: String(item.title),
+    link: String(item.link ?? ""),
+    rev: item.rev ?? null,
+    ts: Number.isFinite(tsRaw) ? tsRaw : 0,
+    people: Array.isArray(item.people) ? item.people.map(String) : [],
+    summary: String(item.summary ?? ""),
+    text: String(item.text ?? item.summary ?? item.title),
+    raw_meta: canonicalizeJsonValue(extraMeta) as Record<string, unknown>,
+  };
+}
+
+/** Serialize an online record as deterministic UTF-8 canonical JSON so identical snapshots yield stable SHA-256. */
+export function serializeOnlineSnapshot(
+  sourceId: string,
+  item: Record<string, unknown>,
+  kind: ArtifactKind,
+): string {
+  return JSON.stringify(buildOnlineSnapshotPayload(sourceId, item, kind));
+}
+
+/** Parse valid non-empty JSONL items from an online plugin's stdout. */
+export function parseOnlinePluginItems(stdout: string): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = [];
+  for (const line of (stdout || "").split("\n")) {
+    if (!line.trim()) continue;
+    let it: Record<string, unknown>;
+    try {
+      it = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (!it || typeof it !== "object" || !it.id || !it.title) continue;
+    out.push(it);
+  }
+  return out;
+}
+
 /**
  * Fetch all enabled online source plugins asynchronously without touching SQLite or holding any transaction.
  */
@@ -171,7 +271,7 @@ export async function fetchOnlineSources(
   rootDir: string,
   opts: IngestOptions,
 ): Promise<FetchedOnlineSource[]> {
-  if (opts.skipOnline) return [];
+  if (opts.skipOnline || cfg.sync?.mode === "edge") return [];
   const fetched: FetchedOnlineSource[] = [];
   for (const src of cfg.onlineSources ?? []) {
     const ts0 = performance.now();
@@ -243,8 +343,9 @@ export function applyOnlineSources(ctx: IngestContext, fetched: FetchedOnlineSou
   const { defaultWorkDomain, defaultWorkEntityId } = ctx.routing;
   const { upsertView, insertEvent } = ctx.st;
 
-  if (opts.skipOnline) {
-    // Do NOT add online:* scopes to completedScopes -> existing online artifacts remain untouched without dirty writes.
+  if (opts.skipOnline || ctx.cfg.sync?.mode === "edge") {
+    // Do NOT add online:* scopes to completedScopes and never mark allOnlineSucceeded=true
+    // so existing online artifacts and auto-discovered online collaborator people remain untouched.
     ctx.allOnlineSucceeded = false;
     return;
   }

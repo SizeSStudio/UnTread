@@ -2,7 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { KbConfig, LoadedKbConfig } from "./types.ts";
+import type { KbConfig, LoadedKbConfig, VaultConfig } from "./types.ts";
+import { MAX_ORIGINAL_BYTES } from "./vault/types.ts";
 
 export const KB_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -64,7 +65,7 @@ export function resolveKbConfigPath(explicit?: string, env: NodeJS.ProcessEnv = 
   return null;
 }
 
-function normalizeConfig(raw: KbConfig, configDir: string, kbRoot: string): KbConfig {
+export function normalizeConfig(raw: KbConfig, configDir: string, kbRoot: string = KB_ROOT): KbConfig {
   const dbPath = resolveConfigPathField(raw.dbPath || "./data/kb.sqlite", configDir);
   const snapshotHtmlPath = resolveConfigPathField(
     raw.snapshotHtmlPath || "./data/inspector-snapshot.html",
@@ -76,10 +77,47 @@ function normalizeConfig(raw: KbConfig, configDir: string, kbRoot: string): KbCo
     ? resolveConfigPathField(raw.ocrBinaryPath, configDir)
     : join(dirname(dbPath), "vision-ocr");
 
-  const onlineSources = (raw.onlineSources ?? []).map((src) => ({
+  let onlineSources = (raw.onlineSources ?? []).map((src) => ({
     ...src,
     script: resolvePluginScriptPath(src.script, configDir, kbRoot),
   }));
+
+  // Zero-Overlap Config Lock (KB-03): edge nodes MUST NEVER invoke online source plugins.
+  if (raw.sync?.mode === "edge") {
+    const strippedEnabled = onlineSources.filter((s) => s.enabled);
+    if (strippedEnabled.length > 0) {
+      console.error(
+        `[kb-config] sync.mode="edge" unconditionally disables onlineSources; stripped ${strippedEnabled.length} enabled source(s): ${strippedEnabled.map((s) => s.id).join(", ")}`,
+      );
+    }
+    onlineSources = [];
+  }
+
+  let vault: VaultConfig | undefined;
+  if (raw.vault) {
+    vault = {
+      ...raw.vault,
+      localDir: raw.vault.localDir
+        ? resolveConfigPathField(raw.vault.localDir, configDir)
+        : join(dirname(dbPath), "vault"),
+      spoolDir: raw.vault.spoolDir
+        ? resolveConfigPathField(raw.vault.spoolDir, configDir)
+        : join(dirname(dbPath), "vault-spool"),
+      ...(raw.vault.personalKeyFile
+        ? { personalKeyFile: resolveConfigPathField(raw.vault.personalKeyFile, configDir) }
+        : {}),
+      maxOriginalBytes: Number(raw.vault.maxOriginalBytes ?? MAX_ORIGINAL_BYTES),
+    };
+  }
+
+  const sync = raw.sync
+    ? {
+        ...raw.sync,
+        ...(raw.sync.outboxDbPath
+          ? { outboxDbPath: resolveConfigPathField(raw.sync.outboxDbPath, configDir) }
+          : {}),
+      }
+    : undefined;
 
   return {
     ...raw,
@@ -89,12 +127,14 @@ function normalizeConfig(raw: KbConfig, configDir: string, kbRoot: string): KbCo
     wikiViewDir,
     ocrBinaryPath,
     sessionLookbackDays: Number(raw.sessionLookbackDays ?? 30),
-    maxFileBytes: Number(raw.maxFileBytes ?? 35_000_000),
+    maxFileBytes: Number(raw.maxFileBytes ?? MAX_ORIGINAL_BYTES),
     excludePatterns: raw.excludePatterns ?? [],
     repoRoots: raw.repoRoots ?? [],
     wikiMounts: raw.wikiMounts ?? [],
     agentLogSources: raw.agentLogSources ?? [],
     onlineSources,
+    ...(vault ? { vault } : {}),
+    ...(sync ? { sync } : {}),
   };
 }
 
