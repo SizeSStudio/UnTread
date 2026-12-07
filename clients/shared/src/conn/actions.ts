@@ -1,6 +1,7 @@
 // Every write the screens make, typed, with the optimistic patches of the routes WRITES marks optimistic (protocol/
 // api/write.ts, push.ts, devices.ts). Plain TS on top of Writes, so tests run it against a fake connection.
-import type { Approval, Input, Thread } from "../../../../protocol/api/entities.ts";
+import type { Approval, Input, Project, Thread } from "../../../../protocol/api/entities.ts";
+import type { CreateProjectReq, PatchProjectReq } from "../../../../protocol/api/projects.ts";
 import type { DecideReq, MessageAttachmentReq, ThreadCreateReq, ThreadPatchReq } from "../../../../protocol/api/write.ts";
 import type { PresenceReq, Read } from "../../../../protocol/api/push.ts";
 import type { TaskStart } from "../../../../protocol/api/tasks.ts";
@@ -32,18 +33,45 @@ export function makeActions(w: Writes, store: Store, me: () => string | null, no
   };
 
   return {
+    // ── projects (PD-08 M1 #307) ───────────────────────────────────────────────────────────────────────────
+    createProject(req: CreateProjectReq): Promise<WriteResult> {
+      return w.write({ method: "POST", path: "/api/v1/projects", body: req, target: "projects" });
+    },
+    patchProject(id: string, patch: PatchProjectReq): Promise<WriteResult> {
+      return w.write({
+        method: "PATCH", path: `/api/v1/projects/${enc(id)}`, body: patch, target: refOf("project", id),
+        patches: () => [{
+          entity: "project", id,
+          fn: (b) => (b ? { ...(b as Project), ...patch, updated_at: now() } : b),
+        }],
+      });
+    },
+    archiveProject(id: string): Promise<WriteResult> {
+      return w.write({
+        method: "POST", path: `/api/v1/projects/${enc(id)}/archive`, body: {}, target: refOf("project", id),
+        patches: () => [{
+          entity: "project", id,
+          fn: (b) => (b ? { ...(b as Project), status: "archived", updated_at: now() } : b),
+        }],
+      });
+    },
+
     // ── threads ─────────────────────────────────────────────────────────────────────────────────────────────
     /** A general thread; shown at once as `op:<id>` until the hub's row is in. */
     createThread(req: ThreadCreateReq): Promise<WriteResult> {
+      const inheritedDomain = req.domain
+        ?? (req.project_id ? store.get("project", req.project_id)?.data.domain : undefined)
+        ?? "work";
       return w.write({
         method: "POST", path: "/api/v1/threads", body: req, target: "threads",
         patches: (op) => [{
           entity: "thread", id: `op:${op}`,
           fn: (): Thread => ({
-            id: `op:${op}`, lane: `console:t:op:${op}`, kind: req.matter_id ? "matter" : "general", domain: req.domain ?? "work",
+            id: `op:${op}`, lane: `console:t:op:${op}`, kind: req.matter_id ? "matter" : "general", domain: inheritedDomain,
             title: req.title ?? null, matter_id: req.matter_id ?? null, task_id: null, status: "open", pinned: false,
             created_at: now(), last_item_at: null,
             ...(req.specialist_id ? { specialist_id: req.specialist_id } : { specialist_id: null }),
+            project_id: req.project_id ?? null,
           }),
         }],
       });

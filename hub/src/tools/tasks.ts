@@ -16,6 +16,7 @@ import { resolveSpecialistInstructions } from "../config/specialists.ts";
 import type { Db, Row } from "../db/db.ts";
 import { extractTaskSummary, formatTaskDuration } from "../tasks/engine-finish.ts";
 import { parseWatchState, type ExternalWatchSpec, type TaskWatchState } from "../tasks/watcher.ts";
+import { canSeePersonalProject } from "../api/project-routes.ts";
 import { privacyCol, seesPersonal, type TurnContext } from "../turn.ts";
 import { redact } from "./redact.ts";
 import { registerTool, toolNamed, type SpecialistRunMeta, type TaskNodeView, type TaskToolEngine, type ToolCtx } from "./registry.ts";
@@ -109,6 +110,7 @@ export function registerTaskTools(): void {
       node: z.string().max(100).optional().describe("指定执行节点 ID（默认本机 local）"),
       agent: z.string().max(100).optional().describe("指定执行器（如 agy / claude / codex / pi；默认按配置自动选择）"),
       matter_id: z.number().int().positive().optional().describe("关联事项 ID（省略时自动继承当前对话绑定的 matter_id）"),
+      project_id: z.string().trim().min(1).max(100).optional().describe("关联项目 ID（省略时自动继承当前对话绑定的 project_id 及项目默认工作目录/节点/执行器）"),
       permission: z.enum(["strict", "workspace-auto"]).optional().describe("可选任务权限策略；不填沿用节点默认策略，绝不主动放宽"),
       specialist: z.string().trim().min(1).max(64).optional().describe("可选：点将已启用的专项幕僚 ID（如 compliance-auditor），自动注入角色规范、只读约束、默认执行器与 MCP 白名单"),
       parent_id: z.string().trim().min(1).max(100).optional().describe("可选：父任务 ID（建立任务树层级，子任务自动继承父任务依赖）"),
@@ -172,6 +174,7 @@ export function registerTaskTools(): void {
       }
 
       const allowPersonalMatter = canPersonal && specMeta?.domain !== "work";
+      const allowPersonalProject = canSeePersonalProject(ctx.col, ctx.lane, specMeta?.domain);
       let matterId: number | undefined = args.matter_id;
       if (matterId !== undefined) {
         const m = ctx.db.one<{ id: number; domain: string | null }>("SELECT id, domain FROM matters WHERE id = ?", matterId);
@@ -194,6 +197,37 @@ export function registerTaskTools(): void {
         }
       }
 
+      let projectId: string | undefined = args.project_id;
+      let projectName: string | undefined;
+      if (projectId !== undefined) {
+        const prj = ctx.db.one<{ id: string; name: string; domain: string; status: string }>(
+          "SELECT id, name, domain, status FROM projects WHERE id = ?",
+          projectId,
+        );
+        if (!prj) throw new Error(`没有找到项目 ${projectId}`);
+        if (prj.status === "archived") throw new Error(`项目「${prj.name}」已归档，不能派发新任务`);
+        if (prj.domain === "personal" && !allowPersonalProject) {
+          throw new Error(
+            specMeta?.domain === "work"
+              ? `专项幕僚「${specMeta.name}」属于工作域，不可关联私人项目「${prj.name}」（§读5.1）`
+              : `当前是共享场所或飞书群，不可将后台任务关联到私人项目「${prj.name}」（§读5.1）`,
+          );
+        }
+        projectName = prj.name;
+      } else {
+        const th = ctx.db.one<{ project_id: string | null }>("SELECT project_id FROM threads WHERE lane = ?", ctx.lane);
+        if (th?.project_id) {
+          const prj = ctx.db.one<{ id: string; name: string; domain: string; status: string }>(
+            "SELECT id, name, domain, status FROM projects WHERE id = ?",
+            th.project_id,
+          );
+          if (prj && prj.status === "active" && (prj.domain !== "personal" || allowPersonalProject)) {
+            projectId = prj.id;
+            projectName = prj.name;
+          }
+        }
+      }
+
       const row = engine.start({
         goal: args.goal,
         ...(finalContext !== undefined ? { context: finalContext } : {}),
@@ -201,6 +235,7 @@ export function registerTaskTools(): void {
         ...(args.node !== undefined ? { node: args.node } : {}),
         ...(chosenAgent !== undefined ? { agent: chosenAgent } : {}),
         ...(matterId !== undefined ? { matter_id: matterId } : {}),
+        ...(projectId !== undefined ? { project_id: projectId } : {}),
         ...(chosenPermission !== undefined ? { permission: chosenPermission } : {}),
         ...(specMeta ? { specialist: specMeta } : {}),
         ...(args.parent_id !== undefined ? { parent_id: args.parent_id } : {}),
@@ -231,6 +266,7 @@ export function registerTaskTools(): void {
         ...(args.depends_on?.length ? [`- 前置依赖：${args.depends_on.map((d) => `${d.task_id}(${d.require_done ? "done" : "in_review"})`).join("、")}`] : []),
         ...(row.base_branch ? [`- 基线分支：${String(row.base_branch)}`] : []),
         ...(row.room_id ? [`- 作战室：${String(row.room_id)}`] : []),
+        ...(row.project_id ? [`- 关联项目：${projectName ? `${projectName} (${String(row.project_id)})` : String(row.project_id)}`] : []),
         ...(row.matter_id != null ? [`- 关联事项：#${Number(row.matter_id)}`] : []),
         `- 回告会话：${ctx.lane}`,
         `任务已在后台异步启动，无需轮询等待；完工或失败会自动回告本对话，可立即回复用户并继续讨论。`,
@@ -258,6 +294,7 @@ export function registerTaskTools(): void {
       const limit = args.limit ?? 15;
       const status = args.status ?? "all";
       const privateAllowed = privacyCol(ctx.col, ctx.lane) === "typed" && ctx.specialist?.domain !== "work";
+      const privateProjectAllowed = canSeePersonalProject(ctx.col, ctx.lane, ctx.specialist?.domain);
       const now = Date.now();
 
       const where: string[] = [
@@ -268,6 +305,11 @@ export function registerTaskTools(): void {
       if (!privateAllowed) {
         where.push(
           "(tasks.matter_id IS NULL OR NOT EXISTS (SELECT 1 FROM matters m WHERE m.id = tasks.matter_id AND m.domain = 'personal'))",
+        );
+      }
+      if (!privateProjectAllowed) {
+        where.push(
+          "(tasks.project_id IS NULL OR NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id AND p.domain = 'personal'))",
         );
       }
 
@@ -317,6 +359,7 @@ export function registerTaskTools(): void {
           `  目标：${goal}`,
         ];
         if (r.repo) lines.push(`  仓库：${redact(String(r.repo))}`);
+        if (r.project_id) lines.push(`  项目：${String(r.project_id)}`);
         if (r.matter_id != null) lines.push(`  事项：#${Number(r.matter_id)}`);
         if (r.parent_id) lines.push(`  父任务：${String(r.parent_id)}`);
         const deps = ctx.db.all<{ depends_on_task_id: string; require_done: number }>(
@@ -453,12 +496,19 @@ export function registerTaskTools(): void {
       depends_on: z.array(TaskDep).max(50).optional(),
       base_branch: z.string().max(200).nullable().optional(),
       room_id: z.string().max(100).nullable().optional(),
+      project_id: z.string().trim().min(1).max(100).nullable().optional(),
       comment: z.string().trim().min(1).max(20_000).optional().describe("评审意见或补充备注"),
       wake_worker: z.boolean().optional().describe("是否唤醒 Worker 执行；仅留备注时默认 false，changes_requested 时默认 true"),
     }),
     async exec(args, ctx) {
       const engine = engineOf(ctx);
       assertNotLensTask(ctx.db, args.task_id);
+      if (args.project_id) {
+        const prj = ctx.db.one<{ name: string; domain: string }>("SELECT name, domain FROM projects WHERE id = ?", args.project_id);
+        if (prj?.domain === "personal" && !canSeePersonalProject(ctx.col, ctx.lane, ctx.specialist?.domain)) {
+          throw new Error(`当前是共享场所或飞书群，不可将后台任务关联到私人项目「${prj.name}」（§读5.1）`);
+        }
+      }
       if (typeof engine.patchTask !== "function") {
         throw new Error("当前任务引擎不支持 task_patch");
       }

@@ -57,7 +57,7 @@ test("arch-scan produces real codebase metrics and clean self-contained HTML", (
     const snap = scanArchitecture(REPO, tmp);
     assert.ok(snap.totals.activeSrcFiles > 50, "expected active source files");
     assert.ok(snap.totals.apiRoutes > 50, "expected real API routes");
-    assert.equal(snap.totals.sqlTables, 84, "expected 84 regular SQLite tables (v1 57 + v2 1 + v3 1 + v6 6 + kb 19)");
+    assert.equal(snap.totals.sqlTables, 85, "expected 85 regular SQLite tables (v1 57 + v2 1 + v3 1 + v6 6 + v8 1 + kb 19)");
     assert.equal(snap.totals.ftsTables, 3, "expected 3 FTS5 virtual tables (messages_fts, pages_fts, chunks_fts)");
     assert.equal(snap.totals.importViolations, 0, "expected clean import-check");
 
@@ -73,12 +73,18 @@ test("arch-scan produces real codebase metrics and clean self-contained HTML", (
     assert.equal(actionTraces.kind, "table");
     assert.equal(actionTraces.domain, "运行、会话与配置");
 
+    const projectsTbl = snap.tables.find((t) => t.name === "projects");
+    assert.ok(projectsTbl, "expected hub/src/db/v8.sql table projects");
+    assert.equal(projectsTbl.file, "hub/src/db/v8.sql");
+    assert.equal(projectsTbl.kind, "table");
+    assert.equal(projectsTbl.domain, "运行、会话与配置");
+
     const ftsNames = snap.tables.filter((t) => t.kind === "fts5").map((t) => t.name).sort();
     assert.deepEqual(ftsNames, ["chunks_fts", "messages_fts", "pages_fts"]);
 
     const hubSub = snap.architecture.subsystems.find((s) => s.id === "hub");
     const kbSub = snap.architecture.subsystems.find((s) => s.id === "kb");
-    assert.equal(hubSub?.sqlTables, 65, "expected 65 regular hub tables");
+    assert.equal(hubSub?.sqlTables, 66, "expected 66 regular hub tables");
     assert.equal(kbSub?.sqlTables, 19, "expected 19 regular kb tables");
 
     assert.deepEqual(snap.notes[0]?.missingFiles, ["does/not/exist.ts"]);

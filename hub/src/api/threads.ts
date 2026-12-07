@@ -20,17 +20,45 @@ export function threadSpec(lane: string): Spec | null {
 
 export const newThreadId = (now = Date.now()) => `th_${now.toString(36)}${randomBytes(2).toString("hex")}`;
 
+export interface TouchThreadOpts {
+  /** PD-08 (#307): bind newly created (or uncategorized) thread to a Project container. */
+  project_id?: string | null;
+  /** Optional domain override (e.g. narrow a task thread to `personal` when bound to a personal Project). */
+  domain?: "work" | "personal";
+}
+
 /** The lane's thread exists and its last_item_at is at least `ts`. Call it inside the write's tx(). */
-export function touchThread(db: Db, lane: string | null | undefined, ts: number): void {
+export function touchThread(db: Db, lane: string | null | undefined, ts: number, opts?: TouchThreadOpts): void {
   if (!lane) return;
   const spec = threadSpec(lane);
   if (!spec) return;
   const t = Math.round(ts);
-  const cur = db.one<{ id: string; last_item_at: number | null }>("SELECT id, last_item_at FROM threads WHERE lane = ?", lane);
+  const cur = db.one<{ id: string; last_item_at: number | null; project_id: string | null; domain: string }>(
+    "SELECT id, last_item_at, project_id, domain FROM threads WHERE lane = ?",
+    lane,
+  );
   if (cur) {
-    if (cur.last_item_at === null || cur.last_item_at < t) db.run("UPDATE threads SET last_item_at = ? WHERE id = ?", t, cur.id);
+    const sets: string[] = [];
+    const args: (string | number | null)[] = [];
+    if (cur.last_item_at === null || cur.last_item_at < t) {
+      sets.push("last_item_at = ?");
+      args.push(t);
+    }
+    if (opts?.project_id && cur.project_id === null) {
+      sets.push("project_id = ?");
+      args.push(opts.project_id);
+    }
+    if (opts?.domain === "personal" && cur.domain !== "personal") {
+      sets.push("domain = ?");
+      args.push("personal");
+    }
+    if (sets.length > 0) db.run(`UPDATE threads SET ${sets.join(", ")} WHERE id = ?`, ...args, cur.id);
     return;
   }
-  db.run("INSERT INTO threads(id, lane, kind, domain, task_id, created_at, last_item_at) VALUES (?,?,?,?,?,?,?)",
-    spec.id ?? newThreadId(t), lane, spec.kind, spec.domain, spec.task_id ?? null, t, t);
+  const domain = opts?.domain ?? spec.domain;
+  const projectId = opts?.project_id ?? null;
+  db.run(
+    "INSERT INTO threads(id, lane, kind, domain, task_id, project_id, created_at, last_item_at) VALUES (?,?,?,?,?,?,?,?)",
+    spec.id ?? newThreadId(t), lane, spec.kind, domain, spec.task_id ?? null, projectId, t, t,
+  );
 }

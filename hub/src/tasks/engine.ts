@@ -17,6 +17,7 @@ import type { SpecialistRunMeta } from "../tools/registry.ts";
 import { ingest } from "../inbox.ts";
 import { itemStart } from "../items.ts";
 import { touchThread } from "../api/threads.ts";
+import { isFeishuGroupOrSharedLane } from "../api/project-routes.ts";
 import { voidTaskCards } from "../approvals.ts";
 import { redact } from "../tools/redact.ts";
 import { log } from "../log.ts";
@@ -127,10 +128,72 @@ export class TaskEngine {
   start(o: TaskStart & { device_id?: string; profile?: string; origin_turn?: TurnContext; specialist?: SpecialistRunMeta; room_mentions?: string[] }): Row {
     const { db, nodes } = this.#ctx.d;
     if (o.profile && !this.#ctx.profiles.has(o.profile)) throw new TaskError(400, `没有这种任务：${o.profile}`);
-    const node = o.node ?? nodes.defaultNode();
+
+    // PD-08 M1 (#307): resolve explicit or inherited Project container and optional defaults (never overrides explicit args).
+    type ProjectDefaultsRow = {
+      id: string;
+      domain: string;
+      status: string;
+      workspace_path: string | null;
+      node_id: string | null;
+      default_executor: string | null;
+    };
+    const originIsFeishuShared = Boolean(o.origin_lane && isFeishuGroupOrSharedLane(o.origin_lane));
+    const allowPersonalProject = !originIsFeishuShared && o.specialist?.domain !== "work";
+    let projectRow: ProjectDefaultsRow | undefined;
+    if (o.project_id !== undefined) {
+      if (o.project_id !== null) {
+        const found = db.one<ProjectDefaultsRow>(
+          "SELECT id, domain, status, workspace_path, node_id, default_executor FROM projects WHERE id = ?",
+          o.project_id,
+        );
+        if (!found) throw new TaskError(404, "没有找到对应项目");
+        if (found.status === "archived") throw new TaskError(409, "该项目已归档，不能派发新任务");
+        if (found.domain === "personal" && !allowPersonalProject) {
+          throw new TaskError(
+            409,
+            o.specialist?.domain === "work"
+              ? `工作域专项幕僚「${o.specialist.name}」不可关联私人项目（§读5.1）`
+              : "飞书群或共享会话不可关联私人项目（§读5.1）",
+          );
+        }
+        projectRow = found;
+      }
+    } else {
+      let inheritedId: string | null = null;
+      if (o.origin_lane) {
+        const th = db.one<{ project_id: string | null }>("SELECT project_id FROM threads WHERE lane = ?", o.origin_lane);
+        if (th?.project_id) inheritedId = String(th.project_id);
+      }
+      if (!inheritedId && o.parent_id) {
+        const parent = db.one<{ project_id: string | null }>("SELECT project_id FROM tasks WHERE id = ?", o.parent_id);
+        if (parent?.project_id) inheritedId = String(parent.project_id);
+      }
+      if (inheritedId) {
+        const found = db.one<ProjectDefaultsRow>(
+          "SELECT id, domain, status, workspace_path, node_id, default_executor FROM projects WHERE id = ?",
+          inheritedId,
+        );
+        if (found && found.status === "active" && (found.domain !== "personal" || allowPersonalProject)) {
+          projectRow = found;
+        }
+      }
+    }
+
+    const projectId = projectRow?.id ?? null;
+    const projectNode = projectRow?.node_id && nodes.known(projectRow.node_id) ? projectRow.node_id : undefined;
+    const node = o.node ?? projectNode ?? nodes.defaultNode();
     if (o.node && !nodes.known(o.node)) throw new TaskError(404, "没有这台节点");
+    const effectiveRepo = o.repo ?? projectRow?.workspace_path ?? undefined;
+    const effectiveCwd = o.cwd ?? effectiveRepo ?? null;
     const hello = nodes.online(node) && nodes.acceptsWork(node) ? nodes.helloOf(node) : undefined;
-    const picked = resolveWorkerAgent(o.agent, hello);
+    const projectExec = projectRow?.default_executor?.trim();
+    let picked = resolveWorkerAgent(o.agent, hello);
+    if (!o.agent && projectExec && projectExec !== "auto") {
+      const fromProject = resolveWorkerAgent(projectExec, hello);
+      // Use Project default_executor when valid/offline; gracefully fall back to global resolution if unavailable on online node.
+      if (!fromProject.error) picked = fromProject;
+    }
     if (hello && picked.error) {
       recordTrace(db, {
         trace_id: `task:rejected:${Date.now()}`,
@@ -141,7 +204,7 @@ export class TaskEngine {
         summary: `任务派发被拒：执行器不可用（${o.agent ?? "auto"} @ ${nodes.name(node)}）`,
         blocker_reason: picked.error,
         action_hint: "settings:models",
-        detail: { node, requested_agent: o.agent ?? null, repo: o.repo ?? null },
+        detail: { node, requested_agent: o.agent ?? null, repo: effectiveRepo ?? null },
       });
       throw new TaskError(422, picked.error);
     }
@@ -189,10 +252,10 @@ export class TaskEngine {
         }
       }
       db.run(
-        `INSERT INTO tasks(id, origin_lane, origin_turn_json, goal, context, status, repo, node, agent, workdir, mode, matter_id, parent_id, base_branch, room_id, ts)
-         VALUES (?,?,?,?,?, 'queued', ?,?,?,?,?,?,?,?,?,?)`,
-        id, o.origin_lane ?? null, originTurnJson, redact(o.goal), o.context != null ? redact(o.context) : null, o.repo ?? null, node, agent,
-        o.cwd ?? o.repo ?? null, o.mode ?? null, matterId, o.parent_id ?? null, o.base_branch ?? null, o.room_id ?? null, now,
+        `INSERT INTO tasks(id, origin_lane, origin_turn_json, goal, context, status, repo, node, agent, workdir, mode, matter_id, parent_id, base_branch, room_id, project_id, ts)
+         VALUES (?,?,?,?,?, 'queued', ?,?,?,?,?,?,?,?,?,?,?)`,
+        id, o.origin_lane ?? null, originTurnJson, redact(o.goal), o.context != null ? redact(o.context) : null, effectiveRepo ?? null, node, agent,
+        effectiveCwd, o.mode ?? null, matterId, o.parent_id ?? null, o.base_branch ?? null, o.room_id ?? null, projectId, now,
       );
 
       if (o.depends_on?.length) {
@@ -225,7 +288,10 @@ export class TaskEngine {
       if (o.room_mentions?.length) {
         db.kvSet(`task.room_mentions:${id}`, JSON.stringify(o.room_mentions));
       }
-      touchThread(db, lane(id), now);
+      touchThread(db, lane(id), now, {
+        project_id: projectId,
+        ...(projectRow?.domain === "personal" ? { domain: "personal" as const } : {}),
+      });
 
       const graph = loadTaskGraph(db);
       const gate = graph.gate(id);
@@ -244,7 +310,7 @@ export class TaskEngine {
           summary: `任务 ${id} 已入队，等待前置依赖完成（${blocking.join("、")}）`,
           blocker_reason: `等待前置依赖：${blocking.join("、")}`,
           refs: [`task:${id}`, ...blocking.map((b) => `task:${b}`)],
-          detail: { node, agent, repo: o.repo ?? null, waiting_on: blocking, parent_id: o.parent_id ?? null },
+          detail: { node, agent, repo: effectiveRepo ?? null, project_id: projectId, waiting_on: blocking, parent_id: o.parent_id ?? null },
           ts: now,
         });
       } else {
@@ -259,7 +325,7 @@ export class TaskEngine {
           summary: `任务 ${id} 已入队（${nodes.name(node)} · ${agent ?? "自动选择"}）：${redact(o.goal).slice(0, 80)}`,
           blocker_reason: `等待节点「${nodes.name(node)}」开启执行会话`,
           refs: [`task:${id}`],
-          detail: { node, agent, repo: o.repo ?? null, profile: o.profile ?? null },
+          detail: { node, agent, repo: effectiveRepo ?? null, project_id: projectId, profile: o.profile ?? null },
           ts: now,
         });
       }
@@ -292,6 +358,19 @@ export class TaskEngine {
         });
       } catch (err) {
         throw new TaskError(400, errText(err));
+      }
+    }
+
+    if (patch.project_id !== undefined && patch.project_id !== null) {
+      const prj = db.one<{ id: string; domain: string; status: string }>(
+        "SELECT id, domain, status FROM projects WHERE id = ?",
+        patch.project_id,
+      );
+      if (!prj) throw new TaskError(404, "没有找到对应项目");
+      if (prj.status === "archived") throw new TaskError(409, "该项目已归档");
+      const originLane = before.origin_lane ? String(before.origin_lane) : "";
+      if (prj.domain === "personal" && originLane && isFeishuGroupOrSharedLane(originLane)) {
+        throw new TaskError(409, "飞书群或共享会话发起的任务不可关联私人项目（§读5.1）");
       }
     }
 
@@ -328,6 +407,18 @@ export class TaskEngine {
       if (patch.room_id !== undefined) {
         sets.push("room_id = ?");
         params.push(patch.room_id);
+      }
+      if (patch.project_id !== undefined) {
+        sets.push("project_id = ?");
+        params.push(patch.project_id);
+        const prjDomain = patch.project_id
+          ? db.one<{ domain: string }>("SELECT domain FROM projects WHERE id = ?", patch.project_id)?.domain
+          : undefined;
+        if (prjDomain === "personal") {
+          db.run("UPDATE threads SET project_id = ?, domain = 'personal' WHERE lane = ?", patch.project_id, lane(id));
+        } else {
+          db.run("UPDATE threads SET project_id = ? WHERE lane = ?", patch.project_id, lane(id));
+        }
       }
       if (sets.length > 0) {
         db.run(`UPDATE tasks SET ${sets.join(", ")} WHERE id = ?`, ...params, id);

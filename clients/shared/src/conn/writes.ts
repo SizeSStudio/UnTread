@@ -97,7 +97,7 @@ export function newOpId(): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
-const CONFLICT_ENTITIES = ["approval", "thread", "input", "run", "proposal", "learned", "tidy", "matter_op", "self_item"] as const satisfies readonly EntityName[];
+const CONFLICT_ENTITIES = ["approval", "thread", "input", "run", "proposal", "learned", "tidy", "matter_op", "self_item", "project"] as const satisfies readonly EntityName[];
 const KEEP_FAILED = 50;
 
 /** What a refusal means, in a line (the hub's own `error` goes after it). */

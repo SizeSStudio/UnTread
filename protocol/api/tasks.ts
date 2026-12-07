@@ -47,8 +47,11 @@ export const TaskStart = z.object({
   room_id: z.string().max(100).optional(),
   /** Optional specialist profile slug from config/specialists.yaml (mirrors ThreadCreateReq.specialist_id). */
   specialist_id: z.string().trim().min(1).max(64).optional(),
+  /** PD-08 (#307): optional Project container id (omitted → inherited from origin_lane thread) */
+  project_id: z.string().trim().min(1).max(100).nullable().optional(),
 });
 export type TaskStart = z.infer<typeof TaskStart>;
+export { TaskStart as StartTaskReq };
 export const TaskStartRes = z.object({ task: Task });
 
 /** POST /api/v1/tasks/:id/steer { text } — 插话; applied false = it goes in at the next turn (the UI says so). */
@@ -70,6 +73,7 @@ export const TaskPatchReq = z.object({
   parent_id: z.string().max(100).nullable().optional(),
   base_branch: z.string().max(200).nullable().optional(),
   room_id: z.string().max(100).nullable().optional(),
+  project_id: z.string().trim().min(1).max(100).nullable().optional(),
   comment: z.string().trim().min(1).max(20000).optional(),
   wake_worker: z.boolean().optional(),
 });

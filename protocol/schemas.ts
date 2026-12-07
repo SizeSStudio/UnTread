@@ -26,6 +26,7 @@ import * as rooms from "./api/rooms.ts";
 import * as artifacts from "./api/artifacts.ts";
 import * as search from "./api/search.ts";
 import * as diagnostics from "./api/diagnostics.ts";
+import * as projects from "./api/projects.ts";
 
 /** Every exported zod schema of a W5+ route file, as `<prefix>.<ExportName>`: renaming an export counts as removing it. */
 function exported(prefix: string, mod: Record<string, unknown>): Record<string, z.ZodType> {
@@ -108,6 +109,8 @@ export const SCHEMAS: Record<string, z.ZodType> = {
   ...exported("api.artifacts", artifacts),
   ...exported("api.search", search),
   ...exported("api.diagnostics", diagnostics),
+  // PD-08 (#307): Lightweight Project containers
+  ...exported("api.projects", projects),
 };
 
 /** Routes implemented so far ("METHOD path"). 02's table is the plan; this is what exists. */
@@ -201,6 +204,8 @@ export const ROUTES: readonly string[] = [
   "GET /api/v1/diagnostics/overview", "GET /api/v1/diagnostics/logs", "GET /api/v1/diagnostics/problems",
   "POST /api/v1/diagnostics/bundle", "POST /api/v1/mcp/test",
   "GET /api/v1/threads/:id/context", "POST /api/v1/threads/:id/compact",
+  // PD-08 (#307): Lightweight Project containers
+  "GET /api/v1/projects", "POST /api/v1/projects", "PATCH /api/v1/projects/:id", "POST /api/v1/projects/:id/archive",
   // /node/v1: node → hub (served by the hub), then hub → node (served by the node, W4b)
   "POST /node/v1/hello", "POST /node/v1/status",
   "POST /node/v1/tasks/:id/events", "POST /node/v1/permissions", "POST /node/v1/tool-calls", "POST /node/v1/blobs",

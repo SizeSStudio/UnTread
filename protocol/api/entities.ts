@@ -10,8 +10,9 @@ import { PlanStep, PlanStepStatus } from "../plan.ts";
 import { Ease, Read } from "./push.ts";
 import { Room } from "./rooms.ts";
 import { Artifact } from "./artifacts.ts";
+import { Project } from "./projects.ts";
 
-export { PlanStep, PlanStepStatus, Room, Artifact };
+export { PlanStep, PlanStepStatus, Room, Artifact, Project };
 
 const ms = z.number().int();
 const text = z.string();
@@ -46,6 +47,8 @@ export const Thread = z.object({
   mainline_id: z.number().int().nullable().optional(),
   /** #189: optional specialist profile id bound to this direct-chat thread (specialists.yaml) */
   specialist_id: z.string().nullable().optional(),
+  /** PD-08 (#307): optional Project container id this thread belongs to */
+  project_id: z.string().nullable().optional(),
 });
 export type Thread = z.infer<typeof Thread>;
 
@@ -320,6 +323,8 @@ export const Task = z.object({
   room_id: z.string().nullable().optional(),
   review_state: z.string().nullable().optional(),
   watch_json: z.string().nullable().optional(),
+  /** PD-08 (#307): optional Project container id inherited from its thread or explicitly bound */
+  project_id: z.string().nullable().optional(),
 });
 export type Task = z.infer<typeof Task>;
 
@@ -1018,6 +1023,7 @@ export const ENTITY_DATA = {
   ...W5_ENTITY_DATA,
   room: Room,
   artifact: Artifact,
+  project: Project,
 } as const;
 export type EntityName = keyof typeof ENTITY_DATA;
 export const ENTITY_NAMES = Object.keys(ENTITY_DATA) as EntityName[];

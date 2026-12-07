@@ -220,7 +220,7 @@ function extractExports(src: string): string[] {
 
 function classifyRouteDomain(path: string): string {
   if (path.startsWith("/node/v1/")) return "节点内部协议";
-  if (/^\/api\/v1\/(threads|inputs|runs|stream|presence|reads|ease|devices\/self\/push|rooms|artifacts)/.test(path)) return "对话与实时流";
+  if (/^\/api\/v1\/(threads|inputs|runs|stream|presence|reads|ease|devices\/self\/push|rooms|artifacts|projects)/.test(path)) return "对话与实时流";
   if (/^\/api\/v1\/(approvals|tasks|nodes|workspace-files)/.test(path)) return "办事、审批与节点";
   if (/^\/api\/v1\/(memory|sources|dream|kb\/|search)/.test(path)) return "记忆与联邦 KB";
   if (/^\/api\/v1\/(morning|matters|events|topics|tidy|timeline|notes|persons|relations|graph|imports|body|self|noticings|readings|crosschecks|disagreements|outlooks|reviews|lenses|lens|suggestions|dismissals)/.test(path)) return "五环账本与自我";
@@ -302,7 +302,7 @@ function scanRoutes(codeDir: string): ApiRoute[] {
 
 function classifyTableDomain(name: string, db: "hub" | "kb"): string {
   if (db === "kb") return "联邦知识库 KB";
-  if (/^(inbox|runs|run_tokens|sessions|run_items|usage|requests|threads|client_ops|change_log|kv|timers|config_changes|action_traces|rooms|room_participants|room_messages|artifacts)$/.test(name)) return "运行、会话与配置";
+  if (/^(inbox|runs|run_tokens|sessions|run_items|usage|requests|threads|projects|client_ops|change_log|kv|timers|config_changes|action_traces|rooms|room_participants|room_messages|artifacts)$/.test(name)) return "运行、会话与配置";
   if (/^(approvals|outbox|push_queue|reads|suggestions)$/.test(name)) return "审批、外发与推送";
   if (/^(tasks|task_deps|task_sessions|worktrees|task_prs|nodes|devices|device_invites|device_audit)$/.test(name)) return "任务、节点与设备";
   if (/^(messages|messages_fts|chat_cursors|chats|events|matters|matter_ops|matter_reviews|matter_kb|kb_claim_governance|persons|person_aliases|relations|graph_nodes|graph_edges|raw_sources|pages|pages_fts|imports)$/.test(name)) return "阅读、事项与图谱";

@@ -159,7 +159,7 @@ export function taskWriteRoutes(d: { db: Db; blobs: string; engine: TaskWrites; 
   return [
     { method: "POST", path: "/api/v1/tasks", fn: client((req, c) => withOp(db, c, req, "task.start", () => {
       const b = parse(TaskStart, req.body);
-      if (!b) return bad("body: { goal, context?, node?, agent?, repo?, cwd?, mode?, origin_lane?, matter_id?, parent_id?, depends_on?, base_branch?, room_id?, specialist_id? }");
+      if (!b) return bad("body: { goal, context?, node?, agent?, repo?, cwd?, mode?, origin_lane?, matter_id?, project_id?, parent_id?, depends_on?, base_branch?, room_id?, specialist_id? }");
       let specialist: SpecialistRunMeta | undefined;
       let context = b.context;
       let agent = b.agent;
@@ -171,6 +171,12 @@ export function taskWriteRoutes(d: { db: Db; blobs: string; engine: TaskWrites; 
           const mt = db.one<{ domain: string | null }>("SELECT domain FROM matters WHERE id = ?", b.matter_id);
           if (mt?.domain === "personal") {
             return bad(`工作域专项幕僚「${resolved.meta.name}」不可关联私人事项 #${b.matter_id}`, 409);
+          }
+        }
+        if (resolved.meta.domain === "work" && b.project_id != null) {
+          const prj = db.one<{ domain: string }>("SELECT domain FROM projects WHERE id = ?", b.project_id);
+          if (prj?.domain === "personal") {
+            return bad(`工作域专项幕僚「${resolved.meta.name}」不可关联私人项目（§读5.1）`, 409);
           }
         }
         specialist = resolved.meta;
@@ -201,7 +207,7 @@ export function taskWriteRoutes(d: { db: Db; blobs: string; engine: TaskWrites; 
 
     { method: "PATCH", path: T, fn: op("task.patch", async (req, _c, m) => {
       const b = parse(TaskPatchReq, req.body);
-      if (!b) return bad("body: { status?, review_state?, depends_on?, parent_id?, base_branch?, room_id?, comment?, wake_worker? }");
+      if (!b) return bad("body: { status?, review_state?, depends_on?, parent_id?, base_branch?, room_id?, project_id?, comment?, wake_worker? }");
       if (!engine.patchTask) return bad("当前任务引擎不支持更新任务属性", 501);
       const updated = await engine.patchTask(m[1]!, b);
       return { status: 200, body: { task: view(updated) } };
