@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, statSync } from "node:fs";
 import { hostname } from "node:os";
 import { dirname } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import type { SensitivityLevel } from "./types.ts";
 
 export const WAL_JOURNAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024; // 64 MiB
@@ -943,13 +943,42 @@ export function releaseIngestLease(db: DatabaseSync, lease: IngestLease): boolea
   return Number(res.changes) === 1;
 }
 
+/**
+ * Reset SQLite's connection-level `last_insert_rowid()` back to a JS-safe integer (1) via a zero-disk-I/O
+ * `temp` table. FTS5 (`contentless_delete=1`) writes 64-bit segment IDs (`> Number.MAX_SAFE_INTEGER`) into
+ * `chunks_fts_data`, poisoning `sqlite3_last_insert_rowid(db)` so any subsequent `DELETE`/`UPDATE`
+ * `StatementSync.run()` on Node >= 26 throws `ERR_OUT_OF_RANGE` unless `last_insert_rowid()` is reset.
+ */
+export function resetSafeLastInsertRowid(db: DatabaseSync): void {
+  db.exec("CREATE TEMP TABLE IF NOT EXISTS _ut_rowid_reset(x INTEGER);");
+  const st = db.prepare("INSERT OR REPLACE INTO temp._ut_rowid_reset(rowid, x) VALUES (1, 1)");
+  st.setReadBigInts(true);
+  st.run();
+}
+
+/**
+ * Prepare a write statement against an FTS5 table (`chunks_fts`) that safely handles 64-bit FTS5 internal
+ * shadow-table rowids AND immediately resets `sqlite3_last_insert_rowid(db)` back to 1.
+ */
+export function prepareFts5Write(db: DatabaseSync, sql: string): { run: (...params: SQLInputValue[]) => void } {
+  const stmt = db.prepare(sql);
+  stmt.setReadBigInts(true);
+  db.exec("CREATE TEMP TABLE IF NOT EXISTS _ut_rowid_reset(x INTEGER);");
+  const reset = db.prepare("INSERT OR REPLACE INTO temp._ut_rowid_reset(rowid, x) VALUES (1, 1)");
+  reset.setReadBigInts(true);
+  return {
+    run(...params: SQLInputValue[]): void {
+      stmt.run(...params);
+      reset.run();
+    },
+  };
+}
+
 export function deleteArtifactAndChunks(db: DatabaseSync, artifactId: string): void {
   const cids = db.prepare("SELECT cid FROM chunks WHERE artifact_id = ?").all(artifactId) as unknown as {
     cid: number;
   }[];
-  // FTS5 contentless_delete=1 shadow rows (`chunks_fts_data`) use 64-bit segment IDs > Number.MAX_SAFE_INTEGER.
-  const delFts = db.prepare("DELETE FROM chunks_fts WHERE rowid = ?");
-  delFts.setReadBigInts(true);
+  const delFts = prepareFts5Write(db, "DELETE FROM chunks_fts WHERE rowid = ?");
   const delVec = db.prepare("DELETE FROM chunk_vectors WHERE cid = ?");
   for (const r of cids) {
     delFts.run(r.cid);
@@ -1004,6 +1033,7 @@ export function runPostIngestMaintenance(
 
   try {
     db.exec("INSERT INTO chunks_fts(chunks_fts, rank) VALUES('merge', -8);");
+    resetSafeLastInsertRowid(db);
   } catch {
     // ignore FTS merge failures
   }
@@ -1065,6 +1095,7 @@ export function compactDb(db: DatabaseSync): CompactDbResult {
   }
   try {
     db.exec("INSERT INTO chunks_fts(chunks_fts) VALUES('optimize');");
+    resetSafeLastInsertRowid(db);
   } catch {
     // ignore
   }

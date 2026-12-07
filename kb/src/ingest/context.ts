@@ -1,5 +1,6 @@
 // Shared state for one ingest run: config-derived routing, prior DB snapshot, prepared statements, counters and tx.
 import type { DatabaseSync } from "node:sqlite";
+import { prepareFts5Write } from "../db.ts";
 import type { KbConfig } from "../types.ts";
 import type { BlobStore } from "../vault/types.ts";
 import { compileRouting, type Routing } from "./routing.ts";
@@ -233,16 +234,12 @@ export function prepareStatements(db: DatabaseSync) {
     INSERT INTO chunks(artifact_id, domain, entity_id, ord, heading, raw_text, est_tokens)
     VALUES(?, ?, ?, ?, ?, ?, ?)
   `);
-  // FTS5 contentless_delete=1 shadow rows (`chunks_fts_data`) use 64-bit segment IDs > Number.MAX_SAFE_INTEGER;
-  // enable BigInts so Node >= 26 node:sqlite does not throw ERR_OUT_OF_RANGE on lastInsertRowid.
-  const insertFts = db.prepare(`
-    INSERT INTO chunks_fts(rowid, heading_tok, body_tok)
-    VALUES(?, ?, ?)
-  `);
-  insertFts.setReadBigInts(true);
+  const insertFts = prepareFts5Write(
+    db,
+    `INSERT INTO chunks_fts(rowid, heading_tok, body_tok) VALUES(?, ?, ?)`,
+  );
   const getChunkIds = db.prepare("SELECT cid FROM chunks WHERE artifact_id = ?");
-  const delFtsByRowid = db.prepare("DELETE FROM chunks_fts WHERE rowid = ?");
-  delFtsByRowid.setReadBigInts(true);
+  const delFtsByRowid = prepareFts5Write(db, "DELETE FROM chunks_fts WHERE rowid = ?");
   const delChunksByArt = db.prepare("DELETE FROM chunks WHERE artifact_id = ?");
   const getCache = db.prepare(
     "SELECT mtime, bytes, text, text_gz, headings_json, parse_status, parse_note, cached_at FROM parse_cache WHERE uri = ?",

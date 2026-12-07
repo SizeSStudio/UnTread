@@ -18,7 +18,7 @@ import {
 } from "../curation/funnel.ts";
 import { detectLifecycleBase, recomputeFamily } from "../curation/lifecycle.ts";
 import { syncArtifactEntityEdges, syncDocRelations, touchDirtyEntity } from "../curation/relations.ts";
-import { domainDefaultSensitivity } from "../db.ts";
+import { domainDefaultSensitivity, prepareFts5Write } from "../db.ts";
 import { getKbDocSummaryById } from "../query.ts";
 import { cjkTokenize } from "../tokenize.ts";
 import type {
@@ -805,21 +805,17 @@ export function applyDeltaInTx(
         origin_node = excluded.origin_node
     `);
     const getChunkIds = db.prepare("SELECT cid FROM chunks WHERE artifact_id = ?");
-    // FTS5 contentless_delete=1 shadow rows (`chunks_fts_data`) use 64-bit segment IDs > Number.MAX_SAFE_INTEGER;
-    // enable BigInts so Node >= 26 node:sqlite does not throw ERR_OUT_OF_RANGE on lastInsertRowid.
-    const delFtsByRowid = db.prepare("DELETE FROM chunks_fts WHERE rowid = ?");
-    delFtsByRowid.setReadBigInts(true);
+    const delFtsByRowid = prepareFts5Write(db, "DELETE FROM chunks_fts WHERE rowid = ?");
     const delVecByCid = db.prepare("DELETE FROM chunk_vectors WHERE cid = ?");
     const delChunksByArt = db.prepare("DELETE FROM chunks WHERE artifact_id = ?");
     const insertChunk = db.prepare(`
       INSERT INTO chunks(artifact_id, domain, entity_id, ord, heading, raw_text, est_tokens)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `);
-    const insertFts = db.prepare(`
-      INSERT INTO chunks_fts(rowid, heading_tok, body_tok)
-      VALUES (?, ?, ?)
-    `);
-    insertFts.setReadBigInts(true);
+    const insertFts = prepareFts5Write(
+      db,
+      `INSERT INTO chunks_fts(rowid, heading_tok, body_tok) VALUES (?, ?, ?)`,
+    );
     const delArtifactScoped = db.prepare("DELETE FROM artifacts WHERE id = ? AND origin_node = ?");
     const delEdgesByArt = db.prepare("DELETE FROM graph_edges WHERE src = ? OR dst = ?");
     const delDocRelsByArt = db.prepare("DELETE FROM doc_relations WHERE src_id = ? OR dst_id = ?");
