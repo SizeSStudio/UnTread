@@ -20,6 +20,7 @@ import { AppToaster, TooltipProvider } from './components/ui.tsx'
 import { LinkGateProvider } from './shell/LinkGate.tsx'
 import { WorkbenchShell } from './shell/WorkbenchShell.tsx'
 import { ChatView } from './views/ChatView.tsx'
+import { KbView } from './views/KbView.tsx'
 import { ReflectView } from './views/ReflectView.tsx'
 import { dispatchOpenKb } from './views/kb/kb-helpers.ts'
 import { SelfView } from './views/SelfView.tsx'
@@ -122,7 +123,7 @@ function WorkbenchApp() {
     } else if (kind === 'thread') {
       handleOpenThread(id)
     } else if (kind === 'kb' || kind === 'kb_doc') {
-      setActiveTab('reflect')
+      setActiveTab('kb')
       dispatchOpenKb({ artifactId: id })
     }
   }, [handleOpenMatter, handleOpenTaskThread, handleOpenThread, handleOpenWorkTab])
@@ -315,6 +316,8 @@ function WorkbenchApp() {
         />
       ) : activeTab === 'self' ? (
         <SelfView selection={selection} onSelect={setSelection} onOpenSettings={handleOpenSettings} />
+      ) : activeTab === 'kb' ? (
+        <KbView onOpenMatter={(id) => handleOpenMatter(id)} />
       ) : (
         <SettingsView
           activePane={settingsPane}

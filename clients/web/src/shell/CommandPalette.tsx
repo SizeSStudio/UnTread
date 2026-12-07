@@ -334,7 +334,7 @@ export function CommandPalette({
       if (onOpenFile) onOpenFile(id)
       else onOpenSettings('memory')
     } else if (kind === 'kb' || kind === 'kb_doc') {
-      onNavigate('reflect')
+      onNavigate('kb')
       dispatchOpenKb({ artifactId: id })
     } else if (kind === 'approval') {
       onSelect?.({ kind: 'approval', id })
@@ -376,18 +376,15 @@ export function CommandPalette({
       { id: 'nav-chat', group: '工作台', label: '前往 对话', hint: '⌘1', icon: 'chat', run: () => onNavigate('chat') },
       { id: 'nav-work', group: '工作台', label: '前往 办事（审批 · 事项 · 任务）', hint: '⌘2', icon: 'work', run: () => onNavigate('work') },
       { id: 'nav-reflect', group: '工作台', label: '前往 回看（前瞻 · 互参 · 时间线）', hint: '⌘3', icon: 'reflect', run: () => onNavigate('reflect') },
+      { id: 'nav-self', group: '工作台', label: '前往 自己（当下功课 · 习气与节律）', hint: '⌘4', icon: 'self', run: () => onNavigate('self') },
       {
         id: 'nav-kb-workbench',
         group: '工作台',
-        label: '前往 项目知识工作台（项目简报 · 分类文档 · 原件阅览）',
-        hint: '知识库',
+        label: '前往 知识（项目简报 · 分类文档 · 原件阅览）',
+        hint: '⌘5',
         icon: 'book',
-        run: () => {
-          onNavigate('reflect')
-          dispatchOpenKb({})
-        },
+        run: () => onNavigate('kb'),
       },
-      { id: 'nav-self', group: '工作台', label: '前往 自己（当下功课 · 习气与节律）', hint: '⌘4', icon: 'self', run: () => onNavigate('self') },
       ...(onOpenWaiting
         ? [
             {

@@ -130,6 +130,8 @@ export function shouldShowWorkbenchInspector(args: {
 }): boolean {
   const { activeTab, activeMatterId, selection, inspectorOpen, inspectorManualInMatter = false } = args
   if (activeTab === 'settings') return selection?.kind === 'trace' && inspectorOpen
+  // Full-width 3-pane Knowledge Workbench already hosts KbOriginalViewer on the right; keep shell Inspector tucked unless inspecting an explicit item.
+  if (activeTab === 'kb') return selection != null && inspectorOpen
   if (activeTab === 'work' && activeMatterId != null) {
     if (selection?.kind === 'matter') return false
     if (selection != null) return inspectorOpen

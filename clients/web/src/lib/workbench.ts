@@ -1,9 +1,95 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { conn, useConn } from '../conn/client.ts'
 
-export type NavTab = 'chat' | 'work' | 'reflect' | 'self' | 'settings'
+export type NavTab = 'chat' | 'work' | 'reflect' | 'self' | 'kb' | 'settings'
+export type PrimaryNavTab = Exclude<NavTab, 'settings'>
 export type WorkTab = 'approvals' | 'matters' | 'tasks' | 'tidy'
 export const WORK_TAB_EVENT = 'ut:work-tab'
+
+export const KB_AUTO_COLLAPSE_SIDEBAR_MAX_WIDTH = 1500
+
+export interface NavShortcutEventLike {
+  key: string
+  metaKey?: boolean
+  ctrlKey?: boolean
+  altKey?: boolean
+  shiftKey?: boolean
+  isComposing?: boolean
+  keyCode?: number
+  defaultPrevented?: boolean
+  target?: unknown
+}
+
+/** Return true when a DOM event target / activeElement is an editable field that owns keyboard input. */
+export function isEditableEventTarget(target: unknown): boolean {
+  if (!target || typeof target !== 'object') return false
+  const el = target as {
+    tagName?: unknown
+    isContentEditable?: unknown
+    getAttribute?: (name: string) => string | null
+    closest?: (sel: string) => unknown
+  }
+  const tag = typeof el.tagName === 'string' ? el.tagName.toUpperCase() : ''
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return true
+  if (el.isContentEditable === true) return true
+  if (typeof el.getAttribute === 'function') {
+    const ce = el.getAttribute('contenteditable')
+    if (ce === '' || ce === 'true' || ce === 'plaintext-only') return true
+  }
+  if (typeof el.closest === 'function') {
+    if (
+      el.closest(
+        'input, textarea, select, [contenteditable="true"], [contenteditable=""], [contenteditable="plaintext-only"]',
+      )
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+/**
+ * Resolve primary navigation shortcuts (`⌘1`–`⌘5` / `Ctrl+1`–`Ctrl+5`).
+ * Ignores IME composition, extra modifiers (`Shift`/`Alt`), already-handled events,
+ * and events originating inside editable inputs/textareas/contentEditable elements.
+ */
+export function resolveWorkbenchNavShortcut(
+  ev: NavShortcutEventLike,
+  activeElement?: unknown,
+): PrimaryNavTab | null {
+  if (ev.defaultPrevented) return null
+  if (ev.isComposing || ev.keyCode === 229) return null
+  if (!(ev.metaKey || ev.ctrlKey)) return null
+  if (ev.altKey || ev.shiftKey) return null
+  if (isEditableEventTarget(ev.target) || isEditableEventTarget(activeElement)) return null
+  switch (ev.key) {
+    case '1':
+      return 'chat'
+    case '2':
+      return 'work'
+    case '3':
+      return 'reflect'
+    case '4':
+      return 'self'
+    case '5':
+      return 'kb'
+    default:
+      return null
+  }
+}
+
+/** Auto-collapse the outer shell sidebar when entering the 3-pane `知识` view on <=1500px desktop widths. */
+export function shouldAutoCollapseSidebarForKb(args: {
+  activeTab: NavTab
+  viewportWidth: number
+}): boolean {
+  return (
+    args.activeTab === 'kb' &&
+    Number.isFinite(args.viewportWidth) &&
+    args.viewportWidth > 0 &&
+    args.viewportWidth <= KB_AUTO_COLLAPSE_SIDEBAR_MAX_WIDTH
+  )
+}
 
 /** Ask App.tsx to open WorkView directly on a specific sub-tab (works even before WorkView mounts). */
 export function dispatchWorkTab(tab: WorkTab): void {

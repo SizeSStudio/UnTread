@@ -15,10 +15,17 @@ import { Writes } from '../../shared/src/conn/writes.ts'
 import { Store } from '../../shared/src/store/store.ts'
 import { makeW5Actions } from '../../shared/src/w5/actions.ts'
 import {
+  isEditableEventTarget,
+  KB_AUTO_COLLAPSE_SIDEBAR_MAX_WIDTH,
+  resolveWorkbenchNavShortcut,
+  shouldAutoCollapseSidebarForKb,
+} from '../src/lib/workbench.ts'
+import {
   buildKbDocsQueryParams,
   classifyViewerFormat,
   computeFreshEntityIds,
   consumePendingKbOpen,
+  createOfficePdfPreviewController,
   DEFAULT_KB_DOC_FILTERS,
   dispatchOpenKb,
   DOC_CLASS_LIST,
@@ -30,9 +37,11 @@ import {
   gunzipBytesToText,
   hasPendingKbOpen,
   inferSuggestedRule,
+  isOfficePreviewableDoc,
   KB_BROWSER_HTML_SANDBOX,
   KB_DESKTOP_ARTIFACT_SANDBOX,
   KB_HTML_STRICT_META_CSP,
+  OFFICE_PREVIEW_UNAVAILABLE_NOTICE,
   paginateSessionTurns,
   parseCsvPreview,
   parseOnlineSnapshot,
@@ -532,9 +541,22 @@ describe('HTML strict sandbox="" & Meta CSP injection, PDF safety & format class
     assert.equal(classifyViewerFormat(makeDoc({ kind: 'pdf', blob_mime: 'application/pdf', uri: 'spec.pdf' })), 'pdf')
     assert.equal(classifyViewerFormat(makeDoc({ kind: 'html', blob_mime: 'text/html', uri: 'deck.html' })), 'html')
     assert.equal(classifyViewerFormat(makeDoc({ kind: 'docx', blob_mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', uri: 'contract.docx' })), 'office')
+    assert.equal(classifyViewerFormat(makeDoc({ kind: 'doc', blob_mime: 'application/msword', uri: 'legacy-brief.doc' })), 'office')
     assert.equal(classifyViewerFormat(makeDoc({ kind: 'pptx', blob_mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', uri: 'pitch.pptx' })), 'office')
+    assert.equal(classifyViewerFormat(makeDoc({ kind: 'ppt', blob_mime: 'application/vnd.ms-powerpoint', uri: 'deck-2025.ppt' })), 'office')
     assert.equal(classifyViewerFormat(makeDoc({ kind: 'xlsx', blob_mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', uri: 'budget.xlsx' })), 'office')
+    assert.equal(classifyViewerFormat(makeDoc({ kind: 'xls', blob_mime: 'application/vnd.ms-excel', uri: 'ledger-old.xls' })), 'office')
     assert.equal(classifyViewerFormat(makeDoc({ kind: 'session_digest', blob_mime: 'application/x-ndjson', uri: 'session.jsonl.gz' })), 'session')
+
+    // False-positive guards: Feishu snapshot or PDF with Office-like title must NOT be classified as Office
+    assert.equal(
+      isOfficePreviewableDoc(makeDoc({ kind: 'feishu_doc', blob_mime: 'application/json', uri: 'feishu://doc/9', title: '方案定稿.docx' })),
+      false,
+    )
+    assert.equal(
+      classifyViewerFormat(makeDoc({ kind: 'pdf', blob_mime: 'application/pdf', uri: 'file:///demo/spec.docx.pdf', title: 'spec.docx.pdf' })),
+      'pdf',
+    )
   })
 
   it('parses Feishu/online ut-online-snapshot/1 JSON and CSV previews gracefully', () => {
@@ -805,7 +827,14 @@ describe('SSR smoke render & strict CSP / zero-jargon / hygiene guardrails', () 
       React.createElement(docsMod.KbDocsListTab, {
         target: { kind: 'entity', entityId: 'work:alpha' },
         entities: ents,
-        docs: [makeDoc({ id: 'art:1', title: 'Alpha 方案 v21', version_label: 'v21', version_count: 6 })],
+        docs: [
+          makeDoc({
+            id: 'art:1',
+            title: 'Alpha 知识库总体架构规范与实施细则 v21',
+            version_label: 'v21',
+            version_count: 6,
+          }),
+        ],
         counts: { canonical: 1, draft: 2, superseded: 5, legacy: 3, inbox_pending: 0 },
         total: 1,
         loading: false,
@@ -824,10 +853,19 @@ describe('SSR smoke render & strict CSP / zero-jargon / hygiene guardrails', () 
     assert.ok(docsHtml.includes('data-testid="kb-docs-list-tab"'))
     assert.ok(docsHtml.includes('定稿与决策'))
     assert.ok(docsHtml.includes('方案与汇报'))
+    assert.ok(docsHtml.includes('过程草稿与素材'))
     assert.ok(docsHtml.includes('v21 · 共 6 版'))
     assert.ok(docsHtml.includes('原件已存档'))
     assert.ok(docsHtml.includes('显示草稿'))
     assert.ok(docsHtml.includes('含 Legacy 归档'))
+    // Wave 4 UI Polish: 8 semantic doc_class chips wrap cleanly in tidy rows (no horizontal clipping)
+    const chipsMatch = docsHtml.match(/<div[^>]*data-testid="kb-doc-class-chips"[^>]*>/)?.[0] ?? ''
+    assert.ok(chipsMatch.includes('flex-wrap'), 'doc_class filter chips must wrap cleanly instead of clipping horizontally')
+    assert.equal(chipsMatch.includes('overflow-x-auto'), false, 'doc_class filter chips must not horizontally clip categories')
+    // Wave 4 UI Polish: document title renders with 2-line clamp on its own row without premature truncation
+    assert.ok(docsHtml.includes('data-testid="kb-doc-title-art:1"'))
+    const titleSpan = docsHtml.match(/<span[^>]*data-testid="kb-doc-title-art:1"[^>]*>/)?.[0] ?? ''
+    assert.ok(titleSpan.includes('line-clamp-2'), 'document title must use line-clamp-2 so full titles stay readable')
 
     const zoneBHtml = renderToStaticMarkup(
       React.createElement(briefMod.ZoneBMarkdown, {
@@ -847,6 +885,7 @@ describe('SSR smoke render & strict CSP / zero-jargon / hygiene guardrails', () 
   it('enforces strict CSP sandbox, blob URL revoke, zero raw HTML/<a>/hex/URLs, and zero engineering jargon', () => {
     const kbFiles = [
       'src/components/KbWorkbenchPanel.tsx',
+      'src/views/KbView.tsx',
       'src/views/kb/kb-helpers.ts',
       'src/views/kb/KbWorkbench.tsx',
       'src/views/kb/KbEntityTree.tsx',
@@ -905,11 +944,297 @@ describe('SSR smoke render & strict CSP / zero-jargon / hygiene guardrails', () 
     assert.ok(wbSrc.includes("useList(store, 'wiki_entity')"), 'KbWorkbench must subscribe to live wiki_entity store events')
     assert.ok(wbSrc.includes('docsReqSeqRef'), 'KbWorkbench loadDocs must guard against out-of-order responses')
     assert.ok(wbSrc.includes('seenEntityTs'), 'KbWorkbench must persist per-entity seen watermark so clicking clears fresh dot')
+    assert.ok(wbSrc.includes('defaultSize="220px"'), 'KbWorkbench left entity rail should default to compact 220px')
+    assert.ok(wbSrc.includes('minSize="380px"'), 'KbWorkbench center doc list should keep generous >=380px breathing room')
+    assert.ok(wbSrc.includes('defaultSize="47%"'), 'KbWorkbench right original viewer should stay spacious (~47%)')
+
+    // Wave 4 Office PDF preview toggle & top-level ⌘5 知识 navigation guardrails
+    assert.ok(viewerSrc.includes('data-testid="kb-viewer-mode-office-pdf"'), 'Office viewer must render 原版排版 (PDF) tab toggle')
+    assert.ok(viewerSrc.includes('原版排版 (PDF)'), 'Office viewer must label PDF preview toggle cleanly')
+    assert.ok(viewerSrc.includes('data-testid="kb-office-pdf-iframe"'), 'Office PDF preview must render memory blob iframe')
+    assert.ok(viewerSrc.includes('data-testid="kb-office-pdf-notice"'), 'Office PDF fallback must render calm inline notice')
+    assert.ok(viewerSrc.includes('createOfficePdfPreviewController'), 'Office PDF preview must use AbortController + seq + revokeObjectURL controller')
+    assert.ok(viewerSrc.includes('OFFICE_PREVIEW_UNAVAILABLE_NOTICE'), 'Office PDF fallback must use calm Chinese notice constant')
+
+    const appSrc = readWeb('src/App.tsx')
+    const shellSrc = readWeb('src/shell/WorkbenchShell.tsx')
+    const sidebarSrc = readWeb('src/shell/workbench/WorkbenchSidebar.tsx')
+    const reflectSrc = readWeb('src/views/ReflectView.tsx')
+    assert.ok(appSrc.includes("activeTab === 'kb'"), 'App.tsx must mount top-level KbView for activeTab === kb')
+    assert.ok(shellSrc.includes('resolveWorkbenchNavShortcut('), 'WorkbenchShell must route ⌘1–⌘5 via focus-safe shortcut helper')
+    assert.ok(shellSrc.includes('shouldAutoCollapseSidebarForKb('), 'WorkbenchShell must auto-collapse outer sidebar for 知识 view on <=1500px')
+    assert.ok(sidebarSrc.includes("{ id: 'kb', label: '知识', icon: 'book', shortcut: '⌘5' }"), 'WorkbenchSidebar must expose 知识 (⌘5) nav item')
+    assert.ok(reflectSrc.includes('data-testid="reflect-tab-kb"'), 'ReflectView must preserve 知识工作台 sub-tab seamlessly')
+    assert.ok(reflectSrc.includes('<KbWorkbenchPanel'), 'ReflectView must keep rendering KbWorkbenchPanel')
 
     const wikiSrc = readWeb('src/views/kb/KbWikiBriefTab.tsx')
     assert.ok(wikiSrc.includes("'/api/v1/wiki/curate'"))
     assert.ok(wikiSrc.includes("'/api/v1/wiki/compile'"))
     assert.ok(wikiSrc.includes('w5.rollbackMemory('))
     assert.ok(wikiSrc.includes('briefReqSeqRef'), 'KbWikiBriefTab loadEntityBrief must guard against cross-entity races')
+  })
+})
+
+describe('Wave 4 UI Polish: ⌘5 知识 navigation shortcut & Office PDF preview toggle lifecycle', () => {
+  it('routes ⌘5 / Ctrl+5 to kb without stealing input focus inside editable fields or conflicting with Shift/Alt/IME', () => {
+    assert.equal(resolveWorkbenchNavShortcut({ key: '1', metaKey: true }), 'chat')
+    assert.equal(resolveWorkbenchNavShortcut({ key: '2', metaKey: true }), 'work')
+    assert.equal(resolveWorkbenchNavShortcut({ key: '3', metaKey: true }), 'reflect')
+    assert.equal(resolveWorkbenchNavShortcut({ key: '4', metaKey: true }), 'self')
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5', metaKey: true }), 'kb')
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5', ctrlKey: true }), 'kb')
+
+    // Never fire without Cmd/Ctrl, or with Shift/Alt (e.g. macOS ⌘⇧5 screenshot), or during IME / defaultPrevented
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5' }), null)
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5', metaKey: true, shiftKey: true }), null)
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5', metaKey: true, altKey: true }), null)
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5', metaKey: true, isComposing: true }), null)
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5', metaKey: true, keyCode: 229 }), null)
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5', metaKey: true, defaultPrevented: true }), null)
+
+    // Never steal keyboard focus when target or activeElement is an editable control
+    const inputEl = { tagName: 'INPUT', isContentEditable: false }
+    const textareaEl = { tagName: 'TEXTAREA', isContentEditable: false }
+    const selectEl = { tagName: 'SELECT', isContentEditable: false }
+    const editableDiv = { tagName: 'DIV', isContentEditable: true }
+    const editableAttrDiv = { tagName: 'DIV', getAttribute: (n: string) => (n === 'contenteditable' ? 'true' : null) }
+    const nestedInEditable = { tagName: 'SPAN', closest: () => ({ tagName: 'DIV' }) }
+    const regularBtn = { tagName: 'BUTTON', isContentEditable: false }
+
+    assert.equal(isEditableEventTarget(inputEl), true)
+    assert.equal(isEditableEventTarget(textareaEl), true)
+    assert.equal(isEditableEventTarget(selectEl), true)
+    assert.equal(isEditableEventTarget(editableDiv), true)
+    assert.equal(isEditableEventTarget(editableAttrDiv), true)
+    assert.equal(isEditableEventTarget(nestedInEditable), true)
+    assert.equal(isEditableEventTarget(regularBtn), false)
+
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5', metaKey: true, target: inputEl }), null)
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5', ctrlKey: true, target: textareaEl }), null)
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5', metaKey: true, target: selectEl }), null)
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5', metaKey: true, target: editableDiv }), null)
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5', metaKey: true, target: nestedInEditable }), null)
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5', metaKey: true, target: regularBtn }, textareaEl), null)
+    assert.equal(resolveWorkbenchNavShortcut({ key: '5', metaKey: true, target: regularBtn }, regularBtn), 'kb')
+
+    // Outer sidebar auto-collapse threshold for full-width 知识 view
+    assert.equal(KB_AUTO_COLLAPSE_SIDEBAR_MAX_WIDTH, 1500)
+    assert.equal(shouldAutoCollapseSidebarForKb({ activeTab: 'kb', viewportWidth: 1280 }), true)
+    assert.equal(shouldAutoCollapseSidebarForKb({ activeTab: 'kb', viewportWidth: 1500 }), true)
+    assert.equal(shouldAutoCollapseSidebarForKb({ activeTab: 'kb', viewportWidth: 1501 }), false)
+    assert.equal(shouldAutoCollapseSidebarForKb({ activeTab: 'kb', viewportWidth: 1920 }), false)
+    assert.equal(shouldAutoCollapseSidebarForKb({ activeTab: 'chat', viewportWidth: 1280 }), false)
+    assert.equal(shouldAutoCollapseSidebarForKb({ activeTab: 'reflect', viewportWidth: 1280 }), false)
+  })
+
+  it('passes exact preview=pdf query params across chunks, caches per doc/sha, and revokes blob URLs on reset', async () => {
+    const pdfBytes = Buffer.from('%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF\n', 'utf8')
+    const splitAt = 16
+    const chunks = [pdfBytes.subarray(0, splitAt), pdfBytes.subarray(splitAt)]
+    const queries: Record<string, string>[] = []
+    const sha = 'b'.repeat(64)
+
+    const fakeReq = async (_m: 'GET', reqPath: string, opts?: { query?: Record<string, string> }) => {
+      assert.equal(reqPath, '/api/v1/kb/original')
+      const q = opts?.query ?? {}
+      queries.push(q)
+      const off = Number(q.offset ?? 0)
+      const part = off === 0 ? chunks[0]! : chunks[1]!
+      const next = off === 0 ? chunks[0]!.length : null
+      return {
+        status: 200,
+        body: {
+          data_b64: part.toString('base64'),
+          total: pdfBytes.length,
+          next_offset: next,
+          mime: 'application/pdf',
+          filename: 'q4-roadmap.pptx.pdf',
+          content_encoding: 'identity',
+          sha256: sha,
+          lifecycle_status: 'canonical',
+          etag: '"pdf-etag-1"',
+        },
+      }
+    }
+
+    const createdUrls: string[] = []
+    const revokedUrls: string[] = []
+    const ctrl = createOfficePdfPreviewController({
+      request: fakeReq,
+      createObjectURL: (blob) => {
+        assert.equal(blob.type, 'application/pdf')
+        assert.equal(blob.size, pdfBytes.length)
+        const u = `blob:office-preview-${createdUrls.length + 1}`
+        createdUrls.push(u)
+        return u
+      },
+      revokeObjectURL: (u) => revokedUrls.push(u),
+    })
+
+    const progress: number[] = []
+    const first = await ctrl.load({
+      artifactId: 'art:deck:q4',
+      sha,
+      onProgress: (loaded) => progress.push(loaded),
+    })
+    assert.equal(first.outcome, 'ready')
+    if (first.outcome === 'ready') {
+      assert.equal(first.cached, false)
+      assert.equal(first.blobUrl, 'blob:office-preview-1')
+    }
+    assert.equal(queries.length, 2)
+    assert.equal(queries[0]!.artifact_id, 'art:deck:q4')
+    assert.equal(queries[0]!.sha, sha)
+    assert.equal(queries[0]!.preview, 'pdf')
+    assert.equal(queries[0]!.offset, '0')
+    assert.ok(Number(queries[0]!.len) > 0)
+    assert.equal(queries[1]!.preview, 'pdf')
+    assert.equal(queries[1]!.offset, String(splitAt))
+    assert.deepEqual(progress, [splitAt, pdfBytes.length])
+
+    // Toggling back and forth on the same doc + sha reuses the cached blob URL without re-requesting
+    const second = await ctrl.load({ artifactId: 'art:deck:q4', sha })
+    assert.equal(second.outcome, 'ready')
+    if (second.outcome === 'ready') {
+      assert.equal(second.cached, true)
+      assert.equal(second.blobUrl, 'blob:office-preview-1')
+    }
+    assert.equal(queries.length, 2, 'cached preview toggle must not fire duplicate network requests')
+
+    // Reset (doc/version switch or unmount) MUST revoke the allocated blob URL cleanly
+    ctrl.reset()
+    assert.equal(ctrl.getBlobUrl(), null)
+    assert.deepEqual(revokedUrls, createdUrls)
+  })
+
+  it('falls back calmly to structured text on 503 preview_unavailable and 413 without crashing or leaking blobs', async () => {
+    const createdUrls: string[] = []
+    const revokedUrls: string[] = []
+
+    const ctrl503 = createOfficePdfPreviewController({
+      request: async () => ({
+        status: 503,
+        body: { code: 'preview_unavailable', error: 'soffice binary not installed on node' },
+      }),
+      createObjectURL: () => {
+        createdUrls.push('should-not-create')
+        return 'blob:never'
+      },
+      revokeObjectURL: (u) => revokedUrls.push(u),
+    })
+
+    const r503 = await ctrl503.load({ artifactId: 'art:docx:1', sha: 'c'.repeat(64) })
+    assert.equal(r503.outcome, 'fallback')
+    if (r503.outcome === 'fallback') {
+      assert.equal(r503.status, 503)
+      assert.equal(r503.code, 'preview_unavailable')
+      assert.equal(r503.notice, OFFICE_PREVIEW_UNAVAILABLE_NOTICE)
+      assert.equal(r503.notice.includes('{'), false, 'fallback notice must never expose raw JSON')
+    }
+    assert.equal(createdUrls.length, 0)
+
+    const ctrl413 = createOfficePdfPreviewController({
+      request: async () => ({
+        status: 413,
+        body: { code: 'preview_source_too_large', error: 'exceeds 50 MiB limit' },
+      }),
+      createObjectURL: () => {
+        createdUrls.push('should-not-create')
+        return 'blob:never'
+      },
+      revokeObjectURL: (u) => revokedUrls.push(u),
+    })
+
+    const r413 = await ctrl413.load({ artifactId: 'art:pptx:huge', sha: 'd'.repeat(64) })
+    assert.equal(r413.outcome, 'fallback')
+    if (r413.outcome === 'fallback') {
+      assert.equal(r413.status, 413)
+      assert.equal(r413.code, 'preview_source_too_large')
+      assert.equal(r413.notice, OFFICE_PREVIEW_UNAVAILABLE_NOTICE)
+    }
+    assert.equal(createdUrls.length, 0)
+    assert.equal(revokedUrls.length, 0)
+  })
+
+  it('aborts in-flight PDF preview on doc switch and drops late stale responses with zero cross-doc contamination or blob leaks', async () => {
+    const createdUrls: string[] = []
+    const revokedUrls: string[] = []
+    let resolveDocA!: (res: { status: number; body: unknown }) => void
+    const docAPromise = new Promise<{ status: number; body: unknown }>((resolve) => {
+      resolveDocA = resolve
+    })
+
+    const docBPdf = Buffer.from('%PDF-1.7\nDocB\n%%EOF\n', 'utf8')
+    const ctrl = createOfficePdfPreviewController({
+      request: async (_m, _p, opts) => {
+        const id = opts?.query?.artifact_id
+        if (id === 'art:pptx:A') return docAPromise
+        return {
+          status: 200,
+          body: {
+            data_b64: docBPdf.toString('base64'),
+            total: docBPdf.length,
+            next_offset: null,
+            mime: 'application/pdf',
+            filename: 'doc-b.docx.pdf',
+            content_encoding: 'identity',
+            sha256: 'e'.repeat(64),
+            lifecycle_status: 'canonical',
+            etag: '"etag-b"',
+          },
+        }
+      },
+      createObjectURL: () => {
+        const u = `blob:doc-${createdUrls.length + 1}`
+        createdUrls.push(u)
+        return u
+      },
+      revokeObjectURL: (u) => revokedUrls.push(u),
+    })
+
+    // Start pulling Doc A's PDF preview
+    const loadA = ctrl.load({ artifactId: 'art:pptx:A', sha: 'a'.repeat(64) })
+    const signalA = ctrl.getInFlightSignal()
+    const seqA = ctrl.getSeq()
+    assert.ok(signalA !== null)
+    assert.equal(signalA.aborted, false)
+
+    // User switches to Doc B mid-render -> resets & aborts Doc A immediately
+    ctrl.reset()
+    assert.equal(signalA.aborted, true, 'switching docs mid-render MUST abort Doc A AbortController')
+    assert.ok(ctrl.getSeq() > seqA, 'monotonic seq MUST advance on doc switch')
+
+    // User opens Doc B's PDF preview and it resolves cleanly
+    const resB = await ctrl.load({ artifactId: 'art:docx:B', sha: 'e'.repeat(64) })
+    assert.equal(resB.outcome, 'ready')
+    if (resB.outcome === 'ready') {
+      assert.equal(resB.blobUrl, 'blob:doc-1')
+    }
+
+    // Now Doc A's stale response arrives late — MUST be ignored without touching Doc B or allocating a blob!
+    const docAPdf = Buffer.from('%PDF-1.7\nDocA-STALE\n%%EOF\n', 'utf8')
+    resolveDocA({
+      status: 200,
+      body: {
+        data_b64: docAPdf.toString('base64'),
+        total: docAPdf.length,
+        next_offset: null,
+        mime: 'application/pdf',
+        filename: 'doc-a.pptx.pdf',
+        content_encoding: 'identity',
+        sha256: 'a'.repeat(64),
+        lifecycle_status: 'canonical',
+        etag: '"etag-a"',
+      },
+    })
+
+    const resA = await loadA
+    assert.equal(resA.outcome, 'aborted')
+    assert.equal(ctrl.getBlobUrl(), 'blob:doc-1', 'late stale Doc A response must never overwrite Doc B')
+    assert.equal(createdUrls.length, 1, 'late stale Doc A response must never allocate a leaked blob URL')
+
+    // Final unmount cleanup revokes Doc B's blob URL cleanly
+    ctrl.reset()
+    assert.deepEqual(revokedUrls, createdUrls)
   })
 })

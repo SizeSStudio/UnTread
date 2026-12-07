@@ -19,6 +19,8 @@ import { UpdateBanner } from '../lib/runtime.tsx'
 import { useWaitingCount } from '../lib/waiting.ts'
 import {
   recordRecentVisited,
+  resolveWorkbenchNavShortcut,
+  shouldAutoCollapseSidebarForKb,
   useHubGet,
   usePersistedBool,
   usePersistedWidth,
@@ -85,6 +87,8 @@ export function WorkbenchShell({
   const [sidebarW, setSidebarW, resetSidebarW] = usePersistedWidth('ut.sidebarW', DEFAULT_SIDEBAR_WIDTH_PX, 220, 380)
   const [inspectorW, setInspectorW, resetInspectorW] = usePersistedWidth('ut.inspectorW', 328, 280, 460)
   const [sidebarCollapsed, setSidebarCollapsed] = usePersistedBool('ut.sidebarCollapsed', false)
+  const [kbAutoCollapsed, setKbAutoCollapsed] = useState(false)
+  const prevActiveTabRef = useRef<NavTab>(activeTab)
   const [inspectorOpen, setInspectorOpen] = usePersistedBool('ut.inspectorOpen', true)
   const [workbenchMode, setWorkbenchModeState] = useState<WorkbenchMode>(() => readWorkbenchMode())
   const [cmdOpen, setCmdOpen] = useState(false)
@@ -150,9 +154,33 @@ export function WorkbenchShell({
     setHoverPeek(false)
   }, [clearHoverPeekTimer])
 
+  // Auto-collapse outer sidebar on <=1500px desktop widths when entering the full-width 3-pane 知识 view,
+  // restoring the user's persisted sidebar state automatically on exit.
   useEffect(() => {
-    if (!sidebarCollapsed) dismissHoverPeek()
-  }, [sidebarCollapsed, dismissHoverPeek])
+    const prev = prevActiveTabRef.current
+    prevActiveTabRef.current = activeTab
+    if (activeTab === 'kb' && prev !== 'kb') {
+      const vw = typeof window !== 'undefined' ? window.innerWidth : 0
+      setKbAutoCollapsed(shouldAutoCollapseSidebarForKb({ activeTab: 'kb', viewportWidth: vw }))
+    } else if (activeTab !== 'kb' && prev === 'kb') {
+      setKbAutoCollapsed(false)
+    }
+  }, [activeTab])
+
+  const effectiveSidebarCollapsed = sidebarCollapsed || kbAutoCollapsed
+
+  const handleToggleSidebar = useCallback(() => {
+    if (kbAutoCollapsed && !sidebarCollapsed) {
+      setKbAutoCollapsed(false)
+      return
+    }
+    setKbAutoCollapsed(false)
+    setSidebarCollapsed((v) => !v)
+  }, [kbAutoCollapsed, sidebarCollapsed, setSidebarCollapsed])
+
+  useEffect(() => {
+    if (!effectiveSidebarCollapsed) dismissHoverPeek()
+  }, [effectiveSidebarCollapsed, dismissHoverPeek])
 
   useEffect(() => clearHoverPeekTimer, [clearHoverPeekTimer])
 
@@ -397,7 +425,7 @@ export function WorkbenchShell({
         setTriageOpen((v) => !v)
       } else if (mod && e.key.toLowerCase() === 'b') {
         e.preventDefault()
-        setSidebarCollapsed((v) => !v)
+        handleToggleSidebar()
       } else if (mod && e.key === '\\') {
         e.preventDefault()
         toggleInspector()
@@ -407,30 +435,31 @@ export function WorkbenchShell({
       } else if (mod && e.key === ',') {
         e.preventDefault()
         handleOpenSettings('appearance')
-      } else if (mod && e.key === '1') {
-        e.preventDefault()
-        handleNavigate('chat')
-      } else if (mod && e.key === '2') {
-        e.preventDefault()
-        handleNavigate('work')
-      } else if (mod && e.key === '3') {
-        e.preventDefault()
-        handleNavigate('reflect')
-      } else if (mod && e.key === '4') {
-        e.preventDefault()
-        handleNavigate('self')
-      } else if (
-        e.key === 'Escape' &&
-        !cmdOpen &&
-        !triageOpen &&
-        !projectModalState.open &&
-        newProjectThreadTarget === null &&
-        previewFilePath === null &&
-        !e.defaultPrevented
-      ) {
-        // defaultPrevented: a local Escape (popover, inline edit, menu) already consumed it.
-        if (selection) onSelect(null)
-        else if (narrowWindow && inspectorShown) handleCloseInspector()
+      } else {
+        const modalOpen =
+          cmdOpen ||
+          triageOpen ||
+          projectModalState.open ||
+          newProjectThreadTarget !== null ||
+          previewFilePath !== null
+        const navTarget = modalOpen
+          ? null
+          : resolveWorkbenchNavShortcut(
+              e,
+              typeof document !== 'undefined' ? document.activeElement : null,
+            )
+        if (navTarget) {
+          e.preventDefault()
+          handleNavigate(navTarget)
+        } else if (
+          e.key === 'Escape' &&
+          !modalOpen &&
+          !e.defaultPrevented
+        ) {
+          // defaultPrevented: a local Escape (popover, inline edit, menu) already consumed it.
+          if (selection) onSelect(null)
+          else if (narrowWindow && inspectorShown) handleCloseInspector()
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -448,8 +477,8 @@ export function WorkbenchShell({
     handleNavigate,
     handleNewThread,
     handleOpenSettings,
+    handleToggleSidebar,
     onSelect,
-    setSidebarCollapsed,
     toggleInspector,
   ])
 
@@ -503,7 +532,9 @@ export function WorkbenchShell({
           ? '回看工作台'
           : activeTab === 'self'
             ? '自己 · 功课与觉察'
-            : '设置中心'
+            : activeTab === 'kb'
+              ? '项目知识工作台'
+              : '设置中心'
 
   const sidebarElement = (
     <WorkbenchSidebar
@@ -552,7 +583,7 @@ export function WorkbenchShell({
         cmdOpen={cmdOpen}
         inspectorShown={inspectorShown}
         inspectorToggleRef={inspectorToggleRef}
-        onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+        onToggleSidebar={handleToggleSidebar}
         onNewThread={handleNewThread}
         onToggleInspector={toggleInspector}
         onOpenSettings={handleOpenSettings}
@@ -576,7 +607,7 @@ export function WorkbenchShell({
         />
 
         {/* Left-edge Hover-Peek overlay kept outside Group so Group children stay strictly Panel/Separator */}
-        {sidebarCollapsed ? (
+        {effectiveSidebarCollapsed ? (
           <div
             onMouseEnter={() => scheduleHoverPeek(true)}
             onMouseLeave={() => scheduleHoverPeek(false)}
@@ -601,7 +632,7 @@ export function WorkbenchShell({
           className="flex-1 min-w-0 h-full overflow-hidden"
         >
           {/* Left Sidebar */}
-          {!sidebarCollapsed ? (
+          {!effectiveSidebarCollapsed ? (
             <>
               <Panel
                 id="ut-sidebar-panel"
@@ -728,7 +759,7 @@ export function WorkbenchShell({
         onCreateProject={() => setProjectModalState({ open: true, project: null })}
         onNewProjectThread={(project) => setNewProjectThreadTarget(project)}
         onOpenMatter={(id) => handleOpenMatter(id)}
-        onToggleSidebar={() => setSidebarCollapsed((v) => !v)}
+        onToggleSidebar={handleToggleSidebar}
         onToggleInspector={toggleInspector}
         onOpenSettings={handleOpenSettings}
         specialists={specialists}

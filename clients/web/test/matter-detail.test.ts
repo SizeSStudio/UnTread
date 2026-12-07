@@ -218,6 +218,26 @@ test('shouldShowWorkbenchInspector prevents duplicate MatterTimeline while wide 
     }),
     true,
   )
+
+  // Full-width 3-pane Knowledge Workbench hides idle shell inspector until user explicitly selects an item
+  assert.equal(
+    shouldShowWorkbenchInspector({
+      activeTab: 'kb',
+      activeMatterId: null,
+      selection: null,
+      inspectorOpen: true,
+    }),
+    false,
+  )
+  assert.equal(
+    shouldShowWorkbenchInspector({
+      activeTab: 'kb',
+      activeMatterId: null,
+      selection: { kind: 'matter', id: '7' },
+      inspectorOpen: true,
+    }),
+    true,
+  )
 })
 
 test('matter approvals, related threads, and PD-03 dual-dimension reflection helpers behave cleanly', () => {
@@ -275,11 +295,11 @@ test('static guardrails: all #124 data-testids, PD-03 Vision calibration, 4-tab 
 
   const sources = new Map<string, string>(files.map(([name, file, subdir]) => [name, readTree(file, subdir)]))
 
-  // 1. Strict 4-tab foreground nav invariant in WorkbenchShell.tsx
+  // 1. Strict 5-tab foreground nav invariant in WorkbenchShell.tsx (Wave 4 promoted 知识 ⌘5)
   const shellSrc = sources.get('WorkbenchShell.tsx')!
   const navBlock = shellSrc.match(/const NAV_ITEMS[^=]*=\s*\[([\s\S]*?)\]/)?.[1] ?? ''
   const navIds = [...navBlock.matchAll(/id:\s*'([^']+)'/g)].map((m) => m[1])
-  assert.deepEqual(navIds, ['chat', 'work', 'reflect', 'self'], 'NAV_ITEMS must stay strictly 4 tabs')
+  assert.deepEqual(navIds, ['chat', 'work', 'reflect', 'self', 'kb'], 'NAV_ITEMS must include 对话/办事/回看/自己/知识')
   assert.ok(shellSrc.includes("'/api/v1/matters'"), 'WorkbenchShell must hydrate matters on pairing')
   assert.ok(shellSrc.includes("'/api/v1/projects'"), 'WorkbenchShell must hydrate projects on pairing (PD-08)')
   assert.ok(shellSrc.includes("status: 'all'"), 'WorkbenchShell must fetch all matters/projects so titles never degrade')

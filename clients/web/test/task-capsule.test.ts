@@ -324,11 +324,11 @@ test('static guardrails: PD-04/#187 composer simplification, /task natural-langu
   assert.equal(/diffStat\.files\.map\s*\(/.test(capsuleSrc), false, 'TaskStatusCapsule must not render a file tree list inside the capsule')
   assert.equal(/window\.open\s*\(/.test(capsuleSrc), false, 'TaskStatusCapsule must never call window.open directly')
 
-  // 5. Strict 4-tab nav invariant
+  // 5. Strict 5-tab nav invariant (Wave 4 promoted 知识 ⌘5)
   const shellSrc = sources.get('WorkbenchShell.tsx')!
   const navBlock = shellSrc.match(/const NAV_ITEMS[^=]*=\s*\[([\s\S]*?)\]/)?.[1] ?? ''
   const navIds = [...navBlock.matchAll(/id:\s*'([^']+)'/g)].map((m) => m[1])
-  assert.deepEqual(navIds, ['chat', 'work', 'reflect', 'self'])
+  assert.deepEqual(navIds, ['chat', 'work', 'reflect', 'self', 'kb'])
 
   // 6. Security & tone guardrails across all #126/#187 files
   for (const name of ['task-capsule.ts', 'TaskStatusCapsule.tsx', 'CompactDispatchBar.tsx', 'SlashPopover.tsx', 'ChatView.tsx', 'WorkView.tsx'] as const) {
