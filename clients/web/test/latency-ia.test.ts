@@ -210,6 +210,8 @@ describe('Issue #254 static architecture, UX resilience & PD-02 hygiene contract
   const mattersTabSrc = readWeb('src/views/work/MattersTab.tsx')
   const matterDetailSrc = readWeb('src/components/MatterDetailView.tsx')
   const kbPanelSrc = readWeb('src/components/KbWorkbenchPanel.tsx')
+  const kbViewerSrc = readWeb('src/views/kb/KbOriginalViewer.tsx')
+  const kbDocsSrc = readWeb('src/views/kb/KbDocsListTab.tsx')
   const tierSwitcherSrc = readWeb('src/components/chat/TierSwitcher.tsx')
   const contextRingSrc = readWeb('src/components/chat/ContextRing.tsx')
   const inlineWidgetSrc = readWeb('src/components/widgets/InlineWidgetFrame.tsx')
@@ -263,7 +265,9 @@ describe('Issue #254 static architecture, UX resilience & PD-02 hygiene contract
     assert.ok(tasksTabSrc.includes('areAllExecutorsHealthy'))
     assert.ok(tasksTabSrc.includes('data-testid="tasks-executor-toggle"'))
     assert.ok(mattersTabSrc.includes('w5.regroup('))
-    assert.ok(kbPanelSrc.includes('w5.kbClaimStage('))
+    assert.ok(kbPanelSrc.includes('KbWorkbench'))
+    assert.ok(kbViewerSrc.includes('w5.updateKbDocMeta('))
+    assert.ok(kbDocsSrc.includes('w5.updateKbDocMeta('))
 
     // Store event overlays in all 3 event surfaces
     assert.ok(workViewSrc.includes('mergeStoreEvents(eventsRes?.events, storeEvents)'))

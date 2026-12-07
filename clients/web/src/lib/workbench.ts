@@ -506,7 +506,7 @@ export function mergeFailedAttachments<T extends FailedSendAttachment>(
 
 // ── Global Command Palette Search & Recent History Helpers ────────────────────────────────────────────────────
 
-export type PaletteScope = 'all' | 'messages' | 'pages' | 'tasks' | 'matters' | 'rooms' | 'actions'
+export type PaletteScope = 'all' | 'messages' | 'pages' | 'kb' | 'tasks' | 'matters' | 'rooms' | 'actions'
 
 export function parseSearchPrefix(raw: string): { scope: PaletteScope | null; query: string } {
   if (raw.startsWith('#')) return { scope: 'tasks', query: raw.slice(1).trimStart() }

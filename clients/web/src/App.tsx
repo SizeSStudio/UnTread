@@ -21,6 +21,7 @@ import { LinkGateProvider } from './shell/LinkGate.tsx'
 import { WorkbenchShell } from './shell/WorkbenchShell.tsx'
 import { ChatView } from './views/ChatView.tsx'
 import { ReflectView } from './views/ReflectView.tsx'
+import { dispatchOpenKb } from './views/kb/kb-helpers.ts'
 import { SelfView } from './views/SelfView.tsx'
 import { SelftestView } from './views/SelftestView.tsx'
 import { SettingsView } from './views/SettingsView.tsx'
@@ -120,6 +121,9 @@ function WorkbenchApp() {
       handleOpenMatter(id)
     } else if (kind === 'thread') {
       handleOpenThread(id)
+    } else if (kind === 'kb' || kind === 'kb_doc') {
+      setActiveTab('reflect')
+      dispatchOpenKb({ artifactId: id })
     }
   }, [handleOpenMatter, handleOpenTaskThread, handleOpenThread, handleOpenWorkTab])
 
@@ -303,7 +307,12 @@ function WorkbenchApp() {
           onNewMatterThread={handleNewMatterThread}
         />
       ) : activeTab === 'reflect' ? (
-        <ReflectView selection={selection} onSelect={setSelection} onOpenSettings={handleOpenSettings} />
+        <ReflectView
+          selection={selection}
+          onSelect={setSelection}
+          onOpenSettings={handleOpenSettings}
+          onOpenMatter={(id) => handleOpenMatter(id)}
+        />
       ) : activeTab === 'self' ? (
         <SelfView selection={selection} onSelect={setSelection} onOpenSettings={handleOpenSettings} />
       ) : (

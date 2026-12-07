@@ -17,6 +17,7 @@ import type {
   SelfItemPatchReq, SelfMarkReq, SuggestionActReq,
 } from "../../../../protocol/api/ledgers.ts";
 import type { KbClaimGovernanceReq, ProposalDecideReq } from "../../../../protocol/api/itself.ts";
+import type { KbDocMetaReq } from "../../../../protocol/api/kb.ts";
 import type { RoomMessageCreateReq, RoomPatchReq } from "../../../../protocol/api/rooms.ts";
 import type { TaskPatchReq } from "../../../../protocol/api/tasks.ts";
 import type { z } from "zod";
@@ -331,6 +332,10 @@ export function makeW5Actions(w: Writes, _store: Store, now: () => number = Date
     },
     kbClaimStage(req: In<typeof KbClaimGovernanceReq>): Promise<WriteResult> {
       return w.write({ method: "POST", path: "/api/v1/memory/kb-claim-stage", body: req, target: `kb_claim:${req.claim_id}` });
+    },
+    /** KB 1.0 Wave 1-C/2-C: pin canonical, mark legacy/draft, reassign entity/class, or save routing rule. */
+    updateKbDocMeta(req: In<typeof KbDocMetaReq>): Promise<WriteResult> {
+      return w.write({ method: "POST", path: "/api/v1/kb/doc-meta", body: req, target: `kb_doc:${req.artifact_id}` });
     },
     compactThread(id: string, req: In<typeof CompactReq> = {}): Promise<WriteResult> {
       return w.write({ method: "POST", path: `/api/v1/threads/${enc(id)}/compact`, body: req, target: `thread:${id}:compact` });
