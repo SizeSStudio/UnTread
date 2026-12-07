@@ -256,11 +256,14 @@ export function KbWorkbench({
   const [docsLoadingMore, setDocsLoadingMore] = useState(false)
   const [docsError, setDocsError] = useState<string | null>(null)
 
-  // Live refresh nonces & "刚更新" indicators
+  // Live refresh nonces, monotonic request seq guards & "刚更新" indicators
   const [refreshNonce, setRefreshNonce] = useState(0)
   const [manualFreshEntities, setManualFreshEntities] = useState<Set<string>>(() => new Set())
+  const [seenEntityTs, setSeenEntityTs] = useState<Map<string, number>>(() => new Map())
   const [freshDocIds, setFreshDocIds] = useState<Set<string>>(() => new Set())
   const lastLiveSeqRef = useRef<number>(0)
+  const entitiesReqSeqRef = useRef<number>(0)
+  const docsReqSeqRef = useRef<number>(0)
 
   // Subscribe to real-time Noise NK signals (`kb_doc` & `wiki_entity`)
   const liveKbDocs = useList(store, 'kb_doc')
@@ -318,11 +321,13 @@ export function KbWorkbench({
   // Load entity list from `GET /api/v1/wiki/entities` (falling back smoothly to `GET /api/v1/kb/docs` synthesis on 404)
   const loadEntities = useCallback(async () => {
     if (connState.s !== 'live') return
+    const reqSeq = ++entitiesReqSeqRef.current
     setEntitiesLoading(true)
     try {
       const res = await conn.request('GET', '/api/v1/wiki/entities', {
         query: { include_studies: '1' },
       })
+      if (entitiesReqSeqRef.current !== reqSeq) return
       if (res.status >= 200 && res.status < 300) {
         const data = res.body as WikiEntitiesRes
         const list = Array.isArray(data.entities) ? data.entities : []
@@ -347,6 +352,7 @@ export function KbWorkbench({
       const fb = await conn.request('GET', '/api/v1/kb/docs', {
         query: { lifecycle: 'all', grouped: '1', limit: '200' },
       })
+      if (entitiesReqSeqRef.current !== reqSeq) return
       if (fb.status >= 200 && fb.status < 300) {
         const parsed = KbDocsRes.safeParse(fb.body)
         if (parsed.success) {
@@ -375,18 +381,22 @@ export function KbWorkbench({
     } catch {
       /* keep prior state on transient error */
     } finally {
-      setEntitiesLoading(false)
+      if (entitiesReqSeqRef.current === reqSeq) setEntitiesLoading(false)
     }
   }, [connState.s, hasAutoPickedTarget])
 
   useEffect(() => {
     void loadEntities()
+    return () => {
+      entitiesReqSeqRef.current += 1
+    }
   }, [loadEntities, refreshNonce])
 
-  // Load docs list for active target & filters (`GET /api/v1/kb/docs`)
+  // Load docs list for active target & filters (`GET /api/v1/kb/docs`) with monotonic seq guard
   const loadDocs = useCallback(
     async (cursor?: string | null) => {
       if (connState.s !== 'live') return
+      const reqSeq = ++docsReqSeqRef.current
       const append = Boolean(cursor)
       if (append) setDocsLoadingMore(true)
       else setDocsLoading(true)
@@ -394,6 +404,7 @@ export function KbWorkbench({
       try {
         const query = buildKbDocsQueryParams(selectedTarget, docFilters, cursor)
         const res = await conn.request('GET', '/api/v1/kb/docs', { query })
+        if (docsReqSeqRef.current !== reqSeq) return
         if (res.status >= 200 && res.status < 300) {
           const parsed = KbDocsRes.safeParse(res.body)
           if (parsed.success) {
@@ -415,10 +426,13 @@ export function KbWorkbench({
           setDocsError(msg || `加载文档列表失败（状态码 ${res.status}）`)
         }
       } catch (e) {
+        if (docsReqSeqRef.current !== reqSeq) return
         setDocsError(e instanceof Error ? e.message : '连接中断，无法拉取文档列表')
       } finally {
-        if (append) setDocsLoadingMore(false)
-        else setDocsLoading(false)
+        if (docsReqSeqRef.current === reqSeq) {
+          if (append) setDocsLoadingMore(false)
+          else setDocsLoading(false)
+        }
       }
     },
     [connState.s, selectedTarget, docFilters],
@@ -426,6 +440,9 @@ export function KbWorkbench({
 
   useEffect(() => {
     void loadDocs(null)
+    return () => {
+      docsReqSeqRef.current += 1
+    }
   }, [loadDocs, refreshNonce])
 
   // React to real-time Noise NK `kb_doc` & `wiki_entity` events: light up "刚更新" dot + quiet refresh!
@@ -471,26 +488,43 @@ export function KbWorkbench({
         liveKbDocs,
         liveWikiEntities,
         mountTs: mountTsRef.current,
+        seenEntityTs,
       }),
-    [manualFreshEntities, liveKbDocs, liveWikiEntities],
+    [manualFreshEntities, liveKbDocs, liveWikiEntities, seenEntityTs],
   )
 
-  // Clear "刚更新" indicator when user opens that entity
-  const handleSelectTarget = useCallback((target: KbWorkbenchTarget) => {
-    setSelectedTarget(target)
-    setHasAutoPickedTarget(true)
-    setDocFilters((prev) => ({ ...prev, docClass: null, q: '' }))
-    if (target.kind === 'entity') {
-      setManualFreshEntities((prev) => {
-        if (!prev.has(target.entityId)) return prev
-        const next = new Set(prev)
-        next.delete(target.entityId)
-        return next
-      })
-    } else {
-      setCenterTab('docs')
-    }
-  }, [])
+  // Clear "刚更新" indicator when user opens that entity (recording dismissed watermark so old events don't re-light it)
+  const handleSelectTarget = useCallback(
+    (target: KbWorkbenchTarget) => {
+      setSelectedTarget(target)
+      setHasAutoPickedTarget(true)
+      setDocFilters((prev) => ({ ...prev, docClass: null, q: '' }))
+      if (target.kind === 'entity') {
+        const entityId = target.entityId
+        setManualFreshEntities((prev) => {
+          if (!prev.has(entityId)) return prev
+          const next = new Set(prev)
+          next.delete(entityId)
+          return next
+        })
+        let latestTs = Date.now()
+        for (const r of liveKbDocs) {
+          if (r.data.entity_id === entityId && r.data.ts > latestTs) latestTs = r.data.ts
+        }
+        for (const r of liveWikiEntities) {
+          if (r.data.id === entityId && r.data.ts > latestTs) latestTs = r.data.ts
+        }
+        setSeenEntityTs((prev) => {
+          const next = new Map(prev)
+          next.set(entityId, Math.max(prev.get(entityId) ?? 0, latestTs))
+          return next
+        })
+      } else {
+        setCenterTab('docs')
+      }
+    },
+    [liveKbDocs, liveWikiEntities],
+  )
 
   const handleSelectDoc = useCallback((artifactId: string, versionSha: string | null = null) => {
     setSelectedDocId(artifactId)

@@ -4,7 +4,7 @@
 //   with clickable `[art:...]` chips opening that exact document in the Right Pane.
 // - Graceful 404 fallback when `/api/v1/wiki/*` is not yet mounted on the connected Hub.
 import { BookOpen, FileText, GitBranch, Lock, RefreshCw, RotateCcw, Shield, Users } from 'lucide-react'
-import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { DocClass, KbDocSummary } from '../../../../../protocol/api/kb.ts'
 import { newOpId } from '../../../../shared/src/conn/writes.ts'
 import type { LinkVerdict } from '../../../../shared/src/render/links.ts'
@@ -299,6 +299,8 @@ export function KbWikiBriefTab({
   const [unavailable, setUnavailable] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
+  const briefReqSeqRef = useRef(0)
+  const prevEntityIdRef = useRef<string | null>(null)
   const [editingZoneA, setEditingZoneA] = useState(false)
   const [zoneADraft, setZoneADraft] = useState('')
   const [curateReason, setCurateReason] = useState('')
@@ -315,7 +317,11 @@ export function KbWikiBriefTab({
   }, [entityDocs])
 
   const loadEntityBrief = useCallback(async () => {
-    if (connState.s !== 'live' || !entityId) return
+    const reqSeq = ++briefReqSeqRef.current
+    if (connState.s !== 'live' || !entityId) {
+      setLoading(false)
+      return
+    }
     setLoading(true)
     setError(null)
     setUnavailable(false)
@@ -323,6 +329,7 @@ export function KbWikiBriefTab({
       const res = await conn.request('GET', '/api/v1/wiki/entity', {
         query: { entity_id: entityId },
       })
+      if (briefReqSeqRef.current !== reqSeq) return
       if (res.status >= 200 && res.status < 300) {
         const data = res.body as WikiEntityDetailRes
         setDetail(data)
@@ -339,28 +346,41 @@ export function KbWikiBriefTab({
       const msg = (res.body as { error?: string } | null)?.error
       setError(msg || `加载项目简报失败（状态码 ${res.status}）`)
     } catch (e) {
+      if (briefReqSeqRef.current !== reqSeq) return
       setError(e instanceof Error ? e.message : '连接中断，无法读取项目简报')
     } finally {
-      setLoading(false)
+      if (briefReqSeqRef.current === reqSeq) setLoading(false)
     }
   }, [connState.s, entityId])
 
   useEffect(() => {
-    setUndoSha(null)
-    setCurateReason('')
+    const switched = prevEntityIdRef.current !== entityId
+    prevEntityIdRef.current = entityId
+    if (switched) {
+      setDetail(null)
+      setEditingZoneA(false)
+      setZoneADraft('')
+      setStaleConflict(false)
+      setUndoSha(null)
+      setCurateReason('')
+    }
     void loadEntityBrief()
-  }, [loadEntityBrief, refreshNonce])
+    return () => {
+      briefReqSeqRef.current += 1
+    }
+  }, [entityId, loadEntityBrief, refreshNonce])
 
   const handleSaveZoneA = async () => {
     if (savingZoneA || !entityId) return
+    const targetEntityId = entityId
     setSavingZoneA(true)
     setStaleConflict(false)
     try {
       const body: Record<string, unknown> = {
-        entity_id: entityId,
+        entity_id: targetEntityId,
         zone_a: zoneADraft,
       }
-      if (detail?.hash) body.hash = detail.hash
+      if (detail?.entity?.id === targetEntityId && detail.hash) body.hash = detail.hash
       if (curateReason.trim()) body.reason = curateReason.trim()
 
       const res = await conn.request('POST', '/api/v1/wiki/curate', {

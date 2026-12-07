@@ -385,15 +385,17 @@ export function computeFreshEntityIds(args: {
   liveKbDocs: readonly { data: KbDocEvent }[]
   liveWikiEntities: readonly { data: WikiEntityEvent }[]
   mountTs: number
+  seenEntityTs?: ReadonlyMap<string, number>
 }): Set<string> {
   const out = new Set<string>(args.manualFreshIds)
+  const thresholdFor = (entityId: string) => Math.max(args.mountTs, args.seenEntityTs?.get(entityId) ?? 0)
   for (const r of args.liveKbDocs) {
-    if (r.data.ts > args.mountTs && r.data.entity_id) {
+    if (r.data.entity_id && r.data.ts > thresholdFor(r.data.entity_id)) {
       out.add(r.data.entity_id)
     }
   }
   for (const r of args.liveWikiEntities) {
-    if (r.data.ts > args.mountTs) {
+    if (r.data.ts > thresholdFor(r.data.id)) {
       out.add(r.data.id)
     }
   }
@@ -661,23 +663,47 @@ export const KB_DESKTOP_ARTIFACT_SANDBOX = 'allow-scripts allow-forms allow-popu
 /** Exact browser meta CSP blocking scripts, network fetches, plugins, and remote assets while keeping inline styles & data images. */
 export const KB_HTML_STRICT_META_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
 
-const EXISTING_META_CSP_RE =
-  /<meta\b[^>]*http-equiv\s*=\s*(?:"content-security-policy"|'content-security-policy'|content-security-policy)[^>]*>/gi
-const BASE_TAG_RE = /<base\b[^>]*>/gi
+const EXISTING_META_CSP_OR_REFRESH_RE =
+  /<meta\b(?:"[^"]*"|'[^']*'|[^>"'])*\bhttp-equiv\s*=\s*(?:"(?:content-security-policy|refresh)"|'(?:content-security-policy|refresh)'|(?:content-security-policy|refresh)\b)(?:"[^"]*"|'[^']*'|[^>"'])*>/gi
+const BASE_TAG_RE = /<base\b(?:"[^"]*"|'[^']*'|[^>"'])*>/gi
+const HTML_COMMENT_OR_OPEN_TAG_RE =
+  /<!--[\s\S]*?-->|<!--[\s\S]*$|<([a-zA-Z][a-zA-Z0-9:-]*)\b(?:"[^"]*"|'[^']*'|[^>"'])*>/g
+
+/** Locate the first real opening `<tagName>` strictly outside HTML comments (and honoring quoted attrs). */
+function findFirstOpenTagOutsideComments(
+  html: string,
+  tagName: 'head' | 'html',
+): { start: number; end: number } | null {
+  HTML_COMMENT_OR_OPEN_TAG_RE.lastIndex = 0
+  for (let m: RegExpExecArray | null; (m = HTML_COMMENT_OR_OPEN_TAG_RE.exec(html)) !== null; ) {
+    const token = m[0]!
+    if (token.startsWith('<!--')) continue
+    if (m[1]?.toLowerCase() === tagName) {
+      return { start: m.index, end: m.index + token.length }
+    }
+  }
+  return null
+}
 
 /**
- * Inject strict static-only Content-Security-Policy meta tag at the very top of `<head>` for browser `<iframe sandbox="" srcDoc>`.
- * Strips any author-supplied CSP meta or `<base>` tag so untrusted HTML cannot weaken CSP or hijack relative URLs.
+ * Inject strict static-only Content-Security-Policy meta tag at the very top of the first real `<head>`
+ * outside HTML comments for browser `<iframe sandbox="" srcDoc>`.
+ * Strips any author-supplied CSP meta, `<meta http-equiv="refresh">`, or `<base>` tag so untrusted HTML
+ * cannot weaken CSP, auto-redirect, or hijack relative URLs.
  */
 export function withStrictMetaCsp(rawHtml: string): string {
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${KB_HTML_STRICT_META_CSP}">`
-  const cleaned = rawHtml.replace(EXISTING_META_CSP_RE, '').replace(BASE_TAG_RE, '')
+  const cleaned = rawHtml
+    .replace(EXISTING_META_CSP_OR_REFRESH_RE, '')
+    .replace(BASE_TAG_RE, '')
 
-  if (/<head\b[^>]*>/i.test(cleaned)) {
-    return cleaned.replace(/<head\b[^>]*>/i, (match) => `${match}\n${cspMeta}\n`)
+  const headTag = findFirstOpenTagOutsideComments(cleaned, 'head')
+  if (headTag) {
+    return `${cleaned.slice(0, headTag.end)}\n${cspMeta}\n${cleaned.slice(headTag.end)}`
   }
-  if (/<html\b[^>]*>/i.test(cleaned)) {
-    return cleaned.replace(/<html\b[^>]*>/i, (match) => `${match}\n<head><meta charset="utf-8">\n${cspMeta}</head>\n`)
+  const htmlTag = findFirstOpenTagOutsideComments(cleaned, 'html')
+  if (htmlTag) {
+    return `${cleaned.slice(0, htmlTag.end)}\n<head><meta charset="utf-8">\n${cspMeta}</head>\n${cleaned.slice(htmlTag.end)}`
   }
   return [
     '<!doctype html>',

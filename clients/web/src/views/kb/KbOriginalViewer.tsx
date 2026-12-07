@@ -259,7 +259,11 @@ export function KbOriginalViewer({
   // Download busy state
   const [downloading, setDownloading] = useState(false)
 
-  // Lossless AI Session (.jsonl.gz) state
+  // Lossless AI Session (.jsonl.gz) state + abort/sequence refs preventing cross-doc races
+  const detailReqSeqRef = useRef(0)
+  const prevArtifactIdRef = useRef<string | null>(null)
+  const sessionAbortRef = useRef<AbortController | null>(null)
+  const sessionReqSeqRef = useRef(0)
   const [sessionExpanded, setSessionExpanded] = useState(false)
   const [sessionLoading, setSessionLoading] = useState(false)
   const [sessionProgress, setSessionProgress] = useState<{ loaded: number; total: number | null } | null>(null)
@@ -270,6 +274,12 @@ export function KbOriginalViewer({
   const [sessionRoleFilter, setSessionRoleFilter] = useState<'all' | 'user' | 'assistant' | 'tool'>('all')
   const [sessionPage, setSessionPage] = useState(1)
 
+  const abortSessionPull = useCallback(() => {
+    sessionAbortRef.current?.abort()
+    sessionAbortRef.current = null
+    sessionReqSeqRef.current += 1
+  }, [])
+
   const revokeStagedHtml = useCallback(() => {
     const tok = stagedTokenRef.current
     stagedTokenRef.current = null
@@ -278,10 +288,12 @@ export function KbOriginalViewer({
     }
   }, [])
 
-  // 1. Load document detail (`GET /api/v1/kb/doc?artifact_id=...`)
+  // 1. Load document detail (`GET /api/v1/kb/doc?artifact_id=...`) with monotonic seq guard
   const loadDetail = useCallback(async () => {
+    const reqSeq = ++detailReqSeqRef.current
     if (!artifactId || connState.s !== 'live') {
       setDetail(null)
+      setDetailLoading(false)
       return
     }
     setDetailLoading(true)
@@ -290,6 +302,7 @@ export function KbOriginalViewer({
       const res = await conn.request('GET', '/api/v1/kb/doc', {
         query: { artifact_id: artifactId },
       })
+      if (detailReqSeqRef.current !== reqSeq) return
       if (res.status >= 200 && res.status < 300) {
         const parsed = KbDocRes.safeParse(res.body)
         if (parsed.success) {
@@ -307,31 +320,60 @@ export function KbOriginalViewer({
         setDetailError(msg || `读取文档详情失败（状态码 ${res.status}）`)
       }
     } catch (e) {
+      if (detailReqSeqRef.current !== reqSeq) return
       setDetailError(e instanceof Error ? e.message : '连接中断，无法读取文档详情')
     } finally {
-      setDetailLoading(false)
+      if (detailReqSeqRef.current === reqSeq) setDetailLoading(false)
     }
   }, [artifactId, connState.s])
 
   useEffect(() => {
-    setEditMetaOpen(false)
-    setEditRememberRule(false)
-    setEditRuleErr(null)
-    setViewMode('rendered')
-    setMobileInlinePdf(false)
-    setSessionExpanded(false)
-    setSessionTranscript(null)
-    setSessionError(null)
-    setSessionFallbackPreview(false)
-    setSessionQuery('')
-    setSessionRoleFilter('all')
-    setSessionPage(1)
+    const docChanged = prevArtifactIdRef.current !== artifactId
+    prevArtifactIdRef.current = artifactId
+    if (docChanged) {
+      abortSessionPull()
+      setDetail(null)
+      setEditMetaOpen(false)
+      setEditRememberRule(false)
+      setEditRuleErr(null)
+      setViewMode('rendered')
+      setMobileInlinePdf(false)
+      setHtmlAllowNetwork(false)
+      setSessionExpanded(false)
+      setSessionLoading(false)
+      setSessionProgress(null)
+      setSessionTranscript(null)
+      setSessionError(null)
+      setSessionFallbackPreview(false)
+      setSessionQuery('')
+      setSessionRoleFilter('all')
+      setSessionPage(1)
+    }
     void loadDetail()
-  }, [loadDetail, refreshNonce])
+    return () => {
+      detailReqSeqRef.current += 1
+    }
+  }, [artifactId, loadDetail, refreshNonce, abortSessionPull])
 
   const doc = detail?.doc ?? null
   const viewerFormat = useMemo(() => (doc ? classifyViewerFormat(doc) : 'text'), [doc])
   const activeSha = selectedVersionSha || detail?.vault.blob_sha256 || null
+
+  // Reset per-document network permission & cancel in-flight raw session pulls whenever doc or version changes (and on unmount)
+  useEffect(() => {
+    setHtmlAllowNetwork(false)
+    abortSessionPull()
+    setSessionExpanded(false)
+    setSessionLoading(false)
+    setSessionProgress(null)
+    setSessionTranscript(null)
+    setSessionError(null)
+    setSessionFallbackPreview(false)
+    setSessionPage(1)
+    return () => {
+      abortSessionPull()
+    }
+  }, [artifactId, activeSha, abortSessionPull])
 
   // 2. Pull archived original bytes when format requires it (Markdown/TXT/CSV/Snapshot/PDF/HTML).
   //    Always cleans up AbortController, PDF URL.createObjectURL, and Electron ut-artifact:// staged token!
@@ -427,11 +469,14 @@ export function KbOriginalViewer({
 
       if (viewerFormat === 'html' && bridge?.artifact?.stageSite) {
         try {
+          // Always pass decompressed UTF-8 bytes when vault payload is gzip-encoded, and default offline per doc
+          const htmlBytes =
+            res.contentEncoding === 'gzip' ? new TextEncoder().encode(decodedText) : res.bytes
           const st = await bridge.artifact.stageSite({
             id: `kb-${doc.id.slice(0, 40)}-${(res.sha256 || 'cur').slice(0, 12)}`,
             entry: 'index.html',
-            files: [{ path: 'index.html', bytes: res.bytes, mime: 'text/html; charset=utf-8' }],
-            allowNetwork: htmlAllowNetwork,
+            files: [{ path: 'index.html', bytes: htmlBytes, mime: 'text/html; charset=utf-8' }],
+            allowNetwork: false,
           })
           if (!alive) {
             void bridge.artifact.revoke(st.token).catch(() => {})
@@ -439,6 +484,7 @@ export function KbOriginalViewer({
           }
           stagedTokenRef.current = st.token
           setStagedHtml(st)
+          setHtmlAllowNetwork(false)
         } catch {
           // Fall back cleanly to strict browser `<iframe sandbox="" srcDoc>`
           setStagedHtml(null)
@@ -457,9 +503,15 @@ export function KbOriginalViewer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc?.id, activeSha, detail?.vault.stored, viewerFormat, connState.s, revokeStagedHtml])
 
-  // 3. Expand full lossless `.jsonl.gz` AI Session on demand
+  // 3. Expand full lossless `.jsonl.gz` AI Session on demand (with AbortController & monotonic seq guard)
   const handleExpandRawSession = async () => {
     if (!doc || sessionLoading) return
+    abortSessionPull()
+    const ctrl = new AbortController()
+    sessionAbortRef.current = ctrl
+    const reqSeq = sessionReqSeqRef.current
+    const isStale = () => ctrl.signal.aborted || sessionReqSeqRef.current !== reqSeq
+
     setSessionExpanded(true)
     setSessionLoading(true)
     setSessionError(null)
@@ -475,18 +527,23 @@ export function KbOriginalViewer({
           sha: activeSha,
           decompress: false,
           maxBytes: 64 * 1024 * 1024,
-          onProgress: (loaded, total) => setSessionProgress({ loaded, total }),
+          signal: ctrl.signal,
+          onProgress: (loaded, total) => {
+            if (!isStale()) setSessionProgress({ loaded, total })
+          },
         },
         (m, p, o) => conn.request(m, p, o),
       )
+      if (isStale()) return
       if (!res.ok) {
-        setSessionError(res.error)
+        if (res.code !== 'aborted') setSessionError(res.error)
         return
       }
       setOrigFilename(res.filename)
 
       if (res.contentEncoding === 'gzip') {
         const uz = await gunzipBytesToText(res.bytes)
+        if (isStale()) return
         if (uz.ok) {
           setSessionTranscript(parseRawSessionJsonl(uz.text))
           return
@@ -499,12 +556,16 @@ export function KbOriginalViewer({
               sha: activeSha,
               decompress: true,
               maxBytes: SERVER_DECOMPRESS_PREVIEW_CAP,
-              onProgress: (loaded, total) => setSessionProgress({ loaded, total }),
+              signal: ctrl.signal,
+              onProgress: (loaded, total) => {
+                if (!isStale()) setSessionProgress({ loaded, total })
+              },
             },
             (m, p, o) => conn.request(m, p, o),
           )
+          if (isStale()) return
           if (!fb.ok) {
-            setSessionError(fb.error)
+            if (fb.code !== 'aborted') setSessionError(fb.error)
             return
           }
           setSessionFallbackPreview(true)
@@ -517,7 +578,8 @@ export function KbOriginalViewer({
 
       setSessionTranscript(parseRawSessionJsonl(decodeUtf8Bytes(res.bytes)))
     } finally {
-      setSessionLoading(false)
+      if (sessionAbortRef.current === ctrl) sessionAbortRef.current = null
+      if (sessionReqSeqRef.current === reqSeq) setSessionLoading(false)
     }
   }
 

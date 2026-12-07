@@ -414,6 +414,49 @@ describe('POST /api/v1/kb/doc-meta mutations, Inbox remember_rule & real-time St
     assert.equal(fresh.has('work:beta'), true)
     assert.equal(fresh.has('studies/bazi'), true)
 
+    // Clicking an entity records its seenEntityTs watermark and immediately clears its "刚更新" dot
+    const afterDismissAlpha = computeFreshEntityIds({
+      manualFreshIds: new Set(['studies/bazi']),
+      liveKbDocs: store.list('kb_doc'),
+      liveWikiEntities: store.list('wiki_entity'),
+      mountTs: 1_760_000_500_000,
+      seenEntityTs: new Map([['work:alpha', 1_760_000_999_000]]),
+    })
+    assert.equal(afterDismissAlpha.has('work:alpha'), false, 'dismissed entity must not stay lit from old events')
+    assert.equal(afterDismissAlpha.has('work:beta'), true)
+
+    // A brand-new event arriving strictly after seenEntityTs re-lights the entity
+    store.ev({
+      t: 'ev',
+      seq: 103,
+      op: 'upsert',
+      entity: 'kb_doc',
+      id: 'art:live:2',
+      data: {
+        id: 'art:live:2',
+        entity_id: 'work:alpha',
+        domain: 'work:main',
+        title: '二次更新文档',
+        doc_class: 'decision_final',
+        lifecycle_status: 'canonical',
+        doc_family_id: 'fam:live2',
+        inbox_state: 'resolved',
+        vault_status: 'stored',
+        version_label: 'v3',
+        version_count: 3,
+        mtime: 1_760_002_000_000,
+        ts: 1_760_002_000_000,
+      },
+    })
+    const afterNewEvent = computeFreshEntityIds({
+      manualFreshIds: new Set(),
+      liveKbDocs: store.list('kb_doc'),
+      liveWikiEntities: store.list('wiki_entity'),
+      mountTs: 1_760_000_500_000,
+      seenEntityTs: new Map([['work:alpha', 1_760_000_999_000]]),
+    })
+    assert.equal(afterNewEvent.has('work:alpha'), true, 'newer event past seenEntityTs must re-light entity')
+
     // Cross-view jump bridge helpers work cleanly
     dispatchOpenKb({ entityId: 'work:alpha', artifactId: 'art:live:1' })
     assert.equal(hasPendingKbOpen(), true)
@@ -436,20 +479,42 @@ describe('HTML strict sandbox="" & Meta CSP injection, PDF safety & format class
     const hostileHtml = [
       '<!doctype html><html><head>',
       '<meta http-equiv="Content-Security-Policy" content="default-src * \'unsafe-inline\' \'unsafe-eval\'">',
+      '<meta http-equiv="refresh" content="0;url=https://evil.invalid/phish">',
+      '<meta content="0;url=https://evil.invalid/rev" http-equiv=refresh>',
       '<base href="https://evil.invalid/">',
       '<title>Report</title>',
       '</head><body><h1>Hello</h1><script>alert(1)</script></body></html>',
     ].join('')
 
     const safeDoc = withStrictMetaCsp(hostileHtml)
-    assert.equal(safeDoc.includes('evil.invalid'), false, 'attacker <base> tag must be stripped')
+    assert.equal(safeDoc.includes('evil.invalid'), false, 'attacker <base> and meta refresh tags must be stripped')
     assert.equal(safeDoc.includes('unsafe-eval'), false, 'attacker CSP meta tag must be stripped')
+    assert.equal(/http-equiv\s*=\s*["']?refresh/i.test(safeDoc), false, '<meta http-equiv="refresh"> must be stripped')
     assert.ok(
       safeDoc.includes(
         `<meta http-equiv="Content-Security-Policy" content="${KB_HTML_STRICT_META_CSP}">`,
       ),
       'strict meta CSP must be injected inside <head>',
     )
+
+    // Leading HTML comment containing fake <head> / <html> must NOT trap our CSP meta inside the comment!
+    const commentedAttack =
+      '<!-- preview <head><title>fake</title></head> -->\n<!doctype html><html><head><title>Real</title></head><body>Hi</body></html>'
+    const safeCommented = withStrictMetaCsp(commentedAttack)
+    const commentEnd = safeCommented.indexOf('-->')
+    const cspIdx = safeCommented.indexOf(`content="${KB_HTML_STRICT_META_CSP}"`)
+    assert.ok(commentEnd > 0 && cspIdx > commentEnd, 'strict meta CSP must be injected outside leading HTML comment')
+    assert.ok(
+      safeCommented.slice(0, commentEnd).includes('Content-Security-Policy') === false,
+      'CSP meta must never be placed inside an HTML comment',
+    )
+
+    // Fragment with ONLY a commented <head> wraps cleanly with a real <head> carrying strict meta CSP
+    const commentOnlyFrag = '<!-- <head><html> --><div>body only</div>'
+    const safeCommentOnly = withStrictMetaCsp(commentOnlyFrag)
+    const realHeadIdx = safeCommentOnly.indexOf('<head>')
+    const realCspIdx = safeCommentOnly.indexOf(`content="${KB_HTML_STRICT_META_CSP}"`)
+    assert.ok(realHeadIdx >= 0 && realCspIdx > realHeadIdx && realCspIdx < safeCommentOnly.indexOf('<!-- <head>'))
 
     // Fragment without <head> gets wrapped cleanly with strict meta CSP
     const frag = withStrictMetaCsp('<p>plain fragment</p>')
@@ -620,6 +685,25 @@ describe('Chunked Vault original pull, gzip decompression & 100% lossless AI ses
     const codexBlock = parsed.turns[3]!.blocks.find((b) => b.kind === 'tool_result')
     assert.ok(codexBlock?.content.includes('D'.repeat(900)))
     assert.ok(codexBlock?.content.includes('EOF_MARKER'))
+
+    // Aborting mid-pull stops cleanly without fetching remaining chunks
+    const abortCtrl = new AbortController()
+    let abortedCalls = 0
+    const abortRes = await pullKbOriginal(
+      {
+        artifactId: 'art:sess:abort',
+        decompress: false,
+        signal: abortCtrl.signal,
+      },
+      async (_m, _p, opts) => {
+        abortedCalls += 1
+        abortCtrl.abort()
+        return fakeReq(_m, _p, opts)
+      },
+    )
+    assert.equal(abortRes.ok, false)
+    if (!abortRes.ok) assert.equal(abortRes.code, 'aborted')
+    assert.equal(abortedCalls, 1, 'aborted pull must not issue second chunk request')
   })
 
   it('paginates raw session turns at 50 per page and filters by role/keyword', () => {
@@ -796,25 +880,36 @@ describe('SSR smoke render & strict CSP / zero-jargon / hygiene guardrails', () 
       }
     }
 
-    // Specific security invariants in KbOriginalViewer.tsx
+    // Specific security & concurrency-safety invariants in KbOriginalViewer.tsx
     const viewerSrc = readWeb('src/views/kb/KbOriginalViewer.tsx')
     assert.ok(viewerSrc.includes('sandbox={KB_BROWSER_HTML_SANDBOX}'), 'Browser HTML preview must enforce sandbox=""')
     assert.ok(viewerSrc.includes('srcDoc={strictBrowserHtml}'), 'Browser HTML preview must render strictBrowserHtml')
     assert.ok(viewerSrc.includes('withStrictMetaCsp(origText)'), 'Browser HTML preview must inject strict meta CSP')
     assert.ok(viewerSrc.includes('bridge?.artifact?.stageSite'), 'Desktop HTML preview must use ut-artifact:// bridge')
+    assert.ok(
+      viewerSrc.includes("res.contentEncoding === 'gzip' ? new TextEncoder().encode(decodedText) : res.bytes"),
+      'Desktop HTML staging must pass decompressed UTF-8 bytes when vault payload is gzipped',
+    )
+    assert.ok(viewerSrc.includes('allowNetwork: false'), 'Desktop HTML staging must default offline per document')
+    assert.ok(viewerSrc.includes('setHtmlAllowNetwork(false)'), 'Switching docs/versions must reset htmlAllowNetwork')
+    assert.ok(viewerSrc.includes('sessionAbortRef'), 'Raw session expansion must abort on doc switch/unmount')
+    assert.ok(viewerSrc.includes('detailReqSeqRef'), 'Document detail loader must guard against stale responses')
     assert.ok(viewerSrc.includes('URL.createObjectURL('), 'PDF preview must render from memory Blob URL')
     assert.ok(viewerSrc.includes('URL.revokeObjectURL('), 'PDF preview MUST revoke Blob URL on unmount/change')
     assert.ok(viewerSrc.includes('展开完整原始对话'), 'AI session viewer must provide full raw conversation expansion')
     assert.ok(viewerSrc.includes('decompress: false'), 'AI session viewer must pull compressed .jsonl.gz with decompress=0')
 
-    // Specific security invariants in KbWorkbench.tsx & KbWikiBriefTab.tsx
+    // Specific security & concurrency-safety invariants in KbWorkbench.tsx & KbWikiBriefTab.tsx
     const wbSrc = readWeb('src/views/kb/KbWorkbench.tsx')
     assert.ok(wbSrc.includes("useList(store, 'kb_doc')"), 'KbWorkbench must subscribe to live kb_doc store events')
     assert.ok(wbSrc.includes("useList(store, 'wiki_entity')"), 'KbWorkbench must subscribe to live wiki_entity store events')
+    assert.ok(wbSrc.includes('docsReqSeqRef'), 'KbWorkbench loadDocs must guard against out-of-order responses')
+    assert.ok(wbSrc.includes('seenEntityTs'), 'KbWorkbench must persist per-entity seen watermark so clicking clears fresh dot')
 
     const wikiSrc = readWeb('src/views/kb/KbWikiBriefTab.tsx')
     assert.ok(wikiSrc.includes("'/api/v1/wiki/curate'"))
     assert.ok(wikiSrc.includes("'/api/v1/wiki/compile'"))
     assert.ok(wikiSrc.includes('w5.rollbackMemory('))
+    assert.ok(wikiSrc.includes('briefReqSeqRef'), 'KbWikiBriefTab loadEntityBrief must guard against cross-entity races')
   })
 })
