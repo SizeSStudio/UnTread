@@ -369,6 +369,7 @@ describe('Wave 3 Kanban Board & Plan DAG static contracts, API wiring, and secur
   const mattersSrc = readWeb('src/views/work/MattersTab.tsx')
   const tasksSrc = readWeb('src/views/work/TasksTab.tsx')
   const kbSrc = readWeb('src/components/KbWorkbenchPanel.tsx')
+  const jobsMemSrc = readWeb('src/views/settings/JobsMemoryPane.tsx')
 
   it('wires all three surfaces to their protocol APIs through the w5 write queue with graceful fallbacks', () => {
     // MattersTab: List | Board | Plan switcher, w5.patchMatterStage + w5.regroup fallback, legacy testids intact
@@ -394,6 +395,16 @@ describe('Wave 3 Kanban Board & Plan DAG static contracts, API wiring, and secur
     assert.ok(kbSrc.includes('w5.kbClaimStage('))
     assert.ok(kbSrc.includes('<KanbanBoard'))
     assert.ok(kbSrc.includes('data-testid="kb-claim-preview-modal"'))
+
+    // Wave 0-B security: no bare 'personal'/'work' mount values in JobsMemoryPane and no external 17842 inspector popup button
+    assert.ok(jobsMemSrc.includes('<option value="work:main">'))
+    assert.ok(jobsMemSrc.includes('<option value="study:personal">'))
+    assert.equal(jobsMemSrc.includes('<option value="personal">'), false)
+    assert.equal(jobsMemSrc.includes('<option value="work">'), false)
+    assert.equal(jobsMemSrc.includes('openInspector'), false)
+    assert.equal(jobsMemSrc.includes('kb-open-inspector'), false)
+    assert.equal(kbSrc.includes('openInspector'), false)
+    assert.equal(kbSrc.includes('reflect-kb-inspector'), false)
   })
 
   it('uses UnTread CSS tokens (no hardcoded hex/rgb colors) and enforces zero raw HTML or banned terms', () => {

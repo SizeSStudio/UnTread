@@ -6,7 +6,8 @@
 // 5. SQLite tx boundaries, atomic finishRun(), shared-connection mutex, snapshot read tx, & conditional syncSensitivityByDomain
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +20,7 @@ import {
   buildSnapshotPayload,
   dispatchKbTool,
   entityScopeClause,
+  exportStandaloneHtml,
   getDocumentOutline,
   getFullDocument,
   getOverview,
@@ -730,7 +732,10 @@ describe("5. SQLite tx boundaries, atomic finishRun(), shared-connection mutex &
       const postJson = async (path: string, body: unknown) => {
         const r = await fetch(`${base}${path}`, {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${server.writeToken}`,
+          },
           body: JSON.stringify(body),
         });
         return { status: r.status, body: (await r.json()) as Record<string, unknown> };
@@ -826,6 +831,194 @@ describe("5. SQLite tx boundaries, atomic finishRun(), shared-connection mutex &
       assert.equal(syncSensitivityByDomain(ro2), false);
     } finally {
       ro2.close();
+    }
+  });
+
+  it("server.ts rejects cross-origin/DNS-rebinding requests (403, no ACAO:*), disables /api/open (404, zero exec), and enforces Bearer token on writes", async () => {
+    const serverSrc = readFileSync(fileURLToPath(new URL("../src/server.ts", import.meta.url)), "utf8");
+    assert.equal(serverSrc.includes("node:child_process"), false, "server.ts must not import child_process");
+    assert.equal(/\bexecFile\b/.test(serverSrc), false, "server.ts must not execute host commands");
+    assert.equal(
+      serverSrc.includes('setHeader("Access-Control-Allow-Origin"'),
+      false,
+      "server.ts must never emit Access-Control-Allow-Origin headers",
+    );
+
+    const root = makeTempDir("kb-srv-sec-");
+    const dataDir = join(root, "data");
+    mkdirSync(dataDir, { recursive: true });
+    const tplPath = join(root, "tpl.html");
+    writeFileSync(
+      tplPath,
+      '<html><script>const D = /*__EMBEDDED_SNAPSHOT__*/null; const T = /*__LIVE_WRITE_TOKEN__*/"";</script></html>',
+      "utf8",
+    );
+
+    const cfg: KbConfig = {
+      dbPath: join(dataDir, "kb.sqlite"),
+      snapshotHtmlPath: join(dataDir, "snap.html"),
+      mcpLogPath: join(dataDir, "mcp.jsonl"),
+      wikiViewDir: join(dataDir, "wiki-view"),
+      sessionLookbackDays: 30,
+      maxFileBytes: 5_000_000,
+      excludePatterns: [],
+      seedEntities: [],
+      routingRules: { defaultWorkDomain: "work:main" },
+      repoRoots: [],
+      wikiMounts: [],
+      agentLogSources: [],
+      onlineSources: [],
+    };
+
+    const db = openDb(cfg.dbPath);
+    db.prepare(`
+      INSERT INTO artifacts(id, kind, category, domain, mount_id, uri, title, summary, mtime, bytes, parsed_chars, sensitivity)
+      VALUES ('art:sec:1', 'markdown', 'repo_doc', 'work:main', 'm', '/tmp/nonexistent-sec-doc.md', 'Sec Doc', 's', 1000, 10, 10, 'public_work')
+    `).run();
+    db.prepare(`
+      INSERT INTO claims(claim_key, domain, topic, text, status, doc_date, sensitivity)
+      VALUES
+        ('ck:1', 'work:main', 'Auth', 'Active claim', 'active', '2026-12-01', 'public_work'),
+        ('ck:2', 'work:main', 'Auth', 'Disputed claim', 'disputed', '2026-12-02', 'public_work'),
+        ('ck:3', 'work:main', 'Auth', 'Rejected claim', 'rejected', '2026-12-03', 'public_work')
+    `).run();
+
+    const server = startInspectorServer(db, tplPath, 0, { cfg, rootDir: root, snapshotOut: cfg.snapshotHtmlPath });
+    await new Promise<void>((resolve) => {
+      if (server.listening) resolve();
+      else server.once("listening", () => resolve());
+    });
+
+    try {
+      const port = (server.address() as AddressInfo).port;
+      const base = `http://127.0.0.1:${port}`;
+      assert.ok(server.writeToken.length >= 32, "server must mint a non-trivial random write token");
+
+      // (a) Cross-origin requests rejected with 403 and ZERO Access-Control-Allow-Origin header
+      for (const badOrigin of [
+        "https://evil.example",
+        "http://evil.example:7842",
+        "http://127.0.0.1:3000",
+        "http://127.0.0.1.evil.example:" + port,
+        "null",
+      ]) {
+        const res = await fetch(`${base}/api/snapshot`, { headers: { Origin: badOrigin } });
+        assert.equal(res.status, 403, `Origin ${badOrigin} must be rejected with 403`);
+        assert.equal(res.headers.get("access-control-allow-origin"), null);
+      }
+
+      // Preflight OPTIONS from cross-origin also rejected with 403 and no ACAO
+      const optEvil = await fetch(`${base}/api/snapshot`, {
+        method: "OPTIONS",
+        headers: { Origin: "https://evil.example" },
+      });
+      assert.equal(optEvil.status, 403);
+      assert.equal(optEvil.headers.get("access-control-allow-origin"), null);
+
+      // Cross-site Sec-Fetch-Site rejected with 403 even without Origin
+      const crossSite = await fetch(`${base}/api/snapshot`, {
+        headers: { "Sec-Fetch-Site": "cross-site" },
+      });
+      assert.equal(crossSite.status, 403);
+      assert.equal(crossSite.headers.get("access-control-allow-origin"), null);
+
+      // DNS rebinding Host header rejected with 403
+      const rebind = await new Promise<{ status: number; acao: string | undefined }>((resolve, reject) => {
+        const req = http.request(
+          {
+            host: "127.0.0.1",
+            port,
+            path: "/api/snapshot",
+            method: "GET",
+            headers: { Host: `evil.example:${port}` },
+          },
+          (res) => {
+            res.resume();
+            res.once("end", () =>
+              resolve({ status: res.statusCode ?? 0, acao: res.headers["access-control-allow-origin"] }),
+            );
+          },
+        );
+        req.once("error", reject);
+        req.end();
+      });
+      assert.equal(rebind.status, 403);
+      assert.equal(rebind.acao, undefined);
+
+      // Legitimate same-origin loopback GET succeeds with no ACAO:* and strict security headers
+      const okSnap = await fetch(`${base}/api/snapshot`, { headers: { Origin: base } });
+      assert.equal(okSnap.status, 200);
+      assert.equal(okSnap.headers.get("access-control-allow-origin"), null);
+      assert.equal(okSnap.headers.get("x-frame-options"), "DENY");
+      assert.equal(okSnap.headers.get("cache-control"), "no-store");
+
+      // (b) /api/open is permanently disabled (404 on loopback, 403 on cross-origin)
+      const openPost = await fetch(`${base}/api/open`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${server.writeToken}`,
+        },
+        body: JSON.stringify({ artifact_id: "art:sec:1", reveal: false }),
+      });
+      assert.equal(openPost.status, 404);
+      assert.equal(openPost.headers.get("access-control-allow-origin"), null);
+      assert.equal(((await openPost.json()) as { ok?: boolean }).ok, false);
+
+      const openGet = await fetch(`${base}/api/open`);
+      assert.equal(openGet.status, 404);
+
+      const openCross = await fetch(`${base}/api/open`, {
+        method: "POST",
+        headers: { Origin: "https://evil.example", "Content-Type": "application/json" },
+        body: JSON.stringify({ artifact_id: "art:sec:1" }),
+      });
+      assert.equal(openCross.status, 403);
+      assert.equal(openCross.headers.get("access-control-allow-origin"), null);
+
+      // Write endpoints reject missing or invalid Bearer token with 401
+      for (const [ep, payload] of [
+        ["/api/override", { target_key: "doc:art:sec:1", target_kind: "artifact", verdict: "ok" }],
+        ["/api/entity/alias", { entity_id: "ent:1", alias: "a" }],
+        ["/api/entity/merge", { source_id: "ent:1", target_id: "ent:2" }],
+        ["/api/reingest", {}],
+      ] as const) {
+        const noAuth = await fetch(`${base}${ep}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        assert.equal(noAuth.status, 401, `${ep} without Bearer token must return 401`);
+
+        const badAuth = await fetch(`${base}${ep}`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: "Bearer wrong-token" },
+          body: JSON.stringify(payload),
+        });
+        assert.equal(badAuth.status, 401, `${ep} with wrong Bearer token must return 401`);
+      }
+
+      // Valid Bearer token succeeds on write endpoint
+      const okOverride = await fetch(`${base}/api/override`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${server.writeToken}` },
+        body: JSON.stringify({ target_key: "doc:art:sec:1", target_kind: "artifact", verdict: "ok", note: "verified" }),
+      });
+      assert.equal(okOverride.status, 200);
+
+      // Live root HTML injects write token, while standalone exported HTML never leaks write token
+      const liveHtml = await (await fetch(`${base}/`)).text();
+      assert.ok(liveHtml.includes(server.writeToken));
+      exportStandaloneHtml(db, tplPath, cfg.snapshotHtmlPath, cfg);
+      const staticHtml = readFileSync(cfg.snapshotHtmlPath, "utf8");
+      assert.equal(staticHtml.includes(server.writeToken), false, "standalone snapshot must never embed writeToken");
+
+      // /api/claims?status=all returns all claim statuses instead of 0
+      const allClaims = (await (await fetch(`${base}/api/claims?status=all`)).json()) as Array<{ status: string }>;
+      assert.equal(allClaims.length, 3);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      db.close();
     }
   });
 });

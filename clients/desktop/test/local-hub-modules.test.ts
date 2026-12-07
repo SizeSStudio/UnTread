@@ -45,11 +45,13 @@ import {
   stopChild,
 } from '../local-hub-process.ts'
 import {
+  coerceLegacyKbDomain,
   DEFAULT_LOCAL_KB_INSPECTOR_PORT,
   ensureLocalKbConfig,
   expandTildePath,
   extractKbMounts,
   LocalKbController,
+  normalizeKbMountDomain,
   parseKbIngestSummary,
   resolveKbPathField,
   resolveLocalKbConfigPath,
@@ -267,6 +269,70 @@ test('local-kb resolves config precedence, extracts deduplicated mounts, parses 
     assert.equal(removedRepo.ok, true)
     assert.equal(removedRepo.info.mounts.some((m) => m.path === gitRepo), false)
     assert.equal(restartedCount, 3)
+
+    // P0-2 privacy fix: bare 'personal'/'work' domain normalization + rejection of invalid domains
+    assert.equal(normalizeKbMountDomain('personal'), 'study:personal')
+    assert.equal(normalizeKbMountDomain('PERSONAL'), 'study:personal')
+    assert.equal(normalizeKbMountDomain('private'), 'study:personal')
+    assert.equal(normalizeKbMountDomain('private_self'), 'study:personal')
+    assert.equal(normalizeKbMountDomain('self'), 'study:personal')
+    assert.equal(normalizeKbMountDomain('personal:diary'), 'study:personal')
+    assert.equal(normalizeKbMountDomain('work'), 'work:main')
+    assert.equal(normalizeKbMountDomain('work:untread'), 'work:untread')
+    assert.equal(normalizeKbMountDomain('study:personal'), 'study:personal')
+    assert.equal(normalizeKbMountDomain(undefined), 'work:main')
+    assert.equal(normalizeKbMountDomain(''), 'work:main')
+    assert.equal(normalizeKbMountDomain('bogus-domain'), null)
+    assert.equal(normalizeKbMountDomain('work:../../bad'), null)
+    assert.equal(coerceLegacyKbDomain('my_private_notes'), 'study:personal')
+
+    const privDir = path.join(root, 'private-diary')
+    mkdirSync(privDir, { recursive: true })
+    const addPriv = await ctrl.addKbMount(privDir, 'personal')
+    assert.equal(addPriv.ok, true)
+    assert.equal(
+      addPriv.info.mounts.some((m) => m.path === privDir && m.domain === 'study:personal'),
+      true,
+      'bare "personal" mount must be normalized and persisted as "study:personal"',
+    )
+    const savedCfg = JSON.parse(readFileSync(addPriv.info.configPath, 'utf8')) as {
+      folderMounts?: Array<{ path: string; domain: string }>
+    }
+    assert.equal(
+      savedCfg.folderMounts?.some((f) => f.path === privDir && f.domain === 'study:personal'),
+      true,
+    )
+
+    // Invalid domain rejected cleanly
+    const badDom = await ctrl.addKbMount(privDir, 'not-a-valid-domain')
+    assert.equal(badDom.ok, false)
+
+    // Re-mounting an existing work folder as 'personal' upgrades its persisted domain to 'study:personal'
+    const upgradePriv = await ctrl.addKbMount(plainDir, 'personal')
+    assert.equal(upgradePriv.ok, true)
+    assert.equal(
+      upgradePriv.info.mounts.some((m) => m.path === plainDir && m.domain === 'study:personal'),
+      true,
+    )
+
+    // Legacy bare 'personal' / 'work' in kb.json are normalized on read and repaired on disk
+    const legacyMounts = extractKbMounts(
+      {
+        repoRoots: [{ path: '~/legacy-work', domain: 'work' }],
+        wikiMounts: [{ path: '~/legacy-wiki', defaultDomain: 'personal' }],
+        folderMounts: [{ path: '~/legacy-priv', domain: 'personal' }],
+      },
+      userHome,
+    )
+    assert.deepEqual(
+      legacyMounts.map((m) => m.domain),
+      ['work:main', 'study:personal', 'study:personal'],
+    )
+
+    // P0-3: external 17842 browser inspector is retired
+    assert.equal(ctrl.kbInfo().hasInspector, false)
+    const inspRes = await ctrl.openKbInspector()
+    assert.equal(inspRes.ok, false)
   } finally {
     rmSync(root, { recursive: true, force: true })
   }

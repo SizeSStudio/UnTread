@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import type { IncomingMessage, Server } from "node:http";
 import { createServer } from "node:http";
@@ -254,15 +254,50 @@ export function exportStandaloneHtml(db: DatabaseSync, templatePath: string, out
   writeFileSync(outPath, html, "utf8");
 }
 
-function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
-  return new Promise((resolve) => {
-    let raw = "";
+const MAX_JSON_BODY_BYTES = 1_048_576;
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super("request body too large");
+    this.name = "PayloadTooLargeError";
+  }
+}
+
+export type InspectorServer = Server & { readonly writeToken: string };
+
+function readJsonBody(req: IncomingMessage, maxBytes = MAX_JSON_BODY_BYTES): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
     req.on("data", (c: Buffer) => {
-      raw += c.toString("utf8");
+      if (settled) return;
+      total += c.length;
+      if (total > maxBytes) {
+        settled = true;
+        req.resume();
+        reject(new PayloadTooLargeError());
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
     });
     req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
       try {
-        resolve(raw ? (JSON.parse(raw) as Record<string, unknown>) : {});
+        const parsed = JSON.parse(raw) as unknown;
+        resolve(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {});
       } catch {
         resolve({});
       }
@@ -270,26 +305,135 @@ function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
   });
 }
 
+function isLoopbackHostHeader(hostHeader: string, expectedPort: number): boolean {
+  if (!hostHeader) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(`http://${hostHeader}`);
+  } catch {
+    return false;
+  }
+  if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+  if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash) return false;
+  const headerPort = parsed.port ? Number(parsed.port) : 80;
+  return headerPort === expectedPort;
+}
+
+function isAllowedLoopbackOrigin(originHeader: string, expectedPort: number): boolean {
+  let parsed: URL;
+  try {
+    parsed = new URL(originHeader);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:") return false;
+  if (parsed.origin !== originHeader) return false;
+  if (!LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) return false;
+  const originPort = parsed.port ? Number(parsed.port) : 80;
+  return originPort === expectedPort;
+}
+
+function hasValidBearerToken(authHeader: string | undefined, expectedToken: string): boolean {
+  if (!authHeader || !authHeader.startsWith("Bearer ")) return false;
+  const supplied = authHeader.slice(7);
+  const a = Buffer.from(supplied, "utf8");
+  const b = Buffer.from(expectedToken, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 export function startInspectorServer(
   db: DatabaseSync,
   templatePath: string,
   port = 7842,
-  reingestCtx?: { cfg: KbConfig; rootDir: string; snapshotOut: string },
-): Server {
+  reingestCtx?: { cfg: KbConfig; rootDir: string; snapshotOut: string; writeToken?: string },
+): InspectorServer {
+  const writeToken = reingestCtx?.writeToken?.trim() || randomBytes(32).toString("hex");
+
   const server = createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", `http://127.0.0.1:${port || 7842}`);
-    res.setHeader("Access-Control-Allow-Origin", "*");
+    const addr = server.address();
+    const actualPort = typeof addr === "object" && addr ? addr.port : port || 7842;
+
+    // Never emit Access-Control-Allow-Origin: *; harden against cross-origin, DNS rebinding, and framing.
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("Vary", "Origin");
+
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", `http://127.0.0.1:${actualPort}`);
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ ok: false, error: "bad request url" }));
+      return;
+    }
+
+    const rawHost = req.headers.host;
+    if (rawHost !== undefined) {
+      if (typeof rawHost !== "string" || !isLoopbackHostHeader(rawHost.trim(), actualPort)) {
+        res.writeHead(403, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ ok: false, error: "forbidden host" }));
+        return;
+      }
+    }
+
+    const rawOrigin = req.headers.origin;
+    if (rawOrigin !== undefined) {
+      if (typeof rawOrigin !== "string" || !isAllowedLoopbackOrigin(rawOrigin.trim(), actualPort)) {
+        res.writeHead(403, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+        res.end(JSON.stringify({ ok: false, error: "cross-origin request rejected" }));
+        return;
+      }
+    }
+
+    const secFetchSite =
+      typeof req.headers["sec-fetch-site"] === "string"
+        ? req.headers["sec-fetch-site"].trim().toLowerCase()
+        : undefined;
+    if (
+      secFetchSite === "cross-site" ||
+      (url.pathname.startsWith("/api/") && secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none")
+    ) {
+      res.writeHead(403, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify({ ok: false, error: "cross-site request rejected" }));
+      return;
+    }
+
     if (req.method === "OPTIONS") {
-      res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type");
-      res.writeHead(204);
+      res.writeHead(204, { "Cache-Control": "no-store" });
       res.end();
       return;
     }
 
+    if (url.pathname.startsWith("/api/")) {
+      res.setHeader("Cache-Control", "no-store");
+    }
+
+    // Disabled for security (P0-3): never execute host OS commands via HTTP.
+    if (url.pathname === "/api/open" || url.pathname.startsWith("/api/open/")) {
+      res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ ok: false, error: "endpoint disabled" }));
+      return;
+    }
+
+    const requireWriteAuth = (): boolean => {
+      if (hasValidBearerToken(req.headers.authorization, writeToken)) return true;
+      res.writeHead(401, {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+        "WWW-Authenticate": 'Bearer realm="untread-kb"',
+      });
+      res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
+      return false;
+    };
+
     if (url.pathname === "/" || url.pathname === "/index.html") {
-      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-      res.end(readFileSync(templatePath, "utf8"));
+      const html = readFileSync(templatePath, "utf8").replace(
+        '/*__LIVE_WRITE_TOKEN__*/""',
+        () => JSON.stringify(writeToken),
+      );
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(html);
       return;
     }
     if (url.pathname === "/api/snapshot") {
@@ -384,6 +528,7 @@ export function startInspectorServer(
       return;
     }
     if (url.pathname === "/api/override" && req.method === "POST") {
+      if (!requireWriteAuth()) return;
       try {
         const body = await readJsonBody(req);
         const resBody = await withDbWriteLock(db, () =>
@@ -401,13 +546,15 @@ export function startInspectorServer(
         res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify(resBody));
       } catch (e) {
+        const status = e instanceof PayloadTooLargeError ? 413 : 500;
         const message = e instanceof Error ? e.message : String(e);
-        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ok: false, error: message }));
       }
       return;
     }
     if (url.pathname === "/api/entity/alias" && req.method === "POST") {
+      if (!requireWriteAuth()) return;
       try {
         const body = await readJsonBody(req);
         const out = await withDbWriteLock(db, () =>
@@ -416,13 +563,15 @@ export function startInspectorServer(
         res.writeHead(out.ok ? 200 : 400, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify(out));
       } catch (e) {
+        const status = e instanceof PayloadTooLargeError ? 413 : 500;
         const message = e instanceof Error ? e.message : String(e);
-        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ok: false, error: message }));
       }
       return;
     }
     if (url.pathname === "/api/entity/merge" && req.method === "POST") {
+      if (!requireWriteAuth()) return;
       try {
         const body = await readJsonBody(req);
         const out = await withDbWriteLock(db, () =>
@@ -431,8 +580,9 @@ export function startInspectorServer(
         res.writeHead(out.ok ? 200 : 400, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify(out));
       } catch (e) {
+        const status = e instanceof PayloadTooLargeError ? 413 : 500;
         const message = e instanceof Error ? e.message : String(e);
-        res.writeHead(500, { "Content-Type": "application/json; charset=utf-8" });
+        res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
         res.end(JSON.stringify({ ok: false, error: message }));
       }
       return;
@@ -464,8 +614,9 @@ export function startInspectorServer(
       return;
     }
     if (url.pathname === "/api/claims") {
+      const rawStatus = url.searchParams.get("status") || undefined;
       const items = queryClaims(db, url.searchParams.get("q") ?? "", true, {
-        status: url.searchParams.get("status") || undefined,
+        status: rawStatus && rawStatus !== "all" ? rawStatus : undefined,
         domain: url.searchParams.get("domain") || undefined,
         limit: Number(url.searchParams.get("limit") ?? 250),
       });
@@ -483,25 +634,8 @@ export function startInspectorServer(
       res.end(JSON.stringify(items));
       return;
     }
-    if (url.pathname === "/api/open" && req.method === "POST") {
-      const body = await readJsonBody(req);
-      const artId = String(body.artifact_id ?? "");
-      const reveal = Boolean(body.reveal);
-      const row = db.prepare("SELECT uri FROM artifacts WHERE id = ?").get(artId) as unknown as
-        | { uri?: string }
-        | undefined;
-      if (!row?.uri) {
-        res.writeHead(404, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: "artifact not in allowlist" }));
-        return;
-      }
-      execFile("open", reveal ? ["-R", row.uri] : [row.uri], (err) => {
-        res.writeHead(err ? 500 : 200, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ ok: !err, uri: row.uri, error: err?.message }));
-      });
-      return;
-    }
     if (url.pathname === "/api/reingest" && req.method === "POST" && reingestCtx) {
+      if (!requireWriteAuth()) return;
       try {
         const stats = await runIngest(db, reingestCtx.cfg, reingestCtx.rootDir);
         await withDbWriteLock(db, () =>
@@ -520,10 +654,16 @@ export function startInspectorServer(
     res.writeHead(404, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ error: "not found" }));
   });
+  Object.defineProperty(server, "writeToken", {
+    value: writeToken,
+    enumerable: false,
+    writable: false,
+    configurable: false,
+  });
   server.listen(port, "127.0.0.1", () => {
     const addr = server.address();
     const actualPort = typeof addr === "object" && addr ? addr.port : port;
     console.log(`UnTread KB Console listening at http://127.0.0.1:${actualPort}`);
   });
-  return server;
+  return server as InspectorServer;
 }

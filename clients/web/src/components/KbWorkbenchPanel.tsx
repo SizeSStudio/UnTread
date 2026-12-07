@@ -127,7 +127,7 @@ export function KbWorkbenchPanel() {
   const { data: kbStatus, reload: reloadKbStatus } = useHubGet<KbStatusData>('/api/v1/memory/kb-status')
   const [kbInfo, setKbInfo] = useState<LocalKbInfo | null>(null)
   const [mountDomain, setMountDomain] = useState<'work:main' | 'study:personal'>('work:main')
-  const [mountBusy, setMountBusy] = useState<'mount' | 'ingest' | 'inspector' | 'remove' | null>(null)
+  const [mountBusy, setMountBusy] = useState<'mount' | 'ingest' | 'remove' | null>(null)
   const [statusErr, setStatusErr] = useState<string | null>(null)
 
   const [mode, setMode] = useState<KbSubMode>('claims')
@@ -407,20 +407,6 @@ export function KbWorkbenchPanel() {
     }
   }
 
-  const handleOpenInspector = async () => {
-    if (!localKb || mountBusy) return
-    setMountBusy('inspector'); setStatusErr(null)
-    try {
-      const r = await localKb.openInspector()
-      if (r.ok) toast.message(`已在系统浏览器打开知识总控台（${r.url}）`)
-      else setStatusErr(r.error || '打开知识总控台失败')
-    } catch (e) {
-      setStatusErr(e instanceof Error ? e.message : '打开知识总控台失败')
-    } finally {
-      setMountBusy(null)
-    }
-  }
-
   const resultTree = useMemo(
     () => (result?.ok && result.text ? parseMarkdown(result.text) : null),
     [result],
@@ -480,28 +466,16 @@ export function KbWorkbenchPanel() {
               <span>刷新</span>
             </button>
             {localKb ? (
-              <>
-                <button
-                  type="button"
-                  data-testid="reflect-kb-ingest"
-                  disabled={mountBusy !== null}
-                  onClick={() => void handleIngest()}
-                  className="ut-btn-sec px-2.5 py-1.5 text-xs inline-flex items-center gap-1"
-                >
-                  <Icon name="play" size={11} />
-                  <span>{mountBusy === 'ingest' ? '扫描中…' : '立即扫描'}</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="reflect-kb-inspector"
-                  disabled={mountBusy !== null}
-                  onClick={() => void handleOpenInspector()}
-                  className="ut-btn-primary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1"
-                >
-                  <Icon name="external" size={12} />
-                  <span>打开总控台</span>
-                </button>
-              </>
+              <button
+                type="button"
+                data-testid="reflect-kb-ingest"
+                disabled={mountBusy !== null}
+                onClick={() => void handleIngest()}
+                className="ut-btn-sec px-2.5 py-1.5 text-xs inline-flex items-center gap-1"
+              >
+                <Icon name="play" size={11} />
+                <span>{mountBusy === 'ingest' ? '扫描中…' : '立即扫描'}</span>
+              </button>
             ) : null}
           </div>
         </div>
