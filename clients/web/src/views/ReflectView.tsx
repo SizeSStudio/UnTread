@@ -15,6 +15,7 @@ import { useList } from '../store/hooks.ts'
 import { DailyCompareCard } from '../components/DailyCompareCard.tsx'
 import { DisagreementsSection } from '../components/DisagreementsSection.tsx'
 import { KbWorkbenchPanel } from '../components/KbWorkbenchPanel.tsx'
+import { hasPendingKbOpen, KB_OPEN_EVENT } from '../views/kb/kb-helpers.ts'
 import { Icon } from '../lib/icons.tsx'
 import { MotionIndicator } from '../lib/motion.ts'
 import {
@@ -60,13 +61,15 @@ export function ReflectView({
   selection,
   onSelect,
   onOpenSettings,
+  onOpenMatter,
 }: {
   selection: InspectorSelection
   onSelect: (sel: InspectorSelection) => void
   onOpenSettings: (pane: SettingsPane) => void
+  onOpenMatter?: (id: string) => void
 }) {
   useViewing('reflect')
-  const [reflectTab, setReflectTab] = useState<'overview' | 'kb'>('overview')
+  const [reflectTab, setReflectTab] = useState<'overview' | 'kb'>(() => (hasPendingKbOpen() ? 'kb' : 'overview'))
   const [initialTarget] = useState<string | null>(() => consumeReflectCompareDate())
   const [days, setDays] = useState<ReflectWindowDays>(() => {
     const today = localDateStr(0)
@@ -95,7 +98,14 @@ export function ReflectView({
       }
     }
     window.addEventListener(REFLECT_NAVIGATE_EVENT, onNavigate)
-    return () => window.removeEventListener(REFLECT_NAVIGATE_EVENT, onNavigate)
+    const onOpenKb = () => {
+      setReflectTab('kb')
+    }
+    window.addEventListener(KB_OPEN_EVENT, onOpenKb)
+    return () => {
+      window.removeEventListener(REFLECT_NAVIGATE_EVENT, onNavigate)
+      window.removeEventListener(KB_OPEN_EVENT, onOpenKb)
+    }
   }, [])
 
   const handleChangeWindow = useCallback((nextDays: ReflectWindowDays) => {
@@ -289,6 +299,67 @@ export function ReflectView({
     reloadTimeline()
   }, [reloadBody, reloadTimeline])
 
+  const tabSwitcher = (
+    <div data-motion-group role="tablist" aria-label="回看分区" className="flex items-center gap-1 p-1 rounded-[var(--r-card)] bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
+      <button
+        type="button"
+        role="tab"
+        aria-selected={reflectTab === 'overview'}
+        data-testid="reflect-tab-overview"
+        onClick={() => setReflectTab('overview')}
+        className={`relative isolate px-3 py-1 rounded-[var(--r-inset)] text-xs font-medium transition-colors ${
+          reflectTab === 'overview'
+            ? 'text-[var(--ink-primary)]'
+            : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+        }`}
+      >
+        {reflectTab === 'overview' ? (
+          <MotionIndicator className="rounded-[var(--r-inset)] bg-[var(--bg-surface)] shadow-[var(--shadow-sm)]" />
+        ) : null}
+        回看与互参
+      </button>
+      <button
+        type="button"
+        role="tab"
+        aria-selected={reflectTab === 'kb'}
+        data-testid="reflect-tab-kb"
+        onClick={() => setReflectTab('kb')}
+        className={`relative isolate px-3 py-1 rounded-[var(--r-inset)] text-xs font-medium transition-colors inline-flex items-center gap-1.5 ${
+          reflectTab === 'kb'
+            ? 'text-[var(--ink-primary)]'
+            : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+        }`}
+      >
+        {reflectTab === 'kb' ? (
+          <MotionIndicator className="rounded-[var(--r-inset)] bg-[var(--bg-surface)] shadow-[var(--shadow-sm)]" />
+        ) : null}
+        <Icon name="book" size={12} />
+        <span>知识工作台</span>
+      </button>
+    </div>
+  )
+
+  if (reflectTab === 'kb') {
+    return (
+      <div className="h-full flex flex-col overflow-hidden bg-[var(--bg-canvas)]">
+        <div className="shrink-0 px-5 py-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-baseline gap-2.5 min-w-0">
+            <h1 className="text-[15px] font-semibold tracking-tight text-[var(--ink-primary)] shrink-0">
+              项目知识工作台
+            </h1>
+            <p className="text-xs text-[var(--ink-tertiary)] truncate">
+              项目简报 · 分类文档库 · 全格式安全原件阅览
+            </p>
+          </div>
+          {tabSwitcher}
+        </div>
+        <div className="flex-1 min-h-0 overflow-hidden">
+          <KbWorkbenchPanel onOpenMatter={onOpenMatter} />
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="h-full overflow-y-auto px-6 py-5">
       <div className="max-w-[960px] flex flex-col gap-6">
@@ -301,61 +372,19 @@ export function ReflectView({
             </p>
           </div>
           <div className="flex items-center gap-2 flex-wrap">
-            <div data-motion-group role="tablist" aria-label="回看分区" className="flex items-center gap-1 p-1 rounded-[var(--r-card)] bg-[var(--bg-subtle)] border border-[var(--border-subtle)]">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={reflectTab === 'overview'}
-                data-testid="reflect-tab-overview"
-                onClick={() => setReflectTab('overview')}
-                className={`relative isolate px-3 py-1 rounded-[var(--r-inset)] text-xs font-medium transition-colors ${
-                  reflectTab === 'overview'
-                    ? 'text-[var(--ink-primary)]'
-                    : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-                }`}
-              >
-                {reflectTab === 'overview' ? (
-                  <MotionIndicator className="rounded-[var(--r-inset)] bg-[var(--bg-surface)] shadow-[var(--shadow-sm)]" />
-                ) : null}
-                回看与互参
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={reflectTab === 'kb'}
-                data-testid="reflect-tab-kb"
-                onClick={() => setReflectTab('kb')}
-                className={`relative isolate px-3 py-1 rounded-[var(--r-inset)] text-xs font-medium transition-colors inline-flex items-center gap-1.5 ${
-                  reflectTab === 'kb'
-                    ? 'text-[var(--ink-primary)]'
-                    : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-                }`}
-              >
-                {reflectTab === 'kb' ? (
-                  <MotionIndicator className="rounded-[var(--r-inset)] bg-[var(--bg-surface)] shadow-[var(--shadow-sm)]" />
-                ) : null}
-                <Icon name="book" size={12} />
-                <span>联邦知识库 KB</span>
-              </button>
-            </div>
-            {reflectTab === 'overview' ? (
-              <button
-                type="button"
-                onClick={() => setAskOpen((v) => !v)}
-                className="ut-btn-primary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1"
-              >
-                <Icon name="sparkle" size={13} />
-                <span>问一个视角</span>
-              </button>
-            ) : null}
+            {tabSwitcher}
+            <button
+              type="button"
+              onClick={() => setAskOpen((v) => !v)}
+              className="ut-btn-primary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1"
+            >
+              <Icon name="sparkle" size={13} />
+              <span>问一个视角</span>
+            </button>
           </div>
         </div>
 
-        {reflectTab === 'kb' ? (
-          <KbWorkbenchPanel />
-        ) : (
-          <>
-            {/* Ask a Lens inline drawer (immediately visible below header when toggled) */}
+        {/* Ask a Lens inline drawer (immediately visible below header when toggled) */}
             {askOpen ? (
               <AskLensDrawer
                 lenses={lenses}
@@ -461,8 +490,6 @@ export function ReflectView({
               timelineRes={timelineRes}
               onRecorded={reloadTimeline}
             />
-          </>
-        )}
       </div>
     </div>
   )

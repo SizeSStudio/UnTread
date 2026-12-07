@@ -140,7 +140,7 @@ describe('Issue #204 UI primitives architecture contracts', () => {
       'src/views/settings/ConnectorsPane.tsx',
       'src/views/settings/JobsMemoryPane.tsx',
       'src/views/settings/system/DevicesPane.tsx',
-      'src/components/KbWorkbenchPanel.tsx',
+      'src/views/kb/KbWorkbench.tsx',
     ]) {
       const src = readWeb(rel)
       assert.ok(src.includes('toast.success('), `${rel} should emit feedback via unified toast.*`)
@@ -170,6 +170,12 @@ describe('Issue #204 UI primitives architecture contracts', () => {
       'src/views/settings/JobsMemoryPane.tsx',
       'src/views/settings/system/DevicesPane.tsx',
       'src/components/KbWorkbenchPanel.tsx',
+      'src/views/kb/KbWorkbench.tsx',
+      'src/views/kb/KbEntityTree.tsx',
+      'src/views/kb/KbWikiBriefTab.tsx',
+      'src/views/kb/KbDocsListTab.tsx',
+      'src/views/kb/KbOriginalViewer.tsx',
+      'src/views/kb/KbSearchModal.tsx',
     ]
     for (const rel of files) {
       const src = readWeb(rel)

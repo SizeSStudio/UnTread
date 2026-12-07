@@ -9,7 +9,6 @@ import React from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { createServer, type ViteDevServer } from 'vite'
 import type { Matter, Task } from '../../../protocol/api/entities.ts'
-import type { KbBoardClaim } from '../../../protocol/api/itself.ts'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const webRoot = path.resolve(here, '..')
@@ -66,7 +65,6 @@ describe('KanbanBoard & PlanDagView runtime logic and SSR smoke tests', () => {
   let dagMod: Record<string, any>
   let mattersMod: Record<string, any>
   let tasksMod: Record<string, any>
-  let kbMod: Record<string, any>
 
   before(async () => {
     server = await createServer({
@@ -81,7 +79,6 @@ describe('KanbanBoard & PlanDagView runtime logic and SSR smoke tests', () => {
     dagMod = await server.ssrLoadModule('/src/components/board/PlanDagView.tsx')
     mattersMod = await server.ssrLoadModule('/src/views/work/MattersTab.tsx')
     tasksMod = await server.ssrLoadModule('/src/views/work/TasksTab.tsx')
-    kbMod = await server.ssrLoadModule('/src/components/KbWorkbenchPanel.tsx')
   })
 
   after(async () => {
@@ -236,7 +233,7 @@ describe('KanbanBoard & PlanDagView runtime logic and SSR smoke tests', () => {
     assert.equal(dagMod.wouldCreateCycle(nodes, 'd', 'c'), false, 'parallel branch merge is valid')
   })
 
-  it('MattersTab, TasksTab, and KbWorkbenchPanel stage inference and fallback helpers cover every state', () => {
+  it('MattersTab and TasksTab stage inference and fallback helpers cover every state', () => {
     // Matters stage inference
     assert.equal(mattersMod.inferMatterBoardStage(makeMatter({ board_stage: 'review', status: 'active' })), 'review')
     assert.equal(mattersMod.inferMatterBoardStage(makeMatter({ status: 'paused' })), 'paused')
@@ -290,34 +287,6 @@ describe('KanbanBoard & PlanDagView runtime logic and SSR smoke tests', () => {
       ]),
       false,
     )
-
-    // KB Governance board mapping & legacy kb_claims markdown fallback parser
-    const sampleClaims: Pick<KbBoardClaim, 'stage' | 'kb_status'>[] = [
-      { stage: 'inbox', kb_status: 'hypothesis' },
-      { stage: 'active', kb_status: 'active' },
-      { stage: 'disputed', kb_status: 'disputed' },
-      { stage: 'verified', kb_status: 'verified' },
-      { stage: 'rejected', kb_status: 'rejected' },
-      { stage: 'superseded', kb_status: 'superseded' },
-      { stage: 'archived', kb_status: 'archived' },
-    ]
-    assert.deepEqual(
-      sampleClaims.map((c) => kbMod.inferKbBoardColumn(c)),
-      ['inbox', 'active', 'disputed', 'verified', 'rejected', 'archived', 'archived'],
-    )
-    const parsed = kbMod.parseKbClaimsFallback([
-      '- [ACTIVE] **缓存策略** (ent:repo:demo, 2026-04-12): 默认开启本地 LRU 缓存',
-      '- [DISPUTED] **认证方案** (work:main, -): OAuth 与本地签名方案存在分歧',
-      '- [SUPERSEDED] **旧部署脚本** (ent:repo:demo, 2026-01-05): 使用手动复制部署 → _已升级为自动回滚_',
-      '- [REJECTED] **废弃端口** (work:main, 2026-02-01): 监听 9999 端口',
-    ].join('\n'))
-    assert.equal(parsed.length, 4)
-    assert.equal(parsed[0].stage, 'active')
-    assert.equal(parsed[0].entity_id, 'ent:repo:demo')
-    assert.equal(parsed[1].stage, 'disputed')
-    assert.equal(parsed[2].stage, 'superseded')
-    assert.equal(parsed[2].superseded_by, '已升级为自动回滚')
-    assert.equal(parsed[3].stage, 'rejected')
   })
 
   it('KanbanBoard and PlanDagView render clean semantic SSR markup with collapsible rails, quick-move, and SVG Bezier arrows', () => {
@@ -384,13 +353,10 @@ describe('Wave 3 Kanban Board & Plan DAG static contracts, API wiring, and secur
     assert.equal(tasksSrc.includes('<PlanDagView'), false)
     assert.ok(tasksSrc.includes('data-testid="tasks-dispatch-toggle"'))
 
-    // KbWorkbenchPanel: 治理看板 mode, GET /api/v1/memory/kb-board + kb_claims fallback, w5.kbClaimStage, preview modal
-    assert.ok(kbSrc.includes('data-testid={`kb-mode-${t.id}`}'))
-    assert.ok(kbSrc.includes("{ id: 'board', label: '治理看板' }"))
-    assert.ok(kbSrc.includes("'/api/v1/memory/kb-board'"))
-    assert.ok(kbSrc.includes('w5.kbClaimStage('))
-    assert.ok(kbSrc.includes('<KanbanBoard'))
-    assert.ok(kbSrc.includes('data-testid="kb-claim-preview-modal"'))
+    // Wave 2-C: KbWorkbenchPanel is a thin wrapper delegating to the 3-Pane KbWorkbench (legacy 6-column Claims Kanban removed)
+    assert.ok(kbSrc.includes('KbWorkbench'))
+    assert.equal(kbSrc.includes('<KanbanBoard'), false)
+    assert.equal(kbSrc.includes("'/api/v1/memory/kb-board'"), false)
 
     // Wave 0-B security: no bare 'personal'/'work' mount values in JobsMemoryPane and no external 17842 inspector popup button
     assert.ok(jobsMemSrc.includes('<option value="work:main">'))

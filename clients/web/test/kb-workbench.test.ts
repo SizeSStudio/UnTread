@@ -1,0 +1,820 @@
+// Unit, Store/Writes integration, SSR smoke, and strict CSP/security/hygiene tests
+// for Wave 2-C 3-Pane Project Knowledge Workbench (`clients/web/src/views/kb/*` & `KbWorkbenchPanel.tsx`).
+// Fictional test data only.
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import { after, before, describe, it } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { gzipSync } from 'node:zlib'
+import React from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { createServer, type ViteDevServer } from 'vite'
+import type { KbDocSummary } from '../../../protocol/api/kb.ts'
+import { Writes } from '../../shared/src/conn/writes.ts'
+import { Store } from '../../shared/src/store/store.ts'
+import { makeW5Actions } from '../../shared/src/w5/actions.ts'
+import {
+  buildKbDocsQueryParams,
+  classifyViewerFormat,
+  computeFreshEntityIds,
+  consumePendingKbOpen,
+  DEFAULT_KB_DOC_FILTERS,
+  dispatchOpenKb,
+  DOC_CLASS_LIST,
+  extractArtCitations,
+  filterAndFoldDocs,
+  filterSessionTurns,
+  formatVersionBadge,
+  groupEntitiesForTree,
+  gunzipBytesToText,
+  hasPendingKbOpen,
+  inferSuggestedRule,
+  KB_BROWSER_HTML_SANDBOX,
+  KB_DESKTOP_ARTIFACT_SANDBOX,
+  KB_HTML_STRICT_META_CSP,
+  paginateSessionTurns,
+  parseCsvPreview,
+  parseOnlineSnapshot,
+  parseRawSessionJsonl,
+  pullKbOriginal,
+  SESSION_TURNS_PER_PAGE,
+  splitArtCitationSegments,
+  synthesizeEntitiesFromDocs,
+  validateRulePattern,
+  withStrictMetaCsp,
+  type WikiEntityCard,
+} from '../src/views/kb/kb-helpers.ts'
+
+const here = path.dirname(fileURLToPath(import.meta.url))
+const webRoot = path.resolve(here, '..')
+const readWeb = (rel: string) => readFileSync(path.join(webRoot, rel), 'utf8')
+const BANNED_HONORIFIC = '\u4e3b\u4eba'
+
+function makeDoc(over: Partial<KbDocSummary> = {}): KbDocSummary {
+  return {
+    id: 'art:demo:1',
+    entity_id: 'work:alpha',
+    domain: 'work:main',
+    kind: 'markdown',
+    title: 'Alpha 架构方案',
+    uri: 'file:///demo/projects/alpha/方案汇报_v1.md',
+    doc_class: 'proposal_deck',
+    lifecycle_status: 'canonical',
+    lifecycle_source: 'auto',
+    superseded_by: null,
+    doc_family_id: 'fam:alpha:arch',
+    version_label: 'v21',
+    version_count: 1,
+    pin_canonical: false,
+    inbox_state: 'resolved',
+    classification_source: 'l2_rule',
+    entity_confidence: 1,
+    vault_status: 'stored',
+    blob_mime: 'text/markdown',
+    original_bytes: 12_400,
+    mtime: 1_760_000_000_000,
+    ...over,
+  }
+}
+
+function makeEntity(over: Partial<WikiEntityCard> = {}): WikiEntityCard {
+  return {
+    id: 'work:alpha',
+    kind: 'project',
+    domain: 'work:main',
+    name: 'Alpha 平台',
+    path: 'projects/alpha.md',
+    visibility: 'work',
+    exists: true,
+    dirty: false,
+    compiled_at: '2026-12-06T12:00:00Z',
+    commit_sha: 'abc1234',
+    canonical_doc_count: 12,
+    last_doc_mtime: 1_760_000_000_000,
+    matter_count: 2,
+    ...over,
+  }
+}
+
+describe('KB Workbench family folding, draft/legacy default hiding & 8-class filters', () => {
+  it('folds same-family versions into 1 canonical row and formats version pill accurately', () => {
+    const docs: KbDocSummary[] = [
+      makeDoc({
+        id: 'art:v19',
+        title: 'Alpha 方案 v19',
+        doc_family_id: 'fam:alpha:proposal',
+        version_label: 'v19',
+        lifecycle_status: 'superseded',
+        mtime: 1_760_000_100_000,
+        version_count: 1,
+      }),
+      makeDoc({
+        id: 'art:v21',
+        title: 'Alpha 方案 v21 最终版',
+        doc_family_id: 'fam:alpha:proposal',
+        version_label: 'v21',
+        lifecycle_status: 'canonical',
+        mtime: 1_760_000_500_000,
+        version_count: 6,
+      }),
+      makeDoc({
+        id: 'art:v20',
+        title: 'Alpha 方案 v20',
+        doc_family_id: 'fam:alpha:proposal',
+        version_label: 'v20',
+        lifecycle_status: 'superseded',
+        mtime: 1_760_000_300_000,
+        version_count: 1,
+      }),
+    ]
+
+    const folded = filterAndFoldDocs(docs, {
+      showDrafts: DEFAULT_KB_DOC_FILTERS.showDrafts,
+      showLegacy: DEFAULT_KB_DOC_FILTERS.showLegacy,
+    })
+    assert.equal(folded.length, 1, 'same doc_family_id must fold into 1 canonical row')
+    assert.equal(folded[0]!.id, 'art:v21')
+    assert.equal(folded[0]!.version_count, 6)
+    assert.equal(formatVersionBadge(folded[0]!), 'v21 · 共 6 版')
+
+    // Explicit pin_canonical overrides a newer mtime sibling
+    const pinnedWinner = filterAndFoldDocs(
+      [
+        makeDoc({
+          id: 'art:pinned',
+          doc_family_id: 'fam:pin',
+          version_label: 'v3',
+          pin_canonical: true,
+          mtime: 1000,
+        }),
+        makeDoc({
+          id: 'art:newer',
+          doc_family_id: 'fam:pin',
+          version_label: 'v4',
+          pin_canonical: false,
+          mtime: 9000,
+        }),
+      ],
+      { showDrafts: false, showLegacy: false },
+    )
+    assert.equal(pinnedWinner.length, 1)
+    assert.equal(pinnedWinner[0]!.id, 'art:pinned')
+    assert.equal(pinnedWinner[0]!.version_count, 2)
+    assert.equal(formatVersionBadge(pinnedWinner[0]!), 'v3 · 共 2 版')
+  })
+
+  it('hides drafts and legacy docs by default, reveals them on toggle, and builds exact API query params', () => {
+    assert.equal(DEFAULT_KB_DOC_FILTERS.showDrafts, false)
+    assert.equal(DEFAULT_KB_DOC_FILTERS.showLegacy, false)
+
+    // Default query parameters for entity view
+    const defaultQuery = buildKbDocsQueryParams({ kind: 'entity', entityId: 'work:alpha' }, DEFAULT_KB_DOC_FILTERS)
+    assert.equal(defaultQuery.entity_id, 'work:alpha')
+    assert.equal(defaultQuery.lifecycle, 'canonical')
+    assert.equal(defaultQuery.grouped, '1')
+
+    // Toggling showDrafts or showLegacy switches lifecycle to 'all'
+    const withDraftsQuery = buildKbDocsQueryParams(
+      { kind: 'entity', entityId: 'work:alpha' },
+      { ...DEFAULT_KB_DOC_FILTERS, showDrafts: true },
+    )
+    assert.equal(withDraftsQuery.lifecycle, 'all')
+
+    const withLegacyQuery = buildKbDocsQueryParams(
+      { kind: 'entity', entityId: 'work:alpha' },
+      { ...DEFAULT_KB_DOC_FILTERS, showLegacy: true },
+    )
+    assert.equal(withLegacyQuery.lifecycle, 'all')
+
+    // Inbox & Legacy Archive targets build exact dedicated queries
+    const inboxQuery = buildKbDocsQueryParams({ kind: 'inbox' }, DEFAULT_KB_DOC_FILTERS)
+    assert.equal(inboxQuery.inbox, '1')
+    assert.equal(inboxQuery.lifecycle, 'all')
+    assert.equal(inboxQuery.grouped, '0')
+    const legacyQuery = buildKbDocsQueryParams({ kind: 'legacy_all' }, DEFAULT_KB_DOC_FILTERS)
+    assert.equal(legacyQuery.lifecycle, 'legacy')
+    assert.equal(legacyQuery.grouped, '1')
+
+    // Client-side filter behavior across canonical / draft / legacy
+    const mixed: KbDocSummary[] = [
+      makeDoc({ id: 'd_canon', doc_family_id: 'fam:1', lifecycle_status: 'canonical', doc_class: 'decision_final' }),
+      makeDoc({ id: 'd_draft', doc_family_id: 'fam:2', lifecycle_status: 'draft', doc_class: 'draft_scratch' }),
+      makeDoc({ id: 'd_legacy', doc_family_id: 'fam:3', lifecycle_status: 'legacy', doc_class: 'tech_spec' }),
+    ]
+
+    assert.deepEqual(
+      filterAndFoldDocs(mixed, { showDrafts: false, showLegacy: false }).map((d) => d.id),
+      ['d_canon'],
+    )
+    assert.deepEqual(
+      filterAndFoldDocs(mixed, { showDrafts: true, showLegacy: false }).map((d) => d.id),
+      ['d_canon', 'd_draft'],
+    )
+    assert.deepEqual(
+      filterAndFoldDocs(mixed, { showDrafts: false, showLegacy: true }).map((d) => d.id),
+      ['d_canon', 'd_legacy'],
+    )
+
+    // 8 semantic doc_class definitions match the spec cleanly
+    assert.deepEqual(
+      DOC_CLASS_LIST.map((c) => c.label),
+      [
+        '定稿与决策',
+        '方案与汇报',
+        '架构与技术',
+        '调研与参考',
+        '会议、邮件与讨论',
+        '数据与台账',
+        '代码库与 PR',
+        '过程草稿与素材',
+      ],
+    )
+    assert.deepEqual(
+      filterAndFoldDocs(mixed, { showDrafts: false, showLegacy: true, docClass: 'tech_spec' }).map((d) => d.id),
+      ['d_legacy'],
+    )
+  })
+
+  it('groups entities cleanly into work, studies, external, and legacy buckets and handles 404 fallback synthesis', () => {
+    const entities: WikiEntityCard[] = [
+      makeEntity({ id: 'work:beta', name: 'Beta 项目', domain: 'work:main', last_doc_mtime: 2000 }),
+      makeEntity({ id: 'work:alpha', name: 'Alpha 平台', domain: 'work:main', last_doc_mtime: 5000 }),
+      makeEntity({ id: 'studies/bazi', name: '八字研习', domain: 'study:personal', path: 'studies/bazi.md', visibility: 'owner', last_doc_mtime: 4000 }),
+      makeEntity({ id: 'ref:external:rfc', name: '外部规范', domain: 'ref:external', last_doc_mtime: 1000 }),
+      makeEntity({ id: 'legacy:2024-old', name: '旧归档项目', domain: 'archive:legacy', last_doc_mtime: 500 }),
+    ]
+
+    const grouped = groupEntitiesForTree(entities, '')
+    assert.deepEqual(grouped.work.map((e) => e.id), ['work:alpha', 'work:beta'])
+    assert.deepEqual(grouped.studies.map((e) => e.id), ['studies/bazi'])
+    assert.deepEqual(grouped.external.map((e) => e.id), ['ref:external:rfc'])
+    assert.deepEqual(grouped.legacy.map((e) => e.id), ['legacy:2024-old'])
+
+    const filtered = groupEntitiesForTree(entities, '八字')
+    assert.equal(filtered.work.length, 0)
+    assert.deepEqual(filtered.studies.map((e) => e.id), ['studies/bazi'])
+
+    // 404 fallback synthesis from /api/v1/kb/docs items
+    const synth = synthesizeEntitiesFromDocs(
+      [
+        makeDoc({ id: 'a1', entity_id: 'work:gamma', lifecycle_status: 'canonical', mtime: 3000 }),
+        makeDoc({ id: 'a2', entity_id: 'work:gamma', lifecycle_status: 'draft', mtime: 4000 }),
+        makeDoc({ id: 'a3', entity_id: null, inbox_state: 'pending' }),
+      ],
+      1,
+      42,
+    )
+    assert.equal(synth.inbox_pending, 1)
+    assert.equal(synth.entities.length, 1)
+    assert.equal(synth.entities[0]!.id, 'work:gamma')
+    assert.equal(synth.entities[0]!.canonical_doc_count, 1)
+  })
+})
+
+describe('POST /api/v1/kb/doc-meta mutations, Inbox remember_rule & real-time Store events', () => {
+  it('sends exact payloads via w5.updateKbDocMeta for Pin Canonical, Mark Legacy, and Inbox triage with remember_rule', async () => {
+    const store = new Store()
+    const captured: { method: string; path: string; body: unknown }[] = []
+    const fakeConn = {
+      live: true,
+      request: async (method: string, reqPath: string, opts?: { body?: unknown }) => {
+        captured.push({ method, path: reqPath, body: opts?.body })
+        const seq = captured.length
+        // Simulate hub stream cursor catching up right after write answer
+        queueMicrotask(() => store.beat(seq))
+        return {
+          t: 'res' as const,
+          id: `req_${seq}`,
+          status: 200,
+          seq,
+          body: { ok: true, seq, artifact_id: 'art:1', rule_id: 'rule_1', rule_applied_count: 1 },
+        }
+      },
+      subscribe: () => () => {},
+    }
+    const writes = new Writes({ conn: fakeConn as never, store })
+    const w5 = makeW5Actions(writes, store)
+
+    // 1. 1-click Pin Canonical
+    const rPin = await w5.updateKbDocMeta({
+      artifact_id: 'art:v20',
+      pin_canonical: true,
+      lifecycle_status: 'canonical',
+    })
+    assert.equal(rPin.ok, true)
+    assert.equal(captured[0]!.method, 'POST')
+    assert.equal(captured[0]!.path, '/api/v1/kb/doc-meta')
+    assert.deepEqual(captured[0]!.body, {
+      artifact_id: 'art:v20',
+      pin_canonical: true,
+      lifecycle_status: 'canonical',
+    })
+
+    // 2. 1-click Mark Legacy
+    const rLegacy = await w5.updateKbDocMeta({
+      artifact_id: 'art:old',
+      lifecycle_status: 'legacy',
+      pin_canonical: false,
+    })
+    assert.equal(rLegacy.ok, true)
+    assert.deepEqual(captured[1]!.body, {
+      artifact_id: 'art:old',
+      lifecycle_status: 'legacy',
+      pin_canonical: false,
+    })
+
+    // 3. Inbox triage reassign + remember_rule
+    const inboxDoc = makeDoc({
+      id: 'art:inbox:1',
+      uri: 'file:///demo/docs/alpha-roadmap/q4-plan.pdf',
+      entity_id: null,
+      inbox_state: 'pending',
+    })
+    const suggested = inferSuggestedRule(inboxDoc)
+    assert.equal(suggested.match_field, 'path_prefix')
+    assert.ok(suggested.pattern.includes('/alpha-roadmap/'))
+    assert.equal(validateRulePattern(suggested.pattern), null)
+    assert.ok(validateRulePattern('***') !== null, 'wildcard-only pattern must be rejected')
+    assert.ok(validateRulePattern('ab') !== null, 'too-short pattern must be rejected')
+
+    const rTriage = await w5.updateKbDocMeta({
+      artifact_id: inboxDoc.id,
+      entity_id: 'work:alpha',
+      doc_class: 'proposal_deck',
+      remember_rule: {
+        match_field: suggested.match_field,
+        pattern: suggested.pattern,
+      },
+    })
+    assert.equal(rTriage.ok, true)
+    assert.deepEqual(captured[2]!.body, {
+      artifact_id: 'art:inbox:1',
+      entity_id: 'work:alpha',
+      doc_class: 'proposal_deck',
+      remember_rule: {
+        match_field: 'path_prefix',
+        pattern: suggested.pattern,
+      },
+    })
+  })
+
+  it('tracks live kb_doc and wiki_entity Store events and computes fresh "刚更新" entity IDs', () => {
+    const store = new Store()
+    store.ev({
+      t: 'ev',
+      seq: 101,
+      op: 'upsert',
+      entity: 'kb_doc',
+      id: 'art:live:1',
+      data: {
+        id: 'art:live:1',
+        entity_id: 'work:alpha',
+        domain: 'work:main',
+        title: '最新架构定稿',
+        doc_class: 'decision_final',
+        lifecycle_status: 'canonical',
+        doc_family_id: 'fam:live',
+        inbox_state: 'resolved',
+        vault_status: 'stored',
+        version_label: 'v2',
+        version_count: 2,
+        mtime: 1_760_000_999_000,
+        ts: 1_760_000_999_000,
+      },
+    })
+    store.ev({
+      t: 'ev',
+      seq: 102,
+      op: 'upsert',
+      entity: 'wiki_entity',
+      id: 'work:beta',
+      data: {
+        id: 'work:beta',
+        path: 'projects/beta.md',
+        title: 'Beta 项目',
+        visibility: 'work',
+        compiled_at: '2026-12-07T08:00:00Z',
+        dirty: false,
+        commit_sha: 'def5678',
+        ts: 1_760_001_000_000,
+      },
+    })
+
+    assert.equal(store.list('kb_doc').length, 1)
+    assert.equal(store.list('wiki_entity').length, 1)
+
+    const fresh = computeFreshEntityIds({
+      manualFreshIds: new Set(['studies/bazi']),
+      liveKbDocs: store.list('kb_doc'),
+      liveWikiEntities: store.list('wiki_entity'),
+      mountTs: 1_760_000_500_000,
+    })
+    assert.equal(fresh.has('work:alpha'), true)
+    assert.equal(fresh.has('work:beta'), true)
+    assert.equal(fresh.has('studies/bazi'), true)
+
+    // Cross-view jump bridge helpers work cleanly
+    dispatchOpenKb({ entityId: 'work:alpha', artifactId: 'art:live:1' })
+    assert.equal(hasPendingKbOpen(), true)
+    assert.deepEqual(consumePendingKbOpen(), { entityId: 'work:alpha', artifactId: 'art:live:1' })
+    assert.equal(hasPendingKbOpen(), false)
+  })
+})
+
+describe('HTML strict sandbox="" & Meta CSP injection, PDF safety & format classification', () => {
+  it('enforces empty browser sandbox="" (no scripts, no same-origin) and strips attacker CSP/base tags', () => {
+    assert.equal(KB_BROWSER_HTML_SANDBOX, '')
+    assert.equal(KB_BROWSER_HTML_SANDBOX.includes('allow-scripts'), false)
+    assert.equal(KB_BROWSER_HTML_SANDBOX.includes('allow-same-origin'), false)
+    assert.equal(KB_DESKTOP_ARTIFACT_SANDBOX.includes('allow-same-origin'), false)
+    assert.equal(
+      KB_HTML_STRICT_META_CSP,
+      "default-src 'none'; style-src 'unsafe-inline'; img-src data:",
+    )
+
+    const hostileHtml = [
+      '<!doctype html><html><head>',
+      '<meta http-equiv="Content-Security-Policy" content="default-src * \'unsafe-inline\' \'unsafe-eval\'">',
+      '<base href="https://evil.invalid/">',
+      '<title>Report</title>',
+      '</head><body><h1>Hello</h1><script>alert(1)</script></body></html>',
+    ].join('')
+
+    const safeDoc = withStrictMetaCsp(hostileHtml)
+    assert.equal(safeDoc.includes('evil.invalid'), false, 'attacker <base> tag must be stripped')
+    assert.equal(safeDoc.includes('unsafe-eval'), false, 'attacker CSP meta tag must be stripped')
+    assert.ok(
+      safeDoc.includes(
+        `<meta http-equiv="Content-Security-Policy" content="${KB_HTML_STRICT_META_CSP}">`,
+      ),
+      'strict meta CSP must be injected inside <head>',
+    )
+
+    // Fragment without <head> gets wrapped cleanly with strict meta CSP
+    const frag = withStrictMetaCsp('<p>plain fragment</p>')
+    assert.ok(frag.includes('<!doctype html>'))
+    assert.ok(frag.includes('<head>'))
+    assert.ok(frag.includes(KB_HTML_STRICT_META_CSP))
+    assert.ok(frag.includes('<p>plain fragment</p>'))
+  })
+
+  it('classifies all supported original document formats accurately', () => {
+    assert.equal(classifyViewerFormat(makeDoc({ kind: 'markdown', blob_mime: 'text/markdown', uri: 'notes.md' })), 'markdown')
+    assert.equal(classifyViewerFormat(makeDoc({ kind: 'txt', blob_mime: 'text/plain', uri: 'readme.txt' })), 'text')
+    assert.equal(classifyViewerFormat(makeDoc({ kind: 'csv', blob_mime: 'text/csv', uri: 'ledger.csv' })), 'csv')
+    assert.equal(classifyViewerFormat(makeDoc({ kind: 'feishu_doc', blob_mime: 'application/json', uri: 'feishu://doc/1' })), 'online_snapshot')
+    assert.equal(classifyViewerFormat(makeDoc({ kind: 'pdf', blob_mime: 'application/pdf', uri: 'spec.pdf' })), 'pdf')
+    assert.equal(classifyViewerFormat(makeDoc({ kind: 'html', blob_mime: 'text/html', uri: 'deck.html' })), 'html')
+    assert.equal(classifyViewerFormat(makeDoc({ kind: 'docx', blob_mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', uri: 'contract.docx' })), 'office')
+    assert.equal(classifyViewerFormat(makeDoc({ kind: 'pptx', blob_mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', uri: 'pitch.pptx' })), 'office')
+    assert.equal(classifyViewerFormat(makeDoc({ kind: 'xlsx', blob_mime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', uri: 'budget.xlsx' })), 'office')
+    assert.equal(classifyViewerFormat(makeDoc({ kind: 'session_digest', blob_mime: 'application/x-ndjson', uri: 'session.jsonl.gz' })), 'session')
+  })
+
+  it('parses Feishu/online ut-online-snapshot/1 JSON and CSV previews gracefully', () => {
+    const snap = parseOnlineSnapshot(
+      JSON.stringify({
+        schema: 'ut-online-snapshot/1',
+        source: 'feishu',
+        kind: 'feishu_doc',
+        title: '周会纪要',
+        link: '',
+        ts: '2026-12-06T10:00:00Z',
+        people: ['研发组'],
+        summary: '本周发布确认',
+        text: '## 结论\n- 本周发布',
+      }),
+    )
+    assert.ok(snap !== null)
+    assert.equal(snap.title, '周会纪要')
+    assert.equal(snap.text, '## 结论\n- 本周发布')
+    assert.deepEqual(snap.people, ['研发组'])
+
+    const csv = parseCsvPreview('名称,状态,备注\n"Alpha,一期",进行中,"含""引号"""\nBeta,已完成,正常')
+    assert.deepEqual(csv.headers, ['名称', '状态', '备注'])
+    assert.deepEqual(csv.rows[0], ['Alpha,一期', '进行中', '含"引号"'])
+    assert.equal(csv.rows.length, 2)
+  })
+})
+
+describe('Chunked Vault original pull, gzip decompression & 100% lossless AI session JSONL pagination', () => {
+  it('pulls multi-chunk base64 payloads via GET /api/v1/kb/original?decompress=0 and decompresses gzip verbatim', async () => {
+    const rawJsonl = [
+      JSON.stringify({
+        type: 'user',
+        timestamp: '2026-12-06T09:00:00Z',
+        message: { role: 'user', content: '请检查这段 diff 和测试 stderr' },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: '2026-12-06T09:00:12Z',
+        message: {
+          role: 'assistant',
+          content: [
+            {
+              type: 'text',
+              text: '```diff\n- const oldVal = 1;\n+ const newVal = 2;\n```',
+            },
+            {
+              type: 'tool_use',
+              name: 'bash',
+              input: { command: 'npm test' },
+            },
+          ],
+        },
+      }),
+      JSON.stringify({
+        type: 'user',
+        timestamp: '2026-12-06T09:00:18Z',
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              is_error: true,
+              content: `AssertionError: mismatch\n${'E'.repeat(1200)}\nstderr tail marker`,
+            },
+          ],
+        },
+      }),
+      // Codex response_item record
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: '2026-12-06T09:01:00Z',
+        payload: {
+          type: 'function_call_output',
+          call_id: 'call_42',
+          output: `git diff output:\n${'D'.repeat(900)}\nEOF_MARKER`,
+        },
+      }),
+    ].join('\n')
+
+    const gz = gzipSync(Buffer.from(rawJsonl, 'utf8'))
+    const mid = Math.floor(gz.length / 2)
+    const chunks = [gz.subarray(0, mid), gz.subarray(mid)]
+    const queries: Record<string, string>[] = []
+
+    const fakeReq = async (_method: 'GET', _path: string, opts?: { query?: Record<string, string> }) => {
+      const q = opts?.query ?? {}
+      queries.push(q)
+      const off = Number(q.offset ?? 0)
+      const part = off === 0 ? chunks[0]! : chunks[1]!
+      const next = off === 0 ? chunks[0]!.length : null
+      return {
+        status: 200,
+        body: {
+          artifact_id: 'art:sess:1',
+          sha256: 'a'.repeat(64),
+          mime: 'application/x-ndjson',
+          filename: 'session.jsonl.gz',
+          content_encoding: 'gzip',
+          lifecycle_status: 'canonical',
+          total: gz.length,
+          offset: off,
+          next_offset: next,
+          data_b64: part.toString('base64'),
+          etag: '"demo-etag-1"',
+        },
+      }
+    }
+
+    const progressEvents: number[] = []
+    const pulled = await pullKbOriginal(
+      {
+        artifactId: 'art:sess:1',
+        decompress: false,
+        onProgress: (loaded) => progressEvents.push(loaded),
+      },
+      fakeReq,
+    )
+
+    assert.equal(pulled.ok, true)
+    assert.equal(queries.length, 2)
+    assert.equal(queries[0]!.decompress, '0')
+    assert.equal(queries[1]!.offset, String(mid))
+    assert.equal(pulled.contentEncoding, 'gzip')
+    assert.equal(pulled.bytes.byteLength, gz.length)
+    assert.deepEqual(progressEvents, [mid, gz.length])
+
+    // Browser-standard DecompressionStream('gzip') restores the exact original JSONL text
+    const decompressed = await gunzipBytesToText(pulled.bytes)
+    assert.equal(decompressed.ok, true)
+    assert.equal(decompressed.text, rawJsonl)
+
+    // Parse full turns with 100% lossless code blocks, diffs, stderr & >1000 char tool output
+    const parsed = parseRawSessionJsonl(decompressed.text)
+    assert.equal(parsed.turns.length, 4)
+    assert.equal(parsed.turns[0]!.role, 'user')
+    assert.equal(parsed.turns[1]!.role, 'assistant')
+    assert.ok(parsed.turns[1]!.text.includes('```diff'))
+    assert.ok(parsed.turns[1]!.blocks.some((b) => b.kind === 'tool_call' && b.name === 'bash'))
+
+    const errBlock = parsed.turns[2]!.blocks.find((b) => b.kind === 'tool_result')
+    assert.ok(errBlock, 'tool_result must be preserved')
+    assert.equal(errBlock!.isError, true)
+    assert.ok(errBlock!.content.includes('E'.repeat(1200)), 'must NOT truncate tool stderr at 480 chars')
+    assert.ok(errBlock!.content.includes('stderr tail marker'))
+    assert.equal(errBlock!.content.includes('[code]'), false)
+
+    const codexBlock = parsed.turns[3]!.blocks.find((b) => b.kind === 'tool_result')
+    assert.ok(codexBlock?.content.includes('D'.repeat(900)))
+    assert.ok(codexBlock?.content.includes('EOF_MARKER'))
+  })
+
+  it('paginates raw session turns at 50 per page and filters by role/keyword', () => {
+    assert.equal(SESSION_TURNS_PER_PAGE, 50)
+    const lines: string[] = []
+    for (let i = 0; i < 125; i++) {
+      lines.push(
+        JSON.stringify({
+          role: i % 2 === 0 ? 'user' : 'assistant',
+          content: i === 77 ? '特殊关键字: ARCH_DECISION_TRACE' : `turn content #${i}`,
+        }),
+      )
+    }
+    const parsed = parseRawSessionJsonl(lines.join('\n'))
+    assert.equal(parsed.turns.length, 125)
+
+    const p1 = paginateSessionTurns(parsed.turns, 1)
+    assert.equal(p1.page, 1)
+    assert.equal(p1.totalPages, 3)
+    assert.equal(p1.items.length, 50)
+    assert.equal(p1.startIndex, 0)
+    assert.equal(p1.endIndex, 50)
+
+    const p3 = paginateSessionTurns(parsed.turns, 3)
+    assert.equal(p3.page, 3)
+    assert.equal(p3.items.length, 25)
+    assert.equal(p3.startIndex, 100)
+    assert.equal(p3.endIndex, 125)
+
+    const kwMatches = filterSessionTurns(parsed.turns, 'ARCH_DECISION_TRACE', 'all')
+    assert.equal(kwMatches.length, 1)
+    assert.equal(kwMatches[0]!.index, 78)
+  })
+
+  it('splits Zone B [art:...] citations accurately for clickable Right-Pane doc chips', () => {
+    const md = '架构定稿见 [art:arch_v3] 与测试报告 [art:qa_01]，其余无引用。'
+    assert.deepEqual(extractArtCitations(md), ['art:arch_v3', 'art:qa_01'])
+    const segs = splitArtCitationSegments(md)
+    assert.deepEqual(
+      segs.filter((s) => s.kind === 'art').map((s) => (s.kind === 'art' ? s.artifactId : '')),
+      ['art:arch_v3', 'art:qa_01'],
+    )
+  })
+})
+
+describe('SSR smoke render & strict CSP / zero-jargon / hygiene guardrails', () => {
+  let server: ViteDevServer
+  let treeMod: Record<string, any>
+  let docsMod: Record<string, any>
+  let briefMod: Record<string, any>
+  let wrapperMod: Record<string, any>
+
+  before(async () => {
+    server = await createServer({
+      root: webRoot,
+      configFile: false,
+      appType: 'custom',
+      logLevel: 'silent',
+      optimizeDeps: { noDiscovery: true },
+      server: { middlewareMode: true, hmr: false, watch: null },
+    })
+    treeMod = await server.ssrLoadModule('/src/views/kb/KbEntityTree.tsx')
+    docsMod = await server.ssrLoadModule('/src/views/kb/KbDocsListTab.tsx')
+    briefMod = await server.ssrLoadModule('/src/views/kb/KbWikiBriefTab.tsx')
+    wrapperMod = await server.ssrLoadModule('/src/components/KbWorkbenchPanel.tsx')
+  })
+
+  after(async () => {
+    await server?.close()
+  })
+
+  it('renders KbEntityTree, KbDocsListTab, ZoneBMarkdown, and KbWorkbenchPanel cleanly via SSR', () => {
+    const ents = [
+      makeEntity({ id: 'work:alpha', name: 'Alpha 平台', canonical_doc_count: 8, matter_count: 3 }),
+      makeEntity({ id: 'studies/ziwei', name: '紫微研习', domain: 'study:personal', path: 'studies/ziwei.md', visibility: 'owner', canonical_doc_count: 4 }),
+    ]
+    const treeHtml = renderToStaticMarkup(
+      React.createElement(treeMod.KbEntityTree, {
+        entities: ents,
+        loading: false,
+        connected: true,
+        inboxPending: 5,
+        legacyTotalCount: 9,
+        selectedTarget: { kind: 'entity', entityId: 'work:alpha' },
+        freshEntityIds: new Set(['work:alpha']),
+        onSelectTarget: () => {},
+        onOpenSearch: () => {},
+        onRefresh: () => {},
+      }),
+    )
+    assert.ok(treeHtml.includes('data-testid="kb-entity-tree"'))
+    assert.ok(treeHtml.includes('待归类收件箱'))
+    assert.ok(treeHtml.includes('data-testid="kb-inbox-pending-pill"'))
+    assert.ok(treeHtml.includes('Alpha 平台'))
+    assert.ok(treeHtml.includes('紫微研习'))
+    assert.ok(treeHtml.includes('data-testid="kb-entity-fresh-work:alpha"'))
+
+    const docsHtml = renderToStaticMarkup(
+      React.createElement(docsMod.KbDocsListTab, {
+        target: { kind: 'entity', entityId: 'work:alpha' },
+        entities: ents,
+        docs: [makeDoc({ id: 'art:1', title: 'Alpha 方案 v21', version_label: 'v21', version_count: 6 })],
+        counts: { canonical: 1, draft: 2, superseded: 5, legacy: 3, inbox_pending: 0 },
+        total: 1,
+        loading: false,
+        loadingMore: false,
+        hasMore: false,
+        error: null,
+        filters: DEFAULT_KB_DOC_FILTERS,
+        selectedDocId: 'art:1',
+        freshDocIds: new Set(),
+        onChangeFilters: () => {},
+        onSelectDoc: () => {},
+        onLoadMore: () => {},
+        onMutated: () => {},
+      }),
+    )
+    assert.ok(docsHtml.includes('data-testid="kb-docs-list-tab"'))
+    assert.ok(docsHtml.includes('定稿与决策'))
+    assert.ok(docsHtml.includes('方案与汇报'))
+    assert.ok(docsHtml.includes('v21 · 共 6 版'))
+    assert.ok(docsHtml.includes('原件已存档'))
+    assert.ok(docsHtml.includes('显示草稿'))
+    assert.ok(docsHtml.includes('含 Legacy 归档'))
+
+    const zoneBHtml = renderToStaticMarkup(
+      React.createElement(briefMod.ZoneBMarkdown, {
+        markdown: '## 当前状态\n核心架构结论见 [art:arch_v3]，无额外冲突。',
+        docTitleById: new Map([['art:arch_v3', 'Alpha 核心架构定稿']]),
+        onOpenDoc: () => {},
+      }),
+    )
+    assert.ok(zoneBHtml.includes('data-testid="wiki-art-chip-art:arch_v3"'))
+    assert.ok(zoneBHtml.includes('Alpha 核心架构定稿'))
+    assert.ok(zoneBHtml.includes('当前状态'))
+
+    const panelHtml = renderToStaticMarkup(React.createElement(wrapperMod.KbWorkbenchPanel))
+    assert.ok(panelHtml.includes('data-testid="reflect-kb-panel"'))
+  })
+
+  it('enforces strict CSP sandbox, blob URL revoke, zero raw HTML/<a>/hex/URLs, and zero engineering jargon', () => {
+    const kbFiles = [
+      'src/components/KbWorkbenchPanel.tsx',
+      'src/views/kb/kb-helpers.ts',
+      'src/views/kb/KbWorkbench.tsx',
+      'src/views/kb/KbEntityTree.tsx',
+      'src/views/kb/KbWikiBriefTab.tsx',
+      'src/views/kb/KbDocsListTab.tsx',
+      'src/views/kb/KbOriginalViewer.tsx',
+      'src/views/kb/KbSearchModal.tsx',
+    ] as const
+
+    for (const rel of kbFiles) {
+      const src = readWeb(rel)
+      assert.equal(src.includes(BANNED_HONORIFIC), false, `${rel} must not contain banned honorific`)
+      assert.equal(/dangerouslySetInnerHTML|\.innerHTML\b/.test(src), false, `${rel} must not inject raw HTML`)
+      assert.equal(/<a[\s>]/.test(src), false, `${rel} must not render raw <a> links`)
+      assert.equal(/https?:\/\//i.test(src), false, `${rel} must not embed remote http(s) URLs`)
+      assert.equal(/\bwindow\.(?:confirm|alert|prompt)\b/.test(src), false, `${rel} must not call window dialogs`)
+      assert.equal(
+        /(?:bg-\[#|text-\[#|border-\[#|fill=["']#|stroke=["']#|color:\s*#|background(?:-color)?:\s*#)/i.test(src),
+        false,
+        `${rel} must use UnTread CSS tokens (no hardcoded hex colors)`,
+      )
+      // Never set allow-same-origin on any iframe sandbox attribute
+      assert.equal(
+        /sandbox\s*=\s*["'][^"']*allow-same-origin/i.test(src),
+        false,
+        `${rel} must never set iframe allow-same-origin`,
+      )
+      // Zero legacy engineering jargon in UI labels
+      for (const jargon of ['5 原语引擎', '§读5.1', 'kb_claims', 'Claims 主张']) {
+        assert.equal(src.includes(jargon), false, `${rel} must not expose engineering jargon: ${jargon}`)
+      }
+    }
+
+    // Specific security invariants in KbOriginalViewer.tsx
+    const viewerSrc = readWeb('src/views/kb/KbOriginalViewer.tsx')
+    assert.ok(viewerSrc.includes('sandbox={KB_BROWSER_HTML_SANDBOX}'), 'Browser HTML preview must enforce sandbox=""')
+    assert.ok(viewerSrc.includes('srcDoc={strictBrowserHtml}'), 'Browser HTML preview must render strictBrowserHtml')
+    assert.ok(viewerSrc.includes('withStrictMetaCsp(origText)'), 'Browser HTML preview must inject strict meta CSP')
+    assert.ok(viewerSrc.includes('bridge?.artifact?.stageSite'), 'Desktop HTML preview must use ut-artifact:// bridge')
+    assert.ok(viewerSrc.includes('URL.createObjectURL('), 'PDF preview must render from memory Blob URL')
+    assert.ok(viewerSrc.includes('URL.revokeObjectURL('), 'PDF preview MUST revoke Blob URL on unmount/change')
+    assert.ok(viewerSrc.includes('展开完整原始对话'), 'AI session viewer must provide full raw conversation expansion')
+    assert.ok(viewerSrc.includes('decompress: false'), 'AI session viewer must pull compressed .jsonl.gz with decompress=0')
+
+    // Specific security invariants in KbWorkbench.tsx & KbWikiBriefTab.tsx
+    const wbSrc = readWeb('src/views/kb/KbWorkbench.tsx')
+    assert.ok(wbSrc.includes("useList(store, 'kb_doc')"), 'KbWorkbench must subscribe to live kb_doc store events')
+    assert.ok(wbSrc.includes("useList(store, 'wiki_entity')"), 'KbWorkbench must subscribe to live wiki_entity store events')
+
+    const wikiSrc = readWeb('src/views/kb/KbWikiBriefTab.tsx')
+    assert.ok(wikiSrc.includes("'/api/v1/wiki/curate'"))
+    assert.ok(wikiSrc.includes("'/api/v1/wiki/compile'"))
+    assert.ok(wikiSrc.includes('w5.rollbackMemory('))
+  })
+})

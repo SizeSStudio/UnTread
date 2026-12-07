@@ -24,6 +24,7 @@ import {
   type SettingsPane,
 } from '../lib/workbench.ts'
 import { useList } from '../store/hooks.ts'
+import { dispatchOpenKb } from '../views/kb/kb-helpers.ts'
 
 type CmdItem = {
   id: string
@@ -38,7 +39,8 @@ type CmdItem = {
 const SCOPE_CHIPS: { id: Exclude<PaletteScope, 'actions'>; label: string; prefix?: string }[] = [
   { id: 'all', label: '全部' },
   { id: 'messages', label: '消息' },
-  { id: 'pages', label: '知识库' },
+  { id: 'pages', label: '记忆库' },
+  { id: 'kb', label: '资料原件' },
   { id: 'tasks', label: 'Agent 线程', prefix: '#' },
   { id: 'matters', label: '事项' },
   { id: 'rooms', label: '角色', prefix: '@' },
@@ -47,7 +49,8 @@ const SCOPE_CHIPS: { id: Exclude<PaletteScope, 'actions'>; label: string; prefix
 const SCOPE_BADGE_LABEL: Record<PaletteScope, string> = {
   all: '全部',
   messages: '消息',
-  pages: '知识库',
+  pages: '记忆库',
+  kb: '资料原件',
   tasks: '# Agent 线程',
   matters: '事项',
   rooms: '@ 专项角色',
@@ -79,6 +82,8 @@ function hitIcon(kind: string): IconName {
     case 'message':
       return 'chat'
     case 'page':
+    case 'kb':
+    case 'kb_doc':
       return 'book'
     case 'task':
       return 'tasks'
@@ -99,7 +104,10 @@ function hitKindLabel(kind: string): string {
     case 'thread':
       return '对话'
     case 'page':
-      return '知识库'
+      return '记忆库'
+    case 'kb':
+    case 'kb_doc':
+      return '资料原件'
     case 'task':
       return '任务'
     case 'matter':
@@ -143,7 +151,7 @@ function recentHint(kind: RecentVisitedItem['kind']): string {
     case 'task':
       return '任务'
     case 'page':
-      return '知识库'
+      return '记忆库'
   }
 }
 
@@ -200,6 +208,7 @@ export function CommandPalette({
 
   const [query, setQuery] = useState('')
   const [scope, setScope] = useState<PaletteScope>('all')
+  const [includeLegacyKb, setIncludeLegacyKb] = useState(false)
   const [idx, setIdx] = useState(0)
   const [recentItems, setRecentItems] = useState<RecentVisitedItem[]>([])
   const [serverHits, setServerHits] = useState<SearchHit[]>([])
@@ -221,6 +230,7 @@ export function CommandPalette({
     if (open) {
       setQuery('')
       setScope('all')
+      setIncludeLegacyKb(false)
       setIdx(0)
       setServerHits([])
       setSearching(false)
@@ -250,7 +260,12 @@ export function CommandPalette({
     const timer = window.setTimeout(() => {
       void conn
         .request('GET', '/api/v1/search', {
-          query: { q: cleanQ, scope: serverScope, limit: '20' },
+          query: {
+            q: cleanQ,
+            scope: serverScope,
+            limit: '20',
+            ...(serverScope === 'kb' ? { include_legacy: includeLegacyKb ? '1' : '0' } : {}),
+          },
         })
         .then((res) => {
           if (reqSeqRef.current !== reqId) return
@@ -284,7 +299,7 @@ export function CommandPalette({
     return () => {
       window.clearTimeout(timer)
     }
-  }, [open, query, scope, connState.s])
+  }, [open, query, scope, includeLegacyKb, connState.s])
 
   const openHit = (hit: SearchHit) => {
     const parsed = parseSearchHitRef(hit.ref)
@@ -318,6 +333,9 @@ export function CommandPalette({
       recordRecentVisited({ kind: 'page', id, title: hit.title })
       if (onOpenFile) onOpenFile(id)
       else onOpenSettings('memory')
+    } else if (kind === 'kb' || kind === 'kb_doc') {
+      onNavigate('reflect')
+      dispatchOpenKb({ artifactId: id })
     } else if (kind === 'approval') {
       onSelect?.({ kind: 'approval', id })
       dispatchWorkTab('approvals')
@@ -358,6 +376,17 @@ export function CommandPalette({
       { id: 'nav-chat', group: '工作台', label: '前往 对话', hint: '⌘1', icon: 'chat', run: () => onNavigate('chat') },
       { id: 'nav-work', group: '工作台', label: '前往 办事（审批 · 事项 · 任务）', hint: '⌘2', icon: 'work', run: () => onNavigate('work') },
       { id: 'nav-reflect', group: '工作台', label: '前往 回看（前瞻 · 互参 · 时间线）', hint: '⌘3', icon: 'reflect', run: () => onNavigate('reflect') },
+      {
+        id: 'nav-kb-workbench',
+        group: '工作台',
+        label: '前往 项目知识工作台（项目简报 · 分类文档 · 原件阅览）',
+        hint: '知识库',
+        icon: 'book',
+        run: () => {
+          onNavigate('reflect')
+          dispatchOpenKb({})
+        },
+      },
       { id: 'nav-self', group: '工作台', label: '前往 自己（当下功课 · 习气与节律）', hint: '⌘4', icon: 'self', run: () => onNavigate('self') },
       ...(onOpenWaiting
         ? [
@@ -766,6 +795,24 @@ export function CommandPalette({
               </button>
             )
           })}
+          {scope === 'kb' ? (
+            <button
+              type="button"
+              data-testid="cmd-kb-include-legacy"
+              aria-pressed={includeLegacyKb}
+              onClick={() => {
+                setIncludeLegacyKb((v) => !v)
+                inputRef.current?.focus()
+              }}
+              className={`ml-auto px-2 py-1 rounded-full text-[11px] whitespace-nowrap border transition-colors ${
+                includeLegacyKb
+                  ? 'bg-[var(--status-pending-bg)] border-[var(--status-warn)] text-[var(--status-warn)] font-medium'
+                  : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]'
+              }`}
+            >
+              {includeLegacyKb ? '已含历史旧版' : '含历史旧版'}
+            </button>
+          ) : null}
         </div>
 
         {searchError ? (
