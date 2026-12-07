@@ -1,8 +1,8 @@
 // One lane's conversation (07 「store」「渲染」): editorial centered reading column (Claude Desktop ergonomics),
 // borderless prose for assistant replies, warm bubbles for user messages, sleek collapsible tool pills,
 // live approval cards, and a welcoming empty state with quick starters.
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement } from 'react'
-import { LogBox, Pressable, Text, View, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
+import { LogBox, Pressable, Text, useWindowDimensions, View, type NativeScrollEvent, type NativeSyntheticEvent } from 'react-native'
 import type { LegendListRef } from '@legendapp/list/react-native'
 import { Link, useRouter } from 'expo-router'
 import { ThreadItemsRes } from '../../../../protocol/api/read.ts'
@@ -20,6 +20,7 @@ import { useList, useTimeline, useWrites } from '../store/hooks.ts'
 import type { Live, Rec, TimelineRow } from '../store/store.ts'
 import { Icon } from '../ui/Icon'
 import { BrandMark } from '../ui/BrandMark'
+import { isCompactWidth } from '../ui/layout.ts'
 import { Btn, Refusal } from '../ui/kit.tsx'
 import { useForeground } from '../ui/presence.tsx'
 import { ApprovalCard } from './ApprovalCard.tsx'
@@ -214,7 +215,34 @@ function WorkLogRow({ items, toolLive }: { items: readonly Item[]; toolLive: Rea
   )
 }
 
-function ItemRow({ d }: { d: Item }) {
+function AssistantMessage({ compact, ts, children }: { compact: boolean; ts?: number; children: ReactNode }) {
+  if (compact) {
+    return (
+      <Column>
+        <View testID="assistant-row" className="my-2.5 gap-1.5">
+          <View testID="assistant-header-compact" className="flex-row items-center gap-1.5">
+            <BrandMark size={18} />
+            <Text className="text-muted-foreground text-[11.5px] font-medium">UnTread</Text>
+            {ts ? <Text className="text-muted-foreground/75 text-[11px]">· {time(ts)}</Text> : null}
+          </View>
+          <View className="w-full min-w-0">{children}</View>
+        </View>
+      </Column>
+    )
+  }
+  return (
+    <Column>
+      <View testID="assistant-row" className="my-2.5 flex-row items-start gap-3">
+        <View className="mt-0.5 shrink-0">
+          <BrandMark size={24} />
+        </View>
+        <View className="flex-1 min-w-0">{children}</View>
+      </View>
+    </Column>
+  )
+}
+
+function ItemRow({ d, compact }: { d: Item; compact: boolean }) {
   if (d.kind === 'tool') return <ToolRow d={d} />
   if (d.kind === 'plan') {
     const raw = d.body && typeof d.body === 'object' ? (d.body as Record<string, unknown>).steps : d.body
@@ -246,18 +274,11 @@ function ItemRow({ d }: { d: Item }) {
     )
   }
   return (
-    <Column>
-      <View className="my-2.5 flex-row items-start gap-3">
-        <View className="mt-0.5 shrink-0">
-          <BrandMark size={24} />
-        </View>
-        <View className="flex-1 min-w-0">
-          <Md text={textOf(d.body) || ((d.body as { preview?: string } | null)?.preview ?? '')} />
-          {d.truncated ? <Text className="text-muted-foreground text-xs mt-1">（内容较长，已截断）</Text> : null}
-          <HtmlOpen body={d.body} />
-        </View>
-      </View>
-    </Column>
+    <AssistantMessage compact={compact} ts={d.ts}>
+      <Md text={textOf(d.body) || ((d.body as { preview?: string } | null)?.preview ?? '')} />
+      {d.truncated ? <Text className="text-muted-foreground text-xs mt-1">（内容较长，已截断）</Text> : null}
+      <HtmlOpen body={d.body} />
+    </AssistantMessage>
   )
 }
 
@@ -277,11 +298,11 @@ function TaskCard({ t }: { t: Task }) {
       <Link href={{ pathname: '/task/[id]', params: { id: t.id } }} asChild>
         <Pressable testID="task-card" accessibilityRole="link" className="my-1.5 rounded-2xl p-4 border border-border bg-card hover:bg-muted/40 gap-1">
           <View className="flex-row items-center gap-2">
-            <View className={line.tone === 'you' ? 'text-warning' : 'text-muted-foreground'}><Icon name="tasks" size={14} /></View>
+            <Icon name="tasks" size={14} className={`${line.tone === 'you' ? 'text-warning' : 'text-muted-foreground'} shrink-0`} />
             <Text className={`text-xs font-medium flex-1 ${line.tone === 'you' ? 'text-warning' : 'text-muted-foreground'}`}>
               任务 · {line.label}{t.agent ? ` · ${t.agent}` : ''}
             </Text>
-            <View className="text-muted-foreground"><Icon name="chevron" size={14} /></View>
+            <Icon name="chevron" size={14} className="text-muted-foreground shrink-0" />
           </View>
           <Text selectable className="text-foreground text-[14px] leading-6" numberOfLines={4}>{t.goal}</Text>
           {line.detail ? <Text className="text-muted-foreground text-xs" numberOfLines={2}>{line.detail}</Text> : null}
@@ -291,7 +312,7 @@ function TaskCard({ t }: { t: Task }) {
   )
 }
 
-function LiveRow({ l }: { l: Live }) {
+function LiveRow({ l, compact }: { l: Live; compact: boolean }) {
   const sm = useRef(new StreamingMarkdown()).current
   const tree = useMemo(() => sm.update(l.text), [l.text, sm])
   if (l.tool !== undefined) {
@@ -305,33 +326,28 @@ function LiveRow({ l }: { l: Live }) {
     )
   }
   return (
-    <Column>
-      <View className="my-2.5 flex-row items-start gap-3">
-        <View className="mt-0.5 shrink-0">
-          <BrandMark size={24} />
-        </View>
-        <View className="flex-1 min-w-0">
-          <Markdown tree={tree} />
-          {l.stale ? <Text className="text-muted-foreground text-xs mt-1">（正在续接…）</Text> : <Text className="text-accent text-xs mt-0.5">▍</Text>}
-        </View>
-      </View>
-    </Column>
+    <AssistantMessage compact={compact}>
+      <Markdown tree={tree} />
+      {l.stale ? <Text className="text-muted-foreground text-xs mt-1">（正在续接…）</Text> : <Text className="text-accent text-xs mt-0.5">▍</Text>}
+    </AssistantMessage>
   )
 }
 
-function renderRow(item: Row, busyLane: boolean, toolLive: ReadonlyMap<string, Live>): ReactElement {
-  if (item.kind === 'live') return <LiveRow l={item.live} />
+function renderRow(item: Row, busyLane: boolean, toolLive: ReadonlyMap<string, Live>, compact: boolean): ReactElement {
+  if (item.kind === 'live') return <LiveRow l={item.live} compact={compact} />
   if (item.kind === 'worklog') return <WorkLogRow items={item.items} toolLive={toolLive} />
   const { row } = item
   switch (row.entity) {
     case 'input': return <InputRow rec={row.rec as Rec<'input'>} busyLane={busyLane} />
-    case 'item': return <ItemRow d={row.rec.data as Item} />
+    case 'item': return <ItemRow d={row.rec.data as Item} compact={compact} />
     case 'approval': return <Column><ApprovalCard rec={row.rec as Rec<'approval'>} /></Column>
     case 'task': return <TaskCard t={row.rec.data as Task} />
   }
 }
 
 export function Timeline({ lane, threadId }: { lane: string; threadId: string | undefined }) {
+  const { width } = useWindowDimensions()
+  const compact = isCompactWidth(width)
   const { rows, live } = useTimeline(store, lane)
   const runs = useList(store, 'run')
   const busyLane = useMemo(() => runs.some((r) => r.data.lane === lane && r.data.status === 'running'), [runs, lane])
@@ -342,7 +358,7 @@ export function Timeline({ lane, threadId }: { lane: string; threadId: string | 
     if (threadId && !threadId.startsWith('op:') && newest > 0 && fg && liveConn) void actions.markRead('thread', threadId, newest)
   }, [threadId, newest, fg, liveConn])
   const { segments: data, toolLive } = useMemo(() => groupTimelineRows(rows, live), [rows, live])
-  const render = useCallback(({ item }: { item: Row }) => renderRow(item, busyLane, toolLive), [busyLane, toolLive])
+  const render = useCallback(({ item }: { item: Row }) => renderRow(item, busyLane, toolLive, compact), [busyLane, toolLive, compact])
   // where a file opened from here came from: 批注 go back to this lane; anything not known to be work stays off the disk
   const domain = store.threadByLane(lane)?.data.domain
   const origin = useMemo<FileOrigin>(() => ({ lane, personal: domain !== 'work' }), [lane, domain])
@@ -417,7 +433,7 @@ export function Timeline({ lane, threadId }: { lane: string; threadId: string | 
       <View className="flex-1 items-center justify-center px-6">
         <View className="w-full max-w-[440px] items-center gap-3">
           <View className="w-11 h-11 rounded-2xl bg-accent/15 items-center justify-center">
-            <View className="text-accent"><Icon name="sparkle" size={20} /></View>
+            <Icon name="sparkle" size={20} className="text-accent" />
           </View>
           <Text className="text-foreground text-[17px] font-semibold tracking-tight">随时可以开始</Text>
           <Text className="text-muted-foreground text-[13px] text-center leading-5">

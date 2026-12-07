@@ -85,7 +85,7 @@ export default function Today() {
                             </Text>
                           ) : null}
                         </View>
-                        <View className="text-muted-foreground"><Icon name="chevron" size={14} /></View>
+                        <Icon name="chevron" size={14} className="text-muted-foreground shrink-0" />
                       </View>
 
                       <Text className="text-foreground text-[13px] font-medium leading-5">{item.claim}</Text>

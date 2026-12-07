@@ -27,4 +27,4 @@ export type IconName =
   | 'shield'
   | 'search'
 
-export declare function Icon(props: { name: IconName; size?: number; color?: string; strokeWidth?: number }): ReactElement
+export declare function Icon(props: { name: IconName; size?: number; color?: string; className?: string; strokeWidth?: number }): ReactElement

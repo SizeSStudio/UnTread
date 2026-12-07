@@ -41,7 +41,7 @@ export function Page({ title, subtitle, back, right, children, testID, onRefresh
               onPress={() => { if (router.canGoBack()) router.back(); else router.push(back.href) }}
               className="mac-no-drag self-start flex-row items-center gap-1 px-2 py-1 -ml-2 rounded-lg hover:bg-muted"
             >
-              <View className="text-muted-foreground"><Icon name="back" size={14} /></View>
+              <Icon name="back" size={14} className="text-muted-foreground shrink-0" />
               <Text className="text-muted-foreground text-xs font-medium">{back.label}</Text>
             </Pressable>
           ) : null}
@@ -168,7 +168,7 @@ export function ActionLink({ href, label, testID }: { href: Href; label: string;
         className="mac-no-drag flex-row items-center gap-1 px-2.5 py-1 rounded-lg hover:bg-muted active:opacity-75"
       >
         <Text className="text-primary text-xs font-medium">{label}</Text>
-        <View className="text-primary"><Icon name="chevron" size={13} /></View>
+        <Icon name="chevron" size={13} className="text-primary shrink-0" />
       </Pressable>
     </Link>
   )
@@ -182,13 +182,13 @@ export function Go({ href, label, hint, testID }: { href: Href; label: string; h
         testID={testID}
         className="rounded-2xl border border-border bg-card px-4 py-3.5 flex-row items-center gap-3 hover:bg-secondary/70 active:opacity-80"
       >
-        <Text className="text-foreground text-[14px] font-medium flex-1">{label}</Text>
-        {hint ? (
-          <View className="px-2 py-0.5 rounded-full bg-muted">
-            <Text className="text-muted-foreground text-xs">{hint}</Text>
-          </View>
-        ) : null}
-        <View className="text-muted-foreground"><Icon name="chevron" size={15} /></View>
+        <View className="flex-auto min-w-0 gap-0.5">
+          <Text className="text-foreground text-[14px] font-medium leading-5">{label}</Text>
+          {hint ? (
+            <Text className="text-muted-foreground text-xs leading-4">{hint}</Text>
+          ) : null}
+        </View>
+        <Icon name="chevron" size={15} className="text-muted-foreground shrink-0" />
       </Pressable>
     </Link>
   )

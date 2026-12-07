@@ -1,7 +1,7 @@
 // 等你 (DESIGN §触6.1): unified queue — delivery anomalies, pending approvals, waiting tasks, and waiting matters,
 // plus in-flight approved sends shown quietly underneath and pull-to-refresh.
 import { useCallback, useMemo, useState } from 'react'
-import { Link } from 'expo-router'
+import { Link, useRouter } from 'expo-router'
 import { Pressable, RefreshControl, ScrollView, Text, View } from 'react-native'
 import { MattersRes } from '../../../../protocol/api/ledgers.ts'
 import { ApprovalsRes } from '../../../../protocol/api/read.ts'
@@ -14,6 +14,7 @@ import { Icon } from '../../src/ui/Icon'
 import { Chips, GetLine, Muted } from '../../src/ui/page.tsx'
 import { dismissDelivery, useWaiting } from '../../src/useWaiting.ts'
 import { waitingSummary } from '../../src/waiting.ts'
+import { waitingBackLabel } from '../../src/waitingSync.ts'
 import { intoStore } from '../../src/w5/fetch.ts'
 import { useGet } from '../../src/w5/useGet.ts'
 import { MatterLine } from '../ban/matters.tsx'
@@ -21,6 +22,8 @@ import { MatterLine } from '../ban/matters.tsx'
 const DAY = 86_400_000
 
 export default function Waiting() {
+  const router = useRouter()
+  const canGoBack = router.canGoBack()
   const [tab, setTab] = useState<'pending' | 'decided'>('pending')
   const [refreshing, setRefreshing] = useState(false)
   const paired = usePairing()
@@ -66,15 +69,19 @@ export default function Waiting() {
 
   return (
     <View testID="waiting" className="flex-1 bg-background">
-      <View className="mac-drag px-5 py-3 border-b border-border flex-row items-center gap-3 bg-background">
-        <Link href="/ban" asChild>
-          <Pressable hitSlop={10} className="mac-no-drag flex-row items-center gap-1 px-2 py-1 -ml-2 rounded-lg hover:bg-muted">
-            <View className="text-muted-foreground"><Icon name="back" size={14} /></View>
-            <Text className="text-muted-foreground text-xs font-medium">办</Text>
-          </Pressable>
-        </Link>
-        <Text className="text-foreground text-[15px] font-semibold tracking-tight flex-1">等你{waiting.count ? ` · ${waiting.count}` : ''}</Text>
-        <View className="mac-no-drag">
+      <View className="mac-drag px-4 py-3 border-b border-border flex-row items-center gap-2 bg-background">
+        <Pressable
+          testID="waiting-back"
+          accessibilityRole="button"
+          hitSlop={10}
+          onPress={() => { if (router.canGoBack()) router.back(); else router.push('/ban') }}
+          className="mac-no-drag shrink-0 flex-row items-center gap-1 px-2 py-1 -ml-2 rounded-lg hover:bg-muted"
+        >
+          <Icon name="back" size={14} className="text-muted-foreground shrink-0" />
+          <Text numberOfLines={1} className="text-muted-foreground text-xs font-medium">{waitingBackLabel(canGoBack)}</Text>
+        </Pressable>
+        <Text numberOfLines={1} className="text-foreground text-[15px] font-semibold tracking-tight flex-1 min-w-0">等你{waiting.count ? ` · ${waiting.count}` : ''}</Text>
+        <View className="mac-no-drag shrink-0">
           <Chips testID="waiting-tab" value={tab} onChange={setTab} options={[{ v: 'pending', label: '等你定' }, { v: 'decided', label: '处理过的' }]} />
         </View>
       </View>
@@ -89,7 +96,7 @@ export default function Waiting() {
               {decided.length ? decided.map((a) => <ApprovalCard key={a.data.id} rec={a} />) : (
                 <View className="items-center justify-center py-16 gap-2.5">
                   <View className="w-10 h-10 rounded-2xl bg-secondary items-center justify-center">
-                    <View className="text-muted-foreground"><Icon name="check" size={18} /></View>
+                    <Icon name="check" size={18} className="text-muted-foreground" />
                   </View>
                   <Text className="text-foreground text-sm font-medium">最近两天没有处理过的事项</Text>
                   <Text className="text-muted-foreground text-xs">需要你拍板的发送、计划与请求都会第一时间出现在这里。</Text>
@@ -116,11 +123,11 @@ export default function Waiting() {
                     <Link key={it.key} href={{ pathname: '/task/[id]', params: { id: it.task.id } }} asChild>
                       <Pressable testID="waiting-task-row" className="rounded-xl p-4 border border-warning/40 bg-card hover:bg-muted/40 gap-1.5">
                         <View className="flex-row items-center gap-2">
-                          <View className="text-warning"><Icon name="tasks" size={14} /></View>
+                          <Icon name="tasks" size={14} className="text-warning shrink-0" />
                           <Text className="text-warning text-xs font-medium flex-1">
                             任务等你 · {line.label}{it.task.agent ? ` · ${it.task.agent}` : ''}
                           </Text>
-                          <View className="text-muted-foreground"><Icon name="chevron" size={14} /></View>
+                          <Icon name="chevron" size={14} className="text-muted-foreground shrink-0" />
                         </View>
                         <Text className="text-foreground text-[14px] leading-6" numberOfLines={2}>{it.task.goal}</Text>
                         {line.detail ? <Muted n={2}>{line.detail}</Muted> : null}
@@ -147,7 +154,7 @@ export default function Waiting() {
           ) : (
             <View className="items-center justify-center py-16 gap-2.5">
               <View className="w-10 h-10 rounded-2xl bg-secondary items-center justify-center">
-                <View className="text-muted-foreground"><Icon name="check" size={18} /></View>
+                <Icon name="check" size={18} className="text-muted-foreground" />
               </View>
               <Text className="text-foreground text-sm font-medium">没有等你定的事项</Text>
               <Text className="text-muted-foreground text-xs">需要你拍板的发送、计划与请求都会第一时间出现在这里。</Text>

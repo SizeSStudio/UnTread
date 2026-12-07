@@ -135,7 +135,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
           className="w-full max-w-[540px] rounded-xl border border-border bg-popover overflow-hidden"
         >
           <View className="flex-row items-center gap-2.5 px-4 py-3 border-b border-border">
-            <View className="text-muted-foreground"><Icon name="search" size={15} /></View>
+            <Icon name="search" size={15} className="text-muted-foreground shrink-0" />
             <TextInput
               ref={inputRef}
               autoFocus
@@ -178,9 +178,7 @@ export function CommandPalette({ open, onOpenChange }: { open: boolean; onOpenCh
                   accessibilityRole="button"
                   className={`flex-row items-center gap-2.5 px-3 py-2.5 rounded-lg ${active ? 'bg-primary/10' : 'hover:bg-muted/70'}`}
                 >
-                  <View className={active ? 'text-primary' : 'text-muted-foreground'}>
-                    <Icon name={it.icon} size={15} />
-                  </View>
+                  <Icon name={it.icon} size={15} className={active ? 'text-primary shrink-0' : 'text-muted-foreground shrink-0'} />
                   <View className="flex-1 min-w-0">
                     <Text numberOfLines={1} className="text-foreground text-[13px] font-medium">{it.label}</Text>
                     <Text numberOfLines={1} className="text-muted-foreground text-[11.5px]">{it.sub}</Text>

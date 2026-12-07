@@ -1,4 +1,5 @@
 // Crisp 1.75px stroke inline vector icons for desktop/web (zero external font or icon pack dependency).
+import { View } from 'react-native'
 import type { IconName } from './Icon.d.ts'
 
 const PATHS: Record<IconName, string[]> = {
@@ -29,14 +30,15 @@ const PATHS: Record<IconName, string[]> = {
   search: ['M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14Z', 'M20 20l-4.2-4.2'],
 }
 
-export function Icon({ name, size = 16, color = 'currentColor', strokeWidth = 1.75 }: {
+export function Icon({ name, size = 16, color = 'currentColor', className, strokeWidth = 1.75 }: {
   name: IconName
   size?: number
   color?: string
+  className?: string
   strokeWidth?: number
 }) {
   const paths = PATHS[name] ?? PATHS.sparkle
-  return (
+  const svg = (
     <svg
       width={size}
       height={size}
@@ -52,4 +54,5 @@ export function Icon({ name, size = 16, color = 'currentColor', strokeWidth = 1.
       {paths.map((d, i) => <path key={i} d={d} />)}
     </svg>
   )
+  return className ? <View className={className} style={{ flexShrink: 0 }}>{svg}</View> : svg
 }

@@ -165,7 +165,7 @@ export function HexagramVisualCard({
               ) : null}
               {sealLabel ? (
                 <View testID="hexagram-frozen-seal" className="flex-row items-center gap-1 px-2 py-0.5 rounded-full bg-success/12 border border-success/30">
-                  <View className="text-success"><Icon name="shield" size={11} /></View>
+                  <Icon name="shield" size={11} className="text-success shrink-0" />
                   <Text className="text-success text-[11px] font-medium">{sealLabel}</Text>
                 </View>
               ) : null}

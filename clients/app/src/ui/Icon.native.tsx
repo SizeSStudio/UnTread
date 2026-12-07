@@ -1,39 +1,27 @@
 // Native Android fallback glyphs (avoids adding react-native-svg to Android build).
+// Applies semantic text-* className directly onto RN <Text> (RN <View className="text-..."> does not inherit to <Text>).
 import { Text } from 'react-native'
 import type { IconName } from './Icon.d.ts'
+import { NATIVE_ICON_GLYPHS, resolveNativeIconClassName } from './iconNative.ts'
 
-const GLYPHS: Record<IconName, string> = {
-  chat: '◉',
-  bell: '◈',
-  tasks: '☑',
-  ban: '▪',
-  du: '◫',
-  can: '⇄',
-  jue: '☀',
-  gai: '↻',
-  self: '⚙',
-  plus: '+',
-  send: '↑',
-  stop: '■',
-  server: '▣',
-  key: '⚷',
-  chevron: '›',
-  back: '‹',
-  refresh: '↻',
-  sun: '☀',
-  sparkle: '✦',
-  check: '✓',
-  alert: '!',
-  download: '↓',
-  thread: '≡',
-  shield: '❖',
-  search: '⌕',
-}
-
-export function Icon({ name, size = 16, color }: { name: IconName; size?: number; color?: string; strokeWidth?: number }) {
+export function Icon({
+  name,
+  size = 16,
+  color,
+  className,
+}: {
+  name: IconName
+  size?: number
+  color?: string
+  className?: string
+  strokeWidth?: number
+}) {
+  const style = color
+    ? { fontSize: size * 0.9, lineHeight: size * 1.1, color }
+    : { fontSize: size * 0.9, lineHeight: size * 1.1 }
   return (
-    <Text style={{ fontSize: size * 0.9, lineHeight: size * 1.1, color }} className={color ? undefined : 'text-foreground'}>
-      {GLYPHS[name] ?? '•'}
+    <Text style={style} className={resolveNativeIconClassName(className, color)}>
+      {NATIVE_ICON_GLYPHS[name] ?? '•'}
     </Text>
   )
 }
