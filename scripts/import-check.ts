@@ -1,6 +1,6 @@
 // Dependency direction (docs/tech/01): relay, clients, kb import only protocol/ (never each other);
 // executors imports only protocol/ (shared server-side wire/env helpers for hub/ and node/);
-// hub imports protocol/, executors/, and read-only kb/ modules (config, dispatch, query, tokenize, types);
+// hub imports protocol/, executors/, and read-only kb/ modules (config, dispatch, query, tokenize, types, vault/read, vault/types);
 // node imports protocol/, executors/, and kb/; relay imports only protocol/envelope.ts; protocol/ imports nothing of ours;
 // core/ and the new dirs never import each other;
 // inside clients/: shared is zero-framework, web/app/desktop may import shared, web/desktop/scripts must not import app.
@@ -57,6 +57,8 @@ const HUB_KB_READONLY = new Set([
   "kb/src/query.ts",
   "kb/src/tokenize.ts",
   "kb/src/types.ts",
+  "kb/src/vault/read.ts",
+  "kb/src/vault/types.ts",
 ]);
 const PKG: Record<string, Unit> = {
   "@ut/protocol": "protocol",
@@ -141,7 +143,7 @@ export function checkFile(root: string, file: string, src: string): Problem[] {
     if (from === "hub" && target === "kb") {
       const norm = toPosix(targetRel);
       if (!HUB_KB_READONLY.has(norm))
-        probs.push({ file: rel, spec, why: "hub/ may only import read-only kb modules (config, dispatch, query, tokenize, types)" });
+        probs.push({ file: rel, spec, why: "hub/ may only import read-only kb modules (config, dispatch, query, tokenize, types, vault/read, vault/types)" });
     }
   }
   return probs;

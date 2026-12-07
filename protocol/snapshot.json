@@ -14790,7 +14790,8 @@
       "kb_read_chunk",
       "kb_claims",
       "kb_people",
-      "kb_views"
+      "kb_views",
+      "kb_evidence_bundle"
      ]
     },
     "args": {

@@ -4,6 +4,7 @@ import type { DatabaseSync } from "node:sqlite";
 import {
   browseTarget,
   getDocumentOutline,
+  getEntityEvidenceBundle,
   getOverview,
   getPeople,
   getRecentDocs,
@@ -141,6 +142,20 @@ export const KB_TOOL_DEFINITIONS: KbToolDefinition[] = [
     description: "单独查看被隔离的视角/他派参考/AI 盲审（不混入主线事实）。",
     annotations: READ_HINT,
     inputSchema: { type: "object", properties: { topic: { type: "string" }, observer: { type: "string" } } },
+  },
+  {
+    name: "kb_evidence_bundle",
+    description: "获取单个实体的现行权威（canonical）证据包（硬排除 legacy/superseded/draft、private_self 及群聊/私聊/邮件），用于实体 Wiki 编译与事实核验。",
+    annotations: READ_HINT,
+    inputSchema: {
+      type: "object",
+      properties: {
+        entity_id: { type: "string", description: "目标实体 ID" },
+        max_docs: { type: "number", description: "最多返回文档数，默认 16" },
+        max_chars: { type: "number", description: "最大摘录总字符预算，默认 24000" },
+      },
+      required: ["entity_id"],
+    },
   },
 ];
 
@@ -392,6 +407,18 @@ export function dispatchKbTool(
       returnedTokens = Math.ceil(text.length * 0.65);
       fullDocsTokens = returnedTokens;
       isZeroHit = vs.length === 0;
+    } else if (tool === "kb_evidence_bundle") {
+      const bundle = getEntityEvidenceBundle(db, strArg(args, "entity_id") ?? "", scope, {
+        maxDocs: numArg(args, "max_docs"),
+        maxChars: numArg(args, "max_chars"),
+      });
+      if (wantRows) rows = bundle.docs as unknown as Record<string, unknown>[];
+      text = `${bundle.markdown}\n\n---\n权限域: \`${scope}\` · 约 ${bundle.estTokens} tokens`;
+      hitCount = bundle.docs.length;
+      returnedTokens = bundle.estTokens;
+      fullDocsTokens = bundle.estTokens;
+      topTitles = bundle.docs.slice(0, 3).map((d) => d.title);
+      isZeroHit = bundle.docs.length === 0;
     } else {
       const latencyMs = Math.round((performance.now() - t0) * 10) / 10;
       return {

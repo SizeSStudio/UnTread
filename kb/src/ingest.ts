@@ -1,11 +1,17 @@
 // 3-phase ingest orchestrator:
 //   Phase 0: Acquire cross-process SQLite ingest_lease CAS lock + start 15s heartbeat renewal.
-//   Phase 1: Lock-free async discovery, online fetch, batched async Python extraction, text preload & streaming JSONL parse.
-//   Phase 2: Single unbroken BEGIN IMMEDIATE ... COMMIT transaction with epoch fencing, completedScopes pruning & 30% breaker.
-//   Phase 3: Outside transaction — optional opt-in legacy wiki-view + WAL/FTS/parse_cache maintenance, then conditional lease release.
+//   Pre-Phase-1: Short RO snapshot of human_overrides + existing artifacts BEFORE online fetch or Vault archival.
+//   Phase 1: Lock-free async discovery, online fetch, Vault snapshot/file/session archival, batched async Python
+//            extraction, text preload & streaming JSONL parse (ZERO SQLite tx held).
+//   Phase 2: Single unbroken BEGIN IMMEDIATE ... COMMIT transaction with epoch fencing, fresh override/artifact
+//            refresh, ON CONFLICT DO UPDATE upserts, origin_node-scoped completedScopes pruning + 30% breaker,
+//            claim evolution, and curation hook facade.
+//   Phase 3: Outside transaction — optional opt-in legacy wiki-view, Vault upload-queue drain & daily stale-upload
+//            sweep, WAL/FTS/parse_cache maintenance, then conditional lease release.
 import { randomBytes } from "node:crypto";
 import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { runCurationPhase2 } from "./curation/ingest-hook.ts";
 import {
   acquireIngestLease,
   assertLeaseHeldInTx,
@@ -21,7 +27,14 @@ import {
   withDbWriteLock,
   type IngestLease,
 } from "./db.ts";
-import { beginTx, commitTx, createIngestContext, rollbackTx } from "./ingest/context.ts";
+import {
+  beginTx,
+  commitTx,
+  createIngestContext,
+  loadExistingArtifactsSnapshot,
+  loadHumanOverridesSnapshot,
+  rollbackTx,
+} from "./ingest/context.ts";
 import {
   indexPendingFiles,
   prepareFilePayloads,
@@ -46,10 +59,23 @@ import {
   discoverSessions,
   type DiscoveredSessionSource,
 } from "./ingest/sources/sessions.ts";
-import type { ExistingArtifactRow, IngestOptions, IngestStats, ParseCacheRow } from "./ingest/types.ts";
+import type {
+  IngestOptions,
+  IngestStats,
+  ParseCacheRow,
+  VaultPhase1Result,
+} from "./ingest/types.ts";
 import { BINARY_OR_HTML } from "./ingest/util.ts";
-import { seedEntities } from "./ingest/writer.ts";
+import { flushPendingVaultUploads, seedEntities } from "./ingest/writer.ts";
 import type { KbConfig } from "./types.ts";
+import {
+  archiveOnlineSnapshots,
+  archivePendingFilesAndSessions,
+  resolveIngestBlobStore,
+  runVaultMaintenance,
+  type ResolvedIngestBlobStore,
+} from "./vault/ingest-hook.ts";
+import type { BlobStore } from "./vault/types.ts";
 import { buildGitWikiView } from "./wiki-view.ts";
 
 export { expandHome } from "./config.ts";
@@ -65,6 +91,16 @@ interface Phase1Artifacts {
   discoveredMounts: DiscoveredMountsResult;
   preparedFiles: PreparedFilePayloads;
   discoveredSessions: DiscoveredSessionSource[];
+  vaultPhase1: VaultPhase1Result;
+}
+
+function mergeVaultPhase1(a: VaultPhase1Result, b: VaultPhase1Result): VaultPhase1Result {
+  const byArtifactId = new Map(a.byArtifactId);
+  for (const [k, v] of b.byArtifactId) byArtifactId.set(k, v);
+  return {
+    byArtifactId,
+    pendingUploads: [...a.pendingUploads, ...b.pendingUploads],
+  };
 }
 
 export function runIngest(
@@ -118,25 +154,40 @@ export function runIngest(
       if (leaseLost) throw new IngestLeaseLostError(lease);
     };
 
+    let resolvedBlobStore: ResolvedIngestBlobStore | null = null;
+
     try {
-      // Phase 1: Lock-free async fetch, filesystem discovery, Python extraction, text preload & session streaming
+      // Resolve Vault store INSIDE try so any config/KEK error still stops heartbeat & releases ingest_lease.
+      resolvedBlobStore = resolveIngestBlobStore(cfg, opts);
+      const blobStore = resolvedBlobStore?.store ?? null;
+
+      // Pre-Phase-1 (short RO snapshot, no SQLite tx held): load human_overrides + existing artifacts BEFORE online fetch
+      // so overridden private_self routing is always honored before any bytes touch Vault/S3.
       const phase1NowMs = Date.now();
       const routing = compileRouting(cfg);
-      const preExisting = await withDbWriteLock(db, () => {
-        const map = new Map<string, ExistingArtifactRow>();
-        for (const r of db
-          .prepare(
-            "SELECT id, uri, mtime, bytes, entity_id, domain, mount_id, parsed_chars, content_sha256, parse_status, parse_note, sensitivity FROM artifacts",
-          )
-          .all() as unknown as ExistingArtifactRow[]) {
-          map.set(String(r.id), r);
-        }
-        return map;
-      });
+      const { preExisting, preOverrides } = await withDbWriteLock(db, () => ({
+        preExisting: loadExistingArtifactsSnapshot(db),
+        preOverrides: loadHumanOverridesSnapshot(db),
+      }));
+      assertNotLost();
 
+      // Phase 1A: Async online fetch + online snapshot Vault archival (zero SQLite write lock held)
       const fetchedOnline = await fetchOnlineSources(cfg, rootDir, opts);
       assertNotLost();
 
+      const onlineVault = await archiveOnlineSnapshots({
+        cfg,
+        rootDir,
+        opts,
+        blobStore,
+        fetchedOnline,
+        preExisting,
+        preOverrides,
+        shouldAbort,
+      });
+      assertNotLost();
+
+      // Phase 1B: Lock-free async filesystem discovery, Python extraction, text preload, session streaming & local Vault archival
       const discoveredRepos = await discoverRepos(cfg, routing, { shouldAbort });
       assertNotLost();
 
@@ -199,26 +250,45 @@ export function runIngest(
       const discoveredSessions = await discoverSessions(cfg, routing, preExisting, opts, shouldAbort);
       assertNotLost();
 
-      // Phase 2: Single unbroken atomic BEGIN IMMEDIATE ... COMMIT transaction with epoch fencing
+      const localVault = await archivePendingFilesAndSessions({
+        cfg,
+        rootDir,
+        opts,
+        routing,
+        blobStore,
+        discoveredRepos,
+        discoveredMounts,
+        allFileCandidates,
+        discoveredSessions,
+        preExisting,
+        preOverrides,
+        shouldAbort,
+      });
+      assertNotLost();
+
+      const vaultPhase1 = mergeVaultPhase1(onlineVault, localVault);
+
+      // Phase 2: Single unbroken atomic BEGIN IMMEDIATE ... COMMIT transaction with epoch fencing (ZERO S3 I/O)
       stopHeartbeat();
       const stats = await withDbWriteLock(db, () => {
         assertNotLost();
         const prevCache = Number((db.prepare("PRAGMA cache_size").get() as { cache_size?: number } | undefined)?.cache_size);
         db.exec(`PRAGMA cache_size = -${INGEST_CACHE_KIB}`);
         try {
-          return commitIngestPhase2(db, cfg, rootDir, opts, lease, ttlMs, t0, phase1NowMs, {
+          return commitIngestPhase2(db, cfg, rootDir, opts, lease, ttlMs, t0, phase1NowMs, blobStore, {
             fetchedOnline,
             discoveredRepos,
             discoveredMounts,
             preparedFiles,
             discoveredSessions,
+            vaultPhase1,
           });
         } finally {
           if (Number.isFinite(prevCache)) db.exec(`PRAGMA cache_size = ${prevCache}`);
         }
       });
 
-      // Phase 3: Outside transaction — optional opt-in legacy wiki-view + WAL/FTS/parse_cache maintenance.
+      // Phase 3: Outside transaction — optional opt-in legacy wiki-view + Vault queue drain/sweep + WAL/FTS/parse_cache maintenance.
       // Re-verify & renew lease ownership before any post-commit write/maintenance so a slow Phase 2 or
       // buildGitWikiView never clobbers another writer that reclaimed an expired lease.
       let phase3LeaseHeld = true;
@@ -256,6 +326,21 @@ export function runIngest(
         }
       }
 
+      if (phase3LeaseHeld && !opts.skipMaintenance && blobStore) {
+        const stillHeld = await withDbWriteLock(db, () => renewIngestLease(db, lease, ttlMs));
+        if (!stillHeld) {
+          phase3LeaseHeld = false;
+        } else {
+          await runVaultMaintenance({
+            db,
+            cfg,
+            blobStore,
+            nowMs: Date.now(),
+            shouldAbort: () => !phase3LeaseHeld,
+          });
+        }
+      }
+
       if (phase3LeaseHeld && !opts.skipMaintenance) {
         await withDbWriteLock(db, () => {
           if (!renewIngestLease(db, lease, ttlMs)) {
@@ -276,6 +361,9 @@ export function runIngest(
       return stats;
     } finally {
       stopHeartbeat();
+      if (resolvedBlobStore?.owned) {
+        try { resolvedBlobStore.store.close?.(); } catch { /* ignore */ }
+      }
       await withDbWriteLock(db, () => {
         try { releaseIngestLease(db, lease); } catch { /* ignore */ }
       });
@@ -292,6 +380,7 @@ function commitIngestPhase2(
   ttlMs: number,
   t0: number,
   nowMs: number,
+  blobStore: BlobStore | null,
   phase1: Phase1Artifacts,
 ): IngestStats {
   // Open the single BEGIN IMMEDIATE transaction FIRST, fence epoch immediately, then snapshot overrides/existingById atomically.
@@ -307,7 +396,13 @@ function commitIngestPhase2(
     throw new IngestLeaseLostError(lease);
   }
 
-  const ctx = createIngestContext(db, cfg, rootDir, opts, { runId: lease.runId, t0, nowMs });
+  const ctx = createIngestContext(db, cfg, rootDir, opts, {
+    runId: lease.runId,
+    t0,
+    nowMs,
+    blobStore,
+    vaultPhase1: phase1.vaultPhase1,
+  });
   ctx.inTx = txStarted;
   beginTx(ctx);
 
@@ -330,9 +425,11 @@ function commitIngestPhase2(
       makeSessionRouter(ctx.routing, ctx.repoCanonicalByName, aliases),
     );
     applyOnlineSources(ctx, phase1.fetchedOnline, aliases);
+    flushPendingVaultUploads(ctx);
     registerPeople(ctx);
     const pruneRes = pruneVanished(ctx);
     linkAndEvolveClaims(ctx);
+    runCurationPhase2(ctx);
     // Record meta stats (last_ingest_at, last_stats, online_sources_status) inside the same transaction so commit is atomic.
     const stats = finishRun(ctx, pruneRes);
     commitTx(ctx);

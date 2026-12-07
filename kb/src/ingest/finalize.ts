@@ -80,7 +80,7 @@ export function registerPeople(ctx: IngestContext): void {
  * per-scope mass-prune circuit breaker to prevent mass wipes when a mount/source returns unexpectedly empty.
  */
 export function pruneVanished(ctx: IngestContext): PruneVanishedResult {
-  const { db, opts, runId, existingById, completedScopes, completedRepoRoots } = ctx;
+  const { db, opts, runId, originNode, existingById, completedScopes, completedRepoRoots } = ctx;
   const { delUnlockedClaimsByArt, delViewsByArt, delFeishuEventsByArt } = ctx.st;
 
   const maxPruneRatio = Math.max(0, Math.min(1, opts.maxPruneRatio ?? DEFAULT_MAX_PRUNE_RATIO));
@@ -89,6 +89,7 @@ export function pruneVanished(ctx: IngestContext): PruneVanishedResult {
   const priorByMount = new Map<string, number>();
   const priorByRepoRoot = new Map<string, number>();
   for (const prev of existingById.values()) {
+    if ((prev.origin_node || "local") !== originNode) continue;
     priorByMount.set(prev.mount_id, (priorByMount.get(prev.mount_id) ?? 0) + 1);
     if (prev.mount_id.startsWith("repo:")) {
       for (const root of completedRepoRoots) {
@@ -101,8 +102,8 @@ export function pruneVanished(ctx: IngestContext): PruneVanishedResult {
   }
 
   const vanishedRows = db
-    .prepare("SELECT id, mount_id, uri FROM artifacts WHERE last_seen_run != ?")
-    .all(runId) as unknown as { id: string; mount_id: string; uri: string }[];
+    .prepare("SELECT id, mount_id, uri FROM artifacts WHERE last_seen_run != ? AND origin_node = ?")
+    .all(runId, originNode) as unknown as { id: string; mount_id: string; uri: string }[];
 
   const vanishedByScope = new Map<string, { ids: string[]; priorCount: number }>();
   for (const v of vanishedRows) {
@@ -144,6 +145,7 @@ export function pruneVanished(ctx: IngestContext): PruneVanishedResult {
       delUnlockedClaimsByArt.run(vid);
       delViewsByArt.run(vid);
       delFeishuEventsByArt.run(vid);
+      ctx.prunedArtifactIds.add(vid);
       prunedVanished++;
     }
   }

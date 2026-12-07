@@ -2,7 +2,30 @@ import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { domainDefaultSensitivity } from "./db.ts";
 import { estimateTokens, uniqueQueryTokens } from "./tokenize.ts";
 import { isAccessScope } from "./types.ts";
-import type { AccessScope, SearchHit } from "./types.ts";
+import type {
+  AccessScope,
+  BlobEncoding,
+  ClassificationSource,
+  DocClass,
+  InboxState,
+  KbConfig,
+  KbDocDetailRow,
+  KbDocRelationEdge,
+  KbDocSummaryRow,
+  KbDocVersionRow,
+  KbOutlineSectionRow,
+  LifecycleStatus,
+  SearchHit,
+  VaultStatus,
+} from "./types.ts";
+
+export type {
+  KbDocDetailRow,
+  KbDocRelationEdge,
+  KbDocSummaryRow,
+  KbDocVersionRow,
+  KbOutlineSectionRow,
+};
 
 export function safeJsonParse<T>(raw: unknown, fallback: T): T {
   if (typeof raw !== "string" || !raw.trim()) return fallback;
@@ -1322,5 +1345,221 @@ export function getMcpTelemetry(db: DatabaseSync) {
     },
     byTool,
     recent,
+  };
+}
+
+// --- Wave 1-0 Read-Only Query Stubs (implemented in w1-curation; typed for w1-api parallel development) ---
+
+export interface QueryKbDocsOpts {
+  entityId?: string;
+  domain?: string;
+  docClass?: DocClass;
+  lifecycle?: LifecycleStatus | "all";
+  kind?: string;
+  inbox?: boolean;
+  q?: string;
+  grouped?: boolean;
+  sort?: "mtime" | "title" | "class";
+  limit?: number;
+  cursor?: string;
+  scope?: AccessScope;
+}
+
+export interface QueryKbDocsCounts {
+  canonical: number;
+  draft: number;
+  superseded: number;
+  legacy: number;
+  inbox_pending: number;
+}
+
+export interface QueryKbDocsResult {
+  items: KbDocSummaryRow[];
+  total: number;
+  next_cursor: string | null;
+  counts: QueryKbDocsCounts;
+}
+
+/** Read-only paginated/filtered document list for `GET /api/v1/kb/docs` (Wave 1-0 stub). */
+export function queryKbDocs(_db: DatabaseSync, _opts: QueryKbDocsOpts = {}): QueryKbDocsResult {
+  return {
+    items: [],
+    total: 0,
+    next_cursor: null,
+    counts: {
+      canonical: 0,
+      draft: 0,
+      superseded: 0,
+      legacy: 0,
+      inbox_pending: 0,
+    },
+  };
+}
+
+export interface KbDocDetailResult {
+  doc: KbDocDetailRow;
+  outline: KbOutlineSectionRow[];
+  preview_text: string;
+  preview_truncated: boolean;
+  versions: KbDocVersionRow[];
+  relations: {
+    family_and_exports: KbDocRelationEdge[];
+    people_and_repos: KbDocRelationEdge[];
+  };
+  classification: {
+    source: ClassificationSource;
+    entity_confidence: number;
+    doc_class_confidence: number;
+    reason: string;
+    inbox_state: InboxState;
+  };
+  vault: {
+    stored: boolean;
+    blob_key: string;
+    blob_sha256: string;
+    blob_encoding: BlobEncoding;
+    original_bytes: number;
+    blob_bytes: number;
+    mime: string;
+  };
+}
+
+/** Read-only document detail + versions + relations for `GET /api/v1/kb/doc` (Wave 1-0 stub). */
+export function getKbDocDetail(
+  _db: DatabaseSync,
+  _artifactId: string,
+  _scope: AccessScope = "owner",
+): KbDocDetailResult | null {
+  return null;
+}
+
+export interface ResolvedArtifactBlob {
+  artifact_id: string;
+  matched_source: "current" | "version" | "family_sibling";
+  title: string;
+  uri: string;
+  kind: string;
+  sensitivity: string;
+  lifecycle_status: LifecycleStatus;
+  vault_status: VaultStatus;
+  blob_key: string;
+  blob_sha256: string;
+  blob_encoding: BlobEncoding;
+  blob_bytes: number;
+  original_bytes: number;
+  blob_mime: string;
+  mtime: number;
+}
+
+/** Hardened `sha` + family blob lookup for `GET /api/v1/kb/original` (Wave 1-0 stub). */
+export function resolveArtifactBlob(
+  _db: DatabaseSync,
+  _artifactId: string,
+  _opts?: { sha?: string; scope?: AccessScope; isOwnerClient?: boolean },
+): ResolvedArtifactBlob | null {
+  return null;
+}
+
+export interface L3CatalogEntity {
+  id: string;
+  name: string;
+  aliases: string[];
+}
+
+export interface L3CandidateItem {
+  artifact_id: string;
+  domain_lane: string;
+  expected_content_sha256: string;
+  expected_blob_sha256: string;
+  cache_key: string;
+  filename: string;
+  dir_hint: string;
+  title: string;
+  headings: string[];
+  excerpt: string;
+  current_entity_id: string | null;
+  current_doc_class: DocClass;
+  doc_class_confidence: number;
+}
+
+export interface L3CandidateLaneBatch {
+  domain_lane: string;
+  taxonomy_version: string;
+  prompt_version: string;
+  allowed_entities: L3CatalogEntity[];
+  candidates: L3CandidateItem[];
+}
+
+/** Read-only L3 batch classifier candidate selector for Hub `kb_l3_classify` job (Wave 1-0 stub). */
+export function getL3Candidates(
+  _db: DatabaseSync,
+  _cfg?: KbConfig,
+  _limit = 60,
+): L3CandidateLaneBatch[] {
+  return [];
+}
+
+export interface EvidenceBundleDoc {
+  artifact_id: string;
+  title: string;
+  kind: string;
+  doc_class: DocClass;
+  lifecycle_status: "canonical";
+  mtime: number;
+  summary: string;
+  headings: string[];
+  excerpt: string;
+  uri: string;
+}
+
+export interface EvidenceBundleClaim {
+  id: number;
+  topic: string;
+  text: string;
+  status: string;
+  doc_date: string;
+  source_artifact: string | null;
+}
+
+export interface EvidenceBundleEvent {
+  id: number;
+  kind: string;
+  ts: string;
+  agent: string;
+  summary: string;
+  artifact_id: string | null;
+}
+
+export interface EntityEvidenceBundle {
+  entity: {
+    id: string;
+    kind: string;
+    domain: string;
+    name: string;
+    summary: string;
+    aliases: string[];
+  } | null;
+  docs: EvidenceBundleDoc[];
+  claims: EvidenceBundleClaim[];
+  events: EvidenceBundleEvent[];
+  markdown: string;
+  estTokens: number;
+}
+
+/** Gate 1 read-only canonical evidence bundle for Layer 1 Wiki compiler & `kb_evidence_bundle` (Wave 1-0 stub). */
+export function getEntityEvidenceBundle(
+  _db: DatabaseSync,
+  _entityId: string,
+  _scope: AccessScope = "work_only",
+  _opts?: { maxDocs?: number; maxChars?: number },
+): EntityEvidenceBundle {
+  const markdown = "暂无实体证据包。";
+  return {
+    entity: null,
+    docs: [],
+    claims: [],
+    events: [],
+    markdown,
+    estTokens: estimateTokens(markdown),
   };
 }

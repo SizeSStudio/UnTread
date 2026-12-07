@@ -1,6 +1,7 @@
 // Shared state for one ingest run: config-derived routing, prior DB snapshot, prepared statements, counters and tx.
 import type { DatabaseSync } from "node:sqlite";
 import type { KbConfig } from "../types.ts";
+import type { BlobStore } from "../vault/types.ts";
 import { compileRouting, type Routing } from "./routing.ts";
 import type {
   ExistingArtifactRow,
@@ -9,9 +10,57 @@ import type {
   OverrideRow,
   PendingFile,
   PersonRecord,
+  VaultPhase1Result,
 } from "./types.ts";
 
 export type IngestStatements = ReturnType<typeof prepareStatements>;
+
+export const EXISTING_ARTIFACTS_SNAPSHOT_SQL = `
+  SELECT
+    id, uri, mtime, bytes, entity_id, domain, mount_id, parsed_chars,
+    content_sha256, parse_status, parse_note, sensitivity,
+    doc_class, doc_class_confidence, entity_confidence,
+    classification_source, classification_reason, inbox_state,
+    doc_family_id, version_rank, version_label,
+    lifecycle_status, lifecycle_source, superseded_by,
+    blob_key, blob_sha256, blob_encoding, blob_bytes, original_bytes,
+    blob_mime, vault_status, origin_node
+  FROM artifacts
+`;
+
+export const HUMAN_OVERRIDES_SNAPSHOT_SQL = `
+  SELECT
+    target_key, target_kind, verdict, reassign_entity, reassign_domain,
+    reassign_doc_class, override_lifecycle, pin_canonical, rule_pattern, rule_match_field
+  FROM human_overrides
+`;
+
+/** Load read-only snapshot of all human overrides (used both pre-Phase-1 and refreshed at Phase 2 tx start). */
+export function loadHumanOverridesSnapshot(db: DatabaseSync): Map<string, OverrideRow> {
+  const overrides = new Map<string, OverrideRow>();
+  for (const r of db.prepare(HUMAN_OVERRIDES_SNAPSHOT_SQL).all() as unknown as OverrideRow[]) {
+    overrides.set(String(r.target_key), r);
+  }
+  return overrides;
+}
+
+/** Load read-only snapshot of existing artifacts including Vault/curation/origin columns. */
+export function loadExistingArtifactsSnapshot(db: DatabaseSync): Map<string, ExistingArtifactRow> {
+  const existingById = new Map<string, ExistingArtifactRow>();
+  for (const r of db.prepare(EXISTING_ARTIFACTS_SNAPSHOT_SQL).all() as unknown as ExistingArtifactRow[]) {
+    existingById.set(String(r.id), r);
+  }
+  return existingById;
+}
+
+// SQL predicate reused across all 8 L3-governed columns inside ON CONFLICT(id) DO UPDATE.
+const L3_PRESERVE_PREDICATE = `
+  artifacts.classification_source = 'l3_llm'
+  AND excluded.classification_source != 'l1_human'
+  AND :incoming_is_weak = 1
+  AND artifacts.content_sha256 = excluded.content_sha256
+  AND artifacts.blob_sha256 = CASE WHEN excluded.blob_sha256 != '' THEN excluded.blob_sha256 ELSE artifacts.blob_sha256 END
+`;
 
 // Every statement ingest runs is prepared once per run; several used to be re-prepared inside per-row loops.
 export function prepareStatements(db: DatabaseSync) {
@@ -27,10 +76,132 @@ export function prepareStatements(db: DatabaseSync) {
       updated_at = excluded.updated_at
   `);
   const insertArtifact = db.prepare(`
-    INSERT OR REPLACE INTO artifacts(id, kind, category, domain, entity_id, mount_id, uri, title, summary, mtime, bytes, parsed_chars, headings_json, parse_status, parse_note, content_sha256, duplicate_of, last_seen_run, sensitivity)
-    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO artifacts(
+      id, kind, category, domain, entity_id, mount_id, uri, title, summary,
+      mtime, bytes, parsed_chars, headings_json, parse_status, parse_note,
+      content_sha256, duplicate_of, last_seen_run, sensitivity,
+      doc_class, doc_class_confidence, entity_confidence,
+      classification_source, classification_reason, inbox_state,
+      doc_family_id, version_rank, version_label,
+      lifecycle_status, lifecycle_source, superseded_by,
+      blob_key, blob_sha256, blob_encoding, blob_bytes, original_bytes,
+      blob_mime, vault_status, origin_node
+    ) VALUES (
+      :id, :kind, :category, :domain, :entity_id, :mount_id, :uri, :title, :summary,
+      :mtime, :bytes, :parsed_chars, :headings_json, :parse_status, :parse_note,
+      :content_sha256, :duplicate_of, :last_seen_run, :sensitivity,
+      :doc_class, :doc_class_confidence, :entity_confidence,
+      :classification_source, :classification_reason, :inbox_state,
+      :doc_family_id, :version_rank, :version_label,
+      :lifecycle_status, :lifecycle_source, :superseded_by,
+      :blob_key, :blob_sha256, :blob_encoding, :blob_bytes, :original_bytes,
+      :blob_mime, :vault_status, :origin_node
+    )
+    ON CONFLICT(id) DO UPDATE SET
+      kind = excluded.kind,
+      category = excluded.category,
+      domain = CASE WHEN (${L3_PRESERVE_PREDICATE}) THEN artifacts.domain ELSE excluded.domain END,
+      entity_id = CASE WHEN (${L3_PRESERVE_PREDICATE}) THEN artifacts.entity_id ELSE excluded.entity_id END,
+      mount_id = excluded.mount_id,
+      uri = excluded.uri,
+      title = excluded.title,
+      summary = excluded.summary,
+      mtime = excluded.mtime,
+      bytes = excluded.bytes,
+      parsed_chars = excluded.parsed_chars,
+      headings_json = excluded.headings_json,
+      parse_status = excluded.parse_status,
+      parse_note = excluded.parse_note,
+      content_sha256 = excluded.content_sha256,
+      duplicate_of = excluded.duplicate_of,
+      last_seen_run = excluded.last_seen_run,
+      sensitivity = CASE WHEN artifacts.sensitivity = 'private_self' THEN 'private_self' ELSE excluded.sensitivity END,
+      doc_class = CASE WHEN (${L3_PRESERVE_PREDICATE}) THEN artifacts.doc_class ELSE excluded.doc_class END,
+      doc_class_confidence = CASE WHEN (${L3_PRESERVE_PREDICATE}) THEN artifacts.doc_class_confidence ELSE excluded.doc_class_confidence END,
+      entity_confidence = CASE WHEN (${L3_PRESERVE_PREDICATE}) THEN artifacts.entity_confidence ELSE excluded.entity_confidence END,
+      classification_source = CASE WHEN (${L3_PRESERVE_PREDICATE}) THEN artifacts.classification_source ELSE excluded.classification_source END,
+      classification_reason = CASE WHEN (${L3_PRESERVE_PREDICATE}) THEN artifacts.classification_reason ELSE excluded.classification_reason END,
+      inbox_state = CASE WHEN (${L3_PRESERVE_PREDICATE}) THEN artifacts.inbox_state ELSE excluded.inbox_state END,
+      doc_family_id = CASE WHEN excluded.doc_family_id != '' THEN excluded.doc_family_id ELSE artifacts.doc_family_id END,
+      version_rank = CASE WHEN excluded.version_rank != '{}' AND excluded.version_rank != '' THEN excluded.version_rank ELSE artifacts.version_rank END,
+      version_label = CASE WHEN excluded.version_label != '' THEN excluded.version_label ELSE artifacts.version_label END,
+      lifecycle_status = CASE
+        WHEN artifacts.lifecycle_source = 'human' AND excluded.lifecycle_source != 'human' THEN artifacts.lifecycle_status
+        WHEN :has_explicit_lifecycle = 1 THEN excluded.lifecycle_status
+        ELSE artifacts.lifecycle_status
+      END,
+      lifecycle_source = CASE
+        WHEN artifacts.lifecycle_source = 'human' AND excluded.lifecycle_source != 'human' THEN artifacts.lifecycle_source
+        WHEN :has_explicit_lifecycle = 1 THEN excluded.lifecycle_source
+        ELSE artifacts.lifecycle_source
+      END,
+      superseded_by = CASE
+        WHEN artifacts.lifecycle_source = 'human' AND excluded.lifecycle_source != 'human' THEN artifacts.superseded_by
+        WHEN :has_explicit_lifecycle = 1 THEN excluded.superseded_by
+        ELSE artifacts.superseded_by
+      END,
+      blob_key = CASE WHEN excluded.blob_key != '' OR :force_vault_update = 1 THEN excluded.blob_key ELSE artifacts.blob_key END,
+      blob_sha256 = CASE WHEN excluded.blob_key != '' OR :force_vault_update = 1 THEN excluded.blob_sha256 ELSE artifacts.blob_sha256 END,
+      blob_encoding = CASE WHEN excluded.blob_key != '' OR :force_vault_update = 1 THEN excluded.blob_encoding ELSE artifacts.blob_encoding END,
+      blob_bytes = CASE WHEN excluded.blob_key != '' OR :force_vault_update = 1 THEN excluded.blob_bytes ELSE artifacts.blob_bytes END,
+      original_bytes = CASE WHEN excluded.blob_key != '' OR :force_vault_update = 1 THEN excluded.original_bytes ELSE artifacts.original_bytes END,
+      blob_mime = CASE WHEN excluded.blob_key != '' OR :force_vault_update = 1 THEN excluded.blob_mime ELSE artifacts.blob_mime END,
+      vault_status = CASE WHEN excluded.blob_key != '' OR :force_vault_update = 1 THEN excluded.vault_status ELSE artifacts.vault_status END,
+      origin_node = CASE WHEN excluded.origin_node != '' THEN excluded.origin_node ELSE artifacts.origin_node END
   `);
-  const touchSeen = db.prepare("UPDATE artifacts SET last_seen_run = ?, entity_id = ?, domain = ?, sensitivity = ? WHERE id = ?");
+  const touchSeen = db.prepare(`
+    UPDATE artifacts
+    SET last_seen_run = ?,
+        entity_id = ?,
+        domain = ?,
+        sensitivity = CASE WHEN sensitivity = 'private_self' THEN 'private_self' ELSE ? END
+    WHERE id = ?
+  `);
+  const getLatestArtifactVersion = db.prepare(`
+    SELECT
+      (SELECT MAX(version_no) FROM artifact_versions WHERE artifact_id = ?) AS max_no,
+      (SELECT blob_sha256 FROM artifact_versions WHERE artifact_id = ? ORDER BY version_no DESC, id DESC LIMIT 1) AS latest_sha
+  `);
+  const upsertArtifactVersion = db.prepare(`
+    INSERT INTO artifact_versions(
+      artifact_id, version_no, blob_key, blob_sha256, blob_encoding,
+      blob_bytes, original_bytes, mtime, title, parse_note, pinned, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    ON CONFLICT(artifact_id, blob_sha256) DO UPDATE SET
+      version_no = excluded.version_no,
+      blob_key = excluded.blob_key,
+      blob_encoding = excluded.blob_encoding,
+      blob_bytes = excluded.blob_bytes,
+      original_bytes = excluded.original_bytes,
+      mtime = excluded.mtime,
+      title = excluded.title,
+      parse_note = excluded.parse_note
+  `);
+  const pruneArtifactVersions = db.prepare(`
+    DELETE FROM artifact_versions
+    WHERE artifact_id = ?
+      AND pinned = 0
+      AND id NOT IN (
+        SELECT id FROM artifact_versions
+        WHERE artifact_id = ? AND pinned = 0
+        ORDER BY version_no DESC, id DESC
+        LIMIT 20
+      )
+  `);
+  const enqueueVaultUpload = db.prepare(`
+    INSERT INTO vault_upload_queue(
+      blob_key, artifact_id, source_path, is_spool, original_sha256,
+      encoding, sensitivity, attempts, next_retry_at, last_error, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, ?)
+    ON CONFLICT(blob_key) DO UPDATE SET
+      artifact_id = excluded.artifact_id,
+      source_path = excluded.source_path,
+      is_spool = excluded.is_spool,
+      original_sha256 = excluded.original_sha256,
+      encoding = excluded.encoding,
+      sensitivity = CASE WHEN vault_upload_queue.sensitivity = 'private_self' THEN 'private_self' ELSE excluded.sensitivity END,
+      last_error = excluded.last_error
+  `);
   const insertEvent = db.prepare(`
     INSERT INTO events(event_key, kind, domain, entity_id, ts, agent, summary, artifact_id, decision_cues, sensitivity)
     VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -109,6 +280,10 @@ export function prepareStatements(db: DatabaseSync) {
     upsertEntity,
     insertArtifact,
     touchSeen,
+    getLatestArtifactVersion,
+    upsertArtifactVersion,
+    pruneArtifactVersions,
+    enqueueVaultUpload,
     insertEvent,
     upsertClaim,
     upsertView,
@@ -172,6 +347,9 @@ export interface IngestContext {
   runId: string;
   nowMs: number;
   nowIso: string;
+  originNode: string;
+  blobStore: BlobStore | null;
+  vaultPhase1: VaultPhase1Result;
   routing: Routing;
   overrides: Map<string, OverrideRow>;
   existingById: Map<string, ExistingArtifactRow>;
@@ -186,6 +364,8 @@ export interface IngestContext {
   pendingFiles: PendingFile[];
   completedScopes: Set<string>;
   completedRepoRoots: string[];
+  touchedArtifactIds: Set<string>;
+  prunedArtifactIds: Set<string>;
   allOnlineSucceeded: boolean;
   n: IngestCounters;
   onlineStatuses: OnlineSourceStatus[];
@@ -198,26 +378,30 @@ export function createIngestContext(
   cfg: KbConfig,
   rootDir: string,
   opts: IngestOptions,
-  extra?: { runId?: string; t0?: number; nowMs?: number },
+  extra?: {
+    runId?: string;
+    t0?: number;
+    nowMs?: number;
+    blobStore?: BlobStore | null;
+    vaultPhase1?: VaultPhase1Result;
+  },
 ): IngestContext {
   const t0 = extra?.t0 ?? performance.now();
   const nowMs = extra?.nowMs ?? Date.now();
   const runId = extra?.runId ?? `run_${nowMs.toString(36)}`;
   const nowIso = new Date(nowMs).toISOString();
+  const originNode = opts.originNode?.trim() || cfg.sync?.nodeId?.trim() || "local";
+  const blobStore = extra?.blobStore ?? opts.blobStore ?? null;
+  const vaultPhase1: VaultPhase1Result = extra?.vaultPhase1 ?? {
+    byArtifactId: new Map(),
+    pendingUploads: [],
+  };
   const routing = compileRouting(cfg);
 
-  // Load human overrides first so manual entity reassignments & locked verdicts ALWAYS win
-  const overrides = new Map<string, OverrideRow>();
-  for (const r of db.prepare("SELECT target_key, reassign_entity, reassign_domain FROM human_overrides").all() as unknown as OverrideRow[]) {
-    overrides.set(String(r.target_key), r);
-  }
+  // Refresh human overrides & existing artifacts atomically at Phase 2 tx start so concurrent apply-meta wins.
+  const overrides = loadHumanOverridesSnapshot(db);
+  const existingById = loadExistingArtifactsSnapshot(db);
 
-  const existingById = new Map<string, ExistingArtifactRow>();
-  for (const r of db
-    .prepare("SELECT id, uri, mtime, bytes, entity_id, domain, mount_id, parsed_chars, content_sha256, parse_status, parse_note, sensitivity FROM artifacts")
-    .all() as unknown as ExistingArtifactRow[]) {
-    existingById.set(String(r.id), r);
-  }
   const shaOwner = new Map<string, string>();
   if (!opts.forceReindex) {
     for (const r of existingById.values()) {
@@ -251,6 +435,9 @@ export function createIngestContext(
     runId,
     nowMs,
     nowIso,
+    originNode,
+    blobStore,
+    vaultPhase1,
     routing,
     overrides,
     existingById,
@@ -265,6 +452,8 @@ export function createIngestContext(
     pendingFiles: [],
     completedScopes: new Set(),
     completedRepoRoots: [],
+    touchedArtifactIds: new Set(),
+    prunedArtifactIds: new Set(),
     allOnlineSucceeded: !opts.skipOnline,
     n: {
       incrementalSkipped: 0,

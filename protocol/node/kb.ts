@@ -14,6 +14,7 @@ export const KB_TOOLS = [
   "kb_claims",
   "kb_people",
   "kb_views",
+  "kb_evidence_bundle",
 ] as const;
 
 export const KbToolName = z.enum(KB_TOOLS);

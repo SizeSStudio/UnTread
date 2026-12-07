@@ -213,4 +213,13 @@ export function registerKbTools(): void {
       limit: z.number().int().min(1).max(100).optional(),
     }),
   );
+  def(
+    "kb_evidence_bundle",
+    "获取单个实体的现行权威（canonical）证据包（硬排除 legacy/superseded/draft、private_self 及群聊/私聊/邮件），用于实体 Wiki 编译与事实核验。",
+    z.object({
+      entity_id: z.string().min(1).max(240),
+      max_docs: z.number().int().min(1).max(50).optional(),
+      max_chars: z.number().int().min(500).max(120_000).optional(),
+    }),
+  );
 }
