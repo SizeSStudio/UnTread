@@ -5,7 +5,8 @@ import { existsSync } from "node:fs";
 import { resolvePluginScriptPath } from "../../config.ts";
 import type { ArtifactKind, KbConfig, KbOnlineSourceConfig } from "../../types.ts";
 import { beginTx, commitTx, type IngestContext } from "../context.ts";
-import type { IngestOptions, OnlineSourceStatus } from "../types.ts";
+import type { AliasResolver } from "../routing.ts";
+import type { IngestOptions, OnlineSourceStatus, Route } from "../types.ts";
 import { parsePluginSensitivity } from "../util.ts";
 import { recordPerson, upsertArtifactFull } from "../writer.ts";
 
@@ -216,10 +217,30 @@ export async function fetchOnlineSources(
   return fetched;
 }
 
+/**
+ * Plugins only know their own few routing rules, so most work items arrive pinned to the catch-all work entity (or
+ * none). Re-route those with the main KB's knowledge: a PRJ…/BO… code first, then entity aliases. Only work-domain
+ * items are touched and only work-domain entities are accepted, so nothing moves across the work/personal line.
+ */
+export function refineOnlineRoute(
+  aliases: AliasResolver,
+  fallbackEntityId: string | null,
+  domain: string,
+  entityId: string | null,
+  hintText: string,
+): (Route & { via: "strong_key" | "alias" }) | null {
+  if (!domain.startsWith("work:")) return null;
+  if (entityId !== null && entityId !== fallbackEntityId) return null;
+  const byKey = aliases.resolveByStrongKey(hintText);
+  const hit = byKey ?? aliases.resolveByAliases(hintText, domain, entityId);
+  if (!hit.entityId || hit.entityId === entityId || !hit.domain.startsWith("work:")) return null;
+  return { ...hit, via: byKey ? "strong_key" : "alias" };
+}
+
 /** Apply already-fetched online source payloads synchronously inside the caller's write transaction. */
-export function applyOnlineSources(ctx: IngestContext, fetched: FetchedOnlineSource[]): void {
+export function applyOnlineSources(ctx: IngestContext, fetched: FetchedOnlineSource[], aliases?: AliasResolver): void {
   const { db, opts, runId, onlineStatuses, n } = ctx;
-  const { defaultWorkDomain } = ctx.routing;
+  const { defaultWorkDomain, defaultWorkEntityId } = ctx.routing;
   const { upsertView, insertEvent } = ctx.st;
 
   if (opts.skipOnline) {
@@ -260,10 +281,17 @@ export function applyOnlineSources(ctx: IngestContext, fetched: FetchedOnlineSou
       cnt++;
       n.onlineSourcesIndexed++;
       const aid = `art:online:${String(it.id)}`;
-      const dom = String(it.domain || defaultWorkDomain);
+      let dom = String(it.domain || defaultWorkDomain);
       const kind = String(it.kind || "markdown") as ArtifactKind;
+      let eid = it.entity_hint ? String(it.entity_hint) : null;
+      const refined = aliases
+        ? refineOnlineRoute(aliases, defaultWorkEntityId, dom, eid, `${String(it.title)}\n${String(it.summary || "")}`)
+        : null;
+      if (refined) {
+        dom = refined.domain;
+        eid = refined.entityId;
+      }
       const itemSens = parsePluginSensitivity(it.sensitivity, kind, dom);
-      const eid = it.entity_hint ? String(it.entity_hint) : null;
       const mtime = Number(it.ts) || Date.now();
       if (it.is_view) {
         upsertView.run(
@@ -296,7 +324,7 @@ export function applyOnlineSources(ctx: IngestContext, fetched: FetchedOnlineSou
         bytes: Buffer.byteLength(rawBody),
         text: rawBody,
         headings: [String(it.title)],
-        parseNote: `source=${src.id}${it.rev ? ` rev=${String(it.rev)}` : ""}`,
+        parseNote: `source=${src.id}${it.rev ? ` rev=${String(it.rev)}` : ""}${refined ? ` routed=${refined.via}` : ""}`,
         sensitivity: itemSens,
       });
       const evTs = new Date(mtime).toISOString().slice(0, 16).replace("T", " ");

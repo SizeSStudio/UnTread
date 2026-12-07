@@ -115,6 +115,8 @@ export interface KbRoutingRule {
   entityId?: string;
   matchWorkspace?: boolean;
   resolveByAlias?: boolean;
+  /** "high" (default) runs before discovered-repo matching; "fallback" only after it, for broad parent-dir catch-alls. */
+  priority?: "high" | "fallback";
 }
 
 export interface KbWikiSubdirRule {
@@ -188,6 +190,8 @@ export interface KbConfig {
     org: string;
     excludeDirs?: string[];
     parentEntityId?: string;
+    /** How deep to look for repos (default 1). Doc-less non-git group dirs are descended into up to this depth. */
+    maxDepth?: number;
   }[];
   projectHubMounts?: {
     id: string;
@@ -197,6 +201,10 @@ export interface KbConfig {
     category: DocCategory;
     flatEntityId?: string;
     parentEntityId?: string;
+    /** Kind for entities this mount creates (default "project"); e.g. "topic" for capability/method folders. */
+    entityKind?: EntityKind;
+    /** Subdirectory name → existing entity id; wins over date-prefix stripping and auto-creation. */
+    dirBindings?: Record<string, string>;
   }[];
   wikiMounts: {
     id: string;

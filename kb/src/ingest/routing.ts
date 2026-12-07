@@ -67,6 +67,7 @@ export function compileRouting(cfg: KbConfig) {
       entityId: r.entityId ?? null,
       matchWorkspace: Boolean(r.matchWorkspace),
       resolveByAlias: Boolean(r.resolveByAlias),
+      fallback: r.priority === "fallback",
     }))
     .filter(
       (
@@ -77,6 +78,7 @@ export function compileRouting(cfg: KbConfig) {
         entityId: string | null;
         matchWorkspace: boolean;
         resolveByAlias: boolean;
+        fallback: boolean;
       } => r.re !== null,
     );
   const wikiSubdirRules = (cfg.routingRules?.wikiSubdirRules ?? [])
@@ -143,10 +145,30 @@ export function loadAliasMatchers(db: DatabaseSync): AliasMatcher[] {
 export interface AliasResolver {
   matchTraditionRule: (text: string) => Route | null;
   resolveByAliases: (hintText: string, defaultDomain: string, defaultEnt: string | null) => Route;
+  /** First project/opportunity code (PRJ…/BO…) in the text that some entity carries as an alias; else null. */
+  resolveByStrongKey: (text: string) => Route | null;
 }
+
+const STRONG_KEY_ALIAS_RE = /^(?:prj|bo)\d{3,}$/i;
+const STRONG_KEY_IN_TEXT_RE = /(?:^|[^a-z0-9])((?:prj|bo)\d{3,})(?=$|[^a-z0-9])/gi;
 
 export function makeAliasResolver(r: Routing, aliasMatchers: AliasMatcher[]): AliasResolver {
   const { traditionRules, traditionHintRe, isPersonalTooling } = r;
+  // Codes are unambiguous ids, so they win over name aliases (first entity to claim a code keeps it).
+  const strongKeys = new Map<string, Route>();
+  for (const m of aliasMatchers) {
+    if (STRONG_KEY_ALIAS_RE.test(m.alias) && !strongKeys.has(m.alias)) {
+      strongKeys.set(m.alias, { domain: m.domain, entityId: m.id });
+    }
+  }
+  const resolveByStrongKey = (text: string): Route | null => {
+    if (!strongKeys.size) return null;
+    for (const hit of text.matchAll(STRONG_KEY_IN_TEXT_RE)) {
+      const route = strongKeys.get(String(hit[1]).toLowerCase());
+      if (route) return route;
+    }
+    return null;
+  };
   const matchTraditionRule = (text: string): { domain: string; entityId: string | null } | null => {
     for (const tr of traditionRules) {
       if (tr.re.test(text)) return { domain: tr.domain, entityId: tr.entityId };
@@ -172,7 +194,7 @@ export function makeAliasResolver(r: Routing, aliasMatchers: AliasMatcher[]): Al
     if (trad) return trad;
     return { domain: defaultDomain, entityId: defaultEnt };
   };
-  return { matchTraditionRule, resolveByAliases };
+  return { matchTraditionRule, resolveByAliases, resolveByStrongKey };
 }
 
 export type SessionRouter = (wsOrCwd: string, titleOrIntent: string) => Route & { isWorktree: boolean };
@@ -183,6 +205,10 @@ export function makeSessionRouter(
   { matchTraditionRule, resolveByAliases }: AliasResolver,
 ): SessionRouter {
   const { sessionRules, isPersonalTooling } = r;
+  const wsHigh = sessionRules.filter((rule) => rule.matchWorkspace && !rule.fallback);
+  const wsFallback = sessionRules.filter((rule) => rule.matchWorkspace && rule.fallback);
+  const titleHigh = sessionRules.filter((rule) => !rule.matchWorkspace && !rule.fallback);
+  const titleFallback = sessionRules.filter((rule) => !rule.matchWorkspace && rule.fallback);
   const repoMatchersSorted = [...repoCanonicalByName.entries()]
     .sort((a, b) => b[0].length - a[0].length)
     .map(([name, info]) => ({
@@ -199,17 +225,19 @@ export function makeSessionRouter(
     const wsLow = wsOrCwd.toLowerCase();
     const isWorktree = wsLow.includes("worktree");
 
-    // 1) Explicit workspace-matching rules + discovered repos
-    for (const rule of sessionRules) {
-      if (rule.matchWorkspace && rule.re.test(wsOrCwd)) {
-        return { domain: rule.domain, entityId: rule.entityId, isWorktree };
-      }
+    // 1) Workspace: high-priority rules → discovered repos → fallback rules. A broad parent-dir rule
+    //    (e.g. the company folder) must be "fallback", or it swallows every repo beneath it.
+    for (const rule of wsHigh) {
+      if (rule.re.test(wsOrCwd)) return { domain: rule.domain, entityId: rule.entityId, isWorktree };
     }
     for (const m of repoMatchersSorted) {
       const isShortOrExternal =
         m.name.length <= 5 || m.info.domain === "ref:external" || m.info.domain === "archive:legacy";
       const matched = isShortOrExternal ? m.strictPathSegRe.test(wsOrCwd) : m.pathRe.test(wsOrCwd);
       if (matched) return { domain: m.info.domain, entityId: m.info.entityId, isWorktree };
+    }
+    for (const rule of wsFallback) {
+      if (rule.re.test(wsOrCwd)) return { domain: rule.domain, entityId: rule.entityId, isWorktree };
     }
 
     // 2) Inspect title / intent when workspace is unattached or generic
@@ -225,10 +253,10 @@ export function makeSessionRouter(
     const trad = matchTraditionRule(titleOrIntent);
     if (trad) return { ...trad, isWorktree };
 
-    for (const rule of sessionRules) {
-      if (rule.matchWorkspace) continue;
-      const target = rule.resolveByAlias ? combined : titleOrIntent;
-      if (rule.re.test(target)) {
+    const matchTitleRules = (rules: typeof sessionRules) => {
+      for (const rule of rules) {
+        const target = rule.resolveByAlias ? combined : titleOrIntent;
+        if (!rule.re.test(target)) continue;
         if (rule.resolveByAlias) {
           const byAlias = resolveByAliases(titleOrIntent, rule.domain, rule.entityId);
           return {
@@ -239,11 +267,16 @@ export function makeSessionRouter(
         }
         return { domain: rule.domain, entityId: rule.entityId, isWorktree };
       }
-    }
+      return null;
+    };
+    const byHighTitle = matchTitleRules(titleHigh);
+    if (byHighTitle) return byHighTitle;
     for (const m of repoMatchersSorted) {
       if (m.info.domain === "ref:external" || m.info.domain === "archive:legacy" || m.name.length <= 5) continue;
       if (m.pathRe.test(titleOrIntent)) return { domain: m.info.domain, entityId: m.info.entityId, isWorktree };
     }
+    const byFallbackTitle = matchTitleRules(titleFallback);
+    if (byFallbackTitle) return byFallbackTitle;
     // Default fallback for unattached general/personal/tooling sessions: NEVER public_work
     return { domain: "study:personal", entityId: null, isWorktree };
   };

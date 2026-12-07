@@ -25,6 +25,15 @@ Instance configuration lives **outside** the public repository. Resolution order
 
 Copy `kb/config.example.json` to `~/.config/sbot/kb.json` and point `dbPath`, `wikiViewDir`, `snapshotHtmlPath`, `mcpLogPath`, and your mount directories at local paths.
 
+### Entity routing knobs (all optional)
+
+- `repoRoots[].maxDepth` (default `1`): folders that are neither git repos nor have docs (`README.md`/`AGENTS.md`/`CLAUDE.md`/`docs/`) are treated as grouping folders and searched for repos, down to this depth. A nested repo keeps its bare-name id (`ent:repo:<name>`) unless the name clashes with another repo, then it becomes `ent:repo:<group>-<name>`. `repoOverrides` can be keyed by `<group>/<name>`. Repo entities carry `meta.canonicalRemote` (`host/owner/repo`, no credentials).
+- `projectHubMounts[].dirBindings`: `{ "<folder>": "<entity id>" }` puts that folder's files on an existing entity (created if missing).
+- Unbound folders drop a leading `YYYY-MM-DD-`, then fold into an entity whose id suffix, name or alias equals the rest. Only seeds, human-edited entities and entities registered in the current run are candidates; repos and people never are. Otherwise a new entity is created without the date (`meta.workPackages` lists the folders, `meta.legacyIds` the old dated ids so leftovers can be merged).
+- `projectHubMounts[].entityKind` (default `project`): the kind for entities that mount creates, e.g. `topic` for capability or method folders (`ent:topic:<slug>`). `owns_project` edges only go to projects.
+- `routingRules.sessionRules[].priority`: `"high"` (default) runs before matching discovered repos, and `"fallback"` runs after it. Mark broad parent-folder rules `"fallback"` so they don't capture every repo beneath them.
+- Online items that arrive on `routingRules.defaultWorkEntityId` (or with no entity) in a `work:*` domain are re-routed: first by a `PRJ…`/`BO…` code that some entity carries as an alias, then by entity aliases in the title and summary. Only `work:*` entities are accepted. `parse_note` records `routed=strong_key|alias`.
+
 ## Usage
 
 ```bash
