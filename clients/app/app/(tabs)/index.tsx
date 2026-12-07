@@ -31,7 +31,7 @@ function UnpairedWelcome() {
         </View>
 
         <Text className="text-muted-foreground text-[13px] leading-6">
-          连上你自己的主实例（sbot-hub）即可开始对话、处理审批、回看时间线与观察日常惯性。所有通信经 Noise 端到端加密，默认静默克制。
+          连上你自己的主实例（ut-hub）即可开始对话、处理审批、回看时间线与观察日常惯性。所有通信经 Noise 端到端加密，默认静默克制。
         </Text>
 
         <View className="gap-2.5">

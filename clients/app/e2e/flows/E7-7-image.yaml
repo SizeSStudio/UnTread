@@ -1,4 +1,4 @@
-appId: app.sbot.client
+appId: com.untread.client
 # E7-7 看文件·图片 (08 §触6.4)：回复里的本机截图出缩略图（经 local-image 拉），点开全屏，双击放大（双指缩放同一套变换，Maestro 做不了双指）；
 # 测试台在系统临时目录里造虚构文件。
 name: E7-7-image

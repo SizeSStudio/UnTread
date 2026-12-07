@@ -1,12 +1,20 @@
 {
   "expo": {
-    "name": "SStudioBot",
-    "slug": "sstudiobot",
+    "name": "UnTread",
+    "slug": "untread",
     "version": "0.1.0",
-    "scheme": ["sstudiobot", "untread"],
+    "icon": "./assets/icon.png",
+    "scheme": ["untread", "sstudiobot"],
     "userInterfaceStyle": "automatic",
     "newArchEnabled": true,
-    "android": { "package": "app.sbot.client", "allowBackup": false },
+    "android": {
+      "package": "com.untread.client",
+      "allowBackup": false,
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#F0F2F4"
+      }
+    },
     "web": { "bundler": "metro", "output": "single", "lang": "zh-CN" },
     "plugins": [
       ["expo-router", { "asyncRoutes": { "web": false, "default": false } }],

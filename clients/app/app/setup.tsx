@@ -1,7 +1,7 @@
 // Mac zero-terminal VPS setup wizard (W7 Beta, docs/tech/11):
 // 1) Read-only preflight over system SSH (uses user's ~/.ssh/config & ssh-agent, never asks for passwords/keys)
-// 2) One-click provision on empty Linux VPS (installs sbot-hub quiet + loopback sbot-relay + starts managed SSH tunnel + auto-pairs)
-// 3) Or one-click reconnect to an already-installed sbot-hub on the VPS
+// 2) One-click provision on empty Linux VPS (installs ut-hub quiet + loopback ut-relay + starts managed SSH tunnel + auto-pairs)
+// 3) Or one-click reconnect to an already-installed ut-hub on the VPS
 import { useEffect, useState } from 'react'
 import { Pressable, ScrollView, Text, TextInput, View } from 'react-native'
 import { useRouter } from 'expo-router'
@@ -9,11 +9,13 @@ import { bridge, type BootstrapPreflight, type BootstrapResult } from '../src/br
 import { useConn } from '../src/conn/client.ts'
 import { Icon } from '../src/ui/Icon'
 
-const CONFIRM_PHRASE = 'INITIALIZE EMPTY SSBOT INSTANCE'
+const CONFIRM_PHRASE = 'INITIALIZE EMPTY UNTREAD INSTANCE'
+const CONFIRM_PHRASE_LEGACY = 'INITIALIZE EMPTY SSBOT INSTANCE'
+const isValidConfirm = (v: string) => v === CONFIRM_PHRASE || v === CONFIRM_PHRASE_LEGACY
 
 const STEP_META: Record<string, { n: number; label: string }> = {
-  clone: { n: 1, label: '拉取 SStudioBot 主分支代码…' },
-  hub: { n: 2, label: '在 VPS 上静默安装并启动 sbot-hub…' },
+  clone: { n: 1, label: '拉取 UnTread 主分支代码…' },
+  hub: { n: 2, label: '在 VPS 上静默安装并启动 ut-hub…' },
   relay: { n: 3, label: '安装本机回环中继（127.0.0.1:7840）…' },
   link: { n: 4, label: '生成中继令牌并打通回环连接…' },
   pair: { n: 5, label: '获取一次性配对码…' },
@@ -86,12 +88,13 @@ export default function Setup() {
 
   const runProvision = async () => {
     const h = host.trim()
-    if (!h || confirm !== CONFIRM_PHRASE) return
+    const c = confirm.trim()
+    if (!h || !isValidConfirm(c)) return
     setBusy(true)
     setActionError(null)
     setStep('clone')
     try {
-      const res = await bootstrap.provision({ host: h }, confirm)
+      const res = await bootstrap.provision({ host: h }, c)
       if (!res.ok) {
         setActionError(res.error)
         setBusy(false)
@@ -213,12 +216,12 @@ export default function Setup() {
                   <StatusPill ok={pf.openssl} label="openssl" />
                   <StatusPill ok={pf.sudo} label="sudo" />
                   <StatusPill ok={pf.systemd} label="systemd" />
-                  <StatusPill ok={pf.hubActive} label={pf.hubActive ? 'sbot-hub 运行中' : 'sbot-hub 未运行'} />
-                  <StatusPill ok={pf.relayActive} label={pf.relayActive ? 'sbot-relay 运行中' : 'sbot-relay 未运行'} />
+                  <StatusPill ok={pf.hubActive} label={pf.hubActive ? 'ut-hub 运行中' : 'ut-hub 未运行'} />
+                  <StatusPill ok={pf.relayActive} label={pf.relayActive ? 'ut-relay 运行中' : 'ut-relay 未运行'} />
                 </View>
 
                 <Text className="text-muted-foreground text-[11px]">
-                  目录状态：{pf.data === 'absent' ? '空（安全，可从零安装）' : pf.data === 'hub_only' ? '已有 /srv/data/sbot-hub（不覆盖）' : '存在旧目录 /srv/data/sbot 或 /srv/sbot（拒绝覆盖）'}
+                  目录状态：{pf.data === 'absent' ? '空（安全，可从零安装）' : pf.data === 'hub_only' ? '已有 /srv/data/ut-hub（含兼容旧主目录，不覆盖）' : '存在旧目录 /srv/data/sbot 或 /srv/sbot（拒绝覆盖）'}
                 </Text>
               </View>
             ) : null}
@@ -234,7 +237,7 @@ export default function Setup() {
                 <Text className="text-foreground text-sm font-semibold">一键安装并连上 Beta</Text>
               </View>
               <Text className="text-muted-foreground text-xs leading-5">
-                将自动安装 sbot-hub（静默配置）和本机回环 sbot-relay（不暴露公网端口），再由 Mac 客户端拉起加密 SSH 隧道并自动配对。配对后模型与密钥均在窗口内填写。
+                将自动安装 ut-hub（静默配置）和本机回环 ut-relay（不暴露公网端口），再由 Mac 客户端拉起加密 SSH 隧道并自动配对。配对后模型与密钥均在窗口内填写。
               </Text>
               <View className="gap-1.5">
                 <Text className="text-muted-foreground text-xs">
@@ -253,9 +256,9 @@ export default function Setup() {
               </View>
               <Pressable
                 testID="setup-provision"
-                disabled={busy || confirm !== CONFIRM_PHRASE}
+                disabled={busy || !isValidConfirm(confirm.trim())}
                 onPress={() => void runProvision()}
-                className={`self-start px-5 py-2.5 rounded-xl bg-accent hover:opacity-90 ${busy || confirm !== CONFIRM_PHRASE ? 'opacity-45' : ''}`}
+                className={`self-start px-5 py-2.5 rounded-xl bg-accent hover:opacity-90 ${busy || !isValidConfirm(confirm.trim()) ? 'opacity-45' : ''}`}
               >
                 <Text className="text-accent-foreground text-sm font-medium">{busy ? '安装并连接中…' : '一键安装并连上 Beta'}</Text>
               </Pressable>
@@ -272,7 +275,7 @@ export default function Setup() {
                 <Text className="text-foreground text-sm font-semibold">直接连接到已有 Beta 实例</Text>
               </View>
               <Text className="text-muted-foreground text-xs leading-5">
-                目标 VPS 上 sbot-hub 与 sbot-relay 均已在运行。点击下面按钮自动拉起内建 SSH 隧道并配对这台 Mac。
+                目标 VPS 上 ut-hub 与 ut-relay 均已在运行。点击下面按钮自动拉起内建 SSH 隧道并配对这台 Mac。
               </Text>
               <Pressable
                 testID="setup-reconnect"

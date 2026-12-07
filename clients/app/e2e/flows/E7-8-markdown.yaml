@@ -1,4 +1,4 @@
-appId: app.sbot.client
+appId: com.untread.client
 # E7-8 看文件·md：点工具调用行的「查看 notes.md」→ 拉过来渲染成阅读页，文件里相对路径的图片照常显示。
 name: E7-8-markdown
 ---

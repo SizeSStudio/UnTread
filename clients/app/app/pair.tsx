@@ -1,4 +1,4 @@
-// Pairing (06 「配对」): paste the link or the v1. code, open a sstudiobot://pair link, or scan it (Android).
+// Pairing (06 「配对」): paste the link or the v1. code, open an untread://pair (or legacy sstudiobot://pair) link, or scan it (Android).
 import { useEffect, useState } from 'react'
 import { Pressable, ScrollView, Text, TextInput, View } from 'react-native'
 import { useLocalSearchParams, useRouter } from 'expo-router'
@@ -93,7 +93,7 @@ export default function Pair() {
               </View>
               <View className="flex-1">
                 <Text className="text-foreground text-sm font-semibold">粘贴一次性配对码</Text>
-                <Text className="text-muted-foreground text-xs">在主实例跑 sbot pair（或私聊发 /pair）获取，10 分钟内有效</Text>
+                <Text className="text-muted-foreground text-xs">在主实例跑 ut pair（或私聊发 /pair）获取，10 分钟内有效</Text>
               </View>
             </View>
 
@@ -103,7 +103,7 @@ export default function Pair() {
                 testID="pair-input"
                 value={code}
                 onChangeText={setCode}
-                placeholder="粘贴 sstudiobot://pair#v1… 或 v1.…"
+                placeholder="粘贴 untread://pair#v1… 或 v1.…"
                 placeholderTextColorClassName="accent-muted-foreground"
                 autoCapitalize="none"
                 autoCorrect={false}

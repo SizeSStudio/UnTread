@@ -1,4 +1,4 @@
-appId: app.sbot.client
+appId: com.untread.client
 # E7-4 测试台停掉 hub → 显示"主不在线"；离线发一条 → 恢复 hub → 消息只出现一次
 name: E7-4-offline
 ---

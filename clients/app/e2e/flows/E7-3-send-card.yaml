@@ -1,4 +1,4 @@
-appId: app.sbot.client
+appId: com.untread.client
 # E7-3 测试台造一张外发卡 → 顶部「等你 1」→ 点进去批准 → 卡变已批准、计数消失
 name: E7-3-send-card
 ---

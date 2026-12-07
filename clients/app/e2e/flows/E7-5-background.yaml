@@ -1,4 +1,4 @@
-appId: app.sbot.client
+appId: com.untread.client
 # E7-5 切后台 30 秒再回来 → 期间测试台发的两条消息都补上，不重复
 name: E7-5-background
 ---
