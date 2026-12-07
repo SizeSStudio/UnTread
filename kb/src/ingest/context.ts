@@ -233,12 +233,16 @@ export function prepareStatements(db: DatabaseSync) {
     INSERT INTO chunks(artifact_id, domain, entity_id, ord, heading, raw_text, est_tokens)
     VALUES(?, ?, ?, ?, ?, ?, ?)
   `);
+  // FTS5 contentless_delete=1 shadow rows (`chunks_fts_data`) use 64-bit segment IDs > Number.MAX_SAFE_INTEGER;
+  // enable BigInts so Node >= 26 node:sqlite does not throw ERR_OUT_OF_RANGE on lastInsertRowid.
   const insertFts = db.prepare(`
     INSERT INTO chunks_fts(rowid, heading_tok, body_tok)
     VALUES(?, ?, ?)
   `);
+  insertFts.setReadBigInts(true);
   const getChunkIds = db.prepare("SELECT cid FROM chunks WHERE artifact_id = ?");
   const delFtsByRowid = db.prepare("DELETE FROM chunks_fts WHERE rowid = ?");
+  delFtsByRowid.setReadBigInts(true);
   const delChunksByArt = db.prepare("DELETE FROM chunks WHERE artifact_id = ?");
   const getCache = db.prepare(
     "SELECT mtime, bytes, text, text_gz, headings_json, parse_status, parse_note, cached_at FROM parse_cache WHERE uri = ?",

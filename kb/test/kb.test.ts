@@ -697,4 +697,60 @@ describe("online.ts env allowlist isolation & non-blocking async execution (ARCH
       }
     }
   });
+
+  it("handles multi-level FTS5 deletes and upserts with 64-bit segment IDs (Node >= 26 setReadBigInts)", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ut-kb-fts5-bigint-"));
+    const dbPath = join(root, "kb.sqlite");
+    const db = openDb(dbPath);
+    try {
+      // Force low crisismerge so FTS5 contentless_delete=1 builds multi-level chunks_fts_data segments (> 2^53 - 1).
+      db.exec("INSERT INTO chunks_fts(chunks_fts, rank) VALUES('crisismerge', 2);");
+      const { applyDeltaInTx, deleteArtifactAndChunks } = await import("../src/index.ts");
+      for (let i = 0; i < 40; i++) {
+        const res = applyDeltaInTx(
+          db,
+          {
+            batch_id: `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+            origin_node: "a".repeat(64),
+            upserts: [
+              {
+                artifact_id: `art:fts5:test:${i % 8}`,
+                kind: "markdown",
+                category: "repo_doc",
+                domain: "work:test",
+                entity_id: null,
+                mount_id: "folder:test",
+                uri: `/tmp/fts5-${i % 8}.md`,
+                title: `Doc ${i}`,
+                summary: `Summary ${i}`,
+                mtime: 1700000000000 + i,
+                bytes: 128,
+                headings: [`H${i}`],
+                parse_status: "ok",
+                parse_note: "",
+                content_sha256: `sha-${i}`,
+                sensitivity: "standard",
+                blob_key: "",
+                blob_sha256: "",
+                original_bytes: 0,
+                payload_bytes: 0,
+                payload_encoding: "identity",
+                blob_mime: "text/markdown",
+                chunks: [{ ord: 0, heading: `H${i}`, raw_text: `token_${i} alpha beta gamma`, est_tokens: 10 }],
+              },
+            ],
+            deletes: [],
+          },
+          new Map(),
+        );
+        assert.equal(res.applied, 1);
+      }
+      deleteArtifactAndChunks(db, "art:fts5:test:0");
+      const remaining = db.prepare("SELECT count(*) AS c FROM artifacts WHERE id = 'art:fts5:test:0'").get() as { c: number };
+      assert.equal(remaining.c, 0);
+    } finally {
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
