@@ -16,7 +16,6 @@ const NON_PERSON_EXACT_RE =
   /^(?:unknown|root|noreply|donotreply|claude|codex|github|bot|assistant|审批|通知|系统|系统管理员|飞书|机器人|助手|助理|管理员|客服|运维|文档助手|云文档|日程|日历助手|邮箱助手|妙搭助手|任务|假勤|qclaw|system|admin)$/i;
 const NON_PERSON_PART_RE =
   /(?:机器人|助手|助理|通知|审批|系统|飞书|qclaw|\[bot\]|\bbot\b|noreply|no-reply|donotreply|daemon|webhook|github-actions|dependabot|service\s*account|团队$|小组$|中心$|部门$|项目$|邮箱$|官方$|team$|support$|^ou_[a-f0-9]+$)/i;
-export const NON_CLAIM_KINDS = new Set<ArtifactKind>(["feishu_chat", "feishu_dm", "feishu_mail"]);
 export const CN_PAREN_NAME_RE = /^([一-鿿]{2,4})\s*[（(]([A-Za-z0-9._\-\s]{1,24})[)）]$/;
 export const EN_PAREN_NAME_RE = /^([A-Za-z][A-Za-z\s.-]{2,32}?)\s*[（(]([一-鿿]{2,4})[)）]$/;
 

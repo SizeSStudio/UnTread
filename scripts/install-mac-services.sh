@@ -357,7 +357,6 @@ if (!existsSync(kbConfig)) {
     dbPath: path.join(kbDir, "kb.sqlite"),
     snapshotHtmlPath: path.join(kbDir, "inspector.html"),
     mcpLogPath: path.join(kbDir, "mcp-usage.jsonl"),
-    wikiViewDir: path.join(kbDir, "wiki-view"),
     watchDirs: [],
     sessionLookbackDays: 30,
     maxFileBytes: 35_000_000,
@@ -378,7 +377,7 @@ if (!existsSync(kbConfig)) {
     wikiMounts: [],
     folderMounts: [],
     agentLogSources: [],
-    onlineSources: [{ id: "untread-ledger", name: "UnTread Ledger", script: "./plugins/untread-ledger.mjs", enabled: true, timeoutMs: 10_000 }],
+    onlineSources: [],
   };
   atomicWrite(kbConfig, `${JSON.stringify(minimal, null, 2)}\n`, 0o600);
 }

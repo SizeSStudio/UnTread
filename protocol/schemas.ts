@@ -108,6 +108,8 @@ export const SCHEMAS: Record<string, z.ZodType> = {
   "node.kb.delta_upsert_item": kb.KbDeltaUpsertItem,
   "node.kb.push_delta": kb.KbPushDeltaReq,
   "node.kb.push_delta.res": kb.KbPushDeltaRes,
+  "node.kb.render_preview": kb.KbRenderPreviewReq,
+  "node.kb.render_preview.res": kb.KbRenderPreviewRes,
   "plan.step": plan.PlanStep,
   // W5: 读参觉改、它自己. The entities are in ENTITY_DATA since W5a (same keys; registering twice is harmless).
   ...Object.fromEntries(Object.entries(ent.W5_ENTITY_DATA).map(([k, s]) => [`entity.${k}`, s])),
@@ -238,6 +240,7 @@ export const ROUTES: readonly string[] = [
   "POST /node/v1/sessions/:ref/interrupt", "DELETE /node/v1/sessions/:ref",
   "POST /node/v1/permissions/:request_id", "POST /node/v1/git/checks", "POST /node/v1/worktrees/cleanup",
   "POST /node/v1/kb/query", "POST /node/v1/kb/apply-meta", "POST /node/v1/kb/apply-l3", "POST /node/v1/kb/notify",
+  "POST /node/v1/kb/render-preview",
   "POST /node/v1/exec", "POST /node/v1/fs/read", "POST /node/v1/fs/write",
 ];
 

@@ -19704,6 +19704,71 @@
     "skipped_conflicts"
    ]
   },
+  "node.kb.render_preview": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "artifact_id": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 500
+    },
+    "sha": {
+     "type": "string",
+     "pattern": "^[0-9a-f]{64}$"
+    },
+    "scope": {
+     "type": "string",
+     "enum": [
+      "owner",
+      "non_sensitive",
+      "work_only"
+     ]
+    }
+   },
+   "required": [
+    "artifact_id",
+    "scope"
+   ]
+  },
+  "node.kb.render_preview.res": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "ok": {
+     "type": "boolean",
+     "const": true
+    },
+    "preview_key": {
+     "type": "string",
+     "pattern": "^(?:personal\\/)?preview\\/[0-9a-f]{2}\\/[0-9a-f]{64}\\.pdf$"
+    },
+    "stored_bytes": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    },
+    "blob_encoding": {
+     "type": "string",
+     "enum": [
+      "identity",
+      "gzip",
+      "aes256gcm",
+      "gzip+aes256gcm"
+     ]
+    },
+    "cached": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "ok",
+    "preview_key",
+    "stored_bytes",
+    "blob_encoding",
+    "cached"
+   ]
+  },
   "plan.step": {
    "$schema": "https://json-schema.org/draft/2020-12/schema",
    "type": "object",
@@ -50330,6 +50395,12 @@
       "true",
       "false"
      ]
+    },
+    "preview": {
+     "type": "string",
+     "enum": [
+      "pdf"
+     ]
     }
    },
    "required": [
@@ -51437,6 +51508,7 @@
   "POST /node/v1/kb/apply-meta",
   "POST /node/v1/kb/apply-l3",
   "POST /node/v1/kb/notify",
+  "POST /node/v1/kb/render-preview",
   "POST /node/v1/exec",
   "POST /node/v1/fs/read",
   "POST /node/v1/fs/write"

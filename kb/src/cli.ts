@@ -85,7 +85,6 @@ try {
         forceReindex: rest.includes("--force"),
         skipOnline: rest.includes("--skip-online"),
         allowMassPrune: rest.includes("--allow-mass-prune"),
-        enableLegacyWikiView: rest.includes("--legacy-wiki-view") ? true : undefined,
       });
       console.log("=== UnTread KB Ingest Complete ===");
       console.log(
@@ -104,7 +103,7 @@ try {
         `Events: ${st.events} | Claims: ${st.claims} (superseded: ${st.claimsSuperseded}, disputed: ${st.claimsDisputed}) | Views: ${st.views} | Edges: ${st.edges} | Chunks: ${st.chunks}`,
       );
       console.log(
-        `Git Wiki View: ${st.wikiViewPages} pages (commit ${st.wikiViewCommit}) | Sessions: ${(st.sessionRawBytes / 1048576).toFixed(1)} MB -> ${(st.sessionDistilledBytes / 1024).toFixed(1)} KB (subagents dropped: ${st.subagentsDropped}, worktrees merged: ${st.worktreesMerged})`,
+        `Sessions: ${(st.sessionRawBytes / 1048576).toFixed(1)} MB -> ${(st.sessionDistilledBytes / 1024).toFixed(1)} KB (subagents dropped: ${st.subagentsDropped}, worktrees merged: ${st.worktreesMerged})`,
       );
       if (rest.includes("--export-ui")) {
         exportStandaloneHtml(db, tplPath, snapshotOut, cfg);

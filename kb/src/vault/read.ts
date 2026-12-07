@@ -47,8 +47,13 @@ export type {
   VaultS3Config,
 } from "./types.ts";
 export {
+  computePreviewVaultKey,
+  derivePreviewPdfFilename,
   expectedUtev1Size,
   MAX_ORIGINAL_BYTES,
+  PREVIEW_MAX_SOURCE_BYTES,
+  PREVIEWABLE_OFFICE_EXTS,
+  resolvePreviewOfficeExt,
   UTEV1_CHUNK_SIZE,
   UTEV1_HEADER_BYTES,
   VAULT_KEY_RE,
@@ -285,6 +290,9 @@ export class FileReadOnlyBlobStore implements ReadOnlyBlobStore {
     opts?: BlobReadOpts,
   ): Promise<{ data: Buffer; total: number }> {
     assertValidVaultKey(key);
+    if (key.startsWith("personal/preview/") && opts?.decrypt !== true) {
+      throw new VaultDecryptRequiredError(key);
+    }
     if (!Number.isSafeInteger(offset) || offset < 0) throw new RangeError(`Invalid offset: ${offset}`);
     if (!Number.isSafeInteger(len) || len < 0) throw new RangeError(`Invalid len: ${len}`);
     if (opts?.signal?.aborted) throw opts.signal.reason ?? new Error("Aborted");
@@ -324,6 +332,9 @@ export class FileReadOnlyBlobStore implements ReadOnlyBlobStore {
     opts?: BlobReadOpts,
   ): Promise<{ stream: NodeJS.ReadableStream; total: number }> {
     assertValidVaultKey(key);
+    if (key.startsWith("personal/preview/") && opts?.decrypt !== true) {
+      throw new VaultDecryptRequiredError(key);
+    }
     if (opts?.signal?.aborted) throw opts.signal.reason ?? new Error("Aborted");
     const fp = this.keyPath(key);
 

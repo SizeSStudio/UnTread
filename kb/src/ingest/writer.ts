@@ -1,6 +1,5 @@
 // DB writers shared by every source: entities, people, the pending-file queue, artifact_versions, and full artifact (re)indexing.
 import { basename, extname } from "node:path";
-import { extractClaimsAndViewsFromDoc } from "../claims.ts";
 import { isCatchAllOrNull } from "../curation/ingest-hook.ts";
 import { domainDefaultSensitivity } from "../db.ts";
 import { cjkTokenize, estimateTokens } from "../tokenize.ts";
@@ -18,7 +17,7 @@ import type {
 import { MAX_ORIGINAL_BYTES, type ArchivedBlobMeta, type BlobEncoding } from "../vault/types.ts";
 import type { IngestContext } from "./context.ts";
 import type { PendingFile, Route } from "./types.ts";
-import { CN_PAREN_NAME_RE, EN_PAREN_NAME_RE, isNonPersonName, NON_CLAIM_KINDS, sha256Short } from "./util.ts";
+import { CN_PAREN_NAME_RE, EN_PAREN_NAME_RE, isNonPersonName, sha256Short } from "./util.ts";
 
 export const ARTIFACT_VERSION_RETENTION_LIMIT = 20;
 
@@ -244,8 +243,6 @@ export function upsertArtifactFull(ctx: IngestContext, o: ArtifactInput): void {
     delViewsByArt,
     insertArtifact,
     insertEdge,
-    upsertClaim,
-    upsertView,
     insertChunk,
     insertFts,
     enqueueVaultUpload,
@@ -443,47 +440,6 @@ export function upsertArtifactFull(ctx: IngestContext, o: ArtifactInput): void {
   const stem = basename(o.uri, extname(o.uri)).toLowerCase();
   if (stem && !titleIndexForLinks.has(stem)) titleIndexForLinks.set(stem, o.id);
   if (o.links) for (const l of o.links) pendingLinks.push({ srcArt: o.id, target: l });
-
-  // Extract structured Claims & quarantined Views (never from duplicates, chat/DM/mail, ref:external, or archive:legacy)
-  if (
-    !duplicateOf &&
-    !NON_CLAIM_KINDS.has(o.kind) &&
-    effectiveDomain !== "ref:external" &&
-    effectiveDomain !== "archive:legacy" &&
-    o.category !== "archive"
-  ) {
-    const extracted = extractClaimsAndViewsFromDoc({
-      artifactId: o.id,
-      kind: o.kind,
-      domain: effectiveDomain,
-      entityId: effectiveEntityId,
-      title: o.title,
-      uri: o.uri,
-      mtime: o.mtime,
-      category: o.category,
-      text: o.text,
-    });
-    for (const c of extracted.claims) {
-      const claimSens = sensitivity === "private_self" ? "private_self" : domainDefaultSensitivity(c.domain);
-      upsertClaim.run(
-        c.claimKey,
-        c.domain,
-        c.entityId,
-        c.topic,
-        c.text,
-        c.status,
-        c.supersededBy,
-        c.sourceArtifact,
-        c.docDate,
-        c.confidence,
-        nowIso,
-        claimSens,
-      );
-    }
-    for (const v of extracted.views) {
-      upsertView.run(v.viewKey, effectiveDomain, effectiveEntityId, v.observer, v.topic, v.text, o.id, sensitivity);
-    }
-  }
 
   const capChars = o.category === "archive" ? 12_000 : 60_000;
   const cappedText = o.text.length > capChars ? o.text.slice(0, capChars) : o.text;

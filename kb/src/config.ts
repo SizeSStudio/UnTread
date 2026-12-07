@@ -72,7 +72,6 @@ export function normalizeConfig(raw: KbConfig, configDir: string, kbRoot: string
     configDir,
   );
   const mcpLogPath = resolveConfigPathField(raw.mcpLogPath || "./data/mcp-usage.jsonl", configDir);
-  const wikiViewDir = resolveConfigPathField(raw.wikiViewDir || join(dirname(dbPath), "wiki-view"), configDir);
   const ocrBinaryPath = raw.ocrBinaryPath
     ? resolveConfigPathField(raw.ocrBinaryPath, configDir)
     : join(dirname(dbPath), "vision-ocr");
@@ -124,7 +123,6 @@ export function normalizeConfig(raw: KbConfig, configDir: string, kbRoot: string
     dbPath,
     snapshotHtmlPath,
     mcpLogPath,
-    wikiViewDir,
     ocrBinaryPath,
     sessionLookbackDays: Number(raw.sessionLookbackDays ?? 30),
     maxFileBytes: Number(raw.maxFileBytes ?? MAX_ORIGINAL_BYTES),

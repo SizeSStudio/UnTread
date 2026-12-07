@@ -47,8 +47,6 @@ export interface IngestStats {
 export interface IngestOptions {
   skipOnline?: boolean;
   forceReindex?: boolean;
-  /** Opt-in flag to generate legacy static wiki-view/ markdown files (default false). */
-  enableLegacyWikiView?: boolean;
   /** Allow pruning when vanished items exceed maxPruneRatio (default false; mass-prune circuit breaker). */
   allowMassPrune?: boolean;
   /** Maximum allowed vanished ratio per non-empty scope before refusing prune (default 0.30). */

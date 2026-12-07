@@ -301,6 +301,10 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
       if (!local) return { status: 403, body: { error: "仅允许本机节点应用增量同步批次", code: "local_node_only" } };
       return kb.applyDelta(req.body);
     }
+    if (post && path === "/node/v1/kb/render-preview") {
+      if (!local) return { status: 403, body: { error: "仅允许本机节点生成原件预览", code: "local_node_only" } };
+      return kb.renderPreview(req.body);
+    }
     return { status: 404, body: { error: `no route ${req.method} ${path}` } };
   };
 

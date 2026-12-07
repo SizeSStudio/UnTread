@@ -488,7 +488,6 @@ export function buildAuthorityVpsKbConfig(
     dbPath: `${kbDir}/kb.sqlite`,
     snapshotHtmlPath: `${kbDir}/inspector-snapshot.html`,
     mcpLogPath: `${kbDir}/mcp-usage.jsonl`,
-    wikiViewDir: `${kbDir}/wiki-view`,
     // Local Mac filesystem roots & agent logs do not exist on VPS; onlineSources stay enabled on VPS 24x7 authority.
     repoRoots: [],
     projectHubMounts: [],

@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { after, describe, it } from "node:test";
 import {
   dispatchKbTool,
@@ -27,9 +26,7 @@ import {
   saveHumanOverride,
   searchKb,
 } from "../src/index.ts";
-import { extractClaimsAndViewsFromDoc, runTemporalClaimEvolution } from "../src/claims.ts";
 import { buildOnlinePluginEnv } from "../src/ingest/sources/online.ts";
-import { buildGitWikiView } from "../src/wiki-view.ts";
 import type { KbConfig } from "../src/types.ts";
 
 const tempRoots: string[] = [];
@@ -108,75 +105,34 @@ describe("kb config discovery & scope narrowing", () => {
   });
 });
 
-describe("kb 5 primitives, anti-laundering, privacy scope, dispatch & wiki-view", () => {
-  it("extractClaimsAndViewsFromDoc skips chat/dm/mail/external/archive and quarantines _reference views", () => {
-    const sampleDoc = [
-      "# Architecture Design",
-      "## 核心原则",
-      "- **协议兼容**：所有外部协议只做加法演进，不破坏旧版节点握手。",
-      "## 已否决",
-      "- 同步阻塞写入 → 改用 WAL 模式并在子进程调用前释放事务锁。",
-    ].join("\n");
+describe("kb 5 primitives, anti-laundering, privacy scope, dispatch & Wave 4-A legacy retirement", () => {
+  it("retires legacy claims.ts, wiki-view.ts, and untread-ledger.mjs cleanly while keeping read-only compat tables intact", () => {
+    assert.equal(existsSync(join(KB_ROOT, "src", "claims.ts")), false, "kb/src/claims.ts must be retired");
+    assert.equal(existsSync(join(KB_ROOT, "src", "wiki-view.ts")), false, "kb/src/wiki-view.ts must be retired");
+    assert.equal(
+      existsSync(join(KB_ROOT, "plugins", "untread-ledger.mjs")),
+      false,
+      "kb/plugins/untread-ledger.mjs must be retired",
+    );
 
-    const okRes = extractClaimsAndViewsFromDoc({
-      artifactId: "art:repo:alpha:docs/design/01-core.md",
-      domain: "work:main",
-      entityId: "ent:repo:alpha",
-      title: "Architecture Design",
-      uri: "/tmp/alpha/docs/design/01-core.md",
-      mtime: Date.now(),
-      category: "repo_doc",
-      kind: "markdown",
-      text: sampleDoc,
-    });
-    assert.ok(okRes.claims.length >= 2);
-    assert.equal(okRes.views.length, 0);
-
-    for (const blockedKind of ["feishu_chat", "feishu_dm", "feishu_mail", "session_digest"]) {
-      const r = extractClaimsAndViewsFromDoc({
-        artifactId: `art:online:${blockedKind}:1`,
-        domain: "work:main",
-        entityId: "ent:repo:alpha",
-        title: "Chat Stream",
-        uri: `feishu://${blockedKind}/1`,
-        mtime: Date.now(),
-        category: "online_source",
-        kind: blockedKind,
-        text: sampleDoc,
-      });
-      assert.equal(r.claims.length, 0, `${blockedKind} must produce 0 auto claims`);
-      assert.equal(r.views.length, 0, `${blockedKind} must produce 0 auto views`);
+    const db = openDb(":memory:");
+    try {
+      db.prepare(
+        `INSERT INTO claims(claim_key, domain, entity_id, topic, text, status, doc_date, sensitivity)
+         VALUES('compat:c1', 'work:main', 'ent:a', 'Storage', 'Keep SQLite WAL', 'active', '2026-12-01', 'public_work')`,
+      ).run();
+      db.prepare(
+        `INSERT INTO views(view_key, domain, entity_id, observer, topic, text, source_artifact, sensitivity)
+         VALUES('compat:v1', 'work:main', 'ent:a', 'Reviewer', 'Latency', 'External perspective', 'art:online:v1', 'public_work')`,
+      ).run();
+      assert.equal(queryClaims(db, "Storage", true).length, 1);
+      assert.equal(queryViews(db, "Latency").length, 1);
+    } finally {
+      db.close();
     }
-
-    const refRes = extractClaimsAndViewsFromDoc({
-      artifactId: "art:repo:ext:DESIGN.md",
-      domain: "ref:external",
-      entityId: "ent:repo:ext",
-      title: "External Design",
-      uri: "/tmp/ext/DESIGN.md",
-      mtime: Date.now(),
-      category: "repo_doc",
-      kind: "markdown",
-      text: sampleDoc,
-    });
-    assert.equal(refRes.claims.length, 0);
-
-    const viewRes = extractClaimsAndViewsFromDoc({
-      artifactId: "art:wiki:_reference/other-lens.md",
-      domain: "study:ai",
-      entityId: "ent:topic:ai",
-      title: "Other School Comparison",
-      uri: "/tmp/wiki/_reference/other-lens.md",
-      mtime: Date.now(),
-      category: "wiki_note",
-      kind: "markdown",
-      text: "This is an external comparative perspective that must stay quarantined from canonical facts.",
-    });
-    assert.equal(viewRes.claims.length, 0);
-    assert.equal(viewRes.views.length, 1);
   });
 
-  it("end-to-end synthetic ingest, search, PageIndex, mergeEntities, scope ceiling, git wiki-view & hygiene gate", async () => {
+  it("end-to-end synthetic ingest, search, PageIndex, mergeEntities, scope ceiling, retired wiki-view/regex-claims & hygiene gate", async () => {
     const root = makeTempDir("kb-e2e-");
     const reposDir = join(root, "repos");
     const alphaDir = join(reposDir, "alpha-app");
@@ -338,13 +294,28 @@ describe("kb 5 primitives, anti-laundering, privacy scope, dispatch & wiki-view"
     try {
       const stats = await runIngest(opened.db, opened.cfg, opened.kbRoot, { forceReindex: true });
       assert.ok(stats.artifacts >= 6);
-      assert.ok(stats.claims >= 3);
-      assert.equal(stats.views, 1);
+      assert.equal(stats.claims, 0, "deprecated regex claim extraction must no longer auto-mint claims");
+      assert.equal(stats.views, 0, "deprecated regex view extraction must no longer auto-mint views");
+      assert.equal(stats.wikiViewPages, 0);
+      assert.equal(stats.wikiViewCommit, "disabled");
+      assert.equal(existsSync(wikiViewDir), false, "retired wiki-view/ must never be created during ingest");
 
-      // 1. Temporal claim evolution: older SQLite claim superseded by newer addendum
+      // 1. Read-only compatibility queries (claims/views) still work cleanly on persisted rows
+      opened.db
+        .prepare(
+          `INSERT INTO claims(claim_key, domain, entity_id, topic, text, status, source_artifact, doc_date, sensitivity)
+           VALUES('compat:sqlite', 'work:main', 'ent:repo:alpha-app', 'SQLite 并发存储', '使用 WAL 模式', 'active', 'art:repo:alpha-app:docs/design/01-arch.md', '2026-05-15', 'public_work')`,
+        )
+        .run();
+      opened.db
+        .prepare(
+          `INSERT INTO views(view_key, domain, entity_id, observer, topic, text, source_artifact, sensitivity)
+           VALUES('online:blind-review', 'study:ai', NULL, 'Reviewer', 'Blind Review', 'Independent perspective', 'art:online:blind-review', 'standard')`,
+        )
+        .run();
       const claims = queryClaims(opened.db, "SQLite", true);
-      assert.ok(claims.some((c) => c.status === "superseded"), "older claim should be superseded");
-      assert.ok(claims.some((c) => c.status === "active"), "newer claim should remain active");
+      assert.equal(claims.length, 1);
+      assert.equal(claims[0]?.status, "active");
 
       // 2. Anti-laundering: 0 auto-claims from feishu_chat, feishu_dm, feishu_mail, or ref:external
       const allClaims = queryClaims(opened.db, "", true, { limit: 200 });
@@ -419,29 +390,12 @@ describe("kb 5 primitives, anti-laundering, privacy scope, dispatch & wiki-view"
       assert.equal(status.version, KB_VERSION);
       assert.equal(status.artifacts, stats.artifacts);
       assert.equal(status.entities, stats.entities);
-      assert.equal(status.claims, stats.claims);
+      assert.equal(status.claims, 1);
       assert.equal(status.events, stats.events);
-      assert.equal(status.views, stats.views);
+      assert.equal(status.views, 1);
       assert.deepEqual(status.tools, [...KB_TOOLS]);
 
-      // 7. Git wiki-view NEVER leaks private_self or feishu_dm secrets into Markdown
-      const wikiRes = buildGitWikiView(opened.db, wikiViewDir);
-      assert.ok(wikiRes.pagesWritten >= 5);
-      const readAllMd = (dir: string): string => {
-        let acc = "";
-        for (const ent of readdirSync(dir, { withFileTypes: true })) {
-          if (ent.name === ".git") continue;
-          const full = join(dir, ent.name);
-          if (ent.isDirectory()) acc += readAllMd(full);
-          else if (ent.name.endsWith(".md")) acc += readFileSync(full, "utf8") + "\n";
-        }
-        return acc;
-      };
-      const allWikiMd = readAllMd(wikiViewDir);
-      assert.ok(!allWikiMd.includes("ZEBRA_PRIVATE_PHOENIX_99"), "study:personal secret must never leak to wiki-view");
-      assert.ok(!allWikiMd.includes("ORCHID_DM_SECRET_77"), "feishu_dm secret must never leak to wiki-view");
-
-      // 8. People hygiene + mergeEntities + human override preserving private_self on feishu_dm
+      // 7. People hygiene + mergeEntities + human override preserving private_self on feishu_dm
       const mergeOut = mergeEntities(opened.db, "ent:person:jordan-lin", "ent:person:pat-chen");
       assert.equal(mergeOut.ok, true);
       saveHumanOverride(opened.db, {
@@ -461,119 +415,12 @@ describe("kb 5 primitives, anti-laundering, privacy scope, dispatch & wiki-view"
       assert.equal(bench.ontHit, 1);
       assert.equal(bench.total, 1);
 
-      // 10. Views are cleanly queryable in isolation
+      // 9. Views are cleanly queryable in isolation
       const views = queryViews(opened.db, "Blind Review");
       assert.equal(views.length, 1);
     } finally {
       opened.close();
     }
-  });
-
-  it("runTemporalClaimEvolution never self-disputes two claims from the same artifact", () => {
-    const db = openDb(":memory:");
-    try {
-      db.prepare(
-        `INSERT INTO artifacts(id, kind, category, domain, entity_id, mount_id, uri, title, mtime, bytes, parsed_chars, sensitivity)
-         VALUES('art:doc1', 'markdown', 'repo_doc', 'work:main', 'ent:a', 'm', '/tmp/doc1.md', 'Doc1', 1000, 100, 100, 'public_work')`,
-      ).run();
-      db.prepare(
-        `INSERT INTO claims(claim_key, domain, entity_id, topic, text, status, source_artifact, doc_date, sensitivity)
-         VALUES('k1', 'work:main', 'ent:a', '缓存策略', '必须采用本地缓存以降低延迟', 'active', 'art:doc1', '2026-05-01', 'public_work'),
-               ('k2', 'work:main', 'ent:a', '缓存策略', '禁止采用本地缓存以避免脏读', 'active', 'art:doc1', '2026-05-01', 'public_work')`,
-      ).run();
-      const res = runTemporalClaimEvolution(db);
-      assert.equal(res.disputed, 0);
-      assert.equal(res.superseded, 0);
-    } finally {
-      db.close();
-    }
-  });
-});
-
-describe("untread-ledger plugin (§读5.1 redline)", () => {
-  it("syncs work matters (via last_activity_at) & decided work approvals only; excludes readings & personal rows", () => {
-    const dir = makeTempDir("kb-ledger-");
-    const hubDbPath = join(dir, "hub.sqlite");
-    const db = new DatabaseSync(hubDbPath);
-    db.exec(`
-      CREATE TABLE matters(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        title TEXT,
-        domain TEXT,
-        status TEXT NOT NULL DEFAULT 'open',
-        keys_json TEXT,
-        last_activity_at INTEGER,
-        opened_at INTEGER
-      );
-      CREATE TABLE approvals(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        kind TEXT NOT NULL,
-        origin_lane TEXT,
-        title TEXT,
-        status TEXT NOT NULL DEFAULT 'pending',
-        decided_by TEXT,
-        decided_at INTEGER,
-        decide_note TEXT,
-        result TEXT,
-        matter_id INTEGER,
-        ts INTEGER NOT NULL
-      );
-      CREATE TABLE readings(
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        lens TEXT,
-        question TEXT,
-        notice_json TEXT,
-        status TEXT,
-        ts INTEGER
-      );
-    `);
-    const now = Date.now();
-    db.prepare(
-      "INSERT INTO matters(title, domain, status, keys_json, last_activity_at, opened_at) VALUES(?, ?, ?, ?, ?, ?)",
-    ).run("Gateway Release", "work", "active", '["gateway"]', now, now - 1000);
-    db.prepare(
-      "INSERT INTO matters(title, domain, status, keys_json, last_activity_at, opened_at) VALUES(?, ?, ?, ?, ?, ?)",
-    ).run("Private Family Matter", "personal", "active", '["family"]', now, now - 1000);
-
-    db.prepare(
-      "INSERT INTO approvals(kind, origin_lane, title, status, decided_by, decided_at, decide_note, result, matter_id, ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    ).run("send", "feishu:wb:t1", "Send release note", "approved", "device:1", now, "looks good", "sent", 1, now);
-    db.prepare(
-      "INSERT INTO approvals(kind, origin_lane, title, status, decided_by, decided_at, decide_note, result, matter_id, ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    ).run("send", "feishu:wb:t1", "Pending draft", "pending", null, null, null, null, 1, now);
-    db.prepare(
-      "INSERT INTO approvals(kind, origin_lane, title, status, decided_by, decided_at, decide_note, result, matter_id, ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    ).run("send", "console:main", "Personal console approval", "approved", "device:1", now, "private", "ok", null, now);
-    db.prepare(
-      "INSERT INTO approvals(kind, origin_lane, title, status, decided_by, decided_at, decide_note, result, matter_id, ts) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-    ).run("send", "feishu:wb:t2", "Personal matter approval", "approved", "device:1", now, "private", "ok", 2, now);
-
-    db.prepare(
-      "INSERT INTO readings(lens, question, notice_json, status, ts) VALUES(?, ?, ?, ?, ?)",
-    ).run("personal_lens", "Private reading", '{"secret":"SHOULD_NEVER_EXPORT"}', "done", now);
-    db.close();
-
-    const plugin = join(KB_ROOT, "plugins", "untread-ledger.mjs");
-    const res = spawnSync(process.execPath, [plugin], {
-      encoding: "utf8",
-      env: { ...process.env, UNTREAD_DB_PATH: hubDbPath },
-    });
-    assert.equal(res.status, 0, res.stderr);
-    const items = res.stdout
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((l) => JSON.parse(l) as { id: string; title: string; text: string });
-
-    assert.equal(items.length, 2);
-    assert.deepEqual(
-      items.map((i) => i.id).sort(),
-      ["untread:approval:1", "untread:matter:1"],
-    );
-    assert.ok(!res.stdout.includes("SHOULD_NEVER_EXPORT"), "readings must never be exported");
-    assert.ok(!res.stdout.includes("Private Family Matter"), "personal matters must never be exported");
-    assert.ok(!res.stdout.includes("Personal console approval"), "console:main approvals must never be exported");
-    assert.ok(!res.stdout.includes("Personal matter approval"), "approvals tied to personal matters must never be exported");
   });
 });
 

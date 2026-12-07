@@ -109,6 +109,20 @@ async function seedLocalKb(h: Home): Promise<{ cfgPath: string; dbPath: string }
   writeFileSync(cfgPath, JSON.stringify(cfg, null, 2), "utf8");
 
   await execFileAsync(process.execPath, [KB_CLI_PATH, "--config", cfgPath, "ingest", "--skip-online"]);
+
+  // Seed one persisted compatibility claim row directly (Wave 4-A retired regex auto-claim extraction while keeping read-only claims compat).
+  const rwKb = new DatabaseSync(dbPath);
+  try {
+    rwKb
+      .prepare(
+        `INSERT INTO claims(claim_key, domain, entity_id, topic, text, status, doc_date, sensitivity)
+         VALUES('compat:quantum-relay', 'work:main', 'ent:repo:aurora-core', 'QuantumRelay', 'All relay frames remain end-to-end encrypted.', 'active', '2026-12-01', 'public_work')`,
+      )
+      .run();
+  } finally {
+    rwKb.close();
+  }
+
   return { cfgPath, dbPath };
 }
 

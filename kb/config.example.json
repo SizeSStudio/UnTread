@@ -2,7 +2,6 @@
   "dbPath": "./data/kb.sqlite",
   "snapshotHtmlPath": "./data/inspector-snapshot.html",
   "mcpLogPath": "./data/mcp-usage.jsonl",
-  "wikiViewDir": "./wiki-view",
   "ocrBinaryPath": "./data/vision-ocr",
   "watchDirs": [
     "~/Projects",
@@ -105,14 +104,6 @@
         "githubRepos": []
       },
       "note": "Requires local gh / glab CLI"
-    },
-    {
-      "id": "untread-ledger",
-      "name": "UnTread Ledger (Work Matters & Decided Approvals only; never reads self/ or readings)",
-      "script": "./plugins/untread-ledger.mjs",
-      "enabled": false,
-      "timeoutMs": 10000,
-      "note": "Set UNTREAD_DB_PATH to your local SStudioBot hub sqlite database to enable"
     },
     {
       "id": "sdlc",

@@ -5,11 +5,10 @@
 //            extraction, text preload & streaming JSONL parse (ZERO SQLite tx held).
 //   Phase 2: Single unbroken BEGIN IMMEDIATE ... COMMIT transaction with epoch fencing, fresh override/artifact
 //            refresh, ON CONFLICT DO UPDATE upserts, origin_node-scoped completedScopes pruning + 30% breaker,
-//            claim evolution, and curation hook facade.
-//   Phase 3: Outside transaction — optional opt-in legacy wiki-view, Vault upload-queue drain & daily stale-upload
-//            sweep, WAL/FTS/parse_cache maintenance, then conditional lease release.
+//            wikilink edges, and curation hook facade.
+//   Phase 3: Outside transaction — Vault upload-queue drain & daily stale-upload sweep, WAL/FTS/parse_cache
+//            maintenance, then conditional lease release.
 import { randomBytes } from "node:crypto";
-import { dirname, join } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import { runCurationPhase2 } from "./curation/ingest-hook.ts";
 import {
@@ -41,7 +40,7 @@ import {
   type Phase1FileCandidate,
   type PreparedFilePayloads,
 } from "./ingest/files.ts";
-import { finishRun, linkAndEvolveClaims, pruneVanished, registerPeople } from "./ingest/finalize.ts";
+import { finishRun, linkPendingWikilinks, pruneVanished, registerPeople } from "./ingest/finalize.ts";
 import { compileRouting, loadAliasMatchers, makeAliasResolver, makeSessionRouter } from "./ingest/routing.ts";
 import {
   applyDiscoveredAiArtifacts,
@@ -76,7 +75,6 @@ import {
   type ResolvedIngestBlobStore,
 } from "./vault/ingest-hook.ts";
 import type { BlobStore } from "./vault/types.ts";
-import { buildGitWikiView } from "./wiki-view.ts";
 
 export { expandHome } from "./config.ts";
 export type { IngestOptions, IngestStats, PruneCircuitBreakerTrip } from "./ingest/types.ts";
@@ -288,43 +286,10 @@ export function runIngest(
         }
       });
 
-      // Phase 3: Outside transaction — optional opt-in legacy wiki-view + Vault queue drain/sweep + WAL/FTS/parse_cache maintenance.
-      // Re-verify & renew lease ownership before any post-commit write/maintenance so a slow Phase 2 or
-      // buildGitWikiView never clobbers another writer that reclaimed an expired lease.
+      // Phase 3: Outside transaction — Vault queue drain/sweep + WAL/FTS/parse_cache maintenance.
+      // Re-verify & renew lease ownership before any post-commit maintenance so a slow Phase 2
+      // never clobbers another writer that reclaimed an expired lease.
       let phase3LeaseHeld = true;
-      const enableWikiView = opts.enableLegacyWikiView ?? cfg.enableLegacyWikiView ?? false;
-      if (enableWikiView) {
-        const wikiViewDir = cfg.wikiViewDir || join(dirname(cfg.dbPath), "wiki-view");
-        const viewRes = await withDbWriteLock(db, () => {
-          if (!renewIngestLease(db, lease, ttlMs)) {
-            phase3LeaseHeld = false;
-            return null;
-          }
-          return buildGitWikiView(db, wikiViewDir);
-        });
-        if (viewRes) {
-          stats.wikiViewPages = viewRes.pagesWritten;
-          stats.wikiViewCommit = viewRes.commitSha;
-          await withDbWriteLock(db, () => {
-            const ownTx = !db.isTransaction;
-            if (ownTx) db.exec("BEGIN IMMEDIATE;");
-            try {
-              if (!renewIngestLease(db, lease, ttlMs)) {
-                if (ownTx && db.isTransaction) db.exec("ROLLBACK;");
-                phase3LeaseHeld = false;
-                return;
-              }
-              db.prepare("INSERT OR REPLACE INTO meta(key, val) VALUES('last_stats', ?)").run(JSON.stringify(stats));
-              if (ownTx && db.isTransaction) db.exec("COMMIT;");
-            } catch (err) {
-              if (ownTx && db.isTransaction) {
-                try { db.exec("ROLLBACK;"); } catch { /* ignore */ }
-              }
-              throw err;
-            }
-          });
-        }
-      }
 
       if (phase3LeaseHeld && !opts.skipMaintenance && blobStore) {
         const stillHeld = await withDbWriteLock(db, () => renewIngestLease(db, lease, ttlMs));
@@ -428,7 +393,7 @@ function commitIngestPhase2(
     flushPendingVaultUploads(ctx);
     registerPeople(ctx);
     const pruneRes = pruneVanished(ctx);
-    linkAndEvolveClaims(ctx);
+    linkPendingWikilinks(ctx);
     runCurationPhase2(ctx);
     // Record meta stats (last_ingest_at, last_stats, online_sources_status) inside the same transaction so commit is atomic.
     const stats = finishRun(ctx, pruneRes);
