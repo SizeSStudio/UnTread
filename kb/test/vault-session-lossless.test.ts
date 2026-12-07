@@ -14,7 +14,11 @@ import { gunzipSync } from "node:zlib";
 import { normalizeConfig } from "../src/config.ts";
 import { openDb } from "../src/db.ts";
 import { runIngest } from "../src/ingest.ts";
+import { prepareFilePayloads } from "../src/ingest/files.ts";
+import { compileRouting, makeAliasResolver, makeSessionRouter } from "../src/ingest/routing.ts";
+import type { ExistingArtifactRow } from "../src/ingest/types.ts";
 import type { KbConfig } from "../src/types.ts";
+import { archiveAndDigestSession } from "../src/vault/archive.ts";
 import { UTEV1_FLAG_GZIP, UTEV1_FLAG_RAW, UTEV1_MAGIC } from "../src/vault/envelope.ts";
 import { createReadOnlyBlobStore } from "../src/vault/read.ts";
 import { sha256Hex } from "../src/vault/sigv4.ts";
@@ -358,13 +362,79 @@ describe("Wave 1-A.7: 2-pass 100% lossless .jsonl.gz session archival, >512KB gu
 
         // 5) Antigravity brainDir transcript archived losslessly
         const agyRow = db
-          .prepare("SELECT id, blob_key, blob_sha256, blob_encoding, vault_status FROM artifacts WHERE id = ?")
+          .prepare("SELECT id, domain, entity_id, sensitivity, title, summary, blob_key, blob_sha256, blob_encoding, vault_status FROM artifacts WHERE id = ?")
           .get(`art:session:antigravity:${cid}`) as Record<string, unknown> | undefined;
         assert.ok(agyRow);
+        assert.equal(agyRow.domain, "work:main");
+        assert.equal(agyRow.entity_id, "ent:proj:alpha");
+        assert.equal(agyRow.sensitivity, "public_work");
         assert.equal(agyRow.vault_status, "stored");
         assert.equal(agyRow.blob_sha256, agySha);
+        assert.match(String(agyRow.title), /Antigravity/);
         const agyGz = await streamToBuf((await roStore.getStream(String(agyRow.blob_key))).stream);
         assert.equal(gunzipSync(agyGz).toString("utf8"), agyRaw);
+
+        // P1-1 regression: Run 2 incremental ingest MUST preserve fromBrainOnly domain/entity_id/sensitivity/title/digest/vault_status!
+        const agyChunksBefore = db
+          .prepare("SELECT raw_text FROM chunks WHERE artifact_id = ? ORDER BY ord")
+          .all(`art:session:antigravity:${cid}`) as { raw_text: string }[];
+        const stRun2 = await runIngest(db, cfg, root, { skipOnline: true, blobStore });
+        assert.ok(stRun2.incrementalSkipped >= 6, "Run 2 should incrementally skip unchanged sessions including fromBrainOnly");
+        const agyRowAfter2 = db
+          .prepare("SELECT domain, entity_id, sensitivity, title, summary, blob_key, blob_encoding, vault_status FROM artifacts WHERE id = ?")
+          .get(`art:session:antigravity:${cid}`) as Record<string, unknown>;
+        assert.equal(agyRowAfter2.domain, "work:main");
+        assert.equal(agyRowAfter2.entity_id, "ent:proj:alpha");
+        assert.equal(agyRowAfter2.sensitivity, "public_work");
+        assert.equal(agyRowAfter2.title, agyRow.title);
+        assert.equal(agyRowAfter2.summary, agyRow.summary);
+        assert.equal(agyRowAfter2.blob_key, agyRow.blob_key);
+        assert.equal(agyRowAfter2.vault_status, "stored");
+        const agyChunksAfter2 = db
+          .prepare("SELECT raw_text FROM chunks WHERE artifact_id = ? ORDER BY ord")
+          .all(`art:session:antigravity:${cid}`) as { raw_text: string }[];
+        assert.deepEqual(agyChunksAfter2, agyChunksBefore);
+
+        // P1-1b regression: L1 override escalating fromBrainOnly Antigravity session to study:personal MUST re-archive encrypted into personal/*!
+        db.prepare(`
+          INSERT INTO human_overrides(target_key, target_kind, verdict, reassign_domain, note, updated_at)
+          VALUES (?, 'artifact', 'reassigned', 'study:personal', 'escalate agy', '2026-12-07T00:00:00Z')
+        `).run(`doc:art:session:antigravity:${cid}`);
+        await runIngest(db, cfg, root, { skipOnline: true, blobStore });
+        const agyRowAfterEsc = db
+          .prepare("SELECT domain, sensitivity, blob_key, blob_encoding, vault_status FROM artifacts WHERE id = ?")
+          .get(`art:session:antigravity:${cid}`) as Record<string, unknown>;
+        assert.equal(agyRowAfterEsc.sensitivity, "private_self");
+        assert.equal(agyRowAfterEsc.vault_status, "stored");
+        assert.equal(agyRowAfterEsc.blob_encoding, "gzip+aes256gcm");
+        assert.equal(agyRowAfterEsc.blob_key, `personal/${agySha.slice(0, 2)}/${agySha}`);
+        const decAgyGz = await streamToBuf((await roStore.getStream(String(agyRowAfterEsc.blob_key), { decrypt: true })).stream);
+        assert.equal(gunzipSync(decAgyGz).toString("utf8"), agyRaw);
+
+        // P1-3 regression: abort mid-stream in archiveAndDigestSession settles pipeline and leaves zero orphan spools
+        const abortSpoolDir = join(root, "abort-spool");
+        mkdirSync(abortSpoolDir, { recursive: true });
+        const abortRouting = compileRouting(cfg);
+        const abortRouter = makeSessionRouter(abortRouting, new Map(), makeAliasResolver(abortRouting, []));
+        await assert.rejects(
+          () =>
+            archiveAndDigestSession({
+              kind: "claude",
+              artifactId: "art:session:abort-test",
+              filePath: bigSessionPath,
+              parentName: "-home-dev-work-proj",
+              cfg: { ...cfg, vault: { ...vaultCfg, spoolDir: abortSpoolDir } },
+              routing: abortRouting,
+              matchSessionRoute: abortRouter,
+              blobStore,
+              preExisting: new Map(),
+              preOverrides: new Map(),
+              shouldAbort: () => true,
+            }),
+          /lease lost/i,
+        );
+        const { readdirSync } = await import("node:fs");
+        assert.deepEqual(readdirSync(abortSpoolDir), [], "aborted session archival must clean up gz spool and close FDs");
       } finally {
         db.close();
         blobStore.close?.();
@@ -532,7 +602,6 @@ describe("Wave 1-A.8: Online snapshot pre-override privacy, incremental Vault ba
         WHERE id = ?
       `).run(before.id);
 
-      // Run 2 WITH FileBlobStore Vault -> MUST backfill vault_status='stored' AND preserve L3!
       const vaultCfg: VaultConfig = {
         driver: "file",
         localDir: join(root, "vault"),
@@ -540,6 +609,38 @@ describe("Wave 1-A.8: Online snapshot pre-override privacy, incremental Vault ba
         maxOriginalBytes: MAX_ORIGINAL_BYTES,
       };
       const cfgWithVault: KbConfig = { ...cfgNoVault, vault: vaultCfg };
+
+      // P1-4 regression: prepareFilePayloads preloads TEXT_EXTS asynchronously on first-time Vault backfill even when stat is unchanged!
+      const prevMap = new Map<string, ExistingArtifactRow>();
+      const prevRow = db
+        .prepare("SELECT * FROM artifacts WHERE uri = ?")
+        .get(docPath) as unknown as ExistingArtifactRow;
+      prevMap.set(prevRow.id, { ...prevRow, vault_status: "none" });
+      const preparedBackfill = await prepareFilePayloads(
+        () => undefined,
+        [
+          {
+            id: prevRow.id,
+            uri: docPath,
+            category: "wiki_note",
+            mtime: prevRow.mtime,
+            bytes: prevRow.bytes,
+            ext: ".md",
+          },
+        ],
+        prevMap,
+        cfgWithVault,
+        root,
+        { skipOnline: true },
+        Date.now(),
+      );
+      assert.equal(
+        preparedBackfill.preloadedText.has(docPath),
+        true,
+        "prepareFilePayloads must asynchronously preload text files needing first-time Vault backfill",
+      );
+
+      // Run 2 WITH FileBlobStore Vault -> MUST backfill vault_status='stored' AND preserve L3!
       await runIngest(db, cfgWithVault, root, { skipOnline: true });
 
       const afterBackfill = db
@@ -629,5 +730,48 @@ describe("Wave 1-A.8: Online snapshot pre-override privacy, incremental Vault ba
       isWatchedFilename("proj/subagents/helper.jsonl", { allowDocs: false, allowSessions: true }),
       false,
     );
+  });
+
+  it("preserves existing auto-discovered online collaborator person entities when running in sync.mode='edge'", async () => {
+    const root = makeTempDir("kb-edge-people-");
+    const docsDir = join(root, "docs");
+    mkdirSync(docsDir, { recursive: true });
+    writeFileSync(join(docsDir, "local.md"), "# Local Edge Doc\nEdge node local content.\n", "utf8");
+
+    const cfg = normalizeConfig(
+      makeBaseConfig(root, {
+        sync: { mode: "edge", nodeId: "mac-edge-01" },
+        wikiMounts: [{ id: "local-docs", path: docsDir, defaultDomain: "work:main", category: "wiki_note" }],
+        onlineSources: [{ id: "feishu", name: "Feishu", script: "./plugins/feishu.mjs", enabled: true }],
+      }),
+      root,
+      root,
+    );
+    const db = openDb(cfg.dbPath);
+    try {
+      // Seed an existing online collaborator person entity + edge
+      db.prepare(`
+        INSERT INTO entities(id, kind, domain, name, summary, aliases_json, meta_json, source, updated_at)
+        VALUES ('ent:person:online-alice', 'person', 'work:main', 'Alice Chen', '协作者', '["Alice"]', '{"sources":["online:feishu"]}', 'auto', '2026-12-07T00:00:00Z')
+      `).run();
+      db.prepare(`
+        INSERT INTO graph_edges(src, dst, rel, weight)
+        VALUES ('ent:person:online-alice', 'art:online:feishu:1', 'collaborates_on', 1.0)
+      `).run();
+
+      // Run ingest in edge mode WITHOUT skipOnline: true -> applyOnlineSources must set allOnlineSucceeded=false!
+      await runIngest(db, cfg, root, {});
+
+      const person = db
+        .prepare("SELECT id, name FROM entities WHERE id = 'ent:person:online-alice'")
+        .get() as { id: string; name: string } | undefined;
+      assert.ok(person, "edge mode ingest must NOT wipe existing auto-discovered online collaborator people");
+      const edge = db
+        .prepare("SELECT 1 AS ok FROM graph_edges WHERE src = 'ent:person:online-alice'")
+        .get() as { ok: number } | undefined;
+      assert.equal(edge?.ok, 1, "edge mode ingest must preserve online collaborator edges");
+    } finally {
+      db.close();
+    }
   });
 });

@@ -624,7 +624,13 @@ export class S3ReadOnlyBlobStore implements ReadOnlyBlobStore {
       }
       const webBody = res.body;
       const rawNode = webBody ? Readable.fromWeb(webBody as never) : Readable.from([]);
-      const framesInput = res.status === 200 ? rawNode.pipe(skipLeadingBytesStream(UTEV1_HEADER_BYTES)) : rawNode;
+      let framesInput: NodeJS.ReadableStream = rawNode;
+      if (res.status === 200) {
+        const skip = skipLeadingBytesStream(UTEV1_HEADER_BYTES);
+        rawNode.on("error", (err) => skip.destroy(err));
+        skip.once("close", () => rawNode.destroy());
+        framesInput = rawNode.pipe(skip);
+      }
       const decrypted = createUtev1DecryptStream(framesInput, meta, key, streamAc.signal);
       decrypted.once("close", () => {
         opts.signal?.removeEventListener("abort", forwardAbort);

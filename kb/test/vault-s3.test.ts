@@ -721,7 +721,7 @@ describe("Wave 1-A.4: vault_upload_queue stale-file guard, fail-fast permanent e
       insertArt.run("art:priv", privFile, "Priv", "private_self", privKey, privSha);
       insertQ.run(privKey, "art:priv", privFile, 0, privSha, "identity", "private_self");
 
-      // Case 4: Transient 503 on spooled online snapshot (is_spool = 1) -> retries with 30s backoff, then recovers & unlinks spool
+      // Case 4: Transient 503 on spooled online snapshot (is_spool = 1) shared by 2 duplicate-content sibling artifacts -> retries with 30s backoff, then recovers BOTH & unlinks spool
       const spoolDir = join(dir, "spool");
       mkdirSync(spoolDir, { recursive: true });
       const spoolFile = join(spoolDir, "online-snap.json");
@@ -730,6 +730,7 @@ describe("Wave 1-A.4: vault_upload_queue stale-file guard, fail-fast permanent e
       const snapSha = sha256Hex(snapBody);
       const snapKey = `work/${snapSha.slice(0, 2)}/${snapSha}`;
       insertArt.run("art:snap", "feishu://doc/1", "Snap", "public_work", snapKey, snapSha);
+      insertArt.run("art:snap-dup", "feishu://doc/1-copy", "Snap Copy", "public_work", snapKey, snapSha);
       insertQ.run(snapKey, "art:snap", spoolFile, 1, snapSha, "identity", "public_work");
 
       mock.forceStatusByMethod.set("PUT", 503);
@@ -781,6 +782,17 @@ describe("Wave 1-A.4: vault_upload_queue stale-file guard, fail-fast permanent e
         .get() as { version_no: number; blob_sha256: string } | undefined;
       assert.equal(verRow?.version_no, 1);
       assert.equal(verRow?.blob_sha256, snapSha);
+      // Duplicate-content sibling sharing the same blob_key must also transition to stored + get an artifact_versions row!
+      const dupArt = db
+        .prepare("SELECT vault_status, blob_bytes FROM artifacts WHERE id = 'art:snap-dup'")
+        .get() as { vault_status: string; blob_bytes: number };
+      assert.equal(dupArt.vault_status, "stored");
+      assert.equal(dupArt.blob_bytes, snapBody.length);
+      const dupVer = db
+        .prepare("SELECT version_no, blob_sha256 FROM artifact_versions WHERE artifact_id = 'art:snap-dup'")
+        .get() as { version_no: number; blob_sha256: string } | undefined;
+      assert.equal(dupVer?.version_no, 1);
+      assert.equal(dupVer?.blob_sha256, snapSha);
 
       // Permanent HTTP 403 fail-fast check
       const f403 = join(dir, "f403.md");

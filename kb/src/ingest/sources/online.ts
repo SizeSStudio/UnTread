@@ -343,8 +343,9 @@ export function applyOnlineSources(ctx: IngestContext, fetched: FetchedOnlineSou
   const { defaultWorkDomain, defaultWorkEntityId } = ctx.routing;
   const { upsertView, insertEvent } = ctx.st;
 
-  if (opts.skipOnline) {
-    // Do NOT add online:* scopes to completedScopes -> existing online artifacts remain untouched without dirty writes.
+  if (opts.skipOnline || ctx.cfg.sync?.mode === "edge") {
+    // Do NOT add online:* scopes to completedScopes and never mark allOnlineSucceeded=true
+    // so existing online artifacts and auto-discovered online collaborator people remain untouched.
     ctx.allOnlineSucceeded = false;
     return;
   }

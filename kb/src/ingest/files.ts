@@ -180,6 +180,12 @@ export async function prepareFilePayloads(
       !opts.forceReindex &&
       !prevRetryOcr &&
       Boolean(prev && prev.mtime === c.mtime && prev.bytes === c.bytes && prev.uri === c.uri);
+    const needsVaultBackfill = Boolean(
+      vaultEnabled &&
+        prev &&
+        (prev.vault_status !== "stored" ||
+          (prev.sensitivity === "private_self" && !prev.blob_key.startsWith("personal/"))),
+    );
 
     if (BINARY_OR_HTML.has(c.ext)) {
       if (unchangedByStat || c.bytes > MAX_BINARY_EXTRACT_BYTES || c.bytes > effectiveMax) continue;
@@ -203,7 +209,8 @@ export async function prepareFilePayloads(
       );
       if (!cacheValid) binaryToExtract.push(c.uri);
     } else if (TEXT_EXTS.has(c.ext)) {
-      if (!unchangedByStat) {
+      // Preload text asynchronously on first-time Vault backfill too so Phase 2 never blocks on synchronous readFileSync.
+      if (!unchangedByStat || needsVaultBackfill) {
         textToLoad.push({ uri: c.uri, previewOnly: c.bytes > MAX_TEXT_PARSE_BYTES });
       }
     }

@@ -495,6 +495,7 @@ export async function archiveAndDigestSession(
     const ws = createWriteStream(gzPath, { mode: 0o600 });
 
     let pipeErr: unknown = null;
+    let pipeSettled = false;
     const pipePromise = pipeline(gz, ws).catch((err) => {
       pipeErr = err;
     });
@@ -521,12 +522,20 @@ export async function archiveAndDigestSession(
         feeder.end();
         gz.end();
         await pipePromise;
+        pipeSettled = true;
         if (pipeErr) throw pipeErr;
       } else {
         await pipePromise;
+        pipeSettled = true;
       }
     } finally {
       rs.destroy();
+      if (!pipeSettled) {
+        gz.destroy();
+        ws.destroy();
+        await pipePromise;
+        pipeSettled = true;
+      }
     }
 
     const turns = finalizeSessionParseState(state);
@@ -909,15 +918,33 @@ export async function archivePendingFilesAndSessionsImpl(
         const aid = `art:session:antigravity:${String(r.conversation_id)}`;
         const prev = preExisting.get(aid);
         const expectedMtime = Math.max(Date.parse(String(r.last_modified_time || "")) || 0, r.transcriptMtime ?? 0);
+        const baseDomain = r.fromBrainOnly
+          ? (prev?.domain || "study:personal")
+          : matchSessionRoute(String(r.workspace_uris || ""), String(r.title || "")).domain;
+        const expectedSens = resolvePrePhase1Sensitivity({
+          artifactId: aid,
+          baseDomain,
+          kind: "session_digest",
+          preExisting,
+          preOverrides,
+          cfg,
+        });
+        const expectedPrefix = expectedSens === "private_self" ? "personal/" : "sessions/";
+        const expectedEncoding: BlobEncoding =
+          blobStore.driver === "s3" && expectedSens === "private_self" ? "gzip+aes256gcm" : "gzip";
         if (
           !opts.forceReindex &&
           prev &&
           prev.vault_status === "stored" &&
           prev.mtime === expectedMtime &&
-          (prev.sensitivity !== "private_self" || prev.blob_key.startsWith("personal/"))
+          prev.blob_key.startsWith(expectedPrefix) &&
+          prev.blob_encoding === expectedEncoding &&
+          prev.blob_sha256 !== ""
         ) {
+          if (r.fromBrainOnly) r.unchanged = true;
           continue;
         }
+        if (r.fromBrainOnly) r.unchanged = false;
         const res = await archiveAndDigestSession({
           kind: "antigravity",
           artifactId: aid,

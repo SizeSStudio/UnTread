@@ -259,10 +259,12 @@ export async function drainVaultUploadQueueImpl(
           db.prepare(`
             UPDATE artifacts
             SET vault_status = 'failed'
-            WHERE id = ?
-              AND vault_status = 'pending'
-              AND (blob_key = ? OR blob_sha256 = ?)
-          `).run(row.artifact_id, row.blob_key, row.original_sha256);
+            WHERE vault_status = 'pending'
+              AND (
+                (id = ? AND (blob_key = ? OR blob_sha256 = ?))
+                OR (blob_key = ? AND blob_sha256 = ?)
+              )
+          `).run(row.artifact_id, row.blob_key, row.original_sha256, row.blob_key, row.original_sha256);
           if (ownTx && db.isTransaction) db.exec("COMMIT;");
         } catch (txErr) {
           if (ownTx && db.isTransaction) {
@@ -370,7 +372,20 @@ export async function drainVaultUploadQueueImpl(
         if (ownTx) db.exec("BEGIN IMMEDIATE;");
         try {
           db.prepare("DELETE FROM vault_upload_queue WHERE blob_key = ?").run(row.blob_key);
-          const upd = db.prepare(`
+          // Match primary artifact AND any duplicate-content sibling sharing this content-addressed blob_key.
+          const matchingIds = (
+            db
+              .prepare(`
+                SELECT id FROM artifacts
+                WHERE (id = ? AND (blob_key = ? OR blob_sha256 = ? OR blob_key = ''))
+                   OR (blob_key = ? AND blob_sha256 = ? AND vault_status = 'pending')
+              `)
+              .all(row.artifact_id, row.blob_key, row.original_sha256, row.blob_key, row.original_sha256) as unknown as {
+                id: string;
+              }[]
+          ).map((r) => String(r.id));
+
+          const updStmt = db.prepare(`
             UPDATE artifacts
             SET blob_key = ?,
                 blob_sha256 = ?,
@@ -379,27 +394,27 @@ export async function drainVaultUploadQueueImpl(
                 original_bytes = CASE WHEN original_bytes > 0 THEN original_bytes ELSE ? END,
                 vault_status = 'stored'
             WHERE id = ?
-              AND (blob_key = ? OR blob_sha256 = ? OR blob_key = '')
-          `).run(
-            row.blob_key,
-            row.original_sha256,
-            finalEncoding,
-            putRes.storedBytes,
-            originalBytes,
-            row.artifact_id,
-            row.blob_key,
-            row.original_sha256,
-          );
-          if (Number(upd.changes ?? 0) > 0) {
-            recordArtifactVersionStandalone(db, {
-              artifactId: row.artifact_id,
-              blobKey: row.blob_key,
-              blobSha256: row.original_sha256,
-              blobEncoding: finalEncoding,
-              blobBytes: putRes.storedBytes,
+          `);
+          for (const aid of matchingIds) {
+            const upd = updStmt.run(
+              row.blob_key,
+              row.original_sha256,
+              finalEncoding,
+              putRes.storedBytes,
               originalBytes,
-              nowIso,
-            });
+              aid,
+            );
+            if (Number(upd.changes ?? 0) > 0) {
+              recordArtifactVersionStandalone(db, {
+                artifactId: aid,
+                blobKey: row.blob_key,
+                blobSha256: row.original_sha256,
+                blobEncoding: finalEncoding,
+                blobBytes: putRes.storedBytes,
+                originalBytes,
+                nowIso,
+              });
+            }
           }
           if (ownTx && db.isTransaction) db.exec("COMMIT;");
         } catch (txErr) {

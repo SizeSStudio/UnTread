@@ -46,6 +46,7 @@ export interface AntigravityRow {
   transcriptMtime?: number;
   transcriptBytes?: number;
   fromBrainOnly?: boolean;
+  unchanged?: boolean;
   turns?: SessionTurns;
 }
 
@@ -199,6 +200,7 @@ export async function discoverSessions(
               transcriptMtime: tr.transcriptMtime,
               transcriptBytes: tr.transcriptBytes,
               fromBrainOnly: true,
+              unchanged,
               ...(turns ? { turns } : {}),
             });
           }
@@ -309,6 +311,62 @@ export function applyDiscoveredSessions(
         const effectiveMtime = Math.max(summaryMs, r.transcriptMtime ?? 0);
         if (effectiveMtime < cutoffMs) continue;
         const cid = String(r.conversation_id);
+        const aid = `art:session:antigravity:${cid}`;
+        const prev = existingById.get(aid);
+
+        // Unchanged brainDir-only transcript: mirror jsonlSessions touchSeen fast-path without re-routing empty turns.
+        if (r.fromBrainOnly && r.unchanged && prev) {
+          const prevDomain = String(prev.domain || "study:personal");
+          const prevSens =
+            prev.sensitivity === "private_self" || prevDomain === "study:personal"
+              ? "private_self"
+              : domainDefaultSensitivity(prevDomain);
+          const directOv = ctx.overrides.get(`doc:${aid}`) || ctx.overrides.get(`artifact:${aid}`);
+          const hasL1EntityOverride = Boolean(directOv && (directOv.reassign_entity || directOv.reassign_domain));
+          const resolvedPrev = hasL1EntityOverride
+            ? applyHumanOverride(ctx, aid, prev.domain, prev.entity_id)
+            : { domain: prev.domain, entityId: prev.entity_id };
+          const touchSens =
+            prevSens === "private_self" || resolvedPrev.domain === "study:personal"
+              ? "private_self"
+              : domainDefaultSensitivity(resolvedPrev.domain);
+          const vaultSatisfiedBrain =
+            !ctx.blobStore ||
+            !r.transcriptPath ||
+            (prev.vault_status === "stored" &&
+              (touchSens !== "private_self" || prev.blob_key.startsWith("personal/")));
+          touchSeen.run(runId, resolvedPrev.entityId, resolvedPrev.domain, touchSens, aid);
+          if (!vaultSatisfiedBrain && touchSens === "private_self" && prev.blob_key !== "" && !prev.blob_key.startsWith("personal/")) {
+            const sha = prev.blob_sha256 || "";
+            if (sha && r.transcriptPath) {
+              const newKey = `personal/${sha.slice(0, 2)}/${sha}`;
+              ctx.db
+                .prepare("UPDATE artifacts SET blob_key = ?, blob_bytes = 0, vault_status = 'pending' WHERE id = ?")
+                .run(newKey, aid);
+              ctx.st.enqueueVaultUpload.run(
+                newKey,
+                aid,
+                r.transcriptPath,
+                0,
+                sha,
+                "gzip",
+                "private_self",
+                "privacy_escalation_rearchive",
+                ctx.nowIso,
+              );
+            } else {
+              ctx.db
+                .prepare("UPDATE artifacts SET blob_key = '', blob_bytes = 0, vault_status = 'pending' WHERE id = ?")
+                .run(aid);
+            }
+          }
+          n.incrementalSkipped++;
+          continue;
+        }
+        if (r.fromBrainOnly && (!r.turns || r.turns.abortedExcluded)) {
+          continue;
+        }
+
         const ws = String(r.workspace_uris || r.turns?.projHint || "");
         const rawTitle = r.fromBrainOnly
           ? (r.turns?.userTurns[0] ?? r.turns?.asstTurns[0] ?? cid)
@@ -320,8 +378,6 @@ export function applyDiscoveredSessions(
         if (isExcluded(`${ws} ${title}`)) continue;
 
         const routed = matchSessionRoute(ws, title);
-        const aid = `art:session:antigravity:${cid}`;
-        const prev = existingById.get(aid);
         const resolved = applyHumanOverride(ctx, aid, routed.domain, routed.entityId);
         const directOv = ctx.overrides.get(`doc:${aid}`) || ctx.overrides.get(`artifact:${aid}`);
         const hasL1EntityOverride = Boolean(directOv && (directOv.reassign_entity || directOv.reassign_domain));
