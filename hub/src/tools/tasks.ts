@@ -109,7 +109,7 @@ export function registerTaskTools(): void {
       node: z.string().max(100).optional().describe("指定执行节点 ID（默认本机 local）"),
       agent: z.string().max(100).optional().describe("指定执行器（如 agy / claude / codex / pi；默认按配置自动选择）"),
       matter_id: z.number().int().positive().optional().describe("关联事项 ID（省略时自动继承当前对话绑定的 matter_id）"),
-      permission: z.enum(["strict", "workspace-auto"]).optional().describe("可选任务权限策略；不填沿用节点默认策略，绝不主动放宽"),
+      permission: z.enum(["strict", "workspace-auto"]).optional().describe("可选任务权限策略；不填沿用设置页「任务 Worker 默认权限」（默认 workspace-auto）。需要逐条过卡时填 strict；绝不主动填 workspace-auto 越过用户在设置页选的 strict"),
       specialist: z.string().trim().min(1).max(64).optional().describe("可选：点将已启用的专项幕僚 ID（如 compliance-auditor），自动注入角色规范、只读约束、默认执行器与 MCP 白名单"),
       parent_id: z.string().trim().min(1).max(100).optional().describe("可选：父任务 ID（建立任务树层级，子任务自动继承父任务依赖）"),
       depends_on: z.array(TaskDep).max(50).optional().describe("可选：前置依赖列表 [{task_id, require_done}]；require_done=false 在上游进 in_review 时即可解锁"),

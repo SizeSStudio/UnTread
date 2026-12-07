@@ -179,10 +179,28 @@ test("#116 models.yaml executors parses, defaults to auto, rejects unknown value
   assert.deepEqual(widening("models.yaml", { harness: { kind: "agy-acp" } }, { harness: { kind: "agy-acp" }, executors: { worker: "agy", lens: "agy" } }), []);
   const h = tempHome("cfg116");
   useConfigDir(h.config);
-  assert.deepEqual(executorsConf(), { worker: "auto", lens: "auto" });
+  assert.deepEqual(executorsConf(), { worker: "auto", lens: "auto", worker_permission: "workspace-auto" });
   writeFileSync(join(h.config, "models.yaml"), "harness:\n  kind: agy-acp\nexecutors:\n  worker: codex\n  lens: agy\n");
   loadAll();
-  assert.deepEqual(executorsConf(), { worker: "codex", lens: "agy" });
+  assert.deepEqual(executorsConf(), { worker: "codex", lens: "agy", worker_permission: "workspace-auto" });
+  useConfigDir(undefined);
+});
+
+test("#295 executors.worker_permission: workspace-auto by default, strict selectable, unknown refused; strict → auto is a widening", () => {
+  assert.equal(DEFAULTS.models.executors.worker_permission, "workspace-auto");
+  assert.equal(parseConfig("models.yaml", { harness: { kind: "agy-acp" }, executors: { worker_permission: "strict" } }).success, true);
+  assert.equal(parseConfig("models.yaml", { harness: { kind: "agy-acp" }, executors: { worker_permission: "workspace-auto" } }).success, true);
+  assert.equal(parseConfig("models.yaml", { harness: { kind: "agy-acp" }, executors: { worker_permission: "turbo" } }).success, false);
+  const w = (b: unknown, a: unknown) => widening("models.yaml", b, a);
+  assert.equal(w({ executors: { worker_permission: "strict" } }, { executors: { worker_permission: "workspace-auto" } }).length, 1);
+  assert.equal(w({ executors: { worker_permission: "strict" } }, {}).length, 1, "dropping strict falls back to the default, which is wider");
+  assert.equal(w({}, { executors: { worker_permission: "strict" } }).length, 0, "tightening is never a widening");
+  assert.equal(w({}, { executors: { worker_permission: "workspace-auto" } }).length, 0, "writing the default down is not a widening");
+  const h = tempHome("cfg295");
+  useConfigDir(h.config);
+  writeFileSync(join(h.config, "models.yaml"), "harness:\n  kind: agy-acp\nexecutors:\n  worker_permission: strict\n");
+  loadAll();
+  assert.equal(executorsConf().worker_permission, "strict");
   useConfigDir(undefined);
 });
 

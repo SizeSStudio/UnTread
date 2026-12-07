@@ -552,6 +552,37 @@ test("client decide on an ask card: answers ride through choose() to the node; a
   assert.equal(s.fake.sent(/permissions\/perm-9$/)[0]!.body.option_id, "reject_once");
 });
 
+test("#295 a bare 批准 from the web card on a task's glance reaches the node as allow_once and the worker goes on", async () => {
+  const s = await setup();
+  await s.fake.hello();
+  const id = await s.started();
+  const opts = [{ id: "allow_once", label: "允许本次", kind: "allow_once" }, { id: "allow_task", label: "本任务允许同类", kind: "allow_task" }, { id: "reject_once", label: "拒绝", kind: "reject_once" }];
+  const g = await s.fake.post("/node/v1/permissions", { task_id: id, attempt: 1, request_id: "perm-295", title: "find kb", detail: { command: "find kb -name '*.md'" }, options: opts });
+  const gid = (g.body as any).approval_id as number;
+  const gv = s.db.one<any>("SELECT draft_version FROM approvals WHERE id = ?", gid)!.draft_version ?? 1;
+  const r = await s.api.dispatch({ t: "req", id: 3, method: "POST", path: `/api/v1/approvals/${gid}/decide`, client_op_id: "op-decide-0295",
+    body: { action: "approve", draft_version: gv } } as Req, s.cli);
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  await s.engine.idle();
+  assert.equal(s.db.one<any>("SELECT status FROM approvals WHERE id = ?", gid)!.status, "approved");
+  assert.equal(s.fake.sent(/permissions\/perm-295$/)[0]!.body.option_id, "allow_once", "not the task-wide rule");
+});
+
+test("#295 the worker's policy: settings default workspace-auto, a task's own choice wins, settings strict applies to the next open", async () => {
+  const s = await setup();
+  await s.fake.hello();
+  const opens = () => s.fake.sent(/POST \/node\/v1\/sessions$/).map((g) => g.body);
+  const t1 = await s.started("默认策略");
+  assert.equal(opens().at(-1).task_id, t1);
+  assert.equal(opens().at(-1).permission, "workspace-auto", "no policy given → the settings default");
+  await s.started("显式全部过卡", { permission: "strict" });
+  assert.equal(opens().at(-1).permission, "strict");
+  const s2 = await setup({ "models.yaml": "harness:\n  kind: agy-acp\nexecutors:\n  worker_permission: strict\n" });
+  await s2.fake.hello();
+  await s2.started("设置页选了全部过卡");
+  assert.equal(s2.fake.sent(/POST \/node\/v1\/sessions$/).at(-1)!.body.permission, "strict");
+});
+
 test("#116 executor routing: default worker, per-task override, fallback, agent_probes exposure & unavailable reasons", async () => {
   const s = await setup({
     "models.yaml": "harness:\n  kind: agy-acp\nexecutors:\n  worker: auto\n  lens: auto\n",

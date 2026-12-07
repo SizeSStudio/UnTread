@@ -316,7 +316,9 @@ export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSes
       refs: [`task:${id}`],
     });
   }
-  const perm = specialist?.readonly ? "strict" : permissionOf(db, id);
+  // #295: a task started without a policy gets the settings default (models.executors.worker_permission), read at each
+  // open so a switch in settings applies to the next attempt; a readonly specialist is always strict
+  const perm = specialist?.readonly ? "strict" : permissionOf(db, id) ?? executorsConf().worker_permission;
   const req: SessionOpen = {
     task_id: id, attempt, agent, cwd, prompt: redact(prompt), ...(t.mode ? { mode: String(t.mode) } : {}),
     ...(perm ? { permission: perm } : {}),

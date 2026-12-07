@@ -2,6 +2,13 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### 节点授权卡「批准通过」不再报错卡死；本地任务 Worker 默认 `workspace-auto`（#295，2026-12-07）
+更新 §办3.3（`docs/design/01-do.md`「任务的权限策略」）：
+- **缘由**：web 审批卡对「看一眼 · 节点授权」卡发裸 `approve` / `reject`，hub 只认 `answer + option_id`，返回 400，派出的 worker 永远等卡；工作区内只读的 `find` 也逐条弹卡。用户要本地 worker 默认像 turbo 那样放手（工作区内只读、常规读写、测试构建放行，只拦红线与高危操作）。
+- **改动**：
+  - **审批**：`choose()`（`hub/src/approvals.ts`）对 glance / ask 的裸 approve / reject 映射到卡上同方向的一次性选项（`allow_once` / `reject_once` 优先，不会一键给出 always 或本任务同类）；带了 `option_id` 的要与动作同向；只有问题的 ask 不能只点批准。web 卡（`ApprovalCard`、`WaitingTriageModal`）改用 `clients/shared` 的 `nodeDecision()` 直接发 `answer + option_id`。协议只在注释里补了这条，不加字段。
+  - **权限**（用户放宽）：`models.yaml` `executors.worker_permission`（`workspace-auto` 默认 / `strict`），设置页「执行器路由」里可见可切；`strict` → `workspace-auto` 进 widening。hub 开 session 时没有任务自带的策略就用它；`node.yaml` 设 `strict` 成为本机上限（hub 放不宽）；老 hub 什么都不发时节点仍按 `strict`（失败即收紧）。`workspace-auto` 的放行与拦截清单不变（`node/src/adapters/policy.ts`），密钥、`review_patterns`、四条红线照旧。
+
 ### 镜头深度解读回退链（回环 Ollama / 脱敏云端 opt-in）、例行看法开箱可用、镜像口吻/功课与事项起局/事收接口（#282，2026-12-06）
 更新 §参3（`docs/design/03-cross.md`）：
 - **缘由**：没有本机断网执行器在线时，定时例行看法（`lens_day` / `lens_week` / `lens_month`）长期卡在 `queued`；同时希望在守住 §参3 / §读5.1 零静默放宽底线的前提下，支持本机回环 Ollama 深度解读，以及经用户明确二次确认后的脱敏抽象盘面主模型深度综合，并补齐初识镜像的口吻/功课建议与事项起局/事收闭环接口。

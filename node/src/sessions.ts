@@ -44,12 +44,25 @@ export interface Sess {
   chain: Promise<void>;
 }
 
+/**
+ * #295: the policy a worker session runs with — node.yaml strict wins (the hub now always sends its settings default,
+ * workspace-auto, so without this cap a strict node would be widened), else the hub's, else node.yaml, else strict
+ * (an older hub that sends none: fail closed, as before).
+ */
+export function workerPermission(fromHub: "strict" | "workspace-auto" | undefined, local: "strict" | "workspace-auto" | undefined): "strict" | "workspace-auto" {
+  if (local === "strict") return "strict";
+  return fromHub ?? local ?? "strict";
+}
+
 export interface SessionDeps {
   stateDir: string;
   agents: Found[];
   /** where commands run when the hub names no directory */
   defaultCwd: string;
-  /** #94: node.yaml worker_permission, for sessions the hub opens without one; absent = strict */
+  /**
+   * #94 / #295: node.yaml worker_permission. strict is this machine's cap (the hub can't widen it); workspace-auto or
+   * absent leaves it to the hub's choice (its settings default is workspace-auto); nothing from either = strict.
+   */
   workerPermission?: "strict" | "workspace-auto";
   /** the `sbot-node mcp` program, as an agent starts it */
   mcpCommand: { command: string; args: string[]; ctl: string };
@@ -214,7 +227,7 @@ export class Sessions {
       env,
       ...(s.mode ? { mode: s.mode } : {}),
       ...(s.offline ? { offline: true } : {}),
-      permission: s.permission ?? this.#d.workerPermission ?? "strict",
+      permission: workerPermission(s.permission, this.#d.workerPermission),
       ...(resolvedMcp.length ? { externalMcp: resolvedMcp } : {}),
       ...(s.mcpConflictPolicy ? { mcpConflictPolicy: s.mcpConflictPolicy } : {}),
       ...(s.injectUntreadMcp !== undefined ? { injectUntreadMcp: s.injectUntreadMcp } : {}),

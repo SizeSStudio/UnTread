@@ -93,6 +93,9 @@ export const DEFAULTS = {
     executors: {
       worker: "auto" as (typeof EXECUTOR_CHOICES)[number],
       lens: "auto" as (typeof EXECUTOR_CHOICES)[number],
+      // #295: the user chose workspace-auto as the local worker default (reads, edits and ordinary commands inside the
+      // task's directory run without a card; red lines and dangerous ops still ask). strict stays one switch away.
+      worker_permission: "workspace-auto" as "strict" | "workspace-auto",
     },
     local_lens: {
       enabled: false,
@@ -184,6 +187,7 @@ export const SCHEMAS: Record<string, z.ZodType> = {
     executors: z.object({
       worker: z.enum(EXECUTOR_CHOICES).optional(),
       lens: z.enum(EXECUTOR_CHOICES).optional(),
+      worker_permission: z.enum(["strict", "workspace-auto"]).optional(),
     }).passthrough().optional(),
     local_lens: z.object({
       enabled: z.boolean().optional(),

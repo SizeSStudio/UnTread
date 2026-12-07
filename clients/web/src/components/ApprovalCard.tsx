@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent } from 'react'
 import type { Approval } from '../../../../protocol/api/entities.ts'
-import { answersOf, detailOf, pick, type Picks, type Question } from '../../../shared/src/chat/permission.ts'
+import { answersOf, detailOf, nodeDecision, pick, type Picks, type Question } from '../../../shared/src/chat/permission.ts'
 import { actions, conn, store, useConn } from '../conn/client.ts'
 import { pullBlob } from '../../../shared/src/html/pull.ts'
 import { isComposingKey } from '../../../shared/src/render/ime.ts'
@@ -297,6 +297,7 @@ export function ApprovalCard({
   }, [a.draft, a.draft_version, editing])
 
   const isAsk = a.kind === 'ask' && detail.questions.length > 0
+  const isNodeCard = a.kind === 'glance' || a.kind === 'ask'
   const askAnswers = useMemo(() => (isAsk ? answersOf(detail.questions, picks) : null), [isAsk, detail.questions, picks])
   const parsedDiff = useMemo(() => (detail.diff ? splitDiff(detail.diff) : null), [detail.diff])
 
@@ -419,7 +420,8 @@ export function ApprovalCard({
       }
       return r.ok
     }
-    const r = await actions.decide(a, seenVersion, { action: 'approve' })
+    // #295: a node card (看一眼 / 问我) is decided by one of its own options, not a bare approve
+    const r = await actions.decide(a, seenVersion, (isNodeCard && nodeDecision(a.options, 'approve')) || { action: 'approve' })
     if (r.ok) {
       setMode('none')
       toast.success(view.isSend ? (sendBlock ? '已批准，待授权后自动发出' : '已批准，正在对外发送…') : '已批准')
@@ -503,7 +505,8 @@ export function ApprovalCard({
   const handleReject = async () => {
     // Enter in the note field bypasses the disabled button: never send a second decision.
     if (busy) return
-    const r = await actions.decide(a, seenVersion, { action: 'reject', ...(note.trim() ? { note: note.trim() } : {}) })
+    const how = (isNodeCard && nodeDecision(a.options, 'reject')) || { action: 'reject' as const }
+    const r = await actions.decide(a, seenVersion, { ...how, ...(note.trim() ? { note: note.trim() } : {}) })
     if (r.ok) {
       setNote('')
       setMode('none')

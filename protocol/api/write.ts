@@ -124,6 +124,8 @@ export type RunStopRes = z.infer<typeof RunStopRes>;
  *   send | plan | proposal | rollback: action approve | reject (send: approve sends exactly the current draft)
  *   glance: action answer + option_id (one of the agent's options; its kind says approved or rejected)
  *   ask:    action answer + option_id, or + text (a free answer)
+ *   glance | ask, a bare approve | reject (#295): the card's one-time option that way (allow_once / reject_once first);
+ *           an option_id sent with it must go the same way. An ask with no option to approve still needs an answer.
  * `note`: why, on a reject (goes back to the lane that asked).
  */
 export const DecideReq = z.object({

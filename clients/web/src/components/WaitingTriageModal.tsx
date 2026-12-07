@@ -3,6 +3,7 @@
 import { ChevronLeft, ChevronRight, Inbox } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { isComposingKey } from '../../../shared/src/render/ime.ts'
+import { nodeDecision } from '../../../shared/src/chat/permission.ts'
 import { actions, store } from '../conn/client.ts'
 import {
   isApprovalDraftStale,
@@ -202,7 +203,8 @@ export function WaitingTriageModal({
           triggerSettledBeat(current, '已确认处理', 'ok')
         }
       } else {
-        const r = await actions.decide(a, seenVer, { action: 'approve' })
+        // #295: a 看一眼 card is decided by one of its own options, not a bare approve
+        const r = await actions.decide(a, seenVer, (a.kind === 'glance' && nodeDecision(a.options, 'approve')) || { action: 'approve' })
         if (r.ok) {
           const label = view.isSend ? '已批准并排队发送' : '已批准'
           toast.success(label)
@@ -221,8 +223,9 @@ export function WaitingTriageModal({
     setBusy(true)
     try {
       const clean = rejectNote.trim()
+      const how = ((a.kind === 'glance' || a.kind === 'ask') && nodeDecision(a.options, 'reject')) || { action: 'reject' as const }
       const r = await actions.decide(a, a.draft_version, {
-        action: 'reject',
+        ...how,
         ...(clean ? { note: clean } : {}),
       })
       if (r.ok) {
