@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
 import {
   browseTarget,
+  formatLifecyclePrefix,
   getDocumentOutline,
   getEntityEvidenceBundle,
   getOverview,
@@ -30,13 +31,20 @@ export interface KbToolDefinition {
 export const KB_TOOL_DEFINITIONS: KbToolDefinition[] = [
   {
     name: "kb_overview",
-    description: "L0 总览（约 1k tokens）：先看全部域、本地项目仓库与人物实体统计，不加载全文，极大节省 token。",
+    description: "L0 总览（约 1k tokens）：先看全部域、本地项目仓库与人物实体统计（默认仅统计现行 canonical 原件），不加载全文，极大节省 token。",
     annotations: READ_HINT,
-    inputSchema: { type: "object", properties: {} },
+    inputSchema: {
+      type: "object",
+      properties: {
+        include_legacy: { type: "boolean", description: "可选：是否包含历史归档 legacy（默认 false）" },
+        include_superseded: { type: "boolean", description: "可选：是否包含被替代旧版 superseded（默认 false）" },
+        include_drafts: { type: "boolean", description: "可选：是否包含草稿 draft（默认 false）" },
+      },
+    },
   },
   {
     name: "kb_recent",
-    description: "按时间倒序看最近 N 天本地新增/修改的知识文档（含并行 AI 产出报告、仓库文档、办公原件、在线文档/PR 与会话摘要）。",
+    description: "按时间倒序看最近 N 天本地新增/修改的知识文档（默认仅返回现行 canonical 原件）。",
     annotations: READ_HINT,
     inputSchema: {
       type: "object",
@@ -49,13 +57,16 @@ export const KB_TOOL_DEFINITIONS: KbToolDefinition[] = [
         domain: { type: "string", description: "可选：限定域" },
         entity_id: { type: "string", description: "可选：限定实体 ID" },
         scope: { type: "string", description: "可选权限域收窄：owner | non_sensitive | work_only" },
+        include_legacy: { type: "boolean", description: "可选：是否包含历史归档 legacy（默认 false）" },
+        include_superseded: { type: "boolean", description: "可选：是否包含被替代旧版 superseded（默认 false）" },
+        include_drafts: { type: "boolean", description: "可选：是否包含草稿 draft（默认 false）" },
         limit: { type: "number", description: "条数，默认 20" },
       },
     },
   },
   {
     name: "kb_timeline",
-    description: "按时间倒序查全局只追加事件与决策时间线（含决策线索、Git 提交、PR 合并、多路 Agent 会话与人工核验记录）。",
+    description: "按时间倒序查全局只追加事件与决策时间线（默认排除指向 legacy/superseded/draft 原件的事件）。",
     annotations: READ_HINT,
     inputSchema: {
       type: "object",
@@ -66,23 +77,31 @@ export const KB_TOOL_DEFINITIONS: KbToolDefinition[] = [
         entity_id: { type: "string", description: "可选：限定实体 ID" },
         decisions_only: { type: "boolean", description: "是否仅看决策事件" },
         query: { type: "string", description: "关键词筛选" },
+        include_legacy: { type: "boolean", description: "可选：是否包含历史归档 legacy（默认 false）" },
+        include_superseded: { type: "boolean", description: "可选：是否包含被替代旧版 superseded（默认 false）" },
+        include_drafts: { type: "boolean", description: "可选：是否包含草稿 draft（默认 false）" },
         limit: { type: "number", description: "条数，默认 40" },
       },
     },
   },
   {
     name: "kb_browse",
-    description: "L1 浏览某一个域或实体（如 ent:repo:app、work:main），返回其联邦原件列表、近期事件、主张和隔离视角。",
+    description: "L1 浏览某一个域或实体（如 ent:repo:app、work:main），返回其现行权威原件列表、近期事件、主张和隔离视角。",
     annotations: READ_HINT,
     inputSchema: {
       type: "object",
-      properties: { target: { type: "string", description: "实体 ID、名称或域名" } },
+      properties: {
+        target: { type: "string", description: "实体 ID、名称或域名" },
+        include_legacy: { type: "boolean", description: "可选：是否包含历史归档 legacy（默认 false）" },
+        include_superseded: { type: "boolean", description: "可选：是否包含被替代旧版 superseded（默认 false）" },
+        include_drafts: { type: "boolean", description: "可选：是否包含草稿 draft（默认 false）" },
+      },
       required: ["target"],
     },
   },
   {
     name: "kb_search",
-    description: "省 Token 双通道 RRF + 软域加权检索：支持同义词扩展、隐私域闸门、返回最相关章节摘要、完整度说明与 1 跳图谱关联。",
+    description: "省 Token 双通道 RRF + 软域加权检索：默认硬排除 legacy/superseded/draft，支持同义词扩展、隐私域闸门、返回最相关章节摘要、完整度说明与 1 跳图谱关联。",
     annotations: READ_HINT,
     inputSchema: {
       type: "object",
@@ -91,6 +110,9 @@ export const KB_TOOL_DEFINITIONS: KbToolDefinition[] = [
         domain: { type: "string", description: "可选，限定域" },
         entity_id: { type: "string", description: "可选，限定实体 ID" },
         scope: { type: "string", description: "可选权限域收窄：owner | non_sensitive | work_only" },
+        include_legacy: { type: "boolean", description: "可选：是否包含历史归档 legacy（默认 false）" },
+        include_superseded: { type: "boolean", description: "可选：是否包含被替代旧版 superseded（默认 false）" },
+        include_drafts: { type: "boolean", description: "可选：是否包含草稿 draft（默认 false）" },
         limit: { type: "number", description: "返回篇数，默认 8" },
       },
       required: ["query"],
@@ -118,7 +140,7 @@ export const KB_TOOL_DEFINITIONS: KbToolDefinition[] = [
   },
   {
     name: "kb_claims",
-    description: "查时态与认识论主张（明确区分 ACTIVE 现行决定 vs REJECTED / SUPERSEDED / DISPUTED 历史演化）。",
+    description: "查时态与认识论主张（默认仅含现行 canonical 原件的主张，明确区分 ACTIVE 现行决定 vs REJECTED / SUPERSEDED / DISPUTED 历史演化）。",
     annotations: READ_HINT,
     inputSchema: {
       type: "object",
@@ -126,6 +148,9 @@ export const KB_TOOL_DEFINITIONS: KbToolDefinition[] = [
         topic: { type: "string" },
         status: { type: "string", description: "可选：active | disputed | superseded | rejected | hypothesis" },
         include_rejected: { type: "boolean" },
+        include_legacy: { type: "boolean", description: "可选：是否包含历史归档 legacy 原件的主张（默认 false）" },
+        include_superseded: { type: "boolean", description: "可选：是否包含被替代旧版 superseded 原件的主张（默认 false）" },
+        include_drafts: { type: "boolean", description: "可选：是否包含草稿 draft 原件的主张（默认 false）" },
         entity_id: { type: "string", description: "可选：限定实体 ID" },
       },
       required: ["topic"],
@@ -235,6 +260,19 @@ function numArg(args: Record<string, unknown>, key: string): number | undefined 
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
 
+function boolArg(args: Record<string, unknown>, key: string): boolean {
+  const v = args[key];
+  return v === true || v === 1 || v === "true" || v === "1";
+}
+
+function lifecycleArgs(args: Record<string, unknown>) {
+  return {
+    includeLegacy: boolArg(args, "include_legacy"),
+    includeSuperseded: boolArg(args, "include_superseded"),
+    includeDrafts: boolArg(args, "include_drafts"),
+  };
+}
+
 export function isKbToolName(name: string): name is KbToolName {
   return (KB_TOOLS as readonly string[]).includes(name);
 }
@@ -267,8 +305,9 @@ export function dispatchKbTool(
   let rows: Record<string, unknown>[] | undefined;
 
   try {
+    const life = lifecycleArgs(args);
     if (tool === "kb_overview") {
-      const ov = getOverview(db, scope, opts.domainLabels);
+      const ov = getOverview(db, scope, opts.domainLabels, life);
       text = `${ov.markdown}\n\n---\n权限域: \`${scope}\` · L0 约 ${ov.estTokens} tokens（相对扁平目录 ${ov.flatIndexEstTokens} tokens 省 ${ov.savingsPct}%）`;
       hitCount = ov.domains.length;
       returnedTokens = ov.estTokens;
@@ -282,6 +321,7 @@ export function dispatchKbTool(
         entityId: strArg(args, "entity_id"),
         limit: numArg(args, "limit") ?? 20,
         scope,
+        ...life,
       });
       if (wantRows) rows = rec.rows as unknown as Record<string, unknown>[];
       text = `${rec.markdown}\n\n---\n权限域: \`${scope}\` · 约 ${rec.estTokens} tokens`;
@@ -301,6 +341,7 @@ export function dispatchKbTool(
         q: strArg(args, "query") ?? strArg(args, "q"),
         limit: numArg(args, "limit") ?? 40,
         scope,
+        ...life,
       });
       if (wantRows) rows = tl.items as unknown as Record<string, unknown>[];
       text = `${tl.markdown}\n\n---\n权限域: \`${scope}\` · 约 ${tl.estTokens} tokens`;
@@ -311,7 +352,7 @@ export function dispatchKbTool(
       isZeroHit = tl.items.length === 0;
     } else if (tool === "kb_browse") {
       const target = String(args.target ?? "");
-      const b = browseTarget(db, target, scope);
+      const b = browseTarget(db, target, scope, life);
       text = `${b.markdown}\n\n---\n权限域: \`${scope}\` · L1 约 ${b.estTokens} tokens`;
       hitCount = b.artifacts.length;
       returnedTokens = b.estTokens;
@@ -324,6 +365,7 @@ export function dispatchKbTool(
         entityId: strArg(args, "entity_id"),
         limit: numArg(args, "limit") ?? 8,
         scope,
+        ...life,
       });
       const lines = [
         `状态: ${r.completeness} | 权限域: ${scope} | 耗时 ${r.elapsedMs}ms | 返回 ~${r.returnedTokens} tokens (整文需 ~${r.fullDocsTokens} tokens)`,
@@ -332,7 +374,7 @@ export function dispatchKbTool(
         "",
         ...r.hits.map(
           (h, i) =>
-            `${i + 1}. [${h.domain}/${h.category}/${h.kind}] **${h.title}** (\`${h.artifact_id}\` chunk#${h.chunk_id})\n   节: ${h.heading}\n   摘: ${h.snippet}`,
+            `${i + 1}. ${formatLifecyclePrefix(h.lifecycle_status, h.canonical_title, h.superseded_by)}[${h.domain}/${h.category}/${h.kind}] **${h.title}** (\`${h.artifact_id}\` chunk#${h.chunk_id})\n   节: ${h.heading}\n   摘: ${h.snippet}`,
         ),
         r.relatedNodes.length
           ? `\n1跳图谱关联: ${r.relatedNodes.map((n) => `${n.title} (\`${n.id}\`)`).join(" · ")}`
@@ -368,6 +410,7 @@ export function dispatchKbTool(
         entityId: strArg(args, "entity_id"),
         limit: numArg(args, "limit"),
         scope,
+        ...life,
       });
       if (wantRows) rows = cs as unknown as Record<string, unknown>[];
       text = cs.length
@@ -485,6 +528,35 @@ export function getKbStatus(db: DatabaseSync): KbStatus {
     const claims = count("claims");
     const events = count("events");
     const views = count("views");
+    let canonical_artifacts: number | undefined;
+    let inbox_pending: number | undefined;
+    let vault_ready: boolean | undefined;
+    try {
+      canonical_artifacts = Number(
+        (
+          db
+            .prepare("SELECT COUNT(*) AS n FROM artifacts WHERE lifecycle_status = 'canonical'")
+            .get() as unknown as CountRow | undefined
+        )?.n ?? 0,
+      );
+      inbox_pending = Number(
+        (
+          db
+            .prepare("SELECT COUNT(*) AS n FROM artifacts WHERE inbox_state = 'pending'")
+            .get() as unknown as CountRow | undefined
+        )?.n ?? 0,
+      );
+      vault_ready =
+        Number(
+          (
+            db
+              .prepare("SELECT EXISTS(SELECT 1 FROM artifacts WHERE vault_status = 'stored') AS n")
+              .get() as unknown as CountRow | undefined
+          )?.n ?? 0,
+        ) === 1;
+    } catch {
+      // Pre-Wave-1 schema without curation/vault columns
+    }
     return {
       ready: artifacts > 0 || entities > 0,
       version: KB_VERSION,
@@ -495,6 +567,9 @@ export function getKbStatus(db: DatabaseSync): KbStatus {
       views,
       lastIngestAt,
       tools: [...KB_TOOLS],
+      ...(canonical_artifacts !== undefined ? { canonical_artifacts } : {}),
+      ...(inbox_pending !== undefined ? { inbox_pending } : {}),
+      ...(vault_ready !== undefined ? { vault_ready } : {}),
     };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);

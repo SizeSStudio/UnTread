@@ -5,7 +5,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, s
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { KbApplyL3Res, KbCapability, KbQueryRes } from "../../protocol/node/kb.ts";
+import { KbApplyL3Res, KbApplyMetaRes, KbCapability, KbQueryRes } from "../../protocol/node/kb.ts";
 import { compactDb, openKb, recoverDb } from "../../kb/src/index.ts";
 import { DocMetaError } from "../../kb/src/curation/override.ts";
 import { cjkTokenize } from "../../kb/src/tokenize.ts";
@@ -460,7 +460,7 @@ test("POST /node/v1/kb/apply-meta & apply-l3 are wired on local node over hub.so
   const cfgPath = createSyntheticKb(kbRoot);
   const s = await bootNode(cfgPath);
   try {
-    // apply-l3 passes schema validation and hits local node handler (Wave 1-0 stub returns skipped_stale: 1)
+    // apply-l3 passes schema validation and hits local node handler (stale sha skipped cleanly)
     const rL3 = await s.hub.request("POST", "/node/v1/kb/apply-l3", {
       items: [{
         artifact_id: "art:work:nimbus",
@@ -479,16 +479,20 @@ test("POST /node/v1/kb/apply-meta & apply-l3 are wired on local node over hub.so
     const l3Body = KbApplyL3Res.parse(rL3.body);
     assert.equal(l3Body.ok, true);
 
-    // apply-meta validates body (400 on bad payload) and reaches local node handler (Wave 1-0 stub throws 501)
+    // apply-meta validates body (400 on bad payload) and applies pin_canonical via local node handler
     const rBadMeta = await s.hub.request("POST", "/node/v1/kb/apply-meta", { artifact_id: "" });
     assert.equal(rBadMeta.status, 400);
 
-    const rStubMeta = await s.hub.request("POST", "/node/v1/kb/apply-meta", {
+    const rMeta = await s.hub.request("POST", "/node/v1/kb/apply-meta", {
       artifact_id: "art:work:nimbus",
       pin_canonical: true,
     });
-    assert.equal(rStubMeta.status, 501);
-    assert.equal((rStubMeta.body as { code?: string }).code, "not_implemented");
+    assert.equal(rMeta.status, 200);
+    const metaBody = KbApplyMetaRes.parse(rMeta.body);
+    assert.equal(metaBody.ok, true);
+    assert.equal(metaBody.doc.id, "art:work:nimbus");
+    assert.equal(metaBody.doc.pin_canonical, true);
+    assert.equal(metaBody.doc.lifecycle_status, "canonical");
   } finally {
     await s.end();
     rmSync(kbRoot, { recursive: true, force: true });
