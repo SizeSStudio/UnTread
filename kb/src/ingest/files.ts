@@ -1,11 +1,22 @@
 // Queued files: Phase 1 extracts changed binaries asynchronously (outside any SQLite tx) and preloads text files;
-// Phase 2 indexes everything inside one unbroken transaction with capped OCR retries and exponential backoff.
-import { readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+// Phase 2 indexes everything inside one unbroken transaction with capped OCR retries, Vault backfill, L3 preservation,
+// and size-tiered partial indexing (<=2 MB full text / >2 MB 64 KB preview / >64 MiB archived-only / >500 MiB metadata-only).
+import { closeSync, openSync, readFileSync, readSync } from "node:fs";
+import { open, readFile } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { isCatchAllOrNull } from "../curation/ingest-hook.ts";
 import { domainDefaultSensitivity } from "../db.ts";
 import { safeJsonStringArray } from "../query.ts";
-import type { ArtifactKind, DocCategory, KbConfig } from "../types.ts";
+import type {
+  ArtifactKind,
+  ClassificationSource,
+  DocCategory,
+  DocClass,
+  InboxState,
+  KbConfig,
+} from "../types.ts";
+import { mimeForExt } from "../vault/archive.ts";
+import { MAX_ORIGINAL_BYTES } from "../vault/types.ts";
 import type { IngestContext } from "./context.ts";
 import { batchExtractPythonAsync, type ExtractedDoc, gz, ungz } from "./parse-binary.ts";
 import { extractMdMeta } from "./parse-text.ts";
@@ -15,6 +26,41 @@ import { applyHumanOverride, upsertArtifactFull } from "./writer.ts";
 
 export const DEFAULT_OCR_MAX_ATTEMPTS = 3;
 export const DEFAULT_OCR_RETRY_BACKOFF_MS = [60_000, 300_000, 1_800_000] as const;
+export const MAX_TEXT_PARSE_BYTES = 2_000_000;
+export const MAX_TEXT_PREVIEW_BYTES = 65_536; // 64 KiB preview for >2 MB text/CSV files
+export const MAX_BINARY_EXTRACT_BYTES = 64 * 1024 * 1024; // 64 MiB ceiling for Python extraction
+
+async function readPrefixUtf8Async(uri: string, maxBytes: number): Promise<string> {
+  const fh = await open(uri, "r");
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    let filled = 0;
+    while (filled < maxBytes) {
+      const r = await fh.read(buf, filled, maxBytes - filled, filled);
+      if (r.bytesRead === 0) break;
+      filled += r.bytesRead;
+    }
+    return buf.subarray(0, filled).toString("utf8");
+  } finally {
+    await fh.close();
+  }
+}
+
+function readPrefixUtf8Sync(uri: string, maxBytes: number): string {
+  const fd = openSync(uri, "r");
+  try {
+    const buf = Buffer.allocUnsafe(maxBytes);
+    let filled = 0;
+    while (filled < maxBytes) {
+      const n = readSync(fd, buf, filled, maxBytes - filled, filled);
+      if (n <= 0) break;
+      filled += n;
+    }
+    return buf.subarray(0, filled).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
+}
 
 export function parseOcrAttempts(parseNote: string): number {
   const m = /\bocr_attempts=(\d+)\b/i.exec(parseNote);
@@ -103,13 +149,17 @@ export async function prepareFilePayloads(
   shouldAbort?: () => boolean,
 ): Promise<PreparedFilePayloads> {
   const maxOcrAttempts = Math.max(1, opts.ocrMaxAttempts ?? DEFAULT_OCR_MAX_ATTEMPTS);
+  const vaultEnabled = Boolean(opts.blobStore || cfg.vault);
+  const maxVaultBytes = cfg.vault?.maxOriginalBytes ?? MAX_ORIGINAL_BYTES;
+  const effectiveMax = vaultEnabled ? Math.max(cfg.maxFileBytes, maxVaultBytes) : cfg.maxFileBytes;
 
   const seenUris = new Set<string>();
   const binaryToExtract: string[] = [];
-  const textToLoad: string[] = [];
+  const textToLoad: Array<{ uri: string; previewOnly: boolean }> = [];
 
   for (const c of candidates) {
-    if (seenUris.has(c.uri) || c.bytes <= 0 || c.bytes > cfg.maxFileBytes) continue;
+    if (seenUris.has(c.uri) || c.bytes <= 0) continue;
+    if (!vaultEnabled && c.bytes > effectiveMax) continue;
     seenUris.add(c.uri);
 
     const prev = existingById.get(c.id);
@@ -132,7 +182,7 @@ export async function prepareFilePayloads(
       Boolean(prev && prev.mtime === c.mtime && prev.bytes === c.bytes && prev.uri === c.uri);
 
     if (BINARY_OR_HTML.has(c.ext)) {
-      if (unchangedByStat) continue;
+      if (unchangedByStat || c.bytes > MAX_BINARY_EXTRACT_BYTES || c.bytes > effectiveMax) continue;
       const hit = lookupCache(c.uri);
       const hitText = hit ? ungz(hit) : "";
       const hitRetryOcr = hit
@@ -153,7 +203,9 @@ export async function prepareFilePayloads(
       );
       if (!cacheValid) binaryToExtract.push(c.uri);
     } else if (TEXT_EXTS.has(c.ext)) {
-      if (!unchangedByStat && c.bytes <= 2_000_000) textToLoad.push(c.uri);
+      if (!unchangedByStat) {
+        textToLoad.push({ uri: c.uri, previewOnly: c.bytes > MAX_TEXT_PARSE_BYTES });
+      }
     }
   }
 
@@ -171,9 +223,12 @@ export async function prepareFilePayloads(
   const readWorker = async () => {
     while (nextIdx < textToLoad.length) {
       if (shouldAbort?.()) return;
-      const uri = textToLoad[nextIdx++]!;
+      const job = textToLoad[nextIdx++]!;
       try {
-        preloadedText.set(uri, await readFile(uri, "utf8"));
+        const content = job.previewOnly
+          ? await readPrefixUtf8Async(job.uri, MAX_TEXT_PREVIEW_BYTES)
+          : await readFile(job.uri, "utf8");
+        preloadedText.set(job.uri, content);
       } catch {
         // ignore unreadable/vanished file
       }
@@ -198,6 +253,33 @@ export function indexPendingFiles(ctx: IngestContext, prepared?: PreparedFilePay
   for (const pf of pendingFiles) {
     const prev = existingById.get(pf.id);
     const resolved = applyHumanOverride(ctx, pf.id, pf.domain, pf.entityId);
+    const directOv = ctx.overrides.get(`doc:${pf.id}`) || ctx.overrides.get(`artifact:${pf.id}`);
+    const hasL1EntityOverride = Boolean(directOv && (directOv.reassign_entity || directOv.reassign_domain));
+    const preserveL3OnSkip = Boolean(
+      prev &&
+        prev.classification_source === "l3_llm" &&
+        isCatchAllOrNull(resolved.entityId, ctx.cfg) &&
+        !hasL1EntityOverride,
+    );
+    const entityDomainMatch = Boolean(
+      prev &&
+        (preserveL3OnSkip || (prev.domain === resolved.domain && prev.entity_id === resolved.entityId)),
+    );
+    const touchEntityId = preserveL3OnSkip && prev ? prev.entity_id : resolved.entityId;
+    const touchDomain = preserveL3OnSkip && prev ? prev.domain : resolved.domain;
+    const nextSens =
+      prev?.sensitivity === "private_self" ||
+      pf.domain === "study:personal" ||
+      resolved.domain === "study:personal" ||
+      touchDomain === "study:personal"
+        ? "private_self"
+        : domainDefaultSensitivity(touchDomain);
+    const vaultSatisfied =
+      !ctx.blobStore ||
+      Boolean(pf.skipVaultReason) ||
+      (prev?.vault_status === "stored" &&
+        (nextSens !== "private_self" || prev.blob_key.startsWith("personal/")));
+
     const retryOcr = prev
       ? shouldRetryOcr(
           {
@@ -218,14 +300,10 @@ export function indexPendingFiles(ctx: IngestContext, prepared?: PreparedFilePay
       prev.mtime === pf.mtime &&
       prev.bytes === pf.bytes &&
       prev.uri === pf.uri &&
-      prev.domain === resolved.domain &&
-      prev.entity_id === resolved.entityId
+      entityDomainMatch &&
+      vaultSatisfied
     ) {
-      const nextSens =
-        prev.sensitivity === "private_self" || pf.domain === "study:personal"
-          ? "private_self"
-          : domainDefaultSensitivity(resolved.domain);
-      touchSeen.run(runId, resolved.entityId, resolved.domain, nextSens, pf.id);
+      touchSeen.run(runId, touchEntityId, touchDomain, nextSens, pf.id);
       n.incrementalSkipped++;
     } else {
       changedFiles.push(pf);
@@ -238,6 +316,7 @@ export function indexPendingFiles(ctx: IngestContext, prepared?: PreparedFilePay
   >();
   for (const pf of changedFiles) {
     if (!BINARY_OR_HTML.has(pf.ext)) continue;
+    if (pf.skipVaultReason || pf.bytes > MAX_BINARY_EXTRACT_BYTES) continue;
     const hit = getCache.get(pf.uri) as unknown as ParseCacheRow | undefined;
     const hitText = hit ? ungz(hit) : "";
     const sameFileCache = Boolean(hit && Number(hit.mtime) === pf.mtime && Number(hit.bytes) === pf.bytes);
@@ -289,7 +368,7 @@ export function indexPendingFiles(ctx: IngestContext, prepared?: PreparedFilePay
 
     const ex = freshlyExtracted.get(pf.uri);
     if (!ex) {
-      // Routing changed on an already-indexed unchanged binary whose parse_cache entry was purged: reuse stored chunks without spawning.
+      // Routing or Vault backfill changed on an already-indexed unchanged binary whose parse_cache entry was purged: reuse stored chunks without spawning.
       if (samePrev && prev) {
         const chunkRows = getChunksTextByArt.all(prev.id) as unknown as { raw_text: string }[];
         const text = chunkRows.map((r) => r.raw_text).join("\n\n");
@@ -344,12 +423,55 @@ export function indexPendingFiles(ctx: IngestContext, prepared?: PreparedFilePay
 
   // 7. Index changed/new files
   for (const pf of changedFiles) {
+    const prev = existingById.get(pf.id);
+    const resolved = applyHumanOverride(ctx, pf.id, pf.domain, pf.entityId);
+    const directOv = ctx.overrides.get(`doc:${pf.id}`) || ctx.overrides.get(`artifact:${pf.id}`);
+    const hasL1EntityOverride = Boolean(directOv && (directOv.reassign_entity || directOv.reassign_domain));
+    const sameUnchangedFile = Boolean(
+      prev && prev.mtime === pf.mtime && prev.bytes === pf.bytes && prev.uri === pf.uri,
+    );
+    // Preserve prior L3 classification when re-indexing an unchanged file (e.g. Vault backfill transitioning blob_sha256 "" -> sha).
+    const preserveL3ForBackfill = Boolean(
+      sameUnchangedFile &&
+        prev &&
+        prev.classification_source === "l3_llm" &&
+        isCatchAllOrNull(resolved.entityId, ctx.cfg) &&
+        !hasL1EntityOverride,
+    );
+    const l3Fields =
+      preserveL3ForBackfill && prev
+        ? {
+            domain: prev.domain,
+            entityId: prev.entity_id,
+            docClass: prev.doc_class as DocClass,
+            docClassConfidence: prev.doc_class_confidence,
+            entityConfidence: prev.entity_confidence,
+            classificationSource: "l3_llm" as ClassificationSource,
+            classificationReason: prev.classification_reason,
+            inboxState: prev.inbox_state as InboxState,
+          }
+        : {};
+
+    const skippedVaultBlob = pf.skipVaultReason
+      ? {
+          blobKey: "",
+          blobSha256: "",
+          blobEncoding: "identity" as const,
+          blobBytes: 0,
+          originalBytes: pf.bytes,
+          blobMime: mimeForExt(pf.ext),
+          vaultStatus: "none" as const,
+        }
+      : undefined;
+
     if (TEXT_EXTS.has(pf.ext)) {
-      if (pf.bytes > 2_000_000) continue;
+      const isLargeText = pf.bytes > MAX_TEXT_PARSE_BYTES;
       let txt = preloadedText.get(pf.uri);
       if (txt === undefined) {
         try {
-          txt = readFileSync(pf.uri, "utf8");
+          txt = isLargeText
+            ? readPrefixUtf8Sync(pf.uri, MAX_TEXT_PREVIEW_BYTES)
+            : readFileSync(pf.uri, "utf8");
         } catch {
           continue;
         }
@@ -363,6 +485,7 @@ export function indexPendingFiles(ctx: IngestContext, prepared?: PreparedFilePay
             : pf.ext === ".txt"
               ? "txt"
               : "markdown";
+      const sizeNote = pf.skipVaultReason ?? (isLargeText ? "preview_only_gt_2mb" : undefined);
       upsertArtifactFull(ctx, {
         id: pf.id,
         kind,
@@ -378,17 +501,45 @@ export function indexPendingFiles(ctx: IngestContext, prepared?: PreparedFilePay
         text: txt,
         headings: meta.headings,
         links: meta.links,
-        parseNote: pf.parseNoteExtra ?? "",
+        parseStatus: isLargeText || pf.skipVaultReason ? "partial" : "ok",
+        parseNote: [pf.parseNoteExtra, sizeNote].filter(Boolean).join(" · "),
+        ...l3Fields,
+        ...(skippedVaultBlob ? { blob: skippedVaultBlob } : {}),
       });
     } else {
-      const res = cachedBinary.get(pf.uri);
-      if (!res) continue;
       const kind: ArtifactKind =
         pf.mountId === "antigravity:brain"
           ? "ai_artifact"
           : pf.ext === ".htm"
             ? "html"
             : (pf.ext.slice(1) as ArtifactKind);
+
+      if (pf.skipVaultReason || pf.bytes > MAX_BINARY_EXTRACT_BYTES) {
+        const sizeNote = pf.skipVaultReason ?? "archived_only_gt_64mb";
+        upsertArtifactFull(ctx, {
+          id: pf.id,
+          kind,
+          category: pf.category,
+          domain: pf.domain,
+          entityId: pf.entityId,
+          mountId: pf.mountId,
+          uri: pf.uri,
+          title: basename(pf.uri, pf.ext),
+          summary: "",
+          mtime: pf.mtime,
+          bytes: pf.bytes,
+          text: "",
+          headings: [],
+          parseStatus: "partial",
+          parseNote: [pf.parseNoteExtra, sizeNote].filter(Boolean).join(" · "),
+          ...l3Fields,
+          ...(skippedVaultBlob ? { blob: skippedVaultBlob } : {}),
+        });
+        continue;
+      }
+
+      const res = cachedBinary.get(pf.uri);
+      if (!res) continue;
       const firstLine =
         res.text
           .split("\n")
@@ -414,6 +565,7 @@ export function indexPendingFiles(ctx: IngestContext, prepared?: PreparedFilePay
         headings: res.headings,
         parseStatus: res.status,
         parseNote: [pf.parseNoteExtra, res.note].filter(Boolean).join(" · "),
+        ...l3Fields,
       });
     }
   }
