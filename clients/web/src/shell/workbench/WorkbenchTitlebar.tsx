@@ -399,7 +399,7 @@ export function WorkbenchTitlebar({
           <span className="hidden sm:inline">{resolved === 'dark' ? '切浅色' : '切深色'}</span>
         </button>
 
-        {activeTab !== 'settings' ? (
+        {activeTab !== 'settings' && (activeTab !== 'kb' || inspectorShown) ? (
           <button
             ref={inspectorToggleRef}
             type="button"

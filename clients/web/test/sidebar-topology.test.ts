@@ -353,10 +353,10 @@ test('static guardrails: PD-08 3-block Orca sidebar sections, 4-tab nav, Settle 
   const shellSrc = readFileSync(path.join(webSrc, 'shell/WorkbenchShell.tsx'), 'utf8')
   const topologySrc = readFileSync(path.join(webSrc, 'lib/sidebar-topology.ts'), 'utf8')
 
-  // 1. Primary 4-tab nav stays strictly 对话 · 办事 · 回看 · 自己
+  // 1. Primary 5-tab nav stays strictly 对话 · 办事 · 回看 · 自己 · 知识 (Wave 4 promoted 知识 ⌘5)
   const navBlock = sidebarSrc.match(/const NAV_ITEMS[^=]*=\s*\[([\s\S]*?)\]/)?.[1] ?? ''
   const navIds = [...navBlock.matchAll(/id:\s*'([^']+)'/g)].map((m) => m[1])
-  assert.deepEqual(navIds, ['chat', 'work', 'reflect', 'self'])
+  assert.deepEqual(navIds, ['chat', 'work', 'reflect', 'self', 'kb'])
 
   // 2. Strictly 3 semantic sidebar blocks (置顶 / 项目 / 未归类) and zero legacy Eta/technical drawers
   for (const tid of [

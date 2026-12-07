@@ -51,8 +51,8 @@ import {
 
 function DocFormatGlyph({ kind }: { kind: string }) {
   const k = kind.toLowerCase()
-  if (k === 'pptx') return <Presentation size={14} className="text-[var(--status-warn)] shrink-0" aria-hidden="true" />
-  if (k === 'xlsx' || k === 'csv') return <FileSpreadsheet size={14} className="text-[var(--status-ok)] shrink-0" aria-hidden="true" />
+  if (k === 'pptx' || k === 'ppt') return <Presentation size={14} className="text-[var(--status-warn)] shrink-0" aria-hidden="true" />
+  if (k === 'xlsx' || k === 'xls' || k === 'csv') return <FileSpreadsheet size={14} className="text-[var(--status-ok)] shrink-0" aria-hidden="true" />
   if (k === 'html') return <Globe size={14} className="text-[var(--accent)] shrink-0" aria-hidden="true" />
   if (k === 'session_digest') return <MessageSquareText size={14} className="text-[var(--accent)] shrink-0" aria-hidden="true" />
   if (k === 'repo_card' || k === 'git_pr' || k === 'git_mr' || k === 'git_issue') {
@@ -379,7 +379,7 @@ export function KbDocsListTab({
   )
 
   return (
-    <div data-testid="kb-docs-list-tab" className="h-full min-h-0 flex flex-col overflow-hidden">
+    <div data-testid="kb-docs-list-tab" className="@container h-full min-h-0 flex flex-col overflow-hidden">
       {/* Contextual Header for Inbox or Legacy All */}
       {target.kind === 'inbox' ? (
         <div className="shrink-0 px-4 py-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between gap-3">
@@ -415,21 +415,21 @@ export function KbDocsListTab({
         </div>
       ) : null}
 
-      {/* 8 Semantic doc_class Filter Chips (Single-row horizontal scroll per tabs/accessibility best practice) */}
+      {/* 8 Semantic doc_class Filter Chips (2 tidy wrapped rows — zero horizontal clipping) */}
       {target.kind !== 'inbox' ? (
         <div className="shrink-0 px-4 pt-2.5 pb-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 flex flex-col gap-2">
           <div
             data-testid="kb-doc-class-chips"
             role="group"
             aria-label="按文档语义角色筛选"
-            className="flex items-center gap-1.5 overflow-x-auto pb-0.5"
+            className="flex flex-wrap items-center gap-1.5"
           >
             <button
               type="button"
               data-testid="kb-class-chip-all"
               aria-pressed={filters.docClass === null}
               onClick={() => onChangeFilters({ docClass: null })}
-              className={`px-2.5 py-1 rounded-full text-xs whitespace-nowrap transition-colors shrink-0 border ${
+              className={`min-h-[24px] px-2.5 py-0.5 rounded-full text-[11.5px] leading-5 whitespace-nowrap transition-colors shrink-0 border ${
                 filters.docClass === null
                   ? 'bg-[var(--accent)] text-[var(--accent-ink)] border-transparent font-medium'
                   : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:border-[var(--border-strong)]'
@@ -451,7 +451,7 @@ export function KbDocsListTab({
                       ...(cls.id === 'draft_scratch' && !active ? { showDrafts: true } : {}),
                     })
                   }
-                  className={`px-2.5 py-1 rounded-full text-xs whitespace-nowrap transition-colors shrink-0 border ${
+                  className={`min-h-[24px] px-2.5 py-0.5 rounded-full text-[11.5px] leading-5 whitespace-nowrap transition-colors shrink-0 border ${
                     active
                       ? 'bg-[var(--accent)] text-[var(--accent-ink)] border-transparent font-medium'
                       : 'bg-[var(--bg-surface)] border-[var(--border-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] hover:border-[var(--border-strong)]'
@@ -463,57 +463,59 @@ export function KbDocsListTab({
             })}
           </div>
 
-          {/* Search, Format, Sort & Anti-Legacy Toggles (`显示草稿` / `含 Legacy 归档` default OFF) */}
-          <div className="flex items-center gap-2 flex-wrap">
-            <div className="flex-1 min-w-[160px] flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] focus-within:border-[var(--accent)]">
-              <Icon name="search" size={12} className="text-[var(--ink-tertiary)] shrink-0" />
-              <input
-                type="text"
-                data-testid="kb-docs-filter-input"
-                value={filters.q}
-                onChange={(e) => onChangeFilters({ q: e.target.value })}
-                placeholder="筛选标题、路径或正文…"
-                aria-label="筛选文档"
-                className="flex-1 min-w-0 bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:outline-none"
-              />
-              {filters.q ? (
-                <button
-                  type="button"
-                  aria-label="清除搜索词"
-                  onClick={() => onChangeFilters({ q: '' })}
-                  className="text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]"
-                >
-                  <Icon name="close" size={11} />
-                </button>
-              ) : null}
+          {/* Search, Format & Sort Row + Anti-Legacy Toggles (`显示草稿` / `含 Legacy 归档` default OFF) */}
+          <div className="flex flex-col gap-1.5">
+            <div className="flex items-center gap-2 flex-wrap @[460px]:flex-nowrap">
+              <div className="flex-1 min-w-[150px] flex items-center gap-1.5 px-2.5 py-1 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] focus-within:border-[var(--accent)]">
+                <Icon name="search" size={12} className="text-[var(--ink-tertiary)] shrink-0" />
+                <input
+                  type="text"
+                  data-testid="kb-docs-filter-input"
+                  value={filters.q}
+                  onChange={(e) => onChangeFilters({ q: e.target.value })}
+                  placeholder="筛选标题、路径或正文…"
+                  aria-label="筛选文档"
+                  className="flex-1 min-w-0 bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:outline-none"
+                />
+                {filters.q ? (
+                  <button
+                    type="button"
+                    aria-label="清除搜索词"
+                    onClick={() => onChangeFilters({ q: '' })}
+                    className="text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]"
+                  >
+                    <Icon name="close" size={11} />
+                  </button>
+                ) : null}
+              </div>
+
+              <SelectField
+                value={filters.formatGroup}
+                onChange={(v) => onChangeFilters({ formatGroup: v })}
+                ariaLabel="按格式筛选"
+                className="w-[112px] shrink-0"
+              >
+                {FORMAT_FILTER_OPTIONS.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.label}
+                  </option>
+                ))}
+              </SelectField>
+
+              <SelectField
+                value={filters.sort}
+                onChange={(v) => onChangeFilters({ sort: v as KbSortMode })}
+                ariaLabel="排序方式"
+                className="w-[104px] shrink-0"
+              >
+                <option value="mtime">按更新时间</option>
+                <option value="class">按语义分类</option>
+                <option value="title">按标题排序</option>
+              </SelectField>
             </div>
 
-            <SelectField
-              value={filters.formatGroup}
-              onChange={(v) => onChangeFilters({ formatGroup: v })}
-              ariaLabel="按格式筛选"
-              className="w-[116px]"
-            >
-              {FORMAT_FILTER_OPTIONS.map((f) => (
-                <option key={f.id} value={f.id}>
-                  {f.label}
-                </option>
-              ))}
-            </SelectField>
-
-            <SelectField
-              value={filters.sort}
-              onChange={(v) => onChangeFilters({ sort: v as KbSortMode })}
-              ariaLabel="排序方式"
-              className="w-[108px]"
-            >
-              <option value="mtime">按更新时间</option>
-              <option value="class">按语义分类</option>
-              <option value="title">按标题排序</option>
-            </SelectField>
-
             {target.kind === 'entity' ? (
-              <div className="flex items-center gap-3 ml-auto text-xs text-[var(--ink-secondary)] flex-wrap">
+              <div className="flex items-center justify-end gap-3 text-xs text-[var(--ink-secondary)] flex-wrap">
                 <label className="inline-flex items-center gap-1.5 cursor-pointer">
                   <span>
                     显示草稿
@@ -620,11 +622,15 @@ export function KbDocsListTab({
                       : 'bg-[var(--bg-surface)]/85 border-[var(--border-subtle)] hover:bg-[var(--bg-surface-hover)] hover:border-[var(--border-strong)]'
                 }`}
               >
-                {/* Row 1: Format Icon + Title + Version Pill + Relative Time */}
-                <div className="flex items-center gap-2 min-w-0">
-                  <DocFormatGlyph kind={doc.kind} />
+                {/* Row 1: Format Icon + Full Readable Title (up to 2 lines, zero premature truncation) */}
+                <div className="flex items-start gap-2 min-w-0">
+                  <div className="mt-[3px] shrink-0">
+                    <DocFormatGlyph kind={doc.kind} />
+                  </div>
                   <span
-                    className={`flex-1 min-w-0 truncate text-[13.5px] ${
+                    data-testid={`kb-doc-title-${doc.id}`}
+                    title={doc.title}
+                    className={`flex-1 min-w-0 line-clamp-2 break-words text-[13.5px] leading-snug ${
                       doc.lifecycle_status === 'legacy'
                         ? 'text-[var(--ink-secondary)] line-through decoration-[var(--ink-tertiary)]/60'
                         : 'text-[var(--ink-primary)] font-medium'
@@ -634,35 +640,13 @@ export function KbDocsListTab({
                   </span>
 
                   {isFresh ? (
-                    <span className="px-1.5 py-px rounded-full bg-[var(--status-online-bg)] text-[var(--status-ok)] text-[10.5px] font-medium shrink-0">
+                    <span className="mt-0.5 px-1.5 py-px rounded-full bg-[var(--status-online-bg)] text-[var(--status-ok)] text-[10.5px] font-medium shrink-0">
                       刚更新
-                    </span>
-                  ) : null}
-
-                  {versionBadge ? (
-                    <button
-                      type="button"
-                      data-testid={`kb-doc-version-badge-${doc.id}`}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        onSelectDoc(doc.id, { openVersions: true })
-                      }}
-                      title="在右栏切换或对照历史版本"
-                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:border-[var(--accent)] text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)] ut-num shrink-0 transition-colors"
-                    >
-                      <History size={10.5} aria-hidden="true" />
-                      <span>{versionBadge}</span>
-                    </button>
-                  ) : null}
-
-                  {relTime ? (
-                    <span className="text-[11px] text-[var(--ink-tertiary)] ut-num shrink-0">
-                      {relTime}
                     </span>
                   ) : null}
                 </div>
 
-                {/* Row 2: Semantic Class + Lifecycle/Pin + Vault Archived + Size + Classification Hint */}
+                {/* Row 2: Semantic Class + Kind + Version Pill + Status Badges + Size & Relative Time */}
                 <div className="flex items-center gap-1.5 flex-wrap pl-[22px] text-[11px]">
                   <span
                     className={`px-1.5 py-px rounded-[var(--r-micro)] font-medium ${
@@ -677,6 +661,22 @@ export function KbDocsListTab({
                   <span className="px-1.5 py-px rounded-[var(--r-micro)] bg-[var(--bg-subtle)]/75 text-[var(--ink-tertiary)]">
                     {docKindLabel(doc.kind)}
                   </span>
+
+                  {versionBadge ? (
+                    <button
+                      type="button"
+                      data-testid={`kb-doc-version-badge-${doc.id}`}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        onSelectDoc(doc.id, { openVersions: true })
+                      }}
+                      title="在右栏切换或对照历史版本"
+                      className="inline-flex items-center gap-1 px-1.5 py-px rounded-full border border-[var(--border-subtle)] bg-[var(--bg-subtle)] hover:border-[var(--accent)] text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--accent)] ut-num shrink-0 transition-colors"
+                    >
+                      <History size={10} aria-hidden="true" />
+                      <span>{versionBadge}</span>
+                    </button>
+                  ) : null}
 
                   {doc.pin_canonical ? (
                     <span className="inline-flex items-center gap-0.5 px-1.5 py-px rounded-[var(--r-micro)] bg-[var(--accent-soft)] text-[var(--accent)] font-medium">
@@ -726,9 +726,10 @@ export function KbDocsListTab({
                     </span>
                   ) : null}
 
-                  {doc.original_bytes > 0 ? (
-                    <span className="ml-auto text-[var(--ink-tertiary)] ut-num">
-                      {formatFileSize(doc.original_bytes)}
+                  {doc.original_bytes > 0 || relTime ? (
+                    <span className="ml-auto inline-flex items-center gap-2 text-[var(--ink-tertiary)] ut-num shrink-0">
+                      {doc.original_bytes > 0 ? <span>{formatFileSize(doc.original_bytes)}</span> : null}
+                      {relTime ? <span>{relTime}</span> : null}
                     </span>
                   ) : null}
                 </div>

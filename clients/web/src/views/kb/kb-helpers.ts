@@ -198,8 +198,11 @@ export function classificationSourceLabel(src: string): string {
 export const DOC_KIND_LABELS: Readonly<Record<string, string>> = {
   pdf: 'PDF',
   pptx: '幻灯片',
+  ppt: '幻灯片',
   docx: 'Word 文档',
+  doc: 'Word 文档',
   xlsx: '电子表格',
+  xls: '电子表格',
   csv: 'CSV 表格',
   html: '交互网页',
   markdown: 'Markdown',
@@ -232,10 +235,10 @@ export interface FormatFilterOption {
 export const FORMAT_FILTER_OPTIONS: readonly FormatFilterOption[] = [
   { id: 'all', label: '全部格式', kinds: [] },
   { id: 'pdf', label: 'PDF 原件', kinds: ['pdf'] },
-  { id: 'deck', label: '幻灯片', kinds: ['pptx'] },
-  { id: 'doc', label: '文档与笔记', kinds: ['markdown', 'txt', 'docx', 'ai_artifact'] },
+  { id: 'deck', label: '幻灯片', kinds: ['pptx', 'ppt'] },
+  { id: 'doc', label: '文档与笔记', kinds: ['markdown', 'txt', 'docx', 'doc', 'ai_artifact'] },
   { id: 'html', label: '交互网页', kinds: ['html'] },
-  { id: 'sheet', label: '表格与台账', kinds: ['xlsx', 'csv'] },
+  { id: 'sheet', label: '表格与台账', kinds: ['xlsx', 'xls', 'csv'] },
   { id: 'feishu', label: '飞书快照', kinds: ['feishu_doc', 'feishu_wiki', 'feishu_chat', 'feishu_dm', 'feishu_mail'] },
   { id: 'session', label: 'AI 对话记录', kinds: ['session_digest'] },
   { id: 'code', label: '代码仓与评审', kinds: ['repo_card', 'git_pr', 'git_mr', 'git_issue', 'sdlc_item', 'jira_issue'] },
@@ -743,12 +746,47 @@ const ONLINE_SNAPSHOT_KINDS = new Set([
   'jira_issue',
 ])
 
+const OFFICE_PREVIEW_KINDS = new Set(['docx', 'doc', 'pptx', 'ppt', 'xlsx', 'xls'])
+const OFFICE_PREVIEW_EXT_RE = /\.(?:docx|doc|pptx|ppt|xlsx|xls)$/i
+const OFFICE_PREVIEW_MIME_TOKENS = [
+  'officedocument',
+  'application/msword',
+  'application/vnd.ms-powerpoint',
+  'application/vnd.ms-excel',
+] as const
+const NON_OFFICE_EXPLICIT_KINDS = new Set([
+  'pdf',
+  'html',
+  'markdown',
+  'txt',
+  'csv',
+  'session_digest',
+  'ai_artifact',
+  'repo_card',
+])
+
+/** Return true when a KB artifact is an Office document supporting on-demand PDF preview (`.pptx/.ppt/.docx/.doc/.xlsx/.xls`). */
+export function isOfficePreviewableDoc(
+  doc: Pick<KbDocSummary, 'kind' | 'blob_mime' | 'uri' | 'title'>,
+): boolean {
+  const kind = doc.kind.toLowerCase()
+  if (OFFICE_PREVIEW_KINDS.has(kind)) return true
+  if (ONLINE_SNAPSHOT_KINDS.has(kind) || NON_OFFICE_EXPLICIT_KINDS.has(kind)) return false
+  const mime = doc.blob_mime.toLowerCase()
+  if (OFFICE_PREVIEW_MIME_TOKENS.some((tok) => mime.includes(tok))) return true
+  const cleanUri = doc.uri.toLowerCase().split(/[?#]/, 1)[0] ?? ''
+  if (OFFICE_PREVIEW_EXT_RE.test(cleanUri)) return true
+  const titleLower = doc.title.toLowerCase().trim()
+  if (OFFICE_PREVIEW_EXT_RE.test(titleLower)) return true
+  return false
+}
+
 export function classifyViewerFormat(
   doc: Pick<KbDocSummary, 'kind' | 'blob_mime' | 'uri' | 'title'>,
 ): KbViewerFormat {
   const kind = doc.kind.toLowerCase()
   const mime = doc.blob_mime.toLowerCase()
-  const uriLower = doc.uri.toLowerCase()
+  const uriLower = doc.uri.toLowerCase().split(/[?#]/, 1)[0] ?? ''
 
   if (kind === 'session_digest' || mime.includes('ndjson') || uriLower.endsWith('.jsonl') || uriLower.endsWith('.jsonl.gz')) {
     return 'session'
@@ -759,17 +797,11 @@ export function classifyViewerFormat(
   if (kind === 'html' || mime.includes('text/html') || uriLower.endsWith('.html') || uriLower.endsWith('.htm')) {
     return 'html'
   }
-  if (
-    kind === 'docx' ||
-    kind === 'pptx' ||
-    kind === 'xlsx' ||
-    mime.includes('officedocument') ||
-    /\.(?:docx|pptx|xlsx)$/.test(uriLower)
-  ) {
-    return 'office'
-  }
   if (ONLINE_SNAPSHOT_KINDS.has(kind)) {
     return 'online_snapshot'
+  }
+  if (isOfficePreviewableDoc(doc)) {
+    return 'office'
   }
   if (kind === 'csv' || mime.includes('text/csv') || uriLower.endsWith('.csv')) {
     return 'csv'
@@ -810,7 +842,7 @@ export function decodeUtf8Bytes(bytes: Uint8Array): string {
 export type KbRequestFn = (
   method: 'GET',
   path: string,
-  opts?: { query?: Record<string, string> },
+  opts?: { query?: Record<string, string>; timeoutMs?: number },
 ) => Promise<{ status: number; body?: unknown }>
 
 export type PullOriginalResult =
@@ -834,11 +866,41 @@ export type PullOriginalResult =
 
 const DEFAULT_PULL_MAX_BYTES = 48 * 1024 * 1024 // 48 MiB in-memory preview ceiling
 export const SERVER_DECOMPRESS_PREVIEW_CAP = 4 * 1024 * 1024 // 4 MiB matches hub MAX_SERVER_DECOMPRESS_END
+export const OFFICE_PREVIEW_RPC_TIMEOUT_MS = 50_000 // Exceeds 30s soffice + 45s Hub->Node render-preview RPC so cold conversions never spuriously time out client-side
+export const OFFICE_PREVIEW_UNAVAILABLE_NOTICE =
+  '当前服务未启用 Office 原版转换，已保留结构化正文与原件下载'
 
-function friendlyOriginalError(status: number, body: unknown): { code: string; error: string } {
+/** Verify raw PDF magic header (`%PDF-` = 0x25 0x50 0x44 0x46 0x2d). */
+export function hasPdfMagicBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 5 &&
+    bytes[0] === 0x25 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x46 &&
+    bytes[4] === 0x2d
+  )
+}
+
+function friendlyOriginalError(
+  status: number,
+  body: unknown,
+  preview?: 'pdf',
+): { code: string; error: string } {
   const rec = body && typeof body === 'object' ? (body as { code?: unknown; error?: unknown }) : null
   const code = typeof rec?.code === 'string' ? rec.code : `http_${status}`
   const rawErr = typeof rec?.error === 'string' ? rec.error : ''
+
+  // Office PDF preview fallback codes MUST precede generic 503/413/400 mappings.
+  if (code === 'preview_unavailable' || (preview === 'pdf' && status === 503)) {
+    return { code: 'preview_unavailable', error: OFFICE_PREVIEW_UNAVAILABLE_NOTICE }
+  }
+  if (code === 'preview_source_too_large' || (preview === 'pdf' && status === 413)) {
+    return { code: 'preview_source_too_large', error: OFFICE_PREVIEW_UNAVAILABLE_NOTICE }
+  }
+  if (code === 'unsupported_preview_format' || (preview === 'pdf' && status === 400)) {
+    return { code: 'unsupported_preview_format', error: OFFICE_PREVIEW_UNAVAILABLE_NOTICE }
+  }
   if (code === 'vault_not_ready' || status === 409) {
     return { code: 'vault_not_ready', error: '该文档原件尚未完成存档，请等待后台同步或查看已索引摘要。' }
   }
@@ -857,20 +919,25 @@ function friendlyOriginalError(status: number, body: unknown): { code: string; e
   if (code === 'vault_unavailable' || status === 503) {
     return { code: 'vault_unavailable', error: '原件归档库暂时不可用，请稍后重试。' }
   }
+  if (preview === 'pdf') {
+    return { code, error: OFFICE_PREVIEW_UNAVAILABLE_NOTICE }
+  }
   return { code, error: rawErr || `读取原件失败（状态码 ${status}）` }
 }
 
 /**
- * Pull an archived original from `GET /api/v1/kb/original` in 512 KiB chunks.
- * Supports abort signals, bounded memory cap, progress reporting, and `decompress=0|1`.
+ * Pull an archived original (or on-demand `preview=pdf` rendition) from `GET /api/v1/kb/original` in 512 KiB chunks.
+ * Supports abort signals, bounded memory cap, progress reporting, `preview='pdf'`, and `decompress=0|1`.
  */
 export async function pullKbOriginal(
   params: {
     artifactId: string
     sha?: string | null
     decompress?: boolean
+    preview?: 'pdf'
     maxBytes?: number
     chunkBytes?: number
+    timeoutMs?: number
     signal?: AbortSignal
     onProgress?: (loadedBytes: number, totalBytes: number | null) => void
   },
@@ -903,35 +970,78 @@ export async function pullKbOriginal(
       artifact_id: params.artifactId,
       offset: String(offset),
       len: String(reqLen),
-      decompress: params.decompress ? '1' : '0',
+    }
+    if (params.preview) {
+      query.preview = params.preview
+      if (params.decompress !== undefined) query.decompress = params.decompress ? '1' : '0'
+    } else {
+      query.decompress = params.decompress ? '1' : '0'
     }
     if (params.sha) query.sha = params.sha
 
+    const reqTimeoutMs =
+      params.timeoutMs ?? (params.preview === 'pdf' ? OFFICE_PREVIEW_RPC_TIMEOUT_MS : undefined)
+
     let res: { status: number; body?: unknown }
     try {
-      res = await request('GET', '/api/v1/kb/original', { query })
+      res = await request(
+        'GET',
+        '/api/v1/kb/original',
+        reqTimeoutMs !== undefined ? { query, timeoutMs: reqTimeoutMs } : { query },
+      )
     } catch (e) {
+      if (params.signal?.aborted) {
+        return { ok: false, status: 0, code: 'aborted', error: '已取消加载' }
+      }
       return {
         ok: false,
         status: 0,
         code: 'network_error',
-        error: e instanceof Error && e.message ? e.message : '连接中断，无法拉取原件',
+        error: params.preview === 'pdf'
+          ? OFFICE_PREVIEW_UNAVAILABLE_NOTICE
+          : e instanceof Error && e.message
+            ? e.message
+            : '连接中断，无法拉取原件',
       }
     }
     if (params.signal?.aborted) {
       return { ok: false, status: 0, code: 'aborted', error: '已取消加载' }
     }
     if (res.status !== 200) {
-      const mapped = friendlyOriginalError(res.status, res.body)
+      const mapped = friendlyOriginalError(res.status, res.body, params.preview)
       return { ok: false, status: res.status, ...mapped }
     }
 
     const parsed = KbOriginalRes.safeParse(res.body)
     if (!parsed.success) {
-      return { ok: false, status: 200, code: 'invalid_response', error: '原件分片响应格式异常' }
+      return {
+        ok: false,
+        status: 200,
+        code: 'invalid_response',
+        error: params.preview === 'pdf' ? OFFICE_PREVIEW_UNAVAILABLE_NOTICE : '原件分片响应格式异常',
+      }
     }
 
     const chunk = parsed.data
+    const isFirstChunk = offset === 0
+
+    // Fail fast on preview=pdf responses from un-upgraded Hubs (which strip unknown `preview` and return raw Office bytes),
+    // unexpected content encodings, oversized PDFs (> maxBytes), or non-PDF magic headers on chunk 0.
+    if (params.preview === 'pdf') {
+      if (
+        !chunk.mime.toLowerCase().includes('application/pdf') ||
+        chunk.content_encoding !== 'identity' ||
+        (chunk.total !== null && chunk.total > maxBytes)
+      ) {
+        return {
+          ok: false,
+          status: 503,
+          code: 'preview_unavailable',
+          error: OFFICE_PREVIEW_UNAVAILABLE_NOTICE,
+        }
+      }
+    }
+
     mime = chunk.mime || mime
     filename = chunk.filename || filename
     contentEncoding = chunk.content_encoding
@@ -940,6 +1050,19 @@ export async function pullKbOriginal(
     total = chunk.total
 
     const bytes = decodeBase64Bytes(chunk.data_b64)
+    if (
+      params.preview === 'pdf' &&
+      isFirstChunk &&
+      (bytes.byteLength >= 5 || chunk.next_offset === null) &&
+      !hasPdfMagicBytes(bytes)
+    ) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'preview_unavailable',
+        error: OFFICE_PREVIEW_UNAVAILABLE_NOTICE,
+      }
+    }
     parts.push(bytes)
     loaded += bytes.byteLength
     params.onProgress?.(loaded, total)
@@ -975,6 +1098,152 @@ export async function pullKbOriginal(
     lifecycleStatus,
     total,
     truncated,
+  }
+}
+
+// ── Office On-Demand PDF Preview Controller (AbortController + Monotonic Seq + Blob URL Lifecycle) ────────────
+
+export type OfficePdfPreviewResult =
+  | { outcome: 'ready'; blobUrl: string; cached: boolean; filename: string }
+  | { outcome: 'fallback'; status: number; code: string; notice: string }
+  | { outcome: 'aborted' }
+  | { outcome: 'stale' }
+
+export interface OfficePdfPreviewController {
+  load: (args: {
+    artifactId: string
+    sha?: string | null
+    maxBytes?: number
+    onProgress?: (loadedBytes: number, totalBytes: number | null) => void
+  }) => Promise<OfficePdfPreviewResult>
+  /** Abort any in-flight PDF conversion/pull without revoking an already-ready blob URL. */
+  cancelInFlight: () => void
+  /** Abort in-flight work AND revoke any allocated Blob URL (invoke on doc/version switch and unmount). */
+  reset: () => void
+  getSeq: () => number
+  getBlobUrl: () => string | null
+  getInFlightSignal: () => AbortSignal | null
+}
+
+export function createOfficePdfPreviewController(deps: {
+  request: KbRequestFn
+  createObjectURL?: (blob: Blob) => string
+  revokeObjectURL?: (url: string) => void
+}): OfficePdfPreviewController {
+  const createUrl = deps.createObjectURL ?? ((blob: Blob) => URL.createObjectURL(blob))
+  const revokeUrl = deps.revokeObjectURL ?? ((url: string) => URL.revokeObjectURL(url))
+
+  let seq = 0
+  let inFlightCtrl: AbortController | null = null
+  let activeBlobUrl: string | null = null
+  let activeKey: string | null = null
+  let activeFilename = ''
+
+  const cancelInFlight = () => {
+    inFlightCtrl?.abort()
+    inFlightCtrl = null
+    seq += 1
+  }
+
+  const revokeActiveBlob = () => {
+    const prev = activeBlobUrl
+    activeBlobUrl = null
+    activeKey = null
+    activeFilename = ''
+    if (prev) revokeUrl(prev)
+  }
+
+  const reset = () => {
+    cancelInFlight()
+    revokeActiveBlob()
+  }
+
+  const load: OfficePdfPreviewController['load'] = async ({
+    artifactId,
+    sha = null,
+    maxBytes = 48 * 1024 * 1024,
+    onProgress,
+  }) => {
+    const key = `${artifactId}::${sha ?? ''}`
+    if (activeBlobUrl && activeKey === key) {
+      return { outcome: 'ready', blobUrl: activeBlobUrl, cached: true, filename: activeFilename }
+    }
+
+    cancelInFlight()
+    const ctrl = new AbortController()
+    inFlightCtrl = ctrl
+    const mySeq = seq
+    const isStale = () => ctrl.signal.aborted || seq !== mySeq
+
+    try {
+      const res = await pullKbOriginal(
+        {
+          artifactId,
+          sha,
+          preview: 'pdf',
+          maxBytes,
+          signal: ctrl.signal,
+          onProgress: (loaded, total) => {
+            if (!isStale()) onProgress?.(loaded, total)
+          },
+        },
+        deps.request,
+      )
+
+      if (ctrl.signal.aborted) return { outcome: 'aborted' }
+      if (seq !== mySeq) return { outcome: 'stale' }
+
+      if (!res.ok) {
+        if (res.code === 'aborted') return { outcome: 'aborted' }
+        return {
+          outcome: 'fallback',
+          status: res.status,
+          code: res.code,
+          notice: res.error || OFFICE_PREVIEW_UNAVAILABLE_NOTICE,
+        }
+      }
+
+      if (
+        res.truncated ||
+        res.contentEncoding !== 'identity' ||
+        !res.mime.toLowerCase().includes('application/pdf') ||
+        !hasPdfMagicBytes(res.bytes)
+      ) {
+        return {
+          outcome: 'fallback',
+          status: 503,
+          code: 'preview_unavailable',
+          notice: OFFICE_PREVIEW_UNAVAILABLE_NOTICE,
+        }
+      }
+
+      const copy = new Uint8Array(res.bytes.byteLength)
+      copy.set(res.bytes)
+      const blob = new Blob([copy], { type: 'application/pdf' })
+      const nextUrl = createUrl(blob)
+
+      if (isStale()) {
+        revokeUrl(nextUrl)
+        return ctrl.signal.aborted ? { outcome: 'aborted' } : { outcome: 'stale' }
+      }
+
+      revokeActiveBlob()
+      activeBlobUrl = nextUrl
+      activeKey = key
+      activeFilename = res.filename
+      return { outcome: 'ready', blobUrl: nextUrl, cached: false, filename: res.filename }
+    } finally {
+      if (inFlightCtrl === ctrl) inFlightCtrl = null
+    }
+  }
+
+  return {
+    load,
+    cancelInFlight,
+    reset,
+    getSeq: () => seq,
+    getBlobUrl: () => activeBlobUrl,
+    getInFlightSignal: () => inFlightCtrl?.signal ?? null,
   }
 }
 

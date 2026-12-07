@@ -44,6 +44,7 @@ export const NAV_ITEMS: { id: NavTab; label: string; icon: IconName; shortcut: s
   { id: 'work', label: '办事', icon: 'work', shortcut: '⌘2' },
   { id: 'reflect', label: '回看', icon: 'reflect', shortcut: '⌘3' },
   { id: 'self', label: '自己', icon: 'self', shortcut: '⌘4' },
+  { id: 'kb', label: '知识', icon: 'book', shortcut: '⌘5' },
 ]
 
 function readInitialSettledTaskIds(): Set<string> {
@@ -932,7 +933,7 @@ export function WorkbenchSidebar({
         </button>
       </div>
 
-      {/* Primary 4-Tab Nav (strictly unchanged: 对话 · 办事 · 回看 · 自己) */}
+      {/* Primary 5-Tab Nav (对话 · 办事 · 回看 · 自己 · 知识) */}
       <nav data-motion-group className="shrink-0 px-2 flex flex-col gap-0.5" aria-label="主导航">
         {NAV_ITEMS.map((item) => {
           const active = activeTab === item.id

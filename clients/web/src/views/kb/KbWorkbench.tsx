@@ -269,12 +269,27 @@ export function KbWorkbench({
   const liveKbDocs = useList(store, 'kb_doc')
   const liveWikiEntities = useList(store, 'wiki_entity')
 
-  // Narrow viewport detection so 3 panes stay legible even on smaller desktop windows
+  // Measure actual workbench container width (not just window.innerWidth) so embedded ReflectView and
+  // standalone full-width ⌘5 知识 both dock 3 spacious panes cleanly whenever >= 1080px is available.
+  const containerRef = useRef<HTMLDivElement | null>(null)
   const [narrowLayout, setNarrowLayout] = useState(() =>
-    typeof window !== 'undefined' ? window.innerWidth < 1120 : false,
+    typeof window !== 'undefined' ? window.innerWidth < 1080 : false,
   )
   useEffect(() => {
-    const onResize = () => setNarrowLayout(window.innerWidth < 1120)
+    const updateFromWidth = (w: number) => {
+      if (w > 0) setNarrowLayout(w < 1080)
+    }
+    const el = containerRef.current
+    if (el && typeof ResizeObserver !== 'undefined') {
+      updateFromWidth(el.getBoundingClientRect().width)
+      const ro = new ResizeObserver((entries) => {
+        const w = entries[0]?.contentRect.width ?? 0
+        updateFromWidth(w)
+      })
+      ro.observe(el)
+      return () => ro.disconnect()
+    }
+    const onResize = () => updateFromWidth(window.innerWidth)
     window.addEventListener('resize', onResize)
     return () => window.removeEventListener('resize', onResize)
   }, [])
@@ -579,9 +594,12 @@ export function KbWorkbench({
     <div className="h-full min-h-0 flex flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Center Top Bar (Entity Title + Tab 1 项目简报 / Tab 2 全部文档 + Right Viewer Toggle) */}
       {selectedTarget.kind === 'entity' ? (
-        <div className="shrink-0 px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between gap-3 flex-wrap">
-          <div className="flex items-center gap-3 min-w-0">
-            <span className="text-[14px] font-semibold text-[var(--ink-primary)] truncate max-w-[200px]">
+        <div className="shrink-0 px-4 py-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] flex items-center justify-between gap-2.5 min-w-0">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <span
+              title={centerHeaderTitle}
+              className="text-[14px] font-semibold text-[var(--ink-primary)] truncate min-w-0 max-w-[260px]"
+            >
               {centerHeaderTitle}
             </span>
             <div
@@ -700,6 +718,7 @@ export function KbWorkbench({
 
   return (
     <div
+      ref={containerRef}
       data-testid="reflect-kb-panel"
       className="h-full w-full min-h-0 flex flex-col overflow-hidden bg-[var(--bg-canvas)] relative"
     >
@@ -708,12 +727,12 @@ export function KbWorkbench({
         orientation="horizontal"
         className="flex-1 min-h-0 w-full overflow-hidden"
       >
-        {/* Pane 1: Left Entity Tree */}
+        {/* Pane 1: Compact Left Entity Rail (220px default) */}
         <Panel
           id="ut-kb-left-panel"
-          defaultSize="236px"
+          defaultSize="220px"
           minSize="196px"
-          maxSize="320px"
+          maxSize="300px"
           groupResizeBehavior="preserve-pixel-size"
           className="h-full overflow-hidden"
         >
@@ -738,17 +757,17 @@ export function KbWorkbench({
           className="ut-resizer"
         />
 
-        {/* Pane 2: Center Brief / Docs */}
+        {/* Pane 2: Generous Center Brief / Docs (>= 380px) */}
         <Panel
           id="ut-kb-center-panel"
-          minSize="320px"
+          minSize="380px"
           groupResizeBehavior="preserve-relative-size"
           className="h-full min-w-0 overflow-hidden"
         >
           {centerPane}
         </Panel>
 
-        {/* Pane 3: Right Safe Original Viewer (docked on wide screens) */}
+        {/* Pane 3: Spacious Right Safe Original Viewer (47% default, >= 440px) */}
         {viewerOpen && !narrowLayout ? (
           <>
             <Separator
@@ -758,8 +777,8 @@ export function KbWorkbench({
             />
             <Panel
               id="ut-kb-right-panel"
-              defaultSize="44%"
-              minSize="320px"
+              defaultSize="47%"
+              minSize="440px"
               maxSize="62%"
               groupResizeBehavior="preserve-relative-size"
               className="h-full min-w-0 overflow-hidden"
@@ -770,14 +789,14 @@ export function KbWorkbench({
         ) : null}
       </Group>
 
-      {/* Narrow Screen (<1120px) Slide-over Right Viewer */}
+      {/* Narrow Container (<1080px) Slide-over Right Viewer */}
       {viewerOpen && narrowLayout && selectedDocId ? (
         <div
           className="ut-fade absolute inset-0 z-20 flex justify-end bg-black/20 backdrop-blur-[1px]"
           onClick={() => setViewerOpen(false)}
         >
           <div
-            className="ut-panel h-full w-[min(640px,90vw)] shadow-[var(--shadow-lg)] overflow-hidden"
+            className="ut-panel h-full w-[min(680px,92dvw)] shadow-[var(--shadow-lg)] overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             {rightPane}

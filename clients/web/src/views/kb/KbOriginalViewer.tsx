@@ -3,7 +3,7 @@
 // - Markdown / TXT / CSV / Feishu Snapshot -> pure React AST (<Markdown>) + PageIndex outline + raw view
 // - PDF -> chunked decompress=0 Blob + URL.createObjectURL (always revoked on cleanup!) + mobile open/download fallback
 // - HTML -> Electron `bridge.artifact.stageSite` (`ut-artifact://`) OR Browser `<iframe sandbox="" srcDoc={withStrictMetaCsp(html)}>`
-// - DOCX / PPTX / XLSX -> PageIndex outline + extracted text/tables + download original
+// - DOCX / DOC / PPTX / PPT / XLSX / XLS -> structured text + PageIndex outline + on-demand 「原版排版 (PDF)」 (`?preview=pdf`) toggle + download original
 // - AI Session (`session_digest`) -> compact digest default + 「展开完整原始对话」 pulling `.jsonl.gz` via
 //   decompress=0 + DecompressionStream("gzip") (falling back to <=4 MiB decompress=1) with 50 turns/page pagination.
 import {
@@ -46,6 +46,7 @@ import { Markdown } from '../../render/Markdown.tsx'
 import {
   classifyViewerFormat,
   classificationSourceLabel,
+  createOfficePdfPreviewController,
   decodeUtf8Bytes,
   DOC_CLASS_LIST,
   docClassLabel,
@@ -61,6 +62,7 @@ import {
   KB_BROWSER_HTML_SANDBOX,
   KB_DESKTOP_ARTIFACT_SANDBOX,
   LIFECYCLE_META,
+  OFFICE_PREVIEW_UNAVAILABLE_NOTICE,
   paginateSessionTurns,
   parseCsvPreview,
   parseOnlineSnapshot,
@@ -72,6 +74,7 @@ import {
   SESSION_TURNS_PER_PAGE,
   validateRulePattern,
   withStrictMetaCsp,
+  type OfficePdfPreviewController,
   type ParsedSessionTranscript,
   type SessionTurn,
   type WikiEntityCard,
@@ -237,7 +240,7 @@ export function KbOriginalViewer({
   const [relationsOpen, setRelationsOpen] = useState(false)
 
   // Original payload state
-  const [viewMode, setViewMode] = useState<'rendered' | 'outline' | 'raw'>('rendered')
+  const [viewMode, setViewMode] = useState<'rendered' | 'office_pdf' | 'outline' | 'raw'>('rendered')
   const [origLoading, setOrigLoading] = useState(false)
   const [origProgress, setOrigProgress] = useState<{ loaded: number; total: number | null } | null>(null)
   const [origError, setOrigError] = useState<string | null>(null)
@@ -249,6 +252,21 @@ export function KbOriginalViewer({
   const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null)
   const [mobileInlinePdf, setMobileInlinePdf] = useState(false)
   const isMobilePdf = useMemo(() => isMobilePdfBrowser(), [])
+
+  // Office on-demand PDF preview state (AbortController + monotonic seq + URL.revokeObjectURL lifecycle)
+  const officePdfCtrlRef = useRef<OfficePdfPreviewController | null>(null)
+  if (!officePdfCtrlRef.current) {
+    officePdfCtrlRef.current = createOfficePdfPreviewController({
+      request: (m, p, o) => conn.request(m, p, o),
+      createObjectURL: (blob) => URL.createObjectURL(blob),
+      revokeObjectURL: (url) => URL.revokeObjectURL(url),
+    })
+  }
+  const [officePdfBlobUrl, setOfficePdfBlobUrl] = useState<string | null>(null)
+  const [officePdfLoading, setOfficePdfLoading] = useState(false)
+  const [officePdfProgress, setOfficePdfProgress] = useState<{ loaded: number; total: number | null } | null>(null)
+  const [officePdfNotice, setOfficePdfNotice] = useState<string | null>(null)
+  const [officePdfMobileInline, setOfficePdfMobileInline] = useState(false)
 
   // HTML Electron isolated staging state (always revoked cleanly on unmount/change)
   const stagedTokenRef = useRef<string | null>(null)
@@ -273,6 +291,15 @@ export function KbOriginalViewer({
   const [sessionQuery, setSessionQuery] = useState('')
   const [sessionRoleFilter, setSessionRoleFilter] = useState<'all' | 'user' | 'assistant' | 'tool'>('all')
   const [sessionPage, setSessionPage] = useState(1)
+
+  const resetOfficePdfPreview = useCallback(() => {
+    officePdfCtrlRef.current?.reset()
+    setOfficePdfBlobUrl(null)
+    setOfficePdfLoading(false)
+    setOfficePdfProgress(null)
+    setOfficePdfNotice(null)
+    setOfficePdfMobileInline(false)
+  }, [])
 
   const abortSessionPull = useCallback(() => {
     sessionAbortRef.current?.abort()
@@ -332,6 +359,7 @@ export function KbOriginalViewer({
     prevArtifactIdRef.current = artifactId
     if (docChanged) {
       abortSessionPull()
+      resetOfficePdfPreview()
       setDetail(null)
       setEditMetaOpen(false)
       setEditRememberRule(false)
@@ -353,16 +381,18 @@ export function KbOriginalViewer({
     return () => {
       detailReqSeqRef.current += 1
     }
-  }, [artifactId, loadDetail, refreshNonce, abortSessionPull])
+  }, [artifactId, loadDetail, refreshNonce, abortSessionPull, resetOfficePdfPreview])
 
   const doc = detail?.doc ?? null
   const viewerFormat = useMemo(() => (doc ? classifyViewerFormat(doc) : 'text'), [doc])
   const activeSha = selectedVersionSha || detail?.vault.blob_sha256 || null
 
-  // Reset per-document network permission & cancel in-flight raw session pulls whenever doc or version changes (and on unmount)
+  // Reset per-document network permission & cancel in-flight raw session / Office PDF pulls whenever doc or version changes (and on unmount)
   useEffect(() => {
     setHtmlAllowNetwork(false)
     abortSessionPull()
+    resetOfficePdfPreview()
+    setViewMode((prev) => (prev === 'office_pdf' ? 'rendered' : prev))
     setSessionExpanded(false)
     setSessionLoading(false)
     setSessionProgress(null)
@@ -372,8 +402,9 @@ export function KbOriginalViewer({
     setSessionPage(1)
     return () => {
       abortSessionPull()
+      resetOfficePdfPreview()
     }
-  }, [artifactId, activeSha, abortSessionPull])
+  }, [artifactId, activeSha, abortSessionPull, resetOfficePdfPreview])
 
   // 2. Pull archived original bytes when format requires it (Markdown/TXT/CSV/Snapshot/PDF/HTML).
   //    Always cleans up AbortController, PDF URL.createObjectURL, and Electron ut-artifact:// staged token!
@@ -582,6 +613,61 @@ export function KbOriginalViewer({
       if (sessionReqSeqRef.current === reqSeq) setSessionLoading(false)
     }
   }
+
+  // 3B. On-demand Office -> PDF preview (`GET /api/v1/kb/original?preview=pdf`) with AbortController, monotonic seq, and Blob URL cleanup
+  const handleSwitchToOfficeStructured = useCallback(() => {
+    if (officePdfLoading) {
+      officePdfCtrlRef.current?.cancelInFlight()
+      setOfficePdfLoading(false)
+      setOfficePdfProgress(null)
+    }
+    setViewMode('rendered')
+  }, [officePdfLoading])
+
+  const handleOpenOfficePdfPreview = useCallback(async () => {
+    if (!doc || !detail) return
+    if (!detail.vault.stored) {
+      setOfficePdfNotice('该文档原件尚未完成存档，已保留结构化正文与章节大纲')
+      setViewMode('rendered')
+      return
+    }
+    const ctrl = officePdfCtrlRef.current
+    if (!ctrl) return
+    if (officePdfBlobUrl) {
+      setOfficePdfNotice(null)
+      setViewMode('office_pdf')
+      return
+    }
+    if (officePdfLoading) {
+      setViewMode('office_pdf')
+      return
+    }
+
+    setViewMode('office_pdf')
+    setOfficePdfLoading(true)
+    setOfficePdfNotice(null)
+    setOfficePdfProgress(null)
+
+    const res = await ctrl.load({
+      artifactId: doc.id,
+      sha: activeSha,
+      maxBytes: 48 * 1024 * 1024,
+      onProgress: (loaded, total) => {
+        setOfficePdfProgress({ loaded, total })
+      },
+    })
+
+    if (res.outcome === 'aborted' || res.outcome === 'stale') {
+      return
+    }
+    setOfficePdfLoading(false)
+    if (res.outcome === 'fallback') {
+      setOfficePdfNotice(res.notice || OFFICE_PREVIEW_UNAVAILABLE_NOTICE)
+      setViewMode((cur) => (cur === 'office_pdf' ? 'rendered' : cur))
+      return
+    }
+    setOfficePdfBlobUrl(res.blobUrl)
+  }, [doc, detail, activeSha, officePdfBlobUrl, officePdfLoading])
 
   // 4. Download archived original bytes safely
   const handleDownloadOriginal = async () => {
@@ -1152,7 +1238,10 @@ export function KbOriginalViewer({
               role="tab"
               aria-selected={viewMode === 'rendered'}
               data-testid="kb-viewer-mode-rendered"
-              onClick={() => setViewMode('rendered')}
+              onClick={() => {
+                if (viewerFormat === 'office') handleSwitchToOfficeStructured()
+                else setViewMode('rendered')
+              }}
               className={`px-2.5 py-1 rounded-[var(--r-micro)] transition-colors ${
                 viewMode === 'rendered'
                   ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-[var(--shadow-sm)]'
@@ -1169,6 +1258,23 @@ export function KbOriginalViewer({
                       ? '结构化正文'
                       : '阅读视图'}
             </button>
+            {viewerFormat === 'office' ? (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === 'office_pdf'}
+                data-testid="kb-viewer-mode-office-pdf"
+                onClick={() => void handleOpenOfficePdfPreview()}
+                className={`px-2.5 py-1 rounded-[var(--r-micro)] inline-flex items-center gap-1 transition-colors ${
+                  viewMode === 'office_pdf'
+                    ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-[var(--shadow-sm)]'
+                    : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
+                }`}
+              >
+                <FileText size={11.5} aria-hidden="true" />
+                <span>原版排版 (PDF)</span>
+              </button>
+            ) : null}
             {detail.outline.length > 0 ? (
               <button
                 type="button"
@@ -1211,11 +1317,15 @@ export function KbOriginalViewer({
 
           {/* Right-side format-specific controls (PDF new tab / HTML CSP badge) */}
           <div className="flex items-center gap-1.5">
-            {viewerFormat === 'pdf' && pdfBlobUrl ? (
+            {(viewerFormat === 'pdf' && pdfBlobUrl) ||
+            (viewerFormat === 'office' && viewMode === 'office_pdf' && officePdfBlobUrl) ? (
               <button
                 type="button"
                 data-testid="kb-pdf-open-tab-btn"
-                onClick={() => window.open(pdfBlobUrl, '_blank', 'noopener,noreferrer')}
+                onClick={() => {
+                  const url = viewerFormat === 'office' ? officePdfBlobUrl : pdfBlobUrl
+                  if (url) window.open(url, '_blank', 'noopener,noreferrer')
+                }}
                 className="ut-btn-ghost px-2 py-0.5 text-xs inline-flex items-center gap-1 text-[var(--accent)]"
               >
                 <ExternalLink size={11.5} aria-hidden="true" />
@@ -1458,6 +1568,156 @@ export function KbOriginalViewer({
               />
             )}
           </div>
+        ) : viewerFormat === 'office' ? (
+          /* CASE 4: DOCX / DOC / PPTX / PPT / XLSX / XLS — Structured Text default + On-Demand 「原版排版 (PDF)」 Toggle */
+          viewMode === 'office_pdf' ? (
+            <div data-testid="kb-viewer-office-pdf" className="flex-1 min-h-0 flex flex-col overflow-hidden">
+              {officePdfLoading ? (
+                <div className="flex-1 flex flex-col items-center justify-center gap-2.5 text-xs text-[var(--ink-tertiary)] p-6">
+                  <span className="w-2 h-2 rounded-full bg-[var(--accent)] animate-pulse" />
+                  <span>
+                    正在生成并加载原版排版 PDF…
+                    {officePdfProgress
+                      ? ` (${formatFileSize(officePdfProgress.loaded)}${officePdfProgress.total ? ` / ${formatFileSize(officePdfProgress.total)}` : ''})`
+                      : ''}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleSwitchToOfficeStructured}
+                    className="ut-btn-ghost px-2.5 py-1 text-xs"
+                  >
+                    先看结构化正文
+                  </button>
+                </div>
+              ) : officePdfBlobUrl && (!isMobilePdf || officePdfMobileInline) ? (
+                <iframe
+                  data-testid="kb-office-pdf-iframe"
+                  title={`${doc.title} 原版排版预览`}
+                  src={officePdfBlobUrl}
+                  referrerPolicy="no-referrer"
+                  className="w-full h-full border-0 bg-[var(--bg-surface)]"
+                />
+              ) : officePdfBlobUrl ? (
+                /* Mobile Office PDF Fallback: New-Tab / Download + Optional Inline + Structured Text */
+                <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4 flex flex-col gap-4">
+                  <div className="ut-card p-4 flex flex-col gap-3">
+                    <div className="text-[13.5px] font-semibold text-[var(--ink-primary)]">
+                      移动浏览器原版排版 PDF 阅览
+                    </div>
+                    <p className="text-xs text-[var(--ink-secondary)] leading-relaxed">
+                      移动端浏览器对内嵌 PDF 支持有限，推荐使用新标签全屏翻阅或直接下载原件查看。
+                    </p>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => window.open(officePdfBlobUrl, '_blank', 'noopener,noreferrer')}
+                        className="ut-btn-primary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
+                      >
+                        <ExternalLink size={12} aria-hidden="true" />
+                        <span>新标签打开原版 PDF</span>
+                      </button>
+                      {detail.vault.stored ? (
+                        <button
+                          type="button"
+                          disabled={downloading}
+                          onClick={() => void handleDownloadOriginal()}
+                          className="ut-btn-sec px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+                        >
+                          <Download size={12} aria-hidden="true" />
+                          <span>下载 {docKindLabel(doc.kind)} 原件</span>
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        onClick={() => setOfficePdfMobileInline(true)}
+                        className="ut-btn-ghost px-2.5 py-1.5 text-xs"
+                      >
+                        仍尝试页内嵌入
+                      </button>
+                    </div>
+                  </div>
+                  {renderedMdTree ? <Markdown tree={renderedMdTree} /> : null}
+                </div>
+              ) : (
+                <div className="flex-1 flex flex-col items-center justify-center gap-2.5 text-xs text-[var(--ink-tertiary)] p-6">
+                  <span>尚未加载原版排版 PDF 预览</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenOfficePdfPreview()}
+                      className="ut-btn-primary px-3 py-1.5 text-xs font-medium"
+                    >
+                      加载原版排版 (PDF)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSwitchToOfficeStructured}
+                      className="ut-btn-ghost px-2.5 py-1.5 text-xs"
+                    >
+                      返回结构化正文
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div data-testid="kb-viewer-office" className="flex-1 min-h-0 overflow-y-auto px-5 py-4 flex flex-col gap-4">
+              {officePdfNotice ? (
+                <div
+                  role="status"
+                  data-testid="kb-office-pdf-notice"
+                  className="px-3.5 py-2.5 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/75 text-xs text-[var(--ink-secondary)] flex items-center justify-between gap-2"
+                >
+                  <span>{officePdfNotice}</span>
+                  <button
+                    type="button"
+                    aria-label="关闭提示"
+                    onClick={() => setOfficePdfNotice(null)}
+                    className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] shrink-0"
+                  >
+                    <Icon name="close" size={12} />
+                  </button>
+                </div>
+              ) : null}
+              <div className="ut-card px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
+                <div className="min-w-0">
+                  <div className="text-xs font-semibold text-[var(--ink-primary)]">
+                    {docKindLabel(doc.kind)} 结构化阅览
+                  </div>
+                  <div className="text-[11.5px] text-[var(--ink-tertiary)] mt-0.5">
+                    已即时展示章节大纲、正文与表格；可按需切换「原版排版 (PDF)」或下载原件查看。
+                  </div>
+                </div>
+                {detail.vault.stored ? (
+                  <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                    <button
+                      type="button"
+                      data-testid="kb-office-open-pdf-btn"
+                      onClick={() => void handleOpenOfficePdfPreview()}
+                      className="ut-btn-sec px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
+                    >
+                      <FileText size={12} aria-hidden="true" />
+                      <span>原版排版 (PDF)</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={downloading}
+                      onClick={() => void handleDownloadOriginal()}
+                      className="ut-btn-primary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
+                    >
+                      <Download size={12} aria-hidden="true" />
+                      <span>{downloading ? '下载中…' : `下载 ${docKindLabel(doc.kind)} 原件`}</span>
+                    </button>
+                  </div>
+                ) : null}
+              </div>
+              {renderedMdTree ? (
+                <Markdown tree={renderedMdTree} />
+              ) : (
+                <div className="text-xs text-[var(--ink-tertiary)]">该文档暂无可展示的提取正文。</div>
+              )}
+            </div>
+          )
         ) : origLoading ? (
           /* Loading Original Stream Progress */
           <div className="flex-1 flex flex-col items-center justify-center gap-2 text-xs text-[var(--ink-tertiary)] p-6">
@@ -1572,36 +1832,6 @@ export function KbOriginalViewer({
                   <div className="text-xs text-[var(--ink-tertiary)]">暂无可预览的网页内容</div>
                 )}
               </div>
-            )}
-          </div>
-        ) : viewerFormat === 'office' ? (
-          /* CASE 4: DOCX / PPTX / XLSX — PageIndex Outline + Extracted Text/Tables + Download Original */
-          <div data-testid="kb-viewer-office" className="flex-1 min-h-0 overflow-y-auto px-5 py-4 flex flex-col gap-4">
-            <div className="ut-card px-4 py-3 flex items-center justify-between gap-3 flex-wrap">
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-[var(--ink-primary)]">
-                  {docKindLabel(doc.kind)} 结构化阅览
-                </div>
-                <div className="text-[11.5px] text-[var(--ink-tertiary)] mt-0.5">
-                  已提取章节大纲、正文与表格内容；如需完整排版与批注请下载原件查看。
-                </div>
-              </div>
-              {detail.vault.stored ? (
-                <button
-                  type="button"
-                  disabled={downloading}
-                  onClick={() => void handleDownloadOriginal()}
-                  className="ut-btn-primary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5 shrink-0"
-                >
-                  <Download size={12} aria-hidden="true" />
-                  <span>{downloading ? '下载中…' : `下载 ${docKindLabel(doc.kind)} 原件`}</span>
-                </button>
-              ) : null}
-            </div>
-            {renderedMdTree ? (
-              <Markdown tree={renderedMdTree} />
-            ) : (
-              <div className="text-xs text-[var(--ink-tertiary)]">该文档暂无可展示的提取正文。</div>
             )}
           </div>
         ) : viewerFormat === 'csv' && csvTable ? (

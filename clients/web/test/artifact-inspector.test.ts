@@ -279,8 +279,8 @@ describe('ArtifactInspector & workbench integration contracts (#206 / PD-02 / PD
     devDependencies: Record<string, string>
   }
 
-  it('extends InspectorSelection & InspectorPane without adding a 5th primary NavTab', () => {
-    assert.match(workbenchSrc, /export type NavTab = 'chat' \| 'work' \| 'reflect' \| 'self' \| 'settings'/)
+  it('extends InspectorSelection & InspectorPane cleanly alongside primary NavTabs', () => {
+    assert.match(workbenchSrc, /export type NavTab = 'chat' \| 'work' \| 'reflect' \| 'self' \| 'kb' \| 'settings'/)
     assert.ok(workbenchSrc.includes("kind: 'artifact'"))
     assert.ok(inspectorPaneSrc.includes("artifact: '交付物预览'"))
     assert.ok(inspectorPaneSrc.includes('<ArtifactInspector'))
