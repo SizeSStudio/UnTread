@@ -219,9 +219,8 @@ export interface KbConfig {
   dbPath: string;
   snapshotHtmlPath: string;
   mcpLogPath: string;
+  /** @deprecated Retired in Wave 4-A; ignored at runtime. */
   wikiViewDir?: string;
-  /** Opt-in flag for legacy static Git wiki-view/ markdown generation (default false). */
-  enableLegacyWikiView?: boolean;
   ocrBinaryPath?: string;
   watchDirs?: string[];
   sessionLookbackDays: number;

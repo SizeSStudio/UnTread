@@ -12,6 +12,7 @@ import {
   KbCommitBlobReq,
   KbPushDeltaReq,
   KbQueryReq,
+  KbRenderPreviewReq,
   type KbApplyL3Res,
   type KbApplyMetaRes,
   type KbCapability,
@@ -19,6 +20,7 @@ import {
   type KbNotifyReq,
   type KbPushDeltaRes,
   type KbQueryRes,
+  type KbRenderPreviewRes,
   type KbScope,
 } from "../../protocol/node/kb.ts";
 import {
@@ -37,6 +39,7 @@ import {
   loadKbConfig,
   MAX_NOTIFY_DOCS,
   openDb,
+  resolveArtifactBlob,
   resolveKbConfigPath,
   startLocalWatchers,
   verifyDeltaBlobsBeforeTx,
@@ -60,6 +63,11 @@ import {
   drainVaultUploadQueue,
   resolveIngestBlobStore,
 } from "../../kb/src/vault/ingest-hook.ts";
+import {
+  PreviewError,
+  renderOfficePreview,
+  type SofficeRunner,
+} from "../../kb/src/vault/preview.ts";
 import { createBlobStore } from "../../kb/src/vault/store.ts";
 import {
   VaultInvalidKeyError,
@@ -88,6 +96,7 @@ export interface NodeKb {
   applyL3(body: unknown): Promise<{ status: number; body: unknown }>;
   commitBlob(body: unknown): Promise<{ status: number; body: unknown }>;
   applyDelta(body: unknown): Promise<{ status: number; body: unknown }>;
+  renderPreview(body: unknown): Promise<{ status: number; body: unknown }>;
   drainVaultOnce(): Promise<void>;
   close(): void;
 }
@@ -97,6 +106,9 @@ export interface NodeKbWriteOps {
   applyL3Results?: (db: DatabaseSync, items: readonly ApplyL3Item[], cfg?: KbConfig) => ApplyL3Result | Promise<ApplyL3Result>;
   resolveIngestBlobStore?: typeof resolveIngestBlobStore;
   drainVaultUploadQueue?: typeof drainVaultUploadQueue;
+  renderOfficePreview?: typeof renderOfficePreview;
+  runSoffice?: SofficeRunner;
+  sofficeBin?: string;
 }
 
 export interface NodeKbOpts {
@@ -225,6 +237,7 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
   const applyL3Fn = opts.writeOps?.applyL3Results ?? applyL3Results;
   const resolveStoreFn = opts.writeOps?.resolveIngestBlobStore ?? resolveIngestBlobStore;
   const drainQueueFn = opts.writeOps?.drainVaultUploadQueue ?? drainVaultUploadQueue;
+  const renderPreviewFn = opts.writeOps?.renderOfficePreview ?? renderOfficePreview;
   let loaded: LoadedKbConfig | null = null;
   let watcher: { close: () => void; watchedCount: number } | null = null;
   let drainTimer: ReturnType<typeof setInterval> | null = null;
@@ -723,6 +736,117 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
         skipped_conflicts: txResult.skipped_conflicts,
       };
       return { status: 200, body: wireRes };
+    },
+
+    async renderPreview(body: unknown): Promise<{ status: number; body: unknown }> {
+      const parsed = KbRenderPreviewReq.safeParse(body);
+      if (!parsed.success) {
+        return {
+          status: 400,
+          body: {
+            error: `bad kb render-preview: ${parsed.error.issues.slice(0, 3).map((i) => `${i.path.join(".") || "body"} ${i.message}`).join("; ")}`,
+            code: "invalid_request",
+          },
+        };
+      }
+      const kb = ensureConfig();
+      if (!kb || !existsSync(kb.cfg.dbPath)) {
+        return { status: 503, body: { error: "本机知识库未配置或未就绪", code: "local_node_offline" } };
+      }
+
+      const req = parsed.data;
+      let resolved;
+      try {
+        resolved = withReadOnlyDb(kb.cfg.dbPath, (db) =>
+          resolveArtifactBlob(db, req.artifact_id, {
+            sha: req.sha,
+            scope: req.scope,
+            isOwnerClient: req.scope === "owner",
+          }),
+        );
+      } catch (e) {
+        if (e instanceof KbReadOnlyRecoveryError) {
+          return { status: 503, body: { error: e.message, code: "kb_busy" } };
+        }
+        if (isBusySqliteError(e)) {
+          return { status: 503, body: { error: (e as Error).message, code: "kb_busy" } };
+        }
+        const msg = String((e as Error)?.message ?? e).slice(0, 200);
+        log("kb render-preview lookup failed", { artifact_id: req.artifact_id, err: msg });
+        return { status: 500, body: { error: `kb render-preview lookup failed: ${msg}`, code: "internal_error" } };
+      }
+
+      if (!resolved) {
+        return { status: 404, body: { error: "文档或指定版本不存在", code: "not_found" } };
+      }
+      const isPrivate = resolved.sensitivity === "private_self" || resolved.blob_key.startsWith("personal/");
+      if (isPrivate && req.scope !== "owner") {
+        return { status: 403, body: { error: "无权预览私密原件", code: "forbidden_scope" } };
+      }
+      if (
+        resolved.vault_status !== "stored" ||
+        !resolved.blob_key ||
+        !/^[0-9a-f]{64}$/i.test(resolved.blob_sha256)
+      ) {
+        return { status: 409, body: { error: "原件尚未归档到 Vault", code: "vault_not_ready" } };
+      }
+
+      const secrets = loadNodeSecrets(env);
+      const getSecret = (k: string) => secrets.get(k);
+      let opened: { store: BlobStore; owned: boolean; vaultCfg: VaultConfig } | null = null;
+      try {
+        opened = openSyncBlobStore(kb, getSecret);
+        const rendered = await renderPreviewFn({
+          blobStore: opened.store,
+          vaultCfg: opened.vaultCfg,
+          factoryOpts: { getSecret },
+          sourceBlobKey: resolved.blob_key,
+          sourceSha256: resolved.blob_sha256.trim().toLowerCase(),
+          sourceBlobEncoding: resolved.blob_encoding,
+          sourceOriginalBytes: resolved.original_bytes > 0 ? resolved.original_bytes : undefined,
+          uri: resolved.uri,
+          filename: resolved.title,
+          kind: resolved.kind,
+          mime: resolved.blob_mime,
+          isPrivate,
+          ...(opts.writeOps?.runSoffice ? { runSoffice: opts.writeOps.runSoffice } : {}),
+          ...((opts.writeOps?.sofficeBin ?? env.UT_SOFFICE_BIN)
+            ? { sofficeBin: opts.writeOps?.sofficeBin ?? env.UT_SOFFICE_BIN }
+            : {}),
+        });
+        const wireRes: KbRenderPreviewRes = {
+          ok: true,
+          preview_key: rendered.previewKey,
+          stored_bytes: rendered.storedBytes,
+          blob_encoding: rendered.blobEncoding,
+          cached: rendered.cached,
+        };
+        return { status: 200, body: wireRes };
+      } catch (e) {
+        if (e instanceof PreviewError) {
+          return { status: e.status, body: { error: e.message, code: e.code } };
+        }
+        if (e instanceof VaultKeyMissingError) {
+          return { status: 503, body: { error: e.message, code: "vault_unavailable" } };
+        }
+        if (e instanceof VaultTooLargeError) {
+          return { status: 413, body: { error: e.message, code: "preview_source_too_large" } };
+        }
+        if (e instanceof VaultInvalidKeyError) {
+          return { status: 400, body: { error: e.message, code: "invalid_request" } };
+        }
+        const errCode = (e as NodeJS.ErrnoException | undefined)?.code;
+        if (errCode === "ENOENT") {
+          return { status: 409, body: { error: "Vault 中暂未找到该原件", code: "vault_not_ready" } };
+        }
+        const msg = String((e as Error)?.message ?? e).slice(0, 200);
+        log("kb render-preview failed", { artifact_id: req.artifact_id, err: msg });
+        return { status: 503, body: { error: `kb render-preview failed: ${msg}`, code: "vault_unavailable" } };
+      } finally {
+        if (opened?.owned) {
+          try { opened.store.close?.(); } catch { /* ignore */ }
+        }
+      }
     },
 
     async drainVaultOnce(): Promise<void> {

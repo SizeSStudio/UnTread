@@ -212,18 +212,6 @@ export function prepareStatements(db: DatabaseSync) {
       summary = excluded.summary,
       sensitivity = excluded.sensitivity
   `);
-  const upsertClaim = db.prepare(`
-    INSERT INTO claims(claim_key, domain, entity_id, topic, text, status, superseded_by, source_artifact, doc_date, confidence, human_locked, updated_at, sensitivity)
-    VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-    ON CONFLICT(claim_key) WHERE claim_key IS NOT NULL DO UPDATE SET
-      domain = excluded.domain,
-      entity_id = excluded.entity_id,
-      sensitivity = excluded.sensitivity,
-      text = CASE WHEN claims.human_locked = 1 THEN claims.text ELSE excluded.text END,
-      status = CASE WHEN claims.human_locked = 1 THEN claims.status ELSE excluded.status END,
-      doc_date = CASE WHEN excluded.doc_date != '' THEN excluded.doc_date ELSE claims.doc_date END,
-      updated_at = excluded.updated_at
-  `);
   const upsertView = db.prepare(`
     INSERT INTO views(view_key, domain, entity_id, observer, topic, text, source_artifact, sensitivity)
     VALUES(?, ?, ?, ?, ?, ?, ?, ?)
@@ -285,7 +273,6 @@ export function prepareStatements(db: DatabaseSync) {
     pruneArtifactVersions,
     enqueueVaultUpload,
     insertEvent,
-    upsertClaim,
     upsertView,
     insertEdge,
     delStaleDomainEdges,

@@ -23,9 +23,15 @@ import {
 } from "../../protocol/api/kb.ts";
 import { SearchRes } from "../../protocol/api/search.ts";
 import type { Frame, Req } from "../../protocol/frames.ts";
-import type { KbApplyMetaRes, KbNotifyRes } from "../../protocol/node/kb.ts";
+import type { KbApplyMetaRes, KbNotifyRes, KbRenderPreviewRes } from "../../protocol/node/kb.ts";
+import { KbBoardRes } from "../../protocol/api/itself.ts";
 import type { ResolvedArtifactBlob } from "../../kb/src/query.ts";
-import { VaultDecryptRequiredError, type ReadOnlyBlobStore } from "../../kb/src/vault/types.ts";
+import {
+  computePreviewVaultKey,
+  PREVIEW_MAX_SOURCE_BYTES,
+  VaultDecryptRequiredError,
+  type ReadOnlyBlobStore,
+} from "../../kb/src/vault/types.ts";
 import { createApi, type Conn, type DispatchCaller } from "../src/api/index.ts";
 import { MAX_SERVER_DECOMPRESS_END } from "../src/api/kb-docs.ts";
 import { CORE_OWN_SECRETS, isOwnSecret } from "../src/config/own-secrets.ts";
@@ -1078,6 +1084,333 @@ describe("Wave 1-C Secrets Lockdown, Node Write-Lock Timeouts & KB-06 Rebrand", 
       assert.ok(existsSync(join(REPO_ROOT, "kb", "src", "cli.ts")));
     } finally {
       useConfigDir(undefined);
+      env.cleanup();
+    }
+  });
+});
+
+describe("Wave 4-B GET /api/v1/kb/original?preview=pdf & Wave 4-A kb-board compatibility shell", () => {
+  it("handles preview cache miss→node render→stream, cache hit without waking Node, private personal/preview/* decrypt & 403/413/503/400 guards", async () => {
+    const env = await makeTempHubWithKb();
+    try {
+      const workSha = "1".repeat(64);
+      const privSha = "2".repeat(64);
+      const hugeSha = "3".repeat(64);
+      const mdSha = "4".repeat(64);
+
+      const workPreviewKey = computePreviewVaultKey(workSha, false);
+      const privPreviewKey = computePreviewVaultKey(privSha, true);
+      const workPdf = Buffer.from("%PDF-1.4\n% Work Roadmap Slides\n".repeat(12), "ascii");
+      const privPdf = Buffer.from("%PDF-1.4\n% Private Personal Docx\n".repeat(10), "ascii");
+
+      const blobs: Record<string, ResolvedArtifactBlob> = {
+        "art:office:work": {
+          artifact_id: "art:office:work",
+          matched_source: "current",
+          title: "Q4 Architecture Roadmap",
+          uri: "/docs/roadmap.pptx",
+          kind: "pptx",
+          sensitivity: "public_work",
+          lifecycle_status: "canonical",
+          vault_status: "stored",
+          blob_key: `work/${workSha.slice(0, 2)}/${workSha}`,
+          blob_sha256: workSha,
+          blob_encoding: "identity",
+          blob_bytes: 1024,
+          original_bytes: 1024,
+          blob_mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+          mtime: 1_700_000_000_000,
+        },
+        "art:office:priv": {
+          artifact_id: "art:office:priv",
+          matched_source: "current",
+          title: "Private Review",
+          uri: "/personal/review.docx",
+          kind: "docx",
+          sensitivity: "private_self",
+          lifecycle_status: "canonical",
+          vault_status: "stored",
+          blob_key: `personal/${privSha.slice(0, 2)}/${privSha}`,
+          blob_sha256: privSha,
+          blob_encoding: "aes256gcm",
+          blob_bytes: 2048,
+          original_bytes: 1500,
+          blob_mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          mtime: 1_700_000_000_000,
+        },
+        "art:office:huge": {
+          artifact_id: "art:office:huge",
+          matched_source: "current",
+          title: "Huge Deck",
+          uri: "/docs/huge.pptx",
+          kind: "pptx",
+          sensitivity: "public_work",
+          lifecycle_status: "canonical",
+          vault_status: "stored",
+          blob_key: `work/${hugeSha.slice(0, 2)}/${hugeSha}`,
+          blob_sha256: hugeSha,
+          blob_encoding: "identity",
+          blob_bytes: PREVIEW_MAX_SOURCE_BYTES + 1,
+          original_bytes: PREVIEW_MAX_SOURCE_BYTES + 1,
+          blob_mime: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+          mtime: 1_700_000_000_000,
+        },
+        "art:doc:md": {
+          artifact_id: "art:doc:md",
+          matched_source: "current",
+          title: "Plain Note",
+          uri: "/docs/note.md",
+          kind: "markdown",
+          sensitivity: "public_work",
+          lifecycle_status: "canonical",
+          vault_status: "stored",
+          blob_key: `work/${mdSha.slice(0, 2)}/${mdSha}`,
+          blob_sha256: mdSha,
+          blob_encoding: "identity",
+          blob_bytes: 200,
+          original_bytes: 200,
+          blob_mime: "text/markdown; charset=utf-8",
+          mtime: 1_700_000_000_000,
+        },
+        "art:feishu:fake-docx-title": {
+          artifact_id: "art:feishu:fake-docx-title",
+          matched_source: "current",
+          title: "架构方案.docx",
+          uri: "feishu://doc/9",
+          kind: "feishu_doc",
+          sensitivity: "public_work",
+          lifecycle_status: "canonical",
+          vault_status: "stored",
+          blob_key: `work/${mdSha.slice(0, 2)}/${mdSha}`,
+          blob_sha256: mdSha,
+          blob_encoding: "identity",
+          blob_bytes: 200,
+          original_bytes: 200,
+          blob_mime: "application/json; charset=utf-8",
+          mtime: 1_700_000_000_000,
+        },
+        "art:office:upper-sha": {
+          artifact_id: "art:office:upper-sha",
+          matched_source: "current",
+          title: "Legacy Uppercase Sha",
+          uri: "/docs/legacy.ppt",
+          kind: "ppt",
+          sensitivity: "public_work",
+          lifecycle_status: "canonical",
+          vault_status: "stored",
+          blob_key: `work/${workSha.slice(0, 2)}/${workSha}`,
+          blob_sha256: workSha.toUpperCase(),
+          blob_encoding: "identity",
+          blob_bytes: 1024,
+          original_bytes: 1024,
+          blob_mime: "",
+          mtime: 1_700_000_000_000,
+        },
+      };
+
+      const stored = new Map<string, Buffer>();
+      const seenRanges: Array<{ key: string; decrypt?: boolean }> = [];
+      const nodeCalls: Array<{ path: string; body: unknown }> = [];
+      let allowOwner = true;
+      let nodeMode: "ok" | "missing_soffice" | "offline" = "ok";
+
+      const fakeStore: ReadOnlyBlobStore = {
+        driver: "s3",
+        async head(key) {
+          const hit = stored.get(key);
+          return hit ? { exists: true, bytes: hit.length } : { exists: false, bytes: 0 };
+        },
+        async getRange(key, offset, len, opts) {
+          seenRanges.push({ key, decrypt: opts?.decrypt });
+          if (key.startsWith("personal/") && opts?.decrypt !== true) {
+            throw new VaultDecryptRequiredError(key);
+          }
+          const buf = stored.get(key);
+          if (!buf) {
+            const err = new Error("ENOENT") as NodeJS.ErrnoException;
+            err.code = "ENOENT";
+            throw err;
+          }
+          return { data: buf.subarray(offset, offset + len), total: buf.length };
+        },
+        async getStream() {
+          throw new Error("unused");
+        },
+      };
+
+      const callLocalNode: LocalNodeCaller = async (path, body) => {
+        nodeCalls.push({ path, body });
+        if (nodeMode === "missing_soffice") {
+          return { status: 503, body: { error: "soffice missing", code: "preview_unavailable" } };
+        }
+        if (nodeMode === "offline") {
+          return { status: 503, body: { error: "local node offline", code: "local_node_offline" } };
+        }
+        const reqBody = body as { artifact_id: string; sha: string; scope: string };
+        if (reqBody.artifact_id === "art:office:priv") {
+          stored.set(privPreviewKey, privPdf);
+          const res: KbRenderPreviewRes = {
+            ok: true,
+            preview_key: privPreviewKey,
+            stored_bytes: privPdf.length + 100,
+            blob_encoding: "aes256gcm",
+            cached: false,
+          };
+          return { status: 200, body: res };
+        }
+        stored.set(workPreviewKey, workPdf);
+        const res: KbRenderPreviewRes = {
+          ok: true,
+          preview_key: workPreviewKey,
+          stored_bytes: workPdf.length,
+          blob_encoding: "identity",
+          cached: false,
+        };
+        return { status: 200, body: res };
+      };
+
+      const api = createApi({
+        db: env.db,
+        blobs: env.h.blobs,
+        home: env.h,
+        hubSha: () => "sha",
+        authorize,
+        kbNodes: env.localKb,
+        callLocalNode,
+        kbDocsOps: {
+          resolveArtifactBlob: (_kbDb, aid) => blobs[aid] ?? null,
+          openBlobStore: () => fakeStore,
+          isOwnerClient: () => allowOwner,
+        },
+      });
+
+      // 1) Unsupported format (.md AND feishu_doc JSON with .docx-like title) -> 400 unsupported_preview_format without calling Node
+      const rMd = await api.dispatch(
+        makeReq("GET", "/api/v1/kb/original", { query: { artifact_id: "art:doc:md", preview: "pdf" } }),
+        CLIENT,
+      );
+      assert.equal(rMd.status, 400);
+      assert.equal((rMd.body as { code: string }).code, "unsupported_preview_format");
+      const rFeishuFake = await api.dispatch(
+        makeReq("GET", "/api/v1/kb/original", { query: { artifact_id: "art:feishu:fake-docx-title", preview: "pdf" } }),
+        CLIENT,
+      );
+      assert.equal(rFeishuFake.status, 400);
+      assert.equal((rFeishuFake.body as { code: string }).code, "unsupported_preview_format");
+      assert.equal(nodeCalls.length, 0);
+
+      // 2) Oversize (>50 MiB) -> 413 preview_source_too_large without calling Node
+      const rHuge = await api.dispatch(
+        makeReq("GET", "/api/v1/kb/original", { query: { artifact_id: "art:office:huge", preview: "pdf" } }),
+        CLIENT,
+      );
+      assert.equal(rHuge.status, 413);
+      assert.equal((rHuge.body as { code: string }).code, "preview_source_too_large");
+      assert.equal(nodeCalls.length, 0);
+
+      // 3) Cache miss on work .pptx -> calls /node/v1/kb/render-preview once, returns PDF chunk 0
+      const rMiss = await api.dispatch(
+        makeReq("GET", "/api/v1/kb/original", {
+          query: { artifact_id: "art:office:work", preview: "pdf", offset: "0", len: "64" },
+        }),
+        CLIENT,
+      );
+      assert.equal(rMiss.status, 200);
+      const bMiss = KbOriginalRes.parse(rMiss.body);
+      assert.equal(bMiss.mime, "application/pdf");
+      assert.equal(bMiss.filename, "roadmap.pdf");
+      assert.equal(bMiss.content_encoding, "identity");
+      assert.equal(bMiss.total, workPdf.length);
+      assert.equal(bMiss.next_offset, 64);
+      assert.equal(bMiss.etag, `"${workSha}:preview-pdf"`);
+      assert.deepEqual(Buffer.from(bMiss.data_b64, "base64"), workPdf.subarray(0, 64));
+      assert.equal(nodeCalls.length, 1);
+      assert.equal(nodeCalls[0]!.path, "/node/v1/kb/render-preview");
+      assert.equal(seenRanges.at(-1)?.decrypt, false);
+
+      // 4) Subsequent chunk (cache hit!) & uppercase legacy sha normalization stream directly from Vault WITHOUT waking Node!
+      const rHit = await api.dispatch(
+        makeReq("GET", "/api/v1/kb/original", {
+          query: { artifact_id: "art:office:work", preview: "pdf", offset: "64", len: "1024" },
+        }),
+        CLIENT,
+      );
+      assert.equal(rHit.status, 200);
+      const bHit = KbOriginalRes.parse(rHit.body);
+      assert.equal(bHit.next_offset, null);
+      assert.deepEqual(Buffer.from(bHit.data_b64, "base64"), workPdf.subarray(64));
+      assert.equal(nodeCalls.length, 1, "cache hit MUST NOT call local Node");
+
+      const rUpper = await api.dispatch(
+        makeReq("GET", "/api/v1/kb/original", {
+          query: { artifact_id: "art:office:upper-sha", preview: "pdf" },
+        }),
+        CLIENT,
+      );
+      assert.equal(rUpper.status, 200);
+      const bUpper = KbOriginalRes.parse(rUpper.body);
+      assert.equal(bUpper.sha256, workSha);
+      assert.equal(bUpper.filename, "legacy.pdf");
+      assert.equal(nodeCalls.length, 1, "normalized uppercase sha must hit existing lowercase cache key");
+
+      // 5) Private personal/* preview: non-owner strictly rejected (403) before Vault or Node
+      allowOwner = false;
+      const rPrivForb = await api.dispatch(
+        makeReq("GET", "/api/v1/kb/original", { query: { artifact_id: "art:office:priv", preview: "pdf" } }),
+        CLIENT,
+      );
+      assert.equal(rPrivForb.status, 403);
+      assert.equal((rPrivForb.body as { code: string }).code, "forbidden_scope");
+      assert.equal(nodeCalls.length, 1);
+
+      // 6) Private personal/* preview as owner -> renders personal/preview/* + decrypt=true on miss and hit
+      allowOwner = true;
+      const rPrivMiss = await api.dispatch(
+        makeReq("GET", "/api/v1/kb/original", { query: { artifact_id: "art:office:priv", preview: "pdf" } }),
+        CLIENT,
+      );
+      assert.equal(rPrivMiss.status, 200);
+      const bPriv = KbOriginalRes.parse(rPrivMiss.body);
+      assert.equal(bPriv.mime, "application/pdf");
+      assert.equal(bPriv.filename, "review.pdf");
+      assert.deepEqual(Buffer.from(bPriv.data_b64, "base64"), privPdf);
+      assert.equal(nodeCalls.length, 2);
+      assert.equal(seenRanges.at(-1)?.key, privPreviewKey);
+      assert.equal(seenRanges.at(-1)?.decrypt, true, "personal/preview/* MUST always be read with decrypt=true");
+
+      // Second private read hits cache without waking Node
+      const rPrivHit = await api.dispatch(
+        makeReq("GET", "/api/v1/kb/original", { query: { artifact_id: "art:office:priv", preview: "pdf" } }),
+        CLIENT,
+      );
+      assert.equal(rPrivHit.status, 200);
+      assert.equal(nodeCalls.length, 2);
+      assert.equal(seenRanges.at(-1)?.decrypt, true);
+
+      // 7) 503 preview_unavailable when LibreOffice missing OR local node offline
+      stored.delete(workPreviewKey);
+      nodeMode = "missing_soffice";
+      const rNoSoffice = await api.dispatch(
+        makeReq("GET", "/api/v1/kb/original", { query: { artifact_id: "art:office:work", preview: "pdf" } }),
+        CLIENT,
+      );
+      assert.equal(rNoSoffice.status, 503);
+      assert.equal((rNoSoffice.body as { code: string }).code, "preview_unavailable");
+
+      nodeMode = "offline";
+      const rOffline = await api.dispatch(
+        makeReq("GET", "/api/v1/kb/original", { query: { artifact_id: "art:office:work", preview: "pdf" } }),
+        CLIENT,
+      );
+      assert.equal(rOffline.status, 503);
+      assert.equal((rOffline.body as { code: string }).code, "preview_unavailable");
+
+      // 8) Wave 4-A compatibility shell: GET /api/v1/memory/kb-board remains 200 & schema-valid
+      const rBoard = await api.dispatch(makeReq("GET", "/api/v1/memory/kb-board"), CLIENT);
+      assert.equal(rBoard.status, 200);
+      const parsedBoard = KbBoardRes.parse(rBoard.body);
+      assert.equal(parsedBoard.connected, true);
+    } finally {
       env.cleanup();
     }
   });

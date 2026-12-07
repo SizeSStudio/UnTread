@@ -260,6 +260,7 @@ export const KbOriginalQuery = z.object({
   offset: qUint.optional(),
   len: qUint.optional(),
   decompress: qBool.optional(),
+  preview: z.enum(["pdf"]).optional(),
 });
 export type KbOriginalQuery = z.infer<typeof KbOriginalQuery>;
 

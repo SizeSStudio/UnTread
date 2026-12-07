@@ -25,7 +25,7 @@ import {
 } from "../../../protocol/api/kb.ts";
 import { BLOB_CHUNK } from "../../../protocol/api/read.ts";
 import type { Req } from "../../../protocol/frames.ts";
-import { KbApplyMetaRes } from "../../../protocol/node/kb.ts";
+import { KbApplyMetaRes, KbRenderPreviewRes } from "../../../protocol/node/kb.ts";
 import {
   getKbDocDetail,
   queryKbDocs,
@@ -37,7 +37,11 @@ import {
 } from "../../../kb/src/query.ts";
 import type { LoadedKbConfig } from "../../../kb/src/types.ts";
 import {
+  computePreviewVaultKey,
   createReadOnlyBlobStore,
+  derivePreviewPdfFilename,
+  PREVIEW_MAX_SOURCE_BYTES,
+  resolvePreviewOfficeExt,
   VaultDecryptRequiredError,
   VaultInvalidKeyError,
   VaultKeyMissingError,
@@ -332,8 +336,11 @@ const MIME_BY_EXT: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".htm": "text/html; charset=utf-8",
   ".pdf": "application/pdf",
+  ".doc": "application/msword",
   ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".ppt": "application/vnd.ms-powerpoint",
   ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".xls": "application/vnd.ms-excel",
   ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 };
 
@@ -515,6 +522,7 @@ function extractNodeErrorCode(status: number, body: unknown): string {
   if (status === 403) return "forbidden_scope";
   if (status === 404) return "not_found";
   if (status === 409) return "conflicting_meta";
+  if (status === 413) return "preview_source_too_large";
   if (status === 503) return "kb_busy";
   return "internal_error";
 }
@@ -708,6 +716,100 @@ export function kbDocsRoutes(d: KbDocsRouteDeps): KbDocsRoute[] {
 
         const offset = q.offset ?? 0;
         const chunkLen = Math.min(q.len ?? BLOB_CHUNK, BLOB_CHUNK);
+        const filename = deriveFilename(resolved);
+        const mime = deriveMime(resolved, filename);
+        const vaultCfg = defaultVaultConfig(lookup.loaded);
+
+        if (q.preview === "pdf") {
+          const officeExt = resolvePreviewOfficeExt({
+            uri: resolved.uri,
+            filename,
+            kind: resolved.kind,
+            mime,
+          });
+          if (!officeExt) {
+            return errOut(400, "该文件格式不支持 PDF 预览转换", "unsupported_preview_format");
+          }
+          if (!/^[0-9a-f]{64}$/i.test(resolved.blob_sha256)) {
+            return errOut(409, "原件尚未归档到 Vault", "vault_not_ready");
+          }
+          const normalizedSha = resolved.blob_sha256.trim().toLowerCase();
+          if (resolved.original_bytes > PREVIEW_MAX_SOURCE_BYTES) {
+            return errOut(413, "原件超过 50 MiB 预览上限，请直接下载查看", "preview_source_too_large");
+          }
+
+          const isPrivate =
+            resolved.sensitivity === "private_self" || resolved.blob_key.startsWith("personal/");
+          const previewKey = computePreviewVaultKey(normalizedSha, isPrivate);
+          const previewDecrypt = isPrivate;
+          const previewFilename = derivePreviewPdfFilename(filename);
+          const previewEtag = `"${normalizedSha}:preview-pdf"`;
+
+          let store: ReadOnlyBlobStore | undefined;
+          try {
+            store = openStoreFn(vaultCfg, { getSecret: secret });
+            const head = await store.head(previewKey);
+            if (!head.exists) {
+              if (!d.callLocalNode) {
+                return errOut(503, "本机预览转换服务未连接", "preview_unavailable");
+              }
+              let nodeRes: { status: number; body?: unknown };
+              try {
+                nodeRes = await d.callLocalNode(
+                  "/node/v1/kb/render-preview",
+                  {
+                    artifact_id: q.artifact_id,
+                    sha: normalizedSha,
+                    scope: isOwner ? "owner" : "work_only",
+                  },
+                  45_000,
+                );
+              } catch {
+                return errOut(503, "本机预览转换服务不可用", "preview_unavailable");
+              }
+              if (nodeRes.status !== 200) {
+                const msg = String(
+                  (nodeRes.body as { error?: unknown } | undefined)?.error ?? `预览节点返回 ${nodeRes.status}`,
+                );
+                const rawCode = extractNodeErrorCode(nodeRes.status, nodeRes.body);
+                if (nodeRes.status === 503 && rawCode === "local_node_offline") {
+                  return errOut(503, "本机预览转换节点离线", "preview_unavailable");
+                }
+                return errOut(nodeRes.status, msg, rawCode);
+              }
+              const rendered = KbRenderPreviewRes.safeParse(nodeRes.body);
+              if (!rendered.success || rendered.data.preview_key !== previewKey) {
+                return errOut(503, "本机预览转换节点返回格式异常", "preview_unavailable");
+              }
+              if (isPrivate && rendered.data.blob_encoding !== "aes256gcm") {
+                return errOut(503, "私密预览未加密，已拒绝返回", "vault_unavailable");
+              }
+            }
+
+            const { data, total } = await store.getRange(previewKey, offset, chunkLen, {
+              decrypt: previewDecrypt,
+            });
+            const endOffset = offset + data.length;
+            const nextOffset = data.length > 0 && endOffset < total ? endOffset : null;
+            const body: KbOriginalRes = {
+              data_b64: data.toString("base64"),
+              total,
+              next_offset: nextOffset,
+              mime: "application/pdf",
+              filename: previewFilename,
+              content_encoding: "identity",
+              sha256: normalizedSha,
+              lifecycle_status: resolved.lifecycle_status,
+              etag: previewEtag,
+            };
+            return { status: 200, body };
+          } catch (err) {
+            return mapVaultError(err);
+          } finally {
+            try { store?.close?.(); } catch { /* ignore */ }
+          }
+        }
+
         // Authoritative decrypt & compression flags derived strictly from DB `blob_encoding` (never magic-byte sniffing).
         const decrypt = resolved.blob_encoding === "aes256gcm" || resolved.blob_encoding === "gzip+aes256gcm";
         const isGzip = resolved.blob_encoding === "gzip" || resolved.blob_encoding === "gzip+aes256gcm";
@@ -717,10 +819,7 @@ export function kbDocsRoutes(d: KbDocsRouteDeps): KbDocsRoute[] {
           return errOut(413, "请改用 decompress=0 客户端流式解压或下载原件", "use_compressed_stream");
         }
 
-        const filename = deriveFilename(resolved);
-        const mime = deriveMime(resolved, filename);
         const etag = `"${resolved.blob_sha256}:${wantDecompress ? "plain" : isGzip ? "gzip" : "raw"}"`;
-        const vaultCfg = defaultVaultConfig(lookup.loaded);
         let store: ReadOnlyBlobStore | undefined;
         try {
           store = openStoreFn(vaultCfg, { getSecret: secret });

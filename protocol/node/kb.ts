@@ -15,6 +15,10 @@ import {
 export const VAULT_KEY_RE =
   /^(?:work|personal)\/[0-9a-f]{2}\/[0-9a-f]{64}$|^sessions\/[0-9a-f]{2}\/[0-9a-f]{64}\.jsonl\.gz$|^preview\/[0-9a-f]{64}\.pdf$/;
 
+/** On-demand Office→PDF preview Vault keys (non-private `preview/<2hex>/<sha>.pdf` or UTEV1-encrypted `personal/preview/<2hex>/<sha>.pdf`). */
+export const VAULT_PREVIEW_KEY_RE =
+  /^(?:personal\/)?preview\/[0-9a-f]{2}\/[0-9a-f]{64}\.pdf$/;
+
 export const KB_TOOLS = [
   "kb_overview",
   "kb_recent",
@@ -226,3 +230,21 @@ export const KbPushDeltaRes = z.object({
   skipped_conflicts: z.array(z.string()),
 });
 export type KbPushDeltaRes = z.infer<typeof KbPushDeltaRes>;
+
+// ── Wave 4-B On-Demand Headless LibreOffice Office→PDF Preview RPC (pure additive) ──────────────
+
+export const KbRenderPreviewReq = z.object({
+  artifact_id: z.string().min(1).max(500),
+  sha: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  scope: KbScope,
+});
+export type KbRenderPreviewReq = z.infer<typeof KbRenderPreviewReq>;
+
+export const KbRenderPreviewRes = z.object({
+  ok: z.literal(true),
+  preview_key: z.string().regex(VAULT_PREVIEW_KEY_RE),
+  stored_bytes: z.number().int().nonnegative(),
+  blob_encoding: BlobEncodingSchema,
+  cached: z.boolean(),
+});
+export type KbRenderPreviewRes = z.infer<typeof KbRenderPreviewRes>;

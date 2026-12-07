@@ -154,10 +154,32 @@ export class FileBlobStore extends FileReadOnlyBlobStore implements BlobStore {
     ensureDir0700(this.localDir);
   }
 
+  private assertPersonalPreviewUtev1BeforePut(key: string, headerBuf: Buffer, totalSize: number): void {
+    const kek = requirePersonalKek(this.cfg, this.opts);
+    const parsed = parseUtev1Header(headerBuf, key, kek);
+    try {
+      const expectedTotal = expectedUtev1Size(parsed.payloadBytes, parsed.chunkSize);
+      if (totalSize !== expectedTotal) {
+        throw new VaultEnvelopeError(
+          `Refusing personal/preview/* upload with size mismatch (got ${totalSize}, expected ${expectedTotal})`,
+        );
+      }
+      if (parsed.payloadBytes > this.maxOriginalBytes) {
+        throw new VaultTooLargeError(parsed.payloadBytes, this.maxOriginalBytes);
+      }
+    } finally {
+      parsed.dek.fill(0);
+    }
+  }
+
   async putBuffer(key: string, buf: Buffer, opts?: BlobPutOpts): Promise<BlobPutResult> {
     assertValidVaultKey(key);
     if (opts?.signal?.aborted) throw opts.signal.reason ?? new Error("Aborted");
-    checkMaxOriginalSizeForBuffer(buf, this.maxOriginalBytes);
+    if (key.startsWith("personal/preview/")) {
+      this.assertPersonalPreviewUtev1BeforePut(key, buf.subarray(0, UTEV1_HEADER_BYTES), buf.length);
+    } else {
+      checkMaxOriginalSizeForBuffer(buf, this.maxOriginalBytes);
+    }
 
     const existing = await this.head(key, opts?.signal);
     if (existing.exists && (opts?.expectedBytes === undefined || existing.bytes === opts.expectedBytes)) {
@@ -184,7 +206,10 @@ export class FileBlobStore extends FileReadOnlyBlobStore implements BlobStore {
     if (opts?.signal?.aborted) throw opts.signal.reason ?? new Error("Aborted");
 
     const st = await stat(filePath);
-    if (st.size > this.maxOriginalBytes) {
+    if (key.startsWith("personal/preview/")) {
+      const headerBuf = await readLeadingBytes(filePath, UTEV1_HEADER_BYTES);
+      this.assertPersonalPreviewUtev1BeforePut(key, headerBuf, st.size);
+    } else if (st.size > this.maxOriginalBytes) {
       // Allow a <=500 MiB UTEV1-encrypted file whose envelope overhead pushes stored size slightly over 500 MiB.
       const lead = await readLeadingBytes(filePath, UTEV1_HEADER_BYTES);
       if (lead.length === UTEV1_HEADER_BYTES && lead.subarray(0, 6).equals(UTEV1_MAGIC)) {

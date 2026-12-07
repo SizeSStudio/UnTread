@@ -2,12 +2,127 @@
 // Zero runtime dependencies — Node >= 24 erasable TypeScript only.
 
 export const VAULT_KEY_RE =
-  /^(?:work|personal)\/[0-9a-f]{2}\/[0-9a-f]{64}$|^sessions\/[0-9a-f]{2}\/[0-9a-f]{64}\.jsonl\.gz$|^preview\/[0-9a-f]{64}\.pdf$/;
+  /^(?:work|personal)\/[0-9a-f]{2}\/[0-9a-f]{64}$|^sessions\/[0-9a-f]{2}\/[0-9a-f]{64}\.jsonl\.gz$|^preview\/(?:[0-9a-f]{2}\/)?[0-9a-f]{64}\.pdf$|^personal\/preview\/[0-9a-f]{2}\/[0-9a-f]{64}\.pdf$/;
 
 export const MAX_ORIGINAL_BYTES = 524_288_000; // 500 MiB
+export const PREVIEW_MAX_SOURCE_BYTES = 52_428_800; // 50 MiB
 export const UTEV1_CHUNK_SIZE = 524_288; // 512 KiB
 export const UTEV1_HEADER_BYTES = 80;
 export const UTEV1_FRAME_OVERHEAD = 20; // 4-byte uint32be ptLen + 16-byte GCM tag
+
+export const PREVIEWABLE_OFFICE_EXTS: ReadonlySet<string> = new Set([
+  ".pptx",
+  ".ppt",
+  ".docx",
+  ".doc",
+  ".xlsx",
+  ".xls",
+]);
+
+const OFFICE_EXT_BY_MIME: Readonly<Record<string, string>> = {
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
+  "application/vnd.ms-powerpoint": ".ppt",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+  "application/msword": ".doc",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": ".xlsx",
+  "application/vnd.ms-excel": ".xls",
+};
+
+const OFFICE_EXT_BY_KIND: Readonly<Record<string, string>> = {
+  pptx: ".pptx",
+  ppt: ".ppt",
+  docx: ".docx",
+  doc: ".doc",
+  xlsx: ".xlsx",
+  xls: ".xls",
+};
+
+const NON_OFFICE_PREVIEW_KINDS: ReadonlySet<string> = new Set([
+  "markdown",
+  "repo_card",
+  "pdf",
+  "csv",
+  "html",
+  "txt",
+  "session_digest",
+  "ai_artifact",
+  "feishu_wiki",
+  "feishu_doc",
+  "feishu_chat",
+  "feishu_dm",
+  "feishu_mail",
+  "git_pr",
+  "git_issue",
+  "git_mr",
+  "sdlc_item",
+  "jira_issue",
+]);
+
+const GENERIC_BINARY_MIMES: ReadonlySet<string> = new Set([
+  "application/octet-stream",
+  "binary/octet-stream",
+  "application/zip",
+]);
+
+function extractCleanLowerExt(raw?: string): string {
+  if (!raw) return "";
+  const cleaned = raw.trim().split(/[?#]/, 1)[0] ?? "";
+  const slashIdx = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
+  const base = slashIdx >= 0 ? cleaned.slice(slashIdx + 1) : cleaned;
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx <= 0 || dotIdx === base.length - 1) return "";
+  return base.slice(dotIdx).toLowerCase();
+}
+
+/** Resolve a previewable Office extension (`.pptx`/`.ppt`/`.docx`/`.doc`/`.xlsx`/`.xls`) or return null. */
+export function resolvePreviewOfficeExt(info: {
+  uri?: string;
+  filename?: string;
+  kind?: string;
+  mime?: string;
+}): string | null {
+  const kind = (info.kind ?? "").trim().toLowerCase();
+  if (kind && NON_OFFICE_PREVIEW_KINDS.has(kind)) return null;
+
+  const baseMime = (info.mime ?? "").split(";", 1)[0]?.trim().toLowerCase() ?? "";
+  if (baseMime && OFFICE_EXT_BY_MIME[baseMime]) return OFFICE_EXT_BY_MIME[baseMime]!;
+  if (baseMime && !GENERIC_BINARY_MIMES.has(baseMime)) return null;
+
+  const uriExt = extractCleanLowerExt(info.uri);
+  if (uriExt && PREVIEWABLE_OFFICE_EXTS.has(uriExt)) return uriExt;
+
+  if (kind && OFFICE_EXT_BY_KIND[kind]) return OFFICE_EXT_BY_KIND[kind]!;
+
+  // Only fall back to filename/title extension when URI itself has no explicit extension (e.g. feishu://file/id)
+  // and neither kind nor MIME identified a non-Office document.
+  if (!uriExt) {
+    const fileExt = extractCleanLowerExt(info.filename);
+    if (fileExt && PREVIEWABLE_OFFICE_EXTS.has(fileExt)) return fileExt;
+  }
+  return null;
+}
+
+/** Compute canonical Vault key for an Office→PDF preview (`personal/preview/...` for private_self, `preview/...` otherwise). */
+export function computePreviewVaultKey(sourceSha256: string, isPrivate: boolean): string {
+  const sha = sourceSha256.trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(sha)) {
+    throw new VaultInvalidKeyError(`preview:${sourceSha256}`);
+  }
+  return isPrivate
+    ? `personal/preview/${sha.slice(0, 2)}/${sha}.pdf`
+    : `preview/${sha.slice(0, 2)}/${sha}.pdf`;
+}
+
+/** Derive a clean `.pdf` display/download filename from an Office source filename. */
+export function derivePreviewPdfFilename(filename: string): string {
+  const trimmed = filename.trim() || "preview";
+  const ext = extractCleanLowerExt(trimmed);
+  if (ext === ".pdf") return trimmed;
+  if (ext && PREVIEWABLE_OFFICE_EXTS.has(ext)) {
+    return `${trimmed.slice(0, trimmed.length - ext.length)}.pdf`;
+  }
+  return `${trimmed}.pdf`;
+}
 
 export type BlobEncoding = "identity" | "gzip" | "aes256gcm" | "gzip+aes256gcm";
 export type PayloadEncoding = "identity" | "gzip";

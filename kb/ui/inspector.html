@@ -840,7 +840,7 @@
       const b = DATA.bench || {};
       const recent24hAi = DATA.artifacts.filter((a) => a.category === "ai_output" && (Date.now() - a.mtime) <= 86400_000 * 2).length;
       document.getElementById("ingest-meta").textContent =
-        `最后同步 ${DATA.lastIngestAt ? DATA.lastIngestAt.slice(0, 19).replace("T", " ") : "-"} · ${st.artifacts} 原件 · ${st.claims} 主张 · ${st.peopleDiscovered || 0} 人物 · Git视图 ${st.wikiViewPages || 0}页 (${st.wikiViewCommit || "-"})`;
+        `最后同步 ${DATA.lastIngestAt ? DATA.lastIngestAt.slice(0, 19).replace("T", " ") : "-"} · ${st.artifacts} 原件 · ${st.claims} 主张 · ${st.peopleDiscovered || 0} 人物`;
       document.getElementById("pill-docs").textContent = String(st.artifacts ?? 0);
       document.getElementById("pill-events").textContent = String(st.events ?? 0);
       document.getElementById("pill-overview").textContent = `${b.ontHit}/${b.total}`;
@@ -1214,8 +1214,7 @@
         { l: "本体实体 / 仓库 / 人物", v: `${st.entities} / ${st.reposDiscovered} / ${st.peopleDiscovered || 0}`, s: "含 57 项目 + 自动识别协作者" },
         { l: "联邦原件（增量跳过）", v: `${st.artifacts}`, s: `OCR ${st.ocrUsedCount || 0} 份 · 去重 ${st.duplicatesDetected || 0} · 错 ${st.officeErrors}` },
         { l: "事件账本（只追加）", v: `${st.events}`, s: `归并 ${st.worktreesMerged} worktree · 剔除 ${st.subagentsDropped} 子代理` },
-        { l: "主张（演进/分歧）与视角", v: `${st.claims} / ${st.views}`, s: `覆盖 ${st.claimsSuperseded || 0} · 分歧 ${st.claimsDisputed || 0} · 他派隔离` },
-        { l: "Git 可读视图", v: `${st.wikiViewPages || 0} 页`, s: `自动提交 ${st.wikiViewCommit || "-"} · wiki-view/` },
+        { l: "主张（兼容只读）与视角", v: `${st.claims} / ${st.views}`, s: `覆盖 ${st.claimsSuperseded || 0} · 分歧 ${st.claimsDisputed || 0} · 他派隔离` },
         { l: "分块与图谱边", v: `${(st.chunks || 0).toLocaleString()}`, s: `图谱边 ${(st.edges || 0).toLocaleString()} 条` },
       ].map((k) => `<div class="card kpi"><div class="kpi-label">${esc(k.l)}</div><div class="kpi-val mono">${esc(k.v)}</div><div class="kpi-sub">${esc(k.s)}</div></div>`).join("");
 

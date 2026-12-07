@@ -40,6 +40,8 @@ test("Wave 1-C schemas, routes, entities, WRITES, and PRIVACY are fully register
     "node.kb.delta_upsert_item",
     "node.kb.push_delta",
     "node.kb.push_delta.res",
+    "node.kb.render_preview",
+    "node.kb.render_preview.res",
     "entity.kb_doc",
     "entity.wiki_entity",
   ]) {
@@ -54,6 +56,7 @@ test("Wave 1-C schemas, routes, entities, WRITES, and PRIVACY are fully register
     "POST /node/v1/kb/apply-meta",
     "POST /node/v1/kb/apply-l3",
     "POST /node/v1/kb/notify",
+    "POST /node/v1/kb/render-preview",
   ]) {
     assert.ok(ROUTES.includes(route), `ROUTES includes ${route}`);
   }
@@ -240,6 +243,58 @@ test("Node KB schemas enforce caps (notify <= 200, L3 <= 12 / 60, remember_rule 
       data_b64: "QQ==",
       total: 1,
       vault_key: "invalid/key",
+    }).success,
+    false,
+  );
+});
+
+test("Wave 4-B preview protocol contracts (KbOriginalQuery.preview, KbRenderPreviewReq/Res, VAULT_PREVIEW_KEY_RE)", () => {
+  const qPdf = apiKb.KbOriginalQuery.parse({
+    artifact_id: "art:file:work/deck.pptx",
+    sha: SHA64,
+    preview: "pdf",
+  });
+  assert.equal(qPdf.preview, "pdf");
+  assert.equal(apiKb.KbOriginalQuery.safeParse({ artifact_id: "art:1", preview: "png" }).success, false);
+
+  const reqOk = nodeKb.KbRenderPreviewReq.parse({
+    artifact_id: "art:file:work/deck.pptx",
+    sha: SHA64,
+    scope: "owner",
+  });
+  assert.equal(reqOk.scope, "owner");
+  assert.equal(nodeKb.KbRenderPreviewReq.safeParse({ artifact_id: "art:1", scope: "work_only" }).success, true);
+  assert.equal(nodeKb.KbRenderPreviewReq.safeParse({ artifact_id: "art:1", sha: "bad", scope: "owner" }).success, false);
+
+  const pubKey = `preview/${SHA64.slice(0, 2)}/${SHA64}.pdf`;
+  const privKey = `personal/preview/${SHA64.slice(0, 2)}/${SHA64}.pdf`;
+  assert.equal(
+    nodeKb.KbRenderPreviewRes.parse({
+      ok: true,
+      preview_key: pubKey,
+      stored_bytes: 2048,
+      blob_encoding: "identity",
+      cached: false,
+    }).preview_key,
+    pubKey,
+  );
+  assert.equal(
+    nodeKb.KbRenderPreviewRes.parse({
+      ok: true,
+      preview_key: privKey,
+      stored_bytes: 2148,
+      blob_encoding: "aes256gcm",
+      cached: true,
+    }).blob_encoding,
+    "aes256gcm",
+  );
+  assert.equal(
+    nodeKb.KbRenderPreviewRes.safeParse({
+      ok: true,
+      preview_key: `work/${SHA64.slice(0, 2)}/${SHA64}`,
+      stored_bytes: 100,
+      blob_encoding: "identity",
+      cached: false,
     }).success,
     false,
   );

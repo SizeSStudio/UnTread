@@ -1,14 +1,18 @@
 // End-to-end tests for /node/v1/kb/query and Hello.kb on sbot-node (100% synthetic/fictional data).
 import { afterEach, test } from "node:test";
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { KbApplyL3Res, KbApplyMetaRes, KbCapability, KbQueryRes } from "../../protocol/node/kb.ts";
+import { KbApplyL3Res, KbApplyMetaRes, KbCapability, KbQueryRes, KbRenderPreviewRes } from "../../protocol/node/kb.ts";
 import { compactDb, openKb, recoverDb } from "../../kb/src/index.ts";
 import { DocMetaError } from "../../kb/src/curation/override.ts";
 import { cjkTokenize } from "../../kb/src/tokenize.ts";
+import { encryptBufferUtev1, UTEV1_FLAG_RAW } from "../../kb/src/vault/envelope.ts";
+import { createBlobStore } from "../../kb/src/vault/store.ts";
+import { createReadOnlyBlobStore } from "../../kb/src/vault/read.ts";
 import { loadNodeSecrets } from "../src/config.ts";
 import { createNodeKb } from "../src/kb.ts";
 import { FakeHub, until } from "./fakes/fake-hub.ts";
@@ -493,6 +497,16 @@ test("POST /node/v1/kb/apply-meta & apply-l3 are wired on local node over hub.so
     assert.equal(metaBody.doc.id, "art:work:nimbus");
     assert.equal(metaBody.doc.pin_canonical, true);
     assert.equal(metaBody.doc.lifecycle_status, "canonical");
+
+    // render-preview is wired on local node over hub.sock (400 on bad payload, 409 when source not archived to Vault)
+    const rBadPrev = await s.hub.request("POST", "/node/v1/kb/render-preview", { artifact_id: "" });
+    assert.equal(rBadPrev.status, 400);
+    const rUnarchivedPrev = await s.hub.request("POST", "/node/v1/kb/render-preview", {
+      artifact_id: "art:work:nimbus",
+      scope: "owner",
+    });
+    assert.equal(rUnarchivedPrev.status, 409);
+    assert.equal((rUnarchivedPrev.body as { code: string }).code, "vault_not_ready");
   } finally {
     await s.end();
     rmSync(kbRoot, { recursive: true, force: true });
@@ -557,5 +571,160 @@ test("createNodeKb drainVaultOnce catches resolveIngestBlobStore throws cleanly 
   } finally {
     nodeKb.close();
     rmSync(kbRoot, { recursive: true, force: true });
+  }
+});
+
+test("Wave 4-B POST /node/v1/kb/render-preview renders work & UTEV1 personal/* previews, enforces scope, caches hits, and maps 503/400", async () => {
+  const root = mkdtempSync(join(tmpdir(), "sbn-kb-preview-"));
+  const confDir = join(root, "conf");
+  const vaultDir = join(root, "vault");
+  mkdirSync(confDir, { recursive: true });
+  const kek = randomBytes(32);
+  const kekB64 = kek.toString("base64");
+  writeFileSync(join(confDir, "secrets.env"), `UT_VAULT_PERSONAL_KEY=${kekB64}\n`, { mode: 0o600 });
+
+  const cfgPath = join(root, "kb.json");
+  const dbPath = join(root, "kb.sqlite");
+  writeFileSync(
+    cfgPath,
+    JSON.stringify({
+      dbPath,
+      snapshotHtmlPath: join(root, "snap.html"),
+      mcpLogPath: join(root, "mcp.jsonl"),
+      sessionLookbackDays: 7,
+      maxFileBytes: 5_000_000,
+      excludePatterns: [],
+      repoRoots: [],
+      wikiMounts: [],
+      agentLogSources: [],
+      watchDirs: [],
+      vault: { driver: "file", localDir: vaultDir },
+    }),
+  );
+
+  const workBytes = Buffer.from("WORK_PPTX_BYTES", "utf8");
+  const workSha = createHash("sha256").update(workBytes).digest("hex");
+  const workKey = `work/${workSha.slice(0, 2)}/${workSha}`;
+
+  const privBytes = Buffer.from("PRIVATE_DOCX_BYTES", "utf8");
+  const privSha = createHash("sha256").update(privBytes).digest("hex");
+  const privKey = `personal/${privSha.slice(0, 2)}/${privSha}`;
+  const privEnc = encryptBufferUtev1(privBytes, { blobKey: privKey, kek, flags: UTEV1_FLAG_RAW });
+
+  const mdBytes = Buffer.from("# Plain Markdown\n", "utf8");
+  const mdSha = createHash("sha256").update(mdBytes).digest("hex");
+  const mdKey = `work/${mdSha.slice(0, 2)}/${mdSha}`;
+
+  const store = createBlobStore({ driver: "file", localDir: vaultDir }, { getSecret: (k) => (k === "UT_VAULT_PERSONAL_KEY" ? kekB64 : undefined) });
+  await store.putBuffer(workKey, workBytes);
+  await store.putBuffer(privKey, privEnc);
+  await store.putBuffer(mdKey, mdBytes);
+  store.close?.();
+
+  const opened = openKb(cfgPath);
+  const now = Date.now();
+  const ins = opened.db.prepare(`
+    INSERT INTO artifacts(
+      id, kind, category, domain, entity_id, mount_id, uri, title, summary, mtime, bytes,
+      parsed_chars, sensitivity, vault_status, blob_key, blob_sha256, blob_encoding, blob_bytes, original_bytes, blob_mime
+    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+  `);
+  ins.run(
+    "art:work:deck", "pptx", "office_doc", "work:acme", null, "m1", "/docs/roadmap.pptx", "Roadmap", "", now, workBytes.length,
+    10, "public_work", "stored", workKey, workSha, "identity", workBytes.length, workBytes.length,
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  );
+  ins.run(
+    "art:priv:memo", "docx", "office_doc", "study:personal", null, "m2", "/personal/memo.docx", "Private Memo", "", now, privBytes.length,
+    10, "private_self", "stored", privKey, privSha, "aes256gcm", privEnc.length, privBytes.length,
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  );
+  ins.run(
+    "art:work:md", "markdown", "repo_doc", "work:acme", null, "m1", "/docs/readme.md", "Readme", "", now, mdBytes.length,
+    10, "public_work", "stored", mdKey, mdSha, "identity", mdBytes.length, mdBytes.length, "text/markdown",
+  );
+  opened.close();
+
+  const workPdf = Buffer.from("%PDF-1.4\n% WORK_PREVIEW_PDF\n%%EOF\n", "ascii");
+  const privPdf = Buffer.from("%PDF-1.4\n% PRIV_PREVIEW_PDF\n%%EOF\n", "ascii");
+  let runnerCalls = 0;
+
+  const nodeKb = createNodeKb({
+    configPath: cfgPath,
+    watch: false,
+    env: { ...process.env, UT_NODE_CONFIG: confDir },
+    writeOps: {
+      runSoffice: async (p) => {
+        runnerCalls++;
+        const rawIn = readFileSync(p.inPath);
+        writeFileSync(join(p.outDir, "input.pdf"), rawIn.equals(privBytes) ? privPdf : workPdf);
+      },
+    },
+  });
+
+  try {
+    // 1) Bad request body -> 400
+    const bad = await nodeKb.renderPreview({ artifact_id: "" });
+    assert.equal(bad.status, 400);
+
+    // 2) Unsupported format (.md) -> 400 unsupported_preview_format
+    const unsup = await nodeKb.renderPreview({ artifact_id: "art:work:md", sha: mdSha, scope: "owner" });
+    assert.equal(unsup.status, 400);
+    assert.equal((unsup.body as { code: string }).code, "unsupported_preview_format");
+
+    // 3) Work .pptx render -> 200 cached=false, then 2nd call cached=true with 0 extra soffice runs
+    const r1 = await nodeKb.renderPreview({ artifact_id: "art:work:deck", sha: workSha, scope: "work_only" });
+    assert.equal(r1.status, 200);
+    const p1 = KbRenderPreviewRes.parse(r1.body);
+    assert.equal(p1.preview_key, `preview/${workSha.slice(0, 2)}/${workSha}.pdf`);
+    assert.equal(p1.blob_encoding, "identity");
+    assert.equal(p1.cached, false);
+    assert.equal(runnerCalls, 1);
+
+    const r2 = await nodeKb.renderPreview({ artifact_id: "art:work:deck", sha: workSha, scope: "work_only" });
+    assert.equal(r2.status, 200);
+    assert.equal(KbRenderPreviewRes.parse(r2.body).cached, true);
+    assert.equal(runnerCalls, 1);
+
+    // 4) Private .docx under work_only -> 404 (filtered out by resolveArtifactBlob scope)
+    const rPrivDenied = await nodeKb.renderPreview({ artifact_id: "art:priv:memo", sha: privSha, scope: "work_only" });
+    assert.equal(rPrivDenied.status, 404);
+
+    // 5) Private .docx under owner -> 200 UTEV1-encrypted personal/preview/*
+    const rPrivOk = await nodeKb.renderPreview({ artifact_id: "art:priv:memo", sha: privSha, scope: "owner" });
+    assert.equal(rPrivOk.status, 200);
+    const pPriv = KbRenderPreviewRes.parse(rPrivOk.body);
+    assert.equal(pPriv.preview_key, `personal/preview/${privSha.slice(0, 2)}/${privSha}.pdf`);
+    assert.equal(pPriv.blob_encoding, "aes256gcm");
+    assert.equal(pPriv.cached, false);
+
+    // Disk file is UTEV1 ciphertext and decrypts cleanly via ReadOnlyBlobStore
+    const rawDisk = readFileSync(join(vaultDir, pPriv.preview_key));
+    assert.equal(rawDisk.subarray(0, 6).toString("ascii"), "UTEV1\0");
+    assert.equal(rawDisk.includes(Buffer.from("PRIV_PREVIEW_PDF")), false);
+    const ro = createReadOnlyBlobStore({ driver: "file", localDir: vaultDir }, { getSecret: (k) => (k === "UT_VAULT_PERSONAL_KEY" ? kekB64 : undefined) });
+    const dec = await ro.getRange(pPriv.preview_key, 0, privPdf.length, { decrypt: true });
+    assert.deepEqual(dec.data, privPdf);
+    ro.close?.();
+
+    // 6) Missing soffice binary returns 503 preview_unavailable cleanly over live hub.sock too
+    const nodeKbMissing = createNodeKb({
+      configPath: cfgPath,
+      watch: false,
+      env: { ...process.env, UT_NODE_CONFIG: confDir },
+      writeOps: { sofficeBin: join(root, "missing-soffice-bin") },
+    });
+    try {
+      // Remove cached work preview so it attempts soffice
+      rmSync(join(vaultDir, p1.preview_key));
+      const r503 = await nodeKbMissing.renderPreview({ artifact_id: "art:work:deck", sha: workSha, scope: "owner" });
+      assert.equal(r503.status, 503);
+      assert.equal((r503.body as { code: string }).code, "preview_unavailable");
+    } finally {
+      nodeKbMissing.close();
+    }
+  } finally {
+    nodeKb.close();
+    rmSync(root, { recursive: true, force: true });
   }
 });

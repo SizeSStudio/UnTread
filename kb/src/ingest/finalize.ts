@@ -1,7 +1,6 @@
 // End of run: people entities, completedScopes-only pruning with 30% mass-prune circuit breaker,
-// legacy ghost entity cleanup, event domain/sensitivity sync, wikilinks, claim evolution, and atomic stats/meta record.
+// legacy ghost entity cleanup, event domain/sensitivity sync, wikilinks, and atomic stats/meta record.
 import { basename } from "node:path";
-import { runTemporalClaimEvolution } from "../claims.ts";
 import { deleteArtifactAndChunks } from "../db.ts";
 import { safeJsonObject } from "../query.ts";
 import type { IngestContext } from "./context.ts";
@@ -256,22 +255,20 @@ export function pruneLegacyGhostEntities(ctx: IngestContext): number {
   return pruned;
 }
 
-export function linkAndEvolveClaims(ctx: IngestContext): void {
-  const { db, pendingLinks, titleIndexForLinks } = ctx;
+export function linkPendingWikilinks(ctx: IngestContext): void {
+  const { pendingLinks, titleIndexForLinks } = ctx;
   const { insertEdge } = ctx.st;
-  // 11. Wikilink edges & Temporal Claim Evolution
+  // 11. Wikilink edges (deprecated regex claim evolution retired in Wave 4-A)
   for (const pl of pendingLinks) {
     const key = basename(pl.target, ".md").toLowerCase();
     const dst = titleIndexForLinks.get(key);
     if (dst && dst !== pl.srcArt) insertEdge.run(pl.srcArt, dst, "links_to", 1.0);
   }
-  runTemporalClaimEvolution(db);
 }
 
-/** Computes and records run stats atomically inside Phase 2's transaction (legacy wiki-view runs in Phase 3 only if opted in). */
+/** Computes and records run stats atomically inside Phase 2's transaction. */
 export function finishRun(ctx: IngestContext, pruneRes: PruneVanishedResult): IngestStats {
-  const { db, cfg, opts, t0, nowIso, onlineStatuses, n } = ctx;
-  const enableWikiView = opts.enableLegacyWikiView ?? cfg.enableLegacyWikiView ?? false;
+  const { db, opts, t0, nowIso, onlineStatuses, n } = ctx;
 
   const countOf = (tbl: string) =>
     Number((db.prepare(`SELECT COUNT(*) AS n FROM ${tbl}`).get() as unknown as CountRow | undefined)?.n ?? 0);
@@ -351,7 +348,7 @@ export function finishRun(ctx: IngestContext, pruneRes: PruneVanishedResult): In
     archiveIndexed,
     onlineSourcesIndexed: n.onlineSourcesIndexed,
     wikiViewPages: 0,
-    wikiViewCommit: enableWikiView ? "pending" : "disabled",
+    wikiViewCommit: "disabled",
   };
   const setMeta = db.prepare("INSERT OR REPLACE INTO meta(key, val) VALUES(?, ?)");
   setMeta.run("last_ingest_at", nowIso);
