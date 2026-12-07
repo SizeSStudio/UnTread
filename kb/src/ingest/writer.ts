@@ -117,13 +117,15 @@ export function seedEntities(ctx: IngestContext): void {
 
 export function enqueueFile(ctx: IngestContext, f: PendingFile): void {
   if (ctx.seenUris.has(f.uri) || f.bytes <= 0) return;
+  const vaultEnabled = Boolean(ctx.blobStore || ctx.cfg.vault);
   const maxVaultBytes = ctx.cfg.vault?.maxOriginalBytes ?? MAX_ORIGINAL_BYTES;
-  if (f.bytes > maxVaultBytes && (ctx.blobStore || ctx.cfg.vault)) {
+  if (vaultEnabled && f.bytes > maxVaultBytes) {
     ctx.seenUris.add(f.uri);
     ctx.pendingFiles.push({ ...f, skipVaultReason: f.skipVaultReason ?? "exceeds_500mb_vault_cap" });
     return;
   }
-  if (f.bytes > ctx.cfg.maxFileBytes) return;
+  const effectiveMax = vaultEnabled ? Math.max(ctx.cfg.maxFileBytes, maxVaultBytes) : ctx.cfg.maxFileBytes;
+  if (f.bytes > effectiveMax) return;
   ctx.seenUris.add(f.uri);
   ctx.pendingFiles.push(f);
 }
@@ -306,7 +308,7 @@ export function upsertArtifactFull(ctx: IngestContext, o: ArtifactInput): void {
       ? "private_self"
       : (o.sensitivity ?? domainDefaultSensitivity(effectiveDomain));
 
-  // Privacy escalation guard: a private_self row MUST NEVER remain mapped to a plaintext work/* vault key.
+  // Privacy escalation guard: a private_self row MUST NEVER remain mapped to any non-personal plaintext vault key (work/*, sessions/*, preview/*).
   let blobKey = incomingBlob?.blobKey ?? "";
   let blobSha256 = incomingBlob?.blobSha256 ?? "";
   let blobEncoding: BlobEncoding = incomingBlob?.blobEncoding ?? "identity";
@@ -317,7 +319,7 @@ export function upsertArtifactFull(ctx: IngestContext, o: ArtifactInput): void {
   let forceVaultUpdate = 0;
 
   const candidateKey = blobKey || prev?.blob_key || "";
-  if (sensitivity === "private_self" && candidateKey.startsWith("work/")) {
+  if (sensitivity === "private_self" && candidateKey !== "" && !candidateKey.startsWith("personal/")) {
     const sha = blobSha256 || prev?.blob_sha256 || "";
     forceVaultUpdate = 1;
     if (sha && isLocalFileUri(o.uri)) {

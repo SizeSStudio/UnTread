@@ -145,6 +145,7 @@ export function pruneVanished(ctx: IngestContext): PruneVanishedResult {
       delUnlockedClaimsByArt.run(vid);
       delViewsByArt.run(vid);
       delFeishuEventsByArt.run(vid);
+      ctx.prunedArtifactIds.add(vid);
       prunedVanished++;
     }
   }

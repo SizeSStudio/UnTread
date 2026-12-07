@@ -17,7 +17,8 @@ import { applyDocMetaOverride, DocMetaError } from "../src/curation/override.ts"
 import { initSchema, openDb } from "../src/db.ts";
 import { runIngest } from "../src/ingest.ts";
 import { createIngestContext } from "../src/ingest/context.ts";
-import { recordArtifactVersion, upsertArtifactFull } from "../src/ingest/writer.ts";
+import { pruneVanished } from "../src/ingest/finalize.ts";
+import { enqueueFile, recordArtifactVersion, upsertArtifactFull } from "../src/ingest/writer.ts";
 import {
   getEntityEvidenceBundle,
   getKbDocDetail,
@@ -498,13 +499,14 @@ describe("Wave 1-0.2: isCatchAllOrNull & ON CONFLICT(id) DO UPDATE invariants", 
     }
   });
 
-  it("enforces privacy escalation re-archival: private_self never stays mapped to work/* vault key", () => {
+  it("enforces privacy escalation re-archival: private_self never stays mapped to work/* or sessions/* vault key", () => {
     const root = makeTempDir("kb-w1-priv-esc-");
     const cfg = makeMinimalConfig(root);
     const db = openDb(":memory:");
     try {
       const shaLocal = "b".repeat(64);
       const shaOnline = "c".repeat(64);
+      const shaSession = "d".repeat(64);
       const ctx = createIngestContext(db, cfg, root, {});
 
       // Local file escalated to private_self after Phase 1 uploaded work/* -> rewrites to personal/* pending + queues upload
@@ -546,6 +548,45 @@ describe("Wave 1-0.2: isCatchAllOrNull & ON CONFLICT(id) DO UPDATE invariants", 
       assert.equal(qRow.is_spool, 0);
       assert.equal(qRow.sensitivity, "private_self");
 
+      // Session digest archived under plaintext sessions/*.jsonl.gz escalated to private_self -> rewrites to personal/* pending + gzip queue entry
+      upsertArtifactFull(ctx, {
+        id: "art:session:claude:esc",
+        kind: "session_digest",
+        category: "ai_output",
+        domain: "study:personal",
+        entityId: null,
+        mountId: "sessions:claude",
+        uri: "/tmp/fictional/session-esc.jsonl",
+        title: "Private Session",
+        summary: "Session",
+        mtime: 1000,
+        bytes: 4096,
+        text: "Private session digest",
+        headings: [],
+        blob: {
+          blobKey: `sessions/dd/${shaSession}.jsonl.gz`,
+          blobSha256: shaSession,
+          blobEncoding: "gzip",
+          blobBytes: 1024,
+          originalBytes: 4096,
+          blobMime: "application/x-ndjson",
+          vaultStatus: "stored",
+        },
+      });
+      const sessRow = db
+        .prepare("SELECT sensitivity, blob_key, vault_status FROM artifacts WHERE id = 'art:session:claude:esc'")
+        .get() as { sensitivity: string; blob_key: string; vault_status: string };
+      assert.equal(sessRow.sensitivity, "private_self");
+      assert.equal(sessRow.blob_key, `personal/dd/${shaSession}`);
+      assert.equal(sessRow.vault_status, "pending");
+      const sessQ = db
+        .prepare("SELECT blob_key, encoding, is_spool, sensitivity FROM vault_upload_queue WHERE artifact_id = 'art:session:claude:esc'")
+        .get() as Record<string, unknown>;
+      assert.equal(sessQ.blob_key, `personal/dd/${shaSession}`);
+      assert.equal(sessQ.encoding, "gzip");
+      assert.equal(sessQ.is_spool, 0);
+      assert.equal(sessQ.sensitivity, "private_self");
+
       // Non-local (feishu://) escalated to private_self -> clears blob_key='' + vault_status='pending'
       upsertArtifactFull(ctx, {
         id: "art:online:feishu:dm:1",
@@ -577,6 +618,38 @@ describe("Wave 1-0.2: isCatchAllOrNull & ON CONFLICT(id) DO UPDATE invariants", 
       assert.equal(onlineRow.sensitivity, "private_self");
       assert.equal(onlineRow.blob_key, "");
       assert.equal(onlineRow.vault_status, "pending");
+
+      // enqueueFile with vault enabled + legacy 35 MiB maxFileBytes admits 40-500 MiB normally and tags >500 MiB metadata-only
+      const vaultCfg = makeMinimalConfig(root, {
+        maxFileBytes: 35_000_000,
+        vault: { driver: "file", maxOriginalBytes: 524_288_000 },
+      });
+      const vCtx = createIngestContext(db, vaultCfg, root, {});
+      enqueueFile(vCtx, {
+        id: "art:mid",
+        uri: "/tmp/fictional/100mb.pdf",
+        mountId: "docs",
+        domain: "work:main",
+        entityId: null,
+        category: "office_doc",
+        mtime: 1000,
+        bytes: 100_000_000,
+        ext: ".pdf",
+      });
+      enqueueFile(vCtx, {
+        id: "art:huge",
+        uri: "/tmp/fictional/600mb.pdf",
+        mountId: "docs",
+        domain: "work:main",
+        entityId: null,
+        category: "office_doc",
+        mtime: 1000,
+        bytes: 600_000_000,
+        ext: ".pdf",
+      });
+      assert.equal(vCtx.pendingFiles.length, 2);
+      assert.equal(vCtx.pendingFiles[0]!.skipVaultReason, undefined);
+      assert.equal(vCtx.pendingFiles[1]!.skipVaultReason, "exceeds_500mb_vault_cap");
     } finally {
       db.close();
     }
@@ -749,6 +822,15 @@ describe("Wave 1-0.4: pruneVanished origin_node isolation", () => {
         (db.prepare("SELECT COUNT(*) AS n FROM artifacts WHERE origin_node = 'mac-edge-1'").get() as { n: number }).n,
       );
       assert.equal(macStill4, 4);
+
+      // Verify pruneVanished records deleted IDs into ctx.prunedArtifactIds for downstream curation hooks
+      const directCtx = createIngestContext(db, cfg, root, { allowMassPrune: true }, { runId: "run_record_pruned" });
+      directCtx.completedScopes.add("shared-docs");
+      const pRes = pruneVanished(directCtx);
+      assert.equal(pRes.prunedVanished, 3);
+      assert.equal(directCtx.prunedArtifactIds.size, 3);
+      assert.equal(directCtx.prunedArtifactIds.has("art:shared-docs:vps-1.md"), true);
+      assert.equal(directCtx.prunedArtifactIds.has("art:shared-docs:mac-1.md"), false);
     } finally {
       db.close();
     }

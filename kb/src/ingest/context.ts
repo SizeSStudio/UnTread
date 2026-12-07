@@ -365,6 +365,7 @@ export interface IngestContext {
   completedScopes: Set<string>;
   completedRepoRoots: string[];
   touchedArtifactIds: Set<string>;
+  prunedArtifactIds: Set<string>;
   allOnlineSucceeded: boolean;
   n: IngestCounters;
   onlineStatuses: OnlineSourceStatus[];
@@ -452,6 +453,7 @@ export function createIngestContext(
     completedScopes: new Set(),
     completedRepoRoots: [],
     touchedArtifactIds: new Set(),
+    prunedArtifactIds: new Set(),
     allOnlineSucceeded: !opts.skipOnline,
     n: {
       incrementalSkipped: 0,

@@ -179,7 +179,7 @@ test('LocalHubManager boots real loopback relay + hub + built-in KB node, mints 
     assert.equal(kbStatusRes.status, 200)
     const kbBody = kbStatusRes.body as { connected?: boolean; kb?: { version?: string; tools?: string[] } }
     assert.equal(kbBody?.connected, true)
-    assert.ok(Array.isArray(kbBody?.kb?.tools) && kbBody.kb.tools.length === 10)
+    assert.ok(Array.isArray(kbBody?.kb?.tools) && kbBody.kb.tools.length === 11)
 
     // Local KB mount + ingest + remove round-trip
     const docsDir = path.join(userData, 'docs')

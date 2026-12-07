@@ -73,6 +73,7 @@ import {
   archivePendingFilesAndSessions,
   resolveIngestBlobStore,
   runVaultMaintenance,
+  type ResolvedIngestBlobStore,
 } from "./vault/ingest-hook.ts";
 import type { BlobStore } from "./vault/types.ts";
 import { buildGitWikiView } from "./wiki-view.ts";
@@ -153,10 +154,13 @@ export function runIngest(
       if (leaseLost) throw new IngestLeaseLostError(lease);
     };
 
-    const resolvedBlobStore = resolveIngestBlobStore(cfg, opts);
-    const blobStore = resolvedBlobStore?.store ?? null;
+    let resolvedBlobStore: ResolvedIngestBlobStore | null = null;
 
     try {
+      // Resolve Vault store INSIDE try so any config/KEK error still stops heartbeat & releases ingest_lease.
+      resolvedBlobStore = resolveIngestBlobStore(cfg, opts);
+      const blobStore = resolvedBlobStore?.store ?? null;
+
       // Pre-Phase-1 (short RO snapshot, no SQLite tx held): load human_overrides + existing artifacts BEFORE online fetch
       // so overridden private_self routing is always honored before any bytes touch Vault/S3.
       const phase1NowMs = Date.now();
