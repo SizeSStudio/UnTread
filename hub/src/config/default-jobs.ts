@@ -44,6 +44,13 @@ export const DEFAULT_JOBS: { mark: string; why: string; jobs: Record<string, Spe
       review_week: { every: "week", weekday: 0, at: "20:00", do: "review_week" },
     },
   },
+  {
+    // KB 1.0 Wave 1-C: L3 lightweight LLM document classifier (daily budget enforced in ut.db:kv)
+    mark: "upgrade.kb_l3_classify_job", why: "知识库 L3 文档智能分类",
+    jobs: {
+      kb_l3_classify: { every: "day", at: "05:15", do: "kb_l3_classify" },
+    },
+  },
 ];
 
 export async function addDefaultJobs(db: Db, configDir: string, groups = DEFAULT_JOBS): Promise<string[]> {

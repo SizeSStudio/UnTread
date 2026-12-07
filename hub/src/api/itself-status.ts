@@ -556,10 +556,16 @@ export function itselfStatusRoutes(d: StatusDeps): { method: Req["method"]; path
     if (!f) return;
     Promise.resolve().then(f).catch((e) => log("api", `${what} failed`, { err: String((e as Error)?.message ?? e).slice(0, 200) }));
   };
+  const parseOptBool = (v: unknown): boolean | undefined => {
+    if (typeof v === "boolean") return v;
+    if (v === "1" || v === "true") return true;
+    if (v === "0" || v === "false") return false;
+    return undefined;
+  };
   const runMemoryKbQuery = async (rawInput: unknown): Promise<Out> => {
     const q = parse(MemoryKbQueryQuery, rawInput);
-    if (!q) return bad("tool must be one of kb_overview|kb_search|kb_claims|kb_recent|kb_browse|kb_people|kb_read_chunk");
-    if (q.tool === "kb_read_chunk" && !q.artifact_id?.trim()) return bad("kb_read_chunk 要 artifact_id");
+    if (!q) return bad("tool must be one of kb_overview|kb_search|kb_claims|kb_recent|kb_browse|kb_people|kb_read_chunk|kb_outline");
+    if ((q.tool === "kb_read_chunk" || q.tool === "kb_outline") && !q.artifact_id?.trim()) return bad(`${q.tool} 要 artifact_id`);
     const target = d.kbNodes?.kbNode();
     if (!d.kbNodes || !target) {
       return ok({ ok: false, connected: false, nodeId: null, error: "本机知识库节点暂未连接" });
@@ -580,7 +586,15 @@ export function itselfStatusRoutes(d: StatusDeps): { method: Req["method"]; path
     }
     if (q.domain?.trim()) args.domain = q.domain.trim();
     if (q.limit !== undefined) args.limit = q.limit;
-    if (q.tool === "kb_read_chunk") args.artifact_id = q.artifact_id!.trim();
+    if (q.tool === "kb_read_chunk" || q.tool === "kb_outline") args.artifact_id = q.artifact_id!.trim();
+    if (q.chunk_id !== undefined) args.chunk_id = q.chunk_id;
+    if (q.entity_id?.trim()) args.entity_id = q.entity_id.trim();
+    const incLegacy = parseOptBool(q.include_legacy);
+    const incSuperseded = parseOptBool(q.include_superseded);
+    const incDrafts = parseOptBool(q.include_drafts);
+    if (incLegacy !== undefined) args.include_legacy = incLegacy;
+    if (incSuperseded !== undefined) args.include_superseded = incSuperseded;
+    if (incDrafts !== undefined) args.include_drafts = incDrafts;
     const kbReq: KbQueryReq = { tool: q.tool, args, scope: "owner", client: "untread-client" };
     try {
       const res = await d.kbNodes.request(target.deviceId, "POST", "/node/v1/kb/query", kbReq, 12_000);

@@ -7,20 +7,33 @@ import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import type { Req } from "../../../protocol/frames.ts";
+import { KbNotifyReq, type KbNotifyRes } from "../../../protocol/node/kb.ts";
 import { BlobPut, type BlobPutRes as BlobPutResS } from "../../../protocol/node/v1.ts";
 import type { z } from "zod";
 type BlobPutRes = z.infer<typeof BlobPutResS>;
 import type { DispatchCaller, Out } from "../api/index.ts";
+import { upsertKbDocSignals, upsertWikiEntitySignals } from "../api/kb-docs.ts";
 import { consoleConf } from "../config/load.ts";
+import type { Db } from "../db/db.ts";
+import type { LocalNodeCaller } from "../kb/local-transport.ts";
 import type { NodeRegistry } from "./nodes.ts";
 import type { TaskEngine } from "./engine.ts";
 
 /** One upload's ceiling ※: a finished diff or a long output, not a disk filler. */
 export const BLOB_PUT_MAX = 64 * 1024 * 1024;
 
-export interface NodeApiDeps { blobs: string; nodes: NodeRegistry; engine: TaskEngine }
+export interface NodeApiDeps {
+  db?: Db;
+  blobs: string;
+  nodes: NodeRegistry;
+  engine: TaskEngine;
+  callLocalNode?: LocalNodeCaller;
+}
 
-const bad = (error: string, status = 400): Out => ({ status, body: { error } });
+const bad = (error: string, status = 400, code?: string): Out => ({
+  status,
+  body: code ? { error, code } : { error },
+});
 
 export function nodeRoutes(d: NodeApiDeps) {
   return async (req: Req, caller: DispatchCaller): Promise<Out> => {
@@ -39,6 +52,20 @@ export function nodeRoutes(d: NodeApiDeps) {
       return d.engine.toolCall(device, req.body, c.mcp_open === true || (c.mcp_local === true && device === "local"));
     }
     if (post && path === "/node/v1/blobs") return blobPut(d.blobs, device, req.body);
+    if (post && path === "/node/v1/kb/notify") {
+      if (device !== "local") return bad("仅允许本机节点推送知识库变更通知", 403, "local_node_only");
+      const parsed = KbNotifyReq.safeParse(req.body);
+      if (!parsed.success) return bad("bad kb notify payload (max 200 docs/entities per call)", 400, "invalid_request");
+      if (!d.db) return bad("hub db not wired for kb notify", 503, "kb_busy");
+      const docs = parsed.data.docs ?? [];
+      const entities = parsed.data.entities ?? [];
+      const counts = d.db.tx(() => ({
+        docs: upsertKbDocSignals(d.db!, docs),
+        entities: upsertWikiEntitySignals(d.db!, entities),
+      }));
+      const res: KbNotifyRes = { ok: true, docs: counts.docs, entities: counts.entities };
+      return { status: 200, body: res };
+    }
     return bad(`no route ${req.method} ${path}`, 404);
   };
 }

@@ -1384,6 +1384,43 @@ CREATE INDEX idx_projects_status_sort ON projects(status, sort_order, updated_at
 - 存量自动分拣出的 `matters` 不自动灌入 `projects`，继续留在「办事」收件箱。
 - 创建/修改/归档通过 `/api/v1/projects` 写库并在同一事务内 `emit("project", id)`；`bootstrap` 快照下发活跃项目。
 
+### 9.8 KB 1.0 实时增量信号缓存（v9）
+
+**kb_doc_signals**　新（v9，KB 1.0）· 增量推送缓存 · 显式（kb_doc，无触发器）· 按行（仅 client）· 留 7 天
+```sql
+CREATE TABLE kb_doc_signals(
+  id TEXT PRIMARY KEY,
+  entity_id TEXT,
+  domain TEXT NOT NULL,
+  title TEXT NOT NULL,
+  doc_class TEXT NOT NULL,
+  lifecycle_status TEXT NOT NULL,
+  doc_family_id TEXT NOT NULL,
+  inbox_state TEXT NOT NULL DEFAULT 'none',
+  vault_status TEXT NOT NULL DEFAULT 'none',
+  version_label TEXT NOT NULL DEFAULT '',
+  version_count INTEGER NOT NULL DEFAULT 1,
+  mtime INTEGER NOT NULL DEFAULT 0,
+  ts INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX kb_doc_signals_ts ON kb_doc_signals(ts);
+```
+
+**wiki_entity_signals**　新（v9，KB 1.0）· 增量推送缓存 · 显式（wiki_entity，无触发器）· 按行（仅 client）· 留 7 天
+```sql
+CREATE TABLE wiki_entity_signals(
+  id TEXT PRIMARY KEY,
+  path TEXT NOT NULL,
+  title TEXT NOT NULL,
+  visibility TEXT NOT NULL,
+  compiled_at TEXT,
+  dirty INTEGER NOT NULL DEFAULT 0,
+  commit_sha TEXT,
+  ts INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX wiki_entity_signals_ts ON wiki_entity_signals(ts);
+```
+
 ## 10 change_log 触发器
 
 pump 怎么读、合并、按角色过滤、心跳、发 `reset`，都见 §触6.4，这里不重复。这里只定哪张表怎么写进 `change_log`。
@@ -1522,6 +1559,8 @@ SELECT (SELECT MIN(seq) FROM change_log) AS lo,
 | push_queue | ※ `state IN ('done','void') AND closed_at < now − 30 天` | 每天 |
 | device_invites | ※ `expires < now − 30 天` | 每天 |
 | action_traces | `ts < now − 30 天` | 每天 |
+| kb_doc_signals | `ts < now − 7 天`（纯增量推送缓存，不触发 delete 事件） | 每天 |
+| wiki_entity_signals | `ts < now − 7 天`（纯增量推送缓存，不触发 delete 事件） | 每天 |
 | blobs/ | ※ 不被任何 `_ref` 列引用、且 mtime 早于 1 天的文件删掉 | 每天 |
 | graph_nodes、graph_edges | 整表重建（`rebuildGraph`），照旧 | 照旧 |
 | pages、pages_fts | 跟 agent-home 同步，照旧 | 照旧 |

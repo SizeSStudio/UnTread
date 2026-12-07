@@ -414,14 +414,14 @@ export function itselfWriteRoutes(d: ItselfWriteDeps): { method: Req["method"]; 
       try {
         const r = writeSecret(db, { file: d.secretsFile, keysDir: d.keysDir, name: m[1]!, value: b.value, actor: via(c) });
         return { status: 200, body: r.res, after: r.after };
-      } catch (e) { if (e instanceof SecretRefused) return bad(e.message, e.status); throw e; }
+      } catch (e) { if (e instanceof SecretRefused) return { status: e.status, body: { error: e.message, ...(e.code ? { code: e.code } : {}) } }; throw e; }
     }) },
 
     { method: "DELETE", path: "/api/v1/secrets/([A-Za-z0-9_]{1,64})", fn: (req, c, m) => withOp(db, c, req, "secret.delete", () => {
       try {
         const r = writeSecret(db, { file: d.secretsFile, keysDir: d.keysDir, name: m[1]!, value: null, actor: via(c) });
         return { status: 200, body: r.res, after: r.after };
-      } catch (e) { if (e instanceof SecretRefused) return bad(e.message, e.status); throw e; }
+      } catch (e) { if (e instanceof SecretRefused) return { status: e.status, body: { error: e.message, ...(e.code ? { code: e.code } : {}) } }; throw e; }
     }) },
 
     // ── models, groups ──

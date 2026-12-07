@@ -5,6 +5,7 @@
 // older one's parse; unknown event kinds are skipped (02: only grows).
 import { z } from "zod";
 import { PlanStep, PlanStepStatus } from "../plan.ts";
+import { VAULT_KEY_RE } from "./kb.ts";
 
 export { PlanStep, PlanStepStatus };
 
@@ -119,6 +120,10 @@ export const BlobPut = z.object({
   sha: z.string().regex(/^[0-9a-f]{64}$/), offset: z.number().int().nonnegative(), data_b64: z.string(),
   /** the whole size; the piece that reaches it completes the blob */
   total: z.number().int().nonnegative(),
+  /** KB 1.0 Wave 3 vault staging metadata (optional, additive) */
+  vault_key: z.string().regex(VAULT_KEY_RE).optional(),
+  original_sha256: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+  payload_encoding: z.enum(["identity", "gzip"]).optional(),
 });
 /** done: the blob is complete and the sha matched; next_offset: where the hub wants the next piece */
 export const BlobPutRes = z.object({ done: z.boolean(), next_offset: z.number().int().nonnegative() });

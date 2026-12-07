@@ -30,7 +30,8 @@ import { deleteMatter, liveId, matterInUse, noteMatter, openMatter, rootId } fro
 import { undoOpsTouching } from "./matter-ops.ts";
 import { KINDS, LEVELS, addMatterKeys, matterKeys, needsHim, recordEvent } from "./events.ts";
 
-export const FORMAT = "sbot-import/1";
+export const FORMAT = "ut-import/1";
+export const ACCEPTED_FORMATS: ReadonlySet<string> = new Set(["ut-import/1", "sbot-import/1"]);
 const HERE = dirname(fileURLToPath(import.meta.url));
 export const promptText = () => readFileSync(join(HERE, "..", "..", "import", "PROMPT.md"), "utf8");
 export const exampleText = () => readFileSync(join(HERE, "..", "..", "import", "example.json"), "utf8");
@@ -81,7 +82,7 @@ function flattenParents(matters: ImportMatter[]) {
 /** check and clean a doc: lenient on shape (strings, lists), strict on the format line; throws in plain words */
 export function normalizeDoc(x: any): ImportDoc {
   if (!x || typeof x !== "object" || Array.isArray(x)) throw new Error("不是一个 JSON 对象");
-  if (x.format !== FORMAT) throw new Error(`format 应该是 "${FORMAT}"`);
+  if (!ACCEPTED_FORMATS.has(x.format)) throw new Error(`format 应该是 "${FORMAT}"`);
   const people = (Array.isArray(x.people) ? x.people : []).slice(0, 500).map((p: any) => ({
     name: S(p?.name, 40), aka: L(p?.aka, 10, 40), org: S(p?.org, 80), role: S(p?.role, 80), relation: S(p?.relation, 40),
     how_to_work: S(p?.how_to_work, 600), notes: L(p?.notes, 30, 400),
@@ -217,13 +218,14 @@ export async function previewImport(text: string, fromIn?: string) {
   let parsed: any;
   try { parsed = JSON.parse(raw); } catch { /* not JSON: raw material */ }
   const from = S(fromIn, 60) || S(parsed?.from, 60) || "导入";
-  const doc = parsed?.format === FORMAT ? normalizeDoc({ ...parsed, from }) : await normalizeRaw(raw, from);
+  const isJsonImport = ACCEPTED_FORMATS.has(parsed?.format);
+  const doc = isJsonImport ? normalizeDoc({ ...parsed, from }) : await normalizeRaw(raw, from);
   const sha = createHash("sha256").update(`${from}\n${raw}`).digest("hex").slice(0, 16);
   cleanPending();
   mkdirSync(PENDING(), { recursive: true });
-  writeFileSync(join(PENDING(), `${sha}.json`), JSON.stringify({ doc, raw, from, kind: parsed?.format === FORMAT ? "json" : "raw", at: Date.now() }));
+  writeFileSync(join(PENDING(), `${sha}.json`), JSON.stringify({ doc, raw, from, kind: isJsonImport ? "json" : "raw", at: Date.now() }));
   const done = one("SELECT id FROM imports WHERE sha=? AND status='applied'", sha);
-  return { sha, from, kind: parsed?.format === FORMAT ? "json" : "raw", already: done?.id ?? null, plan: planOf(doc), doc };
+  return { sha, from, kind: isJsonImport ? "json" : "raw", already: done?.id ?? null, plan: planOf(doc), doc };
 }
 
 interface Summary { people_new: string[]; people_updated: string[]; matters_new: number[]; matters_merged: number[]; keys_added: Record<string, string[]>; events: number; open: number; page?: string }

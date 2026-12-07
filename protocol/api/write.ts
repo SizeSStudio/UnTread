@@ -300,6 +300,8 @@ export const WRITES: Readonly<Record<string, { kind: WriteKind; locked?: true }>
   "POST /api/v1/projects": { kind: "confirmed" },
   "PATCH /api/v1/projects/:id": { kind: "optimistic" },
   "POST /api/v1/projects/:id/archive": { kind: "optimistic" },
+  // KB 1.0 Wave 1-C
+  "POST /api/v1/kb/doc-meta": { kind: "confirmed" },
 };
 
 /**

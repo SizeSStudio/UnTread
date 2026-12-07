@@ -31,7 +31,7 @@ export function proxyCall(db: Db, proxyBase: string, timeoutMs = 120_000, label 
       const res = await fetch(`${proxyBase}/v1/messages`, {
         method: "POST", signal: AbortSignal.timeout(timeoutMs),
         headers: { "x-api-key": token, "content-type": "application/json", "anthropic-version": "2023-06-01" },
-        body: JSON.stringify({ model: `sbot-${o.tier}`, max_tokens: o.maxTokens ?? 4000, stream: true, system: o.system, messages: [{ role: "user", content: o.user }] }),
+        body: JSON.stringify({ model: `ut-${o.tier}`, max_tokens: o.maxTokens ?? 4000, stream: true, system: o.system, messages: [{ role: "user", content: o.user }] }),
       });
       const raw = await res.text();
       if (!res.ok) throw new Error(`HTTP ${res.status}`);

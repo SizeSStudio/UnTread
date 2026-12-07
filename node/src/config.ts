@@ -48,5 +48,41 @@ export function loadConf(dir = configDir()): NodeConf {
   return r.data;
 }
 
+/** Parse a KEY=VALUE secrets.env file (comments, optional `export `, optional matching quotes). */
+export function parseNodeSecretsEnv(text: string): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const m = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+    if (!m) continue;
+    let v = m[2]!;
+    if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+    if (v) out.set(m[1]!, v);
+  }
+  return out;
+}
+
+/** Resolve the node-local secrets.env path ($UT_NODE_SECRETS or $UT_NODE_CONFIG/secrets.env). */
+export function nodeSecretsPath(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.UT_NODE_SECRETS?.trim();
+  if (explicit) return resolve(explicit);
+  return join(configDir(env), "secrets.env");
+}
+
+/**
+ * Load node-local Vault/S3 secrets into an in-memory Map from $UT_NODE_SECRETS or $UT_NODE_CONFIG/secrets.env.
+ * Values NEVER enter process.env, logs, or child worker environments.
+ */
+export function loadNodeSecrets(env: NodeJS.ProcessEnv = process.env): Map<string, string> {
+  const file = nodeSecretsPath(env);
+  if (!existsSync(file)) return new Map();
+  try {
+    return parseNodeSecretsEnv(readFileSync(file, "utf8"));
+  } catch {
+    return new Map();
+  }
+}
+
 /** `cmd` as written in node.yaml: an argv list, or one string split on spaces (no shell). */
 export const argv = (cmd: string | string[]) => (Array.isArray(cmd) ? cmd : cmd.trim().split(/\s+/)).filter(Boolean);

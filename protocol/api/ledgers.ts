@@ -43,6 +43,8 @@ export const PRIVACY: Readonly<Record<string, Privacy>> = {
   timeline: "personal", person: "row", graph: "row", self_page: "owner", chart: "owner", profile: "owner",
   practice: "owner", disagreement: "owner", morning: "owner", dismissal: "row", import: "personal",
   matter_timeline: "row", mirror: "owner", lens_preview: "owner",
+  // KB 1.0 real-time signal entities (visible strictly to role==="client")
+  kb_doc: "row", wiki_entity: "row",
 };
 
 // ── 今天: the morning brief and what goes with it (§触1.1, §觉2, §寸6) ────────────────────────────────────────────

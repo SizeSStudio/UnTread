@@ -57,7 +57,7 @@ test("arch-scan produces real codebase metrics and clean self-contained HTML", (
     const snap = scanArchitecture(REPO, tmp);
     assert.ok(snap.totals.activeSrcFiles > 50, "expected active source files");
     assert.ok(snap.totals.apiRoutes > 50, "expected real API routes");
-    assert.equal(snap.totals.sqlTables, 85, "expected 85 regular SQLite tables (v1 57 + v2 1 + v3 1 + v6 6 + v8 1 + kb 19)");
+    assert.equal(snap.totals.sqlTables, 87, "expected 87 regular SQLite tables (v1 57 + v2 1 + v3 1 + v6 6 + v8 1 + v9 2 + kb 19)");
     assert.equal(snap.totals.ftsTables, 3, "expected 3 FTS5 virtual tables (messages_fts, pages_fts, chunks_fts)");
     assert.equal(snap.totals.importViolations, 0, "expected clean import-check");
 
@@ -84,7 +84,7 @@ test("arch-scan produces real codebase metrics and clean self-contained HTML", (
 
     const hubSub = snap.architecture.subsystems.find((s) => s.id === "hub");
     const kbSub = snap.architecture.subsystems.find((s) => s.id === "kb");
-    assert.equal(hubSub?.sqlTables, 66, "expected 66 regular hub tables");
+    assert.equal(hubSub?.sqlTables, 68, "expected 68 regular hub tables");
     assert.equal(kbSub?.sqlTables, 19, "expected 19 regular kb tables");
 
     assert.deepEqual(snap.notes[0]?.missingFiles, ["does/not/exist.ts"]);

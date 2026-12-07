@@ -386,7 +386,7 @@ test("worktrees: a second task in the same repo gets one; cancel makes it cleana
   const a = await s.started("第一件", { repo: "/home/demo/repo" });
   const b = await s.started("第二件", { repo: "/home/demo/repo" });
   const open = s.fake.sent(/POST \/node\/v1\/sessions$/)[1]!.body;
-  assert.deepEqual(open.worktree, { repo: "/home/demo/repo", branch: `sbot/${b}` });
+  assert.deepEqual(open.worktree, { repo: "/home/demo/repo", branch: `ut/${b}` });
   assert.equal(s.task(b).workdir, `/home/demo/repo/.sbot-wt/${b}`);
   await s.engine.cancel(b);
   assert.equal(s.task(b).status, "cancelled");
