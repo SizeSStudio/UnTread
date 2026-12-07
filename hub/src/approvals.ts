@@ -593,24 +593,53 @@ export function optionsOf(a: Row): { id: string; label: string; kind?: string }[
   return OPTIONS[String(a.kind)] ?? OPTIONS.plan!;
 }
 
+type CardOption = { id: string; label: string; kind?: string };
+/** An option's `kind` says which way (ACP allow_* / reject_*); without one only `reject` / `deny` reject. */
+export function optionRejects(o: CardOption): boolean {
+  const k = String(o.kind ?? "");
+  return k ? /^(reject|deny)/.test(k) : o.id === "reject" || o.id === "deny";
+}
+/**
+ * The option a bare 批准 / 拒绝 stands for (#295): the one-time choice first (allow_once / reject_once), then one that
+ * isn't an "always" / task-wide rule, so a bare click doesn't widen more than once; else the first going that way.
+ */
+export function pickOption(opts: CardOption[], action: "approve" | "reject"): CardOption | undefined {
+  const way = opts.filter((o) => optionRejects(o) === (action === "reject"));
+  const once = action === "approve" ? "allow_once" : "reject_once";
+  return way.find((o) => (o.kind ?? o.id) === once) ?? way.find((o) => !/always|task/.test(o.kind ?? o.id)) ?? way[0];
+}
+
 /**
  * One mapping from what was clicked or sent to a decision, for every end (client decide, Feishu buttons, …) ※:
  *   send | plan | proposal | rollback — approve | reject (an option id `approve` / `reject` means the same)
  *   glance — an option id; the option's `kind` says which way (ACP: allow_* / reject_*); no kind: `reject` / `deny`
- *            reject, anything else approves
+ *            reject, anything else approves. A bare approve / reject (#295) means pickOption's option
  *   ask    — an option id, or a free text answer
  */
 export function choose(a: Row, x: { action?: "approve" | "reject" | "answer"; option_id?: string; text?: string; answers?: Record<string, string> }): { decision: "approve" | "reject"; answer?: Decision["answer"] } | Refused {
   const kind = String(a.kind);
   if (kind === "glance" || kind === "ask") {
+    if (x.action === "approve" || x.action === "reject") {
+      // #295: an end that only has 批准 / 拒绝 buttons (old web card) sends a bare action; map it onto the card's own
+      // options instead of refusing, which left the worker waiting forever. An option_id given too must agree.
+      const opts = optionsOf(a);
+      if (x.option_id) {
+        const o = opts.find((v) => v.id === x.option_id);
+        if (!o) return no("bad", `这张卡没有选项 ${x.option_id}`);
+        if (optionRejects(o) !== (x.action === "reject")) return no("bad", `选项 ${o.id} 和 ${x.action} 方向不一致`);
+        return { decision: x.action, answer: { option_id: o.id } };
+      }
+      const o = pickOption(opts, x.action);
+      if (x.action === "approve" && !o) return no("bad", kind === "ask" ? "问我的卡要回答，不能只点批准" : "这张卡没有可批准的选项");
+      return { decision: x.action, ...(o ? { answer: { option_id: o.id } } : {}) };
+    }
     if (x.action && x.action !== "answer") return no("bad", "看一眼、问我的卡要 action answer 加 option_id");
     // ask: AskUserQuestion's question → answer map rides along (only on ask cards; a glance has no questions)
     const answers = kind === "ask" && x.answers && Object.keys(x.answers).length ? { answers: redactDeep(x.answers) as Record<string, string> } : {};
     if (kind === "ask" && (x.text || answers.answers) && !x.option_id) return { decision: "approve", answer: { ...(x.text ? { text: x.text } : {}), ...answers } };
     const opt = optionsOf(a).find((o) => o.id === x.option_id);
     if (!opt) return no("bad", `这张卡没有选项 ${x.option_id ?? "（没给）"}`);
-    const k = String(opt.kind ?? "");
-    const rejects = k ? /^(reject|deny)/.test(k) : opt.id === "reject" || opt.id === "deny";
+    const rejects = optionRejects(opt);
     return { decision: rejects ? "reject" : "approve", answer: { option_id: opt.id, ...(rejects ? {} : answers) } };
   }
   const d = x.action === "answer" ? x.option_id : x.action ?? x.option_id;

@@ -154,6 +154,8 @@ export type ExecutorChoice = "auto" | "agy" | "claude" | "codex" | "pi";
 export interface ExecutorsConf {
   worker: ExecutorChoice;
   lens: ExecutorChoice;
+  /** #295: the policy a task's worker gets when task_start gave none (node policy.ts) */
+  worker_permission: "strict" | "workspace-auto";
 }
 export interface LocalLensConf {
   enabled: boolean;
@@ -206,6 +208,7 @@ export function executorsConf(): ExecutorsConf {
   return {
     worker: isExecutorChoice(ex.worker) ? ex.worker : d.worker,
     lens: isExecutorChoice(ex.lens) ? ex.lens : d.lens,
+    worker_permission: ex.worker_permission === "strict" || ex.worker_permission === "workspace-auto" ? ex.worker_permission : d.worker_permission,
   };
 }
 export function localLensConf(): LocalLensConf {

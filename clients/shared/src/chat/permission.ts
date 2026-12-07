@@ -89,3 +89,28 @@ export function pick(picks: Picks, q: Question, label: string): Picks {
   const chosen = q.multi ? (cur.chosen.includes(label) ? cur.chosen.filter((l) => l !== label) : [...cur.chosen, label]) : [label]
   return { ...picks, [q.question]: { ...cur, chosen } }
 }
+
+/** A 看一眼 / 问我 card's options as the agent gave them ([{id, label, kind}]); anything malformed is dropped. */
+export type CardOption = { id: string; label: string; kind: string | null }
+export function cardOptionsOf(v: unknown): CardOption[] {
+  if (!Array.isArray(v)) return []
+  return v
+    .map((x) => (x && typeof x === 'object' ? x as { id?: unknown; label?: unknown; kind?: unknown } : {}))
+    .filter((x) => str(x.id))
+    .map((x) => ({ id: x.id as string, label: str(x.label) ?? (x.id as string), kind: str(x.kind) }))
+}
+
+/** kind says which way (ACP allow_* / reject_*); without one only `reject` / `deny` reject — the hub's rule. */
+export const optionRejects = (o: CardOption): boolean => (o.kind ? /^(reject|deny)/.test(o.kind) : o.id === 'reject' || o.id === 'deny')
+
+/**
+ * #295: what a plain 批准 / 拒绝 button sends on a node card. The hub wants `answer` + one of the card's own options
+ * (a bare approve used to be refused and the worker waited forever). The one-time option first, so one click never
+ * grants an "always" or task-wide rule; null when the card has no option that way (send the bare action then).
+ */
+export function nodeDecision(options: unknown, action: 'approve' | 'reject'): { action: 'answer'; option_id: string } | null {
+  const way = cardOptionsOf(options).filter((o) => optionRejects(o) === (action === 'reject'))
+  const once = action === 'approve' ? 'allow_once' : 'reject_once'
+  const o = way.find((x) => (x.kind ?? x.id) === once) ?? way.find((x) => !/always|task/.test(x.kind ?? x.id)) ?? way[0]
+  return o ? { action: 'answer', option_id: o.id } : null
+}

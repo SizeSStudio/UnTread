@@ -250,7 +250,7 @@ test("task_start auto-binds origin_lane, origin_turn, inherits thread matter_id,
     assert.equal(Number(t1.matter_id), workMatterId, "inherits matter_id from thread when omitted");
     assert.equal(t1.context, "先补单测再改实现，保持协议只增不减");
     assert.equal(JSON.parse(String(t1.origin_turn_json)).channel, "client");
-    assert.equal(s.db.kvGet("task.permission:t1"), undefined, "must not widen or inject default permission");
+    assert.equal(s.db.kvGet("task.permission:t1"), undefined, "the agent's call stores no permission of its own; the default is resolved when the session opens");
 
     assert.equal(t2.origin_lane, "console:t:th_work_1");
     assert.equal(Number(t2.matter_id), workMatterId);
@@ -263,7 +263,8 @@ test("task_start auto-binds origin_lane, origin_turn, inherits thread matter_id,
     const open1 = s.local.got.find((g) => g.path === "/node/v1/sessions" && g.body.task_id === "t1")!;
     assert.ok(open1.body.prompt.includes("重构检索模块") && open1.body.prompt.includes("先补单测再改实现"));
     assert.equal(open1.body.cwd, "/tmp/demo-repo-a");
-    assert.equal(open1.body.permission, undefined);
+    // #295: no permission given → the settings default (models.executors.worker_permission, workspace-auto) at open time
+    assert.equal(open1.body.permission, "workspace-auto");
 
     // Shared workbench must refuse explicit personal matter_id (§读5.1)
     const wbCtx = s.makeCtx("owner@feishu:workbench", "feishu:wb:oc_fake_wb", {

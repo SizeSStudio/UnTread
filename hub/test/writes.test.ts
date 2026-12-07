@@ -251,7 +251,7 @@ test("glance and ask answers go through decide; the option's kind says approve o
     kind: "glance", title: "跑 npm test", origin_lane: "task:t1", request: { command: "npm test" },
     options: [{ id: "a1", label: "这次可以", kind: "allow_once" }, { id: "r1", label: "不行", kind: "reject_once" }],
   } as ApprovalSpec);
-  assert.equal((await s.api.dispatch(req("POST", `/api/v1/approvals/${g}/decide`, { action: "approve", draft_version: 1 }), CLIENT)).status, 400, "a glance needs answer + option_id");
+  assert.equal((await s.api.dispatch(req("POST", `/api/v1/approvals/${g}/decide`, { action: "approve", option_id: "r1", draft_version: 1 }), CLIENT)).status, 400, "an option going the other way is refused");
   assert.equal((await s.api.dispatch(req("POST", `/api/v1/approvals/${g}/decide`, { action: "answer", option_id: "zz", draft_version: 1 }), CLIENT)).status, 400);
   const r = await s.api.dispatch(req("POST", `/api/v1/approvals/${g}/decide`, { action: "answer", option_id: "r1", draft_version: 1 }), CLIENT);
   assert.equal(ApprovalRes.parse(r.body).approval.status, "rejected");
@@ -259,6 +259,35 @@ test("glance and ask answers go through decide; the option's kind says approve o
   const ans = await s.api.dispatch(req("POST", `/api/v1/approvals/${q}/decide`, { action: "answer", text: "用 dev", draft_version: 1 }), CLIENT);
   assert.equal(ans.status, 200);
   assert.deepEqual(JSON.parse(s.db.one<{ a: string }>("SELECT answer_json AS a FROM approvals WHERE id = ?", q)!.a), { text: "用 dev" });
+  s.done();
+});
+
+test("#295 a bare 批准 / 拒绝 on a glance card maps onto its one-time options instead of a 400", async () => {
+  const s = await setup("w3a-glance-bare");
+  const opts = [
+    { id: "aa", label: "总是允许", kind: "allow_always" },
+    { id: "a1", label: "允许本次", kind: "allow_once" },
+    { id: "rr", label: "总是拒绝", kind: "reject_always" },
+    { id: "r1", label: "拒绝", kind: "reject_once" },
+  ];
+  const answerOf = (id: number) => JSON.parse(s.db.one<{ a: string }>("SELECT answer_json AS a FROM approvals WHERE id = ?", id)!.a);
+  const g1 = submitApproval(s.db, { kind: "glance", title: "find kb", origin_lane: "task:t1", request: { command: "find kb -name '*.md'" }, options: opts } as ApprovalSpec);
+  const ok = await s.api.dispatch(req("POST", `/api/v1/approvals/${g1}/decide`, { action: "approve", draft_version: 1 }), CLIENT);
+  assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  assert.equal(ApprovalRes.parse(ok.body).approval.status, "approved");
+  assert.deepEqual(answerOf(g1), { option_id: "a1" }, "allow_once, never the always option");
+  const g2 = submitApproval(s.db, { kind: "glance", title: "find kb 2", origin_lane: "task:t2", request: { command: "find kb" }, options: opts } as ApprovalSpec);
+  const no = await s.api.dispatch(req("POST", `/api/v1/approvals/${g2}/decide`, { action: "reject", note: "先别", draft_version: 1 }), CLIENT);
+  assert.equal(ApprovalRes.parse(no.body).approval.status, "rejected");
+  assert.deepEqual(answerOf(g2), { option_id: "r1" });
+  // an option that agrees with the action is taken as it is
+  const g3 = submitApproval(s.db, { kind: "glance", title: "find kb 3", origin_lane: "task:t3", request: { command: "ls" }, options: opts } as ApprovalSpec);
+  await s.api.dispatch(req("POST", `/api/v1/approvals/${g3}/decide`, { action: "approve", option_id: "aa", draft_version: 1 }), CLIENT);
+  assert.deepEqual(answerOf(g3), { option_id: "aa" });
+  // an ask with only questions can't be "approved" without an answer; a bare reject still closes it
+  const q = submitApproval(s.db, { kind: "ask", title: "哪个分支？", origin_lane: "task:t4", options: [] } as ApprovalSpec);
+  assert.equal((await s.api.dispatch(req("POST", `/api/v1/approvals/${q}/decide`, { action: "approve", draft_version: 1 }), CLIENT)).status, 400);
+  assert.equal(ApprovalRes.parse((await s.api.dispatch(req("POST", `/api/v1/approvals/${q}/decide`, { action: "reject", draft_version: 1 }), CLIENT)).body).approval.status, "rejected");
   s.done();
 });
 

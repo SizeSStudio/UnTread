@@ -77,6 +77,10 @@ export function widening(file: string, before: unknown, after: unknown): string[
     const parseMode = (v: unknown) => (v === "strict" || v === "controlled" || v === "bold" ? v : DEFAULTS.models.harness.permission_mode);
     const bMode = parseMode(bh.permission_mode), aMode = parseMode(ah.permission_mode);
     if (modeRank[aMode]! > modeRank[bMode]!) out.push(`agy 原生工具权限 ${modeLabel[bMode]} → ${modeLabel[aMode]}：用户亲手发的那一轮里 agy 会直接执行更多本机操作`);
+    // #295: the default task worker policy
+    const bx: Obj = isObj(b.executors) ? b.executors : {}, ax: Obj = isObj(a.executors) ? a.executors : {};
+    const parseWp = (v: unknown) => (v === "strict" || v === "workspace-auto" ? v : DEFAULTS.models.executors.worker_permission);
+    if (parseWp(bx.worker_permission) === "strict" && parseWp(ax.worker_permission) === "workspace-auto") out.push("任务 Worker 默认权限 全部过卡 → 工作区自动：任务目录里的常规读写和命令不再逐条弹卡");
     const bRev = Array.isArray(bh.review_patterns) ? strs(bh.review_patterns) : DEFAULTS.models.harness.review_patterns;
     const aRev = Array.isArray(ah.review_patterns) ? strs(ah.review_patterns) : DEFAULTS.models.harness.review_patterns;
     const droppedRev = bRev.filter((p) => !aRev.includes(p));

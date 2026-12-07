@@ -18,7 +18,7 @@ export const NodeConf = z.object({
   max_parallel: z.number().int().positive().nullable().optional(),
   workdirs: z.array(z.string()).optional(),
   linux: z.object({ account: z.string().optional(), memory_max: z.string().optional(), worker_exec: z.string().optional() }).optional(),
-  /** #94: the policy for a task that names none (adapters/policy.ts); absent = strict, as before */
+  /** #94 / #295: strict caps this machine (the hub can't widen it); absent = the hub's choice, else strict */
   worker_permission: z.enum(["strict", "workspace-auto"]).optional(),
 }).passthrough();
 export type NodeConf = z.infer<typeof NodeConf>;

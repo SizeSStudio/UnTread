@@ -408,6 +408,8 @@ export const FORM_SPECS: Record<string, FormSpec> = {
             { value: "codex", label: "Codex (codex · 不支持断网镜头)" },
             { value: "pi", label: "Pi (pi · 不支持断网镜头)" },
           ] },
+        { key: "worker_permission", type: "segment", label: "任务 Worker 默认权限", help: "派出的后台任务（task_start）没单独指定权限时用。工作区自动（默认）：任务目录里的读、改、只读和常规命令（find、grep、测试、构建）直接放行；删除、sudo、git 推送或改历史、发布、往外传、装全局软件、写到任务目录外、碰密钥仍弹看一眼卡。全部过卡：每个请求都弹卡。只读专项幕僚始终全部过卡；节点 node.yaml 设了 strict 时本机不会被放宽。", default: DEFAULTS.models.executors.worker_permission,
+          options: [{ value: "workspace-auto", label: "工作区自动" }, { value: "strict", label: "全部过卡" }], widen: { when: "up", rank: ["strict", "workspace-auto"], note: "放宽后，任务 Worker 在任务目录里的常规读写和命令不再逐条弹卡。" } },
       ])] },
       { title: "本地回环镜头模型（Ollama / OpenAI 兼容）", advanced: true, help: "可选：仅连接本机回环地址（http://127.0.0.1 / localhost / [::1]）上的本地模型做深度镜头解读，零外网出站（§参3）。", fields: [group("local_lens", "本地回环镜头模型", "本机断网执行器（agy / claude）不在线时，若开启此项且填好回环地址与模型名，将优先用本机 Ollama / OpenAI 兼容服务做深度解读。", [
         bool("enabled", "启用本地回环镜头解读", "默认关闭。仅允许本机 http:// 回环端点，不发任何外网请求。", { default: DEFAULTS.models.local_lens.enabled }),
