@@ -1,6 +1,5 @@
-// Built-in federated Knowledge Base configuration, mount management,
-// on-demand ingest execution, and Inspector child-process lifecycle.
-import { spawn, type ChildProcess } from 'node:child_process'
+// Built-in federated Knowledge Base configuration, mount management, and on-demand ingest execution.
+import { spawn } from 'node:child_process'
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -11,10 +10,11 @@ import {
   redactLogText,
   resolveHubDbPath,
 } from './local-hub-bootstrap.ts'
-import { pickFreePort, probeHttpOk } from './local-hub-probe.ts'
-import { stopChild } from './local-hub-process.ts'
 
+/** @deprecated External 17842 browser inspector is retired; kept for facade compatibility. */
 export const DEFAULT_LOCAL_KB_INSPECTOR_PORT = 17842
+
+const CANONICAL_KB_DOMAIN_RE = /^(?:work|study|ref|archive):[a-z0-9][a-z0-9_-]{0,48}$/
 
 const DEFAULT_KB_EXCLUDE_PATTERNS = [
   '/(?:\\.git|node_modules|\\.venv|venv|site-packages|__pycache__|\\.next|\\.nuxt|\\.expo|dist|build|target|Pods|DerivedData|vendor|\\.obsidian|\\.cache|\\.Trash|\\.system_generated|wiki-view)/',
@@ -109,6 +109,43 @@ export function ensureLocalKbConfig(dataDir: string, userHome = os.homedir()): s
   return cfgPath
 }
 
+/**
+ * Normalize and validate a KB mount domain before persisting to `kb.json`.
+ * Maps bare legacy values (`work` -> `work:main`, `personal`/`private`/`private_self`/`self` -> `study:personal`)
+ * so personal mounts always receive `private_self` sensitivity and never leak into work queries.
+ * Returns `null` for malformed or unrecognized domain strings.
+ */
+export function normalizeKbMountDomain(raw: unknown): string | null {
+  if (raw === undefined || raw === null) return 'work:main'
+  if (typeof raw !== 'string') return null
+  const lower = raw.trim().toLowerCase()
+  if (!lower) return 'work:main'
+  if (lower === 'work') return 'work:main'
+  if (
+    lower === 'personal' ||
+    lower === 'private' ||
+    lower === 'private_self' ||
+    lower === 'self' ||
+    lower.startsWith('personal:') ||
+    lower.startsWith('private:')
+  ) {
+    return 'study:personal'
+  }
+  if (CANONICAL_KB_DOMAIN_RE.test(lower)) return lower
+  return null
+}
+
+/** Lenient display/repair normalizer for domains already stored on disk in `kb.json`. */
+export function coerceLegacyKbDomain(raw: unknown): string {
+  const normalized = normalizeKbMountDomain(raw)
+  if (normalized) return normalized
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
+  if (!trimmed) return 'work:main'
+  // Fail closed to private_self if an unrecognized legacy domain hints at personal/private data.
+  if (/(?:personal|private|self)/i.test(trimmed)) return 'study:personal'
+  return trimmed
+}
+
 /** Extract deduplicated mount entries from parsed `kb.json` content. */
 export function extractKbMounts(json: Record<string, unknown>, userHome: string): LocalKbMount[] {
   const mounts: LocalKbMount[] = []
@@ -120,7 +157,7 @@ export function extractKbMounts(json: Record<string, unknown>, userHome: string)
     seen.add(normalized)
     mounts.push({
       path: rawPath.trim(),
-      domain: typeof domain === 'string' && domain.trim() ? domain.trim() : 'work:main',
+      domain: coerceLegacyKbDomain(domain),
       category,
     })
   }
@@ -162,11 +199,31 @@ export type LocalKbControllerOpts = {
 
 export class LocalKbController {
   readonly #opts: LocalKbControllerOpts
-  #inspectorProc: ChildProcess | null = null
-  #inspectorPort: number | null = null
 
   constructor(opts: LocalKbControllerOpts) {
     this.#opts = opts
+  }
+
+  #repairLegacyMountDomains(json: Record<string, unknown>): boolean {
+    let changed = false
+    const repairList = (key: 'repoRoots' | 'wikiMounts' | 'folderMounts', field: 'domain' | 'defaultDomain') => {
+      const list = json[key]
+      if (!Array.isArray(list)) return
+      for (const item of list) {
+        if (!item || typeof item !== 'object') continue
+        const rec = item as Record<string, unknown>
+        const current = typeof rec[field] === 'string' ? rec[field] : ''
+        const fixed = coerceLegacyKbDomain(current)
+        if (fixed !== current) {
+          rec[field] = fixed
+          changed = true
+        }
+      }
+    }
+    repairList('repoRoots', 'domain')
+    repairList('wikiMounts', 'defaultDomain')
+    repairList('folderMounts', 'domain')
+    return changed
   }
 
   #readKbConfigRaw(): { configPath: string; json: Record<string, unknown> } {
@@ -196,18 +253,13 @@ export class LocalKbController {
       configDir,
       this.#opts.userHome,
     )
-    let hasInspector = false
-    try {
-      hasInspector = existsSync(path.join(this.#opts.resolveRoot(), 'kb', 'ui', 'inspector.html'))
-    } catch {
-      hasInspector = false
-    }
     return {
       configPath,
       nodeRunning: this.#opts.isNodeRunning(),
       mounts,
       dbPath,
-      hasInspector,
+      // External 17842 browser inspector is retired for security (in-app workbench replaces it).
+      hasInspector: false,
     }
   }
 
@@ -243,8 +295,12 @@ export class LocalKbController {
       return { ok: false, error: '无法读取所选目录' }
     }
 
-    const safeDomain = String(domain || 'work:main').trim() || 'work:main'
+    const safeDomain = normalizeKbMountDomain(domain)
+    if (!safeDomain) {
+      return { ok: false, error: '无效的挂载域，请使用 work:main 或 study:personal 等规范域' }
+    }
     const { configPath, json } = this.#readKbConfigRaw()
+    this.#repairLegacyMountDomains(json)
     const norm = (p: unknown) => (typeof p === 'string' ? path.resolve(expandTildePath(p.trim(), this.#opts.userHome)) : '')
 
     const repoRoots = Array.isArray(json.repoRoots) ? [...(json.repoRoots as Array<Record<string, unknown>>)] : []
@@ -252,10 +308,25 @@ export class LocalKbController {
     const folderMounts = Array.isArray(json.folderMounts) ? [...(json.folderMounts as Array<Record<string, unknown>>)] : []
     const watchDirs = Array.isArray(json.watchDirs) ? [...(json.watchDirs as string[])] : []
 
-    const alreadyMounted =
-      repoRoots.some((r) => norm(r?.path) === resolvedDir) ||
-      wikiMounts.some((w) => norm(w?.path) === resolvedDir) ||
-      folderMounts.some((f) => norm(f?.path) === resolvedDir)
+    let alreadyMounted = false
+    for (const r of repoRoots) {
+      if (norm(r?.path) === resolvedDir) {
+        r.domain = safeDomain
+        alreadyMounted = true
+      }
+    }
+    for (const w of wikiMounts) {
+      if (norm(w?.path) === resolvedDir) {
+        w.defaultDomain = safeDomain
+        alreadyMounted = true
+      }
+    }
+    for (const f of folderMounts) {
+      if (norm(f?.path) === resolvedDir) {
+        f.domain = safeDomain
+        alreadyMounted = true
+      }
+    }
 
     if (!alreadyMounted) {
       if (existsSync(path.join(resolvedDir, '.git'))) {
@@ -308,6 +379,7 @@ export class LocalKbController {
     if (Array.isArray(json.watchDirs)) {
       json.watchDirs = (json.watchDirs as string[]).filter((w) => norm(w) !== targetNorm && w !== raw)
     }
+    this.#repairLegacyMountDomains(json)
     this.#writeKbConfigRaw(configPath, json)
     await this.#opts.restartLocalNodeIfRunning()
     return { ok: true, info: this.kbInfo() }
@@ -323,7 +395,10 @@ export class LocalKbController {
     const kbCli = path.join(runtimeRoot, 'kb', 'src', 'cli.ts')
     if (!existsSync(kbCli)) return { ok: false, error: '当前包未包含内置知识库引擎 (kb/src/cli.ts)' }
 
-    const configPath = ensureLocalKbConfig(this.#opts.dataDir, this.#opts.userHome)
+    const { configPath, json } = this.#readKbConfigRaw()
+    if (this.#repairLegacyMountDomains(json)) {
+      this.#writeKbConfigRaw(configPath, json)
+    }
     mkdirSync(this.#opts.dataDir, { recursive: true, mode: 0o700 })
 
     return new Promise((resolve) => {
@@ -366,72 +441,10 @@ export class LocalKbController {
   }
 
   async openKbInspector(): Promise<{ ok: true; url: string } | { ok: false; error: string }> {
-    if (this.#inspectorProc && this.#inspectorProc.exitCode === null && this.#inspectorPort !== null) {
-      if (await probeHttpOk(this.#inspectorPort, '/')) {
-        return { ok: true, url: `http://127.0.0.1:${this.#inspectorPort}` }
-      }
-      await stopChild(this.#inspectorProc, 2000)
-      this.#inspectorProc = null
-      this.#inspectorPort = null
-    }
-
-    let runtimeRoot: string
-    try {
-      runtimeRoot = this.#opts.resolveRoot()
-    } catch (e) {
-      return { ok: false, error: e instanceof Error ? e.message : '未找到内置知识库运行时' }
-    }
-    const kbCli = path.join(runtimeRoot, 'kb', 'src', 'cli.ts')
-    if (!existsSync(kbCli)) return { ok: false, error: '当前包未包含内置知识库总控台 (kb/src/cli.ts)' }
-
-    const configPath = ensureLocalKbConfig(this.#opts.dataDir, this.#opts.userHome)
-    const port = await pickFreePort(DEFAULT_LOCAL_KB_INSPECTOR_PORT)
-    let spawnErr: Error | null = null
-    const proc = spawn(this.#opts.nodeExec, [kbCli, '--config', configPath, 'serve', String(port), '--no-watch'], {
-      cwd: this.#opts.dataDir,
-      env: {
-        ...buildBaseChildEnv(this.#opts.userHome),
-        UNTREAD_KB_CONFIG: configPath,
-        UNTREAD_DB_PATH: resolveHubDbPath(this.#opts.dataDir),
-      },
-      stdio: ['ignore', 'ignore', 'pipe'],
-    })
-    this.#inspectorProc = proc
-    this.#inspectorPort = port
-    proc.once('error', (err) => {
-      spawnErr = err
-      appendLocalHubLog(this.#opts.dataDir, 'kb-inspector', `spawn error: ${err.message}`)
-    })
-    proc.stderr?.on('data', (b: Buffer) => {
-      const s = b.toString('utf8')
-      if (/error|fail|exception/i.test(s)) appendLocalHubLog(this.#opts.dataDir, 'kb-inspector', s)
-    })
-    proc.once('exit', () => {
-      if (this.#inspectorProc === proc) {
-        this.#inspectorProc = null
-        this.#inspectorPort = null
-      }
-    })
-
-    const deadline = Date.now() + 8_000
-    while (Date.now() < deadline) {
-      if (spawnErr) return { ok: false, error: `启动知识库总控台失败：${(spawnErr as Error).message}` }
-      if (proc.exitCode !== null) return { ok: false, error: `知识库总控台提前退出（退出码 ${proc.exitCode}）` }
-      if (await probeHttpOk(port, '/')) return { ok: true, url: `http://127.0.0.1:${port}` }
-      await new Promise((r) => setTimeout(r, 120))
-    }
-    await stopChild(proc, 2000)
-    if (this.#inspectorProc === proc) {
-      this.#inspectorProc = null
-      this.#inspectorPort = null
-    }
-    return { ok: false, error: '启动知识库总控台超时' }
+    return { ok: false, error: '外部知识总控台（17842）已停用，请直接在应用内查看知识库' }
   }
 
   async stopInspector(): Promise<void> {
-    const inspector = this.#inspectorProc
-    this.#inspectorProc = null
-    this.#inspectorPort = null
-    await stopChild(inspector, 2500)
+    // External 17842 inspector is retired; kept as a no-op for LocalHubManager compatibility.
   }
 }

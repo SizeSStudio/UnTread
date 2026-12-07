@@ -82,11 +82,13 @@ export function kbGovernanceRoutes(d: { db: Db; kbNodes?: KbNodeTransport }): Kb
         if (!q) return bad("entity_id, stage, q, or limit is invalid");
         const limit = q.limit ?? 120;
 
+        // Omit `status` (passing status="all" translates into `WHERE c.status = 'all'` -> 0 rows)
+        // and pass `include_rejected: true` + `topic` to load every governance status accurately.
         const kbAns = await kbRows(kbNodes, "kb_claims", {
-          status: "all",
+          include_rejected: true,
           ...(q.entity_id ? { entity_id: q.entity_id } : {}),
-          ...(q.q ? { query: q.q } : {}),
-          limit: Math.min(limit, 200),
+          ...(q.q ? { topic: q.q } : {}),
+          limit: q.stage ? 200 : Math.min(limit, 200),
         });
 
         const { seq, govRows } = db.tx(() => ({
@@ -101,11 +103,15 @@ export function kbGovernanceRoutes(d: { db: Db; kbNodes?: KbNodeTransport }): Kb
 
         const merged: KbBoardClaim[] = [];
         const seenClaimIds = new Set<string>();
+        const entityNameByClaim = new Map<string, string>();
 
         for (const raw of kbAns.rows) {
           const claimId = String(raw.id ?? "").trim();
           if (!claimId || seenClaimIds.has(claimId)) continue;
           seenClaimIds.add(claimId);
+          if (typeof raw.entity_name === "string" && raw.entity_name.trim()) {
+            entityNameByClaim.set(claimId, raw.entity_name.trim());
+          }
 
           const gov = govByClaim.get(claimId);
           const kbStatus = String(raw.status ?? "active");
@@ -153,7 +159,10 @@ export function kbGovernanceRoutes(d: { db: Db; kbNodes?: KbNodeTransport }): Kb
         const filteredByQuery = merged.filter((c) => {
           if (q.entity_id && c.entity_id !== q.entity_id) return false;
           if (!needle) return true;
-          return `${c.claim_id}\n${c.topic}\n${c.text}\n${c.note ?? ""}`.toLowerCase().includes(needle);
+          const entityName = entityNameByClaim.get(c.claim_id) ?? "";
+          return `${c.claim_id}\n${c.entity_id ?? ""}\n${entityName}\n${c.topic}\n${c.text}\n${c.note ?? ""}`
+            .toLowerCase()
+            .includes(needle);
         });
 
         const counts: Record<string, number> = Object.fromEntries(

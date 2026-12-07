@@ -584,7 +584,13 @@
 
   <script>
     const EMBEDDED_SNAPSHOT = /*__EMBEDDED_SNAPSHOT__*/null;
+    const LIVE_WRITE_TOKEN = /*__LIVE_WRITE_TOKEN__*/"";
     const AUDIT_STORAGE_KEY = "untread-kb-human-audit-v1";
+    function writeHeaders() {
+      return LIVE_WRITE_TOKEN
+        ? { "Content-Type": "application/json", Authorization: "Bearer " + LIVE_WRITE_TOKEN }
+        : { "Content-Type": "application/json" };
+    }
     const CAT_META = {
       ai_output: { label: "AI 产出", cls: "purple" },
       repo_doc: { label: "仓库文档", cls: "accent" },
@@ -681,7 +687,7 @@
       if (IS_LIVE) {
         fetch("/api/override", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: writeHeaders(),
           body: JSON.stringify({
             target_key: key,
             target_kind: entry.kind,
@@ -702,7 +708,7 @@
       if (IS_LIVE) {
         fetch("/api/override", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: writeHeaders(),
           body: JSON.stringify({ action: "delete", target_key: key }),
         }).catch(() => {});
       }
@@ -806,7 +812,7 @@
       const btn = ev.currentTarget;
       btn.disabled = true; btn.textContent = "正在扫描并重建索引…";
       try {
-        const res = await fetch("/api/reingest", { method: "POST" }).then((r) => r.json());
+        const res = await fetch("/api/reingest", { method: "POST", headers: writeHeaders() }).then((r) => r.json());
         if (!res.ok) throw new Error(res.error || "reingest failed");
         DATA = await fetch("/api/snapshot").then((r) => r.json());
         renderAll();
@@ -1066,7 +1072,7 @@
         </div>
         <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
           <button class="btn" id="btn-copy-uri" type="button">复制路径</button>
-          ${IS_LIVE ? `<button class="btn" id="btn-open-finder" type="button">在 Finder 定位</button><button class="btn primary" id="btn-open-app" type="button">用系统应用打开</button><button class="btn" id="btn-doc-outline" type="button">PageIndex 大纲树</button>` : ""}
+          ${IS_LIVE ? `<button class="btn" id="btn-doc-outline" type="button">PageIndex 大纲树</button>` : ""}
           <select class="select" id="doc-reassign-ent" style="font-size:12px;padding:4px 8px;" title="改派归属实体（写回数据库）">
             <option value="">归属: ${esc(a.entity_name || "未分配")}</option>
             ${DATA.entities.slice(0, 60).map((e) => `<option value="${esc(e.id)}" ${a.entity_id===e.id?'selected':''}>改派 → ${esc(e.name)}</option>`).join("")}
@@ -1084,12 +1090,6 @@
         catch { ev.currentTarget.textContent = "复制失败"; }
       });
       if (IS_LIVE) {
-        document.getElementById("btn-open-finder").addEventListener("click", () => {
-          fetch("/api/open", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ artifact_id: a.id, reveal: true }) });
-        });
-        document.getElementById("btn-open-app").addEventListener("click", () => {
-          fetch("/api/open", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ artifact_id: a.id, reveal: false }) });
-        });
         document.getElementById("btn-doc-outline").addEventListener("click", async () => {
           const ol = await fetch(`/api/outline?id=${encodeURIComponent(a.id)}`).then((r) => r.json());
           const box = document.getElementById("doc-reader-content");
@@ -1593,13 +1593,13 @@
         const inp = document.getElementById("ent-add-alias-input");
         const val = inp.value.trim();
         if (!val) return;
-        const resp = await fetch("/api/entity/alias", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ entity_id: e.id, alias: val }) }).then((r) => r.json());
+        const resp = await fetch("/api/entity/alias", { method: "POST", headers: writeHeaders(), body: JSON.stringify({ entity_id: e.id, alias: val }) }).then((r) => r.json());
         if (resp.ok) { e.aliases = resp.aliases; selectEntity(e.id); }
       });
       document.getElementById("ent-merge-btn")?.addEventListener("click", async () => {
         const dstId = document.getElementById("ent-merge-target")?.value;
         if (!dstId) return;
-        const resp = await fetch("/api/entity/merge", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ source_id: e.id, target_id: dstId }) }).then((r) => r.json());
+        const resp = await fetch("/api/entity/merge", { method: "POST", headers: writeHeaders(), body: JSON.stringify({ source_id: e.id, target_id: dstId }) }).then((r) => r.json());
         if (resp.ok) {
           DATA = await fetch("/api/snapshot").then((r) => r.json());
           selectedEntityId = dstId;

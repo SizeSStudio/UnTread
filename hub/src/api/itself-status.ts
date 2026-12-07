@@ -566,10 +566,18 @@ export function itselfStatusRoutes(d: StatusDeps): { method: Req["method"]; path
     }
     const args: Record<string, unknown> = {};
     if (q.q?.trim()) {
-      if (q.tool === "kb_search" || q.tool === "kb_claims" || q.tool === "kb_people") args.query = q.q.trim();
-      else args.q = q.q.trim();
+      const trimmed = q.q.trim();
+      if (q.tool === "kb_search" || q.tool === "kb_people") args.query = trimmed;
+      else if (q.tool === "kb_claims") args.topic = trimmed;
+      else if (q.tool === "kb_browse") args.target = trimmed;
+      else args.q = trimmed;
     }
-    if (q.status && q.status !== "all") args.status = q.status;
+    if (q.tool === "kb_claims") {
+      if (q.status && q.status !== "all") args.status = q.status;
+      else args.include_rejected = true;
+    } else if (q.status && q.status !== "all") {
+      args.status = q.status;
+    }
     if (q.domain?.trim()) args.domain = q.domain.trim();
     if (q.limit !== undefined) args.limit = q.limit;
     if (q.tool === "kb_read_chunk") args.artifact_id = q.artifact_id!.trim();

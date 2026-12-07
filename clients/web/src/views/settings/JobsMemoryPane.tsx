@@ -267,8 +267,8 @@ export function MemoryPane() {
   // Local Federated Knowledge Base (PR #89 desktop bridge)
   const localKb = bridge?.localKb
   const [kbInfo, setKbInfo] = useState<LocalKbInfo | null>(null)
-  const [kbDomain, setKbDomain] = useState<'work' | 'personal'>('work')
-  const [kbBusy, setKbBusy] = useState<'mount' | 'ingest' | 'inspector' | 'remove' | null>(null)
+  const [kbDomain, setKbDomain] = useState<'work:main' | 'study:personal'>('work:main')
+  const [kbBusy, setKbBusy] = useState<'mount' | 'ingest' | 'remove' | null>(null)
   const [kbErr, setKbErr] = useState<string | null>(null)
 
   const { data: pagesRes, reload: reloadPages } = useHubGet<MemoryPagesData>('/api/v1/memory/pages')
@@ -342,23 +342,6 @@ export function MemoryPane() {
       }
     } catch (e) {
       setKbErr(e instanceof Error ? e.message : '扫描同步失败')
-    } finally {
-      setKbBusy(null)
-    }
-  }
-
-  const handleOpenKbInspector = async () => {
-    if (!localKb || kbBusy) return
-    setKbBusy('inspector'); setKbErr(null)
-    try {
-      const r = await localKb.openInspector()
-      if (r.ok) {
-        toast.message(`已在浏览器打开知识总控台（${r.url}）`)
-      } else {
-        setKbErr(r.error || '打开知识总控台失败')
-      }
-    } catch (e) {
-      setKbErr(e instanceof Error ? e.message : '打开知识总控台失败')
     } finally {
       setKbBusy(null)
     }
@@ -511,11 +494,11 @@ export function MemoryPane() {
                   <select
                     aria-label="挂载域"
                     value={kbDomain}
-                    onChange={(e) => setKbDomain(e.target.value as 'work' | 'personal')}
+                    onChange={(e) => setKbDomain(e.target.value as 'work:main' | 'study:personal')}
                     className="px-2 py-1.5 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs text-[var(--ink-secondary)]"
                   >
-                    <option value="work">工作域 (work)</option>
-                    <option value="personal">私人域 (personal)</option>
+                    <option value="work:main">工作域 (work:main)</option>
+                    <option value="study:personal">私人域 (study:personal)</option>
                   </select>
                   <button
                     type="button"
@@ -536,16 +519,6 @@ export function MemoryPane() {
                   >
                     <Icon name="refresh" size={12} />
                     <span>{kbBusy === 'ingest' ? '正在扫描同步…' : '立即扫描同步 (Ingest)'}</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="kb-open-inspector"
-                    disabled={kbBusy !== null}
-                    onClick={() => void handleOpenKbInspector()}
-                    className="ut-btn-sec px-3 py-1.5 text-xs inline-flex items-center gap-1"
-                  >
-                    <Icon name="external" size={12} />
-                    <span>{kbBusy === 'inspector' ? '正在打开…' : '打开知识总控台与 Claims 视图'}</span>
                   </button>
                 </div>
 
@@ -577,8 +550,10 @@ export function MemoryPane() {
                           className="px-3 py-2 rounded-[var(--r-inset)] bg-[var(--bg-subtle)]/65 border border-[var(--border-subtle)] flex items-center justify-between gap-2 text-xs"
                         >
                           <div className="min-w-0 flex items-center gap-2">
-                            <StatusPill tone={m.domain === 'personal' ? 'accent' : 'neutral'}>
-                              {m.domain === 'personal' ? '私人域' : m.domain || 'work'}
+                            <StatusPill tone={m.domain === 'study:personal' || m.domain === 'personal' ? 'accent' : 'neutral'}>
+                              {m.domain === 'study:personal' || m.domain === 'personal'
+                                ? '私人域 (study:personal)'
+                                : m.domain || 'work:main'}
                             </StatusPill>
                             <span className="font-mono text-xs text-[var(--ink-primary)] truncate" title={m.path}>
                               {m.path}

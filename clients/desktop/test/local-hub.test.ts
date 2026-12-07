@@ -167,10 +167,12 @@ test('LocalHubManager boots real loopback relay + hub + built-in KB node, mints 
     assert.equal(mgr.status().hasExistingData, true)
     assert.deepEqual(progress.slice(0, 4), ['init', 'relay', 'hub', 'pair'])
 
-    // Built-in local node with KB (PR #89) should auto-boot and advertise Hello.kb to Hub
+    // Built-in local node with KB (PR #89) should auto-boot and advertise Hello.kb to Hub; external 17842 inspector retired
     const kbInfo = mgr.kbInfo()
     assert.equal(kbInfo.nodeRunning, true)
-    assert.equal(kbInfo.hasInspector, true)
+    assert.equal(kbInfo.hasInspector, false)
+    const inspRes = await mgr.openKbInspector()
+    assert.equal(inspRes.ok, false)
     assert.equal(kbInfo.configPath, path.join(dataDir, 'kb.json'))
     assert.equal(existsSync(kbInfo.configPath), true)
     const kbStatusRes = await adminSocketRequest(path.join(dataDir, 'run'), 'GET', '/api/v1/memory/kb-status', undefined, 3000)
@@ -194,6 +196,19 @@ test('LocalHubManager boots real loopback relay + hub + built-in KB node, mints 
     const unmounted = await mgr.removeKbMount(docsDir)
     assert.equal(unmounted.ok, true)
     assert.equal(unmounted.info.mounts.some((m) => m.path === docsDir), false)
+
+    // Bare 'personal' mount normalizes to 'study:personal' so private docs never leak to work scope
+    const privDir = path.join(userData, 'priv-docs')
+    mkdirSync(privDir, { recursive: true })
+    writeFileSync(path.join(privDir, 'secret.md'), '# Personal\nSENTINEL_PRIV_01\n')
+    const mountedPriv = await mgr.addKbMount(privDir, 'personal')
+    assert.equal(mountedPriv.ok, true)
+    assert.equal(
+      mountedPriv.info.mounts.some((m) => m.path === privDir && m.domain === 'study:personal'),
+      true,
+    )
+    const unmountedPriv = await mgr.removeKbMount(privDir)
+    assert.equal(unmountedPriv.ok, true)
 
     // Restart must preserve the exact same hub_pk and bring local KB node back up
     const restarted = await mgr.restart()
