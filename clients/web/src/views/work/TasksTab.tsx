@@ -1,23 +1,21 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { Node, Task, TaskDep } from '../../../../../protocol/api/entities.ts'
+// Lightweight background tasks & executor health list inside WorkView (PD-08 M2, #308).
+// Removes heavy Kanban board & Plan DAG chrome; clicking any task opens it in the full main canvas.
+import { useCallback, useMemo, useState } from 'react'
+import type { Node, Task } from '../../../../../protocol/api/entities.ts'
 import type { TaskPatchReq } from '../../../../../protocol/api/tasks.ts'
 import type { Rec } from '../../../../shared/src/store/store.ts'
 import { agentProbesOf, isEnded, nodeStatusText, quotaLines, taskLine, taskRank } from '../../../../shared/src/task/status.ts'
 import { CompactDispatchBar } from '../../components/CompactDispatchBar.tsx'
 import { TaskStatusCapsule } from '../../components/TaskStatusCapsule.tsx'
-import { KanbanBoard, type KanbanColumnDef, type KanbanMoveResult } from '../../components/board/KanbanBoard.tsx'
-import { PlanDagView, type PlanDagNode, type PlanDagTone } from '../../components/board/PlanDagView.tsx'
-import { toast } from '../../components/ui.tsx'
-import { store, w5 } from '../../conn/client.ts'
+import type { KanbanColumnDef } from '../../components/board/KanbanBoard.tsx'
 import { Icon } from '../../lib/icons.tsx'
-import { capsuleStage, displayExecutorHost, formatTaskDuration, isLocalOnlyNodes, shortRepoName } from '../../lib/task-capsule.ts'
-import { formatTaskStepSubtitle } from '../../lib/task-steps.ts'
+import { displayExecutorHost, isLocalOnlyNodes } from '../../lib/task-capsule.ts'
 import type { InspectorSelection } from '../../lib/workbench.ts'
 
 export const WORK_TASKS_VIEW_KEY = 'ut.workTasksView'
 export const WORK_TASKS_BOARD_FOLD_KEY = 'ut.workTasksBoardFold'
 
-export type TasksViewMode = 'list' | 'board' | 'plan'
+export type TasksViewMode = 'list'
 export type TaskBoardColumn = 'queued' | 'running' | 'in_review' | 'waiting' | 'done' | 'failed_cancelled'
 
 export const TASK_BOARD_COLUMNS: readonly KanbanColumnDef<TaskBoardColumn>[] = [
@@ -76,65 +74,28 @@ export function taskPatchForBoardColumn(t: Task, target: TaskBoardColumn): TaskP
   }
 }
 
-function taskToneForDag(t: Task): PlanDagTone {
-  const col = inferTaskBoardColumn(t)
-  switch (col) {
-    case 'done':
-    case 'in_review':
-      return 'ok'
-    case 'running':
-      return 'accent'
-    case 'waiting':
-      return 'warn'
-    case 'failed_cancelled':
-      return 'danger'
-    case 'queued':
-    default:
-      return 'neutral'
-  }
-}
-
-function readPersistedTasksView(): TasksViewMode {
-  try {
-    const raw = localStorage.getItem(WORK_TASKS_VIEW_KEY)
-    if (raw === 'list' || raw === 'board' || raw === 'plan') return raw
-  } catch {
-    /* ignore */
-  }
-  return 'list'
-}
-
 export function TasksTab({
   tasks,
   nodes,
   reads,
   selection,
   onSelect,
+  onOpenTaskThread,
 }: {
   tasks: Rec<'task'>[]
   nodes: Rec<'node'>[]
   reads: Rec<'read'>[]
   selection: InspectorSelection
   onSelect: (sel: InspectorSelection) => void
+  onOpenTaskThread?: (taskId: string, threadId: string | null) => void
 }) {
   const [taskFilter, setTaskFilter] = useState<'all' | 'you' | 'run' | 'done'>('all')
-  const [viewMode, setViewModeState] = useState<TasksViewMode>(readPersistedTasksView)
   const [dispatchOpen, setDispatchOpen] = useState(false)
   const [executorsManualOpen, setExecutorsManualOpen] = useState<boolean | null>(null)
-  const [depOverrides, setDepOverrides] = useState<Record<string, TaskDep[]>>({})
   const nodeDatas = useMemo(() => nodes.map((n) => n.data), [nodes])
   const localOnly = useMemo(() => isLocalOnlyNodes(nodeDatas), [nodeDatas])
   const allExecutorsHealthy = useMemo(() => areAllExecutorsHealthy(nodeDatas), [nodeDatas])
   const executorsExpanded = executorsManualOpen ?? !allExecutorsHealthy
-
-  const setViewMode = useCallback((next: TasksViewMode) => {
-    setViewModeState(next)
-    try {
-      localStorage.setItem(WORK_TASKS_VIEW_KEY, next)
-    } catch {
-      /* ignore */
-    }
-  }, [])
 
   const nodeNameFor = useCallback(
     (nodeId: string | null | undefined): string | undefined => {
@@ -143,6 +104,14 @@ export function TasksTab({
       return displayExecutorHost(nodeId, rawName, localOnly) ?? undefined
     },
     [nodes, localOnly],
+  )
+
+  const openTask = useCallback(
+    (taskId: string) => {
+      if (onOpenTaskThread) onOpenTaskThread(taskId, null)
+      else onSelect({ kind: 'task', id: taskId })
+    },
+    [onOpenTaskThread, onSelect],
   )
 
   const allSortedTasks = useMemo(() => {
@@ -167,193 +136,35 @@ export function TasksTab({
     [allSortedTasks, taskFilter],
   )
 
-  const boardTasks = useMemo(() => allSortedTasks.map((r) => r.data), [allSortedTasks])
-  const taskById = useMemo(() => new Map(boardTasks.map((t) => [t.id, t])), [boardTasks])
-
-  // Clear local dep overrides once store task data reflects the updated depends_on.
-  useEffect(() => {
-    setDepOverrides((prev) => {
-      const keys = Object.keys(prev)
-      if (keys.length === 0) return prev
-      let changed = false
-      const next = { ...prev }
-      for (const id of keys) {
-        const live = taskById.get(id)
-        if (!live) {
-          delete next[id]
-          changed = true
-          continue
-        }
-        const liveKey = (live.depends_on ?? []).map((d) => d.task_id).sort().join(',')
-        const ovKey = next[id]!.map((d) => d.task_id).sort().join(',')
-        if (liveKey === ovKey) {
-          delete next[id]
-          changed = true
-        }
-      }
-      return changed ? next : prev
-    })
-  }, [taskById])
-
-  const handleMoveTaskColumn = useCallback(
-    async (task: Task, targetCol: TaskBoardColumn): Promise<KanbanMoveResult> => {
-      const patch = taskPatchForBoardColumn(task, targetCol)
-      try {
-        const res = await w5.patchTask(task.id, patch)
-        if (res.ok) {
-          const updated = (res.body as { task?: Task } | null)?.task
-          if (updated) store.current('task', updated, res.seq)
-          return { ok: true }
-        }
-        return { ok: false, error: res.error || `任务流转被拒绝（HTTP ${res.status}）` }
-      } catch (e) {
-        return { ok: false, error: e instanceof Error ? e.message : '连接中断，无法更新任务状态' }
-      }
-    },
-    [],
-  )
-
-  const patchTaskDeps = useCallback(
-    async (toId: string, nextDeps: TaskDep[], okMsg: string) => {
-      setDepOverrides((prev) => ({ ...prev, [toId]: nextDeps }))
-      try {
-        const res = await w5.patchTask(toId, { depends_on: nextDeps })
-        if (res.ok) {
-          const updated = (res.body as { task?: Task } | null)?.task
-          if (updated) store.current('task', updated, res.seq)
-          toast.success(okMsg)
-          return { ok: true }
-        }
-        setDepOverrides((prev) => {
-          const next = { ...prev }
-          delete next[toId]
-          return next
-        })
-        return { ok: false, error: res.error || `更新依赖失败（HTTP ${res.status}）` }
-      } catch (e) {
-        setDepOverrides((prev) => {
-          const next = { ...prev }
-          delete next[toId]
-          return next
-        })
-        return { ok: false, error: e instanceof Error ? e.message : '连接中断，无法更新依赖' }
-      }
-    },
-    [],
-  )
-
-  const handleAddTaskDep = useCallback(
-    async (fromId: string, toId: string) => {
-      const target = taskById.get(toId)
-      if (!target) return { ok: false, error: '未找到目标任务' }
-      const existing = depOverrides[toId] ?? target.depends_on ?? []
-      if (existing.some((d) => d.task_id === fromId)) return { ok: true }
-      const nextDeps: TaskDep[] = [...existing, { task_id: fromId, require_done: true }]
-      return patchTaskDeps(toId, nextDeps, '已建立任务依赖关系')
-    },
-    [taskById, depOverrides, patchTaskDeps],
-  )
-
-  const handleRemoveTaskDep = useCallback(
-    async (fromId: string, toId: string) => {
-      const target = taskById.get(toId)
-      if (!target) return { ok: false, error: '未找到目标任务' }
-      const existing = depOverrides[toId] ?? target.depends_on ?? []
-      const nextDeps = existing.filter((d) => d.task_id !== fromId)
-      return patchTaskDeps(toId, nextDeps, '已移除任务依赖关系')
-    },
-    [taskById, depOverrides, patchTaskDeps],
-  )
-
-  const dagNodes: PlanDagNode[] = useMemo(() => {
-    const activeTasks = [...boardTasks]
-      .filter((t) => t.status !== 'cancelled')
-      .sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id))
-    return activeTasks.map((t) => {
-      const nName = nodeNameFor(t.node)
-      const stageInfo = capsuleStage(t, nName)
-      const stepSub = formatTaskStepSubtitle(t, stageInfo)
-      const repo = shortRepoName(t.repo)
-      const dur = formatTaskDuration(t)
-      const deps = depOverrides[t.id] ?? t.depends_on ?? []
-      const statusLabel = t.review_state === 'in_review' ? '待验收' : stageInfo.label
-      const subParts = [stepSub?.text, repo, dur].filter((x): x is string => Boolean(x))
-      return {
-        id: t.id,
-        title: t.goal,
-        subtitle: subParts.join(' · ') || undefined,
-        status: statusLabel,
-        statusTone: taskToneForDag(t),
-        dependsOn: deps.map((d) => d.task_id),
-        parentId: t.parent_id ?? undefined,
-        badge: t.room_id ? '作战室' : (t.agent ?? undefined),
-      }
-    })
-  }, [boardTasks, depOverrides, nodeNameFor])
-
   return (
     <>
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <div className="flex items-center gap-1.5 flex-wrap">
-          {/* Segmented View Switcher: 列表 | 看板 | 计划图 (DAG) */}
-          <div
-            role="group"
-            aria-label="任务视图模式"
-            data-testid="tasks-view-switcher"
-            className="inline-flex items-center p-0.5 rounded-[var(--r-inset)] bg-[var(--bg-track)] border border-[var(--border-subtle)]"
-          >
-            {([
-              { id: 'list', label: '列表' },
-              { id: 'board', label: '看板' },
-              { id: 'plan', label: '计划图 (DAG)' },
-            ] as const).map((v) => (
-              <button
-                key={v.id}
-                type="button"
-                data-testid={`tasks-view-${v.id}`}
-                aria-pressed={viewMode === v.id}
-                onClick={() => setViewMode(v.id)}
-                className={`px-2.5 py-0.5 rounded-[6px] text-xs transition-colors ${
-                  viewMode === v.id
-                    ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-[var(--shadow-sm)]'
-                    : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-                }`}
-              >
-                {v.label}
-              </button>
-            ))}
-          </div>
-
-          {viewMode === 'list' ? (
-            <>
-              <span className="w-px self-stretch bg-[var(--border-subtle)] mx-0.5" />
-              {[
-                { id: 'all', label: '全部' },
-                { id: 'you', label: '需要你处理' },
-                { id: 'run', label: '运行/排队' },
-                { id: 'done', label: '已结束' },
-              ].map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => setTaskFilter(f.id as typeof taskFilter)}
-                  className={`px-2.5 py-1 rounded-[var(--r-inset)] text-xs border transition-colors ${
-                    taskFilter === f.id
-                      ? 'bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent)] font-medium'
-                      : 'border-[var(--border-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]'
-                  }`}
-                >
-                  {f.label}
-                </button>
-              ))}
-            </>
-          ) : null}
+          {[
+            { id: 'all', label: '全部' },
+            { id: 'you', label: '需要你处理' },
+            { id: 'run', label: '运行/排队' },
+            { id: 'done', label: '已结束' },
+          ].map((f) => (
+            <button
+              key={f.id}
+              type="button"
+              onClick={() => setTaskFilter(f.id as typeof taskFilter)}
+              className={`px-2.5 py-1 rounded-[var(--r-inset)] text-xs border transition-colors ${
+                taskFilter === f.id
+                  ? 'bg-[var(--accent-soft)] border-[var(--accent)] text-[var(--accent)] font-medium'
+                  : 'border-[var(--border-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]'
+              }`}
+            >
+              {f.label}
+            </button>
+          ))}
         </div>
         <button
           type="button"
           data-testid="tasks-dispatch-toggle"
           aria-expanded={dispatchOpen}
-          title={localOnly ? '手动指定仓库或执行器派发后台任务（日常可直接和助手对话派活）' : '手动指定节点、仓库或执行器派发后台任务'}
+          title={localOnly ? '手动指定仓库或执行器派发后台任务（也可直接在项目行点 + 创建）' : '手动指定节点、仓库或执行器派发后台任务'}
           onClick={() => setDispatchOpen((v) => !v)}
           className="ut-btn-primary px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1"
         >
@@ -365,7 +176,7 @@ export function TasksTab({
       <CompactDispatchBar
         open={dispatchOpen}
         onClose={() => setDispatchOpen(false)}
-        onDispatched={(id) => onSelect({ kind: 'task', id })}
+        onDispatched={openTask}
       />
 
       {/* Connected Execution Hosts Strip (collapsed into a quiet 1-line summary when all executors are healthy) */}
@@ -483,81 +294,8 @@ export function TasksTab({
         </div>
       ) : null}
 
-      {/* Tasks Surface: Board | Plan DAG | List */}
-      {viewMode === 'board' ? (
-        <KanbanBoard
-          boardId="tasks"
-          columns={TASK_BOARD_COLUMNS}
-          items={boardTasks}
-          getItemId={(t) => t.id}
-          getColumnId={inferTaskBoardColumn}
-          persistFoldKey={WORK_TASKS_BOARD_FOLD_KEY}
-          emptyBoardHint={localOnly ? '暂无后台任务，点击「派个新活」或直接对话派发。' : '暂无任务，点击「派个新活」开始。'}
-          onCardClick={(t) => onSelect({ kind: 'task', id: t.id })}
-          onMoveItem={handleMoveTaskColumn}
-          renderCard={(t) => {
-            const nName = nodeNameFor(t.node)
-            const stageInfo = capsuleStage(t, nName)
-            const stepSub = formatTaskStepSubtitle(t, stageInfo)
-            const repo = shortRepoName(t.repo)
-            const dur = formatTaskDuration(t)
-            const depsCount = (t.depends_on ?? []).length
-            return (
-              <div className="flex flex-col gap-1.5 min-w-0">
-                <div className="flex items-center justify-between gap-1.5">
-                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--ink-secondary)] min-w-0 truncate">
-                    {stageInfo.pulse ? (
-                      <span className="w-1.5 h-1.5 rounded-full bg-[var(--accent)] animate-pulse shrink-0" />
-                    ) : null}
-                    <span className="truncate">{t.review_state === 'in_review' ? '待验收' : stageInfo.label}</span>
-                  </span>
-                  {t.agent ? (
-                    <span className="px-1.5 py-0.5 rounded-[var(--r-micro)] bg-[var(--bg-subtle)] font-mono text-[10.5px] text-[var(--ink-secondary)] shrink-0">
-                      {t.agent}
-                    </span>
-                  ) : null}
-                </div>
-                <div className="text-[13px] font-medium text-[var(--ink-primary)] line-clamp-2 leading-snug" title={t.goal}>
-                  {t.goal}
-                </div>
-                {stepSub ? (
-                  <div className="text-[11px] text-[var(--ink-secondary)] truncate" title={stepSub.text}>
-                    {stepSub.glyph} {stepSub.text}
-                  </div>
-                ) : null}
-                <div className="flex items-center gap-1.5 flex-wrap text-[11px] text-[var(--ink-tertiary)]">
-                  {repo ? <span className="font-mono truncate max-w-[120px]">{repo}</span> : null}
-                  {nName ? <span className="truncate max-w-[90px]">· {nName}</span> : null}
-                  {dur ? <span className="ut-num">· {dur}</span> : null}
-                  {depsCount > 0 ? (
-                    <span className="inline-flex items-center gap-0.5 text-[var(--accent)] ut-num">
-                      <Icon name="git" size={10} />
-                      <span>{depsCount} 依赖</span>
-                    </span>
-                  ) : null}
-                  {t.room_id ? (
-                    <span className="px-1.5 py-0.5 rounded-[var(--r-micro)] bg-[var(--accent-soft)] text-[var(--accent)] text-[10px]">
-                      作战室
-                    </span>
-                  ) : null}
-                </div>
-              </div>
-            )
-          }}
-        />
-      ) : viewMode === 'plan' ? (
-        <PlanDagView
-          viewId="tasks"
-          nodes={dagNodes}
-          selectedId={selection?.kind === 'task' ? selection.id : null}
-          onSelectNode={(id) => onSelect({ kind: 'task', id })}
-          onAddDependency={handleAddTaskDep}
-          onRemoveDependency={handleRemoveTaskDep}
-          connectLabel="连线设依赖"
-          edgeNoun="任务依赖"
-          emptyHint={localOnly ? '暂无可编排的后台任务。' : '暂无可编排的依赖任务。'}
-        />
-      ) : sortedTasks.length === 0 ? (
+      {/* Clean Task List (clicking any row opens full-canvas Agent thread) */}
+      {sortedTasks.length === 0 ? (
         <div className="ut-card p-8 text-center text-xs text-[var(--ink-tertiary)]">
           {localOnly ? '暂无符合条件的后台任务' : '暂无符合条件的任务'}
         </div>
@@ -574,7 +312,7 @@ export function TasksTab({
                 variant="row"
                 nodeName={nodeName}
                 selected={selected}
-                onInspect={() => onSelect({ kind: 'task', id: t.id })}
+                onInspect={() => openTask(t.id)}
               />
             )
           })}
@@ -583,4 +321,3 @@ export function TasksTab({
     </>
   )
 }
-

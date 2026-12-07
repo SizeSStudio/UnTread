@@ -281,13 +281,14 @@ test('static guardrails: all #124 data-testids, PD-03 Vision calibration, 4-tab 
   const navIds = [...navBlock.matchAll(/id:\s*'([^']+)'/g)].map((m) => m[1])
   assert.deepEqual(navIds, ['chat', 'work', 'reflect', 'self'], 'NAV_ITEMS must stay strictly 4 tabs')
   assert.ok(shellSrc.includes("'/api/v1/matters'"), 'WorkbenchShell must hydrate matters on pairing')
-  assert.ok(shellSrc.includes("status: 'all'"), 'WorkbenchShell must fetch all matters so titles never degrade')
+  assert.ok(shellSrc.includes("'/api/v1/projects'"), 'WorkbenchShell must hydrate projects on pairing (PD-08)')
+  assert.ok(shellSrc.includes("status: 'all'"), 'WorkbenchShell must fetch all matters/projects so titles never degrade')
 
+  // PD-08 M2: Sidebar switched from auto-triaged matter groups to explicit 3-block Project containers
   for (const tid of [
-    'data-testid="toggle-group-by-matter"',
-    'data-testid={`matter-group-collapse-${g.matterId}`}',
-    'data-testid={`matter-group-open-${g.matterId}`}',
-    'data-testid={`matter-group-new-thread-${g.matterId}`}',
+    'data-testid="sidebar-core-section"',
+    'data-testid="sidebar-projects-section"',
+    'data-testid="sidebar-ungrouped-section"',
   ]) {
     assert.ok(shellSrc.includes(tid), `WorkbenchShell must include ${tid}`)
   }
@@ -510,7 +511,7 @@ test('buildMatterPickerGroups lists open matters mainline-first and never offers
   assert.deepEqual(personal.map((g) => g.mainId), [4, 1], 'a personal thread may go under work matters too')
 })
 
-test('#160 surfaces: 办事 folds by mainline, chat header can refile a thread, sidebar folders read 按主线', () => {
+test('#160 surfaces: 办事 folds by mainline, chat header can refile a thread, and sidebar uses explicit Projects', () => {
   const tab = readFileSync(path.join(webSrc, 'views/work/MattersTab.tsx'), 'utf8')
   assert.match(tab, /MainlineProjects/)
   assert.match(tab, /usePersistedBool\(WORK_MATTERS_BY_MAINLINE_KEY, true\)/)
@@ -522,5 +523,5 @@ test('#160 surfaces: 办事 folds by mainline, chat header can refile a thread, 
   const picker = readFileSync(path.join(webSrc, 'views/chat/ThreadMatterPicker.tsx'), 'utf8')
   assert.match(picker, /patchThread\(thread\.id, \{ matter_id: next \}\)/)
   assert.match(readFileSync(path.join(webSrc, 'views/ChatView.tsx'), 'utf8'), /<ThreadMatterPicker /)
-  assert.match(readFileSync(path.join(webSrc, 'shell/workbench/WorkbenchSidebar.tsx'), 'utf8'), /'按主线'/)
+  assert.match(readFileSync(path.join(webSrc, 'shell/workbench/WorkbenchSidebar.tsx'), 'utf8'), /sidebar-projects-section/)
 })

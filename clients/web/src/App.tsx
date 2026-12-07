@@ -34,9 +34,11 @@ function isSelftestPath(): boolean {
 
 function WorkbenchApp() {
   const [activeTab, setActiveTab] = useState<NavTab>('chat')
+  const [chatCanvasMode, setChatCanvasMode] = useState<'thread' | 'waiting'>('thread')
   const [settingsPane, setSettingsPane] = useState<SettingsPane>('profile')
   const [settingsConfigFile, setSettingsConfigFile] = useState<string | null>(null)
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null)
+  const [activeTaskId, setActiveTaskId] = useState<string | null>(null)
   const [activeMatterId, setActiveMatterId] = useState<string | null>(null)
   const [workTabReq, setWorkTabReq] = useState<{ tab: WorkTab; seq: number }>({ tab: 'approvals', seq: 0 })
   const [selection, setSelection] = useState<InspectorSelection>(null)
@@ -44,6 +46,7 @@ function WorkbenchApp() {
 
   const onPairLink = useCallback((link: string) => {
     setIncomingPairLink(link)
+    setChatCanvasMode('thread')
     setActiveTab('chat')
   }, [])
 
@@ -55,8 +58,44 @@ function WorkbenchApp() {
     }
   }, [])
 
-  const handleOpenThread = useCallback((id: string) => {
+  const handleSelectThread = useCallback((id: string) => {
+    const found = store.get('thread', id)?.data
+    setChatCanvasMode('thread')
     setActiveThreadId(id)
+    if (found && (found.kind === 'task' || found.lane.startsWith('task:') || found.task_id)) {
+      const tid = found.task_id?.trim() || (found.lane.startsWith('task:') ? found.lane.slice(5) : null)
+      setActiveTaskId(tid)
+      setSelection((cur) => (cur?.kind === 'task' ? null : cur))
+    } else {
+      setActiveTaskId(null)
+    }
+  }, [])
+
+  const handleOpenThread = useCallback(
+    (id: string) => {
+      handleSelectThread(id)
+      setActiveTab('chat')
+    },
+    [handleSelectThread],
+  )
+
+  const handleOpenTaskThread = useCallback((taskId: string, threadId: string | null = null) => {
+    const matchedThread =
+      (threadId ? store.get('thread', threadId)?.data : undefined) ??
+      store
+        .list('thread')
+        .map((r) => r.data)
+        .find((t) => t.task_id === taskId || t.lane === `task:${taskId}`)
+    setChatCanvasMode('thread')
+    setActiveTaskId(taskId)
+    setActiveThreadId(matchedThread?.id ?? threadId ?? null)
+    setActiveTab('chat')
+    // Full-canvas takeover: clear any lingering right-pane TaskInspector selection.
+    setSelection((cur) => (cur?.kind === 'task' ? null : cur))
+  }, [])
+
+  const handleOpenWaiting = useCallback(() => {
+    setChatCanvasMode('waiting')
     setActiveTab('chat')
   }, [])
 
@@ -76,15 +115,13 @@ function WorkbenchApp() {
       handleOpenWorkTab('approvals')
       setSelection({ kind: 'approval', id })
     } else if (kind === 'task') {
-      handleOpenWorkTab('tasks')
-      setSelection({ kind: 'task', id })
+      handleOpenTaskThread(id)
     } else if (kind === 'matter') {
       handleOpenMatter(id)
     } else if (kind === 'thread') {
-      setActiveThreadId(id)
-      setActiveTab('chat')
+      handleOpenThread(id)
     }
-  }, [handleOpenMatter, handleOpenWorkTab])
+  }, [handleOpenMatter, handleOpenTaskThread, handleOpenThread, handleOpenWorkTab])
 
   useAppRuntime(onPairLink)
   useDesktopNotifications(handleNavigateRef)
@@ -114,6 +151,7 @@ function WorkbenchApp() {
 
   // Keep an active thread selected automatically once bootstrap arrives
   useEffect(() => {
+    if (activeTaskId) return
     if (activeThreadId && store.get('thread', activeThreadId)) return
     if (threads.length === 0) return
     const main = threads.find((t) => t.data.lane === 'console:main')
@@ -125,17 +163,21 @@ function WorkbenchApp() {
       (a, b) => (b.data.last_item_at ?? b.data.created_at) - (a.data.last_item_at ?? a.data.created_at),
     )[0]
     if (newest) setActiveThreadId(newest.data.id)
-  }, [threads, activeThreadId])
+  }, [threads, activeThreadId, activeTaskId])
 
   const handleNewThread = useCallback(
-    (opts: 'work' | 'personal' | { domain?: 'work' | 'personal'; matterId?: number } = 'work') => {
+    (opts: 'work' | 'personal' | { domain?: 'work' | 'personal'; matterId?: number; projectId?: string } = 'work') => {
       const domain = typeof opts === 'string' ? opts : (opts.domain ?? 'work')
       const matterId = typeof opts === 'string' ? undefined : opts.matterId
+      const projectId = typeof opts === 'string' ? undefined : opts.projectId
+      setChatCanvasMode('thread')
+      setActiveTaskId(null)
       setActiveTab('chat')
       void actions
         .createThread({
           domain,
           ...(matterId != null && Number.isFinite(matterId) && matterId > 0 ? { matter_id: matterId } : {}),
+          ...(projectId ? { project_id: projectId } : {}),
         })
         .then((r) => {
           if (r.ok) {
@@ -156,6 +198,8 @@ function WorkbenchApp() {
 
   const handleOpenSpecialist = useCallback(
     (sp: SpecialistProfile, opts?: { forceNew?: boolean }) => {
+      setChatCanvasMode('thread')
+      setActiveTaskId(null)
       setActiveTab('chat')
       if (!opts?.forceNew) {
         const existing = store
@@ -217,8 +261,12 @@ function WorkbenchApp() {
     <WorkbenchShell
       activeTab={activeTab}
       onNavigate={setActiveTab}
+      chatCanvasMode={chatCanvasMode}
+      onOpenWaiting={handleOpenWaiting}
       activeThreadId={activeThreadId}
-      onSelectThread={setActiveThreadId}
+      activeTaskId={activeTaskId}
+      onSelectThread={handleSelectThread}
+      onOpenTaskThread={handleOpenTaskThread}
       onNewThread={handleNewThread}
       specialists={specialists}
       onOpenSpecialist={handleOpenSpecialist}
@@ -231,9 +279,14 @@ function WorkbenchApp() {
       {activeTab === 'chat' ? (
         <ChatView
           threadId={activeThreadId}
+          taskId={activeTaskId}
+          canvasMode={chatCanvasMode}
           incomingPairLink={incomingPairLink}
           specialists={specialists}
           onSelect={setSelection}
+          onOpenThread={handleOpenThread}
+          onOpenTaskThread={handleOpenTaskThread}
+          onOpenMatter={(id) => handleOpenMatter(id)}
           onOpenSettings={handleOpenSettings}
         />
       ) : activeTab === 'work' ? (
@@ -246,6 +299,7 @@ function WorkbenchApp() {
           activeMatterId={activeMatterId}
           onOpenMatter={handleOpenMatter}
           onOpenThread={handleOpenThread}
+          onOpenTaskThread={handleOpenTaskThread}
           onNewMatterThread={handleNewMatterThread}
         />
       ) : activeTab === 'reflect' ? (

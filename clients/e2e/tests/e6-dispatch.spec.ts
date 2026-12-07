@@ -127,7 +127,7 @@ test('E6-3 假节点提问：等你计数加 1，在卡上作答后任务继续'
   await expect(assistantMessages(paired).last()).toContainText('其余全部通过', { timeout: 10_000 })
 })
 
-test('E6-3b 从侧栏任务行进检查器：等你点头一栏直达那张卡，作答后任务继续', async ({ paired, hub }) => {
+test('E6-3b 从侧栏任务行直入主画布：等你点头一栏直达那张卡，作答后任务继续', async ({ paired, hub }) => {
   const id = await dispatch(paired, hub)
   const r = await hub.ctl('node_permission', {
     task: id, kind: 'ask', request_id: 'ask-e6-2', title: '它在问你',
@@ -138,6 +138,7 @@ test('E6-3b 从侧栏任务行进检查器：等你点头一栏直达那张卡�
   await expect(row).toHaveAttribute('data-task-stage', 'waiting_you')
 
   await row.click()
+  await expect(paired.getByTestId('task-canvas-header')).toBeVisible()
   await expect(paired.getByTestId('task-waiting-approval')).toBeVisible()
   await paired.getByTestId('task-waiting-approval-open').click()
   const card = paired.getByTestId(`approval-card-${ask}`)

@@ -371,21 +371,17 @@ describe('Wave 3 Kanban Board & Plan DAG static contracts, API wiring, and secur
   const kbSrc = readWeb('src/components/KbWorkbenchPanel.tsx')
   const jobsMemSrc = readWeb('src/views/settings/JobsMemoryPane.tsx')
 
-  it('wires all three surfaces to their protocol APIs through the w5 write queue with graceful fallbacks', () => {
-    // MattersTab: List | Board | Plan switcher, w5.patchMatterStage + w5.regroup fallback, legacy testids intact
-    assert.ok(mattersSrc.includes('data-testid="matters-view-switcher"'))
-    assert.ok(mattersSrc.includes('w5.patchMatterStage('))
+  it('wires KB Governance board and confirms MattersTab/TasksTab drop heavy Kanban/Plan DAG chrome per PD-08', () => {
+    // PD-08 M2 (#308): MattersTab & TasksTab focus on clean inbox/list views without heavy Kanban/Plan DAG chrome.
+    assert.equal(mattersSrc.includes('data-testid="matters-view-switcher"'), false)
+    assert.equal(mattersSrc.includes('<KanbanBoard'), false)
+    assert.equal(mattersSrc.includes('<PlanDagView'), false)
     assert.ok(mattersSrc.includes('w5.regroup('))
-    assert.ok(mattersSrc.includes('<KanbanBoard'))
-    assert.ok(mattersSrc.includes('<PlanDagView'))
     assert.ok(mattersSrc.includes('data-testid="work-matters-by-mainline"'))
 
-    // TasksTab: List | Board | Plan (DAG) switcher, w5.patchTask for status & depends_on, legacy testids intact
-    assert.ok(tasksSrc.includes('data-testid="tasks-view-switcher"'))
-    assert.ok(tasksSrc.includes('w5.patchTask('))
-    assert.ok(tasksSrc.includes('depends_on: nextDeps'))
-    assert.ok(tasksSrc.includes('<KanbanBoard'))
-    assert.ok(tasksSrc.includes('<PlanDagView'))
+    assert.equal(tasksSrc.includes('data-testid="tasks-view-switcher"'), false)
+    assert.equal(tasksSrc.includes('<KanbanBoard'), false)
+    assert.equal(tasksSrc.includes('<PlanDagView'), false)
     assert.ok(tasksSrc.includes('data-testid="tasks-dispatch-toggle"'))
 
     // KbWorkbenchPanel: 治理看板 mode, GET /api/v1/memory/kb-board + kb_claims fallback, w5.kbClaimStage, preview modal

@@ -3,13 +3,17 @@
 // zero-duplicate task/thread deduplication, 4-state micro status lights, compact relative time,
 // and Inbox-Zero settle persistence. Plain TS so `node --test` verifies everything directly.
 import type { FormPayload } from '../../../../protocol/api/config-form.ts'
-import type { Approval, Run, Task, Thread } from '../../../../protocol/api/entities.ts'
+import type { Approval, Project, Run, Task, Thread } from '../../../../protocol/api/entities.ts'
 import { capsuleStage, type CapsuleStage } from './task-capsule.ts'
+import type { WaitingItem } from './waiting.ts'
 
+export const DEFAULT_SIDEBAR_WIDTH_PX = 276
 export const SIDEBAR_TASKS_COLLAPSED_KEY = 'ut.sidebarTasksCollapsed'
 export const SIDEBAR_SPECIALISTS_COLLAPSED_KEY = 'ut.sidebarSpecialistsCollapsed'
 export const SIDEBAR_SETTLED_TASKS_KEY = 'ut.sidebarSettledTasks.v1'
+export const SIDEBAR_COLLAPSED_PROJECTS_KEY = 'ut.sidebarCollapsedProjects.v1'
 const MAX_SETTLED_TASK_IDS = 200
+const MAX_COLLAPSED_PROJECT_IDS = 200
 
 export type SpecialistProfile = {
   id: string
@@ -711,4 +715,737 @@ export function serializeSettledTaskIds(ids: Iterable<string>): string {
     }
   }
   return JSON.stringify(out.slice(-MAX_SETTLED_TASK_IDS))
+}
+
+// ── PD-08 M2 (#308): Orca / T3 Code 3-block Project → Parallel Threads/Agents Sidebar Model ──────────────────
+
+export type SidebarExecutorTone = 'agent' | 'specialist' | 'feishu' | 'main' | 'neutral'
+
+export type SidebarExecutorBadge = {
+  label: string
+  tone: SidebarExecutorTone
+}
+
+export type SidebarEntryItem = {
+  /** Globally unique key across the sidebar (`thread:<id>` or `task:<id>`). */
+  key: string
+  entryKind: 'thread' | 'task'
+  /** Canonical id: `thread.id` for discussion/feishu/specialist threads, canonical `task.id` for background tasks. */
+  id: string
+  thread: Thread | null
+  task: Task | null
+  /** Resolved active Project id (`null` when ungrouped or referencing a missing/archived project). */
+  projectId: string | null
+  title: string
+  domain: 'work' | 'personal'
+  channelKind: SidebarChannelKind | 'task'
+  executorBadge: SidebarExecutorBadge | null
+  statusLight: SidebarStatusLight
+  statusTitle: string | null
+  stage: CapsuleStage | null
+  statusLabel: string | null
+  settled: boolean
+  manuallySettled: boolean
+  unread: boolean
+  pinned: boolean
+  activityTs: number
+  /** True when the hub allows assigning/moving this item to a Project via PATCH thread/task. */
+  canAssignProject: boolean
+}
+
+export type SidebarProjectNode = {
+  project: Project
+  /** Open/active discussion threads + active background agent threads under this Project, side by side. */
+  entries: SidebarEntryItem[]
+  /** Completed/archived items under this Project (folded by default inside the Project). */
+  settledEntries: SidebarEntryItem[]
+  counts: {
+    waiting: number
+    running: number
+    error: number
+    unread: number
+  }
+  aggregateLight: SidebarStatusLight
+  aggregateLightTitle: string | null
+}
+
+export type OrcaSidebarInput = {
+  projects: readonly Project[]
+  threads: readonly Thread[]
+  tasks?: readonly Task[]
+  runs?: readonly Run[]
+  pendingApprovals?: readonly Approval[]
+  specialists?: readonly SpecialistProfile[]
+  readMap?: ReadonlyMap<string, number>
+  settledTaskIds?: ReadonlySet<string>
+  activeThreadId?: string | null
+  activeTaskId?: string | null
+  query?: string
+}
+
+export type OrcaSidebarModel = {
+  /** Block 1a: Pinned master-agent hub (`console:main`). */
+  mainThread: SidebarThreadItem | null
+  /** Block 2: Active user-managed Projects with side-by-side discussion & background Agent threads. */
+  projects: SidebarProjectNode[]
+  /** Archived Projects (for lightweight reversible restore at bottom of Projects block). */
+  archivedProjects: Project[]
+  /** Block 3: Uncategorized active threads (temporary chats, Feishu channels, ungrouped background tasks). */
+  ungrouped: SidebarEntryItem[]
+  /** Completed/settled ungrouped background tasks (folded behind `toggle-completed-tasks`). */
+  ungroupedCompletedTasks: SidebarEntryItem[]
+  /** Archived ungrouped discussion/channel threads (folded behind `toggle-archived-threads`). */
+  ungroupedArchivedThreads: SidebarEntryItem[]
+  counts: {
+    activeProjects: number
+    activeTasks: number
+    waitingEntries: number
+    runningEntries: number
+    errorEntries: number
+    unreadCompletedTasks: number
+  }
+}
+
+const ENTRY_LIGHT_PRIORITY: Record<SidebarStatusLight, number> = {
+  waiting: 4,
+  running: 3,
+  error: 2,
+  unread: 1,
+  idle: 0,
+}
+
+/** Normalize raw executor identifiers (`claude`, `codex`, `agy`, `pi`, `acp:foo`) into compact sidebar badges. */
+export function formatExecutorChipLabel(agent: string | null | undefined): string | null {
+  const raw = agent?.trim()
+  if (!raw) return null
+  const lower = raw.toLowerCase()
+  if (lower === 'claude' || lower === 'claude-code' || lower === 'claude_code') return 'Claude'
+  if (lower === 'codex') return 'Codex'
+  if (lower === 'agy' || lower === 'antigravity' || lower === 'agy-acp') return 'Agy'
+  if (lower === 'pi') return 'Pi'
+  if (lower.startsWith('acp:')) {
+    const rest = raw.slice(4).trim()
+    return rest ? rest.slice(0, 10) : 'ACP'
+  }
+  return raw.length > 10 ? `${raw.slice(0, 9)}…` : raw
+}
+
+function compactSpecialistLabel(sp: SpecialistProfile | undefined, fallbackId: string): string {
+  const name = sp?.name?.trim() || fallbackId.trim()
+  return name.length > 5 ? name.slice(0, 4) : name
+}
+
+function resolveThreadExecutorBadge(
+  t: Thread,
+  channelKind: SidebarChannelKind,
+  specialistMap: ReadonlyMap<string, SpecialistProfile>,
+): SidebarExecutorBadge | null {
+  if (isSpecialistThread(t)) {
+    const sid = t.specialist_id!.trim().toLowerCase()
+    return {
+      label: compactSpecialistLabel(specialistMap.get(sid), t.specialist_id!),
+      tone: 'specialist',
+    }
+  }
+  if (channelKind === 'feishu_dm' || channelKind === 'feishu_wb' || channelKind === 'feishu') {
+    return { label: '飞书', tone: 'feishu' }
+  }
+  return null
+}
+
+function resolveTaskExecutorBadge(
+  task: Task | null,
+  thread: Thread | null,
+  specialistMap: ReadonlyMap<string, SpecialistProfile>,
+): SidebarExecutorBadge {
+  const exec = formatExecutorChipLabel(task?.agent)
+  if (exec) {
+    const isCodeExec = exec === 'Claude' || exec === 'Codex'
+    return { label: exec, tone: isCodeExec ? 'agent' : 'neutral' }
+  }
+  const sid = thread?.specialist_id?.trim()
+  if (sid) {
+    return {
+      label: compactSpecialistLabel(specialistMap.get(sid.toLowerCase()), sid),
+      tone: 'specialist',
+    }
+  }
+  return { label: 'Agent', tone: 'neutral' }
+}
+
+/**
+ * Compute compatible active Projects an entry can be moved into, mirroring Hub §读5.1 domain isolation:
+ * - `console:main` and `feishu:dm:owner` cannot be moved into a single Project.
+ * - Feishu lanes can only bind to `work` Projects (never `personal`).
+ * - Console threads must match the Project's domain (`work` ↔ `work`, `personal` ↔ `personal`).
+ * - Background tasks initiated from Feishu shared lanes can only bind to `work` Projects.
+ */
+export function compatibleProjectsForEntry(
+  entry: Pick<SidebarEntryItem, 'entryKind' | 'thread' | 'task' | 'domain' | 'canAssignProject'>,
+  projects: readonly Project[],
+): Project[] {
+  if (!entry.canAssignProject) return []
+  const active = projects.filter((p) => p.status === 'active')
+  if (entry.entryKind === 'task') {
+    const origin = entry.task?.origin_lane ?? ''
+    const feishuShared = origin.startsWith('feishu:wb:') || origin.startsWith('feishu:group:')
+    return active.filter((p) => !(feishuShared && p.domain === 'personal'))
+  }
+  const lane = entry.thread?.lane ?? ''
+  const isFeishu = lane.startsWith('feishu:')
+  if (isFeishu) {
+    return active.filter((p) => p.domain === 'work')
+  }
+  return active.filter((p) => p.domain === entry.domain)
+}
+
+function sortProjectEntries(a: SidebarEntryItem, b: SidebarEntryItem): number {
+  if (a.pinned !== b.pinned) return a.pinned ? -1 : 1
+  const pa = ENTRY_LIGHT_PRIORITY[a.statusLight]
+  const pb = ENTRY_LIGHT_PRIORITY[b.statusLight]
+  // Keep urgent waiting/running/error items near the top while ordering quiet threads by activity
+  const urgentA = pa >= 2 ? pa : 0
+  const urgentB = pb >= 2 ? pb : 0
+  if (urgentA !== urgentB) return urgentB - urgentA
+  if (b.activityTs !== a.activityTs) return b.activityTs - a.activityTs
+  return a.key.localeCompare(b.key)
+}
+
+function sortProjects(a: Project, b: Project): number {
+  if (a.sort_order !== b.sort_order) return a.sort_order - b.sort_order
+  if (b.updated_at !== a.updated_at) return b.updated_at - a.updated_at
+  if (a.created_at !== b.created_at) return a.created_at - b.created_at
+  return a.id.localeCompare(b.id)
+}
+
+/**
+ * Deterministic 3-block Orca / T3 Code sidebar model (PD-08 M2, #308):
+ * 1. Pinned (`mainThread` + unified `等你` queue in UI)
+ * 2. Projects (`projects`: active user containers with side-by-side discussion & background Agent threads)
+ * 3. Ungrouped (`ungrouped`: loose chats, Feishu channels, and uncategorized Agent tasks + folded settled items)
+ * Guarantees strict zero-duplicate invariant across every thread id and canonical task id.
+ */
+export function buildOrcaSidebarModel(input: OrcaSidebarInput): OrcaSidebarModel {
+  const {
+    projects,
+    threads,
+    tasks = [],
+    runs = [],
+    pendingApprovals = [],
+    specialists = [],
+    readMap,
+    settledTaskIds,
+    activeThreadId = null,
+    activeTaskId = null,
+    query = '',
+  } = input
+
+  const q = query.trim().toLowerCase()
+
+  // Index specialists by lowercase id
+  const specialistMap = new Map<string, SpecialistProfile>()
+  for (const sp of specialists) {
+    specialistMap.set(sp.id.trim().toLowerCase(), sp)
+  }
+
+  // Separate active vs archived projects (deduplicated)
+  const seenProjectIds = new Set<string>()
+  const activeProjectsList: Project[] = []
+  const archivedProjects: Project[] = []
+  for (const p of projects) {
+    if (!p.id || seenProjectIds.has(p.id)) continue
+    seenProjectIds.add(p.id)
+    if (p.status === 'archived') archivedProjects.push(p)
+    else activeProjectsList.push(p)
+  }
+  activeProjectsList.sort(sortProjects)
+  archivedProjects.sort(sortProjects)
+  const activeProjectMap = new Map<string, Project>(activeProjectsList.map((p) => [p.id, p]))
+
+  // Index runs by lane
+  const runsByLane = new Map<string, Run[]>()
+  for (const r of runs) {
+    if (!r.lane) continue
+    const list = runsByLane.get(r.lane)
+    if (list) list.push(r)
+    else runsByLane.set(r.lane, [r])
+  }
+
+  // Index pending approvals by lane and task_id
+  const pendingApprovalLanes = new Set<string>()
+  const pendingApprovalTasks = new Set<string>()
+  for (const a of pendingApprovals) {
+    if (a.status !== 'pending') continue
+    if (a.task_id) {
+      pendingApprovalTasks.add(a.task_id)
+      pendingApprovalLanes.add(`task:${a.task_id}`)
+    }
+    if (a.origin_lane) {
+      pendingApprovalLanes.add(a.origin_lane)
+      if (a.origin_lane.startsWith('task:')) {
+        pendingApprovalTasks.add(a.origin_lane.slice(5))
+      }
+    }
+  }
+
+  // Partition threads (deduplicated by id)
+  const seenThreadIds = new Set<string>()
+  let mainThread: SidebarThreadItem | null = null
+  const nonTaskThreads: Thread[] = []
+  const taskThreadsById = new Map<string, Thread>()
+
+  for (const t of threads) {
+    if (seenThreadIds.has(t.id)) continue
+    seenThreadIds.add(t.id)
+
+    if (isMainThread(t)) {
+      if (!mainThread) {
+        const laneRuns = runsByLane.get(t.lane) ?? []
+        const hasPendingApproval = pendingApprovalLanes.has(t.lane)
+        const readUpto = readMap?.get(`thread:${t.id}`) ?? 0
+        const isSelected = activeThreadId === t.id
+        const { statusLight, statusTitle, unread } = computeThreadStatus(
+          t,
+          laneRuns,
+          hasPendingApproval,
+          readUpto,
+          isSelected,
+        )
+        mainThread = {
+          thread: t,
+          displayTitle: defaultSidebarThreadTitle(t),
+          channelKind: 'main',
+          statusLight,
+          statusTitle,
+          unread,
+          activityTs: threadActivityTs(t),
+        }
+      }
+      continue
+    }
+
+    if (isTaskThread(t)) {
+      const taskId = extractTaskIdFromThread(t)
+      const prev = taskThreadsById.get(taskId)
+      if (!prev || threadActivityTs(t) >= threadActivityTs(prev)) {
+        taskThreadsById.set(taskId, t)
+      }
+      continue
+    }
+
+    nonTaskThreads.push(t)
+  }
+
+  // Build unified entries: non-task threads + deduplicated background tasks
+  const allEntries: SidebarEntryItem[] = []
+
+  for (const t of nonTaskThreads) {
+    const channelKind = classifySidebarChannel(t)
+    const displayTitle = defaultSidebarThreadTitle(t)
+    const laneRuns = runsByLane.get(t.lane) ?? []
+    const hasPendingApproval = pendingApprovalLanes.has(t.lane)
+    const readUpto = readMap?.get(`thread:${t.id}`) ?? 0
+    const isSelected = activeThreadId === t.id
+    const { statusLight, statusTitle, unread } = computeThreadStatus(
+      t,
+      laneRuns,
+      hasPendingApproval,
+      readUpto,
+      isSelected,
+    )
+    const rawProjectId = typeof t.project_id === 'string' && t.project_id.trim() ? t.project_id.trim() : null
+    const resolvedProjectId = rawProjectId && activeProjectMap.has(rawProjectId) ? rawProjectId : null
+    const canAssignProject = t.lane !== 'console:main' && t.lane !== 'feishu:dm:owner' && t.status !== 'archived'
+
+    allEntries.push({
+      key: `thread:${t.id}`,
+      entryKind: 'thread',
+      id: t.id,
+      thread: t,
+      task: null,
+      projectId: resolvedProjectId,
+      title: displayTitle,
+      domain: t.domain === 'personal' ? 'personal' : 'work',
+      channelKind,
+      executorBadge: resolveThreadExecutorBadge(t, channelKind, specialistMap),
+      statusLight,
+      statusTitle,
+      stage: null,
+      statusLabel: statusTitle,
+      settled: t.status === 'archived',
+      manuallySettled: t.status === 'archived',
+      unread,
+      pinned: t.pinned,
+      activityTs: threadActivityTs(t),
+      canAssignProject,
+    })
+  }
+
+  // Merge store.tasks with kind==='task' threads by canonical task id
+  const taskById = new Map<string, Task>()
+  for (const tk of tasks) {
+    taskById.set(tk.id, tk)
+  }
+  const allTaskIds = new Set<string>([...taskById.keys(), ...taskThreadsById.keys()])
+
+  for (const taskId of allTaskIds) {
+    const task = taskById.get(taskId) ?? null
+    const thread = taskThreadsById.get(taskId) ?? null
+    const lane = thread?.lane ?? `task:${taskId}`
+    const laneRuns = runsByLane.get(lane) ?? []
+    const hasPendingApproval = pendingApprovalTasks.has(taskId) || pendingApprovalLanes.has(lane)
+
+    const title = task?.goal?.trim() || thread?.title?.trim() || `任务 ${taskId}`
+    const activityTs = taskActivityTs(task, thread)
+    const manuallySettled =
+      (settledTaskIds?.has(taskId) ?? false) ||
+      (thread != null && thread.status === 'archived')
+
+    const isSelected = activeTaskId === taskId || (thread != null && activeThreadId === thread.id)
+    const readUpto = Math.max(
+      readMap?.get(`task:${taskId}`) ?? 0,
+      thread ? (readMap?.get(`thread:${thread.id}`) ?? 0) : 0,
+    )
+
+    let stage: CapsuleStage
+    let statusLabel: string
+    if (task) {
+      const info = capsuleStage(task)
+      stage = hasPendingApproval && info.stage !== 'done' && info.stage !== 'failed' ? 'waiting_you' : info.stage
+      statusLabel = stage === 'waiting_you' ? '等你点头' : info.label
+    } else if (thread?.status === 'archived') {
+      stage = 'done'
+      statusLabel = '已归置'
+    } else if (hasPendingApproval) {
+      stage = 'waiting_you'
+      statusLabel = '等你点头'
+    } else if (laneRuns.some((r) => r.status === 'running')) {
+      stage = 'running'
+      statusLabel = '运行中'
+    } else {
+      let latestRun: Run | null = null
+      for (const r of laneRuns) {
+        if (!latestRun || runActivityTs(r) >= runActivityTs(latestRun)) latestRun = r
+      }
+      if (latestRun?.status === 'failed') {
+        stage = 'failed'
+        statusLabel = '失败'
+      } else {
+        stage = 'queued'
+        statusLabel = '后台任务'
+      }
+    }
+
+    const isDoneOrCancelled = stage === 'done'
+    const settled = isDoneOrCancelled || (stage === 'failed' && manuallySettled)
+    const unread =
+      task?.status === 'done' &&
+      !manuallySettled &&
+      !isSelected &&
+      readMap != null &&
+      activityTs > 0 &&
+      activityTs > readUpto
+
+    let statusLight: SidebarStatusLight
+    if (stage === 'waiting_you') {
+      statusLight = 'waiting'
+    } else if (stage === 'running') {
+      statusLight = 'running'
+    } else if (stage === 'failed') {
+      statusLight = settled ? 'idle' : 'error'
+    } else if (unread) {
+      statusLight = 'unread'
+    } else {
+      statusLight = 'idle'
+    }
+
+    const rawProjectId =
+      (typeof thread?.project_id === 'string' && thread.project_id.trim() ? thread.project_id.trim() : null) ??
+      (typeof task?.project_id === 'string' && task.project_id.trim() ? task.project_id.trim() : null)
+    const resolvedProjectId = rawProjectId && activeProjectMap.has(rawProjectId) ? rawProjectId : null
+
+    allEntries.push({
+      key: `task:${taskId}`,
+      entryKind: 'task',
+      id: taskId,
+      thread,
+      task,
+      projectId: resolvedProjectId,
+      title,
+      domain: thread?.domain === 'personal' ? 'personal' : 'work',
+      channelKind: 'task',
+      executorBadge: resolveTaskExecutorBadge(task, thread, specialistMap),
+      statusLight,
+      statusTitle: statusLabel,
+      stage,
+      statusLabel,
+      settled,
+      manuallySettled,
+      unread,
+      pinned: thread?.pinned ?? false,
+      activityTs,
+      canAssignProject: task != null || thread != null,
+    })
+  }
+
+  const entryMatchesQuery = (e: SidebarEntryItem, projectName = ''): boolean => {
+    if (!q) return true
+    return (
+      e.title.toLowerCase().includes(q) ||
+      e.id.toLowerCase().includes(q) ||
+      (e.executorBadge?.label.toLowerCase().includes(q) ?? false) ||
+      (e.task?.agent?.toLowerCase().includes(q) ?? false) ||
+      (e.task?.repo?.toLowerCase().includes(q) ?? false) ||
+      projectName.toLowerCase().includes(q)
+    )
+  }
+
+  // Bucket into Projects vs Ungrouped
+  const projectActiveMap = new Map<string, SidebarEntryItem[]>()
+  const projectSettledMap = new Map<string, SidebarEntryItem[]>()
+  for (const p of activeProjectsList) {
+    projectActiveMap.set(p.id, [])
+    projectSettledMap.set(p.id, [])
+  }
+
+  const ungrouped: SidebarEntryItem[] = []
+  const ungroupedCompletedTasks: SidebarEntryItem[] = []
+  const ungroupedArchivedThreads: SidebarEntryItem[] = []
+
+  let activeTasksCount = 0
+  let waitingEntries = 0
+  let runningEntries = 0
+  let errorEntries = 0
+  let unreadCompletedTasks = 0
+
+  for (const entry of allEntries) {
+    if (!entry.settled) {
+      if (entry.entryKind === 'task') activeTasksCount++
+      if (entry.statusLight === 'waiting') waitingEntries++
+      else if (entry.statusLight === 'running') runningEntries++
+      else if (entry.statusLight === 'error') errorEntries++
+    } else if (entry.entryKind === 'task' && entry.unread) {
+      unreadCompletedTasks++
+    }
+
+    if (entry.projectId && activeProjectMap.has(entry.projectId)) {
+      const pName = activeProjectMap.get(entry.projectId)!.name
+      if (q && !entryMatchesQuery(entry, pName)) continue
+      if (entry.settled) projectSettledMap.get(entry.projectId)!.push(entry)
+      else projectActiveMap.get(entry.projectId)!.push(entry)
+      continue
+    }
+
+    if (q && !entryMatchesQuery(entry, '未归类')) continue
+    if (!entry.settled) {
+      ungrouped.push(entry)
+    } else if (entry.entryKind === 'task') {
+      ungroupedCompletedTasks.push(entry)
+    } else {
+      ungroupedArchivedThreads.push(entry)
+    }
+  }
+
+  const projectNodes: SidebarProjectNode[] = []
+  for (const project of activeProjectsList) {
+    const entries = projectActiveMap.get(project.id) ?? []
+    const settledEntries = projectSettledMap.get(project.id) ?? []
+    const projectNameHit = !q || project.name.toLowerCase().includes(q) || (project.workspace_path?.toLowerCase().includes(q) ?? false)
+    if (q && !projectNameHit && entries.length === 0 && settledEntries.length === 0) continue
+
+    entries.sort(sortProjectEntries)
+    settledEntries.sort((a, b) => {
+      if (a.unread !== b.unread) return a.unread ? -1 : 1
+      if (b.activityTs !== a.activityTs) return b.activityTs - a.activityTs
+      return a.key.localeCompare(b.key)
+    })
+
+    let waiting = 0
+    let running = 0
+    let error = 0
+    let unread = 0
+    let aggregateLight: SidebarStatusLight = 'idle'
+    let aggregateLightTitle: string | null = null
+
+    for (const item of entries) {
+      if (item.statusLight === 'waiting') waiting++
+      else if (item.statusLight === 'running') running++
+      else if (item.statusLight === 'error') error++
+      if (item.unread) unread++
+      if (ENTRY_LIGHT_PRIORITY[item.statusLight] > ENTRY_LIGHT_PRIORITY[aggregateLight]) {
+        aggregateLight = item.statusLight
+        aggregateLightTitle = item.statusTitle
+      }
+    }
+    for (const item of settledEntries) {
+      if (item.unread) {
+        unread++
+        if (ENTRY_LIGHT_PRIORITY.unread > ENTRY_LIGHT_PRIORITY[aggregateLight]) {
+          aggregateLight = 'unread'
+          aggregateLightTitle = '有已完成任务未读'
+        }
+      }
+    }
+
+    projectNodes.push({
+      project,
+      entries,
+      settledEntries,
+      counts: { waiting, running, error, unread },
+      aggregateLight,
+      aggregateLightTitle,
+    })
+  }
+
+  ungrouped.sort(sortProjectEntries)
+  ungroupedCompletedTasks.sort((a, b) => {
+    if (a.unread !== b.unread) return a.unread ? -1 : 1
+    if (b.activityTs !== a.activityTs) return b.activityTs - a.activityTs
+    return a.key.localeCompare(b.key)
+  })
+  ungroupedArchivedThreads.sort((a, b) => b.activityTs - a.activityTs || a.key.localeCompare(b.key))
+
+  return {
+    mainThread,
+    projects: projectNodes,
+    archivedProjects,
+    ungrouped,
+    ungroupedCompletedTasks,
+    ungroupedArchivedThreads,
+    counts: {
+      activeProjects: activeProjectsList.length,
+      activeTasks: activeTasksCount,
+      waitingEntries,
+      runningEntries,
+      errorEntries,
+      unreadCompletedTasks,
+    },
+  }
+}
+
+export type WaitingItemDestination =
+  | { kind: 'task'; taskId: string; threadId: string | null; projectName: string | null; executorLabel: string | null }
+  | { kind: 'thread'; threadId: string; projectName: string | null; executorLabel: string | null }
+  | { kind: 'matter'; matterId: string; projectName: null; executorLabel: null }
+  | { kind: 'approval'; approvalId: string; projectName: string | null; executorLabel: string | null }
+
+/**
+ * Resolve the owning Project label and direct jump destination for a unified 「等你」 queue item.
+ * Lets clicking any cross-project blocker jump straight into its Project thread or full-canvas Agent thread.
+ */
+export function resolveWaitingItemTarget(
+  item: WaitingItem,
+  threads: readonly Thread[],
+  tasks: readonly Task[],
+  projects: readonly Project[],
+): WaitingItemDestination {
+  const projectById = new Map(projects.map((p) => [p.id, p]))
+  const taskById = new Map(tasks.map((t) => [t.id, t]))
+  const threadByLane = new Map(threads.map((t) => [t.lane, t]))
+  const threadByTaskId = new Map<string, Thread>()
+  for (const t of threads) {
+    if (isTaskThread(t)) threadByTaskId.set(extractTaskIdFromThread(t), t)
+  }
+
+  const projectNameFor = (pid: string | null | undefined): string | null =>
+    pid ? (projectById.get(pid)?.name ?? null) : null
+
+  if (item.kind === 'task') {
+    const th = threadByTaskId.get(item.task.id) ?? threadByLane.get(`task:${item.task.id}`) ?? null
+    const pid = th?.project_id ?? item.task.project_id ?? null
+    return {
+      kind: 'task',
+      taskId: item.task.id,
+      threadId: th?.id ?? null,
+      projectName: projectNameFor(pid),
+      executorLabel: formatExecutorChipLabel(item.task.agent) ?? 'Agent',
+    }
+  }
+
+  if (item.kind === 'matter') {
+    return {
+      kind: 'matter',
+      matterId: String(item.matter.id),
+      projectName: null,
+      executorLabel: null,
+    }
+  }
+
+  // approval | delivery
+  const a = item.approval
+  if (a.task_id) {
+    const tk = taskById.get(a.task_id)
+    const th = threadByTaskId.get(a.task_id) ?? threadByLane.get(`task:${a.task_id}`) ?? null
+    const pid = th?.project_id ?? tk?.project_id ?? null
+    return {
+      kind: 'task',
+      taskId: a.task_id,
+      threadId: th?.id ?? null,
+      projectName: projectNameFor(pid),
+      executorLabel: formatExecutorChipLabel(tk?.agent) ?? 'Agent',
+    }
+  }
+
+  if (a.origin_lane) {
+    if (a.origin_lane.startsWith('task:')) {
+      const taskId = a.origin_lane.slice(5)
+      const tk = taskById.get(taskId)
+      const th = threadByTaskId.get(taskId) ?? threadByLane.get(a.origin_lane) ?? null
+      const pid = th?.project_id ?? tk?.project_id ?? null
+      return {
+        kind: 'task',
+        taskId,
+        threadId: th?.id ?? null,
+        projectName: projectNameFor(pid),
+        executorLabel: formatExecutorChipLabel(tk?.agent) ?? 'Agent',
+      }
+    }
+    const th = threadByLane.get(a.origin_lane)
+    if (th) {
+      return {
+        kind: 'thread',
+        threadId: th.id,
+        projectName: th.lane === 'console:main' ? '主对话' : projectNameFor(th.project_id),
+        executorLabel: th.kind === 'feishu' ? '飞书' : '主 Agent',
+      }
+    }
+  }
+
+  return {
+    kind: 'approval',
+    approvalId: a.id,
+    projectName: null,
+    executorLabel: null,
+  }
+}
+
+export function parseCollapsedProjectIds(raw: string | null | undefined): string[] {
+  if (!raw) return []
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (!Array.isArray(parsed)) return []
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const v of parsed) {
+      if (typeof v === 'string' && v.trim() && !seen.has(v)) {
+        seen.add(v)
+        out.push(v)
+      }
+    }
+    return out.slice(-MAX_COLLAPSED_PROJECT_IDS)
+  } catch {
+    return []
+  }
+}
+
+export function serializeCollapsedProjectIds(ids: Iterable<string>): string {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const id of ids) {
+    if (id && !seen.has(id)) {
+      seen.add(id)
+      out.push(id)
+    }
+  }
+  return JSON.stringify(out.slice(-MAX_COLLAPSED_PROJECT_IDS))
 }

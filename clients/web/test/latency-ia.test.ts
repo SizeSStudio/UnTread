@@ -260,10 +260,9 @@ describe('Issue #254 static architecture, UX resilience & PD-02 hygiene contract
   })
 
   it('wires w5 write queue, store event overlays, progressive disclosure, navigation targets, and clean copy', () => {
-    assert.ok(tasksTabSrc.includes('w5.patchTask('))
     assert.ok(tasksTabSrc.includes('areAllExecutorsHealthy'))
     assert.ok(tasksTabSrc.includes('data-testid="tasks-executor-toggle"'))
-    assert.ok(mattersTabSrc.includes('w5.patchMatterStage('))
+    assert.ok(mattersTabSrc.includes('w5.regroup('))
     assert.ok(kbPanelSrc.includes('w5.kbClaimStage('))
 
     // Store event overlays in all 3 event surfaces

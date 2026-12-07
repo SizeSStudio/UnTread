@@ -29,7 +29,7 @@ import {
 } from '../../lib/mention.ts'
 import { usePrefs } from '../../lib/prefs.ts'
 import { RefusalBanner, useTarget } from '../../lib/runtime.tsx'
-import type { SpecialistProfile } from '../../lib/sidebar-topology.ts'
+import { formatExecutorChipLabel, type SpecialistProfile } from '../../lib/sidebar-topology.ts'
 import type { SettingsPane } from '../../lib/workbench.ts'
 
 const COMPOSER_MIN_PX = 28
@@ -263,6 +263,9 @@ export function ChatComposer({
   onPreviewImage,
   lensOpen = false,
   onToggleLens,
+  placeholder,
+  disabled = false,
+  taskExecutorLabel = null,
 }: {
   taRef: RefObject<HTMLTextAreaElement | null>
   connState: ReturnType<typeof useConn>
@@ -308,6 +311,9 @@ export function ChatComposer({
   onPreviewImage?: (img: { src: string; filename: string }) => void
   lensOpen?: boolean
   onToggleLens?: () => void
+  placeholder?: string
+  disabled?: boolean
+  taskExecutorLabel?: string | null
 }) {
   const prefs = usePrefs()
   const matterRecords = useList(store, 'matter')
@@ -427,7 +433,7 @@ export function ChatComposer({
     }
   }, [])
 
-  const canSend = Boolean(draft.trim() || attachments.length > 0 || foldedPastes.length > 0)
+  const canSend = !disabled && Boolean(draft.trim() || attachments.length > 0 || foldedPastes.length > 0)
   const sendTooltip = prefs.sendKey === 'enter' ? '发送 (Enter)' : '发送 (⌘Enter)'
   const showOfflineComposerHint =
     !topReconnectingVisible &&
@@ -768,90 +774,105 @@ export function ChatComposer({
               }
             }}
             rows={1}
-            placeholder="说一句当下要办的事，粘贴截图、输入 @ 提及或 / …"
-            className="block w-full bg-transparent text-chat leading-[1.6] text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:outline-none resize-none min-h-7 overflow-y-hidden"
+            disabled={disabled}
+            placeholder={placeholder || '说一句当下要办的事，粘贴截图、输入 @ 提及或 / …'}
+            className="block w-full bg-transparent text-chat leading-[1.6] text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:outline-none resize-none min-h-7 overflow-y-hidden disabled:opacity-55"
           />
           <div data-testid="composer-toolbar" className="flex items-center justify-between gap-2 flex-nowrap">
-            {/* Left: borderless ghost input tools (zero pill clutter) */}
-            <div className="flex items-center gap-0.5 shrink-0">
-              <button
-                type="button"
-                data-testid="composer-attach"
-                onClick={() => fileInputRef.current?.click()}
-                aria-label="添加附件"
-                title="添加图片或文件（支持直接粘贴截图 / 拖入）"
-                className={`h-8 rounded-lg inline-flex items-center justify-center gap-1 text-sm transition-colors shrink-0 ${
-                  attachments.length > 0
-                    ? 'px-2 bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
-                    : 'w-8 text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]'
-                }`}
+            {/* Left: task steer context or borderless ghost input tools */}
+            {taskExecutorLabel ? (
+              <div
+                data-testid="task-composer-hint"
+                className="flex items-center gap-1.5 min-w-0 text-xs text-[var(--ink-tertiary)]"
               >
-                <Icon name="paperclip" size={16} />
-                {attachments.length > 0 ? <span className="text-xs ut-num">{attachments.length}</span> : null}
-              </button>
-              <button
-                type="button"
-                data-testid="thinking-toggle"
-                aria-pressed={thinking}
-                onClick={() => onToggleThinking(!thinking)}
-                title={thinking ? '深度思考已开启（点击关闭）' : '点击开启深度思考'}
-                className={`h-8 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-sm whitespace-nowrap shrink-0 transition-colors ${
-                  thinking
-                    ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
-                    : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]'
-                }`}
-              >
-                <Icon name="sparkle" size={15} />
-                <span>思考</span>
-              </button>
-              {onToggleLens ? (
+                <span className="font-mono font-medium text-[var(--ink-secondary)] shrink-0">
+                  {formatExecutorChipLabel(taskExecutorLabel)}
+                </span>
+                <span className="truncate">· 直接插话或补充要求</span>
+              </div>
+            ) : (
+              <div className="flex items-center gap-0.5 shrink-0">
                 <button
                   type="button"
-                  data-testid="composer-lens-toggle"
-                  aria-label="问一卦 / 看命盘"
-                  aria-pressed={lensOpen}
-                  title="问一卦 / 看命盘"
-                  onClick={onToggleLens}
-                  className={`w-8 h-8 rounded-lg inline-flex items-center justify-center transition-colors shrink-0 ${
-                    lensOpen
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                  data-testid="composer-attach"
+                  onClick={() => fileInputRef.current?.click()}
+                  aria-label="添加附件"
+                  title="添加图片或文件（支持直接粘贴截图 / 拖入）"
+                  className={`h-8 rounded-lg inline-flex items-center justify-center gap-1 text-sm transition-colors shrink-0 ${
+                    attachments.length > 0
+                      ? 'px-2 bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                      : 'w-8 text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]'
+                  }`}
+                >
+                  <Icon name="paperclip" size={16} />
+                  {attachments.length > 0 ? <span className="text-xs ut-num">{attachments.length}</span> : null}
+                </button>
+                <button
+                  type="button"
+                  data-testid="thinking-toggle"
+                  aria-pressed={thinking}
+                  onClick={() => onToggleThinking(!thinking)}
+                  title={thinking ? '深度思考已开启（点击关闭）' : '点击开启深度思考'}
+                  className={`h-8 px-2.5 rounded-lg inline-flex items-center gap-1.5 text-sm whitespace-nowrap shrink-0 transition-colors ${
+                    thinking
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
                       : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]'
                   }`}
                 >
-                  <svg
-                    width={15}
-                    height={15}
-                    viewBox="0 0 24 24"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth={1.7}
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    aria-hidden="true"
-                  >
-                    <circle cx="12" cy="12" r="9" />
-                    <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
-                  </svg>
+                  <Icon name="sparkle" size={15} />
+                  <span>思考</span>
                 </button>
-              ) : null}
-            </div>
+                {onToggleLens ? (
+                  <button
+                    type="button"
+                    data-testid="composer-lens-toggle"
+                    aria-label="问一卦 / 看命盘"
+                    aria-pressed={lensOpen}
+                    title="问一卦 / 看命盘"
+                    onClick={onToggleLens}
+                    className={`w-8 h-8 rounded-lg inline-flex items-center justify-center transition-colors shrink-0 ${
+                      lensOpen
+                        ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                        : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)]'
+                    }`}
+                  >
+                    <svg
+                      width={15}
+                      height={15}
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth={1.7}
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                      aria-hidden="true"
+                    >
+                      <circle cx="12" cy="12" r="9" />
+                      <polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76" />
+                    </svg>
+                  </button>
+                ) : null}
+              </div>
+            )}
 
             {/* Right: quiet model selector + unified circular Send/Stop action */}
             <div data-testid="composer-actions" className="flex items-center justify-end gap-1.5 min-w-0">
-              <TierSwitcher
-                tier={selectedTier}
-                onChangeTier={onChangeTier}
-                tiers={tierOptions}
-                thinking={thinking}
-                onToggleThinking={onToggleThinking}
-                onOpenModels={() => onOpenSettings('models')}
-                isAgyHarness={isAgyHarness}
-                easeOn={easeOn}
-                easeBusy={Boolean(easeBusy)}
-                onToggleEase={() => void actions.setEase(!easeOn)}
-                hideThinkingToggle
-              />
-              {activeRun && !canSend ? (
+              {!taskExecutorLabel ? (
+                <TierSwitcher
+                  tier={selectedTier}
+                  onChangeTier={onChangeTier}
+                  tiers={tierOptions}
+                  thinking={thinking}
+                  onToggleThinking={onToggleThinking}
+                  onOpenModels={() => onOpenSettings('models')}
+                  isAgyHarness={isAgyHarness}
+                  easeOn={easeOn}
+                  easeBusy={Boolean(easeBusy)}
+                  onToggleEase={() => void actions.setEase(!easeOn)}
+                  hideThinkingToggle
+                />
+              ) : null}
+              {!taskExecutorLabel && activeRun && !canSend ? (
                 <button
                   type="button"
                   data-testid="stop-run"
@@ -867,7 +888,7 @@ export function ChatComposer({
                 </button>
               ) : (
                 <>
-                  {activeRun ? (
+                  {!taskExecutorLabel && activeRun ? (
                     <button
                       type="button"
                       data-testid="stop-run"
@@ -885,11 +906,17 @@ export function ChatComposer({
                   <button
                     type="button"
                     data-testid="chat-send"
-                    aria-label={activeRun ? '排队发送' : '发送'}
+                    aria-label={taskExecutorLabel ? '发送插话' : activeRun ? '排队发送' : '发送'}
                     disabled={!canSend}
                     onClick={onSend}
                     className="ut-btn-primary w-8 h-8 !rounded-full flex items-center justify-center shrink-0"
-                    title={activeRun ? `排队发送 (${prefs.sendKey === 'enter' ? 'Enter' : '⌘Enter'})` : sendTooltip}
+                    title={
+                      taskExecutorLabel
+                        ? `发送插话 (${prefs.sendKey === 'enter' ? 'Enter' : '⌘Enter'})`
+                        : activeRun
+                          ? `排队发送 (${prefs.sendKey === 'enter' ? 'Enter' : '⌘Enter'})`
+                          : sendTooltip
+                    }
                   >
                     <Icon name="send" size={15} />
                   </button>

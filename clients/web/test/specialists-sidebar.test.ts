@@ -243,15 +243,16 @@ test('partitionSidebarItems isolates specialist threads from topicThreads and co
   assert.equal(searched.topicThreads.length, 0)
 })
 
-test('static guardrails: WorkbenchSidebar & ChatView specialist UI have testids, config jump, zero banned honorific & zero raw HTML', () => {
+test('static guardrails: PD-08 folds specialists into NewProjectThreadModal + ChatView header (no standalone sidebar drawer) with zero banned honorific & zero raw HTML', () => {
   const sidebarSrc = readFileSync(path.join(webSrc, 'shell/workbench/WorkbenchSidebar.tsx'), 'utf8')
+  const newThreadModalSrc = readFileSync(path.join(webSrc, 'components/projects/NewProjectThreadModal.tsx'), 'utf8')
   const chatSrc = readFileSync(path.join(webSrc, 'views/ChatView.tsx'), 'utf8')
   const appSrc = readFileSync(path.join(webSrc, 'App.tsx'), 'utf8')
 
-  assert.match(sidebarSrc, /sidebar-specialists-section/)
-  assert.match(sidebarSrc, /sidebar-new-specialist/)
-  assert.match(sidebarSrc, /specialists\.yaml/)
-  assert.match(sidebarSrc, /专项幕僚/)
+  // PD-08 M2: standalone specialists sidebar section removed; specialists selected inside NewProjectThreadModal & @ mentions
+  assert.equal(sidebarSrc.includes('sidebar-specialists-section'), false)
+  assert.match(newThreadModalSrc, /specialists\.yaml/)
+  assert.match(newThreadModalSrc, /specialist_id/)
 
   assert.match(chatSrc, /specialist-header-badge/)
   assert.match(chatSrc, /specialist-mode-pill/)
@@ -263,6 +264,7 @@ test('static guardrails: WorkbenchSidebar & ChatView specialist UI have testids,
   const forbiddenHtml = [/dangerouslySetInnerHTML/, /\.innerHTML\b/, /<iframe\b/i, /<a\s/i]
   for (const [name, src] of [
     ['WorkbenchSidebar.tsx', sidebarSrc],
+    ['NewProjectThreadModal.tsx', newThreadModalSrc],
     ['ChatView.tsx', chatSrc],
     ['App.tsx', appSrc],
   ] as const) {

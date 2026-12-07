@@ -1,43 +1,43 @@
-import { Archive, Users } from 'lucide-react'
+// Orca / T3 Code inspired 3-block Desktop Sidebar (PD-08 M2, #308):
+// 1. Pinned: 主对话 (master-agent hub) + 等你 (unified cross-project waiting queue)
+// 2. Projects: collapsible user project folders with side-by-side discussion & background Agent threads
+// 3. Ungrouped: temporary chats, Feishu channels, and uncategorized background tasks with 1-click "归入项目"
+// Removes the 3 fragmented Eta/technical drawers (War Rooms / Specialists / Background Tasks).
+import { Archive } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { Thread } from '../../../../../protocol/api/entities.ts'
-import type { Room } from '../../../../../protocol/api/rooms.ts'
+import type { Project, Task } from '../../../../../protocol/api/entities.ts'
 import type { LocalHubState, Pairing as BridgePairing } from '../../../../shared/src/bridge.ts'
 import { isComposingKey } from '../../../../shared/src/render/ime.ts'
-import { actions, store, type useConn, type usePairing } from '../../conn/client.ts'
-import { useList } from '../../store/hooks.ts'
+import type { Rec } from '../../../../shared/src/store/store.ts'
+import { FloatingPopover, toast } from '../../components/ui.tsx'
+import { actions, store, w5, type useConn, type usePairing } from '../../conn/client.ts'
 import { Icon, type IconName } from '../../lib/icons.tsx'
-import {
-  buildSidebarThreadGroups,
-  SIDEBAR_GROUP_BY_MATTER_KEY,
-} from '../../lib/matter-detail.ts'
 import { MotionIndicator } from '../../lib/motion.ts'
 import {
+  buildOrcaSidebarModel,
+  compatibleProjectsForEntry,
   formatCompactRelativeTime,
+  parseCollapsedProjectIds,
   parseSettledTaskIds,
-  partitionSidebarItems,
+  serializeCollapsedProjectIds,
   serializeSettledTaskIds,
+  SIDEBAR_COLLAPSED_PROJECTS_KEY,
   SIDEBAR_SETTLED_TASKS_KEY,
-  SIDEBAR_SPECIALISTS_COLLAPSED_KEY,
-  SIDEBAR_TASKS_COLLAPSED_KEY,
-  type SidebarSpecialistItem,
+  type SidebarEntryItem,
+  type SidebarExecutorBadge,
+  type SidebarProjectNode,
   type SidebarStatusLight,
-  type SidebarTaskItem,
-  type SidebarThreadItem,
   type SpecialistProfile,
 } from '../../lib/sidebar-topology.ts'
 import { displayExecutorHost, isLocalOnlyNodes } from '../../lib/task-capsule.ts'
 import { useWaitingCount } from '../../lib/waiting.ts'
 import {
   dispatchWorkTab,
-  usePersistedBool,
-  type InspectorSelection,
   type NavTab,
-  type OpenSettingsHandler,
 } from '../../lib/workbench.ts'
+import { useList } from '../../store/hooks.ts'
 import { resolveSidebarVisibility, type WorkbenchMode } from './companion-mode.ts'
 import type { ConnStatusMeta } from './WorkbenchTitlebar.tsx'
-import type { Rec } from '../../../../shared/src/store/store.ts'
 
 export const NAV_ITEMS: { id: NavTab; label: string; icon: IconName; shortcut: string }[] = [
   { id: 'chat', label: '对话', icon: 'chat', shortcut: '⌘1' },
@@ -55,19 +55,30 @@ function readInitialSettledTaskIds(): Set<string> {
   }
 }
 
+function readInitialCollapsedProjectIds(): Set<string> {
+  if (typeof localStorage === 'undefined') return new Set()
+  try {
+    return new Set(parseCollapsedProjectIds(localStorage.getItem(SIDEBAR_COLLAPSED_PROJECTS_KEY)))
+  } catch {
+    return new Set()
+  }
+}
+
 /** 4-state micro status light: running (emerald pulse) / waiting (amber) / error (red) / unread (blue). */
 function StatusLightDot({
   light,
   title,
   testId,
   unreadTestId,
+  showIdleDot = false,
 }: {
   light: SidebarStatusLight
   title: string | null
   testId: string
   unreadTestId?: string
+  showIdleDot?: boolean
 }) {
-  if (light === 'idle') return null
+  if (light === 'idle' && !showIdleDot) return null
   const cls =
     light === 'running'
       ? 'ut-status-pulse bg-[var(--status-ok)] text-[var(--status-ok)]'
@@ -75,7 +86,9 @@ function StatusLightDot({
         ? 'bg-[var(--status-warn)] ring-2 ring-[var(--status-warn)]/25'
         : light === 'error'
           ? 'bg-[var(--status-danger)] ring-2 ring-[var(--status-danger)]/20'
-          : 'bg-[var(--accent)]'
+          : light === 'unread'
+            ? 'bg-[var(--accent)]'
+            : 'bg-[var(--border-strong)]'
   return (
     <span
       data-testid={testId}
@@ -92,22 +105,239 @@ function StatusLightDot({
   )
 }
 
+function ExecutorChip({ badge }: { badge: SidebarExecutorBadge }) {
+  const toneCls =
+    badge.tone === 'agent'
+      ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-mono'
+      : badge.tone === 'specialist'
+        ? 'bg-[var(--accent-soft)]/70 text-[var(--accent)]'
+        : 'bg-[var(--bg-subtle)] text-[var(--ink-secondary)]'
+  return (
+    <span className={`px-1.5 py-[1px] rounded-[4px] text-[10.5px] font-medium leading-tight shrink-0 ${toneCls}`}>
+      {badge.label}
+    </span>
+  )
+}
+
+/** Floating popover to assign or move any thread/task into a compatible Project (or uncategorized). */
+function AssignProjectButton({
+  entry,
+  projects,
+  onNewProjectForEntry,
+}: {
+  entry: SidebarEntryItem
+  projects: readonly Project[]
+  onNewProjectForEntry: () => void
+}) {
+  const [open, setOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const compatible = useMemo(() => compatibleProjectsForEntry(entry, projects), [entry, projects])
+
+  const move = async (targetProjectId: string | null) => {
+    if (busy || targetProjectId === entry.projectId) {
+      setOpen(false)
+      return
+    }
+    setBusy(true)
+    try {
+      if (entry.entryKind === 'task' && entry.task) {
+        const res = await w5.patchTask(entry.task.id, { project_id: targetProjectId })
+        if (!res.ok) {
+          toast.error(res.error || '归入项目失败')
+          return
+        }
+        const updated = (res.body as { task?: Task } | null)?.task
+        if (updated) store.current('task', updated, res.seq)
+        if (entry.thread) {
+          store.current('thread', { ...entry.thread, project_id: targetProjectId }, res.seq)
+        }
+      } else if (entry.thread) {
+        const res = await actions.patchThread(entry.thread.id, { project_id: targetProjectId })
+        if (!res.ok) {
+          toast.error(res.error || '归入项目失败')
+          return
+        }
+      }
+      const targetName = targetProjectId ? projects.find((p) => p.id === targetProjectId)?.name : null
+      toast.message(targetName ? `已归入「${targetName}」` : '已移回未归类')
+      setOpen(false)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <FloatingPopover
+      open={open}
+      onOpenChange={(next) => setOpen(next)}
+      side="right"
+      align="start"
+      sideOffset={10}
+      ariaLabel="归入项目"
+      testId={`assign-project-popover-${entry.id}`}
+      className="w-48 py-1 text-xs"
+      trigger={
+        <button
+          type="button"
+          data-testid={`assign-project-${entry.id}`}
+          title={entry.projectId ? '更换所属项目' : '归入项目'}
+          aria-label={`将 ${entry.title} 归入项目`}
+          onClick={(e) => {
+            e.stopPropagation()
+            setOpen((v) => !v)
+          }}
+          className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--accent)] hover:bg-[var(--accent-soft)] transition-colors"
+        >
+          <Icon name="folderInput" size={11} />
+        </button>
+      }
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="flex flex-col"
+      >
+        <div className="px-2.5 py-1 text-[11px] font-medium text-[var(--ink-tertiary)] border-b border-[var(--border-subtle)]">
+          归入项目
+        </div>
+        <div className="max-h-52 overflow-y-auto py-0.5">
+          {compatible.length === 0 ? (
+            <div className="px-2.5 py-2 text-xs text-[var(--ink-tertiary)]">
+              暂无匹配{entry.domain === 'personal' ? '私人域' : '工作域'}项目
+            </div>
+          ) : (
+            compatible.map((p) => {
+              const isCur = p.id === entry.projectId
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  data-testid={`assign-project-option-${entry.id}-${p.id}`}
+                  disabled={busy}
+                  onClick={() => void move(p.id)}
+                  className={`w-full px-2.5 py-1.5 text-left flex items-center gap-2 transition-colors ${
+                    isCur
+                      ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
+                      : 'text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)]'
+                  }`}
+                >
+                  <Icon name={p.domain === 'personal' ? 'shield' : 'folder'} size={12} className="shrink-0 opacity-80" />
+                  <span className="flex-1 min-w-0 truncate">{p.name}</span>
+                  {isCur ? <Icon name="check" size={11} className="shrink-0" /> : null}
+                </button>
+              )
+            })
+          )}
+          {entry.projectId ? (
+            <button
+              type="button"
+              data-testid={`assign-project-unassign-${entry.id}`}
+              disabled={busy}
+              onClick={() => void move(null)}
+              className="w-full px-2.5 py-1.5 text-left flex items-center gap-2 text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] border-t border-[var(--border-subtle)]/70 mt-0.5"
+            >
+              <Icon name="inbox" size={12} className="shrink-0 opacity-75" />
+              <span className="truncate">移回未归类</span>
+            </button>
+          ) : null}
+        </div>
+        <button
+          type="button"
+          onClick={() => {
+            setOpen(false)
+            onNewProjectForEntry()
+          }}
+          className="w-full px-2.5 py-1.5 text-left flex items-center gap-1.5 text-[var(--accent)] hover:bg-[var(--accent-soft)] border-t border-[var(--border-subtle)]"
+        >
+          <Icon name="folderPlus" size={12} className="shrink-0" />
+          <span>新建项目…</span>
+        </button>
+      </div>
+    </FloatingPopover>
+  )
+}
+
+/** Floating popover for project actions: edit / archive. */
+function ProjectActionsMenu({
+  project,
+  onEdit,
+  onArchive,
+}: {
+  project: Project
+  onEdit: () => void
+  onArchive: () => void
+}) {
+  const [open, setOpen] = useState(false)
+  return (
+    <FloatingPopover
+      open={open}
+      onOpenChange={setOpen}
+      side="right"
+      align="start"
+      sideOffset={6}
+      ariaLabel={`项目 ${project.name} 操作`}
+      testId={`project-menu-popover-${project.id}`}
+      className="w-36 py-1 text-xs"
+      trigger={
+        <button
+          type="button"
+          data-testid={`project-menu-${project.id}`}
+          title="项目设置与归档"
+          aria-label={`管理项目 ${project.name}`}
+          onClick={(e) => {
+            e.stopPropagation()
+            setOpen((v) => !v)
+          }}
+          className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-surface)] transition-colors"
+        >
+          <Icon name="more" size={12} />
+        </button>
+      }
+    >
+      <div onClick={(e) => e.stopPropagation()} className="flex flex-col">
+        <button
+          type="button"
+          data-testid={`project-edit-${project.id}`}
+          onClick={() => {
+            setOpen(false)
+            onEdit()
+          }}
+          className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)]"
+        >
+          <Icon name="edit" size={12} className="text-[var(--ink-tertiary)]" />
+          <span>编辑项目…</span>
+        </button>
+        <button
+          type="button"
+          data-testid={`project-archive-action-${project.id}`}
+          onClick={() => {
+            setOpen(false)
+            onArchive()
+          }}
+          className="w-full px-3 py-1.5 text-left flex items-center gap-2 text-[var(--ink-secondary)] hover:text-[var(--status-warn)] hover:bg-[var(--status-pending-bg)]"
+        >
+          <Icon name="archive" size={12} />
+          <span>归档项目</span>
+        </button>
+      </div>
+    </FloatingPopover>
+  )
+}
+
 export function WorkbenchSidebar({
   activeTab,
   onNavigate,
+  chatCanvasMode = 'thread',
+  onOpenWaiting,
   activeThreadId,
+  activeTaskId = null,
   onSelectThread,
+  onOpenTaskThread,
   onNewThread,
+  onCreateProject,
+  onEditProject,
+  onNewProjectThread,
   specialists = [],
-  onOpenSpecialist,
-  onOpenSettings,
-  activeMatterId,
-  onOpenMatter,
-  selection = null,
-  onSelect,
   allThreads,
-  matterTitleMap,
-  matterDomainMap,
   pairing,
   pairMeta,
   localStatus,
@@ -116,28 +346,23 @@ export function WorkbenchSidebar({
   cmdOpen,
   onOpenCommandPalette,
   onDismissPeek,
-  rooms = [],
-  activeRoomId = null,
-  onSelectRoom,
-  onCreateRoom,
   workbenchMode = 'pro',
   onToggleWorkbenchMode,
 }: {
   activeTab: NavTab
   onNavigate: (tab: NavTab) => void
+  chatCanvasMode?: 'thread' | 'waiting'
+  onOpenWaiting: () => void
   activeThreadId: string | null
+  activeTaskId?: string | null
   onSelectThread: (id: string) => void
-  onNewThread: (opts?: 'work' | 'personal' | { domain?: 'work' | 'personal'; matterId?: number }) => void
+  onOpenTaskThread: (taskId: string, threadId: string | null) => void
+  onNewThread: (opts?: 'work' | 'personal' | { domain?: 'work' | 'personal'; matterId?: number; projectId?: string }) => void
+  onCreateProject: () => void
+  onEditProject: (project: Project) => void
+  onNewProjectThread: (project: Project) => void
   specialists?: SpecialistProfile[]
-  onOpenSpecialist?: (sp: SpecialistProfile, opts?: { forceNew?: boolean }) => void
-  onOpenSettings?: OpenSettingsHandler
-  activeMatterId: string | null
-  onOpenMatter?: (id: string | null) => void
-  selection?: InspectorSelection
-  onSelect?: (sel: InspectorSelection) => void
   allThreads: Rec<'thread'>[]
-  matterTitleMap: Map<number, string>
-  matterDomainMap: Map<number, 'work' | 'personal'>
   pairing: ReturnType<typeof usePairing>
   pairMeta: BridgePairing | null
   localStatus: LocalHubState | null
@@ -146,20 +371,14 @@ export function WorkbenchSidebar({
   cmdOpen: boolean
   onOpenCommandPalette: () => void
   onDismissPeek: () => void
-  rooms?: readonly Room[]
-  activeRoomId?: string | null
-  onSelectRoom?: (roomId: string) => void
-  onCreateRoom?: () => void
   workbenchMode?: WorkbenchMode
   onToggleWorkbenchMode?: () => void
 }) {
   const [threadQuery, setThreadQuery] = useState('')
-  const [groupByMatter, setGroupByMatter] = usePersistedBool(SIDEBAR_GROUP_BY_MATTER_KEY, true)
-  const [specialistsCollapsed, setSpecialistsCollapsed] = usePersistedBool(SIDEBAR_SPECIALISTS_COLLAPSED_KEY, false)
-  const [roomsCollapsed, setRoomsCollapsed] = usePersistedBool('ut.sidebarRoomsCollapsed', false)
-  const [tasksCollapsed, setTasksCollapsed] = usePersistedBool(SIDEBAR_TASKS_COLLAPSED_KEY, false)
+  const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(readInitialCollapsedProjectIds)
+  const [expandedProjectSettled, setExpandedProjectSettled] = useState<Record<string, boolean>>({})
+  const [showArchivedProjects, setShowArchivedProjects] = useState(false)
   const [showCompletedTasks, setShowCompletedTasks] = useState(false)
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({})
   const [showArchived, setShowArchived] = useState(false)
   const [newMenuOpen, setNewMenuOpen] = useState(false)
   const [renamingId, setRenamingId] = useState<string | null>(null)
@@ -169,19 +388,20 @@ export function WorkbenchSidebar({
   const [nowMs, setNowMs] = useState(() => Date.now())
   const newMenuRef = useRef<HTMLDivElement>(null)
 
+  const projects = useList(store, 'project')
   const reads = useList(store, 'read')
   const nodes = useList(store, 'node')
   const tasks = useList(store, 'task')
   const runs = useList(store, 'run')
   const pendingApprovals = useList(store, 'approval', (r) => r.data.status === 'pending')
-  // 办事's badge is the one 「等你」 number (lib/waiting.ts): same as the chat dock and 办事 › 等你点头, not just cards
+  // Unified 「等你」 count: identical across pinned 等你, 办事 badge, titlebar & Electron Dock.
   const waitingCount = useWaitingCount(store)
 
+  const projectList = useMemo(() => projects.map((p) => p.data), [projects])
   const onlineNodesCount = useMemo(() => nodes.filter((n) => n.data.status === 'online').length, [nodes])
   const localOnly = useMemo(() => isLocalOnlyNodes(nodes.map((n) => n.data)), [nodes])
   const nodeNameMap = useMemo(() => new Map(nodes.map((n) => [n.data.id, n.data.name])), [nodes])
 
-  // Refresh compact relative times quietly every 30s without jittering the sidebar.
   useEffect(() => {
     const id = window.setInterval(() => setNowMs(Date.now()), 30_000)
     return () => window.clearInterval(id)
@@ -195,9 +415,10 @@ export function WorkbenchSidebar({
     return m
   }, [reads])
 
-  const partition = useMemo(
+  const model = useMemo(
     () =>
-      partitionSidebarItems({
+      buildOrcaSidebarModel({
+        projects: projectList,
         threads: allThreads.map((r) => r.data),
         tasks: tasks.map((r) => r.data),
         runs: runs.map((r) => r.data),
@@ -205,11 +426,12 @@ export function WorkbenchSidebar({
         specialists,
         readMap,
         settledTaskIds,
-        activeThreadId: activeTab === 'chat' ? activeThreadId : null,
-        activeTaskId: selection?.kind === 'task' ? selection.id : null,
+        activeThreadId: activeTab === 'chat' && chatCanvasMode === 'thread' ? activeThreadId : null,
+        activeTaskId: activeTab === 'chat' && chatCanvasMode === 'thread' ? activeTaskId : null,
         query: threadQuery,
       }),
     [
+      projectList,
       allThreads,
       tasks,
       runs,
@@ -218,21 +440,26 @@ export function WorkbenchSidebar({
       readMap,
       settledTaskIds,
       activeTab,
+      chatCanvasMode,
       activeThreadId,
-      selection,
+      activeTaskId,
       threadQuery,
     ],
   )
 
-  const topicRecords = useMemo(
-    () => partition.topicThreads.map((meta) => ({ data: meta.thread, meta })),
-    [partition.topicThreads],
-  )
-
-  const groupedTopics = useMemo(
-    () => buildSidebarThreadGroups(topicRecords, matterTitleMap, matterDomainMap),
-    [topicRecords, matterTitleMap, matterDomainMap],
-  )
+  const toggleProjectCollapsed = useCallback((projectId: string) => {
+    setCollapsedProjects((prev) => {
+      const next = new Set(prev)
+      if (next.has(projectId)) next.delete(projectId)
+      else next.add(projectId)
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSED_PROJECTS_KEY, serializeCollapsedProjectIds(next))
+      } catch {
+        /* ignore */
+      }
+      return next
+    })
+  }, [])
 
   const persistSettledTaskIds = useCallback((next: Set<string>) => {
     setSettledTaskIds(next)
@@ -244,55 +471,87 @@ export function WorkbenchSidebar({
     }
   }, [])
 
-  const handleSettleTask = useCallback(
-    (item: SidebarTaskItem) => {
-      const next = new Set(settledTaskIds)
-      next.add(item.id)
-      persistSettledTaskIds(next)
-      if (item.task) void actions.markRead('task', item.task.id, item.activityTs)
-      if (item.thread) {
-        void actions.markRead('thread', item.thread.id, item.activityTs)
-        if (item.thread.status !== 'archived') {
-          void actions.patchThread(item.thread.id, { status: 'archived' })
+  const handleSettleEntry = useCallback(
+    (entry: SidebarEntryItem) => {
+      if (entry.entryKind === 'task') {
+        const next = new Set(settledTaskIds)
+        next.add(entry.id)
+        persistSettledTaskIds(next)
+        if (entry.task && entry.activityTs > 0) void actions.markRead('task', entry.task.id, entry.activityTs)
+        if (entry.thread) {
+          if (entry.activityTs > 0) void actions.markRead('thread', entry.thread.id, entry.activityTs)
+          if (entry.thread.status !== 'archived') {
+            void actions.patchThread(entry.thread.id, { status: 'archived' })
+          }
         }
+        return
+      }
+      if (entry.thread) {
+        void actions.patchThread(entry.thread.id, { status: 'archived' })
       }
     },
     [settledTaskIds, persistSettledTaskIds],
   )
 
-  const handleUnsettleTask = useCallback(
-    (item: SidebarTaskItem) => {
-      const next = new Set(settledTaskIds)
-      next.delete(item.id)
-      persistSettledTaskIds(next)
-      if (item.thread && item.thread.status === 'archived') {
-        void actions.patchThread(item.thread.id, { status: 'open' })
+  const handleUnsettleEntry = useCallback(
+    (entry: SidebarEntryItem) => {
+      if (entry.entryKind === 'task') {
+        const next = new Set(settledTaskIds)
+        next.delete(entry.id)
+        persistSettledTaskIds(next)
+        if (entry.thread && entry.thread.status === 'archived') {
+          void actions.patchThread(entry.thread.id, { status: 'open' })
+        }
+        return
+      }
+      if (entry.thread) {
+        void actions.patchThread(entry.thread.id, { status: 'open' })
       }
     },
     [settledTaskIds, persistSettledTaskIds],
   )
 
-  const handleOpenTask = useCallback(
-    (item: SidebarTaskItem) => {
-      if (item.task && onSelect) {
-        onSelect({ kind: 'task', id: item.task.id })
-        // Settings hides InspectorPane for non-trace selections; step into chat so TaskInspector opens cleanly.
-        if (activeTab === 'settings') onNavigate('chat')
-        if (item.activityTs > 0) {
-          void actions.markRead('task', item.task.id, item.activityTs)
-          if (item.thread) void actions.markRead('thread', item.thread.id, item.activityTs)
+  const handleOpenEntry = useCallback(
+    (entry: SidebarEntryItem) => {
+      if (entry.entryKind === 'task') {
+        if (entry.activityTs > 0) {
+          if (entry.task) void actions.markRead('task', entry.task.id, entry.activityTs)
+          if (entry.thread) void actions.markRead('thread', entry.thread.id, entry.activityTs)
         }
+        onOpenTaskThread(entry.id, entry.thread?.id ?? null)
         onDismissPeek()
         return
       }
-      if (item.thread) {
-        onSelectThread(item.thread.id)
+      if (entry.thread) {
+        onSelectThread(entry.thread.id)
         onNavigate('chat')
         onDismissPeek()
       }
     },
-    [activeTab, onDismissPeek, onNavigate, onSelect, onSelectThread],
+    [onDismissPeek, onNavigate, onOpenTaskThread, onSelectThread],
   )
+
+  const handleArchiveProjectQuick = useCallback(async (project: Project) => {
+    const res = await actions.archiveProject(project.id)
+    if (!res.ok) {
+      toast.error(res.error || '归档项目失败')
+      return
+    }
+    const archived = (res.body as { project?: Project } | null)?.project
+    if (archived) store.current('project', archived, res.seq)
+    toast.message(`已归档项目「${project.name}」`)
+  }, [])
+
+  const handleRestoreProject = useCallback(async (project: Project) => {
+    const res = await actions.patchProject(project.id, { status: 'active' })
+    if (!res.ok) {
+      toast.error(res.error || '恢复项目失败')
+      return
+    }
+    const updated = (res.body as { project?: Project } | null)?.project
+    if (updated) store.current('project', updated, res.seq)
+    toast.success(`已恢复项目「${project.name}」`)
+  }, [])
 
   useEffect(() => {
     if (!newMenuOpen && !renamingId) return
@@ -326,175 +585,103 @@ export function WorkbenchSidebar({
     if (trimmed) void actions.patchThread(id, { title: trimmed })
   }
 
-  const renderCoreRow = (item: SidebarThreadItem) => {
-    const t = item.thread
-    const isMain = item.channelKind === 'main'
-    const isFeishuDm = item.channelKind === 'feishu_dm'
-    const isFeishu =
-      item.channelKind === 'feishu_dm' ||
-      item.channelKind === 'feishu_wb' ||
-      item.channelKind === 'feishu'
-    const isSelected = activeRoomId == null && activeTab === 'chat' && activeThreadId === t.id
-    const relTime = formatCompactRelativeTime(item.activityTs, nowMs)
-    const canSettleChannel = !isMain && !isFeishuDm
-    const hasHoverActions = !isMain
-    const tooltip = isMain
-      ? '主对话 · 大秘书总控入口（统筹与派发后台任务）'
-      : isFeishu
-        ? `${item.displayTitle} · 共享主对话记忆`
-        : item.displayTitle
+  const renderEntryRow = (entry: SidebarEntryItem, opts: { nested?: boolean } = {}) => {
+    const isTask = entry.entryKind === 'task'
+    const t = entry.thread
+    const isSelected =
+      activeTab === 'chat' &&
+      chatCanvasMode === 'thread' &&
+      (isTask
+        ? activeTaskId === entry.id || (t != null && activeThreadId === t.id)
+        : t != null && activeThreadId === t.id)
+    const isRenaming = !isTask && t != null && renamingId === t.id
+    const relTime = formatCompactRelativeTime(entry.activityTs, nowMs)
+    const isArchived = entry.settled
+
+    const hostLabel = entry.task
+      ? displayExecutorHost(
+          entry.task.node,
+          entry.task.node ? (nodeNameMap.get(entry.task.node) ?? entry.task.node) : undefined,
+          localOnly,
+        )
+      : null
+    const tooltip = isTask
+      ? [[entry.statusLabel, entry.task?.agent, hostLabel].filter(Boolean).join(' · '), entry.title]
+          .filter(Boolean)
+          .join('\n')
+      : entry.title
+
+    const canRename = !isTask && t != null && !isArchived && entry.channelKind === 'topic'
+    const canSettle = isTask
+      ? (!entry.settled && (entry.stage === 'failed' || (entry.task == null && entry.thread != null))) ||
+        (entry.settled && entry.unread)
+      : !isArchived && entry.channelKind !== 'feishu_dm'
+    const canUnsettle = isTask
+      ? entry.settled && entry.stage === 'failed' && entry.manuallySettled
+      : isArchived
+    const hasHoverActions = entry.canAssignProject || canRename || canSettle || canUnsettle
 
     return (
       <div
-        key={t.id}
-        data-testid={`thread-row-${t.id}`}
-        data-sidebar-role={isMain ? 'main' : 'channel'}
+        key={entry.key}
+        data-testid={isTask ? `sidebar-task-row-${entry.id}` : `thread-row-${entry.id}`}
+        data-sidebar-role={isTask ? 'task' : entry.channelKind}
+        data-task-stage={isTask ? entry.stage ?? undefined : undefined}
+        data-status-light={entry.statusLight}
         title={tooltip}
-        className={`group flex items-center gap-2 px-2 py-1 rounded-[var(--r-inset)] text-[13px] transition-colors cursor-pointer ${
-          isSelected
-            ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-[var(--shadow-sm)] border border-[var(--border-subtle)]'
-            : isMain
-              ? 'text-[var(--ink-primary)] font-medium hover:bg-[var(--bg-subtle)] border border-transparent'
-              : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] border border-transparent'
-        }`}
-        onClick={() => {
-          onSelectThread(t.id)
-          onNavigate('chat')
-          onDismissPeek()
-        }}
-      >
-        {isMain ? (
-          <span
-            className={`w-5 h-5 rounded-[var(--r-micro)] inline-flex items-center justify-center shrink-0 transition-colors ${
-              isSelected
-                ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
-                : 'bg-[var(--accent-soft)] text-[var(--accent)]'
-            }`}
-          >
-            <Icon name="sparkle" size={12} />
-          </span>
-        ) : (
-          <span
-            className={`w-5 h-5 rounded-[var(--r-micro)] inline-flex items-center justify-center shrink-0 ${
-              isFeishuDm
-                ? 'bg-[var(--accent-soft)]/80 text-[var(--accent)]'
-                : 'bg-[var(--bg-subtle)] text-[var(--ink-secondary)]'
-            }`}
-          >
-            <Icon name={isFeishu ? 'feishu' : 'globe'} size={11} />
-          </span>
-        )}
-
-        <span className="flex-1 min-w-0 truncate">{item.displayTitle}</span>
-
-        {isMain && item.statusLight === 'idle' ? (
-          <span className="px-1.5 py-0.5 rounded-[var(--r-micro)] bg-[var(--accent-soft)] text-[10.5px] font-medium text-[var(--accent)] shrink-0">
-            总控
-          </span>
-        ) : null}
-
-        {!isMain && t.pinned && item.statusLight === 'idle' ? (
-          <Icon name="pin" size={10} className="text-[var(--accent)]/80 shrink-0 group-hover:hidden" />
-        ) : null}
-
-        <StatusLightDot
-          light={item.statusLight}
-          title={item.statusTitle}
-          testId={`thread-status-${t.id}`}
-          unreadTestId={item.unread ? `thread-unread-${t.id}` : undefined}
-        />
-
-        {relTime ? (
-          <span
-            data-testid={`thread-time-${t.id}`}
-            className={`text-[11px] font-mono ut-num text-[var(--ink-tertiary)] shrink-0 ${
-              hasHoverActions ? 'group-hover:hidden group-focus-within:hidden' : ''
-            }`}
-          >
-            {relTime}
-          </span>
-        ) : null}
-
-        {hasHoverActions ? (
-          <div className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5 shrink-0">
-            <button
-              type="button"
-              title={t.pinned ? '取消置顶' : '置顶核心渠道'}
-              onClick={(e) => {
-                e.stopPropagation()
-                void actions.patchThread(t.id, { pinned: !t.pinned })
-              }}
-              className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--accent)]"
-            >
-              <Icon name="pin" size={11} />
-            </button>
-            {canSettleChannel ? (
-              <button
-                type="button"
-                data-testid={`archive-thread-${t.id}`}
-                title="归置（移出活跃列表）"
-                onClick={(e) => {
-                  e.stopPropagation()
-                  void actions.patchThread(t.id, { status: 'archived' })
-                }}
-                className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--status-ok)] hover:bg-[var(--status-online-bg)]"
-              >
-                <Archive size={12} aria-hidden="true" />
-              </button>
-            ) : null}
-          </div>
-        ) : null}
-      </div>
-    )
-  }
-
-  const renderTopicRow = (item: SidebarThreadItem, isArchived: boolean, mainlineId?: number) => {
-    const t: Thread = item.thread
-    const isSelected = activeRoomId == null && activeTab === 'chat' && activeThreadId === t.id
-    const isRenaming = renamingId === t.id
-    const relTime = formatCompactRelativeTime(item.activityTs, nowMs)
-    // #160: inside a mainline folder, name the 子事 a thread is filed under
-    const subMatter =
-      mainlineId != null && t.matter_id != null && t.matter_id !== mainlineId
-        ? matterTitleMap.get(t.matter_id) ?? `事项 #${t.matter_id}`
-        : null
-
-    return (
-      <div
-        key={t.id}
-        data-testid={`thread-row-${t.id}`}
-        data-sidebar-role="topic"
-        className={`group flex items-center gap-2 px-2 py-1 rounded-[var(--r-inset)] text-[13px] transition-colors cursor-pointer ${
-          isSelected
-            ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-[var(--shadow-sm)] border border-[var(--border-subtle)]'
-            : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] border border-transparent'
-        }`}
         onClick={() => {
           if (isRenaming) return
-          onSelectThread(t.id)
-          onNavigate('chat')
-          onDismissPeek()
+          handleOpenEntry(entry)
         }}
         onDoubleClick={(e) => {
+          if (!canRename || !t) return
           e.stopPropagation()
           setRenameDraft(t.title || '')
           setRenamingId(t.id)
         }}
+        className={`group flex items-center gap-1.5 ${opts.nested ? 'px-2 py-[5px]' : 'px-2 py-[5.5px]'} rounded-[var(--r-inset)] text-[13px] transition-colors cursor-pointer ${
+          isSelected
+            ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-[var(--shadow-sm)] border border-[var(--border-subtle)]'
+            : entry.statusLight === 'waiting'
+              ? 'text-[var(--ink-primary)] font-medium hover:bg-[var(--bg-subtle)] border border-transparent'
+              : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] border border-transparent'
+        }`}
       >
-        {item.statusLight !== 'idle' ? (
+        {/* Left status indicator: 4-state micro status light, or subtle quiet icon/dot */}
+        {entry.statusLight !== 'idle' ? (
           <StatusLightDot
-            light={item.statusLight}
-            title={item.statusTitle}
-            testId={`thread-status-${t.id}`}
-            unreadTestId={item.unread ? `thread-unread-${t.id}` : undefined}
+            light={entry.statusLight}
+            title={entry.statusTitle}
+            testId={isTask ? `task-status-${entry.id}` : `thread-status-${entry.id}`}
+            unreadTestId={!isTask && entry.unread ? `thread-unread-${entry.id}` : undefined}
           />
-        ) : t.pinned ? (
+        ) : isTask ? (
+          <span
+            data-testid={`task-status-${entry.id}`}
+            data-status="idle"
+            title={entry.statusLabel ?? undefined}
+            className="inline-flex items-center justify-center w-2.5 h-2.5 shrink-0"
+          >
+            {entry.stage === 'done' && entry.task?.status !== 'cancelled' ? (
+              <Icon name="check" size={11} className="text-[var(--status-ok)]/85" />
+            ) : entry.stage === 'failed' ? (
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--status-danger)]/55" />
+            ) : entry.stage === 'queued' ? (
+              <span className="w-[7px] h-[7px] rounded-full border-[1.5px] border-[var(--ink-tertiary)]/75" />
+            ) : (
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--ink-tertiary)]/50" />
+            )}
+          </span>
+        ) : entry.pinned ? (
           <Icon name="pin" size={11} className="text-[var(--accent)] shrink-0" />
-        ) : t.domain === 'personal' ? (
-          <Icon name="shield" size={11} className="text-[var(--ink-tertiary)] shrink-0" />
-        ) : null}
+        ) : (
+          <span className="inline-flex items-center justify-center w-2.5 h-2.5 shrink-0">
+            <span className="w-[6px] h-[6px] rounded-full bg-[var(--border-strong)]" />
+          </span>
+        )}
 
-        {isRenaming ? (
+        {/* Title (or inline rename input) */}
+        {isRenaming && t ? (
           <input
             type="text"
             autoFocus
@@ -515,317 +702,232 @@ export function WorkbenchSidebar({
             className="flex-1 min-w-0 px-1.5 py-0.5 rounded-[var(--r-micro)] border border-[var(--accent)] bg-[var(--bg-surface)] text-xs text-[var(--ink-primary)] focus:outline-none"
           />
         ) : (
-          <span className={`flex-1 min-w-0 truncate ${isArchived ? 'opacity-70' : ''}`}>
-            {item.displayTitle}
-            {subMatter ? (
-              <span
-                data-testid={`thread-submatter-${t.id}`}
-                className="ml-1.5 text-[10.5px] text-[var(--ink-tertiary)]"
-              >
-                · {subMatter}
-              </span>
-            ) : null}
+          <span className={`flex-1 min-w-0 truncate ${isArchived && !entry.unread ? 'opacity-70' : ''}`}>
+            {entry.title}
           </span>
         )}
 
+        {/* Right cluster: resting badges/time swap cleanly to hover actions so Chinese titles never clip hard */}
         {!isRenaming ? (
           <>
-            {relTime ? (
-              <span
-                data-testid={`thread-time-${t.id}`}
-                className="text-[11px] font-mono ut-num text-[var(--ink-tertiary)] shrink-0 group-hover:hidden group-focus-within:hidden"
-              >
-                {relTime}
-              </span>
-            ) : null}
-            <div className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5 shrink-0">
-              {!isArchived ? (
-                <button
-                  type="button"
-                  title="重命名对话"
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    setRenameDraft(t.title || '')
-                    setRenamingId(t.id)
-                  }}
-                  className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]"
+            <div
+              className={`flex items-center gap-1 shrink-0 ${
+                hasHoverActions ? 'group-hover:hidden group-focus-within:hidden' : ''
+              }`}
+            >
+              {entry.statusLight === 'waiting' ? (
+                <span className="px-1.5 py-[1px] rounded-[4px] bg-[var(--status-pending-bg)] text-[10.5px] font-medium text-[var(--status-warn)] leading-tight shrink-0">
+                  等你
+                </span>
+              ) : entry.executorBadge ? (
+                <ExecutorChip badge={entry.executorBadge} />
+              ) : relTime ? (
+                <span
+                  data-testid={isTask ? `task-time-${entry.id}` : `thread-time-${entry.id}`}
+                  className="text-[11px] font-mono ut-num text-[var(--ink-tertiary)] shrink-0"
                 >
-                  <Icon name="edit" size={11} />
-                </button>
+                  {relTime}
+                </span>
               ) : null}
-              {!isArchived ? (
-                <button
-                  type="button"
-                  title={t.pinned ? '取消置顶' : '置顶对话'}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    void actions.patchThread(t.id, { pinned: !t.pinned })
-                  }}
-                  className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--accent)]"
-                >
-                  <Icon name="pin" size={11} />
-                </button>
-              ) : null}
-              <button
-                type="button"
-                data-testid={isArchived ? `unarchive-thread-${t.id}` : `archive-thread-${t.id}`}
-                title={isArchived ? '放回活跃列表' : '归置（移出活跃列表）'}
-                aria-label={isArchived ? `放回 ${item.displayTitle}` : `归置 ${item.displayTitle}`}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  void actions.patchThread(t.id, { status: isArchived ? 'open' : 'archived' })
-                }}
-                className={`p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] transition-colors ${
-                  isArchived
-                    ? 'hover:text-[var(--accent)] hover:bg-[var(--accent-soft)]'
-                    : 'hover:text-[var(--status-ok)] hover:bg-[var(--status-online-bg)]'
-                }`}
-              >
-                {isArchived ? <Icon name="refresh" size={11} /> : <Archive size={12} aria-hidden="true" />}
-              </button>
             </div>
+
+            {hasHoverActions ? (
+              <div className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5 shrink-0">
+                {canRename && t ? (
+                  <button
+                    type="button"
+                    title="重命名"
+                    aria-label={`重命名 ${entry.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      setRenameDraft(t.title || '')
+                      setRenamingId(t.id)
+                    }}
+                    className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]"
+                  >
+                    <Icon name="edit" size={11} />
+                  </button>
+                ) : null}
+                {canSettle ? (
+                  <button
+                    type="button"
+                    data-testid={isTask ? `settle-task-${entry.id}` : `archive-thread-${entry.id}`}
+                    title="归置（移出活跃列表）"
+                    aria-label={`归置 ${entry.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      handleSettleEntry(entry)
+                    }}
+                    className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--status-ok)] hover:bg-[var(--status-online-bg)] transition-colors"
+                  >
+                    <Archive size={11} aria-hidden="true" />
+                  </button>
+                ) : null}
+                {canUnsettle ? (
+                  <button
+                    type="button"
+                    data-testid={isTask ? `unsettle-task-${entry.id}` : `unarchive-thread-${entry.id}`}
+                    title="放回活跃列表"
+                    aria-label={`放回 ${entry.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      handleUnsettleEntry(entry)
+                    }}
+                    className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--accent)] hover:bg-[var(--accent-soft)] transition-colors"
+                  >
+                    <Icon name="refresh" size={11} />
+                  </button>
+                ) : null}
+                {entry.canAssignProject ? (
+                  <AssignProjectButton
+                    entry={entry}
+                    projects={projectList}
+                    onNewProjectForEntry={onCreateProject}
+                  />
+                ) : null}
+              </div>
+            ) : null}
           </>
         ) : null}
       </div>
     )
   }
 
-  const renderTaskRow = (item: SidebarTaskItem) => {
-    const isSelected =
-      (selection?.kind === 'task' && selection.id === item.id) ||
-      (item.thread != null && activeTab === 'chat' && activeThreadId === item.thread.id)
-    const relTime = formatCompactRelativeTime(item.activityTs, nowMs)
-    const hostLabel = item.task
-      ? displayExecutorHost(
-          item.task.node,
-          item.task.node ? (nodeNameMap.get(item.task.node) ?? item.task.node) : undefined,
-          localOnly,
-        )
-      : null
-    const metaBits = [item.statusLabel, item.task?.agent, hostLabel].filter(Boolean).join(' · ')
-    const canSettle =
-      (!item.settled && (item.stage === 'failed' || (item.task == null && item.thread != null))) ||
-      (item.settled && item.unread)
-    const canUnsettle = item.settled && item.stage === 'failed' && item.manuallySettled
-    const hasHoverAction = canSettle || canUnsettle
+  const renderProjectNode = (node: SidebarProjectNode) => {
+    const p = node.project
+    const isCollapsed = !threadQuery.trim() && collapsedProjects.has(p.id)
+    const settledExpanded = Boolean(expandedProjectSettled[p.id])
 
     return (
       <div
-        key={item.id}
-        data-testid={`sidebar-task-row-${item.id}`}
-        data-task-stage={item.stage}
-        data-status-light={item.statusLight}
-        title={metaBits ? `${metaBits}\n${item.title}` : item.title}
-        onClick={() => handleOpenTask(item)}
-        className={`group flex items-center gap-2 px-2 py-1 rounded-[var(--r-inset)] text-[12.5px] transition-colors cursor-pointer ${
-          isSelected
-            ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-[var(--shadow-sm)] border border-[var(--border-subtle)]'
-            : item.stage === 'waiting_you'
-              ? 'text-[var(--ink-primary)] font-medium hover:bg-[var(--bg-subtle)] border border-transparent'
-              : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] border border-transparent'
-        }`}
+        key={p.id}
+        data-testid={`project-group-${p.id}`}
+        data-collapsed={isCollapsed ? 'true' : 'false'}
+        className="flex flex-col gap-0.5 mb-1"
       >
-        {/* 4-state micro status light or quiet completed indicator */}
-        {item.statusLight !== 'idle' ? (
-          <StatusLightDot
-            light={item.statusLight}
-            title={item.statusLabel}
-            testId={`task-status-${item.id}`}
+        <div
+          data-testid={`project-header-${p.id}`}
+          onClick={() => toggleProjectCollapsed(p.id)}
+          title={p.workspace_path ? `${p.name}\n${p.workspace_path}` : p.name}
+          className="group flex items-center gap-1.5 px-1.5 py-1 rounded-[var(--r-inset)] text-[12.5px] font-semibold text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors cursor-pointer"
+        >
+          <Icon
+            name={isCollapsed ? 'chevron' : 'chevronDown'}
+            size={11}
+            className="text-[var(--ink-tertiary)] shrink-0"
           />
-        ) : (
-          <span
-            data-testid={`task-status-${item.id}`}
-            data-status="idle"
-            title={item.statusLabel}
-            className="inline-flex items-center justify-center w-2.5 h-2.5 shrink-0"
-          >
-            {item.stage === 'done' && item.task?.status !== 'cancelled' ? (
-              <Icon name="check" size={11} className="text-[var(--status-ok)]/85" />
-            ) : item.stage === 'failed' ? (
-              <span className="w-1.5 h-1.5 rounded-full bg-[var(--status-danger)]/55" />
-            ) : item.stage === 'queued' ? (
-              <span className="w-[7px] h-[7px] rounded-full border-[1.5px] border-[var(--ink-tertiary)]/75" />
+          {p.domain === 'personal' ? (
+            <Icon name="shield" size={11} className="text-[var(--ink-tertiary)] shrink-0" />
+          ) : null}
+          <span className="flex-1 min-w-0 truncate">{p.name}</span>
+
+          {node.aggregateLight !== 'idle' ? (
+            <StatusLightDot
+              light={node.aggregateLight}
+              title={node.aggregateLightTitle}
+              testId={`project-status-${p.id}`}
+            />
+          ) : null}
+
+          <div className="opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 flex items-center gap-0.5 transition-opacity shrink-0">
+            <button
+              type="button"
+              data-testid={`project-new-thread-${p.id}`}
+              title={`在「${p.name}」下新建线程或派 Agent`}
+              aria-label={`在 ${p.name} 新建线程`}
+              onClick={(e) => {
+                e.stopPropagation()
+                onNewProjectThread(p)
+                onDismissPeek()
+              }}
+              className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--accent)] hover:bg-[var(--bg-surface)] transition-colors"
+            >
+              <Icon name="plus" size={12} />
+            </button>
+            <ProjectActionsMenu
+              project={p}
+              onEdit={() => {
+                onEditProject(p)
+                onDismissPeek()
+              }}
+              onArchive={() => void handleArchiveProjectQuick(p)}
+            />
+          </div>
+        </div>
+
+        {!isCollapsed ? (
+          <div className="flex flex-col gap-0.5 ml-[10px] pl-2 border-l border-[var(--border-subtle)]">
+            {node.entries.length === 0 && node.settledEntries.length === 0 ? (
+              <button
+                type="button"
+                onClick={() => {
+                  onNewProjectThread(p)
+                  onDismissPeek()
+                }}
+                className="px-2 py-1 rounded-[var(--r-inset)] text-left text-xs text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors flex items-center gap-1.5"
+              >
+                <Icon name="plus" size={11} />
+                <span>新建线程或派 Agent</span>
+              </button>
             ) : (
-              <span className="w-1.5 h-1.5 rounded-full bg-[var(--ink-tertiary)]/50" />
+              <>
+                {node.entries.map((entry) => renderEntryRow(entry, { nested: true }))}
+                {node.settledEntries.length > 0 ? (
+                  <div className="mt-0.5">
+                    <button
+                      type="button"
+                      data-testid={`project-settled-toggle-${p.id}`}
+                      aria-expanded={settledExpanded}
+                      onClick={() =>
+                        setExpandedProjectSettled((prev) => ({ ...prev, [p.id]: !prev[p.id] }))
+                      }
+                      className="w-full px-2 py-0.5 flex items-center gap-1.5 text-[11.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] transition-colors"
+                    >
+                      <Icon name={settledExpanded ? 'chevronDown' : 'chevron'} size={10} />
+                      <span>已结束（{node.settledEntries.length}）</span>
+                    </button>
+                    {settledExpanded ? (
+                      <div className="mt-0.5 flex flex-col gap-0.5">
+                        {node.settledEntries.map((entry) => renderEntryRow(entry, { nested: true }))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </>
             )}
-          </span>
-        )}
-
-        <span className={`flex-1 min-w-0 truncate ${item.settled && !item.unread ? 'opacity-75' : ''}`}>
-          {item.title}
-        </span>
-
-        {item.stage === 'waiting_you' ? (
-          <span className="px-1.5 py-0.5 rounded-[var(--r-micro)] bg-[var(--status-pending-bg)] text-[10.5px] font-medium text-[var(--status-warn)] shrink-0">
-            等你
-          </span>
-        ) : null}
-
-        {relTime ? (
-          <span
-            data-testid={`task-time-${item.id}`}
-            className={`text-[11px] font-mono ut-num text-[var(--ink-tertiary)] shrink-0 ${
-              hasHoverAction ? 'group-hover:hidden group-focus-within:hidden' : ''
-            }`}
-          >
-            {relTime}
-          </span>
-        ) : null}
-
-        {hasHoverAction ? (
-          <div className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5 shrink-0">
-            {canSettle ? (
-              <button
-                type="button"
-                data-testid={`settle-task-${item.id}`}
-                title="归置（沉底移出活跃区）"
-                aria-label={`归置任务 ${item.title}`}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  handleSettleTask(item)
-                }}
-                className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--status-ok)] hover:bg-[var(--status-online-bg)] transition-colors"
-              >
-                <Archive size={12} aria-hidden="true" />
-              </button>
-            ) : null}
-            {canUnsettle ? (
-              <button
-                type="button"
-                data-testid={`unsettle-task-${item.id}`}
-                title="放回活跃列表"
-                aria-label={`放回任务 ${item.title}`}
-                onClick={(e) => {
-                  e.stopPropagation()
-                  handleUnsettleTask(item)
-                }}
-                className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--accent)] hover:bg-[var(--accent-soft)] transition-colors"
-              >
-                <Icon name="refresh" size={11} />
-              </button>
-            ) : null}
           </div>
         ) : null}
       </div>
     )
   }
 
-  const openSpecialistsConfig = useCallback(() => {
-    onOpenSettings?.('config', { configFile: 'specialists.yaml' })
-    onDismissPeek()
-  }, [onDismissPeek, onOpenSettings])
-
-  const renderSpecialistRow = (item: SidebarSpecialistItem) => {
-    const sp = item.specialist
-    const isSelected =
-      activeRoomId == null &&
-      activeTab === 'chat' &&
-      activeThreadId != null &&
-      item.threads.some((t) => t.thread.id === activeThreadId)
-    const relTime = formatCompactRelativeTime(item.activityTs, nowMs)
-    const domainTag = sp.domain === 'personal' ? '私人域' : '工作域'
-    const modeTag = sp.readonly ? '只读' : '可写'
-    const tooltip = `${sp.name}（${modeTag} · ${domainTag}）${sp.description ? `\n${sp.description}` : ''}`
-
-    return (
-      <div
-        key={sp.id}
-        data-testid={`specialist-row-${sp.id}`}
-        data-sidebar-role="specialist"
-        title={tooltip}
-        onClick={() => {
-          onOpenSpecialist?.(sp)
-          onDismissPeek()
-        }}
-        className={`group flex items-center gap-2 px-2 py-1 rounded-[var(--r-inset)] text-[13px] transition-colors cursor-pointer ${
-          isSelected
-            ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-[var(--shadow-sm)] border border-[var(--border-subtle)]'
-            : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] border border-transparent'
-        }`}
-      >
-        <span
-          className={`w-5 h-5 rounded-[var(--r-micro)] inline-flex items-center justify-center shrink-0 ${
-            isSelected
-              ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-              : 'bg-[var(--bg-subtle)] text-[var(--ink-secondary)]'
-          }`}
-        >
-          <Icon name={sp.readonly ? 'shield' : 'sliders'} size={11} />
-        </span>
-
-        <span className="flex-1 min-w-0 truncate">{sp.name}</span>
-
-        {item.statusLight === 'idle' ? (
-          <span
-            className={`px-1.5 py-0.5 rounded-[var(--r-micro)] text-[10px] shrink-0 group-hover:hidden group-focus-within:hidden ${
-              sp.readonly
-                ? 'bg-[var(--bg-subtle)] text-[var(--ink-tertiary)]'
-                : 'bg-[var(--status-pending-bg)] text-[var(--status-warn)]'
-            }`}
-          >
-            {modeTag}
-          </span>
-        ) : (
-          <StatusLightDot
-            light={item.statusLight}
-            title={item.statusTitle}
-            testId={`specialist-status-${sp.id}`}
-            unreadTestId={item.unread ? `specialist-unread-${sp.id}` : undefined}
-          />
-        )}
-
-        {relTime ? (
-          <span
-            data-testid={`specialist-time-${sp.id}`}
-            className="text-[11px] font-mono ut-num text-[var(--ink-tertiary)] shrink-0 group-hover:hidden group-focus-within:hidden"
-          >
-            {relTime}
-          </span>
-        ) : null}
-
-        <div className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5 shrink-0">
-          <button
-            type="button"
-            data-testid={`specialist-new-thread-${sp.id}`}
-            title={`和「${sp.name}」新开一段对话`}
-            aria-label={`和 ${sp.name} 新开一段对话`}
-            onClick={(e) => {
-              e.stopPropagation()
-              onOpenSpecialist?.(sp, { forceNew: true })
-              onDismissPeek()
-            }}
-            className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--accent)] hover:bg-[var(--accent-soft)]"
-          >
-            <Icon name="plus" size={11} />
-          </button>
-        </div>
-      </div>
-    )
-  }
-
-  const hasAnyTopics = partition.topicThreads.length > 0 || partition.archivedThreads.length > 0
-  const hasAnyTasks = partition.activeTasks.length > 0 || partition.completedTasks.length > 0
   const visibility = resolveSidebarVisibility(workbenchMode, {
-    hasActiveTasks: hasAnyTasks,
-    hasRooms: rooms.length > 0,
-    hasSpecialists: partition.specialistItems.length > 0 || partition.orphanSpecialistThreads.length > 0,
+    hasActiveTasks: model.counts.activeTasks > 0,
+    hasProjects: model.projects.length > 0,
   })
+  const mainThread = model.mainThread
+  const isMainSelected =
+    activeTab === 'chat' &&
+    chatCanvasMode === 'thread' &&
+    mainThread != null &&
+    activeThreadId === mainThread.thread.id
+  const isWaitingSelected = activeTab === 'chat' && chatCanvasMode === 'waiting'
 
   return (
     <div
       data-workbench-mode={workbenchMode}
       className="h-full min-h-0 overflow-hidden flex flex-col bg-[var(--bg-rail)] select-none"
     >
-      {/* Search / Command trigger */}
+      {/* Top Command Palette Trigger */}
       <div className="shrink-0 px-2.5 pt-2.5 pb-1.5">
         <button
           type="button"
           data-testid="open-cmd-palette"
           onClick={onOpenCommandPalette}
-          className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/80 hover:border-[var(--border-strong)] text-[13px] text-[var(--ink-secondary)] transition-colors"
+          className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-[var(--r-inset)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/85 hover:border-[var(--border-strong)] text-[13px] text-[var(--ink-secondary)] transition-colors"
         >
           <Icon name="search" size={14} />
-          <span className="flex-1 text-left">快速跳转…</span>
+          <span className="flex-1 text-left truncate">快速跳转…</span>
           <kbd className="ut-kbd">⌘K</kbd>
         </button>
       </div>
@@ -833,7 +935,7 @@ export function WorkbenchSidebar({
       {/* Primary 4-Tab Nav (strictly unchanged: 对话 · 办事 · 回看 · 自己) */}
       <nav data-motion-group className="shrink-0 px-2 flex flex-col gap-0.5" aria-label="主导航">
         {NAV_ITEMS.map((item) => {
-          const active = activeRoomId == null && activeTab === item.id
+          const active = activeTab === item.id
           const badge = item.id === 'work' ? waitingCount : 0
           return (
             <button
@@ -872,480 +974,281 @@ export function WorkbenchSidebar({
         })}
       </nav>
 
-      {/* ── SECTION 1: 核心入口（固定置顶，不被滚动冲散） ── */}
-      {pairing && (partition.mainThread || partition.coreChannels.length > 0) ? (
+      {/* ── BLOCK 1: 置顶（主对话 + 等你，固定于滚动区上方） ── */}
+      {pairing ? (
         <section
           data-testid="sidebar-core-section"
-          aria-label="核心入口"
+          aria-label="置顶"
           className="shrink-0 mt-2 pt-2 px-2 border-t border-[var(--border-subtle)] flex flex-col gap-0.5"
         >
-          <div className="px-2 pb-0.5 flex items-center justify-between text-[11px] font-medium text-[var(--ink-tertiary)]">
-            <span>核心入口</span>
+          <div className="px-2 pb-0.5 text-[11px] font-medium text-[var(--ink-tertiary)]">
+            置顶
           </div>
-          {partition.mainThread ? renderCoreRow(partition.mainThread) : null}
-          {partition.coreChannels.length > 0 ? (
+
+          {mainThread ? (
             <div
-              data-testid="sidebar-core-channels"
-              className="mt-0.5 flex flex-col gap-0.5 max-h-[112px] overflow-y-auto"
-            >
-              <div className="px-2 pt-0.5 text-[10.5px] text-[var(--ink-tertiary)]">
-                核心渠道
-              </div>
-              {partition.coreChannels.map((ch) => renderCoreRow(ch))}
-            </div>
-          ) : null}
-        </section>
-      ) : null}
-
-      {/* ── SECTION 1.5: 专项幕僚（PD-05 #189，轻声明式频道直连 + 快捷跳配置） ── */}
-      {pairing && visibility.showSpecialists ? (
-        <section
-          data-testid="sidebar-specialists-section"
-          aria-label="专项幕僚"
-          className="shrink-0 max-h-[20%] mt-1.5 pt-1.5 border-t border-[var(--border-subtle)] flex flex-col"
-        >
-          <div className="shrink-0 px-3 pb-1 flex items-center justify-between gap-1">
-            <button
-              type="button"
-              data-testid="sidebar-specialists-toggle"
-              aria-expanded={!specialistsCollapsed}
-              onClick={() => setSpecialistsCollapsed((v) => !v)}
-              className="flex-1 min-w-0 flex items-center gap-1.5 text-xs text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] transition-colors"
-            >
-              <Icon name={specialistsCollapsed ? 'chevron' : 'chevronDown'} size={10} className="shrink-0" />
-              <span className="font-medium truncate">专项幕僚</span>
-              {partition.specialistItems.length > 0 ? (
-                <span className="text-[11px] font-mono ut-num text-[var(--ink-tertiary)]">
-                  {partition.specialistItems.length}
-                </span>
-              ) : null}
-            </button>
-            <button
-              type="button"
-              data-testid="sidebar-specialists-config-btn"
-              onClick={openSpecialistsConfig}
-              title="管理专项幕僚（specialists.yaml）"
-              aria-label="管理专项幕僚"
-              className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] shrink-0"
-            >
-              <Icon name="plus" size={13} />
-            </button>
-          </div>
-
-          {!specialistsCollapsed ? (
-            <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-1 flex flex-col gap-0.5">
-              {partition.specialistItems.map((item) => renderSpecialistRow(item))}
-              {partition.orphanSpecialistThreads.map((item) => renderTopicRow(item, false))}
-              <button
-                type="button"
-                data-testid="sidebar-new-specialist"
-                onClick={openSpecialistsConfig}
-                className="w-full px-2 py-1 rounded-[var(--r-inset)] text-left flex items-center gap-1.5 text-[12px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
-              >
-                <Icon name="plus" size={11} className="shrink-0" />
-                <span className="truncate">新建专项角色</span>
-              </button>
-            </div>
-          ) : null}
-        </section>
-      ) : null}
-
-      {/* ── SECTION 1.75: 协作作战室（多 Agent 并行攻坚空间，v0.27） ── */}
-      {pairing && visibility.showRooms ? (
-        <section
-          data-testid="sidebar-rooms-section"
-          aria-label="协作作战室"
-          className="shrink-0 max-h-[20%] mt-1.5 pt-1.5 border-t border-[var(--border-subtle)] flex flex-col"
-        >
-          <div className="shrink-0 px-3 pb-1 flex items-center justify-between gap-1">
-            <button
-              type="button"
-              data-testid="sidebar-rooms-toggle"
-              aria-expanded={!roomsCollapsed}
-              onClick={() => setRoomsCollapsed((v) => !v)}
-              className="flex-1 min-w-0 flex items-center gap-1.5 text-xs text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] transition-colors"
-            >
-              <Icon name={roomsCollapsed ? 'chevron' : 'chevronDown'} size={10} className="shrink-0" />
-              <span className="font-medium truncate">协作作战室</span>
-              {rooms.length > 0 ? (
-                <span className="text-[11px] font-mono ut-num text-[var(--ink-tertiary)]">
-                  {rooms.length}
-                </span>
-              ) : null}
-            </button>
-            {onCreateRoom ? (
-              <button
-                type="button"
-                data-testid="sidebar-new-room"
-                onClick={() => {
-                  onCreateRoom()
-                  onDismissPeek()
-                }}
-                title="新建多 Agent 协同作战室"
-                aria-label="新建作战室"
-                className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] shrink-0"
-              >
-                <Icon name="plus" size={13} />
-              </button>
-            ) : null}
-          </div>
-
-          {!roomsCollapsed ? (
-            <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-1 flex flex-col gap-0.5">
-              {rooms
-                .filter((r) => {
-                  const q = threadQuery.trim().toLowerCase()
-                  if (!q) return true
-                  return r.title.toLowerCase().includes(q) || (r.goal?.toLowerCase().includes(q) ?? false)
-                })
-                .map((room) => {
-                  const isSelected = activeRoomId === room.id
-                  const roomLight: SidebarStatusLight = room.participants.some((p) => p.status === 'error')
-                    ? 'error'
-                    : room.participants.some((p) => p.status === 'waiting')
-                      ? 'waiting'
-                      : room.participants.some((p) => p.status === 'working')
-                        ? 'running'
-                        : 'idle'
-                  return (
-                    <button
-                      key={room.id}
-                      type="button"
-                      data-testid={`sidebar-room-row-${room.id}`}
-                      onClick={() => {
-                        onSelectRoom?.(room.id)
-                        onDismissPeek()
-                      }}
-                      title={room.goal ? `${room.title}\n${room.goal}` : room.title}
-                      className={`group w-full flex items-center gap-2 px-2 py-1 rounded-[var(--r-inset)] text-[13px] text-left transition-colors ${
-                        isSelected
-                          ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-[var(--shadow-sm)] border border-[var(--border-subtle)]'
-                          : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] border border-transparent'
-                      }`}
-                    >
-                      <span
-                        className={`w-5 h-5 rounded-[var(--r-micro)] inline-flex items-center justify-center shrink-0 ${
-                          isSelected
-                            ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                            : 'bg-[var(--bg-subtle)] text-[var(--ink-secondary)]'
-                        }`}
-                      >
-                        <Users size={11} />
-                      </span>
-                      <span className="flex-1 min-w-0 truncate">{room.title}</span>
-                      <StatusLightDot
-                        light={roomLight}
-                        title={roomLight === 'running' ? '成员推进中' : roomLight === 'waiting' ? '等待介入' : roomLight === 'error' ? '成员异常' : null}
-                        testId={`room-status-${room.id}`}
-                      />
-                      <span className="text-[11px] font-mono ut-num text-[var(--ink-tertiary)] shrink-0">
-                        {room.participants.length}
-                      </span>
-                    </button>
-                  )
-                })}
-              {onCreateRoom ? (
-                <button
-                  type="button"
-                  data-testid="sidebar-create-room-btn"
-                  onClick={() => {
-                    onCreateRoom()
-                    onDismissPeek()
-                  }}
-                  className="w-full px-2 py-1 rounded-[var(--r-inset)] text-left flex items-center gap-1.5 text-[12px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
-                >
-                  <Icon name="plus" size={11} className="shrink-0" />
-                  <span className="truncate">新建作战室</span>
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-        </section>
-      ) : null}
-
-      {/* ── SECTION 2: 话题与主线（原「最近对话」瘦身，独立滚动） ── */}
-      <section
-        data-testid="sidebar-topics-section"
-        aria-label="话题与主线"
-        className="mt-2 pt-2 border-t border-[var(--border-subtle)] flex-1 min-h-0 flex flex-col"
-      >
-        <div className="shrink-0 px-3 pb-1 flex items-center justify-between gap-1">
-          <span className="text-xs font-medium text-[var(--ink-tertiary)]">话题与主线</span>
-          <div ref={newMenuRef} className="relative flex items-center gap-0.5">
-            <button
-              type="button"
-              data-testid="sidebar-new-thread"
+              data-testid={`thread-row-${mainThread.thread.id}`}
+              data-sidebar-role="main"
+              title="主对话 · 随手聊与总控入口（共享完整记忆）"
               onClick={() => {
-                onNewThread('work')
+                onSelectThread(mainThread.thread.id)
+                onNavigate('chat')
                 onDismissPeek()
               }}
-              title="新建工作对话 (⌘N)"
-              className="p-1 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)]"
+              className={`group flex items-center gap-2 px-2 py-1.5 rounded-[var(--r-inset)] text-[13px] transition-colors cursor-pointer ${
+                isMainSelected
+                  ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-[var(--shadow-sm)] border border-[var(--border-subtle)]'
+                  : 'text-[var(--ink-primary)] font-medium hover:bg-[var(--bg-subtle)] border border-transparent'
+              }`}
             >
-              <Icon name="plus" size={14} />
-            </button>
-            <button
-              type="button"
-              data-testid="sidebar-new-thread-menu"
-              onClick={() => setNewMenuOpen((v) => !v)}
-              title="选择新建工作或私人对话"
-              className="p-1 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)]"
-            >
-              <Icon name="chevronDown" size={12} />
-            </button>
-            {newMenuOpen ? (
-              <div className="ut-pop origin-top-right absolute right-0 top-full mt-1 z-30 w-48 ut-card shadow-[var(--shadow-lg)] py-1 text-[13px]">
-                <button
-                  type="button"
-                  data-testid="new-thread-work"
-                  onClick={() => {
-                    setNewMenuOpen(false)
-                    onNewThread('work')
-                    onDismissPeek()
-                  }}
-                  className="w-full px-3 py-2 text-left flex items-center justify-between hover:bg-[var(--bg-subtle)] text-[var(--ink-primary)]"
-                >
-                  <span>新建工作对话</span>
-                  <span className="font-mono text-xs text-[var(--ink-tertiary)]">⌘N</span>
-                </button>
-                <button
-                  type="button"
-                  data-testid="new-thread-personal"
-                  onClick={() => {
-                    setNewMenuOpen(false)
-                    onNewThread('personal')
-                    onDismissPeek()
-                  }}
-                  className="w-full px-3 py-2 text-left flex items-center justify-between hover:bg-[var(--bg-subtle)] text-[var(--ink-primary)]"
-                >
-                  <span>新建私人对话</span>
-                  <span className="font-mono text-xs text-[var(--ink-tertiary)]">⌘⇧N</span>
-                </button>
-              </div>
+              <span
+                className={`w-5 h-5 rounded-[var(--r-micro)] inline-flex items-center justify-center shrink-0 transition-colors ${
+                  isMainSelected
+                    ? 'bg-[var(--accent)] text-[var(--accent-ink)]'
+                    : 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                }`}
+              >
+                <Icon name="sparkle" size={12} />
+              </span>
+              <span className="flex-1 min-w-0 truncate">{mainThread.displayTitle}</span>
+              {mainThread.statusLight === 'idle' ? (
+                <span className="px-1.5 py-[1px] rounded-[4px] bg-[var(--accent-soft)] text-[10.5px] font-medium text-[var(--accent)] leading-tight shrink-0">
+                  总控
+                </span>
+              ) : (
+                <StatusLightDot
+                  light={mainThread.statusLight}
+                  title={mainThread.statusTitle}
+                  testId={`thread-status-${mainThread.thread.id}`}
+                  unreadTestId={mainThread.unread ? `thread-unread-${mainThread.thread.id}` : undefined}
+                />
+              )}
+            </div>
+          ) : null}
+
+          <button
+            type="button"
+            data-testid="sidebar-waiting-entry"
+            aria-pressed={isWaitingSelected}
+            onClick={() => {
+              onOpenWaiting()
+              onDismissPeek()
+            }}
+            title="跨所有项目与后台 Agent 的统一阻塞队列"
+            className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-[var(--r-inset)] text-[13px] text-left transition-colors ${
+              isWaitingSelected
+                ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] font-medium shadow-[var(--shadow-sm)] border border-[var(--border-subtle)]'
+                : waitingCount > 0
+                  ? 'text-[var(--ink-primary)] font-medium hover:bg-[var(--bg-subtle)] border border-transparent'
+                  : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] border border-transparent'
+            }`}
+          >
+            <span className="w-5 h-5 inline-flex items-center justify-center shrink-0">
+              <StatusLightDot
+                light={waitingCount > 0 ? 'waiting' : 'idle'}
+                title={waitingCount > 0 ? `有 ${waitingCount} 项等你处理` : '暂无阻塞项'}
+                testId="sidebar-waiting-dot"
+                showIdleDot
+              />
+            </span>
+            <span className="flex-1 min-w-0 truncate">等你</span>
+            {waitingCount > 0 ? (
+              <span
+                data-testid="sidebar-waiting-badge"
+                className="px-1.5 py-[1px] rounded-[4px] bg-[var(--status-pending-bg)] text-[11px] font-medium text-[var(--status-warn)] ut-num leading-tight shrink-0"
+              >
+                {waitingCount} 项
+              </span>
+            ) : (
+              <span className="text-[11px] font-mono text-[var(--ink-tertiary)] shrink-0">清空</span>
+            )}
+          </button>
+        </section>
+      ) : null}
+
+      {/* Inline filter bar for Projects + Ungrouped */}
+      {pairing && (projectList.length > 0 || allThreads.length > 1 || tasks.length > 0) ? (
+        <div className="shrink-0 px-2.5 pt-2 pb-1">
+          <div className="flex items-center gap-1.5 px-2 py-1 rounded-[var(--r-micro)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/75 focus-within:border-[var(--accent)]">
+            <Icon name="search" size={12} className="text-[var(--ink-tertiary)] shrink-0" />
+            <input
+              type="text"
+              data-testid="sidebar-thread-search"
+              value={threadQuery}
+              onChange={(e) => setThreadQuery(e.target.value)}
+              placeholder="筛选项目、线程或 Agent…"
+              className="flex-1 min-w-0 bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:outline-none"
+            />
+            {threadQuery ? (
+              <button
+                type="button"
+                aria-label="清除筛选"
+                onClick={() => setThreadQuery('')}
+                className="text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]"
+              >
+                <Icon name="close" size={11} />
+              </button>
             ) : null}
           </div>
         </div>
+      ) : null}
 
-        {/* Compact Sidebar Filter + Group Mode Toggle */}
-        {pairing && (allThreads.length > 0 || tasks.length > 0) ? (
-          <div className="shrink-0 px-2.5 pb-1.5 flex items-center gap-1.5">
-            <div className="flex-1 min-w-0 flex items-center gap-1.5 px-2 py-1 rounded-[var(--r-micro)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70 focus-within:border-[var(--accent)]">
-              <Icon name="search" size={12} className="text-[var(--ink-tertiary)] shrink-0" />
-              <input
-                type="text"
-                data-testid="sidebar-thread-search"
-                value={threadQuery}
-                onChange={(e) => setThreadQuery(e.target.value)}
-                placeholder="筛选话题或任务…"
-                className="flex-1 min-w-0 bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-tertiary)] focus:outline-none"
-              />
-              {threadQuery ? (
+      {/* Scrollable workspace: BLOCK 2 (项目树) + BLOCK 3 (未归类) */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-2 py-1.5 flex flex-col gap-3">
+        {!pairing ? (
+          <div className="px-2.5 py-3 text-xs text-[var(--ink-tertiary)]">配对主节点后显示项目与对话</div>
+        ) : (
+          <>
+            {/* ── BLOCK 2: 项目树（Projects） ── */}
+            <section
+              data-testid="sidebar-projects-section"
+              aria-label="项目"
+              className="flex flex-col gap-0.5"
+            >
+              <div className="px-2 pb-0.5 flex items-center justify-between gap-1">
+                <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
+                  项目{model.counts.activeProjects > 0 ? ` · ${model.counts.activeProjects}` : ''}
+                </span>
                 <button
                   type="button"
-                  aria-label="清除筛选"
-                  onClick={() => setThreadQuery('')}
-                  className="text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)]"
+                  data-testid="sidebar-new-project-btn"
+                  onClick={() => {
+                    onCreateProject()
+                    onDismissPeek()
+                  }}
+                  title="新建项目"
+                  aria-label="新建项目"
+                  className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
                 >
-                  <Icon name="close" size={11} />
+                  <Icon name="plus" size={13} />
                 </button>
-              ) : null}
-            </div>
-            <button
-              type="button"
-              data-testid="toggle-group-by-matter"
-              aria-pressed={groupByMatter}
-              onClick={() => setGroupByMatter((v) => !v)}
-              title={groupByMatter ? '当前按主线（Project）分组，点击切回按时间' : '当前按时间排序，点击按主线（Project）分组'}
-              className={`shrink-0 px-2 py-1 rounded-[var(--r-micro)] border text-xs transition-colors ${
-                groupByMatter
-                  ? 'border-[var(--accent)]/40 bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
-                  : 'border-[var(--border-subtle)] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-              }`}
-            >
-              {groupByMatter ? '按主线' : '按时间'}
-            </button>
-          </div>
-        ) : null}
+              </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-2 flex flex-col gap-0.5">
-          {!pairing ? (
-            <div className="px-2.5 py-3 text-xs text-[var(--ink-tertiary)]">配对主节点后显示对话列表</div>
-          ) : !hasAnyTopics ? (
-            <div className="px-2.5 py-2.5 text-xs text-[var(--ink-tertiary)]">
-              {threadQuery ? '没有匹配的话题' : '暂无话题，点击上方 + 新建讨论'}
-            </div>
-          ) : (
-            <>
-              {groupByMatter ? (
-                groupedTopics.groups.length > 0 ? (
-                  <>
-                    {groupedTopics.pinned.map((rec) => renderTopicRow(rec.meta, false))}
-                    {groupedTopics.groups.map((g) => {
-                      const collapsed = Boolean(collapsedGroups[g.key])
-                      const isActiveMatter = activeTab === 'work' && activeMatterId === String(g.matterId)
-                      return (
-                        <div key={g.key} className="mt-1">
-                          <div
-                            className={`group flex items-center gap-0.5 px-1 py-0.5 rounded-[var(--r-micro)] border-l-2 transition-colors ${
-                              isActiveMatter
-                                ? 'border-l-[var(--accent)] bg-[var(--accent-soft)]/55 text-[var(--accent)]'
-                                : 'border-l-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-subtle)]/70'
-                            }`}
-                          >
-                            <button
-                              type="button"
-                              data-testid={`matter-group-collapse-${g.matterId}`}
-                              aria-label={collapsed ? `展开 ${g.label}` : `折叠 ${g.label}`}
-                              aria-expanded={!collapsed}
-                              onClick={() => setCollapsedGroups((prev) => ({ ...prev, [g.key]: !prev[g.key] }))}
-                              className="p-1 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] shrink-0"
-                            >
-                              <Icon name={collapsed ? 'chevron' : 'chevronDown'} size={10} />
-                            </button>
-                            <button
-                              type="button"
-                              data-testid={`matter-group-open-${g.matterId}`}
-                              title={`打开主线：${g.label}`}
-                              onClick={() => {
-                                onOpenMatter?.(String(g.matterId))
-                                onDismissPeek()
-                              }}
-                              className={`flex-1 min-w-0 py-0.5 text-left text-xs font-medium truncate transition-colors ${
-                                isActiveMatter
-                                  ? 'text-[var(--accent)]'
-                                  : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]'
-                              }`}
-                            >
-                              {g.label}
-                            </button>
-                            <span className="text-[11px] text-[var(--ink-tertiary)] font-mono ut-num px-1 shrink-0">
-                              {g.items.length}
-                            </span>
-                            <button
-                              type="button"
-                              data-testid={`matter-group-new-thread-${g.matterId}`}
-                              title={`在「${g.label}」下新建对话`}
-                              aria-label={`在 ${g.label} 下新建对话`}
-                              onClick={(e) => {
-                                e.stopPropagation()
-                                onNewThread({ matterId: g.matterId, domain: g.domain })
-                                onDismissPeek()
-                              }}
-                              className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--accent)] hover:bg-[var(--bg-surface)] transition-opacity shrink-0"
-                            >
-                              <Icon name="plus" size={11} />
-                            </button>
-                          </div>
-                          {!collapsed ? (
-                            <div className="mt-0.5 flex flex-col gap-0.5 pl-1.5">
-                              {g.items.map((rec) => renderTopicRow(rec.meta, false, g.matterId))}
-                            </div>
-                          ) : null}
-                        </div>
-                      )
-                    })}
-                    {groupedTopics.ungrouped.length > 0 ? (
-                      <div className="mt-1">
-                        <button
-                          type="button"
-                          onClick={() => setCollapsedGroups((prev) => ({ ...prev, ungrouped: !prev.ungrouped }))}
-                          className="w-full px-2 py-1 flex items-center gap-1.5 text-xs text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] transition-colors"
-                        >
-                          <Icon name={collapsedGroups.ungrouped ? 'chevron' : 'chevronDown'} size={10} className="shrink-0" />
-                          <span className="truncate flex-1 text-left">日常话题</span>
-                          <span className="text-[11px] font-mono ut-num">{groupedTopics.ungrouped.length}</span>
-                        </button>
-                        {!collapsedGroups.ungrouped ? (
-                          <div className="flex flex-col gap-0.5 pl-1.5">
-                            {groupedTopics.ungrouped.map((rec) => renderTopicRow(rec.meta, false))}
-                          </div>
-                        ) : null}
-                      </div>
-                    ) : null}
-                  </>
+              {model.projects.length === 0 ? (
+                threadQuery ? (
+                  <div className="px-2 py-1.5 text-xs text-[var(--ink-tertiary)]">没有匹配的项目</div>
                 ) : (
-                  <>
-                    <div
-                      data-testid="sidebar-matter-group-empty-hint"
-                      className="px-2 py-1 text-xs text-[var(--ink-tertiary)]"
-                    >
-                      暂无归属主线的对话，可在办事视图发起，或在对话顶部挂到主线
-                    </div>
-                    {partition.topicThreads.map((item) => renderTopicRow(item, false))}
-                  </>
-                )
-              ) : (
-                partition.topicThreads.map((item) => renderTopicRow(item, false))
-              )}
-
-              {partition.archivedThreads.length > 0 ? (
-                <div className="mt-2 pt-1.5 border-t border-[var(--border-subtle)]/70">
                   <button
                     type="button"
-                    data-testid="toggle-archived-threads"
-                    onClick={() => setShowArchived((v) => !v)}
+                    data-testid="sidebar-empty-new-project"
+                    onClick={() => {
+                      onCreateProject()
+                      onDismissPeek()
+                    }}
+                    className="w-full px-2.5 py-2 rounded-[var(--r-inset)] border border-dashed border-[var(--border-strong)] text-left flex items-center gap-2 text-xs text-[var(--ink-secondary)] hover:text-[var(--accent)] hover:border-[var(--accent)]/50 hover:bg-[var(--accent-soft)]/35 transition-colors"
+                  >
+                    <Icon name="folderPlus" size={13} className="shrink-0" />
+                    <span className="truncate">新建项目，把讨论与 Agent 收在一起</span>
+                  </button>
+                )
+              ) : (
+                model.projects.map((node) => renderProjectNode(node))
+              )}
+
+              {model.archivedProjects.length > 0 ? (
+                <div className="mt-1">
+                  <button
+                    type="button"
+                    data-testid="toggle-archived-projects"
+                    aria-expanded={showArchivedProjects}
+                    onClick={() => setShowArchivedProjects((v) => !v)}
                     className="w-full px-2 py-1 flex items-center gap-1.5 text-xs text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] transition-colors"
                   >
-                    <Icon name={showArchived ? 'chevronDown' : 'chevron'} size={10} />
-                    <span>已归置（{partition.archivedThreads.length}）</span>
+                    <Icon name={showArchivedProjects ? 'chevronDown' : 'chevron'} size={10} />
+                    <span>已归档项目（{model.archivedProjects.length}）</span>
                   </button>
-                  {showArchived ? (
-                    <div className="mt-0.5 flex flex-col gap-0.5">
-                      {partition.archivedThreads.map((item) => renderTopicRow(item, true))}
+                  {showArchivedProjects ? (
+                    <div className="mt-0.5 flex flex-col gap-0.5 pl-2">
+                      {model.archivedProjects.map((p) => (
+                        <div
+                          key={p.id}
+                          data-testid={`archived-project-row-${p.id}`}
+                          className="flex items-center justify-between gap-2 px-2 py-1 rounded-[var(--r-inset)] text-xs text-[var(--ink-tertiary)] hover:bg-[var(--bg-subtle)]"
+                        >
+                          <span className="truncate">{p.name}</span>
+                          <button
+                            type="button"
+                            data-testid={`restore-project-${p.id}`}
+                            onClick={() => void handleRestoreProject(p)}
+                            className="text-xs text-[var(--accent)] hover:underline shrink-0"
+                          >
+                            恢复
+                          </button>
+                        </div>
+                      ))}
                     </div>
                   ) : null}
                 </div>
               ) : null}
-            </>
-          )}
-        </div>
-      </section>
+            </section>
 
-      {/* ── SECTION 3: 干活线程（独立折叠区，参考 Cindy/Orca） ── */}
-      {pairing && visibility.showTasks ? (
-        <section
-          data-testid="sidebar-tasks-section"
-          aria-label="干活线程"
-          className="shrink-0 max-h-[26%] border-t border-[var(--border-subtle)] flex flex-col"
-        >
-          <button
-            type="button"
-            data-testid="sidebar-tasks-toggle"
-            aria-expanded={!tasksCollapsed}
-            onClick={() => setTasksCollapsed((v) => !v)}
-            className="shrink-0 w-full px-3 py-1.5 flex items-center gap-1.5 text-xs text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] transition-colors"
-          >
-            <Icon name={tasksCollapsed ? 'chevron' : 'chevronDown'} size={10} className="shrink-0" />
-            <span className="font-medium">干活线程</span>
-            <span className="ml-auto flex items-center gap-1 shrink-0">
-              {partition.counts.waitingTasks > 0 ? (
-                <span className="px-1.5 py-0.5 rounded-full text-[10.5px] font-medium ut-num bg-[var(--status-pending-bg)] text-[var(--status-warn)]">
-                  等你 {partition.counts.waitingTasks}
+            {/* ── BLOCK 3: 未归类（临时对话、零散飞书线程、未归属项目的后台 Agent） ── */}
+            <section
+              data-testid="sidebar-ungrouped-section"
+              aria-label="未归类"
+              className="pt-2 border-t border-[var(--border-subtle)] flex flex-col gap-0.5"
+            >
+              <div className="px-2 pb-0.5 flex items-center justify-between gap-1">
+                <span className="text-[11px] font-medium text-[var(--ink-tertiary)]">
+                  未归类{model.ungrouped.length > 0 ? ` · ${model.ungrouped.length}` : ''}
                 </span>
-              ) : null}
-              {partition.counts.errorTasks > 0 ? (
-                <span className="px-1.5 py-0.5 rounded-full text-[10.5px] font-medium ut-num bg-[var(--status-danger-bg)] text-[var(--status-danger)]">
-                  失败 {partition.counts.errorTasks}
-                </span>
-              ) : null}
-              {partition.counts.runningTasks > 0 ? (
-                <span className="px-1.5 py-0.5 rounded-full text-[10.5px] font-medium ut-num bg-[var(--status-online-bg)] text-[var(--status-ok)]">
-                  {partition.counts.runningTasks} 运行
-                </span>
-              ) : null}
-              {partition.counts.waitingTasks === 0 &&
-              partition.counts.runningTasks === 0 &&
-              partition.counts.errorTasks === 0 &&
-              partition.completedTasks.length > 0 ? (
-                <span className="text-[11px] font-mono ut-num text-[var(--ink-tertiary)]">
-                  {partition.completedTasks.length}
-                </span>
-              ) : null}
-            </span>
-          </button>
+                <div ref={newMenuRef} className="relative flex items-center gap-0.5">
+                  <button
+                    type="button"
+                    data-testid="sidebar-new-thread"
+                    onClick={() => {
+                      onNewThread('work')
+                      onDismissPeek()
+                    }}
+                    title="新建临时工作对话 (⌘N)"
+                    aria-label="新建临时对话"
+                    className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)]"
+                  >
+                    <Icon name="plus" size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="sidebar-new-thread-menu"
+                    onClick={() => setNewMenuOpen((v) => !v)}
+                    title="选择新建工作或私人对话"
+                    aria-label="更多新建对话选项"
+                    className="p-0.5 rounded-[var(--r-micro)] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)]"
+                  >
+                    <Icon name="chevronDown" size={11} />
+                  </button>
+                  {newMenuOpen ? (
+                    <div className="ut-pop origin-top-right absolute right-0 top-full mt-1 z-30 w-48 ut-card shadow-[var(--shadow-lg)] py-1 text-[13px]">
+                      <button
+                        type="button"
+                        data-testid="new-thread-work"
+                        onClick={() => {
+                          setNewMenuOpen(false)
+                          onNewThread('work')
+                          onDismissPeek()
+                        }}
+                        className="w-full px-3 py-2 text-left flex items-center justify-between hover:bg-[var(--bg-subtle)] text-[var(--ink-primary)]"
+                      >
+                        <span>新建工作对话</span>
+                        <span className="font-mono text-xs text-[var(--ink-tertiary)]">⌘N</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="new-thread-personal"
+                        onClick={() => {
+                          setNewMenuOpen(false)
+                          onNewThread('personal')
+                          onDismissPeek()
+                        }}
+                        className="w-full px-3 py-2 text-left flex items-center justify-between hover:bg-[var(--bg-subtle)] text-[var(--ink-primary)]"
+                      >
+                        <span>新建私人对话</span>
+                        <span className="font-mono text-xs text-[var(--ink-tertiary)]">⌘⇧N</span>
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
 
-          {!tasksCollapsed ? (
-            <div className="flex-1 min-h-0 overflow-y-auto px-2 pb-2 flex flex-col gap-0.5">
               {settleStorageWarning ? (
                 <div className="px-2 py-1 rounded-[var(--r-micro)] bg-[var(--status-pending-bg)] text-[11px] text-[var(--status-warn)] flex items-center justify-between gap-1">
                   <span className="truncate">{settleStorageWarning}</span>
@@ -1360,16 +1263,18 @@ export function WorkbenchSidebar({
                 </div>
               ) : null}
 
-              {!hasAnyTasks ? (
-                <div className="px-2 py-1 text-xs text-[var(--ink-tertiary)]">
-                  {threadQuery ? '没有匹配的后台任务' : '暂无后台干活线程'}
+              {model.ungrouped.length === 0 &&
+              model.ungroupedCompletedTasks.length === 0 &&
+              model.ungroupedArchivedThreads.length === 0 ? (
+                <div className="px-2 py-1.5 text-xs text-[var(--ink-tertiary)]">
+                  {threadQuery ? '没有匹配的未归类线程' : '暂无未归类对话'}
                 </div>
               ) : (
                 <>
-                  {partition.activeTasks.map((item) => renderTaskRow(item))}
+                  {model.ungrouped.map((entry) => renderEntryRow(entry))}
 
-                  {partition.completedTasks.length > 0 ? (
-                    <div className={partition.activeTasks.length > 0 ? 'mt-1 pt-1 border-t border-[var(--border-subtle)]/70' : ''}>
+                  {model.ungroupedCompletedTasks.length > 0 ? (
+                    <div className={model.ungrouped.length > 0 ? 'mt-1 pt-1 border-t border-[var(--border-subtle)]/70' : ''}>
                       <button
                         type="button"
                         data-testid="toggle-completed-tasks"
@@ -1378,29 +1283,49 @@ export function WorkbenchSidebar({
                         className="w-full px-2 py-1 flex items-center gap-1.5 text-xs text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] transition-colors"
                       >
                         <Icon name={showCompletedTasks ? 'chevronDown' : 'chevron'} size={10} />
-                        <span>已完成（{partition.completedTasks.length}）</span>
-                        {partition.counts.unreadCompletedTasks > 0 ? (
+                        <span>已完成任务（{model.ungroupedCompletedTasks.length}）</span>
+                        {model.counts.unreadCompletedTasks > 0 ? (
                           <span
-                            title={`${partition.counts.unreadCompletedTasks} 项已完成任务未读`}
+                            title={`${model.counts.unreadCompletedTasks} 项已完成任务未读`}
                             className="ml-auto w-1.5 h-1.5 rounded-full bg-[var(--accent)] shrink-0"
                           />
                         ) : null}
                       </button>
                       {showCompletedTasks ? (
                         <div className="mt-0.5 flex flex-col gap-0.5">
-                          {partition.completedTasks.map((item) => renderTaskRow(item))}
+                          {model.ungroupedCompletedTasks.map((entry) => renderEntryRow(entry))}
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {model.ungroupedArchivedThreads.length > 0 ? (
+                    <div className="mt-1 pt-1 border-t border-[var(--border-subtle)]/70">
+                      <button
+                        type="button"
+                        data-testid="toggle-archived-threads"
+                        aria-expanded={showArchived}
+                        onClick={() => setShowArchived((v) => !v)}
+                        className="w-full px-2 py-1 flex items-center gap-1.5 text-xs text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] transition-colors"
+                      >
+                        <Icon name={showArchived ? 'chevronDown' : 'chevron'} size={10} />
+                        <span>已归置（{model.ungroupedArchivedThreads.length}）</span>
+                      </button>
+                      {showArchived ? (
+                        <div className="mt-0.5 flex flex-col gap-0.5">
+                          {model.ungroupedArchivedThreads.map((entry) => renderEntryRow(entry))}
                         </div>
                       ) : null}
                     </div>
                   ) : null}
                 </>
               )}
-            </div>
-          ) : null}
-        </section>
-      ) : null}
+            </section>
+          </>
+        )}
+      </div>
 
-      {/* Footer: Local Always-On Service & Executor Strip + Settings */}
+      {/* Footer: Local Always-On Service Strip + Settings */}
       <div className="shrink-0 p-2 border-t border-[var(--border-subtle)] flex flex-col gap-1">
         {pairing && visibility.showServiceCard ? (
           <button
@@ -1471,7 +1396,7 @@ export function WorkbenchSidebar({
               onToggleWorkbenchMode()
               onDismissPeek()
             }}
-            title="切回专业工作台视图，展开专项幕僚、作战室与主节点状态"
+            title="切回专业工作台视图，展开主节点状态与检查器"
             className="w-full flex items-center justify-center gap-1.5 px-2 py-1 rounded-[var(--r-micro)] text-[11.5px] text-[var(--ink-tertiary)] hover:text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] transition-colors"
           >
             <Icon name="sliders" size={11} />

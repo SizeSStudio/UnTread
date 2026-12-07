@@ -428,14 +428,16 @@ describe('Wave 3 UI integration, security & PD-02 hygiene contracts', () => {
     assert.ok(inspectorSrc.includes('<WorkspaceFilesPane'))
 
     const sidebarSrc = sources.get('shell/workbench/WorkbenchSidebar.tsx')!
-    assert.ok(sidebarSrc.includes('data-testid="sidebar-rooms-section"'))
-    assert.ok(sidebarSrc.includes('协作作战室'))
-    assert.ok(sidebarSrc.includes('新建作战室'))
+    // PD-08 M2: sidebar removes War Rooms / Specialists / Background Tasks standalone drawers in favor of 3 blocks
+    assert.equal(sidebarSrc.includes('data-testid="sidebar-rooms-section"'), false)
+    assert.ok(sidebarSrc.includes('data-testid="sidebar-core-section"'))
+    assert.ok(sidebarSrc.includes('data-testid="sidebar-projects-section"'))
+    assert.ok(sidebarSrc.includes('data-testid="sidebar-ungrouped-section"'))
 
     const shellSrc = sources.get('shell/WorkbenchShell.tsx')!
-    assert.ok(shellSrc.includes('/api/v1/rooms'))
-    assert.ok(shellSrc.includes('<WarRoomView'))
-    assert.ok(shellSrc.includes('<CreateRoomModal'))
+    assert.ok(shellSrc.includes('/api/v1/projects'))
+    assert.ok(shellSrc.includes('<ProjectModal'))
+    assert.ok(shellSrc.includes('<NewProjectThreadModal'))
     assert.ok(shellSrc.includes('<WaitingTriageModal'))
     assert.ok(shellSrc.includes('<ReconnectingBanner'))
   })
