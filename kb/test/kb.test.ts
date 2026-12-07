@@ -746,6 +746,9 @@ describe("online.ts env allowlist isolation & non-blocking async execution (ARCH
         assert.equal(res.applied, 1);
       }
       deleteArtifactAndChunks(db, "art:fts5:test:0");
+      // Verify connection-level last_insert_rowid() stays JS-safe after FTS5 deletes
+      const lr = db.prepare("SELECT last_insert_rowid() AS id").get() as { id: number };
+      assert.equal(Number.isSafeInteger(lr.id), true);
       const remaining = db.prepare("SELECT count(*) AS c FROM artifacts WHERE id = 'art:fts5:test:0'").get() as { c: number };
       assert.equal(remaining.c, 0);
     } finally {
