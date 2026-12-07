@@ -24,10 +24,12 @@ import {
   openKb,
   recoverDb,
   releaseIngestLease,
+  renewIngestLease,
   runIngest,
   runPostIngestMaintenance,
   searchKb,
   SQLITE_READONLY_RECOVERY,
+  startLocalWatchers,
   WAL_JOURNAL_SIZE_LIMIT_BYTES,
   withReadOnlyDb,
 } from "../src/index.ts";
@@ -104,6 +106,10 @@ describe("W0-C.1: SQLite ingest_lease CAS lock, contention, dead-PID reclaim & S
       assert.equal(a3.acquired, true);
       if (!a3.acquired) throw new Error("unreachable");
       assert.equal(a3.lease.epoch, 2);
+
+      // Renewing succeeds for current owner and fails for preempted holder
+      assert.equal(renewIngestLease(db, a3.lease, 10_000, now + 15_500), true);
+      assert.equal(renewIngestLease(db, a1.lease, 10_000, now + 15_500), false);
 
       // Zero-TOCTOU release: stale holder run_1 (epoch 1) CANNOT delete run_3's lock (epoch 2)
       assert.equal(releaseIngestLease(db, a1.lease), false);
@@ -275,6 +281,56 @@ describe("W0-C.1: SQLite ingest_lease CAS lock, contention, dead-PID reclaim & S
       w2.close();
     }
   });
+
+  it("skips Phase 3 wiki-view, meta overwrite, and maintenance cleanly if lease is preempted after Phase 2", async () => {
+    const root = makeTempDir("kb-phase3-lease-");
+    const { cfgPath, cfg, docsDir } = makeConfig(root);
+    writeFileSync(join(docsDir, "doc.md"), "# Doc\nPHASE3_LEASE_GUARD_TOKEN\n", "utf8");
+
+    const opened = openKb(cfgPath);
+    try {
+      // Seed an expired orphan parse_cache row that Phase 3 maintenance would prune if it ran
+      const oldTs = Date.now() - 20 * 86_400_000;
+      opened.db
+        .prepare(
+          "INSERT OR REPLACE INTO parse_cache(uri, mtime, bytes, text, text_gz, headings_json, parse_status, parse_note, cached_at) VALUES (?, 1, 10, '', NULL, '[]', 'ok', '', ?)",
+        )
+        .run("/tmp/fictional/phase3-orphan.pdf", oldTs);
+
+      // Simulate another writer preempting the lease right as Phase 2 writes last_stats before Phase 3 begins
+      opened.db.exec(`
+        CREATE TEMP TRIGGER preempt_after_phase2
+        AFTER INSERT ON meta
+        WHEN NEW.key = 'last_stats'
+        BEGIN
+          UPDATE ingest_lease
+          SET owner_run_id = 'run_preempt_other', epoch = epoch + 1, lease_until = lease_until + 60000
+          WHERE id = 1;
+        END;
+      `);
+
+      const stats = await runIngest(opened.db, opened.cfg, opened.kbRoot, {
+        skipOnline: true,
+        enableLegacyWikiView: true,
+      });
+
+      assert.equal(stats.artifacts, 1);
+      assert.equal(stats.wikiViewCommit, "pending", "Phase 3 must skip wiki-view when lease was preempted");
+      assert.equal(existsSync(cfg.wikiViewDir!), false, "wiki-view directory must not be written without lease");
+
+      const cacheStillThere = opened.db
+        .prepare("SELECT uri FROM parse_cache WHERE uri = ?")
+        .get("/tmp/fictional/phase3-orphan.pdf") as { uri: string } | undefined;
+      assert.ok(cacheStillThere, "Phase 3 maintenance must be skipped when lease was preempted");
+
+      const leaseRow = opened.db
+        .prepare("SELECT owner_run_id FROM ingest_lease WHERE id = 1")
+        .get() as { owner_run_id: string };
+      assert.equal(leaseRow.owner_run_id, "run_preempt_other", "finally must preserve preempting writer's lease");
+    } finally {
+      opened.close();
+    }
+  });
 });
 
 describe("W0-C.2: completedScopes fail-closed pruning, 30% mass-prune circuit breaker & atomic Phase 2", () => {
@@ -384,6 +440,63 @@ describe("W0-C.2: completedScopes fail-closed pruning, 30% mass-prune circuit br
       assert.equal(opened.db.isTransaction, false);
       assert.equal(st.officeParsed, 1);
       assert.equal(searchKb(opened.db, "ASYNC_BIN_BODY_991", { scope: "work_only" }).hits.length, 1);
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("preserves is_view: true online plugin views across normal and --skip-online ingests while cleaning non-online orphan views", async () => {
+    const root = makeTempDir("kb-online-views-");
+    const viewPlugin = join(root, "view-plugin.mjs");
+    writeFileSync(
+      viewPlugin,
+      `process.stdout.write(JSON.stringify({ id: "pulse-weekly-1", title: "Weekly Pulse View", domain: "work:main", sensitivity: "public_work", observer: "pulse-bot", summary: "ONLINE_IS_VIEW_PERSIST_881", is_view: true, ts: Date.now() }) + "\\n");\n`,
+      "utf8",
+    );
+    const { cfgPath, docsDir } = makeConfig(root, {
+      onlineSources: [{ id: "pulse", name: "Pulse", script: viewPlugin, enabled: true, timeoutMs: 5000 }],
+    });
+    writeFileSync(join(docsDir, "local.md"), "# Local\nLOCAL_DOC_WITH_ONLINE_VIEW\n", "utf8");
+
+    const opened = openKb(cfgPath);
+    try {
+      // Run 1: normal ingest writes the is_view: true online view (with source_artifact = art:online:pulse-weekly-1, no artifacts row)
+      const s1 = await runIngest(opened.db, opened.cfg, opened.kbRoot);
+      assert.equal(s1.artifacts, 1);
+      const artRow = opened.db
+        .prepare("SELECT id FROM artifacts WHERE id = 'art:online:pulse-weekly-1'")
+        .get() as { id: string } | undefined;
+      assert.equal(artRow, undefined, "is_view online items do not create artifacts rows");
+
+      const getOnlineView = () =>
+        opened.db
+          .prepare("SELECT view_key, topic, text, source_artifact FROM views WHERE view_key = 'online:pulse-weekly-1'")
+          .get() as { view_key: string; topic: string; text: string; source_artifact: string } | undefined;
+
+      const v1 = getOnlineView();
+      assert.ok(v1, "is_view online view must survive normal ingest finalize orphan cleanup");
+      assert.equal(v1.source_artifact, "art:online:pulse-weekly-1");
+      assert.equal(v1.topic, "Weekly Pulse View");
+      assert.equal(v1.text, "ONLINE_IS_VIEW_PERSIST_881");
+
+      // Seed a non-online orphan view whose source_artifact does not exist -> must still be pruned
+      opened.db
+        .prepare(
+          "INSERT INTO views(view_key, domain, entity_id, observer, topic, text, source_artifact, sensitivity) VALUES ('orphan:gone', 'work:main', NULL, 'test', 'Orphan', 'stale', 'art:doc:vanished', 'public_work')",
+        )
+        .run();
+
+      // Run 2: second normal ingest keeps the is_view online view and cleans the non-online orphan view
+      await runIngest(opened.db, opened.cfg, opened.kbRoot);
+      assert.ok(getOnlineView(), "is_view online view must persist across repeated normal ingests");
+      const orphanRow = opened.db.prepare("SELECT view_key FROM views WHERE view_key = 'orphan:gone'").get();
+      assert.equal(orphanRow, undefined, "non-online orphan view must still be cleaned up");
+
+      // Run 3: --skip-online ingest MUST also keep the is_view online view intact
+      await runIngest(opened.db, opened.cfg, opened.kbRoot, { skipOnline: true });
+      const v3 = getOnlineView();
+      assert.ok(v3, "is_view online view must persist across --skip-online ingests");
+      assert.equal(v3.text, "ONLINE_IS_VIEW_PERSIST_881");
     } finally {
       opened.close();
     }
@@ -533,6 +646,84 @@ describe("W0-C.3: Short-lived RO readers, WAL 64 MiB limit, compact/recover CLI 
     const rec2 = recoverDb(cfg.dbPath);
     assert.equal(rec2.quickCheck, "ok");
     assert.equal(rec2.walBytesAfter, 0);
+  });
+
+  it("watcher catches openDb failures without unhandled rejection, resets running state, and recovers on subsequent change", async () => {
+    const root = makeTempDir("kb-watch-opendb-err-");
+    const { cfg, docsDir } = makeConfig(root, { watchDirs: [join(root, "docs")] });
+
+    // Place a directory at cfg.dbPath so real openDb(cfg.dbPath) throws immediately (SQLITE_CANTOPEN)
+    mkdirSync(cfg.dbPath, { recursive: true });
+
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    let firstErrorSeen!: () => void;
+    const firstErrorP = new Promise<void>((r) => {
+      firstErrorSeen = r;
+    });
+    const origConsoleError = console.error;
+    console.error = (...args: unknown[]) => {
+      if (String(args[0] ?? "").includes("[watch] sync error:")) {
+        firstErrorSeen();
+      }
+      origConsoleError(...args);
+    };
+
+    let recoveredSync!: (summary: string) => void;
+    const recoveredSyncP = new Promise<string>((r) => {
+      recoveredSync = r;
+    });
+
+    const watcher = startLocalWatchers(
+      cfg.dbPath,
+      cfg,
+      root,
+      undefined,
+      undefined,
+      (summary) => recoveredSync(summary),
+      { debounceMs: 25 },
+    );
+
+    try {
+      assert.equal(watcher.watchedCount, 1);
+
+      // Trigger #1: openDb throws -> must be caught inside try/catch, zero unhandledRejection, running resets to false
+      writeFileSync(join(docsDir, "first.md"), "# First\nWATCH_OPENDB_FIRST_1\n", "utf8");
+      await Promise.race([
+        firstErrorP,
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("watcher did not catch openDb error")), 4000)),
+      ]);
+      // Allow any microtasks to settle so an unhandledRejection would surface immediately
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(unhandled.length, 0, `unexpected unhandledRejection: ${String(unhandled[0])}`);
+
+      // Unblock cfg.dbPath so openDb succeeds on next file event
+      rmSync(cfg.dbPath, { recursive: true, force: true });
+
+      // Trigger #2: must NOT be deadlocked with running=true; opens DB cleanly and indexes both files
+      writeFileSync(join(docsDir, "second.md"), "# Second\nWATCH_OPENDB_SECOND_2\n", "utf8");
+      const summary = await Promise.race([
+        recoveredSyncP,
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("watcher stayed deadlocked after openDb error")), 4000)),
+      ]);
+      assert.match(summary, /2 arts/);
+      assert.equal(unhandled.length, 0);
+
+      const hits = withReadOnlyDb(cfg.dbPath, (db) => ({
+        first: searchKb(db, "WATCH_OPENDB_FIRST_1", { scope: "work_only" }).hits.length,
+        second: searchKb(db, "WATCH_OPENDB_SECOND_2", { scope: "work_only" }).hits.length,
+      }));
+      assert.equal(hits.first, 1);
+      assert.equal(hits.second, 1);
+    } finally {
+      watcher.close();
+      console.error = origConsoleError;
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });
 
@@ -726,11 +917,56 @@ describe("W0-C.5: Capped retryOcr backoff & collision-free Codex session IDs", (
       assert.equal(new Set(evs.map((e) => e.event_key)).size, 3);
       assert.equal(st.artifacts, 3);
 
-      // Incremental Run 2 skips all 3 cleanly with 0 pruning
+      // Mark one Codex session private_self, then run incremental Run 2 -> skips all 3 AND preserves private_self!
+      const privateSessionId = arts[0]!.id;
+      opened.db.prepare("UPDATE artifacts SET sensitivity = 'private_self' WHERE id = ?").run(privateSessionId);
+
       const st2 = await runIngest(opened.db, opened.cfg, opened.kbRoot, { skipOnline: true });
       assert.equal(st2.incrementalSkipped, 3);
       assert.equal(st2.prunedVanished, 0);
       assert.equal(st2.artifacts, 3);
+
+      const sensAfter = (
+        opened.db.prepare("SELECT sensitivity FROM artifacts WHERE id = ?").get(privateSessionId) as { sensitivity: string }
+      ).sensitivity;
+      assert.equal(sensAfter, "private_self", "incremental session touchSeen must preserve private_self sensitivity");
+    } finally {
+      opened.close();
+    }
+  });
+
+  it("preserves private_self sensitivity on incremental repo-card touchSeen", async () => {
+    const root = makeTempDir("kb-repo-sens-");
+    const repoRoot = join(root, "repos");
+    const sampleRepo = join(repoRoot, "alpha-repo");
+    mkdirSync(sampleRepo, { recursive: true });
+    writeFileSync(join(sampleRepo, "README.md"), "# Alpha Repo\nREPO_SENS_PRESERVE_TEST\n", "utf8");
+
+    const { cfgPath } = makeConfig(root, {
+      wikiMounts: [],
+      repoRoots: [{ path: repoRoot, domain: "work:main", org: "TestOrg" }],
+    });
+
+    const opened = openKb(cfgPath);
+    try {
+      const s1 = await runIngest(opened.db, opened.cfg, opened.kbRoot, { skipOnline: true });
+      assert.ok(s1.reposDiscovered >= 1);
+
+      const cardRow = opened.db
+        .prepare("SELECT id, sensitivity FROM artifacts WHERE kind = 'repo_card' LIMIT 1")
+        .get() as { id: string; sensitivity: string } | undefined;
+      assert.ok(cardRow, "expected repo_card artifact");
+      assert.equal(cardRow.sensitivity, "public_work");
+
+      // Elevate repo card to private_self and confirm incremental touchSeen preserves it
+      opened.db.prepare("UPDATE artifacts SET sensitivity = 'private_self' WHERE id = ?").run(cardRow.id);
+      const s2 = await runIngest(opened.db, opened.cfg, opened.kbRoot, { skipOnline: true });
+      assert.ok(s2.incrementalSkipped >= 1);
+
+      const cardAfter = opened.db
+        .prepare("SELECT sensitivity FROM artifacts WHERE id = ?")
+        .get(cardRow.id) as { sensitivity: string };
+      assert.equal(cardAfter.sensitivity, "private_self", "incremental repo_card touchSeen must preserve private_self");
     } finally {
       opened.close();
     }

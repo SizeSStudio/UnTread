@@ -362,21 +362,26 @@ export function openDb(dbPath: string, opts?: { readOnly?: boolean }): DatabaseS
     mkdirSync(dirname(dbPath), { recursive: true });
   }
   const db = new DatabaseSync(dbPath);
-  db.exec("PRAGMA busy_timeout = 15000;");
-  if (dbPath !== ":memory:") {
-    try {
-      const pc = Number((db.prepare("PRAGMA page_count").get() as { page_count?: number } | undefined)?.page_count ?? 0);
-      if (pc === 0) db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
-    } catch {
-      // ignore on older or busy DBs; compactDb will switch auto_vacuum on VACUUM
+  try {
+    db.exec("PRAGMA busy_timeout = 15000;");
+    if (dbPath !== ":memory:") {
+      try {
+        const pc = Number((db.prepare("PRAGMA page_count").get() as { page_count?: number } | undefined)?.page_count ?? 0);
+        if (pc === 0) db.exec("PRAGMA auto_vacuum = INCREMENTAL;");
+      } catch {
+        // ignore on older or busy DBs; compactDb will switch auto_vacuum on VACUUM
+      }
+      db.exec("PRAGMA journal_mode = WAL;");
+      db.exec("PRAGMA synchronous = NORMAL;");
+      db.exec(`PRAGMA journal_size_limit = ${WAL_JOURNAL_SIZE_LIMIT_BYTES};`);
+      db.exec("PRAGMA wal_autocheckpoint = 1000;");
     }
-    db.exec("PRAGMA journal_mode = WAL;");
-    db.exec("PRAGMA synchronous = NORMAL;");
-    db.exec(`PRAGMA journal_size_limit = ${WAL_JOURNAL_SIZE_LIMIT_BYTES};`);
-    db.exec("PRAGMA wal_autocheckpoint = 1000;");
+    initSchema(db);
+    return db;
+  } catch (err) {
+    try { db.close(); } catch { /* ignore */ }
+    throw err;
   }
-  initSchema(db);
-  return db;
 }
 
 export function initSchema(db: DatabaseSync): void {

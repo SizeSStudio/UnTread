@@ -381,7 +381,11 @@ export function applyDiscoveredRepos(ctx: IngestContext, discovered: DiscoveredR
       prevCard.bytes === Buffer.byteLength(cardText) &&
       prevCard.domain === domain
     ) {
-      touchSeen.run(runId, entityId, domain, domainDefaultSensitivity(domain), cardId);
+      const nextSens =
+        prevCard.sensitivity === "private_self" || domain === "study:personal"
+          ? "private_self"
+          : domainDefaultSensitivity(domain);
+      touchSeen.run(runId, entityId, domain, nextSens, cardId);
       n.incrementalSkipped++;
     } else {
       upsertArtifactFull(ctx, {

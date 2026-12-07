@@ -206,7 +206,11 @@ export function applyDiscoveredSessions(
         const prev = existingById.get(aid);
         const digest = `# [antigravity] ${title}\n- 会话 ID: \`${cid}\` · 步数: ${r.step_count} · 更新: ${ts}\n- 工作区: ${ws}\n\n## 摘要预览\n${preview}`;
         if (!opts.forceReindex && prev && prev.mtime === ms && prev.domain === domain && prev.entity_id === entityId) {
-          touchSeen.run(runId, entityId, domain, domainDefaultSensitivity(domain), aid);
+          const nextSens =
+            prev.sensitivity === "private_self" || domain === "study:personal"
+              ? "private_self"
+              : domainDefaultSensitivity(domain);
+          touchSeen.run(runId, entityId, domain, nextSens, aid);
           n.incrementalSkipped++;
         } else {
           upsertArtifactFull(ctx, {
@@ -233,13 +237,12 @@ export function applyDiscoveredSessions(
     for (const s of src.jsonlSessions ?? []) {
       const prev = existingById.get(s.aid);
       if (s.unchanged && prev) {
-        touchSeen.run(
-          runId,
-          prev.entity_id,
-          prev.domain,
-          domainDefaultSensitivity(String(prev.domain || "study:personal")),
-          s.aid,
-        );
+        const prevDomain = String(prev.domain || "study:personal");
+        const nextSens =
+          prev.sensitivity === "private_self" || prevDomain === "study:personal"
+            ? "private_self"
+            : domainDefaultSensitivity(prevDomain);
+        touchSeen.run(runId, prev.entity_id, prev.domain, nextSens, s.aid);
         n.incrementalSkipped++;
         continue;
       }

@@ -148,7 +148,7 @@ export function pruneVanished(ctx: IngestContext): PruneVanishedResult {
     }
   }
 
-  // Clean orphaned claims/views whose source_artifact was deleted (preserves all human_locked claims and protected artifacts).
+  // Clean orphaned claims/views whose source_artifact was deleted (preserves human_locked claims and is_view online views).
   db.exec(`
     DELETE FROM claims
     WHERE human_locked = 0
@@ -156,6 +156,7 @@ export function pruneVanished(ctx: IngestContext): PruneVanishedResult {
       AND source_artifact NOT IN (SELECT id FROM artifacts);
     DELETE FROM views
     WHERE source_artifact IS NOT NULL
+      AND source_artifact NOT LIKE 'art:online:%'
       AND source_artifact NOT IN (SELECT id FROM artifacts);
   `);
 

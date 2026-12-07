@@ -65,9 +65,10 @@ export function startLocalWatchers(
     pendingRerun = false;
     const sample = [...changedFiles].slice(0, 3).join(", ");
     changedFiles.clear();
-    const ownedDb = typeof dbOrPath === "string" ? openDb(dbOrPath) : null;
-    const db = ownedDb ?? (dbOrPath as DatabaseSync);
+    let ownedDb: DatabaseSync | null = null;
     try {
+      ownedDb = typeof dbOrPath === "string" ? openDb(dbOrPath) : null;
+      const db = ownedDb ?? (dbOrPath as DatabaseSync);
       const st = await runSync(db, cfg, kbRoot, { skipOnline: true });
       if (!closed && tplPath && snapshotOut && existsSync(tplPath)) {
         await withDbWriteLock(db, () => exportStandaloneHtml(db, tplPath, snapshotOut, cfg));

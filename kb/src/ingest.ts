@@ -218,23 +218,59 @@ export function runIngest(
         }
       });
 
-      // Phase 3: Outside transaction — optional opt-in legacy wiki-view + WAL/FTS/parse_cache maintenance
+      // Phase 3: Outside transaction — optional opt-in legacy wiki-view + WAL/FTS/parse_cache maintenance.
+      // Re-verify & renew lease ownership before any post-commit write/maintenance so a slow Phase 2 or
+      // buildGitWikiView never clobbers another writer that reclaimed an expired lease.
+      let phase3LeaseHeld = true;
       const enableWikiView = opts.enableLegacyWikiView ?? cfg.enableLegacyWikiView ?? false;
       if (enableWikiView) {
         const wikiViewDir = cfg.wikiViewDir || join(dirname(cfg.dbPath), "wiki-view");
-        const viewRes = await withDbWriteLock(db, () => buildGitWikiView(db, wikiViewDir));
-        stats.wikiViewPages = viewRes.pagesWritten;
-        stats.wikiViewCommit = viewRes.commitSha;
-        await withDbWriteLock(db, () => {
-          db.prepare("INSERT OR REPLACE INTO meta(key, val) VALUES('last_stats', ?)").run(JSON.stringify(stats));
+        const viewRes = await withDbWriteLock(db, () => {
+          if (!renewIngestLease(db, lease, ttlMs)) {
+            phase3LeaseHeld = false;
+            return null;
+          }
+          return buildGitWikiView(db, wikiViewDir);
         });
+        if (viewRes) {
+          stats.wikiViewPages = viewRes.pagesWritten;
+          stats.wikiViewCommit = viewRes.commitSha;
+          await withDbWriteLock(db, () => {
+            const ownTx = !db.isTransaction;
+            if (ownTx) db.exec("BEGIN IMMEDIATE;");
+            try {
+              if (!renewIngestLease(db, lease, ttlMs)) {
+                if (ownTx && db.isTransaction) db.exec("ROLLBACK;");
+                phase3LeaseHeld = false;
+                return;
+              }
+              db.prepare("INSERT OR REPLACE INTO meta(key, val) VALUES('last_stats', ?)").run(JSON.stringify(stats));
+              if (ownTx && db.isTransaction) db.exec("COMMIT;");
+            } catch (err) {
+              if (ownTx && db.isTransaction) {
+                try { db.exec("ROLLBACK;"); } catch { /* ignore */ }
+              }
+              throw err;
+            }
+          });
+        }
       }
 
-      if (!opts.skipMaintenance) {
+      if (phase3LeaseHeld && !opts.skipMaintenance) {
         await withDbWriteLock(db, () => {
+          if (!renewIngestLease(db, lease, ttlMs)) {
+            phase3LeaseHeld = false;
+            return;
+          }
           if (opts.forceReindex) compactDb(db);
           else runPostIngestMaintenance(db);
         });
+      }
+
+      if (!phase3LeaseHeld) {
+        console.warn(
+          `[kb-ingest] lease lost before Phase 3 (run=${lease.runId}, epoch=${lease.epoch}); skipped post-commit writes/maintenance.`,
+        );
       }
 
       return stats;
