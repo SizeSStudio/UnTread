@@ -10,9 +10,9 @@
   <application>
     <!-- Health Connect shows why the app reads: the rationale screen is the app itself (Android 14+ alias) -->
     <activity-alias
-      android:name="app.sbot.bodyinput.PermissionsRationale"
+      android:name="${applicationId}.PermissionsRationale"
       android:exported="true"
-      android:targetActivity="app.sbot.client.MainActivity"
+      android:targetActivity="${applicationId}.MainActivity"
       android:permission="android.permission.START_VIEW_PERMISSION_USAGE">
       <intent-filter>
         <action android:name="android.intent.action.VIEW_PERMISSION_USAGE" />
