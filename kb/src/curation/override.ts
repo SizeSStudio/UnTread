@@ -6,6 +6,7 @@ import { domainDefaultSensitivity } from "../db.ts";
 import { sha256Short } from "../ingest/util.ts";
 import { getKbDocSummaryById } from "../query.ts";
 import type {
+  ClassificationSource,
   DocClass,
   InboxState,
   KbConfig,
@@ -20,10 +21,11 @@ import {
   enforcePrivacyEscalationBlob,
   EXPLICIT_UNASSIGN_SENTINEL,
   isValidRuleMatchField,
+  isWeakEntityId,
   matchesRoutingRule,
 } from "./funnel.ts";
 import { isValidLifecycleStatus, recomputeFamily } from "./lifecycle.ts";
-import { syncDocRelations, touchDirtyEntity } from "./relations.ts";
+import { syncArtifactEntityEdges, syncDocRelations, touchDirtyEntity } from "./relations.ts";
 
 export interface ApplyDocMetaRule {
   match_field: RuleMatchField;
@@ -239,6 +241,19 @@ export function applyDocMetaOverride(
     const nextDocClassConf = input.doc_class !== undefined ? 1.0 : Number(art.doc_class_confidence);
     const ovDocClass = input.doc_class !== undefined ? input.doc_class : (prevOv?.reassign_doc_class ?? null);
 
+    // Validate remember_rule target BEFORE any writes (reject no-op rule with neither entity_id nor doc_class)
+    const ruleEntityId = validatedRule
+      ? (typeof input.entity_id === "string" ? targetEntity!.id : nextEntityId)
+      : null;
+    const ruleDocClass = validatedRule ? (input.doc_class ?? null) : null;
+    if (validatedRule && ruleEntityId === null && ruleDocClass === null) {
+      throw new DocMetaError(
+        "invalid_rule",
+        "remember_rule requires a concrete entity_id or doc_class target",
+        400,
+      );
+    }
+
     // 4. Recompute doc_family_id (entity/domain/sensitivity change moves artifact into its new scope family)
     const famMeta = computeFamilyMeta(
       {
@@ -291,6 +306,27 @@ export function applyDocMetaOverride(
       ovLifecycle = input.lifecycle_status;
       if (input.lifecycle_status !== "canonical") {
         ovPin = 0;
+      }
+    }
+
+    // When human explicitly promotes this artifact to canonical (without pin_canonical=true),
+    // clear non-pinned sibling human canonical locks so the family preserves single-canonical invariance.
+    if (ovPin === 0 && input.lifecycle_status === "canonical") {
+      const siblings = db
+        .prepare("SELECT id FROM artifacts WHERE doc_family_id = ? AND id != ?")
+        .all(nextFamilyId, aid) as unknown as { id: string }[];
+      if (siblings.length > 0) {
+        const clearNonPinnedSib = db.prepare(`
+          UPDATE human_overrides
+          SET override_lifecycle = NULL,
+              updated_at = ?
+          WHERE target_key IN (?, ?)
+            AND pin_canonical = 0
+            AND override_lifecycle = 'canonical'
+        `);
+        for (const s of siblings) {
+          clearNonPinnedSib.run(nowIso, `doc:${s.id}`, `artifact:${s.id}`);
+        }
       }
     }
 
@@ -408,6 +444,9 @@ export function applyDocMetaOverride(
         WHERE artifact_id = ?
       `).run(nextEntityId, nextDomain, nextSensitivity, aid);
     }
+    if (nextEntityId !== oldEntityId) {
+      syncArtifactEntityEdges(db, aid, nextEntityId, nowIso);
+    }
 
     // Privacy escalation re-archival: never keep plaintext work/* or sessions/* key on private_self
     enforcePrivacyEscalationBlob(db, art, nextSensitivity, nowIso);
@@ -428,9 +467,7 @@ export function applyDocMetaOverride(
     if (validatedRule) {
       const normPat = validatedRule.pattern.toLowerCase();
       const ruleKey = `rule:${sha256Short(`${validatedRule.field}:${normPat}`)}`;
-      const ruleEntityId = typeof input.entity_id === "string" ? targetEntity!.id : nextEntityId;
       const ruleDomain = ruleEntityId ? nextDomain : null;
-      const ruleDocClass = input.doc_class ?? null;
 
       db.prepare(`
         INSERT OR REPLACE INTO human_overrides(
@@ -453,6 +490,7 @@ export function applyDocMetaOverride(
         .prepare(`
           SELECT a.id, a.kind, a.category, a.domain, a.entity_id, a.mount_id, a.uri, a.title,
                  a.parse_note, a.sensitivity, a.doc_class, a.doc_family_id, a.blob_key, a.blob_sha256,
+                 a.classification_source, a.entity_confidence,
                  e.meta_json AS entity_meta_json
           FROM artifacts a
           LEFT JOIN entities e ON e.id = a.entity_id
@@ -476,6 +514,8 @@ export function applyDocMetaOverride(
         | "doc_family_id"
         | "blob_key"
         | "blob_sha256"
+        | "classification_source"
+        | "entity_confidence"
       > & { entity_meta_json: string | null })[];
 
       const updPendingArt = db.prepare(`
@@ -485,10 +525,10 @@ export function applyDocMetaOverride(
             sensitivity = CASE WHEN sensitivity = 'private_self' THEN 'private_self' ELSE ? END,
             doc_class = ?,
             doc_class_confidence = ?,
-            entity_confidence = 1.0,
-            classification_source = 'l1_human',
+            entity_confidence = ?,
+            classification_source = ?,
             classification_reason = ?,
-            inbox_state = 'resolved',
+            inbox_state = ?,
             doc_family_id = ?,
             version_rank = ?,
             version_label = ?
@@ -524,6 +564,13 @@ export function applyDocMetaOverride(
               : ((p.sensitivity as SensitivityLevel) || domainDefaultSensitivity(pNextDomain));
         const pNextDocClass = ruleDocClass ?? (isValidDocClass(p.doc_class) ? p.doc_class : "research_ref");
         const pNextDocClassConf = ruleDocClass ? 1.0 : 0.85;
+        const pHasConcreteEntity =
+          ruleEntityId !== null || (pNextEntity !== null && !isWeakEntityId(pNextEntity, cfg));
+        const pNextInbox: InboxState = pHasConcreteEntity ? "resolved" : "pending";
+        const pNextClassSource: ClassificationSource = pHasConcreteEntity
+          ? "l1_human"
+          : ((p.classification_source as ClassificationSource) || "l2_rule");
+        const pNextEntityConf = ruleEntityId !== null ? 1.0 : Number(p.entity_confidence ?? 0);
 
         const pFam = computeFamilyMeta(
           {
@@ -546,7 +593,10 @@ export function applyDocMetaOverride(
           pNextSens,
           pNextDocClass,
           pNextDocClassConf,
+          pNextEntityConf,
+          pNextClassSource,
           `l1_rule:${validatedRule.field}:${validatedRule.pattern}`,
+          pNextInbox,
           pFam.docFamilyId,
           pFam.versionRankJson,
           pFam.versionLabel,
@@ -556,6 +606,9 @@ export function applyDocMetaOverride(
         updPendingClaims.run(pNextEntity, pNextDomain, pNextSens, p.id);
         updPendingViews.run(pNextEntity, pNextDomain, pNextSens, p.id);
         updPendingEvents.run(pNextEntity, pNextDomain, pNextSens, p.id);
+        if (pNextEntity !== p.entity_id) {
+          syncArtifactEntityEdges(db, p.id, pNextEntity, nowIso);
+        }
 
         enforcePrivacyEscalationBlob(db, p, pNextSens, nowIso);
 

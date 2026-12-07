@@ -440,13 +440,14 @@ export function resolveEntityFunnel(
     }
     const docClassOverride = isValidDocClass(rule.reassign_doc_class) ? rule.reassign_doc_class : null;
     if (nextEntityId !== art.entity_id || nextDomain !== art.domain || docClassOverride !== null || art.classification_source !== "l1_human") {
+      const resolvesEntity = Boolean(rule.reassign_entity) || (nextEntityId !== null && !isWeakEntityId(nextEntityId, cfg));
       return {
         entityId: nextEntityId,
         domain: nextDomain,
         sensitivity: computeSens(nextDomain),
         docClassOverride,
-        entityConfidence: 1.0,
-        classificationSource: "l1_human",
+        entityConfidence: rule.reassign_entity ? 1.0 : Number(art.entity_confidence),
+        classificationSource: resolvesEntity ? "l1_human" : ((art.classification_source as ClassificationSource) || "l2_rule"),
         classificationReason: `l1_rule:${rule.rule_match_field}:${rule.rule_pattern}`,
         preserveL3DocClass: false,
       };
@@ -622,8 +623,8 @@ export function enforcePrivacyEscalationBlob(
   const sha = String(art.blob_sha256 || "").trim().toLowerCase();
   if (readableLocal && /^[0-9a-f]{64}$/.test(sha)) {
     const personalKey = `personal/${sha.slice(0, 2)}/${sha}`;
-    // Unspooled local file on disk (is_spool = 0) is raw uncompressed plaintext; drainVaultUploadQueue sets final encrypted encoding on upload.
-    const encoding = "identity";
+    // Spec §3.1 B: session_digest enqueues as 'gzip' so drainVaultUploadQueue stream-gzips + encrypts into gzip+aes256gcm (UTEV1 flags = 0x02).
+    const encoding = art.kind === "session_digest" ? "gzip" : "identity";
     db.prepare(`
       UPDATE artifacts
       SET blob_key = ?, blob_encoding = ?, blob_bytes = 0, vault_status = 'pending'

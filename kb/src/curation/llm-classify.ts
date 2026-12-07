@@ -9,7 +9,7 @@ import { isValidDocClass } from "./doc-class.ts";
 import { computeFamilyMeta } from "./family.ts";
 import { domainLaneOf, isWeakEntityId, L3_CONFIDENCE_THRESHOLD } from "./funnel.ts";
 import { recomputeFamily } from "./lifecycle.ts";
-import { syncDocRelations, touchDirtyEntity } from "./relations.ts";
+import { syncArtifactEntityEdges, syncDocRelations, touchDirtyEntity } from "./relations.ts";
 
 export interface ApplyL3Item {
   artifact_id: string;
@@ -274,6 +274,9 @@ export function applyL3Results(
         updClaims.run(nextEntityId, nextDomain, nextSens, art.id);
         updViews.run(nextEntityId, nextDomain, nextSens, art.id);
         updEvents.run(nextEntityId, nextDomain, nextSens, art.id);
+      }
+      if (nextEntityId !== art.entity_id) {
+        syncArtifactEntityEdges(db, art.id, nextEntityId, nowIso);
       }
 
       if (art.doc_family_id) affectedFamilies.add(art.doc_family_id);

@@ -239,7 +239,11 @@ export function electFamilyCanonical(
           outcomes.push({ id: c.id, lifecycleStatus: "superseded", lifecycleSource: "auto", supersededBy: winnerId });
         }
       } else if (c.base.state === "canonical") {
-        outcomes.push({ id: c.id, lifecycleStatus: "canonical", lifecycleSource: "human", supersededBy: null });
+        if (c.id === winnerId) {
+          outcomes.push({ id: c.id, lifecycleStatus: "canonical", lifecycleSource: "human", supersededBy: null });
+        } else {
+          outcomes.push({ id: c.id, lifecycleStatus: "superseded", lifecycleSource: "auto", supersededBy: winnerId });
+        }
       } else if (c.base.state === "superseded") {
         outcomes.push({
           id: c.id,

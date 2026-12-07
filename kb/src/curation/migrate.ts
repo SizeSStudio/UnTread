@@ -14,7 +14,7 @@ import {
   resolveEntityFunnel,
 } from "./funnel.ts";
 import { detectLifecycleBase, recomputeAllFamilies } from "./lifecycle.ts";
-import { rebuildAllDocRelations } from "./relations.ts";
+import { rebuildAllDocRelations, syncArtifactEntityEdges } from "./relations.ts";
 
 export const CURATION_V1_META_KEY = "curation_v1_migrated";
 
@@ -196,6 +196,9 @@ export function migrateCurationV1(
 
       if (funnel.entityId !== row.entity_id || funnel.domain !== row.domain) {
         updChunks.run(funnel.entityId, funnel.domain, row.id);
+      }
+      if (funnel.entityId !== row.entity_id) {
+        syncArtifactEntityEdges(db, row.id, funnel.entityId, nowIso);
       }
       enforcePrivacyEscalationBlob(db, row, funnel.sensitivity, nowIso);
       updated++;

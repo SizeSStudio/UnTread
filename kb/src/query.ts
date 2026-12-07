@@ -101,7 +101,7 @@ export function lifecycleClause(alias: string, opts: LifecycleFilterOpts = {}): 
 }
 
 function optionalArtifactLifecycleClause(fkCol: string, alias: string, opts: LifecycleFilterOpts = {}): string {
-  return `(${fkCol} IS NULL OR ${lifecycleClause(alias, opts)})`;
+  return `(NULLIF(${fkCol}, '') IS NULL OR ${lifecycleClause(alias, opts)})`;
 }
 
 /**

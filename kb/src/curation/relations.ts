@@ -254,6 +254,35 @@ function materializeGraphDocRelations(db: DatabaseSync, nowIso: string): number 
   return written;
 }
 
+/**
+ * Synchronize `graph_edges(rel = 'has_artifact')` and `doc_relations(rel_type = 'links_repo')`
+ * whenever an artifact's `entity_id` is reassigned or cleared (`null`).
+ */
+export function syncArtifactEntityEdges(
+  db: DatabaseSync,
+  artifactId: string,
+  nextEntityId: string | null,
+  nowIso: string,
+): void {
+  db.prepare("DELETE FROM graph_edges WHERE dst = ? AND rel = 'has_artifact'").run(artifactId);
+  db.prepare("DELETE FROM doc_relations WHERE src_id = ? AND rel_type = 'links_repo'").run(artifactId);
+  if (!nextEntityId) return;
+
+  db.prepare(
+    "INSERT OR REPLACE INTO graph_edges(src, dst, rel, weight) VALUES (?, ?, 'has_artifact', 1.0)",
+  ).run(nextEntityId, artifactId);
+
+  const ent = db
+    .prepare("SELECT kind FROM entities WHERE id = ?")
+    .get(nextEntityId) as { kind: string } | undefined;
+  if (ent?.kind === "repo") {
+    db.prepare(`
+      INSERT OR REPLACE INTO doc_relations(src_id, dst_id, rel_type, weight, meta_json, updated_at)
+      VALUES (?, ?, 'links_repo', 1.0, '{}', ?)
+    `).run(artifactId, nextEntityId, nowIso);
+  }
+}
+
 /** Remove `doc_relations` rows referencing pruned or deleted artifacts. */
 export function cleanupOrphanDocRelations(db: DatabaseSync): number {
   const res = db

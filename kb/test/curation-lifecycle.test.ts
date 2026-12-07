@@ -294,19 +294,19 @@ describe("Wave 1-B: applyDocMetaOverride state transitions & privacy escalation 
       assert.equal(qDoc.sensitivity, "private_self");
       assert.equal(qDoc.is_spool, 0);
 
-      // 2. Local sessions/* file -> remapped to personal/* with encoding='identity' (raw local file, is_spool=0), enqueued
+      // 2. Local sessions/* file -> remapped to personal/* with encoding='gzip' per Spec §3.1 B, enqueued
       applyDocMetaOverride(db, { artifact_id: "art:local:sess", entity_id: "ent:proj:priv" });
       const sessRow = db
         .prepare("SELECT sensitivity, blob_key, blob_encoding, vault_status FROM artifacts WHERE id = 'art:local:sess'")
         .get() as { sensitivity: string; blob_key: string; blob_encoding: string; vault_status: string };
       assert.equal(sessRow.sensitivity, "private_self");
       assert.equal(sessRow.blob_key, `personal/bb/${shaSess}`);
-      assert.equal(sessRow.blob_encoding, "identity");
+      assert.equal(sessRow.blob_encoding, "gzip");
       assert.equal(sessRow.vault_status, "pending");
       const qSess = db
         .prepare("SELECT encoding, sensitivity FROM vault_upload_queue WHERE blob_key = ?")
         .get(`personal/bb/${shaSess}`) as { encoding: string; sensitivity: string };
-      assert.equal(qSess.encoding, "identity");
+      assert.equal(qSess.encoding, "gzip");
       assert.equal(qSess.sensitivity, "private_self");
 
       // 3. Online snapshot (non-local URI) -> clears plaintext work/* blob_key = '', vault_status = 'pending'
@@ -374,6 +374,143 @@ describe("Wave 1-B: applyDocMetaOverride state transitions & privacy escalation 
         .prepare("SELECT entity_id, change_count FROM dirty_entities WHERE entity_id = 'ent:proj:alpha'")
         .get() as { entity_id: string; change_count: number } | undefined;
       assert.ok(dirty && dirty.change_count >= 2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("enforces single-canonical invariance across duplicate human canonical overrides and sequential lifecycle_status updates", () => {
+    // 1. Direct electFamilyCanonical with two human canonical locks MUST elect exactly one canonical winner
+    const dupElection = electFamilyCanonical([
+      makeCandidate("a", "方案v1.md", 1000, { override: { override_lifecycle: "canonical", pin_canonical: 0 } }),
+      makeCandidate("b", "方案v2.md", 2000, { override: { override_lifecycle: "canonical", pin_canonical: 0 } }),
+    ]);
+    assert.equal(dupElection.winnerId, "b");
+    const canonOutcomes = dupElection.outcomes.filter((o) => o.lifecycleStatus === "canonical");
+    assert.equal(canonOutcomes.length, 1);
+    assert.equal(canonOutcomes[0]!.id, "b");
+    const demotedA = dupElection.outcomes.find((o) => o.id === "a")!;
+    assert.equal(demotedA.lifecycleStatus, "superseded");
+    assert.equal(demotedA.supersededBy, "b");
+
+    // 2. Sequential applyDocMetaOverride(..., { lifecycle_status: "canonical" }) without pin_canonical
+    const db = openDb(":memory:");
+    try {
+      db.prepare("INSERT INTO entities(id, kind, domain, name) VALUES ('ent:proj:alpha', 'project', 'work:main', 'Alpha')").run();
+      const f1 = computeFamilyMeta({
+        id: "art:v1",
+        kind: "markdown",
+        category: "wiki_note",
+        domain: "work:main",
+        entityId: "ent:proj:alpha",
+        mountId: "m",
+        sensitivity: "public_work",
+        uri: "/fictional/docs/plan_v1.md",
+        title: "plan_v1.md",
+      });
+      const f2 = computeFamilyMeta({
+        id: "art:v2",
+        kind: "markdown",
+        category: "wiki_note",
+        domain: "work:main",
+        entityId: "ent:proj:alpha",
+        mountId: "m",
+        sensitivity: "public_work",
+        uri: "/fictional/docs/plan_v2.md",
+        title: "plan_v2.md",
+      });
+      assert.equal(f1.docFamilyId, f2.docFamilyId);
+      const ins = db.prepare(`
+        INSERT INTO artifacts(
+          id, kind, category, domain, entity_id, mount_id, uri, title, mtime, bytes, parsed_chars,
+          sensitivity, doc_family_id, lifecycle_status, lifecycle_source
+        ) VALUES (?, 'markdown', 'wiki_note', 'work:main', 'ent:proj:alpha', 'm', ?, ?, ?, 100, 100, 'public_work', ?, 'canonical', 'auto')
+      `);
+      ins.run("art:v1", "/fictional/docs/plan_v1.md", "plan_v1.md", 1000, f1.docFamilyId);
+      ins.run("art:v2", "/fictional/docs/plan_v2.md", "plan_v2.md", 2000, f2.docFamilyId);
+
+      // Promote v1 first (older mtime), then promote v2, then promote v1 again
+      applyDocMetaOverride(db, { artifact_id: "art:v1", lifecycle_status: "canonical" });
+      let rows = db
+        .prepare("SELECT id, lifecycle_status, superseded_by FROM artifacts ORDER BY id")
+        .all() as unknown as { id: string; lifecycle_status: string; superseded_by: string | null }[];
+      assert.equal(rows.filter((r) => r.lifecycle_status === "canonical").length, 1);
+      assert.equal(rows.find((r) => r.id === "art:v1")!.lifecycle_status, "canonical");
+      assert.equal(rows.find((r) => r.id === "art:v2")!.lifecycle_status, "superseded");
+
+      applyDocMetaOverride(db, { artifact_id: "art:v2", lifecycle_status: "canonical" });
+      rows = db
+        .prepare("SELECT id, lifecycle_status, superseded_by FROM artifacts ORDER BY id")
+        .all() as unknown as { id: string; lifecycle_status: string; superseded_by: string | null }[];
+      assert.equal(rows.filter((r) => r.lifecycle_status === "canonical").length, 1);
+      assert.equal(rows.find((r) => r.id === "art:v2")!.lifecycle_status, "canonical");
+      assert.equal(rows.find((r) => r.id === "art:v1")!.lifecycle_status, "superseded");
+      assert.equal(rows.find((r) => r.id === "art:v1")!.superseded_by, "art:v2");
+
+      // Promoting older v1 back MUST clear v2's non-pinned canonical lock and demote v2
+      applyDocMetaOverride(db, { artifact_id: "art:v1", lifecycle_status: "canonical" });
+      rows = db
+        .prepare("SELECT id, lifecycle_status, superseded_by FROM artifacts ORDER BY id")
+        .all() as unknown as { id: string; lifecycle_status: string; superseded_by: string | null }[];
+      assert.equal(rows.filter((r) => r.lifecycle_status === "canonical").length, 1);
+      assert.equal(rows.find((r) => r.id === "art:v1")!.lifecycle_status, "canonical");
+      assert.equal(rows.find((r) => r.id === "art:v2")!.lifecycle_status, "superseded");
+      assert.equal(rows.find((r) => r.id === "art:v2")!.superseded_by, "art:v1");
+    } finally {
+      db.close();
+    }
+  });
+
+  it("removes stale graph_edges(has_artifact) and doc_relations(links_repo) on entity reassignment and unassignment", () => {
+    const db = openDb(":memory:");
+    try {
+      db.prepare(`
+        INSERT INTO entities(id, kind, domain, name) VALUES
+          ('ent:repo:old', 'repo', 'work:main', 'Old Repo'),
+          ('ent:repo:new', 'repo', 'work:main', 'New Repo')
+      `).run();
+      db.prepare(`
+        INSERT INTO artifacts(
+          id, kind, category, domain, entity_id, mount_id, uri, title, mtime, bytes, parsed_chars, sensitivity
+        ) VALUES ('art:code:1', 'markdown', 'repo_doc', 'work:main', 'ent:repo:old', 'm', '/fictional/old/README.md', 'README', 1000, 100, 100, 'public_work')
+      `).run();
+      db.prepare(
+        "INSERT INTO graph_edges(src, dst, rel, weight) VALUES ('ent:repo:old', 'art:code:1', 'has_artifact', 1.0)",
+      ).run();
+      db.prepare(
+        "INSERT INTO doc_relations(src_id, dst_id, rel_type, weight, meta_json, updated_at) VALUES ('art:code:1', 'ent:repo:old', 'links_repo', 1.0, '{}', '2026-01-01T00:00:00Z')",
+      ).run();
+
+      // Reassign from ent:repo:old -> ent:repo:new
+      applyDocMetaOverride(db, { artifact_id: "art:code:1", entity_id: "ent:repo:new" });
+      const geAfterMove = (
+        db.prepare("SELECT src, dst, rel FROM graph_edges WHERE dst = 'art:code:1' AND rel = 'has_artifact'").all() as unknown as {
+          src: string;
+          dst: string;
+          rel: string;
+        }[]
+      ).map((r) => ({ ...r }));
+      assert.deepEqual(geAfterMove, [{ src: "ent:repo:new", dst: "art:code:1", rel: "has_artifact" }]);
+
+      const drAfterMove = (
+        db.prepare("SELECT src_id, dst_id, rel_type FROM doc_relations WHERE src_id = 'art:code:1' AND rel_type = 'links_repo'").all() as unknown as {
+          src_id: string;
+          dst_id: string;
+          rel_type: string;
+        }[]
+      ).map((r) => ({ ...r }));
+      assert.deepEqual(drAfterMove, [{ src_id: "art:code:1", dst_id: "ent:repo:new", rel_type: "links_repo" }]);
+
+      // Unassign -> removes both has_artifact and links_repo cleanly
+      applyDocMetaOverride(db, { artifact_id: "art:code:1", entity_id: null });
+      assert.equal(
+        db.prepare("SELECT COUNT(*) AS n FROM graph_edges WHERE dst = 'art:code:1' AND rel = 'has_artifact'").get()?.n,
+        0,
+      );
+      assert.equal(
+        db.prepare("SELECT COUNT(*) AS n FROM doc_relations WHERE src_id = 'art:code:1' AND rel_type = 'links_repo'").get()?.n,
+        0,
+      );
     } finally {
       db.close();
     }

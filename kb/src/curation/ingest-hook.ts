@@ -13,7 +13,7 @@ import {
 } from "./funnel.ts";
 import { detectLifecycleBase, recomputeFamily } from "./lifecycle.ts";
 import { migrateCurationV1 } from "./migrate.ts";
-import { syncDocRelations, touchDirtyEntity } from "./relations.ts";
+import { syncArtifactEntityEdges, syncDocRelations, touchDirtyEntity } from "./relations.ts";
 
 export { migrateCurationV1 };
 
@@ -243,6 +243,9 @@ export function runCurationPhase2(ctx: IngestContext): CurationPhase2Result {
         updClaims.run(funnel.entityId, funnel.domain, funnel.sensitivity, row.id);
         updViews.run(funnel.entityId, funnel.domain, funnel.sensitivity, row.id);
         updEvents.run(funnel.entityId, funnel.domain, funnel.sensitivity, row.id);
+      }
+      if (funnel.entityId !== row.entity_id) {
+        syncArtifactEntityEdges(db, row.id, funnel.entityId, nowIso);
       }
 
       enforcePrivacyEscalationBlob(db, row, funnel.sensitivity, nowIso);
