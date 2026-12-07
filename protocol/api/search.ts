@@ -6,14 +6,15 @@ const ms = z.number().int();
 const int = z.number().int();
 const text = z.string();
 
-export const SearchScope = z.enum(["all", "messages", "pages", "tasks", "matters", "rooms"]);
+export const SearchScope = z.enum(["all", "messages", "pages", "tasks", "matters", "rooms", "kb"]);
 export type SearchScope = z.infer<typeof SearchScope>;
 
-/** GET /api/v1/search?q=&scope=&limit= — cross-entity full-text search (Cmd+K / global search). */
+/** GET /api/v1/search?q=&scope=&limit=&include_legacy= — cross-entity full-text search (Cmd+K / global search). */
 export const SearchQuery = z.object({
   q: z.string().trim().min(1).max(200),
   scope: SearchScope.optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
+  include_legacy: z.enum(["0", "1", "true", "false"]).optional(),
 });
 export type SearchQuery = z.infer<typeof SearchQuery>;
 

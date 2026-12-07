@@ -161,7 +161,17 @@ test("§11 cleanup: old logs and derived rows go, recent ones stay", () => {
   insertRow(db, "device_invites", { expires: now + DAY });
   insertRow(db, "action_traces", { ts: now - 31 * DAY });
   insertRow(db, "action_traces", { ts: now });
-  assert.deepEqual(cleanupDaily(db, now), { run_inputs: 1, client_ops: 1, push_queue: 1, device_invites: 1, action_traces: 1 });
+  insertRow(db, "kb_doc_signals", { id: "kb_old", ts: now - 8 * DAY });
+  insertRow(db, "kb_doc_signals", { id: "kb_new", ts: now });
+  insertRow(db, "wiki_entity_signals", { id: "ent_old", ts: now - 8 * DAY });
+  insertRow(db, "wiki_entity_signals", { id: "ent_new", ts: now });
+  assert.deepEqual(cleanupDaily(db, now), {
+    run_inputs: 1, client_ops: 1, push_queue: 1, device_invites: 1, action_traces: 1, kb_doc_signals: 1, wiki_entity_signals: 1,
+  });
+  // Pruning ephemeral signal caches must never emit spurious change_log delete rows (no cl_* triggers on v9 tables).
+  assert.equal(db.one<{ n: number }>("SELECT count(*) AS n FROM change_log WHERE entity IN ('kb_doc','wiki_entity')")!.n, 0);
+  assert.equal(db.one<{ n: number }>("SELECT count(*) AS n FROM kb_doc_signals")!.n, 1);
+  assert.equal(db.one<{ n: number }>("SELECT count(*) AS n FROM wiki_entity_signals")!.n, 1);
   db.close();
 });
 

@@ -480,15 +480,22 @@ export const MemoryKbStatusRes = z.object({
 });
 export type MemoryKbStatusRes = z.infer<typeof MemoryKbStatusRes>;
 
-/** GET /api/v1/memory/kb-query — owner-only live read query proxied to the online KB node (progressive search / claims / recent). */
+const qBool = z.enum(["0", "1", "true", "false"]);
+
+/** GET /api/v1/memory/kb-query — owner-only live read query proxied to the online KB node (progressive search / claims / recent / outline). */
 export const MemoryKbQueryQuery = z.object({
-  tool: z.enum(["kb_overview", "kb_search", "kb_claims", "kb_recent", "kb_browse", "kb_people", "kb_read_chunk"]),
+  tool: z.enum(["kb_overview", "kb_search", "kb_claims", "kb_recent", "kb_browse", "kb_people", "kb_read_chunk", "kb_outline"]),
   q: z.string().max(200).optional(),
-  /** kb_read_chunk: which document (a timeline item's `kb:<artifact_id>` ref, #107) */
+  /** kb_read_chunk / kb_outline: which document (a timeline item's `kb:<artifact_id>` ref, #107) */
   artifact_id: z.string().max(240).optional(),
   status: z.enum(["active", "superseded", "disputed", "rejected", "all"]).optional(),
   domain: z.string().max(80).optional(),
   limit: z.coerce.number().int().min(1).max(30).optional(),
+  chunk_id: z.coerce.number().int().positive().optional(),
+  entity_id: z.string().max(240).optional(),
+  include_legacy: z.union([z.boolean(), qBool]).optional(),
+  include_superseded: z.union([z.boolean(), qBool]).optional(),
+  include_drafts: z.union([z.boolean(), qBool]).optional(),
 });
 export const MemoryKbQueryRes = z.object({
   ok: z.boolean(),

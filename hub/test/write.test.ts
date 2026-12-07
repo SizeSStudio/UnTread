@@ -108,10 +108,10 @@ test("default jobs: appended once, never against an existing name or do, never a
   writeFileSync(f, "nightly: { every: day, at: \"02:00\", do: backup }\n");
   await git(h.config, "commit", "-qam", "mine");
   const added = await addDefaultJobs(db, h.config);
-  assert.deepEqual(added.sort(), ["improve", "improve_review", "lens_day", "lens_month", "lens_week", "review_day", "review_week"]);
+  assert.deepEqual(added.sort(), ["improve", "improve_review", "kb_l3_classify", "lens_day", "lens_month", "lens_week", "review_day", "review_week"]);
   const text = readFileSync(f, "utf8");
   assert.ok(!/^backup:/m.test(text), "a job with do: backup already exists");
-  assert.equal((await git(h.config, "log", "-1", "--format=%s")).trim(), "jobs.yaml: add lens_day, lens_week, lens_month, improve, improve_review, review_day, review_week (via upgrade)");
+  assert.equal((await git(h.config, "log", "-1", "--format=%s")).trim(), "jobs.yaml: add lens_day, lens_week, lens_month, improve, improve_review, review_day, review_week, kb_l3_classify (via upgrade)");
   assert.equal(db.one<{ source: string }>("SELECT source FROM config_changes")!.source, "upgrade");
   assert.ok(notes.some((n) => n.includes("lens_day")));
   // removed by me later: stays removed

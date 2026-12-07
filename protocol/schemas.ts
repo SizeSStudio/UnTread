@@ -27,6 +27,7 @@ import * as artifacts from "./api/artifacts.ts";
 import * as search from "./api/search.ts";
 import * as diagnostics from "./api/diagnostics.ts";
 import * as projects from "./api/projects.ts";
+import * as apiKb from "./api/kb.ts";
 
 /** Every exported zod schema of a W5+ route file, as `<prefix>.<ExportName>`: renaming an export counts as removing it. */
 function exported(prefix: string, mod: Record<string, unknown>): Record<string, z.ZodType> {
@@ -91,6 +92,21 @@ export const SCHEMAS: Record<string, z.ZodType> = {
   "node.kb.capability": kb.KbCapability,
   "node.kb.query": kb.KbQueryReq,
   "node.kb.query.res": kb.KbQueryRes,
+  "node.kb.l3_result_item": kb.L3ResultItem,
+  "node.kb.l3_batch_response": kb.L3BatchResponse,
+  "node.kb.apply_meta": kb.KbApplyMetaReq,
+  "node.kb.apply_meta.res": kb.KbApplyMetaRes,
+  "node.kb.apply_l3": kb.KbApplyL3Req,
+  "node.kb.apply_l3.res": kb.KbApplyL3Res,
+  "node.kb.notify": kb.KbNotifyReq,
+  "node.kb.notify.res": kb.KbNotifyRes,
+  "node.kb.missing_blobs": kb.KbMissingBlobsReq,
+  "node.kb.missing_blobs.res": kb.KbMissingBlobsRes,
+  "node.kb.commit_blob": kb.KbCommitBlobReq,
+  "node.kb.commit_blob.res": kb.KbCommitBlobRes,
+  "node.kb.delta_upsert_item": kb.KbDeltaUpsertItem,
+  "node.kb.push_delta": kb.KbPushDeltaReq,
+  "node.kb.push_delta.res": kb.KbPushDeltaRes,
   "plan.step": plan.PlanStep,
   // W5: 读参觉改、它自己. The entities are in ENTITY_DATA since W5a (same keys; registering twice is harmless).
   ...Object.fromEntries(Object.entries(ent.W5_ENTITY_DATA).map(([k, s]) => [`entity.${k}`, s])),
@@ -111,6 +127,8 @@ export const SCHEMAS: Record<string, z.ZodType> = {
   ...exported("api.diagnostics", diagnostics),
   // PD-08 (#307): Lightweight Project containers
   ...exported("api.projects", projects),
+  // KB 1.0 Wave 1-C
+  ...exported("api.kb", apiKb),
 };
 
 /** Routes implemented so far ("METHOD path"). 02's table is the plan; this is what exists. */
@@ -206,13 +224,15 @@ export const ROUTES: readonly string[] = [
   "GET /api/v1/threads/:id/context", "POST /api/v1/threads/:id/compact",
   // PD-08 (#307): Lightweight Project containers
   "GET /api/v1/projects", "POST /api/v1/projects", "PATCH /api/v1/projects/:id", "POST /api/v1/projects/:id/archive",
+  // KB 1.0 Wave 1-C
+  "GET /api/v1/kb/docs", "GET /api/v1/kb/doc", "POST /api/v1/kb/doc-meta", "GET /api/v1/kb/original",
   // /node/v1: node → hub (served by the hub), then hub → node (served by the node, W4b)
   "POST /node/v1/hello", "POST /node/v1/status",
   "POST /node/v1/tasks/:id/events", "POST /node/v1/permissions", "POST /node/v1/tool-calls", "POST /node/v1/blobs",
   "POST /node/v1/sessions", "POST /node/v1/sessions/:ref/turns", "POST /node/v1/sessions/:ref/steer",
   "POST /node/v1/sessions/:ref/interrupt", "DELETE /node/v1/sessions/:ref",
   "POST /node/v1/permissions/:request_id", "POST /node/v1/git/checks", "POST /node/v1/worktrees/cleanup",
-  "POST /node/v1/kb/query",
+  "POST /node/v1/kb/query", "POST /node/v1/kb/apply-meta", "POST /node/v1/kb/apply-l3", "POST /node/v1/kb/notify",
   "POST /node/v1/exec", "POST /node/v1/fs/read", "POST /node/v1/fs/write",
 ];
 

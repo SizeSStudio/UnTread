@@ -30,6 +30,8 @@ export function cleanupDaily(db: Db, now = Date.now()) {
     push_queue: Number(db.run("DELETE FROM push_queue WHERE state IN ('done','void') AND closed_at < ?", now - 30 * DAY).changes),
     device_invites: Number(db.run("DELETE FROM device_invites WHERE expires < ?", now - 30 * DAY).changes),
     action_traces: Number(db.run("DELETE FROM action_traces WHERE ts < ?", now - 30 * DAY).changes),
+    kb_doc_signals: Number(db.run("DELETE FROM kb_doc_signals WHERE ts < ?", now - 7 * DAY).changes),
+    wiki_entity_signals: Number(db.run("DELETE FROM wiki_entity_signals WHERE ts < ?", now - 7 * DAY).changes),
   }));
 }
 

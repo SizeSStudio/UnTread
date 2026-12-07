@@ -22,17 +22,28 @@ import { refreshKnown } from "./tools/redact.ts";
  */
 type SecretInfo = z.infer<typeof SecretInfoSchema>;
 
-export const UNSETTABLE: ReadonlySet<string> = new Set(["RELAY_TOKEN", "RELAY_REMOTE_TOKEN"]);
+export const UNSETTABLE: ReadonlySet<string> = new Set([
+  "RELAY_TOKEN",
+  "RELAY_REMOTE_TOKEN",
+  "UT_S3_ACCESS_KEY",
+  "UT_S3_SECRET_KEY",
+  "UT_VAULT_PERSONAL_KEY",
+]);
+
+const isUnsettable = (name: string): boolean =>
+  UNSETTABLE.has(name) || /^UT_S3_/.test(name) || /^UT_VAULT_/.test(name);
 
 /** Names the hub's code reads directly (not through a config reference). */
 const BUILTIN: Record<string, string> = {
   RELAY_TOKEN: "relay", RELAY_REMOTE_TOKEN: "relay:remote", FEISHU_APP_ID: "channel:feishu", FEISHU_APP_SECRET: "channel:feishu",
   FCM_PROJECT_ID: "push:fcm", FCM_CLIENT_EMAIL: "push:fcm", FCM_PRIVATE_KEY: "push:fcm",
+  UT_S3_ACCESS_KEY: "kb:vault", UT_S3_SECRET_KEY: "kb:vault", UT_VAULT_PERSONAL_KEY: "kb:vault",
 };
 
 export class SecretRefused extends Error {
   status: number;
-  constructor(msg: string, status: number) { super(msg); this.status = status; }
+  code?: string;
+  constructor(msg: string, status: number, code?: string) { super(msg); this.status = status; this.code = code; }
 }
 
 /** Who references each name: endpoints (models.yaml key_ref), source plugins (sources.yaml env), built-ins. */
@@ -58,7 +69,7 @@ export function listSecrets(file: string): SecretInfo[] {
   const refs = usedBy();
   for (const n of refs.keys()) names.add(n);
   return [...names].filter((n) => SECRET_NAME.safeParse(n).success).sort().map((name) => ({
-    name, set: secret(name) !== undefined, used_by: refs.get(name) ?? [], settable: !UNSETTABLE.has(name),
+    name, set: secret(name) !== undefined, used_by: refs.get(name) ?? [], settable: !isUnsettable(name),
   }));
 }
 
@@ -101,7 +112,7 @@ export function onSecretWritten(fn: SecretWrittenListener): () => void {
 export function writeSecret(db: Db, o: { file: string; keysDir: string; name: string; value: string | null; actor: string }): { res: SecretRes; after: () => void } {
   const { file, name, value } = o;
   if (!SECRET_NAME.safeParse(name).success) throw new SecretRefused("密钥名要像 ABC_TOKEN（大写字母开头，2–64 个 [A-Z0-9_]）", 400);
-  if (UNSETTABLE.has(name)) throw new SecretRefused(`${name} 只能在主机上用命令行改`, 403);
+  if (isUnsettable(name)) throw new SecretRefused(`${name} 只能在主机上用命令行改`, 403, "secret_unsettable");
   if (value !== null && (value.length < 1 || value.length > 8192 || /[\r\n\0]/.test(value))) throw new SecretRefused("值要是一行，1–8192 个字符", 400);
 
   const lines = existsSync(file) ? readFileSync(file, "utf8").split(/\r?\n/) : [];

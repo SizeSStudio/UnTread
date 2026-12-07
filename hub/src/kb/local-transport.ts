@@ -9,11 +9,19 @@ import { join, resolve, sep } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { expandHome, loadKbConfig } from "../../../kb/src/config.ts";
 import { dispatchKbTool, getKbStatus, resolveEffectiveScope } from "../../../kb/src/dispatch.ts";
+import type { LoadedKbConfig } from "../../../kb/src/types.ts";
 import { KbQueryReq, type KbCapability, type KbQueryRes, type KbScope } from "../../../protocol/node/kb.ts";
 import { NodeOffline } from "../tasks/nodes.ts";
 import type { KbNodeTransport } from "../tools/registry.ts";
 
 export const LOCAL_KB_DEVICE_ID = "local";
+
+/** Live RPC bridge to the connected local `ut-node` socket (returns 503 local_node_offline when disconnected). */
+export type LocalNodeCaller = (
+  path: string,
+  body: unknown,
+  timeoutMs?: number,
+) => Promise<{ status: number; body?: unknown }>;
 
 const STATUS_CACHE_MS = 2_000;
 const DISABLED_FLAGS = new Set(["0", "false", "off", "remote"]);
@@ -31,10 +39,14 @@ export interface LocalKbTransportOpts {
 export interface LocalKbTransport extends KbNodeTransport {
   /** Returns local KB capability (including ready=false when empty sqlite exists) or undefined if absent/disabled. */
   localStatus(): KbCapability | undefined;
+  /** Returns loaded local kb.json config without opening SQLite, or undefined if absent/disabled. */
+  loadedConfig(): LoadedKbConfig | undefined;
+  /** Executes a short-lived read-only SQLite callback against local kb.sqlite; returns undefined if unconfigured/absent. */
+  withLocalDb<T>(fn: (db: DatabaseSync, loaded: LoadedKbConfig) => T): T | undefined;
   close(): void;
 }
 
-class LocalKbUnavailable extends Error {
+export class LocalKbUnavailable extends Error {
   constructor(msg: string) {
     super(msg);
     this.name = "LocalKbUnavailable";
@@ -43,7 +55,7 @@ class LocalKbUnavailable extends Error {
 
 const SQLITE_READONLY_RECOVERY = 264;
 
-class LocalKbRecoveryNeeded extends Error {
+export class LocalKbRecoveryNeeded extends Error {
   readonly errcode = SQLITE_READONLY_RECOVERY;
   constructor(dbPath: string) {
     super(
@@ -188,7 +200,7 @@ function dbStateStamp(dbPath: string): string | null {
   return `${main}|${wal}|${shm}`;
 }
 
-function withReadOnlyKbDb<T>(dbPath: string, fn: (db: DatabaseSync) => T): T {
+export function withReadOnlyKbDb<T>(dbPath: string, fn: (db: DatabaseSync) => T): T {
   if (!dbPath || dbPath === ":memory:" || !existsSync(dbPath)) {
     throw new LocalKbUnavailable("kb.sqlite does not exist");
   }
@@ -270,8 +282,29 @@ export function createLocalKbTransport(opts: LocalKbTransportOpts = {}): LocalKb
     }
   };
 
+  const loadedConfig = (): LoadedKbConfig | undefined => {
+    if (closed || isLocalDisabled(opts, env)) return undefined;
+    const cfgPath = resolveHubLocalKbConfig(opts);
+    if (!cfgPath) return undefined;
+    try {
+      return loadKbConfig(cfgPath) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const withLocalDb = <T>(fn: (db: DatabaseSync, loaded: LoadedKbConfig) => T): T | undefined => {
+    const loaded = loadedConfig();
+    if (!loaded || !loaded.cfg.dbPath || loaded.cfg.dbPath === ":memory:" || !existsSync(loaded.cfg.dbPath)) {
+      return undefined;
+    }
+    return withReadOnlyKbDb(loaded.cfg.dbPath, (db) => fn(db, loaded));
+  };
+
   return {
     localStatus,
+    loadedConfig,
+    withLocalDb,
 
     kbNode(): { deviceId: string; kb: KbCapability } | undefined {
       const st = localStatus();

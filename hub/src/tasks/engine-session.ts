@@ -322,7 +322,7 @@ export async function openTaskSession(ctx: EngineContext, id: string, o: OpenSes
     ...(perm ? { permission: perm } : {}),
     ...(prof ? { tools: prof.tools(), ...(prof.offline ? { offline: true } : {}) } : {}),
     ...externalMcps.wire,
-    ...(busy ? { worktree: { repo: String(t.repo), branch: `sbot/${id}` } } : {}),
+    ...(busy ? { worktree: { repo: String(t.repo), branch: `ut/${id}` } } : {}),
     ...(o.resume ? { resume_ref: o.resume } : {}),
     // ※ also on a resume: the node uses it only when the old session can't be resumed (res.fresh)
     ...(handoff ? { handoff } : {}),

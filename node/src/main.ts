@@ -263,6 +263,14 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
     if (post && path === "/node/v1/kb/query") {
       return kb.query(req.body);
     }
+    if (post && path === "/node/v1/kb/apply-meta") {
+      if (!local) return { status: 403, body: { error: "仅允许本机节点写入知识库元数据", code: "local_node_only" } };
+      return kb.applyMeta(req.body);
+    }
+    if (post && path === "/node/v1/kb/apply-l3") {
+      if (!local) return { status: 403, body: { error: "仅允许本机节点写入 L3 分类结果", code: "local_node_only" } };
+      return kb.applyL3(req.body);
+    }
     return { status: 404, body: { error: `no route ${req.method} ${path}` } };
   };
 

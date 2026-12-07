@@ -5,9 +5,11 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, s
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { KbCapability, KbQueryRes } from "../../protocol/node/kb.ts";
+import { KbApplyL3Res, KbCapability, KbQueryRes } from "../../protocol/node/kb.ts";
 import { compactDb, openKb, recoverDb } from "../../kb/src/index.ts";
+import { DocMetaError } from "../../kb/src/curation/override.ts";
 import { cjkTokenize } from "../../kb/src/tokenize.ts";
+import { loadNodeSecrets } from "../src/config.ts";
 import { createNodeKb } from "../src/kb.ts";
 import { FakeHub, until } from "./fakes/fake-hub.ts";
 import { runNode, type Stop } from "../src/main.ts";
@@ -276,6 +278,278 @@ test("createNodeKb uses short-lived RO handles (never pins WAL on compact) and r
     assert.equal(rec.quickCheck, "ok");
     assert.equal(rec.walBytesAfter, 0);
     assert.equal(nodeKb.status()?.ready, true);
+  } finally {
+    nodeKb.close();
+    rmSync(kbRoot, { recursive: true, force: true });
+  }
+});
+
+test("loadNodeSecrets loads $UT_NODE_SECRETS or $UT_NODE_CONFIG/secrets.env into memory Map without mutating process.env", () => {
+  const root = mkdtempSync(join(tmpdir(), "sbn-secrets-"));
+  try {
+    const confDir = join(root, "conf");
+    mkdirSync(confDir, { recursive: true });
+    writeFileSync(
+      join(confDir, "secrets.env"),
+      '# comment\nUT_S3_ACCESS_KEY="demo-access-key"\nexport UT_S3_SECRET_KEY=\'demo-secret-key\'\nUT_VAULT_PERSONAL_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n',
+      { mode: 0o600 },
+    );
+    const map1 = loadNodeSecrets({ UT_NODE_CONFIG: confDir });
+    assert.equal(map1.get("UT_S3_ACCESS_KEY"), "demo-access-key");
+    assert.equal(map1.get("UT_S3_SECRET_KEY"), "demo-secret-key");
+    assert.equal(map1.get("UT_VAULT_PERSONAL_KEY"), "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=");
+    assert.equal(process.env.UT_S3_ACCESS_KEY, undefined);
+    assert.equal(process.env.UT_VAULT_PERSONAL_KEY, undefined);
+
+    const explicitFile = join(root, "override-secrets.env");
+    writeFileSync(explicitFile, 'UT_S3_ACCESS_KEY="explicit-key"\n', { mode: 0o600 });
+    const map2 = loadNodeSecrets({ UT_NODE_CONFIG: confDir, UT_NODE_SECRETS: explicitFile });
+    assert.equal(map2.get("UT_S3_ACCESS_KEY"), "explicit-key");
+    assert.equal(map2.has("UT_S3_SECRET_KEY"), false);
+
+    // Missing file returns empty map cleanly
+    const map3 = loadNodeSecrets({ UT_NODE_CONFIG: join(root, "missing") });
+    assert.equal(map3.size, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("createNodeKb applyMeta/applyL3 enforce validation, DocMetaError mapping, and bounded write-lock timeout -> 503 kb_busy", async () => {
+  const kbRoot = mkdtempSync(join(tmpdir(), "sbn-kb-write-"));
+  const cfgPath = createSyntheticKb(kbRoot);
+  let releaseFirst!: () => void;
+  const firstStarted = new Promise<void>((res) => {
+    releaseFirst = res;
+  });
+  let unblockFirst!: () => void;
+  const holdFirst = new Promise<void>((res) => {
+    unblockFirst = res;
+  });
+  let callCount = 0;
+
+  const nodeKb = createNodeKb({
+    configPath: cfgPath,
+    watch: false,
+    applyMetaTimeoutMs: 40,
+    applyL3TimeoutMs: 40,
+    writeOps: {
+      applyDocMetaOverride: async (_db, input) => {
+        if (input.artifact_id === "art:conflict") {
+          throw new DocMetaError("conflicting_meta", "pin_canonical 与 legacy 冲突");
+        }
+        if (input.artifact_id === "art:missing") {
+          throw new DocMetaError("not_found", "文档不存在");
+        }
+        callCount++;
+        if (callCount === 1) {
+          releaseFirst();
+          await holdFirst;
+        }
+        return {
+          ok: true,
+          doc: {
+            id: input.artifact_id,
+            entity_id: input.entity_id ?? null,
+            domain: "work:acme",
+            kind: "markdown",
+            title: "Nimbus Relay Architecture",
+            uri: "/tmp/fictional/art:work:nimbus",
+            doc_class: input.doc_class ?? "tech_spec",
+            lifecycle_status: input.lifecycle_status ?? "canonical",
+            lifecycle_source: "human",
+            superseded_by: null,
+            doc_family_id: "fam:nimbus",
+            version_label: "v1",
+            version_count: 1,
+            pin_canonical: Boolean(input.pin_canonical),
+            inbox_state: "none",
+            classification_source: "l1_human",
+            entity_confidence: 1,
+            vault_status: "none",
+            blob_mime: "text/markdown",
+            original_bytes: 0,
+            mtime: 1_700_000_000_000,
+          },
+          affected_docs: [],
+          rule_applied_count: 0,
+          wiki_queued: true,
+        };
+      },
+      applyL3Results: async (_db, items) => ({
+        ok: true,
+        applied: items.length,
+        skipped_stale: 0,
+        updated_docs: [],
+      }),
+    },
+  });
+
+  try {
+    // 1) Invalid payload -> 400 invalid_request
+    const badMeta = await nodeKb.applyMeta({ artifact_id: "" });
+    assert.equal(badMeta.status, 400);
+    assert.equal((badMeta.body as { code?: string }).code, "invalid_request");
+
+    const badL3 = await nodeKb.applyL3({ items: [] });
+    assert.equal(badL3.status, 400);
+    assert.equal((badL3.body as { code?: string }).code, "invalid_request");
+
+    // 2) DocMetaError -> 409 conflicting_meta and 404 not_found
+    const conflict = await nodeKb.applyMeta({ artifact_id: "art:conflict", pin_canonical: true, lifecycle_status: "legacy" });
+    assert.equal(conflict.status, 409);
+    assert.equal((conflict.body as { code?: string }).code, "conflicting_meta");
+
+    const missing = await nodeKb.applyMeta({ artifact_id: "art:missing", doc_class: "tech_spec" });
+    assert.equal(missing.status, 404);
+    assert.equal((missing.body as { code?: string }).code, "not_found");
+
+    // 3) Concurrent write waiting past timeout -> 503 kb_busy; first still completes and subsequent writes succeed
+    const firstP = nodeKb.applyMeta({ artifact_id: "art:work:nimbus", pin_canonical: true });
+    await firstStarted;
+    const busyMeta = await nodeKb.applyMeta({ artifact_id: "art:work:nimbus", doc_class: "decision_final" });
+    assert.equal(busyMeta.status, 503);
+    assert.equal((busyMeta.body as { code?: string }).code, "kb_busy");
+
+    const busyL3 = await nodeKb.applyL3({
+      items: [{
+        artifact_id: "art:work:nimbus",
+        expected_content_sha256: "a".repeat(64),
+        expected_blob_sha256: "",
+        cache_key: "b".repeat(64),
+        taxonomy_version: "kb1.0-v1",
+        model: "ut-light",
+        entity_id: "ent:nimbus",
+        doc_class: "tech_spec",
+        confidence: 0.9,
+        reason: "ok",
+      }],
+    });
+    assert.equal(busyL3.status, 503);
+    assert.equal((busyL3.body as { code?: string }).code, "kb_busy");
+
+    unblockFirst();
+    const firstRes = await firstP;
+    assert.equal(firstRes.status, 200);
+
+    // Queue recovers cleanly after timeout
+    const afterL3 = await nodeKb.applyL3({
+      items: [{
+        artifact_id: "art:work:nimbus",
+        expected_content_sha256: "a".repeat(64),
+        expected_blob_sha256: "",
+        cache_key: "b".repeat(64),
+        taxonomy_version: "kb1.0-v1",
+        model: "ut-light",
+        entity_id: "ent:nimbus",
+        doc_class: "tech_spec",
+        confidence: 0.9,
+        reason: "ok",
+      }],
+    });
+    assert.equal(afterL3.status, 200);
+    assert.equal(KbApplyL3Res.parse(afterL3.body).applied, 1);
+  } finally {
+    nodeKb.close();
+    rmSync(kbRoot, { recursive: true, force: true });
+  }
+});
+
+test("POST /node/v1/kb/apply-meta & apply-l3 are wired on local node over hub.sock", async () => {
+  const kbRoot = mkdtempSync(join(tmpdir(), "sbn-kb-wire-"));
+  const cfgPath = createSyntheticKb(kbRoot);
+  const s = await bootNode(cfgPath);
+  try {
+    // apply-l3 passes schema validation and hits local node handler (Wave 1-0 stub returns skipped_stale: 1)
+    const rL3 = await s.hub.request("POST", "/node/v1/kb/apply-l3", {
+      items: [{
+        artifact_id: "art:work:nimbus",
+        expected_content_sha256: "c".repeat(64),
+        expected_blob_sha256: "",
+        cache_key: "d".repeat(64),
+        taxonomy_version: "kb1.0-v1",
+        model: "ut-light",
+        entity_id: "ent:nimbus",
+        doc_class: "tech_spec",
+        confidence: 0.88,
+        reason: "matches nimbus spec",
+      }],
+    });
+    assert.equal(rL3.status, 200);
+    const l3Body = KbApplyL3Res.parse(rL3.body);
+    assert.equal(l3Body.ok, true);
+
+    // apply-meta validates body (400 on bad payload) and reaches local node handler (Wave 1-0 stub throws 501)
+    const rBadMeta = await s.hub.request("POST", "/node/v1/kb/apply-meta", { artifact_id: "" });
+    assert.equal(rBadMeta.status, 400);
+
+    const rStubMeta = await s.hub.request("POST", "/node/v1/kb/apply-meta", {
+      artifact_id: "art:work:nimbus",
+      pin_canonical: true,
+    });
+    assert.equal(rStubMeta.status, 501);
+    assert.equal((rStubMeta.body as { code?: string }).code, "not_implemented");
+  } finally {
+    await s.end();
+    rmSync(kbRoot, { recursive: true, force: true });
+  }
+});
+
+test("createNodeKb drainVaultOnce catches resolveIngestBlobStore throws cleanly and resets draining flag", async () => {
+  const kbRoot = mkdtempSync(join(tmpdir(), "sbn-kb-drain-"));
+  const cfgPath = createSyntheticKb(kbRoot);
+  // Enable vault block in kb.json so drainVaultOnce executes
+  const rawCfg = JSON.parse(await import("node:fs").then((fs) => fs.readFileSync(cfgPath, "utf8"))) as Record<string, unknown>;
+  rawCfg.vault = { driver: "file", localDir: join(kbRoot, "vault") };
+  writeFileSync(cfgPath, JSON.stringify(rawCfg, null, 2));
+
+  let resolveAttempts = 0;
+  let drainCalls = 0;
+  let closeCalls = 0;
+  const logged: string[] = [];
+
+  const nodeKb = createNodeKb({
+    configPath: cfgPath,
+    watch: false,
+    log: (msg) => logged.push(msg),
+    writeOps: {
+      resolveIngestBlobStore: () => {
+        resolveAttempts++;
+        if (resolveAttempts === 1) {
+          throw new Error("simulated VaultKeyMissingError during store init");
+        }
+        return {
+          owned: true,
+          store: {
+            driver: "file",
+            head: async () => ({ exists: false, bytes: 0 }),
+            getRange: async () => ({ data: Buffer.alloc(0), total: 0 }),
+            getStream: async () => { throw new Error("unused"); },
+            putBuffer: async () => ({ key: "", storedBytes: 0, skippedDuplicate: false }),
+            putFile: async () => ({ key: "", storedBytes: 0, skippedDuplicate: false }),
+            close: () => { closeCalls++; },
+          },
+        };
+      },
+      drainVaultUploadQueue: async () => {
+        drainCalls++;
+        return { processed: 0, uploaded: 0, retried: 0, failed: 0, droppedStale: 0 };
+      },
+    },
+  });
+
+  try {
+    // First call throws inside resolveIngestBlobStore -> must NOT reject unhandled and must reset `draining`
+    await assert.doesNotReject(() => nodeKb.drainVaultOnce());
+    assert.equal(resolveAttempts, 1);
+    assert.equal(drainCalls, 0);
+    assert.ok(logged.some((m) => m.includes("vault queue drain failed")));
+
+    // Second call runs normally (proving `draining` did not deadlock) and closes owned store
+    await assert.doesNotReject(() => nodeKb.drainVaultOnce());
+    assert.equal(resolveAttempts, 2);
+    assert.equal(drainCalls, 1);
+    assert.equal(closeCalls, 1);
   } finally {
     nodeKb.close();
     rmSync(kbRoot, { recursive: true, force: true });

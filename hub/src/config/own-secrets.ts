@@ -8,6 +8,9 @@ export const CORE_OWN_SECRETS: ReadonlySet<string> = new Set([
   "FEISHU_APP_SECRET",
   "RELAY_TOKEN",
   "RELAY_REMOTE_TOKEN",
+  "UT_S3_ACCESS_KEY",
+  "UT_S3_SECRET_KEY",
+  "UT_VAULT_PERSONAL_KEY",
 ]);
 
 // Retain last-known own secrets per config dir so a transient models.yaml load/parse failure never fails open.
@@ -43,7 +46,7 @@ export function ownSecrets(): Set<string> {
   }
 }
 
-/** True when `name` is a Hub-owned secret (core channel/relay, any FCM_* key, or a model endpoint key_ref / secret: base_url). */
+/** True when `name` is a Hub-owned secret (core channel/relay/vault, any FCM_ / UT_S3_ / UT_VAULT_ key, or a model endpoint key_ref / secret: base_url). */
 export function isOwnSecret(name: string, own: ReadonlySet<string> = ownSecrets()): boolean {
-  return own.has(name) || /^FCM_/.test(name);
+  return own.has(name) || /^FCM_/.test(name) || /^UT_S3_/.test(name) || /^UT_VAULT_/.test(name);
 }

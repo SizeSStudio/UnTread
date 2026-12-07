@@ -38,7 +38,8 @@ import { promptFiles, systemPrompt, type SpecialistPromptInfo } from "./runner/p
 import { harnessConf } from "./config/load.ts";
 import type { Runner } from "./runner/types.ts";
 import { registerBuiltinTools } from "./tools/builtin.ts";
-import { createLocalKbTransport } from "./kb/local-transport.ts";
+import { createLocalKbTransport, type LocalKbTransport, type LocalNodeCaller } from "./kb/local-transport.ts";
+import { runKbL3Classify } from "./kb/l3-job.ts";
 import { registerKbTools, setKbNodes } from "./tools/kb.ts";
 import { registerTaskTools, setTaskRuntime } from "./tools/tasks.ts";
 import { allTools, toolsFor, toolsForSpecialist, WORK_SPECIALIST_FORBIDDEN_TOOLS, type SpecialistRunMeta, type ToolCtx } from "./tools/registry.ts";
@@ -66,7 +67,7 @@ import { localPluginRunner } from "./sources/command.ts";
 import { Triage, readByMe, type SendApproval } from "./triage/triage.ts";
 import { sha8, type NoticeBatch } from "./triage/prompts.ts";
 import { holdNotice, isQuiet } from "./import/quiet.ts";
-import { proxyComplete } from "./triage/complete.ts";
+import { proxyCall, proxyComplete } from "./triage/complete.ts";
 import { runBackup } from "./backup.ts";
 import { nodeCheck } from "./check.ts";
 import { createApi, type Api, type WorkspaceRootSpec } from "./api/index.ts";
@@ -209,7 +210,7 @@ export function deliverTriageNotice(db: Db, outbox: Pick<Outbox, "kick">, text: 
  * The channel side (03 「channels」「timers 和 Sentinel」): Feishu when channels.yaml has it, then timers, Sentinel,
  * sources and triage. Every wake-up goes to the dispatcher (kickInbox). Returns the stop, in reverse order.
  */
-async function startChannelSide(db: Db, h: Home, proxyBase: string, dispatcher: Dispatcher, outbox: Outbox, node: NodeLink, side: { triage?: Triage; scheduler?: Scheduler }, runner: Runner, triagePool: AgyTriagePool): Promise<() => Promise<void>> {
+async function startChannelSide(db: Db, h: Home, proxyBase: string, dispatcher: Dispatcher, outbox: Outbox, node: NodeLink, side: { triage?: Triage; scheduler?: Scheduler }, runner: Runner, triagePool: AgyTriagePool, kbTransport: LocalKbTransport, callLocalNode: LocalNodeCaller): Promise<() => Promise<void>> {
   // the morning report's facts from push (夜里来的, 省心中 · 第 N 天); what it took is marked once its input is written ※
   // (approvals, tasks, matters, lens, tidy, outlook: the ledgers' half, ledgers/morning.ts)
   let tookNight: (() => void) | undefined;
@@ -288,6 +289,16 @@ async function startChannelSide(db: Db, h: Home, proxyBase: string, dispatcher: 
       // §读1.3 (W5d): the nightly tidy on the work tier, USER.md past the expert; the diff goes to the admin outlet
       dream: async () => { await runDream({ db, h, runner, expert: dreamExpert(harnessComplete(db, proxyBase, triagePool)) }); },
       dream_diff: async () => { await postDreamDiff(db, h); },
+      // KB 1.0 Wave 1-C: lightweight batch LLM classifier (budgeted in ut.db:kv, writes via live local node)
+      kb_l3_classify: async () => {
+        const res = await runKbL3Classify({
+          db,
+          localKb: kbTransport,
+          callLocalNode,
+          complete: proxyCall(db, proxyBase, 60_000, "kb_l3:"),
+        });
+        if (!res.ok && res.error) throw new Error(res.error);
+      },
       ...ledgerHandlers,
     },
   });
@@ -600,6 +611,25 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
     const late: { d?: Dispatcher } = {};   // the api is made first (the dispatcher streams into its pump)
     // FCM stays off unless console.yaml fcm.enabled and the service account is in secrets.env (Push.fcmEnabled)
     const push = new Push({ db, fcm: httpFcm(o.fcmFetch), replying: (l) => !!late.d?.activeRun(l) });
+    // Live local-node RPC bridge backed strictly by NodeLink live socket (503 local_node_offline if disconnected).
+    const callLocalNode: LocalNodeCaller = async (path, body, timeoutMs = 15_000) => {
+      if (!node.connected()) {
+        return { status: 503, body: { error: "本机知识库写入节点未连接", code: "local_node_offline" } };
+      }
+      try {
+        const r = await node.peerRequest("POST", path, body, { timeoutMs });
+        return { status: r.status, body: r.body };
+      } catch (e) {
+        if (!node.connected()) {
+          return { status: 503, body: { error: "本机知识库写入节点已断开", code: "local_node_offline" } };
+        }
+        const msg = String((e as Error)?.message ?? e).slice(0, 200);
+        if (/没连上|断开了/.test(msg)) {
+          return { status: 503, body: { error: msg, code: "local_node_offline" } };
+        }
+        return { status: 503, body: { error: msg || "本机知识库写入节点无响应", code: "kb_busy" } };
+      }
+    };
     const api = createApi({ push,
       db, blobs: h.blobs, home: h, hubSha: () => revision().sha, status: () => statusOf({ db, startedAt, hubKey, link }), authorize,
       runs: {
@@ -610,9 +640,9 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
           ? late.d.compactLane(l, ins)
           : Promise.resolve({ ok: false, compacted: false, message: "当前运行调度器尚未就绪" }),
       },
-      devices: link, redraftTriage, tasks, kbNodes: kbTransport,
+      devices: link, redraftTriage, tasks, kbNodes: kbTransport, callLocalNode,
       rooms, artifacts, diagnostics, workspaceRoots: resolveWorkspaceRoots, startedAt, version: VERSION,
-      node: nodeRoutes({ blobs: h.blobs, nodes, engine: tasks }),
+      node: nodeRoutes({ db, blobs: h.blobs, nodes, engine: tasks, callLocalNode }),
       itself: {
         status: {
           home: () => h,
@@ -667,7 +697,7 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
     const onOnline = nodes.onOnline;
     nodes.onOnline = (dev, hello) => { onOnline(dev, hello); if (dev === LENS_NODE) void kickLens(); };
     void kickLens();
-    const stopSide = await startChannelSide(db, h, proxyBase, dispatcher, outbox, node, side, runner, triagePool);
+    const stopSide = await startChannelSide(db, h, proxyBase, dispatcher, outbox, node, side, runner, triagePool, kbTransport, callLocalNode);
     opened.push({ close: stopSide });
     outbox.start();
     opened.push({ close: () => outbox.stop() });

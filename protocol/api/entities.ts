@@ -11,8 +11,9 @@ import { Ease, Read } from "./push.ts";
 import { Room } from "./rooms.ts";
 import { Artifact } from "./artifacts.ts";
 import { Project } from "./projects.ts";
+import { KbDocEvent, WikiEntityEvent } from "./kb.ts";
 
-export { PlanStep, PlanStepStatus, Room, Artifact, Project };
+export { PlanStep, PlanStepStatus, Room, Artifact, Project, KbDocEvent, WikiEntityEvent };
 
 const ms = z.number().int();
 const text = z.string();
@@ -1024,6 +1025,8 @@ export const ENTITY_DATA = {
   room: Room,
   artifact: Artifact,
   project: Project,
+  kb_doc: KbDocEvent,
+  wiki_entity: WikiEntityEvent,
 } as const;
 export type EntityName = keyof typeof ENTITY_DATA;
 export const ENTITY_NAMES = Object.keys(ENTITY_DATA) as EntityName[];

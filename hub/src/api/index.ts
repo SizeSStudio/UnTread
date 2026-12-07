@@ -45,6 +45,8 @@ import { workspaceFileRoutes, type WorkspaceRootSpec } from "./workspace-files.t
 import { diagnosticsRoutes, type ContextRuns } from "./diagnostics-routes.ts";
 import { kbGovernanceRoutes } from "./kb-governance.ts";
 import { projectRoutes } from "./project-routes.ts";
+import { kbDocsRoutes, type KbDocsOps } from "./kb-docs.ts";
+import type { LocalNodeCaller } from "../kb/local-transport.ts";
 import { ArtifactService } from "../artifacts/service.ts";
 import type { DiagnosticsRuntime } from "../diagnostics/index.ts";
 import { RoomService } from "../rooms/service.ts";
@@ -87,6 +89,10 @@ export interface ApiDeps {
   itself?: { status?: Omit<StatusDeps, "db" | "blobs">; writes?: Omit<ItselfWriteDeps, "db" | "blobs"> };
   /** the KB node (#107 matter timeline & v0.27 KB governance); missing: local/offline fallback only */
   kbNodes?: KbNodeTransport;
+  /** KB 1.0 Wave 1-C: live local-node RPC caller (backed by NodeLink live socket; 503 local_node_offline if down) */
+  callLocalNode?: LocalNodeCaller;
+  /** KB 1.0 Wave 1-C: optional test overrides for kb-docs routes */
+  kbDocsOps?: KbDocsOps;
   /** v0.27: Multi-Agent War Rooms service; missing: a DB-backed default RoomService is created */
   rooms?: RoomService;
   /** v0.27: In-App HTML Artifacts & Widgets service; missing: a DB+blobs default ArtifactService is created */
@@ -203,7 +209,7 @@ export class Api {
       // v0.27: Multi-Agent War Rooms, HTML Artifacts/Widgets, Global Search, Workspace Files, Diagnostics, MCP Test, Compaction, KB Governance
       ...roomRoutes({ db: d.db, rooms: this.rooms }).map((w) => r(w.method, w.path, w.fn)),
       ...artifactRoutes({ db: d.db, artifacts: this.artifacts }).map((w) => r(w.method, w.path, w.fn)),
-      ...searchRoutes({ db: d.db, agentHome: () => d.home?.agentHome ?? d.itself?.status?.memoryDir?.() }).map((w) => r(w.method, w.path, w.fn)),
+      ...searchRoutes({ db: d.db, agentHome: () => d.home?.agentHome ?? d.itself?.status?.memoryDir?.(), kbNodes: d.kbNodes }).map((w) => r(w.method, w.path, w.fn)),
       ...workspaceFileRoutes({ roots: d.workspaceRoots ?? defaultWorkspaceRoots }).map((w) => r(w.method, w.path, w.fn)),
       ...diagnosticsRoutes({
         db: d.db,
@@ -218,6 +224,14 @@ export class Api {
       ...kbGovernanceRoutes({ db: d.db, kbNodes: d.kbNodes }).map((w) => r(w.method, w.path, w.fn)),
       // PD-08 M1 (#307): Lightweight Project containers
       ...projectRoutes({ db: d.db }).map((w) => r(w.method, w.path, w.fn)),
+      // KB 1.0 Wave 1-C: pure-additive KB docs, detail, doc-meta & Vault original streaming
+      ...kbDocsRoutes({
+        db: d.db,
+        kbNodes: d.kbNodes,
+        callLocalNode: d.callLocalNode,
+        agentHome: () => d.home?.agentHome ?? d.itself?.status?.memoryDir?.(),
+        kbOps: d.kbDocsOps,
+      }).map((w) => r(w.method, w.path, w.fn)),
       // 胶水层行为轨迹 (#117): read-only action trace groups & step drill-down timeline
       r("GET", "/api/v1/traces", (q) => this.#traces(q)),
       r("GET", "/api/v1/traces/([^/]{1,160})", (_q, _c, m) => this.#traceDetail(m[1]!)),

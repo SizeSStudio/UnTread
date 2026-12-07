@@ -34,26 +34,28 @@ import {
 import { describeRepair, isTranscript400Error, repairSessionJsonl } from "./transcript-repair.ts";
 import type { RunOpts, RunResult, Runner } from "./types.ts";
 
-const alias = (t: Tier) => `sbot-${t}`;
+const alias = (t: Tier) => `ut-${t}`;
+const legacyAlias = (t: Tier) => `sbot-${t}`;
 
 export interface PiDirs { agentDir: string; sessions: string; cwd: string }
 export const piDirs = (piRoot: string): PiDirs => ({ agentDir: join(piRoot, "agent"), sessions: join(piRoot, "sessions"), cwd: join(piRoot, "cwd") });
 
-/** models.json for pi: provider "sbot" → the proxy, one model per configured tier alias. No key in the file. */
+/** models.json for pi: provider "ut" (+ legacy "sbot" for resuming older Pi JSONL) → the proxy, one model per configured tier alias. No key in the file. */
 export function writePiModels(d: PiDirs, proxyBase: string) {
   mkdirSync(d.agentDir, { recursive: true });
   let tiers: Partial<Record<Tier, { context?: number; max_tokens?: number }>> = {};
   try { tiers = modelsConf().tiers ?? {}; } catch { /* models.yaml not filled in yet: no models, every run fails and says so */ }
+  const makeModels = (nameFn: (t: Tier) => string) =>
+    TIERS.filter((t) => tiers[t]).map((t) => ({
+      id: nameFn(t), name: nameFn(t), reasoning: false, input: ["text"],
+      contextWindow: tiers[t]!.context ?? 200_000, maxTokens: tiers[t]!.max_tokens ?? 16_000,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },   // metering is the proxy's job
+    }));
   writeFileSync(join(d.agentDir, "models.json"), JSON.stringify({
     providers: {
-      sbot: {
-        baseUrl: proxyBase, api: "anthropic-messages",
-        models: TIERS.filter((t) => tiers[t]).map((t) => ({
-          id: alias(t), name: alias(t), reasoning: false, input: ["text"],
-          contextWindow: tiers[t]!.context ?? 200_000, maxTokens: tiers[t]!.max_tokens ?? 16_000,
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },   // metering is the proxy's job
-        })),
-      },
+      ut: { baseUrl: proxyBase, api: "anthropic-messages", models: makeModels(alias) },
+      // Keep legacy provider block so resuming pre-rebrand Pi JSONL sessions never breaks.
+      sbot: { baseUrl: proxyBase, api: "anthropic-messages", models: makeModels(legacyAlias) },
     },
   }, null, 2));
 }
@@ -220,8 +222,9 @@ export class PiRunner implements Runner {
           allowModelNetwork: false,
           refreshOnCreate: false,
         } as never);
+        await runtime.setRuntimeApiKey("ut", opts.token);
         await runtime.setRuntimeApiKey("sbot", opts.token);
-        const model = runtime.getModel("sbot", alias(tier));
+        const model = runtime.getModel("ut", alias(tier));
         if (model) {
           const modelFitted = this.#compactionSettings(model.contextWindow ?? contextWindow);
           const settingsManager = pi.SettingsManager.inMemory({
@@ -320,8 +323,9 @@ export class PiRunner implements Runner {
       credentials: new InMemoryCredentialStore(), modelsPath: join(this.dirs.agentDir, "models.json"),
       allowModelNetwork: false, refreshOnCreate: false,
     } as never);
+    await runtime.setRuntimeApiKey("ut", o.token);
     await runtime.setRuntimeApiKey("sbot", o.token);
-    const model = runtime.getModel("sbot", alias(o.tier));
+    const model = runtime.getModel("ut", alias(o.tier));
     const fail = (error: string): RunResult => ({ output: "", fullText: "", session_ref: o.session_ref ?? "", stop: "error", error, usage, tools, undelivered: [] });
     if (!model) return fail(`tier ${o.tier} not configured in models.yaml`);
 

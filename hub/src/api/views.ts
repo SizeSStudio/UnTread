@@ -4,7 +4,7 @@
 // Text goes out as data: nothing here renders HTML or follows a link.
 import { existsSync, openSync, readFileSync, readSync, closeSync, statSync } from "node:fs";
 import { join } from "node:path";
-import type { Approval, Artifact, BlobRef, ConfigChange, Device, DiffStat, EntityData, EntityName, Input, Item, Learned, Node, Project, Proposal, Room, Run, Task, TaskPr, TaskSession, Thread, TimelineEntry, Worktree } from "../../../protocol/api/entities.ts";
+import type { Approval, Artifact, BlobRef, ConfigChange, Device, DiffStat, EntityData, EntityName, Input, Item, KbDocEvent, Learned, Node, Project, Proposal, Room, Run, Task, TaskPr, TaskSession, Thread, TimelineEntry, WikiEntityEvent, Worktree } from "../../../protocol/api/entities.ts";
 import type { ArtifactFile } from "../../../protocol/api/artifacts.ts";
 import type { RoomParticipant } from "../../../protocol/api/rooms.ts";
 import { normalizePlanSteps } from "../../../protocol/plan.ts";
@@ -416,6 +416,35 @@ export function projectView(r: Row): Project {
   };
 }
 
+// ── KB 1.0 real-time signal caches (v9.sql) ──────────────────────────────────────────────────────────────────────
+
+export const kbDocSignalView = (r: Row): KbDocEvent => ({
+  id: String(r.id),
+  entity_id: str(r.entity_id),
+  domain: String(r.domain),
+  title: String(r.title),
+  doc_class: String(r.doc_class) as KbDocEvent["doc_class"],
+  lifecycle_status: String(r.lifecycle_status) as KbDocEvent["lifecycle_status"],
+  doc_family_id: String(r.doc_family_id),
+  inbox_state: String(r.inbox_state) as KbDocEvent["inbox_state"],
+  vault_status: String(r.vault_status) as KbDocEvent["vault_status"],
+  version_label: String(r.version_label ?? ""),
+  version_count: Math.max(1, Number(r.version_count ?? 1)),
+  mtime: Number(r.mtime ?? 0),
+  ts: Number(r.ts),
+});
+
+export const wikiEntitySignalView = (r: Row): WikiEntityEvent => ({
+  id: String(r.id),
+  path: String(r.path),
+  title: String(r.title),
+  visibility: String(r.visibility) === "owner" ? "owner" : "work",
+  compiled_at: str(r.compiled_at),
+  dirty: Number(r.dirty ?? 0) !== 0,
+  commit_sha: str(r.commit_sha),
+  ts: Number(r.ts),
+});
+
 /** The table and key behind each entity the stream carries (the rest of W5 is LEDGER_SOURCE in ledger-views.ts). */
 const SOURCE: Record<Exclude<EntityName, LedgerEntityName>, { sql: string; key: (ref: string) => string | number }> = {
   thread: { sql: "SELECT * FROM threads WHERE id = ?", key: (r) => r },
@@ -435,6 +464,8 @@ const SOURCE: Record<Exclude<EntityName, LedgerEntityName>, { sql: string; key: 
   room: { sql: "SELECT * FROM rooms WHERE id = ?", key: (r) => r },
   artifact: { sql: "SELECT * FROM artifacts WHERE id = ?", key: (r) => r },
   project: { sql: "SELECT * FROM projects WHERE id = ?", key: (r) => r },
+  kb_doc: { sql: "SELECT * FROM kb_doc_signals WHERE id = ?", key: (r) => r },
+  wiki_entity: { sql: "SELECT * FROM wiki_entity_signals WHERE id = ?", key: (r) => r },
 };
 
 // LEDGER_SOURCE is only read inside functions: ledger-views.ts imports blobRef from here (a cycle at load time)
@@ -459,6 +490,8 @@ export function fromRow<E extends EntityName>(db: Db, blobs: string, entity: E, 
     case "room": return roomView(db, r) as EntityData[E];
     case "artifact": return artifactView(r) as EntityData[E];
     case "project": return projectView(r) as EntityData[E];
+    case "kb_doc": return kbDocSignalView(r) as EntityData[E];
+    case "wiki_entity": return wikiEntitySignalView(r) as EntityData[E];
     default: return ledgerFromRow(db, blobs, entity as LedgerEntityName, r) as EntityData[E];
   }
   throw new Error(`no view for ${String(entity)}`);

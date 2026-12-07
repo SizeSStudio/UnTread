@@ -239,7 +239,7 @@ describe("PD-08 M1 (#307): Project container model", () => {
 
       const res = migrate(db);
       assert.deepEqual(res, { from: 7, to: LATEST });
-      assert.equal(LATEST, 8);
+      assert.ok(LATEST >= 8);
 
       // Existing matters must remain 100% untouched and NEVER auto-imported into projects
       const matters = db

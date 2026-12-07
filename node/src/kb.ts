@@ -4,26 +4,70 @@
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { KbQueryReq, type KbCapability, type KbQueryRes, type KbScope } from "../../protocol/node/kb.ts";
+import type { DatabaseSync } from "node:sqlite";
+import {
+  KbApplyL3Req,
+  KbApplyMetaReq,
+  KbQueryReq,
+  type KbApplyL3Res,
+  type KbApplyMetaRes,
+  type KbCapability,
+  type KbQueryRes,
+  type KbScope,
+} from "../../protocol/node/kb.ts";
 import {
   dispatchKbTool,
   expandHome,
   getKbStatus,
+  IngestLeaseBusyError,
   KB_TOOLS,
   KB_VERSION,
   KbReadOnlyRecoveryError,
   loadKbConfig,
+  openDb,
   resolveKbConfigPath,
   startLocalWatchers,
+  withDbWriteLock,
   withReadOnlyDb,
+  type KbConfig,
   type LoadedKbConfig,
 } from "../../kb/src/index.ts";
+import {
+  applyDocMetaOverride,
+  DocMetaError,
+  type ApplyDocMetaInput,
+  type ApplyDocMetaResult,
+} from "../../kb/src/curation/override.ts";
+import {
+  applyL3Results,
+  type ApplyL3Item,
+  type ApplyL3Result,
+} from "../../kb/src/curation/llm-classify.ts";
+import {
+  drainVaultUploadQueue,
+  resolveIngestBlobStore,
+} from "../../kb/src/vault/ingest-hook.ts";
+import { loadNodeSecrets } from "./config.ts";
+
+export const APPLY_META_LOCK_TIMEOUT_MS = 10_000;
+export const APPLY_L3_LOCK_TIMEOUT_MS = 30_000;
+export const VAULT_DRAIN_INTERVAL_MS = 60_000;
 
 export interface NodeKb {
   readonly enabled: boolean;
   status(): KbCapability | undefined;
   query(body: unknown): { status: number; body: unknown };
+  applyMeta(body: unknown): Promise<{ status: number; body: unknown }>;
+  applyL3(body: unknown): Promise<{ status: number; body: unknown }>;
+  drainVaultOnce(): Promise<void>;
   close(): void;
+}
+
+export interface NodeKbWriteOps {
+  applyDocMetaOverride?: (db: DatabaseSync, input: ApplyDocMetaInput, cfg?: KbConfig) => ApplyDocMetaResult | Promise<ApplyDocMetaResult>;
+  applyL3Results?: (db: DatabaseSync, items: readonly ApplyL3Item[], cfg?: KbConfig) => ApplyL3Result | Promise<ApplyL3Result>;
+  resolveIngestBlobStore?: typeof resolveIngestBlobStore;
+  drainVaultUploadQueue?: typeof drainVaultUploadQueue;
 }
 
 export interface NodeKbOpts {
@@ -31,6 +75,9 @@ export interface NodeKbOpts {
   env?: NodeJS.ProcessEnv;
   watch?: boolean;
   log?: (msg: string, fields?: Record<string, unknown>) => void;
+  applyMetaTimeoutMs?: number;
+  applyL3TimeoutMs?: number;
+  writeOps?: NodeKbWriteOps;
 }
 
 const SCOPE_RANK: Record<KbScope, number> = {
@@ -96,14 +143,106 @@ export function resolveNodeKbConfig(explicit?: string, env: NodeJS.ProcessEnv = 
   return resolveKbConfigPath(undefined, env);
 }
 
+class KbWriteLockTimeoutError extends Error {
+  readonly code = "kb_busy";
+  constructor(timeoutMs: number) {
+    super(`知识库写入锁等待超时（${timeoutMs}ms），请稍后重试`);
+    this.name = "KbWriteLockTimeoutError";
+  }
+}
+
+function isBusySqliteError(err: unknown): boolean {
+  if (err instanceof KbWriteLockTimeoutError || err instanceof IngestLeaseBusyError) return true;
+  if (!err || typeof err !== "object") return false;
+  const e = err as { errcode?: unknown; code?: unknown; message?: unknown };
+  const code = Number(e.errcode);
+  if (code === 5 || code === 6 || code === 517 || code === 261) return true; // SQLITE_BUSY / SQLITE_LOCKED
+  return /SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(String(e.message ?? ""));
+}
+
 export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
   const env = opts.env ?? process.env;
   const log = opts.log ?? (() => {});
   const configPath = resolveNodeKbConfig(opts.configPath, env);
+  const applyMetaTimeoutMs = opts.applyMetaTimeoutMs ?? APPLY_META_LOCK_TIMEOUT_MS;
+  const applyL3TimeoutMs = opts.applyL3TimeoutMs ?? APPLY_L3_LOCK_TIMEOUT_MS;
+  const applyMetaFn = opts.writeOps?.applyDocMetaOverride ?? applyDocMetaOverride;
+  const applyL3Fn = opts.writeOps?.applyL3Results ?? applyL3Results;
+  const resolveStoreFn = opts.writeOps?.resolveIngestBlobStore ?? resolveIngestBlobStore;
+  const drainQueueFn = opts.writeOps?.drainVaultUploadQueue ?? drainVaultUploadQueue;
   let loaded: LoadedKbConfig | null = null;
   let watcher: { close: () => void; watchedCount: number } | null = null;
+  let drainTimer: ReturnType<typeof setInterval> | null = null;
+  let draining = false;
   let failed = false;
   let closed = false;
+  // Per-NodeKb serialized write queue with bounded acquisition timeout (maps timeouts to 503 kb_busy).
+  let writeTail: Promise<void> = Promise.resolve();
+
+  const runWriteWithTimeout = async <T>(timeoutMs: number, fn: () => Promise<T> | T): Promise<T> => {
+    const prev = writeTail;
+    let release!: () => void;
+    const gate = new Promise<void>((res) => { release = res; });
+    writeTail = prev.then(() => gate, () => gate);
+
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        prev,
+        new Promise<never>((_, rej) => {
+          timer = setTimeout(() => {
+            timedOut = true;
+            rej(new KbWriteLockTimeoutError(timeoutMs));
+          }, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } catch (err) {
+      // Wait for prior turn to settle before releasing our queued gate so later callers keep FIFO order.
+      void prev.finally(() => release());
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+
+    if (timedOut) {
+      release();
+      throw new KbWriteLockTimeoutError(timeoutMs);
+    }
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  };
+
+  const runVaultDrainOnce = async (kb: LoadedKbConfig): Promise<void> => {
+    if (closed || draining || !kb.cfg.vault || !existsSync(kb.cfg.dbPath)) return;
+    draining = true;
+    let resolvedStore: ReturnType<typeof resolveIngestBlobStore> = null;
+    let db: DatabaseSync | null = null;
+    try {
+      const secrets = loadNodeSecrets(env);
+      resolvedStore = resolveStoreFn(
+        kb.cfg,
+        { getSecret: (k: string) => secrets.get(k) } as Parameters<typeof resolveIngestBlobStore>[1],
+      );
+      if (!resolvedStore) return;
+      db = openDb(kb.cfg.dbPath);
+      await drainQueueFn(db, resolvedStore.store);
+    } catch (e) {
+      log("kb vault queue drain failed (non-fatal)", { err: String((e as Error)?.message ?? e).slice(0, 200) });
+    } finally {
+      if (db) {
+        try { db.close(); } catch { /* ignore */ }
+      }
+      if (resolvedStore?.owned) {
+        try { resolvedStore.store.close?.(); } catch { /* ignore */ }
+      }
+      draining = false;
+    }
+  };
 
   const ensureConfig = (): LoadedKbConfig | null => {
     if (closed) return null;
@@ -116,10 +255,9 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
         return null;
       }
       loaded = cfg;
+      const watchAllowed = opts.watch !== false && env.UT_KB_WATCH !== "0" && env.SBOT_KB_WATCH !== "0";
       const shouldWatch =
-        opts.watch !== false &&
-        env.UT_KB_WATCH !== "0" &&
-        env.SBOT_KB_WATCH !== "0" &&
+        watchAllowed &&
         Array.isArray(loaded.cfg.watchDirs) &&
         loaded.cfg.watchDirs.length > 0;
       if (shouldWatch) {
@@ -140,6 +278,11 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
         } catch (e) {
           log("kb watcher failed (non-fatal)", { err: String((e as Error)?.message ?? e).slice(0, 200) });
         }
+      }
+      if (watchAllowed && loaded.cfg.vault && !drainTimer) {
+        const kbRef = loaded;
+        drainTimer = setInterval(() => { void runVaultDrainOnce(kbRef); }, VAULT_DRAIN_INTERVAL_MS);
+        drainTimer.unref?.();
       }
       return loaded;
     } catch (e) {
@@ -227,8 +370,97 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
       }
     },
 
+    async applyMeta(body: unknown): Promise<{ status: number; body: unknown }> {
+      const parsed = KbApplyMetaReq.safeParse(body);
+      if (!parsed.success) {
+        return {
+          status: 400,
+          body: {
+            error: `bad kb apply-meta: ${parsed.error.issues.slice(0, 3).map((i) => `${i.path.join(".") || "body"} ${i.message}`).join("; ")}`,
+            code: "invalid_request",
+          },
+        };
+      }
+      const kb = ensureConfig();
+      if (!kb || !existsSync(kb.cfg.dbPath)) {
+        return { status: 503, body: { error: "本机知识库未配置或未就绪", code: "local_node_offline" } };
+      }
+      try {
+        const res: KbApplyMetaRes = await runWriteWithTimeout(applyMetaTimeoutMs, async () => {
+          let db: DatabaseSync | null = null;
+          try {
+            db = openDb(kb.cfg.dbPath);
+            return await withDbWriteLock(db, () => applyMetaFn(db!, parsed.data, kb.cfg));
+          } finally {
+            if (db) {
+              try { db.close(); } catch { /* ignore */ }
+            }
+          }
+        });
+        return { status: 200, body: res };
+      } catch (e) {
+        if (e instanceof DocMetaError) {
+          return { status: e.status, body: { error: e.message, code: e.code } };
+        }
+        if (isBusySqliteError(e)) {
+          return { status: 503, body: { error: (e as Error).message, code: "kb_busy" } };
+        }
+        const msg = String((e as Error)?.message ?? e).slice(0, 200);
+        log("kb apply-meta failed", { artifact_id: parsed.data.artifact_id, err: msg });
+        return { status: 500, body: { error: `kb apply-meta failed: ${msg}`, code: "internal_error" } };
+      }
+    },
+
+    async applyL3(body: unknown): Promise<{ status: number; body: unknown }> {
+      const parsed = KbApplyL3Req.safeParse(body);
+      if (!parsed.success) {
+        return {
+          status: 400,
+          body: {
+            error: `bad kb apply-l3: ${parsed.error.issues.slice(0, 3).map((i) => `${i.path.join(".") || "body"} ${i.message}`).join("; ")}`,
+            code: "invalid_request",
+          },
+        };
+      }
+      const kb = ensureConfig();
+      if (!kb || !existsSync(kb.cfg.dbPath)) {
+        return { status: 503, body: { error: "本机知识库未配置或未就绪", code: "local_node_offline" } };
+      }
+      try {
+        const res: KbApplyL3Res = await runWriteWithTimeout(applyL3TimeoutMs, async () => {
+          let db: DatabaseSync | null = null;
+          try {
+            db = openDb(kb.cfg.dbPath);
+            return await withDbWriteLock(db, () => applyL3Fn(db!, parsed.data.items, kb.cfg));
+          } finally {
+            if (db) {
+              try { db.close(); } catch { /* ignore */ }
+            }
+          }
+        });
+        return { status: 200, body: res };
+      } catch (e) {
+        if (isBusySqliteError(e)) {
+          return { status: 503, body: { error: (e as Error).message, code: "kb_busy" } };
+        }
+        const msg = String((e as Error)?.message ?? e).slice(0, 200);
+        log("kb apply-l3 failed", { count: parsed.data.items.length, err: msg });
+        return { status: 500, body: { error: `kb apply-l3 failed: ${msg}`, code: "internal_error" } };
+      }
+    },
+
+    async drainVaultOnce(): Promise<void> {
+      const kb = ensureConfig();
+      if (!kb) return;
+      await runVaultDrainOnce(kb);
+    },
+
     close(): void {
       closed = true;
+      if (drainTimer) {
+        clearInterval(drainTimer);
+        drainTimer = null;
+      }
       try { watcher?.close(); } catch { /* ignore */ }
       watcher = null;
       loaded = null;

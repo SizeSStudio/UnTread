@@ -1,12 +1,18 @@
-// Global Full-Text Search route on /api/v1/search (v0.27; protocol/api/search.ts).
+// Global Full-Text Search route on /api/v1/search (v0.27 + KB 1.0 Wave 1-C; protocol/api/search.ts).
 // Searches messages (messages_fts + console run_items/inbox fallback), memory pages (pages_fts),
-// tasks, matters, and war rooms/room_messages, returning redacted plain-text snippets & jump refs.
+// tasks, matters, and war rooms/room_messages. Explicit `scope=kb` queries kb.sqlite (canonical default,
+// optional `include_legacy`); `scope=all` NEVER emits `kb:` refs.
+import type { DatabaseSync } from "node:sqlite";
 import type { z } from "zod";
+import { searchKb } from "../../../kb/src/query.ts";
 import { SearchQuery, type SearchHit, type SearchRes, type SearchScope } from "../../../protocol/api/search.ts";
 import type { Req } from "../../../protocol/frames.ts";
+import { KbQueryRes } from "../../../protocol/node/kb.ts";
 import type { Db, Row } from "../db/db.ts";
+import type { LocalKbTransport } from "../kb/local-transport.ts";
 import { syncPages } from "../memory/wiki.ts";
 import { redact } from "../tools/redact.ts";
+import type { KbNodeTransport } from "../tools/registry.ts";
 import type { Caller } from "./authz.ts";
 import type { Out } from "./ops.ts";
 
@@ -20,6 +26,7 @@ export interface SearchRoute {
 export interface SearchRouteDeps {
   db: Db;
   agentHome?: () => string | undefined;
+  kbNodes?: KbNodeTransport;
 }
 
 const DEFAULT_LIMIT = 20;
@@ -452,16 +459,182 @@ function searchRooms(db: Db, terms: { all: string[] }, perScopeLimit: number): S
   return hits;
 }
 
+function asLocalKb(kbNodes?: KbNodeTransport): LocalKbTransport | undefined {
+  if (!kbNodes) return undefined;
+  const cand = kbNodes as Partial<LocalKbTransport>;
+  return typeof cand.withLocalDb === "function" ? (cand as LocalKbTransport) : undefined;
+}
+
+function searchKbLocal(
+  kbDb: DatabaseSync,
+  rawQuery: string,
+  terms: { all: string[] },
+  perScopeLimit: number,
+  includeLegacy: boolean,
+): SearchHit[] {
+  const hits: SearchHit[] = [];
+  const seen = new Set<string>();
+  const artMetaStmt = kbDb.prepare(
+    "SELECT id, title, summary, lifecycle_status, mtime FROM artifacts WHERE id = ?",
+  );
+
+  // 1) Primary FTS + ontology-boosted KB search (canonical default; post-filter guards Wave 1-0 & post-curation alike).
+  try {
+    const searchOpts = {
+      scope: "owner" as const,
+      limit: Math.min(perScopeLimit * 3, 120),
+      ...(includeLegacy ? { includeLegacy: true, includeSuperseded: true } : {}),
+    } as Parameters<typeof searchKb>[2];
+    const res = searchKb(kbDb, rawQuery, searchOpts);
+    for (const h of res.hits) {
+      if (hits.length >= perScopeLimit) break;
+      if (seen.has(h.artifact_id)) continue;
+      const meta = artMetaStmt.get(h.artifact_id) as
+        | { id: string; title: string; summary: string; lifecycle_status?: string; mtime?: number }
+        | undefined;
+      const lifecycle = String(meta?.lifecycle_status ?? "canonical");
+      if (!includeLegacy && lifecycle !== "canonical") continue;
+      seen.add(h.artifact_id);
+      const mtime = Number(meta?.mtime ?? 0);
+      hits.push({
+        kind: "kb_doc",
+        id: h.artifact_id,
+        title: redact(h.title || meta?.title || h.artifact_id),
+        snippet: makeSnippet(h.snippet || h.heading || meta?.summary || h.title, terms.all),
+        ref: `kb:${h.artifact_id}`,
+        lane: null,
+        ts: Number.isFinite(mtime) && mtime > 0 ? mtime : null,
+      });
+    }
+  } catch {
+    // Fall back to title/summary LIKE match below
+  }
+
+  // 2) Fallback LIKE match on artifact title/summary for short terms or title-only matches.
+  if (hits.length < perScopeLimit && terms.all.length > 0) {
+    try {
+      const conds: string[] = [];
+      const args: (string | number)[] = [];
+      if (!includeLegacy) {
+        conds.push("lifecycle_status = 'canonical'");
+      }
+      for (const t of terms.all) {
+        const pat = escapeLike(t);
+        conds.push("(title LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\')");
+        args.push(pat, pat);
+      }
+      const rows = kbDb
+        .prepare(
+          `SELECT id, title, summary, mtime
+             FROM artifacts
+            WHERE ${conds.join(" AND ")}
+            ORDER BY mtime DESC, id ASC
+            LIMIT ?`,
+        )
+        .all(...args, perScopeLimit) as unknown as { id: string; title: string; summary: string; mtime: number }[];
+      for (const r of rows) {
+        if (hits.length >= perScopeLimit) break;
+        const id = String(r.id);
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const mtime = Number(r.mtime ?? 0);
+        hits.push({
+          kind: "kb_doc",
+          id,
+          title: redact(String(r.title || id)),
+          snippet: makeSnippet(String(r.summary || r.title || ""), terms.all),
+          ref: `kb:${id}`,
+          lane: null,
+          ts: Number.isFinite(mtime) && mtime > 0 ? mtime : null,
+        });
+      }
+    } catch {
+      // ignore if schema unavailable
+    }
+  }
+
+  return hits;
+}
+
+async function searchKbDocs(
+  kbNodes: KbNodeTransport | undefined,
+  rawQuery: string,
+  terms: { all: string[] },
+  perScopeLimit: number,
+  includeLegacy: boolean,
+): Promise<SearchHit[]> {
+  if (!kbNodes) return [];
+  const localKb = asLocalKb(kbNodes);
+  if (localKb) {
+    try {
+      const localHits = localKb.withLocalDb((kbDb) =>
+        searchKbLocal(kbDb, rawQuery, terms, perScopeLimit, includeLegacy),
+      );
+      if (localHits !== undefined) return localHits;
+    } catch {
+      // fall through to remote KB node if any
+    }
+  }
+  const target = kbNodes.kbNode();
+  if (!target) return [];
+  try {
+    const res = await kbNodes.request(
+      target.deviceId,
+      "POST",
+      "/node/v1/kb/query",
+      {
+        tool: "kb_search",
+        args: {
+          query: rawQuery,
+          limit: perScopeLimit,
+          rows: true,
+          ...(includeLegacy ? { include_legacy: true, include_superseded: true } : {}),
+        },
+        scope: "owner",
+        client: "untread-search",
+      },
+      8_000,
+    );
+    if (res.status !== 200) return [];
+    const parsed = KbQueryRes.safeParse(res.body);
+    if (!parsed.success || !parsed.data.ok || !Array.isArray(parsed.data.rows)) return [];
+    const out: SearchHit[] = [];
+    for (const row of parsed.data.rows) {
+      if (out.length >= perScopeLimit) break;
+      const aid = typeof row.artifact_id === "string" ? row.artifact_id : typeof row.id === "string" ? row.id : "";
+      if (!aid) continue;
+      if (!includeLegacy && typeof row.lifecycle_status === "string" && row.lifecycle_status !== "canonical") {
+        continue;
+      }
+      const title = typeof row.title === "string" ? row.title : aid;
+      const snippet = typeof row.snippet === "string" ? row.snippet : typeof row.summary === "string" ? row.summary : title;
+      const mtime = typeof row.mtime === "number" && Number.isFinite(row.mtime) ? row.mtime : null;
+      out.push({
+        kind: "kb_doc",
+        id: aid,
+        title: redact(title),
+        snippet: makeSnippet(snippet, terms.all),
+        ref: `kb:${aid}`,
+        lane: null,
+        ts: mtime,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 export function searchRoutes(d: SearchRouteDeps): SearchRoute[] {
   const { db } = d;
   return [
     {
       method: "GET",
       path: "/api/v1/search",
-      fn: (req, c) => {
+      fn: async (req, c) => {
         if (c.role !== "client") return bad("only a client device", 403);
         const q = parse(SearchQuery, req.query);
-        if (!q) return bad("q is 1–200 chars; scope is all|messages|pages|tasks|matters|rooms; limit is 1–100");
+        if (!q) return bad("q is 1–200 chars; scope is all|messages|pages|tasks|matters|rooms|kb; limit is 1–100");
 
         const scope: SearchScope = q.scope ?? "all";
         const limit = q.limit ?? DEFAULT_LIMIT;
@@ -474,24 +647,30 @@ export function searchRoutes(d: SearchRouteDeps): SearchRoute[] {
         const perScopeLimit = scope === "all" ? Math.min(limit, 30) : Math.min(limit + 1, 101);
         const rawHits: SearchHit[] = [];
 
-        db.tx(() => {
-          const threadsByLane = scope === "all" || scope === "messages" ? threadLookup(db) : new Map();
-          if (scope === "all" || scope === "messages") {
-            rawHits.push(...searchMessages(db, terms, perScopeLimit, threadsByLane));
-          }
-          if (scope === "all" || scope === "pages") {
-            rawHits.push(...searchPages(db, terms, perScopeLimit, d.agentHome?.()));
-          }
-          if (scope === "all" || scope === "tasks") {
-            rawHits.push(...searchTasks(db, terms, perScopeLimit));
-          }
-          if (scope === "all" || scope === "matters") {
-            rawHits.push(...searchMatters(db, terms, perScopeLimit));
-          }
-          if (scope === "all" || scope === "rooms") {
-            rawHits.push(...searchRooms(db, terms, perScopeLimit));
-          }
-        });
+        if (scope === "kb") {
+          const includeLegacy = q.include_legacy === "1" || q.include_legacy === "true";
+          rawHits.push(...(await searchKbDocs(d.kbNodes, q.q, terms, perScopeLimit, includeLegacy)));
+        } else {
+          // Invariant: scope=all MUST NOT query KB or emit `kb:` refs.
+          db.tx(() => {
+            const threadsByLane = scope === "all" || scope === "messages" ? threadLookup(db) : new Map();
+            if (scope === "all" || scope === "messages") {
+              rawHits.push(...searchMessages(db, terms, perScopeLimit, threadsByLane));
+            }
+            if (scope === "all" || scope === "pages") {
+              rawHits.push(...searchPages(db, terms, perScopeLimit, d.agentHome?.()));
+            }
+            if (scope === "all" || scope === "tasks") {
+              rawHits.push(...searchTasks(db, terms, perScopeLimit));
+            }
+            if (scope === "all" || scope === "matters") {
+              rawHits.push(...searchMatters(db, terms, perScopeLimit));
+            }
+            if (scope === "all" || scope === "rooms") {
+              rawHits.push(...searchRooms(db, terms, perScopeLimit));
+            }
+          });
+        }
 
         rawHits.sort((a, b) => (b.ts ?? 0) - (a.ts ?? 0));
         const total = rawHits.length;
