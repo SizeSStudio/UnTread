@@ -16,7 +16,7 @@
 // Errors: 400 bad body, 403 role (a node can't call /api/v1 at all), 404, 409 version conflict or already decided
 // (body: Conflict, with the current entity), 410 expired / superseded / invalidated (same body).
 import { z } from "zod";
-import { Approval, Input, Learned, MatterOp, Proposal, Run, SelfItem, Thread, Tidy } from "./entities.ts";
+import { Approval, Input, Learned, MatterOp, Project, Proposal, Run, SelfItem, Thread, Tidy } from "./entities.ts";
 import { DeliverySummary } from "./read.ts";
 
 const ms = z.number().int();
@@ -42,6 +42,7 @@ export const Conflict = z.object({
   tidy: Tidy.optional(),
   matter_op: MatterOp.optional(),
   self_item: SelfItem.optional(),
+  project: Project.optional(),
   /** a hash-locked page (PUT /api/v1/self/page): its hash now */
   hash: z.string().optional(),
 });
@@ -61,8 +62,11 @@ export const ThreadCreateReq = z.object({
   domain: z.enum(["work", "personal"]).optional(),
   /** #189: optional specialist profile id for direct specialist chat threads */
   specialist_id: z.string().regex(/^[a-z][a-z0-9_-]{1,31}$/).optional(),
+  /** PD-08 (#307): optional Project container id to bind this thread to */
+  project_id: z.string().trim().min(1).max(100).nullable().optional(),
 });
 export type ThreadCreateReq = z.infer<typeof ThreadCreateReq>;
+export { ThreadCreateReq as CreateThreadReq };
 export const ThreadRes = z.object({ thread: Thread });
 export type ThreadRes = z.infer<typeof ThreadRes>;
 
@@ -76,8 +80,11 @@ export const ThreadPatchReq = z.object({
   pinned: z.boolean().optional(),
   status: z.enum(["open", "archived"]).optional(),
   matter_id: z.number().int().positive().nullable().optional(),
+  /** PD-08 (#307): move thread to a Project (null unbinds back to uncategorized) */
+  project_id: z.string().trim().min(1).max(100).nullable().optional(),
 });
 export type ThreadPatchReq = z.infer<typeof ThreadPatchReq>;
+export { ThreadPatchReq as PatchThreadReq };
 
 /** One inline attachment uploaded with a chat message (stored into Hub blobs; total per-message payload stays within the 1 MiB Noise frame budget). */
 export const MessageAttachmentReq = z.object({
@@ -289,6 +296,10 @@ export const WRITES: Readonly<Record<string, { kind: WriteKind; locked?: true }>
   "PATCH /api/v1/matters/:id/stage": { kind: "confirmed" },
   "POST /api/v1/memory/kb-claim-stage": { kind: "confirmed" },
   "POST /api/v1/threads/:id/compact": { kind: "confirmed" },
+  // PD-08 (#307): Lightweight Project containers
+  "POST /api/v1/projects": { kind: "confirmed" },
+  "PATCH /api/v1/projects/:id": { kind: "optimistic" },
+  "POST /api/v1/projects/:id/archive": { kind: "optimistic" },
 };
 
 /**

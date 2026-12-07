@@ -30,7 +30,7 @@ import { Pump, type Conn, type PumpOpts } from "./pump.ts";
 import { writeRoutes, type DeviceWrites, type Runs } from "./writes.ts";
 import { taskWriteRoutes, type TaskWrites } from "./task-writes.ts";
 import type { Out } from "./ops.ts";
-import { approvalView, deviceView, easeView, headSeq, nodeView, readView, runView, taskView, threadView, timeline, worktreeView } from "./views.ts";
+import { approvalView, deviceView, easeView, headSeq, nodeView, projectView, readView, runView, taskView, threadView, timeline, worktreeView } from "./views.ts";
 import { pushRoutes } from "./push-routes.ts";
 import { itselfStatusRoutes, type StatusDeps } from "./itself-status.ts";
 import { itselfWriteRoutes, type ItselfWriteDeps } from "./itself-writes.ts";
@@ -44,6 +44,7 @@ import { searchRoutes } from "./search-routes.ts";
 import { workspaceFileRoutes, type WorkspaceRootSpec } from "./workspace-files.ts";
 import { diagnosticsRoutes, type ContextRuns } from "./diagnostics-routes.ts";
 import { kbGovernanceRoutes } from "./kb-governance.ts";
+import { projectRoutes } from "./project-routes.ts";
 import { ArtifactService } from "../artifacts/service.ts";
 import type { DiagnosticsRuntime } from "../diagnostics/index.ts";
 import { RoomService } from "../rooms/service.ts";
@@ -215,6 +216,8 @@ export class Api {
         mcpTester: d.mcpTester,
       }).map((w) => r(w.method, w.path, w.fn)),
       ...kbGovernanceRoutes({ db: d.db, kbNodes: d.kbNodes }).map((w) => r(w.method, w.path, w.fn)),
+      // PD-08 M1 (#307): Lightweight Project containers
+      ...projectRoutes({ db: d.db }).map((w) => r(w.method, w.path, w.fn)),
       // 胶水层行为轨迹 (#117): read-only action trace groups & step drill-down timeline
       r("GET", "/api/v1/traces", (q) => this.#traces(q)),
       r("GET", "/api/v1/traces/([^/]{1,160})", (_q, _c, m) => this.#traceDetail(m[1]!)),
@@ -352,6 +355,7 @@ export class Api {
         tasks: db.all<Row>(`SELECT * FROM tasks WHERE status NOT IN ${ENDED_TASK} ORDER BY ts`).map((r) => taskView(blobs, r, db)),
         devices: db.all<Row>("SELECT * FROM devices WHERE removed_at IS NULL ORDER BY created_at").map(deviceView),
         nodes: db.all<Row>("SELECT * FROM nodes ORDER BY device_id").map((r) => nodeView(db, r)),
+        projects: db.all<Row>("SELECT * FROM projects WHERE status = 'active' ORDER BY sort_order ASC, updated_at DESC, created_at ASC").map(projectView),
         ease: easeView(db.one<Row>("SELECT v FROM kv WHERE k = 'ease'")),
         reads,
       };

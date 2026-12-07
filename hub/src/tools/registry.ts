@@ -54,6 +54,7 @@ export interface TaskToolEngine {
     origin_turn?: TurnContext;
     permission?: "strict" | "workspace-auto";
     matter_id?: number;
+    project_id?: string | null;
     specialist?: SpecialistRunMeta;
     parent_id?: string;
     depends_on?: Array<{ task_id: string; require_done: boolean }>;

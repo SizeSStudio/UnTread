@@ -12,6 +12,7 @@ import { ACT_LABEL, groupsReviewSummary } from "../channels/feishu/observer.ts";
 import { formatTaskDuration } from "../tasks/engine-finish.ts";
 import { redact } from "../tools/redact.ts";
 import type { TaskNodeView } from "../tools/registry.ts";
+import { isFeishuGroupOrSharedLane } from "../api/project-routes.ts";
 import { seesPersonal, type Col, type TurnContext } from "../turn.ts";
 
 export const LIMITS: Record<string, number> = {
@@ -176,14 +177,20 @@ export function liveTasksSection(
 
   const activeTasks: string[] = [];
   try {
-    const personalFilter = col === "system"
+    const personalMatterFilter = col === "system"
       ? " AND (tasks.matter_id IS NULL OR NOT EXISTS (SELECT 1 FROM matters m WHERE m.id = tasks.matter_id AND m.domain = 'personal'))"
+      : "";
+    const hidePersonalProject =
+      col !== "typed"
+      || (lane !== undefined && (!seesPersonal(lane) || isFeishuGroupOrSharedLane(lane)));
+    const personalProjectFilter = hidePersonalProject
+      ? " AND (tasks.project_id IS NULL OR NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id AND p.domain = 'personal'))"
       : "";
     const rows = db.all<Row>(
       `SELECT id, goal, status, node, agent, attempt, started, ts
          FROM tasks
         WHERE status IN ('queued','running','waiting','waiting_node','interrupted')
-          AND NOT EXISTS (SELECT 1 FROM kv WHERE k = 'task.profile:' || tasks.id AND v = 'lens')${personalFilter}
+          AND NOT EXISTS (SELECT 1 FROM kv WHERE k = 'task.profile:' || tasks.id AND v = 'lens')${personalMatterFilter}${personalProjectFilter}
         ORDER BY
           CASE status
             WHEN 'waiting' THEN 0

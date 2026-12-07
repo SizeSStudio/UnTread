@@ -4,7 +4,7 @@
 // Text goes out as data: nothing here renders HTML or follows a link.
 import { existsSync, openSync, readFileSync, readSync, closeSync, statSync } from "node:fs";
 import { join } from "node:path";
-import type { Approval, Artifact, BlobRef, ConfigChange, Device, DiffStat, EntityData, EntityName, Input, Item, Learned, Node, Proposal, Room, Run, Task, TaskPr, TaskSession, Thread, TimelineEntry, Worktree } from "../../../protocol/api/entities.ts";
+import type { Approval, Artifact, BlobRef, ConfigChange, Device, DiffStat, EntityData, EntityName, Input, Item, Learned, Node, Project, Proposal, Room, Run, Task, TaskPr, TaskSession, Thread, TimelineEntry, Worktree } from "../../../protocol/api/entities.ts";
 import type { ArtifactFile } from "../../../protocol/api/artifacts.ts";
 import type { RoomParticipant } from "../../../protocol/api/rooms.ts";
 import { normalizePlanSteps } from "../../../protocol/plan.ts";
@@ -63,11 +63,13 @@ export function mainlineOf(db: Db, matterId: number | null): number | null {
 export const threadView = (db: Db, r: Row): Thread => {
   const matterId = int(r.matter_id);
   const specialistId = str(r.specialist_id);
+  const projectId = str(r.project_id);
   return {
     id: String(r.id), lane: String(r.lane), kind: String(r.kind), domain: String(r.domain), title: str(r.title),
     matter_id: matterId, task_id: str(r.task_id), status: String(r.status), pinned: Number(r.pinned) === 1,
     created_at: Number(r.created_at), last_item_at: int(r.last_item_at), mainline_id: mainlineOf(db, matterId),
     specialist_id: specialistId,
+    project_id: projectId,
   };
 };
 
@@ -186,6 +188,7 @@ export function taskView(blobs: string, r: Row, db?: Db, o: { detail?: boolean; 
     room_id: str(r.room_id),
     review_state: str(r.review_state),
     watch_json: str(r.watch_json),
+    project_id: str(r.project_id),
   };
   if (!db) return base;
   const id = String(r.id), now = o.now ?? Date.now();
@@ -391,6 +394,28 @@ export function artifactView(r: Row): Artifact {
   };
 }
 
+// ── PD-08 M1 (#307): Lightweight Project containers (v8.sql) ─────────────────────────────────────────────────────
+
+export function projectView(r: Row): Project {
+  const rawChats = json(r.feishu_chat_ids_json);
+  const feishuChatIds = Array.isArray(rawChats)
+    ? rawChats.filter((x): x is string => typeof x === "string" && x.trim().length > 0)
+    : [];
+  return {
+    id: String(r.id),
+    name: String(r.name),
+    domain: String(r.domain) === "personal" ? "personal" : "work",
+    workspace_path: str(r.workspace_path),
+    node_id: str(r.node_id),
+    default_executor: str(r.default_executor),
+    feishu_chat_ids: feishuChatIds,
+    sort_order: Number(r.sort_order ?? 0),
+    status: String(r.status) === "archived" ? "archived" : "active",
+    created_at: Number(r.created_at),
+    updated_at: Number(r.updated_at),
+  };
+}
+
 /** The table and key behind each entity the stream carries (the rest of W5 is LEDGER_SOURCE in ledger-views.ts). */
 const SOURCE: Record<Exclude<EntityName, LedgerEntityName>, { sql: string; key: (ref: string) => string | number }> = {
   thread: { sql: "SELECT * FROM threads WHERE id = ?", key: (r) => r },
@@ -409,6 +434,7 @@ const SOURCE: Record<Exclude<EntityName, LedgerEntityName>, { sql: string; key: 
   config: { sql: "SELECT * FROM config_changes WHERE id = ?", key: Number },
   room: { sql: "SELECT * FROM rooms WHERE id = ?", key: (r) => r },
   artifact: { sql: "SELECT * FROM artifacts WHERE id = ?", key: (r) => r },
+  project: { sql: "SELECT * FROM projects WHERE id = ?", key: (r) => r },
 };
 
 // LEDGER_SOURCE is only read inside functions: ledger-views.ts imports blobRef from here (a cycle at load time)
@@ -432,6 +458,7 @@ export function fromRow<E extends EntityName>(db: Db, blobs: string, entity: E, 
     case "config": return configChangeView(r) as EntityData[E];
     case "room": return roomView(db, r) as EntityData[E];
     case "artifact": return artifactView(r) as EntityData[E];
+    case "project": return projectView(r) as EntityData[E];
     default: return ledgerFromRow(db, blobs, entity as LedgerEntityName, r) as EntityData[E];
   }
   throw new Error(`no view for ${String(entity)}`);

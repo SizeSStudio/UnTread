@@ -2,6 +2,16 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### 轻量 Project 容器模型与线程/任务自动继承（#307，PD-08 M1，2026-12-07）
+更新 `docs/tech/04-schema.md`、协议层（`protocol/api/projects.ts`、纯加法扩展）与共享客户端层：
+- **缘由**：自动分拣产生的零碎 `matters` 与用户长期经营的 Project 工作区职责冲突，导致多线程与多 Agent 后台任务找不到归属项目。
+- **改动**：
+  - 数据库升级至 `v8.sql`（不修改 `v1..v7`）：新增 `projects` 表（`STRICT`）及 `threads.project_id`、`tasks.project_id` 可空列与索引；存量 `matters` 零变动，继续留在「办事」收件箱。
+  - 协议与 Hub 新增 `/api/v1/projects` CRUD（`GET`、`POST`、`PATCH /:id`、`POST /:id/archive`，全量接入 `client_ops` 与 `change_log` `entity='project'` 并纳入 `bootstrap` 快照）；扩展线程与任务读写接口支持 `project_id`。
+  - 在绑定了 `project_id` 的线程中发起 `task_start` 或 `POST /api/v1/tasks` 时，自动继承 `project_id`，未显式指定时优雅回退项目的 `workspace_path`、`node_id` 与 `default_executor`，并将 `project_id` 自动写入 `kind='task'` 伴生线程。
+  - 严守 §读5.1：`domain === 'personal'` 的 Project 禁止绑定 `feishu_chat_ids`，严禁暴露给飞书群（`feishu:wb:*`）或他人会话（`others`）；零 D 级权限/审批/沙箱放宽。
+  - `clients/shared` 同步注册 `project` 实体同步与 `createProject / patchProject / archiveProject` 及线程/任务 `project_id` 动作。
+
 ### Node MCP 统一命名 `"untread"`、镜头工具去撞名 `lens_read` 与前端前缀统一清洗（Wave 0-A，2026-12-07）
 更新 §办1.1、§办3.2（`docs/design/01-do.md`）、§参3（`docs/design/03-cross.md`）：
 - **缘由**：Node 侧 5 处 MCP Server 仍遗留 `"sbot"`，且断网镜头材料读取工具 `kb_read` 与知识库工具家族撞名，前端仅剥离 `mcp_untread_`，导致界面直接暴露 `mcp_sbot_kb_read`。

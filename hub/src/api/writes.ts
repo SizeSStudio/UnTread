@@ -86,15 +86,41 @@ export function writeRoutes(d: WriteDeps): { method: Req["method"]; path: string
     // ── threads (§触6.5) ──
     { method: "POST", path: "/api/v1/threads", fn: op("thread.create", (req, c) => {
       const b = parse(ThreadCreateReq, req.body);
-      if (!b) return bad("body: { title?, matter_id?, domain?: work|personal, specialist_id? }");
+      if (!b) return bad("body: { title?, matter_id?, domain?: work|personal, specialist_id?, project_id? }");
       let kind = "general", domain = b.domain ?? "work", title = b.title ?? null;   // ※ a general thread is work unless I say
       let specialistId: string | null = null;
+      let projectId: string | null = null;
+      let projectDomain: "work" | "personal" | null = null;
+      if (b.project_id != null) {
+        const prj = db.one<{ id: string; domain: string; status: string }>("SELECT id, domain, status FROM projects WHERE id = ?", b.project_id);
+        if (!prj) return bad("no such project", 404);
+        if (prj.status === "archived") return bad("该项目已归档，不能新建对话", 409);
+        projectId = prj.id;
+        projectDomain = prj.domain === "personal" ? "personal" : "work";
+        if (b.domain !== undefined && b.domain !== projectDomain) {
+          return bad(
+            projectDomain === "personal"
+              ? "私人项目只能创建私人域对话（§读5.1）"
+              : "工作域项目下不可创建私人域对话（§读5.1）",
+            409,
+          );
+        }
+        domain = projectDomain;
+      }
       if (b.specialist_id) {
         const sp = specialistById(b.specialist_id);
         if (!sp) return bad(`没有找到专项幕僚：${b.specialist_id}`, 404);
         if (!sp.enabled) return bad(`专项幕僚「${sp.name}」当前已停用`, 409);
         if (sp.domain === "work" && b.domain === "personal") {
           return bad(`专项幕僚「${sp.name}」属于工作域，不能创建为私人域对话`, 409);
+        }
+        if (projectDomain && sp.domain !== projectDomain) {
+          return bad(
+            projectDomain === "personal"
+              ? `工作域专项幕僚「${sp.name}」不可关联私人项目（§读5.1）`
+              : `私人域专项幕僚「${sp.name}」不可关联工作域项目（§读5.1）`,
+            409,
+          );
         }
         specialistId = sp.id;
         domain = sp.domain;
@@ -106,18 +132,23 @@ export function writeRoutes(d: WriteDeps): { method: Req["method"]; path: string
         if (specialistId && domain === "work" && mt.domain === "personal") {
           return bad("工作域专项幕僚对话不可关联私人事项", 409);
         }
+        if (projectDomain === "work" && mt.domain === "personal") {
+          return bad("私人事项不可关联工作域项目（§读5.1）", 409);
+        }
         // a personal matter's thread is always personal (§读5.1); work matters may narrow to personal
-        kind = "matter"; domain = mt.domain === "personal" ? "personal" : (specialistId ? domain : (b.domain ?? "work")); title = title ?? mt.title;
+        kind = "matter";
+        domain = mt.domain === "personal" || projectDomain === "personal" ? "personal" : (specialistId ? domain : (b.domain ?? "work"));
+        title = title ?? mt.title;
       }
       const now = Date.now(), id = newThreadId(now);
-      db.run("INSERT INTO threads(id, lane, kind, domain, title, matter_id, specialist_id, created_by_device, created_at, last_item_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        id, `console:t:${id}`, kind, domain, title, b.matter_id ?? null, specialistId, c.device_id, now, now);
+      db.run("INSERT INTO threads(id, lane, kind, domain, title, matter_id, specialist_id, project_id, created_by_device, created_at, last_item_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        id, `console:t:${id}`, kind, domain, title, b.matter_id ?? null, specialistId, projectId, c.device_id, now, now);
       return { status: 200, body: { thread: threadView(db, thread(id)!) } satisfies ThreadRes };
     }) },
 
     { method: "PATCH", path: "/api/v1/threads/([^/]{1,80})", fn: op("thread.patch", (req, _c, m) => {
       const b = parse(ThreadPatchReq, req.body);
-      if (!b) return bad("body: { title?: string|null, pinned?, status?: open|archived, matter_id?: number|null }");
+      if (!b) return bad("body: { title?: string|null, pinned?, status?: open|archived, matter_id?: number|null, project_id?: string|null }");
       const t = thread(m[1]!);
       if (!t) return bad("no such thread", 404);
       const sets: string[] = [], args: (string | number | null)[] = [];
@@ -137,6 +168,28 @@ export function writeRoutes(d: WriteDeps): { method: Req["method"]; path: string
           if (mt.domain === "personal" && t.domain !== "personal") return conflict(409, { thread: threadView(db, t) }, "私事只能挂私人对话");
         }
         sets.push("matter_id = ?", "kind = ?"); args.push(b.matter_id, b.matter_id === null ? "general" : "matter");
+      }
+      if (b.project_id !== undefined) {
+        const laneStr = String(t.lane);
+        if (laneStr === MAIN_LANE || laneStr === "feishu:dm:owner") {
+          return conflict(409, { thread: threadView(db, t) }, "置顶主对话与飞书私聊入口不可归属到单个项目");
+        }
+        if (b.project_id !== null) {
+          const prj = db.one<{ id: string; domain: string; status: string }>("SELECT id, domain, status FROM projects WHERE id = ?", b.project_id);
+          if (!prj) return bad("no such project", 404);
+          if (prj.status === "archived") return conflict(409, { thread: threadView(db, t) }, "该项目已归档，无法移入对话");
+          if (prj.domain === "personal" && laneStr.startsWith("feishu:")) {
+            return conflict(409, { thread: threadView(db, t) }, "飞书线程不可挂载到私人项目（§读5.1）");
+          }
+          if (prj.domain === "personal" && t.domain !== "personal") {
+            return conflict(409, { thread: threadView(db, t) }, "私人项目只能挂载私人域对话（§读5.1）");
+          }
+          if (prj.domain !== "personal" && t.domain === "personal") {
+            return conflict(409, { thread: threadView(db, t) }, "私人域对话不可移入工作域项目（§读5.1）");
+          }
+        }
+        sets.push("project_id = ?");
+        args.push(b.project_id);
       }
       if (sets.length) db.run(`UPDATE threads SET ${sets.join(", ")} WHERE id = ?`, ...args, String(t.id));
       return { status: 200, body: { thread: threadView(db, thread(String(t.id))!) } satisfies ThreadRes };

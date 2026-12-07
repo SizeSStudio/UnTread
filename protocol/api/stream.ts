@@ -19,7 +19,7 @@
 // - `delta.chunk_seq` counts from 1 per item; take a delta only when it is the last one you have + 1 (a `snapshot`
 //   sets that count to its `chunk_seq`); otherwise wait for the next snapshot.
 import { z } from "zod";
-import { Approval, Device, Node, Run, Task, Thread, TimelineEntry } from "./entities.ts";
+import { Approval, Device, Node, Project, Run, Task, Thread, TimelineEntry } from "./entities.ts";
 import { Ease, Read } from "./push.ts";
 
 const seq = z.number().int().nonnegative();
@@ -50,6 +50,8 @@ export const BootstrapRes = z.object({
   reads: z.array(Read).optional(),
   /** every node (W4; an older hub leaves it out) */
   nodes: z.array(Node).optional(),
+  /** PD-08 (#307): active projects for the client sidebar project tree (older hubs omit it) */
+  projects: z.array(Project).optional(),
 });
 export type BootstrapRes = z.infer<typeof BootstrapRes>;
 

@@ -416,6 +416,7 @@ CREATE TABLE tasks(
   room_id TEXT,                      -- v6 (v0.27)：关联协同作战室 id
   review_state TEXT,                 -- v6 (v0.27)：none|in_review|changes_requested|approved
   watch_json TEXT,                   -- v6 (v0.27)：后台 PR/CI/评论盯守配置 JSON
+  project_id TEXT,                   -- v8 (#307, PD-08 M1)：归属项目容器 id（省略时从发起线程继承）
   started INTEGER, ended INTEGER,
   ts INTEGER NOT NULL
 ) STRICT;
@@ -423,6 +424,7 @@ CREATE INDEX tasks_status ON tasks(status);
 CREATE INDEX tasks_node ON tasks(node, status);
 CREATE INDEX tasks_parent ON tasks(parent_id);
 CREATE INDEX tasks_room ON tasks(room_id);
+CREATE INDEX idx_tasks_project_id ON tasks(project_id);
 ```
 - `waiting`：等我。对应 `approvals` 里 kind=glance|ask、task_id 和 attempt 对得上的 pending 行。
 - `waiting_node`：等这台机器（失联）。
@@ -565,6 +567,7 @@ CREATE TABLE threads(
   title TEXT,
   matter_id INTEGER, task_id TEXT,
   specialist_id TEXT,                -- v4 (#189)：可选绑定专项幕僚 ID（specialists.yaml）
+  project_id TEXT,                   -- v8 (#307, PD-08 M1)：归属项目容器 id（NULL = 未归类）
   status TEXT NOT NULL DEFAULT 'open', -- open|archived（我收起的，不删）
   pinned INTEGER NOT NULL DEFAULT 0,
   created_by_device TEXT,
@@ -572,6 +575,7 @@ CREATE TABLE threads(
   last_item_at INTEGER               -- 进输入、run 结束时更新，不按每个 item 更新
 ) STRICT;
 CREATE INDEX threads_list ON threads(status, pinned, last_item_at);
+CREATE INDEX idx_threads_project_id ON threads(project_id);
 ```
 - 按主线分组在读取时沿 `matters.parent_id`、`merged_into` 算，不存（§触6.5）。
 
@@ -1358,6 +1362,28 @@ CREATE INDEX kb_claim_gov_stage ON kb_claim_governance(stage, updated_at);
 CREATE INDEX kb_claim_gov_entity ON kb_claim_governance(entity_id);
 ```
 
+### 9.7 轻量 Project 容器（v8，PD-08 M1 #307）
+
+**projects**　新（v8，#307）· 保留 · 显式（project）· 按行（domain；`personal` 严禁绑定飞书群或暴露给共享/他人会话，§读5.1）· 不删
+```sql
+CREATE TABLE projects(
+  id TEXT PRIMARY KEY,               -- prj_<id>
+  name TEXT NOT NULL,
+  domain TEXT NOT NULL DEFAULT 'work', -- work|personal
+  workspace_path TEXT,
+  node_id TEXT,
+  default_executor TEXT,
+  feishu_chat_ids_json TEXT NOT NULL DEFAULT '[]',
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active', -- active|archived
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX idx_projects_status_sort ON projects(status, sort_order, updated_at);
+```
+- 存量自动分拣出的 `matters` 不自动灌入 `projects`，继续留在「办事」收件箱。
+- 创建/修改/归档通过 `/api/v1/projects` 写库并在同一事务内 `emit("project", id)`；`bootstrap` 快照下发活跃项目。
+
 ## 10 change_log 触发器
 
 pump 怎么读、合并、按角色过滤、心跳、发 `reset`，都见 §触6.4，这里不重复。这里只定哪张表怎么写进 `change_log`。
@@ -1383,6 +1409,7 @@ pump 怎么读、合并、按角色过滤、心跳、发 `reset`，都见 §触6
 | threads | thread | 触发器 | 客户端、run、任务、事都会建或改 |
 | config_changes | config | 触发器 | §触6.4 点了名；行里只有名字和 diff，没有密钥值 |
 | devices | device | 显式 | 只有 link 写；`last_seen` 不发 |
+| projects | project | 显式 | 只有 project-routes 写；并纳入客户端 bootstrap 快照 |
 | nodes | node | 显式 | 只有 nodes 模块写；状态变了才发，心跳不发 |
 | task_sessions、worktrees、task_prs | task（ref = task_id） | 显式 | 只有 tasks 模块写 |
 | reads | read | 显式 | 只有 push 写 |
