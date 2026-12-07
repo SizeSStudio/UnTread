@@ -35,12 +35,14 @@ import {
   formatVersionBadge,
   groupEntitiesForTree,
   gunzipBytesToText,
+  hasPdfMagicBytes,
   hasPendingKbOpen,
   inferSuggestedRule,
   isOfficePreviewableDoc,
   KB_BROWSER_HTML_SANDBOX,
   KB_DESKTOP_ARTIFACT_SANDBOX,
   KB_HTML_STRICT_META_CSP,
+  OFFICE_PREVIEW_RPC_TIMEOUT_MS,
   OFFICE_PREVIEW_UNAVAILABLE_NOTICE,
   paginateSessionTurns,
   parseCsvPreview,
@@ -1032,12 +1034,18 @@ describe('Wave 4 UI Polish: ⌘5 知识 navigation shortcut & Office PDF preview
     const splitAt = 16
     const chunks = [pdfBytes.subarray(0, splitAt), pdfBytes.subarray(splitAt)]
     const queries: Record<string, string>[] = []
+    const timeouts: (number | undefined)[] = []
     const sha = 'b'.repeat(64)
 
-    const fakeReq = async (_m: 'GET', reqPath: string, opts?: { query?: Record<string, string> }) => {
+    const fakeReq = async (
+      _m: 'GET',
+      reqPath: string,
+      opts?: { query?: Record<string, string>; timeoutMs?: number },
+    ) => {
       assert.equal(reqPath, '/api/v1/kb/original')
       const q = opts?.query ?? {}
       queries.push(q)
+      timeouts.push(opts?.timeoutMs)
       const off = Number(q.offset ?? 0)
       const part = off === 0 ? chunks[0]! : chunks[1]!
       const next = off === 0 ? chunks[0]!.length : null
@@ -1090,6 +1098,9 @@ describe('Wave 4 UI Polish: ⌘5 知识 navigation shortcut & Office PDF preview
     assert.ok(Number(queries[0]!.len) > 0)
     assert.equal(queries[1]!.preview, 'pdf')
     assert.equal(queries[1]!.offset, String(splitAt))
+    assert.ok(OFFICE_PREVIEW_RPC_TIMEOUT_MS >= 45_000, 'preview=pdf RPC timeout must be >= 45s for cold soffice conversion')
+    assert.equal(timeouts[0], OFFICE_PREVIEW_RPC_TIMEOUT_MS)
+    assert.equal(timeouts[1], OFFICE_PREVIEW_RPC_TIMEOUT_MS)
     assert.deepEqual(progress, [splitAt, pdfBytes.length])
 
     // Toggling back and forth on the same doc + sha reuses the cached blob URL without re-requesting
@@ -1154,6 +1165,186 @@ describe('Wave 4 UI Polish: ⌘5 知识 navigation shortcut & Office PDF preview
     }
     assert.equal(createdUrls.length, 0)
     assert.equal(revokedUrls.length, 0)
+  })
+
+  it('rejects un-upgraded Hub 200 raw Office bytes, non-PDF magic, non-identity encoding, and truncated PDFs > maxBytes with 0 blob leaks', async () => {
+    assert.equal(hasPdfMagicBytes(Buffer.from('%PDF-1.7\n')), true)
+    assert.equal(hasPdfMagicBytes(Buffer.from('PK\x03\x04\x14\x00')), false)
+    assert.equal(hasPdfMagicBytes(Buffer.from('%PDF')), false)
+
+    const createdUrls: string[] = []
+    const noCreate = () => {
+      createdUrls.push('leaked')
+      return 'blob:never'
+    }
+
+    // (a) Un-upgraded legacy Hub strips unknown `preview=pdf` and returns HTTP 200 with raw .pptx ZIP bytes across multiple chunks
+    let legacyCalls = 0
+    const zipChunk0 = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x06, 0x00])
+    const ctrlLegacyHub = createOfficePdfPreviewController({
+      request: async () => {
+        legacyCalls += 1
+        return {
+          status: 200,
+          body: {
+            data_b64: zipChunk0.toString('base64'),
+            total: 20 * 1024 * 1024,
+            next_offset: zipChunk0.length,
+            mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+            filename: 'deck.pptx',
+            content_encoding: 'identity',
+            sha256: '1'.repeat(64),
+            lifecycle_status: 'canonical',
+            etag: '"legacy-1"',
+          },
+        }
+      },
+      createObjectURL: noCreate,
+      revokeObjectURL: () => {},
+    })
+    const rLegacy = await ctrlLegacyHub.load({ artifactId: 'art:pptx:legacy-hub', sha: '1'.repeat(64) })
+    assert.equal(legacyCalls, 1, 'must fail fast on chunk 0 without pulling remaining chunks of raw Office file')
+    assert.equal(rLegacy.outcome, 'fallback')
+    if (rLegacy.outcome === 'fallback') {
+      assert.equal(rLegacy.status, 503)
+      assert.equal(rLegacy.code, 'preview_unavailable')
+      assert.equal(rLegacy.notice, OFFICE_PREVIEW_UNAVAILABLE_NOTICE)
+    }
+
+    // (b) Lying mime=application/pdf with non-%PDF- magic bytes fails fast on chunk 0
+    let badMagicCalls = 0
+    const ctrlBadMagic = createOfficePdfPreviewController({
+      request: async () => {
+        badMagicCalls += 1
+        return {
+          status: 200,
+          body: {
+            data_b64: zipChunk0.toString('base64'),
+            total: 1024,
+            next_offset: zipChunk0.length,
+            mime: 'application/pdf',
+            filename: 'spoof.pdf',
+            content_encoding: 'identity',
+            sha256: '2'.repeat(64),
+            lifecycle_status: 'canonical',
+            etag: '"bad-magic"',
+          },
+        }
+      },
+      createObjectURL: noCreate,
+      revokeObjectURL: () => {},
+    })
+    const rBadMagic = await ctrlBadMagic.load({ artifactId: 'art:pptx:bad-magic', sha: '2'.repeat(64) })
+    assert.equal(badMagicCalls, 1)
+    assert.equal(rBadMagic.outcome, 'fallback')
+    if (rBadMagic.outcome === 'fallback') {
+      assert.equal(rBadMagic.status, 503)
+      assert.equal(rBadMagic.code, 'preview_unavailable')
+    }
+
+    // (c) Unexpected content_encoding !== 'identity' fails fast on chunk 0
+    let gzipCalls = 0
+    const ctrlGzip = createOfficePdfPreviewController({
+      request: async () => {
+        gzipCalls += 1
+        return {
+          status: 200,
+          body: {
+            data_b64: Buffer.from('%PDF-1.7\n').toString('base64'),
+            total: 1024,
+            next_offset: null,
+            mime: 'application/pdf',
+            filename: 'gz.pdf',
+            content_encoding: 'gzip',
+            sha256: '3'.repeat(64),
+            lifecycle_status: 'canonical',
+            etag: '"gz-pdf"',
+          },
+        }
+      },
+      createObjectURL: noCreate,
+      revokeObjectURL: () => {},
+    })
+    const rGzip = await ctrlGzip.load({ artifactId: 'art:pptx:gz', sha: '3'.repeat(64) })
+    assert.equal(gzipCalls, 1)
+    assert.equal(rGzip.outcome, 'fallback')
+    if (rGzip.outcome === 'fallback') {
+      assert.equal(rGzip.status, 503)
+      assert.equal(rGzip.code, 'preview_unavailable')
+    }
+
+    // (d) Oversized PDF with total > maxBytes fails fast on chunk 0 without downloading full payload
+    let oversizedTotalCalls = 0
+    const pdfChunk = Buffer.from('%PDF-1.7\n1234567890')
+    const ctrlOversizedTotal = createOfficePdfPreviewController({
+      request: async () => {
+        oversizedTotalCalls += 1
+        return {
+          status: 200,
+          body: {
+            data_b64: pdfChunk.toString('base64'),
+            total: 60 * 1024 * 1024,
+            next_offset: pdfChunk.length,
+            mime: 'application/pdf',
+            filename: 'huge.pdf',
+            content_encoding: 'identity',
+            sha256: '4'.repeat(64),
+            lifecycle_status: 'canonical',
+            etag: '"huge-pdf"',
+          },
+        }
+      },
+      createObjectURL: noCreate,
+      revokeObjectURL: () => {},
+    })
+    const rOversizedTotal = await ctrlOversizedTotal.load({
+      artifactId: 'art:pptx:huge-total',
+      sha: '4'.repeat(64),
+      maxBytes: 1024,
+    })
+    assert.equal(oversizedTotalCalls, 1, 'chunk.total > maxBytes must fail fast on chunk 0')
+    assert.equal(rOversizedTotal.outcome, 'fallback')
+    if (rOversizedTotal.outcome === 'fallback') {
+      assert.equal(rOversizedTotal.status, 503)
+      assert.equal(rOversizedTotal.code, 'preview_unavailable')
+    }
+
+    // (e) Stream with unknown total (null) that gets truncated at maxBytes is rejected before createObjectURL
+    const ctrlTruncated = createOfficePdfPreviewController({
+      request: async (_m, _p, opts) => {
+        const off = Number(opts?.query?.offset ?? 0)
+        const part = off === 0 ? Buffer.from('%PDF-1.7\n1234567') : Buffer.from('0123456789abcdef')
+        return {
+          status: 200,
+          body: {
+            data_b64: part.toString('base64'),
+            total: null,
+            next_offset: off + part.length,
+            mime: 'application/pdf',
+            filename: 'streamed.pdf',
+            content_encoding: 'identity',
+            sha256: '5'.repeat(64),
+            lifecycle_status: 'canonical',
+            etag: '"trunc-pdf"',
+          },
+        }
+      },
+      createObjectURL: noCreate,
+      revokeObjectURL: () => {},
+    })
+    const rTruncated = await ctrlTruncated.load({
+      artifactId: 'art:pptx:trunc',
+      sha: '5'.repeat(64),
+      maxBytes: 24,
+    })
+    assert.equal(rTruncated.outcome, 'fallback')
+    if (rTruncated.outcome === 'fallback') {
+      assert.equal(rTruncated.status, 503)
+      assert.equal(rTruncated.code, 'preview_unavailable')
+      assert.equal(rTruncated.notice, OFFICE_PREVIEW_UNAVAILABLE_NOTICE)
+    }
+
+    assert.equal(createdUrls.length, 0, 'invalid or truncated PDF previews must allocate zero Blob URLs')
   })
 
   it('aborts in-flight PDF preview on doc switch and drops late stale responses with zero cross-doc contamination or blob leaks', async () => {

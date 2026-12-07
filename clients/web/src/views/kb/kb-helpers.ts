@@ -842,7 +842,7 @@ export function decodeUtf8Bytes(bytes: Uint8Array): string {
 export type KbRequestFn = (
   method: 'GET',
   path: string,
-  opts?: { query?: Record<string, string> },
+  opts?: { query?: Record<string, string>; timeoutMs?: number },
 ) => Promise<{ status: number; body?: unknown }>
 
 export type PullOriginalResult =
@@ -866,8 +866,21 @@ export type PullOriginalResult =
 
 const DEFAULT_PULL_MAX_BYTES = 48 * 1024 * 1024 // 48 MiB in-memory preview ceiling
 export const SERVER_DECOMPRESS_PREVIEW_CAP = 4 * 1024 * 1024 // 4 MiB matches hub MAX_SERVER_DECOMPRESS_END
+export const OFFICE_PREVIEW_RPC_TIMEOUT_MS = 50_000 // Exceeds 30s soffice + 45s Hub->Node render-preview RPC so cold conversions never spuriously time out client-side
 export const OFFICE_PREVIEW_UNAVAILABLE_NOTICE =
   '当前服务未启用 Office 原版转换，已保留结构化正文与原件下载'
+
+/** Verify raw PDF magic header (`%PDF-` = 0x25 0x50 0x44 0x46 0x2d). */
+export function hasPdfMagicBytes(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 5 &&
+    bytes[0] === 0x25 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x46 &&
+    bytes[4] === 0x2d
+  )
+}
 
 function friendlyOriginalError(
   status: number,
@@ -924,6 +937,7 @@ export async function pullKbOriginal(
     preview?: 'pdf'
     maxBytes?: number
     chunkBytes?: number
+    timeoutMs?: number
     signal?: AbortSignal
     onProgress?: (loadedBytes: number, totalBytes: number | null) => void
   },
@@ -965,9 +979,16 @@ export async function pullKbOriginal(
     }
     if (params.sha) query.sha = params.sha
 
+    const reqTimeoutMs =
+      params.timeoutMs ?? (params.preview === 'pdf' ? OFFICE_PREVIEW_RPC_TIMEOUT_MS : undefined)
+
     let res: { status: number; body?: unknown }
     try {
-      res = await request('GET', '/api/v1/kb/original', { query })
+      res = await request(
+        'GET',
+        '/api/v1/kb/original',
+        reqTimeoutMs !== undefined ? { query, timeoutMs: reqTimeoutMs } : { query },
+      )
     } catch (e) {
       if (params.signal?.aborted) {
         return { ok: false, status: 0, code: 'aborted', error: '已取消加载' }
@@ -1002,6 +1023,25 @@ export async function pullKbOriginal(
     }
 
     const chunk = parsed.data
+    const isFirstChunk = offset === 0
+
+    // Fail fast on preview=pdf responses from un-upgraded Hubs (which strip unknown `preview` and return raw Office bytes),
+    // unexpected content encodings, oversized PDFs (> maxBytes), or non-PDF magic headers on chunk 0.
+    if (params.preview === 'pdf') {
+      if (
+        !chunk.mime.toLowerCase().includes('application/pdf') ||
+        chunk.content_encoding !== 'identity' ||
+        (chunk.total !== null && chunk.total > maxBytes)
+      ) {
+        return {
+          ok: false,
+          status: 503,
+          code: 'preview_unavailable',
+          error: OFFICE_PREVIEW_UNAVAILABLE_NOTICE,
+        }
+      }
+    }
+
     mime = chunk.mime || mime
     filename = chunk.filename || filename
     contentEncoding = chunk.content_encoding
@@ -1010,6 +1050,19 @@ export async function pullKbOriginal(
     total = chunk.total
 
     const bytes = decodeBase64Bytes(chunk.data_b64)
+    if (
+      params.preview === 'pdf' &&
+      isFirstChunk &&
+      (bytes.byteLength >= 5 || chunk.next_offset === null) &&
+      !hasPdfMagicBytes(bytes)
+    ) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'preview_unavailable',
+        error: OFFICE_PREVIEW_UNAVAILABLE_NOTICE,
+      }
+    }
     parts.push(bytes)
     loaded += bytes.byteLength
     params.onProgress?.(loaded, total)
@@ -1150,11 +1203,16 @@ export function createOfficePdfPreviewController(deps: {
         }
       }
 
-      if (res.bytes.byteLength === 0) {
+      if (
+        res.truncated ||
+        res.contentEncoding !== 'identity' ||
+        !res.mime.toLowerCase().includes('application/pdf') ||
+        !hasPdfMagicBytes(res.bytes)
+      ) {
         return {
           outcome: 'fallback',
           status: 503,
-          code: 'empty_preview',
+          code: 'preview_unavailable',
           notice: OFFICE_PREVIEW_UNAVAILABLE_NOTICE,
         }
       }
