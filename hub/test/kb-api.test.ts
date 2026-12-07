@@ -1172,6 +1172,40 @@ describe("Wave 4-B GET /api/v1/kb/original?preview=pdf & Wave 4-A kb-board compa
           blob_mime: "text/markdown; charset=utf-8",
           mtime: 1_700_000_000_000,
         },
+        "art:feishu:fake-docx-title": {
+          artifact_id: "art:feishu:fake-docx-title",
+          matched_source: "current",
+          title: "架构方案.docx",
+          uri: "feishu://doc/9",
+          kind: "feishu_doc",
+          sensitivity: "public_work",
+          lifecycle_status: "canonical",
+          vault_status: "stored",
+          blob_key: `work/${mdSha.slice(0, 2)}/${mdSha}`,
+          blob_sha256: mdSha,
+          blob_encoding: "identity",
+          blob_bytes: 200,
+          original_bytes: 200,
+          blob_mime: "application/json; charset=utf-8",
+          mtime: 1_700_000_000_000,
+        },
+        "art:office:upper-sha": {
+          artifact_id: "art:office:upper-sha",
+          matched_source: "current",
+          title: "Legacy Uppercase Sha",
+          uri: "/docs/legacy.ppt",
+          kind: "ppt",
+          sensitivity: "public_work",
+          lifecycle_status: "canonical",
+          vault_status: "stored",
+          blob_key: `work/${workSha.slice(0, 2)}/${workSha}`,
+          blob_sha256: workSha.toUpperCase(),
+          blob_encoding: "identity",
+          blob_bytes: 1024,
+          original_bytes: 1024,
+          blob_mime: "",
+          mtime: 1_700_000_000_000,
+        },
       };
 
       const stored = new Map<string, Buffer>();
@@ -1250,13 +1284,19 @@ describe("Wave 4-B GET /api/v1/kb/original?preview=pdf & Wave 4-A kb-board compa
         },
       });
 
-      // 1) Unsupported format (.md) -> 400 unsupported_preview_format without calling Node
+      // 1) Unsupported format (.md AND feishu_doc JSON with .docx-like title) -> 400 unsupported_preview_format without calling Node
       const rMd = await api.dispatch(
         makeReq("GET", "/api/v1/kb/original", { query: { artifact_id: "art:doc:md", preview: "pdf" } }),
         CLIENT,
       );
       assert.equal(rMd.status, 400);
       assert.equal((rMd.body as { code: string }).code, "unsupported_preview_format");
+      const rFeishuFake = await api.dispatch(
+        makeReq("GET", "/api/v1/kb/original", { query: { artifact_id: "art:feishu:fake-docx-title", preview: "pdf" } }),
+        CLIENT,
+      );
+      assert.equal(rFeishuFake.status, 400);
+      assert.equal((rFeishuFake.body as { code: string }).code, "unsupported_preview_format");
       assert.equal(nodeCalls.length, 0);
 
       // 2) Oversize (>50 MiB) -> 413 preview_source_too_large without calling Node
@@ -1288,7 +1328,7 @@ describe("Wave 4-B GET /api/v1/kb/original?preview=pdf & Wave 4-A kb-board compa
       assert.equal(nodeCalls[0]!.path, "/node/v1/kb/render-preview");
       assert.equal(seenRanges.at(-1)?.decrypt, false);
 
-      // 4) Subsequent chunk (cache hit!) streams directly from Vault WITHOUT waking Node!
+      // 4) Subsequent chunk (cache hit!) & uppercase legacy sha normalization stream directly from Vault WITHOUT waking Node!
       const rHit = await api.dispatch(
         makeReq("GET", "/api/v1/kb/original", {
           query: { artifact_id: "art:office:work", preview: "pdf", offset: "64", len: "1024" },
@@ -1300,6 +1340,18 @@ describe("Wave 4-B GET /api/v1/kb/original?preview=pdf & Wave 4-A kb-board compa
       assert.equal(bHit.next_offset, null);
       assert.deepEqual(Buffer.from(bHit.data_b64, "base64"), workPdf.subarray(64));
       assert.equal(nodeCalls.length, 1, "cache hit MUST NOT call local Node");
+
+      const rUpper = await api.dispatch(
+        makeReq("GET", "/api/v1/kb/original", {
+          query: { artifact_id: "art:office:upper-sha", preview: "pdf" },
+        }),
+        CLIENT,
+      );
+      assert.equal(rUpper.status, 200);
+      const bUpper = KbOriginalRes.parse(rUpper.body);
+      assert.equal(bUpper.sha256, workSha);
+      assert.equal(bUpper.filename, "legacy.pdf");
+      assert.equal(nodeCalls.length, 1, "normalized uppercase sha must hit existing lowercase cache key");
 
       // 5) Private personal/* preview: non-owner strictly rejected (403) before Vault or Node
       allowOwner = false;

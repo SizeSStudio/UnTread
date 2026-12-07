@@ -336,8 +336,11 @@ const MIME_BY_EXT: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".htm": "text/html; charset=utf-8",
   ".pdf": "application/pdf",
+  ".doc": "application/msword",
   ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  ".ppt": "application/vnd.ms-powerpoint",
   ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  ".xls": "application/vnd.ms-excel",
   ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 };
 
@@ -730,16 +733,17 @@ export function kbDocsRoutes(d: KbDocsRouteDeps): KbDocsRoute[] {
           if (!/^[0-9a-f]{64}$/i.test(resolved.blob_sha256)) {
             return errOut(409, "原件尚未归档到 Vault", "vault_not_ready");
           }
+          const normalizedSha = resolved.blob_sha256.trim().toLowerCase();
           if (resolved.original_bytes > PREVIEW_MAX_SOURCE_BYTES) {
             return errOut(413, "原件超过 50 MiB 预览上限，请直接下载查看", "preview_source_too_large");
           }
 
           const isPrivate =
             resolved.sensitivity === "private_self" || resolved.blob_key.startsWith("personal/");
-          const previewKey = computePreviewVaultKey(resolved.blob_sha256, isPrivate);
+          const previewKey = computePreviewVaultKey(normalizedSha, isPrivate);
           const previewDecrypt = isPrivate;
           const previewFilename = derivePreviewPdfFilename(filename);
-          const previewEtag = `"${resolved.blob_sha256}:preview-pdf"`;
+          const previewEtag = `"${normalizedSha}:preview-pdf"`;
 
           let store: ReadOnlyBlobStore | undefined;
           try {
@@ -755,7 +759,7 @@ export function kbDocsRoutes(d: KbDocsRouteDeps): KbDocsRoute[] {
                   "/node/v1/kb/render-preview",
                   {
                     artifact_id: q.artifact_id,
-                    sha: resolved.blob_sha256,
+                    sha: normalizedSha,
                     scope: isOwner ? "owner" : "work_only",
                   },
                   45_000,
@@ -794,7 +798,7 @@ export function kbDocsRoutes(d: KbDocsRouteDeps): KbDocsRoute[] {
               mime: "application/pdf",
               filename: previewFilename,
               content_encoding: "identity",
-              sha256: resolved.blob_sha256,
+              sha256: normalizedSha,
               lifecycle_status: resolved.lifecycle_status,
               etag: previewEtag,
             };

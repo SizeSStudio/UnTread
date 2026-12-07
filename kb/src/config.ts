@@ -76,10 +76,17 @@ export function normalizeConfig(raw: KbConfig, configDir: string, kbRoot: string
     ? resolveConfigPathField(raw.ocrBinaryPath, configDir)
     : join(dirname(dbPath), "vision-ocr");
 
-  let onlineSources = (raw.onlineSources ?? []).map((src) => ({
-    ...src,
-    script: resolvePluginScriptPath(src.script, configDir, kbRoot),
-  }));
+  let onlineSources = (raw.onlineSources ?? [])
+    .map((src) => ({
+      ...src,
+      script: resolvePluginScriptPath(src.script, configDir, kbRoot),
+    }))
+    .filter((src) => {
+      // Wave 4-A retired kb/plugins/untread-ledger.mjs; silently drop stale pre-Wave-4 config entries whose script is absent.
+      const isRetiredLedger =
+        src.id === "untread-ledger" || /(?:^|[/\\])untread-ledger\.mjs$/i.test(src.script);
+      return !(isRetiredLedger && !existsSync(src.script));
+    });
 
   // Zero-Overlap Config Lock (KB-03): edge nodes MUST NEVER invoke online source plugins.
   if (raw.sync?.mode === "edge") {

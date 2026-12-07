@@ -30,9 +30,39 @@ const OFFICE_EXT_BY_MIME: Readonly<Record<string, string>> = {
 
 const OFFICE_EXT_BY_KIND: Readonly<Record<string, string>> = {
   pptx: ".pptx",
+  ppt: ".ppt",
   docx: ".docx",
+  doc: ".doc",
   xlsx: ".xlsx",
+  xls: ".xls",
 };
+
+const NON_OFFICE_PREVIEW_KINDS: ReadonlySet<string> = new Set([
+  "markdown",
+  "repo_card",
+  "pdf",
+  "csv",
+  "html",
+  "txt",
+  "session_digest",
+  "ai_artifact",
+  "feishu_wiki",
+  "feishu_doc",
+  "feishu_chat",
+  "feishu_dm",
+  "feishu_mail",
+  "git_pr",
+  "git_issue",
+  "git_mr",
+  "sdlc_item",
+  "jira_issue",
+]);
+
+const GENERIC_BINARY_MIMES: ReadonlySet<string> = new Set([
+  "application/octet-stream",
+  "binary/octet-stream",
+  "application/zip",
+]);
 
 function extractCleanLowerExt(raw?: string): string {
   if (!raw) return "";
@@ -51,13 +81,20 @@ export function resolvePreviewOfficeExt(info: {
   kind?: string;
   mime?: string;
 }): string | null {
-  const uriExt = extractCleanLowerExt(info.uri);
-  if (uriExt && PREVIEWABLE_OFFICE_EXTS.has(uriExt)) return uriExt;
+  const kind = (info.kind ?? "").trim().toLowerCase();
+  if (kind && NON_OFFICE_PREVIEW_KINDS.has(kind)) return null;
+
   const baseMime = (info.mime ?? "").split(";", 1)[0]?.trim().toLowerCase() ?? "";
   if (baseMime && OFFICE_EXT_BY_MIME[baseMime]) return OFFICE_EXT_BY_MIME[baseMime]!;
-  const kind = (info.kind ?? "").trim().toLowerCase();
+  if (baseMime && !GENERIC_BINARY_MIMES.has(baseMime)) return null;
+
+  const uriExt = extractCleanLowerExt(info.uri);
+  if (uriExt && PREVIEWABLE_OFFICE_EXTS.has(uriExt)) return uriExt;
+
   if (kind && OFFICE_EXT_BY_KIND[kind]) return OFFICE_EXT_BY_KIND[kind]!;
-  // Only fall back to filename/title extension when URI itself has no explicit extension (e.g. feishu://file/id).
+
+  // Only fall back to filename/title extension when URI itself has no explicit extension (e.g. feishu://file/id)
+  // and neither kind nor MIME identified a non-Office document.
   if (!uriExt) {
     const fileExt = extractCleanLowerExt(info.filename);
     if (fileExt && PREVIEWABLE_OFFICE_EXTS.has(fileExt)) return fileExt;

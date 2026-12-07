@@ -801,7 +801,7 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
           vaultCfg: opened.vaultCfg,
           factoryOpts: { getSecret },
           sourceBlobKey: resolved.blob_key,
-          sourceSha256: resolved.blob_sha256,
+          sourceSha256: resolved.blob_sha256.trim().toLowerCase(),
           sourceBlobEncoding: resolved.blob_encoding,
           sourceOriginalBytes: resolved.original_bytes > 0 ? resolved.original_bytes : undefined,
           uri: resolved.uri,

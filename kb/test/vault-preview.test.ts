@@ -67,7 +67,40 @@ describe("Wave 4-B kb/src/vault/preview.ts (Office→PDF preview converter & Vau
       ".pptx",
     );
     assert.equal(resolvePreviewOfficeExt({ uri: "feishu://doc/1", kind: "docx" }), ".docx");
-    assert.equal(resolvePreviewOfficeExt({ uri: "feishu://file/2", filename: "Q4 Deck.pptx", kind: "feishu_doc" }), ".pptx");
+    assert.equal(resolvePreviewOfficeExt({ uri: "feishu://doc/1", kind: "ppt" }), ".ppt");
+    assert.equal(resolvePreviewOfficeExt({ uri: "feishu://doc/1", kind: "doc" }), ".doc");
+    assert.equal(resolvePreviewOfficeExt({ uri: "feishu://doc/1", kind: "xls" }), ".xls");
+    assert.equal(resolvePreviewOfficeExt({ uri: "feishu://file/2", filename: "Q4 Deck.pptx", kind: "binary" }), ".pptx");
+    assert.equal(resolvePreviewOfficeExt({ uri: "feishu://file/2", filename: "Q4 Deck.pptx", kind: "" }), ".pptx");
+    assert.equal(
+      resolvePreviewOfficeExt({
+        uri: "feishu://doc/9",
+        filename: "方案.docx",
+        kind: "feishu_doc",
+        mime: "application/json",
+      }),
+      null,
+      "explicit non-Office kind (feishu_doc) with Office-like title must return null",
+    );
+    assert.equal(
+      resolvePreviewOfficeExt({
+        uri: "feishu://file/9",
+        filename: "方案.docx",
+        kind: "pdf",
+        mime: "application/pdf",
+      }),
+      null,
+      "explicit non-Office kind/MIME (pdf) with Office-like title must return null",
+    );
+    assert.equal(
+      resolvePreviewOfficeExt({
+        uri: "feishu://file/9",
+        filename: "方案.docx",
+        mime: "application/json",
+      }),
+      null,
+      "explicit non-Office MIME (application/json) must not fall back to filename",
+    );
     assert.equal(
       resolvePreviewOfficeExt({ uri: "/docs/readme.md", filename: "Misleading.pptx", kind: "markdown" }),
       null,

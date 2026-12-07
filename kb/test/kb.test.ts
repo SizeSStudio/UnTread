@@ -106,7 +106,7 @@ describe("kb config discovery & scope narrowing", () => {
 });
 
 describe("kb 5 primitives, anti-laundering, privacy scope, dispatch & Wave 4-A legacy retirement", () => {
-  it("retires legacy claims.ts, wiki-view.ts, and untread-ledger.mjs cleanly while keeping read-only compat tables intact", () => {
+  it("retires legacy claims.ts, wiki-view.ts, and untread-ledger.mjs cleanly while keeping read-only compat tables intact", async () => {
     assert.equal(existsSync(join(KB_ROOT, "src", "claims.ts")), false, "kb/src/claims.ts must be retired");
     assert.equal(existsSync(join(KB_ROOT, "src", "wiki-view.ts")), false, "kb/src/wiki-view.ts must be retired");
     assert.equal(
@@ -114,6 +114,53 @@ describe("kb 5 primitives, anti-laundering, privacy scope, dispatch & Wave 4-A l
       false,
       "kb/plugins/untread-ledger.mjs must be retired",
     );
+
+    // Pre-Wave-4 kb.json still listing retired untread-ledger.mjs must normalize cleanly with zero missing-plugin errors
+    const legacyDir = makeTempDir("kb-legacy-cfg-");
+    const legacyCfgPath = join(legacyDir, "kb.json");
+    writeFileSync(
+      legacyCfgPath,
+      JSON.stringify({
+        dbPath: join(legacyDir, "kb.sqlite"),
+        snapshotHtmlPath: join(legacyDir, "snap.html"),
+        mcpLogPath: join(legacyDir, "mcp.jsonl"),
+        wikiViewDir: join(legacyDir, "wiki-view"),
+        sessionLookbackDays: 7,
+        maxFileBytes: 1_000_000,
+        excludePatterns: [],
+        repoRoots: [],
+        wikiMounts: [],
+        agentLogSources: [],
+        onlineSources: [
+          { id: "untread-ledger", name: "UnTread Ledger", script: "./plugins/untread-ledger.mjs", enabled: true },
+          { id: "git-remote", name: "Git Remote", script: "./plugins/git-remote.mjs", enabled: false },
+        ],
+      }),
+      "utf8",
+    );
+    const loadedLegacy = loadKbConfig(legacyCfgPath);
+    assert.ok(loadedLegacy);
+    assert.equal(
+      loadedLegacy.cfg.onlineSources?.some((s) => s.id === "untread-ledger"),
+      false,
+      "retired missing untread-ledger onlineSource must be stripped silently during normalizeConfig",
+    );
+    assert.equal(
+      loadedLegacy.cfg.onlineSources?.some((s) => s.id === "git-remote"),
+      true,
+      "unrelated onlineSources must remain intact",
+    );
+    const legacyOpened = openKb(legacyCfgPath);
+    try {
+      const legacyStats = await runIngest(legacyOpened.db, legacyOpened.cfg, legacyOpened.kbRoot);
+      assert.equal(legacyStats.onlineSourcesIndexed, 0);
+      const onlineMeta = legacyOpened.db
+        .prepare("SELECT val FROM meta WHERE key = 'online_sources_status'")
+        .get() as { val?: string } | undefined;
+      assert.equal(String(onlineMeta?.val ?? "").includes("插件缺失"), false, "must produce zero missing-plugin errors");
+    } finally {
+      legacyOpened.close();
+    }
 
     const db = openDb(":memory:");
     try {
