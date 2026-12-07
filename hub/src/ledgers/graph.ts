@@ -211,7 +211,7 @@ function build() {
   const slugMap = new Map(all("SELECT id, slug FROM persons WHERE slug IS NOT NULL").map((r) => [r.slug as string, root(r.id)]));
   const titles = new Map((hasTable("pages") ? all("SELECT path, title FROM pages") : []).map((r) => [r.path as string, r.title as string]));
   const pageNode = (rel: string, ts = 0): string | null => {
-    if (rel.startsWith("self/")) return null;
+    if (rel.startsWith("self/") || rel.startsWith("studies/")) return null;
     const pm = /^people\/(.+)\.md$/.exec(rel);
     if (pm) { const p = slugMap.get(pm[1]!); return p && !hidden.has(p) ? `p:${p}` : null; }
     const mm = /^matters\/(\d+)\.md$/.exec(rel);
@@ -268,7 +268,7 @@ function walk(base: string, d = base, out: string[] = []): string[] {
   for (const e of readdirSync(d, { withFileTypes: true })) {
     if (e.name.startsWith(".")) continue;
     const full = join(d, e.name), rel = full.slice(base.length + 1).split("\\").join("/");
-    if (e.isDirectory()) { if (!["self", "journal", "skills"].includes(rel)) walk(base, full, out); }
+    if (e.isDirectory()) { if (!["self", "studies", "journal", "skills"].includes(rel)) walk(base, full, out); }
     else if (e.name.endsWith(".md") && !["AGENTS.md", "SOUL.md", "index.md", "log.md"].includes(rel)) out.push(rel);
   }
   return out;

@@ -102,6 +102,7 @@ import { kickLens, recoverLens, setLensRunner } from "./lens/lens.ts";
 import { chartFiles, pluginVersion } from "./lens/chart.ts";
 import { LENS_NODE, nodeLensRunner } from "./lens/runner.ts";
 import { dreamExpert, postDreamDiff, runDream } from "./memory/dream.ts";
+import { migrateGovernanceToWiki, runScheduledWikiCompile } from "./memory/wiki-compiler.ts";
 import { importRoutes } from "./import/routes.ts";
 import { liveImportDeps } from "./import/wire.ts";
 import { releaseNotice } from "./release.ts";
@@ -296,6 +297,17 @@ async function startChannelSide(db: Db, h: Home, proxyBase: string, dispatcher: 
           localKb: kbTransport,
           callLocalNode,
           complete: proxyCall(db, proxyBase, 60_000, "kb_l3:"),
+        });
+        if (!res.ok && res.error) throw new Error(res.error);
+      },
+      // KB 1.0 Wave 2-A: Layer 1 Entity Wiki compiler (hard-clamped work_only, <=5/run, <=10/day, <=80k input tokens/day)
+      wiki_compile: async () => {
+        await migrateGovernanceToWiki({ db, agentHome: h.agentHome, localKb: kbTransport });
+        const res = await runScheduledWikiCompile({
+          db,
+          agentHome: h.agentHome,
+          localKb: kbTransport,
+          complete: proxyCall(db, proxyBase, 90_000, "wiki_compile:"),
         });
         if (!res.ok && res.error) throw new Error(res.error);
       },
@@ -641,6 +653,7 @@ export async function boot(h: Home = homeOf(), o: BootOpts = {}): Promise<Hub> {
           : Promise.resolve({ ok: false, compacted: false, message: "当前运行调度器尚未就绪" }),
       },
       devices: link, redraftTriage, tasks, kbNodes: kbTransport, callLocalNode,
+      wikiComplete: proxyCall(db, proxyBase, 90_000, "wiki_compile:"),
       rooms, artifacts, diagnostics, workspaceRoots: resolveWorkspaceRoots, startedAt, version: VERSION,
       node: nodeRoutes({ db, blobs: h.blobs, nodes, engine: tasks, callLocalNode }),
       itself: {

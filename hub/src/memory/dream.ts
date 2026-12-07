@@ -24,7 +24,7 @@ import { itemStart } from "../items.ts";
 import { toolNamed, type ToolCtx, type ToolDef } from "../tools/registry.ts";
 import { isPrivatePath } from "./self-guard.ts";
 import { cleanRel, OWNER_SRC, readPage, resolveCite, safePath } from "./pages.ts";
-import { appendLog, commitMemory, rebuildIndex, searchWiki } from "./wiki.ts";
+import { appendLog, commitMemory, frontmatter, rebuildIndex, searchWiki } from "./wiki.ts";
 import { git, repoQueue } from "./repo.ts";
 import { addLearned } from "../improve/learned.ts";
 import { fadeSelfItems, selfItemsText, takeSelfChanges } from "../ledgers/life.ts";
@@ -108,16 +108,21 @@ export function dreamTools(st: DreamState, o: { db: Db; h: Home; expert?: Expert
     description: "读一页记忆，比如 people/某人.md、journal/2026-11-17.md、index.md。长页用 offset 接着读。",
     schema: z.object({ path: z.string().min(1).max(300), offset: z.number().int().min(0).optional() }),
     touches: (a) => ({ read: [cleanRel(a.path)] }),   // agent-home relative, as self_page: R1 sees it; an absolute agent-home path trips §底3.8
-    async exec(a) { return readPage(a.path, "owner", { offset: a.offset }); },
+    async exec(a) {
+      if (isPrivatePath(a.path, h.agentHome)) throw new Error(`${cleanRel(a.path)} 属于本人私密域，夜间整理无权读取`);
+      return readPage(a.path, "owner", { offset: a.offset });
+    },
   });
   const search = tool({
     name: "memory_search", level: "L0", readOnly: true, cols: { typed: false, system: true, others: false },
     description: "全文检索记忆页面，返回 路径:行号: 内容。",
     schema: z.object({ query: z.string().min(1).max(200), offset: z.number().int().min(0).optional() }),
     async exec(a) {
-      // the hits are whole lines: self/, body/ and the timeline stay out of a job@ run (R1)
-      return searchWiki(a.query, "owner", { offset: a.offset }).split("\n")
-        .filter((l, i) => i === 0 || !isPrivatePath(l.split(":")[0] ?? "", h.agentHome)).join("\n");
+      // the hits are whole lines: self/, studies/, body/ and the timeline stay out of a job@ run (R1)
+      const lines = searchWiki(a.query, "owner", { offset: a.offset, db, agentHome: h.agentHome }).split("\n");
+      if (lines.length <= 1) return lines.join("\n");
+      const visible = lines.slice(1).filter((l) => !isPrivatePath(l.split(":")[0] ?? "", h.agentHome));
+      return visible.length ? [lines[0]!, ...visible].join("\n") : "共 0 页命中。";
     },
   });
   const patch = tool({
@@ -135,6 +140,9 @@ export function dreamTools(st: DreamState, o: { db: Db; h: Home; expert?: Expert
       checkSources(rel, cites, a.text);
       const f = abs(rel);
       const cur = existsSync(f) ? readFileSync(f, "utf8") : undefined;
+      if (cur !== undefined && frontmatter(cur).managed_by === "wiki-compiler") {
+        throw new Error(`${rel} 由实体 Wiki 编译器（wiki-compiler）托管，夜间整理不直接修改；如需调整定论请用 kb_curate 或留 dream_note`);
+      }
       let next: string, back: string[] = [];
       if (a.op === "create") { if (cur !== undefined) throw new Error(`${rel} 已经有了，用 append 或 replace`); next = a.text.trimEnd() + "\n"; }
       else if (cur === undefined) throw new Error(`没有 ${rel}，用 op=create`);
@@ -162,6 +170,9 @@ export function dreamTools(st: DreamState, o: { db: Db; h: Home; expert?: Expert
       const { sha } = await repoQueue(h.agentHome).write(() => {
         const now = existsSync(f) ? readFileSync(f, "utf8") : undefined;
         if (now !== cur) throw new Error(`${rel} 刚被别处改过，重新读一遍再改`);
+        if (now !== undefined && frontmatter(now).managed_by === "wiki-compiler") {
+          throw new Error(`${rel} 由实体 Wiki 编译器（wiki-compiler）托管，夜间整理不直接修改`);
+        }
         mkdirSync(dirname(f), { recursive: true });
         writeFileSync(f, next);
       }, `${subject}\n\n${rel} (${a.op})\ncites: ${a.cites.join(", ")}`);
@@ -184,6 +195,9 @@ export function dreamTools(st: DreamState, o: { db: Db; h: Home; expert?: Expert
       const f = abs(rel);
       if (!existsSync(f)) throw new Error(`没有 ${rel}`);
       const cur = readFileSync(f, "utf8");
+      if (frontmatter(cur).managed_by === "wiki-compiler") {
+        throw new Error(`${rel} 由实体 Wiki 编译器（wiki-compiler）托管，夜间整理不能删行；请留 dream_note`);
+      }
       const want = a.lines.map((l) => l.trim());
       const rows = cur.split("\n");
       const drop = new Set<number>();
@@ -266,11 +280,16 @@ export function newJournalLines(agentHome: string, since: number, max = 400, now
   return out.slice(-max);
 }
 
-/** index.md without the self/ section: the titles and first lines of my private pages aren't for a job@ run (R1) */
-function indexForDream(agentHome: string): string {
+/** index.md without the self/ or studies/ sections: titles and first lines of private/study pages aren't for a job@ run (R1) */
+export function indexForDream(agentHome: string): string {
   const f = join(agentHome, "index.md");
   if (!existsSync(f)) return "（还没有）";
-  return readFileSync(f, "utf8").split(/\n(?=## )/).filter((s) => !/^## 自我/.test(s)).join("\n").slice(0, 8000);
+  return readFileSync(f, "utf8")
+    .split(/\n(?=## )/)
+    .filter((s) => !/^## (?:自我|研习)/.test(s))
+    .map((s) => s.split("\n").filter((l) => !/(?:^|[\s(`[\]])studies\//.test(l)).join("\n"))
+    .join("\n")
+    .slice(0, 8000);
 }
 
 function systemPrompt() {

@@ -50562,6 +50562,647 @@
     "commit_sha",
     "ts"
    ]
+  },
+  "api.wiki.WikiCompileItem": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "entity_id": {
+     "type": "string"
+    },
+    "path": {
+     "type": "string"
+    },
+    "commit_sha": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "skipped_reason": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "entity_id",
+    "path",
+    "commit_sha"
+   ]
+  },
+  "api.wiki.WikiCompileReq": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "entity_id": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 240
+    },
+    "force": {
+     "type": "boolean"
+    }
+   }
+  },
+  "api.wiki.WikiCompileRes": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "ok": {
+     "type": "boolean",
+     "const": true
+    },
+    "seq": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    },
+    "compiled": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "entity_id": {
+        "type": "string"
+       },
+       "path": {
+        "type": "string"
+       },
+       "commit_sha": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "skipped_reason": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "entity_id",
+       "path",
+       "commit_sha"
+      ]
+     }
+    },
+    "budget_used_tokens": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    }
+   },
+   "required": [
+    "ok",
+    "compiled",
+    "budget_used_tokens"
+   ]
+  },
+  "api.wiki.WikiCurateReq": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "entity_id": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 240
+    },
+    "zone_a": {
+     "type": "string",
+     "maxLength": 16000
+    },
+    "hash": {
+     "type": "string",
+     "maxLength": 128
+    },
+    "reason": {
+     "type": "string",
+     "maxLength": 200
+    }
+   },
+   "required": [
+    "entity_id",
+    "zone_a"
+   ]
+  },
+  "api.wiki.WikiCurateRes": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "ok": {
+     "type": "boolean",
+     "const": true
+    },
+    "seq": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    },
+    "path": {
+     "type": "string"
+    },
+    "hash": {
+     "type": "string"
+    },
+    "commit_sha": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "ok",
+    "seq",
+    "path",
+    "hash",
+    "commit_sha"
+   ]
+  },
+  "api.wiki.WikiEntitiesQuery": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "domain": {
+     "type": "string",
+     "maxLength": 80
+    },
+    "kind": {
+     "type": "string",
+     "maxLength": 64
+    },
+    "include_studies": {
+     "type": "string",
+     "enum": [
+      "0",
+      "1",
+      "true",
+      "false"
+     ]
+    },
+    "q": {
+     "type": "string",
+     "maxLength": 200
+    }
+   }
+  },
+  "api.wiki.WikiEntitiesRes": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "seq": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    },
+    "entities": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "kind": {
+        "type": "string"
+       },
+       "domain": {
+        "type": "string"
+       },
+       "name": {
+        "type": "string"
+       },
+       "path": {
+        "type": "string"
+       },
+       "visibility": {
+        "type": "string",
+        "enum": [
+         "work",
+         "owner"
+        ]
+       },
+       "exists": {
+        "type": "boolean"
+       },
+       "dirty": {
+        "type": "boolean"
+       },
+       "compiled_at": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "commit_sha": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "canonical_doc_count": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 9007199254740991
+       },
+       "last_doc_mtime": {
+        "type": "integer",
+        "minimum": -9007199254740991,
+        "maximum": 9007199254740991
+       }
+      },
+      "required": [
+       "id",
+       "kind",
+       "domain",
+       "name",
+       "path",
+       "visibility",
+       "exists",
+       "dirty",
+       "compiled_at",
+       "commit_sha",
+       "canonical_doc_count",
+       "last_doc_mtime"
+      ]
+     }
+    },
+    "inbox_pending": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    }
+   },
+   "required": [
+    "seq",
+    "entities",
+    "inbox_pending"
+   ]
+  },
+  "api.wiki.WikiEntityCard": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    },
+    "kind": {
+     "type": "string"
+    },
+    "domain": {
+     "type": "string"
+    },
+    "name": {
+     "type": "string"
+    },
+    "path": {
+     "type": "string"
+    },
+    "visibility": {
+     "type": "string",
+     "enum": [
+      "work",
+      "owner"
+     ]
+    },
+    "exists": {
+     "type": "boolean"
+    },
+    "dirty": {
+     "type": "boolean"
+    },
+    "compiled_at": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "commit_sha": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "canonical_doc_count": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    },
+    "last_doc_mtime": {
+     "type": "integer",
+     "minimum": -9007199254740991,
+     "maximum": 9007199254740991
+    }
+   },
+   "required": [
+    "id",
+    "kind",
+    "domain",
+    "name",
+    "path",
+    "visibility",
+    "exists",
+    "dirty",
+    "compiled_at",
+    "commit_sha",
+    "canonical_doc_count",
+    "last_doc_mtime"
+   ]
+  },
+  "api.wiki.WikiEntityEvent": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    },
+    "path": {
+     "type": "string"
+    },
+    "title": {
+     "type": "string"
+    },
+    "visibility": {
+     "type": "string",
+     "enum": [
+      "work",
+      "owner"
+     ]
+    },
+    "compiled_at": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "dirty": {
+     "type": "boolean"
+    },
+    "commit_sha": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "ts": {
+     "type": "integer",
+     "minimum": -9007199254740991,
+     "maximum": 9007199254740991
+    }
+   },
+   "required": [
+    "id",
+    "path",
+    "title",
+    "visibility",
+    "compiled_at",
+    "dirty",
+    "commit_sha",
+    "ts"
+   ]
+  },
+  "api.wiki.WikiEntityMatterRef": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "id": {
+     "type": "string"
+    },
+    "title": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "status": {
+     "type": "string"
+    },
+    "domain": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "id",
+    "title",
+    "status",
+    "domain"
+   ]
+  },
+  "api.wiki.WikiEntityQuery": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "entity_id": {
+     "type": "string",
+     "minLength": 1,
+     "maxLength": 240
+    }
+   },
+   "required": [
+    "entity_id"
+   ]
+  },
+  "api.wiki.WikiEntityRes": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "object",
+   "properties": {
+    "seq": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 9007199254740991
+    },
+    "entity": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string"
+      },
+      "kind": {
+       "type": "string"
+      },
+      "domain": {
+       "type": "string"
+      },
+      "name": {
+       "type": "string"
+      },
+      "path": {
+       "type": "string"
+      },
+      "visibility": {
+       "type": "string",
+       "enum": [
+        "work",
+        "owner"
+       ]
+      },
+      "exists": {
+       "type": "boolean"
+      },
+      "dirty": {
+       "type": "boolean"
+      },
+      "compiled_at": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "commit_sha": {
+       "type": [
+        "string",
+        "null"
+       ]
+      },
+      "canonical_doc_count": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      },
+      "last_doc_mtime": {
+       "type": "integer",
+       "minimum": -9007199254740991,
+       "maximum": 9007199254740991
+      }
+     },
+     "required": [
+      "id",
+      "kind",
+      "domain",
+      "name",
+      "path",
+      "visibility",
+      "exists",
+      "dirty",
+      "compiled_at",
+      "commit_sha",
+      "canonical_doc_count",
+      "last_doc_mtime"
+     ]
+    },
+    "path": {
+     "type": "string"
+    },
+    "exists": {
+     "type": "boolean"
+    },
+    "zone_a": {
+     "type": "string"
+    },
+    "zone_b": {
+     "type": "string"
+    },
+    "raw_md": {
+     "type": "string"
+    },
+    "hash": {
+     "type": "string"
+    },
+    "commit_sha": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "compiled_at": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "matters": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "title": {
+        "type": [
+         "string",
+         "null"
+        ]
+       },
+       "status": {
+        "type": "string"
+       },
+       "domain": {
+        "type": [
+         "string",
+         "null"
+        ]
+       }
+      },
+      "required": [
+       "id",
+       "title",
+       "status",
+       "domain"
+      ]
+     }
+    },
+    "doc_counts": {
+     "type": "object",
+     "properties": {
+      "canonical": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      },
+      "draft": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      },
+      "superseded": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      },
+      "legacy": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      },
+      "inbox_pending": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 9007199254740991
+      }
+     },
+     "required": [
+      "canonical",
+      "draft",
+      "superseded",
+      "legacy",
+      "inbox_pending"
+     ]
+    }
+   },
+   "required": [
+    "seq",
+    "entity",
+    "path",
+    "exists",
+    "zone_a",
+    "zone_b",
+    "raw_md",
+    "hash",
+    "commit_sha",
+    "compiled_at",
+    "matters",
+    "doc_counts"
+   ]
+  },
+  "api.wiki.WikiVisibilitySchema": {
+   "$schema": "https://json-schema.org/draft/2020-12/schema",
+   "type": "string",
+   "enum": [
+    "work",
+    "owner"
+   ]
   }
  },
  "routes": [
@@ -50774,6 +51415,10 @@
   "GET /api/v1/kb/doc",
   "POST /api/v1/kb/doc-meta",
   "GET /api/v1/kb/original",
+  "GET /api/v1/wiki/entities",
+  "GET /api/v1/wiki/entity",
+  "POST /api/v1/wiki/curate",
+  "POST /api/v1/wiki/compile",
   "POST /node/v1/hello",
   "POST /node/v1/status",
   "POST /node/v1/tasks/:id/events",

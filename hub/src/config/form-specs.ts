@@ -42,6 +42,7 @@ const JOB_KINDS: FieldOption[] = [
   { value: "lens_week", label: "下周一卦", help: "六爻看下一周，记进解读账本，并进周日的复盘和前瞻。不需要生辰。" },
   { value: "lens_month", label: "月度看法", help: "六爻看这个月；填了生辰再加紫微流月。记进解读账本，并进月复盘。" },
   { value: "kb_l3_classify", label: "知识库 L3 分类", help: "按日预算调用轻量模型对未归类或低置信度知识库文档做批处理归类（私密文档不送模型）。" },
+  { value: "wiki_compile", label: "实体 Wiki 增量编译", help: "按日预算将工作域现行权威（canonical）文档编译至实体简报 Zone B（绝不改 Zone A 人工定论，也不触碰个人研习）。" },
 ];
 const D = DEFAULTS.dream;
 

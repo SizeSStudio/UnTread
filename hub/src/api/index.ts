@@ -46,7 +46,9 @@ import { diagnosticsRoutes, type ContextRuns } from "./diagnostics-routes.ts";
 import { kbGovernanceRoutes } from "./kb-governance.ts";
 import { projectRoutes } from "./project-routes.ts";
 import { kbDocsRoutes, type KbDocsOps } from "./kb-docs.ts";
+import { wikiRoutes, type WikiRouteOps } from "./wiki-routes.ts";
 import type { LocalNodeCaller } from "../kb/local-transport.ts";
+import type { TierCall } from "../triage/complete.ts";
 import { ArtifactService } from "../artifacts/service.ts";
 import type { DiagnosticsRuntime } from "../diagnostics/index.ts";
 import { RoomService } from "../rooms/service.ts";
@@ -93,6 +95,10 @@ export interface ApiDeps {
   callLocalNode?: LocalNodeCaller;
   /** KB 1.0 Wave 1-C: optional test overrides for kb-docs routes */
   kbDocsOps?: KbDocsOps;
+  /** KB 1.0 Wave 2-A/2-B: LLM caller for manual `POST /api/v1/wiki/compile` */
+  wikiComplete?: TierCall;
+  /** KB 1.0 Wave 2-A/2-B: optional test overrides for wiki routes */
+  wikiOps?: WikiRouteOps;
   /** v0.27: Multi-Agent War Rooms service; missing: a DB-backed default RoomService is created */
   rooms?: RoomService;
   /** v0.27: In-App HTML Artifacts & Widgets service; missing: a DB+blobs default ArtifactService is created */
@@ -231,6 +237,14 @@ export class Api {
         callLocalNode: d.callLocalNode,
         agentHome: () => d.home?.agentHome ?? d.itself?.status?.memoryDir?.(),
         kbOps: d.kbDocsOps,
+      }).map((w) => r(w.method, w.path, w.fn)),
+      // KB 1.0 Wave 2-A/2-B: Layer 1 Entity Wiki list, inspect, Zone A curate & compile
+      ...wikiRoutes({
+        db: d.db,
+        kbNodes: d.kbNodes,
+        agentHome: () => d.home?.agentHome ?? d.itself?.status?.memoryDir?.(),
+        wikiComplete: d.wikiComplete,
+        ops: d.wikiOps,
       }).map((w) => r(w.method, w.path, w.fn)),
       // 胶水层行为轨迹 (#117): read-only action trace groups & step drill-down timeline
       r("GET", "/api/v1/traces", (q) => this.#traces(q)),

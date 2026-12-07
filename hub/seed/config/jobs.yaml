@@ -33,3 +33,4 @@ improve_review: { every: day, at: "09:10", do: improve_review }
 review_day:  { every: day, at: "21:30", do: review_day }
 review_week: { every: week, weekday: 0, at: "20:00", do: review_week }
 kb_l3_classify: { every: day, at: "05:15", do: kb_l3_classify }
+wiki_compile:   { every: day, at: "05:30", do: wiki_compile }

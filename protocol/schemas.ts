@@ -28,6 +28,7 @@ import * as search from "./api/search.ts";
 import * as diagnostics from "./api/diagnostics.ts";
 import * as projects from "./api/projects.ts";
 import * as apiKb from "./api/kb.ts";
+import * as apiWiki from "./api/wiki.ts";
 
 /** Every exported zod schema of a W5+ route file, as `<prefix>.<ExportName>`: renaming an export counts as removing it. */
 function exported(prefix: string, mod: Record<string, unknown>): Record<string, z.ZodType> {
@@ -129,6 +130,8 @@ export const SCHEMAS: Record<string, z.ZodType> = {
   ...exported("api.projects", projects),
   // KB 1.0 Wave 1-C
   ...exported("api.kb", apiKb),
+  // KB 1.0 Wave 2-A/2-B: Layer 1 Entity Wiki
+  ...exported("api.wiki", apiWiki),
 };
 
 /** Routes implemented so far ("METHOD path"). 02's table is the plan; this is what exists. */
@@ -226,6 +229,8 @@ export const ROUTES: readonly string[] = [
   "GET /api/v1/projects", "POST /api/v1/projects", "PATCH /api/v1/projects/:id", "POST /api/v1/projects/:id/archive",
   // KB 1.0 Wave 1-C
   "GET /api/v1/kb/docs", "GET /api/v1/kb/doc", "POST /api/v1/kb/doc-meta", "GET /api/v1/kb/original",
+  // KB 1.0 Wave 2-A/2-B: Layer 1 Entity Wiki
+  "GET /api/v1/wiki/entities", "GET /api/v1/wiki/entity", "POST /api/v1/wiki/curate", "POST /api/v1/wiki/compile",
   // /node/v1: node → hub (served by the hub), then hub → node (served by the node, W4b)
   "POST /node/v1/hello", "POST /node/v1/status",
   "POST /node/v1/tasks/:id/events", "POST /node/v1/permissions", "POST /node/v1/tool-calls", "POST /node/v1/blobs",
