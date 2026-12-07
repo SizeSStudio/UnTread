@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { runBench } from "./bench.ts";
 import { loadKbConfig } from "./config.ts";
+import { migrateCurationV1 } from "./curation/migrate.ts";
 import {
   acquireIngestLease,
   compactDb,
@@ -16,19 +17,23 @@ import { runIngest } from "./ingest.ts";
 import { startMcpServer } from "./mcp.ts";
 import {
   browseTarget,
+  formatLifecyclePrefix,
   getDocumentOutline,
+  getEntityEvidenceBundle,
   getMcpTelemetry,
   getOverview,
   getPeople,
   getRecentDocs,
   queryClaims,
+  queryKbDocs,
   searchKb,
 } from "./query.ts";
+import type { DocClass, LifecycleStatus } from "./types.ts";
 import { exportStandaloneHtml, startInspectorServer } from "./server.ts";
 import { startLocalWatchers } from "./watch.ts";
 
 const USAGE =
-  "Usage: node kb/src/cli.ts [--config <path>] <ingest|compact|recover|overview|recent|browse|search|claims|bench|people|outline|mcp|mcp-logs|export-ui|serve>";
+  "Usage: node kb/src/cli.ts [--config <path>] <ingest|compact|recover|migrate-curation|docs|evidence|overview|recent|browse|search|claims|bench|people|outline|mcp|mcp-logs|export-ui|serve>";
 
 function parseArgs(argv: string[]): { configPath?: string; cmd?: string; rest: string[] } {
   let configPath: string | undefined;
@@ -129,6 +134,42 @@ try {
     console.log(
       `Recovered SQLite WAL: ${res.dbPath} (quick_check=${res.quickCheck}, wal=${fmtBytes(res.walBytesAfter)}, checkpointed=${res.walCheckpointed}/${res.walLog}, wal_busy=${res.walBusy})`,
     );
+  } else if (cmd === "migrate-curation") {
+    const db = openDb(cfg.dbPath);
+    try {
+      const res = migrateCurationV1(db, cfg);
+      console.log(
+        res.migrated
+          ? `Migrated KB curation metadata: updated=${res.updated} (${cfg.dbPath})`
+          : `KB curation migration already applied (${cfg.dbPath})`,
+      );
+    } finally {
+      db.close();
+    }
+  } else if (cmd === "docs") {
+    const optVal = (prefix: string) => rest.find((a) => a.startsWith(prefix))?.slice(prefix.length);
+    const lifecycle = optVal("--lifecycle=") as LifecycleStatus | "all" | undefined;
+    const docClass = optVal("--class=") as DocClass | undefined;
+    const entityId = optVal("--entity=");
+    const q = optVal("--q=");
+    const limit = optVal("--limit=") ? Number(optVal("--limit=")) : 30;
+    const inbox = rest.includes("--inbox");
+    withReadOnlyDb(cfg.dbPath, (db) => {
+      const res = queryKbDocs(db, { lifecycle, docClass, entityId, q, limit, inbox, scope: "owner" });
+      console.log(
+        `Docs: ${res.items.length}/${res.total} (canonical=${res.counts.canonical}, draft=${res.counts.draft}, superseded=${res.counts.superseded}, legacy=${res.counts.legacy}, inbox=${res.counts.inbox_pending})`,
+      );
+      for (const d of res.items) {
+        const ver = d.version_label ? ` (${d.version_label})` : "";
+        console.log(`- [${d.lifecycle_status}/${d.doc_class}] ${d.title}${ver} (${d.entity_id ?? d.domain}) \`${d.id}\``);
+      }
+    });
+  } else if (cmd === "evidence") {
+    const entityId = rest.find((a) => !a.startsWith("--")) ?? "";
+    withReadOnlyDb(cfg.dbPath, (db) => {
+      const b = getEntityEvidenceBundle(db, entityId, "owner");
+      console.log(b.markdown);
+    });
   } else if (cmd === "mcp") {
     // Pass dbPath string so startMcpServer opens short-lived read-only handles per tool call (0 open FDs while idle).
     startMcpServer(cfg.dbPath, mcpLogPath, { domainLabels: cfg.routingRules?.domainLabels });
@@ -160,11 +201,16 @@ try {
       console.log(b.markdown);
     });
   } else if (cmd === "search") {
+    const includeLegacy = rest.includes("--include-legacy");
+    const includeSuperseded = rest.includes("--include-superseded");
+    const includeDrafts = rest.includes("--include-drafts");
+    const qText = rest.filter((a) => !a.startsWith("--include-")).join(" ");
     withReadOnlyDb(cfg.dbPath, (db) => {
-      const r = searchKb(db, rest.join(" "));
+      const r = searchKb(db, qText, { includeLegacy, includeSuperseded, includeDrafts });
       console.log(`[${r.elapsedMs}ms] ${r.completeness}`);
       for (const [i, h] of r.hits.entries()) {
-        console.log(`${i + 1}. [${h.domain}/${h.category}] ${h.title} (${h.artifact_id} #${h.chunk_id}) — ${h.heading}`);
+        const prefix = formatLifecyclePrefix(h.lifecycle_status, h.canonical_title, h.superseded_by);
+        console.log(`${i + 1}. ${prefix}[${h.domain}/${h.category}] ${h.title} (${h.artifact_id} #${h.chunk_id}) — ${h.heading}`);
       }
     });
   } else if (cmd === "claims") {
