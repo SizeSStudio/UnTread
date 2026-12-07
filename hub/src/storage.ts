@@ -23,6 +23,7 @@ const LANE_ATT_GRACE_MS = DAY;
 const LOG_GRACE_MS = 7 * DAY;
 
 const BLOB_TMP_RE = /^\.tmp/;
+const KB_INCOMING_TMP_RE = /^\.tmp-[0-9a-f]{12}-[0-9a-f]{64}$/;
 const STAGING_COLLECT_RE = /^\.collect-/;
 const STAGING_TMP_RE = /\.tmp-\d+$/;
 const VALID_BACKUP_RE = /^(?:ut|sbot)-\d{4}-\d{2}-\d{2}\.tar\.age(?:\.sha256)?$/;
@@ -212,7 +213,7 @@ function canonOrResolve(p: string): string {
  * Dual-lock red-line guard invoked before EVERY file or directory deletion in pruneStorage().
  * 1. Refuses symlinks outright.
  * 2. Refuses any sovereign/protected path (db/, agent-home/, config/, keys/, secrets.env, raw/, run/, node/).
- * 3. Requires target to be strictly inside one of the 4 allowlisted Hub cache/staging roots (never the root itself),
+ * 3. Requires target to be strictly inside one of the 5 allowlisted Hub cache/staging roots (never the root itself),
  *    AND passes root-specific filename red lines (refusing valid backups, active hub.log/relay.log, etc.).
  */
 export function assertPrunableTarget(targetPath: string, h: Home): void {
@@ -245,6 +246,7 @@ export function assertPrunableTarget(targetPath: string, h: Home): void {
   }
 
   const blobsRoot = resolve(h.blobs);
+  const kbIncomingRoot = resolve(h.kbIncoming ?? join(h.root, "kb-incoming"));
   const stagingRoot = resolve(h.staging);
   const lanesRoot = resolve(join(h.pi, "agy-lanes"));
   const logsRoot = resolve(h.logs);
@@ -258,6 +260,14 @@ export function assertPrunableTarget(targetPath: string, h: Home): void {
     const rel = relative(blobsRoot, abs);
     if (rel.includes(sep) || (!BLOB_SHA_RE.test(rel) && !BLOB_TMP_RE.test(rel))) {
       throw new Error(`refusing to prune non-allowlisted blob entry: ${abs}`);
+    }
+    return;
+  }
+
+  if (inRoot(kbIncomingRoot)) {
+    const rel = relative(kbIncomingRoot, abs);
+    if (rel.includes(sep) || !KB_INCOMING_TMP_RE.test(rel)) {
+      throw new Error(`refusing to prune non-allowlisted kb-incoming entry: ${abs}`);
     }
     return;
   }
@@ -399,6 +409,37 @@ function collectStaging(stagingDir: string, now: number): {
   };
 }
 
+function collectKbIncoming(kbIncomingDir: string, now: number): {
+  exists: boolean;
+  totalBytes: number;
+  totalFiles: number;
+  staleTmpFiles: { path: string; bytes: number }[];
+} {
+  let totalBytes = 0;
+  let totalFiles = 0;
+  const staleTmpFiles: { path: string; bytes: number }[] = [];
+  if (!existsSync(kbIncomingDir)) return { exists: false, totalBytes, totalFiles, staleTmpFiles };
+  let list;
+  try {
+    list = readdirSync(kbIncomingDir, { withFileTypes: true });
+  } catch {
+    return { exists: true, totalBytes, totalFiles, staleTmpFiles };
+  }
+  for (const dirent of list) {
+    if (dirent.isSymbolicLink() || !dirent.isFile()) continue;
+    const full = join(kbIncomingDir, dirent.name);
+    let st;
+    try { st = lstatSync(full); } catch { continue; }
+    if (st.isSymbolicLink() || !st.isFile()) continue;
+    totalBytes += st.size;
+    totalFiles++;
+    if (KB_INCOMING_TMP_RE.test(dirent.name) && st.mtimeMs <= now - STAGING_GRACE_MS) {
+      staleTmpFiles.push({ path: full, bytes: st.size });
+    }
+  }
+  return { exists: true, totalBytes, totalFiles, staleTmpFiles };
+}
+
 function collectRuntimeCache(h: Home, now: number): {
   totalBytes: number;
   totalFiles: number;
@@ -488,16 +529,21 @@ export function inspectStorage(db: Db, h: Home, now = Date.now()): StorageRes {
   // AR-02: Hub strictly observes kb.sqlite read-only; never mutates or counts it as Hub-reclaimable.
   const kbParseCache = inspectKbParseCache(kbFootprint.exists ? kbDbPath : null);
 
+  const kbIncoming = collectKbIncoming(h.kbIncoming ?? join(h.root, "kb-incoming"), now);
+  const kbIncomingReclaimable = kbIncoming.staleTmpFiles.reduce((s, x) => s + x.bytes, 0);
+
   const runtime = collectRuntimeCache(h, now);
-  const runtimeTotalBytes = runtime.totalBytes + staging.tmpTotalBytes;
-  const runtimeTotalFiles = runtime.totalFiles + staging.tmpTotalFiles;
-  const runtimeExists = runtime.exists || staging.tmpTotalFiles > 0 || staging.staleTmpDirs.length > 0;
+  const runtimeTotalBytes = runtime.totalBytes + staging.tmpTotalBytes + kbIncoming.totalBytes;
+  const runtimeTotalFiles = runtime.totalFiles + staging.tmpTotalFiles + kbIncoming.totalFiles;
+  const runtimeExists =
+    runtime.exists || staging.tmpTotalFiles > 0 || staging.staleTmpDirs.length > 0 || kbIncoming.totalFiles > 0;
   const runtimeTruncated = runtime.truncated || staging.truncated;
-  const stagingTmpCount = staging.staleTmpDirs.length + staging.staleTmpFiles.length;
+  const stagingTmpCount = staging.staleTmpDirs.length + staging.staleTmpFiles.length + kbIncoming.staleTmpFiles.length;
   const runtimeReclaimable =
     runtime.staleLaneAttachments.reduce((s, x) => s + x.bytes, 0)
     + runtime.staleLogFiles.reduce((s, x) => s + x.bytes, 0)
-    + stagingTmpReclaimable;
+    + stagingTmpReclaimable
+    + kbIncomingReclaimable;
 
   const runtimeDetailParts: string[] = [];
   if (runtime.staleLaneAttachments.length > 0) runtimeDetailParts.push(`过期附件 ${runtime.staleLaneAttachments.length} 个`);
@@ -669,6 +715,17 @@ export function pruneStorage(db: Db, h: Home, opts: { now?: number; actor?: stri
     } catch { /* ignore */ }
   }
   for (const tmp of staging.staleTmpFiles) {
+    assertPrunableTarget(tmp.path, h);
+    try {
+      unlinkSync(tmp.path);
+      staleTmpFiles++;
+      freedBytes += tmp.bytes;
+    } catch { /* ignore */ }
+  }
+
+  // 2c. Stale kb-incoming orphan upload staging files (>24h .tmp-<12hex>-<64hex> ONLY)
+  const kbIncoming = collectKbIncoming(h.kbIncoming ?? join(h.root, "kb-incoming"), now);
+  for (const tmp of kbIncoming.staleTmpFiles) {
     assertPrunableTarget(tmp.path, h);
     try {
       unlinkSync(tmp.path);

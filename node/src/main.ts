@@ -20,6 +20,7 @@ import type { Peer } from "./peer.ts";
 import { Sessions } from "./sessions.ts";
 import { prChecks, removeWorktree } from "./git.ts";
 import { createNodeKb } from "./kb.ts";
+import { createKbEdgeSync, type KbEdgeSync } from "./kb-edge-sync.ts";
 import * as up from "./upgrade.ts";
 
 const BACKOFF = [1, 2, 5, 10, 30];
@@ -200,7 +201,28 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
     },
   });
 
-  const kb = createNodeKb({ env, log });
+  let edgeSync: KbEdgeSync | undefined;
+  const kb = createNodeKb({
+    env,
+    log,
+    ...(o.target.kind === "local" ? { sockPath: o.target.path } : {}),
+    notifyHub: async (payload) => {
+      if (!peer || peer.closed || !helloOk) return;
+      await request("POST", "/node/v1/kb/notify", payload, 10_000);
+    },
+    onLocalSync: () => {
+      edgeSync?.notifyLocalChange();
+    },
+  });
+  const loadedKb = kb.config();
+  if (loadedKb?.cfg.sync?.mode === "edge") {
+    edgeSync = createKbEdgeSync({
+      kbCfg: loadedKb.cfg,
+      request,
+      online: () => !!peer && !peer.closed && helloOk,
+      log,
+    });
+  }
 
   const hello = (): Hello => {
     const kbStatus = kb.status();
@@ -271,6 +293,14 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
       if (!local) return { status: 403, body: { error: "仅允许本机节点写入 L3 分类结果", code: "local_node_only" } };
       return kb.applyL3(req.body);
     }
+    if (post && path === "/node/v1/kb/commit-blob") {
+      if (!local) return { status: 403, body: { error: "仅允许本机节点提交 Vault 原件", code: "local_node_only" } };
+      return kb.commitBlob(req.body);
+    }
+    if (post && path === "/node/v1/kb/apply-delta") {
+      if (!local) return { status: 403, body: { error: "仅允许本机节点应用增量同步批次", code: "local_node_only" } };
+      return kb.applyDelta(req.body);
+    }
     return { status: 404, body: { error: `no route ${req.method} ${path}` } };
   };
 
@@ -296,6 +326,7 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
     stop.now = true;
     if (statusTimer) { clearTimeout(statusTimer); statusTimer = undefined; }
     await sessions.closeAll();
+    edgeSync?.close();
     kb.close();
     ctl.close();
     peer?.close();
@@ -344,6 +375,7 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
               const b = x.status === 200 ? TaskEventsRes.safeParse(x.body) : undefined;
               return b?.success ? b.data : undefined;
             });
+            void edgeSync?.onReconnected();
             log("hello ok", { agents: agents.map((a) => a.kind).join(","), sessions: sessions.helloSessions().length });
             if (res.data.accepts_work === false || res.data.target_sha !== me) void maybeUpgrade(res.data.target_sha);
           } else {
@@ -358,6 +390,7 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
         helloOk = false;
         peer = undefined;
         sessions.disconnected();
+        edgeSync?.onDisconnected();
         if (end.code === CLOSE_AUTH || end.code === CLOSE_REMOVED) { removed = true; log("device refused by the hub: pair again", { code: end.code }); break; }
       }
       if (stop.now) break;
@@ -367,6 +400,7 @@ export async function runNode(o: NodeOpts): Promise<{ removed?: boolean }> {
   } finally {
     if (statusTimer) { clearTimeout(statusTimer); statusTimer = undefined; }
     await sessions.closeAll();
+    edgeSync?.close();
     kb.close();
     ctl.close();
     releaseLock();

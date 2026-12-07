@@ -13,6 +13,7 @@ export interface Home {
   secrets: string;       // secrets.env (write-only for agents)
   run: string;           // run/ (0700): hub-admin.sock
   node: string;          // node/ (0750, group = the local node account's): hub.sock (node-link.ts)
+  kbIncoming: string;    // kb-incoming/ (0750 ut:ut-h): Wave 3 staged incoming vault uploads
   pi: string;            // pi/: the embedded runner's private agentDir, session files, cwd (W1d)
   staging: string;       // backup-staging/
   logs: string;
@@ -35,6 +36,7 @@ export function home(root?: string, env: NodeJS.ProcessEnv = process.env): Home 
     secrets: env.UT_SECRETS ?? env.SBOT_SECRETS ?? join(r, "secrets.env"),
     run: join(r, "run"),
     node: join(r, "node"),
+    kbIncoming: join(r, "kb-incoming"),
     pi: join(r, "pi"),
     staging: join(r, "backup-staging"),
     logs: join(r, "logs"),

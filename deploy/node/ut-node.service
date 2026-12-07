@@ -1,0 +1,42 @@
+# UnTread local authority node on the hub's server (Wave 3, KB-02/KB-03).
+# Runs as ut-h:ut-h, connects to /srv/data/ut-hub/node/hub.sock (no pairing), owns single-writer authority on
+# /srv/data/ut-hub/kb/kb.sqlite and commits staged incoming Vault uploads from /srv/data/ut-hub/kb-incoming/.
+# UMask=0007 creates kb.sqlite / -wal / -shm as 0660 ut-h:ut-h so ut-hub (SupplementaryGroups=ut-h) can open
+# SQLite read-only with direct WAL mmap while import-check & PRAGMA query_only enforce single-writer isolation.
+[Unit]
+Description=UnTread node (local authority, ut-h)
+After=network-online.target ut-hub.service
+Wants=network-online.target
+Conflicts=sbot-node.service
+
+[Service]
+User=ut-h
+Group=ut-h
+Slice=ut.slice
+# Optional host-specific overrides (no secrets; Vault/S3 keys live in 0600 $UT_NODE_CONFIG/secrets.env)
+EnvironmentFile=-/etc/ut-node.env
+Environment=UT_NODE_SOCK=/srv/data/ut-hub/node/hub.sock
+Environment=UT_KB_INCOMING_DIR=/srv/data/ut-hub/kb-incoming
+Environment=UT_HOME=/srv/data/ut-hub
+Environment=UT_NODE_ROOT=/srv/data/ut-h/node
+Environment=UT_NODE_CONFIG=/srv/data/ut-h/config
+Environment=UT_NODE_STATE=/srv/data/ut-h/state
+Environment=HOME=/srv/data/ut-h/home
+Environment=PATH=/opt/node/bin:/opt/ut/bin:/usr/bin:/bin
+Environment=LANG=C.UTF-8
+Environment=NODE_ENV=production
+WorkingDirectory=/srv/data/ut-h/home
+ExecStart=/opt/node/bin/node /srv/data/ut-h/node/current/node/src/cli.ts run
+# Exit 75 after self-upgrade or rollback: restart immediately into updated current/
+Restart=always
+RestartSec=1
+StartLimitIntervalSec=0
+TimeoutStopSec=30s
+KillMode=control-group
+MemoryMax=6G
+TasksMax=2048
+# Group-rw on kb.sqlite (-wal/-shm) so ut-hub (SupplementaryGroups=ut-h) can RO-mmap WAL without world access
+UMask=0007
+
+[Install]
+WantedBy=multi-user.target
