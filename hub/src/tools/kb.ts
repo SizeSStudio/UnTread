@@ -23,7 +23,11 @@ import { z } from "zod";
 import { KbQueryRes, type KbQueryReq, type KbScope, type KbToolName } from "../../../protocol/node/kb.ts";
 import { threadSpec } from "../api/threads.ts";
 import type { Db } from "../db/db.ts";
-import type { LocalKbTransport } from "../kb/local-transport.ts";
+import {
+  LocalKbRecoveryNeeded,
+  LocalKbUnavailable,
+  type LocalKbTransport,
+} from "../kb/local-transport.ts";
 import { colAccess } from "../memory/self-guard.ts";
 import {
   curateEntityZoneA,
@@ -180,14 +184,20 @@ async function execKbBrief(
   const localKb = asLocalKbTransport(transport);
 
   if (localKb) {
-    const matched = localKb.withLocalDb((kbDb) => {
-      const exact = loadKbEntityById(kbDb, lookupKey);
-      if (exact) return exact;
-      const byName = kbDb
-        .prepare("SELECT id FROM entities WHERE LOWER(name) = LOWER(?) LIMIT 1")
-        .get(lookupKey) as { id?: string } | undefined;
-      return byName?.id ? loadKbEntityById(kbDb, byName.id) : null;
-    });
+    let matched: ReturnType<typeof loadKbEntityById> | undefined;
+    try {
+      matched = localKb.withLocalDb((kbDb) => {
+        const exact = loadKbEntityById(kbDb, lookupKey);
+        if (exact) return exact;
+        const byName = kbDb
+          .prepare("SELECT id FROM entities WHERE LOWER(name) = LOWER(?) LIMIT 1")
+          .get(lookupKey) as { id?: string } | undefined;
+        return byName?.id ? loadKbEntityById(kbDb, byName.id) : null;
+      });
+    } catch {
+      // Fall back to execKb("kb_browse", ...) which handles remote fallback or KB_OFFLINE_MSG cleanly
+      matched = undefined;
+    }
 
     if (matched) {
       const targetRes = resolveWikiTarget(matched);
@@ -198,23 +208,30 @@ async function execKbBrief(
         }
         const abs = join(ctx.h.agentHome, target.path);
         if (existsSync(abs)) {
-          const parsed = parseWikiPage(readFileSync(abs, "utf8"));
-          const parts: string[] = [];
-          if (parsed.zoneA.trim()) {
-            parts.push(fenceWikiPinned(matched.id, target.path, parsed.zoneA.trim()));
+          let parsed: ReturnType<typeof parseWikiPage> | undefined;
+          try {
+            parsed = parseWikiPage(readFileSync(abs, "utf8"));
+          } catch {
+            parsed = undefined;
           }
-          const zoneBBody = [
-            `# ${matched.name} (\`${matched.id}\` · ${target.path})`,
-            `- 现行权威文档：${matched.canonical_doc_count} 篇${parsed.frontmatter.compiled_at ? ` · 最近编译：${parsed.frontmatter.compiled_at}` : ""}`,
-            "",
-            parsed.zoneB.trim() || "（尚未生成自动编译简报，可用 kb_search 或 kb_doc 查阅原件）",
-          ].join("\n");
-          parts.push(fenceKbContext("kb_brief", scope, "local", matched.canonical_doc_count, zoneBBody));
+          if (parsed) {
+            const parts: string[] = [];
+            if (parsed.zoneA.trim()) {
+              parts.push(fenceWikiPinned(matched.id, target.path, parsed.zoneA.trim()));
+            }
+            const zoneBBody = [
+              `# ${matched.name} (\`${matched.id}\` · ${target.path})`,
+              `- 现行权威文档：${matched.canonical_doc_count} 篇${parsed.frontmatter.compiled_at ? ` · 最近编译：${parsed.frontmatter.compiled_at}` : ""}`,
+              "",
+              parsed.zoneB.trim() || "（尚未生成自动编译简报，可用 kb_search 或 kb_doc 查阅原件）",
+            ].join("\n");
+            parts.push(fenceKbContext("kb_brief", scope, "local", matched.canonical_doc_count, zoneBBody));
 
-          if (args.include_legacy || args.include_superseded || args.include_drafts) {
-            parts.push(await execKb("kb_browse", { target: matched.id, ...lifecycleFlags }, ctx));
+            if (args.include_legacy || args.include_superseded || args.include_drafts) {
+              parts.push(await execKb("kb_browse", { target: matched.id, ...lifecycleFlags }, ctx));
+            }
+            return parts.join("\n\n");
           }
-          return parts.join("\n\n");
         }
       }
     }
@@ -246,7 +263,14 @@ async function execKbCurate(
   const localKb = asLocalKbTransport(transport);
   if (!localKb) return KB_OFFLINE_MSG;
 
-  const ent = localKb.withLocalDb((kbDb) => loadKbEntityById(kbDb, rawEntityId));
+  let ent: ReturnType<typeof loadKbEntityById> | undefined;
+  try {
+    ent = localKb.withLocalDb((kbDb) => loadKbEntityById(kbDb, rawEntityId));
+  } catch (err) {
+    if (err instanceof LocalKbRecoveryNeeded) return `error: ${err.message}`;
+    if (err instanceof LocalKbUnavailable) return KB_OFFLINE_MSG;
+    return `error: 知识库读取失败：${String((err as Error)?.message ?? err).slice(0, 200)}`;
+  }
   if (ent === undefined) return KB_OFFLINE_MSG;
   if (ent === null) return `error: 未找到目标实体：${rawEntityId}`;
 

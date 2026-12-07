@@ -396,17 +396,39 @@ export function stripUngroundedCitations(markdown: string, allowedArtifactIds: R
     else allowed.add(`art:${clean}`);
   }
   return markdown
-    .replace(/\[art:([^\]\r\n]+)\]/g, (_full, inner: string) => {
-      const trimmed = inner.trim();
-      const withPrefix = `art:${trimmed}`;
-      if (allowed.has(withPrefix) || allowed.has(trimmed)) {
-        return `[${withPrefix}]`;
-      }
-      return "";
+    .split("\n")
+    .map((line) => {
+      let modified = false;
+      const replaced = line.replace(
+        /([ \t]*)\[art:([^\]\r\n]+)\]([ \t]*)/g,
+        (full, pre: string, inner: string, post: string, offset: number, src: string) => {
+          const trimmed = inner.trim();
+          const withPrefix = `art:${trimmed}`;
+          if (allowed.has(withPrefix) || allowed.has(trimmed)) {
+            return `${pre}[${withPrefix}]${post}`;
+          }
+          modified = true;
+          const atLineStart = offset === 0;
+          const afterIdx = offset + full.length;
+          const atLineEnd = afterIdx === src.length;
+          if (atLineStart) return pre; // preserve leading indentation verbatim
+          if (atLineEnd) return "";
+          // Mid-line: drop redundant space before punctuation; otherwise keep a single separator space
+          const nextCh = src[afterIdx] ?? "";
+          if (!post && /^[,.;:!?，。；：！？、）)]/.test(nextCh)) return "";
+          return pre || post ? " " : "";
+        },
+      );
+      if (!modified) return replaced;
+      // Collapse only mid-line whitespace runs left by stripped citations; preserve leading indentation verbatim
+      const m = /^([ \t]*)(.*)$/.exec(replaced);
+      if (!m) return replaced;
+      const indent = m[1]!;
+      const rest = m[2]!.replace(/[ \t]{2,}/g, " ").replace(/[ \t]+$/, "");
+      return rest.length > 0 ? `${indent}${rest}` : "";
     })
-    .replace(/[ \t]{2,}/g, " ")
-    .replace(/[ \t]+\n/g, "\n")
-    .trim();
+    .join("\n")
+    .replace(/^\n+|\n+$/g, "");
 }
 
 function sanitizeFrontmatterScalar(raw: string): string {
@@ -679,7 +701,7 @@ function isEntityDirty(opts: {
   dirtyTouchAt: string | null;
   compiledAt: string | null;
 }): boolean {
-  if (!opts.exists && opts.canonicalDocCount > 0) return true;
+  if ((!opts.exists || !opts.compiledAt) && opts.canonicalDocCount > 0) return true;
   if (!opts.dirtyTouchAt) return false;
   if (!opts.compiledAt) return true;
   const touchMs = Date.parse(opts.dirtyTouchAt);

@@ -30,7 +30,11 @@ import { ensureAgentHome, ensureConfigRepo } from "../src/config/seed.ts";
 import { setDb } from "../src/db/ambient.ts";
 import { openDb, type Db } from "../src/db/db.ts";
 import { home, type Home } from "../src/home.ts";
-import { createLocalKbTransport, type LocalKbTransport } from "../src/kb/local-transport.ts";
+import {
+  createLocalKbTransport,
+  LocalKbRecoveryNeeded,
+  type LocalKbTransport,
+} from "../src/kb/local-transport.ts";
 import { rebuildGraph } from "../src/ledgers/graph.ts";
 import { authorize } from "../src/link/roles.ts";
 import { indexForDream, runDream } from "../src/memory/dream.ts";
@@ -41,6 +45,7 @@ import {
   compileEntityWiki,
   curateEntityZoneA,
   isEntityCompiling,
+  listWikiEntitiesFromDb,
   migrateGovernanceToWiki,
   PIN_END,
   PIN_START,
@@ -57,7 +62,7 @@ import {
 } from "../src/memory/wiki-compiler.ts";
 import type { RunOpts, Runner } from "../src/runner/types.ts";
 import { registerBuiltinTools } from "../src/tools/builtin.ts";
-import { registerKbTools, setKbNodes } from "../src/tools/kb.ts";
+import { KB_OFFLINE_MSG, registerKbTools, setKbNodes } from "../src/tools/kb.ts";
 import { callTool, toolNamed, toolsFor, type ToolCtx } from "../src/tools/registry.ts";
 import type { TierCall } from "../src/triage/complete.ts";
 import { colOf } from "../src/turn.ts";
@@ -1295,6 +1300,163 @@ describe("Wave 2-B Hub 6-Tool Family, kb_curate Hard Permission Matrix, /api/v1/
       assert.equal(wikiEvs.at(-1)!.seq, compBody.seq);
     } finally {
       stopPump?.();
+      env.cleanup();
+    }
+  });
+
+  it("P1 regressions: pre-curated/migrated pages with compiled_at=null stay dirty & compile, stripUngroundedCitations preserves indentation, and kb_brief/kb_curate survive LocalKbRecoveryNeeded", async () => {
+    // 1. stripUngroundedCitations must preserve leading indentation on nested lists and indented code blocks
+    const rawMd = [
+      "- 顶层要点 [art:real-1]",
+      "  - 二级列表：保留缩进 [art:fake-1] 继续说明",
+      "    - 三级列表：连续引用 [art:fake-1] [art:fake-2] 与 [art:real-1] 结论。",
+      "  - 标点前去空：参考 [art:fake-1]。",
+      "  [art:fake-1] 行首保留缩进",
+      "",
+      "    const  aligned =  1;  // indented code untouched",
+      "    return aligned;",
+    ].join("\n");
+    const cleaned = stripUngroundedCitations(rawMd, new Set(["art:real-1"]));
+    assert.equal(
+      cleaned,
+      [
+        "- 顶层要点 [art:real-1]",
+        "  - 二级列表：保留缩进 继续说明",
+        "    - 三级列表：连续引用 与 [art:real-1] 结论。",
+        "  - 标点前去空：参考。",
+        "  行首保留缩进",
+        "",
+        "    const  aligned =  1;  // indented code untouched",
+        "    return aligned;",
+      ].join("\n"),
+    );
+
+    // 2. Pre-curated / migrated page with exists=true, compiled_at=null, dirty_entities empty & canonicalDocCount>0
+    //    must report dirty=true and be picked up by runScheduledWikiCompile!
+    const env = await createWikiEnv("p1-dirty-and-recovery");
+    try {
+      withKbFixtureWrite(env.kbDbPath, (kbDb) => {
+        kbDb.exec("DELETE FROM dirty_entities");
+      });
+
+      // Curate Zone A before any compile (creates projects/aurora.md with compiled_at=null and empty Zone B)
+      await curateEntityZoneA({
+        db: env.db,
+        agentHome: env.h.agentHome,
+        entity: { id: "ent:aurora", kind: "project", domain: "work:acme", name: "Aurora" },
+        zoneA: "- 升级前已有人工定论",
+        mode: "replace",
+        actor: "owner@client",
+      });
+
+      const listedBefore = env.localKb.withLocalDb((kbDb) =>
+        listWikiEntitiesFromDb({ db: env.db, kbDb, agentHome: env.h.agentHome, includeStudies: false }),
+      );
+      const auroraBefore = listedBefore?.entities.find((e) => e.id === "ent:aurora");
+      assert.ok(auroraBefore);
+      assert.equal(auroraBefore!.exists, true);
+      assert.equal(auroraBefore!.compiled_at, null);
+      assert.equal(auroraBefore!.dirty, true, "uncompiled page on disk with canonical docs must be dirty=true even without dirty_entities row");
+
+      const sched = await runScheduledWikiCompile({
+        db: env.db,
+        agentHome: env.h.agentHome,
+        localKb: env.localKb,
+        complete: async () => ({ zone_b: "### 首次编译\n\n已补全 Zone B。" }),
+      });
+      assert.equal(sched.ok, true);
+      assert.ok(
+        sched.compiled.some((c) => c.entity_id === "ent:aurora" && !c.skipped_reason),
+        "runScheduledWikiCompile must compile existing curated/migrated page whose compiled_at is null",
+      );
+
+      const listedAfter = env.localKb.withLocalDb((kbDb) =>
+        listWikiEntitiesFromDb({ db: env.db, kbDb, agentHome: env.h.agentHome, includeStudies: false }),
+      );
+      const auroraAfter = listedAfter?.entities.find((e) => e.id === "ent:aurora");
+      assert.equal(auroraAfter?.dirty, false);
+      assert.ok(auroraAfter?.compiled_at);
+
+      // 3. kb_brief & kb_curate must gracefully handle LocalKbRecoveryNeeded (264) & transient read errors without throwing
+      const kbBrief = toolNamed("kb_brief")!;
+      const kbCurate = toolNamed("kb_curate")!;
+
+      const dummyCap = {
+        version: "1",
+        ready: true,
+        artifacts: 1,
+        entities: 1,
+        claims: 0,
+        lastIngestAt: "",
+        tools: [...KB_TOOLS],
+      };
+      const makeBrokenLocalKb = (errFactory: () => Error, fallbackBrowseText?: string): LocalKbTransport => ({
+        kbNode: () => ({ deviceId: "local", kb: dummyCap }),
+        request: async () =>
+          fallbackBrowseText
+            ? {
+                status: 200,
+                body: {
+                  ok: true,
+                  scope: "work_only",
+                  hitCount: 1,
+                  returnedTokens: 10,
+                  fullDocsTokens: 10,
+                  latencyMs: 1,
+                  text: fallbackBrowseText,
+                },
+              }
+            : { status: 503, body: { error: errFactory().message } },
+        localStatus: () => ({ ...dummyCap, ready: false }),
+        loadedConfig: () => undefined,
+        withLocalDb: () => {
+          throw errFactory();
+        },
+        close: () => {},
+      });
+
+      const recoveryTransportNoFallback = makeBrokenLocalKb(() => new LocalKbRecoveryNeeded("/tmp/broken.sqlite"));
+      const ctxNoFallback = makeToolCtx(env.db, env.h, {
+        src: "owner@client",
+        lane: "console:main",
+        kbNodes: recoveryTransportNoFallback,
+      });
+
+      const briefOffline = await callTool(kbBrief, { entity_id: "ent:aurora" }, ctxNoFallback);
+      assert.equal(briefOffline, KB_OFFLINE_MSG, "kb_brief must fall back cleanly to KB_OFFLINE_MSG on LocalKbRecoveryNeeded without fallback");
+
+      const curateRecovery = await callTool(
+        kbCurate,
+        { entity_id: "ent:aurora", content: "- 写入尝试" },
+        ctxNoFallback,
+      );
+      assert.match(curateRecovery, /^error:.*SQLITE_READONLY_RECOVERY/, "kb_curate must return clean error string on LocalKbRecoveryNeeded");
+
+      const recoveryTransportWithFallback = makeBrokenLocalKb(
+        () => new LocalKbRecoveryNeeded("/tmp/broken.sqlite"),
+        "REMOTE_FALLBACK_BROWSE_OK",
+      );
+      const ctxWithFallback = makeToolCtx(env.db, env.h, {
+        src: "owner@client",
+        lane: "console:main",
+        kbNodes: recoveryTransportWithFallback,
+      });
+      const briefRemote = await callTool(kbBrief, { entity_id: "ent:aurora" }, ctxWithFallback);
+      assert.ok(briefRemote.includes("REMOTE_FALLBACK_BROWSE_OK"), "kb_brief must fall back to kb_browse remote node when local DB fails");
+
+      const transientTransport = makeBrokenLocalKb(() => new Error("SQLITE_BUSY: database is locked"));
+      const ctxTransient = makeToolCtx(env.db, env.h, {
+        src: "owner@client",
+        lane: "console:main",
+        kbNodes: transientTransport,
+      });
+      const curateTransient = await callTool(
+        kbCurate,
+        { entity_id: "ent:aurora", content: "- 写入尝试" },
+        ctxTransient,
+      );
+      assert.match(curateTransient, /^error: 知识库读取失败/, "kb_curate must return clean error string on transient SQLite read error");
+    } finally {
       env.cleanup();
     }
   });
