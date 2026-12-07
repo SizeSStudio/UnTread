@@ -51,6 +51,13 @@ export const DEFAULT_JOBS: { mark: string; why: string; jobs: Record<string, Spe
       kb_l3_classify: { every: "day", at: "05:15", do: "kb_l3_classify" },
     },
   },
+  {
+    // KB 1.0 Wave 2-A: Layer 1 Entity Wiki incremental compiler (work_only, <=5/run, <=10/day, <=80k input tokens/day)
+    mark: "upgrade.wiki_compile_job", why: "实体 Wiki 增量编译",
+    jobs: {
+      wiki_compile: { every: "day", at: "05:30", do: "wiki_compile" },
+    },
+  },
 ];
 
 export async function addDefaultJobs(db: Db, configDir: string, groups = DEFAULT_JOBS): Promise<string[]> {

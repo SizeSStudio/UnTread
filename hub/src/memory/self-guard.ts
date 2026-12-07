@@ -39,12 +39,13 @@ export function relToAgentHome(path: string, agentHome?: string): string {
   return posix.normalize(p).replace(/^\.\//, "");
 }
 
-// What only I may read whole: self/ (habits, rhythms, charts, practice, outlooks, reviews, body summaries…), body
-// records, the timeline, birth data (config/self.yaml; commandGuard keeps config/ out of reach anyway), the
-// owner-only attachment area for body originals (private/), and VOICE.md (§寸7: the prompt carries it into my own
-// turns; as a file it is read and changed only where I see personal things whole, never by dream or in others' talks).
+// What only I may read whole: self/ (habits, rhythms, charts, practice, outlooks, reviews, body summaries…), studies/
+// (owner-only personal study wikis: study:ai / study:tradition), body records, the timeline, birth data (config/self.yaml;
+// commandGuard keeps config/ out of reach anyway), the owner-only attachment area for body originals (private/), and
+// VOICE.md (§寸7: the prompt carries it into my own turns; as a file it is read and changed only where I see personal
+// things whole, never by dream or in others' talks).
 const PRIVATE: RegExp[] = [
-  /^VOICE\.md$/, /^self(\/|$)/, /^body(\/|$)/, /(^|\/)timeline(\.md)?(\/|$)/, /(^|\/)self\.ya?ml$/, /(^|\/)birth[^/]*$/, /(^|\/)private\/body(\/|$)/,
+  /^VOICE\.md$/, /^self(\/|$)/, /^studies(\/|$)/, /^body(\/|$)/, /(^|\/)timeline(\.md)?(\/|$)/, /(^|\/)self\.ya?ml$/, /(^|\/)birth[^/]*$/, /(^|\/)private\/body(\/|$)/,
 ];
 export const isPrivatePath = (path: string, agentHome?: string): boolean => PRIVATE.some((re) => re.test(relToAgentHome(path, agentHome)));
 

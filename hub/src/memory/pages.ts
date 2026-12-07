@@ -10,7 +10,7 @@ import { localStamp } from "../time.ts";
 import { repoQueue } from "./repo.ts";
 
 export type Principal = "owner" | "known" | "other";
-const OWNER_ONLY = ["self/"];
+const OWNER_ONLY: RegExp[] = [/^self(\/|$)/, /^studies(\/|$)/];
 const NEVER = [".git/"];
 
 /** the path as the filesystem will see it, so a check on it can't be dodged with ./ or a/../ */
@@ -22,7 +22,7 @@ export function safePath(rel: string, who: Principal): string {
   if (n.startsWith("..") || n.includes("/../") || n === ".") throw new Error(`bad path: ${rel}`);
   if (!n.endsWith(".md")) throw new Error("only .md files");
   if (NEVER.some((p) => n.startsWith(p))) throw new Error(`not allowed: ${rel}`);
-  if (who !== "owner" && OWNER_ONLY.some((p) => n.startsWith(p))) throw new Error(`not allowed: ${rel}`);
+  if (who !== "owner" && OWNER_ONLY.some((re) => re.test(n))) throw new Error(`not allowed: ${rel}`);
   if (who !== "owner" && !n.startsWith("shared/")) throw new Error(`not allowed: ${rel}`);   // §办1.2: others see shared/ only
   return join(home().agentHome, n);
 }

@@ -29,7 +29,7 @@ export function frontmatter(text: string): Record<string, string> {
 const body = (text: string) => text.replace(/^---\n[\s\S]*?\n---\n?/, "");
 
 export function visibilityOf(rel: string, text = ""): Vis {
-  const base: Vis = rel.startsWith("self/") || rel.startsWith("journal/") ? "owner"
+  const base: Vis = rel.startsWith("self/") || rel.startsWith("studies/") || rel.startsWith("journal/") ? "owner"
     : rel.startsWith("shared/") ? "shared"
     : /^(projects|topics|sources|groups)\//.test(rel) ? "work" : "owner";
   const fm = frontmatter(text).visibility as Vis | undefined;

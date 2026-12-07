@@ -302,6 +302,9 @@ export const WRITES: Readonly<Record<string, { kind: WriteKind; locked?: true }>
   "POST /api/v1/projects/:id/archive": { kind: "optimistic" },
   // KB 1.0 Wave 1-C
   "POST /api/v1/kb/doc-meta": { kind: "confirmed" },
+  // KB 1.0 Wave 2-A/2-B: Layer 1 Entity Wiki
+  "POST /api/v1/wiki/curate": { kind: "locked", locked: true },
+  "POST /api/v1/wiki/compile": { kind: "confirmed" },
 };
 
 /**
