@@ -79,6 +79,12 @@ export interface ConnDeps {
   beatTimeoutMs?: number;
   /** per-request timeout for Connection.request / #req (0 disables; setup/sync frames use setupTimeoutMs instead) */
   requestTimeoutMs?: number;
+  /** while live, probe with GET /api/v1/meta on resumeForeground() if silent for at least this long */
+  foregroundProbeStaleMs?: number;
+  /** timeout for the foreground liveness probe before dropping the zombie socket and reconnecting immediately */
+  foregroundProbeTimeoutMs?: number;
+  /** while connecting/handshake/auth/sync, abort and reconnect immediately on resumeForeground() after this duration */
+  foregroundStuckSetupMs?: number;
 }
 
 type Pending = { resolve: (r: Res) => void; reject: (e: Error) => void; timer: unknown };
@@ -103,6 +109,11 @@ export class Connection {
   #setupTimer: unknown = null;
   #syncTimer: unknown = null;
   #beatTimer: unknown = null;
+  #probeTimer: unknown = null;
+  #probing = false;
+  #probeReqId: number | null = null;
+  #lastRecvAt = 0;
+  #stateEnteredAt = 0;
   #needsBootstrap = false;
   #expanded = new Set<string>();
   #gen = 0; // bumps per socket, so a late callback from an old socket does nothing
@@ -114,10 +125,14 @@ export class Connection {
       clearTimeout: (t) => globalThis.clearTimeout(t as ReturnType<typeof setTimeout>),
       now: Date.now,
       setupTimeoutMs: 15_000,
-      beatTimeoutMs: 55_000,
+      beatTimeoutMs: 35_000,
       requestTimeoutMs: 30_000,
+      foregroundProbeStaleMs: 3_000,
+      foregroundProbeTimeoutMs: 3_500,
+      foregroundStuckSetupMs: 5_000,
       ...d,
     };
+    this.#stateEnteredAt = this.#d.now();
   }
 
   subscribe(fn: (s: ConnState) => void): () => void { this.#subs.add(fn); return () => this.#subs.delete(fn); }
@@ -133,9 +148,39 @@ export class Connection {
 
   stop(): void { this.#teardown(); this.#target = null; this.#needsBootstrap = false; this.#setMeta(null); this.#set({ s: "stopped" }); }
 
-  /** Skip the wait (a "retry now" button, the app coming back to the foreground). */
+  /** Skip the wait (a "retry now" button), resetting backoff so any immediate failure starts from the shortest wait. */
   retryNow(): void {
-    if (this.state.s === "retry" || this.state.s === "waiting_hub") { this.#clearTimer(); this.#connect(); }
+    if (this.state.s === "retry" || this.state.s === "waiting_hub") {
+      this.#backoff.reset();
+      this.#clearTimer();
+      this.#connect();
+    }
+  }
+
+  /**
+   * Recover immediately when the app/page returns to foreground or regains network connectivity:
+   * - retry / waiting_hub: reset backoff and reconnect now;
+   * - connecting / handshake / auth / sync: reset backoff and rebuild if stuck in the current stage;
+   * - live: probe stale sockets with a short-timeout GET /api/v1/meta (deduplicated) and reconnect with zero wait on failure.
+   */
+  resumeForeground(): void {
+    const s = this.state.s;
+    if (s === "retry" || s === "waiting_hub") {
+      this.retryNow();
+      return;
+    }
+    if (s === "connecting" || s === "handshake" || s === "auth" || s === "sync") {
+      const stuckMs = this.#d.foregroundStuckSetupMs;
+      if (stuckMs > 0 && Number.isFinite(stuckMs) && this.#d.now() - this.#stateEnteredAt >= stuckMs) {
+        this.#reconnectNow();
+      }
+      return;
+    }
+    if (s === "live") {
+      if (this.#probing) return;
+      if (this.#d.now() - this.#lastRecvAt < this.#d.foregroundProbeStaleMs) return;
+      this.#startForegroundProbe();
+    }
   }
 
   get live(): boolean { return this.state.s === "live"; }
@@ -189,7 +234,10 @@ export class Connection {
       if (!this.#transport) throw new Error("data before handshake");
       const whole = this.#transport.open(bytes);
       if (!whole) {
-        if (this.state.s === "live") this.#armBeatTimer(gen);
+        if (this.state.s === "live") {
+          this.#lastRecvAt = this.#d.now();
+          this.#armBeatTimer(gen);
+        }
         return;
       }
       const f = parseFrame(new TextDecoder("utf-8", { fatal: true }).decode(whole));
@@ -260,6 +308,7 @@ export class Connection {
     if (StreamRes.parse(s.body).reset) return; // a `reset` frame follows; #onFrame bootstraps again (keep #syncTimer armed)
     this.#clearSyncTimer();
     this.#backoff.reset();
+    this.#lastRecvAt = this.#d.now();
     this.#set({ s: "live" });
     this.#armBeatTimer(gen);
     for (const item of this.#expanded) void this.#req("POST", "/api/v1/stream/expand", { body: { item } }).catch(() => {});
@@ -267,9 +316,11 @@ export class Connection {
 
   #onFrame(gen: number, f: Frame): void {
     const store = this.#d.store;
+    this.#lastRecvAt = this.#d.now();
     if (this.state.s === "live" && f.t !== "reset") this.#armBeatTimer(gen);
     switch (f.t) {
       case "res": {
+        if (f.id === this.#probeReqId) this.#clearProbeTimer();
         const p = this.#pending.get(f.id);
         if (p) {
           if (p.timer !== null) { this.#d.clearTimeout(p.timer); p.timer = null; }
@@ -285,6 +336,7 @@ export class Connection {
       case "reset": {
         // Double-buffer: keep current rows visible until the fresh bootstrap swaps them atomically.
         this.#clearBeatTimer();
+        this.#clearProbe();
         this.#needsBootstrap = true;
         this.#set({ s: "sync" });
         const syncGen = ++this.#syncGen;
@@ -300,6 +352,7 @@ export class Connection {
 
   #onClose(code: number, reason: string): void {
     const was = this.state.s;
+    const wasProbing = this.#probing;
     this.#dropSocket();
     if (!this.#target) return;
     if (code === CLOSE_AUTH || code === CLOSE_REMOVED) {
@@ -308,6 +361,11 @@ export class Connection {
     }
     if (code === CLOSE_VERSION) return this.#upgradeNow(null);
     if (code === CLOSE_HUB_OFFLINE) return this.#schedule("waiting_hub", "hub offline");
+    if (wasProbing) {
+      this.#backoff.reset();
+      this.#connect();
+      return;
+    }
     this.#afterLoss(`closed ${code}${reason ? ` ${reason}` : ""} in ${was}`);
   }
 
@@ -382,11 +440,49 @@ export class Connection {
     for (const piece of tr.seal(new TextEncoder().encode(encodeFrame(f)))) sock.send(piece);
   }
 
+  #startForegroundProbe(): void {
+    if (this.#probing || this.state.s !== "live" || !this.#transport) return;
+    const gen = this.#gen;
+    const probeId = this.#nextId;
+    this.#probing = true;
+    this.#probeReqId = probeId;
+    const timeoutMs = this.#d.foregroundProbeTimeoutMs;
+    if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+      this.#probeTimer = this.#d.setTimeout(() => {
+        this.#probeTimer = null;
+        if (gen !== this.#gen || !this.#probing || this.state.s !== "live") return;
+        this.#clearProbe();
+        this.#reconnectNow();
+      }, timeoutMs);
+    }
+    void this.#req("GET", "/api/v1/meta", { timeoutMs: 0 }).then(
+      (res) => {
+        if (gen !== this.#gen || !this.#probing) return;
+        this.#clearProbe();
+        if (res.status !== 200) this.#reconnectNow();
+      },
+      () => {
+        if (gen !== this.#gen || !this.#probing) return;
+        this.#clearProbe();
+        this.#reconnectNow();
+      },
+    );
+  }
+
+  #reconnectNow(): void {
+    if (!this.#target) return;
+    this.#teardown();
+    this.#backoff.reset();
+    this.#connect();
+  }
+
   #dropSocket(): void {
     this.#d.clearTimeout(this.#setupTimer);
     this.#setupTimer = null;
     this.#clearSyncTimer();
     this.#clearBeatTimer();
+    this.#clearProbe();
+    this.#lastRecvAt = 0;
     this.#syncGen++;
     const sock = this.#sock;
     this.#sock = null;
@@ -411,6 +507,8 @@ export class Connection {
   #clearTimer(): void { if (this.#timer !== null) { this.#d.clearTimeout(this.#timer); this.#timer = null; } }
   #clearSyncTimer(): void { if (this.#syncTimer !== null) { this.#d.clearTimeout(this.#syncTimer); this.#syncTimer = null; } }
   #clearBeatTimer(): void { if (this.#beatTimer !== null) { this.#d.clearTimeout(this.#beatTimer); this.#beatTimer = null; } }
+  #clearProbeTimer(): void { if (this.#probeTimer !== null) { this.#d.clearTimeout(this.#probeTimer); this.#probeTimer = null; } }
+  #clearProbe(): void { this.#clearProbeTimer(); this.#probing = false; this.#probeReqId = null; }
   #armSyncTimer(gen: number): void {
     this.#clearSyncTimer();
     this.#syncTimer = this.#d.setTimeout(() => {
@@ -430,6 +528,7 @@ export class Connection {
 
   #set(s: ConnState): void {
     this.state = s;
+    this.#stateEnteredAt = this.#d.now();
     for (const fn of this.#subs) fn(s);
   }
 

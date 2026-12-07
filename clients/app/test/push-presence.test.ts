@@ -2,9 +2,15 @@
 // text privacy, tap route) and Presence throttling/coalescing/background/reconnect. Fictional data only.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { PresenceReq } from "../../../protocol/api/push.ts";
 import { CHANNELS, presentation, PRIVATE_TEXT, PushRegistrar, tapRoute, type PushPref, type TokenSource } from "../src/push/push.ts";
 import { Presence, PRESENCE_EVERY_MS, VIEWING_EVERY_MS } from "../src/conn/presence.ts";
+import { handleAppStateChange } from "../src/ui/presenceLogic.ts";
+
+const APP_SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src");
 
 test("four Android notification channels match 07-clients", () => {
   assert.deepEqual(CHANNELS.map((c) => c.id), ["wait", "approval", "task", "fyi"]);
@@ -168,4 +174,25 @@ test("Presence: 30s activity throttle, 2s viewing coalesce, immediate background
   // Reconnect re-emits immediately even inside throttle window
   p.reconnected();
   assert.deepEqual(sent[6], { foreground: true, viewing: "thread:th_3" });
+});
+
+test("handleAppStateChange: active calls foreground(true) + resumeForeground(); background/inactive do not trigger resumeForeground()", () => {
+  const events: string[] = [];
+  const targets = {
+    foreground: (on: boolean) => events.push(`fg:${on}`),
+    resumeForeground: () => events.push("resumeForeground"),
+  };
+
+  handleAppStateChange("background", targets);
+  handleAppStateChange("inactive", targets);
+  assert.deepEqual(events, ["fg:false", "fg:false"]);
+
+  handleAppStateChange("active", targets);
+  assert.deepEqual(events, ["fg:false", "fg:false", "fg:true", "resumeForeground"]);
+
+  const presenceTsx = fs.readFileSync(path.join(APP_SRC, "ui/presence.tsx"), "utf8");
+  assert.match(presenceTsx, /AppState\.addEventListener\('change'/);
+  assert.match(presenceTsx, /handleAppStateChange/);
+  assert.match(presenceTsx, /conn\.resumeForeground\(\)/);
+  assert.doesNotMatch(presenceTsx, /conn\.retryNow\(\)/);
 });
