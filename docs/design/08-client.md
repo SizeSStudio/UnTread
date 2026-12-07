@@ -243,6 +243,7 @@ threads(id, lane UNIQUE, kind, domain, title, matter_id, task_id, specialist_id,
 | 按任务 | `task:<id>`，就是节点上那个 session | 发进同一个 session（§办3.4），不给主 agent |
 | 飞书镜像 | `feishu:dm:owner`、`feishu:wb:*` | 先只读；「在这接着说」放后面（D9） |
 
+- **核心入口（#293）**：侧栏顶部固定的核心入口只放主对话（`console:main`）、飞书私聊（`feishu:dm:owner`）和我手动置顶的外部入口（非 `console:`、非 `feishu:wb:*`），不随搜索过滤。飞书工作群话题（`feishu:wb:*`，置顶的也算）、没置顶的其他外部入口一律进「话题与主线」，跟一般对话一样按事项/主线分组、能搜，置顶的排在前面（`clients/web/src/lib/sidebar-topology.ts`）。
 - **专项幕僚分区（#189）**：对话侧栏在核心入口与「话题与主线」之间提供可折叠的「专项幕僚」分区（读 `GET /api/v1/config/specialists.yaml/form` 并随 `config` 流帧同步），有已启用角色时默认展开，并始终提供安静的「+ 新建专项角色」按钮直达 `设置 › 配置 › specialists.yaml`；带 `specialist_id` 的直连线程归入专项幕僚分区、不重复混进「话题与主线」。点选角色直接续聊其最近会话或新建专属会话；`ChatView` 顶栏显示角色徽标、「只读 / 可写」与「工作域 · 隔离 self/ / 私人域」胶囊及角色说明，不给专项线程自动取名覆盖标题或自动改挂私人事项。
 
 - **主线**：左栏按主线分组，一条主线可以有几个 thread。分组在读取时沿 `parent_id`、`merged_into` 算，thread 上不存。所以挂、拆、合并（§读3.1）以及它们的撤销，列表都自动跟着变，不用迁移。两段对话不合并，只是归到一组。

@@ -84,13 +84,13 @@ export type SidebarPartitionInput = {
 export type SidebarPartitionResult = {
   /** Section 1a: Pinned master-agent hub (`console:main`), fixed above scrolling. */
   mainThread: SidebarThreadItem | null
-  /** Section 1b: Core channels (`feishu:dm:owner`, `feishu:wb:*`, `kind === 'feishu'`, pinned external channels). */
+  /** Section 1b: Core channels: `feishu:dm:owner` plus pinned external (non-`console:`, non-`feishu:wb:*`) channels (#293). */
   coreChannels: SidebarThreadItem[]
   /** Section 1.5 (#189): Enabled Specialist Profiles paired with their direct-chat threads. */
   specialistItems: SidebarSpecialistItem[]
   /** Open direct-chat threads whose specialist_id is disabled or no longer in specialists.yaml. */
   orphanSpecialistThreads: SidebarThreadItem[]
-  /** Section 2a: Open human <-> main-agent discussion/matter threads (`kind === 'general' | 'matter'`, excluding specialist direct threads). */
+  /** Section 2a: Open discussion threads not in core/tasks/specialists: `general | matter`, `feishu:wb:*` topics, unpinned external channels. */
   topicThreads: SidebarThreadItem[]
   /** Section 2b: Settled/archived non-task threads (reversible). */
   archivedThreads: SidebarThreadItem[]
@@ -170,13 +170,16 @@ export function extractTaskIdFromThread(t: Pick<Thread, 'id' | 'lane' | 'task_id
   return t.id
 }
 
+/**
+ * #293: core channels are only the Feishu bot DM (`feishu:dm:owner`) plus external entries the user pinned.
+ * Workbench topics (`feishu:wb:*`) are per-task/per-issue conversations, so they live with topics
+ * (matter grouping + search) even when pinned, instead of crowding the fixed core entry.
+ */
 export function isCoreChannelThread(t: Pick<Thread, 'kind' | 'lane' | 'task_id' | 'pinned'>): boolean {
   if (isMainThread(t) || isTaskThread(t)) return false
-  if (t.kind === 'feishu') return true
-  if (t.lane === 'feishu:dm:owner' || t.lane.startsWith('feishu:wb:') || t.lane.startsWith('feishu:')) return true
-  if (t.kind !== 'general' && t.kind !== 'matter') return true
-  if (t.pinned && !t.lane.startsWith('console:')) return true
-  return false
+  if (t.lane === 'feishu:dm:owner') return true
+  if (t.lane.startsWith('feishu:wb:')) return false
+  return t.pinned && !t.lane.startsWith('console:')
 }
 
 export function classifySidebarChannel(t: Pick<Thread, 'kind' | 'lane' | 'task_id' | 'pinned'>): SidebarChannelKind {
@@ -296,10 +299,7 @@ function computeThreadStatus(
 }
 
 function coreChannelRank(t: Thread): number {
-  if (t.lane === 'feishu:dm:owner') return 0
-  if (t.pinned) return 1
-  if (t.lane.startsWith('feishu:wb:')) return 2
-  return 3
+  return t.lane === 'feishu:dm:owner' ? 0 : 1
 }
 
 function activeTaskRank(stage: CapsuleStage): number {
@@ -319,7 +319,7 @@ function activeTaskRank(stage: CapsuleStage): number {
 /**
  * Deterministic 3-section sidebar partitioning with strict deduplication across threads & tasks:
  * 1. Core Entry (`mainThread` + `coreChannels`): fixed at top, unaffected by topic scrolling/filtering.
- * 2. Topics & Mainlines (`topicThreads` + `archivedThreads`): strictly `general | matter` human discussions.
+ * 2. Topics & Mainlines (`topicThreads` + `archivedThreads`): `general | matter` discussions plus Feishu workbench topics (`feishu:wb:*`).
  * 3. Background Tasks (`activeTasks` + `completedTasks`): unified from `tasks` & `kind === 'task'` threads.
  */
 export function partitionSidebarItems(input: SidebarPartitionInput): SidebarPartitionResult {

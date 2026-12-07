@@ -10,6 +10,7 @@ import {
   classifySidebarChannel,
   defaultSidebarThreadTitle,
   formatCompactRelativeTime,
+  isCoreChannelThread,
   parseSettledTaskIds,
   partitionSidebarItems,
   serializeSettledTaskIds,
@@ -148,19 +149,19 @@ test('partitionSidebarItems cleanly separates core entry, core channels, topics,
   assert.equal(res.mainThread?.displayTitle, '主对话')
   assert.equal(res.mainThread?.channelKind, 'main')
 
-  // Core channels: feishu:dm:owner first, then pinned core channels (newest first), then unpinned feishu:wb
+  // Core channels (#293): only feishu:dm:owner, then pinned external entries; feishu:wb:* never lands here
   assert.deepEqual(
     res.coreChannels.map((c) => c.thread.id),
-    ['th-fs-dm', 'th-ext-pin', 'th-fs-wb-pin', 'th-fs-wb-old'],
+    ['th-fs-dm', 'th-ext-pin'],
   )
   assert.equal(res.coreChannels[0]!.displayTitle, '飞书私聊')
-  assert.equal(res.coreChannels[3]!.displayTitle, '飞书工作台')
 
-  // 2. Topics & Mainlines: ONLY general | matter, strictly excluding main, feishu, and task threads
+  // 2. Topics & Mainlines: general | matter plus feishu:wb:* topics (pinned first), excluding main, DM and task threads
   assert.deepEqual(
     res.topicThreads.map((t) => t.thread.id),
-    ['th-topic-pin', 'th-topic-1'],
+    ['th-topic-pin', 'th-fs-wb-pin', 'th-topic-1', 'th-fs-wb-old'],
   )
+  assert.equal(res.topicThreads.find((t) => t.thread.id === 'th-fs-wb-old')!.displayTitle, '飞书工作台')
   assert.deepEqual(
     res.archivedThreads.map((t) => t.thread.id),
     ['th-topic-arch'],
@@ -314,6 +315,38 @@ test('settling a failed or unread done task moves/quiets it smoothly and search 
   assert.deepEqual(after.activeTasks.map((t) => t.id), [])
   assert.deepEqual(after.completedTasks.map((t) => t.id), ['t-done', 't-fail'])
   assert.equal(after.completedTasks.every((t) => t.statusLight === 'idle' && !t.unread), true)
+})
+
+test('#293 core channels narrow to feishu:dm:owner + pinned external entries; feishu:wb:* topics move to topicThreads', () => {
+  const dm = makeThread({ id: 'th-dm', lane: 'feishu:dm:owner', kind: 'feishu', title: null })
+  const wb = makeThread({ id: 'th-wb', lane: 'feishu:wb:om_fake1', kind: 'feishu', title: '部署失败排查', matter_id: 3 })
+  const wbPinned = makeThread({ id: 'th-wb-pin', lane: 'feishu:wb:om_fake2', kind: 'feishu', title: '发布协作', pinned: true })
+  const group = makeThread({ id: 'th-group', lane: 'feishu:group:fake', kind: 'feishu', title: '群聊镜像' })
+  const extPinned = makeThread({ id: 'th-ext-pin', lane: 'wechat:dm:owner', kind: 'wechat', title: '微信', pinned: true })
+  const extLoose = makeThread({ id: 'th-ext', lane: 'mail:inbox', kind: 'mail', title: '邮件入口' })
+  const topicPinned = makeThread({ id: 'th-topic-pin', lane: 'console:t:th-topic-pin', title: '置顶话题', pinned: true })
+
+  assert.equal(isCoreChannelThread(dm), true)
+  assert.equal(isCoreChannelThread(extPinned), true)
+  for (const t of [wb, wbPinned, group, extLoose, topicPinned]) {
+    assert.equal(isCoreChannelThread(t), false, `${t.lane} must not be a core channel`)
+  }
+
+  const threads = [dm, wb, wbPinned, group, extPinned, extLoose, topicPinned]
+  const res = partitionSidebarItems({ threads })
+  assert.deepEqual(res.coreChannels.map((c) => c.thread.id), ['th-dm', 'th-ext-pin'])
+  const topicIds = res.topicThreads.map((t) => t.thread.id)
+  for (const id of ['th-wb', 'th-wb-pin', 'th-group', 'th-ext', 'th-topic-pin']) {
+    assert.ok(topicIds.includes(id), `${id} must be listed under topics`)
+  }
+  assert.equal(res.topicThreads.find((t) => t.thread.id === 'th-wb')!.channelKind, 'feishu_wb')
+
+  // feishu:wb topics now follow topic search; core channels stay anchored regardless of query
+  const filtered = partitionSidebarItems({ threads, query: '部署' })
+  assert.deepEqual(filtered.topicThreads.map((t) => t.thread.id), ['th-wb'])
+  assert.deepEqual(filtered.coreChannels.map((c) => c.thread.id), ['th-dm', 'th-ext-pin'])
+  const byLane = partitionSidebarItems({ threads, query: 'om_fake2' })
+  assert.deepEqual(byLane.topicThreads.map((t) => t.thread.id), ['th-wb-pin'])
 })
 
 test('formatCompactRelativeTime, channel classification, and settled task storage helpers handle all edge cases', () => {
