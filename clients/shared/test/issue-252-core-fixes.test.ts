@@ -345,7 +345,7 @@ describe("Issue #252 — 1. Store.ev settling liveness & atomic bootstrap", () =
 });
 
 describe("Issue #252 — 2. Connection beat watchdog, request timeout & reset double-buffer", () => {
-  it("live beat watchdog triggers #fail('beat timeout') after default 55s silence, resets on inbound frames, and reconnects", async () => {
+  it("live beat watchdog triggers #fail('beat timeout') after default 35s silence, resets on inbound frames, and reconnects", async () => {
     const clock = new FakeClock();
     const store = new Store();
     const harness = createNoiseHarness((session, req) => {
@@ -374,14 +374,14 @@ describe("Issue #252 — 2. Connection beat watchdog, request timeout & reset do
     assert.equal(stateOf(conn).s, "live");
     assert.equal(clock.activeCount(), 1, "beat watchdog armed while live");
 
-    // Receiving a beat before 55s resets the watchdog
-    await clock.advance(40_000);
+    // Receiving a beat before 35s resets the watchdog
+    await clock.advance(25_000);
     assert.equal(stateOf(conn).s, "live");
     harness.sessions[0]!.sendFrame({ t: "beat", seq: 11 });
     await flushMicrotasks();
 
-    // Another 40s later: still live because beat refreshed the 55s window
-    await clock.advance(40_000);
+    // Another 25s later: still live because beat refreshed the 35s window
+    await clock.advance(25_000);
     assert.equal(stateOf(conn).s, "live");
     // Any inbound frame (e.g. ev) also refreshes the watchdog
     harness.sessions[0]!.sendFrame({
@@ -395,11 +395,11 @@ describe("Issue #252 — 2. Connection beat watchdog, request timeout & reset do
     });
     await flushMicrotasks();
 
-    // 54_999ms of silence: still live
-    await clock.advance(54_999);
+    // 34_999ms of silence: still live
+    await clock.advance(34_999);
     assert.equal(stateOf(conn).s, "live");
 
-    // 1ms more crosses 55_000ms default beatTimeoutMs -> fails with "beat timeout" and closes half-open socket
+    // 1ms more crosses 35_000ms default beatTimeoutMs -> fails with "beat timeout" and closes half-open socket
     await clock.advance(1);
     const retryState = stateOf(conn);
     assert.equal(retryState.s, "retry");

@@ -16,7 +16,46 @@ import { useWaitingCount } from './waiting.ts'
 
 export { conn, useConn }
 
-/** Wire boot(), incoming pair links, and DOM presence (visibilitychange + user activity). */
+/** Attach visibilitychange, online, focus, and user-activity listeners; returns an unmount cleanup function. */
+export function attachAppRuntimeListeners(
+  doc: Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'>,
+  win: Pick<Window, 'addEventListener' | 'removeEventListener'>,
+  targets: {
+    presence: Pick<typeof presence, 'foreground' | 'activity'>
+    conn: Pick<typeof conn, 'resumeForeground'>
+  },
+): () => void {
+  const onVis = () => {
+    const fg = doc.visibilityState === 'visible'
+    targets.presence.foreground(fg)
+    if (fg) targets.conn.resumeForeground()
+  }
+  const onOnline = () => {
+    targets.conn.resumeForeground()
+  }
+  const onFocus = () => {
+    targets.presence.foreground(true)
+    targets.presence.activity()
+  }
+  const onActivity = () => targets.presence.activity()
+
+  doc.addEventListener('visibilitychange', onVis)
+  win.addEventListener('online', onOnline)
+  win.addEventListener('focus', onFocus)
+  win.addEventListener('pointerdown', onActivity, { passive: true })
+  win.addEventListener('keydown', onActivity, { passive: true })
+  win.addEventListener('wheel', onActivity, { passive: true })
+  return () => {
+    doc.removeEventListener('visibilitychange', onVis)
+    win.removeEventListener('online', onOnline)
+    win.removeEventListener('focus', onFocus)
+    win.removeEventListener('pointerdown', onActivity)
+    win.removeEventListener('keydown', onActivity)
+    win.removeEventListener('wheel', onActivity)
+  }
+}
+
+/** Wire boot(), incoming pair links, and DOM presence (visibilitychange + online + user activity). */
 export function useAppRuntime(onPairLink?: (link: string) => void) {
   useEffect(() => {
     void boot()
@@ -27,31 +66,7 @@ export function useAppRuntime(onPairLink?: (link: string) => void) {
     return device.onLink(onPairLink)
   }, [onPairLink])
 
-  useEffect(() => {
-    const onVis = () => {
-      const fg = document.visibilityState === 'visible'
-      presence.foreground(fg)
-      if (fg) conn.retryNow()
-    }
-    const onFocus = () => {
-      presence.foreground(true)
-      presence.activity()
-    }
-    const onActivity = () => presence.activity()
-
-    document.addEventListener('visibilitychange', onVis)
-    window.addEventListener('focus', onFocus)
-    window.addEventListener('pointerdown', onActivity, { passive: true })
-    window.addEventListener('keydown', onActivity, { passive: true })
-    window.addEventListener('wheel', onActivity, { passive: true })
-    return () => {
-      document.removeEventListener('visibilitychange', onVis)
-      window.removeEventListener('focus', onFocus)
-      window.removeEventListener('pointerdown', onActivity)
-      window.removeEventListener('keydown', onActivity)
-      window.removeEventListener('wheel', onActivity)
-    }
-  }, [])
+  useEffect(() => attachAppRuntimeListeners(document, window, { presence, conn }), [])
 }
 
 /** Report which ref is currently on screen to Hub presence (suppresses redundant push). */

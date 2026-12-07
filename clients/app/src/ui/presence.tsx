@@ -5,12 +5,15 @@ import { useCallback, useEffect, useSyncExternalStore, type ReactNode } from 're
 import { AppState, View } from 'react-native'
 import { useFocusEffect } from 'expo-router'
 import { conn, presence } from '../conn/client.ts'
+import { handleAppStateChange } from './presenceLogic.ts'
 
 export function PresenceRoot({ children }: { children: ReactNode }) {
   useEffect(() => {
     const sub = AppState.addEventListener('change', (s) => {
-      presence.foreground(s === 'active')
-      if (s === 'active') conn.retryNow() // back in front: don't sit out the backoff (07 「安卓后台」)
+      handleAppStateChange(s, {
+        foreground: (on) => presence.foreground(on),
+        resumeForeground: () => conn.resumeForeground(),
+      })
     })
     const doc = typeof document !== 'undefined' ? document : null
     const on = () => presence.activity()
