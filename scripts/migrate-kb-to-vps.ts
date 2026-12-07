@@ -20,7 +20,7 @@
 //     [--dry-run]
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
@@ -30,14 +30,17 @@ import { loadKbConfig, openDb, withReadOnlyDb } from "../kb/src/index.ts";
 import {
   encryptFileToUtev1,
   parsePersonalKek,
+  parseUtev1Header,
   UTEV1_FLAG_GZIP,
   UTEV1_FLAG_RAW,
+  UTEV1_MAGIC,
 } from "../kb/src/vault/envelope.ts";
 import { buildS3Url, vaultKeyToLocalPath } from "../kb/src/vault/read.ts";
 import { EMPTY_SHA256, signS3Request } from "../kb/src/vault/sigv4.ts";
 import { createBlobStore } from "../kb/src/vault/store.ts";
 import {
   expectedUtev1Size,
+  UTEV1_HEADER_BYTES,
   VAULT_KEY_RE,
   type BlobEncoding,
   type BlobStore,
@@ -275,10 +278,12 @@ export async function backfillVaultToS3(params: {
         : "identity";
 
     let srcPath: string | null = null;
+    let srcFromVault = false;
     try {
       const vaultFile = vaultKeyToLocalPath(params.macVaultLocalDir, item.blob_key);
       if (existsSync(vaultFile) && statSync(vaultFile).isFile()) {
         srcPath = vaultFile;
+        srcFromVault = true;
       }
     } catch {
       // fallback below
@@ -296,30 +301,65 @@ export async function backfillVaultToS3(params: {
     }
 
     const srcStat = statSync(srcPath);
+    const hasUtev1Magic = fileHasUtev1Magic(srcPath);
+    const encodingIsEncrypted =
+      item.blob_encoding === "aes256gcm" || item.blob_encoding === "gzip+aes256gcm";
     let storedBytes = 0;
     let finalEncoding: BlobEncoding;
 
     if (item.blob_key.startsWith("personal/")) {
-      const flags = isGzipPayload === "gzip" ? UTEV1_FLAG_GZIP : UTEV1_FLAG_RAW;
-      finalEncoding = isGzipPayload === "gzip" ? "gzip+aes256gcm" : "aes256gcm";
-      const expectedBytes = expectedUtev1Size(srcStat.size);
-      const encTmp = join(params.spoolDir, `mig-${randomBytes(8).toString("hex")}.enc.tmp`);
-      try {
-        await encryptFileToUtev1(srcPath, encTmp, {
-          blobKey: item.blob_key,
-          kek: params.personalKek,
-          flags,
-          payloadBytes: srcStat.size,
-        });
-        const putRes = await params.s3Store.putFile(item.blob_key, encTmp, {
+      if (hasUtev1Magic) {
+        // Already UTEV1-encrypted on Mac: verify envelope header + size against personalKek and upload as-is (NEVER double-encrypt).
+        const hdr = readLeadingBytesSync(srcPath, UTEV1_HEADER_BYTES);
+        if (hdr.length < UTEV1_HEADER_BYTES) {
+          throw new Error(
+            `Already-UTEV1 local blob ${item.blob_key} is truncated (${hdr.length} < ${UTEV1_HEADER_BYTES} bytes); refusing to double-encrypt`,
+          );
+        }
+        const parsedHdr = parseUtev1Header(hdr, item.blob_key, params.personalKek);
+        const expectedExistingBytes = expectedUtev1Size(parsedHdr.payloadBytes);
+        if (srcStat.size !== expectedExistingBytes) {
+          throw new Error(
+            `Already-UTEV1 local blob ${item.blob_key} size mismatch (got ${srcStat.size}, expected ${expectedExistingBytes}); refusing to upload corrupt ciphertext`,
+          );
+        }
+        finalEncoding = parsedHdr.flags === UTEV1_FLAG_GZIP ? "gzip+aes256gcm" : "aes256gcm";
+        const putRes = await params.s3Store.putFile(item.blob_key, srcPath, {
           contentType: "application/octet-stream",
-          expectedBytes,
+          expectedBytes: srcStat.size,
         });
         storedBytes = putRes.storedBytes;
-      } finally {
-        try { await unlink(encTmp); } catch { /* ignore */ }
+      } else if (encodingIsEncrypted && srcFromVault) {
+        throw new Error(
+          `Local vault blob ${item.blob_key} declares encrypted blob_encoding=${item.blob_encoding} but lacks UTEV1 magic header; refusing to re-encrypt`,
+        );
+      } else {
+        const flags = isGzipPayload === "gzip" ? UTEV1_FLAG_GZIP : UTEV1_FLAG_RAW;
+        finalEncoding = isGzipPayload === "gzip" ? "gzip+aes256gcm" : "aes256gcm";
+        const expectedBytes = expectedUtev1Size(srcStat.size);
+        const encTmp = join(params.spoolDir, `mig-${randomBytes(8).toString("hex")}.enc.tmp`);
+        try {
+          await encryptFileToUtev1(srcPath, encTmp, {
+            blobKey: item.blob_key,
+            kek: params.personalKek,
+            flags,
+            payloadBytes: srcStat.size,
+          });
+          const putRes = await params.s3Store.putFile(item.blob_key, encTmp, {
+            contentType: "application/octet-stream",
+            expectedBytes,
+          });
+          storedBytes = putRes.storedBytes;
+        } finally {
+          try { await unlink(encTmp); } catch { /* ignore */ }
+        }
       }
     } else {
+      if (hasUtev1Magic || encodingIsEncrypted) {
+        throw new Error(
+          `Non-personal local blob ${item.blob_key} has encrypted encoding or UTEV1 magic header; refusing to upload`,
+        );
+      }
       finalEncoding = isGzipPayload === "gzip" ? "gzip" : "identity";
       const putRes = await params.s3Store.putFile(item.blob_key, srcPath, {
         contentType: isGzipPayload === "gzip" ? "application/gzip" : "application/octet-stream",
@@ -449,13 +489,14 @@ export function buildAuthorityVpsKbConfig(
     snapshotHtmlPath: `${kbDir}/inspector-snapshot.html`,
     mcpLogPath: `${kbDir}/mcp-usage.jsonl`,
     wikiViewDir: `${kbDir}/wiki-view`,
-    // Local Mac filesystem roots do not exist on VPS; onlineSources stay enabled on VPS 24x7 authority.
+    // Local Mac filesystem roots & agent logs do not exist on VPS; onlineSources stay enabled on VPS 24x7 authority.
     repoRoots: [],
     projectHubMounts: [],
     wikiMounts: [],
     aiArtifactMounts: [],
     folderMounts: [],
     watchDirs: [],
+    agentLogSources: [],
     vault: {
       driver: "s3",
       spoolDir: `${kbDir}/vault-spool`,
@@ -473,6 +514,50 @@ export function buildAuthorityVpsKbConfig(
       nodeId: "vps",
     },
   };
+}
+
+function readLeadingBytesSync(filePath: string, count: number): Buffer {
+  const fd = openSync(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(count);
+    let offset = 0;
+    while (offset < count) {
+      const n = readSync(fd, buf, offset, count - offset, offset);
+      if (n === 0) break;
+      offset += n;
+    }
+    return offset === count ? buf : buf.subarray(0, offset);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function fileHasUtev1Magic(filePath: string): boolean {
+  try {
+    const lead = readLeadingBytesSync(filePath, UTEV1_MAGIC.length);
+    return lead.length === UTEV1_MAGIC.length && lead.equals(UTEV1_MAGIC);
+  } catch {
+    return false;
+  }
+}
+
+/** Parse `lsof -F pfca` output and return deduplicated external PIDs holding any target open writable (`aw`/`au`). */
+export function parseLsofWritablePids(output: string, selfPid = process.pid): string[] {
+  const lines = output.split(/\r?\n/);
+  const selfStr = String(selfPid);
+  let curPid = "";
+  const writers = new Set<string>();
+  for (const line of lines) {
+    if (line.startsWith("p")) {
+      curPid = line.slice(1).trim();
+    } else if (line.startsWith("a") && curPid && curPid !== selfStr) {
+      const mode = line.slice(1);
+      if (mode.includes("w") || mode.includes("u")) {
+        writers.add(curPid);
+      }
+    }
+  }
+  return [...writers];
 }
 
 function readStdinTrimmed(): string {
@@ -499,27 +584,23 @@ function assertNoStrayMacWriters(dbPath: string): void {
       `Active Mac KB writer holds ingest_lease (run=${activeHolder.owner_run_id}, pid=${activeHolder.owner_pid}); stop it before migration`,
     );
   }
-  // Best-effort lsof check for any process holding kb.sqlite* open for writing
+  // Check lsof (-F pfca includes access mode ar/aw/au) for any process holding kb.sqlite* open for writing
+  const targets = [dbPath, `${dbPath}-wal`, `${dbPath}-shm`].filter((p) => existsSync(p));
+  if (targets.length === 0) return;
+  let lsofOut = "";
   try {
-    const out = execFileSync("lsof", ["-F", "pfc", "--", dbPath, `${dbPath}-wal`, `${dbPath}-shm`], {
+    lsofOut = execFileSync("lsof", ["-F", "pfca", "--", ...targets], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     });
-    const lines = out.split(/\r?\n/);
-    let curPid = "";
-    const writers: string[] = [];
-    for (const line of lines) {
-      if (line.startsWith("p")) curPid = line.slice(1);
-      else if (line.startsWith("a") && (line.includes("w") || line.includes("u")) && curPid && curPid !== String(process.pid)) {
-        writers.push(curPid);
-      }
-    }
-    if (writers.length > 0) {
-      throw new Error(`Stray Mac writer PID(s) hold kb.sqlite* open writable: ${[...new Set(writers)].join(", ")}`);
-    }
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith("Stray Mac writer")) throw err;
-    // lsof exits 1 when 0 files open or unavailable — safe to continue
+    // lsof exits 1 when 0 files open, or non-zero with partial stdout if a file vanished mid-scan.
+    const partial = (err as { stdout?: unknown } | undefined)?.stdout;
+    if (typeof partial === "string") lsofOut = partial;
+  }
+  const writers = parseLsofWritablePids(lsofOut, process.pid);
+  if (writers.length > 0) {
+    throw new Error(`Stray Mac writer PID(s) hold kb.sqlite* open writable: ${writers.join(", ")}`);
   }
 }
 

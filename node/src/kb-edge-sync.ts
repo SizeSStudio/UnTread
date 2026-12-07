@@ -6,8 +6,8 @@
 //   -> `POST /node/v1/kb/push-delta` (handling 409 `missing_blobs` re-upload retry with the exact same `batch_id`
 //   and exponential backoff 2s -> 10s -> 30s -> 60s).
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, statSync } from "node:fs";
-import { open } from "node:fs/promises";
+import { closeSync, existsSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
+import { open, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { BLOB_CHUNK } from "../../protocol/api/read.ts";
@@ -25,6 +25,7 @@ import {
   withReadOnlyDb,
   type KbConfig,
 } from "../../kb/src/index.ts";
+import { UTEV1_MAGIC } from "../../kb/src/vault/envelope.ts";
 import { streamSha256File } from "../../kb/src/vault/queue.ts";
 import { vaultKeyToLocalPath } from "../../kb/src/vault/read.ts";
 import { VAULT_KEY_RE, type PayloadEncoding } from "../../kb/src/vault/types.ts";
@@ -34,6 +35,7 @@ export const EDGE_SYNC_DEFAULT_BATCH_SIZE = 100;
 export const EDGE_SYNC_MAX_DELETES_PER_BATCH = 200;
 export const EDGE_SYNC_DEFAULT_DEBOUNCE_MS = 5_000;
 export const EDGE_SYNC_MAX_409_RETRIES = 2;
+export const EDGE_SYNC_MAX_422_RETRIES = 3;
 
 export type EdgeHubRequest = (
   method: "POST",
@@ -194,29 +196,55 @@ function initOutboxDb(outboxPath: string): DatabaseSync {
   return db;
 }
 
-function resolveLocalBlobFile(
+function fileHasUtev1Magic(filePath: string): boolean {
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, "r");
+    const buf = Buffer.allocUnsafe(UTEV1_MAGIC.length);
+    let offset = 0;
+    while (offset < UTEV1_MAGIC.length) {
+      const n = readSync(fd, buf, offset, UTEV1_MAGIC.length - offset, offset);
+      if (n === 0) break;
+      offset += n;
+    }
+    return offset === UTEV1_MAGIC.length && buf.equals(UTEV1_MAGIC);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+export function resolveLocalBlobFile(
   art: Pick<LocalArtifactRow, "blob_key" | "blob_encoding" | "uri" | "vault_status">,
   vaultLocalDir: string,
 ): { localPath: string; payloadEncoding: PayloadEncoding } | null {
   if (!art.blob_key || art.vault_status !== "stored" || !VAULT_KEY_RE.test(art.blob_key)) {
     return null;
   }
+  const isEncryptedEncoding =
+    art.blob_encoding === "aes256gcm" || art.blob_encoding === "gzip+aes256gcm";
   const payloadEncoding: PayloadEncoding =
     art.blob_encoding === "gzip" || art.blob_encoding === "gzip+aes256gcm" ? "gzip" : "identity";
 
-  try {
-    const vaultPath = vaultKeyToLocalPath(vaultLocalDir, art.blob_key);
-    if (existsSync(vaultPath) && statSync(vaultPath).isFile()) {
-      return { localPath: vaultPath, payloadEncoding };
+  // Never upload an already-UTEV1-encrypted local vault file to VPS commit-blob (which encrypts personal/* on VPS).
+  if (!isEncryptedEncoding) {
+    try {
+      const vaultPath = vaultKeyToLocalPath(vaultLocalDir, art.blob_key);
+      if (existsSync(vaultPath) && statSync(vaultPath).isFile() && !fileHasUtev1Magic(vaultPath)) {
+        return { localPath: vaultPath, payloadEncoding };
+      }
+    } catch {
+      // fallback below
     }
-  } catch {
-    // fallback below
   }
 
   if (payloadEncoding === "identity" && art.uri && !/^(?:https?|feishu|conversation|git|mailto):/i.test(art.uri)) {
     const cleaned = art.uri.replace(/^file:\/\//i, "");
     try {
-      if (existsSync(cleaned) && statSync(cleaned).isFile()) {
+      if (existsSync(cleaned) && statSync(cleaned).isFile() && !fileHasUtev1Magic(cleaned)) {
         return { localPath: cleaned, payloadEncoding };
       }
     } catch {
@@ -288,7 +316,30 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
     if (!existsSync(src.local_path)) {
       throw new EdgeSyncHttpError(404, "local_blob_missing", `Local blob source missing: ${src.blob_key}`);
     }
+    if (src.blob_key.startsWith("personal/") && fileHasUtev1Magic(src.local_path)) {
+      throw new EdgeSyncHttpError(
+        422,
+        "local_blob_encrypted",
+        `Refusing to upload already-UTEV1-encrypted personal blob: ${src.blob_key}`,
+      );
+    }
     if (src.payload_bytes === 0) {
+      let st;
+      try {
+        st = await stat(src.local_path);
+      } catch (e) {
+        const eCode = (e as NodeJS.ErrnoException | undefined)?.code;
+        if (eCode === "ENOENT" || eCode === "ENOTDIR" || eCode === "EISDIR") {
+          throw new EdgeSyncHttpError(404, "local_blob_missing", `Local blob source missing: ${src.blob_key}`);
+        }
+        throw e;
+      }
+      if (!st.isFile()) {
+        throw new EdgeSyncHttpError(404, "local_blob_missing", `Local blob source is not a file: ${src.blob_key}`);
+      }
+      if (st.size !== 0) {
+        throw new EdgeSyncHttpError(422, "local_blob_changed", `Local 0-byte blob changed on disk: ${src.blob_key}`);
+      }
       const r = await opts.request(
         "POST",
         "/node/v1/blobs",
@@ -314,7 +365,16 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
       return;
     }
 
-    const fh = await open(src.local_path, "r");
+    let fh;
+    try {
+      fh = await open(src.local_path, "r");
+    } catch (e) {
+      const eCode = (e as NodeJS.ErrnoException | undefined)?.code;
+      if (eCode === "ENOENT" || eCode === "ENOTDIR" || eCode === "EISDIR") {
+        throw new EdgeSyncHttpError(404, "local_blob_missing", `Local blob source missing: ${src.blob_key}`);
+      }
+      throw e;
+    }
     try {
       const buf = Buffer.allocUnsafe(Math.min(chunkBytes, src.payload_bytes));
       let offset = 0;
@@ -352,6 +412,34 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
         );
         if (r.status !== 200) {
           const info = extractErrorInfo(r.status, r.body);
+          if (r.status === 422) {
+            // Re-hash local source to distinguish mutated/stale disk files (unrecoverable) from transient corruption.
+            let mutated = false;
+            try {
+              const rehashed = await streamSha256File(src.local_path);
+              if (rehashed.bytes !== src.payload_bytes || rehashed.sha256 !== src.transfer_sha256) {
+                mutated = true;
+              }
+            } catch (rehashErr) {
+              const eCode = (rehashErr as NodeJS.ErrnoException | undefined)?.code;
+              if (eCode === "ENOENT" || eCode === "ENOTDIR" || eCode === "EISDIR") {
+                throw new EdgeSyncHttpError(
+                  404,
+                  "local_blob_missing",
+                  `Local blob removed during upload: ${src.blob_key}`,
+                  r.body,
+                );
+              }
+            }
+            if (mutated) {
+              throw new EdgeSyncHttpError(
+                422,
+                "local_blob_changed",
+                `Local blob mutated on disk before drain completed: ${src.blob_key}`,
+                r.body,
+              );
+            }
+          }
           throw new EdgeSyncHttpError(r.status, info.code, info.message, r.body);
         }
         const parsed = BlobPutRes.safeParse(r.body);
@@ -491,19 +579,27 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
         if (resolvedBlob && a.blob_sha256) {
           try {
             const hashed = await streamSha256File(resolvedBlob.localPath);
-            blobKey = a.blob_key;
-            blobSha256 = a.blob_sha256;
-            payloadBytes = hashed.bytes;
-            payloadEncoding = resolvedBlob.payloadEncoding;
-            if (originalBytes === 0 && payloadEncoding === "identity") originalBytes = hashed.bytes;
-            blobSourcesByKey.set(blobKey, {
-              blob_key: blobKey,
-              local_path: resolvedBlob.localPath,
-              transfer_sha256: hashed.sha256,
-              original_sha256: blobSha256,
-              payload_bytes: payloadBytes,
-              payload_encoding: payloadEncoding,
-            });
+            if (resolvedBlob.payloadEncoding === "identity" && hashed.sha256 !== a.blob_sha256.toLowerCase()) {
+              // Live disk source diverged from artifact blob_sha256; omit stale blob metadata rather than failing 400.
+              log("kb edge sync skipped stale local blob source during capture", {
+                artifact_id: a.id,
+                blob_key: a.blob_key,
+              });
+            } else {
+              blobKey = a.blob_key;
+              blobSha256 = a.blob_sha256.toLowerCase();
+              payloadBytes = hashed.bytes;
+              payloadEncoding = resolvedBlob.payloadEncoding;
+              if (originalBytes === 0 && payloadEncoding === "identity") originalBytes = hashed.bytes;
+              blobSourcesByKey.set(blobKey, {
+                blob_key: blobKey,
+                local_path: resolvedBlob.localPath,
+                transfer_sha256: hashed.sha256,
+                original_sha256: blobSha256,
+                payload_bytes: payloadBytes,
+                payload_encoding: payloadEncoding,
+              });
+            }
           } catch {
             // Source vanished mid-capture; omit blob metadata rather than deadlocking the batch.
           }
@@ -766,9 +862,24 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
             conflicts: parsedPush.data.skipped_conflicts.length,
           });
         } catch (err) {
+          const nextAttempts = row.attempts + 1;
+          // Dead-letter permanently unrecoverable errors so a dead head batch never wedges the FIFO outbox:
+          // - 400 / 403 / online_source_forbidden (protocol or policy rejection)
+          // - 404 (except transient staging_missing) — deleted local blob / missing source map
+          // - 413 (payload_too_large) — exceeds Vault size ceiling
+          // - local_blob_truncated / local_blob_changed / local_blob_encrypted — unrecoverable local file state
+          // - 422 (e.g. persistent sha_mismatch even with matching local file) after bounded retries
           const isPermanentReject =
             err instanceof EdgeSyncHttpError &&
-            (err.status === 400 || err.status === 403 || err.code === "online_source_forbidden");
+            (err.status === 400 ||
+              err.status === 403 ||
+              err.status === 413 ||
+              (err.status === 404 && err.code !== "staging_missing") ||
+              err.code === "online_source_forbidden" ||
+              err.code === "local_blob_truncated" ||
+              err.code === "local_blob_changed" ||
+              err.code === "local_blob_encrypted" ||
+              (err.status === 422 && nextAttempts >= EDGE_SYNC_MAX_422_RETRIES));
 
           if (isPermanentReject) {
             const errCode = err.code;
@@ -796,7 +907,6 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
           }
 
           // Transient error or unresolved 409: increment attempts, apply exponential backoff (2s->10s->30s->60s), halt FIFO
-          const nextAttempts = row.attempts + 1;
           const delayMs = backoffSchedule[Math.min(nextAttempts - 1, backoffSchedule.length - 1)]!;
           const errMsg = String((err as Error)?.message ?? err).slice(0, 300);
           outboxDb

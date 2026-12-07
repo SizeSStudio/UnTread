@@ -543,6 +543,66 @@ describe("Wave 3 VPS Authority Sync, Hub Staging & Deploy Guards", () => {
     assert.equal(traversal.status, 400);
     assert.equal((traversal.body as { code?: string }).code, "invalid_request");
 
+    // 12b. Verify blob_key / blob_sha256 mismatch is rejected with 400 invalid_request at BOTH Hub push-delta AND local node apply-delta
+    const badMismatchHub = await env.api.dispatch(
+      makeReq("POST", "/node/v1/kb/push-delta", {
+        body: {
+          batch_id: randomUUID(),
+          upserts: [
+            makeDeltaUpsert({
+              artifact_id: "art:mac:forged-blob",
+              blob_key: workKey,
+              blob_sha256: "f".repeat(64),
+              original_bytes: workBytes.length,
+              payload_bytes: workBytes.length,
+            }),
+          ],
+          deletes: [],
+        },
+      }),
+      macCaller,
+    );
+    assert.equal(badMismatchHub.status, 400);
+    assert.equal((badMismatchHub.body as { code?: string }).code, "invalid_request");
+
+    const badEmptyShaHub = await env.api.dispatch(
+      makeReq("POST", "/node/v1/kb/push-delta", {
+        body: {
+          batch_id: randomUUID(),
+          upserts: [
+            makeDeltaUpsert({
+              artifact_id: "art:mac:forged-empty-sha",
+              blob_key: workKey,
+              blob_sha256: "",
+              original_bytes: workBytes.length,
+              payload_bytes: workBytes.length,
+            }),
+          ],
+          deletes: [],
+        },
+      }),
+      macCaller,
+    );
+    assert.equal(badEmptyShaHub.status, 400);
+    assert.equal((badEmptyShaHub.body as { code?: string }).code, "invalid_request");
+
+    const badMismatchLocal = await env.callLocalNode("/node/v1/kb/apply-delta", {
+      batch_id: randomUUID(),
+      origin_node: macCaller.device_id,
+      upserts: [
+        makeDeltaUpsert({
+          artifact_id: "art:mac:forged-local",
+          blob_key: workKey,
+          blob_sha256: "0".repeat(64),
+          original_bytes: workBytes.length,
+          payload_bytes: workBytes.length,
+        }),
+      ],
+      deletes: [],
+    });
+    assert.equal(badMismatchLocal.status, 400);
+    assert.equal((badMismatchLocal.body as { code?: string }).code, "invalid_request");
+
     // 13. Verify ReadOnlyBlobStore decrypts personal/* cleanly with the VPS KEK
     const roStore = createReadOnlyBlobStore(
       { driver: "file", localDir: env.vpsVaultDir },

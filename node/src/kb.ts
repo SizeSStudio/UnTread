@@ -285,7 +285,12 @@ export function createNodeKb(opts: NodeKbOpts = {}): NodeKb {
       );
       if (!resolvedStore) return;
       db = openDb(kb.cfg.dbPath);
-      await drainQueueFn(db, resolvedStore.store);
+      const summary = await drainQueueFn(db, resolvedStore.store);
+      db.close();
+      db = null;
+      if (summary && summary.uploaded > 0) {
+        opts.onLocalSync?.();
+      }
     } catch (e) {
       log("kb vault queue drain failed (non-fatal)", { err: String((e as Error)?.message ?? e).slice(0, 200) });
     } finally {

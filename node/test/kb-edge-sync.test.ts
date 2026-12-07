@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import {
+  ApplyDeltaError,
   applyDeltaInTx,
   applyDocMetaOverride,
   CommitBlobError,
@@ -28,10 +29,17 @@ import {
   verifyDeltaBlobsBeforeTx,
   type DeltaUpsertItem,
 } from "../../kb/src/index.ts";
+import { encryptFileToUtev1, UTEV1_FLAG_RAW } from "../../kb/src/vault/envelope.ts";
 import { createBlobStore } from "../../kb/src/vault/store.ts";
 import { expectedUtev1Size } from "../../kb/src/vault/types.ts";
 import { createNodeKb } from "../src/kb.ts";
-import { createKbEdgeSync, EDGE_SYNC_BACKOFF_MS, type EdgeHubRequest } from "../src/kb-edge-sync.ts";
+import {
+  createKbEdgeSync,
+  EDGE_SYNC_BACKOFF_MS,
+  EDGE_SYNC_MAX_422_RETRIES,
+  resolveLocalBlobFile,
+  type EdgeHubRequest,
+} from "../src/kb-edge-sync.ts";
 
 const execFileAsync = promisify(execFile);
 const MIGRATE_SCRIPT_PATH = fileURLToPath(new URL("../../scripts/migrate-kb-to-vps.ts", import.meta.url));
@@ -691,5 +699,322 @@ describe("Wave 3 Mac Edge Sync Client & Persistent Offline Outbox", () => {
     assert.equal(plan.vps_authority_vault.driver, "s3");
     assert.equal(plan.vps_authority_vault.s3.endpoint, "http://127.0.0.1:9000");
     assert.equal(plan.vps_authority_vault.s3.bucket, "untread-kb");
+  });
+
+  it("dead-letters unrecoverable local/size/changed-blob errors without wedging FIFO outbox and skips already-UTEV1 local blobs", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ut-edge-hol-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const dbPath = join(root, "kb.sqlite");
+    const vaultDir = join(root, "vault");
+    const outboxPath = join(root, "edge-outbox.sqlite");
+    mkdirSync(vaultDir, { recursive: true });
+    const db = openDb(dbPath);
+    db.close();
+
+    const kbCfg = {
+      dbPath,
+      snapshotHtmlPath: join(root, "snap.html"),
+      mcpLogPath: join(root, "mcp.jsonl"),
+      sessionLookbackDays: 7,
+      maxFileBytes: 5_000_000,
+      excludePatterns: [],
+      repoRoots: [],
+      wikiMounts: [],
+      agentLogSources: [],
+      onlineSources: [],
+      vault: { driver: "file" as const, localDir: vaultDir },
+      sync: { mode: "edge" as const, nodeId: "e".repeat(64), outboxDbPath: outboxPath },
+    };
+
+    // 1. resolveLocalBlobFile MUST refuse already-UTEV1-encrypted local vault files (never double-encrypt on VPS!)
+    const kek = randomBytes(32);
+    const plain = Buffer.from("Personal secret plaintext", "utf8");
+    const plainSha = sha256Hex(plain);
+    const persKey = `personal/${plainSha.slice(0, 2)}/${plainSha}`;
+    const plainUri = join(root, "personal-note.md");
+    writeFileSync(plainUri, plain);
+    const localVaultStore = createBlobStore({ driver: "file", localDir: vaultDir });
+    const encTmp = join(root, "local-enc.bin");
+    await encryptFileToUtev1(plainUri, encTmp, {
+      blobKey: persKey,
+      kek,
+      flags: UTEV1_FLAG_RAW,
+      payloadBytes: plain.length,
+    });
+    await localVaultStore.putFile(persKey, encTmp);
+    localVaultStore.close?.();
+
+    // Even if blob_encoding wrongly says "identity", UTEV1 magic in vault file must prevent returning vaultPath
+    const resolvedWithFallback = resolveLocalBlobFile(
+      { blob_key: persKey, blob_encoding: "identity", uri: plainUri, vault_status: "stored" },
+      vaultDir,
+    );
+    assert.deepEqual(resolvedWithFallback, { localPath: plainUri, payloadEncoding: "identity" });
+
+    // Without plaintext uri fallback (or for gzip+aes256gcm), resolveLocalBlobFile MUST return null
+    assert.equal(
+      resolveLocalBlobFile(
+        { blob_key: persKey, blob_encoding: "aes256gcm", uri: join(root, "missing.md"), vault_status: "stored" },
+        vaultDir,
+      ),
+      null,
+    );
+    assert.equal(
+      resolveLocalBlobFile(
+        { blob_key: persKey, blob_encoding: "gzip+aes256gcm", uri: plainUri, vault_status: "stored" },
+        vaultDir,
+      ),
+      null,
+    );
+
+    // 2. FIFO HOL deadlock regression: deleted (404), truncated (422), oversized (413), and edited-on-disk (422 sha_mismatch -> local_blob_changed)
+    const deletedPath = join(root, "deleted.md");
+    const delSha = sha256Hex(Buffer.from("gone", "utf8"));
+    const delKey = `work/${delSha.slice(0, 2)}/${delSha}`;
+
+    const truncPath = join(root, "truncated.md");
+    writeFileSync(truncPath, "short"); // actual 5 bytes, recorded payload_bytes = 50
+    const truncSha = sha256Hex(Buffer.from("x".repeat(50), "utf8"));
+    const truncKey = `work/${truncSha.slice(0, 2)}/${truncSha}`;
+
+    const bigPath = join(root, "oversized.md");
+    const bigBuf = Buffer.from("too-big-for-hub", "utf8");
+    writeFileSync(bigPath, bigBuf);
+    const bigSha = sha256Hex(bigBuf);
+    const bigKey = `work/${bigSha.slice(0, 2)}/${bigSha}`;
+
+    // Fallback art.uri file edited on disk BEFORE drain (v1 queued, then file overwritten with v2 and v2 queued behind v1)
+    const editedPath = join(root, "live-doc.md");
+    const v1Buf = Buffer.from("version-one-content-1234", "utf8");
+    const v1Sha = sha256Hex(v1Buf);
+    const v1Key = `work/${v1Sha.slice(0, 2)}/${v1Sha}`;
+    const v2Buf = Buffer.from("version-two-content-5678", "utf8"); // same length -> Hub rejects v1 with 422 sha_mismatch
+    const v2Sha = sha256Hex(v2Buf);
+    const v2Key = `work/${v2Sha.slice(0, 2)}/${v2Sha}`;
+    writeFileSync(editedPath, v2Buf);
+
+    // Persistent 422 even when local file STILL matches transfer_sha256 -> dead-lettered after EDGE_SYNC_MAX_422_RETRIES
+    const stickyPath = join(root, "sticky422.md");
+    const stickyBuf = Buffer.from("unchanged-file-but-hub-422", "utf8");
+    writeFileSync(stickyPath, stickyBuf);
+    const stickySha = sha256Hex(stickyBuf);
+    const stickyKey = `work/${stickySha.slice(0, 2)}/${stickySha}`;
+
+    const tailGoodPath = join(root, "tail-good.md");
+    const tailGoodBuf = Buffer.from("final-healthy-batch", "utf8");
+    writeFileSync(tailGoodPath, tailGoodBuf);
+    const tailGoodSha = sha256Hex(tailGoodBuf);
+    const tailGoodKey = `work/${tailGoodSha.slice(0, 2)}/${tailGoodSha}`;
+
+    const ackedBatches: string[] = [];
+    let fakeNow = 10_000;
+
+    const mockReq: EdgeHubRequest = async (_method, path, body) => {
+      if (path === "/node/v1/kb/missing-blobs") {
+        const req = body as { items: { blob_key: string }[] };
+        return { status: 200, body: { missing: req.items.map((i) => i.blob_key) } };
+      }
+      if (path === "/node/v1/blobs") {
+        const b = body as { sha: string; data_b64: string; total: number; vault_key: string };
+        if (b.vault_key === bigKey) {
+          return { status: 413, body: { error: "vault blob too large", code: "payload_too_large" } };
+        }
+        if (b.vault_key === stickyKey) {
+          return { status: 422, body: { error: "sha mismatch", code: "sha_mismatch" } };
+        }
+        const gotSha = sha256Hex(Buffer.from(b.data_b64, "base64"));
+        if (gotSha !== b.sha) {
+          return { status: 422, body: { error: "sha mismatch", code: "sha_mismatch" } };
+        }
+        return { status: 200, body: { done: true, next_offset: b.total } };
+      }
+      if (path === "/node/v1/kb/push-delta") {
+        const req = body as { batch_id: string; upserts: DeltaUpsertItem[] };
+        ackedBatches.push(req.batch_id);
+        return { status: 200, body: { ok: true, duplicate: false, applied: req.upserts.length, deleted: 0, skipped_conflicts: [] } };
+      }
+      return { status: 404, body: { error: "not found" } };
+    };
+
+    const sync = createKbEdgeSync({
+      kbCfg,
+      request: mockReq,
+      online: () => true,
+      now: () => fakeNow,
+      backoffMs: [100, 200, 300],
+      log: () => {},
+    });
+    cleanups.push(() => sync.close());
+
+    const bDel = randomUUID();
+    const bTrunc = randomUUID();
+    const bBig = randomUUID();
+    const bEditedV1 = randomUUID();
+    const bEditedV2 = randomUUID();
+    const bSticky = randomUUID();
+    const bTail = randomUUID();
+
+    sync.enqueueBatch(
+      { batch_id: bDel, upserts: [makeDeltaItem({ artifact_id: "art:1", blob_key: delKey, blob_sha256: delSha, original_bytes: 4, payload_bytes: 4 })], deletes: [] },
+      { [delKey]: { blob_key: delKey, local_path: deletedPath, transfer_sha256: delSha, original_sha256: delSha, payload_bytes: 4, payload_encoding: "identity" } },
+    );
+    sync.enqueueBatch(
+      { batch_id: bTrunc, upserts: [makeDeltaItem({ artifact_id: "art:2", blob_key: truncKey, blob_sha256: truncSha, original_bytes: 50, payload_bytes: 50 })], deletes: [] },
+      { [truncKey]: { blob_key: truncKey, local_path: truncPath, transfer_sha256: truncSha, original_sha256: truncSha, payload_bytes: 50, payload_encoding: "identity" } },
+    );
+    sync.enqueueBatch(
+      { batch_id: bBig, upserts: [makeDeltaItem({ artifact_id: "art:3", blob_key: bigKey, blob_sha256: bigSha, original_bytes: bigBuf.length, payload_bytes: bigBuf.length })], deletes: [] },
+      { [bigKey]: { blob_key: bigKey, local_path: bigPath, transfer_sha256: bigSha, original_sha256: bigSha, payload_bytes: bigBuf.length, payload_encoding: "identity" } },
+    );
+    sync.enqueueBatch(
+      { batch_id: bEditedV1, upserts: [makeDeltaItem({ artifact_id: "art:4", uri: editedPath, blob_key: v1Key, blob_sha256: v1Sha, original_bytes: v1Buf.length, payload_bytes: v1Buf.length })], deletes: [] },
+      { [v1Key]: { blob_key: v1Key, local_path: editedPath, transfer_sha256: v1Sha, original_sha256: v1Sha, payload_bytes: v1Buf.length, payload_encoding: "identity" } },
+    );
+    sync.enqueueBatch(
+      { batch_id: bEditedV2, upserts: [makeDeltaItem({ artifact_id: "art:4", uri: editedPath, blob_key: v2Key, blob_sha256: v2Sha, original_bytes: v2Buf.length, payload_bytes: v2Buf.length })], deletes: [] },
+      { [v2Key]: { blob_key: v2Key, local_path: editedPath, transfer_sha256: v2Sha, original_sha256: v2Sha, payload_bytes: v2Buf.length, payload_encoding: "identity" } },
+    );
+    sync.enqueueBatch(
+      { batch_id: bSticky, upserts: [makeDeltaItem({ artifact_id: "art:5", blob_key: stickyKey, blob_sha256: stickySha, original_bytes: stickyBuf.length, payload_bytes: stickyBuf.length })], deletes: [] },
+      { [stickyKey]: { blob_key: stickyKey, local_path: stickyPath, transfer_sha256: stickySha, original_sha256: stickySha, payload_bytes: stickyBuf.length, payload_encoding: "identity" } },
+    );
+    sync.enqueueBatch(
+      { batch_id: bTail, upserts: [makeDeltaItem({ artifact_id: "art:6", blob_key: tailGoodKey, blob_sha256: tailGoodSha, original_bytes: tailGoodBuf.length, payload_bytes: tailGoodBuf.length })], deletes: [] },
+      { [tailGoodKey]: { blob_key: tailGoodKey, local_path: tailGoodPath, transfer_sha256: tailGoodSha, original_sha256: tailGoodSha, payload_bytes: tailGoodBuf.length, payload_encoding: "identity" } },
+    );
+
+    // First pass: dead-letters bDel, bTrunc, bBig, bEditedV1 immediately, acks bEditedV2, then schedules retry 1 for bSticky!
+    const d1 = await sync.drainOnce();
+    assert.equal(d1.deadLettered, 4, "4 immediately unrecoverable batches must be dead-lettered without wedging FIFO");
+    assert.equal(d1.acked, 1, "bEditedV2 behind bEditedV1 must drain immediately in same pass");
+    assert.deepEqual(ackedBatches, [bEditedV2]);
+    assert.equal(d1.failed, 1);
+
+    // Retry bSticky until EDGE_SYNC_MAX_422_RETRIES exhausts -> dead-letters bSticky and drains bTail cleanly!
+    for (let attempt = 2; attempt <= EDGE_SYNC_MAX_422_RETRIES; attempt++) {
+      fakeNow += 500;
+      await sync.drainOnce();
+    }
+    assert.equal(sync.pendingCount(), 0);
+    assert.equal(sync.deadLetterCount(), 5);
+    assert.deepEqual(ackedBatches, [bEditedV2, bTail]);
+  });
+
+  it("verifyDeltaBlobsBeforeTx & commitStagedBlob reject blob_key/blob_sha256 mismatch and pre-encrypted UTEV1, and drainVaultOnce triggers onLocalSync on upload", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ut-node-w3-guards-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const vaultDir = join(root, "vault");
+    const incomingDir = join(root, "kb-incoming");
+    mkdirSync(incomingDir, { recursive: true });
+    const store = createBlobStore({ driver: "file", localDir: vaultDir });
+    cleanups.push(() => store.close?.());
+
+    const goodSha = "a".repeat(64);
+    const wrongSha = "b".repeat(64);
+    const goodKey = `work/aa/${goodSha}`;
+
+    // Empty blob_sha256 with non-empty blob_key -> 400 invalid_request
+    await assert.rejects(
+      () =>
+        verifyDeltaBlobsBeforeTx(
+          [makeDeltaItem({ artifact_id: "art:bad:empty", blob_key: goodKey, blob_sha256: "" })],
+          store,
+        ),
+      (err: unknown) => err instanceof ApplyDeltaError && err.status === 400 && err.code === "invalid_request",
+    );
+
+    // Mismatched blob_sha256 with non-empty blob_key -> 400 invalid_request
+    await assert.rejects(
+      () =>
+        verifyDeltaBlobsBeforeTx(
+          [makeDeltaItem({ artifact_id: "art:bad:mismatch", blob_key: goodKey, blob_sha256: wrongSha })],
+          store,
+        ),
+      (err: unknown) => err instanceof ApplyDeltaError && err.status === 400 && err.code === "invalid_request",
+    );
+
+    // commitStagedBlob rejects pre-encrypted UTEV1 file for personal/*
+    const kek = randomBytes(32);
+    const kekB64 = kek.toString("base64");
+    const plainBuf = Buffer.from("already encrypted staged upload", "utf8");
+    const plainSha = sha256Hex(plainBuf);
+    const persKey = `personal/${plainSha.slice(0, 2)}/${plainSha}`;
+    const plainTmp = join(root, "plain.txt");
+    writeFileSync(plainTmp, plainBuf);
+    const encTmp = join(root, "enc.bin");
+    await encryptFileToUtev1(plainTmp, encTmp, {
+      blobKey: persKey,
+      kek,
+      flags: UTEV1_FLAG_RAW,
+      payloadBytes: plainBuf.length,
+    });
+    const encBuf = readFileSync(encTmp);
+    const encSha = sha256Hex(encBuf);
+    const stgId = `abcdef012345-${encSha}`;
+    writeFileSync(join(incomingDir, `.tmp-${stgId}`), encBuf);
+    await assert.rejects(
+      () =>
+        commitStagedBlob({
+          staging_id: stgId,
+          vault_key: persKey,
+          transfer_sha256: encSha,
+          original_sha256: plainSha,
+          payload_bytes: encBuf.length,
+          payload_encoding: "gzip",
+          stagingDir: incomingDir,
+          blobStore: store,
+          getSecret: (k) => (k === "UT_VAULT_PERSONAL_KEY" ? kekB64 : undefined),
+        }),
+      (err: unknown) => err instanceof CommitBlobError && err.status === 400 && err.code === "invalid_request",
+    );
+
+    // node/src/kb.ts drainVaultOnce triggers onLocalSync iff uploaded > 0
+    const cfgPath = join(root, "kb.json");
+    const dbPath = join(root, "kb.sqlite");
+    writeFileSync(
+      cfgPath,
+      JSON.stringify({
+        dbPath,
+        snapshotHtmlPath: join(root, "snap.html"),
+        mcpLogPath: join(root, "mcp.jsonl"),
+        sessionLookbackDays: 7,
+        maxFileBytes: 1_000_000,
+        excludePatterns: [],
+        repoRoots: [],
+        wikiMounts: [],
+        agentLogSources: [],
+        vault: { driver: "file", localDir: vaultDir },
+      }),
+      "utf8",
+    );
+    openDb(dbPath).close();
+
+    let syncTriggers = 0;
+    let fakeUploaded = 0;
+    const nodeKb = createNodeKb({
+      configPath: cfgPath,
+      watch: false,
+      onLocalSync: () => {
+        syncTriggers++;
+      },
+      writeOps: {
+        drainVaultUploadQueue: async () => ({
+          processed: fakeUploaded,
+          uploaded: fakeUploaded,
+          retried: 0,
+          failed: 0,
+          droppedStale: 0,
+        }),
+      },
+    });
+    cleanups.push(() => nodeKb.close());
+
+    fakeUploaded = 0;
+    await nodeKb.drainVaultOnce();
+    assert.equal(syncTriggers, 0, "drainVaultOnce with uploaded=0 must not trigger onLocalSync");
+
+    fakeUploaded = 2;
+    await nodeKb.drainVaultOnce();
+    assert.equal(syncTriggers, 1, "drainVaultOnce with uploaded>0 must trigger onLocalSync");
   });
 });

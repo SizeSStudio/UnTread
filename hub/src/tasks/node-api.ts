@@ -413,8 +413,13 @@ async function handleKbPushDelta(d: NodeApiDeps, device: string, body: unknown):
     ) {
       return bad("边缘节点禁止推送线上数据源（由 VPS 权威节点独占采集）", 403, "online_source_forbidden");
     }
-    if (item.blob_key !== "" && !VAULT_KEY_RE.test(item.blob_key)) {
-      return bad(`invalid blob_key in delta upsert: ${item.artifact_id}`, 400, "invalid_request");
+    if (item.blob_key !== "") {
+      if (!VAULT_KEY_RE.test(item.blob_key)) {
+        return bad(`invalid blob_key in delta upsert: ${item.artifact_id}`, 400, "invalid_request");
+      }
+      if (!vaultKeyMatchesOriginalSha(item.blob_key, item.blob_sha256)) {
+        return bad(`blob_key does not match blob_sha256 in delta upsert: ${item.artifact_id}`, 400, "invalid_request");
+      }
     }
   }
   for (const del of deletes) {

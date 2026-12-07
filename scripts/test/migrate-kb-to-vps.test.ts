@@ -6,12 +6,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import { openDb } from "../../kb/src/index.ts";
+import { encryptFileToUtev1, UTEV1_FLAG_RAW } from "../../kb/src/vault/envelope.ts";
 import { createBlobStore } from "../../kb/src/vault/store.ts";
 import { expectedUtev1Size } from "../../kb/src/vault/types.ts";
 import {
   backfillVaultToS3,
   buildAuthorityVpsKbConfig,
   buildEdgeMacKbConfig,
+  parseLsofWritablePids,
   parseMigrateArgs,
   reconcileMigratedKbDb,
 } from "../migrate-kb-to-vps.ts";
@@ -182,10 +184,151 @@ describe("scripts/migrate-kb-to-vps.ts", () => {
     assert.deepEqual(edgeCfg.sync, { mode: "edge", nodeId: macDeviceId });
 
     const vpsCfg = buildAuthorityVpsKbConfig(
-      { onlineSources: [{ id: "feishu", enabled: true }] },
+      {
+        onlineSources: [{ id: "feishu", enabled: true }],
+        agentLogSources: [{ kind: "claude", path: "/Users/example/.claude/projects" }],
+        repoRoots: [{ path: "/Users/example/repos", domain: "work:acme", org: "acme" }],
+        watchDirs: ["/Users/example/docs"],
+      },
       { vpsHome: "/srv/data/ut-hub", s3Bucket: "untread-kb" },
     );
     assert.deepEqual(vpsCfg.sync, { mode: "authority", nodeId: "vps" });
+    assert.deepEqual(vpsCfg.agentLogSources, []);
+    assert.deepEqual(vpsCfg.repoRoots, []);
+    assert.deepEqual(vpsCfg.watchDirs, []);
     assert.equal((vpsCfg.vault as { driver: string }).driver, "s3");
+  });
+
+  it("parseLsofWritablePids parses lsof -F pfca access modes (aw/au), skips readers (ar) and selfPid", () => {
+    const sample = [
+      "p101",
+      "cnode",
+      "f3",
+      "ar",
+      "p202",
+      "cnode",
+      "f4",
+      "au",
+      "f5",
+      "aw",
+      "p303",
+      "csqlite3",
+      "f6",
+      "aw",
+      "p404",
+      "cself",
+      "f7",
+      "au",
+      "p505",
+      "cviewer",
+      "f8",
+      "a ",
+    ].join("\n");
+    assert.deepEqual(parseLsofWritablePids(sample, 404), ["202", "303"]);
+    assert.deepEqual(parseLsofWritablePids("p101\ncnode\nf3\nar\n", 999), []);
+  });
+
+  it("backfillVaultToS3 uploads already-UTEV1 personal/* blobs as-is without double-encrypting and rejects corrupt metadata", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ut-mig-utev1-"));
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+
+    const macDbPath = join(root, "mac.sqlite");
+    const macVaultDir = join(root, "mac-vault");
+    const targetVaultDir = join(root, "vps-s3-sim");
+    const checkpointPath = join(root, "manifest.json");
+    const spoolDir = join(root, "spool");
+    const kek = randomBytes(32);
+    const kekB64 = kek.toString("base64");
+
+    const plainBuf = Buffer.from("Already encrypted personal diary", "utf8");
+    const plainSha = sha256Hex(plainBuf);
+    const persKey = `personal/${plainSha.slice(0, 2)}/${plainSha}`;
+
+    // Pre-encrypt personal blob into Mac local vault (simulating existing UTEV1 ciphertext on disk)
+    const plainTmp = join(root, "plain.txt");
+    const encTmp = join(root, "pre-enc.bin");
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(plainTmp, plainBuf);
+    await encryptFileToUtev1(plainTmp, encTmp, {
+      blobKey: persKey,
+      kek,
+      flags: UTEV1_FLAG_RAW,
+      payloadBytes: plainBuf.length,
+    });
+    const preEncBytes = readFileSync(encTmp);
+    const macStore = createBlobStore({ driver: "file", localDir: macVaultDir });
+    await macStore.putBuffer(persKey, preEncBytes);
+    macStore.close?.();
+
+    const db = openDb(macDbPath);
+    db.prepare(`
+      INSERT INTO artifacts(
+        id, kind, category, domain, entity_id, mount_id, uri, title, summary, mtime, bytes,
+        sensitivity, blob_key, blob_sha256, blob_encoding, blob_bytes, original_bytes, vault_status, origin_node
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      "art:local:preenc", "markdown", "wiki_note", "study:personal", null, "mount:priv", "/mac/diary.md",
+      "Diary", "", 1000, plainBuf.length, "private_self", persKey, plainSha, "aes256gcm", preEncBytes.length, plainBuf.length, "stored", "local",
+    );
+    db.close();
+
+    const targetStore = createBlobStore(
+      { driver: "file", localDir: targetVaultDir, spoolDir },
+      { getSecret: (k) => (k === "UT_VAULT_PERSONAL_KEY" ? kekB64 : undefined) },
+    );
+    cleanups.push(() => targetStore.close?.());
+
+    const res = await backfillVaultToS3({
+      macDbPath,
+      macVaultLocalDir: macVaultDir,
+      s3Store: targetStore,
+      s3Bucket: "untread-kb",
+      personalKek: kek,
+      checkpointPath,
+      spoolDir,
+      log: () => {},
+    });
+    assert.equal(res.uploaded, 1);
+
+    // Must be single-encrypted (exact preEncBytes) and decrypt cleanly in one pass
+    const stored = readFileSync(join(targetVaultDir, persKey));
+    assert.deepEqual(stored, preEncBytes, "Already-UTEV1 blob must not be double-encrypted");
+    const dec = await targetStore.getRange(persKey, 0, plainBuf.length, { decrypt: true });
+    assert.deepEqual(dec.data, plainBuf);
+
+    // Contradictory local vault file: blob_encoding=aes256gcm without UTEV1 magic must throw instead of silently re-encrypting
+    const badPlain = Buffer.from("Not actually UTEV1", "utf8");
+    const badSha = sha256Hex(badPlain);
+    const badKey = `personal/${badSha.slice(0, 2)}/${badSha}`;
+    const macStore2 = createBlobStore({ driver: "file", localDir: macVaultDir });
+    await macStore2.putBuffer(badKey, badPlain);
+    macStore2.close?.();
+
+    const db2 = openDb(macDbPath);
+    db2.prepare(`
+      INSERT INTO artifacts(
+        id, kind, category, domain, entity_id, mount_id, uri, title, summary, mtime, bytes,
+        sensitivity, blob_key, blob_sha256, blob_encoding, blob_bytes, original_bytes, vault_status, origin_node
+      ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    `).run(
+      "art:local:corrupt", "markdown", "wiki_note", "study:personal", null, "mount:priv", "/mac/corrupt.md",
+      "Corrupt", "", 2000, badPlain.length, "private_self", badKey, badSha, "aes256gcm", badPlain.length, badPlain.length, "stored", "local",
+    );
+    db2.close();
+
+    await assert.rejects(
+      () =>
+        backfillVaultToS3({
+          macDbPath,
+          macVaultLocalDir: macVaultDir,
+          s3Store: targetStore,
+          s3Bucket: "untread-kb",
+          personalKek: kek,
+          checkpointPath,
+          spoolDir,
+          log: () => {},
+        }),
+      /lacks UTEV1 magic header/,
+    );
   });
 });

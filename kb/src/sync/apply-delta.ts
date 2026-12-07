@@ -1,7 +1,7 @@
 // Wave 3 VPS local-node Vault blob commit (`/node/v1/kb/commit-blob`) & atomic edge delta apply (`/node/v1/kb/apply-delta`).
 // Zero runtime dependencies — Node >= 24 built-ins & kb/src/* only (never imported by hub/).
 import { randomBytes } from "node:crypto";
-import { lstatSync, mkdirSync, realpathSync } from "node:fs";
+import { closeSync, lstatSync, mkdirSync, openSync, readSync, realpathSync } from "node:fs";
 import { unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
@@ -30,9 +30,11 @@ import type {
 } from "../types.ts";
 import {
   encryptFileToUtev1,
+  parseUtev1HeaderPrefix,
   requirePersonalKek,
   UTEV1_FLAG_GZIP,
   UTEV1_FLAG_RAW,
+  UTEV1_MAGIC,
   VaultEnvelopeError,
 } from "../vault/envelope.ts";
 import { streamSha256File } from "../vault/queue.ts";
@@ -41,6 +43,7 @@ import { getBlobStoreRuntimeMeta } from "../vault/store.ts";
 import {
   expectedUtev1Size,
   MAX_ORIGINAL_BYTES,
+  UTEV1_HEADER_BYTES,
   VAULT_KEY_RE,
   VaultKeyMissingError,
   type BlobEncoding,
@@ -233,6 +236,32 @@ function isStrictlyInsideDir(child: string, parent: string): boolean {
   return child.startsWith(`${p}${sep}`);
 }
 
+function isPreEncryptedUtev1File(filePath: string, sizeBytes: number): boolean {
+  if (sizeBytes < UTEV1_HEADER_BYTES) return false;
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, "r");
+    const hdr = Buffer.allocUnsafe(UTEV1_HEADER_BYTES);
+    let offset = 0;
+    while (offset < UTEV1_HEADER_BYTES) {
+      const n = readSync(fd, hdr, offset, UTEV1_HEADER_BYTES - offset, offset);
+      if (n === 0) break;
+      offset += n;
+    }
+    if (offset < UTEV1_HEADER_BYTES || !hdr.subarray(0, UTEV1_MAGIC.length).equals(UTEV1_MAGIC)) {
+      return false;
+    }
+    const prefix = parseUtev1HeaderPrefix(hdr);
+    return expectedUtev1Size(prefix.payloadBytes) === sizeBytes;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
 /**
  * Commit a staged upload from `$UT_HOME/kb-incoming/.tmp-<staging_id>` into the VPS authoritative Vault store.
  * - Validates `staging_id` strictly via regex (no path traversal) and verifies a regular non-symlink file.
@@ -316,6 +345,13 @@ export async function commitStagedBlob(input: CommitStagedBlobInput): Promise<Co
     : runtimeMeta?.opts;
 
   if (input.vault_key.startsWith("personal/")) {
+    if (isPreEncryptedUtev1File(stagingPath, input.payload_bytes)) {
+      throw new CommitBlobError(
+        "invalid_request",
+        "personal/* staged upload is already a UTEV1 envelope; refusing to double-encrypt",
+        400,
+      );
+    }
     const flags = input.payload_encoding === "gzip" ? UTEV1_FLAG_GZIP : UTEV1_FLAG_RAW;
     const blobEncoding: BlobEncoding = input.payload_encoding === "gzip" ? "gzip+aes256gcm" : "aes256gcm";
     const expectedStoredBytes = expectedUtev1Size(input.payload_bytes);
@@ -449,6 +485,13 @@ export async function verifyDeltaBlobsBeforeTx(
     if (!item.blob_key) continue;
     if (!VAULT_KEY_RE.test(item.blob_key)) {
       throw new ApplyDeltaError("invalid_request", `Invalid blob_key: ${item.blob_key}`, 400);
+    }
+    if (!vaultKeyMatchesOriginalSha(item.blob_key, item.blob_sha256)) {
+      throw new ApplyDeltaError(
+        "invalid_request",
+        `blob_key does not match blob_sha256 for artifact ${item.artifact_id}`,
+        400,
+      );
     }
     const dedupeKey = `${item.blob_key}|${item.payload_bytes}|${item.payload_encoding}`;
     if (seenKeys.has(dedupeKey)) continue;
@@ -912,12 +955,19 @@ export function applyDeltaInTx(
       let vaultStatus: "none" | "pending" | "stored" | "failed" = "none";
 
       if (item.blob_key !== "") {
+        if (!vaultKeyMatchesOriginalSha(item.blob_key, item.blob_sha256)) {
+          throw new ApplyDeltaError(
+            "invalid_request",
+            `blob_key does not match blob_sha256 for artifact ${item.artifact_id}`,
+            400,
+          );
+        }
         const vInfo = verifiedBlobs.get(item.blob_key);
         if (!vInfo) {
           throw new ApplyDeltaError("vault_unavailable", `Unverified blob_key reached tx: ${item.blob_key}`, 503);
         }
         blobKey = item.blob_key;
-        blobSha256 = item.blob_sha256;
+        blobSha256 = item.blob_sha256.toLowerCase();
         blobEncoding = vInfo.blobEncoding;
         blobBytes = vInfo.storedBytes;
         vaultStatus = "stored";
