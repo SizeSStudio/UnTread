@@ -3,7 +3,10 @@
 //! Runs no model loop: every role is handed to an agent on a node (12 §2). Holds outbound credentials,
 //! `self/` and secrets; agents reach them only through the `untread` MCP (12 §3).
 
+pub mod config;
 pub mod feishu;
+pub mod home;
+pub mod store;
 
 /// Debounce before announcing a task as done, so a tool finishing just before the next turn does not ping.
 pub const TASK_DONE_NOTIFY_DEBOUNCE_MS: u64 = 2_500;
@@ -11,8 +14,9 @@ pub const TASK_DONE_NOTIFY_DEBOUNCE_MS: u64 = 2_500;
 /// Shared banner for the `ut` and `ut-hub` binaries.
 pub fn print_bootstrap_banner(bin_name: &str) {
     println!(
-        "{bin_name} v{} (protocol v{}) — S0 skeleton",
+        "{bin_name} v{} (protocol v{}, schema v{})",
         env!("CARGO_PKG_VERSION"),
-        ut_protocol::PROTOCOL_VERSION
+        ut_protocol::PROTOCOL_VERSION,
+        store::SCHEMA_VERSION,
     );
 }
