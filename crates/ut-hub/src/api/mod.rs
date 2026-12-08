@@ -18,7 +18,7 @@ pub mod loopback;
 pub mod relay;
 pub mod views;
 
-mod blobs;
+pub(crate) mod blobs;
 mod devices;
 mod query;
 mod session;
@@ -408,6 +408,11 @@ impl Api {
             waiting,
         }
     }
+}
+
+/// 32 bytes from the OS CSPRNG (bridge tokens, invite secrets, nonces).
+pub(crate) fn random_secret() -> [u8; 32] {
+    devices::random_bytes::<32>()
 }
 
 pub(crate) fn api_error(code: ErrorCode, message: impl Into<String>) -> ApiError {

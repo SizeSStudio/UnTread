@@ -39,6 +39,21 @@ impl UtHome {
         self.config_dir().join("roles.yaml")
     }
 
+    /// The hub's Noise static keypair (0600); `hub_id` is derived from its public half (G5).
+    pub fn hub_key(&self) -> PathBuf {
+        self.root.join("hub.key")
+    }
+
+    /// Token this hub registers with on the relay (`/v1/hub`), one line, 0600. Written by the owner.
+    pub fn relay_token(&self) -> PathBuf {
+        self.config_dir().join("relay.token")
+    }
+
+    /// First-device pairing link, written (0600) only while no client is paired. Never printed.
+    pub fn first_invite(&self) -> PathBuf {
+        self.root.join("first-invite")
+    }
+
     /// Content-addressed large payloads (`blob:<sha256>`, schema.md「大载荷」).
     pub fn blobs(&self) -> PathBuf {
         self.root.join("blobs")

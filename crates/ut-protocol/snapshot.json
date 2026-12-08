@@ -2208,6 +2208,25 @@
             "files"
           ],
           "type": "object"
+        },
+        {
+          "description": "节点不认识这条命令（比它新的主发来的新变体）；主按「这台做不了」处理，不重发。",
+          "properties": {
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "const": "unsupported",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -4449,6 +4468,15 @@
       "properties": {
         "device_id": {
           "$ref": "#/$defs/DeviceId"
+        },
+        "epoch": {
+          "description": "主眼里的全局席位 epoch（不论这台持不持有）。节点据此判重连后是同 epoch 还是已换人：\n同 epoch 照旧上报缓存事件，变了只发 `StaleReport`（seat-state-machine.md §5）。\n旧主没有这个字段时节点等首个 `HeartbeatAck` 再放行。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "heartbeat_ms": {
           "description": "心跳间隔。",

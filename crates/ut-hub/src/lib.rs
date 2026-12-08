@@ -10,6 +10,7 @@ pub mod home;
 pub mod lane;
 pub mod mcp;
 pub mod memory;
+pub mod node;
 pub mod outbox;
 pub mod store;
 pub mod timers;

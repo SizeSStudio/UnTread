@@ -113,6 +113,11 @@ pub struct NodeWelcome {
     /// 这台节点当前持有的席位；没有 = 不是席位节点。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seat: Option<SeatGrant>,
+    /// 主眼里的全局席位 epoch（不论这台持不持有）。节点据此判重连后是同 epoch 还是已换人：
+    /// 同 epoch 照旧上报缓存事件，变了只发 `StaleReport`（seat-state-machine.md §5）。
+    /// 旧主没有这个字段时节点等首个 `HeartbeatAck` 再放行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<Epoch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -587,6 +592,11 @@ pub enum CommandOutcome {
     RulesSynced {
         hash: String,
         files: Vec<RuleFileState>,
+    },
+    /// 节点不认识这条命令（比它新的主发来的新变体）；主按「这台做不了」处理，不重发。
+    Unsupported {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
 }
 
