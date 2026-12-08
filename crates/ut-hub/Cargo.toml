@@ -52,7 +52,6 @@ zeroize = { version = "=1.9.2", features = ["derive"] }
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 rmcp = { version = "=3.12.1", default-features = false, features = ["client", "server", "transport-async-rw", "schemars"] }
 tempfile = "=3.27.0"
-tokio = { version = "=1.54.1", features = ["process"] }
 tracing-subscriber = { version = "=0.3.23", features = ["fmt", "env-filter"] }
 
 [[bin]]

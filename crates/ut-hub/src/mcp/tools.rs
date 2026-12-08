@@ -1,15 +1,20 @@
 //! Hub-backed MCP tool implementations: progress (§4.7), events, messages, and waiting list (Q7).
 //!
 //! All tools enforce:
-//! - Scope/domain isolation from [`VerifiedRun`] and [`ToolAccess`].
+//! - Scope/domain isolation from [`VerifiedRun`] and [`ToolAccess`] (※ visibility model, review #1, #4):
+//!   DMs, unregistered chats and personal lanes are owner domain, readable only with
+//!   `ToolAccess::Full` (owner in DM/client). Everyone else sees the work domain: chats registered
+//!   as project chats in `ut-project.yaml` (`project_bindings.kind = 'chat'`), work-domain lanes,
+//!   and their own lane.
 //! - Zero raw Feishu internal IDs (`oc_`, `ou_`, `om_`) in output: refs are resolved through `names`
 //!   (§6 acceptance 2).
 
 use std::collections::HashMap;
 
+use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
-use ut_protocol::api::types::{LaneId, OriginKind, ProjectId, RunId};
+use ut_protocol::api::types::{LaneId, ProjectId, RunId};
 use ut_protocol::api::views::{EntityKind, EntityRef, ProgressView, WaitingKind, WaitingView};
 
 use super::policy::ToolAccess;
@@ -72,18 +77,19 @@ pub(crate) async fn exec_progress_update(
     serde_json::to_value(view).map_err(|e| e.to_string())
 }
 
-/// Reads the latest progress record for the requested lane (non-owner runs are locked to their own lane).
+/// Reads the latest progress record for the requested lane. Another lane's progress can carry
+/// owner-domain content, so it needs `ToolAccess::Full` (review #4: owner in a group used to pass).
 pub(crate) async fn exec_progress_get(
     store: &Store,
     run: &VerifiedRun,
+    access: &ToolAccess,
     requested_lane: Option<String>,
 ) -> Result<Value, String> {
     let target_lane = match requested_lane.filter(|s| !s.trim().is_empty()) {
-        Some(l) if run.origin_kind == OriginKind::Owner => l,
-        Some(l) if l == run.lane.0 => l,
+        Some(l) if l == run.lane.0 || *access == ToolAccess::Full => l,
         Some(_) => {
             return Err(
-                "denied: non-owner runs may only read progress for their own bound lane".to_owned(),
+                "denied: reading another lane's progress needs owner DM or client".to_owned(),
             );
         }
         None => run.lane.0.clone(),
@@ -216,8 +222,11 @@ pub(crate) async fn exec_events_query(
 
 /// Full-text searches ingested messages (`messages_fts` + LIKE fallback for `< 3` char CJK, G2),
 /// resolving internal IDs to display names via `names` so raw `oc_`/`ou_`/`om_` never surface.
+///
+/// Outside `ToolAccess::Full` only messages from registered project chats are searched (※ review #1).
 pub(crate) async fn exec_messages_search(
     store: &Store,
+    access: &ToolAccess,
     query: String,
     surface: Option<String>,
     limit: Option<u32>,
@@ -226,10 +235,15 @@ pub(crate) async fn exec_messages_search(
         return Err("messages_search requires a non-empty query".to_owned());
     }
     let cap = limit.unwrap_or(20).clamp(1, 50);
+    let work_only = *access != ToolAccess::Full;
 
     let hits = store
         .read(move |conn| {
-            let ids = fts::search_messages(conn, &query, surface.as_deref(), cap)?;
+            let ids = if work_only {
+                search_work_messages(conn, &query, surface.as_deref(), cap)?
+            } else {
+                fts::search_messages(conn, &query, surface.as_deref(), cap)?
+            };
             let names = load_names_map(conn)?;
             let mut out = Vec::with_capacity(ids.len());
             let mut stmt = conn.prepare_cached(
@@ -266,9 +280,57 @@ pub(crate) async fn exec_messages_search(
         .map_err(|e| e.to_string())?;
 
     Ok(json!({
+        "work_only": work_only,
         "count": hits.len(),
         "messages": hits,
     }))
+}
+
+/// Chats registered as project chats in a live `ut-project.yaml`: the work domain for messages.
+const WORK_CHATS_SQL: &str = "SELECT pb.ref FROM project_bindings pb
+     JOIN projects p ON p.id = pb.project_id
+     WHERE pb.kind = 'chat' AND p.archived_at IS NULL";
+
+/// [`fts::search_messages`] restricted to [`WORK_CHATS_SQL`] inside the query, so the limit applies
+/// after filtering (filtering afterwards would let owner-domain hits crowd out work ones).
+fn search_work_messages(
+    conn: &Connection,
+    q: &str,
+    surface: Option<&str>,
+    limit: u32,
+) -> rusqlite::Result<Vec<i64>> {
+    let Some(query) = fts::TextQuery::parse(q) else {
+        return Ok(Vec::new());
+    };
+    let mut sql = String::from("SELECT m.id FROM messages m");
+    let mut args: Vec<SqlValue> = Vec::new();
+    let fts_expr = query.fts_match();
+    if let Some(expr) = &fts_expr {
+        sql.push_str(" JOIN messages_fts ON messages_fts.rowid = m.id WHERE messages_fts MATCH ?");
+        args.push(SqlValue::Text(expr.clone()));
+    } else {
+        sql.push_str(" WHERE 1");
+    }
+    for pat in query.like_patterns() {
+        sql.push_str(" AND m.text LIKE ? ESCAPE '\\'");
+        args.push(SqlValue::Text(pat));
+    }
+    if let Some(s) = surface {
+        sql.push_str(" AND m.surface = ?");
+        args.push(SqlValue::Text(s.to_owned()));
+    }
+    sql.push_str(" AND m.chat_ref IN (");
+    sql.push_str(WORK_CHATS_SQL);
+    sql.push(')');
+    sql.push_str(if fts_expr.is_some() {
+        " ORDER BY messages_fts.rank, m.ts DESC LIMIT ?"
+    } else {
+        " ORDER BY m.ts DESC LIMIT ?"
+    });
+    args.push(SqlValue::Integer(i64::from(limit)));
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let rows = stmt.query_map(params_from_iter(args.iter()), |r| r.get(0))?;
+    rows.collect()
 }
 
 /// Computes the unified "Waiting on You" (`等你 N`) list directly from `ut.db` (README Q7).
@@ -276,10 +338,20 @@ pub(crate) async fn exec_messages_search(
 /// Deduplication rule (Q7): an outbound draft with a pending `approvals(kind = send)` counts ONCE
 /// via the approval card (`WaitingKind::OutboxConfirm`); `outbox(status = awaiting_auth)` is a
 /// separate delivery-side item (`WaitingKind::AwaitingAuth`).
-pub(crate) async fn exec_waiting_list(store: &Store, limit: Option<u32>) -> Result<Value, String> {
+///
+/// Outside `ToolAccess::Full` only items on this run's lane or on work-domain lanes (or tied to a
+/// project) are listed, plus the lane-less seat alert (review #4).
+pub(crate) async fn exec_waiting_list(
+    store: &Store,
+    run: &VerifiedRun,
+    access: &ToolAccess,
+    limit: Option<u32>,
+) -> Result<Value, String> {
     let cap = limit.unwrap_or(50).clamp(1, 200) as usize;
+    let work_only = *access != ToolAccess::Full;
+    let own_lane = run.lane.clone();
 
-    let mut items = store
+    let (mut items, work_lanes) = store
         .read(move |conn| {
             let mut list: Vec<WaitingView> = Vec::new();
 
@@ -457,16 +529,33 @@ pub(crate) async fn exec_waiting_list(store: &Store, limit: Option<u32>) -> Resu
                 });
             }
 
-            Ok::<_, StoreError>(list)
+            let work_lanes: std::collections::HashSet<String> = if work_only {
+                let mut stmt = conn.prepare_cached("SELECT id FROM lanes WHERE domain = 'work'")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<_, _>>()?
+            } else {
+                Default::default()
+            };
+            Ok::<_, StoreError>((list, work_lanes))
         })
         .await
         .map_err(|e| e.to_string())?;
+
+    if work_only {
+        items.retain(|w| match &w.lane {
+            Some(lane) => {
+                *lane == own_lane || work_lanes.contains(&lane.0) || w.project_id.is_some()
+            }
+            None => w.kind == WaitingKind::SeatAlert,
+        });
+    }
 
     items.sort_by(|a, b| b.rank.cmp(&a.rank).then_with(|| a.since.cmp(&b.since)));
     let total = items.len();
     items.truncate(cap);
 
     Ok(json!({
+        "work_only": work_only,
         "total": total,
         "items": items,
     }))

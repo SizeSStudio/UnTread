@@ -329,7 +329,7 @@ impl UntreadMcp {
             ToolId::RulesWrite => self.exec_rules_write(run, args).await,
 
             ToolId::ProgressUpdate => {
-                let params: ProgressUpdateArgs =
+                let params: ut_protocol::mcp::ProgressUpdateArgs =
                     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
                 tools::exec_progress_update(
                     &self.store,
@@ -342,12 +342,12 @@ impl UntreadMcp {
                 .await
             }
             ToolId::ProgressGet => {
-                let params: ProgressGetArgs =
+                let params: ut_protocol::mcp::ProgressGetArgs =
                     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
-                tools::exec_progress_get(&self.store, run, params.lane).await
+                tools::exec_progress_get(&self.store, run, &access, params.lane).await
             }
             ToolId::EventsQuery => {
-                let params: EventsQueryArgs =
+                let params: ut_protocol::mcp::EventsQueryArgs =
                     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
                 tools::exec_events_query(
                     &self.store,
@@ -362,15 +362,21 @@ impl UntreadMcp {
                 .await
             }
             ToolId::MessagesSearch => {
-                let params: MessagesSearchArgs =
+                let params: ut_protocol::mcp::MessagesSearchArgs =
                     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
-                tools::exec_messages_search(&self.store, params.query, params.surface, params.limit)
-                    .await
+                tools::exec_messages_search(
+                    &self.store,
+                    &access,
+                    params.query,
+                    params.surface,
+                    params.limit,
+                )
+                .await
             }
             ToolId::WaitingList => {
-                let params: WaitingListArgs =
+                let params: ut_protocol::mcp::WaitingListArgs =
                     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
-                tools::exec_waiting_list(&self.store, params.limit).await
+                tools::exec_waiting_list(&self.store, run, &access, params.limit).await
             }
         }
     }

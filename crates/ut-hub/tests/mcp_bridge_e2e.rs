@@ -1,69 +1,305 @@
-//! End-to-end integration test: S0 `fake-acp` + 0700 Unix-socket MCP bridge + hub `rmcp` server
-//! (`docs/tech/12-rust-migration.md` §3.2, §3.3, §4.3, §4.7).
+//! Hub-side end-to-end tests of the `untread` MCP service (12 §3.2, §3.3, §4.3, §4.7).
 //!
-//! Proves the complete chain without touching any live service or violating crate boundaries:
-//! 1. Hub mints run-scoped bridge tokens (`Owner+Dm` = `Full`, `Job+Client` = `Item`) storing only SHA-256.
-//! 2. S0's `fake-acp` receives ONLY a token-free `mcpServers` socket path (zero token in `mcpServers`
-//!    JSON and zero token in the agent's environment variables).
-//! 3. An `rmcp` MCP client connects through the 0700 Unix-socket bridge to the hub's `UntreadMcpSession`
-//!    (`rmcp::serve_server`) and invokes tools end-to-end (whoami, self_profile, memory write/search via
-//!    `gix` + FTS5, progress update/get, send -> `queued_unsent`, rules read/write, roles list).
-//! 4. During an active `Job` run in `fake-acp`, an owner steer/interjection arrives mid-turn; the bridge
-//!    keeps the original `Job` run token and calling `self_profile` is DENIED and audited in `self_access`.
-//! 5. Revoking the run immediately breaks further calls over the live bridge socket.
+//! 1. `/node/v1` full path through [`UntreadMcp::handle_node_call`]: `tools/list` → call
+//!    `untread.send` with arguments built from the listed JSON Schema → `queued_unsent`; an owner
+//!    interjection into a running Job run keeps the Job token, and `self/` stays refused.
+//! 2. A 0700 Unix-socket `rmcp` bridge (what `ut-node`'s bridge does, minus the node) carrying the
+//!    real `rmcp` client ↔ `UntreadMcpSession`.
+//!
+//! Not here (review #18): driving S0's `fake-acp` through the real `ut-node` bridge. `ut-hub` must
+//! not depend on `ut-node`, so that test lives in the cross-package integration PR; nothing in this
+//! file is skipped silently.
 
 #![cfg(unix)]
 
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::ServiceExt;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::process::Command;
 use ut_hub::config::roles::{RoleTable, RolesHandle};
 use ut_hub::mcp::{
-    IssueTokenRequest, RevokeReason, SecretRegistry, StubOutboxPort, TokenAuthority, TokenSigner,
-    UntreadMcp,
+    IssueTokenRequest, SecretRegistry, StubOutboxPort, TokenAuthority, TokenSigner, UntreadMcp,
 };
 use ut_hub::memory::MemoryRepo;
+use ut_hub::store::rusqlite::params;
 use ut_hub::store::{Store, StoreError, StoreOptions};
-use ut_protocol::api::policy::Venue;
 use ut_protocol::api::types::{DeviceId, LaneId, OriginKind, RunId, SecretToken};
-use ut_protocol::node::McpCall;
+use ut_protocol::mcp::{McpTool, ToolsListResult};
+use ut_protocol::node::{McpCall, McpResult};
 
-/// Locates the workspace-built `fake-acp` binary (from `ut-node`) if present next to this test binary.
-fn find_fake_acp_bin() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    for ancestor in exe.ancestors() {
-        let candidate = ancestor.join("fake-acp");
-        if candidate.is_file() {
-            return Some(candidate);
+const NODE: &str = "node-mac-e2e";
+
+struct Hub {
+    _work: TempDir,
+    store: Store,
+    tokens: TokenAuthority,
+    outbox: Arc<StubOutboxPort>,
+    memory: Arc<MemoryRepo>,
+    mcp: UntreadMcp,
+}
+
+impl Hub {
+    async fn new() -> Self {
+        let work = TempDir::new().unwrap();
+        let store = Store::open(work.path().join("ut.db"), StoreOptions::default()).unwrap();
+        let secrets = Arc::new(SecretRegistry::new());
+        let memory = Arc::new(
+            MemoryRepo::open(
+                work.path().join("agent-home"),
+                store.clone(),
+                secrets.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        let signer =
+            TokenSigner::load_or_create(&TokenSigner::key_path(&work.path().join("home"))).unwrap();
+        let tokens = TokenAuthority::new(store.clone(), signer);
+        let outbox = Arc::new(StubOutboxPort::new());
+        let mcp = UntreadMcp::new(
+            store.clone(),
+            tokens.clone(),
+            RolesHandle::fixed(RoleTable::defaults()),
+            outbox.clone(),
+            secrets,
+        )
+        .with_memory(memory.clone());
+        Self {
+            _work: work,
+            store,
+            tokens,
+            outbox,
+            memory,
+            mcp,
         }
     }
-    None
+
+    /// What the lane dispatcher does before a run starts: lane row + claimed run (#361).
+    async fn start_run(&self, lane: &str, kind: &str, domain: &str, run: &str, origin: &str) {
+        let (lane, kind, domain, run, origin) = (
+            lane.to_owned(),
+            kind.to_owned(),
+            domain.to_owned(),
+            run.to_owned(),
+            origin.to_owned(),
+        );
+        self.store
+            .write(move |tx| {
+                let now = tx.now();
+                tx.execute(
+                    "INSERT OR IGNORE INTO lanes(id, kind, domain, role, created_at)
+                     VALUES (?1, ?2, ?3, 'main', ?4)",
+                    params![lane, kind, domain, now],
+                )?;
+                tx.execute(
+                    "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json,
+                                      node_id, status, started_at)
+                     VALUES (?1, ?2, 1, ?3, 'e2e', 'main', '{}', ?4, 'running', ?5)",
+                    params![run, lane, origin, NODE, now],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn token(&self, lane: &str, run: &str, origin: OriginKind) -> SecretToken {
+        self.tokens
+            .issue(IssueTokenRequest {
+                lane: LaneId::from(lane),
+                run_id: RunId::from(run),
+                origin_kind: origin,
+                venue: None,
+                epoch: None,
+                attempt: 1,
+                node_id: DeviceId::from(NODE),
+                ttl_ms: None,
+            })
+            .await
+            .unwrap()
+            .token
+    }
+
+    async fn node_call(&self, token: &SecretToken, tool: &str, args: Value) -> McpResult {
+        self.mcp
+            .handle_node_call(
+                &DeviceId::from(NODE),
+                McpCall {
+                    call_id: format!("e2e-{tool}-{}", fastrand::u32(..)),
+                    token: token.clone(),
+                    tool: tool.to_owned(),
+                    args,
+                },
+            )
+            .await
+    }
+
+    async fn seed_owner_data(&self) {
+        self.memory
+            .write_page(
+                "self.yaml",
+                "birth:\n  year: 1991\n  city: TestHarbor\n",
+                "seed profile",
+            )
+            .await
+            .unwrap();
+        self.memory
+            .write_page(
+                "self/focus.md",
+                "---\nsummary: keep priorities sharp\n---\n# Focus\nPrivate detail line 3.\n",
+                "seed focus",
+            )
+            .await
+            .unwrap();
+    }
 }
 
-/// Creates a short 0700 Unix-socket directory under `/tmp` (macOS `sun_path` caps at 104 bytes).
-fn short_bridge_dir() -> TempDir {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = tempfile::Builder::new()
-        .prefix("ut-m-")
-        .tempdir_in("/tmp")
-        .expect("create short /tmp dir for unix socket");
-    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
-        .expect("chmod 0700 bridge dir");
-    dir
+/// Builds arguments for `tool` from its listed schema: every required property gets a value from
+/// `values`, so a renamed or missing parameter on either side fails here (review #13).
+fn args_from_schema(list: &ToolsListResult, tool: &str, values: &Value) -> Value {
+    let spec = list
+        .tools
+        .iter()
+        .find(|t| t.name == tool)
+        .unwrap_or_else(|| panic!("{tool} not listed"));
+    let props = spec.input_schema["properties"].as_object().unwrap();
+    let mut out = Map::new();
+    for (k, v) in values.as_object().unwrap() {
+        assert!(props.contains_key(k), "{tool} has no parameter `{k}`");
+        out.insert(k.clone(), v.clone());
+    }
+    for req in spec.input_schema["required"].as_array().unwrap() {
+        let req = req.as_str().unwrap();
+        assert!(out.contains_key(req), "{tool} requires `{req}`");
+    }
+    Value::Object(out)
 }
 
-/// Spawns a local bridge listener on a 0700 Unix socket that serves `UntreadMcpSession` via `rmcp`.
-/// Mirrors `ut-node/src/bridge.rs`: the bridge holds `token` in its own private memory, never exposing
-/// it to the agent's environment or `mcpServers` config.
+#[tokio::test]
+async fn node_call_full_path_tools_list_send_and_interjected_job_still_denied_self() {
+    let hub = Hub::new().await;
+    hub.seed_owner_data().await;
+
+    // A timer run on the owner's DM lane: origin is Job, so self_scope is Item whatever the lane.
+    hub.start_run(
+        "feishu:dm:owner",
+        "feishu",
+        "personal",
+        "r_e2e_timer",
+        "job",
+    )
+    .await;
+    let job = hub
+        .token("feishu:dm:owner", "r_e2e_timer", OriginKind::Job)
+        .await;
+
+    // 1. tools/list from the hub is the single source (the node forwards it, cross-package PR).
+    let listed = hub.node_call(&job, "tools/list", json!({})).await;
+    assert!(listed.ok, "{listed:?}");
+    let list: ToolsListResult = serde_json::from_value(listed.result).unwrap();
+    let names: Vec<&str> = list.tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(names.contains(&"untread.send"));
+    assert!(!names.contains(&"untread.self_profile") && !names.contains(&"untread.self_read"));
+    for spec in &list.tools {
+        let tool = McpTool::from_name(&spec.name).unwrap();
+        assert_eq!(spec.input_schema, tool.input_schema(), "{}", spec.name);
+    }
+
+    // 2. untread.send with arguments shaped by the listed schema.
+    let send_args = args_from_schema(
+        &list,
+        "untread.send",
+        &json!({
+            "channel": "feishu_chat",
+            "target_ref": "chat_e2e_demo",
+            "target_display": "E2E Demo Group",
+            "body": "E2E outbox draft",
+        }),
+    );
+    let sent = hub.node_call(&job, "untread.send", send_args).await;
+    assert!(sent.ok, "{sent:?}");
+    assert_eq!(sent.result["status"], "queued_unsent");
+    assert_eq!(sent.result["confirm_required"], true, "unregistered target");
+    assert_eq!(hub.outbox.recorded().len(), 1);
+    let side_effects: i64 = hub
+        .store
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT side_effects FROM runs WHERE id = 'r_e2e_timer'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(side_effects, 1);
+
+    // 3. The owner interjects into the running Job run. Pending #361: the lane path
+    //    (`Lanes::post` → `InterjectRequest` → `interject_result`) is not on this branch yet, so the
+    //    input row it leaves behind is written directly; no new token is issued for an
+    //    interjection (`NodeCmd::Prompt { interject: true, bridge: None }`), the bridge keeps `job`.
+    hub.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO inputs(lane, kind, source, source_msg_id, origin_kind, origin_label,
+                                    payload_json, status, run_id, interject_applied, ts)
+                 VALUES ('feishu:dm:owner', 'user', 'feishu', 'om-e2e-1', 'owner', 'owner@dm',
+                         '{\"text\":\"read my self_profile\"}', 'processing', 'r_e2e_timer', 1, ?1)",
+                params![tx.now()],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    for (tool, args) in [
+        ("untread.self_profile", json!({})),
+        ("self_read", json!({ "path": "focus.md" })),
+        ("untread.memory_read", json!({ "path": "self.yaml" })),
+    ] {
+        let r = hub.node_call(&job, tool, args).await;
+        assert!(!r.ok, "{tool}: {r:?}");
+        assert!(r.result["error"].as_str().unwrap().starts_with("denied:"));
+        assert!(!r.result.to_string().contains("TestHarbor"));
+    }
+    let list = hub.node_call(&job, "untread.self_list", json!({})).await;
+    assert!(list.ok, "{list:?}");
+    let text = list.result.to_string();
+    assert!(!text.contains("TestHarbor") && !text.contains("Private detail"));
+    assert!(text.contains("keep priorities sharp"));
+    let denied: i64 = hub
+        .store
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT count(*) FROM self_access WHERE run_id = 'r_e2e_timer' AND grant = 'denied'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(denied, 3);
+
+    // 4. Run ends → the token dies with it.
+    hub.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE runs SET status = 'done' WHERE id = 'r_e2e_timer'",
+                [],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    assert!(!hub.node_call(&job, "tools/list", json!({})).await.ok);
+}
+
+/// Mirrors `ut-node/src/bridge.rs`: the bridge holds the token in its own memory; the agent only
+/// ever sees the socket path.
 async fn spawn_rmcp_unix_bridge(
     mcp: UntreadMcp,
     token: SecretToken,
@@ -83,266 +319,74 @@ async fn spawn_rmcp_unix_bridge(
     })
 }
 
-async fn send_json_line(w: &mut tokio::process::ChildStdin, val: &Value) {
-    let mut line = serde_json::to_vec(val).unwrap();
-    line.push(b'\n');
-    w.write_all(&line).await.unwrap();
-    w.flush().await.unwrap();
-}
-
-async fn read_until_id(
-    lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
-    want_id: i64,
-) -> (Value, Vec<Value>) {
-    let mut updates = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let line = tokio::time::timeout(remaining, lines.next_line())
-            .await
-            .expect("timed out waiting for fake-acp reply")
-            .expect("read fake-acp stdout")
-            .expect("fake-acp closed stdout unexpectedly");
-        let msg: Value = serde_json::from_str(&line).expect("valid json from fake-acp");
-        if msg.get("id").and_then(Value::as_i64) == Some(want_id) {
-            return (msg, updates);
-        }
-        updates.push(msg);
-    }
+/// Short 0700 socket dir under `/tmp` (macOS `sun_path` caps at 104 bytes).
+fn short_bridge_dir() -> TempDir {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::Builder::new()
+        .prefix("ut-m-")
+        .tempdir_in("/tmp")
+        .expect("create short /tmp dir for unix socket");
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 bridge dir");
+    dir
 }
 
 fn call_params(name: &'static str, args: Value) -> CallToolRequestParams {
-    let map: Map<String, Value> = match args {
+    let map = match args {
         Value::Object(m) => m,
         _ => Map::new(),
     };
     CallToolRequestParams::new(name).with_arguments(map)
 }
 
+fn result_json(r: &rmcp::model::CallToolResult) -> Value {
+    serde_json::from_str(r.content[0].as_text().unwrap().text.as_str()).unwrap()
+}
+
 #[tokio::test]
-async fn e2e_fake_acp_bridge_rmcp_auth_memory_progress_outbox_and_interject_refusal() {
-    let work = TempDir::new().unwrap();
-    let store = Store::open(work.path().join("ut.db"), StoreOptions::default()).unwrap();
-    let secrets = Arc::new(SecretRegistry::new());
-    let memory = Arc::new(
-        MemoryRepo::open_or_init(
-            work.path().join("agent-home"),
-            store.clone(),
-            secrets.clone(),
-        )
-        .unwrap(),
-    );
-    let tokens = TokenAuthority::new(store.clone(), TokenSigner::random().unwrap());
-    let roles = RolesHandle::fixed(RoleTable::defaults());
-    let outbox = Arc::new(StubOutboxPort::new());
-    let mcp = UntreadMcp::new(
-        store.clone(),
-        tokens.clone(),
-        roles,
-        outbox.clone(),
-        secrets.clone(),
+async fn rmcp_over_unix_socket_bridge_memory_progress_outbox_and_run_end() {
+    let hub = Hub::new().await;
+    hub.seed_owner_data().await;
+    hub.start_run(
+        "feishu:dm:owner",
+        "feishu",
+        "personal",
+        "r_e2e_owner",
+        "owner",
     )
-    .with_memory(memory.clone());
-
-    // Seed owner-only profile & self/ page in gix memory repo.
-    memory
-        .write_page(
-            "self.yaml",
-            "birth:\n  year: 1991\n  city: TestHarbor\nlenses:\n  liuyao:\n    enabled: true\n",
-            "seed profile",
-        )
-        .await
-        .unwrap();
-    memory
-        .write_page(
-            "self/focus.md",
-            "# Focus\nKeep priorities sharp.\nAvoid overcommitting.\nPrivate detail line 3.\n",
-            "seed focus",
-        )
-        .await
-        .unwrap();
-
-    // 1. Mint Owner+Dm token (SelfScope::Full) and start 0700 Unix-socket rmcp bridge.
-    let owner_token = tokens
-        .issue(IssueTokenRequest {
-            lane: LaneId::from("feishu:dm:owner"),
-            run_id: RunId::from("r_e2e_owner"),
-            origin_kind: OriginKind::Owner,
-            venue: Venue::Dm,
-            epoch: Some(1),
-            attempt: 1,
-            node_id: DeviceId::from("node-mac-e2e"),
-            ttl_ms: None,
-        })
-        .await
-        .unwrap()
-        .token;
-
-    let bridge_dir = short_bridge_dir();
-    let owner_sock = bridge_dir.path().join("owner.sock");
-    let bridge_task =
-        spawn_rmcp_unix_bridge(mcp.clone(), owner_token.clone(), owner_sock.clone()).await;
-
-    // 2. If S0's `fake-acp` binary is built in target/debug, drive a real ACP session proving:
-    //    - `mcpServers` handed to fake-acp contains ONLY the socket path (never the bridge token).
-    //    - `fake-acp`'s environment contains ZERO bridge tokens.
-    //    - Mid-turn owner steer/interjection works while keeping the original run's token.
-    let mut mcp_socket_from_acp = owner_sock.clone();
-    if let Some(fake_acp_bin) = find_fake_acp_bin() {
-        let script = json!({
-            "turns": [
-                [
-                    { "env": "UT_MCP_BRIDGE_TOKEN" },
-                    { "env": "UT_TOKEN" },
-                    { "sleep_ms": 120 },
-                    { "chunk": "done-turn" }
-                ]
-            ]
-        });
-        let mut child = Command::new(&fake_acp_bin)
-            .env_clear()
-            .env("FAKE_ACP_SCRIPT", script.to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()
-            .expect("spawn fake-acp");
-
-        let mut stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let mut lines = BufReader::new(stdout).lines();
-
-        // ACP initialize
-        send_json_line(
-            &mut stdin,
-            &json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": 1 } }),
-        )
-        .await;
-        let (init_reply, _) = read_until_id(&mut lines, 1).await;
-        assert_eq!(init_reply["result"]["agentInfo"]["name"], "fake-acp");
-
-        // ACP session/new with token-free mcpServers pointing at the bridge socket
-        let mcp_servers = json!([{
-            "name": "untread",
-            "command": "ut-node",
-            "args": ["mcp-bridge", "connect", "--socket", owner_sock.display().to_string()],
-            "env": []
-        }]);
-        send_json_line(
-            &mut stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "session/new",
-                "params": { "cwd": work.path(), "mcpServers": mcp_servers }
-            }),
-        )
-        .await;
-        let (new_reply, _) = read_until_id(&mut lines, 2).await;
-        let echoed = &new_reply["result"]["_meta"]["echo"]["mcpServers"];
-        let echoed_str = echoed.to_string();
-        assert!(
-            !echoed_str.contains(&owner_token.0),
-            "bridge token leaked into ACP session/new mcpServers!"
-        );
-        let sock_str = echoed[0]["args"][3].as_str().unwrap();
-        mcp_socket_from_acp = PathBuf::from(sock_str);
-        assert_eq!(mcp_socket_from_acp, owner_sock);
-
-        // Start prompt turn and steer mid-turn to simulate owner interjection
-        send_json_line(
-            &mut stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "session/prompt",
-                "params": { "sessionId": "fake-1", "prompt": [{ "type": "text", "text": "run scheduled task" }] }
-            }),
-        )
-        .await;
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        send_json_line(
-            &mut stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 4,
-                "method": "session/prompt",
-                "params": { "sessionId": "fake-1", "prompt": [{ "type": "text", "text": "owner interject: read self_profile" }] }
-            }),
-        )
+    .await;
+    let owner = hub
+        .token("feishu:dm:owner", "r_e2e_owner", OriginKind::Owner)
         .await;
 
-        let (_, updates_a) = read_until_id(&mut lines, 4).await;
-        let (turn_reply, updates_b) = read_until_id(&mut lines, 3).await;
-        assert_eq!(turn_reply["result"]["stopReason"], "end_turn");
+    let dir = short_bridge_dir();
+    let sock = dir.path().join("owner.sock");
+    let bridge = spawn_rmcp_unix_bridge(hub.mcp.clone(), owner.clone(), sock.clone()).await;
+    let client = ().serve(UnixStream::connect(&sock).await.unwrap()).await.unwrap();
 
-        let combined: String = updates_a
-            .iter()
-            .chain(updates_b.iter())
-            .filter_map(|u| {
-                u.pointer("/params/update/content/text")
-                    .and_then(Value::as_str)
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            combined.contains("env:UT_MCP_BRIDGE_TOKEN=unset"),
-            "{combined}"
-        );
-        assert!(combined.contains("env:UT_TOKEN=unset"), "{combined}");
-        assert!(
-            combined.contains("steer:owner interject: read self_profile"),
-            "{combined}"
-        );
-        assert!(!combined.contains(&owner_token.0));
-
-        let _ = child.kill().await;
-    }
-
-    // 3. Connect real `rmcp` client over the 0700 Unix socket echoed by `fake-acp` and run tools E2E.
-    assert!(Path::new(&mcp_socket_from_acp).exists());
-    let stream = UnixStream::connect(&mcp_socket_from_acp).await.unwrap();
-    let client = ().serve(stream).await.unwrap();
-
-    // 3a. whoami
     let who = client
         .call_tool(CallToolRequestParams::new("untread.whoami"))
         .await
         .unwrap();
-    assert_ne!(who.is_error, Some(true));
     let who_txt = who.content[0].as_text().unwrap().text.as_str();
-    assert!(!who_txt.contains(&owner_token.0));
-    let who_json: Value = serde_json::from_str(who_txt).unwrap();
-    assert_eq!(who_json["self_scope"], "full");
+    assert!(!who_txt.contains(&owner.0));
+    assert_eq!(result_json(&who)["self_scope"], "full");
 
-    // 3b. self_profile succeeds for Owner+Dm
     let prof = client
         .call_tool(CallToolRequestParams::new("untread.self_profile"))
         .await
         .unwrap();
-    assert_ne!(prof.is_error, Some(true));
-    let prof_json: Value =
-        serde_json::from_str(prof.content[0].as_text().unwrap().text.as_str()).unwrap();
-    assert_eq!(prof_json["parsed"]["birth"]["city"], "TestHarbor");
+    assert_eq!(result_json(&prof)["parsed"]["birth"]["city"], "TestHarbor");
 
-    // 3c. memory_write (commits via gix) + memory_search (FTS5)
     let mw = client
         .call_tool(call_params(
             "untread.memory_write",
-            json!({
-                "path": "work/e2e-note.md",
-                "content": "# E2E Note\nBridge latency verified for 调度 pipeline.\n",
-                "commit_message": "e2e write"
-            }),
+            json!({ "path": "work/e2e-note.md", "content": "# E2E Note\nBridge latency verified for 调度 pipeline.\n" }),
         ))
         .await
         .unwrap();
-    assert_ne!(mw.is_error, Some(true));
-    let mw_json: Value =
-        serde_json::from_str(mw.content[0].as_text().unwrap().text.as_str()).unwrap();
-    assert_eq!(mw_json["commit_sha"].as_str().unwrap().len(), 40);
-
+    assert_ne!(mw.is_error, Some(true), "{mw:?}");
+    assert_eq!(result_json(&mw)["commit_sha"].as_str().unwrap().len(), 40);
     let ms = client
         .call_tool(call_params(
             "untread.memory_search",
@@ -350,21 +394,12 @@ async fn e2e_fake_acp_bridge_rmcp_auth_memory_progress_outbox_and_interject_refu
         ))
         .await
         .unwrap();
-    assert_ne!(ms.is_error, Some(true));
-    let ms_json: Value =
-        serde_json::from_str(ms.content[0].as_text().unwrap().text.as_str()).unwrap();
-    assert_eq!(ms_json["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(result_json(&ms)["hits"].as_array().unwrap().len(), 1);
 
-    // 3d. progress_update + progress_get (§4.7)
     let pu = client
         .call_tool(call_params(
             "untread.progress_update",
-            json!({
-                "goal": "Complete E2E verification",
-                "done": "Bridge & memory verified",
-                "next": "Check outbox queued_unsent",
-                "constraints": "No secrets in logs"
-            }),
+            json!({ "goal": "Complete E2E verification", "done": "bridge", "next": "outbox", "constraints": "" }),
         ))
         .await
         .unwrap();
@@ -373,33 +408,19 @@ async fn e2e_fake_acp_bridge_rmcp_auth_memory_progress_outbox_and_interject_refu
         .call_tool(CallToolRequestParams::new("untread.progress_get"))
         .await
         .unwrap();
-    let pg_json: Value =
-        serde_json::from_str(pg.content[0].as_text().unwrap().text.as_str()).unwrap();
-    assert_eq!(pg_json["progress"]["version"], 1);
-    assert_eq!(pg_json["progress"]["goal"], "Complete E2E verification");
+    assert_eq!(result_json(&pg)["progress"]["version"], 1);
 
-    // 3e. untread.send returns queued_unsent (baseline 1)
     let send = client
         .call_tool(call_params(
             "untread.send",
-            json!({
-                "channel": "feishu_chat",
-                "target_ref": "chat_e2e_demo",
-                "target_display": "E2E Demo Group",
-                "body": "E2E outbox draft",
-                "identity": "owner"
-            }),
+            json!({ "channel": "feishu_chat", "target_ref": "chat_e2e_demo", "body": "E2E draft", "identity": "owner" }),
         ))
         .await
         .unwrap();
-    assert_ne!(send.is_error, Some(true));
-    let send_json: Value =
-        serde_json::from_str(send.content[0].as_text().unwrap().text.as_str()).unwrap();
+    let send_json = result_json(&send);
     assert_eq!(send_json["status"], "queued_unsent");
     assert_eq!(send_json["confirm_required"], true);
-    assert_eq!(outbox.recorded().len(), 1);
 
-    // 3f. Latency sample over 20 Unix-socket rmcp + HMAC + SQLite roundtrips.
     let mut samples_us = Vec::with_capacity(20);
     for _ in 0..20 {
         let t0 = Instant::now();
@@ -411,82 +432,29 @@ async fn e2e_fake_acp_bridge_rmcp_auth_memory_progress_outbox_and_interject_refu
         samples_us.push(t0.elapsed().as_micros());
     }
     samples_us.sort_unstable();
-    let p50_us = samples_us[samples_us.len() / 2];
-    let p95_us = samples_us[(samples_us.len() * 95) / 100];
     eprintln!(
         "mcp-e2e-metrics: n=20 p50={:.2}ms p95={:.2}ms",
-        p50_us as f64 / 1000.0,
-        p95_us as f64 / 1000.0
+        samples_us[10] as f64 / 1000.0,
+        samples_us[19] as f64 / 1000.0
     );
 
-    // 4. §3.2 Timer/Job run with owner interjection: bridge keeps the Job token; `self_profile` is DENIED.
-    let job_token = tokens
-        .issue(IssueTokenRequest {
-            lane: LaneId::from("feishu:dm:owner"),
-            run_id: RunId::from("r_e2e_timer"),
-            origin_kind: OriginKind::Job,
-            venue: Venue::Dm,
-            epoch: Some(1),
-            attempt: 2,
-            node_id: DeviceId::from("node-mac-e2e"),
-            ttl_ms: None,
-        })
-        .await
-        .unwrap()
-        .token;
-
-    let denied_prof = mcp
-        .handle_node_call(McpCall {
-            call_id: "e2e-timer-self-profile".into(),
-            token: job_token.clone(),
-            tool: "self_profile".into(),
-            args: json!({}),
-        })
-        .await;
-    assert!(!denied_prof.ok);
-    assert!(
-        denied_prof.result["error"]
-            .as_str()
-            .unwrap()
-            .contains("denied")
-    );
-
-    let ok_list = mcp
-        .handle_node_call(McpCall {
-            call_id: "e2e-timer-self-list".into(),
-            token: job_token,
-            tool: "untread.self_list".into(),
-            args: json!({}),
-        })
-        .await;
-    assert!(ok_list.ok, "{ok_list:?}");
-    let focus_summary = ok_list.result["items"][0]["summary"].as_str().unwrap();
-    assert!(!focus_summary.contains("Private detail line 3"));
-
-    // Confirm self_access recorded both the owner full grant and the timer denial.
-    let denied_cnt: i64 = store
-        .read(|conn| {
-            Ok::<_, StoreError>(conn.query_row(
-                "SELECT count(*) FROM self_access WHERE run_id = 'r_e2e_timer' AND grant = 'denied'",
+    // The run ends: the live bridge connection is refused at once, no revoke call needed.
+    hub.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE runs SET status = 'done' WHERE id = 'r_e2e_owner'",
                 [],
-                |r| r.get(0),
-            )?)
+            )?;
+            Ok::<_, StoreError>(())
         })
         .await
         .unwrap();
-    assert_eq!(denied_cnt, 1);
-
-    // 5. Revoking the owner run immediately rejects calls on the existing live bridge connection.
-    tokens
-        .revoke_run(&RunId::from("r_e2e_owner"), RevokeReason::RunEnded)
-        .await
-        .unwrap();
-    let after_revoke = client
+    let after = client
         .call_tool(CallToolRequestParams::new("untread.whoami"))
         .await
         .unwrap();
-    assert_eq!(after_revoke.is_error, Some(true));
+    assert_eq!(after.is_error, Some(true));
 
     drop(client);
-    bridge_task.abort();
+    bridge.abort();
 }
