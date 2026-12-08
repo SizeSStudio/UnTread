@@ -12,3 +12,5 @@ workspace = true
 
 [dependencies]
 ut-protocol.workspace = true
+pulldown-cmark.workspace = true
+rfd.workspace = true
