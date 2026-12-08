@@ -2,14 +2,25 @@
 //!
 //! No nsh types here, so `cargo test -p ut-client` stays fast; `ut-app` renders on top.
 
+pub mod connection;
+pub mod fake_hub;
+#[cfg(target_os = "windows")]
+mod ffi;
 pub mod markdown_stream;
+pub mod platform;
+pub mod session;
+pub mod store;
 pub mod workbench;
+pub mod write_queue;
+
+use serde::{Deserialize, Serialize};
 
 /// Wire protocol version spoken by the client.
 pub const CLIENT_PROTOCOL_VERSION: u32 = ut_protocol::PROTOCOL_VERSION;
 
 /// Hub connection target profile (12 §7.2 G5 anti-split-brain: explicit selection, never silent auto-fallback).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum HubProfileKind {
     /// Bundled local self-hosted `ut-hub` daemon on desktop.
     LocalSelfHosted,
@@ -17,52 +28,24 @@ pub enum HubProfileKind {
     RemoteCloud,
 }
 
-/// v0.30 external link disposition (`DESIGN §触6.8` D14 refinement):
-/// blocks dangerous pseudo-schemes without nagging confirmation popups on standard `https://` URLs.
+/// v0.30 external link disposition (`DESIGN §触6.8` D3/D14):
+/// allows standard external URLs directly while blocking `javascript:`, unauthorized `file:`,
+/// control characters, and option-injection strings starting with `-`.
 pub fn is_safe_external_url(raw: &str) -> bool {
     let trimmed = raw.trim();
-    let Some((scheme, _rest)) = trimmed.split_once(':') else {
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
+        return false;
+    }
+    let Some((scheme, rest)) = trimmed.split_once(':') else {
         return false;
     };
+    if rest.trim().is_empty() {
+        return false;
+    }
     matches!(
         scheme.to_ascii_lowercase().as_str(),
         "https" | "http" | "mailto"
     )
-}
-
-pub mod platform {
-    //! OS bridges: keystore (`keyring-core` stores), `rfd`, login-shell `$PATH`, tray/hotkey (12 §7).
-
-    use std::path::PathBuf;
-
-    /// Keystore backend classification; `PlaintextOrUnavailable` must always be rejected (device keys never in plaintext).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum KeystoreBackend {
-        MacOsKeychain,
-        WindowsDpapi,
-        LinuxSecretService,
-        AndroidHardwareKeystore,
-        PlaintextOrUnavailable,
-    }
-
-    impl KeystoreBackend {
-        /// Hardware or OS-encrypted backends only; plaintext disk fallbacks are strictly forbidden.
-        pub const fn can_hold_device_key(self) -> bool {
-            !matches!(self, Self::PlaintextOrUnavailable)
-        }
-    }
-
-    /// Validates an external URL via `ut_client` before handing off to OS browser/handler (`PROTOCOL_VERSION` bound).
-    pub fn can_open_in_os_browser(url: &str) -> bool {
-        ut_protocol::PROTOCOL_VERSION >= 1 && crate::is_safe_external_url(url)
-    }
-
-    /// Opens the native OS directory picker via `rfd` (12 §5.3 workaround for upstream nsh #4910).
-    ///
-    /// On macOS, callers must invoke this on the main thread (e.g. via `nsh_core::prelude::run_on_main_thread`).
-    pub fn pick_directory(title: &str) -> Option<PathBuf> {
-        rfd::FileDialog::new().set_title(title).pick_folder()
-    }
 }
 
 #[cfg(test)]
