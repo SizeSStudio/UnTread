@@ -118,8 +118,9 @@ impl LinkTx {
     }
 }
 
+/// A socket's reader isn't aborted on a relay-side close: it stops forwarding and lingers until
+/// the far side answers the close (see [`linger`]).
 struct Tasks {
-    reader: AbortHandle,
     writer: AbortHandle,
     stop: watch::Sender<Stop>,
 }
@@ -660,18 +661,17 @@ impl Shared {
             || {},
             (dead_tx, Arc::clone(&conn)),
         ));
-        let reader = tokio::spawn(Arc::clone(self).hub_read_loop(
+        tokio::spawn(Arc::clone(self).hub_read_loop(
             hub_id.clone(),
             epoch,
             stream,
-            dead_rx,
+            (dead_rx, stop.subscribe()),
             conn,
         ));
         slot.link = Some(LinkHandle {
             epoch,
             out: out.clone(),
             tasks: Tasks {
-                reader: reader.abort_handle(),
                 writer: writer.abort_handle(),
                 stop,
             },
@@ -763,7 +763,7 @@ impl Shared {
             poke,
             (dead_tx, Arc::clone(&conn)),
         ));
-        let reader = tokio::spawn(Arc::clone(self).peer_read_loop(
+        tokio::spawn(Arc::clone(self).peer_read_loop(
             hub_id.clone(),
             cid,
             epoch,
@@ -772,6 +772,7 @@ impl Shared {
                 link: link_tx.subscribe(),
                 replied: s.replied.subscribe(),
                 writer_dead: dead_rx,
+                stop: stop.subscribe(),
             },
             conn,
         ));
@@ -779,7 +780,6 @@ impl Shared {
             epoch,
             tx,
             tasks: Tasks {
-                reader: reader.abort_handle(),
                 writer: writer.abort_handle(),
                 stop,
             },
@@ -805,33 +805,45 @@ impl Shared {
         hub_id: HubId,
         epoch: u64,
         mut stream: WsStream,
-        mut writer_dead: oneshot::Receiver<()>,
+        (mut writer_dead, mut stop): (oneshot::Receiver<()>, watch::Receiver<Stop>),
         _conn: Arc<ConnGuard>,
     ) {
         let idle = self.cfg.limits.idle();
-        let code = loop {
-            let msg = tokio::select! {
-                _ = &mut writer_dead => break None,
-                m = tokio::time::timeout(idle, stream.next()) => match m {
-                    Err(_) => break Some(close::IDLE),
-                    Ok(None | Some(Err(_))) => break None,
-                    Ok(Some(Ok(m))) => m,
-                },
-            };
-            match msg {
-                Message::Binary(b) => match LinkFrame::parse(&b) {
-                    Ok(f) => self.on_hub_frame(&hub_id, epoch, f, &b),
-                    Err(err) => {
-                        warn!(hub = %short(&hub_id.0), error = %err, "bad link frame");
-                        break Some(close::PROTOCOL);
-                    }
-                },
-                Message::Text(_) => break Some(close::UNSUPPORTED),
-                Message::Close(_) => break None,
-                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+        let main = async {
+            loop {
+                let msg = tokio::select! {
+                    _ = &mut writer_dead => break None,
+                    m = tokio::time::timeout(idle, stream.next()) => match m {
+                        Err(_) => break Some(close::IDLE),
+                        Ok(None | Some(Err(_))) => break None,
+                        Ok(Some(Ok(m))) => m,
+                    },
+                };
+                match msg {
+                    Message::Binary(b) => match LinkFrame::parse(&b) {
+                        Ok(f) => self.on_hub_frame(&hub_id, epoch, f, &b),
+                        Err(err) => {
+                            warn!(hub = %short(&hub_id.0), error = %err, "bad link frame");
+                            break Some(close::PROTOCOL);
+                        }
+                    },
+                    Message::Text(_) => break Some(close::UNSUPPORTED),
+                    Message::Close(_) => break None,
+                    Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
+                }
             }
         };
-        self.link_down(&hub_id, epoch, code);
+        let code = tokio::select! {
+            code = main => Some(code),
+            // The relay closed this link (replaced, shutting down): stop handling frames now.
+            _ = stop.changed() => None,
+        };
+        if let Some(code) = code {
+            self.link_down(&hub_id, epoch, code);
+        }
+        if stop.borrow().is_some() {
+            linger(&mut stream).await;
+        }
     }
 
     fn on_hub_frame(&self, hub_id: &HubId, epoch: u64, f: LinkFrame<'_>, whole: &Bytes) {
@@ -957,59 +969,77 @@ impl Shared {
         cid: ChannelId,
         epoch: u64,
         mut stream: WsStream,
-        mut w: PeerWatch,
+        w: PeerWatch,
         _conn: Arc<ConnGuard>,
     ) {
+        let PeerWatch {
+            mut link,
+            mut replied,
+            mut writer_dead,
+            mut stop,
+        } = w;
         let idle = self.cfg.limits.idle();
         let mut bucket = ByteBucket::new(&self.cfg.limits);
         let mut early_sent = false;
-        let end = loop {
-            let msg = tokio::select! {
-                _ = &mut w.writer_dead => break PeerEnd::Abrupt(None),
-                m = tokio::time::timeout(idle, stream.next()) => match m {
-                    Err(_) => break PeerEnd::Abrupt(Some(close::IDLE)),
-                    Ok(None | Some(Err(_))) => break PeerEnd::Abrupt(None),
-                    Ok(Some(Ok(m))) => m,
-                },
-            };
-            match msg {
-                Message::Binary(b) => {
-                    // The only inspection: a well-formed header for this very channel.
-                    if Envelope::validate_wire_header(&b, cid).is_err() {
-                        break PeerEnd::Protocol(close::PROTOCOL, "bad_envelope");
-                    }
-                    let Ok(frame) = link::encode(LinkTag::Data, cid, &b) else {
-                        break PeerEnd::Protocol(close::PROTOCOL, "bad_envelope");
-                    };
-                    // Until the hub answers, one small frame (Noise message 1) goes through; the
-                    // next waits here (first_reply_ms bounds the wait), so an unanswered session
-                    // can't push data at the hub.
-                    if !*w.replied.borrow() {
-                        if early_sent {
-                            if w.replied.wait_for(|r| *r).await.is_err() {
-                                break PeerEnd::Gone;
+        let main = async {
+            loop {
+                let msg = tokio::select! {
+                    _ = &mut writer_dead => break PeerEnd::Abrupt(None),
+                    m = tokio::time::timeout(idle, stream.next()) => match m {
+                        Err(_) => break PeerEnd::Abrupt(Some(close::IDLE)),
+                        Ok(None | Some(Err(_))) => break PeerEnd::Abrupt(None),
+                        Ok(Some(Ok(m))) => m,
+                    },
+                };
+                match msg {
+                    Message::Binary(b) => {
+                        // The only inspection: a well-formed header for this very channel.
+                        if Envelope::validate_wire_header(&b, cid).is_err() {
+                            break PeerEnd::Protocol(close::PROTOCOL, "bad_envelope");
+                        }
+                        let Ok(frame) = link::encode(LinkTag::Data, cid, &b) else {
+                            break PeerEnd::Protocol(close::PROTOCOL, "bad_envelope");
+                        };
+                        // Until the hub answers, one small frame (Noise message 1) goes through; the
+                        // next waits here (first_reply_ms bounds the wait), so an unanswered session
+                        // can't push data at the hub.
+                        if !*replied.borrow() {
+                            if early_sent {
+                                if replied.wait_for(|r| *r).await.is_err() {
+                                    break PeerEnd::Gone;
+                                }
+                            } else if b.len() > MAX_FIRST_FRAME_BYTES {
+                                break PeerEnd::Protocol(close::PROTOCOL, "first_frame_too_large");
+                            } else {
+                                early_sent = true;
                             }
-                        } else if b.len() > MAX_FIRST_FRAME_BYTES {
-                            break PeerEnd::Protocol(close::PROTOCOL, "first_frame_too_large");
-                        } else {
-                            early_sent = true;
+                        }
+                        if let Some(pause) = bucket.spend(b.len(), Instant::now()) {
+                            tokio::time::sleep(pause).await;
+                        }
+                        if !forward(&mut link, Bytes::from(frame)).await {
+                            break PeerEnd::Gone;
                         }
                     }
-                    if let Some(pause) = bucket.spend(b.len(), Instant::now()) {
-                        tokio::time::sleep(pause).await;
+                    Message::Text(_) => break PeerEnd::Protocol(close::UNSUPPORTED, "text"),
+                    Message::Close(f) => {
+                        break PeerEnd::Closed(f.map_or(close::NORMAL, |f| u16::from(f.code)));
                     }
-                    if !forward(&mut w.link, Bytes::from(frame)).await {
-                        break PeerEnd::Gone;
-                    }
+                    Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
                 }
-                Message::Text(_) => break PeerEnd::Protocol(close::UNSUPPORTED, "text"),
-                Message::Close(f) => {
-                    break PeerEnd::Closed(f.map_or(close::NORMAL, |f| u16::from(f.code)));
-                }
-                Message::Ping(_) | Message::Pong(_) | Message::Frame(_) => {}
             }
         };
-        self.peer_ended(&hub_id, cid, epoch, end);
+        let end = tokio::select! {
+            end = main => Some(end),
+            // The relay ended or replaced this connection: stop forwarding at once.
+            _ = stop.changed() => None,
+        };
+        if let Some(end) = end {
+            self.peer_ended(&hub_id, cid, epoch, end);
+        }
+        if stop.borrow().is_some() {
+            linger(&mut stream).await;
+        }
     }
 
     fn peer_ended(self: &Arc<Self>, hub_id: &HubId, cid: ChannelId, epoch: u64, end: PeerEnd) {
@@ -1133,6 +1163,8 @@ struct PeerWatch {
     link: watch::Receiver<Option<LinkTx>>,
     replied: watch::Receiver<bool>,
     writer_dead: oneshot::Receiver<()>,
+    /// Set when the relay closes this connection.
+    stop: watch::Receiver<Stop>,
 }
 
 /// Puts one peer frame on whichever hub link is current, waiting (not buffering) while the hub is
@@ -1265,16 +1297,32 @@ async fn send(sink: &mut WsSink, msg: Message, limit: Duration) -> bool {
     )
 }
 
-/// Flushes what the peer already has queued, then closes; its reader stops now.
+/// Flushes what the peer already has queued, then closes; its reader stops forwarding now.
 fn close_peer(p: PeerHandle, code: u16, reason: &str) {
     p.tasks.stop.send_replace(Some((code, reason.to_owned())));
-    p.tasks.reader.abort();
 }
 
 fn close_link(l: LinkHandle, code: u16, reason: &str) {
     l.out.permits.close();
     l.tasks.stop.send_replace(Some((code, reason.to_owned())));
-    l.tasks.reader.abort();
+}
+
+/// Longest a reader waits for the far side to answer a close the relay sent.
+const CLOSE_LINGER: Duration = Duration::from_secs(5);
+
+/// After the relay sends a close, keep reading (and discarding) until the far side's close or
+/// EOF. Dropping the socket right away would leave the far side writing (e.g. pongs) into a
+/// closed socket; the resulting RST makes its kernel discard the unread close frame, and it
+/// would see a bare drop instead of the code.
+async fn linger(stream: &mut WsStream) {
+    let _ = tokio::time::timeout(CLOSE_LINGER, async {
+        while let Some(Ok(m)) = stream.next().await {
+            if m.is_close() {
+                break;
+            }
+        }
+    })
+    .await;
 }
 
 fn close_msg(code: u16, reason: &str) -> Message {
