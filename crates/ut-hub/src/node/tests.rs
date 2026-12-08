@@ -162,7 +162,7 @@ fn finish(store: &Store, id: &str, head: Option<&str>) {
     let id = id.to_owned();
     let head = head.map(|c| {
         serde_json::to_string(&HeadState {
-            repo: "git@example.invalid:demo/app.git".into(),
+            repo: "https://example.invalid/demo/app.git".into(),
             branch: Some("main".into()),
             commit: c.into(),
             ahead: 1,
