@@ -1,0 +1,121 @@
+//! Thin wrappers over `nsh_base` controls and platform folder picker (`rfd`).
+
+use nsh_base::{button, theme};
+use nsh_core::prelude::*;
+
+/// Primary or subtle action button wrapped once with UnTread styling.
+pub fn action_button(
+    test_id: &'static str,
+    label: impl IntoReactive<SharedString>,
+    primary: bool,
+    disabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    button()
+        .test_id(test_id)
+        .disabled(disabled)
+        .on_press(on_press)
+        .h_8()
+        .px_3()
+        .items_center()
+        .justify_center()
+        .rounded(move || theme().radius)
+        .when(primary, |v| v.bg(move || theme().primary))
+        .when(!primary, |v| {
+            v.border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().secondary)
+        })
+        .active(|s| s.opacity(0.75))
+        .disabled_style(|s| s.opacity(0.45))
+        .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if primary {
+                        theme().primary_foreground
+                    } else {
+                        theme().secondary_foreground
+                    }
+                }),
+        )
+}
+
+/// Selectable row used in the left sidebar for projects and threads.
+pub fn sidebar_row<T, U, V, W>(
+    test_id: &str,
+    title: T,
+    subtitle: U,
+    selected: V,
+    on_press: W,
+) -> impl IntoElement + use<T, U, V, W>
+where
+    T: IntoReactive<SharedString>,
+    U: IntoReactive<SharedString>,
+    V: Fn() -> bool + 'static,
+    W: Fn() + 'static,
+{
+    let selected = computed(selected);
+    button()
+        .test_id(test_id)
+        .selected(selected)
+        .on_press(on_press)
+        .w(relative(1.0))
+        .px_3()
+        .py_2()
+        .gap_1()
+        .rounded(move || theme().radius)
+        .hover(|s| s.bg(move || theme().accent))
+        .style_when(selected, |s| s.bg(move || theme().accent))
+        .child(
+            text(title)
+                .text_sm()
+                .font_weight(FontWeight::MEDIUM)
+                .number_of_lines(1)
+                .text_color(move || theme().foreground),
+        )
+        .child(
+            text(subtitle)
+                .text_xs()
+                .number_of_lines(1)
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
+/// Compact pill badge for status labels and waiting counts.
+pub fn pill_badge(label: impl IntoReactive<SharedString>, accent: bool) -> impl IntoElement {
+    view()
+        .px_2()
+        .py_1()
+        .rounded_full()
+        .when(accent, |v| v.bg(move || theme().primary))
+        .when(!accent, |v| v.bg(move || theme().muted))
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if accent {
+                        theme().primary_foreground
+                    } else {
+                        theme().muted_foreground
+                    }
+                }),
+        )
+}
+
+/// Invokes `rfd` folder picker on the platform main thread (required by AppKit `NSOpenPanel` on macOS)
+/// and delivers the chosen path back on the engine thread.
+pub fn pick_directory_async(title: &'static str, on_picked: impl FnOnce(String) + 'static) {
+    spawn(async move {
+        let picked = run_on_main_thread(move || {
+            ut_client::platform::pick_directory(title).map(|p| p.display().to_string())
+        })
+        .await;
+        if let Ok(Some(path)) = picked {
+            on_picked(path);
+        }
+    });
+}

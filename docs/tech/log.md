@@ -7,6 +7,7 @@
 - **[v0.30 · `refactor/rust-v030` · 2026-12-08]**：两轮评审 + 逐题拍板后，`12-rust-migration.md` 按 §0 的 D1–D16 从头重写（替代 #332），Fable 终审已过（D18–D20）。
   - **S0 已合**：13 crate 合成 6 个（#335）；P4 中继（#336）。
   - **探针 P4（中继 · `snow =0.10.3` Noise NK + `tokio-tungstenite =0.30.0`）全过**：本机回环实测（`--release`）握手 p50 `0.53 ms`（p95 `0.60 ms`，n=50）、1 MiB 往返 p50 `9.64 ms`（p95 `17.25 ms`，n=20）；>1 MiB 分片双向收发、重复与过旧序号重放拦截、密文/头部篡改拦截与双端配对上限全部通过。
+  - **探针 P1（桌面 · `longbridge/nsh` `v0.8.1` / `98b97b1` + `pulldown-cmark =0.13.6` + `rfd =0.18.0`）通过**：Mac arm64 `--release`（20 MB stripped）冷启中位 `102.4 ms`（5 次 `100.9–103.8 ms`，门槛 ≤ 250 ms）；空载 `phys_footprint` `40 MB`（峰值 `40 MB`，门槛 ≤ 45 MB；`ps rss` `128.8 MiB` 含系统共享框架，`syntect` 占私有堆 26 MB）；`Headless` 7 条流绿（流式中文/未闭合围栏、线程切换、多行输入提交、DiffView、⌘V 截图粘贴、IME `composing` 保护、macOS 托盘）；实机流式中文刷新无闪烁，`DockArea`/`DiffView`/`set_tray`/`rfd` 均跑通，未触发 §8 退路。
   - **下一步**：S0 其余（12 §9.1）：P1–P3 探针、design 正文清旧段落、四份定稿、假 ACP agent、开始收回归样例 → S1。
   - **现状**：现在在跑的 TS 主是作者 Mac 上 UnTread 桌面端内置的 local-hub（green VPS 旧实例已清空）；S1 切换同时把主搬到 VPS（12 §9.3）。
 
