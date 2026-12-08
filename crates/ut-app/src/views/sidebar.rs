@@ -91,6 +91,13 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                     },
                     move || store.read(|app| matches!(app.route, DesktopRoute::Seat)),
                     move || store.open_seat(),
+                ))
+                .child(sidebar_row(
+                    "nav-pairing",
+                    "配对与连接",
+                    move || SharedString::from(store.read(|app| app.connection_status_label())),
+                    move || store.read(|app| matches!(app.route, DesktopRoute::Pairing)),
+                    move || store.open_pairing(),
                 )),
         )
         .child(

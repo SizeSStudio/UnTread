@@ -395,7 +395,7 @@ impl<T: HubTransport> ClientSession<T> {
 
     /// Enqueues a write command with an optional expiry timestamp (ms since epoch).
     ///
-    /// Refuses to enqueue or persist once the session is in a terminal state (`Unpaired` or `Refused`).
+    /// N9 / Round 4 #2: refuses to enqueue or persist in any terminal state (`Unpaired` or `Refused`).
     pub fn send_command_with_expiry(
         &mut self,
         command: Command,
@@ -522,6 +522,8 @@ impl<T: HubTransport> ClientSession<T> {
 
     /// Handles a disconnect, moving in-flight writes back to `Pending` with the same `ClientOpId`
     /// and failing any in-flight ephemeral `BlobPut` chunks so uploads restore composer state.
+    ///
+    /// N9: no-op once the session has entered terminal `Unpaired` (never persists cache).
     pub fn on_disconnected(&mut self, reason: impl Into<String>) {
         if self.connection.state().is_terminal() {
             return;
@@ -543,18 +545,24 @@ impl<T: HubTransport> ClientSession<T> {
     }
 
     /// Transitions the session into a terminal unpaired state (never auto-reconnects, clears queue,
-    /// replaces signer with an always-refusing stub, and closes the underlying transport).
+    /// replaces signer with an always-refusing stub, closes transport, wipes any configured disk
+    /// cache, and blocks all further enqueues/persistence per N9).
     pub fn mark_unpaired(&mut self, reason: impl Into<String>) {
+        let hub_id = self.store.hub_id.clone();
         self.pending_queries.clear();
         self.pending_blob_puts.clear();
         self.blob_put_outcomes.clear();
         self.last_write_outcomes.clear();
-        self.write_queue = WriteQueue::new(self.store.hub_id.clone());
-        self.store = ClientStore::new(self.store.hub_id.clone());
+        self.last_api_error = None;
+        self.write_queue = WriteQueue::new(hub_id.clone());
+        self.store = ClientStore::new(hub_id.clone());
         self.challenge_signer =
             Box::new(|_ch: &AuthChallenge| Err("本机已解除配对，拒绝签名任何认证挑战".to_owned()));
         self.connection.mark_unpaired(reason);
         self.transport.close();
+        if let Some(cache) = &self.cache_store {
+            let _ = cache.remove(&hub_id);
+        }
     }
 
     /// Takes write outcomes accumulated since the last call.
@@ -574,7 +582,7 @@ impl<T: HubTransport> ClientSession<T> {
 
     /// Persists the G5-isolated cache snapshot if a [`HubCacheStore`] is configured.
     ///
-    /// Never persists after entering any terminal state (`Unpaired` or `Refused`, Round 4 #2).
+    /// N9 / Round 4 #2: never persists after entering any terminal state (`Unpaired` or `Refused`).
     pub fn persist_cache(&self) {
         if self.connection.state().is_terminal() {
             return;

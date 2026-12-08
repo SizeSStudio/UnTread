@@ -12,7 +12,7 @@ use ut_client::app_state::{DesktopAppState, ProjectTab, WaitingFilter};
 use ut_client::blob_spool::UploadWakeup;
 use ut_protocol::api::Decision;
 use ut_protocol::api::types::{
-    ActionId, ApprovalId, ClientOpId, ItemId, LaneId, OutboxId, ProjectId,
+    ActionId, ApprovalId, ClientOpId, DeviceId, ItemId, LaneId, OutboxId, ProjectId,
 };
 
 use crate::ui::controls::pick_directory_async;
@@ -324,5 +324,39 @@ impl AppStore {
 
     pub(crate) fn simulate_seat_restore_primary(self) {
         self.mutate(DesktopAppState::simulate_seat_restore_primary);
+    }
+
+    pub(crate) fn open_pairing(self) {
+        self.mutate(DesktopAppState::open_pairing);
+    }
+
+    pub(crate) fn set_pairing_link_input(self, value: String) {
+        self.mutate(|app| app.set_pairing_link_input(value));
+    }
+
+    pub(crate) fn set_pairing_device_name(self, value: String) {
+        self.mutate(|app| app.set_pairing_device_name(value));
+    }
+
+    pub(crate) fn submit_pairing_link(self) {
+        self.mutate(|app| {
+            let _ = app.submit_pairing_link();
+        });
+    }
+
+    pub(crate) fn generate_pair_invite(self) {
+        self.mutate(DesktopAppState::generate_pair_invite);
+    }
+
+    pub(crate) fn remove_device(self, device: DeviceId) {
+        self.mutate(|app| app.remove_device(device));
+    }
+
+    pub(crate) fn unpair_current_hub(self) {
+        self.mutate(DesktopAppState::unpair_current_hub);
+    }
+
+    pub(crate) fn simulate_wrong_hub_refusal(self) {
+        self.mutate(DesktopAppState::simulate_wrong_hub_refusal);
     }
 }

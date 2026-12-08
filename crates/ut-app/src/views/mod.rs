@@ -1,6 +1,7 @@
 //! Desktop business views (only import from `crate::ui` and `ut_client`, never `nsh_base`).
 
 pub(crate) mod main_chat;
+pub(crate) mod pairing;
 pub(crate) mod project;
 pub(crate) mod seat;
 pub(crate) mod sidebar;
