@@ -57,6 +57,8 @@ jobs:
         run: |
           sudo groupadd -f sbot
           sudo bash deploy/core/test/sbot-deploy.test.sh
+      - name: v0.30 install.sh (dry run under a prefix, throwaway key)
+        run: bash deploy/v030/test/install.test.sh
 
   rust:
     # v0.30 full-stack Rust workspace gate (docs/tech/12-rust-migration.md).

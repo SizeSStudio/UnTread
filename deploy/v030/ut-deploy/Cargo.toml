@@ -1,0 +1,25 @@
+[package]
+name = "ut-deploy"
+description = "Installs a signed prebuilt UnTread server release, switches `current` atomically, rolls back if the hub does not come up (12 §7.2 G1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ut-deploy"
+path = "src/main.rs"
+
+[dependencies]
+# Verify only, so no default features (precomputed tables, zeroize): 3.0.0 is the line that shares sha2 0.11 and
+# curve25519-dalek 5 with the rest of the lock file.
+ed25519-dalek = { version = "=3.0.0", default-features = false }
+hex = "=0.4.3"
+sha2 = "=0.11.3"
+
+[dev-dependencies]
+tempfile = "=3.27.0"

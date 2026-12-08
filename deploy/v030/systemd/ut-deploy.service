@@ -1,0 +1,14 @@
+# managed-by: deploy/v030/install.sh (v0.30; the TS units of the same name lack this line)
+# Install the newest signed release (12 §7.2 G1). Started by ut-deploy.timer, or by hand: systemctl start ut-deploy
+# Runs the deployer from the live release, so ut-deploy updates itself with each release (and rolls back with it).
+[Unit]
+Description=UnTread: install the newest signed server release
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/ut/deploy.env
+ExecStart=/srv/ut/current/ut-deploy --if-new
+TimeoutStartSec=15min
+Nice=10

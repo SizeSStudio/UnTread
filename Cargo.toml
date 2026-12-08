@@ -7,6 +7,8 @@ members = [
     "crates/ut-node",
     "crates/ut-client",
     "crates/ut-app",
+    # Ops tool for the VPS (12 §7.2 G1), not one of the six product crates: std + Ed25519/SHA-256 only.
+    "deploy/v030/ut-deploy",
 ]
 
 [workspace.package]

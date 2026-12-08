@@ -1,0 +1,53 @@
+# managed-by: deploy/v030/install.sh (v0.30; the TS units of the same name lack this line)
+# UnTread hub, v0.30 Rust (12 §9.2 names). Installed by deploy/v030/install.sh; the binary is whatever
+# /srv/ut/current points at, put there by ut-deploy. Same unit name as the TS hub's: never install both (README.md).
+[Unit]
+Description=UnTread hub (v0.30)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# exec: `systemctl start` fails if the binary can't be executed, so ut-deploy rolls back at once.
+Type=exec
+User=ut
+Group=ut
+Environment=UT_HOME=/srv/data/ut-app
+Environment=LANG=C.UTF-8
+Environment=RUST_LOG=info
+WorkingDirectory=/srv/data/ut-app
+# Prints `hub up` once it serves; ut-deploy waits 15 s for that line from this exact start (InvocationID).
+ExecStart=/srv/ut/current/ut-hub
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+KillSignal=SIGTERM
+OOMScoreAdjust=-500
+MemoryHigh=768M
+MemoryMax=1G
+
+# /srv/ut is root:ut 0750 and outside ReadWritePaths: the hub runs its code but can't rewrite it.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/data/ut-app
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+# No MemoryDenyWriteExecute: the hub runs lark-cli (Node, JIT needs W+X pages) as a child (12 §7.1).
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
