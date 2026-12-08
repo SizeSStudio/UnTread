@@ -3,6 +3,8 @@
 //! Runs no model loop: every role is handed to an agent on a node (12 §2). Holds outbound credentials,
 //! `self/` and secrets; agents reach them only through the `untread` MCP (12 §3).
 
+pub mod feishu;
+
 /// Debounce before announcing a task as done, so a tool finishing just before the next turn does not ping.
 pub const TASK_DONE_NOTIFY_DEBOUNCE_MS: u64 = 2_500;
 
