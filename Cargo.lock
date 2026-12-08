@@ -6559,6 +6559,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2 0.11.3",
  "snow",
+ "tempfile",
  "thiserror",
  "zeroize",
 ]
@@ -6571,6 +6572,7 @@ dependencies = [
  "getrandom 0.4.4",
  "serde",
  "serde_yaml_ng",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",

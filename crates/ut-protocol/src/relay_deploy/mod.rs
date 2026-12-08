@@ -181,6 +181,7 @@
 //! 100 KiB/s while peers upload can still lose new sessions to 4408.
 
 pub mod link;
+pub mod spool;
 
 use sha2::{Digest, Sha256};
 
