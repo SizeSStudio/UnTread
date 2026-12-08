@@ -3,11 +3,30 @@
 //! - Peers (devices and nodes) open one WebSocket per session on `/v1/peer/<hub_id>/<channel_id>`;
 //!   every binary message is one [`crate::frame::Envelope`], forwarded verbatim.
 //! - The hub keeps one WebSocket on `/v1/hub` that carries every session of that hub; each message is
-//!   a [`link`] frame tagged with the session's `channel_id`.
+//!   a [`link`] frame tagged with the session's `channel_id` (ordering, sync and credit rules there).
 //! - `hub_id` is derived from the hub's Noise static public key (the key in the pairing code), so a
 //!   relay can only route a peer to the hub it asked for, and Noise NK proves it end to end (12 §7.2 G5).
 //!
 //! The relay never sees keys or plaintext; it only checks envelope headers and its own limits.
+//!
+//! # Connecting a peer (node, desktop, Android)
+//!
+//! 1. `hub_id = derive_hub_id(&hub_static_pub)` from the pairing code; key caches by it.
+//! 2. Pick a random [`ChannelId`] per Noise session; dial `wss://<relay><peer_path(&hub_id, cid)>`.
+//! 3. Keep the [`HEADER_RESUME`] value from the upgrade response. After a drop, redial the same path
+//!    with that header: the same token back means the session (and its Noise state) continues; a
+//!    different token means the relay started a new session, so run the handshake again.
+//! 4. Send Noise message 1 as the only frame (≤ [`MAX_FIRST_FRAME_BYTES`]) and wait for message 2;
+//!    the relay holds anything else until the hub has answered.
+//! 5. Close codes in [`close`]: `SESSION_GONE` → new channel and handshake; `REPLACED` → another
+//!    connection holds the session, don't fight it; `HUB_OFFLINE`/`TRY_AGAIN`/`SLOW`/`IDLE` → back
+//!    off and retry (resume while the token is valid).
+//!
+//! # Connecting the hub
+//!
+//! Dial `wss://<relay>/v1/hub` with [`HEADER_HUB_ID`] and `Authorization: Bearer <relay token>`,
+//! then follow [`link`]: reset every [`link::SendWindow`] on registration, rebuild the session table
+//! from the sync up to `Synced`, and spend one credit per `Data`.
 
 pub mod link;
 
@@ -26,7 +45,8 @@ pub const HEALTH_PATH: &str = "/healthz";
 
 /// Header the hub sends on `/v1/hub` naming the `hub_id` it registers.
 pub const HEADER_HUB_ID: &str = "x-ut-hub-id";
-/// Upgrade response header carrying a session's resume token; peers echo it on reconnect.
+/// Upgrade response header carrying a session's resume token (32 lowercase hex); peers echo it on
+/// the request when reconnecting the same `channel_id`.
 pub const HEADER_RESUME: &str = "x-ut-resume";
 /// Set by a reverse proxy on loopback; only trusted when the TCP peer is loopback.
 pub const HEADER_REAL_IP: &str = "x-real-ip";
@@ -37,6 +57,9 @@ pub const HUB_ID_CONTEXT: &[u8] = b"ut-hub-id/1";
 pub const HUB_ID_BYTES: usize = 16;
 /// Resume token length in raw bytes (hex on the wire).
 pub const RESUME_TOKEN_BYTES: usize = 16;
+/// Largest envelope a peer may send before the hub's first reply (Noise message 1 plus slack);
+/// later frames wait until the hub answers, so an unanswered session can't push data.
+pub const MAX_FIRST_FRAME_BYTES: usize = 4096;
 
 /// WebSocket close codes the relay sends to peers. Hub-chosen codes pass through when they are
 /// `1000` or `4000..=4999` (see [`sanitize_close`]).
@@ -61,6 +84,10 @@ pub mod close {
     pub const UNSUPPORTED: u16 = 1003;
     /// Normal end of a session.
     pub const NORMAL: u16 = 1000;
+    /// The session a resume token named is gone; handshake again on a new channel.
+    pub const SESSION_GONE: u16 = 4411;
+    /// Per-hub session cap reached; try later.
+    pub const TRY_AGAIN: u16 = 1013;
 }
 
 /// Longest close reason the relay forwards (WebSocket allows 123 bytes; keep logs short).

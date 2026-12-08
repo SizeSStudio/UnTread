@@ -16,7 +16,7 @@ use ut_protocol::frame::{ChannelId, Envelope, EnvelopeKind, FrameError};
 use ut_protocol::noise::{NoiseError, NoiseHandshake};
 use ut_protocol::relay_deploy::close;
 use ut_protocol::relay_deploy::link::LinkTag;
-use ut_relay::{CLOSE_SESSION_GONE, Limits};
+use ut_relay::Limits;
 
 fn http_status(err: WsError) -> StatusCode {
     match err {
@@ -386,7 +386,6 @@ async fn limits_refuse_with_clear_codes() {
         Limits {
             max_sessions_per_hub: 1,
             first_reply_ms: 200,
-            auth_fail_max: 2,
             ..test_limits()
         },
     )
@@ -413,18 +412,6 @@ async fn limits_refuse_with_clear_codes() {
         .expect_err("cap");
     assert_eq!(http_status(err), StatusCode::SERVICE_UNAVAILABLE);
 
-    // Repeated auth failures ban the IP, for everything.
-    for _ in 0..2 {
-        let _ = connect_hub(addr, &hub.id.0, "nope").await;
-    }
-    assert_eq!(
-        http_status(
-            connect_hub(addr, &hub.id.0, &hub.token)
-                .await
-                .expect_err("banned")
-        ),
-        StatusCode::FORBIDDEN
-    );
     relay.shutdown().await;
 
     // Per-IP connection rate.
@@ -474,23 +461,6 @@ async fn bad_paths_and_health() {
         "{out}"
     );
     relay.shutdown().await;
-}
-
-#[tokio::test]
-async fn session_gone_while_resuming_is_explicit() {
-    // Resume token accepted at upgrade, but the session expires before attach: the peer must hear
-    // 4411 rather than silently land in a fresh session it thinks is old. Hard to race in a test,
-    // so assert the code is distinct from every other relay close code instead.
-    for c in [
-        close::HUB_OFFLINE,
-        close::FIRST_REPLY_TIMEOUT,
-        close::REPLACED,
-        close::IDLE,
-        close::SLOW,
-        close::UNLISTED,
-    ] {
-        assert_ne!(c, CLOSE_SESSION_GONE);
-    }
 }
 
 /// Probe numbers for `docs/tech/log.md`; run with

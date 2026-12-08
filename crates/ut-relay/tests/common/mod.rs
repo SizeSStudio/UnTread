@@ -18,7 +18,8 @@ use ut_protocol::frame::{ChannelId, Envelope, EnvelopeKind, SecureChannel};
 use ut_protocol::noise::{NoiseHandshake, StaticKeypair};
 use ut_protocol::relay_deploy::link::{self, LinkFrame, LinkTag, MAX_LINK_FRAME_BYTES};
 use ut_protocol::relay_deploy::{
-    HEADER_HUB_ID, HEADER_RESUME, HUB_PATH, derive_hub_id, peer_path, relay_token_digest,
+    HEADER_HUB_ID, HEADER_REAL_IP, HEADER_RESUME, HUB_PATH, derive_hub_id, peer_path,
+    relay_token_digest,
 };
 use ut_relay::{HubEntry, Limits, RelayConfig, RelayHandle, RelayServer};
 
@@ -78,6 +79,16 @@ fn ws_config() -> WebSocketConfig {
 
 /// Registers `hub` on the relay at `addr` (pass a tap proxy address to capture traffic).
 pub async fn connect_hub(addr: SocketAddr, hub_id: &str, token: &str) -> Result<Ws, WsError> {
+    connect_hub_from(addr, hub_id, token, None).await
+}
+
+/// Like [`connect_hub`], claiming to come from `real_ip` through a loopback proxy.
+pub async fn connect_hub_from(
+    addr: SocketAddr,
+    hub_id: &str,
+    token: &str,
+    real_ip: Option<&str>,
+) -> Result<Ws, WsError> {
     let mut req = format!("ws://{addr}{HUB_PATH}")
         .into_client_request()
         .expect("request");
@@ -87,6 +98,10 @@ pub async fn connect_hub(addr: SocketAddr, hub_id: &str, token: &str) -> Result<
         "authorization",
         HeaderValue::from_str(&format!("Bearer {token}")).expect("hdr"),
     );
+    if let Some(ip) = real_ip {
+        req.headers_mut()
+            .insert(HEADER_REAL_IP, HeaderValue::from_str(ip).expect("hdr"));
+    }
     let tcp = TcpStream::connect(addr).await.expect("tcp");
     tcp.set_nodelay(true).expect("nodelay");
     let (ws, _) = tokio_tungstenite::client_async_with_config(req, tcp, Some(ws_config())).await?;
@@ -139,8 +154,8 @@ pub async fn next_msg(ws: &mut Ws) -> Got {
     }
 }
 
-/// Next link frame on a hub socket as `(tag, channel, body)`.
-pub async fn hub_next(ws: &mut Ws) -> (LinkTag, ChannelId, Vec<u8>) {
+/// Next link frame on a hub socket as `(tag, channel, body)`, including `Credit` and `Synced`.
+pub async fn hub_next_raw(ws: &mut Ws) -> (LinkTag, ChannelId, Vec<u8>) {
     match next_msg(ws).await {
         Got::Binary(b) => {
             let f = LinkFrame::parse(&b).expect("valid link frame");
@@ -148,6 +163,24 @@ pub async fn hub_next(ws: &mut Ws) -> (LinkTag, ChannelId, Vec<u8>) {
         }
         Got::Closed(code) => panic!("hub link closed unexpectedly: {code:?}"),
     }
+}
+
+/// Next session frame on a hub socket; skips `Credit` and `Synced` (the fake hub sends well
+/// within the window unless a test tracks credit itself with [`hub_next_raw`]).
+pub async fn hub_next(ws: &mut Ws) -> (LinkTag, ChannelId, Vec<u8>) {
+    loop {
+        let f = hub_next_raw(ws).await;
+        if !matches!(f.0, LinkTag::Credit | LinkTag::Synced) {
+            return f;
+        }
+    }
+}
+
+/// Sends one link frame as-is.
+pub async fn hub_send_raw(ws: &mut Ws, frame: Vec<u8>) {
+    ws.send(Message::Binary(frame.into()))
+        .await
+        .expect("hub send");
 }
 
 pub async fn hub_expect(ws: &mut Ws, tag: LinkTag, cid: ChannelId) -> Vec<u8> {

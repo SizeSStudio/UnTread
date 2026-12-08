@@ -58,9 +58,10 @@ pub struct Limits {
     /// Peer → hub bytes per session, sustained and burst.
     pub session_bytes_per_s: u64,
     pub session_burst_bytes: u64,
-    /// Frames queued towards one peer before it counts as slow (≈ 64 KiB each).
+    /// Frames queued towards one peer (≈ 64 KiB each); also the hub's credit window per session.
     pub peer_queue_frames: usize,
     /// Data frames queued towards one hub link; full = peers pause (backpressure, no buffering).
+    /// Lifecycle frames queue behind these, so this also bounds how late a hub hears `Open`.
     pub hub_queue_frames: usize,
 }
 
@@ -82,7 +83,7 @@ impl Default for Limits {
             session_bytes_per_s: 4_000_000,
             session_burst_bytes: 16_000_000,
             peer_queue_frames: 256,
-            hub_queue_frames: 1024,
+            hub_queue_frames: 256,
         }
     }
 }
@@ -128,6 +129,10 @@ impl Limits {
     }
     pub(crate) const fn ping(&self) -> Duration {
         Duration::from_secs(self.ping_s)
+    }
+    /// Two ping periods: longest a socket may stay silent, or take to accept one write.
+    pub(crate) const fn idle(&self) -> Duration {
+        Duration::from_secs(self.ping_s.saturating_mul(2))
     }
     pub(crate) const fn handshake_timeout(&self) -> Duration {
         Duration::from_millis(self.handshake_timeout_ms)
