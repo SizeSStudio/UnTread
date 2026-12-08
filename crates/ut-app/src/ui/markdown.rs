@@ -17,9 +17,9 @@ fn chat_parts() -> TextViewParts {
         }
     };
     TextViewParts::new()
-        .part(P::Heading1, heading(19.0, 26.0))
-        .part(P::Heading2, heading(16.0, 22.0))
-        .part(P::Heading3, heading(15.0, 21.0))
+        .part(P::Heading1, heading(22.0, 30.0))
+        .part(P::Heading2, heading(18.0, 26.0))
+        .part(P::Heading3, heading(16.0, 23.0))
         .part(P::Code, |s| {
             s.bg(move || theme().muted)
                 .px_1()
@@ -48,8 +48,8 @@ fn single_text_view(
         .selectable(true)
         .code_block_scrollbar(false)
         .gap_2()
-        .text_size(px(14.0))
-        .line_height(px(21.0))
+        .text_size(px(15.5))
+        .line_height(px(24.0))
         .text_color(move || theme().foreground)
 }
 

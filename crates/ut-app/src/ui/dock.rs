@@ -9,21 +9,17 @@ use nsh_base::{
 };
 use nsh_core::prelude::*;
 
-/// Panel key for the left project & thread sidebar.
+/// Panel key for the left global & project navigation rail.
 pub const PANEL_SIDEBAR: &str = "sidebar";
-/// Panel key for the active thread conversation & composer.
-pub const PANEL_THREAD: &str = "thread";
-/// Panel key for the code diff view.
-pub const PANEL_DIFF: &str = "diff";
+/// Panel key for the primary workbench / main chat / waiting / seat content.
+pub const PANEL_MAIN: &str = "main";
 
 /// Builds the initial workbench dock layout where every `DockNode` carries a stable `NodeId`
 /// (enforced by converting `DockLayout` via `PaneTree::from_layout`).
 pub fn initial_workbench_layout() -> DockAreaLayout {
-    let center = DockLayout::h_split()
-        .child(DockLayout::tabs().panel(PANEL_THREAD), Some(px(540.0)))
-        .child(DockLayout::tabs().panel(PANEL_DIFF), None);
+    let center = DockLayout::tabs().panel(PANEL_MAIN);
     let mut left = DockRegion::new(DockLayout::tabs().panel(PANEL_SIDEBAR));
-    left.size = Some(px(250.0));
+    left.size = Some(px(270.0));
     left.open = Some(true);
     left.collapsible = Some(true);
 
@@ -61,9 +57,8 @@ pub fn all_dock_nodes_have_stable_ids(layout: &DockAreaLayout) -> bool {
 
 fn tab_label(panel: &str) -> &'static str {
     match panel {
-        PANEL_SIDEBAR => "项目与线程",
-        PANEL_THREAD => "线程",
-        PANEL_DIFF => "Diff 变更",
+        PANEL_SIDEBAR => "导航",
+        PANEL_MAIN => "工作台",
         _ => "面板",
     }
 }

@@ -1,0 +1,191 @@
+//! Reactive `Copy` store handle bridging `ut_client::app_state::DesktopAppState` into nsh views.
+//!
+//! Stores `DesktopAppState` inside `nsh_core::Stored` (zero full-state cloning and compatible with
+//! non-`Clone` live network transports) paired with a monotonic revision `Signal<u64>` for tracking.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+use nsh_core::prelude::*;
+use ut_client::app_state::{DesktopAppState, ProjectTab};
+use ut_client::blob_spool::UploadWakeup;
+use ut_protocol::api::types::{ActionId, LaneId, ProjectId};
+
+use crate::ui::controls::pick_directory_async;
+
+/// Yields once to the UI event loop between bounded upload chunk batches.
+#[derive(Default)]
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+/// Reactive handle to [`DesktopAppState`] (`Copy` so event closures capture it freely).
+#[derive(Clone, Copy)]
+pub(crate) struct AppStore {
+    pub owner: Owner,
+    inner: Stored<DesktopAppState>,
+    rev: Signal<u64>,
+}
+
+impl AppStore {
+    pub(crate) fn new_demo() -> Self {
+        Self {
+            owner: Owner::current(),
+            inner: stored(DesktopAppState::new_connected_demo()),
+            rev: signal(0),
+        }
+    }
+
+    /// Reads state reactively (tracks `rev` so `computed` / UI closures re-run on mutations).
+    pub(crate) fn read<R>(self, f: impl FnOnce(&DesktopAppState) -> R) -> R {
+        let _ = self.rev.get();
+        self.inner.with(|app| f(app))
+    }
+
+    /// Reads state without subscribing to reactive updates (safe inside event handlers).
+    pub(crate) fn read_untracked<R>(self, f: impl FnOnce(&DesktopAppState) -> R) -> R {
+        self.inner.with(|app| f(app))
+    }
+
+    /// Mutates state in place and notifies all reactive subscribers.
+    pub(crate) fn mutate<R>(self, f: impl FnOnce(&mut DesktopAppState) -> R) -> R {
+        let result = self.inner.with(f);
+        self.rev.update(|v| *v = v.wrapping_add(1));
+        result
+    }
+
+    pub(crate) fn open_main_chat(self) {
+        self.mutate(DesktopAppState::open_main_chat);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn poll_events(self) {
+        self.mutate(|app| {
+            let _ = app.poll_events();
+        });
+    }
+
+    pub(crate) fn open_waiting(self) {
+        self.mutate(DesktopAppState::open_waiting);
+    }
+
+    pub(crate) fn open_seat(self) {
+        self.mutate(DesktopAppState::open_seat);
+    }
+
+    pub(crate) fn open_project(self, project_id: ProjectId, tab: ProjectTab) {
+        self.mutate(|app| app.open_project(project_id, tab));
+    }
+
+    pub(crate) fn select_project_tab(self, tab: ProjectTab) {
+        self.mutate(|app| app.select_project_tab(tab));
+    }
+
+    pub(crate) fn select_thread(self, lane: LaneId) {
+        self.mutate(|app| app.select_thread(lane));
+    }
+
+    pub(crate) fn create_project_thread(self) {
+        self.mutate(|app| {
+            let count = app.active_project_id().map_or(1, |pid| {
+                app.session.store.threads_for_project(&pid).len() + 1
+            });
+            let _ = app.create_thread_in_active_project(Some(format!("新线程 #{count}")));
+        });
+    }
+
+    fn drive_upload_pump(self, initial_wakeup: Option<UploadWakeup>) {
+        if initial_wakeup.is_none() && !self.read_untracked(DesktopAppState::has_active_uploads) {
+            return;
+        }
+        self.owner.run(|| {
+            spawn(async move {
+                let mut pending_wake = initial_wakeup;
+                loop {
+                    if let Some(wake) = pending_wake.take() {
+                        wake.wait().await;
+                    } else {
+                        YieldOnce::default().await;
+                    }
+                    let (progressed, has_active, next_wake) = self.mutate(|app| {
+                        let progressed = app.poll_events();
+                        (
+                            progressed,
+                            app.has_active_uploads(),
+                            app.active_upload_wakeup(),
+                        )
+                    });
+                    if !has_active {
+                        break;
+                    }
+                    if next_wake.is_some() {
+                        pending_wake = next_wake;
+                    } else if !progressed {
+                        break;
+                    }
+                }
+            });
+        });
+    }
+
+    pub(crate) fn submit_composer(self) {
+        let wakeup = self.mutate(|app| {
+            let _ = app.submit_composer();
+            app.active_upload_wakeup()
+        });
+        self.drive_upload_pump(wakeup);
+    }
+
+    pub(crate) fn retry_failed_unsent(self, lane: LaneId, entry_id: u64) {
+        let wakeup = self.mutate(|app| {
+            let _ = app.retry_failed_unsent(&lane, entry_id);
+            app.active_upload_wakeup()
+        });
+        self.drive_upload_pump(wakeup);
+    }
+
+    pub(crate) fn discard_failed_unsent(self, lane: LaneId, entry_id: u64) {
+        self.mutate(|app| {
+            let _ = app.discard_failed_unsent(&lane, entry_id);
+        });
+    }
+
+    pub(crate) fn trigger_patrol(self, project_id: ProjectId) {
+        self.mutate(|app| app.trigger_patrol(project_id));
+    }
+
+    pub(crate) fn request_action(self, project_id: ProjectId, action_id: ActionId) {
+        self.mutate(|app| app.request_action(project_id, action_id));
+    }
+
+    pub(crate) fn confirm_pending_action(self) {
+        self.mutate(DesktopAppState::confirm_pending_action);
+    }
+
+    pub(crate) fn cancel_pending_action(self) {
+        self.mutate(DesktopAppState::cancel_pending_action);
+    }
+
+    pub(crate) fn pick_and_add_project(self) {
+        self.owner.run(|| {
+            pick_directory_async("添加项目目录", move |dir| {
+                self.mutate(|app| {
+                    let _ = app.add_project_directory(dir);
+                });
+            });
+        });
+    }
+}

@@ -2,6 +2,8 @@
 //!
 //! All data here is fictitious: no real Feishu IDs, hostnames, emails, or personal records.
 
+use std::path::PathBuf;
+
 /// Display layout mode for the diff panel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum DiffViewMode {
@@ -17,13 +19,16 @@ pub enum MessageRole {
     Agent,
 }
 
-/// Metadata for a pasted screenshot or attached file in the composer or a message.
+/// Metadata (and raw bytes or local file path for G3 streaming upload) of an attachment in the composer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttachmentMeta {
     pub id: u64,
     pub name: String,
     pub mime: String,
     pub size_bytes: u64,
+    pub bytes: Vec<u8>,
+    /// Optional local file path streamed off the UI thread (G3) without loading full file into RAM.
+    pub path: Option<PathBuf>,
 }
 
 impl AttachmentMeta {
@@ -111,15 +116,49 @@ impl ComposerState {
         };
     }
 
-    /// Attaches a pasted screenshot or file (e.g. from `⌘V` `PasteEvent`).
+    /// Attaches a pasted screenshot or file (metadata only, e.g. legacy P1 probe).
     pub fn add_attachment(&mut self, name: String, mime: String, size_bytes: u64) -> u64 {
+        self.add_attachment_with_bytes(name, mime, size_bytes, Vec::new())
+    }
+
+    /// Attaches a pasted screenshot or file carrying its raw payload bytes for `BlobPut` upload.
+    pub fn add_attachment_with_bytes(
+        &mut self,
+        name: String,
+        mime: String,
+        size_bytes: u64,
+        bytes: Vec<u8>,
+    ) -> u64 {
         self.next_attachment_id += 1;
         let id = self.next_attachment_id;
+        let effective_size = if size_bytes > 0 {
+            size_bytes
+        } else {
+            bytes.len() as u64
+        };
+        self.attachments.push(AttachmentMeta {
+            id,
+            name,
+            mime,
+            size_bytes: effective_size,
+            bytes,
+            path: None,
+        });
+        id
+    }
+
+    /// Attaches a local file by path for G3 off-UI-thread streaming upload (never loads bytes into RAM here).
+    pub fn add_attachment_from_path(&mut self, name: String, mime: String, path: PathBuf) -> u64 {
+        self.next_attachment_id += 1;
+        let id = self.next_attachment_id;
+        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         self.attachments.push(AttachmentMeta {
             id,
             name,
             mime,
             size_bytes,
+            bytes: Vec::new(),
+            path: Some(path),
         });
         id
     }
