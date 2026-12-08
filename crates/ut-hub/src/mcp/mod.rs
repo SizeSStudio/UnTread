@@ -1,6 +1,7 @@
 //! Hub-side `untread` MCP service (`rmcp`), bridge token auth, capability matrix, and redaction
 //! (`docs/tech/12-rust-migration.md` §3.1, §3.2, §3.3).
 
+mod outbound;
 pub mod outbox;
 pub mod policy;
 pub mod redact;
@@ -8,19 +9,19 @@ pub mod server;
 pub mod token;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use outbox::{
     EnqueueOutboxRequest, EnqueueOutboxResult, OutboxPort, OutboxPortError, StubOutboxPort,
 };
 pub use policy::{
-    SUMMARY_MAX_CHARS, SUMMARY_MAX_LINES, ToolAccess, ToolId, allowed_memory_visibilities,
-    cap_self_summary, evaluate_tool, is_private_memory_path, normalize_rel_path,
-    record_self_access,
+    SUMMARY_MAX_CHARS, ToolAccess, ToolId, allowed_memory_visibilities, audit_self_access,
+    evaluate_tool, fold_path, is_birth_profile_path, is_private_memory_path, memory_visibility,
+    normalize_rel_path, record_self_access, scoped_summary,
 };
 pub use redact::{REDACTED_MASK, SecretRegistry, redact_patterns};
 pub use server::{UntreadMcp, UntreadMcpSession};
 pub use token::{
-    DEFAULT_TOKEN_TTL_MS, IssueTokenRequest, RevokeReason, TokenAuthority, TokenError, TokenSigner,
-    VerifiedRun,
+    BRIDGE_KEY_REL_PATH, DEFAULT_TOKEN_MAX_TTL_MS, IssueTokenRequest, RevokeReason, TokenAuthority,
+    TokenError, TokenSigner, VerifiedRun,
 };

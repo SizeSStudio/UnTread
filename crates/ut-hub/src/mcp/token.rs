@@ -11,10 +11,18 @@
 //!   never stored in SQLite, logged, or echoed back in MCP responses/errors.
 //! - `bridge_tokens` stores only `sha256(token)` plus the frozen `(lane, run_id, origin_kind,
 //!   venue, self_scope, epoch, attempt, node_id, expires_at)` claims.
-//! - Verification checks HMAC-SHA256 in constant time, expiry, revocation, and exact agreement
-//!   between signed claims and the `bridge_tokens` row.
+//! - Verification checks HMAC-SHA256 in constant time, revocation, exact agreement between signed
+//!   claims and the `bridge_tokens` row, and that the run is still live (※ review #7, #8): the
+//!   `runs` row is `starting`/`running` with the same lane/attempt/origin/node, and a seat-lane
+//!   token's epoch is still the seat's. A run that ends or a seat that moves kills its token at once;
+//!   a live run keeps it however long it takes. [`DEFAULT_TOKEN_MAX_TTL_MS`] is only a backstop.
+//! - The HMAC key lives in `$UT_HOME/keys/bridge.key` (0600, created once), so a hub restart does
+//!   not invalidate tokens of runs still going (※ review #9). It is not derived from the Noise
+//!   `hub.key`, so rotating one never touches the other.
 
 use std::fmt;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -24,8 +32,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use ut_protocol::api::policy::{self, Venue};
 use ut_protocol::api::types::{
-    Attempt, DeviceId, Epoch, LaneId, OriginKind, RunId, SecretToken, SelfScope, TsMs,
+    Attempt, DeviceId, Domain, Epoch, LaneId, OriginKind, RunId, SecretToken, SelfScope, TsMs,
 };
+use ut_protocol::api::views::ThreadKind;
 use ut_protocol::node::BridgeGrant;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -36,8 +45,12 @@ type HmacSha256 = Hmac<Sha256>;
 const TOKEN_PREFIX: &str = "ut1";
 const HMAC_DOMAIN: &[u8] = b"ut-bridge-token/v1:";
 
-/// Default bridge token lifetime (1 hour). Long runs can be refreshed only by starting a new run.
-pub const DEFAULT_TOKEN_TTL_MS: i64 = 60 * 60 * 1000;
+/// Backstop lifetime (24 h, configurable via [`TokenAuthority::with_max_ttl`]). The real lifetime is
+/// the run's: verification fails the moment the run ends or the seat epoch moves (※ review #7, #8).
+pub const DEFAULT_TOKEN_MAX_TTL_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// `$UT_HOME/keys/bridge.key`, relative to `$UT_HOME`.
+pub const BRIDGE_KEY_REL_PATH: &str = "keys/bridge.key";
 
 /// Errors returned while issuing, verifying, or revoking bridge tokens.
 /// Never carries the raw token value.
@@ -55,6 +68,16 @@ pub enum TokenError {
     Revoked(String),
     #[error("bridge token claims mismatch")]
     ClaimsMismatch,
+    #[error("run is not active")]
+    RunNotActive,
+    #[error("seat epoch changed")]
+    EpochChanged,
+    #[error("run does not match the token request ({0})")]
+    RunMismatch(&'static str),
+    #[error("lane not found")]
+    LaneUnknown,
+    #[error("bridge key: {0}")]
+    Key(String),
     #[error("randomness unavailable: {0}")]
     Random(String),
     #[error("store: {0}")]
@@ -81,9 +104,59 @@ impl TokenSigner {
         Ok(Self { key })
     }
 
-    /// Creates a signer from an existing 32-byte secret key (e.g. derived from `hub.key`).
+    /// Creates a signer from an existing 32-byte secret key (tests; production uses
+    /// [`TokenSigner::load_or_create`]).
     pub fn from_key(key: [u8; 32]) -> Self {
         Self { key }
+    }
+
+    /// `$UT_HOME/keys/bridge.key` under `ut_home`.
+    pub fn key_path(ut_home: &Path) -> PathBuf {
+        ut_home.join(BRIDGE_KEY_REL_PATH)
+    }
+
+    /// Reads the 32-byte key at `path`, or creates it (0600, parent 0700) from the OS CSPRNG on first
+    /// start. Never logs or prints the key. Refuses a key file of the wrong length rather than
+    /// silently replacing it (that would kill every live run's token).
+    pub fn load_or_create(path: &Path) -> Result<Self, TokenError> {
+        let key_err = |what: &str, e: std::io::Error| TokenError::Key(format!("{what}: {e}"));
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| key_err("create key dir", e))?;
+            restrict_mode(parent, 0o700).map_err(|e| key_err("chmod key dir", e))?;
+        }
+        let mut key = [0u8; 32];
+        match open_new_private(path) {
+            Ok(mut f) => {
+                getrandom::fill(&mut key).map_err(|e| TokenError::Random(e.to_string()))?;
+                let written = f.write_all(&key).and_then(|()| f.sync_all());
+                if let Err(e) = written {
+                    key.zeroize();
+                    // Do not leave a short key behind for the next start to trip over.
+                    let _ = std::fs::remove_file(path);
+                    return Err(key_err("write key", e));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                restrict_mode(path, 0o600).map_err(|e| key_err("chmod key", e))?;
+                let mut f = std::fs::File::open(path).map_err(|e| key_err("open key", e))?;
+                let mut buf = Vec::with_capacity(33);
+                Read::by_ref(&mut f)
+                    .take(33)
+                    .read_to_end(&mut buf)
+                    .map_err(|e| key_err("read key", e))?;
+                if buf.len() != key.len() {
+                    buf.zeroize();
+                    return Err(TokenError::Key(format!(
+                        "{} is not 32 bytes; refusing to replace it",
+                        path.display()
+                    )));
+                }
+                key.copy_from_slice(&buf);
+                buf.zeroize();
+            }
+            Err(e) => return Err(key_err("create key", e)),
+        }
+        Ok(Self { key })
     }
 
     fn sign(&self, payload_bytes: &[u8]) -> [u8; 32] {
@@ -103,17 +176,20 @@ impl TokenSigner {
     }
 }
 
-/// Parameters required to mint a run-bound bridge token.
+/// Parameters required to mint a run-bound bridge token. Every field is checked against the
+/// `runs` / `lanes` rows at issue time; the venue is computed from the lane
+/// ([`policy::venue_for_lane`], review #14), never taken from the caller.
 #[derive(Debug, Clone)]
 pub struct IssueTokenRequest {
     pub lane: LaneId,
     pub run_id: RunId,
     pub origin_kind: OriginKind,
-    pub venue: Venue,
+    /// If the caller already computed one (e.g. `RunStart`), it must equal the lane's.
+    pub venue: Option<Venue>,
     pub epoch: Option<Epoch>,
     pub attempt: Attempt,
     pub node_id: DeviceId,
-    /// Optional explicit TTL in ms; defaults to [`DEFAULT_TOKEN_TTL_MS`].
+    /// Optional backstop lifetime in ms, capped at the authority's max.
     pub ttl_ms: Option<i64>,
 }
 
@@ -176,6 +252,7 @@ struct WireClaims {
 pub struct TokenAuthority {
     store: Store,
     signer: Arc<TokenSigner>,
+    max_ttl_ms: i64,
 }
 
 impl fmt::Debug for TokenAuthority {
@@ -183,6 +260,7 @@ impl fmt::Debug for TokenAuthority {
         f.debug_struct("TokenAuthority")
             .field("store", &self.store)
             .field("signer", &self.signer)
+            .field("max_ttl_ms", &self.max_ttl_ms)
             .finish()
     }
 }
@@ -192,14 +270,75 @@ impl TokenAuthority {
         Self {
             store,
             signer: Arc::new(signer),
+            max_ttl_ms: DEFAULT_TOKEN_MAX_TTL_MS,
         }
     }
 
-    /// Mints a new bridge token for a single run, computing and freezing `self_scope` via
-    /// [`policy::self_scope`]. Persists only `sha256(token)` in `bridge_tokens`.
+    /// Overrides the backstop lifetime (config). Live-run checks still apply on every call.
+    pub fn with_max_ttl(mut self, max_ttl_ms: i64) -> Self {
+        self.max_ttl_ms = max_ttl_ms.max(1_000);
+        self
+    }
+
+    /// Mints a new bridge token for a single run, computing and freezing the venue (from the lane)
+    /// and `self_scope` (via [`policy::self_scope`]). Persists only `sha256(token)`.
+    ///
+    /// The run must already be claimed (`runs` row `starting`/`running`) with the same lane, origin,
+    /// attempt and epoch; its `node_id`, if set, must be `req.node_id`.
     pub async fn issue(&self, req: IssueTokenRequest) -> Result<BridgeGrant, TokenError> {
-        let ttl_ms = req.ttl_ms.unwrap_or(DEFAULT_TOKEN_TTL_MS).max(1_000);
-        let scope = policy::self_scope(req.origin_kind, req.venue);
+        let ttl_ms = req
+            .ttl_ms
+            .unwrap_or(self.max_ttl_ms)
+            .clamp(1_000, self.max_ttl_ms);
+
+        let facts = {
+            let lane = req.lane.0.clone();
+            let run = req.run_id.0.clone();
+            self.store
+                .read(move |conn| {
+                    let lane_row: Option<(String, String)> = conn
+                        .query_row(
+                            "SELECT kind, domain FROM lanes WHERE id = ?1",
+                            params![lane],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()
+                        .map_err(StoreError::from)?;
+                    let run_row = load_run(conn, &run)?;
+                    Ok::<_, TokenError>((lane_row, run_row))
+                })
+                .await?
+        };
+        let (Some((kind_s, domain_s)), run_row) = facts else {
+            return Err(TokenError::LaneUnknown);
+        };
+        let kind: ThreadKind = parse_snake(&kind_s).ok_or(TokenError::LaneUnknown)?;
+        let domain: Domain = parse_snake(&domain_s).ok_or(TokenError::LaneUnknown)?;
+        let venue = policy::venue_for_lane(&req.lane, kind, domain);
+        if req.venue.is_some_and(|v| v != venue) {
+            return Err(TokenError::RunMismatch("venue"));
+        }
+        let run = run_row.ok_or(TokenError::RunNotActive)?;
+        if !run.active() {
+            return Err(TokenError::RunNotActive);
+        }
+        if run.lane != req.lane.0 {
+            return Err(TokenError::RunMismatch("lane"));
+        }
+        if run.origin_kind != origin_to_str(req.origin_kind) {
+            return Err(TokenError::RunMismatch("origin"));
+        }
+        if run.attempt != req.attempt {
+            return Err(TokenError::RunMismatch("attempt"));
+        }
+        if run.epoch != req.epoch {
+            return Err(TokenError::RunMismatch("epoch"));
+        }
+        if run.node_id.as_ref().is_some_and(|n| *n != req.node_id.0) {
+            return Err(TokenError::RunMismatch("node"));
+        }
+
+        let scope = policy::self_scope(req.origin_kind, venue);
 
         let mut jti_bytes = [0u8; 16];
         getrandom::fill(&mut jti_bytes).map_err(|e| TokenError::Random(e.to_string()))?;
@@ -214,7 +353,7 @@ impl TokenAuthority {
             lane: req.lane.0.clone(),
             run: req.run_id.0.clone(),
             source: origin_to_str(req.origin_kind).to_owned(),
-            venue: venue_to_str(req.venue).to_owned(),
+            venue: venue_to_str(venue).to_owned(),
             self_scope: scope_to_str(scope).to_owned(),
             epoch: req.epoch,
             attempt: req.attempt,
@@ -236,7 +375,7 @@ impl TokenAuthority {
         let lane = req.lane.0;
         let run_id = req.run_id.0;
         let origin_s = origin_to_str(req.origin_kind).to_owned();
-        let venue_s = venue_to_str(req.venue).to_owned();
+        let venue_s = venue_to_str(venue).to_owned();
         let scope_s = scope_to_str(scope).to_owned();
         let epoch_i64 = req.epoch.map(|e| e as i64);
         let attempt_i64 = i64::from(req.attempt);
@@ -271,7 +410,8 @@ impl TokenAuthority {
         Ok(BridgeGrant { token, expires_at })
     }
 
-    /// Verifies signature, expiry, revocation status, and DB binding for `token`.
+    /// Verifies signature, backstop expiry, revocation, DB binding, and that the run is still live
+    /// (run active with matching lane/attempt/origin/node; seat-lane epoch unchanged).
     /// Passing `now_override_ms = Some(ts)` is supported for deterministic expiry tests.
     pub async fn verify(
         &self,
@@ -310,7 +450,8 @@ impl TokenAuthority {
         }
 
         let token_hash = sha256_hex(trimmed.as_bytes());
-        let row = self
+        let run_key = claims.run.clone();
+        let (row, run_row, seat_epoch) = self
             .store
             .read(move |conn| {
                 let rec = conn
@@ -340,7 +481,15 @@ impl TokenAuthority {
                     )
                     .optional()
                     .map_err(StoreError::from)?;
-                Ok::<_, TokenError>(rec)
+                let run_row = load_run(conn, &run_key)?;
+                let seat_epoch: Option<u64> = conn
+                    .query_row("SELECT epoch FROM seat WHERE role = 'main'", [], |r| {
+                        r.get::<_, i64>(0)
+                    })
+                    .optional()
+                    .map_err(StoreError::from)?
+                    .map(|e| e as u64);
+                Ok::<_, TokenError>((rec, run_row, seat_epoch))
             })
             .await?;
 
@@ -375,6 +524,25 @@ impl TokenAuthority {
         // Never trust a wider scope than policy allows even if a DB row were hand-edited.
         if self_scope != policy::self_scope(origin_kind, venue) {
             return Err(TokenError::ClaimsMismatch);
+        }
+
+        // The token lives exactly as long as its run (※ review #7, #8).
+        let run = run_row.ok_or(TokenError::RunNotActive)?;
+        if !run.active() {
+            return Err(TokenError::RunNotActive);
+        }
+        if run.lane != row.lane
+            || run.attempt != row.attempt
+            || run.origin_kind != row.origin_kind
+            || run.epoch != row.epoch
+            || run.node_id.as_ref().is_some_and(|n| *n != row.node_id)
+        {
+            return Err(TokenError::ClaimsMismatch);
+        }
+        if let Some(epoch) = row.epoch
+            && seat_epoch != Some(epoch)
+        {
+            return Err(TokenError::EpochChanged);
         }
 
         Ok(VerifiedRun {
@@ -472,6 +640,72 @@ impl TokenAuthority {
             })
             .await
     }
+}
+
+/// The facts of a `runs` row the token is bound to.
+struct RunFacts {
+    lane: String,
+    origin_kind: String,
+    attempt: u32,
+    epoch: Option<u64>,
+    node_id: Option<String>,
+    status: String,
+}
+
+impl RunFacts {
+    fn active(&self) -> bool {
+        matches!(self.status.as_str(), "starting" | "running")
+    }
+}
+
+fn load_run(conn: &rusqlite::Connection, run_id: &str) -> Result<Option<RunFacts>, TokenError> {
+    conn.query_row(
+        "SELECT lane, origin_kind, attempt, epoch, node_id, status FROM runs WHERE id = ?1",
+        params![run_id],
+        |r| {
+            Ok(RunFacts {
+                lane: r.get(0)?,
+                origin_kind: r.get(1)?,
+                attempt: u32::try_from(r.get::<_, i64>(2)?).unwrap_or(u32::MAX),
+                epoch: r.get::<_, Option<i64>>(3)?.map(|e| e as u64),
+                node_id: r.get(4)?,
+                status: r.get(5)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| TokenError::Store(StoreError::from(e)))
+}
+
+/// Parses a snake_case enum stored as plain text (`lanes.kind`, `lanes.domain`).
+fn parse_snake<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(s.to_owned())).ok()
+}
+
+/// Creates `path` exclusively with mode 0600 (fails with `AlreadyExists` if present).
+fn open_new_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+}
+
+fn restrict_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let current = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        if current & !mode != 0 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+    Ok(())
 }
 
 struct DbTokenRow {

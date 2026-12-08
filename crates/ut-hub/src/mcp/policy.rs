@@ -6,10 +6,13 @@
 //! - `self/`, birth info, and natal charts (`self.yaml`, `self/`, `VOICE.md`, `studies/`, `body/`,
 //!   `timeline*`, `birth*`):
 //!   - `Owner` in `Client` or `Dm` (`SelfScope::Full`): full read and write.
-//!   - `Owner` in `Group` or `Workbench` (`SelfScope::Item`): item-level / 1–2 line summary only;
+//!   - `Owner` in `Group` or `Workbench` (`SelfScope::Item`): title, size and an explicit `summary:`
+//!     field only (never a cut of the body; birth/profile files give title and size only);
 //!     whole-file reads (`self_profile`, private `memory_read`) and writes are refused.
 //!   - `Job` / `System` (`SelfScope::Item`): cannot read or write whole `self/` files or profile
-//!     (baseline); only `self_list` item-level 1–2 line summary is available.
+//!     (baseline); only `self_list` at the same item level.
+//! - Messages, cross-lane progress and the waiting list: everything only for `SelfScope::Full`;
+//!   otherwise work domain / own lane (※ visibility model, review #1, #4).
 //!   - `Other` (`SelfScope::None`): no access to `self/`, memory, outbox, events, messages, waiting,
 //!     progress, or roles (only `untread.whoami`).
 
@@ -19,113 +22,11 @@ use ut_protocol::api::types::{OriginKind, SelfScope};
 use super::token::{VerifiedRun, origin_to_str};
 use crate::store::{Store, StoreError};
 
-/// Maximum number of non-empty lines returned when `self/` text is capped to a brief summary.
-pub const SUMMARY_MAX_LINES: usize = 2;
-/// Maximum Unicode scalar values per line in a capped summary.
+/// Maximum Unicode scalar values in a scoped summary (taken only from an explicit `summary:` field).
 pub const SUMMARY_MAX_CHARS: usize = 120;
 
-/// Every tool exposed by the hub's `untread` MCP server.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ToolId {
-    Whoami,
-    Send,
-    SelfProfile,
-    SelfRead,
-    SelfWrite,
-    SelfList,
-    MemoryRead,
-    MemoryWrite,
-    MemorySearch,
-    RulesRead,
-    RulesWrite,
-    ProgressUpdate,
-    ProgressGet,
-    EventsQuery,
-    MessagesSearch,
-    WaitingList,
-    RolesList,
-}
-
-impl ToolId {
-    /// All tools in canonical deterministic listing order.
-    pub const ALL: [ToolId; 17] = [
-        Self::Whoami,
-        Self::Send,
-        Self::SelfProfile,
-        Self::SelfRead,
-        Self::SelfWrite,
-        Self::SelfList,
-        Self::MemoryRead,
-        Self::MemoryWrite,
-        Self::MemorySearch,
-        Self::RulesRead,
-        Self::RulesWrite,
-        Self::ProgressUpdate,
-        Self::ProgressGet,
-        Self::EventsQuery,
-        Self::MessagesSearch,
-        Self::WaitingList,
-        Self::RolesList,
-    ];
-
-    /// Canonical MCP tool name advertised in `tools/list`.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Whoami => "untread.whoami",
-            Self::Send => "untread.send",
-            Self::SelfProfile => "untread.self_profile",
-            Self::SelfRead => "untread.self_read",
-            Self::SelfWrite => "untread.self_write",
-            Self::SelfList => "untread.self_list",
-            Self::MemoryRead => "untread.memory_read",
-            Self::MemoryWrite => "untread.memory_write",
-            Self::MemorySearch => "untread.memory_search",
-            Self::RulesRead => "untread.rules_read",
-            Self::RulesWrite => "untread.rules_write",
-            Self::ProgressUpdate => "untread.progress_update",
-            Self::ProgressGet => "untread.progress_get",
-            Self::EventsQuery => "untread.events_query",
-            Self::MessagesSearch => "untread.messages_search",
-            Self::WaitingList => "untread.waiting_list",
-            Self::RolesList => "untread.roles_list",
-        }
-    }
-
-    /// Resolves either a canonical `untread.<name>` or its bare alias (e.g. `self_profile`, `send`,
-    /// `progress_update`, `ut_whoami`).
-    pub fn from_name(raw: &str) -> Option<Self> {
-        let normalized = raw.trim();
-        let bare = normalized.strip_prefix("untread.").unwrap_or(normalized);
-        match bare {
-            "whoami" | "ut_whoami" => Some(Self::Whoami),
-            "send" => Some(Self::Send),
-            "self_profile" => Some(Self::SelfProfile),
-            "self_read" | "self_page" => Some(Self::SelfRead),
-            "self_write" => Some(Self::SelfWrite),
-            "self_list" => Some(Self::SelfList),
-            "memory_read" => Some(Self::MemoryRead),
-            "memory_write" => Some(Self::MemoryWrite),
-            "memory_search" => Some(Self::MemorySearch),
-            "rules_read" => Some(Self::RulesRead),
-            "rules_write" => Some(Self::RulesWrite),
-            "progress_update" => Some(Self::ProgressUpdate),
-            "progress_get" => Some(Self::ProgressGet),
-            "events_query" => Some(Self::EventsQuery),
-            "messages_search" => Some(Self::MessagesSearch),
-            "waiting_list" => Some(Self::WaitingList),
-            "roles_list" => Some(Self::RolesList),
-            _ => None,
-        }
-    }
-
-    /// True if calls to this tool touch `self/` / birth / chart data and must be audited in `self_access`.
-    pub fn is_self_tool(self) -> bool {
-        matches!(
-            self,
-            Self::SelfProfile | Self::SelfRead | Self::SelfWrite | Self::SelfList
-        )
-    }
-}
+/// Tool ids are the wire names in `ut-protocol` (one table shared with the node bridge, review #13).
+pub use ut_protocol::mcp::McpTool as ToolId;
 
 /// Access decision for a tool call under a verified `(OriginKind, SelfScope)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -248,15 +149,24 @@ pub fn evaluate_tool(origin: OriginKind, scope: SelfScope, tool: ToolId) -> Tool
             }
         },
 
-        // Progress (§4.7), waiting list, roles list, messages search: Owner/Job/System allowed, Other denied.
-        ToolId::ProgressUpdate
-        | ToolId::ProgressGet
-        | ToolId::WaitingList
-        | ToolId::RolesList
-        | ToolId::MessagesSearch => match origin {
+        // Own-lane progress writes and the role table carry no owner data.
+        ToolId::ProgressUpdate | ToolId::RolesList => match origin {
             Owner | Job | System => ToolAccess::Full,
             Other => ToolAccess::Deny("this tool is not available in other users' sessions"),
         },
+
+        // Messages, cross-lane progress and the waiting list can carry owner-domain content (DMs,
+        // personal lanes): only `Owner + Full` sees all of it; everyone else is scoped to the work
+        // domain / own lane (review #1, #4; ※ visibility model).
+        ToolId::ProgressGet | ToolId::WaitingList | ToolId::MessagesSearch => {
+            match (origin, scope) {
+                (Owner, Full) => ToolAccess::Full,
+                (Owner, Item) | (Job | System, Full | Item) => ToolAccess::Scoped,
+                (Other, _) | (_, NoSelf) => {
+                    ToolAccess::Deny("this tool is not available in other users' sessions")
+                }
+            }
+        }
 
         // Events query: Owner+Full sees all domains; Owner+Item / Job / System see `work` domain only.
         ToolId::EventsQuery => match (origin, scope) {
@@ -266,6 +176,107 @@ pub fn evaluate_tool(origin: OriginKind, scope: SelfScope, tool: ToolId) -> Tool
                 ToolAccess::Deny("events_query is not available in other users' sessions")
             }
         },
+    }
+}
+
+/// Spellings the code treats specially. On a case-insensitive filesystem (macOS default) `Self/x`
+/// and `self/x`, or `RULES.md` and `rules.md`, are the same file, so any other casing of these is
+/// refused outright instead of being classified under a different name (review #2).
+const PROTECTED_SEGMENTS: [&str; 16] = [
+    ".git",
+    "self",
+    "self.yaml",
+    "self.yml",
+    "VOICE.md",
+    "studies",
+    "body",
+    "private",
+    "timeline",
+    "timeline.md",
+    "rules.md",
+    "rules",
+    "work",
+    "projects",
+    "personal",
+    "journal",
+];
+
+/// Case-folds for comparisons. `ſ` (long s) folds to `s` on APFS/HFS+, so `ſelf/` must not dodge `self/`.
+pub fn fold_path(s: &str) -> String {
+    s.to_lowercase().replace('ſ', "s")
+}
+
+/// Normalizes a relative `agent-home` path. `None` for absolute paths, traversal (`..`), git
+/// internals in any casing, NUL bytes, or a case variant of a protected name (see
+/// [`PROTECTED_SEGMENTS`]). Runs before anything touches disk.
+pub fn normalize_rel_path(raw: &str) -> Option<String> {
+    let replaced = raw.trim().replace('\\', "/");
+    if replaced.is_empty() || replaced.starts_with('/') || replaced.contains('\0') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => continue,
+            ".." => return None,
+            other => {
+                let folded = fold_path(other);
+                if folded == ".git" {
+                    return None;
+                }
+                if PROTECTED_SEGMENTS
+                    .iter()
+                    .any(|p| fold_path(p) == folded && *p != other)
+                {
+                    return None;
+                }
+                parts.push(other);
+            }
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+/// `true` if `rel_path` holds owner-private data (`self/`, `VOICE.md`, `studies/`, `body/`,
+/// `timeline*`, `self.yaml`/`self.yml`, `birth*`, `private/body/`). Compares case-folded.
+pub fn is_private_memory_path(rel_path: &str) -> bool {
+    let folded = fold_path(rel_path);
+    let p = folded.trim_start_matches("./");
+    let under = |dir: &str| p == dir || p.starts_with(&format!("{dir}/"));
+    if p == "voice.md"
+        || under("self")
+        || under("studies")
+        || under("body")
+        || under("private/body")
+    {
+        return true;
+    }
+    p.split('/').any(|seg| {
+        seg == "self.yaml"
+            || seg == "self.yml"
+            || seg.starts_with("timeline")
+            || seg.starts_with("birth")
+    })
+}
+
+/// `memory_docs.visibility` for a path (※ review #5: closed by default). Only `work/`, `projects/`
+/// and `rules.md` are `work`; `personal/` and `journal/` are `personal`; everything else is `owner`.
+/// Both `personal` and `owner` are readable only with `SelfScope::Full`.
+pub fn memory_visibility(rel_path: &str) -> &'static str {
+    if is_private_memory_path(rel_path) {
+        return "owner";
+    }
+    let p = fold_path(rel_path);
+    let under = |dir: &str| p.starts_with(&format!("{dir}/"));
+    if p == "rules.md" || under("work") || under("projects") {
+        "work"
+    } else if under("personal") || under("journal") {
+        "personal"
+    } else {
+        "owner"
     }
 }
 
@@ -282,95 +293,50 @@ pub fn allowed_memory_visibilities(
     }
 }
 
-/// Normalizes a relative `agent-home` path and returns `None` if it attempts path traversal (`..`)
-/// or is absolute.
-pub fn normalize_rel_path(raw: &str) -> Option<String> {
-    let replaced = raw.trim().replace('\\', "/");
-    if replaced.is_empty() || replaced.starts_with('/') {
-        return None;
-    }
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in replaced.split('/') {
-        match seg {
-            "" | "." => continue,
-            ".." => return None,
-            // Never expose git internals via memory tools.
-            ".git" => return None,
-            other => parts.push(other),
-        }
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(parts.join("/"))
+/// Birth info and the natal-chart profile: `self.yaml`, `self/profile.yaml`, `birth*`. Outside
+/// `SelfScope::Full` these yield only a title and byte count — never a summary (review #3).
+/// `self_profile` and `self_read` both decide through this one function.
+pub fn is_birth_profile_path(rel_path: &str) -> bool {
+    let p = fold_path(rel_path);
+    matches!(
+        p.as_str(),
+        "self.yaml" | "self.yml" | "self/profile.yaml" | "self/profile.yml"
+    ) || p.split('/').any(|seg| seg.starts_with("birth"))
 }
 
-/// Returns `true` if `rel_path` (normalized relative to `agent-home`) holds owner-private data
-/// (`self/`, `VOICE.md`, `studies/`, `body/`, `timeline*`, `self.yaml`/`self.yml`, `birth*`, `private/body/`).
-pub fn is_private_memory_path(rel_path: &str) -> bool {
-    let p = rel_path.trim_start_matches("./");
-    if p == "VOICE.md"
-        || p == "self"
-        || p.starts_with("self/")
-        || p == "studies"
-        || p.starts_with("studies/")
-        || p == "body"
-        || p.starts_with("body/")
-        || p == "private/body"
-        || p.starts_with("private/body/")
-    {
-        return true;
+/// The "one or two sentences" a scoped run may see about an owner-private document: ONLY an
+/// explicit `summary:` field the owner wrote (YAML top level, or Markdown front matter), capped to
+/// [`SUMMARY_MAX_CHARS`]. Never a cut of the body; `None` for birth/profile files (review #3).
+pub fn scoped_summary(rel_path: &str, text: &str) -> Option<String> {
+    if is_birth_profile_path(rel_path) {
+        return None;
     }
-    for seg in p.split('/') {
-        if seg == "self.yaml"
-            || seg == "self.yml"
-            || seg == "timeline"
-            || seg == "timeline.md"
-            || seg.starts_with("birth")
-        {
-            return true;
+    let folded = fold_path(rel_path);
+    let is_yaml = folded.ends_with(".yaml") || folded.ends_with(".yml");
+    let header: Vec<&str> = if is_yaml {
+        text.lines().collect()
+    } else {
+        let mut lines = text.lines();
+        if lines.next().map(str::trim) != Some("---") {
+            return None;
         }
+        lines.take_while(|l| l.trim() != "---").collect()
+    };
+    let value = header.iter().find_map(|l| {
+        // Top level only: an indented `summary:` belongs to some nested mapping.
+        l.strip_prefix("summary:").map(str::trim)
+    })?;
+    let value = value.trim_matches(|c| c == '"' || c == '\'').trim();
+    if value.is_empty() || value == "|" || value == ">" {
+        return None;
     }
-    false
-}
-
-/// Formats owner-private text according to `SelfScope` / `ToolAccess`:
-/// - `Full`: unchanged text.
-/// - `Scoped`: at most [`SUMMARY_MAX_LINES`] non-empty content lines, each capped to
-///   [`SUMMARY_MAX_CHARS`] chars, with a trailing note if truncated.
-/// - `Deny`: empty string.
-pub fn cap_self_summary(access: &ToolAccess, text: &str) -> String {
-    match access {
-        ToolAccess::Full => text.to_owned(),
-        ToolAccess::Deny(_) => String::new(),
-        ToolAccess::Scoped => {
-            let lines: Vec<&str> = text
-                .lines()
-                .map(str::trim)
-                .filter(|l| {
-                    !l.is_empty()
-                        && !l.chars().all(|c| c == '#' || c.is_whitespace())
-                        && *l != "---"
-                })
-                .collect();
-            let mut truncated = lines.len() > SUMMARY_MAX_LINES;
-            let mut head: Vec<String> = Vec::with_capacity(SUMMARY_MAX_LINES);
-            for line in lines.iter().take(SUMMARY_MAX_LINES) {
-                let count = line.chars().count();
-                if count > SUMMARY_MAX_CHARS {
-                    truncated = true;
-                    let cut: String = line.chars().take(SUMMARY_MAX_CHARS).collect();
-                    head.push(format!("{cut}…"));
-                } else {
-                    head.push((*line).to_owned());
-                }
-            }
-            if truncated {
-                head.push("（只给一两句：这一轮读不了整份）".to_owned());
-            }
-            head.join("\n")
-        }
-    }
+    let count = value.chars().count();
+    Some(if count > SUMMARY_MAX_CHARS {
+        let cut: String = value.chars().take(SUMMARY_MAX_CHARS).collect();
+        format!("{cut}…")
+    } else {
+        value.to_owned()
+    })
 }
 
 /// Appends an immutable audit row into `self_access` for any attempt to access `self/` or private data.
@@ -400,4 +366,31 @@ pub async fn record_self_access(
             Ok::<_, StoreError>(())
         })
         .await
+}
+
+/// Audits a `self/` access. A `full` / `item` grant whose audit row cannot be written is refused:
+/// an unaudited read of owner data is worse than a failed call (review #6). A failed `denied` row
+/// only logs, since nothing was handed out.
+pub async fn audit_self_access(
+    store: &Store,
+    run: &VerifiedRun,
+    tool: &str,
+    target: &str,
+    grant: &str,
+    reason: Option<&str>,
+) -> Result<(), String> {
+    match record_self_access(store, run, tool, target, grant, reason).await {
+        Ok(()) => Ok(()),
+        Err(e) if grant == "denied" => {
+            tracing::warn!(run_id = %run.run_id, tool, error = %e, "self_access audit write failed for a denial");
+            Ok(())
+        }
+        Err(e) => {
+            tracing::warn!(run_id = %run.run_id, tool, error = %e, "self_access audit write failed; refusing grant");
+            Err(
+                "refused: could not record the self/ access audit, so nothing was returned"
+                    .to_owned(),
+            )
+        }
+    }
 }
