@@ -1,0 +1,378 @@
+//! `/api/v1`：客户端 ↔ 主，跑在 Noise 通道里（§触6.4、§触6.7）。
+//!
+//! 通道里不再套 HTTP 路由：读、写、订阅各是一种帧，用带标签的枚举表达，
+//! 这样快照能覆盖全部操作，主那边 `match` 也是穷尽的。
+//! 写帧把 `client_op_id` 放在类型里，没有它的写在反序列化时就过不去。
+//!
+//! 只加不减（`snapshot.json`）：新字段一律可选或带默认，新操作加变体；
+//! 读的一方要容忍不认识的变体（`ut-client` 按「未知」显示，不崩）。
+
+pub mod project;
+pub mod roles;
+pub mod snapshot;
+pub mod stream;
+pub mod types;
+pub mod views;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use self::stream::{Beat, Delta, Durable, Snapshot};
+use self::types::*;
+use self::views::*;
+
+// ---------------------------------------------------------------- 帧
+
+/// 客户端 → 主。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ClientFrame {
+    Hello(ChannelHello),
+    Auth(AuthProof),
+    Pair(PairRequest),
+    /// 只读查询。
+    Query {
+        id: u64,
+        query: Query,
+    },
+    /// 写操作；同设备同 `client_op_id` 重试拿到同一个结果，换了内容回 `client_op_reused`。
+    Write {
+        id: u64,
+        client_op_id: ClientOpId,
+        command: Command,
+    },
+    /// 订阅事件流：先补 `seq > after`，再发运行中条目的快照，再转实时。
+    Subscribe {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<Seq>,
+    },
+    /// 展开 / 折上一项：只有展开的连接收这一项的增量。
+    Expand {
+        item: ItemId,
+        expanded: bool,
+    },
+}
+
+/// 主 → 客户端。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum HubFrame {
+    Challenge(AuthChallenge),
+    Welcome(Welcome),
+    PairResult(PairResult),
+    Reply {
+        id: u64,
+        reply: Box<Reply>,
+    },
+    Durable(Durable),
+    Delta(Delta),
+    Snapshot(Snapshot),
+    Beat(Beat),
+    /// 游标比保留期还旧：重新 bootstrap。
+    Reset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Welcome {
+    pub hub: HubInfo,
+    pub device_id: DeviceId,
+    pub role: DeviceRole,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Reply {
+    Ok { result: QueryResult },
+    Written(WriteAck),
+    Error(ApiError),
+}
+
+// ---------------------------------------------------------------- 读
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "q", rename_all = "snake_case")]
+pub enum Query {
+    /// 快照 + 当时的 `seq`（一次同步读，内容和 seq 一致）。
+    Bootstrap,
+    /// 翻历史，从新到旧。
+    ThreadItems {
+        lane: LaneId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<ItemId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// 拉一条的全文（事件里只推摘要）。
+    ItemGet {
+        item: ItemId,
+    },
+    ProjectStatus {
+        project: ProjectId,
+    },
+    OutboxGet {
+        outbox: OutboxId,
+    },
+    /// 任务（或线程工作目录）当前的 diff。
+    Diff {
+        lane: LaneId,
+    },
+    Progress {
+        lane: LaneId,
+    },
+    /// 按 64 KiB 分片读一个 blob（G3）。
+    BlobRead {
+        blob: BlobRef,
+        #[serde(default)]
+        offset: u64,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "q", rename_all = "snake_case")]
+pub enum QueryResult {
+    Bootstrap(Box<Bootstrap>),
+    ThreadItems(ItemsPage),
+    ItemGet(TimelineItem),
+    ProjectStatus(ProjectStatusPage),
+    OutboxGet(OutboxView),
+    Diff(DiffPayload),
+    Progress(ProgressView),
+    BlobRead(BlobChunk),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Bootstrap {
+    pub hub: HubInfo,
+    pub seq: Seq,
+    pub threads: Vec<ThreadView>,
+    pub active_runs: Vec<RunView>,
+    pub projects: Vec<ProjectView>,
+    pub waiting: Vec<WaitingView>,
+    pub seat: SeatView,
+    pub devices: Vec<DeviceView>,
+    pub nodes: Vec<NodeView>,
+    pub roles: RolesView,
+    pub status: HubStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ItemsPage {
+    pub items: Vec<TimelineItem>,
+    /// 还有更早的。
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BlobChunk {
+    pub blob: BlobRef,
+    pub offset: u64,
+    pub total: u64,
+    /// base64，最多 64 KiB 原文。
+    pub data: String,
+    pub done: bool,
+}
+
+// ---------------------------------------------------------------- 写
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Command {
+    /// 开线程；`project` 为空 = 不属于项目。
+    ThreadCreate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<RoleName>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentSpec>,
+        /// 工作目录；空 = 项目第一个目录。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workdir: Option<String>,
+    },
+    /// 发消息。run 进行中按能力插话，插不进排到下一轮。
+    ThreadSend {
+        lane: LaneId,
+        text: String,
+        #[serde(default)]
+        attachments: Vec<BlobRef>,
+    },
+    ThreadUpdate {
+        lane: LaneId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pinned: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archived: Option<bool>,
+    },
+    /// 当场换 agent，只对这条线程生效；`agent` 为空 = 回到角色默认。
+    ThreadSetAgent {
+        lane: LaneId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent: Option<AgentSpec>,
+    },
+    /// 停这一轮（ACP `session/cancel`），线程留着能接着说。
+    RunStop {
+        lane: LaneId,
+    },
+    /// 有副作用被打断的 run，我说「继续」。
+    RunResume {
+        lane: LaneId,
+    },
+    InputWithdraw {
+        input: InputId,
+    },
+    TaskCancel {
+        task: TaskId,
+    },
+    /// 回答审批、看一眼、问我、复核卡。要带当前 `draft_version`，过期回 `conflict`。
+    ApprovalDecide {
+        approval: ApprovalId,
+        draft_version: u32,
+        decision: Decision,
+    },
+    /// 改稿：版本加一、重算哈希，旧版本上的预检和待批失效。
+    OutboxEdit {
+        outbox: OutboxId,
+        draft_version: u32,
+        text: String,
+    },
+    OutboxPreflight {
+        outbox: OutboxId,
+        draft_version: u32,
+    },
+    /// `failed` / `awaiting_auth` 立刻再试一次；`unknown` 一律拒。
+    OutboxRetry {
+        outbox: OutboxId,
+    },
+    /// 把一个目录加成项目；目录在哪台节点上由 `node` 指。
+    ProjectAdd {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<DeviceId>,
+    },
+    ProjectPatrolNow {
+        project: ProjectId,
+    },
+    /// 点一键动作；输出进一条新线程，回执里给它的 lane。
+    ActionRun {
+        project: ProjectId,
+        action: ActionId,
+    },
+    DeviceRename {
+        device: DeviceId,
+        name: String,
+    },
+    /// 删立刻生效：当场断通道、排队输入作废、它发起的 run 停掉。
+    DeviceRemove {
+        device: DeviceId,
+    },
+    PairInvite {
+        role: DeviceRole,
+    },
+    /// 节点的同时数和席位优先级；空 = 不限 / 不接席位。
+    NodeSettings {
+        device: DeviceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_parallel: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seat_rank: Option<u32>,
+    },
+    /// 分片上传（截图粘贴、拖文件）。按 sha256 幂等。
+    BlobPut {
+        sha256: String,
+        offset: u64,
+        total: u64,
+        data: String,
+    },
+}
+
+/// 对一张卡的回答。卡上给了哪些选项，就只能答哪些。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum Decision {
+    /// 批准；`text` 非空 = 改稿后批（等于先 `OutboxEdit` 再批，版本加一）。
+    Approve {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
+    Reject {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// 选卡上的某个选项（看一眼的「允许本次」「本任务允许同类」等）。
+    Choose {
+        option: String,
+    },
+    /// 回答 agent 的问题。
+    Reply {
+        text: String,
+    },
+    Ack,
+}
+
+/// 写的回执：`seq` 是这次写入对应的序号，客户端追到它再去掉乐观层。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WriteAck {
+    pub seq: Seq,
+    pub result: WriteResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WriteResult {
+    Done,
+    ThreadCreated {
+        lane: LaneId,
+    },
+    InputQueued {
+        input: InputId,
+        /// 插进了正在跑的一轮；false = 下一轮带上。
+        interjected: bool,
+    },
+    Preflight(Preflight),
+    ActionStarted {
+        lane: LaneId,
+    },
+    ProjectAdded {
+        project: ProjectId,
+    },
+    Invite {
+        /// 配对链接，一次性密钥在 `#` 后面；10 分钟过期，用一次失效。
+        link: SecretToken,
+        expires_at: TsMs,
+    },
+    BlobStored {
+        blob: BlobRef,
+        complete: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    BadRequest,
+    NotFound,
+    /// 乐观锁冲突，`latest` 带最新内容。
+    Conflict,
+    /// 同一个 `client_op_id` 换了内容。
+    ClientOpReused,
+    /// 这个角色做不了（如 `node` 批审批）。
+    Forbidden,
+    /// 协议太旧，要升级。
+    Upgrade,
+    /// 连的不是缓存里那个主（G5）。
+    WrongHub,
+    Unavailable,
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ApiError {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest: Option<EntityView>,
+}

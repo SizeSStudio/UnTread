@@ -1,0 +1,520 @@
+//! `/node/v1`：节点 ↔ 主（§办3、12 §1、§2.2、§4）。
+//!
+//! 主是唯一调度器：节点不存定时状态，只上报、照指令做（§底4.1）。
+//! ACP 的原始消息留在节点里，翻成下面这组 [`AgentEvent`] 再上来：
+//! 官方 SDK 两周 5 个版本，把它的类型放进快照等于让上游替我们决定什么算「减」。
+//!
+//! 写入防线：每条带 [`Fence`]。主只认当前 `epoch`（席位 lane）和当前 `attempt`
+//! （每条 lane 的 session 代数），旧的晚到直接丢（`TaskLifecycle`，seat-state-machine.md）。
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::api::types::*;
+use crate::api::views::{DiffPayload, FileLocation};
+
+// ---------------------------------------------------------------- 帧
+
+/// 节点 → 主。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum NodeFrame {
+    Hello(NodeHello),
+    Auth(AuthProof),
+    Pair(PairRequest),
+    Heartbeat(Heartbeat),
+    /// agent 会话里发生的事，按 run 内 `seq` 去重。
+    Event(AgentEventFrame),
+    /// 对一条 [`NodeCommand`] 的回执。
+    Result(CommandResult),
+    /// `untread` MCP 桥转上来的一次工具调用。
+    McpCall(McpCall),
+    /// 失去席位后交回已完成的结果和没推的改动；只附进交接记录，不改 lane 状态。
+    StaleReport(StaleReport),
+    /// 升级或锁版本变化后重报。
+    Version(VersionReport),
+    Probes {
+        agents: Vec<AgentProbe>,
+    },
+}
+
+/// 主 → 节点。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum HubToNode {
+    Challenge(AuthChallenge),
+    Welcome(NodeWelcome),
+    PairResult(PairResult),
+    HeartbeatAck {
+        ts: TsMs,
+        /// 主眼里的当前席位 epoch，节点据此自查是否已被换下。
+        epoch: Epoch,
+    },
+    Command(NodeCommand),
+    McpResult(McpResult),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeHello {
+    #[serde(flatten)]
+    pub hello: ChannelHello,
+    pub platform: String,
+    pub agents: Vec<AgentProbe>,
+    /// 节点重连时还活着的 session（主据此决定续接还是作废）。
+    #[serde(default)]
+    pub sessions: Vec<LiveSession>,
+    /// 节点最后一次知道的席位 epoch。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch_seen: Option<Epoch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeWelcome {
+    pub hub_id: HubId,
+    pub protocol: u32,
+    pub device_id: DeviceId,
+    /// 心跳间隔。
+    pub heartbeat_ms: u32,
+    /// 自我隔离时限：这么久没收到 `HeartbeatAck` 就不再发起新的工具轮。
+    /// 必须小于主判定掉线的时限（seat-state-machine.md 不变量 S3）。
+    pub lease_ms: u32,
+    /// 这台节点当前持有的席位；没有 = 不是席位节点。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat: Option<SeatGrant>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Heartbeat {
+    pub ts: TsMs,
+    #[serde(default)]
+    pub sessions: Vec<LiveSession>,
+}
+
+/// 节点上一条活着的会话。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LiveSession {
+    pub fence: Fence,
+    pub session_ref: String,
+    /// 正在跑一轮。
+    pub busy: bool,
+    /// 停在等待点上（看一眼、问我）。
+    #[serde(default)]
+    pub waiting: bool,
+}
+
+/// 写入防线：节点上来的每一条都带。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Fence {
+    pub lane: LaneId,
+    pub run: RunId,
+    pub attempt: Attempt,
+    /// 席位 lane 才有；任务 lane 为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<Epoch>,
+}
+
+// ---------------------------------------------------------------- 派活
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeCommand {
+    /// 主生成，回执原样带回；重发同一个 id 节点只做一次。
+    pub id: String,
+    pub cmd: NodeCmd,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum NodeCmd {
+    /// 开（或续接）一个 session 并发第一条。
+    StartSession(Box<StartSession>),
+    /// 往活着的 session 发一轮；`interject` = 会话中插话。
+    Prompt {
+        fence: Fence,
+        input: TurnInput,
+        #[serde(default)]
+        interject: bool,
+    },
+    Cancel {
+        fence: Fence,
+    },
+    /// 回答等待点，原样回到同一个 session。
+    Answer {
+        fence: Fence,
+        request_id: String,
+        answer: WaitAnswer,
+    },
+    /// 空闲释放进程，session 留着下次续接。
+    Release {
+        fence: Fence,
+    },
+    Compact {
+        fence: Fence,
+    },
+    /// 一次性调用（轻活）：关原生工具、空临时目录、只给需要的数据。
+    OneShot(OneShot),
+    /// 授予席位：从此只认这个 epoch。
+    SeatGrant(SeatGrant),
+    /// 收回席位：停掉这个 epoch 的全部席位 lane，交回 `StaleReport`。
+    SeatRevoke {
+        epoch: Epoch,
+    },
+    /// 起一个最小会话问一句，判 agent 是否恢复（12 §4.2）。
+    Probe {
+        agent: AgentSpec,
+    },
+    /// 升级前排空：不接新活，等当前轮结束，超过 `deadline` 按重启处理。
+    Drain {
+        deadline: TsMs,
+    },
+    /// 跑项目的一键动作命令，输出按 `Event` 回到 `fence.lane`。
+    RunCommand {
+        fence: Fence,
+        command: String,
+        cwd: String,
+    },
+    /// 我点了才删的 worktree。
+    WorktreeRemove {
+        path: String,
+    },
+}
+
+/// 权限模式：按角色写死在主的代码里，不来自任何配置文件。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    /// agent 自己最宽的模式（agy 最宽档、Claude 跳过权限确认）。
+    Widest,
+    /// 只读（复核）。
+    ReadOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkdirSpec {
+    /// 本机路径；VPS 接手时为空，用 `remote` 拉。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// 仓库远端（不含凭据），VPS 接手时从这里拉（D19）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// 同仓库已有线程在动时开 worktree（§4.6）。
+    #[serde(default)]
+    pub worktree: bool,
+}
+
+/// 会话级注入（12 §4.3）：不写用户级文件之外的任何地方，不碰仓库。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Injection {
+    /// 人设和 lane 上下文。
+    pub system: String,
+    /// 目标 + 进度 + 交接文本（新会话、压缩后、换席位时）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_context: Option<String>,
+}
+
+/// 给 MCP 桥的令牌。节点只经桥自己的管道交给桥进程，
+/// 不进 agent 环境变量、`mcpServers` 文本或任何规则文件（12 §3.2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BridgeGrant {
+    pub token: SecretToken,
+    pub expires_at: TsMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TurnInput {
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<BlobRef>,
+    /// 合批的输入 id，结果回告时对上。
+    #[serde(default)]
+    pub inputs: Vec<InputId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StartSession {
+    pub fence: Fence,
+    pub role: RoleName,
+    pub agent: AgentSpec,
+    pub mode: SessionMode,
+    pub workdir: WorkdirSpec,
+    /// 有值 = 先试 `session/load` / `session/resume`，接不上再开新的。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<String>,
+    pub injection: Injection,
+    pub bridge: BridgeGrant,
+    pub input: TurnInput,
+    /// 无界面模式（VPS 接手）。
+    #[serde(default)]
+    pub headless: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "answer", rename_all = "snake_case")]
+pub enum WaitAnswer {
+    /// 选 agent 给的某个选项（不转「总是允许」一类）。
+    Option {
+        option: String,
+    },
+    /// 本任务允许同类：节点记在这次 attempt 上，按风险类，不交给 agent。
+    AllowClass {
+        class: String,
+    },
+    Reject,
+    Reply {
+        text: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct OneShot {
+    pub call_id: String,
+    pub role: RoleName,
+    pub agent: AgentSpec,
+    pub prompt: String,
+    #[serde(default)]
+    pub data: Vec<BlobRef>,
+    /// 要求的输出 JSON Schema；空 = 自由文本。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_schema: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SeatGrant {
+    pub epoch: Epoch,
+    pub slot: AgentSlot,
+    pub agent: AgentSpec,
+    pub handoff: HandoffId,
+}
+
+// ---------------------------------------------------------------- 回传
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentEventFrame {
+    pub fence: Fence,
+    /// run 内单调；主按 `(run, attempt, seq)` 去重。
+    pub seq: u64,
+    pub ts: TsMs,
+    pub event: AgentEvent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolStatus {
+    Pending,
+    Running,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    EndTurn,
+    Cancelled,
+    MaxTokens,
+    Refusal,
+    Error,
+    /// 节点自我隔离（连不上主）时主动停的。
+    Fenced,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PlanEntry {
+    pub content: String,
+    /// `pending`、`in_progress`、`completed`，未知照原样。
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WaitOption {
+    pub id: String,
+    pub label: String,
+    /// ACP 的 option kind（`allow_once`、`reject_once` …）。节点已滤掉「总是允许」。
+    pub kind: String,
+}
+
+/// 每家 agent 的翻译层都转成这一组事件，不丢、不乱序（§办3.2）。
+/// 文本在节点上先打码再上来（「密钥只写不读」守在进 `run_items` 之前）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "ev", rename_all = "snake_case")]
+pub enum AgentEvent {
+    SessionStarted {
+        session_ref: String,
+        /// true = 续接上了旧 session；false = 开了新的。
+        resumed: bool,
+    },
+    MessageChunk {
+        item: String,
+        text: String,
+    },
+    MessageDone {
+        item: String,
+        text: String,
+    },
+    ThoughtChunk {
+        item: String,
+        text: String,
+    },
+    ToolCall {
+        item: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_summary: Option<String>,
+        #[serde(default)]
+        locations: Vec<FileLocation>,
+    },
+    ToolUpdate {
+        item: String,
+        status: ToolStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<DiffPayload>,
+    },
+    Plan {
+        entries: Vec<PlanEntry>,
+    },
+    /// agent 的 `request_permission` → 看一眼卡。等的时候占着进程，不设超时。
+    PermissionRequest {
+        request_id: String,
+        title: String,
+        /// 命令、路径、参数，完整不截断。
+        detail: String,
+        options: Vec<WaitOption>,
+        /// 风险类（`delete`、`outside_workdir` …）；碰密钥路径的为空，不给「本任务允许同类」。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<String>,
+    },
+    Ask {
+        request_id: String,
+        question: String,
+        #[serde(default)]
+        options: Vec<WaitOption>,
+    },
+    InterjectResult {
+        input: InputId,
+        applied: bool,
+    },
+    /// 会话监工的原料：主按 `fingerprint` 计数熔断（12 §4.1）。
+    Error {
+        class: ErrorClass,
+        fingerprint: String,
+        message: String,
+        /// 额度类：上游报的恢复时间。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_at: Option<TsMs>,
+    },
+    Usage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+    },
+    /// 一轮结束。节点已提交本地快照 `refs/ut/snap/<lane>/<epoch>/<n>`（不推远端，§4.6）。
+    TurnEnded {
+        stop_reason: StopReason,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<SnapshotRef>,
+        /// 当前分支 HEAD 与是否已推送，交接和复核取 `base..head` 用。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        head: Option<HeadState>,
+    },
+    /// 一键动作命令的输出与退出码。
+    CommandOutput {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SnapshotRef {
+    pub git_ref: String,
+    pub commit: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HeadState {
+    pub repo: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    pub commit: String,
+    /// 本地领先远端的提交数；0 = 已推。
+    pub ahead: u32,
+    /// 未提交的文件。
+    #[serde(default)]
+    pub dirty: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CommandResult {
+    pub id: String,
+    pub outcome: CommandOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum CommandOutcome {
+    Ok,
+    /// 节点拒绝（epoch 已过期、排空中、同时数满）。
+    Rejected {
+        reason: String,
+    },
+    Failed {
+        class: ErrorClass,
+        message: String,
+    },
+    OneShot {
+        call_id: String,
+        output: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost_usd: Option<f64>,
+    },
+    Probe {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<ErrorClass>,
+    },
+}
+
+/// MCP 调用：令牌每次都带，主无状态地校验（哈希比对、到期、绑定的 lane / run / epoch）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpCall {
+    pub call_id: String,
+    pub token: SecretToken,
+    pub tool: String,
+    pub args: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct McpResult {
+    pub call_id: String,
+    pub ok: bool,
+    pub result: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StaleTurn {
+    pub run: RunId,
+    pub ended_at: TsMs,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct StaleReport {
+    pub epoch: Epoch,
+    pub lane: LaneId,
+    #[serde(default)]
+    pub turns: Vec<StaleTurn>,
+    /// Mac 上没推的改动，列进交接文本。
+    #[serde(default)]
+    pub unpushed: Vec<HeadState>,
+    /// 只在本机、不在 git 里的文件，界面标「等 Mac」。
+    #[serde(default)]
+    pub local_only: Vec<String>,
+}

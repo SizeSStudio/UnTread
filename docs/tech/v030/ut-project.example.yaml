@@ -1,0 +1,68 @@
+# ut-project.yaml 样例（虚构项目）。放在项目目录里，agent 可代写。
+# 群和人只写显示名，主解析成内部 ID 存进 ut.db；文件里不出现 oc_ / ou_ 这类 ID。
+version: 1
+name: 港口排班助手
+slug: harbor-roster
+
+dirs:
+  - path: .
+  - path: ../harbor-roster-docs
+    kind: docs
+
+sources:
+  - kind: github
+    id: gh
+    repo: example-org/harbor-roster
+    issues: { labels: [ops] }
+    pulls: {}
+  - kind: gitlab
+    id: gl
+    host: gitlab.example.com
+    project: tooling/roster-sync
+    merge_requests: { state: open }
+  - kind: feishu_chat
+    id: team
+    chat: 排班助手项目群
+  - kind: email_label
+    id: vendor-mail
+    label: Projects/Roster
+
+patrol:
+  every: 2h
+  sources: [gh, gl, team, vendor-mail]
+  notes: 卡点先写谁在等谁；数字要附出处。
+
+actions:
+  - id: test
+    title: 跑测试
+    run: { command: "cargo test --workspace" }
+    node: seat
+  - id: sync-docs
+    title: 同步文档站
+    run: { command: "bash scripts/sync-docs.sh" }
+    node: { node: build-box }
+    confirm: true
+  - id: nudge
+    title: 生成催办
+    run:
+      prompt: 按最新状态页，给超过 3 天没动的 issue 各写一条催办草稿，进发件箱。
+      role: draft
+
+roles:
+  default: main
+  patrol: patrol
+
+outbound:
+  - as: bot
+    id: team-bot
+    channel: { kind: feishu_chat, chat: 排班助手项目群 }
+    # confirm 不写 = true：先进发件箱等我确认。
+  - as: bot
+    id: gh-bot
+    channel: { kind: github_comment, source: gh }
+    confirm: false
+  - as: owner
+    id: vendor
+    channel:
+      kind: email
+      to: [vendor-contact]

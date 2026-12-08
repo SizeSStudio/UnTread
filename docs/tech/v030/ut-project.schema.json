@@ -1,0 +1,663 @@
+{
+  "$defs": {
+    "ActionId": {
+      "description": "`ut-project.yaml` 里一键动作的 id。",
+      "type": "string"
+    },
+    "ActionRun": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CommandRun"
+        },
+        {
+          "$ref": "#/$defs/AgentRun"
+        }
+      ],
+      "description": "直接跑命令，或交给一个 agent 按说明干。"
+    },
+    "ActionSpec": {
+      "additionalProperties": false,
+      "description": "一键动作：点了在节点上跑，输出进一条线程。",
+      "properties": {
+        "confirm": {
+          "default": false,
+          "description": "点了先问一句再跑。",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "相对项目根；空 = 第一个 `dirs`。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/ActionId"
+        },
+        "node": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeSel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "空 = `seat`。"
+        },
+        "run": {
+          "$ref": "#/$defs/ActionRun"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "run"
+      ],
+      "type": "object"
+    },
+    "AgentRun": {
+      "additionalProperties": false,
+      "properties": {
+        "prompt": {
+          "type": "string"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoleName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "空 = 项目的默认角色。"
+        }
+      },
+      "required": [
+        "prompt"
+      ],
+      "type": "object"
+    },
+    "ChannelSpec": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "chat": {
+              "description": "群的显示名。",
+              "type": "string"
+            },
+            "kind": {
+              "const": "feishu_chat",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "chat"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "feishu_dm",
+              "type": "string"
+            },
+            "person": {
+              "description": "人的显示名或 `people.yaml` 里的键。",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "person"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cc": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "email",
+              "type": "string"
+            },
+            "to": {
+              "description": "收件人；可写 `people.yaml` 里的键。",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "to"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "github_comment",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/SourceId",
+              "description": "指向 `sources` 里的 github 源。"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "gitlab_comment",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/SourceId"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CommandRun": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "在登录 shell 里跑。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "DirKind": {
+      "enum": [
+        "repo",
+        "docs",
+        "other"
+      ],
+      "type": "string"
+    },
+    "DirSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/DirKind",
+          "default": "repo"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "ItemFilter": {
+      "additionalProperties": false,
+      "description": "issue / PR / MR 的筛选；写 `{}` 表示全部打开的。",
+      "properties": {
+        "assignee": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "labels": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "state": {
+          "$ref": "#/$defs/ItemState",
+          "default": "open"
+        }
+      },
+      "type": "object"
+    },
+    "ItemState": {
+      "enum": [
+        "open",
+        "closed",
+        "all"
+      ],
+      "type": "string"
+    },
+    "NamedNode": {
+      "additionalProperties": false,
+      "description": "指定一台节点，按配对时起的名字。",
+      "properties": {
+        "node": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "node"
+      ],
+      "type": "object"
+    },
+    "NodeKeyword": {
+      "oneOf": [
+        {
+          "const": "hub",
+          "description": "主账号下，原生工具关、空临时目录（含 `self/` 的轻活只能在这）。",
+          "type": "string"
+        },
+        {
+          "const": "seat",
+          "description": "跟着主 agent 席位走（Mac 优先，VPS 兜底）。",
+          "type": "string"
+        },
+        {
+          "const": "any",
+          "description": "任一在线、装了这个 agent 的节点。",
+          "type": "string"
+        }
+      ]
+    },
+    "NodeSel": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NodeKeyword"
+        },
+        {
+          "$ref": "#/$defs/NamedNode"
+        }
+      ],
+      "description": "在哪台机器上跑。"
+    },
+    "OutboundId": {
+      "description": "`ut-project.yaml` 里外发渠道的 id。",
+      "type": "string"
+    },
+    "OutboundSpec": {
+      "description": "外发渠道。以我名义的没有 `confirm` 字段：底线 1 不能在文件里关掉。",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "as": {
+              "const": "owner",
+              "type": "string"
+            },
+            "channel": {
+              "$ref": "#/$defs/ChannelSpec"
+            },
+            "id": {
+              "$ref": "#/$defs/OutboundId"
+            }
+          },
+          "required": [
+            "as",
+            "id",
+            "channel"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "as": {
+              "const": "bot",
+              "type": "string"
+            },
+            "channel": {
+              "$ref": "#/$defs/ChannelSpec"
+            },
+            "confirm": {
+              "default": true,
+              "description": "默认 true（照 kickoff 先确认）；false = 直接发 ※。",
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/OutboundId"
+            }
+          },
+          "required": [
+            "as",
+            "id",
+            "channel"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PatrolSpec": {
+      "additionalProperties": false,
+      "description": "巡检节奏：`every` 与 `cron` 二选一（主加载时检查）。",
+      "properties": {
+        "cron": {
+          "description": "五段 cron，按我的时区。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "every": {
+          "description": "间隔，如 `30m`、`2h`、`1d`。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notes": {
+          "description": "给巡检 agent 的额外说明。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sources": {
+          "default": [],
+          "description": "读哪些源；空 = 全部。",
+          "items": {
+            "$ref": "#/$defs/SourceId"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "ProjectRoles": {
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoleName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "项目里新开线程默认用的角色；空 = `main`。"
+        },
+        "patrol": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoleName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "巡检用的角色；空 = `patrol`。"
+        }
+      },
+      "type": "object"
+    },
+    "RoleName": {
+      "description": "角色名（12 §2.1）。`patrol` 是 S0 推出来的 ※，见 README 待拍板。",
+      "enum": [
+        "main",
+        "fallback",
+        "review",
+        "triage",
+        "draft",
+        "commit_check",
+        "lens_read",
+        "dream",
+        "title",
+        "patrol"
+      ],
+      "type": "string"
+    },
+    "SourceId": {
+      "description": "`ut-project.yaml` 里外部源的 id。",
+      "type": "string"
+    },
+    "SourceSpec": {
+      "description": "外部源。巡检读它们，事实留在源里，UT 不手工维护待办。",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/SourceId"
+            },
+            "issues": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ItemFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "github",
+              "type": "string"
+            },
+            "pulls": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ItemFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "repo": {
+              "description": "`owner/name`。",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "repo"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "host": {
+              "description": "自建实例的主机名；空 = gitlab.com。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "$ref": "#/$defs/SourceId"
+            },
+            "issues": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ItemFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "gitlab",
+              "type": "string"
+            },
+            "merge_requests": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ItemFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "project": {
+              "description": "`group/name`。",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "chat": {
+              "description": "群的显示名。",
+              "type": "string"
+            },
+            "id": {
+              "$ref": "#/$defs/SourceId"
+            },
+            "kind": {
+              "const": "feishu_chat",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "chat"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "account": {
+              "description": "多个邮箱时指哪个，写显示名或别名。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "$ref": "#/$defs/SourceId"
+            },
+            "kind": {
+              "const": "email_label",
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "label"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "`ut-project.yaml` 的根。",
+  "properties": {
+    "actions": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/ActionSpec"
+      },
+      "type": "array"
+    },
+    "dirs": {
+      "default": [],
+      "description": "项目包含的目录，相对这份文件；空 = 只有文件所在目录。",
+      "items": {
+        "$ref": "#/$defs/DirSpec"
+      },
+      "type": "array"
+    },
+    "name": {
+      "type": "string"
+    },
+    "outbound": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/OutboundSpec"
+      },
+      "type": "array"
+    },
+    "patrol": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PatrolSpec"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "roles": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ProjectRoles"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "slug": {
+      "description": "稳定的短名；空 = 由 `name` 派生。改了算新项目。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "sources": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/SourceSpec"
+      },
+      "type": "array"
+    },
+    "version": {
+      "description": "文件格式版本，现在是 1。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "version",
+    "name"
+  ],
+  "title": "ProjectFile",
+  "type": "object"
+}
