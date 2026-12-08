@@ -1,6 +1,6 @@
 # v0.30 S0 四份定稿
 
-施工真源是 `docs/tech/12-rust-migration.md`（下称 12）。这里是 12 §9.1 S0 准出要 owner 审的四份东西，给 S1 施工 agent 直接照着写。规约没定的点集中在文末：Q1–Q13 除 Q10 外已定（※ = 默认值，owner 可否），Q10 仍待 owner。
+施工真源是 `docs/tech/12-rust-migration.md`（下称 12）。这里是 12 §9.1 S0 准出要 owner 审的四份东西，给 S1 施工 agent 直接照着写。规约没定的点集中在文末：Q1–Q13 已定（※ = 默认值，owner 可否）。
 
 | # | 东西 | 文件 |
 |---|---|---|
@@ -60,7 +60,7 @@ sqlite3 :memory: '.read docs/tech/v030/schema.sql'
 
 ## 规约没定的点
 
-Q1–Q13 已过主控与 Neon 交叉审。除 Q10 外已定（※ = 默认，owner 可否）；Q10 仍待 owner。
+Q1–Q13 已过主控与 Neon 交叉审。已定（※ = 默认，owner 可否）。
 
 | # | 问题 | 定的 | 落在哪 |
 |---|---|---|---|
@@ -73,7 +73,7 @@ Q1–Q13 已过主控与 Neon 交叉审。除 Q10 外已定（※ = 默认，own
 | Q7 | 「等你 N」谁算？12 §7 写在 `ut-client` 的职责里。 | ※ 主算并推 `WaitingView`，`ut-client` 只排序、分组、显示。`approvals(kind = send)` 与对应的 `outbox` 不重复计数（算卡一条），`awaiting_auth` 单独一条。**12 §7 那一格的措辞待合规约时同步** | `views::WaitingView` |
 | Q8 | 机器人名义要先确认的草稿，也开 `approvals(kind = send)` 吗？ | ※ 是，和以我名义的走同一张表；`ApprovalView.identity` 标明身份 | `views::ApprovalView` |
 | Q9 | `/api/v1` 改成带标签的帧，不再按路径（触6.4 原写「路径和语义不变」）。 | ※ 改；操作名沿用原路径的语义（`thread_send`、`approval_decide`…）。**08 §触6.4 那句待合规约时同步** | `api::ClientFrame` |
-| Q10 | §6 验收 3（闲聊不立、粒度）的阈值，12 §6 说「在 S0 定」。 | **待 owner**。推荐：在 50 条金标上，闲聊误立率 ≤ 5%（分母 = 金标里的闲聊条数）、粒度一致率 ≥ 85%、漏立率 ≤ 5%，其中需回复或要拍板的 0 漏 | 不在这四份的范围里，但 S0 要定 |
+| Q10 | §6 验收 3（闲聊不立、粒度）的阈值，12 §6 说「在 S0 定」。 | ※ 在 50 条金标上，闲聊误立率 ≤ 5%（分母 = 金标里的闲聊条数）、粒度一致率 ≥ 85%、漏立率 ≤ 5%，其中需回复或要拍板的 0 漏 | 不在这四份的范围里，但 S0 要定 |
 | Q11 | 巡检旧状态页留多久？ | ※ 30 天，每个项目至少保留最新 1 条正常页 | `patrols` |
 | Q12 | 首选节点怎么标？ | ※ `seat_rank`（我在设备页设，Mac 0、VPS 1），同值按 `device_id` 升序；不按平台名硬编码 | `devices.seat_rank` |
 | Q13 | 邮件外发能不能 `as: bot`？ | ※ 不能：拆出 `BotChannelSpec`（没有 `email`），schema 层静态拒绝 | `project::BotChannelSpec` |
