@@ -1,0 +1,286 @@
+//! Bot-identity Feishu OpenAPI calls the hub needs for reading: tenant token, chat message history
+//! (backfill after a disconnect, P3: Feishu does not redeliver), and the bot's chat list (names).
+//!
+//! User-identity reads and owner sends go through `lark-cli` instead (12 §6); that lives with the outbox.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tokio::sync::Mutex;
+
+use crate::feishu::FeishuError;
+use crate::feishu::client::DEFAULT_FEISHU_DOMAIN;
+use crate::feishu::message::HistoryMessage;
+use crate::feishu::redact::{Redactor, SecretString};
+
+/// Feishu caps `page_size` at 50 for message history.
+pub const HISTORY_PAGE_SIZE: u32 = 50;
+/// Refresh the tenant token this long before Feishu says it expires.
+const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(300);
+/// Token rejected as invalid / expired: refresh once and retry.
+const TOKEN_INVALID_CODES: &[i64] = &[99_991_661, 99_991_663, 99_991_668];
+
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// One page of a paged list call.
+#[derive(Debug, Clone)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub next: Option<String>,
+}
+
+/// A group the bot is in.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ChatInfo {
+    pub chat_id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// What backfill needs from Feishu. Real impl is [`OpenApi`]; tests use an in-memory fake.
+pub trait MessageHistory: Send + Sync {
+    /// Messages in `chat_id` with `start_s <= create_time <= end_s` (seconds), oldest first.
+    fn list_messages<'a>(
+        &'a self,
+        chat_id: &'a str,
+        start_s: i64,
+        end_s: i64,
+        page_token: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Page<HistoryMessage>, FeishuError>>;
+
+    /// Groups the bot belongs to (p2p chats are not listed by Feishu).
+    fn list_chats<'a>(
+        &'a self,
+        page_token: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Page<ChatInfo>, FeishuError>>;
+}
+
+#[derive(Deserialize)]
+struct Envelope<T> {
+    code: i64,
+    #[serde(default)]
+    msg: String,
+    data: Option<T>,
+}
+
+#[derive(Deserialize)]
+struct ListData<T> {
+    #[serde(default = "Vec::new")]
+    items: Vec<T>,
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    page_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct TokenResp {
+    code: i64,
+    #[serde(default)]
+    msg: String,
+    #[serde(default)]
+    tenant_access_token: Option<String>,
+    #[serde(default)]
+    expire: u64,
+}
+
+struct CachedToken {
+    token: SecretString,
+    refresh_at: Instant,
+}
+
+/// Bot-identity OpenAPI client. Cheap to clone.
+#[derive(Clone)]
+pub struct OpenApi {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    base: String,
+    app_id: String,
+    app_secret: SecretString,
+    http: reqwest::Client,
+    redactor: Redactor,
+    token: Mutex<Option<CachedToken>>,
+}
+
+impl std::fmt::Debug for OpenApi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenApi")
+            .field("base", &self.inner.base)
+            .finish_non_exhaustive()
+    }
+}
+
+impl OpenApi {
+    /// `domain` is `https://open.feishu.cn` in production or a local fake in tests.
+    pub fn new(
+        domain: Option<&str>,
+        app_id: impl Into<String>,
+        app_secret: SecretString,
+        timeout: Duration,
+    ) -> Result<Self, FeishuError> {
+        let app_id = app_id.into();
+        let redactor = Redactor::new([app_secret.expose(), app_id.as_str()]);
+        let http = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|e| FeishuError::Config(redactor.redact(&e.to_string())))?;
+        let base = format!(
+            "{}/open-apis",
+            domain
+                .unwrap_or(DEFAULT_FEISHU_DOMAIN)
+                .trim_end_matches('/')
+        );
+        Ok(Self {
+            inner: Arc::new(Inner {
+                base,
+                app_id,
+                app_secret,
+                http,
+                redactor,
+                token: Mutex::new(None),
+            }),
+        })
+    }
+
+    pub fn redactor(&self) -> &Redactor {
+        &self.inner.redactor
+    }
+
+    async fn tenant_token(&self, force: bool) -> Result<SecretString, FeishuError> {
+        let mut slot = self.inner.token.lock().await;
+        if !force
+            && let Some(c) = slot.as_ref()
+            && Instant::now() < c.refresh_at
+        {
+            return Ok(c.token.clone());
+        }
+        let resp = self
+            .inner
+            .http
+            .post(format!(
+                "{}/auth/v3/tenant_access_token/internal",
+                self.inner.base
+            ))
+            .json(&json!({ "app_id": self.inner.app_id, "app_secret": self.inner.app_secret.expose() }))
+            .send()
+            .await
+            .map_err(|e| self.api_err(&e.to_string()))?;
+        let body: TokenResp = resp
+            .json()
+            .await
+            .map_err(|e| self.api_err(&e.to_string()))?;
+        let token = match (body.code, body.tenant_access_token) {
+            (0, Some(t)) if !t.is_empty() => SecretString::new(t),
+            (code, _) => {
+                return Err(self.api_err(&format!("tenant token code={code} msg={}", body.msg)));
+            }
+        };
+        let ttl = Duration::from_secs(body.expire.max(60));
+        *slot = Some(CachedToken {
+            token: token.clone(),
+            refresh_at: Instant::now() + ttl.saturating_sub(TOKEN_REFRESH_MARGIN),
+        });
+        Ok(token)
+    }
+
+    /// GET `{base}{path}` with the tenant token; refreshes the token once if Feishu rejects it.
+    async fn get<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, String)],
+    ) -> Result<T, FeishuError> {
+        let mut url = url::Url::parse(&format!("{}{}", self.inner.base, path))
+            .map_err(|e| self.api_err(&e.to_string()))?;
+        url.query_pairs_mut()
+            .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
+        let mut force = false;
+        loop {
+            let token = self.tenant_token(force).await?;
+            let resp = self
+                .inner
+                .http
+                .get(url.clone())
+                .bearer_auth(token.expose())
+                .send()
+                .await
+                .map_err(|e| self.api_err(&e.to_string()))?;
+            let status = resp.status();
+            let body: Value = resp
+                .json()
+                .await
+                .map_err(|e| self.api_err(&format!("http {status}: {e}")))?;
+            let env: Envelope<T> =
+                serde_json::from_value(body).map_err(|e| self.api_err(&e.to_string()))?;
+            if env.code == 0 {
+                return env.data.ok_or_else(|| self.api_err("response has no data"));
+            }
+            if !force && TOKEN_INVALID_CODES.contains(&env.code) {
+                force = true;
+                continue;
+            }
+            return Err(self.api_err(&format!("{path} code={} msg={}", env.code, env.msg)));
+        }
+    }
+
+    fn api_err(&self, msg: &str) -> FeishuError {
+        FeishuError::Endpoint(self.inner.redactor.redact(msg))
+    }
+}
+
+impl MessageHistory for OpenApi {
+    fn list_messages<'a>(
+        &'a self,
+        chat_id: &'a str,
+        start_s: i64,
+        end_s: i64,
+        page_token: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Page<HistoryMessage>, FeishuError>> {
+        Box::pin(async move {
+            let mut q = vec![
+                ("container_id_type", "chat".to_owned()),
+                ("container_id", chat_id.to_owned()),
+                ("start_time", start_s.to_string()),
+                ("end_time", end_s.to_string()),
+                ("sort_type", "ByCreateTimeAsc".to_owned()),
+                ("page_size", HISTORY_PAGE_SIZE.to_string()),
+            ];
+            if let Some(t) = page_token {
+                q.push(("page_token", t.to_owned()));
+            }
+            let d: ListData<HistoryMessage> = self.get("/im/v1/messages", &q).await?;
+            Ok(page(d))
+        })
+    }
+
+    fn list_chats<'a>(
+        &'a self,
+        page_token: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Page<ChatInfo>, FeishuError>> {
+        Box::pin(async move {
+            let mut q = vec![("page_size", "100".to_owned())];
+            if let Some(t) = page_token {
+                q.push(("page_token", t.to_owned()));
+            }
+            let d: ListData<ChatInfo> = self.get("/im/v1/chats", &q).await?;
+            Ok(page(d))
+        })
+    }
+}
+
+fn page<T>(d: ListData<T>) -> Page<T> {
+    Page {
+        items: d.items,
+        next: d.page_token.filter(|t| d.has_more && !t.is_empty()),
+    }
+}
+
+#[cfg(test)]
+#[path = "openapi_tests.rs"]
+mod tests;

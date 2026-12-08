@@ -5,10 +5,16 @@
 //! fragmented large-event reassembly, typed event dispatch (`im.message.receive_v1`,
 //! `card.action.trigger`) preserving unknown fields, reconnect backfill hook trait, and strict
 //! credential/identity log redaction.
+//!
+//! S1 adds ingest (`ingest`): messages into `ut.db`, owner DMs onto the main lane, and history
+//! backfill after reconnects (`openapi`), since Feishu does not redeliver missed events.
 
 pub mod client;
 pub mod event;
 pub mod fragment;
+pub mod ingest;
+pub mod message;
+pub mod openapi;
 pub mod proto;
 pub mod redact;
 
@@ -30,6 +36,12 @@ pub use fragment::{
     DEFAULT_FRAGMENT_TTL, DEFAULT_MAX_FRAGMENTS, DEFAULT_MAX_INFLIGHT, ExpiredFragment,
     FragmentAssembler, FragmentError, FragmentMeta,
 };
+pub use ingest::{
+    BackfillReport, Backfiller, CardActionSink, FeishuInbound, Ingest, IngestConfig, IngestError,
+    Ingested, LaneWake, MAIN_LANE, NoopCardSink,
+};
+pub use message::{IncomingMessage, Mention};
+pub use openapi::{ChatInfo, MessageHistory, OpenApi, Page};
 pub use proto::{AckPayload, Frame, FrameMethod, Header, header_key, message_type};
 pub use redact::{Redactor, SecretString};
 
