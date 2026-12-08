@@ -1842,8 +1842,28 @@ async fn self_access_audit_failure_refuses_grants() {
     let tok = fx
         .issue("r_audit", OriginKind::Owner, Venue::Client, None)
         .await;
+    // self_list reaches the audit only with a memory backend attached.
+    let memory = Arc::new(
+        crate::memory::MemoryRepo::open_or_init(
+            fx._dir.path().join("agent-home"),
+            fx.store.clone(),
+            fx.secrets.clone(),
+        )
+        .unwrap(),
+    );
+    let mcp = fx.mcp.clone().with_memory(memory);
     fx.sql("DROP TABLE self_access", Vec::new()).await;
-    let r = fx.call(&tok, "untread.self_list", json!({})).await;
+    let r = mcp
+        .handle_node_call(
+            &node(),
+            McpCall {
+                call_id: "a1".into(),
+                token: tok.clone(),
+                tool: "untread.self_list".into(),
+                args: json!({}),
+            },
+        )
+        .await;
     assert!(!r.ok);
     assert!(
         r.result["error"].as_str().unwrap().contains("refused"),

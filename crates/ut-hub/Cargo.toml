@@ -17,6 +17,8 @@ base64 = "=0.23.1"
 croner = { version = "=5.0.1", default-features = false, features = ["std", "jiff"] }
 fastrand = "=2.5.0"
 getrandom = "=0.4.4"
+# Pure-Rust git backend for `agent-home` memory repo (12 §7.1): write-immediately-commits without spawning `git`.
+gix = { version = "=0.91.0", default-features = false, features = ["sha1", "revision"] }
 hex = "=0.4.3"
 # Time zones for cron (`UT_TZ` / system zone); same crate croner evaluates with.
 jiff = "=1.1.0"

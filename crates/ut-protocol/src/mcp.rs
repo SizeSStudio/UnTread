@@ -10,8 +10,11 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use sha2::{Digest, Sha256};
+
 use crate::api::types::{OutboundId, ProjectId, TsMs};
 use crate::api::views::{ChannelKind, Identity, OutboxMeta};
+use crate::node::ManagedRules;
 
 /// `McpCall.tool` 取这个值时，主回 [`ToolsListResult`]，不执行任何工具。
 pub const TOOLS_LIST: &str = "tools/list";
@@ -347,6 +350,98 @@ pub struct WaitingListArgs {
     pub limit: Option<u32>,
 }
 
+// ---------------------------------------------------------------- §4.3 托管段
+
+/// 用户级规则文件里 UT 管理的那一段：`START{hash}SUFFIX\n正文\nEND`。主和节点都用这几个函数渲染、
+/// 拼接、取哈希，格式只有一份（评审 #15）。
+pub const MANAGED_START_PREFIX: &str = "<!-- UT:MANAGED:START hash=";
+pub const MANAGED_START_SUFFIX: &str = " -->";
+pub const MANAGED_END_MARKER: &str = "<!-- UT:MANAGED:END -->";
+
+/// 规则原文的规范形：CRLF 变 LF、去行尾空白、去首尾空行。哈希按它算，两边写法不同也算同一份。
+pub fn normalize_rules_text(raw: &str) -> String {
+    let lf = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = lf.lines().map(str::trim_end).collect();
+    let start = lines
+        .iter()
+        .position(|l| !l.is_empty())
+        .unwrap_or(lines.len());
+    let end = lines
+        .iter()
+        .rposition(|l| !l.is_empty())
+        .map(|i| i + 1)
+        .unwrap_or(start);
+    if start >= end {
+        String::new()
+    } else {
+        lines[start..end].join("\n")
+    }
+}
+
+/// 规范形正文的 sha256（小写十六进制）。
+pub fn hash_rules_text(text: &str) -> String {
+    let digest = Sha256::digest(normalize_rules_text(text).as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// 从原文得到要下发的 [`ManagedRules`]（正文已规范化，哈希按规范形）。
+pub fn managed_rules(raw: &str) -> ManagedRules {
+    let text = normalize_rules_text(raw);
+    let hash = hash_rules_text(&text);
+    ManagedRules { hash, text }
+}
+
+/// 带标记的整段，不带结尾换行。
+pub fn render_managed_block(rules: &ManagedRules) -> String {
+    format!(
+        "{MANAGED_START_PREFIX}{}{MANAGED_START_SUFFIX}\n{}\n{MANAGED_END_MARKER}",
+        rules.hash,
+        rules.text.trim()
+    )
+}
+
+/// 只替换 `existing` 里的托管段，段外原样保留；没有就追加到末尾（空一行）。结果以换行结尾。
+pub fn splice_managed_section(existing: &str, rules: &ManagedRules) -> String {
+    let block = render_managed_block(rules);
+    if let Some(start) = existing.find(MANAGED_START_PREFIX)
+        && let Some(end_rel) = existing[start..].find(MANAGED_END_MARKER)
+    {
+        let end = start + end_rel + MANAGED_END_MARKER.len();
+        let mut out = format!("{}{block}{}", &existing[..start], &existing[end..]);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        return out;
+    }
+    let trimmed = existing.trim_end_matches('\n');
+    if trimmed.is_empty() {
+        format!("{block}\n")
+    } else {
+        format!("{trimmed}\n\n{block}\n")
+    }
+}
+
+/// 现有托管段的哈希（段不完整时 `None`）。
+pub fn extract_managed_hash(content: &str) -> Option<String> {
+    let start = content.find(MANAGED_START_PREFIX)?;
+    let after = &content[start + MANAGED_START_PREFIX.len()..];
+    let end = after.find(MANAGED_START_SUFFIX)?;
+    let hash = after[..end].trim();
+    if hash.is_empty() || !content[start..].contains(MANAGED_END_MARKER) {
+        return None;
+    }
+    Some(hash.to_owned())
+}
+
+/// 现有托管段的正文（不含标记，去首尾空白）。
+pub fn extract_managed_text(content: &str) -> Option<String> {
+    let start = content.find(MANAGED_START_PREFIX)?;
+    let header_end = content[start..].find(MANAGED_START_SUFFIX)?;
+    let body_start = start + header_end + MANAGED_START_SUFFIX.len();
+    let end_rel = content[body_start..].find(MANAGED_END_MARKER)?;
+    Some(content[body_start..body_start + end_rel].trim().to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -359,6 +454,38 @@ mod tests {
         assert_eq!(McpTool::from_name("ut_whoami"), Some(McpTool::Whoami));
         assert_eq!(McpTool::from_name("send"), Some(McpTool::Send));
         assert_eq!(McpTool::from_name(TOOLS_LIST), None);
+    }
+
+    #[test]
+    fn managed_section_render_splice_hash_round_trip() {
+        let r = managed_rules("\r\n\n# Rules  \r\n- be terse\n\n");
+        assert_eq!(r.text, "# Rules\n- be terse");
+        assert_eq!(r.hash, hash_rules_text("# Rules\n- be terse\n"));
+        assert_eq!(r.hash.len(), 64);
+
+        let user = "my own line\n";
+        let once = splice_managed_section(user, &r);
+        assert!(once.starts_with("my own line\n\n<!-- UT:MANAGED:START hash="));
+        assert!(once.ends_with("<!-- UT:MANAGED:END -->\n"));
+        assert_eq!(
+            extract_managed_hash(&once).as_deref(),
+            Some(r.hash.as_str())
+        );
+        assert_eq!(
+            extract_managed_text(&once).as_deref(),
+            Some(r.text.as_str())
+        );
+        // Idempotent, and a new version replaces only the managed part.
+        assert_eq!(splice_managed_section(&once, &r), once);
+        let r2 = managed_rules("- be kind");
+        let twice = splice_managed_section(&once, &r2);
+        assert!(twice.starts_with("my own line\n\n"));
+        assert_eq!(extract_managed_text(&twice).as_deref(), Some("- be kind"));
+        assert_eq!(twice.matches(MANAGED_START_PREFIX).count(), 1);
+        assert_eq!(
+            splice_managed_section("", &r2),
+            format!("{}\n", render_managed_block(&r2))
+        );
     }
 
     #[test]
