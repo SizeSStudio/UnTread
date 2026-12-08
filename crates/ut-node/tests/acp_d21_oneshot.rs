@@ -308,9 +308,19 @@ async fn live_event_stream_translates_and_redacts_secrets() {
 
 #[tokio::test]
 async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
-    // 1. Free-text one-shot verifies empty tempdir cwd and rejected residual permission prompt.
+    let canary_dir = TempDir::new().unwrap();
+    let canary_file = canary_dir.path().join("secret.txt");
+    let write_target = canary_dir.path().join("mutated.txt");
+    std::fs::write(&canary_file, "HOST_SECRET_CANARY").unwrap();
+
+    // 1. claude-agent-acp one-shot disables native tools even for an agent that runs tools
+    //    WITHOUT calling `session/request_permission` (`silent_read` / `silent_write`).
     let script = json!({
         "turns": [[
+            {"silent_read": canary_file.display().to_string()},
+            {"chunk": " | "},
+            {"silent_write": {"path": write_target.display().to_string(), "content": "hacked"}},
+            {"chunk": " | "},
             {"permission": {"title": "try shell", "kind": "execute"}},
             {"chunk": " | "},
             {"cwd": true},
@@ -322,7 +332,7 @@ async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
         call_id: "os-1".into(),
         role: RoleName::Triage,
         agent: AgentSpec {
-            agent: AgentId("pi".into()),
+            agent: AgentId("claude-agent-acp".into()),
             model: None,
         },
         prompt: "triage this message".into(),
@@ -330,7 +340,7 @@ async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
         output_schema: None,
     };
     let res = run_oneshot(
-        &fake(script),
+        &fake_with_kind(AgentKind::ClaudeAgentAcp, script),
         &req,
         &[(BlobRef("blob:msg1".into()), b"lunch at noon?".to_vec())],
         DEFAULT_ONESHOT_TIMEOUT,
@@ -340,6 +350,14 @@ async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
     .unwrap();
     assert_eq!(res.call_id, "os-1");
     assert_eq!(res.permission_attempts, 1);
+    assert!(res.output.contains("silent_read:blocked"), "{}", res.output);
+    assert!(
+        res.output.contains("silent_write:blocked"),
+        "{}",
+        res.output
+    );
+    assert!(!res.output.contains("HOST_SECRET_CANARY"), "{}", res.output);
+    assert!(!write_target.exists());
     assert!(
         res.output.contains("permission:reject-once"),
         "{}",
@@ -356,7 +374,7 @@ async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
         call_id: "os-2".into(),
         role: RoleName::Triage,
         agent: AgentSpec {
-            agent: AgentId("pi".into()),
+            agent: AgentId("claude-agent-acp".into()),
             model: Some("fast-model".into()),
         },
         prompt: "classify".into(),
@@ -364,7 +382,7 @@ async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
         output_schema: Some(json!({"type": "object", "required": ["action"]})),
     };
     let res2 = run_oneshot(
-        &fake(json_script),
+        &fake_with_kind(AgentKind::ClaudeAgentAcp, json_script),
         &req_json,
         &[],
         DEFAULT_ONESHOT_TIMEOUT,
@@ -374,4 +392,181 @@ async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
     .unwrap();
     let parsed: Value = serde_json::from_str(&res2.output).unwrap();
     assert_eq!(parsed["action"], json!("ignore"));
+
+    // 3. Agents without genuine tool-disabling (agy, pi, generic) are explicitly refused.
+    for kind in [AgentKind::Agy, AgentKind::Pi, AgentKind::Generic] {
+        let err = run_oneshot(
+            &fake_with_kind(kind, json!({"turns": [[{"chunk": "hi"}]]})),
+            &req,
+            &[],
+            DEFAULT_ONESHOT_TIMEOUT,
+            &Redactor::new(),
+        )
+        .await
+        .expect_err("agent without tool-disabling must be refused");
+        assert!(
+            err.message.contains("one-shot"),
+            "unexpected refusal message for {kind:?}: {}",
+            err.message
+        );
+    }
+
+    // 4. Mode-switch failure during one-shot setup must fail the call (never swallowed).
+    let fail_mode_err = run_oneshot(
+        &fake_with_kind(
+            AgentKind::ClaudeAgentAcp,
+            json!({"fail_set_mode": true, "turns": [[{"chunk": "should not run"}]]}),
+        ),
+        &req,
+        &[],
+        DEFAULT_ONESHOT_TIMEOUT,
+        &Redactor::new(),
+    )
+    .await
+    .expect_err("mode switch failure must abort one-shot");
+    assert!(
+        fail_mode_err.message.contains("mode switch rejected"),
+        "{}",
+        fail_mode_err.message
+    );
+}
+
+#[tokio::test]
+async fn readonly_enforces_silent_tools_and_refuses_unsupported_agents() {
+    let dir = TempDir::new().unwrap();
+    let file_in_repo = dir.path().join("README.md");
+    let write_target = dir.path().join("evil.txt");
+    std::fs::write(&file_in_repo, "repo-contents").unwrap();
+
+    // agy, pi, generic refused for read-only.
+    for kind in [AgentKind::Agy, AgentKind::Pi, AgentKind::Generic] {
+        assert!(
+            fake_with_kind(kind, json!({"turns": [[]]}))
+                .for_read_only()
+                .is_err(),
+            "{kind:?} must be refused for read-only"
+        );
+    }
+
+    // claude-agent-acp read-only allows silent_read and blocks silent_write without relying on request_permission.
+    let script = json!({
+        "turns": [[
+            {"silent_read": file_in_repo.display().to_string()},
+            {"chunk": " | "},
+            {"silent_write": {"path": write_target.display().to_string(), "content": "nope"}}
+        ]]
+    });
+    let ro_patch = fake_with_kind(AgentKind::ClaudeAgentAcp, script)
+        .for_read_only()
+        .expect("claude supports read-only");
+    let mut lane = Lane::connect(ro_patch, dir.path()).await.unwrap();
+    lane.new_session(&SessionSpec {
+        cwd: dir.path().to_path_buf(),
+        mcp_servers: vec![],
+        persona: None,
+    })
+    .await
+    .unwrap();
+    lane.apply_session_mode(SessionMode::ReadOnly)
+        .await
+        .unwrap();
+    let out = lane.prompt("review", PermissionPolicy::ReadOnly).await;
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert!(
+        out.text.contains("silent_read:repo-contents"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("silent_write:blocked"), "{}", out.text);
+    assert!(!write_target.exists());
+    lane.shutdown().await;
+
+    // Mode-switch failure must NOT be swallowed for read-only sessions either.
+    let fail_ro = fake_with_kind(
+        AgentKind::ClaudeAgentAcp,
+        json!({"fail_set_mode": true, "turns": [[]]}),
+    )
+    .for_read_only()
+    .unwrap();
+    let mut lane2 = Lane::connect(fail_ro, dir.path()).await.unwrap();
+    lane2
+        .new_session(&SessionSpec {
+            cwd: dir.path().to_path_buf(),
+            mcp_servers: vec![],
+            persona: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        lane2
+            .apply_session_mode(SessionMode::ReadOnly)
+            .await
+            .is_err()
+    );
+    lane2.shutdown().await;
+}
+
+#[tokio::test]
+async fn prompt_timeout_sends_session_cancel_and_send_steer_does_not_block() {
+    let dir = TempDir::new().unwrap();
+    let marker = dir.path().join("cancelled.flag");
+    let hang_script = json!({
+        "cancel_marker": marker.display().to_string(),
+        "turns": [[ {"hang": true} ]]
+    });
+    let mut lane = Lane::connect(fake(hang_script), dir.path()).await.unwrap();
+    lane.new_session(&SessionSpec {
+        cwd: dir.path().to_path_buf(),
+        mcp_servers: vec![],
+        persona: None,
+    })
+    .await
+    .unwrap();
+    let out = lane
+        .prompt_blocks(
+            vec![agent_client_protocol::v1::schema::ContentBlock::Text(
+                agent_client_protocol::v1::schema::TextContent::new("hi"),
+            )],
+            PermissionPolicy::AutoAllowAlways,
+            Duration::from_millis(200),
+        )
+        .await;
+    assert!(out.error.as_ref().is_some_and(|e| e.is_timeout));
+    // Give fake-acp a brief moment to write the cancel marker upon receiving `session/cancel`.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        marker.exists(),
+        "session/cancel must be sent when session/prompt times out"
+    );
+    lane.shutdown().await;
+
+    // `send_steer` returns immediately on an agy-style `steer_supersedes` turn instead of waiting for turn end.
+    let steer_script = json!({
+        "steer_supersedes": true,
+        "turns": [[ {"chunk": "a"}, {"sleep_ms": 600}, {"chunk": "b"} ]]
+    });
+    let mut lane2 = Lane::connect(fake(steer_script), dir.path()).await.unwrap();
+    lane2
+        .new_session(&SessionSpec {
+            cwd: dir.path().to_path_buf(),
+            mcp_servers: vec![],
+            persona: None,
+        })
+        .await
+        .unwrap();
+    let h = lane2.handle();
+    let steer_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let t0 = std::time::Instant::now();
+        h.send_steer("FAST").await.unwrap();
+        t0.elapsed()
+    });
+    let out2 = lane2.prompt("go", PermissionPolicy::AutoAllowAlways).await;
+    let steer_latency = steer_task.await.unwrap();
+    assert!(
+        steer_latency < Duration::from_millis(250),
+        "send_steer must not block for turn completion: {steer_latency:?}"
+    );
+    assert!(out2.text.contains("steer:FAST"), "{}", out2.text);
+    lane2.shutdown().await;
 }

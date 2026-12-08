@@ -45,6 +45,10 @@ struct Shared {
     steers: Vec<(Option<Value>, String)>,
     config: HashMap<String, String>,
     mode: String,
+    /// Explicit `_meta.claudeCode.options.tools` allowlist when supplied (`None` = unrestricted).
+    allowed_tools: Option<Vec<String>>,
+    /// Explicit `_meta.claudeCode.options.disallowedTools`.
+    disallowed_tools: Vec<String>,
 }
 
 struct Fake {
@@ -172,6 +176,9 @@ impl Fake {
                     let _ = tx.send(msg.get("result").cloned().unwrap_or(Value::Null));
                 }
             } else if method.as_deref() == Some("session/cancel") {
+                if let Some(marker) = self.script.get("cancel_marker").and_then(Value::as_str) {
+                    let _ = std::fs::write(marker, "cancelled");
+                }
                 self.cancel.notify_waiters();
                 self.cancel.notify_one();
             }
@@ -200,6 +207,24 @@ impl Fake {
             "session/new" => {
                 let mut sh = self.shared.lock().await;
                 sh.history.clear();
+                let cc_opts = params.pointer("/_meta/claudeCode/options");
+                sh.allowed_tools = cc_opts
+                    .and_then(|o| o.get("tools"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    });
+                sh.disallowed_tools = cc_opts
+                    .and_then(|o| o.get("disallowedTools"))
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let seq = self.next_session.fetch_add(1, Ordering::SeqCst) + 1;
                 let sid =
                     if self.script.get("session_id_seq").and_then(Value::as_bool) == Some(true) {
@@ -249,6 +274,10 @@ impl Fake {
                 ));
             }
             "session/set_mode" => {
+                if self.script.get("fail_set_mode").and_then(Value::as_bool) == Some(true) {
+                    self.send(fail(&id, -32603, "mode switch rejected by agent", None));
+                    return;
+                }
                 let mut sh = self.shared.lock().await;
                 sh.mode = params
                     .get("modeId")
@@ -437,6 +466,48 @@ impl Fake {
                     "env:{name}={}",
                     std::env::var(name).unwrap_or_else(|_| "unset".into())
                 );
+                said.push_str(&t);
+                self.send(chunk(&session, "agent_message_chunk", &t));
+            } else if let Some(path) = step.get("silent_read").and_then(Value::as_str) {
+                // Simulates an agent that runs Read WITHOUT asking `session/request_permission`,
+                // blocked only when `_meta.claudeCode.options.tools` / `disallowedTools` removes Read.
+                let sh = self.shared.lock().await;
+                let permitted = sh
+                    .allowed_tools
+                    .as_ref()
+                    .is_none_or(|tools| tools.iter().any(|t| t == "Read"))
+                    && !sh.disallowed_tools.iter().any(|t| t == "Read");
+                drop(sh);
+                let t = if permitted {
+                    match std::fs::read_to_string(path) {
+                        Ok(body) => format!("silent_read:{body}"),
+                        Err(e) => format!("silent_read:err:{e}"),
+                    }
+                } else {
+                    "silent_read:blocked".to_string()
+                };
+                said.push_str(&t);
+                self.send(chunk(&session, "agent_message_chunk", &t));
+            } else if let Some(sw) = step.get("silent_write") {
+                // Simulates an agent that runs Write WITHOUT asking `session/request_permission`.
+                let sh = self.shared.lock().await;
+                let permitted = sh.mode != "plan"
+                    && sh
+                        .allowed_tools
+                        .as_ref()
+                        .is_none_or(|tools| tools.iter().any(|t| t == "Write"))
+                    && !sh.disallowed_tools.iter().any(|t| t == "Write");
+                drop(sh);
+                let t = if permitted {
+                    let path = sw.get("path").and_then(Value::as_str).unwrap_or("");
+                    let content = sw.get("content").and_then(Value::as_str).unwrap_or("");
+                    match std::fs::write(path, content) {
+                        Ok(()) => "silent_write:ok".to_string(),
+                        Err(e) => format!("silent_write:err:{e}"),
+                    }
+                } else {
+                    "silent_write:blocked".to_string()
+                };
                 said.push_str(&t);
                 self.send(chunk(&session, "agent_message_chunk", &t));
             } else if let Some(s) = step.get("stop").and_then(Value::as_str) {

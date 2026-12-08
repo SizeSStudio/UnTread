@@ -18,7 +18,7 @@ use tokio::task::JoinSet;
 use ut_protocol::api::types::AgentCapabilities;
 use ut_protocol::node::{AgentEvent, SessionMode};
 
-use super::patch::{AgentPatch, SessionCaps, WidestMode};
+use super::patch::{AgentPatch, SessionCaps, ToolPolicy, WidestMode};
 use super::translate::TurnTranslator;
 use super::{AcpConn, AcpError, ConnHandle, ErrorClass, Inbound};
 use crate::redact::Redactor;
@@ -136,6 +136,14 @@ pub struct SteerRecord {
 
 type SteerReply = oneshot::Sender<Result<Value, AcpError>>;
 
+struct SteerRequest {
+    text: String,
+    /// Signaled immediately once the steer `session/prompt` is dispatched into the running turn.
+    dispatched: Option<oneshot::Sender<Result<(), AcpError>>>,
+    /// Signaled when the steer's `session/prompt` RPC resolves (on agy: at end of the whole turn).
+    reply: Option<SteerReply>,
+}
+
 impl TurnOutcome {
     /// §4.1 class of how this turn failed, if it failed.
     pub fn error_class(&self) -> Option<&ErrorClass> {
@@ -182,8 +190,8 @@ pub struct Lane {
     pub context_size: Option<u64>,
     /// Slash commands from the latest `available_commands_update`.
     pub commands: Vec<String>,
-    steer_tx: mpsc::UnboundedSender<(String, SteerReply)>,
-    steer_rx: mpsc::UnboundedReceiver<(String, SteerReply)>,
+    steer_tx: mpsc::UnboundedSender<SteerRequest>,
+    steer_rx: mpsc::UnboundedReceiver<SteerRequest>,
     running: Arc<AtomicBool>,
 }
 
@@ -192,22 +200,48 @@ pub struct Lane {
 pub struct LaneHandle {
     conn: ConnHandle,
     session_id: String,
-    steer_tx: mpsc::UnboundedSender<(String, SteerReply)>,
+    steer_tx: mpsc::UnboundedSender<SteerRequest>,
     running: Arc<AtomicBool>,
 }
 
 impl LaneHandle {
-    /// Steer the running turn with a second `session/prompt` (raw: the schema has no "steer" notion). The turn
-    /// itself sends it, so the turn does not end before this request does: agy answers the *original* prompt
-    /// with `end_turn` the moment a steer arrives and carries on under the steer's request id (P2 trace).
-    /// Err when no turn is running: the caller queues the text for the next turn (TS `queued_steers`).
+    /// Steer the running turn and wait for the steer `session/prompt` response.
+    /// Note: on `agy`, the steer request carries the remainder of the turn and only resolves at turn
+    /// end; event-loop callers that must not block should use [`Self::send_steer`] instead.
     pub async fn steer(&self, text: &str) -> Result<Value, AcpError> {
         if !self.running.load(Ordering::SeqCst) {
             return Err(AcpError::new(None, "no turn running", None));
         }
         let (tx, rx) = oneshot::channel();
         self.steer_tx
-            .send((text.to_string(), tx))
+            .send(SteerRequest {
+                text: text.to_string(),
+                dispatched: None,
+                reply: Some(tx),
+            })
+            .map_err(|_| AcpError::transport("lane gone"))?;
+        rx.await.unwrap_or_else(|_| {
+            Err(AcpError::new(
+                None,
+                "turn ended before the steer was sent",
+                None,
+            ))
+        })
+    }
+
+    /// Dispatch a mid-turn steer and confirm as soon as it is accepted into the active turn,
+    /// without waiting for the steer `session/prompt` response (which on agy waits for turn end).
+    pub async fn send_steer(&self, text: &str) -> Result<(), AcpError> {
+        if !self.running.load(Ordering::SeqCst) {
+            return Err(AcpError::new(None, "no turn running", None));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.steer_tx
+            .send(SteerRequest {
+                text: text.to_string(),
+                dispatched: Some(tx),
+                reply: None,
+            })
             .map_err(|_| AcpError::transport("lane gone"))?;
         rx.await.unwrap_or_else(|_| {
             Err(AcpError::new(
@@ -294,10 +328,8 @@ impl Lane {
     pub async fn new_session(&mut self, spec: &SessionSpec) -> Result<&Value, AcpError> {
         let mut req =
             NewSessionRequest::new(spec.cwd.clone()).mcp_servers(spec.mcp_servers.clone());
-        if let Some(p) = &spec.persona {
-            let (sp, meta) = self.patch.persona(p);
-            req = req.system_prompt(sp).meta(meta);
-        }
+        let (sp, meta) = self.patch.merge_session_meta(spec.persona.as_deref());
+        req = req.system_prompt(sp).meta(meta);
         let v = self
             .conn
             .request_typed("session/new", &req, SESSION_TIMEOUT)
@@ -313,8 +345,11 @@ impl Lane {
 
     /// `session/load`: the agent replays history as `session/update`s (collected in `idle_updates`).
     pub async fn load_session(&mut self, id: &str, spec: &SessionSpec) -> Result<&Value, AcpError> {
-        let req = LoadSessionRequest::new(id.to_string(), spec.cwd.clone())
+        let mut req = LoadSessionRequest::new(id.to_string(), spec.cwd.clone())
             .mcp_servers(spec.mcp_servers.clone());
+        if let Some(meta) = self.patch.session_meta() {
+            req = req.meta(Some(meta));
+        }
         self.idle_updates.clear();
         let v = self
             .conn
@@ -334,10 +369,8 @@ impl Lane {
     ) -> Result<&Value, AcpError> {
         let mut req = ResumeSessionRequest::new(id.to_string(), spec.cwd.clone())
             .mcp_servers(spec.mcp_servers.clone());
-        if let Some(p) = &spec.persona {
-            let (sp, meta) = self.patch.persona(p);
-            req = req.system_prompt(sp).meta(meta);
-        }
+        let (sp, meta) = self.patch.merge_session_meta(spec.persona.as_deref());
+        req = req.system_prompt(sp).meta(meta);
         self.idle_updates.clear();
         let v = self
             .conn
@@ -381,16 +414,42 @@ impl Lane {
     }
 
     /// Apply a protocol [`SessionMode`] (`Widest` or `ReadOnly`) using this agent's patch.
+    ///
+    /// For `SessionMode::ReadOnly`, the patch must have been prepared via `AgentPatch::for_read_only()`
+    /// and must expose a concrete read-only mode; agents without enforced read-only support fail here.
     pub async fn apply_session_mode(&mut self, mode: SessionMode) -> Result<WidestMode, AcpError> {
         let spec = match mode {
             SessionMode::Widest => self.patch.widest_mode(),
-            SessionMode::ReadOnly => self.patch.read_only_mode(),
+            SessionMode::ReadOnly => {
+                if self.patch.tool_policy != ToolPolicy::ReadOnly {
+                    return Err(AcpError::new(
+                        None,
+                        format!(
+                            "agent {} lane was not initialized with AgentPatch::for_read_only()",
+                            self.patch.kind.canonical_id()
+                        ),
+                        None,
+                    ));
+                }
+                let ro = self.patch.read_only_mode();
+                if ro == WidestMode::None {
+                    return Err(AcpError::new(
+                        None,
+                        format!(
+                            "agent {} does not support an enforced read-only mode",
+                            self.patch.kind.canonical_id()
+                        ),
+                        None,
+                    ));
+                }
+                ro
+            }
         };
         self.apply_mode_spec(&spec).await?;
         Ok(spec)
     }
 
-    async fn apply_mode_spec(&mut self, spec: &WidestMode) -> Result<(), AcpError> {
+    pub async fn apply_mode_spec(&mut self, spec: &WidestMode) -> Result<(), AcpError> {
         match spec {
             WidestMode::ConfigOption { config_id, value } => {
                 self.set_config_option(config_id, value).await?;
@@ -526,7 +585,8 @@ impl Lane {
         tokio::pin!(fut);
         self.running.store(true, Ordering::SeqCst);
         // Every prompt request of this turn (the original and any steers) must resolve before the turn is over.
-        let mut steers: JoinSet<(usize, Result<Value, AcpError>, SteerReply)> = JoinSet::new();
+        let mut steers: JoinSet<(usize, Result<Value, AcpError>, Option<SteerReply>)> =
+            JoinSet::new();
         let mut main: Option<Result<Value, AcpError>> = None;
         let mut last: Option<Value> = None;
         loop {
@@ -535,16 +595,27 @@ impl Lane {
             }
             tokio::select! {
                 r = &mut fut, if main.is_none() => {
+                    if let Err(ref e) = r
+                        && e.is_timeout
+                    {
+                        let _ = self.handle().cancel();
+                    }
                     if let Ok(v) = &r {
                         last = Some(v.clone());
                     }
                     main = Some(r);
                 }
-                Some((text, reply)) = self.steer_rx.recv() => {
+                Some(sreq) = self.steer_rx.recv() => {
                     let idx = out.steers.len();
-                    out.steers.push(SteerRecord { text: text.clone(), sent: started.elapsed(), answered: None, stop_reason: None });
+                    out.steers.push(SteerRecord { text: sreq.text.clone(), sent: started.elapsed(), answered: None, stop_reason: None });
                     let h = handle.clone();
                     let sid = self.session_id.clone();
+                    let text = sreq.text;
+                    let dispatched = sreq.dispatched;
+                    let reply = sreq.reply;
+                    if let Some(ack) = dispatched {
+                        let _ = ack.send(Ok(()));
+                    }
                     steers.spawn(async move {
                         let req = PromptRequest::new(sid, vec![text_block(&text)]);
                         (idx, h.request_typed("session/prompt", &req, timeout).await, reply)
@@ -552,6 +623,11 @@ impl Lane {
                 }
                 Some(done) = steers.join_next(), if !steers.is_empty() => {
                     if let Ok((idx, r, reply)) = done {
+                        if let Err(ref e) = r
+                            && e.is_timeout
+                        {
+                            let _ = self.handle().cancel();
+                        }
                         if let Some(rec) = out.steers.get_mut(idx) {
                             rec.answered = Some(started.elapsed());
                             rec.stop_reason = r.as_ref().ok().and_then(|v| v.get("stopReason")).and_then(Value::as_str).map(str::to_string);
@@ -559,7 +635,9 @@ impl Lane {
                         if let Ok(v) = &r {
                             last = Some(v.clone());
                         }
-                        let _ = reply.send(r);
+                        if let Some(tx) = reply {
+                            let _ = tx.send(r);
+                        }
                     }
                 }
                 ev = self.inbound.recv() => match ev {
@@ -578,12 +656,21 @@ impl Lane {
         }
         self.running.store(false, Ordering::SeqCst);
         // Steers that raced the end of the turn go back to the caller to queue.
-        while let Ok((_, reply)) = self.steer_rx.try_recv() {
-            let _ = reply.send(Err(AcpError::new(
-                None,
-                "turn ended before the steer was sent",
-                None,
-            )));
+        while let Ok(sreq) = self.steer_rx.try_recv() {
+            if let Some(ack) = sreq.dispatched {
+                let _ = ack.send(Err(AcpError::new(
+                    None,
+                    "turn ended before the steer was sent",
+                    None,
+                )));
+            }
+            if let Some(reply) = sreq.reply {
+                let _ = reply.send(Err(AcpError::new(
+                    None,
+                    "turn ended before the steer was sent",
+                    None,
+                )));
+            }
         }
         // Updates that raced the response.
         while let Ok(Some(ev)) = tokio::time::timeout(DRAIN_QUIET, self.inbound.recv()).await {
@@ -616,19 +703,26 @@ impl Lane {
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 out.usage = v.get("usage").cloned();
-                if let (Some(tx), Some(u)) = (event_tx, &out.usage) {
-                    let input_tokens = u.get("inputTokens").and_then(Value::as_u64);
-                    let output_tokens = u.get("outputTokens").and_then(Value::as_u64);
-                    let cost_usd = u
-                        .pointer("/cost/amount")
-                        .or_else(|| u.get("costUsd"))
-                        .and_then(Value::as_f64);
-                    if input_tokens.is_some() || output_tokens.is_some() || cost_usd.is_some() {
-                        let _ = tx.send(AgentEvent::Usage {
-                            input_tokens,
-                            output_tokens,
-                            cost_usd,
-                        });
+                if let Some(tx) = event_tx {
+                    let mut emitted = false;
+                    if let Some(u) = &out.usage {
+                        let input_tokens = u.get("inputTokens").and_then(Value::as_u64);
+                        let output_tokens = u.get("outputTokens").and_then(Value::as_u64);
+                        let cost_usd = u
+                            .pointer("/cost/amount")
+                            .or_else(|| u.get("costUsd"))
+                            .and_then(Value::as_f64);
+                        if input_tokens.is_some() || output_tokens.is_some() || cost_usd.is_some() {
+                            let _ = tx.send(AgentEvent::Usage {
+                                input_tokens,
+                                output_tokens,
+                                cost_usd,
+                            });
+                            emitted = true;
+                        }
+                    }
+                    if !emitted && let Some(ev) = translator.take_fallback_usage() {
+                        let _ = tx.send(ev);
                     }
                 }
             }

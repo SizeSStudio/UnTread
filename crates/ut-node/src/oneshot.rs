@@ -9,10 +9,10 @@ use std::time::Duration;
 use serde_json::Value;
 use tempfile::TempDir;
 use ut_protocol::api::types::BlobRef;
-use ut_protocol::node::{CommandOutcome, OneShot, SessionMode};
+use ut_protocol::node::{CommandOutcome, OneShot};
 
 use crate::acp::AcpError;
-use crate::acp::patch::AgentPatch;
+use crate::acp::patch::{AgentPatch, WidestMode};
 use crate::acp::session::{Lane, PermissionPolicy, SessionSpec, SharedPermissionPolicy};
 use crate::redact::Redactor;
 
@@ -39,6 +39,9 @@ impl OneShotResult {
 }
 
 /// Run a single light-role call with native tools disabled and an empty temporary `cwd`.
+///
+/// Agents that cannot genuinely disable native tools and user-global MCP servers (e.g. `agy`,
+/// `pi-acp`, `generic`) are refused before spawning. Mode-switch failures are fatal.
 pub async fn run_oneshot(
     patch: &AgentPatch,
     req: &OneShot,
@@ -46,10 +49,22 @@ pub async fn run_oneshot(
     timeout: Duration,
     redactor: &Redactor,
 ) -> Result<OneShotResult, AcpError> {
+    let oneshot_patch = patch.for_one_shot()?;
+    let mode_spec = oneshot_patch.one_shot_mode();
+    if mode_spec == WidestMode::None {
+        return Err(AcpError::new(
+            None,
+            format!(
+                "agent {} does not expose a strict permission mode for one-shot roles",
+                oneshot_patch.kind.canonical_id()
+            ),
+            None,
+        ));
+    }
+
     let empty_dir = TempDir::new()
         .map_err(|e| AcpError::transport(format!("create empty oneshot dir: {e}")))?;
 
-    let oneshot_patch = patch.for_one_shot();
     let mut lane = Lane::connect(oneshot_patch, empty_dir.path()).await?;
 
     let persona = build_oneshot_persona(req.output_schema.as_ref());
@@ -59,12 +74,19 @@ pub async fn run_oneshot(
         mcp_servers: vec![],
         persona: Some(persona),
     };
-    lane.new_session(&spec).await?;
-    // Ignore mode-switch errors for agents that do not expose a read-only mode; PermissionPolicy::Reject
-    // still blocks any residual tool permission prompt.
-    let _ = lane.apply_session_mode(SessionMode::ReadOnly).await;
-    if let Some(model) = req.agent.model.as_deref() {
-        let _ = lane.apply_model(Some(model)).await;
+    let setup = async {
+        lane.new_session(&spec).await?;
+        lane.apply_mode_spec(&mode_spec).await?;
+        if let Some(model) = req.agent.model.as_deref() {
+            lane.apply_model(Some(model)).await?;
+        }
+        Ok::<(), AcpError>(())
+    }
+    .await;
+    if let Err(err) = setup {
+        lane.shutdown().await;
+        drop(empty_dir);
+        return Err(err);
     }
 
     let full_prompt = assemble_oneshot_prompt(&req.prompt, data_blobs, req.output_schema.as_ref());

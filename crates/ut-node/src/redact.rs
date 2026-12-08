@@ -57,6 +57,109 @@ impl Redactor {
         s
     }
 
+    /// Return the largest UTF-8 byte offset `<= input.len()` that is safe to emit in a streaming
+    /// chunk without splitting a registered literal, prefixed token, or PEM private key block.
+    ///
+    /// Callers flush `self.redact(&pending[..safe])` and retain `&pending[safe..]` for the next
+    /// chunk (or flush everything at end-of-message/turn).
+    pub fn safe_flush_len(&self, input: &str) -> usize {
+        if input.is_empty() {
+            return 0;
+        }
+        let mut limit = input.len();
+        let bytes = input.as_bytes();
+
+        // 1. PEM blocks: hold from an unclosed `-----BEGIN ` (or a partial prefix of it at EOF).
+        const PEM_BEGIN: &str = "-----BEGIN ";
+        let mut scan = 0usize;
+        while let Some(rel) = input[scan..].find(PEM_BEGIN) {
+            let start = scan + rel;
+            let tail = &input[start..];
+            if let Some(end_rel) = tail.find("-----END ") {
+                let after_end = &tail[end_rel + 9..];
+                if let Some(close_rel) = after_end.find("-----") {
+                    scan = start + end_rel + 9 + close_rel + 5;
+                    continue;
+                }
+            }
+            // Unclosed PEM block (or header not finished yet): hold from `start` unless > 64 KiB.
+            if input.len() - start < 64 * 1024 {
+                limit = limit.min(start);
+            }
+            break;
+        }
+        for len in 1..PEM_BEGIN.len().min(input.len() + 1) {
+            let start = input.len() - len;
+            if input.is_char_boundary(start) && PEM_BEGIN.starts_with(&input[start..]) {
+                limit = limit.min(start);
+            }
+        }
+
+        // 2. Registered dynamic literals: hold any suffix that is a prefix of a literal.
+        for lit in &self.literals {
+            let l = lit.as_str();
+            if l.is_empty() {
+                continue;
+            }
+            let min_start = input.len().saturating_sub(l.len());
+            let mut idx = min_start;
+            while idx < input.len() && !input.is_char_boundary(idx) {
+                idx += 1;
+            }
+            while idx < input.len() {
+                if l.starts_with(&input[idx..]) {
+                    limit = limit.min(idx);
+                    break;
+                }
+                let ch = input[idx..].chars().next().expect("idx < input.len()");
+                idx += ch.len_utf8();
+            }
+        }
+
+        // 3. Prefixed token rules:
+        //    (a) a tail suffix that is a partial prefix of `rule.prefix`, or
+        //    (b) an active `rule.prefix` followed solely by valid token bytes up to EOF.
+        for rule in TOKEN_RULES {
+            // (a) partial prefix at EOF
+            for len in 1..rule.prefix.len().min(input.len() + 1) {
+                let start = input.len() - len;
+                if input.is_char_boundary(start)
+                    && rule.prefix.starts_with(&input[start..])
+                    && (start == 0 || !bytes[start - 1].is_ascii_alphanumeric())
+                {
+                    limit = limit.min(start);
+                }
+            }
+            // (b) active token running all the way to EOF (cap lookback at 4 KiB).
+            let mut back = input.len();
+            let floor = input.len().saturating_sub(4096);
+            while back > floor && token_byte_allowed(rule, bytes[back - 1]) {
+                back -= 1;
+            }
+            // Check every candidate start of `rule.prefix` inside `[back - prefix.len() ..]`,
+            // snapping to a valid UTF-8 char boundary before slicing `input`.
+            if input.len() >= rule.prefix.len() {
+                let mut search_from = back.saturating_sub(rule.prefix.len());
+                while search_from > 0 && !input.is_char_boundary(search_from) {
+                    search_from -= 1;
+                }
+                let mut pos = search_from;
+                while let Some(rel) = input[pos..].find(rule.prefix) {
+                    let start = pos + rel;
+                    let after = start + rule.prefix.len();
+                    let boundary_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+                    if boundary_ok && bytes[after..].iter().all(|&b| token_byte_allowed(rule, b)) {
+                        limit = limit.min(start);
+                        break;
+                    }
+                    pos = after;
+                }
+            }
+        }
+
+        limit
+    }
+
     /// Redact every user-visible string field of an [`AgentEvent`] before sending to the hub.
     pub fn redact_event(&self, ev: &mut AgentEvent) {
         match ev {
@@ -221,6 +324,16 @@ const TOKEN_RULES: &[TokenRule] = &[
     },
 ];
 
+fn token_byte_allowed(rule: &TokenRule, b: u8) -> bool {
+    if rule.prefix == "AKIA" {
+        b.is_ascii_uppercase() || b.is_ascii_digit()
+    } else {
+        b.is_ascii_alphanumeric()
+            || (rule.allow_dash_underscore && (b == b'-' || b == b'_'))
+            || (rule.allow_dot && b == b'.')
+    }
+}
+
 fn redact_prefixed_tokens(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -237,15 +350,7 @@ fn redact_prefixed_tokens(input: &str) -> String {
                 }
                 let len = tail
                     .bytes()
-                    .take_while(|&b| {
-                        if rule.prefix == "AKIA" {
-                            b.is_ascii_uppercase() || b.is_ascii_digit()
-                        } else {
-                            b.is_ascii_alphanumeric()
-                                || (rule.allow_dash_underscore && (b == b'-' || b == b'_'))
-                                || (rule.allow_dot && b == b'.')
-                        }
-                    })
+                    .take_while(|&b| token_byte_allowed(rule, b))
                     .count();
                 if len >= rule.min_tail {
                     // For `ut1.`, require a second `.` (claims + sig) so prose isn't masked.
@@ -308,5 +413,35 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn safe_flush_len_holds_split_secrets_and_streams_clean_text() {
+        let r = Redactor::new().with_secret("bridge-secret-99");
+        assert_eq!(r.safe_flush_len("hello world "), "hello world ".len());
+
+        // Split registered literal
+        let s1 = "tok=bridge-sec";
+        assert_eq!(r.safe_flush_len(s1), 4);
+
+        // Split sk-ant- token (both partial prefix and active token running to EOF)
+        let pfx = ["sk", "ant"].join("-");
+        let s2 = format!("key={pfx}-api03-abcdefghij123456");
+        assert_eq!(r.safe_flush_len(&s2), 4);
+        let s3 = format!("{s2}7890 done");
+        assert_eq!(r.safe_flush_len(&s3), s3.len());
+        assert_eq!(r.redact(&s3), "key=[REDACTED] done");
+
+        // Split PEM block
+        let pem_start = format!("prefix {}BEGIN RSA PRIVATE KEY{}\nMIIE", "-----", "-----");
+        assert_eq!(r.safe_flush_len(&pem_start), 7);
+
+        // Multi-byte UTF-8 (Chinese) must never panic on char boundaries
+        assert_eq!(
+            r.safe_flush_len("继续 -> finished"),
+            "继续 -> finished".len()
+        );
+        let cjk_secret = format!("中文{pfx}-api");
+        assert_eq!(r.safe_flush_len(&cjk_secret), "中文".len());
     }
 }

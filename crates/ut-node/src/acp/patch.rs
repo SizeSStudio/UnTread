@@ -1,11 +1,18 @@
 //! Per-agent differences on top of the one generic adapter (12 §2.2, D21).
 //!
-//! Everything here is derived from P2 measurements (`docs/tech/log.md`, v0.30 P2 row) and D21:
+//! Everything here is derived from P2 measurements (`docs/tech/log.md`, v0.30 P2 row), official CLI
+//! `--help`/docs, and D21:
 //! - `agy`: unmodified official `agy acp --stdio --dangerously-skip-permissions`, session `mode=auto`,
 //!   persona via `_meta.antigravity.systemPrompt.append`. Never extracts credentials or patches the binary.
-//! - `claude-agent-acp`: pinned to Node 24 LTS (Node 25 misdetects the bundled SDK), `bypassPermissions`
-//!   for widest mode, `plan` for read-only mode, persona via ACP `systemPrompt`.
-//! - `pi`: no permission system; suitable for light one-shot roles.
+//!   Does NOT support enforced tool-disabled one-shot or read-only mode (`agy acp` has no `--no-tools`/
+//!   `--no-mcp`/`--settings` flag or read-only mode; `default`/`plan` still run `read_file` without
+//!   prompting and custom `--agent` still exposes global MCP servers).
+//! - `claude-agent-acp`: Node >= 24 (Node 24 LTS recommended; Node 25+ allowed with warning),
+//!   `bypassPermissions` for widest mode, enforced one-shot (`_meta.claudeCode.options.tools = []` +
+//!   `strictMcpConfig = true` + `default` mode), enforced read-only (`tools = ["Read","Glob","Grep"]` +
+//!   `disallowedTools` + `strictMcpConfig = true` + `plan` mode), persona via ACP `systemPrompt`.
+//! - `pi` / `pi-acp`: `pi-acp` hardcodes `pi --mode rpc --no-themes` with no `--no-tools`/`--tools`
+//!   forwarding and no permission gate for built-in tools; refused for one-shot and read-only roles.
 
 use std::path::{Path, PathBuf};
 
@@ -13,18 +20,18 @@ use agent_client_protocol::v1::schema::{ContentBlock, Meta, SystemPrompt, TextCo
 use serde_json::{Value, json};
 use ut_protocol::api::types::AgentCapabilities;
 
-use super::AgentCommand;
+use super::{AcpError, AgentCommand};
 
-/// Required Node.js major version for `claude-agent-acp` (S0 finding: Node 25 misdetects missing SDK).
+/// Minimum supported Node.js major version for `claude-agent-acp` (24 LTS recommended; >= 24 allowed).
 pub const REQUIRED_CLAUDE_NODE_MAJOR: u32 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AgentKind {
     /// Official `agy acp --stdio`, unmodified (12 §2.2, D13, D21).
     Agy,
-    /// `@agentclientprotocol/claude-agent-acp` on a pinned Node 24 LTS runtime.
+    /// `@agentclientprotocol/claude-agent-acp` on Node >= 24 (Node 24 LTS recommended).
     ClaudeAgentAcp,
-    /// `pi` ACP / light-role runner (no permission system, 12 §3.1).
+    /// `pi` / `pi-acp` ACP adapter.
     Pi,
     /// Any other ACP agent (tests: `fake-acp`).
     Generic,
@@ -42,6 +49,18 @@ impl AgentKind {
     }
 }
 
+/// Tool restriction policy enforced at session creation (`session/new` / `session/resume`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolPolicy {
+    /// Normal widest-mode coding session (D21).
+    #[default]
+    Full,
+    /// Enforced read-only (`review` / `patrol`): read/search tools only, zero mutations, no user global MCP.
+    ReadOnly,
+    /// Enforced tool-disabled (`oneshot` light roles): zero native tools, zero user global MCP.
+    NoTools,
+}
+
 /// How to put the agent into a target permission mode (12 §3.1, D21).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WidestMode {
@@ -55,7 +74,7 @@ pub enum WidestMode {
     None,
 }
 
-/// Error when a Node runtime fails the `claude-agent-acp` LTS pin check.
+/// Error when a Node runtime fails the `claude-agent-acp` minimum version check.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum NodeVersionError {
     #[error("could not execute node binary `{binary}`: {message}")]
@@ -63,7 +82,7 @@ pub enum NodeVersionError {
     #[error("could not parse node version output: {raw:?}")]
     Unparseable { raw: String },
     #[error(
-        "claude-agent-acp requires Node {REQUIRED_CLAUDE_NODE_MAJOR} LTS (found v{found_major}, raw {raw:?}); Node 25+ misdetects the bundled SDK"
+        "claude-agent-acp requires Node >= {REQUIRED_CLAUDE_NODE_MAJOR} (found v{found_major}, raw {raw:?}; Node {REQUIRED_CLAUDE_NODE_MAJOR} LTS recommended)"
     )]
     UnsupportedMajor { found_major: u32, raw: String },
 }
@@ -79,21 +98,30 @@ pub fn parse_node_major(version_output: &str) -> Option<u32> {
     major_str.parse::<u32>().ok()
 }
 
-/// Verify that `version_output` is Node 24 LTS as required by `claude-agent-acp`.
+/// Verify that `version_output` is Node >= 24 for `claude-agent-acp`.
+/// Node 24 LTS is recommended; Node 25+ is allowed with a warning (P2 passed 25/25 on Node 25.8.1).
 pub fn validate_claude_node_version(version_output: &str) -> Result<u32, NodeVersionError> {
     let major = parse_node_major(version_output).ok_or_else(|| NodeVersionError::Unparseable {
         raw: version_output.trim().to_string(),
     })?;
-    if major != REQUIRED_CLAUDE_NODE_MAJOR {
+    if major < REQUIRED_CLAUDE_NODE_MAJOR {
         return Err(NodeVersionError::UnsupportedMajor {
             found_major: major,
             raw: version_output.trim().to_string(),
         });
     }
+    if major != REQUIRED_CLAUDE_NODE_MAJOR {
+        tracing::warn!(
+            found_major = major,
+            recommended_major = REQUIRED_CLAUDE_NODE_MAJOR,
+            raw = %version_output.trim(),
+            "claude-agent-acp running on non-LTS Node; Node 24 LTS is recommended"
+        );
+    }
     Ok(major)
 }
 
-/// Execute `node --version` and verify it satisfies the Node 24 LTS requirement.
+/// Execute `node --version` and verify it satisfies Node >= 24 (warning if non-24).
 pub fn probe_claude_node_binary(node: &Path) -> Result<String, NodeVersionError> {
     let out = std::process::Command::new(node)
         .arg("--version")
@@ -114,6 +142,7 @@ pub struct AgentPatch {
     pub args: Vec<String>,
     pub extra_env_keys: Vec<String>,
     pub set_env: Vec<(String, String)>,
+    pub tool_policy: ToolPolicy,
 }
 
 impl AgentPatch {
@@ -145,10 +174,11 @@ impl AgentPatch {
             args,
             extra_env_keys: vec![],
             set_env: vec![],
+            tool_policy: ToolPolicy::Full,
         }
     }
 
-    /// `claude-agent-acp` run by an explicit Node 24 LTS binary (both pinned, 12 §4.5).
+    /// `claude-agent-acp` run by an explicit Node >= 24 binary (Node 24 LTS recommended, 12 §4.5).
     pub fn claude_agent_acp(node: impl Into<PathBuf>, entry: &Path) -> Self {
         Self {
             kind: AgentKind::ClaudeAgentAcp,
@@ -157,10 +187,11 @@ impl AgentPatch {
             // Its own login lives under the user's Claude config; let a non-default one through.
             extra_env_keys: vec!["CLAUDE_CONFIG_DIR".into()],
             set_env: vec![],
+            tool_policy: ToolPolicy::Full,
         }
     }
 
-    /// `pi` agent (no permission system, used for light one-shot roles).
+    /// `pi-acp` adapter (no tool-disabling / read-only enforcement over ACP).
     pub fn pi_acp(program: impl Into<PathBuf>, args: Vec<String>) -> Self {
         Self {
             kind: AgentKind::Pi,
@@ -168,6 +199,7 @@ impl AgentPatch {
             args,
             extra_env_keys: vec![],
             set_env: vec![],
+            tool_policy: ToolPolicy::Full,
         }
     }
 
@@ -178,28 +210,66 @@ impl AgentPatch {
             args,
             extra_env_keys: vec![],
             set_env: vec![],
+            tool_policy: ToolPolicy::Full,
         }
     }
 
-    /// Clone this patch configured for a one-shot light role (12 §2.3, §3.1):
-    /// removes `--dangerously-skip-permissions` on agy and keeps default customizations disabled.
-    pub fn for_one_shot(&self) -> Self {
-        let mut cloned = self.clone();
-        if cloned.kind == AgentKind::Agy {
-            cloned
-                .args
-                .retain(|a| a != "--dangerously-skip-permissions");
-            if !cloned
-                .args
-                .iter()
-                .any(|a| a.starts_with("--include-default-customizations"))
-            {
-                cloned
-                    .args
-                    .push("--include-default-customizations=false".into());
+    /// Clone this patch configured for a one-shot light role with native tools disabled (12 §2.3, §3.1).
+    ///
+    /// Only agents that genuinely disable all native tools and user-global MCP servers via official
+    /// parameters/session options are accepted; others are explicitly refused rather than relying on
+    /// prompt instructions alone.
+    pub fn for_one_shot(&self) -> Result<Self, AcpError> {
+        match self.kind {
+            AgentKind::ClaudeAgentAcp => {
+                let mut cloned = self.clone();
+                cloned.tool_policy = ToolPolicy::NoTools;
+                Ok(cloned)
             }
+            AgentKind::Agy => Err(AcpError::new(
+                None,
+                "agy acp cannot run tool-disabled one-shot roles: agy acp exposes no --no-tools/--no-mcp/--settings flag or ACP tool-disable option (default/plan modes still run read_file without prompting, and custom --agent still loads user-global MCP servers); use claude-agent-acp",
+                None,
+            )),
+            AgentKind::Pi => Err(AcpError::new(
+                None,
+                "pi-acp cannot run tool-disabled one-shot roles: pi-acp hardcodes 'pi --mode rpc --no-themes' without --no-tools and does not gate built-in tools via session/request_permission; use claude-agent-acp",
+                None,
+            )),
+            AgentKind::Generic => Err(AcpError::new(
+                None,
+                "generic ACP agent cannot guarantee native tools are disabled for one-shot roles; use claude-agent-acp",
+                None,
+            )),
         }
-        cloned
+    }
+
+    /// Clone this patch configured for an enforced read-only role (`review` / `patrol`).
+    ///
+    /// Agents without genuine write/shell-blocking enforcement are refused with a clear explanation.
+    pub fn for_read_only(&self) -> Result<Self, AcpError> {
+        match self.kind {
+            AgentKind::ClaudeAgentAcp => {
+                let mut cloned = self.clone();
+                cloned.tool_policy = ToolPolicy::ReadOnly;
+                Ok(cloned)
+            }
+            AgentKind::Agy => Err(AcpError::new(
+                None,
+                "agy acp cannot run enforced read-only roles (review/patrol): agy acp has no read-only CLI flag or ACP session mode (default allows sandboxed commands without prompting, plan writes artifacts, and user-global MCP servers remain exposed); use claude-agent-acp",
+                None,
+            )),
+            AgentKind::Pi => Err(AcpError::new(
+                None,
+                "pi-acp cannot run enforced read-only roles (review/patrol): pi-acp hardcodes 'pi --mode rpc --no-themes' without --tools read,grep,find,ls and exposes only thinking-level modes; use claude-agent-acp",
+                None,
+            )),
+            AgentKind::Generic => Err(AcpError::new(
+                None,
+                "generic ACP agent cannot guarantee read-only enforcement; use claude-agent-acp",
+                None,
+            )),
+        }
     }
 
     pub fn command(&self, cwd: &Path) -> AgentCommand {
@@ -235,6 +305,54 @@ impl AgentPatch {
         }
     }
 
+    /// Agent-specific `_meta` options enforcing [`ToolPolicy`] at `session/new` / `session/resume`.
+    pub fn session_meta(&self) -> Option<Meta> {
+        if self.kind != AgentKind::ClaudeAgentAcp {
+            return None;
+        }
+        let options = match self.tool_policy {
+            ToolPolicy::Full => return None,
+            ToolPolicy::NoTools => json!({
+                "tools": [],
+                "strictMcpConfig": true
+            }),
+            ToolPolicy::ReadOnly => json!({
+                "tools": ["Read", "Glob", "Grep"],
+                "disallowedTools": [
+                    "Write", "Edit", "NotebookEdit", "Bash",
+                    "WebFetch", "WebSearch", "Agent", "Task"
+                ],
+                "strictMcpConfig": true
+            }),
+        };
+        let mut meta = Meta::new();
+        meta.insert("claudeCode".into(), json!({ "options": options }));
+        Some(meta)
+    }
+
+    /// Combine optional persona and [`ToolPolicy`] `_meta` for `session/new` / `session/resume`.
+    pub fn merge_session_meta(
+        &self,
+        persona: Option<&str>,
+    ) -> (Option<SystemPrompt>, Option<Meta>) {
+        let (sp, persona_meta) = match persona {
+            Some(text) => self.persona(text),
+            None => (None, None),
+        };
+        let policy_meta = self.session_meta();
+        let merged = match (persona_meta, policy_meta) {
+            (None, None) => None,
+            (Some(m), None) | (None, Some(m)) => Some(m),
+            (Some(mut a), Some(b)) => {
+                for (k, v) in b {
+                    a.insert(k, v);
+                }
+                Some(a)
+            }
+        };
+        (sp, merged)
+    }
+
     /// Widest permission mode for node sessions (12 §3.1, D21).
     /// - agy: `mode=auto` (paired with `--dangerously-skip-permissions` + D21 auto-allow on any residual
     ///   `request_permission`, e.g. MCP tool calls).
@@ -248,6 +366,14 @@ impl AgentPatch {
             },
             AgentKind::ClaudeAgentAcp => WidestMode::Mode("bypassPermissions".into()),
             AgentKind::Pi | AgentKind::Generic => WidestMode::None,
+        }
+    }
+
+    /// Permission mode applied on top of `ToolPolicy::NoTools` for one-shot light roles.
+    pub fn one_shot_mode(&self) -> WidestMode {
+        match self.kind {
+            AgentKind::ClaudeAgentAcp => WidestMode::Mode("default".into()),
+            AgentKind::Agy | AgentKind::Pi | AgentKind::Generic => WidestMode::None,
         }
     }
 
@@ -326,7 +452,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agy_patch_uses_d21_flags_and_antigravity_meta_persona() {
+    fn agy_patch_uses_d21_flags_and_refuses_oneshot_and_readonly() {
         let p = AgentPatch::agy("/usr/local/bin/agy", false);
         assert_eq!(p.kind, AgentKind::Agy);
         assert!(p.args.contains(&"acp".to_string()));
@@ -355,25 +481,41 @@ mod tests {
             Some(&json!({ "systemPrompt": { "append": "be concise" } }))
         );
 
-        let oneshot = p.for_one_shot();
+        assert!(p.for_one_shot().is_err());
+        assert!(p.for_read_only().is_err());
+        assert!(AgentPatch::pi_acp("pi-acp", vec![]).for_one_shot().is_err());
         assert!(
-            !oneshot
-                .args
-                .contains(&"--dangerously-skip-permissions".to_string())
+            AgentPatch::pi_acp("pi-acp", vec![])
+                .for_read_only()
+                .is_err()
         );
     }
 
     #[test]
-    fn claude_node_24_pin_rejects_node_25() {
+    fn claude_patch_enforces_oneshot_and_readonly_via_claude_code_options() {
+        let p = AgentPatch::claude_agent_acp("node", Path::new("claude-agent-acp.js"));
+        let os = p.for_one_shot().expect("claude supports oneshot");
+        assert_eq!(os.tool_policy, ToolPolicy::NoTools);
+        assert_eq!(os.one_shot_mode(), WidestMode::Mode("default".into()));
+        let (_, meta) = os.merge_session_meta(Some("classify"));
+        let opts = &meta.expect("meta")["claudeCode"]["options"];
+        assert_eq!(opts["tools"], json!([]));
+        assert_eq!(opts["strictMcpConfig"], json!(true));
+
+        let ro = p.for_read_only().expect("claude supports readonly");
+        assert_eq!(ro.tool_policy, ToolPolicy::ReadOnly);
+        assert_eq!(ro.read_only_mode(), WidestMode::Mode("plan".into()));
+        let (_, ro_meta) = ro.merge_session_meta(None);
+        let ro_opts = &ro_meta.expect("meta")["claudeCode"]["options"];
+        assert_eq!(ro_opts["tools"], json!(["Read", "Glob", "Grep"]));
+        assert_eq!(ro_opts["strictMcpConfig"], json!(true));
+    }
+
+    #[test]
+    fn claude_node_version_allows_24_and_newer_rejects_older() {
         assert_eq!(validate_claude_node_version("v24.11.0\n"), Ok(24));
         assert_eq!(validate_claude_node_version("24.0.1"), Ok(24));
-        assert!(matches!(
-            validate_claude_node_version("v25.8.1"),
-            Err(NodeVersionError::UnsupportedMajor {
-                found_major: 25,
-                ..
-            })
-        ));
+        assert_eq!(validate_claude_node_version("v25.8.1"), Ok(25));
         assert!(matches!(
             validate_claude_node_version("v22.14.0"),
             Err(NodeVersionError::UnsupportedMajor {

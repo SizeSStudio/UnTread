@@ -74,8 +74,12 @@ impl ErrorClass {
     }
 
     /// Stable circuit-breaker fingerprint (12 §4.1): groups identical error shapes while ignoring
-    /// ephemeral numbers like request IDs or timestamps.
+    /// ephemeral numbers like request IDs or timestamps and any appended stderr tail.
     pub fn fingerprint(&self, code: Option<i64>, message: &str) -> String {
+        let base_message = message
+            .split_once(" | stderr: ")
+            .map(|(head, _)| head)
+            .unwrap_or(message);
         let mut h = Sha256::new();
         h.update(self.tag().as_bytes());
         h.update(b":");
@@ -83,17 +87,19 @@ impl ErrorClass {
             h.update(c.to_string().as_bytes());
         }
         h.update(b":");
-        let norm: String = message
-            .chars()
-            .take(160)
-            .map(|c| {
-                if c.is_ascii_digit() {
-                    '#'
-                } else {
-                    c.to_ascii_lowercase()
+        let mut norm = String::with_capacity(160);
+        let mut prev_digit = false;
+        for c in base_message.chars().take(160) {
+            if c.is_ascii_digit() {
+                if !prev_digit {
+                    norm.push('#');
+                    prev_digit = true;
                 }
-            })
-            .collect();
+            } else {
+                prev_digit = false;
+                norm.push(c.to_ascii_lowercase());
+            }
+        }
         h.update(norm.as_bytes());
         let digest = h.finalize();
         let hex: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
@@ -440,7 +446,17 @@ mod tests {
         );
         let f1 = c.fingerprint(Some(-32603), "503 overloaded req=12345");
         let f2 = c.fingerprint(Some(-32603), "503 overloaded req=99999");
+        let f3 = c.fingerprint(
+            Some(-32603),
+            "503 overloaded req=42 | stderr: random trace alpha",
+        );
+        let f4 = c.fingerprint(
+            Some(-32603),
+            "503 overloaded req=77 | stderr: totally different beta",
+        );
         assert_eq!(f1, f2);
+        assert_eq!(f1, f3);
+        assert_eq!(f3, f4);
         assert!(f1.starts_with("no_capacity:"));
     }
 

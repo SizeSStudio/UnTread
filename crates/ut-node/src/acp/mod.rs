@@ -89,6 +89,8 @@ pub struct AcpError {
     /// Boxed: keeps `Result<_, AcpError>` small (clippy `result_large_err`).
     pub data: Option<Box<Value>>,
     pub class: ErrorClass,
+    /// `true` when this error came from a local request timeout (so callers can send `session/cancel`).
+    pub is_timeout: bool,
 }
 
 impl AcpError {
@@ -101,6 +103,7 @@ impl AcpError {
             message,
             data,
             class,
+            is_timeout: false,
         }
     }
 
@@ -111,6 +114,7 @@ impl AcpError {
             class: ErrorClass::Network,
             message: format!("transport closed: {message}"),
             data: None,
+            is_timeout: false,
         }
     }
 
@@ -120,7 +124,13 @@ impl AcpError {
             class: ErrorClass::Network,
             message: format!("{method} timed out after {}s", after.as_secs()),
             data: None,
+            is_timeout: true,
         }
+    }
+
+    /// Stable circuit-breaker fingerprint computed before any appended stderr tail.
+    pub fn fingerprint(&self) -> String {
+        self.class.fingerprint(self.code, &self.message)
     }
 }
 
