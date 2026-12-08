@@ -2,10 +2,10 @@
 //!
 //! No nsh types here, so `cargo test -p ut-client` stays fast; `ut-app` renders on top.
 
-/// Wire protocol version spoken by `ut-client-core`.
+/// Wire protocol version spoken by the client.
 pub const CLIENT_PROTOCOL_VERSION: u32 = ut_protocol::PROTOCOL_VERSION;
 
-/// Hub connection target profile (`G10` anti-split-brain: explicit selection, never silent auto-fallback).
+/// Hub connection target profile (12 §7.2 G5 anti-split-brain: explicit selection, never silent auto-fallback).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HubProfileKind {
     /// Bundled local self-hosted `ut-hub` daemon on desktop.
@@ -28,7 +28,7 @@ pub fn is_safe_external_url(raw: &str) -> bool {
 }
 
 pub mod markdown_stream {
-    //! Guardrail `G9`: streaming incomplete-fence healer (replacing `remend`) and CJK bold delimiter normalizer.
+    //! 12 §5.3: streaming incomplete-fence healer (replacing `remend`) and CJK bold delimiter normalizer.
 
     /// Closes an unclosed fenced code block at the tail of an in-flight streaming Markdown buffer
     /// so NSH `<TextView>` does not flicker between raw backticks and code blocks mid-token.
@@ -78,7 +78,7 @@ mod tests {
 pub mod platform {
     //! OS bridges: keystore (`keyring-core` stores), `rfd`, login-shell `$PATH`, tray/hotkey (12 §7).
 
-    /// Keystore backend classification; `PlaintextOrUnavailable` must always be rejected (`DESIGN §底`, `P-R6`).
+    /// Keystore backend classification; `PlaintextOrUnavailable` must always be rejected (device keys never in plaintext).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum KeystoreBackend {
         MacOsKeychain,
