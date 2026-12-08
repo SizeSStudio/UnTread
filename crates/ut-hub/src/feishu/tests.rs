@@ -1438,3 +1438,141 @@ async fn ws_endpoint_auth_failed_is_terminal_without_retry_loop() {
         other => panic!("expected terminal EndpointCode(514), got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// S1 ingest end to end: live event → ut.db before ack; disconnect → backfill fills the gap;
+// Feishu re-sending the same event after reconnect stores nothing twice.
+// ---------------------------------------------------------------------------
+
+fn owner_dm_event_json(event_id: &str, message_id: &str, text: &str, create_ms: i64) -> Vec<u8> {
+    let mut v: Value = serde_json::from_slice(&sample_im_message_json(text)).unwrap();
+    v["header"]["event_id"] = json!(event_id);
+    let m = &mut v["event"]["message"];
+    m["message_id"] = json!(message_id);
+    m["chat_type"] = json!("p2p");
+    m["chat_id"] = json!("oc_demo_dm_owner");
+    m["create_time"] = json!(create_ms.to_string());
+    m["mentions"] = json!([]);
+    serde_json::to_vec(&v).unwrap()
+}
+
+#[tokio::test]
+async fn ws_ingest_persists_before_ack_and_backfills_after_reconnect() {
+    use crate::feishu::ingest::tests::{FakeHistory, RecordingWake, history_item, open_store};
+    use crate::store::{Store, StoreError};
+
+    fn count(store: &Store, sql: &'static str) -> i64 {
+        store
+            .read_blocking(|c| Ok::<_, StoreError>(c.query_row(sql, [], |r| r.get(0))?))
+            .unwrap()
+    }
+
+    let cfg = ServerClientConfig {
+        reconnect_count: -1,
+        reconnect_interval_secs: 2,
+        reconnect_nonce_secs: 1,
+        ping_interval_secs: 5,
+    };
+    let mut gw = FakeGateway::start(cfg.clone(), cfg, 0).await;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = open_store(&dir);
+    let wake = Arc::new(RecordingWake::default());
+    let ingest = Arc::new(Ingest::new(
+        store.clone(),
+        IngestConfig {
+            owner_open_id: Some(TEST_OPEN_ID.into()),
+            ..IngestConfig::default()
+        },
+        wake.clone(),
+    ));
+    let history = Arc::new(FakeHistory::default());
+    let backfill = Arc::new(Backfiller::new(
+        ingest.clone(),
+        history.clone(),
+        Redactor::default(),
+    ));
+    let handler = Arc::new(FeishuInbound::new(ingest, Arc::new(NoopCardSink)));
+    let client =
+        FeishuWsClient::new(test_ws_config(gw.http_url.clone()), handler, backfill).unwrap();
+    let handle = client.start();
+    gw.wait_for_connections(1, Duration::from_secs(3)).await;
+
+    let now = crate::store::now_ms();
+    let live = owner_dm_event_json("ev_demo_live_1", "om_demo_live_1", "在吗", now);
+    gw.send_frame(make_data_frame(
+        201,
+        "om_demo_live_1",
+        message_type::EVENT,
+        1,
+        0,
+        live.clone(),
+    ));
+    let ack = gw.recv_ack(Duration::from_secs(3)).await;
+    let payload: AckPayload =
+        serde_json::from_slice(ack.frame.payload.as_deref().unwrap()).unwrap();
+    assert_eq!(payload.code, 200);
+    // Ack means stored: the row and the main-lane input are already committed.
+    assert_eq!(count(&store, "SELECT count(*) FROM messages"), 1);
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM inputs WHERE lane = 'console:main'"
+        ),
+        1
+    );
+
+    // Sent while we are down; Feishu will not redeliver it, only history has it.
+    history.push(history_item(
+        "om_demo_missed_1",
+        "oc_demo_dm_owner",
+        TEST_OPEN_ID,
+        now + 50,
+        "断线时问的",
+    ));
+    gw.force_disconnect();
+    gw.wait_for_connections(2, Duration::from_secs(3)).await;
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while count(&store, "SELECT count(*) FROM messages") < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "backfill did not store the missed message"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM inputs WHERE lane = 'console:main'"
+        ),
+        2
+    );
+
+    // Feishu re-sends the live event after the reconnect (late ack on the old socket).
+    gw.send_frame(make_data_frame(
+        202,
+        "om_demo_live_1",
+        message_type::EVENT,
+        1,
+        0,
+        live,
+    ));
+    let ack = gw.recv_ack(Duration::from_secs(3)).await;
+    let payload: AckPayload =
+        serde_json::from_slice(ack.frame.payload.as_deref().unwrap()).unwrap();
+    assert_eq!(payload.code, 200);
+    assert_eq!(count(&store, "SELECT count(*) FROM messages"), 2);
+    assert_eq!(count(&store, "SELECT count(*) FROM inputs"), 2);
+    assert_eq!(wake.0.lock().unwrap().len(), 2);
+    // Shown text has names, not ids.
+    assert_eq!(
+        count(
+            &store,
+            "SELECT count(*) FROM messages WHERE text LIKE '%ou\\_%' ESCAPE '\\' OR text LIKE '%oc\\_%' ESCAPE '\\'"
+        ),
+        0
+    );
+
+    handle.close().await.expect("clean shutdown");
+}

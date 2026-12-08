@@ -1,0 +1,425 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Mutex;
+
+use serde_json::json;
+use tempfile::TempDir;
+
+use super::*;
+use crate::feishu::message::{HistoryMessage, Mention};
+use crate::feishu::openapi::{ChatInfo, Page};
+use crate::store::StoreOptions;
+
+// Fictional ids (leak-guard safe).
+pub(crate) const OWNER: &str = "ou_fake_owner";
+const ALEX: &str = "ou_fake_alex";
+const DM: &str = "oc_fake_dm";
+const GROUP: &str = "oc_fake_group";
+const QUIET: &str = "oc_fake_quiet";
+
+#[derive(Default)]
+pub(crate) struct RecordingWake(pub Mutex<Vec<String>>);
+
+impl LaneWake for RecordingWake {
+    fn wake(&self, lane: &str) {
+        self.0.lock().unwrap().push(lane.to_owned());
+    }
+}
+
+pub(crate) fn open_store(dir: &TempDir) -> Store {
+    Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap()
+}
+
+pub(crate) fn ingest_with(store: Store, wake: Arc<RecordingWake>) -> Arc<Ingest> {
+    Arc::new(Ingest::new(
+        store,
+        IngestConfig {
+            owner_open_id: Some(OWNER.into()),
+            ..IngestConfig::default()
+        },
+        wake,
+    ))
+}
+
+fn msg(
+    id: &str,
+    chat: &str,
+    chat_type: Option<&str>,
+    sender: &str,
+    ts: i64,
+    text: &str,
+) -> IncomingMessage {
+    IncomingMessage {
+        message_id: id.into(),
+        chat_id: chat.into(),
+        chat_type: chat_type.map(Into::into),
+        thread_id: None,
+        sender_id: Some(sender.into()),
+        sender_type: "user".into(),
+        create_time_ms: ts,
+        msg_type: "text".into(),
+        content: json!({ "text": text }).to_string(),
+        mentions: vec![],
+    }
+}
+
+pub(crate) fn history_item(
+    id: &str,
+    chat: &str,
+    sender: &str,
+    ts_ms: i64,
+    text: &str,
+) -> HistoryMessage {
+    serde_json::from_value(json!({
+        "message_id": id,
+        "msg_type": "text",
+        "create_time": ts_ms.to_string(),
+        "chat_id": chat,
+        "sender": { "id": sender, "id_type": "open_id", "sender_type": "user" },
+        "body": { "content": json!({ "text": text }).to_string() }
+    }))
+    .unwrap()
+}
+
+fn count(store: &Store, sql: &'static str) -> i64 {
+    store
+        .read_blocking(|c| Ok::<_, StoreError>(c.query_row(sql, [], |r| r.get(0))?))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn owner_dm_goes_to_main_lane_once() {
+    let dir = TempDir::new().unwrap();
+    let wake = Arc::new(RecordingWake::default());
+    let ingest = ingest_with(open_store(&dir), wake.clone());
+
+    let m = msg("om_fake_1", DM, Some("p2p"), OWNER, 1_000, "帮我看下");
+    let first = ingest.ingest(m.clone()).await.unwrap();
+    assert!(first.inserted);
+    assert_eq!(first.lane.as_deref(), Some(MAIN_LANE));
+    // Feishu re-sends on a late ack; backfill overlaps live delivery.
+    let again = ingest.ingest(m).await.unwrap();
+    assert!(!again.inserted);
+    assert_eq!(again.row, first.row);
+    assert_eq!(again.lane, None);
+
+    let store = ingest.store();
+    assert_eq!(count(store, "SELECT count(*) FROM messages"), 1);
+    assert_eq!(
+        count(
+            store,
+            "SELECT count(*) FROM inputs WHERE lane = 'console:main' AND origin_kind = 'owner' AND status = 'received'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            store,
+            "SELECT count(*) FROM messages WHERE triage_status = 'skipped' AND sender_kind = 'owner'"
+        ),
+        1
+    );
+    assert_eq!(*wake.0.lock().unwrap(), vec![MAIN_LANE.to_owned()]);
+    // No internal id outside `_ref` columns.
+    let leaked = count(
+        store,
+        "SELECT count(*) FROM inputs WHERE source_msg_id LIKE '%om_%' OR payload_json LIKE '%om_%' OR payload_json LIKE '%oc_%'",
+    );
+    assert_eq!(leaked, 0);
+}
+
+#[tokio::test]
+async fn group_message_is_triage_only_and_names_mentions() {
+    let dir = TempDir::new().unwrap();
+    let wake = Arc::new(RecordingWake::default());
+    let ingest = ingest_with(open_store(&dir), wake.clone());
+
+    let mut m = msg(
+        "om_fake_2",
+        GROUP,
+        Some("group"),
+        ALEX,
+        2_000,
+        "@_user_1 请确认",
+    );
+    m.mentions = vec![Mention {
+        key: "@_user_1".into(),
+        open_id: Some(OWNER.into()),
+        name: "Owner".into(),
+    }];
+    let out = ingest.ingest(m).await.unwrap();
+    assert!(out.inserted && out.lane.is_none());
+    // Owner's own group message is stored (later evidence for "already replied"), still not routed.
+    let out = ingest
+        .ingest(msg("om_fake_3", GROUP, Some("group"), OWNER, 3_000, "收到"))
+        .await
+        .unwrap();
+    assert!(out.lane.is_none());
+
+    let store = ingest.store();
+    let text: String = store
+        .read_blocking(|c| {
+            Ok::<_, StoreError>(
+                c.query_row("SELECT text FROM messages WHERE id = 1", [], |r| r.get(0))?,
+            )
+        })
+        .unwrap();
+    assert_eq!(text, "@Owner 请确认");
+    assert_eq!(count(store, "SELECT count(*) FROM inputs"), 0);
+    assert_eq!(
+        count(
+            store,
+            "SELECT count(*) FROM messages WHERE triage_status = 'pending'"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            store,
+            "SELECT count(*) FROM names WHERE kind = 'person' AND display = 'Owner'"
+        ),
+        1
+    );
+    assert_eq!(
+        count(
+            store,
+            "SELECT last_ts FROM source_cursors WHERE chat_ref = 'oc_fake_group'"
+        ),
+        3_000
+    );
+    // Search index sees the rendered text.
+    assert_eq!(
+        count(
+            store,
+            "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH '请确认'"
+        ),
+        1
+    );
+    assert!(wake.0.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn older_message_does_not_rewind_cursor() {
+    let dir = TempDir::new().unwrap();
+    let ingest = ingest_with(open_store(&dir), Arc::default());
+    ingest
+        .ingest(msg("om_fake_new", GROUP, Some("group"), ALEX, 9_000, "b"))
+        .await
+        .unwrap();
+    ingest
+        .ingest(msg("om_fake_old", GROUP, Some("group"), ALEX, 5_000, "a"))
+        .await
+        .unwrap();
+    let (ts, last): (i64, String) = ingest
+        .store()
+        .read_blocking(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT last_ts, last_msg_ref FROM source_cursors WHERE chat_ref = 'oc_fake_group'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!((ts, last.as_str()), (9_000, "om_fake_new"));
+}
+
+/// In-memory Feishu history: pages of 2, some chats failing, a group list.
+#[derive(Default)]
+pub(crate) struct FakeHistory {
+    pub messages: Mutex<BTreeMap<String, Vec<HistoryMessage>>>,
+    pub groups: Vec<ChatInfo>,
+    pub failing: BTreeSet<String>,
+    pub calls: Mutex<Vec<(String, i64, i64)>>,
+}
+
+impl FakeHistory {
+    pub(crate) fn push(&self, item: HistoryMessage) {
+        self.messages
+            .lock()
+            .unwrap()
+            .entry(item.chat_id.clone())
+            .or_default()
+            .push(item);
+    }
+}
+
+impl MessageHistory for FakeHistory {
+    fn list_messages<'a>(
+        &'a self,
+        chat_id: &'a str,
+        start_s: i64,
+        end_s: i64,
+        page_token: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Page<HistoryMessage>, FeishuError>> {
+        Box::pin(async move {
+            if page_token.is_none() {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((chat_id.to_owned(), start_s, end_s));
+            }
+            if self.failing.contains(chat_id) {
+                return Err(FeishuError::Endpoint("code=230002 bot not in chat".into()));
+            }
+            let all: Vec<HistoryMessage> = self
+                .messages
+                .lock()
+                .unwrap()
+                .get(chat_id)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|m| {
+                    let s = m.create_time.parse::<i64>().unwrap() / 1000;
+                    s >= start_s && s <= end_s
+                })
+                .collect();
+            let from: usize = page_token.map_or(0, |t| t.parse().unwrap());
+            let items: Vec<_> = all.iter().skip(from).take(2).cloned().collect();
+            let next = (from + 2 < all.len()).then(|| (from + 2).to_string());
+            Ok(Page { items, next })
+        })
+    }
+
+    fn list_chats<'a>(
+        &'a self,
+        _page_token: Option<&'a str>,
+    ) -> BoxFut<'a, Result<Page<ChatInfo>, FeishuError>> {
+        Box::pin(async move {
+            Ok(Page {
+                items: self.groups.clone(),
+                next: None,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn backfill_outage_fills_gap_dedupes_and_routes_dm() {
+    let dir = TempDir::new().unwrap();
+    let wake = Arc::new(RecordingWake::default());
+    let ingest = ingest_with(open_store(&dir), wake.clone());
+
+    // Before the drop: one DM (teaches us the chat is p2p) and one group message, both live.
+    ingest
+        .ingest(msg("om_fake_d1", DM, Some("p2p"), OWNER, 100_000, "早"))
+        .await
+        .unwrap();
+    ingest
+        .ingest(msg(
+            "om_fake_g1",
+            GROUP,
+            Some("group"),
+            ALEX,
+            100_500,
+            "开会",
+        ))
+        .await
+        .unwrap();
+    wake.0.lock().unwrap().clear();
+
+    let history = Arc::new(FakeHistory {
+        groups: vec![
+            ChatInfo {
+                chat_id: GROUP.into(),
+                name: "项目A群".into(),
+            },
+            ChatInfo {
+                chat_id: QUIET.into(),
+                name: "安静群".into(),
+            },
+        ],
+        failing: [QUIET.to_owned()].into(),
+        ..FakeHistory::default()
+    });
+    // Overlap with what we already have, then what was missed while down (200 s – 240 s).
+    history.push(history_item("om_fake_g1", GROUP, ALEX, 100_500, "开会"));
+    for i in 0..3 {
+        history.push(history_item(
+            &format!("om_fake_g{}", i + 2),
+            GROUP,
+            ALEX,
+            210_000 + i * 1_000,
+            "断线期间",
+        ));
+    }
+    history.push(history_item("om_fake_d2", DM, OWNER, 220_000, "断线时发的"));
+    let mut deleted = history_item("om_fake_g9", GROUP, ALEX, 215_000, "撤回了");
+    deleted.deleted = true;
+    history.push(deleted);
+
+    let bf = Backfiller::new(ingest.clone(), history.clone(), Redactor::default());
+    // Disconnected at 200 s; slack reaches back to 170 s, so the 100 s messages are outside the window.
+    let report = bf.backfill_outage(200_000, 240_000).await.unwrap();
+    assert_eq!(report.chats, 3);
+    assert_eq!(
+        report.failed_chats, 1,
+        "one chat failing must not stop the others"
+    );
+    assert_eq!(report.inserted, 4);
+    assert_eq!(report.fetched, 4);
+
+    let calls = history.calls.lock().unwrap().clone();
+    assert!(
+        calls.iter().all(|(_, s, e)| *s == 170 && *e == 241),
+        "{calls:?}"
+    );
+
+    let store = ingest.store();
+    assert_eq!(
+        count(store, "SELECT count(*) FROM messages WHERE text = '撤回了'"),
+        0
+    );
+    // The DM backfilled after reconnect still reaches the main lane, exactly once.
+    assert_eq!(
+        count(
+            store,
+            "SELECT count(*) FROM inputs WHERE lane = 'console:main'"
+        ),
+        2
+    );
+    assert_eq!(*wake.0.lock().unwrap(), vec![MAIN_LANE.to_owned()]);
+    assert_eq!(
+        count(store, "SELECT count(*) FROM names WHERE kind = 'chat'"),
+        2
+    );
+
+    // Running it again (another reconnect) adds nothing.
+    let again = bf.backfill_outage(200_000, 240_000).await.unwrap();
+    assert_eq!(again.inserted, 0);
+    assert_eq!(count(store, "SELECT count(*) FROM messages"), 6);
+}
+
+#[tokio::test]
+async fn startup_backfill_starts_at_each_cursor_capped_by_lookback() {
+    let dir = TempDir::new().unwrap();
+    let ingest = ingest_with(open_store(&dir), Arc::default());
+    let now = 10_000_000_000_i64;
+    ingest
+        .ingest(msg(
+            "om_fake_a",
+            GROUP,
+            Some("group"),
+            ALEX,
+            now - 60_000,
+            "x",
+        ))
+        .await
+        .unwrap();
+    ingest
+        .ingest(msg("om_fake_b", DM, Some("p2p"), OWNER, 1_000, "很久以前"))
+        .await
+        .unwrap();
+
+    let history = Arc::new(FakeHistory::default());
+    let bf = Backfiller::new(ingest, history.clone(), Redactor::default());
+    bf.backfill_since_cursors(now).await.unwrap();
+    let calls: BTreeMap<String, i64> = history
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(c, s, _)| (c.clone(), *s))
+        .collect();
+    assert_eq!(calls[GROUP], (now - 60_000 - 30_000) / 1000);
+    assert_eq!(calls[DM], (now - 24 * 3600 * 1000) / 1000);
+}
