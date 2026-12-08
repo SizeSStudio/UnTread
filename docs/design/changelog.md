@@ -8,6 +8,7 @@
 - **我定**（12 §0 D4–D16）：一个界面解决干活；UT 不做模型网关和多 Key 轮转，角色直接指定 agent；客户端自己用 nsh 写；主 agent 席位在节点（Mac 优先、VPS 兜底），默认 agy（合规 agy-acp），没容量时 Claude Code 接手、agy 回来复核；第一段桌面先行，安卓第二段先做派单交流；直接原地切换；`sbot` 全改 `ut`；飞书交互重做；切换只带文件、`ut.db` 空库起步；轻活模型在 init 时由 Opus 和 Neon 当裁判比性价比；开工前 Fable 终审。
 - **推出来的**：底线改为拿走能力守（外发凭证只在主、`send` 不挂起任务、`self/` 只经 MCP、系统和他人 run 关原生工具），删任务默认 strict、命令正则守卫和 allow/ask/deny；长任务韧性（自动续跑、兜底与复核、规则单一真源、修复以我设备版本为准、上游锁版本）进第一段；13 crate 合成 6 个；知识库、作战室、任务依赖图等后置。
 - **Fable 终审后补（我定）**：D18 节点不做账号隔离，兜底期 `self/` 和密钥靠模型自觉，知情接受；D19 Mac 离线时 VPS 也接正常干活（headless，代码从远端拉）；D20 S1 不拆，开发期间日常主力用 Antigravity，收回归样例。
+- **D21（我定，同日）**：节点上的 agent 一律最宽模式（agy turbo + `--dangerously-skip-permissions`、Claude `bypassPermissions`、Codex 跳过审批和沙箱），权限询问自动允许不出卡；施工期 agent 也一样。
 - **改正**：上一版推荐的 `lark-cli event consume` 在 `tech/log.md` 已实测不行，飞书长连接改为 Rust 自写。
 
 ### v0.30 方向与技术栈重构：全栈纯 Rust + `longbridge/nsh` 统一原生客户端、Calm ↔ ADE 双态精炼与十大工程护栏（2026-12-08）
