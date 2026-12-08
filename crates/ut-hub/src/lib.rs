@@ -12,6 +12,7 @@ pub mod memory;
 pub mod outbox;
 pub mod store;
 pub mod timers;
+pub mod triage;
 
 /// Debounce before announcing a task as done, so a tool finishing just before the next turn does not ping.
 pub const TASK_DONE_NOTIFY_DEBOUNCE_MS: u64 = 2_500;
