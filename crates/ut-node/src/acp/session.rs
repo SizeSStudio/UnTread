@@ -1,0 +1,682 @@
+//! One agent process + one ACP session: the lane the node keeps warm (12 §1, §2.2).
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
+    CancelNotification, ClientCapabilities, ContentBlock, FileSystemCapabilities, Implementation,
+    InitializeRequest, LoadSessionRequest, McpServer, NewSessionRequest, PromptRequest,
+    ResumeSessionRequest, SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
+};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
+
+use super::patch::{AgentPatch, SessionCaps, WidestMode};
+use super::{AcpConn, AcpError, ConnHandle, ErrorClass, Inbound};
+
+const INIT_TIMEOUT: Duration = Duration::from_secs(30);
+const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
+const CONFIG_TIMEOUT: Duration = Duration::from_secs(15);
+/// Same ceiling the TS runner used for one `session/prompt`.
+pub const PROMPT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const COMPACT_TIMEOUT: Duration = Duration::from_secs(180);
+/// Notifications that raced the prompt's response are still drained this long after it.
+const DRAIN_QUIET: Duration = Duration::from_millis(60);
+
+/// What to do with the agent's own `session/request_permission` (12 §3.1: turned into a glance card upstream;
+/// the probe and tests answer directly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionPolicy {
+    AllowOnce,
+    Reject,
+    Cancel,
+}
+
+#[derive(Debug, Clone)]
+pub struct PermissionRecord {
+    pub at: Duration,
+    pub title: String,
+    pub kind: String,
+    pub options: Vec<(String, String)>,
+    pub answered: String,
+}
+
+/// Session setup shared by new / load / resume.
+#[derive(Debug, Clone, Default)]
+pub struct SessionSpec {
+    pub cwd: PathBuf,
+    pub mcp_servers: Vec<McpServer>,
+    pub persona: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct TurnOutcome {
+    pub stop_reason: Option<String>,
+    pub error: Option<AcpError>,
+    pub text: String,
+    /// `(since prompt sent, chunk)` for every `agent_message_chunk`.
+    pub chunks: Vec<(Duration, String)>,
+    /// First update of any kind that shows the agent is producing (text or thought).
+    pub first_activity: Option<Duration>,
+    pub first_text: Option<Duration>,
+    pub elapsed: Duration,
+    pub updates: Vec<(Duration, Value)>,
+    pub permissions: Vec<PermissionRecord>,
+    pub usage: Option<Value>,
+    pub steers: Vec<SteerRecord>,
+}
+
+/// One mid-turn `session/prompt`.
+#[derive(Debug, Clone)]
+pub struct SteerRecord {
+    pub text: String,
+    /// Since the turn's prompt was sent.
+    pub sent: Duration,
+    pub answered: Option<Duration>,
+    pub stop_reason: Option<String>,
+}
+
+type SteerReply = oneshot::Sender<Result<Value, AcpError>>;
+
+impl TurnOutcome {
+    /// §4.1 class of how this turn failed, if it failed.
+    pub fn error_class(&self) -> Option<&ErrorClass> {
+        self.error.as_ref().map(|e| &e.class)
+    }
+
+    /// When `needle` first showed up in the streamed text.
+    pub fn text_seen_at(&self, needle: &str) -> Option<Duration> {
+        let mut acc = String::new();
+        for (at, c) in &self.chunks {
+            acc.push_str(c);
+            if acc.contains(needle) {
+                return Some(*at);
+            }
+        }
+        None
+    }
+
+    pub fn tool_calls(&self) -> Vec<&Value> {
+        self.updates
+            .iter()
+            .filter(|(_, u)| u.get("sessionUpdate").and_then(Value::as_str) == Some("tool_call"))
+            .map(|(_, u)| u)
+            .collect()
+    }
+}
+
+/// A connected agent with at most one active session.
+pub struct Lane {
+    conn: AcpConn,
+    inbound: mpsc::UnboundedReceiver<Inbound>,
+    pub patch: AgentPatch,
+    pub init: Value,
+    pub caps: SessionCaps,
+    pub session_id: String,
+    /// Raw `session/new` / `load` / `resume` result (modes, configOptions, models, `_meta`).
+    pub session_info: Value,
+    /// Updates that arrived outside a turn (history replay on load, available commands, titles).
+    pub idle_updates: Vec<Value>,
+    pub closed: Option<String>,
+    /// Latest `usage_update.used` (context tokens), when the agent reports it.
+    pub context_used: Option<u64>,
+    /// Slash commands from the latest `available_commands_update`.
+    pub commands: Vec<String>,
+    steer_tx: mpsc::UnboundedSender<(String, SteerReply)>,
+    steer_rx: mpsc::UnboundedReceiver<(String, SteerReply)>,
+    running: Arc<AtomicBool>,
+}
+
+/// Cloneable steer/cancel side of a lane, usable while `Lane::prompt` holds the lane.
+#[derive(Clone)]
+pub struct LaneHandle {
+    conn: ConnHandle,
+    session_id: String,
+    steer_tx: mpsc::UnboundedSender<(String, SteerReply)>,
+    running: Arc<AtomicBool>,
+}
+
+impl LaneHandle {
+    /// Steer the running turn with a second `session/prompt` (raw: the schema has no "steer" notion). The turn
+    /// itself sends it, so the turn does not end before this request does: agy answers the *original* prompt
+    /// with `end_turn` the moment a steer arrives and carries on under the steer's request id (P2 trace).
+    /// Err when no turn is running: the caller queues the text for the next turn (TS `queued_steers`).
+    pub async fn steer(&self, text: &str) -> Result<Value, AcpError> {
+        if !self.running.load(Ordering::SeqCst) {
+            return Err(AcpError::new(None, "no turn running", None));
+        }
+        let (tx, rx) = oneshot::channel();
+        self.steer_tx
+            .send((text.to_string(), tx))
+            .map_err(|_| AcpError::transport("lane gone"))?;
+        rx.await.unwrap_or_else(|_| {
+            Err(AcpError::new(
+                None,
+                "turn ended before the steer was sent",
+                None,
+            ))
+        })
+    }
+
+    pub fn cancel(&self) -> Result<(), AcpError> {
+        let n = CancelNotification::new(self.session_id.clone());
+        let v = serde_json::to_value(n).map_err(|e| AcpError::new(None, e.to_string(), None))?;
+        self.conn.notify("session/cancel", v)
+    }
+}
+
+fn text_block(text: &str) -> ContentBlock {
+    ContentBlock::Text(TextContent::new(text))
+}
+
+impl Lane {
+    /// Start the agent and run `initialize`.
+    pub async fn connect(patch: AgentPatch, cwd: &Path) -> Result<Self, AcpError> {
+        let mut conn = AcpConn::spawn(&patch.command(cwd)).await?;
+        let inbound = conn
+            .take_inbound()
+            .ok_or_else(|| AcpError::transport("inbound already taken"))?;
+        // We declare no fs/terminal: the agent uses its own native tools (12 §1).
+        let req = InitializeRequest::new(ProtocolVersion::V1)
+            .client_capabilities(
+                ClientCapabilities::new()
+                    .fs(FileSystemCapabilities::new()
+                        .read_text_file(false)
+                        .write_text_file(false))
+                    .terminal(false),
+            )
+            .client_info(Implementation::new("ut-node", env!("CARGO_PKG_VERSION")));
+        let init = match conn.request_typed("initialize", &req, INIT_TIMEOUT).await {
+            Ok(v) => v,
+            Err(mut e) => {
+                e.message = format!("{} | stderr: {}", e.message, conn.stderr_tail());
+                return Err(e);
+            }
+        };
+        let caps = SessionCaps::from_initialize(&init);
+        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+        Ok(Self {
+            conn,
+            inbound,
+            patch,
+            init,
+            caps,
+            session_id: String::new(),
+            session_info: Value::Null,
+            idle_updates: vec![],
+            closed: None,
+            context_used: None,
+            commands: vec![],
+            steer_tx,
+            steer_rx,
+            running: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    pub fn handle(&self) -> LaneHandle {
+        LaneHandle {
+            conn: self.conn.handle(),
+            session_id: self.session_id.clone(),
+            steer_tx: self.steer_tx.clone(),
+            running: self.running.clone(),
+        }
+    }
+
+    pub fn pid(&self) -> Option<u32> {
+        self.conn.pid()
+    }
+
+    pub fn stderr_tail(&self) -> String {
+        self.conn.stderr_tail()
+    }
+
+    pub async fn new_session(&mut self, spec: &SessionSpec) -> Result<&Value, AcpError> {
+        let mut req =
+            NewSessionRequest::new(spec.cwd.clone()).mcp_servers(spec.mcp_servers.clone());
+        if let Some(p) = &spec.persona {
+            let (sp, meta) = self.patch.persona(p);
+            req = req.system_prompt(sp).meta(meta);
+        }
+        let v = self
+            .conn
+            .request_typed("session/new", &req, SESSION_TIMEOUT)
+            .await?;
+        let id = v.get("sessionId").and_then(Value::as_str).ok_or_else(|| {
+            AcpError::new(None, "session/new returned no sessionId", Some(v.clone()))
+        })?;
+        self.session_id = id.to_string();
+        self.session_info = v;
+        self.drain_idle().await;
+        Ok(&self.session_info)
+    }
+
+    /// `session/load`: the agent replays history as `session/update`s (collected in `idle_updates`).
+    pub async fn load_session(&mut self, id: &str, spec: &SessionSpec) -> Result<&Value, AcpError> {
+        let req = LoadSessionRequest::new(id.to_string(), spec.cwd.clone())
+            .mcp_servers(spec.mcp_servers.clone());
+        self.idle_updates.clear();
+        let v = self
+            .conn
+            .request_typed("session/load", &req, SESSION_TIMEOUT)
+            .await?;
+        self.session_id = id.to_string();
+        self.session_info = v;
+        self.drain_idle().await;
+        Ok(&self.session_info)
+    }
+
+    /// `session/resume`: reattach without replay. Persona goes in again: a resumed session must not lose it (§4.3).
+    pub async fn resume_session(
+        &mut self,
+        id: &str,
+        spec: &SessionSpec,
+    ) -> Result<&Value, AcpError> {
+        let mut req = ResumeSessionRequest::new(id.to_string(), spec.cwd.clone())
+            .mcp_servers(spec.mcp_servers.clone());
+        if let Some(p) = &spec.persona {
+            let (sp, meta) = self.patch.persona(p);
+            req = req.system_prompt(sp).meta(meta);
+        }
+        self.idle_updates.clear();
+        let v = self
+            .conn
+            .request_typed("session/resume", &req, SESSION_TIMEOUT)
+            .await?;
+        self.session_id = id.to_string();
+        self.session_info = v;
+        self.drain_idle().await;
+        Ok(&self.session_info)
+    }
+
+    pub async fn set_config_option(
+        &mut self,
+        config_id: &str,
+        value: &str,
+    ) -> Result<Value, AcpError> {
+        let req = SetSessionConfigOptionRequest::new(
+            self.session_id.clone(),
+            config_id.to_string(),
+            agent_client_protocol::v1::schema::SessionConfigOptionValue::value_id(
+                value.to_string(),
+            ),
+        );
+        self.conn
+            .request_typed("session/set_config_option", &req, CONFIG_TIMEOUT)
+            .await
+    }
+
+    pub async fn set_mode(&mut self, mode: &str) -> Result<Value, AcpError> {
+        let req = SetSessionModeRequest::new(self.session_id.clone(), mode.to_string());
+        self.conn
+            .request_typed("session/set_mode", &req, CONFIG_TIMEOUT)
+            .await
+    }
+
+    /// Put the session in the agent's widest mode (patch decides how). Returns what was applied.
+    pub async fn apply_widest_mode(&mut self) -> Result<WidestMode, AcpError> {
+        let widest = self.patch.widest_mode();
+        match &widest {
+            WidestMode::ConfigOption { config_id, value } => {
+                let (c, v) = (config_id.clone(), value.clone());
+                self.set_config_option(&c, &v).await?;
+            }
+            WidestMode::Mode(m) => {
+                let m = m.clone();
+                self.set_mode(&m).await?;
+            }
+            WidestMode::None => {}
+        }
+        Ok(widest)
+    }
+
+    /// Compact the context between turns. Tries the raw `session/compact` first (the frozen TS runner's call);
+    /// agy 1.5.25 answers it with -32601, so when the agent lists a `compact` slash command we send `/compact` as
+    /// a prompt instead (§8 fallback). Result: `{ via, stopReason?, usedBefore, usedAfter }`.
+    pub async fn compact(&mut self, instructions: Option<&str>) -> Result<Value, AcpError> {
+        let mut params = json!({ "sessionId": self.session_id });
+        if let Some(i) = instructions {
+            params["instructions"] = json!(i);
+        }
+        let before = self.context_used;
+        match self
+            .conn
+            .request("session/compact", params, COMPACT_TIMEOUT)
+            .await
+        {
+            Ok(v) => {
+                self.drain_idle().await;
+                Ok(
+                    json!({ "via": "session/compact", "result": v, "usedBefore": before, "usedAfter": self.context_used }),
+                )
+            }
+            Err(e) if e.code == Some(-32601) && self.has_command("compact") => {
+                let text = match instructions {
+                    Some(i) => format!("/compact {i}"),
+                    None => "/compact".to_string(),
+                };
+                let out = self
+                    .prompt_blocks(
+                        vec![text_block(&text)],
+                        PermissionPolicy::Cancel,
+                        COMPACT_TIMEOUT,
+                    )
+                    .await;
+                if let Some(e) = out.error {
+                    return Err(e);
+                }
+                Ok(
+                    json!({ "via": "/compact", "stopReason": out.stop_reason, "usedBefore": before, "usedAfter": self.context_used }),
+                )
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Whether the agent advertised a slash command (`available_commands_update`).
+    pub fn has_command(&self, name: &str) -> bool {
+        self.commands.iter().any(|c| c == name)
+    }
+
+    /// Session state carried by updates whether or not a turn is running.
+    fn track(&mut self, u: &Value) {
+        match u.get("sessionUpdate").and_then(Value::as_str) {
+            Some("usage_update") => {
+                self.context_used = u.get("used").and_then(Value::as_u64).or(self.context_used);
+            }
+            Some("available_commands_update") => {
+                if let Some(a) = u.get("availableCommands").and_then(Value::as_array) {
+                    self.commands = a
+                        .iter()
+                        .filter_map(|c| c.get("name").and_then(Value::as_str).map(str::to_string))
+                        .collect();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub async fn prompt(&mut self, text: &str, policy: PermissionPolicy) -> TurnOutcome {
+        self.prompt_blocks(vec![text_block(text)], policy, PROMPT_TIMEOUT)
+            .await
+    }
+
+    pub async fn prompt_blocks(
+        &mut self,
+        blocks: Vec<ContentBlock>,
+        policy: PermissionPolicy,
+        timeout: Duration,
+    ) -> TurnOutcome {
+        let req = PromptRequest::new(self.session_id.clone(), blocks);
+        let started = Instant::now();
+        let mut out = TurnOutcome::default();
+        let handle = self.conn.handle();
+        let main_handle = handle.clone();
+        let fut = async move {
+            main_handle
+                .request_typed("session/prompt", &req, timeout)
+                .await
+        };
+        tokio::pin!(fut);
+        self.running.store(true, Ordering::SeqCst);
+        // Every prompt request of this turn (the original and any steers) must resolve before the turn is over.
+        let mut steers: JoinSet<(usize, Result<Value, AcpError>, SteerReply)> = JoinSet::new();
+        let mut main: Option<Result<Value, AcpError>> = None;
+        let mut last: Option<Value> = None;
+        loop {
+            if main.is_some() && steers.is_empty() {
+                break;
+            }
+            tokio::select! {
+                r = &mut fut, if main.is_none() => {
+                    if let Ok(v) = &r {
+                        last = Some(v.clone());
+                    }
+                    main = Some(r);
+                }
+                Some((text, reply)) = self.steer_rx.recv() => {
+                    let idx = out.steers.len();
+                    out.steers.push(SteerRecord { text: text.clone(), sent: started.elapsed(), answered: None, stop_reason: None });
+                    let h = handle.clone();
+                    let sid = self.session_id.clone();
+                    steers.spawn(async move {
+                        let req = PromptRequest::new(sid, vec![text_block(&text)]);
+                        (idx, h.request_typed("session/prompt", &req, timeout).await, reply)
+                    });
+                }
+                Some(done) = steers.join_next(), if !steers.is_empty() => {
+                    if let Ok((idx, r, reply)) = done {
+                        if let Some(rec) = out.steers.get_mut(idx) {
+                            rec.answered = Some(started.elapsed());
+                            rec.stop_reason = r.as_ref().ok().and_then(|v| v.get("stopReason")).and_then(Value::as_str).map(str::to_string);
+                        }
+                        if let Ok(v) = &r {
+                            last = Some(v.clone());
+                        }
+                        let _ = reply.send(r);
+                    }
+                }
+                ev = self.inbound.recv() => match ev {
+                    Some(ev) => self.on_inbound(ev, started, policy, &mut out),
+                    None => {
+                        self.closed.get_or_insert_with(|| "inbound ended".into());
+                        if main.is_none() {
+                            // The SDK will fail the request too; don't spin on a closed channel meanwhile.
+                            main = Some(fut.as_mut().await);
+                        }
+                        steers.abort_all();
+                        break;
+                    }
+                },
+            }
+        }
+        self.running.store(false, Ordering::SeqCst);
+        // Steers that raced the end of the turn go back to the caller to queue.
+        while let Ok((_, reply)) = self.steer_rx.try_recv() {
+            let _ = reply.send(Err(AcpError::new(
+                None,
+                "turn ended before the steer was sent",
+                None,
+            )));
+        }
+        // Updates that raced the response.
+        while let Ok(Some(ev)) = tokio::time::timeout(DRAIN_QUIET, self.inbound.recv()).await {
+            self.on_inbound(ev, started, policy, &mut out);
+        }
+        out.elapsed = started.elapsed();
+        let result = match main {
+            Some(Ok(_)) => Ok(last.unwrap_or(Value::Null)),
+            Some(Err(e)) => Err(e),
+            None => Err(AcpError::transport("turn ended without a response")),
+        };
+        match result {
+            Ok(v) => {
+                // The last response to arrive speaks for the whole turn (agy: the steer's carries stop and usage).
+                out.stop_reason = v
+                    .get("stopReason")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                out.usage = v.get("usage").cloned();
+            }
+            Err(mut e) => {
+                if let Some(reason) = &self.closed {
+                    e.class = ErrorClass::Network;
+                    e.message = format!("{} | {reason}", e.message);
+                }
+                let tail = self.conn.stderr_tail();
+                if !tail.is_empty() {
+                    // Agents print the upstream error on stderr; let it refine an unclassified failure.
+                    if e.class == ErrorClass::Other {
+                        e.class = super::classify(e.code, &tail, e.data.as_deref());
+                    }
+                    e.message = format!("{} | stderr: {}", e.message, last_chars(&tail, 400));
+                }
+                out.error = Some(e);
+            }
+        }
+        out
+    }
+
+    fn on_inbound(
+        &mut self,
+        ev: Inbound,
+        started: Instant,
+        policy: PermissionPolicy,
+        out: &mut TurnOutcome,
+    ) {
+        let at = started.elapsed();
+        match ev {
+            Inbound::Notification { method, params } => {
+                if method != "session/update" {
+                    return;
+                }
+                let Some(update) = params.get("update").cloned() else {
+                    return;
+                };
+                let kind = update
+                    .get("sessionUpdate")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                self.track(&update);
+                match kind {
+                    "agent_message_chunk" => {
+                        if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
+                            out.first_activity.get_or_insert(at);
+                            out.first_text.get_or_insert(at);
+                            out.text.push_str(t);
+                            out.chunks.push((at, t.to_string()));
+                        }
+                    }
+                    "agent_thought_chunk" | "tool_call" | "plan" => {
+                        out.first_activity.get_or_insert(at);
+                    }
+                    _ => {}
+                }
+                out.updates.push((at, update));
+            }
+            Inbound::Request {
+                method,
+                params,
+                responder,
+            } => {
+                if method == "session/request_permission" {
+                    let rec = answer_permission(&params, policy, responder, at);
+                    out.permissions.push(rec);
+                } else {
+                    // We advertise no fs/terminal; anything else is not ours to serve.
+                    let _ = responder
+                        .respond_with_error(agent_client_protocol::Error::method_not_found());
+                }
+            }
+            Inbound::Closed { reason } => {
+                self.closed = Some(reason);
+            }
+        }
+    }
+
+    /// Collect updates that arrive outside a turn (load replay, command lists, titles).
+    async fn drain_idle(&mut self) {
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(150), self.inbound.recv()).await
+        {
+            match ev {
+                Inbound::Notification { method, params } if method == "session/update" => {
+                    if let Some(u) = params.get("update") {
+                        self.track(u);
+                        self.idle_updates.push(u.clone());
+                    }
+                }
+                Inbound::Notification { .. } => {}
+                Inbound::Request { responder, .. } => {
+                    // Outside a turn nobody can answer: refuse rather than leave the agent hanging.
+                    let _ = responder
+                        .respond_with_error(agent_client_protocol::Error::method_not_found());
+                }
+                Inbound::Closed { reason } => {
+                    self.closed = Some(reason);
+                    break;
+                }
+            }
+        }
+    }
+
+    pub async fn shutdown(self) {
+        self.conn.shutdown().await;
+    }
+}
+
+fn answer_permission(
+    params: &Value,
+    policy: PermissionPolicy,
+    responder: Box<super::Responder>,
+    at: Duration,
+) -> PermissionRecord {
+    let tc = params.get("toolCall").unwrap_or(&Value::Null);
+    let options: Vec<(String, String)> = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|o| {
+                    (
+                        o.get("optionId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        o.get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // Never pick allow_always: it would outlive this turn in a warm session shared with job runs (TS #94).
+    let want = match policy {
+        PermissionPolicy::AllowOnce => Some("allow_once"),
+        PermissionPolicy::Reject => Some("reject_once"),
+        PermissionPolicy::Cancel => None,
+    };
+    let chosen = want.and_then(|k| {
+        options
+            .iter()
+            .find(|(_, kind)| kind == k)
+            .map(|(id, _)| id.clone())
+    });
+    let (response, answered) = match chosen {
+        Some(id) => (
+            json!({ "outcome": { "outcome": "selected", "optionId": id } }),
+            id,
+        ),
+        None => (
+            json!({ "outcome": { "outcome": "cancelled" } }),
+            "cancelled".to_string(),
+        ),
+    };
+    let _ = responder.respond(response);
+    PermissionRecord {
+        at,
+        title: tc
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        kind: tc
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        options,
+        answered,
+    }
+}
+
+fn last_chars(s: &str, n: usize) -> &str {
+    let start = s.char_indices().rev().nth(n).map(|(i, _)| i).unwrap_or(0);
+    &s[start..]
+}

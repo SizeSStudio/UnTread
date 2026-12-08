@@ -1,0 +1,409 @@
+//! `fake-acp`: a scripted ACP agent for tests (12 §4 end-to-end, P2).
+//!
+//! `fake-acp <script.json>` (or `FAKE_ACP_SCRIPT=<json>`). Each `session/prompt` plays the next turn; the last
+//! turn repeats. Steps:
+//!
+//! | step | effect |
+//! |---|---|
+//! | `{"chunk": "text"}` / `{"thought": "text"}` | stream an `agent_message_chunk` / `agent_thought_chunk` |
+//! | `{"sleep_ms": n}` | wait; a `session/cancel` ends the turn with `cancelled` |
+//! | `{"permission": {"title": "...", "kind": "execute"}}` | ask `session/request_permission`, then stream `permission:<optionId or cancelled>` |
+//! | `{"error": {"code": -32603, "message": "...", "data": {...}}}` | fail the prompt with that JSON-RPC error (no capacity, quota…) |
+//! | `{"exit": 1}` | die mid-turn without answering (network drop / crash) |
+//! | `{"hang": true}` | never answer (slow upstream; tests cancel or time out) |
+//! | `{"env": "NAME"}` | stream `env:NAME=<value or unset>` (proves what reached the agent's environment) |
+//! | `{"stop": "end_turn"}` | answer the prompt (default `end_turn` if the turn just runs out) |
+//!
+//! A `session/prompt` that arrives during a turn is a steer: the turn streams `steer:<text>` at its next step.
+//! By default the steer request is answered with `end_turn` at that point. With `"steer_supersedes": true` the
+//! fake behaves like agy 1.5.25 (P2 trace): the *original* prompt is answered `end_turn` at once and the turn
+//! goes on under the steer's request id, which gets the final stop reason.
+//!
+//! Hand-written JSON-RPC (not the SDK's agent side) on purpose: it must be able to misbehave in ways a correct
+//! agent implementation cannot (die mid-frame, never answer).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+
+type Out = mpsc::UnboundedSender<Value>;
+
+#[derive(Default)]
+struct Shared {
+    /// Prompt texts so far, replayed on `session/load`.
+    history: Vec<(String, String)>,
+    pending: HashMap<u64, oneshot::Sender<Value>>,
+    turn_active: bool,
+    /// Request id that will receive this turn's final answer.
+    carrier: Option<Value>,
+    /// Pending steers; `None` id = already handed over as carrier.
+    steers: Vec<(Option<Value>, String)>,
+    config: HashMap<String, String>,
+    mode: String,
+}
+
+struct Fake {
+    script: Value,
+    out: Out,
+    shared: Mutex<Shared>,
+    cancel: Notify,
+    next_turn: AtomicU64,
+    next_req: AtomicU64,
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() {
+    let script = load_script();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
+    tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(v) = rx.recv().await {
+            let mut line = serde_json::to_vec(&v).unwrap_or_default();
+            line.push(b'\n');
+            if stdout.write_all(&line).await.is_err() || stdout.flush().await.is_err() {
+                break;
+            }
+        }
+    });
+    let fake = Arc::new(Fake {
+        script,
+        out: tx,
+        shared: Mutex::new(Shared {
+            mode: "default".into(),
+            ..Default::default()
+        }),
+        cancel: Notify::new(),
+        next_turn: AtomicU64::new(0),
+        next_req: AtomicU64::new(1_000_000),
+    });
+    let mut lines = BufReader::new(tokio::io::stdin()).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        fake.clone().dispatch(msg).await;
+    }
+}
+
+fn load_script() -> Value {
+    let raw = match std::env::args().nth(1) {
+        Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
+        None => std::env::var("FAKE_ACP_SCRIPT").unwrap_or_default(),
+    };
+    serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "turns": [[{ "chunk": "ok" }]] }))
+}
+
+fn reply(id: &Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+fn fail(id: &Value, code: i64, message: &str, data: Option<&Value>) -> Value {
+    let mut err = json!({ "code": code, "message": message });
+    if let Some(d) = data {
+        err["data"] = d.clone();
+    }
+    json!({ "jsonrpc": "2.0", "id": id, "error": err })
+}
+
+fn update(session: &str, update: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": session, "update": update } })
+}
+
+fn chunk(session: &str, kind: &str, text: &str) -> Value {
+    update(
+        session,
+        json!({ "sessionUpdate": kind, "content": { "type": "text", "text": text } }),
+    )
+}
+
+fn prompt_text(params: &Value) -> String {
+    params
+        .get("prompt")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+impl Fake {
+    fn send(&self, v: Value) {
+        let _ = self.out.send(v);
+    }
+
+    fn session_state(&self, id: &str, shared: &Shared) -> Value {
+        json!({
+            "sessionId": id,
+            "modes": { "currentModeId": shared.mode, "availableModes": [
+                { "id": "default", "name": "Default" }, { "id": "wide", "name": "Wide" } ] },
+            "configOptions": [{ "id": "mode", "type": "select",
+                "currentValue": shared.config.get("mode").cloned().unwrap_or_else(|| "default".into()),
+                "options": [{ "value": "default" }, { "value": "wide" }] }],
+        })
+    }
+
+    async fn dispatch(self: Arc<Self>, msg: Value) {
+        let id = msg.get("id").cloned();
+        let method = msg
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+        let (Some(method), Some(id)) = (method.clone(), id.clone()) else {
+            // A response to one of our requests, or a notification.
+            if let (None, Some(id)) = (&method, id.and_then(|i| i.as_u64())) {
+                if let Some(tx) = self.shared.lock().await.pending.remove(&id) {
+                    let _ = tx.send(msg.get("result").cloned().unwrap_or(Value::Null));
+                }
+            } else if method.as_deref() == Some("session/cancel") {
+                self.cancel.notify_waiters();
+                self.cancel.notify_one();
+            }
+            return;
+        };
+        let session = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("fake-1")
+            .to_string();
+        match method.as_str() {
+            "initialize" => self.send(reply(
+                &id,
+                json!({
+                    "protocolVersion": 1,
+                    "agentCapabilities": {
+                        "loadSession": true,
+                        "promptCapabilities": { "image": false, "embeddedContext": true },
+                        "sessionCapabilities": { "resume": {}, "close": {} },
+                    },
+                    "agentInfo": { "name": "fake-acp", "version": env!("CARGO_PKG_VERSION") },
+                    "authMethods": [],
+                    "_meta": { "steering": { "supported": true } },
+                }),
+            )),
+            "session/new" => {
+                let mut sh = self.shared.lock().await;
+                sh.history.clear();
+                let mut state = self.session_state("fake-1", &sh);
+                // Echo what the client injected, so tests can check persona plumbing.
+                state["_meta"] = json!({ "echo": { "systemPrompt": params.get("systemPrompt"), "meta": params.get("_meta"),
+                    "mcpServers": params.get("mcpServers") } });
+                self.send(reply(&id, state));
+                self.send(update("fake-1", json!({ "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{ "name": "compact", "description": "Compact the conversation now" }] })));
+            }
+            "session/load" => {
+                let sh = self.shared.lock().await;
+                for (user, agent) in &sh.history {
+                    self.send(chunk(&session, "user_message_chunk", user));
+                    self.send(chunk(&session, "agent_message_chunk", agent));
+                }
+                let state = self.session_state(&session, &sh);
+                self.send(reply(&id, state));
+            }
+            "session/resume" => {
+                let sh = self.shared.lock().await;
+                let state = self.session_state(&session, &sh);
+                self.send(reply(&id, state));
+            }
+            "session/set_config_option" => {
+                let mut sh = self.shared.lock().await;
+                let key = params
+                    .get("configId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let val = params
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                sh.config.insert(key, val);
+                let state = self.session_state(&session, &sh);
+                self.send(reply(
+                    &id,
+                    json!({ "configOptions": state["configOptions"] }),
+                ));
+            }
+            "session/set_mode" => {
+                let mut sh = self.shared.lock().await;
+                sh.mode = params
+                    .get("modeId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default")
+                    .to_string();
+                self.send(reply(&id, json!({})));
+            }
+            // `"no_compact": true` answers like agy 1.5.25: method not found, `/compact` slash command instead.
+            "session/compact"
+                if self.script.get("no_compact").and_then(Value::as_bool) == Some(true) =>
+            {
+                self.send(fail(&id, -32601, "Method not found: session/compact", None));
+            }
+            "session/compact" => self.send(reply(&id, json!({ "summary": "compacted" }))),
+            "session/prompt" if prompt_text(&params).starts_with("/compact") => {
+                self.send(chunk(
+                    &session,
+                    "agent_message_chunk",
+                    "Conversation compacted.",
+                ));
+                self.send(update(
+                    &session,
+                    json!({ "sessionUpdate": "usage_update", "used": 10, "size": 1000 }),
+                ));
+                self.send(reply(&id, json!({ "stopReason": "end_turn" })));
+            }
+            "session/prompt" => {
+                let text = prompt_text(&params);
+                let mut sh = self.shared.lock().await;
+                if sh.turn_active {
+                    if self.script.get("steer_supersedes").and_then(Value::as_bool) == Some(true) {
+                        if let Some(old) = sh.carrier.replace(id) {
+                            self.send(reply(&old, json!({ "stopReason": "end_turn" })));
+                        }
+                        sh.steers.push((None, text));
+                    } else {
+                        sh.steers.push((Some(id), text));
+                    }
+                    return;
+                }
+                sh.turn_active = true;
+                sh.carrier = Some(id.clone());
+                drop(sh);
+                let n = self.next_turn.fetch_add(1, Ordering::SeqCst) as usize;
+                let me = self.clone();
+                tokio::spawn(async move { me.run_turn(id, session, text, n).await });
+            }
+            _ => self.send(fail(
+                &id,
+                -32601,
+                &format!("method not found: {method}"),
+                None,
+            )),
+        }
+    }
+
+    async fn run_turn(self: Arc<Self>, id: Value, session: String, text: String, n: usize) {
+        let turns = self
+            .script
+            .get("turns")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let steps = turns
+            .get(n)
+            .or_else(|| turns.last())
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut said = String::new();
+        let mut stop = "end_turn".to_string();
+        let mut answered = false;
+        for step in steps {
+            self.flush_steers(&session, &mut said).await;
+            if let Some(t) = step.get("chunk").and_then(Value::as_str) {
+                said.push_str(t);
+                self.send(chunk(&session, "agent_message_chunk", t));
+            } else if let Some(t) = step.get("thought").and_then(Value::as_str) {
+                self.send(chunk(&session, "agent_thought_chunk", t));
+            } else if let Some(ms) = step.get("sleep_ms").and_then(Value::as_u64) {
+                let cancelled = tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(ms)) => false,
+                    _ = self.cancel.notified() => true,
+                };
+                if cancelled {
+                    stop = "cancelled".into();
+                    break;
+                }
+            } else if let Some(p) = step.get("permission") {
+                let rid = self.next_req.fetch_add(1, Ordering::SeqCst);
+                let (tx, rx) = oneshot::channel();
+                self.shared.lock().await.pending.insert(rid, tx);
+                self.send(json!({ "jsonrpc": "2.0", "id": rid, "method": "session/request_permission", "params": {
+                    "sessionId": session,
+                    "toolCall": { "toolCallId": format!("tc-{rid}"), "title": p.get("title"), "kind": p.get("kind") },
+                    "options": [
+                        { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
+                        { "optionId": "allow-always", "name": "Always allow", "kind": "allow_always" },
+                        { "optionId": "reject-once", "name": "Reject", "kind": "reject_once" },
+                    ],
+                }}));
+                let answer = rx.await.unwrap_or(Value::Null);
+                let picked = answer
+                    .pointer("/outcome/optionId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cancelled")
+                    .to_string();
+                let t = format!("permission:{picked}");
+                said.push_str(&t);
+                self.send(chunk(&session, "agent_message_chunk", &t));
+            } else if let Some(e) = step.get("error") {
+                let code = e.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+                let message = e.get("message").and_then(Value::as_str).unwrap_or("error");
+                let to = self
+                    .shared
+                    .lock()
+                    .await
+                    .carrier
+                    .take()
+                    .unwrap_or_else(|| id.clone());
+                self.send(fail(&to, code, message, e.get("data")));
+                answered = true;
+                break;
+            } else if let Some(code) = step.get("exit").and_then(Value::as_i64) {
+                // Give the writer a moment to flush what was streamed so far, then vanish.
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                std::process::exit(i32::try_from(code).unwrap_or(1));
+            } else if step.get("hang").is_some() {
+                std::future::pending::<()>().await;
+            } else if let Some(name) = step.get("env").and_then(Value::as_str) {
+                let t = format!(
+                    "env:{name}={}",
+                    std::env::var(name).unwrap_or_else(|_| "unset".into())
+                );
+                said.push_str(&t);
+                self.send(chunk(&session, "agent_message_chunk", &t));
+            } else if let Some(s) = step.get("stop").and_then(Value::as_str) {
+                stop = s.to_string();
+                break;
+            }
+        }
+        self.flush_steers(&session, &mut said).await;
+        let mut sh = self.shared.lock().await;
+        sh.history.push((text, said));
+        sh.turn_active = false;
+        for (sid, _) in sh.steers.drain(..) {
+            if let Some(sid) = sid {
+                self.send(reply(&sid, json!({ "stopReason": "end_turn" })));
+            }
+        }
+        let carrier = sh.carrier.take();
+        drop(sh);
+        if !answered {
+            self.send(reply(&carrier.unwrap_or(id), json!({ "stopReason": stop })));
+        }
+    }
+
+    async fn flush_steers(&self, session: &str, said: &mut String) {
+        let mut sh = self.shared.lock().await;
+        let mut done = Vec::new();
+        for (sid, text) in sh.steers.drain(..) {
+            let t = format!("steer:{text}");
+            said.push_str(&t);
+            self.send(chunk(session, "agent_message_chunk", &t));
+            done.extend(sid);
+        }
+        for sid in done {
+            self.send(reply(&sid, json!({ "stopReason": "end_turn" })));
+        }
+    }
+}
