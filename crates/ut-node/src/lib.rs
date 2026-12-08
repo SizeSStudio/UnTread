@@ -7,6 +7,8 @@ pub mod acp;
 pub mod bridge;
 pub mod oneshot;
 pub mod redact;
+pub mod supervisor;
+pub mod version;
 
 pub mod adapters {
     //! ACP adapter and per-agent patches (12 §2.2).
