@@ -12,7 +12,9 @@
 pub mod client;
 pub mod event;
 pub mod fragment;
+pub mod hooks;
 pub mod ingest;
+pub mod internal_id;
 pub mod message;
 pub mod openapi;
 pub mod proto;
@@ -41,7 +43,7 @@ pub use ingest::{
     Ingested, LaneWake, MAIN_LANE, NoopCardSink,
 };
 pub use message::{IncomingMessage, Mention};
-pub use openapi::{ChatInfo, MessageHistory, OpenApi, Page};
+pub use openapi::{ApiCallError, ChatInfo, MessageHistory, OpenApi, Page};
 pub use proto::{AckPayload, Frame, FrameMethod, Header, header_key, message_type};
 pub use redact::{Redactor, SecretString};
 
