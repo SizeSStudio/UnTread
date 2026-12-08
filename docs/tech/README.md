@@ -2,7 +2,7 @@
 
 设计（`docs/DESIGN.md`、`docs/design/`）定做什么、为什么；这里定怎么搭：目录、协议、表、模块、施工顺序。两边对不上时，行为以设计为准，实现细节以这里为准；改了哪边都在同一个 PR 里把另一边对上。
 
-整体重写（T1）：第一代 TS 重写落在新目录 `protocol/`、`hub/`、`node/`、`relay/`、`clients/`，`core/` 冻结；**v0.30 起在独立集成分支 `refactor/rust-v030` 启动全栈纯 Rust + `longbridge/nsh`（纯 Rust 模式）二次重构与 ADE 精炼（见 [12-rust-migration.md](12-rust-migration.md)）**，原地兼容 v9 `sbot.db` 与 `kb.db`，R7 切换稳 7 天后统一清理旧 TS 目录与 `core/`。
+整体重写（T1）：第一代 TS 重写落在新目录 `protocol/`、`hub/`、`node/`、`relay/`、`clients/`，`core/` 冻结；**v0.30 起在集成分支 `refactor/rust-v030` 用 Rust 整体重来（见 [12-rust-migration.md](12-rust-migration.md)）**：`ut.db` 空库起步，S1 原地切换后清理旧 TS 目录与 `core/`。01–11 为第一代 TS 规约，只作参考。
 
 ## 文件
 
@@ -19,7 +19,7 @@
 | [09-waves.md](09-waves.md) | 波次 W0–W7、重建数据、演练对账、切换和退回（TS 基线） |
 | [10-port.md](10-port.md) | 旧代码逐文件去向、能照搬的件、§附2.21 的代码事实 |
 | [11-cutover.md](11-cutover.md) | W7 切换手册：布局、先导后补、预检、步骤和退回、冒烟、彩排 |
-| [**12-rust-migration.md**](12-rust-migration.md) | **v0.30 全栈 Rust + `longbridge/nsh` 重构总规约：13-Crate 编译期边界、`ut-node` 双通道（`ut-pty` + 结构化适配器）、Alma 吸收项、十大强制工程护栏 `G1`–`G10`、TLA+ 映射与多 Agent 并行波次 `R0`–`R7`** |
+| [**12-rust-migration.md**](12-rust-migration.md) | **v0.30 唯一施工真源：我定的 D1–D16、整体形态、角色→agent、底线怎么守、长任务韧性、客户端、飞书重做、6 个 crate、探针、波次 S0–S3 与原地切换** |
 | [log.md](log.md) | 施工记录：每波状态、PR、验收、断点、等你过目 |
 
 ## 决定（2026-11-27）

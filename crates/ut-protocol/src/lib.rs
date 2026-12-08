@@ -1,7 +1,8 @@
 //! `ut-protocol`: wire contracts shared by every crate (`docs/tech/12-rust-migration.md` §7).
 //!
 //! - No workspace dependencies; every cross-crate type lives here.
-//! - `/api/v1` and `/node/v1` only widen; the snapshot baseline is the first Rust release.
+//! - `/api/v1` and `/node/v1` only widen; the snapshot baseline is the first Rust release (`cargo test -p ut-protocol`),
+//!   with no TS wire parity.
 //! - Payloads above `STREAM_CHUNK_BYTES` stream in 64 KiB chunks (12 §7.2 G3).
 
 pub mod frame;

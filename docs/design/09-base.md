@@ -9,11 +9,11 @@ always-on agent 并不是一直在跑。它大部分时间在睡觉，被事件�
           ┌─── 收件箱 inbox ───┐   每条 lane 同一时刻只有一个 run；排队中的事件合批
           └─────────┬─────────┘
                     ▼
-   run = 一个回合（主 agent 在核心进程里用 pi 跑）：resume 会话 → 读记忆 → 在权限内行动 → 写记忆
+   run = 一个回合（主把输入交给这条 lane 绑定的 agent 会话，§办1.1）：续接会话 → 读记忆 → 行动 → 写记忆
                     │
      ┌──────────────┼───────────────────────────┐
      ▼              ▼                            ▼
- 发件箱 outbox   什么都不发               挂起的审批（defer）
+ 发件箱 outbox   什么都不发               排队等批（untread.send 立即返回）
  （批准过的才对外）（这是正常结果）         → 卡片 → 结果作为新事件回到收件箱
                     │
                     └─► 可以顺手设一个 follow-up 定时器，到点再叫醒自己
@@ -24,32 +24,28 @@ always-on agent 并不是一直在跑。它大部分时间在睡觉，被事件�
 | **收件箱** | 所有触发 run 的东西，持久化，是唯一的真相源 | `inbox` 表（§底1.2） |
 | **定时器** | 周期任务（schedule）+ agent 给自己设的 follow-up；到点**不直接跑**，而是往收件箱里投一条事件 | `timers` 表（§底4） |
 | **记忆** | 只存查不回来的东西 | `agent-home` git 仓库（§读1） |
-| **权限** | 我们的工具：直接执行 / 拦截 / 提交审批；节点 agent 按自己的权限设置跑，来问转看一眼卡；SStudioBot 的密钥不进 agent 环境 | 代码里的闸门 + 看一眼卡 + LLM 代理 + 主用单独账号（§底3、§办3.3） |
+| **权限** | 底线靠拿走能力：外发凭证只在主的发件箱，`self/` 只在主上经 MCP 给，UT 的密钥不进 agent；agent 自己来问转看一眼卡 | 发件箱 + 审批卡 + 看一眼卡 + 主用单独账号（§底3、§办3.3，tech/12 §3） |
 | **发件箱** | 所有对外消息先落库再投递；出口幂等 | `outbox` 表（§底3.3） |
 
-### 底1.1 总体拓扑（2026-11-26 改成主 + 节点，§办3）
+### 底1.1 总体拓扑（2026-11-26 改成主 + 节点，§办3；v0.30 改，tech/12 §1）
 
 ```
-              ┌────────── 主（同一时间一台；Linux / Mac / Windows 都行）──────────────────┐
- 渠道 ◄─长连接┤ 核心进程（单独账号）：inbox ─► Dispatcher ─► run（主 agent / Triage / expert，pi）│
- 渠道 ◄─轮询──┤ Scheduler · Sentinel · Gate + Approvals + 看一眼卡 ─► 管理群卡片             │
-              │ Outbox ─► 各渠道出口 · Task Engine · /api/v1（经端到端加密的中继）             │
-              │ LLM 代理（SStudioBot 的 key 只在这里）· SQLite · config · agent-home          │
-              └──────────────▲──────────────────────────▲──────────────────────▲──────────┘
-                             │ 节点主动连主（经中继、Noise 握手；设备密钥配对）   │
-       ┌─────────────────────┴────────┐   ┌────────────┴─────────────┐   ┌────┴───────────────────┐
-       │ 节点：主所在那台               │   │ 节点：Mac 和别的机器        │   │ 节点：Windows 微信机      │
-       │ Claude Code/Codex/pi/ACP     │   │ Claude Code/Codex/pi/ACP    │   │ 微信 4.0.x（专属号）      │
-       │ 对话里的命令（§办1.2）          │   │ 本机登录 · 备份副本          │   │ wechat-reader / sender   │
-       └──────────────────────────────┘   └──────────────────────────┘   └────────────────────────┘
+              ┌──── 主 ut-hub（同一时间一台；S1 切换后在 VPS）────────────────────┐
+ 渠道 ◄─长连接┤ inbox ─► Dispatcher ─► lane 绑定的 agent 会话（跑在节点上）          │
+ 渠道 ◄─轮询──┤ Scheduler · Sentinel · 审批 + 看一眼卡 · 会话监工 · 角色表           │
+              │ Outbox（外发凭证只在这里）· /api/v1 · untread MCP · SQLite · agent-home、self/ │
+              └──────────▲──────────────────────────────▲──────────────────────────┘
+                         │ 节点主动连主（经中继、Noise 握手；设备密钥配对）
+       ┌─────────────────┴────────────┐   ┌─────────────┴─────────────┐   ┌──────────────────────┐
+       │ 节点：Mac（主 agent 席位优先） │   │ 节点：VPS（席位兜底）        │   │ 节点：Windows 微信机    │
+       │ agy · claude · pi（ACP）      │   │ 同类 agent                 │   │ wechat-reader / sender │
+       └──────────────────────────────┘   └───────────────────────────┘   └──────────────────────┘
 ```
 
 - **渠道中立**：主对话和管理通知各认一组出口，飞书只是其中一个。微信从「默认出口」降成以后的渠道插件，图里 Windows 微信机那一台就是它的节点。时间线和 dream 认我所有的主对话 lane（含客户端 `console:main`）；§触6.5 定的「thread 各自独立、状态共享」不变。
 - **为什么主和节点分开**：主只管状态和规则，数据只有一份。干活要的本机资源（登录、订阅、微信客户端、重构建）在各台节点。节点**主动**连主，主不连节点。
-- **现在线上**：主在一台 Linux VPS，它自己也是节点；Mac、Windows 微信机连上来。迁完之前，worker 仍是 SDK（§办1.3.1），Windows 仍走旧的 bridge（§触3）。
-- **技术栈**：
-  - 核心和节点程序用 TypeScript（Node）；核心单进程加 SQLite。
-  - 微信那部分用 Python，和主之间走 JSON over WebSocket。
+- **现在线上**：S1 切换前，TS 主在作者 Mac 上 UnTread 桌面端内置的 local-hub；切换时主搬到 VPS（tech/12 §9.3）。Windows 仍走旧的 bridge（§触3）。
+- **技术栈**：主、节点、中继、客户端都用 Rust（6 个 crate，tech/12 §7），存储 SQLite（`rusqlite`）；微信那部分用 Python，和主之间走 JSON over WebSocket。
 
 ### 底1.2 收件箱与 run 的语义
 
@@ -57,8 +53,8 @@ always-on agent 并不是一直在跑。它大部分时间在睡觉，被事件�
 - **去重**：`UNIQUE(source, source_msg_id)`，用渠道给的消息 ID。定时器事件用 `timer_id:due_at` 作为 ID。
 - **lane**：每个会话（session key）或每个任务（task id）是一条 lane。**一条 lane 同一时刻只有一个 run**，不同 lane 之间可以并发，不设全局上限（§办3.4）。
 - **合批**：开始一个 run 时，把这条 lane 上所有 `received` 的事件一起取出（有上限），合成一轮输入。我连发三条只会得到一个回复。
-- **run 进行中来了新事件**：我的消息能插就插（pi `steer`，2026-11-26 起不再后置）；插不进的和其他事件排队，等下一个 run。我发 `/stop` 时停这一轮（pi `abort`；节点任务见 §办3.4）。
-- **进程模型**：对话角色在核心进程里用 pi 跑；任务是节点上一个 agent 的 session（§办3.2）。lens 和迁完之前的 worker 是一次 `query()`，起一个 CLI 子进程。
+- **run 进行中来了新事件**：我的消息能插就插（按适配器能力，§办3.2）；插不进的和其他事件排队，等下一个 run。我发 `/stop` 时停这一轮（ACP `session/cancel`，§办3.4）。
+- **进程模型**：主不跑模型循环；对话和任务都是节点上一个 agent 的 session，轻活是一次性调用（§办1.1、§办3.2）。
 - **状态**：`received → processing → done | failed | dropped`。核心进程重启后：
   - `processing` 的 run，如果**没有记录到任何副作用**（没进发件箱、没提交审批、没开任务），就回到 `received` 自动重试。
   - 有副作用的标为 `interrupted`，并在这条 lane 里告诉我"上一轮做到 X 时被中断了，要继续吗"。**不自动重跑有副作用的 run。**
@@ -75,25 +71,21 @@ always-on agent 并不是一直在跑。它大部分时间在睡觉，被事件�
 原来不做远程 worker，理由是闸门回调要跨机器、worker 要打隧道访问 LLM 代理、掉线要续跑、代码副本要同步。交给节点上现成的 agent 以后这些大都没了：权限由 agent 自己管，来问转看一眼卡；agent 用本机登录；掉线按 §办3.4；代码就在节点本地。早期那版 ssh 派活不再用。
 
 **怎么轻**
-- **对话角色不起子进程**：用 pi 时在核心进程里跑。实测一个 Claude Code CLI 子进程常驻 230～320 MB，每条消息都起一个会很重。
-- **节点上的 agent**：同时跑的任务不设上限，不设 `max_parallel` 默认值，也不按内存准入（我定，2026-11-27）。每个 worker 自己的内存上限留着（主机模式 6G、沙箱 1G）：它防一个任务拖垮整台机器，保证对错，不算限制。远端节点只用自己的登录和额度，不走主的 LLM 代理（我定，2026-11-27）。主和节点在同一台时，核心设 `OOMScoreAdjust=-500`，内存紧时先杀干活的、不杀主（让主活着，不算限制）。不设 `RuntimeMaxSec`；迁完之前的 SDK worker 还在 systemd unit 里（§办1.3.1）。
+- **主不跑模型**：模型都在节点上的 agent 里，主只做常驻轻活（tech/12 §1）。
+- **节点上的 agent**：同时跑的任务不设上限，不设 `max_parallel` 默认值，也不按内存准入（我定，2026-11-27）。节点只用自己的登录和额度（我定，2026-11-27）。主和节点在同一台时，核心设 `OOMScoreAdjust=-500`，内存紧时先杀干活的、不杀主（让主活着，不算限制）。不设 `RuntimeMaxSec`。
 - **重构建派给 Mac 节点**：比如 gradle，单次就要 2～4 GB；或者提 PR 让 CI 跑。
 - **控制台**：`tailscale serve`，加一个公网 443 入口（和机器上已有的 nginx 共用，密码 + 会话 cookie，§触5.1）。P5 随旧控制台撤；客户端和节点经中继（§触6.7）。
-- **目标**：空闲约 300 MB（核心约 150～250 MB）；2 个对话 run 加 1 个 worker 构建时，峰值 ≤ 2.3 GB。
 
-**放在哪**（全部在 4T 数据盘 `/srv/data`，xfs）
+**放在哪**（全部在 4T 数据盘 `/srv/data`，xfs）。S1 切换时按 tech/12 §9.2 一次改名（`/srv/sbot`→`/srv/ut`、`/srv/data/sbot-app`→`/srv/data/ut-app`、`/etc/sbot`→`/etc/ut`、账号 `sbot`/`sbot-h`/`sbot-w`→`ut`/`ut-h`/`ut-w`）；下表是 TS 版布局，作参考。
 
 | 路径 | 内容 | 属主 |
 |---|---|---|
-| `/opt/node` → `/opt/node-v26.13.1` | 官方 Node LTS，自带 TS 类型擦除。只给 sbot 用，系统自带的 nodejs 不动（它编译时没带 TS） | root |
 | `/srv/data/sbot-app` | 代码：`releases/<sha>/core`、`deps/<hash>/node_modules`、`current` → 正在跑的 release（见下面“上线”） | `root:sbot` 0750，不在核心服务的可写路径里 |
 | `/srv/sbot` → `/srv/data/sbot` | `db/` SQLite（WAL）、`config/`（git）、`agent-home/`（git，wiki 层）、`sessions/`、`logs/`、`cache/raw/`、`backup-staging/`、`secrets.env`（0600） | `sbot` 0700 |
 | `/srv/sbot-w` → `/srv/data/sbot-w` | `tasks/<id>/` | `sbot-w` 0750（`sbot` 在 `sbot-w` 组里，能读 worker 产出；反过来不行） |
 | `raw/sha256/<前两位>/<sha>`、`private/body/` | 原始资料和体检原件，本地内容寻址，只增不改（§读1.5、§读5.2）。※ 原始资料原先放 rustfs `sbot-raw` 桶，改成本地目录：主哪个系统都能当，换主时跟着备份走 | `sbot` |
 | rustfs `sbot-backup` 桶 | 每晚的 SQLite 快照（`.backup`）+ `config`、`agent-home` 的 git bundle，都是加密后的（见「备份」） | 核心 |
 | `backup-staging/cas/<sha>` | 原始资料、体检原件、导入原件的加密副本，内容寻址，只增不删（见「备份」） | `sbot` |
-
-※ W7 切换后（`tech/11-cutover.md`）：新主的 home 是 `/srv/data/sbot-hub`（`sbot:sbot-h` 0710，里面的布局见 `tech/03-hub.md`），代码在 `/srv/data/sbot-hub-app`（`releases/<sha>/` 是仓库根的样子：`hub/`、`protocol/`、根清单），单元是 `sbot-hub.service`。主的 `db/`、`config/`、`agent-home/` 和旧 home 同名，所以不放进 `/srv/sbot`；旧 home、旧代码原地留着，退回就是把旧单元开回来，到删 `core/` 的 PR 再撤。lark-cli 的登录（`/srv/data/sbot/lark`）两边共用一份。
 
 - **数据盘的 SQLite 延迟够用**（实测）：
   - WAL + `synchronous=NORMAL` 时，单次提交 0.01 ms。
@@ -107,26 +99,18 @@ always-on agent 并不是一直在跑。它大部分时间在睡觉，被事件�
   - **范围**：SQLite 快照、`config` 和 `agent-home` 的 git bundle，加上原始资料（§读1.5）、体检原件（§读5.2）和导入原件（§读2.6）。后三者放本地的内容寻址目录，节点按 sha 增量拉，只增不删。
   - **主私钥和 `secrets.env`** 也加密归档，换主时不用让所有设备重新配对（§办3.1）。
   - **「彻底删」**（§读1.3）清在线的：`.archive/`、journal 里那几行、git 历史。※ 旧备份挑不出那几行，不逐份清，按保留期滚掉，私聊里告诉我哪天全部过期。保留期默认每日 14 份、每周 8 份、每月 12 份（`docs/tech/03-hub.md` backup）。
-  - ※ 每晚由主的定时任务 `backup`（`jobs.yaml`，03:30）跑，三个系统一样；`backup.yaml` 没填公钥就不备份，发一条管理通知。恢复在主停着时本地跑（`sbot restore <文件> --identity <私钥文件>`），home 里有东西要加 `--force`，原来的挪开不删。换公钥、加推送节点算放宽，醒目通知（§触5.3）。
+  - ※ 每晚由主的定时任务 `backup`（`jobs.yaml`，03:30）跑，三个系统一样；`backup.yaml` 没填公钥就不备份，发一条管理通知。恢复在主停着时本地跑（`ut restore <文件> --identity <私钥文件>`），home 里有东西要加 `--force`，原来的挪开不删。换公钥、加推送节点算放宽，醒目通知（§触5.3）。
 - **异地副本**：`sbot-backup` 和数据在同一块盘上，只防误删，不防坏盘。暂时还是 Mac 经 `deploy/backup-mac` 经 ssh 拉一份（2026-11-17 起，校验 sha256 和完整性），等节点通道稳了再换成经节点连接传，默认 Mac；不用第三方存储（§办3.1）。
 - **agent-home 的 git 写**：写改成异步，每个仓库一条写队列；每种实体只认一个写源，启动时对一次账。
 - **国内网页**：SG 出口抓少数国内 CDN 会 403。遇到时只让这类请求走代理，不为此换机器。
 
-**上线（2026-11-17）**：代码在公开仓库，`main` 就是线上跑的东西。
-- 所有改动走 PR，CI（泄露检查、语法检查）过了才能合。
-- 主机上 `sbot-deploy.timer` 每 3 分钟看一次 `main`。有新提交就执行 `sbot-deploy`：
-  1. 从 GitHub 拉进本地镜像（公开仓库，不需要凭证）。按单元比较树 hash（`git rev-parse "$sha:core"`，单元的路径在 `/etc/sbot/deploy.env` 的 `SBOT_DEPLOY_PATHS`，默认 `core`）：和上次成功部署记下的一样就不切、不重启，`deploys.log` 记一行 `unchanged`（每个 sha 一次）；和一次失败部署的树一样也不再试。状态页的版本因此是单元最后一次变化的提交（2026-11-27 起，tech/01）。
-  2. 把 `core/` 导出到 `releases/<sha>/`，写入 `REVISION` 和 `HISTORY`。
-  3. 按 `package.json` + lock 的哈希共用一份 `node_modules`（`npm ci --ignore-scripts`）。
-  4. 原子切换 `current`，重启核心。
-- 健康检查：新进程要打出 `core up`，15 秒后还是同一个进程。不满足就自动切回上一个 release，并在那个 release 里留一个 `ROLLBACK_FROM`。
+**上线**（v0.30，tech/12 §7.2 G1）：
+- 所有改动走 PR，CI 过了才能合。v0.30 的 PR 提向 `refactor/rust-v030`，S1 切换前不进 `main`。
+- VPS 不编译：CI 产出 Linux x86_64/aarch64 二进制 + `SHA256SUMS` + Ed25519 签名；`ut-deploy` 下载、验签、原子切换 `current` 软链、重启；15 秒内没打印 `hub up` 就切回上一版并记 `ROLLBACK_FROM`。
 - 核心启动时在管理群说一声：更新了哪些提交，或者哪次更新没起来、已经退回。同一个版本重启不再说。
-- 想马上上线：`scripts/deploy.sh`；回滚：`scripts/deploy.sh --ref <sha>`。
-- 代码放在 root 拥有、核心服务写不到的目录里。核心被攻破也改不了自己的代码。之前代码在 `sbot` 自己的目录下，`sbot` 可以把整个目录换掉。
-- 只自动上线 `core/`。unit、`sbot-deploy` 本身、worker 沙箱这些 root 级的东西，改了要手动跑对应的 `install.sh`。
-- 打磨期合并即上线。稳定以后改成跟一个 release 分支（`/etc/sbot/deploy.env` 里设 `SBOT_DEPLOY_BRANCH`），或者关掉 timer 手动发。
+- 代码放在 root 拥有、核心服务写不到的目录里。核心被攻破也改不了自己的代码。
+- 客户端和节点自动更新（`nsh-updater`、`ut-deploy`）；一个修复以我正在用的设备报出包含它的版本才算交付（tech/12 §4.4）。
 - 这套自动上线是 Linux 主上的可选件。主在 Mac 或 Windows 上时手动更新（§办3.1）。
-- **v0.30 全栈 Rust 部署升级（2026-12-08，`tech/12-rust-migration.md` G1）**：R7 切入纯 Rust `ut-hub` / `ut-relay` / `ut-node` 后，**线上 VPS 严禁现场运行 `cargo build`**（避免吃满 4+ GB 内存冲击甚至 OOM 杀死在跑的主进程）。编译统一在 GitHub Actions 完成，产出带 `SHA256SUMS` 与 Ed25519 发布签名的单二进制包；`ut-deploy` 只下载对应提交的预编译产物、验签、1 秒原子切换 `current` 软链并执行 15 秒存活检查（失败秒级回滚并写 `ROLLBACK_FROM`），彻底淘汰服务器上的 `/opt/node` 与 `npm ci`。`sbot-w` / `bwrap` / `iptables` 沙箱保持为纯可选 Linux 运维增强件，不耦合主路径。
 
 ### 底1.4 什么是核心，什么是插件
 **事（matter，§读3.1）是组织记录的轴，不是目的**（v0.24 改，原文是"人来找它，最后都是为了一件事"）。目的是 §0：陪我修自己、离苦得乐；办事是基本功，也是读懂我最真实的窗口。消息、审批、任务、看法、复盘都往一件事上挂，回头顺着一件事就能看到它从哪来、走到哪了、我在里面做了什么。生活里没起成事的部分，照样在时间线（§读5.3）和因缘（§读4）里。
@@ -140,7 +124,7 @@ always-on agent 并不是一直在跑。它大部分时间在睡觉，被事件�
 
 加一个新的信息来源（jira、别家的邮箱、某个网页）或一个新渠道（以后的微信），不改核心：写一个插件、在 sources.yaml 里加一行。渠道插件和飞书一样，只是主对话、管理通知的出口之一（§底1.1 渠道中立）。信息源插件只往里送事实，进来的东西和群消息走同一条路：分拣 → 事件 → 挂到事上。
 
-**插件怎么跑**（R5，§底3.6）：`command` 类信息源插件和排盘脚本是无特权的活，复用 `sbot-w`，每个插件开它自己的出网，读不到 `secrets.env`。现状 `core/src/sources.ts` 直接 spawn、以 `sbot` 用户跑，读得到 `secrets.env`，要改成这样。例外是必须用核心自己飞书登录的来源：插件永远拿不到这份登录，所以飞书邮箱内置在核心里（§读2.1）。
+**插件怎么跑**（R5，§底3.6）：`command` 类信息源插件和排盘脚本是无特权的活；装了可选隔离件时以 `ut-w`（原 `sbot-w`）跑、每个插件开它自己的出网、读不到 `secrets.env`，默认和主同账号（tech/12 D18）。例外是必须用核心自己飞书登录的来源：插件永远拿不到这份登录，所以飞书邮箱内置在核心里（§读2.1）。
 
 ### 底1.5 seed 怎么到线上（v0.25）
 
@@ -179,7 +163,7 @@ always-on agent 并不是一直在跑。它大部分时间在睡觉，被事件�
 - 这一批事件是不是我亲手发的，由代码按 `ownerTyped` 判定。我亲手发的标 `owner@<surface>`；定时、系统、任务、审批触发的标 `job@<名字>` 或 `system@<类型>`。
 - journal 每行带来源和 `run_id`。dream 只把 `owner@` 的行，以及我所有主对话 lane 的行当成我说的（§读1.3）。
 - 外部内容进上下文时打上不可信标记（落实 §0.4 的「防外部输入」）。
-- 定时、系统触发的 run 工具不收窄（我定，2026-11-27，D4），§读5.1 照旧；代价见 §底3.8。
+- 节点上的 agent 带全部原生工具；和主同机的 VPS 节点不做账号隔离，兜底期不碰 `self/` 和 UT 密钥靠模型自觉（D18），UT 不主动给；主账号下的轻活角色关原生工具、`cwd` 指向空临时目录；他人会话交给轻活角色；含 `self/` 的轻活只在主上跑；`self/` 只经 `untread` MCP 按会话来源给（tech/12 §3）。§读5.1 照旧。
 
 ### 底2.2 Agent 用哪个身份对外说话
 
@@ -202,13 +186,13 @@ always-on agent 并不是一直在跑。它大部分时间在睡觉，被事件�
 | L2 对外 / 以我名义 | 在群里回复；SStudioBot 给别人发微信；用 user token 发消息、改文档、建日程；核心代推代码（`git_push`） | **审批**；命中 auto 规则或 §底3.4 自动档时除外 |
 | L3 硬禁止 | 转账支付、删除他人内容、退群、改权限、读凭证 | 我们的工具根本不提供 |
 
-这张表管我们自己的工具。节点上的 agent 用它自己的工具和权限设置，来问时转看一眼卡（§办3.3）；以我名义发给别人仍只走 `send`。
+这张表管我们自己的工具（`untread` MCP）。节点上的 agent 用它自己的工具和权限设置，来问时转看一眼卡（§办3.3）；以我名义发给别人只走 `untread.send`，外发凭证只在主的发件箱（tech/12 §3）。
 
-**工具权限三列表**（唯一出处；§办1.2 不再抄）。工具名和 `for:` 角色按 `core/src/tools.ts`；每个工具原有的闸门等级（上表）不变，这里只决定它出不出现。
+**工具权限三列表**（唯一出处；§办1.2 不再抄）。工具名沿用 TS 版（`core/src/tools.ts`），v0.30 经 `untread` MCP 提供；每个工具原有的闸门等级（上表）不变，这里只决定它出不出现。
 
 - **本轮工具 = 对应列 ∩ 域规则**。**域规则**：客户端 thread 分 `work` 和 `personal`（§触6.5）；`personal` 的内容在飞书的群和工作台里被 `memory_read`、`memory_search`、`timeline_query` 过滤掉，我在飞书私聊里亲手问的不过滤（§读5.1）。
 - 第二列 = 第一列减去 §读5.1 本来就禁的（我定，2026-11-27，D4）；拿不准的写「按 §读5.1」，代码里怎么落由技术设计定。
-- 「我亲手发」指这一批事件全是我亲手发的（`ownerTyped`，§底2.1）；「定时或系统触发」指定时、审批、任务、系统转来的事件。「他人会话」含 known 和 others，Triage、expert 另算（没有 shell，也没有读写文件的工具，只调下面标出的工具）。
+- 「我亲手发」指这一批事件全是我亲手发的（`ownerTyped`，§底2.1）；「定时或系统触发」指定时、审批、任务、系统转来的事件。「他人会话」含 known 和 others，Triage、expert 等轻活角色另算（原生工具关，只调下面标出的工具）。
 
 | 工具（级别） | 我亲手发 | 定时或系统触发 | 他人会话 |
 |---|---|---|---|
@@ -231,7 +215,7 @@ always-on agent 并不是一直在跑。它大部分时间在睡觉，被事件�
 | `self_profile`、`self_page` | ✓ | ✗（§读5.1） | ✗ |
 | `consult_expert` | ✓ | ✓ | ✗ |
 | `kb_*`（渐进式联邦知识库只读工具，L0，#162 / AR-07） | ✓（个人私聊/客户端主线 `owner`，工作线程 `non_sensitive`，工作台/管理群 `work_only`） | ✓（强制 `work_only`） | ✗（真实外部会话硬拒绝；仅 Hub 内部 `triage-draft` `draft:*` 起草轮次强制锁定 `work_only` 并包裹 `<kb_context untrusted="external_corpus">`，草稿永不直发、必走 L2 发送审批卡） |
-| `bash`、读写文件（经本机节点接口，§办1.2；pi 上的 `bash` 还没接） | ✓ | ✗（能整份读 `self/`，§读5.1；`agy-acp` 原生工具在 `system` 列的三层切分见 §底3.8） | ✗ |
+| agent 原生工具（命令、读写文件等） | ✓（agent 自己最宽的模式，tech/12 §3） | ✗（启动时关，`cwd` 空临时目录；`self/` 不在节点磁盘上，§读5.1） | ✗（同左） |
 
 还没做的两件照原来的规矩：`calendar_query` 他人会话只给忙闲（配偶等关系可在 `gate.yaml` 放开到详情）；抓网页正文的工具不给他人会话（会被当成外传通道）。按 `people.yaml` 分人差异化权限留待后续迭代单独规划。
 
@@ -244,14 +228,7 @@ always-on agent 并不是一直在跑。它大部分时间在睡觉，被事件�
    - `send` 类：发件箱**原样发出批准时的那个草稿版本**，不经过模型。
    - `plan` 类：往原 lane 投一条 `approval` 事件，起一个新 run，带上批准的计划和新预算去执行。
 
-**B. 挂起式（迁完之前的 SDK worker 运行到一半需要做 L2 动作）**
-1. worker 调用 `git_push` 一类工具 → PreToolUse 返回 `defer` → run 以 `tool_deferred` 结束，任务进入 `waiting_approval`，发卡片。
-2. 等待期间不占用任何进程，其他 lane 照常运行。
-3. 我做出决定后，**不带 prompt** 地 resume 这个 session。同一个工具调用会再次触发 PreToolUse：
-   - **批准**：**核心自己执行这个动作**（比如从 worker 的 worktree fetch 再 push），hook 返回 deny，reason 里写"审批 #N 已批准，核心已代为执行，结果：…，不要再调用"。模型据此汇报完成。
-   - **拒绝**：hook 返回 deny，附上我的意见。
-   - 为什么批准时不返回 allow 让 CLI 去跑工具：P0 实测（`probes/worker-isolation.ts` W3）resume 时 CLI 总是报 `Deferred tool resume: tool 'mcp__sbot__…' is no longer available`（in-process MCP 还没连上），之后 allow 的调用约 15～25% 会变成"用户拒绝了这个操作"，**跟 sudo 无关**（不套包装脚本也一样），`MCP_CONNECTION_NONBLOCKING=false` 也没用。核心代执行 + deny 带结果：10/10 正常，动作也只执行一次（执行权本来就在核心，§办1.3）。
-4. 审批过期，按 deny 处理。
+**B. 挂起式**：作废（SDK worker 退役，tech/12 §1、§3）。节点上的 agent 想外发只能调 `untread.send`，立即返回「已排队等批」，任务接着跑，走 A。
 
 **C. 看一眼（节点 agent，§办3.3）**：agent 的权限请求、`ask`、熔断停下来问我，都发看一眼卡，进 `approvals`。
 - **等待点**：等我答的时候占着 agent 进程不释放，不设超时；答案原样回到同一个 session。
@@ -300,7 +277,7 @@ pending ──批准──► approved ──► 发件箱：sending ──► s
 | **审批** | 任何一条不满足 | 卡片 |
 
 - 原来的数字上限（`maxTurns ≤ 6`、工具调用 ≤ 4 次、他人请求共用日预算）2026-11-26 去掉（我定，§办3.5 限4）。他人会话的工具范围见 §底3.1 的三列表，不变。
-- **承诺检测**：自动发出前，代码用 light 档对草稿做一次结构化判断：有没有替我答应时间、金钱或事情，有没有代表我表态，有没有泄露 `shared/` 以外的私人信息。只要命中一项就转审批，卡片上显示命中原因。
+- **承诺检测**：自动发出前，代码交 `commit_check` 角色对草稿做一次结构化判断：有没有替我答应时间、金钱或事情，有没有代表我表态，有没有泄露 `shared/` 以外的私人信息。只要命中一项就转审批，卡片上显示命中原因。
 - **稳住对方**：转审批时，对方会收到一句**固定模板**（可在 `gate.yaml` 配置，不由模型生成），比如"收到～这个我得先确认一下"。审批超时也发固定模板。键名 `hold_text`、`hold_timeout_text` ※（W1d）。
 - 承诺检测调不通、答得不成形或超时，都按命中处理（转审批）※（W1d）。
 
@@ -314,39 +291,21 @@ pending ──批准──► approved ──► 发件箱：sending ──► s
 
 ### 底3.6 隔离与凭证
 
-| 东西 | 属主 / 权限 | 谁能碰 |
-|---|---|---|
-| 核心代码、SQLite、`secrets.env`、lark-cli 和 token、git push 凭证 | `sbot`，0700 / 0600 | 只有核心进程 |
-| `/srv/sbot/config`（配置仓库：models / people / groups / gate / auto / jobs / self） | `sbot`，0700 | 我（直接改 / 控制台 / 卡片）；**任何 agent 都不能写**，agent 想改只能提 proposal |
-| `/srv/sbot/agent-home`（记忆仓库） | `sbot` | 只能通过核心的记忆工具读写（代码校验路径），worker 读不到原文件 |
-| `/srv/sbot-w/tasks/*` | `sbot-w` | sandbox worker |
-| `/srv/data/sbot-h/{home,tasks}` | `sbot-h`（有完整 sudo） | host worker；核心在 `sbot-h` 组里，能读任务目录（推送时要 fetch） |
-| `/srv/data/sbot-shared`（skill 插件、`ssh_config`） | `sbot`，0755 | 核心写；两种 worker 都只读。不放密钥 |
+v0.30（tech/12 §3）：底线靠拿走能力守，不靠审批和守卫。
 
-- **执行边界只留两条**（R5）：
-  1. **无特权的活**（`command` 信息源插件、排盘脚本）复用 `sbot-w`，每个插件开它自己的出网（`SBOT_W` 链默认是空的，域名按插件放行，走核心出网代理）。现状：`core/src/sources.ts` 直接 spawn、以 `sbot` 用户跑，读得到 `secrets.env`，要改成这样（§底1.4）。
-  2. **主 agent 的 `bash`、`check` 脚本、本地 agent** 都走同一条本机节点接口，同机走 unix socket，以节点账号跑（服务器上是 `sbot-h`）。残余风险：`sbot-h` 有完整 sudo，同机时读得到 `secrets.env`，核心守卫只是软边界（§底3.8）。
-  - rootless 容器、Touch ID 这一版不做，只记进 §底3.8。
-- **节点 agent**（§办3）：用节点自己的账号和登录（限6），SStudioBot 的密钥不给。主用单独账号跑，节点程序不用主的账号。但同机时节点账号 `sbot-h` 有完整 sudo，「读不到主的 `secrets.env`」不成立，如实当残余风险（§底3.8）。
-- **host worker 的边界**（v0.14）：网络和文件系统都没有隔离，sudo 也是完整的。还剩下的约束：
-  - 没有 SStudioBot 的凭证：不给核心的 lark-cli 和推送凭证；它自己登录的 CLI 算它自己的（限6）；
-  - 以我名义发给别人只走核心工具和审批；
-  - 核心守卫 + worker 规则，让它不去碰核心的文件；
-  - 每个 run 一个 unit（时长上限按 §办3.4 去掉）。
-  - **残余风险**：有 sudo，核心守卫就只是软边界，挡不住有意为之。被注入的指令可以读 `secrets.env`、登录 `ssh_hosts` 里的机器、在 tailnet 里横向移动。所以碰到不可信内容先问我，我说进沙箱就用 sandbox（§办3.3）；主换到单独账号也挡不住有 sudo 的它。
-- **sandbox worker 的网络**分两层（P0 已验证，`deploy/worker/netfilter.sh` + `probes/worker-isolation.ts`）：
-  - **iptables，按 owner 匹配 `sbot-w`**（链 `SBOT_W`，只插 OUTPUT 第一条，不碰 ufw 和 docker 的链；`sbot-netfilter.service` 开机加载）：
-    - 只放行 `127.0.0.1:7811`（LLM 代理）和 `127.0.0.1:7820-7829`（核心的出网代理；新主只用 7820–7828，7829 是冒烟测试主的端口 ※，链不用改）。
-    - 其余一律拒绝：本机所有地址（`addrtype LOCAL`，包括公网 IP 和 `::1`）、tailnet、私网和 docker 网段、云元数据，**以及公网和 DNS**（2026-11-17 收紧，`SBOT_W_PUBLIC=allow` 可退回）。这一层管住的是 CLI 进程本身。
-    - 为什么能关掉公网：CLI 进程本身不需要直连。模型调用走 LLM 代理；WebSearch 是服务端工具，也在代理后面；WebFetch 用 `settings.env.HTTPS_PROXY` 指到核心出网代理（sudo 会删掉 `HTTPS_PROXY` 环境变量，所以走 settings），同时 `skipWebFetchPreflight: true`。P0 实测：不关的话 WebFetch 由 CLI 直连目标网站，还会**另外直连 api.anthropic.com 做域名检查**（关了非必要流量也照样发），两条都绕过白名单。DNS 也关，因为向本机 DNS 发的查询本身就能外传数据。
-    - 每个 worker run 固定传 `settings: { skipWebFetchPreflight: true, env: { HTTPS_PROXY: "http://127.0.0.1:<该 worker 的出网代理端口>", NO_PROXY: "127.0.0.1,localhost" } }`。
-  - **sandbox 里的命令**（bash 等）没有直连网络，只能走 `sandbox.network.httpProxyPort` 指向的**核心出网代理**。这个代理跑在 `sbot` 下，按任务的域名白名单放行 CONNECT（只接 443），并且自己拒绝解析到非公网地址的域名（它不在 `SBOT_W` 链的约束里）。
-    - 为什么不用 CLI 自带的代理：它监听随机的回环端口，`SBOT_W` 把它挡住了，结果所有请求都是 `Proxy CONNECT aborted`。自带代理也只看客户端给的域名，换成我们自己的反而能记日志、按任务配白名单。
-  - 残余风险：允许的域名本身能当外传通道（往该域名下对方能控制的账号、桶、页面里写数据），所以白名单按任务给、默认空；给 worker 的上下文只放任务需要的东西。
-- **worker 的内存**：每个 worker 一个 systemd scope，`MemoryMax=1G`、`MemorySwapMax=256M`、`TasksMax=256`、`OOMPolicy=continue`。CLI 的 `oom_score_adj` 是 -900，sandbox 里的命令经 `/usr/local/lib/sbot/bin/bwrap` 垫片设成 +800。实测 1.5G 的分配只杀掉那个命令，CLI 正常收尾。
-- **Ubuntu 的 AppArmor**：系统自带的 `bwrap-userns-restrict` 不允许 bwrap 里再建 user namespace，而 Claude Code 的 `apply-seccomp` 需要它，报错 `write /proc/self/setgroups … Permission denied`。处理办法：停用这个 profile，换成官方文档给的 `bwrap` profile（`flags=(unconfined) { userns, }`）。这会让本机所有用户的 bwrap 都能建 userns，在这台机器上可以接受。
-- **控制台**：两个 unix socket。`/run/sbot/console.sock`（目录 700，属主 `sbot`）由 `tailscale serve --https=8444` 代理进来（P0 已验证），校验 `Tailscale-User-Login`；`/run/sbot-web/console.sock`（目录 2750 `sbot:sbot-web`，只有 nginx 的 www-data 在组里）由公网 nginx 代理进来，只认密码登录后的会话 cookie（§触5.1）。
-- **主 agent / Triage / expert** 跑在核心进程里（`sbot` 用户）。Triage 和 expert 没有 shell，也没有读写文件的工具，只能调用我们的工具，这些工具在核心代码里做了校验。主 agent 只在我亲手发的消息触发的 run 里能跑命令、改文件（定时、系统触发的没有，守住 §读5.1；§底3.1），经本机节点以节点账号（服务器上是 `sbot-h`）执行，不在 `sbot` 下（§办1.2）。
+| 东西 | 在哪 | 谁能碰 |
+|---|---|---|
+| UT 自己的密钥（飞书应用、FCM、主私钥、`lark-cli` 登录）、`secrets.env` | 只在主进程和主的系统账号（`ut`）下 | 只有主；绝不进 agent 环境变量和提示词 |
+| 外发凭证（飞书 user 身份的 `lark-cli`、邮件） | 只在主的发件箱 | agent 只能调 `untread.send`；节点上不登录 |
+| `config`（配置仓库） | 主 | 我（直接改 / 客户端 / 卡片）；**任何 agent 都不能写**，想改只能提 proposal |
+| `agent-home`（记忆仓库）、`self/` | 只在主上，不同步到节点磁盘 | 只经 `untread` MCP，工具按会话来源（`owner` 亲手 / `job` / `system` / 他人）判断给不给 |
+| agent 自己的登录、订阅 | 各节点 | agent 自己；不是 UT 的密钥 |
+
+- 主用单独的系统账号跑，节点程序不用主的账号（§办3.1）。节点和主同机时默认同账号，「不读 `secrets.env`、`self/`」靠模型自觉，照实记在 §底3.8（D18）。
+- 我亲手开的线程，agent 用它自己最宽的模式；本地误删靠 worktree + 每轮 git 快照一键回退。
+- 节点上的 agent 带全部原生工具；和主同机的 VPS 节点不做账号隔离，兜底期不碰 `self/` 和 UT 密钥靠模型自觉（D18），UT 不主动给；主账号下的轻活角色关原生工具、`cwd` 指向空临时目录；他人会话交给轻活角色；含 `self/` 的轻活只在主上跑。
+- VPS 上和主同机的节点默认直接用主账号 `ut`，不做账号隔离（tech/12 §3.1，D18，我知情接受）；`ut-w` 独立账号、bwrap、iptables 出网链是可选运维件（tech/12 §10）。
+- 旧的 `sbot-h` / `sbot-w` 两种 worker、核心守卫、LLM 代理与出网白名单、run 令牌随 TS 冻结退役（tech/12 §3、§11）。
 
 ### 底3.7 和闸门、记忆的边界
 - 前瞻、镜头结论、互参记录（`crosschecks`）、习气和节律、身体档案（`body_entries`）、复盘内容都**不参与任何闸门判断**，不影响审批、承诺检测和自动回复，也不出现在他人会话里。以我的名义发消息仍走审批卡片，不因为 §读5.1 的放开而改变。
@@ -360,18 +319,17 @@ pending ──批准──► approved ──► 发件箱：sending ──► s
 
 | 风险 | 现在怎么缓解 | 残余 |
 |---|---|---|
-| 同机 sudo：`sbot-h` 有完整 sudo | 核心守卫看命令和路径；碰到不可信内容先问我，我说进沙箱才用 sandbox；主用单独账号；密钥只写不读 | 守卫是软边界，有意为之的命令挡不住：读得到 `secrets.env`、登录 `ssh_hosts` 里的机器、在 tailnet 里横向移动 |
-| 主自己的工具碰主的目录（#94、#112，`commandGuard` 两层） | **硬红线**：`secrets.env`、`keys/`、`run/`、任何进程的 `/proc/*/environ`、本地渠道 CLI 凭证目录（`~/.lark-cli/`、`~/.feishu/`、`~/.config/lark`，不误杀 `*.feishu.cn` 网址或运行已登录 CLI）、名字像密钥的 `$UT_*`/`$SBOT_*` 及 `printenv`/`env` 窥探敏感变量，谁问都拒，读写、路径命令都算；文件工具只看目标路径不扫写入正文，命令行仅对受控纯文本参数载体（如 `gh issue/pr` 的 `--title`/`--body`、`git commit/tag` 的 `-m`、无管道 `echo`/`printf` 及非执行器的单引号 heredoc）中的字面说明文本免误杀（双引号/无引号敏感变量展开、命令替换与真实读取仍 100% 硬拒）。**状态层**：精准限定为 5 个 Hub 内部状态子目录（`db/`、`config/`、`agent-home/`、`blobs/`、`backup-staging/`）及针对根目录本身的写/递归/通配操作；外围目录（如 `ut-issue-ops/`、`logs/`、`node/`）与无递归/无通配的只读列根目录直接放行；内核状态子目录默认拒，用户在私聊或客户端亲手发的那一轮可以**只读**排查（读路径，或只由只读程序组成、不通配不递归不 `cd` 的命令），写照旧拒（原生 `bold` 模式见下一行） | 按词法与文字匹配，换个写法（变量拼接、脚本里间接读）仍能绕过；外围目录不受状态层保护，只读排查能看到 `config/`、`db/` 里非密钥的内容 |
-| 主对话的 Antigravity 原生工具（#94 / #112 / #162 / PD-01 / AR-07，`harness.permission_mode` 默认 `bold`、`sandbox` 默认 `false`） | **三层权限切分**：① **用户亲手轮次（`col === "typed"`）**：文件类原生工具只检查目标路径、不扫描写入正文，`self/` 与生辰在非私密场所继续按 `selfGuard` 硬拒。`bold`（默认）：过完硬红线后默认放手干活（任意工作目录与 `$UT_HOME` 外围目录读写、常规命令、已装 skills/MCP 与本机已登录 CLI），若仅命中 Hub 内部状态子目录的写操作则改为发看一眼卡（`hub_state:write`，由用户一次确认放行或拒绝），其余仅命中用户显式配置的 `review_patterns`（默认 `[]`）时发看一眼卡（允许本次 / 本会话允许 / 拒绝），答了原地接着跑；未发审批卡的硬拒空回合如实展示完整原因，不再误导提示去点审批卡。`controlled`：高危命令、越区写入、绕沙箱、外部写入 MCP 均弹卡，内核状态目录写仍拒。`strict`：只放行只读原生工具和 kb MCP。默认关闭 `sandbox`（可按需开启），仅 `typed` 轮次按 `include_default_customizations`（默认 `true`）加载本机 agy 定制；agy 的「总是允许」不转给它，「本会话允许」只记在主这条 lane 上。② **定时任务与系统轮次（`col === "system"` / `job@`）**：启动 `agy acp` 强制追加 `--include-default-customizations=false` 且泳道签名纳入 `col` 与定制开关杜绝复用 `typed` 暖进程；先强制过 `guardNative`（硬红线、`self/` 与 `private/body` 隐私隔离、Hub 内核状态目录读写一律硬拒），再仅放行只读原生工具（`read`/`search`/`fetch`/`think`）、经 `guard.ts` `isReadOnlyCommand()` 校验且无危险命令/无写文件重定向的只读命令，以及在 `mcp.yaml` 显式开启 `allow_in_jobs: true && !write_capable` 且工具名不含写入动作的只读外部 MCP；其余所有写/删/改/未授权操作一律 **fail-fast 硬拒绝**（绝不弹 14 分钟挂死审批卡），引导改用 UnTread 草稿或审批卡工具。③ **他人会话与外部群起草（`col === "others"`）**：强制 `--include-default-customizations=false`、0 外部 MCP、一律硬拒绝全部原生工具（仅 Hub 内部 `draft:*` 轮次可经受控 Hub `kb_*` 查 `work_only` 工作背景，真实外部聊天仍 0 KB）。按 `people.yaml` 分人差异化权限留待后续迭代 | 依赖硬红线词法/文字匹配、只读命令白名单与用户按需配置的 `review_patterns`；用户亲手轮次下本机进程能做的原生操作默认直通；`system` 轮次开放的只读文件/命令仍可能读取非 Hub 状态目录的工作区文件 |
-| 同用户 Electron：桌面端和主、节点同一个系统用户时，同用户进程（包括这台机器上的节点 agent）能冒充桌面端请求签名或解密密钥文件 | 私钥在 Electron 主进程，`safeStorage` 加密存（Mac 钥匙串、Windows DPAPI），后端是明文就拒绝配对；渲染进程只能请求签名；`contextIsolation`、`sandbox` 开，只加载包里的文件（§触6.8）；节点 agent 来问时转看一眼卡（§办3.3）（2026-11-27 技术设计定，`docs/tech/06-relay.md`） | 钥匙串和 DPAPI 对同一系统用户的进程不设防，拿得到就能冒充我 |
-| Mac、Windows 当主（我定，2026-11-27）：主、本机节点、command 插件、排盘脚本以同一个用户跑 | 主私钥、`secrets.env` 文件权限只给这个用户；插件和脚本照样是子进程、stdio JSON；守卫照旧 | 没有 Linux 的账号隔离和 `sbot-w`：插件、脚本、本机 agent 读得到 `secrets.env` 和主私钥；要隔离就用 Linux 当主 |
+| 同机 sudo：节点账号有 sudo、和主同机 | 主用单独账号；UT 的密钥不进 agent 环境；外发凭证只在发件箱 | 有 sudo 的进程读得到主的文件，包括 `secrets.env` |
+| 我亲手开的线程里 agent 用最宽模式（tech/12 §3） | worktree + 每轮 git 快照一键回退；以我名义外发仍只走 `untread.send` 和审批卡 | agent 在那台机器上能做的都能做 |
+| 同用户桌面端：桌面端和主、节点同一个系统用户时，同用户进程（包括这台机器上的节点 agent）能冒充桌面端请求签名 | 私钥经 `keyring-core` 存系统密钥库，后端是明文就拒绝配对（§触6.7）；节点 agent 来问时转看一眼卡（§办3.3） | 钥匙串和 DPAPI 对同一系统用户的进程不设防，拿得到就能冒充我 |
+| Mac、Windows 当主（我定，2026-11-27）：主、本机节点、command 插件、排盘脚本以同一个用户跑 | 主私钥、`secrets.env` 文件权限只给这个用户；插件和脚本照样是子进程、stdio JSON；守卫照旧 | 没有 Linux 的账号隔离和 `ut-w`：插件、脚本、本机 agent 读得到 `secrets.env` 和主私钥；要隔离就用 Linux 当主 |
 | 节点上的 agent：用它那台机器的登录和权限行事 | SStudioBot 的密钥不给（§底3.6）；远端节点只用自己的登录和额度（我定，2026-11-27，D3）；来问时转看一眼卡（§办3.3）；`node` 角色批不了审批 | 它那台机器上它能做的都能做；和主同机时见第一行 |
-| 提示注入：邮件、群消息、网页里的指令经主 agent 到命令或对外动作 | 外部内容打不可信标记（§底2.1）；以我名义发给别人只走 `send` 和审批，审批只认我答，`node` 角色批不了；命令守卫 | 守卫是软边界，标记是模型自己遵守的提示；不对外的动作（读、改文件、跑命令）挡不住 |
-| D4 的代价（我定，2026-11-27）：定时、系统触发的 run 工具不收窄 | §读5.1 照旧：这些 run 不能整份读或改 `self/`、命盘、出生信息；以我名义发消息仍走审批卡；来源标签 `job@`、`system@` | 外部内容里藏的指令，可能经早报或复盘起一个主机 worker，不过审批卡 |
-| 飞书 `/pair` 的码会经过飞书服务器 | 码 10 分钟过期，用一次就失效；新设备配上会在各端通知；主上 `sbot pair` 和已配对设备出的码不经过飞书（§触6.7） | 飞书服务器能看到码；在码失效前抢先配对的人，我会在设备列表里看到 |
+| 提示注入：邮件、群消息、网页里的指令经主 agent 到命令或对外动作 | 外部内容打不可信标记（§底2.1）；以我名义发给别人只走 `untread.send` 和审批，审批只认我答，`node` 角色批不了；主账号下的轻活角色关原生工具；同机节点读不读 `self/` 和密钥靠模型自觉（tech/12 §3.1，D18） | 标记是模型自己遵守的提示；亲手线程里不对外的动作（读、改文件、跑命令）挡不住 |
+| 定时、系统、群聊、他人会话的 run | 主账号下的轻活关原生工具、`cwd` 空临时目录；节点上的 agent 带原生工具，同机时靠模型自觉不碰 `self/` 和密钥（D18）；他人会话走轻活角色、关工具；`self/` 只经 MCP 按来源给（tech/12 §3）；以我名义外发仍走审批卡 | 经 `untread` MCP 能做的仍会做 |
+| 飞书 `/pair` 的码会经过飞书服务器 | 码 10 分钟过期，用一次就失效；新设备配上会在各端通知；主上 `ut pair` 和已配对设备出的码不经过飞书（§触6.7） | 飞书服务器能看到码；在码失效前抢先配对的人，我会在设备列表里看到 |
 | FCM 静默丢：推送被收下但没到手机 | 紧急类每次 FCM 和飞书一起发，不要回执（我定，D1，§触1.1） | 不紧急的只走 FCM 时，可能漏看；有未读补推（§触1.1） |
-| 插件和排盘脚本以 `sbot` 跑（现状，R5） | 改成复用 `sbot-w`、每个插件自己的出网（§底3.6） | 改完之前读得到 `secrets.env` |
-| 费用突然飙升，或某台设备刷 LLM 预算 | 按安全告警处理，夜里也照发（§底4.2）；用量按设备记，到告警线只告警，不设每台的上限（§办2.2、§办3.5 限5） | 告警之前已经花出去的 |
+| 插件和排盘脚本（R5） | 默认和主同账号（D18）；装了可选隔离件时以 `ut-w` 跑、每个插件自己的出网（§底1.4） | 默认读得到 `secrets.env`，我知情接受 |
+| 费用突然飙升、自动重试刷用量 | 自动重试计入用量，按错误指纹熔断（tech/12 §4.1）；按安全告警处理，夜里也照发（§底4.2）；只告警，不设每台的上限（§办3.5 限5） | 告警之前已经花出去的 |
 | 可选加固：rootless 容器、Touch ID 确认 | 这一版不做 | 上面几行的残余都还在；要加的时候回头看这张表 |
 
 ### 底3.9 胶水层行为审计与可视化（#117）
@@ -399,7 +357,7 @@ pending ──批准──► approved ──► 发件箱：sending ──► s
 - run 结束时**可以什么都不发**，这本身就是正常结果，所以不再需要单独的 `quiet` 选项。
 - `jobs.yaml` 只放定义，`timers` 表只放运行状态（下次到期时间、上次运行时间），二者不重复。
 - 任务写 `enabled: false` 就暂停：不再触发，和删掉一样，但设置留在文件里，随时能打开（控制台的开关，§触5.6）。
-- **主是唯一的调度器**（Y1，※ 为了节点离线时不会自己醒来跑旧任务）：节点不存定时状态，只上报、照指令做。CI 盯守、额度到点续跑、空闲释放、worktree 清理，都由主的 `timers`、`tasks` 到点给节点发单次指令。盯 CI 仍用节点自己的 git 登录，行为照 §办3.4 我定的，只是状态挪到主上。节点升级时先排空，排空要有超时，超时按重启处理（它保证升级能完成，不限制任务）。Runner 只留一个接口（§办3.2）。
+- **主是唯一的调度器**（Y1，※ 为了节点离线时不会自己醒来跑旧任务）：节点不存定时状态，只上报、照指令做。CI 盯守、额度到点续跑、空闲释放、worktree 清理，都由主的 `timers`、`tasks` 到点给节点发单次指令。盯 CI 仍用节点自己的 git 登录，行为照 §办3.4 我定的，只是状态挪到主上。节点升级时先排空，排空要有超时，超时按重启处理（它保证升级能完成，不限制任务）。节点适配只留一个接口（§办3.2）。
 - **检查脚本**（2026-11-26）：schedule 可以挂一个 `check`。到点先在主所在的节点上跑它，它说没事就不叫模型，记 `skipped_by_check`；有事就把它的输出带进这次 run。不设时长和输出上限。
 
 ### 底4.2 Sentinel（代替 heartbeat，纯代码、不调模型）
@@ -408,8 +366,8 @@ pending ──批准──► approved ──► 发件箱：sending ──► s
   - 久没动静的 run 或任务：只显示、进"需要你处理"，不强停（§办3.4）
   - 节点和微信是否在线
   - lark-cli user token 是否健康
-  - LLM 代理的错误率
-  - 预算告警线（只告警，§办2.2）
+  - 各 agent 的错误和额度状态（会话监工，tech/12 §4.1）
+  - 用量告警线（只告警）
   - 费用突然飙升：按安全告警处理，夜里也照发
 - 有问题就经 §触1.1 的管理通知出口发一条告警（落发件箱，飞书管理群是出口之一），模板是固定的。
 - `HEARTBEAT.md` 删掉。主动性来自两处：agent 自己设的 follow-up，以及早报这个 schedule。
@@ -422,15 +380,17 @@ pending ──批准──► approved ──► 发件箱：sending ──► s
 |---|---|---|
 | 暂时的 | 429、500/502/503/504/529、过载、网络错误 | 退避 2、5、10、20、30、30… 分钟 |
 | 用量上限 | 报错说 weekly / usage limit、额度用完之类 | 报了恢复时间就排在恢复后 2 分钟；没报每 30 分钟看一次 |
-| 不重试 | 鉴权（含 run 令牌无效）、请求本身有问题 | 按原来的失败处理 |
+| 不重试 | 鉴权、登录失效、请求本身有问题 | 按原来的失败处理 |
 
-- **截止时间**：原定时间后 2 小时（`jobs.yaml` 里 `retry_hours` 可改；月度镜头 12 小时，要赶在当晚月复盘前），并且不晚于下一轮同名任务前 10 分钟。截止时刻再试最后一次，这样我临时配了备用模型或加了额度还来得及；恢复时间在截止之后的，中间不再空打。
+- **截止时间**：原定时间后 2 小时（`jobs.yaml` 里 `retry_hours` 可改；月度镜头 12 小时，要赶在当晚月复盘前），并且不晚于下一轮同名任务前 10 分钟。截止时刻再试最后一次，这样我临时换了 agent 或加了额度还来得及；恢复时间在截止之后的，中间不再空打。
 - **放弃**：管理群一条消息，每次放弃只发一条，不补跑，也不去私聊打扰我。`job.<名字>.last` 记 `gave_up`。
 - **只重跑干净的失败**：这一次没出过字、没发过消息、只用过只读工具才重跑；否则重跑可能重复发话或重复写入，按原来的失败处理。所以定时 run 不发「思考中」卡片，有字了才起卡。
 - **失败的这一次不留痕**：会话文件退回到这次之前，否则每重试一次，事件全文就在上下文里多一份。滚动会话的摘要跟着事件带到下一次。
 - 重试状态在 `inbox.not_before` 和 `payload.retry`（代码任务在 `kv` 的 `job.<名字>.retry`），重启不丢。排着队的事件不挡我的消息。
 
 ## 底5 数据模型（SQLite，草案）
+
+v0.30：`ut.db` 新表结构、空库起步，旧库只读存档（D12，tech/12 §9.3）；下面是 TS 版草案，留作需求参考，`sessions.harness`、`runs.run_token_hash`、`usage.tier` 这类随 pi 和 LLM 代理作废。
 
 这一节和 `core/src/db.ts` 有出入：有 8 张表代码里有、这里没写，有 5 张这里写了、代码里没有，十几张表的列和枚举不同。表结构在 `docs/tech/04-schema.md` 里按新设计重写（取代这一节）；下面留作需求参考。
 

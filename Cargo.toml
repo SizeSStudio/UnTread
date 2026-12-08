@@ -17,6 +17,8 @@ license = "MIT"
 publish = false
 
 [workspace.lints.rust]
+# FFI goes through wrapper crates (keyring-core stores, rfd, tray-icon) where possible; unavoidable FFI lives in a
+# per-crate `ffi` module with `#![allow(unsafe_code)]` and a SAFETY comment per block (12-rust-migration.md §7).
 unsafe_code = "deny"
 unreachable_pub = "deny"
 
@@ -28,7 +30,7 @@ todo = "warn"
 ut-protocol = { path = "crates/ut-protocol" }
 ut-client = { path = "crates/ut-client" }
 
-# Guardrail G6: optimize third-party dependencies in dev builds so pure-Rust NSH UI
+# Optimize third-party dependencies in dev builds so pure-Rust NSH UI
 # and SQLite/crypto stay fast while keeping workspace crates at opt-level = 0 for <2s incremental builds.
 [profile.dev]
 opt-level = 0
