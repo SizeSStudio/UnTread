@@ -9,6 +9,7 @@
 pub mod errors;
 pub mod patch;
 pub mod session;
+pub mod translate;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;

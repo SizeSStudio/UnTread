@@ -5,6 +5,8 @@
 pub mod acp;
 #[cfg(unix)]
 pub mod bridge;
+pub mod oneshot;
+pub mod redact;
 
 pub mod adapters {
     //! ACP adapter and per-agent patches (12 §2.2).

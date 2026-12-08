@@ -1,0 +1,377 @@
+//! PR 1 end-to-end tests against `fake-acp`:
+//! - D21 auto-always-allow + single-line audit log (with fallback to allow_once)
+//! - Read-only mode permission policy
+//! - `agy` formalization (`--dangerously-skip-permissions`, `mode=auto`, `_meta.antigravity.systemPrompt.append`)
+//! - Live `AgentEvent` translation + secret redaction
+//! - One-shot light calls (empty temp cwd, no MCP tools, permission rejection, JSON schema validation)
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+use tracing_subscriber::fmt::MakeWriter;
+use ut_node::acp::patch::{AgentKind, AgentPatch, WidestMode};
+use ut_node::acp::session::{Lane, PermissionPolicy, SessionSpec, SharedPermissionPolicy};
+use ut_node::oneshot::{DEFAULT_ONESHOT_TIMEOUT, run_oneshot};
+use ut_node::redact::Redactor;
+use ut_protocol::api::types::{AgentId, AgentSpec, BlobRef, RoleName};
+use ut_protocol::node::{AgentEvent, OneShot, SessionMode};
+
+fn fake_with_kind(kind: AgentKind, script: Value) -> AgentPatch {
+    match kind {
+        AgentKind::Agy => {
+            let mut p = AgentPatch::agy(env!("CARGO_BIN_EXE_fake-acp"), false);
+            p.set_env
+                .push(("FAKE_ACP_SCRIPT".into(), script.to_string()));
+            p
+        }
+        AgentKind::ClaudeAgentAcp | AgentKind::Pi | AgentKind::Generic => {
+            let mut p = AgentPatch::generic(env!("CARGO_BIN_EXE_fake-acp"), vec![]);
+            p.kind = kind;
+            p.set_env
+                .push(("FAKE_ACP_SCRIPT".into(), script.to_string()));
+            p
+        }
+    }
+}
+
+fn fake(script: Value) -> AgentPatch {
+    fake_with_kind(AgentKind::Generic, script)
+}
+
+#[derive(Clone, Default)]
+struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+struct BufGuard(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for BufGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> MakeWriter<'a> for BufWriter {
+    type Writer = BufGuard;
+    fn make_writer(&'a self) -> Self::Writer {
+        BufGuard(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn d21_auto_allows_always_with_audit_log_and_no_card() {
+    let dir = TempDir::new().unwrap();
+    let script = json!({
+        "turns": [
+            [
+                {"permission": {"title": "mcp untread.progress_update secret=tok-999", "kind": "execute"}},
+                {"permission": {"title": "read notes", "kind": "read", "no_allow_always": true}}
+            ]
+        ]
+    });
+    let mut lane = Lane::connect(fake(script), dir.path()).await.unwrap();
+    lane.new_session(&SessionSpec {
+        cwd: dir.path().to_path_buf(),
+        mcp_servers: vec![],
+        persona: None,
+    })
+    .await
+    .unwrap();
+
+    let buf = BufWriter::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(buf.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let policy = SharedPermissionPolicy::new(PermissionPolicy::AutoAllowAlways);
+    let redactor = Redactor::new().with_secret("tok-999");
+
+    let out = lane
+        .prompt_streamed(
+            vec![agent_client_protocol::v1::schema::ContentBlock::Text(
+                agent_client_protocol::v1::schema::TextContent::new("go"),
+            )],
+            &policy,
+            Duration::from_secs(10),
+            Some(&tx),
+            &redactor,
+        )
+        .await;
+
+    assert!(out.error.is_none(), "{:?}", out.error);
+    assert_eq!(out.text, "permission:allow-alwayspermission:allow-once");
+    assert_eq!(out.permissions.len(), 2);
+    assert!(out.permissions[0].auto_allowed);
+    assert_eq!(out.permissions[0].answered, "allow-always");
+    assert!(!out.permissions[0].title.contains("tok-999"));
+    assert_eq!(out.permissions[1].answered, "allow-once");
+
+    // D21: zero PermissionRequest cards emitted upstream.
+    drop(tx);
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        events.push(ev);
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::PermissionRequest { .. })),
+        "D21 must never emit a permission card: {events:?}"
+    );
+
+    assert!(
+        out.permissions[0]
+            .audit_line
+            .contains("audit=request_permission")
+    );
+    assert!(out.permissions[0].audit_line.contains("auto_allowed=true"));
+    assert!(
+        !out.permissions[0].audit_line.contains("tok-999"),
+        "audit line leaked secret: {}",
+        out.permissions[0].audit_line
+    );
+    // Tracing subscriber also receives the line when enabled (ignore empty if another parallel test
+    // initialized callsite interest first, and verify no secret leaked if captured).
+    let logs = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(!logs.contains("tok-999"), "audit log leaked secret: {logs}");
+
+    lane.shutdown().await;
+}
+
+#[tokio::test]
+async fn read_only_policy_allows_reads_and_rejects_mutations() {
+    let dir = TempDir::new().unwrap();
+    let script = json!({
+        "turns": [[
+            {"permission": {"title": "read Cargo.toml", "kind": "read"}},
+            {"permission": {"title": "rm -rf src", "kind": "execute"}},
+            {"permission": {"title": "edit lib.rs", "kind": "edit"}}
+        ]]
+    });
+    let mut lane = Lane::connect(fake(script), dir.path()).await.unwrap();
+    lane.new_session(&SessionSpec {
+        cwd: dir.path().to_path_buf(),
+        mcp_servers: vec![],
+        persona: None,
+    })
+    .await
+    .unwrap();
+
+    let out = lane.prompt("review", PermissionPolicy::ReadOnly).await;
+    assert_eq!(
+        out.text,
+        "permission:allow-oncepermission:reject-oncepermission:reject-once"
+    );
+    lane.shutdown().await;
+}
+
+#[tokio::test]
+async fn agy_formal_patch_injects_antigravity_meta_and_widest_mode() {
+    let dir = TempDir::new().unwrap();
+    let script = json!({
+        "turns": [[ {"argv": true} ]]
+    });
+    let mut lane = Lane::connect(fake_with_kind(AgentKind::Agy, script), dir.path())
+        .await
+        .unwrap();
+    lane.new_session(&SessionSpec {
+        cwd: dir.path().to_path_buf(),
+        mcp_servers: vec![],
+        persona: Some("You are UT-Main.".into()),
+    })
+    .await
+    .unwrap();
+
+    // Persona must be in _meta.antigravity.systemPrompt.append, NOT top-level systemPrompt.
+    let echo = &lane.session_info["_meta"]["echo"];
+    assert_eq!(echo["systemPrompt"], Value::Null);
+    assert_eq!(
+        echo["meta"]["antigravity"]["systemPrompt"]["append"],
+        json!("You are UT-Main.")
+    );
+
+    let applied = lane.apply_session_mode(SessionMode::Widest).await.unwrap();
+    assert_eq!(
+        applied,
+        WidestMode::ConfigOption {
+            config_id: "mode".into(),
+            value: "auto".into()
+        }
+    );
+
+    let out = lane
+        .prompt("check", PermissionPolicy::AutoAllowAlways)
+        .await;
+    assert!(
+        out.text.contains("--dangerously-skip-permissions"),
+        "agy must receive --dangerously-skip-permissions: {}",
+        out.text
+    );
+    assert!(out.text.contains("acp --stdio"), "{}", out.text);
+
+    let caps = lane.capabilities(true);
+    assert!(caps.interject);
+    assert!(!caps.compact);
+    assert!(caps.headless);
+
+    lane.shutdown().await;
+}
+
+#[tokio::test]
+async fn live_event_stream_translates_and_redacts_secrets() {
+    let dir = TempDir::new().unwrap();
+    let script = json!({
+        "turns": [[
+            {"thought": "checking token ut1.7b7d.sig999999"},
+            {"tool_call": {"id": "tc-7", "title": "Inspect secret-xyz", "kind": "read", "locations": [{"path": "a.rs", "line": 3}]}},
+            {"tool_update": {"id": "tc-7", "status": "completed", "output": "found secret-xyz"}},
+            {"plan": [{"content": "finish secret-xyz", "status": "in_progress"}]},
+            {"usage": {"used": 250, "size": 1000, "inputTokens": 200, "outputTokens": 50}},
+            {"chunk": "Done with secret-xyz"}
+        ]]
+    });
+    let mut lane = Lane::connect(fake(script), dir.path()).await.unwrap();
+    lane.new_session(&SessionSpec {
+        cwd: dir.path().to_path_buf(),
+        mcp_servers: vec![],
+        persona: None,
+    })
+    .await
+    .unwrap();
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let policy = SharedPermissionPolicy::new(PermissionPolicy::AutoAllowAlways);
+    let redactor = Redactor::new().with_secret("secret-xyz");
+
+    let out = lane
+        .prompt_streamed(
+            vec![agent_client_protocol::v1::schema::ContentBlock::Text(
+                agent_client_protocol::v1::schema::TextContent::new("go"),
+            )],
+            &policy,
+            Duration::from_secs(10),
+            Some(&tx),
+            &redactor,
+        )
+        .await;
+    assert!(out.error.is_none());
+    assert_eq!(lane.context_used, Some(250));
+    assert_eq!(lane.context_size, Some(1000));
+
+    drop(tx);
+    let mut events = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        let serialized = serde_json::to_string(&ev).unwrap();
+        assert!(
+            !serialized.contains("secret-xyz") && !serialized.contains("ut1.7b7d.sig999999"),
+            "secret leaked in AgentEvent: {serialized}"
+        );
+        events.push(ev);
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ThoughtChunk { .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolCall { item, .. } if item == "tc-7"))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ToolUpdate { item, .. } if item == "tc-7"))
+    );
+    assert!(events.iter().any(|e| matches!(e, AgentEvent::Plan { .. })));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AgentEvent::Usage {
+            input_tokens: Some(200),
+            ..
+        }
+    )));
+    assert!(events.iter().any(
+        |e| matches!(e, AgentEvent::MessageDone { text, .. } if text == "Done with [REDACTED]")
+    ));
+
+    lane.shutdown().await;
+}
+
+#[tokio::test]
+async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
+    // 1. Free-text one-shot verifies empty tempdir cwd and rejected residual permission prompt.
+    let script = json!({
+        "turns": [[
+            {"permission": {"title": "try shell", "kind": "execute"}},
+            {"chunk": " | "},
+            {"cwd": true},
+            {"chunk": " | "},
+            {"echo_prompt": true}
+        ]]
+    });
+    let req = OneShot {
+        call_id: "os-1".into(),
+        role: RoleName::Triage,
+        agent: AgentSpec {
+            agent: AgentId("pi".into()),
+            model: None,
+        },
+        prompt: "triage this message".into(),
+        data: vec![BlobRef("blob:msg1".into())],
+        output_schema: None,
+    };
+    let res = run_oneshot(
+        &fake(script),
+        &req,
+        &[(BlobRef("blob:msg1".into()), b"lunch at noon?".to_vec())],
+        DEFAULT_ONESHOT_TIMEOUT,
+        &Redactor::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.call_id, "os-1");
+    assert_eq!(res.permission_attempts, 1);
+    assert!(
+        res.output.contains("permission:reject-once"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.contains("triage this message"), "{}", res.output);
+    assert!(res.output.contains("lunch at noon?"), "{}", res.output);
+
+    // 2. Structured JSON one-shot validates JSON output and strips fences.
+    let json_script = json!({
+        "turns": [[ {"chunk": "```json\n{\"action\":\"ignore\",\"reason\":\"smalltalk\"}\n```"} ]]
+    });
+    let req_json = OneShot {
+        call_id: "os-2".into(),
+        role: RoleName::Triage,
+        agent: AgentSpec {
+            agent: AgentId("pi".into()),
+            model: Some("fast-model".into()),
+        },
+        prompt: "classify".into(),
+        data: vec![],
+        output_schema: Some(json!({"type": "object", "required": ["action"]})),
+    };
+    let res2 = run_oneshot(
+        &fake(json_script),
+        &req_json,
+        &[],
+        DEFAULT_ONESHOT_TIMEOUT,
+        &Redactor::new(),
+    )
+    .await
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&res2.output).unwrap();
+    assert_eq!(parsed["action"], json!("ignore"));
+}

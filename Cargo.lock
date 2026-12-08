@@ -6544,9 +6544,15 @@ dependencies = [
  "agent-client-protocol",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
  "tokio",
  "tokio-util",
+ "tracing",
+ "tracing-subscriber",
  "ut-protocol",
+ "zeroize",
 ]
 
 [[package]]

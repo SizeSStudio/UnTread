@@ -54,6 +54,7 @@ struct Fake {
     cancel: Notify,
     next_turn: AtomicU64,
     next_req: AtomicU64,
+    next_session: AtomicU64,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -80,6 +81,7 @@ async fn main() {
         cancel: Notify::new(),
         next_turn: AtomicU64::new(0),
         next_req: AtomicU64::new(1_000_000),
+        next_session: AtomicU64::new(0),
     });
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -91,10 +93,15 @@ async fn main() {
 }
 
 fn load_script() -> Value {
-    let raw = match std::env::args().nth(1) {
-        Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
-        None => std::env::var("FAKE_ACP_SCRIPT").unwrap_or_default(),
-    };
+    let raw = std::env::var("FAKE_ACP_SCRIPT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::args()
+                .nth(1)
+                .and_then(|path| std::fs::read_to_string(path).ok())
+        })
+        .unwrap_or_default();
     serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "turns": [[{ "chunk": "ok" }]] }))
 }
 
@@ -193,12 +200,19 @@ impl Fake {
             "session/new" => {
                 let mut sh = self.shared.lock().await;
                 sh.history.clear();
-                let mut state = self.session_state("fake-1", &sh);
+                let seq = self.next_session.fetch_add(1, Ordering::SeqCst) + 1;
+                let sid =
+                    if self.script.get("session_id_seq").and_then(Value::as_bool) == Some(true) {
+                        format!("fake-{seq}")
+                    } else {
+                        "fake-1".to_string()
+                    };
+                let mut state = self.session_state(&sid, &sh);
                 // Echo what the client injected, so tests can check persona plumbing.
                 state["_meta"] = json!({ "echo": { "systemPrompt": params.get("systemPrompt"), "meta": params.get("_meta"),
                     "mcpServers": params.get("mcpServers") } });
                 self.send(reply(&id, state));
-                self.send(update("fake-1", json!({ "sessionUpdate": "available_commands_update",
+                self.send(update(&sid, json!({ "sessionUpdate": "available_commands_update",
                     "availableCommands": [{ "name": "compact", "description": "Compact the conversation now" }] })));
             }
             "session/load" => {
@@ -328,14 +342,19 @@ impl Fake {
                 let rid = self.next_req.fetch_add(1, Ordering::SeqCst);
                 let (tx, rx) = oneshot::channel();
                 self.shared.lock().await.pending.insert(rid, tx);
+                let mut options = vec![
+                    json!({ "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" }),
+                ];
+                if p.get("no_allow_always").and_then(Value::as_bool) != Some(true) {
+                    options.push(json!({ "optionId": "allow-always", "name": "Always allow", "kind": "allow_always" }));
+                }
+                options.push(
+                    json!({ "optionId": "reject-once", "name": "Reject", "kind": "reject_once" }),
+                );
                 self.send(json!({ "jsonrpc": "2.0", "id": rid, "method": "session/request_permission", "params": {
                     "sessionId": session,
                     "toolCall": { "toolCallId": format!("tc-{rid}"), "title": p.get("title"), "kind": p.get("kind") },
-                    "options": [
-                        { "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" },
-                        { "optionId": "allow-always", "name": "Always allow", "kind": "allow_always" },
-                        { "optionId": "reject-once", "name": "Reject", "kind": "reject_once" },
-                    ],
+                    "options": options,
                 }}));
                 let answer = rx.await.unwrap_or(Value::Null);
                 let picked = answer
@@ -344,6 +363,54 @@ impl Fake {
                     .unwrap_or("cancelled")
                     .to_string();
                 let t = format!("permission:{picked}");
+                said.push_str(&t);
+                self.send(chunk(&session, "agent_message_chunk", &t));
+            } else if let Some(tc) = step.get("tool_call") {
+                self.send(update(
+                    &session,
+                    json!({
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": tc.get("id").and_then(Value::as_str).unwrap_or("tc-1"),
+                        "title": tc.get("title").and_then(Value::as_str).unwrap_or("tool"),
+                        "kind": tc.get("kind"),
+                        "rawInput": tc.get("input"),
+                        "locations": tc.get("locations"),
+                    }),
+                ));
+            } else if let Some(tu) = step.get("tool_update") {
+                self.send(update(
+                    &session,
+                    json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": tu.get("id").and_then(Value::as_str).unwrap_or("tc-1"),
+                        "status": tu.get("status").and_then(Value::as_str).unwrap_or("completed"),
+                        "rawOutput": tu.get("output"),
+                    }),
+                ));
+            } else if let Some(entries) = step.get("plan") {
+                self.send(update(
+                    &session,
+                    json!({ "sessionUpdate": "plan", "entries": entries }),
+                ));
+            } else if let Some(u) = step.get("usage") {
+                let mut upd = u.clone();
+                if let Some(obj) = upd.as_object_mut() {
+                    obj.insert("sessionUpdate".into(), json!("usage_update"));
+                }
+                self.send(update(&session, upd));
+            } else if step.get("echo_prompt").and_then(Value::as_bool) == Some(true) {
+                said.push_str(&text);
+                self.send(chunk(&session, "agent_message_chunk", &text));
+            } else if step.get("cwd").and_then(Value::as_bool) == Some(true) {
+                let cwd = std::env::current_dir()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
+                let t = format!("cwd:{cwd}");
+                said.push_str(&t);
+                self.send(chunk(&session, "agent_message_chunk", &t));
+            } else if step.get("argv").and_then(Value::as_bool) == Some(true) {
+                let argv = std::env::args().skip(1).collect::<Vec<_>>().join(" ");
+                let t = format!("argv:{argv}");
                 said.push_str(&t);
                 self.send(chunk(&session, "agent_message_chunk", &t));
             } else if let Some(e) = step.get("error") {

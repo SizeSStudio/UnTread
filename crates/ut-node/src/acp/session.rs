@@ -10,14 +10,18 @@ use agent_client_protocol::v1::schema::{
     ResumeSessionRequest, SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
+use ut_protocol::api::types::AgentCapabilities;
+use ut_protocol::node::{AgentEvent, SessionMode};
 
 use super::patch::{AgentPatch, SessionCaps, WidestMode};
+use super::translate::TurnTranslator;
 use super::{AcpConn, AcpError, ConnHandle, ErrorClass, Inbound};
+use crate::redact::Redactor;
 
 const INIT_TIMEOUT: Duration = Duration::from_secs(30);
 const SESSION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -28,13 +32,58 @@ const COMPACT_TIMEOUT: Duration = Duration::from_secs(180);
 /// Notifications that raced the prompt's response are still drained this long after it.
 const DRAIN_QUIET: Duration = Duration::from_millis(60);
 
-/// What to do with the agent's own `session/request_permission` (12 §3.1: turned into a glance card upstream;
-/// the probe and tests answer directly).
+/// What to do with an agent's residual `session/request_permission` (12 §3.1, D21).
+///
+/// Under D21, widest-mode sessions use `AutoAllowAlways` (selects `allow_always`, falling back to
+/// `allow_once`, and writes a single structured audit log line instead of opening a card).
+/// When the node's lease expires (`seat-state-machine.md` §5), the policy flips to `Reject`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum PermissionPolicy {
-    AllowOnce,
-    Reject,
-    Cancel,
+    /// D21 default: auto-select `allow_always` (fallback `allow_once`) + audit log line, no card.
+    AutoAllowAlways = 0,
+    /// `review` / `patrol` read-only sessions: allow read/search/fetch/think, reject mutations.
+    ReadOnly = 1,
+    /// Allow only this single call (`allow_once`); used by P2 probes and explicit tests.
+    AllowOnce = 2,
+    /// Reject with `reject_once` (used when fenced / lease expired, or one-shot light calls).
+    Reject = 3,
+    /// Cancel the permission prompt without choosing an option.
+    Cancel = 4,
+}
+
+impl PermissionPolicy {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::AutoAllowAlways,
+            1 => Self::ReadOnly,
+            2 => Self::AllowOnce,
+            3 => Self::Reject,
+            _ => Self::Cancel,
+        }
+    }
+}
+
+/// Atomically updatable permission policy shared between a running turn and the seat lease fence.
+#[derive(Debug, Clone)]
+pub struct SharedPermissionPolicy {
+    inner: Arc<AtomicU8>,
+}
+
+impl SharedPermissionPolicy {
+    pub fn new(initial: PermissionPolicy) -> Self {
+        Self {
+            inner: Arc::new(AtomicU8::new(initial as u8)),
+        }
+    }
+
+    pub fn get(&self) -> PermissionPolicy {
+        PermissionPolicy::from_u8(self.inner.load(Ordering::SeqCst))
+    }
+
+    pub fn set(&self, policy: PermissionPolicy) {
+        self.inner.store(policy as u8, Ordering::SeqCst);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -44,6 +93,10 @@ pub struct PermissionRecord {
     pub kind: String,
     pub options: Vec<(String, String)>,
     pub answered: String,
+    /// `true` when answered via D21 auto-allow (`AutoAllowAlways`).
+    pub auto_allowed: bool,
+    /// Single-line structured audit record also emitted via `tracing::info!(target: "ut_node::audit", ...)`.
+    pub audit_line: String,
 }
 
 /// Session setup shared by new / load / resume.
@@ -125,6 +178,8 @@ pub struct Lane {
     pub closed: Option<String>,
     /// Latest `usage_update.used` (context tokens), when the agent reports it.
     pub context_used: Option<u64>,
+    /// Latest `usage_update.size` (context window limit), when the agent reports it.
+    pub context_size: Option<u64>,
     /// Slash commands from the latest `available_commands_update`.
     pub commands: Vec<String>,
     steer_tx: mpsc::UnboundedSender<(String, SteerReply)>,
@@ -211,6 +266,7 @@ impl Lane {
             idle_updates: vec![],
             closed: None,
             context_used: None,
+            context_size: None,
             commands: vec![],
             steer_tx,
             steer_rx,
@@ -320,18 +376,44 @@ impl Lane {
     /// Put the session in the agent's widest mode (patch decides how). Returns what was applied.
     pub async fn apply_widest_mode(&mut self) -> Result<WidestMode, AcpError> {
         let widest = self.patch.widest_mode();
-        match &widest {
+        self.apply_mode_spec(&widest).await?;
+        Ok(widest)
+    }
+
+    /// Apply a protocol [`SessionMode`] (`Widest` or `ReadOnly`) using this agent's patch.
+    pub async fn apply_session_mode(&mut self, mode: SessionMode) -> Result<WidestMode, AcpError> {
+        let spec = match mode {
+            SessionMode::Widest => self.patch.widest_mode(),
+            SessionMode::ReadOnly => self.patch.read_only_mode(),
+        };
+        self.apply_mode_spec(&spec).await?;
+        Ok(spec)
+    }
+
+    async fn apply_mode_spec(&mut self, spec: &WidestMode) -> Result<(), AcpError> {
+        match spec {
             WidestMode::ConfigOption { config_id, value } => {
-                let (c, v) = (config_id.clone(), value.clone());
-                self.set_config_option(&c, &v).await?;
+                self.set_config_option(config_id, value).await?;
             }
             WidestMode::Mode(m) => {
-                let m = m.clone();
-                self.set_mode(&m).await?;
+                self.set_mode(m).await?;
             }
             WidestMode::None => {}
         }
-        Ok(widest)
+        Ok(())
+    }
+
+    /// Apply an explicit model override via `session/set_config_option("model", ...)` if provided.
+    pub async fn apply_model(&mut self, model: Option<&str>) -> Result<(), AcpError> {
+        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
+            self.set_config_option("model", m).await?;
+        }
+        Ok(())
+    }
+
+    /// Capabilities reported by this connected agent for `/node/v1` `AgentProbe`.
+    pub fn capabilities(&self, headless: bool) -> AgentCapabilities {
+        self.patch.to_capabilities(&self.init, headless)
     }
 
     /// Compact the context between turns. Tries the raw `session/compact` first (the frozen TS runner's call);
@@ -387,6 +469,7 @@ impl Lane {
         match u.get("sessionUpdate").and_then(Value::as_str) {
             Some("usage_update") => {
                 self.context_used = u.get("used").and_then(Value::as_u64).or(self.context_used);
+                self.context_size = u.get("size").and_then(Value::as_u64).or(self.context_size);
             }
             Some("available_commands_update") => {
                 if let Some(a) = u.get("availableCommands").and_then(Value::as_array) {
@@ -411,9 +494,28 @@ impl Lane {
         policy: PermissionPolicy,
         timeout: Duration,
     ) -> TurnOutcome {
+        let shared_policy = SharedPermissionPolicy::new(policy);
+        let redactor = Redactor::new();
+        self.prompt_streamed(blocks, &shared_policy, timeout, None, &redactor)
+            .await
+    }
+
+    /// Run one prompt turn while streaming translated, redacted [`AgentEvent`]s in real time.
+    ///
+    /// Uses a [`SharedPermissionPolicy`] so an external seat lease fence can flip residual
+    /// permission handling to `Reject` mid-turn (`seat-state-machine.md` §5).
+    pub async fn prompt_streamed(
+        &mut self,
+        blocks: Vec<ContentBlock>,
+        policy: &SharedPermissionPolicy,
+        timeout: Duration,
+        event_tx: Option<&mpsc::UnboundedSender<AgentEvent>>,
+        redactor: &Redactor,
+    ) -> TurnOutcome {
         let req = PromptRequest::new(self.session_id.clone(), blocks);
         let started = Instant::now();
         let mut out = TurnOutcome::default();
+        let mut translator = TurnTranslator::new();
         let handle = self.conn.handle();
         let main_handle = handle.clone();
         let fut = async move {
@@ -461,7 +563,7 @@ impl Lane {
                     }
                 }
                 ev = self.inbound.recv() => match ev {
-                    Some(ev) => self.on_inbound(ev, started, policy, &mut out),
+                    Some(ev) => self.on_inbound(ev, started, policy.get(), &mut out, &mut translator, event_tx, redactor),
                     None => {
                         self.closed.get_or_insert_with(|| "inbound ended".into());
                         if main.is_none() {
@@ -485,7 +587,20 @@ impl Lane {
         }
         // Updates that raced the response.
         while let Ok(Some(ev)) = tokio::time::timeout(DRAIN_QUIET, self.inbound.recv()).await {
-            self.on_inbound(ev, started, policy, &mut out);
+            self.on_inbound(
+                ev,
+                started,
+                policy.get(),
+                &mut out,
+                &mut translator,
+                event_tx,
+                redactor,
+            );
+        }
+        if let Some(tx) = event_tx {
+            for ev in translator.finish(redactor) {
+                let _ = tx.send(ev);
+            }
         }
         out.elapsed = started.elapsed();
         let result = match main {
@@ -501,6 +616,21 @@ impl Lane {
                     .and_then(Value::as_str)
                     .map(str::to_string);
                 out.usage = v.get("usage").cloned();
+                if let (Some(tx), Some(u)) = (event_tx, &out.usage) {
+                    let input_tokens = u.get("inputTokens").and_then(Value::as_u64);
+                    let output_tokens = u.get("outputTokens").and_then(Value::as_u64);
+                    let cost_usd = u
+                        .pointer("/cost/amount")
+                        .or_else(|| u.get("costUsd"))
+                        .and_then(Value::as_f64);
+                    if input_tokens.is_some() || output_tokens.is_some() || cost_usd.is_some() {
+                        let _ = tx.send(AgentEvent::Usage {
+                            input_tokens,
+                            output_tokens,
+                            cost_usd,
+                        });
+                    }
+                }
             }
             Err(mut e) => {
                 if let Some(reason) = &self.closed {
@@ -521,12 +651,16 @@ impl Lane {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn on_inbound(
         &mut self,
         ev: Inbound,
         started: Instant,
         policy: PermissionPolicy,
         out: &mut TurnOutcome,
+        translator: &mut TurnTranslator,
+        event_tx: Option<&mpsc::UnboundedSender<AgentEvent>>,
+        redactor: &Redactor,
     ) {
         let at = started.elapsed();
         match ev {
@@ -542,6 +676,11 @@ impl Lane {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 self.track(&update);
+                if let Some(tx) = event_tx {
+                    for wire_ev in translator.translate(&update, redactor) {
+                        let _ = tx.send(wire_ev);
+                    }
+                }
                 match kind {
                     "agent_message_chunk" => {
                         if let Some(t) = update.pointer("/content/text").and_then(Value::as_str) {
@@ -564,7 +703,15 @@ impl Lane {
                 responder,
             } => {
                 if method == "session/request_permission" {
-                    let rec = answer_permission(&params, policy, responder, at);
+                    let rec = answer_permission(
+                        &self.session_id,
+                        self.patch.kind.canonical_id(),
+                        &params,
+                        policy,
+                        responder,
+                        at,
+                        redactor,
+                    );
                     out.permissions.push(rec);
                 } else {
                     // We advertise no fs/terminal; anything else is not ours to serve.
@@ -609,13 +756,33 @@ impl Lane {
     }
 }
 
+fn is_read_only_tool_kind(kind: &str) -> bool {
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "read" | "search" | "fetch" | "think"
+    )
+}
+
 fn answer_permission(
+    session_id: &str,
+    agent: &str,
     params: &Value,
     policy: PermissionPolicy,
     responder: Box<super::Responder>,
     at: Duration,
+    redactor: &Redactor,
 ) -> PermissionRecord {
     let tc = params.get("toolCall").unwrap_or(&Value::Null);
+    let title = tc
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let kind = tc
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
     let options: Vec<(String, String)> = params
         .get("options")
         .and_then(Value::as_array)
@@ -636,18 +803,31 @@ fn answer_permission(
                 .collect()
         })
         .unwrap_or_default();
-    // Never pick allow_always: it would outlive this turn in a warm session shared with job runs (TS #94).
-    let want = match policy {
-        PermissionPolicy::AllowOnce => Some("allow_once"),
-        PermissionPolicy::Reject => Some("reject_once"),
-        PermissionPolicy::Cancel => None,
+
+    let pick = |kinds: &[&str]| -> Option<String> {
+        for want in kinds {
+            if let Some((id, _)) = options.iter().find(|(_, k)| k == want) {
+                return Some(id.clone());
+            }
+        }
+        None
     };
-    let chosen = want.and_then(|k| {
-        options
-            .iter()
-            .find(|(_, kind)| kind == k)
-            .map(|(id, _)| id.clone())
-    });
+
+    // D21: AutoAllowAlways selects `allow_always` first (fallback `allow_once`) and writes one audit log line.
+    let (chosen, auto_allowed) = match policy {
+        PermissionPolicy::AutoAllowAlways => (pick(&["allow_always", "allow_once"]), true),
+        PermissionPolicy::ReadOnly => {
+            if is_read_only_tool_kind(&kind) {
+                (pick(&["allow_once"]), false)
+            } else {
+                (pick(&["reject_once"]), false)
+            }
+        }
+        PermissionPolicy::AllowOnce => (pick(&["allow_once"]), false),
+        PermissionPolicy::Reject => (pick(&["reject_once"]), false),
+        PermissionPolicy::Cancel => (None, false),
+    };
+
     let (response, answered) = match chosen {
         Some(id) => (
             json!({ "outcome": { "outcome": "selected", "optionId": id } }),
@@ -659,20 +839,32 @@ fn answer_permission(
         ),
     };
     let _ = responder.respond(response);
+
+    // D21 single-line audit trail: redacted title so secrets in tool commands never enter logs.
+    let safe_title = redactor.redact(&title);
+    let audit_line = format!(
+        "audit=request_permission agent={agent} session={session_id} policy={policy:?} kind={kind} answered={answered} auto_allowed={auto_allowed} title={safe_title:?}"
+    );
+    tracing::info!(
+        target: "ut_node::audit",
+        agent = agent,
+        session_id = session_id,
+        policy = ?policy,
+        tool_kind = %kind,
+        tool_title = %safe_title,
+        answered = %answered,
+        auto_allowed = auto_allowed,
+        "{audit_line}"
+    );
+
     PermissionRecord {
         at,
-        title: tc
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-        kind: tc
-            .get("kind")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
+        title: safe_title,
+        kind,
         options,
         answered,
+        auto_allowed,
+        audit_line,
     }
 }
 

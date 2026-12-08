@@ -248,7 +248,7 @@ async fn main() {
         mcp_servers: vec![],
         persona: None,
     };
-    let mut ask = Lane::connect(AgentPatch::agy(&agy, false), &repo)
+    let mut ask = Lane::connect(AgentPatch::agy_with_options(&agy, false, false), &repo)
         .await
         .expect("agy 2");
     ask.new_session(&ask_spec).await.expect("agy 2 new");
