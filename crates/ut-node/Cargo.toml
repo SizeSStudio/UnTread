@@ -1,0 +1,15 @@
+[package]
+name = "ut-node"
+description = "Dual-channel distributed node daemon: built-in ut-pty persistent terminal pool + structured agent adapters + embedded ut-kb."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ut-protocol.workspace = true
+ut-kb.workspace = true

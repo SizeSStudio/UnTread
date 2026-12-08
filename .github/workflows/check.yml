@@ -2,7 +2,7 @@ name: check
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, refactor/rust-v030]
 permissions:
   contents: read
 jobs:
@@ -57,3 +57,26 @@ jobs:
         run: |
           sudo groupadd -f sbot
           sudo bash deploy/core/test/sbot-deploy.test.sh
+
+  rust:
+    # v0.30 full-stack Rust workspace gate (docs/tech/12-rust-migration.md).
+    # Note for P-R1 worker: when ut-app enables nsh-platform-linux GTK4/WebKitGTK bindings,
+    # add an apt-get step for libgtk-4-dev / libwebkitgtk-6.0-dev here.
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check (all workspace crates & targets)
+        run: cargo check --workspace --all-targets
+      - name: cargo check (ut-hub readonly ut-kb boundary)
+        run: cargo check -p ut-hub
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --workspace

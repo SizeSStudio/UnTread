@@ -1,0 +1,15 @@
+[package]
+name = "ut-platform"
+description = "OS Keychain/DPAPI/SecretService/Android Keystore, rfd directory picker, login-shell PATH, tray/hotkey, and local daemon host."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ut-protocol.workspace = true
+ut-client-core.workspace = true
