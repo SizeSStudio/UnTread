@@ -154,15 +154,32 @@ impl Bridge {
 }
 
 /// Short path (unix sockets cap at ~104 bytes on macOS), owner-only.
+/// Name = pid + per-process counter + clock; the counter keeps parallel bridges in one process apart
+/// (clock alone collided in CI), and `create` failing on an existing dir retries instead of reusing it.
 fn private_dir() -> std::io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let dir = PathBuf::from(format!("/tmp/ut-b-{}-{nanos:x}", std::process::id()));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    Ok(dir)
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..16 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!(
+            "/tmp/ut-b-{}-{seq:x}-{nanos:x}",
+            std::process::id()
+        ));
+        match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "no free bridge socket dir",
+    ))
 }
 
 /// `ut-node mcp-bridge serve --socket P`: read the token from stdin, then serve MCP on the socket.
