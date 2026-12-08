@@ -2,6 +2,10 @@
 //!
 //! One generic ACP adapter (`agent-client-protocol`) with small per-agent patches; no built-in terminal in S1.
 
+pub mod acp;
+#[cfg(unix)]
+pub mod bridge;
+
 pub mod adapters {
     //! ACP adapter and per-agent patches (12 §2.2).
 

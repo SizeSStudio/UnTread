@@ -40,12 +40,31 @@ pub fn snapshot() -> Value {
     root::<RolesFile>(&mut g, &mut roots, "config.RolesFile");
     root::<ProjectFile>(&mut g, &mut roots, "config.ProjectFile");
     let defs = g.take_definitions(true);
-    json!({ "format": SNAPSHOT_FORMAT, "roots": roots, "$defs": defs })
+    canonical(json!({ "format": SNAPSHOT_FORMAT, "roots": roots, "$defs": defs }))
 }
 
 /// 单个配置文件的独立 schema（写进 `docs/tech/v030/*.schema.json`）。
 pub fn config_schema<T: JsonSchema>() -> Value {
-    generator().into_root_schema_for::<T>().to_value()
+    canonical(generator().into_root_schema_for::<T>().to_value())
+}
+
+/// 对象键按字典序重排。别的 crate（如 ACP SDK）会给 `serde_json` 打开 `preserve_order`，
+/// workspace 里 feature 合并后 `Map` 改成按插入顺序，基线文本就会随依赖图变；排好序才稳定。
+fn canonical(v: Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let mut entries: Vec<(String, Value)> = m.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            Value::Object(
+                entries
+                    .into_iter()
+                    .map(|(k, v)| (k, canonical(v)))
+                    .collect(),
+            )
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(canonical).collect()),
+        other => other,
+    }
 }
 
 /// 比较两份快照，返回窄化处；空 = 只加或没变。

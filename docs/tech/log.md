@@ -8,7 +8,9 @@
   - **S0 已合**：13 crate 合成 6 个（#335）；P4 中继（#336）。
   - **探针 P4（中继 · `snow =0.10.3` Noise NK + `tokio-tungstenite =0.30.0`）全过**：本机回环实测（`--release`）握手 p50 `0.53 ms`（p95 `0.60 ms`，n=50）、1 MiB 往返 p50 `9.64 ms`（p95 `17.25 ms`，n=20）；>1 MiB 分片双向收发、重复与过旧序号重放拦截、密文/头部篡改拦截与双端配对上限全部通过。
   - **探针 P1（桌面 · `longbridge/nsh` `v0.8.1` / `98b97b1` + `pulldown-cmark =0.13.6` + `rfd =0.18.0`）通过**：Mac arm64 `--release`（20 MB stripped）冷启中位 `102.4 ms`（5 次 `100.9–103.8 ms`，门槛 ≤ 250 ms）；空载 `phys_footprint` `40 MB`（峰值 `40 MB`，门槛 ≤ 45 MB；`ps rss` `128.8 MiB` 含系统共享框架，`syntect` 占私有堆 26 MB）；`Headless` 7 条流绿（流式中文/未闭合围栏、线程切换、多行输入提交、DiffView、⌘V 截图粘贴、IME `composing` 保护、macOS 托盘）；实机流式中文刷新无闪烁，`DockArea`/`DiffView`/`set_tray`/`rfd` 均跑通，未触发 §8 退路。
-  - **下一步**：S0 其余（12 §9.1）：P1–P3 探针、design 正文清旧段落、四份定稿、假 ACP agent、开始收回归样例 → S1。
+  - **P2 agy-acp（Rust，`crates/ut-node`，12-08，Mac，agy 1.5.25 / claude-agent-acp 0.115.1 on Node 25.8.1 / `agent-client-protocol` =5.7.0）**：实测 25/25 过。数字：agy 起进程+`initialize` 53–73 ms，`session/new` 2.75–3.3 s，首个 token 6.6–9.8 s（首个活动 4.5–4.7 s），插话生效 17.6 s（带工具的轮，落在下一步；无工具的纯生成轮约 58 s，等这一步生成完才接），取消 71–78 ms 收轮，新进程 `session/resume` 2.7–3.4 s、`session/load` 2.7–2.8 s，`/compact` 22.5 s；claude 起进程 0.26–0.42 s，`session/new` 0.53–0.93 s，交接轮 24.8–27.6 s。结论：插话时 agy 立刻对原 `session/prompt` 回 `end_turn`，这一轮改挂在插话那条请求上，轮结束要等所有 prompt 请求都回；agy 不认 `session/compact`（-32601），改发 `/compact` 斜杠命令，但压完 `usage_update.used` 没降，压缩效果没验证到；人设走 `_meta.antigravity.systemPrompt.append`（普通 `_meta.systemPrompt` 会被静默忽略）；agy 最宽档 = `mode=auto`，auto 模式下调 MCP 工具仍会问一次；claude 新会话默认 `auto`，最宽 = `bypassPermissions`，交接轮 0 次权限请求；令牌走桥自己的 stdin，agy/claude 及子进程环境变量、`mcpServers` 里都没有；跑完 `git status` 只有 agent 改的 `notes.txt`。没容量/额度没在真机上撞到，只用 agy 自带的 `QUOTA_RE` 和 `MODEL_CAPACITY_EXHAUSTED` 字样加 `fake-acp` 测过。
+  - **P3 飞书长连接（离线部分，#337）**：自写 `pbbp2` 帧、取连接地址、保活、分包乱序重组、两类事件解析、断线补拉钩子、日志打码；本地假网关 11 条测试过，ack < 1 ms。真机部分待停掉 TS local-hub 的窗口（约 15 分钟）。
+  - **下一步**：S0 其余（12 §9.1）：四份定稿按 Neon 交叉审修完（#338）、P3 真机窗口、开始收回归样例 → S1。
   - **现状**：现在在跑的 TS 主是作者 Mac 上 UnTread 桌面端内置的 local-hub（green VPS 旧实例已清空）；S1 切换同时把主搬到 VPS（12 §9.3）。
 
 ### 历史 TS 基线断点（`main`，2026-12-08 起冻结）
