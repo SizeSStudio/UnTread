@@ -60,14 +60,14 @@ jobs:
 
   rust:
     # v0.30 full-stack Rust workspace gate (docs/tech/12-rust-migration.md).
-    # Note for P-R1 worker: when ut-app enables nsh-platform-linux GTK4/WebKitGTK bindings,
-    # add an apt-get step for libgtk-4-dev / libwebkitgtk-6.0-dev here.
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-tags: true
+      - name: install GTK4 dev headers for nsh-platform-linux
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt

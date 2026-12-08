@@ -2,8 +2,25 @@
 //!
 //! All nsh components go through `ui` (thin wrappers, stable ids); state lives in `ut_client`.
 
-pub mod ui {
-    //! Single wrapper boundary for nsh components (12 §5.3).
+pub mod ui;
+mod workbench;
+
+use nsh_core::{element::desktop::window as app_window, prelude::*};
+
+/// The app's UI set (`nsh.json` `"rust"`).
+#[native_module("ut-app/native")]
+fn native(registry: &mut Registry) {
+    registry.assets(assets!());
+    registry.register::<App>();
+}
+
+/// Root desktop component declared in `nsh.json` (`"root": "App"`).
+#[component]
+pub fn App() -> impl IntoElement {
+    app_window()
+        .id("main")
+        .title("UnTread · S0 P1")
+        .content(workbench::workbench)
 }
 
 /// Wire version check before bootstrapping a window.

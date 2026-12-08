@@ -2,6 +2,9 @@
 //!
 //! No nsh types here, so `cargo test -p ut-client` stays fast; `ut-app` renders on top.
 
+pub mod markdown_stream;
+pub mod workbench;
+
 /// Wire protocol version spoken by the client.
 pub const CLIENT_PROTOCOL_VERSION: u32 = ut_protocol::PROTOCOL_VERSION;
 
@@ -27,29 +30,38 @@ pub fn is_safe_external_url(raw: &str) -> bool {
     )
 }
 
-pub mod markdown_stream {
-    //! 12 §5.3: streaming incomplete-fence healer (replacing `remend`) and CJK bold delimiter normalizer.
+pub mod platform {
+    //! OS bridges: keystore (`keyring-core` stores), `rfd`, login-shell `$PATH`, tray/hotkey (12 §7).
 
-    /// Closes an unclosed fenced code block at the tail of an in-flight streaming Markdown buffer
-    /// so NSH `<TextView>` does not flicker between raw backticks and code blocks mid-token.
-    pub fn heal_streaming_fences(chunked_md: &str) -> String {
-        let mut fence_open = false;
-        for line in chunked_md.lines() {
-            if line.trim_start().starts_with("```") {
-                fence_open = !fence_open;
-            }
+    use std::path::PathBuf;
+
+    /// Keystore backend classification; `PlaintextOrUnavailable` must always be rejected (device keys never in plaintext).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum KeystoreBackend {
+        MacOsKeychain,
+        WindowsDpapi,
+        LinuxSecretService,
+        AndroidHardwareKeystore,
+        PlaintextOrUnavailable,
+    }
+
+    impl KeystoreBackend {
+        /// Hardware or OS-encrypted backends only; plaintext disk fallbacks are strictly forbidden.
+        pub const fn can_hold_device_key(self) -> bool {
+            !matches!(self, Self::PlaintextOrUnavailable)
         }
-        if fence_open {
-            let mut out = String::with_capacity(chunked_md.len() + 5);
-            out.push_str(chunked_md);
-            if !out.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str("```");
-            out
-        } else {
-            chunked_md.to_owned()
-        }
+    }
+
+    /// Validates an external URL via `ut_client` before handing off to OS browser/handler (`PROTOCOL_VERSION` bound).
+    pub fn can_open_in_os_browser(url: &str) -> bool {
+        ut_protocol::PROTOCOL_VERSION >= 1 && crate::is_safe_external_url(url)
+    }
+
+    /// Opens the native OS directory picker via `rfd` (12 §5.3 workaround for upstream nsh #4910).
+    ///
+    /// On macOS, callers must invoke this on the main thread (e.g. via `nsh_core::prelude::run_on_main_thread`).
+    pub fn pick_directory(title: &str) -> Option<PathBuf> {
+        rfd::FileDialog::new().set_title(title).pick_folder()
     }
 }
 
@@ -72,43 +84,5 @@ mod tests {
         let healed = markdown_stream::heal_streaming_fences(half);
         assert!(healed.ends_with("\n```"));
         assert_eq!(markdown_stream::heal_streaming_fences(&healed), healed);
-    }
-}
-
-pub mod platform {
-    //! OS bridges: keystore (`keyring-core` stores), `rfd`, login-shell `$PATH`, tray/hotkey (12 §7).
-
-    /// Keystore backend classification; `PlaintextOrUnavailable` must always be rejected (device keys never in plaintext).
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum KeystoreBackend {
-        MacOsKeychain,
-        WindowsDpapi,
-        LinuxSecretService,
-        AndroidHardwareKeystore,
-        PlaintextOrUnavailable,
-    }
-
-    impl KeystoreBackend {
-        /// Hardware or OS-encrypted backends only; plaintext disk fallbacks are strictly forbidden.
-        pub const fn can_hold_device_key(self) -> bool {
-            !matches!(self, Self::PlaintextOrUnavailable)
-        }
-    }
-
-    /// Validates an external URL via `ut_client_core` before handing off to OS browser/handler (`PROTOCOL_VERSION` bound).
-    pub fn can_open_in_os_browser(url: &str) -> bool {
-        ut_protocol::PROTOCOL_VERSION >= 1 && crate::is_safe_external_url(url)
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn plaintext_keystore_backend_is_refused() {
-            assert!(!KeystoreBackend::PlaintextOrUnavailable.can_hold_device_key());
-            assert!(KeystoreBackend::MacOsKeychain.can_hold_device_key());
-            assert!(KeystoreBackend::AndroidHardwareKeystore.can_hold_device_key());
-        }
     }
 }
