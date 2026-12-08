@@ -20,7 +20,7 @@
 | §底 底座 | `design/09-base.md` | 底1 运行模型、核心与插件、seed（CI 预编译签名二进制 + `ut-deploy`，VPS 不编译） · 底2 人与身份 · 底3 权限、闸门与审批（底线靠拿走能力守；3.1 工具三列表、3.3 含外发等授权续发与卡上发送条件 S3、3.8 全系统风险表、3.9 胶水层行为审计） · 底4 定时器（含静默窗口顺延） · 底5 数据模型 |
 | §进 改进 | `design/10-improve.md` | 进1 越用越贴（我说的） · 进2 越用越会办事（我怎么用；分拣纠错进 signals / eval_cases / learned_items） · 进3 两边对不上、学到的摆进看 |
 | §附 | `design/99-appendix.md`、`progress.md` | 附1 已拍板的决策（含 v0.27、v0.30 方向修订与否掉的方案：否决 `herdr-core` 硬绑定等） · 附4 参考（含 Eta、`longbridge/nsh`、Alma 参考） · 附2 探针与进度（2.21 交给技术设计）、附3 历史里程碑（`progress.md`） |
-| 技术设计 | `tech/README.md`、`tech/12-rust-migration.md` 起 | 01–11 为第一代 TS 基线规约；**12 为 v0.30 施工真源：§0 决定 D1–D16、6 个 crate、护栏 `G1`–`G5`、探针 P1–P4、波次 S0–S3** |
+| 技术设计 | `tech/README.md`、`tech/12-rust-migration.md` 起 | 01–11 为第一代 TS 基线规约；**12 为 v0.30 施工真源：§0 决定 D1–D17、6 个 crate、护栏 `G1`–`G5`、探针 P1–P4、波次 S0–S3** |
 <!-- index:end -->
 
 ## 术语

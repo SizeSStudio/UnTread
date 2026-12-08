@@ -44,7 +44,7 @@ ut-hub-lens = { path = "crates/ut-hub-lens" }
 ut-client-core = { path = "crates/ut-client-core" }
 ut-platform = { path = "crates/ut-platform" }
 
-# Guardrail G6: optimize third-party dependencies in dev builds so pure-Rust NSH UI
+# Optimize third-party dependencies in dev builds so pure-Rust NSH UI
 # and SQLite/crypto stay fast while keeping workspace crates at opt-level = 0 for <2s incremental builds.
 [profile.dev]
 opt-level = 0
