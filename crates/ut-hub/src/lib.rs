@@ -3,6 +3,7 @@
 //! Runs no model loop: every role is handed to an agent on a node (12 §2). Holds outbound credentials,
 //! `self/` and secrets; agents reach them only through the `untread` MCP (12 §3).
 
+pub mod api;
 pub mod config;
 pub mod feishu;
 pub mod home;

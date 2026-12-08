@@ -15,7 +15,10 @@ ut-protocol.workspace = true
 base64 = "=0.23.1"
 # Cron evaluation for `timers` (5-field, owner's time zone, DST-aware via jiff). Reused instead of hand-rolled (D2).
 croner = { version = "=5.0.1", default-features = false, features = ["std", "jiff"] }
+# Device auth: verify `AuthProof` Ed25519 signatures (same version ut-node and ut-client sign with).
+ed25519-dalek = "=3.0.0"
 fastrand = "=2.5.0"
+# CSPRNG for auth nonces and invite secrets (fastrand is not for secrets).
 getrandom = "=0.4.4"
 # Pure-Rust git backend for `agent-home` memory repo (12 §7.1): write-immediately-commits without spawning `git`.
 gix = { version = "=0.91.0", default-features = false, features = ["sha1", "revision"] }
@@ -45,6 +48,7 @@ tracing = "=0.1.44"
 # `cafe\u{301}` are one file. Already in the lock via `url`/`idna`.
 unicode-normalization = "=0.1.26"
 url = "=2.5.9"
+# Wipe hub.key bytes and relay token after use (same version ut-protocol uses).
 zeroize = { version = "=1.9.2", features = ["derive"] }
 
 [dev-dependencies]
