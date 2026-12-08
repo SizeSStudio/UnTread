@@ -1,8 +1,48 @@
 # 12 · v0.30 全栈 Rust + `longbridge/nsh` 重构与多 Agent 施工规约
 
-> **状态**：已定稿，独立集成分支 `refactor/rust-v030`（2026-12-08）。  
+> **状态**：方向我定（2026-12-08，§0）；具体选型以 R0 探针（§7）实测为准，探针不过的项回 §0.2 换复用对象，不硬写。独立集成分支 `refactor/rust-v030`。  
 > **定位**：在不丢失任何一处线上数据（原地兼容 `sbot.db` `PRAGMA user_version = 9` 与 `kb.db`）的前提下，将 `protocol/`、`relay/`、`kb/`、`node/`、`hub/` 与 `clients/` **全栈替换为纯 Rust**，并以 [`longbridge/nsh`](https://github.com/longbridge/nsh)（**纯 Rust 模式 `--template rust`，零 QuickJS VM**）统一桌面与移动原生客户端，同时完成 **Calm 陪伴态 ↔ ADE 工程态** 架构精炼。  
 > **施工纪律**：R0–R6 期间所有子波次 PR 一律合入 `--base refactor/rust-v030`，**绝不直接触碰 `main`**（避免触发线上 `sbot-deploy.timer` 重启生产实例）；待 R7 演练与 7 天观察通过、用户点头后再一次性切入 `main` 并清理旧 TS 目录与 `core/`。
+
+---
+
+## 0. 总原则（2026-12-08 我定；后文与此冲突以此为准）
+
+### 0.1 重来，不移植
+- TS 基线（`main` 上的 `core/`、`protocol/`、`hub/`、`node/`、`relay/`、`kb/`、`clients/`）2026-12-08 起冻结：不加功能，只修线上故障。R7 前我日常用 T3 Code、Antigravity。
+- Rust 侧按 DESIGN 从头写；TS 只当数据格式和踩坑记录的参考，不逐文件翻译。
+- 只保**数据**兼容：`sbot.db`（v9，原地开）、`kb.db`、Pi JSONL 会话（可读、可导入）、`config/`、`self.yaml`。
+- 不保 TS 线协议互通：R7 一次换掉主、节点、桌面、手机，设备重新配对一次；不做 Rust↔TS 字节互测。`ut-protocol` 只加不减从 Rust 首版快照起算。
+
+### 0.2 复用优先，我们写胶水
+- 先找维护中的开源件（看最近提交、下载量、许可证）；自写要在 PR 里写一句为什么没复用。
+- 自写只留：主 agent 循环与 lane、工具三列表与 `selfGuard`、审批/发件箱、Inbox/Tasks/DAG、记忆与五环账本、各家之间的翻译层。
+- 「零 Node/Python」只管我们自己的代码；外部工具（`lark-cli`、浏览器 MCP、排盘插件）自带运行时可以。
+- 选型（2026-12-08 查过 crates.io / GitHub 均在维护；R0 探针确认后锁版本）：
+
+| 需要 | 复用 | 我们只写 | 替掉的原自写方案 |
+|---|---|---|---|
+| 多家模型 | `genai`（原生协议：Anthropic、OpenAI Chat/Responses、Gemini、Ollama、DeepSeek、Qwen、Kimi 等） | 多 Key 轮转、INV-A6 拒绝缓存、Active Image Manager、MCP 三档压缩 | 4 套协议客户端 |
+| MCP | `rmcp`（官方） | 三档压缩策略 | — |
+| ACP | `agent-client-protocol`（官方） | 各家适配差异 | 移植 `executors/acp-wire.ts` |
+| Noise NK | `snow` | Envelope、分片、重放窗 | — |
+| 终端 | `portable-pty` + `vt100`（重连给屏幕快照，不只回放原始字节） | 会话池、OSC 7501 | 只靠 64 KiB 原始环形缓冲 |
+| 飞书 | 官方 `lark-cli`（`event consume` NDJSON 收事件、发消息、user 身份） | 斜杠命令、CardKit 限频、打码日志 | `prost` + `pbbp2` 自写长连接（P-R5 不过再写） |
+| 文档提取 | `xberg`（MIT，原 kreuzberg；HTML/Office/PDF/OCR），表格不够补 `calamine` | `parse_cache` | `zip` + `quick-xml` + PDF 自写提取 |
+| Markdown | `pulldown-cmark` 或 `comrak` | 流式未闭合补齐（G9） | 自写解析 |
+| 密钥库 | `keyring-core` + apple / windows / dbus-secret-service / android store | Android 硬件 Ed25519 签名仍在 Kotlin 壳（G7） | 各平台 FFI |
+| S3 / Vault | `object_store` | `UTEV1` 信封 | 自写 SigV4 |
+| 备份 / 记忆 git | `age` / `gix` | — | — |
+| 盘面图 | `resvg` | SVG 模板 | — |
+| 历法 | `tyme4rs`（干支、节气、农历） | 排盘规则 | 自写历法计算 |
+| 排盘 | 照旧调 ziwei-chart 等插件脚本（外部命令） | 结果解析 | `ut-hub-lens` 全量重写排盘引擎 |
+| 浏览器 | `@playwright/mcp --extension` 或 `chrome-devtools-mcp`，挂在节点上给 agent | 按 Tab 授权开关 | 自写 MV3 扩展 + loopback WS |
+| 桌面原生 | `rfd`、`tray-icon`、`global-hotkey` | — | — |
+| 客户端 UI | `longbridge/nsh`（锁 SHA，G5） | `ut-app/src/ui/` 薄封装 | — |
+
+### 0.3 安全放宽已确认
+- §1.2 表里的放宽我 2026-12-08 再次确认：限制多到用起来总被拦，还不如直接用原生工具，那就没意义了。
+- 已知取舍（我知情接受）：主壳加载远程图片、制品 `<WebView>` 默认联网，被注入的输出可以借图片 URL 或页面请求把内容带出去。不为此加拦截；§1.3 三条底线不变。
 
 ---
 
@@ -61,7 +101,7 @@
 5. **细粒度工具权限规则 + 改进版 Skill 自动提炼**：
    - 本机/工作区工具支持按类别与 glob 配置 `allow / ask / deny`（对外以用户名义发信仍强制走 L2 审批卡）；
    - 支持「把这次做法沉淀为 `SKILL.md`」，并修复 Alma 三个痛点：① 强制匹配当前对话语言；② frontmatter 记录 `created_at` 与 `source_thread_id` 并同步记入记忆索引；③ 内置与自定义 Skill 均可单独启停。
-6. **按 Tab 显式授权的 Chrome Browser Relay（R4/R5 接入）**：内置轻量本地 loopback WebSocket + Chrome MV3 扩展桥，**所有新开 Tab 默认不挂载**，仅用户主动点亮扩展图标的当前 Tab 才允许主 Agent 读取 DOM / 辅助操作，与重隐私理念完全契合。（明确**不做** Alma 的全屏推流 Remote Screen 与全天候录屏 Activity Recorder。）
+6. **按 Tab 显式授权的 Chrome Browser Relay（R4/R5 接入）**：先复用 `@playwright/mcp --extension` 或 `chrome-devtools-mcp`（§0.2），不够再自写 loopback WS + MV3 扩展；**所有新开 Tab 默认不挂载**，仅用户主动点亮扩展图标的当前 Tab 才允许主 Agent 读取 DOM / 辅助操作，与重隐私理念完全契合。（明确**不做** Alma 的全屏推流 Remote Screen 与全天候录屏 Activity Recorder。）
 
 **首日写进代码的 6 条防坑不变量（Alma 踩坑教训）**：
 - `INV-A1` **完工通知 2.5s 防抖**：工具刚结束模型紧接着起下一轮时，严禁误发“任务完成”桌面/手机推送。
@@ -79,21 +119,25 @@
 
 | Crate 路径 | 产物类型 | 对应现网目录 | 允许依赖的本仓 Crate（编译期硬边界） | 核心职责 |
 |---|---|---|---|---|
-| `crates/ut-protocol` | `lib` | [`protocol/`](../../protocol)、[`executors/acp-wire.ts`](../../executors/acp-wire.ts) | **无**（零本仓依赖） | Noise NK 状态机、Envelope、分片帧、`client_ops`、`/api/v1` 与 `/node/v1` 类型、`ut-pty` 帧、`schemars` JSON Schema 快照门禁 |
+| `crates/ut-protocol` | `lib` | [`protocol/`](../../protocol)（只作参考，§0.1） | **无**（零本仓依赖） | Noise NK 状态机（`snow`）、Envelope、分片帧、`client_ops`、`/api/v1` 与 `/node/v1` 类型、`ut-pty` 帧、`schemars` JSON Schema 快照门禁 |
 | `crates/ut-relay` | `lib` + `bin` (`ut-relay`) | [`relay/`](../../relay) | 仅 `ut-protocol` | 零明文端到端加密 WSS 中继（独立 VPS 守护 + 桌面本机模式子进程） |
-| `crates/ut-kb` | `lib` + `bin` (`ut-kb`) | [`kb/`](../../kb) | 仅 `ut-protocol` | SQLite/FTS5（`cjkTokenize` 1:1 兼容）、3 阶段 `rayon` 并行入库、纯 Rust HTML/Office/PDF 提取、4 个原生在线源、Entity Wiki、时态 Claims、`UTEV1` + SigV4 Vault、权威/边缘同步、共享 MCP；对外提供默认全功能与 **`readonly` feature** |
+| `crates/ut-kb` | `lib` + `bin` (`ut-kb`) | [`kb/`](../../kb) | 仅 `ut-protocol` | SQLite/FTS5（`cjkTokenize` 1:1 兼容）、3 阶段 `rayon` 并行入库、`xberg` HTML/Office/PDF 提取、4 个原生在线源、Entity Wiki、时态 Claims、`UTEV1` + SigV4 Vault、权威/边缘同步、共享 MCP；对外提供默认全功能与 **`readonly` feature** |
 | `crates/ut-hub-db` | `lib` | [`hub/src/db/`](../../hub/src/db) | 仅 `ut-protocol` | 原地嵌入 `v1.sql`–`v9.sql`（`PRAGMA user_version = 9`）、单写 Actor + N 只读连接池、`change_log` 触发器、`VACUUM INTO` 迁移前快照 |
-| `crates/ut-hub-runner` | `lib` | [`hub/src/runner/`](../../hub/src/runner)、`proxy.ts` | 仅 `ut-protocol` | 原生多协议 LLM 循环（Anthropic/OpenAI Chat&Responses/Gemini/Ollama 空 Key）、单端点多 Key 轮转、Pi JSONL 会话兼容、mid-run `steer`、MCP 三档压缩、Active Image Manager |
-| `crates/ut-hub-feishu` | `lib` | [`hub/src/channels/feishu/`](../../hub/src/channels/feishu) | 仅 `ut-protocol` | `prost`（`pbbp2.Frame`）+ `tokio-tungstenite` 原生飞书长连接、3s ack、确定性斜杠命令、CardKit 限频流式更新、`lark-cli` user 身份封装、打码日志 |
-| `crates/ut-hub-lens` | `lib` | [`hub/src/lens/`](../../hub/src/lens) | 仅 `ut-protocol` | 八字/紫微/六爻确定性排盘引擎、`local_ollama` 回环校验、`anonymized_llm` 脱敏综合、**纯 Rust SVG → `resvg` 高清命盘/五环卡片渲染** |
+| `crates/ut-hub-runner` | `lib` | [`hub/src/runner/`](../../hub/src/runner)、`proxy.ts` | 仅 `ut-protocol` | 主 agent 循环；多家模型经 `genai`（Anthropic/OpenAI Chat&Responses/Gemini/Ollama 空 Key 等）、单端点多 Key 轮转、Pi JSONL 会话兼容、mid-run `steer`、MCP 三档压缩、Active Image Manager |
+| `crates/ut-hub-feishu` | `lib` | [`hub/src/channels/feishu/`](../../hub/src/channels/feishu) | 仅 `ut-protocol` | 收事件先接官方 `lark-cli event consume`（P-R5 不过再自写 `prost` 长连接）、3s ack、确定性斜杠命令、CardKit 限频流式更新、`lark-cli` user 身份封装、打码日志 |
+| `crates/ut-hub-lens` | `lib` | [`hub/src/lens/`](../../hub/src/lens) | 仅 `ut-protocol` | 排盘先调现成插件脚本、历法用 `tyme4rs`、`local_ollama` 回环校验、`anonymized_llm` 脱敏综合、**纯 Rust SVG → `resvg` 高清命盘/五环卡片渲染** |
 | `crates/ut-hub` | `lib` + `bin` (`ut`, `ut-hub`) | [`hub/`](../../hub) 其余模块 | `ut-protocol`, `ut-hub-{db,runner,feishu,lens}`, **`ut-kb`（仅开 `readonly` feature）** | Inbox/Dispatch、工具三列表与 `selfGuard`、Approvals/Outbox、Link（双中继）、`/api/v1` + `/node/v1`、Tasks/DAG/Watcher、War Rooms、Artifacts、Projects、Memory(git+dream)、Sources/Triage、Ledgers、Timers/Sentinel、Improve、`age` 备份、独立 `logs.sqlite` 诊断 |
 | `crates/ut-node` | `lib` + `bin` (`ut-node`) | [`node/`](../../node) | `ut-protocol`, `ut-kb`（全功能） | Noise 节点链路、**通道 A `ut-pty` 持久终端池**、**通道 B 结构化适配器**（Claude CLI/ACP、Codex、Pi、`agy acp`、通用 ACP）、`ut-node mcp` 反向开放、内嵌 `ut-kb` 节点检索、worktree/CI 巡检、排空自升级 |
 | `crates/ut-client-core` | `lib` | [`clients/shared/`](../../clients/shared)、`web/src/store`、`lib/waiting.ts` | 仅 `ut-protocol` | UI 无关连接状态机、幂等写队列（`ClientConnWrites.tla`）、规范化响应式数据模型、「等你 N」统一聚合、流式 CJK Markdown 闭合修复器（`markdown_stream`）、`hub_id` 隔离缓存 |
-| `crates/ut-platform` | `lib` | [`clients/desktop/`](../../clients/desktop) 原生部、[`clients/app/modules/`](../../clients/app/modules) | `ut-protocol`, `ut-client-core` | OS Keychain / Windows DPAPI / Linux SecretService / Android Keystore JNI、原生目录/路径选择器（`rfd`）、Login Shell `$PATH` 提取、Windows `PATHEXT`/Job 脱离、菜单栏 `tray-icon` + `global-hotkey`、桌面本机 `ut-hub`/`ut-relay`/`ut-node` 守护托管、SSH 隧道 |
+| `crates/ut-platform` | `lib` | [`clients/desktop/`](../../clients/desktop) 原生部、[`clients/app/modules/`](../../clients/app/modules) | `ut-protocol`, `ut-client-core` | `keyring-core` 各平台 store（Keychain / Windows 凭据 / SecretService / Android）、原生目录/路径选择器（`rfd`）、Login Shell `$PATH` 提取、Windows `PATHEXT`/Job 脱离、菜单栏 `tray-icon` + `global-hotkey`、桌面本机 `ut-hub`/`ut-relay`/`ut-node` 守护托管、SSH 隧道 |
 | `crates/ut-app` | `lib` + `bin` (`ut-app`) | [`clients/web/`](../../clients/web)、[`clients/app/`](../../clients/app) | `ut-protocol`, `ut-client-core`, `ut-platform` | 基于 `longbridge/nsh` 纯 Rust 模式的跨端统一界面（Calm ↔ ADE `<DockArea>`、主对话、`<Terminal>`、`<Editor>`、`<DiffView>`、KB 3 栏工作台、`<WebView>` 制品预览、五环视图、设置与 `nsh-updater`；Android 走 `embed-android`） |
-| `crates/ut-interop-tests` | `lib` (test-only) | 跨栈互操作与形式化回归 | `ut-protocol`, `ut-relay`（按波次追加） | Rust ↔ TS Noise NK / 分片双向字节级互测、现网 `sbot.db`(v9) & `kb.db` 原地读写回归、6 套 TLA+ 状态机属性测试 |
+| `crates/ut-interop-tests` | `lib` (test-only) | 数据兼容与形式化回归 | `ut-protocol`, `ut-relay`（按波次追加） | `sbot.db`(v9)、`kb.db`、Pi JSONL 原地读写回归（虚构数据副本）、6 套 TLA+ 状态机属性测试；不做 Rust↔TS 线协议互测（§0.1） |
 
 > **冻结目录**：[`core/`](../../core)（1.5 万行旧单机代码）在重构期完全冻结、不迁移，于 R7 随旧 TS 目录一并删除。
+>
+> **边界怎么守**：Cargo 在同一次构建里会合并 feature，`cargo build/test --workspace` 时 `ut-hub` 会拿到 `ut-node` 打开的完整版 `ut-kb`。`readonly` 边界只靠 CI 里单独的 `cargo check -p ut-hub` 把住，这步不能删；发布包按 `-p` 分别构建。
+>
+> **unsafe**：workspace 保持 `unsafe_code = "deny"`。FFI 先用已封装好的 crate 避开（`keyring-core` 各 store、`rfd`、`tray-icon`）；绕不开的（如 `objc2-vision` OCR）集中在该 crate 的 `ffi` 模块，模块上 `#![allow(unsafe_code)]`，每处写 `// SAFETY:`。
 
 ---
 
@@ -112,7 +156,7 @@
 - **根因**：现网 [`kb/src/ingest/sources/online.ts`](../../kb/src/ingest/sources/online.ts) 用 `spawn(process.execPath)` 调 `node` 跑 [`kb/plugins/*.mjs`](../../kb/plugins)，[`parse-binary.ts`](../../kb/src/ingest/parse-binary.ts) 调 `python3` 跑 [`extract_doc.py`](../../kb/scripts/extract_doc.py)。卸掉 Node/Python 后会直接断死。
 - **规则**：
   1. `feishu`、`git-remote`、`jira`、`sdlc` 4 个内置在线源插件**直接用纯 Rust 编译进 `ut-kb`**；外部自定义在线源改为执行显式配置的命令/可执行脚本（严格保留 `ONLINE_ENV_ALLOWLIST` 与 `FORBIDDEN_ONLINE_ENV_RE` 环境变量白名单守卫）；
-  2. HTML（`scraper`）、DOCX/XLSX/PPTX（`zip` + `quick-xml`）与文本型 PDF 纯 Rust 进程内提取，结果照旧 gzip 缓存进 `parse_cache`；macOS 本地 OCR 通过 `objc2-vision` 原生 FFI 调用；LibreOffice `soffice` 仅保留为可选的高保真 Office→PDF 预览增强项（缺失时优雅降级文本视图，绝不报错崩入库）。
+  2. HTML、DOCX/XLSX/PPTX 与 PDF 用 `xberg` 进程内提取（§0.2），结果照旧 gzip 缓存进 `parse_cache`；macOS 本地 OCR 通过 `objc2-vision` 原生 FFI 调用；LibreOffice `soffice` 仅保留为可选的高保真 Office→PDF 预览增强项（缺失时优雅降级文本视图，绝不报错崩入库）。
 
 ### G3 · SQLite 多线程并发死锁防护与 FTS5 分词字节级兼容
 - **根因**：Node `DatabaseSync` 单线程天然串行，迁到 Rust `tokio` 多线程后若共享可写连接池，默认 `BEGIN`（deferred）读转写会无视 `busy_timeout` 立即抛 `SQLITE_BUSY`；且现网 `messages_fts`/`pages_fts` 用 `tokenize='trigram'`，[`kb/src/tokenize.ts`](../../kb/src/tokenize.ts) 用特定正则切双字 bigram 喂 `chunks_fts`。
@@ -123,7 +167,7 @@
   4. `ut-kb` 分词函数必须与 [`kb/src/tokenize.ts`](../../kb/src/tokenize.ts) 的 `cjkTokenize`（`/[a-z0-9][a-z0-9_\-.]{1,}/g` + `/[\u4e00-\u9fff]+/g` 重叠双字 bigram）**字节级 100% 一致**，并附对照单测；未来若升级分词策略，必须在打开时检测版本号并从 `chunks` 表自动秒级重建 `chunks_fts`。
 
 ### G4 · 大载荷与 Vault 传输严禁整文件驻留 `Vec<u8>`
-- **规则**：`ut-protocol` 大载荷拉取（> 1 MiB）与 `ut-kb` Full Original Vault（`UTEV1` 加密信封 + RustFS S3 SigV4 上传下载）必须采用 **64 KiB 临时文件流式读写 + 增量哈希校验**，保证 2 GB 内存机器并发传输百 MB 级 PDF/录屏时内存平稳。
+- **规则**：`ut-protocol` 大载荷拉取（> 1 MiB）与 `ut-kb` Full Original Vault（`UTEV1` 加密信封 + `object_store` 走 RustFS S3 上传下载）必须采用 **64 KiB 临时文件流式读写 + 增量哈希校验**，保证 2 GB 内存机器并发传输百 MB 级 PDF/录屏时内存平稳。
 
 ### G5 · `longbridge/nsh` 版本锁死与 `v0.8.1` 已知缺口标准绕过法
 - **根因**：`longbridge/nsh` 迭代极快（`v0.8.1` tag commit `98b97b1cca7ee1a316e22747458d11c112b44c47`），且当前 `0.8.1` 存在两个刚暴露的桌面缺口：`#4910` 内置 `Picker` 不返回桌面本地路径且无选目录 API、`#4911` `RichEditor` 无回车提交拦截回调（另有 `#4353` 超大文档缩放掉帧、`#4808` `DockArea` 需显式传固定 group id）。
@@ -169,15 +213,15 @@
 
 ### G9 · 流式 CJK Markdown 防闪烁修复器 + 纯 Rust SVG/`resvg` 跨端盘面图
 - **规则**：
-  1. `ut-client-core::markdown_stream` 在喂给 NSH `<TextView>` 前执行两步轻量确定性预处理：① 自动补齐流式传输中尚未闭合的代码围栏 ```` ``` ````、行内代码、数学公式 `$`、表格行与未完链接（对齐原 `remend`，半截链接禁点）；② 归一化中文引号/括号紧邻 `**粗体**` 的边界（对齐原 `markdown-it-cjk-friendly`）；流式增长时只增量重解析尾部活跃块；
+  1. `ut-client-core::markdown_stream`（解析用 `pulldown-cmark` / `comrak`）在喂给 NSH `<TextView>` 前执行两步轻量确定性预处理：① 自动补齐流式传输中尚未闭合的代码围栏 ```` ``` ````、行内代码、数学公式 `$`、表格行与未完链接（对齐原 `remend`，半截链接禁点）；② 归一化中文引号/括号紧邻 `**粗体**` 的边界（对齐原 `markdown-it-cjk-friendly`）；流式增长时只增量重解析尾部活跃块；
   2. 八字/紫微/六爻盘面图与五环复盘分享卡在 `ut-hub-lens` 中统一输出**确定性纯 Rust SVG**，再经 `resvg`（NSH 已内置同款依赖）光栅化为高清 Retina PNG——无头 Linux VPS 发飞书图片卡与桌面/手机客户端展示、导出分享长图共用同一套 Rust 代码，像素 100% 一致。
 
 ### G10 · 本机 Hub ↔ 云端 Hub `hub_id` 防脑裂 + 仓库门禁/三生文档无缝衔接
 - **规则**：
   1. **防脑裂（Split-Brain）**：每个 Hub 实例由 `hub.key` 公钥指纹派生唯一不可变 `hub_id`；客户端本地缓存、离线草稿与游标严格按 `hub_id` 分目录隔离。用户可在「本机零 VPS 自托管 Hub」与「远端云 VPS Hub」间显式切换 Profile，**云端断网时严禁静默回退连到本机空 Hub**；提供 `ut backup` → 云端 `ut restore` 一键 `age` 加密毕业迁云路径；
-  2. **老桌面配对平滑过渡**：旧 Electron 桌面端的 `device.key` 由 Chromium `safeStorage` (`v10`) 加密；新 `ut-app` 桌面端改用原生独立 Keychain/DPAPI 条目（`com.untread.device-key`），首次启动若检测到同机本机 Hub 则通过本机 socket 自动完成无感信任换绑，连远端 VPS 则引导一次性飞书 `/pair` 或旧端出码换绑，不触发跨应用钥匙串告警弹窗；
+  2. **R7 重新配对**（§0.1）：新 `ut-app` 用自己的钥匙串条目（`com.untread.device-key`），不读旧 Electron 的 `safeStorage` 密钥；R7 时每台设备按现有流程（飞书 `/pair` 或扫码）重新配一次，旧设备记录在主上删。
   3. **门禁不中断**：
-     - **协议只增不减**：`crates/ut-protocol` 通过 `schemars` 导出 JSON Schema，在 `cargo test -p ut-protocol` 中直接对比现网 [`protocol/snapshot.json`](../../protocol) 做窄化拦截，无缝接棒 [`scripts/protocol-check.ts`](../../scripts/protocol-check.ts)；
+     - **协议只增不减**：`crates/ut-protocol` 用 `schemars` 导出 JSON Schema，`cargo test -p ut-protocol` 对比 `crates/ut-protocol/snapshot.json` 拦窄化；快照从 Rust 首版起算，不对齐 TS 的 `protocol/snapshot.json`（§0.1）；
      - **SQL 迁移冻结**：[`scripts/check-migrations-frozen.sh`](../../scripts/check-migrations-frozen.sh) 原样保留，`ut-hub-db` 通过 `include_str!` 直接引用 [`hub/src/db/v1.sql`](../../hub/src/db/v1.sql)–`v9.sql` 单一真源文件（不拷贝第二份 SQL），新表只追加 `v10.sql`；
      - **泄露守卫与三生文档**：每次提交必跑 `bash scripts/leak-guard.sh`；在 R0/R1 扩展 [`scripts/arch-scan.ts`](../../scripts/arch-scan.ts) 与 [`scripts/stories-check.ts`](../../scripts/stories-check.ts) 同时识别 `crates/*/src/**/*.rs` 模块与 `pub fn/struct/enum/trait` 符号，确保 Pin 1 (`ut-arch`) 与 Pin 2 (`ut-product`) 活文档在双栈过渡期不断链。
 
@@ -204,7 +248,7 @@
 
 ```mermaid
 flowchart LR
-    R0["R0 规约·13-Crate 骨架·6 项探针"] --> R1["R1 ut-protocol + ut-relay + 互测"]
+    R0["R0 规约·13-Crate 骨架·6 项探针"] --> R1["R1 ut-protocol + ut-relay + 数据兼容回归"]
     R1 --> R2["R2 ut-kb 联邦知识库 (零 Node/Python)"]
     R1 --> R3["R3 ut-client-core + ut-platform + Android/移动 MVP"]
     R3 --> R4["R4 ut-app 桌面 ADE 全量工作台"]
@@ -223,7 +267,7 @@ flowchart LR
 
 | 阶段 | 可同时并发的 Worker 线 | 独占写入目录范围 | 准出硬门槛 |
 |---|---|---|---|
-| **阶段 1（探针 + 协议地基）** | **Worker A**：`R1` 协议与中继<br>**Worker B**：`P-R1` & `P-R6` NSH 纯 Rust 桌面/Android 探针<br>**Worker C**：`P-R2` & `P-R4` & `P-R5` `ut-pty`/多模型/飞书探针 | Worker A：`crates/{ut-protocol,ut-relay,ut-interop-tests}`、`scripts/{arch-scan,stories-check}.ts`<br>Worker B：`crates/{ut-platform,ut-app}`<br>Worker C：`crates/{ut-node,ut-hub-runner,ut-hub-feishu}` | `R1` 通过 Rust↔TS Noise NK 双向字节互测、对齐 `protocol/snapshot.json`；`ut-relay` 单二进制可直接在测试端口替代 TS `relay/` |
+| **阶段 1（探针 + 协议地基）** | **Worker A**：`R1` 协议与中继<br>**Worker B**：`P-R1` & `P-R6` NSH 纯 Rust 桌面/Android 探针<br>**Worker C**：`P-R2` & `P-R4` & `P-R5` `ut-pty`/多模型/飞书探针 | Worker A：`crates/{ut-protocol,ut-relay,ut-interop-tests}`、`scripts/{arch-scan,stories-check}.ts`<br>Worker B：`crates/{ut-platform,ut-app}`<br>Worker C：`crates/{ut-node,ut-hub-runner,ut-hub-feishu}` | `R1`：Noise NK 握手、分片、重放拦截自测全绿，首版协议快照入库；`ut-relay` 单二进制在测试端口跑通 Rust 客户端 ↔ Rust 主 |
 | **阶段 2（`R1` 合入后四线齐发）** | **线 A（`R2`）**：联邦知识库<br>**线 B（`R3`）**：客户端核心 + Android MVP<br>**线 D（`R6a`）**：Hub 数据库/多模型 Runner/飞书/闸门 | 线 A：`crates/ut-kb`<br>线 B：`crates/{ut-client-core,ut-platform,ut-app}`<br>线 D：`crates/{ut-hub-db,ut-hub-runner,ut-hub-feishu,ut-hub}` | 线 A 原地读写现网结构 `kb.db` + 4 原生源 + 纯 Rust Office/PDF 提取全绿；线 B 过 `ClientConnWrites` + Android `embed-android` 真机连现网 Hub 可对话/批卡/收分享；线 D 原地打开 v9 `sbot.db` + 20 模型预设协议转换 + 飞书长连接与 `DispatcherInbox`/`ApprovalOutbox` 全绿 |
 | **阶段 3（桌面 ADE + 节点 + Hub 协同）** | **线 B2（`R4`）**：桌面 ADE 全量工作台<br>**线 C（`R5`，`R2` 合入后启动）**：双通道 `ut-node`<br>**线 D2（`R6b` → `R6c`）**：Hub 任务/作战室/五环/排盘/备份 | 线 B2：`crates/{ut-client-core,ut-platform,ut-app}`<br>线 C：`crates/ut-node`<br>线 D2：`crates/{ut-hub-lens,ut-hub}` | `R4` `<DockArea>` 分屏 + `<Terminal>` 直连 `ut-pty` + `<Editor>`/`<DiffView>`/KB 3 栏/`<WebView>` 制品 + 截图 `⌘V` + 菜单栏常驻全通；`R5` 跑通 Claude/Codex/Pi/ACP + `ut-pty` 断线重连不丢输出 + `ut-node mcp`；`R6c` 五环账本、SVG+`resvg` 命盘图、`age` 备份恢复与 `TaskLifecycle`/`ImproveRollback` 全绿 |
 | **阶段 4（`R7` 原地切换与清仓）** | 单线程串行收口（Pin 3 + 用户确认） | `deploy/`、`.github/workflows/`、清理旧 TS 目录与 `core/` | 副本库两次演练零差异 → `ut-deploy` 切预编译单二进制 → 线上跑稳 7 天 → 用户拍板删 `protocol/ relay/ kb/ node/ hub/ executors/ clients/ core/` 及 `package*.json`，`refactor/rust-v030` 合入 `main` |
@@ -237,8 +281,8 @@ flowchart LR
 | 探针 | 验证点 | 数字门槛 | 保底退路 |
 |---|---|---|---|
 | **P-R1** | `longbridge/nsh` 纯 Rust 桌面 + `Headless` 测试 | `nsh_testing::Headless` 跑通；macOS `.app` 冷启 ≤ 250 ms、空载内存 ≤ 45 MB；实测 `<DockArea>`（显式 id）、`<Terminal>`、流式中文 `<TextView>`、`<DiffView>`、`<WebView>` 制品预览、截图 `⌘V` 粘贴与 `rfd` 选目录 | 若某平台 `<DockArea>` 遇边缘渲染小问题，暂以 `<SplitView>` + `<Tabs>` 组合兜底 |
-| **P-R2** | `ut-node` 内置 `ut-pty` + Claude 无 Node 适配器 | `portable-pty` 持久会话支持客户端断开重连回放最近 64 KiB 屏幕缓冲并响应 OSC 7501；实测对比 `claude -p --input-format stream-json` 与 `claude-agent-acp` 的插话、权限回调与 MCP 挂载延迟，彻底脱离 Node SDK | 若直调 `stream-json` 某字段随 CLI 小版本微调，自动回退同二进制下的 `claude-agent-acp` |
-| **P-R3** | `ut-protocol` 双向互操作 + `rusqlite` 原地开库 | Rust ↔ TS 双向 Noise NK 握手、64 KiB 分片与重放拦截字节级 100% 互通；`rusqlite(bundled)` 单写+只读池并发压测零 `SQLITE_BUSY`，原地打开 v9 `sbot.db` 与 `kb.db` 跑通 `trigram` 与 `cjkTokenize` 检索 | **硬门槛，不设退路** |
-| **P-R4** | `ut-hub-runner` 全协议流式 + 上下文三件套 | 原生 Rust 跑通 Anthropic / OpenAI (Chat+Responses) / Gemini / Ollama（空 Key）流式对话、工具调用、多 Key 故障轮转、换模型剥 thinking、读写既有 Pi JSONL、MCP 三档压缩与 Active Image Manager 批量淘汰 | 针对非标兼容网关补齐 SSE 容错解析器 |
-| **P-R5** | `ut-hub-feishu` 原生 Protobuf WS + CardKit | `prost` 解码 `pbbp2.Frame` + `tokio-tungstenite` 稳定保活、3 秒内回帧 ack、`im.message.receive_v1` 与 `card.action.trigger` 正常处理、CardKit 1.3 次/秒限频流式更新与 `system_busy` 自动重连，日志 0 密钥泄露 | 调整重连退避与限流参数（不退回 Node SDK） |
+| **P-R2** | `ut-node` 内置 `ut-pty` + Claude 无 Node 适配器 | `portable-pty` + `vt100` 持久会话，客户端断开重连拿到当前屏幕快照加最近 64 KiB 输出，并响应 OSC 7501；实测对比 `claude -p --input-format stream-json` 与 `claude-agent-acp` 的插话、权限回调与 MCP 挂载延迟，彻底脱离 Node SDK | 若直调 `stream-json` 某字段随 CLI 小版本微调，自动回退同二进制下的 `claude-agent-acp` |
+| **P-R3** | `rusqlite` 原地开库 | `rusqlite(bundled)` 单写+只读池并发压测零 `SQLITE_BUSY`，原地打开 v9 `sbot.db` 与 `kb.db` 跑通 `trigram` 与 `cjkTokenize` 检索 | **硬门槛，不设退路** |
+| **P-R4** | `ut-hub-runner` 全协议流式 + 上下文三件套 | 经 `genai` 跑通 Anthropic / OpenAI (Chat+Responses) / Gemini / Ollama（空 Key）流式对话、工具调用、多 Key 故障轮转、换模型剥 thinking、读写既有 Pi JSONL、MCP 三档压缩与 Active Image Manager 批量淘汰 | `genai` 缺的协议细节先给上游提 PR；等不及时本仓补一个 adapter |
+| **P-R5** | `ut-hub-feishu` 收事件 + CardKit | 先试 `lark-cli event consume`（bot 身份）作长连接：稳定保活、3 秒内 ack、`im.message.receive_v1` 与 `card.action.trigger` 正常处理、CardKit 1.3 次/秒限频流式更新与 `system_busy` 自动重连，日志 0 密钥泄露 | `lark-cli` 不稳或缺事件时，自写 `prost` 解 `pbbp2.Frame` + `tokio-tungstenite`（不退回 Node SDK） |
 | **P-R6** | 全平台硬件/系统密钥库 + Android `embed-android` | macOS Keychain、Windows DPAPI、Linux SecretService、Android Keystore Ed25519 签验全绿（明文后端直接拒绝）；`embed-android` 保持原 `applicationId` 打出 `arm64` APK，跑通 `ACTION_SEND` 系统分享接收与 FCM/扫码壳层 | 已直接采用 `embed-android` 标准 Gradle 宿主，无额外阻塞风险 |

@@ -11,9 +11,10 @@
 - **v0.30 纯 Rust 主栈（根 `Cargo.toml` + `crates/ut-*` 13 个 Crate，Rust `edition = "2024"`）**：
   - 存储：`rusqlite`（强制 `bundled` + FTS5），原地兼容现网 `sbot.db`（`PRAGMA user_version = 9`，直接 `include_str!` `hub/src/db/v1.sql`–`v9.sql`，不复制第二份 SQL）与 `kb.db`；必须遵循 **1 写线程 Actor（`BEGIN IMMEDIATE`）+ N 只读池（`query_only = ON`）** 防多线程 `SQLITE_BUSY`（护栏 `G3`）。
   - 客户端：基于 [`longbridge/nsh`](https://github.com/longbridge/nsh) **纯 Rust 模式（`--template rust`，零 QuickJS VM）** 构建 `crates/{ut-client-core,ut-platform,ut-app}`，锁死经验证的 `nsh` 版本/SHA；桌面选目录走 `ut-platform` 的 `rfd`，Android 走官方 `embed-android` 薄壳保同 `applicationId` 与硬件 Keystore 无缝升级（护栏 `G5`–`G8`）。
-  - 编译期依赖边界：`ut-protocol` 零本仓依赖；`ut-relay`、`ut-kb`、`ut-hub-{db,runner,feishu,lens}`、`ut-client-core` 只依赖 `ut-protocol`；`ut-hub` 仅通过 `readonly` feature 依赖 `ut-kb`；`ut-node` 依赖 `ut-protocol` 与 `ut-kb`；`ut-app` 只依赖 `ut-protocol`、`ut-client-core`、`ut-platform`。`/api/v1`、`/node/v1` 协议只做加法（`ut-protocol` `schemars` 对齐 `protocol/snapshot.json`）。
-  - 客户端内容与制品（2026-12-08 我拍板精炼，DESIGN §触6.3 D14 / §触6.8）：纯 Rust NSH 主壳无 HTML DOM 与 JS 引擎，主壳 `<TextView>` 正常渲染富文本与图片；HTML/Widget/Mermaid/PDF 制品统一在**不挂任何密钥签名桥与宿主 FS 桥**的原生 `<WebView>` 中预览（默认联网）；常规 `https://` 外链直接打开（仅拦截 `javascript:`/非授权 `file:` 等危险伪协议）。
-- **迁移期共存的旧 TS 目录（`protocol/`、`hub/`、`node/`、`relay/`、`kb/`、`clients/`）与冻结的 `core/`**：在 R7 正式切换删除前保持可跑绿、不被破坏；如维护 TS 文件，仍遵守 Node ≥ 24 可擦除 TypeScript（无 `enum`、相对 import 带 `.ts`）与 `scripts/import-check.ts`。
+  - 编译期依赖边界：`ut-protocol` 零本仓依赖；`ut-relay`、`ut-kb`、`ut-hub-{db,runner,feishu,lens}`、`ut-client-core` 只依赖 `ut-protocol`；`ut-hub` 仅通过 `readonly` feature 依赖 `ut-kb`；`ut-node` 依赖 `ut-protocol` 与 `ut-kb`；`ut-app` 只依赖 `ut-protocol`、`ut-client-core`、`ut-platform`。`/api/v1`、`/node/v1` 协议只做加法（快照从 Rust 首版起算，`cargo test -p ut-protocol` 查）。
+  - 客户端内容与制品（2026-12-08 我拍板精炼，DESIGN §触6.3 D14 / §触6.8）：纯 Rust NSH 主壳无 HTML DOM 与 JS 引擎，主壳 `<TextView>` 正常渲染富文本与图片；HTML/Widget/Mermaid/PDF 制品统一在**不挂任何密钥签名桥与宿主 FS 桥**的原生 `<WebView>` 中预览（默认联网）；常规 `https://` 外链直接打开（仅拦截 `javascript:`/非授权 `file:` 等危险伪协议）；主壳远程图片照常加载，外带风险我知情接受（2026-12-08 再次确认，`12-rust-migration.md` §0.3）。
+- **复用优先，我们写胶水**（2026-12-08 我定，`12-rust-migration.md` §0.2）：先用维护中的开源件，选型表在 §0.2；自写要在 PR 里说一句为什么没复用。「零 Node/Python」只管我们自己的代码，外部工具自带运行时可以。
+- **旧 TS 目录（`protocol/`、`hub/`、`node/`、`relay/`、`kb/`、`clients/`）与 `core/`**：2026-12-08 起冻结，不加功能，只修线上故障；Rust 侧按设计重写、不逐行移植，只保数据兼容（§0.1）；R7 删除前保持可跑绿；如维护 TS 文件，仍遵守 Node ≥ 24 可擦除 TypeScript（无 `enum`、相对 import 带 `.ts`）与 `scripts/import-check.ts`。
 - 注释写“为什么”，简短。
 
 ## 流程
@@ -23,8 +24,9 @@
 - Claude / 本地调度官审合的 PR：非 D 级且门禁全绿可按波次合入 `refactor/rust-v030`。SStudioBot 自己开的 PR 及涉及 D 级或最终合回 `main`（R7）的 PR 一律等用户合并。
 - 检查门禁：
   - Rust：`cargo check --workspace --all-targets`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`；
-  - 仓库铁律：`bash scripts/leak-guard.sh`、`bash scripts/check-migrations-frozen.sh`；若触碰协议或 TS 共存代码，同跑 `npm run protocol-check`、`npm run import-check`、`npm test`。
-- 上线：**线上 VPS 严禁现场跑 `cargo build`（护栏 `G1`）**。R7 切换后由 GitHub Actions 产出带 `SHA256SUMS` 与 Ed25519 签名的预编译单二进制，`ut-deploy` 下载验签、1s 原子切换软链、15s 健康不过秒级回滚。`clients/`（`ut-app`）单独打原生包发布，不随核心自动上线。
+  - 仓库铁律：`bash scripts/leak-guard.sh`、`bash scripts/check-migrations-frozen.sh`；若触碰协议或 TS 共存代码，同跑 `npm run protocol-check`、`npm run import-check`、`npm test`；
+  - 冒烟：在服务器上跑，每次用一个新的一次性 home（`core/test/vps-test-home.sh` 顶部有用法）；端口 7829–7831 可以并行；不要删 testhomes。
+- 上线：**线上 VPS 严禁现场跑 `cargo build`（护栏 `G1`）**。R7 切换后由 GitHub Actions 产出带 `SHA256SUMS` 与 Ed25519 签名的预编译单二进制，`ut-deploy` 下载验签、1s 原子切换软链、15s 健康不过秒级回滚。`clients/`（`ut-app`）单独打原生包发布，不随核心自动上线。R7 前线上照旧：合到 `main` 后 `sbot-deploy.timer` 只在 `core/` 变了时上线。`deploy/` 下的东西（unit、沙箱、`sbot-deploy`/`ut-deploy` 本身）合并后要手动在服务器上跑对应的 `install.sh`，PR 描述里写明。
 - 加工作相关的能力时，客户端必须够得着；飞书是渠道，按它能接的接（DESIGN §触6.6）。生活、`self/`、命盘这类进客户端和用户的飞书私聊，不进群、作战室和工作台（DESIGN §读5.1）。
 
 ## 底线

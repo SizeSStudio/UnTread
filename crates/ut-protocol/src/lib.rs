@@ -2,7 +2,8 @@
 //!
 //! Compile-time boundary (`docs/tech/12-rust-migration.md` §3):
 //! - Zero internal workspace dependencies.
-//! - `/api/v1` and `/node/v1` schemas only widen (validated against `protocol/snapshot.json` in Wave R1).
+//! - `/api/v1` and `/node/v1` schemas only widen (checked against `crates/ut-protocol/snapshot.json`, baselined at the first Rust release;
+//!   no TS wire parity, see `docs/tech/12-rust-migration.md` §0.1).
 //! - Payloads exceeding `STREAM_CHUNK_BYTES` must stream in 64 KiB chunks without full-file buffering (`G4`).
 
 /// Current `/api/v1` & `/node/v1` wire major version.

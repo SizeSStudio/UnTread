@@ -4,6 +4,7 @@
 
 ### v0.30 方向与技术栈重构：全栈纯 Rust + `longbridge/nsh` 统一原生客户端、Calm ↔ ADE 双态精炼与十大工程护栏（2026-12-08）
 更新 `DESIGN.md`、§办1.1（`01-do.md`）、§触6.1–6.3 / §触6.8–6.10（`08-client.md`）、§底1.3（`09-base.md`）、§附1 / §附4（`99-appendix.md`）、`tech/README.md`、`tech/log.md`、`CLAUDE.md`，并新增总规约 `docs/tech/12-rust-migration.md`（独立重构集成分支 `refactor/rust-v030`）：
+- **同日补充（我定）**：① TS 基线冻结，Rust 侧重来不移植，只保数据兼容（`sbot.db` v9、`kb.db`、Pi JSONL、配置），不做 Rust↔TS 线协议互通，R7 设备重新配对一次；② 复用优先、我们写胶水，选型表见 `tech/12-rust-migration.md` §0.2（`genai`、`rmcp`、`agent-client-protocol`、`snow`、`lark-cli`、`xberg`、`keyring-core`、`object_store`、`tyme4rs`、浏览器 MCP 等）；③ 安全放宽再次确认，主壳远程图片与制品联网的外带风险知情接受。
 - **缘由**：现网并存 Node/Electron/React/Expo/Python 多套运行时，桌面内存与多端维护成本高，模型对话层耦合 Anthropic 协议假设，且早期沿袭自公网 Web / Electron DOM 时代的双协议 XSS 暂存与外链强弹窗仪式限制了日常 ADE 协同灵活度。
 - **全栈纯 Rust 13-Crate 拓扑与原地数据兼容**：
   - 根 `Cargo.toml` 统一纳管 `crates/ut-{protocol,relay,kb,hub-db,hub-runner,hub-feishu,hub-lens,hub,node,client-core,platform,app,interop-tests}`，由 Cargo 编译期硬约束依赖边界（`ut-hub` 仅经 `readonly` feature 访问 `ut-kb`）；原地打开现网 `sbot.db`（`PRAGMA user_version = 9`）与 `kb.db`，采用 **1 写线程 Actor（`BEGIN IMMEDIATE`）+ N 只读池（`query_only = ON`）** 防多线程 `SQLITE_BUSY` 死锁，零数据重建。

@@ -1,6 +1,6 @@
 [package]
 name = "ut-interop-tests"
-description = "Cross-stack Rust <-> TS wire/database interoperability and TLA+ state-machine regression suite."
+description = "In-place data compatibility (sbot.db v9, kb.db, Pi JSONL) and TLA+ state-machine regression suite."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

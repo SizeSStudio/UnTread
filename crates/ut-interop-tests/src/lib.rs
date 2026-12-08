@@ -1,4 +1,5 @@
-//! `ut-interop-tests`: cross-stack Rust <-> TS wire parity, SQLite in-place compatibility, and TLA+ invariants (`P-R3`).
+//! `ut-interop-tests`: in-place data compatibility (`sbot.db` v9, `kb.db`, Pi JSONL) and TLA+ invariants (`P-R3`).
+//! No Rust <-> TS wire parity: R7 replaces every end at once (`docs/tech/12-rust-migration.md` §0.1).
 
 #[cfg(test)]
 mod tests {

@@ -24,6 +24,8 @@ license = "MIT"
 publish = false
 
 [workspace.lints.rust]
+# FFI goes through wrapper crates (keyring-core stores, rfd, tray-icon) where possible; unavoidable FFI lives in a
+# per-crate `ffi` module with `#![allow(unsafe_code)]` and a SAFETY comment per block (12-rust-migration.md §3).
 unsafe_code = "deny"
 unreachable_pub = "deny"
 
