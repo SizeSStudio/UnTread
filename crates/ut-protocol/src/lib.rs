@@ -5,7 +5,9 @@
 //!   with no TS wire parity.
 //! - Payloads above `STREAM_CHUNK_BYTES` stream in 64 KiB chunks (12 §7.2 G3).
 
+pub mod api;
 pub mod frame;
+pub mod node;
 pub mod noise;
 
 /// Current `/api/v1` & `/node/v1` wire major version.

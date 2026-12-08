@@ -1,0 +1,923 @@
+//! 实体视图：bootstrap 快照和持久事件里「这个实体现在长这样」（§触6.4）。
+//!
+//! 视图由主的同一组视图函数算出，事件和查询返回的是同一个形状。
+
+use std::collections::BTreeMap;
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use super::project::ActionNodeSel;
+use super::roles::RoleBinding;
+use super::types::*;
+
+/// 实体类型，用在删除事件和引用里。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EntityKind {
+    Thread,
+    Run,
+    Input,
+    Item,
+    Approval,
+    Outbox,
+    Task,
+    Project,
+    Seat,
+    Device,
+    Node,
+    Waiting,
+    Progress,
+    Review,
+}
+
+/// 跨实体引用。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EntityRef {
+    pub entity: EntityKind,
+    pub id: String,
+}
+
+/// 持久事件和查询里带的实体内容，按 `entity` 区分。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "entity", rename_all = "snake_case")]
+pub enum EntityView {
+    Thread(ThreadView),
+    Run(RunView),
+    Input(InputView),
+    Item(TimelineItem),
+    Approval(ApprovalView),
+    Outbox(OutboxView),
+    Task(TaskView),
+    Project(ProjectView),
+    Seat(SeatView),
+    Device(DeviceView),
+    Node(NodeView),
+    Waiting(WaitingView),
+    Progress(ProgressView),
+    Review(ReviewView),
+}
+
+// ---------------------------------------------------------------- 线程、run、输入
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadKind {
+    /// 主对话 `console:main`。
+    Main,
+    /// 我开的一般线程。
+    General,
+    /// 任务 lane。
+    Task,
+    /// 一键动作的输出线程。
+    Action,
+    /// 飞书私聊 / 群的镜像（先只读）。
+    Feishu,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadStatus {
+    Idle,
+    Queued,
+    Running,
+    /// 有等待点（看一眼、问我）。
+    Waiting,
+    /// 主重启时有副作用的 run 被打断，等我说继续。
+    Interrupted,
+    Archived,
+}
+
+/// 线程在哪台机器、哪个目录干活。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WorkdirView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<DeviceId>,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// 是自动开的 worktree（§4.6）。
+    #[serde(default)]
+    pub worktree: bool,
+}
+
+/// 线程 = lane（一条线程一条 lane，一一对应，不另设 thread id）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ThreadView {
+    pub id: LaneId,
+    pub kind: ThreadKind,
+    pub domain: Domain,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub role: RoleName,
+    /// 我当场换的 agent，只对这条线程生效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_override: Option<AgentSpec>,
+    pub status: ThreadStatus,
+    #[serde(default)]
+    pub pinned: bool,
+    pub created_at: TsMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_item_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<WorkdirView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_run: Option<RunId>,
+    /// 排着没被读到的输入数。
+    #[serde(default)]
+    pub queued_inputs: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Starting,
+    Running,
+    Done,
+    Failed,
+    /// 我停的（ACP `session/cancel`）。
+    Stopped,
+    /// 主重启时有副作用，不自动重跑。
+    Interrupted,
+    /// 席位 epoch 变了，这一轮的后续写不再认。
+    Fenced,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunView {
+    pub id: RunId,
+    pub lane: LaneId,
+    pub status: RunStatus,
+    pub origin: Origin,
+    pub agent: AgentSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<DeviceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<Epoch>,
+    pub attempt: Attempt,
+    pub started_at: TsMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum InputStatus {
+    Received,
+    Processing,
+    Done,
+    Failed,
+    Dropped,
+    /// 我撤回了。
+    Withdrawn,
+    Interrupted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InputView {
+    pub id: InputId,
+    pub lane: LaneId,
+    pub origin: Origin,
+    pub status: InputStatus,
+    pub ts: TsMs,
+    /// 开头一段，给排队条看。
+    pub preview: String,
+    /// 插话：`Some(false)` = 插不进，「下一轮带上」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interject_applied: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+}
+
+// ---------------------------------------------------------------- 时间线
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemKind {
+    /// 我（或其他来源）发进来的一条输入；`ThreadItems` 把 `inputs` 和 `run_items` 按时间合在一起。
+    User,
+    Assistant,
+    Thought,
+    Tool,
+    Plan,
+    /// 通知：不拦人、不用我答（§触1.1）。
+    Notice,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    Streaming,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FileLocation {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DiffFileStat {
+    pub path: String,
+    pub added: u32,
+    pub removed: u32,
+}
+
+/// 统一 diff。事件里只带统计，点开再拉全文（`TaskDiff`、`ItemGet`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DiffPayload {
+    pub files: Vec<DiffFileStat>,
+    /// 统一 diff 文本；太大时为空，全文在 `blob`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<BlobRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ToolCallView {
+    pub title: String,
+    /// ACP 的 tool kind（read、edit、execute …），未知照原样。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_summary: Option<String>,
+    #[serde(default)]
+    pub locations: Vec<FileLocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<DiffPayload>,
+}
+
+/// 一条时间线条目。正文进表前已打码；超过 16 KB 只给预览，`ItemGet` 拉全文。
+///
+/// `kind = user` 的条目来自 `inputs`：`id` 是 `in:<input id>`，`input` 指回那条输入，
+/// `origin` 说明是谁发的（我、定时、他人），`attachments` 是附件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TimelineItem {
+    pub id: ItemId,
+    pub lane: LaneId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    pub kind: ItemKind,
+    pub status: ItemStatus,
+    pub ts: TsMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<TsMs>,
+    /// 这段是谁干的（兜底期标出来，12 §4.2）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<AgentSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<ToolCallView>,
+    /// 输入条目：来源。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    /// 输入条目：对应的 `inputs` 行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<InputId>,
+    #[serde(default)]
+    pub attachments: Vec<BlobRef>,
+}
+
+// ---------------------------------------------------------------- 审批与发件箱
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKind {
+    /// 外发确认：以我名义的是底线 1 的审批卡；以机器人名义且要先确认的也走这里。
+    Send,
+    /// 看一眼：agent 自己来问的权限请求。
+    Glance,
+    /// agent 问我一个问题。
+    Ask,
+    /// 计划类审批，批了往原 lane 投事件。
+    Plan,
+    /// 兜底复核结论，要我看一眼。
+    Review,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Rejected,
+    Expired,
+    /// 同一来源有了新稿。
+    Superseded,
+    /// 我已亲自回复、触发消息被撤回。
+    Invalidated,
+    /// 节点或 agent 进程重启，等待点作废（§办3.3）。
+    Voided,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalOptionKind {
+    Approve,
+    Reject,
+    AllowOnce,
+    /// 本任务允许同类：记在节点这次 session 上，不转给 agent 当规则。
+    AllowClassInTask,
+    Reply,
+    Ack,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalOption {
+    pub id: String,
+    pub label: String,
+    pub kind: ApprovalOptionKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalView {
+    pub id: ApprovalId,
+    pub kind: ApprovalKind,
+    pub status: ApprovalStatus,
+    pub origin_lane: LaneId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox_id: Option<OutboxId>,
+    /// `kind = send` 时以谁的名义发；卡上标明身份（README Q8）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<ReviewId>,
+    /// 席位切走后仍可答的卡：答案作为新输入进新 session，不回旧 session（seat-state-machine.md §5）。
+    #[serde(default)]
+    pub forwarded: bool,
+    /// 乐观锁：决定必须带上当前版本，过期版本的点击不生效。
+    pub draft_version: u32,
+    pub created_at: TsMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<TsMs>,
+    pub title: String,
+    /// 要批的命令、路径、参数，完整不截断；客户端折叠显示。
+    pub detail: String,
+    pub options: Vec<ApprovalOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_at: Option<TsMs>,
+    /// 在哪批的：`desktop`、`android`、`feishu`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decided_via: Option<String>,
+}
+
+/// 外发渠道（与 `ut-project.yaml` 的 `channel.kind` 同名）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKind {
+    FeishuChat,
+    FeishuDm,
+    Email,
+    GithubComment,
+    GitlabComment,
+}
+
+/// 以谁的名义发。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Identity {
+    /// 以我名义：一律过审批卡（底线 1）。
+    Owner,
+    /// 机器人名义：默认也先确认，项目可改成直接发。
+    Bot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxStatus {
+    /// 已排队、还没发出；`untread.send` 返回的就是它（12 §3.3）。
+    QueuedUnsent,
+    /// 批了，等发送器取。
+    Approved,
+    Rejected,
+    Sending,
+    Sent,
+    Failed,
+    /// 授权过期或缺失，什么都没发；恢复后用原行原哈希补发一次。
+    AwaitingAuth,
+    /// 到了 `send_by` 还没发出。
+    Expired,
+    /// 发了但不知道成没成；绝不自动重发。
+    Unknown,
+    /// 我已在原处亲自回复、触发消息撤回。
+    Invalidated,
+}
+
+/// 发给谁。只给显示名，内部 ID（`oc_`、`ou_`）不出主（§6 验收 2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TargetView {
+    pub display: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PreflightCheck {
+    /// `target_resolved`、`identity_ready`、`content_safe`、`dry_run` …
+    pub name: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// 预检（dry-run）结果；只对 `content_hash` 那一版有效。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Preflight {
+    pub ok: bool,
+    pub at: TsMs,
+    pub content_hash: String,
+    pub checks: Vec<PreflightCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeliveryError {
+    pub reason: String,
+    /// 去哪修：如 `settings:connectors`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_hint: Option<String>,
+}
+
+/// 外发的附加信息，和正文一起进 `content_hash`（`policy::outbox_preimage`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct OutboxMeta {
+    /// 邮件主题。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// 抄送，显示名。
+    #[serde(default)]
+    pub cc: Vec<String>,
+    /// 回复哪条（群消息、邮件、评论）；内部定位，不显示给人。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+}
+
+/// 一条外发。`OutboxEdit` 在同一行原地升版：`draft_version` 加一、重算 `content_hash`、
+/// 清掉预检；已批的回到 `queued_unsent`，绑定的审批卡也原地升版（同一张卡，不另开），旧版本上的点击不生效。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OutboxView {
+    pub id: OutboxId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub origin_lane: LaneId,
+    pub origin: Origin,
+    pub channel: ChannelKind,
+    pub target: TargetView,
+    pub identity: Identity,
+    pub text: String,
+    #[serde(default)]
+    pub meta: OutboxMeta,
+    pub draft_version: u32,
+    /// `sha256(policy::outbox_preimage(identity, channel, target, meta, text))`；批准锁的就是它，发出的必须等于它。
+    pub content_hash: String,
+    pub status: OutboxStatus,
+    pub confirm_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<Preflight>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<ApprovalId>,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_by: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<DeliveryError>,
+    pub created_at: TsMs,
+    pub updated_at: TsMs,
+}
+
+// ---------------------------------------------------------------- 任务、复核、进度
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Queued,
+    Running,
+    /// 等我（看一眼、问我）。
+    Waiting,
+    /// 等这台机器。
+    WaitingNode,
+    /// 卡住、等待点作废、续接不上，进「等你」。
+    NeedsYou,
+    Done,
+    Failed,
+    Cancelled,
+}
+
+/// 一段执行：哪个 agent 在哪台机器上干了 `base..head`（12 §4.2）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExecSegment {
+    pub agent: AgentSpec,
+    pub node: DeviceId,
+    pub slot: AgentSlot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epoch: Option<Epoch>,
+    pub attempt: Attempt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub range: Option<CommitRange>,
+    pub started_at: TsMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<TsMs>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TaskView {
+    pub id: TaskId,
+    pub lane: LaneId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_lane: Option<LaneId>,
+    pub goal: String,
+    pub status: TaskStatus,
+    pub attempt: Attempt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<DeviceId>,
+    pub agent: AgentSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workdir: Option<WorkdirView>,
+    #[serde(default)]
+    pub segments: Vec<ExecSegment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<ReviewId>,
+    pub created_at: TsMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewStatus {
+    Pending,
+    Running,
+    /// agy 又没容量：暂停等它，不触发兜底（12 §4.2）。
+    Paused,
+    Done,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewVerdict {
+    Ok,
+    Issues,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewView {
+    pub id: ReviewId,
+    /// 进入兜底那次交接；一个兜底期、一条 lane、一个仓库一条复核。
+    pub handoff_id: HandoffId,
+    /// 兜底期里在这个仓库上干活的席位 lane。
+    pub lane: LaneId,
+    pub range: CommitRange,
+    pub status: ReviewStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<ReviewVerdict>,
+    /// 有问题时的位置与说明（md）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub findings: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    pub created_at: TsMs,
+}
+
+/// 进度记录（12 §4.7）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProgressView {
+    pub lane: LaneId,
+    pub version: u32,
+    pub goal: String,
+    pub done: String,
+    pub next: String,
+    pub constraints: String,
+    pub updated_at: TsMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<RunId>,
+}
+
+// ---------------------------------------------------------------- 项目
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectDirView {
+    pub path: String,
+    /// 目录在哪台节点上；主读不到时由那台节点代读。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<DeviceId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectConfigState {
+    /// `ut-project.yaml` 的路径；没有这份文件时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// 解析错误照原话给，项目照样能开线程。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PatrolStatus {
+    Never,
+    Running,
+    Ok,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PatrolView {
+    pub status: PatrolStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_due_at: Option<TsMs>,
+    /// 状态页的一句话摘要；全文用 `ProjectStatus` 拉。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ActionView {
+    pub id: ActionId,
+    pub title: String,
+    pub node: ActionNodeSel,
+    /// 是让 agent 干的（prompt），不是直接跑命令。
+    pub agent: bool,
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SourceView {
+    pub id: SourceId,
+    /// `github`、`gitlab`、`feishu_chat`、`email_label`。
+    pub kind: String,
+    pub display: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectView {
+    pub id: ProjectId,
+    pub name: String,
+    pub dirs: Vec<ProjectDirView>,
+    pub config: ProjectConfigState,
+    pub patrol: PatrolView,
+    #[serde(default)]
+    pub actions: Vec<ActionView>,
+    #[serde(default)]
+    pub sources: Vec<SourceView>,
+    pub default_role: RoleName,
+    #[serde(default)]
+    pub outbox_pending: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SourceRead {
+    pub source: SourceId,
+    pub display: String,
+    pub items: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<TsMs>,
+}
+
+/// 巡检写的状态页：进展、卡点、差异、待拍板，每条附出处（12 §5.1）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectStatusPage {
+    pub project_id: ProjectId,
+    pub generated_at: TsMs,
+    pub markdown: String,
+    /// 这次读了哪些源（§6 验收 4）。
+    pub sources_read: Vec<SourceRead>,
+    pub agent: AgentSpec,
+}
+
+// ---------------------------------------------------------------- 席位、设备、节点
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SeatPhase {
+    /// 没有可用节点；消息排队。
+    Vacant,
+    Active,
+    /// 已决定切换，等当前轮结束。
+    Draining,
+    /// 持有方在，但主 agent 不可用且没有能接的兜底：主对话可读不可写，标「等 Mac / 等 agy」。
+    Blocked,
+}
+
+/// `blocked` 时在等什么；任一项满足就解除。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SeatWait {
+    /// 等首选节点（Mac）上线，它装了兜底 agent。
+    PreferredNode,
+    /// 等主 agent（agy）探针通过。
+    PrimaryAgent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SeatTarget {
+    pub node: DeviceId,
+    pub slot: AgentSlot,
+    pub reason: String,
+}
+
+/// 主 agent 在哪台机器、谁在干、是不是兜底期（12 §5.1「全局」）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SeatView {
+    pub epoch: Epoch,
+    pub phase: SeatPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<DeviceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_name: Option<String>,
+    /// 席位在首选机器（Mac）上。
+    pub on_preferred: bool,
+    pub slot: AgentSlot,
+    pub agent: AgentSpec,
+    pub since: TsMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SeatTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_handoff: Option<HandoffId>,
+    /// 只在 Mac 本机、不在 git 里的文件，界面标「等 Mac」。
+    #[serde(default)]
+    pub waiting_on_preferred: Vec<String>,
+    /// `phase = blocked` 时在等什么。
+    #[serde(default)]
+    pub blocked_on: Vec<SeatWait>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceView {
+    pub id: DeviceId,
+    pub name: String,
+    pub platform: String,
+    pub role: DeviceRole,
+    pub created_at: TsMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_masked: Option<String>,
+    #[serde(default)]
+    pub versions: Vec<VersionReport>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct NodeView {
+    pub device_id: DeviceId,
+    pub name: String,
+    pub online: bool,
+    /// 席位优先级，小的优先；空 = 不接席位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seat_rank: Option<u32>,
+    #[serde(default)]
+    pub agents: Vec<AgentProbe>,
+    #[serde(default)]
+    pub running_sessions: u32,
+    /// 我给这台设的同时数；空 = 不限。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat: Option<TsMs>,
+}
+
+// ---------------------------------------------------------------- 等你、角色、主状态
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingKind {
+    Approval,
+    Glance,
+    Ask,
+    OutboxConfirm,
+    AwaitingAuth,
+    ReviewVerdict,
+    /// 修复还没出现在我正在用的设备上（12 §4.4）。
+    NotInstalled,
+    NeedsYou,
+    SeatAlert,
+}
+
+/// 「等你 N」的一条。主算，桌面、安卓、飞书、托盘看到同一个 N（README Q7）。
+///
+/// 去重：一条要确认的外发只算一条——有 `approvals(kind = send)` 时算那张卡（`kind = outbox_confirm`），
+/// 不再为同一条 `outbox` 另算；`awaiting_auth` 是发送侧的事，单独一条。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WaitingView {
+    /// `<entity>:<id>`。
+    pub id: String,
+    pub kind: WaitingKind,
+    pub title: String,
+    pub target: EntityRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<LaneId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub since: TsMs,
+    /// 排序键，大的先：按该谁动、多急由主算。
+    pub rank: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RolesView {
+    pub snapshot_id: String,
+    pub hash: String,
+    pub loaded_at: TsMs,
+    pub roles: BTreeMap<RoleName, RoleBinding>,
+    /// 文件有错时照原话列出，仍沿用上一份快照。
+    #[serde(default)]
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentState {
+    Ok,
+    Degraded,
+    Down,
+    Unknown,
+}
+
+/// 组件灯：只认实测（12 §4.5）。坏了写清是哪个依赖、哪个版本。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ComponentStatus {
+    pub name: String,
+    pub state: ComponentState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HubStatus {
+    pub components: Vec<ComponentStatus>,
+    pub waiting: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HubInfo {
+    pub hub_id: HubId,
+    pub protocol: u32,
+    pub version: VersionReport,
+}
+
+// ---------------------------------------------------------------- 列表页
+
+/// 列表查询的一页，从新到旧；`next` 非空 = 还有更早的，原样带回 `before`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ThreadsPage {
+    pub threads: Vec<ThreadView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalsPage {
+    pub approvals: Vec<ApprovalView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OutboxPage {
+    pub outbox: Vec<OutboxView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TasksPage {
+    pub tasks: Vec<TaskView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewsPage {
+    pub reviews: Vec<ReviewView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
