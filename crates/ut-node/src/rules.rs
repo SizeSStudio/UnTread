@@ -83,8 +83,23 @@ pub fn splice_managed_section(existing: &str, hash: &str, text: &str) -> String 
 
 /// Sync `ManagedRules` into every user-level agent rule file under `home` (`NodeCmd::RulesSync`).
 ///
-/// Refuses to write if `rules.text` appears to contain credential material (defense in depth, 12 §3.1).
+/// Refuses to write if `rules.text` appears to contain credential material (defense in depth, 12 §3.1)
+/// or managed-section marker strings (`<!-- UT:MANAGED:... -->`) that would corrupt marker boundaries.
 pub fn sync_managed_rules(home: &Path, rules: &ManagedRules) -> CommandOutcome {
+    if rules.text.contains(START_PREFIX)
+        || rules.text.contains(END_MARKER)
+        || rules.hash.contains(START_SUFFIX)
+        || rules.hash.contains('\n')
+        || rules.hash.contains('\r')
+    {
+        return CommandOutcome::Failed {
+            class: ut_protocol::api::types::ErrorClass::Other,
+            message:
+                "refusing RulesSync: managed rules text/hash contains reserved UT:MANAGED marker"
+                    .into(),
+        };
+    }
+
     let redactor = Redactor::new();
     if redactor.redact(&rules.text) != rules.text {
         return CommandOutcome::Failed {
@@ -105,13 +120,39 @@ pub fn sync_managed_rules(home: &Path, rules: &ManagedRules) -> CommandOutcome {
     }
 }
 
+/// Resolve symlink chains so updating a symlinked rule file writes to its target instead of
+/// replacing the symlink with a regular file (even when the target does not exist yet).
+fn resolve_write_target(path: &Path) -> std::io::Result<PathBuf> {
+    let mut cur = path.to_path_buf();
+    for _ in 0..16 {
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link = std::fs::read_link(&cur)?;
+                cur = if link.is_absolute() {
+                    link
+                } else {
+                    cur.parent().unwrap_or_else(|| Path::new(".")).join(link)
+                };
+            }
+            Ok(_) => return Ok(cur),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(cur),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("symlink loop resolving {}", path.display()),
+    ))
+}
+
 fn sync_one_file(path: &Path, hash: &str, text: &str) -> RuleFileState {
     let display = path.display().to_string();
     let result = (|| -> std::io::Result<()> {
-        if let Some(parent) = path.parent() {
+        let target = resolve_write_target(path)?;
+        if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let existing = match std::fs::read_to_string(path) {
+        let existing = match std::fs::read_to_string(&target) {
             Ok(s) => s,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => return Err(e),
@@ -124,9 +165,9 @@ fn sync_one_file(path: &Path, hash: &str, text: &str) -> RuleFileState {
             }
         }
         let updated = splice_managed_section(&existing, hash, text);
-        let tmp = path.with_extension("md.ut.tmp");
+        let tmp = target.with_extension("md.ut.tmp");
         std::fs::write(&tmp, updated)?;
-        std::fs::rename(&tmp, path)?;
+        std::fs::rename(&tmp, &target)?;
         Ok(())
     })();
 
@@ -284,5 +325,49 @@ mod tests {
             },
         );
         assert!(matches!(bad, CommandOutcome::Failed { .. }));
+
+        // Rules text containing UT:MANAGED markers is rejected (prevents repeated growth).
+        let marker_bad = sync_managed_rules(
+            home.path(),
+            &ManagedRules {
+                hash: "bad-marker".into(),
+                text: format!("rule 1\n{END_MARKER}\nextra"),
+            },
+        );
+        assert!(matches!(marker_bad, CommandOutcome::Failed { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_preserves_symlinks_by_writing_target() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let dotfiles = tmp.path().join("dotfiles");
+        std::fs::create_dir_all(home.join(".gemini")).unwrap();
+        std::fs::create_dir_all(&dotfiles).unwrap();
+        let real_file = dotfiles.join("GEMINI.md");
+        std::fs::write(&real_file, "# Dotfile rules\n").unwrap();
+        let link = home.join(".gemini/GEMINI.md");
+        std::os::unix::fs::symlink(&real_file, &link).unwrap();
+
+        let text = "1. Keep replies crisp.";
+        let res = sync_managed_rules(
+            &home,
+            &ManagedRules {
+                hash: hash_rules_text(text),
+                text: text.into(),
+            },
+        );
+        assert!(matches!(res, CommandOutcome::RulesSynced { .. }));
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "symlink must not be replaced by a regular file"
+        );
+        let target_body = std::fs::read_to_string(&real_file).unwrap();
+        assert!(target_body.contains("# Dotfile rules"));
+        assert!(target_body.contains("1. Keep replies crisp."));
     }
 }

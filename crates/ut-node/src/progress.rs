@@ -66,6 +66,100 @@ impl ProgressRecord {
         }
     }
 
+    /// Seed a [`ProgressRecord`] from a hub-provided `Injection` (`resume_context` or `system`)
+    /// when the hub embeds a structured `## Task Progress` / `## Progress` block on `StartSession`.
+    pub fn from_injection(lane: LaneId, injection: &Injection) -> Option<Self> {
+        for source in [
+            injection.resume_context.as_deref().unwrap_or(""),
+            injection.system.as_str(),
+        ] {
+            if let Some(rec) = Self::parse_markdown_block(&lane, source) {
+                return Some(rec);
+            }
+        }
+        None
+    }
+
+    /// Parse a structured JSON response (e.g. from `untread.progress_get` or `untread.progress_update`).
+    pub fn from_json_value(lane: LaneId, v: &serde_json::Value) -> Option<Self> {
+        let obj = v.get("progress").unwrap_or(v);
+        let goal = obj.get("goal").and_then(|x| x.as_str()).unwrap_or("");
+        let done = obj.get("done").and_then(|x| x.as_str()).unwrap_or("");
+        let next = obj.get("next").and_then(|x| x.as_str()).unwrap_or("");
+        let constraints = obj
+            .get("constraints")
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        if goal.is_empty() && done.is_empty() && next.is_empty() && constraints.is_empty() {
+            return None;
+        }
+        let version = obj
+            .get("version")
+            .and_then(|x| x.as_u64())
+            .and_then(|n| u32::try_from(n).ok())
+            .unwrap_or(1);
+        Some(Self {
+            lane,
+            version,
+            goal: goal.to_string(),
+            done: done.to_string(),
+            next: next.to_string(),
+            constraints: constraints.to_string(),
+            updated_at: now_ms(),
+        })
+    }
+
+    fn parse_markdown_block(lane: &LaneId, text: &str) -> Option<Self> {
+        let mut goal = String::new();
+        let mut done = String::new();
+        let mut next = String::new();
+        let mut constraints = String::new();
+        let mut in_section = false;
+        let mut version = 1u32;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed
+                .strip_prefix("## Task Progress")
+                .or_else(|| trimmed.strip_prefix("## Progress"))
+            {
+                in_section = true;
+                if let Some(v_str) = rest.split("(v").nth(1).and_then(|s| s.split(')').next())
+                    && let Ok(v) = v_str.parse::<u32>()
+                {
+                    version = v;
+                }
+                continue;
+            }
+            if in_section && trimmed.starts_with("## ") {
+                break;
+            }
+            if !in_section {
+                continue;
+            }
+            if let Some(v) = trimmed.strip_prefix("- Goal:") {
+                goal = v.trim().to_string();
+            } else if let Some(v) = trimmed.strip_prefix("- Done:") {
+                done = v.trim().to_string();
+            } else if let Some(v) = trimmed.strip_prefix("- Next:") {
+                next = v.trim().to_string();
+            } else if let Some(v) = trimmed.strip_prefix("- Constraints:") {
+                constraints = v.trim().to_string();
+            }
+        }
+        if goal.is_empty() && done.is_empty() && next.is_empty() && constraints.is_empty() {
+            return None;
+        }
+        Some(Self {
+            lane: lane.clone(),
+            version,
+            goal,
+            done,
+            next,
+            constraints,
+            updated_at: now_ms(),
+        })
+    }
+
     /// Apply an update payload from `untread.progress_update` MCP tool arguments.
     pub fn apply_mcp_args(&mut self, args: &serde_json::Value) {
         if let Some(g) = args.get("goal").and_then(|v| v.as_str()) {
@@ -178,10 +272,48 @@ pub async fn rollover_or_compact<F>(
     config: RolloverConfig,
     last_stop_reason: Option<&str>,
     force: bool,
-    mut make_patch: F,
+    make_patch: F,
 ) -> Result<RolloverOutcome, AcpError>
 where
     F: FnMut() -> AgentPatch,
+{
+    rollover_or_compact_with_hook(
+        lane,
+        base_injection,
+        base_spec,
+        mode,
+        model,
+        rules_text,
+        progress,
+        config,
+        last_stop_reason,
+        force,
+        make_patch,
+        |_| {},
+    )
+    .await
+}
+
+/// Same as [`rollover_or_compact`], plus `on_lane_replaced` invoked immediately when `lane` is
+/// replaced with a fresh session so callers update live `LaneHandle` and `session_ref` right away.
+#[allow(clippy::too_many_arguments)]
+pub async fn rollover_or_compact_with_hook<F, H>(
+    lane: &mut Lane,
+    base_injection: &Injection,
+    base_spec: &SessionSpec,
+    mode: SessionMode,
+    model: Option<&str>,
+    rules_text: Option<&str>,
+    progress: Option<&ProgressRecord>,
+    config: RolloverConfig,
+    last_stop_reason: Option<&str>,
+    force: bool,
+    mut make_patch: F,
+    mut on_lane_replaced: H,
+) -> Result<RolloverOutcome, AcpError>
+where
+    F: FnMut() -> AgentPatch,
+    H: FnMut(&Lane),
 {
     if !force && !config.needs_rollover(lane.context_used, lane.context_size, last_stop_reason) {
         return Ok(RolloverOutcome::NotNeeded);
@@ -202,10 +334,13 @@ where
             };
             if via_rpc && actually_shrank {
                 // Re-inject rules + goal + progress right after compaction (12 §4.3, §4.7).
+                // Note: `prompt_blocks` automatically sends `session/cancel` if the 30s timeout hits;
+                // if reinjection fails/times out, fall through to Path B (fresh session) so we never
+                // leave a compacted session without rules/progress or with a wedged turn.
                 let reinject_prompt = format!(
                     "Context was compacted. Re-attaching active rules and task progress:\n\n{injected_persona}\n\nAcknowledge briefly and stay aligned with Next."
                 );
-                let _ = lane
+                let out = lane
                     .prompt_blocks(
                         vec![agent_client_protocol::v1::schema::ContentBlock::Text(
                             agent_client_protocol::v1::schema::TextContent::new(reinject_prompt),
@@ -214,11 +349,13 @@ where
                         Duration::from_secs(30),
                     )
                     .await;
-                return Ok(RolloverOutcome::CompactedAndReinjected {
-                    session_id: lane.session_id.clone(),
-                    used_before,
-                    used_after,
-                });
+                if out.error.is_none() {
+                    return Ok(RolloverOutcome::CompactedAndReinjected {
+                        session_id: lane.session_id.clone(),
+                        used_before,
+                        used_after,
+                    });
+                }
             }
         }
     }
@@ -234,11 +371,19 @@ where
     // Start a fresh session in a clean agent process so old context memory is completely reset.
     let mut fresh = Lane::connect(make_patch(), &new_spec.cwd).await?;
     fresh.new_session(&new_spec).await?;
-    let _ = fresh.apply_session_mode(mode).await;
+    if mode == SessionMode::ReadOnly {
+        if let Err(e) = fresh.apply_session_mode(mode).await {
+            fresh.shutdown().await;
+            return Err(e);
+        }
+    } else {
+        let _ = fresh.apply_session_mode(mode).await;
+    }
     let _ = fresh.apply_model(model).await;
     let new_session_id = fresh.session_id.clone();
 
     let old_lane = std::mem::replace(lane, fresh);
+    on_lane_replaced(lane);
     old_lane.shutdown().await;
 
     Ok(RolloverOutcome::RolledOverToNewSession {
@@ -289,5 +434,31 @@ mod tests {
         assert!(cfg.needs_rollover(Some(850), Some(1000), Some("end_turn")));
         assert!(cfg.needs_rollover(Some(100), Some(1000), Some("max_tokens")));
         assert!(!cfg.needs_rollover(None, None, Some("end_turn")));
+    }
+
+    #[test]
+    fn progress_record_seeds_from_hub_injection_and_json() {
+        let inj = Injection {
+            system: "Main".into(),
+            resume_context: Some(
+                "# Seat Handoff\n\n## Progress (v4)\n- Goal: Ship v0.30\n- Done: PR 1-4\n- Next: PR 5\n- Constraints: Keep green\n"
+                    .into(),
+            ),
+        };
+        let seeded = ProgressRecord::from_injection(LaneId("console:main".into()), &inj)
+            .expect("must seed progress from hub resume_context");
+        assert_eq!(seeded.version, 4);
+        assert_eq!(seeded.goal, "Ship v0.30");
+        assert_eq!(seeded.done, "PR 1-4");
+        assert_eq!(seeded.next, "PR 5");
+        assert_eq!(seeded.constraints, "Keep green");
+
+        let from_json = ProgressRecord::from_json_value(
+            LaneId("console:main".into()),
+            &json!({"progress": {"version": 5, "goal": "G", "done": "D", "next": "N", "constraints": "C"}}),
+        )
+        .unwrap();
+        assert_eq!(from_json.version, 5);
+        assert_eq!(from_json.goal, "G");
     }
 }

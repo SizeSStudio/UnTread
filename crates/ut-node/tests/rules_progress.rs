@@ -10,7 +10,10 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use ut_node::acp::patch::{AgentKind, AgentPatch};
 use ut_node::acp::session::{Lane, PermissionPolicy, SessionSpec};
-use ut_node::progress::{ProgressRecord, RolloverConfig, RolloverOutcome, rollover_or_compact};
+use ut_node::progress::{
+    ProgressRecord, RolloverConfig, RolloverOutcome, rollover_or_compact,
+    rollover_or_compact_with_hook,
+};
 use ut_node::rules::{
     USER_RULE_TARGETS, build_session_persona, hash_rules_text, read_current_rules_hash,
     read_managed_rules_text, sync_managed_rules,
@@ -289,5 +292,67 @@ async fn s4_7_max_tokens_forces_new_session_rollover_even_without_usage_update()
         .prompt("continue", PermissionPolicy::AutoAllowAlways)
         .await;
     assert_eq!(out2.text, "continued cleanly");
+    lane.shutdown().await;
+}
+
+#[tokio::test]
+async fn s4_7_rollover_seeds_from_hub_injection_and_fires_handle_replacement_hook() {
+    let tmp = TempDir::new().unwrap();
+    let patch1 = fake(
+        AgentKind::Agy,
+        json!({ "turns": [[ {"usage": {"used": 950, "size": 1000}}, {"chunk": "done"} ]] }),
+    );
+    let patch2 = fake(
+        AgentKind::Agy,
+        json!({ "session_id_seq": true, "turns": [[ {"chunk": "ok"} ]] }),
+    );
+    let inj = Injection {
+        system: "Main".into(),
+        resume_context: Some(
+            "## Progress (v2)\n- Goal: Seeded Goal\n- Done: Step 1\n- Next: Step 2\n- Constraints: None\n"
+                .into(),
+        ),
+    };
+    let seeded = ProgressRecord::from_injection(LaneId("console:main".into()), &inj)
+        .expect("seeded from hub injection");
+    let spec = SessionSpec {
+        cwd: tmp.path().to_path_buf(),
+        mcp_servers: vec![],
+        persona: Some("Main".into()),
+    };
+    let mut lane = Lane::connect(patch1, tmp.path()).await.unwrap();
+    lane.new_session(&spec).await.unwrap();
+    let _ = lane.prompt("go", PermissionPolicy::AutoAllowAlways).await;
+
+    let mut replaced_sid = None;
+    let res = rollover_or_compact_with_hook(
+        &mut lane,
+        &inj,
+        &spec,
+        SessionMode::Widest,
+        None,
+        None,
+        Some(&seeded),
+        RolloverConfig::default(),
+        Some("end_turn"),
+        false,
+        || patch2.clone(),
+        |new_lane| {
+            replaced_sid = Some(new_lane.session_id.clone());
+        },
+    )
+    .await
+    .unwrap();
+    match res {
+        RolloverOutcome::RolledOverToNewSession {
+            new_session_id,
+            injected_persona,
+            ..
+        } => {
+            assert_eq!(replaced_sid.as_deref(), Some(new_session_id.as_str()));
+            assert!(injected_persona.contains("Seeded Goal"));
+        }
+        other => panic!("expected rollover: {other:?}"),
+    }
     lane.shutdown().await;
 }
