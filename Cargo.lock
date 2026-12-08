@@ -6542,12 +6542,17 @@ name = "ut-node"
 version = "0.30.0"
 dependencies = [
  "agent-client-protocol",
+ "base64",
+ "ed25519-dalek",
+ "futures-util",
+ "getrandom 0.4.4",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tracing",
  "tracing-subscriber",

@@ -5,11 +5,13 @@
 pub mod acp;
 #[cfg(unix)]
 pub mod bridge;
+pub mod daemon;
 pub mod fallback;
 pub mod git_ops;
 pub mod oneshot;
 pub mod progress;
 pub mod redact;
+pub mod relay_link;
 pub mod rules;
 pub mod seat;
 pub mod supervisor;
