@@ -1,6 +1,6 @@
 [package]
 name = "ut-node"
-description = "Dual-channel distributed node daemon: built-in ut-pty persistent terminal pool + structured agent adapters + embedded ut-kb."
+description = "UnTread node: ACP adapters (agy, claude-agent-acp, pi), main-agent seat, one-shot light roles, version reporting."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,4 +12,3 @@ workspace = true
 
 [dependencies]
 ut-protocol.workspace = true
-ut-kb.workspace = true

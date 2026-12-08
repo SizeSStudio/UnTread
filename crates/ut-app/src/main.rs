@@ -1,7 +1,7 @@
 fn main() {
     println!(
-        "ut-app v{} (default mode: {:?}) — ready for Wave R0 P-R1 longbridge/nsh wiring",
+        "ut-app v{} (protocol v{}) — S0 skeleton, nsh wiring lands with probe P1",
         env!("CARGO_PKG_VERSION"),
-        ut_app::default_launch_mode()
+        ut_protocol::PROTOCOL_VERSION
     );
 }

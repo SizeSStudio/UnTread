@@ -1,19 +1,9 @@
-//! `ut-client-core`: pure domain logic shared across desktop & mobile (`docs/tech/12-rust-migration.md` Wave R3).
+//! `ut-client`: UI-independent client logic plus platform glue (`docs/tech/12-rust-migration.md` §5.3, §7).
 //!
-//! Kept 100% independent of NSH UI types (`references/rust.md` & Guardrail `G6`) so `cargo test -p ut-client-core`
-//! runs in milliseconds without initializing a window or graphics engine.
+//! No nsh types here, so `cargo test -p ut-client` stays fast; `ut-app` renders on top.
 
 /// Wire protocol version spoken by `ut-client-core`.
 pub const CLIENT_PROTOCOL_VERSION: u32 = ut_protocol::PROTOCOL_VERSION;
-
-/// Workbench layout mode (`DESIGN §触6.1`, `⌘⇧A` toggle).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkbenchMode {
-    /// Default companion conversation + top "等你 N" bar.
-    Calm,
-    /// Multi-pane `<DockArea>` engineering workbench (`<Terminal>`, `<Editor>`, `<DiffView>`, KB, `<WebView>`).
-    Ade,
-}
 
 /// Hub connection target profile (`G10` anti-split-brain: explicit selection, never silent auto-fallback).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,5 +72,43 @@ mod tests {
         let healed = markdown_stream::heal_streaming_fences(half);
         assert!(healed.ends_with("\n```"));
         assert_eq!(markdown_stream::heal_streaming_fences(&healed), healed);
+    }
+}
+
+pub mod platform {
+    //! OS bridges: keystore (`keyring-core` stores), `rfd`, login-shell `$PATH`, tray/hotkey (12 §7).
+
+    /// Keystore backend classification; `PlaintextOrUnavailable` must always be rejected (`DESIGN §底`, `P-R6`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum KeystoreBackend {
+        MacOsKeychain,
+        WindowsDpapi,
+        LinuxSecretService,
+        AndroidHardwareKeystore,
+        PlaintextOrUnavailable,
+    }
+
+    impl KeystoreBackend {
+        /// Hardware or OS-encrypted backends only; plaintext disk fallbacks are strictly forbidden.
+        pub const fn can_hold_device_key(self) -> bool {
+            !matches!(self, Self::PlaintextOrUnavailable)
+        }
+    }
+
+    /// Validates an external URL via `ut_client_core` before handing off to OS browser/handler (`PROTOCOL_VERSION` bound).
+    pub fn can_open_in_os_browser(url: &str) -> bool {
+        ut_protocol::PROTOCOL_VERSION >= 1 && crate::is_safe_external_url(url)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn plaintext_keystore_backend_is_refused() {
+            assert!(!KeystoreBackend::PlaintextOrUnavailable.can_hold_device_key());
+            assert!(KeystoreBackend::MacOsKeychain.can_hold_device_key());
+            assert!(KeystoreBackend::AndroidHardwareKeystore.can_hold_device_key());
+        }
     }
 }

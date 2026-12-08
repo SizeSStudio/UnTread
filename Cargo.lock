@@ -6,13 +6,12 @@ version = 4
 name = "ut-app"
 version = "0.30.0"
 dependencies = [
- "ut-client-core",
- "ut-platform",
+ "ut-client",
  "ut-protocol",
 ]
 
 [[package]]
-name = "ut-client-core"
+name = "ut-client"
 version = "0.30.0"
 dependencies = [
  "ut-protocol",
@@ -22,56 +21,6 @@ dependencies = [
 name = "ut-hub"
 version = "0.30.0"
 dependencies = [
- "ut-hub-db",
- "ut-hub-feishu",
- "ut-hub-lens",
- "ut-hub-runner",
- "ut-kb",
- "ut-protocol",
-]
-
-[[package]]
-name = "ut-hub-db"
-version = "0.30.0"
-dependencies = [
- "ut-protocol",
-]
-
-[[package]]
-name = "ut-hub-feishu"
-version = "0.30.0"
-dependencies = [
- "ut-protocol",
-]
-
-[[package]]
-name = "ut-hub-lens"
-version = "0.30.0"
-dependencies = [
- "ut-protocol",
-]
-
-[[package]]
-name = "ut-hub-runner"
-version = "0.30.0"
-dependencies = [
- "ut-protocol",
-]
-
-[[package]]
-name = "ut-interop-tests"
-version = "0.30.0"
-dependencies = [
- "ut-hub-db",
- "ut-kb",
- "ut-protocol",
- "ut-relay",
-]
-
-[[package]]
-name = "ut-kb"
-version = "0.30.0"
-dependencies = [
  "ut-protocol",
 ]
 
@@ -79,15 +28,6 @@ dependencies = [
 name = "ut-node"
 version = "0.30.0"
 dependencies = [
- "ut-kb",
- "ut-protocol",
-]
-
-[[package]]
-name = "ut-platform"
-version = "0.30.0"
-dependencies = [
- "ut-client-core",
  "ut-protocol",
 ]
 

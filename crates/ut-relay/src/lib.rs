@@ -1,4 +1,4 @@
-//! `ut-relay`: end-to-end encrypted Noise NK ciphertext relay (`docs/tech/06-relay.md`, `12-rust-migration.md`).
+//! `ut-relay`: end-to-end encrypted Noise NK ciphertext relay (`docs/tech/12-rust-migration.md` §1, probe P4).
 //!
 //! Never holds keys, never buffers plaintext, and imports only `ut-protocol`.
 
