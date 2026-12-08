@@ -10,6 +10,7 @@ pub mod frame;
 pub mod mcp;
 pub mod node;
 pub mod noise;
+pub mod relay_deploy;
 
 /// Current `/api/v1` & `/node/v1` wire major version.
 pub const PROTOCOL_VERSION: u32 = 1;

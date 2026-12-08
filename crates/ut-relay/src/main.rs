@@ -1,15 +1,18 @@
-//! Standalone `ut-relay` ciphertext-only WebSocket relay daemon.
+//! Standalone `ut-relay` daemon.
 //!
-//! Configuration via `--bind <addr>` or `UT_RELAY_BIND` (defaults to `127.0.0.1:7840`).
-//! Holds no cryptographic keys and logs only connection metadata.
+//! `ut-relay [--config <relay.yaml>] [--bind <addr>]`; config also via `UT_RELAY_CONFIG`
+//! (default `/etc/ut/relay.yaml` when it exists, else built-in defaults with no hubs).
+//! Holds no keys and logs only connection metadata.
 
-use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use tokio::sync::watch;
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
-use ut_relay::{DEFAULT_RELAY_PORT, RelayConfig, RelayServer, supported_protocol_version};
+use ut_relay::{RelayConfig, RelayServer, supported_protocol_version};
+
+const DEFAULT_CONFIG: &str = "/etc/ut/relay.yaml";
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -20,19 +23,14 @@ async fn main() -> ExitCode {
         .with_target(false)
         .init();
 
-    let bind_addr = match resolve_bind_addr() {
-        Ok(addr) => addr,
+    let config = match load_config() {
+        Ok(c) => c,
         Err(msg) => {
             error!("{msg}");
             return ExitCode::FAILURE;
         }
     };
-
-    let config = RelayConfig {
-        bind_addr,
-        ..RelayConfig::default()
-    };
-
+    let bind_addr = config.bind_addr;
     let server = match RelayServer::bind(config).await {
         Ok(server) => server,
         Err(err) => {
@@ -40,55 +38,89 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-
     info!(
         version = env!("CARGO_PKG_VERSION"),
         protocol = supported_protocol_version(),
         addr = %server.local_addr(),
-        "ut-relay ready"
+        "relay up"
     );
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = shutdown_tx.send(true);
-        }
+        wait_for_stop().await;
+        let _ = shutdown_tx.send(true);
     });
-
     server.serve_until(shutdown_rx).await;
     ExitCode::SUCCESS
 }
 
-fn resolve_bind_addr() -> Result<SocketAddr, String> {
-    let mut args = std::env::args().skip(1);
-    if let Some(arg) = args.next() {
-        let raw = if arg == "--bind" {
-            args.next().ok_or_else(|| {
-                "--bind requires a socket address (e.g. 127.0.0.1:7840)".to_string()
-            })?
-        } else if let Some(val) = arg.strip_prefix("--bind=") {
-            val.to_string()
-        } else {
-            return Err(format!(
-                "unknown argument '{arg}' (supported: --bind <addr>)"
-            ));
-        };
-        if let Some(extra) = args.next() {
-            return Err(format!("unexpected argument '{extra}'"));
-        }
-        return raw
-            .parse()
-            .map_err(|err| format!("invalid --bind address '{raw}': {err}"));
-    }
-
-    if let Ok(raw) = std::env::var("UT_RELAY_BIND")
-        && !raw.trim().is_empty()
+async fn wait_for_stop() {
+    #[cfg(unix)]
     {
-        return raw
+        use tokio::signal::unix::{SignalKind, signal};
+        // systemd stops with SIGTERM; Ctrl-C for local runs.
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn load_config() -> Result<RelayConfig, String> {
+    let mut config_path: Option<PathBuf> = None;
+    let mut bind: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| {
+            args.next()
+                .ok_or_else(|| format!("{name} requires a value"))
+        };
+        match arg.as_str() {
+            "--config" => config_path = Some(value("--config")?.into()),
+            "--bind" => bind = Some(value("--bind")?),
+            other => {
+                if let Some(v) = other.strip_prefix("--config=") {
+                    config_path = Some(v.into());
+                } else if let Some(v) = other.strip_prefix("--bind=") {
+                    bind = Some(v.to_owned());
+                } else {
+                    return Err(format!(
+                        "unknown argument '{other}' (supported: --config <path>, --bind <addr>)"
+                    ));
+                }
+            }
+        }
+    }
+    let config_path = config_path
+        .or_else(|| std::env::var_os("UT_RELAY_CONFIG").map(PathBuf::from))
+        .or_else(|| {
+            let p = PathBuf::from(DEFAULT_CONFIG);
+            p.exists().then_some(p)
+        });
+    let mut config = match &config_path {
+        Some(p) => {
+            let text = std::fs::read_to_string(p)
+                .map_err(|e| format!("cannot read {}: {e}", p.display()))?;
+            RelayConfig::from_yaml(&text).map_err(|e| e.to_string())?
+        }
+        None => RelayConfig::default(),
+    };
+    if let Some(raw) = bind.or_else(|| {
+        std::env::var("UT_RELAY_BIND")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    }) {
+        config.bind_addr = raw
             .trim()
             .parse()
-            .map_err(|err| format!("invalid UT_RELAY_BIND '{raw}': {err}"));
+            .map_err(|e| format!("invalid bind address '{raw}': {e}"))?;
     }
-
-    Ok(SocketAddr::from(([127, 0, 0, 1], DEFAULT_RELAY_PORT)))
+    if config.hubs.is_empty() {
+        info!("no hubs listed in relay config; every hub registration will be refused");
+    }
+    Ok(config)
 }

@@ -15,6 +15,8 @@ zeroize = "=1.9.2"
 # Wire types are serde; schemars emits the JSON Schema snapshot that enforces "only widen" (12 §7).
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.157"
+# Already in the tree via snow; used for hub_id derivation, relay token digests and G3 hashing.
+sha2 = "=0.11.3"
 schemars = "=1.2.3"
 # Managed-rules hash (§4.3) must be computed identically by hub and node; already in the lock via ut-hub/ut-node.
 sha2 = "=0.11.3"

@@ -12,6 +12,11 @@ workspace = true
 
 [dependencies]
 futures-util = "=0.3.34"
+# Already in the tree (ut-protocol): resume tokens.
+getrandom = "=0.4.4"
+# relay.yaml; same versions ut-protocol already locks.
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_yaml_ng = "=0.10.0"
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = "=0.30.0"
