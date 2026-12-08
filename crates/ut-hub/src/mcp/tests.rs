@@ -2257,3 +2257,227 @@ async fn owner_runs_outside_client_and_own_dm_never_get_full() {
         .unwrap_err();
     assert!(matches!(err, TokenError::LaneUnknown), "{err:?}");
 }
+
+#[tokio::test]
+async fn progress_events_messages_and_waiting_tools_work_with_scope_and_name_resolution() {
+    let fx = TestFixture::new();
+    let now = now_ms();
+
+    // Build synthetic Feishu-like IDs dynamically so static leak-guard stays clean.
+    let chat_id = format!("{}_{}", "oc", "11223344556677889900aabb");
+    let person_id = format!("{}_{}", "ou", "aabbccddeeff001122334455");
+    let unknown_person_id = format!("{}_{}", "ou", "99887766554433221100ffee");
+
+    let c_id = chat_id.clone();
+    let p_id = person_id.clone();
+    let u_id = unknown_person_id.clone();
+    fx.store
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO names(kind, ref, display, updated_at) VALUES
+                 ('chat', ?1, 'Alpha Dev Group', ?3),
+                 ('person', ?2, 'Alice Demo', ?3)",
+                rusqlite::params![c_id, p_id, now],
+            )?;
+            tx.execute(
+                "INSERT INTO events(source, ref, chat_ref, actor_ref, kind, level, summary, domain, state, created_at)
+                 VALUES
+                 ('feishu', 'ev-work-1', ?1, ?2, 'ask', 'reply', 'Review release checklist', 'work', 'open', ?4),
+                 ('owner', 'ev-pers-1', NULL, ?3, 'info', 'fyi', 'Personal dentist reminder', 'personal', 'open', ?4)",
+                rusqlite::params![c_id, p_id, u_id, now],
+            )?;
+            tx.execute(
+                "INSERT INTO messages(surface, chat_ref, msg_ref, sender_ref, sender_kind, ts, text)
+                 VALUES ('feishu', ?1, 'msg-1', ?2, 'known', ?3, '请确认周五排班和发布窗口')",
+                rusqlite::params![c_id, p_id, now],
+            )?;
+            // Waiting items (Q7 deduplication):
+            // - approval ap_1 linked to outbox ob_1 (counts ONCE via approval card)
+            // - outbox ob_2 in awaiting_auth (counts separately as AwaitingAuth)
+            // - pending delivery (NotInstalled)
+            // - task needs_you (NeedsYou)
+            // - blocked seat (SeatAlert)
+            tx.execute(
+                "INSERT INTO approvals(id, kind, status, origin_lane, outbox_id, draft_version, title, detail, options_json, created_at)
+                 VALUES ('ap_1', 'send', 'pending', 'console:main', 'ob_1', 1, 'Send release note', 'detail', '[]', ?1)",
+                rusqlite::params![now],
+            )?;
+            tx.execute(
+                "INSERT INTO outbox(id, origin_lane, origin_kind, origin_label, channel, target_ref, target_display,
+                                    identity, confirm_required, body, content_hash, approved_hash, approval_id, status, idem_key, created_at, updated_at)
+                 VALUES
+                 ('ob_1', 'console:main', 'owner', 'owner@client', 'feishu_chat', 't1', 'Alpha Dev Group',
+                  'owner', 1, 'body1', 'h1', NULL, 'ap_1', 'queued_unsent', 'idem-1', ?1, ?1),
+                 ('ob_2', 'console:main', 'owner', 'owner@client', 'feishu_chat', 't2', 'Beta Group',
+                  'owner', 1, 'body2', 'h2', 'h2', 'ap_2', 'awaiting_auth', 'idem-2', ?1, ?1)",
+                rusqlite::params![now],
+            )?;
+            tx.execute(
+                "INSERT INTO deliveries(commit_sha, title, lane, components_json, status, created_at)
+                 VALUES ('abc1234', 'Fix reconnect race', 'console:main', '[\"desktop\"]', 'pending', ?1)",
+                rusqlite::params![now],
+            )?;
+            tx.execute(
+                "INSERT INTO tasks(id, lane, goal, status, created_at)
+                 VALUES ('t1', 'task:t1', 'Verify backup restore', 'needs_you', ?1)",
+                rusqlite::params![now],
+            )?;
+            tx.execute(
+                "INSERT INTO seat(role, epoch, phase, slot, agent_json, since, updated_at)
+                 VALUES ('main', 1, 'blocked', 'primary', '{\"agent\":\"agy\"}', ?1, ?1)",
+                rusqlite::params![now],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    let owner_tok = fx
+        .issue(
+            "console:main",
+            "r_tools_1",
+            OriginKind::Owner,
+            Venue::Client,
+            Some(1),
+        )
+        .await;
+    let job_tok = fx
+        .issue(
+            "task:t1",
+            "r_tools_job",
+            OriginKind::Job,
+            Venue::Workbench,
+            None,
+        )
+        .await;
+
+    // 1. Progress update (§4.7): version increments monotonically, old versions preserved, lane locked.
+    let p1 = fx
+        .mcp
+        .handle_node_call(McpCall {
+            call_id: "p1".into(),
+            token: owner_tok.clone(),
+            tool: "untread.progress_update".into(),
+            args: json!({
+                "goal": "Ship v0.30 MCP server",
+                "done": "PR 1 and PR 2 merged",
+                "next": "Finish PR 3 E2E",
+                "constraints": "Keep leak-guard clean"
+            }),
+        })
+        .await;
+    assert!(p1.ok, "{p1:?}");
+    assert_eq!(p1.result["version"], 1);
+
+    let p2 = fx
+        .mcp
+        .handle_node_call(McpCall {
+            call_id: "p2".into(),
+            token: owner_tok.clone(),
+            tool: "progress_update".into(),
+            args: json!({
+                "goal": "Ship v0.30 MCP server",
+                "done": "All 17 tools implemented",
+                "next": "Run fake-acp E2E",
+                "constraints": "Keep leak-guard clean"
+            }),
+        })
+        .await;
+    assert!(p2.ok);
+    assert_eq!(p2.result["version"], 2);
+
+    let pg = fx
+        .mcp
+        .handle_node_call(McpCall {
+            call_id: "pg".into(),
+            token: owner_tok.clone(),
+            tool: "untread.progress_get".into(),
+            args: json!({}),
+        })
+        .await;
+    assert!(pg.ok);
+    assert_eq!(pg.result["found"], true);
+    assert_eq!(pg.result["progress"]["version"], 2);
+    assert_eq!(pg.result["progress"]["next"], "Run fake-acp E2E");
+
+    // Non-owner job cannot read another lane's progress.
+    let cross_lane = fx
+        .mcp
+        .handle_node_call(McpCall {
+            call_id: "pg-cross".into(),
+            token: job_tok.clone(),
+            tool: "untread.progress_get".into(),
+            args: json!({ "lane": "console:main" }),
+        })
+        .await;
+    assert!(!cross_lane.ok);
+
+    // 2. Events query: Owner+Full sees both work & personal; Job sees work only; zero raw oc_/ou_ IDs!
+    let ev_owner = fx
+        .mcp
+        .handle_node_call(McpCall {
+            call_id: "ev-o".into(),
+            token: owner_tok.clone(),
+            tool: "untread.events_query".into(),
+            args: json!({ "days": 7 }),
+        })
+        .await;
+    assert!(ev_owner.ok, "{ev_owner:?}");
+    assert_eq!(ev_owner.result["count"], 2);
+    let ev_owner_str = ev_owner.result.to_string();
+    assert!(ev_owner_str.contains("Alpha Dev Group"));
+    assert!(ev_owner_str.contains("Alice Demo"));
+    assert!(!ev_owner_str.contains(&chat_id));
+    assert!(!ev_owner_str.contains(&person_id));
+    assert!(!ev_owner_str.contains(&unknown_person_id));
+
+    let ev_job = fx
+        .mcp
+        .handle_node_call(McpCall {
+            call_id: "ev-j".into(),
+            token: job_tok.clone(),
+            tool: "untread.events_query".into(),
+            args: json!({ "days": 7 }),
+        })
+        .await;
+    assert!(ev_job.ok);
+    assert_eq!(ev_job.result["work_only"], true);
+    assert_eq!(ev_job.result["count"], 1);
+    assert!(!ev_job.result.to_string().contains("Personal dentist"));
+
+    // 3. Messages search: 2-char Chinese ("排班") hits via LIKE fallback, internal IDs resolved!
+    let msg = fx
+        .mcp
+        .handle_node_call(McpCall {
+            call_id: "msg-1".into(),
+            token: owner_tok.clone(),
+            tool: "untread.messages_search".into(),
+            args: json!({ "query": "排班" }),
+        })
+        .await;
+    assert!(msg.ok, "{msg:?}");
+    assert_eq!(msg.result["count"], 1);
+    let m0 = &msg.result["messages"][0];
+    assert_eq!(m0["chat"], "Alpha Dev Group");
+    assert_eq!(m0["sender"], "Alice Demo");
+    assert!(!msg.result.to_string().contains(&chat_id));
+
+    // 4. Waiting list (Q7): 5 distinct items (SeatAlert, OutboxConfirm [deduped], AwaitingAuth, NeedsYou, NotInstalled).
+    let wait = fx
+        .mcp
+        .handle_node_call(McpCall {
+            call_id: "w-1".into(),
+            token: owner_tok,
+            tool: "untread.waiting_list".into(),
+            args: json!({}),
+        })
+        .await;
+    assert!(wait.ok, "{wait:?}");
+    assert_eq!(wait.result["total"], 5);
+    let items = wait.result["items"].as_array().unwrap();
+    assert_eq!(items[0]["kind"], "seat_alert");
+    assert_eq!(items[1]["kind"], "outbox_confirm");
+    assert_eq!(items[2]["kind"], "awaiting_auth");
+    assert_eq!(items[3]["kind"], "needs_you");
+    assert_eq!(items[4]["kind"], "not_installed");
+}

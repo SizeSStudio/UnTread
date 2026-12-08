@@ -7,6 +7,7 @@ pub mod policy;
 pub mod redact;
 pub mod server;
 pub mod token;
+mod tools;
 
 #[cfg(test)]
 pub(crate) mod tests;
