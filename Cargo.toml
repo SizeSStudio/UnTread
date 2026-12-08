@@ -3,17 +3,10 @@ resolver = "3"
 members = [
     "crates/ut-protocol",
     "crates/ut-relay",
-    "crates/ut-kb",
-    "crates/ut-hub-db",
-    "crates/ut-hub-runner",
-    "crates/ut-hub-feishu",
-    "crates/ut-hub-lens",
     "crates/ut-hub",
     "crates/ut-node",
-    "crates/ut-client-core",
-    "crates/ut-platform",
+    "crates/ut-client",
     "crates/ut-app",
-    "crates/ut-interop-tests",
 ]
 
 [workspace.package]
@@ -33,14 +26,7 @@ todo = "warn"
 
 [workspace.dependencies]
 ut-protocol = { path = "crates/ut-protocol" }
-ut-relay = { path = "crates/ut-relay" }
-ut-kb = { path = "crates/ut-kb" }
-ut-hub-db = { path = "crates/ut-hub-db" }
-ut-hub-runner = { path = "crates/ut-hub-runner" }
-ut-hub-feishu = { path = "crates/ut-hub-feishu" }
-ut-hub-lens = { path = "crates/ut-hub-lens" }
-ut-client-core = { path = "crates/ut-client-core" }
-ut-platform = { path = "crates/ut-platform" }
+ut-client = { path = "crates/ut-client" }
 
 # Guardrail G6: optimize third-party dependencies in dev builds so pure-Rust NSH UI
 # and SQLite/crypto stay fast while keeping workspace crates at opt-level = 0 for <2s incremental builds.

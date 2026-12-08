@@ -1,6 +1,6 @@
 [package]
 name = "ut-app"
-description = "Unified pure-Rust native client built on longbridge/nsh (--template rust, zero QuickJS VM; Calm <-> ADE DockArea workbench)."
+description = "UnTread native client on longbridge/nsh (desktop first, Android in S2)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,5 +12,4 @@ workspace = true
 
 [dependencies]
 ut-protocol.workspace = true
-ut-client-core.workspace = true
-ut-platform.workspace = true
+ut-client.workspace = true

@@ -1,6 +1,6 @@
 [package]
-name = "ut-hub-feishu"
-description = "Native Rust Feishu Protobuf WS client (pbbp2.Frame), CardKit rate-limited streamer, and redacting lark-cli wrapper."
+name = "ut-client"
+description = "UI-independent client state, waiting aggregation, streaming Markdown healing, and platform glue."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
