@@ -2,6 +2,21 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 方向与技术栈重构：全栈纯 Rust + `longbridge/nsh` 统一原生客户端、Calm ↔ ADE 双态精炼与十大工程护栏（2026-12-08）
+更新 `DESIGN.md`、§办1.1（`01-do.md`）、§触6.1–6.3 / §触6.8–6.10（`08-client.md`）、§底1.3（`09-base.md`）、§附1 / §附4（`99-appendix.md`）、`tech/README.md`、`tech/log.md`、`CLAUDE.md`，并新增总规约 `docs/tech/12-rust-migration.md`（独立重构集成分支 `refactor/rust-v030`）：
+- **缘由**：现网并存 Node/Electron/React/Expo/Python 多套运行时，桌面内存与多端维护成本高，模型对话层耦合 Anthropic 协议假设，且早期沿袭自公网 Web / Electron DOM 时代的双协议 XSS 暂存与外链强弹窗仪式限制了日常 ADE 协同灵活度。
+- **全栈纯 Rust 13-Crate 拓扑与原地数据兼容**：
+  - 根 `Cargo.toml` 统一纳管 `crates/ut-{protocol,relay,kb,hub-db,hub-runner,hub-feishu,hub-lens,hub,node,client-core,platform,app,interop-tests}`，由 Cargo 编译期硬约束依赖边界（`ut-hub` 仅经 `readonly` feature 访问 `ut-kb`）；原地打开现网 `sbot.db`（`PRAGMA user_version = 9`）与 `kb.db`，采用 **1 写线程 Actor（`BEGIN IMMEDIATE`）+ N 只读池（`query_only = ON`）** 防多线程 `SQLITE_BUSY` 死锁，零数据重建。
+  - `ut-kb` 拔掉外部 `node .mjs` 与 `python3` 运行时尾巴（4 个内置在线源与 HTML/Office/PDF 提取全部纯 Rust 内置）；`ut-hub-lens` 以纯 Rust 生成确定性 SVG + `resvg` PNG 统一服务器飞书卡与多端命盘/五环渲染。
+- **统一原生客户端（`longbridge/nsh` 纯 Rust 模式，零 QuickJS VM）与用户拍板精炼（D14 修订）**：
+  - 一套纯 Rust 代码直出 macOS / Windows / Linux 原生窗口与 Android（`embed-android` 薄壳嵌 `nsh.aar`，保原 `applicationId` 与签名无缝覆盖升级，承接系统「分享到 UnTread」`ACTION_SEND`、FCM、Keystore、Health Connect 与 `onTrimMemory`）。
+  - **Calm 陪伴态 ↔ ADE 工程态**（`⌘⇧A`）：基于 `<DockArea>` 自由分屏停靠主对话、`<Terminal>`、`<Editor>`、`<DiffView>`、知识库 3 栏工作台与 `<WebView>` 制品预览；`ut-platform` 以原生 `rfd` 选目录拿真实路径。
+  - **我亲自拍板放开的旧包袱**：纯 Rust 主壳无 HTML DOM 与 JS 引擎，主壳 `<TextView>` 正常渲染富文本/图片/公式/代码块，制品统一在无密钥桥的 `<WebView>` 中预览（默认联网），撤除 `ut-artifact://` 双协议暂存、逐件切离线 CSP、27 样本 `--selftest` 及常规 `https://` 外链每次弹窗确认；Linux `sbot-w`/`bwrap`/`iptables` 退为纯可选运维项。**三条真底线（L2 外发审批卡、密钥只写不读与硬件/OS 密钥库、`self/` 与个人域严格隔离 §读5.1）丝毫不松**。
+- **`ut-node` 双通道（否掉 `herdr-core` 硬依赖）与 Alma 实战吸收**：
+  - 一手尽调确认 `herdr` 分裂为停更 TUI 与 `0.1.23` 早期 `herdr-core`（协议断代且含活跃掉端/句柄泄漏/屏抓误报缺陷），定由 `ut-node` 内置 **通道 A `ut-pty` 持久终端池（`portable-pty` + OSC 7501）** + **通道 B 结构化适配器（`agy acp` / Claude CLI或ACP / Codex / Pi / ACP）**。
+  - 吸收 Alma 6 项核心能力（`Project→主线程→子任务` 折叠树、多目录 Workspace 与代码行号智能链接路由、MCP 三档压缩 + Active Image Manager 批量淘汰保 Prefix Cache、单端点多 Key 故障轮转、按 Tab 显式授权 Chrome Browser Relay、带溯源的 Skill 提炼）及 `INV-A1`–`INV-A6` 六条首日防坑不变量。
+  - 线上部署禁止 VPS 现场编译 Rust，统一改为 CI 预编译签名单二进制 + `ut-deploy` 秒级原子切换与 15s 健康回滚；客户端按 `hub_id` 隔离本机/云端缓存防脑裂。
+
 ### 轻量 Project 容器模型与线程/任务自动继承（#307，PD-08 M1，2026-12-07）
 更新 `docs/tech/04-schema.md`、协议层（`protocol/api/projects.ts`、纯加法扩展）与共享客户端层：
 - **缘由**：自动分拣产生的零碎 `matters` 与用户长期经营的 Project 工作区职责冲突，导致多线程与多 Agent 后台任务找不到归属项目。

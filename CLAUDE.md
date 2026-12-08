@@ -1,26 +1,31 @@
-# SStudioBot：给在这个仓库里干活的 agent
+# SStudioBot / UnTread：给在这个仓库里干活的 agent
 
 设计在 `docs/DESIGN.md`（索引和术语表；版本变更在 `docs/design/changelog.md`），正文按骨架分层拆在 `docs/design/`，进度和里程碑在 `docs/progress.md`；编号带层前缀（`DESIGN §触6.6` 这类，层见索引），旧的纯数字号（v0.26 之前）查 `docs/design/renumber-v026.md`。改行为之前先读对应章节；设计变了，在同一个 PR 里把对应文件、索引和变更记录一起改。
 
+> **当前活跃重构主线（v0.30 全栈纯 Rust + `longbridge/nsh`，分支 `refactor/rust-v030`）**：
+> - **必读施工圣经**：动手写任何 Rust 代码前，**必须先读 [`docs/tech/12-rust-migration.md`](docs/tech/12-rust-migration.md)**（含 13-Crate 职责、否决 `herdr-core` 硬绑定而采用内置 `ut-pty` + 结构化适配器双通道、Alma 吸收项、**十大强制工程护栏 `G1`–`G10`**、TLA+ 不变量映射与多 Agent 并行波次矩阵）以及 [`docs/tech/log.md`](docs/tech/log.md) 顶部断点。
+> - **分支隔离铁律**：R0–R6 施工期间，所有子波次 / Issue 分支一律基于 **`refactor/rust-v030`** 拉取，PR 目标分支一律指定 **`--base refactor/rust-v030`**，**严禁在 R7 切换前把未完波次直接合进 `main`**（`main` 连着线上 `sbot-deploy.timer`）。
+
 ## 代码
 
-- Node ≥ 24 直接跑 `.ts`（type stripping），没有构建步骤。只能写可擦除的 TypeScript：不用 `enum`、带运行时代码的 `namespace`、构造函数参数属性、`import x =`。相对 import 带 `.ts` 后缀。
-- 存储是 `node:sqlite`。
-- `core/` 不引前端框架、不加构建。旧控制台 `core/console/` 仍是原生 ES modules，只维护，不再加新页面，等 `clients/` 替换（DESIGN §触6）。
-- `clients/` 可以用框架和构建：依赖尽量少、锁版本、`npm ci --ignore-scripts`；构建只在 CI 和本机，不在服务器上跑；产物里不嵌实例地址。
-- 整体重写在新目录 `protocol/`、`hub/`、`node/`、`relay/`、`clients/`（`docs/tech/`）；`core/` 冻结，只修线上故障，W7 切换后删。
-- 依赖方向：`hub/`、`node/`、`relay/`、`clients/` 只 import `protocol/`，彼此不 import；`relay/` 只 import `protocol/envelope.ts`；`core/` 和新目录互不 import（`scripts/import-check.ts` 查）。`/api/v1`、`/node/v1` 内协议只做加法（`scripts/protocol-check.ts` 查）。
-- 客户端主壳（`ut-app://`）把 agent 输出、消息、邮件、diff 都当不可信内容：不渲染原始 HTML，不加载远程资源。仅有的两项我拍板放开（2026-12-06）：① 桌面端 agent 产出的 HTML 制品与内嵌生成式 Widget 仅在无 `preload`、无 IPC、跨源隔离的 `ut-artifact://` 沙箱 iframe 中渲染（默认联网、可按件切离线 CSP，DESIGN §触6.3 D14）；② 安卓上我点开的 HTML 文件在单独一页的 WebView 中打开（无 JS 桥、无文件访问、按文件隔离源，见 design/08 §触6.4「看文件」）。
+- **v0.30 纯 Rust 主栈（根 `Cargo.toml` + `crates/ut-*` 13 个 Crate，Rust `edition = "2024"`）**：
+  - 存储：`rusqlite`（强制 `bundled` + FTS5），原地兼容现网 `sbot.db`（`PRAGMA user_version = 9`，直接 `include_str!` `hub/src/db/v1.sql`–`v9.sql`，不复制第二份 SQL）与 `kb.db`；必须遵循 **1 写线程 Actor（`BEGIN IMMEDIATE`）+ N 只读池（`query_only = ON`）** 防多线程 `SQLITE_BUSY`（护栏 `G3`）。
+  - 客户端：基于 [`longbridge/nsh`](https://github.com/longbridge/nsh) **纯 Rust 模式（`--template rust`，零 QuickJS VM）** 构建 `crates/{ut-client-core,ut-platform,ut-app}`，锁死经验证的 `nsh` 版本/SHA；桌面选目录走 `ut-platform` 的 `rfd`，Android 走官方 `embed-android` 薄壳保同 `applicationId` 与硬件 Keystore 无缝升级（护栏 `G5`–`G8`）。
+  - 编译期依赖边界：`ut-protocol` 零本仓依赖；`ut-relay`、`ut-kb`、`ut-hub-{db,runner,feishu,lens}`、`ut-client-core` 只依赖 `ut-protocol`；`ut-hub` 仅通过 `readonly` feature 依赖 `ut-kb`；`ut-node` 依赖 `ut-protocol` 与 `ut-kb`；`ut-app` 只依赖 `ut-protocol`、`ut-client-core`、`ut-platform`。`/api/v1`、`/node/v1` 协议只做加法（`ut-protocol` `schemars` 对齐 `protocol/snapshot.json`）。
+  - 客户端内容与制品（2026-12-08 我拍板精炼，DESIGN §触6.3 D14 / §触6.8）：纯 Rust NSH 主壳无 HTML DOM 与 JS 引擎，主壳 `<TextView>` 正常渲染富文本与图片；HTML/Widget/Mermaid/PDF 制品统一在**不挂任何密钥签名桥与宿主 FS 桥**的原生 `<WebView>` 中预览（默认联网）；常规 `https://` 外链直接打开（仅拦截 `javascript:`/非授权 `file:` 等危险伪协议）。
+- **迁移期共存的旧 TS 目录（`protocol/`、`hub/`、`node/`、`relay/`、`kb/`、`clients/`）与冻结的 `core/`**：在 R7 正式切换删除前保持可跑绿、不被破坏；如维护 TS 文件，仍遵守 Node ≥ 24 可擦除 TypeScript（无 `enum`、相对 import 带 `.ts`）与 `scripts/import-check.ts`。
 - 注释写“为什么”，简短。
 
 ## 流程
 
-- 每个改动一个分支、一个 PR，不直接推 `main`（受保护），squash 合并。
-- PR 描述写清楚动了什么、怎么验证的。动到闸门、审批、鉴权、设备配对和权限、控制台入口、LLM 代理、worker 沙箱或 `deploy/worker/` 的，在描述开头单独标出来。
-- Claude 开的 PR：CI 过了、相关冒烟测试过了，可以自己合并并部署。SStudioBot 自己开的 PR 一律等用户合并。
-- 检查：`bash scripts/leak-guard.sh`；`node --check <file>`。冒烟测试在服务器上跑，每次用一个新的一次性 home（`core/test/vps-test-home.sh` 顶部有用法）；端口 7829–7831 可以并行；不要删 testhomes。
-- 上线：合并到 `main` 后几分钟内服务器自己部署（`sbot-deploy.timer`），想马上上线就 `bash scripts/deploy.sh`，回滚用 `--ref <sha>`。核心起不来会自动退回上一个版本，管理群会收到通知。只有 `core/` 会自动上线；`deploy/` 下的东西（unit、沙箱、`sbot-deploy` 本身）合并后要手动在服务器上跑对应的 `install.sh`，PR 描述里写明。`clients/` 单独发布，不随核心上线（DESIGN §触6.2）；`sbot-deploy` 只在 `core/` 的树变了时才切换、重启（#32，已装），只动 `clients/`、`hub/` 这些的合并不碰线上核心。
-- 加工作相关的能力时，客户端必须够得着；飞书是渠道，按它能接的接（DESIGN §触6.6）。生活、`self/`、命盘这类进控制台和用户的飞书私聊，不进群和工作台（DESIGN §读5.1）。
+- 每个改动一个分支（独立 `.ut-work/issue-<N>` worktree）、一个 PR；v0.30 重构波次 PR 一律提向 **`--base refactor/rust-v030`**，squash 合并；不直接裸推集成分支或受保护的 `main`。
+- PR 描述写清楚动了什么、对应 `12-rust-migration.md` 哪一波/哪条护栏、怎么验证的。动到闸门、审批、鉴权、设备配对和权限、控制台入口、LLM 代理、worker 沙箱或 `deploy/` 的，在描述开头单独标出来并等用户合并。
+- Claude / 本地调度官审合的 PR：非 D 级且门禁全绿可按波次合入 `refactor/rust-v030`。SStudioBot 自己开的 PR 及涉及 D 级或最终合回 `main`（R7）的 PR 一律等用户合并。
+- 检查门禁：
+  - Rust：`cargo check --workspace --all-targets`、`cargo test --workspace`、`cargo clippy --workspace --all-targets -- -D warnings`；
+  - 仓库铁律：`bash scripts/leak-guard.sh`、`bash scripts/check-migrations-frozen.sh`；若触碰协议或 TS 共存代码，同跑 `npm run protocol-check`、`npm run import-check`、`npm test`。
+- 上线：**线上 VPS 严禁现场跑 `cargo build`（护栏 `G1`）**。R7 切换后由 GitHub Actions 产出带 `SHA256SUMS` 与 Ed25519 签名的预编译单二进制，`ut-deploy` 下载验签、1s 原子切换软链、15s 健康不过秒级回滚。`clients/`（`ut-app`）单独打原生包发布，不随核心自动上线。
+- 加工作相关的能力时，客户端必须够得着；飞书是渠道，按它能接的接（DESIGN §触6.6）。生活、`self/`、命盘这类进客户端和用户的飞书私聊，不进群、作战室和工作台（DESIGN §读5.1）。
 
 ## 底线
 

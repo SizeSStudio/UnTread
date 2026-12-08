@@ -126,6 +126,7 @@ always-on agent 并不是一直在跑。它大部分时间在睡觉，被事件�
 - 只自动上线 `core/`。unit、`sbot-deploy` 本身、worker 沙箱这些 root 级的东西，改了要手动跑对应的 `install.sh`。
 - 打磨期合并即上线。稳定以后改成跟一个 release 分支（`/etc/sbot/deploy.env` 里设 `SBOT_DEPLOY_BRANCH`），或者关掉 timer 手动发。
 - 这套自动上线是 Linux 主上的可选件。主在 Mac 或 Windows 上时手动更新（§办3.1）。
+- **v0.30 全栈 Rust 部署升级（2026-12-08，`tech/12-rust-migration.md` G1）**：R7 切入纯 Rust `ut-hub` / `ut-relay` / `ut-node` 后，**线上 VPS 严禁现场运行 `cargo build`**（避免吃满 4+ GB 内存冲击甚至 OOM 杀死在跑的主进程）。编译统一在 GitHub Actions 完成，产出带 `SHA256SUMS` 与 Ed25519 发布签名的单二进制包；`ut-deploy` 只下载对应提交的预编译产物、验签、1 秒原子切换 `current` 软链并执行 15 秒存活检查（失败秒级回滚并写 `ROLLBACK_FROM`），彻底淘汰服务器上的 `/opt/node` 与 `npm ci`。`sbot-w` / `bwrap` / `iptables` 沙箱保持为纯可选 Linux 运维增强件，不耦合主路径。
 
 ### 底1.4 什么是核心，什么是插件
 **事（matter，§读3.1）是组织记录的轴，不是目的**（v0.24 改，原文是"人来找它，最后都是为了一件事"）。目的是 §0：陪我修自己、离苦得乐；办事是基本功，也是读懂我最真实的窗口。消息、审批、任务、看法、复盘都往一件事上挂，回头顺着一件事就能看到它从哪来、走到哪了、我在里面做了什么。生活里没起成事的部分，照样在时间线（§读5.3）和因缘（§读4）里。

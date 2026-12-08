@@ -1,39 +1,39 @@
-## 触6 客户端：App、对话、设备（v0.26 第 6 批，2026-11-27）
+## 触6 客户端：App、对话、设备与 ADE 工作台（v0.26 第 6 批；v0.30 全栈 Rust + NSH 重构修订，2026-12-08）
 
-> **状态：只有设计，没有实现。** §触5 是现在跑着的旧控制台；P5 替换完成之前两者并存，§触5 的规则继续有效。
->
-> v0.26 第 6 批按 §0 重做了页面和选型（§触6.1、§触6.3）。事件流、飞书清单这些工程部分保留，只对齐前几批：主和节点（§办3）、不设并发上限、预算只告警、学到的摆进看（§进3.2）。
->
-> 第 7 批（2026-11-27）重做了连接和设备：端到端加密中继、配对过的设备和我同权、不过期；飞书当一个渠道（§触6.6、§触6.7、§触6.10）。
+> **v0.30 架构升级与精炼（2026-12-08 我定，总规约见 `docs/tech/12-rust-migration.md`）**：
+> 1. **一套纯 Rust 原生客户端统一多端**：淘汰 Electron（`clients/desktop` + `clients/web`）与 Expo/RN（`clients/app`）双栈分裂，统一采用 **[`longbridge/nsh`](https://github.com/longbridge/nsh) 纯 Rust 模式（`--template rust`，零 QuickJS VM）** 构建 `crates/{ut-client-core,ut-platform,ut-app}`，一套代码直编 macOS（AppKit）、Windows（Win32）、Linux（GTK4）与 Android（官方 `embed-android` 极薄 Kotlin 壳 + 100% 纯 Rust `nsh.aar` UI，保持原 `applicationId` 与签名无缝覆盖升级并承接系统「分享到 UnTread」/FCM/Keystore/Health Connect）。
+> 2. **Calm 陪伴态 ↔ ADE 工程态双态融合**：打开默认仍是干净的 Calm 陪伴对话与顶条「等你 N」；按 `⌘⇧A`（或点侧栏工程切换）无缝展开基于 NSH `<DockArea>` 的自由分屏 ADE 工作台——左侧按 `Project → 主线程 → 可折叠子任务` 组织（支持多目录 Workspace 与智能链接路由），主画布可自由停靠组合主对话、原生 `<Terminal>`（直连 `ut-node` 的 `ut-pty` 持久终端池）、代码 `<Editor>`、`<DiffView>`、联邦知识库 3 栏工作台、`<WebView>` 制品实时预览与纯 Rust SVG+`resvg` 命盘/五环卡片；手机端自动收敛为 4 Tab + 侧滑项目/Agent 抽屉，同样可批卡、看文件与发终端指令（默认只平移缩放不强压桌面 PTY 列宽）。
+> 3. **卸下旧 Web/DOM 时代的过度防御包袱（我亲自拍板的 D 级修订）**：纯 Rust 原生 App 主壳**没有 HTML DOM、没有 JS 执行引擎，天然不存在主壳 Web XSS 攻击面**。因此：① 主壳 `<TextView>`（前置 `ut-client-core::markdown_stream` 流式闭合与 CJK 粗体归一化）直接渲染富文本、图片、表格、KaTeX 公式与代码块；② HTML/React/Mermaid/SVG/PDF 制品统一在能力隔离的原生 `<WebView>` 面板中实时预览（默认联网，不挂载任何密钥签名或宿主文件系统桥），**废除 `ut-app://` + `ut-artifact://` 双协议暂存、逐件切离线 CSP 与 27 样本 `--selftest` 门禁**；③ **取消常规 `https://` 外链每次弹窗二次确认**（仅拦截 `javascript:` / 非授权 `file:` 等危险伪协议）。
+> 4. **三条底线与防脑裂硬规矩照旧**：对外以我名义发信一律走 L2 审批卡；设备私钥只存系统硬件/OS 密钥库（拒明文后端）；`self/`、命盘、身体严格隔离出飞书群、工作台、作战室与他人会话（§读5.1）；客户端本地缓存按 `hub_id` 严格分桶，本机自托管 Hub 与云端 VPS Hub 显式切换、断网绝不静默回退防脑裂。
 
 ### 触6.1 方向
 
 我定的：
 
 1. **客户端是全集**。飞书是一个渠道，按它能接的接，最要紧的是从它收信息（2026-11-27，§触6.6）。生活、`self/`、复盘、命盘、身体：客户端和我的飞书私聊里可以整份看；工作台和管理群只提一两句，不贴全文；他人会话看不到（§读5.1）。
-2. **客户端是 App，不做网页端**（2026-11-27）。主只做 server（API + 事件流），不托管客户端。手机是安卓，桌面是 Mac、Windows（§触6.3）。
+2. **客户端是 App，不做网页端**（2026-11-27）。主只做 server（API + 事件流），不托管客户端。手机是安卓，桌面是 Mac、Windows、Linux（v0.30 起统一为纯 Rust `ut-app`，§触6.3）。
 3. **客户端在哪都能直接和主 agent 对话、驱动它**，Mac 和手机一样：经端到端加密的中继连主，不靠 tailnet；配对过的设备和我同权，不过期，在主上删（2026-11-27，§触6.7）。
 4. **打开就是和它的对话**（2026-11-27）：
    - 一条一直在的主对话，像飞书私聊那样接着说，不按天断（靠压缩，§触6.5）。
    - 要我动的（审批、看一眼、等我答的）收成顶上一条「等你 N」，点开就地批、答、暂缓（§触1.1）；没有就不显示。
-     「等你 N」只有一个数（2026-12-05）：待批的卡（发消息、方案、看一眼、问我等）、外发异常（批了但没发出去：发送失败、通道未接、等授权、回执不明，我收起的不算）、任务等我（中断、久无输出，或卡不在手上的提问）、事等我回（等我或双方等，已有卡、或父事已在列的不重复算）。对话页顶部条、办事 › 等你点头、侧栏角标、Dock 角标都用这一个数（`clients/web/src/lib/waiting.ts`）；已批准正在发出的卡在条里看得到，不计数。条点开全部列出、可滚动，不截断；办事 › 等你点头在卡下面列出任务和事。卡能用键盘连续处理：选中卡片后 A 批准这一张、R 拒绝（写原因，回车确认）、J / K 下一张 / 上一张，批完焦点落到下一张；只在卡片本身有焦点时生效，在草稿、原因、回答里打字不触发；一卡一批，不批量。
+     「等你 N」只有一个数（2026-12-05）：待批的卡（发消息、方案、看一眼、问我等）、外发异常（批了但没发出去：发送失败、通道未接、等授权、回执不明，我收起的不算）、任务等我（中断、久无输出，或卡不在手上的提问；v0.30 硬规则：只认结构化协议与 OSC 7501 明确等待事件，绝不靠爬 PTY 屏幕字符猜问号）、事等我回（等我或双方等，已有卡、或父事已在列的不重复算）。对话页顶部条、办事 › 等你点头、侧栏角标、Dock/菜单栏角标都用这一个数；已批准正在发出的卡在条里看得到，不计数。条点开全部列出、可滚动，不截断；办事 › 等你点头在卡下面列出任务和事。卡能用键盘连续处理：选中卡片后 A 批准这一张、R 拒绝（写原因，回车确认）、J / K 下一张 / 上一张，批完焦点落到下一张；只在卡片本身有焦点时生效，在草稿、原因、回答里打字不触发；一卡一批，不批量。
    - 早上它在对话里发一条「今天」：今天的会、一句留意；完整早报、今日一卦、待整理折在里面。
    - 工具调用收成一行「查了 3 处」，点开再看。别的不上首页，在下面的分区里，或者问它。
-5. **分区按五环，加对话**（2026-11-27，§0.8）：
+5. **分区按五环，加对话（支持 `⌘⇧A` 展开 ADE 自由分屏）**（2026-11-27，§0.8；2026-12-08 v0.30 升级）：
 
 | 区 | 放什么 |
 |---|---|
-| 对话 | 主对话（含上下文占用条与 `/compact`）；按事、按任务、按专项幕僚开的 thread；工作域协同作战室（War Rooms，v0.27，§办1.6）；对话内嵌生成式 Widget 与 HTML 制品预览；飞书私聊的镜像（先只读，D9） |
-| 办 | 等你、事（列表 + `board_stage` 看板，含先搁着的苦事，§寸5）、任务（进度、结果、diff、看板与 Plan DAG 依赖图，§办3.4）、提醒、收件、建议。任务按现在该谁动排：等你 > 我没看时做完的 > 在跑 > 空闲（借 Herdr） |
-| 读 | 时间线、人、身体、知识库（含 KB 主张治理看板 `kb-board`）、只读工作区文件浏览、它对我的看法（每条带依据、能改能删，§0.2）、`self/` 和命盘 |
-| 参 | 镜头的看法（§参1）、互参和分歧（§参2） |
+| 对话 | 主对话（含上下文占用条与 `/compact`）；按 `Project → 主线程 → 可折叠子任务` 组织的 thread（默认隐藏后台短命提取线程）；工作域协同作战室（War Rooms，v0.27，§办1.6）；`<WebView>` 制品与交互组件实时预览；飞书私聊的镜像（先只读，D9） |
+| 办 / ADE | 等你、事（列表 + `board_stage` 看板，含先搁着的苦事，§寸5）、任务与终端（进度、结果、`<DiffView>`、`<Editor>`、直连 `ut-pty` 的原生 `<Terminal>`、看板与 Plan DAG 依赖图，§办3.4）、提醒、收件、建议。任务按现在该谁动排：等你 > 我没看时做完的 > 在跑 > 空闲 |
+| 读 | 时间线、人、身体、联邦知识库 3 栏工作台（含 KB 主张治理看板 `kb-board`）、多目录工作区文件浏览与编辑、它对我的看法（每条带依据、能改能删，§0.2）、`self/` 和命盘 |
+| 参 | 镜头的看法（§参1，SVG+`resvg` 盘面图）、互参和分歧（§参2） |
 | 觉 | 前瞻和复盘（全文、上期对照）、习气和节律（含候选） |
-| 改 | 功课、学到的（每条能否决，§进3.2） |
+| 改 | 功课、学到的（每条能否决，§进3.2；含可溯源 `SKILL.md` 提炼与启停） |
 
-- 桌面全局提供 `Cmd+K` 全局全文检索（`/api/v1/search`，跨消息/页面/任务/事项/作战室）。
-- 「它自己」不算一环，从右上角进：提案（§进2）、节点和机器（含可清理的 worktree，§办3.4）、用量（含节点报的剩余额度）、配置和密钥、外部 MCP 连通测试、排障诊断（日志/聚合问题/一键脱敏诊断包/备份）、设备、连接、信息源。
-- 手机底部一排六项，桌面左边一栏同样六项，详情在右边按需打开。
-- 组件和库见 `docs/tech/07-clients.md`（2026-11-27 我定：coss ui 的变量、Uniwind + react-native-reusables）。
+- 桌面全局提供 `Cmd+K` 全局全文检索（`/api/v1/search`，跨消息/页面/任务/事项/作战室）、菜单栏常驻图标、全局快捷键速记唤起与剪贴板截图 `⌘V` 直贴。
+- 「它自己」不算一环，从右上角进：提案（§进2）、节点和机器（含已安装 CLI 自动探测与可清理的 worktree，§办3.4）、用量（含节点报的剩余额度）、配置和密钥、外部 MCP 连通测试与三档输出压缩配置、按 Tab 显式授权的 Chrome Browser Relay、排障诊断（日志/聚合问题/一键脱敏诊断包/备份）、设备、连接（含 `hub_id` 本机/云端 Profile 切换）、信息源。
+- 手机底部一排导航 + 侧滑项目/Agent 抽屉，桌面默认 Calm 布局并支持 `<DockArea>` 自由分屏停靠。
+- 组件与构建规范见 `docs/tech/12-rust-migration.md`（历史 TS 基线见 `07-clients.md`）。
 
 由此定下四条设计原则：
 
@@ -44,58 +44,45 @@
 
 ### 触6.2 分层和仓库布局
 
-> 2026-12-05 改（S8）：原稿是一套 RN 界面、桌面用 RN Web 构建。实际桌面是 `clients/web`（React DOM），手机收窄成 Expo 的三屏伴侣，两端共用 `clients/shared`；理由见 §触6.3。
+> **2026-12-08 v0.30 改**：由 `clients/{shared,web,desktop,app}`（TS/React/Electron/Expo）全面迁入根 Cargo Workspace 下的纯 Rust 三层 Crate（详见 `docs/tech/12-rust-migration.md` §3）：
 
 ```
-   安卓（Expo，三屏伴侣）        Mac、Windows（Electron）
-   clients/app：RN 原生界面      clients/web：React DOM 界面（Vite 构建）
-          └───────────────┬───────────────┘
-          clients/shared：连接状态机 · 规范化 store · 写操作 · 渲染纯逻辑 · 设备密钥接口
-                      │  WSS 往外连；里面是 Noise 加密通道：请求 + 事件流
-          中继（只转密文；默认自建在 VPS，§触6.7）
-                      │  主也往外连中继，不开端口
-          主：/api/v1 + 事件流（不托管客户端）
-          SQLite · agent-home · 渠道（飞书…）· 派活
-                      │  节点同样经中继连主（§办3.1）
-          节点：Claude Code · Codex · pi · ACP agent
+   安卓（embed-android 薄壳 + nsh.aar）    Mac / Windows / Linux（纯 Rust 原生窗口）
+   └─────────────────────────┬─────────────────────────┘
+             crates/ut-app：longbridge/nsh 纯 Rust 视图层（零 QuickJS VM · Calm ↔ ADE DockArea）
+             crates/ut-platform：Keychain/DPAPI/Keystore · rfd 原生选目录 · Login PATH · Tray/Hotkey · 本地守护托管
+             crates/ut-client-core：ClientConnWrites 状态机 · 响应式 Store · 等你聚合 · 流式 CJK Markdown · hub_id 分桶
+                         │  WSS 往外连；里面是 Noise NK 加密通道：请求 + 事件流 + ut-pty 流
+             crates/ut-relay（只转密文；默认自建在 VPS，桌面零 VPS 模式内置子进程，§触6.7）
+                         │  主也往外连中继，不开端口
+             crates/ut-hub：/api/v1 + /node/v1 + 事件流（原地打开 v9 sbot.db）
+             SQLite · agent-home · 渠道（ut-hub-feishu…）· 派活
+                         │  节点同样经中继或同机 socket 连主（§办3.1）
+             crates/ut-node：通道 A ut-pty 持久终端池 + 通道 B 结构化适配器（agy · Claude · Codex · pi · ACP）+ ut-kb
 ```
 
-**同一个仓库，新目录**。一个人维护，协议和两端最好在同一个 PR 里改、一起过 CI；拆仓库只多出版本对齐的工作。
+依赖方向由 Cargo 编译期硬性约束（无需脚本事后扫）：`ut-client-core` 只依赖 `ut-protocol`；`ut-platform` 依赖 `ut-protocol` 与 `ut-client-core`；`ut-app` 依赖前三者，与 `ut-hub`、`ut-node`、`ut-relay`、`ut-kb` 在代码层完全隔离。桌面零 VPS 模式仅在打包阶段将独立编译好的 `ut-hub` / `ut-relay` / `ut-node` 原生二进制放进 `.app` 作为后台子进程托管（由内向外逐个签名，关窗口不断任务）。
 
-```
-protocol/              线上协议：zod schema 和类型（可擦除 TS）。服务端和客户端唯一共享的代码
-hub/ relay/ node/      服务端（core/ 是迁移期冻结的旧代码）
-clients/               npm workspace，自己的 lockfile
-  shared/              两端共用、不含界面框架：连接、store、写操作、markdown 和 diff 等渲染纯逻辑、设备密钥接口、bridge 类型
-  web/                 桌面界面：React + Vite，三栏工作台
-  desktop/             Electron：只加载打包进来的 web/dist；设备密钥、配对、外链在主进程
-  app/                 安卓：Expo（RN），三屏伴侣：主对话、等你、任务进度
-  e2e/                 桌面端到端测试：Playwright 跑 web/dist + 假 bridge + 真的中继和主
-```
+（以下保留 v0.26–v0.27 TS 基线记录备查，至 R4/R7 退役旧目录为止。）
 
-依赖方向：`clients/` 只 import `protocol/`，不 import `hub/`、`relay/`、`node/`；`clients/` 里 `web/`、`app/`、`desktop/` 只经 `shared/` 共享，`web/`、`desktop/` 不 import `app/`。都由 `scripts/import-check.ts` 检查。
+### 触6.3 技术选型（v0.30 纯 Rust `longbridge/nsh` 修订；下附历史 TS 基线）
 
-**发布**
+- **v0.30 最终选型（2026-12-08 我定）**：**[`longbridge/nsh`](https://github.com/longbridge/nsh) 纯 Rust 模式（`--template rust`，零 QuickJS VM）**。
+  - **为什么选纯 Rust NSH**：冷启动 ~150 ms、空载内存 ~26.5 MB（不到 Electron 的十分之一）；一套纯 Rust 代码同时拥有原生 `<DockArea>`、`<Terminal>`、`<Editor>`、`<DiffView>`、`<TextView>`（内置 Rust 版 KaTeX `ratex-*` 与 `resvg`）、`<WebView>` 与 `nsh-updater`，且因主壳是纯 Rust 原生组件，彻底消灭了 Chromium DOM XSS 攻击面，并允许 `ut-platform` 直接链接 `rfd`（原生目录/路径选择器，绕过 NSH `#4910`）、`tray-icon`、`global-hotkey` 与系统密钥库；聊天输入框采用支持 `onSubmit` 与中文 IME 保护的 multiline `Input` + 独立 `@`/`/` 浮层（绕过 NSH `#4911`），流式输出向上滚动第一帧立即解除吸底。
+  - **Android 宿主策略**：直接采用 NSH 官方 `embed-android`（极薄 Kotlin/Gradle 宿主嵌 `nsh.aar` 纯 Rust UI），保留既有 `applicationId` 与发布签名以无缝覆盖安装并原地继承 Android Keystore 硬件私钥，同时用标准原生代码稳妥承接系统「分享到 UnTread」（`ACTION_SEND`，绕过 `#4383`）、FCM 推送唤醒、Health Connect、扫码与 `onTrimMemory` 缓存回收（绕过 `#4070`）。
+  - **制品与内嵌组件（v0.30 D14 再精炼，我定）**：HTML / React / Mermaid / SVG / PDF 制品在桌面与移动端统一用能力隔离的 NSH `<WebView>` 实时预览（默认开启网络加载 CDN 资源，不注入任何密钥签名或宿主文件读写桥），不再搞 `ut-artifact://` 双协议暂存与逐件离线 CSP 仪式。
 
-- **要先改一处部署**：`sbot-deploy --if-new` 现在只比 commit，`main` 上任何新提交都会让核心切版本、重启，只改 `clients/` 或文档的合并也一样。客户端提交一多，核心就会被无谓地重启，打断正在跑的 run 和所有事件流。改成：**这个 commit 的 `core/` 树和线上相同就不切换、不重启**。这是 `deploy/` 的改动，要手动跑 `install.sh`，**必须在 `clients/` 第一个提交合入之前上线**。副作用：状态页显示的版本是核心最后一次变化的提交。
-- **CI**：加一个单独的 job，只在 `clients/**` 或 `core/protocol/**` 变化时跑：`npm ci --ignore-scripts`、类型检查、测试、构建。`core/protocol/` 也加进现有的语法检查；leak-guard 本来就扫全部 tracked 文件。产物里不嵌任何实例地址，主的公钥和中继地址在配对时才进客户端。**协议只加不减写进 CI**：拿上一次发布的协议 schema 比，删字段、收窄类型就不过（借 Paseo、Herdr）。
-- **主不托管客户端**（2026-11-27）：没有 `/app/`，也没有服务器上的客户端部署。旧控制台留在 `/`，P5 下线。
-- **App**：包里带全部代码，**不从服务器加载代码，也不用 Expo 的远程更新**（EAS Update）。构建只在 CI 和本机（`expo prebuild` 后本机 Gradle），不用 EAS 云构建。安卓先侧载；Mac、Windows 的 Electron 本机构建自用，要签名公证得有开发者账号，费用由我定（D10）。发版先手动（D11）。
-- **协议版本**：路径 `/api/v1`，v1 内只做加法；旧的 `/api/*`（旧控制台用）冻结，不再改；客户端忽略不认识的事件和字段。`/api/v1/meta` 返回当前和最低支持的协议版本，已安装的客户端太旧时提示升级，不猜着跑。主和节点之间同一个规矩（§办3.1）。
+**（历史基线留档，2026-12-05 S8 / 2026-12-06 v0.27）两套界面，共用 `clients/shared`**：桌面：Electron 装 `clients/web`（React DOM，Vite 构建），Mac 先，Windows 用同一个包。手机：Expo 出安卓，只做三屏伴侣：**主对话、等你、任务进度**；设置、知识库工作台、回看全量、复杂排障留在桌面，手机不追平桌面。iOS 先不做，要的时候再加（要苹果开发者账号，费用我定）。
 
-### 触6.3 技术选型
-
-**两套界面，共用 `clients/shared`**（2026-12-05 改；2026-11-27 原定「Expo 加 Electron，一套界面，桌面用 RN Web」）。桌面：Electron 装 `clients/web`（React DOM，Vite 构建），Mac 先，Windows 用同一个包。手机：Expo 出安卓，只做三屏伴侣：**主对话、等你、任务进度**；设置、知识库工作台、回看全量、复杂排障留在桌面，手机不追平桌面。iOS 先不做，要的时候再加（要苹果开发者账号，费用我定）。
-
-- **为什么改**：桌面界面实际一直按 DOM 写（三栏、可调宽面板、悬停、虚拟列表、`@pierre/diffs`），约 3.5 万行、迭代很快，按「一套 RN 界面」把手机追平维护不了；手机的场景本来就窄（看主对话、批等我的卡、看任务进度）。两端共享的是不带界面的那层：连接、store、写操作、markdown 和 diff 的解析、链接判定、设备密钥接口，都在 `clients/shared`，界面层只做映射。代价：时间线条目和审批卡两端各渲染一遍。
-- **同类**（《Agent 工作台产品设计与系统架构调研》，§附1 参考）：四款 TypeScript 产品都是 Electron 桌面加 Expo / RN 手机。Paseo 一套界面；Orca、T3 Code、Cindy 是桌面 React、手机 RN 两套界面，我们现在是后一种。
+- **为什么当时改**：桌面界面实际一直按 DOM 写（三栏、可调宽面板、悬停、虚拟列表、`@pierre/diffs`），约 3.5 万行、迭代很快，按「一套 RN 界面」把手机追平维护不了；手机的场景本来就窄（看主对话、批等我的卡、看任务进度）。两端共享的是不带界面的那层：连接、store、写操作、markdown 和 diff 的解析、链接判定、设备密钥接口，都在 `clients/shared`，界面层只做映射。代价：时间线条目和审批卡两端各渲染一遍。
+- **同类**（《Agent 工作台产品设计与系统架构调研》，§附1 参考）：四款 TypeScript 产品都是 Electron 桌面加 Expo / RN 手机。Paseo 一套界面；Orca、T3 Code、Cindy 是桌面 React、手机 RN 两套界面，我们当时是后一种。
 - **好处**：手机上的长列表、手势、相机（扫码配对）、系统通知（D15）走原生；桌面直接用 DOM 生态。
-- **渲染**：markdown 两端共用 `clients/shared` 里的 markdown-it + cjk-friendly + remend 和白名单，token → 组件的映射各写一份，越薄越好；要能关掉原始 HTML 和远程图片（不可信内容，§触6.8）。diff 两端都先列文件、点开一个看一个，桌面用 `@pierre/diffs`（不用 wasm），安卓看原文块，太大的去 git 上看；全表见 `docs/tech/07-clients.md`。
-- **不用 Expo 的云服务**：构建和更新见 §触6.2。推送直接发 FCM，不经 Expo 的推送服务（Paseo 是先发给 Expo，Expo 再转 FCM）；见下面的系统通知。
-- **传输**：WebSocket 上的加密通道（§触6.4、§触6.7）。RN 和 Electron 都自带 WebSocket，不用 `expo/fetch`；Noise 在 Hermes 上的速度 spike 里实测（§触6.9）。
-- **Electron**：`contextIsolation`、`sandbox` 开，`nodeIntegration` 关；只加载包里的文件；origin 用固定的自定义协议，第一次发版前定死（换了 origin，存着的设备密钥就没了）；严格 CSP；外链交给系统浏览器，先确认。
-- 依赖从少开始：手机是 Expo、React Native、虚拟列表；桌面是 React、Vite、虚拟列表；markdown 解析在 `shared`。状态用手写的 store 加 `useSyncExternalStore`。每加一个依赖都是供应链风险（§触6.8）。
-- 没选的：Tauri（v0.20 原稿推荐的桌面壳）；手机用 WebView 或 Capacitor 壳装 `clients/web`（桌面三栏要整体改成响应式，还要另写一套安卓 bridge）；PWA（浏览器里没有可用的密钥存储，后台、通知也受限）；Flutter（放弃整个 JS 生态）。手机三屏若在真机上跑不通，备选是保留 Expo 壳和原生件，只把对话时间线换成内嵌的 web 渲染。
+- **渲染（历史 TS 基线）**：markdown 两端共用 `clients/shared` 里的 markdown-it + cjk-friendly + remend 和白名单；diff 桌面用 `@pierre/diffs`。
+- **不用 Expo 的云服务**：构建和更新见 §触6.2。推送直接发 FCM，不经 Expo 的推送服务。
+- **传输**：WebSocket 上的加密通道（§触6.4、§触6.7）。
+- **Electron（历史 TS 基线，R4 退役）**：`contextIsolation`、`sandbox` 开，`nodeIntegration` 关；`ut-app://` 与 `ut-artifact://` 双源隔离。
+- 依赖从少开始：每加一个依赖都是供应链风险（§触6.8）。
+- 没选的：Tauri（仍带 WebView DOM 主壳）；手机用 WebView 或 Capacitor 壳装 `clients/web`；PWA（无可靠密钥存储）；Flutter；NSH Mixed 模式（仍带 QuickJS VM，不如纯 Rust 干净，v0.30 否）。
 
 **界面**：分区见 §触6.1。主对话里工具调用收成一行；任务 thread 照 T3 Code 全显示，工具调用运行中显示状态、完了折叠；审批卡、看一眼卡、任务卡就地出现在时间线里；只渲染可见区域；切 thread 直接读 store，不发请求、不白屏。
 
@@ -410,14 +397,14 @@ device_audit(id, ts, device_id, action, actor, ip_masked, detail)
 | 配对码外泄（比如飞书消息被别人看到） | 别人先配上一台和我同权的设备 | 一次性、10 分钟；每台新设备都通知；能马上删 | 配上到我删之间能做的一切 |
 | 飞书账号被盗 | 能要配对码、能驱动 agent | 同上；飞书私聊本来就和我同权 | 同上 |
 | 解锁的设备被偷 | 以我的身份做一切，包括自己发起自己批 | 主上、别的设备、飞书 `/devices rm` 都能删 | 删之前的一切；没有本机解锁（要加就写进否决单） |
-| **XSS**（agent 输出、群消息、邮件、diff、HTML 制品里的内容） | 借页面用设备的通道和密钥 | markdown/diff/消息不渲染原始 HTML、不加载远程图片；agent 发布的 HTML 制品与内嵌 Widget 在桌面端只运行于跨源隔离的 `ut-artifact://` 协议（无 preload、无 Node、无 IPC 桥接、永不通过 `fromApp()`，且支持按件一键切为离线 CSP），安卓在单独一页的 WebView 里开（无 JS 桥、无文件访问、按文件隔离源，§触6.4「看文件」）；Electron 主壳 `ut-app://app/` 关 Node、开 sandbox 和 contextIsolation，严格 CSP 与 `--selftest` 门禁不变；外链要确认 | App 打开期间；这是客户端的头号安全要求 |
-| 供应链、CI 被污染 | 前端被植入，能用设备密钥 | 依赖少、锁版本、`--ignore-scripts`、产物校验；App 发布按安全边界对待，不用远程更新 | 上游被投毒且未被发现 |
-| 重放 | 重复写操作 | Noise 帧计数器 + `client_op_id` | 无 |
+| **不可信内容与制品预览**（原 Electron 时代的 XSS 行，2026-12-08 v0.30 我定修订） | 旧 DOM 主壳怕恶意脚本借 IPC 调通道和密钥 | **v0.30 纯 Rust `longbridge/nsh` 主壳无 HTML DOM、无 JS 引擎，主壳 Web XSS 攻击面归零**。主壳 `<TextView>` 正常渲染富文本/图片/公式/代码块；HTML/Widget/Mermaid 制品在能力隔离的原生 `<WebView>` 中预览（默认联网、**零密钥签名桥与零宿主 FS 桥**），取消 `ut-artifact://` 双协议暂存与 27 样本 `--selftest`；外链仅拦 `javascript:`/非授权 `file:` 等危险伪协议，常规 `https://` 直接打开 | `<WebView>` 自身系统内核漏洞（不持有任何设备密钥与特权桥） |
+| 供应链、CI 被污染 | 客户端产物被植入，能用设备密钥 | `Cargo.lock` 全锁、`nsh` 锁死验证过的 Git SHA、macOS `.app` 由内向外逐二进制签名、`nsh-updater` 首版烤入 Ed25519 验签公钥，不用不可验签的远程热更 | 上游被投毒且未被发现 |
+| 重放 | 重复写操作 | Noise 帧计数器 + `client_op_id`（`ClientConnWrites.tla`） | 无 |
 | 推送服务（FCM） | Google 看到通知的标题和那一行、时间；主上的服务账号密钥泄露，别人能给我的手机发假通知 | `personal` 只说一句；令牌只在主上；点通知只是打开 App，看到和批的都是主上的状态 | 非私人的那一行，和飞书看到的一样 |
 
 ### 触6.9 分阶段
 
-施工顺序和验收在 `docs/tech/09-waves.md` 里重排，探针在 `08-probes.md`；下表留作需求参考。
+v0.30 全栈 Rust + NSH 重构波次（`R0`–`R7`）与探针（`P-R1`–`P-R6`）以 **`docs/tech/12-rust-migration.md` §6–§7** 为准；历史第一代 TS 重写施工顺序在 `docs/tech/09-waves.md`，下表留作最初功能里程碑参考。
 
 每个阶段都能单独上线，也能单独停掉。冒烟测试在服务器上跑。P1 起安卓和 Mac 两端一起做；2026-12-05 起桌面是 `clients/web`、手机是三屏伴侣（§触6.3），下表凡写「追平」的都只指桌面，手机只做主对话、等你、任务进度。桌面的验收场景在 `clients/e2e`（Playwright，跑构建好的 `web/dist`，主和中继是真的，数据虚构）。
 
@@ -436,7 +423,7 @@ device_audit(id, ts, device_id, action, actor, ip_masked, detail)
 
 ### 触6.10 决定
 
-**已定（2026-11-27）**：App，不做网页端；Expo 加 Electron，同仓库 `clients/`（原稿的 D1）；首页是对话加「等你 N」；分区按五环加对话；客户端开着时按在场推（§触1.1）。
+**已定（2026-11-27；2026-12-08 v0.30 升级）**：App，不做网页端；v0.30 统一为纯 Rust `longbridge/nsh`（桌面原生 + 安卓 `embed-android`），同仓库 `crates/ut-{client-core,platform,app}`；首页是对话加「等你 N」，支持 `⌘⇧A` 展开 ADE `<DockArea>` 分屏工作台；分区按五环加对话；客户端开着时按在场推（§触1.1）。
 
 **第 7 批：连接和设备（2026-11-27 我定）**。原来的问法还在旧设计里打转（按入口、按渠道分权限），这一批照下表重做了 §触6.7：
 
@@ -450,7 +437,7 @@ device_audit(id, ts, device_id, action, actor, ip_masked, detail)
 | D7 | 旧控制台的公网密码会话收窄 | 不收；P5 下线时公网入口一起撤 |
 | D8 | 飞书能不能回邮件 | 能：起草 → 审批卡 → 批了从飞书邮箱发 ※ |
 | D13 | 每台设备的 run 频率和日预算 | 不设，只告警（限5）※ |
-| D14 | agent 做的 HTML 能不能预览 | 2026-12-06 我定修订：桌面端允许应用内预览 HTML 制品与对话内嵌生成式 Widget，独立隔离在 `ut-artifact://`（无 preload/IPC/Node），默认开启外网并支持按件切换离线沙箱（§触6.3）；安卓 App 里单独一页用 WebView 看并能批注（§触6.4「看文件」）；两端均保留系统浏览器打开作为第二条路 |
+| D14 | agent 做的 HTML 与富内容预览 | **2026-12-08 v0.30 我定再精炼**：纯 Rust NSH 主壳无 DOM/JS，主壳 `<TextView>` 正常渲染富文本与图片；HTML/Widget/Mermaid/PDF 制品在桌面与安卓统一用无密钥桥的能力隔离 `<WebView>` 实时预览（默认联网），撤除 `ut-artifact://` 双协议暂存、逐件切离线 CSP、27 样本 `--selftest` 及常规 `https://` 外链每次弹窗确认（§触6.3、§触6.8） |
 | D15 | 手机系统通知 | 直接发 FCM，不经 Expo（我说两个都行；Expo 在安卓上也转给 FCM，多一家）；FCM 收下了不推飞书，没谷歌服务推飞书；`personal` 只说一句（按底线套的）（§触6.3）。紧急类按 D1（我定，2026-11-27）：FCM 和飞书一起发，不要回执 |
 
 ※ 是按「权限尽可能大，除非我否决」套出来的，不是我逐条说的；不对就否。
@@ -459,11 +446,11 @@ device_audit(id, ts, device_id, action, actor, ip_masked, detail)
 
 **按更紧的那边先做**（原稿的建议我没拍过，都不是权限）：
 - D9 客户端接着飞书的 lane 说话：先只读。以后要做，回复留在飞书，并标明经客户端。
-- D10 分发：安卓侧载；Mac、Windows 本机构建自用，不签名公证。要签名公证得有开发者账号，费用由我定。
-- D11 发版：手动。
+- D10 分发：安卓侧载（保持原 `applicationId` 与签名无缝覆盖）；Mac、Windows 本机或 CI 构建自用，macOS 多二进制 `.app` 由内向外签名，首版内置 `nsh-updater` Ed25519 公钥；正式苹果/微软商业证书公证费用由我定。
+- D11 发版：手动触发 CI Release，客户端支持 `nsh-updater` 验签更新。
 - D12 `personal` 的存放和离线提醒：按 §触6.5。
 
-**照旧**：状态只有一份，谁先点算谁；客户端全挂了，飞书和核心照常；看一眼卡和审批只认我答（§办3.3）；以我名义发给别人的一律走审批卡；agent 输出、消息、邮件、diff 不渲染原始 HTML、不加载远程资源（例外只有桌面端 `ut-artifact://` 隔离制品/组件 §触6.3 D14 与我在安卓上点开的 HTML 文件 §触6.4「看文件」）；设备私钥不离开设备，服务器只存公钥；密钥只写不读；`self/`、命盘、身体不进群和工作台，他人会话看不到（§读5.1）。
+**照旧**：状态只有一份，谁先点算谁；客户端全挂了，飞书和核心照常；看一眼卡和审批只认我答（§办3.3）；以我名义发给别人的一律走审批卡；设备私钥不离开设备，服务器只存公钥；密钥只写不读；`self/`、命盘、身体不进群和工作台，他人会话看不到（§读5.1）；客户端按 `hub_id` 隔离本地状态，断网绝不静默回退防脑裂。
 
 ### 触6.11 实验记录（2026-11-18）
 
