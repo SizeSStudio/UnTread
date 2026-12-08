@@ -19,12 +19,13 @@ serde_json = "=1.0.157"
 # (§4.3, computed identically by hub and node).
 sha2 = "=0.11.3"
 schemars = "=1.2.3"
+# G3 spools: owner-only temp file in the destination dir, deleted on drop, atomic persist();
+# already locked in the workspace (ut-hub, ut-relay tests).
+tempfile = "=3.27.0"
 
 [dev-dependencies]
 # Only to check the example roles.yaml / ut-project.yaml deserialize into the config types.
 serde_yaml_ng = "=0.10.0"
-# Test temp dirs clean themselves up (G3 spool tests).
-tempfile = "=3.27.0"
 
 [lints]
 workspace = true

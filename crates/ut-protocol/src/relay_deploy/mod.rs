@@ -174,6 +174,14 @@
 //! Version 1 is everything in this module. Peer sockets carry envelopes ([`crate::frame`]) and
 //! negotiate nothing here.
 //!
+//! # Large payloads (G3)
+//!
+//! Over [`spool::SPOOL_THRESHOLD_BYTES`], send a file with [`spool::ChunkReader`], one
+//! [`spool::encode_chunk`] message per chunk (one envelope each), and receive into a
+//! [`spool::SpoolWriter`] in the destination's directory; `finish` needs the sender's digest.
+//! After a reconnect, `ChunkReader::seek(spool.written())` and continue. Blocking I/O: wrap it in
+//! `spawn_blocking`; call [`spool::sweep_stale`] on each spool directory at startup.
+//!
 //! # Known limits
 //!
 //! The first-reply clock starts when the relay has written the `Open` into the link socket's
