@@ -1,0 +1,167 @@
+# v0.30 server release (docs/tech/12-rust-migration.md §7.2 G1: the VPS never compiles).
+# Tag `ut-v<version>` → Linux x86_64 / aarch64 binaries + SHA256SUMS + Ed25519 signature on a GitHub release.
+# Formats, owner setup and key rotation: deploy/v030/RELEASE.md. `ut-deploy` (deploy/v030/) consumes the release.
+name: release v0.30 (server)
+
+on:
+  push:
+    tags:
+      - "ut-v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-v030-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    # Native runners per arch: no cross toolchain to trust. Ubuntu 22.04 sets the glibc floor (2.35).
+    # No secrets in this job, and no build cache: dependency build scripts run here, never next to the signing key.
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && cargo --version
+      - name: pick shipped binaries
+        id: bins
+        run: |
+          set -euo pipefail
+          # Every bin target of the server-side crates, so a new server bin (ut-deploy) ships without editing this
+          # file; test-only bins never ship.
+          bins=$(cargo metadata --no-deps --format-version 1 --locked |
+            jq -r '.packages[] | select(.name | IN("ut-hub", "ut-relay", "ut-node", "ut-deploy"))
+                   | .targets[] | select(.kind == ["bin"]) | .name' |
+            grep -vx -e fake-acp | sort | tr '\n' ' ')
+          for need in ut ut-hub ut-relay ut-node; do
+            case " $bins " in *" $need "*) ;; *) echo "::error::missing bin $need"; exit 1 ;; esac
+          done
+          echo "list=$bins" >> "$GITHUB_OUTPUT"
+          echo "shipping: $bins"
+      - name: cargo build --release
+        env:
+          BINS: ${{ steps.bins.outputs.list }}
+        run: |
+          set -euo pipefail
+          args=(); for b in $BINS; do args+=(--bin "$b"); done
+          cargo build --release --locked "${args[@]}"
+      - name: stage
+        env:
+          BINS: ${{ steps.bins.outputs.list }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for b in $BINS; do install -m 0755 "target/release/$b" "dist/$b-$ARCH-linux"; done
+          # Informational: the newest glibc symbol each binary needs (must be <= the VPS's glibc).
+          for f in dist/*; do
+            v=$(objdump -T "$f" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -n 1 || true)
+            echo "$(basename "$f"): ${v:-static} $(stat -c %s "$f") bytes"
+          done
+          file dist/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: bin-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    # The only job that sees the signing key. It runs no cargo, no npm, nothing from the repo except the public key
+    # file it checks the signature against.
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    environment: release
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout: deploy/v030/release-signing.pub
+          sparse-checkout-cone-mode: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: bin-*
+          path: dist
+          merge-multiple: true
+      - name: baked public key
+        id: pub
+        run: |
+          set -euo pipefail
+          # Same parse as ut-deploy: skip blank and # lines, the one remaining line is 64 hex chars.
+          f=deploy/v030/release-signing.pub
+          [ -f "$f" ] || { echo "::error::$f missing"; exit 1; }
+          hex=$(grep -vE '^[[:space:]]*(#|$)' "$f" | tr -d '[:space:]')
+          if ! grep -qxE '[0-9a-f]{64}' <<< "$hex"; then
+            echo "::error::$f still holds the placeholder (or is not 64 lowercase hex); see deploy/v030/RELEASE.md"
+            exit 1
+          fi
+          echo "hex=$hex" >> "$GITHUB_OUTPUT"
+      - name: VERSION + SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd dist
+          printf '%s\n%s\n' "$GITHUB_REF_NAME" "$GITHUB_SHA" > VERSION
+          # `<sha256>  <name>` per line, sorted by name: the exact bytes that get signed.
+          LC_ALL=C sha256sum -- * | LC_ALL=C sort -k2 > ../SHA256SUMS
+          mv ../SHA256SUMS .
+          cat SHA256SUMS
+      - name: sign (Ed25519 over the raw SHA256SUMS bytes)
+        env:
+          UT_RELEASE_SIGNING_KEY: ${{ secrets.UT_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$UT_RELEASE_SIGNING_KEY" ] || { echo "::error::secret UT_RELEASE_SIGNING_KEY is not set"; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/ut-release.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$UT_RELEASE_SIGNING_KEY" > "$key"
+          openssl pkeyutl -sign -inkey "$key" -rawin -in dist/SHA256SUMS -out dist/SHA256SUMS.sig
+          [ "$(stat -c %s dist/SHA256SUMS.sig)" = 64 ] || { echo "::error::signature is not 64 bytes"; exit 1; }
+      - name: verify with the baked key (what ut-deploy will do)
+        env:
+          PUB_HEX: ${{ steps.pub.outputs.hex }}
+        run: |
+          set -euo pipefail
+          # Raw 32-byte key → SubjectPublicKeyInfo DER (fixed 12-byte Ed25519 prefix), so openssl can check it.
+          printf '302a300506032b6570032100%s' "$PUB_HEX" | xxd -r -p > "$RUNNER_TEMP/pub.der"
+          openssl pkeyutl -verify -pubin -keyform DER -inkey "$RUNNER_TEMP/pub.der" -rawin \
+            -in dist/SHA256SUMS -sigfile dist/SHA256SUMS.sig ||
+            { echo "::error::signing key does not match deploy/v030/release-signing.pub"; exit 1; }
+          (cd dist && sha256sum -c --strict SHA256SUMS)
+      - name: create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME (server)" \
+            --notes "Linux x86_64 / aarch64 server binaries for $GITHUB_SHA. Install and verify: deploy/v030/README.md."
+
+  # macOS desktop packaging (12 §7.2 G4): sign inside-out, notarize, bake the nsh-updater key. Slot only; it ships with
+  # the desktop client (ut-app). Secrets it will need are listed in deploy/v030/RELEASE.md and do not exist yet.
+  macos-desktop:
+    # Disabled until then; `vars.UT_MACOS_DESKTOP` is never set today.
+    if: ${{ vars.UT_MACOS_DESKTOP == 'enabled' }}
+    needs: build
+    runs-on: macos-15
+    steps:
+      - run: echo "not yet"
