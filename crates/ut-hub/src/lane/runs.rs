@@ -14,8 +14,10 @@ use ut_protocol::api::types::{
 use ut_protocol::api::views::{RunStatus, ThreadKind};
 use ut_protocol::node::{Fence, HeadState, SnapshotRef};
 
+use ut_protocol::api::views::EntityKind;
+
 use super::{LaneError, wire_parse, wire_str};
-use crate::store::WriteTx;
+use crate::store::{ChangeOp, WriteTx};
 
 /// Why a fenced report was dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,12 +137,12 @@ pub fn accept_event(tx: &WriteTx<'_>, fence: &Fence, seq: u64) -> Result<Accept,
     if seq <= last {
         return Ok(Accept::Duplicate);
     }
-    tx.prepare_cached(
-        "UPDATE runs SET last_event_seq = ?2,
-                         status = CASE WHEN status = 'starting' THEN 'running' ELSE status END
-         WHERE id = ?1",
-    )?
-    .execute(params![fence.run.0, seq as i64])?;
+    // Two statements: `cl_runs_u` fires on `UPDATE OF status` even when the value is unchanged, so status
+    // is only written on the one real transition (else every node event would emit a `run` change).
+    tx.prepare_cached("UPDATE runs SET last_event_seq = ?2 WHERE id = ?1")?
+        .execute(params![fence.run.0, seq as i64])?;
+    tx.prepare_cached("UPDATE runs SET status = 'running' WHERE id = ?1 AND status = 'starting'")?
+        .execute([&fence.run.0])?;
     Ok(Accept::Fresh)
 }
 
@@ -257,6 +259,9 @@ pub fn finish_run(
 
 /// Ends a run on the hub's own authority (no fence): seat epoch change, launcher gave up, restart
 /// recovery. No-op (`false`) if the run already ended.
+///
+/// In the same transaction the run's bridge tokens are revoked (`run_ended`, schema.md `bridge_tokens`),
+/// and an `interrupted` end surfaces a `needs_you` item ([`interrupted_waiting`](super::interrupted_waiting)).
 pub fn end_run(tx: &WriteTx<'_>, run: &RunId, end: &RunEnd) -> Result<bool, LaneError> {
     let status = if active(end.status) {
         RunStatus::Failed
@@ -283,6 +288,18 @@ pub fn end_run(tx: &WriteTx<'_>, run: &RunId, end: &RunEnd) -> Result<bool, Lane
         return Ok(false);
     }
     settle_inputs(tx, run, status, end.requeue)?;
+    tx.prepare_cached(
+        "UPDATE bridge_tokens SET revoked_at = ?2, revoke_reason = 'run_ended'
+         WHERE run_id = ?1 AND revoked_at IS NULL",
+    )?
+    .execute(params![run.0, tx.now()])?;
+    if status == RunStatus::Interrupted && end.requeue.is_none() {
+        tx.emit(
+            EntityKind::Waiting,
+            &super::inbox::waiting_id(run),
+            ChangeOp::Upsert,
+        )?;
+    }
     Ok(true)
 }
 
@@ -351,8 +368,15 @@ pub fn interject_result(
     Ok(Ok(n == 1))
 }
 
-/// The run caused something that must not happen twice (outbox entry, approval, task): after a hub
-/// restart it is marked `interrupted` instead of re-run (schema.md `runs.side_effects`).
+/// The run caused something that must not happen twice (outbox entry, approval, task), recorded for audit
+/// (schema.md `runs.side_effects`).
+///
+/// Restart recovery does not depend on this count: any run the node already reported on is treated as
+/// possibly having had side effects (actions outside the hub, like a file write, are invisible here) and
+/// ends `interrupted` ([`recover_runs`](super::recover_runs)).
+///
+/// **`false` means the run is no longer active (ended, fenced, unknown): the caller must refuse the tool
+/// call** rather than perform the action for a run nobody is tracking.
 pub fn note_side_effect(tx: &WriteTx<'_>, run: &RunId) -> Result<bool, LaneError> {
     let n = tx
         .prepare_cached(

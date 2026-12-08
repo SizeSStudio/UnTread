@@ -311,3 +311,34 @@ fn memory_search_respects_visibility() {
     assert_eq!(search("不排夜班", &["owner"]), vec!["self/profile.md"]);
     assert_eq!(search("排班", &[]), Vec::<String>::new());
 }
+
+#[test]
+fn version_one_database_gets_appended_migrations() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ut.db");
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(schema::migrations()[0]).unwrap();
+        assert_eq!(schema::user_version(&c).unwrap(), 1);
+    }
+    const { assert!(SCHEMA_VERSION >= 2) };
+    let store = Store::open(&path, StoreOptions::default()).unwrap();
+    let (version, index, failures): (u32, i64, i64) = store
+        .read_blocking(|c| {
+            Ok::<_, StoreError>((
+                schema::user_version(c)?,
+                c.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'inputs_received'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row(
+                    "SELECT count(*) FROM pragma_table_info('timers') WHERE name IN ('failures', 'retry_at')",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .unwrap();
+    assert_eq!((version, index, failures), (SCHEMA_VERSION, 1, 2));
+}

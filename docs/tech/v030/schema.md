@@ -5,7 +5,8 @@ DDL 在同目录 `schema.sql`，以它为准；这里写每张表为什么存在
 ## 约定
 
 - **引擎**：`rusqlite`（`bundled`，含 FTS5 trigram，需 SQLite ≥ 3.42 的 `unixepoch('subsec')`）。1 个写线程 Actor（显式 `BEGIN IMMEDIATE`）+ N 个只读连接（`query_only = ON`）（G2）。`seq` 的顺序就是提交顺序。
-- **版本**：`PRAGMA user_version` 从 1 起，之后只加表、加列、加索引，每次加一。不写 down 迁移。
+- **版本**：`PRAGMA user_version` 从 1 起，之后只加表、加列、加索引，每次加一。不写 down 迁移。追加的迁移写在 `schema.sql` 末尾，每段以 `-- @migration <n>` 开头，开库时按标记切段、只跑还没跑过的段。
+  - v2（#361）：`inputs_received` 部分索引；`timers.failures`、`timers.retry_at`。
 - **类型**：全部普通表 `STRICT`，写错类型当场报错。时间是毫秒整数；布尔 0/1；JSON 列以 `_json` 结尾。
 - **枚举**：写在列注释里，不写 `CHECK`。理由：改 `CHECK` 要重建表，而协议只加不减，枚举会长。枚举值和 `ut-protocol` 里的 Rust 枚举同名（snake_case）。例外是守底线的 `CHECK`（`outbox` 的「要确认的必须经审批且哈希一致」、`client_ops` 的「明文邀请不落库」）：这两条只会更严、不会因加枚举值而要改。
 - **外键**：不声明。关系由代码维护；按 id 清理时不想级联。
@@ -26,7 +27,7 @@ DDL 在同目录 `schema.sql`，以它为准；这里写每张表为什么存在
 | | `client_ops` | 写操作幂等；`request_hash` 区分「重试」和「同键换内容」（后者回 `client_op_reused`）；明文回执不存（`PairInvite` 重试回「已签发，请重新生成」，CHECK 兜底） | 日志 30 天 | — |
 | lane | `lanes` | 线程 = lane，一一对应，不另设 thread id；线程状态（跑着、排队、等你）由 runs/inputs/approvals 现算，不存 | 持久 | 触发器 `thread` |
 | | `lane_sessions` | 每开一次 agent session 一行：`attempt` 单调、`session_ref` 续接用；旧 session 不删，切回还能用 | 持久 | — |
-| | `inputs` | 收件箱：先落库再 ack；`(source, source_msg_id)` 去重；`not_before` 让定时事件等上游恢复 | 持久 | 触发器 `input` |
+| | `inputs` | 收件箱：先落库再 ack；`(source, source_msg_id)` 去重；`not_before` 让定时事件等上游恢复；`kind = user` 只收 `origin = owner`（只有它能插话）；部分索引 `inputs_received` 让调度器每轮只扫 received，不随历史变慢（v2） | 持久 | 触发器 `input` |
 | | `runs` | 每轮一行；**部分唯一索引 `runs_one_active` 在库里守住「一条 lane 同时一个 run」**；`side_effects > 0` 的重启后不自动重跑；`last_event_seq` 给节点事件去重；存 `TurnEnded` 的快照 ref 和 `head`（交接拼「没推的改动」、复核取 head 都要，节点离线时查不回来） | 持久 | 触发器 `run` |
 | | `run_items` | 时间线里库里别处没有的：回复、工具调用、计划、通知；进表前打码；`(run_id, node_item)` 唯一，节点重发不重复 | 持久 | 触发器 `item` |
 | 消息 | `messages` + `messages_fts` | 渠道消息原文，检索和分拣用；trigram FTS，外部内容表 + 同步触发器 | 重读 | — |
@@ -57,7 +58,7 @@ DDL 在同目录 `schema.sql`，以它为准；这里写每张表为什么存在
 | 令牌 | `bridge_tokens` | 桥令牌只存 sha256；一个 run 一张（新 run 换发、插话沿用）；绑定 lane、run、来源、场所、`self_scope`（签发时按 `policy::self_scope` 算死）、epoch / attempt；run 结束或 epoch 变了一并吊销（§3.2） | 日志 7 天 | — |
 | 记忆 | `memory_docs` + `memory_fts` | `agent-home` git 的检索索引；`visibility` 决定谁搜得到；少于 3 字的中文查询回退 `LIKE`（G2） | 可重建 | — |
 | | `self_access` | `self/` 每次访问一行：哪个 run、什么来源、整份 / 条目 / 被拒；只追加 | 持久 | — |
-| 定时 | `timers` | 主是唯一调度器：定时任务、follow-up、巡检、恢复探针、重试、空闲释放都在这；定义在 `jobs.yaml` / `ut-project.yaml`，这里只存运行状态 | 持久 | — |
+| 定时 | `timers` | 主是唯一调度器：定时任务、follow-up、巡检、恢复探针、重试、空闲释放都在这；定义在 `jobs.yaml` / `ut-project.yaml`，这里只存运行状态。一次性定时投递失败不结束：`failures` 计数、`retry_at` 退避重试，满 5 次 `gave_up` 并告警；周期的直接排下一期，连续失败满 5 次告警（v2） | 持久 | — |
 
 ## 不变量落在库里的
 

@@ -8,24 +8,29 @@
 //!   the next turn), on [`Lanes::wake`](super::Lanes::wake), and at the earliest `not_before`. A tick is
 //!   idempotent; extra wake-ups cost one read.
 //! - **Barriers hold.** An exclusive input waits until every earlier input on its lane is finished, runs
-//!   alone, and nothing posted after it starts or interjects before it is done.
+//!   alone, and nothing posted after it starts or interjects before it is done: while a run's batch holds
+//!   an exclusive input, nothing is offered to it at all.
+//! - **Only the owner interjects.** An input is offered to a running turn only if it is `kind = user`
+//!   *and* `origin = owner` ([`InputKind::interjects`](super::InputKind::interjects)).
 //! - **Origin doesn't mix.** A batch only takes inputs with the first input's origin kind, so the run's
 //!   origin (and `self/` scope) is the origin of everything in it (12 §3.2).
 //! - **Pre-start failures settle.** The claim (run row + inputs → `processing`) commits in one
 //!   transaction; a launcher that cannot go on ends the run through [`end_run`](super::end_run), and a
-//!   restart recovers runs no node still holds ([`recover_runs`]).
+//!   restart recovers runs no node still holds ([`recover_runs`]): only a run that never got a node event
+//!   re-runs on its own; anything further along ends `interrupted` and waits for the owner.
 //!
 //! The dispatcher decides and records; a [`RunLauncher`] (the node link, PR ④) carries runs to nodes.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::{OptionalExtension, params};
-use ut_protocol::api::policy::is_seat_lane;
+use ut_protocol::api::policy::{Venue, is_seat_lane};
 use ut_protocol::api::roles::AgentChoice;
 use ut_protocol::api::types::{
-    AgentSpec, Attempt, DeviceId, Epoch, InputId, LaneId, Origin, OriginKind, ProjectId, RoleName,
-    RunId, TsMs,
+    AgentSpec, Attempt, DeviceId, Domain, Epoch, InputId, LaneId, Origin, OriginKind, ProjectId,
+    RoleName, RunId, TsMs,
 };
 use ut_protocol::api::views::{RunStatus, ThreadKind};
 use ut_protocol::node::Fence;
@@ -40,6 +45,7 @@ use crate::store::{WriteTx, ids, now_ms};
 pub struct LaneInfo {
     pub id: LaneId,
     pub kind: ThreadKind,
+    pub domain: Domain,
     pub role: RoleName,
     pub project_id: Option<ProjectId>,
     /// `policy::is_seat_lane`: runs on the seat holder with the seat epoch.
@@ -51,6 +57,8 @@ pub struct LaneInfo {
 pub struct StartInput {
     pub id: InputId,
     pub kind: InputKind,
+    /// `inputs.source` (`console`, `feishu`, `timer` …).
+    pub source: String,
     pub origin: Origin,
     pub device: Option<DeviceId>,
     pub payload: InputPayload,
@@ -74,7 +82,29 @@ pub struct RunStart {
     pub agent: AgentSpec,
     pub roles_snapshot_id: Option<String>,
     pub origin: Origin,
+    /// Where the run happens ([`venue_for`]): with `origin` this fixes the bridge token's
+    /// `policy::self_scope` when the MCP package signs it.
+    pub venue: Venue,
     pub inputs: Vec<StartInput>,
+}
+
+/// Where a run happens, from its lane and the first input's source (12 §3.2, §读5.1).
+///
+/// - A work-domain or project lane is the workbench, whoever wrote.
+/// - A Feishu mirror lane, or source `feishu_group`, is a group (the narrower of the two Feishu venues: a
+///   mirror lane does not say whether it mirrors a DM).
+/// - Source `feishu` on any other lane is the owner's DM routed to it (feishu ingest's convention).
+/// - Everything else is the client.
+pub fn venue_for(lane: &LaneInfo, first_source: &str) -> Venue {
+    if lane.domain == Domain::Work || lane.project_id.is_some() {
+        Venue::Workbench
+    } else if lane.kind == ThreadKind::Feishu || first_source == "feishu_group" {
+        Venue::Group
+    } else if first_source == "feishu" {
+        Venue::Dm
+    } else {
+        Venue::Client
+    }
 }
 
 impl RunStart {
@@ -131,11 +161,14 @@ pub struct TickOutcome {
     pub actions: Vec<Action>,
     /// Earliest future `not_before` among queued inputs: tick again then.
     pub next_wake: Option<TsMs>,
+    /// Lanes that have queued inputs but no `lanes` row: those inputs wait until the lane is created.
+    pub unknown_lanes: Vec<LaneId>,
 }
 
 struct Pending {
     id: i64,
     kind: InputKind,
+    source: String,
     origin: Origin,
     device: Option<String>,
     payload: InputPayload,
@@ -153,6 +186,7 @@ impl Pending {
         StartInput {
             id: InputId(self.id.to_string()),
             kind: self.kind,
+            source: self.source.clone(),
             origin: self.origin.clone(),
             device: self.device.clone().map(DeviceId),
             payload: self.payload.clone(),
@@ -178,7 +212,7 @@ pub fn tick(
         .collect::<Result<_, _>>()?;
     let mut out = TickOutcome::default();
     for lane in lanes {
-        if let Some(action) = tick_lane(tx, now, roles, can_start, &lane)? {
+        if let Some(action) = tick_lane(tx, now, roles, can_start, &lane, &mut out)? {
             out.actions.push(action);
         }
     }
@@ -195,45 +229,57 @@ struct LaneRow {
     agent_override: Option<AgentSpec>,
 }
 
-fn lane_row(tx: &WriteTx<'_>, lane: &str) -> Result<Option<LaneRow>, LaneError> {
-    let row: Option<(String, String, Option<String>, Option<String>)> = tx
+enum Lookup {
+    Found(Box<LaneRow>),
+    Missing,
+    Unreadable,
+}
+
+fn lane_row(tx: &WriteTx<'_>, lane: &str) -> Result<Lookup, LaneError> {
+    type Row = (String, String, String, Option<String>, Option<String>);
+    let row: Option<Row> = tx
         .prepare_cached(
-            "SELECT kind, role, agent_override_json, project_id FROM lanes WHERE id = ?1",
+            "SELECT kind, domain, role, agent_override_json, project_id FROM lanes WHERE id = ?1",
         )?
-        .query_row([lane], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .query_row([lane], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
         .optional()?;
-    let Some((kind, role, over, project)) = row else {
-        return Ok(None);
+    let Some((kind, domain, role, over, project)) = row else {
+        return Ok(Lookup::Missing);
     };
-    let (Some(kind), Some(role)) = (
+    let (Some(kind), Some(domain), Some(role)) = (
         wire_parse::<ThreadKind>(&kind),
+        wire_parse::<Domain>(&domain),
         wire_parse::<RoleName>(&role),
     ) else {
         tracing::warn!(
             lane,
             kind,
+            domain,
             role,
-            "lane with unknown kind/role; not dispatching"
+            "lane with unknown kind/domain/role; not dispatching"
         );
-        return Ok(None);
+        return Ok(Lookup::Unreadable);
     };
     let agent_override = over.as_deref().map(serde_json::from_str).transpose()?;
-    Ok(Some(LaneRow {
+    Ok(Lookup::Found(Box::new(LaneRow {
         info: LaneInfo {
             id: LaneId(lane.to_owned()),
             kind,
+            domain,
             role,
             project_id: project.map(ProjectId),
             seat_lane: is_seat_lane(kind, role),
         },
         agent_override,
-    }))
+    })))
 }
 
 fn pending(tx: &WriteTx<'_>, lane: &str) -> Result<Vec<Pending>, LaneError> {
     let mut stmt = tx.prepare_cached(
         "SELECT id, kind, origin_kind, origin_label, device_id, payload_json, interject_applied,
-                not_before, ts
+                not_before, ts, source
          FROM inputs WHERE lane = ?1 AND status = 'received' ORDER BY id LIMIT 256",
     )?;
     let rows = stmt.query_map([lane], |r| {
@@ -247,15 +293,17 @@ fn pending(tx: &WriteTx<'_>, lane: &str) -> Result<Vec<Pending>, LaneError> {
             r.get::<_, Option<i64>>(6)?,
             r.get::<_, Option<i64>>(7)?,
             r.get::<_, i64>(8)?,
+            r.get::<_, String>(9)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, kind, ok, label, device, payload, ia, nb, ts) = row?;
+        let (id, kind, ok, label, device, payload, ia, nb, ts, source) = row?;
         out.push(Pending {
             id,
             // Unknown kinds/origins from a newer build: treat as the least privileged.
             kind: wire_parse(&kind).unwrap_or(InputKind::System),
+            source,
             origin: Origin {
                 kind: wire_parse(&ok).unwrap_or(OriginKind::Other),
                 label,
@@ -276,9 +324,15 @@ fn tick_lane(
     roles: &RoleTable,
     can_start: &dyn Fn(&LaneInfo) -> bool,
     lane: &str,
+    out: &mut TickOutcome,
 ) -> Result<Option<Action>, LaneError> {
-    let Some(row) = lane_row(tx, lane)? else {
-        return Ok(None);
+    let row = match lane_row(tx, lane)? {
+        Lookup::Found(row) => row,
+        Lookup::Missing => {
+            out.unknown_lanes.push(LaneId(lane.to_owned()));
+            return Ok(None);
+        }
+        Lookup::Unreadable => return Ok(None),
     };
     let queue = pending(tx, lane)?;
     // Nothing at or after the first exclusive input may run or interject until it is done.
@@ -301,12 +355,22 @@ fn tick_lane(
         if status != "running" {
             return Ok(None);
         }
+        // An exclusive input being processed is still a barrier: nothing joins its run.
+        let exclusive_running: bool = tx
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM inputs WHERE run_id = ?1 AND status = 'processing'
+                                AND json_extract(payload_json, '$.exclusive') = 1)",
+            )?
+            .query_row([&run], |r| r.get(0))?;
+        if exclusive_running {
+            return Ok(None);
+        }
         let offer: Vec<&Pending> = queue
             .iter()
             .filter(|p| {
                 p.id < barrier
                     && p.eligible(now)
-                    && p.kind.interjects()
+                    && p.kind.interjects(p.origin.kind)
                     && p.interject_applied.is_none()
             })
             .collect();
@@ -370,6 +434,7 @@ fn tick_lane(
     });
     let attempt = current_attempt(tx, lane)?;
     let origin = batch[0].origin.clone();
+    let venue = venue_for(&row.info, &batch[0].source);
     let run = RunId(ids::new_run_id());
     tx.prepare_cached(
         "INSERT INTO runs(id, lane, attempt, epoch, origin_kind, origin_label, role, agent_json, node_id,
@@ -397,13 +462,14 @@ fn tick_lane(
     }
     Ok(Some(Action::Start(Box::new(RunStart {
         run,
-        lane: row.info,
+        lane: row.info.clone(),
         attempt,
         epoch,
         node,
         agent,
         roles_snapshot_id: roles.snapshot_id.clone(),
         origin,
+        venue,
         inputs: batch.iter().map(|p| p.to_start()).collect(),
     }))))
 }
@@ -436,41 +502,61 @@ fn choose_batch(queue: &[Pending], barrier: i64, now: TsMs) -> Vec<&Pending> {
         .collect()
 }
 
-/// After a restart: ends runs that were active when the hub started and that no node holds any more.
-/// With side effects → `interrupted` (waits for the owner's "continue"); without → `failed` and the inputs
-/// queue again so they re-run on their own.
+/// Runs that are active right now. The dispatcher takes this set once at start, before its first claim,
+/// and recovers exactly these: no comparison against a wall-clock boot time, which a clock step would
+/// break.
+pub fn active_runs(conn: &rusqlite::Connection) -> Result<Vec<RunId>, LaneError> {
+    Ok(conn
+        .prepare_cached("SELECT id FROM runs WHERE status IN ('starting', 'running') ORDER BY id")?
+        .query_map([], |r| r.get(0).map(RunId))?
+        .collect::<Result<_, _>>()?)
+}
+
+/// After a restart: ends the `candidates` (runs active when the hub started, [`active_runs`]) that no
+/// node holds any more.
+///
+/// - Still `starting`, no node event yet and nothing noted ([`note_side_effect`](super::note_side_effect)):
+///   the agent never got going, so `failed` and the inputs queue again (re-runs on its own).
+/// - Anything further along (`running`, or any event or side effect): `interrupted`, whatever the
+///   run's origin. The agent may already have acted outside the hub, so it waits for the owner's
+///   "continue" as a `needs_you` item ([`interrupted_waiting`](super::interrupted_waiting)).
+///
+/// Candidates that already ended are skipped. Returns the runs it ended.
 pub fn recover_runs(
     tx: &WriteTx<'_>,
-    started_before: TsMs,
+    candidates: &[RunId],
     is_live: &dyn Fn(&RunId) -> bool,
 ) -> Result<Vec<RunId>, LaneError> {
-    let runs: Vec<(String, i64)> = tx
-        .prepare_cached(
-            "SELECT id, side_effects FROM runs
-             WHERE status IN ('starting', 'running') AND started_at < ?1",
-        )?
-        .query_map([started_before], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<_, _>>()?;
     let mut ended = Vec::new();
-    for (id, side_effects) in runs {
-        let run = RunId(id);
-        if is_live(&run) {
+    for run in candidates {
+        let row: Option<(String, i64, i64)> = tx
+            .prepare_cached(
+                "SELECT status, last_event_seq, side_effects FROM runs
+                 WHERE id = ?1 AND status IN ('starting', 'running')",
+            )?
+            .query_row([&run.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        let Some((status, last_seq, side_effects)) = row else {
+            continue;
+        };
+        if is_live(run) {
             continue;
         }
-        let end = if side_effects > 0 {
-            RunEnd {
-                stop_reason: Some("hub_restart".into()),
-                ..RunEnd::new(RunStatus::Interrupted)
-            }
-        } else {
+        let fresh = status == "starting" && last_seq == 0 && side_effects == 0;
+        let end = if fresh {
             RunEnd {
                 stop_reason: Some("hub_restart".into()),
                 requeue: Some(None),
                 ..RunEnd::new(RunStatus::Failed)
             }
+        } else {
+            RunEnd {
+                stop_reason: Some("hub_restart".into()),
+                ..RunEnd::new(RunStatus::Interrupted)
+            }
         };
-        if end_run(tx, &run, &end)? {
-            ended.push(run);
+        if end_run(tx, run, &end)? {
+            ended.push(run.clone());
         }
     }
     Ok(ended)
@@ -529,27 +615,44 @@ impl Dispatcher {
     async fn run(self) {
         let store = self.lanes.store().clone();
         let wake = self.lanes.wake_handle();
-        let boot = now_ms();
-        let recover_at = tokio::time::Instant::now() + self.opts.restart_grace;
-        let mut recovered = false;
+        // The runs to recover, taken before our first claim so none of ours can be in it.
+        let boot_runs = loop {
+            match store.write(|tx| active_runs(tx)).await {
+                Ok(runs) => break Arc::new(runs),
+                Err(LaneError::Store(crate::store::StoreError::Closed)) => return,
+                Err(e) => {
+                    tracing::warn!(error = %e, "reading active runs failed; retrying");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
+        };
+        let mut recover_at = tokio::time::Instant::now() + self.opts.restart_grace;
+        let mut recovered = boot_runs.is_empty();
+        let mut warned_lanes: HashSet<LaneId> = HashSet::new();
         let mut seq_rx = store.subscribe_seq();
         let mut seen = *seq_rx.borrow_and_update();
 
         loop {
             if !recovered && tokio::time::Instant::now() >= recover_at {
                 let launcher = self.launcher.clone();
+                let runs = boot_runs.clone();
                 match store
-                    .write(move |tx| recover_runs(tx, boot, &|r| launcher.is_live(r)))
+                    .write(move |tx| recover_runs(tx, &runs, &|r| launcher.is_live(r)))
                     .await
                 {
-                    Ok(ended) if !ended.is_empty() => {
-                        tracing::info!(count = ended.len(), "recovered runs after restart");
+                    Ok(ended) => {
+                        if !ended.is_empty() {
+                            tracing::info!(count = ended.len(), "recovered runs after restart");
+                        }
+                        recovered = true;
                     }
-                    Ok(_) => {}
                     Err(LaneError::Store(crate::store::StoreError::Closed)) => return,
-                    Err(e) => tracing::warn!(error = %e, "run recovery failed"),
+                    Err(e) => {
+                        // Retry: a lane whose run is never recovered stays blocked for good.
+                        tracing::warn!(error = %e, "run recovery failed; retrying");
+                        recover_at = tokio::time::Instant::now() + Duration::from_secs(1);
+                    }
                 }
-                recovered = true;
             }
 
             let roles = self.roles.current();
@@ -559,6 +662,11 @@ impl Dispatcher {
                 .await;
             let next_wake = match outcome {
                 Ok(out) => {
+                    for lane in &out.unknown_lanes {
+                        if warned_lanes.insert(lane.clone()) {
+                            tracing::warn!(lane = %lane, "inputs queued for a lane that does not exist; they wait until it is created");
+                        }
+                    }
                     for action in out.actions {
                         match action {
                             Action::Start(run) => self.launcher.start(*run),

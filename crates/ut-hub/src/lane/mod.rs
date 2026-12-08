@@ -11,6 +11,19 @@
 //!   for an old attempt, an old epoch or an ended run are dropped.
 //!
 //! The posting API only grows (the Feishu and MCP packages build on it).
+//!
+//! ## Posting conventions (Feishu, MCP, outbox, timers)
+//!
+//! - The owner's own words are `kind = user` with `origin.kind = owner`, whatever the channel: their
+//!   Feishu DM routed to a lane is `user` (source `feishu`), not `feishu`. Only `user` + `owner` may
+//!   interject into a running turn; [`post_in_tx`] refuses `user` from any other origin
+//!   ([`LaneError::UserFromNonOwner`]) because an owner run can read all of `self/`.
+//! - Poster-specific data goes in [`InputPayload::data`] (message row, timer fire, outbox id …), never as
+//!   extra top-level payload keys.
+//! - No wake call is needed: the dispatcher sees every committed insert through `change_log`. The
+//!   Feishu ingest's `LaneWake` can go.
+//! - `console:main` must exist before anything is posted to it: call [`ensure_main_lane`] (or
+//!   [`Lanes::ensure_main`]) at startup, else posts fail with [`LaneError::UnknownLane`].
 
 pub mod dispatch;
 pub mod runs;
@@ -23,7 +36,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Notify;
 use ut_protocol::api::types::{
-    BlobRef, DeviceId, Domain, InputId, LaneId, Origin, ProjectId, RoleName, RunId, TaskId, TsMs,
+    BlobRef, DeviceId, Domain, InputId, LaneId, Origin, OriginKind, ProjectId, RoleName, RunId,
+    TaskId, TsMs,
 };
 use ut_protocol::api::views::{ThreadKind, WorkdirView};
 
@@ -31,9 +45,11 @@ use crate::store::{Store, StoreError, WriteTx};
 
 pub use dispatch::{
     Action, Dispatcher, DispatcherOptions, InterjectRequest, LaneInfo, RunLauncher, RunStart,
-    StartInput, TickOutcome, recover_runs, tick,
+    StartInput, TickOutcome, active_runs, recover_runs, tick, venue_for,
 };
-pub use inbox::{post_in_tx, resume_interrupted_in_tx, withdraw_in_tx};
+pub use inbox::{
+    interrupted_waiting, post_in_tx, resume_interrupted_in_tx, resume_run_in_tx, withdraw_in_tx,
+};
 pub use runs::{
     Accept, RunEnd, StaleWhy, accept_event, check_fence, close_session, end_run, finish_run,
     interject_result, note_side_effect, open_session, set_session_ref,
@@ -68,9 +84,10 @@ impl InputKind {
     }
 
     /// Only the owner's own words go into a running turn; timer and system events wait for their own run
-    /// so a run's origin (and so its `self/` scope) never changes mid-run (12 §3.2).
-    pub fn interjects(self) -> bool {
-        matches!(self, Self::User)
+    /// so a run's origin (and so its `self/` scope) never changes mid-run (12 §3.2). Both the kind and the
+    /// origin are checked: a `user` input from anyone else must never ride on an owner run.
+    pub fn interjects(self, origin: OriginKind) -> bool {
+        matches!(self, Self::User) && origin == OriginKind::Owner
     }
 }
 
@@ -165,6 +182,9 @@ pub enum LaneError {
     UnknownRun(RunId),
     #[error("run {0} is not active")]
     RunNotActive(RunId),
+    /// `kind = user` is reserved for the owner's own words (it can interject into owner runs).
+    #[error("kind=user input from origin {0:?}; only the owner posts kind=user")]
+    UserFromNonOwner(OriginKind),
 }
 
 impl From<rusqlite::Error> for LaneError {
@@ -207,6 +227,11 @@ pub fn ensure_lane(tx: &WriteTx<'_>, spec: &LaneSpec) -> Result<bool, LaneError>
     Ok(n == 1)
 }
 
+/// Creates `console:main` if missing. Call once at hub start, before any poster runs.
+pub fn ensure_main_lane(tx: &WriteTx<'_>) -> Result<bool, LaneError> {
+    ensure_lane(tx, &LaneSpec::main())
+}
+
 /// Async handle over the store for posters outside a write transaction. Cheap to clone.
 ///
 /// Posters inside their own transaction call [`post_in_tx`] directly: the dispatcher wakes on the
@@ -233,6 +258,11 @@ impl Lanes {
         self.store.write(move |tx| ensure_lane(tx, &spec)).await
     }
 
+    /// [`ensure_main_lane`] for startup wiring.
+    pub async fn ensure_main(&self) -> Result<bool, LaneError> {
+        self.store.write(ensure_main_lane).await
+    }
+
     pub async fn post(&self, ev: LaneEvent) -> Result<Posted, LaneError> {
         self.store.write(move |tx| post_in_tx(tx, &ev)).await
     }
@@ -242,11 +272,16 @@ impl Lanes {
         self.store.write(move |tx| withdraw_in_tx(tx, &input)).await
     }
 
-    /// "Continue" on a lane whose run was interrupted with side effects: its inputs queue again.
+    /// "Continue" on a lane: the inputs of its most recently interrupted run queue again.
     pub async fn resume_interrupted(&self, lane: LaneId) -> Result<usize, LaneError> {
         self.store
             .write(move |tx| resume_interrupted_in_tx(tx, &lane))
             .await
+    }
+
+    /// "Continue" on one interrupted run (the `needs_you` item names it): its inputs queue again.
+    pub async fn resume_run(&self, run: RunId) -> Result<usize, LaneError> {
+        self.store.write(move |tx| resume_run_in_tx(tx, &run)).await
     }
 
     /// Re-check lanes now for reasons the database does not record (a launcher gained capacity, a node

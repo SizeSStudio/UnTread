@@ -10,6 +10,11 @@
 //! Missed fires (hub down, laptop asleep) are caught up once, not once per missed period, and marked
 //! `catchup` with the number of skipped occurrences, so "the daily reading arrives; a missed one is re-run
 //! and flagged" (12 §6 acceptance 6) holds without a burst of stale runs.
+//!
+//! Failed deliveries: a once-timer stays active and retries with backoff ([`MAX_FAILURES`] tries, then
+//! `gave_up` and a [`TimerAlert`]); a periodic one moves on (its next period is the retry) and alerts after
+//! [`MAX_FAILURES`] failures in a row. If the wall clock steps back after a fire, periodic dues left more
+//! than a period ahead are pulled back, so a brief forward jump does not silence a timer.
 
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -93,23 +98,35 @@ impl Default for TimerClock {
 }
 
 impl TimerClock {
-    /// `UT_TZ` (IANA name) if set and valid, else the system zone.
+    /// `UT_TZ` (IANA name) if set and valid, else the system zone (with a warning: a server's system zone
+    /// is often UTC, which would move every "09:00" job). The zone in effect is logged when the scheduler
+    /// starts ([`Timers::spawn`]).
     pub fn from_env() -> Self {
-        let tz = std::env::var("UT_TZ")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .and_then(|name| match TimeZone::get(name.trim()) {
-                Ok(tz) => Some(tz),
+        let tz = match std::env::var("UT_TZ") {
+            Ok(name) if !name.trim().is_empty() => match TimeZone::get(name.trim()) {
+                Ok(tz) => tz,
                 Err(e) => {
                     tracing::warn!(tz = name, error = %e, "UT_TZ not usable; using the system zone");
-                    None
+                    TimeZone::system()
                 }
-            })
-            .unwrap_or_else(TimeZone::system);
+            },
+            _ => {
+                tracing::warn!("UT_TZ not set; cron timers use the system zone");
+                TimeZone::system()
+            }
+        };
         Self {
             tz,
             ..Self::default()
         }
+    }
+
+    /// IANA name of the zone, or `"<fixed offset>"` style text when it has none.
+    pub fn zone_name(&self) -> String {
+        self.tz
+            .iana_name()
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{:?}", self.tz))
     }
 }
 
@@ -154,14 +171,16 @@ fn parse_cron(expr: &str) -> Result<Cron, TimerError> {
 
 /// Next cron time strictly after `after_ms`, in `tz` (DST gaps and folds handled by croner + jiff).
 pub fn next_cron(expr: &str, after_ms: TsMs, tz: &TimeZone) -> Result<TsMs, TimerError> {
-    let cron = parse_cron(expr)?;
+    next_of(&parse_cron(expr)?, after_ms, tz).ok_or_else(|| TimerError::NoNext(expr.to_owned()))
+}
+
+/// [`next_cron`] for an already parsed expression (parsing is the expensive part).
+fn next_of(cron: &Cron, after_ms: TsMs, tz: &TimeZone) -> Option<TsMs> {
     let start = Timestamp::from_millisecond(after_ms)
-        .map_err(|_| TimerError::NoNext(expr.to_owned()))?
+        .ok()?
         .to_zoned_datetime(tz.clone());
-    let next = cron
-        .find_next_occurrence(&start, false)
-        .map_err(|_| TimerError::NoNext(expr.to_owned()))?;
-    Ok(next.timestamp().as_millisecond())
+    let next = cron.find_next_occurrence(&start, false).ok()?;
+    Some(next.timestamp().as_millisecond())
 }
 
 fn every_ms(d: Duration) -> Result<i64, TimerError> {
@@ -174,7 +193,8 @@ fn every_ms(d: Duration) -> Result<i64, TimerError> {
 
 /// Inserts or updates a timer definition. Re-upserting the same cadence keeps the pending `due_at` and a
 /// paused status (config reloads on every boot must not shift or un-pause schedules); a changed cadence
-/// reschedules from now.
+/// reschedules from now. A once-timer re-upserted with the same time keeps its state: if it already
+/// fired (`done`) it does not fire again.
 pub fn upsert_in_tx(
     tx: &WriteTx<'_>,
     spec: &TimerSpec,
@@ -200,18 +220,43 @@ pub fn upsert_in_tx(
             )
         }
     };
+    let periodic = cron.is_some() || every.is_some();
+    let old: Option<(Option<String>, Option<i64>, i64, String)> = tx
+        .prepare_cached("SELECT cron, every_ms, due_at, status FROM timers WHERE id = ?1")?
+        .query_row([&spec.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    // (due_at, status, keep failure/retry state)
+    let (due, status, keep) = match old {
+        None => (due, "active".to_owned(), false),
+        Some((old_cron, old_every, old_due, old_status)) => {
+            let same = old_cron == cron && old_every == every;
+            // Periodic: same cadence keeps its pending due (a finished cron restarts). Once: same time
+            // keeps its state, `done` included.
+            let keep = if periodic {
+                old_status != "done"
+            } else {
+                old_due == due
+            };
+            if same && keep {
+                (old_due, old_status, true)
+            } else if old_status == "paused" {
+                (due, old_status, false)
+            } else {
+                (due, "active".to_owned(), false)
+            }
+        }
+    };
     tx.prepare_cached(
         "INSERT INTO timers(id, kind, lane, project_id, cron, every_ms, due_at, payload_json, status, created_by)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(id) DO UPDATE SET
            kind = excluded.kind, lane = excluded.lane, project_id = excluded.project_id,
-           payload_json = excluded.payload_json, created_by = excluded.created_by,
-           due_at = CASE
-             WHEN timers.status <> 'done' AND timers.cron IS excluded.cron AND timers.every_ms IS excluded.every_ms
-                  AND (excluded.cron IS NOT NULL OR excluded.every_ms IS NOT NULL)
-             THEN timers.due_at ELSE excluded.due_at END,
-           status = CASE WHEN timers.status = 'paused' THEN 'paused' ELSE 'active' END,
-           cron = excluded.cron, every_ms = excluded.every_ms",
+           cron = excluded.cron, every_ms = excluded.every_ms, due_at = excluded.due_at,
+           payload_json = excluded.payload_json, status = excluded.status, created_by = excluded.created_by,
+           failures = CASE WHEN ?11 THEN failures ELSE 0 END,
+           retry_at = CASE WHEN ?11 THEN retry_at ELSE NULL END",
     )?
     .execute(params![
         spec.id,
@@ -222,11 +267,11 @@ pub fn upsert_in_tx(
         every,
         due,
         serde_json::to_string(&spec.payload)?,
+        status,
         spec.created_by,
+        keep,
     ])?;
-    Ok(tx
-        .prepare_cached("SELECT due_at FROM timers WHERE id = ?1")?
-        .query_row([&spec.id], |r| r.get(0))?)
+    Ok(due)
 }
 
 /// Pauses a timer. `false` if unknown or already done.
@@ -259,8 +304,10 @@ pub fn resume_in_tx(tx: &WriteTx<'_>, id: &str, clock: &TimerClock) -> Result<bo
         // A paused once-timer whose time passed fires now (it was asked for, not periodic).
         now
     };
-    tx.prepare_cached("UPDATE timers SET status = 'active', due_at = ?2 WHERE id = ?1")?
-        .execute(params![id, due])?;
+    tx.prepare_cached(
+        "UPDATE timers SET status = 'active', due_at = ?2, retry_at = NULL, failures = 0 WHERE id = ?1",
+    )?
+    .execute(params![id, due])?;
     Ok(true)
 }
 
@@ -307,16 +354,77 @@ pub trait TimerHandler: Send + Sync + 'static {
 
 pub type Handlers = HashMap<TimerKind, Arc<dyn TimerHandler>>;
 
+/// A timer that keeps failing to deliver. Alert the owner on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimerAlert {
+    pub id: String,
+    /// Failures in a row.
+    pub failures: u32,
+    /// A once-timer that stopped retrying (`done`, `last_result = gave_up`).
+    pub gave_up: bool,
+}
+
 /// Outcome of one firing pass.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FireOutcome {
     pub fired: Vec<Fired>,
-    /// Earliest `due_at` still pending.
+    /// Earliest `due_at` (or retry time) still pending.
     pub next_due: Option<TsMs>,
+    pub alerts: Vec<TimerAlert>,
 }
 
 /// Most timers fired per transaction; the loop comes straight back for the rest.
 const FIRE_BATCH: usize = 64;
+
+/// Missed occurrences are counted up to here (`Fired.missed` saturates). Enough to tell "a few" from
+/// "weeks", cheap enough to stay inside the write transaction.
+pub const MISSED_CAP: u32 = 256;
+
+/// ※ Delivery tries before a once-timer gives up (and failures in a row before a periodic one alerts).
+pub const MAX_FAILURES: u32 = 5;
+
+/// Backoff before retry `n` (1-based) of a once-timer: 30 s, doubling, at most an hour.
+fn retry_backoff(n: u32) -> i64 {
+    (30_000i64 << n.saturating_sub(1).min(7)).min(3_600_000)
+}
+
+/// After the clock stepped back past a fire (`last_fired_at > now`), pulls periodic dues that sit more
+/// than a period ahead back to the first occurrence after now.
+fn realign_after_clock_step(
+    tx: &WriteTx<'_>,
+    now: TsMs,
+    clock: &TimerClock,
+) -> Result<(), TimerError> {
+    let rows: Vec<(String, Option<String>, Option<i64>, i64)> = tx
+        .prepare_cached(
+            "SELECT id, cron, every_ms, due_at FROM timers
+             WHERE status = 'active' AND last_fired_at > ?1 AND due_at > ?1
+               AND (cron IS NOT NULL OR every_ms IS NOT NULL)",
+        )?
+        .query_map([now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<Result<_, _>>()?;
+    for (id, cron, every, due) in rows {
+        let fixed = match (cron, every) {
+            (Some(expr), _) => parse_cron(&expr)
+                .ok()
+                .and_then(|c| next_of(&c, now, &clock.tz))
+                .filter(|next| due > *next),
+            (None, Some(ms)) if ms > 0 && due > now + ms => Some(due - ((due - now - 1) / ms) * ms),
+            _ => None,
+        };
+        if let Some(fixed) = fixed {
+            tracing::warn!(
+                timer = id,
+                from = due,
+                to = fixed,
+                "clock stepped back; rescheduling timer"
+            );
+            tx.prepare_cached("UPDATE timers SET due_at = ?2 WHERE id = ?1")?
+                .execute(params![id, fixed])?;
+        }
+    }
+    Ok(())
+}
 
 /// Fires every due timer at `now` in the caller's transaction.
 pub fn fire_due(
@@ -325,6 +433,7 @@ pub fn fire_due(
     clock: &TimerClock,
     handlers: &Handlers,
 ) -> Result<FireOutcome, TimerError> {
+    realign_after_clock_step(tx, now, clock)?;
     type Row = (
         String,
         String,
@@ -334,11 +443,13 @@ pub fn fire_due(
         Option<i64>,
         i64,
         String,
+        u32,
     );
     let due: Vec<Row> = tx
         .prepare_cached(
-            "SELECT id, kind, lane, project_id, cron, every_ms, due_at, payload_json FROM timers
-             WHERE status = 'active' AND due_at <= ?1 ORDER BY due_at, id LIMIT ?2",
+            "SELECT id, kind, lane, project_id, cron, every_ms, due_at, payload_json, failures FROM timers
+             WHERE status = 'active' AND COALESCE(retry_at, due_at) <= ?1
+             ORDER BY COALESCE(retry_at, due_at), id LIMIT ?2",
         )?
         .query_map(params![now, FIRE_BATCH as i64], |r| {
             Ok((
@@ -350,24 +461,33 @@ pub fn fire_due(
                 r.get(5)?,
                 r.get(6)?,
                 r.get(7)?,
+                r.get(8)?,
             ))
         })?
         .collect::<Result<_, _>>()?;
 
     let late_ms = i64::try_from(clock.late_after.as_millis()).unwrap_or(i64::MAX);
     let mut out = FireOutcome::default();
-    for (id, kind, lane, project, cron, every, due_at, payload) in due {
+    for (id, kind, lane, project, cron, every, due_at, payload, failures) in due {
         let Some(kind) = crate::lane::wire_parse::<TimerKind>(&kind) else {
             tracing::warn!(timer = id, kind, "unknown timer kind; pausing it");
             tx.execute("UPDATE timers SET status = 'paused' WHERE id = ?1", [&id])?;
             continue;
         };
+        let periodic = cron.is_some() || every.is_some();
         // Where it goes next, and how many periods were skipped on the way.
         let (next, missed) = match (&cron, every) {
-            (Some(expr), _) => match next_cron(expr, now, &clock.tz) {
-                Ok(next) => (Some(next), count_cron_missed(expr, due_at, now, &clock.tz)),
-                Err(e) => {
-                    tracing::warn!(timer = id, error = %e, "cron no longer evaluates; finishing timer");
+            (Some(expr), _) => match parse_cron(expr)
+                .ok()
+                .and_then(|c| next_of(&c, now, &clock.tz).map(|n| (c, n)))
+            {
+                Some((c, next)) => (Some(next), count_cron_missed(&c, due_at, now, &clock.tz)),
+                None => {
+                    tracing::warn!(
+                        timer = id,
+                        cron = expr,
+                        "cron no longer evaluates; finishing timer"
+                    );
                     (None, 0)
                 }
             },
@@ -375,7 +495,9 @@ pub fn fire_due(
                 let next = phase_next(due_at, ms, now);
                 (
                     Some(next),
-                    u32::try_from((now - due_at) / ms).unwrap_or(u32::MAX),
+                    u32::try_from((now - due_at) / ms)
+                        .unwrap_or(u32::MAX)
+                        .min(MISSED_CAP),
                 )
             }
             _ => (None, 0),
@@ -392,43 +514,91 @@ pub fn fire_due(
             payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
         };
         let delivered = deliver(tx, &fired, handlers);
-        let result = match (&delivered, fired.catchup) {
-            (Ok(true), true) => "catchup",
-            (Ok(true), false) => "ok",
-            (Ok(false), _) | (Err(_), _) => "skipped",
-        };
-        if let Err(e) = &delivered {
-            tracing::warn!(timer = fired.id, error = %e, "timer fire failed; advancing anyway");
-        }
-        match next {
-            Some(next) => tx
-                .prepare_cached(
-                    "UPDATE timers SET due_at = ?2, last_fired_at = ?3, last_result = ?4 WHERE id = ?1",
-                )?
-                .execute(params![id, next, now, result])?,
-            None => tx
-                .prepare_cached(
-                    "UPDATE timers SET status = 'done', last_fired_at = ?2, last_result = ?3 WHERE id = ?1",
-                )?
-                .execute(params![id, now, result])?,
-        };
-        if delivered.is_ok_and(|d| d) {
-            out.fired.push(fired);
+        match delivered {
+            Ok(sent) => {
+                let result = match (sent, fired.catchup) {
+                    (true, true) => "catchup",
+                    (true, false) => "ok",
+                    (false, _) => "skipped",
+                };
+                settle(tx, &id, next, now, result, 0)?;
+                if sent {
+                    out.fired.push(fired);
+                }
+            }
+            Err(e) => {
+                let failures = failures.saturating_add(1);
+                if periodic || failures >= MAX_FAILURES {
+                    // Periodic: the next period is the retry. Once: out of tries.
+                    let result = if periodic { "skipped" } else { "gave_up" };
+                    tracing::warn!(timer = fired.id, failures, error = %e, result, "timer fire failed");
+                    settle(tx, &id, next, now, result, failures)?;
+                    if !periodic || failures % MAX_FAILURES == 0 {
+                        tracing::error!(
+                            timer = fired.id,
+                            failures,
+                            gave_up = !periodic,
+                            "timer keeps failing"
+                        );
+                        out.alerts.push(TimerAlert {
+                            id,
+                            failures,
+                            gave_up: !periodic,
+                        });
+                    }
+                } else {
+                    let at = now + retry_backoff(failures);
+                    tracing::warn!(timer = fired.id, failures, retry_at = at, error = %e, "timer fire failed; retrying");
+                    tx.prepare_cached(
+                        "UPDATE timers SET retry_at = ?2, failures = ?3, last_fired_at = ?4,
+                                           last_result = 'retrying' WHERE id = ?1",
+                    )?
+                    .execute(params![id, at, failures, now])?;
+                }
+            }
         }
     }
     out.next_due = tx
-        .prepare_cached("SELECT MIN(due_at) FROM timers WHERE status = 'active'")?
+        .prepare_cached(
+            "SELECT MIN(COALESCE(retry_at, due_at)) FROM timers WHERE status = 'active'",
+        )?
         .query_row([], |r| r.get(0))?;
     Ok(out)
 }
 
-/// Cron occurrences in `(due_at, now]` (each one skipped by firing once), capped.
-fn count_cron_missed(expr: &str, due_at: TsMs, now: TsMs, tz: &TimeZone) -> u32 {
+/// Moves a fired timer on: to `next`, or `done` when there is none.
+fn settle(
+    tx: &WriteTx<'_>,
+    id: &str,
+    next: Option<TsMs>,
+    now: TsMs,
+    result: &str,
+    failures: u32,
+) -> Result<(), TimerError> {
+    match next {
+        Some(next) => tx
+            .prepare_cached(
+                "UPDATE timers SET due_at = ?2, last_fired_at = ?3, last_result = ?4, failures = ?5,
+                                   retry_at = NULL WHERE id = ?1",
+            )?
+            .execute(params![id, next, now, result, failures])?,
+        None => tx
+            .prepare_cached(
+                "UPDATE timers SET status = 'done', last_fired_at = ?2, last_result = ?3, failures = ?4,
+                                   retry_at = NULL WHERE id = ?1",
+            )?
+            .execute(params![id, now, result, failures])?,
+    };
+    Ok(())
+}
+
+/// Cron occurrences in `(due_at, now]` (each one skipped by firing once), up to [`MISSED_CAP`].
+fn count_cron_missed(cron: &Cron, due_at: TsMs, now: TsMs, tz: &TimeZone) -> u32 {
     let mut n = 0u32;
     let mut t = due_at;
-    while n < 10_000 {
-        match next_cron(expr, t, tz) {
-            Ok(next) if next <= now => {
+    while n < MISSED_CAP {
+        match next_of(cron, t, tz) {
+            Some(next) if next <= now => {
                 n += 1;
                 t = next;
             }
@@ -568,10 +738,22 @@ impl Timers {
         self.wake.notify_one();
     }
 
-    /// Runs the firing loop until the store closes.
+    /// Runs the firing loop until the store closes. Alerts are only logged; see [`Timers::spawn_with_alerts`].
     pub fn spawn(&self, handlers: Handlers) -> tokio::task::JoinHandle<()> {
+        self.spawn_with_alerts(handlers, |_| {})
+    }
+
+    /// [`Timers::spawn`], handing every [`TimerAlert`] to `alerts` (wire it to the owner's notifications);
+    /// they are also logged at `error`. A full batch leaves `next_due <= now`, so the loop comes straight
+    /// back for the rest.
+    pub fn spawn_with_alerts(
+        &self,
+        handlers: Handlers,
+        alerts: impl Fn(TimerAlert) + Send + Sync + 'static,
+    ) -> tokio::task::JoinHandle<()> {
         let this = self.clone();
         let handlers = Arc::new(handlers);
+        tracing::info!(tz = %self.clock.zone_name(), "timers started");
         tokio::spawn(async move {
             loop {
                 let clock = this.clock.clone();
@@ -580,8 +762,12 @@ impl Timers {
                     .store
                     .write(move |tx| fire_due(tx, now_ms(), &clock, &h))
                     .await;
+                if let Ok(out) = &pass {
+                    for a in &out.alerts {
+                        alerts(a.clone());
+                    }
+                }
                 let sleep = match pass {
-                    Ok(out) if out.fired.len() >= FIRE_BATCH => Duration::ZERO,
                     Ok(out) => out
                         .next_due
                         .map(|t| Duration::from_millis((t - now_ms()).max(0) as u64))
@@ -604,3 +790,6 @@ impl Timers {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod proptests;

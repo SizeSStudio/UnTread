@@ -435,46 +435,69 @@ fn fences_drop_stale_reports() {
     assert_eq!(run2.attempt, 1);
 }
 
+fn accept(store: &Store, fence: &Fence, seq: u64) -> Accept {
+    let f = fence.clone();
+    store
+        .write_blocking(move |tx| accept_event(tx, &f, seq))
+        .unwrap()
+}
+
+fn boot_set(store: &Store) -> Vec<RunId> {
+    store.read_blocking(active_runs).unwrap()
+}
+
 #[test]
-fn restart_recovery_requeues_or_interrupts() {
+fn restart_recovery_reruns_only_runs_that_never_started() {
     let dir = TempDir::new().unwrap();
     let store = open(&dir);
-    ensure(&store, general("th_a"));
-    ensure(&store, general("th_b"));
-    ensure(&store, general("th_c"));
+    for l in ["th_a", "th_b", "th_c", "th_d"] {
+        ensure(&store, general(l));
+    }
     let a = post(&store, user("th_a", "1"));
     let b = post(&store, user("th_b", "2"));
     post(&store, user("th_c", "3"));
+    let d = post(&store, ev("th_d", "4", OriginKind::Job, InputKind::Timer));
     let now = crate::store::now_ms();
     let runs = starts(&tick_at(&store, now));
-    let run_b = runs
-        .iter()
-        .find(|r| r.lane.id.0 == "th_b")
-        .unwrap()
-        .run
-        .clone();
-    let run_c = runs
-        .iter()
-        .find(|r| r.lane.id.0 == "th_c")
-        .unwrap()
-        .run
-        .clone();
-    let rb = run_b.clone();
-    store
-        .write_blocking(move |tx| note_side_effect(tx, &rb))
-        .unwrap();
+    let run = |l: &str| runs.iter().find(|r| r.lane.id.0 == l).unwrap().clone();
+    // b: running with a noted side effect; d: running (a timer run), nothing noted; a: never started.
+    accept(&store, &run("th_b").fence(), 1);
+    let rb = run("th_b").run;
+    assert!(
+        store
+            .write_blocking(move |tx| note_side_effect(tx, &rb))
+            .unwrap()
+    );
+    accept(&store, &run("th_d").fence(), 1);
 
-    let live = run_c.clone();
+    let live = run("th_c").run;
+    let set = boot_set(&store);
+    assert_eq!(set.len(), 4);
     let ended = store
-        .write_blocking(move |tx| recover_runs(tx, now + 1, &|r| *r == live))
+        .write_blocking(move |tx| recover_runs(tx, &set, &|r| *r == live))
         .unwrap();
-    assert_eq!(ended.len(), 2, "the live run is left alone");
+    assert_eq!(ended.len(), 3, "the live run is left alone");
     assert_eq!(
         input_status(&store, &a.input),
         "received",
-        "no side effects: re-run"
+        "never started: re-run"
     );
     assert_eq!(input_status(&store, &b.input), "interrupted");
+    assert_eq!(
+        input_status(&store, &d.input),
+        "interrupted",
+        "running without a noted side effect still waits for the owner (timer origin too)"
+    );
+    let waiting = store.read_blocking(interrupted_waiting).unwrap();
+    let mut on: Vec<_> = waiting.iter().map(|w| w.lane.clone().unwrap().0).collect();
+    on.sort();
+    assert_eq!(on, ["th_b", "th_d"]);
+    assert!(
+        waiting
+            .iter()
+            .all(|w| w.kind == ut_protocol::api::views::WaitingKind::NeedsYou)
+    );
+
     let again = starts(&tick_at(&store, now));
     assert_eq!(again.len(), 1);
     assert_eq!(again[0].lane.id.0, "th_a");
@@ -486,6 +509,76 @@ fn restart_recovery_requeues_or_interrupts() {
     let resumed = starts(&tick_at(&store, now));
     assert_eq!(resumed.len(), 1);
     assert_eq!(resumed[0].lane.id.0, "th_b");
+    assert_eq!(
+        store.read_blocking(interrupted_waiting).unwrap().len(),
+        1,
+        "resumed run leaves「等你」"
+    );
+}
+
+/// Regression (#361 review 5): recovery keyed on `started_at < boot` missed runs stamped by a clock that
+/// was ahead, leaving the lane blocked for good.
+#[test]
+fn recovery_uses_the_boot_set_not_the_clock() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    ensure(&store, general("th_a"));
+    let a = post(&store, user("th_a", "1"));
+    // Claimed while the clock was a day ahead.
+    let ahead = crate::store::now_ms() + 86_400_000;
+    let run = starts(&tick_at(&store, ahead)).remove(0);
+    let set = boot_set(&store);
+    assert_eq!(set, vec![run.run.clone()]);
+    let ended = store
+        .write_blocking(move |tx| recover_runs(tx, &set, &|_| false))
+        .unwrap();
+    assert_eq!(ended, vec![run.run]);
+    assert_eq!(input_status(&store, &a.input), "received");
+    assert_eq!(
+        starts(&tick_at(&store, crate::store::now_ms())).len(),
+        1,
+        "lane not stuck"
+    );
+}
+
+/// Regression (#361 review 6): "continue" re-queued every interrupted input the lane ever had.
+#[test]
+fn resume_continues_only_the_latest_interrupted_batch() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    ensure(&store, general("th_a"));
+    let now = crate::store::now_ms();
+    let mut ids = Vec::new();
+    for k in 0..2 {
+        let p = post(&store, user("th_a", &format!("{k}")));
+        let run = starts(&tick_at(&store, now)).remove(0);
+        accept(&store, &run.fence(), 1);
+        let set = boot_set(&store);
+        store
+            .write_blocking(move |tx| recover_runs(tx, &set, &|_| false))
+            .unwrap();
+        assert_eq!(input_status(&store, &p.input), "interrupted");
+        ids.push((p.input, run.run));
+    }
+    let n = store
+        .write_blocking(|tx| resume_interrupted_in_tx(tx, &LaneId("th_a".into())))
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(
+        input_status(&store, &ids[0].0),
+        "interrupted",
+        "older batch untouched"
+    );
+    assert_eq!(input_status(&store, &ids[1].0), "received");
+    // The older one resumes by run id.
+    let old = ids[0].1.clone();
+    assert_eq!(
+        store
+            .write_blocking(move |tx| resume_run_in_tx(tx, &old))
+            .unwrap(),
+        1
+    );
+    assert_eq!(input_status(&store, &ids[0].0), "received");
 }
 
 #[test]
@@ -600,12 +693,16 @@ async fn dispatcher_loop_loses_no_wakeups() {
         posters.push(tokio::spawn(async move {
             for i in 0..25 {
                 let lane = ["th_a", "th_b", "th_c"][(p + i) % 3];
-                let origin = if i % 4 == 0 {
-                    OriginKind::Job
+                let e = if i % 4 == 0 {
+                    ev(lane, &format!("{p}-{i}"), OriginKind::Job, InputKind::Timer)
                 } else {
-                    OriginKind::Owner
+                    ev(
+                        lane,
+                        &format!("{p}-{i}"),
+                        OriginKind::Owner,
+                        InputKind::User,
+                    )
                 };
-                let e = ev(lane, &format!("{p}-{i}"), origin, InputKind::User);
                 if p % 2 == 0 {
                     lanes.post(e).await.unwrap();
                 } else {
@@ -650,4 +747,231 @@ async fn dispatcher_loop_loses_no_wakeups() {
     let started = launcher.started.lock().unwrap();
     let total: usize = started.iter().map(|r| r.inputs.len()).sum();
     assert_eq!(total, 200, "every input ran exactly once");
+}
+
+/// Regression (#361 review 1): once the exclusive input was `processing`, later owner input was offered
+/// to its run as an interjection.
+#[test]
+fn exclusive_in_flight_blocks_interjection() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    ensure(&store, general("th_a"));
+    let mut x = user("th_a", "x");
+    x.payload.exclusive = true;
+    post(&store, x);
+    let now = crate::store::now_ms();
+    let run = starts(&tick_at(&store, now)).remove(0);
+    assert!(run.inputs[0].payload.exclusive);
+    accept(&store, &run.fence(), 1);
+    let later = post(&store, user("th_a", "after"));
+    assert!(
+        tick_at(&store, now).actions.is_empty(),
+        "nothing joins an exclusive input's run"
+    );
+    assert_eq!(input_status(&store, &later.input), "received");
+    finish(&store, &run, RunStatus::Done);
+    assert_eq!(texts(&starts(&tick_at(&store, now))[0]), ["msg after"]);
+}
+
+/// Regression (#361 review 2, 底线): `kind = user` from someone else rode into an owner run.
+#[test]
+fn user_kind_from_non_owner_is_refused_and_never_interjects() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    ensure(&store, general("th_a"));
+    for origin in [OriginKind::Other, OriginKind::Job, OriginKind::System] {
+        let err = store
+            .write_blocking(move |tx| post_in_tx(tx, &ev("th_a", "bad", origin, InputKind::User)))
+            .unwrap_err();
+        assert!(matches!(err, LaneError::UserFromNonOwner(o) if o == origin));
+    }
+    post(&store, user("th_a", "1"));
+    let now = crate::store::now_ms();
+    let run = starts(&tick_at(&store, now)).remove(0);
+    assert_eq!(run.origin.kind, OriginKind::Owner);
+    accept(&store, &run.fence(), 1);
+    // A poster that bypasses post_in_tx (raw insert) still cannot interject.
+    store
+        .write_blocking(|tx| {
+            tx.execute(
+                "INSERT INTO inputs(lane, kind, source, source_msg_id, origin_kind, origin_label, payload_json, status, ts)
+                 VALUES ('th_a', 'user', 'raw', 'r1', 'other', 'someone', '{\"text\":\"hi\"}', 'received', 0)",
+                [],
+            )?;
+            Ok::<_, LaneError>(())
+        })
+        .unwrap();
+    assert!(
+        tick_at(&store, now).actions.is_empty(),
+        "other-origin input not offered"
+    );
+}
+
+/// Regression (#361 review 3): every node event wrote a `run` row to `change_log`.
+#[test]
+fn node_events_emit_one_run_change() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    ensure(&store, general("th_a"));
+    post(&store, user("th_a", "1"));
+    let run = starts(&tick_at(&store, crate::store::now_ms())).remove(0);
+    for seq in 1..=20 {
+        assert_eq!(accept(&store, &run.fence(), seq), Accept::Fresh);
+    }
+    let r = run.run.0.clone();
+    let n: i64 = store
+        .read_blocking(move |c| {
+            Ok::<_, LaneError>(c.query_row(
+                "SELECT count(*) FROM change_log WHERE entity = 'run' AND ref = ?1",
+                [r],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(n, 2, "insert + starting→running only");
+}
+
+/// Regression (#361 review 8): each tick scanned all of `inputs`.
+#[test]
+fn tick_queries_use_the_received_index() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let plans: Vec<String> = store
+        .read_blocking(|c| {
+            let mut out = Vec::new();
+            for sql in [
+                "SELECT DISTINCT lane FROM inputs WHERE status = 'received' AND (not_before IS NULL OR not_before <= 1)",
+                "SELECT MIN(not_before) FROM inputs WHERE status = 'received' AND not_before > 1",
+                "SELECT id FROM inputs WHERE lane = 'x' AND status = 'received' ORDER BY id LIMIT 256",
+            ] {
+                let detail: Vec<String> = c
+                    .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                    .query_map([], |r| r.get::<_, String>(3))?
+                    .collect::<Result<_, _>>()?;
+                out.push(detail.join(" | "));
+            }
+            Ok::<_, LaneError>(out)
+        })
+        .unwrap();
+    for p in plans {
+        assert!(
+            p.contains("inputs_received"),
+            "plan does not use the partial index: {p}"
+        );
+    }
+}
+
+/// Regression (#361 review 13): inputs on a lane with no `lanes` row were stuck silently.
+#[test]
+fn inputs_on_a_missing_lane_are_reported() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    store
+        .write_blocking(|tx| {
+            tx.execute(
+                "INSERT INTO inputs(lane, kind, source, source_msg_id, origin_kind, origin_label, payload_json, status, ts)
+                 VALUES ('th_gone', 'timer', 'raw', 'g1', 'job', 'j', '{}', 'received', 0)",
+                [],
+            )?;
+            Ok::<_, LaneError>(())
+        })
+        .unwrap();
+    let out = tick_at(&store, crate::store::now_ms());
+    assert!(out.actions.is_empty());
+    assert_eq!(out.unknown_lanes, vec![LaneId("th_gone".into())]);
+}
+
+#[test]
+fn ending_a_run_revokes_its_bridge_tokens() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    ensure(&store, general("th_a"));
+    post(&store, user("th_a", "1"));
+    let run = starts(&tick_at(&store, crate::store::now_ms())).remove(0);
+    let r = run.run.0.clone();
+    store
+        .write_blocking(move |tx| {
+            for (hash, rid) in [("h1", r.as_str()), ("h2", "r_other")] {
+                tx.execute(
+                    "INSERT INTO bridge_tokens(token_hash, lane, run_id, origin_kind, venue, self_scope, attempt,
+                                               node_id, issued_at, expires_at)
+                     VALUES (?1, 'th_a', ?2, 'owner', 'workbench', 'item', 0, 'dev', 0, 9999999999999)",
+                    params![hash, rid],
+                )?;
+            }
+            Ok::<_, LaneError>(())
+        })
+        .unwrap();
+    finish(&store, &run, RunStatus::Done);
+    let rows: Vec<(String, Option<String>)> = store
+        .read_blocking(|c| {
+            Ok::<_, LaneError>(
+                c.prepare(
+                    "SELECT token_hash, revoke_reason FROM bridge_tokens ORDER BY token_hash",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?,
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        rows,
+        [("h1".into(), Some("run_ended".into())), ("h2".into(), None)]
+    );
+    // And a side effect for an ended run is refused: the caller must refuse the tool call.
+    let r = run.run.clone();
+    assert!(
+        !store
+            .write_blocking(move |tx| note_side_effect(tx, &r))
+            .unwrap()
+    );
+}
+
+#[test]
+fn run_start_carries_the_venue() {
+    use ut_protocol::api::policy::Venue;
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    assert!(store.write_blocking(ensure_main_lane).unwrap());
+    assert!(
+        !store.write_blocking(ensure_main_lane).unwrap(),
+        "idempotent"
+    );
+    set_seat(&store, 1, "active", Some("dev_mac"));
+    ensure(&store, general("th_work"));
+    let mut dm = user(MAIN_LANE, "dm");
+    dm.source = "feishu".into();
+    post(&store, dm);
+    post(&store, user("th_work", "w"));
+    let runs = starts(&tick_at(&store, crate::store::now_ms()));
+    let main = runs.iter().find(|r| r.lane.id.0 == MAIN_LANE).unwrap();
+    assert_eq!(main.venue, Venue::Dm);
+    assert_eq!(main.lane.domain, Domain::Personal);
+    assert_eq!(main.inputs[0].source, "feishu");
+    let work = runs.iter().find(|r| r.lane.id.0 == "th_work").unwrap();
+    assert_eq!(work.venue, Venue::Workbench);
+
+    let personal = |kind| LaneInfo {
+        id: LaneId("x".into()),
+        kind,
+        domain: Domain::Personal,
+        role: RoleName::Main,
+        project_id: None,
+        seat_lane: false,
+    };
+    assert_eq!(
+        venue_for(&personal(ThreadKind::General), "console"),
+        Venue::Client
+    );
+    assert_eq!(
+        venue_for(&personal(ThreadKind::Feishu), "feishu"),
+        Venue::Group
+    );
+    assert_eq!(
+        venue_for(&personal(ThreadKind::General), "feishu_group"),
+        Venue::Group
+    );
+    let mut pj = personal(ThreadKind::General);
+    pj.project_id = Some(ProjectId("pj_x".into()));
+    assert_eq!(venue_for(&pj, "console"), Venue::Workbench);
 }

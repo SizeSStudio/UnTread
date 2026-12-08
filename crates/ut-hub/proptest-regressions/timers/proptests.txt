@@ -1,0 +1,9 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc e3d0de653597ff2f1ad4add64f1edbdb6f1abc4212656c3405a20288ce530991 # shrinks to ops = [Jump(13818), Upsert { id: 0, cadence: 0, offset_s: 583 }, Jump(60)]
+cc f0c9f0d7e8031e782bb205df97d3eb15b443f3983e03eb631edb56008cd36153 # shrinks to ops = [Upsert { id: 0, cadence: 0, offset_s: 0 }, Upsert { id: 1, cadence: 0, offset_s: 0 }, Fire, Upsert { id: 0, cadence: 1, offset_s: 61 }, Fire]
+cc 666c3fbf03981ea240d2d7025299dd8bbe9e7d1abd018c0680a1614b49289f3b # shrinks to ops = [Upsert { id: 3, cadence: 0, offset_s: 0 }, Upsert { id: 0, cadence: 0, offset_s: 0 }, Fire, Reupsert(3)]

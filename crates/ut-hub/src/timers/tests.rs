@@ -1,4 +1,4 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tempfile::TempDir;
@@ -204,21 +204,71 @@ fn every_keeps_phase_and_once_finishes() {
     assert_eq!(seen.lock().unwrap().len(), 3);
 }
 
+fn count(store: &Store, sql: &'static str) -> i64 {
+    store
+        .read_blocking(move |c| Ok::<_, StoreError>(c.query_row(sql, [], |r| r.get(0))?))
+        .unwrap()
+}
+
+fn retry_state(store: &Store, id: &str) -> (Option<i64>, u32) {
+    let id = id.to_owned();
+    store
+        .read_blocking(move |c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT retry_at, failures FROM timers WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap()
+}
+
+/// Handler that fails while `fail` is set and records successful fires.
+struct Flaky {
+    fail: Flag,
+    ok: Seen,
+}
+
+impl TimerHandler for Flaky {
+    fn fire(&self, tx: &WriteTx<'_>, t: &Fired) -> Result<(), StoreError> {
+        // Writes, then (maybe) fails: the write must roll back with it.
+        tx.execute(
+            "INSERT INTO kv(key, value_json, updated_at) VALUES (?1, '1', 0)
+             ON CONFLICT(key) DO UPDATE SET value_json = value_json + 1",
+            [format!("fired:{}", t.id)],
+        )?;
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StoreError::Closed);
+        }
+        self.ok.lock().unwrap().push((t.id.clone(), t.due_at));
+        Ok(())
+    }
+}
+
+type Flag = Arc<std::sync::atomic::AtomicBool>;
+type Seen = Arc<Mutex<Vec<(String, TsMs)>>>;
+
+fn flaky() -> (Handlers, Flag, Seen) {
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let ok = Arc::new(Mutex::new(Vec::new()));
+    let mut h = Handlers::new();
+    for kind in [TimerKind::Retry, TimerKind::Probe, TimerKind::Followup] {
+        h.insert(
+            kind,
+            Arc::new(Flaky {
+                fail: fail.clone(),
+                ok: ok.clone(),
+            }) as Arc<dyn TimerHandler>,
+        );
+    }
+    (h, fail, ok)
+}
+
+/// Regression (#361 review 9): a failed once-timer was marked done and never retried.
 #[test]
-fn failing_handler_is_isolated_and_missing_handler_skips() {
+fn failing_once_timer_retries_with_backoff_then_gives_up() {
     let dir = TempDir::new().unwrap();
     let store = open(&dir);
-    struct Boom;
-    impl TimerHandler for Boom {
-        fn fire(&self, tx: &WriteTx<'_>, _t: &Fired) -> Result<(), StoreError> {
-            // Writes, then fails: the write must roll back with it.
-            tx.execute(
-                "INSERT INTO kv(key, value_json, updated_at) VALUES ('boom', '1', 0)",
-                [],
-            )?;
-            Err(StoreError::Closed)
-        }
-    }
     let t0 = 1_800_000_000_000;
     for (id, kind) in [("retry:a", TimerKind::Retry), ("rel:a", TimerKind::Release)] {
         let mut s = spec(id, Cadence::Once);
@@ -226,28 +276,219 @@ fn failing_handler_is_isolated_and_missing_handler_skips() {
         s.first_due = Some(t0);
         upsert(&store, s);
     }
-    let mut h = Handlers::new();
-    h.insert(TimerKind::Retry, Arc::new(Boom) as Arc<dyn TimerHandler>);
-    let out = fire(&store, t0, h);
+    let (h, _fail, ok) = flaky();
+    let out = fire(&store, t0, h.clone());
     assert!(out.fired.is_empty());
+    assert!(out.alerts.is_empty());
     assert_eq!(
         row(&store, "retry:a"),
-        (t0, "done".into(), Some("skipped".into()))
+        (t0, "active".into(), Some("retrying".into())),
+        "a failed once-timer stays active"
     );
+    assert_eq!(retry_state(&store, "retry:a"), (Some(t0 + 30_000), 1));
     assert_eq!(
         row(&store, "rel:a"),
-        (t0, "done".into(), Some("skipped".into()))
+        (t0, "done".into(), Some("skipped".into())),
+        "no handler: nothing to retry"
     );
-    let boom: i64 = store
-        .read_blocking(|c| {
-            Ok::<_, StoreError>(c.query_row(
-                "SELECT count(*) FROM kv WHERE key = 'boom'",
-                [],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(boom, 0, "failed handler's writes rolled back");
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM kv WHERE key LIKE 'fired:%'"),
+        0,
+        "failed handler's writes rolled back"
+    );
+    assert_eq!(out.next_due, Some(t0 + 30_000));
+    // Not before the backoff.
+    assert!(fire(&store, t0 + 29_999, h.clone()).fired.is_empty());
+    assert_eq!(retry_state(&store, "retry:a").1, 1);
+
+    // Retries at +30 s, +60 s, +120 s, +240 s; the fifth failure gives up and alerts.
+    let mut at = t0 + 30_000;
+    let mut alerts = Vec::new();
+    for n in 2..=MAX_FAILURES {
+        let out = fire(&store, at, h.clone());
+        alerts.extend(out.alerts);
+        if n < MAX_FAILURES {
+            let (retry, failures) = retry_state(&store, "retry:a");
+            assert_eq!(failures, n);
+            assert_eq!(retry, Some(at + (30_000 << (n - 1))));
+            at = retry.unwrap();
+        }
+    }
+    assert_eq!(
+        alerts,
+        [TimerAlert {
+            id: "retry:a".into(),
+            failures: MAX_FAILURES,
+            gave_up: true
+        }]
+    );
+    assert_eq!(
+        row(&store, "retry:a"),
+        (t0, "done".into(), Some("gave_up".into()))
+    );
+    assert!(ok.lock().unwrap().is_empty());
+}
+
+#[test]
+fn once_timer_retry_succeeds_with_its_original_due() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let t0 = 1_800_000_000_000;
+    let mut s = spec("fu_x", Cadence::Once);
+    s.kind = TimerKind::Followup;
+    s.first_due = Some(t0);
+    upsert(&store, s.clone());
+    let (h, fail, ok) = flaky();
+    fire(&store, t0, h.clone());
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    let out = fire(&store, t0 + 30_000, h.clone());
+    assert_eq!(out.fired.len(), 1);
+    assert_eq!(
+        out.fired[0].due_at, t0,
+        "the fire keeps its due (lane dedupe key)"
+    );
+    assert_eq!(row(&store, "fu_x"), (t0, "done".into(), Some("ok".into())));
+    assert_eq!(retry_state(&store, "fu_x"), (None, 0));
+    // A boot reload of the same definition does not fire it again (#361 review 10).
+    upsert(&store, s);
+    assert_eq!(row(&store, "fu_x").1, "done");
+    assert!(fire(&store, t0 + 3_600_000, h).fired.is_empty());
+    assert_eq!(*ok.lock().unwrap(), [("fu_x".to_owned(), t0)]);
+}
+
+#[test]
+fn periodic_timer_moves_on_after_a_failure_and_alerts_on_a_streak() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let t0 = 1_800_000_000_000;
+    let mut s = spec("probe:x", Cadence::Every(Duration::from_secs(60)));
+    s.kind = TimerKind::Probe;
+    s.first_due = Some(t0);
+    upsert(&store, s);
+    let (h, fail, _ok) = flaky();
+    let mut alerts = Vec::new();
+    for k in 0..MAX_FAILURES as i64 {
+        let out = fire(&store, t0 + k * 60_000, h.clone());
+        alerts.extend(out.alerts);
+        assert_eq!(
+            row(&store, "probe:x").0,
+            t0 + (k + 1) * 60_000,
+            "next period is the retry"
+        );
+    }
+    assert_eq!(alerts.len(), 1);
+    assert!(!alerts[0].gave_up);
+    assert_eq!(row(&store, "probe:x").1, "active");
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    fire(&store, t0 + 5 * 60_000, h);
+    assert_eq!(
+        retry_state(&store, "probe:x").1,
+        0,
+        "success clears the streak"
+    );
+}
+
+/// Regression (#361 review 10): a finished once-timer re-upserted (every boot reloads definitions) fired
+/// again.
+#[test]
+fn done_once_timer_is_not_reactivated_by_the_same_definition() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let t0 = 1_800_000_000_000;
+    let mut s = spec("fu_once", Cadence::Once);
+    s.kind = TimerKind::Followup;
+    s.first_due = Some(t0);
+    upsert(&store, s.clone());
+    let (h, fail, ok) = flaky();
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(fire(&store, t0, h.clone()).fired.len(), 1);
+    for _ in 0..3 {
+        upsert(&store, s.clone());
+        assert!(fire(&store, t0 + 10_000, h.clone()).fired.is_empty());
+    }
+    assert_eq!(row(&store, "fu_once").1, "done");
+    // A new time is a new reminder.
+    s.first_due = Some(t0 + 20_000);
+    upsert(&store, s);
+    assert_eq!(row(&store, "fu_once").1, "active");
+    assert_eq!(fire(&store, t0 + 20_000, h).fired.len(), 1);
+    assert_eq!(ok.lock().unwrap().len(), 2);
+}
+
+/// Regression (#361 review 11): after a brief forward clock jump, due_at stayed in the future.
+#[test]
+fn clock_stepping_back_pulls_periodic_dues_back() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let t0 = ms("2026-01-05T07:00:00Z");
+    let mut every = spec("probe:e", Cadence::Every(Duration::from_secs(600)));
+    every.kind = TimerKind::Probe;
+    every.first_due = Some(t0);
+    upsert(&store, every);
+    let mut daily = spec("job:d", Cadence::Cron("0 9 * * *".into()));
+    daily.kind = TimerKind::Followup;
+    daily.first_due = Some(t0);
+    upsert(&store, daily);
+    let (h, fail, _ok) = flaky();
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(fire(&store, t0, h.clone()).fired.len(), 2);
+
+    // Clock jumps three days ahead, both fire there, then the clock comes back.
+    let ahead = t0 + 3 * 86_400_000;
+    assert_eq!(fire(&store, ahead, h.clone()).fired.len(), 2);
+    assert!(row(&store, "job:d").0 > ahead);
+    let back = t0 + 120_000;
+    let out = fire(&store, back, h.clone());
+    assert!(out.fired.is_empty());
+    assert_eq!(
+        row(&store, "probe:e").0,
+        t0 + 600_000,
+        "back on the grid, one period ahead at most"
+    );
+    assert_eq!(
+        row(&store, "job:d").0,
+        ms("2026-01-05T08:00:00Z"),
+        "next 09:00 Berlin after now"
+    );
+    assert_eq!(out.next_due, Some(t0 + 600_000));
+    // A due legitimately far ahead without a fire in the future is left alone.
+    let mut later = spec("probe:later", Cadence::Every(Duration::from_secs(60)));
+    later.kind = TimerKind::Probe;
+    later.first_due = Some(t0 + 86_400_000);
+    upsert(&store, later);
+    fire(&store, back, h);
+    assert_eq!(row(&store, "probe:later").0, t0 + 86_400_000);
+}
+
+/// Regression (#361 review 7): catching up 64 minutely crons after a long outage took 2.5 s inside the
+/// write transaction (every count re-parsed the expression, up to 10 000 steps each).
+#[test]
+fn catching_up_many_crons_stays_fast() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let now = ms("2026-03-01T00:00:00Z");
+    for k in 0..64 {
+        let mut s = spec(&format!("job:{k}"), Cadence::Cron("* * * * *".into()));
+        s.kind = TimerKind::Followup;
+        s.first_due = Some(now - 30 * 86_400_000);
+        upsert(&store, s);
+    }
+    let (h, fail, _ok) = flaky();
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let out = fire(&store, now, h);
+    let took = started.elapsed();
+    assert_eq!(out.fired.len(), 64);
+    assert!(
+        out.fired
+            .iter()
+            .all(|f| f.missed == MISSED_CAP && f.catchup)
+    );
+    eprintln!("64 crons caught up in {took:?}");
+    assert!(
+        took < Duration::from_millis(1_500),
+        "catch-up took {took:?}"
+    );
 }
 
 #[test]
