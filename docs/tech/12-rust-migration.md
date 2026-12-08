@@ -1,288 +1,271 @@
-# 12 · v0.30 全栈 Rust + `longbridge/nsh` 重构与多 Agent 施工规约
+# 12 · v0.30 全栈 Rust 重来：施工总规约
 
-> **状态**：方向我定（2026-12-08，§0）；具体选型以 R0 探针（§7）实测为准，探针不过的项回 §0.2 换复用对象，不硬写。独立集成分支 `refactor/rust-v030`。  
-> **定位**：在不丢失任何一处线上数据（原地兼容 `sbot.db` `PRAGMA user_version = 9` 与 `kb.db`）的前提下，将 `protocol/`、`relay/`、`kb/`、`node/`、`hub/` 与 `clients/` **全栈替换为纯 Rust**，并以 [`longbridge/nsh`](https://github.com/longbridge/nsh)（**纯 Rust 模式 `--template rust`，零 QuickJS VM**）统一桌面与移动原生客户端，同时完成 **Calm 陪伴态 ↔ ADE 工程态** 架构精炼。  
-> **施工纪律**：R0–R6 期间所有子波次 PR 一律合入 `--base refactor/rust-v030`，**绝不直接触碰 `main`**（避免触发线上 `sbot-deploy.timer` 重启生产实例）；待 R7 演练与 7 天观察通过、用户点头后再一次性切入 `main` 并清理旧 TS 目录与 `core/`。
-
----
-
-## 0. 总原则（2026-12-08 我定；后文与此冲突以此为准）
-
-### 0.1 重来，不移植
-- TS 基线（`main` 上的 `core/`、`protocol/`、`hub/`、`node/`、`relay/`、`kb/`、`clients/`）2026-12-08 起冻结：不加功能，只修线上故障。R7 前我日常用 T3 Code、Antigravity。
-- Rust 侧按 DESIGN 从头写；TS 只当数据格式和踩坑记录的参考，不逐文件翻译。
-- 只保**数据**兼容：`sbot.db`（v9，原地开）、`kb.db`、Pi JSONL 会话（可读、可导入）、`config/`、`self.yaml`。
-- 不保 TS 线协议互通：R7 一次换掉主、节点、桌面、手机，设备重新配对一次；不做 Rust↔TS 字节互测。`ut-protocol` 只加不减从 Rust 首版快照起算。
-
-### 0.2 复用优先，我们写胶水
-- 先找维护中的开源件（看最近提交、下载量、许可证）；自写要在 PR 里写一句为什么没复用。
-- 自写只留：主 agent 循环与 lane、工具三列表与 `selfGuard`、审批/发件箱、Inbox/Tasks/DAG、记忆与五环账本、各家之间的翻译层。
-- 「零 Node/Python」只管我们自己的代码；外部工具（`lark-cli`、浏览器 MCP、排盘插件）自带运行时可以。
-- 选型（2026-12-08 查过 crates.io / GitHub 均在维护；R0 探针确认后锁版本）：
-
-| 需要 | 复用 | 我们只写 | 替掉的原自写方案 |
-|---|---|---|---|
-| 多家模型 | `genai`（原生协议：Anthropic、OpenAI Chat/Responses、Gemini、Ollama、DeepSeek、Qwen、Kimi 等） | 多 Key 轮转、INV-A6 拒绝缓存、Active Image Manager、MCP 三档压缩 | 4 套协议客户端 |
-| MCP | `rmcp`（官方） | 三档压缩策略 | — |
-| ACP | `agent-client-protocol`（官方） | 各家适配差异 | 移植 `executors/acp-wire.ts` |
-| Noise NK | `snow` | Envelope、分片、重放窗 | — |
-| 终端 | `portable-pty` + `vt100`（重连给屏幕快照，不只回放原始字节） | 会话池、OSC 7501 | 只靠 64 KiB 原始环形缓冲 |
-| 飞书 | 官方 `lark-cli`（`event consume` NDJSON 收事件、发消息、user 身份） | 斜杠命令、CardKit 限频、打码日志 | `prost` + `pbbp2` 自写长连接（P-R5 不过再写） |
-| 文档提取 | `xberg`（MIT，原 kreuzberg；HTML/Office/PDF/OCR），表格不够补 `calamine` | `parse_cache` | `zip` + `quick-xml` + PDF 自写提取 |
-| Markdown | `pulldown-cmark` 或 `comrak` | 流式未闭合补齐（G9） | 自写解析 |
-| 密钥库 | `keyring-core` + apple / windows / dbus-secret-service / android store | Android 硬件 Ed25519 签名仍在 Kotlin 壳（G7） | 各平台 FFI |
-| S3 / Vault | `object_store` | `UTEV1` 信封 | 自写 SigV4 |
-| 备份 / 记忆 git | `age` / `gix` | — | — |
-| 盘面图 | `resvg` | SVG 模板 | — |
-| 历法 | `tyme4rs`（干支、节气、农历） | 排盘规则 | 自写历法计算 |
-| 排盘 | 照旧调 ziwei-chart 等插件脚本（外部命令） | 结果解析 | `ut-hub-lens` 全量重写排盘引擎 |
-| 浏览器 | `@playwright/mcp --extension` 或 `chrome-devtools-mcp`，挂在节点上给 agent | 按 Tab 授权开关 | 自写 MV3 扩展 + loopback WS |
-| 桌面原生 | `rfd`、`tray-icon`、`global-hotkey` | — | — |
-| 客户端 UI | `longbridge/nsh`（锁 SHA，G5） | `ut-app/src/ui/` 薄封装 | — |
-
-### 0.3 安全放宽已确认
-- §1.2 表里的放宽我 2026-12-08 再次确认：限制多到用起来总被拦，还不如直接用原生工具，那就没意义了。
-- 已知取舍（我知情接受）：主壳加载远程图片、制品 `<WebView>` 默认联网，被注入的输出可以借图片 URL 或页面请求把内容带出去。不为此加拦截；§1.3 三条底线不变。
+> **状态**：草案，待 Fable 终审后开工（2026-12-08）。本文件是 v0.30 唯一施工真源；`docs/design/` 正文与本文件冲突时以本文件为准，并在同一 PR 里改正正文。
+> **分支**：所有 v0.30 PR 提向 `refactor/rust-v030`，不进 `main`，直到 S1 切换（§9）。
+> **怎么读**：§0 是我定的事，不再讨论；§1–§8 是按 §0 推出来的设计；带 ※ 的是 agent 按原则推的默认，不对就否。
 
 ---
 
-## 1. 为什么做全栈 Rust + 纯 Rust NSH，以及本次精炼了什么
+## 0. 我定的（2026-12-08，两轮评审 + 逐题拍板）
 
-### 1.1 现网 TS 栈的真实瓶颈
-1. **多运行时包袱与客户端分裂**：现网并存 Node 24/26、Electron 45（[`clients/desktop/`](../../clients/desktop) 通过 `ELECTRON_RUN_AS_NODE=1` 拉起 4 套 JS 子进程）、React 19 + Vite（[`clients/web/`](../../clients/web)，7.4 万行）、Expo 58 + RN 0.88（[`clients/app/`](../../clients/app)，1.4 万行），外加 [`kb/`](../../kb) 暗藏的 `python3` / `node .mjs` / `swift` 子进程调用；桌面常驻数百 MB，桌面与手机界面彻底割裂。
-2. **模型层协议耦合**：[`docs/benchmark/data.json`](../benchmark/data.json) 暴露历史对话层绑死 Anthropic `/v1/messages` 假设（20 个预设中 18 个在对话层不通，Ollama 空 Key 被拒）。
-3. **Web/DOM 时代的过度防御仪式**：`ut-app://` 与 `ut-artifact://` 双协议暂存、主壳禁 HTML/远程图片、逐件切离线 CSP、27+4 恶意样本 `--selftest` 以及每次点常规 `https://` 外链弹窗确认，本质都是在替「Chromium DOM 渲染进程一旦 XSS 就能调 IPC 偷密钥」买单——在没有 HTML DOM 和 JS VM 的纯 Rust 原生 UI 壳中，这套攻击面天然不复存在。
-
-### 1.2 用户拍板的设计精炼（D 级修订备忘）
-以下放宽与精炼由用户亲自定夺（同步记入 [`docs/DESIGN.md`](../DESIGN.md)、[`design/01-do.md`](../design/01-do.md)、[`design/08-client.md`](../design/08-client.md)、[`design/99-appendix.md`](../design/99-appendix.md)、[`design/changelog.md`](../design/changelog.md)）：
-
-| 维度 | 旧设计（v0.26–v0.27） | v0.30 精炼定稿 |
+| # | 决定 | 一句话原因 |
 |---|---|---|
-| **主壳内容与制品渲染**（§触6.3 D14 / §触6.8） | Electron 主壳禁 HTML/远程图片；双协议 `ut-app://` + `ut-artifact://`；逐件切离线 CSP；27 恶意样本 `--selftest` | **纯 Rust NSH 主壳无 DOM、无 JS 引擎，天然免疫 Web XSS**。主壳 `<TextView>` 正常渲染富文本/图片/表格/KaTeX 公式/代码块；HTML/React/Mermaid/SVG/PDF 制品统一在能力隔离的 `<WebView>` 中实时预览（默认联网、不挂载任何密钥签名或宿主 FS 桥）；取消 `ut-artifact://` 暂存、逐件切离线 CSP 与 27 样本 `--selftest` 仪式 |
-| **外链点击行为**（§触6.8） | 每次点外部链接均弹窗二次确认 | 仅拦截危险伪协议（`javascript:` / `data:text/html` / 非授权 `file:`）；常规 `https://` / `mailto:` 直接打开，代码与笔记路径走 ADE 智能链接路由 |
-| **客户端布局与灵活度**（§触6.1–6.3） | 桌面固定 3 栏 React Web、手机阉割为 3 屏 Expo 伴侣，无内置真终端与自由分屏 | 一套纯 Rust `ut-app` 支撑 **Calm 陪伴态 ↔ ADE 工程态**（`⌘⇧A` 切换）：底层基于 `nsh_base::dock_area` 自由拖曳分屏/Tab 停靠；手机自动收敛为 4 Tab + 侧滑项目/Agent 抽屉，同样可看转录、批卡、发终端指令 |
-| **Linux 重型沙箱位置**（§办1.3 / §底3.6） | `sbot-w` / `bwrap` / `iptables` / `worker-exec` 耦合在主路径叙述中 | 回归 [`design/00-why.md §0.4`](../design/00-why.md)「除非我主动说过，不做限制」：退为 Linux 服务器纯可选运维增强件，不侵入主架构与个人本机 ADE 灵活度 |
-| **模型与网关层**（§办1.1 / §办2） | `pi-coding-agent` JS SDK + Anthropic 端点假设 | `ut-hub-runner` 与 `ut-hub` Proxy 原生一等支持 **Anthropic Messages、OpenAI (Chat + Responses)、Gemini、Ollama/LM Studio（支持空 Key）**，支持单端点多 Key 故障轮转 |
+| D1 | 整体用 Rust 重来，不移植 TS；TS（`main` 上的 `core/ protocol/ hub/ node/ relay/ kb/ clients/`）冻结，只修线上故障 | 上一轮重写方向也不对，再改是贴膏药 |
+| D2 | 复用优先，我们写胶水；自写要在 PR 里说为什么没复用 | 相信开源 |
+| D3 | 安全放宽：主壳渲染富文本和远程图片、外链直接打开、Linux 重沙箱可选；远程图片/联网页面的外带风险知情接受 | 限制多到总被拦，还不如用原生工具 |
+| D4 | **一个界面解决干活**，不把干活留在别的工具里 | 核心问题是 UT 干活能力太差 |
+| D5 | **UT 不做模型网关和多 Key 轮转**；每个角色直接指定一个 agent（可附模型），agent 背后是订阅还是 magpie 无所谓 | 角色→agent 是唯一的模型层 |
+| D6 | 客户端自己用 `longbridge/nsh`（纯 Rust 模式）写；Paseo（Apache-2.0）、T3 Code（MIT）只借交互和适配写法 | 想自己写一个 |
+| D7 | 主 agent 席位在节点上：Mac 优先，Mac 离线由 VPS 节点同类 agent 接手，Mac 回来再切回 | 活在 Mac 上；always-on 要有人接 |
+| D8 | 第一段桌面先行；安卓第二段，先做派单和跟 agent 对话，看板慢慢来 | 干活在桌面；安卓派单交流可借鉴的多 |
+| D9 | 第一段直接原地切换，不先在副本和测试机器人上试 | — |
+| D10 | 不再叫 `sbot`，全部改 `ut`（§9.2） | — |
+| D11 | 飞书交互可以推倒重做 | 现在的飞书交互不好用，我几乎不用 |
+| D12 | 切换只带文件；`ut.db` 新表结构、空库起步；消息和事项从飞书重读重分拣；旧库只读存档，不写导入器 | 不被旧表结构绑住 |
+| D13 | 主 agent 用 Antigravity `agy`，经符合 agy 政策的 agy-acp（§2.2） | — |
+| D14 | agy 没容量/额度时由 Claude Code 接手（`claude-agent-acp`），agy 恢复后自动复核 Claude 的改动 | 让原来那个回来复核 |
+| D15 | 轻活角色也可选模型（如 Gemini Hydrogen、Claude Haiku）；首次 init 重分拣时让 Opus 和 Neon 当裁判比性价比，赢家做默认（§2.3） | 便宜的选择很多，用实测定 |
+| D16 | 正式开工前 Fable 终审一遍 | — |
 
-### 1.3 绝不松口的 3 条真底线
-1. **以用户名义对外发消息 / 外部副作用动作 → 一律过 L2 审批卡**（`ApprovalOutbox.tla` 不变量全保留）。
-2. **密钥只写不读 + 设备私钥永不离开系统硬件/OS 密钥库**（macOS Keychain / Windows DPAPI / Linux SecretService / Android Keystore，拒绝明文落盘；日志、事件流、工具记录、Agent 环境变量零秘密）。
-3. **`self/`、出生信息、命盘、身体档案严格隔离出飞书群、工作台、作战室与他人会话（§读5.1）**（工具三列表 `typed / system / others` 与 `selfGuard` 编译期+运行期双重强制）。
-
----
-
-## 2. 外部依赖尽调结论：为什么否掉 `herdr-core` 硬绑定，吸收 Alma 什么
-
-### 2.1 `herdr` / `herdr-core` 尽调否决记录（严禁后续 Worker 重新引入硬耦合）
-经核查上游仓库（2026-12-07）：
-1. **架构断代分裂**：54.7K 星的 `herdrdev/herdr` 已于 `v0.9.5`（2026-10-14）冻结为 legacy TUI；团队转向 `herdrdev/herdr-core`（`0.1.23`，`hc` CLI，无正式 GitHub Release）+ `herdrdev/herdr-app`，新旧两代不共享 workspace、终端与 socket 协议。
-2. **稳定性未达底座要求**：`herdr-core 0.1.23` 存在活跃高危缺陷——macOS 端 core 误判 live holder EOF 导致在跑终端被重复拉起或孤儿化（`#557`）、Windows 内核 Primary Token 句柄泄漏（`#556`）、`hc send` 粘贴与回车竞态（`#543`/`#564`）、队头阻塞（`#544`）。
-3. **Alma 集成 Herdr 的前车之鉴**：`yetone/alma-releases` 被迫双写 legacy / `herdr-core` 两套桥接（`#111`），`0.1.23` 升级导致终端白屏（`#829`），且靠猜本地 JSONL 转录 + 爬 PTY 屏幕字符导致绑错会话（`#305`/`#716`）、首轮提示词卡死（`#812`）与满屏假“等你输入”提醒（`android-v7.11`/`v7.13`）。此外 `herdr-core` 的 `hc exec/file/machine` 与 `ut-node` 严重重叠。
-
-**定稿方案 — `ut-node` 原生双通道（零第三方守护依赖）**：
-- **通道 A：内置轻量持久终端池 `ut-pty`（~700 LOC，`portable-pty`）**
-  - 在 `ut-node` 进程内托管持久 PTY 会话（环形输出回放缓冲 + 窗口尺寸协调 + **OSC 7501** 语义状态码监听），客户端关窗重连不断跑，经 Noise NK 帧直喂 NSH `<Terminal>`（同机走 Unix Socket / Named Pipe 零拷贝低延迟）。
-  - 适用：交互式 Shell、任意第三方 CLI（Cursor / OpenCode / Aider / REPL）、以及人类随时接管终端现场。
-- **通道 B：结构化 Agent 适配器（继承并硬化 [`node/src/adapters/`](../../node/src/adapters)）**
-  - Codex（`codex app-server` JSON-RPC）、Pi（`pi --mode rpc` JSONL）、Antigravity（`agy acp --stdio`）、Claude Code（优先对比 `claude -p --input-format stream-json --output-format stream-json` 与 `claude-agent-acp`，彻底拔掉 Node 专属 `@anthropic-ai/claude-agent-sdk`）、以及通用 ACP。
-  - 适用：主 Agent `task_start` 编排、Task DAG、精准权限/提问看一眼卡、用量统计与 `TaskLifecycle.tla` 状态机。
-- **后置可选扩展**：待未来 `herdr-core` 1.0 协议稳定后，仅作为只读外部终端观察插件接入，绝不阻塞主线。
-
-### 2.2 从 Alma（`v0.4.1898` / `android-v7.24`）吸收的 6 项设计 + 6 条首日防坑不变量
-
-**直接吸收的 6 项核心能力**：
-1. **信息层级与侧栏减噪**：左侧采用 **`Project → 主线程 → 可折叠派发子任务`** 三级树；默认自动隐藏后台短命记忆提取/标题生成线程；按机器（含 Windows WSL 环境）自动探测已安装的 CLI Agent 并缓存。
-2. **多目录 Workspace + 智能链接路由**：一个 Project 支持挂载多个关联目录（如前端仓+后端仓+文档目录）并自动提取项目图标；对话中点击图片/PDF/HTML/Markdown 在 `<DockArea>` 侧栏就地预览，点击 `path/to/file.rs:42` 直接在内置 `<Editor>` 打开并滚到对应行。
-3. **上下文工程三件套**：
-   - **MCP 输出三档压缩**：为每个 MCP Server / 工具提供 `exact`（精准结构提取）/ `compact`（超阈值走便宜档摘要）/ `passthrough`（直通）策略；
-   - **Active Image Manager（防多图炸网关 + 保 Prefix Cache）**：历史多模态图片接近上限（如 16 张）时**按批次一次性淘汰最老的一组图片为文本占位摘要**，避免每轮单张淘汰导致整个 Prompt Prefix Cache 失效；
-   - **工具/派活小模型分流**：支持将纯检索摘要、标题生成、MCP 压缩固定路由到 `light` 档便宜模型。
-4. **单端点多 API Key 故障轮转**：`models.yaml` 的每个 `endpoint` 支持配置 `key_refs: [...]` 多把密钥池，遇限流/配额耗尽自动平滑轮转，并在内存缓存 `model → 可用 key` 映射减少无效重试。
-5. **细粒度工具权限规则 + 改进版 Skill 自动提炼**：
-   - 本机/工作区工具支持按类别与 glob 配置 `allow / ask / deny`（对外以用户名义发信仍强制走 L2 审批卡）；
-   - 支持「把这次做法沉淀为 `SKILL.md`」，并修复 Alma 三个痛点：① 强制匹配当前对话语言；② frontmatter 记录 `created_at` 与 `source_thread_id` 并同步记入记忆索引；③ 内置与自定义 Skill 均可单独启停。
-6. **按 Tab 显式授权的 Chrome Browser Relay（R4/R5 接入）**：先复用 `@playwright/mcp --extension` 或 `chrome-devtools-mcp`（§0.2），不够再自写 loopback WS + MV3 扩展；**所有新开 Tab 默认不挂载**，仅用户主动点亮扩展图标的当前 Tab 才允许主 Agent 读取 DOM / 辅助操作，与重隐私理念完全契合。（明确**不做** Alma 的全屏推流 Remote Screen 与全天候录屏 Activity Recorder。）
-
-**首日写进代码的 6 条防坑不变量（Alma 踩坑教训）**：
-- `INV-A1` **完工通知 2.5s 防抖**：工具刚结束模型紧接着起下一轮时，严禁误发“任务完成”桌面/手机推送。
-- `INV-A2` **严禁靠 PTY 屏抓猜“等你”态**：「等你 N」只认结构化协议事件（审批卡 / `request_permission` / `ask` / OSC 7501 明确信号），绝不扫终端字符猜问号。
-- `INV-A3` **流式滚动第一帧解吸底**：流式输出期间用户向上滚轮/触控滑动的**第一个 tick 立即解除 `stick_to_bottom`**，到底部阈值或点“回到底部”才恢复。
-- `INV-A4` **移动端看终端只读尺寸与输入法保护**：手机打开桌面正在跑的 `ut-pty` 终端时，默认平移缩放查看、**绝不把桌面 160 列 PTY 强行 `SIGWINCH` 压成手机 42 列**（提供显式“适配手机宽度”开关）；中文拼音/五笔 `composing` 期间严禁任何后台刷新重置输入框。
-- `INV-A5` **组件状态只报真实健康度**：MCP、中继、飞书、本地守护的绿灯必须代表握手/探针实测存活，绝不把 `enabled: true` 配置布尔值画成“已连接”。
-- `INV-A6` **`AutoCompact` 能力拒绝缓存带作用域与 TTL**：上游不支持某压缩/思考特性时，按 `(provider, endpoint, model)` 键缓存且带 1 小时 TTL（改配置立即清空），严禁进程级永久拉黑。
+**三条底线不动**（`CLAUDE.md`「底线」）：以我名义发给别人的消息一律过审批卡；密钥只写不读、不进 agent 上下文和环境变量；`self/`、出生信息、命盘只在我私聊和客户端整份给。§3 写怎么守。
 
 ---
 
-## 3. Cargo Workspace 13-Crate 布局与编译期依赖边界
+## 1. 整体形态
 
-根 `Cargo.toml`（`resolver = "3"`, `edition = "2024"`）统一管理以下 **13 个 Crate**，用 Rust 编译器直接取代 [`scripts/import-check.ts`](../../scripts/import-check.ts) 的手工 import 检查：
-
-| Crate 路径 | 产物类型 | 对应现网目录 | 允许依赖的本仓 Crate（编译期硬边界） | 核心职责 |
-|---|---|---|---|---|
-| `crates/ut-protocol` | `lib` | [`protocol/`](../../protocol)（只作参考，§0.1） | **无**（零本仓依赖） | Noise NK 状态机（`snow`）、Envelope、分片帧、`client_ops`、`/api/v1` 与 `/node/v1` 类型、`ut-pty` 帧、`schemars` JSON Schema 快照门禁 |
-| `crates/ut-relay` | `lib` + `bin` (`ut-relay`) | [`relay/`](../../relay) | 仅 `ut-protocol` | 零明文端到端加密 WSS 中继（独立 VPS 守护 + 桌面本机模式子进程） |
-| `crates/ut-kb` | `lib` + `bin` (`ut-kb`) | [`kb/`](../../kb) | 仅 `ut-protocol` | SQLite/FTS5（`cjkTokenize` 1:1 兼容）、3 阶段 `rayon` 并行入库、`xberg` HTML/Office/PDF 提取、4 个原生在线源、Entity Wiki、时态 Claims、`UTEV1` + SigV4 Vault、权威/边缘同步、共享 MCP；对外提供默认全功能与 **`readonly` feature** |
-| `crates/ut-hub-db` | `lib` | [`hub/src/db/`](../../hub/src/db) | 仅 `ut-protocol` | 原地嵌入 `v1.sql`–`v9.sql`（`PRAGMA user_version = 9`）、单写 Actor + N 只读连接池、`change_log` 触发器、`VACUUM INTO` 迁移前快照 |
-| `crates/ut-hub-runner` | `lib` | [`hub/src/runner/`](../../hub/src/runner)、`proxy.ts` | 仅 `ut-protocol` | 主 agent 循环；多家模型经 `genai`（Anthropic/OpenAI Chat&Responses/Gemini/Ollama 空 Key 等）、单端点多 Key 轮转、Pi JSONL 会话兼容、mid-run `steer`、MCP 三档压缩、Active Image Manager |
-| `crates/ut-hub-feishu` | `lib` | [`hub/src/channels/feishu/`](../../hub/src/channels/feishu) | 仅 `ut-protocol` | 收事件先接官方 `lark-cli event consume`（P-R5 不过再自写 `prost` 长连接）、3s ack、确定性斜杠命令、CardKit 限频流式更新、`lark-cli` user 身份封装、打码日志 |
-| `crates/ut-hub-lens` | `lib` | [`hub/src/lens/`](../../hub/src/lens) | 仅 `ut-protocol` | 排盘先调现成插件脚本、历法用 `tyme4rs`、`local_ollama` 回环校验、`anonymized_llm` 脱敏综合、**纯 Rust SVG → `resvg` 高清命盘/五环卡片渲染** |
-| `crates/ut-hub` | `lib` + `bin` (`ut`, `ut-hub`) | [`hub/`](../../hub) 其余模块 | `ut-protocol`, `ut-hub-{db,runner,feishu,lens}`, **`ut-kb`（仅开 `readonly` feature）** | Inbox/Dispatch、工具三列表与 `selfGuard`、Approvals/Outbox、Link（双中继）、`/api/v1` + `/node/v1`、Tasks/DAG/Watcher、War Rooms、Artifacts、Projects、Memory(git+dream)、Sources/Triage、Ledgers、Timers/Sentinel、Improve、`age` 备份、独立 `logs.sqlite` 诊断 |
-| `crates/ut-node` | `lib` + `bin` (`ut-node`) | [`node/`](../../node) | `ut-protocol`, `ut-kb`（全功能） | Noise 节点链路、**通道 A `ut-pty` 持久终端池**、**通道 B 结构化适配器**（Claude CLI/ACP、Codex、Pi、`agy acp`、通用 ACP）、`ut-node mcp` 反向开放、内嵌 `ut-kb` 节点检索、worktree/CI 巡检、排空自升级 |
-| `crates/ut-client-core` | `lib` | [`clients/shared/`](../../clients/shared)、`web/src/store`、`lib/waiting.ts` | 仅 `ut-protocol` | UI 无关连接状态机、幂等写队列（`ClientConnWrites.tla`）、规范化响应式数据模型、「等你 N」统一聚合、流式 CJK Markdown 闭合修复器（`markdown_stream`）、`hub_id` 隔离缓存 |
-| `crates/ut-platform` | `lib` | [`clients/desktop/`](../../clients/desktop) 原生部、[`clients/app/modules/`](../../clients/app/modules) | `ut-protocol`, `ut-client-core` | `keyring-core` 各平台 store（Keychain / Windows 凭据 / SecretService / Android）、原生目录/路径选择器（`rfd`）、Login Shell `$PATH` 提取、Windows `PATHEXT`/Job 脱离、菜单栏 `tray-icon` + `global-hotkey`、桌面本机 `ut-hub`/`ut-relay`/`ut-node` 守护托管、SSH 隧道 |
-| `crates/ut-app` | `lib` + `bin` (`ut-app`) | [`clients/web/`](../../clients/web)、[`clients/app/`](../../clients/app) | `ut-protocol`, `ut-client-core`, `ut-platform` | 基于 `longbridge/nsh` 纯 Rust 模式的跨端统一界面（Calm ↔ ADE `<DockArea>`、主对话、`<Terminal>`、`<Editor>`、`<DiffView>`、KB 3 栏工作台、`<WebView>` 制品预览、五环视图、设置与 `nsh-updater`；Android 走 `embed-android`） |
-| `crates/ut-interop-tests` | `lib` (test-only) | 数据兼容与形式化回归 | `ut-protocol`, `ut-relay`（按波次追加） | `sbot.db`(v9)、`kb.db`、Pi JSONL 原地读写回归（虚构数据副本）、6 套 TLA+ 状态机属性测试；不做 Rust↔TS 线协议互测（§0.1） |
-
-> **冻结目录**：[`core/`](../../core)（1.5 万行旧单机代码）在重构期完全冻结、不迁移，于 R7 随旧 TS 目录一并删除。
->
-> **边界怎么守**：Cargo 在同一次构建里会合并 feature，`cargo build/test --workspace` 时 `ut-hub` 会拿到 `ut-node` 打开的完整版 `ut-kb`。`readonly` 边界只靠 CI 里单独的 `cargo check -p ut-hub` 把住，这步不能删；发布包按 `-p` 分别构建。
->
-> **unsafe**：workspace 保持 `unsafe_code = "deny"`。FFI 先用已封装好的 crate 避开（`keyring-core` 各 store、`rfd`、`tray-icon`）；绕不开的（如 `objc2-vision` OCR）集中在该 crate 的 `ffi` 模块，模块上 `#![allow(unsafe_code)]`，每处写 `// SAFETY:`。
-
----
-
-## 4. 十大强制工程护栏（`G1`–`G10`，所有 Worker 必读）
-
-每一条护栏均对应现网代码或 `longbridge/nsh` `v0.8.1` 的真实暗雷，任何 PR 不得违反：
-
-### G1 · VPS 严禁现场编译 Rust，部署全面切为「CI 预编译签名单二进制 + 秒级原子切换」
-- **根因**：在 2–6 GB 内存的线上 VPS 上执行 `cargo build --release` 会吃满 CPU 与 4+ GB 内存，直接冲击甚至 OOM 杀死线上 `ut-hub`。
-- **规则**：
-  1. 构建只在 GitHub Actions 或开发机进行，产出 Linux `x86_64` / `aarch64` 二进制包 + `SHA256SUMS` + Ed25519 发布签名；
-  2. `ut-deploy` 下载对应 `<sha>` 预编译包、校验哈希与 Ed25519 签名、原子切换 `/srv/data/ut-app/current` 软链并重启 systemd 服务；15 秒内未打印 `"hub up"` 或进程退出则 1 秒切回上一版并写 `ROLLBACK_FROM`；
-  3. **五环・改（`improve`）分层**：B 级可调提示词与 `SKILL.md` 保持运行时热读磁盘（零重编）；[`hub/src/improve/targets.ts`](../../hub/src/improve/targets.ts) 的 `ALLOW_C` / `DENY` 迁移映射至 `crates/ut-hub/src/{tools,runner,triage,sources,channels,memory,tasks,push,ledgers,timers}`，C 级 PR 合入后由 CI 产出新二进制下发。
-
-### G2 · 彻底拔除 `ut-kb` 的 Node `.mjs` 与 Python 运行时尾巴
-- **根因**：现网 [`kb/src/ingest/sources/online.ts`](../../kb/src/ingest/sources/online.ts) 用 `spawn(process.execPath)` 调 `node` 跑 [`kb/plugins/*.mjs`](../../kb/plugins)，[`parse-binary.ts`](../../kb/src/ingest/parse-binary.ts) 调 `python3` 跑 [`extract_doc.py`](../../kb/scripts/extract_doc.py)。卸掉 Node/Python 后会直接断死。
-- **规则**：
-  1. `feishu`、`git-remote`、`jira`、`sdlc` 4 个内置在线源插件**直接用纯 Rust 编译进 `ut-kb`**；外部自定义在线源改为执行显式配置的命令/可执行脚本（严格保留 `ONLINE_ENV_ALLOWLIST` 与 `FORBIDDEN_ONLINE_ENV_RE` 环境变量白名单守卫）；
-  2. HTML、DOCX/XLSX/PPTX 与 PDF 用 `xberg` 进程内提取（§0.2），结果照旧 gzip 缓存进 `parse_cache`；macOS 本地 OCR 通过 `objc2-vision` 原生 FFI 调用；LibreOffice `soffice` 仅保留为可选的高保真 Office→PDF 预览增强项（缺失时优雅降级文本视图，绝不报错崩入库）。
-
-### G3 · SQLite 多线程并发死锁防护与 FTS5 分词字节级兼容
-- **根因**：Node `DatabaseSync` 单线程天然串行，迁到 Rust `tokio` 多线程后若共享可写连接池，默认 `BEGIN`（deferred）读转写会无视 `busy_timeout` 立即抛 `SQLITE_BUSY`；且现网 `messages_fts`/`pages_fts` 用 `tokenize='trigram'`，[`kb/src/tokenize.ts`](../../kb/src/tokenize.ts) 用特定正则切双字 bigram 喂 `chunks_fts`。
-- **规则**：
-  1. `ut-hub-db` 与 `ut-kb` 一律采用 **1 个独占写线程 Actor（`mpsc` 队列 + 显式 `BEGIN IMMEDIATE`）+ N 个只读连接池（`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`）**；
-  2. 强制启用 `rusqlite` 的 `bundled` 特性（内置现代 SQLite + FTS5，严禁链接各 OS 版本不一的系统 `libsqlite3`）；
-  3. `trigram` FTS5 表对 `< 3` 个字符的中文短词查询（如“排盘”、“体检”）自动回退参数化 `LIKE` 过滤；
-  4. `ut-kb` 分词函数必须与 [`kb/src/tokenize.ts`](../../kb/src/tokenize.ts) 的 `cjkTokenize`（`/[a-z0-9][a-z0-9_\-.]{1,}/g` + `/[\u4e00-\u9fff]+/g` 重叠双字 bigram）**字节级 100% 一致**，并附对照单测；未来若升级分词策略，必须在打开时检测版本号并从 `chunks` 表自动秒级重建 `chunks_fts`。
-
-### G4 · 大载荷与 Vault 传输严禁整文件驻留 `Vec<u8>`
-- **规则**：`ut-protocol` 大载荷拉取（> 1 MiB）与 `ut-kb` Full Original Vault（`UTEV1` 加密信封 + `object_store` 走 RustFS S3 上传下载）必须采用 **64 KiB 临时文件流式读写 + 增量哈希校验**，保证 2 GB 内存机器并发传输百 MB 级 PDF/录屏时内存平稳。
-
-### G5 · `longbridge/nsh` 版本锁死与 `v0.8.1` 已知缺口标准绕过法
-- **根因**：`longbridge/nsh` 迭代极快（`v0.8.1` tag commit `98b97b1cca7ee1a316e22747458d11c112b44c47`），且当前 `0.8.1` 存在两个刚暴露的桌面缺口：`#4910` 内置 `Picker` 不返回桌面本地路径且无选目录 API、`#4911` `RichEditor` 无回车提交拦截回调（另有 `#4353` 超大文档缩放掉帧、`#4808` `DockArea` 需显式传固定 group id）。
-- **规则**：
-  1. **锁死验证过的 `nsh` 版本 / Git Commit SHA**（匹配对应版本的 `nsh` CLI），按波次主动升级，严禁跟浮动 `main`；若遇紧急小钩子需求，通过根 `Cargo.toml` 的 `[patch]` 打轻量补丁（Apache-2.0）；
-  2. **所有 NSH 基础组件必须在 `crates/ut-app/src/ui/` 包一层本仓薄封装**（遵循 NSH 官方 `rust.md` 规范），业务视图不直接裸调底层样式，上游 API 微调只改一处；`<DockArea>` 所有布局节点必须携带稳定显式 `id`（规避 `#4808`）；
-  3. **选目录与拿本地文件路径**：桌面端统一调 `ut-platform` 封装的原生 `rfd`（Rusty File Dialogs），不走 NSH 受限的 Web 式 `Picker`（彻底绕过 `#4910`）；
-  4. **聊天输入框（Composer）**：采用原生支持 `submitBehavior`、`onSubmit` 与 CJK IME `composing` 保护的 multiline `Input` + 独立 `@agent` / `/command` 浮层面板 + 顶部附件 Chip 条，不强绑 `RichEditor`（绕过 `#4911`）。
-
-**`crates/ut-app` 接入 NSH 纯 Rust 模式的标准清单（已对齐 `longbridge/nsh` `examples/tasks-rs`）**：
-```json
-// crates/ut-app/nsh.json
-{
-  "name": "UnTread",
-  "id": "com.untread.app",
-  "appearance": "system",
-  "theme": "theme.json",
-  "rust": ".",
-  "root": "App"
-}
+```
+ 手机飞书私聊 ─┐                 ┌─ 桌面 ut-app（S1） ─┐
+ 飞书群/邮件 ──┤                 │  安卓 ut-app（S2）  │
+              ▼                 ▼                    │
+     ┌──────────────── ut-hub（VPS，常驻单二进制）────────────────┐
+     │ 收件箱/lane · 定时 · 发件箱+审批 · 记忆与 self/ · 飞书收发   │
+     │ 角色表 · 会话监工 · untread MCP 服务 · 状态与事件流           │
+     └───────────────┬───────────────────────────┬──────────────┘
+                     │ 经 ut-relay（Noise NK）     │
+          ┌──────────▼─────────┐        ┌────────▼─────────┐
+          │ ut-node（Mac，优先）│        │ ut-node（VPS，兜底）│
+          │ ACP 适配：agy 主席位 │        │ 同类 agent 接手     │
+          │ claude 兜底、pi 轻活 │        └──────────────────┘
+          └────────────────────┘
 ```
 
-### G6 · 纯 Rust UI 秒级开发反馈环（弥补无 JS HMR）
-- **根因**：NSH 纯 Rust 模式下修改 Rust UI 代码需增量编译并重启进程，无 JS 热替换。
-- **规则**：
-  1. 根 `Cargo.toml` 默认配置 `[profile.dev.package."*"] opt-level = 2`（三方库只编一次且运行流畅，本仓 crate 保持 `opt-level = 0` 极速增量编译）；开发机启用快速链接器（macOS `lld` / Linux `mold`）与 `sccache`；
-  2. 颜色、圆角、间距放外置 `theme.json`，并将纯状态/排版逻辑下沉至不依赖 UI 引擎的 `ut-client-core`（`cargo test -p ut-client-core` < 0.5 秒），UI 组件交互用 `nsh_testing::Headless` 做秒级无头断言。
-
-### G7 · Android 统一走 `embed-android` 极薄原生壳 + 老设备无缝覆盖升级
-- **根因**：NSH 无 Gradle 直打模式目前未透传 Android 系统分享 `EXTRA_TEXT`（`#4383`）、缺少 `onTrimMemory` 释放图片缓存钩子（`#4070`），且接入 FCM / Health Connect `.aar` 链条繁琐；同时老用户手机硬件 Keystore 里的设备密钥依赖完全一致的 `applicationId` 与 APK 签名证书。
-- **规则**：
-  1. Android 端采用 NSH 官方支持的 **`embed-android` 模式**（几百行标准 Kotlin/Gradle 宿主嵌入 `nsh.aar`，**100% 界面仍是纯 Rust `ut-app`**，零 React Native）；
-  2. **严禁更改现有 Android `applicationId` 与发布签名 keystore**，确保新 APK 可在老手机上直接覆盖安装并原地读取 Android Keystore 硬件设备私钥；
-  3. Kotlin 薄壳集中托管 5 件事：Android Keystore Ed25519 签名、FCM 令牌获取与通知点击深链（`untread://item/<ref>`）、系统分享面板 `ACTION_SEND`（微信/浏览器一键分享入库或发主对话）、Health Connect 日级摘要读取（默认关）、`onTrimMemory` 缓存清理；
-  4. 移动端切后台立刻发 `foreground: false`，切回前台由 `ut-client-core` 走毫秒级幂等重连 + `change_log` `seq` 增量追平，绝不假设后台 WebSocket 存活。
-
-### G8 · 桌面 OS 级细节：Login Shell `$PATH`、Windows 进程脱离、菜单栏常驻、截图粘贴与由内向外签名
-- **规则**：
-  1. **真实 `$PATH` 提取**：macOS / Linux 从图形界面双击启动 `.app` 时，`ut-platform` 与 `ut-node` 启动阶段跑一次 `$SHELL -lic env`（带 3s 超时与干净保底路径）提取完整 `PATH`，确保能找到 `/opt/homebrew/bin`、`~/.cargo/bin`、`~/.local/bin` 下的 `claude`、`codex`、`git`、`gh`、`lark-cli`；
-  2. **Windows 派生与防连坐（绕过 NSH `#4852` / `#3923`）**：`ut-node` 与 `ut-platform` 自管 `std::process::Command` / `tokio::process::Command`，在 Windows 上用 `which` 解析 `PATHEXT`（`.exe` / `.cmd`），后台守护与持久 `ut-pty` 开启 `CREATE_BREAKAWAY_FROM_JOB` / 独立进程组，关闭客户端窗口绝不连坐杀死在跑任务；
-  3. **桌面陪伴常驻与高频输入**：`ut-platform` 集成 `tray-icon`（菜单栏常驻，显示「等你 N」计数，点窗口关闭按钮退驻后台不断守护）与 `global-hotkey`（全局快捷键呼出速记/提问浮窗）；聊天框首版支持**剪贴板截图直接 `⌘V`/`Ctrl+V` 粘贴为图片附件**及拖拽文件/文件夹入窗；
-  4. **macOS Inside-Out 嵌套签名与更新公钥预埋**：`.app` 内打包内置 `ut-hub`、`ut-relay`、`ut-node` 子二进制时，打包脚本必须**由内向外逐个二进制独立签名**最后再签外层 `.app`（淘汰旧 `codesign --deep`）；首版即在编译期烤入 `nsh-updater` 的 Ed25519 更新验签公钥。
-
-### G9 · 流式 CJK Markdown 防闪烁修复器 + 纯 Rust SVG/`resvg` 跨端盘面图
-- **规则**：
-  1. `ut-client-core::markdown_stream`（解析用 `pulldown-cmark` / `comrak`）在喂给 NSH `<TextView>` 前执行两步轻量确定性预处理：① 自动补齐流式传输中尚未闭合的代码围栏 ```` ``` ````、行内代码、数学公式 `$`、表格行与未完链接（对齐原 `remend`，半截链接禁点）；② 归一化中文引号/括号紧邻 `**粗体**` 的边界（对齐原 `markdown-it-cjk-friendly`）；流式增长时只增量重解析尾部活跃块；
-  2. 八字/紫微/六爻盘面图与五环复盘分享卡在 `ut-hub-lens` 中统一输出**确定性纯 Rust SVG**，再经 `resvg`（NSH 已内置同款依赖）光栅化为高清 Retina PNG——无头 Linux VPS 发飞书图片卡与桌面/手机客户端展示、导出分享长图共用同一套 Rust 代码，像素 100% 一致。
-
-### G10 · 本机 Hub ↔ 云端 Hub `hub_id` 防脑裂 + 仓库门禁/三生文档无缝衔接
-- **规则**：
-  1. **防脑裂（Split-Brain）**：每个 Hub 实例由 `hub.key` 公钥指纹派生唯一不可变 `hub_id`；客户端本地缓存、离线草稿与游标严格按 `hub_id` 分目录隔离。用户可在「本机零 VPS 自托管 Hub」与「远端云 VPS Hub」间显式切换 Profile，**云端断网时严禁静默回退连到本机空 Hub**；提供 `ut backup` → 云端 `ut restore` 一键 `age` 加密毕业迁云路径；
-  2. **R7 重新配对**（§0.1）：新 `ut-app` 用自己的钥匙串条目（`com.untread.device-key`），不读旧 Electron 的 `safeStorage` 密钥；R7 时每台设备按现有流程（飞书 `/pair` 或扫码）重新配一次，旧设备记录在主上删。
-  3. **门禁不中断**：
-     - **协议只增不减**：`crates/ut-protocol` 用 `schemars` 导出 JSON Schema，`cargo test -p ut-protocol` 对比 `crates/ut-protocol/snapshot.json` 拦窄化；快照从 Rust 首版起算，不对齐 TS 的 `protocol/snapshot.json`（§0.1）；
-     - **SQL 迁移冻结**：[`scripts/check-migrations-frozen.sh`](../../scripts/check-migrations-frozen.sh) 原样保留，`ut-hub-db` 通过 `include_str!` 直接引用 [`hub/src/db/v1.sql`](../../hub/src/db/v1.sql)–`v9.sql` 单一真源文件（不拷贝第二份 SQL），新表只追加 `v10.sql`；
-     - **泄露守卫与三生文档**：每次提交必跑 `bash scripts/leak-guard.sh`；在 R0/R1 扩展 [`scripts/arch-scan.ts`](../../scripts/arch-scan.ts) 与 [`scripts/stories-check.ts`](../../scripts/stories-check.ts) 同时识别 `crates/*/src/**/*.rs` 模块与 `pub fn/struct/enum/trait` 符号，确保 Pin 1 (`ut-arch`) 与 Pin 2 (`ut-product`) 活文档在双栈过渡期不断链。
+- **主（ut-hub）只做常驻的轻活**：收件箱和 lane（一条 lane 同时一个 run）、定时、发件箱和审批、记忆（`agent-home` git）与 `self/`、飞书收发、角色表、会话监工（§4）、对外提供 `untread` MCP。主不跑任何模型循环（D5）。
+- **主 agent = 节点上一个常驻 agy 会话**（D7、D13）：带 agy 全部原生工具；UT 能力经 `untread` MCP 挂入；人设和长期规则经每条 lane 的 AGENTS.md 注入。客户端里的每条线程是一条 lane，各绑一个角色或我当场指定的 agent。
+- **轻活**（分拣、代拟、承诺检测、六爻日运解读、dream、标题）：主经节点或本机一次性调用某个 agent，关掉原生工具，只给它需要的数据（§2.3）。
+- **席位切换**：Mac 节点在线时席位在 Mac；Mac 心跳丢失 N 秒※（默认 60）后，新消息派给 VPS 节点同类 agent，交接文本由代码按预算拼（进度、最近 diff、未完待办）；Mac 回来，下一个 run 切回。界面始终显示席位在哪台机器。VPS 节点看不到 Mac 本机文件，界面照实标出。
+- **复用自 TS 的经验**：`hub/src/runner/harness.ts` 的 `agy-acp` 路径已验证「主 agent = 未改动的 agy + MCP 桥」，S1 按它的做法用 Rust 写，不逐行翻译。
 
 ---
 
-## 5. 6 套 TLA+ 形式化并发不变量映射表
+## 2. 角色 → agent
 
-[`docs/formal/README.md`](../formal/README.md) 中经 TLC 模型检验并堵住 19 个真实竞态 Bug（`BUG-01`–`BUG-15`）的 6 套规约，必须在对应 Rust Crate 中落成确定性状态机单测（`proptest` / 状态交错测试）：
+### 2.1 角色表（`roles.yaml`，可随时改）
+| 角色 | 默认 agent | 原生工具 | 说明 |
+|---|---|---|---|
+| `main`（主对话、我开的线程） | agy | 全开，agy 自己最宽的模式 | 席位见 §1 |
+| `fallback` | Claude Code（`claude-agent-acp`） | 同 `main` | §4.2 |
+| `review` | 和产出方不同的那家 | 只读 | 兜底后的复核、我点名的交叉审 |
+| `triage`、`draft`、`commit_check`、`lens_read`、`dream`、`title` | init 实测后定（§2.3）；未定前用 pi + magpie 上的便宜模型※ | 关 | 每个角色可单独指定 `agent` + `model` |
 
-| TLA+ 模型 | 目标 Rust Crate | 必须守住的核心不变量 |
+- 一条记录 = `{ agent, model?, node? }`。没有档位、没有端点、没有 Key 池（D5）。agent 的登录和额度都是它自己的。
+- 我在线程里可以当场换 agent，只对这条线程生效。
+
+### 2.2 agy-acp 合规写法（D13）
+照 `hub/src/runner/agy-acp.ts` 开头的约定：
+- 跑**未改动**的官方 `agy` 二进制，只经它官方的 `agy acp --stdio` JSON-RPC 对话；
+- 用我自己的 agy 登录；**不提取、不转用 agy 的凭证，不拿它直接调 Gemini 接口，不打补丁**；
+- 人设经每条 lane 隔离的 AGENTS.md 注入；UT 工具经本机 stdio MCP 桥（`untread` MCP）给它；
+- ACP 用官方 Rust SDK `agent-client-protocol`；agy、`claude-agent-acp`、`pi-acp` 共用同一个适配，各家差异（额度识别、插话方式）写成小的 per-agent 补丁。
+
+### 2.3 轻活选模型：init 时比一次（D15）
+- 候选：Gemini Hydrogen、Claude Haiku（`claude-haiku-5-5`）、magpie 上的 Qwen 等便宜开源模型；都经 agent 一次性调用（pi、`claude -p` 等），不在 UT 里直连 API。
+- 时机：S1 切换后首次从飞书重读重分拣（§9.3）时，抽样一批（默认 200 条※）每个候选各跑一遍，Opus 和 Neon 各自盲评质量（按 §6 的验收口径：不夸大、不漏、不立闲聊），记成本和时延。
+- 结果写进 `roles.yaml`，并存一份评测记录；两个裁判分歧大的样本出一张卡给我看。以后换模型可以重跑同一套样本。
+
+---
+
+## 3. 底线怎么守：拿走能力，不靠审批（D3、D4）
+
+| 底线 | 守法 | 删掉的旧机制 |
 |---|---|---|
-| `ClientConnWrites.tla` | `crates/ut-client-core` | 单调连接代数 `conn_gen`；断线重连写操作带同一 `client_op_id` 幂等重放，绝不双发、绝不因旧连接晚到回包覆盖新状态 |
-| `DispatcherInbox.tla` | `crates/ut-hub` | 同一 `lane` 任一时刻至多 1 个活跃 `run`；运行中收到新消息合并入队或 `steer`，绝不丢唤醒信号、绝不并发双跑同一 `lane` |
-| `ApprovalOutbox.tla` | `crates/ut-hub` | L2 外发必有唯一 `approval_id` 锁；飞书与多台客户端同时点击同一张卡只有一个 `decide` 生效；`awaiting_auth` 授权恢复后精确投递一次 |
-| `TaskLifecycle.tla` | `crates/ut-hub` + `crates/ut-node` | `attempt` 单调递增，旧 `attempt` 晚到进度/结果一律丢弃；等看一眼时仅 `owner` 直接发消息可拒卡插话（主 Agent / 其他 Agent 消息排在用户回答之后，绝不代答）；`task_deps` DAG 解锁与 `review_state` 流转无死锁 |
-| `AgyWarmLane.tla` | `crates/ut-node` | 预热/空闲会话复用与空闲回收（默认 1h）在有活跃轮次或等待点时绝不误杀进程 |
-| `ImproveRollback.tla` | `crates/ut-hub` + `deploy/` | B 级调优回滚原子生效；`ut-deploy` 升级 15s 健康检查失败必退回上一已知好版本并投递一次 `ROLLBACK_FROM` 告警 |
+| 以我名义发给别人的消息过审批卡 | 外发凭证（飞书 user 身份的 `lark-cli` 登录、邮件）**只在主的发件箱**，节点上不登录。agent 想发只能调 `untread.send`，立即返回「已排队等批」，任务接着跑不挂起。批了由发件箱发，授权过期先自检续期，`awaiting_auth` 恢复后自动补发。审批和授权分开计数，都进「等你 N」 | 任务默认 `strict`、逐请求「看一眼」卡、826 行命令正则守卫、方案旧稿的 allow/ask/deny 规则 |
+| 密钥只写不读 | UT 自己的密钥（飞书应用、FCM、主私钥、`lark-cli` 登录）只在主进程和主的系统账号下，绝不进 agent 环境变量和提示词；agent 用各自订阅登录，本来就不是 UT 的密钥 | LLM 凭证代理、run 令牌 |
+| `self/` 只给我 | `self/` 只在主上，不同步到节点磁盘；只能经 `untread` MCP 取，工具按会话来源（`owner` 亲手 / `job` / `system` / 他人）判断给不给。定时、系统、群聊、他人会话的 run 启动 agent 时关掉原生工具、`cwd` 指向空临时目录 | 定时任务为守 `self/` 收窄工具的三层切分 |
+
+- 底线 1 的范围按原文：**只管以我名义发给别人的消息**。旧稿写宽成的「外部副作用动作」作废（D3）。
+- 我亲手开的线程，agent 用它自己最宽的模式（agy 最宽档、Claude 跳过权限确认）。本地文件误删靠 worktree + 每轮 git 快照一键回退，这是保证对错的机制，不是限制。
+- agent 自己仍会来问的（各家 `request_permission`），转成「看一眼」卡；不额外加我们的闸门。
 
 ---
 
-## 6. 波次路线图（`R0`–`R7`）与本地多 Agent 并行派单矩阵
+## 4. 长任务韧性：最该写的胶水
 
-### 6.1 波次依赖 DAG
+### 4.1 自己接着跑
+- 会话监工把错误分类：断网、5xx、没容量、额度、登录失效、封号。
+- 前三类同一会话里自动退避后继续（等于替我说「继续」）；同一错误指纹连续 N 次※（默认 5）才出卡。额度用完按订阅窗口到点续跑。登录失效、封号直接出卡并说清是哪家。
+- 自动重试计入用量，按指纹熔断。
 
-```mermaid
-flowchart LR
-    R0["R0 规约·13-Crate 骨架·6 项探针"] --> R1["R1 ut-protocol + ut-relay + 数据兼容回归"]
-    R1 --> R2["R2 ut-kb 联邦知识库 (零 Node/Python)"]
-    R1 --> R3["R3 ut-client-core + ut-platform + Android/移动 MVP"]
-    R3 --> R4["R4 ut-app 桌面 ADE 全量工作台"]
-    R2 --> R5["R5 ut-node (ut-pty + 结构化适配器 + KB MCP)"]
-    R1 --> R6a["R6a ut-hub 底座 (DB/Runner/Proxy/Tools/Approvals/Feishu)"]
-    R6a --> R6b["R6b ut-hub 协同 (Link/API/Tasks/DAG/Rooms/Push)"]
-    R6b --> R6c["R6c ut-hub 五环 (Memory/Ledgers/Lens/Timers/Improve/Backup)"]
-    R4 --> R7["R7 ut-deploy 单二进制原地切换 · 7 天观察 · 删 TS 与 core/"]
-    R5 --> R7
-    R6c --> R7
-```
+### 4.2 兜底和回来复核（D14）
+- agy 走完 §4.1 仍不行（没容量持续超过 M 分钟※，默认 10；或额度用完）：席位交给 `fallback`（Claude Code），交接文本带进度、diff、未完待办。
+- agy 恢复后：席位交回 agy，并自动开一个 `review` 任务让 agy 只读复核 Claude 期间的改动；复核结论出一张卡（没问题 / 有问题及位置）。
+- 界面一直标出「这段是谁干的」。
 
-### 6.2 本地多 Agent（`ut-dispatch` / `ut-worker`）并行无冲突派单表
+### 4.3 长期规则只写一份
+- 我的长期规则和写作偏好（先全景后细节、字少、别用比喻、HTML 用系统浏览器看……）存在 `agent-home` 记忆里，一份。
+- 开任何会话时渲染进该 agent 的原生规则文件（AGENTS.md / CLAUDE.md / GEMINI.md），和仓库自带的分层合并；上下文压缩后重新注入。
+- 每天复盘各会话里我的纠正，提成规则候选，出卡让我一键收下（§进1 的自动化）。
 
-所有 Worker 会话一律从 **`refactor/rust-v030`** 拉独立 worktree（`.ut-work/issue-<N>`，分支 `ut/issue-<N>`），PR 目标分支设为 **`--base refactor/rust-v030`**。根 `Cargo.toml` 已预建全部 13 个成员目录，**各线只改自己名下的 `crates/ut-*` 目录，天然零合并冲突**：
+### 4.4 「修好了」以我设备为准
+- 节点、桌面端、安卓端启动和更新后上报版本（提交 SHA）。
+- 一个修复只有在我正在用的设备报出包含它的版本后才算交付；否则这条留在「等你 N」里并提示「还没装上」。
+- 客户端和节点自动更新（`nsh-updater`、`ut-deploy`）放进 S1，不等后面。
 
-| 阶段 | 可同时并发的 Worker 线 | 独占写入目录范围 | 准出硬门槛 |
-|---|---|---|---|
-| **阶段 1（探针 + 协议地基）** | **Worker A**：`R1` 协议与中继<br>**Worker B**：`P-R1` & `P-R6` NSH 纯 Rust 桌面/Android 探针<br>**Worker C**：`P-R2` & `P-R4` & `P-R5` `ut-pty`/多模型/飞书探针 | Worker A：`crates/{ut-protocol,ut-relay,ut-interop-tests}`、`scripts/{arch-scan,stories-check}.ts`<br>Worker B：`crates/{ut-platform,ut-app}`<br>Worker C：`crates/{ut-node,ut-hub-runner,ut-hub-feishu}` | `R1`：Noise NK 握手、分片、重放拦截自测全绿，首版协议快照入库；`ut-relay` 单二进制在测试端口跑通 Rust 客户端 ↔ Rust 主 |
-| **阶段 2（`R1` 合入后四线齐发）** | **线 A（`R2`）**：联邦知识库<br>**线 B（`R3`）**：客户端核心 + Android MVP<br>**线 D（`R6a`）**：Hub 数据库/多模型 Runner/飞书/闸门 | 线 A：`crates/ut-kb`<br>线 B：`crates/{ut-client-core,ut-platform,ut-app}`<br>线 D：`crates/{ut-hub-db,ut-hub-runner,ut-hub-feishu,ut-hub}` | 线 A 原地读写现网结构 `kb.db` + 4 原生源 + 纯 Rust Office/PDF 提取全绿；线 B 过 `ClientConnWrites` + Android `embed-android` 真机连现网 Hub 可对话/批卡/收分享；线 D 原地打开 v9 `sbot.db` + 20 模型预设协议转换 + 飞书长连接与 `DispatcherInbox`/`ApprovalOutbox` 全绿 |
-| **阶段 3（桌面 ADE + 节点 + Hub 协同）** | **线 B2（`R4`）**：桌面 ADE 全量工作台<br>**线 C（`R5`，`R2` 合入后启动）**：双通道 `ut-node`<br>**线 D2（`R6b` → `R6c`）**：Hub 任务/作战室/五环/排盘/备份 | 线 B2：`crates/{ut-client-core,ut-platform,ut-app}`<br>线 C：`crates/ut-node`<br>线 D2：`crates/{ut-hub-lens,ut-hub}` | `R4` `<DockArea>` 分屏 + `<Terminal>` 直连 `ut-pty` + `<Editor>`/`<DiffView>`/KB 3 栏/`<WebView>` 制品 + 截图 `⌘V` + 菜单栏常驻全通；`R5` 跑通 Claude/Codex/Pi/ACP + `ut-pty` 断线重连不丢输出 + `ut-node mcp`；`R6c` 五环账本、SVG+`resvg` 命盘图、`age` 备份恢复与 `TaskLifecycle`/`ImproveRollback` 全绿 |
-| **阶段 4（`R7` 原地切换与清仓）** | 单线程串行收口（Pin 3 + 用户确认） | `deploy/`、`.github/workflows/`、清理旧 TS 目录与 `core/` | 副本库两次演练零差异 → `ut-deploy` 切预编译单二进制 → 线上跑稳 7 天 → 用户拍板删 `protocol/ relay/ kb/ node/ hub/ executors/ clients/ core/` 及 `package*.json`，`refactor/rust-v030` 合入 `main` |
+### 4.5 上游一升级就坏
+- 每个外部 CLI（`agy`、`claude`、`claude-agent-acp`、`pi`、`lark-cli`）在节点上锁版本；升级先跑一遍探针会话，过了再换，不过自动退回上一版。
+- 组件状态灯只认实测（握手、探针），不认配置开关。坏了直接告诉我是哪个依赖、哪个版本。
 
 ---
 
-## 7. R0 六项必过探针清单（`P-R1`–`P-R6`）
+## 5. 客户端（D6、D8）
 
-在正式铺开对应大波次前，对应 Worker 先在各自 crate 内用最小可运行测试/示例完成以下 6 项实证，并把实测数字回填至 [`docs/tech/log.md`](log.md)：
+### 5.1 桌面（S1）
+- **主对话 + 多条并行线程**：每条线程绑一个 agent；实时显示 agent 的工具调用、改了哪些文件、diff（`DiffView`）；能插话、停、续。
+- **「等你 N」**：审批卡、看一眼卡、复核结论、「还没装上」，一处汇总，按该谁动排序。
+- **看文件**：图片、md 在应用内看；HTML 交给系统浏览器打开（D3 + 我的全局规则：输入和进度不能丢）。
+- **席位状态**：主 agent 现在在哪台机器、谁在干、是不是兜底期。
+- **桌面原生**：菜单栏常驻显示「等你 N」（`tray-icon`）、全局快捷键（`global-hotkey`）、截图 `⌘V` 粘贴、拖文件进窗、`rfd` 选目录。
+- **S1 不做**：内置终端、编辑器（点 `file.rs:42` 用我自己的编辑器打开）、知识库工作台、看板、五环视图。
 
-| 探针 | 验证点 | 数字门槛 | 保底退路 |
+### 5.2 安卓（S2）
+- 先做派单和交流：线程列表、跟 agent 对话、派活、「等你 N」和批卡、看图片和 md、HTML 用系统浏览器、系统分享进 UT。
+- 走 nsh `embed-android` 薄 Kotlin 壳：FCM、`ACTION_SEND` 分享、Keystore 设备私钥、`onTrimMemory`。数据全部重新开始（D12），包名和签名不受旧 App 约束。
+- 所有连接在 FlClash 开着时测。
+- 看板、五环、命盘图后置。
+
+### 5.3 nsh 用法
+- 锁 tag/SHA，按波次主动升级；紧急小钩子用根 `Cargo.toml` 的 `[patch]`。
+- 所有 nsh 组件在 `ut-app/src/ui/` 包一层薄封装，业务视图不直接调；`DockArea` 节点一律带稳定 `id`（上游 #4808）。
+- 已知缺口的绕法：选目录走 `rfd`（#4910）；聊天输入框用多行 `Input` + 自己的提交和输入法 `composing` 保护，不用 `RichEditor`（#4911）。
+- 流式 Markdown：`pulldown-cmark` 解析前先补齐未闭合的代码围栏、行内代码、`$`、表格行、半截链接，并处理中文标点紧挨 `**` 的边界；只重解析尾部活跃块。
+- 纯状态和排版逻辑放 `ut-client`（不依赖 UI，`cargo test` 秒级）；UI 交互用 `nsh_testing::Headless` 测。
+- 探针不过的组件按 §8 P1 的退路换组件，不换框架。
+
+---
+
+## 6. 飞书重做（D11）
+
+- **定位**：飞书是**信息来源**和**推送、批卡出口**。私聊照样能找到主 agent（消息进主对话 lane），但主要跟 UT 说话的地方是桌面和安卓。※
+- **收**：应用长连接用 Rust 自写（`tokio-tungstenite` + `prost` 解 `pbbp2.Frame`，约 300 行，3 秒内 ack，参照官方 Node SDK 的行为）。`lark-cli event consume` 不用：仓库 `docs/tech/log.md` 实测过它在应用已有长连接时拒绝启动、CardKit 每次约 2.9 秒。
+- **以我身份读**群消息、已读、邮箱，以及批准后以我名义发：主上的 `lark-cli`（user 身份）。以我身份读，所以我在别处回过的消息也看得到。
+- **S1 验收用例**（来自真实踩坑，写成自动化测试）：
+  1. 我在任何地方回过的事，不再提醒；
+  2. 给我看的任何文字里不出现 `oc_`、`ou_`、`om_` 这类内部 ID，一律先解析成群名、人名；
+  3. 闲聊不立成事项；事项粒度按「我会去追的事」，不按消息拆；
+  4. 摘要只写确实发生的，附出处，并写明这次读了哪些群、哪些人；
+  5. 外发卡授权过期先续期，`awaiting_auth` 恢复后自动补发，不丢；
+  6. 每天的六爻和日运准时到，漏跑自动补跑并告警。
+
+---
+
+## 7. Crate 布局（6 个）与依赖边界
+
+| Crate | 产物 | 职责 | 只许依赖 |
 |---|---|---|---|
-| **P-R1** | `longbridge/nsh` 纯 Rust 桌面 + `Headless` 测试 | `nsh_testing::Headless` 跑通；macOS `.app` 冷启 ≤ 250 ms、空载内存 ≤ 45 MB；实测 `<DockArea>`（显式 id）、`<Terminal>`、流式中文 `<TextView>`、`<DiffView>`、`<WebView>` 制品预览、截图 `⌘V` 粘贴与 `rfd` 选目录 | 若某平台 `<DockArea>` 遇边缘渲染小问题，暂以 `<SplitView>` + `<Tabs>` 组合兜底 |
-| **P-R2** | `ut-node` 内置 `ut-pty` + Claude 无 Node 适配器 | `portable-pty` + `vt100` 持久会话，客户端断开重连拿到当前屏幕快照加最近 64 KiB 输出，并响应 OSC 7501；实测对比 `claude -p --input-format stream-json` 与 `claude-agent-acp` 的插话、权限回调与 MCP 挂载延迟，彻底脱离 Node SDK | 若直调 `stream-json` 某字段随 CLI 小版本微调，自动回退同二进制下的 `claude-agent-acp` |
-| **P-R3** | `rusqlite` 原地开库 | `rusqlite(bundled)` 单写+只读池并发压测零 `SQLITE_BUSY`，原地打开 v9 `sbot.db` 与 `kb.db` 跑通 `trigram` 与 `cjkTokenize` 检索 | **硬门槛，不设退路** |
-| **P-R4** | `ut-hub-runner` 全协议流式 + 上下文三件套 | 经 `genai` 跑通 Anthropic / OpenAI (Chat+Responses) / Gemini / Ollama（空 Key）流式对话、工具调用、多 Key 故障轮转、换模型剥 thinking、读写既有 Pi JSONL、MCP 三档压缩与 Active Image Manager 批量淘汰 | `genai` 缺的协议细节先给上游提 PR；等不及时本仓补一个 adapter |
-| **P-R5** | `ut-hub-feishu` 收事件 + CardKit | 先试 `lark-cli event consume`（bot 身份）作长连接：稳定保活、3 秒内 ack、`im.message.receive_v1` 与 `card.action.trigger` 正常处理、CardKit 1.3 次/秒限频流式更新与 `system_busy` 自动重连，日志 0 密钥泄露 | `lark-cli` 不稳或缺事件时，自写 `prost` 解 `pbbp2.Frame` + `tokio-tungstenite`（不退回 Node SDK） |
-| **P-R6** | 全平台硬件/系统密钥库 + Android `embed-android` | macOS Keychain、Windows DPAPI、Linux SecretService、Android Keystore Ed25519 签验全绿（明文后端直接拒绝）；`embed-android` 保持原 `applicationId` 打出 `arm64` APK，跑通 `ACTION_SEND` 系统分享接收与 FCM/扫码壳层 | 已直接采用 `embed-android` 标准 Gradle 宿主，无额外阻塞风险 |
+| `ut-protocol` | lib | 线协议类型、Noise NK（`snow`）帧与分片、`/api/v1` `/node/v1` 类型、`schemars` 快照 | 无 |
+| `ut-relay` | lib + bin | 端到端加密中继，只转密文 | `ut-protocol` |
+| `ut-hub` | lib + bin（`ut`、`ut-hub`） | §1 主的全部职责；存储、发件箱、飞书、定时、记忆、`untread` MCP（`rmcp`）、会话监工、角色表 | `ut-protocol` |
+| `ut-node` | lib + bin | ACP 适配（`agent-client-protocol`）、席位、一次性调用、版本上报、外部 CLI 锁版本 | `ut-protocol` |
+| `ut-client` | lib | 与 UI 无关：连接状态机、幂等写队列、数据模型、「等你」聚合、流式 Markdown 修复、平台胶水（`keyring-core` 各 store、`rfd`、`tray-icon`、`global-hotkey`、登录 shell `$PATH`） | `ut-protocol` |
+| `ut-app` | lib + bin | nsh 界面（桌面、安卓） | `ut-protocol`、`ut-client` |
+
+- 跨 crate 只经 `ut-protocol`，Cargo 编译期强制。`/api/v1`、`/node/v1` 只加不减，快照从 Rust 首版起算（`cargo test -p ut-protocol`）。
+- workspace `unsafe_code = "deny"`；绕不开的 FFI 集中在该 crate 的 `ffi` 模块，模块上 `#![allow(unsafe_code)]`，每处写 `// SAFETY:`。
+
+### 7.1 复用清单（2026-12-08 查过均在维护；P 探针确认后锁版本）
+| 需要 | 用 | 我们只写 |
+|---|---|---|
+| ACP | `agent-client-protocol`（官方） | per-agent 小补丁 |
+| MCP | `rmcp`（官方） | `untread` MCP 工具 |
+| Noise NK | `snow` | Envelope、分片、重放窗 |
+| SQLite | `rusqlite`（`bundled`，含 FTS5） | 新表结构 |
+| 飞书长连接 | `tokio-tungstenite` + `prost` | `pbbp2` 帧处理 |
+| 飞书 user 身份 | 官方 `lark-cli`（外部命令） | 调用封装、打码日志 |
+| Markdown | `pulldown-cmark` | 流式补齐 |
+| 密钥库 | `keyring-core` + apple / windows / dbus-secret-service / android store | — |
+| 备份 / 记忆 git | `age` / `gix` | — |
+| 桌面原生 | `rfd`、`tray-icon`、`global-hotkey` | — |
+| 客户端 UI | `longbridge/nsh` | `ui/` 薄封装和视图 |
+| 历法、排盘（S3） | `tyme4rs`；排盘照旧调现成插件脚本 | 结果解析 |
+| 文档提取、S3（S3） | `xberg`、`object_store` | — |
+
+### 7.2 工程护栏
+- **G1 VPS 不编译**：只在 CI 和开发机构建。CI 产出 Linux x86_64/aarch64 二进制 + `SHA256SUMS` + Ed25519 签名；`ut-deploy` 下载、验签、原子切换 `current` 软链、重启；15 秒内没打印 `hub up` 就切回上一版并记 `ROLLBACK_FROM`。
+- **G2 SQLite 并发**：1 个写线程 Actor（`mpsc` + 显式 `BEGIN IMMEDIATE`）+ N 个只读连接（`query_only = ON`）；`bundled`，不链系统 libsqlite3；`trigram` FTS 对少于 3 字的中文查询回退参数化 `LIKE`。
+- **G3 大载荷流式**：大于 1 MiB 的传输用 64 KiB 临时文件流式读写 + 增量哈希，不整文件进内存。
+- **G4 桌面 OS 细节**：图形界面启动时跑一次 `$SHELL -lic env`（3 秒超时，有保底）拿完整 `PATH`；Windows 子进程 `CREATE_BREAKAWAY_FROM_JOB`，关窗不连坐；macOS 打包由内向外逐个签名，编译期烤入更新验签公钥。
+- **G5 防脑裂**：每个主由 `hub.key` 公钥指纹派生 `hub_id`；客户端缓存、草稿、游标按 `hub_id` 隔离；主连不上时绝不静默改连别的主。
+
+### 7.3 形式化
+TLA+ 留三套，在对应 crate 落成状态机测试（`proptest` / 交错测试）：`DispatcherInbox`（一条 lane 同时一个 run，不丢唤醒）→ `ut-hub`；`ApprovalOutbox`（一个 `approval_id` 只生效一次，授权恢复后精确投递一次）→ `ut-hub`；`TaskLifecycle`（`attempt` 单调，旧 attempt 晚到丢弃；兜底交接与回来复核不重复）→ `ut-hub` + `ut-node`。其余三套后置。
+
+---
+
+## 8. R0 探针（S1 开写前）
+
+| 探针 | 验证点 | 门槛 | 不过时 |
+|---|---|---|---|
+| **P1** nsh 桌面 | `Headless` 跑通；macOS 冷启 ≤ 250 ms、空载 ≤ 45 MB；流式中文 `TextView`、`DiffView`、多线程列表、输入法 `composing`、截图粘贴、`rfd` | 全过 | `DockArea` 不行换 `SplitView` + `Tabs`；`DiffView` 不行用 `TextView` 渲染统一 diff；不换框架 |
+| **P2** agy-acp（Rust） | `agent-client-protocol` 跑 `agy acp --stdio`：新建、发消息、取消、`session/load` 续接、`request_permission`、MCP 桥注入、AGENTS.md 人设、没容量和额度错误能识别；同一适配跑 `claude-agent-acp` 完成一次交接 | 全过，且符合 §2.2 | 缺的事件先给上游提 issue；交接改为新会话 + 交接文本 |
+| **P3** 飞书长连接 | 自写 `pbbp2` 帧：保活、3 秒 ack、`im.message.receive_v1`、`card.action.trigger`、CardKit 限频流式更新、日志零密钥 | 全过 | 调退避和限频参数 |
+| **P4** 中继 | `snow` Noise NK 握手、分片、重放拦截；桌面 ↔ 中继 ↔ 主跑通 | 全过 | 硬门槛，不设退路 |
+
+数字回填 `docs/tech/log.md`。安卓探针（`embed-android`、Keystore、分享、FCM）放 S2 开头。
+
+---
+
+## 9. 波次与切换
+
+### 9.1 波次
+| 波 | 做什么 | 准出 |
+|---|---|---|
+| **S0** | 13 crate 骨架合成 §7 的 6 个；P1–P4；design 正文清掉与本文冲突的旧段落 | 探针数字回填；`cargo check/clippy/test` 绿 |
+| **S1** | `ut-hub`（新表结构、lane、发件箱和审批、定时、记忆和 `self/` 的 MCP、飞书收发、角色表、会话监工）、`ut-node`（ACP 适配、席位与 VPS 兜底、§4 全部、版本上报、自动更新）、`ut-relay`、`ut-app` 桌面（§5.1）、`ut-deploy` | §6 六条验收自动化全绿；§4.1/4.2/4.4 各有端到端测试；在我 Mac 上用桌面端让 agy 改一次真仓库并合入；然后按 §9.3 原地切换 |
+| **S2** | 安卓（§5.2）、FCM、分享 | 我在手机上派一次活、批一张卡、看一份 HTML |
+| **S3** | 按真实使用再长：内置终端（`portable-pty` + `vt100`）、知识库、看板、五环视图、命盘图（SVG + `resvg`）、浏览器 MCP 接入 | 按需逐项定 |
+
+### 9.2 改名（D10）
+| 旧 | 新 |
+|---|---|
+| `sbot.db` | `ut.db`（新库，D12） |
+| `sbot` 命令 | `ut` |
+| `sbot-deploy`、`sbot-deploy.timer` | `ut-deploy`、`ut-deploy.timer` |
+| `sbot-hub.service`、`sbot-relay` | `ut-hub.service`、`ut-relay` |
+| 系统账号 `sbot`、`sbot-h`、`sbot-w` | `ut`、`ut-h`、`ut-w` |
+| `/srv/sbot`、`/srv/data/sbot-app`、`/etc/sbot` | `/srv/ut`、`/srv/data/ut-app`、`/etc/ut` |
+| `~/.config/sbot`、`SBOT_HOME` | `~/.config/ut`、`UT_HOME` |
+仓库文档、代码、`deploy/` 里新写的一律用新名；线上路径在 §9.3 切换时一次改完。
+
+### 9.3 原地切换（D9、D12）
+1. 切换前在一份线上文件副本上完整演练两遍（仓库规矩：只演练流程，不拿测试机器人试用）。
+2. 停 TS 主。2026-12-08 时它是作者 Mac 上 UnTread 桌面端内置的 local-hub（green VPS 上的旧实例已清空，见 `log.md`），所以这一步同时把主从 Mac 搬到 VPS（D7）。旧库只读存档，**不改动**。
+3. 按 §9.2 改路径和账号；从 Mac 的 local-hub 目录带走 `agent-home`（记忆 git、`self/`）、`self.yaml`、配置、`secrets.env`。
+4. `ut-deploy` 装预编译 `ut-hub`，`ut.db` 空库起步；接管同一个飞书应用。
+5. 从飞书重读近 30 天※的消息并重分拣，同时跑 §2.3 的模型比测；花费上限默认 $30※，超了停下问我。
+6. 旧客户端失效；桌面端和节点按新流程配对。
+7. 回滚：停 `ut-hub`，起 TS 主开旧库即可（旧库没动过）；代价是切换期间新产生的记录不在旧库里。
+
+---
+
+## 10. 后置清单（S3 以后，按使用再定）
+知识库（联邦检索、在线源、Vault）、作战室、任务依赖图和评审态、改进机制自动开 PR 与 C 级发二进制、自写 Chrome 扩展（用节点上的浏览器 MCP 代替）、Health Connect、Skill 自动提炼、专项幕僚、其余三套 TLA+、Linux 重沙箱（可选运维件）。
+
+## 11. 这一轮否掉的
+- 自写模型循环 `ut-hub-runner`、`genai`、LLM 凭证代理、多 Key 轮转、Active Image Manager、MCP 三档压缩、四档模型 → D5，主 agent 和轻活都交给指定 agent，2026-12-08。
+- 原地打开 v9 `sbot.db`、Rust↔TS 线协议互通、旧设备私钥继承 → D12，空库起步、设备重新配对，2026-12-08。
+- 飞书收事件用 `lark-cli event consume` → 仓库实测过不行（log.md），2026-12-08。
+- 界面建在 Paseo 上 / fork T3 Code → D6 自己写，2026-12-08。
+- R7 一次性全切 → 按使用分段，S1 就原地切，2026-12-08。
+- 主 agent 一直跑在 VPS 上 / 只跑在 Mac 上 → D7，2026-12-08。
+- 节点内置 `ut-pty` 进第一段 → S3，2026-12-08。
+- 把 `herdr` / `herdr-core` 作为节点强依赖 → 上游断代、缺陷多，2026-12-08（沿用）。
+- 首期跟进 Alma 的远程桌面推流与全天录屏 → 隐私，2026-12-08（沿用）。

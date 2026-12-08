@@ -1,16 +1,12 @@
 # 重写施工记录
 
-按 [12-rust-migration.md](12-rust-migration.md)（v0.30 全栈 Rust + `longbridge/nsh` 重构，活跃集成分支 `refactor/rust-v030`）与历史 [09-waves.md](09-waves.md) 推进的状态。额度用完或换本地 Agent 接手时，直接从「断点」接着做。
+按 [12-rust-migration.md](12-rust-migration.md)（v0.30 全栈 Rust 重来，集成分支 `refactor/rust-v030`）与历史 [09-waves.md](09-waves.md) 推进的状态。额度用完或换本地 Agent 接手时，直接从「断点」接着做。
 
 ## 断点
 
-- **[v0.30 全栈 Rust 主线 · `refactor/rust-v030` · 2026-12-08]**：
-  - **已完成（R0 规约与骨架）**：v0.30 设计精炼（`DESIGN.md`、`01-do.md`、`08-client.md`、`09-base.md`、`99-appendix.md`、`changelog.md`）、权威技术与多 Agent 施工规约 [`12-rust-migration.md`](12-rust-migration.md)（含否决 `herdr-core` 硬依赖改用内置 `ut-pty` + 结构化适配器、Alma 6 项吸收与 6 条防坑不变量、十大强制工程护栏 `G1`–`G10`）、以及根 `Cargo.toml` + `crates/ut-*` 13-Crate 编译期边界骨架与 `CLAUDE.md` / `.agents/skills` 本地接手规范均已落入 `refactor/rust-v030`。
-  - **下一步（供本地 `ut-dispatch` / `ut-worker` 并行接手，所有 PR `--base refactor/rust-v030`）**：
-    1. **阶段 1 并行三线**：① `R1`（`crates/ut-protocol` + `crates/ut-relay` + `crates/ut-interop-tests` + `P-R3` 原地开库与数据兼容回归、`schemars` 首版快照）；② `P-R1` & `P-R6`（`crates/ut-app` + `crates/ut-platform`：`longbridge/nsh` 纯 Rust 桌面 + Android `embed-android` + 系统密钥库探针）；③ `P-R2` & `P-R4` & `P-R5`（`ut-pty`/Claude 无 Node 适配、多协议流式 Runner、飞书原生 Protobuf WS 探针）。
-    2. **`R1` 合入后四线齐发**：`R2`（`ut-kb`）、`R3→R4`（`ut-client-core`/`ut-platform`/`ut-app`）、`R5`（`ut-node`）、`R6a→R6b→R6c`（`ut-hub-*`），最终在 `R7` 升级 `ut-deploy` 原地切换。
-
-- **[2026-12-08 我定]**：TS 基线冻结（不加功能，只修线上故障），R7 前我日常用 T3 Code、Antigravity；Rust 侧重来不移植、只保数据兼容；复用优先写胶水；安全放宽再次确认。见 `12-rust-migration.md` §0。
+- **[v0.30 · `refactor/rust-v030` · 2026-12-08]**：两轮评审 + 逐题拍板后，`12-rust-migration.md` 按 §0 的 D1–D16 从头重写（替代 #332）。
+  - **下一步**：Fable 终审（D16）→ 改正 → S0：13 crate 合成 6 个、P1–P4 探针、design 正文清旧段落 → S1。
+  - **现状**：现在在跑的 TS 主是作者 Mac 上 UnTread 桌面端内置的 local-hub（green VPS 旧实例已清空）；S1 切换同时把主搬到 VPS（12 §9.3）。
 
 ### 历史 TS 基线断点（`main`，2026-12-08 起冻结）
 

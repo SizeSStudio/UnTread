@@ -2,6 +2,13 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 第二轮：UT 不跑模型循环、主 agent 是节点上的 agy、底线靠拿走能力守、空库原地切换（2026-12-08）
+重写 `tech/12-rust-migration.md`（替代 #332 的修订）；同步 `CLAUDE.md`、`99-appendix.md`、`tech/README.md`、`tech/log.md`，design 正文清理旧段落。
+- **缘由**：两轮评审（拉远看、找矛盾、Neon）一致认为「干活差」的根因是主 agent 没有手：自写循环不挂原生工具，干活只能派出去等回告；Rust 旧稿把这套原样换了语言。
+- **我定**（12 §0 D4–D16）：一个界面解决干活；UT 不做模型网关和多 Key 轮转，角色直接指定 agent；客户端自己用 nsh 写；主 agent 席位在节点（Mac 优先、VPS 兜底），默认 agy（合规 agy-acp），没容量时 Claude Code 接手、agy 回来复核；第一段桌面先行，安卓第二段先做派单交流；直接原地切换；`sbot` 全改 `ut`；飞书交互重做；切换只带文件、`ut.db` 空库起步；轻活模型在 init 时由 Opus 和 Neon 当裁判比性价比；开工前 Fable 终审。
+- **推出来的**：底线改为拿走能力守（外发凭证只在主、`send` 不挂起任务、`self/` 只经 MCP、系统和他人 run 关原生工具），删任务默认 strict、命令正则守卫和 allow/ask/deny；长任务韧性（自动续跑、兜底与复核、规则单一真源、修复以我设备版本为准、上游锁版本）进第一段；13 crate 合成 6 个；知识库、作战室、任务依赖图等后置。
+- **改正**：上一版推荐的 `lark-cli event consume` 在 `tech/log.md` 已实测不行，飞书长连接改为 Rust 自写。
+
 ### v0.30 方向与技术栈重构：全栈纯 Rust + `longbridge/nsh` 统一原生客户端、Calm ↔ ADE 双态精炼与十大工程护栏（2026-12-08）
 更新 `DESIGN.md`、§办1.1（`01-do.md`）、§触6.1–6.3 / §触6.8–6.10（`08-client.md`）、§底1.3（`09-base.md`）、§附1 / §附4（`99-appendix.md`）、`tech/README.md`、`tech/log.md`、`CLAUDE.md`，并新增总规约 `docs/tech/12-rust-migration.md`（独立重构集成分支 `refactor/rust-v030`）：
 - **同日补充（我定）**：① TS 基线冻结，Rust 侧重来不移植，只保数据兼容（`sbot.db` v9、`kb.db`、Pi JSONL、配置），不做 Rust↔TS 线协议互通，R7 设备重新配对一次；② 复用优先、我们写胶水，选型表见 `tech/12-rust-migration.md` §0.2（`genai`、`rmcp`、`agent-client-protocol`、`snow`、`lark-cli`、`xberg`、`keyring-core`、`object_store`、`tyme4rs`、浏览器 MCP 等）；③ 安全放宽再次确认，主壳远程图片与制品联网的外带风险知情接受。
