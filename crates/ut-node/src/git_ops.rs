@@ -7,6 +7,7 @@
 //! **Strict §4.6 invariant**: snapshots live exclusively under local `refs/ut/snap/<lane>/<epoch>/<n>`
 //! and are NEVER pushed to any remote.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -47,21 +48,27 @@ fn git_cmd(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<Stri
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
-/// Sanitize a lane ID for safe use as a single git ref path component.
+/// Sanitize a lane ID for safe, collision-free use as a single git ref path component.
+///
+/// Appends a short SHA-256 digest of the raw input so distinct lane IDs such as `console:main`
+/// and `console_main` never map to the same ref or worktree path.
 pub fn sanitize_ref_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    let mut readable = String::with_capacity(raw.len());
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
-            out.push(ch);
+            readable.push(ch);
         } else {
-            out.push('_');
+            readable.push('_');
         }
     }
-    if out.is_empty() {
-        "lane".to_string()
-    } else {
-        out
+    if readable.is_empty() {
+        readable.push_str("lane");
     }
+    let mut h = Sha256::new();
+    h.update(raw.as_bytes());
+    let digest = h.finalize();
+    let suffix: String = digest[..4].iter().map(|b| format!("{b:02x}")).collect();
+    format!("{readable}-{suffix}")
 }
 
 /// Strip embedded `user:pass@` credentials from a git remote URL before reporting over `/node/v1`.
@@ -80,6 +87,28 @@ pub fn is_git_repo(path: &Path) -> bool {
     git_cmd(path, &["rev-parse", "--is-inside-work-tree"], &[])
         .map(|s| s.trim() == "true")
         .unwrap_or(false)
+}
+
+/// Return the next unused monotonic `turn_seq` under `refs/ut/snap/<lane>/<epoch>/` so restarting
+/// a session never overwrites prior snapshots.
+pub fn next_snapshot_seq(repo: &Path, lane: &str, epoch: Epoch) -> u64 {
+    if !is_git_repo(repo) {
+        return 1;
+    }
+    let prefix = format!(
+        "{SNAPSHOT_REF_PREFIX}{}/{epoch}/",
+        sanitize_ref_segment(lane)
+    );
+    let Ok(out) = git_cmd(repo, &["for-each-ref", "--format=%(refname)", &prefix], &[]) else {
+        return 1;
+    };
+    let max_existing = out
+        .lines()
+        .filter_map(|line| line.strip_prefix(&prefix))
+        .filter_map(|s| s.trim().parse::<u64>().ok())
+        .max()
+        .unwrap_or(0);
+    max_existing.saturating_add(1)
 }
 
 /// Create a local-only snapshot commit at `refs/ut/snap/<lane>/<epoch>/<turn_seq>` (12 §4.6).
@@ -143,11 +172,58 @@ pub fn create_turn_snapshot(
 }
 
 /// Restore the working tree to a previously created local snapshot under `refs/ut/snap/`.
+///
+/// Uses a temporary `GIT_INDEX_FILE` so the user's real staging index is NOT overwritten, and
+/// removes non-ignored working-tree files that were added after the snapshot was taken.
 pub fn restore_snapshot(repo: &Path, git_ref: &str) -> Result<(), GitError> {
     if !git_ref.starts_with(SNAPSHOT_REF_PREFIX) {
         return Err(GitError::InvalidSnapshotRef(git_ref.to_string()));
     }
-    git_cmd(repo, &["checkout", git_ref, "--", "."], &[])?;
+    let snap_tree_raw = git_cmd(repo, &["ls-tree", "-r", "-z", "--name-only", git_ref], &[])?;
+    let snap_files: HashSet<&str> = snap_tree_raw
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let current_raw = git_cmd(
+        repo,
+        &[
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+        &[],
+    )?;
+    for rel in current_raw.split('\0').filter(|s| !s.is_empty()) {
+        if !snap_files.contains(rel) {
+            let full = repo.join(rel);
+            if full.exists() {
+                let _ = std::fs::remove_file(&full);
+                // Clean up newly emptied parent directories inside the repo.
+                let mut cur = full.parent();
+                while let Some(dir) = cur {
+                    if dir == repo {
+                        break;
+                    }
+                    if std::fs::remove_dir(dir).is_err() {
+                        break;
+                    }
+                    cur = dir.parent();
+                }
+            }
+        }
+    }
+
+    let tmp_index = NamedTempFile::new()?;
+    let index_path = tmp_index.path().to_string_lossy().into_owned();
+    let _ = std::fs::remove_file(tmp_index.path());
+    let env = [("GIT_INDEX_FILE", index_path.as_str())];
+
+    git_cmd(repo, &["read-tree", git_ref], &env)?;
+    git_cmd(repo, &["checkout-index", "-a", "-f"], &env)?;
+    let _ = std::fs::remove_file(&index_path);
     Ok(())
 }
 
@@ -169,7 +245,15 @@ pub fn inspect_head_state(repo: &Path) -> Option<HeadState> {
         .map(|s| sanitize_remote_url(&s))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| repo.display().to_string());
+    // Prefer upstream comparison when configured; otherwise count commits unreachable from any remote.
     let ahead = git_cmd(repo, &["rev-list", "--count", "@{u}..HEAD"], &[])
+        .or_else(|_| {
+            git_cmd(
+                repo,
+                &["rev-list", "--count", "HEAD", "--not", "--remotes"],
+                &[],
+            )
+        })
         .ok()
         .and_then(|s| s.trim().parse::<u32>().ok())
         .unwrap_or(0);
@@ -219,16 +303,42 @@ pub fn ensure_worktree(
     lane: &str,
     branch: Option<&str>,
 ) -> Result<PathBuf, GitError> {
+    ensure_worktree_inner(repo, worktrees_root, lane, branch, false)
+}
+
+fn ensure_worktree_inner(
+    repo: &Path,
+    worktrees_root: &Path,
+    lane: &str,
+    branch: Option<&str>,
+    from_remote_mirror: bool,
+) -> Result<PathBuf, GitError> {
     std::fs::create_dir_all(worktrees_root)?;
-    let target = worktrees_root.join(sanitize_ref_segment(lane));
+    let safe_lane = sanitize_ref_segment(lane);
+    let target = worktrees_root.join(&safe_lane);
+
+    let start_point = if from_remote_mirror {
+        resolve_mirror_start_ref(repo, branch)?
+    } else {
+        branch.unwrap_or("HEAD").to_string()
+    };
+
     if target.exists() && is_git_repo(&target) {
+        // Fast-forward cleanly to the latest fetched commit when possible (D19), without ever
+        // discarding unpushed local commits or dirty working-tree edits.
+        let clean = git_cmd(&target, &["status", "--porcelain"], &[])
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(false);
+        if clean {
+            let _ = git_cmd(&target, &["merge", "--ff-only", &start_point], &[]);
+        }
         return Ok(target);
     }
+
     let target_str = target.to_string_lossy().into_owned();
-    let wt_branch = format!("ut/{}", sanitize_ref_segment(lane));
-    let start_point = branch.unwrap_or("HEAD");
-    // Try creating a new branch for the worktree; if it already exists, attach detached at start_point.
-    if git_cmd(
+    let wt_branch = format!("ut/{safe_lane}");
+    // Create branch `ut/<lane>` at `start_point`; if already created, check it out or detach.
+    let created_branch = git_cmd(
         repo,
         &[
             "worktree",
@@ -236,19 +346,62 @@ pub fn ensure_worktree(
             "-b",
             &wt_branch,
             &target_str,
-            start_point,
+            &start_point,
         ],
         &[],
     )
-    .is_err()
-    {
+    .is_ok();
+    if created_branch {
+        if from_remote_mirror && start_point.starts_with("origin/") {
+            let _ = git_cmd(
+                &target,
+                &["branch", "--set-upstream-to", &start_point, &wt_branch],
+                &[],
+            );
+        }
+    } else if git_cmd(repo, &["worktree", "add", &target_str, &wt_branch], &[]).is_err() {
         git_cmd(
             repo,
-            &["worktree", "add", "--detach", &target_str, start_point],
+            &["worktree", "add", "--detach", &target_str, &start_point],
             &[],
         )?;
     }
     Ok(target)
+}
+
+fn resolve_mirror_start_ref(mirror: &Path, branch: Option<&str>) -> Result<String, GitError> {
+    if let Some(b) = branch {
+        let remote_ref = format!("origin/{b}");
+        if git_cmd(mirror, &["rev-parse", "--verify", &remote_ref], &[]).is_ok() {
+            return Ok(remote_ref);
+        }
+        if git_cmd(mirror, &["rev-parse", "--verify", b], &[]).is_ok() {
+            return Ok(b.to_string());
+        }
+        return Err(GitError::InvalidWorkdir(format!(
+            "branch `{b}` not found in remote mirror"
+        )));
+    }
+    // No branch specified: pick `origin/HEAD`, or `origin/main`, or `origin/master`, or first remote ref.
+    for candidate in ["origin/HEAD", "origin/main", "origin/master"] {
+        if git_cmd(mirror, &["rev-parse", "--verify", candidate], &[]).is_ok() {
+            return Ok(candidate.to_string());
+        }
+    }
+    let refs = git_cmd(
+        mirror,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "refs/remotes/origin/",
+        ],
+        &[],
+    )?;
+    refs.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && *l != "origin/HEAD")
+        .map(str::to_string)
+        .ok_or_else(|| GitError::InvalidWorkdir("remote mirror has no branches".into()))
 }
 
 /// Remove a worktree previously created for a lane (only invoked on explicit `WorktreeRemove`).
@@ -289,7 +442,8 @@ pub fn prepare_workdir(
         return Ok(p);
     }
 
-    // Headless VPS takeover (D19): pull latest branch from remote into cache and open a worktree.
+    // Headless VPS takeover (D19): keep remote branches strictly under `refs/remotes/origin/*`
+    // so `fetch --prune` NEVER prunes or conflicts with local `refs/heads/ut/*` worktree branches.
     let remote = spec.remote.as_deref().ok_or_else(|| {
         GitError::InvalidWorkdir("workdir has neither local `path` nor `remote`".into())
     })?;
@@ -305,23 +459,38 @@ pub fn prepare_workdir(
 
     if !mirror.exists() {
         let out = Command::new("git")
-            .args(["clone", "--bare", remote, &mirror_str])
+            .args(["init", "--bare", "-q", &mirror_str])
             .output()?;
         if !out.status.success() {
             return Err(GitError::CommandFailed {
-                args: format!("clone --bare {remote}"),
+                args: format!("init --bare {mirror_str}"),
                 stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
             });
         }
-    } else {
+        git_cmd(&mirror, &["remote", "add", "origin", remote], &[])?;
         git_cmd(
             &mirror,
-            &["fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*"],
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*:refs/remotes/origin/*",
+            ],
             &[],
         )?;
     }
 
-    ensure_worktree(&mirror, &worktrees_root, lane, spec.branch.as_deref())
+    git_cmd(
+        &mirror,
+        &[
+            "fetch",
+            "--prune",
+            "origin",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+        &[],
+    )?;
+
+    ensure_worktree_inner(&mirror, &worktrees_root, lane, spec.branch.as_deref(), true)
 }
 
 /// Compute unified diff and per-file stats for `/node/v1` `NodeCmd::GitDiff` and §4.2 reviews.
@@ -333,6 +502,15 @@ pub fn compute_git_diff(req: &DiffRequest) -> Result<DiffPayload, GitError> {
             repo.display()
         )));
     }
+    for (label, val) in [("base", req.base.as_deref()), ("head", req.head.as_deref())] {
+        if let Some(v) = val
+            && v.starts_with('-')
+        {
+            return Err(GitError::InvalidWorkdir(format!(
+                "invalid git revision for {label}: {v:?}"
+            )));
+        }
+    }
 
     let range_arg: Option<String> = match (&req.base, &req.head) {
         (Some(b), Some(h)) => Some(format!("{b}..{h}")),
@@ -341,12 +519,14 @@ pub fn compute_git_diff(req: &DiffRequest) -> Result<DiffPayload, GitError> {
         (None, None) => None,
     };
 
-    let mut numstat_args = vec!["diff", "--numstat"];
-    let mut diff_args = vec!["diff"];
+    let mut numstat_args = vec!["diff", "--numstat", "--end-of-options"];
+    let mut diff_args = vec!["diff", "--end-of-options"];
     if let Some(ref r) = range_arg {
         numstat_args.push(r.as_str());
         diff_args.push(r.as_str());
     }
+    numstat_args.push("--");
+    diff_args.push("--");
 
     let numstat = git_cmd(repo, &numstat_args, &[])?;
     let mut files = Vec::new();
@@ -400,7 +580,15 @@ mod tests {
     }
 
     #[test]
-    fn local_snapshot_preserves_status_restores_and_never_pushes_to_remote() {
+    fn sanitize_ref_segment_avoids_collisions() {
+        assert_ne!(
+            sanitize_ref_segment("console:main"),
+            sanitize_ref_segment("console_main")
+        );
+    }
+
+    #[test]
+    fn local_snapshot_preserves_index_removes_extra_files_and_never_pushes_to_remote() {
         let tmp = TempDir::new().unwrap();
         let remote = tmp.path().join("remote.git");
         let repo = tmp.path().join("repo");
@@ -421,15 +609,21 @@ mod tests {
             .to_string();
         git_cmd(&repo, &["push", "-u", "origin", &head_branch], &[]).unwrap();
 
-        // Uncommitted modification + untracked file.
+        // Stage a distinct change in the user's real index, plus uncommitted edit & untracked file.
+        std::fs::write(repo.join("staged.txt"), "user-staged\n").unwrap();
+        git_cmd(&repo, &["add", "staged.txt"], &[]).unwrap();
         std::fs::write(repo.join("app.txt"), "v2-unsaved\n").unwrap();
         std::fs::write(repo.join("scratch.txt"), "local-only\n").unwrap();
 
+        let index_before = git_cmd(&repo, &["diff", "--cached", "--name-only"], &[]).unwrap();
         let status_before = git_cmd(&repo, &["status", "--porcelain"], &[]).unwrap();
         let head_before = git_cmd(&repo, &["rev-parse", "HEAD"], &[]).unwrap();
 
+        assert_eq!(next_snapshot_seq(&repo, "console:main", 7), 1);
         let snap = create_turn_snapshot(&repo, "console:main", 7, 1).unwrap();
-        assert_eq!(snap.git_ref, "refs/ut/snap/console_main/7/1");
+        assert!(snap.git_ref.starts_with("refs/ut/snap/console_main-"));
+        assert!(snap.git_ref.ends_with("/7/1"));
+        assert_eq!(next_snapshot_seq(&repo, "console:main", 7), 2);
 
         // Real git index, working tree, and HEAD are untouched.
         assert_eq!(
@@ -441,21 +635,33 @@ mod tests {
             head_before
         );
 
-        // Remote has ZERO refs/ut/snap/* refs.
+        // Even after explicit `git push origin --all`, remote has ZERO refs/ut/snap/* refs.
+        git_cmd(&repo, &["push", "origin", "--all"], &[]).unwrap();
         let remote_refs = git_cmd(&remote, &["for-each-ref", "refs/ut/snap"], &[]).unwrap();
         assert!(remote_refs.trim().is_empty(), "snapshot leaked to remote!");
 
-        // Clobber file and restore from local snapshot.
+        // Clobber file and create an extra file after snapshot, then restore:
+        // restored content matches snapshot, extra file is deleted, and real index is preserved!
         std::fs::write(repo.join("app.txt"), "corrupted\n").unwrap();
+        std::fs::write(repo.join("added_later.txt"), "remove me\n").unwrap();
         restore_snapshot(&repo, &snap.git_ref).unwrap();
         assert_eq!(
             std::fs::read_to_string(repo.join("app.txt")).unwrap(),
             "v2-unsaved\n"
         );
+        assert!(
+            !repo.join("added_later.txt").exists(),
+            "file added after snapshot must be removed on restore"
+        );
+        assert_eq!(
+            git_cmd(&repo, &["diff", "--cached", "--name-only"], &[]).unwrap(),
+            index_before,
+            "restore_snapshot must not clobber user's git index"
+        );
     }
 
     #[test]
-    fn headless_remote_checkout_and_worktree_lifecycle() {
+    fn headless_remote_mirror_preserves_unpushed_commits_and_fast_forwards_on_reuse() {
         let tmp = TempDir::new().unwrap();
         let remote = tmp.path().join("remote.git");
         let src = tmp.path().join("src");
@@ -479,15 +685,93 @@ mod tests {
         let spec = WorkdirSpec {
             path: None,
             remote: Some(remote.display().to_string()),
-            branch: Some(branch),
+            branch: Some(branch.clone()),
             worktree: true,
         };
-        let wt = prepare_workdir(&spec, &cache, "th_42").unwrap();
-        assert!(wt.join("app.txt").exists());
-        assert_eq!(std::fs::read_to_string(wt.join("app.txt")).unwrap(), "v1\n");
 
-        remove_worktree(&wt).unwrap();
-        assert!(!wt.exists());
+        // 1. Initial checkout on lane A; make an unpushed local commit on `ut/<lane>`.
+        let wt_a = prepare_workdir(&spec, &cache, "lane-a").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(wt_a.join("app.txt")).unwrap(),
+            "v1\n"
+        );
+        git_cmd(&wt_a, &["config", "user.name", "tester"], &[]).unwrap();
+        git_cmd(&wt_a, &["config", "user.email", "ut@localhost"], &[]).unwrap();
+        std::fs::write(wt_a.join("local.txt"), "unpushed\n").unwrap();
+        git_cmd(&wt_a, &["add", "local.txt"], &[]).unwrap();
+        git_cmd(&wt_a, &["commit", "-qm", "unpushed local commit"], &[]).unwrap();
+        let head_a = git_cmd(&wt_a, &["rev-parse", "HEAD"], &[]).unwrap();
+
+        // 2. Push a new commit to remote from `src`; re-running `prepare_workdir` for lane A
+        //    must NOT drop lane A's unpushed commit or fail with exit 128!
+        std::fs::write(src.join("app.txt"), "v2-remote\n").unwrap();
+        git_cmd(&src, &["add", "app.txt"], &[]).unwrap();
+        git_cmd(&src, &["commit", "-qm", "remote v2"], &[]).unwrap();
+        git_cmd(&src, &["push", "origin", &branch], &[]).unwrap();
+
+        let wt_a_again = prepare_workdir(&spec, &cache, "lane-a").unwrap();
+        assert_eq!(wt_a_again, wt_a);
+        assert_eq!(
+            git_cmd(&wt_a_again, &["rev-parse", "HEAD"], &[]).unwrap(),
+            head_a,
+            "mirror fetch must never drop unpushed local worktree commits"
+        );
+        assert!(wt_a_again.join("local.txt").exists());
+
+        // 3. Lane B has no local commits; push v3 to remote and verify reusing lane B fast-forwards!
+        let wt_b = prepare_workdir(&spec, &cache, "lane-b").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(wt_b.join("app.txt")).unwrap(),
+            "v2-remote\n"
+        );
+        std::fs::write(src.join("app.txt"), "v3-remote\n").unwrap();
+        git_cmd(&src, &["add", "app.txt"], &[]).unwrap();
+        git_cmd(&src, &["commit", "-qm", "remote v3"], &[]).unwrap();
+        git_cmd(&src, &["push", "origin", &branch], &[]).unwrap();
+
+        let wt_b_again = prepare_workdir(&spec, &cache, "lane-b").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(wt_b_again.join("app.txt")).unwrap(),
+            "v3-remote\n",
+            "reused clean worktree must fast-forward to latest remote commit"
+        );
+
+        remove_worktree(&wt_a).unwrap();
+        remove_worktree(&wt_b).unwrap();
+        assert!(!wt_a.exists() && !wt_b.exists());
+    }
+
+    #[test]
+    fn inspect_head_state_counts_unpushed_commits_without_upstream() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        // No remote / no upstream configured: 1 commit exists locally, unreachable from remotes.
+        let st1 = inspect_head_state(&repo).unwrap();
+        assert_eq!(st1.ahead, 1);
+
+        std::fs::write(repo.join("app.txt"), "v2\n").unwrap();
+        git_cmd(&repo, &["add", "app.txt"], &[]).unwrap();
+        git_cmd(&repo, &["commit", "-qm", "second"], &[]).unwrap();
+        let st2 = inspect_head_state(&repo).unwrap();
+        assert_eq!(st2.ahead, 2);
+    }
+
+    #[test]
+    fn compute_git_diff_rejects_option_like_revisions() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+        let err = compute_git_diff(&DiffRequest {
+            path: repo.display().to_string(),
+            base: Some("--output=/tmp/evil".into()),
+            head: None,
+            max_inline_bytes: None,
+        })
+        .unwrap_err();
+        assert!(matches!(err, GitError::InvalidWorkdir(_)));
     }
 
     #[test]

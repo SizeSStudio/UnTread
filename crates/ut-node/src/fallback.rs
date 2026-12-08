@@ -29,6 +29,9 @@ pub struct FallbackSegment {
     pub lane: LaneId,
     pub repo_path: String,
     pub base_commit: String,
+    /// Commit captured at fallback handback time (via [`Self::record_handback`]); when `Some`,
+    /// review inspects `base_commit..head_commit` instead of whatever `HEAD` moved to later.
+    pub head_commit: Option<String>,
     pub branch: Option<String>,
     pub producer_agent: String,
     /// `true` if primary was banned (Q2: probe paused until owner confirmation).
@@ -51,10 +54,19 @@ impl FallbackSegment {
             lane,
             repo_path: repo.display().to_string(),
             base_commit: head.commit,
+            head_commit: None,
             branch: head.branch,
             producer_agent: producer_agent.into(),
             primary_banned,
         })
+    }
+
+    /// Capture the exact `HEAD` commit at the moment fallback hands the seat back.
+    pub fn record_handback(&mut self, repo: &Path) -> Result<String, String> {
+        let head = inspect_head_state(repo)
+            .ok_or_else(|| format!("{} is not a git repo with HEAD", repo.display()))?;
+        self.head_commit = Some(head.commit.clone());
+        Ok(head.commit)
     }
 }
 
@@ -93,7 +105,7 @@ pub async fn run_recovery_probe(
     }
 }
 
-/// Structured review card payload produced after `agy` reviews fallback commits `base..head`.
+/// Structured review card payload produced after reviewing fallback changes `base..head`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewCard {
     pub handoff_id: HandoffId,
@@ -106,12 +118,12 @@ pub struct ReviewCard {
     pub producer_agent: String,
 }
 
-/// Outcome of running a post-fallback read-only review on the primary agent (`agy`).
+/// Outcome of running a post-fallback read-only review.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReviewRunOutcome {
     /// Review finished and produced a card (never auto-reverts pushed/merged commits).
     Completed(ReviewCard),
-    /// Invariant S7: primary hit capacity/network/quota during review → pause review, NO fallback!
+    /// Invariant S7: reviewer hit capacity/network/quota during review → pause review, NO fallback!
     Paused {
         handoff_id: HandoffId,
         lane: LaneId,
@@ -119,12 +131,16 @@ pub enum ReviewRunOutcome {
         class: ErrorClass,
         reason: String,
     },
-    /// No commits were added during fallback (`base == head`); review is trivially `Ok`.
+    /// No commits AND no uncommitted workspace changes occurred during fallback; trivially `Ok`.
     NoChanges(ReviewCard),
 }
 
-/// Run `agy` in read-only mode to review `segment.base_commit..HEAD` after recovery (12 §4.2).
+/// Run an enforced read-only reviewer over `segment.base_commit..head` after recovery (12 §4.2).
 ///
+/// - Refuses agents that cannot genuinely enforce read-only mode (`for_read_only()`).
+/// - Fails loudly if `session/set_mode(ReadOnly)` fails.
+/// - Inspects `segment.head_commit` (captured at handback) when set, falling back to `HEAD`.
+/// - Checks uncommitted workspace changes even when `base == head`.
 /// - Does NOT auto-revert any pushed or merged commits.
 /// - Enforces Invariant S7: capacity/quota/network failures pause the review without triggering
 ///   a fallback handoff.
@@ -134,10 +150,15 @@ pub async fn run_post_fallback_review(
     timeout: Duration,
     redactor: &Redactor,
 ) -> Result<ReviewRunOutcome, String> {
+    let ro_patch = reviewer_patch.for_read_only().map_err(|e| e.message)?;
+
     let repo = Path::new(&segment.repo_path);
     let head_state = inspect_head_state(repo)
         .ok_or_else(|| format!("cannot inspect HEAD at {}", repo.display()))?;
-    let head_commit = head_state.commit.clone();
+    let head_commit = segment
+        .head_commit
+        .clone()
+        .unwrap_or_else(|| head_state.commit.clone());
 
     let range = CommitRange {
         repo: head_state.repo,
@@ -146,14 +167,17 @@ pub async fn run_post_fallback_review(
         head: Some(head_commit.clone()),
     };
 
-    if segment.base_commit == head_commit {
+    let has_commits = segment.base_commit != head_commit;
+    let has_dirty = !head_state.dirty.is_empty();
+    if !has_commits && !has_dirty {
         return Ok(ReviewRunOutcome::NoChanges(ReviewCard {
             handoff_id: segment.handoff_id.clone(),
             lane: segment.lane.clone(),
             range,
             status: ReviewStatus::Done,
             verdict: ReviewVerdict::Ok,
-            findings: "No commits were made during the fallback window.".to_string(),
+            findings: "No commits or workspace changes were made during the fallback window."
+                .to_string(),
             producer_agent: segment.producer_agent.clone(),
         }));
     }
@@ -161,12 +185,16 @@ pub async fn run_post_fallback_review(
     let diff = compute_git_diff(&DiffRequest {
         path: segment.repo_path.clone(),
         base: Some(segment.base_commit.clone()),
-        head: Some(head_commit.clone()),
+        head: if has_commits {
+            Some(head_commit.clone())
+        } else {
+            None
+        },
         max_inline_bytes: Some(64 * 1024),
     })
     .map_err(|e| format!("compute review diff: {e}"))?;
 
-    let mut lane = match Lane::connect(reviewer_patch.clone(), repo).await {
+    let mut lane = match Lane::connect(ro_patch, repo).await {
         Ok(l) => l,
         Err(e) => {
             return Ok(ReviewRunOutcome::Paused {
@@ -201,7 +229,10 @@ pub async fn run_post_fallback_review(
             reason: e.message,
         });
     }
-    let _ = lane.apply_session_mode(SessionMode::ReadOnly).await;
+    if let Err(e) = lane.apply_session_mode(SessionMode::ReadOnly).await {
+        lane.shutdown().await;
+        return Err(format!("reviewer failed to enter read-only mode: {e}"));
+    }
 
     let files_list = diff
         .files
@@ -209,16 +240,29 @@ pub async fn run_post_fallback_review(
         .map(|f| format!("- {} (+{}, -{})", f.path, f.added, f.removed))
         .collect::<Vec<_>>()
         .join("\n");
+    let dirty_note = if has_dirty {
+        format!(
+            "\nUncommitted / untracked workspace files:\n{}",
+            head_state
+                .dirty
+                .iter()
+                .map(|p| format!("- {p}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )
+    } else {
+        String::new()
+    };
     let diff_body = diff
         .unified
         .as_deref()
         .unwrap_or("(diff exceeded inline limit; inspect files read-only)");
     let prompt = format!(
         "Review fallback changes made by `{}` over `{}..{}`.\n\
-         Changed files:\n{}\n\n\
+         Changed files:\n{}{}\n\n\
          Unified diff:\n```diff\n{}\n```\n\
          Remember: read-only review only; do NOT modify or revert git commits.",
-        segment.producer_agent, segment.base_commit, head_commit, files_list, diff_body
+        segment.producer_agent, segment.base_commit, head_commit, files_list, dirty_note, diff_body
     );
 
     let policy = SharedPermissionPolicy::new(PermissionPolicy::ReadOnly);
@@ -247,7 +291,12 @@ pub async fn run_post_fallback_review(
     }
 
     let safe_text = redactor.redact(outcome.text.trim());
-    let verdict = parse_review_verdict(&safe_text);
+    // Incomplete turns (`cancelled`, `max_tokens`) or empty replies must NEVER pass as `Ok`.
+    let verdict = if outcome.stop_reason.as_deref() != Some("end_turn") {
+        ReviewVerdict::Issues
+    } else {
+        parse_review_verdict(&safe_text)
+    };
     Ok(ReviewRunOutcome::Completed(ReviewCard {
         handoff_id: segment.handoff_id.clone(),
         lane: segment.lane.clone(),
@@ -260,28 +309,27 @@ pub async fn run_post_fallback_review(
 }
 
 /// Parse `VERDICT: OK` vs `VERDICT: ISSUES` from the reviewer's reply.
+///
+/// Strictly requires an explicit `VERDICT: OK` line to pass; empty replies, refusals, or
+/// ambiguous output always surface as [`ReviewVerdict::Issues`].
 pub fn parse_review_verdict(text: &str) -> ReviewVerdict {
-    let first_line = text
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    if first_line.contains("VERDICT: ISSUES") || first_line.contains("ISSUES") {
-        return ReviewVerdict::Issues;
+    let mut saw_explicit_ok = false;
+    for line in text.lines() {
+        let upper = line.trim().to_ascii_uppercase();
+        if upper.is_empty() {
+            continue;
+        }
+        if upper.contains("VERDICT: ISSUES") || upper.starts_with("VERDICT:ISSUES") {
+            return ReviewVerdict::Issues;
+        }
+        if upper.starts_with("VERDICT: OK") || upper.starts_with("VERDICT:OK") {
+            saw_explicit_ok = true;
+        }
     }
-    if first_line.contains("VERDICT: OK") || first_line.contains("NO ISSUES") {
-        return ReviewVerdict::Ok;
-    }
-    // Conservative default: if reviewer didn't explicitly certify OK and wrote findings, surface Issues.
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("bug")
-        || lower.contains("issue")
-        || lower.contains("problem")
-        || text.contains("问题")
-    {
-        ReviewVerdict::Issues
-    } else {
+    if saw_explicit_ok {
         ReviewVerdict::Ok
+    } else {
+        ReviewVerdict::Issues
     }
 }
 
@@ -290,7 +338,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_ok_and_issues_verdicts() {
+    fn parses_strict_ok_and_treats_empty_or_ambiguous_as_issues() {
         assert_eq!(
             parse_review_verdict("VERDICT: OK\nAll changes look clean."),
             ReviewVerdict::Ok
@@ -301,6 +349,11 @@ mod tests {
         );
         assert_eq!(
             parse_review_verdict("发现 1 处问题：src/main.rs:10"),
+            ReviewVerdict::Issues
+        );
+        assert_eq!(parse_review_verdict(""), ReviewVerdict::Issues);
+        assert_eq!(
+            parse_review_verdict("I cannot review this right now."),
             ReviewVerdict::Issues
         );
     }

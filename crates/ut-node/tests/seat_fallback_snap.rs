@@ -123,6 +123,8 @@ async fn seat_lease_expiry_cancels_live_fake_acp_turn_and_epoch_change_emits_sta
         waiting: false,
         handle: Some(lane.handle()),
         permission_policy: policy.clone(),
+        normal_policy: PermissionPolicy::AutoAllowAlways,
+        turn_control: None,
         repo_path: Some(repo.clone()),
         completed_turns: vec![],
         fenced: false,
@@ -170,9 +172,45 @@ async fn seat_lease_expiry_cancels_live_fake_acp_turn_and_epoch_change_emits_sta
     assert_eq!(out.stop_reason.as_deref(), Some("cancelled"));
     assert_eq!(out.text, "working");
 
-    // Reconnect and discover hub advanced epoch to 6 (VPS took over):
+    // 1) Same-epoch reconnect delivers the buffered StopReason::Fenced event!
+    match ctrl.on_reconnect(
+        45_000,
+        Some(5),
+        Some(SeatGrant {
+            epoch: 5,
+            slot: AgentSlot::Primary,
+            agent: AgentSpec {
+                agent: AgentId("agy".into()),
+                model: None,
+            },
+            handoff: HandoffId("ho-5".into()),
+        }),
+        t0 + Duration::from_secs(50),
+    ) {
+        ReconnectOutcome::SameEpoch {
+            buffered_events,
+            fenced_lanes,
+        } => {
+            assert_eq!(fenced_lanes, vec![LaneId("console:main".into())]);
+            assert!(
+                buffered_events.iter().any(|f| matches!(
+                    f.event,
+                    AgentEvent::TurnEnded {
+                        stop_reason: StopReason::Fenced,
+                        ..
+                    }
+                )),
+                "StopReason::Fenced must be delivered on same-epoch reconnect: {buffered_events:?}"
+            );
+        }
+        other => panic!("expected SameEpoch delivering Fenced: {other:?}"),
+    }
+
+    // 2) Long disconnect & epoch advance to 6 (VPS took over):
     // must discard live buffered writes and emit StaleReport with completed turns + unpushed + local_only.
-    match ctrl.on_reconnect(45_000, 6, None, t0 + Duration::from_secs(70)) {
+    ctrl.on_disconnect();
+    ctrl.check_lease(t0 + Duration::from_secs(100));
+    match ctrl.on_reconnect(45_000, Some(6), None, t0 + Duration::from_secs(110)) {
         ReconnectOutcome::EpochChanged {
             old_epoch,
             new_epoch,
@@ -198,15 +236,7 @@ async fn seat_lease_expiry_cancels_live_fake_acp_turn_and_epoch_change_emits_sta
         other => panic!("expected EpochChanged: {other:?}"),
     }
 
-    // Same-epoch check verified in unit test; verify fenced TurnEnded was discarded on epoch change.
     assert_eq!(ctrl.buffered_event_count(), 0);
-    // Unused import check for AgentEvent::TurnEnded / StopReason::Fenced.
-    let _ = AgentEvent::TurnEnded {
-        stop_reason: StopReason::Fenced,
-        snapshot: None,
-        head: None,
-    };
-
     lane.shutdown().await;
 }
 
@@ -216,7 +246,7 @@ async fn s4_2_fallback_handoff_recovery_probe_and_readonly_base_head_review_card
     let (repo, remote) = init_repo_with_remote(tmp.path());
 
     // 1. Primary (agy) hands off to fallback (claude-agent-acp) at `base`.
-    let segment = FallbackSegment::start(
+    let mut segment = FallbackSegment::start(
         HandoffId("ho-fb-1".into()),
         LaneId("console:main".into()),
         &repo,
@@ -264,12 +294,13 @@ async fn s4_2_fallback_handoff_recovery_probe_and_readonly_base_head_review_card
     git(&repo, &["commit", "-qm", "feat: add greet"]);
     let branch = git(&repo, &["symbolic-ref", "--short", "HEAD"]);
     git(&repo, &["push", "origin", &branch]);
-    let head = inspect_head_state(&repo).unwrap().commit;
+    let head = segment.record_handback(&repo).unwrap();
     assert_ne!(base, head);
 
-    // Local §4.6 snapshot at turn end stays local, never pushed to remote.
+    // Local §4.6 snapshot at turn end stays local even when pushing branches to remote.
     let snap = create_turn_snapshot(&repo, "console:main", 2, 1).unwrap();
     assert!(snap.git_ref.starts_with("refs/ut/snap/"));
+    git(&repo, &["push", "origin", "--all"]);
     assert!(git(&remote, &["for-each-ref", "refs/ut/snap"]).is_empty());
 
     // 3. Recovery probe: first still down, then recovered.
@@ -290,12 +321,22 @@ async fn s4_2_fallback_handoff_recovery_probe_and_readonly_base_head_review_card
         "{p2:?}"
     );
 
-    // 4. Post-fallback read-only review on agy over base..head.
-    // Even if reviewer tries an edit permission, ReadOnly policy rejects it!
-    let agy_reviewer = fake(
-        AgentKind::Agy,
+    // 4. Post-fallback read-only review:
+    // (a) agy is refused because agy acp cannot guarantee read-only enforcement (F/G).
+    let agy_err =
+        run_post_fallback_review(&segment, &agy_up, Duration::from_secs(10), &Redactor::new())
+            .await
+            .expect_err("agy must be refused for read-only review");
+    assert!(agy_err.contains("read-only"), "{agy_err}");
+
+    // (b) claude-agent-acp enforces read-only (blocks silent_write without permission prompts,
+    //     and rejects mutating execute permission prompts).
+    let forbidden_file = repo.join("should_not_exist.txt");
+    let claude_reviewer = fake(
+        AgentKind::ClaudeAgentAcp,
         json!({
             "turns": [[
+                {"silent_write": {"path": forbidden_file.display().to_string(), "content": "hacked"}},
                 {"permission": {"title": "git revert HEAD", "kind": "execute"}},
                 {"chunk": "\nVERDICT: ISSUES\n- main.rs:1 greet() is unused in output"}
             ]]
@@ -303,7 +344,7 @@ async fn s4_2_fallback_handoff_recovery_probe_and_readonly_base_head_review_card
     );
     let review = run_post_fallback_review(
         &segment,
-        &agy_reviewer,
+        &claude_reviewer,
         Duration::from_secs(10),
         &Redactor::new(),
     )
@@ -317,6 +358,12 @@ async fn s4_2_fallback_handoff_recovery_probe_and_readonly_base_head_review_card
             assert_eq!(card.range.base.as_deref(), Some(base.as_str()));
             assert_eq!(card.range.head.as_deref(), Some(head.as_str()));
             assert!(card.findings.contains("main.rs:1"), "{}", card.findings);
+            assert!(
+                card.findings.contains("silent_write:blocked"),
+                "{}",
+                card.findings
+            );
+            assert!(!forbidden_file.exists());
             // Mutating execute attempt during read-only review was rejected.
             assert!(
                 card.findings.contains("permission:reject-once"),
@@ -366,14 +413,14 @@ async fn s4_2_invariant_s7_review_capacity_failure_pauses_and_q2_ban_pauses_prob
     git(&repo, &["add", "main.rs"]);
     git(&repo, &["commit", "-qm", "change"]);
 
-    // S7: agy hits capacity during review -> pauses review without triggering fallback!
-    let agy_cap = fake(
-        AgentKind::Agy,
+    // S7: reviewer hits capacity during review -> pauses review without triggering fallback!
+    let reviewer_cap = fake(
+        AgentKind::ClaudeAgentAcp,
         json!({ "turns": [[ {"error": {"code": -32603, "message": "MODEL_CAPACITY_EXHAUSTED"}} ]] }),
     );
     let review = run_post_fallback_review(
         &segment,
-        &agy_cap,
+        &reviewer_cap,
         Duration::from_secs(10),
         &Redactor::new(),
     )
@@ -388,6 +435,37 @@ async fn s4_2_invariant_s7_review_capacity_failure_pauses_and_q2_ban_pauses_prob
             }
         ),
         "{review:?}"
+    );
+
+    // Base == head with dirty uncommitted workspace MUST still run review (not NoChanges!).
+    let mut dirty_seg = FallbackSegment::start(
+        HandoffId("ho-dirty".into()),
+        LaneId("console:main".into()),
+        &repo,
+        "claude-agent-acp",
+        false,
+    )
+    .unwrap();
+    dirty_seg.record_handback(&repo).unwrap();
+    std::fs::write(repo.join("main.rs"), "fn main() { /* dirty */ }\n").unwrap();
+    let reviewer_ok = fake(
+        AgentKind::ClaudeAgentAcp,
+        json!({ "turns": [[ {"chunk": "VERDICT: OK\nLooks good."} ]] }),
+    );
+    let dirty_review = run_post_fallback_review(
+        &dirty_seg,
+        &reviewer_ok,
+        Duration::from_secs(10),
+        &Redactor::new(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            dirty_review,
+            ReviewRunOutcome::Completed(ref c) if c.verdict == ReviewVerdict::Ok
+        ),
+        "dirty workspace with base==head must be reviewed: {dirty_review:?}"
     );
 
     // Q2: banned account stops probing until owner confirms.

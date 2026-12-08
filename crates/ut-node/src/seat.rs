@@ -24,6 +24,7 @@ use ut_protocol::node::{
 
 use crate::acp::session::{LaneHandle, PermissionPolicy, SharedPermissionPolicy};
 use crate::git_ops::{inspect_head_state, list_local_only_files};
+use crate::supervisor::TurnControl;
 
 /// Default node self-fence lease (45 s < hub 60 s takeover, Invariant S3).
 pub const DEFAULT_LEASE_MS: u32 = 45_000;
@@ -54,6 +55,11 @@ pub struct ActiveSeatLane {
     pub waiting: bool,
     pub handle: Option<LaneHandle>,
     pub permission_policy: SharedPermissionPolicy,
+    /// Policy to restore when a same-epoch reconnect / late `HeartbeatAck` clears fencing.
+    pub normal_policy: PermissionPolicy,
+    /// Live turn control signal; when present, `check_lease` fences it so the running turn task
+    /// emits `TurnEnded { stop_reason: StopReason::Fenced }` on its own unified seq stream.
+    pub turn_control: Option<TurnControl>,
     pub repo_path: Option<PathBuf>,
     pub completed_turns: Vec<StaleTurn>,
     pub fenced: bool,
@@ -63,8 +69,12 @@ pub struct ActiveSeatLane {
 /// Outcome of processing a `HubToNode::HeartbeatAck { epoch }`.
 #[derive(Debug, PartialEq)]
 pub enum AckOutcome {
-    /// Lease refreshed; seat epoch unchanged.
-    LeaseRenewed,
+    /// Lease refreshed; seat epoch unchanged. Any previously fenced lanes are cleared and any
+    /// locally buffered events are returned for flushing to the hub.
+    LeaseRenewed {
+        unfenced_lanes: Vec<LaneId>,
+        buffered_events: Vec<AgentEventFrame>,
+    },
     /// Hub moved the seat to a newer epoch; node revoked its old epoch and produced stale reports.
     EpochRevoked {
         old_epoch: Epoch,
@@ -73,7 +83,7 @@ pub enum AckOutcome {
     },
 }
 
-/// Outcome of reconnecting to the hub with `Welcome { lease_ms, seat }` and hub's current `epoch`.
+/// Outcome of reconnecting to the hub with `Welcome { lease_ms, seat }` and optional hub `epoch`.
 #[derive(Debug, PartialEq)]
 pub enum ReconnectOutcome {
     /// Short disconnect; epoch did not change. Flush buffered events and resume fenced lanes.
@@ -88,6 +98,9 @@ pub enum ReconnectOutcome {
         stale_reports: Vec<StaleReport>,
         preserved_sessions: Vec<(LaneId, String)>,
     },
+    /// Reconnected with prior seat state, but `NodeWelcome` did not carry a global epoch
+    /// (`seat: None`). Keep lanes fenced and events buffered until the first `HeartbeatAck { epoch }`.
+    AwaitingEpoch,
     /// Fresh connection with no prior seat state.
     Fresh,
 }
@@ -186,6 +199,43 @@ impl SeatController {
         self.lanes.insert(lane.fence.lane.clone(), lane);
     }
 
+    /// Update a lane's `LaneHandle` and `session_ref` after a reconnect or context rollover swap.
+    pub fn update_lane_handle(
+        &mut self,
+        lane_id: &LaneId,
+        handle: LaneHandle,
+        session_ref: String,
+    ) {
+        self.preserved_sessions
+            .insert(lane_id.clone(), session_ref.clone());
+        if let Some(l) = self.lanes.get_mut(lane_id) {
+            l.handle = Some(handle);
+            l.session_ref = session_ref;
+        }
+    }
+
+    /// Mark a seat lane busy on a new prompt run, updating its live `fence` and `TurnControl`.
+    pub fn begin_turn(&mut self, lane_id: &LaneId, fence: Fence, control: TurnControl) {
+        if let Some(l) = self.lanes.get_mut(lane_id) {
+            l.fence = fence;
+            l.busy = true;
+            l.turn_control = Some(control);
+        }
+    }
+
+    /// Clear `busy` and `turn_control` when a turn finishes.
+    pub fn finish_turn(&mut self, lane_id: &LaneId) {
+        if let Some(l) = self.lanes.get_mut(lane_id) {
+            l.busy = false;
+            l.turn_control = None;
+        }
+    }
+
+    /// Remove a lane from active tracking (e.g. on `Release`).
+    pub fn remove_lane(&mut self, lane_id: &LaneId) {
+        self.lanes.remove(lane_id);
+    }
+
     /// Record a completed turn summary on a seat lane (included in `StaleReport` if revoked later).
     pub fn record_completed_turn(
         &mut self,
@@ -195,6 +245,7 @@ impl SeatController {
     ) {
         if let Some(l) = self.lanes.get_mut(lane_id) {
             l.busy = false;
+            l.turn_control = None;
             l.completed_turns.push(StaleTurn {
                 run,
                 ended_at: now_ms(),
@@ -251,9 +302,11 @@ impl SeatController {
     }
 
     /// Check lease timer (Invariant S3). When `lease_ms` elapses without a `HeartbeatAck`:
-    /// 1. Sends ACP `session/cancel` to every active seat lane;
+    /// 1. Signals each active lane's `TurnControl` (`fence()`) and sends ACP `session/cancel`;
     /// 2. Flips each seat lane's permission policy to `Reject`;
-    /// 3. Buffers `AgentEvent::TurnEnded { stop_reason: StopReason::Fenced }` locally.
+    /// 3. For lanes without an attached `TurnControl`, buffers a synthetic
+    ///    `AgentEvent::TurnEnded { stop_reason: StopReason::Fenced }` locally (when a `TurnControl`
+    ///    is attached, the turn task itself emits `TurnEnded { Fenced }` on its unified seq stream).
     ///
     /// Returns the list of lanes that were newly fenced on this tick.
     pub fn check_lease(&mut self, now: Instant) -> Vec<LaneId> {
@@ -273,23 +326,32 @@ impl SeatController {
             lane.busy = false;
             // Reject all subsequent request_permission prompts immediately (§5 step 2).
             lane.permission_policy.set(PermissionPolicy::Reject);
+            // Signal supervisor / turn task so it stops retries and reports StopReason::Fenced.
+            let has_turn_task = if let Some(ctrl) = &lane.turn_control {
+                ctrl.fence();
+                true
+            } else {
+                false
+            };
             // Send ACP session/cancel to stop in-flight work (§5 step 1).
             if let Some(h) = &lane.handle {
                 let _ = h.cancel();
             }
-            let seq = lane.next_seq;
-            lane.next_seq += 1;
-            let head = lane.repo_path.as_deref().and_then(inspect_head_state);
-            fenced_frames.push(AgentEventFrame {
-                fence: lane.fence.clone(),
-                seq,
-                ts: now_ms(),
-                event: AgentEvent::TurnEnded {
-                    stop_reason: StopReason::Fenced,
-                    snapshot: None,
-                    head,
-                },
-            });
+            if !has_turn_task {
+                let seq = lane.next_seq;
+                lane.next_seq += 1;
+                let head = lane.repo_path.as_deref().and_then(inspect_head_state);
+                fenced_frames.push(AgentEventFrame {
+                    fence: lane.fence.clone(),
+                    seq,
+                    ts: now_ms(),
+                    event: AgentEvent::TurnEnded {
+                        stop_reason: StopReason::Fenced,
+                        snapshot: None,
+                        head,
+                    },
+                });
+            }
             newly_fenced.push(lane_id.clone());
         }
         for frame in fenced_frames {
@@ -305,6 +367,9 @@ impl SeatController {
         // Stop old seat lanes and keep their `session_ref` for future return.
         for (lane_id, lane) in self.lanes.drain() {
             lane.permission_policy.set(PermissionPolicy::Reject);
+            if let Some(ctrl) = &lane.turn_control {
+                ctrl.fence();
+            }
             if let Some(h) = &lane.handle {
                 let _ = h.cancel();
             }
@@ -324,13 +389,17 @@ impl SeatController {
     }
 
     /// Handle `HubToNode::HeartbeatAck { ts, epoch }`.
+    ///
+    /// If the hub epoch did not advance, refreshes the lease, clears any local fencing (e.g. from a
+    /// delayed ack > `lease_ms` or an `AwaitingEpoch` reconnect), restores each lane's normal
+    /// permission policy, and drains buffered events for delivery.
     pub fn on_heartbeat_ack(&mut self, hub_epoch: Epoch, now: Instant) -> AckOutcome {
         self.connected = true;
         self.last_ack = Some(now);
-        if let Some(seat) = &self.seat
-            && hub_epoch > seat.epoch
+        let prev_epoch = self.seat.as_ref().map(|s| s.epoch).or(self.epoch_seen);
+        if let Some(old_epoch) = prev_epoch
+            && hub_epoch > old_epoch
         {
-            let old_epoch = seat.epoch;
             let stale_reports = self.revoke_epoch(old_epoch);
             self.epoch_seen = Some(hub_epoch);
             return AckOutcome::EpochRevoked {
@@ -340,14 +409,31 @@ impl SeatController {
             };
         }
         self.epoch_seen = Some(self.epoch_seen.map_or(hub_epoch, |p| p.max(hub_epoch)));
-        AckOutcome::LeaseRenewed
+        let mut unfenced_lanes = Vec::new();
+        for (lane_id, lane) in &mut self.lanes {
+            if lane.fenced {
+                lane.fenced = false;
+                lane.permission_policy.set(lane.normal_policy);
+                unfenced_lanes.push(lane_id.clone());
+            }
+        }
+        let buffered_events = self.buffered_events.drain(..).collect();
+        AckOutcome::LeaseRenewed {
+            unfenced_lanes,
+            buffered_events,
+        }
     }
 
     /// Handle reconnect after receiving `NodeWelcome` (seat-state-machine.md §5).
+    ///
+    /// Pass `hub_epoch = None` when `NodeWelcome.seat` is `None` and the hub did not include a
+    /// global epoch; if this node had prior seat state, it stays fenced in
+    /// [`ReconnectOutcome::AwaitingEpoch`] until the first `HeartbeatAck { epoch }` confirms
+    /// whether the epoch stayed the same or advanced.
     pub fn on_reconnect(
         &mut self,
         lease_ms: u32,
-        hub_epoch: Epoch,
+        hub_epoch: Option<Epoch>,
         new_seat: Option<SeatGrant>,
         now: Instant,
     ) -> ReconnectOutcome {
@@ -356,12 +442,22 @@ impl SeatController {
         self.last_ack = Some(now);
 
         let prev_epoch = self.seat.as_ref().map(|s| s.epoch).or(self.epoch_seen);
+        let resolved_epoch = hub_epoch.or_else(|| new_seat.as_ref().map(|s| s.epoch));
 
-        match prev_epoch {
-            Some(old_epoch) if hub_epoch > old_epoch => {
+        match (prev_epoch, resolved_epoch) {
+            (Some(_), None) => {
+                // Prior seat existed, but Welcome had no epoch: keep lanes fenced & policy Reject
+                // until the first HeartbeatAck reveals the authoritative hub epoch!
+                for lane in self.lanes.values_mut() {
+                    lane.fenced = true;
+                    lane.permission_policy.set(PermissionPolicy::Reject);
+                }
+                ReconnectOutcome::AwaitingEpoch
+            }
+            (Some(old_epoch), Some(h_epoch)) if h_epoch > old_epoch => {
                 // Hub moved the seat away while we were offline: send ONLY StaleReport, discard writes.
                 let stale_reports = self.revoke_epoch(old_epoch);
-                self.epoch_seen = Some(hub_epoch);
+                self.epoch_seen = Some(h_epoch);
                 self.seat = new_seat;
                 let preserved_sessions = self
                     .preserved_sessions
@@ -370,34 +466,37 @@ impl SeatController {
                     .collect();
                 ReconnectOutcome::EpochChanged {
                     old_epoch,
-                    new_epoch: hub_epoch,
+                    new_epoch: h_epoch,
                     stale_reports,
                     preserved_sessions,
                 }
             }
-            Some(_) => {
+            (Some(old_epoch), Some(h_epoch)) => {
                 // Epoch unchanged: flush locally buffered events and clear local fence flags.
                 let mut fenced_lanes = Vec::new();
                 for (lane_id, lane) in &mut self.lanes {
                     if lane.fenced {
                         lane.fenced = false;
-                        lane.permission_policy
-                            .set(PermissionPolicy::AutoAllowAlways);
+                        lane.permission_policy.set(lane.normal_policy);
                         fenced_lanes.push(lane_id.clone());
                     }
                 }
                 if let Some(s) = new_seat {
                     self.seat = Some(s);
                 }
-                self.epoch_seen = Some(hub_epoch);
+                self.epoch_seen = Some(old_epoch.max(h_epoch));
                 let buffered_events = self.buffered_events.drain(..).collect();
                 ReconnectOutcome::SameEpoch {
                     buffered_events,
                     fenced_lanes,
                 }
             }
-            None => {
-                self.epoch_seen = Some(hub_epoch);
+            (None, Some(h_epoch)) => {
+                self.epoch_seen = Some(h_epoch);
+                self.seat = new_seat;
+                ReconnectOutcome::Fresh
+            }
+            (None, None) => {
                 self.seat = new_seat;
                 ReconnectOutcome::Fresh
             }
@@ -563,6 +662,8 @@ mod tests {
             waiting: false,
             handle: None,
             permission_policy: policy.clone(),
+            normal_policy: PermissionPolicy::AutoAllowAlways,
+            turn_control: None,
             repo_path: None,
             completed_turns: vec![],
             fenced: false,
@@ -584,6 +685,28 @@ mod tests {
         assert_eq!(fenced, vec![LaneId("console:main".into())]);
         assert_eq!(policy.get(), PermissionPolicy::Reject);
         assert_eq!(ctrl.buffered_event_count(), 1);
+
+        // Delayed HeartbeatAck with SAME epoch unfences the lane and returns buffered events.
+        let t_late = t_exp + Duration::from_secs(2);
+        match ctrl.on_heartbeat_ack(1, t_late) {
+            AckOutcome::LeaseRenewed {
+                unfenced_lanes,
+                buffered_events,
+            } => {
+                assert_eq!(unfenced_lanes, vec![LaneId("console:main".into())]);
+                assert_eq!(buffered_events.len(), 1);
+                assert!(matches!(
+                    buffered_events[0].event,
+                    AgentEvent::TurnEnded {
+                        stop_reason: StopReason::Fenced,
+                        ..
+                    }
+                ));
+            }
+            other => panic!("expected LeaseRenewed unfencing: {other:?}"),
+        }
+        assert_eq!(policy.get(), PermissionPolicy::AutoAllowAlways);
+        assert!(ctrl.can_start_turn(true, Some(1), t_late).is_ok());
     }
 
     #[test]
@@ -605,6 +728,8 @@ mod tests {
             waiting: false,
             handle: None,
             permission_policy: policy.clone(),
+            normal_policy: PermissionPolicy::AutoAllowAlways,
+            turn_control: None,
             repo_path: None,
             completed_turns: vec![],
             fenced: false,
@@ -621,7 +746,7 @@ mod tests {
         ctrl.check_lease(t1);
         match ctrl.on_reconnect(
             45_000,
-            2,
+            Some(2),
             Some(sample_grant(2)),
             t1 + Duration::from_secs(1),
         ) {
@@ -636,15 +761,26 @@ mod tests {
             other => panic!("expected SameEpoch: {other:?}"),
         }
 
-        // Long disconnect: hub moved seat to epoch 3.
+        // Reconnect with `seat: None` and unknown epoch stays fenced (`AwaitingEpoch`) until HeartbeatAck.
         let t2 = t1 + Duration::from_secs(60);
         ctrl.check_lease(t2);
-        match ctrl.on_reconnect(45_000, 3, None, t2 + Duration::from_secs(5)) {
-            ReconnectOutcome::EpochChanged {
+        assert_eq!(
+            ctrl.on_reconnect(45_000, None, None, t2 + Duration::from_secs(2)),
+            ReconnectOutcome::AwaitingEpoch
+        );
+        assert_eq!(policy.get(), PermissionPolicy::Reject);
+        assert_eq!(ctrl.epoch_seen(), Some(2), "epoch_seen must never regress");
+        assert!(matches!(
+            ctrl.can_start_turn(true, Some(2), t2 + Duration::from_secs(3)),
+            Err(FenceError::Fenced)
+        ));
+
+        // First HeartbeatAck reveals hub moved seat to epoch 3 -> revokes & emits StaleReport.
+        match ctrl.on_heartbeat_ack(3, t2 + Duration::from_secs(5)) {
+            AckOutcome::EpochRevoked {
                 old_epoch,
                 new_epoch,
                 stale_reports,
-                preserved_sessions,
             } => {
                 assert_eq!(old_epoch, 2);
                 assert_eq!(new_epoch, 3);
@@ -652,13 +788,12 @@ mod tests {
                 assert_eq!(stale_reports[0].turns.len(), 1);
                 assert_eq!(stale_reports[0].turns[0].summary, "did X");
                 assert_eq!(ctrl.buffered_event_count(), 0);
-                assert!(preserved_sessions.iter().any(|(_, s)| s == "sid-mac-2"));
                 assert_eq!(
                     ctrl.preserved_session_ref(&LaneId("console:main".into())),
                     Some("sid-mac-2")
                 );
             }
-            other => panic!("expected EpochChanged: {other:?}"),
+            other => panic!("expected EpochRevoked: {other:?}"),
         }
     }
 
