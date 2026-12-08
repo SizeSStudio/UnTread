@@ -5,9 +5,22 @@ use nsh_engine::{EngineConfig, Environment, Points, Root, Size};
 use nsh_testing::Headless;
 
 fn start_desktop() -> Headless {
+    ut_app::disable_os_browser_spawn_for_tests();
     let cfg = EngineConfig {
         viewport: Size::new(Points(1360.0), Points(840.0)),
         ..EngineConfig::new(Root::of::<ut_app::App>())
+    };
+    let mut app = Headless::start(cfg).expect("headless engine should start");
+    app.wait_for("港口排班助手")
+        .expect("initial workbench sidebar should render projects");
+    app
+}
+
+fn start_desktop_with_demo_controls() -> Headless {
+    ut_app::disable_os_browser_spawn_for_tests();
+    let cfg = EngineConfig {
+        viewport: Size::new(Points(1360.0), Points(840.0)),
+        ..EngineConfig::new(Root::of::<ut_app::DemoControlsApp>())
     };
     let mut app = Headless::start(cfg).expect("headless engine should start");
     app.wait_for("港口排班助手")
@@ -162,5 +175,95 @@ fn desktop_tray_shows_live_waiting_count_from_fake_hub() -> Result<(), String> {
         "tray title runs: {:?}",
         tray.title
     );
+    Ok(())
+}
+
+#[test]
+fn thread_tool_call_expands_and_opens_diff_inspector_with_split_unified_toggle()
+-> Result<(), String> {
+    let mut app = start_desktop();
+
+    app.press("id:project-proj-harbor-roster")?;
+    app.wait_for("text:/编辑 src\\/scheduler\\/overnight.rs/")?;
+
+    // Expand tool call details and open Diff in the right inspector panel.
+    app.press("id:tool-toggle-it_sched_2")?;
+    app.wait_for("text:/补齐跨日时间折算与重叠计算/")?;
+    app.press("id:tool-open-diff-it_sched_2")?;
+
+    app.wait_for("变更 Diff")?;
+    app.wait_for("Split")?;
+    app.press("id:toggle-diff-mode-btn")?;
+    app.wait_for("Unified")?;
+    app.press("id:toggle-diff-panel-btn")?;
+    Ok(())
+}
+
+#[test]
+fn parallel_multi_thread_tabs_switch_and_close_cleanly() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    app.press("id:project-proj-harbor-roster")?;
+    app.wait_for("修复夜班跨日排班冲突")?;
+
+    // Write a draft in thread 1, then open thread 2 into the parallel multi-thread strip.
+    app.type_text("id:composer-input", "线程一草稿")?;
+    app.press("id:thread-th_harbor_api")?;
+    app.wait_for("text:/供应商字段 v2 兼容适配草稿/")?;
+    assert_eq!(app.screen().input_text("id:composer-input")?, Some(""));
+
+    // Switch back and forth via the top parallel multi-thread tabs -> draft is preserved.
+    app.press("id:open-tab-th_harbor_sched")?;
+    assert_eq!(
+        app.screen().input_text("id:composer-input")?,
+        Some("线程一草稿")
+    );
+    app.press("id:open-tab-th_harbor_api")?;
+    app.wait_for("text:/供应商字段 v2 兼容适配草稿/")?;
+    app.press("id:close-tab-th_harbor_api")?;
+    Ok(())
+}
+
+#[test]
+fn thread_agent_switcher_progress_drawer_and_stop_resume_work() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    app.press("id:project-proj-harbor-roster")?;
+    app.press("id:toggle-progress-btn")?;
+    app.wait_for("text:/修复跨日夜班重叠漏判并补齐测试/")?;
+
+    // Switch per-thread agent to Claude and back to default.
+    app.press("id:agent-opt-claude")?;
+    app.wait_for("text:/claude-agent-acp/")?;
+    app.press("id:agent-opt-default")?;
+    app.wait_for("text:/已恢复角色默认 agent/")?;
+
+    // Resume then Stop run on this thread.
+    app.press("id:run-toggle-btn")?;
+    app.wait_for("停止")?;
+    app.press("id:run-toggle-btn")?;
+    app.wait_for("继续")?;
+    Ok(())
+}
+
+#[test]
+fn thread_live_delta_stream_and_html_browser_open_without_embedding() -> Result<(), String> {
+    // Default App hides demo simulation buttons and displays full HTML target path on the button.
+    let mut normal = start_desktop();
+    normal.press("id:project-proj-harbor-roster")?;
+    assert!(normal.screen().enabled("id:stream-sim-btn").is_err());
+    normal.wait_for(
+        "text:/用浏览器打开 \\/workspace\\/harbor-roster\\/reports\\/shift-audit\\.html/",
+    )?;
+    normal.press("id:open-html-btn-0")?;
+    // N10: nonexistent local HTML path is safely refused instead of invoking the OS opener.
+    normal.wait_for("text:/本地 HTML 文件不存在：.*shift-audit.html/")?;
+
+    // With explicit demo controls switch enabled, live Delta/Snapshot probe heals Markdown fences.
+    let mut demo = start_desktop_with_demo_controls();
+    demo.press("id:project-proj-harbor-roster")?;
+    demo.press("id:stream-sim-btn")?;
+    demo.wait_for("text:/macOS 冷启/")?;
+    demo.wait_for("text:/heal_tail/")?;
     Ok(())
 }

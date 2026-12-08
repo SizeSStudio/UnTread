@@ -13,7 +13,7 @@ use crate::ui::{
     controls::{action_button, empty_state, pill_badge, section_label, sidebar_row, tab_button},
     markdown::streaming_markdown_view,
 };
-use crate::views::main_chat::lane_conversation_view;
+use crate::views::thread::thread_workspace_view;
 
 fn project_threads_tab(store: AppStore) -> impl IntoElement {
     let threads = computed(move || {
@@ -90,36 +90,7 @@ fn project_threads_tab(store: AppStore) -> impl IntoElement {
                     },
                 )))),
         )
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.0))
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px_4()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(ui::border_color)
-                        .child(
-                            text(move || {
-                                store.read(|app| {
-                                    app.active_thread()
-                                        .and_then(|t| t.title.clone())
-                                        .map(SharedString::from)
-                                        .unwrap_or_else(|| SharedString::from("未选择线程"))
-                                })
-                            })
-                            .test_id("active-thread-title")
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ui::fg),
-                        ),
-                )
-                .child(lane_conversation_view(store)),
-        )
+        .child(thread_workspace_view(store))
 }
 
 fn project_status_tab(store: AppStore) -> impl IntoElement {

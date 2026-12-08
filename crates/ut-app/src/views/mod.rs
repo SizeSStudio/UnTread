@@ -3,3 +3,4 @@
 pub(crate) mod main_chat;
 pub(crate) mod project;
 pub(crate) mod sidebar;
+pub(crate) mod thread;

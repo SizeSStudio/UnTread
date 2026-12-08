@@ -6,13 +6,18 @@ use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 /// Primary or subtle action button wrapped once with UnTread styling.
-pub fn action_button(
+pub fn action_button<L, D, P>(
     test_id: &str,
-    label: impl IntoReactive<SharedString>,
+    label: L,
     primary: bool,
-    disabled: impl Fn() -> bool + 'static,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
+    disabled: D,
+    on_press: P,
+) -> impl IntoElement + use<L, D, P>
+where
+    L: IntoReactive<SharedString>,
+    D: Fn() -> bool + 'static,
+    P: Fn() + 'static,
+{
     button()
         .test_id(test_id)
         .disabled(disabled)
