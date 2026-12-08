@@ -30,6 +30,7 @@
 | D18 | 节点不做账号隔离，和主同机的 VPS 节点可以直接用主账号；兜底期 `self/` 和密钥靠模型自觉 | 先宽松地干，相信模型的自觉 |
 | D19 | Mac 离线时 VPS 也接正常干活，agent 用 headless 模式，代码从仓库远端拉 | 代码平时及时推 git，问题不大 |
 | D20 | S1 不拆，一波做完；开发期间我日常主力用 Antigravity，给回归样例当参照（§9.1） | — |
+| D21 | 节点上的 agent 一律走最宽模式（agy turbo + `--dangerously-skip-permissions`、Claude `bypassPermissions`、Codex 跳过审批和沙箱），不因操作和权限来问我；施工期的 agent 也一样（§3.1） | 尽量不被操作和权限询问打断 |
 
 **三条底线不动**（`CLAUDE.md`「底线」）：以我名义发给别人的消息一律过审批卡；密钥只写不读、不进 agent 上下文和环境变量；`self/`、出生信息、命盘只在我私聊和客户端整份给。§3 写怎么守。
 
@@ -71,7 +72,7 @@
 ### 2.1 角色表（`roles.yaml`，可随时改）
 | 角色 | 默认 agent | 原生工具 | 说明 |
 |---|---|---|---|
-| `main`（主对话、我开的线程） | agy | 全开，agy 自己最宽的模式 | 席位见 §1 |
+| `main`（主对话、我开的线程） | agy | 全开，最宽模式（D21） | 席位见 §1 |
 | `fallback` | Claude Code（`claude-agent-acp`） | 同 `main` | §4.2 |
 | `review` | 和产出方不同的那家 | 只读 | 兜底后的复核、我点名的交叉审 |
 | `triage`、`draft`、`commit_check`、`lens_read`、`dream`、`title` | S1 期间实测后定（§2.3）；未定前用 pi + magpie 上的便宜模型※ | 关 | 每个角色可单独指定 `agent` + `model`；`lens_read`、`dream` 固定 `node: hub`（§3.1） |
@@ -85,7 +86,7 @@
 - 用我自己的 agy 登录；**不提取、不转用 agy 的凭证，不拿它直接调 Gemini 接口，不打补丁**；
 - 人设和 lane 上下文经会话级注入（落点见 §4.3），不写进仓库文件；UT 工具经本机 stdio MCP 桥（`untread` MCP）给它，桥令牌见 §3.2；
 - ACP 用官方 Rust SDK `agent-client-protocol`，锁精确版本（2026-12-08 是 5.7.0，两周 5 个版本，只含核心类型和 trait）；SDK 没有类型的方法（TS 版在用的 `session/resume`、`session/set_config_option`、`session/compact`、会话中再发 `session/prompt` 当插话）走原始 JSON-RPC。agy、`claude-agent-acp`、`pi-acp` 共用同一个适配，各家差异写成小的 per-agent 补丁。
-- `claude-agent-acp` 是 Node 包（内含 Claude Agent SDK），包版本和 Node 运行时都锁。它新会话默认 `auto`、不发权限请求（log.md 实测）；兜底席位要最宽模式，用哪个模式在 P2 定下并验证。
+- `claude-agent-acp` 是 Node 包（内含 Claude Agent SDK），包版本和 Node 运行时都锁。它新会话默认 `auto`、不发权限请求（log.md 实测）；兜底席位用 `bypassPermissions`（P2 实测 0 次权限请求）。
 
 ### 2.3 轻活选模型：init 时比一次（D15）
 - 候选：Gemini Hydrogen、Claude Haiku（`claude-haiku-5-5`）、magpie 上的 Qwen 等便宜开源模型；都经 agent 一次性调用（pi、`claude -p` 等），不在 UT 里直连 API。
@@ -107,8 +108,14 @@
 - **不做账号隔离（D18）**：Mac 节点用我的账号；VPS 上和主同机的节点可以直接用主账号 `ut`。节点上的 agent，包括兜底席位，带全部原生工具。VPS 兜底期间，agent 技术上能读到同机的 `self/`、`secrets.env`、`lark-cli` 登录；底线 2、3 在这时靠模型自觉，我知情接受。UT 自己不把这些给它：不进环境变量、提示词、注入的规则。要隔离时装 §10 的可选件 `ut-w`。
 - **主账号下只跑轻活**：一律关原生工具、`cwd` 指向空临时目录、只给需要的数据。含 `self/` 的轻活（`lens_read`、`dream`、读 `self/` 的复盘）只在这里跑，因为 agent 会把会话内容落进它自己的会话库（TS 实测 agy 会，见 `hub/src/runner/agy-acp.ts`）。
 - **底线 1 的范围按原文**：只管以我名义发给别人的消息。旧稿写宽成的「外部副作用动作」作废（D3）。
-- 我亲手开的线程，agent 用它自己最宽的模式（agy 最宽档、Claude 跳过权限确认）。本地误删靠 worktree + 每轮快照（§4.6）一键回退；这是保证对错的机制，不是限制。
-- agent 自己仍会来问的（各家 `request_permission`）转成「看一眼」卡；不额外加我们的闸门。
+- **最宽模式（D21）**：节点上起的所有 agent 会话，不论我亲手开的线程、巡检、任务还是兜底席位，一律用该 agent 最宽的模式，不因操作和权限来问我：
+  - agy：进程带 `--dangerously-skip-permissions`，会话用 `set_config_option` 设最宽档（turbo / `auto`）；
+  - Claude（`claude-agent-acp`）：`bypassPermissions`；
+  - Codex：跳过审批和沙箱（`--dangerously-bypass-approvals-and-sandbox` 或 app-server 的对应设置）；
+  - pi 本来没有权限系统。
+- 万一 agent 仍发 `session/request_permission`，节点直接选「总是允许」回掉并记一行审计，不出卡※。「看一眼」卡只留给 agent 真正问我的问题（`ask` 一类）。
+- 这样仍守住三条底线：以我名义外发只能经 `untread.send` 进发件箱（审批卡不是权限询问，照旧）；`self/` 和密钥不靠 agent 的询问守（§3.1 上文、§3.2）。主账号下的轻活关原生工具，那是不给工具，不会来问。
+- 本地误删靠 worktree + 每轮快照（§4.6）一键回退；这是保证对错的机制，不是限制。
 - 删掉的旧机制：任务默认 `strict`、逐请求「看一眼」、826 行命令正则守卫、旧稿 allow/ask/deny 规则、LLM 凭证代理、run 令牌、定时任务的三层工具切分。
 
 ### 3.2 MCP 怎么认会话来源

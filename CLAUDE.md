@@ -14,6 +14,7 @@
 - **命名**：不再用 `sbot`，新写的代码、文档、`deploy/` 一律用 `ut`（12 §9.2）。
 - **旧 TS 目录（`protocol/ hub/ node/ relay/ kb/ clients/ executors/`）与 `core/`**：冻结，不加功能，只修线上故障；只当踩坑参考，不逐行翻译；切换后删除。维护 TS 时仍遵守 Node ≥ 24 可擦除 TypeScript 与 `scripts/import-check.ts`。
 - 注释写“为什么”，简短。
+- **施工 agent 也走最宽模式**（12 D21）：派 Claude 用 full-access / 跳过权限确认，派 Antigravity 用 turbo；不为操作和权限停下来问用户，真要拍板的事攒在一起问。
 
 ## 流程
 
