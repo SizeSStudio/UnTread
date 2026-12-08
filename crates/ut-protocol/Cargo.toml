@@ -9,3 +9,9 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+getrandom = "=0.4.4"
+snow = "=0.10.3"
+thiserror = "=2.0.21"
+zeroize = "=1.9.2"

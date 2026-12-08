@@ -6,6 +6,7 @@
 
 - **[v0.30 全栈 Rust 主线 · `refactor/rust-v030` · 2026-12-08]**：
   - **已完成（R0 规约与骨架）**：v0.30 设计精炼（`DESIGN.md`、`01-do.md`、`08-client.md`、`09-base.md`、`99-appendix.md`、`changelog.md`）、权威技术与多 Agent 施工规约 [`12-rust-migration.md`](12-rust-migration.md)（含否决 `herdr-core` 硬依赖改用内置 `ut-pty` + 结构化适配器、Alma 6 项吸收与 6 条防坑不变量、十大强制工程护栏 `G1`–`G10`）、以及根 `Cargo.toml` + `crates/ut-*` 13-Crate 编译期边界骨架与 `CLAUDE.md` / `.agents/skills` 本地接手规范均已落入 `refactor/rust-v030`。
+  - **探针 P4（中继 · `snow =0.10.3` Noise NK + `tokio-tungstenite =0.30.0`）全过**：本机回环实测（`--release`）握手 p50 `0.53 ms`（p95 `0.60 ms`，n=50）、1 MiB 往返 p50 `9.64 ms`（p95 `17.25 ms`，n=20）；>1 MiB 分片双向收发、重复与过旧序号重放拦截、密文/头部篡改拦截与双端配对上限全部通过。
   - **下一步（供本地 `ut-dispatch` / `ut-worker` 并行接手，所有 PR `--base refactor/rust-v030`）**：
     1. **阶段 1 并行三线**：① `R1`（`crates/ut-protocol` + `crates/ut-relay` + `crates/ut-interop-tests` + `P-R3` 双向字节互测与 `schemars` 快照门禁）；② `P-R1` & `P-R6`（`crates/ut-app` + `crates/ut-platform`：`longbridge/nsh` 纯 Rust 桌面 + Android `embed-android` + 系统密钥库探针）；③ `P-R2` & `P-R4` & `P-R5`（`ut-pty`/Claude 无 Node 适配、多协议流式 Runner、飞书原生 Protobuf WS 探针）。
     2. **`R1` 合入后四线齐发**：`R2`（`ut-kb`）、`R3→R4`（`ut-client-core`/`ut-platform`/`ut-app`）、`R5`（`ut-node`）、`R6a→R6b→R6c`（`ut-hub-*`），最终在 `R7` 升级 `ut-deploy` 原地切换。

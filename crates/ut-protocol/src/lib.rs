@@ -4,6 +4,9 @@
 //! - `/api/v1` and `/node/v1` only widen; the snapshot baseline is the first Rust release.
 //! - Payloads above `STREAM_CHUNK_BYTES` stream in 64 KiB chunks (12 §7.2 G3).
 
+pub mod frame;
+pub mod noise;
+
 /// Current `/api/v1` & `/node/v1` wire major version.
 pub const PROTOCOL_VERSION: u32 = 1;
 
