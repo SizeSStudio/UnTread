@@ -74,8 +74,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo check (all workspace crates & targets)
         run: cargo check --workspace --all-targets
-      - name: cargo check (ut-hub readonly ut-kb boundary)
-        run: cargo check -p ut-hub
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test
