@@ -2,6 +2,8 @@
 //! quota window, auth/ban escalation), §4.4 (VersionReport), and §4.5 (CLI pinning & probe rollback).
 
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -11,12 +13,12 @@ use ut_node::acp::ErrorClass;
 use ut_node::acp::patch::{AgentKind, AgentPatch};
 use ut_node::acp::session::{Lane, PermissionPolicy, SessionSpec, SharedPermissionPolicy};
 use ut_node::redact::Redactor;
-use ut_node::supervisor::{SupervisedOutcome, SupervisorConfig, TurnSupervisor};
+use ut_node::supervisor::{SupervisedOutcome, SupervisorConfig, TurnControl, TurnSupervisor};
 use ut_node::version::{
     ExternalPinStore, PinnedBinary, UpgradeOutcome, build_version_report, probe_acp_agent,
 };
 use ut_protocol::api::types::{Component, ErrorClass as ProtoErrorClass, ProbeState};
-use ut_protocol::node::{AgentEvent, SessionMode};
+use ut_protocol::node::{AgentEvent, SessionMode, StopReason};
 
 fn fake(kind: AgentKind, script: Value) -> AgentPatch {
     let mut p = AgentPatch::generic(env!("CARGO_BIN_EXE_fake-acp"), vec![]);
@@ -29,6 +31,7 @@ fn fake(kind: AgentKind, script: Value) -> AgentPatch {
 fn fast_config() -> SupervisorConfig {
     SupervisorConfig {
         max_identical_fingerprint: 5,
+        max_total_retries: 20,
         initial_backoff: Duration::from_millis(10),
         max_backoff: Duration::from_millis(30),
         no_capacity_fallback_after: Duration::from_secs(60),
@@ -434,6 +437,227 @@ async fn s4_4_and_s4_5_version_report_and_probe_before_switch_rollback() {
     assert!(!report.commit.is_empty());
     assert_eq!(report.externals.len(), 1);
     assert_eq!(report.externals[0].version, "1.5.25");
-    assert!(!report.externals[0].pinned);
-    assert_eq!(report.externals[0].probe, ProbeState::Failed);
+    assert!(report.externals[0].pinned);
+    assert_eq!(report.externals[0].probe, ProbeState::Ok);
+}
+
+#[tokio::test]
+async fn s4_1_no_capacity_reaches_fallback_past_fingerprint_threshold_and_total_cap_stops_varying_errors()
+ {
+    let dir = TempDir::new().unwrap();
+    let spec = SessionSpec {
+        cwd: dir.path().to_path_buf(),
+        mcp_servers: vec![],
+        persona: None,
+    };
+    let policy = SharedPermissionPolicy::new(PermissionPolicy::AutoAllowAlways);
+
+    // 1. NoCapacity fails > max_identical_fingerprint (e.g. 7+ times) without tripping EscalateCard,
+    //    then recommends fallback once `no_capacity_fallback_after` elapses.
+    let cap_script = json!({
+        "turns": [[ {"error": {"code": -32603, "message": "MODEL_CAPACITY_EXHAUSTED"}} ]]
+    });
+    let patch = fake(AgentKind::Agy, cap_script);
+    let mut lane = Lane::connect(patch.clone(), dir.path()).await.unwrap();
+    lane.new_session(&spec).await.unwrap();
+
+    let mut cfg = fast_config();
+    cfg.max_identical_fingerprint = 2;
+    cfg.initial_backoff = Duration::from_millis(5);
+    cfg.max_backoff = Duration::from_millis(5);
+    cfg.no_capacity_fallback_after = Duration::from_millis(300);
+    let sup = TurnSupervisor::new(cfg);
+
+    let res = sup
+        .run_turn(
+            &mut lane,
+            &spec,
+            SessionMode::Widest,
+            None,
+            "go",
+            &policy,
+            None,
+            &Redactor::new(),
+            || patch.clone(),
+        )
+        .await;
+    match res {
+        SupervisedOutcome::FallbackRecommended {
+            class: ErrorClass::NoCapacity,
+            metrics,
+            ..
+        } => {
+            assert!(
+                metrics.attempts > 2,
+                "must survive past max_identical_fingerprint=2 to reach fallback: {metrics:?}"
+            );
+        }
+        other => panic!("expected FallbackRecommended past fingerprint threshold: {other:?}"),
+    }
+    lane.shutdown().await;
+
+    // 2. Varying 5xx messages (different fingerprints each time) must still stop at max_total_retries.
+    let varying = json!({
+        "turns": [
+            [{"error": {"code": -32603, "message": "upstream 502 alpha"}}],
+            [{"error": {"code": -32603, "message": "upstream 502 beta"}}],
+            [{"error": {"code": -32603, "message": "upstream 502 gamma"}}],
+            [{"error": {"code": -32603, "message": "upstream 502 delta"}}]
+        ]
+    });
+    let patch2 = fake(AgentKind::Agy, varying);
+    let mut lane2 = Lane::connect(patch2.clone(), dir.path()).await.unwrap();
+    lane2.new_session(&spec).await.unwrap();
+    let mut cfg2 = fast_config();
+    cfg2.max_identical_fingerprint = 5;
+    cfg2.max_total_retries = 3;
+    let res2 = TurnSupervisor::new(cfg2)
+        .run_turn(
+            &mut lane2,
+            &spec,
+            SessionMode::Widest,
+            None,
+            "go",
+            &policy,
+            None,
+            &Redactor::new(),
+            || patch2.clone(),
+        )
+        .await;
+    assert!(
+        matches!(res2, SupervisedOutcome::EscalateCard { .. }),
+        "expected EscalateCard on max_total_retries: {res2:?}"
+    );
+    lane2.shutdown().await;
+}
+
+#[tokio::test]
+async fn s4_1_supervisor_respects_cancel_fence_during_backoff_and_invokes_lane_replaced_hook() {
+    let dir = TempDir::new().unwrap();
+    let spec = SessionSpec {
+        cwd: dir.path().to_path_buf(),
+        mcp_servers: vec![],
+        persona: None,
+    };
+    let policy = SharedPermissionPolicy::new(PermissionPolicy::AutoAllowAlways);
+
+    // 1. Cancel during long backoff immediately aborts without sending "继续".
+    let err_script = json!({
+        "turns": [
+            [{"error": {"code": -32603, "message": "upstream 502 Bad Gateway"}}],
+            [{"chunk": "should-never-run"}]
+        ]
+    });
+    let patch = fake(AgentKind::Agy, err_script);
+    let mut lane = Lane::connect(patch.clone(), dir.path()).await.unwrap();
+    lane.new_session(&spec).await.unwrap();
+
+    let mut cfg = fast_config();
+    cfg.initial_backoff = Duration::from_secs(30);
+    let control = TurnControl::new();
+    let c2 = control.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        c2.cancel();
+    });
+    let res = TurnSupervisor::new(cfg.clone())
+        .run_turn_controlled(
+            &mut lane,
+            &spec,
+            SessionMode::Widest,
+            None,
+            "go",
+            None,
+            &policy,
+            None,
+            &Redactor::new(),
+            &control,
+            || patch.clone(),
+            |_| {},
+        )
+        .await;
+    assert!(
+        matches!(res, SupervisedOutcome::Cancelled { ref metrics, .. } if metrics.attempts == 1),
+        "cancel during backoff must stop before attempt 2: {res:?}"
+    );
+    lane.shutdown().await;
+
+    // 2. Lease fence via `can_start_check` stops retry on Network error (Invariant S3).
+    let fenced_flag = Arc::new(AtomicBool::new(false));
+    let ff = fenced_flag.clone();
+    let control_fence = TurnControl::new().with_can_start_check(move || {
+        if ff.load(Ordering::SeqCst) {
+            Err(StopReason::Fenced)
+        } else {
+            Ok(())
+        }
+    });
+    let net_script = json!({
+        "turns": [[ {"error": {"code": -32603, "message": "read ECONNRESET"}} ]]
+    });
+    let patch_net = fake(AgentKind::Agy, net_script);
+    let mut lane_f = Lane::connect(patch_net.clone(), dir.path()).await.unwrap();
+    lane_f.new_session(&spec).await.unwrap();
+    let ff2 = fenced_flag.clone();
+    let cf2 = control_fence.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ff2.store(true, Ordering::SeqCst);
+        cf2.fence();
+    });
+    let res_f = TurnSupervisor::new(cfg)
+        .run_turn_controlled(
+            &mut lane_f,
+            &spec,
+            SessionMode::Widest,
+            None,
+            "go",
+            None,
+            &policy,
+            None,
+            &Redactor::new(),
+            &control_fence,
+            || patch_net.clone(),
+            |_| {},
+        )
+        .await;
+    assert!(
+        matches!(res_f, SupervisedOutcome::Fenced { ref metrics, .. } if metrics.attempts == 1),
+        "fence must stop supervisor before retrying: {res_f:?}"
+    );
+    lane_f.shutdown().await;
+
+    // 3. Reconnect calls `on_lane_replaced` with the new Lane so handles/session_ref stay live.
+    let dying_script = json!({ "turns": [[ {"exit": 1} ]] });
+    let ok_script = json!({ "turns": [[ {"chunk": "back"} ]] });
+    let p_dead = fake(AgentKind::Agy, dying_script);
+    let p_ok = fake(AgentKind::Agy, ok_script);
+    let mut lane_r = Lane::connect(p_dead, dir.path()).await.unwrap();
+    lane_r.new_session(&spec).await.unwrap();
+    let swapped = Arc::new(AtomicUsize::new(0));
+    let sw = swapped.clone();
+    let res_r = TurnSupervisor::new(fast_config())
+        .run_turn_controlled(
+            &mut lane_r,
+            &spec,
+            SessionMode::Widest,
+            None,
+            "start",
+            Some("Goal: finish task"),
+            &policy,
+            None,
+            &Redactor::new(),
+            &TurnControl::new(),
+            || p_ok.clone(),
+            move |_new_lane| {
+                sw.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await;
+    assert!(
+        matches!(res_r, SupervisedOutcome::Completed { .. }),
+        "{res_r:?}"
+    );
+    assert_eq!(swapped.load(Ordering::SeqCst), 1);
+    lane_r.shutdown().await;
 }

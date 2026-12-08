@@ -64,7 +64,7 @@ pub async fn probe_acp_agent(
 ) -> AgentProbe {
     let agent = AgentId(agent_id.into());
 
-    // For claude-agent-acp, enforce Node 24 LTS pin before spawning.
+    // For claude-agent-acp, verify Node >= 24 (Node 24 LTS recommended; Node 25+ warns and proceeds).
     if patch.kind == AgentKind::ClaudeAgentAcp
         && let Err(e) = probe_claude_node_binary(&patch.program)
     {
@@ -242,9 +242,55 @@ impl ExternalPinStore {
         );
     }
 
+    /// Record a live probe observation for an external CLI binary (used at startup / `NodeCmd::Probe`).
+    pub fn record_probe(
+        &mut self,
+        name: impl Into<String>,
+        path: PathBuf,
+        version: impl Into<String>,
+        ready: bool,
+        reason: Option<String>,
+    ) {
+        let name = name.into();
+        let version = version.into();
+        let probe = if ready {
+            ProbeState::Ok
+        } else {
+            ProbeState::Failed
+        };
+        if let Some(existing) = self.pins.get_mut(&name) {
+            if existing.current.version == version || existing.probe != ProbeState::Ok {
+                existing.current = PinnedBinary { path, version };
+                existing.probe = probe;
+                existing.last_error = reason;
+            } else if !ready {
+                // Keep the working pinned version intact, only log the probe failure.
+                existing.last_error = reason;
+            } else {
+                existing.previous = Some(existing.current.clone());
+                existing.current = PinnedBinary { path, version };
+                existing.pinned = true;
+                existing.probe = ProbeState::Ok;
+                existing.last_error = None;
+            }
+        } else {
+            self.pins.insert(
+                name.clone(),
+                ExternalPin {
+                    name,
+                    current: PinnedBinary { path, version },
+                    previous: None,
+                    pinned: ready,
+                    probe,
+                    last_error: reason,
+                },
+            );
+        }
+    }
+
     /// Try upgrading `name` to `candidate`. Runs `probe_fn` first; only promotes on `Ok(())`.
-    /// On failure, keeps/restores the previous version, marks `pinned = false`, `probe = Failed`,
-    /// and reports which dependency & version broke (12 §4.5).
+    /// On failure, preserves the existing working pinned version (`pinned` & `probe` remain intact)
+    /// and records `last_error` naming the exact dependency & candidate version that broke (12 §4.5).
     pub async fn upgrade_with_probe<F, Fut>(
         &mut self,
         name: &str,
@@ -278,8 +324,8 @@ impl ExternalPinStore {
                 let failed_version = candidate.version.clone();
                 let detail = format!("{name} {failed_version} probe failed: {reason}");
                 if let Some(existing) = self.pins.get_mut(name) {
-                    existing.pinned = false;
-                    existing.probe = ProbeState::Failed;
+                    // The existing version was NOT broken; keep its `pinned` and `probe` status
+                    // healthy after rolling back the failed candidate upgrade.
                     existing.last_error = Some(detail.clone());
                     let reverted_to = existing.current.version.clone();
                     UpgradeOutcome::RolledBack {
@@ -400,13 +446,21 @@ mod tests {
             }
             other => panic!("expected rollback: {other:?}"),
         }
+        // Existing working version 1.5.26 stays pinned & ProbeState::Ok after candidate rollback.
         assert_eq!(store.pins["agy"].current.version, "1.5.26");
-        assert!(!store.pins["agy"].pinned);
-        assert_eq!(store.pins["agy"].probe, ProbeState::Failed);
+        assert!(store.pins["agy"].pinned);
+        assert_eq!(store.pins["agy"].probe, ProbeState::Ok);
+        assert!(
+            store.pins["agy"]
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("1.6.0-broken"))
+        );
 
         store.save(&file).unwrap();
         let loaded = ExternalPinStore::load(&file).unwrap();
         assert_eq!(loaded.pins["agy"].current.version, "1.5.26");
-        assert_eq!(loaded.to_external_versions()[0].probe, ProbeState::Failed);
+        assert!(loaded.to_external_versions()[0].pinned);
+        assert_eq!(loaded.to_external_versions()[0].probe, ProbeState::Ok);
     }
 }
