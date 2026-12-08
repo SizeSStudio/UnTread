@@ -4,6 +4,31 @@
       "description": "`ut-project.yaml` 里一键动作的 id。",
       "type": "string"
     },
+    "ActionNodeKeyword": {
+      "oneOf": [
+        {
+          "const": "seat",
+          "description": "跟着主 agent 席位走。",
+          "type": "string"
+        },
+        {
+          "const": "any",
+          "description": "任一在线节点。",
+          "type": "string"
+        }
+      ]
+    },
+    "ActionNodeSel": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ActionNodeKeyword"
+        },
+        {
+          "$ref": "#/$defs/NamedNode"
+        }
+      ],
+      "description": "一键动作在哪跑。没有 `hub`：项目动作不得在主账号下跑命令或带工具的 agent（12 §3.1，\n主账号下只跑关工具的轻活），所以单列一个不含 `hub` 的枚举，文件里写了直接解析失败。"
+    },
     "ActionRun": {
       "anyOf": [
         {
@@ -37,13 +62,13 @@
         "node": {
           "anyOf": [
             {
-              "$ref": "#/$defs/NodeSel"
+              "$ref": "#/$defs/ActionNodeSel"
             },
             {
               "type": "null"
             }
           ],
-          "description": "空 = `seat`。"
+          "description": "空 = `seat`。不能写 `hub`。"
         },
         "run": {
           "$ref": "#/$defs/ActionRun"
@@ -72,7 +97,7 @@
           "$ref": "#/$defs/ActionId"
         },
         "node": {
-          "$ref": "#/$defs/NodeSel"
+          "$ref": "#/$defs/ActionNodeSel"
         },
         "title": {
           "type": "string"
@@ -597,6 +622,7 @@
     },
     "AgentRun": {
       "additionalProperties": false,
+      "description": "交给 agent 干。要写发件箱、状态页这类经 `untread` MCP 的事，角色得是开会话的\n（`main`、`patrol` …）；`draft`、`triage` 这类一次性调用关工具、没有 MCP，只能出一段文字。",
       "properties": {
         "prompt": {
           "type": "string"
@@ -812,8 +838,24 @@
             "null"
           ]
         },
+        "forwarded": {
+          "default": false,
+          "description": "席位切走后仍可答的卡：答案作为新输入进新 session，不回旧 session（seat-state-machine.md §5）。",
+          "type": "boolean"
+        },
         "id": {
           "$ref": "#/$defs/ApprovalId"
+        },
+        "identity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Identity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`kind = send` 时以谁的名义发；卡上标明身份（README Q8）。"
         },
         "kind": {
           "$ref": "#/$defs/ApprovalKind"
@@ -831,6 +873,16 @@
           "anyOf": [
             {
               "$ref": "#/$defs/OutboxId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "review_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReviewId"
             },
             {
               "type": "null"
@@ -867,6 +919,26 @@
       ],
       "type": "object"
     },
+    "ApprovalsPage": {
+      "properties": {
+        "approvals": {
+          "items": {
+            "$ref": "#/$defs/ApprovalView"
+          },
+          "type": "array"
+        },
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "approvals"
+      ],
+      "type": "object"
+    },
     "AuthChallenge": {
       "description": "主给的一次性挑战（Noise 握手之后，§触6.7）。",
       "properties": {
@@ -885,13 +957,13 @@
       "type": "object"
     },
     "AuthProof": {
-      "description": "设备用自己的 Ed25519 私钥签挑战。",
+      "description": "设备用自己的 Ed25519 私钥签挑战。\n\n签的是 [`auth_transcript`]：把 Noise 握手哈希一起签进去，签名就只对这一条通道有效，\n中间人把挑战转给真设备、再把签名搬回自己的通道也用不上。",
       "properties": {
         "device_id": {
           "$ref": "#/$defs/DeviceId"
         },
         "signature": {
-          "description": "base64 Ed25519 签名，签的是 `hub_id || nonce`。",
+          "description": "base64 Ed25519 签名，签的是 [`auth_transcript`] 的输出。",
           "type": "string"
         }
       },
@@ -968,6 +1040,14 @@
           },
           "type": "array"
         },
+        "approvals": {
+          "default": [],
+          "description": "未决的卡（`pending`）。",
+          "items": {
+            "$ref": "#/$defs/ApprovalView"
+          },
+          "type": "array"
+        },
         "devices": {
           "items": {
             "$ref": "#/$defs/DeviceView"
@@ -983,9 +1063,25 @@
           },
           "type": "array"
         },
+        "outbox": {
+          "default": [],
+          "description": "没到终态的外发（未发、已批、发送中、等授权、失败、不明）。",
+          "items": {
+            "$ref": "#/$defs/OutboxView"
+          },
+          "type": "array"
+        },
         "projects": {
           "items": {
             "$ref": "#/$defs/ProjectView"
+          },
+          "type": "array"
+        },
+        "reviews": {
+          "default": [],
+          "description": "没结束的复核。",
+          "items": {
+            "$ref": "#/$defs/ReviewView"
           },
           "type": "array"
         },
@@ -1001,6 +1097,14 @@
         },
         "status": {
           "$ref": "#/$defs/HubStatus"
+        },
+        "tasks": {
+          "default": [],
+          "description": "没结束的任务。",
+          "items": {
+            "$ref": "#/$defs/TaskView"
+          },
+          "type": "array"
         },
         "threads": {
           "items": {
@@ -1030,8 +1134,84 @@
       ],
       "type": "object"
     },
+    "BotChannelSpec": {
+      "description": "机器人名义能用的渠道：[`ChannelSpec`] 去掉 `email`。",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "chat": {
+              "description": "群的显示名。",
+              "type": "string"
+            },
+            "kind": {
+              "const": "feishu_chat",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "chat"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "feishu_dm",
+              "type": "string"
+            },
+            "person": {
+              "description": "人的显示名或 `people.yaml` 里的键。",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "person"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "github_comment",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/SourceId",
+              "description": "指向 `sources` 里的 github 源。"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "gitlab_comment",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/SourceId"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ],
+          "type": "object"
+        }
+      ]
+    },
     "BridgeGrant": {
-      "description": "给 MCP 桥的令牌。节点只经桥自己的管道交给桥进程，\n不进 agent 环境变量、`mcpServers` 文本或任何规则文件（12 §3.2）。",
+      "description": "给 MCP 桥的令牌。节点只经桥自己的管道交给桥进程，\n不进 agent 环境变量、`mcpServers` 文本或任何规则文件（12 §3.2）。\n\n一个 run 一张：主签发时把来源和 `self_scope` 算死存进 `bridge_tokens`（`policy::self_scope`），\n节点不需要知道它们，也改不了。",
       "properties": {
         "expires_at": {
           "format": "int64",
@@ -1429,7 +1609,7 @@
           "type": "object"
         },
         {
-          "description": "发消息。run 进行中按能力插话，插不进排到下一轮。",
+          "description": "发消息。run 进行中按能力插话，插不进排到下一轮。\n席位 `blocked` 时发往席位 lane 回 `unavailable`（主对话可读不可写）；`vacant` / `draining` 照收排队。",
           "properties": {
             "attachments": {
               "default": [],
@@ -1611,7 +1791,7 @@
           "type": "object"
         },
         {
-          "description": "改稿：版本加一、重算哈希，旧版本上的预检和待批失效。",
+          "description": "改稿：同一行原地升版（`draft_version` 加一、写 `outbox_revisions`、重算哈希、清预检）；\n已批的回到 `queued_unsent`，绑定的审批卡原地升版、要重新批，旧版本上的点击不生效。",
           "properties": {
             "cmd": {
               "const": "outbox_edit",
@@ -1778,6 +1958,7 @@
           "type": "object"
         },
         {
+          "description": "生成配对邀请。明文链接只在这一次回执里出现，不持久化：`client_ops` 只存\n`invite_already_issued`，同一个 `client_op_id` 重试拿到的是它（请重新生成），不是原链接。",
           "properties": {
             "cmd": {
               "const": "pair_invite",
@@ -1794,7 +1975,7 @@
           "type": "object"
         },
         {
-          "description": "节点的同时数和席位优先级；空 = 不限 / 不接席位。",
+          "description": "节点设置，整份覆盖：两项都按这次的值写，空 = 不限 / 不接席位。\n只改一项时客户端先读 `NodeView` 把另一项原样带上；不存在「空 = 不改」。",
           "properties": {
             "cmd": {
               "const": "node_settings",
@@ -1962,6 +2143,55 @@
           "required": [
             "status",
             "ok"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/DiffPayload",
+          "properties": {
+            "status": {
+              "const": "diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProjectFileReport",
+          "properties": {
+            "status": {
+              "const": "project_file",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "files": {
+              "items": {
+                "$ref": "#/$defs/RuleFileState"
+              },
+              "type": "array"
+            },
+            "hash": {
+              "type": "string"
+            },
+            "status": {
+              "const": "rules_synced",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "hash",
+            "files"
           ],
           "type": "object"
         }
@@ -2318,6 +2548,39 @@
       },
       "required": [
         "files"
+      ],
+      "type": "object"
+    },
+    "DiffRequest": {
+      "description": "`GitDiff` 的参数。`base` 为空 = 相对 HEAD 的工作区改动；`head` 为空 = 工作区。",
+      "properties": {
+        "base": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_inline_bytes": {
+          "description": "统一 diff 超过这么多字节就只给统计，全文走 `BlobPut`。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
       ],
       "type": "object"
     },
@@ -2785,6 +3048,23 @@
       "description": "席位交接记录。",
       "type": "string"
     },
+    "HandshakeRefusal": {
+      "description": "握手阶段主拒绝连接（客户端和节点共用），发完就断。\n客户端据此给明确提示，不重试、不静默改连（G5）。",
+      "properties": {
+        "message": {
+          "description": "给人看的一句话。",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/RefusalReason"
+        }
+      },
+      "required": [
+        "reason",
+        "message"
+      ],
+      "type": "object"
+    },
     "HeadState": {
       "properties": {
         "ahead": {
@@ -2874,6 +3154,20 @@
           "properties": {
             "t": {
               "const": "pair_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/HandshakeRefusal",
+          "description": "握手阶段拒绝（连错主、要升级、设备已吊销），发完断开。",
+          "properties": {
+            "t": {
+              "const": "refused",
               "type": "string"
             }
           },
@@ -3107,6 +3401,61 @@
             "t"
           ],
           "type": "object"
+        },
+        {
+          "$ref": "#/$defs/HandshakeRefusal",
+          "description": "握手阶段拒绝（连错主、要升级、设备已吊销），发完断开。",
+          "properties": {
+            "t": {
+              "const": "refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/BlobChunk",
+          "description": "回 `BlobGet` 的一段。",
+          "properties": {
+            "t": {
+              "const": "blob",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "回 `BlobPut`：下一段从 `next_offset` 起；`complete` = 收齐且哈希对上。",
+          "properties": {
+            "blob": {
+              "$ref": "#/$defs/BlobRef"
+            },
+            "complete": {
+              "type": "boolean"
+            },
+            "next_offset": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "t": {
+              "const": "blob_ack",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t",
+            "blob",
+            "next_offset",
+            "complete"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -3259,6 +3608,11 @@
           "type": "string"
         },
         {
+          "const": "user",
+          "description": "我（或其他来源）发进来的一条输入；`ThreadItems` 把 `inputs` 和 `run_items` 按时间合在一起。",
+          "type": "string"
+        },
+        {
           "const": "notice",
           "description": "通知：不拦人、不用我答（§触1.1）。",
           "type": "string"
@@ -3331,6 +3685,23 @@
       ],
       "type": "object"
     },
+    "ManagedRules": {
+      "description": "UT 管理的长期规则段：原文在主的 `agent-home`，一份（12 §4.3）。",
+      "properties": {
+        "hash": {
+          "type": "string"
+        },
+        "text": {
+          "description": "写进标记段的正文（Markdown）。不含密钥、`self/` 内容。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "hash",
+        "text"
+      ],
+      "type": "object"
+    },
     "McpCall": {
       "description": "MCP 调用：令牌每次都带，主无状态地校验（哈希比对、到期、绑定的 lane / run / epoch）。",
       "properties": {
@@ -3400,8 +3771,18 @@
           "type": "object"
         },
         {
-          "description": "往活着的 session 发一轮；`interject` = 会话中插话。",
+          "description": "往活着的 session 发一轮；`interject` = 会话中插话。\n\n桥令牌绑 run（12 §3.2）：新 run（`interject = false`）必须带新签发的 `bridge`，\n节点换给桥进程，上一个 run 的令牌随之作废；插话（`interject = true`）不带，\n沿用当前 run 的令牌和来源，所以定时 run 里我插话不会把它升级成 `owner`。",
           "properties": {
+            "bridge": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BridgeGrant"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "cmd": {
               "const": "prompt",
               "type": "string"
@@ -3621,6 +4002,67 @@
             "path"
           ],
           "type": "object"
+        },
+        {
+          "$ref": "#/$defs/DiffRequest",
+          "description": "算一个工作目录的 diff（供 `Query::Diff`），回 `CommandOutcome::Diff`。",
+          "properties": {
+            "cmd": {
+              "const": "git_diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "读一个项目目录的 `ut-project.yaml` 并开始盯着它，回 `CommandOutcome::ProjectFile`；\n之后有变化由节点主动推 `NodeFrame::ProjectFile`。",
+          "properties": {
+            "cmd": {
+              "const": "project_watch",
+              "type": "string"
+            },
+            "root_path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "root_path"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cmd": {
+              "const": "project_unwatch",
+              "type": "string"
+            },
+            "root_path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "root_path"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ManagedRules",
+          "description": "把长期规则写进各 agent 用户级规则文件里 UT 管理的那一段（标记包住，只改这一段；12 §4.3）。",
+          "properties": {
+            "cmd": {
+              "const": "rules_sync",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -3783,6 +4225,57 @@
             "agents"
           ],
           "type": "object"
+        },
+        {
+          "description": "向主要一段 blob（附件、交接文本），主回 `HubToNode::Blob`。",
+          "properties": {
+            "blob": {
+              "$ref": "#/$defs/BlobRef"
+            },
+            "offset": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "t": {
+              "const": "blob_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t",
+            "blob"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/BlobChunk",
+          "description": "往主传一段 blob（截图、大 diff、日志），64 KiB 一段，按 sha256 幂等；主回 `BlobAck`。",
+          "properties": {
+            "t": {
+              "const": "blob_put",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProjectFileReport",
+          "description": "节点发现 `ut-project.yaml` 变了（含新建、删除、解析不了），推原文给主解析。",
+          "properties": {
+            "t": {
+              "const": "project_file",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -3823,6 +4316,13 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "rules_hash": {
+          "description": "节点上 UT 管理的那段长期规则的哈希；和主的不同就发 `RulesSync`（12 §4.3）。",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "sessions": {
           "default": [],
@@ -4073,7 +4573,7 @@
       "type": "string"
     },
     "OutboundSpec": {
-      "description": "外发渠道。以我名义的没有 `confirm` 字段：底线 1 不能在文件里关掉。",
+      "description": "外发渠道。以我名义的没有 `confirm` 字段：底线 1 不能在文件里关掉。\n机器人名义只能用 [`BotChannelSpec`]：没有机器人邮箱，`as: bot` 写邮件在 schema 层就过不去（README Q13）。",
       "oneOf": [
         {
           "additionalProperties": false,
@@ -4104,7 +4604,7 @@
               "type": "string"
             },
             "channel": {
-              "$ref": "#/$defs/ChannelSpec"
+              "$ref": "#/$defs/BotChannelSpec"
             },
             "confirm": {
               "default": true,
@@ -4127,6 +4627,54 @@
     "OutboxId": {
       "description": "发件箱一条外发。",
       "type": "string"
+    },
+    "OutboxMeta": {
+      "description": "外发的附加信息，和正文一起进 `content_hash`（`policy::outbox_preimage`）。",
+      "properties": {
+        "cc": {
+          "default": [],
+          "description": "抄送，显示名。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "reply_to": {
+          "description": "回复哪条（群消息、邮件、评论）；内部定位，不显示给人。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subject": {
+          "description": "邮件主题。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "OutboxPage": {
+      "properties": {
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outbox": {
+          "items": {
+            "$ref": "#/$defs/OutboxView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "outbox"
+      ],
+      "type": "object"
     },
     "OutboxStatus": {
       "oneOf": [
@@ -4172,6 +4720,7 @@
       ]
     },
     "OutboxView": {
+      "description": "一条外发。`OutboxEdit` 在同一行原地升版：`draft_version` 加一、重算 `content_hash`、\n清掉预检；已批的回到 `queued_unsent`，绑定的审批卡也原地升版（同一张卡，不另开），旧版本上的点击不生效。",
       "properties": {
         "approval_id": {
           "anyOf": [
@@ -4196,7 +4745,7 @@
           "type": "boolean"
         },
         "content_hash": {
-          "description": "正文的 sha256；批准锁的就是它，发出的必须等于它。",
+          "description": "`sha256(policy::outbox_preimage(identity, channel, target, meta, text))`；批准锁的就是它，发出的必须等于它。",
           "type": "string"
         },
         "created_at": {
@@ -4223,6 +4772,12 @@
         },
         "identity": {
           "$ref": "#/$defs/Identity"
+        },
+        "meta": {
+          "$ref": "#/$defs/OutboxMeta",
+          "default": {
+            "cc": []
+          }
         },
         "origin": {
           "$ref": "#/$defs/Origin"
@@ -4296,7 +4851,7 @@
       "type": "object"
     },
     "PairRequest": {
-      "description": "用配对码配一台新设备。",
+      "description": "用配对码配一台新设备。\n\n不带 `role`：角色以邀请记录（`device_invites.role`）为准，设备自己说了不算，\n免得拿一张客户端邀请配成节点、或反过来提权。",
       "properties": {
         "invite_secret": {
           "$ref": "#/$defs/SecretToken",
@@ -4313,17 +4868,13 @@
         "public_key": {
           "description": "base64 Ed25519 公钥；`device_id` 由主按它算。",
           "type": "string"
-        },
-        "role": {
-          "$ref": "#/$defs/DeviceRole"
         }
       },
       "required": [
         "invite_secret",
         "public_key",
         "name",
-        "platform",
-        "role"
+        "platform"
       ],
       "type": "object"
     },
@@ -4337,6 +4888,10 @@
             "hub_id": {
               "$ref": "#/$defs/HubId"
             },
+            "role": {
+              "$ref": "#/$defs/DeviceRole",
+              "description": "邀请记录给的角色。"
+            },
             "status": {
               "const": "paired",
               "type": "string"
@@ -4345,7 +4900,8 @@
           "required": [
             "status",
             "device_id",
-            "hub_id"
+            "hub_id",
+            "role"
           ],
           "type": "object"
         },
@@ -4690,6 +5246,46 @@
       ],
       "type": "object"
     },
+    "ProjectFileReport": {
+      "description": "节点读到的 `ut-project.yaml`。原文交给主解析（主存 `projects.config_json` / `config_error`）。",
+      "properties": {
+        "config_path": {
+          "description": "文件路径；没有这份文件时为空。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "description": "读不了（权限、太大）时的原话。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hash": {
+          "description": "原文的 sha256；没文件时为空。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root_path": {
+          "type": "string"
+        },
+        "text": {
+          "description": "原文；超过 1 MiB 拒读，填 `error`。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "root_path"
+      ],
+      "type": "object"
+    },
     "ProjectId": {
       "description": "项目。",
       "type": "string"
@@ -4711,13 +5307,13 @@
         "patrol": {
           "anyOf": [
             {
-              "$ref": "#/$defs/RoleName"
+              "$ref": "#/$defs/ReadOnlyRole"
             },
             {
               "type": "null"
             }
           ],
-          "description": "巡检用的角色；空 = `patrol`。"
+          "description": "巡检用的角色；空 = `patrol`。只能选只读角色：这份文件 agent 也能代写，\n放开就等于 agent 能把巡检改成可写（README Q1）。"
         }
       },
       "type": "object"
@@ -4825,7 +5421,7 @@
           "type": "object"
         },
         {
-          "description": "翻历史，从新到旧。",
+          "description": "翻历史，从新到旧；我发的输入以 `kind = user` 的条目合在里面。",
           "properties": {
             "before": {
               "anyOf": [
@@ -4963,6 +5559,276 @@
             "blob"
           ],
           "type": "object"
+        },
+        {
+          "description": "线程列表（含归档），从新到旧；`before` 是上一页的 `next`。",
+          "properties": {
+            "archived": {
+              "default": false,
+              "type": "boolean"
+            },
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "q": {
+              "const": "thread_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            },
+            "q": {
+              "const": "thread_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "审批卡列表；`status` 为空 = 全部。",
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lane": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LaneId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "q": {
+              "const": "approval_list",
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ApprovalStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "approval": {
+              "$ref": "#/$defs/ApprovalId"
+            },
+            "q": {
+              "const": "approval_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "approval"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "q": {
+              "const": "outbox_list",
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/OutboxStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "q": {
+              "const": "task_list",
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TaskStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "q": {
+              "const": "task_get",
+              "type": "string"
+            },
+            "task": {
+              "$ref": "#/$defs/TaskId"
+            }
+          },
+          "required": [
+            "q",
+            "task"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "q": {
+              "const": "review_list",
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReviewStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "q": {
+              "const": "review_get",
+              "type": "string"
+            },
+            "review": {
+              "$ref": "#/$defs/ReviewId"
+            }
+          },
+          "required": [
+            "q",
+            "review"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -5071,6 +5937,203 @@
             "q"
           ],
           "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ThreadsPage",
+          "properties": {
+            "q": {
+              "const": "thread_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ThreadView",
+          "properties": {
+            "q": {
+              "const": "thread_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ApprovalsPage",
+          "properties": {
+            "q": {
+              "const": "approval_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ApprovalView",
+          "properties": {
+            "q": {
+              "const": "approval_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/OutboxPage",
+          "properties": {
+            "q": {
+              "const": "outbox_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/TasksPage",
+          "properties": {
+            "q": {
+              "const": "task_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/TaskView",
+          "properties": {
+            "q": {
+              "const": "task_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ReviewsPage",
+          "properties": {
+            "q": {
+              "const": "review_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ReviewView",
+          "properties": {
+            "q": {
+              "const": "review_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ReadOnlyRole": {
+      "description": "只读模式的角色（`SessionMode::ReadOnly`）。",
+      "enum": [
+        "patrol",
+        "review"
+      ],
+      "type": "string"
+    },
+    "RefusalReason": {
+      "oneOf": [
+        {
+          "description": "`expect_hub` 对不上：连的不是缓存里那个主。",
+          "properties": {
+            "code": {
+              "const": "wrong_hub",
+              "type": "string"
+            },
+            "hub_id": {
+              "$ref": "#/$defs/HubId"
+            }
+          },
+          "required": [
+            "code",
+            "hub_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "本端协议或版本太旧，要先升级。",
+          "properties": {
+            "code": {
+              "const": "upgrade_required",
+              "type": "string"
+            },
+            "min_protocol": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "code",
+            "min_protocol"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "设备已被删除（吊销），要重新配对。",
+          "properties": {
+            "code": {
+              "const": "device_revoked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "签名不对或设备不认识。",
+          "properties": {
+            "code": {
+              "const": "auth_failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -5163,10 +6226,15 @@
           ]
         },
         "handoff_id": {
-          "$ref": "#/$defs/HandoffId"
+          "$ref": "#/$defs/HandoffId",
+          "description": "进入兜底那次交接；一个兜底期、一条 lane、一个仓库一条复核。"
         },
         "id": {
           "$ref": "#/$defs/ReviewId"
+        },
+        "lane": {
+          "$ref": "#/$defs/LaneId",
+          "description": "兜底期里在这个仓库上干活的席位 lane。"
         },
         "range": {
           "$ref": "#/$defs/CommitRange"
@@ -5198,9 +6266,30 @@
       "required": [
         "id",
         "handoff_id",
+        "lane",
         "range",
         "status",
         "created_at"
+      ],
+      "type": "object"
+    },
+    "ReviewsPage": {
+      "properties": {
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reviews": {
+          "items": {
+            "$ref": "#/$defs/ReviewView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "reviews"
       ],
       "type": "object"
     },
@@ -5243,7 +6332,7 @@
       "type": "object"
     },
     "RoleName": {
-      "description": "角色名（12 §2.1）。`patrol` 是 S0 推出来的 ※，见 README 待拍板。",
+      "description": "角色名（12 §2.1）。`patrol` 是 S0 补的（README Q1）。",
       "enum": [
         "main",
         "fallback",
@@ -5374,6 +6463,29 @@
         "hash",
         "loaded_at",
         "roles"
+      ],
+      "type": "object"
+    },
+    "RuleFileState": {
+      "description": "一个规则文件的同步结果。",
+      "properties": {
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "path": {
+          "description": "如 `~/.claude/CLAUDE.md`、`~/.gemini/GEMINI.md`。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "ok"
       ],
       "type": "object"
     },
@@ -5520,6 +6632,11 @@
           "const": "draining",
           "description": "已决定切换，等当前轮结束。",
           "type": "string"
+        },
+        {
+          "const": "blocked",
+          "description": "持有方在，但主 agent 不可用且没有能接的兜底：主对话可读不可写，标「等 Mac / 等 agy」。",
+          "type": "string"
         }
       ]
     },
@@ -5547,6 +6664,14 @@
       "properties": {
         "agent": {
           "$ref": "#/$defs/AgentSpec"
+        },
+        "blocked_on": {
+          "default": [],
+          "description": "`phase = blocked` 时在等什么。",
+          "items": {
+            "$ref": "#/$defs/SeatWait"
+          },
+          "type": "array"
         },
         "epoch": {
           "format": "uint64",
@@ -5622,8 +6747,23 @@
       ],
       "type": "object"
     },
+    "SeatWait": {
+      "description": "`blocked` 时在等什么；任一项满足就解除。",
+      "oneOf": [
+        {
+          "const": "preferred_node",
+          "description": "等首选节点（Mac）上线，它装了兜底 agent。",
+          "type": "string"
+        },
+        {
+          "const": "primary_agent",
+          "description": "等主 agent（agy）探针通过。",
+          "type": "string"
+        }
+      ]
+    },
     "SecretToken": {
-      "description": "只写不读的口令（桥令牌、配对一次性密钥）。`Debug` 打码，防止误入日志。",
+      "description": "只写不读的口令（桥令牌、配对一次性密钥）。`Debug` 打码，防止误入日志；\n丢弃时清零内存（底线「密钥只写不读」：不留在堆上等别人读）。",
       "type": "string"
     },
     "SessionMode": {
@@ -6165,6 +7305,26 @@
       ],
       "type": "object"
     },
+    "TasksPage": {
+      "properties": {
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/TaskView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "tasks"
+      ],
+      "type": "object"
+    },
     "ThreadKind": {
       "oneOf": [
         {
@@ -6325,9 +7485,37 @@
       ],
       "type": "object"
     },
-    "TimelineItem": {
-      "description": "一条时间线条目。正文进表前已打码；超过 16 KB 只给预览，`ItemGet` 拉全文。",
+    "ThreadsPage": {
+      "description": "列表查询的一页，从新到旧；`next` 非空 = 还有更早的，原样带回 `before`。",
       "properties": {
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threads": {
+          "items": {
+            "$ref": "#/$defs/ThreadView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "threads"
+      ],
+      "type": "object"
+    },
+    "TimelineItem": {
+      "description": "一条时间线条目。正文进表前已打码；超过 16 KB 只给预览，`ItemGet` 拉全文。\n\n`kind = user` 的条目来自 `inputs`：`id` 是 `in:<input id>`，`input` 指回那条输入，\n`origin` 说明是谁发的（我、定时、他人），`attachments` 是附件。",
+      "properties": {
+        "attachments": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/BlobRef"
+          },
+          "type": "array"
+        },
         "author": {
           "anyOf": [
             {
@@ -6349,11 +7537,33 @@
         "id": {
           "$ref": "#/$defs/ItemId"
         },
+        "input": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InputId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "输入条目：对应的 `inputs` 行。"
+        },
         "kind": {
           "$ref": "#/$defs/ItemKind"
         },
         "lane": {
           "$ref": "#/$defs/LaneId"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Origin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "输入条目：来源。"
         },
         "run_id": {
           "anyOf": [
@@ -6487,6 +7697,15 @@
     "VersionReport": {
       "description": "启动和更新后上报（12 §4.4）：「修好了」以设备报出的 commit 为准。",
       "properties": {
+        "build_seq": {
+          "description": "CI 给 `main` 每次构建发的单调序号。主据此判「装上的版本包含某提交」\n（`deliveries.min_build_seq`），VPS 上不用 git。本机构建为空。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "built_at": {
           "format": "int64",
           "type": [
@@ -6637,7 +7856,7 @@
       ]
     },
     "WaitingView": {
-      "description": "「等你 N」的一条。主算，桌面、安卓、飞书看到同一个 N。",
+      "description": "「等你 N」的一条。主算，桌面、安卓、飞书、托盘看到同一个 N（README Q7）。\n\n去重：一条要确认的外发只算一条——有 `approvals(kind = send)` 时算那张卡（`kind = outbox_confirm`），\n不再为同一条 `outbox` 另算；`awaiting_auth` 是发送侧的事，单独一条。",
       "properties": {
         "id": {
           "description": "`<entity>:<id>`。",
@@ -6899,12 +8118,30 @@
             },
             "link": {
               "$ref": "#/$defs/SecretToken",
-              "description": "配对链接，一次性密钥在 `#` 后面；10 分钟过期，用一次失效。"
+              "description": "配对链接，一次性密钥在 `#` 后面；10 分钟过期，用一次失效。不进 `client_ops`。"
             }
           },
           "required": [
             "kind",
             "link",
+            "expires_at"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "重试 `PairInvite` 时的回执：邀请已签发过，明文没留，请重新生成。",
+          "properties": {
+            "expires_at": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "kind": {
+              "const": "invite_already_issued",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
             "expires_at"
           ],
           "type": "object"

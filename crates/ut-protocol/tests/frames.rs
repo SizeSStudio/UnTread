@@ -2,11 +2,13 @@
 
 use std::path::PathBuf;
 
-use ut_protocol::api::project::{OutboundSpec, ProjectFile};
+use ut_protocol::api::project::{ActionRun, AgentRun, OutboundSpec, ProjectFile};
 use ut_protocol::api::roles::RolesFile;
 use ut_protocol::api::types::*;
 use ut_protocol::api::{ClientFrame, Command, Decision, HubFrame, Reply, WriteAck, WriteResult};
-use ut_protocol::node::{AgentEvent, AgentEventFrame, Fence, NodeFrame};
+use ut_protocol::node::{
+    AgentEvent, AgentEventFrame, BridgeGrant, Fence, NodeCmd, NodeCommand, NodeFrame, TurnInput,
+};
 
 fn docs(name: &str) -> String {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -33,6 +35,126 @@ fn project_example_parses() {
         f.outbound
             .iter()
             .any(|o| matches!(o, OutboundSpec::Bot { confirm: true, .. }))
+    );
+}
+
+#[test]
+fn example_agent_actions_use_session_roles() {
+    let f: ProjectFile =
+        serde_yaml_ng::from_str(&docs("ut-project.example.yaml")).expect("ut-project.example.yaml");
+    for a in &f.actions {
+        if let ActionRun::Agent(AgentRun {
+            role: Some(role), ..
+        }) = &a.run
+        {
+            // 一次性调用的角色关工具、没有 MCP，写不了发件箱。
+            assert!(
+                matches!(
+                    role,
+                    RoleName::Main | RoleName::Fallback | RoleName::Patrol | RoleName::Review
+                ),
+                "{}: {role:?} 没有 MCP",
+                a.id
+            );
+        }
+    }
+}
+
+#[test]
+fn action_cannot_run_on_hub() {
+    let yaml = "version: 1\nname: x\nactions:\n  - id: a\n    title: t\n    run: { command: ls }\n    node: hub\n";
+    assert!(serde_yaml_ng::from_str::<ProjectFile>(yaml).is_err());
+    let ok = yaml.replace("node: hub", "node: seat");
+    assert!(serde_yaml_ng::from_str::<ProjectFile>(&ok).is_ok());
+}
+
+#[test]
+fn patrol_role_cannot_be_writable() {
+    let yaml = "version: 1\nname: x\nroles:\n  patrol: main\n";
+    assert!(serde_yaml_ng::from_str::<ProjectFile>(yaml).is_err());
+    let ok = yaml.replace("patrol: main", "patrol: review");
+    assert!(serde_yaml_ng::from_str::<ProjectFile>(&ok).is_ok());
+}
+
+#[test]
+fn bot_cannot_send_email() {
+    let yaml = "version: 1\nname: x\noutbound:\n  - as: bot\n    id: b\n    channel: { kind: email, to: [someone] }\n";
+    assert!(serde_yaml_ng::from_str::<ProjectFile>(yaml).is_err());
+    let owner = yaml.replace("as: bot", "as: owner");
+    assert!(serde_yaml_ng::from_str::<ProjectFile>(&owner).is_ok());
+}
+
+#[test]
+fn pair_request_role_comes_from_invite() {
+    // 设备自报的 role 被忽略：类型里没有这个字段，角色只看邀请记录。
+    let json = serde_json::json!({
+        "t": "pair",
+        "invite_secret": "x",
+        "public_key": "pk",
+        "name": "n",
+        "platform": "linux",
+        "role": "node"
+    });
+    let ClientFrame::Pair(req) = serde_json::from_value::<ClientFrame>(json).unwrap() else {
+        panic!("pair 帧");
+    };
+    let back = serde_json::to_value(&req).unwrap();
+    assert!(back.get("role").is_none());
+}
+
+#[test]
+fn auth_transcript_binds_channel() {
+    let hub = HubId::from("hub-a");
+    let a = auth_transcript(&[1; 32], &hub, b"nonce");
+    assert!(a.starts_with(AUTH_CONTEXT));
+    assert_ne!(a, auth_transcript(&[2; 32], &hub, b"nonce"));
+    assert_ne!(
+        a,
+        auth_transcript(&[1; 32], &HubId::from("hub-b"), b"nonce")
+    );
+    assert_ne!(a, auth_transcript(&[1; 32], &hub, b"nonce2"));
+}
+
+#[test]
+fn new_run_prompt_carries_bridge_and_interject_does_not() {
+    let fence = Fence {
+        lane: LaneId::from("console:main"),
+        run: RunId::from("r_2"),
+        attempt: 1,
+        epoch: Some(3),
+    };
+    let input = TurnInput {
+        text: "第二轮".into(),
+        attachments: vec![],
+        inputs: vec![],
+    };
+    let new_run = NodeCommand {
+        id: "c1".into(),
+        cmd: NodeCmd::Prompt {
+            fence: fence.clone(),
+            input: input.clone(),
+            interject: false,
+            bridge: Some(BridgeGrant {
+                token: SecretToken("fresh".into()),
+                expires_at: 1,
+            }),
+        },
+    };
+    let v = serde_json::to_value(&new_run).unwrap();
+    assert_eq!(v["cmd"]["bridge"]["token"], "fresh");
+    assert_eq!(serde_json::from_value::<NodeCommand>(v).unwrap(), new_run);
+
+    let interject = NodeCmd::Prompt {
+        fence,
+        input,
+        interject: true,
+        bridge: None,
+    };
+    assert!(
+        serde_json::to_value(&interject)
+            .unwrap()
+            .get("bridge")
+            .is_none()
     );
 }
 

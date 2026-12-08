@@ -28,6 +28,24 @@ pub enum NodeKeyword {
     Any,
 }
 
+/// 一键动作在哪跑。没有 `hub`：项目动作不得在主账号下跑命令或带工具的 agent（12 §3.1，
+/// 主账号下只跑关工具的轻活），所以单列一个不含 `hub` 的枚举，文件里写了直接解析失败。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ActionNodeSel {
+    Keyword(ActionNodeKeyword),
+    Named(NamedNode),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionNodeKeyword {
+    /// 跟着主 agent 席位走。
+    Seat,
+    /// 任一在线节点。
+    Any,
+}
+
 /// 指定一台节点，按配对时起的名字。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -162,9 +180,9 @@ pub struct ActionSpec {
     pub id: ActionId,
     pub title: String,
     pub run: ActionRun,
-    /// 空 = `seat`。
+    /// 空 = `seat`。不能写 `hub`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node: Option<NodeSel>,
+    pub node: Option<ActionNodeSel>,
     /// 相对项目根；空 = 第一个 `dirs`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
@@ -188,6 +206,8 @@ pub struct CommandRun {
     pub command: String,
 }
 
+/// 交给 agent 干。要写发件箱、状态页这类经 `untread` MCP 的事，角色得是开会话的
+/// （`main`、`patrol` …）；`draft`、`triage` 这类一次性调用关工具、没有 MCP，只能出一段文字。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentRun {
@@ -203,12 +223,31 @@ pub struct ProjectRoles {
     /// 项目里新开线程默认用的角色；空 = `main`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default: Option<RoleName>,
-    /// 巡检用的角色；空 = `patrol`。
+    /// 巡检用的角色；空 = `patrol`。只能选只读角色：这份文件 agent 也能代写，
+    /// 放开就等于 agent 能把巡检改成可写（README Q1）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub patrol: Option<RoleName>,
+    pub patrol: Option<ReadOnlyRole>,
+}
+
+/// 只读模式的角色（`SessionMode::ReadOnly`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadOnlyRole {
+    Patrol,
+    Review,
+}
+
+impl From<ReadOnlyRole> for RoleName {
+    fn from(r: ReadOnlyRole) -> Self {
+        match r {
+            ReadOnlyRole::Patrol => RoleName::Patrol,
+            ReadOnlyRole::Review => RoleName::Review,
+        }
+    }
 }
 
 /// 外发渠道。以我名义的没有 `confirm` 字段：底线 1 不能在文件里关掉。
+/// 机器人名义只能用 [`BotChannelSpec`]：没有机器人邮箱，`as: bot` 写邮件在 schema 层就过不去（README Q13）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "as", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OutboundSpec {
@@ -218,7 +257,7 @@ pub enum OutboundSpec {
     },
     Bot {
         id: OutboundId,
-        channel: ChannelSpec,
+        channel: BotChannelSpec,
         /// 默认 true（照 kickoff 先确认）；false = 直接发 ※。
         #[serde(default = "default_true")]
         confirm: bool,
@@ -245,6 +284,27 @@ pub enum ChannelSpec {
         to: Vec<String>,
         #[serde(default)]
         cc: Vec<String>,
+    },
+    GithubComment {
+        /// 指向 `sources` 里的 github 源。
+        source: SourceId,
+    },
+    GitlabComment {
+        source: SourceId,
+    },
+}
+
+/// 机器人名义能用的渠道：[`ChannelSpec`] 去掉 `email`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BotChannelSpec {
+    FeishuChat {
+        /// 群的显示名。
+        chat: String,
+    },
+    FeishuDm {
+        /// 人的显示名或 `people.yaml` 里的键。
+        person: String,
     },
     GithubComment {
         /// 指向 `sources` 里的 github 源。

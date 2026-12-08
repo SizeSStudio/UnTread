@@ -4,6 +4,31 @@
       "description": "`ut-project.yaml` 里一键动作的 id。",
       "type": "string"
     },
+    "ActionNodeKeyword": {
+      "oneOf": [
+        {
+          "const": "seat",
+          "description": "跟着主 agent 席位走。",
+          "type": "string"
+        },
+        {
+          "const": "any",
+          "description": "任一在线节点。",
+          "type": "string"
+        }
+      ]
+    },
+    "ActionNodeSel": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ActionNodeKeyword"
+        },
+        {
+          "$ref": "#/$defs/NamedNode"
+        }
+      ],
+      "description": "一键动作在哪跑。没有 `hub`：项目动作不得在主账号下跑命令或带工具的 agent（12 §3.1，\n主账号下只跑关工具的轻活），所以单列一个不含 `hub` 的枚举，文件里写了直接解析失败。"
+    },
     "ActionRun": {
       "anyOf": [
         {
@@ -37,13 +62,13 @@
         "node": {
           "anyOf": [
             {
-              "$ref": "#/$defs/NodeSel"
+              "$ref": "#/$defs/ActionNodeSel"
             },
             {
               "type": "null"
             }
           ],
-          "description": "空 = `seat`。"
+          "description": "空 = `seat`。不能写 `hub`。"
         },
         "run": {
           "$ref": "#/$defs/ActionRun"
@@ -61,6 +86,7 @@
     },
     "AgentRun": {
       "additionalProperties": false,
+      "description": "交给 agent 干。要写发件箱、状态页这类经 `untread` MCP 的事，角色得是开会话的\n（`main`、`patrol` …）；`draft`、`triage` 这类一次性调用关工具、没有 MCP，只能出一段文字。",
       "properties": {
         "prompt": {
           "type": "string"
@@ -81,6 +107,82 @@
         "prompt"
       ],
       "type": "object"
+    },
+    "BotChannelSpec": {
+      "description": "机器人名义能用的渠道：[`ChannelSpec`] 去掉 `email`。",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "chat": {
+              "description": "群的显示名。",
+              "type": "string"
+            },
+            "kind": {
+              "const": "feishu_chat",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "chat"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "feishu_dm",
+              "type": "string"
+            },
+            "person": {
+              "description": "人的显示名或 `people.yaml` 里的键。",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "person"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "github_comment",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/SourceId",
+              "description": "指向 `sources` 里的 github 源。"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "gitlab_comment",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/SourceId"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ],
+          "type": "object"
+        }
+      ]
     },
     "ChannelSpec": {
       "oneOf": [
@@ -267,42 +369,12 @@
       ],
       "type": "object"
     },
-    "NodeKeyword": {
-      "oneOf": [
-        {
-          "const": "hub",
-          "description": "主账号下，原生工具关、空临时目录（含 `self/` 的轻活只能在这）。",
-          "type": "string"
-        },
-        {
-          "const": "seat",
-          "description": "跟着主 agent 席位走（Mac 优先，VPS 兜底）。",
-          "type": "string"
-        },
-        {
-          "const": "any",
-          "description": "任一在线、装了这个 agent 的节点。",
-          "type": "string"
-        }
-      ]
-    },
-    "NodeSel": {
-      "anyOf": [
-        {
-          "$ref": "#/$defs/NodeKeyword"
-        },
-        {
-          "$ref": "#/$defs/NamedNode"
-        }
-      ],
-      "description": "在哪台机器上跑。"
-    },
     "OutboundId": {
       "description": "`ut-project.yaml` 里外发渠道的 id。",
       "type": "string"
     },
     "OutboundSpec": {
-      "description": "外发渠道。以我名义的没有 `confirm` 字段：底线 1 不能在文件里关掉。",
+      "description": "外发渠道。以我名义的没有 `confirm` 字段：底线 1 不能在文件里关掉。\n机器人名义只能用 [`BotChannelSpec`]：没有机器人邮箱，`as: bot` 写邮件在 schema 层就过不去（README Q13）。",
       "oneOf": [
         {
           "additionalProperties": false,
@@ -333,7 +405,7 @@
               "type": "string"
             },
             "channel": {
-              "$ref": "#/$defs/ChannelSpec"
+              "$ref": "#/$defs/BotChannelSpec"
             },
             "confirm": {
               "default": true,
@@ -406,19 +478,27 @@
         "patrol": {
           "anyOf": [
             {
-              "$ref": "#/$defs/RoleName"
+              "$ref": "#/$defs/ReadOnlyRole"
             },
             {
               "type": "null"
             }
           ],
-          "description": "巡检用的角色；空 = `patrol`。"
+          "description": "巡检用的角色；空 = `patrol`。只能选只读角色：这份文件 agent 也能代写，\n放开就等于 agent 能把巡检改成可写（README Q1）。"
         }
       },
       "type": "object"
     },
+    "ReadOnlyRole": {
+      "description": "只读模式的角色（`SessionMode::ReadOnly`）。",
+      "enum": [
+        "patrol",
+        "review"
+      ],
+      "type": "string"
+    },
     "RoleName": {
-      "description": "角色名（12 §2.1）。`patrol` 是 S0 推出来的 ※，见 README 待拍板。",
+      "description": "角色名（12 §2.1）。`patrol` 是 S0 补的（README Q1）。",
       "enum": [
         "main",
         "fallback",

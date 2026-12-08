@@ -7,6 +7,7 @@ use std::fmt;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// 毫秒 Unix 时间。
 pub type TsMs = i64;
@@ -77,7 +78,8 @@ id_type! {
     BlobRef;
 }
 
-/// 只写不读的口令（桥令牌、配对一次性密钥）。`Debug` 打码，防止误入日志。
+/// 只写不读的口令（桥令牌、配对一次性密钥）。`Debug` 打码，防止误入日志；
+/// 丢弃时清零内存（底线「密钥只写不读」：不留在堆上等别人读）。
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct SecretToken(pub String);
@@ -87,6 +89,14 @@ impl fmt::Debug for SecretToken {
         f.write_str("SecretToken(***)")
     }
 }
+
+impl Drop for SecretToken {
+    fn drop(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SecretToken {}
 
 /// 谁触发的：跟 run 走，不跟插话走（12 §3.2）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -117,7 +127,7 @@ pub enum Domain {
     Personal,
 }
 
-/// 角色名（12 §2.1）。`patrol` 是 S0 推出来的 ※，见 README 待拍板。
+/// 角色名（12 §2.1）。`patrol` 是 S0 补的（README Q1）。
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
 )]
@@ -198,6 +208,10 @@ pub struct VersionReport {
     pub version: String,
     /// 构建所用的完整提交 SHA。
     pub commit: String,
+    /// CI 给 `main` 每次构建发的单调序号。主据此判「装上的版本包含某提交」
+    /// （`deliveries.min_build_seq`），VPS 上不用 git。本机构建为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub built_at: Option<TsMs>,
     /// 目标三元组，如 `aarch64-apple-darwin`。
@@ -292,14 +306,40 @@ pub struct AuthChallenge {
 }
 
 /// 设备用自己的 Ed25519 私钥签挑战。
+///
+/// 签的是 [`auth_transcript`]：把 Noise 握手哈希一起签进去，签名就只对这一条通道有效，
+/// 中间人把挑战转给真设备、再把签名搬回自己的通道也用不上。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct AuthProof {
     pub device_id: DeviceId,
-    /// base64 Ed25519 签名，签的是 `hub_id || nonce`。
+    /// base64 Ed25519 签名，签的是 [`auth_transcript`] 的输出。
     pub signature: String,
 }
 
+/// 设备签名的域分隔前缀。
+pub const AUTH_CONTEXT: &[u8] = b"ut-auth/v1";
+
+/// `AuthProof.signature` 签的字节：`"ut-auth/v1" || h || len(hub_id) || hub_id || nonce`。
+///
+/// `h` 是 `NoiseTransport::handshake_hash()`（32 字节定长）；`hub_id` 变长，前面带 2 字节大端长度，
+/// 防止拼接歧义；`nonce` 是挑战里 base64 解出来的原始字节。主和设备都用这一个函数，不各写一份。
+pub fn auth_transcript(handshake_hash: &[u8; 32], hub_id: &HubId, nonce: &[u8]) -> Vec<u8> {
+    let id = hub_id.0.as_bytes();
+    let id_len = u16::try_from(id.len()).unwrap_or(u16::MAX);
+    let id = &id[..usize::from(id_len)];
+    let mut out = Vec::with_capacity(AUTH_CONTEXT.len() + 32 + 2 + id.len() + nonce.len());
+    out.extend_from_slice(AUTH_CONTEXT);
+    out.extend_from_slice(handshake_hash);
+    out.extend_from_slice(&id_len.to_be_bytes());
+    out.extend_from_slice(id);
+    out.extend_from_slice(nonce);
+    out
+}
+
 /// 用配对码配一台新设备。
+///
+/// 不带 `role`：角色以邀请记录（`device_invites.role`）为准，设备自己说了不算，
+/// 免得拿一张客户端邀请配成节点、或反过来提权。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct PairRequest {
     /// 配对码里的一次性密钥；当密码对待。
@@ -310,12 +350,56 @@ pub struct PairRequest {
     pub name: String,
     /// `macos`、`windows`、`linux`、`android`。
     pub platform: String,
-    pub role: DeviceRole,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PairResult {
-    Paired { device_id: DeviceId, hub_id: HubId },
-    Rejected { reason: String },
+    Paired {
+        device_id: DeviceId,
+        hub_id: HubId,
+        /// 邀请记录给的角色。
+        role: DeviceRole,
+    },
+    Rejected {
+        reason: String,
+    },
+}
+
+/// 握手阶段主拒绝连接（客户端和节点共用），发完就断。
+/// 客户端据此给明确提示，不重试、不静默改连（G5）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HandshakeRefusal {
+    pub reason: RefusalReason,
+    /// 给人看的一句话。
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "code", rename_all = "snake_case")]
+pub enum RefusalReason {
+    /// `expect_hub` 对不上：连的不是缓存里那个主。
+    WrongHub { hub_id: HubId },
+    /// 本端协议或版本太旧，要先升级。
+    UpgradeRequired {
+        min_protocol: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_version: Option<String>,
+    },
+    /// 设备已被删除（吊销），要重新配对。
+    DeviceRevoked,
+    /// 签名不对或设备不认识。
+    AuthFailed,
+}
+
+/// `self/` 类工具给多少（§读5.1、12 §3.2）。签发桥令牌时算死，存进 `bridge_tokens.self_scope`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SelfScope {
+    /// 整份。
+    Full,
+    /// 只给条目级，不整份。
+    Item,
+    /// 一点都不给。
+    None,
 }

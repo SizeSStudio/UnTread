@@ -75,3 +75,38 @@ fn config_schemas_match_docs() {
         true,
     );
 }
+
+/// 检查器对真实快照不误报：同一份和自己比必须为空（`compare` 文本相同时会跳过检查器，这里补上）。
+#[test]
+fn checker_has_no_false_positives_on_real_schemas() {
+    for v in [
+        snapshot(),
+        config_schema::<RolesFile>(),
+        config_schema::<ProjectFile>(),
+    ] {
+        let errs = narrowings(&v, &v);
+        assert!(errs.is_empty(), "误报：\n  {}", errs.join("\n  "));
+    }
+}
+
+/// 在真实快照上造一个旧基线（把 `PairRequest.role` 加回去），检查器要报出「字段被删除」。
+#[test]
+fn checker_flags_real_narrowing() {
+    let mut old = snapshot();
+    let pair = old["$defs"]["PairRequest"]
+        .as_object_mut()
+        .expect("PairRequest");
+    pair["properties"]
+        .as_object_mut()
+        .expect("properties")
+        .insert(
+            "role".into(),
+            serde_json::json!({ "$ref": "#/$defs/DeviceRole" }),
+        );
+    let errs = narrowings(&old, &snapshot());
+    assert!(
+        errs.iter()
+            .any(|e| e.contains("PairRequest") && e.contains("role")),
+        "{errs:?}"
+    );
+}

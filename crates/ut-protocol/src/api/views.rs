@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::project::NodeSel;
+use super::project::ActionNodeSel;
 use super::roles::RoleBinding;
 use super::types::*;
 
@@ -200,6 +200,8 @@ pub struct InputView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemKind {
+    /// 我（或其他来源）发进来的一条输入；`ThreadItems` 把 `inputs` 和 `run_items` 按时间合在一起。
+    User,
     Assistant,
     Thought,
     Tool,
@@ -259,6 +261,9 @@ pub struct ToolCallView {
 }
 
 /// 一条时间线条目。正文进表前已打码；超过 16 KB 只给预览，`ItemGet` 拉全文。
+///
+/// `kind = user` 的条目来自 `inputs`：`id` 是 `in:<input id>`，`input` 指回那条输入，
+/// `origin` 说明是谁发的（我、定时、他人），`attachments` 是附件。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct TimelineItem {
     pub id: ItemId,
@@ -279,6 +284,14 @@ pub struct TimelineItem {
     pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<ToolCallView>,
+    /// 输入条目：来源。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
+    /// 输入条目：对应的 `inputs` 行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<InputId>,
+    #[serde(default)]
+    pub attachments: Vec<BlobRef>,
 }
 
 // ---------------------------------------------------------------- 审批与发件箱
@@ -342,6 +355,14 @@ pub struct ApprovalView {
     pub task_id: Option<TaskId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbox_id: Option<OutboxId>,
+    /// `kind = send` 时以谁的名义发；卡上标明身份（README Q8）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_id: Option<ReviewId>,
+    /// 席位切走后仍可答的卡：答案作为新输入进新 session，不回旧 session（seat-state-machine.md §5）。
+    #[serde(default)]
+    pub forwarded: bool,
     /// 乐观锁：决定必须带上当前版本，过期版本的点击不生效。
     pub draft_version: u32,
     pub created_at: TsMs,
@@ -434,6 +455,22 @@ pub struct DeliveryError {
     pub action_hint: Option<String>,
 }
 
+/// 外发的附加信息，和正文一起进 `content_hash`（`policy::outbox_preimage`）。
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct OutboxMeta {
+    /// 邮件主题。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    /// 抄送，显示名。
+    #[serde(default)]
+    pub cc: Vec<String>,
+    /// 回复哪条（群消息、邮件、评论）；内部定位，不显示给人。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+}
+
+/// 一条外发。`OutboxEdit` 在同一行原地升版：`draft_version` 加一、重算 `content_hash`、
+/// 清掉预检；已批的回到 `queued_unsent`，绑定的审批卡也原地升版（同一张卡，不另开），旧版本上的点击不生效。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct OutboxView {
     pub id: OutboxId,
@@ -445,8 +482,10 @@ pub struct OutboxView {
     pub target: TargetView,
     pub identity: Identity,
     pub text: String,
+    #[serde(default)]
+    pub meta: OutboxMeta,
     pub draft_version: u32,
-    /// 正文的 sha256；批准锁的就是它，发出的必须等于它。
+    /// `sha256(policy::outbox_preimage(identity, channel, target, meta, text))`；批准锁的就是它，发出的必须等于它。
     pub content_hash: String,
     pub status: OutboxStatus,
     pub confirm_required: bool,
@@ -546,7 +585,10 @@ pub enum ReviewVerdict {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ReviewView {
     pub id: ReviewId,
+    /// 进入兜底那次交接；一个兜底期、一条 lane、一个仓库一条复核。
     pub handoff_id: HandoffId,
+    /// 兜底期里在这个仓库上干活的席位 lane。
+    pub lane: LaneId,
     pub range: CommitRange,
     pub status: ReviewStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -620,7 +662,7 @@ pub struct PatrolView {
 pub struct ActionView {
     pub id: ActionId,
     pub title: String,
-    pub node: NodeSel,
+    pub node: ActionNodeSel,
     /// 是让 agent 干的（prompt），不是直接跑命令。
     pub agent: bool,
     pub confirm: bool,
@@ -680,6 +722,18 @@ pub enum SeatPhase {
     Active,
     /// 已决定切换，等当前轮结束。
     Draining,
+    /// 持有方在，但主 agent 不可用且没有能接的兜底：主对话可读不可写，标「等 Mac / 等 agy」。
+    Blocked,
+}
+
+/// `blocked` 时在等什么；任一项满足就解除。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SeatWait {
+    /// 等首选节点（Mac）上线，它装了兜底 agent。
+    PreferredNode,
+    /// 等主 agent（agy）探针通过。
+    PrimaryAgent,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -710,6 +764,9 @@ pub struct SeatView {
     /// 只在 Mac 本机、不在 git 里的文件，界面标「等 Mac」。
     #[serde(default)]
     pub waiting_on_preferred: Vec<String>,
+    /// `phase = blocked` 时在等什么。
+    #[serde(default)]
+    pub blocked_on: Vec<SeatWait>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -763,7 +820,10 @@ pub enum WaitingKind {
     SeatAlert,
 }
 
-/// 「等你 N」的一条。主算，桌面、安卓、飞书看到同一个 N。
+/// 「等你 N」的一条。主算，桌面、安卓、飞书、托盘看到同一个 N（README Q7）。
+///
+/// 去重：一条要确认的外发只算一条——有 `approvals(kind = send)` 时算那张卡（`kind = outbox_confirm`），
+/// 不再为同一条 `outbox` 另算；`awaiting_auth` 是发送侧的事，单独一条。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct WaitingView {
     /// `<entity>:<id>`。
@@ -822,4 +882,42 @@ pub struct HubInfo {
     pub hub_id: HubId,
     pub protocol: u32,
     pub version: VersionReport,
+}
+
+// ---------------------------------------------------------------- 列表页
+
+/// 列表查询的一页，从新到旧；`next` 非空 = 还有更早的，原样带回 `before`。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ThreadsPage {
+    pub threads: Vec<ThreadView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ApprovalsPage {
+    pub approvals: Vec<ApprovalView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct OutboxPage {
+    pub outbox: Vec<OutboxView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TasksPage {
+    pub tasks: Vec<TaskView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ReviewsPage {
+    pub reviews: Vec<ReviewView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }

@@ -45,8 +45,9 @@ actions:
   - id: nudge
     title: 生成催办
     run:
-      prompt: 按最新状态页，给超过 3 天没动的 issue 各写一条催办草稿，进发件箱。
-      role: draft
+      prompt: 按最新状态页，给超过 3 天没动的 issue 各写一条催办草稿，经 untread.send 进发件箱。
+      # 要调 MCP 写发件箱，得用开会话的角色；draft 这类一次性调用关工具，写不了。
+      role: patrol
 
 roles:
   default: main

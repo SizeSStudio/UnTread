@@ -5,7 +5,7 @@
 --   PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;
 --   PRAGMA foreign_keys = OFF;   -- 关系由代码维护，见 schema.md「约定」
 --   读连接另设 PRAGMA query_only = ON（G2）。
--- 约定：时间是毫秒整数；布尔是 0/1；枚举写在注释里不写 CHECK；`_json` 列存 JSON 文本；
+-- 约定：时间是毫秒整数；布尔是 0/1；枚举写在注释里不写 CHECK（例外：守底线的几条 CHECK，见 outbox、client_ops）；`_json` 列存 JSON 文本；
 --       `_ref` 列存 `blob:<sha256>`；内部 ID（oc_ / ou_ / om_）只在 `_ref` 结尾的列里出现。
 
 PRAGMA user_version = 1;
@@ -31,11 +31,13 @@ CREATE INDEX change_log_ts ON change_log(ts);
 
 -- 写操作幂等：同设备同 client_op_id 重试拿到同一个结果；request_hash 不同回 client_op_reused。
 -- 节点写入复用这张表，device_id = 节点，client_op_id = `<lane>:<attempt>:<seq>`。保留 30 天。
+-- 明文回执不落库（底线 2）：PairInvite 的结果只存 `invite_already_issued`，重试时让我重新生成；
+-- CHECK 兜底，主用紧凑 JSON 写，带明文链接的 `invite` 结果写不进来。
 CREATE TABLE client_ops (
   device_id    TEXT NOT NULL,
   client_op_id TEXT NOT NULL,
   request_hash TEXT NOT NULL,
-  result_json  TEXT NOT NULL,
+  result_json  TEXT NOT NULL CHECK (instr(result_json, '"kind":"invite"') = 0),
   seq          INTEGER NOT NULL,
   ts           INTEGER NOT NULL,
   PRIMARY KEY (device_id, client_op_id)
@@ -113,6 +115,9 @@ CREATE TABLE runs (
   side_effects      INTEGER NOT NULL DEFAULT 0,  -- 进发件箱、提审批、开任务时加一；重启时 >0 不自动重跑
   last_event_seq    INTEGER NOT NULL DEFAULT 0,  -- 节点事件 run 内 seq，<= 它的丢弃
   stop_reason       TEXT,
+  snapshot_ref      TEXT,                   -- TurnEnded.snapshot：refs/ut/snap/<lane>/<epoch>/<n>（只在节点本地）
+  snapshot_commit   TEXT,
+  head_json         TEXT,                   -- TurnEnded.head（HeadState）：交接拼「没推的改动」、复核取 head 用
   started_at        INTEGER NOT NULL,
   ended_at          INTEGER
 ) STRICT;
@@ -244,7 +249,8 @@ CREATE TABLE project_bindings (
   PRIMARY KEY (project_id, kind, display)
 ) STRICT;
 
--- 巡检：每次一行，最近一条 ok 的 page_md 就是状态页；保留旧页用来算「差异」。保留 30 天※。
+-- 巡检：每次一行，最近一条 ok 的 page_md 就是状态页；保留旧页用来算「差异」。
+-- 保留 30 天，但每个项目最新一条 ok 不删（巡检停了状态页也还在，Q11）。
 CREATE TABLE patrols (
   id                INTEGER PRIMARY KEY AUTOINCREMENT,
   project_id        TEXT NOT NULL,
@@ -277,9 +283,10 @@ CREATE TABLE outbox (
   identity         TEXT NOT NULL,           -- owner|bot
   confirm_required INTEGER NOT NULL,        -- identity = owner 时恒为 1（底线 1）
   body             TEXT NOT NULL,
-  draft_version    INTEGER NOT NULL DEFAULT 1,
-  content_hash     TEXT NOT NULL,           -- sha256(channel || target_ref || body)
-  approved_hash    TEXT,                    -- 批准时锁住；发送前校验 = content_hash
+  meta_json        TEXT NOT NULL DEFAULT '{}',  -- OutboxMeta：主题、抄送、回复哪条
+  draft_version    INTEGER NOT NULL DEFAULT 1,  -- OutboxEdit 原地加一；旧版在 outbox_revisions
+  content_hash     TEXT NOT NULL,           -- sha256(policy::outbox_preimage(identity, channel, target_ref, meta, body))
+  approved_hash    TEXT,                    -- 批准时锁住；发送前校验 = content_hash；改稿清空
   approval_id      TEXT UNIQUE,
   status           TEXT NOT NULL,           -- OutboxStatus：queued_unsent|approved|rejected|sending|sent|failed|awaiting_auth|expired|unknown|invalidated
   preflight_json   TEXT,                    -- Preflight，只对其中 content_hash 那一版有效
@@ -292,7 +299,12 @@ CREATE TABLE outbox (
   error_json       TEXT,                    -- DeliveryError
   created_at       INTEGER NOT NULL,
   updated_at       INTEGER NOT NULL,
-  sent_at          INTEGER
+  sent_at          INTEGER,
+  -- 底线 1：以我名义的一律要确认；要确认的，进了「批准及之后」的状态就必须有审批且哈希一致。
+  CHECK (identity <> 'owner' OR confirm_required = 1),
+  CHECK (confirm_required = 0
+         OR status NOT IN ('approved', 'sending', 'sent', 'failed', 'awaiting_auth', 'unknown')
+         OR (approval_id IS NOT NULL AND approved_hash = content_hash))
 ) STRICT;
 CREATE INDEX outbox_status ON outbox(status, next_try_at);
 CREATE INDEX outbox_project ON outbox(project_id, status);
@@ -320,8 +332,9 @@ CREATE TABLE approvals (
   outbox_id         TEXT,
   review_id         TEXT,
   request_id        TEXT,                   -- agent 的 permission / ask 请求 id，答案回同一个 session
-  attempt           INTEGER,                -- 发起时的 session attempt；session 换了卡作废
-  draft_version     INTEGER NOT NULL DEFAULT 1,
+  attempt           INTEGER,                -- 发起时的 session attempt；session 换了卡作废（forwarded 的除外）
+  forwarded         INTEGER NOT NULL DEFAULT 0,  -- 1 = 席位切走后仍可答，答案作为新输入进新 session（seat-state-machine.md §5）
+  draft_version     INTEGER NOT NULL DEFAULT 1,  -- 绑定外发改稿时原地加一
   title             TEXT NOT NULL,
   detail            TEXT NOT NULL,          -- 完整不截断；超过 16 KB 进 detail_ref
   detail_ref        TEXT,
@@ -356,18 +369,14 @@ CREATE UNIQUE INDEX approval_actions_once ON approval_actions(approval_id)
 
 -- ============================================================ 5 任务、席位、交接、复核
 
--- 任务 = 一条 lane（task:<id>）+ 节点上的 session。attempt 单调（TaskLifecycle）。
+-- 任务 = 一条 lane（task:<id>）+ 节点上的 session。角色、agent、工作目录在 lanes；
+-- attempt、节点在 lane_sessions（最新一行），这里不重复存（TaskLifecycle）。
 CREATE TABLE tasks (
   id           TEXT PRIMARY KEY,            -- t<n>（kv task.seq）
   lane         TEXT NOT NULL UNIQUE,
   origin_lane  TEXT,
   goal         TEXT NOT NULL,
-  role         TEXT NOT NULL,
   status       TEXT NOT NULL,               -- TaskStatus：queued|running|waiting|waiting_node|needs_you|done|failed|cancelled
-  attempt      INTEGER NOT NULL DEFAULT 0,
-  node_id      TEXT,
-  agent_json   TEXT NOT NULL,
-  workdir_json TEXT,
   review_id    TEXT,                        -- 本任务是复核任务时指向 reviews
   result_json  TEXT,                        -- submit_report 的结论、改动、验证、未完成
   created_at   INTEGER NOT NULL,
@@ -377,6 +386,7 @@ CREATE TABLE tasks (
 CREATE INDEX tasks_status ON tasks(status, created_at);
 
 -- 「这段是谁干的」：每段执行的 agent、机器、base..head（12 §4.2）。席位 lane 和任务 lane 都记。
+-- 也是每条 lane 的交接点：因交接开始的段记 handoff_id、交接文本、接手时没推的改动和只在 Mac 的文件。
 CREATE TABLE exec_segments (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   lane        TEXT NOT NULL,
@@ -390,16 +400,21 @@ CREATE TABLE exec_segments (
   base_commit TEXT,
   head_commit TEXT,
   handoff_id  TEXT,                         -- 因哪次交接开始
+  handoff_text_ref TEXT,                    -- 交接全文 blob（代码按预算拼，不让模型总结）
+  unpushed_json    TEXT NOT NULL DEFAULT '[]',  -- 接手时 Mac 上没推的改动（HeadState[]）
+  local_only_json  TEXT NOT NULL DEFAULT '[]',  -- 只在 Mac 本机的文件，界面标「等 Mac」
   started_at  INTEGER NOT NULL,
   ended_at    INTEGER
 ) STRICT;
 CREATE INDEX exec_segments_lane ON exec_segments(lane, started_at);
+CREATE INDEX exec_segments_handoff ON exec_segments(handoff_id);
 
 -- 主 agent 席位，一行（role = 'main'）。只有主的写线程改它；epoch 只增不减（seat-state-machine.md）。
 CREATE TABLE seat (
   role                   TEXT PRIMARY KEY,  -- main
   epoch                  INTEGER NOT NULL,
-  phase                  TEXT NOT NULL,     -- vacant|active|draining
+  phase                  TEXT NOT NULL,     -- vacant|active|draining|blocked
+  blocked_on_json        TEXT NOT NULL DEFAULT '[]',  -- SeatWait[]：blocked 时等什么（preferred_node|primary_agent）
   holder_node            TEXT,
   slot                   TEXT NOT NULL,     -- primary|fallback
   agent_json             TEXT NOT NULL,
@@ -407,9 +422,11 @@ CREATE TABLE seat (
   target_node            TEXT,              -- draining 时要切去哪
   target_slot            TEXT,
   target_reason          TEXT,
-  preferred_online_since INTEGER,           -- 首选节点这次连续在线起点；断一次清空（切回防抖）
+  preferred_online_since INTEGER,           -- 首选节点这次连续在线起点；断一次清空，主重启也清空（切回防抖）
+  return_stable_ms       INTEGER NOT NULL DEFAULT 120000,  -- 切回所需连续在线时长；退避翻倍，封顶 900000
+  preferred_losses_json  TEXT NOT NULL DEFAULT '[]',       -- 首选节点近 30 分钟因 E1 丢席位的时刻（退避判据）
   primary_down_since     INTEGER,           -- agy 连续不可用起点（10 分钟规则，重启不丢）
-  fallback_handoff_id    TEXT,              -- 当前兜底期从哪次交接开始；回来复核按它
+  fallback_handoff_id    TEXT,              -- 当前兜底期从哪次交接开始（进入 slot = fallback 的那次，含 T1 直入）；回到 primary 时按它建复核后清空
   last_handoff_id        TEXT,
   updated_at             INTEGER NOT NULL
 ) STRICT;
@@ -429,26 +446,12 @@ CREATE TABLE seat_handoffs (
   completed_at INTEGER                      -- 新持有方全部 lane 开好 session
 ) STRICT;
 
--- 一次交接里每条 lane 的交接点和交接文本（代码按预算拼，不让模型总结）。
-CREATE TABLE lane_handoffs (
-  handoff_id      TEXT NOT NULL,
-  lane            TEXT NOT NULL,
-  old_attempt     INTEGER,
-  new_attempt     INTEGER,
-  repo            TEXT,
-  branch          TEXT,
-  base_commit     TEXT,                     -- 交接点
-  unpushed_json   TEXT NOT NULL DEFAULT '[]',  -- Mac 上没推的改动（HeadState[]）
-  local_only_json TEXT NOT NULL DEFAULT '[]',  -- 只在 Mac 本机的文件，界面标「等 Mac」
-  text_ref        TEXT,                     -- 交接全文 blob
-  created_at      INTEGER NOT NULL,
-  PRIMARY KEY (handoff_id, lane)
-) STRICT;
-
--- 兜底结束后的复核：一个兜底期、一个仓库一条，唯一约束防重复（TaskLifecycle）。
+-- 兜底结束后的复核：一个兜底期、一条 lane、一个仓库一条，唯一约束防重复（TaskLifecycle）。
+-- 两条席位 lane 在同一个仓库的不同分支上干过活，各复核各的 base..head。
 CREATE TABLE reviews (
   id          TEXT PRIMARY KEY,             -- rv_<ms36><4hex>
-  handoff_id  TEXT NOT NULL,                -- 进入兜底那次交接
+  handoff_id  TEXT NOT NULL,                -- 进入兜底那次交接（seat.fallback_handoff_id）
+  lane        TEXT NOT NULL,
   repo        TEXT NOT NULL,
   branch      TEXT,
   base_commit TEXT NOT NULL,
@@ -460,30 +463,24 @@ CREATE TABLE reviews (
   approval_id TEXT,                         -- 结论卡
   created_at  INTEGER NOT NULL,
   finished_at INTEGER,
-  UNIQUE (handoff_id, repo)
+  UNIQUE (handoff_id, lane, repo)
 ) STRICT;
 
--- 每个 agent 的健康：会话监工判没容量、额度、登录失效；恢复只认探针（12 §4.2）。
+-- 每台节点上每个 agent 的健康：会话监工判没容量、额度、登录失效、封号；恢复只认探针（12 §4.2）。
+-- 按 (节点, agent) 记：登录失效只是这台机器上的事（README Q2）；封号是账号级，写进该 agent 的每一行。
+-- 探针跑在装了这个 agent、在线、seat_rank 最小的节点上。错误指纹熔断计数只在内存（重启清零无妨）。
 CREATE TABLE agent_health (
-  agent         TEXT PRIMARY KEY,
+  node_id       TEXT NOT NULL,
+  agent         TEXT NOT NULL,
   state         TEXT NOT NULL,              -- ok|degraded|unavailable
   class         TEXT,                       -- ErrorClass
   since         INTEGER NOT NULL,
   retry_at      INTEGER,                    -- 额度类上游报的恢复时间
+  probe_paused  INTEGER NOT NULL DEFAULT 0, -- 1 = 封号后停探针，等我在卡上确认再探
   last_probe_at INTEGER,
   last_probe_ok INTEGER,
-  updated_at    INTEGER NOT NULL
-) STRICT;
-
--- 错误指纹熔断：同一指纹连续 N 次（默认 5）才出卡（12 §4.1）。
-CREATE TABLE error_fuses (
-  fingerprint TEXT NOT NULL,
-  lane        TEXT NOT NULL,
-  count       INTEGER NOT NULL,
-  first_at    INTEGER NOT NULL,
-  last_at     INTEGER NOT NULL,
-  approval_id TEXT,
-  PRIMARY KEY (fingerprint, lane)
+  updated_at    INTEGER NOT NULL,
+  PRIMARY KEY (node_id, agent)
 ) STRICT;
 
 -- 用量：自动重试也计入（12 §4.1）。只告警不拦。保留 1 年。
@@ -520,10 +517,11 @@ CREATE TABLE devices (
   removed_by     TEXT
 ) STRICT;
 
+-- 配对邀请。设备配上后的角色以这里的 role 为准，PairRequest 不带 role（防提权）。
 CREATE TABLE device_invites (
   id          INTEGER PRIMARY KEY AUTOINCREMENT,
   secret_hash TEXT NOT NULL UNIQUE,         -- 只存哈希
-  role        TEXT NOT NULL,
+  role        TEXT NOT NULL,                -- client|node
   created_by  TEXT NOT NULL,
   created_at  INTEGER NOT NULL,
   expires_at  INTEGER NOT NULL,             -- 10 分钟
@@ -547,6 +545,7 @@ CREATE TABLE version_reports (
   component      TEXT NOT NULL,             -- hub|node|desktop|android|relay
   commit_sha     TEXT NOT NULL,
   version        TEXT NOT NULL,
+  build_seq      INTEGER,                   -- CI 给 main 构建发的单调序号；本机构建为空
   target         TEXT,
   built_at       INTEGER,
   externals_json TEXT NOT NULL DEFAULT '[]',
@@ -556,9 +555,12 @@ CREATE TABLE version_reports (
 CREATE INDEX version_reports_latest ON version_reports(device_id, component, reported_at);
 
 -- 一个修复要等我正在用的设备报出包含它的版本才算交付；之前留在「等你」里标「还没装上」。
+-- 「包含」按构建序号判：修复合进 main 后第一个构建的序号记进 min_build_seq，设备报的 build_seq >= 它即装上。
+-- 这样 VPS 上的主不用 git 也能判；只有本机构建（build_seq 为空）时才退回按 commit 相等。
 CREATE TABLE deliveries (
   id               INTEGER PRIMARY KEY AUTOINCREMENT,
   commit_sha       TEXT NOT NULL,
+  min_build_seq    INTEGER,                 -- 含这个提交的第一个 CI 构建序号；CI 回报前为空
   title            TEXT NOT NULL,
   lane             TEXT,
   task_id          TEXT,
@@ -583,18 +585,6 @@ CREATE TABLE roles_snapshots (
   loaded_at   INTEGER NOT NULL
 ) STRICT;
 
--- 轻活选模型的评测记录（12 §2.3）。样本原文只在本机，这里只存结果和报告。
-CREATE TABLE role_evals (
-  id              TEXT PRIMARY KEY,
-  ts              INTEGER NOT NULL,
-  role            TEXT NOT NULL,
-  sample_set      TEXT NOT NULL,            -- 样本集标识（本机路径的哈希）
-  candidates_json TEXT NOT NULL,            -- AgentSpec[]
-  results_json    TEXT NOT NULL,            -- 每个候选：质量（两位裁判）、对金标、成本、时延
-  winner_json     TEXT,
-  report_ref      TEXT
-) STRICT;
-
 -- 进度记录（12 §4.7）：目标、已完成、下一步、约束。每次更新加一版，旧版留着防 agent 改丢目标。
 CREATE TABLE progress (
   lane        TEXT NOT NULL,
@@ -608,12 +598,15 @@ CREATE TABLE progress (
   PRIMARY KEY (lane, version)
 ) STRICT;
 
--- 桥令牌（12 §3.2）：只存 sha256。绑定 lane、run、来源、epoch / attempt；epoch 变了一并吊销。
+-- 桥令牌（12 §3.2）：只存 sha256。一个 run 一张：绑定 lane、run、来源、self_scope、epoch / attempt；
+-- 新 run 换发（NodeCmd::Prompt.bridge），插话沿用；run 结束或 epoch 变了一并吊销。
 CREATE TABLE bridge_tokens (
   token_hash    TEXT PRIMARY KEY,
   lane          TEXT NOT NULL,
   run_id        TEXT NOT NULL,
   origin_kind   TEXT NOT NULL,              -- owner|job|system|other
+  venue         TEXT NOT NULL,              -- client|dm|group|workbench（policy::Venue）
+  self_scope    TEXT NOT NULL,              -- full|item|none：签发时按 policy::self_scope(来源, 场所) 算死
   epoch         INTEGER,
   attempt       INTEGER NOT NULL,
   node_id       TEXT NOT NULL,

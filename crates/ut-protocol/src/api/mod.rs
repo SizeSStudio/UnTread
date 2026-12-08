@@ -7,6 +7,7 @@
 //! 只加不减（`snapshot.json`）：新字段一律可选或带默认，新操作加变体；
 //! 读的一方要容忍不认识的变体（`ut-client` 按「未知」显示，不崩）。
 
+pub mod policy;
 pub mod project;
 pub mod roles;
 pub mod snapshot;
@@ -60,6 +61,8 @@ pub enum HubFrame {
     Challenge(AuthChallenge),
     Welcome(Welcome),
     PairResult(PairResult),
+    /// 握手阶段拒绝（连错主、要升级、设备已吊销），发完断开。
+    Refused(HandshakeRefusal),
     Reply {
         id: u64,
         reply: Box<Reply>,
@@ -94,7 +97,7 @@ pub enum Reply {
 pub enum Query {
     /// 快照 + 当时的 `seq`（一次同步读，内容和 seq 一致）。
     Bootstrap,
-    /// 翻历史，从新到旧。
+    /// 翻历史，从新到旧；我发的输入以 `kind = user` 的条目合在里面。
     ThreadItems {
         lane: LaneId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,6 +128,66 @@ pub enum Query {
         #[serde(default)]
         offset: u64,
     },
+    /// 线程列表（含归档），从新到旧；`before` 是上一页的 `next`。
+    ThreadList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectId>,
+        #[serde(default)]
+        archived: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    ThreadGet {
+        lane: LaneId,
+    },
+    /// 审批卡列表；`status` 为空 = 全部。
+    ApprovalList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<ApprovalStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lane: Option<LaneId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    ApprovalGet {
+        approval: ApprovalId,
+    },
+    OutboxList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<OutboxStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    TaskList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<TaskStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    TaskGet {
+        task: TaskId,
+    },
+    ReviewList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<ReviewStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    ReviewGet {
+        review: ReviewId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -138,6 +201,15 @@ pub enum QueryResult {
     Diff(DiffPayload),
     Progress(ProgressView),
     BlobRead(BlobChunk),
+    ThreadList(ThreadsPage),
+    ThreadGet(ThreadView),
+    ApprovalList(ApprovalsPage),
+    ApprovalGet(ApprovalView),
+    OutboxList(OutboxPage),
+    TaskList(TasksPage),
+    TaskGet(TaskView),
+    ReviewList(ReviewsPage),
+    ReviewGet(ReviewView),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -148,6 +220,18 @@ pub struct Bootstrap {
     pub active_runs: Vec<RunView>,
     pub projects: Vec<ProjectView>,
     pub waiting: Vec<WaitingView>,
+    /// 未决的卡（`pending`）。
+    #[serde(default)]
+    pub approvals: Vec<ApprovalView>,
+    /// 没到终态的外发（未发、已批、发送中、等授权、失败、不明）。
+    #[serde(default)]
+    pub outbox: Vec<OutboxView>,
+    /// 没结束的任务。
+    #[serde(default)]
+    pub tasks: Vec<TaskView>,
+    /// 没结束的复核。
+    #[serde(default)]
+    pub reviews: Vec<ReviewView>,
     pub seat: SeatView,
     pub devices: Vec<DeviceView>,
     pub nodes: Vec<NodeView>,
@@ -192,6 +276,7 @@ pub enum Command {
         workdir: Option<String>,
     },
     /// 发消息。run 进行中按能力插话，插不进排到下一轮。
+    /// 席位 `blocked` 时发往席位 lane 回 `unavailable`（主对话可读不可写）；`vacant` / `draining` 照收排队。
     ThreadSend {
         lane: LaneId,
         text: String,
@@ -233,7 +318,8 @@ pub enum Command {
         draft_version: u32,
         decision: Decision,
     },
-    /// 改稿：版本加一、重算哈希，旧版本上的预检和待批失效。
+    /// 改稿：同一行原地升版（`draft_version` 加一、写 `outbox_revisions`、重算哈希、清预检）；
+    /// 已批的回到 `queued_unsent`，绑定的审批卡原地升版、要重新批，旧版本上的点击不生效。
     OutboxEdit {
         outbox: OutboxId,
         draft_version: u32,
@@ -269,10 +355,13 @@ pub enum Command {
     DeviceRemove {
         device: DeviceId,
     },
+    /// 生成配对邀请。明文链接只在这一次回执里出现，不持久化：`client_ops` 只存
+    /// `invite_already_issued`，同一个 `client_op_id` 重试拿到的是它（请重新生成），不是原链接。
     PairInvite {
         role: DeviceRole,
     },
-    /// 节点的同时数和席位优先级；空 = 不限 / 不接席位。
+    /// 节点设置，整份覆盖：两项都按这次的值写，空 = 不限 / 不接席位。
+    /// 只改一项时客户端先读 `NodeView` 把另一项原样带上；不存在「空 = 不改」。
     NodeSettings {
         device: DeviceId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,8 +429,12 @@ pub enum WriteResult {
         project: ProjectId,
     },
     Invite {
-        /// 配对链接，一次性密钥在 `#` 后面；10 分钟过期，用一次失效。
+        /// 配对链接，一次性密钥在 `#` 后面；10 分钟过期，用一次失效。不进 `client_ops`。
         link: SecretToken,
+        expires_at: TsMs,
+    },
+    /// 重试 `PairInvite` 时的回执：邀请已签发过，明文没留，请重新生成。
+    InviteAlreadyIssued {
         expires_at: TsMs,
     },
     BlobStored {

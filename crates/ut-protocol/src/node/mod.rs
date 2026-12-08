@@ -10,6 +10,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::api::BlobChunk;
 use crate::api::types::*;
 use crate::api::views::{DiffPayload, FileLocation};
 
@@ -36,6 +37,16 @@ pub enum NodeFrame {
     Probes {
         agents: Vec<AgentProbe>,
     },
+    /// 向主要一段 blob（附件、交接文本），主回 `HubToNode::Blob`。
+    BlobGet {
+        blob: BlobRef,
+        #[serde(default)]
+        offset: u64,
+    },
+    /// 往主传一段 blob（截图、大 diff、日志），64 KiB 一段，按 sha256 幂等；主回 `BlobAck`。
+    BlobPut(BlobChunk),
+    /// 节点发现 `ut-project.yaml` 变了（含新建、删除、解析不了），推原文给主解析。
+    ProjectFile(ProjectFileReport),
 }
 
 /// 主 → 节点。
@@ -52,6 +63,16 @@ pub enum HubToNode {
     },
     Command(NodeCommand),
     McpResult(McpResult),
+    /// 握手阶段拒绝（连错主、要升级、设备已吊销），发完断开。
+    Refused(HandshakeRefusal),
+    /// 回 `BlobGet` 的一段。
+    Blob(BlobChunk),
+    /// 回 `BlobPut`：下一段从 `next_offset` 起；`complete` = 收齐且哈希对上。
+    BlobAck {
+        blob: BlobRef,
+        next_offset: u64,
+        complete: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -66,6 +87,9 @@ pub struct NodeHello {
     /// 节点最后一次知道的席位 epoch。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch_seen: Option<Epoch>,
+    /// 节点上 UT 管理的那段长期规则的哈希；和主的不同就发 `RulesSync`（12 §4.3）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -128,11 +152,17 @@ pub enum NodeCmd {
     /// 开（或续接）一个 session 并发第一条。
     StartSession(Box<StartSession>),
     /// 往活着的 session 发一轮；`interject` = 会话中插话。
+    ///
+    /// 桥令牌绑 run（12 §3.2）：新 run（`interject = false`）必须带新签发的 `bridge`，
+    /// 节点换给桥进程，上一个 run 的令牌随之作废；插话（`interject = true`）不带，
+    /// 沿用当前 run 的令牌和来源，所以定时 run 里我插话不会把它升级成 `owner`。
     Prompt {
         fence: Fence,
         input: TurnInput,
         #[serde(default)]
         interject: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bridge: Option<BridgeGrant>,
     },
     Cancel {
         fence: Fence,
@@ -176,6 +206,67 @@ pub enum NodeCmd {
     WorktreeRemove {
         path: String,
     },
+    /// 算一个工作目录的 diff（供 `Query::Diff`），回 `CommandOutcome::Diff`。
+    GitDiff(DiffRequest),
+    /// 读一个项目目录的 `ut-project.yaml` 并开始盯着它，回 `CommandOutcome::ProjectFile`；
+    /// 之后有变化由节点主动推 `NodeFrame::ProjectFile`。
+    ProjectWatch {
+        root_path: String,
+    },
+    ProjectUnwatch {
+        root_path: String,
+    },
+    /// 把长期规则写进各 agent 用户级规则文件里 UT 管理的那一段（标记包住，只改这一段；12 §4.3）。
+    RulesSync(ManagedRules),
+}
+
+/// `GitDiff` 的参数。`base` 为空 = 相对 HEAD 的工作区改动；`head` 为空 = 工作区。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DiffRequest {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    /// 统一 diff 超过这么多字节就只给统计，全文走 `BlobPut`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_inline_bytes: Option<u32>,
+}
+
+/// 节点读到的 `ut-project.yaml`。原文交给主解析（主存 `projects.config_json` / `config_error`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectFileReport {
+    pub root_path: String,
+    /// 文件路径；没有这份文件时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    /// 原文的 sha256；没文件时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    /// 原文；超过 1 MiB 拒读，填 `error`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// 读不了（权限、太大）时的原话。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// UT 管理的长期规则段：原文在主的 `agent-home`，一份（12 §4.3）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ManagedRules {
+    pub hash: String,
+    /// 写进标记段的正文（Markdown）。不含密钥、`self/` 内容。
+    pub text: String,
+}
+
+/// 一个规则文件的同步结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RuleFileState {
+    /// 如 `~/.claude/CLAUDE.md`、`~/.gemini/GEMINI.md`。
+    pub path: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// 权限模式：按角色写死在主的代码里，不来自任何配置文件。
@@ -215,6 +306,9 @@ pub struct Injection {
 
 /// 给 MCP 桥的令牌。节点只经桥自己的管道交给桥进程，
 /// 不进 agent 环境变量、`mcpServers` 文本或任何规则文件（12 §3.2）。
+///
+/// 一个 run 一张：主签发时把来源和 `self_scope` 算死存进 `bridge_tokens`（`policy::self_scope`），
+/// 节点不需要知道它们，也改不了。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BridgeGrant {
     pub token: SecretToken,
@@ -479,6 +573,12 @@ pub enum CommandOutcome {
         ok: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         class: Option<ErrorClass>,
+    },
+    Diff(DiffPayload),
+    ProjectFile(ProjectFileReport),
+    RulesSynced {
+        hash: String,
+        files: Vec<RuleFileState>,
     },
 }
 

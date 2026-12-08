@@ -49,8 +49,21 @@ pub fn config_schema<T: JsonSchema>() -> Value {
 }
 
 /// 比较两份快照，返回窄化处；空 = 只加或没变。
+///
+/// 两种输入：线协议快照 `{ roots, $defs }`，和独立的配置 schema（根本身就是一个对象 schema，
+/// 外加 `$defs`）。后者没有 `roots`，根对象自己也要比，否则改顶层字段查不出来。
 pub fn narrowings(old: &Value, new: &Value) -> Vec<String> {
     let mut errs = Vec::new();
+    if old.get("roots").is_none() {
+        let strip = |v: &Value| {
+            let mut v = v.clone();
+            if let Some(m) = v.as_object_mut() {
+                m.remove("$defs");
+            }
+            v
+        };
+        check(&strip(old), &strip(new), "<root>", &mut errs);
+    }
     for section in ["roots", "$defs"] {
         let (Some(o), n) = (
             old.get(section).and_then(Value::as_object),
@@ -92,12 +105,65 @@ fn type_set(s: &Value) -> Option<BTreeSet<String>> {
     }
 }
 
-/// `const` 视作单值 `enum`。
-fn value_set(s: &Value) -> Option<Vec<Value>> {
-    if let Some(Value::Array(vs)) = s.get("enum") {
+/// 把 `enum`、`const`、以及每一支都只是取值的 `oneOf` / `anyOf` 展平成一个值集。
+/// schemars 对同一个枚举会按有没有注释分组输出，三种写法要能互相比。
+fn flat_values(s: &Value) -> Option<Vec<Value>> {
+    let m = s.as_object()?;
+    if let Some(Value::Array(vs)) = m.get("enum") {
         return Some(vs.clone());
     }
-    s.get("const").map(|c| vec![c.clone()])
+    if let Some(c) = m.get("const") {
+        return Some(vec![c.clone()]);
+    }
+    let branches = m.get("oneOf").or_else(|| m.get("anyOf"))?.as_array()?;
+    let mut all = Vec::new();
+    for b in branches {
+        if b.get("properties").is_some() || b.get("$ref").is_some() {
+            return None;
+        }
+        all.extend(flat_values(b)?);
+    }
+    Some(all)
+}
+
+fn json_type(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "integer",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// 新 schema 是否还接受旧枚举里的值 `v`（新 schema 不是纯取值集合时用）。
+/// 认不准的（引用、对象）按不接受算：宁可误报让人看一眼，也不漏。
+fn admits(s: &Value, v: &Value) -> bool {
+    let Some(m) = s.as_object() else {
+        return s.as_bool().unwrap_or(false);
+    };
+    if let Some(vs) = flat_values(s) {
+        return vs.contains(v);
+    }
+    if let Some(bs) = m
+        .get("oneOf")
+        .or_else(|| m.get("anyOf"))
+        .and_then(Value::as_array)
+    {
+        return bs.iter().any(|b| admits(b, v));
+    }
+    if m.contains_key("$ref") || m.contains_key("properties") {
+        return false;
+    }
+    match type_set(s) {
+        None => true,
+        Some(ts) => {
+            let t = json_type(v);
+            ts.contains(t) || (t == "integer" && ts.contains("number"))
+        }
+    }
 }
 
 fn str_set(s: &Value, key: &str) -> BTreeSet<String> {
@@ -109,19 +175,6 @@ fn str_set(s: &Value, key: &str) -> BTreeSet<String> {
                 .collect()
         })
         .unwrap_or_default()
-}
-
-/// `oneOf` / `anyOf` 的每一支都只是枚举值（无 properties）时，返回全部值。
-fn enum_union(s: &Map<String, Value>) -> Option<Vec<Value>> {
-    let branches = s.get("oneOf").or_else(|| s.get("anyOf"))?.as_array()?;
-    let mut all = Vec::new();
-    for b in branches {
-        if b.get("properties").is_some() {
-            return None;
-        }
-        all.extend(value_set(b)?);
-    }
-    Some(all)
 }
 
 fn compatible(old: &Value, new: &Value) -> bool {
@@ -152,11 +205,12 @@ fn check(old: &Value, new: &Value, path: &str, errs: &mut Vec<String>) {
         return;
     };
 
-    if let Some(r) = o.get("$ref") {
-        if n.get("$ref") != Some(r) {
-            errs.push(format!("{path}: 引用从 {r} 变成 {:?}", n.get("$ref")));
-        }
-        return;
+    // 带标签的枚举变体是 `{ $ref, properties: { t: { const } }, required }`：引用旁边的
+    // 同级关键字也是约束，比完引用还要接着比，否则改标签名会通过。
+    if let Some(r) = o.get("$ref")
+        && n.get("$ref") != Some(r)
+    {
+        errs.push(format!("{path}: 引用从 {r} 变成 {:?}", n.get("$ref")));
     }
 
     if let Some(ot) = type_set(old) {
@@ -173,21 +227,26 @@ fn check(old: &Value, new: &Value, path: &str, errs: &mut Vec<String>) {
         }
     }
 
-    if let Some(ov) = value_set(old) {
-        match value_set(new) {
-            Some(nv) => {
-                for v in &ov {
-                    if !nv.contains(v) {
-                        errs.push(format!("{path}: 枚举值 {v} 被删除"));
-                    }
-                }
+    // 取值集合：`enum` / `const` / 纯取值的 `oneOf` 统一展平再比，写法换了也查得出删值。
+    let values_compared = match (flat_values(old), flat_values(new)) {
+        (Some(ov), Some(nv)) => {
+            for v in ov.iter().filter(|v| !nv.contains(v)) {
+                errs.push(format!("{path}: 枚举值 {v} 被删除"));
             }
-            None if n.contains_key("anyOf") || n.contains_key("oneOf") => {}
-            None => {}
+            true
         }
-    } else if value_set(new).is_some() {
-        errs.push(format!("{path}: 新加了枚举约束"));
-    }
+        (Some(ov), None) => {
+            for v in ov.iter().filter(|v| !admits(new, v)) {
+                errs.push(format!("{path}: 枚举值 {v} 不再被接受"));
+            }
+            true
+        }
+        (None, Some(_)) => {
+            errs.push(format!("{path}: 新加了枚举约束"));
+            true
+        }
+        (None, None) => false,
+    };
 
     if o.get("format") != n.get("format") && o.contains_key("format") {
         errs.push(format!(
@@ -258,14 +317,8 @@ fn check(old: &Value, new: &Value, path: &str, errs: &mut Vec<String>) {
         }
     }
 
-    // 纯枚举值的组合（schemars 把有注释的值单列、没注释的并成一支）：按值的并集比，
-    // 免得给某个值补一句注释被误判成窄化。
-    if let (Some(ov), Some(nv)) = (enum_union(o), enum_union(n)) {
-        for v in &ov {
-            if !nv.contains(v) {
-                errs.push(format!("{path}: 枚举值 {v} 被删除"));
-            }
-        }
+    // 纯取值的组合已经按值集比过（补一句注释导致的重新分组不算窄化）。
+    if values_compared {
         return;
     }
 
@@ -369,6 +422,78 @@ mod tests {
         assert!(narrowings(&old, &regrouped).is_empty());
         let dropped = wrap(json!({ "oneOf": [{ "type": "string", "enum": ["a", "c", "d"] }] }));
         assert!(!narrowings(&old, &dropped).is_empty());
+    }
+
+    /// 回归：`$ref` 旁边的同级 `properties` / `required` 也要比。
+    #[test]
+    fn ref_siblings_are_checked() {
+        let variant = |tag: &str| {
+            json!({ "oneOf": [{
+            "$ref": "#/$defs/Body",
+            "type": "object",
+            "properties": { "t": { "type": "string", "const": tag } },
+            "required": ["t"]
+        }] })
+        };
+        let old = wrap(variant("hello"));
+        assert!(narrowings(&old, &old).is_empty());
+        assert!(!narrowings(&old, &wrap(variant("hi"))).is_empty());
+        let mut extra_required = variant("hello");
+        extra_required["oneOf"][0]["required"] = json!(["t", "x"]);
+        assert!(!narrowings(&old, &wrap(extra_required)).is_empty());
+    }
+
+    /// 回归：`enum` 改写成 `oneOf` 时删掉的值要查出来；值都在则不算窄化。
+    #[test]
+    fn enum_rewritten_as_one_of_is_compared_by_values() {
+        let old = wrap(json!({ "type": "string", "enum": ["a", "b", "c"] }));
+        let same = wrap(json!({ "oneOf": [
+            { "type": "string", "enum": ["a", "c"] },
+            { "type": "string", "const": "b", "description": "补了注释" }
+        ] }));
+        assert!(narrowings(&old, &same).is_empty());
+        let dropped = wrap(json!({ "oneOf": [
+            { "type": "string", "enum": ["a"] },
+            { "type": "string", "const": "b", "description": "补了注释" }
+        ] }));
+        assert!(!narrowings(&old, &dropped).is_empty());
+        // 反过来：oneOf 收成 enum 时删值也要查出来。
+        assert!(
+            !narrowings(
+                &same,
+                &wrap(json!({ "type": "string", "enum": ["a", "b"] }))
+            )
+            .is_empty()
+        );
+    }
+
+    /// 回归：独立的配置 schema 没有 `roots`，根对象自己也要比。
+    #[test]
+    fn standalone_root_schema_is_checked() {
+        let old = json!({
+            "type": "object",
+            "properties": { "version": { "type": "integer" }, "name": { "type": "string" } },
+            "required": ["version"],
+            "additionalProperties": false,
+            "$defs": {}
+        });
+        assert!(narrowings(&old, &old).is_empty());
+        let removed = json!({
+            "type": "object",
+            "properties": { "version": { "type": "integer" } },
+            "required": ["version"],
+            "additionalProperties": false,
+            "$defs": {}
+        });
+        assert!(!narrowings(&old, &removed).is_empty());
+        let retyped = json!({
+            "type": "object",
+            "properties": { "version": { "type": "string" }, "name": { "type": "string" } },
+            "required": ["version"],
+            "additionalProperties": false,
+            "$defs": {}
+        });
+        assert!(!narrowings(&old, &retyped).is_empty());
     }
 
     #[test]
