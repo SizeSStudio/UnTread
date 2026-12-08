@@ -10,7 +10,9 @@
 //! - Clicks arrive as `card.action.trigger` → [`CardActionSink`] → [`Outbox::decide`]; a click only counts
 //!   if it came from the card message we posted for that approval. The ack carries a toast and the
 //!   re-rendered card. Only a DB write sits on the ack path; sending happens in the sender loop, kicked
-//!   after the decision, so the 3-second ack holds.
+//!   after the decision. Wrap it in [`crate::feishu::ack::BudgetedSink`] so the 3-second ack holds even
+//!   when the write is slow; a result that lands after the ack re-renders the card through the message
+//!   API ([`ApprovalCards::sync`]).
 //! - After a reconnect, clicks made during the outage are gone (Feishu does not redeliver) but the cards
 //!   still work, so only cards that changed are updated ([`RepushOnReconnect`]): no flood of re-posts.
 //! - The card callback token is not stored (schema.md「密钥」): cards are updated through the message API.
@@ -36,8 +38,6 @@ use crate::feishu::ingest::CardActionSink;
 use crate::feishu::openapi::{ApiCallError, BoxFut, OpenApi};
 use crate::outbox::{Click, DecideOutcome, NotApplied, Outbox, OutboxError, Surface, parse_tag};
 
-/// Budget for the decision inside the ack (the WS client itself gives up at 2.5 s).
-pub const DEFAULT_ACK_BUDGET: Duration = Duration::from_millis(2_000);
 /// Marker in a button's `value` so other cards' clicks are not taken for approvals.
 const VALUE_TAG: &str = "ut_approval";
 /// Longest card body; longer ones are cut, marked, and lose the approve button.
@@ -295,7 +295,6 @@ pub struct ApprovalCards {
     poster: Arc<dyn CardPoster>,
     owner_open_id: Option<String>,
     kick: Option<Arc<Notify>>,
-    pub ack_budget: Duration,
     /// Hash of the card JSON last pushed per approval, so sync only touches cards that changed. Lost on
     /// restart; the first sync then updates each card in the window once (in place, no new messages).
     pushed: Mutex<HashMap<String, u64>>,
@@ -320,7 +319,6 @@ impl ApprovalCards {
             poster,
             owner_open_id,
             kick,
-            ack_budget: DEFAULT_ACK_BUDGET,
             pushed: Mutex::new(HashMap::new()),
         }
     }
@@ -569,12 +567,9 @@ impl CardActionSink for ApprovalCards {
         action: CardActionTrigger,
     ) -> BoxFut<'_, Result<Option<Value>, FeishuError>> {
         Box::pin(async move {
-            match tokio::time::timeout(self.ack_budget, self.handle_click(header, action)).await {
-                Ok(Ok(v)) => Ok(v),
-                Ok(Err(e)) => Err(FeishuError::Handler(e.to_string())),
-                // The write may still commit; the toast must not claim either way.
-                Err(_) => Ok(Some(json!({ "toast": toast("info", "已收到，处理中") }))),
-            }
+            self.handle_click(header, action)
+                .await
+                .map_err(|e| FeishuError::Handler(e.to_string()))
         })
     }
 }
