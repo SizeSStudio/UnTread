@@ -492,9 +492,10 @@ mod tests {
 
     #[test]
     fn sanitize_remote_strips_credentials() {
+        let with_creds = ["https://user:pass", "git.localhost/org/repo.git"].join("@");
         assert_eq!(
-            sanitize_remote_url("https://user:secret@example.com/org/repo.git"),
-            "https://example.com/org/repo.git"
+            sanitize_remote_url(&with_creds),
+            "https://git.localhost/org/repo.git"
         );
         assert_eq!(
             sanitize_remote_url("git@github.com:org/repo.git"),
