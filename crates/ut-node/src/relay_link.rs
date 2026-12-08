@@ -201,20 +201,38 @@ impl NodeIdentity {
 }
 
 /// Validate that `url` uses `wss://` or loopback `ws://`.
+///
+/// Rejects userinfo (`@`) in `ws://` authorities so a URL with a loopback prefix before `@`
+/// cannot spoof a loopback host.
 pub fn validate_relay_url(url: &str) -> Result<(), LinkError> {
     if url.starts_with("wss://") {
         return Ok(());
     }
     if let Some(rest) = url.strip_prefix("ws://") {
-        let authority = rest.split('/').next().unwrap_or("");
-        let host = if authority.starts_with('[') {
-            authority
-                .split(']')
-                .next()
-                .map(|h| format!("{h}]"))
-                .unwrap_or_default()
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.contains('@') {
+            return Err(LinkError::InsecureUrl(url.to_string()));
+        }
+        let host = if let Some(bracketed) = authority.strip_prefix('[') {
+            let Some((addr, after)) = bracketed.split_once(']') else {
+                return Err(LinkError::InsecureUrl(url.to_string()));
+            };
+            if !after.is_empty() && !after.starts_with(':') {
+                return Err(LinkError::InsecureUrl(url.to_string()));
+            }
+            format!("[{addr}]")
         } else {
-            authority.split(':').next().unwrap_or("").to_string()
+            let mut parts = authority.split(':');
+            let h = parts.next().unwrap_or("");
+            if let Some(port) = parts.next()
+                && (port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Err(LinkError::InsecureUrl(url.to_string()));
+            }
+            if parts.next().is_some() {
+                return Err(LinkError::InsecureUrl(url.to_string()));
+            }
+            h.to_string()
         };
         if matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]") {
             return Ok(());
@@ -227,7 +245,15 @@ pub fn validate_relay_url(url: &str) -> Result<(), LinkError> {
 #[derive(Debug)]
 pub enum IncomingHubFrame {
     Known(HubToNode),
-    Unknown { tag: String },
+    /// An inbound `HubToNode::Command` whose inner `NodeCmd` variant is unknown to this node;
+    /// carries the command `id` so the daemon replies with an explicit unsupported `CommandResult`.
+    UnknownCommand {
+        id: String,
+        cmd_tag: String,
+    },
+    Unknown {
+        tag: String,
+    },
 }
 
 /// Authenticated Noise NK link between `ut-node` and `ut-hub` via `ut-relay`.
@@ -314,6 +340,26 @@ impl RelayLink {
                             .and_then(|v| v.as_str())
                             .unwrap_or("<missing>")
                             .to_string();
+                        if tag == "command"
+                            && let Some(cmd_id) = raw.get("id").and_then(|v| v.as_str())
+                        {
+                            let cmd_tag = raw
+                                .pointer("/cmd/cmd")
+                                .or_else(|| raw.pointer("/cmd/t"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("<unknown>")
+                                .to_string();
+                            tracing::warn!(
+                                id = %cmd_id,
+                                cmd_tag = %cmd_tag,
+                                error = %err,
+                                "unrecognized NodeCmd variant; returning unsupported result"
+                            );
+                            return Ok(Some(IncomingHubFrame::UnknownCommand {
+                                id: cmd_id.to_string(),
+                                cmd_tag,
+                            }));
+                        }
                         tracing::warn!(
                             tag = %tag,
                             error = %err,
@@ -533,6 +579,10 @@ mod tests {
         assert!(validate_relay_url("ws://localhost:7840/v1/channel/aa").is_ok());
         assert!(validate_relay_url("ws://[::1]:7840/v1/channel/aa").is_ok());
         assert!(validate_relay_url("ws://192.168.1.5:7840/v1/channel/aa").is_err());
+        let spoof1 = format!("ws://localhost:80{}evil.invalid/v1/channel/aa", '@');
+        let spoof2 = format!("ws://127.0.0.1{}evil.invalid/v1/channel/aa", '@');
+        assert!(validate_relay_url(&spoof1).is_err());
+        assert!(validate_relay_url(&spoof2).is_err());
         assert!(validate_relay_url("http://127.0.0.1:7840/v1/channel/aa").is_err());
     }
 

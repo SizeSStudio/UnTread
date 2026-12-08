@@ -4,19 +4,21 @@
 //! - `ut-node version`
 //! - `ut-node probe [--agy <bin>] [--node <bin>] [--claude-acp <entry>] [--headless]`
 //! - `ut-node run --relay <ws_url> --channel <32-hex> --hub-key <b64> --device-id <id> --identity <file> [...]`
-//! - `ut-node pair --relay <ws_url> --channel <32-hex> --hub-key <b64> --invite <secret> --name <name> --identity <file>`
+//! - `ut-node pair --relay <ws_url> --channel <32-hex> --hub-key <b64> (--invite-file <path> | --invite-stdin) --name <name> --identity <file>`
 //! - `ut-node mcp-bridge serve|connect --socket <path>`
 
 use std::collections::HashMap;
+use std::io::Read as _;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 use ut_node::acp::patch::AgentPatch;
-use ut_node::daemon::{NodeConfig, NodeRuntime};
+use ut_node::daemon::{DEFAULT_RUN_COMMAND_TIMEOUT, NodeConfig, NodeRuntime};
 use ut_node::progress::RolloverConfig;
-use ut_node::relay_link::{NodeIdentity, RelayLink};
+use ut_node::relay_link::{LinkError, NodeIdentity, RelayLink};
 use ut_node::supervisor::SupervisorConfig;
 use ut_node::version::build_version_report;
 use ut_protocol::api::types::{AgentId, DeviceId, HubId, PairRequest, SecretToken};
@@ -93,7 +95,7 @@ fn main() {
                  Usage:\n  \
                  ut-node version\n  \
                  ut-node probe [--agy <bin>] [--node <bin>] [--claude-acp <entry>] [--headless]\n  \
-                 ut-node pair --relay <url> --channel <hex> --hub-key <b64> --invite <secret> --name <name> --identity <path>\n  \
+                 ut-node pair --relay <url> --channel <hex> --hub-key <b64> (--invite-file <path> | --invite-stdin) --name <name> --identity <path>\n  \
                  ut-node run --relay <url> --channel <hex> --hub-key <b64> --device-id <id> --identity <path> [--expect-hub <id>]\n  \
                  ut-node mcp-bridge serve|connect --socket <path>",
                 env!("CARGO_PKG_VERSION"),
@@ -180,17 +182,18 @@ fn build_node_config(opts: &HashMap<String, String>) -> NodeConfig {
     let agy_bin = opts.get("agy").cloned().unwrap_or_else(|| "agy".into());
     agents.insert(AgentId("agy".into()), AgentPatch::agy(agy_bin, false));
     if let Some(entry) = opts.get("claude-acp") {
-        let node_bin = opts.get("node").cloned().unwrap_or_else(|| "node".into());
+        let node_bin = opts
+            .get("node")
+            .cloned()
+            .or_else(|| std::env::var("UT_NODE").ok())
+            .unwrap_or_else(|| "node".into());
         agents.insert(
             AgentId("claude-agent-acp".into()),
             AgentPatch::claude_agent_acp(node_bin, &PathBuf::from(entry)),
         );
     }
-    if let Some(pi_bin) = opts.get("pi") {
-        agents.insert(
-            AgentId("pi".into()),
-            AgentPatch::pi_acp(pi_bin, vec!["acp".into(), "--stdio".into()]),
-        );
+    if let Some(pi_acp_bin) = opts.get("pi-acp") {
+        agents.insert(AgentId("pi".into()), AgentPatch::pi_acp(pi_acp_bin, vec![]));
     }
 
     NodeConfig {
@@ -203,7 +206,41 @@ fn build_node_config(opts: &HashMap<String, String>) -> NodeConfig {
         agents,
         supervisor: SupervisorConfig::default(),
         rollover: RolloverConfig::default(),
+        run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+        probe_on_connect: true,
     }
+}
+
+/// Read the pairing invite secret from `--invite-file <path>` or `--invite-stdin`, refusing
+/// `--invite <secret>` on argv where it would be visible in `ps`.
+fn read_invite_secret(opts: &HashMap<String, String>) -> Result<SecretToken, String> {
+    if opts.contains_key("invite") {
+        return Err(
+            "refusing --invite on command line (visible via ps); pass --invite-file <path> or --invite-stdin"
+                .into(),
+        );
+    }
+    if let Some(path) = opts.get("invite-file") {
+        let raw =
+            std::fs::read_to_string(path).map_err(|e| format!("read --invite-file {path}: {e}"))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(format!("--invite-file {path} is empty"));
+        }
+        return Ok(SecretToken(trimmed.to_string()));
+    }
+    if opts.get("invite-stdin").is_some_and(|v| v == "true") {
+        let mut raw = String::new();
+        std::io::stdin()
+            .read_to_string(&mut raw)
+            .map_err(|e| format!("read --invite-stdin: {e}"))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty invite secret on stdin".into());
+        }
+        return Ok(SecretToken(trimmed.to_string()));
+    }
+    Err("missing invite secret: pass --invite-file <path> or --invite-stdin".into())
 }
 
 async fn cmd_pair(opts: &HashMap<String, String>) -> Result<(), String> {
@@ -212,13 +249,13 @@ async fn cmd_pair(opts: &HashMap<String, String>) -> Result<(), String> {
         .parse()
         .map_err(|e| format!("invalid --channel: {e}"))?;
     let hub_key = decode_hub_key(require_flag(opts, "hub-key")?)?;
-    let invite = require_flag(opts, "invite")?;
+    let invite_secret = read_invite_secret(opts)?;
     let name = require_flag(opts, "name")?;
     let identity_path = PathBuf::from(require_flag(opts, "identity")?);
 
     let identity = NodeIdentity::load_or_create(&identity_path).map_err(|e| e.to_string())?;
     let cfg = build_node_config(opts);
-    let runtime = NodeRuntime::new(cfg);
+    let mut runtime = NodeRuntime::new(cfg);
     let hello = runtime.build_hello(false).await;
 
     let mut link = RelayLink::connect(relay, channel, &hub_key)
@@ -228,7 +265,7 @@ async fn cmd_pair(opts: &HashMap<String, String>) -> Result<(), String> {
         .pair(
             hello,
             PairRequest {
-                invite_secret: SecretToken(invite.to_string()),
+                invite_secret,
                 public_key: identity.public_key_b64(),
                 name: name.to_string(),
                 platform: NodeConfig::current_platform(),
@@ -237,11 +274,35 @@ async fn cmd_pair(opts: &HashMap<String, String>) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     link.close().await;
+    runtime.shutdown_all().await;
     println!(
         "{}",
         serde_json::to_string_pretty(&res).unwrap_or_else(|_| "{}".into())
     );
     Ok(())
+}
+
+/// Wait for `SIGINT` (Ctrl-C) or `SIGTERM` (launchd / systemd stop).
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
@@ -256,26 +317,121 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
     let identity = NodeIdentity::load_or_create(&identity_path).map_err(|e| e.to_string())?;
     let cfg = build_node_config(opts);
     let mut runtime = NodeRuntime::new(cfg);
-    let hello = runtime.build_hello(false).await;
 
-    let mut link = RelayLink::connect(relay, channel, &hub_key)
-        .await
-        .map_err(|e| e.to_string())?;
-    let welcome = link
-        .authenticate(hello, device_id, &identity)
-        .await
-        .map_err(|e| e.to_string())?;
+    let stop_notify = std::sync::Arc::new(Notify::new());
+    let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let n = stop_notify.clone();
+        let f = stop_flag.clone();
+        tokio::spawn(async move {
+            wait_for_shutdown_signal().await;
+            f.store(true, std::sync::atomic::Ordering::SeqCst);
+            n.notify_waiters();
+        });
+    }
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = shutdown_tx.send(());
-    });
+    // B: Reconnect loop (seat-state-machine.md §5). Terminal hub refusals (WrongHub /
+    // DeviceRevoked / UpgradeRequired, G5) stop immediately without silently switching hubs.
+    let mut backoff = Duration::from_secs(1);
+    let max_backoff = Duration::from_secs(30);
+    let mut final_err: Option<String> = None;
 
-    runtime
-        .run_loop(&mut link, welcome, shutdown_rx)
-        .await
-        .map_err(|e| e.to_string())?;
-    link.close().await;
-    Ok(())
+    while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+        let hello = runtime.build_hello(false).await;
+        let connect_res = tokio::select! {
+            _ = stop_notify.notified() => break,
+            r = RelayLink::connect(relay, channel, &hub_key) => r,
+        };
+        let mut link = match connect_res {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(error = %e, retry_in_s = backoff.as_secs(), "relay connect failed; retrying");
+                tokio::select! {
+                    _ = stop_notify.notified() => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(max_backoff);
+                continue;
+            }
+        };
+
+        let auth_res = tokio::select! {
+            _ = stop_notify.notified() => {
+                link.close().await;
+                break;
+            }
+            r = link.authenticate(hello, device_id.clone(), &identity) => r,
+        };
+        let welcome = match auth_res {
+            Ok(w) => {
+                backoff = Duration::from_secs(1);
+                w
+            }
+            Err(LinkError::Refused(r)) => {
+                link.close().await;
+                final_err = Some(format!(
+                    "hub refused connection ({:?}): {}",
+                    r.reason, r.message
+                ));
+                break;
+            }
+            Err(e) => {
+                link.close().await;
+                tracing::warn!(error = %e, retry_in_s = backoff.as_secs(), "node auth failed; retrying");
+                tokio::select! {
+                    _ = stop_notify.notified() => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(max_backoff);
+                continue;
+            }
+        };
+
+        let (loop_stop_tx, loop_stop_rx) = oneshot::channel::<()>();
+        let stop_n = stop_notify.clone();
+        let stop_f = stop_flag.clone();
+        let bridge_stop = tokio::spawn(async move {
+            if stop_f.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = loop_stop_tx.send(());
+                return;
+            }
+            stop_n.notified().await;
+            let _ = loop_stop_tx.send(());
+        });
+
+        let run_res = runtime.run_loop(&mut link, welcome, loop_stop_rx).await;
+        bridge_stop.abort();
+        link.close().await;
+
+        if stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        match run_res {
+            Err(LinkError::Refused(r)) => {
+                final_err = Some(format!(
+                    "hub refused connection ({:?}): {}",
+                    r.reason, r.message
+                ));
+                break;
+            }
+            Ok(()) | Err(_) => {
+                tracing::warn!(
+                    retry_in_s = backoff.as_secs(),
+                    "relay link closed; reconnecting"
+                );
+                tokio::select! {
+                    _ = stop_notify.notified() => break,
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(max_backoff);
+            }
+        }
+    }
+
+    // B: Always explicitly shut down all active lanes (killing agent process groups) before exit.
+    runtime.shutdown_all().await;
+    match final_err {
+        Some(msg) => Err(msg),
+        None => Ok(()),
+    }
 }

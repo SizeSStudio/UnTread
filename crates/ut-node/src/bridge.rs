@@ -28,7 +28,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
-use ut_protocol::api::types::SecretToken;
+use ut_protocol::api::types::{LaneId, SecretToken};
 use ut_protocol::node::{McpCall, McpResult};
 
 /// What a bridge token is bound to (12 §3.2). The hub signs it; S0 carries the claims only.
@@ -308,6 +308,7 @@ fn handle_mcp(method: &str, params: &Value, token: &str) -> Result<Value, (i64, 
 
 /// Request forwarded from [`HubMcpBridge`] to the node's `/node/v1` hub link.
 pub struct ForwardedMcpCall {
+    pub lane: LaneId,
     pub call: McpCall,
     pub reply: oneshot::Sender<McpResult>,
 }
@@ -317,18 +318,20 @@ pub struct ForwardedMcpCall {
 ///
 /// The agent still spawns `ut-node mcp-bridge connect --socket <path>` with zero environment
 /// variables and no token in `mcpServers`. New runs rotate the token in-place via
-/// [`Self::rotate_token`]; interjections do NOT rotate it.
+/// [`Self::rotate_token`]; interjections do NOT rotate it; [`Self::clear_token`] invalidates the
+/// token between runs so late calls from a previous run can never borrow the next run's token.
 pub struct HubMcpBridge {
     pub socket: PathBuf,
     dir: PathBuf,
     exe: PathBuf,
-    token: Arc<RwLock<SecretToken>>,
+    token: Arc<RwLock<Option<SecretToken>>>,
     shutdown: Option<oneshot::Sender<()>>,
 }
 
 impl HubMcpBridge {
     pub async fn start(
         exe: &Path,
+        lane: LaneId,
         initial_token: SecretToken,
         forward_tx: mpsc::UnboundedSender<ForwardedMcpCall>,
         tools_list: Vec<Value>,
@@ -337,7 +340,7 @@ impl HubMcpBridge {
         let socket = dir.join("b.sock");
         let _ = std::fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket)?;
-        let token = Arc::new(RwLock::new(initial_token));
+        let token = Arc::new(RwLock::new(Some(initial_token)));
         let tools_list = Arc::new(if tools_list.is_empty() {
             default_untread_tools()
         } else {
@@ -355,9 +358,10 @@ impl HubMcpBridge {
                         let token_c = token_srv.clone();
                         let forward_c = forward_tx.clone();
                         let tools_c = tools_list.clone();
+                        let lane_c = lane.clone();
                         tokio::spawn(async move {
                             let (r, w) = stream.into_split();
-                            let _ = serve_forwarding_mcp(r, w, token_c, forward_c, tools_c).await;
+                            let _ = serve_forwarding_mcp(r, w, lane_c, token_c, forward_c, tools_c).await;
                         });
                     }
                     _ = &mut shutdown_rx => {
@@ -380,7 +384,15 @@ impl HubMcpBridge {
     /// Rotate the run bridge token in-place when a new run starts (`interject = false`, 12 §3.2).
     pub fn rotate_token(&self, new_token: SecretToken) {
         if let Ok(mut guard) = self.token.write() {
-            *guard = new_token;
+            *guard = Some(new_token);
+        }
+    }
+
+    /// Clear the active run token when a run ends or a seat is revoked so late tool calls cannot
+    /// execute under an expired or next-run identity (12 §3.2).
+    pub fn clear_token(&self) {
+        if let Ok(mut guard) = self.token.write() {
+            *guard = None;
         }
     }
 
@@ -452,7 +464,8 @@ fn default_untread_tools() -> Vec<Value> {
 async fn serve_forwarding_mcp<R, W>(
     r: R,
     mut w: W,
-    token: Arc<RwLock<SecretToken>>,
+    lane: LaneId,
+    token: Arc<RwLock<Option<SecretToken>>>,
     forward_tx: mpsc::UnboundedSender<ForwardedMcpCall>,
     tools_list: Arc<Vec<Value>>,
 ) -> std::io::Result<()>
@@ -498,12 +511,22 @@ where
                     .cloned()
                     .unwrap_or_else(|| json!({}));
                 let call_id = format!("mcp-{}", CALL_SEQ.fetch_add(1, Ordering::Relaxed));
-                let cur_token = token
-                    .read()
-                    .map(|g| g.clone())
-                    .unwrap_or_else(|_| SecretToken(String::new()));
+                let cur_token = token.read().ok().and_then(|g| g.clone());
+                let Some(cur_token) = cur_token else {
+                    let reply = json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "content": [{ "type": "text", "text": "no active run bridge token" }], "isError": true }
+                    });
+                    let mut bytes = serde_json::to_vec(&reply).unwrap_or_default();
+                    bytes.push(b'\n');
+                    w.write_all(&bytes).await?;
+                    w.flush().await?;
+                    continue;
+                };
                 let (tx, rx) = oneshot::channel();
                 let sent = forward_tx.send(ForwardedMcpCall {
+                    lane: lane.clone(),
                     call: McpCall {
                         call_id,
                         token: cur_token,
