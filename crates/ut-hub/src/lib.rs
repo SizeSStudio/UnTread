@@ -6,7 +6,9 @@
 pub mod config;
 pub mod feishu;
 pub mod home;
+pub mod lane;
 pub mod store;
+pub mod timers;
 
 /// Debounce before announcing a task as done, so a tool finishing just before the next turn does not ping.
 pub const TASK_DONE_NOTIFY_DEBOUNCE_MS: u64 = 2_500;
