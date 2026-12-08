@@ -7,6 +7,7 @@ pub mod config;
 pub mod feishu;
 pub mod home;
 pub mod lane;
+pub mod mcp;
 pub mod store;
 pub mod timers;
 
