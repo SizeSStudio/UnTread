@@ -5,12 +5,16 @@ use ut_client::app_state::{
     DesktopRoute, ProjectTab, format_action_node, format_channel, format_identity,
     format_outbox_status, format_thread_status,
 };
-use ut_protocol::api::views::{ActionView, OutboxView, SourceRead, ThreadView};
+use ut_protocol::api::views::{
+    ActionView, OutboxStatus, OutboxView, PreflightCheck, SourceRead, ThreadView,
+};
 
 use crate::store::AppStore;
 use crate::ui::{
     self,
-    controls::{action_button, empty_state, pill_badge, section_label, sidebar_row, tab_button},
+    controls::{
+        action_button, empty_state, pill_badge, section_label, sidebar_row, tab_button, text_field,
+    },
     markdown::streaming_markdown_view,
 };
 use crate::views::thread::thread_workspace_view;
@@ -227,10 +231,94 @@ fn project_outbox_tab(store: AppStore) -> impl IntoElement {
             .child(each(
                 items,
                 |o: &OutboxView| o.id.0.clone(),
-                |ob, _| {
+                move |ob, _| {
+                    let id = ob.get_untracked().id;
+                    let id_val = id.clone();
+                    let id_chg = id.clone();
+                    let id_save = id.clone();
+                    let id_pf = id.clone();
+                    let id_retry = id.clone();
+                    let id_appr = id.clone();
+                    let id_appr_dis = id.clone();
+                    let id_stale = id.clone();
+                    let id_stale_msg = id.clone();
+                    let id_sync = id.clone();
+                    let id_dirty = id.clone();
+                    let id_offline = id.clone();
+                    let id_inflight = id.clone();
+                    let id_failed = id.clone();
+                    let id_retry_dis = id.clone();
+
+                    let edit_test_id = format!("outbox-edit-input-{}", id.0);
+                    let save_test_id = format!("outbox-save-{}", id.0);
+                    let pf_test_id = format!("outbox-preflight-{}", id.0);
+                    let appr_test_id = format!("outbox-approve-{}", id.0);
+                    let retry_test_id = format!("outbox-retry-{}", id.0);
+                    let dismiss_test_id = format!("outbox-dismiss-failed-{}", id.0);
+                    let sync_test_id = format!("outbox-sync-latest-{}", id.0);
+
+                    let checks = computed(move || {
+                        ob.with(|o| {
+                            o.preflight
+                                .as_ref()
+                                .map(|p| p.checks.clone())
+                                .unwrap_or_default()
+                        })
+                    });
+                    let is_editable = move || {
+                        ob.with(|o| {
+                            matches!(
+                                o.status,
+                                OutboxStatus::QueuedUnsent
+                                    | OutboxStatus::Approved
+                                    | OutboxStatus::Failed
+                            )
+                        })
+                    };
+                    let can_retry = move || {
+                        ob.with(|o| ut_protocol::api::policy::outbox_retryable(o.status))
+                    };
+                    let is_unknown = move || ob.with(|o| o.status == OutboxStatus::Unknown);
+                    let has_pending_approval = move || {
+                        ob.with(|o| {
+                            o.approval_id.is_some()
+                                && matches!(o.status, OutboxStatus::QueuedUnsent)
+                        })
+                    };
+                    let is_stale = computed(move || store.read(|app| app.outbox_is_stale(&id_stale)));
+                    let has_unsaved =
+                        computed(move || store.read(|app| app.outbox_has_unsaved_edits(&id_dirty)));
+                    let is_queued_offline = computed(move || {
+                        store.read(|app| {
+                            app.is_outbox_retry_queued_offline(&id_offline)
+                                || app
+                                    .session
+                                    .store
+                                    .outbox
+                                    .get(&id_offline)
+                                    .and_then(|o| o.approval_id.as_ref())
+                                    .is_some_and(|aid| app.is_approval_queued_offline(aid))
+                        })
+                    });
+                    let is_in_flight = computed(move || {
+                        store.read(|app| {
+                            app.is_outbox_retry_in_flight(&id_inflight)
+                                || app
+                                    .session
+                                    .store
+                                    .outbox
+                                    .get(&id_inflight)
+                                    .and_then(|o| o.approval_id.as_ref())
+                                    .is_some_and(|aid| app.is_approval_in_flight(aid))
+                        })
+                    });
+                    let failed_write = computed(move || {
+                        store.read(|app| app.failed_or_unknown_write_for_outbox(&id_failed))
+                    });
+
                     view()
                         .p_4()
-                        .gap_2()
+                        .gap_3()
                         .rounded(ui::radius)
                         .border_1()
                         .border_color(ui::border_color)
@@ -240,14 +328,18 @@ fn project_outbox_tab(store: AppStore) -> impl IntoElement {
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
+                                .gap_2()
                                 .child(
                                     text(move || {
                                         ob.with(|o| {
+                                            let short_hash =
+                                                &o.content_hash[..o.content_hash.len().min(8)];
                                             SharedString::from(format!(
-                                                "{} · {} → {}",
+                                                "{} · {} → {} · v{} · 锁 #{short_hash}",
                                                 format_identity(o.identity),
                                                 format_channel(o.channel),
-                                                o.target.display
+                                                o.target.display,
+                                                o.draft_version
                                             ))
                                         })
                                     })
@@ -255,19 +347,243 @@ fn project_outbox_tab(store: AppStore) -> impl IntoElement {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(ui::fg),
                                 )
-                                .child(pill_badge(
-                                    move || {
-                                        ob.with(|o| {
-                                            SharedString::from(format_outbox_status(o.status))
-                                        })
-                                    },
-                                    true,
-                                )),
+                                .child(
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(when(
+                                            move || is_queued_offline.get(),
+                                            || pill_badge("待联网后发出", true),
+                                        ))
+                                        .child(when(
+                                            move || is_in_flight.get(),
+                                            || pill_badge("提交中…", true),
+                                        ))
+                                        .child(when(
+                                            move || failed_write.with(Option::is_some),
+                                            move || {
+                                                let dtid = dismiss_test_id.clone();
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(pill_badge(
+                                                        move || {
+                                                            failed_write.with(|fw| match fw {
+                                                                Some((_, true, _)) => {
+                                                                    SharedString::from("结果不明")
+                                                                }
+                                                                Some((_, false, _)) => {
+                                                                    SharedString::from("操作失败")
+                                                                }
+                                                                None => SharedString::default(),
+                                                            })
+                                                        },
+                                                        true,
+                                                    ))
+                                                    .child(action_button(
+                                                        &dtid,
+                                                        "清除提示",
+                                                        false,
+                                                        || false,
+                                                        move || {
+                                                            if let Some((op_id, _, _)) =
+                                                                failed_write.get_untracked()
+                                                            {
+                                                                store.dismiss_failed_write(op_id);
+                                                            }
+                                                        },
+                                                    ))
+                                            },
+                                        ))
+                                        .child(pill_badge(
+                                            move || {
+                                                ob.with(|o| {
+                                                    SharedString::from(format_outbox_status(
+                                                        o.status,
+                                                    ))
+                                                })
+                                            },
+                                            true,
+                                        )),
+                                ),
                         )
+                        .child(when(
+                            move || is_stale.get(),
+                            move || {
+                                let imsg = id_stale_msg.clone();
+                                let isync = id_sync.clone();
+                                let stid = sync_test_id.clone();
+                                view()
+                                    .p_3()
+                                    .gap_2()
+                                    .rounded(ui::radius)
+                                    .border_1()
+                                    .border_color(ui::border_color)
+                                    .bg(ui::surface_bg)
+                                    .child(
+                                        text(move || {
+                                            store.read(|app| {
+                                                let viewed = app
+                                                    .outbox_rendered_version(&imsg)
+                                                    .unwrap_or(0);
+                                                let latest_v = app
+                                                    .session
+                                                    .store
+                                                    .outbox
+                                                    .get(&imsg)
+                                                    .map(|o| o.draft_version)
+                                                    .unwrap_or(viewed);
+                                                SharedString::from(format!(
+                                                    "草稿已被外部更新至 v{latest_v}（当前显示 v{viewed}），请先同步并重新确认后再批准"
+                                                ))
+                                            })
+                                        })
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(ui::fg),
+                                    )
+                                    .child(action_button(
+                                        &stid,
+                                        "查看并同步最新版",
+                                        true,
+                                        || false,
+                                        move || store.sync_outbox_to_latest(isync.clone()),
+                                    ))
+                            },
+                        ))
+                        .child(when(
+                            is_unknown,
+                            || {
+                                text("可能已发出：发件结果不明，重试前请先核实对方是否已收到")
+                                    .text_xs()
+                                    .text_color(ui::muted_fg)
+                            },
+                        ))
+                        .child(when(
+                            move || has_unsaved.get() && !is_stale.get(),
+                            || {
+                                text("编辑框有未保存改动，请先「保存改稿」后再批准或重试")
+                                    .text_xs()
+                                    .text_color(ui::muted_fg)
+                            },
+                        ))
+                        .child(when(is_editable, move || {
+                            let iv = id_val.clone();
+                            let ic = id_chg.clone();
+                            text_field(
+                                &edit_test_id,
+                                "编辑外发草稿…",
+                                true,
+                                move || store.read(|app| app.outbox_draft_text(&iv)),
+                                move |v| store.set_outbox_draft(ic.clone(), v.to_owned()),
+                            )
+                        }))
+                        .child(when(
+                            move || !is_editable(),
+                            move || {
+                                text(move || ob.with(|o| SharedString::from(o.text.clone())))
+                                    .text_base()
+                                    .text_color(ui::fg)
+                            },
+                        ))
+                        .child(when(
+                            move || ob.with(|o| o.error.is_some()),
+                            move || {
+                                text(move || {
+                                    ob.with(|o| {
+                                        o.error
+                                            .as_ref()
+                                            .map(|e| {
+                                                SharedString::from(format!("错误：{}", e.reason))
+                                            })
+                                            .unwrap_or_default()
+                                    })
+                                })
+                                .text_sm()
+                                .text_color(ui::muted_fg)
+                            },
+                        ))
+                        .child(when(
+                            move || checks.with(|list| !list.is_empty()),
+                            move || {
+                                view().flex_row().flex_wrap().gap_2().child(each(
+                                    checks,
+                                    |c: &PreflightCheck| c.name.clone(),
+                                    |chk, _| {
+                                        pill_badge(
+                                            move || {
+                                                chk.with(|c| {
+                                                    let mark =
+                                                        if c.ok { "通过" } else { "失败" };
+                                                    let detail = c.detail.as_deref().unwrap_or("");
+                                                    SharedString::from(format!(
+                                                        "{}：{mark} {detail}",
+                                                        c.name
+                                                    ))
+                                                })
+                                            },
+                                            false,
+                                        )
+                                    },
+                                ))
+                            },
+                        ))
                         .child(
-                            text(move || ob.with(|o| SharedString::from(o.text.clone())))
-                                .text_base()
-                                .text_color(ui::fg),
+                            view()
+                                .flex_row()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(when(is_editable, move || {
+                                    let isv = id_save.clone();
+                                    let ipf = id_pf.clone();
+                                    view()
+                                        .flex_row()
+                                        .gap_2()
+                                        .child(action_button(
+                                            &save_test_id,
+                                            "保存改稿",
+                                            false,
+                                            || false,
+                                            move || store.save_outbox_edit(isv.clone()),
+                                        ))
+                                        .child(action_button(
+                                            &pf_test_id,
+                                            "预检",
+                                            false,
+                                            || false,
+                                            move || store.run_outbox_preflight(ipf.clone()),
+                                        ))
+                                }))
+                                .child(when(has_pending_approval, move || {
+                                    let iap = id_appr.clone();
+                                    let idis = id_appr_dis.clone();
+                                    action_button(
+                                        &appr_test_id,
+                                        "批准发送",
+                                        true,
+                                        move || !store.read(|app| app.can_approve_outbox(&idis)),
+                                        move || store.approve_outbox(iap.clone()),
+                                    )
+                                }))
+                                .child(when(can_retry, move || {
+                                    let ir = id_retry.clone();
+                                    let ird = id_retry_dis.clone();
+                                    action_button(
+                                        &retry_test_id,
+                                        move || {
+                                            if is_unknown() {
+                                                "重试发送（可能已发出）"
+                                            } else {
+                                                "重试发送"
+                                            }
+                                        },
+                                        false,
+                                        move || !store.read(|app| app.can_retry_outbox(&ird)),
+                                        move || store.retry_outbox(ir.clone()),
+                                    )
+                                })),
                         )
                 },
             )),

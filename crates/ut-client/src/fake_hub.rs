@@ -145,6 +145,7 @@ impl FakeHub {
 
         let appr_send_owner = ApprovalId::from("ap_send_vendor");
         let appr_send_bot = ApprovalId::from("ap_send_team");
+        let appr_send_auth = ApprovalId::from("ap_send_auth");
         let appr_ask = ApprovalId::from("ap_ask_shift");
         let appr_review = ApprovalId::from("ap_review_fallback");
         let review_id = ReviewId::from("rev_fallback_1");
@@ -774,7 +775,7 @@ impl FakeHub {
                 status: OutboxStatus::AwaitingAuth,
                 confirm_required: true,
                 preflight: None,
-                approval_id: None,
+                approval_id: Some(appr_send_auth.clone()),
                 attempts: 1,
                 send_by: None,
                 sent_at: None,
@@ -887,6 +888,39 @@ impl FakeHub {
                 ],
                 decided_at: None,
                 decided_via: None,
+            },
+        );
+        approvals.insert(
+            appr_send_auth.clone(),
+            ApprovalView {
+                id: appr_send_auth,
+                kind: ApprovalKind::Send,
+                status: ApprovalStatus::Approved,
+                origin_lane: lane_harbor_sched.clone(),
+                task_id: None,
+                outbox_id: Some(outbox_auth),
+                identity: Some(Identity::Owner),
+                review_id: None,
+                forwarded: false,
+                draft_version: 1,
+                created_at: base_ts - 1_500_000,
+                expires_at: None,
+                title: "以我名义发送私聊给 值班主管".to_owned(),
+                detail: auth_body.to_owned(),
+                options: vec![
+                    ApprovalOption {
+                        id: "approve".to_owned(),
+                        label: "批准发送".to_owned(),
+                        kind: ApprovalOptionKind::Approve,
+                    },
+                    ApprovalOption {
+                        id: "reject".to_owned(),
+                        label: "拒绝".to_owned(),
+                        kind: ApprovalOptionKind::Reject,
+                    },
+                ],
+                decided_at: Some(base_ts - 1_450_000),
+                decided_via: Some("desktop".to_owned()),
             },
         );
         approvals.insert(
@@ -2333,23 +2367,57 @@ impl FakeHub {
                 }
                 Ok((WriteResult::Preflight(preflight), None))
             }
-            Command::OutboxRetry { outbox } => {
+            Command::OutboxRetry {
+                outbox,
+                draft_version,
+            } => {
+                let Some(expected_version) = draft_version else {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        "缺少 draft_version，旧客户端不允许直接重试发送，请升级后重试",
+                    ));
+                };
+                let Some(ob_snap) = self.outbox.get(&outbox).cloned() else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该发件箱草稿"));
+                };
+                if !ut_protocol::api::policy::outbox_retryable(ob_snap.status) {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        "只有 failed / expired / awaiting_auth / unknown 状态可手动重试",
+                    ));
+                }
+                if ob_snap.draft_version != expected_version {
+                    return Err(Box::new(ApiError {
+                        code: ErrorCode::Conflict,
+                        message: format!(
+                            "发件箱草稿版本已更新（当前 v{}，提交 v{}），请先查看最新版",
+                            ob_snap.draft_version, expected_version
+                        ),
+                        latest: Some(EntityView::Outbox(ob_snap)),
+                    }));
+                }
+                // N3: hub MUST refuse retry unless the current draft version is already approved.
+                if ob_snap.confirm_required || ob_snap.approval_id.is_some() {
+                    let is_approved_current = ob_snap
+                        .approval_id
+                        .as_ref()
+                        .and_then(|aid| self.approvals.get(aid))
+                        .is_some_and(|a| {
+                            a.status == ApprovalStatus::Approved
+                                && a.draft_version == ob_snap.draft_version
+                        });
+                    if !is_approved_current {
+                        return Err(Box::new(ApiError {
+                            code: ErrorCode::Conflict,
+                            message: "当前版本草稿尚未获批，禁止直接重试发送".to_owned(),
+                            latest: Some(EntityView::Outbox(ob_snap)),
+                        }));
+                    }
+                }
+                let ts = self.now_ms + 1;
                 let Some(ob) = self.outbox.get_mut(&outbox) else {
                     return Err(api_err(ErrorCode::NotFound, "找不到该发件箱草稿"));
                 };
-                if ob.status == OutboxStatus::Unknown {
-                    return Err(api_err(
-                        ErrorCode::BadRequest,
-                        "发送结果不明（unknown）的外发禁止自动重发，请先核实对方是否收到",
-                    ));
-                }
-                if !matches!(ob.status, OutboxStatus::Failed | OutboxStatus::AwaitingAuth) {
-                    return Err(api_err(
-                        ErrorCode::BadRequest,
-                        "只有 failed 或 awaiting_auth 状态可重试",
-                    ));
-                }
-                let ts = self.now_ms + 1;
                 // Retry re-queues into Approved so real delivery steps Approved -> Sending -> final.
                 ob.status = OutboxStatus::Approved;
                 ob.error = None;
@@ -3034,18 +3102,34 @@ mod tests {
             )
         ));
 
-        // Retrying an `Unknown` outbox item is strictly rejected.
-        let retry_unknown = hub.handle_frame(ClientFrame::Write {
+        // Non-retryable `QueuedUnsent` is rejected; `Unknown` with explicit `draft_version`
+        // follows `policy::outbox_retryable` (manual user retry allowed; never auto-resent).
+        let retry_unsent = hub.handle_frame(ClientFrame::Write {
             id: 12,
+            client_op_id: ClientOpId::from("op-retry-unsent"),
+            command: Command::OutboxRetry {
+                outbox: OutboxId::from("ob_harbor_team_1"),
+                draft_version: Some(1),
+            },
+        });
+        assert!(matches!(
+            &retry_unsent[0],
+            HubFrame::Reply { reply, .. }
+            if matches!(reply.as_ref(), Reply::Error(ApiError { code: ErrorCode::BadRequest, .. }))
+        ));
+
+        let retry_unknown = hub.handle_frame(ClientFrame::Write {
+            id: 13,
             client_op_id: ClientOpId::from("op-retry-unknown"),
             command: Command::OutboxRetry {
                 outbox: OutboxId::from("ob_harbor_unknown_4"),
+                draft_version: Some(1),
             },
         });
         assert!(matches!(
             &retry_unknown[0],
             HubFrame::Reply { reply, .. }
-            if matches!(reply.as_ref(), Reply::Error(ApiError { code: ErrorCode::BadRequest, .. }))
+            if matches!(reply.as_ref(), Reply::Written(_))
         ));
     }
 
@@ -3155,6 +3239,7 @@ mod tests {
             client_op_id: ClientOpId::from("op-retry-1"),
             command: Command::OutboxRetry {
                 outbox: ob_id.clone(),
+                draft_version: Some(1),
             },
         });
         assert!(matches!(

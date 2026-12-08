@@ -1840,11 +1840,19 @@
           "type": "object"
         },
         {
-          "description": "`failed` / `awaiting_auth` 立刻再试一次；`unknown` 一律拒。",
+          "description": "允许手动重试的状态由 [`policy::outbox_retryable`] 唯一定义（`failed | expired | awaiting_auth | unknown`；\n`unknown` 绝不自动重发，仅允许用户核实卡片上「可能已发出」提示后手动重试）。\n客户端必须携带当前确认过的 `draft_version`；旧客户端不带（`None`）时主侧按拒绝处理。",
           "properties": {
             "cmd": {
               "const": "outbox_retry",
               "type": "string"
+            },
+            "draft_version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
             },
             "outbox": {
               "$ref": "#/$defs/OutboxId"

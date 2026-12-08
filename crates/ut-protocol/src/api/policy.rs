@@ -4,7 +4,7 @@
 //! 桥令牌给多少 `self/`、`content_hash` 怎么算），写两份迟早不一致。
 
 use super::types::{Domain, LaneId, OriginKind, ProjectId, RoleName, SelfScope};
-use super::views::{ChannelKind, Identity, OutboxMeta, ThreadKind};
+use super::views::{ChannelKind, Identity, OutboxMeta, OutboxStatus, ThreadKind};
 
 /// 席位 lane：主对话和我开的一般线程里、角色是 `main` / `fallback` 的那些。
 ///
@@ -142,6 +142,21 @@ pub fn outbox_preimage(
         out.extend_from_slice(f);
     }
     out
+}
+
+/// 哪些发件箱状态允许用户手动点「重试发送」（`Command::OutboxRetry`）。
+///
+/// 唯一真源：主侧发件箱与客户端按钮都调这里，不各写一份。
+/// 集合：`failed | expired | awaiting_auth | unknown`。
+/// 注意：`unknown` 绝不自动重发，只允许用户核实后手动重发（客户端卡片须标明「可能已发出」）。
+pub fn outbox_retryable(status: OutboxStatus) -> bool {
+    matches!(
+        status,
+        OutboxStatus::Failed
+            | OutboxStatus::Expired
+            | OutboxStatus::AwaitingAuth
+            | OutboxStatus::Unknown
+    )
 }
 
 #[cfg(test)]
@@ -302,5 +317,20 @@ mod tests {
             base,
             outbox_preimage(Identity::Bot, ChannelKind::FeishuChat, "t1h", &meta, "i")
         );
+    }
+
+    #[test]
+    fn outbox_retryable_matches_canonical_status_set() {
+        assert!(outbox_retryable(OutboxStatus::Failed));
+        assert!(outbox_retryable(OutboxStatus::Expired));
+        assert!(outbox_retryable(OutboxStatus::AwaitingAuth));
+        assert!(outbox_retryable(OutboxStatus::Unknown));
+
+        assert!(!outbox_retryable(OutboxStatus::QueuedUnsent));
+        assert!(!outbox_retryable(OutboxStatus::Approved));
+        assert!(!outbox_retryable(OutboxStatus::Rejected));
+        assert!(!outbox_retryable(OutboxStatus::Sending));
+        assert!(!outbox_retryable(OutboxStatus::Sent));
+        assert!(!outbox_retryable(OutboxStatus::Invalidated));
     }
 }

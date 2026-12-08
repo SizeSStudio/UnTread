@@ -2,7 +2,7 @@
 //!
 //! Visual baseline (12 §5.1): large readable typography, low word count, overview-first layout.
 
-use nsh_base::{button, theme};
+use nsh_base::{button, input, theme};
 use nsh_core::prelude::*;
 
 /// Primary or subtle action button wrapped once with UnTread styling.
@@ -152,6 +152,40 @@ pub fn section_label(label: impl IntoReactive<SharedString>) -> impl IntoElement
         .text_xs()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(move || theme().muted_foreground)
+}
+
+/// Thin text input wrapper for outbox draft editing, approval replies, and pairing inputs.
+pub fn text_field<V, F>(
+    test_id: &str,
+    placeholder: &'static str,
+    multiline: bool,
+    value: V,
+    on_change: F,
+) -> impl IntoElement + use<V, F>
+where
+    V: IntoReactive<String>,
+    F: Fn(&str) + 'static,
+{
+    input()
+        .test_id(test_id)
+        .multiline(multiline)
+        .value(value)
+        .placeholder(placeholder)
+        .placeholder_color(|| color(theme().muted_foreground))
+        .caret_color(|| color(theme().primary))
+        .on_change(on_change)
+        .w(relative(1.0))
+        .min_h(if multiline { px(76.0) } else { px(38.0) })
+        .px_3()
+        .py_2()
+        .text_base()
+        .line_height(px(22.0))
+        .rounded(move || theme().radius)
+        .border_1()
+        .border_color(move || theme().input)
+        .bg(move || theme().background)
+        .text_color(move || theme().foreground)
+        .focus(|s| s.border_color(move || theme().ring))
 }
 
 /// Simple empty state block with concise factual text.

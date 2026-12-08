@@ -267,3 +267,152 @@ fn thread_live_delta_stream_and_html_browser_open_without_embedding() -> Result<
     demo.wait_for("text:/heal_tail/")?;
     Ok(())
 }
+
+#[test]
+fn outbox_edit_preflight_and_approve_locks_hash_and_updates_waiting_count() -> Result<(), String> {
+    use ut_client::fake_hub::FakeHub;
+    use ut_protocol::api::types::OutboxId;
+
+    let mut app = start_desktop();
+    let demo_hub = FakeHub::demo();
+    let orig_ob = &demo_hub.outbox[&OutboxId::from("ob_harbor_vendor_2")];
+    let orig_hash_prefix = &orig_ob.content_hash[..8];
+    let edited_text = format!("{}（改稿确认）", orig_ob.text);
+    let expected_new_hash = ut_client::fake_hub::compute_outbox_hash(
+        orig_ob.identity,
+        orig_ob.channel,
+        &orig_ob.target.display,
+        &orig_ob.meta,
+        &edited_text,
+    );
+    let expected_new_prefix = &expected_new_hash[..8];
+    assert_ne!(orig_hash_prefix, expected_new_prefix);
+
+    app.press("id:project-proj-harbor-roster")?;
+    app.press("id:tab-outbox")?;
+    app.wait_for(&format!(
+        "text:/以我名义 · 邮件 → 供应商联系人 · v1 · 锁 #{orig_hash_prefix}/"
+    ))?;
+
+    // Unsaved edit MUST disable Approve button (3A guard).
+    app.type_text("id:outbox-edit-input-ob_harbor_vendor_2", "（改稿确认）")?;
+    assert!(
+        !app.screen()
+            .enabled("id:outbox-approve-ob_harbor_vendor_2")?
+    );
+
+    // Save edit -> bumps draft_version to v2 and locks the new content_hash prefix.
+    app.press("id:outbox-save-ob_harbor_vendor_2")?;
+    app.wait_for(&format!(
+        "text:/以我名义 · 邮件 → 供应商联系人 · v2 · 锁 #{expected_new_prefix}/"
+    ))?;
+    assert!(
+        app.screen()
+            .enabled("id:outbox-approve-ob_harbor_vendor_2")?
+    );
+
+    app.press("id:outbox-preflight-ob_harbor_vendor_2")?;
+    app.wait_for("text:/target_resolved：通过/")?;
+    app.wait_for("text:/identity_ready：通过/")?;
+
+    app.press("id:outbox-approve-ob_harbor_vendor_2")?;
+    app.wait_for("等你 4")?;
+    Ok(())
+}
+
+#[test]
+fn outbox_awaiting_auth_and_unknown_follow_outbox_retryable_policy() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    app.press("id:project-proj-harbor-roster")?;
+    app.press("id:tab-outbox")?;
+
+    // `Unknown` card explicitly warns "可能已发出" and permits manual retry per `policy::outbox_retryable`.
+    app.wait_for("text:/可能已发出/")?;
+    assert!(
+        app.screen()
+            .enabled("id:outbox-retry-ob_harbor_unknown_4")?
+    );
+    app.press("id:outbox-retry-ob_harbor_unknown_4")?;
+    app.wait_for("text:/已批待发/")?;
+
+    // `AwaitingAuth` allows retry and clears waiting item once queued for resend.
+    assert!(app.screen().enabled("id:outbox-retry-ob_harbor_auth_3")?);
+    app.press("id:outbox-retry-ob_harbor_auth_3")?;
+    app.wait_for("等你 4")?;
+    Ok(())
+}
+
+#[test]
+fn waiting_list_handles_ask_reply_review_ack_and_optimistic_lock_conflict() -> Result<(), String> {
+    // Normal App hides the demo conflict simulator button and exposes user-editable reject reason.
+    let mut normal = start_desktop();
+    normal.press("id:nav-waiting")?;
+    assert!(normal.screen().enabled("id:appr-sim-conflict-btn").is_err());
+    normal.type_text("id:appr-reject-reason-input", "时间改到下周")?;
+    normal.press("id:appr-reject-btn")?;
+    normal.wait_for("等你 4")?;
+
+    let mut app = start_desktop_with_demo_controls();
+
+    app.press("id:nav-waiting")?;
+    app.wait_for("text:/以我名义发送邮件给 供应商联系人/")?;
+
+    // Trigger stale draft conflict -> approving hits Conflict and shows server latest banner.
+    app.press("id:appr-sim-conflict-btn")?;
+    app.press("id:appr-approve-btn")?;
+    app.wait_for("text:/草稿冲突（最新版 v2）/")?;
+    assert!(!app.screen().enabled("id:appr-approve-btn")?);
+
+    // Acknowledge latest version -> re-enables approve and completes cleanly.
+    app.press("id:conflict-ack-btn")?;
+    assert!(app.screen().enabled("id:appr-approve-btn")?);
+    app.press("id:appr-approve-btn")?;
+    app.wait_for("等你 4")?;
+
+    // Filter to Ask card and submit reply.
+    app.press("id:waiting-filter-asks")?;
+    app.wait_for("text:/夜班跨日津贴按起算日还是结束日归属/")?;
+    app.type_text("id:appr-reply-input", "按起算日归属")?;
+    app.press("id:appr-reply-btn")?;
+    app.wait_for("等你 3")?;
+
+    // Filter to Review verdict card and acknowledge.
+    app.press("id:waiting-filter-reviews")?;
+    app.wait_for("text:/src\\/vendor.rs:48/")?;
+    app.press("id:appr-ack-btn")?;
+    app.wait_for("等你 2")?;
+    Ok(())
+}
+
+#[test]
+fn seat_status_shows_fallback_waiting_on_mac_and_blocked_readonly_mode() -> Result<(), String> {
+    let mut normal = start_desktop();
+    normal.press("id:nav-seat")?;
+    assert!(normal.screen().enabled("id:sim-seat-fallback").is_err());
+
+    let mut app = start_desktop_with_demo_controls();
+
+    app.press("id:nav-seat")?;
+    app.wait_for("text:/当前在首选机器（Mac）/")?;
+
+    // Switch to VPS fallback -> displays fallback slot + local-only "等 Mac" file list.
+    app.press("id:sim-seat-fallback")?;
+    app.wait_for("text:/兜底期/")?;
+    app.wait_for("text:/local-notes\\/shift-private.md/")?;
+
+    // Switch to Blocked -> shows 等 agy / 等 Mac and makes Main Chat composer read-only.
+    app.press("id:sim-seat-blocked")?;
+    app.wait_for("text:/等 agy/")?;
+    app.press("id:nav-main-chat")?;
+    app.wait_for("text:/席位受阻：当前席位线程只读/")?;
+    app.type_text("id:composer-input", "受阻时不可发")?;
+    assert!(!app.screen().enabled("id:composer-send")?);
+
+    // Restore Mac primary -> composer becomes enabled again.
+    app.press("id:nav-seat")?;
+    app.press("id:sim-seat-primary")?;
+    app.press("id:nav-main-chat")?;
+    assert!(app.screen().enabled("id:composer-send")?);
+    Ok(())
+}
