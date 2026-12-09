@@ -82,7 +82,7 @@ fn removed() -> WErr {
     err(ErrorCode::Forbidden, "this device was removed; pair again")
 }
 
-pub(crate) async fn write(api: &Api, ctx: WriteCtx, cmd: Command) -> Reply {
+pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Command) -> Reply {
     // Blob chunks are idempotent by sha256 on their own and touch only files, so they skip client_ops.
     if let Command::BlobPut {
         sha256,
@@ -102,7 +102,9 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, cmd: Command) -> Reply {
         let spools = api.blob_spools().clone();
         let device = ctx.device.clone();
         return match tokio::task::spawn_blocking(move || {
-            blobs::put_chunk(&dir, &spools, &device, &sha256, offset, total, &data)
+            blobs::put_chunk(
+                &dir, &spools, &device, session_id, &sha256, offset, total, &data,
+            )
         })
         .await
         {

@@ -12,7 +12,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use ut_protocol::STREAM_CHUNK_BYTES;
 use ut_protocol::api::types::{BlobRef, DeviceId};
 
-use crate::node::blob_in::Spools;
+use crate::node::blob_in::{PutError, Spools};
 use ut_protocol::api::{ApiError, BlobChunk, ErrorCode};
 
 use super::api_error;
@@ -42,15 +42,17 @@ fn bad(msg: &str) -> BErr {
     Box::new(api_error(ErrorCode::BadRequest, msg))
 }
 
-/// `(blob, complete)`. Chunks go into this device's own spool for the blob (`node::blob_in`, the same
-/// per-(device, blob) `SpoolWriter` table node uploads use, at most `MAX_SPOOLS_PER_NODE` open per
-/// device), never a file shared with other devices by digest. A resent chunk the spool already has is
-/// a no-op; a gap, or a resend that differs (the spool is then dropped), is a conflict naming the
-/// offset to continue from.
+/// `(blob, complete)`. Chunks go into this session's own spool for the blob (`node::blob_in`,
+/// isolated per `(device, session_id, blob)` with a per-device cap of `MAX_SPOOLS_PER_NODE`),
+/// never shared with other sessions or devices by digest. A resent chunk the spool already has is
+/// a no-op; a gap or differing resend is a conflict; a digest mismatch (including 0-byte uploads)
+/// is `BadRequest`; exceeding the device's concurrent spool cap is `Unavailable`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn put_chunk(
     dir: &Path,
     spools: &Spools,
     device: &DeviceId,
+    session_id: u64,
     sha: &str,
     offset: u64,
     total: u64,
@@ -81,13 +83,27 @@ pub(crate) fn put_chunk(
         data: data_b64.to_owned(),
         done: end == total,
     };
-    match crate::node::blob_in::put(dir, spools, device, &chunk) {
-        (_, true) => Ok((blob, true)),
-        (next, false) if next >= end => Ok((blob, false)),
-        (next, false) => Err(Box::new(api_error(
+    match crate::node::blob_in::put_checked(dir, spools, device, session_id, &chunk) {
+        Ok((_, complete)) => Ok((blob, complete)),
+        Err(PutError::OutOfOrder { expected }) => Err(Box::new(api_error(
             ErrorCode::Conflict,
-            format!("expected offset {next}"),
+            format!("expected offset {expected}"),
         ))),
+        Err(PutError::ResendMismatch) => Err(Box::new(api_error(
+            ErrorCode::Conflict,
+            "resent chunk differs; upload discarded",
+        ))),
+        Err(PutError::TotalChanged) => Err(Box::new(api_error(
+            ErrorCode::Conflict,
+            "blob total changed; upload discarded",
+        ))),
+        Err(PutError::DigestMismatch) => Err(bad("sha256 mismatch; upload discarded")),
+        Err(PutError::TooManySpools) => Err(Box::new(api_error(
+            ErrorCode::Unavailable,
+            "too many concurrent blob uploads for this device",
+        ))),
+        Err(PutError::InvalidRef) => Err(bad("sha256 must be 64 lowercase hex")),
+        Err(PutError::Io(e)) => Err(ie(e)),
     }
 }
 

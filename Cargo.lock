@@ -6456,6 +6456,7 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-windows",
  "nsh-testing",
+ "tempfile",
  "ut-client",
  "ut-protocol",
 ]
@@ -6484,6 +6485,7 @@ dependencies = [
  "tokio-tungstenite 0.30.0",
  "tracing",
  "url",
+ "ut-client",
  "ut-protocol",
  "windows-native-keyring-store",
  "zeroize",

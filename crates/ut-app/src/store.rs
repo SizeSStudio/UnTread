@@ -46,7 +46,7 @@ pub(crate) struct AppStore {
 impl AppStore {
     /// The saved paired hub, live; the demo only while nothing is paired (#378).
     pub(crate) fn startup(show_demo_controls: bool) -> Self {
-        let mut state = DesktopAppState::startup();
+        let mut state = crate::create_startup_state();
         state.show_demo_controls = show_demo_controls && state.is_demo_mode;
         Self {
             owner: Owner::current(),

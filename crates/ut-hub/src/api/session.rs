@@ -151,9 +151,11 @@ pub(crate) async fn run(api: Api, mut wire: Wire) {
     };
     match (role, hello) {
         (DeviceRole::Client, _) => {
-            client(api.clone(), conn, device.clone(), kicks).await;
-            // Half-done uploads belong to the session (a relay resume keeps the session).
-            crate::node::blob_in::forget_node(api.blob_spools(), &device);
+            let session_id = api.next_session_id();
+            client(api.clone(), conn, device.clone(), session_id, kicks).await;
+            // Half-done uploads belong to this session only (a relay resume keeps the session,
+            // while a lingering old connection exiting must never wipe a newer session's upload).
+            crate::node::blob_in::forget_session(api.blob_spools(), &device, session_id);
         }
         (DeviceRole::Node, Hello::Node(hello)) => node(api, conn, device, *hello, kicks).await,
         (DeviceRole::Node, Hello::Client(_)) => {
@@ -387,6 +389,7 @@ async fn client(
     api: Api,
     mut conn: Conn,
     device: DeviceId,
+    session_id: u64,
     mut kicks: broadcast::Receiver<DeviceId>,
 ) {
     if !conn
@@ -446,7 +449,7 @@ async fn client(
                                 client_op_id: ClientOpId(client_op_id.0),
                                 surface: surface.clone(),
                             };
-                            write::write(&api, ctx, command).await
+                            write::write(&api, ctx, session_id, command).await
                         };
                         conn.send(&HubFrame::Reply { id, reply: Box::new(reply) }).await
                     }

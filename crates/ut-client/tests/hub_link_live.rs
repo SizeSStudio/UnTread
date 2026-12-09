@@ -596,7 +596,7 @@ fn startup_uses_the_saved_hub_live_and_the_demo_only_when_unpaired() {
     let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
 
     // Nothing paired: the in-memory demo.
-    let demo = DesktopAppState::startup_with(Some(store.clone()), Some(key_store.clone()));
+    let demo = DesktopAppState::startup_with(Some(store.clone()), Ok(key_store.clone()));
     assert!(demo.is_demo_mode);
     drop(demo);
 
@@ -620,7 +620,7 @@ fn startup_uses_the_saved_hub_live_and_the_demo_only_when_unpaired() {
             device_id: Some(DeviceId::from(DEVICE)),
         })
         .expect("save");
-    let mut app = DesktopAppState::startup_with(Some(store), Some(key_store));
+    let mut app = DesktopAppState::startup_with(Some(store), Ok(key_store));
     assert!(
         !app.is_demo_mode,
         "a paired desktop never starts in the demo"
@@ -674,7 +674,7 @@ fn live_pairing_saves_the_profile_and_the_next_start_connects() {
         .append_pair("pub", &pub_b64);
     let link = format!("{link}#{secret}");
 
-    let mut app = DesktopAppState::startup_with(Some(store.clone()), Some(key_store.clone()));
+    let mut app = DesktopAppState::startup_with(Some(store.clone()), Ok(key_store.clone()));
     assert!(app.is_demo_mode);
     app.set_pairing_link_input(link);
     assert!(app.submit_pairing_link(), "{:?}", app.notice);
@@ -694,7 +694,7 @@ fn live_pairing_saves_the_profile_and_the_next_start_connects() {
     drop(app);
 
     // Restart: straight onto the saved hub.
-    let mut again = DesktopAppState::startup_with(Some(store), Some(key_store));
+    let mut again = DesktopAppState::startup_with(Some(store), Ok(key_store));
     assert!(!again.is_demo_mode);
     let deadline = Instant::now() + Duration::from_secs(10);
     while !again.session.connection.state().is_connected() {
@@ -706,4 +706,288 @@ fn live_pairing_saves_the_profile_and_the_next_start_connects() {
         again.poll_events();
         std::thread::sleep(Duration::from_millis(20));
     }
+    // F2: Bootstrap hydrates console:main timeline without needing a manual tab switch.
+    let main_lane = LaneId::from("console:main");
+    let hydrate_deadline = Instant::now() + Duration::from_secs(5);
+    while again.session.store.items_for_lane(&main_lane).is_empty() {
+        assert!(
+            Instant::now() < hydrate_deadline,
+            "console:main timeline should hydrate automatically after live Bootstrap"
+        );
+        again.poll_events();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Regression (#383 round-3 M3a): unpair_current_hub deletes paired-hub.json (plus key & cache)
+/// so the next startup cleanly enters unpaired/demo mode without any false error notice.
+#[test]
+fn unpair_current_hub_deletes_profile_and_restarts_cleanly_in_demo() {
+    use ut_client::app_state::DesktopAppState;
+    use ut_client::profile_store::PairedProfileStore;
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    let dir = tempfile::TempDir::new().expect("dir");
+    let store = PairedProfileStore::new(dir.path());
+    let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+    let hub_kp = StaticKeypair::generate().expect("hub key");
+    let hub_id = derive_hub_id(hub_kp.public_key());
+    let device = key_store.generate_and_store(&hub_id).expect("device key");
+    let r = rt.block_on(responder(
+        hub_kp.clone(),
+        device.public_key_base64(),
+        vec![Script::Serve { drop_after: None }],
+    ));
+    store
+        .save(&HubProfile {
+            hub_id: hub_id.clone(),
+            label: "saved".into(),
+            kind: HubProfileKind::LocalSelfHosted,
+            endpoint: HubEndpoint::Relay {
+                url: format!("ws://{}/v1/api", r.addr),
+                hub_static_pub: *hub_kp.public_key(),
+            },
+            device_id: Some(DeviceId::from(DEVICE)),
+        })
+        .expect("save");
+
+    let mut app = DesktopAppState::startup_with(Some(store.clone()), Ok(key_store.clone()));
+    assert!(!app.is_demo_mode);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !app.session.connection.state().is_connected() {
+        assert!(Instant::now() < deadline);
+        app.poll_events();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(dir.path().join("paired-hub.json").exists());
+
+    app.unpair_current_hub();
+    assert!(app.is_unpaired());
+    assert!(app.reconnector.is_none());
+    assert!(
+        !dir.path().join("paired-hub.json").exists(),
+        "unpair_current_hub must delete paired-hub.json"
+    );
+    assert!(store.load().is_none());
+    assert!(matches!(
+        key_store.load(&hub_id),
+        Err(ut_client::keystore::KeystoreError::KeyNotFound)
+    ));
+    drop(app);
+
+    // Next start must enter demo/unpaired cleanly with NO false "已保存的主无法使用" error.
+    let restarted = DesktopAppState::startup_with(Some(store), Ok(key_store));
+    assert!(restarted.is_demo_mode);
+    assert!(
+        restarted.notice.is_none(),
+        "clean restart after unpair must not show an error notice: {:?}",
+        restarted.notice
+    );
+}
+
+/// Regression (#383 round-3 M3b): when startup fails on a broken saved profile (or an orphaned
+/// keychain entry exists without a valid profile), unpair_current_hub clears both paired-hub.json
+/// and the leftover key in live_keys so re-pairing the same hub is never deadlocked.
+#[test]
+fn startup_failure_and_orphaned_key_unpair_and_repair_without_deadlock() {
+    use ut_client::app_state::DesktopAppState;
+    use ut_client::profile_store::PairedProfileStore;
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    let dir = tempfile::TempDir::new().expect("dir");
+    let store = PairedProfileStore::new(dir.path());
+    let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+    let hub_kp = StaticKeypair::generate().expect("hub key");
+    let hub_id = derive_hub_id(hub_kp.public_key());
+    let secret1 = "repair-invite-secret-01";
+    let secret2 = "repair-invite-secret-02";
+    let r = rt.block_on(responder_with(
+        hub_kp.clone(),
+        None,
+        move |f| {
+            f.active_invites.insert(
+                secret1.to_owned(),
+                ut_protocol::api::types::DeviceRole::Client,
+            );
+            f.active_invites.insert(
+                secret2.to_owned(),
+                ut_protocol::api::types::DeviceRole::Client,
+            );
+        },
+        vec![],
+    ));
+    let pub_b64 = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(hub_kp.public_key())
+    };
+    let make_link = |secret: &str| {
+        let mut link = url::Url::parse("untread://pair").expect("url");
+        link.query_pairs_mut()
+            .append_pair("hub", &hub_id.0)
+            .append_pair("relay", &format!("ws://{}/v1/api", r.addr))
+            .append_pair("pub", &pub_b64);
+        format!("{link}#{secret}")
+    };
+
+    // Case 1: broken saved profile (missing device_id) while keychain already holds a key for hub_id.
+    let _ = key_store.generate_and_store(&hub_id).expect("seed key");
+    store
+        .save(&HubProfile {
+            hub_id: hub_id.clone(),
+            label: "broken".into(),
+            kind: HubProfileKind::LocalSelfHosted,
+            endpoint: HubEndpoint::Relay {
+                url: format!("ws://{}/v1/api", r.addr),
+                hub_static_pub: *hub_kp.public_key(),
+            },
+            device_id: None,
+        })
+        .expect("save broken profile");
+
+    let mut app = DesktopAppState::startup_with(Some(store.clone()), Ok(key_store.clone()));
+    assert!(app.is_demo_mode, "broken saved profile falls back to demo");
+    assert!(app.reconnector.is_none());
+    assert!(app.has_pending_unpair_cleanup());
+    assert!(
+        app.notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("已保存的主无法使用")
+    );
+
+    // Unpair clears BOTH paired-hub.json AND the stale key in live_keys -> re-pairing succeeds!
+    app.unpair_current_hub();
+    assert!(!dir.path().join("paired-hub.json").exists());
+    assert!(matches!(
+        key_store.load(&hub_id),
+        Err(ut_client::keystore::KeystoreError::KeyNotFound)
+    ));
+
+    app.set_pairing_link_input(make_link(secret1));
+    assert!(app.submit_pairing_link(), "{:?}", app.notice);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !(!app.is_demo_mode && app.session.connection.state().is_connected()) {
+        assert!(
+            Instant::now() < deadline,
+            "re-pair after broken startup should connect: notice={:?} state={:?}",
+            app.notice,
+            app.session.connection.state()
+        );
+        app.poll_events();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(app);
+
+    // Case 2: paired-hub.json deleted externally while key remains orphaned in keychain.
+    store.clear().expect("remove profile externally");
+    let mut app2 = DesktopAppState::startup_with(Some(store.clone()), Ok(key_store.clone()));
+    assert!(app2.is_demo_mode);
+    assert!(app2.notice.is_none());
+    // Attempting to pair hits KeyAlreadyExists, which arms pending unpair cleanup so unpair works.
+    app2.set_pairing_link_input(make_link(secret2));
+    assert!(app2.submit_pairing_link());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app2.is_pairing() {
+        assert!(Instant::now() < deadline);
+        app2.poll_events();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        app2.has_pending_unpair_cleanup(),
+        "KeyAlreadyExists must enable unpair cleanup for the colliding hub"
+    );
+    app2.unpair_current_hub();
+    assert!(matches!(
+        key_store.load(&hub_id),
+        Err(ut_client::keystore::KeystoreError::KeyNotFound)
+    ));
+    // Now re-pairing the same hub succeeds immediately!
+    app2.set_pairing_link_input(make_link(secret2));
+    assert!(app2.submit_pairing_link(), "{:?}", app2.notice);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !(!app2.is_demo_mode && app2.session.connection.state().is_connected()) {
+        assert!(
+            Instant::now() < deadline,
+            "re-pair after clearing orphaned key should connect: notice={:?} state={:?}",
+            app2.notice,
+            app2.session.connection.state()
+        );
+        app2.poll_events();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Regression (#383 round-3 M3c): when the OS keychain errors/is unavailable, startup falls back
+/// cleanly to unpaired/demo, pairing a real link reports the real keychain error (never "未注册该演示端点"),
+/// and unpair still deletes any saved paired-hub.json.
+#[test]
+fn keychain_error_falls_back_cleanly_and_never_reports_false_demo_endpoint_error() {
+    use ut_client::app_state::DesktopAppState;
+    use ut_client::keystore::KeystoreError;
+    use ut_client::profile_store::PairedProfileStore;
+
+    let dir = tempfile::TempDir::new().expect("dir");
+    let store = PairedProfileStore::new(dir.path());
+    let hub_kp = StaticKeypair::generate().expect("hub key");
+    let hub_id = derive_hub_id(hub_kp.public_key());
+    let pub_b64 = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(hub_kp.public_key())
+    };
+    let mut link = url::Url::parse("untread://pair").expect("url");
+    link.query_pairs_mut()
+        .append_pair("hub", &hub_id.0)
+        .append_pair("relay", "wss://relay.example.invalid/v1/api")
+        .append_pair("pub", &pub_b64);
+    let real_link = format!("{link}#secret-01");
+
+    // Unpaired + keychain unavailable: falls back cleanly to demo with no startup error.
+    let mut app =
+        DesktopAppState::startup_with(Some(store.clone()), Err(KeystoreError::UnavailableBackend));
+    assert!(app.is_demo_mode);
+    assert!(app.reconnector.is_none());
+    assert!(app.notice.is_none());
+
+    // Pasting a real hub link reports the real keychain failure, never a demo endpoint error.
+    app.set_pairing_link_input(real_link);
+    assert!(!app.submit_pairing_link());
+    let notice = app.notice.as_deref().unwrap_or("");
+    assert!(
+        notice.contains("系统钥匙串不可用"),
+        "expected real keychain error, got: {notice}"
+    );
+    assert!(
+        !notice.contains("未注册该演示端点"),
+        "must not mask keychain failure as demo endpoint error: {notice}"
+    );
+    drop(app);
+
+    // Saved profile + keychain error: falls back to demo with real error, and unpair clears profile.
+    store
+        .save(&HubProfile {
+            hub_id: hub_id.clone(),
+            label: "saved".into(),
+            kind: HubProfileKind::LocalSelfHosted,
+            endpoint: HubEndpoint::Relay {
+                url: "wss://relay.example.invalid/v1/api".into(),
+                hub_static_pub: *hub_kp.public_key(),
+            },
+            device_id: Some(DeviceId::from(DEVICE)),
+        })
+        .expect("save");
+    let mut app2 = DesktopAppState::startup_with(
+        Some(store.clone()),
+        Err(KeystoreError::Keyring("keychain locked".into())),
+    );
+    assert!(app2.is_demo_mode);
+    assert!(app2.reconnector.is_none());
+    assert!(
+        app2.notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("keychain locked"),
+        "expected keychain error detail in notice: {:?}",
+        app2.notice
+    );
+    app2.unpair_current_hub();
+    assert!(!dir.path().join("paired-hub.json").exists());
+    assert!(store.load().is_none());
 }

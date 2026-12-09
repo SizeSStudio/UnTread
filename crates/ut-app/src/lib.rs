@@ -19,6 +19,42 @@ static DISABLE_OS_BROWSER_SPAWN: AtomicBool = AtomicBool::new(false);
 static HOTKEY_FOCUS_GEN: AtomicU64 = AtomicU64::new(0);
 static HOTKEY_WAKERS: Mutex<Vec<Waker>> = Mutex::new(Vec::new());
 
+/// Explicit profile directory and keychain backend injected into [`App`] / [`DemoControlsApp`]
+/// during tests so tests never touch the host's real profile path or real OS keychain.
+pub struct StartupBackend {
+    pub profile_store: Option<ut_client::profile_store::PairedProfileStore>,
+    pub keystore: Result<ut_client::keystore::DeviceKeyStore, ut_client::keystore::KeystoreError>,
+}
+
+type StartupProvider = Box<dyn Fn() -> StartupBackend + Send + Sync>;
+static STARTUP_PROVIDER: Mutex<Option<StartupProvider>> = Mutex::new(None);
+
+/// Installs an isolated startup provider (TempDir profile store + in-memory keychain) for UI tests.
+pub fn set_startup_provider_for_tests<F>(provider: F)
+where
+    F: Fn() -> StartupBackend + Send + Sync + 'static,
+{
+    let mut guard = STARTUP_PROVIDER.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(Box::new(provider));
+}
+
+/// Clears any startup provider previously installed by [`set_startup_provider_for_tests`].
+pub fn clear_startup_provider_for_tests() {
+    let mut guard = STARTUP_PROVIDER.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = None;
+}
+
+pub(crate) fn create_startup_state() -> ut_client::app_state::DesktopAppState {
+    let backend = {
+        let guard = STARTUP_PROVIDER.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|provider| provider())
+    };
+    match backend {
+        Some(b) => ut_client::app_state::DesktopAppState::startup_with(b.profile_store, b.keystore),
+        None => ut_client::app_state::DesktopAppState::startup(),
+    }
+}
+
 /// Disables launching the external OS browser process during automated `Headless` UI tests.
 pub fn disable_os_browser_spawn_for_tests() {
     DISABLE_OS_BROWSER_SPAWN.store(true, Ordering::Relaxed);

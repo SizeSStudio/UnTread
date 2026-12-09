@@ -10,6 +10,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Activated automatically in test builds (dev-dependencies) so tests can never open the
+# host's real OS keychain or read the real desktop profile directory.
+test-guard = []
+
 [dependencies]
 ut-protocol = { workspace = true, features = ["peer-ws"] }
 pulldown-cmark.workspace = true
@@ -43,6 +48,7 @@ dbus-secret-service-keyring-store = { version = "=1.1.0", features = ["crypto-ru
 global-hotkey = "=0.11.0"
 
 [dev-dependencies]
+ut-client = { path = ".", features = ["test-guard"] }
 # s1_wiring_e2e starts the real ut-relay / ut-hub / ut-node binaries (same pinned tokio, test-only features).
 tokio = { version = "=1.54.1", features = ["process", "io-util", "macros", "rt-multi-thread"] }
 # s1_wiring_e2e seeds a project row into the test hub's database (no ProjectAdd yet); already locked (ut-hub).

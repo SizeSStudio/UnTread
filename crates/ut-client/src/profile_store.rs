@@ -21,7 +21,15 @@ impl PairedProfileStore {
     }
 
     /// `UT_DESKTOP_HOME`, else the platform's per-user app data dir. `None` without a home.
+    ///
+    /// Panics in test builds (`cfg(test)` or feature `test-guard`) so tests can never touch the
+    /// host's real desktop profile directory.
     pub fn default_dir() -> Option<PathBuf> {
+        if cfg!(any(test, feature = "test-guard")) {
+            panic!(
+                "tests must never read the real desktop profile dir; inject PairedProfileStore::new(tempdir.path())"
+            );
+        }
         if let Some(d) = std::env::var_os("UT_DESKTOP_HOME") {
             return Some(PathBuf::from(d));
         }
@@ -55,9 +63,14 @@ impl PairedProfileStore {
         serde_json::from_slice(&raw).ok()
     }
 
-    /// Saves `profile` (owner-only file, written to a temp file and renamed).
+    /// Saves `profile` (owner-only directory and file, written to a temp file and renamed).
     pub fn save(&self, profile: &HubProfile) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&self.dir, std::fs::Permissions::from_mode(0o700))?;
+        }
         let body = serde_json::to_vec_pretty(profile).map_err(std::io::Error::other)?;
         let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
         tmp.write_all(&body)?;
@@ -103,6 +116,8 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(dir.path()).unwrap().permissions().mode();
+            assert_eq!(dir_mode & 0o077, 0, "profile dir must be owner-only (0700)");
             let mode = std::fs::metadata(dir.path().join(FILE))
                 .unwrap()
                 .permissions()
@@ -111,5 +126,11 @@ mod tests {
         }
         s.clear().unwrap();
         assert!(s.load().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "real desktop profile dir")]
+    fn default_dir_is_blocked_in_test_builds() {
+        let _ = PairedProfileStore::default_dir();
     }
 }

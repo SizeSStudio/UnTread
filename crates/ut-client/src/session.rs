@@ -274,6 +274,7 @@ pub struct ClientSession<T: HubTransport = FakeHubTransport> {
     last_write_outcomes: Vec<WriteOutcome>,
     last_api_error: Option<ApiError>,
     cache_store: Option<HubCacheStore>,
+    bootstrapped_since_poll: bool,
 }
 
 impl ClientSession<FakeHubTransport> {
@@ -347,6 +348,7 @@ impl<T: HubTransport> ClientSession<T> {
             last_write_outcomes: Vec::new(),
             last_api_error: None,
             cache_store,
+            bootstrapped_since_poll: false,
         }
     }
 
@@ -387,9 +389,17 @@ impl<T: HubTransport> ClientSession<T> {
         self.ensure_not_terminal()?;
         let id = self.connection.alloc_request_id();
         self.pending_queries.insert(id, query.clone());
-        self.send_frames(vec![ClientFrame::Query { id, query }])?;
+        if let Err(err) = self.send_frames(vec![ClientFrame::Query { id, query }]) {
+            self.pending_queries.remove(&id);
+            return Err(err);
+        }
         let _ = self.drive_to_idle()?;
         Ok(())
+    }
+
+    /// Returns `true` once after a `Bootstrap` frame has been applied to `self.store`.
+    pub fn take_bootstrapped(&mut self) -> bool {
+        std::mem::replace(&mut self.bootstrapped_since_poll, false)
     }
 
     /// Loads timeline items for `lane` into `store.items_by_lane`.
@@ -515,8 +525,11 @@ impl<T: HubTransport> ClientSession<T> {
     /// and write queue, and transmitting any resulting outbound frames.
     pub fn poll_events(&mut self) -> Result<usize, SessionError> {
         let frames = self.transport.poll().map_err(SessionError::Transport)?;
-        if self.transport.take_resumed() {
-            self.on_resumed()?;
+        if self.transport.take_resumed()
+            && let Err(err) = self.on_resumed()
+        {
+            self.transport.close();
+            return Err(err);
         }
         let count = frames.len();
         let mut should_persist = false;
@@ -620,8 +633,9 @@ impl<T: HubTransport> ClientSession<T> {
         Ok(())
     }
 
-    /// In-flight writes back to `Pending` (same `ClientOpId`), in-flight blob chunks failed.
+    /// In-flight writes back to `Pending` (same `ClientOpId`), in-flight queries and blob chunks cleared.
     fn revert_in_flight(&mut self, reason: &str) {
+        self.pending_queries.clear();
         for (req_id, _) in self.pending_blob_puts.drain() {
             self.blob_put_outcomes.push(BlobPutOutcome::Failed {
                 req_id,
@@ -718,6 +732,7 @@ impl<T: HubTransport> ClientSession<T> {
                     }
                     self.write_queue.on_seq_advanced(self.store.last_seq);
                     self.prune_terminal_entity_failures();
+                    self.bootstrapped_since_poll = true;
                 }
                 ConnectionEvent::Reply { id, reply } => {
                     if let Some(query) = self.pending_queries.remove(&id) {
@@ -1417,6 +1432,41 @@ mod tests {
         assert!(
             !cache.cache_path(&hub_id).expect("path").exists(),
             "explicit persist_cache() must be a no-op in Refused terminal state"
+        );
+    }
+
+    #[test]
+    fn failed_query_and_disconnect_do_not_leak_pending_queries() {
+        let mut offline = ClientSession::new(
+            HubProfile {
+                hub_id: HubId::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                label: "offline".into(),
+                kind: crate::HubProfileKind::LocalSelfHosted,
+                endpoint: HubEndpoint::Loopback {
+                    url: "ws://127.0.0.1:1/v1/api".into(),
+                },
+                device_id: Some(DeviceId::from("dev-1")),
+            },
+            default_desktop_version(),
+            crate::hub_link::DesktopTransport::Offline,
+            None,
+        );
+        assert!(offline.load_thread(LaneId::from("console:main")).is_err());
+        assert!(
+            offline.pending_queries.is_empty(),
+            "failed send must roll back pending_queries"
+        );
+
+        let mut live = ClientSession::demo_fake();
+        live.connect_and_bootstrap().expect("connect");
+        live.transport.set_deferred(true);
+        live.load_thread(LaneId::from("console:main"))
+            .expect("enqueue query");
+        assert_eq!(live.pending_queries.len(), 1);
+        live.on_disconnected("drop");
+        assert!(
+            live.pending_queries.is_empty(),
+            "disconnect must clear pending_queries"
         );
     }
 }

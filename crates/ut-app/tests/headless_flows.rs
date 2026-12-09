@@ -1,5 +1,8 @@
 //! Headless UI flows for the v0.30 desktop workbench via `nsh_testing::Headless` (12 §5.1, §5.3).
 
+use std::ops::{Deref, DerefMut};
+use std::sync::Mutex;
+
 use nsh_core::{
     Command, PasteEvent, PastedFile,
     desktop::{DesktopCommand, WindowRequest},
@@ -7,29 +10,95 @@ use nsh_core::{
 };
 use nsh_engine::{EngineConfig, Environment, Points, Root, Size};
 use nsh_testing::Headless;
+use ut_client::keystore::{DeviceKeyStore, KeystoreError};
+use ut_client::platform::KeystoreBackend;
+use ut_client::profile_store::PairedProfileStore;
 
-fn start_desktop() -> Headless {
-    ut_app::disable_os_browser_spawn_for_tests();
-    let cfg = EngineConfig {
-        viewport: Size::new(Points(1360.0), Points(840.0)),
-        ..EngineConfig::new(Root::of::<ut_app::App>())
-    };
-    let mut app = Headless::start(cfg).expect("headless engine should start");
-    app.wait_for("港口排班助手")
-        .expect("initial workbench sidebar should render projects");
-    app
+static STARTUP_LOCK: Mutex<()> = Mutex::new(());
+
+struct TestDesktop {
+    _dir: tempfile::TempDir,
+    app: Headless,
 }
 
-fn start_desktop_with_demo_controls() -> Headless {
+impl Deref for TestDesktop {
+    type Target = Headless;
+
+    fn deref(&self) -> &Self::Target {
+        &self.app
+    }
+}
+
+impl DerefMut for TestDesktop {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.app
+    }
+}
+
+fn start_desktop_with_backend(
+    root: Root,
+    environment: Environment,
+    dir: tempfile::TempDir,
+    keystore: Result<DeviceKeyStore, KeystoreError>,
+) -> TestDesktop {
+    let _guard = STARTUP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     ut_app::disable_os_browser_spawn_for_tests();
+    let slot = Mutex::new(Some(ut_app::StartupBackend {
+        profile_store: Some(PairedProfileStore::new(dir.path())),
+        keystore,
+    }));
+    ut_app::set_startup_provider_for_tests(move || {
+        slot.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .expect("test startup provider must be consumed once per Headless::start")
+    });
     let cfg = EngineConfig {
         viewport: Size::new(Points(1360.0), Points(840.0)),
-        ..EngineConfig::new(Root::of::<ut_app::DemoControlsApp>())
+        environment,
+        ..EngineConfig::new(root)
     };
     let mut app = Headless::start(cfg).expect("headless engine should start");
     app.wait_for("港口排班助手")
         .expect("initial workbench sidebar should render projects");
-    app
+    ut_app::clear_startup_provider_for_tests();
+    TestDesktop { _dir: dir, app }
+}
+
+fn start_desktop() -> TestDesktop {
+    let dir = tempfile::TempDir::new().expect("temp profile dir");
+    let keystore = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain);
+    start_desktop_with_backend(
+        Root::of::<ut_app::App>(),
+        Environment::default(),
+        dir,
+        keystore,
+    )
+}
+
+fn start_desktop_on_os(os: Os) -> TestDesktop {
+    let dir = tempfile::TempDir::new().expect("temp profile dir");
+    let keystore = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain);
+    start_desktop_with_backend(
+        Root::of::<ut_app::App>(),
+        Environment {
+            os,
+            ..Environment::default()
+        },
+        dir,
+        keystore,
+    )
+}
+
+fn start_desktop_with_demo_controls() -> TestDesktop {
+    let dir = tempfile::TempDir::new().expect("temp profile dir");
+    let keystore = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain);
+    start_desktop_with_backend(
+        Root::of::<ut_app::DemoControlsApp>(),
+        Environment::default(),
+        dir,
+        keystore,
+    )
 }
 
 #[test]
@@ -152,16 +221,7 @@ fn composer_ime_composing_and_screenshot_paste_work() -> Result<(), String> {
 
 #[test]
 fn desktop_tray_shows_live_waiting_count_from_fake_hub() -> Result<(), String> {
-    let cfg = EngineConfig {
-        viewport: Size::new(Points(1360.0), Points(840.0)),
-        environment: Environment {
-            os: Os::MacOs,
-            ..Environment::default()
-        },
-        ..EngineConfig::new(Root::of::<ut_app::App>())
-    };
-    let mut app = Headless::start(cfg).expect("headless engine should start");
-    app.wait_for("港口排班助手")?;
+    let app = start_desktop_on_os(Os::MacOs);
 
     let tray_cmd = app.screen().commands().iter().rev().find_map(|(_, cmd)| {
         if let Command::Desktop(desktop_cmd) = cmd
@@ -475,16 +535,7 @@ fn pairing_screen_surfaces_g5_wrong_hub_refusal_without_silent_fallback() -> Res
 
 #[test]
 fn pairing_screen_revokes_device_and_tray_menu_shows_seat_and_quick_jumps() -> Result<(), String> {
-    let cfg = EngineConfig {
-        viewport: Size::new(Points(1360.0), Points(840.0)),
-        environment: Environment {
-            os: Os::MacOs,
-            ..Environment::default()
-        },
-        ..EngineConfig::new(Root::of::<ut_app::App>())
-    };
-    let mut app = Headless::start(cfg).expect("headless engine should start");
-    app.wait_for("港口排班助手")?;
+    let mut app = start_desktop_on_os(Os::MacOs);
 
     // Verify enhanced tray menu carries waiting count, seat summary, and quick jumps.
     let tray = app
@@ -530,5 +581,25 @@ fn pairing_screen_revokes_device_and_tray_menu_shows_seat_and_quick_jumps() -> R
     // Revoke a paired device from the Pairing screen.
     app.press("id:device-remove-node-vps-fallback")?;
     app.wait_for("text:/已移除并吊销该设备/")?;
+    Ok(())
+}
+
+#[test]
+#[should_panic(expected = "real desktop profile dir")]
+fn test_build_guard_blocks_default_startup_from_touching_host_profile_or_keychain() {
+    let _ = ut_client::app_state::DesktopAppState::startup();
+}
+
+#[test]
+fn startup_with_keychain_error_falls_back_cleanly_to_demo_ui() -> Result<(), String> {
+    let dir = tempfile::TempDir::new().expect("temp profile dir");
+    let mut app = start_desktop_with_backend(
+        Root::of::<ut_app::App>(),
+        Environment::default(),
+        dir,
+        Err(KeystoreError::UnavailableBackend),
+    );
+    app.press("id:nav-pairing")?;
+    app.wait_for("id:pairing-demo-banner")?;
     Ok(())
 }

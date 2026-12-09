@@ -164,7 +164,14 @@ impl DeviceKeyStore {
     /// Opens the platform's native OS keychain store (macOS Keychain / Windows DPAPI / Linux Secret Service).
     ///
     /// Strictly refuses to fall back to plaintext disk storage.
+    /// Panics in test builds (`cfg(test)` or feature `test-guard`) so tests can never touch the
+    /// host's real OS keychain.
     pub fn open_native() -> Result<Self, KeystoreError> {
+        if cfg!(any(test, feature = "test-guard")) {
+            panic!(
+                "tests must never open the real OS keychain; inject DeviceKeyStore::new_mock(...)"
+            );
+        }
         #[cfg(target_os = "macos")]
         {
             let store = apple_native_keyring_store::keychain::Store::new()
@@ -331,6 +338,12 @@ mod tests {
             DeviceKeyStore::new_mock(KeystoreBackend::PlaintextOrUnavailable),
             Err(KeystoreError::UnavailableBackend)
         ));
+    }
+
+    #[test]
+    #[should_panic(expected = "real OS keychain")]
+    fn open_native_is_blocked_in_test_builds() {
+        let _ = DeviceKeyStore::open_native();
     }
 
     #[test]
