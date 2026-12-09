@@ -79,11 +79,13 @@ impl Boot {
         // The one registry of the process: `UntreadMcp` scrubs tool output with it (bin/ut_hub.rs).
         let registry = Arc::new(SecretRegistry::new());
         secrets.register(&registry);
-        // The relay token has no fixed prefix either: only masked if registered.
+        // The relay token has no fixed prefix either: only masked if registered. The relay uses the
+        // file's first line (`api::relay::RelayConfig::from_file`), so register line by line: the
+        // whole multi-line file would never match the token that is actually sent (#378 round 2).
         if let Ok(t) = std::fs::read_to_string(home.relay_token()) {
             let t = zeroize::Zeroizing::new(t);
-            if !t.trim().is_empty() {
-                registry.register(t.trim());
+            for line in t.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                registry.register(line);
             }
         }
         if !secrets.skipped_lines().is_empty() {

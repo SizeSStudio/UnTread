@@ -2448,6 +2448,25 @@ async fn secrets_env_values_are_scrubbed_from_tool_results() {
     assert!(text.contains(REDACTED_MASK), "{text}");
 }
 
+/// #378 round 2: a multi-line `relay.token` — the relay sends the first line, so that line (not the
+/// whole file) must be what the registry masks.
+#[cfg(unix)]
+#[test]
+fn a_multi_line_relay_token_is_masked_by_its_first_line() {
+    use std::os::unix::fs::PermissionsExt;
+    const RELAY: &str = "fake-relay-token-first-line-0123";
+    let home_dir = TempDir::new().unwrap();
+    let home = crate::home::UtHome::new(home_dir.path());
+    std::fs::create_dir_all(home.config_dir()).unwrap();
+    std::fs::write(home.secrets_env(), "FEISHU_APP_ID=cli_fake_app\n").unwrap();
+    std::fs::set_permissions(home.secrets_env(), std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(home.relay_token(), format!("{RELAY}\n# rotated 2026-12\n")).unwrap();
+    let boot = crate::boot::Boot::load(&home).unwrap();
+    let out = boot.registry.redact(&format!("token={RELAY};"));
+    assert!(!out.contains(RELAY), "{out}");
+    assert!(out.contains(REDACTED_MASK), "{out}");
+}
+
 /// Review #1 regression + #17: `messages_search` per source. Only owner in DM/client sees DMs and
 /// unregistered chats; everyone else only registered project chats.
 #[tokio::test]
