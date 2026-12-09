@@ -6,6 +6,14 @@
 //!
 //! 写入防线：每条带 [`Fence`]。主只认当前 `epoch`（席位 lane）和当前 `attempt`
 //! （每条 lane 的 session 代数），旧的晚到直接丢（`TaskLifecycle`，seat-state-machine.md）。
+//!
+//! 丢帧补法（中继续接、主链路重注册都会两头丢在途帧，`relay_deploy` 模块文档）：
+//! ① 主对没回执的 [`NodeCommand`] 原样重发；节点收到见过的命令 id：已有结果的立刻回已存的
+//! [`CommandResult`]，还在跑的不重跑、跑完照常回。已存回执至少保留一个可配置下限（默认最近 1024 条
+//! 或 10 分钟，取大者），清掉之后重发会重跑。② 节点 → 主的 `Event` 由主带每个 run 的 `last_event_seq`
+//! （主已收到的最后一个 `seq`）在 `HeartbeatAck` / `Welcome` 里告诉节点，节点从它之后补发
+//! （字段由 hub-core #368 加，同名）。③ `StaleReport`、`ProjectFile`、`Version`、`Probes` 没有回执，
+//! 重连后节点重发最新一份即可（幂等覆盖）；`McpCall` 丢了由桥超时后 agent 重试，主按 `call_id` 幂等。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
