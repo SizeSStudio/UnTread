@@ -72,12 +72,17 @@ pub fn hub_only(role: RoleName) -> bool {
     matches!(role, RoleName::LensRead | RoleName::Dream)
 }
 
+/// ※ D22 default model for light roles.
+pub const LIGHT_DEFAULT_MODEL: &str = "claude-haiku-5-5";
+
 fn fixed(agent: &str) -> AgentChoice {
     AgentChoice::Fixed(AgentId::from(agent))
 }
 
-/// README「角色默认」. Light roles default to `pi` with the agent's own model until §2.3 picks one.
+/// README「角色默认」. D22: light roles default to Claude Haiku through the Claude adapter, the one
+/// agent that really closes its native tools; §2.3's bake-off may pick another model later.
 pub fn default_binding(role: RoleName) -> RoleBinding {
+    let mut model = None;
     let (agent, node) = match role {
         RoleName::Main | RoleName::Patrol => (fixed("agy"), NodeKeyword::Seat),
         RoleName::Fallback => (fixed("claude-agent-acp"), NodeKeyword::Seat),
@@ -88,13 +93,17 @@ pub fn default_binding(role: RoleName) -> RoleBinding {
             NodeKeyword::Seat,
         ),
         RoleName::Triage | RoleName::Draft | RoleName::CommitCheck | RoleName::Title => {
-            (fixed("pi"), NodeKeyword::Any)
+            model = Some(LIGHT_DEFAULT_MODEL.to_owned());
+            (fixed("claude-agent-acp"), NodeKeyword::Any)
         }
-        RoleName::LensRead | RoleName::Dream => (fixed("pi"), NodeKeyword::Hub),
+        RoleName::LensRead | RoleName::Dream => {
+            model = Some(LIGHT_DEFAULT_MODEL.to_owned());
+            (fixed("claude-agent-acp"), NodeKeyword::Hub)
+        }
     };
     RoleBinding {
         agent,
-        model: None,
+        model,
         node: Some(NodeSel::Keyword(node)),
         note: None,
     }

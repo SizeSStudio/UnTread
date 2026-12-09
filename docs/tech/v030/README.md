@@ -46,7 +46,7 @@ sqlite3 :memory: '.read docs/tech/v030/schema.sql'
 | `fallback` | `claude-agent-acp` | `seat` | 最宽 |
 | `review` | `other_than_producer: [agy, claude-agent-acp]` | `seat` | 只读 |
 | `patrol` | `agy` | `seat` | 只读（读项目目录；状态页和草稿经 MCP 写回主）；`ut-project.yaml` 的 `roles.patrol` 只能选只读角色 |
-| `triage`、`draft`、`commit_check`、`title` | `pi` + magpie 上的便宜模型※（§2.3 比测后改） | `any` | 一次性调用，原生工具关 |
+| `triage`、`draft`、`commit_check`、`title` | `claude-agent-acp` + `claude-haiku-5-5`※（D22；§2.3 比测后可改） | `any` | 一次性调用，原生工具真关（`tools: []`、`strictMcpConfig`、`settingSources: []`）；改指 agy / pi 时带工具跑并标「原生工具未关」 |
 | `lens_read`、`dream` | 同上 | 固定 `hub`，写别的拒绝加载 | 一次性调用，原生工具关 |
 
 ## `ut-project.yaml` 要点

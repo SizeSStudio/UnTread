@@ -2246,12 +2246,28 @@ async fn light_runs_with_native_tools_on_are_marked() {
         .unwrap()
         .unwrap();
     assert!(view.native_tools_unrestricted);
-    // Roles view: defaults bind the light roles to pi, which can't close its tools.
+    // Roles view: D22 defaults bind the light roles to Claude, which closes its tools, so nothing is
+    // marked; rebinding one to agy marks it.
     let roles = r
         .store
         .read(|c| {
             crate::api::views::roles_view(c, &RoleTable::defaults()).map_err(StoreError::from)
         })
+        .await
+        .unwrap();
+    assert!(
+        roles.native_tools_open.is_empty(),
+        "{:?}",
+        roles.native_tools_open
+    );
+    let agy_triage = RoleTable {
+        file: crate::config::roles::parse_roles("version: 1\nroles:\n  triage: { agent: agy }\n")
+            .unwrap(),
+        snapshot_id: None,
+    };
+    let roles = r
+        .store
+        .read(move |c| crate::api::views::roles_view(c, &agy_triage).map_err(StoreError::from))
         .await
         .unwrap();
     assert!(roles.native_tools_open.contains(&RoleName::Triage));
