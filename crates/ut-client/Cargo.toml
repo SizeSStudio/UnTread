@@ -41,3 +41,9 @@ global-hotkey = "=0.11.0"
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus-secret-service-keyring-store = { version = "=1.1.0", features = ["crypto-rust"] }
 global-hotkey = "=0.11.0"
+
+[dev-dependencies]
+# s1_wiring_e2e starts the real ut-relay / ut-hub / ut-node binaries (same pinned tokio, test-only features).
+tokio = { version = "=1.54.1", features = ["process", "io-util", "macros", "rt-multi-thread"] }
+# s1_wiring_e2e seeds a project row into the test hub's database (no ProjectAdd yet); already locked (ut-hub).
+rusqlite = { version = "=0.43.0", features = ["bundled"] }

@@ -661,6 +661,152 @@ pub fn remove_worktree(worktree_path: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
+/// Node-owned parent of workdir-less lanes' cwds (`<cache_root>/scratch/<key>`).
+pub const SCRATCH_DIR: &str = "scratch";
+/// Lanes whose scratch dir goes away with them (one task / action each).
+const ONE_SHOT_PREFIXES: &[&str] = &["task:", "act:"];
+/// A one-shot lane's scratch dir left behind (node crashed before `Release`) is swept after this.
+const SCRATCH_STALE: Duration = Duration::from_secs(24 * 3600);
+
+fn scratch_key(lane: &str) -> String {
+    // 128 bits: lanes never share a dir by collision.
+    Sha256::digest(lane.as_bytes())[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// `path` as a real, private (0700) directory: created without following anything; an existing
+/// symlink or non-directory is refused, so a planted link can't redirect the agent's cwd.
+fn ensure_private_dir(path: &Path) -> Result<(), GitError> {
+    let refuse = || {
+        GitError::InvalidWorkdir(format!(
+            "{} is not a plain directory (symlink or file); refusing",
+            path.display()
+        ))
+    };
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => return Err(refuse()),
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut b = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            match b.create(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+            let m = std::fs::symlink_metadata(path)?;
+            if m.file_type().is_symlink() || !m.is_dir() {
+                return Err(refuse());
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// `true` when `path` is a workdir-less lane's scratch dir: not a project, no snapshots or HEAD
+/// reports for it.
+pub fn is_scratch_dir(cache_root: &Path, path: &Path) -> bool {
+    path.parent() == Some(cache_root.join(SCRATCH_DIR).as_path())
+}
+
+/// The cwd of a lane with no directory and no repo (the main chat, a thread outside any project):
+/// `<cache_root>/scratch/<key>`, private and symlink-checked. It is made its own (empty) git repo,
+/// so git discovery stops there and never climbs into a repo above it (a dotfiles repo holding
+/// `$HOME` or `~/.config`).
+fn lane_scratch_dir(cache_root: &Path, lane: &str) -> Result<PathBuf, GitError> {
+    std::fs::create_dir_all(cache_root)?;
+    let root = cache_root.join(SCRATCH_DIR);
+    ensure_private_dir(&root)?;
+    #[cfg(unix)]
+    {
+        // A cache root someone else owns (e.g. under a shared temp dir) could be swapped under us.
+        use std::os::unix::fs::MetadataExt;
+        let ours = std::fs::symlink_metadata(&root)?.uid();
+        let cache_meta = std::fs::symlink_metadata(cache_root)?;
+        if cache_meta.file_type().is_symlink() || cache_meta.uid() != ours {
+            return Err(GitError::InvalidWorkdir(format!(
+                "{} is a symlink or belongs to another user; refusing it as the node cache",
+                cache_root.display()
+            )));
+        }
+    }
+    let key = scratch_key(lane);
+    let dir = root.join(&key);
+    ensure_private_dir(&dir)?;
+    let git = dir.join(".git");
+    match std::fs::symlink_metadata(&git) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(GitError::InvalidWorkdir(format!(
+                "{} is not a plain directory; refusing",
+                git.display()
+            )));
+        }
+        Err(_) => {
+            git_cmd(&dir, &["init", "-q"], &[])?;
+        }
+    }
+    // Which lane a dir belongs to, for the sweep (kept outside the agent's cwd).
+    let _ = std::fs::write(root.join(format!("{key}.lane")), lane);
+    Ok(dir)
+}
+
+fn is_one_shot(lane: &str) -> bool {
+    ONE_SHOT_PREFIXES.iter().any(|p| lane.starts_with(p))
+}
+
+/// Removes a one-shot lane's scratch dir (called on `Release`); other lanes keep theirs.
+pub fn remove_lane_scratch_dir(cache_root: &Path, lane: &str) {
+    if !is_one_shot(lane) {
+        return;
+    }
+    let root = cache_root.join(SCRATCH_DIR);
+    let key = scratch_key(lane);
+    let dir = root.join(&key);
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    let _ = std::fs::remove_file(root.join(format!("{key}.lane")));
+}
+
+/// Startup sweep: one-shot lanes' scratch dirs untouched for [`SCRATCH_STALE`] (a crash skipped
+/// their `Release`).
+pub fn sweep_scratch_dirs(cache_root: &Path) {
+    let root = cache_root.join(SCRATCH_DIR);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let marker = e.path();
+        if marker.extension().and_then(|x| x.to_str()) != Some("lane") {
+            continue;
+        }
+        let Ok(lane) = std::fs::read_to_string(&marker) else {
+            continue;
+        };
+        let stale = std::fs::metadata(&marker)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= SCRATCH_STALE);
+        if stale {
+            remove_lane_scratch_dir(cache_root, lane.trim());
+        }
+    }
+}
+
 /// Resolve a [`WorkdirSpec`] into a concrete working directory, supporting local paths, worktrees
 /// (§4.6), and headless VPS remote clone/fetch (D19).
 pub fn prepare_workdir(
@@ -679,9 +825,12 @@ pub fn prepare_workdir(
 
     // Headless VPS takeover (D19): keep remote branches strictly under `refs/remotes/origin/*`
     // so `fetch --prune` NEVER prunes or conflicts with local `refs/heads/ut/*` worktree branches.
-    let remote = spec.remote.as_deref().ok_or_else(|| {
-        GitError::InvalidWorkdir("workdir has neither local `path` nor `remote`".into())
-    })?;
+    // No directory and no repo (the main chat, a thread outside any project): the agent still needs
+    // a cwd. Give the lane its own scratch dir under the node cache, its own empty repo so git never
+    // climbs into a repo above it.
+    let Some(remote) = spec.remote.as_deref() else {
+        return lane_scratch_dir(cache_root, lane);
+    };
     let mut h = Sha256::new();
     h.update(remote.as_bytes());
     let key: String = h.finalize()[..8]
@@ -878,8 +1027,102 @@ pub fn compute_git_diff(req: &DiffRequest) -> Result<DiffPayload, GitError> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     use tempfile::TempDir;
+
+    fn no_workdir() -> WorkdirSpec {
+        WorkdirSpec {
+            path: None,
+            remote: None,
+            branch: None,
+            worktree: false,
+        }
+    }
+
+    #[test]
+    fn a_lane_without_path_or_remote_gets_its_own_scratch_dir() {
+        let cache = TempDir::new().unwrap();
+        let a = prepare_workdir(&no_workdir(), cache.path(), "console:main").unwrap();
+        assert!(a.is_dir() && a.starts_with(cache.path().join(SCRATCH_DIR)));
+        assert!(is_scratch_dir(cache.path(), &a));
+        assert_eq!(
+            prepare_workdir(&no_workdir(), cache.path(), "console:main").unwrap(),
+            a
+        );
+        assert_ne!(
+            prepare_workdir(&no_workdir(), cache.path(), "th_other").unwrap(),
+            a
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+    }
+
+    /// Wiring ⑤ M4: the node cache inside a dotfiles repo (`$HOME` or `~/.config` under git) must
+    /// not make the scratch lane part of that repo: discovery stops at the scratch dir.
+    #[test]
+    fn scratch_dir_inside_a_repo_never_resolves_to_that_repo() {
+        let home = TempDir::new().unwrap();
+        init_repo(home.path());
+        git_cmd(
+            home.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/dotfiles.git",
+            ],
+            &[],
+        )
+        .unwrap();
+        let cache = home.path().join(".config/ut/node");
+        let dir = prepare_workdir(&no_workdir(), &cache, "console:main").unwrap();
+        let top = git_cmd(&dir, &["rev-parse", "--show-toplevel"], &[]).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(top.trim()).unwrap(),
+            std::fs::canonicalize(&dir).unwrap(),
+            "git resolves to the scratch dir itself"
+        );
+        assert!(git_cmd(&dir, &["remote", "get-url", "origin"], &[]).is_err());
+        // Nothing of the outer repo shows up from inside.
+        let status = git_cmd(&dir, &["status", "--porcelain"], &[]).unwrap();
+        assert!(!status.contains("app.txt"), "{status}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_symlink_is_refused_as_a_scratch_dir() {
+        let cache = TempDir::new().unwrap();
+        let elsewhere = TempDir::new().unwrap();
+        let root = cache.path().join(SCRATCH_DIR);
+        std::fs::create_dir_all(&root).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), root.join(scratch_key("console:main")))
+            .unwrap();
+        assert!(prepare_workdir(&no_workdir(), cache.path(), "console:main").is_err());
+        // The scratch root itself as a link is refused too.
+        let cache2 = TempDir::new().unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), cache2.path().join(SCRATCH_DIR)).unwrap();
+        assert!(prepare_workdir(&no_workdir(), cache2.path(), "console:main").is_err());
+    }
+
+    #[test]
+    fn one_shot_scratch_dirs_go_with_the_lane() {
+        let cache = TempDir::new().unwrap();
+        let task = prepare_workdir(&no_workdir(), cache.path(), "task:t1").unwrap();
+        let main = prepare_workdir(&no_workdir(), cache.path(), "console:main").unwrap();
+        remove_lane_scratch_dir(cache.path(), "task:t1");
+        remove_lane_scratch_dir(cache.path(), "console:main");
+        assert!(!task.exists(), "one-shot lane's dir removed");
+        assert!(main.exists(), "the main chat keeps its dir");
+        // The sweep leaves fresh dirs alone.
+        let again = prepare_workdir(&no_workdir(), cache.path(), "act:a1").unwrap();
+        sweep_scratch_dirs(cache.path());
+        assert!(again.exists());
+    }
 
     fn init_repo(dir: &Path) {
         git_cmd(dir, &["init", "-q"], &[]).unwrap();

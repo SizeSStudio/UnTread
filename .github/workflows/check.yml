@@ -61,7 +61,8 @@ jobs:
   rust:
     # v0.30 full-stack Rust workspace gate (docs/tech/12-rust-migration.md).
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # The job ran ~24.5 min with the cache save; the real-binary e2e tests (s1_wiring_e2e) add ~45 s.
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:

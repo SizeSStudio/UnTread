@@ -9,6 +9,9 @@
 //!   an empty directory is fine: everything is created on first start.
 //! - `UT_LOOPBACK`: loopback listen address, default `127.0.0.1:7840` (loopback only).
 //! - `UT_RELAY_URL`: relay base URL (`wss://…`); the token is read from `$UT_HOME/config/relay.token`.
+//! - `UT_HEARTBEAT_MS`, `UT_LEASE_MS`, `UT_SEAT_TAKEOVER_MS`: node heartbeat, node self-fence lease and
+//!   seat takeover (defaults 15 s / 45 s / 60 s, seat-state-machine.md). Must keep
+//!   heartbeat < lease < takeover (invariant S3), or the hub refuses to start.
 //! - `RUST_LOG`: log filter (default `info`). Logs go to stderr; secrets never reach them (tokens and keys
 //!   are redacted types, Feishu fields go through `feishu::redact`).
 
@@ -75,12 +78,11 @@ async fn main() -> ExitCode {
     if let Err(e) = lanes.ensure(LaneSpec::main()).await {
         return fail(format!("main lane: {e}"));
     }
-    let nodes = NodeHub::new(
-        store.clone(),
-        lanes.clone(),
-        roles.clone(),
-        NodeOptions::default(),
-    );
+    let node_opts = match node_options() {
+        Ok(o) => o,
+        Err(e) => return fail(e),
+    };
+    let nodes = NodeHub::new(store.clone(), lanes.clone(), roles.clone(), node_opts);
     let mut opts = ApiOptions::new(home.blobs());
     // Pairing links point at the relay when there is one, else at this machine's loopback entry.
     opts.invite_url = Some(
@@ -183,6 +185,44 @@ async fn main() -> ExitCode {
     drop(roles);
     drop(store);
     ExitCode::SUCCESS
+}
+
+/// [`NodeOptions`] with the timing overrides from the environment, checked against invariant S3.
+fn node_options() -> Result<NodeOptions, String> {
+    let ms = |name: &str| -> Result<Option<i64>, String> {
+        match std::env::var(name).ok().filter(|v| !v.is_empty()) {
+            None => Ok(None),
+            Some(v) => v
+                .parse::<i64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .map(Some)
+                .ok_or_else(|| format!("{name} must be a positive number of milliseconds")),
+        }
+    };
+    let mut o = NodeOptions::default();
+    if let Some(v) = ms("UT_HEARTBEAT_MS")? {
+        o.heartbeat_ms = u32::try_from(v).map_err(|_| "UT_HEARTBEAT_MS too large")?;
+    }
+    if let Some(v) = ms("UT_LEASE_MS")? {
+        o.lease_ms = u32::try_from(v).map_err(|_| "UT_LEASE_MS too large")?;
+    }
+    if let Some(v) = ms("UT_SEAT_TAKEOVER_MS")? {
+        o.seat.takeover_ms = v;
+    }
+    // The seat ticker must look at least once per heartbeat when heartbeats are shortened.
+    o.tick = o.tick.min(std::time::Duration::from_millis(
+        u64::from(o.heartbeat_ms).max(50),
+    ));
+    if !(i64::from(o.heartbeat_ms) < i64::from(o.lease_ms)
+        && i64::from(o.lease_ms) < o.seat.takeover_ms)
+    {
+        return Err(format!(
+            "need heartbeat ({}) < lease ({}) < seat takeover ({}) ms (seat-state-machine.md S3)",
+            o.heartbeat_ms, o.lease_ms, o.seat.takeover_ms
+        ));
+    }
+    Ok(o)
 }
 
 async fn shutdown_signal() {
