@@ -78,6 +78,14 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --workspace
+      # The real ut-deploy (throwaway key baked in at compile time) against stand-in systemctl / journalctl / curl, in
+      # temp dirs only: install.sh's real path unprivileged, then the root half (owners, flock, recover) under sudo.
+      - name: v0.30 deploy end to end (install.sh + real ut-deploy; root half under sudo)
+        run: |
+          set -euo pipefail
+          bash deploy/v030/test/build-test-deployer.sh "$RUNNER_TEMP/ut-e2e"
+          UT_E2E="$RUNNER_TEMP/ut-e2e" bash deploy/v030/test/install.test.sh
+          sudo env UT_E2E="$RUNNER_TEMP/ut-e2e" bash deploy/v030/test/root.test.sh
 
   rust-windows:
     # Verify Windows-only FFI (`ShellExecuteW`) and Windows platform bindings compile.

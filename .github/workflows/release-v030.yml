@@ -63,6 +63,9 @@ jobs:
           BINS: ${{ steps.bins.outputs.list }}
         run: |
           set -euo pipefail
+          # Tests bake a throwaway release key into ut-deploy through this variable (ut-deploy/src/key.rs); a release
+          # build must only ever bake deploy/v030/release-signing.pub.
+          if [ -n "${UT_DEPLOY_TEST_KEYS+x}" ]; then echo "::error::UT_DEPLOY_TEST_KEYS is set; refusing to build a release"; exit 1; fi
           args=(); for b in $BINS; do args+=(--bin "$b"); done
           cargo build --release --locked "${args[@]}"
       - name: stage

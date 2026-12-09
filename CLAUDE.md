@@ -30,7 +30,7 @@
 
 ## 底线
 
-- 仓库是公开的：不放任何实例数据，包括飞书 ID、主机名、tailnet 名、密钥、邮箱、个人资料。实例配置在服务器的 `/srv/sbot/config` 和 `secrets.env`，作者 Mac 上的在 `~/.config/sbot/`（S1 切换时改为 `/srv/ut/config`、`~/.config/ut/`）。
+- 仓库是公开的：不放任何实例数据，包括飞书 ID、主机名、tailnet 名、密钥、邮箱、个人资料。实例配置在服务器的 `/srv/sbot/config` 和 `secrets.env`，作者 Mac 上的在 `~/.config/sbot/`（S1 切换时改为 `UT_HOME` 即 `/srv/ut` 下的 `config/` 和 `secrets.env`、`~/.config/ut/`）。
 - 不自行放宽权限。权限、预算、auto 规则和改进机制本身（DESIGN §进2 的 D 级）不由 agent 提改动。用户亲自决定的放宽按他的话做，写进 DESIGN，PR 开头标出来，等他合并。
 - 密钥只写不读：不打印、不进日志、不进 agent 的上下文或环境变量，也不进事件流和工具调用记录。
 - 设备私钥不离开设备，服务器只存公钥。新入口、公网能力、设备权限默认关，由用户确认后才开。

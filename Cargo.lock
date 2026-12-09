@@ -5318,6 +5318,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ut-deploy"
+version = "0.30.0"
+dependencies = [
+ "ed25519-dalek",
+ "hex",
+ "libc",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "ut-hub"
 version = "0.30.0"
 dependencies = [
