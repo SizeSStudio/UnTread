@@ -118,6 +118,7 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
     }
 
     let hash = request_hash(&cmd);
+    let committed_cmd = cmd.clone();
     let api2 = api.clone();
     let res = api
         .store()
@@ -180,6 +181,7 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
     match res {
         Ok((ack, effects)) => {
             run_effects(api, effects).await;
+            api.hooks().after_commit(&committed_cmd);
             Reply::Written(ack)
         }
         Err(WErr::Api(e)) => Reply::Error(*e),

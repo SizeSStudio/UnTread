@@ -33,11 +33,12 @@
 | `roles.yaml` | 全部 | 12 §2.1 |
 | `people.yaml` | `owner.ids.feishu` | owner 在本应用下的 `open_id`（TS 同名）。不设：飞书消息只进分拣、不进任何 lane，卡片点击都不算 owner 的 |
 | `channels.yaml` | `feishu.mode` | `live`（默认）/ `shadow`：不连长连接、不收卡片回调、不发任何东西（切换演练用，12 §9.3.1） |
-| `jobs.yaml` | 每项 `every`/`at`/`weekday`/`day`/`do`/`lane`/`text`/`enabled` | TS 格式；每项变成一个 `job:<名>` 定时，按 `UT_TZ` 到点向 `lane`（默认主对话）投一条 `timer` 输入 |
+| `jobs.yaml` | 每项 `every`/`at`/`weekday`/`day`/`do`/`lane`/`text`/`enabled` | TS 格式；每项变成一个 `job:<名>` 定时，按时区（`UT_TZ` > `hub.yaml` 的 `tz` > 系统时区；VPS 的系统时区多半是 UTC，切换前在 `hub.yaml` 写上 `tz`）到点向 `lane`（默认主对话）投一条 `timer` 输入 |
 | `hub.yaml` ※ | 见下 | v0.30 新增，只放 Rust 主自己的旋钮；全部可省；**未知键拒绝启动**（防拼错）；`feishu.domain` 只许 `https://`（回环地址可 `http://`，给本地假网关），不许带用户信息、查询串、片段 |
 
 ```yaml
 # config/hub.yaml（虚构样例；全部可省）
+tz: Asia/Shanghai                # 定时与分拣用的时区；UT_TZ 优先；都没有用系统时区（启动日志会告警）
 feishu:
   domain: https://open.feishu.cn   # 测试指向本地假网关
   owner_dm_chat: oc_fake           # 知道时设：只有这个私聊进主对话
@@ -58,7 +59,7 @@ triage:
   enabled: true
   interval_s: 60
   batch: 50
-  tz_offset_min: 480
+  tz_offset_min: 480              # 省略 = 跟上面的 tz 走
   agent_timeout_s: 180
 lark_cli:
   bin: lark-cli

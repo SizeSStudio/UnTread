@@ -1343,6 +1343,8 @@ async fn lark_cli_that_never_reads_stdin_times_out() {
 pub(crate) struct FakePoster {
     pub posted: Mutex<Vec<serde_json::Value>>,
     pub updated: Mutex<Vec<(String, serde_json::Value)>>,
+    /// Card messages the owner deleted: updates on them fail as Feishu does.
+    pub gone: Mutex<std::collections::BTreeSet<String>>,
 }
 
 impl cards::CardPoster for FakePoster {
@@ -1366,6 +1368,13 @@ impl cards::CardPoster for FakePoster {
                 .lock()
                 .unwrap()
                 .push((msg_ref.to_owned(), card.clone()));
+            if self.gone.lock().unwrap().contains(msg_ref) {
+                return Err(crate::feishu::ApiCallError::Code {
+                    http: 400,
+                    code: 230_011,
+                    msg: "message recalled".into(),
+                });
+            }
             Ok(())
         })
     }
@@ -1697,7 +1706,7 @@ async fn api_outbox_retry_goes_through_the_outbox_rules() {
                         draft_version: v,
                         confirm_maybe_sent: None,
                     };
-                    Ok::<_, StoreError>(OutboxHooks.write_in_tx(tx, &ctx, &cmd))
+                    Ok::<_, StoreError>(OutboxHooks::default().write_in_tx(tx, &ctx, &cmd))
                 })
                 .await
                 .unwrap()
@@ -1758,7 +1767,7 @@ async fn api_outbox_retry_goes_through_the_outbox_rules() {
             let cmd = Command::ProjectPatrolNow {
                 project: ut_protocol::api::types::ProjectId("pj".into()),
             };
-            Ok::<_, StoreError>(OutboxHooks.write_in_tx(tx, &ctx, &cmd).is_none())
+            Ok::<_, StoreError>(OutboxHooks::default().write_in_tx(tx, &ctx, &cmd).is_none())
         })
         .await
         .unwrap();
@@ -4042,4 +4051,179 @@ outbound:
     tokio::time::timeout(std::time::Duration::from_millis(50), notified)
         .await
         .expect("record_sighting superseding another entry's glance card must wake card_signal()");
+}
+
+/// hub-boot #380 (Carbon MF-5 ③ / FU-4): a client's `ApprovalDecide` and `OutboxEdit` go through the same
+/// rules as card clicks, and after commit the hub's one outbox wakes its sender at once.
+#[tokio::test]
+async fn api_approval_decide_and_edit_wake_the_one_sender() {
+    use crate::api::{CommandHooks, WriteCtx};
+    use ut_protocol::api::types::{ApprovalId, ClientOpId, DeviceId, OutboxId};
+    use ut_protocol::api::{Command, Decision, ErrorCode, WriteResult};
+
+    let r = rig().await;
+    let hooks = OutboxHooks::new(r.outbox.clone());
+    let write = |op: &'static str, cmd: Command| {
+        let store = r.outbox.store().clone();
+        let hooks = hooks.clone();
+        async move {
+            let c = cmd.clone();
+            let h = hooks.clone();
+            let out = store
+                .write(move |tx| {
+                    let ctx = WriteCtx {
+                        device: DeviceId("dev_t".into()),
+                        client_op_id: ClientOpId(op.into()),
+                        surface: "android".into(),
+                    };
+                    Ok::<_, StoreError>(h.write_in_tx(tx, &ctx, &c).unwrap())
+                })
+                .await
+                .unwrap();
+            if out.is_ok() {
+                hooks.after_commit(&cmd);
+            }
+            out
+        }
+    };
+    let rec = r
+        .outbox
+        .enqueue(request(Identity::Owner, true, "客户端批"))
+        .await
+        .unwrap();
+    let ap = rec.approval_id.clone().unwrap();
+
+    // Edit on a stale version: conflict; on the current one: version 2, a new card.
+    let e = write(
+        "e1",
+        Command::OutboxEdit {
+            outbox: OutboxId(rec.outbox_id.clone()),
+            draft_version: 9,
+            text: "改过".into(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Conflict);
+    assert!(matches!(
+        write(
+            "e2",
+            Command::OutboxEdit {
+                outbox: OutboxId(rec.outbox_id.clone()),
+                draft_version: 1,
+                text: "改过".into(),
+            },
+        )
+        .await,
+        Ok(WriteResult::Done)
+    ));
+    let new_ap: String = r
+        .outbox
+        .store()
+        .read({
+            let id = rec.outbox_id.clone();
+            move |c| {
+                Ok::<_, StoreError>(c.query_row(
+                    "SELECT approval_id FROM outbox WHERE id = ?1",
+                    [&id],
+                    |r| r.get(0),
+                )?)
+            }
+        })
+        .await
+        .unwrap();
+    // The old card's version no longer counts.
+    let e = write(
+        "d1",
+        Command::ApprovalDecide {
+            approval: ApprovalId(ap),
+            draft_version: 1,
+            decision: Decision::Approve { text: None },
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Conflict);
+
+    let signal = r.outbox.sender_signal();
+    let woke = signal.notified();
+    assert!(matches!(
+        write(
+            "d2",
+            Command::ApprovalDecide {
+                approval: ApprovalId(new_ap),
+                draft_version: 2,
+                decision: Decision::Approve { text: None },
+            },
+        )
+        .await,
+        Ok(WriteResult::Done)
+    ));
+    tokio::time::timeout(std::time::Duration::from_secs(1), woke)
+        .await
+        .expect("the sender is woken after commit");
+    assert_eq!(status(&r.outbox, &rec.outbox_id), "approved");
+    assert_eq!(r.sender.pass().await.unwrap().sent, 1);
+}
+
+/// Carbon FU-2: the owner deleted a pending approval card: it is posted again (no client may be at hand).
+/// A deleted card of a decided approval is left alone after one try.
+#[tokio::test]
+async fn a_deleted_pending_card_is_posted_again() {
+    let r = rig().await;
+    let (poster, cards) = card_rig(&r);
+    let a = r
+        .outbox
+        .enqueue(request(Identity::Owner, true, "删了卡也要能批"))
+        .await
+        .unwrap();
+    assert_eq!(cards.sync().await.unwrap(), (1, 0));
+    poster.gone.lock().unwrap().insert("om_card_1".into());
+    // A restart forgets what was pushed, so the next sync touches the card and finds it gone.
+    let cards = cards::ApprovalCards::new(
+        r.outbox.clone(),
+        poster.clone(),
+        Some(OWNER.into()),
+        Some(r.sender.kicker()),
+    );
+    assert_eq!(cards.sync().await.unwrap(), (0, 0));
+    assert_eq!(cards.sync().await.unwrap(), (1, 0), "posted again");
+    assert_eq!(poster.posted.lock().unwrap().len(), 2);
+    let card_ref: Option<String> = r
+        .outbox
+        .store()
+        .read({
+            let ap = a.approval_id.clone().unwrap();
+            move |c| {
+                Ok::<_, StoreError>(c.query_row(
+                    "SELECT card_msg_ref FROM approvals WHERE id = ?1",
+                    [&ap],
+                    |r| r.get(0),
+                )?)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(card_ref.as_deref(), Some("om_card_2"));
+
+    // Decided, then its card deleted: one failed update, then quiet.
+    r.outbox
+        .decide(click(
+            a.approval_id.as_deref().unwrap(),
+            "k-del",
+            1,
+            approve(),
+        ))
+        .await
+        .unwrap();
+    poster.gone.lock().unwrap().insert("om_card_2".into());
+    cards.sync().await.unwrap();
+    let tries = poster.updated.lock().unwrap().len();
+    cards.sync().await.unwrap();
+    assert_eq!(poster.updated.lock().unwrap().len(), tries, "no retry loop");
+    assert_eq!(
+        poster.posted.lock().unwrap().len(),
+        2,
+        "not reposted once decided"
+    );
 }

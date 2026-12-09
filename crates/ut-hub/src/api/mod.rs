@@ -129,6 +129,10 @@ pub trait CommandHooks: Send + Sync + 'static {
     ) -> Option<Result<WriteResult, Box<ApiError>>> {
         None
     }
+
+    /// After a write committed (also a replayed one: its first wake-up may have died with the process).
+    /// Wake whatever acts on what was written; never fails.
+    fn after_commit(&self, _cmd: &Command) {}
 }
 
 #[derive(Debug, Default)]

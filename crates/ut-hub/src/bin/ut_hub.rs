@@ -114,6 +114,8 @@ async fn main() -> ExitCode {
         Ok(s) => s,
         Err(e) => return fail(format!("opening {}: {e}", home.db().display())),
     };
+    // One outbox (and, later, one locked agent-home) for the whole process: API hooks, MCP, sender, cards.
+    let core = boot.open(&store);
     let roles = match watch_roles(store.clone(), home.roles_yaml(), ROLES_POLL).await {
         Ok(r) => r,
         Err(e) => return fail(format!("loading roles: {e}")),
@@ -158,8 +160,8 @@ async fn main() -> ExitCode {
         opts,
     )
     .nodes(Arc::new(nodes.clone()))
-    // Outbox commands from clients (`OutboxRetry`) go through the outbox's own rules.
-    .hooks(Arc::new(ut_hub::outbox::OutboxHooks))
+    // Approvals and outbox commands from clients go through the hub's one outbox (and wake its sender).
+    .hooks(core.api_hooks())
     .build();
     nodes.attach(api.clone());
 
@@ -180,14 +182,14 @@ async fn main() -> ExitCode {
             Ok(m) => Arc::new(m),
             Err(e) => return fail(format!("agent-home {}: {e}", home.agent_home().display())),
         };
-    let mcp = ut_hub::mcp::UntreadMcp::new(
-        store.clone(),
-        ut_hub::mcp::TokenAuthority::new(store.clone(), signer),
-        roles.clone(),
-        Arc::new(ut_hub::outbox::Outbox::new(store.clone())),
-        secrets,
-    )
-    .with_memory(memory);
+    let mcp = boot
+        .mcp(
+            &core,
+            store.clone(),
+            roles.clone(),
+            ut_hub::mcp::TokenAuthority::new(store.clone(), signer),
+        )
+        .with_memory(memory);
     nodes.attach_mcp(mcp);
 
     let _seat = nodes.spawn_ticker();
@@ -206,7 +208,7 @@ async fn main() -> ExitCode {
         api: api.clone(),
         nodes: nodes.clone(),
     };
-    let _services = match boot.start(deps).await {
+    let _services = match boot.start(deps, &core).await {
         Ok(s) => s,
         Err(e) => return fail(e),
     };

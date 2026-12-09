@@ -36,6 +36,8 @@ struct Recorder {
     refuse: Mutex<Vec<String>>,
     /// Updates with this text never answer (a hung request).
     hang: Mutex<Vec<String>>,
+    /// The card was deleted: every update answers "gone".
+    gone: Mutex<bool>,
 }
 
 impl Recorder {
@@ -50,6 +52,7 @@ impl Recorder {
             errors: Mutex::new(errors),
             refuse: Mutex::new(refuse.iter().map(|s| (*s).to_owned()).collect()),
             hang: Mutex::new(vec![]),
+            gone: Mutex::new(false),
         })
     }
     fn calls(&self) -> Vec<Call> {
@@ -102,6 +105,13 @@ impl CardKitApi for Recorder {
             });
             if self.hang.lock().unwrap().iter().any(|h| h == content) {
                 std::future::pending::<()>().await;
+            }
+            if *self.gone.lock().unwrap() {
+                return Err(ApiCallError::Code {
+                    http: 400,
+                    code: 230_011,
+                    msg: "message recalled".into(),
+                });
             }
             let mut l = self.limit.lock().unwrap();
             if *l > 0 {
@@ -405,4 +415,33 @@ fn config_file_overrides_defaults() {
     let c = StreamConfig::from(StreamConfigFile::default());
     assert_eq!(c, StreamConfig::default());
     assert!(serde_yaml_ng::from_str::<StreamConfigFile>("min_interval: 3").is_err());
+}
+
+/// Carbon FU-2: the owner deleted the streaming card: the writer stops at the first "gone" answer instead
+/// of retrying for the whole final deadline, and makes no replace or close calls for it.
+#[tokio::test(start_paused = true)]
+async fn a_deleted_card_stops_the_stream_at_once() {
+    let api = Recorder::new(0);
+    *api.gone.lock().unwrap() = true;
+    let w = StreamWriter::start_titled(
+        api.clone(),
+        "card_fake_1".into(),
+        "om_x".into(),
+        None,
+        StreamConfig::default(),
+    );
+    w.push("half");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let t0 = Instant::now();
+    let stats = w.finish("FINAL").await;
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    let calls = api.calls();
+    assert_eq!(api.updates().len(), 1, "{calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|c| matches!(c, Call::Replace { .. } | Call::Close { .. })),
+        "{calls:?}"
+    );
+    assert!(!stats.final_delivered);
 }

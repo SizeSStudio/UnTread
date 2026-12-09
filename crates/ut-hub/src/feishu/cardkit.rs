@@ -427,6 +427,8 @@ struct Cursor {
     last_at: Option<Instant>,
     sent: Option<String>,
     stats: StreamStats,
+    /// The card was deleted: stop calling for it.
+    gone: bool,
 }
 
 impl Cursor {
@@ -448,6 +450,9 @@ async fn send_one(
 ) -> bool {
     if cur.sent.as_deref() == Some(text) {
         return true;
+    }
+    if cur.gone {
+        return false;
     }
     let mut attempt: u32 = 0;
     loop {
@@ -478,6 +483,12 @@ async fn send_one(
                 // Back towards the configured pace, a step per success.
                 cur.interval = (cur.interval / 2).max(cfg.min_interval);
                 return true;
+            }
+            Err(e) if e.is_gone() => {
+                warn!("cardkit card is gone (deleted?); stopping this stream");
+                cur.gone = true;
+                cur.stats.dropped += 1;
+                return false;
             }
             Err(e) => {
                 if is_rate_limited(&e) {
@@ -523,8 +534,12 @@ async fn writer(
         last_at: None,
         sent: None,
         stats: StreamStats::default(),
+        gone: false,
     };
     let final_text = loop {
+        if cur.gone {
+            break None;
+        }
         tokio::select! {
             biased;
             f = &mut finish => break f.ok(),
@@ -544,11 +559,11 @@ async fn writer(
         }
     };
     let mut closed_by_replace = false;
-    if let Some(t) = final_text {
+    if let Some(t) = final_text.filter(|_| !cur.gone) {
         let until = Instant::now() + cfg.final_deadline;
         if send_one(api.as_ref(), &card.id, &cfg, &mut cur, &t, Some(until)).await {
             cur.stats.final_delivered = true;
-        } else {
+        } else if !cur.gone {
             // The element update would not land: replace the whole card (non-streaming) with the final
             // text, so the reader is not left with a half answer.
             let seq = cur.next_seq();
@@ -566,7 +581,7 @@ async fn writer(
     // Closed on finish and on drop alike: a dropped writer must not leave the card "typing" forever.
     if closed_by_replace {
         cur.stats.closed = true;
-    } else {
+    } else if !cur.gone {
         let seq = cur.next_seq();
         match timed(CALL_TIMEOUT, api.close_streaming(&card.id, seq)).await {
             Ok(()) => cur.stats.closed = true,

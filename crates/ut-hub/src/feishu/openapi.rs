@@ -41,6 +41,16 @@ pub enum ApiCallError {
     Uncertain(String),
 }
 
+impl ApiCallError {
+    /// The message or card is gone (the owner deleted or recalled it): retrying cannot help.
+    /// ※ Codes from the Feishu docs (230011 message recalled, 231003 message deleted, 200740 card not
+    /// found) plus plain 404; to be confirmed on the real app (待真机).
+    pub fn is_gone(&self) -> bool {
+        matches!(self, Self::Code { http: 404, .. })
+            || matches!(self, Self::Code { code, .. } if [230_011, 231_003, 200_740].contains(code))
+    }
+}
+
 /// One page of a paged list call.
 #[derive(Debug, Clone)]
 pub struct Page<T> {

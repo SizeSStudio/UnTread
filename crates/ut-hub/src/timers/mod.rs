@@ -103,19 +103,34 @@ impl TimerClock {
     /// is often UTC, which would move every "09:00" job). The zone in effect is logged when the scheduler
     /// starts ([`Timers::spawn`]).
     pub fn from_env() -> Self {
-        let tz = match std::env::var("UT_TZ") {
-            Ok(name) if !name.trim().is_empty() => match TimeZone::get(name.trim()) {
-                Ok(tz) => tz,
-                Err(e) => {
-                    tracing::warn!(tz = name, error = %e, "UT_TZ not usable; using the system zone");
-                    TimeZone::system()
-                }
-            },
-            _ => {
-                tracing::warn!("UT_TZ not set; cron timers use the system zone");
-                TimeZone::system()
+        Self::from_env_or(None)
+    }
+
+    /// `UT_TZ`, else `configured` (`hub.yaml` `tz`), else the system zone. Never a silent UTC: an
+    /// unusable name falls back to the system zone with a warning, and the zone in effect is logged.
+    pub fn from_env_or(configured: Option<&str>) -> Self {
+        let pick = |what: &str, name: &str| match TimeZone::get(name.trim()) {
+            Ok(tz) => Some(tz),
+            Err(e) => {
+                tracing::warn!(tz = name, error = %e, "{what} is not a usable time zone; ignored");
+                None
             }
         };
+        let env = std::env::var("UT_TZ").ok().filter(|n| !n.trim().is_empty());
+        let tz = env
+            .as_deref()
+            .and_then(|n| pick("UT_TZ", n))
+            .or_else(|| {
+                configured
+                    .filter(|n| !n.trim().is_empty())
+                    .and_then(|n| pick("hub.yaml tz", n))
+            })
+            .unwrap_or_else(|| {
+                tracing::warn!(
+                    "neither UT_TZ nor hub.yaml tz set; cron timers use the system zone"
+                );
+                TimeZone::system()
+            });
         Self {
             tz,
             ..Self::default()
@@ -226,16 +241,20 @@ pub fn upsert_in_tx(
         }
     };
     let periodic = cron.is_some() || every.is_some();
-    let old: Option<(Option<String>, Option<i64>, i64, String)> = tx
-        .prepare_cached("SELECT cron, every_ms, due_at, status FROM timers WHERE id = ?1")?
+    // (cron, every_ms, due_at, status, failures)
+    type Row = (Option<String>, Option<i64>, i64, String, i64);
+    let old: Option<Row> = tx
+        .prepare_cached(
+            "SELECT cron, every_ms, due_at, status, failures FROM timers WHERE id = ?1",
+        )?
         .query_row([&spec.id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .optional()?;
     // (due_at, status, keep failure/retry state)
     let (due, status, keep) = match old {
         None => (due, "active".to_owned(), false),
-        Some((old_cron, old_every, old_due, old_status)) => {
+        Some((old_cron, old_every, old_due, old_status, failures)) => {
             let same = old_cron == cron && old_every == every;
             // Periodic: same cadence keeps its pending due (a finished cron restarts). Once: same time
             // keeps its state, `done` included.
@@ -244,7 +263,17 @@ pub fn upsert_in_tx(
             } else {
                 old_due == due
             };
-            if same && keep {
+            // A cron's pending due computed in another zone (the hub first ran without `UT_TZ` / `tz`)
+            // must not stay locked in: a future due that is not the cadence's next time in the current
+            // zone is recomputed. An overdue one still fires (catch-up), one in retry keeps its state.
+            let stale_zone = cron.is_some()
+                && spec.first_due.is_none()
+                && old_due > now
+                && old_due != due
+                && failures == 0;
+            if same && keep && stale_zone {
+                (due, old_status, false)
+            } else if same && keep {
                 (old_due, old_status, true)
             } else if old_status == "paused" {
                 (due, old_status, false)
