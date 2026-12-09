@@ -10,6 +10,7 @@
 //!
 //! Layout and key names: `docs/tech/v030/ut-home.md`.
 
+pub mod agent_home;
 pub mod feishu_in;
 pub mod feishu_out;
 pub mod jobs;
@@ -44,6 +45,8 @@ pub enum BootError {
     Secrets(#[from] SecretsError),
     #[error(transparent)]
     Settings(#[from] SettingsError),
+    #[error("agent-home: {0}")]
+    AgentHome(#[from] crate::memory::MemoryError),
     #[error("{0}")]
     Start(String),
 }
@@ -65,6 +68,8 @@ pub struct Core {
     /// The hub's one outbox: the MCP `OutboxPort`, the client command hooks, the sender and the approval
     /// cards all use it, so a write on any path wakes the same card loop and sender.
     pub outbox: Outbox,
+    /// `agent-home` (memory git, `self/`), write-locked for this process. Opened exactly once.
+    pub memory: Arc<crate::memory::MemoryRepo>,
 }
 
 impl Core {
@@ -144,15 +149,20 @@ impl Boot {
         })
     }
 
-    /// The process-wide instances ([`Core`]); call once, right after the store opens.
-    pub fn open(&self, store: &Store) -> Core {
-        Core {
+    /// The process-wide instances ([`Core`]); call once, right after the store opens and before the seat
+    /// ticker, the dispatcher or any connection: the agent-home lock refuses a second hub on the same home
+    /// before it has done anything else.
+    pub async fn open(&self, store: &Store) -> Result<Core, BootError> {
+        let memory = agent_home::open(&self.home, store.clone(), self.registry.clone()).await?;
+        Ok(Core {
             outbox: Outbox::new(store.clone()),
-        }
+            memory,
+        })
     }
 
-    /// The `untread` MCP service over this process's own instances: [`Core::outbox`] and the registry
-    /// filled from `secrets.env` and the relay token. The token authority is the caller's (node link key).
+    /// The `untread` MCP service over this process's own instances: [`Core::outbox`], the locked
+    /// [`Core::memory`] and the registry filled from `secrets.env` and the relay token. The token
+    /// authority is the caller's (node link key). Build it once: the node link keeps the first.
     pub fn mcp(
         &self,
         core: &Core,
@@ -167,6 +177,7 @@ impl Boot {
             Arc::new(core.outbox.clone()),
             self.registry.clone(),
         )
+        .with_memory(core.memory.clone())
     }
 
     pub async fn start(&self, deps: Deps, core: &Core) -> Result<Services, BootError> {

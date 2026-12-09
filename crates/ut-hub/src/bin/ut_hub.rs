@@ -114,8 +114,12 @@ async fn main() -> ExitCode {
         Ok(s) => s,
         Err(e) => return fail(format!("opening {}: {e}", home.db().display())),
     };
-    // One outbox (and, later, one locked agent-home) for the whole process: API hooks, MCP, sender, cards.
-    let core = boot.open(&store);
+    // One outbox and one locked agent-home for the whole process (API hooks, MCP, sender, cards). The
+    // agent-home lock refuses a second hub on this home here, before anything else runs.
+    let core = match boot.open(&store).await {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
     let roles = match watch_roles(store.clone(), home.roles_yaml(), ROLES_POLL).await {
         Ok(r) => r,
         Err(e) => return fail(format!("loading roles: {e}")),
@@ -173,23 +177,14 @@ async fn main() -> ExitCode {
         Ok(s) => s,
         Err(e) => return fail(format!("bridge key: {e}")),
     };
-    // The process's one secret registry (`secrets.env` values and the relay token, `Boot::load`).
-    let secrets = boot.registry.clone();
-    let memory =
-        match ut_hub::memory::MemoryRepo::open(home.agent_home(), store.clone(), secrets.clone())
-            .await
-        {
-            Ok(m) => Arc::new(m),
-            Err(e) => return fail(format!("agent-home {}: {e}", home.agent_home().display())),
-        };
-    let mcp = boot
-        .mcp(
-            &core,
-            store.clone(),
-            roles.clone(),
-            ut_hub::mcp::TokenAuthority::new(store.clone(), signer),
-        )
-        .with_memory(memory);
+    // Over the process's own outbox, locked agent-home and secret registry (`secrets.env` values and the
+    // relay token): tool output is scrubbed of every one of them.
+    let mcp = boot.mcp(
+        &core,
+        store.clone(),
+        roles.clone(),
+        ut_hub::mcp::TokenAuthority::new(store.clone(), signer),
+    );
     nodes.attach_mcp(mcp);
 
     let _seat = nodes.spawn_ticker();
