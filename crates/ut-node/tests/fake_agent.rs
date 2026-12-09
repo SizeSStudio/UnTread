@@ -1,6 +1,8 @@
 //! The generic adapter against `fake-acp`: streaming, steer, cancel, load/resume, permissions, and the §4.1
 //! error classes (no capacity, quota, network drop, slow upstream).
 
+mod common;
+
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -33,6 +35,7 @@ async fn lane(script: Value) -> Lane {
 
 #[tokio::test]
 async fn normal_turn_streams_and_completes() {
+    common::run_bounded("normal_turn_streams_and_completes", async move {
     let mut l = lane(json!({ "turns": [[ {"thought": "hm"}, {"chunk": "hello "}, {"sleep_ms": 20}, {"chunk": "world"} ]] })).await;
     // Persona went out as the spec's systemPrompt for a generic agent.
     let echo = &l.session_info["_meta"]["echo"]["systemPrompt"];
@@ -43,10 +46,12 @@ async fn normal_turn_streams_and_completes() {
     assert_eq!(out.text, "hello world");
     assert!(out.first_activity.unwrap() <= out.first_text.unwrap());
     l.shutdown().await;
+}).await;
 }
 
 #[tokio::test]
 async fn no_capacity_is_recognised() {
+    common::run_bounded("no_capacity_is_recognised", async move {
     let mut l = lane(json!({ "turns": [[ {"chunk": "par"}, {"error": {"code": -32603,
         "message": "RESOURCE_EXHAUSTED: MODEL_CAPACITY_EXHAUSTED: No capacity available for model gemini-4-neon"}} ]] }))
     .await;
@@ -54,10 +59,12 @@ async fn no_capacity_is_recognised() {
     assert_eq!(out.error_class(), Some(&ErrorClass::NoCapacity));
     assert!(out.error_class().unwrap().retry_in_place());
     l.shutdown().await;
+}).await;
 }
 
 #[tokio::test]
 async fn quota_is_recognised_with_reset() {
+    common::run_bounded("quota_is_recognised_with_reset", async move {
     let mut l = lane(json!({ "turns": [[ {"error": {"code": -32603,
         "message": "You have exhausted your capacity on this model. Your quota will reset after 2h3m."}} ]] }))
     .await;
@@ -69,10 +76,12 @@ async fn quota_is_recognised_with_reset() {
         other => panic!("{other:?}"),
     }
     l.shutdown().await;
+}).await;
 }
 
 #[tokio::test]
 async fn claude_style_structured_quota() {
+    common::run_bounded("claude_style_structured_quota", async move {
     let mut l = lane(json!({ "turns": [[ {"error": {"code": -32603, "message": "You've hit your session limit · resets 3:40pm",
         "data": {"errorKind": "rate_limit", "rateLimit": {"usageLimit": true}}}} ]] }))
     .await;
@@ -83,101 +92,118 @@ async fn claude_style_structured_quota() {
         out.error
     );
     l.shutdown().await;
+}).await;
 }
 
 #[tokio::test]
 async fn network_drop_mid_turn_is_network() {
-    let mut l = lane(json!({ "turns": [[ {"chunk": "half"}, {"exit": 1} ]] })).await;
-    let out = tokio::time::timeout(
-        Duration::from_secs(10),
-        l.prompt("hi", PermissionPolicy::AllowOnce),
-    )
-    .await
-    .expect("a dead agent must not hang the turn");
-    assert_eq!(out.text, "half");
-    assert_eq!(
-        out.error_class(),
-        Some(&ErrorClass::Network),
-        "{:?}",
-        out.error
-    );
-    l.shutdown().await;
+    common::run_bounded("network_drop_mid_turn_is_network", async move {
+        let mut l = lane(json!({ "turns": [[ {"chunk": "half"}, {"exit": 1} ]] })).await;
+        let out = tokio::time::timeout(
+            Duration::from_secs(10),
+            l.prompt("hi", PermissionPolicy::AllowOnce),
+        )
+        .await
+        .expect("a dead agent must not hang the turn");
+        assert_eq!(out.text, "half");
+        assert_eq!(
+            out.error_class(),
+            Some(&ErrorClass::Network),
+            "{:?}",
+            out.error
+        );
+        l.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn slow_upstream_is_cancelled() {
-    let mut l = lane(
+    common::run_bounded("slow_upstream_is_cancelled", async move {
+        let mut l = lane(
         json!({ "turns": [[ {"chunk": "thinking"}, {"sleep_ms": 30000}, {"chunk": "never"} ]] }),
     )
     .await;
-    let h = l.handle();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        h.cancel().unwrap();
-    });
-    let out = l.prompt("hi", PermissionPolicy::AllowOnce).await;
-    assert_eq!(out.stop_reason.as_deref(), Some("cancelled"));
-    assert!(out.elapsed < Duration::from_secs(5));
-    assert_eq!(out.text, "thinking");
-    l.shutdown().await;
+        let h = l.handle();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            h.cancel().unwrap();
+        });
+        let out = l.prompt("hi", PermissionPolicy::AllowOnce).await;
+        assert_eq!(out.stop_reason.as_deref(), Some("cancelled"));
+        assert!(out.elapsed < Duration::from_secs(5));
+        assert_eq!(out.text, "thinking");
+        l.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn hung_prompt_times_out_as_network() {
-    let mut l = lane(json!({ "turns": [[ {"hang": true} ]] })).await;
-    let out = l
-        .prompt_blocks(
-            vec![agent_client_protocol::v1::schema::ContentBlock::Text(
-                agent_client_protocol::v1::schema::TextContent::new("hi"),
-            )],
-            PermissionPolicy::AllowOnce,
-            Duration::from_millis(300),
-        )
-        .await;
-    assert_eq!(
-        out.error_class(),
-        Some(&ErrorClass::Network),
-        "{:?}",
-        out.error
-    );
-    l.shutdown().await;
+    common::run_bounded("hung_prompt_times_out_as_network", async move {
+        let mut l = lane(json!({ "turns": [[ {"hang": true} ]] })).await;
+        let out = l
+            .prompt_blocks(
+                vec![agent_client_protocol::v1::schema::ContentBlock::Text(
+                    agent_client_protocol::v1::schema::TextContent::new("hi"),
+                )],
+                PermissionPolicy::AllowOnce,
+                Duration::from_millis(300),
+            )
+            .await;
+        assert_eq!(
+            out.error_class(),
+            Some(&ErrorClass::Network),
+            "{:?}",
+            out.error
+        );
+        l.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn permission_request_answered_by_policy() {
-    let script =
-        json!({ "turns": [[ {"permission": {"title": "rm -rf build", "kind": "execute"}} ]] });
-    let mut l = lane(script.clone()).await;
-    let out = l.prompt("hi", PermissionPolicy::AllowOnce).await;
-    assert_eq!(out.text, "permission:allow-once");
-    assert_eq!(out.permissions.len(), 1);
-    assert_eq!(out.permissions[0].title, "rm -rf build");
-    let out = l.prompt("again", PermissionPolicy::Reject).await;
-    assert_eq!(out.text, "permission:reject-once");
-    let out = l.prompt("again", PermissionPolicy::Cancel).await;
-    assert_eq!(out.text, "permission:cancelled");
-    l.shutdown().await;
+    common::run_bounded("permission_request_answered_by_policy", async move {
+        let script =
+            json!({ "turns": [[ {"permission": {"title": "rm -rf build", "kind": "execute"}} ]] });
+        let mut l = lane(script.clone()).await;
+        let out = l.prompt("hi", PermissionPolicy::AllowOnce).await;
+        assert_eq!(out.text, "permission:allow-once");
+        assert_eq!(out.permissions.len(), 1);
+        assert_eq!(out.permissions[0].title, "rm -rf build");
+        let out = l.prompt("again", PermissionPolicy::Reject).await;
+        assert_eq!(out.text, "permission:reject-once");
+        let out = l.prompt("again", PermissionPolicy::Cancel).await;
+        assert_eq!(out.text, "permission:cancelled");
+        l.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn steer_lands_in_the_running_turn() {
-    let mut l =
-        lane(json!({ "turns": [[ {"chunk": "a"}, {"sleep_ms": 400}, {"chunk": "b"} ]] })).await;
-    let h = l.handle();
-    let steer = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        h.steer("also say KIWI").await
-    });
-    let out = l.prompt("go", PermissionPolicy::AllowOnce).await;
-    assert!(out.text.contains("steer:also say KIWI"), "{}", out.text);
-    assert!(out.text_seen_at("KIWI").unwrap() < out.elapsed);
-    let r = steer.await.unwrap().expect("steer answered");
-    assert_eq!(r["stopReason"], json!("end_turn"));
-    l.shutdown().await;
+    common::run_bounded("steer_lands_in_the_running_turn", async move {
+        let mut l =
+            lane(json!({ "turns": [[ {"chunk": "a"}, {"sleep_ms": 400}, {"chunk": "b"} ]] })).await;
+        let h = l.handle();
+        let steer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            h.steer("also say KIWI").await
+        });
+        let out = l.prompt("go", PermissionPolicy::AllowOnce).await;
+        assert!(out.text.contains("steer:also say KIWI"), "{}", out.text);
+        assert!(out.text_seen_at("KIWI").unwrap() < out.elapsed);
+        let r = steer.await.unwrap().expect("steer answered");
+        assert_eq!(r["stopReason"], json!("end_turn"));
+        l.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn agy_style_steer_keeps_the_turn_open() {
+    common::run_bounded("agy_style_steer_keeps_the_turn_open", async move {
     // agy answers the original prompt `end_turn` as soon as a steer arrives; the turn must not end there.
     let mut l = lane(json!({ "steer_supersedes": true,
         "turns": [[ {"chunk": "a"}, {"sleep_ms": 300}, {"chunk": "b"}, {"sleep_ms": 300}, {"chunk": "c"}, {"stop": "max_tokens"} ]] }))
@@ -203,58 +229,71 @@ async fn agy_style_steer_keeps_the_turn_open() {
     // No turn running: the steer is refused so the caller can queue it.
     assert!(l.handle().steer("late").await.is_err());
     l.shutdown().await;
+}).await;
 }
 
 #[tokio::test]
 async fn load_replays_resume_reattaches_config_and_compact() {
-    let mut l = lane(json!({ "turns": [[ {"chunk": "first answer"} ]] })).await;
-    let _ = l
-        .prompt("first question", PermissionPolicy::AllowOnce)
-        .await;
-    let id = l.session_id.clone();
-    l.load_session(&id, &spec()).await.expect("load");
-    let replay: Vec<_> = l
-        .idle_updates
-        .iter()
-        .filter_map(|u| u.pointer("/content/text").and_then(Value::as_str))
-        .collect();
-    assert_eq!(replay, vec!["first question", "first answer"]);
-    l.resume_session(&id, &spec()).await.expect("resume");
-    let r = l
-        .set_config_option("mode", "wide")
-        .await
-        .expect("set_config_option");
-    assert_eq!(r["configOptions"][0]["currentValue"], json!("wide"));
-    assert_eq!(l.apply_widest_mode().await.unwrap(), WidestMode::None);
-    let c = l.compact(None).await.expect("compact");
-    assert_eq!(c["via"], json!("session/compact"));
-    assert_eq!(c["result"]["summary"], json!("compacted"));
-    l.shutdown().await;
+    common::run_bounded(
+        "load_replays_resume_reattaches_config_and_compact",
+        async move {
+            let mut l = lane(json!({ "turns": [[ {"chunk": "first answer"} ]] })).await;
+            let _ = l
+                .prompt("first question", PermissionPolicy::AllowOnce)
+                .await;
+            let id = l.session_id.clone();
+            l.load_session(&id, &spec()).await.expect("load");
+            let replay: Vec<_> = l
+                .idle_updates
+                .iter()
+                .filter_map(|u| u.pointer("/content/text").and_then(Value::as_str))
+                .collect();
+            assert_eq!(replay, vec!["first question", "first answer"]);
+            l.resume_session(&id, &spec()).await.expect("resume");
+            let r = l
+                .set_config_option("mode", "wide")
+                .await
+                .expect("set_config_option");
+            assert_eq!(r["configOptions"][0]["currentValue"], json!("wide"));
+            assert_eq!(l.apply_widest_mode().await.unwrap(), WidestMode::None);
+            let c = l.compact(None).await.expect("compact");
+            assert_eq!(c["via"], json!("session/compact"));
+            assert_eq!(c["result"]["summary"], json!("compacted"));
+            l.shutdown().await;
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn agent_env_is_allowlisted() {
-    // cargo sets CARGO_MANIFEST_DIR for this test process; it is not on the allowlist, so the agent must not see it.
-    assert!(std::env::var("CARGO_MANIFEST_DIR").is_ok());
-    let patch = fake(json!({ "turns": [[ {"env": "CARGO_MANIFEST_DIR"}, {"env": "PATH"} ]] }));
-    let mut l = Lane::connect(patch, &std::env::temp_dir()).await.unwrap();
-    l.new_session(&spec()).await.unwrap();
-    let out = l.prompt("hi", PermissionPolicy::AllowOnce).await;
-    assert!(
-        out.text.contains("env:CARGO_MANIFEST_DIR=unset"),
-        "{}",
-        out.text
-    );
-    assert!(!out.text.contains("env:PATH=unset"));
-    l.shutdown().await;
+    common::run_bounded("agent_env_is_allowlisted", async move {
+        // cargo sets CARGO_MANIFEST_DIR for this test process; it is not on the allowlist, so the agent must not see it.
+        assert!(std::env::var("CARGO_MANIFEST_DIR").is_ok());
+        let patch = fake(json!({ "turns": [[ {"env": "CARGO_MANIFEST_DIR"}, {"env": "PATH"} ]] }));
+        let mut l = Lane::connect(patch, &std::env::temp_dir()).await.unwrap();
+        l.new_session(&spec()).await.unwrap();
+        let out = l.prompt("hi", PermissionPolicy::AllowOnce).await;
+        assert!(
+            out.text.contains("env:CARGO_MANIFEST_DIR=unset"),
+            "{}",
+            out.text
+        );
+        assert!(!out.text.contains("env:PATH=unset"));
+        l.shutdown().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn compact_falls_back_to_slash_command() {
-    let mut l = lane(json!({ "no_compact": true, "turns": [[ {"chunk": "x"} ]] })).await;
-    assert!(l.has_command("compact"));
-    let c = l.compact(None).await.expect("compact via slash command");
-    assert_eq!(c["via"], json!("/compact"));
-    assert_eq!(c["usedAfter"], json!(10));
-    l.shutdown().await;
+    common::run_bounded("compact_falls_back_to_slash_command", async move {
+        let mut l = lane(json!({ "no_compact": true, "turns": [[ {"chunk": "x"} ]] })).await;
+        assert!(l.has_command("compact"));
+        let c = l.compact(None).await.expect("compact via slash command");
+        assert_eq!(c["via"], json!("/compact"));
+        assert_eq!(c["usedAfter"], json!(10));
+        l.shutdown().await;
+    })
+    .await;
 }

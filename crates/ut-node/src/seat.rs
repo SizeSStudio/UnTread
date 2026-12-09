@@ -79,11 +79,14 @@ pub enum AckOutcome {
     },
     /// Hub moved the seat to a newer epoch; node revoked its old epoch and produced stale reports.
     /// Call [`populate_stale_git_info_async`] with `git_targets` outside the seat lock before sending.
+    /// Any surviving non-seat buffered events (`fence.epoch == None`) are returned in `buffered_events`
+    /// so they are flushed before live non-seat events can overtake them.
     EpochRevoked {
         old_epoch: Epoch,
         new_epoch: Epoch,
         stale_reports: Vec<StaleReport>,
         git_targets: Vec<(LaneId, PathBuf)>,
+        buffered_events: Vec<AgentEventFrame>,
     },
 }
 
@@ -95,7 +98,8 @@ pub enum ReconnectOutcome {
         buffered_events: Vec<AgentEventFrame>,
         fenced_lanes: Vec<LaneId>,
     },
-    /// Hub moved the seat while we were away. Send only `StaleReport`s; live writes discarded.
+    /// Hub moved the seat while we were away. Send `StaleReport`s and flush surviving non-seat
+    /// buffered events (`fence.epoch == None`); stale-epoch seat writes are discarded.
     /// Call [`populate_stale_git_info_async`] with `git_targets` outside the seat lock before sending.
     EpochChanged {
         old_epoch: Epoch,
@@ -103,12 +107,19 @@ pub enum ReconnectOutcome {
         stale_reports: Vec<StaleReport>,
         git_targets: Vec<(LaneId, PathBuf)>,
         preserved_sessions: Vec<(LaneId, String)>,
+        buffered_events: Vec<AgentEventFrame>,
     },
     /// Reconnected with prior seat state, but `NodeWelcome` did not carry a global epoch
-    /// (`seat: None`). Keep lanes fenced and events buffered until the first `HeartbeatAck { epoch }`.
-    AwaitingEpoch,
-    /// Fresh connection with no prior seat state.
-    Fresh,
+    /// (`seat: None`). Keep seat lanes fenced and seat events buffered until the first
+    /// `HeartbeatAck { epoch }`, while flushing any non-seat buffered events (`fence.epoch == None`).
+    AwaitingEpoch {
+        buffered_events: Vec<AgentEventFrame>,
+    },
+    /// Fresh connection with no prior seat state; flush any non-seat buffered events accumulated
+    /// while disconnected.
+    Fresh {
+        buffered_events: Vec<AgentEventFrame>,
+    },
 }
 
 /// Node-side seat & lease state machine (Invariant S3).
@@ -361,6 +372,22 @@ impl SeatController {
         }
     }
 
+    /// Drain buffered events belonging to non-seat lanes (`fence.epoch == None`) in original order,
+    /// leaving any seat-lane buffered events (`fence.epoch.is_some()`) untouched in the buffer.
+    pub fn drain_non_seat_buffered_events(&mut self) -> Vec<AgentEventFrame> {
+        let mut non_seat = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.buffered_events.len());
+        while let Some(ev) = self.buffered_events.pop_front() {
+            if ev.fence.epoch.is_none() {
+                non_seat.push(ev);
+            } else {
+                remaining.push_back(ev);
+            }
+        }
+        self.buffered_events = remaining;
+        non_seat
+    }
+
     /// Check lease timer (Invariant S3). When `lease_ms` elapses without a `HeartbeatAck`:
     /// 1. Signals each active lane's `TurnControl` (`fence()`) and sends ACP `session/cancel`;
     /// 2. Flips each seat lane's permission policy to `Reject`;
@@ -480,11 +507,13 @@ impl SeatController {
         {
             let (stale_reports, git_targets) = self.revoke_epoch(old_epoch);
             self.epoch_seen = Some(hub_epoch);
+            let buffered_events = self.drain_non_seat_buffered_events();
             return AckOutcome::EpochRevoked {
                 old_epoch,
                 new_epoch: hub_epoch,
                 stale_reports,
                 git_targets,
+                buffered_events,
             };
         }
         self.epoch_seen = Some(self.epoch_seen.map_or(hub_epoch, |p| p.max(hub_epoch)));
@@ -525,16 +554,19 @@ impl SeatController {
 
         match (prev_epoch, resolved_epoch) {
             (Some(_), None) => {
-                // Prior seat existed, but Welcome had no epoch: keep lanes fenced & policy Reject
-                // until the first HeartbeatAck reveals the authoritative hub epoch!
+                // Prior seat existed, but Welcome had no epoch: keep seat lanes fenced & policy
+                // Reject until the first HeartbeatAck reveals the authoritative hub epoch, while
+                // flushing any buffered non-seat events (`fence.epoch == None`).
                 for lane in self.lanes.values_mut() {
                     lane.fenced = true;
                     lane.permission_policy.set(PermissionPolicy::Reject);
                 }
-                ReconnectOutcome::AwaitingEpoch
+                let buffered_events = self.drain_non_seat_buffered_events();
+                ReconnectOutcome::AwaitingEpoch { buffered_events }
             }
             (Some(old_epoch), Some(h_epoch)) if h_epoch > old_epoch => {
-                // Hub moved the seat away while we were offline: send ONLY StaleReport, discard writes.
+                // Hub moved the seat away while we were offline: discard stale seat writes, emit
+                // StaleReport, and flush surviving non-seat buffered events (`fence.epoch == None`).
                 let (stale_reports, git_targets) = self.revoke_epoch(old_epoch);
                 self.epoch_seen = Some(h_epoch);
                 self.seat = new_seat;
@@ -543,12 +575,14 @@ impl SeatController {
                     .iter()
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
+                let buffered_events = self.drain_non_seat_buffered_events();
                 ReconnectOutcome::EpochChanged {
                     old_epoch,
                     new_epoch: h_epoch,
                     stale_reports,
                     git_targets,
                     preserved_sessions,
+                    buffered_events,
                 }
             }
             (Some(old_epoch), Some(h_epoch)) => {
@@ -574,11 +608,13 @@ impl SeatController {
             (None, Some(h_epoch)) => {
                 self.epoch_seen = Some(h_epoch);
                 self.seat = new_seat;
-                ReconnectOutcome::Fresh
+                let buffered_events = self.drain_non_seat_buffered_events();
+                ReconnectOutcome::Fresh { buffered_events }
             }
             (None, None) => {
                 self.seat = new_seat;
-                ReconnectOutcome::Fresh
+                let buffered_events = self.drain_non_seat_buffered_events();
+                ReconnectOutcome::Fresh { buffered_events }
             }
         }
     }
@@ -887,7 +923,9 @@ mod tests {
         ctrl.check_lease(t2);
         assert_eq!(
             ctrl.on_reconnect(45_000, None, None, t2 + Duration::from_secs(2)),
-            ReconnectOutcome::AwaitingEpoch
+            ReconnectOutcome::AwaitingEpoch {
+                buffered_events: vec![]
+            }
         );
         assert_eq!(policy.get(), PermissionPolicy::Reject);
         assert_eq!(ctrl.epoch_seen(), Some(2), "epoch_seen must never regress");
@@ -946,5 +984,98 @@ mod tests {
         assert!(text.contains("aaa..bbb"));
         assert!(text.contains("notes.local"));
         assert!(text.contains("run tests"));
+    }
+
+    fn make_event(lane: &str, epoch: Option<Epoch>, seq: u64) -> AgentEventFrame {
+        AgentEventFrame {
+            fence: Fence {
+                lane: LaneId(lane.into()),
+                run: RunId(format!("run-{lane}")),
+                attempt: 1,
+                epoch,
+            },
+            seq,
+            ts: seq as i64,
+            event: AgentEvent::MessageChunk {
+                item: "m1".into(),
+                text: format!("ev-{seq}"),
+            },
+        }
+    }
+
+    #[test]
+    fn non_seat_buffered_events_flushed_on_fresh_epoch_changed_awaiting_and_revoked() {
+        let t0 = Instant::now();
+
+        // 1. Fresh reconnect (node never held a seat): non-seat buffered events must drain.
+        let mut fresh_ctrl = SeatController::new(45_000);
+        fresh_ctrl.buffer_event(make_event("task:1", None, 1));
+        fresh_ctrl.buffer_event(make_event("task:1", None, 2));
+        match fresh_ctrl.on_reconnect(45_000, None, None, t0) {
+            ReconnectOutcome::Fresh { buffered_events } => {
+                let seqs: Vec<u64> = buffered_events.iter().map(|e| e.seq).collect();
+                assert_eq!(seqs, vec![1, 2]);
+            }
+            other => panic!("expected Fresh: {other:?}"),
+        }
+        assert_eq!(fresh_ctrl.buffered_event_count(), 0);
+
+        // 2. AwaitingEpoch: non-seat events drain immediately while seat events stay buffered;
+        //    then HeartbeatAck(EpochRevoked) discards stale seat events and drains new non-seat events.
+        let mut ctrl = SeatController::new(45_000);
+        ctrl.grant_seat(sample_grant(1), t0);
+        ctrl.on_disconnect();
+        ctrl.buffer_event(make_event("console:main", Some(1), 10));
+        ctrl.buffer_event(make_event("patrol:1", None, 1));
+        ctrl.buffer_event(make_event("patrol:1", None, 2));
+
+        match ctrl.on_reconnect(45_000, None, None, t0 + Duration::from_secs(5)) {
+            ReconnectOutcome::AwaitingEpoch { buffered_events } => {
+                let seqs: Vec<u64> = buffered_events.iter().map(|e| e.seq).collect();
+                assert_eq!(seqs, vec![1, 2]);
+            }
+            other => panic!("expected AwaitingEpoch: {other:?}"),
+        }
+        // Seat event must still be buffered awaiting epoch confirmation.
+        assert_eq!(ctrl.buffered_event_count(), 1);
+
+        // Buffer another non-seat event (e.g. lease expired before HeartbeatAck arrived).
+        ctrl.buffer_event(make_event("patrol:1", None, 3));
+        match ctrl.on_heartbeat_ack(2, t0 + Duration::from_secs(6)) {
+            AckOutcome::EpochRevoked {
+                old_epoch,
+                new_epoch,
+                buffered_events,
+                ..
+            } => {
+                assert_eq!(old_epoch, 1);
+                assert_eq!(new_epoch, 2);
+                let seqs: Vec<u64> = buffered_events.iter().map(|e| e.seq).collect();
+                assert_eq!(seqs, vec![3]);
+            }
+            other => panic!("expected EpochRevoked: {other:?}"),
+        }
+        assert_eq!(ctrl.buffered_event_count(), 0);
+
+        // 3. EpochChanged on reconnect: discards old-epoch seat events and drains non-seat events.
+        ctrl.on_disconnect();
+        ctrl.buffer_event(make_event("console:main", Some(2), 20));
+        ctrl.buffer_event(make_event("review:1", None, 5));
+        ctrl.buffer_event(make_event("review:1", None, 6));
+        match ctrl.on_reconnect(45_000, Some(3), None, t0 + Duration::from_secs(10)) {
+            ReconnectOutcome::EpochChanged {
+                old_epoch,
+                new_epoch,
+                buffered_events,
+                ..
+            } => {
+                assert_eq!(old_epoch, 2);
+                assert_eq!(new_epoch, 3);
+                let seqs: Vec<u64> = buffered_events.iter().map(|e| e.seq).collect();
+                assert_eq!(seqs, vec![5, 6]);
+            }
+            other => panic!("expected EpochChanged: {other:?}"),
+        }
+        assert_eq!(ctrl.buffered_event_count(), 0);
     }
 }

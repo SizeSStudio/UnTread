@@ -4,6 +4,8 @@
 //!   Invariant S7 (review capacity failure pauses instead of re-triggering fallback), Q2 (ban pauses probe)
 //! - 12 §4.6 local snapshots (`refs/ut/snap/*` never pushed to remote) & `GitDiff`
 
+mod common;
+
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -73,6 +75,7 @@ fn init_repo_with_remote(tmp: &Path) -> (std::path::PathBuf, std::path::PathBuf)
 
 #[tokio::test]
 async fn seat_lease_expiry_cancels_live_fake_acp_turn_and_epoch_change_emits_stale_report() {
+    common::run_bounded("seat_lease_expiry_cancels_live_fake_acp_turn_and_epoch_change_emits_stale_report", async move {
     let tmp = TempDir::new().unwrap();
     let (repo, _remote) = init_repo_with_remote(tmp.path());
 
@@ -218,7 +221,9 @@ async fn seat_lease_expiry_cancels_live_fake_acp_turn_and_epoch_change_emits_sta
             mut stale_reports,
             git_targets,
             preserved_sessions,
+            buffered_events,
         } => {
+            assert!(buffered_events.is_empty());
             populate_stale_git_info(&mut stale_reports, &git_targets);
             assert_eq!(old_epoch, 5);
             assert_eq!(new_epoch, 6);
@@ -241,10 +246,12 @@ async fn seat_lease_expiry_cancels_live_fake_acp_turn_and_epoch_change_emits_sta
 
     assert_eq!(ctrl.buffered_event_count(), 0);
     lane.shutdown().await;
+}).await;
 }
 
 #[tokio::test]
 async fn s4_2_fallback_handoff_recovery_probe_and_readonly_base_head_review_card() {
+    common::run_bounded("s4_2_fallback_handoff_recovery_probe_and_readonly_base_head_review_card", async move {
     let tmp = TempDir::new().unwrap();
     let (repo, remote) = init_repo_with_remote(tmp.path());
 
@@ -452,10 +459,12 @@ async fn s4_2_fallback_handoff_recovery_probe_and_readonly_base_head_review_card
     assert_eq!(diff.files.len(), 1);
     assert_eq!(diff.files[0].path, "main.rs");
     assert!(diff.unified.as_deref().unwrap().contains("greet()"));
+}).await;
 }
 
 #[tokio::test]
 async fn s4_2_invariant_s7_review_capacity_failure_pauses_and_q2_ban_pauses_probe() {
+    common::run_bounded("s4_2_invariant_s7_review_capacity_failure_pauses_and_q2_ban_pauses_probe", async move {
     let tmp = TempDir::new().unwrap();
     let (repo, _remote) = init_repo_with_remote(tmp.path());
 
@@ -538,4 +547,5 @@ async fn s4_2_invariant_s7_review_capacity_failure_pauses_and_q2_ban_pauses_prob
     let agy_ok = fake(AgentKind::Agy, json!({ "turns": [[ {"chunk": "OK"} ]] }));
     let probe = run_recovery_probe(&banned_seg, &agy_ok, &repo, Duration::from_secs(10)).await;
     assert_eq!(probe, RecoveryProbeResult::PausedBanned);
+}).await;
 }

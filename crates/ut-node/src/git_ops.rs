@@ -452,8 +452,17 @@ pub fn capture_workspace_snapshot(repo: &Path) -> Option<WorkspaceSnapshot> {
         let status = rec[..2].to_string();
         let path = rec[3..].to_string();
         // Renamed / copied entries emit a second NUL-terminated original path in `-z` output.
-        if status.starts_with('R') || status.starts_with('C') {
-            let _ = iter.next();
+        // Record the original path too so `git mv old new` reports both `old` and `new`.
+        if (status.starts_with('R')
+            || status.starts_with('C')
+            || status.ends_with('R')
+            || status.ends_with('C'))
+            && let Some(orig_path) = iter.next()
+        {
+            let orig_digest = hash_file_if_present(&repo.join(orig_path));
+            entries
+                .entry(orig_path.to_string())
+                .or_insert_with(|| (format!("{status}:orig"), orig_digest));
         }
         let digest = hash_file_if_present(&repo.join(&path));
         entries.insert(path, (status, digest));
@@ -1202,5 +1211,31 @@ mod tests {
             changed.contains(&"committed.txt".to_string()),
             "{changed:?}"
         );
+    }
+
+    #[test]
+    fn workspace_snapshot_diff_reports_both_paths_on_uncommitted_git_mv() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        let before = capture_workspace_snapshot(&repo).unwrap();
+        git_cmd(&repo, &["mv", "app.txt", "renamed.txt"], &[]).unwrap();
+        let after = capture_workspace_snapshot(&repo).unwrap();
+
+        let changed = diff_workspace_snapshots(&repo, &before, &after);
+        assert!(
+            changed.contains(&"app.txt".to_string()),
+            "git mv must report original path: {changed:?}"
+        );
+        assert!(
+            changed.contains(&"renamed.txt".to_string()),
+            "git mv must report new path: {changed:?}"
+        );
+
+        // No further changes -> diff must be empty.
+        let again = capture_workspace_snapshot(&repo).unwrap();
+        assert!(diff_workspace_snapshots(&repo, &after, &again).is_empty());
     }
 }
