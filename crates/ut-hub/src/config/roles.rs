@@ -55,6 +55,18 @@ pub fn role_mode(role: RoleName) -> RoleMode {
     }
 }
 
+/// D22: only the Claude adapter can really switch native tools off for a one-shot call
+/// (`tools: []`, `strictMcpConfig`, `settingSources: []`). Any other agent (agy, Gemini, pi) runs light
+/// work with its tools on — allowed, the owner accepted the risk — and is marked as such.
+pub fn closes_native_tools(agent: &AgentId) -> bool {
+    agent.0.starts_with("claude")
+}
+
+/// D22: a light (one-shot) role bound to an agent that can't close its native tools.
+pub fn native_tools_open(role: RoleName, agent: &AgentId) -> bool {
+    role_mode(role) == RoleMode::OneShot && !closes_native_tools(agent)
+}
+
 /// Roles that read `self/` and so may only run under the hub account (12 §3.1).
 pub fn hub_only(role: RoleName) -> bool {
     matches!(role, RoleName::LensRead | RoleName::Dream)

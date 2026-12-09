@@ -23,7 +23,7 @@ use ut_protocol::node::{
 };
 
 use super::{NodeHub, Pending, Placed, lock, seat};
-use crate::config::roles::{RoleMode, role_mode};
+use crate::config::roles::{RoleMode, native_tools_open, role_mode};
 use crate::lane::{
     InterjectRequest, LaneError, RunEnd, RunStart, StartInput, end_run, interject_result,
     open_session, wire_parse, wire_str,
@@ -280,6 +280,14 @@ fn prepare(
         AgentSlot::Primary
     };
     let agent_json = serde_json::to_string(&run.agent)?;
+    // D22: a light role on an agent that can't switch its native tools off runs with them on, marked.
+    if native_tools_open(run.lane.role, &run.agent.agent) {
+        tracing::info!(run = %run.run, agent = %run.agent.agent.0, "light run with native tools on (D22)");
+        tx.execute(
+            "UPDATE runs SET native_tools_open = 1 WHERE id = ?1",
+            [&run.run.0],
+        )?;
+    }
     let (attempt, resume) = if reuse {
         tx.execute(
             "UPDATE runs SET node_id = ?2 WHERE id = ?1",

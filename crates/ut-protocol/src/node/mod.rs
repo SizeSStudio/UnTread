@@ -547,6 +547,9 @@ pub enum AgentEvent {
         /// 当前分支 HEAD 与是否已推送，交接和复核取 `base..head` 用。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         head: Option<HeadState>,
+        /// D23：复核或只读巡检期间如果工作区/HEAD 发生改动，列出变更文件（不判失败、不回滚）。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changed_during_review: Vec<String>,
     },
     /// 一键动作命令的输出与退出码。
     CommandOutput {

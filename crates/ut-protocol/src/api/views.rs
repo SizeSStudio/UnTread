@@ -164,6 +164,9 @@ pub struct RunView {
     pub ended_at: Option<TsMs>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<String>,
+    /// D22：这一轮的 agent 关不掉原生工具（agy、pi 跑轻活），界面标「原生工具未关」。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_tools_unrestricted: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -600,6 +603,12 @@ pub struct ReviewView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<TaskId>,
     pub created_at: TsMs,
+    /// D23：复核期间工作区或 HEAD 被改了的文件（节点前后比对）。只列出，不判失败、不回滚。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_during_review: Vec<String>,
+    /// 结论卡（`approvals.kind = review`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<ApprovalId>,
 }
 
 /// 进度记录（12 §4.7）。
@@ -850,6 +859,9 @@ pub struct RolesView {
     /// 文件有错时照原话列出，仍沿用上一份快照。
     #[serde(default)]
     pub errors: Vec<String>,
+    /// D22：跑轻活、但绑的 agent 关不掉原生工具的角色（带着工具跑），界面标「此角色原生工具未关」。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_tools_open: Vec<RoleName>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

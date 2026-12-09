@@ -22,6 +22,7 @@ pub mod seat;
 
 mod events;
 mod launch;
+mod review;
 
 #[cfg(test)]
 mod tests;

@@ -1081,6 +1081,7 @@ async fn node_gets_seat_runs_turns_and_reconnects_across_epochs() {
             stop_reason: StopReason::EndTurn,
             snapshot: None,
             head: None,
+            changed_during_review: vec![],
         },
     )
     .await;
@@ -1442,6 +1443,7 @@ async fn fenced_turn_continues_and_late_events_draw_one_cancel() {
             stop_reason: StopReason::Fenced,
             snapshot: None,
             head: None,
+            changed_during_review: vec![],
         },
     )
     .await;
@@ -1871,4 +1873,388 @@ async fn resync_resends_unanswered_commands_and_welcome_carries_cursors() {
             last_event_seq: 1
         }]
     );
+}
+
+// ---------------------------------------------------------------- D23 review orchestration, D22 marker
+
+/// A fallback period that touched one repo, closed by agy coming back: returns the review id.
+fn close_a_fallback_period(store: &Store) -> String {
+    let cfg = SeatConfig::default();
+    store
+        .write_blocking(|tx| {
+            tx.execute(
+                "UPDATE lanes SET workdir_json = '{\"path\":\"/work/demo/app\",\"branch\":\"old\"}'
+                 WHERE id = 'console:main'",
+                [],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    let only_claude = fact("vps", 1, vec![probe("claude-agent-acp", true)]);
+    tick(store, 0, vec![only_claude.clone()], &cfg);
+    start_seat_run(store, "f1", MAIN_LANE, 1, "vps", "fallback");
+    end_seat_run(store, "f1", MAIN_LANE, 1, REPOS[0], "c1");
+    let mut v = only_claude;
+    v.probes.push(probe("agy", true));
+    v.last_heartbeat = 1_000;
+    tick(store, 1_000, vec![v], &cfg);
+    one(store, "SELECT id FROM reviews")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn closing_a_fallback_period_starts_a_review_task_for_the_primary_agent() {
+    let (_d, store) = setup().await;
+    tokio::task::spawn_blocking(move || {
+        let review = close_a_fallback_period(&store);
+        let (status, task): (String, String) = store
+            .read_blocking(move |c| {
+                c.query_row(
+                    "SELECT status, task_id FROM reviews WHERE id = ?1",
+                    [review],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(StoreError::from)
+            })
+            .unwrap();
+        assert_eq!((status.as_str(), task.as_str()), ("running", "t1"));
+        let (kind, role, agent, workdir): (String, String, String, String) = one_row(
+            &store,
+            "SELECT kind, role, agent_override_json, workdir_json FROM lanes WHERE id = 'task:t1'",
+        );
+        assert_eq!((kind.as_str(), role.as_str()), ("task", "review"));
+        assert!(agent.contains("\"agy\""), "{agent}");
+        // The lane's directory, on the review's branch.
+        assert!(
+            workdir.contains("/work/demo/app") && workdir.contains("\"main\""),
+            "{workdir}"
+        );
+        let text: String = one(
+            &store,
+            "SELECT json_extract(payload_json, '$.text') FROM inputs
+             WHERE lane = 'task:t1' AND status = 'received' AND kind = 'review'",
+        );
+        assert!(text.contains("c1~1..c1"), "{text}");
+        assert!(text.contains("Do not change anything"));
+        assert!(text.contains("VERDICT: ok"));
+        let origin: String = one(
+            &store,
+            "SELECT origin_kind FROM inputs WHERE lane = 'task:t1'",
+        );
+        assert_eq!(origin, "system");
+        // A repeated recovery signal adds no second task (S6).
+        let mut v = fact(
+            "vps",
+            1,
+            vec![probe("claude-agent-acp", true), probe("agy", true)],
+        );
+        v.last_heartbeat = 2_000;
+        tick(&store, 2_000, vec![v], &SeatConfig::default());
+        let tasks: i64 = one(&store, "SELECT COUNT(*) FROM tasks");
+        assert_eq!(tasks, 1);
+    })
+    .await
+    .unwrap();
+}
+
+fn one_row<A, B, C, D>(store: &Store, sql: &'static str) -> (A, B, C, D)
+where
+    A: rusqlite::types::FromSql + Send + 'static,
+    B: rusqlite::types::FromSql + Send + 'static,
+    C: rusqlite::types::FromSql + Send + 'static,
+    D: rusqlite::types::FromSql + Send + 'static,
+{
+    store
+        .read_blocking(move |c| {
+            c.query_row(sql, [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(StoreError::from)
+        })
+        .unwrap()
+}
+
+/// The review run on its task lane, with the agent's final message.
+fn review_run(store: &Store, id: &str, reply: &str) -> Fence {
+    let (id2, reply) = (id.to_owned(), reply.to_owned());
+    store
+        .write_blocking(move |tx| {
+            tx.execute(
+                "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status,
+                                  node_id, started_at)
+                 VALUES (?1, 'task:t1', 0, 'system', 'system@review', 'review', '{\"agent\":\"agy\"}',
+                         'running', 'vps', 0)",
+                [&id2],
+            )?;
+            tx.execute(
+                "INSERT INTO run_items(lane, run_id, node_item, kind, status, ts, text)
+                 VALUES ('task:t1', ?1, 'a', 'assistant', 'done', 0, ?2)",
+                params![id2, reply],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    Fence {
+        lane: LaneId("task:t1".into()),
+        run: RunId(id.into()),
+        attempt: 0,
+        epoch: None,
+    }
+}
+
+fn review_ended(store: &Store, fence: Fence, stop: StopReason, changed: Vec<String>) {
+    store
+        .write_blocking(move |tx| {
+            // As on the event path: `finish_run` closes the run first.
+            tx.execute(
+                "UPDATE runs SET status = 'done', ended_at = 1 WHERE id = ?1",
+                [&fence.run.0],
+            )?;
+            super::review::on_turn_ended(tx, &fence, stop, &changed)
+                .map_err(super::launch::store_err)
+        })
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finished_review_stores_verdict_and_changed_files_and_shows_a_card() {
+    let (_d, store) = setup().await;
+    tokio::task::spawn_blocking(move || {
+        let review = close_a_fallback_period(&store);
+        let fence = review_run(&store, "rv_run", "src/a.rs:3 off by one\nVERDICT: issues");
+        // The agent touched a file while reviewing: listed, not a failure, nothing rolled back.
+        review_ended(
+            &store,
+            fence,
+            StopReason::EndTurn,
+            vec!["src/a.rs".into(), "notes.md".into()],
+        );
+        let r = review.clone();
+        let view = store
+            .read_blocking(move |c| crate::api::views::review(c, &r).map_err(StoreError::from))
+            .unwrap()
+            .unwrap();
+        assert_eq!(view.status, ut_protocol::api::views::ReviewStatus::Done);
+        assert_eq!(
+            view.verdict,
+            Some(ut_protocol::api::views::ReviewVerdict::Issues)
+        );
+        assert_eq!(view.changed_during_review, vec!["src/a.rs", "notes.md"]);
+        assert!(view.findings.unwrap().contains("off by one"));
+        let card = view.approval_id.expect("a review card");
+        let (kind, status, origin, detail): (String, String, String, String) = store
+            .read_blocking(move |c| {
+                c.query_row(
+                    "SELECT kind, status, origin_lane, detail FROM approvals WHERE id = ?1",
+                    [card.0],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .map_err(StoreError::from)
+            })
+            .unwrap();
+        assert_eq!(
+            (kind.as_str(), status.as_str(), origin.as_str()),
+            ("review", "pending", MAIN_LANE)
+        );
+        assert!(
+            detail.contains("复核期间改了这些文件") && detail.contains("- src/a.rs"),
+            "{detail}"
+        );
+        assert!(detail.contains("c1~1..c1"));
+        let task: String = one(&store, "SELECT status FROM tasks WHERE id = 't1'");
+        assert_eq!(task, "done");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_review_pauses_and_an_ok_one_says_so() {
+    let (_d, store) = setup().await;
+    tokio::task::spawn_blocking(move || {
+        close_a_fallback_period(&store);
+        // S7: the review's own error pauses it (no card, no fallback).
+        let fence = review_run(&store, "rv_1", "partial");
+        review_ended(&store, fence, StopReason::Error, vec![]);
+        let s: String = one(&store, "SELECT status FROM reviews");
+        assert_eq!(s, "paused");
+        let cards: i64 = one(
+            &store,
+            "SELECT COUNT(*) FROM approvals WHERE kind = 'review'",
+        );
+        assert_eq!(cards, 0);
+        // It runs again later and finds nothing.
+        let fence = review_run(&store, "rv_2", "Checked the diff.\nVERDICT: ok");
+        review_ended(&store, fence, StopReason::EndTurn, vec![]);
+        let (status, verdict, changed, title): (String, String, String, String) = one_row(
+            &store,
+            "SELECT r.status, r.verdict, r.changed_json, a.title FROM reviews r
+             JOIN approvals a ON a.id = r.approval_id",
+        );
+        assert_eq!(
+            (status.as_str(), verdict.as_str(), changed.as_str()),
+            ("done", "ok", "[]")
+        );
+        assert!(
+            title.contains("没问题") && !title.contains("改动"),
+            "{title}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
+/// End to end: the review task is dispatched to the node like any task; the node's `TurnEnded` with
+/// `changed_during_review` produces the card.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_review_task_runs_on_the_node_and_its_turn_end_produces_the_card() {
+    let r = rig().await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    let _beat = keep_beating(&node);
+    r.store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO reviews(id, handoff_id, lane, repo, branch, base_commit, head_commit, status, created_at)
+                 VALUES ('rv_x', 'ho_x', 'console:main', 'https://example.invalid/demo/app.git', 'main',
+                         'b0', 'h1', 'pending', 0)",
+                [],
+            )?;
+            let agy = AgentSpec {
+                agent: AgentId("agy".into()),
+                model: None,
+            };
+            super::review::start_tasks(tx, "ho_x", &agy).map_err(super::launch::store_err)?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    r.lanes.wake();
+    let (_id, s) = node.start().await;
+    assert_eq!(s.fence.lane.0, "task:t1");
+    assert_eq!(s.role, RoleName::Review);
+    assert_eq!(s.agent.agent.0, "agy");
+    assert!(s.input.text.contains("b0..h1"));
+    node.event(
+        &s.fence,
+        1,
+        AgentEvent::MessageDone {
+            item: "m".into(),
+            text: "fine\nVERDICT: ok".into(),
+        },
+    )
+    .await;
+    node.event(
+        &s.fence,
+        2,
+        AgentEvent::TurnEnded {
+            stop_reason: StopReason::EndTurn,
+            snapshot: None,
+            head: None,
+            changed_during_review: vec!["Cargo.lock".into()],
+        },
+    )
+    .await;
+    wait_for(
+        &r.store,
+        "SELECT status FROM reviews WHERE id = 'rv_x'",
+        "done".to_owned(),
+    )
+    .await;
+    let detail: String = val(
+        &r.store,
+        "SELECT a.detail FROM approvals a JOIN reviews r ON r.approval_id = a.id".into(),
+    )
+    .await;
+    assert!(
+        detail.contains("Cargo.lock") && detail.contains("没问题"),
+        "{detail}"
+    );
+}
+
+/// D22: a light role on an agent that can't close its tools runs (not refused) and is marked on the run;
+/// the node's own `OneShot { native_tools_unrestricted }` marks it too; the roles view lists such roles.
+#[tokio::test(flavor = "multi_thread")]
+async fn light_runs_with_native_tools_on_are_marked() {
+    let r = rig_with(fast()).await;
+    let mut node = connect_as(
+        &r.hub,
+        "dev_mac",
+        vec![probe("agy", false), probe("claude-agent-acp", false)],
+        None,
+        vec![],
+    );
+    node.granted().await;
+    let _beat = keep_beating(&node);
+    for (lane, agent) in [
+        ("task:light-agy", "agy"),
+        ("task:light-claude", "claude-agent-acp"),
+    ] {
+        let spec = LaneSpec::new(
+            lane,
+            ut_protocol::api::views::ThreadKind::Task,
+            Domain::Work,
+            RoleName::Triage,
+        );
+        r.lanes.ensure(spec).await.unwrap();
+        let (l, a) = (lane.to_owned(), agent.to_owned());
+        r.store
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE lanes SET agent_override_json = ?2 WHERE id = ?1",
+                    params![l, format!("{{\"agent\":\"{a}\"}}")],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+        let mut ev = user(lane, "sort this");
+        ev.lane = LaneId(lane.into());
+        ev.kind = InputKind::System;
+        ev.origin.kind = OriginKind::System;
+        r.lanes.post(ev).await.unwrap();
+        let (id, s) = node.start().await;
+        assert_eq!(s.fence.lane.0, lane);
+        if agent == "claude-agent-acp" {
+            // Claude closes its tools at prepare time; the node still reports how it really ran.
+            node.send(NodeFrame::Result(CommandResult {
+                id,
+                outcome: CommandOutcome::OneShot {
+                    call_id: "c".into(),
+                    output: "{}".into(),
+                    cost_usd: None,
+                    native_tools_unrestricted: true,
+                },
+            }))
+            .await;
+        }
+    }
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE lane LIKE 'task:light-%' AND native_tools_open = 1",
+        2,
+    )
+    .await;
+    let run: String = val(
+        &r.store,
+        "SELECT id FROM runs WHERE lane = 'task:light-agy'".into(),
+    )
+    .await;
+    let view = r
+        .store
+        .read(move |c| crate::api::views::run(c, &run).map_err(StoreError::from))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(view.native_tools_unrestricted);
+    // Roles view: defaults bind the light roles to pi, which can't close its tools.
+    let roles = r
+        .store
+        .read(|c| {
+            crate::api::views::roles_view(c, &RoleTable::defaults()).map_err(StoreError::from)
+        })
+        .await
+        .unwrap();
+    assert!(roles.native_tools_open.contains(&RoleName::Triage));
+    assert!(!roles.native_tools_open.contains(&RoleName::Main));
+    assert!(!roles.native_tools_open.contains(&RoleName::Review));
 }
