@@ -661,6 +661,22 @@ pub fn remove_worktree(worktree_path: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
+/// `cache_root/lanes/<hash of lane>`, created owner-only.
+fn lane_scratch_dir(cache_root: &Path, lane: &str) -> Result<PathBuf, GitError> {
+    let key: String = Sha256::digest(lane.as_bytes())[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let dir = cache_root.join("lanes").join(key);
+    std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(dir)
+}
+
 /// Resolve a [`WorkdirSpec`] into a concrete working directory, supporting local paths, worktrees
 /// (§4.6), and headless VPS remote clone/fetch (D19).
 pub fn prepare_workdir(
@@ -679,9 +695,11 @@ pub fn prepare_workdir(
 
     // Headless VPS takeover (D19): keep remote branches strictly under `refs/remotes/origin/*`
     // so `fetch --prune` NEVER prunes or conflicts with local `refs/heads/ut/*` worktree branches.
-    let remote = spec.remote.as_deref().ok_or_else(|| {
-        GitError::InvalidWorkdir("workdir has neither local `path` nor `remote`".into())
-    })?;
+    // No directory and no repo (the main chat, a thread outside any project): the agent still needs
+    // a cwd. Give the lane its own empty scratch dir under the node cache, never a repository.
+    let Some(remote) = spec.remote.as_deref() else {
+        return lane_scratch_dir(cache_root, lane);
+    };
     let mut h = Sha256::new();
     h.update(remote.as_bytes());
     let key: String = h.finalize()[..8]
@@ -878,6 +896,26 @@ pub fn compute_git_diff(req: &DiffRequest) -> Result<DiffPayload, GitError> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_lane_without_path_or_remote_gets_its_own_scratch_dir() {
+        let cache = tempfile::TempDir::new().unwrap();
+        let spec = WorkdirSpec {
+            path: None,
+            remote: None,
+            branch: None,
+            worktree: false,
+        };
+        let a = prepare_workdir(&spec, cache.path(), "console:main").unwrap();
+        assert!(a.is_dir() && a.starts_with(cache.path().join("lanes")));
+        assert!(!a.join(".git").exists());
+        assert_eq!(
+            prepare_workdir(&spec, cache.path(), "console:main").unwrap(),
+            a
+        );
+        assert_ne!(prepare_workdir(&spec, cache.path(), "th_other").unwrap(), a);
+    }
+
     use super::*;
     use tempfile::TempDir;
 

@@ -1,6 +1,7 @@
 //! `fake-acp`: a scripted ACP agent for tests (12 §4 end-to-end, P2).
 //!
-//! `fake-acp <script.json>` (or `FAKE_ACP_SCRIPT=<json>`). Each `session/prompt` plays the next turn; the last
+//! `fake-acp <script.json>` (or `FAKE_ACP_SCRIPT=<json>`, or `$HOME/.fake-acp.json` when started by a
+//! real node, which passes only allowlisted env and its own agent argv). Each `session/prompt` plays the next turn; the last
 //! turn repeats. Steps:
 //!
 //! | step | effect |
@@ -13,6 +14,7 @@
 //! | `{"hang": true}` | never answer (slow upstream; tests cancel or time out) |
 //! | `{"env": "NAME"}` | stream `env:NAME=<value or unset>` (proves what reached the agent's environment) |
 //! | `{"stop": "end_turn"}` | answer the prompt (default `end_turn` if the turn just runs out) |
+//! | `{"mcp": {"method": "tools/list", "params": {...}}}` | start the session's first stdio `mcpServers` entry like a real agent, `initialize`, send the request, stream `mcp:<method>:<result or error JSON>` |
 //!
 //! A `session/prompt` that arrives during a turn is a steer: the turn streams `steer:<text>` at its next step.
 //! By default the steer request is answered with `end_turn` at that point. With `"steer_supersedes": true` the
@@ -51,6 +53,8 @@ struct Shared {
     disallowed_tools: Vec<String>,
     /// Persona text captured from the latest `session/new` so tests can assert rule injection.
     last_persona: String,
+    /// `mcpServers` from the latest `session/new` (the `mcp` step talks to the first stdio one).
+    mcp_servers: Value,
 }
 
 struct Fake {
@@ -106,6 +110,12 @@ fn load_script() -> Value {
             std::env::args()
                 .nth(1)
                 .and_then(|path| std::fs::read_to_string(path).ok())
+        })
+        // Started through a real node (e.g. as `agy acp --stdio`): the agent env is an allowlist and
+        // argv is the agent's, so the script waits in `$HOME/.fake-acp.json`.
+        .or_else(|| {
+            let home = std::env::var_os("HOME")?;
+            std::fs::read_to_string(std::path::Path::new(&home).join(".fake-acp.json")).ok()
         })
         .unwrap_or_default();
     serde_json::from_str(&raw).unwrap_or_else(|_| json!({ "turns": [[{ "chunk": "ok" }]] }))
@@ -248,6 +258,9 @@ impl Fake {
                     } else {
                         "fake-1".to_string()
                     };
+                if let Some(m) = params.get("mcpServers") {
+                    sh.mcp_servers = m.clone();
+                }
                 let mut state = self.session_state(&sid, &sh);
                 // Echo what the client injected, so tests can check persona plumbing.
                 state["_meta"] = json!({ "echo": { "systemPrompt": params.get("systemPrompt"), "meta": params.get("_meta"),
@@ -374,6 +387,20 @@ impl Fake {
                 self.send(chunk(&session, "agent_message_chunk", t));
             } else if let Some(t) = step.get("thought").and_then(Value::as_str) {
                 self.send(chunk(&session, "agent_thought_chunk", t));
+            } else if let Some(req) = step.get("mcp") {
+                let servers = self.shared.lock().await.mcp_servers.clone();
+                let method = req
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tools/list");
+                let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+                let out = match mcp_roundtrip(&servers, method, params).await {
+                    Ok(v) => v.to_string(),
+                    Err(e) => json!({ "fake_error": e }).to_string(),
+                };
+                let t = format!("mcp:{method}:{out}");
+                said.push_str(&t);
+                self.send(chunk(&session, "agent_message_chunk", &t));
             } else if let Some(ms) = step.get("sleep_ms").and_then(Value::as_u64) {
                 let cancelled = tokio::select! {
                     _ = tokio::time::sleep(Duration::from_millis(ms)) => false,
@@ -564,4 +591,63 @@ impl Fake {
             self.send(reply(&sid, json!({ "stopReason": "end_turn" })));
         }
     }
+}
+
+/// One request to the first stdio MCP server the client gave us, as an agent would make it.
+async fn mcp_roundtrip(servers: &Value, method: &str, params: Value) -> Result<Value, String> {
+    let server = servers
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s.get("command").is_some()))
+        .ok_or("no stdio mcpServers entry")?;
+    let cmd = server["command"].as_str().ok_or("no command")?;
+    let args: Vec<String> = server
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut child = tokio::process::Command::new(cmd)
+        .args(&args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|e| format!("spawn: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("stdin")?;
+    let mut lines = BufReader::new(child.stdout.take().ok_or("stdout")?).lines();
+    let mut ask = async |id: u64, method: &str, params: Value| -> Result<Value, String> {
+        let mut line =
+            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }).to_string();
+        line.push('\n');
+        stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        stdin.flush().await.map_err(|e| e.to_string())?;
+        loop {
+            let got = tokio::time::timeout(Duration::from_secs(30), lines.next_line())
+                .await
+                .map_err(|_| "mcp timeout".to_string())?
+                .map_err(|e| e.to_string())?
+                .ok_or("mcp server closed")?;
+            let Ok(v) = serde_json::from_str::<Value>(&got) else {
+                continue;
+            };
+            if v.get("id") == Some(&json!(id)) {
+                return Ok(v
+                    .get("result")
+                    .cloned()
+                    .unwrap_or_else(|| json!({ "error": v.get("error") })));
+            }
+        }
+    };
+    ask(1, "initialize", json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "fake-acp", "version": "0" } })).await?;
+    let result = ask(2, method, params).await;
+    drop(ask);
+    let _ = child.kill().await;
+    result
 }

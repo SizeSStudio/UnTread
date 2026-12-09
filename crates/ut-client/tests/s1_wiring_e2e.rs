@@ -1,0 +1,832 @@
+//! S1 wiring end to end with the real binaries: `ut-relay` + `ut-hub` (empty `UT_HOME`, no Feishu) +
+//! `ut-node` (agent = S0's `fake-acp`) + a headless `ut-client` session, everything on loopback in a
+//! `TempDir`. Nothing here talks to a live system.
+//!
+//! The binaries come from the workspace target dir (`cargo test --workspace` builds them first; set
+//! `UT_E2E_BIN_DIR` to point elsewhere). A missing binary fails the test with what to build.
+//!
+//! 1. `relay_restart_mcp_blob_and_no_event_loss`: pair desktop and node through the relay, give the
+//!    node the seat, run a turn on `console:main` whose agent calls `tools/list` and `tools/call`
+//!    through the node's MCP bridge → relay → hub, upload a > 1 MiB blob, then kill the relay mid-turn
+//!    and start it again: the turn's text on the hub has every chunk exactly once, in order.
+//! 2. `seat_epoch_fence`: freeze the seat node past the takeover; the hub moves the epoch on, the old
+//!    epoch's late chunks never land, and after the node comes back a new run goes through.
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use ut_client::hub_link::{PairingTask, Pumped, Reconnector, RelayHubTransport};
+use ut_client::keystore::DeviceKeyStore;
+use ut_client::pairing::parse_invite_link;
+use ut_client::platform::KeystoreBackend;
+use ut_client::session::{ClientSession, default_desktop_version};
+use ut_client::transport::TransportTimeouts;
+use ut_protocol::api::Command as ApiCommand;
+use ut_protocol::api::types::{DeviceId, Epoch, LaneId, RunId};
+use ut_protocol::relay_deploy::spool::CHUNK_DATA_BYTES;
+
+const MAIN: &str = "console:main";
+/// Chunks per turn; the relay is killed while they stream.
+const CHUNKS: usize = 12;
+
+// ------------------------------------------------------------------ processes
+
+fn bin_dir() -> PathBuf {
+    std::env::var_os("UT_E2E_BIN_DIR").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug"),
+        PathBuf::from,
+    )
+}
+
+fn bin(name: &str) -> PathBuf {
+    let p = bin_dir().join(name);
+    assert!(
+        p.exists(),
+        "{} missing: run `cargo build --workspace --bins` (or `cargo test --workspace`) first",
+        p.display()
+    );
+    p
+}
+
+fn log_dir(tmp: &Path) -> PathBuf {
+    std::env::var_os("UT_E2E_LOG_DIR").map_or_else(|| tmp.to_path_buf(), PathBuf::from)
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .expect("free port")
+        .port()
+}
+
+/// A child with its stdout+stderr captured to a file and its stdout lines kept for waiting on.
+struct Proc {
+    name: &'static str,
+    child: Child,
+    lines: Arc<Mutex<Vec<String>>>,
+    log: PathBuf,
+}
+
+impl Proc {
+    fn spawn(name: &'static str, mut cmd: Command, logs: &Path) -> Self {
+        let log = logs.join(format!("{name}-{}.log", std::process::id()));
+        let err = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)
+            .expect("log file");
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(err))
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {name}: {e}"));
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let out = child.stdout.take().expect("stdout");
+        let l = lines.clone();
+        tokio::spawn(async move {
+            let mut r = BufReader::new(out).lines();
+            while let Ok(Some(line)) = r.next_line().await {
+                l.lock().unwrap().push(line);
+            }
+        });
+        Self {
+            name,
+            child,
+            lines,
+            log,
+        }
+    }
+
+    async fn wait_line(&self, needle: &str, limit: Duration) -> String {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(l) = self
+                .lines
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|l| l.contains(needle))
+            {
+                return l.clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: no `{needle}` within {limit:?}\n{}",
+                self.name,
+                self.tail()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn tail(&self) -> String {
+        let s = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let lines: Vec<&str> = s.lines().collect();
+        lines[lines.len().saturating_sub(40)..].join("\n")
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id().expect("running")
+    }
+
+    async fn stop(mut self) {
+        let _ = self.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
+    }
+}
+
+fn signal(pid: u32, sig: &str) {
+    let ok = std::process::Command::new("kill")
+        .args([sig, &pid.to_string()])
+        .status()
+        .is_ok_and(|s| s.success());
+    assert!(ok, "kill {sig} {pid}");
+}
+
+fn write_private(path: &Path, body: &str) {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).expect("dir");
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(path)
+        .expect("file");
+    f.write_all(body.as_bytes()).expect("write");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+}
+
+async fn wait_for(limit: Duration, what: &str, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+// ------------------------------------------------------------------ the stack
+
+struct Timing {
+    heartbeat_ms: u32,
+    lease_ms: u32,
+    takeover_ms: u32,
+}
+
+struct Stack {
+    dir: TempDir,
+    ut_home: PathBuf,
+    relay_port: u16,
+    relay_cfg: PathBuf,
+    relay: Option<Proc>,
+    hub: Option<Proc>,
+    node: Option<Proc>,
+    hub_id: String,
+}
+
+impl Stack {
+    /// Process logs: the temp dir, or `UT_E2E_LOG_DIR` to keep them after a failure.
+    fn logs(&self) -> PathBuf {
+        log_dir(self.dir.path())
+    }
+
+    fn start_relay(&mut self) {
+        let mut cmd = Command::new(bin("ut-relay"));
+        cmd.args(["--config", self.relay_cfg.to_str().unwrap()])
+            .env("RUST_LOG", "info");
+        self.relay = Some(Proc::spawn("relay", cmd, &self.logs()));
+    }
+
+    async fn wait_relay(&self) {
+        let port = self.relay_port;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .is_err()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "relay not listening\n{}",
+                self.relay.as_ref().map(Proc::tail).unwrap_or_default()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    fn dump(&self) -> String {
+        [&self.relay, &self.hub, &self.node]
+            .iter()
+            .filter_map(|p| p.as_ref())
+            .map(|p| format!("--- {} ---\n{}", p.name, p.tail()))
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Boots relay + hub from an empty `UT_HOME`: a first hub start creates `hub.key` and the rest, the
+/// relay is configured with the `hub_id` it printed, then the hub restarts against the relay.
+async fn boot(t: &Timing) -> Stack {
+    let dir = TempDir::new().expect("tempdir");
+    let ut_home = dir.path().join("ut-home");
+    std::fs::create_dir_all(&ut_home).expect("ut home");
+    let home = dir.path().to_path_buf();
+    let hub_env = |cmd: &mut Command, loopback: u16| {
+        cmd.env("UT_HOME", &ut_home)
+            .env("UT_LOOPBACK", format!("127.0.0.1:{loopback}"))
+            .env("UT_TZ", "UTC")
+            .env("UT_HEARTBEAT_MS", t.heartbeat_ms.to_string())
+            .env("UT_LEASE_MS", t.lease_ms.to_string())
+            .env("UT_SEAT_TAKEOVER_MS", t.takeover_ms.to_string())
+            .env("HOME", &home)
+            .env("RUST_LOG", "info");
+    };
+
+    // 1. First start, no relay: everything is created from nothing.
+    let mut cmd = Command::new(bin("ut-hub"));
+    hub_env(&mut cmd, free_port());
+    let first = Proc::spawn("hub-first", cmd, &log_dir(dir.path()));
+    let up = first.wait_line("hub up", Duration::from_secs(20)).await;
+    let hub_id = up
+        .split(", hub ")
+        .nth(1)
+        .and_then(|s| s.split(',').next())
+        .expect("hub id in `hub up`")
+        .to_owned();
+    assert_eq!(hub_id.len(), 32, "{up}");
+    first.stop().await;
+    // Its pairing link points at loopback; the relay-backed hub writes a new one.
+    let _ = std::fs::remove_file(ut_home.join("pair-link"));
+
+    // 2. Relay registered for this hub.
+    let token: String = (0..32)
+        .map(|i| format!("{:02x}", (i * 37 + 11) % 256))
+        .collect();
+    write_private(&ut_home.join("config/relay.token"), &format!("{token}\n"));
+    let relay_port = free_port();
+    let relay_cfg = dir.path().join("relay.yaml");
+    let digest: String = Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    std::fs::write(
+        &relay_cfg,
+        format!(
+            "listen: 127.0.0.1:{relay_port}\ntrust_proxy: false\nhubs:\n  - hub_id: {hub_id}\n    token_sha256: {digest}\nlimits:\n  conn_per_min: 100000\n"
+        ),
+    )
+    .expect("relay.yaml");
+    let hub_env_relay = |cmd: &mut Command| {
+        hub_env(cmd, free_port());
+        cmd.env("UT_RELAY_URL", format!("ws://127.0.0.1:{relay_port}"));
+    };
+    let mut cmd = Command::new(bin("ut-hub"));
+    hub_env_relay(&mut cmd);
+    let mut stack = Stack {
+        dir,
+        ut_home: ut_home.clone(),
+        relay_port,
+        relay_cfg,
+        relay: None,
+        hub: None,
+        node: None,
+        hub_id,
+    };
+    stack.start_relay();
+    stack.wait_relay().await;
+
+    // 3. The hub again, now with the relay (command built above, before `dir` moved).
+    let hub = Proc::spawn("hub", cmd, &stack.logs());
+    hub.wait_line("hub up", Duration::from_secs(20)).await;
+    stack.hub = Some(hub);
+    stack
+}
+
+/// The desktop: paired over the relay with the hub's own first pairing link, then a live session.
+struct Desktop {
+    session: ClientSession<RelayHubTransport>,
+    rec: Reconnector,
+}
+
+impl Desktop {
+    fn pump(&mut self) -> Pumped {
+        self.rec.pump(&mut self.session)
+    }
+
+    async fn pump_until(
+        &mut self,
+        limit: Duration,
+        what: &str,
+        mut done: impl FnMut(&Self) -> bool,
+    ) {
+        let deadline = Instant::now() + limit;
+        loop {
+            self.pump();
+            if done(self) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "desktop: timed out waiting for {what}; state {:?}",
+                self.session.connection.state()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    fn seat_epoch(&self) -> Option<(Epoch, Option<DeviceId>)> {
+        self.session
+            .store
+            .seat
+            .as_ref()
+            .map(|s| (s.epoch, s.holder.clone()))
+    }
+
+    /// Text of every item of `run` on the main lane, in timeline order.
+    fn run_text(&self, run: &RunId) -> String {
+        self.session
+            .store
+            .items_for_lane(&LaneId::from(MAIN))
+            .iter()
+            .filter(|i| i.run_id.as_ref() == Some(run))
+            .filter_map(|i| i.text.clone())
+            .collect()
+    }
+
+    fn runs(&self) -> Vec<RunId> {
+        let mut v: Vec<RunId> = Vec::new();
+        for i in self.session.store.items_for_lane(&LaneId::from(MAIN)) {
+            if let Some(r) = &i.run_id
+                && !v.contains(r)
+            {
+                v.push(r.clone());
+            }
+        }
+        v
+    }
+
+    /// Posts `text` to the main lane and returns the new run once its last chunk is on the hub.
+    async fn run_turn(&mut self, text: &str, limit: Duration, last: &str) -> RunId {
+        let before = self.runs();
+        self.session
+            .send_command(ApiCommand::ThreadSend {
+                lane: LaneId::from(MAIN),
+                text: text.to_owned(),
+                attachments: vec![],
+            })
+            .expect("send");
+        let deadline = Instant::now() + limit;
+        let mut next_load = Instant::now();
+        loop {
+            self.pump();
+            if Instant::now() >= next_load {
+                let _ = self.session.load_thread(LaneId::from(MAIN));
+                next_load = Instant::now() + Duration::from_millis(400);
+            }
+            if let Some(run) = self.runs().into_iter().find(|r| !before.contains(r))
+                && self.run_text(&run).contains(last)
+            {
+                return run;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "turn `{text}` did not finish (`{last}`)"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+async fn pair_desktop(stack: &Stack, key_store: &DeviceKeyStore) -> Desktop {
+    let link_path = stack.ut_home.join("pair-link");
+    wait_for(
+        Duration::from_secs(20),
+        "the hub's first pairing link",
+        || std::fs::read_to_string(&link_path).is_ok_and(|s| s.contains("relay=")),
+    )
+    .await;
+    let link = std::fs::read_to_string(&link_path).expect("pair-link");
+    let invite = parse_invite_link(link.trim()).expect("invite");
+    assert_eq!(invite.hub_id.0, stack.hub_id);
+    let task = PairingTask::start(
+        &tokio::runtime::Handle::current(),
+        invite,
+        "e2e-desktop".into(),
+        "macos".into(),
+        key_store.clone(),
+        Duration::from_secs(20),
+    );
+    let paired = loop {
+        if let Some(r) = task.try_take() {
+            break r.expect("desktop pairing");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let timeouts = TransportTimeouts {
+        connect: Duration::from_secs(10),
+        handshake: Duration::from_secs(10),
+        beat: Duration::from_secs(60),
+    };
+    let profile = paired.profile.clone();
+    let t = RelayHubTransport::connect(&profile.endpoint, &profile.hub_id, timeouts)
+        .await
+        .expect("desktop connect");
+    let mut session = ClientSession::new(profile.clone(), default_desktop_version(), t, None);
+    let kp = key_store.load(&profile.hub_id).expect("device key");
+    let dev = paired.device_id.clone();
+    session.set_challenge_signer(Box::new(move |ch, h| {
+        kp.sign_challenge(dev.clone(), h, ch)
+            .map_err(|e| e.to_string())
+    }));
+    session.begin_connect().expect("hello");
+    let rec = Reconnector::new(
+        tokio::runtime::Handle::current(),
+        profile.endpoint.clone(),
+        profile.hub_id.clone(),
+        timeouts,
+    );
+    let mut d = Desktop { session, rec };
+    d.pump_until(Duration::from_secs(20), "desktop connected", |d| {
+        d.session.connection.state().is_connected()
+    })
+    .await;
+    d
+}
+
+/// Pairs a node with `ut pair-link --node` + `ut-node pair`, then runs `ut-node run` with `fake-acp`
+/// as its `agy`. Returns the node's device id.
+async fn start_node(stack: &mut Stack, turn: &serde_json::Value) -> DeviceId {
+    let node_home = stack.dir.path().join("node-home");
+    std::fs::create_dir_all(&node_home).expect("node home");
+    // The agent's env is an allowlist; fake-acp finds its script in $HOME.
+    std::fs::write(
+        node_home.join(".fake-acp.json"),
+        serde_json::json!({ "turns": [turn] }).to_string(),
+    )
+    .expect("script");
+
+    let out = Command::new(bin("ut"))
+        .args(["pair-link", "--node"])
+        .env("UT_HOME", &stack.ut_home)
+        .output()
+        .await
+        .expect("ut pair-link");
+    assert!(
+        out.status.success(),
+        "ut pair-link --node: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let link = std::fs::read_to_string(stack.ut_home.join("pair-link")).expect("node link");
+    let url = url::Url::parse(link.trim()).expect("link url");
+    let q = |k: &str| {
+        url.query_pairs()
+            .find(|(a, _)| a == k)
+            .map(|(_, v)| v.into_owned())
+            .unwrap_or_else(|| panic!("link has no {k}"))
+    };
+    let (relay, hub_pub) = (q("relay"), q("pub"));
+    let invite_file = stack.dir.path().join("node-invite");
+    write_private(&invite_file, url.fragment().expect("secret"));
+    let identity = node_home.join("identity.key");
+
+    let out = Command::new(bin("ut-node"))
+        .args([
+            "pair",
+            "--relay",
+            &relay,
+            "--hub-key",
+            &hub_pub,
+            "--name",
+            "e2e-node",
+        ])
+        .arg("--invite-file")
+        .arg(&invite_file)
+        .arg("--identity")
+        .arg(&identity)
+        .arg("--home")
+        .arg(&node_home)
+        .env("HOME", &node_home)
+        .output()
+        .await
+        .expect("ut-node pair");
+    assert!(
+        out.status.success(),
+        "ut-node pair: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let res: serde_json::Value = serde_json::from_slice(&out.stdout).expect("pair result json");
+    assert_eq!(res["status"], "paired", "{res}");
+    let device = DeviceId(res["device_id"].as_str().expect("device_id").to_owned());
+
+    let mut cmd = Command::new(bin("ut-node"));
+    cmd.args([
+        "run",
+        "--relay",
+        &relay,
+        "--hub-key",
+        &hub_pub,
+        "--device-id",
+        &device.0,
+    ])
+    .args(["--expect-hub", &stack.hub_id])
+    .arg("--identity")
+    .arg(&identity)
+    .arg("--agy")
+    .arg(bin("fake-acp"))
+    .arg("--home")
+    .arg(&node_home)
+    .arg("--cache")
+    .arg(node_home.join("cache"))
+    .env("HOME", &node_home)
+    .env("RUST_LOG", "info");
+    stack.node = Some(Proc::spawn("node", cmd, &stack.logs()));
+    device
+}
+
+/// Seat to `node` (the owner ranks it first) and wait until the hub has granted it.
+async fn give_seat(d: &mut Desktop, node: &DeviceId) -> Epoch {
+    d.session
+        .send_command(ApiCommand::NodeSettings {
+            device: node.clone(),
+            max_parallel: None,
+            seat_rank: Some(1),
+        })
+        .expect("node settings");
+    let mut epoch = 0;
+    d.pump_until(
+        Duration::from_secs(40),
+        "the seat on the node",
+        |d| match d.seat_epoch() {
+            Some((e, Some(h))) if &h == node => {
+                epoch = e;
+                true
+            }
+            _ => false,
+        },
+    )
+    .await;
+    epoch
+}
+
+fn chunk_turn(sleep_ms: u64) -> Vec<serde_json::Value> {
+    let mut steps = Vec::new();
+    for i in 1..=CHUNKS {
+        steps.push(serde_json::json!({ "chunk": format!("<c{i:02}>") }));
+        steps.push(serde_json::json!({ "sleep_ms": sleep_ms }));
+    }
+    steps
+}
+
+fn assert_each_chunk_once(text: &str) {
+    let mut last = 0;
+    for i in 1..=CHUNKS {
+        let tag = format!("<c{i:02}>");
+        assert_eq!(
+            text.matches(&tag).count(),
+            1,
+            "{tag} must appear once in {text:?}"
+        );
+        let at = text.find(&tag).unwrap();
+        assert!(at >= last, "{tag} out of order in {text:?}");
+        last = at;
+    }
+}
+
+// ------------------------------------------------------------------ tests
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn relay_restart_mcp_blob_and_no_event_loss() {
+    let started = Instant::now();
+    let mut stack = boot(&Timing {
+        heartbeat_ms: 1_000,
+        lease_ms: 30_000,
+        takeover_ms: 45_000,
+    })
+    .await;
+    let res = tokio::time::timeout(Duration::from_secs(240), async {
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+        let mut d = pair_desktop(&stack, &key_store).await;
+        let t_paired = started.elapsed();
+
+        let mut turn = chunk_turn(250);
+        turn.push(serde_json::json!({ "mcp": { "method": "tools/list" } }));
+        turn.push(serde_json::json!({ "mcp": { "method": "tools/call",
+            "params": { "name": "untread.whoami", "arguments": {} } } }));
+        let node = start_node(&mut stack, &serde_json::Value::Array(turn)).await;
+        let epoch = give_seat(&mut d, &node).await;
+        assert!(epoch >= 1);
+
+        // A run on the seat, its events streamed back, MCP through node bridge → relay → hub.
+        let t0 = Instant::now();
+        let run = d.run_turn("first", Duration::from_secs(60), "mcp:tools/call:").await;
+        let turn_s = t0.elapsed();
+        let text = d.run_text(&run);
+        assert_each_chunk_once(&text);
+        let list = text.split("mcp:tools/list:").nth(1).expect("tools/list result");
+        assert!(list.contains("untread.whoami"), "hub's tool list: {list}");
+        let call = text.split("mcp:tools/call:").nth(1).expect("tools/call result");
+        assert!(call.contains(MAIN) && !call.contains("fake_error"), "whoami: {call}");
+
+        // > 1 MiB blob over the relay, G3 chunks.
+        let blob: Vec<u8> = (0..(1_536 * 1024)).map(|i: u32| (i % 251) as u8).collect();
+        let sha: String = Sha256::digest(&blob).iter().map(|b| format!("{b:02x}")).collect();
+        let t_blob = Instant::now();
+        for (n, part) in blob.chunks(CHUNK_DATA_BYTES).enumerate() {
+            let offset = (n * CHUNK_DATA_BYTES) as u64;
+            d.session
+                .send_blob_chunk(sha.clone(), offset, blob.len() as u64, B64.encode(part))
+                .expect("blob chunk");
+            d.pump();
+        }
+        let stored = stack.ut_home.join("blobs").join(&sha);
+        d.pump_until(Duration::from_secs(60), "blob stored on the hub", |_| stored.exists())
+            .await;
+        let blob_s = t_blob.elapsed();
+        assert_eq!(std::fs::read(&stored).expect("blob"), blob);
+
+        // Kill the relay mid-turn and bring it back on the same port.
+        let before = d.runs();
+        d.session
+            .send_command(ApiCommand::ThreadSend {
+                lane: LaneId::from(MAIN),
+                text: "across a relay restart".into(),
+                attachments: vec![],
+            })
+            .expect("send");
+        let mut next_load = Instant::now();
+        let run2 = loop {
+            d.pump();
+            if Instant::now() >= next_load {
+                let _ = d.session.load_thread(LaneId::from(MAIN));
+                next_load = Instant::now() + Duration::from_millis(200);
+            }
+            if let Some(r) = d.runs().into_iter().find(|r| !before.contains(r))
+                && d.run_text(&r).contains("<c03>")
+            {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        let t_kill = Instant::now();
+        stack.relay.take().expect("relay").stop().await;
+        tokio::time::sleep(Duration::from_millis(1_000)).await;
+        stack.start_relay();
+        stack.wait_relay().await;
+        let mut next_load = Instant::now();
+        loop {
+            d.pump();
+            if Instant::now() >= next_load {
+                let _ = d.session.load_thread(LaneId::from(MAIN));
+                next_load = Instant::now() + Duration::from_millis(400);
+            }
+            if d.run_text(&run2).contains("mcp:tools/call:") {
+                break;
+            }
+            assert!(t_kill.elapsed() < Duration::from_secs(90), "turn did not finish after the relay restart\n{}", stack.dump());
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let recover_s = t_kill.elapsed();
+        assert_each_chunk_once(&d.run_text(&run2));
+        assert!(d.session.connection.state().is_connected());
+        eprintln!(
+            "E2E-NUMBERS paired_s={:.2} turn_s={:.2} blob_1p5mib_s={:.2} relay_restart_to_turn_done_s={:.2}",
+            t_paired.as_secs_f64(),
+            turn_s.as_secs_f64(),
+            blob_s.as_secs_f64(),
+            recover_s.as_secs_f64()
+        );
+    })
+    .await;
+    if res.is_err() {
+        panic!("timed out\n{}", stack.dump());
+    }
+    for p in [stack.node.take(), stack.hub.take(), stack.relay.take()]
+        .into_iter()
+        .flatten()
+    {
+        p.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn seat_epoch_fence() {
+    let mut stack = boot(&Timing {
+        heartbeat_ms: 300,
+        lease_ms: 1_200,
+        takeover_ms: 2_500,
+    })
+    .await;
+    let res = tokio::time::timeout(Duration::from_secs(180), async {
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+        let mut d = pair_desktop(&stack, &key_store).await;
+        // A slow turn: the node is frozen in the middle of it.
+        let node = start_node(&mut stack, &serde_json::Value::Array(chunk_turn(400))).await;
+        let epoch = give_seat(&mut d, &node).await;
+
+        let before = d.runs();
+        d.session
+            .send_command(ApiCommand::ThreadSend {
+                lane: LaneId::from(MAIN),
+                text: "fenced".into(),
+                attachments: vec![],
+            })
+            .expect("send");
+        let mut next_load = Instant::now();
+        let run = loop {
+            d.pump();
+            if Instant::now() >= next_load {
+                let _ = d.session.load_thread(LaneId::from(MAIN));
+                next_load = Instant::now() + Duration::from_millis(200);
+            }
+            if let Some(r) = d.runs().into_iter().find(|r| !before.contains(r))
+                && d.run_text(&r).contains("<c02>")
+            {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        // Freeze the node past the takeover: the hub must move the epoch on.
+        let pid = stack.node.as_ref().expect("node").pid();
+        signal(pid, "-STOP");
+        let mut moved = 0;
+        d.pump_until(
+            Duration::from_secs(20),
+            "the epoch to move past the frozen node",
+            |d| match d.seat_epoch() {
+                Some((e, _)) if e > epoch => {
+                    moved = e;
+                    true
+                }
+                _ => false,
+            },
+        )
+        .await;
+        signal(pid, "-CONT");
+
+        // Old-epoch chunks the node produced or replays after waking never land on the hub.
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        for _ in 0..10 {
+            let _ = d.session.load_thread(LaneId::from(MAIN));
+            d.pump();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let fenced_text = d.run_text(&run);
+        assert!(
+            !fenced_text.contains(&format!("<c{CHUNKS:02}>")),
+            "the old epoch's last chunk must not land: {fenced_text:?}"
+        );
+
+        // The node comes back under a newer epoch and a new run goes through end to end.
+        let mut back = 0;
+        d.pump_until(
+            Duration::from_secs(40),
+            "the seat back on the node",
+            |d| match d.seat_epoch() {
+                Some((e, Some(h))) if h == node && e >= moved => {
+                    back = e;
+                    true
+                }
+                _ => false,
+            },
+        )
+        .await;
+        assert!(
+            back > epoch,
+            "seat came back under a newer epoch ({back} > {epoch})"
+        );
+        let run2 = d
+            .run_turn(
+                "after the fence",
+                Duration::from_secs(60),
+                &format!("<c{CHUNKS:02}>"),
+            )
+            .await;
+        assert_each_chunk_once(&d.run_text(&run2));
+        eprintln!("E2E-NUMBERS fence epoch {epoch} -> {moved} -> {back}");
+    })
+    .await;
+    if res.is_err() {
+        panic!("timed out\n{}", stack.dump());
+    }
+    for p in [stack.node.take(), stack.hub.take(), stack.relay.take()]
+        .into_iter()
+        .flatten()
+    {
+        p.stop().await;
+    }
+}
