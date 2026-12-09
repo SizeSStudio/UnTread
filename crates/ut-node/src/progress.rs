@@ -66,9 +66,19 @@ impl ProgressRecord {
         }
     }
 
-    /// Seed a [`ProgressRecord`] from a hub-provided `Injection` (`resume_context` or `system`)
-    /// when the hub embeds a structured `## Task Progress` / `## Progress` block on `StartSession`.
+    /// Seed a [`ProgressRecord`] from a hub-provided [`Injection`].
+    ///
+    /// Prefers the structured `injection.progress` (`ProgressView`) field when present; falls back
+    /// to parsing a `## Task Progress` / `## Progress` Markdown block in `resume_context` / `system`
+    /// for backwards compatibility.
     pub fn from_injection(lane: LaneId, injection: &Injection) -> Option<Self> {
+        if let Some(ref view) = injection.progress {
+            let mut rec = Self::from_view(view);
+            if rec.lane.0.is_empty() {
+                rec.lane = lane;
+            }
+            return Some(rec);
+        }
         for source in [
             injection.resume_context.as_deref().unwrap_or(""),
             injection.system.as_str(),
@@ -438,12 +448,38 @@ mod tests {
 
     #[test]
     fn progress_record_seeds_from_hub_injection_and_json() {
+        // 1. Structured `Injection.progress` takes precedence over Markdown text fallback.
+        let structured_inj = Injection {
+            system: "Main".into(),
+            resume_context: Some("## Progress (v1)\n- Goal: Legacy Text Goal\n".into()),
+            progress: Some(ProgressView {
+                lane: LaneId("console:main".into()),
+                version: 7,
+                goal: "Structured Goal".into(),
+                done: "Step A".into(),
+                next: "Step B".into(),
+                constraints: "Strict".into(),
+                updated_at: 12345,
+                updated_by: None,
+            }),
+        };
+        let seeded_structured =
+            ProgressRecord::from_injection(LaneId("console:main".into()), &structured_inj)
+                .expect("must seed progress from structured Injection.progress");
+        assert_eq!(seeded_structured.version, 7);
+        assert_eq!(seeded_structured.goal, "Structured Goal");
+        assert_eq!(seeded_structured.done, "Step A");
+        assert_eq!(seeded_structured.next, "Step B");
+        assert_eq!(seeded_structured.constraints, "Strict");
+
+        // 2. Fallback to Markdown block when `Injection.progress` is None.
         let inj = Injection {
             system: "Main".into(),
             resume_context: Some(
                 "# Seat Handoff\n\n## Progress (v4)\n- Goal: Ship v0.30\n- Done: PR 1-4\n- Next: PR 5\n- Constraints: Keep green\n"
                     .into(),
             ),
+            progress: None,
         };
         let seeded = ProgressRecord::from_injection(LaneId("console:main".into()), &inj)
             .expect("must seed progress from hub resume_context");

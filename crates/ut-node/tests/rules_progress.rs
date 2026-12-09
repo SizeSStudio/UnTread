@@ -19,6 +19,7 @@ use ut_node::rules::{
     read_managed_rules_text, sync_managed_rules,
 };
 use ut_protocol::api::types::LaneId;
+use ut_protocol::api::views::ProgressView;
 use ut_protocol::node::{CommandOutcome, Injection, ManagedRules, SessionMode};
 
 fn fake(kind: AgentKind, script: Value) -> AgentPatch {
@@ -85,6 +86,7 @@ async fn s4_3_rules_sync_only_touches_user_files_and_keeps_repo_git_status_clean
     let injection = Injection {
         system: "You are UnTread main agent.".into(),
         resume_context: None,
+        progress: None,
     };
     let persona = build_session_persona(&injection, Some(rules_text), None);
     let patch = fake(AgentKind::Agy, json!({ "turns": [[ {"chunk": "ready"} ]] }));
@@ -151,6 +153,7 @@ async fn s4_7_agy_context_exhaustion_rolls_over_to_new_session_retaining_rules_a
     let base_injection = Injection {
         system: "You are UnTread main agent.".into(),
         resume_context: None,
+        progress: None,
     };
     let base_spec = SessionSpec {
         cwd: work.clone(),
@@ -248,6 +251,7 @@ async fn s4_7_max_tokens_forces_new_session_rollover_even_without_usage_update()
     let base_injection = Injection {
         system: "Main".into(),
         resume_context: None,
+        progress: None,
     };
     let spec = SessionSpec {
         cwd: tmp.path().to_path_buf(),
@@ -308,10 +312,17 @@ async fn s4_7_rollover_seeds_from_hub_injection_and_fires_handle_replacement_hoo
     );
     let inj = Injection {
         system: "Main".into(),
-        resume_context: Some(
-            "## Progress (v2)\n- Goal: Seeded Goal\n- Done: Step 1\n- Next: Step 2\n- Constraints: None\n"
-                .into(),
-        ),
+        resume_context: None,
+        progress: Some(ProgressView {
+            lane: LaneId("console:main".into()),
+            version: 2,
+            goal: "Seeded Goal".into(),
+            done: "Step 1".into(),
+            next: "Step 2".into(),
+            constraints: "None".into(),
+            updated_at: 1000,
+            updated_by: None,
+        }),
     };
     let seeded = ProgressRecord::from_injection(LaneId("console:main".into()), &inj)
         .expect("seeded from hub injection");
