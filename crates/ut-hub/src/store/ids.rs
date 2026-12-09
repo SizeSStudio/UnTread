@@ -36,6 +36,20 @@ pub fn new_run_id() -> String {
     format!("r_{}_{:06x}", ms36(now_ms()), fastrand::u32(..0x0100_0000))
 }
 
+/// Next task id `t<n>` from `kv task.seq` (schema.md `tasks`), in the caller's write transaction so two
+/// writers never take the same number.
+pub fn next_task_id(tx: &super::WriteTx<'_>) -> rusqlite::Result<String> {
+    let n: i64 = tx.query_row(
+        "INSERT INTO kv(key, value_json, updated_at) VALUES ('task.seq', '1', ?1)
+         ON CONFLICT(key) DO UPDATE SET value_json = CAST(CAST(value_json AS INTEGER) + 1 AS TEXT),
+                                        updated_at = excluded.updated_at
+         RETURNING CAST(value_json AS INTEGER)",
+        [tx.now()],
+        |r| r.get(0),
+    )?;
+    Ok(format!("t{n}"))
+}
+
 /// Thread lane id `th_<ms36><4hex>`.
 pub fn new_thread_lane() -> String {
     new_id("th")

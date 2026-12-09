@@ -15,7 +15,7 @@ use ut_protocol::api::roles::AgentChoice;
 use ut_protocol::api::types::*;
 use ut_protocol::api::views::*;
 
-use crate::config::roles::RoleTable;
+use crate::config::roles::{ALL_ROLES, RoleTable, native_tools_open};
 use crate::lane::{InputPayload, wire_parse};
 
 /// Longest `InputView.preview`.
@@ -151,7 +151,7 @@ fn cursor_page<T>(rows: Vec<(T, i64, String)>, limit: u32) -> (Vec<T>, Option<St
 
 const RUN_COLS: &str =
     "id, lane, status, origin_kind, origin_label, agent_json, node_id, epoch, attempt,
-    started_at, ended_at, stop_reason";
+    started_at, ended_at, stop_reason, native_tools_open";
 
 fn run_row(r: &Row<'_>) -> rusqlite::Result<RunView> {
     Ok(RunView {
@@ -169,6 +169,7 @@ fn run_row(r: &Row<'_>) -> rusqlite::Result<RunView> {
         started_at: r.get(9)?,
         ended_at: r.get(10)?,
         stop_reason: r.get(11)?,
+        native_tools_unrestricted: r.get::<_, i64>(12)? != 0,
     })
 }
 
@@ -610,7 +611,7 @@ pub fn tasks(
 
 const REVIEW_COLS: &str =
     "id, handoff_id, lane, repo, branch, base_commit, head_commit, status, verdict,
-    findings, task_id, created_at";
+    findings, task_id, created_at, changed_json, approval_id";
 
 fn review_row(r: &Row<'_>) -> rusqlite::Result<ReviewView> {
     Ok(ReviewView {
@@ -628,6 +629,8 @@ fn review_row(r: &Row<'_>) -> rusqlite::Result<ReviewView> {
         findings: r.get(9)?,
         task_id: r.get::<_, Option<String>>(10)?.map(TaskId),
         created_at: r.get(11)?,
+        changed_during_review: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default(),
+        approval_id: r.get::<_, Option<String>>(13)?.map(ApprovalId),
     })
 }
 
@@ -1247,6 +1250,11 @@ pub fn roles_view(c: &Connection, roles: &RoleTable) -> rusqlite::Result<RolesVi
         loaded_at: meta.map_or(0, |m| m.1),
         roles: map,
         errors,
+        native_tools_open: ALL_ROLES
+            .iter()
+            .copied()
+            .filter(|r| native_tools_open(*r, &role_agent(roles, *r).agent))
+            .collect(),
     })
 }
 

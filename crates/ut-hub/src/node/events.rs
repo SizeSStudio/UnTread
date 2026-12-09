@@ -554,7 +554,7 @@ fn apply(
             stop_reason,
             snapshot,
             head,
-            ..
+            changed_during_review,
         } => {
             // The fence was checked by `accept_event` above in this transaction.
             if let (Some(h), Some(epoch)) = (head, ev.fence.epoch) {
@@ -593,6 +593,8 @@ fn apply(
                     "UPDATE run_items SET status = 'done', ended_at = ?2 WHERE run_id = ?1 AND status = 'streaming'",
                     params![ev.fence.run.0, ev.ts],
                 )?;
+                // A review task's run: verdict, changed files, card (D23).
+                super::review::on_turn_ended(tx, &ev.fence, *stop_reason, changed_during_review)?;
                 after.ended = true;
             }
         }
@@ -897,10 +899,39 @@ async fn result(hub: &NodeHub, r: CommandResult) {
             tracing::info!(run = %run, why, "node did not take the run; re-queued");
             give_back(hub, &run, "node_refused").await;
         }
-        (Pending::Run(run), None) => hub.acked(&run),
+        (Pending::Run(run), None) => {
+            hub.acked(&run);
+            if let CommandOutcome::OneShot {
+                native_tools_unrestricted: true,
+                ..
+            } = &r.outcome
+            {
+                mark_native_tools_open(hub, &run).await;
+            }
+        }
         (Pending::Interject(req), Some(_)) => not_applied(hub, &req).await,
         (Pending::Other(what), Some(why)) => tracing::info!(what, why, "node command not done"),
         _ => {}
+    }
+}
+
+/// D22: the node ran this light call with the agent's native tools on (it can't switch them off). Allowed;
+/// recorded on the run so the run and role views show it, and logged for the audit trail.
+async fn mark_native_tools_open(hub: &NodeHub, run: &RunId) {
+    tracing::info!(run = %run, "light run ran with native tools on (D22)");
+    let r = run.clone();
+    let res = hub
+        .store()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE runs SET native_tools_open = 1 WHERE id = ?1 AND native_tools_open = 0",
+                [&r.0],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await;
+    if let Err(e) = res {
+        tracing::warn!(error = %e, "recording the native-tools mark failed");
     }
 }
 

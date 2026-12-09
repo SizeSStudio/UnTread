@@ -793,3 +793,10 @@ ALTER TABLE messages ADD COLUMN parent_ref TEXT;    -- 直接回复的那条（�
 ALTER TABLE messages ADD COLUMN root_ref TEXT;      -- 回复链的根（飞书 root_id）
 ALTER TABLE messages ADD COLUMN mention_refs TEXT;  -- 被 @ 的人，JSON 数组（open_id）
 ALTER TABLE events ADD COLUMN reviewed_ref TEXT;  -- 模型最近一次判「还没了结」时看过的那条本人回复
+
+-- @migration 5：D23 复核期间节点前后比对出的改动（只列出，不判失败）；D22 轻活带着原生工具跑的标记。
+PRAGMA user_version = 5;
+ALTER TABLE reviews ADD COLUMN changed_json TEXT NOT NULL DEFAULT '[]';  -- TurnEnded.changed_during_review
+ALTER TABLE runs ADD COLUMN native_tools_open INTEGER NOT NULL DEFAULT 0;  -- 1 = agent 关不掉原生工具（agy、pi 跑轻活）
+CREATE TRIGGER cl_runs_tools AFTER UPDATE OF native_tools_open ON runs BEGIN
+  INSERT INTO change_log(ts, entity, ref, op) VALUES (CAST(unixepoch('subsec') * 1000 AS INTEGER), 'run', NEW.id, 'upsert'); END;

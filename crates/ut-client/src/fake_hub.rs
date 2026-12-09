@@ -999,6 +999,8 @@ impl FakeHub {
                 ),
                 task_id: None,
                 created_at: base_ts - 210_000,
+                changed_during_review: Vec::new(),
+                approval_id: None,
             },
         );
 
@@ -1220,6 +1222,7 @@ impl FakeHub {
             loaded_at: base_ts - 86_400_000,
             roles: role_map,
             errors: Vec::new(),
+            native_tools_open: Vec::new(),
         };
 
         let components = vec![

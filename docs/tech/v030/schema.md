@@ -10,6 +10,7 @@ DDL 在同目录 `schema.sql`，以它为准；这里写每张表为什么存在
   - 已落地的段冻结：测试里写死每段 sha256（去掉末尾空白），改旧段即红；要改表结构只能在末尾追加新段，并把它的哈希加进测试。
   - 每段一个 `IMMEDIATE` 事务，`user_version` 在事务里读：两个进程同时开库，后到的等写锁，再看到前一个提交的版本，不会重跑同一段。
   - v2（#361）：`inputs_received` 部分索引；`timers.failures`、`timers.retry_at`。
+  - v3（hub-core ⑤）：`reviews.changed_json`（D23：复核期间节点前后比对出的改动，只列出、不判失败、不回滚）；`runs.native_tools_open`（D22：轻活绑的 agent 关不掉原生工具，带着工具跑并在角色、run 视图标出），触发器 `cl_runs_tools` 让它进事件流。
 - **类型**：全部普通表 `STRICT`，写错类型当场报错。时间是毫秒整数；布尔 0/1；JSON 列以 `_json` 结尾。
 - **枚举**：写在列注释里，不写 `CHECK`。理由：改 `CHECK` 要重建表，而协议只加不减，枚举会长。枚举值和 `ut-protocol` 里的 Rust 枚举同名（snake_case）。例外是守底线的 `CHECK`（`outbox` 的「要确认的必须经审批且哈希一致」、`client_ops` 的「明文邀请不落库」）：这两条只会更严、不会因加枚举值而要改。
 - **外键**：不声明。关系由代码维护；按 id 清理时不想级联。

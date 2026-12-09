@@ -495,6 +495,13 @@
         {
           "description": "一轮结束。节点已提交本地快照 `refs/ut/snap/<lane>/<epoch>/<n>`（不推远端，§4.6）。",
           "properties": {
+            "changed_during_review": {
+              "description": "D23：复核或只读巡检期间如果工作区/HEAD 发生改动，列出变更文件（不判失败、不回滚）。",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
             "ev": {
               "const": "turn_ended",
               "type": "string"
@@ -6286,6 +6293,24 @@
     },
     "ReviewView": {
       "properties": {
+        "approval_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "结论卡（`approvals.kind = review`）。"
+        },
+        "changed_during_review": {
+          "description": "D23：复核期间工作区或 HEAD 被改了的文件（节点前后比对）。只列出，不判失败、不回滚。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "created_at": {
           "format": "int64",
           "type": "integer"
@@ -6490,6 +6515,13 @@
           "format": "int64",
           "type": "integer"
         },
+        "native_tools_open": {
+          "description": "D22：跑轻活、但绑的 agent 关不掉原生工具的角色（带着工具跑），界面标「此角色原生工具未关」。",
+          "items": {
+            "$ref": "#/$defs/RoleName"
+          },
+          "type": "array"
+        },
         "roles": {
           "additionalProperties": false,
           "properties": {
@@ -6641,6 +6673,10 @@
         },
         "lane": {
           "$ref": "#/$defs/LaneId"
+        },
+        "native_tools_unrestricted": {
+          "description": "D22：这一轮的 agent 关不掉原生工具（agy、pi 跑轻活），界面标「原生工具未关」。",
+          "type": "boolean"
         },
         "node": {
           "anyOf": [

@@ -656,6 +656,8 @@ fn handoff(
         && let Some(period) = &row.fallback_handoff
     {
         create_reviews(tx, period, now)?;
+        // D23: each new review becomes a task for the primary agent, in this same transaction.
+        super::review::start_tasks(tx, period, agents.get(AgentSlot::Primary))?;
         tx.execute(
             "UPDATE seat SET fallback_handoff_id = NULL WHERE role = 'main'",
             [],
