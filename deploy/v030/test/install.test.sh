@@ -1,88 +1,55 @@
 #!/bin/bash
 # shellcheck disable=SC2015  # `check && check || fail` is meant: fail when either check fails
-# shellcheck disable=SC2016  # the stand-ins expand $* and $FAKE_LOG when they run, not here
-# deploy/v030/install.sh, real code path, against stand-ins: --prefix moves every path under a temp dir and
-# UT_INSTALL_FAKE_BIN puts fake systemctl / useradd / groupadd / getent / chown / sleep first in PATH, so the script
-# runs everything it would run as root (including the downloaded ut-deploy, a stub here) without touching the host.
-# Covers: refusals before anything live changes, --replace-ts and its order, the trap rollback, --rollback-to-ts,
-# tampered / wrong-key / two-key releases, and the plain --prefix dry run. Throwaway Ed25519 key in a temp dir.
-# Run: bash deploy/v030/test/install.test.sh   (no root, no systemd)
+# deploy/v030/install.sh, real code path, with the real ut-deploy (built with a throwaway key baked in) against
+# stand-ins: --prefix moves every path under a temp dir and UT_INSTALL_FAKE_BIN puts fake systemctl / journalctl /
+# useradd / groupadd / getent / chown / sleep first in PATH (deploy/v030/test/lib.sh), so the script runs everything
+# it would run as root without touching the host.
+# Covers: refusals before anything live changes (incl. a deployer that doesn't run here), --replace-ts and its order,
+# --sync-cmd (runs with TS stopped; data checked again after it), a failed first release and its retry, a live release
+# that doesn't come up and its retry, the trap rollback (deployer, hook, data, TS deployer that never finishes),
+# --rollback-to-ts (incl. a failing step), tampered / wrong-key / two-key releases, and the plain --prefix dry run.
+# Run: bash deploy/v030/test/install.test.sh   (no root, no systemd; builds ut-deploy unless UT_E2E=<dir> is given)
+# The root-only half (owners, flock, enable failure as root): root.test.sh.
 set -euo pipefail
-repo="$(cd "$(dirname "$0")/../../.." && pwd)"
+here="$(cd "$(dirname "$0")" && pwd)"; repo="$(cd "$here/../../.." && pwd)"
+# shellcheck source=deploy/v030/test/lib.sh
+. "$here/lib.sh"
 S=$(mktemp -d); trap 'rm -rf "${S:?}"' EXIT
+S="$(cd "$S" && pwd -P)"
 fail() { echo "FAIL: $*" >&2; [ ! -f "$S/out" ] || sed 's/^/  | /' "$S/out" >&2; exit 1; }
 ok() { echo "ok   $*"; }
 
-# A copy of deploy/v030 whose public key is the throwaway one.
-cp -R "$repo/deploy/v030" "$S/v030"; rm -rf "${S:?}/v030/ut-deploy"
-openssl genpkey -algorithm ed25519 -out "$S/k.pem" 2>/dev/null
-hexof() { openssl pkey -in "$1" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n'; }
-hex=$(hexof "$S/k.pem")
-printf '# test key\n%s\n' "$hex" > "$S/v030/release-signing.pub"
+E2E=${UT_E2E:-}
+if [ -z "$E2E" ]; then E2E="$S/e2e"; bash "$here/build-test-deployer.sh" "$E2E" >/dev/null; fi
+KEY="$E2E/k.pem"; hex=$(cat "$E2E/key.hex")
+make_checkout "$S/v030" "$hex"
 inst=(bash "$S/v030/install.sh")
 
-# Stand-ins. Every call is logged; systemctl reports the TS deployer busy for two polls, the TS units enabled.
-F="$S/fake"; mkdir -p "$F"; export FAKE_LOG="$S/calls"; : > "$FAKE_LOG"
-cat > "$F/systemctl" <<'SH'
-#!/bin/bash
-echo "systemctl $*" >> "$FAKE_LOG"
-case "$1" in
-  is-active) n=$(( $(cat "$FAKE_LOG.busy" 2>/dev/null || echo 0) + 1 )); echo $n > "$FAKE_LOG.busy"
-             if [ $n -le 2 ]; then echo activating; else echo inactive; exit 3; fi ;;
-  is-enabled) case "$2" in ut-deploy.service) echo static ;; ut-relay.service) echo disabled; exit 1 ;; *) echo enabled ;; esac ;;
-esac
-exit 0
-SH
-for c in useradd groupadd chown sleep; do printf '#!/bin/sh\necho "%s $*" >> "$FAKE_LOG"\n' "$c" > "$F/$c"; done
-printf '#!/bin/sh\necho "getent $*" >> "$FAKE_LOG"\nexit 2\n' > "$F/getent"
-chmod +x "$F"/*
-export UT_INSTALL_FAKE_BIN="$F"
+P="$S/root"; U="$P/etc/systemd/system"
+export FAKE_LOG="$S/calls" FAKE_STATE="$S/state" FAKE_APP="$P/srv/data/ut-app" FAKE_UNITS="$U" FAKE_DATA="$P/srv/ut"
+mkdir -p "$FAKE_STATE"; : > "$FAKE_LOG"
+make_fakes "$S/fake"
+export UT_INSTALL_FAKE_BIN="$S/fake"
+echo 2 > "$FAKE_STATE/ts-busy"   # the TS deployer is busy for two polls
+echo active > "$FAKE_STATE/hub"  # the TS hub is running
 
-# A release in the workflow's format. Its ut-deploy is a stub that does what the real one does to the outside world
-# (current link, systemctl start); every file is 0644, as a browser or curl -O leaves a download.
-arch=$(uname -m); rel="$S/rel"; mkdir "$rel"
-for b in ut ut-hub ut-relay ut-node; do echo "fake $b" > "$rel/$b-$arch-linux"; done
-cat > "$rel/ut-deploy-$arch-linux" <<'SH'
-#!/bin/sh
-echo "ut-deploy $* root=$UT_DEPLOY_ROOT data=$UT_DEPLOY_DATA" >> "$FAKE_LOG"
-case "$1" in
-  --status) echo "live: -" ;;
-  --from) tag=$(head -n 1 "$2/VERSION"); mkdir -p "$UT_DEPLOY_ROOT/releases/$tag"
-          ln -sfn "releases/$tag" "$UT_DEPLOY_ROOT/current"; systemctl start ut-hub.service
-          [ ! -e "$UT_DEPLOY_DATA/FAIL" ] || { echo "hub did not come up" >&2; exit 1; } ;;
-esac
-SH
-printf 'ut-v0.30.0\nabc\n' > "$rel/VERSION"
-chmod 0644 "$rel"/*
-sign() { (cd "$rel" && sha256sum -- *-linux VERSION | LC_ALL=C sort -k2 > ../SUMS) && mv "$S/SUMS" "$rel/SHA256SUMS"
-         openssl pkeyutl -sign -inkey "$1" -rawin -in "$rel/SHA256SUMS" -out "$rel/SHA256SUMS.sig"; }
-sign "$S/k.pem"
+a=$(rel_arch); rel="$S/rel"
+make_release "$rel" ut-v0.30.0 "$KEY" "$E2E/ut-deploy"
 
-# The TS install as it is on the server today (hub, deployer, node), and its files.
-P="$(cd "$S" && pwd -P)/root"; U="$P/etc/systemd/system"
-ts_install() {
-  mkdir -p "$U" "$P/etc/ut" "$P/usr/local/bin"
-  cp "$repo"/deploy/hub/{ut-hub.service,ut-deploy.service,ut-deploy.timer} "$repo/deploy/node/ut-node.service" "$U/"
-  cp "$repo/deploy/hub/deploy-hub.env.in" "$P/etc/ut/deploy.env"
-  rm -f "$P/usr/local/bin/ut" "$P/usr/local/bin/sbot"
-  echo ts-cli > "$P/usr/local/bin/ut"; ln -s ut "$P/usr/local/bin/sbot"
-}
-ts_intact() {
-  grep -q 'node hub/src/main.ts' "$U/ut-hub.service" && [ -f "$U/ut-node.service" ] && [ -f "$U/ut-deploy.timer" ] &&
-    grep -q '^UT_DEPLOY_APP=' "$P/etc/ut/deploy.env" && [ "$(cat "$P/usr/local/bin/ut")" = ts-cli ] &&
-    [ "$(readlink "$P/usr/local/bin/sbot")" = ut ]
-}
-run() { : > "$FAKE_LOG"; rm -f "$FAKE_LOG.busy"; "${inst[@]}" "$@" --prefix "$P" > "$S/out" 2>&1; }
+run() { : > "$FAKE_LOG"; rm -f "$FAKE_STATE/busy-n"; "${inst[@]}" "$@" --prefix "$P" > "$S/out" 2>&1; }
 touched_ts() { grep -qE 'systemctl (disable|stop|enable)' "$FAKE_LOG"; }
+live() { readlink "$FAKE_APP/current" 2>/dev/null | sed 's#^releases/##'; }
+restored() { ts_intact && grep -q 'putting it back' "$S/out" && grep -q 'enable --now ut-hub.service' "$FAKE_LOG"; }
 ts_install
 
 run --from "$rel" && fail "fresh install beside the TS units"
 ts_intact && ! touched_ts || fail "refused fresh install changed something"
 ok "plain install refused beside the TS units"
 
-run --from "$rel" --replace-ts && fail "--replace-ts before the §9.3.3 data is in /srv/ut"
-grep -q 'nothing was changed' "$S/out" && ts_intact && ! touched_ts || fail "refusal touched the TS install"
-ok "--replace-ts refused before the data migration, TS untouched"
+run --from "$rel" --replace-ts && fail "--replace-ts before the §9.3.2 data is in /srv/ut"
+grep -q 'nothing was changed' "$S/out" && grep -q -- '--sync-cmd' "$S/out" && ts_intact && ! touched_ts ||
+  fail "refusal touched the TS install, or did not say how to proceed"
+ok "--replace-ts refused before the first data copy, TS untouched"
 
 mkdir -p "$P/srv/ut/config"; : > "$P/srv/ut/secrets.env"; chmod 0644 "$P/srv/ut/secrets.env"
 run --from "$rel" --replace-ts && fail "secrets.env readable by others accepted"
@@ -90,7 +57,25 @@ ts_intact && ! touched_ts || fail "refusal touched the TS install"
 chmod 0600 "$P/srv/ut/secrets.env"
 ok "--replace-ts refused with a 0644 secrets.env"
 
-run --from "$rel" --replace-ts || fail "--replace-ts"
+printf '#!/bin/sh\necho "wrong arch" >&2\nexit 3\n' > "$S/bad-deployer"
+make_release "$S/rel-bad" ut-v0.30.0 "$KEY" "$S/bad-deployer"
+run --from "$S/rel-bad" --replace-ts && fail "a deployer that does not run here"
+grep -q 'does not run on this host; nothing was changed' "$S/out" && ts_intact && ! touched_ts || fail "bad deployer"
+ok "--replace-ts refused when the downloaded ut-deploy does not run here, TS untouched"
+
+# N1: the first release fails (config the new hub can't use, say): TS comes back, nothing of the attempt is "live".
+touch "$FAKE_STATE/hub-fail-ut-v0.30.0"
+run --from "$rel" --replace-ts && fail "failed first release reported success"
+restored || fail "no automatic rollback to TS"
+[ ! -e "$U/ut-relay.service" ] || fail "our relay unit left behind"
+[ -z "$(live)" ] || fail "a release that never came up is still current"
+[ ! -e "$FAKE_APP/state/high-water" ] || fail "a release that never came up set the high-water mark"
+grep -q 'ut-v0.30.0 FAILED prev=- nothing to roll back to' "$FAKE_APP/deploys.log" || fail "not recorded"
+ok "a failed first release rolls back to TS; current withdrawn, no high-water mark"
+
+# Fixed: the retry goes live (it used to report success with the hub down), with the last sync in between.
+rm "$FAKE_STATE/hub-fail-ut-v0.30.0"
+run --from "$rel" --replace-ts --sync-cmd "echo sync-ran >> '$FAKE_LOG'; touch '$P/srv/ut/synced'" || fail "--replace-ts retry"
 for u in ut-hub.service ut-relay.service ut-deploy.service ut-deploy.timer; do
   grep -q '^# managed-by: deploy/v030/install.sh' "$U/$u" || fail "$u is not ours after --replace-ts"
 done
@@ -98,22 +83,29 @@ done
 grep -q '^UT_DEPLOY_ROOT=/srv/data/ut-app$' "$P/etc/ut/deploy.env" || fail "deploy.env not replaced"
 [ "$(readlink "$P/usr/local/bin/ut")" = /srv/data/ut-app/current/ut ] || fail "ut CLI link"
 { [ ! -e "$P/usr/local/bin/sbot" ] && [ ! -L "$P/usr/local/bin/sbot" ]; } || fail "sbot link left behind"
-b=$(sed -n 's/.*--rollback-to-ts \(.*\)$/\1/p' "$S/out"); [ -n "$b" ] || fail "no rollback hint"
+b=$(backup_of "$S/out"); [ -n "$b" ] || fail "no rollback hint"
+said=$(grep -n 'TS backup:' "$S/out" | head -n 1 | cut -d: -f1); moved=$(grep -n 'TS units and files moved' "$S/out" | cut -d: -f1)
+[ -n "$said" ] && [ "$said" -lt "$moved" ] || fail "backup path not printed before the TS units were moved"
 grep -q node "$P$b/units/ut-hub.service" && [ -f "$P$b/units/ut-node.service" ] || fail "TS units not backed up"
 grep -qx 'ut-hub.service enabled' "$P$b/enabled" && grep -qx 'ut-node.service enabled' "$P$b/enabled" ||
   fail "enabled state not recorded"
-[ "$(readlink "$P/srv/data/ut-app/current")" = releases/ut-v0.30.0 ] || fail "first release not switched"
-grep -q "ut-deploy --from .* root=$P/srv/data/ut-app data=$P/srv/ut" "$FAKE_LOG" || fail "downloaded deployer not run (exec bit?)"
-order=$(grep -E 'ut-deploy --status|disable --now ut-deploy.timer|is-active ut-deploy.service|disable --now ut-hub.service|ut-deploy --from|enable ut-hub.service' "$FAKE_LOG" |
-  sed -E 's/ (root|data)=.*//; s/--from .*/--from/' | uniq | tr '\n' '|')
-# The timer is disabled first (before waiting), and again with the other TS units when they are backed up.
-want='ut-deploy --status|systemctl disable --now ut-deploy.timer|systemctl is-active ut-deploy.service|systemctl disable --now ut-hub.service|systemctl disable --now ut-deploy.timer|ut-deploy --from|systemctl enable ut-hub.service|'
+[ "$(live)" = ut-v0.30.0 ] && [ -x "$FAKE_APP/current/ut-hub" ] || fail "first release not switched"
+grep -q ' ut-v0.30.0 ok prev=-' <<< "$(tail -n 1 "$FAKE_APP/deploys.log")" || fail "not recorded as ok"
+[ "$(cat "$FAKE_APP/state/high-water")" = ut-v0.30.0 ] || fail "high-water mark"
+[ -e "$P/srv/ut/synced" ] || fail "--sync-cmd did not run"
+order=$(grep -E 'disable --now ut-deploy.timer|is-active ut-deploy.service|disable --now ut-hub.service|sync-ran|systemctl start ut-hub.service|is-active ut-hub.service|enable ut-hub.service' "$FAKE_LOG" |
+  uniq | tr '\n' '|')
+# The timer is disabled first (before waiting), and again with the other TS units when they are backed up. The sync
+# runs with TS stopped and before the new hub starts; install.sh then checks the unit is active itself.
+want='systemctl disable --now ut-deploy.timer|systemctl is-active ut-deploy.service|systemctl disable --now ut-hub.service|systemctl disable --now ut-deploy.timer|sync-ran|systemctl start ut-hub.service|systemctl is-active ut-hub.service|systemctl enable ut-hub.service|'
 [ "$order" = "$want" ] || fail "order: $order"
 [ "$(grep -c 'is-active ut-deploy.service' "$FAKE_LOG")" = 3 ] || fail "did not wait for the running TS deployer"
+grep -q 'journalctl _SYSTEMD_INVOCATION_ID=inv' "$FAKE_LOG" || fail "the deployer did not read this start's journal"
 grep -q 'chown ut:ut .*/srv/ut$' "$FAKE_LOG" && grep -q 'useradd .* ut-relay' "$FAKE_LOG" || fail "accounts / ownership"
-ok "--replace-ts: checks, wait for TS deployer, back up TS (hub, deployer, node), install, first release"
+ok "retry after the fix goes live: wait for TS deployer, back up TS, last sync, real ut-deploy, hub up, unit active"
 
 run --from "$rel" || fail "second plain run (idempotent)"
+[ "$(live)" = ut-v0.30.0 ] || fail "second run"
 ok "second plain run is idempotent"
 
 run --rollback-to-ts "$b" || fail "--rollback-to-ts"
@@ -128,35 +120,69 @@ mkdir -p "$P/empty-backup/units"; : > "$P/empty-backup/enabled"
 run --rollback-to-ts /empty-backup && fail "empty backup accepted"
 ok "--rollback-to-ts refuses an empty backup"
 
-# The first release fails after the TS hub was stopped: the trap puts TS back.
-touch "$P/srv/ut/FAIL"
-run --from "$rel" --replace-ts && fail "failed first release reported success"
-ts_intact || fail "TS not restored after a failed cutover"
-[ ! -e "$U/ut-relay.service" ] || fail "our relay unit left behind"
-grep -q 'putting it back' "$S/out" && grep -q 'enable --now ut-hub.service' "$FAKE_LOG" || fail "no automatic rollback"
-rm "$P/srv/ut/FAIL"
-ok "a failure after stopping TS rolls back to TS automatically"
+# N1, the other shape: ut-v0.30.0 is current from before, but the hub doesn't come up on it now. The deployer used to
+# call that "already live" and exit 0; now it re-runs the health gate and fails, and install.sh checks the unit too.
+touch "$FAKE_STATE/hub-fail-ut-v0.30.0"
+run --from "$rel" --replace-ts && fail "a live release that does not come up reported success"
+restored || fail "no automatic rollback to TS"
+grep -q 'did not come up when started by hand' "$FAKE_APP/deploys.log" || fail "not recorded"
+rm "$FAKE_STATE/hub-fail-ut-v0.30.0"
+run --from "$rel" --replace-ts || fail "retry after the live release was fixed"
+grep -q 'its last start FAILED' "$S/out" && grep -q 'ok prev=- (started by hand)' <<< "$(tail -n 1 "$FAKE_APP/deploys.log")" ||
+  fail "retry did not go through the health gate"
+run --rollback-to-ts "$(backup_of "$S/out")" || fail "--rollback-to-ts"
+ok "a live release that is down fails the run; after the fix the retry gates it again and succeeds"
+
+run --from "$rel" --replace-ts --sync-cmd false && fail "failing --sync-cmd"
+restored && grep -q -- '--sync-cmd failed' "$S/out" || fail "no rollback after a failed hook"
+! grep -q 'systemctl start ut-hub.service' "$FAKE_LOG" || fail "the new hub started after a failed hook"
+ok "a failing --sync-cmd rolls back to TS before the new hub starts"
+
+run --from "$rel" --replace-ts --sync-cmd "rm -rf '$P/srv/ut/config'" && fail "data gone after the hook"
+restored && grep -q 'not there yet' "$S/out" || fail "data not checked again after the hook"
+mkdir -p "$P/srv/ut/config"
+ok "data is checked again after --sync-cmd; missing data rolls back to TS"
+
+echo forever > "$FAKE_STATE/ts-busy"
+UT_INSTALL_TS_WAIT_SECS=10 run --from "$rel" --replace-ts && fail "TS deployer that never finishes"
+restored && grep -q 'still running after 10s' "$S/out" || fail "no rollback after waiting out the TS deployer"
+grep -q 'enable --now ut-deploy.timer' "$FAKE_LOG" || fail "TS timer not re-enabled"
+echo 2 > "$FAKE_STATE/ts-busy"
+ok "a TS deploy that outlasts the wait: gives up, TS (and its timer) back"
+
+run --from "$rel" --replace-ts || fail "--replace-ts"
+b=$(backup_of "$S/out")
+touch "$FAKE_STATE/fail-enable-now-ut-hub.service"
+run --rollback-to-ts "$b" && fail "a failing rollback step reported success"
+rm "$FAKE_STATE/fail-enable-now-ut-hub.service"
+grep -q 'rollback step failed: sc enable --now ut-hub.service' "$S/out" && grep -q '1 rollback step(s) failed' "$S/out" ||
+  fail "failed step not reported"
+ts_intact && grep -q 'enable --now ut-deploy.timer' "$FAKE_LOG" && grep -q 'enable --now ut-node.service' "$FAKE_LOG" ||
+  fail "steps after the failed one were skipped"
+ok "--rollback-to-ts keeps going past a failed step and reports it"
 
 rm -f "${U:?}"/*
 run --from "$rel" --replace-ts && fail "--replace-ts with no TS unit"
 ok "--replace-ts refused when there is no TS unit"
 
-rm -rf "${P:?}"; mkdir -p "$P/srv/ut"
-echo x >> "$rel/ut-hub-$arch-linux"
+rm -rf "${P:?}" "${FAKE_STATE:?}"; mkdir -p "$P/srv/ut" "$FAKE_STATE"
+echo x >> "$rel/ut-hub-$a-linux"
 run --from "$rel" && fail "tampered release accepted"
 [ ! -e "$P/srv/data/ut-app" ] || fail "tampered release left files"
-sign "$S/k.pem"
+make_release "$rel" ut-v0.30.0 "$KEY" "$E2E/ut-deploy"
 openssl genpkey -algorithm ed25519 -out "$S/k2.pem" 2>/dev/null
-printf '%s\n' "$(hexof "$S/k2.pem")" > "$S/v030/release-signing.pub"
+printf '%s\n' "$(key_hex "$S/k2.pem")" > "$S/v030/release-signing.pub"
 run --from "$rel" && fail "wrong key accepted"
 grep -q '  key ' "$S/out" || fail "openssl's message not shown"
-printf '# current\n%s\n# next\n%s\n' "$(hexof "$S/k2.pem")" "$hex" > "$S/v030/release-signing.pub"
+printf '# current\n%s\n# next\n%s\n' "$(key_hex "$S/k2.pem")" "$hex" > "$S/v030/release-signing.pub"
 run --from "$rel" || fail "second key line not accepted"
-ok "tampered and wrong-key releases refused (openssl output kept); either key line verifies"
+[ "$(live)" = ut-v0.30.0 ] || fail "fresh install not live"
+ok "tampered and wrong-key releases refused (openssl output kept); either key line verifies; fresh install live"
 
-# Without stand-ins --prefix only prints the system commands and never runs the downloaded deployer.
+# Without stand-ins --prefix only prints the system commands; nothing goes live.
 rm -rf "${P:?}"; mkdir -p "$P"
 : > "$FAKE_LOG"; UT_INSTALL_FAKE_BIN="" "${inst[@]}" --from "$rel" --prefix "$P" > "$S/out" 2>&1 || fail "dry run"
-grep -q '(dry) systemctl enable ut-hub.service' "$S/out" && ! grep -q 'ut-deploy --from' "$FAKE_LOG" || fail "dry run ran something"
+grep -q '(dry) systemctl enable ut-hub.service' "$S/out" && ! grep -q systemctl "$FAKE_LOG" && [ -z "$(live)" ] ||
+  fail "dry run ran something"
 ok "plain --prefix is a dry run"
 echo "install.test.sh: ok"

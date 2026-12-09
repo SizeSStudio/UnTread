@@ -309,9 +309,10 @@ TLA+ 留三套，在对应 crate 落成状态机测试（`proptest` / 交错测�
 路径语义按旧布局一一对应※：`/srv/ut` = 主的 `UT_HOME`（`config/`、`secrets.env`、`ut.db`、`agent-home`，即旧 `/srv/sbot`）；`/srv/data/ut-app` = 代码与发布目录（`releases/`、`current` 软链、`ut-deploy` 的 root 专属 `state/`，即旧 `/srv/data/sbot-app`）。细节 `deploy/v030/README.md`。
 
 ### 9.3 原地切换（D9、D12）
+推荐流程：首次拷贝 → `deploy/v030/install.sh --replace-ts --sync-cmd '<最后一次同步>'`（`deploy/v030/README.md`）。
 1. 切换前在一份线上文件副本上完整演练两遍（仓库规矩）：只走 `shadow`，不连飞书长连接、不发消息（同一应用已有长连接时会冲突，见 `log.md`）。
-2. 停 TS 主。2026-12-08 时它是作者 Mac 上 UnTread 桌面端内置的 local-hub；12-09 起在跑的 TS 主是 green VPS 上的 `ut-hub.service`（`log.md`），所以停的是它，unit 同名，由 `deploy/v030/install.sh --replace-ts` 替换（`deploy/v030/README.md`）。旧库只读存档，**不改动**。
-3. 按 §9.2 改路径和账号；在停 TS 主之前带走 `agent-home`（记忆 git、`self/`）、`self.yaml`、配置、`secrets.env`。
+2. 按 §9.2 改路径和账号；TS 主还在跑时做**首次拷贝**：`agent-home`（记忆 git、`self/`）、`self.yaml`、配置、`secrets.env` 进 `/srv/ut`。`--replace-ts` 停 TS 前查不到就拒绝。
+3. 停 TS 主，最后一次同步※。2026-12-08 时它是作者 Mac 上 UnTread 桌面端内置的 local-hub；12-09 起在跑的 TS 主是 green VPS 上的 `ut-hub.service`（`log.md`），所以停的是它，unit 同名，由 `install.sh --replace-ts` 替换：停 TS → 跑 `--sync-cmd`（owner 用它 rsync 上面那些）→ 再查一次数据齐全 → 起新主。钩子失败或数据不齐，自动回到 TS。旧库只读存档，**不改动**。
 4. `ut-deploy` 装预编译 `ut-hub`，`ut.db` 空库起步；接管同一个飞书应用。
 5. 从飞书重读近 30 天※的消息，按 S1 期间比测定下的模型重分拣（§2.3）；花费上限默认 $30※，超了停下问我。
 6. 旧客户端失效；桌面端和节点按新流程配对。

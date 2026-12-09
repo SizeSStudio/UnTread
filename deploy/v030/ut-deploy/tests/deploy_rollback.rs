@@ -15,7 +15,7 @@ use tempfile::TempDir;
 use ut_deploy::Error;
 use ut_deploy::deploy::{self, Config, Outcome, Pending, ROLLBACK_FROM, Request};
 use ut_deploy::service::{Health, Service, UnitInfo};
-use ut_deploy::source::{Dir, Release};
+use ut_deploy::source::{Dir, Release, Source};
 
 const ARCH: &str = "testarch";
 
@@ -180,6 +180,9 @@ struct FakeSystemd {
     data: PathBuf,
     victim: PathBuf,
     logs: PathBuf,
+    state: PathBuf,
+    /// `<state>/pending` as it was at each start.
+    pending_at_start: Vec<String>,
     runs: u32,
     child: Option<(String, Child)>,
     restarted: Vec<String>,
@@ -197,6 +200,8 @@ impl FakeSystemd {
             data: f.cfg.data.clone(),
             victim: f.victim(),
             logs,
+            state: f.cfg.state.clone(),
+            pending_at_start: Vec::new(),
             runs: 0,
             child: None,
             restarted: Vec::new(),
@@ -235,6 +240,8 @@ impl Service for FakeSystemd {
             "start while running: deploy must stop first"
         );
         self.runs += 1;
+        self.pending_at_start
+            .push(fs::read_to_string(self.state.join("pending")).unwrap_or_default());
         let id = format!("run{}", self.runs);
         let out = File::create(self.logs.join(format!("{id}.log"))).unwrap();
         let child = Command::new(self.root.join("current").join("ut-hub"))
@@ -428,12 +435,80 @@ fn first_release_failing_has_nothing_to_roll_back_to() {
     assert_eq!(out, Outcome::FailedNoPrev("ut-v0.30.0".into()));
     assert!(out.is_failure());
     assert!(f.log().contains("FAILED prev=- nothing to roll back to"));
+    assert_eq!(f.current(), None, "withdrawn: a retry is a fresh install");
+    assert!(
+        !deploy::status(&f.cfg).contains("highest live"),
+        "never up, so no high-water mark"
+    );
 
-    // The timer finds it "live" but marked FAILED: it does not start it again.
+    // The timer does not retry a release whose last switch failed.
     let runs = svc.runs;
     let out = f.run(&mut svc, Release::Newest, true).unwrap();
-    assert_eq!(out, Outcome::AlreadyLive("ut-v0.30.0".into()));
+    assert_eq!(out, Outcome::SkippedFailed("ut-v0.30.0".into()));
     assert_eq!(svc.runs, runs);
+
+    // The cause is fixed (same tag re-published here; on a host, config in UT_HOME): a retry by hand goes live.
+    f.publish("ut-v0.30.0", GOOD);
+    let out = f.run(&mut svc, Release::Tag("ut-v0.30.0"), false).unwrap();
+    assert!(matches!(out, Outcome::Live { .. }), "{out:?}");
+    assert!(deploy::status(&f.cfg).contains("highest live: ut-v0.30.0"));
+    // The last switch is ok now (N2): the timer is happy with it.
+    assert_eq!(
+        f.run(&mut svc, Release::Newest, true).unwrap(),
+        Outcome::AlreadyLive("ut-v0.30.0".into())
+    );
+}
+
+#[test]
+fn a_manual_run_puts_a_stopped_or_failed_live_release_through_the_gate() {
+    let f = Fixture::new();
+    let mut svc = FakeSystemd::new(&f);
+    f.live(&mut svc, "ut-v0.30.0");
+    let tag = Release::Tag("ut-v0.30.0");
+
+    // Running: nothing to do.
+    let runs = svc.runs;
+    assert_eq!(
+        f.run(&mut svc, tag, false).unwrap(),
+        Outcome::AlreadyLive("ut-v0.30.0".into())
+    );
+    assert_eq!(svc.runs, runs);
+
+    // Stopped: started through the gate.
+    svc.stop("ut-hub.service").unwrap();
+    assert_eq!(
+        f.run(&mut svc, tag, false).unwrap(),
+        Outcome::Restarted("ut-v0.30.0".into())
+    );
+    assert!(svc.running().is_some());
+
+    // It no longer comes up (say, a config change): non-zero exit, hub left stopped, recorded as FAILED.
+    fs::write(f.rel("ut-v0.30.0").join("ut-hub"), CRASH).unwrap();
+    svc.stop("ut-hub.service").unwrap();
+    let out = f.run(&mut svc, tag, false).unwrap();
+    assert_eq!(out, Outcome::StillDown("ut-v0.30.0".into()));
+    assert!(out.is_failure());
+    assert!(f.log().contains("did not come up when started by hand"));
+    // The timer does not keep starting it.
+    let runs = svc.runs;
+    f.run(&mut svc, Release::Newest, true).unwrap();
+    assert_eq!(svc.runs, runs);
+
+    // Fixed: its last start FAILED, so a manual run re-gates it even if something started it meanwhile.
+    fs::write(f.rel("ut-v0.30.0").join("ut-hub"), GOOD).unwrap();
+    svc.start("ut-hub.service").unwrap();
+    assert_eq!(
+        f.run(&mut svc, tag, false).unwrap(),
+        Outcome::Restarted("ut-v0.30.0".into())
+    );
+    assert_eq!(
+        f.run(&mut svc, tag, false).unwrap(),
+        Outcome::AlreadyLive("ut-v0.30.0".into())
+    );
+    // N2: only the last record counts. The earlier FAILED no longer stops the timer from restarting it.
+    svc.stop("ut-hub.service").unwrap();
+    f.run(&mut svc, Release::Newest, true).unwrap();
+    assert!(svc.running().is_some(), "the timer started it again");
 }
 
 #[test]
@@ -487,10 +562,20 @@ fn wrong_key_and_wrong_tag_are_refused_before_any_binary() {
         matches!(&err, Error::TagMismatch { got, .. } if got == "ut-v0.29.9"),
         "{err}"
     );
-    let err = f.run(&mut svc, Release::Newest, true).unwrap_err();
-    assert!(matches!(&err, Error::TagMismatch { .. }), "{err}");
     assert_eq!(f.current(), None);
     assert_eq!(svc.runs, 0);
+
+    // The timer walks down past both (they failed verification just now and back off) to one that verifies (N5).
+    let out = f.run(&mut svc, Release::Newest, true).unwrap();
+    assert_eq!(
+        out,
+        Outcome::Live {
+            tag: "ut-v0.29.9".into(),
+            prev: None
+        }
+    );
+    assert!(f.log().contains(" ut-v0.31.0 FAILED-PREP "));
+    assert!(f.log().contains(" ut-v0.30.0 FAILED-PREP "));
 
     // Key rotation: the key file's second line verifies too.
     let out = deploy::deploy(&f.cfg, &[other, f.key()], &Dir::tree(&f.src), &mut svc, req).unwrap();
@@ -757,8 +842,8 @@ fn links_in_the_data_dir_are_never_followed() {
         .unwrap_err();
     assert!(matches!(err, Error::Unsafe(_)), "{err}");
     assert_eq!(f.current().as_deref(), Some("ut-v0.30.0"));
-    assert!(svc.running().is_some(), "the live hub is back");
-    assert_eq!(svc.hub_stops(), stops + 1);
+    assert!(svc.running().is_some(), "the live hub kept running");
+    assert_eq!(svc.hub_stops(), stops, "refused before the hub was stopped");
 
     // A hard link to someone else's file: refused too.
     fs::remove_file(f.cfg.data.join("ut.db")).unwrap();
@@ -912,4 +997,138 @@ fn a_deployer_that_does_not_run_here_is_refused() {
     assert_eq!(f.current().as_deref(), Some("ut-v0.30.0"));
     assert_eq!(svc.runs, runs);
     assert!(!f.rel("ut-v0.30.1").exists());
+}
+
+/// A source that is down: the timer must still bring a stopped live hub back.
+struct Offline;
+
+impl Source for Offline {
+    fn tags(&self) -> ut_deploy::Result<Option<Vec<String>>> {
+        Err(Error::Fetch("offline".into()))
+    }
+    fn fetch(&self, _: Option<&str>, name: &str, _: &Path) -> ut_deploy::Result<()> {
+        Err(Error::Fetch(format!("{name}: offline")))
+    }
+}
+
+#[test]
+fn a_bad_newest_release_does_not_block_the_next_one() {
+    let f = Fixture::new();
+    let mut svc = FakeSystemd::new(&f);
+    f.live(&mut svc, "ut-v0.30.0");
+
+    f.publish("ut-v0.30.1", GOOD);
+    // The highest one is signed with a key this deployer doesn't have.
+    let bad = f.publish("ut-v0.30.2", GOOD);
+    let sums = fs::read(bad.join("SHA256SUMS")).unwrap();
+    let other = SigningKey::from_bytes(&[7u8; 32]);
+    fs::write(bad.join("SHA256SUMS.sig"), other.sign(&sums).to_bytes()).unwrap();
+
+    let out = f.run(&mut svc, Release::Newest, true).unwrap();
+    assert_eq!(
+        out,
+        Outcome::Live {
+            tag: "ut-v0.30.1".into(),
+            prev: Some("ut-v0.30.0".into())
+        }
+    );
+    assert!(f.log().contains(" ut-v0.30.2 FAILED-PREP "), "{}", f.log());
+    // Next round: the bad one backs off, and the live one is the next candidate.
+    assert_eq!(
+        f.run(&mut svc, Release::Newest, true).unwrap(),
+        Outcome::SkippedBackoff("ut-v0.30.2".into())
+    );
+
+    // A test build is never picked unasked (N6), only by name.
+    f.publish("ut-v0.31.0-rc.1", GOOD);
+    assert!(!matches!(
+        f.run(&mut svc, Release::Newest, true).unwrap(),
+        Outcome::Live { .. }
+    ));
+    assert_eq!(f.current().as_deref(), Some("ut-v0.30.1"));
+    let out = f
+        .run(&mut svc, Release::Tag("ut-v0.31.0-rc.1"), false)
+        .unwrap();
+    assert!(matches!(out, Outcome::Live { .. }), "{out:?}");
+
+    // GitHub is down and the hub stopped: the timer starts the live release before asking the network.
+    svc.stop("ut-hub.service").unwrap();
+    let req = Fixture::req(Release::Newest, true);
+    let err = deploy::deploy(&f.cfg, &[f.key()], &Offline, &mut svc, req).unwrap_err();
+    assert!(matches!(err, Error::Fetch(_)), "{err}");
+    assert!(svc.running().is_some(), "started without the network");
+}
+
+#[test]
+fn the_snapshot_is_in_pending_before_the_switch_and_never_restored_after_a_start() {
+    let f = Fixture::new();
+    let mut svc = FakeSystemd::new(&f);
+    f.live(&mut svc, "ut-v0.30.0");
+    fs::write(f.cfg.data.join("ut.db"), "good-data").unwrap();
+
+    // The new release's first start already finds its snapshot recorded.
+    f.publish("ut-v0.30.1", SLOW);
+    let out = f.run(&mut svc, Release::Tag("ut-v0.30.1"), false).unwrap();
+    assert!(matches!(out, Outcome::RolledBack { .. }), "{out:?}");
+    let at_new = svc
+        .pending_at_start
+        .iter()
+        .find(|p| p.starts_with("tag ut-v0.30.1\n"))
+        .expect("pending at the new release's start");
+    assert!(
+        at_new.contains(&format!(
+            "snapshot {}",
+            f.cfg.state.join("backups").display()
+        )),
+        "{at_new}"
+    );
+    assert_eq!(f.db(), "good-data");
+
+    // Killed after the rollback switched back (restore done) with the old release started and writing: the snapshot is
+    // still in `pending`, but the next run must not restore it over what the old release wrote since.
+    let snap = f.cfg.state.join("backups").join("1-ut-v0.30.2");
+    fs::create_dir_all(&snap).unwrap();
+    fs::write(snap.join("ut.db"), "stale-snapshot").unwrap();
+    fs::write(f.cfg.data.join("ut.db"), "written-after-rollback").unwrap();
+    fs::write(f.rel("ut-v0.30.0").join(ROLLBACK_FROM), "ut-v0.30.2\n").unwrap();
+    Pending {
+        tag: "ut-v0.30.2".into(),
+        prev: Some("ut-v0.30.0".into()),
+        snapshot: Some(snap.clone()),
+    }
+    .write(&f.cfg)
+    .unwrap();
+    svc.stop("ut-hub.service").unwrap();
+    let out = f.run(&mut svc, Release::Tag("ut-v0.30.0"), false).unwrap();
+    assert_eq!(out, Outcome::AlreadyLive("ut-v0.30.0".into()));
+    assert_eq!(f.db(), "written-after-rollback");
+    assert!(svc.running().is_some());
+    assert!(
+        f.log()
+            .contains("rolled back to ut-v0.30.0 (finished after an interruption)")
+    );
+    assert!(!deploy::status(&f.cfg).contains("interrupted"));
+
+    // Killed after switching to a release that does come up: it is seen up, so its writes stay (no restore).
+    f.publish("ut-v0.30.3", GOOD);
+    let staged = Request {
+        restart: false,
+        ..Fixture::req(Release::Tag("ut-v0.30.3"), false)
+    };
+    f.run_req(&mut svc, staged).unwrap();
+    svc.stop("ut-hub.service").unwrap();
+    Pending {
+        tag: "ut-v0.30.3".into(),
+        prev: Some("ut-v0.30.0".into()),
+        snapshot: Some(snap),
+    }
+    .write(&f.cfg)
+    .unwrap();
+    let out = f.run(&mut svc, Release::Tag("ut-v0.30.3"), false).unwrap();
+    assert_eq!(out, Outcome::AlreadyLive("ut-v0.30.3".into()));
+    assert_eq!(f.db(), "written-after-rollback");
+    assert!(
+        f.log()
+            .contains(" ut-v0.30.3 ok prev=ut-v0.30.0 (after an interrupted deploy)")
+    );
 }

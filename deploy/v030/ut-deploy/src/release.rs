@@ -138,12 +138,29 @@ pub fn version_of(tag: &str) -> Option<Version> {
     })
 }
 
-/// The highest server release tag among `tags`; others are ignored.
-pub fn newest<'a>(tags: impl IntoIterator<Item = &'a str>) -> Option<String> {
-    tags.into_iter()
+impl Version {
+    /// `ut-v0.31.0-rc.1`: a test build. Never picked unasked, whatever the release list says about it (RELEASE.md).
+    pub fn is_prerelease(&self) -> bool {
+        !self.release
+    }
+}
+
+/// What the automatic mode may install, highest first: server release tags without a `-<pre>` suffix. Others (client
+/// tags, test builds, junk) are ignored; only an explicit `--version` installs a test build.
+pub fn candidates<'a>(tags: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut v: Vec<(Version, &str)> = tags
+        .into_iter()
         .filter_map(|t| version_of(t).map(|v| (v, t)))
-        .max_by(|a, b| a.0.cmp(&b.0))
-        .map(|(_, t)| t.to_owned())
+        .filter(|(v, _)| !v.is_prerelease())
+        .collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.dedup_by(|a, b| a.0 == b.0);
+    v.into_iter().map(|(_, t)| t.to_owned()).collect()
+}
+
+/// The highest of [`candidates`].
+pub fn newest<'a>(tags: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    candidates(tags).into_iter().next()
 }
 
 /// `VERSION`: first line is the tag (second is the commit, informational). Must be a server release tag, so it can
@@ -258,17 +275,20 @@ mod tests {
         ] {
             assert!(version_of(bad).is_none(), "{bad}");
         }
+        // A test build is never picked unasked, even when it is the highest.
         assert_eq!(
-            newest([
+            candidates([
                 "client-v9.9.9",
                 "ut-v0.30.2",
                 "ut-v0.30.10",
                 "ut-v0.31.0-rc1",
-                "junk"
-            ])
-            .as_deref(),
-            Some("ut-v0.31.0-rc1")
+                "junk",
+                "ut-v0.30.2",
+            ]),
+            ["ut-v0.30.10", "ut-v0.30.2"]
         );
+        assert_eq!(newest(["ut-v0.31.0-rc1"]), None);
+        assert!(v("ut-v0.31.0-rc1").is_prerelease() && !v("ut-v0.31.0").is_prerelease());
         assert_eq!(newest(["client-v1.0.0"]), None);
     }
 }

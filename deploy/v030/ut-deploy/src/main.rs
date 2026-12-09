@@ -81,9 +81,32 @@ fn config() -> Result<Config, Error> {
         .filter(|u| *u != "-")
         .map(str::to_owned)
         .collect();
+    cfg.as_root = running_as_root()?;
     cfg.health_timeout = secs("UT_DEPLOY_HEALTH_SECS", "15")?;
     cfg.settle = secs("UT_DEPLOY_SETTLE_SECS", "5")?;
     Ok(cfg)
+}
+
+/// The root-only checks (`root:root` releases, a 0700 `state/`, file owners in UT_HOME) guard against root being
+/// tricked; a deployer run by anyone else can't hurt root's files, and can't chown anyway (rehearsals under
+/// `install.sh --prefix`). std has no geteuid and libc's would need `unsafe`, so: who owns a file we just created.
+fn running_as_root() -> Result<bool, Error> {
+    use std::os::unix::fs::MetadataExt;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let p = std::env::temp_dir().join(format!(".ut-deploy-uid-{}-{nanos}", std::process::id()));
+    // create_new: never through a link someone planted under that name.
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&p)
+        .map_err(|e| Error::Config(format!("can't tell who runs this ({}: {e})", p.display())))?;
+    let uid = f.metadata().map(|m| m.uid());
+    let _ = std::fs::remove_file(&p);
+    uid.map(|u| u == 0)
+        .map_err(|e| Error::Config(format!("can't tell who runs this: {e}")))
 }
 
 fn main() -> ExitCode {
@@ -171,6 +194,12 @@ fn run(args: &Args) -> Result<ExitCode, Error> {
         }
         Outcome::FailedNoPrev(tag) => {
             eprintln!("ut-deploy: {tag} did not come up; nothing to roll back to")
+        }
+        Outcome::Restarted(tag) => {
+            println!("ut-deploy: {tag} was not running; started, and it is up")
+        }
+        Outcome::StillDown(tag) => {
+            eprintln!("ut-deploy: {tag} is live but does not come up; the hub is stopped")
         }
     }
     Ok(if outcome.is_failure() {

@@ -4,9 +4,12 @@
 #
 #   sudo bash deploy/v030/install.sh --from <dir>              fresh host: accounts, dirs, units, first release, timer.
 #                                                              Refuses if the TS units of the same names are installed.
-#   sudo bash deploy/v030/install.sh --from <dir> --replace-ts §9.3 cutover: every check first, then stop and back up
-#                                                              the TS units, then the install above. Any failure after
-#                                                              the TS install was touched puts it back (trap).
+#   sudo bash deploy/v030/install.sh --from <dir> --replace-ts [--sync-cmd '<cmd>']
+#                                                              §9.3 cutover: every check first, then stop and back up
+#                                                              the TS units, run <cmd> (the last data sync, TS stopped),
+#                                                              check the data again, then the install above. Any failure
+#                                                              after the TS install was touched puts it back (trap).
+#                                                              Long-running (waits for a TS deploy): run it in tmux.
 #   sudo bash deploy/v030/install.sh --rollback-to-ts <backup> §9.3 step 7: remove the v0.30 units, put the TS ones back.
 #   … --prefix <dir>                                           everything under <dir>, not as root: system commands
 #                                                              (systemctl, useradd, chown …) are only printed, unless
@@ -18,16 +21,18 @@
 # anything from it.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
-mode=fresh; from=""; backup=""; P=""
+mode=fresh; from=""; backup=""; P=""; sync_cmd=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --from) from="$(cd "${2:?--from needs a directory}" && pwd)"; shift 2 ;;
     --replace-ts) mode=replace_ts; shift ;;
+    --sync-cmd) sync_cmd="${2:?--sync-cmd needs a command}"; shift 2 ;;
     --rollback-to-ts) mode=rollback_to_ts; backup="${2:?--rollback-to-ts needs the backup directory}"; shift 2 ;;
     --prefix) mkdir -p "${2:?--prefix needs a dir}"; P="$(cd "$2" && pwd -P)"; shift 2 ;;
-    *) echo "usage: install.sh --from <dir> [--replace-ts] | --rollback-to-ts <backup> [--prefix <dir>]" >&2; exit 64 ;;
+    *) echo "usage: install.sh --from <dir> [--replace-ts [--sync-cmd '<cmd>']] | --rollback-to-ts <backup> [--prefix <dir>]" >&2; exit 64 ;;
   esac
 done
+[ -z "$sync_cmd" ] || [ "$mode" = replace_ts ] || { echo "--sync-cmd goes with --replace-ts" >&2; exit 64; }
 [ "$(id -u)" = 0 ] || [ -n "$P" ] || { echo "run as root (or --prefix <dir> for a rehearsal)" >&2; exit 2; }
 
 # 12 §9.2: code (releases/, current, state/) like the old /srv/data/sbot-app; UT_HOME like the old /srv/sbot.
@@ -37,6 +42,8 @@ OUR_UNITS="ut-hub.service ut-relay.service ut-deploy.service ut-deploy.timer"
 TS_UNITS="$OUR_UNITS ut-node.service"   # the TS node runs on the server too; v0.30's node unit comes with ut-node
 MANAGED='# managed-by: deploy/v030/install.sh'
 REQUIRED_BINS="ut ut-hub ut-relay ut-node ut-deploy"
+# How long to wait for a running TS deploy before giving up (seconds). Tests shorten it.
+TS_WAIT=${UT_INSTALL_TS_WAIT_SECS:-1500}
 
 dry=0
 if [ -n "$P" ]; then
@@ -64,8 +71,11 @@ on_exit() {
   set +e
   if [ "$rc" != 0 ] && [ "$touched" = 1 ] && [ "$finished" = 0 ]; then
     echo "install.sh: failed after touching the TS install; putting it back from ${b#"$P"}" >&2
-    restore_ts "$b"
-    echo "install.sh: TS restored. To retry: fix the cause above, then run --replace-ts again." >&2
+    if restore_ts "$b"; then
+      echo "install.sh: TS restored. To retry: fix the cause above, then run --replace-ts again." >&2
+    else
+      echo "install.sh: TS restore had failed steps (above); finish them by hand, or run --rollback-to-ts ${b#"$P"}" >&2
+    fi
   fi
   [ -z "$STAGE" ] || rm -rf "$STAGE"
   exit "$rc"
@@ -83,7 +93,8 @@ stage_release() {
     install -m 0644 "$from/$f" "$STAGE/$f"
   done
   verify_signature
-  ARCH=$(uname -m)
+  # ut-deploy's names (std::env::consts::ARCH): `uname -m` says arm64 only on a Mac rehearsal.
+  ARCH=$(uname -m); [ "$ARCH" != arm64 ] || ARCH=aarch64
   local b name
   for b in $REQUIRED_BINS; do
     name="$b-$ARCH-linux"
@@ -130,13 +141,13 @@ ensure_accounts() {
   fi
 }
 
-# §9.3.3 data (config/, secrets.env, agent-home …) must be in UT_HOME before the TS hub stops: the new hub reads it on
-# its first start. Fresh installs only warn.
+# §9.3.2 data (config/, secrets.env, agent-home …) must be in UT_HOME: copied once before the cutover (checked before
+# the TS hub stops), and again after the --sync-cmd hook. The new hub reads it on its first start. Fresh installs warn.
 check_config() {
   local strict=$1 d="$P$DATA"
   if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then die "$DATA is not a directory"; fi
   if [ ! -d "$d/config" ] || [ ! -f "$d/secrets.env" ]; then
-    [ "$strict" = 1 ] && die "$DATA/config/ and $DATA/secrets.env are not there yet: copy the §9.3.3 data first (README.md); nothing was changed"
+    [ "$strict" = 1 ] && die "$DATA/config/ and $DATA/secrets.env are not there yet: make the first copy of the §9.3.2 data now, with TS still running, then --replace-ts --sync-cmd '<final sync>' (README.md); nothing was changed"
     say "note: no $DATA/config/ or secrets.env yet; the hub starts with defaults"
   fi
   if [ -f "$d/secrets.env" ]; then
@@ -164,11 +175,11 @@ wait_ts_deployer() {
   if [ "$dry" = 0 ] && [ -e "$P$TS_APP/.lock" ] && command -v flock >/dev/null; then
     exec 8>>"$P$TS_APP/.lock"
     say "waiting for a running TS deploy (its lock)…"
-    flock -w 1500 8 || die "a TS deploy still holds $TS_APP/.lock after 25 min"
+    flock -w "$TS_WAIT" 8 || die "a TS deploy still holds $TS_APP/.lock after ${TS_WAIT}s"
   fi
   local i=0
   while [ "$dry" = 0 ] && [ "$(systemctl is-active ut-deploy.service 2>/dev/null || true)" = activating ]; do
-    i=$((i + 1)); [ "$i" -le 300 ] || die "the TS ut-deploy.service is still running after 25 min"
+    i=$((i + 1)); [ "$i" -le $((TS_WAIT / 5)) ] || die "the TS ut-deploy.service is still running after ${TS_WAIT}s"
     [ "$i" -gt 1 ] || say "waiting for the running TS ut-deploy.service…"
     sleep 5
   done
@@ -199,6 +210,10 @@ first_release() {
     if [ -n "$P" ]; then export UT_DEPLOY_ROOT="$P$ROOT" UT_DEPLOY_DATA="$P$DATA" UT_DEPLOY_STATE="$P$ROOT/state"; fi
     "$DEPLOYER" --from "$STAGE"
   ) || die "the first release did not come up: journalctl -u ut-hub; $ROOT/current/ut-deploy --status"
+  # Not only the deployer's word: the unit must be running now (a deployer that found the release "already live"
+  # used to exit 0 with the hub down).
+  [ "$(systemctl is-active ut-hub.service 2>/dev/null || true)" = active ] ||
+    die "ut-deploy finished but ut-hub.service is not active: journalctl -u ut-hub"
 }
 
 enable_ours() {
@@ -224,6 +239,9 @@ replace_ts() {
   # Nothing live has changed up to here.
   install -d -m 0700 "$P$ETC"
   b=$(mktemp -d "$P$ETC/ts-backup-$(date +%Y%m%dT%H%M%S)-XXXX"); chmod 0700 "$b"; mkdir "$b/units"
+  # Printed first, so a lost session (ssh drop, no tmux) still knows where the TS install went.
+  say "TS backup: ${b#"$P"}"
+  say "if this run dies before it finishes: sudo bash deploy/v030/install.sh --rollback-to-ts ${b#"$P"}"
   local u state
   for u in $TS_UNITS; do
     is_ts_unit "$u" || continue
@@ -244,6 +262,12 @@ replace_ts() {
   if [ -e "$P$BIN/sbot" ] || [ -L "$P$BIN/sbot" ]; then mv "$P$BIN/sbot" "$b/sbot"; fi
   sc daemon-reload
   say "TS units and files moved to ${b#"$P"} (the TS app and data dirs are not touched)"
+  # §9.3.3: TS is stopped, so nothing writes its data any more: the last sync, then the same data check as before.
+  if [ -n "$sync_cmd" ]; then
+    say "last data sync: $sync_cmd"
+    sys bash -c "$sync_cmd" || die "--sync-cmd failed"
+  fi
+  [ "$dry" = 1 ] || check_config 1
   install_files
   first_release
   enable_ours
@@ -253,29 +277,33 @@ replace_ts() {
 }
 
 # Put the TS install back from a backup: our units out, theirs in, and exactly the units that were enabled before
-# enabled and started again (the TS hub opens its old db, which was never touched).
+# enabled and started again (the TS hub opens its old db, which was never touched). Every step is tried even when one
+# fails (getting TS running matters more than a clean stop); returns the number of failed steps.
 restore_ts() {
-  local bk=$1 u state f
+  local bk=$1 u state f errs=0
+  step() { "$@" || { echo "install.sh: rollback step failed: $*" >&2; errs=$((errs + 1)); }; }
   for u in $OUR_UNITS; do
-    if [ -f "$P$UNITS/$u" ] && ! is_ts_unit "$u"; then sc disable --now "$u" || true; rm -f "$P$UNITS/$u"; fi
+    if [ -f "$P$UNITS/$u" ] && ! is_ts_unit "$u"; then step sc disable --now "$u"; step rm -f "$P$UNITS/$u"; fi
   done
-  for u in "$bk"/units/*; do [ -f "$u" ] && cp -p "$u" "$P$UNITS/"; done
-  [ -f "$bk/deploy.env" ] && cp -p "$bk/deploy.env" "$P$ETC/deploy.env"
-  our_cli_link && rm -f "$P$BIN/ut"
-  for f in ut sbot; do if [ -e "$bk/$f" ] || [ -L "$bk/$f" ]; then cp -P "$bk/$f" "$P$BIN/$f"; fi; done
-  sc daemon-reload
+  for u in "$bk"/units/*; do if [ -f "$u" ]; then step cp -p "$u" "$P$UNITS/"; fi; done
+  if [ -f "$bk/deploy.env" ]; then step cp -p "$bk/deploy.env" "$P$ETC/deploy.env"; fi
+  if our_cli_link; then step rm -f "$P$BIN/ut"; fi
+  for f in ut sbot; do if [ -e "$bk/$f" ] || [ -L "$bk/$f" ]; then step cp -P "$bk/$f" "$P$BIN/$f"; fi; done
+  step sc daemon-reload
   if [ -f "$bk/enabled" ]; then
     while read -r u state; do
-      case "$state" in enabled) sc enable --now "$u" ;; esac
+      case "$state" in enabled) step sc enable --now "$u" ;; esac
     done < "$bk/enabled"
   fi
+  [ "$errs" = 0 ] || echo "install.sh: $errs rollback step(s) failed" >&2
+  return "$errs"
 }
 
 rollback_to_ts() {
   local bk="$P$backup"
   [ -d "$bk/units" ] && [ -f "$bk/enabled" ] || die "$backup is not a backup made by --replace-ts"
   [ -n "$(ls -A "$bk/units")" ] || die "$backup holds no TS unit; nothing to restore"
-  restore_ts "$bk"
+  restore_ts "$bk" || die "some steps failed (listed above); the rest was done. Fix those by hand"
   say "TS units restored and started; $ROOT and $DATA are kept for inspection"
 }
 

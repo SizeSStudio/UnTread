@@ -7,7 +7,14 @@ use crate::{Error, Result};
 
 /// `deploy/v030/release-signing.pub`. The release workflow checks its signature against the same file, so a release
 /// that this binary can't verify is never published.
-pub const BAKED: &str = include_str!("../../release-signing.pub");
+///
+/// Tests that run the real binary end to end (`deploy/v030/test/`) build it with `UT_DEPLOY_TEST_KEYS=<hex>` to bake a
+/// throwaway key instead. Compile time only: nothing at run time can change the keys, and the release workflow
+/// refuses to build with this variable set.
+pub const BAKED: &str = match option_env!("UT_DEPLOY_TEST_KEYS") {
+    Some(k) => k,
+    None => include_str!("../../release-signing.pub"),
+};
 
 /// Two lines at most: the current key and, during a rotation, the next one (RELEASE.md「换钥」).
 pub const MAX_KEYS: usize = 2;

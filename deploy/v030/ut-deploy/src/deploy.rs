@@ -5,7 +5,7 @@
 //! <root>/current -> releases/<tag>          what the units run
 //! <root>/deploys.log                        `<unix secs> <tag> <ok|FAILED|FAILED-PREP|staged> prev=<tag|->[ …]`
 //! <state>/high-water                        highest tag that ever went live here                 root only, 0700
-//! <state>/pending                           a deploy between "hub stopped" and its outcome
+//! <state>/pending                           a deploy between "hub stopped" and its outcome (with its snapshot)
 //! <state>/backups/<unix secs>-<tag>/        `ut.db` snapshots taken before each switch, newest 3
 //! <data>/ut.db                              the hub's database (UT_HOME), owned by the hub's account
 //! ```
@@ -139,8 +139,14 @@ pub enum Outcome {
         failed: String,
         to: String,
     },
-    /// Nothing to roll back to; `current` stays on the failed release, the hub stopped.
+    /// Nothing to roll back to; `current` is withdrawn (so a retry is a fresh install, not "already live") and the
+    /// hub stopped.
     FailedNoPrev(String),
+    /// By hand: the live release was not running (or its last start failed), so it went through the health gate
+    /// again and came up.
+    Restarted(String),
+    /// By hand: same, but it did not come up; the hub is left stopped.
+    StillDown(String),
 }
 
 impl Outcome {
@@ -151,6 +157,7 @@ impl Outcome {
                 | Self::RollbackUnhealthy { .. }
                 | Self::SwitchBackFailed { .. }
                 | Self::FailedNoPrev(_)
+                | Self::StillDown(_)
         )
     }
 }
@@ -172,6 +179,14 @@ pub fn deploy(
     if req.restart {
         recover(cfg, svc);
     }
+    // The timer brings a stopped live release back before it asks the network anything: GitHub being down must not
+    // keep the hub down.
+    if req.restart
+        && req.if_new
+        && let Some(live) = current_tag(&cfg.root)
+    {
+        ensure_running(cfg, svc, &live);
+    }
 
     let incoming = cfg.releases().join(".incoming");
     remove_tree(&incoming)?;
@@ -185,9 +200,12 @@ pub fn deploy(
         Ok(Checked::Done(outcome)) => {
             let _ = fs::remove_dir_all(&incoming);
             if let Outcome::AlreadyLive(tag) = &outcome {
-                set_high_water(cfg, tag);
-                if req.restart {
-                    ensure_running(cfg, svc, tag);
+                // Only a release that was seen up is a high-water mark; `current` alone may be one that never was.
+                if last_switch(cfg, tag) == Some(Switch::Ok) {
+                    set_high_water(cfg, tag);
+                }
+                if req.restart && !req.if_new {
+                    return restart_live_if_down(cfg, svc, tag);
                 }
             }
             return Ok(outcome);
@@ -232,6 +250,10 @@ enum Checked {
 }
 
 /// Manifest, signature and `VERSION` land in `incoming` and are checked before anything outside it changes.
+///
+/// Automatic mode walks the published releases from the highest down: one that fails verification (bad signature,
+/// a tag that isn't what its signed `VERSION` says, a broken download) is recorded with backoff and the next one is
+/// tried, so one bad release can't block every later upgrade. It stops at the live release or the high-water mark.
 fn check_release(
     cfg: &Config,
     keys: &[VerifyingKey],
@@ -239,22 +261,145 @@ fn check_release(
     req: Request<'_>,
     incoming: &Path,
 ) -> Result<Checked> {
-    let pinned =
-        match req.release {
-            Release::Tag(t) => {
-                release::check_tag(t)?;
-                Some(t.to_owned())
+    let (cands, listed): (Vec<Option<String>>, bool) = match req.release {
+        Release::Tag(t) => {
+            release::check_tag(t)?;
+            (vec![Some(t.to_owned())], false)
+        }
+        Release::Newest => match src.tags()? {
+            None => (vec![None], false),
+            Some(tags) => {
+                let c = release::candidates(tags.iter().map(String::as_str));
+                if c.is_empty() {
+                    return Err(Error::Fetch(format!(
+                        "no {TAG_PREFIX}<major>.<minor>.<patch> release is published"
+                    )));
+                }
+                (c.into_iter().map(Some).collect(), true)
             }
-            Release::Newest => match src.tags()? {
-                None => None,
-                Some(tags) => Some(release::newest(tags.iter().map(String::as_str)).ok_or_else(
-                    || Error::Fetch(format!("no {TAG_PREFIX}* release is published")),
-                )?),
-            },
-        };
+        },
+    };
+    let mut skipped: Option<Outcome> = None;
+    let mut failed: Option<Error> = None;
+    for pinned in cands {
+        // A listed or asked-for tag is judged by name before anything is downloaded; the signed VERSION must match.
+        if let Some(t) = &pinned {
+            match judge(cfg, req, t)? {
+                Judged::Install => {}
+                Judged::Skip(o) if listed => {
+                    skipped.get_or_insert(o);
+                    continue;
+                }
+                Judged::Skip(o) | Judged::Stop(o) => {
+                    return match failed {
+                        Some(e) => Err(e),
+                        None => Ok(Checked::Done(skipped.unwrap_or(o))),
+                    };
+                }
+            }
+        }
+        let checked = fetch_checked(keys, src, pinned.as_deref(), incoming);
+        match checked {
+            Ok((tag, manifest)) => {
+                if pinned.is_none()
+                    && let Judged::Skip(o) | Judged::Stop(o) = judge(cfg, req, &tag)?
+                {
+                    return Ok(Checked::Done(o));
+                }
+                return Ok(Checked::New {
+                    tag,
+                    manifest,
+                    pinned,
+                });
+            }
+            Err(e) => {
+                let Some(t) = pinned.as_deref().filter(|_| listed) else {
+                    if let Some(t) = pinned.as_deref() {
+                        note(
+                            cfg,
+                            t,
+                            PREP_FAILED,
+                            current_tag(&cfg.root).as_deref(),
+                            &format!(" {}", one_line(&e)),
+                        );
+                    }
+                    return Err(e);
+                };
+                eprintln!("ut-deploy: {t}: {e}; trying the next release");
+                note(
+                    cfg,
+                    t,
+                    PREP_FAILED,
+                    current_tag(&cfg.root).as_deref(),
+                    &format!(" {}", one_line(&e)),
+                );
+                remove_tree(incoming)?;
+                mkdir_mode(incoming, 0o700)?;
+                failed.get_or_insert(e);
+            }
+        }
+    }
+    match (failed, skipped) {
+        (Some(e), _) => Err(e),
+        (None, Some(o)) => Ok(Checked::Done(o)),
+        (None, None) => Err(Error::Fetch("no release to install".into())),
+    }
+}
+
+enum Judged {
+    Install,
+    /// Not this one, but a lower one may do (failed after the switch, or backing off).
+    Skip(Outcome),
+    /// Not this one, and nothing lower either (it is live, or not above the high-water mark).
+    Stop(Outcome),
+}
+
+fn judge(cfg: &Config, req: Request<'_>, tag: &str) -> Result<Judged> {
+    if current_tag(&cfg.root).as_deref() == Some(tag) {
+        if !req.if_new {
+            eprintln!("ut-deploy: {tag} is already live");
+        }
+        return Ok(Judged::Stop(Outcome::AlreadyLive(tag.to_owned())));
+    }
+    if let Some(high) = high_mark(cfg)
+        && let (Some(t), Some(h)) = (version_of(tag), version_of(&high))
+    {
+        if req.if_new && t <= h {
+            if t < h {
+                eprintln!(
+                    "ut-deploy: newest published {tag} is below {high}, which went live here; not installing"
+                );
+            }
+            return Ok(Judged::Stop(Outcome::SkippedNotNewer {
+                tag: tag.to_owned(),
+                high,
+            }));
+        }
+        if !req.if_new && t < h && !req.allow_downgrade {
+            return Err(Error::Downgrade {
+                tag: tag.to_owned(),
+                high,
+            });
+        }
+    }
+    if req.if_new
+        && let Some(skip) = skip_reason(cfg, tag)
+    {
+        return Ok(Judged::Skip(skip));
+    }
+    Ok(Judged::Install)
+}
+
+/// `SHA256SUMS` + `.sig` verified under the baked keys, then `VERSION` against them; the tag it names must be `pinned`.
+fn fetch_checked(
+    keys: &[VerifyingKey],
+    src: &dyn Source,
+    pinned: Option<&str>,
+    incoming: &Path,
+) -> Result<(String, Manifest)> {
     let get = |name: &str| -> Result<PathBuf> {
         let dest = incoming.join(name);
-        src.fetch(pinned.as_deref(), name, &dest)?;
+        src.fetch(pinned, name, &dest)?;
         Ok(dest)
     };
     let sums = get(release::SUMS)?;
@@ -270,46 +415,15 @@ fn check_release(
         &fs::read_to_string(&version).map_err(Error::io("read", &version))?,
     )?;
     // Also for a tag the release list chose: an old signed release served under a newer name is refused.
-    if let Some(want) = &pinned
-        && *want != tag
+    if let Some(want) = pinned
+        && want != tag
     {
         return Err(Error::TagMismatch {
-            wanted: want.clone(),
+            wanted: want.to_owned(),
             got: tag,
         });
     }
-
-    if current_tag(&cfg.root).as_deref() == Some(tag.as_str()) {
-        if !req.if_new {
-            eprintln!("ut-deploy: {tag} is already live");
-        }
-        return Ok(Checked::Done(Outcome::AlreadyLive(tag)));
-    }
-    if let Some(high) = high_mark(cfg)
-        && let (Some(t), Some(h)) = (version_of(&tag), version_of(&high))
-    {
-        if req.if_new && t <= h {
-            if t < h {
-                eprintln!(
-                    "ut-deploy: newest published {tag} is below {high}, which went live here; not installing"
-                );
-            }
-            return Ok(Checked::Done(Outcome::SkippedNotNewer { tag, high }));
-        }
-        if !req.if_new && t < h && !req.allow_downgrade {
-            return Err(Error::Downgrade { tag, high });
-        }
-    }
-    if req.if_new
-        && let Some(skip) = skip_reason(cfg, &tag)
-    {
-        return Ok(Checked::Done(skip));
-    }
-    Ok(Checked::New {
-        tag,
-        manifest,
-        pinned,
-    })
+    Ok((tag, manifest))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,6 +446,9 @@ fn go_live(
     }
     check_ours(cfg, svc, &cfg.hub_unit)?;
     check_space(cfg)?;
+    // What the snapshot will open, checked without following anything before the hub goes down: a link or a foreign
+    // file there is refused with the hub still running.
+    check_data(cfg)?;
 
     // Written before the hub goes down: a deployer killed from here on is finished by the next run (`recover`).
     let mut pending = Pending {
@@ -344,8 +461,15 @@ fn go_live(
         clear_pending(cfg);
         return Err(e);
     }
-    // The hub is down from here on: if preparing the switch fails, bring the live release back before reporting.
-    let snapshot = match snapshot_db(cfg, tag).and_then(|s| switch(&cfg.root, tag).map(|()| s)) {
+    // The hub is down from here on: if preparing the switch fails, bring the live release back before reporting. The
+    // snapshot is in `pending` before `current` moves, so a run killed right after the switch can still restore it.
+    let prepared = snapshot_db(cfg, tag).and_then(|snap| {
+        pending.snapshot = snap.clone();
+        pending.write(cfg)?;
+        switch(&cfg.root, tag)?;
+        Ok(snap)
+    });
+    let snapshot = match prepared {
         Ok(s) => s,
         Err(e) => {
             if let Some(p) = prev
@@ -360,11 +484,6 @@ fn go_live(
             return Err(e);
         }
     };
-    pending.snapshot = snapshot.clone();
-    if let Err(e) = pending.write(cfg) {
-        eprintln!("ut-deploy: {e}");
-    }
-
     let out = if wait_up(cfg, svc) {
         note(cfg, tag, "ok", prev, "");
         set_high_water(cfg, tag);
@@ -467,6 +586,9 @@ fn wait_up(cfg: &Config, svc: &mut dyn Service) -> bool {
             Ok(Health::Dead) => return false,
             Ok(Health::Up) => {
                 if up_since.get_or_insert_with(Instant::now).elapsed() >= cfg.settle {
+                    // A release that came up may have written to ut.db: restoring the snapshot after this would lose
+                    // that, so an interrupted run must not do it.
+                    forget_snapshot(cfg);
                     return true;
                 }
             }
@@ -505,6 +627,10 @@ fn roll_back(
         extra = format!(" (ut.db restore failed: {})", one_line(&e));
     }
     let Some(to) = prev.filter(|p| cfg.releases().join(p).is_dir()) else {
+        // Withdrawn, so a retry after the cause is fixed installs again instead of finding the failed release "live".
+        if let Err(e) = withdraw_current(&cfg.root) {
+            eprintln!("ut-deploy: {e}");
+        }
         note(
             cfg,
             tag,
@@ -578,27 +704,46 @@ fn recover(cfg: &Config, svc: &mut dyn Service) {
         eprintln!("ut-deploy: {e}");
     }
     let prev = p.prev.as_deref();
-    if current_tag(&cfg.root).as_deref() == Some(p.tag.as_str()) {
+    let live = current_tag(&cfg.root);
+    if live.as_deref() == Some(p.tag.as_str()) {
+        // Switched, outcome unknown. The snapshot is still in `pending` only if no release was seen up since it was
+        // taken, so restoring it loses nothing.
         if wait_up(cfg, svc) {
             note(cfg, &p.tag, "ok", prev, " (after an interrupted deploy)");
             set_high_water(cfg, &p.tag);
         } else {
             roll_back(cfg, svc, &p.tag, prev, p.snapshot.as_deref());
         }
-    } else if p.snapshot.is_some() {
-        // The switch happened (the snapshot is recorded only after it) and the rollback was cut short.
-        roll_back(cfg, svc, &p.tag, prev, p.snapshot.as_deref());
     } else {
-        if !wait_up(cfg, svc) {
+        // Not switched, or already switched back (a rollback restores before it switches back): either way ut.db is
+        // what the live release should open, so nothing is restored, only started.
+        let rolled = live.as_deref().is_some_and(|l| {
+            fs::read_to_string(cfg.releases().join(l).join(ROLLBACK_FROM))
+                .is_ok_and(|f| f.trim() == p.tag)
+        });
+        let up = wait_up(cfg, svc);
+        if !up {
             eprintln!("ut-deploy: the live release did not come back up");
         }
-        note(
-            cfg,
-            &p.tag,
-            PREP_FAILED,
-            prev,
-            " interrupted before the switch",
-        );
+        if rolled {
+            let to = live.as_deref().unwrap_or("-");
+            let how = if up { "" } else { ", which is not up" };
+            note(
+                cfg,
+                &p.tag,
+                "FAILED",
+                Some(to),
+                &format!(" rolled back to {to}{how} (finished after an interruption)"),
+            );
+        } else {
+            note(
+                cfg,
+                &p.tag,
+                PREP_FAILED,
+                prev,
+                " interrupted before the switch",
+            );
+        }
     }
     clear_pending(cfg);
 }
@@ -620,7 +765,7 @@ fn ensure_running(cfg: &Config, svc: &mut dyn Service, tag: &str) {
     if !matches!(state.as_str(), "inactive" | "failed") {
         return;
     }
-    if matches!(skip_reason(cfg, tag), Some(Outcome::SkippedFailed(_))) {
+    if last_switch(cfg, tag) == Some(Switch::Failed) {
         eprintln!(
             "ut-deploy: {} is {state} and the live {tag} is marked FAILED; not starting it \
              (ut-deploy --version <good tag> --allow-downgrade)",
@@ -637,6 +782,45 @@ fn ensure_running(cfg: &Config, svc: &mut dyn Service, tag: &str) {
             "ut-deploy: {} did not come up; see journalctl -u {}",
             cfg.hub_unit, cfg.hub_unit
         );
+    }
+}
+
+/// By hand, on the live release: if the hub is not running, or the last start of this release failed, put it through
+/// the health gate again; a non-zero exit when it still doesn't come up (`install.sh` retrying a failed first release).
+fn restart_live_if_down(cfg: &Config, svc: &mut dyn Service, tag: &str) -> Result<Outcome> {
+    check_ours(cfg, svc, &cfg.hub_unit)?;
+    let state = svc.active_state(&cfg.hub_unit)?;
+    let failed = last_switch(cfg, tag) == Some(Switch::Failed);
+    if !failed && !matches!(state.as_str(), "inactive" | "failed") {
+        return Ok(Outcome::AlreadyLive(tag.to_owned()));
+    }
+    eprintln!(
+        "ut-deploy: {} is {state} on the live {tag}{}; starting it through the health gate",
+        cfg.hub_unit,
+        if failed {
+            " (its last start FAILED)"
+        } else {
+            ""
+        }
+    );
+    svc.stop(&cfg.hub_unit)?;
+    if wait_up(cfg, svc) {
+        note(cfg, tag, "ok", None, " (started by hand)");
+        set_high_water(cfg, tag);
+        restart_others(cfg, svc);
+        Ok(Outcome::Restarted(tag.to_owned()))
+    } else {
+        if let Err(e) = svc.stop(&cfg.hub_unit) {
+            eprintln!("ut-deploy: {e}");
+        }
+        note(
+            cfg,
+            tag,
+            "FAILED",
+            None,
+            " did not come up when started by hand",
+        );
+        Ok(Outcome::StillDown(tag.to_owned()))
     }
 }
 
@@ -700,6 +884,17 @@ pub fn current_tag(root: &Path) -> Option<String> {
     let tag = target.strip_prefix("releases").ok()?.to_str()?.to_owned();
     release::check_tag(&tag).ok()?;
     Some(tag)
+}
+
+/// Remove `current` (a link in a root-only directory) so nothing is live.
+fn withdraw_current(root: &Path) -> Result<()> {
+    let cur = root.join("current");
+    match fs::symlink_metadata(&cur) {
+        Ok(m) if m.file_type().is_symlink() => {
+            fs::remove_file(&cur).map_err(Error::io("remove", &cur))
+        }
+        _ => Ok(()),
+    }
 }
 
 pub fn status(cfg: &Config) -> String {
@@ -830,10 +1025,20 @@ fn note(cfg: &Config, tag: &str, what: &str, prev: Option<&str>, rest: &str) {
     }
 }
 
-/// Timer mode: a tag that failed after the switch is not retried; one whose preparation failed waits, doubling.
-fn skip_reason(cfg: &Config, tag: &str) -> Option<Outcome> {
-    let log = fs::read_to_string(cfg.root.join(LOG)).ok()?;
-    let (mut preps, mut last) = (0u32, 0u64);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Switch {
+    Ok,
+    Failed,
+}
+
+/// From `deploys.log`, for `tag`: the outcome recorded after its last switch (`ok` / `FAILED`), and the preparation
+/// failures since then (count, time of the last one). Only the last switch counts: a release that failed once and
+/// later came up is not "failed".
+fn history(cfg: &Config, tag: &str) -> (Option<Switch>, u32, u64) {
+    let Ok(log) = fs::read_to_string(cfg.root.join(LOG)) else {
+        return (None, 0, 0);
+    };
+    let (mut sw, mut preps, mut last) = (None, 0u32, 0u64);
     for l in log.lines() {
         let mut f = l.split(' ');
         let (Some(secs), Some(t), Some(what)) = (f.next(), f.next(), f.next()) else {
@@ -843,13 +1048,27 @@ fn skip_reason(cfg: &Config, tag: &str) -> Option<Outcome> {
             continue;
         }
         match what {
-            "FAILED" => return Some(Outcome::SkippedFailed(tag.to_owned())),
+            "ok" => (sw, preps) = (Some(Switch::Ok), 0),
+            "FAILED" => (sw, preps) = (Some(Switch::Failed), 0),
             PREP_FAILED => {
                 preps += 1;
                 last = secs.parse().unwrap_or(0);
             }
             _ => {}
         }
+    }
+    (sw, preps, last)
+}
+
+fn last_switch(cfg: &Config, tag: &str) -> Option<Switch> {
+    history(cfg, tag).0
+}
+
+/// Timer mode: a tag whose last switch failed is not retried; one whose preparation failed waits, doubling.
+fn skip_reason(cfg: &Config, tag: &str) -> Option<Outcome> {
+    let (sw, preps, last) = history(cfg, tag);
+    if sw == Some(Switch::Failed) {
+        return Some(Outcome::SkippedFailed(tag.to_owned()));
     }
     if preps == 0 {
         return None;
@@ -868,9 +1087,10 @@ fn high_water(cfg: &Config) -> Option<String> {
     version_of(t).map(|_| t.to_owned())
 }
 
-/// The higher of the recorded mark and `current` (a host that predates the mark file).
+/// The higher of the recorded mark and `current` if that was seen up (a host that predates the mark file).
 fn high_mark(cfg: &Config) -> Option<String> {
-    [high_water(cfg), current_tag(&cfg.root)]
+    let live = current_tag(&cfg.root).filter(|t| last_switch(cfg, t) == Some(Switch::Ok));
+    [high_water(cfg), live]
         .into_iter()
         .flatten()
         .filter_map(|t| version_of(&t).map(|v| (v, t)))
@@ -947,6 +1167,18 @@ impl Pending {
     }
 }
 
+/// A release came up: the snapshot in `pending` (if any) is stale from now on.
+fn forget_snapshot(cfg: &Config) {
+    if let Some(mut p) = Pending::read(cfg)
+        && p.snapshot.is_some()
+    {
+        p.snapshot = None;
+        if let Err(e) = p.write(cfg) {
+            eprintln!("ut-deploy: {e}");
+        }
+    }
+}
+
 fn clear_pending(cfg: &Config) {
     let p = cfg.state.join(PENDING);
     if let Err(e) = fs::remove_file(&p)
@@ -1019,6 +1251,30 @@ fn data_dir(cfg: &Config) -> Result<Metadata> {
             cfg.data.display()
         )))
     }
+}
+
+/// `lstat` only, before the hub goes down: each `ut.db*` is absent or a plain file with one link, owned by the data
+/// directory's owner. `copy_out` checks the opened file again (the hub's account could swap it in between).
+fn check_data(cfg: &Config) -> Result<()> {
+    let data = data_dir(cfg)?;
+    for name in DB_FILES {
+        let p = cfg.data.join(name);
+        let m = match fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io("stat", &p)(e)),
+            Ok(m) => m,
+        };
+        if !m.is_file() || m.nlink() != 1 || (cfg.as_root && m.uid() != data.uid()) {
+            return Err(Error::Unsafe(format!(
+                "{} is not a plain file of the data directory's owner (type {:?}, links {}, uid {}); the hub was not stopped",
+                p.display(),
+                m.file_type(),
+                m.nlink(),
+                m.uid()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// The hub is stopped, so copying the files is a consistent snapshot (no reader of `ut.db`'s format needed here).
