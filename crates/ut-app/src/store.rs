@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 use nsh_core::prelude::*;
 use ut_client::app_state::{DesktopAppState, ProjectTab};
 use ut_client::blob_spool::UploadWakeup;
-use ut_protocol::api::types::{ActionId, LaneId, ProjectId};
+use ut_protocol::api::types::{ActionId, ItemId, LaneId, ProjectId};
 
 use crate::ui::controls::pick_directory_async;
 
@@ -41,10 +41,12 @@ pub(crate) struct AppStore {
 }
 
 impl AppStore {
-    pub(crate) fn new_demo() -> Self {
+    pub(crate) fn new_demo(show_demo_controls: bool) -> Self {
+        let mut state = DesktopAppState::new_connected_demo();
+        state.show_demo_controls = show_demo_controls;
         Self {
             owner: Owner::current(),
-            inner: stored(DesktopAppState::new_connected_demo()),
+            inner: stored(state),
             rev: signal(0),
         }
     }
@@ -186,6 +188,57 @@ impl AppStore {
                     let _ = app.add_project_directory(dir);
                 });
             });
+        });
+    }
+
+    pub(crate) fn close_open_thread(self, lane: LaneId) {
+        self.mutate(|app| app.close_open_thread(&lane));
+    }
+
+    pub(crate) fn toggle_diff_panel(self) {
+        self.mutate(DesktopAppState::toggle_diff_panel);
+    }
+
+    pub(crate) fn open_diff_for_file(self, file: Option<String>) {
+        self.mutate(|app| app.open_diff_for_file(file));
+    }
+
+    pub(crate) fn toggle_diff_mode(self) {
+        self.mutate(DesktopAppState::toggle_diff_mode);
+    }
+
+    pub(crate) fn select_diff_file(self, path: String) {
+        self.mutate(|app| app.select_diff_file(path));
+    }
+
+    pub(crate) fn toggle_progress(self) {
+        self.mutate(DesktopAppState::toggle_progress);
+    }
+
+    pub(crate) fn toggle_tool_expanded(self, item_id: ItemId) {
+        self.mutate(|app| app.toggle_tool_expanded(&item_id));
+    }
+
+    pub(crate) fn set_active_thread_agent(self, agent_id: Option<&'static str>) {
+        self.mutate(|app| app.set_active_thread_agent(agent_id));
+    }
+
+    pub(crate) fn stop_active_run(self) {
+        self.mutate(DesktopAppState::stop_active_run);
+    }
+
+    pub(crate) fn resume_active_run(self) {
+        self.mutate(DesktopAppState::resume_active_run);
+    }
+
+    pub(crate) fn simulate_live_stream(self) {
+        self.mutate(DesktopAppState::simulate_live_stream_on_active_lane);
+    }
+
+    pub(crate) fn open_html_in_browser(self, path: String) {
+        let spawn_os = crate::should_spawn_os_browser();
+        self.mutate(|app| {
+            let _ = app.open_html_artifact(&path, spawn_os);
         });
     }
 }

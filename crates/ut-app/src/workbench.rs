@@ -123,8 +123,8 @@ fn main_panel(store: AppStore) -> AnyElement {
 }
 
 /// Root workbench view mounted inside the desktop window.
-pub(crate) fn workbench() -> impl IntoElement {
-    let store = AppStore::new_demo();
+pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
+    let store = AppStore::new_demo(show_demo_controls);
     let dock_layout = signal(initial_workbench_layout());
 
     install_tray(move || store.read(|app| app.waiting_count()));

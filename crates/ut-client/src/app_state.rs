@@ -1,15 +1,16 @@
 //! UI-independent desktop workbench controller backed by [`ClientSession`] and `/api/v1` types
 //! (`docs/tech/12-rust-migration.md` §5.1).
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ut_protocol::api::project::{ActionNodeKeyword, ActionNodeSel};
 use ut_protocol::api::types::{
-    ActionId, AgentSlot, BlobRef, ClientOpId, DeviceId, LaneId, ProjectId,
+    ActionId, AgentId, AgentSlot, AgentSpec, BlobRef, ClientOpId, DeviceId, ItemId, LaneId,
+    ProjectId,
 };
 use ut_protocol::api::views::{
     ChannelKind, Identity, OutboxStatus, PatrolStatus, ProjectView, SeatPhase, SeatView,
@@ -21,8 +22,10 @@ use crate::blob_spool::{
     ChunkReader, DEFAULT_MAX_ATTACHMENT_BYTES, SpoolWriter, SpooledBlob, UploadWakeup,
 };
 use crate::connection::ConnectionState;
+use crate::diff_parser::{ParsedFileDiff, parse_diff_payload};
+use crate::platform;
 use crate::session::{BlobPutOutcome, ClientSession, FakeHubTransport};
-use crate::workbench::{AttachmentMeta, ComposerState, DiffViewMode};
+use crate::workbench::{AttachmentMeta, ComposerState, DEMO_STREAM_CHUNKS, DiffViewMode};
 use crate::write_queue::WriteOutcome;
 
 /// Maximum number of 64 KiB `BlobPut` chunks transmitted within a single [`DesktopAppState::poll_events`]
@@ -100,6 +103,11 @@ enum PendingWriteAction {
         text: String,
         attachments: Vec<AttachmentMeta>,
     },
+    SetThreadAgent {
+        agent_id: Option<String>,
+    },
+    StopRun,
+    ResumeRun,
 }
 
 enum AttachmentSource {
@@ -134,12 +142,26 @@ pub struct DesktopAppState {
     pub session: ClientSession<FakeHubTransport>,
     /// True when connected to the built-in in-memory `FakeHub` demo instead of a live hub.
     pub is_demo_mode: bool,
+    /// When `true`, exposes debug/demo simulation controls (hidden from normal UI by default).
+    pub show_demo_controls: bool,
     /// Device id of this local machine's paired node (used when adding local directories via `rfd`).
     pub local_node_id: Option<DeviceId>,
     /// Configurable per-attachment upload size limit in bytes (default: 16 MiB).
     pub max_attachment_bytes: u64,
     pub route: DesktopRoute,
     pub active_lane: LaneId,
+    /// Open concurrent threads pinned in the multi-thread tab strip (12 §5.1).
+    pub open_threads: Vec<LaneId>,
+    /// Whether the right-side Diff inspector is currently open on the thread screen.
+    pub show_diff: bool,
+    /// Currently selected file path inside the Diff inspector.
+    pub selected_diff_file: Option<String>,
+    /// Whether the collapsible Progress record (`Query::Progress`) is open.
+    pub show_progress: bool,
+    /// Tool call items expanded to show full input/locations/diff action.
+    pub expanded_tools: HashSet<ItemId>,
+    /// Last HTML artifact handed off to the OS browser (never embedded in app).
+    pub last_opened_html: Option<String>,
     pub diff_mode: DiffViewMode,
     pub composer: ComposerState,
     /// Action waiting for explicit user confirmation (`action.confirm == true`).
@@ -173,13 +195,21 @@ impl DesktopAppState {
             .projects_sorted()
             .first()
             .map(|p| p.id.clone());
+        let mut open_threads = Vec::new();
         if let Some(pid) = &first_project {
             let _ = session.load_project_status(pid.clone());
-            if let Some(first_thread) = session.store.threads_for_project(pid).first() {
-                let lid = first_thread.id.clone();
+            let initial_lanes: Vec<LaneId> = session
+                .store
+                .threads_for_project(pid)
+                .into_iter()
+                .take(2)
+                .map(|t| t.id.clone())
+                .collect();
+            for lid in initial_lanes {
                 let _ = session.load_thread(lid.clone());
                 let _ = session.load_diff(lid.clone());
-                let _ = session.load_progress(lid);
+                let _ = session.load_progress(lid.clone());
+                open_threads.push(lid);
             }
         }
 
@@ -187,10 +217,17 @@ impl DesktopAppState {
         Self {
             session,
             is_demo_mode: true,
+            show_demo_controls: false,
             local_node_id: Some(DeviceId::from("node-mac-main")),
             max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
             route,
             active_lane: main_lane,
+            open_threads,
+            show_diff: false,
+            selected_diff_file: None,
+            show_progress: false,
+            expanded_tools: HashSet::new(),
+            last_opened_html: None,
             diff_mode: DiffViewMode::Split,
             composer: ComposerState::default(),
             confirming_action: None,
@@ -674,6 +711,217 @@ impl DesktopAppState {
         self.session.store.can_send_to_lane(&self.active_lane)
     }
 
+    /// Closes an open tab in the parallel multi-thread strip and focuses a neighbor if needed.
+    pub fn close_open_thread(&mut self, lane: &LaneId) {
+        self.open_threads.retain(|id| id != lane);
+        if &self.active_lane == lane {
+            if let Some(next) = self.open_threads.first().cloned() {
+                self.select_thread(next);
+            } else {
+                self.open_main_chat();
+            }
+        }
+    }
+
+    /// Toggles the right-hand Diff inspector panel on the active thread.
+    pub fn toggle_diff_panel(&mut self) {
+        self.show_diff = !self.show_diff;
+        if self.show_diff {
+            let _ = self.session.load_diff(self.active_lane.clone());
+            self.sync_selected_diff_file();
+        }
+    }
+
+    /// Opens the Diff inspector focused on a specific file path (or first changed file).
+    pub fn open_diff_for_file(&mut self, file: Option<String>) {
+        self.show_diff = true;
+        let _ = self.session.load_diff(self.active_lane.clone());
+        if file.is_some() {
+            self.selected_diff_file = file;
+        } else {
+            self.sync_selected_diff_file();
+        }
+    }
+
+    /// Toggles `DiffView` between Split and Unified layouts.
+    pub fn toggle_diff_mode(&mut self) {
+        self.diff_mode = match self.diff_mode {
+            DiffViewMode::Split => DiffViewMode::Unified,
+            DiffViewMode::Unified => DiffViewMode::Split,
+        };
+    }
+
+    /// Selects a specific file in the Diff inspector.
+    pub fn select_diff_file(&mut self, path: String) {
+        self.selected_diff_file = Some(path);
+    }
+
+    /// Returns parsed per-file diffs for the active lane.
+    pub fn active_lane_diffs(&self) -> Vec<ParsedFileDiff> {
+        self.session
+            .store
+            .diffs_by_lane
+            .get(&self.active_lane)
+            .map(parse_diff_payload)
+            .unwrap_or_default()
+    }
+
+    /// Returns the currently selected parsed file diff for `DiffView`.
+    pub fn selected_parsed_diff(&self) -> Option<ParsedFileDiff> {
+        let diffs = self.active_lane_diffs();
+        if let Some(target) = &self.selected_diff_file
+            && let Some(found) = diffs.iter().find(|d| &d.path == target)
+        {
+            return Some(found.clone());
+        }
+        diffs.into_iter().next()
+    }
+
+    /// Toggles the collapsible Progress panel (`Query::Progress`).
+    pub fn toggle_progress(&mut self) {
+        self.show_progress = !self.show_progress;
+        if self.show_progress {
+            let _ = self.session.load_progress(self.active_lane.clone());
+        }
+    }
+
+    /// Toggles expansion of a tool call item in the timeline.
+    pub fn toggle_tool_expanded(&mut self, item_id: &ItemId) {
+        if !self.expanded_tools.remove(item_id) {
+            self.expanded_tools.insert(item_id.clone());
+        }
+    }
+
+    /// Switches the agent for the active thread only (`None` resets to role default).
+    pub fn set_active_thread_agent(&mut self, agent_id: Option<&str>) {
+        let agent = agent_id.map(|id| AgentSpec {
+            agent: AgentId::from(id),
+            model: None,
+        });
+        match self.session.send_command(Command::ThreadSetAgent {
+            lane: self.active_lane.clone(),
+            agent,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions.insert(
+                    op_id,
+                    PendingWriteAction::SetThreadAgent {
+                        agent_id: agent_id.map(str::to_owned),
+                    },
+                );
+                self.poll_events();
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Stops the active run on the current thread (`Command::RunStop`).
+    pub fn stop_active_run(&mut self) {
+        match self.session.send_command(Command::RunStop {
+            lane: self.active_lane.clone(),
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::StopRun);
+                self.poll_events();
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Resumes an interrupted run on the current thread (`Command::RunResume`).
+    pub fn resume_active_run(&mut self) {
+        match self.session.send_command(Command::RunResume {
+            lane: self.active_lane.clone(),
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::ResumeRun);
+                self.poll_events();
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Feeds simulated streaming `Delta`/`Snapshot` frames on the active lane through `FakeHub`.
+    pub fn simulate_live_stream_on_active_lane(&mut self) {
+        let lane = self.active_lane.clone();
+        let frames = self
+            .session
+            .transport
+            .hub
+            .emit_simulated_stream(&lane, DEMO_STREAM_CHUNKS);
+        self.session.transport.push_server_frames(frames);
+        let _ = self.session.poll_events();
+    }
+
+    /// Hands a local `.html`/`.htm` artifact off to the OS default browser (never embeds HTML).
+    ///
+    /// Targets with a URL scheme or `://` are routed through [`Self::open_external_url`] so D3's
+    /// external URL whitelist always applies (N10). Local paths must be absolute, `.html`/`.htm`,
+    /// and exist on disk.
+    pub fn open_html_artifact(&mut self, path: &str, spawn_os_process: bool) -> bool {
+        if platform::has_url_scheme(path) {
+            return self.open_external_url(path, spawn_os_process);
+        }
+        let p = Path::new(path);
+        let target = match platform::validate_html_file_target(p) {
+            Ok(t) => t,
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                return false;
+            }
+        };
+        if spawn_os_process {
+            if let Err(err) = platform::open_html_file_in_os_browser(p) {
+                self.notice = Some(err.to_string());
+                return false;
+            }
+            self.last_opened_html = Some(target.clone());
+            self.notice = Some(format!("已交由系统浏览器打开：{target}"));
+        } else {
+            self.last_opened_html = Some(target.clone());
+            self.notice = Some(format!(
+                "已交由系统浏览器打开：{target}（测试模式未启动进程）"
+            ));
+        }
+        true
+    }
+
+    /// Opens an external URL (`https://`, `http://`, `mailto:`) directly in the OS browser (D3),
+    /// rejecting `javascript:`, unauthorized `file:`, and `-` prefixes, and reflecting spawn status.
+    pub fn open_external_url(&mut self, url: &str, spawn_os_process: bool) -> bool {
+        let target = match platform::validate_opener_target(url) {
+            Ok(t) if platform::can_open_in_os_browser(t) => t.to_owned(),
+            Ok(_) => {
+                self.notice = Some(format!("不允许打开不安全的链接：{url}"));
+                return false;
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                return false;
+            }
+        };
+        if spawn_os_process {
+            if let Err(err) = platform::open_in_os_browser(&target) {
+                self.notice = Some(err.to_string());
+                return false;
+            }
+            self.notice = Some(format!("已用系统浏览器打开：{target}"));
+        } else {
+            self.notice = Some(format!(
+                "已用系统浏览器打开：{target}（测试模式未启动进程）"
+            ));
+        }
+        true
+    }
+
     fn advance_uploads(&mut self, chunk_budget: &mut usize) -> bool {
         if self.active_uploads.is_empty() {
             return false;
@@ -951,6 +1199,18 @@ impl DesktopAppState {
                         let _ = self.session.load_project_status(project_id);
                         self.notice = Some("已完成巡检并刷新状态页".to_owned());
                     }
+                    (Some(PendingWriteAction::SetThreadAgent { agent_id }), _) => {
+                        self.notice = Some(match agent_id {
+                            Some(id) => format!("当前线程已切换 agent 为 {id}"),
+                            None => "当前线程已恢复角色默认 agent".to_owned(),
+                        });
+                    }
+                    (Some(PendingWriteAction::StopRun), _) => {
+                        self.notice = Some("已发送停止指令".to_owned());
+                    }
+                    (Some(PendingWriteAction::ResumeRun), _) => {
+                        self.notice = Some("已继续当前线程".to_owned());
+                    }
                     (Some(PendingWriteAction::SendMessage { .. }), _) => {}
                     _ => {}
                 }
@@ -1077,6 +1337,17 @@ impl DesktopAppState {
         }
     }
 
+    fn sync_selected_diff_file(&mut self) {
+        let diffs = self.active_lane_diffs();
+        let valid = self
+            .selected_diff_file
+            .as_ref()
+            .is_some_and(|sel| diffs.iter().any(|d| &d.path == sel));
+        if !valid {
+            self.selected_diff_file = diffs.first().map(|d| d.path.clone());
+        }
+    }
+
     fn execute_action_now(&mut self, project_id: ProjectId, action_id: ActionId) {
         if let Ok(op_id) = self.session.send_command(Command::ActionRun {
             project: project_id,
@@ -1102,6 +1373,16 @@ impl DesktopAppState {
 
     fn switch_active_lane(&mut self, lane: LaneId) {
         self.active_lane = lane.clone();
+        if self
+            .session
+            .store
+            .threads
+            .get(&lane)
+            .is_some_and(|t| t.project_id.is_some())
+            && !self.open_threads.contains(&lane)
+        {
+            self.open_threads.push(lane.clone());
+        }
         let restored = self.session.store.draft_for_lane(&lane).to_owned();
         self.composer.set_draft(restored);
         let restored_atts = self
@@ -1114,6 +1395,7 @@ impl DesktopAppState {
         let _ = self.session.load_thread(lane.clone());
         let _ = self.session.load_diff(lane.clone());
         let _ = self.session.load_progress(lane);
+        self.sync_selected_diff_file();
     }
 }
 
@@ -1896,5 +2178,30 @@ mod tests {
         );
         assert_eq!(app2.composer.draft, "终态兜底必须触发");
         assert_eq!(app2.composer.attachments.len(), 1);
+    }
+
+    #[test]
+    fn external_url_and_html_openers_enforce_d3_rules_and_reject_leading_dash() {
+        let mut app = DesktopAppState::new_connected_demo();
+        assert!(app.open_external_url("https://example.invalid/docs", false));
+        assert!(!app.open_external_url("javascript:alert(1)", false));
+        assert!(!app.open_external_url("file:///etc/passwd", false));
+        assert!(!app.open_external_url("-a https://example.invalid", false));
+
+        assert!(!app.open_html_artifact("-evil.html", false));
+        assert!(!app.open_html_artifact("file:///tmp/x.html", false));
+        assert!(!app.open_html_artifact("smb://evil.invalid/a.html", false));
+        assert!(!app.open_html_artifact("relative/audit.html", false));
+        assert!(!app.open_html_artifact("/nonexistent/audit.html", false));
+        // Scheme URL with https:// routes through external URL D3 whitelist cleanly.
+        assert!(app.open_html_artifact("https://example.invalid/audit.html", false));
+
+        // Real existing absolute .html file passes local validation.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let real_html = dir.path().join("audit.html");
+        std::fs::write(&real_html, "<html><body>ok</body></html>").expect("write html");
+        let real_path = real_html.display().to_string();
+        assert!(app.open_html_artifact(&real_path, false));
+        assert_eq!(app.last_opened_html.as_deref(), Some(real_path.as_str()));
     }
 }

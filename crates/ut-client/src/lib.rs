@@ -5,6 +5,7 @@
 pub mod app_state;
 pub mod blob_spool;
 pub mod connection;
+pub mod diff_parser;
 pub mod fake_hub;
 #[cfg(target_os = "windows")]
 mod ffi;
