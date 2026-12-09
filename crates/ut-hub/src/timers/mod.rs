@@ -11,7 +11,7 @@
 //! `catchup` with the number of skipped occurrences, so "the daily reading arrives; a missed one is re-run
 //! and flagged" (12 §6 acceptance 6) holds without a burst of stale runs.
 //!
-//! Failed deliveries: a once-timer stays active and retries with backoff ([`MAX_FAILURES`] tries, then
+//! Failed deliveries (a handler error, a lane that no longer exists, no handler for the kind): a once-timer stays active and retries with backoff ([`MAX_FAILURES`] tries, then
 //! `gave_up` and a [`TimerAlert`]); a periodic one moves on (its next period is the retry) and alerts after
 //! [`MAX_FAILURES`] failures in a row. If the wall clock steps back after a fire, periodic dues left more
 //! than a period ahead are pulled back, so a brief forward jump does not silence a timer.
@@ -142,6 +142,10 @@ pub enum TimerError {
     OnceWithoutDue,
     #[error("cron {0:?} has no next occurrence")]
     NoNext(String),
+    /// Nobody takes the fire: its lane is gone or no handler is registered for its kind. Counts as a
+    /// failed delivery (retried, then `gave_up` + alert), never as a silent finish.
+    #[error("timer {id}: {why}")]
+    Undeliverable { id: String, why: String },
 }
 
 impl From<StoreError> for TimerError {
@@ -513,18 +517,11 @@ pub fn fire_due(
             missed,
             payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
         };
-        let delivered = deliver(tx, &fired, handlers);
-        match delivered {
-            Ok(sent) => {
-                let result = match (sent, fired.catchup) {
-                    (true, true) => "catchup",
-                    (true, false) => "ok",
-                    (false, _) => "skipped",
-                };
+        match deliver(tx, &fired, handlers) {
+            Ok(()) => {
+                let result = if fired.catchup { "catchup" } else { "ok" };
                 settle(tx, &id, next, now, result, 0)?;
-                if sent {
-                    out.fired.push(fired);
-                }
+                out.fired.push(fired);
             }
             Err(e) => {
                 let failures = failures.saturating_add(1);
@@ -608,8 +605,9 @@ fn count_cron_missed(cron: &Cron, due_at: TsMs, now: TsMs, tz: &TimeZone) -> u32
     n
 }
 
-/// Delivers one fire behind a savepoint. `Ok(false)` = nobody to deliver to (unknown lane, no handler).
-fn deliver(tx: &WriteTx<'_>, fired: &Fired, handlers: &Handlers) -> Result<bool, TimerError> {
+/// Delivers one fire behind a savepoint. A fire nobody takes (lane gone, no handler) is an error like any
+/// other failed delivery, so a once-timer retries and then gives up loudly instead of ending silently.
+fn deliver(tx: &WriteTx<'_>, fired: &Fired, handlers: &Handlers) -> Result<(), TimerError> {
     tx.execute_batch("SAVEPOINT timer_fire")?;
     let result = deliver_inner(tx, fired, handlers);
     match &result {
@@ -619,7 +617,7 @@ fn deliver(tx: &WriteTx<'_>, fired: &Fired, handlers: &Handlers) -> Result<bool,
     result
 }
 
-fn deliver_inner(tx: &WriteTx<'_>, fired: &Fired, handlers: &Handlers) -> Result<bool, TimerError> {
+fn deliver_inner(tx: &WriteTx<'_>, fired: &Fired, handlers: &Handlers) -> Result<(), TimerError> {
     if let Some(lane) = &fired.lane {
         let text = fired
             .payload
@@ -655,23 +653,20 @@ fn deliver_inner(tx: &WriteTx<'_>, fired: &Fired, handlers: &Handlers) -> Result
             not_before: None,
         };
         return match post_in_tx(tx, &ev) {
-            Ok(_) => Ok(true),
-            Err(LaneError::UnknownLane(l)) => {
-                tracing::warn!(timer = fired.id, lane = %l, "timer lane is gone; skipping fire");
-                Ok(false)
-            }
+            Ok(_) => Ok(()),
+            Err(LaneError::UnknownLane(l)) => Err(TimerError::Undeliverable {
+                id: fired.id.clone(),
+                why: format!("lane {l} does not exist"),
+            }),
             Err(e) => Err(e.into()),
         };
     }
     match handlers.get(&fired.kind) {
-        Some(h) => {
-            h.fire(tx, fired)?;
-            Ok(true)
-        }
-        None => {
-            tracing::warn!(timer = fired.id, kind = ?fired.kind, "no handler for timer kind; skipping fire");
-            Ok(false)
-        }
+        Some(h) => Ok(h.fire(tx, fired)?),
+        None => Err(TimerError::Undeliverable {
+            id: fired.id.clone(),
+            why: format!("no handler registered for kind {:?}", fired.kind),
+        }),
     }
 }
 

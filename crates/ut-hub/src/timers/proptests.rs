@@ -31,6 +31,9 @@ enum Op {
     Back,
     Fire,
     Fail(bool),
+    /// The handler keeps failing while time moves past every pending retry, [`MAX_FAILURES`] passes in a
+    /// row: every once-timer must end `gave_up` (without this the generator almost never got there).
+    FailStreak,
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -42,6 +45,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Back),
         5 => Just(Op::Fire),
         2 => prop::bool::weighted(0.4).prop_map(Op::Fail),
+        1 => Just(Op::FailStreak),
     ]
 }
 
@@ -209,6 +213,7 @@ impl World {
             }
             Op::Fire => self.fire(),
             Op::Fail(f) => self.fail.store(f, Ordering::SeqCst),
+            Op::FailStreak => self.fail_streak(),
         }
         self.check();
     }
@@ -323,6 +328,40 @@ impl World {
                 other => panic!("once-timer {other}"),
             }
         }
+    }
+
+    fn fail_streak(&mut self) {
+        self.fail.store(true, Ordering::SeqCst);
+        let once: Vec<&str> = self
+            .specs
+            .iter()
+            .filter(|(_, s)| s.cadence == Cadence::Once)
+            .map(|(id, _)| IDS[*id])
+            .collect();
+        for _ in 0..MAX_FAILURES {
+            // Move (real time and wall clock together) just past the latest pending fire, so every
+            // active timer fails once per pass.
+            let latest = IDS
+                .iter()
+                .filter_map(|id| self.row(id))
+                .filter(|r| r.status == "active")
+                .map(|r| r.retry_at.unwrap_or(r.due))
+                .max();
+            let Some(latest) = latest else { break };
+            let step = (latest - self.now).max(0) + 1_000;
+            self.real += step;
+            self.now += step;
+            self.fire();
+            self.check();
+        }
+        for id in once {
+            let r = self.row(id).unwrap();
+            assert_eq!(
+                r.status, "done",
+                "{id} still active after {MAX_FAILURES} failed passes"
+            );
+        }
+        self.fail.store(false, Ordering::SeqCst);
     }
 
     /// With the handler healthy and real time moving on, every pending once-timer is delivered.

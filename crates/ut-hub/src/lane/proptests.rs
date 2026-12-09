@@ -64,6 +64,8 @@ enum Op {
     /// Bit `l` set = a node still holds lane `l`'s run.
     Restart(u8),
     Resume(usize),
+    /// "Don't continue" on the lane's newest interrupted run.
+    Abandon(usize),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -85,6 +87,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::SeatBump),
         1 => (0..8u8).prop_map(Op::Restart),
         1 => (0..3usize).prop_map(Op::Resume),
+        1 => (0..3usize).prop_map(Op::Abandon),
     ]
 }
 
@@ -103,6 +106,8 @@ enum St {
     Withdrawn,
     /// Run `r` was interrupted; waits for "continue".
     Interrupted(String),
+    /// The owner abandoned the interrupted run instead.
+    Dropped,
 }
 
 impl St {
@@ -113,6 +118,7 @@ impl St {
             St::Done => ("done", None),
             St::Failed => ("failed", None),
             St::Withdrawn => ("withdrawn", None),
+            St::Dropped => ("dropped", None),
             St::Interrupted(_) => ("interrupted", None),
         }
     }
@@ -136,6 +142,9 @@ struct MInput {
     not_before: Option<TsMs>,
     st: St,
     ev: Option<LaneEvent>,
+    /// Already offered as an interjection (answered "not applied" or left unanswered): it waits for a
+    /// batch and is not offered again.
+    tried: bool,
 }
 
 struct Live {
@@ -284,6 +293,7 @@ impl World {
                     not_before: e.not_before,
                     st: St::Queued,
                     ev: Some(e),
+                    tried: false,
                 });
             }
             Op::RawUser(lane) => {
@@ -312,6 +322,7 @@ impl World {
                     not_before: None,
                     st: St::Queued,
                     ev: None,
+                    tried: false,
                 });
             }
             Op::Repost(k) => {
@@ -435,6 +446,7 @@ impl World {
                     let offered = self.input(&i.id).st == St::Offered(req.fence.run.0.clone());
                     assert_eq!(r, Ok(offered), "answer lands only on a live offer");
                     if offered {
+                        self.input(&i.id).tried = true;
                         self.input(&i.id).st = if applied {
                             St::Applied(req.fence.run.0.clone())
                         } else {
@@ -449,9 +461,26 @@ impl World {
                 self.write_seat();
             }
             Op::SeatBump => {
+                // ④ moves the epoch first and fences the runs after: in between, the old run is still
+                // active and only the epoch check stops its reports.
+                self.seat.epoch += 1;
+                self.seat.phase = "active";
+                self.seat.holder = Some("dev_vps");
+                self.write_seat();
                 let live = self.live.remove(MAIN_LANE);
                 self.interjects.retain(|r| r.fence.lane.0 != MAIN_LANE);
                 if let Some(live) = live {
+                    let current = Some(self.seat.epoch as u64);
+                    let (f, s) = (live.fence.clone(), live.seq + 1);
+                    let got = self
+                        .store
+                        .write_blocking(move |tx| accept_event(tx, &f, s))
+                        .unwrap();
+                    assert_eq!(
+                        got,
+                        Accept::Stale(StaleWhy::OldEpoch { current }),
+                        "a report under the old epoch is dropped"
+                    );
                     let run = live.start.run.clone();
                     let end = RunEnd {
                         requeue: Some(None),
@@ -465,10 +494,6 @@ impl World {
                     );
                     self.settle(&live.start.run.0, &end);
                 }
-                self.seat.epoch += 1;
-                self.seat.phase = "active";
-                self.seat.holder = Some("dev_vps");
-                self.write_seat();
             }
             Op::Restart(mask) => self.restart(mask),
             Op::Resume(lane) => {
@@ -493,6 +518,7 @@ impl World {
                     for i in &mut self.inputs {
                         if i.st == St::Interrupted(run.clone()) {
                             i.st = St::Queued;
+                            i.tried = false;
                             want += 1;
                         }
                     }
@@ -500,6 +526,29 @@ impl World {
                 assert_eq!(
                     got, want,
                     "continue re-queues the latest interrupted batch only"
+                );
+            }
+            Op::Abandon(lane) => {
+                let Some(run) = self.interrupted.get_mut(&lane).and_then(|runs| runs.pop()) else {
+                    return self.check();
+                };
+                let r = RunId(run.clone());
+                let got = self
+                    .store
+                    .write_blocking(move |tx| abandon_run_in_tx(tx, &r))
+                    .unwrap();
+                let mut want = 0;
+                for i in &mut self.inputs {
+                    if i.st == St::Interrupted(run.clone()) {
+                        i.st = St::Dropped;
+                        want += 1;
+                    }
+                }
+                assert_eq!(got, want, "abandon drops exactly that run's inputs");
+                let waiting = self.store.read_blocking(interrupted_waiting).unwrap();
+                assert!(
+                    !waiting.iter().any(|w| w.target.id == run),
+                    "abandoned run still waits for the owner"
                 );
             }
         }
@@ -515,9 +564,12 @@ impl World {
             let i = self.input(&id);
             let st = std::mem::replace(&mut i.st, St::Queued);
             match (st, end.requeue) {
-                // Never seen by the agent as far as the hub knows: back to the queue.
-                (St::Offered(_), _) => {}
-                (_, Some(nb)) => i.not_before = nb,
+                // Never seen by the agent as far as the hub knows: back to the queue (not re-offered).
+                (St::Offered(_), _) => i.tried = true,
+                (_, Some(nb)) => {
+                    i.not_before = nb;
+                    i.tried = false;
+                }
                 (_, None) => {
                     i.st = match end.status {
                         RunStatus::Done | RunStatus::Stopped => St::Done,
@@ -594,7 +646,9 @@ impl World {
                 Action::Start(run) => {
                     self.check_start(&run, mask);
                     for i in &run.inputs {
-                        self.input(&i.id).st = St::Batch(run.run.0.clone());
+                        let m = self.input(&i.id);
+                        m.st = St::Batch(run.run.0.clone());
+                        m.tried = false;
                     }
                     self.live.insert(
                         run.lane.id.0.clone(),
@@ -614,6 +668,42 @@ impl World {
                     }
                     self.interjects.push(req);
                 }
+            }
+        }
+        self.check_interject_liveness();
+    }
+
+    /// Independent of the dispatcher's queries: after a tick, every queued owner `user` input that is due,
+    /// was never offered, and has no open exclusive input before it on its lane has been offered to that
+    /// lane's running turn, unless the turn belongs to an exclusive input. (Catches "never interjects".)
+    fn check_interject_liveness(&self) {
+        for (lane_id, live) in &self.live {
+            if !live.running {
+                continue;
+            }
+            let lane = lane_ix(lane_id);
+            let run = &live.start.run.0;
+            let exclusive_run = self
+                .inputs
+                .iter()
+                .any(|x| x.exclusive && x.st == St::Batch(run.clone()));
+            if exclusive_run {
+                continue;
+            }
+            for m in &self.inputs {
+                let due = m.not_before.is_none_or(|t| t <= self.now);
+                if m.lane != lane || m.st != St::Queued || !m.user || !m.owner || m.tried || !due {
+                    continue;
+                }
+                let barred = self
+                    .inputs
+                    .iter()
+                    .any(|x| x.lane == lane && x.exclusive && x.st.open() && x.num <= m.num);
+                assert!(
+                    barred,
+                    "owner input {} waited while run {run} was open for interjections",
+                    m.num
+                );
             }
         }
     }
@@ -805,7 +895,7 @@ impl World {
             let n = self.delivered.get(&m.id).copied().unwrap_or(0);
             match m.st {
                 St::Done => assert_eq!(n, 1, "done input {} delivered {n} times", m.num),
-                St::Failed | St::Withdrawn => {
+                St::Failed | St::Withdrawn | St::Dropped => {
                     assert_eq!(n, 0, "{:?} input {} delivered", m.st, m.num)
                 }
                 ref other => panic!(

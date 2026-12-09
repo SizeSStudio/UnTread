@@ -682,6 +682,7 @@ async fn dispatcher_loop_loses_no_wakeups() {
             restart_grace: Duration::from_secs(3600),
             // Long enough that only real signals can drive the test to completion.
             idle_tick: Duration::from_secs(3600),
+            orphan_sweep: None,
         },
     )
     .spawn();
@@ -927,8 +928,12 @@ fn ending_a_run_revokes_its_bridge_tokens() {
     );
 }
 
+/// Regression (#361 round 2, 1–2): the venue came from the lane *and* the first input's source, so the
+/// owner's DM in `console:main` was `Dm`, and a group-sourced first input on a personal thread made the
+/// whole run `Group` (or, put the other way, interjections could ride a different venue). Now it is
+/// `policy::venue_for_lane` of the lane alone.
 #[test]
-fn run_start_carries_the_venue() {
+fn run_start_carries_the_lanes_venue_whatever_the_input() {
     use ut_protocol::api::policy::Venue;
     let dir = TempDir::new().unwrap();
     let store = open(&dir);
@@ -939,39 +944,268 @@ fn run_start_carries_the_venue() {
     );
     set_seat(&store, 1, "active", Some("dev_mac"));
     ensure(&store, general("th_work"));
+    let mut personal = general("th_me");
+    personal.domain = Domain::Personal;
+    ensure(&store, personal);
+    let mut in_project = general("th_pj");
+    in_project.domain = Domain::Personal;
+    in_project.project_id = Some(ProjectId("pj_x".into()));
+    ensure(&store, in_project);
+    ensure(
+        &store,
+        LaneSpec::new(
+            "feishu:chat:1",
+            ThreadKind::Feishu,
+            Domain::Work,
+            RoleName::Patrol,
+        ),
+    );
+    ensure(
+        &store,
+        LaneSpec::new(
+            "feishu:dm:owner",
+            ThreadKind::Feishu,
+            Domain::Personal,
+            RoleName::Patrol,
+        ),
+    );
     let mut dm = user(MAIN_LANE, "dm");
     dm.source = "feishu".into();
     post(&store, dm);
     post(&store, user("th_work", "w"));
+    let mut sys = ev("th_me", "s", OriginKind::System, InputKind::System);
+    sys.source = "feishu".into();
+    post(&store, sys);
+    post(&store, user("th_pj", "p"));
+    let mut group = ev("feishu:chat:1", "g", OriginKind::Other, InputKind::Feishu);
+    group.source = GROUP_SOURCE.into();
+    post(&store, group);
+    post(
+        &store,
+        ev("feishu:dm:owner", "d", OriginKind::Owner, InputKind::Feishu),
+    );
     let runs = starts(&tick_at(&store, crate::store::now_ms()));
-    let main = runs.iter().find(|r| r.lane.id.0 == MAIN_LANE).unwrap();
-    assert_eq!(main.venue, Venue::Dm);
-    assert_eq!(main.lane.domain, Domain::Personal);
-    assert_eq!(main.inputs[0].source, "feishu");
-    let work = runs.iter().find(|r| r.lane.id.0 == "th_work").unwrap();
-    assert_eq!(work.venue, Venue::Workbench);
+    let venue = |lane: &str| runs.iter().find(|r| r.lane.id.0 == lane).unwrap().venue;
+    assert_eq!(venue(MAIN_LANE), Venue::Client, "owner DM in the main lane");
+    assert_eq!(venue("th_work"), Venue::Workbench);
+    assert_eq!(
+        venue("th_me"),
+        Venue::Client,
+        "a feishu-sourced input moves nothing"
+    );
+    assert_eq!(
+        venue("th_pj"),
+        Venue::Workbench,
+        "a project wins over personal"
+    );
+    assert_eq!(venue("feishu:chat:1"), Venue::Group);
+    assert_eq!(venue("feishu:dm:owner"), Venue::Dm);
+    for r in &runs {
+        assert_eq!(r.venue, r.lane.venue());
+    }
+}
 
-    let personal = |kind| LaneInfo {
-        id: LaneId("x".into()),
-        kind,
-        domain: Domain::Personal,
-        role: RoleName::Main,
-        project_id: None,
-        seat_lane: false,
+/// Regression (#361 round 2, 2): group-sourced input on a non-mirror lane would run under that lane's
+/// (wider) venue, so it is refused at the door.
+#[test]
+fn group_input_only_lands_on_group_mirror_lanes() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    store.write_blocking(ensure_main_lane).unwrap();
+    ensure(
+        &store,
+        LaneSpec::new(
+            "feishu:chat:1",
+            ThreadKind::Feishu,
+            Domain::Work,
+            RoleName::Patrol,
+        ),
+    );
+    ensure(
+        &store,
+        LaneSpec::new(
+            "feishu:dm:owner",
+            ThreadKind::Feishu,
+            Domain::Personal,
+            RoleName::Patrol,
+        ),
+    );
+    let mut personal = general("th_me");
+    personal.domain = Domain::Personal;
+    ensure(&store, personal);
+    let group = |lane: &str, id: &str| {
+        let mut e = ev(lane, id, OriginKind::Other, InputKind::Feishu);
+        e.source = GROUP_SOURCE.into();
+        e
     };
+    for (i, lane) in [MAIN_LANE, "th_me", "feishu:dm:owner"]
+        .into_iter()
+        .enumerate()
+    {
+        let e = group(lane, &format!("g{i}"));
+        let err = store
+            .write_blocking(move |tx| post_in_tx(tx, &e))
+            .unwrap_err();
+        assert!(
+            matches!(&err, LaneError::GroupInputOffMirror(l) if l.0 == lane),
+            "{lane}: {err}"
+        );
+    }
+    assert!(!post(&store, group("feishu:chat:1", "ok")).duplicate);
+}
+
+/// Regression (#361 round 2, 4): one unreadable payload (or lane override) failed every tick, so every
+/// lane stopped. Now that input alone is settled `failed` and dispatch goes on.
+#[test]
+fn a_corrupt_row_fails_alone() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    for l in ["th_a", "th_b", "th_c"] {
+        ensure(&store, general(l));
+    }
+    let bad: i64 = store
+        .write_blocking(|tx| {
+            tx.execute(
+                "INSERT INTO inputs(lane, kind, source, source_msg_id, origin_kind, origin_label, payload_json, status, ts)
+                 VALUES ('th_a', 'user', 'raw', 'bad', 'owner', 'o', '{not json', 'received', 0)",
+                [],
+            )?;
+            let bad = tx.last_insert_rowid();
+            tx.execute(
+                "UPDATE lanes SET agent_override_json = '{oops' WHERE id = 'th_c'",
+                [],
+            )?;
+            Ok::<_, LaneError>(bad)
+        })
+        .unwrap();
+    let a = post(&store, user("th_a", "after"));
+    let b = post(&store, user("th_b", "b1"));
+    let c = post(&store, user("th_c", "c1"));
+    let runs = starts(&tick_at(&store, crate::store::now_ms()));
+    let mut lanes: Vec<_> = runs.iter().map(|r| r.lane.id.0.clone()).collect();
+    lanes.sort();
     assert_eq!(
-        venue_for(&personal(ThreadKind::General), "console"),
-        Venue::Client
+        lanes,
+        ["th_a", "th_b", "th_c"],
+        "every lane still dispatches"
     );
+    assert_eq!(input_status(&store, &InputId(bad.to_string())), "failed");
+    for p in [&a, &b, &c] {
+        assert_eq!(input_status(&store, &p.input), "processing");
+    }
+    // Same role, no override on th_b: a corrupt override falls back to the role's binding.
+    let agent = |l: &str| {
+        runs.iter()
+            .find(|r| r.lane.id.0 == l)
+            .unwrap()
+            .agent
+            .clone()
+    };
+    assert_eq!(agent("th_c"), agent("th_b"));
+}
+
+/// Regression (#361 round 2, 7): recovery ran once at boot, so a run whose node vanished later (and whose
+/// launcher never called `end_run`) blocked its lane for good. The sweep ends it on its second sighting.
+#[test]
+fn orphan_sweep_ends_runs_no_node_holds() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    for l in ["th_a", "th_b", "th_c"] {
+        ensure(&store, general(l));
+    }
+    let a = post(&store, user("th_a", "1"));
+    let b = post(&store, user("th_b", "2"));
+    let now = crate::store::now_ms();
+    let runs = starts(&tick_at(&store, now));
+    let run = |l: &str| runs.iter().find(|r| r.lane.id.0 == l).unwrap().clone();
+    accept(&store, &run("th_b").fence(), 1);
+    let held = run("th_b").run;
+
+    // First sweep only records what is active; nothing is judged yet.
+    let (ended, seen) = store
+        .write_blocking(move |tx| sweep_orphans(tx, &[], &|_| false))
+        .unwrap();
+    assert!(ended.is_empty());
+    assert_eq!(seen.len(), 2);
+    // A run claimed after that sweep is not a candidate at the next one.
+    post(&store, user("th_c", "3"));
+    let fresh = starts(&tick_at(&store, now)).remove(0).run;
+    let (h2, f2) = (held.clone(), fresh.clone());
+    let (ended, seen) = store
+        .write_blocking(move |tx| sweep_orphans(tx, &seen, &|r| *r == h2))
+        .unwrap();
     assert_eq!(
-        venue_for(&personal(ThreadKind::Feishu), "feishu"),
-        Venue::Group
+        ended,
+        vec![run("th_a").run],
+        "never started: ends and re-runs"
     );
+    assert_eq!(input_status(&store, &a.input), "received");
     assert_eq!(
-        venue_for(&personal(ThreadKind::General), "feishu_group"),
-        Venue::Group
+        input_status(&store, &b.input),
+        "processing",
+        "held run untouched"
     );
-    let mut pj = personal(ThreadKind::General);
-    pj.project_id = Some(ProjectId("pj_x".into()));
-    assert_eq!(venue_for(&pj, "console"), Venue::Workbench);
+    assert!(seen.contains(&held) && seen.contains(&f2));
+    // The node holding th_b goes away: next sweep interrupts it (it had a node event).
+    let (ended, _) = store
+        .write_blocking(move |tx| sweep_orphans(tx, &seen, &|r| *r == fresh))
+        .unwrap();
+    assert_eq!(ended, vec![held]);
+    assert_eq!(input_status(&store, &b.input), "interrupted");
+}
+
+/// Regression (#361 round 2, 8): an interrupted run's「等你」item could only go away by continuing it.
+#[test]
+fn abandoning_an_interrupted_run_drops_its_inputs_and_waiting_item() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    ensure(&store, general("th_a"));
+    let p = post(&store, user("th_a", "1"));
+    let run = starts(&tick_at(&store, crate::store::now_ms())).remove(0);
+    accept(&store, &run.fence(), 1);
+    let set = boot_set(&store);
+    store
+        .write_blocking(move |tx| recover_runs(tx, &set, &|_| false))
+        .unwrap();
+    assert_eq!(store.read_blocking(interrupted_waiting).unwrap().len(), 1);
+    let since: i64 = store
+        .read_blocking(|c| {
+            Ok::<_, LaneError>(c.query_row("SELECT max(seq) FROM change_log", [], |r| r.get(0))?)
+        })
+        .unwrap();
+    let r = run.run.clone();
+    assert_eq!(
+        store
+            .write_blocking(move |tx| abandon_run_in_tx(tx, &r))
+            .unwrap(),
+        1
+    );
+    assert_eq!(input_status(&store, &p.input), "dropped");
+    assert!(store.read_blocking(interrupted_waiting).unwrap().is_empty());
+    let deleted: i64 = store
+        .read_blocking(move |c| {
+            Ok::<_, LaneError>(c.query_row(
+                "SELECT count(*) FROM change_log WHERE seq > ?1 AND entity = 'waiting' AND op = 'delete'",
+                [since],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(deleted, 1, "clients drop the「等你」item");
+    // Idempotent, and nothing comes back on a tick or a "continue".
+    let r = run.run.clone();
+    assert_eq!(
+        store
+            .write_blocking(move |tx| abandon_run_in_tx(tx, &r))
+            .unwrap(),
+        0
+    );
+    let r = run.run.clone();
+    assert_eq!(
+        store
+            .write_blocking(move |tx| resume_run_in_tx(tx, &r))
+            .unwrap(),
+        0
+    );
+    assert!(starts(&tick_at(&store, crate::store::now_ms())).is_empty());
 }

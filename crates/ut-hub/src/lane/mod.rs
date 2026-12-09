@@ -20,6 +20,16 @@
 //!   ([`LaneError::UserFromNonOwner`]) because an owner run can read all of `self/`.
 //! - Poster-specific data goes in [`InputPayload::data`] (message row, timer fire, outbox id …), never as
 //!   extra top-level payload keys.
+//! - **Every poster goes through [`post_in_tx`]**, never a raw `INSERT INTO inputs`: the checks here live
+//!   there. Known offenders to move over: the Feishu ingest's owner-DM insert (#359) and the Feishu
+//!   outbox events of #364 (which also put their data at the top level instead of in `data`).
+//! - The venue (and so the `self/` scope) is the lane's, never the input's
+//!   ([`policy::venue_for_lane`](ut_protocol::api::policy::venue_for_lane)): the owner's Feishu DM routed
+//!   to `console:main` runs as `Client`. Group-sourced input ([`GROUP_SOURCE`]) is refused on anything but
+//!   a group mirror lane ([`LaneError::GroupInputOffMirror`]); to bring group content to another lane,
+//!   post a summary under the poster's own source (`kind = system` / `feishu`, `origin = job`).
+//! - A run that ended `interrupted` waits for the owner: [`Lanes::resume_run`] re-queues its inputs,
+//!   [`Lanes::abandon_run`] drops them; either clears its `needs_you` item.
 //! - No wake call is needed: the dispatcher sees every committed insert through `change_log`. The
 //!   Feishu ingest's `LaneWake` can go.
 //! - `console:main` must exist before anything is posted to it: call [`ensure_main_lane`] (or
@@ -45,10 +55,11 @@ use crate::store::{Store, StoreError, WriteTx};
 
 pub use dispatch::{
     Action, Dispatcher, DispatcherOptions, InterjectRequest, LaneInfo, RunLauncher, RunStart,
-    StartInput, TickOutcome, active_runs, recover_runs, tick, venue_for,
+    StartInput, TickOutcome, active_runs, recover_runs, sweep_orphans, tick,
 };
 pub use inbox::{
-    interrupted_waiting, post_in_tx, resume_interrupted_in_tx, resume_run_in_tx, withdraw_in_tx,
+    abandon_run_in_tx, interrupted_waiting, post_in_tx, resume_interrupted_in_tx, resume_run_in_tx,
+    withdraw_in_tx,
 };
 pub use runs::{
     Accept, RunEnd, StaleWhy, accept_event, check_fence, close_session, end_run, finish_run,
@@ -56,7 +67,11 @@ pub use runs::{
 };
 
 /// The owner's main conversation (`console:main`, schema.md `lanes.id`).
-pub const MAIN_LANE: &str = "console:main";
+pub const MAIN_LANE: &str = ut_protocol::api::policy::MAIN_LANE_ID;
+
+/// `inputs.source` for anything said in a Feishu group: only accepted on a group mirror lane
+/// (`feishu:chat:*`), see [`post_in_tx`].
+pub const GROUP_SOURCE: &str = "feishu_group";
 
 /// Most inputs one run takes in a batch; the rest wait for the next run.
 pub const MAX_BATCH: usize = 32;
@@ -185,6 +200,10 @@ pub enum LaneError {
     /// `kind = user` is reserved for the owner's own words (it can interject into owner runs).
     #[error("kind=user input from origin {0:?}; only the owner posts kind=user")]
     UserFromNonOwner(OriginKind),
+    /// `source = feishu_group` posted to a lane that is not a group mirror (`feishu:chat:*`): it would run
+    /// under that lane's venue, wider than a group's.
+    #[error("group-sourced input posted to {0}, which is not a group mirror lane")]
+    GroupInputOffMirror(LaneId),
 }
 
 impl From<rusqlite::Error> for LaneError {
@@ -282,6 +301,13 @@ impl Lanes {
     /// "Continue" on one interrupted run (the `needs_you` item names it): its inputs queue again.
     pub async fn resume_run(&self, run: RunId) -> Result<usize, LaneError> {
         self.store.write(move |tx| resume_run_in_tx(tx, &run)).await
+    }
+
+    /// "Don't continue" on one interrupted run: its inputs are dropped and the `needs_you` item goes.
+    pub async fn abandon_run(&self, run: RunId) -> Result<usize, LaneError> {
+        self.store
+            .write(move |tx| abandon_run_in_tx(tx, &run))
+            .await
     }
 
     /// Re-check lanes now for reasons the database does not record (a launcher gained capacity, a node

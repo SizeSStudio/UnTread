@@ -17,7 +17,11 @@
 //! - **Pre-start failures settle.** The claim (run row + inputs → `processing`) commits in one
 //!   transaction; a launcher that cannot go on ends the run through [`end_run`](super::end_run), and a
 //!   restart recovers runs no node still holds ([`recover_runs`]): only a run that never got a node event
-//!   re-runs on its own; anything further along ends `interrupted` and waits for the owner.
+//!   re-runs on its own; anything further along ends `interrupted` and waits for the owner. After that a
+//!   periodic sweep ([`sweep_orphans`]) applies the same rules to runs whose node vanished mid-life.
+//! - **Bad rows fail alone.** An unreadable input payload is settled `failed`; a corrupt lane override
+//!   falls back to the role. Neither stops other inputs or lanes.
+//! - **Venue is the lane's** ([`LaneInfo::venue`] → `policy::venue_for_lane`), never an input's.
 //!
 //! The dispatcher decides and records; a [`RunLauncher`] (the node link, PR ④) carries runs to nodes.
 
@@ -26,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::{OptionalExtension, params};
-use ut_protocol::api::policy::{Venue, is_seat_lane};
+use ut_protocol::api::policy::{Venue, is_seat_lane, venue_for_lane};
 use ut_protocol::api::roles::AgentChoice;
 use ut_protocol::api::types::{
     AgentSpec, Attempt, DeviceId, Domain, Epoch, InputId, LaneId, Origin, OriginKind, ProjectId,
@@ -50,6 +54,14 @@ pub struct LaneInfo {
     pub project_id: Option<ProjectId>,
     /// `policy::is_seat_lane`: runs on the seat holder with the seat epoch.
     pub seat_lane: bool,
+}
+
+impl LaneInfo {
+    /// Where runs on this lane happen: [`policy::venue_for_lane`](venue_for_lane), the one rule every
+    /// package uses. A function of the lane only, so no input (first, interjected, group or DM) moves it.
+    pub fn venue(&self) -> Venue {
+        venue_for_lane(&self.id, self.kind, self.domain, self.project_id.as_ref())
+    }
 }
 
 /// One input handed to a run.
@@ -82,29 +94,10 @@ pub struct RunStart {
     pub agent: AgentSpec,
     pub roles_snapshot_id: Option<String>,
     pub origin: Origin,
-    /// Where the run happens ([`venue_for`]): with `origin` this fixes the bridge token's
-    /// `policy::self_scope` when the MCP package signs it.
+    /// Where the run happens ([`LaneInfo::venue`], i.e. `policy::venue_for_lane`): with `origin` this
+    /// fixes the bridge token's `policy::self_scope` when the MCP package signs it.
     pub venue: Venue,
     pub inputs: Vec<StartInput>,
-}
-
-/// Where a run happens, from its lane and the first input's source (12 §3.2, §读5.1).
-///
-/// - A work-domain or project lane is the workbench, whoever wrote.
-/// - A Feishu mirror lane, or source `feishu_group`, is a group (the narrower of the two Feishu venues: a
-///   mirror lane does not say whether it mirrors a DM).
-/// - Source `feishu` on any other lane is the owner's DM routed to it (feishu ingest's convention).
-/// - Everything else is the client.
-pub fn venue_for(lane: &LaneInfo, first_source: &str) -> Venue {
-    if lane.domain == Domain::Work || lane.project_id.is_some() {
-        Venue::Workbench
-    } else if lane.kind == ThreadKind::Feishu || first_source == "feishu_group" {
-        Venue::Group
-    } else if first_source == "feishu" {
-        Venue::Dm
-    } else {
-        Venue::Client
-    }
 }
 
 impl RunStart {
@@ -140,16 +133,20 @@ pub trait RunLauncher: Send + Sync + 'static {
         true
     }
 
-    /// Takes over a claimed run. Must eventually end it ([`finish_run`](super::finish_run) on the node's
-    /// `TurnEnded`, or [`end_run`](super::end_run) if it cannot be delivered).
+    /// Takes over a claimed run. Must eventually end it: [`finish_run`](super::finish_run) on the node's
+    /// `TurnEnded`, or [`end_run`](super::end_run) when it cannot be delivered **or the node holding it is
+    /// lost** (link dropped past its grace, node revoked). The dispatcher's orphan sweep
+    /// ([`DispatcherOptions::orphan_sweep`]) is only a safety net for a launcher that missed one.
     fn start(&self, run: RunStart);
 
     /// Offers owner input to a running turn. A launcher whose agent cannot interject answers
     /// `applied = false` for each input.
     fn interject(&self, req: InterjectRequest);
 
-    /// Whether a node still holds this run (asked once, after the restart grace, for runs that were
-    /// active when the hub started).
+    /// Whether a node still holds this run. Asked after the restart grace for runs that were active when
+    /// the hub started, and by the periodic orphan sweep for runs active across two sweeps, so it must be
+    /// truthful for runs this launcher started: `false` ends the run ([`recover_runs`]). The default
+    /// (`false`) only suits launchers that never hold runs across a sweep (tests).
     fn is_live(&self, _run: &RunId) -> bool {
         false
     }
@@ -262,7 +259,15 @@ fn lane_row(tx: &WriteTx<'_>, lane: &str) -> Result<Lookup, LaneError> {
         );
         return Ok(Lookup::Unreadable);
     };
-    let agent_override = over.as_deref().map(serde_json::from_str).transpose()?;
+    // A corrupt override must not stop dispatch everywhere (one bad row used to fail every tick): the
+    // lane falls back to its role's binding and says so.
+    let agent_override = over.as_deref().and_then(|j| match serde_json::from_str(j) {
+        Ok(a) => Some(a),
+        Err(e) => {
+            tracing::warn!(lane, error = %e, "unreadable agent_override_json; using the role's binding");
+            None
+        }
+    });
     Ok(Lookup::Found(Box::new(LaneRow {
         info: LaneInfo {
             id: LaneId(lane.to_owned()),
@@ -297,8 +302,16 @@ fn pending(tx: &WriteTx<'_>, lane: &str) -> Result<Vec<Pending>, LaneError> {
         ))
     })?;
     let mut out = Vec::new();
+    let mut corrupt = Vec::new();
     for row in rows {
         let (id, kind, ok, label, device, payload, ia, nb, ts, source) = row?;
+        let payload = match serde_json::from_str(&payload) {
+            Ok(p) => p,
+            Err(e) => {
+                corrupt.push((id, e));
+                continue;
+            }
+        };
         out.push(Pending {
             id,
             // Unknown kinds/origins from a newer build: treat as the least privileged.
@@ -309,11 +322,21 @@ fn pending(tx: &WriteTx<'_>, lane: &str) -> Result<Vec<Pending>, LaneError> {
                 label,
             },
             device,
-            payload: serde_json::from_str(&payload)?,
+            payload,
             interject_applied: ia,
             not_before: nb,
             ts,
         });
+    }
+    drop(stmt);
+    // One unreadable row fails alone: it is settled `failed` (visible, never retried) and the rest of the
+    // lane and every other lane go on. It used to abort the whole tick, every tick.
+    for (id, e) in corrupt {
+        tracing::warn!(lane, input = id, error = %e, "unreadable input payload; marking it failed");
+        tx.prepare_cached(
+            "UPDATE inputs SET status = 'failed' WHERE id = ?1 AND status = 'received'",
+        )?
+        .execute([id])?;
     }
     Ok(out)
 }
@@ -434,7 +457,7 @@ fn tick_lane(
     });
     let attempt = current_attempt(tx, lane)?;
     let origin = batch[0].origin.clone();
-    let venue = venue_for(&row.info, &batch[0].source);
+    let venue = row.info.venue();
     let run = RunId(ids::new_run_id());
     tx.prepare_cached(
         "INSERT INTO runs(id, lane, attempt, epoch, origin_kind, origin_label, role, agent_json, node_id,
@@ -562,6 +585,35 @@ pub fn recover_runs(
     Ok(ended)
 }
 
+/// Periodic safety net for runs a launcher lost track of (its node vanished and nobody called
+/// [`end_run`]): ends the runs that were active at the `previous` sweep, are still active, and no node
+/// holds ([`RunLauncher::is_live`]), by the same rules as [`recover_runs`].
+///
+/// Only runs seen at two sweeps in a row are candidates, so a run claimed a moment ago (its launcher may
+/// not have registered it yet) is never judged. Returns `(ended, active_now)`; pass `active_now` as
+/// `previous` next time.
+pub fn sweep_orphans(
+    tx: &WriteTx<'_>,
+    previous: &[RunId],
+    is_live: &dyn Fn(&RunId) -> bool,
+) -> Result<(Vec<RunId>, Vec<RunId>), LaneError> {
+    let active = active_runs(tx)?;
+    let prev: HashSet<&RunId> = previous.iter().collect();
+    let candidates: Vec<RunId> = active
+        .iter()
+        .filter(|r| prev.contains(r))
+        .cloned()
+        .collect();
+    let ended = recover_runs(tx, &candidates, is_live)?;
+    let gone: HashSet<&RunId> = ended.iter().collect();
+    let still: Vec<RunId> = active
+        .iter()
+        .filter(|r| !gone.contains(r))
+        .cloned()
+        .collect();
+    Ok((ended, still))
+}
+
 /// Loop timing.
 #[derive(Debug, Clone)]
 pub struct DispatcherOptions {
@@ -570,6 +622,9 @@ pub struct DispatcherOptions {
     pub restart_grace: Duration,
     /// Safety net: tick at least this often even with no signal.
     pub idle_tick: Duration,
+    /// ※ How often [`sweep_orphans`] runs after the restart recovery (a lost run is ended within about
+    /// two periods). `None` turns it off.
+    pub orphan_sweep: Option<Duration>,
 }
 
 impl Default for DispatcherOptions {
@@ -577,6 +632,7 @@ impl Default for DispatcherOptions {
         Self {
             restart_grace: Duration::from_secs(60),
             idle_tick: Duration::from_secs(30),
+            orphan_sweep: Some(Duration::from_secs(300)),
         }
     }
 }
@@ -629,6 +685,9 @@ impl Dispatcher {
         let mut recover_at = tokio::time::Instant::now() + self.opts.restart_grace;
         let mut recovered = boot_runs.is_empty();
         let mut warned_lanes: HashSet<LaneId> = HashSet::new();
+        // Starts once restart recovery is done; runs seen at the last sweep (the next sweep's candidates).
+        let mut sweep_at: Option<tokio::time::Instant> = None;
+        let mut sweep_prev: Arc<Vec<RunId>> = Arc::new(Vec::new());
         let mut seq_rx = store.subscribe_seq();
         let mut seen = *seq_rx.borrow_and_update();
 
@@ -653,6 +712,36 @@ impl Dispatcher {
                         recover_at = tokio::time::Instant::now() + Duration::from_secs(1);
                     }
                 }
+            }
+
+            if recovered && sweep_at.is_none() {
+                sweep_at = self
+                    .opts
+                    .orphan_sweep
+                    .map(|p| tokio::time::Instant::now() + p);
+            }
+            if let (Some(at), Some(period)) = (sweep_at, self.opts.orphan_sweep)
+                && tokio::time::Instant::now() >= at
+            {
+                let launcher = self.launcher.clone();
+                let prev = sweep_prev.clone();
+                match store
+                    .write(move |tx| sweep_orphans(tx, &prev, &|r| launcher.is_live(r)))
+                    .await
+                {
+                    Ok((ended, still)) => {
+                        if !ended.is_empty() {
+                            tracing::warn!(
+                                count = ended.len(),
+                                "ended runs no node holds any more"
+                            );
+                        }
+                        sweep_prev = Arc::new(still);
+                    }
+                    Err(LaneError::Store(crate::store::StoreError::Closed)) => return,
+                    Err(e) => tracing::warn!(error = %e, "orphan sweep failed; trying next period"),
+                }
+                sweep_at = Some(tokio::time::Instant::now() + period);
             }
 
             let roles = self.roles.current();
@@ -689,6 +778,9 @@ impl Dispatcher {
             }
             if !recovered {
                 deadline = deadline.min(recover_at);
+            }
+            if let Some(at) = sweep_at {
+                deadline = deadline.min(at);
             }
             // Wait for a relevant signal. Our own claim commits also wake us once; that tick finds
             // nothing new and writes nothing, so the loop settles.

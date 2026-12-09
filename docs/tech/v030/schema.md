@@ -6,6 +6,9 @@ DDL 在同目录 `schema.sql`，以它为准；这里写每张表为什么存在
 
 - **引擎**：`rusqlite`（`bundled`，含 FTS5 trigram，需 SQLite ≥ 3.42 的 `unixepoch('subsec')`）。1 个写线程 Actor（显式 `BEGIN IMMEDIATE`）+ N 个只读连接（`query_only = ON`）（G2）。`seq` 的顺序就是提交顺序。
 - **版本**：`PRAGMA user_version` 从 1 起，之后只加表、加列、加索引，每次加一。不写 down 迁移。追加的迁移写在 `schema.sql` 末尾，每段以 `-- @migration <n>` 开头，开库时按标记切段、只跑还没跑过的段。
+  - 编号 = 位置 + 1（标记之前是 v1），段内必须恰好一句 `PRAGMA user_version = <n>`；同号、跳号、标记写错（`--@migration`、`<n>` 不是数字、带前导 0、缩进）开库直接报错，不猜。
+  - 已落地的段冻结：测试里写死每段 sha256（去掉末尾空白），改旧段即红；要改表结构只能在末尾追加新段，并把它的哈希加进测试。
+  - 每段一个 `IMMEDIATE` 事务，`user_version` 在事务里读：两个进程同时开库，后到的等写锁，再看到前一个提交的版本，不会重跑同一段。
   - v2（#361）：`inputs_received` 部分索引；`timers.failures`、`timers.retry_at`。
 - **类型**：全部普通表 `STRICT`，写错类型当场报错。时间是毫秒整数；布尔 0/1；JSON 列以 `_json` 结尾。
 - **枚举**：写在列注释里，不写 `CHECK`。理由：改 `CHECK` 要重建表，而协议只加不减，枚举会长。枚举值和 `ut-protocol` 里的 Rust 枚举同名（snake_case）。例外是守底线的 `CHECK`（`outbox` 的「要确认的必须经审批且哈希一致」、`client_ops` 的「明文邀请不落库」）：这两条只会更严、不会因加枚举值而要改。

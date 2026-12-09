@@ -69,6 +69,9 @@ pub enum StoreError {
     /// Bundled SQLite is older than the features the DDL needs (`unixepoch('subsec')`, trigram).
     #[error("sqlite {0} is too old (need >= 3.42)")]
     SqliteTooOld(String),
+    /// `schema.sql`'s migration sections are mis-numbered or malformed (a build bug: refuse to open).
+    #[error("schema.sql migrations: {0}")]
+    BadMigration(String),
 }
 
 /// `change_log.op`.

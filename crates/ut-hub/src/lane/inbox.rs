@@ -1,10 +1,11 @@
 //! Writing to `inputs`: post (deduped), withdraw, resume after interruption.
 
 use rusqlite::{Connection, OptionalExtension, params};
+use ut_protocol::api::policy::FEISHU_CHAT_LANE_PREFIX;
 use ut_protocol::api::types::{InputId, LaneId, OriginKind, RunId};
-use ut_protocol::api::views::{EntityKind, EntityRef, WaitingKind, WaitingView};
+use ut_protocol::api::views::{EntityKind, EntityRef, ThreadKind, WaitingKind, WaitingView};
 
-use super::{InputKind, LaneError, LaneEvent, Posted, wire_str};
+use super::{GROUP_SOURCE, InputKind, LaneError, LaneEvent, Posted, wire_parse, wire_str};
 use crate::store::{ChangeOp, WriteTx};
 
 /// Queues `ev` on its lane inside the caller's transaction. Commit order is delivery order.
@@ -14,6 +15,10 @@ use crate::store::{ChangeOp, WriteTx};
 ///
 /// `kind = user` is only accepted from `origin = owner` ([`LaneError::UserFromNonOwner`]): `user` is what
 /// may interject into an owner run, and an owner run can read all of `self/`.
+///
+/// Group-sourced input (`source = feishu_group`) only goes to a group mirror lane (`feishu:chat:*`, kind
+/// `feishu`) ([`LaneError::GroupInputOffMirror`]): the venue is the lane's, so group text on any other lane
+/// would run with that lane's wider `self/` scope.
 pub fn post_in_tx(tx: &WriteTx<'_>, ev: &LaneEvent) -> Result<Posted, LaneError> {
     if ev.kind == InputKind::User && ev.origin.kind != OriginKind::Owner {
         return Err(LaneError::UserFromNonOwner(ev.origin.kind));
@@ -24,11 +29,15 @@ pub fn post_in_tx(tx: &WriteTx<'_>, ev: &LaneEvent) -> Result<Posted, LaneError>
             duplicate: true,
         });
     }
-    let lane_exists: bool = tx
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM lanes WHERE id = ?1)")?
-        .query_row([&ev.lane.0], |r| r.get(0))?;
-    if !lane_exists {
+    let lane_kind: Option<String> = tx
+        .prepare_cached("SELECT kind FROM lanes WHERE id = ?1")?
+        .query_row([&ev.lane.0], |r| r.get(0))
+        .optional()?;
+    let Some(lane_kind) = lane_kind else {
         return Err(LaneError::UnknownLane(ev.lane.clone()));
+    };
+    if ev.source == GROUP_SOURCE && !is_group_mirror(&ev.lane, &lane_kind) {
+        return Err(LaneError::GroupInputOffMirror(ev.lane.clone()));
     }
     let payload = serde_json::to_string(&ev.payload)?;
     tx.prepare_cached(
@@ -52,6 +61,12 @@ pub fn post_in_tx(tx: &WriteTx<'_>, ev: &LaneEvent) -> Result<Posted, LaneError>
         input: InputId(tx.last_insert_rowid().to_string()),
         duplicate: false,
     })
+}
+
+/// A Feishu group mirror lane: kind `feishu`, id `feishu:chat:*` (its venue is `Group`).
+fn is_group_mirror(lane: &LaneId, kind: &str) -> bool {
+    wire_parse::<ThreadKind>(kind) == Some(ThreadKind::Feishu)
+        && lane.0.starts_with(FEISHU_CHAT_LANE_PREFIX)
 }
 
 fn existing(tx: &WriteTx<'_>, ev: &LaneEvent) -> rusqlite::Result<Option<InputId>> {
@@ -99,6 +114,22 @@ pub fn resume_run_in_tx(tx: &WriteTx<'_>, run: &RunId) -> Result<usize, LaneErro
     let n = tx
         .prepare_cached(
             "UPDATE inputs SET status = 'received', run_id = NULL, interject_applied = NULL
+             WHERE run_id = ?1 AND status = 'interrupted'",
+        )?
+        .execute([&run.0])?;
+    if n > 0 {
+        tx.emit(EntityKind::Waiting, &waiting_id(run), ChangeOp::Delete)?;
+    }
+    Ok(n)
+}
+
+/// The owner chose not to continue an interrupted run: its interrupted inputs become `dropped` (kept, never
+/// queued again) and its「等你」item goes away. Returns how many inputs were dropped; 0 if the run has none
+/// left (already resumed or abandoned).
+pub fn abandon_run_in_tx(tx: &WriteTx<'_>, run: &RunId) -> Result<usize, LaneError> {
+    let n = tx
+        .prepare_cached(
+            "UPDATE inputs SET status = 'dropped', interject_applied = NULL
              WHERE run_id = ?1 AND status = 'interrupted'",
         )?
         .execute([&run.0])?;

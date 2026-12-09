@@ -270,12 +270,10 @@ fn failing_once_timer_retries_with_backoff_then_gives_up() {
     let dir = TempDir::new().unwrap();
     let store = open(&dir);
     let t0 = 1_800_000_000_000;
-    for (id, kind) in [("retry:a", TimerKind::Retry), ("rel:a", TimerKind::Release)] {
-        let mut s = spec(id, Cadence::Once);
-        s.kind = kind;
-        s.first_due = Some(t0);
-        upsert(&store, s);
-    }
+    let mut s = spec("retry:a", Cadence::Once);
+    s.kind = TimerKind::Retry;
+    s.first_due = Some(t0);
+    upsert(&store, s);
     let (h, _fail, ok) = flaky();
     let out = fire(&store, t0, h.clone());
     assert!(out.fired.is_empty());
@@ -286,11 +284,6 @@ fn failing_once_timer_retries_with_backoff_then_gives_up() {
         "a failed once-timer stays active"
     );
     assert_eq!(retry_state(&store, "retry:a"), (Some(t0 + 30_000), 1));
-    assert_eq!(
-        row(&store, "rel:a"),
-        (t0, "done".into(), Some("skipped".into())),
-        "no handler: nothing to retry"
-    );
     assert_eq!(
         count(&store, "SELECT count(*) FROM kv WHERE key LIKE 'fired:%'"),
         0,
@@ -327,6 +320,63 @@ fn failing_once_timer_retries_with_backoff_then_gives_up() {
         (t0, "done".into(), Some("gave_up".into()))
     );
     assert!(ok.lock().unwrap().is_empty());
+}
+
+/// Regression (#361 round 2, 6): a once-timer nobody takes (no handler for its kind, or its lane was
+/// deleted) ended `done` / `skipped` without a word. Now it retries like any failed delivery and gives up
+/// with an alert.
+#[test]
+fn undeliverable_once_timer_retries_then_gives_up_with_an_alert() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let t0 = 1_800_000_000_000;
+    let mut no_handler = spec("rel:a", Cadence::Once);
+    no_handler.kind = TimerKind::Release;
+    no_handler.first_due = Some(t0);
+    upsert(&store, no_handler);
+    let mut no_lane = spec("fu_lane", Cadence::Once);
+    no_lane.kind = TimerKind::Followup;
+    no_lane.lane = Some(LaneId("th_deleted".into()));
+    no_lane.first_due = Some(t0);
+    upsert(&store, no_lane);
+
+    let (h, _fail, _ok) = flaky();
+    let out = fire(&store, t0, h.clone());
+    assert!(out.fired.is_empty());
+    for id in ["rel:a", "fu_lane"] {
+        assert_eq!(
+            row(&store, id),
+            (t0, "active".into(), Some("retrying".into())),
+            "{id}: undeliverable is a failure, not a finish"
+        );
+        assert_eq!(retry_state(&store, id), (Some(t0 + 30_000), 1));
+    }
+    let mut at = t0;
+    let mut alerts = Vec::new();
+    for _ in 1..MAX_FAILURES {
+        at = retry_state(&store, "rel:a").0.unwrap();
+        alerts.extend(fire(&store, at, h.clone()).alerts);
+    }
+    alerts.sort_by(|a, b| a.id.cmp(&b.id));
+    assert_eq!(
+        alerts,
+        [
+            TimerAlert {
+                id: "fu_lane".into(),
+                failures: MAX_FAILURES,
+                gave_up: true
+            },
+            TimerAlert {
+                id: "rel:a".into(),
+                failures: MAX_FAILURES,
+                gave_up: true
+            }
+        ]
+    );
+    for id in ["rel:a", "fu_lane"] {
+        assert_eq!(row(&store, id), (t0, "done".into(), Some("gave_up".into())));
+    }
+    assert!(at > t0);
 }
 
 #[test]

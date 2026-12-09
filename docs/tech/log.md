@@ -14,6 +14,7 @@
   - **回归样例首批（12-09，`docs/tech/v030/regression/`）**：从本机 agy 近一个月会话（桌面 + agy lane）整理 30 个场景、11 类，每类 ≥ 2；自动断言 90 条、owner 判据 31 条；原始摘录只在本机 `~/.config/ut/regression/raw/`。每周补一次，S1 准出整套跑。
   - **S1 hub-core ②（lane、收件箱、定时，12-09）**：`DispatcherInbox` proptest 96 例 × ≤ 80 步，`TaskLifecycle`（hub 侧）96 例 × ≤ 60 步，真 `ut.db` 上合计约 1.0 s 跑完；故意关掉 barrier 或允许混来源各自当场失败（变异检查）。异步循环 8 个并发投递方 × 25 条、3 条 lane（一半在自己的事务里投、不调 wake），200 条全部恰好跑一次，0 丢唤醒。
   - **S1 hub-core ② 评审修复（#361，12-09）**：屏障、插话来源、`run` 变更风暴等 13 条全修；`DispatcherInbox` 改为独立模型判据（128 例 × ≤ 100 步，含席位阶段 / holder、`can_start`、重启恢复、中断续跑、时钟回拨），注入 6 种缺陷（关屏障、插话不看来源、去掉席位阶段检查、去掉 holder 检查、恢复全部重跑、续跑放回全部历史）各自当场变红；定时 proptest 96 例 × ≤ 80 步，注入 3 种缺陷（不回拉、一次性失败即结束、done 被重新激活）各自变红。64 个每分钟 cron 漏跑 30 天补触发 24 ms（原 2.5 s，漏跑计数封顶 256）。节点事件不再每条写 `run` 变更（20 个事件 = 2 条）。调度器三条查询走 `inputs_received` 部分索引（EXPLAIN 断言）。
+  - **S1 hub-core ② 第二轮修复（#361，12-09）**：场所只剩 `policy::venue_for_lane`（按 lane，认不出落 `Group`）；迁移段按「标记数 = 位置 + 1 = 段内 `user_version`」校验，v1/v2 段哈希冻结，`user_version` 在 `IMMEDIATE` 里读——4 进程 × 8 轮同时开新库全过（旧写法当场 `table already exists`；顺带发现切 WAL 撞锁直接回 `SQLITE_BUSY`，改为在忙等时限内重试）。坏 payload 只让那一条 `failed`，其他 lane 照跑。定时「没人接」按失败退避、满 5 次 `gave_up` 告警；定时 proptest 加「连续失败并推进时间」，注入「多失败一次才放弃」变红；`DispatcherInbox` 加插话活性判据和「epoch 已换、run 未围栏」窗口，注入「永不插话」「防线不查 epoch」各自变红。
   - **下一步**：S0 其余（12 §9.1）：P3 补测卡片点击、开始收回归样例 → S1。
   - **现状**：现在在跑的 TS 主是 green VPS 上的 `ut-hub.service`（Mac 上的 local-hub 12-07 起已停）；P3 真机期间临时停过，测完已拉起。S1 切换同时把主搬到 Rust（12 §9.3）。
 
