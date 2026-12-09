@@ -3,7 +3,11 @@
 //! retry with different content gets `client_op_reused` (§触6.4).
 //!
 //! Side effects outside the database (cancel a run on its node, drop a removed device's links) run
-//! after the commit and only on the first execution, never on a replay.
+//! after the commit. A replay re-derives them from the current state (the run is still going → cancel
+//! again), so a hub that died between the commit and the effect doesn't leave them undone.
+//!
+//! The writing device is re-checked inside the transaction: a removal that commits while the session's
+//! kick is still in flight can't be followed by a write from it.
 
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -74,6 +78,10 @@ fn request_hash(cmd: &Command) -> String {
     hex::encode(Sha256::digest(serde_json::to_vec(cmd).unwrap_or_default()))
 }
 
+fn removed() -> WErr {
+    err(ErrorCode::Forbidden, "this device was removed; pair again")
+}
+
 pub(crate) async fn write(api: &Api, ctx: WriteCtx, cmd: Command) -> Reply {
     // Blob chunks are idempotent by sha256 on their own and touch only files, so they skip client_ops.
     if let Command::BlobPut {
@@ -83,6 +91,12 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, cmd: Command) -> Reply {
         data,
     } = cmd
     {
+        if !api.device_active(&ctx.device).await {
+            return Reply::Error(api_error(
+                ErrorCode::Forbidden,
+                "this device was removed; pair again",
+            ));
+        }
         let dir = api.opts().blobs_dir.clone();
         let seq = api.store().current_seq();
         return match tokio::task::spawn_blocking(move || {
@@ -104,6 +118,9 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, cmd: Command) -> Reply {
     let res = api
         .store()
         .write(move |tx| -> Result<(WriteAck, Vec<Effect>), WErr> {
+            if !super::devices::is_active(tx, &ctx.device.0)? {
+                return Err(removed());
+            }
             let prior: Option<(String, String, i64)> = tx
                 .prepare_cached(
                     "SELECT request_hash, result_json, seq FROM client_ops
@@ -125,7 +142,7 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, cmd: Command) -> Reply {
                         seq,
                         result: serde_json::from_str(&result)?,
                     },
-                    Vec::new(),
+                    replay_effects(tx, &cmd)?,
                 ));
             }
             let mut effects = Vec::new();
@@ -194,6 +211,32 @@ async fn run_effects(api: &Api, effects: Vec<Effect>) {
             Effect::Kick(device) => api.kick(&device),
         }
     }
+}
+
+/// Effects a replayed command still owes: the first execution's may have been lost with the process.
+fn replay_effects(tx: &WriteTx<'_>, cmd: &Command) -> Result<Vec<Effect>, WErr> {
+    Ok(match cmd {
+        Command::RunStop { lane } => active_run(tx, &lane.0)?
+            .map(Effect::StopRun)
+            .into_iter()
+            .collect(),
+        Command::TaskCancel { task } => {
+            let lane: Option<String> = tx
+                .prepare_cached("SELECT lane FROM tasks WHERE id = ?1 AND status = 'cancelled'")?
+                .query_row([&task.0], |r| r.get(0))
+                .optional()?;
+            match lane {
+                Some(l) => active_run(tx, &l)?
+                    .map(Effect::StopRun)
+                    .into_iter()
+                    .collect(),
+                None => Vec::new(),
+            }
+        }
+        // Kicking again is harmless; a still-open link of a removed device is not.
+        Command::DeviceRemove { device } => vec![Effect::Kick(device.clone())],
+        _ => Vec::new(),
+    })
 }
 
 fn lane_exists(tx: &WriteTx<'_>, lane: &LaneId) -> Result<(ThreadKind, bool), WErr> {

@@ -37,12 +37,16 @@ struct Hub {
 }
 
 async fn hub() -> Hub {
+    hub_with_beat(Duration::from_millis(300)).await
+}
+
+async fn hub_with_beat(beat: Duration) -> Hub {
     let dir = TempDir::new().unwrap();
     let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
     let lanes = Lanes::new(store.clone());
     lanes.ensure(LaneSpec::main()).await.unwrap();
     let mut opts = ApiOptions::new(dir.path().join("blobs"));
-    opts.beat = Duration::from_millis(300);
+    opts.beat = beat;
     opts.invite_url = Some("ws://127.0.0.1:7840/v1/api".into());
     let api = Api::builder(
         store,
@@ -184,6 +188,15 @@ async fn connect(h: &Hub) -> Client<Ws> {
         .await
         .unwrap();
     Client::handshake(ws, h.api.keys().keypair().public_key()).await
+}
+
+fn write_private(path: &std::path::Path, body: &str) {
+    std::fs::write(path, body).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 }
 
 fn secret_of(link: &SecretToken) -> SecretToken {
@@ -703,13 +716,14 @@ impl EnvIo for RelayedClient {
 
 #[tokio::test]
 async fn relay_link_registers_multiplexes_and_respects_credit() {
-    let h = hub().await;
+    // No timer beats during the test: a Beat can only be the resync answer.
+    let h = hub_with_beat(Duration::from_secs(60)).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let raddr = listener.local_addr().unwrap();
     let hub_id = h.api.keys().hub_id().clone();
     let token_dir = TempDir::new().unwrap();
     let token_file = token_dir.path().join("relay.token");
-    std::fs::write(&token_file, "test-relay-token\n").unwrap();
+    write_private(&token_file, "test-relay-token\n");
     let cfg = relay::RelayConfig::from_file(format!("ws://{raddr}"), &token_file).unwrap();
     let _link = relay::spawn(h.api.clone(), cfg);
 
@@ -838,4 +852,397 @@ async fn relay_link_registers_multiplexes_and_respects_credit() {
     }
     assert!(matches!(c.query(Query::Bootstrap).await, Reply::Ok { .. }));
     assert_eq!(h.api.relay_state(), LinkState::Up);
+
+    // The peer drops and comes back: whatever was in flight may be gone, so the hub sends a Beat with its
+    // seq at once (not waiting for the 300 ms beat); the client compares it with its cursor.
+    c.send(&ClientFrame::Subscribe { after: None }).await;
+    assert!(matches!(c.query(Query::Bootstrap).await, Reply::Ok { .. }));
+    to_hub
+        .send(link::encode_event(LinkTag::Detached, cid))
+        .await
+        .unwrap();
+    to_hub
+        .send(link::encode_event(LinkTag::Resumed, cid))
+        .await
+        .unwrap();
+    loop {
+        if let HubFrame::Beat(b) = c.recv().await.unwrap() {
+            assert!(b.seq >= 1);
+            break;
+        }
+    }
+}
+
+/// Accepts one hub registration on `listener`; `reject` answers the upgrade with that HTTP status.
+async fn fake_relay_accept(
+    listener: &TcpListener,
+    reject: Option<u16>,
+) -> Option<tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>> {
+    let (tcp, _) = tokio::time::timeout(T, listener.accept())
+        .await
+        .ok()?
+        .ok()?;
+    #[allow(clippy::result_large_err)]
+    let res = tokio_tungstenite::accept_hdr_async(
+        tcp,
+        move |_req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+              resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+            match reject {
+                Some(code) => Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                    .status(code)
+                    .body(None)
+                    .unwrap()),
+                None => Ok(resp),
+            }
+        },
+    )
+    .await;
+    res.ok()
+}
+
+async fn relay_hub(listener: &TcpListener) -> (Hub, TempDir) {
+    let h = hub().await;
+    let token_dir = TempDir::new().unwrap();
+    let token_file = token_dir.path().join("relay.token");
+    write_private(&token_file, "test-relay-token\n");
+    let raddr = listener.local_addr().unwrap();
+    let cfg = relay::RelayConfig::from_file(format!("ws://{raddr}"), &token_file).unwrap();
+    drop(relay::spawn(h.api.clone(), cfg));
+    (h, token_dir)
+}
+
+async fn wait_state(api: &Api, want: LinkState) {
+    tokio::time::timeout(T, async {
+        while api.relay_state() != want {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("relay state never became {want:?}"));
+}
+
+#[tokio::test]
+async fn replaced_registration_stops_reconnecting_and_shows_red() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (h, _t) = relay_hub(&listener).await;
+    let mut ws = fake_relay_accept(&listener, None).await.unwrap();
+    ws.send(Message::Close(Some(
+        tokio_tungstenite::tungstenite::protocol::frame::CloseFrame {
+            code: link::close::REPLACED.into(),
+            reason: "replaced".into(),
+        },
+    )))
+    .await
+    .unwrap();
+    wait_state(&h.api, LinkState::Stopped).await;
+    // No second registration attempt.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(2500), listener.accept())
+            .await
+            .is_err()
+    );
+    let status = h.api.status(0);
+    let relay = status
+        .components
+        .iter()
+        .find(|c| c.name == "relay")
+        .unwrap();
+    assert_eq!(relay.state, ut_protocol::api::views::ComponentState::Down);
+    assert!(relay.detail.as_deref().unwrap().contains("took over"));
+}
+
+#[tokio::test]
+async fn refused_token_stops_reconnecting() {
+    for code in [401u16, 403] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (h, _t) = relay_hub(&listener).await;
+        assert!(fake_relay_accept(&listener, Some(code)).await.is_none());
+        wait_state(&h.api, LinkState::Stopped).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(2500), listener.accept())
+                .await
+                .is_err(),
+            "HTTP {code} must not be retried"
+        );
+    }
+}
+
+// ---------------------------------------------------------------- review regressions (#365)
+
+async fn count(api: &Api, sql: &'static str) -> i64 {
+    api.store()
+        .read(move |c| {
+            c.query_row(sql, [], |r| r.get(0))
+                .map_err(crate::store::StoreError::from)
+        })
+        .await
+        .unwrap()
+}
+
+async fn exec(api: &Api, sql: String) {
+    api.store()
+        .write(move |tx| {
+            tx.execute_batch(&sql)?;
+            Ok::<_, crate::store::StoreError>(())
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn expired_invite_auth_before_hello_and_protocol_mismatch_are_refused() {
+    let h = hub().await;
+    // Expired invite.
+    let (link, _) = h.api.invite(DeviceRole::Client).await.unwrap().unwrap();
+    exec(&h.api, "UPDATE device_invites SET expires_at = 0".into()).await;
+    let mut c = connect(&h).await;
+    let key = SigningKey::from_bytes(&rand_seed());
+    c.send(&ClientFrame::Pair(PairRequest {
+        invite_secret: secret_of(&link),
+        public_key: B64.encode(key.verifying_key().as_bytes()),
+        name: "x".into(),
+        platform: "linux".into(),
+    }))
+    .await;
+    assert!(matches!(
+        c.recv().await.unwrap(),
+        HubFrame::PairResult(PairResult::Rejected { .. })
+    ));
+
+    // `auth` before `hello`.
+    let mut c = connect(&h).await;
+    c.send(&ClientFrame::Auth(AuthProof {
+        device_id: DeviceId("dev_x".into()),
+        signature: String::new(),
+    }))
+    .await;
+    match c.recv().await.unwrap() {
+        HubFrame::Refused(r) => assert_eq!(r.reason, RefusalReason::AuthFailed),
+        other => panic!("{other:?}"),
+    }
+    assert!(c.recv().await.is_none(), "closed after refusal");
+
+    // Protocol version the hub doesn't speak.
+    let mut c = connect(&h).await;
+    c.send(&ClientFrame::Hello(ChannelHello {
+        protocol: ut_protocol::PROTOCOL_VERSION + 1,
+        version: super::hub_version(),
+        expect_hub: None,
+    }))
+    .await;
+    match c.recv().await.unwrap() {
+        HubFrame::Refused(r) => assert!(
+            matches!(r.reason, RefusalReason::UpgradeRequired { .. }),
+            "{r:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn loopback_refuses_a_non_loopback_address() {
+    let h = hub().await;
+    let e = loopback::serve(h.api.clone(), "0.0.0.0:0".parse().unwrap())
+        .await
+        .unwrap_err();
+    assert!(matches!(e, loopback::LoopbackError::NotLoopback(_)));
+}
+
+#[tokio::test]
+async fn unauthenticated_peers_cannot_grow_the_audit_table() {
+    let h = hub().await;
+    let before = count(&h.api, "SELECT count(*) FROM device_audit").await;
+    // A 200k-character device id and an unknown one: refused, nothing written.
+    for id in ["x".repeat(200_000), "dev_unknown".into()] {
+        let mut c = connect(&h).await;
+        let k = SigningKey::from_bytes(&rand_seed());
+        match auth(&mut c, &k, &DeviceId(id)).await {
+            HubFrame::Refused(r) => assert_eq!(r.reason, RefusalReason::AuthFailed),
+            other => panic!("{other:?}"),
+        }
+    }
+    // Unknown invites leave no row either.
+    let mut c = connect(&h).await;
+    c.send(&ClientFrame::Pair(PairRequest {
+        invite_secret: SecretToken("nope".into()),
+        public_key: B64.encode(
+            SigningKey::from_bytes(&rand_seed())
+                .verifying_key()
+                .as_bytes(),
+        ),
+        name: "x".into(),
+        platform: "linux".into(),
+    }))
+    .await;
+    c.recv().await.unwrap();
+    assert_eq!(
+        count(&h.api, "SELECT count(*) FROM device_audit").await,
+        before
+    );
+    // A known device with a bad signature is audited, once per window however often it tries.
+    let mut c = connect(&h).await;
+    let (_key, dev) = pair_new(&mut c, &h.api, DeviceRole::Client).await;
+    for _ in 0..3 {
+        let mut c = connect(&h).await;
+        auth(&mut c, &SigningKey::from_bytes(&rand_seed()), &dev).await;
+    }
+    assert_eq!(
+        count(
+            &h.api,
+            "SELECT count(*) FROM device_audit WHERE action = 'auth_failed'"
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn long_client_op_ids_are_refused_not_truncated() {
+    let h = hub().await;
+    let (mut c, _, _) = ready(&h).await;
+    let base = "o".repeat(128);
+    written(c.write(&base, send(crate::lane::MAIN_LANE, "a")).await);
+    // Used to be cut to 128 chars and collide with `base` as client_op_reused.
+    let e = error(
+        c.write(&format!("{base}x"), send(crate::lane::MAIN_LANE, "b"))
+            .await,
+    );
+    assert_eq!(e.code, ErrorCode::BadRequest);
+}
+
+#[tokio::test]
+async fn a_removed_device_cannot_write_even_before_its_kick_lands() {
+    let h = hub().await;
+    let (_c, _, dev) = ready(&h).await;
+    // Remove it behind the session's back (no kick sent): the write path itself refuses.
+    let d = dev.0.clone();
+    exec(
+        &h.api,
+        format!("UPDATE devices SET removed_at = 1 WHERE id = '{d}'"),
+    )
+    .await;
+    let ctx = WriteCtx {
+        device: dev.clone(),
+        client_op_id: ClientOpId("w".into()),
+        surface: "desktop".into(),
+    };
+    let Reply::Error(e) =
+        super::write::write(&h.api, ctx.clone(), send(crate::lane::MAIN_LANE, "x")).await
+    else {
+        panic!("removed device wrote");
+    };
+    assert_eq!(e.code, ErrorCode::Forbidden);
+    let blob = Command::BlobPut {
+        sha256: "0".repeat(64),
+        offset: 0,
+        total: 1,
+        data: B64.encode([1u8]),
+    };
+    assert!(matches!(
+        super::write::write(&h.api, ctx, blob).await,
+        Reply::Error(ApiError {
+            code: ErrorCode::Forbidden,
+            ..
+        })
+    ));
+    // A lagged kick receiver falls back to the database.
+    assert!(
+        super::session::kicked(
+            &h.api,
+            &dev,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(3))
+        )
+        .await
+    );
+}
+
+#[tokio::test]
+async fn replayed_stop_cancels_a_run_that_is_still_going() {
+    let h = hub().await;
+    let (mut c, _, _) = ready(&h).await;
+    let lane = crate::lane::MAIN_LANE;
+    let insert = format!(
+        "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at)
+         VALUES ('r_test', '{lane}', 1, 'owner', 'owner', 'main', '{{}}', 'running', 0)"
+    );
+    exec(&h.api, insert).await;
+    let stop = || Command::RunStop {
+        lane: LaneId(lane.into()),
+    };
+    written(c.write("stop", stop()).await);
+    let status = "SELECT count(*) FROM runs WHERE id = 'r_test' AND status = 'running'";
+    assert_eq!(count(&h.api, status).await, 0);
+    // The hub died after the commit, before the cancel reached anyone: the run is still going.
+    exec(
+        &h.api,
+        "UPDATE runs SET status = 'running', ended_at = NULL WHERE id = 'r_test'".into(),
+    )
+    .await;
+    written(c.write("stop", stop()).await);
+    assert_eq!(count(&h.api, status).await, 0, "replay re-sends the stop");
+}
+
+#[tokio::test]
+async fn replay_spanning_many_batches_arrives_whole_and_in_order() {
+    let h = hub().await;
+    let (mut c, _, _) = ready(&h).await;
+    let start = h.api.store().current_seq();
+    let n = (super::stream::BATCH * 2 + 101) as usize;
+    let mut sql = String::from("BEGIN;");
+    for i in 0..n {
+        sql.push_str(&format!(
+            "INSERT INTO change_log(ts, entity, ref, op) VALUES (0, 'input', 'in_gone{i}', 'upsert');"
+        ));
+    }
+    sql.push_str("COMMIT;");
+    // Raw inserts bypass the writer's seq notifier; the replay reads the table directly.
+    h.api
+        .store()
+        .write(move |tx| {
+            for stmt in sql
+                .trim_start_matches("BEGIN;")
+                .trim_end_matches("COMMIT;")
+                .split(';')
+            {
+                if !stmt.trim().is_empty() {
+                    tx.execute(stmt, [])?;
+                }
+            }
+            Ok::<_, crate::store::StoreError>(())
+        })
+        .await
+        .unwrap();
+    c.send(&ClientFrame::Subscribe { after: Some(start) }).await;
+    let mut seqs = Vec::new();
+    while seqs.len() < n {
+        if let HubFrame::Durable(d) = c.recv().await.unwrap() {
+            seqs.push(d.seq);
+        }
+    }
+    assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+    assert_eq!(seqs.len(), n);
+}
+
+#[tokio::test]
+async fn blob_chunks_check_overflow_and_resent_content() {
+    let dir = TempDir::new().unwrap();
+    let data = vec![7u8; 10];
+    let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&data));
+    let put = |off: u64, total: u64, body: &[u8]| {
+        super::blobs::put_chunk(dir.path(), &sha, off, total, &B64.encode(body))
+    };
+    // offset + len overflowing u64 is rejected, not wrapped.
+    let e = put(u64::MAX - 1, 10, &data[..4]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::BadRequest);
+    assert!(!put(0, 10, &data[..4]).unwrap().1);
+    // A retry of the same chunk is fine; a different body at that offset is a conflict.
+    assert!(!put(0, 10, &data[..4]).unwrap().1);
+    let e = put(0, 10, &[9u8; 4]).unwrap_err();
+    assert_eq!(e.code, ErrorCode::Conflict);
+    assert!(put(4, 10, &data[4..]).unwrap().1);
+
+    // Abandoned parts are swept.
+    let tmp = dir.path().join("tmp");
+    std::fs::write(tmp.join("old.part"), b"x").unwrap();
+    assert_eq!(super::blobs::sweep_stale(&tmp, Duration::ZERO), 1);
 }

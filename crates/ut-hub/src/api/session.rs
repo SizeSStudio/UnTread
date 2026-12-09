@@ -47,6 +47,39 @@ pub(crate) enum Out {
 pub(crate) struct Wire {
     pub inbound: mpsc::Receiver<Vec<u8>>,
     pub outbound: mpsc::Sender<Out>,
+    /// The relay link says frames in either direction may have been lost (`Resumed`, re-registration).
+    /// `None` for transports that can't lose frames behind the session's back (loopback).
+    pub resync: Option<mpsc::Receiver<()>>,
+}
+
+/// Longest `client_op_id` accepted; longer is refused, never truncated (truncating merges distinct ids).
+const MAX_CLIENT_OP_ID: usize = 128;
+
+/// Next resync notice; pending forever when the transport has none. A closed channel disarms it.
+async fn next_resync(r: &mut Option<mpsc::Receiver<()>>) {
+    match r {
+        Some(rx) => {
+            if rx.recv().await.is_none() {
+                *r = None;
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// `true` = the session must end because its device was removed. A lagged receiver may have missed the
+/// kick, so it asks the database.
+pub(super) async fn kicked(
+    api: &Api,
+    device: &DeviceId,
+    k: Result<DeviceId, broadcast::error::RecvError>,
+) -> bool {
+    match k {
+        Ok(k) => &k == device,
+        Err(broadcast::error::RecvError::Lagged(_)) => !api.device_active(device).await,
+        Err(broadcast::error::RecvError::Closed) => false,
+    }
 }
 
 enum Hello {
@@ -101,6 +134,9 @@ impl Conn {
 
 /// Runs a session to the end.
 pub(crate) async fn run(api: Api, mut wire: Wire) {
+    // Subscribe before the signature check reads `devices`: a removal committed before this point is
+    // seen by the check, one committed after it sends a kick this receiver gets.
+    let kicks = api.subscribe_kicks();
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let Some(chan) = noise(&api, &mut wire, deadline).await else {
         let _ = wire
@@ -114,8 +150,8 @@ pub(crate) async fn run(api: Api, mut wire: Wire) {
         return;
     };
     match (role, hello) {
-        (DeviceRole::Client, _) => client(api, conn, device).await,
-        (DeviceRole::Node, Hello::Node(hello)) => node(api, conn, device, *hello).await,
+        (DeviceRole::Client, _) => client(api, conn, device, kicks).await,
+        (DeviceRole::Node, Hello::Node(hello)) => node(api, conn, device, *hello, kicks).await,
         (DeviceRole::Node, Hello::Client(_)) => {
             refuse(
                 &mut conn,
@@ -279,14 +315,24 @@ async fn authenticate(
                     .store()
                     .read(move |c| check_auth(c, &p, &hh, &hub, &n).map_err(StoreError::from))
                     .await;
-                let ok = matches!(check, Ok(AuthCheck::Ok { .. }));
-                let dev = proof.device_id.clone();
-                if let Err(e) = api
-                    .store()
-                    .write(move |tx| note_auth(tx, &dev, ok).map_err(StoreError::from))
-                    .await
-                {
-                    tracing::warn!(error = %e, "recording auth failed");
+                // Only known devices get a row, failures at most once a minute each: nothing an
+                // unauthenticated peer sends can grow the database.
+                let note = match &check {
+                    Ok(AuthCheck::Ok { .. }) => Some(true),
+                    Ok(AuthCheck::Failed) if api.auth_failures().allow(&proof.device_id.0) => {
+                        Some(false)
+                    }
+                    _ => None,
+                };
+                if let Some(ok) = note {
+                    let dev = proof.device_id.clone();
+                    if let Err(e) = api
+                        .store()
+                        .write(move |tx| note_auth(tx, &dev, ok).map_err(StoreError::from))
+                        .await
+                    {
+                        tracing::warn!(error = %e, "recording auth failed");
+                    }
                 }
                 return match check {
                     Ok(AuthCheck::Ok { device, role }) => Some((h, device, role)),
@@ -333,7 +379,12 @@ async fn surface(api: &Api, device: &DeviceId) -> String {
     }
 }
 
-async fn client(api: Api, mut conn: Conn, device: DeviceId) {
+async fn client(
+    api: Api,
+    mut conn: Conn,
+    device: DeviceId,
+    mut kicks: broadcast::Receiver<DeviceId>,
+) {
     if !conn
         .send(&HubFrame::Welcome(Welcome {
             hub: api.info().clone(),
@@ -347,7 +398,6 @@ async fn client(api: Api, mut conn: Conn, device: DeviceId) {
     let surface = surface(&api, &device).await;
     let mut seq_rx = api.store().subscribe_seq();
     let mut deltas = api.subscribe_deltas();
-    let mut kicks = api.subscribe_kicks();
     let mut beat = tokio::time::interval_at(Instant::now() + api.opts().beat, api.opts().beat);
     // Cursor: newest seq this connection has been sent (None until it subscribes).
     let mut cursor: Option<Seq> = None;
@@ -379,12 +429,21 @@ async fn client(api: Api, mut conn: Conn, device: DeviceId) {
                         conn.send(&HubFrame::Reply { id, reply: Box::new(reply) }).await
                     }
                     ClientFrame::Write { id, client_op_id, command } => {
-                        let ctx = WriteCtx {
-                            device: device.clone(),
-                            client_op_id: ClientOpId(client_op_id.0.chars().take(128).collect()),
-                            surface: surface.clone(),
+                        let reply = if client_op_id.0.is_empty()
+                            || client_op_id.0.chars().count() > MAX_CLIENT_OP_ID
+                        {
+                            ut_protocol::api::Reply::Error(super::api_error(
+                                ut_protocol::api::ErrorCode::BadRequest,
+                                format!("client_op_id must be 1..={MAX_CLIENT_OP_ID} characters"),
+                            ))
+                        } else {
+                            let ctx = WriteCtx {
+                                device: device.clone(),
+                                client_op_id: ClientOpId(client_op_id.0),
+                                surface: surface.clone(),
+                            };
+                            write::write(&api, ctx, command).await
                         };
-                        let reply = write::write(&api, ctx, command).await;
                         conn.send(&HubFrame::Reply { id, reply: Box::new(reply) }).await
                     }
                     ClientFrame::Subscribe { after } => {
@@ -421,10 +480,23 @@ async fn client(api: Api, mut conn: Conn, device: DeviceId) {
                 }
             }
             k = kicks.recv() => {
-                if let Ok(k) = k && k == device {
+                if kicked(&api, &device, k).await {
                     conn.close(close::AUTH, "device_removed").await;
                     return;
                 }
+            }
+            () = next_resync(&mut conn.wire.resync) => {
+                // Events or replies may have been lost on the relay: a Beat with our seq right away. A
+                // client whose cursor is behind it subscribes again from that cursor and re-sends what
+                // it has no reply for (relay contract, *Loss and reconciliation*).
+                let seq = cursor.unwrap_or_else(|| api.store().current_seq());
+                let waiting = api
+                    .store()
+                    .read(|c| views::waiting(c).map(|w| w.len() as u32).map_err(StoreError::from))
+                    .await
+                    .unwrap_or(0);
+                let b = Beat { seq, status: Some(api.status(waiting)) };
+                if !conn.send(&HubFrame::Beat(b)).await { return; }
             }
             _ = beat.tick() => {
                 if let Some(c) = cursor {
@@ -448,13 +520,13 @@ async fn subscribe(api: &Api, conn: &mut Conn, after: Option<Seq>) -> Result<Opt
     let Some(after) = after else {
         return Ok(Some(api.store().current_seq()));
     };
-    let oldest = api
+    let floor = api
         .store()
-        .read(|c| stream::oldest_seq(c).map_err(StoreError::from))
+        .read(|c| stream::replay_floor(c).map_err(StoreError::from))
         .await
         .map_err(|_| ())?;
     let current = api.store().current_seq();
-    if after > current || oldest.is_some_and(|o| after + 1 < o) {
+    if after > current || after < floor {
         return if conn.send(&HubFrame::Reset).await {
             Ok(None)
         } else {
@@ -498,18 +570,14 @@ async fn pump(api: &Api, conn: &mut Conn, mut cursor: Seq) -> Option<Seq> {
         let batch = api
             .store()
             .read(move |c| {
-                let rows = stream::changes(c, from, upto)?;
-                let last = rows.last().map(|r| r.seq);
-                let full = rows.len() as i64 == stream::BATCH;
+                let (rows, next) = stream::next_batch(c, from, upto, stream::BATCH)?;
                 let live = |d: &DeviceId| nodes.live(d);
                 let mut out = Vec::new();
-                for r in stream::coalesce(rows) {
+                for r in rows {
                     if let Some(d) = stream::durable(c, &roles, &live, &r)? {
                         out.push(d);
                     }
                 }
-                // A short batch reached `upto`; a full one continues from its last row.
-                let next = if full { last.unwrap_or(upto) } else { upto };
                 Ok::<_, StoreError>((out, next))
             })
             .await;
@@ -529,17 +597,24 @@ async fn pump(api: &Api, conn: &mut Conn, mut cursor: Seq) -> Option<Seq> {
     }
 }
 
-async fn node(api: Api, mut conn: Conn, device: DeviceId, hello: NodeHello) {
+async fn node(
+    api: Api,
+    mut conn: Conn,
+    device: DeviceId,
+    hello: NodeHello,
+    mut kicks: broadcast::Receiver<DeviceId>,
+) {
     let (frames_tx, frames_rx) = mpsc::channel(NODE_QUEUE);
     let (out_tx, mut out_rx) = mpsc::channel(NODE_QUEUE);
+    let (resync_tx, resync_rx) = mpsc::channel(1);
     let entry = api.nodes().serve(NodeConn {
         device: device.clone(),
         hello,
         frames: frames_rx,
         out: out_tx,
+        resync: resync_rx,
     });
     let task = tokio::spawn(entry);
-    let mut kicks = api.subscribe_kicks();
     loop {
         tokio::select! {
             raw = conn.wire.inbound.recv() => {
@@ -563,10 +638,14 @@ async fn node(api: Api, mut conn: Conn, device: DeviceId, hello: NodeHello) {
                 }
             }
             k = kicks.recv() => {
-                if let Ok(k) = k && k == device {
+                if kicked(&api, &device, k).await {
                     conn.close(close::AUTH, "device_removed").await;
                     break;
                 }
+            }
+            () = next_resync(&mut conn.wire.resync) => {
+                // The node entry answers with each run's `last_event_seq` so the node re-sends after it.
+                let _ = resync_tx.try_send(());
             }
         }
     }

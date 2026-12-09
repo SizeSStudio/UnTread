@@ -1,7 +1,8 @@
 //! Content-addressed blobs (`blob:<sha256>`) in `$UT_HOME/blobs`, moved in 64 KiB chunks (G3).
 //!
 //! Uploads append to `tmp/<sha>.part`; the final chunk is hashed incrementally from disk and renamed in
-//! place, so a half-written or mismatched upload never appears under its name.
+//! place, so a half-written or mismatched upload never appears under its name. Abandoned parts are
+//! swept after a day. TODO(#353): switch to `SpoolWriter` / `sweep_stale` once it merges.
 
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -24,6 +25,32 @@ fn ie<E: std::fmt::Display>(e: E) -> BErr {
 
 /// Largest upload the hub accepts.
 pub(crate) const MAX_BLOB_BYTES: u64 = 512 * 1024 * 1024;
+/// A `.part` untouched this long is an abandoned upload.
+const STALE_PART: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// Removes `.part` files not written to for `max_age`. Best effort.
+pub(crate) fn sweep_stale(tmp: &Path, max_age: std::time::Duration) -> usize {
+    let Ok(rd) = std::fs::read_dir(tmp) else {
+        return 0;
+    };
+    let mut n = 0;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("part") {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if old && std::fs::remove_file(&p).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
 
 fn valid_sha(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -41,7 +68,8 @@ fn bad(msg: &str) -> BErr {
     Box::new(api_error(ErrorCode::BadRequest, msg))
 }
 
-/// `(blob, complete)`. Chunks must arrive in order; a repeated chunk (retry) is accepted as a no-op.
+/// `(blob, complete)`. Chunks must arrive in order; a repeated chunk (retry) must match what is on disk
+/// and is then a no-op (a different body at the same offset is a conflict, not silently ignored).
 pub(crate) fn put_chunk(
     dir: &Path,
     sha: &str,
@@ -62,14 +90,20 @@ pub(crate) fn put_chunk(
     let data = B64
         .decode(data_b64)
         .map_err(|_| bad("data is not base64"))?;
-    if data.len() > STREAM_CHUNK_BYTES || offset + data.len() as u64 > total {
-        return Err(bad("chunk out of range"));
-    }
+    let end = offset
+        .checked_add(data.len() as u64)
+        .filter(|e| *e <= total && data.len() <= STREAM_CHUNK_BYTES)
+        .ok_or_else(|| bad("chunk out of range"))?;
     let tmp = dir.join("tmp");
     std::fs::create_dir_all(&tmp).map_err(ie)?;
     let part = tmp.join(format!("{sha}.part"));
+    if offset == 0 && !part.exists() {
+        // A new upload is a good moment to clear out abandoned ones.
+        sweep_stale(&tmp, STALE_PART);
+    }
     let mut f = std::fs::OpenOptions::new()
         .create(true)
+        .read(true)
         .append(true)
         .open(&part)
         .map_err(ie)?;
@@ -80,8 +114,21 @@ pub(crate) fn put_chunk(
             format!("expected offset {len}"),
         )));
     }
-    if offset == len {
-        f.write_all(&data).map_err(ie)?;
+    // Bytes already on disk must equal the resent ones; only the tail past `len` is appended.
+    let overlap = (len.min(end) - offset) as usize;
+    if overlap > 0 {
+        let mut have = vec![0u8; overlap];
+        f.seek(SeekFrom::Start(offset)).map_err(ie)?;
+        f.read_exact(&mut have).map_err(ie)?;
+        if have != data[..overlap] {
+            return Err(Box::new(api_error(
+                ErrorCode::Conflict,
+                format!("chunk at {offset} differs from the one already stored"),
+            )));
+        }
+    }
+    if end > len {
+        f.write_all(&data[overlap..]).map_err(ie)?;
     }
     let len = f.metadata().map_err(ie)?.len();
     drop(f);

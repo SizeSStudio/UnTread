@@ -5,28 +5,42 @@
 //! marker). Replace the whole module with a re-export once #351 merges; the tests below pin the bytes.
 //!
 //! - Relay → hub: `Open` (new session, credit 0), `Credit(n)`, `Data`, `Detached`, `Resumed`, `Close`,
-//!   and on each registration the held sessions (`Resumed` / `Detached`) followed by one `Synced`.
-//! - Hub → relay: `Data` (costs one credit) and `Close`.
+//!   and on each registration the held sessions (`Resumed` + `Credit` if a peer is attached, `Detached`
+//!   if not) followed by one `Synced`. A registration `Resumed` has no `Detached` before it.
+//! - Hub → relay: `Data` (costs one credit) and `Close`. A hub with no Noise state for a session the
+//!   relay names answers `Close` with [`close::SESSION_GONE`] so the peer handshakes on a new channel.
 
 use ut_protocol::frame::{CHANNEL_ID_LEN, ChannelId, MAX_ENVELOPE_BYTES};
 
 pub const HUB_PATH: &str = "/v1/hub";
 pub const HEADER_HUB_ID: &str = "x-ut-hub-id";
+/// Upgrade header naming the link version the hub speaks (version-1 relays ignore it).
+pub const HEADER_LINK_VERSION: &str = "x-ut-link-version";
+pub const LINK_VERSION: u32 = 1;
 pub const LINK_HEADER_LEN: usize = 1 + CHANNEL_ID_LEN;
 pub const MAX_LINK_FRAME_BYTES: usize = LINK_HEADER_LEN + MAX_ENVELOPE_BYTES;
 const MAX_CLOSE_REASON_BYTES: usize = 32;
 /// Channel id on link-wide frames (`Synced`); never a real session.
 pub const LINK_CHANNEL: ChannelId = ChannelId::from_bytes([0; CHANNEL_ID_LEN]);
 
-/// Close codes the hub chooses for a session (relay passes 1000 and 4000–4999 through).
+/// Close codes (relay passes 1000 and 4000–4999 through).
+///
+/// `AUTH` and `PROTOCOL` are hub-chosen and not in #351's `close` module yet; they move there once it
+/// merges. The rest mirror `ut_protocol::relay_deploy::close` (TODO(#351): re-export).
 pub mod close {
     pub const NORMAL: u16 = 1000;
-    /// Malformed traffic on the session.
+    /// Link: malformed link frame (either side closes the link with it).
+    pub const LINK_PROTOCOL: u16 = 1002;
+    /// Hub-chosen: device removed or auth refused.
+    pub const AUTH: u16 = 4001;
+    /// Hub-chosen: malformed traffic on the session.
     pub const PROTOCOL: u16 = 4002;
+    /// Relay → hub link: another connection took over this hub registration.
+    pub const REPLACED: u16 = 4409;
+    /// The session is gone on this side; the peer handshakes again on a new channel.
+    pub const SESSION_GONE: u16 = 4411;
     /// The session's peer can't keep up (queue over the cap).
     pub const SLOW: u16 = 4429;
-    /// Device removed or auth refused.
-    pub const AUTH: u16 = 4001;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

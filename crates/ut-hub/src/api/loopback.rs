@@ -82,6 +82,8 @@ where
         Wire {
             inbound: in_rx,
             outbound: out_tx,
+            // One socket = one session: nothing is lost behind its back, so nothing to resync.
+            resync: None,
         },
     ));
     let writer = tokio::spawn(async move {

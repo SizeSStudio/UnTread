@@ -64,6 +64,9 @@ pub struct NodeConn {
     pub frames: mpsc::Receiver<NodeFrame>,
     /// Frames to the node. Dropping every clone closes the session.
     pub out: mpsc::Sender<HubToNode>,
+    /// Fires when the relay may have lost frames in either direction (peer resumed, link
+    /// re-registered): the entry re-sends what the node needs to catch up (`last_event_seq`).
+    pub resync: mpsc::Receiver<()>,
 }
 
 /// The `/node/v1` side, plugged into the shared entries. The default refuses nodes.
@@ -161,6 +164,8 @@ pub enum LinkState {
     Connecting = 1,
     Up = 2,
     Down = 3,
+    /// Gave up reconnecting (replaced by another hub, token refused): red until the owner acts.
+    Stopped = 4,
 }
 
 /// The server. Cheap to clone.
@@ -181,6 +186,8 @@ struct Inner {
     deltas: broadcast::Sender<Delta>,
     kicks: broadcast::Sender<DeviceId>,
     relay: AtomicU8,
+    relay_detail: std::sync::Mutex<Option<String>>,
+    auth_failures: devices::FailureLimiter,
 }
 
 impl std::fmt::Debug for Api {
@@ -234,6 +241,8 @@ impl ApiBuilder {
                 deltas,
                 kicks,
                 relay: AtomicU8::new(LinkState::Off as u8),
+                relay_detail: std::sync::Mutex::new(None),
+                auth_failures: devices::FailureLimiter::default(),
             }),
         }
     }
@@ -340,7 +349,10 @@ impl Api {
         &self.inner.opts
     }
 
-    pub(crate) fn set_relay_state(&self, s: LinkState) {
+    pub(crate) fn set_relay_state(&self, s: LinkState, detail: Option<String>) {
+        if let Ok(mut d) = self.inner.relay_detail.lock() {
+            *d = detail;
+        }
         self.inner.relay.store(s as u8, Ordering::Relaxed);
     }
 
@@ -349,8 +361,23 @@ impl Api {
             1 => LinkState::Connecting,
             2 => LinkState::Up,
             3 => LinkState::Down,
+            4 => LinkState::Stopped,
             _ => LinkState::Off,
         }
+    }
+
+    pub(crate) fn auth_failures(&self) -> &devices::FailureLimiter {
+        &self.inner.auth_failures
+    }
+
+    /// `true` when `device` is paired and not removed (the write path and kick fallbacks ask this).
+    pub(crate) async fn device_active(&self, device: &DeviceId) -> bool {
+        let d = device.0.clone();
+        self.inner
+            .store
+            .read(move |c| devices::is_active(c, &d).map_err(StoreError::from))
+            .await
+            .unwrap_or(false)
     }
 
     /// Component lights; only measured facts (12 §4.5).
@@ -359,8 +386,9 @@ impl Api {
             LinkState::Off => None,
             LinkState::Up => Some(ComponentState::Ok),
             LinkState::Connecting => Some(ComponentState::Degraded),
-            LinkState::Down => Some(ComponentState::Down),
+            LinkState::Down | LinkState::Stopped => Some(ComponentState::Down),
         };
+        let detail = self.inner.relay_detail.lock().ok().and_then(|d| d.clone());
         let mut components = vec![ComponentStatus {
             name: "hub".into(),
             state: ComponentState::Ok,
@@ -371,7 +399,7 @@ impl Api {
             components.push(ComponentStatus {
                 name: "relay".into(),
                 state,
-                detail: None,
+                detail,
                 version: None,
             });
         }

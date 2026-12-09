@@ -15,6 +15,45 @@ use crate::store::{ChangeOp, WriteTx};
 
 /// Invites expire after 10 minutes and work once (`device_invites.expires_at`).
 pub const INVITE_TTL_MS: i64 = 10 * 60 * 1000;
+/// Real ids are `dev_` + 32 hex; anything much longer is junk and never reaches the database.
+const MAX_DEVICE_ID_LEN: usize = 64;
+/// At most one `auth_failed` audit row per device per window: unauthenticated peers can't grow the table.
+const AUTH_FAIL_AUDIT_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+const LIMITER_MAX_KEYS: usize = 4096;
+
+/// In-memory "may I write another failure row for this device yet". Losing it on restart is fine.
+#[derive(Debug, Default)]
+pub(crate) struct FailureLimiter(
+    std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+);
+
+impl FailureLimiter {
+    pub(crate) fn allow(&self, device: &str) -> bool {
+        let Ok(mut m) = self.0.lock() else {
+            return false;
+        };
+        let now = std::time::Instant::now();
+        if m.len() >= LIMITER_MAX_KEYS {
+            m.retain(|_, t| now.duration_since(*t) < AUTH_FAIL_AUDIT_EVERY);
+        }
+        match m.get(device) {
+            Some(t) if now.duration_since(*t) < AUTH_FAIL_AUDIT_EVERY => false,
+            _ if m.len() >= LIMITER_MAX_KEYS => false,
+            _ => {
+                m.insert(device.to_owned(), now);
+                true
+            }
+        }
+    }
+}
+
+/// Paired and not removed.
+pub(crate) fn is_active(c: &Connection, device: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached("SELECT 1 FROM devices WHERE id = ?1 AND removed_at IS NULL")?
+        .query_row([device], |_| Ok(()))
+        .optional()
+        .map(|o| o.is_some())
+}
 
 /// `device_id = "dev_" + hex(sha256(public_key))[..16 bytes]`. Opaque to clients.
 pub fn device_id_for(public_key: &[u8; 32]) -> DeviceId {
@@ -145,7 +184,8 @@ pub(crate) fn pair(
         })
         .optional()?;
     let Some((invite_id, role, expires_at, used_by)) = invite else {
-        audit(tx, None, "auth_failed", "pair", Some("unknown invite"))?;
+        // No audit row: the peer is unauthenticated, and a row per guess would let it fill the table.
+        tracing::debug!("pairing with an unknown invite");
         return Ok(rejected("invite is invalid or expired"));
     };
     let role: DeviceRole = wire_parse(&role).unwrap_or(DeviceRole::Client);
@@ -198,9 +238,15 @@ pub(crate) fn pair(
 /// Result of checking an `AuthProof`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AuthCheck {
-    Ok { device: DeviceId, role: DeviceRole },
+    Ok {
+        device: DeviceId,
+        role: DeviceRole,
+    },
     Revoked,
+    /// A known device whose signature did not verify.
     Failed,
+    /// No such device (nothing is recorded for it).
+    Unknown,
 }
 
 /// Verifies the device's signature over this channel's transcript (read-only).
@@ -211,6 +257,9 @@ pub(crate) fn check_auth(
     hub: &HubId,
     nonce: &[u8],
 ) -> rusqlite::Result<AuthCheck> {
+    if proof.device_id.0.len() > MAX_DEVICE_ID_LEN {
+        return Ok(AuthCheck::Unknown);
+    }
     let row: Option<(String, String, Option<i64>)> = c
         .prepare_cached("SELECT public_key, role, removed_at FROM devices WHERE id = ?1")?
         .query_row([&proof.device_id.0], |r| {
@@ -218,7 +267,7 @@ pub(crate) fn check_auth(
         })
         .optional()?;
     let Some((public_key, role, removed)) = row else {
-        return Ok(AuthCheck::Failed);
+        return Ok(AuthCheck::Unknown);
     };
     if removed.is_some() {
         return Ok(AuthCheck::Revoked);
@@ -244,13 +293,17 @@ pub(crate) fn check_auth(
     })
 }
 
-/// Records a failed auth and, on success, `last_seen`.
+/// On success `last_seen`; on failure an audit row, only for a device that exists (callers rate-limit).
 pub(crate) fn note_auth(tx: &WriteTx<'_>, device: &DeviceId, ok: bool) -> rusqlite::Result<()> {
     if ok {
         tx.prepare_cached("UPDATE devices SET last_seen = ?2 WHERE id = ?1")?
             .execute(params![device.0, tx.now()])?;
     } else {
-        audit(tx, Some(&device.0), "auth_failed", "auth", None)?;
+        tx.prepare_cached(
+            "INSERT INTO device_audit(ts, device_id, action, actor, detail)
+             SELECT ?1, id, 'auth_failed', 'auth', NULL FROM devices WHERE id = ?2",
+        )?
+        .execute(params![tx.now(), device.0])?;
     }
     Ok(())
 }
