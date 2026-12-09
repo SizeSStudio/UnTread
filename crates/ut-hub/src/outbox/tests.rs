@@ -402,6 +402,8 @@ async fn rejects_bad_requests() {
         Err(OutboxError::Invalid(_))
     ));
     let mut q = request(Identity::Owner, true, "hi");
+    q.channel = ChannelKind::Email;
+    q.target_ref = "bob@localhost".into();
     q.meta.cc = vec!["ou_fake_alex".into()];
     assert!(r.outbox.enqueue(q).await.is_err());
 }
@@ -1989,4 +1991,278 @@ async fn renamed_group_shows_live_name_and_binding_fallback_works_without_projec
         &res.approval_id.unwrap().0,
     );
     assert_eq!(title_bound, "以你的名义发到群「仅绑定群」");
+}
+
+// ------------------------------------------------------------------ round 5 (#364)
+
+/// Regression (round 5 F5-1): non-email channels refuse `meta.subject` and non-empty `meta.cc` in
+/// both `outbox::validate` and `EnqueueOutboxRequest::validate`, so the card never displays a
+/// subject or cc that the channel does not send.
+#[tokio::test]
+async fn non_email_channels_refuse_subject_and_cc_f5_1() {
+    use ut_protocol::api::types::{LaneId, OriginKind, RunId};
+    let r = rig().await;
+    r.outbox
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at, side_effects)
+                 VALUES ('r_fake_f5_1', 'th_fake_lane', 1, 'owner', 'desktop', 'main', '{}', 'running', 0, 0)",
+                [],
+            )?;
+            crate::feishu::ingest::upsert_name(tx, "person", "ou_fake_peer", "小王", tx.now())?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    let non_email = [
+        (
+            ChannelKind::FeishuChat,
+            GROUP,
+            OutboxTarget::Ref(GROUP.into()),
+        ),
+        (
+            ChannelKind::FeishuDm,
+            "ou_fake_peer",
+            OutboxTarget::Ref("ou_fake_peer".into()),
+        ),
+        (
+            ChannelKind::GithubComment,
+            "org/repo#1",
+            OutboxTarget::Ref("org/repo#1".into()),
+        ),
+        (
+            ChannelKind::GitlabComment,
+            "org/repo#2",
+            OutboxTarget::Ref("org/repo#2".into()),
+        ),
+    ];
+
+    for (channel, target_ref, target) in non_email {
+        for (label, meta) in [
+            (
+                "subject",
+                OutboxMeta {
+                    subject: Some("周报标题".into()),
+                    ..OutboxMeta::default()
+                },
+            ),
+            (
+                "empty-subject",
+                OutboxMeta {
+                    subject: Some(String::new()),
+                    ..OutboxMeta::default()
+                },
+            ),
+            (
+                "cc",
+                OutboxMeta {
+                    cc: vec!["alice@localhost".into()],
+                    ..OutboxMeta::default()
+                },
+            ),
+        ] {
+            let mut q = request(Identity::Owner, true, "正文内容");
+            q.channel = channel;
+            q.target_ref = target_ref.into();
+            q.meta = meta.clone();
+            let err = r.outbox.enqueue(q).await.unwrap_err();
+            assert!(
+                matches!(err, OutboxError::Invalid(_)),
+                "{channel:?} + {label}: expected Invalid from Outbox::enqueue, got {err:?}"
+            );
+
+            let port_req = EnqueueOutboxRequest {
+                project_id: None,
+                origin_lane: LaneId(LANE.into()),
+                origin_run: RunId("r_fake_f5_1".into()),
+                origin_kind: OriginKind::Owner,
+                origin_label: "owner@client".into(),
+                outbound_id: None,
+                channel,
+                target: target.clone(),
+                identity: Identity::Owner,
+                confirm_required: true,
+                body: "正文内容".into(),
+                meta,
+                send_by: None,
+                idem_key: format!("mcp:f5-1-{channel:?}-{label}"),
+            };
+            assert!(
+                matches!(port_req.validate(), Err(OutboxPortError::Invalid(_))),
+                "{channel:?} + {label}: expected Invalid from EnqueueOutboxRequest::validate"
+            );
+            let ob = r.outbox.clone();
+            let res = r
+                .outbox
+                .store()
+                .write(move |tx| ob.enqueue_tx(tx, port_req))
+                .await;
+            assert!(
+                matches!(res, Err(OutboxPortError::Invalid(_))),
+                "{channel:?} + {label}: expected Invalid from OutboxPort::enqueue_tx"
+            );
+        }
+    }
+
+    // Email still accepts subject + cc and renders both on the approval card.
+    let mut email = request(Identity::Owner, true, "邮件正文");
+    email.channel = ChannelKind::Email;
+    email.target_ref = "bob@localhost".into();
+    email.meta.subject = Some("周报标题".into());
+    email.meta.cc = vec!["alice@localhost".into()];
+    let rec = r.outbox.enqueue(email).await.unwrap();
+    let detail: String = one(
+        &r.outbox,
+        "SELECT detail FROM approvals WHERE id = ?1",
+        rec.approval_id.as_deref().unwrap(),
+    );
+    assert!(detail.contains("主题：周报标题"), "{detail}");
+    assert!(detail.contains("抄送：alice@localhost"), "{detail}");
+
+    let email_port = EnqueueOutboxRequest {
+        project_id: None,
+        origin_lane: LaneId(LANE.into()),
+        origin_run: RunId("r_fake_f5_1".into()),
+        origin_kind: OriginKind::Owner,
+        origin_label: "owner@client".into(),
+        outbound_id: None,
+        channel: ChannelKind::Email,
+        target: OutboxTarget::Ref("bob@localhost".into()),
+        identity: Identity::Owner,
+        confirm_required: true,
+        body: "邮件正文".into(),
+        meta: OutboxMeta {
+            subject: Some("周报标题".into()),
+            cc: vec!["alice@localhost".into()],
+            ..OutboxMeta::default()
+        },
+        send_by: None,
+        idem_key: "mcp:f5-1-email-ok".into(),
+    };
+    email_port.validate().unwrap();
+}
+
+/// Regression (round 5 F5-2): display names are trimmed consistently in `upsert_name`,
+/// `refs_named`, `resolve_target_display` and `port::resolve_target` so names differing only by
+/// surrounding whitespace are rejected as ambiguous and padded names still resolve cleanly.
+#[tokio::test]
+async fn display_name_whitespace_is_normalized_for_storage_ambiguity_and_lookup_f5_2() {
+    use ut_protocol::api::types::{LaneId, OriginKind, RunId};
+    let r = rig().await;
+    r.outbox
+        .store()
+        .write(|tx| {
+            let now = tx.now();
+            tx.execute_batch(
+                "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at, side_effects)
+                 VALUES ('r_fake_f5_2', 'th_fake_lane', 1, 'owner', 'desktop', 'main', '{}', 'running', 0, 0);
+                 -- A binding with a trailing space that collides with `全员群` in `names`.
+                 INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+                 VALUES ('proj_ws', 'chat', '全员群 ', 'oc_fake_twin_space', 100),
+                        ('proj_ws', 'chat', '  研发群\t', 'oc_fake_rd', 100);",
+            )?;
+            // `upsert_name` trims before storing; whitespace-only names are ignored.
+            crate::feishu::ingest::upsert_name(tx, "chat", "oc_fake_spaced", "  项目群  ", now)?;
+            crate::feishu::ingest::upsert_name(tx, "chat", "oc_fake_blank", "   \t ", now)?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    // 1. `upsert_name` stored the trimmed name and skipped the whitespace-only one.
+    let stored: String = one(
+        &r.outbox,
+        "SELECT display FROM names WHERE kind = 'chat' AND ref = ?1",
+        "oc_fake_spaced",
+    );
+    assert_eq!(stored, "项目群");
+    let blank_count: i64 = one(
+        &r.outbox,
+        "SELECT count(*) FROM names WHERE kind = 'chat' AND ref = ?1",
+        "oc_fake_blank",
+    );
+    assert_eq!(blank_count, 0);
+
+    // 2. 「全员群」and「全员群 」are treated as duplicates and rejected on both direct and Name paths.
+    for target_ref in [OTHER_GROUP, "oc_fake_twin_space"] {
+        let mut q = request(Identity::Owner, true, "重名测试");
+        q.target_ref = target_ref.into();
+        let err = r.outbox.enqueue(q).await.unwrap_err();
+        assert!(
+            err.to_string().contains("more than one chat"),
+            "{target_ref}: {err}"
+        );
+    }
+    for name in ["全员群", "全员群 ", " 全员群 "] {
+        let port_req = EnqueueOutboxRequest {
+            project_id: None,
+            origin_lane: LaneId(LANE.into()),
+            origin_run: RunId("r_fake_f5_2".into()),
+            origin_kind: OriginKind::Owner,
+            origin_label: "owner@client".into(),
+            outbound_id: None,
+            channel: ChannelKind::FeishuChat,
+            target: OutboxTarget::Name(name.into()),
+            identity: Identity::Owner,
+            confirm_required: true,
+            body: "重名测试".into(),
+            meta: OutboxMeta::default(),
+            send_by: None,
+            idem_key: format!("mcp:f5-2-ambig-{}", name.len()),
+        };
+        let ob = r.outbox.clone();
+        let err = r
+            .outbox
+            .store()
+            .write(move |tx| ob.enqueue_tx(tx, port_req))
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("names several chats"),
+            "{name:?}: {err}"
+        );
+    }
+
+    // 3. Padded names in `names` or `project_bindings` still resolve by name (padded or not) and
+    // display trimmed on the card.
+    for (idx, (lookup, expected_title)) in [
+        ("  项目群 ", "以你的名义发到群「项目群」"),
+        ("研发群", "以你的名义发到群「研发群」"),
+        (" 研发群 ", "以你的名义发到群「研发群」"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let port_req = EnqueueOutboxRequest {
+            project_id: None,
+            origin_lane: LaneId(LANE.into()),
+            origin_run: RunId("r_fake_f5_2".into()),
+            origin_kind: OriginKind::Owner,
+            origin_label: "owner@client".into(),
+            outbound_id: None,
+            channel: ChannelKind::FeishuChat,
+            target: OutboxTarget::Name(lookup.into()),
+            identity: Identity::Owner,
+            confirm_required: true,
+            body: "带空格名字解析".into(),
+            meta: OutboxMeta::default(),
+            send_by: None,
+            idem_key: format!("mcp:f5-2-ok-{idx}"),
+        };
+        let ob = r.outbox.clone();
+        let res = r
+            .outbox
+            .store()
+            .write(move |tx| ob.enqueue_tx(tx, port_req))
+            .await
+            .unwrap();
+        let title: String = one(
+            &r.outbox,
+            "SELECT title FROM approvals WHERE id = ?1",
+            &res.approval_id.unwrap().0,
+        );
+        assert_eq!(title, expected_title);
+    }
 }

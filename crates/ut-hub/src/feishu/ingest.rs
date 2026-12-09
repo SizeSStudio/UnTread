@@ -319,6 +319,10 @@ pub(crate) fn upsert_name(
     display: &str,
     now: i64,
 ) -> rusqlite::Result<()> {
+    let display = display.trim();
+    if display.is_empty() {
+        return Ok(());
+    }
     tx.prepare_cached(
         "INSERT INTO names(kind, ref, display, updated_at) VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(kind, ref) DO UPDATE SET display = excluded.display, updated_at = excluded.updated_at

@@ -112,6 +112,8 @@ impl EnqueueOutboxRequest {
     /// - Body and target must be non-empty; the idempotency key fits the channel's limit.
     /// - `Identity::Owner` MUST require confirmation (baseline 1).
     /// - `Identity::Bot` cannot send email (README Q13).
+    /// - `meta.subject` and non-empty `meta.cc` are only allowed for `ChannelKind::Email`
+    ///   (otherwise the approval card would show headers the channel does not send).
     pub fn validate(&self) -> Result<(), OutboxPortError> {
         if self.body.trim().is_empty() {
             return Err(OutboxPortError::Invalid("body cannot be empty".into()));
@@ -132,6 +134,13 @@ impl EnqueueOutboxRequest {
         if self.identity == Identity::Bot && self.channel == ChannelKind::Email {
             return Err(OutboxPortError::Invalid(
                 "email cannot be sent as bot (README Q13)".into(),
+            ));
+        }
+        if self.channel != ChannelKind::Email
+            && (self.meta.subject.is_some() || !self.meta.cc.is_empty())
+        {
+            return Err(OutboxPortError::Invalid(
+                "subject and cc are only supported for email".into(),
             ));
         }
         Ok(())

@@ -24,6 +24,7 @@ pub mod port;
 pub mod sender;
 pub mod transport;
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use rusqlite::{OptionalExtension, params};
@@ -445,9 +446,12 @@ pub(crate) fn resolve_target_display(
     target_ref: &str,
 ) -> Result<String, OutboxError> {
     let Some(kind) = names_kind(channel) else {
-        return Ok(target_ref.to_owned());
+        return Ok(target_ref.trim().to_owned());
     };
-    let valid = |d: String| (!d.trim().is_empty() && !contains_internal_id(&d)).then_some(d);
+    let valid = |d: String| {
+        let d = d.trim().to_owned();
+        (!d.is_empty() && !contains_internal_id(&d)).then_some(d)
+    };
     let live: Option<String> = conn
         .prepare_cached("SELECT display FROM names WHERE kind = ?1 AND ref = ?2")?
         .query_row(params![kind, target_ref], |r| r.get(0))
@@ -487,7 +491,7 @@ pub(crate) fn resolve_target_display(
             .any(|r| r != target_ref))
     };
     let display = match (live, bound) {
-        (Some(l), Some(b)) if l.trim() != b.trim() => {
+        (Some(l), Some(b)) if l != b => {
             if ambiguous(&l)? && ambiguous(&b)? {
                 return Err(OutboxError::Invalid(format!(
                     "「{l}」names more than one {kind}; the card could not tell them apart. Rename one or bind the right one in ut-project.yaml under another name"
@@ -519,24 +523,40 @@ pub(crate) fn resolve_target_display(
     Ok(display)
 }
 
-/// Every internal id the name cache or a project binding knows under `display` (one `kind`).
+/// Every internal id the name cache or a project binding knows under `display` (one `kind`),
+/// compared after trimming surrounding whitespace so `"全员群"` and `"全员群 "` are treated alike.
 pub(crate) fn refs_named(
     conn: &rusqlite::Connection,
     kind: &str,
     display: &str,
 ) -> rusqlite::Result<Vec<String>> {
-    conn.prepare_cached(
-        "SELECT ref FROM names WHERE kind = ?1 AND display = ?2
-         UNION SELECT ref FROM project_bindings WHERE kind = ?1 AND display = ?2",
-    )?
-    .query_map(params![kind, display], |r| r.get(0))?
-    .collect()
+    let target = display.trim();
+    if target.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT ref, display FROM names WHERE kind = ?1
+         UNION ALL SELECT ref, display FROM project_bindings WHERE kind = ?1",
+    )?;
+    let mut out = BTreeSet::new();
+    let mut rows = stmt.query([kind])?;
+    while let Some(row) = rows.next()? {
+        let r: String = row.get(0)?;
+        let d: String = row.get(1)?;
+        if d.trim() == target {
+            out.insert(r);
+        }
+    }
+    Ok(out.into_iter().collect())
 }
 
 fn person_name(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<String>> {
-    conn.prepare_cached("SELECT display FROM names WHERE kind = 'person' AND ref = ?1")?
-        .query_row([id], |r| r.get(0))
-        .optional()
+    Ok(conn
+        .prepare_cached("SELECT display FROM names WHERE kind = 'person' AND ref = ?1")?
+        .query_row([id], |r| r.get::<_, String>(0))
+        .optional()?
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty()))
 }
 
 /// Checks `meta.reply_to` against `target_ref` and builds what the card shows about it. The transport
@@ -628,9 +648,18 @@ pub(crate) fn contains_at_tag(text: &str) -> bool {
     })
 }
 
-fn validate_content(meta: &OutboxMeta, body: &str) -> Result<(), OutboxError> {
+fn validate_content(
+    channel: ChannelKind,
+    meta: &OutboxMeta,
+    body: &str,
+) -> Result<(), OutboxError> {
     if body.trim().is_empty() {
         return Err(OutboxError::Invalid("body is empty".into()));
+    }
+    if channel != ChannelKind::Email && (meta.subject.is_some() || !meta.cc.is_empty()) {
+        return Err(OutboxError::Invalid(
+            "subject and cc are only supported for email".into(),
+        ));
     }
     check_text("body", body)?;
     if let Some(s) = &meta.subject {
@@ -643,7 +672,7 @@ fn validate_content(meta: &OutboxMeta, body: &str) -> Result<(), OutboxError> {
 }
 
 fn validate(req: &SendRequest) -> Result<(), OutboxError> {
-    validate_content(&req.meta, &req.body)?;
+    validate_content(req.channel, &req.meta, &req.body)?;
     if req.target_ref.trim().is_empty() {
         return Err(OutboxError::Invalid("target is empty".into()));
     }
@@ -743,7 +772,7 @@ fn edit_in_tx(
             status: row.status.clone(),
         });
     }
-    validate_content(&row.meta, body)?;
+    validate_content(row.channel, &row.meta, body)?;
     let reply = reply_context(tx, row.channel, &row.target_ref, &row.meta)?;
     let v = row.draft_version + 1;
     let hash = content_hash(

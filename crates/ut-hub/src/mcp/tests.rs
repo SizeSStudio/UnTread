@@ -2325,7 +2325,14 @@ async fn seed_messages_and_waiting(fx: &TestFixture) -> (String, String, String,
             // pending delivery, blocked seat.
             tx.execute(
                 "INSERT INTO approvals(id, kind, status, origin_lane, outbox_id, draft_version, title, detail, options_json, created_at)
-                 VALUES ('ap_1', 'send', 'pending', 'feishu:dm:owner', 'ob_1', 1, 'Reply to doctor', 'detail', '[]', ?1)",
+                 VALUES
+                 ('ap_1', 'send', 'pending', 'feishu:dm:owner', 'ob_1', 1, 'Reply to doctor', 'detail', '[]', ?1),
+                 ('ap_2', 'send', 'approved', 'th_c_personal', 'ob_2', 1, 'Reply to family', 'detail', '[]', ?1)",
+                params![now],
+            )?;
+            tx.execute(
+                "INSERT INTO approval_actions(approval_id, ts, surface, actor_ref, event_key, action, draft_version, applied)
+                 VALUES ('ap_2', ?1, 'desktop', 'dev_owner', 'ev_ap_2', 'approve', 1, 1)",
                 params![now],
             )?;
             tx.execute(
