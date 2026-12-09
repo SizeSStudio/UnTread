@@ -303,7 +303,18 @@ pub struct RelayServer {
 impl RelayServer {
     /// Binds a TCP listener using `config`.
     pub async fn bind(config: RelayConfig) -> Result<Self, RelayError> {
-        let listener = TcpListener::bind(config.bind_addr).await?;
+        let sock = match config.bind_addr {
+            SocketAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+        };
+        sock.set_reuseaddr(true)?;
+        // Cap accepted sockets' kernel send buffer (inherited from the listener) so OS TCP
+        // auto-tuning can't park megabytes ahead of `Open` (eating `first_reply_ms`) or let
+        // `write_loop` exit seconds before a slow peer drains the tail (making `CLOSE_LINGER`
+        // expire and RST the final frames and close code).
+        let _ = sock.set_send_buffer_size(SOCKET_SNDBUF);
+        sock.bind(config.bind_addr)?;
+        let listener = sock.listen(1024)?;
         let local_addr = listener.local_addr()?;
         let allowed = config
             .hubs
@@ -1437,6 +1448,10 @@ fn close_link(l: LinkHandle, code: u16, reason: &str) {
 
 /// Longest a reader waits for the far side to answer a close the relay sent.
 const CLOSE_LINGER: Duration = Duration::from_secs(5);
+/// Kernel send buffer cap inherited by accepted sockets (disables multi-MiB TCP auto-tuning).
+/// 128 KiB (~2 maximal envelopes) is ample on loopback behind nginx and keeps slow-link buffering
+/// and memory per connection bounded.
+const SOCKET_SNDBUF: u32 = 128 * 1024;
 /// Longest shutdown waits for sockets to finish closing (flush, close frame, linger). systemd's
 /// default stop timeout is 90 s; peers that answer promptly are gone in milliseconds.
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);

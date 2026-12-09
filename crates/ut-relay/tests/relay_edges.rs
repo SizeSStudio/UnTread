@@ -89,16 +89,18 @@ async fn wait_for_connections(relay: &ut_relay::RelayHandle, want: usize, within
 
 /// N1: a hub link reading 1 MiB/s while one peer uploads flat out. A new session must still get
 /// its `Open` early and complete the handshake instead of timing out with 4408. The first-reply
-/// limit (1.5 s) is below how long the `Open` waits behind the upload (~2 s), so a clock started
+/// limit (2 s) is below how long the `Open` waits behind the upload (~2.8 s), so a clock started
 /// at attach instead of when the `Open` is written fails here.
 #[tokio::test]
 async fn new_session_handshakes_while_a_slow_hub_is_saturated() {
     const HUB_BYTES_PER_S: f64 = 1024.0 * 1024.0;
+    const FIRST_REPLY_MS: u64 = 2_000;
     let hub = FakeHub::new("token");
     let relay = start_relay(
         &[&hub],
         Limits {
-            first_reply_ms: 1_500,
+            first_reply_ms: FIRST_REPLY_MS,
+            hub_queue_frames: 48,
             ..test_limits()
         },
     )
@@ -178,6 +180,10 @@ async fn new_session_handshakes_while_a_slow_hub_is_saturated() {
         ),
     }
     let elapsed = t.elapsed();
+    assert!(
+        elapsed > Duration::from_millis(FIRST_REPLY_MS),
+        "Open wasn't queued past first_reply_ms ({elapsed:?})"
+    );
     assert_eq!(seen.recv().await, Some(LinkTag::Open));
     assert_eq!(seen.recv().await, Some(LinkTag::Credit));
     assert_eq!(seen.recv().await, Some(LinkTag::Data));

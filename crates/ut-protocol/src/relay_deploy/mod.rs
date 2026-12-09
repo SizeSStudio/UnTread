@@ -76,12 +76,16 @@
 //!   `Subscribe { after: cursor }`; re-send those requests (writes are idempotent by
 //!   `client_op_id`, queries are reads); `Delta` gaps wait for the next `Snapshot`. Uploads
 //!   continue from the first chunk without a reply (*Large payloads*, G3).
-//! - **`/node/v1`** (details in [`crate::node`], which is authoritative): ① the node answers a
-//!   command id it has seen with the `CommandResult` it stored (still running: its current state),
-//!   never by silently ignoring it, so a re-sent command always gets an answer; ② node → hub
-//!   `Event`s are recovered from the hub's side: `HeartbeatAck` and `Welcome` carry each run's
-//!   `last_event_seq` (the last `seq` the hub holds), and the node re-sends that run's events
-//!   after it.
+//! - **`/node/v1`** (details in [`crate::node`], which is authoritative): ① for a command id it
+//!   has seen, the node replies immediately with the stored `CommandResult` if it already has one;
+//!   if the command is still running, it does not run it again and sends the `CommandResult` as
+//!   usual once done. Stored results are retained for at least a configurable minimum (default:
+//!   the larger of the last 1024 ids or 10 minutes); after eviction, a resend runs the command
+//!   again. ② node → hub `Event`s are recovered from the hub's side: `HeartbeatAck` and `Welcome`
+//!   carry each run's `last_event_seq` (the last `seq` the hub holds), and the node re-sends that
+//!   run's events after it. ③ `StaleReport`, `ProjectFile`, `Version` and `Probes` carry no
+//!   receipt — re-send the latest state on reconnect (idempotent overwrite); a lost `McpCall` is
+//!   retried by the agent after bridge timeout and deduplicated on the hub by `call_id`.
 //! - **Half-reassembled messages**: a message sealed into several envelopes can lose some of them.
 //!   `SecureChannel` keeps the parts (at most `DEFAULT_MAX_INFLIGHT_MESSAGES` such messages, then
 //!   `TooManyInflightMessages`). Keep messages that may be in flight at a resume to one envelope
@@ -103,7 +107,7 @@
 //! |---|---|---|---|
 //! | 400 | any | query string, malformed `x-ut-resume` or `x-ut-link-version` | fix the client |
 //! | 401 | hub | unknown `x-ut-hub-id` or wrong token; counts toward a ban | fix config; wait ≥ 60 s |
-//! | 403 | hub | this IP is banned after repeated wrong tokens (the right token still works) | fix the token |
+//! | 403 | hub | this IP is banned after repeated wrong tokens (the right token still works) | fix the token; wait ≥ 60 s |
 //! | 404 | any | unknown path, non-canonical `hub_id`/`channel_id`, all-zero channel | fix the client |
 //! | 409 | peer | channel held by a session whose token you don't have | new channel |
 //! | 429 | any | per-IP connection rate (`conn_per_min`, 20/min) | back off |
@@ -112,8 +116,8 @@
 //!
 //! Reconnect backoff for every endpoint: exponential with full jitter, at most 60 s, and **at
 //! least 3 s** before the first retry after a 429, a 503 or an unlisted status (the rate bucket
-//! refills one connection per 3 s). After a 401 wait **at least 60 s** before every retry: this
-//! floor is not subject to the 60 s cap. Everyone behind one NAT (or one IPv6 /64) shares one rate
+//! refills one connection per 3 s). After a 401 or 403 wait **at least 60 s** before every retry:
+//! this floor is not subject to the 60 s cap. Everyone behind one NAT (or one IPv6 /64) shares one rate
 //! bucket, so don't burst on start-up: space new sockets out, and resume rather than open new
 //! channels where you can.
 //!
@@ -146,8 +150,9 @@
 //!   [`close::SESSION_GONE`]. An `Open` for a channel you still hold replaces it: drop the old
 //!   state and start a new session.
 //!
-//! After a drop (1001, 4410, 1002/1003 after logging the bug, a code you don't know, or a network
-//! error) re-register with backoff within `hub_grace_s` (15 s) so sessions survive.
+//! After a drop (1000 as a normal relay shutdown, 1001, 4410, 1002/1003 after logging the bug, a
+//! code you don't know, or a network error) re-register with backoff within `hub_grace_s` (15 s)
+//! so sessions survive.
 //! [`close::REPLACED`] (4409) on your **current** link (the newest one you opened) with no newer
 //! registration of yours in flight means another registration with this `hub_id` holds the link:
 //! do **not** reconnect on your own (two hub processes would take it from each other forever);
@@ -218,7 +223,9 @@ pub const MAX_FIRST_FRAME_BYTES: usize = 4096;
 /// (module docs). A peer that gets no close frame at all (EOF, reset) resumes. Any code not listed
 /// here: peer: new channel after backoff; hub: re-register after backoff.
 pub mod close {
-    /// The session ended normally (hub or relay). Peer: new channel when it needs one again.
+    /// The session ended normally (hub or relay), or the relay closed a hub link cleanly. Peer:
+    /// new channel when it needs one again. Hub: treat as a normal relay shutdown and re-register
+    /// after backoff.
     pub const NORMAL: u16 = 1000;
     /// The relay is shutting down (deploy, restart). Peer: resume; a restarted relay has lost the
     /// session and answers 4411. Hub: re-register.

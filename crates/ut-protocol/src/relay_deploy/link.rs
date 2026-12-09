@@ -49,8 +49,12 @@
 //! session it still holds — `Resumed` if a peer is attached (followed by a `Credit` when its queue
 //! has room), `Detached` if not — then sends one `Synced`, before any session `Data`. A session
 //! the hub holds that was not named before `Synced` is gone (it ended while the link was down, or
-//! the relay restarted): drop its Noise state. A named session the hub has no Noise state for, or
-//! hasn't sent Noise message 2 for: answer `Close` with [`super::close::SESSION_GONE`]. Frames in
+//! the relay restarted): drop its Noise state. For a named session the hub holds no Noise state
+//! for, ignore `Detached` (the relay drops the slot after `resume_grace_s` if the peer never
+//! returns, or sends `Resumed` if it does) and answer only `Resumed` with `Close`
+//! [`super::close::SESSION_GONE`]; for a session it holds whose Noise handshake isn't finished
+//! (message 2 not sent), answer `Detached` or `Resumed` with `Close`
+//! [`super::close::SESSION_GONE`]. Frames in
 //! flight on the old link are lost both ways, so a `Resumed` here means *reconcile*, exactly like
 //! one from a peer reconnect.
 //!

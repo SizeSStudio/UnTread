@@ -6568,6 +6568,9 @@ name = "ut-relay"
 version = "0.30.0"
 dependencies = [
  "futures-util",
+ "getrandom 0.4.4",
+ "serde",
+ "serde_yaml_ng",
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",
