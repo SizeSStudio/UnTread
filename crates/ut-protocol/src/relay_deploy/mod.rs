@@ -1,7 +1,7 @@
 //! Relay wire contract shared by `ut-relay` and its endpoints: the hub, and peers (node, desktop,
 //! Android). Frozen once merged: later versions only add (constants, close codes, link tags behind
-//! [`HEADER_LINK_VERSION`]); nothing here changes meaning. [`spool`] is excepted: local helpers,
-//! not wire, free to change.
+//! [`HEADER_LINK_VERSION`]); nothing here changes meaning. [`spool`] and [`dial`] are excepted:
+//! local helpers, not wire, free to change.
 //!
 //! - A peer opens one WebSocket per Noise session on `/v1/peer/<hub_id>/<channel_id>`; every binary
 //!   message is one [`crate::frame::Envelope`] for that `channel_id`, forwarded verbatim.
@@ -223,7 +223,10 @@
 //! kernel buffer, not when the hub reads it. A hub that reads its link slower than about
 //! 100 KiB/s while peers upload can still lose new sessions to 4408.
 
+pub mod dial;
 pub mod link;
+#[cfg(feature = "peer-ws")]
+pub mod peer_ws;
 pub mod spool;
 
 use sha2::{Digest, Sha256};

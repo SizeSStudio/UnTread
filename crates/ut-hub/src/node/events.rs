@@ -146,25 +146,18 @@ pub(super) async fn handle(
             let Some(dir) = hub.api().map(|a| a.opts().blobs_dir.clone()) else {
                 return;
             };
-            let Some(sha) = chunk.blob.0.strip_prefix("blob:").map(str::to_owned) else {
-                return;
-            };
-            let (offset, total, data, blob) = (chunk.offset, chunk.total, chunk.data, chunk.blob);
-            let len = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &data)
-                .map(|d| d.len() as u64)
-                .unwrap_or(0);
-            let res = tokio::task::spawn_blocking(move || {
-                crate::api::blobs::put_chunk(&dir, &sha, offset, total, &data)
+            let spools = hub.inner.blob_spools.clone();
+            let node = device.clone();
+            let blob = chunk.blob.clone();
+            let (next_offset, complete) = tokio::task::spawn_blocking(move || {
+                super::blob_in::put(&dir, &spools, &node, &chunk)
             })
-            .await;
-            let (next, complete) = match res {
-                Ok(Ok((_, complete))) => (offset + len, complete),
-                _ => (offset, false),
-            };
+            .await
+            .unwrap_or((0, false));
             let _ = out
                 .send(HubToNode::BlobAck {
                     blob,
-                    next_offset: next,
+                    next_offset,
                     complete,
                 })
                 .await;

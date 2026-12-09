@@ -20,7 +20,7 @@ name = "fake-acp"
 path = "src/bin/fake_acp.rs"
 
 [dependencies]
-ut-protocol.workspace = true
+ut-protocol = { workspace = true, features = ["peer-ws"] }
 # Official ACP SDK (12 §2.2, §7.1). Exact pin: two weeks, five releases.
 agent-client-protocol = "=5.7.0"
 base64 = "=0.23.1"

@@ -20,6 +20,7 @@
 
 pub mod seat;
 
+mod blob_in;
 mod events;
 mod launch;
 mod review;
@@ -178,6 +179,8 @@ struct Inner {
     next_conn: AtomicU64,
     next_cmd: AtomicU64,
     poke: Notify,
+    /// Node → hub uploads in progress (G3, [`blob_in`]).
+    blob_spools: blob_in::Spools,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -209,6 +212,7 @@ impl NodeHub {
                 next_conn: AtomicU64::new(1),
                 next_cmd: AtomicU64::new(1),
                 poke: Notify::new(),
+                blob_spools: blob_in::Spools::default(),
             }),
         }
     }
@@ -654,6 +658,7 @@ impl NodeHub {
             if let Some(l) = links.remove(device) {
                 lock(&self.inner.last_seen).insert(device.clone(), l.last_heartbeat);
             }
+            blob_in::forget_node(&self.inner.blob_spools, device);
             drop(links);
             let store = self.store().clone();
             let dev = device.clone();
