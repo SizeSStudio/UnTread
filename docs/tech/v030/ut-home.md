@@ -6,8 +6,8 @@
 |---|---|---|---|
 | `secrets.env` | owner | `KEY=VALUE`，0600（或更严），属主 = 跑 `ut-hub` 的账号，不能是符号链接 | 不符就**拒绝启动**（打开一次、对 fd 查，不留查后换文件的空当）；缺文件 = 空（飞书等全关）。格式同 TS `hub/src/secrets.ts`：`#` 注释、可带 `export `、可带成对引号；开头的 BOM 去掉；引号没在本行闭合的值（多行 PEM）整段跳过、只拿去打码；原样拷过来即可 |
 | `config/` | owner | YAML | 见下表；TS 的其它文件和键原样放着，主不读也不报错。主读的 `people.yaml`、`channels.yaml`、`hub.yaml` 须是普通文件、属主 = 跑 `ut-hub` 的账号、组和其他人不可写 ※，否则拒绝启动；`config/` 本身是符号链接只告警 |
-| `agent-home/` | 主 | git 仓库 | 记忆 git，含 `self/`；只经 `untread` MCP 读写（12 §3.1）。TS 的 `agent-home/` 整个拷过来 |
-| `agent-home/self.yaml` | 主 | YAML | 出生信息与镜头设置的唯一位置。首次启动时若它不在、而 `UT_HOME/self.yaml` 或 `config/self.yaml` 在，主把那份**提交进** `agent-home`（日志只记「已导入」，不记内容），原文件不动 |
+| `agent-home/` | 主 | git 仓库 | 记忆 git，含 `self/`；只经 `untread` MCP 读写（12 §3.1）。TS 的 `agent-home/` 整个拷过来。每个进程只开一次、持跨进程写锁（`ut.db` 打开后、席位和调度器起来前），第二个主在这里就被拒 |
+| `agent-home/self.yaml` | 主 | YAML | 出生信息与镜头设置的唯一位置。首次启动时若库里既没有它也没有 `self/profile.yaml`、而 `UT_HOME/self.yaml` 或 `config/self.yaml` 在，主把那份**提交进** `agent-home`（日志只记「已导入」，不记内容），原件改名为 `self.yaml.imported` ※（核对后删掉）；之后 owner 在库里删掉它不会被再导回。原件是符号链接、读不了或组/其他人可读时告警；导入失败只告警，主照常起 |
 | `ut.db` | 主 | SQLite，0600（`-wal`/`-shm` 同） | 空库起步（D12）；主启动时把 `UT_HOME` 收成 0700 |
 | `hub.key` | 主 | 0600 | Noise 静态密钥（G5） |
 | `config/relay.token` | owner | 一行，0600 | 设了 `UT_RELAY_URL` 才读 |

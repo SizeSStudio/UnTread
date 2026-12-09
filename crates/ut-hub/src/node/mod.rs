@@ -336,11 +336,14 @@ impl NodeHub {
         })
     }
 
-    /// Plugs in the `untread` MCP service (once; later calls are ignored). With a memory repo, every
-    /// change to `rules.md` is pushed to the linked nodes as `RulesSync` (12 §4.3).
+    /// Plugs in the `untread` MCP service, once. A second call is a wiring bug (two services would mean
+    /// two outboxes or registries): it is refused loudly, and the first service stays. With a memory
+    /// repo, every change to `rules.md` is pushed to the linked nodes as `RulesSync` (12 §4.3).
     pub fn attach_mcp(&self, mcp: crate::mcp::UntreadMcp) {
         let rules = mcp.memory().map(|m| m.subscribe_rules());
         if self.inner.mcp.set(mcp).is_err() {
+            tracing::error!("a second untread MCP service was attached; ignored (wiring bug)");
+            debug_assert!(false, "attach_mcp called twice");
             return;
         }
         if let Some(mut rx) = rules {
