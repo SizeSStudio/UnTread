@@ -668,6 +668,8 @@ async fn threads_blobs_and_unhandled_commands() {
             "o1",
             Command::OutboxRetry {
                 outbox: OutboxId("ob_x".into()),
+                draft_version: None,
+                confirm_maybe_sent: None,
             },
         )
         .await,
