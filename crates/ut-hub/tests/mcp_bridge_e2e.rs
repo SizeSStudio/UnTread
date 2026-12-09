@@ -151,9 +151,21 @@ impl Hub {
         self.memory
             .write_page(
                 "self/focus.md",
-                "---\nsummary: keep priorities sharp\n---\n# Focus\nPrivate detail line 3.\n",
+                "---\nut_summary: keep priorities sharp\n---\n# Focus\nPrivate detail line 3.\n",
                 "seed focus",
             )
+            .await
+            .unwrap();
+        // The name the outbox resolves the agent's target with (round 2: agents give names only).
+        self.store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO names(kind, ref, display, updated_at)
+                     VALUES ('chat', 'chat_e2e_demo', 'E2E Demo Group', 0)",
+                    [],
+                )?;
+                Ok::<_, StoreError>(())
+            })
             .await
             .unwrap();
     }
@@ -216,8 +228,7 @@ async fn node_call_full_path_tools_list_send_and_interjected_job_still_denied_se
         "untread.send",
         &json!({
             "channel": "feishu_chat",
-            "target_ref": "chat_e2e_demo",
-            "target_display": "E2E Demo Group",
+            "target": "E2E Demo Group",
             "body": "E2E outbox draft",
         }),
     );
@@ -413,7 +424,7 @@ async fn rmcp_over_unix_socket_bridge_memory_progress_outbox_and_run_end() {
     let send = client
         .call_tool(call_params(
             "untread.send",
-            json!({ "channel": "feishu_chat", "target_ref": "chat_e2e_demo", "body": "E2E draft", "identity": "owner" }),
+            json!({ "channel": "feishu_chat", "target": "E2E Demo Group", "body": "E2E draft", "identity": "owner" }),
         ))
         .await
         .unwrap();

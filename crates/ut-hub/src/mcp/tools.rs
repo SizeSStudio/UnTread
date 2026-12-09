@@ -14,17 +14,18 @@ use std::collections::HashMap;
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
-use ut_protocol::api::types::{LaneId, ProjectId, RunId};
+use ut_protocol::api::types::{LaneId, OriginKind, ProjectId, RunId};
 use ut_protocol::api::views::{EntityKind, EntityRef, ProgressView, WaitingKind, WaitingView};
 
 use super::policy::ToolAccess;
-use super::token::VerifiedRun;
+use super::token::{VerifiedRun, ensure_run_live};
 use crate::store::{Store, StoreError, fts, now_ms};
 
 const DAY_MS: i64 = 86_400_000;
 
 /// Appends a new versioned progress record for `run.lane` (12 §4.7).
-/// Older versions remain in `progress` so the goal is never silently lost.
+/// Older versions remain in `progress` so the goal is never silently lost. The run must still be
+/// live (and its seat epoch unchanged) in the same transaction as the insert (round 2 N10).
 pub(crate) async fn exec_progress_update(
     store: &Store,
     run: &VerifiedRun,
@@ -38,8 +39,11 @@ pub(crate) async fn exec_progress_update(
     }
     let lane = run.lane.0.clone();
     let run_id = run.run_id.0.clone();
+    let run_live = run.clone();
     let view = store
         .write(move |tx| {
+            ensure_run_live(tx, &run_live)
+                .map_err(|e| ProgressError::Refused(format!("run no longer live: {e}")))?;
             let next_ver: i64 = tx.query_row(
                 "SELECT COALESCE(MAX(version), 0) + 1 FROM progress WHERE lane = ?1",
                 params![lane],
@@ -60,7 +64,7 @@ pub(crate) async fn exec_progress_update(
                     updated_at,
                 ],
             )?;
-            Ok::<_, StoreError>(ProgressView {
+            Ok::<_, ProgressError>(ProgressView {
                 lane: LaneId(lane),
                 version: u32::try_from(next_ver).unwrap_or(u32::MAX),
                 goal,
@@ -77,8 +81,42 @@ pub(crate) async fn exec_progress_update(
     serde_json::to_value(view).map_err(|e| e.to_string())
 }
 
+/// Error inside the `progress_update` write transaction.
+#[derive(Debug, thiserror::Error)]
+enum ProgressError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("store: {0}")]
+    Store(#[from] StoreError),
+}
+
+impl From<rusqlite::Error> for ProgressError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Store(StoreError::from(e))
+    }
+}
+
+/// Job / System runs get the "own lane" exemption only on a work-domain lane (※ round 2 N8): a
+/// timer or system run landing on `console:main` or a personal thread must not read the owner's
+/// main-conversation progress or approval titles through it.
+fn job_like(run: &VerifiedRun) -> bool {
+    matches!(run.origin_kind, OriginKind::Job | OriginKind::System)
+}
+
+fn lane_is_work(conn: &Connection, lane: &str) -> rusqlite::Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT domain FROM lanes WHERE id = ?1",
+            params![lane],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?
+        .is_some_and(|d| d == "work"))
+}
+
 /// Reads the latest progress record for the requested lane. Another lane's progress can carry
 /// owner-domain content, so it needs `ToolAccess::Full` (review #4: owner in a group used to pass).
+/// A Job / System run reads its own lane only if that lane is work domain (※ N8).
 pub(crate) async fn exec_progress_get(
     store: &Store,
     run: &VerifiedRun,
@@ -96,8 +134,12 @@ pub(crate) async fn exec_progress_get(
     };
 
     let lane_key = target_lane.clone();
+    let check_own = *access != ToolAccess::Full && job_like(run);
     let found = store
         .read(move |conn| {
+            if check_own && !lane_is_work(conn, &lane_key)? {
+                return Ok(Err(()));
+            }
             let row = conn
                 .query_row(
                     "SELECT version, goal, done, next, constraints, run_id, updated_at
@@ -120,10 +162,13 @@ pub(crate) async fn exec_progress_get(
                     },
                 )
                 .optional()?;
-            Ok::<_, StoreError>(row)
+            Ok::<_, StoreError>(Ok(row))
         })
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .map_err(|()| {
+            "denied: a job or system run reads lane progress only on a work lane".to_owned()
+        })?;
 
     match found {
         Some(progress) => Ok(json!({ "found": true, "progress": progress })),
@@ -340,7 +385,8 @@ fn search_work_messages(
 /// separate delivery-side item (`WaitingKind::AwaitingAuth`).
 ///
 /// Outside `ToolAccess::Full` only items on this run's lane or on work-domain lanes (or tied to a
-/// project) are listed, plus the lane-less seat alert (review #4).
+/// project) are listed, plus the lane-less seat alert (review #4). For a Job / System run the own
+/// lane counts only if it is work domain (※ N8).
 pub(crate) async fn exec_waiting_list(
     store: &Store,
     run: &VerifiedRun,
@@ -350,8 +396,10 @@ pub(crate) async fn exec_waiting_list(
     let cap = limit.unwrap_or(50).clamp(1, 200) as usize;
     let work_only = *access != ToolAccess::Full;
     let own_lane = run.lane.clone();
+    let own_lane_needs_work = job_like(run);
 
-    let (mut items, work_lanes) = store
+    let own_lane_key = own_lane.0.clone();
+    let (mut items, work_lanes, own_lane_ok) = store
         .read(move |conn| {
             let mut list: Vec<WaitingView> = Vec::new();
 
@@ -529,6 +577,7 @@ pub(crate) async fn exec_waiting_list(
                 });
             }
 
+            let own_lane_ok = !own_lane_needs_work || lane_is_work(conn, &own_lane_key)?;
             let work_lanes: std::collections::HashSet<String> = if work_only {
                 let mut stmt = conn.prepare_cached("SELECT id FROM lanes WHERE domain = 'work'")?;
                 let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -536,7 +585,7 @@ pub(crate) async fn exec_waiting_list(
             } else {
                 Default::default()
             };
-            Ok::<_, StoreError>((list, work_lanes))
+            Ok::<_, StoreError>((list, work_lanes, own_lane_ok))
         })
         .await
         .map_err(|e| e.to_string())?;
@@ -544,7 +593,9 @@ pub(crate) async fn exec_waiting_list(
     if work_only {
         items.retain(|w| match &w.lane {
             Some(lane) => {
-                *lane == own_lane || work_lanes.contains(&lane.0) || w.project_id.is_some()
+                (own_lane_ok && *lane == own_lane)
+                    || work_lanes.contains(&lane.0)
+                    || w.project_id.is_some()
             }
             None => w.kind == WaitingKind::SeatAlert,
         });

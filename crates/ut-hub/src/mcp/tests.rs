@@ -2449,7 +2449,15 @@ async fn waiting_list_by_source() {
         assert!(!text.contains("doctor") && !text.contains("Doctor") && !text.contains("Family"));
     }
 
-    // A run sees its own lane's items even when that lane is personal.
+    // ※ Round 2 N8: a Job / System run on a personal lane or `console:main` does not get the
+    // own-lane exemption, so the owner's items there (and the main conversation's approval titles)
+    // stay hidden.
+    fx.sql(
+        "INSERT INTO approvals(id, kind, status, origin_lane, draft_version, title, detail, options_json, created_at)
+         VALUES ('ap_main', 'plan', 'pending', 'console:main', 1, 'Main-chat private plan', 'd', '[]', 0)",
+        Vec::new(),
+    )
+    .await;
     fx.seed_run(
         "th_c_personal",
         "general",
@@ -2459,14 +2467,49 @@ async fn waiting_list_by_source() {
         None,
     )
     .await;
-    let own = fx
-        .issue_on("th_c_personal", "r_wl_own", OriginKind::Job, None)
+    fx.seed_run(
+        "console:main",
+        "main",
+        "personal",
+        "r_wl_main",
+        OriginKind::System,
+        None,
+    )
+    .await;
+    for (lane, run, origin) in [
+        ("th_c_personal", "r_wl_own", OriginKind::Job),
+        ("console:main", "r_wl_main", OriginKind::System),
+    ] {
+        let tok = fx.issue_on(lane, run, origin, None).await;
+        let r = fx.call(&tok, "untread.waiting_list", json!({})).await;
+        assert!(r.ok, "{r:?}");
+        assert_eq!(kinds(&r), ["seat_alert", "needs_you"], "{lane}");
+        assert!(!r.result.to_string().contains("Main-chat private plan"));
+    }
+    // On a work lane the own-lane items are listed as before.
+    fx.seed_run(
+        "th_w_job",
+        "general",
+        "work",
+        "r_wl_work",
+        OriginKind::Job,
+        None,
+    )
+    .await;
+    fx.sql(
+        "INSERT INTO approvals(id, kind, status, origin_lane, draft_version, title, detail, options_json, created_at)
+         VALUES ('ap_work', 'ask', 'pending', 'th_w_job', 1, 'Which branch?', 'd', '[]', 0)",
+        Vec::new(),
+    )
+    .await;
+    let tok = fx
+        .issue_on("th_w_job", "r_wl_work", OriginKind::Job, None)
         .await;
-    let r = fx.call(&own, "untread.waiting_list", json!({})).await;
-    assert_eq!(
-        kinds(&r),
-        ["seat_alert", "awaiting_auth", "needs_you", "not_installed"]
-    );
+    let r = fx.call(&tok, "untread.waiting_list", json!({})).await;
+    assert_eq!(kinds(&r), ["seat_alert", "ask", "needs_you"]);
+    // The owner in the client still sees the main conversation's card.
+    let r = fx.call(&owner, "untread.waiting_list", json!({})).await;
+    assert!(r.result.to_string().contains("Main-chat private plan"));
 
     let other = fx
         .issue("r_wl_x", OriginKind::Other, Venue::Group, None)
@@ -2511,11 +2554,13 @@ async fn progress_by_source() {
     assert!(r.ok, "{r:?}");
     assert_eq!(r.result["progress"]["goal"], "Private goal v2");
 
-    for (i, (origin, venue)) in [
-        (OriginKind::Owner, Venue::Group),
-        (OriginKind::Owner, Venue::Workbench),
-        (OriginKind::Job, Venue::Client),
-        (OriginKind::System, Venue::Dm),
+    // `own_ok`: ※ round 2 N8 — a Job / System run reads its own lane only on a work lane.
+    for (i, (origin, venue, own_ok)) in [
+        (OriginKind::Owner, Venue::Group, true),
+        (OriginKind::Owner, Venue::Workbench, true),
+        (OriginKind::Job, Venue::Workbench, true),
+        (OriginKind::Job, Venue::Client, false),
+        (OriginKind::System, Venue::Dm, false),
     ]
     .into_iter()
     .enumerate()
@@ -2527,8 +2572,56 @@ async fn progress_by_source() {
         assert!(!cross.ok, "({origin:?}, {venue:?}) {cross:?}");
         assert!(!cross.result.to_string().contains("Private goal"));
         let mine = fx.call(&tok, "untread.progress_get", json!({})).await;
-        assert!(mine.ok);
-        assert_eq!(mine.result["found"], false);
+        assert_eq!(mine.ok, own_ok, "({origin:?}, {venue:?}) {mine:?}");
+        if own_ok {
+            assert_eq!(mine.result["found"], false);
+        }
+    }
+
+    // ※ N8 regression: a timer run that lands on `console:main` cannot read the main
+    // conversation's progress through the own-lane exemption.
+    fx.seed_run(
+        "console:main",
+        "main",
+        "personal",
+        "r_pg_main_o",
+        OriginKind::Owner,
+        None,
+    )
+    .await;
+    let main_owner = fx
+        .issue_on("console:main", "r_pg_main_o", OriginKind::Owner, None)
+        .await;
+    let w = fx
+        .call(
+            &main_owner,
+            "untread.progress_update",
+            up("Main private goal"),
+        )
+        .await;
+    assert!(w.ok, "{w:?}");
+    // One live run per lane: the owner's turn ends, then the timer fires.
+    fx.sql(
+        "UPDATE runs SET status = 'done' WHERE id = 'r_pg_main_o'",
+        Vec::new(),
+    )
+    .await;
+    fx.seed_run(
+        "console:main",
+        "main",
+        "personal",
+        "r_pg_main_j",
+        OriginKind::Job,
+        None,
+    )
+    .await;
+    let main_job = fx
+        .issue_on("console:main", "r_pg_main_j", OriginKind::Job, None)
+        .await;
+    for args in [json!({}), json!({ "lane": "console:main" })] {
+        let r = fx.call(&main_job, "untread.progress_get", args).await;
+        assert!(!r.ok, "{r:?}");
+        assert!(!r.result.to_string().contains("Main private goal"));
     }
 
     let other = fx.issue("r_pg_x", OriginKind::Other, Venue::Dm, None).await;
@@ -2560,4 +2653,49 @@ async fn events_query_scoped_to_work_and_ids_resolved() {
     assert_eq!(r.result["work_only"], true);
     assert_eq!(r.result["count"], 1);
     assert!(!r.result.to_string().contains("Personal dentist"));
+}
+
+/// Round 2 N10: `progress_update` re-checks, in its own write transaction, that the run is still
+/// live and its seat epoch unchanged; a run that ended (or a seat that moved) after `verify`
+/// writes nothing.
+#[tokio::test]
+async fn progress_update_refuses_a_run_that_ended_or_moved_after_verify() {
+    let fx = TestFixture::new();
+    let tok = fx
+        .issue("r_pu_live", OriginKind::Owner, Venue::Client, Some(4))
+        .await;
+    let run = fx.tokens.verify(&tok, None).await.unwrap();
+    let write = |run: VerifiedRun| {
+        let store = fx.store.clone();
+        async move {
+            tools::exec_progress_update(
+                &store,
+                &run,
+                "g".into(),
+                "d".into(),
+                "n".into(),
+                String::new(),
+            )
+            .await
+        }
+    };
+    assert!(write(run.clone()).await.is_ok());
+
+    // The seat moved on.
+    fx.sql("UPDATE seat SET epoch = 5 WHERE role = 'main'", Vec::new())
+        .await;
+    let err = write(run.clone()).await.unwrap_err();
+    assert!(err.contains("run no longer live"), "{err}");
+
+    // The run ended.
+    fx.sql("UPDATE seat SET epoch = 4 WHERE role = 'main'", Vec::new())
+        .await;
+    fx.sql(
+        "UPDATE runs SET status = 'done' WHERE id = 'r_pu_live'",
+        Vec::new(),
+    )
+    .await;
+    let err = write(run).await.unwrap_err();
+    assert!(err.contains("run no longer live"), "{err}");
+    assert_eq!(fx.count("SELECT count(*) FROM progress").await, 1);
 }
