@@ -26,5 +26,7 @@ nsh-platform-linux.workspace = true
 nsh-platform-windows.workspace = true
 
 [dev-dependencies]
+ut-client = { workspace = true, features = ["test-guard"] }
+tempfile = "=3.27.0"
 nsh-engine.workspace = true
 nsh-testing.workspace = true

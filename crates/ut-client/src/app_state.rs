@@ -28,8 +28,8 @@ use crate::connection::ConnectionState;
 use crate::diff_parser::{ParsedFileDiff, parse_diff_payload};
 use crate::fake_hub::{DEMO_DEVICE_SEED, DEMO_HUB_ID, FakeHub};
 use crate::hub_link::DesktopTransport;
-use crate::keystore::{DeviceKeyStore, DeviceKeypair};
-use crate::pairing::{execute_pairing, parse_invite_link, unpair_hub};
+use crate::keystore::{DeviceKeyStore, DeviceKeypair, KeystoreError};
+use crate::pairing::{PairingError, execute_pairing, parse_invite_link, unpair_hub};
 use crate::platform::{self, KeystoreBackend};
 use crate::session::{BlobPutOutcome, ClientSession, FakeHubTransport, default_desktop_version};
 use crate::store::HubCacheStore;
@@ -262,6 +262,21 @@ pub struct DesktopAppState {
     pub open_threads: Vec<LaneId>,
     /// Drives the session over a live link (drops, refusals, redials); `None` in demo mode.
     pub reconnector: Option<crate::hub_link::Reconnector>,
+    /// Runs the live link's I/O (`None` in the pure demo and in tests that don't need it).
+    runtime: Option<std::sync::Arc<LiveRuntime>>,
+    /// Where the paired hub is remembered (#378); `None` = nothing is saved.
+    profile_store: Option<crate::profile_store::PairedProfileStore>,
+    /// The OS keychain for live hubs (#356); the demo keeps its in-memory store in `key_store`.
+    live_keys: Option<DeviceKeyStore>,
+    /// Error captured if opening the native/injected keychain failed at startup (never swallowed).
+    live_keys_error: Option<String>,
+    /// Hub id of a saved/colliding live hub whose startup failed or key already exists in `live_keys`,
+    /// remembered so `unpair_current_hub` can clear `paired-hub.json` + leftover keychain entry.
+    stale_saved_hub_id: Option<HubId>,
+    /// Pairing over the live link, in flight.
+    pairing: Option<crate::hub_link::PairingTask>,
+    /// Hub id targeted by the in-flight live pairing task (used to unblock `KeyAlreadyExists`).
+    pairing_target_hub_id: Option<HubId>,
     /// Whether the right-side Diff inspector is currently open on the thread screen.
     pub show_diff: bool,
     /// Currently selected file path inside the Diff inspector.
@@ -313,6 +328,40 @@ pub struct DesktopAppState {
     pending_actions: HashMap<ClientOpId, PendingWriteAction>,
     pending_save_syncs: BTreeMap<OutboxId, PendingSaveSync>,
     active_uploads: Vec<PendingMessageUpload>,
+}
+
+/// Live pairing over the network: invite exchange plus the hub's answer.
+const LIVE_PAIRING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The tokio runtime behind the live link. Shut down in the background on drop, so dropping the
+/// app state never blocks (or panics inside another runtime, as in async tests).
+pub struct LiveRuntime(Option<tokio::runtime::Runtime>);
+
+impl LiveRuntime {
+    fn new() -> Option<Self> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("ut-hub-link")
+            .enable_all()
+            .build()
+            .ok()
+            .map(|rt| Self(Some(rt)))
+    }
+
+    fn handle(&self) -> tokio::runtime::Handle {
+        self.0
+            .as_ref()
+            .map(|rt| rt.handle().clone())
+            .expect("runtime present until drop")
+    }
+}
+
+impl Drop for LiveRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
 }
 
 impl DesktopAppState {
@@ -374,6 +423,13 @@ impl DesktopAppState {
             active_lane: LaneId::from("console:main"),
             open_threads: Vec::new(),
             reconnector: None,
+            runtime: None,
+            profile_store: None,
+            live_keys: None,
+            live_keys_error: None,
+            stale_saved_hub_id: None,
+            pairing: None,
+            pairing_target_hub_id: None,
             show_diff: false,
             selected_diff_file: None,
             show_progress: false,
@@ -406,19 +462,167 @@ impl DesktopAppState {
         app
     }
 
+    /// Desktop startup (#378): the saved paired hub, connected live (keys from the OS keychain);
+    /// the in-memory demo only while nothing is paired.
+    pub fn startup() -> Self {
+        let store = crate::profile_store::PairedProfileStore::default_dir()
+            .map(crate::profile_store::PairedProfileStore::new);
+        Self::startup_with(store, DeviceKeyStore::open_native())
+    }
+
+    /// [`Self::startup`] with an explicit profile dir and keychain backend (tests inject a
+    /// `TempDir` profile store and an in-memory mock keychain, or a simulated `KeystoreError`).
+    pub fn startup_with(
+        store: Option<crate::profile_store::PairedProfileStore>,
+        live_keys: Result<DeviceKeyStore, KeystoreError>,
+    ) -> Self {
+        let mut app = Self::new_connected_demo_inner(None);
+        app.runtime = LiveRuntime::new().map(std::sync::Arc::new);
+        match live_keys {
+            Ok(keys) => {
+                app.live_keys = Some(keys);
+                app.live_keys_error = None;
+            }
+            Err(err) => {
+                app.live_keys = None;
+                app.live_keys_error = Some(err.to_string());
+            }
+        }
+        let saved = store.as_ref().and_then(|s| s.load());
+        app.profile_store = store;
+        // A saved hub that can't be used falls back cleanly to demo/unpaired mode, remembers
+        // `stale_saved_hub_id` so unpair can clear both paired-hub.json and any leftover key,
+        // and explains why (never leaving a deadlock).
+        if let Some(profile) = saved {
+            let saved_hub_id = profile.hub_id.clone();
+            if let Err(e) = app.go_live(profile) {
+                app.is_demo_mode = true;
+                app.reconnector = None;
+                app.stale_saved_hub_id = Some(saved_hub_id);
+                app.notice = Some(format!("已保存的主无法使用：{e}"));
+            }
+        }
+        app
+    }
+
+    /// Switches to the live link for `profile`: a session over a socketless transport whose
+    /// reconnector dials at once (offline at startup just means redialling with backoff).
+    fn go_live(&mut self, profile: crate::connection::HubProfile) -> Result<(), String> {
+        let rt = self.runtime.clone().ok_or("后台网络运行时没起来")?;
+        let keys = self
+            .live_keys
+            .clone()
+            .ok_or_else(|| match &self.live_keys_error {
+                Some(err) => format!("系统钥匙串不可用（{err}）"),
+                None => "系统钥匙串不可用".to_owned(),
+            })?;
+        let kp = keys
+            .load(&profile.hub_id)
+            .map_err(|e| format!("钥匙串里没有这台主的设备私钥（{e}），请重新配对"))?;
+        let device = profile
+            .device_id
+            .clone()
+            .ok_or("配对档案缺设备号，请重新配对")?;
+        if !matches!(
+            profile.endpoint,
+            crate::connection::HubEndpoint::Relay { .. }
+        ) {
+            return Err("配对档案没有中继地址和主公钥，请重新配对".to_owned());
+        }
+        let cache = self
+            .profile_store
+            .as_ref()
+            .map(|s| HubCacheStore::new(s.cache_dir()));
+        let mut session = ClientSession::new(
+            profile.clone(),
+            default_desktop_version(),
+            DesktopTransport::Offline,
+            cache.clone(),
+        );
+        session.set_challenge_signer(Box::new(move |ch, h| {
+            kp.sign_challenge(device.clone(), h, ch)
+                .map_err(|e| e.to_string())
+        }));
+        let mut rec = crate::hub_link::Reconnector::new(
+            rt.handle(),
+            profile.endpoint,
+            profile.hub_id,
+            crate::transport::TransportTimeouts::default(),
+        );
+        rec.dial_now();
+        self.cache_store = cache;
+        self.key_store = keys;
+        self.stale_saved_hub_id = None;
+        self.hub_endpoints.clear();
+        self.attach_live(session, rec);
+        Ok(())
+    }
+
+    /// `true` while a live pairing is in flight.
+    pub fn is_pairing(&self) -> bool {
+        self.pairing.is_some()
+    }
+
+    /// `true` when there is a stale saved hub / orphaned keychain entry that `unpair_current_hub`
+    /// can clear even if the demo session itself is already unpaired.
+    pub fn has_pending_unpair_cleanup(&self) -> bool {
+        self.stale_saved_hub_id.is_some()
+    }
+
+    /// A finished live pairing: save the profile, go live on it.
+    fn take_pairing_result(&mut self) -> bool {
+        let Some(result) = self.pairing.as_ref().and_then(|t| t.try_take()) else {
+            return false;
+        };
+        self.pairing = None;
+        let target_hub = self.pairing_target_hub_id.take();
+        match result {
+            Ok(paired) => {
+                self.pairing_link_input.zeroize();
+                let hub_id = paired.profile.hub_id.clone();
+                let saved = self.profile_store.as_ref().map(|s| s.save(&paired.profile));
+                let device = paired.device_id.clone();
+                match self.go_live(paired.profile) {
+                    Ok(()) => {
+                        self.notice = Some(match saved {
+                            Some(Err(e)) => format!(
+                                "配对成功（设备 {device}），但没能保存配对档案（{e}），下次启动要重新配对"
+                            ),
+                            _ => format!("配对成功（设备 {device}，私钥已存入系统钥匙串）"),
+                        });
+                    }
+                    Err(e) => {
+                        self.stale_saved_hub_id = Some(hub_id);
+                        self.notice = Some(format!("配对成功但连接失败：{e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                if matches!(e, PairingError::Keystore(KeystoreError::KeyAlreadyExists)) {
+                    self.stale_saved_hub_id = target_hub;
+                }
+                self.notice = Some(e.to_string());
+            }
+        }
+        true
+    }
+
     /// Registers a fictitious target hub endpoint URL for pairing / hub-switch flows.
     pub fn register_demo_hub_endpoint(&mut self, url: impl Into<String>, hub: FakeHub) {
         self.hub_endpoints.insert(url.into(), hub);
     }
 
     fn hydrate_initial_views_from_session(&mut self) {
+        let _ = self.session.take_bootstrapped();
         let main_lane = self
             .session
             .store
             .main_thread()
             .map(|t| t.id.clone())
             .unwrap_or_else(|| LaneId::from("console:main"));
-        let _ = self.session.load_thread(main_lane.clone());
+        if self.session.connection.state().is_connected() {
+            let _ = self.session.load_thread(main_lane.clone());
+        }
         self.active_lane = main_lane;
 
         self.open_threads.clear();
@@ -429,7 +633,9 @@ impl DesktopAppState {
             .first()
             .map(|p| p.id.clone());
         if let Some(pid) = &first_project {
-            let _ = self.session.load_project_status(pid.clone());
+            if self.session.connection.state().is_connected() {
+                let _ = self.session.load_project_status(pid.clone());
+            }
             let initial_lanes: Vec<LaneId> = self
                 .session
                 .store
@@ -439,9 +645,11 @@ impl DesktopAppState {
                 .map(|t| t.id.clone())
                 .collect();
             for lid in initial_lanes {
-                let _ = self.session.load_thread(lid.clone());
-                let _ = self.session.load_diff(lid.clone());
-                let _ = self.session.load_progress(lid.clone());
+                if self.session.connection.state().is_connected() {
+                    let _ = self.session.load_thread(lid.clone());
+                    let _ = self.session.load_diff(lid.clone());
+                    let _ = self.session.load_progress(lid.clone());
+                }
                 self.open_threads.push(lid);
             }
         }
@@ -491,6 +699,59 @@ impl DesktopAppState {
             .to_owned();
         self.composer = ComposerState::default();
         self.composer.set_draft(restored_draft);
+    }
+
+    /// Hydrates the active thread timeline and initial project views once a live `Bootstrap` lands
+    /// (live startup initially attaches `DesktopTransport::Offline` before the first dial succeeds).
+    fn hydrate_views_after_bootstrap(&mut self) {
+        if !self.session.connection.state().is_connected() {
+            return;
+        }
+        let main_lane = self
+            .session
+            .store
+            .main_thread()
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| LaneId::from("console:main"));
+        if self.active_lane.0.is_empty() {
+            self.active_lane = main_lane.clone();
+        }
+        let _ = self.session.load_thread(self.active_lane.clone());
+        if self.active_lane != main_lane {
+            let _ = self.session.load_thread(main_lane);
+        }
+        if self.open_threads.is_empty()
+            && let Some(pid) = self
+                .session
+                .store
+                .projects_sorted()
+                .first()
+                .map(|p| p.id.clone())
+        {
+            let _ = self.session.load_project_status(pid.clone());
+            let initial_lanes: Vec<LaneId> = self
+                .session
+                .store
+                .threads_for_project(&pid)
+                .into_iter()
+                .take(2)
+                .map(|t| t.id.clone())
+                .collect();
+            for lid in initial_lanes {
+                let _ = self.session.load_thread(lid.clone());
+                let _ = self.session.load_diff(lid.clone());
+                let _ = self.session.load_progress(lid.clone());
+                self.open_threads.push(lid);
+            }
+        }
+        if self.selected_waiting_id.is_none() {
+            self.selected_waiting_id = self
+                .session
+                .store
+                .waiting_sorted()
+                .first()
+                .map(|w| w.id.clone());
+        }
     }
 
     /// Returns standalone failed unsent messages preserved for `lane` (Round 4 #3).
@@ -580,7 +841,8 @@ impl DesktopAppState {
     /// Returns `true` if any frame, upload step, or write outcome was processed.
     pub fn poll_events(&mut self) -> bool {
         let mut chunk_budget = MAX_UPLOAD_CHUNKS_PER_POLL;
-        let mut progressed = self.advance_uploads(&mut chunk_budget);
+        let paired = self.take_pairing_result();
+        let mut progressed = self.advance_uploads(&mut chunk_budget) || paired;
         let frames = match &mut self.reconnector {
             // Live: a transport error is a drop (writes back to Pending, backoff, redial), not lost.
             Some(r) => match r.pump(&mut self.session) {
@@ -591,6 +853,10 @@ impl DesktopAppState {
             None => self.session.drive_to_idle().unwrap_or(0),
         };
         if frames > 0 {
+            progressed = true;
+        }
+        if self.reconnector.is_some() && self.session.take_bootstrapped() {
+            self.hydrate_views_after_bootstrap();
             progressed = true;
         }
         if self.advance_uploads(&mut chunk_budget) {
@@ -768,6 +1034,46 @@ impl DesktopAppState {
             }
         };
         let target_url = invite.endpoint.url().to_owned();
+        // A real link (not one of the demo's in-memory hubs): pair over the live link off the UI
+        // thread; `poll_events` picks up the result, saves the profile and connects.
+        if !self.hub_endpoints.contains_key(&target_url) {
+            if let (Some(rt), Some(keys)) = (self.runtime.clone(), self.live_keys.clone()) {
+                if self.pairing.is_some() {
+                    self.notice = Some("正在配对，请稍候".to_owned());
+                    return false;
+                }
+                let name = if self.pairing_device_name.trim().is_empty() {
+                    "桌面设备".to_owned()
+                } else {
+                    self.pairing_device_name.trim().to_owned()
+                };
+                self.pairing_target_hub_id = Some(invite.hub_id.clone());
+                self.pairing = Some(crate::hub_link::PairingTask::start(
+                    &rt.handle(),
+                    invite,
+                    name,
+                    std::env::consts::OS.to_owned(),
+                    keys,
+                    LIVE_PAIRING_TIMEOUT,
+                ));
+                self.notice = Some("正在配对…".to_owned());
+                return true;
+            }
+            if self.live_keys_error.is_some() || self.runtime.is_some() {
+                if self.live_keys.is_none() {
+                    let detail = self
+                        .live_keys_error
+                        .as_deref()
+                        .unwrap_or("未初始化系统钥匙串");
+                    self.notice = Some(format!(
+                        "系统钥匙串不可用（{detail}），拒绝明文落盘保存设备私钥，无法配对真主"
+                    ));
+                } else {
+                    self.notice = Some("后台网络运行时不可用，无法配对真主".to_owned());
+                }
+                return false;
+            }
+        }
         let Some(target_hub) = self.hub_endpoints.get(&target_url).cloned() else {
             self.notice = Some(format!(
                 "无法连接配对链接中的目标地址（未注册该演示端点）：{target_url}"
@@ -869,23 +1175,55 @@ impl DesktopAppState {
         }
     }
 
-    /// Unpairs this desktop client from the current hub: deletes private key AND G5 cache directory,
-    /// clears in-memory state, and moves connection into terminal `Unpaired` (never auto-reconnects).
+    /// Unpairs this desktop client from the current hub: deletes `paired-hub.json`, private key(s)
+    /// (including any stale saved hub / orphaned live key), and G5 cache directory, stops live
+    /// reconnection, clears in-memory state, and moves connection into terminal `Unpaired`.
     pub fn unpair_current_hub(&mut self) {
         let hub_id = self.session.store.hub_id.clone();
-        match unpair_hub(&hub_id, &self.key_store, self.session.cache_store()) {
-            Ok(()) => {
-                self.session.mark_unpaired("已解除本机配对");
-                self.reset_per_hub_ui_state();
-                self.notice = Some(if self.key_store.is_mock() {
-                    "已解除配对并清除本机演示密钥与缓存".to_owned()
-                } else {
-                    "已解除配对并从钥匙串删除本机私钥与缓存".to_owned()
-                });
+        let stale_hub = self.stale_saved_hub_id.take();
+        let had_stale = stale_hub.is_some();
+        self.reconnector = None;
+        self.pairing = None;
+        self.pairing_target_hub_id = None;
+
+        let mut errors: Vec<String> = Vec::new();
+        if let Err(err) = unpair_hub(&hub_id, &self.key_store, self.session.cache_store()) {
+            errors.push(err.to_string());
+        }
+        if let Some(stale_id) = stale_hub {
+            if let Some(live) = &self.live_keys {
+                let cache = self
+                    .profile_store
+                    .as_ref()
+                    .map(|s| HubCacheStore::new(s.cache_dir()));
+                if let Err(err) = unpair_hub(&stale_id, live, cache.as_ref()) {
+                    errors.push(err.to_string());
+                }
             }
-            Err(err) => {
-                self.notice = Some(err.to_string());
-            }
+        } else if !self.is_demo_mode
+            && let Some(live) = &self.live_keys
+            && let Err(err) = live.delete(&hub_id)
+        {
+            errors.push(err.to_string());
+        }
+        if let Some(store) = &self.profile_store
+            && let Err(err) = store.clear()
+        {
+            errors.push(format!("清除配对档案失败：{err}"));
+        }
+
+        self.session.mark_unpaired("已解除本机配对");
+        self.reset_per_hub_ui_state();
+        if errors.is_empty() {
+            self.notice = Some(if !had_stale && self.key_store.is_mock() {
+                "已解除配对并清除本机演示密钥与缓存".to_owned()
+            } else if had_stale {
+                "已解除配对并清除残留配对档案、本机私钥与缓存".to_owned()
+            } else {
+                "已解除配对并从钥匙串删除本机私钥与缓存".to_owned()
+            });
+        } else {
+            self.notice = Some(errors.join("；"));
         }
     }
 

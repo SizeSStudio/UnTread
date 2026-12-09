@@ -22,22 +22,40 @@ use crate::api::blobs::MAX_BLOB_BYTES;
 /// `None` once finished or dropped.
 type Slot = Arc<Mutex<Option<SpoolWriter>>>;
 
-/// In-progress uploads by node; dropped with the node's link. The map lock only guards the table.
-pub(super) type Spools = Arc<Mutex<HashMap<(DeviceId, BlobRef), Slot>>>;
+/// In-progress uploads keyed by `(device, session_id, blob)`.
+///
+/// Nodes use `session_id = 0` (single active link per node); `/api/v1` clients assign a monotonic
+/// `session_id` per connection so a lingering old session exiting can never wipe a newer session's
+/// upload for the same device. The per-device cap (`MAX_SPOOLS_PER_NODE`) is still enforced across
+/// all sessions of the device.
+pub(crate) type Spools = Arc<Mutex<HashMap<(DeviceId, u64, BlobRef), Slot>>>;
+
+/// Typed outcome of [`put_checked`] so `/api/v1` maps each failure to an exact `ErrorCode`,
+/// while `/node/v1` keeps its `(next_offset, complete)` wire contract via [`put`].
+#[derive(Debug)]
+pub(crate) enum PutError {
+    InvalidRef,
+    OutOfOrder { expected: u64 },
+    TooManySpools,
+    ResendMismatch,
+    TotalChanged,
+    DigestMismatch,
+    Io(String),
+}
 
 /// Spools a crash left behind are older than this.
 const STALE: Duration = Duration::from_secs(24 * 3600);
 
 /// Uploads one node may have open at once (each holds a temp file and an fd). A node that keeps
 /// starting and abandoning uploads gets `next_offset: 0` past this instead of filling the disk.
-pub(super) const MAX_SPOOLS_PER_NODE: usize = 4;
+pub(crate) const MAX_SPOOLS_PER_NODE: usize = 4;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Drops `key` from the table if it still maps to `slot` (a newer upload may have replaced it).
-fn remove_slot(spools: &Spools, key: &(DeviceId, BlobRef), slot: &Slot) {
+fn remove_slot(spools: &Spools, key: &(DeviceId, u64, BlobRef), slot: &Slot) {
     let mut map = lock(spools);
     if map.get(key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
         map.remove(key);
@@ -56,30 +74,37 @@ fn digest_of(blob: &BlobRef) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// One chunk; returns `(next_offset, complete)`. Blocking file I/O: call from `spawn_blocking`.
-pub(super) fn put(dir: &Path, spools: &Spools, node: &DeviceId, chunk: &BlobChunk) -> (u64, bool) {
+/// One chunk; returns `(next_offset, complete)` or a typed [`PutError`].
+/// Blocking file I/O: call from `spawn_blocking`.
+pub(crate) fn put_checked(
+    dir: &Path,
+    spools: &Spools,
+    device: &DeviceId,
+    session_id: u64,
+    chunk: &BlobChunk,
+) -> Result<(u64, bool), PutError> {
     let Some(digest) = digest_of(&chunk.blob) else {
-        return (0, false);
+        return Err(PutError::InvalidRef);
     };
     let sha = &chunk.blob.0["blob:".len()..];
     let dest = dir.join(sha);
     if dest.exists() {
-        return (chunk.total, true);
+        return Ok((chunk.total, true));
     }
-    let key = (node.clone(), chunk.blob.clone());
+    let key = (device.clone(), session_id, chunk.blob.clone());
     let slot = {
         let mut map = lock(spools);
         if let Some(s) = map.get(&key) {
             s.clone()
         } else {
             if chunk.offset != 0 {
-                return (0, false);
+                return Err(PutError::OutOfOrder { expected: 0 });
             }
-            if map.keys().filter(|(n, _)| n == node).count() >= MAX_SPOOLS_PER_NODE {
-                return (0, false);
+            if map.keys().filter(|(d, _, _)| d == device).count() >= MAX_SPOOLS_PER_NODE {
+                return Err(PutError::TooManySpools);
             }
-            if std::fs::create_dir_all(dir).is_err() {
-                return (0, false);
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                return Err(PutError::Io(e.to_string()));
             }
             if map.is_empty() {
                 let _ = sweep_stale(dir, STALE);
@@ -90,41 +115,62 @@ pub(super) fn put(dir: &Path, spools: &Spools, node: &DeviceId, chunk: &BlobChun
                     map.insert(key.clone(), s.clone());
                     s
                 }
-                Err(_) => return (0, false),
+                Err(e) => return Err(PutError::Io(e.to_string())),
             }
         }
     };
     let mut guard = lock(&slot);
     let Some(w) = guard.as_mut() else {
-        return (0, false);
+        return Err(PutError::OutOfOrder { expected: 0 });
     };
     match w.write_blob_chunk(chunk) {
         Ok(_) => {}
-        Err(SpoolError::OutOfOrder { expected, .. }) => return (expected, false),
-        Err(_) => {
+        Err(SpoolError::OutOfOrder { expected, .. }) => {
+            return Err(PutError::OutOfOrder { expected });
+        }
+        Err(err) => {
             *guard = None;
             drop(guard);
             remove_slot(spools, &key, &slot);
-            return (0, false);
+            return Err(match err {
+                SpoolError::ResendMismatch { .. } => PutError::ResendMismatch,
+                SpoolError::TotalChanged { .. } => PutError::TotalChanged,
+                other => PutError::Io(other.to_string()),
+            });
         }
     }
     if w.written() < w.total() {
-        return (w.written(), false);
+        return Ok((w.written(), false));
     }
     let Some(w) = guard.take() else {
-        return (0, false);
+        return Err(PutError::OutOfOrder { expected: 0 });
     };
     remove_slot(spools, &key, &slot);
     let total = w.total();
     match w.finish(&dest, &digest) {
-        Ok(_) => (total, true),
+        Ok(_) => Ok((total, true)),
+        Err(SpoolError::DigestMismatch) => Err(PutError::DigestMismatch),
+        Err(e) => Err(PutError::Io(e.to_string())),
+    }
+}
+
+/// One chunk for `/node/v1`; returns `(next_offset, complete)`. Blocking file I/O: call from `spawn_blocking`.
+pub(crate) fn put(dir: &Path, spools: &Spools, node: &DeviceId, chunk: &BlobChunk) -> (u64, bool) {
+    match put_checked(dir, spools, node, 0, chunk) {
+        Ok(res) => res,
+        Err(PutError::OutOfOrder { expected }) => (expected, false),
         Err(_) => (0, false),
     }
 }
 
 /// Forget a node's half-done uploads (their temp files go with them).
-pub(super) fn forget_node(spools: &Spools, node: &DeviceId) {
-    lock(spools).retain(|(n, _), _| n != node);
+pub(crate) fn forget_node(spools: &Spools, node: &DeviceId) {
+    lock(spools).retain(|(n, _, _), _| n != node);
+}
+
+/// Forget only one client session's half-done uploads (leaving other sessions of the same device intact).
+pub(crate) fn forget_session(spools: &Spools, device: &DeviceId, session_id: u64) {
+    lock(spools).retain(|(d, s, _), _| !(d == device && *s == session_id));
 }
 
 #[cfg(test)]

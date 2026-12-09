@@ -230,11 +230,15 @@ impl HubTransport for RelayHubTransport {
     }
 }
 
+const OFFLINE: &str = "尚未连上主";
+
 /// The demo hub or the live link.
 pub enum DesktopTransport {
     /// Boxed: the in-memory hub is large and only the demo uses it.
     Fake(Box<FakeHubTransport>),
     Relay(RelayHubTransport),
+    /// A live profile with no socket yet (startup, before the [`Reconnector`]'s first dial lands).
+    Offline,
 }
 
 impl DesktopTransport {
@@ -242,14 +246,14 @@ impl DesktopTransport {
     pub fn fake_mut(&mut self) -> Option<&mut FakeHubTransport> {
         match self {
             Self::Fake(f) => Some(f.as_mut()),
-            Self::Relay(_) => None,
+            Self::Relay(_) | Self::Offline => None,
         }
     }
 
     /// See [`RelayHubTransport::take_unknown_refusal`].
     pub fn take_unknown_refusal(&mut self) -> Option<(String, String)> {
         match self {
-            Self::Fake(_) => None,
+            Self::Fake(_) | Self::Offline => None,
             Self::Relay(r) => r.take_unknown_refusal(),
         }
     }
@@ -278,6 +282,7 @@ impl HubTransport for DesktopTransport {
         match self {
             Self::Fake(t) => t.send(frame),
             Self::Relay(t) => t.send(frame),
+            Self::Offline => Err(OFFLINE.to_owned()),
         }
     }
 
@@ -285,6 +290,7 @@ impl HubTransport for DesktopTransport {
         match self {
             Self::Fake(t) => t.poll(),
             Self::Relay(t) => t.poll(),
+            Self::Offline => Err(OFFLINE.to_owned()),
         }
     }
 
@@ -292,6 +298,7 @@ impl HubTransport for DesktopTransport {
         match self {
             Self::Fake(t) => t.close(),
             Self::Relay(t) => t.close(),
+            Self::Offline => {}
         }
     }
 
@@ -299,6 +306,8 @@ impl HubTransport for DesktopTransport {
         match self {
             Self::Fake(t) => t.handshake_hash(),
             Self::Relay(t) => t.handshake_hash(),
+            // Never signed for: there is no session to bind to (signing needs a Challenge first).
+            Self::Offline => [0; 32],
         }
     }
 
@@ -306,6 +315,7 @@ impl HubTransport for DesktopTransport {
         match self {
             Self::Fake(t) => t.wait_for_activity(max),
             Self::Relay(t) => t.wait_for_activity(max),
+            Self::Offline => std::thread::sleep(max.min(Duration::from_millis(50))),
         }
     }
 
@@ -313,6 +323,7 @@ impl HubTransport for DesktopTransport {
         match self {
             Self::Fake(t) => t.take_resumed(),
             Self::Relay(t) => t.take_resumed(),
+            Self::Offline => false,
         }
     }
 }
@@ -372,6 +383,11 @@ impl Reconnector {
             next_dial: None,
             dialling: None,
         }
+    }
+
+    /// Dial on the next [`Self::pump`] (startup with a saved profile: the session has no socket yet).
+    pub fn dial_now(&mut self) {
+        self.next_dial = Some(Instant::now());
     }
 
     /// One non-blocking step; call it from the UI pump.

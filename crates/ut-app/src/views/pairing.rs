@@ -183,7 +183,11 @@ pub(crate) fn pairing_view(store: AppStore) -> impl IntoElement {
                                 "unpair-btn",
                                 "解除本机配对",
                                 false,
-                                move || store.read(|app| app.is_unpaired()),
+                                move || {
+                                    store.read(|app| {
+                                        app.is_unpaired() && !app.has_pending_unpair_cleanup()
+                                    })
+                                },
                                 move || store.unpair_current_hub(),
                             )),
                     )

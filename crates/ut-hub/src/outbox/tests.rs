@@ -1673,6 +1673,98 @@ async fn retry_needs_the_shown_version_and_an_approved_current_version() {
     ));
 }
 
+/// Wiring #378: `/api/v1` `OutboxRetry` reaches the outbox through its hook, with the same refusals
+/// (never-approved version, shown version) as `Outbox::retry`.
+#[tokio::test]
+async fn api_outbox_retry_goes_through_the_outbox_rules() {
+    use crate::api::{CommandHooks, WriteCtx};
+    use ut_protocol::api::types::{ClientOpId, DeviceId, OutboxId};
+    use ut_protocol::api::{Command, ErrorCode, WriteResult};
+
+    let r = rig().await;
+    let hook = |id: String, v: Option<u32>| {
+        let store = r.outbox.store().clone();
+        async move {
+            store
+                .write(move |tx| {
+                    let ctx = WriteCtx {
+                        device: DeviceId("dev_t".into()),
+                        client_op_id: ClientOpId("op".into()),
+                        surface: "desktop".into(),
+                    };
+                    let cmd = Command::OutboxRetry {
+                        outbox: OutboxId(id),
+                        draft_version: v,
+                        confirm_maybe_sent: None,
+                    };
+                    Ok::<_, StoreError>(OutboxHooks.write_in_tx(tx, &ctx, &cmd))
+                })
+                .await
+                .unwrap()
+        }
+    };
+    // An expired row nobody approved: refused, still expired.
+    let mut q = request(Identity::Owner, true, "过期没批");
+    q.send_by = Some(0);
+    let rec = r.outbox.enqueue(q).await.unwrap();
+    r.sender.pass().await.unwrap();
+    let e = hook(rec.outbox_id.clone(), Some(1))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Forbidden);
+    assert!(e.message.contains("never approved"), "{}", e.message);
+    assert_eq!(status(&r.outbox, &rec.outbox_id), "expired");
+
+    // Approved, then expired: back as approved with the shown version only.
+    let mut q = request(Identity::Owner, true, "批了但过期");
+    q.send_by = Some(i64::MAX);
+    let rec = r.outbox.enqueue(q).await.unwrap();
+    r.outbox
+        .decide(click(
+            rec.approval_id.as_deref().unwrap(),
+            "k-api",
+            1,
+            approve(),
+        ))
+        .await
+        .unwrap();
+    exec(
+        &r.outbox,
+        "UPDATE outbox SET status = 'expired' WHERE id = ?1",
+        &rec.outbox_id,
+    )
+    .await
+    .unwrap();
+    let e = hook(rec.outbox_id.clone(), Some(2))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::Conflict);
+    assert!(matches!(
+        hook(rec.outbox_id.clone(), Some(1)).await,
+        Some(Ok(WriteResult::Done))
+    ));
+    assert_eq!(status(&r.outbox, &rec.outbox_id), "approved");
+    // Other commands are not the outbox's.
+    let store = r.outbox.store().clone();
+    let other = store
+        .write(|tx| {
+            let ctx = WriteCtx {
+                device: DeviceId("dev_t".into()),
+                client_op_id: ClientOpId("op2".into()),
+                surface: "desktop".into(),
+            };
+            let cmd = Command::ProjectPatrolNow {
+                project: ut_protocol::api::types::ProjectId("pj".into()),
+            };
+            Ok::<_, StoreError>(OutboxHooks.write_in_tx(tx, &ctx, &cmd).is_none())
+        })
+        .await
+        .unwrap();
+    assert!(other);
+}
+
 /// Round 3 #5: the paths migration 3 used to leave open.
 #[tokio::test]
 async fn lock_triggers_close_the_remaining_paths() {

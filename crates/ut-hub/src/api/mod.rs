@@ -32,7 +32,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::{broadcast, mpsc};
@@ -188,6 +188,10 @@ struct Inner {
     relay: AtomicU8,
     relay_detail: std::sync::Mutex<Option<String>>,
     auth_failures: devices::FailureLimiter,
+    /// Client uploads in progress, isolated per `(device, session_id, blob)` (G3) with a
+    /// per-device concurrent cap; a session's spools drop when that session ends.
+    blob_spools: crate::node::blob_in::Spools,
+    next_session_id: AtomicU64,
 }
 
 impl std::fmt::Debug for Api {
@@ -243,6 +247,8 @@ impl ApiBuilder {
                 relay: AtomicU8::new(LinkState::Off as u8),
                 relay_detail: std::sync::Mutex::new(None),
                 auth_failures: devices::FailureLimiter::default(),
+                blob_spools: crate::node::blob_in::Spools::default(),
+                next_session_id: AtomicU64::new(1),
             }),
         }
     }
@@ -342,6 +348,14 @@ impl Api {
     pub fn kick(&self, device: &DeviceId) {
         let _ = self.inner.kicks.send(device.clone());
         self.inner.nodes.kick(device);
+    }
+
+    pub(crate) fn blob_spools(&self) -> &crate::node::blob_in::Spools {
+        &self.inner.blob_spools
+    }
+
+    pub(crate) fn next_session_id(&self) -> u64 {
+        self.inner.next_session_id.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(crate) fn subscribe_kicks(&self) -> broadcast::Receiver<DeviceId> {

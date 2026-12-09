@@ -1129,7 +1129,7 @@ async fn a_removed_device_cannot_write_even_before_its_kick_lands() {
         surface: "desktop".into(),
     };
     let Reply::Error(e) =
-        super::write::write(&h.api, ctx.clone(), send(crate::lane::MAIN_LANE, "x")).await
+        super::write::write(&h.api, ctx.clone(), 1, send(crate::lane::MAIN_LANE, "x")).await
     else {
         panic!("removed device wrote");
     };
@@ -1141,7 +1141,7 @@ async fn a_removed_device_cannot_write_even_before_its_kick_lands() {
         data: B64.encode([1u8]),
     };
     assert!(matches!(
-        super::write::write(&h.api, ctx, blob).await,
+        super::write::write(&h.api, ctx, 1, blob).await,
         Reply::Error(ApiError {
             code: ErrorCode::Forbidden,
             ..
@@ -1228,23 +1228,219 @@ async fn replay_spanning_many_batches_arrives_whole_and_in_order() {
 #[tokio::test]
 async fn blob_chunks_check_overflow_and_resent_content() {
     let dir = TempDir::new().unwrap();
+    let spools = crate::node::blob_in::Spools::default();
     let data = vec![7u8; 10];
     let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&data));
-    let put = |off: u64, total: u64, body: &[u8]| {
-        super::blobs::put_chunk(dir.path(), &sha, off, total, &B64.encode(body))
+    let (a, b) = (DeviceId("dev_a".into()), DeviceId("dev_b".into()));
+    let put = |dev: &DeviceId, sess: u64, off: u64, total: u64, body: &[u8]| {
+        super::blobs::put_chunk(
+            dir.path(),
+            &spools,
+            dev,
+            sess,
+            &sha,
+            off,
+            total,
+            &B64.encode(body),
+        )
     };
     // offset + len overflowing u64 is rejected, not wrapped.
-    let e = put(u64::MAX - 1, 10, &data[..4]).unwrap_err();
+    let e = put(&a, 1, u64::MAX - 1, 10, &data[..4]).unwrap_err();
     assert_eq!(e.code, ErrorCode::BadRequest);
-    assert!(!put(0, 10, &data[..4]).unwrap().1);
-    // A retry of the same chunk is fine; a different body at that offset is a conflict.
-    assert!(!put(0, 10, &data[..4]).unwrap().1);
-    let e = put(0, 10, &[9u8; 4]).unwrap_err();
+    assert!(!put(&a, 1, 0, 10, &data[..4]).unwrap().1);
+    // A retry of the same chunk is fine.
+    assert!(!put(&a, 1, 0, 10, &data[..4]).unwrap().1);
+    // Another device's upload of the same digest is its own spool: it can't continue a's.
+    let e = put(&b, 1, 4, 10, &data[4..]).unwrap_err();
     assert_eq!(e.code, ErrorCode::Conflict);
-    assert!(put(4, 10, &data[4..]).unwrap().1);
+    assert!(put(&a, 1, 4, 10, &data[4..]).unwrap().1);
+    // Stored: complete for anyone at once.
+    assert!(put(&b, 1, 0, 10, &data[..4]).unwrap().1);
 
-    // Abandoned parts are swept.
-    let tmp = dir.path().join("tmp");
-    std::fs::write(tmp.join("old.part"), b"x").unwrap();
-    assert_eq!(super::blobs::sweep_stale(&tmp, Duration::ZERO), 1);
+    // A different body at an offset already written is a conflict (and drops that spool).
+    let other = vec![3u8; 10];
+    let sha2 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&other));
+    let put2 = |sess: u64, off: u64, body: &[u8]| {
+        super::blobs::put_chunk(
+            dir.path(),
+            &spools,
+            &a,
+            sess,
+            &sha2,
+            off,
+            10,
+            &B64.encode(body),
+        )
+    };
+    assert!(!put2(1, 0, &other[..4]).unwrap().1);
+    assert_eq!(put2(1, 0, &[9u8; 4]).unwrap_err().code, ErrorCode::Conflict);
+    // The session ending drops its half-done uploads.
+    assert!(!put2(1, 0, &other[..4]).unwrap().1);
+    crate::node::blob_in::forget_session(&spools, &a, 1);
+    assert_eq!(
+        put2(1, 4, &other[4..]).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+}
+
+/// Regression (#383 round-3 M4a): client blob spools are isolated per session, not per device,
+/// so an old connection exiting can never wipe a newer session's in-flight upload for the same device.
+#[tokio::test]
+async fn client_blob_spools_are_isolated_per_session_not_per_device() {
+    let dir = TempDir::new().unwrap();
+    let spools = crate::node::blob_in::Spools::default();
+    let dev = DeviceId("dev_reconnecting".into());
+
+    let old_body = vec![1u8; 10];
+    let old_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&old_body));
+    let new_body = vec![2u8; 10];
+    let new_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&new_body));
+
+    // Old session (1) starts uploading old_body and stalls half-open.
+    assert!(
+        !super::blobs::put_chunk(
+            dir.path(),
+            &spools,
+            &dev,
+            1,
+            &old_sha,
+            0,
+            10,
+            &B64.encode(&old_body[..4]),
+        )
+        .unwrap()
+        .1
+    );
+    // Same device reconnects on a new session (2) and starts uploading new_body (and also can't
+    // collide with session 1's half-done spool for old_sha).
+    assert!(
+        !super::blobs::put_chunk(
+            dir.path(),
+            &spools,
+            &dev,
+            2,
+            &new_sha,
+            0,
+            10,
+            &B64.encode(&new_body[..5]),
+        )
+        .unwrap()
+        .1
+    );
+    assert_eq!(
+        super::blobs::put_chunk(
+            dir.path(),
+            &spools,
+            &dev,
+            2,
+            &old_sha,
+            4,
+            10,
+            &B64.encode(&old_body[4..]),
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::Conflict,
+        "session 2 must not continue session 1's spool"
+    );
+
+    // Old session (1) finally times out and exits: must drop ONLY session 1's spool.
+    crate::node::blob_in::forget_session(&spools, &dev, 1);
+
+    // Session 2's in-flight upload still finishes cleanly!
+    assert!(
+        super::blobs::put_chunk(
+            dir.path(),
+            &spools,
+            &dev,
+            2,
+            &new_sha,
+            5,
+            10,
+            &B64.encode(&new_body[5..]),
+        )
+        .unwrap()
+        .1
+    );
+    assert_eq!(std::fs::read(dir.path().join(&new_sha)).unwrap(), new_body);
+
+    // Per-device concurrent spool cap still applies across sessions of the same device.
+    for i in 0..crate::node::blob_in::MAX_SPOOLS_PER_NODE as u8 {
+        let b = vec![10 + i; 8];
+        let s = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&b));
+        assert!(
+            !super::blobs::put_chunk(
+                dir.path(),
+                &spools,
+                &dev,
+                10 + u64::from(i),
+                &s,
+                0,
+                8,
+                &B64.encode(&b[..2]),
+            )
+            .unwrap()
+            .1
+        );
+    }
+    let extra = vec![99u8; 8];
+    let extra_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&extra));
+    assert_eq!(
+        super::blobs::put_chunk(
+            dir.path(),
+            &spools,
+            &dev,
+            99,
+            &extra_sha,
+            0,
+            8,
+            &B64.encode(&extra[..2]),
+        )
+        .unwrap_err()
+        .code,
+        ErrorCode::Unavailable,
+        "exceeding MAX_SPOOLS_PER_NODE across sessions must fail with Unavailable"
+    );
+}
+
+/// Regression (#383 round-3 M4b): a 0-byte upload with a wrong digest (or hitting the spool cap)
+/// must fail instead of returning Ok((blob, false)) via `0 >= 0`, and a final-chunk digest mismatch
+/// returns BadRequest rather than Conflict("expected offset 0").
+#[tokio::test]
+async fn zero_byte_wrong_digest_and_digest_mismatch_fail() {
+    let dir = TempDir::new().unwrap();
+    let spools = crate::node::blob_in::Spools::default();
+    let dev = DeviceId("dev_zero".into());
+
+    // 0-byte upload with a wrong digest MUST fail with BadRequest (never Ok).
+    let wrong_sha = "0".repeat(64);
+    let err = super::blobs::put_chunk(dir.path(), &spools, &dev, 1, &wrong_sha, 0, 0, "")
+        .expect_err("0-byte upload with wrong sha256 must fail");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(!dir.path().join(&wrong_sha).exists());
+
+    // 0-byte upload with the real SHA-256 of "" completes immediately.
+    let empty_sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b""));
+    let (blob, complete) =
+        super::blobs::put_chunk(dir.path(), &spools, &dev, 1, &empty_sha, 0, 0, "")
+            .expect("0-byte upload with valid sha256 succeeds");
+    assert_eq!(blob.0, format!("blob:{empty_sha}"));
+    assert!(complete);
+    assert_eq!(std::fs::read(dir.path().join(&empty_sha)).unwrap(), b"");
+
+    // Non-empty upload whose final chunk fails SHA-256 verification returns BadRequest (not Conflict).
+    let wrong_nonempty = "f".repeat(64);
+    let err = super::blobs::put_chunk(
+        dir.path(),
+        &spools,
+        &dev,
+        1,
+        &wrong_nonempty,
+        0,
+        4,
+        &B64.encode(b"abcd"),
+    )
+    .expect_err("wrong digest on final chunk must fail");
+    assert_eq!(err.code, ErrorCode::BadRequest);
+    assert!(!dir.path().join(&wrong_nonempty).exists());
 }

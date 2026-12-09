@@ -14,6 +14,7 @@ pub mod keystore;
 pub mod markdown_stream;
 pub mod pairing;
 pub mod platform;
+pub mod profile_store;
 pub mod session;
 pub mod store;
 pub mod transport;

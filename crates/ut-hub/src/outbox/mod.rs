@@ -19,10 +19,13 @@
 //! [`crate::lane::post_in_tx`], so its next run sees the real status.
 
 pub mod cards;
+pub mod hooks;
 pub mod lark_cli;
 pub mod port;
 pub mod sender;
 pub mod transport;
+
+pub use hooks::OutboxHooks;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -953,64 +956,7 @@ impl Outbox {
     ) -> Result<OutboxStatus, OutboxError> {
         let id = outbox_id.to_owned();
         self.store
-            .write(move |tx| {
-                let row = load_outbox(tx, &id)?.ok_or_else(|| OutboxError::NotFound(id.clone()))?;
-                let status: Option<OutboxStatus> = parse_tag(&row.status);
-                if !status.is_some_and(outbox_retryable) {
-                    return Err(OutboxError::NotEditable {
-                        id: id.clone(),
-                        status: row.status,
-                    });
-                }
-                match draft_version {
-                    None => {
-                        return Err(OutboxError::Invalid(
-                            "retry must name the draft version it was shown".into(),
-                        ));
-                    }
-                    Some(v) if v != row.draft_version => {
-                        return Err(OutboxError::StaleVersion {
-                            id: id.clone(),
-                            current: row.draft_version,
-                        });
-                    }
-                    Some(_) => {}
-                }
-                if status == Some(OutboxStatus::Unknown) && !confirm_maybe_sent {
-                    return Err(OutboxError::Invalid(
-                        "this message may already have been sent; retry needs confirm_maybe_sent after checking"
-                            .into(),
-                    ));
-                }
-                // Same conditions as migration 3's lock trigger, checked here to refuse with a reason.
-                let (confirm, approved): (bool, bool) = tx.query_row(
-                    "SELECT o.confirm_required,
-                            o.approved_hash = o.content_hash AND EXISTS(
-                                SELECT 1 FROM approvals a
-                                WHERE a.id = o.approval_id AND a.kind = 'send' AND a.outbox_id = o.id
-                                  AND a.status = 'approved' AND a.draft_version = o.draft_version)
-                     FROM outbox o WHERE o.id = ?1",
-                    [&id],
-                    |r| Ok((r.get(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or(false))),
-                )?;
-                if confirm && !approved {
-                    return Err(OutboxError::Invalid(
-                        "this version was never approved; edit it to get a new card".into(),
-                    ));
-                }
-                let next = if confirm {
-                    OutboxStatus::Approved
-                } else {
-                    OutboxStatus::QueuedUnsent
-                };
-                tx.execute(
-                    "UPDATE outbox SET status = ?2, attempts = 0, auth_waits = 0, next_try_at = NULL,
-                            error_json = NULL, send_by = NULL, retries = retries + 1, updated_at = ?3
-                     WHERE id = ?1",
-                    params![id, tag(&next), tx.now()],
-                )?;
-                Ok(next)
-            })
+            .write(move |tx| retry_in_tx(tx, &id, draft_version, confirm_maybe_sent))
             .await
     }
 
@@ -1525,4 +1471,71 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
         },
         true,
     ))
+}
+
+/// [`Outbox::retry`] inside a caller's write transaction (the `/api/v1` `OutboxRetry` hook runs in the
+/// transaction that also records `client_ops`).
+pub fn retry_in_tx(
+    tx: &WriteTx<'_>,
+    id: &str,
+    draft_version: Option<u32>,
+    confirm_maybe_sent: bool,
+) -> Result<OutboxStatus, OutboxError> {
+    let id = id.to_owned();
+    let row = load_outbox(tx, &id)?.ok_or_else(|| OutboxError::NotFound(id.clone()))?;
+    let status: Option<OutboxStatus> = parse_tag(&row.status);
+    if !status.is_some_and(outbox_retryable) {
+        return Err(OutboxError::NotEditable {
+            id: id.clone(),
+            status: row.status,
+        });
+    }
+    match draft_version {
+        None => {
+            return Err(OutboxError::Invalid(
+                "retry must name the draft version it was shown".into(),
+            ));
+        }
+        Some(v) if v != row.draft_version => {
+            return Err(OutboxError::StaleVersion {
+                id: id.clone(),
+                current: row.draft_version,
+            });
+        }
+        Some(_) => {}
+    }
+    if status == Some(OutboxStatus::Unknown) && !confirm_maybe_sent {
+        return Err(OutboxError::Invalid(
+                "this message may already have been sent; retry needs confirm_maybe_sent after checking"
+                    .into(),
+            ));
+    }
+    // Same conditions as migration 3's lock trigger, checked here to refuse with a reason.
+    let (confirm, approved): (bool, bool) = tx.query_row(
+        "SELECT o.confirm_required,
+                    o.approved_hash = o.content_hash AND EXISTS(
+                        SELECT 1 FROM approvals a
+                        WHERE a.id = o.approval_id AND a.kind = 'send' AND a.outbox_id = o.id
+                          AND a.status = 'approved' AND a.draft_version = o.draft_version)
+             FROM outbox o WHERE o.id = ?1",
+        [&id],
+        |r| Ok((r.get(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or(false))),
+    )?;
+    if confirm && !approved {
+        return Err(OutboxError::Invalid(
+            "this version was never approved; edit it to get a new card".into(),
+        ));
+    }
+    let next = if confirm {
+        OutboxStatus::Approved
+    } else {
+        OutboxStatus::QueuedUnsent
+    };
+    tx.execute(
+        "UPDATE outbox SET status = ?2, attempts = 0, auth_waits = 0, next_try_at = NULL,
+                    error_json = NULL, send_by = NULL, retries = retries + 1, updated_at = ?3
+             WHERE id = ?1",
+        params![id, tag(&next), tx.now()],
+    )?;
+    Ok(next)
 }

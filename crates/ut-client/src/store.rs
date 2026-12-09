@@ -119,15 +119,25 @@ impl HubCacheStore {
         Ok(Some(snapshot))
     }
 
-    /// Atomically persists `snapshot` under its own `hub_id` directory.
+    /// Atomically persists `snapshot` under its own owner-only `hub_id` directory (`0700` / `0600`).
     pub fn save(&self, snapshot: &HubCacheSnapshot) -> Result<(), CacheError> {
+        use std::io::Write as _;
         let dir = self.hub_dir(&snapshot.hub_id)?;
         fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let owner_dir = fs::Permissions::from_mode(0o700);
+            let _ = fs::set_permissions(&self.root, owner_dir.clone());
+            fs::set_permissions(&dir, owner_dir)?;
+        }
         let path = dir.join("cache.json");
-        let tmp = dir.join("cache.json.tmp");
         let bytes = serde_json::to_vec_pretty(snapshot)?;
-        fs::write(&tmp, bytes)?;
-        fs::rename(&tmp, &path)?;
+        // NamedTempFile is created 0600 on unix.
+        let mut tmp = tempfile::NamedTempFile::new_in(&dir)?;
+        tmp.write_all(&bytes)?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(&path).map_err(|e| e.error)?;
         Ok(())
     }
 
@@ -961,5 +971,35 @@ mod tests {
             store.items_for_lane(&lane)[0].text.as_deref(),
             Some("第一段第二段第三段第四段")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hub_cache_store_tightens_dir_and_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let cache = HubCacheStore::new(dir.path().join("cache"));
+        let hub_id = HubId::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let snap = HubCacheSnapshot {
+            hub_id: hub_id.clone(),
+            last_seq: 1,
+            drafts: BTreeMap::new(),
+            write_queue: WriteQueue::new(hub_id.clone()),
+            active_project_id: None,
+            active_thread_id: None,
+        };
+        cache.save(&snap).expect("save cache");
+        let root_mode = fs::metadata(cache.root()).unwrap().permissions().mode();
+        assert_eq!(root_mode & 0o077, 0, "cache root must be 0700");
+        let hub_dir_mode = fs::metadata(cache.hub_dir(&hub_id).unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(hub_dir_mode & 0o077, 0, "hub cache dir must be 0700");
+        let file_mode = fs::metadata(cache.cache_path(&hub_id).unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(file_mode & 0o077, 0, "cache.json must be 0600");
     }
 }

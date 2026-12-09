@@ -20,7 +20,7 @@
 
 pub mod seat;
 
-mod blob_in;
+pub(crate) mod blob_in;
 mod events;
 mod launch;
 mod review;
