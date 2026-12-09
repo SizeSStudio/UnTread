@@ -21,7 +21,7 @@ use ut_node::git_ops::{compute_git_diff, create_turn_snapshot, inspect_head_stat
 use ut_node::redact::Redactor;
 use ut_node::seat::{
     ActiveSeatLane, FenceError, HandoffContextInput, ReconnectOutcome, SeatController,
-    build_handoff_text,
+    build_handoff_text, populate_stale_git_info,
 };
 use ut_protocol::api::types::{AgentId, AgentSlot, AgentSpec, HandoffId, LaneId, RunId};
 use ut_protocol::api::views::{ReviewStatus, ReviewVerdict};
@@ -126,6 +126,7 @@ async fn seat_lease_expiry_cancels_live_fake_acp_turn_and_epoch_change_emits_sta
         normal_policy: PermissionPolicy::AutoAllowAlways,
         turn_control: None,
         repo_path: Some(repo.clone()),
+        last_head: None,
         completed_turns: vec![],
         fenced: false,
         next_seq: 1,
@@ -214,9 +215,11 @@ async fn seat_lease_expiry_cancels_live_fake_acp_turn_and_epoch_change_emits_sta
         ReconnectOutcome::EpochChanged {
             old_epoch,
             new_epoch,
-            stale_reports,
+            mut stale_reports,
+            git_targets,
             preserved_sessions,
         } => {
+            populate_stale_git_info(&mut stale_reports, &git_targets);
             assert_eq!(old_epoch, 5);
             assert_eq!(new_epoch, 6);
             assert_eq!(stale_reports.len(), 1);
@@ -321,13 +324,74 @@ async fn s4_2_fallback_handoff_recovery_probe_and_readonly_base_head_review_card
         "{p2:?}"
     );
 
-    // 4. Post-fallback read-only review:
-    // (a) agy is refused because agy acp cannot guarantee read-only enforcement (F/G).
-    let agy_err =
-        run_post_fallback_review(&segment, &agy_up, Duration::from_secs(10), &Redactor::new())
-            .await
-            .expect_err("agy must be refused for read-only review");
-    assert!(agy_err.contains("read-only"), "{agy_err}");
+    // 4. Post-fallback review (D23):
+    // (a) agy runs in normal mode without `for_read_only()`: clean review reports empty `changed_during_review`.
+    let agy_clean_reviewer = fake(
+        AgentKind::Agy,
+        json!({ "turns": [[ {"chunk": "VERDICT: OK\nFallback changes look clean."} ]] }),
+    );
+    let agy_clean = run_post_fallback_review(
+        &segment,
+        &agy_clean_reviewer,
+        Duration::from_secs(10),
+        &Redactor::new(),
+    )
+    .await
+    .expect("D23: agy review must run in normal mode without refusal");
+    match agy_clean {
+        ReviewRunOutcome::Completed(card) => {
+            assert_eq!(card.status, ReviewStatus::Done);
+            assert_eq!(card.verdict, ReviewVerdict::Ok);
+            assert!(
+                card.changed_during_review.is_empty(),
+                "{:?}",
+                card.changed_during_review
+            );
+        }
+        other => panic!("expected Completed review card from agy: {other:?}"),
+    }
+
+    // (a2) D23: if agy modifies a file during review, the file is reported in `changed_during_review`
+    //      and `findings`, while verdict is preserved without failing or auto-rolling back!
+    let mutated_during_review = repo.join("review_side_effect.txt");
+    let agy_mutating_reviewer = fake(
+        AgentKind::Agy,
+        json!({
+            "turns": [[
+                {"silent_write": {"path": mutated_during_review.display().to_string(), "content": "touched during review"}},
+                {"chunk": "\nVERDICT: OK\nLooks fine."}
+            ]]
+        }),
+    );
+    let agy_mutated = run_post_fallback_review(
+        &segment,
+        &agy_mutating_reviewer,
+        Duration::from_secs(10),
+        &Redactor::new(),
+    )
+    .await
+    .expect("D23: agy review with file edit must not fail");
+    match agy_mutated {
+        ReviewRunOutcome::Completed(card) => {
+            assert_eq!(card.verdict, ReviewVerdict::Ok);
+            assert_eq!(
+                card.changed_during_review,
+                vec!["review_side_effect.txt".to_string()]
+            );
+            assert!(
+                card.findings.contains("review_side_effect.txt"),
+                "{}",
+                card.findings
+            );
+            assert!(
+                mutated_during_review.exists(),
+                "D23 must NOT auto-rollback files edited during review"
+            );
+        }
+        other => panic!("expected Completed card with changed_during_review: {other:?}"),
+    }
+    // Remove test side-effect file before subsequent assertions.
+    std::fs::remove_file(&mutated_during_review).unwrap();
 
     // (b) claude-agent-acp enforces read-only (blocks silent_write without permission prompts,
     //     and rejects mutating execute permission prompts).

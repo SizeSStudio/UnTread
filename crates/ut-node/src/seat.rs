@@ -61,6 +61,8 @@ pub struct ActiveSeatLane {
     /// emits `TurnEnded { stop_reason: StopReason::Fenced }` on its own unified seq stream.
     pub turn_control: Option<TurnControl>,
     pub repo_path: Option<PathBuf>,
+    /// Last known git HEAD state (updated outside the seat lock; avoids running git under lock).
+    pub last_head: Option<HeadState>,
     pub completed_turns: Vec<StaleTurn>,
     pub fenced: bool,
     pub next_seq: u64,
@@ -76,10 +78,12 @@ pub enum AckOutcome {
         buffered_events: Vec<AgentEventFrame>,
     },
     /// Hub moved the seat to a newer epoch; node revoked its old epoch and produced stale reports.
+    /// Call [`populate_stale_git_info_async`] with `git_targets` outside the seat lock before sending.
     EpochRevoked {
         old_epoch: Epoch,
         new_epoch: Epoch,
         stale_reports: Vec<StaleReport>,
+        git_targets: Vec<(LaneId, PathBuf)>,
     },
 }
 
@@ -92,10 +96,12 @@ pub enum ReconnectOutcome {
         fenced_lanes: Vec<LaneId>,
     },
     /// Hub moved the seat while we were away. Send only `StaleReport`s; live writes discarded.
+    /// Call [`populate_stale_git_info_async`] with `git_targets` outside the seat lock before sending.
     EpochChanged {
         old_epoch: Epoch,
         new_epoch: Epoch,
         stale_reports: Vec<StaleReport>,
+        git_targets: Vec<(LaneId, PathBuf)>,
         preserved_sessions: Vec<(LaneId, String)>,
     },
     /// Reconnected with prior seat state, but `NodeWelcome` did not carry a global epoch
@@ -231,6 +237,24 @@ impl SeatController {
         }
     }
 
+    /// Clear `busy` and `turn_control` only when the lane's active fence matches `fence`, so an
+    /// old replaced turn finishing late never clears a newer session's live state.
+    pub fn finish_turn_if_fence(&mut self, lane_id: &LaneId, fence: &Fence) {
+        if let Some(l) = self.lanes.get_mut(lane_id)
+            && &l.fence == fence
+        {
+            l.busy = false;
+            l.turn_control = None;
+        }
+    }
+
+    /// Update the cached git HEAD state for a lane (computed outside the seat lock).
+    pub fn update_lane_head(&mut self, lane_id: &LaneId, head: HeadState) {
+        if let Some(l) = self.lanes.get_mut(lane_id) {
+            l.last_head = Some(head);
+        }
+    }
+
     /// Remove a lane from active tracking (e.g. on `Release`).
     pub fn remove_lane(&mut self, lane_id: &LaneId) {
         self.lanes.remove(lane_id);
@@ -244,13 +268,38 @@ impl SeatController {
         summary: impl Into<String>,
     ) {
         if let Some(l) = self.lanes.get_mut(lane_id) {
-            l.busy = false;
-            l.turn_control = None;
+            if l.fence.run == run {
+                l.busy = false;
+                l.turn_control = None;
+            }
             l.completed_turns.push(StaleTurn {
                 run,
                 ended_at: now_ms(),
                 summary: summary.into(),
             });
+        }
+    }
+
+    /// Record a completed turn summary only if the lane belongs to the same epoch, clearing
+    /// `busy` / `turn_control` only when the full [`Fence`] matches.
+    pub fn record_completed_turn_for_fence(
+        &mut self,
+        lane_id: &LaneId,
+        fence: &Fence,
+        summary: impl Into<String>,
+    ) {
+        if let Some(l) = self.lanes.get_mut(lane_id) {
+            if &l.fence == fence {
+                l.busy = false;
+                l.turn_control = None;
+            }
+            if l.fence.epoch == fence.epoch {
+                l.completed_turns.push(StaleTurn {
+                    run: fence.run.clone(),
+                    ended_at: now_ms(),
+                    summary: summary.into(),
+                });
+            }
         }
     }
 
@@ -301,13 +350,26 @@ impl SeatController {
         self.buffered_events.push_back(frame);
     }
 
+    /// Re-insert unsent events at the front of the local buffer in their original order
+    /// (used when a flush or drain fails mid-disconnect so sequence order is preserved).
+    pub fn requeue_buffered_events_front(&mut self, events: Vec<AgentEventFrame>) {
+        for frame in events.into_iter().rev() {
+            if self.buffered_events.len() >= MAX_BUFFERED_EVENTS {
+                self.buffered_events.pop_back();
+            }
+            self.buffered_events.push_front(frame);
+        }
+    }
+
     /// Check lease timer (Invariant S3). When `lease_ms` elapses without a `HeartbeatAck`:
     /// 1. Signals each active lane's `TurnControl` (`fence()`) and sends ACP `session/cancel`;
     /// 2. Flips each seat lane's permission policy to `Reject`;
-    /// 3. For lanes without an attached `TurnControl`, buffers a synthetic
-    ///    `AgentEvent::TurnEnded { stop_reason: StopReason::Fenced }` locally (when a `TurnControl`
-    ///    is attached, the turn task itself emits `TurnEnded { Fenced }` on its unified seq stream).
+    /// 3. For **busy** lanes without an attached `TurnControl`, buffers a synthetic
+    ///    `AgentEvent::TurnEnded { stop_reason: StopReason::Fenced }` locally (idle lanes are
+    ///    marked `fenced` without synthesizing a bogus `TurnEnded`; when a `TurnControl` is
+    ///    attached, the turn task itself emits `TurnEnded { Fenced }` on its unified seq stream).
     ///
+    /// Never spawns git subprocesses while holding the seat lock.
     /// Returns the list of lanes that were newly fenced on this tick.
     pub fn check_lease(&mut self, now: Instant) -> Vec<LaneId> {
         let Some(last) = self.last_ack else {
@@ -322,6 +384,7 @@ impl SeatController {
             if lane.fenced {
                 continue;
             }
+            let was_busy = lane.busy;
             lane.fenced = true;
             lane.busy = false;
             // Reject all subsequent request_permission prompts immediately (§5 step 2).
@@ -337,10 +400,9 @@ impl SeatController {
             if let Some(h) = &lane.handle {
                 let _ = h.cancel();
             }
-            if !has_turn_task {
+            if !has_turn_task && was_busy {
                 let seq = lane.next_seq;
                 lane.next_seq += 1;
-                let head = lane.repo_path.as_deref().and_then(inspect_head_state);
                 fenced_frames.push(AgentEventFrame {
                     fence: lane.fence.clone(),
                     seq,
@@ -348,7 +410,8 @@ impl SeatController {
                     event: AgentEvent::TurnEnded {
                         stop_reason: StopReason::Fenced,
                         snapshot: None,
-                        head,
+                        head: lane.last_head.clone(),
+                        changed_during_review: vec![],
                     },
                 });
             }
@@ -360,24 +423,39 @@ impl SeatController {
         newly_fenced
     }
 
-    /// Explicitly revoke a seat epoch (`NodeCmd::SeatRevoke { epoch }`), cancelling active seat
-    /// sessions, preserving `session_ref`s, discarding live buffered writes, and returning `StaleReport`s.
-    pub fn revoke_epoch(&mut self, revoked_epoch: Epoch) -> Vec<StaleReport> {
-        let reports = self.collect_stale_reports(revoked_epoch);
-        // Stop old seat lanes and keep their `session_ref` for future return.
-        for (lane_id, lane) in self.lanes.drain() {
-            lane.permission_policy.set(PermissionPolicy::Reject);
-            if let Some(ctrl) = &lane.turn_control {
-                ctrl.fence();
+    /// Explicitly revoke all seat lanes with `epoch <= revoked_epoch` (`NodeCmd::SeatRevoke { epoch }`),
+    /// cancelling active seat sessions, preserving `session_ref`s, discarding live buffered writes,
+    /// and returning `(stale_reports, git_targets)`.
+    ///
+    /// Does NOT run git subprocesses while holding the seat lock; callers should hydrate
+    /// `unpushed`/`local_only` via [`populate_stale_git_info_async`] after dropping the lock.
+    pub fn revoke_epoch(
+        &mut self,
+        revoked_epoch: Epoch,
+    ) -> (Vec<StaleReport>, Vec<(LaneId, PathBuf)>) {
+        let (reports, git_targets) = self.collect_stale_reports(revoked_epoch);
+        // Stop old seat lanes (`epoch <= revoked_epoch`) and keep their `session_ref` for return.
+        let to_remove: Vec<LaneId> = self
+            .lanes
+            .iter()
+            .filter(|(_, l)| l.fence.epoch.is_some_and(|ep| ep <= revoked_epoch))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for lane_id in to_remove {
+            if let Some(lane) = self.lanes.remove(&lane_id) {
+                lane.permission_policy.set(PermissionPolicy::Reject);
+                if let Some(ctrl) = &lane.turn_control {
+                    ctrl.fence();
+                }
+                if let Some(h) = &lane.handle {
+                    let _ = h.cancel();
+                }
+                self.preserved_sessions.insert(lane_id, lane.session_ref);
             }
-            if let Some(h) = &lane.handle {
-                let _ = h.cancel();
-            }
-            self.preserved_sessions.insert(lane_id, lane.session_ref);
         }
         // Old-epoch live writes must NEVER be applied to hub lanes (Invariant S2 / S9).
         self.buffered_events
-            .retain(|ev| ev.fence.epoch != Some(revoked_epoch));
+            .retain(|ev| !ev.fence.epoch.is_some_and(|ep| ep <= revoked_epoch));
         if self.seat.as_ref().is_some_and(|s| s.epoch <= revoked_epoch) {
             self.seat = None;
         }
@@ -385,7 +463,7 @@ impl SeatController {
             self.epoch_seen
                 .map_or(revoked_epoch, |prev| prev.max(revoked_epoch)),
         );
-        reports
+        (reports, git_targets)
     }
 
     /// Handle `HubToNode::HeartbeatAck { ts, epoch }`.
@@ -400,12 +478,13 @@ impl SeatController {
         if let Some(old_epoch) = prev_epoch
             && hub_epoch > old_epoch
         {
-            let stale_reports = self.revoke_epoch(old_epoch);
+            let (stale_reports, git_targets) = self.revoke_epoch(old_epoch);
             self.epoch_seen = Some(hub_epoch);
             return AckOutcome::EpochRevoked {
                 old_epoch,
                 new_epoch: hub_epoch,
                 stale_reports,
+                git_targets,
             };
         }
         self.epoch_seen = Some(self.epoch_seen.map_or(hub_epoch, |p| p.max(hub_epoch)));
@@ -456,7 +535,7 @@ impl SeatController {
             }
             (Some(old_epoch), Some(h_epoch)) if h_epoch > old_epoch => {
                 // Hub moved the seat away while we were offline: send ONLY StaleReport, discard writes.
-                let stale_reports = self.revoke_epoch(old_epoch);
+                let (stale_reports, git_targets) = self.revoke_epoch(old_epoch);
                 self.epoch_seen = Some(h_epoch);
                 self.seat = new_seat;
                 let preserved_sessions = self
@@ -468,6 +547,7 @@ impl SeatController {
                     old_epoch,
                     new_epoch: h_epoch,
                     stale_reports,
+                    git_targets,
                     preserved_sessions,
                 }
             }
@@ -503,31 +583,63 @@ impl SeatController {
         }
     }
 
-    fn collect_stale_reports(&self, epoch: Epoch) -> Vec<StaleReport> {
-        self.lanes
-            .iter()
-            .filter(|(_, l)| l.fence.epoch == Some(epoch))
-            .map(|(lane_id, l)| {
-                let mut unpushed = Vec::new();
-                let mut local_only = Vec::new();
-                if let Some(repo) = &l.repo_path {
-                    if let Some(head) = inspect_head_state(repo)
-                        && (head.ahead > 0 || !head.dirty.is_empty())
-                    {
-                        unpushed.push(head);
-                    }
-                    local_only = list_local_only_files(repo);
-                }
-                StaleReport {
-                    epoch,
-                    lane: lane_id.clone(),
-                    turns: l.completed_turns.clone(),
-                    unpushed,
-                    local_only,
-                }
-            })
-            .collect()
+    fn collect_stale_reports(
+        &self,
+        revoked_epoch: Epoch,
+    ) -> (Vec<StaleReport>, Vec<(LaneId, PathBuf)>) {
+        let mut reports = Vec::new();
+        let mut git_targets = Vec::new();
+        for (lane_id, l) in &self.lanes {
+            let Some(ep) = l.fence.epoch else {
+                continue;
+            };
+            if ep > revoked_epoch {
+                continue;
+            }
+            if let Some(repo) = &l.repo_path {
+                git_targets.push((lane_id.clone(), repo.clone()));
+            }
+            reports.push(StaleReport {
+                epoch: ep,
+                lane: lane_id.clone(),
+                turns: l.completed_turns.clone(),
+                unpushed: vec![],
+                local_only: vec![],
+            });
+        }
+        (reports, git_targets)
     }
+}
+
+/// Populate `unpushed` and `local_only` on revoked [`StaleReport`]s outside the seat mutex.
+pub fn populate_stale_git_info(reports: &mut [StaleReport], targets: &[(LaneId, PathBuf)]) {
+    let by_lane: HashMap<&LaneId, &PathBuf> = targets.iter().map(|(l, p)| (l, p)).collect();
+    for report in reports {
+        if let Some(repo) = by_lane.get(&report.lane) {
+            if let Some(head) = inspect_head_state(repo)
+                && (head.ahead > 0 || !head.dirty.is_empty())
+            {
+                report.unpushed.push(head);
+            }
+            report.local_only = list_local_only_files(repo);
+        }
+    }
+}
+
+/// Async (`spawn_blocking`) helper to populate git state on [`StaleReport`]s outside the seat lock.
+pub async fn populate_stale_git_info_async(
+    mut reports: Vec<StaleReport>,
+    targets: Vec<(LaneId, PathBuf)>,
+) -> Vec<StaleReport> {
+    if targets.is_empty() {
+        return reports;
+    }
+    tokio::task::spawn_blocking(move || {
+        populate_stale_git_info(&mut reports, &targets);
+        reports
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Inputs for deterministic code-assembled handoff text (12 §1, `seat-state-machine.md` §5).
@@ -665,6 +777,7 @@ mod tests {
             normal_policy: PermissionPolicy::AutoAllowAlways,
             turn_control: None,
             repo_path: None,
+            last_head: None,
             completed_turns: vec![],
             fenced: false,
             next_seq: 1,
@@ -731,6 +844,7 @@ mod tests {
             normal_policy: PermissionPolicy::AutoAllowAlways,
             turn_control: None,
             repo_path: None,
+            last_head: None,
             completed_turns: vec![],
             fenced: false,
             next_seq: 1,
@@ -741,9 +855,16 @@ mod tests {
             "did X",
         );
 
-        // Short disconnect: lease expires, then reconnects with SAME epoch 2.
+        // Short disconnect while lane is IDLE (busy == false): check_lease fences the lane
+        // without synthesizing a bogus TurnEnded { Fenced }!
         let t1 = t0 + Duration::from_secs(46);
-        ctrl.check_lease(t1);
+        let newly_fenced = ctrl.check_lease(t1);
+        assert_eq!(newly_fenced, vec![LaneId("console:main".into())]);
+        assert_eq!(
+            ctrl.buffered_event_count(),
+            0,
+            "idle lane lease expiry must NOT synthesize TurnEnded{{Fenced}}"
+        );
         match ctrl.on_reconnect(
             45_000,
             Some(2),
@@ -754,7 +875,7 @@ mod tests {
                 buffered_events,
                 fenced_lanes,
             } => {
-                assert_eq!(buffered_events.len(), 1);
+                assert!(buffered_events.is_empty());
                 assert_eq!(fenced_lanes, vec![LaneId("console:main".into())]);
                 assert_eq!(policy.get(), PermissionPolicy::AutoAllowAlways);
             }
@@ -781,6 +902,7 @@ mod tests {
                 old_epoch,
                 new_epoch,
                 stale_reports,
+                ..
             } => {
                 assert_eq!(old_epoch, 2);
                 assert_eq!(new_epoch, 3);

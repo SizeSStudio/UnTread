@@ -7,9 +7,14 @@
 //! **Strict §4.6 invariant**: snapshots live exclusively under local `refs/ut/snap/<lane>/<epoch>/<n>`
 //! and are NEVER pushed to any remote.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
@@ -20,10 +25,18 @@ use ut_protocol::node::{DiffRequest, HeadState, SnapshotRef, WorkdirSpec};
 /// Local-only snapshot ref prefix (12 §4.6).
 pub const SNAPSHOT_REF_PREFIX: &str = "refs/ut/snap/";
 
+/// Default timeout for local git commands (snapshot, status, diff, worktree).
+pub const DEFAULT_GIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default timeout for remote git network operations (`fetch`).
+pub const DEFAULT_GIT_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
     #[error("git command failed ({args}): {stderr}")]
     CommandFailed { args: String, stderr: String },
+    #[error("git command timed out after {timeout_secs}s ({args})")]
+    TimedOut { args: String, timeout_secs: u64 },
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
     #[error("invalid workdir specification: {0}")]
@@ -32,20 +45,103 @@ pub enum GitError {
     InvalidSnapshotRef(String),
 }
 
+/// Process-wide per-mirror lock table so concurrent worktree/fetch operations targeting the same
+/// headless bare mirror serialize cleanly without racing `git init` / `git fetch`.
+fn mirror_lock(mirror: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = table.lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .entry(mirror.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn kill_git_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{pid}")])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
 fn git_cmd(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<String, GitError> {
+    git_cmd_with_timeout(dir, args, extra_env, DEFAULT_GIT_TIMEOUT)
+}
+
+fn git_cmd_with_timeout(
+    dir: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<String, GitError> {
     let mut cmd = Command::new("git");
-    cmd.current_dir(dir).args(args);
+    cmd.current_dir(dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let out = cmd.output()?;
-    if !out.status.success() {
+    #[cfg(unix)]
+    cmd.process_group(0);
+
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stderr_pipe {
+            let _ = r.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                if Instant::now() >= deadline {
+                    kill_git_group(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(GitError::TimedOut {
+                        args: args.join(" "),
+                        timeout_secs: timeout.as_secs(),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    };
+
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    if !status.success() {
         return Err(GitError::CommandFailed {
             args: args.join(" "),
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            stderr: String::from_utf8_lossy(&stderr).trim().to_string(),
         });
     }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    Ok(String::from_utf8_lossy(&stdout).to_string())
 }
 
 /// Sanitize a lane ID for safe, collision-free use as a single git ref path component.
@@ -296,6 +392,116 @@ pub fn list_local_only_files(repo: &Path) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Snapshot of a git workspace's `HEAD` and working tree (including untracked files) for D23
+/// before/after review & patrol auditing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceSnapshot {
+    pub head: Option<String>,
+    /// Map of relative path → `(porcelain_status, Option<file_sha256>)`.
+    pub entries: BTreeMap<String, (String, Option<[u8; 32]>)>,
+}
+
+fn hash_file_if_present(path: &Path) -> Option<[u8; 32]> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(path).ok()?;
+        let mut h = Sha256::new();
+        h.update(b"symlink:");
+        h.update(target.to_string_lossy().as_bytes());
+        return Some(h.finalize().into());
+    }
+    if !meta.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Some(h.finalize().into())
+}
+
+/// Capture `HEAD` and `git status --porcelain --untracked-files=all` (plus file hashes for dirty /
+/// untracked paths) so D23 review/patrol can detect any mutation including further edits to
+/// already-dirty files.
+pub fn capture_workspace_snapshot(repo: &Path) -> Option<WorkspaceSnapshot> {
+    if !is_git_repo(repo) {
+        return None;
+    }
+    let head = git_cmd(repo, &["rev-parse", "--verify", "HEAD"], &[])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let porcelain = git_cmd(
+        repo,
+        &["status", "--porcelain=v1", "--untracked-files=all", "-z"],
+        &[],
+    )
+    .ok()?;
+    let mut entries = BTreeMap::new();
+    let mut iter = porcelain.split('\0').filter(|s| !s.is_empty());
+    while let Some(rec) = iter.next() {
+        if rec.len() < 4 {
+            continue;
+        }
+        let status = rec[..2].to_string();
+        let path = rec[3..].to_string();
+        // Renamed / copied entries emit a second NUL-terminated original path in `-z` output.
+        if status.starts_with('R') || status.starts_with('C') {
+            let _ = iter.next();
+        }
+        let digest = hash_file_if_present(&repo.join(&path));
+        entries.insert(path, (status, digest));
+    }
+    Some(WorkspaceSnapshot { head, entries })
+}
+
+/// Compare two [`WorkspaceSnapshot`]s captured before and after a D23 review/patrol turn.
+///
+/// Returns the sorted deduplicated list of files (or HEAD change) modified during the turn.
+pub fn diff_workspace_snapshots(
+    repo: &Path,
+    before: &WorkspaceSnapshot,
+    after: &WorkspaceSnapshot,
+) -> Vec<String> {
+    let mut changed = BTreeSet::new();
+    if before.head != after.head {
+        let mut added_commit_files = false;
+        if let (Some(b), Some(a)) = (&before.head, &after.head)
+            && let Ok(out) = git_cmd(repo, &["diff", "--name-only", b, a, "--"], &[])
+        {
+            for line in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                changed.insert(line.to_string());
+                added_commit_files = true;
+            }
+        }
+        if !added_commit_files {
+            let b_short = before
+                .head
+                .as_deref()
+                .map(|s| &s[..s.len().min(8)])
+                .unwrap_or("none");
+            let a_short = after
+                .head
+                .as_deref()
+                .map(|s| &s[..s.len().min(8)])
+                .unwrap_or("none");
+            changed.insert(format!("HEAD ({b_short}..{a_short})"));
+        }
+    }
+    for path in before.entries.keys().chain(after.entries.keys()) {
+        if before.entries.get(path) != after.entries.get(path) {
+            changed.insert(path.clone());
+        }
+    }
+    changed.into_iter().collect()
+}
+
 /// Ensure a per-lane git worktree exists for `repo` (12 §4.6).
 pub fn ensure_worktree(
     repo: &Path,
@@ -317,23 +523,32 @@ fn ensure_worktree_inner(
     let safe_lane = sanitize_ref_segment(lane);
     let target = worktrees_root.join(&safe_lane);
 
+    // If the worktree already exists, resolving `start_point` is best-effort: a deleted remote
+    // branch must NOT block opening an existing worktree!
+    if target.exists() && is_git_repo(&target) {
+        let start_point = if from_remote_mirror {
+            resolve_mirror_start_ref(repo, branch).ok()
+        } else {
+            Some(branch.unwrap_or("HEAD").to_string())
+        };
+        if let Some(sp) = start_point {
+            // Fast-forward cleanly to the latest fetched commit when possible (D19), without ever
+            // discarding unpushed local commits or dirty working-tree edits.
+            let clean = git_cmd(&target, &["status", "--porcelain"], &[])
+                .map(|s| s.trim().is_empty())
+                .unwrap_or(false);
+            if clean {
+                let _ = git_cmd(&target, &["merge", "--ff-only", &sp], &[]);
+            }
+        }
+        return Ok(target);
+    }
+
     let start_point = if from_remote_mirror {
         resolve_mirror_start_ref(repo, branch)?
     } else {
         branch.unwrap_or("HEAD").to_string()
     };
-
-    if target.exists() && is_git_repo(&target) {
-        // Fast-forward cleanly to the latest fetched commit when possible (D19), without ever
-        // discarding unpushed local commits or dirty working-tree edits.
-        let clean = git_cmd(&target, &["status", "--porcelain"], &[])
-            .map(|s| s.trim().is_empty())
-            .unwrap_or(false);
-        if clean {
-            let _ = git_cmd(&target, &["merge", "--ff-only", &start_point], &[]);
-        }
-        return Ok(target);
-    }
 
     let target_str = target.to_string_lossy().into_owned();
     let wt_branch = format!("ut/{safe_lane}");
@@ -358,8 +573,15 @@ fn ensure_worktree_inner(
                 &["branch", "--set-upstream-to", &start_point, &wt_branch],
                 &[],
             );
+            // Local branch `ut/<lane>` differs from upstream `origin/<branch>`; set
+            // `push.default=upstream` so bare `git push` inside the VPS worktree works.
+            let _ = git_cmd(&target, &["config", "push.default", "upstream"], &[]);
         }
-    } else if git_cmd(repo, &["worktree", "add", &target_str, &wt_branch], &[]).is_err() {
+    } else if git_cmd(repo, &["worktree", "add", &target_str, &wt_branch], &[]).is_ok() {
+        if from_remote_mirror {
+            let _ = git_cmd(&target, &["config", "push.default", "upstream"], &[]);
+        }
+    } else {
         git_cmd(
             repo,
             &["worktree", "add", "--detach", &target_str, &start_point],
@@ -453,33 +675,37 @@ pub fn prepare_workdir(
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
-    let mirror = cache_root.join("mirrors").join(key);
-    std::fs::create_dir_all(cache_root.join("mirrors"))?;
+    let mirrors_root = cache_root.join("mirrors");
+    std::fs::create_dir_all(&mirrors_root)?;
+    let mirror = mirrors_root.join(key);
     let mirror_str = mirror.to_string_lossy().into_owned();
 
-    if !mirror.exists() {
-        let out = Command::new("git")
-            .args(["init", "--bare", "-q", &mirror_str])
-            .output()?;
-        if !out.status.success() {
-            return Err(GitError::CommandFailed {
-                args: format!("init --bare {mirror_str}"),
-                stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            });
-        }
-        git_cmd(&mirror, &["remote", "add", "origin", remote], &[])?;
-        git_cmd(
-            &mirror,
-            &[
-                "config",
-                "remote.origin.fetch",
-                "+refs/heads/*:refs/remotes/origin/*",
-            ],
-            &[],
-        )?;
-    }
+    // Serialize bare mirror init, fetch, and worktree creation per mirror path so concurrent
+    // lanes targeting the same remote never race `git init` or `git fetch`.
+    let lock = mirror_lock(&mirror);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
 
+    if !mirror.join("HEAD").exists() {
+        git_cmd(&mirrors_root, &["init", "--bare", "-q", &mirror_str], &[])?;
+    }
+    if git_cmd(&mirror, &["remote", "get-url", "origin"], &[]).is_err() {
+        git_cmd(&mirror, &["remote", "add", "origin", remote], &[])?;
+    } else {
+        git_cmd(&mirror, &["remote", "set-url", "origin", remote], &[])?;
+    }
     git_cmd(
+        &mirror,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+        &[],
+    )?;
+    // Allow bare `git push` from per-lane `ut/<lane>` worktrees tracking `origin/<branch>`.
+    git_cmd(&mirror, &["config", "push.default", "upstream"], &[])?;
+
+    git_cmd_with_timeout(
         &mirror,
         &[
             "fetch",
@@ -488,9 +714,81 @@ pub fn prepare_workdir(
             "+refs/heads/*:refs/remotes/origin/*",
         ],
         &[],
+        DEFAULT_GIT_FETCH_TIMEOUT,
     )?;
 
     ensure_worktree_inner(&mirror, &worktrees_root, lane, spec.branch.as_deref(), true)
+}
+
+/// Async (`spawn_blocking`) wrapper around [`prepare_workdir`].
+pub async fn prepare_workdir_async(
+    spec: WorkdirSpec,
+    cache_root: PathBuf,
+    lane: String,
+) -> Result<PathBuf, GitError> {
+    tokio::task::spawn_blocking(move || prepare_workdir(&spec, &cache_root, &lane))
+        .await
+        .map_err(|e| GitError::InvalidWorkdir(format!("git task join error: {e}")))?
+}
+
+/// Async (`spawn_blocking`) wrapper around [`compute_git_diff`].
+pub async fn compute_git_diff_async(req: DiffRequest) -> Result<DiffPayload, GitError> {
+    tokio::task::spawn_blocking(move || compute_git_diff(&req))
+        .await
+        .map_err(|e| GitError::InvalidWorkdir(format!("git task join error: {e}")))?
+}
+
+/// Async (`spawn_blocking`) wrapper around [`create_turn_snapshot`].
+pub async fn create_turn_snapshot_async(
+    repo: PathBuf,
+    lane: String,
+    epoch: Epoch,
+    turn_seq: u64,
+) -> Result<SnapshotRef, GitError> {
+    tokio::task::spawn_blocking(move || create_turn_snapshot(&repo, &lane, epoch, turn_seq))
+        .await
+        .map_err(|e| GitError::InvalidWorkdir(format!("git task join error: {e}")))?
+}
+
+/// Async (`spawn_blocking`) wrapper around [`inspect_head_state`].
+pub async fn inspect_head_state_async(repo: PathBuf) -> Option<HeadState> {
+    tokio::task::spawn_blocking(move || inspect_head_state(&repo))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Async (`spawn_blocking`) wrapper around [`next_snapshot_seq`].
+pub async fn next_snapshot_seq_async(repo: PathBuf, lane: String, epoch: Epoch) -> u64 {
+    tokio::task::spawn_blocking(move || next_snapshot_seq(&repo, &lane, epoch))
+        .await
+        .unwrap_or(1)
+}
+
+/// Async (`spawn_blocking`) wrapper around [`remove_worktree`].
+pub async fn remove_worktree_async(worktree_path: PathBuf) -> Result<(), GitError> {
+    tokio::task::spawn_blocking(move || remove_worktree(&worktree_path))
+        .await
+        .map_err(|e| GitError::InvalidWorkdir(format!("git task join error: {e}")))?
+}
+
+/// Async (`spawn_blocking`) wrapper around [`capture_workspace_snapshot`].
+pub async fn capture_workspace_snapshot_async(repo: PathBuf) -> Option<WorkspaceSnapshot> {
+    tokio::task::spawn_blocking(move || capture_workspace_snapshot(&repo))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Async (`spawn_blocking`) wrapper around [`diff_workspace_snapshots`].
+pub async fn diff_workspace_snapshots_async(
+    repo: PathBuf,
+    before: WorkspaceSnapshot,
+    after: WorkspaceSnapshot,
+) -> Vec<String> {
+    tokio::task::spawn_blocking(move || diff_workspace_snapshots(&repo, &before, &after))
+        .await
+        .unwrap_or_default()
 }
 
 /// Compute unified diff and per-file stats for `/node/v1` `NodeCmd::GitDiff` and §4.2 reviews.
@@ -784,6 +1082,125 @@ mod tests {
         assert_eq!(
             sanitize_remote_url("git@github.com:org/repo.git"),
             "git@github.com:org/repo.git"
+        );
+    }
+
+    #[test]
+    fn vps_worktree_supports_bare_git_push_and_deleted_remote_branch_reuse() {
+        let tmp = TempDir::new().unwrap();
+        let remote = tmp.path().join("remote.git");
+        let src = tmp.path().join("src");
+        let cache = tmp.path().join("vps-cache");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        git_cmd(&remote, &["init", "--bare", "-q"], &[]).unwrap();
+        init_repo(&src);
+        git_cmd(
+            &src,
+            &["remote", "add", "origin", &remote.display().to_string()],
+            &[],
+        )
+        .unwrap();
+        git_cmd(&src, &["checkout", "-b", "feat/topic"], &[]).unwrap();
+        git_cmd(&src, &["push", "origin", "feat/topic"], &[]).unwrap();
+
+        let spec = WorkdirSpec {
+            path: None,
+            remote: Some(remote.display().to_string()),
+            branch: Some("feat/topic".into()),
+            worktree: true,
+        };
+        let wt = prepare_workdir(&spec, &cache, "lane-push").unwrap();
+        git_cmd(&wt, &["config", "user.name", "tester"], &[]).unwrap();
+        git_cmd(&wt, &["config", "user.email", "ut@localhost"], &[]).unwrap();
+        std::fs::write(wt.join("pushed.txt"), "from vps\n").unwrap();
+        git_cmd(&wt, &["add", "pushed.txt"], &[]).unwrap();
+        git_cmd(&wt, &["commit", "-qm", "vps commit"], &[]).unwrap();
+
+        // Item 8: bare `git push` inside VPS worktree (branch `ut/<lane>` -> upstream `origin/feat/topic`) must succeed!
+        git_cmd(&wt, &["push"], &[]).unwrap();
+        let remote_log =
+            git_cmd(&remote, &["log", "-1", "--pretty=%s", "feat/topic"], &[]).unwrap();
+        assert_eq!(remote_log.trim(), "vps commit");
+
+        // Item 6: deleting the remote branch must NOT prevent re-opening the existing worktree!
+        git_cmd(&src, &["push", "origin", "--delete", "feat/topic"], &[]).unwrap();
+        let wt_again = prepare_workdir(&spec, &cache, "lane-push").unwrap();
+        assert_eq!(wt_again, wt);
+        assert!(wt_again.join("pushed.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn concurrent_mirror_prepare_workdir_is_serialized_without_race() {
+        let tmp = TempDir::new().unwrap();
+        let remote = tmp.path().join("remote.git");
+        let src = tmp.path().join("src");
+        let cache = tmp.path().join("vps-cache");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&src).unwrap();
+        git_cmd(&remote, &["init", "--bare", "-q"], &[]).unwrap();
+        init_repo(&src);
+        let branch = git_cmd(&src, &["symbolic-ref", "--short", "HEAD"], &[])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_cmd(
+            &src,
+            &["remote", "add", "origin", &remote.display().to_string()],
+            &[],
+        )
+        .unwrap();
+        git_cmd(&src, &["push", "origin", &branch], &[]).unwrap();
+
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let spec = WorkdirSpec {
+                path: None,
+                remote: Some(remote.display().to_string()),
+                branch: Some(branch.clone()),
+                worktree: true,
+            };
+            let cache_c = cache.clone();
+            handles.push(tokio::spawn(async move {
+                prepare_workdir_async(spec, cache_c, format!("concurrent-lane-{i}")).await
+            }));
+        }
+        for h in handles {
+            let path = h
+                .await
+                .unwrap()
+                .expect("concurrent prepare_workdir must succeed");
+            assert!(path.join("app.txt").exists());
+        }
+    }
+
+    #[test]
+    fn workspace_snapshot_diff_detects_new_edited_already_dirty_and_head_changes() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        // Pre-existing dirty file before review starts.
+        std::fs::write(repo.join("app.txt"), "dirty-before\n").unwrap();
+        let before = capture_workspace_snapshot(&repo).unwrap();
+        let no_diff = diff_workspace_snapshots(&repo, &before, &before);
+        assert!(no_diff.is_empty());
+
+        // During review: mutate already-dirty file, create untracked file, and create a commit.
+        std::fs::write(repo.join("app.txt"), "dirty-after-review\n").unwrap();
+        std::fs::write(repo.join("sneaky.txt"), "untracked\n").unwrap();
+        std::fs::write(repo.join("committed.txt"), "oops\n").unwrap();
+        git_cmd(&repo, &["add", "committed.txt"], &[]).unwrap();
+        git_cmd(&repo, &["commit", "-qm", "unexpected commit"], &[]).unwrap();
+
+        let after = capture_workspace_snapshot(&repo).unwrap();
+        let changed = diff_workspace_snapshots(&repo, &before, &after);
+        assert!(changed.contains(&"app.txt".to_string()), "{changed:?}");
+        assert!(changed.contains(&"sneaky.txt".to_string()), "{changed:?}");
+        assert!(
+            changed.contains(&"committed.txt".to_string()),
+            "{changed:?}"
         );
     }
 }
