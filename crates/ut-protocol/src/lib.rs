@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod frame;
+pub mod mcp;
 pub mod node;
 pub mod noise;
 
