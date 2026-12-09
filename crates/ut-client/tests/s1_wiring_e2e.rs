@@ -227,7 +227,10 @@ impl Stack {
     fn start_relay(&mut self) {
         let mut cmd = Command::new(bin("ut-relay"));
         cmd.args(["--config", self.relay_cfg.to_str().unwrap()])
-            .env("RUST_LOG", "info");
+            .env(
+                "RUST_LOG",
+                std::env::var("UT_E2E_LOG").unwrap_or_else(|_| "info".into()),
+            );
         self.relay = Some(Proc::spawn("relay", cmd, &self.logs()));
     }
 
@@ -272,7 +275,10 @@ async fn boot(t: &Timing) -> Stack {
             .env("UT_LEASE_MS", t.lease_ms.to_string())
             .env("UT_SEAT_TAKEOVER_MS", t.takeover_ms.to_string())
             .env("HOME", &home)
-            .env("RUST_LOG", "info");
+            .env(
+                "RUST_LOG",
+                std::env::var("UT_E2E_LOG").unwrap_or_else(|_| "info".into()),
+            );
     };
 
     // 1. First start, no relay: everything is created from nothing.
@@ -497,7 +503,17 @@ async fn start_node(stack: &mut Stack, turn: &serde_json::Value) -> DeviceId {
         serde_json::json!({ "turns": [turn] }).to_string(),
     )
     .expect("script");
+    start_node_with(stack, bin("fake-acp"), node_home.clone(), node_home).await
+}
 
+/// Pairs and runs `ut-node` with `agy` as its agent; the agent (and the node process) see `agent_home`
+/// as `$HOME` — a temp dir for `fake-acp`, the real home for a logged-in `agy` in the live test.
+async fn start_node_with(
+    stack: &mut Stack,
+    agy: PathBuf,
+    node_home: PathBuf,
+    agent_home: PathBuf,
+) -> DeviceId {
     let out = Command::new(bin("ut"))
         .args(["pair-link", "--node"])
         .env("UT_HOME", &stack.ut_home)
@@ -538,7 +554,7 @@ async fn start_node(stack: &mut Stack, turn: &serde_json::Value) -> DeviceId {
         .arg(&identity)
         .arg("--home")
         .arg(&node_home)
-        .env("HOME", &node_home)
+        .env("HOME", &agent_home)
         .output()
         .await
         .expect("ut-node pair");
@@ -565,13 +581,16 @@ async fn start_node(stack: &mut Stack, turn: &serde_json::Value) -> DeviceId {
     .arg("--identity")
     .arg(&identity)
     .arg("--agy")
-    .arg(bin("fake-acp"))
+    .arg(&agy)
     .arg("--home")
     .arg(&node_home)
     .arg("--cache")
     .arg(node_home.join("cache"))
-    .env("HOME", &node_home)
-    .env("RUST_LOG", "info");
+    .env("HOME", &agent_home)
+    .env(
+        "RUST_LOG",
+        std::env::var("UT_E2E_LOG").unwrap_or_else(|_| "info".into()),
+    );
     stack.node = Some(Proc::spawn("node", cmd, &stack.logs()));
     device
 }
@@ -1033,5 +1052,137 @@ async fn seat_epoch_fence() {
         .flatten()
     {
         p.stop().await;
+    }
+}
+
+/// Live, opt-in: the same real stack, but the seat runs the real, logged-in `agy` instead of
+/// `fake-acp`. `UT_LIVE_AGY=<path to agy> cargo test -p ut-client --test s1_wiring_e2e -- --ignored live_`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "live: needs a logged-in agy; set UT_LIVE_AGY"]
+async fn live_real_agy_main_lane_turn() {
+    let Some(agy) = std::env::var_os("UT_LIVE_AGY").map(PathBuf::from) else {
+        eprintln!("UT_LIVE_AGY not set; skipping");
+        return;
+    };
+    let real_home = PathBuf::from(std::env::var_os("HOME").expect("HOME"));
+    let started = Instant::now();
+    let mut stack = boot(&Timing {
+        heartbeat_ms: 1_000,
+        lease_ms: 30_000,
+        takeover_ms: 45_000,
+    })
+    .await;
+    let res = tokio::time::timeout(Duration::from_secs(420), async {
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+        let mut d = pair_desktop(&stack, &key_store).await;
+        let node_home = stack.dir.path().join("node-home");
+        std::fs::create_dir_all(&node_home).expect("node home");
+        let node = start_node_with(&mut stack, agy, node_home, real_home).await;
+        give_seat(&mut d, &node).await;
+        let t_ready = started.elapsed();
+        let t0 = Instant::now();
+        let run = d
+            .run_turn(
+                "只回答一个阿拉伯数字，不要别的字：2 加 3 等于几？",
+                Duration::from_secs(300),
+                "5",
+            )
+            .await;
+        let turn = t0.elapsed();
+        let text = d.run_text(&run);
+        eprintln!(
+            "LIVE agy: stack ready {:.1}s, turn {:.1}s, reply {:?}",
+            t_ready.as_secs_f64(),
+            turn.as_secs_f64(),
+            text.chars().take(200).collect::<String>()
+        );
+        assert!(text.contains('5'), "{text}");
+
+        // A real tool call: agy → node MCP bridge → relay → hub `untread` MCP (D21 auto-allow).
+        let t1 = Instant::now();
+        let before = d.runs();
+        d.session
+            .send_command(ApiCommand::ThreadSend {
+                lane: LaneId::from(MAIN),
+                text: "请调用 untread.whoami 工具，然后只把它返回结果里的 lane 字段值原样告诉我。"
+                    .into(),
+                attachments: vec![],
+            })
+            .expect("send");
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let mut next_load = Instant::now();
+        let mut run2 = None;
+        while Instant::now() < deadline {
+            d.pump();
+            if Instant::now() >= next_load {
+                let _ = d.session.load_thread(LaneId::from(MAIN));
+                next_load = Instant::now() + Duration::from_millis(400);
+            }
+            // Sent while the first turn is still open, it is an interjection into that run (§4.1),
+            // not a new run: look for the answer in the newest run either way.
+            run2 = d
+                .runs()
+                .into_iter()
+                .find(|r| !before.contains(r))
+                .or(Some(run.clone()));
+            if let Some(r) = &run2
+                && d.run_text(r).contains(MAIN)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let items = d.session.store.items_for_lane(&LaneId::from(MAIN));
+        for i in items.iter().filter(|i| run2.is_some() && i.run_id == run2) {
+            eprintln!(
+                "LIVE item kind={:?} status={:?} text={:?}",
+                i.kind,
+                i.status,
+                i.text
+                    .as_deref()
+                    .unwrap_or("")
+                    .chars()
+                    .take(300)
+                    .collect::<String>()
+            );
+        }
+        let keep = std::path::PathBuf::from(std::env::var("UT_LIVE_KEEP").unwrap_or_default());
+        if !keep.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(&keep);
+            for f in std::fs::read_dir(stack.logs())
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                let _ = std::fs::copy(f.path(), keep.join(f.file_name()));
+            }
+            for n in ["ut.db", "ut.db-wal", "ut.db-shm"] {
+                let _ = std::fs::copy(stack.ut_home.join(n), keep.join(n));
+            }
+        }
+        eprintln!(
+            "LIVE agy MCP: {:.1}s, run {:?}",
+            t1.elapsed().as_secs_f64(),
+            run2
+        );
+        let ok = run2.as_ref().is_some_and(|r| d.run_text(r).contains(MAIN));
+        assert!(ok, "agy MCP turn did not answer with the lane");
+    })
+    .await;
+    if res.is_err() {
+        eprintln!("--- logs in {}", stack.logs().display());
+        for f in std::fs::read_dir(stack.logs())
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let body = std::fs::read_to_string(f.path()).unwrap_or_default();
+            let tail: Vec<&str> = body.lines().rev().take(40).collect();
+            eprintln!("== {}", f.path().display());
+            for l in tail.into_iter().rev() {
+                eprintln!("{l}");
+            }
+        }
+        panic!("live agy turn timed out");
     }
 }

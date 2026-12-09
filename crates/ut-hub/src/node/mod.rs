@@ -118,7 +118,6 @@ struct Link {
 struct Placed {
     node: DeviceId,
     fence: Fence,
-    sent_at: TsMs,
     /// A result or an event came back for it.
     acked: bool,
     /// Newest event seq taken (memory; streaming chunks reach the database in batches).
@@ -140,7 +139,6 @@ impl Placed {
         Self {
             node,
             fence,
-            sent_at: now_ms(),
             acked: false,
             seen,
             persisted: seen,
@@ -799,14 +797,16 @@ impl NodeHub {
     /// two heartbeats while the run stayed open (its `TurnEnded` never arrived).
     fn heartbeat(&self, node: &DeviceId, sessions: Vec<LiveSession>) -> (Vec<RunId>, Vec<RunId>) {
         let now = now_ms();
-        // A just-sent run gets a heartbeat period for the node to list it.
-        let settle = i64::from(self.inner.opts.heartbeat_ms);
+        // A run the node hasn't answered yet isn't judged by heartbeats: the node lists a session only
+        // once it has started (agy's cold start with MCP can take several beats), and an unanswered
+        // command already has its own `ack_ms` deadline (live test 12-10: a 1 s beat dropped the first
+        // turn of a real agy as "no longer listed" and re-ran it).
         let mut lost = Vec::new();
         let mut finished = Vec::new();
         {
             let mut runs = lock(&self.inner.runs);
             for (run, p) in runs.iter_mut().filter(|(_, p)| &p.node == node) {
-                if !p.acked && now - p.sent_at < settle {
+                if !p.acked {
                     continue;
                 }
                 match sessions.iter().find(|s| &s.fence.run == run) {
