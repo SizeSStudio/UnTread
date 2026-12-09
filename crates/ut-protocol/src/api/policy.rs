@@ -38,6 +38,8 @@ impl Venue {
 pub const MAIN_LANE_ID: &str = "console:main";
 /// 飞书私聊镜像 lane 的 id 前缀（`feishu:dm:<人>`）。
 pub const FEISHU_DM_LANE_PREFIX: &str = "feishu:dm:";
+/// 我和机器人的私聊镜像 lane（schema.sql `lanes.id` 里唯一的私聊 lane）。
+pub const OWNER_DM_LANE_ID: &str = "feishu:dm:owner";
 /// 飞书群镜像 lane 的 id 前缀（`feishu:chat:<n>`）。
 pub const FEISHU_CHAT_LANE_PREFIX: &str = "feishu:chat:";
 /// 我在客户端开的一般线程（`th_<ms36><4hex>`）。
@@ -52,9 +54,12 @@ pub const ACTION_LANE_PREFIX: &str = "act:";
 /// 同一条 lane 上所有 run 场所相同；插话不改场所，也就不改 `self_scope`（12 §3.2）。按顺序：
 /// 1. 带 `project_id`（不论 `domain`）→ `Workbench`。
 /// 2. `console:main`（kind `main`）→ `Client`：我在私聊里说的话也进主对话，同样是主对话（#359）。
-/// 3. 飞书镜像（kind `feishu`）：`feishu:dm:*` → `Dm`，`feishu:chat:*` → `Group`。
-/// 4. 一般线程 `th_*`、任务 `task:*`、动作 `act:*`：`domain = work` → `Workbench`，`personal` → `Client`。
-/// 5. 其余（kind 和 id 前缀对不上，比如 kind `main` 却不是 `console:main`、kind `feishu` 却不是这两种前缀）
+/// 3. 飞书镜像（kind `feishu`）：只有我自己的私聊 `feishu:dm:owner` → `Dm`；别人的 `feishu:dm:*`
+///    → [`Venue::NARROWEST`]（那是别人的会话，不能因为来源是我就给整份）；`feishu:chat:*` → `Group`。
+/// 4. 一般线程 `th_*`：`domain = work` → `Workbench`，`personal` → `Client`。
+/// 5. 任务 `task:*`、动作 `act:*`：`domain = work` → `Workbench`，`personal` → [`Venue::NARROWEST`]。
+///    底线：任务、审批、系统事件触发的 run 不能整份读 `self/`（§读5.1），所以个人域的任务也不给 `Client`。
+/// 6. 其余（kind 和 id 前缀对不上，比如 kind `main` 却不是 `console:main`、kind `feishu` 却不是这两种前缀）
 ///    → [`Venue::NARROWEST`]。库里 kind / domain 读不出来的 lane 也按这一档（调用方无法构造参数时用它）。
 pub fn venue_for_lane(
     lane: &LaneId,
@@ -70,13 +75,17 @@ pub fn venue_for_lane(
         Domain::Work => Venue::Workbench,
         Domain::Personal => Venue::Client,
     };
+    let work_or_narrowest = || match domain {
+        Domain::Work => Venue::Workbench,
+        Domain::Personal => Venue::NARROWEST,
+    };
     match kind {
         ThreadKind::Main if id == MAIN_LANE_ID => Venue::Client,
-        ThreadKind::Feishu if id.starts_with(FEISHU_DM_LANE_PREFIX) => Venue::Dm,
+        ThreadKind::Feishu if id == OWNER_DM_LANE_ID => Venue::Dm,
         ThreadKind::Feishu if id.starts_with(FEISHU_CHAT_LANE_PREFIX) => Venue::Group,
         ThreadKind::General if id.starts_with(THREAD_LANE_PREFIX) => by_domain(),
-        ThreadKind::Task if id.starts_with(TASK_LANE_PREFIX) => by_domain(),
-        ThreadKind::Action if id.starts_with(ACTION_LANE_PREFIX) => by_domain(),
+        ThreadKind::Task if id.starts_with(TASK_LANE_PREFIX) => work_or_narrowest(),
+        ThreadKind::Action if id.starts_with(ACTION_LANE_PREFIX) => work_or_narrowest(),
         _ => Venue::NARROWEST,
     }
 }
@@ -187,9 +196,19 @@ mod tests {
             Venue::Workbench
         );
         assert_eq!(v("task:t1", ThreadKind::Task, Work, None), Venue::Workbench);
+        // Personal tasks and actions are task-triggered runs: never the whole of self/.
         assert_eq!(
             v("act:x", ThreadKind::Action, Personal, None),
-            Venue::Client
+            Venue::NARROWEST
+        );
+        assert_eq!(
+            v("task:t1", ThreadKind::Task, Personal, None),
+            Venue::NARROWEST
+        );
+        // Only the owner's own DM mirror is a DM; someone else's DM is not.
+        assert_eq!(
+            v("feishu:dm:someone", ThreadKind::Feishu, Personal, None),
+            Venue::NARROWEST
         );
         assert_eq!(
             v("feishu:dm:owner", ThreadKind::Feishu, Personal, None),
