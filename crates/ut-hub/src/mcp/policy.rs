@@ -6,11 +6,15 @@
 //! - `self/`, birth info, and natal charts (`self.yaml`, `self/`, `VOICE.md`, `studies/`, `body/`,
 //!   `timeline*`, `birth*`):
 //!   - `Owner` in `Client` or `Dm` (`SelfScope::Full`): full read and write.
-//!   - `Owner` in `Group` or `Workbench` (`SelfScope::Item`): title, size and an explicit `ut_summary:`
-//!     field only (never a cut of the body; birth/profile files give title and size only);
-//!     whole-file reads (`self_profile`, private `memory_read`) and writes are refused.
+//!   - `Owner` in `Group` or `Workbench` (`SelfScope::Item`): title (file name), size and an
+//!     explicit `ut_summary:` field only (never a cut of the body; birth/profile files give title
+//!     and size only); whole-file reads (`self_profile`, private `memory_read`) and writes are
+//!     refused.
 //!   - `Job` / `System` (`SelfScope::Item`): cannot read or write whole `self/` files or profile
 //!     (baseline); only `self_list` at the same item level.
+//!   - Note (round 4 #7): non-`Full` callers (`Owner + Item`, `Job`, `System`) can still see file
+//!     and directory names under `self/` (path and basename), so owner-private file names should not
+//!     embed sensitive literals (such as birth dates, chart terms, or secret labels).
 //! - Messages, cross-lane progress and the waiting list: everything only for `SelfScope::Full`;
 //!   otherwise work domain / own lane (※ visibility model, review #1, #4).
 //!   - `Other` (`SelfScope::None`): no access to `self/`, memory, outbox, events, messages, waiting,
@@ -19,6 +23,8 @@
 //!   (`venue_for_lane` on the lane as it is then), and frozen in the token for the run's life: a
 //!   thread attached to a project mid-run keeps its issue-time venue until the next run. Accepted
 //!   (round 3); the next turn's token picks up the new lane.
+
+use std::borrow::Cow;
 
 use rusqlite::params;
 use ut_protocol::api::types::{OriginKind, SelfScope};
@@ -205,12 +211,17 @@ const PROTECTED_SEGMENTS: [&str; 16] = [
     "journal",
 ];
 
-/// Case-folds for comparisons. NFC first (round 3 #10): APFS/HFS+ treat composed and decomposed
-/// spellings as one name, so `café` and `cafe\u{301}` must compare equal. `ſ` (long s) folds to
-/// `s` there too, so `ſelf/` must not dodge `self/`.
+/// Case-folds for comparisons. NFC before *and* after lowercasing (round 3 #10, round 4 #5):
+/// APFS/HFS+ treat composed and decomposed spellings as one name, `ſ` (long s) folds to `s`, and
+/// `to_lowercase()` can yield combining sequences that have a precomposed lowercase NFC form.
 pub fn fold_path(s: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
-    s.nfc().collect::<String>().to_lowercase().replace('ſ', "s")
+    s.nfc()
+        .collect::<String>()
+        .to_lowercase()
+        .replace('ſ', "s")
+        .nfc()
+        .collect()
 }
 
 /// Normalizes a relative `agent-home` path. `None` for absolute paths, traversal (`..`), git
@@ -317,29 +328,41 @@ pub fn is_birth_profile_path(rel_path: &str) -> bool {
 pub const SCOPED_SUMMARY_KEY: &str = "ut_summary:";
 
 /// The "one or two sentences" a scoped run may see about an owner-private document: ONLY an
-/// explicit `ut_summary:` field the owner wrote (YAML top level, or Markdown front matter), capped to
-/// [`SUMMARY_MAX_CHARS`]. Never a cut of the body; `None` for birth/profile files (review #3).
+/// explicit top-level `ut_summary` string the owner wrote (YAML top level, or closed `---`…`---`
+/// Markdown front matter), parsed with `serde_yaml_ng` (strips trailing `#` comments) and capped
+/// to [`SUMMARY_MAX_CHARS`]. Never a cut of the body; `None` for birth/profile files (review #3,
+/// round 4 #5).
 pub fn scoped_summary(rel_path: &str, text: &str) -> Option<String> {
     if is_birth_profile_path(rel_path) {
         return None;
     }
     let folded = fold_path(rel_path);
     let is_yaml = folded.ends_with(".yaml") || folded.ends_with(".yml");
-    let header: Vec<&str> = if is_yaml {
-        text.lines().collect()
+    let yaml_src: Cow<'_, str> = if is_yaml {
+        Cow::Borrowed(text)
     } else {
         let mut lines = text.lines();
         if lines.next().map(str::trim) != Some("---") {
             return None;
         }
-        lines.take_while(|l| l.trim() != "---").collect()
+        let mut block = Vec::new();
+        let mut closed = false;
+        for line in lines {
+            if line.trim() == "---" {
+                closed = true;
+                break;
+            }
+            block.push(line);
+        }
+        if !closed {
+            return None;
+        }
+        Cow::Owned(block.join("\n"))
     };
-    let value = header.iter().find_map(|l| {
-        // Top level only: an indented key belongs to some nested mapping.
-        l.strip_prefix(SCOPED_SUMMARY_KEY).map(str::trim)
-    })?;
-    let value = value.trim_matches(|c| c == '"' || c == '\'').trim();
-    if value.is_empty() || value == "|" || value == ">" {
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&yaml_src).ok()?;
+    let key = serde_yaml_ng::Value::String(SCOPED_SUMMARY_KEY.trim_end_matches(':').to_owned());
+    let value = doc.as_mapping()?.get(&key)?.as_str()?.trim();
+    if value.is_empty() {
         return None;
     }
     let count = value.chars().count();

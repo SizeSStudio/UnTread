@@ -1286,13 +1286,46 @@ async fn confirm_outbound_accepts_only_the_current_version() {
     assert_eq!(superseded.len(), 1);
     assert_eq!(superseded[0].0, old[0].0);
 
-    // The owner approves the OLD card: nothing is recorded, sends still ask.
+    // The owner approves the OLD card: nothing is recorded, sends still ask, and the outcome points
+    // to the newer pending card so the approval handler can fill `superseded_by`.
     assert_eq!(
         confirm_with(&fx, "demo-bot", &old_hash).await,
-        ConfirmOutcome::Stale
+        ConfirmOutcome::Stale {
+            superseded_by: Some(pending[0].0.clone()),
+        }
     );
     let r = fx.call(&tok, "untread.send", send("demo-bot", "c")).await;
     assert_eq!(r.result["confirm_required"], json!(true), "{r:?}");
+
+    // Round 4 #6: if the file changes AGAIN before any new send happens, approving the stale card
+    // raises the fresh card on the spot and returns its id in `superseded_by`.
+    let pending_before = glance_cards(&fx, "pending").await;
+    assert_eq!(pending_before.len(), 1);
+    let mid_hash = pending_before[0].2["spec_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fx.sql(
+        "INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+         VALUES ('pj_demo', 'chat', 'Ops Room', 'chat_ref_ops', 0)",
+        Vec::new(),
+    )
+    .await;
+    let moved_again = moved.replace(
+        "    id: demo-bot\n    channel: { kind: feishu_chat, chat: All Hands }",
+        "    id: demo-bot\n    channel: { kind: feishu_chat, chat: Ops Room }",
+    );
+    set_project_file(&fx, &moved_again).await;
+    let outcome = confirm_with(&fx, "demo-bot", &mid_hash).await;
+    let fresh_pending = glance_cards(&fx, "pending").await;
+    assert_eq!(fresh_pending.len(), 1);
+    assert_eq!(fresh_pending[0].2["target_display"], json!("Ops Room"));
+    assert_eq!(
+        outcome,
+        ConfirmOutcome::Stale {
+            superseded_by: Some(fresh_pending[0].0.clone()),
+        }
+    );
 
     // The owner rejects the current card; the next send raises a fresh one (no permanent marker).
     fx.sql(
@@ -1315,6 +1348,293 @@ async fn confirm_outbound_accepts_only_the_current_version() {
     );
     let r = fx.call(&tok, "untread.send", send("demo-bot", "e")).await;
     assert_eq!(r.result["confirm_required"], json!(false), "{r:?}");
+
+    // Round 4 #6: when the entry no longer asks for a relaxation, `Stale { superseded_by: None }`.
+    let tightened = moved_again.replace(
+        "    id: demo-bot\n    channel: { kind: feishu_chat, chat: Ops Room }\n    confirm: false",
+        "    id: demo-bot\n    channel: { kind: feishu_chat, chat: Ops Room }\n    confirm: true",
+    );
+    set_project_file(&fx, &tightened).await;
+    assert_eq!(
+        confirm_with(&fx, "demo-bot", &cur).await,
+        ConfirmOutcome::Stale {
+            superseded_by: None,
+        }
+    );
+
+    // Round 4 #6: a StoreError propagates instead of being swallowed into `Stale`.
+    fx.sql("DROP TABLE projects", Vec::new()).await;
+    let err = fx
+        .store
+        .write(move |tx| {
+            confirm_outbound(
+                tx,
+                &ut_protocol::api::types::ProjectId("pj_demo".into()),
+                &ut_protocol::api::types::OutboundId("demo-bot".into()),
+                &cur,
+            )
+        })
+        .await;
+    assert!(err.is_err(), "expected StoreError, got {err:?}");
+}
+
+/// Round 4 #2 (reproduced): tightening an already-confirmed entry (`confirm: true`, `as: owner`,
+/// or deletion) clears `outbound_confirmed:<p>:<o>`, so flipping it back to `confirm: false` must
+/// ask again and raise a new 「看一眼」 card.
+#[tokio::test]
+async fn tightening_clears_old_confirmation_so_flipping_back_asks_again() {
+    let fx = TestFixture::new();
+    seed_project(&fx).await;
+    let tok = issue_in_demo_project(&fx, "r_tighten", OriginKind::Job).await;
+
+    // 1. Approve `demo-bot` (`confirm: false`) -> skips confirmation.
+    owner_confirms(&fx, "demo-bot").await;
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "a")).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(false));
+
+    // 2. Tighten to `confirm: true` -> sighting clears the old confirmation.
+    let tightened = DEMO_YAML.replace(
+        "    id: demo-bot\n    channel: { kind: feishu_chat, chat: Demo Group }\n    confirm: false",
+        "    id: demo-bot\n    channel: { kind: feishu_chat, chat: Demo Group }\n    confirm: true",
+    );
+    assert_ne!(tightened, DEMO_YAML);
+    set_project_file(&fx, &tightened).await;
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "b")).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(true));
+
+    // 3. Agent flips it back to `confirm: false` -> must ask and raise a new 「看一眼」 card.
+    set_project_file(&fx, DEMO_YAML).await;
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "c")).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(true));
+    let pending = glance_cards(&fx, "pending").await;
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].2["outbound_id"], json!("demo-bot"));
+    assert_eq!(pending[0].2["change"], json!("flipped"));
+
+    // 4. Approve again, then switch to `as: owner` -> sighting clears confirmation.
+    owner_confirms(&fx, "demo-bot").await;
+    let as_owner = DEMO_YAML.replace(
+        "  - as: bot\n    id: demo-bot\n    channel: { kind: feishu_chat, chat: Demo Group }\n    confirm: false",
+        "  - as: owner\n    id: demo-bot\n    channel: { kind: feishu_chat, chat: Demo Group }",
+    );
+    set_project_file(&fx, &as_owner).await;
+    let r = fx
+        .call(
+            &tok,
+            "untread.send",
+            json!({ "channel": "feishu_chat", "outbound_id": "demo-bot", "identity": "owner", "body": "d" }),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(true));
+
+    // Flipping back to `as: bot, confirm: false` must ask again.
+    set_project_file(&fx, DEMO_YAML).await;
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "e")).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(true));
+
+    // 5. Approve again, then delete the entry; project-file sync reconciliation clears it.
+    owner_confirms(&fx, "demo-bot").await;
+    let deleted = DEMO_YAML.replace(
+        "  - as: bot\n    id: demo-bot\n    channel: { kind: feishu_chat, chat: Demo Group }\n    confirm: false\n",
+        "",
+    );
+    set_project_file(&fx, &deleted).await;
+    fx.store
+        .write(|tx| {
+            outbound::reconcile_outbound_confirmations(
+                tx,
+                &ut_protocol::api::types::ProjectId("pj_demo".into()),
+            )
+        })
+        .await
+        .unwrap();
+    set_project_file(&fx, DEMO_YAML).await;
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "f")).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(true));
+}
+
+const GITLAB_YAML: &str = r#"
+version: 1
+name: Demo
+sources:
+  - kind: github
+    id: gh
+    repo: demo-org/demo
+  - kind: gitlab
+    id: gl
+    project: team/app
+outbound:
+  - as: bot
+    id: gh-bot
+    channel: { kind: github_comment, source: gh }
+    confirm: false
+  - as: bot
+    id: gl-bot
+    channel: { kind: gitlab_comment, source: gl }
+    confirm: false
+"#;
+
+/// Round 4 #3 (reproduced): GitLab `host` (normalized, default `gitlab.com`) enters the resolved
+/// destination, confirmation hash, and 「看一眼」 card; `github_comment` only accepts github
+/// sources and `gitlab_comment` only accepts gitlab sources.
+#[tokio::test]
+async fn gitlab_host_enters_destination_hash_and_card_and_sources_match_channel() {
+    let fx = TestFixture::new();
+    seed_project(&fx).await;
+    set_project_file(&fx, GITLAB_YAML).await;
+    let tok = issue_in_demo_project(&fx, "r_gl", OriginKind::Job).await;
+    let gl = |t: &str| json!({ "channel": "gitlab_comment", "outbound_id": "gl-bot", "target": t, "body": "c" });
+
+    // Unconfirmed send raises a glance card naming `gitlab.com/team/app`.
+    let r = fx
+        .call(&tok, "untread.send", gl("gitlab.com/team/app#5"))
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(true));
+    let cards = glance_cards(&fx, "pending").await;
+    assert_eq!(cards.len(), 1);
+    assert!(cards[0].1.contains("gitlab.com/team/app"), "{}", cards[0].1);
+    assert_eq!(cards[0].2["target_display"], json!("gitlab.com/team/app"));
+    assert_eq!(cards[0].2["target_ref"], json!("gitlab.com/team/app"));
+
+    // Confirm and verify host-qualified target passes unasked.
+    owner_confirms(&fx, "gl-bot").await;
+    let r = fx
+        .call(&tok, "untread.send", gl("gitlab.com/team/app#6"))
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(false));
+    let last = fx.outbox.recorded().pop().unwrap().0;
+    assert_eq!(
+        last.req.target,
+        OutboxTarget::Ref("gitlab.com/team/app#6".into())
+    );
+
+    // Equivalent spelling (`https://GitLab.COM/`) normalizes to the same host and stays confirmed.
+    let explicit_default = GITLAB_YAML.replace(
+        "  - kind: gitlab\n    id: gl\n    project: team/app",
+        "  - kind: gitlab\n    id: gl\n    host: https://GitLab.COM/\n    project: team/app",
+    );
+    set_project_file(&fx, &explicit_default).await;
+    let r = fx
+        .call(&tok, "untread.send", gl("gitlab.com/team/app#7"))
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(false));
+
+    // Changing `host` to a self-hosted instance invalidates confirmation even though `project` and
+    // the outbound entry text are unchanged.
+    let self_hosted = GITLAB_YAML.replace(
+        "  - kind: gitlab\n    id: gl\n    project: team/app",
+        "  - kind: gitlab\n    id: gl\n    host: GitLab.Internal.Example/\n    project: team/app",
+    );
+    set_project_file(&fx, &self_hosted).await;
+    let wrong_host = fx
+        .call(&tok, "untread.send", gl("gitlab.com/team/app#8"))
+        .await;
+    assert!(!wrong_host.ok, "old host must be rejected: {wrong_host:?}");
+    let r = fx
+        .call(
+            &tok,
+            "untread.send",
+            gl("gitlab.internal.example/team/app#8"),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(true));
+    let pending = glance_cards(&fx, "pending").await;
+    assert_eq!(pending.len(), 1);
+    assert!(
+        pending[0].1.contains("gitlab.internal.example/team/app"),
+        "{}",
+        pending[0].1
+    );
+    assert_eq!(
+        pending[0].2["target_ref"],
+        json!("gitlab.internal.example/team/app")
+    );
+
+    // Channel/source kind mismatch must be refused even if written directly into `config_json`.
+    let bad_json = serde_json::to_string(&ut_protocol::api::project::ProjectFile {
+        version: 1,
+        name: "Demo".into(),
+        slug: None,
+        dirs: vec![],
+        sources: vec![
+            ut_protocol::api::project::SourceSpec::Github {
+                id: ut_protocol::api::types::SourceId("gh".into()),
+                repo: "demo-org/demo".into(),
+                issues: None,
+                pulls: None,
+            },
+            ut_protocol::api::project::SourceSpec::Gitlab {
+                id: ut_protocol::api::types::SourceId("gl".into()),
+                host: None,
+                project: "team/app".into(),
+                issues: None,
+                merge_requests: None,
+            },
+        ],
+        patrol: None,
+        actions: vec![],
+        roles: None,
+        outbound: vec![
+            ut_protocol::api::project::OutboundSpec::Bot {
+                id: ut_protocol::api::types::OutboundId("gh-wrong".into()),
+                channel: ut_protocol::api::project::BotChannelSpec::GithubComment {
+                    source: ut_protocol::api::types::SourceId("gl".into()),
+                },
+                confirm: false,
+            },
+            ut_protocol::api::project::OutboundSpec::Bot {
+                id: ut_protocol::api::types::OutboundId("gl-wrong".into()),
+                channel: ut_protocol::api::project::BotChannelSpec::GitlabComment {
+                    source: ut_protocol::api::types::SourceId("gh".into()),
+                },
+                confirm: false,
+            },
+        ],
+    })
+    .unwrap();
+    fx.sql(
+        "UPDATE projects SET config_json = ?1 WHERE id = 'pj_demo'",
+        vec![bad_json.into()],
+    )
+    .await;
+    let r = fx
+        .call(
+            &tok,
+            "untread.send",
+            json!({ "channel": "github_comment", "outbound_id": "gh-wrong", "target": "team/app#1", "body": "c" }),
+        )
+        .await;
+    assert!(!r.ok, "{r:?}");
+    assert!(
+        r.result["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a github source")
+    );
+    let r = fx
+        .call(
+            &tok,
+            "untread.send",
+            json!({ "channel": "gitlab_comment", "outbound_id": "gl-wrong", "target": "demo-org/demo#1", "body": "c" }),
+        )
+        .await;
+    assert!(!r.ok, "{r:?}");
+    assert!(
+        r.result["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a gitlab source")
+    );
 }
 
 /// Round 3 #5: a comment target is one item, `<repo>#<number>`.
@@ -1645,12 +1965,14 @@ fn redaction_scrubs_bridge_tokens_api_keys_pems_and_registered_secrets() {
 
 #[test]
 fn private_paths_case_variants_and_scoped_summaries() {
-    // Round 3 #10: composed and decomposed spellings fold to the same name.
+    // Round 3 #10 + round 4 #5: composed and decomposed spellings fold to the same name,
+    // including sequences that recompose only after lowercasing (`Ϊ` + U+0301 -> `ΐ`).
     assert_eq!(
         fold_path("notes/Cafe\u{301}.md"),
         fold_path("notes/café.md")
     );
     assert_eq!(fold_path("Ç.md"), fold_path("c\u{327}.md"));
+    assert_eq!(fold_path("\u{03AA}\u{0301}.md"), fold_path("\u{0390}.md"));
     assert!(is_private_memory_path("self/habits.md"));
     assert!(is_private_memory_path("VOICE.md"));
     assert!(is_private_memory_path("config/self.yaml"));
@@ -1705,6 +2027,26 @@ fn private_paths_case_variants_and_scoped_summaries() {
     assert_eq!(
         scoped_summary("self/focus.md", md).as_deref(),
         Some("keeps priorities sharp")
+    );
+    // Round 4 #5: Markdown front matter must have a closing `---`, and YAML comments are stripped.
+    assert_eq!(
+        scoped_summary(
+            "self/focus.md",
+            "---\nut_summary: unclosed front matter\n# Body\n"
+        ),
+        None
+    );
+    assert_eq!(
+        scoped_summary(
+            "self/focus.md",
+            "---\nut_summary: keeps priorities sharp # secret note\n---\n"
+        )
+        .as_deref(),
+        Some("keeps priorities sharp")
+    );
+    assert_eq!(
+        scoped_summary("self/x.yaml", "ut_summary: [not, a, string]\n"),
+        None
     );
     assert_eq!(
         scoped_summary(

@@ -11,7 +11,7 @@ pub mod token;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub use outbound::{ConfirmOutcome, confirm_outbound};
+pub use outbound::{ConfirmOutcome, confirm_outbound, reconcile_outbound_confirmations};
 pub use outbox::{
     EnqueueOutboxRequest, EnqueueOutboxResult, IDEM_KEY_MAX_CHARS, OutboxPort, OutboxPortError,
     OutboxTarget, StubOutboxPort, StubRecord,

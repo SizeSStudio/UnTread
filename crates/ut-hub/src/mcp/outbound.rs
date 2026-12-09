@@ -12,8 +12,16 @@
 //!   so the file alone must not widen what they can send unasked ("不自行放宽权限").
 //! - ※ N5: a run without `SelfScope::Full` sends unasked only through its own lane's project.
 //! - Round 3: the confirmation covers the entry *and* what it resolves to (bound ref, `sources[]`
-//!   repo, recipients); [`confirm_outbound`] re-reads the file and accepts only the current hash;
-//!   the card is written by the hub from the resolved entry, one pending card per entry.
+//!   repo + normalized GitLab host, recipients); [`confirm_outbound`] re-reads the file and accepts
+//!   only the current hash; the card is written by the hub from the resolved entry, one pending
+//!   card per entry.
+//! - Round 4: tightening an entry (`confirm: true`, deleting it, or switching to `as: owner`) must
+//!   clear its old `outbound_confirmed:<p>:<o>` so a later edit back to `confirm: false` cannot
+//!   reuse the stale confirmation. [`record_sighting`] reconciles the project's confirmations in
+//!   the send's transaction, and the project-file sync MUST call
+//!   [`reconcile_outbound_confirmations`] in the same transaction whenever `projects.config_json`
+//!   is written so every confirmation that no longer matches the current file is dropped
+//!   immediately.
 //!
 //! For a registered outbound the target is the one the file names (resolved to an internal id via
 //! `project_bindings`); an agent-supplied `target` must name it. For an unregistered target the
@@ -23,6 +31,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde_json::json;
+use ut_protocol::api::policy::MAIN_LANE_ID;
 use ut_protocol::api::project::{
     BotChannelSpec, ChannelSpec, OutboundSpec, ProjectFile, SourceSpec,
 };
@@ -100,22 +109,51 @@ enum Registered {
     Repo(String),
 }
 
+/// Internal error distinguishing store failures (which must surface as [`StoreError`]) from
+/// invalid / unresolved project config entries (which turn into user-facing refusal or `Stale`).
+#[derive(Debug)]
+pub(crate) enum ResolveError {
+    Store(StoreError),
+    Invalid(String),
+}
+
+impl From<StoreError> for ResolveError {
+    fn from(e: StoreError) -> Self {
+        Self::Store(e)
+    }
+}
+
+impl From<rusqlite::Error> for ResolveError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Store(StoreError::from(e))
+    }
+}
+
+impl ResolveError {
+    fn into_message(self) -> String {
+        match self {
+            Self::Store(e) => format!("store: {e}"),
+            Self::Invalid(msg) => msg,
+        }
+    }
+}
+
 /// Resolves `spec` (of `project_id`'s `file`) to its destination and confirmation hash.
 fn load_entry(
     conn: &Connection,
     project_id: &ProjectId,
     file: &ProjectFile,
     spec: &OutboundSpec,
-) -> Result<Entry, String> {
+) -> Result<Entry, ResolveError> {
     let (identity, file_confirm, channel, registered) = match spec {
         OutboundSpec::Owner { channel, .. } => {
-            let (kind, reg) = owner_channel(channel, file)?;
+            let (kind, reg) = owner_channel(channel, file).map_err(ResolveError::Invalid)?;
             (Identity::Owner, true, kind, reg)
         }
         OutboundSpec::Bot {
             channel, confirm, ..
         } => {
-            let (kind, reg) = bot_channel(channel, file)?;
+            let (kind, reg) = bot_channel(channel, file).map_err(ResolveError::Invalid)?;
             (Identity::Bot, *confirm, kind, reg)
         }
     };
@@ -127,12 +165,11 @@ fn load_entry(
                     params![project_id.0, kind, display],
                     |r| r.get(0),
                 )
-                .optional()
-                .map_err(|e| format!("store: {e}"))?;
+                .optional()?;
             let target_ref = bound.ok_or_else(|| {
-                format!(
+                ResolveError::Invalid(format!(
                     "`{display}` is not bound to an internal id yet; resolve it in the client first"
-                )
+                ))
             })?;
             Destination {
                 kind,
@@ -197,7 +234,7 @@ pub(crate) fn resolve_target(
         .iter()
         .find(|o| outbound_spec_id(o) == &outbound_id)
         .ok_or("outbound_id not registered in ut-project.yaml")?;
-    let entry = load_entry(conn, &project_id, &file, spec)?;
+    let entry = load_entry(conn, &project_id, &file, spec).map_err(ResolveError::into_message)?;
 
     if entry.identity != identity {
         return Err(format!(
@@ -310,7 +347,7 @@ pub(crate) fn current_relaxation(
     conn: &Connection,
     project_id: &ProjectId,
     outbound_id: &OutboundId,
-) -> Result<Option<Relaxation>, String> {
+) -> Result<Option<Relaxation>, ResolveError> {
     let json: Option<String> = conn
         .query_row(
             "SELECT config_json FROM projects
@@ -318,12 +355,12 @@ pub(crate) fn current_relaxation(
             params![project_id.0],
             |r| r.get(0),
         )
-        .optional()
-        .map_err(|e| format!("store: {e}"))?;
+        .optional()?;
     let Some(json) = json else {
         return Ok(None);
     };
-    let file: ProjectFile = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+    let file: ProjectFile =
+        serde_json::from_str(&json).map_err(|e| ResolveError::Invalid(e.to_string()))?;
     let Some(spec) = file
         .outbound
         .iter()
@@ -345,31 +382,78 @@ pub(crate) fn current_relaxation(
 }
 
 /// What [`confirm_outbound`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmOutcome {
     /// Recorded: the entry with this hash now sends without asking.
     Confirmed,
     /// The file (or a binding / source it resolves through) changed since the card was raised, or
     /// no longer asks for a relaxation: nothing recorded. The approval handler marks the card
-    /// `superseded`; a newer card is pending or raised on the next send.
-    Stale,
+    /// `superseded`, recording `superseded_by` when a newer pending card exists.
+    Stale {
+        /// Id of the current pending 「看一眼」 card when the entry still asks for a relaxation
+        /// (raised now if none was pending yet); `None` when the entry was tightened, removed, or
+        /// no longer resolves.
+        superseded_by: Option<String>,
+    },
+}
+
+/// Finds the `origin_lane` of the glance card for `(project_id, outbound_id)` (preferring the
+/// matching `spec_hash`), falling back to `console:main` if no prior card exists.
+fn latest_glance_lane(
+    tx: &WriteTx<'_>,
+    project_id: &ProjectId,
+    outbound_id: &OutboundId,
+    spec_hash: &str,
+) -> Result<LaneId, StoreError> {
+    let lane: Option<String> = tx
+        .query_row(
+            "SELECT origin_lane FROM approvals
+             WHERE kind = 'glance'
+               AND json_valid(detail)
+               AND json_extract(detail, '$.what') = 'outbound_relaxation'
+               AND json_extract(detail, '$.project_id') = ?1
+               AND json_extract(detail, '$.outbound_id') = ?2
+             ORDER BY (json_extract(detail, '$.spec_hash') = ?3) DESC, created_at DESC, rowid DESC
+             LIMIT 1",
+            params![project_id.0, outbound_id.0, spec_hash],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(lane
+        .map(LaneId)
+        .unwrap_or_else(|| LaneId::from(MAIN_LANE_ID)))
 }
 
 /// Records the owner's confirmation of a relaxation, called by the approval handler when the owner
 /// approves its 「看一眼」 card with the card's `detail.spec_hash`. Never reachable from an agent
-/// tool. Round 3 #3: re-reads `ut-project.yaml` and re-resolves the destination in this same
-/// transaction, and records only a hash equal to what the entry is now — approving an old card
-/// after the agent edited the file confirms nothing.
+/// tool. Round 3 #3 / round 4 #6: re-reads `ut-project.yaml` and re-resolves the destination in
+/// this same transaction, propagates [`StoreError`] rather than swallowing it as `Stale`, and when
+/// the entry still asks for a relaxation under a newer hash, ensures a pending 「看一眼」 card
+/// exists for the current version and returns its id in [`ConfirmOutcome::Stale::superseded_by`].
 pub fn confirm_outbound(
     tx: &WriteTx<'_>,
     project_id: &ProjectId,
     outbound_id: &OutboundId,
     spec_hash: &str,
 ) -> Result<ConfirmOutcome, StoreError> {
-    // An entry that does not resolve (unbound name, missing source) has nothing to confirm.
-    let current = current_relaxation(tx, project_id, outbound_id).unwrap_or(None);
-    if current.as_ref().map(|r| r.spec_hash.as_str()) != Some(spec_hash) {
-        return Ok(ConfirmOutcome::Stale);
+    // An entry that does not resolve (unbound name, missing source) has nothing to confirm;
+    // SQLite / store errors propagate instead of turning into `Stale`.
+    let current = match current_relaxation(tx, project_id, outbound_id) {
+        Ok(r) => r,
+        Err(ResolveError::Store(e)) => return Err(e),
+        Err(ResolveError::Invalid(_)) => None,
+    };
+    let Some(r) = current else {
+        return Ok(ConfirmOutcome::Stale {
+            superseded_by: None,
+        });
+    };
+    if r.spec_hash != spec_hash {
+        let origin_lane = latest_glance_lane(tx, project_id, outbound_id, spec_hash)?;
+        let new_card = raise_relaxation_glance(tx, &origin_lane, &r)?;
+        return Ok(ConfirmOutcome::Stale {
+            superseded_by: Some(new_card),
+        });
     }
     tx.execute(
         "INSERT INTO kv(key, value_json, updated_at) VALUES (?1, ?2, ?3)
@@ -387,8 +471,88 @@ pub fn confirm_outbound(
     Ok(ConfirmOutcome::Confirmed)
 }
 
-/// After [`resolve_target`], in the send's transaction: remembers a strict bot entry and raises the
-/// 「看一眼」 card for an unconfirmed relaxation.
+/// Drops every stored `outbound_confirmed:<project_id>:*` that no longer matches a current
+/// `confirm: false` bot entry in `projects.config_json` (tightened to `confirm: true`, switched to
+/// `as: owner`, removed, rebound, or project archived). Also records `outbound_was_strict` when a
+/// previously confirmed entry was tightened to `confirm: true`.
+///
+/// Project-file sync MUST call this in the same transaction whenever `projects.config_json` is
+/// written, so an entry tightened by the owner cannot be silently re-enabled if an agent later
+/// flips it back to `confirm: false` (round 4 #2).
+pub fn reconcile_outbound_confirmations(
+    tx: &WriteTx<'_>,
+    project_id: &ProjectId,
+) -> Result<(), StoreError> {
+    let prefix = format!("outbound_confirmed:{}:", project_id.0);
+    // `:` (0x3A) + 1 = `;` (0x3B): exact range scan without SQL LIKE wildcard pitfalls.
+    let upper = format!("outbound_confirmed:{};", project_id.0);
+    let rows: Vec<(String, String)> = {
+        let mut stmt =
+            tx.prepare_cached("SELECT key, value_json FROM kv WHERE key >= ?1 AND key < ?2")?;
+        let mapped = stmt.query_map(params![prefix, upper], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        mapped.collect::<Result<_, _>>()?
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    let config_json: Option<String> = tx
+        .query_row(
+            "SELECT config_json FROM projects
+             WHERE id = ?1 AND archived_at IS NULL AND config_json IS NOT NULL",
+            params![project_id.0],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let file: Option<ProjectFile> = config_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<ProjectFile>(raw).ok());
+
+    for (key, value_json) in rows {
+        let Some(oid_str) = key.strip_prefix(&prefix) else {
+            continue;
+        };
+        let outbound_id = OutboundId(oid_str.to_owned());
+        let stored_hash = serde_json::from_str::<serde_json::Value>(&value_json)
+            .ok()
+            .and_then(|v| v["spec_hash"].as_str().map(str::to_owned));
+
+        let spec = file.as_ref().and_then(|f| {
+            f.outbound
+                .iter()
+                .find(|o| outbound_spec_id(o) == &outbound_id)
+        });
+        let (keep, tightened_bot) = match (file.as_ref(), spec) {
+            (Some(f), Some(s)) => match load_entry(tx, project_id, f, s) {
+                Ok(entry) => {
+                    let matches = entry.identity == Identity::Bot
+                        && !entry.file_confirm
+                        && stored_hash.as_deref() == Some(entry.hash.as_str());
+                    let tightened = entry.identity == Identity::Bot && entry.file_confirm;
+                    (matches, tightened)
+                }
+                Err(ResolveError::Store(e)) => return Err(e),
+                Err(ResolveError::Invalid(_)) => (false, false),
+            },
+            _ => (false, false),
+        };
+        if !keep {
+            tx.execute("DELETE FROM kv WHERE key = ?1", params![key])?;
+            if tightened_bot {
+                tx.execute(
+                    "INSERT OR IGNORE INTO kv(key, value_json, updated_at) VALUES (?1, '{}', ?2)",
+                    params![was_strict_key(project_id, &outbound_id), tx.now()],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// After [`resolve_target`], in the send's transaction: remembers a strict bot entry (clearing any
+/// stale confirmation for it), raises the 「看一眼」 card for an unconfirmed relaxation, and
+/// reconciles any other stale confirmations for the same project (tightened, deleted, or switched
+/// to `as: owner`).
 pub(crate) fn record_sighting(
     tx: &WriteTx<'_>,
     origin_lane: &LaneId,
@@ -399,9 +563,13 @@ pub(crate) fn record_sighting(
             "INSERT OR IGNORE INTO kv(key, value_json, updated_at) VALUES (?1, '{}', ?2)",
             params![was_strict_key(p, o), tx.now()],
         )?;
+        tx.execute("DELETE FROM kv WHERE key = ?1", params![confirm_key(p, o)])?;
     }
     if let Some(r) = &target.unconfirmed {
         raise_relaxation_glance(tx, origin_lane, r)?;
+    }
+    if let Some(project_id) = &target.project_id {
+        reconcile_outbound_confirmations(tx, project_id)?;
     }
     Ok(())
 }
@@ -625,11 +793,19 @@ fn owner_channel(c: &ChannelSpec, file: &ProjectFile) -> Result<(ChannelKind, Re
         ChannelSpec::Email { to, .. } => (ChannelKind::Email, Registered::Email(to.clone())),
         ChannelSpec::GithubComment { source } => (
             ChannelKind::GithubComment,
-            Registered::Repo(source_repo(file, source.0.as_str())?),
+            Registered::Repo(source_repo(
+                file,
+                ChannelKind::GithubComment,
+                source.0.as_str(),
+            )?),
         ),
         ChannelSpec::GitlabComment { source } => (
             ChannelKind::GitlabComment,
-            Registered::Repo(source_repo(file, source.0.as_str())?),
+            Registered::Repo(source_repo(
+                file,
+                ChannelKind::GitlabComment,
+                source.0.as_str(),
+            )?),
         ),
     })
 }
@@ -655,24 +831,66 @@ fn bot_channel(
         ),
         BotChannelSpec::GithubComment { source } => (
             ChannelKind::GithubComment,
-            Registered::Repo(source_repo(file, source.0.as_str())?),
+            Registered::Repo(source_repo(
+                file,
+                ChannelKind::GithubComment,
+                source.0.as_str(),
+            )?),
         ),
         BotChannelSpec::GitlabComment { source } => (
             ChannelKind::GitlabComment,
-            Registered::Repo(source_repo(file, source.0.as_str())?),
+            Registered::Repo(source_repo(
+                file,
+                ChannelKind::GitlabComment,
+                source.0.as_str(),
+            )?),
         ),
     })
 }
 
-fn source_repo(file: &ProjectFile, source: &str) -> Result<String, String> {
-    file.sources
-        .iter()
-        .find_map(|s| match s {
-            SourceSpec::Github { id, repo, .. } if id.0 == source => Some(repo.clone()),
-            SourceSpec::Gitlab { id, project, .. } if id.0 == source => Some(project.clone()),
-            _ => None,
-        })
-        .ok_or_else(|| format!("source `{source}` not found in ut-project.yaml"))
+/// Normalizes a GitLab `host` field (`None` / blank → `gitlab.com`; strips optional scheme,
+/// trailing slashes, and ASCII-lowercases). Included in the resolved destination, confirmation
+/// hash, and 「看一眼」 card so changing the host invalidates prior confirmation (round 4 #3).
+fn normalize_gitlab_host(host: Option<&str>) -> String {
+    let lower = host
+        .map(|h| h.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let no_scheme = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+        .unwrap_or(&lower);
+    let clean = no_scheme.trim_end_matches('/');
+    if clean.is_empty() {
+        "gitlab.com".to_owned()
+    } else {
+        clean.to_owned()
+    }
+}
+
+fn source_id(s: &SourceSpec) -> &str {
+    match s {
+        SourceSpec::Github { id, .. }
+        | SourceSpec::Gitlab { id, .. }
+        | SourceSpec::FeishuChat { id, .. }
+        | SourceSpec::EmailLabel { id, .. } => id.0.as_str(),
+    }
+}
+
+fn source_repo(file: &ProjectFile, channel: ChannelKind, source: &str) -> Result<String, String> {
+    let Some(spec) = file.sources.iter().find(|s| source_id(s) == source) else {
+        return Err(format!("source `{source}` not found in ut-project.yaml"));
+    };
+    match (channel, spec) {
+        (ChannelKind::GithubComment, SourceSpec::Github { repo, .. }) => Ok(repo.clone()),
+        (ChannelKind::GithubComment, _) => Err(format!("source `{source}` is not a github source")),
+        (ChannelKind::GitlabComment, SourceSpec::Gitlab { host, project, .. }) => {
+            let norm_host = normalize_gitlab_host(host.as_deref());
+            let proj = project.trim().trim_matches('/');
+            Ok(format!("{norm_host}/{proj}"))
+        }
+        (ChannelKind::GitlabComment, _) => Err(format!("source `{source}` is not a gitlab source")),
+        _ => Err(format!("channel `{channel:?}` does not use a repo source")),
+    }
 }
 
 fn identity_str(i: Identity) -> &'static str {
