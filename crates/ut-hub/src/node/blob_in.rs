@@ -23,14 +23,14 @@ use crate::api::blobs::MAX_BLOB_BYTES;
 type Slot = Arc<Mutex<Option<SpoolWriter>>>;
 
 /// In-progress uploads by node; dropped with the node's link. The map lock only guards the table.
-pub(super) type Spools = Arc<Mutex<HashMap<(DeviceId, BlobRef), Slot>>>;
+pub(crate) type Spools = Arc<Mutex<HashMap<(DeviceId, BlobRef), Slot>>>;
 
 /// Spools a crash left behind are older than this.
 const STALE: Duration = Duration::from_secs(24 * 3600);
 
 /// Uploads one node may have open at once (each holds a temp file and an fd). A node that keeps
 /// starting and abandoning uploads gets `next_offset: 0` past this instead of filling the disk.
-pub(super) const MAX_SPOOLS_PER_NODE: usize = 4;
+pub(crate) const MAX_SPOOLS_PER_NODE: usize = 4;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -57,7 +57,7 @@ fn digest_of(blob: &BlobRef) -> Option<[u8; 32]> {
 }
 
 /// One chunk; returns `(next_offset, complete)`. Blocking file I/O: call from `spawn_blocking`.
-pub(super) fn put(dir: &Path, spools: &Spools, node: &DeviceId, chunk: &BlobChunk) -> (u64, bool) {
+pub(crate) fn put(dir: &Path, spools: &Spools, node: &DeviceId, chunk: &BlobChunk) -> (u64, bool) {
     let Some(digest) = digest_of(&chunk.blob) else {
         return (0, false);
     };
@@ -123,7 +123,7 @@ pub(super) fn put(dir: &Path, spools: &Spools, node: &DeviceId, chunk: &BlobChun
 }
 
 /// Forget a node's half-done uploads (their temp files go with them).
-pub(super) fn forget_node(spools: &Spools, node: &DeviceId) {
+pub(crate) fn forget_node(spools: &Spools, node: &DeviceId) {
     lock(spools).retain(|(n, _), _| n != node);
 }
 

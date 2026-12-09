@@ -188,6 +188,9 @@ struct Inner {
     relay: AtomicU8,
     relay_detail: std::sync::Mutex<Option<String>>,
     auth_failures: devices::FailureLimiter,
+    /// Client uploads in progress, one spool per (device, blob) like node uploads (G3); a session's go
+    /// when it ends.
+    blob_spools: crate::node::blob_in::Spools,
 }
 
 impl std::fmt::Debug for Api {
@@ -243,6 +246,7 @@ impl ApiBuilder {
                 relay: AtomicU8::new(LinkState::Off as u8),
                 relay_detail: std::sync::Mutex::new(None),
                 auth_failures: devices::FailureLimiter::default(),
+                blob_spools: crate::node::blob_in::Spools::default(),
             }),
         }
     }
@@ -342,6 +346,10 @@ impl Api {
     pub fn kick(&self, device: &DeviceId) {
         let _ = self.inner.kicks.send(device.clone());
         self.inner.nodes.kick(device);
+    }
+
+    pub(crate) fn blob_spools(&self) -> &crate::node::blob_in::Spools {
+        &self.inner.blob_spools
     }
 
     pub(crate) fn subscribe_kicks(&self) -> broadcast::Receiver<DeviceId> {

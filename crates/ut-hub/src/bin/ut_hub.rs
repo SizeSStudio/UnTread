@@ -98,6 +98,8 @@ async fn main() -> ExitCode {
         opts,
     )
     .nodes(Arc::new(nodes.clone()))
+    // Outbox commands from clients (`OutboxRetry`) go through the outbox's own rules.
+    .hooks(Arc::new(ut_hub::outbox::OutboxHooks))
     .build();
     nodes.attach(api.clone());
 

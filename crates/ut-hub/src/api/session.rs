@@ -150,7 +150,11 @@ pub(crate) async fn run(api: Api, mut wire: Wire) {
         return;
     };
     match (role, hello) {
-        (DeviceRole::Client, _) => client(api, conn, device, kicks).await,
+        (DeviceRole::Client, _) => {
+            client(api.clone(), conn, device.clone(), kicks).await;
+            // Half-done uploads belong to the session (a relay resume keeps the session).
+            crate::node::blob_in::forget_node(api.blob_spools(), &device);
+        }
         (DeviceRole::Node, Hello::Node(hello)) => node(api, conn, device, *hello, kicks).await,
         (DeviceRole::Node, Hello::Client(_)) => {
             refuse(

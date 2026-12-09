@@ -64,6 +64,23 @@ struct Responder {
 }
 
 async fn responder(hub_kp: StaticKeypair, device_pub: String, scripts: Vec<Script>) -> Responder {
+    let key = device_pub.clone();
+    responder_with(
+        hub_kp,
+        Some(device_pub),
+        move |f| f.register_device_key(DeviceId::from(DEVICE), key),
+        scripts,
+    )
+    .await
+}
+
+/// [`responder`] with its own setup of the in-memory hub (devices, invites).
+async fn responder_with(
+    hub_kp: StaticKeypair,
+    device_pub: Option<String>,
+    setup: impl FnOnce(&mut FakeHub),
+    scripts: Vec<Script>,
+) -> Responder {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -73,7 +90,7 @@ async fn responder(hub_kp: StaticKeypair, device_pub: String, scripts: Vec<Scrip
     let fake = Arc::new(Mutex::new({
         let mut f = FakeHub::demo();
         f.hub_id = hub_id;
-        f.register_device_key(DeviceId::from(DEVICE), device_pub.clone());
+        setup(&mut f);
         f
     }));
     let (seen_c, conns_c) = (seen.clone(), connections.clone());
@@ -120,9 +137,10 @@ async fn responder(hub_kp: StaticKeypair, device_pub: String, scripts: Vec<Scrip
                     Script::Serve { .. } | Script::BreakBootstrap => {
                         if let ClientFrame::Auth(ref proof) = frame
                             && let Some(ref ch) = last_challenge
+                            && let Some(ref device_pub) = device_pub
                         {
                             // The proof must bind to *this* session's handshake hash.
-                            verify_auth_proof(&device_pub, chan.handshake_hash(), ch, proof)
+                            verify_auth_proof(device_pub, chan.handshake_hash(), ch, proof)
                                 .expect("AuthProof bound to the live handshake hash");
                         }
                         seen_c.lock().unwrap().push(frame.clone());
@@ -565,4 +583,127 @@ async fn undecodable_bootstrap_is_terminal_and_never_redials() {
     })
     .await
     .expect("bounded");
+}
+
+/// #378 (a): a saved paired hub is used at startup, live, never the demo; nothing saved = demo.
+#[test]
+fn startup_uses_the_saved_hub_live_and_the_demo_only_when_unpaired() {
+    use ut_client::app_state::DesktopAppState;
+    use ut_client::profile_store::PairedProfileStore;
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    let dir = tempfile::TempDir::new().expect("dir");
+    let store = PairedProfileStore::new(dir.path());
+    let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+
+    // Nothing paired: the in-memory demo.
+    let demo = DesktopAppState::startup_with(Some(store.clone()), Some(key_store.clone()));
+    assert!(demo.is_demo_mode);
+    drop(demo);
+
+    let hub_kp = StaticKeypair::generate().expect("hub key");
+    let hub_id = derive_hub_id(hub_kp.public_key());
+    let device = key_store.generate_and_store(&hub_id).expect("device key");
+    let r = rt.block_on(responder(
+        hub_kp.clone(),
+        device.public_key_base64(),
+        vec![Script::Serve { drop_after: None }],
+    ));
+    store
+        .save(&HubProfile {
+            hub_id: hub_id.clone(),
+            label: "saved".into(),
+            kind: HubProfileKind::LocalSelfHosted,
+            endpoint: HubEndpoint::Relay {
+                url: format!("ws://{}/v1/api", r.addr),
+                hub_static_pub: *hub_kp.public_key(),
+            },
+            device_id: Some(DeviceId::from(DEVICE)),
+        })
+        .expect("save");
+    let mut app = DesktopAppState::startup_with(Some(store), Some(key_store));
+    assert!(
+        !app.is_demo_mode,
+        "a paired desktop never starts in the demo"
+    );
+    assert!(app.reconnector.is_some());
+    assert_eq!(app.session.store.hub_id, hub_id);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !app.session.connection.state().is_connected() {
+        assert!(
+            Instant::now() < deadline,
+            "{:?}",
+            app.session.connection.state()
+        );
+        app.poll_events();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(*r.connections.lock().unwrap(), 1);
+}
+
+/// #378 (a): pairing over the live link saves the profile; the next start connects to it.
+#[test]
+fn live_pairing_saves_the_profile_and_the_next_start_connects() {
+    use ut_client::app_state::DesktopAppState;
+    use ut_client::profile_store::PairedProfileStore;
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    let dir = tempfile::TempDir::new().expect("dir");
+    let store = PairedProfileStore::new(dir.path());
+    let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+    let hub_kp = StaticKeypair::generate().expect("hub key");
+    let hub_id = derive_hub_id(hub_kp.public_key());
+    let secret = "live-invite-secret-01";
+    let r = rt.block_on(responder_with(
+        hub_kp.clone(),
+        None,
+        move |f| {
+            f.active_invites.insert(
+                secret.to_owned(),
+                ut_protocol::api::types::DeviceRole::Client,
+            );
+        },
+        vec![],
+    ));
+    let pub_b64 = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(hub_kp.public_key())
+    };
+    let mut link = url::Url::parse("untread://pair").expect("url");
+    link.query_pairs_mut()
+        .append_pair("hub", &hub_id.0)
+        .append_pair("relay", &format!("ws://{}/v1/api", r.addr))
+        .append_pair("pub", &pub_b64);
+    let link = format!("{link}#{secret}");
+
+    let mut app = DesktopAppState::startup_with(Some(store.clone()), Some(key_store.clone()));
+    assert!(app.is_demo_mode);
+    app.set_pairing_link_input(link);
+    assert!(app.submit_pairing_link(), "{:?}", app.notice);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !(!app.is_demo_mode && app.session.connection.state().is_connected()) {
+        assert!(
+            Instant::now() < deadline,
+            "notice {:?}, state {:?}",
+            app.notice,
+            app.session.connection.state()
+        );
+        app.poll_events();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let saved = store.load().expect("profile saved");
+    assert_eq!(saved.hub_id, hub_id);
+    drop(app);
+
+    // Restart: straight onto the saved hub.
+    let mut again = DesktopAppState::startup_with(Some(store), Some(key_store));
+    assert!(!again.is_demo_mode);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !again.session.connection.state().is_connected() {
+        assert!(
+            Instant::now() < deadline,
+            "{:?}",
+            again.session.connection.state()
+        );
+        again.poll_events();
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

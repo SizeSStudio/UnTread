@@ -262,6 +262,14 @@ pub struct DesktopAppState {
     pub open_threads: Vec<LaneId>,
     /// Drives the session over a live link (drops, refusals, redials); `None` in demo mode.
     pub reconnector: Option<crate::hub_link::Reconnector>,
+    /// Runs the live link's I/O (`None` in the pure demo and in tests that don't need it).
+    runtime: Option<std::sync::Arc<LiveRuntime>>,
+    /// Where the paired hub is remembered (#378); `None` = nothing is saved.
+    profile_store: Option<crate::profile_store::PairedProfileStore>,
+    /// The OS keychain for live hubs (#356); the demo keeps its in-memory store in `key_store`.
+    live_keys: Option<DeviceKeyStore>,
+    /// Pairing over the live link, in flight.
+    pairing: Option<crate::hub_link::PairingTask>,
     /// Whether the right-side Diff inspector is currently open on the thread screen.
     pub show_diff: bool,
     /// Currently selected file path inside the Diff inspector.
@@ -313,6 +321,40 @@ pub struct DesktopAppState {
     pending_actions: HashMap<ClientOpId, PendingWriteAction>,
     pending_save_syncs: BTreeMap<OutboxId, PendingSaveSync>,
     active_uploads: Vec<PendingMessageUpload>,
+}
+
+/// Live pairing over the network: invite exchange plus the hub's answer.
+const LIVE_PAIRING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The tokio runtime behind the live link. Shut down in the background on drop, so dropping the
+/// app state never blocks (or panics inside another runtime, as in async tests).
+pub struct LiveRuntime(Option<tokio::runtime::Runtime>);
+
+impl LiveRuntime {
+    fn new() -> Option<Self> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("ut-hub-link")
+            .enable_all()
+            .build()
+            .ok()
+            .map(|rt| Self(Some(rt)))
+    }
+
+    fn handle(&self) -> tokio::runtime::Handle {
+        self.0
+            .as_ref()
+            .map(|rt| rt.handle().clone())
+            .expect("runtime present until drop")
+    }
+}
+
+impl Drop for LiveRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
 }
 
 impl DesktopAppState {
@@ -374,6 +416,10 @@ impl DesktopAppState {
             active_lane: LaneId::from("console:main"),
             open_threads: Vec::new(),
             reconnector: None,
+            runtime: None,
+            profile_store: None,
+            live_keys: None,
+            pairing: None,
             show_diff: false,
             selected_diff_file: None,
             show_progress: false,
@@ -404,6 +450,112 @@ impl DesktopAppState {
         };
         app.hydrate_initial_views_from_session();
         app
+    }
+
+    /// Desktop startup (#378): the saved paired hub, connected live (keys from the OS keychain);
+    /// the in-memory demo only while nothing is paired.
+    pub fn startup() -> Self {
+        let store = crate::profile_store::PairedProfileStore::default_dir()
+            .map(crate::profile_store::PairedProfileStore::new);
+        Self::startup_with(store, DeviceKeyStore::open_native().ok())
+    }
+
+    /// [`Self::startup`] with an explicit profile dir and key store (tests use a mock keychain).
+    pub fn startup_with(
+        store: Option<crate::profile_store::PairedProfileStore>,
+        live_keys: Option<DeviceKeyStore>,
+    ) -> Self {
+        let mut app = Self::new_connected_demo_inner(None);
+        app.runtime = LiveRuntime::new().map(std::sync::Arc::new);
+        app.live_keys = live_keys;
+        let saved = store.as_ref().and_then(|s| s.load());
+        app.profile_store = store;
+        // A saved hub that can't be used keeps the demo, but says why (it is not "unpaired").
+        if let Some(profile) = saved
+            && let Err(e) = app.go_live(profile)
+        {
+            app.notice = Some(format!("已保存的主无法使用：{e}"));
+        }
+        app
+    }
+
+    /// Switches to the live link for `profile`: a session over a socketless transport whose
+    /// reconnector dials at once (offline at startup just means redialling with backoff).
+    fn go_live(&mut self, profile: crate::connection::HubProfile) -> Result<(), String> {
+        let rt = self.runtime.clone().ok_or("后台网络运行时没起来")?;
+        let keys = self.live_keys.clone().ok_or("系统钥匙串不可用")?;
+        let kp = keys
+            .load(&profile.hub_id)
+            .map_err(|e| format!("钥匙串里没有这台主的设备私钥（{e}），请重新配对"))?;
+        let device = profile
+            .device_id
+            .clone()
+            .ok_or("配对档案缺设备号，请重新配对")?;
+        if !matches!(
+            profile.endpoint,
+            crate::connection::HubEndpoint::Relay { .. }
+        ) {
+            return Err("配对档案没有中继地址和主公钥，请重新配对".to_owned());
+        }
+        let cache = self
+            .profile_store
+            .as_ref()
+            .map(|s| HubCacheStore::new(s.cache_dir()));
+        let mut session = ClientSession::new(
+            profile.clone(),
+            default_desktop_version(),
+            DesktopTransport::Offline,
+            cache.clone(),
+        );
+        session.set_challenge_signer(Box::new(move |ch, h| {
+            kp.sign_challenge(device.clone(), h, ch)
+                .map_err(|e| e.to_string())
+        }));
+        let mut rec = crate::hub_link::Reconnector::new(
+            rt.handle(),
+            profile.endpoint,
+            profile.hub_id,
+            crate::transport::TransportTimeouts::default(),
+        );
+        rec.dial_now();
+        self.cache_store = cache;
+        self.key_store = keys;
+        self.hub_endpoints.clear();
+        self.attach_live(session, rec);
+        Ok(())
+    }
+
+    /// `true` while a live pairing is in flight.
+    pub fn is_pairing(&self) -> bool {
+        self.pairing.is_some()
+    }
+
+    /// A finished live pairing: save the profile, go live on it.
+    fn take_pairing_result(&mut self) -> bool {
+        let Some(result) = self.pairing.as_ref().and_then(|t| t.try_take()) else {
+            return false;
+        };
+        self.pairing = None;
+        match result {
+            Ok(paired) => {
+                self.pairing_link_input.zeroize();
+                let saved = self.profile_store.as_ref().map(|s| s.save(&paired.profile));
+                let device = paired.device_id.clone();
+                match self.go_live(paired.profile) {
+                    Ok(()) => {
+                        self.notice = Some(match saved {
+                            Some(Err(e)) => format!(
+                                "配对成功（设备 {device}），但没能保存配对档案（{e}），下次启动要重新配对"
+                            ),
+                            _ => format!("配对成功（设备 {device}，私钥已存入系统钥匙串）"),
+                        });
+                    }
+                    Err(e) => self.notice = Some(format!("配对成功但连接失败：{e}")),
+                }
+            }
+            Err(e) => self.notice = Some(e.to_string()),
+        }
+        true
     }
 
     /// Registers a fictitious target hub endpoint URL for pairing / hub-switch flows.
@@ -580,7 +732,8 @@ impl DesktopAppState {
     /// Returns `true` if any frame, upload step, or write outcome was processed.
     pub fn poll_events(&mut self) -> bool {
         let mut chunk_budget = MAX_UPLOAD_CHUNKS_PER_POLL;
-        let mut progressed = self.advance_uploads(&mut chunk_budget);
+        let paired = self.take_pairing_result();
+        let mut progressed = self.advance_uploads(&mut chunk_budget) || paired;
         let frames = match &mut self.reconnector {
             // Live: a transport error is a drop (writes back to Pending, backoff, redial), not lost.
             Some(r) => match r.pump(&mut self.session) {
@@ -768,6 +921,31 @@ impl DesktopAppState {
             }
         };
         let target_url = invite.endpoint.url().to_owned();
+        // A real link (not one of the demo's in-memory hubs): pair over the live link off the UI
+        // thread; `poll_events` picks up the result, saves the profile and connects.
+        if !self.hub_endpoints.contains_key(&target_url)
+            && let (Some(rt), Some(keys)) = (self.runtime.clone(), self.live_keys.clone())
+        {
+            if self.pairing.is_some() {
+                self.notice = Some("正在配对，请稍候".to_owned());
+                return false;
+            }
+            let name = if self.pairing_device_name.trim().is_empty() {
+                "桌面设备".to_owned()
+            } else {
+                self.pairing_device_name.trim().to_owned()
+            };
+            self.pairing = Some(crate::hub_link::PairingTask::start(
+                &rt.handle(),
+                invite,
+                name,
+                std::env::consts::OS.to_owned(),
+                keys,
+                LIVE_PAIRING_TIMEOUT,
+            ));
+            self.notice = Some("正在配对…".to_owned());
+            return true;
+        }
         let Some(target_hub) = self.hub_endpoints.get(&target_url).cloned() else {
             self.notice = Some(format!(
                 "无法连接配对链接中的目标地址（未注册该演示端点）：{target_url}"

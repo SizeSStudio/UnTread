@@ -99,8 +99,10 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, cmd: Command) -> Reply {
         }
         let dir = api.opts().blobs_dir.clone();
         let seq = api.store().current_seq();
+        let spools = api.blob_spools().clone();
+        let device = ctx.device.clone();
         return match tokio::task::spawn_blocking(move || {
-            blobs::put_chunk(&dir, &sha256, offset, total, &data)
+            blobs::put_chunk(&dir, &spools, &device, &sha256, offset, total, &data)
         })
         .await
         {

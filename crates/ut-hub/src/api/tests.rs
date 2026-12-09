@@ -1228,23 +1228,44 @@ async fn replay_spanning_many_batches_arrives_whole_and_in_order() {
 #[tokio::test]
 async fn blob_chunks_check_overflow_and_resent_content() {
     let dir = TempDir::new().unwrap();
+    let spools = crate::node::blob_in::Spools::default();
     let data = vec![7u8; 10];
     let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&data));
-    let put = |off: u64, total: u64, body: &[u8]| {
-        super::blobs::put_chunk(dir.path(), &sha, off, total, &B64.encode(body))
+    let (a, b) = (DeviceId("dev_a".into()), DeviceId("dev_b".into()));
+    let put = |dev: &DeviceId, off: u64, total: u64, body: &[u8]| {
+        super::blobs::put_chunk(
+            dir.path(),
+            &spools,
+            dev,
+            &sha,
+            off,
+            total,
+            &B64.encode(body),
+        )
     };
     // offset + len overflowing u64 is rejected, not wrapped.
-    let e = put(u64::MAX - 1, 10, &data[..4]).unwrap_err();
+    let e = put(&a, u64::MAX - 1, 10, &data[..4]).unwrap_err();
     assert_eq!(e.code, ErrorCode::BadRequest);
-    assert!(!put(0, 10, &data[..4]).unwrap().1);
-    // A retry of the same chunk is fine; a different body at that offset is a conflict.
-    assert!(!put(0, 10, &data[..4]).unwrap().1);
-    let e = put(0, 10, &[9u8; 4]).unwrap_err();
+    assert!(!put(&a, 0, 10, &data[..4]).unwrap().1);
+    // A retry of the same chunk is fine.
+    assert!(!put(&a, 0, 10, &data[..4]).unwrap().1);
+    // Another device's upload of the same digest is its own spool: it can't continue a's.
+    let e = put(&b, 4, 10, &data[4..]).unwrap_err();
     assert_eq!(e.code, ErrorCode::Conflict);
-    assert!(put(4, 10, &data[4..]).unwrap().1);
+    assert!(put(&a, 4, 10, &data[4..]).unwrap().1);
+    // Stored: complete for anyone at once.
+    assert!(put(&b, 0, 10, &data[..4]).unwrap().1);
 
-    // Abandoned parts are swept.
-    let tmp = dir.path().join("tmp");
-    std::fs::write(tmp.join("old.part"), b"x").unwrap();
-    assert_eq!(super::blobs::sweep_stale(&tmp, Duration::ZERO), 1);
+    // A different body at an offset already written is a conflict (and drops that spool).
+    let other = vec![3u8; 10];
+    let sha2 = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&other));
+    let put2 = |off: u64, body: &[u8]| {
+        super::blobs::put_chunk(dir.path(), &spools, &a, &sha2, off, 10, &B64.encode(body))
+    };
+    assert!(!put2(0, &other[..4]).unwrap().1);
+    assert_eq!(put2(0, &[9u8; 4]).unwrap_err().code, ErrorCode::Conflict);
+    // The session ending drops its half-done uploads.
+    assert!(!put2(0, &other[..4]).unwrap().1);
+    crate::node::blob_in::forget_node(&spools, &a);
+    assert_eq!(put2(4, &other[4..]).unwrap_err().code, ErrorCode::Conflict);
 }
