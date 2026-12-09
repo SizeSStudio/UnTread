@@ -9,12 +9,15 @@ use crate::{Error, Result};
 /// that this binary can't verify is never published.
 ///
 /// Tests that run the real binary end to end (`deploy/v030/test/`) build it with `UT_DEPLOY_TEST_KEYS=<hex>` to bake a
-/// throwaway key instead. Compile time only: nothing at run time can change the keys, and the release workflow
-/// refuses to build with this variable set.
+/// throwaway key instead. Compile time only, and **debug builds only**: a release build always bakes the `.pub`
+/// file, whatever the environment (or a `.cargo/config.toml` `[env]`) says, so a test key can never reach a release.
+#[cfg(debug_assertions)]
 pub const BAKED: &str = match option_env!("UT_DEPLOY_TEST_KEYS") {
     Some(k) => k,
     None => include_str!("../../release-signing.pub"),
 };
+#[cfg(not(debug_assertions))]
+pub const BAKED: &str = include_str!("../../release-signing.pub");
 
 /// Two lines at most: the current key and, during a rotation, the next one (RELEASE.md「换钥」).
 pub const MAX_KEYS: usize = 2;

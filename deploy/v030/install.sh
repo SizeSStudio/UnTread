@@ -68,6 +68,8 @@ owner() { ls -ld "$1" | awk '{print $3}'; }
 STAGE=""; touched=0; finished=0; b=""
 on_exit() {
   local rc=$?
+  # A second Ctrl-C (or TERM/HUP) during the rollback must not leave TS half restored.
+  trap '' INT TERM HUP
   set +e
   if [ "$rc" != 0 ] && [ "$touched" = 1 ] && [ "$finished" = 0 ]; then
     echo "install.sh: failed after touching the TS install; putting it back from ${b#"$P"}" >&2
@@ -250,10 +252,12 @@ replace_ts() {
   done
   touched=1
   wait_ts_deployer
+  local stopped=""
   for u in $TS_UNITS; do
     if is_ts_unit "$u"; then
-      sc disable --now "$u" || true
+      sc disable --now "$u" || die "could not stop TS $u"
       mv "$P$UNITS/$u" "$b/units/$u"
+      stopped="$stopped $u"
     fi
   done
   if [ -f "$P$ETC/deploy.env" ] && ! ours "$P$ETC/deploy.env"; then mv "$P$ETC/deploy.env" "$b/deploy.env"; fi
@@ -261,11 +265,22 @@ replace_ts() {
   # The TS CLI's old name; v0.30 has no `sbot`.
   if [ -e "$P$BIN/sbot" ] || [ -L "$P$BIN/sbot" ]; then mv "$P$BIN/sbot" "$b/sbot"; fi
   sc daemon-reload
+  # §9.3.3 needs TS really stopped: nothing may write its data during the last sync, and a still-running TS hub
+  # would pass the later is-active check in place of ours.
+  if [ "$dry" != 1 ]; then
+    for u in $stopped; do
+      state=$(systemctl is-active "$u" 2>/dev/null || true)
+      case "$state" in
+        active|activating|deactivating|reloading) die "TS $u is still $state after disable --now" ;;
+      esac
+    done
+  fi
   say "TS units and files moved to ${b#"$P"} (the TS app and data dirs are not touched)"
   # §9.3.3: TS is stopped, so nothing writes its data any more: the last sync, then the same data check as before.
   if [ -n "$sync_cmd" ]; then
     say "last data sync: $sync_cmd"
-    sys bash -c "$sync_cmd" || die "--sync-cmd failed"
+    # Strict mode: a failing step in the middle (or in a pipe) fails the hook, not just its last command.
+    sys bash -euo pipefail -c "$sync_cmd" || die "--sync-cmd failed"
   fi
   [ "$dry" = 1 ] || check_config 1
   install_files

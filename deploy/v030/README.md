@@ -42,7 +42,7 @@
 
 `ut-deploy` 自己判断是不是 root：是就做全部 root 专属检查（release `root:root`、`state/` 0700、`/srv/ut` 里文件的属主）；不是（`install.sh --prefix` 演练）就跳过这些，反正它也动不了 root 的东西。
 
-测试：`cargo test -p ut-deploy`——`tests/deploy_rollback.rs` 在 `TempDir` 里用假二进制和假 systemd 跑「下载 → 验签 → 切换 → `hub up` 超时 → 回滚」，外加崩溃、起来又死、只是引用了 `hub up`、首版失败、回滚目标也起不来、切回失败、日志/还原失败、篡改、错钥、冒名 tag、换钥第二把、高水位、并发锁、清理、数据目录里的软链和硬链接、被中途打断、不是我们的 unit、磁盘不够、新 deployer 跑不起来。`tests/programs.rs` 用假 `systemctl`/`journalctl`/`curl` 跑生产用的 `Systemd` 和 `Https`。端到端（`deploy/v030/test/`，CI 的 `rust` job 跑）：`build-test-deployer.sh <dir>` 编一个**真** `ut-deploy`，编译期用 `UT_DEPLOY_TEST_KEYS` 烤入一次性公钥（只在编译期起作用，运行时改不了；发布 workflow 设了这个变量就拒绝构建）。`install.test.sh` 用它和假 `systemctl`/`journalctl`/`useradd`/`chown` 跑 `install.sh` 的真实路径（首版失败→修好→重试、已上线但起不来→重试、`--sync-cmd` 及其失败、钩子后数据不齐、等 TS deployer 超时、回滚某一步失败、篡改/错钥/两把钥）；`root.test.sh` 在 CI 里 `sudo` 跑，root 身份 + 真 deployer + 假 `systemctl`/`journalctl`/`curl`（生产用的 `Https`），全在临时目录：release 属主、root 专属目录校验、数据属主预检、`recover` 带快照还原（属主不变）、`stop`/`start` 失败、deployer 自己的锁、`install.sh` 等 TS deployer 的 `flock`（及超时）、`enable` 失败后回到 TS。
+测试：`cargo test -p ut-deploy`——`tests/deploy_rollback.rs` 在 `TempDir` 里用假二进制和假 systemd 跑「下载 → 验签 → 切换 → `hub up` 超时 → 回滚」，外加崩溃、起来又死、只是引用了 `hub up`、首版失败、回滚目标也起不来、切回失败、日志/还原失败、篡改、错钥、冒名 tag、换钥第二把、高水位、并发锁、清理、数据目录里的软链和硬链接、被中途打断、不是我们的 unit、磁盘不够、新 deployer 跑不起来。`tests/programs.rs` 用假 `systemctl`/`journalctl`/`curl` 跑生产用的 `Systemd` 和 `Https`。端到端（`deploy/v030/test/`，CI 的 `rust` job 跑）：`build-test-deployer.sh <dir>` 编一个**真** `ut-deploy`，编译期用 `UT_DEPLOY_TEST_KEYS` 烤入一次性公钥（只在编译期、且只在 debug 构建起作用；release 构建无论环境怎么设都烤 `release-signing.pub`，运行时也改不了）。`install.test.sh` 用它和假 `systemctl`/`journalctl`/`useradd`/`chown` 跑 `install.sh` 的真实路径（首版失败→修好→重试、已上线但起不来→重试、`--sync-cmd` 及其失败、钩子后数据不齐、等 TS deployer 超时、回滚某一步失败、篡改/错钥/两把钥）；`root.test.sh` 在 CI 里 `sudo` 跑，root 身份 + 真 deployer + 假 `systemctl`/`journalctl`/`curl`（生产用的 `Https`），全在临时目录：release 属主、root 专属目录校验、数据属主预检、`recover` 带快照还原（属主不变）、`stop`/`start` 失败、deployer 自己的锁、`install.sh` 等 TS deployer 的 `flock`（及超时）、`enable` 失败后回到 TS。
 
 ## 首次安装（干净的机器）
 ```sh
@@ -64,9 +64,9 @@ sudo bash <checkout>/deploy/v030/install.sh --from ~/ut-dl
 4. 中继：TS 的 `/etc/ut-relay/relay.yaml` 格式不同（`hub_pk`/`token_hash` → `hub_id`/`token_sha256`，见 S1 relay 包的 `crates/ut-relay/src/config.rs`），不能直接挪。新 hub 的 `hub_id` 由新 `hub.key` 派生、设备按新流程重新配对（§9.3.6），所以照新格式写一份 `/etc/ut/relay.yaml`（`root:ut-relay` 0640）。没写之前 `ut-relay` 不启，TS 的 `/etc/ut-relay/` 留着不动。
 5. **在 tmux 里**（等 TS 部署最多 25 分钟，ssh 断了不能半路停）跑 ※：
    ```sh
-   sudo bash deploy/v030/install.sh --from ~/ut-dl --replace-ts --sync-cmd 'rsync -a --delete <TS 的数据>/ /srv/ut/ && chown -R ut:ut /srv/ut'
+   sudo bash deploy/v030/install.sh --from ~/ut-dl --replace-ts --sync-cmd 'timeout 600 rsync -a <TS 的数据>/ /srv/ut/ && chown -R ut:ut /srv/ut'
    ```
-   `--sync-cmd` 是最后一次同步（第 3 步之后 TS 还在写的那部分），可以不给（那就只用第 3 步的拷贝）。它依次：
+   `--sync-cmd` 是最后一次同步（第 3 步之后 TS 还在写的那部分），可以不给（那就只用第 3 步的拷贝）。它在 `bash -euo pipefail` 下跑：中间任一步或管道里任一段失败都算失败。别用 `rsync --delete`：第二次切换时它会删掉新主自己写的 `ut.db`。建议包一层 `timeout`，钩子挂住时 TS 一直停着。它依次：
    - 拷贝、验签、全部预检（上面「首次安装」那些，外加第 3 步的数据检查）——**到这里线上什么都没动**；
    - 建备份目录 `/etc/ut/ts-backup-<时间>-XXXX`，**立刻打印它和回滚命令**（会话断了也知道去哪找）；记下每个 TS unit 是否 enabled；
    - `disable --now ut-deploy.timer`，然后**等**正在跑的 TS 部署结束（持 `/srv/data/ut-hub-app/.lock`、`ut-deploy.service` 不再是 `activating`，最多 25 分钟），不在半路杀掉它；
