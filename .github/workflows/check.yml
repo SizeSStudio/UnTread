@@ -78,3 +78,16 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --workspace
+
+  rust-windows:
+    # Verify Windows-only FFI (`ShellExecuteW`) and Windows platform bindings compile.
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check -p ut-client (Windows)
+        run: cargo check -p ut-client

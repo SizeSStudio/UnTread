@@ -1,0 +1,3318 @@
+//! In-memory `/api/v1` fake hub for `ut-client` tests and `ut-app` desktop/Headless development.
+//!
+//! Implements the exact `ut-protocol::api` wire contract (handshake, G5 hub_id verification,
+//! idempotent `client_op_id`, optimistic locking on `draft_version`, `outbox_preimage` hashing,
+//! streaming `Delta`/`Snapshot`, seat transitions) using strictly fictitious data.
+
+use std::collections::{BTreeMap, HashMap};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
+use sha2::{Digest, Sha256};
+use ut_protocol::api::policy;
+use ut_protocol::api::project::{ActionNodeKeyword, ActionNodeSel, NamedNode};
+use ut_protocol::api::roles::{AgentChoice, RoleBinding};
+use ut_protocol::api::stream::{Beat, Change, Delta, Durable, Snapshot};
+use ut_protocol::api::types::{
+    ActionId, AgentCapabilities, AgentId, AgentProbe, AgentSlot, AgentSpec, ApprovalId,
+    AuthChallenge, ClientOpId, CommitRange, Component, DeviceId, DeviceRole, Domain,
+    HandshakeRefusal, HubId, InputId, ItemId, LaneId, Origin, OriginKind, OutboxId, PairResult,
+    ProjectId, RefusalReason, ReviewId, RoleName, RunId, SecretToken, Seq, SourceId, TaskId, TsMs,
+    VersionReport, auth_transcript,
+};
+use ut_protocol::api::views::{
+    ActionView, ApprovalKind, ApprovalOption, ApprovalOptionKind, ApprovalStatus, ApprovalView,
+    ApprovalsPage, ChannelKind, ComponentState, ComponentStatus, DeliveryError, DeviceView,
+    DiffFileStat, DiffPayload, EntityKind, EntityRef, EntityView, ExecSegment, FileLocation,
+    HubInfo, HubStatus, Identity, ItemKind, ItemStatus, NodeView, OutboxMeta, OutboxPage,
+    OutboxStatus, OutboxView, PatrolStatus, PatrolView, Preflight, PreflightCheck, ProgressView,
+    ProjectConfigState, ProjectDirView, ProjectStatusPage, ProjectView, ReviewStatus,
+    ReviewVerdict, ReviewView, ReviewsPage, RolesView, RunView, SeatPhase, SeatTarget, SeatView,
+    SeatWait, SourceRead, SourceView, TargetView, TaskStatus, TaskView, TasksPage, ThreadKind,
+    ThreadStatus, ThreadView, ThreadsPage, TimelineItem, ToolCallView, WaitingKind, WaitingView,
+    WorkdirView,
+};
+use ut_protocol::api::{
+    ApiError, Bootstrap, ClientFrame, Command, Decision, ErrorCode, HubFrame, ItemsPage, Query,
+    QueryResult, Reply, Welcome, WriteAck, WriteResult,
+};
+use ut_protocol::{PROTOCOL_VERSION, STREAM_CHUNK_BYTES};
+
+/// Canonical 32-char lowercase hex hub_id used by [`FakeHub::demo()`] (fictitious test data).
+pub const DEMO_HUB_ID: &str = "0123456789abcdef0123456789abcdef";
+
+/// Fictitious 32-byte X25519 static public key embedded in [`FakeHub::demo()`] invite links.
+pub const DEMO_HUB_STATIC_PUB: [u8; 32] = [0x42u8; 32];
+
+/// Fictitious deterministic Ed25519 seed for the pre-paired `dev-desktop-main` demo device.
+pub const DEMO_DEVICE_SEED: [u8; 32] = [0x17u8; 32];
+
+/// Configured terminal outcome when [`FakeHub::step_outbox_delivery`] finishes sending an outbox item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboxDeliveryOutcome {
+    Sent,
+    Failed(String),
+    AwaitingAuth(String),
+    Unknown(String),
+}
+
+/// Default maximum attachment blob size accepted by [`FakeHub`] (16 MiB).
+pub const DEFAULT_FAKE_HUB_MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct FakeBlobUpload {
+    total: u64,
+    data: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+struct RecordedOp {
+    command_hash: String,
+    ack: WriteAck,
+}
+
+/// In-memory `/api/v1` hub implementation for offline development and end-to-end UI tests.
+#[derive(Debug, Clone)]
+pub struct FakeHub {
+    pub hub_id: HubId,
+    pub hub_static_pub: [u8; 32],
+    pub seq: Seq,
+    pub now_ms: TsMs,
+    pub projects: BTreeMap<ProjectId, ProjectView>,
+    pub status_pages: BTreeMap<ProjectId, ProjectStatusPage>,
+    pub threads: BTreeMap<LaneId, ThreadView>,
+    pub runs: BTreeMap<RunId, RunView>,
+    pub items_by_lane: BTreeMap<LaneId, Vec<TimelineItem>>,
+    pub diffs_by_lane: BTreeMap<LaneId, DiffPayload>,
+    pub progress_by_lane: BTreeMap<LaneId, ProgressView>,
+    pub approvals: BTreeMap<ApprovalId, ApprovalView>,
+    pub outbox: BTreeMap<OutboxId, OutboxView>,
+    pub tasks: BTreeMap<TaskId, TaskView>,
+    pub reviews: BTreeMap<ReviewId, ReviewView>,
+    pub waiting: BTreeMap<String, WaitingView>,
+    pub seat: SeatView,
+    pub devices: BTreeMap<DeviceId, DeviceView>,
+    pub nodes: BTreeMap<DeviceId, NodeView>,
+    pub roles: RolesView,
+    pub components: Vec<ComponentStatus>,
+    /// Valid one-time invite secrets (`secret -> role`).
+    pub active_invites: HashMap<String, DeviceRole>,
+    /// Revoked device ids rejected during auth.
+    pub revoked_devices: Vec<DeviceId>,
+    /// Registered Ed25519 base64 public keys per device (`AuthProof` signature verification).
+    pub device_public_keys: HashMap<DeviceId, String>,
+    /// Noise NK handshake hash bound into `auth_transcript` (zeroes for loopback/in-memory).
+    pub handshake_hash: [u8; 32],
+    /// Outstanding challenge issued on the latest `Hello` frame.
+    pending_challenge: Option<AuthChallenge>,
+    /// Optional delivery outcome overrides per outbox item (default: `Sent`).
+    pub outbox_delivery_outcomes: HashMap<OutboxId, OutboxDeliveryOutcome>,
+    /// Maximum single blob size accepted by `Command::BlobPut`.
+    pub max_blob_bytes: u64,
+    /// Completed content-addressed blobs keyed by 64-char lowercase hex sha256.
+    pub blobs: HashMap<String, Vec<u8>>,
+    /// In-progress chunked blob uploads keyed by expected sha256.
+    blob_uploads: HashMap<String, FakeBlobUpload>,
+    /// Event history emitted as durable frames (used for `Subscribe { after }` catch-up).
+    durable_log: Vec<Durable>,
+    /// Idempotency table per `client_op_id`.
+    client_ops: HashMap<ClientOpId, RecordedOp>,
+    next_id: u64,
+}
+
+impl FakeHub {
+    /// Creates a pre-populated fictitious hub modeled after `docs/tech/v030/ut-project.example.yaml`.
+    pub fn demo() -> Self {
+        let base_ts: TsMs = 1_765_000_000_000;
+        let hub_id = HubId::from(DEMO_HUB_ID);
+        let mac_node = DeviceId::from("node-mac-main");
+        let vps_node = DeviceId::from("node-vps-fallback");
+        let desktop_dev = DeviceId::from("dev-desktop-main");
+
+        let proj_harbor = ProjectId::from("proj-harbor-roster");
+        let proj_handbook = ProjectId::from("proj-ops-handbook");
+
+        let lane_main = LaneId::from("console:main");
+        let lane_harbor_sched = LaneId::from("th_harbor_sched");
+        let lane_harbor_api = LaneId::from("th_harbor_api");
+        let lane_handbook_sync = LaneId::from("th_handbook_sync");
+
+        let outbox_team = OutboxId::from("ob_harbor_team_1");
+        let outbox_vendor = OutboxId::from("ob_harbor_vendor_2");
+        let outbox_auth = OutboxId::from("ob_harbor_auth_3");
+        let outbox_unknown = OutboxId::from("ob_harbor_unknown_4");
+
+        let appr_send_owner = ApprovalId::from("ap_send_vendor");
+        let appr_send_bot = ApprovalId::from("ap_send_team");
+        let appr_ask = ApprovalId::from("ap_ask_shift");
+        let appr_review = ApprovalId::from("ap_review_fallback");
+        let review_id = ReviewId::from("rev_fallback_1");
+
+        let mut projects = BTreeMap::new();
+        projects.insert(
+            proj_harbor.clone(),
+            ProjectView {
+                id: proj_harbor.clone(),
+                name: "港口排班助手".to_owned(),
+                dirs: vec![
+                    ProjectDirView {
+                        path: "/workspace/harbor-roster".to_owned(),
+                        node: Some(mac_node.clone()),
+                    },
+                    ProjectDirView {
+                        path: "/workspace/harbor-roster-docs".to_owned(),
+                        node: Some(mac_node.clone()),
+                    },
+                ],
+                config: ProjectConfigState {
+                    path: Some("/workspace/harbor-roster/ut-project.yaml".to_owned()),
+                    hash: Some("sha256:harbor-v1".to_owned()),
+                    error: None,
+                },
+                patrol: PatrolView {
+                    status: PatrolStatus::Ok,
+                    last_at: Some(base_ts - 18 * 60_000),
+                    next_due_at: Some(base_ts + 102 * 60_000),
+                    summary: Some("2 个阻塞项待拍板；3 条催办草稿已入发件箱".to_owned()),
+                },
+                actions: vec![
+                    ActionView {
+                        id: ActionId::from("test"),
+                        title: "跑测试".to_owned(),
+                        node: ActionNodeSel::Keyword(ActionNodeKeyword::Seat),
+                        agent: false,
+                        confirm: false,
+                    },
+                    ActionView {
+                        id: ActionId::from("sync-docs"),
+                        title: "同步文档站".to_owned(),
+                        node: ActionNodeSel::Named(NamedNode {
+                            node: "build-box".to_owned(),
+                        }),
+                        agent: false,
+                        confirm: true,
+                    },
+                    ActionView {
+                        id: ActionId::from("nudge"),
+                        title: "生成催办".to_owned(),
+                        node: ActionNodeSel::Keyword(ActionNodeKeyword::Seat),
+                        agent: true,
+                        confirm: false,
+                    },
+                ],
+                sources: vec![
+                    SourceView {
+                        id: SourceId::from("gh"),
+                        kind: "github".to_owned(),
+                        display: "example-org/harbor-roster".to_owned(),
+                    },
+                    SourceView {
+                        id: SourceId::from("team"),
+                        kind: "feishu_chat".to_owned(),
+                        display: "排班助手项目群".to_owned(),
+                    },
+                    SourceView {
+                        id: SourceId::from("vendor-mail"),
+                        kind: "email_label".to_owned(),
+                        display: "Projects/Roster".to_owned(),
+                    },
+                ],
+                default_role: RoleName::Main,
+                outbox_pending: 3,
+            },
+        );
+        projects.insert(
+            proj_handbook.clone(),
+            ProjectView {
+                id: proj_handbook.clone(),
+                name: "巡检文档库".to_owned(),
+                dirs: vec![ProjectDirView {
+                    path: "/workspace/ops-handbook".to_owned(),
+                    node: Some(mac_node.clone()),
+                }],
+                config: ProjectConfigState {
+                    path: Some("/workspace/ops-handbook/ut-project.yaml".to_owned()),
+                    hash: Some("sha256:handbook-v1".to_owned()),
+                    error: None,
+                },
+                patrol: PatrolView {
+                    status: PatrolStatus::Ok,
+                    last_at: Some(base_ts - 45 * 60_000),
+                    next_due_at: Some(base_ts + 75 * 60_000),
+                    summary: Some("本周无卡点；1 份发布说明待校对".to_owned()),
+                },
+                actions: vec![ActionView {
+                    id: ActionId::from("rebuild-index"),
+                    title: "重建目录".to_owned(),
+                    node: ActionNodeSel::Keyword(ActionNodeKeyword::Any),
+                    agent: false,
+                    confirm: false,
+                }],
+                sources: vec![SourceView {
+                    id: SourceId::from("docs-gh"),
+                    kind: "github".to_owned(),
+                    display: "example-org/ops-handbook".to_owned(),
+                }],
+                default_role: RoleName::Main,
+                outbox_pending: 0,
+            },
+        );
+
+        let mut status_pages = BTreeMap::new();
+        status_pages.insert(
+            proj_harbor.clone(),
+            ProjectStatusPage {
+                project_id: proj_harbor.clone(),
+                generated_at: base_ts - 18 * 60_000,
+                markdown: concat!(
+                    "## 进展\n",
+                    "- 班次冲突检测补齐边界单测（来源：`gh#41`）。\n",
+                    "- 值班导出脚本已合并到 `main`（来源：`gh#39`）。\n\n",
+                    "## 卡点\n",
+                    "- **排班接口字段变更**：等供应商确认下周切换窗口（来源：`vendor-mail`）。\n",
+                    "- **夜班津贴口径**：项目群里两位负责人意见不一致（来源：`排班助手项目群`）。\n\n",
+                    "## 待拍板\n",
+                    "- 是否先发确认邮件给供应商联系人（发件箱 `ob_harbor_vendor_2`）。\n"
+                )
+                .to_owned(),
+                sources_read: vec![
+                    SourceRead {
+                        source: SourceId::from("gh"),
+                        display: "example-org/harbor-roster".to_owned(),
+                        items: 14,
+                        since: Some(base_ts - 86_400_000),
+                    },
+                    SourceRead {
+                        source: SourceId::from("team"),
+                        display: "排班助手项目群".to_owned(),
+                        items: 27,
+                        since: Some(base_ts - 86_400_000),
+                    },
+                    SourceRead {
+                        source: SourceId::from("vendor-mail"),
+                        display: "Projects/Roster".to_owned(),
+                        items: 4,
+                        since: Some(base_ts - 86_400_000),
+                    },
+                ],
+                agent: AgentSpec {
+                    agent: AgentId::from("agy"),
+                    model: None,
+                },
+            },
+        );
+        status_pages.insert(
+            proj_handbook.clone(),
+            ProjectStatusPage {
+                project_id: proj_handbook.clone(),
+                generated_at: base_ts - 45 * 60_000,
+                markdown: "## 进展\n- 巡检索引已更新（来源：`docs-gh#12`）。\n\n## 卡点\n- 无。\n"
+                    .to_owned(),
+                sources_read: vec![SourceRead {
+                    source: SourceId::from("docs-gh"),
+                    display: "example-org/ops-handbook".to_owned(),
+                    items: 5,
+                    since: Some(base_ts - 86_400_000),
+                }],
+                agent: AgentSpec {
+                    agent: AgentId::from("agy"),
+                    model: None,
+                },
+            },
+        );
+
+        let mut threads = BTreeMap::new();
+        threads.insert(
+            lane_main.clone(),
+            ThreadView {
+                id: lane_main.clone(),
+                kind: ThreadKind::Main,
+                domain: Domain::Personal,
+                title: Some("主对话".to_owned()),
+                project_id: None,
+                role: RoleName::Main,
+                agent_override: None,
+                status: ThreadStatus::Idle,
+                pinned: true,
+                created_at: base_ts - 86_400_000,
+                last_item_at: Some(base_ts - 300_000),
+                task_id: None,
+                workdir: None,
+                current_run: None,
+                queued_inputs: 0,
+            },
+        );
+        threads.insert(
+            lane_harbor_sched.clone(),
+            ThreadView {
+                id: lane_harbor_sched.clone(),
+                kind: ThreadKind::General,
+                domain: Domain::Work,
+                title: Some("修复夜班跨日排班冲突".to_owned()),
+                project_id: Some(proj_harbor.clone()),
+                role: RoleName::Main,
+                agent_override: None,
+                status: ThreadStatus::Waiting,
+                pinned: true,
+                created_at: base_ts - 7_200_000,
+                last_item_at: Some(base_ts - 120_000),
+                task_id: None,
+                workdir: Some(WorkdirView {
+                    node: Some(mac_node.clone()),
+                    path: "/workspace/harbor-roster".to_owned(),
+                    branch: Some("fix/overnight-shift".to_owned()),
+                    worktree: true,
+                }),
+                current_run: None,
+                queued_inputs: 0,
+            },
+        );
+        threads.insert(
+            lane_harbor_api.clone(),
+            ThreadView {
+                id: lane_harbor_api.clone(),
+                kind: ThreadKind::General,
+                domain: Domain::Work,
+                title: Some("对接供应商字段变更".to_owned()),
+                project_id: Some(proj_harbor.clone()),
+                role: RoleName::Main,
+                agent_override: Some(AgentSpec {
+                    agent: AgentId::from("claude-agent-acp"),
+                    model: None,
+                }),
+                status: ThreadStatus::Idle,
+                pinned: false,
+                created_at: base_ts - 5_400_000,
+                last_item_at: Some(base_ts - 600_000),
+                task_id: None,
+                workdir: Some(WorkdirView {
+                    node: Some(mac_node.clone()),
+                    path: "/workspace/harbor-roster".to_owned(),
+                    branch: Some("feat/vendor-schema-v2".to_owned()),
+                    worktree: true,
+                }),
+                current_run: None,
+                queued_inputs: 0,
+            },
+        );
+        threads.insert(
+            lane_handbook_sync.clone(),
+            ThreadView {
+                id: lane_handbook_sync.clone(),
+                kind: ThreadKind::General,
+                domain: Domain::Work,
+                title: Some("核对发布说明清单".to_owned()),
+                project_id: Some(proj_handbook.clone()),
+                role: RoleName::Main,
+                agent_override: None,
+                status: ThreadStatus::Idle,
+                pinned: false,
+                created_at: base_ts - 3_600_000,
+                last_item_at: Some(base_ts - 900_000),
+                task_id: None,
+                workdir: Some(WorkdirView {
+                    node: Some(mac_node.clone()),
+                    path: "/workspace/ops-handbook".to_owned(),
+                    branch: Some("main".to_owned()),
+                    worktree: false,
+                }),
+                current_run: None,
+                queued_inputs: 0,
+            },
+        );
+
+        let mut items_by_lane = BTreeMap::new();
+        items_by_lane.insert(
+            lane_main.clone(),
+            vec![
+                TimelineItem {
+                    id: ItemId::from("it_main_1"),
+                    lane: lane_main.clone(),
+                    run_id: None,
+                    kind: ItemKind::User,
+                    status: ItemStatus::Done,
+                    ts: base_ts - 400_000,
+                    ended_at: Some(base_ts - 400_000),
+                    author: None,
+                    text: Some("今天有哪些事在等我处理？".to_owned()),
+                    truncated: false,
+                    tool: None,
+                    origin: Some(Origin {
+                        kind: OriginKind::Owner,
+                        label: "desktop".to_owned(),
+                    }),
+                    input: Some(InputId::from("in_main_1")),
+                    attachments: Vec::new(),
+                },
+                TimelineItem {
+                    id: ItemId::from("it_main_2"),
+                    lane: lane_main.clone(),
+                    run_id: Some(RunId::from("run_main_1")),
+                    kind: ItemKind::Assistant,
+                    status: ItemStatus::Done,
+                    ts: base_ts - 300_000,
+                    ended_at: Some(base_ts - 295_000),
+                    author: Some(AgentSpec {
+                        agent: AgentId::from("agy"),
+                        model: None,
+                    }),
+                    text: Some(
+                        "当前共 5 项等你：\n1. 1 封以你名义发给供应商联系人的确认邮件待批。\n2. 1 条机器人发往排班助手项目群的进度催办待确认。\n3. 1 条授权过期外发待重试。\n4. 1 个夜班口径问题等你回复。\n5. 1 份兜底期代码复核结论待确认。".to_owned(),
+                    ),
+                    truncated: false,
+                    tool: None,
+                    origin: Some(Origin {
+                        kind: OriginKind::Owner,
+                        label: "desktop".to_owned(),
+                    }),
+                    input: None,
+                    attachments: Vec::new(),
+                },
+            ],
+        );
+
+        let sched_diff = DiffPayload {
+            files: vec![
+                DiffFileStat {
+                    path: "src/scheduler/overnight.rs".to_owned(),
+                    added: 14,
+                    removed: 4,
+                },
+                DiffFileStat {
+                    path: "tests/overnight_test.rs".to_owned(),
+                    added: 22,
+                    removed: 0,
+                },
+            ],
+            unified: Some(
+                concat!(
+                    "--- a/src/scheduler/overnight.rs\n",
+                    "+++ b/src/scheduler/overnight.rs\n",
+                    "@@ -12,6 +12,16 @@\n",
+                    " pub fn spans_midnight(start_min: u16, end_min: u16) -> bool {\n",
+                    "-    end_min < start_min\n",
+                    "+    end_min <= start_min\n",
+                    "+}\n",
+                    "+\n",
+                    "+pub fn overlap_minutes(a_start: u16, a_end: u16, b_start: u16, b_end: u16) -> u16 {\n",
+                    "+    let a_hi = if a_end <= a_start { a_end + 1440 } else { a_end };\n",
+                    "+    let b_hi = if b_end <= b_start { b_end + 1440 } else { b_end };\n",
+                    "+    a_hi.min(b_hi).saturating_sub(a_start.max(b_start))\n",
+                    " }\n"
+                )
+                .to_owned(),
+            ),
+            blob: None,
+        };
+
+        items_by_lane.insert(
+            lane_harbor_sched.clone(),
+            vec![
+                TimelineItem {
+                    id: ItemId::from("it_sched_1"),
+                    lane: lane_harbor_sched.clone(),
+                    run_id: None,
+                    kind: ItemKind::User,
+                    status: ItemStatus::Done,
+                    ts: base_ts - 260_000,
+                    ended_at: Some(base_ts - 260_000),
+                    author: None,
+                    text: Some("修掉 22:00-06:00 跨日班次和早班重叠的漏判，并生成报告。".to_owned()),
+                    truncated: false,
+                    tool: None,
+                    origin: Some(Origin {
+                        kind: OriginKind::Owner,
+                        label: "desktop".to_owned(),
+                    }),
+                    input: Some(InputId::from("in_sched_1")),
+                    attachments: Vec::new(),
+                },
+                TimelineItem {
+                    id: ItemId::from("it_sched_2"),
+                    lane: lane_harbor_sched.clone(),
+                    run_id: Some(RunId::from("run_sched_1")),
+                    kind: ItemKind::Tool,
+                    status: ItemStatus::Done,
+                    ts: base_ts - 200_000,
+                    ended_at: Some(base_ts - 190_000),
+                    author: Some(AgentSpec {
+                        agent: AgentId::from("agy"),
+                        model: None,
+                    }),
+                    text: None,
+                    truncated: false,
+                    tool: Some(ToolCallView {
+                        title: "编辑 src/scheduler/overnight.rs".to_owned(),
+                        kind: Some("edit".to_owned()),
+                        input_summary: Some("补齐跨日时间折算与重叠计算".to_owned()),
+                        output_summary: Some("已修改 2 个文件（+36 / -4）".to_owned()),
+                        locations: vec![FileLocation {
+                            path: "src/scheduler/overnight.rs".to_owned(),
+                            line: Some(15),
+                        }],
+                        diff: Some(sched_diff.clone()),
+                    }),
+                    origin: None,
+                    input: None,
+                    attachments: Vec::new(),
+                },
+                TimelineItem {
+                    id: ItemId::from("it_sched_3"),
+                    lane: lane_harbor_sched.clone(),
+                    run_id: Some(RunId::from("run_sched_1")),
+                    kind: ItemKind::Assistant,
+                    status: ItemStatus::Done,
+                    ts: base_ts - 120_000,
+                    ended_at: Some(base_ts - 118_000),
+                    author: Some(AgentSpec {
+                        agent: AgentId::from("agy"),
+                        model: None,
+                    }),
+                    text: Some(
+                        "已修复跨日重叠漏判，测试全部通过。明细导出见 `/workspace/harbor-roster/reports/shift-audit.html`（用系统浏览器打开）。".to_owned(),
+                    ),
+                    truncated: false,
+                    tool: None,
+                    origin: None,
+                    input: None,
+                    attachments: Vec::new(),
+                },
+            ],
+        );
+
+        items_by_lane.insert(
+            lane_harbor_api.clone(),
+            vec![TimelineItem {
+                id: ItemId::from("it_api_1"),
+                lane: lane_harbor_api.clone(),
+                run_id: Some(RunId::from("run_api_1")),
+                kind: ItemKind::Assistant,
+                status: ItemStatus::Done,
+                ts: base_ts - 600_000,
+                ended_at: Some(base_ts - 595_000),
+                author: Some(AgentSpec {
+                    agent: AgentId::from("claude-agent-acp"),
+                    model: None,
+                }),
+                text: Some("已完成供应商字段 v2 兼容适配草稿，等待确认切换窗口。".to_owned()),
+                truncated: false,
+                tool: None,
+                origin: None,
+                input: None,
+                attachments: Vec::new(),
+            }],
+        );
+
+        items_by_lane.insert(
+            lane_handbook_sync.clone(),
+            vec![TimelineItem {
+                id: ItemId::from("it_hb_1"),
+                lane: lane_handbook_sync.clone(),
+                run_id: Some(RunId::from("run_hb_1")),
+                kind: ItemKind::Assistant,
+                status: ItemStatus::Done,
+                ts: base_ts - 900_000,
+                ended_at: Some(base_ts - 895_000),
+                author: Some(AgentSpec {
+                    agent: AgentId::from("agy"),
+                    model: None,
+                }),
+                text: Some("已对照最新巡检日志核对 6 条发布说明，均与现状一致。".to_owned()),
+                truncated: false,
+                tool: None,
+                origin: None,
+                input: None,
+                attachments: Vec::new(),
+            }],
+        );
+
+        let mut diffs_by_lane = BTreeMap::new();
+        diffs_by_lane.insert(lane_harbor_sched.clone(), sched_diff);
+
+        let mut progress_by_lane = BTreeMap::new();
+        progress_by_lane.insert(
+            lane_harbor_sched.clone(),
+            ProgressView {
+                lane: lane_harbor_sched.clone(),
+                version: 2,
+                goal: "修复跨日夜班重叠漏判并补齐测试".to_owned(),
+                done: "更新 spans_midnight 与 overlap_minutes，新增 3 条边界单测".to_owned(),
+                next: "等待确认夜班津贴口径后提交 PR".to_owned(),
+                constraints: "不改动历史排班导出格式".to_owned(),
+                updated_at: base_ts - 120_000,
+                updated_by: Some(RunId::from("run_sched_1")),
+            },
+        );
+
+        let vendor_meta = OutboxMeta {
+            subject: Some("排班接口 v2 切换窗口确认".to_owned()),
+            cc: vec!["项目经理".to_owned()],
+            reply_to: None,
+        };
+        let vendor_body = "您好，下周三 14:00 切换排班接口 v2 字段是否可行？请确认回执。";
+        let vendor_hash = compute_outbox_hash(
+            Identity::Owner,
+            ChannelKind::Email,
+            "供应商联系人",
+            &vendor_meta,
+            vendor_body,
+        );
+
+        let team_body = "巡检同步：gh#41 跨日班次单测已过，夜班津贴口径请今天 18:00 前确认。";
+        let team_hash = compute_outbox_hash(
+            Identity::Bot,
+            ChannelKind::FeishuChat,
+            "排班助手项目群",
+            &OutboxMeta::default(),
+            team_body,
+        );
+
+        let auth_body = "已整理本周巡检差异，请查阅排班仓库最新状态页。";
+        let auth_hash = compute_outbox_hash(
+            Identity::Owner,
+            ChannelKind::FeishuDm,
+            "值班主管",
+            &OutboxMeta::default(),
+            auth_body,
+        );
+
+        let unknown_body = "测试环境同步完成，等待复查。";
+        let unknown_hash = compute_outbox_hash(
+            Identity::Bot,
+            ChannelKind::GithubComment,
+            "example-org/harbor-roster#41",
+            &OutboxMeta::default(),
+            unknown_body,
+        );
+
+        let mut outbox = BTreeMap::new();
+        outbox.insert(
+            outbox_vendor.clone(),
+            OutboxView {
+                id: outbox_vendor.clone(),
+                project_id: Some(proj_harbor.clone()),
+                origin_lane: lane_harbor_api.clone(),
+                origin: Origin {
+                    kind: OriginKind::Job,
+                    label: "patrol".to_owned(),
+                },
+                channel: ChannelKind::Email,
+                target: TargetView {
+                    display: "供应商联系人".to_owned(),
+                    detail: Some("ut@localhost".to_owned()),
+                },
+                identity: Identity::Owner,
+                text: vendor_body.to_owned(),
+                meta: vendor_meta,
+                draft_version: 1,
+                content_hash: vendor_hash,
+                status: OutboxStatus::QueuedUnsent,
+                confirm_required: true,
+                preflight: None,
+                approval_id: Some(appr_send_owner.clone()),
+                attempts: 0,
+                send_by: Some(base_ts + 7_200_000),
+                sent_at: None,
+                error: None,
+                created_at: base_ts - 900_000,
+                updated_at: base_ts - 900_000,
+            },
+        );
+        outbox.insert(
+            outbox_team.clone(),
+            OutboxView {
+                id: outbox_team.clone(),
+                project_id: Some(proj_harbor.clone()),
+                origin_lane: lane_harbor_sched.clone(),
+                origin: Origin {
+                    kind: OriginKind::Job,
+                    label: "patrol".to_owned(),
+                },
+                channel: ChannelKind::FeishuChat,
+                target: TargetView {
+                    display: "排班助手项目群".to_owned(),
+                    detail: None,
+                },
+                identity: Identity::Bot,
+                text: team_body.to_owned(),
+                meta: OutboxMeta::default(),
+                draft_version: 1,
+                content_hash: team_hash,
+                status: OutboxStatus::QueuedUnsent,
+                confirm_required: true,
+                preflight: None,
+                approval_id: Some(appr_send_bot.clone()),
+                attempts: 0,
+                send_by: None,
+                sent_at: None,
+                error: None,
+                created_at: base_ts - 600_000,
+                updated_at: base_ts - 600_000,
+            },
+        );
+        outbox.insert(
+            outbox_auth.clone(),
+            OutboxView {
+                id: outbox_auth.clone(),
+                project_id: Some(proj_harbor.clone()),
+                origin_lane: lane_harbor_sched.clone(),
+                origin: Origin {
+                    kind: OriginKind::Owner,
+                    label: "desktop".to_owned(),
+                },
+                channel: ChannelKind::FeishuDm,
+                target: TargetView {
+                    display: "值班主管".to_owned(),
+                    detail: None,
+                },
+                identity: Identity::Owner,
+                text: auth_body.to_owned(),
+                meta: OutboxMeta::default(),
+                draft_version: 1,
+                content_hash: auth_hash,
+                status: OutboxStatus::AwaitingAuth,
+                confirm_required: true,
+                preflight: None,
+                approval_id: None,
+                attempts: 1,
+                send_by: None,
+                sent_at: None,
+                error: Some(ut_protocol::api::views::DeliveryError {
+                    reason: "飞书 user 令牌已过期".to_owned(),
+                    action_hint: Some("settings:connectors".to_owned()),
+                }),
+                created_at: base_ts - 1_500_000,
+                updated_at: base_ts - 1_400_000,
+            },
+        );
+        outbox.insert(
+            outbox_unknown.clone(),
+            OutboxView {
+                id: outbox_unknown.clone(),
+                project_id: Some(proj_harbor.clone()),
+                origin_lane: lane_harbor_sched.clone(),
+                origin: Origin {
+                    kind: OriginKind::Job,
+                    label: "patrol".to_owned(),
+                },
+                channel: ChannelKind::GithubComment,
+                target: TargetView {
+                    display: "example-org/harbor-roster#41".to_owned(),
+                    detail: None,
+                },
+                identity: Identity::Bot,
+                text: unknown_body.to_owned(),
+                meta: OutboxMeta::default(),
+                draft_version: 1,
+                content_hash: unknown_hash,
+                status: OutboxStatus::Unknown,
+                confirm_required: false,
+                preflight: None,
+                approval_id: None,
+                attempts: 1,
+                send_by: None,
+                sent_at: None,
+                error: Some(ut_protocol::api::views::DeliveryError {
+                    reason: "请求超时，无法确认对方是否已收到；禁止自动重发".to_owned(),
+                    action_hint: None,
+                }),
+                created_at: base_ts - 2_000_000,
+                updated_at: base_ts - 1_900_000,
+            },
+        );
+
+        let mut approvals = BTreeMap::new();
+        approvals.insert(
+            appr_send_owner.clone(),
+            ApprovalView {
+                id: appr_send_owner.clone(),
+                kind: ApprovalKind::Send,
+                status: ApprovalStatus::Pending,
+                origin_lane: lane_harbor_api.clone(),
+                task_id: None,
+                outbox_id: Some(outbox_vendor.clone()),
+                identity: Some(Identity::Owner),
+                review_id: None,
+                forwarded: false,
+                draft_version: 1,
+                created_at: base_ts - 900_000,
+                expires_at: Some(base_ts + 7_200_000),
+                title: "以我名义发送邮件给 供应商联系人".to_owned(),
+                detail: vendor_body.to_owned(),
+                options: vec![
+                    ApprovalOption {
+                        id: "approve".to_owned(),
+                        label: "批准发送".to_owned(),
+                        kind: ApprovalOptionKind::Approve,
+                    },
+                    ApprovalOption {
+                        id: "reject".to_owned(),
+                        label: "拒绝".to_owned(),
+                        kind: ApprovalOptionKind::Reject,
+                    },
+                ],
+                decided_at: None,
+                decided_via: None,
+            },
+        );
+        approvals.insert(
+            appr_send_bot.clone(),
+            ApprovalView {
+                id: appr_send_bot.clone(),
+                kind: ApprovalKind::Send,
+                status: ApprovalStatus::Pending,
+                origin_lane: lane_harbor_sched.clone(),
+                task_id: None,
+                outbox_id: Some(outbox_team.clone()),
+                identity: Some(Identity::Bot),
+                review_id: None,
+                forwarded: false,
+                draft_version: 1,
+                created_at: base_ts - 600_000,
+                expires_at: None,
+                title: "以机器人名义发送至 排班助手项目群".to_owned(),
+                detail: team_body.to_owned(),
+                options: vec![
+                    ApprovalOption {
+                        id: "approve".to_owned(),
+                        label: "确认发送".to_owned(),
+                        kind: ApprovalOptionKind::Approve,
+                    },
+                    ApprovalOption {
+                        id: "reject".to_owned(),
+                        label: "拒绝".to_owned(),
+                        kind: ApprovalOptionKind::Reject,
+                    },
+                ],
+                decided_at: None,
+                decided_via: None,
+            },
+        );
+        approvals.insert(
+            appr_ask.clone(),
+            ApprovalView {
+                id: appr_ask.clone(),
+                kind: ApprovalKind::Ask,
+                status: ApprovalStatus::Pending,
+                origin_lane: lane_harbor_sched.clone(),
+                task_id: None,
+                outbox_id: None,
+                identity: None,
+                review_id: None,
+                forwarded: false,
+                draft_version: 1,
+                created_at: base_ts - 300_000,
+                expires_at: None,
+                title: "夜班跨日津贴按起算日还是结束日归属？".to_owned(),
+                detail: "22:00-06:00 跨日班次在统计月报时，请明确归属到起算日还是结束日。"
+                    .to_owned(),
+                options: vec![ApprovalOption {
+                    id: "reply".to_owned(),
+                    label: "回复".to_owned(),
+                    kind: ApprovalOptionKind::Reply,
+                }],
+                decided_at: None,
+                decided_via: None,
+            },
+        );
+        approvals.insert(
+            appr_review.clone(),
+            ApprovalView {
+                id: appr_review.clone(),
+                kind: ApprovalKind::Review,
+                status: ApprovalStatus::Pending,
+                origin_lane: lane_harbor_api.clone(),
+                task_id: None,
+                outbox_id: None,
+                identity: None,
+                review_id: Some(review_id.clone()),
+                forwarded: false,
+                draft_version: 1,
+                created_at: base_ts - 200_000,
+                expires_at: None,
+                title: "兜底复核结论：harbor-roster（a1b2c3..d4e5f6）".to_owned(),
+                detail:
+                    "agy 只读复核 Claude Code 兜底期改动：1 处边界提醒，详见 src/vendor.rs:48。"
+                        .to_owned(),
+                options: vec![ApprovalOption {
+                    id: "ack".to_owned(),
+                    label: "知道了".to_owned(),
+                    kind: ApprovalOptionKind::Ack,
+                }],
+                decided_at: None,
+                decided_via: None,
+            },
+        );
+
+        let mut reviews = BTreeMap::new();
+        reviews.insert(
+            review_id.clone(),
+            ReviewView {
+                id: review_id.clone(),
+                handoff_id: ut_protocol::api::types::HandoffId::from("ho_1"),
+                lane: lane_harbor_api.clone(),
+                range: CommitRange {
+                    repo: "example-org/harbor-roster".to_owned(),
+                    branch: Some("feat/vendor-schema-v2".to_owned()),
+                    base: Some("a1b2c3d".to_owned()),
+                    head: Some("d4e5f6a".to_owned()),
+                },
+                status: ReviewStatus::Done,
+                verdict: Some(ReviewVerdict::Issues),
+                findings: Some(
+                    "- `src/vendor.rs:48`：空字符串字段未按缺失值回退，建议补单测。".to_owned(),
+                ),
+                task_id: None,
+                created_at: base_ts - 210_000,
+            },
+        );
+
+        let mut tasks = BTreeMap::new();
+        tasks.insert(
+            TaskId::from("t1"),
+            TaskView {
+                id: TaskId::from("t1"),
+                lane: lane_harbor_api.clone(),
+                origin_lane: Some(lane_main.clone()),
+                goal: "适配供应商字段 v2 并补齐单测".to_owned(),
+                status: TaskStatus::Done,
+                attempt: 1,
+                node: Some(vps_node.clone()),
+                agent: AgentSpec {
+                    agent: AgentId::from("claude-agent-acp"),
+                    model: None,
+                },
+                workdir: Some(WorkdirView {
+                    node: Some(vps_node.clone()),
+                    path: "/workspace/harbor-roster".to_owned(),
+                    branch: Some("feat/vendor-schema-v2".to_owned()),
+                    worktree: true,
+                }),
+                segments: vec![ExecSegment {
+                    agent: AgentSpec {
+                        agent: AgentId::from("claude-agent-acp"),
+                        model: None,
+                    },
+                    node: vps_node.clone(),
+                    slot: AgentSlot::Fallback,
+                    epoch: Some(2),
+                    attempt: 1,
+                    range: Some(CommitRange {
+                        repo: "example-org/harbor-roster".to_owned(),
+                        branch: Some("feat/vendor-schema-v2".to_owned()),
+                        base: Some("a1b2c3d".to_owned()),
+                        head: Some("d4e5f6a".to_owned()),
+                    }),
+                    started_at: base_ts - 1_200_000,
+                    ended_at: Some(base_ts - 600_000),
+                }],
+                review_id: Some(review_id.clone()),
+                created_at: base_ts - 1_200_000,
+                ended_at: Some(base_ts - 600_000),
+                result_summary: Some("已提交 2 个 commit，复核有 1 条边界提醒".to_owned()),
+            },
+        );
+
+        let mut devices = BTreeMap::new();
+        devices.insert(
+            desktop_dev.clone(),
+            DeviceView {
+                id: desktop_dev.clone(),
+                name: "我的 MacBook 桌面端".to_owned(),
+                platform: "macos".to_owned(),
+                role: DeviceRole::Client,
+                created_at: base_ts - 86_400_000,
+                last_seen: Some(base_ts),
+                ip_masked: Some("127.0.0.1".to_owned()),
+                versions: vec![VersionReport {
+                    component: Component::Desktop,
+                    version: "0.30.0".to_owned(),
+                    commit: "dev-local".to_owned(),
+                    build_seq: None,
+                    built_at: None,
+                    target: Some("aarch64-apple-darwin".to_owned()),
+                    externals: Vec::new(),
+                }],
+            },
+        );
+        devices.insert(
+            mac_node.clone(),
+            DeviceView {
+                id: mac_node.clone(),
+                name: "Mac 节点".to_owned(),
+                platform: "macos".to_owned(),
+                role: DeviceRole::Node,
+                created_at: base_ts - 86_400_000,
+                last_seen: Some(base_ts - 2_000),
+                ip_masked: Some("10.0.0.*".to_owned()),
+                versions: Vec::new(),
+            },
+        );
+        devices.insert(
+            vps_node.clone(),
+            DeviceView {
+                id: vps_node.clone(),
+                name: "VPS 兜底节点".to_owned(),
+                platform: "linux".to_owned(),
+                role: DeviceRole::Node,
+                created_at: base_ts - 86_400_000,
+                last_seen: Some(base_ts - 4_000),
+                ip_masked: Some("127.0.0.1".to_owned()),
+                versions: Vec::new(),
+            },
+        );
+
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            mac_node.clone(),
+            NodeView {
+                device_id: mac_node.clone(),
+                name: "Mac 节点".to_owned(),
+                online: true,
+                seat_rank: Some(0),
+                agents: vec![
+                    AgentProbe {
+                        agent: AgentId::from("agy"),
+                        version: Some("1.5.25".to_owned()),
+                        ready: true,
+                        capabilities: AgentCapabilities {
+                            interject: true,
+                            resume: true,
+                            compact: false,
+                            permission_request: true,
+                            ask: true,
+                            headless: true,
+                        },
+                        reason: None,
+                    },
+                    AgentProbe {
+                        agent: AgentId::from("claude-agent-acp"),
+                        version: Some("0.115.1".to_owned()),
+                        ready: true,
+                        capabilities: AgentCapabilities {
+                            interject: true,
+                            resume: true,
+                            compact: false,
+                            permission_request: false,
+                            ask: true,
+                            headless: true,
+                        },
+                        reason: None,
+                    },
+                ],
+                running_sessions: 1,
+                max_parallel: Some(4),
+                last_heartbeat: Some(base_ts - 2_000),
+            },
+        );
+        nodes.insert(
+            vps_node.clone(),
+            NodeView {
+                device_id: vps_node.clone(),
+                name: "VPS 兜底节点".to_owned(),
+                online: true,
+                seat_rank: Some(1),
+                agents: vec![AgentProbe {
+                    agent: AgentId::from("claude-agent-acp"),
+                    version: Some("0.115.1".to_owned()),
+                    ready: true,
+                    capabilities: AgentCapabilities {
+                        interject: true,
+                        resume: true,
+                        compact: false,
+                        permission_request: false,
+                        ask: true,
+                        headless: true,
+                    },
+                    reason: None,
+                }],
+                running_sessions: 0,
+                max_parallel: Some(2),
+                last_heartbeat: Some(base_ts - 4_000),
+            },
+        );
+
+        let seat = SeatView {
+            epoch: 3,
+            phase: SeatPhase::Active,
+            holder: Some(mac_node.clone()),
+            holder_name: Some("Mac 节点".to_owned()),
+            on_preferred: true,
+            slot: AgentSlot::Primary,
+            agent: AgentSpec {
+                agent: AgentId::from("agy"),
+                model: None,
+            },
+            since: base_ts - 1_800_000,
+            target: None,
+            last_handoff: Some(ut_protocol::api::types::HandoffId::from("ho_1")),
+            waiting_on_preferred: Vec::new(),
+            blocked_on: Vec::new(),
+        };
+
+        let mut role_map = BTreeMap::new();
+        role_map.insert(
+            RoleName::Main,
+            RoleBinding {
+                agent: AgentChoice::Fixed(AgentId::from("agy")),
+                model: None,
+                node: None,
+                note: Some("默认主席位".to_owned()),
+            },
+        );
+        role_map.insert(
+            RoleName::Fallback,
+            RoleBinding {
+                agent: AgentChoice::Fixed(AgentId::from("claude-agent-acp")),
+                model: None,
+                node: None,
+                note: Some("兜底席位".to_owned()),
+            },
+        );
+        role_map.insert(
+            RoleName::Patrol,
+            RoleBinding {
+                agent: AgentChoice::Fixed(AgentId::from("agy")),
+                model: None,
+                node: None,
+                note: Some("只读巡检".to_owned()),
+            },
+        );
+
+        let roles = RolesView {
+            snapshot_id: "roles-v1".to_owned(),
+            hash: "sha256:roles-demo".to_owned(),
+            loaded_at: base_ts - 86_400_000,
+            roles: role_map,
+            errors: Vec::new(),
+        };
+
+        let components = vec![
+            ComponentStatus {
+                name: "ut-hub".to_owned(),
+                state: ComponentState::Ok,
+                detail: Some("假主内存模式".to_owned()),
+                version: Some("0.30.0".to_owned()),
+            },
+            ComponentStatus {
+                name: "agy".to_owned(),
+                state: ComponentState::Ok,
+                detail: Some("探针通过".to_owned()),
+                version: Some("1.5.25".to_owned()),
+            },
+            ComponentStatus {
+                name: "claude-agent-acp".to_owned(),
+                state: ComponentState::Ok,
+                detail: Some("探针通过".to_owned()),
+                version: Some("0.115.1".to_owned()),
+            },
+            ComponentStatus {
+                name: "feishu-user".to_owned(),
+                state: ComponentState::Degraded,
+                detail: Some("令牌过期，1 条外发等待授权".to_owned()),
+                version: Some("lark-cli".to_owned()),
+            },
+        ];
+
+        let mut active_invites = HashMap::new();
+        active_invites.insert("demo-invite-secret-01".to_owned(), DeviceRole::Client);
+
+        let demo_pub = BASE64.encode(
+            SigningKey::from_bytes(&DEMO_DEVICE_SEED)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let mut device_public_keys = HashMap::new();
+        device_public_keys.insert(desktop_dev, demo_pub);
+
+        let mut hub = Self {
+            hub_id,
+            hub_static_pub: DEMO_HUB_STATIC_PUB,
+            seq: 10,
+            now_ms: base_ts,
+            projects,
+            status_pages,
+            threads,
+            runs: BTreeMap::new(),
+            items_by_lane,
+            diffs_by_lane,
+            progress_by_lane,
+            approvals,
+            outbox,
+            tasks,
+            reviews,
+            waiting: BTreeMap::new(),
+            seat,
+            devices,
+            nodes,
+            roles,
+            components,
+            active_invites,
+            revoked_devices: Vec::new(),
+            device_public_keys,
+            handshake_hash: [0u8; 32],
+            pending_challenge: None,
+            outbox_delivery_outcomes: HashMap::new(),
+            max_blob_bytes: DEFAULT_FAKE_HUB_MAX_BLOB_BYTES,
+            blobs: HashMap::new(),
+            blob_uploads: HashMap::new(),
+            durable_log: Vec::new(),
+            client_ops: HashMap::new(),
+            next_id: 100,
+        };
+        hub.rebuild_waiting();
+        hub
+    }
+
+    /// Registers a device's base64-encoded 32-byte Ed25519 public key for `AuthProof` verification.
+    pub fn register_device_key(&mut self, device_id: DeviceId, public_key_b64: String) {
+        self.device_public_keys.insert(device_id, public_key_b64);
+    }
+
+    /// Sets the channel binding Noise handshake hash expected during `AuthProof` verification.
+    pub fn set_handshake_hash(&mut self, hash: [u8; 32]) {
+        self.handshake_hash = hash;
+    }
+
+    /// Configures the delivery outcome for `outbox_id` when [`Self::step_outbox_delivery`] finishes.
+    pub fn set_outbox_delivery_outcome(
+        &mut self,
+        outbox_id: OutboxId,
+        outcome: OutboxDeliveryOutcome,
+    ) {
+        self.outbox_delivery_outcomes.insert(outbox_id, outcome);
+    }
+
+    /// Advances an outbox item by one delivery stage:
+    /// `Approved -> Sending`, then `Sending -> Sent | Failed | AwaitingAuth | Unknown`.
+    pub fn step_outbox_delivery(&mut self, outbox_id: &OutboxId) -> Vec<HubFrame> {
+        let Some(ob) = self.outbox.get_mut(outbox_id) else {
+            return Vec::new();
+        };
+        let ts = self.now_ms + 1_000;
+        let next_state = match ob.status {
+            OutboxStatus::Approved => {
+                ob.status = OutboxStatus::Sending;
+                ob.attempts += 1;
+                ob.updated_at = ts;
+                Some(ob.clone())
+            }
+            OutboxStatus::Sending => {
+                let outcome = self
+                    .outbox_delivery_outcomes
+                    .get(outbox_id)
+                    .cloned()
+                    .unwrap_or(OutboxDeliveryOutcome::Sent);
+                match outcome {
+                    OutboxDeliveryOutcome::Sent => {
+                        ob.status = OutboxStatus::Sent;
+                        ob.sent_at = Some(ts);
+                        ob.error = None;
+                    }
+                    OutboxDeliveryOutcome::Failed(reason) => {
+                        ob.status = OutboxStatus::Failed;
+                        ob.error = Some(DeliveryError {
+                            reason,
+                            action_hint: None,
+                        });
+                    }
+                    OutboxDeliveryOutcome::AwaitingAuth(reason) => {
+                        ob.status = OutboxStatus::AwaitingAuth;
+                        ob.error = Some(DeliveryError {
+                            reason,
+                            action_hint: Some("settings:connectors".to_owned()),
+                        });
+                    }
+                    OutboxDeliveryOutcome::Unknown(reason) => {
+                        ob.status = OutboxStatus::Unknown;
+                        ob.error = Some(DeliveryError {
+                            reason,
+                            action_hint: None,
+                        });
+                    }
+                }
+                ob.updated_at = ts;
+                Some(ob.clone())
+            }
+            _ => None,
+        };
+        let Some(cloned) = next_state else {
+            return Vec::new();
+        };
+        self.now_ms = ts;
+        let mut frames = vec![self.emit_durable(Change::Upsert {
+            data: Box::new(EntityView::Outbox(cloned)),
+        })];
+        frames.extend(self.sync_waiting_events());
+        frames
+    }
+
+    /// Advances all `Approved` / `Sending` outbox items by one delivery stage.
+    pub fn step_all_outbox_deliveries(&mut self) -> Vec<HubFrame> {
+        let ids: Vec<OutboxId> = self
+            .outbox
+            .iter()
+            .filter(|(_, o)| matches!(o.status, OutboxStatus::Approved | OutboxStatus::Sending))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut frames = Vec::new();
+        for id in ids {
+            frames.extend(self.step_outbox_delivery(&id));
+        }
+        frames
+    }
+
+    /// Processes a single [`ClientFrame`] and returns all resulting [`HubFrame`]s.
+    pub fn handle_frame(&mut self, frame: ClientFrame) -> Vec<HubFrame> {
+        match frame {
+            ClientFrame::Hello(hello) => {
+                if hello.protocol < PROTOCOL_VERSION {
+                    return vec![HubFrame::Refused(HandshakeRefusal {
+                        reason: RefusalReason::UpgradeRequired {
+                            min_protocol: PROTOCOL_VERSION,
+                            min_version: Some("0.30.0".to_owned()),
+                        },
+                        message: "客户端协议过旧，请升级".to_owned(),
+                    })];
+                }
+                if let Some(expect) = hello.expect_hub
+                    && expect != self.hub_id
+                {
+                    return vec![HubFrame::Refused(HandshakeRefusal {
+                        reason: RefusalReason::WrongHub {
+                            hub_id: self.hub_id.clone(),
+                        },
+                        message: format!("主标识不匹配（本主 {}）", self.hub_id),
+                    })];
+                }
+                let nonce_seq = self.alloc_id();
+                let mut nonce = [0u8; 32];
+                nonce[..8].copy_from_slice(&nonce_seq.to_le_bytes());
+                nonce[8..16].copy_from_slice(&self.now_ms.to_le_bytes());
+                let challenge = AuthChallenge {
+                    hub_id: self.hub_id.clone(),
+                    nonce: BASE64.encode(nonce),
+                };
+                self.pending_challenge = Some(challenge.clone());
+                vec![HubFrame::Challenge(challenge)]
+            }
+            ClientFrame::Auth(proof) => {
+                if self.revoked_devices.contains(&proof.device_id) {
+                    return vec![HubFrame::Refused(HandshakeRefusal {
+                        reason: RefusalReason::DeviceRevoked,
+                        message: "设备已被吊销，请重新配对".to_owned(),
+                    })];
+                }
+                let Some(challenge) = self.pending_challenge.take() else {
+                    return vec![HubFrame::Refused(HandshakeRefusal {
+                        reason: RefusalReason::AuthFailed,
+                        message: "未收到有效握手挑战".to_owned(),
+                    })];
+                };
+                let Some(pub_b64) = self.device_public_keys.get(&proof.device_id) else {
+                    return vec![HubFrame::Refused(HandshakeRefusal {
+                        reason: RefusalReason::AuthFailed,
+                        message: "设备公钥未注册".to_owned(),
+                    })];
+                };
+                if let Err(reason) = verify_ed25519_proof(
+                    pub_b64,
+                    &self.handshake_hash,
+                    &challenge,
+                    &proof.signature,
+                ) {
+                    return vec![HubFrame::Refused(HandshakeRefusal {
+                        reason: RefusalReason::AuthFailed,
+                        message: format!("签名校验失败：{reason}"),
+                    })];
+                }
+                let role = self
+                    .devices
+                    .get(&proof.device_id)
+                    .map_or(DeviceRole::Client, |d| d.role);
+                vec![HubFrame::Welcome(Welcome {
+                    hub: self.hub_info(),
+                    device_id: proof.device_id,
+                    role,
+                })]
+            }
+            ClientFrame::Pair(req) => {
+                if decode_verifying_key(&req.public_key).is_err() {
+                    return vec![HubFrame::PairResult(PairResult::Rejected {
+                        reason: "设备公钥格式非法（期望 32 字节 Ed25519 base64）".to_owned(),
+                    })];
+                }
+                if let Some(role) = self.active_invites.remove(&req.invite_secret.0) {
+                    let device_id = DeviceId(format!("dev_{}", short_sha256(&req.public_key)));
+                    let created_at = self.tick();
+                    self.device_public_keys
+                        .insert(device_id.clone(), req.public_key);
+                    self.devices.insert(
+                        device_id.clone(),
+                        DeviceView {
+                            id: device_id.clone(),
+                            name: req.name,
+                            platform: req.platform,
+                            role,
+                            created_at,
+                            last_seen: Some(created_at),
+                            ip_masked: Some("127.0.0.1".to_owned()),
+                            versions: Vec::new(),
+                        },
+                    );
+                    vec![HubFrame::PairResult(PairResult::Paired {
+                        device_id,
+                        hub_id: self.hub_id.clone(),
+                        role,
+                    })]
+                } else {
+                    vec![HubFrame::PairResult(PairResult::Rejected {
+                        reason: "配对码无效或已过期".to_owned(),
+                    })]
+                }
+            }
+            ClientFrame::Query { id, query } => vec![HubFrame::Reply {
+                id,
+                reply: Box::new(self.handle_query(query)),
+            }],
+            ClientFrame::Write {
+                id,
+                client_op_id,
+                command,
+            } => self.handle_write(id, client_op_id, command),
+            ClientFrame::Subscribe { after } => {
+                let after_seq = after.unwrap_or(0);
+                let mut frames: Vec<HubFrame> = self
+                    .durable_log
+                    .iter()
+                    .filter(|d| d.seq > after_seq)
+                    .cloned()
+                    .map(HubFrame::Durable)
+                    .collect();
+                frames.push(HubFrame::Beat(Beat {
+                    seq: self.seq,
+                    status: Some(self.hub_status()),
+                }));
+                frames
+            }
+            ClientFrame::Expand { .. } => Vec::new(),
+        }
+    }
+
+    /// Simulates a seat transition (e.g. fallback to VPS or blocked) and emits durable `Seat` + `Waiting` frames.
+    pub fn set_seat_state(
+        &mut self,
+        phase: SeatPhase,
+        slot: AgentSlot,
+        holder: Option<(&str, &str, bool)>,
+        target: Option<SeatTarget>,
+        blocked_on: Vec<SeatWait>,
+        waiting_on_preferred: Vec<String>,
+    ) -> Vec<HubFrame> {
+        let mut out = Vec::new();
+        self.seat.epoch += 1;
+        self.seat.phase = phase;
+        self.seat.slot = slot;
+        self.seat.agent = match slot {
+            AgentSlot::Primary => AgentSpec {
+                agent: AgentId::from("agy"),
+                model: None,
+            },
+            AgentSlot::Fallback => AgentSpec {
+                agent: AgentId::from("claude-agent-acp"),
+                model: None,
+            },
+        };
+        if let Some((id, name, on_pref)) = holder {
+            self.seat.holder = Some(DeviceId::from(id));
+            self.seat.holder_name = Some(name.to_owned());
+            self.seat.on_preferred = on_pref;
+        } else {
+            self.seat.holder = None;
+            self.seat.holder_name = None;
+            self.seat.on_preferred = false;
+        }
+        self.seat.target = target;
+        self.seat.blocked_on = blocked_on;
+        self.seat.waiting_on_preferred = waiting_on_preferred;
+        self.seat.since = self.tick();
+
+        out.push(self.emit_durable(Change::Upsert {
+            data: Box::new(EntityView::Seat(self.seat.clone())),
+        }));
+        out.extend(self.sync_waiting_events());
+        out
+    }
+
+    /// Simulates an external edit to an outbox draft (e.g. from Feishu or another device) so
+    /// tests can exercise optimistic-lock `Conflict` handling cleanly.
+    pub fn simulate_external_outbox_edit(
+        &mut self,
+        outbox_id: &OutboxId,
+        new_text: &str,
+    ) -> Vec<HubFrame> {
+        let mut out = Vec::new();
+        let Some(ob) = self.outbox.get_mut(outbox_id) else {
+            return out;
+        };
+        ob.draft_version += 1;
+        ob.text = new_text.to_owned();
+        ob.content_hash = compute_outbox_hash(
+            ob.identity,
+            ob.channel,
+            &ob.target.display,
+            &ob.meta,
+            &ob.text,
+        );
+        ob.preflight = None;
+        ob.status = OutboxStatus::QueuedUnsent;
+        ob.updated_at = self.now_ms + 1;
+        let ob_clone = ob.clone();
+        let appr_id = ob.approval_id.clone();
+
+        out.push(self.emit_durable(Change::Upsert {
+            data: Box::new(EntityView::Outbox(ob_clone.clone())),
+        }));
+        if let Some(aid) = appr_id
+            && let Some(appr) = self.approvals.get_mut(&aid)
+        {
+            appr.draft_version = ob_clone.draft_version;
+            appr.detail = ob_clone.text;
+            let appr_clone = appr.clone();
+            out.push(self.emit_durable(Change::Upsert {
+                data: Box::new(EntityView::Approval(appr_clone)),
+            }));
+        }
+        out
+    }
+
+    /// Emits a sequence of streaming `Delta` frames and a final `Done` durable `Item` on `lane`.
+    pub fn emit_simulated_stream(&mut self, lane: &LaneId, chunks: &[&str]) -> Vec<HubFrame> {
+        let run_id = RunId(format!("run_{}", self.alloc_id()));
+        let item_id = ItemId(format!("it_{}", self.alloc_id()));
+        let ts = self.tick();
+        let author = self
+            .threads
+            .get(lane)
+            .and_then(|t| t.agent_override.clone())
+            .unwrap_or_else(|| self.seat.agent.clone());
+
+        let mut frames = Vec::new();
+        let mut item = TimelineItem {
+            id: item_id.clone(),
+            lane: lane.clone(),
+            run_id: Some(run_id.clone()),
+            kind: ItemKind::Assistant,
+            status: ItemStatus::Streaming,
+            ts,
+            ended_at: None,
+            author: Some(author),
+            text: Some(String::new()),
+            truncated: false,
+            tool: None,
+            origin: None,
+            input: None,
+            attachments: Vec::new(),
+        };
+        frames.push(self.emit_durable(Change::Upsert {
+            data: Box::new(EntityView::Item(item.clone())),
+        }));
+
+        let mut full = String::new();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            full.push_str(chunk);
+            frames.push(HubFrame::Delta(Delta {
+                run: run_id.clone(),
+                item: item_id.clone(),
+                chunk_seq: (idx + 1) as u32,
+                text: (*chunk).to_owned(),
+            }));
+        }
+        frames.push(HubFrame::Snapshot(Snapshot {
+            run: run_id,
+            item: item_id,
+            text: full.clone(),
+            tool: None,
+            chunk_seq: chunks.len() as u32,
+        }));
+
+        item.text = Some(full);
+        item.status = ItemStatus::Done;
+        item.ended_at = Some(self.tick());
+        self.items_by_lane
+            .entry(lane.clone())
+            .or_default()
+            .push(item.clone());
+        frames.push(self.emit_durable(Change::Upsert {
+            data: Box::new(EntityView::Item(item)),
+        }));
+        frames
+    }
+
+    fn handle_query(&self, query: Query) -> Reply {
+        match query {
+            Query::Bootstrap => Reply::Ok {
+                result: QueryResult::Bootstrap(Box::new(Bootstrap {
+                    hub: self.hub_info(),
+                    seq: self.seq,
+                    threads: self.threads.values().cloned().collect(),
+                    active_runs: self.runs.values().cloned().collect(),
+                    projects: self.projects.values().cloned().collect(),
+                    waiting: self.waiting.values().cloned().collect(),
+                    approvals: self
+                        .approvals
+                        .values()
+                        .filter(|a| a.status == ApprovalStatus::Pending)
+                        .cloned()
+                        .collect(),
+                    outbox: self.outbox.values().cloned().collect(),
+                    tasks: self.tasks.values().cloned().collect(),
+                    reviews: self.reviews.values().cloned().collect(),
+                    seat: self.seat.clone(),
+                    devices: self.devices.values().cloned().collect(),
+                    nodes: self.nodes.values().cloned().collect(),
+                    roles: self.roles.clone(),
+                    status: self.hub_status(),
+                })),
+            },
+            Query::ThreadItems { lane, limit, .. } => {
+                let mut items = self.items_by_lane.get(&lane).cloned().unwrap_or_default();
+                if let Some(lim) = limit
+                    && items.len() > lim as usize
+                {
+                    items = items.split_off(items.len() - lim as usize);
+                }
+                Reply::Ok {
+                    result: QueryResult::ThreadItems(ItemsPage { items, more: false }),
+                }
+            }
+            Query::ItemGet { item } => self
+                .items_by_lane
+                .values()
+                .flatten()
+                .find(|i| i.id == item)
+                .cloned()
+                .map_or_else(
+                    || not_found("找不到该时间线条目"),
+                    |found| Reply::Ok {
+                        result: QueryResult::ItemGet(found),
+                    },
+                ),
+            Query::ProjectStatus { project } => {
+                self.status_pages.get(&project).cloned().map_or_else(
+                    || not_found("该项目尚无巡检状态页"),
+                    |page| Reply::Ok {
+                        result: QueryResult::ProjectStatus(page),
+                    },
+                )
+            }
+            Query::OutboxGet { outbox } => self.outbox.get(&outbox).cloned().map_or_else(
+                || not_found("找不到该发件箱草稿"),
+                |ob| Reply::Ok {
+                    result: QueryResult::OutboxGet(ob),
+                },
+            ),
+            Query::Diff { lane } => {
+                let diff = self
+                    .diffs_by_lane
+                    .get(&lane)
+                    .cloned()
+                    .unwrap_or(DiffPayload {
+                        files: Vec::new(),
+                        unified: None,
+                        blob: None,
+                    });
+                Reply::Ok {
+                    result: QueryResult::Diff(diff),
+                }
+            }
+            Query::Progress { lane } => self.progress_by_lane.get(&lane).cloned().map_or_else(
+                || not_found("该线程暂无进度记录"),
+                |progress| Reply::Ok {
+                    result: QueryResult::Progress(progress),
+                },
+            ),
+            Query::BlobRead { blob, offset } => {
+                let sha = blob.0.strip_prefix("blob:").unwrap_or(blob.0.as_str());
+                let Some(bytes) = self.blobs.get(sha) else {
+                    return not_found("找不到该附件对象");
+                };
+                let total = bytes.len() as u64;
+                let start = (offset as usize).min(bytes.len());
+                let end = (start + STREAM_CHUNK_BYTES).min(bytes.len());
+                let slice = &bytes[start..end];
+                Reply::Ok {
+                    result: QueryResult::BlobRead(ut_protocol::api::BlobChunk {
+                        blob,
+                        offset,
+                        total,
+                        data: BASE64.encode(slice),
+                        done: (end as u64) >= total,
+                    }),
+                }
+            }
+            Query::ThreadList { project, .. } => {
+                let threads = self
+                    .threads
+                    .values()
+                    .filter(|t| {
+                        project
+                            .as_ref()
+                            .is_none_or(|p| t.project_id.as_ref() == Some(p))
+                    })
+                    .cloned()
+                    .collect();
+                Reply::Ok {
+                    result: QueryResult::ThreadList(ThreadsPage {
+                        threads,
+                        next: None,
+                    }),
+                }
+            }
+            Query::ThreadGet { lane } => self.threads.get(&lane).cloned().map_or_else(
+                || not_found("找不到该线程"),
+                |t| Reply::Ok {
+                    result: QueryResult::ThreadGet(t),
+                },
+            ),
+            Query::ApprovalList { status, lane, .. } => {
+                let approvals = self
+                    .approvals
+                    .values()
+                    .filter(|a| status.is_none_or(|s| a.status == s))
+                    .filter(|a| lane.as_ref().is_none_or(|l| &a.origin_lane == l))
+                    .cloned()
+                    .collect();
+                Reply::Ok {
+                    result: QueryResult::ApprovalList(ApprovalsPage {
+                        approvals,
+                        next: None,
+                    }),
+                }
+            }
+            Query::ApprovalGet { approval } => self.approvals.get(&approval).cloned().map_or_else(
+                || not_found("找不到该审批卡"),
+                |a| Reply::Ok {
+                    result: QueryResult::ApprovalGet(a),
+                },
+            ),
+            Query::OutboxList {
+                project, status, ..
+            } => {
+                let outbox = self
+                    .outbox
+                    .values()
+                    .filter(|o| {
+                        project
+                            .as_ref()
+                            .is_none_or(|p| o.project_id.as_ref() == Some(p))
+                    })
+                    .filter(|o| status.is_none_or(|s| o.status == s))
+                    .cloned()
+                    .collect();
+                Reply::Ok {
+                    result: QueryResult::OutboxList(OutboxPage { outbox, next: None }),
+                }
+            }
+            Query::TaskList { status, .. } => {
+                let tasks = self
+                    .tasks
+                    .values()
+                    .filter(|t| status.is_none_or(|s| t.status == s))
+                    .cloned()
+                    .collect();
+                Reply::Ok {
+                    result: QueryResult::TaskList(TasksPage { tasks, next: None }),
+                }
+            }
+            Query::TaskGet { task } => self.tasks.get(&task).cloned().map_or_else(
+                || not_found("找不到该任务"),
+                |t| Reply::Ok {
+                    result: QueryResult::TaskGet(t),
+                },
+            ),
+            Query::ReviewList { status, .. } => {
+                let reviews = self
+                    .reviews
+                    .values()
+                    .filter(|r| status.is_none_or(|s| r.status == s))
+                    .cloned()
+                    .collect();
+                Reply::Ok {
+                    result: QueryResult::ReviewList(ReviewsPage {
+                        reviews,
+                        next: None,
+                    }),
+                }
+            }
+            Query::ReviewGet { review } => self.reviews.get(&review).cloned().map_or_else(
+                || not_found("找不到该复核记录"),
+                |r| Reply::Ok {
+                    result: QueryResult::ReviewGet(r),
+                },
+            ),
+        }
+    }
+
+    fn handle_write(
+        &mut self,
+        req_id: u64,
+        client_op_id: ClientOpId,
+        command: Command,
+    ) -> Vec<HubFrame> {
+        let cmd_hash = short_sha256(&serde_json::to_string(&command).unwrap_or_default());
+        if let Some(prev) = self.client_ops.get(&client_op_id) {
+            if prev.command_hash != cmd_hash {
+                return vec![HubFrame::Reply {
+                    id: req_id,
+                    reply: Box::new(Reply::Error(ApiError {
+                        code: ErrorCode::ClientOpReused,
+                        message: "同一 client_op_id 不可用于不同写操作".to_owned(),
+                        latest: None,
+                    })),
+                }];
+            }
+            return vec![HubFrame::Reply {
+                id: req_id,
+                reply: Box::new(Reply::Written(prev.ack.clone())),
+            }];
+        }
+
+        let mut events = Vec::new();
+        let outcome = self.execute_command(command, &mut events);
+        match outcome {
+            Ok((result, stored_override)) => {
+                let ack = WriteAck {
+                    seq: self.seq,
+                    result,
+                };
+                let recorded = WriteAck {
+                    seq: ack.seq,
+                    result: stored_override.unwrap_or_else(|| ack.result.clone()),
+                };
+                self.client_ops.insert(
+                    client_op_id,
+                    RecordedOp {
+                        command_hash: cmd_hash,
+                        ack: recorded,
+                    },
+                );
+                let mut frames = vec![HubFrame::Reply {
+                    id: req_id,
+                    reply: Box::new(Reply::Written(ack)),
+                }];
+                frames.extend(events);
+                frames
+            }
+            Err(err) => vec![HubFrame::Reply {
+                id: req_id,
+                reply: Box::new(Reply::Error(*err)),
+            }],
+        }
+    }
+
+    fn execute_command(
+        &mut self,
+        command: Command,
+        events: &mut Vec<HubFrame>,
+    ) -> Result<(WriteResult, Option<WriteResult>), Box<ApiError>> {
+        match command {
+            Command::ThreadCreate {
+                project,
+                title,
+                role,
+                agent,
+                workdir,
+            } => {
+                let lane = LaneId(format!("th_{}", self.alloc_id()));
+                let ts = self.tick();
+                let resolved_dir = workdir.or_else(|| {
+                    project
+                        .as_ref()
+                        .and_then(|pid| self.projects.get(pid))
+                        .and_then(|p| p.dirs.first())
+                        .map(|d| d.path.clone())
+                });
+                let thread = ThreadView {
+                    id: lane.clone(),
+                    kind: ThreadKind::General,
+                    domain: if project.is_some() {
+                        Domain::Work
+                    } else {
+                        Domain::Personal
+                    },
+                    title: Some(title.unwrap_or_else(|| "新线程".to_owned())),
+                    project_id: project,
+                    role: role.unwrap_or(RoleName::Main),
+                    agent_override: agent,
+                    status: ThreadStatus::Idle,
+                    pinned: false,
+                    created_at: ts,
+                    last_item_at: Some(ts),
+                    task_id: None,
+                    workdir: resolved_dir.map(|path| WorkdirView {
+                        node: self.seat.holder.clone(),
+                        path,
+                        branch: Some("main".to_owned()),
+                        worktree: true,
+                    }),
+                    current_run: None,
+                    queued_inputs: 0,
+                };
+                self.threads.insert(lane.clone(), thread.clone());
+                self.items_by_lane.entry(lane.clone()).or_default();
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Thread(thread)),
+                }));
+                Ok((WriteResult::ThreadCreated { lane }, None))
+            }
+            Command::ThreadSend {
+                lane,
+                text,
+                attachments,
+            } => {
+                let Some(thread) = self.threads.get(&lane).cloned() else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到目标线程"));
+                };
+                if self.seat.phase == SeatPhase::Blocked
+                    && policy::is_seat_lane(thread.kind, thread.role)
+                {
+                    return Err(api_err(
+                        ErrorCode::Unavailable,
+                        "席位受阻（主对话当前只读），待恢复后再发送",
+                    ));
+                }
+                let ts = self.tick();
+                let input_id = InputId(format!("in_{}", self.alloc_id()));
+                let interjected = thread.status == ThreadStatus::Running;
+                let user_item = TimelineItem {
+                    id: ItemId(format!("in:{input_id}")),
+                    lane: lane.clone(),
+                    run_id: None,
+                    kind: ItemKind::User,
+                    status: ItemStatus::Done,
+                    ts,
+                    ended_at: Some(ts),
+                    author: None,
+                    text: Some(text.clone()),
+                    truncated: false,
+                    tool: None,
+                    origin: Some(Origin {
+                        kind: OriginKind::Owner,
+                        label: "desktop".to_owned(),
+                    }),
+                    input: Some(input_id.clone()),
+                    attachments,
+                };
+                self.items_by_lane
+                    .entry(lane.clone())
+                    .or_default()
+                    .push(user_item.clone());
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Item(user_item)),
+                }));
+
+                // Produce a realistic assistant reply immediately so FakeHub flows feel alive.
+                let reply_text = format!(
+                    "已收到：「{text}」。当前由 {} 处理完成。",
+                    self.seat.agent.agent
+                );
+                let run_id = RunId(format!("run_{}", self.alloc_id()));
+                let agent_spec = thread
+                    .agent_override
+                    .clone()
+                    .unwrap_or_else(|| self.seat.agent.clone());
+                let reply_item = TimelineItem {
+                    id: ItemId(format!("it_{}", self.alloc_id())),
+                    lane: lane.clone(),
+                    run_id: Some(run_id),
+                    kind: ItemKind::Assistant,
+                    status: ItemStatus::Done,
+                    ts: self.tick(),
+                    ended_at: Some(self.now_ms),
+                    author: Some(agent_spec),
+                    text: Some(reply_text),
+                    truncated: false,
+                    tool: None,
+                    origin: None,
+                    input: None,
+                    attachments: Vec::new(),
+                };
+                self.items_by_lane
+                    .entry(lane.clone())
+                    .or_default()
+                    .push(reply_item.clone());
+                if let Some(t) = self.threads.get_mut(&lane) {
+                    t.last_item_at = Some(self.now_ms);
+                    t.status = ThreadStatus::Idle;
+                    let t_clone = t.clone();
+                    events.push(self.emit_durable(Change::Upsert {
+                        data: Box::new(EntityView::Thread(t_clone)),
+                    }));
+                }
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Item(reply_item)),
+                }));
+                Ok((
+                    WriteResult::InputQueued {
+                        input: input_id,
+                        interjected,
+                    },
+                    None,
+                ))
+            }
+            Command::ThreadUpdate {
+                lane,
+                title,
+                pinned,
+                archived,
+            } => {
+                let Some(thread) = self.threads.get_mut(&lane) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到目标线程"));
+                };
+                if let Some(t) = title {
+                    thread.title = Some(t);
+                }
+                if let Some(p) = pinned {
+                    thread.pinned = p;
+                }
+                if archived == Some(true) {
+                    thread.status = ThreadStatus::Archived;
+                }
+                let updated = thread.clone();
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Thread(updated)),
+                }));
+                Ok((WriteResult::Done, None))
+            }
+            Command::ThreadSetAgent { lane, agent } => {
+                let Some(thread) = self.threads.get_mut(&lane) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到目标线程"));
+                };
+                thread.agent_override = agent;
+                let updated = thread.clone();
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Thread(updated)),
+                }));
+                Ok((WriteResult::Done, None))
+            }
+            Command::RunStop { lane } => {
+                let Some(thread) = self.threads.get_mut(&lane) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到目标线程"));
+                };
+                thread.status = ThreadStatus::Idle;
+                thread.current_run = None;
+                let updated = thread.clone();
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Thread(updated)),
+                }));
+                Ok((WriteResult::Done, None))
+            }
+            Command::RunResume { lane } => {
+                let Some(thread) = self.threads.get_mut(&lane) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到目标线程"));
+                };
+                thread.status = ThreadStatus::Running;
+                let updated = thread.clone();
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Thread(updated)),
+                }));
+                Ok((WriteResult::Done, None))
+            }
+            Command::InputWithdraw { .. } | Command::TaskCancel { .. } => {
+                self.seq += 1;
+                Ok((WriteResult::Done, None))
+            }
+            Command::ApprovalDecide {
+                approval,
+                draft_version,
+                decision,
+            } => {
+                let Some(appr) = self.approvals.get(&approval).cloned() else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该审批卡"));
+                };
+                if appr.status != ApprovalStatus::Pending {
+                    return Err(Box::new(ApiError {
+                        code: ErrorCode::Conflict,
+                        message: format!(
+                            "该审批卡已处理（当前状态：{:?}），禁止重复审批",
+                            appr.status
+                        ),
+                        latest: Some(EntityView::Approval(appr)),
+                    }));
+                }
+                if appr.draft_version != draft_version {
+                    return Err(Box::new(ApiError {
+                        code: ErrorCode::Conflict,
+                        message: format!(
+                            "草稿版本已更新（当前 v{}，提交 v{}）",
+                            appr.draft_version, draft_version
+                        ),
+                        latest: Some(EntityView::Approval(appr)),
+                    }));
+                }
+                let ts = self.tick();
+                let mut updated = appr;
+                updated.decided_at = Some(ts);
+                updated.decided_via = Some("desktop".to_owned());
+
+                match decision {
+                    Decision::Approve { text } => {
+                        updated.status = ApprovalStatus::Approved;
+                        if let Some(ob_id) = updated.outbox_id.clone()
+                            && let Some(ob) = self.outbox.get_mut(&ob_id)
+                        {
+                            if let Some(edited) = text {
+                                ob.draft_version += 1;
+                                ob.text = edited;
+                                ob.content_hash = compute_outbox_hash(
+                                    ob.identity,
+                                    ob.channel,
+                                    &ob.target.display,
+                                    &ob.meta,
+                                    &ob.text,
+                                );
+                                updated.draft_version = ob.draft_version;
+                                updated.detail = ob.text.clone();
+                            }
+                            // Transition to Approved (NOT Sent): real delivery runs
+                            // Approved -> Sending -> Sent/Failed/Unknown via step_outbox_delivery.
+                            ob.status = OutboxStatus::Approved;
+                            ob.updated_at = ts;
+                            let ob_clone = ob.clone();
+                            events.push(self.emit_durable(Change::Upsert {
+                                data: Box::new(EntityView::Outbox(ob_clone)),
+                            }));
+                        }
+                    }
+                    Decision::Reject { .. } => {
+                        updated.status = ApprovalStatus::Rejected;
+                        if let Some(ob_id) = updated.outbox_id.clone()
+                            && let Some(ob) = self.outbox.get_mut(&ob_id)
+                        {
+                            ob.status = OutboxStatus::Rejected;
+                            ob.updated_at = ts;
+                            let ob_clone = ob.clone();
+                            events.push(self.emit_durable(Change::Upsert {
+                                data: Box::new(EntityView::Outbox(ob_clone)),
+                            }));
+                        }
+                    }
+                    Decision::Choose { .. } | Decision::Reply { .. } | Decision::Ack => {
+                        updated.status = ApprovalStatus::Approved;
+                    }
+                }
+                self.approvals.insert(approval, updated.clone());
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Approval(updated)),
+                }));
+                events.extend(self.sync_waiting_events());
+                Ok((WriteResult::Done, None))
+            }
+            Command::OutboxEdit {
+                outbox,
+                draft_version,
+                text,
+            } => {
+                let Some(ob) = self.outbox.get(&outbox).cloned() else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该发件箱草稿"));
+                };
+                if matches!(
+                    ob.status,
+                    OutboxStatus::Sending
+                        | OutboxStatus::Sent
+                        | OutboxStatus::Rejected
+                        | OutboxStatus::Expired
+                        | OutboxStatus::Unknown
+                        | OutboxStatus::Invalidated
+                ) {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        format!("当前状态（{:?}）禁止修改发件箱草稿", ob.status),
+                    ));
+                }
+                if ob.draft_version != draft_version {
+                    return Err(Box::new(ApiError {
+                        code: ErrorCode::Conflict,
+                        message: format!(
+                            "发件箱草稿版本冲突（当前 v{}，提交 v{}）",
+                            ob.draft_version, draft_version
+                        ),
+                        latest: Some(EntityView::Outbox(ob)),
+                    }));
+                }
+                let ts = self.tick();
+                let mut updated = ob;
+                updated.draft_version += 1;
+                updated.text = text;
+                updated.content_hash = compute_outbox_hash(
+                    updated.identity,
+                    updated.channel,
+                    &updated.target.display,
+                    &updated.meta,
+                    &updated.text,
+                );
+                updated.preflight = None;
+                if matches!(
+                    updated.status,
+                    OutboxStatus::Approved | OutboxStatus::Failed | OutboxStatus::AwaitingAuth
+                ) && (updated.confirm_required || updated.approval_id.is_some())
+                {
+                    updated.status = OutboxStatus::QueuedUnsent;
+                }
+                updated.updated_at = ts;
+                let appr_id = updated.approval_id.clone();
+                self.outbox.insert(outbox, updated.clone());
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Outbox(updated.clone())),
+                }));
+                if let Some(aid) = appr_id
+                    && let Some(appr) = self.approvals.get_mut(&aid)
+                {
+                    appr.draft_version = updated.draft_version;
+                    appr.detail = updated.text;
+                    appr.status = ApprovalStatus::Pending;
+                    let appr_clone = appr.clone();
+                    events.push(self.emit_durable(Change::Upsert {
+                        data: Box::new(EntityView::Approval(appr_clone)),
+                    }));
+                }
+                events.extend(self.sync_waiting_events());
+                Ok((WriteResult::Done, None))
+            }
+            Command::OutboxPreflight {
+                outbox,
+                draft_version,
+            } => {
+                let Some(ob) = self.outbox.get(&outbox).cloned() else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该发件箱草稿"));
+                };
+                if ob.draft_version != draft_version {
+                    return Err(Box::new(ApiError {
+                        code: ErrorCode::Conflict,
+                        message: "草稿已更新，请基于最新版预检".to_owned(),
+                        latest: Some(EntityView::Outbox(ob)),
+                    }));
+                }
+                let ts = self.tick();
+                let identity_ok = ob.status != OutboxStatus::AwaitingAuth;
+                let preflight = Preflight {
+                    ok: identity_ok && !ob.text.trim().is_empty(),
+                    at: ts,
+                    content_hash: ob.content_hash.clone(),
+                    checks: vec![
+                        PreflightCheck {
+                            name: "target_resolved".to_owned(),
+                            ok: true,
+                            detail: Some(format!("目标已解析：{}", ob.target.display)),
+                        },
+                        PreflightCheck {
+                            name: "identity_ready".to_owned(),
+                            ok: identity_ok,
+                            detail: Some(if identity_ok {
+                                "发送凭证有效".to_owned()
+                            } else {
+                                "授权过期，需先续期".to_owned()
+                            }),
+                        },
+                        PreflightCheck {
+                            name: "content_safe".to_owned(),
+                            ok: !ob.text.trim().is_empty(),
+                            detail: Some("无内部 ID 与密钥泄漏".to_owned()),
+                        },
+                    ],
+                };
+                if let Some(slot) = self.outbox.get_mut(&outbox) {
+                    slot.preflight = Some(preflight.clone());
+                    slot.updated_at = ts;
+                    let cloned = slot.clone();
+                    events.push(self.emit_durable(Change::Upsert {
+                        data: Box::new(EntityView::Outbox(cloned)),
+                    }));
+                }
+                Ok((WriteResult::Preflight(preflight), None))
+            }
+            Command::OutboxRetry { outbox } => {
+                let Some(ob) = self.outbox.get_mut(&outbox) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该发件箱草稿"));
+                };
+                if ob.status == OutboxStatus::Unknown {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        "发送结果不明（unknown）的外发禁止自动重发，请先核实对方是否收到",
+                    ));
+                }
+                if !matches!(ob.status, OutboxStatus::Failed | OutboxStatus::AwaitingAuth) {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        "只有 failed 或 awaiting_auth 状态可重试",
+                    ));
+                }
+                let ts = self.now_ms + 1;
+                // Retry re-queues into Approved so real delivery steps Approved -> Sending -> final.
+                ob.status = OutboxStatus::Approved;
+                ob.error = None;
+                ob.updated_at = ts;
+                let cloned = ob.clone();
+                self.now_ms = ts;
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Outbox(cloned)),
+                }));
+                events.extend(self.sync_waiting_events());
+                Ok((WriteResult::Done, None))
+            }
+            Command::ProjectAdd { path, node } => {
+                let id = ProjectId(format!("proj_{}", self.alloc_id()));
+                let name = path
+                    .rsplit(['/', '\\'])
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("新项目")
+                    .to_owned();
+                let project = ProjectView {
+                    id: id.clone(),
+                    name,
+                    dirs: vec![ProjectDirView { path, node }],
+                    config: ProjectConfigState {
+                        path: None,
+                        hash: None,
+                        error: None,
+                    },
+                    patrol: PatrolView {
+                        status: PatrolStatus::Never,
+                        last_at: None,
+                        next_due_at: None,
+                        summary: Some("尚未巡检".to_owned()),
+                    },
+                    actions: Vec::new(),
+                    sources: Vec::new(),
+                    default_role: RoleName::Main,
+                    outbox_pending: 0,
+                };
+                self.projects.insert(id.clone(), project.clone());
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Project(project)),
+                }));
+                Ok((WriteResult::ProjectAdded { project: id }, None))
+            }
+            Command::ProjectPatrolNow { project } => {
+                let Some(proj) = self.projects.get_mut(&project) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该项目"));
+                };
+                let ts = self.now_ms + 1000;
+                self.now_ms = ts;
+                proj.patrol = PatrolView {
+                    status: PatrolStatus::Ok,
+                    last_at: Some(ts),
+                    next_due_at: Some(ts + 7_200_000),
+                    summary: Some("刚完成手动巡检，状态页已更新".to_owned()),
+                };
+                let proj_clone = proj.clone();
+                let page = ProjectStatusPage {
+                    project_id: project.clone(),
+                    generated_at: ts,
+                    markdown: format!(
+                        "## 最新巡检（手动触发）\n- 项目 `{}` 已完成全源刷新。\n- 事实保留在项目源中，待确认草稿已同步至发件箱。\n",
+                        proj_clone.name
+                    ),
+                    sources_read: proj_clone
+                        .sources
+                        .iter()
+                        .map(|s| SourceRead {
+                            source: s.id.clone(),
+                            display: s.display.clone(),
+                            items: 6,
+                            since: Some(ts - 3_600_000),
+                        })
+                        .collect(),
+                    agent: self.seat.agent.clone(),
+                };
+                self.status_pages.insert(project, page);
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Project(proj_clone)),
+                }));
+                Ok((WriteResult::Done, None))
+            }
+            Command::ActionRun { project, action } => {
+                let Some(proj) = self.projects.get(&project).cloned() else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该项目"));
+                };
+                let Some(spec) = proj.actions.iter().find(|a| a.id == action) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该一键动作"));
+                };
+                let lane = LaneId(format!("act_{}", self.alloc_id()));
+                let ts = self.tick();
+                let thread = ThreadView {
+                    id: lane.clone(),
+                    kind: ThreadKind::Action,
+                    domain: Domain::Work,
+                    title: Some(format!("动作：{}", spec.title)),
+                    project_id: Some(project),
+                    role: RoleName::Main,
+                    agent_override: None,
+                    status: ThreadStatus::Idle,
+                    pinned: false,
+                    created_at: ts,
+                    last_item_at: Some(ts),
+                    task_id: None,
+                    workdir: proj.dirs.first().map(|d| WorkdirView {
+                        node: d.node.clone(),
+                        path: d.path.clone(),
+                        branch: Some("main".to_owned()),
+                        worktree: false,
+                    }),
+                    current_run: None,
+                    queued_inputs: 0,
+                };
+                let item = TimelineItem {
+                    id: ItemId(format!("it_{}", self.alloc_id())),
+                    lane: lane.clone(),
+                    run_id: Some(RunId(format!("run_{}", self.alloc_id()))),
+                    kind: ItemKind::Assistant,
+                    status: ItemStatus::Done,
+                    ts,
+                    ended_at: Some(ts),
+                    author: Some(self.seat.agent.clone()),
+                    text: Some(format!(
+                        "已在目标节点执行一键动作「{}」：退出码 0，无报错。",
+                        spec.title
+                    )),
+                    truncated: false,
+                    tool: None,
+                    origin: Some(Origin {
+                        kind: OriginKind::Owner,
+                        label: "desktop".to_owned(),
+                    }),
+                    input: None,
+                    attachments: Vec::new(),
+                };
+                self.threads.insert(lane.clone(), thread.clone());
+                self.items_by_lane.insert(lane.clone(), vec![item.clone()]);
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Thread(thread)),
+                }));
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Item(item)),
+                }));
+                Ok((WriteResult::ActionStarted { lane }, None))
+            }
+            Command::DeviceRename { device, name } => {
+                let Some(dev) = self.devices.get_mut(&device) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该设备"));
+                };
+                dev.name = name;
+                let cloned = dev.clone();
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Device(cloned)),
+                }));
+                Ok((WriteResult::Done, None))
+            }
+            Command::DeviceRemove { device } => {
+                self.devices.remove(&device);
+                self.revoked_devices.push(device.clone());
+                events.push(self.emit_durable(Change::Delete {
+                    entity: EntityKind::Device,
+                    id: device.0,
+                }));
+                Ok((WriteResult::Done, None))
+            }
+            Command::PairInvite { role } => {
+                let secret = format!("invite-secret-{}", self.alloc_id());
+                let expires_at = self.tick() + 600_000;
+                self.active_invites.insert(secret.clone(), role);
+                self.seq += 1;
+                let pub_b64 = BASE64.encode(self.hub_static_pub);
+                let link = format!(
+                    "untread://pair?hub={}&relay=ws://127.0.0.1:7840/v1/channel/00000000000000000000000000000000&pub={pub_b64}#{}",
+                    self.hub_id, secret
+                );
+                Ok((
+                    WriteResult::Invite {
+                        link: SecretToken(link),
+                        expires_at,
+                    },
+                    Some(WriteResult::InviteAlreadyIssued { expires_at }),
+                ))
+            }
+            Command::NodeSettings {
+                device,
+                max_parallel,
+                seat_rank,
+            } => {
+                let Some(node) = self.nodes.get_mut(&device) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该节点"));
+                };
+                node.max_parallel = max_parallel;
+                node.seat_rank = seat_rank;
+                let cloned = node.clone();
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Node(cloned)),
+                }));
+                Ok((WriteResult::Done, None))
+            }
+            Command::BlobPut {
+                sha256,
+                offset,
+                total,
+                data,
+            } => {
+                if sha256.len() != 64
+                    || !sha256
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        "blob sha256 格式非法（期望 64 位小写十六进制）",
+                    ));
+                }
+                if total > self.max_blob_bytes {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        format!("附件大小 {total} 字节超过上限 {} 字节", self.max_blob_bytes),
+                    ));
+                }
+                let chunk = BASE64.decode(data.as_bytes()).map_err(|e| {
+                    api_err(ErrorCode::BadRequest, format!("附件分片 base64 非法：{e}"))
+                })?;
+                if chunk.len() > STREAM_CHUNK_BYTES {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        format!(
+                            "单个分片大小 {} 超过上限 {} 字节",
+                            chunk.len(),
+                            STREAM_CHUNK_BYTES
+                        ),
+                    ));
+                }
+                let end = offset
+                    .checked_add(chunk.len() as u64)
+                    .ok_or_else(|| api_err(ErrorCode::BadRequest, "分片偏移溢出"))?;
+                if end > total {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        format!("分片区间 {offset}..{end} 超出总大小 {total}"),
+                    ));
+                }
+                let blob_ref = ut_protocol::api::types::BlobRef(format!("blob:{sha256}"));
+                if let Some(existing) = self.blobs.get(&sha256) {
+                    if existing.len() as u64 != total {
+                        return Err(api_err(
+                            ErrorCode::BadRequest,
+                            "已存在的 blob 大小与 total 不一致",
+                        ));
+                    }
+                    self.seq += 1;
+                    return Ok((
+                        WriteResult::BlobStored {
+                            blob: blob_ref,
+                            complete: true,
+                        },
+                        None,
+                    ));
+                }
+
+                let upload =
+                    self.blob_uploads
+                        .entry(sha256.clone())
+                        .or_insert_with(|| FakeBlobUpload {
+                            total,
+                            data: Vec::new(),
+                        });
+                if upload.total != total {
+                    self.blob_uploads.remove(&sha256);
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        "分片 total 与先前分片不一致",
+                    ));
+                }
+                let current_len = upload.data.len() as u64;
+                if offset == current_len {
+                    upload.data.extend_from_slice(&chunk);
+                } else if end <= current_len {
+                    // Idempotent replay of an already-received slice: verify bytes match.
+                    if upload.data[offset as usize..end as usize] != chunk[..] {
+                        return Err(api_err(
+                            ErrorCode::BadRequest,
+                            "重复分片内容与已接收数据不一致",
+                        ));
+                    }
+                } else {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        format!("分片偏移不连续（期望 {current_len}，实际 {offset}）"),
+                    ));
+                }
+
+                let complete = (upload.data.len() as u64) == total;
+                if complete {
+                    let finished = self
+                        .blob_uploads
+                        .remove(&sha256)
+                        .map(|u| u.data)
+                        .unwrap_or_default();
+                    let actual = sha256_hex(&finished);
+                    if actual != sha256 {
+                        return Err(api_err(
+                            ErrorCode::BadRequest,
+                            format!("附件 sha256 校验失败（期望 {sha256}，实际 {actual}）"),
+                        ));
+                    }
+                    self.blobs.insert(sha256, finished);
+                }
+                self.seq += 1;
+                Ok((
+                    WriteResult::BlobStored {
+                        blob: blob_ref,
+                        complete,
+                    },
+                    None,
+                ))
+            }
+        }
+    }
+
+    fn sync_waiting_events(&mut self) -> Vec<HubFrame> {
+        let old = self.waiting.clone();
+        self.rebuild_waiting();
+        let mut out = Vec::new();
+        for id in old.keys() {
+            if !self.waiting.contains_key(id) {
+                out.push(self.emit_durable(Change::Delete {
+                    entity: EntityKind::Waiting,
+                    id: id.clone(),
+                }));
+            }
+        }
+        for (id, w) in self.waiting.clone() {
+            if old.get(&id) != Some(&w) {
+                out.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Waiting(w)),
+                }));
+            }
+        }
+        out
+    }
+
+    fn rebuild_waiting(&mut self) {
+        let mut next = BTreeMap::new();
+        for appr in self
+            .approvals
+            .values()
+            .filter(|a| a.status == ApprovalStatus::Pending)
+        {
+            let (kind, rank) = match appr.kind {
+                ApprovalKind::Send => {
+                    let r = if appr.identity == Some(Identity::Owner) {
+                        100
+                    } else {
+                        85
+                    };
+                    (WaitingKind::OutboxConfirm, r)
+                }
+                ApprovalKind::Glance => (WaitingKind::Glance, 90),
+                ApprovalKind::Ask => (WaitingKind::Ask, 80),
+                ApprovalKind::Plan => (WaitingKind::Approval, 75),
+                ApprovalKind::Review => (WaitingKind::ReviewVerdict, 60),
+            };
+            let project_id = self
+                .threads
+                .get(&appr.origin_lane)
+                .and_then(|t| t.project_id.clone());
+            let id = format!("approval:{}", appr.id);
+            next.insert(
+                id.clone(),
+                WaitingView {
+                    id,
+                    kind,
+                    title: appr.title.clone(),
+                    target: EntityRef {
+                        entity: EntityKind::Approval,
+                        id: appr.id.0.clone(),
+                    },
+                    lane: Some(appr.origin_lane.clone()),
+                    project_id,
+                    since: appr.created_at,
+                    rank,
+                },
+            );
+        }
+        for ob in self
+            .outbox
+            .values()
+            .filter(|o| o.status == OutboxStatus::AwaitingAuth)
+        {
+            let id = format!("outbox:{}", ob.id);
+            next.insert(
+                id.clone(),
+                WaitingView {
+                    id,
+                    kind: WaitingKind::AwaitingAuth,
+                    title: format!("授权过期待续期：发给 {}", ob.target.display),
+                    target: EntityRef {
+                        entity: EntityKind::Outbox,
+                        id: ob.id.0.clone(),
+                    },
+                    lane: Some(ob.origin_lane.clone()),
+                    project_id: ob.project_id.clone(),
+                    since: ob.updated_at,
+                    rank: 95,
+                },
+            );
+        }
+        if matches!(self.seat.phase, SeatPhase::Blocked | SeatPhase::Vacant) {
+            let id = "seat:main".to_owned();
+            next.insert(
+                id.clone(),
+                WaitingView {
+                    id,
+                    kind: WaitingKind::SeatAlert,
+                    title: if self.seat.phase == SeatPhase::Blocked {
+                        "主席位受阻，等待节点或 agent 恢复".to_owned()
+                    } else {
+                        "无在线节点，席位空置".to_owned()
+                    },
+                    target: EntityRef {
+                        entity: EntityKind::Seat,
+                        id: "main".to_owned(),
+                    },
+                    lane: None,
+                    project_id: None,
+                    since: self.seat.since,
+                    rank: 110,
+                },
+            );
+        }
+        // Keep ProjectView.outbox_pending in sync.
+        for proj in self.projects.values_mut() {
+            proj.outbox_pending = self
+                .outbox
+                .values()
+                .filter(|o| {
+                    o.project_id.as_ref() == Some(&proj.id)
+                        && matches!(
+                            o.status,
+                            OutboxStatus::QueuedUnsent
+                                | OutboxStatus::Approved
+                                | OutboxStatus::AwaitingAuth
+                                | OutboxStatus::Failed
+                        )
+                })
+                .count() as u32;
+        }
+        self.waiting = next;
+    }
+
+    fn emit_durable(&mut self, change: Change) -> HubFrame {
+        self.seq += 1;
+        let durable = Durable {
+            seq: self.seq,
+            ts: self.now_ms,
+            change,
+        };
+        self.durable_log.push(durable.clone());
+        HubFrame::Durable(durable)
+    }
+
+    fn hub_info(&self) -> HubInfo {
+        HubInfo {
+            hub_id: self.hub_id.clone(),
+            protocol: PROTOCOL_VERSION,
+            version: VersionReport {
+                component: Component::Hub,
+                version: "0.30.0-fake".to_owned(),
+                commit: "fake-hub".to_owned(),
+                build_seq: None,
+                built_at: None,
+                target: None,
+                externals: Vec::new(),
+            },
+        }
+    }
+
+    fn hub_status(&self) -> HubStatus {
+        HubStatus {
+            components: self.components.clone(),
+            waiting: self.waiting.len() as u32,
+        }
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn tick(&mut self) -> TsMs {
+        self.now_ms += 1_000;
+        self.now_ms
+    }
+}
+
+fn decode_verifying_key(public_key_b64: &str) -> Result<VerifyingKey, String> {
+    let pk_bytes = BASE64
+        .decode(public_key_b64.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let pk_arr: [u8; 32] = pk_bytes
+        .try_into()
+        .map_err(|_| "public key must be 32 bytes".to_owned())?;
+    VerifyingKey::from_bytes(&pk_arr).map_err(|e| e.to_string())
+}
+
+fn verify_ed25519_proof(
+    public_key_b64: &str,
+    handshake_hash: &[u8; 32],
+    challenge: &AuthChallenge,
+    signature_b64: &str,
+) -> Result<(), String> {
+    let verifying = decode_verifying_key(public_key_b64)?;
+    let sig_bytes = BASE64
+        .decode(signature_b64.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let sig = Signature::from_slice(&sig_bytes).map_err(|e| e.to_string())?;
+    let nonce_bytes = BASE64
+        .decode(challenge.nonce.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let transcript = auth_transcript(handshake_hash, &challenge.hub_id, &nonce_bytes);
+    verifying
+        .verify(&transcript, &sig)
+        .map_err(|e| e.to_string())
+}
+
+/// Signs an [`AuthChallenge`] with an Ed25519 32-byte seed over `auth_transcript`.
+pub fn sign_challenge_with_seed(
+    device_id: DeviceId,
+    seed: &[u8; 32],
+    handshake_hash: &[u8; 32],
+    challenge: &AuthChallenge,
+) -> Result<ut_protocol::api::types::AuthProof, String> {
+    use ed25519_dalek::Signer;
+    let nonce_bytes = BASE64
+        .decode(challenge.nonce.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let transcript = auth_transcript(handshake_hash, &challenge.hub_id, &nonce_bytes);
+    let signing = SigningKey::from_bytes(seed);
+    let sig = signing.sign(&transcript);
+    Ok(ut_protocol::api::types::AuthProof {
+        device_id,
+        signature: BASE64.encode(sig.to_bytes()),
+    })
+}
+
+/// Computes `sha256(policy::outbox_preimage(...))` as lowercase hex.
+pub fn compute_outbox_hash(
+    identity: Identity,
+    channel: ChannelKind,
+    target_ref: &str,
+    meta: &OutboxMeta,
+    body: &str,
+) -> String {
+    let preimage = policy::outbox_preimage(identity, channel, target_ref, meta, body);
+    let digest = Sha256::digest(&preimage);
+    hex_lower(&digest)
+}
+
+fn short_sha256(input: &str) -> String {
+    let digest = Sha256::digest(input.as_bytes());
+    hex_lower(&digest[..8])
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex_lower(&digest)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn api_err(code: ErrorCode, msg: impl Into<String>) -> Box<ApiError> {
+    Box::new(ApiError {
+        code,
+        message: msg.into(),
+        latest: None,
+    })
+}
+
+fn not_found(msg: &str) -> Reply {
+    Reply::Error(*api_err(ErrorCode::NotFound, msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fake_hub_enforces_idempotency_and_reused_client_op_id() {
+        let mut hub = FakeHub::demo();
+        let op = ClientOpId::from("op-test-1");
+        let cmd1 = Command::ThreadCreate {
+            project: Some(ProjectId::from("proj-harbor-roster")),
+            title: Some("幂等线程".to_owned()),
+            role: None,
+            agent: None,
+            workdir: None,
+        };
+        let r1 = hub.handle_frame(ClientFrame::Write {
+            id: 1,
+            client_op_id: op.clone(),
+            command: cmd1.clone(),
+        });
+        let r2 = hub.handle_frame(ClientFrame::Write {
+            id: 2,
+            client_op_id: op.clone(),
+            command: cmd1,
+        });
+        let ack1 = match &r1[0] {
+            HubFrame::Reply { reply, .. } => reply.clone(),
+            other => panic!("unexpected {other:?}"),
+        };
+        let ack2 = match &r2[0] {
+            HubFrame::Reply { reply, .. } => reply.clone(),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(ack1, ack2);
+
+        // Same client_op_id with different command -> ClientOpReused.
+        let r3 = hub.handle_frame(ClientFrame::Write {
+            id: 3,
+            client_op_id: op,
+            command: Command::RunStop {
+                lane: LaneId::from("console:main"),
+            },
+        });
+        assert!(matches!(
+            &r3[0],
+            HubFrame::Reply { reply, .. }
+            if matches!(reply.as_ref(), Reply::Error(ApiError { code: ErrorCode::ClientOpReused, .. }))
+        ));
+    }
+
+    #[test]
+    fn fake_hub_enforces_outbox_version_lock_and_unknown_retry_block() {
+        let mut hub = FakeHub::demo();
+        // Edit outbox -> bumps draft_version to 2 and bumps bound approval card too.
+        let edit_frames = hub.handle_frame(ClientFrame::Write {
+            id: 10,
+            client_op_id: ClientOpId::from("op-edit-1"),
+            command: Command::OutboxEdit {
+                outbox: OutboxId::from("ob_harbor_vendor_2"),
+                draft_version: 1,
+                text: "改稿后：周四 10:00 切换是否可行？".to_owned(),
+            },
+        });
+        assert!(matches!(
+            &edit_frames[0],
+            HubFrame::Reply { reply, .. } if matches!(reply.as_ref(), Reply::Written(_))
+        ));
+
+        // Approving with stale version 1 must return Conflict with latest approval view.
+        let stale = hub.handle_frame(ClientFrame::Write {
+            id: 11,
+            client_op_id: ClientOpId::from("op-stale-approve"),
+            command: Command::ApprovalDecide {
+                approval: ApprovalId::from("ap_send_vendor"),
+                draft_version: 1,
+                decision: Decision::Approve { text: None },
+            },
+        });
+        assert!(matches!(
+            &stale[0],
+            HubFrame::Reply { reply, .. }
+            if matches!(
+                reply.as_ref(),
+                Reply::Error(ApiError {
+                    code: ErrorCode::Conflict,
+                    latest: Some(EntityView::Approval(_)),
+                    ..
+                })
+            )
+        ));
+
+        // Retrying an `Unknown` outbox item is strictly rejected.
+        let retry_unknown = hub.handle_frame(ClientFrame::Write {
+            id: 12,
+            client_op_id: ClientOpId::from("op-retry-unknown"),
+            command: Command::OutboxRetry {
+                outbox: OutboxId::from("ob_harbor_unknown_4"),
+            },
+        });
+        assert!(matches!(
+            &retry_unknown[0],
+            HubFrame::Reply { reply, .. }
+            if matches!(reply.as_ref(), Reply::Error(ApiError { code: ErrorCode::BadRequest, .. }))
+        ));
+    }
+
+    #[test]
+    fn fake_hub_verifies_ed25519_auth_signature_and_rejects_forged_proofs() {
+        let mut hub = FakeHub::demo();
+        let hello = ClientFrame::Hello(ut_protocol::api::types::ChannelHello {
+            protocol: PROTOCOL_VERSION,
+            version: hub.hub_info().version,
+            expect_hub: Some(hub.hub_id.clone()),
+        });
+        let challenge = match hub.handle_frame(hello.clone()).into_iter().next().unwrap() {
+            HubFrame::Challenge(ch) => ch,
+            other => panic!("expected challenge, got {other:?}"),
+        };
+
+        // Non-empty forged signature must be rejected with AuthFailed.
+        let forged = hub.handle_frame(ClientFrame::Auth(ut_protocol::api::types::AuthProof {
+            device_id: DeviceId::from("dev-desktop-main"),
+            signature: "stub-sig:forged".to_owned(),
+        }));
+        assert!(matches!(
+            &forged[0],
+            HubFrame::Refused(HandshakeRefusal {
+                reason: RefusalReason::AuthFailed,
+                ..
+            })
+        ));
+
+        // Fresh challenge + real Ed25519 signature succeeds.
+        let challenge2 = match hub.handle_frame(hello).into_iter().next().unwrap() {
+            HubFrame::Challenge(ch) => ch,
+            other => panic!("expected challenge, got {other:?}"),
+        };
+        assert_ne!(challenge.nonce, challenge2.nonce);
+        let valid_proof = sign_challenge_with_seed(
+            DeviceId::from("dev-desktop-main"),
+            &DEMO_DEVICE_SEED,
+            &[0u8; 32],
+            &challenge2,
+        )
+        .expect("sign");
+        let welcome = hub.handle_frame(ClientFrame::Auth(valid_proof));
+        assert!(matches!(&welcome[0], HubFrame::Welcome(_)));
+    }
+
+    #[test]
+    fn fake_hub_rejects_duplicate_approval_and_steps_outbox_through_approved_sending_terminal() {
+        let mut hub = FakeHub::demo();
+        let appr_id = ApprovalId::from("ap_send_vendor");
+        let ob_id = OutboxId::from("ob_harbor_vendor_2");
+
+        // Approve moves outbox to Approved (NOT immediately Sent).
+        let r1 = hub.handle_frame(ClientFrame::Write {
+            id: 20,
+            client_op_id: ClientOpId::from("op-approve-once"),
+            command: Command::ApprovalDecide {
+                approval: appr_id.clone(),
+                draft_version: 1,
+                decision: Decision::Approve { text: None },
+            },
+        });
+        assert!(matches!(
+            &r1[0],
+            HubFrame::Reply { reply, .. } if matches!(reply.as_ref(), Reply::Written(_))
+        ));
+        assert_eq!(hub.outbox[&ob_id].status, OutboxStatus::Approved);
+
+        // Second approval with a new client_op_id on an already-decided card MUST fail with Conflict.
+        let r2 = hub.handle_frame(ClientFrame::Write {
+            id: 21,
+            client_op_id: ClientOpId::from("op-approve-twice"),
+            command: Command::ApprovalDecide {
+                approval: appr_id,
+                draft_version: 1,
+                decision: Decision::Approve { text: None },
+            },
+        });
+        assert!(matches!(
+            &r2[0],
+            HubFrame::Reply { reply, .. }
+            if matches!(
+                reply.as_ref(),
+                Reply::Error(ApiError {
+                    code: ErrorCode::Conflict,
+                    latest: Some(EntityView::Approval(_)),
+                    ..
+                })
+            )
+        ));
+
+        // Step 1: Approved -> Sending.
+        let step1 = hub.step_outbox_delivery(&ob_id);
+        assert!(!step1.is_empty());
+        assert_eq!(hub.outbox[&ob_id].status, OutboxStatus::Sending);
+
+        // Step 2: Sending -> Failed (configured outcome), then OutboxRetry -> Approved -> Sending -> Unknown.
+        hub.set_outbox_delivery_outcome(
+            ob_id.clone(),
+            OutboxDeliveryOutcome::Failed("临时网络错误".to_owned()),
+        );
+        let _ = hub.step_outbox_delivery(&ob_id);
+        assert_eq!(hub.outbox[&ob_id].status, OutboxStatus::Failed);
+
+        let retry = hub.handle_frame(ClientFrame::Write {
+            id: 22,
+            client_op_id: ClientOpId::from("op-retry-1"),
+            command: Command::OutboxRetry {
+                outbox: ob_id.clone(),
+            },
+        });
+        assert!(matches!(
+            &retry[0],
+            HubFrame::Reply { reply, .. } if matches!(reply.as_ref(), Reply::Written(_))
+        ));
+        assert_eq!(hub.outbox[&ob_id].status, OutboxStatus::Approved);
+
+        hub.set_outbox_delivery_outcome(
+            ob_id.clone(),
+            OutboxDeliveryOutcome::Unknown("网关超时，结果不明".to_owned()),
+        );
+        let _ = hub.step_outbox_delivery(&ob_id);
+        assert_eq!(hub.outbox[&ob_id].status, OutboxStatus::Sending);
+        let _ = hub.step_outbox_delivery(&ob_id);
+        assert_eq!(hub.outbox[&ob_id].status, OutboxStatus::Unknown);
+    }
+
+    #[test]
+    fn outbox_edit_rejects_sending_and_sent_states() {
+        let mut hub = FakeHub::demo();
+        let ob_id = OutboxId::from("ob_harbor_vendor_2");
+        let appr_id = ApprovalId::from("ap_send_vendor");
+
+        let _ = hub.handle_frame(ClientFrame::Write {
+            id: 30,
+            client_op_id: ClientOpId::from("op-appr-edit-guard"),
+            command: Command::ApprovalDecide {
+                approval: appr_id,
+                draft_version: 1,
+                decision: Decision::Approve { text: None },
+            },
+        });
+        let _ = hub.step_outbox_delivery(&ob_id);
+        assert_eq!(hub.outbox[&ob_id].status, OutboxStatus::Sending);
+
+        let edit_sending = hub.handle_frame(ClientFrame::Write {
+            id: 31,
+            client_op_id: ClientOpId::from("op-edit-sending"),
+            command: Command::OutboxEdit {
+                outbox: ob_id.clone(),
+                draft_version: 1,
+                text: "发送中试图修改".to_owned(),
+            },
+        });
+        assert!(matches!(
+            &edit_sending[0],
+            HubFrame::Reply { reply, .. }
+            if matches!(reply.as_ref(), Reply::Error(ApiError { code: ErrorCode::BadRequest, .. }))
+        ));
+
+        let _ = hub.step_outbox_delivery(&ob_id);
+        assert_eq!(hub.outbox[&ob_id].status, OutboxStatus::Sent);
+
+        let edit_sent = hub.handle_frame(ClientFrame::Write {
+            id: 32,
+            client_op_id: ClientOpId::from("op-edit-sent"),
+            command: Command::OutboxEdit {
+                outbox: ob_id,
+                draft_version: 1,
+                text: "已发出后试图修改".to_owned(),
+            },
+        });
+        assert!(matches!(
+            &edit_sent[0],
+            HubFrame::Reply { reply, .. }
+            if matches!(reply.as_ref(), Reply::Error(ApiError { code: ErrorCode::BadRequest, .. }))
+        ));
+    }
+
+    #[test]
+    fn blob_put_validates_offset_total_data_and_sha256_before_marking_complete() {
+        let mut hub = FakeHub::demo();
+        let payload = vec![0xABu8; STREAM_CHUNK_BYTES + 512];
+        let digest = sha256_hex(&payload);
+        let total = payload.len() as u64;
+
+        // Out-of-order offset must be rejected.
+        let bad_off = hub.handle_frame(ClientFrame::Write {
+            id: 40,
+            client_op_id: ClientOpId::from("op-blob-bad-off"),
+            command: Command::BlobPut {
+                sha256: digest.clone(),
+                offset: 1024,
+                total,
+                data: BASE64.encode(&payload[..16]),
+            },
+        });
+        assert!(matches!(
+            &bad_off[0],
+            HubFrame::Reply { reply, .. }
+            if matches!(reply.as_ref(), Reply::Error(ApiError { code: ErrorCode::BadRequest, .. }))
+        ));
+
+        // Chunk 1 returns complete == false.
+        let c1 = hub.handle_frame(ClientFrame::Write {
+            id: 41,
+            client_op_id: ClientOpId::from("op-blob-c1"),
+            command: Command::BlobPut {
+                sha256: digest.clone(),
+                offset: 0,
+                total,
+                data: BASE64.encode(&payload[..STREAM_CHUNK_BYTES]),
+            },
+        });
+        assert!(matches!(
+            &c1[0],
+            HubFrame::Reply { reply, .. }
+            if matches!(
+                reply.as_ref(),
+                Reply::Written(WriteAck {
+                    result: WriteResult::BlobStored { complete: false, .. },
+                    ..
+                })
+            )
+        ));
+        assert!(!hub.blobs.contains_key(&digest));
+
+        // Chunk 2 completes upload and verifies sha256 -> complete == true.
+        let c2 = hub.handle_frame(ClientFrame::Write {
+            id: 42,
+            client_op_id: ClientOpId::from("op-blob-c2"),
+            command: Command::BlobPut {
+                sha256: digest.clone(),
+                offset: STREAM_CHUNK_BYTES as u64,
+                total,
+                data: BASE64.encode(&payload[STREAM_CHUNK_BYTES..]),
+            },
+        });
+        assert!(matches!(
+            &c2[0],
+            HubFrame::Reply { reply, .. }
+            if matches!(
+                reply.as_ref(),
+                Reply::Written(WriteAck {
+                    result: WriteResult::BlobStored { complete: true, .. },
+                    ..
+                })
+            )
+        ));
+        assert_eq!(hub.blobs.get(&digest).map(Vec::len), Some(payload.len()));
+
+        // Bad sha256 on final chunk must be rejected.
+        let bad_sha = "0".repeat(64);
+        let bad_hash = hub.handle_frame(ClientFrame::Write {
+            id: 43,
+            client_op_id: ClientOpId::from("op-blob-bad-hash"),
+            command: Command::BlobPut {
+                sha256: bad_sha,
+                offset: 0,
+                total: 4,
+                data: BASE64.encode(b"abcd"),
+            },
+        });
+        assert!(matches!(
+            &bad_hash[0],
+            HubFrame::Reply { reply, .. }
+            if matches!(reply.as_ref(), Reply::Error(ApiError { code: ErrorCode::BadRequest, .. }))
+        ));
+    }
+}
