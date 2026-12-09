@@ -335,8 +335,17 @@ async fn mcp_memory_self_and_rules_return_only_what_each_scope_may_see() {
     fx.memory
         .write_page(
             "self/rhythm.md",
-            "---\nsummary: steady weekly rhythm\n---\n# Rhythm\nFirst private line.\nFourth private line.\n",
+            "---\nut_summary: steady weekly rhythm\n---\n# Rhythm\nFirst private line.\nFourth private line.\n",
             "seed rhythm",
+        )
+        .await
+        .unwrap();
+    // Round 2: a generic `summary:` (e.g. a machine-exported chart) is not a scoped summary.
+    fx.memory
+        .write_page(
+            "self/chart.yaml",
+            "summary: 1990 子时 紫微在命 DemoCity\nstars: []\n",
+            "seed chart",
         )
         .await
         .unwrap();
@@ -438,6 +447,7 @@ async fn mcp_memory_self_and_rules_return_only_what_each_scope_may_see() {
     assert!(list.ok, "{list:?}");
     let s = list.result.to_string();
     for leaked in [
+        "子时",
         "DemoCity",
         "1990",
         "never be shown",
@@ -448,8 +458,17 @@ async fn mcp_memory_self_and_rules_return_only_what_each_scope_may_see() {
     }
     let items = list.result["items"].as_array().unwrap();
     let paths: Vec<&str> = items.iter().map(|i| i["path"].as_str().unwrap()).collect();
-    assert_eq!(paths, ["self.yaml", "self/plain.md", "self/rhythm.md"]);
-    assert_eq!(items[2]["summary"], "steady weekly rhythm");
+    assert_eq!(
+        paths,
+        [
+            "self.yaml",
+            "self/chart.yaml",
+            "self/plain.md",
+            "self/rhythm.md"
+        ]
+    );
+    assert!(items[1]["summary"].is_null());
+    assert_eq!(items[3]["summary"], "steady weekly rhythm");
     assert!(
         !fx.call(&job, "untread.self_read", json!({ "path": "rhythm.md" }))
             .await
@@ -522,7 +541,8 @@ async fn mcp_memory_self_and_rules_return_only_what_each_scope_may_see() {
     let rr = fx.call(&job, "untread.rules_read", json!({})).await;
     assert_eq!(rr.result["managed_rules"]["hash"], hash.as_str());
 
-    // Audit: full = profile + self_read (DM); item = 3 group self_reads + job self_list;
+    // Audit: full = profile + self_read (DM) + the owner-private hit of the DM memory_search (N9);
+    // item = 3 group self_reads + job self_list;
     // denied = group self_profile + job self_read + job memory_read/write of an owner path.
     let count = |g: &'static str| {
         let store = fx.base.store.clone();
@@ -539,7 +559,295 @@ async fn mcp_memory_self_and_rules_return_only_what_each_scope_may_see() {
                 .unwrap()
         }
     };
-    assert_eq!(count("full").await, 2);
+    assert_eq!(count("full").await, 3);
+    let searched: String = fx
+        .base
+        .store
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT target FROM self_access WHERE tool = 'untread.memory_search'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(searched, "notes.md");
     assert_eq!(count("item").await, 4);
     assert_eq!(count("denied").await, 4);
+}
+
+fn head_of(fx: &MemFixture) -> String {
+    gix::open(fx.memory.root())
+        .unwrap()
+        .head_id()
+        .unwrap()
+        .to_hex()
+        .to_string()
+}
+
+/// Round 2 N6 (reproduced): writing over an existing directory used to swap the whole subtree for a
+/// blob in `HEAD`, after which the hub could not start. Both shapes are refused before the commit.
+#[tokio::test]
+async fn writes_over_a_directory_or_under_a_file_are_refused_before_commit() {
+    let fx = MemFixture::new();
+    fx.memory
+        .write_page("projects/x/plan.md", "# Plan\n", "plan")
+        .await
+        .unwrap();
+    fx.memory
+        .write_page("work/a.md", "# A\n", "a")
+        .await
+        .unwrap();
+    let head = head_of(&fx);
+
+    let err = fx
+        .memory
+        .write_page("projects/x", "flattened", "oops")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MemoryError::PathIsDirectory(_)), "{err:?}");
+    let err = fx
+        .memory
+        .write_page("work/a.md/b.md", "nested", "oops")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, MemoryError::ParentIsFile(ref p) if p == "work/a.md"),
+        "{err:?}"
+    );
+    // A directory that exists only on disk counts too.
+    std::fs::create_dir_all(fx.memory.root().join("work/scratch")).unwrap();
+    std::fs::write(fx.memory.root().join("work/scratch/own.txt"), "mine").unwrap();
+    let err = fx
+        .memory
+        .write_page("work/scratch", "x", "oops")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MemoryError::PathIsDirectory(_)), "{err:?}");
+
+    assert_eq!(head_of(&fx), head);
+    assert_eq!(
+        std::fs::read_to_string(fx.memory.root().join("projects/x/plan.md")).unwrap(),
+        "# Plan\n"
+    );
+    // The same repo still opens (the reported failure was a hub that could not start).
+    let root = fx.memory.root().to_path_buf();
+    let (store, secrets) = (fx.base.store.clone(), fx.base.secrets.clone());
+    drop(fx.mcp);
+    drop(fx.memory);
+    let reopened = MemoryRepo::open(root, store, secrets).await.unwrap();
+    assert_eq!(reopened.history(10).await.unwrap().len(), 2);
+}
+
+/// Round 2 N6/N10: a failure after the commit — here the caller's guard inside the indexing
+/// transaction — puts `HEAD`, the file and `.git/index` back on the parent.
+#[tokio::test]
+async fn failed_guard_rolls_back_head_and_disk() {
+    let fx = MemFixture::new();
+    let first = fx
+        .memory
+        .write_page("work/a.md", "# A\nv1\n", "v1")
+        .await
+        .unwrap();
+
+    let refuse: WriteGuard = Box::new(|_tx| Err("run ended".to_owned()));
+    let err = fx
+        .memory
+        .write_page_guarded("work/a.md", "# A\nv2\n", "v2", Some(refuse))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MemoryError::Refused(_)), "{err:?}");
+    let refuse: WriteGuard = Box::new(|_tx| Err("run ended".to_owned()));
+    fx.memory
+        .write_page_guarded("work/new.md", "# New\n", "new", Some(refuse))
+        .await
+        .unwrap_err();
+
+    assert_eq!(head_of(&fx), first.commit_sha);
+    assert_eq!(
+        std::fs::read_to_string(fx.memory.root().join("work/a.md")).unwrap(),
+        "# A\nv1\n"
+    );
+    assert!(!fx.memory.root().join("work/new.md").exists());
+    assert_eq!(
+        fx.indexed_head().await.as_deref(),
+        Some(first.commit_sha.as_str())
+    );
+    let repo = gix::open(fx.memory.root()).unwrap();
+    let index = repo.open_index().unwrap();
+    assert_eq!(index.entries().len(), 1);
+    assert!(!fx.memory.reconcile().await.unwrap());
+
+    // First commit of an empty repo: rolling back leaves HEAD unborn again.
+    let empty = MemFixture::new();
+    let refuse: WriteGuard = Box::new(|_tx| Err("run ended".to_owned()));
+    empty
+        .memory
+        .write_page_guarded("work/first.md", "# F\n", "f", Some(refuse))
+        .await
+        .unwrap_err();
+    assert!(gix::open(empty.memory.root()).unwrap().head_id().is_err());
+    assert!(!empty.memory.root().join("work/first.md").exists());
+}
+
+/// Round 2 N10: a memory write on behalf of a run that ended after `verify` lands nothing.
+#[tokio::test]
+async fn memory_write_of_a_run_that_ended_meanwhile_is_rolled_back() {
+    let fx = MemFixture::new();
+    let tok = fx.issue("r_live", OriginKind::Job, Venue::Workbench).await;
+    let run = fx.base.tokens.verify(&tok, None).await.unwrap();
+    fx.base
+        .sql(
+            "UPDATE runs SET status = 'done' WHERE id = 'r_live'",
+            Vec::new(),
+        )
+        .await;
+    let guard: WriteGuard =
+        Box::new(move |tx| crate::mcp::token::ensure_run_live(tx, &run).map_err(|e| e.to_string()));
+    let err = fx
+        .memory
+        .write_page_guarded("work/late.md", "late", "late", Some(guard))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MemoryError::Refused(_)), "{err:?}");
+    assert!(gix::open(fx.memory.root()).unwrap().head_id().is_err());
+    assert!(!fx.memory.root().join("work/late.md").exists());
+}
+
+/// Round 2 N6: at start, a `HEAD` file that cannot be put on disk (a directory is in the way) is a
+/// warning, not a failed start.
+#[tokio::test]
+async fn reconcile_warns_instead_of_failing_on_unrestorable_files() {
+    let fx = MemFixture::new();
+    fx.memory
+        .write_page("work/x.md", "# X\n", "x")
+        .await
+        .unwrap();
+    fx.memory
+        .write_page("work/y.md", "# Y\n", "y")
+        .await
+        .unwrap();
+    std::fs::remove_file(fx.memory.root().join("work/x.md")).unwrap();
+    std::fs::create_dir_all(fx.memory.root().join("work/x.md")).unwrap();
+    std::fs::remove_file(fx.memory.root().join("work/y.md")).unwrap();
+    fx.base
+        .sql(
+            "UPDATE kv SET value_json = '\"stale\"' WHERE key = 'memory.head'",
+            Vec::new(),
+        )
+        .await;
+    assert!(fx.memory.reconcile().await.unwrap());
+    assert!(fx.memory.root().join("work/x.md").is_dir());
+    assert_eq!(
+        std::fs::read_to_string(fx.memory.root().join("work/y.md")).unwrap(),
+        "# Y\n"
+    );
+}
+
+/// Round 2 N7 (reproduced): reconcile used to overwrite the owner's uncommitted edits with `HEAD`.
+/// It now restores only missing files and files still holding the last indexed version.
+#[tokio::test]
+async fn reconcile_keeps_owner_edits_and_restores_only_crash_leftovers() {
+    let fx = MemFixture::new();
+    let v1 = fx
+        .memory
+        .write_page("work/a.md", "# A\nv1\n", "v1")
+        .await
+        .unwrap();
+    fx.memory
+        .write_page("work/b.md", "# B\nv1\n", "b1")
+        .await
+        .unwrap();
+    let v2 = fx
+        .memory
+        .write_page("work/a.md", "# A\nv2\n", "v2")
+        .await
+        .unwrap();
+    let root = fx.memory.root().to_path_buf();
+
+    // Crash leftover: `ut.db` still at the commit before v2, disk still holds that version of a.md.
+    // The owner meanwhile edited b.md by hand.
+    std::fs::write(root.join("work/a.md"), "# A\nv1\n").unwrap();
+    std::fs::write(root.join("work/b.md"), "# B\nmy own edit\n").unwrap();
+    let before_v2 = fx.memory.history(3).await.unwrap()[1].sha.clone();
+    assert_ne!(before_v2, v1.commit_sha);
+    fx.base
+        .sql(
+            "UPDATE kv SET value_json = ?1 WHERE key = 'memory.head'",
+            vec![serde_json::Value::String(before_v2).to_string().into()],
+        )
+        .await;
+
+    assert!(fx.memory.reconcile().await.unwrap());
+    assert_eq!(
+        std::fs::read_to_string(root.join("work/a.md")).unwrap(),
+        "# A\nv2\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("work/b.md")).unwrap(),
+        "# B\nmy own edit\n"
+    );
+    assert_eq!(
+        fx.indexed_head().await.as_deref(),
+        Some(v2.commit_sha.as_str())
+    );
+
+    // With no usable indexed commit, a differing file is never overwritten either.
+    std::fs::write(root.join("work/a.md"), "# A\nhand\n").unwrap();
+    fx.base
+        .sql(
+            "UPDATE kv SET value_json = '\"stale\"' WHERE key = 'memory.head'",
+            Vec::new(),
+        )
+        .await;
+    assert!(fx.memory.reconcile().await.unwrap());
+    assert_eq!(
+        std::fs::read_to_string(root.join("work/a.md")).unwrap(),
+        "# A\nhand\n"
+    );
+}
+
+/// Round 2 N13: only `rules.md` itself goes through the rules channel; `rules/…` is an ordinary
+/// (owner-visibility) path and never rewrites `rules.md`.
+#[tokio::test]
+async fn only_rules_md_takes_the_rules_channel() {
+    let fx = MemFixture::new();
+    let owner = fx
+        .issue("r_rules_o", OriginKind::Owner, Venue::Client)
+        .await;
+    let job = fx
+        .issue("r_rules_j", OriginKind::Job, Venue::Workbench)
+        .await;
+    let rw = fx
+        .call(
+            &owner,
+            "untread.rules_write",
+            json!({ "content": "- Be direct." }),
+        )
+        .await;
+    assert!(rw.ok, "{rw:?}");
+
+    let w = fx
+        .call(
+            &owner,
+            "untread.memory_write",
+            json!({ "path": "rules/draft.md", "content": "- something else" }),
+        )
+        .await;
+    assert!(w.ok, "{w:?}");
+    assert!(w.result.get("managed_rules").is_none());
+    assert_eq!(w.result["path"], "rules/draft.md");
+    assert_eq!(
+        std::fs::read_to_string(fx.memory.root().join("rules.md")).unwrap(),
+        "- Be direct.\n"
+    );
+    let denied = fx
+        .call(
+            &job,
+            "untread.memory_write",
+            json!({ "path": "rules/draft.md", "content": "x" }),
+        )
+        .await;
+    assert!(!denied.ok, "{denied:?}");
 }

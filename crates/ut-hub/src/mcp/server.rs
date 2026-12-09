@@ -37,7 +37,8 @@ use super::policy::{
 };
 use super::redact::SecretRegistry;
 use super::token::{
-    TokenAuthority, TokenError, VerifiedRun, origin_to_str, scope_to_str, venue_to_str,
+    TokenAuthority, TokenError, VerifiedRun, ensure_run_live, origin_to_str, scope_to_str,
+    venue_to_str,
 };
 use crate::config::roles::RolesHandle;
 use crate::memory::{LONG_TERM_RULES_PATH, MemoryRepo, render_managed_block};
@@ -324,7 +325,7 @@ impl UntreadMcp {
             ToolId::MemoryWrite => self.exec_memory_write(run, access, args).await,
             ToolId::MemorySearch => self.exec_memory_search(run, args).await,
             ToolId::RulesRead => self.exec_rules_read().await,
-            ToolId::RulesWrite => self.exec_rules_write(args).await,
+            ToolId::RulesWrite => self.exec_rules_write(run, args).await,
 
             ToolId::ProgressUpdate
             | ToolId::ProgressGet
@@ -391,7 +392,7 @@ impl UntreadMcp {
         Ok(rel)
     }
 
-    /// `Full`: the text. `Scoped`: title, size and the explicit `summary:` field only — the same
+    /// `Full`: the text. `Scoped`: title, size and the explicit `ut_summary:` field only — the same
     /// rule as `self_list`, and nothing at all beyond title/size for birth/profile files, so
     /// `self_read` cannot be used to get round `self_profile` (review #3).
     async fn exec_self_read(
@@ -464,7 +465,7 @@ impl UntreadMcp {
             .commit_message
             .unwrap_or_else(|| format!("self: update {rel}"));
         let res = mem
-            .write_page(&rel, &params.content, &msg)
+            .write_page_guarded(&rel, &params.content, &msg, Some(live_run_guard(run)))
             .await
             .map_err(|e| e.to_string())?;
         Ok(json!({
@@ -562,8 +563,9 @@ impl UntreadMcp {
             serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
         let rel = normalize_rel_path(&params.path)
             .ok_or_else(|| "invalid path: must be relative inside agent-home".to_owned())?;
-        // Rules only through the rules path (same gate as `untread.rules_write`).
-        if rel == LONG_TERM_RULES_PATH || rel.starts_with("rules/") {
+        // Only `rules.md` itself goes through the rules channel (same gate as
+        // `untread.rules_write`); `rules/…` is an ordinary path with ordinary visibility (N13).
+        if rel == LONG_TERM_RULES_PATH {
             if access != ToolAccess::Full {
                 return Err(
                     "denied: writing long-term rules requires owner DM or client session"
@@ -571,7 +573,11 @@ impl UntreadMcp {
                 );
             }
             let (res, managed) = mem
-                .write_long_term_rules(&params.content, params.commit_message.as_deref())
+                .write_long_term_rules_guarded(
+                    &params.content,
+                    params.commit_message.as_deref(),
+                    Some(live_run_guard(run)),
+                )
                 .await
                 .map_err(|e| e.to_string())?;
             return Ok(json!({
@@ -602,7 +608,7 @@ impl UntreadMcp {
             .commit_message
             .unwrap_or_else(|| format!("memory: update {rel}"));
         let res = mem
-            .write_page(&rel, &params.content, &msg)
+            .write_page_guarded(&rel, &params.content, &msg, Some(live_run_guard(run)))
             .await
             .map_err(|e| e.to_string())?;
         Ok(json!({
@@ -622,6 +628,19 @@ impl UntreadMcp {
             .search(&params.query, vis, params.limit.unwrap_or(20))
             .await
             .map_err(|e| e.to_string())?;
+        // N9: a `Full` search that returns owner-private snippets is a `self/` read like any other;
+        // no audit row, no result.
+        for hit in hits.iter().filter(|h| h.visibility == "owner") {
+            audit_self_access(
+                &self.store,
+                run,
+                ToolId::MemorySearch.name(),
+                &hit.path,
+                ToolAccess::Full.grant_label(),
+                None,
+            )
+            .await?;
+        }
         Ok(json!({
             "visibilities": vis,
             "hits": hits,
@@ -639,12 +658,16 @@ impl UntreadMcp {
         }))
     }
 
-    async fn exec_rules_write(&self, args: Value) -> Result<Value, String> {
+    async fn exec_rules_write(&self, run: &VerifiedRun, args: Value) -> Result<Value, String> {
         let mem = self.require_memory()?;
         let params: ut_protocol::mcp::RulesWriteArgs =
             serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
         let (res, managed) = mem
-            .write_long_term_rules(&params.content, params.commit_message.as_deref())
+            .write_long_term_rules_guarded(
+                &params.content,
+                params.commit_message.as_deref(),
+                Some(live_run_guard(run)),
+            )
             .await
             .map_err(|e| e.to_string())?;
         let block = render_managed_block(&managed);
@@ -774,6 +797,13 @@ impl UntreadMcp {
             "note": "Queued in outbox (queued_unsent). The message has NOT been sent yet; do not tell the user it was sent.",
         }))
     }
+}
+
+/// N10: a memory write lands only if the run is still live (and its seat epoch unchanged) in the
+/// same `ut.db` transaction that indexes it; otherwise the commit is rolled back.
+fn live_run_guard(run: &VerifiedRun) -> crate::memory::WriteGuard {
+    let run = run.clone();
+    Box::new(move |tx| ensure_run_live(tx, &run).map_err(|e| format!("run no longer live: {e}")))
 }
 
 /// Error inside the `untread.send` write transaction (any `Err` rolls it back).

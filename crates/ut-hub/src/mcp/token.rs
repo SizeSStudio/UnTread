@@ -646,6 +646,40 @@ impl TokenAuthority {
     }
 }
 
+/// Re-checks, inside the caller's transaction, that `run` is still live: `runs` row
+/// `starting`/`running` with the same lane/attempt/origin/epoch, and for a seat-lane run the seat
+/// still on its epoch. Writes on a run's behalf (progress, memory) call it in the same transaction
+/// as the write, so a run that ended — or a seat that moved — after `verify` writes nothing
+/// (round 2 N10).
+pub(crate) fn ensure_run_live(
+    conn: &rusqlite::Connection,
+    run: &VerifiedRun,
+) -> Result<(), TokenError> {
+    let facts = load_run(conn, &run.run_id.0)?.ok_or(TokenError::RunNotActive)?;
+    if !facts.active() {
+        return Err(TokenError::RunNotActive);
+    }
+    if facts.lane != run.lane.0
+        || facts.attempt != run.attempt
+        || facts.origin_kind != origin_to_str(run.origin_kind)
+        || facts.epoch != run.epoch
+    {
+        return Err(TokenError::ClaimsMismatch);
+    }
+    if let Some(epoch) = run.epoch {
+        let seat: Option<i64> = conn
+            .query_row("SELECT epoch FROM seat WHERE role = 'main'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(StoreError::from)?;
+        if seat.map(|e| e as u64) != Some(epoch) {
+            return Err(TokenError::EpochChanged);
+        }
+    }
+    Ok(())
+}
+
 /// The facts of a `runs` row the token is bound to.
 struct RunFacts {
     lane: String,

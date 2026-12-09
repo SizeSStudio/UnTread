@@ -8,8 +8,16 @@
 //!    data for unchanged entries) so a plain `git status` stays clean;
 //! 4. updates `memory_docs` / `memory_fts` and `kv['memory.head']` in ONE `ut.db` transaction.
 //!
+//! Round 2: a path that is an existing directory, or whose parent is an existing file, is refused
+//! before step 2 (gix would otherwise replace a whole subtree with a blob, N6). If any step after
+//! the commit fails — including the caller's guard inside the step-4 transaction (run still live,
+//! N10) — `HEAD` goes back to the parent commit and the file with it.
+//!
 //! A crash between steps leaves `kv['memory.head'] != HEAD`; [`MemoryRepo::reconcile`] (run by
-//! [`MemoryRepo::open`] at start) then restores files and rebuilds the index from `HEAD`.
+//! [`MemoryRepo::open`] at start) then restores files and rebuilds the index from `HEAD`. It only
+//! restores files that are missing or still hold the last indexed version: anything else is an
+//! uncommitted edit by the owner and is kept, with a warning (N7). A file it cannot restore is a
+//! warning too, never a failed start.
 //! A lock file (`.git/ut-write.lock`, `flock`) keeps a second hub process from writing the same repo.
 
 use std::collections::HashMap;
@@ -30,6 +38,7 @@ use crate::mcp::policy::{
     fold_path, is_birth_profile_path, memory_visibility, normalize_rel_path, scoped_summary,
 };
 use crate::mcp::redact::SecretRegistry;
+use crate::store::WriteTx;
 use crate::store::{Store, StoreError, fts};
 
 const GIT_AUTHOR_NAME: &str = "UnTread";
@@ -46,6 +55,13 @@ pub enum MemoryError {
     InvalidPath,
     #[error("path differs only in letter case from existing `{0}`; use that spelling")]
     CaseCollision(String),
+    #[error("`{0}` is an existing directory; write a file inside it")]
+    PathIsDirectory(String),
+    #[error("`{0}` is an existing file, so it cannot be a directory")]
+    ParentIsFile(String),
+    /// The caller's guard refused inside the indexing transaction; the commit was rolled back.
+    #[error("refused: {0}")]
+    Refused(String),
     #[error("agent-home is locked by another hub process")]
     Locked,
     #[error("rules validation failed: {0}")]
@@ -112,7 +128,7 @@ pub struct MemoryPage {
 }
 
 /// One entry of a listing. Never carries body text: only the title, size and the explicit
-/// `summary:` field the owner wrote ([`scoped_summary`]; none for birth/profile files, review #3).
+/// `ut_summary:` field the owner wrote ([`scoped_summary`]; none for birth/profile files, review #3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryListItem {
     pub path: String,
@@ -144,6 +160,17 @@ pub struct SelfProfileDoc {
     pub raw_yaml: String,
     pub parsed: serde_json::Value,
     pub history: Vec<CommitSummary>,
+}
+
+/// Runs inside the `ut.db` transaction that indexes a write. An `Err` rolls the commit back
+/// (round 2 N10: the run must still be live and its seat epoch unchanged when the write lands).
+pub type WriteGuard = Box<dyn FnOnce(&WriteTx<'_>) -> Result<(), String> + Send>;
+
+/// The commit a write made, kept so a later failure can undo it.
+struct Committed {
+    sha: String,
+    id: gix::ObjectId,
+    parent: Option<gix::ObjectId>,
 }
 
 /// Manages the `agent-home` git repository and its SQLite FTS5 mirror.
@@ -230,6 +257,19 @@ impl MemoryRepo {
         content: &str,
         commit_message: &str,
     ) -> Result<WritePageResult, MemoryError> {
+        self.write_page_guarded(raw_path, content, commit_message, None)
+            .await
+    }
+
+    /// [`Self::write_page`] with a `guard` checked in the same `ut.db` transaction that indexes the
+    /// write; if it (or anything after the commit) fails, `HEAD` and the file are rolled back.
+    pub async fn write_page_guarded(
+        &self,
+        raw_path: &str,
+        content: &str,
+        commit_message: &str,
+        guard: Option<WriteGuard>,
+    ) -> Result<WritePageResult, MemoryError> {
         let rel = normalize_rel_path(raw_path).ok_or(MemoryError::InvalidPath)?;
         let msg = if commit_message.trim().is_empty() {
             format!("memory: update {rel}")
@@ -241,7 +281,7 @@ impl MemoryRepo {
         let root = self.root.clone();
         let rel_clone = rel.clone();
         let content_owned = content.to_owned();
-        let commit_sha = tokio::task::spawn_blocking(move || {
+        let committed = tokio::task::spawn_blocking(move || {
             commit_then_write(&root, &rel_clone, &content_owned, &msg)
         })
         .await
@@ -256,18 +296,36 @@ impl MemoryRepo {
             title,
             body: content.to_owned(),
         };
-        let sha = commit_sha.clone();
-        self.store
+        let sha = committed.sha.clone();
+        let indexed = self
+            .store
             .write(move |tx| {
+                if let Some(check) = guard {
+                    check(tx).map_err(MemoryError::Refused)?;
+                }
                 upsert_doc(tx, &doc, &sha)?;
                 set_indexed_head(tx, &sha)?;
-                Ok::<_, StoreError>(())
+                Ok::<_, MemoryError>(())
             })
-            .await?;
+            .await;
+        if let Err(e) = indexed {
+            let root = self.root.clone();
+            let rel_clone = rel.clone();
+            let undo =
+                tokio::task::spawn_blocking(move || rollback_commit(&root, &rel_clone, &committed))
+                    .await
+                    .map_err(|e| MemoryError::Join(e.to_string()))
+                    .and_then(|r| r);
+            if let Err(undo_err) = undo {
+                // `kv['memory.head']` still names the old commit, so the next start reconciles.
+                tracing::warn!(path = %rel, error = %undo_err, "agent-home: rolling back a failed write failed");
+            }
+            return Err(e);
+        }
 
         Ok(WritePageResult {
             path: rel,
-            commit_sha,
+            commit_sha: committed.sha,
             bytes,
             visibility,
         })
@@ -385,14 +443,25 @@ impl MemoryRepo {
     }
 
     /// If `ut.db` was not built from the current `HEAD` (crash mid-write, repo edited by hand),
-    /// restores working-tree files that differ from `HEAD`, rewrites `.git/index`, and rebuilds
-    /// `memory_docs` / `memory_fts`. Returns whether a rebuild happened.
+    /// restores working-tree files that are missing or still hold the last indexed version,
+    /// rewrites `.git/index`, and rebuilds `memory_docs` / `memory_fts`. Returns whether a rebuild
+    /// happened.
     pub async fn reconcile(&self) -> Result<bool, MemoryError> {
         let root = self.root.clone();
         let head = tokio::task::spawn_blocking(move || head_sha(&root))
             .await
             .map_err(|e| MemoryError::Join(e.to_string()))??;
-        let indexed: Option<String> = self
+        let indexed = self.indexed_head().await?;
+        if indexed.as_deref() == Some(head.as_str()) {
+            return Ok(false);
+        }
+        tracing::info!(indexed = ?indexed, head = %head, "agent-home index out of date; rebuilding from HEAD");
+        self.rebuild_index().await?;
+        Ok(true)
+    }
+
+    async fn indexed_head(&self) -> Result<Option<String>, MemoryError> {
+        Ok(self
             .store
             .read(|conn| {
                 Ok::<_, StoreError>(
@@ -405,22 +474,19 @@ impl MemoryRepo {
                 )
             })
             .await?
-            .and_then(|v| serde_json::from_str(&v).ok());
-        if indexed.as_deref() == Some(head.as_str()) {
-            return Ok(false);
-        }
-        tracing::info!(indexed = ?indexed, head = %head, "agent-home index out of date; rebuilding from HEAD");
-        self.rebuild_index().await?;
-        Ok(true)
+            .and_then(|v| serde_json::from_str(&v).ok()))
     }
 
-    /// Rebuilds the working tree (files that differ), `.git/index` and the `ut.db` index from `HEAD`.
+    /// Rebuilds the working tree (only files safe to restore, see [`Self::reconcile`]),
+    /// `.git/index` and the `ut.db` index from `HEAD`.
     pub async fn rebuild_index(&self) -> Result<usize, MemoryError> {
         let _guard = self.write_lock.lock().await;
+        let indexed = self.indexed_head().await?;
         let root = self.root.clone();
-        let (head, docs) = tokio::task::spawn_blocking(move || restore_from_head(&root))
-            .await
-            .map_err(|e| MemoryError::Join(e.to_string()))??;
+        let (head, docs) =
+            tokio::task::spawn_blocking(move || restore_from_head(&root, indexed.as_deref()))
+                .await
+                .map_err(|e| MemoryError::Join(e.to_string()))??;
 
         let count = docs.len();
         self.store
@@ -485,6 +551,17 @@ impl MemoryRepo {
         content: &str,
         commit_message: Option<&str>,
     ) -> Result<(WritePageResult, ManagedRules), MemoryError> {
+        self.write_long_term_rules_guarded(content, commit_message, None)
+            .await
+    }
+
+    /// [`Self::write_long_term_rules`] with a [`WriteGuard`] (see [`Self::write_page_guarded`]).
+    pub async fn write_long_term_rules_guarded(
+        &self,
+        content: &str,
+        commit_message: Option<&str>,
+        guard: Option<WriteGuard>,
+    ) -> Result<(WritePageResult, ManagedRules), MemoryError> {
         // Validate BEFORE touching disk or git so a rejected edit leaves the repo untouched.
         let managed = build_managed_rules(content, &self.secrets)?;
         let msg = commit_message
@@ -496,7 +573,7 @@ impl MemoryRepo {
             format!("{}\n", managed.text)
         };
         let write_res = self
-            .write_page(LONG_TERM_RULES_PATH, &persisted, msg)
+            .write_page_guarded(LONG_TERM_RULES_PATH, &persisted, msg, guard)
             .await?;
         self.rules_tx.send_replace(Some(managed.clone()));
         Ok((write_res, managed))
@@ -597,13 +674,45 @@ fn check_case_collision(index: &gix::index::File, rel: &str) -> Result<(), Memor
     Ok(())
 }
 
+/// Refuses `rel` if it is an existing directory, or if one of its parents is an existing file —
+/// in `HEAD` or on disk (N6: the tree editor would swap a whole subtree for a blob, and the next
+/// start could not put that on disk).
+fn check_path_kind(index: &gix::index::File, root: &Path, rel: &str) -> Result<(), MemoryError> {
+    let as_dir = format!("{rel}/");
+    for entry in index.entries() {
+        let path = entry.path(index).to_string();
+        if path.starts_with(&as_dir) {
+            return Err(MemoryError::PathIsDirectory(rel.to_owned()));
+        }
+        if rel.starts_with(&format!("{path}/")) {
+            return Err(MemoryError::ParentIsFile(path));
+        }
+    }
+    if root.join(rel).is_dir() {
+        return Err(MemoryError::PathIsDirectory(rel.to_owned()));
+    }
+    let mut acc = PathBuf::new();
+    let segs: Vec<&str> = rel.split('/').collect();
+    for seg in &segs[..segs.len().saturating_sub(1)] {
+        acc.push(seg);
+        let on_disk = root.join(&acc);
+        if on_disk.exists() && !on_disk.is_dir() {
+            return Err(MemoryError::ParentIsFile(
+                acc.to_string_lossy().replace('\\', "/"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Commits `content` at `rel_path` on `HEAD`, then puts the file on disk and syncs `.git/index`.
+/// If either of the last two fails, the commit is rolled back before returning the error.
 fn commit_then_write(
     root: &Path,
     rel_path: &str,
     content: &str,
     commit_message: &str,
-) -> Result<String, MemoryError> {
+) -> Result<Committed, MemoryError> {
     let repo = gix::open(root).map_err(|e| git_err("open")(&e))?;
     let (base_tree, parents) = match repo.head_id() {
         Ok(head_id) => {
@@ -619,6 +728,7 @@ fn commit_then_write(
         .index_from_tree(&base_tree.id)
         .map_err(|e| git_err("index_from_tree")(&e))?;
     check_case_collision(&old_index, rel_path)?;
+    check_path_kind(&old_index, root, rel_path)?;
 
     let blob_id = repo
         .write_blob(content.as_bytes())
@@ -644,6 +754,7 @@ fn commit_then_write(
     };
     let mut time_buf = gix::date::parse::TimeBuf::default();
     let sig_ref = sig.to_ref(&mut time_buf);
+    let parent = parents.first().copied();
     let commit_id = repo
         .commit_as(
             sig_ref,
@@ -653,11 +764,89 @@ fn commit_then_write(
             new_tree_id,
             parents,
         )
-        .map_err(|e| git_err("commit_as")(&e))?;
+        .map_err(|e| git_err("commit_as")(&e))?
+        .detach();
+    let committed = Committed {
+        sha: commit_id.to_hex().to_string(),
+        id: commit_id,
+        parent,
+    };
 
-    atomic_write(root, rel_path, content.as_bytes())?;
-    sync_git_index(&repo, root, &new_tree_id, &[rel_path])?;
-    Ok(commit_id.to_hex().to_string())
+    let placed = atomic_write(root, rel_path, content.as_bytes())
+        .and_then(|()| sync_git_index(&repo, root, &new_tree_id, &[rel_path]));
+    if let Err(e) = placed {
+        if let Err(undo) = rollback_commit(root, rel_path, &committed) {
+            tracing::warn!(path = rel_path, error = %undo, "agent-home: rolling back a failed write failed");
+        }
+        return Err(e);
+    }
+    Ok(committed)
+}
+
+/// Puts `HEAD` back on the commit's parent (or unborn) and `rel` on disk and in `.git/index` back
+/// to the parent's version. Only acts while `HEAD` is still the commit being undone.
+fn rollback_commit(root: &Path, rel: &str, c: &Committed) -> Result<(), MemoryError> {
+    use gix::refs::Target;
+    use gix::refs::transaction::PreviousValue;
+
+    let repo = gix::open(root).map_err(|e| git_err("open")(&e))?;
+    let head = repo.head_id().ok().map(|id| id.detach());
+    if head != Some(c.id) {
+        return Err(MemoryError::Git(
+            "HEAD moved since the write; not rolling back".to_owned(),
+        ));
+    }
+    let name = repo
+        .head_name()
+        .map_err(|e| git_err("head name")(&e))?
+        .ok_or_else(|| MemoryError::Git("detached HEAD; not rolling back".to_owned()))?;
+    let tree_id = match c.parent {
+        Some(parent) => {
+            repo.reference(
+                name,
+                parent,
+                PreviousValue::MustExistAndMatch(Target::Object(c.id)),
+                "ut: roll back failed memory write",
+            )
+            .map_err(|e| git_err("reset HEAD")(&e))?;
+            repo.find_commit(parent)
+                .map_err(|e| git_err("find_commit")(&e))?
+                .tree_id()
+                .map_err(|e| git_err("tree_id")(&e))?
+                .detach()
+        }
+        None => {
+            repo.find_reference(name.as_ref())
+                .map_err(|e| git_err("find HEAD ref")(&e))?
+                .delete()
+                .map_err(|e| git_err("delete HEAD ref")(&e))?;
+            repo.empty_tree().id
+        }
+    };
+    let index = repo
+        .index_from_tree(&tree_id)
+        .map_err(|e| git_err("index_from_tree")(&e))?;
+    let previous = index
+        .entry_by_path(rel.into())
+        .map(|e| e.id)
+        .map(|id| repo.find_object(id).map(|o| o.data.clone()))
+        .transpose()
+        .map_err(|e| git_err("find blob")(&e))?;
+    let fresh: Vec<&str> = match previous {
+        Some(bytes) => {
+            atomic_write(root, rel, &bytes)?;
+            vec![rel]
+        }
+        None => {
+            match fs::remove_file(root.join(rel)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+            Vec::new()
+        }
+    };
+    sync_git_index(&repo, root, &tree_id, &fresh)
 }
 
 /// Writes via a temp file in the same directory + fsync + rename.
@@ -722,8 +911,14 @@ fn sync_git_index(
     Ok(())
 }
 
-/// Reads every blob of `HEAD`, restores files on disk that differ, and syncs `.git/index`.
-fn restore_from_head(root: &Path) -> Result<(String, Vec<IndexedDoc>), MemoryError> {
+/// Reads every blob of `HEAD` and syncs `.git/index`. A file on disk that differs from `HEAD` is
+/// restored only if it is missing or still holds the version of the last indexed commit (a crash
+/// between commit and disk write); any other difference is the owner's uncommitted edit and is kept
+/// with a warning (N7). A file that cannot be restored is a warning, not an error (N6).
+fn restore_from_head(
+    root: &Path,
+    indexed: Option<&str>,
+) -> Result<(String, Vec<IndexedDoc>), MemoryError> {
     let repo = gix::open(root).map_err(|e| git_err("open")(&e))?;
     let Ok(head_id) = repo.head_id() else {
         return Ok((UNBORN.to_owned(), Vec::new()));
@@ -737,6 +932,12 @@ fn restore_from_head(root: &Path) -> Result<(String, Vec<IndexedDoc>), MemoryErr
     let index = repo
         .index_from_tree(&tree_id)
         .map_err(|e| git_err("index_from_tree")(&e))?;
+    // The tree `ut.db` was last built from: what a file holds if a write crashed before reaching disk.
+    let indexed_index = indexed
+        .and_then(|sha| gix::ObjectId::from_hex(sha.as_bytes()).ok())
+        .and_then(|id| repo.find_commit(id).ok())
+        .and_then(|c| c.tree_id().ok().map(|t| t.detach()))
+        .and_then(|t| repo.index_from_tree(&t).ok());
     let mut docs = Vec::with_capacity(index.entries().len());
     let mut restored: Vec<String> = Vec::new();
     for entry in index.entries() {
@@ -745,9 +946,34 @@ fn restore_from_head(root: &Path) -> Result<(String, Vec<IndexedDoc>), MemoryErr
             .find_object(entry.id)
             .map_err(|e| git_err("find blob")(&e))?;
         let bytes = blob.data.clone();
-        if fs::read(root.join(&rel)).ok().as_deref() != Some(bytes.as_slice()) {
-            atomic_write(root, &rel, &bytes)?;
-            restored.push(rel.clone());
+        let full = root.join(&rel);
+        let on_disk = fs::read(&full);
+        let restore = match &on_disk {
+            Ok(disk) if disk.as_slice() == bytes.as_slice() => false,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !full.is_dir() => true,
+            Ok(disk) => {
+                let was_indexed_version = indexed_index
+                    .as_ref()
+                    .and_then(|ix| ix.entry_by_path(rel.as_str().into()))
+                    .and_then(|e| repo.find_object(e.id).ok())
+                    .is_some_and(|o| o.data.as_slice() == disk.as_slice());
+                if !was_indexed_version {
+                    tracing::warn!(path = %rel, "agent-home: keeping an uncommitted edit that differs from HEAD");
+                }
+                was_indexed_version
+            }
+            Err(e) => {
+                tracing::warn!(path = %rel, error = %e, "agent-home: cannot read file to reconcile; leaving it");
+                false
+            }
+        };
+        if restore {
+            match atomic_write(root, &rel, &bytes) {
+                Ok(()) => restored.push(rel.clone()),
+                Err(e) => {
+                    tracing::warn!(path = %rel, error = %e, "agent-home: cannot restore file from HEAD; leaving it");
+                }
+            }
         }
         let body = String::from_utf8_lossy(&bytes).into_owned();
         docs.push(IndexedDoc {

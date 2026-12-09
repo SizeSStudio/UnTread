@@ -8,7 +8,7 @@ mod tests;
 
 pub use repo::{
     CommitSummary, MemoryError, MemoryListItem, MemoryPage, MemoryRepo, MemorySearchHit,
-    MemoryVisibility, SelfProfileDoc, WritePageResult,
+    MemoryVisibility, SelfProfileDoc, WriteGuard, WritePageResult,
 };
 pub use rules::{
     LONG_TERM_RULES_PATH, MANAGED_END_MARKER, MANAGED_START_PREFIX, MAX_RULES_BYTES, RulesError,
