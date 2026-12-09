@@ -201,7 +201,7 @@ pub(crate) fn pairing_view(store: AppStore) -> impl IntoElement {
                                         store.read(|app| {
                                             SharedString::from(format!(
                                                 "一次性配对链接（仅显示一次）：{}",
-                                                app.generated_invite_link.as_deref().unwrap_or("")
+                                                app.generated_invite_link.as_ref().map_or("", |l| l.0.as_str())
                                             ))
                                         })
                                     })
@@ -226,7 +226,7 @@ pub(crate) fn pairing_view(store: AppStore) -> impl IntoElement {
                         "pair-link-input",
                         "untread://pair?hub=...&relay=...&pub=...#<secret>",
                         false,
-                        move || store.read(|app| app.pairing_link_input.clone()),
+                        move || store.read(|app| app.pairing_link_input.to_string()),
                         move |v| store.set_pairing_link_input(v.to_owned()),
                     ))
                     .child(text_field(

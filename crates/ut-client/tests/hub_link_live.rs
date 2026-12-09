@@ -37,6 +37,23 @@ enum Script {
     Serve { drop_after: Option<usize> },
     /// Answer `Hello` with a refusal code this build doesn't know, then close.
     RefuseUnknown,
+    /// Serve, but the Bootstrap reply has a shape this build can't decode (a newer hub).
+    BreakBootstrap,
+}
+
+/// Breaks the first object that looks like a Bootstrap (has `hub` and `seq`): `seq` becomes text.
+fn break_bootstrap(v: &mut serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Object(m) => {
+            if m.contains_key("hub") && m.contains_key("seq") {
+                m.insert("seq".into(), serde_json::json!("not a number"));
+                return true;
+            }
+            m.values_mut().any(break_bootstrap)
+        }
+        serde_json::Value::Array(a) => a.iter_mut().any(break_bootstrap),
+        _ => false,
+    }
 }
 
 struct Responder {
@@ -100,7 +117,7 @@ async fn responder(hub_kp: StaticKeypair, device_pub: String, scripts: Vec<Scrip
                         "reason": { "code": "reason_from_the_future" },
                         "message": "newer hub"
                     })],
-                    Script::Serve { .. } => {
+                    Script::Serve { .. } | Script::BreakBootstrap => {
                         if let ClientFrame::Auth(ref proof) = frame
                             && let Some(ref ch) = last_challenge
                         {
@@ -116,7 +133,13 @@ async fn responder(hub_kp: StaticKeypair, device_pub: String, scripts: Vec<Scrip
                                     last_challenge = Some(ch.clone());
                                 }
                             })
-                            .map(|f| serde_json::to_value(f).expect("ser"))
+                            .map(|f| {
+                                let mut v = serde_json::to_value(f).expect("ser");
+                                if matches!(script, Script::BreakBootstrap) {
+                                    break_bootstrap(&mut v);
+                                }
+                                v
+                            })
                             .collect()
                     }
                 };
@@ -130,6 +153,7 @@ async fn responder(hub_kp: StaticKeypair, device_pub: String, scripts: Vec<Scrip
                 }
                 let stop = match script {
                     Script::RefuseUnknown => true,
+                    Script::BreakBootstrap => false,
                     Script::Serve { drop_after } => drop_after.is_some_and(|n| frames >= n),
                 };
                 if stop {
@@ -311,6 +335,233 @@ async fn unknown_refusals_hit_the_cap_then_stop_redialling() {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(l.rec.pump(&mut l.session), Pumped::Terminal);
         assert_eq!(*r.connections.lock().unwrap(), dialled);
+    })
+    .await
+    .expect("bounded");
+}
+
+/// A hub behind a "relay" that keeps the session across a drop: the 101 carries an `x-ut-resume`
+/// token, a redial with it re-attaches the same Noise channel (no new handshake), and the hub then
+/// sends a `Beat` with its seq, as `ut-hub` does on `Resumed`. The first `Write` is applied but its
+/// reply and event are lost with the socket: the client must reconcile on its own.
+struct Resumable {
+    addr: std::net::SocketAddr,
+    seen: Arc<Mutex<Vec<ClientFrame>>>,
+    connections: Arc<Mutex<usize>>,
+    hub_seq: Arc<Mutex<i64>>,
+}
+
+async fn resumable_responder(hub_kp: StaticKeypair, device_pub: String) -> Resumable {
+    use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let connections = Arc::new(Mutex::new(0));
+    let hub_seq = Arc::new(Mutex::new(0i64));
+    let hub_id = derive_hub_id(hub_kp.public_key());
+    let fake = Arc::new(Mutex::new({
+        let mut f = FakeHub::demo();
+        f.hub_id = hub_id;
+        f.register_device_key(DeviceId::from(DEVICE), device_pub.clone());
+        f
+    }));
+    let (seen_c, conns_c, seq_c) = (seen.clone(), connections.clone(), hub_seq.clone());
+    tokio::spawn(async move {
+        let mut kept: Option<SecureChannel> = None;
+        let mut lost_once = false;
+        while let Ok((stream, _)) = listener.accept().await {
+            *conns_c.lock().unwrap() += 1;
+            let asked = Arc::new(Mutex::new(None::<String>));
+            let asked_c = asked.clone();
+            let cb = move |req: &Request, mut resp: Response| {
+                *asked_c.lock().unwrap() = req
+                    .headers()
+                    .get("x-ut-resume")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                resp.headers_mut()
+                    .insert("x-ut-resume", TOKEN.parse().expect("header"));
+                Ok(resp)
+            };
+            let mut ws = tokio_tungstenite::accept_hdr_async(stream, cb)
+                .await
+                .expect("ws accept");
+            let resumed = asked.lock().unwrap().as_deref() == Some(TOKEN);
+            let mut chan = if resumed {
+                kept.take().expect("a session to resume")
+            } else {
+                let mut hs = NoiseHandshake::new_responder(&hub_kp).expect("responder");
+                let Some(Ok(Message::Binary(m1))) = ws.next().await else {
+                    continue;
+                };
+                let env1 = Envelope::decode(&m1).expect("m1");
+                let cid = env1.channel_id;
+                hs.read_message(&env1.payload).expect("read m1");
+                let m2 = hs.write_message(&[]).expect("m2");
+                let env2 = Envelope::new(EnvelopeKind::Handshake, cid, 1, m2).expect("env2");
+                ws.send(Message::Binary(env2.encode().expect("enc").into()))
+                    .await
+                    .expect("send m2");
+                let chan = SecureChannel::new(cid, hs.into_transport().expect("transport"));
+                fake.lock()
+                    .unwrap()
+                    .set_handshake_hash(*chan.handshake_hash());
+                chan
+            };
+            let mut out: Vec<HubFrame> = Vec::new();
+            if resumed {
+                let seq = fake.lock().unwrap().seq;
+                out.push(HubFrame::Beat(ut_protocol::api::stream::Beat {
+                    seq,
+                    status: None,
+                }));
+            }
+            let mut drop_now = false;
+            loop {
+                for f in out.drain(..) {
+                    let pt = serde_json::to_vec(&f).expect("ser");
+                    for e in chan.seal_message(&pt).expect("seal") {
+                        let _ = ws
+                            .send(Message::Binary(e.encode().expect("enc").into()))
+                            .await;
+                    }
+                }
+                if drop_now {
+                    break;
+                }
+                let Some(Ok(Message::Binary(bytes))) = ws.next().await else {
+                    break;
+                };
+                let env = Envelope::decode(&bytes).expect("env");
+                let Some(pt) = chan.open_envelope(&env).expect("open") else {
+                    continue;
+                };
+                let frame: ClientFrame = serde_json::from_slice(&pt).expect("client frame");
+                seen_c.lock().unwrap().push(frame.clone());
+                let is_write = matches!(frame, ClientFrame::Write { .. });
+                let replies = fake.lock().unwrap().handle_frame(frame);
+                *seq_c.lock().unwrap() = fake.lock().unwrap().seq;
+                if is_write && !lost_once {
+                    // Applied, but the reply and its event die with the socket.
+                    lost_once = true;
+                    drop_now = true;
+                    continue;
+                }
+                out = replies;
+            }
+            // Drop without a close frame; keep the channel for a resume.
+            kept = Some(chan);
+        }
+    });
+    Resumable {
+        addr,
+        seen,
+        connections,
+        hub_seq,
+    }
+}
+
+/// Wiring ④ M2: the link drops while the relay keeps the session. The client resumes on the same
+/// channel (no new handshake), subscribes from its durable cursor and re-sends the unanswered write
+/// under the same op id: the lost reply and event both arrive, nothing is skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_reconciles_lost_reply_and_event_without_a_new_session() {
+    tokio::time::timeout(Duration::from_secs(60), async {
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+        let hub_kp = StaticKeypair::generate().expect("hub key");
+        let device = key_store
+            .generate_and_store(&derive_hub_id(hub_kp.public_key()))
+            .expect("device key");
+        let r = resumable_responder(hub_kp.clone(), device.public_key_base64()).await;
+        let mut l = live(&hub_kp, r.addr, &key_store).await;
+        pump_until(&mut l, Duration::from_secs(10), |s| {
+            s.connection.state().is_connected()
+        })
+        .await;
+        let before = l.session.store.last_seq;
+
+        let op = l
+            .session
+            .send_command(Command::ThreadSend {
+                lane: LaneId::from("console:main"),
+                text: "across the blip".into(),
+                attachments: vec![],
+            })
+            .expect("write");
+        let hub_seq = r.hub_seq.clone();
+        let log = pump_until(&mut l, Duration::from_secs(20), move |s| {
+            let want = *hub_seq.lock().unwrap();
+            s.connection.state().is_connected()
+                && s.write_queue.active_count() == 0
+                && want > before
+                && s.store.last_seq == want
+        })
+        .await;
+        assert!(
+            !log.iter().any(|p| matches!(p, Pumped::Dropped(_))),
+            "a resume is not a reconnect: {log:?}"
+        );
+        assert_eq!(*r.connections.lock().unwrap(), 2, "one resume redial");
+        let seen = r.seen.lock().unwrap();
+        let hellos = seen
+            .iter()
+            .filter(|f| matches!(f, ClientFrame::Hello(_)))
+            .count();
+        assert_eq!(hellos, 1, "same session: no second handshake");
+        let writes = seen
+            .iter()
+            .filter(|f| matches!(f, ClientFrame::Write { client_op_id, .. } if *client_op_id == op))
+            .count();
+        assert_eq!(
+            writes, 2,
+            "the unanswered write was re-sent under the same op id"
+        );
+        assert!(
+            seen.iter()
+                .any(|f| matches!(f, ClientFrame::Subscribe { after: Some(a) } if *a == before)),
+            "subscribed again from the durable cursor"
+        );
+    })
+    .await
+    .expect("bounded");
+}
+
+/// Wiring ④ M3: a Bootstrap this build can't decode is terminal (upgrade required), not a drop:
+/// no redial, so no 1 Hz reconnect-and-bootstrap storm.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undecodable_bootstrap_is_terminal_and_never_redials() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+        let hub_kp = StaticKeypair::generate().expect("hub key");
+        let device = key_store
+            .generate_and_store(&derive_hub_id(hub_kp.public_key()))
+            .expect("device key");
+        let r = responder(
+            hub_kp.clone(),
+            device.public_key_base64(),
+            vec![Script::BreakBootstrap; 5],
+        )
+        .await;
+        let mut l = live(&hub_kp, r.addr, &key_store).await;
+        let log = pump_until(&mut l, Duration::from_secs(10), |s| {
+            s.connection.state().is_terminal()
+        })
+        .await;
+        match l.session.connection.state() {
+            ConnectionState::Refused(r) => assert!(
+                matches!(r.reason, RefusalReason::UpgradeRequired { .. }),
+                "{r:?}"
+            ),
+            other => panic!("expected Refused(UpgradeRequired), got {other:?}"),
+        }
+        assert!(
+            !log.iter().any(|p| matches!(p, Pumped::Dropped(_))),
+            "no redial: {log:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(l.rec.pump(&mut l.session), Pumped::Terminal);
+        assert_eq!(*r.connections.lock().unwrap(), 1, "dialled once");
     })
     .await
     .expect("bounded");

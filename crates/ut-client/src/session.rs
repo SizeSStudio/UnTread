@@ -2,7 +2,7 @@
 //! [`ClientStore`], and an async event-driven [`HubTransport`] (backed by [`FakeHub`] in
 //! offline/UI tests).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
@@ -48,6 +48,12 @@ pub trait HubTransport {
     /// Blocks until a frame may have arrived or `max` has passed, whichever is first. For waits off
     /// the UI thread (pairing); the UI pump uses [`Self::poll`] only.
     fn wait_for_activity(&mut self, max: std::time::Duration);
+
+    /// `true` once after the relay resumed this session (`x-ut-resume`): frames in flight may have
+    /// been lost both ways and the session reconciles. Transports without resume never say so.
+    fn take_resumed(&mut self) -> bool {
+        false
+    }
 }
 
 /// In-memory [`HubTransport`] wrapping [`FakeHub`] for tests and offline desktop runs.
@@ -262,7 +268,8 @@ pub struct ClientSession<T: HubTransport = FakeHubTransport> {
     pub transport: T,
     challenge_signer: ChallengeSigner,
     pending_queries: HashMap<u64, Query>,
-    pending_blob_puts: HashSet<u64>,
+    /// In-flight `BlobPut` chunks by request id, kept to re-send after a resume.
+    pending_blob_puts: HashMap<u64, ClientFrame>,
     blob_put_outcomes: Vec<BlobPutOutcome>,
     last_write_outcomes: Vec<WriteOutcome>,
     last_api_error: Option<ApiError>,
@@ -335,7 +342,7 @@ impl<T: HubTransport> ClientSession<T> {
             transport,
             challenge_signer,
             pending_queries: HashMap::new(),
-            pending_blob_puts: HashSet::new(),
+            pending_blob_puts: HashMap::new(),
             blob_put_outcomes: Vec::new(),
             last_write_outcomes: Vec::new(),
             last_api_error: None,
@@ -451,8 +458,7 @@ impl<T: HubTransport> ClientSession<T> {
         let req_id = self.connection.alloc_request_id();
         let prefix = &sha256[..sha256.len().min(16)];
         let client_op_id = ClientOpId(format!("blob_{prefix}_{offset}"));
-        self.pending_blob_puts.insert(req_id);
-        self.send_frames(vec![ClientFrame::Write {
+        let frame = ClientFrame::Write {
             id: req_id,
             client_op_id,
             command: Command::BlobPut {
@@ -461,7 +467,9 @@ impl<T: HubTransport> ClientSession<T> {
                 total,
                 data,
             },
-        }])?;
+        };
+        self.pending_blob_puts.insert(req_id, frame.clone());
+        self.send_frames(vec![frame])?;
         Ok(req_id)
     }
 
@@ -507,12 +515,17 @@ impl<T: HubTransport> ClientSession<T> {
     /// and write queue, and transmitting any resulting outbound frames.
     pub fn poll_events(&mut self) -> Result<usize, SessionError> {
         let frames = self.transport.poll().map_err(SessionError::Transport)?;
+        if self.transport.take_resumed() {
+            self.on_resumed()?;
+        }
         let count = frames.len();
         let mut should_persist = false;
         for frame in frames {
-            let is_blob_reply =
-                matches!(&frame, HubFrame::Reply { id, .. } if self.pending_blob_puts.contains(id));
-            if !is_blob_reply {
+            // Streaming text (Delta / Snapshot) and blob chunk replies don't change what the cache
+            // holds; writing cache.json for each of them would hit the disk ~20×/s on the UI thread.
+            let transient = matches!(&frame, HubFrame::Delta(_) | HubFrame::Snapshot(_))
+                || matches!(&frame, HubFrame::Reply { id, .. } if self.pending_blob_puts.contains_key(id));
+            if !transient {
                 should_persist = true;
             }
             let outgoing = self.ingest_hub_frame(frame)?;
@@ -571,9 +584,45 @@ impl<T: HubTransport> ClientSession<T> {
         delay
     }
 
+    /// The relay resumed the session (relay contract, *Loss and reconciliation*): anything in
+    /// flight may be lost both ways. Subscribe again from the durable cursor (or re-ask for the
+    /// Bootstrap), re-send unanswered queries and blob chunks under their ids (the hub answers a
+    /// repeated write id from `client_ops`), and put in-flight writes back to `Pending` so they go
+    /// out again with the same `ClientOpId`. A resume mid-handshake can't be reconciled: `Err`, and
+    /// the caller starts a new session.
+    pub fn on_resumed(&mut self) -> Result<(), SessionError> {
+        let Some(mut frames) = self.connection.on_resumed() else {
+            return Err(SessionError::Transport(
+                "会话续接时握手尚未完成，重新连接".to_owned(),
+            ));
+        };
+        let mut queries: Vec<(u64, Query)> = self
+            .pending_queries
+            .iter()
+            .map(|(id, q)| (*id, q.clone()))
+            .collect();
+        queries.sort_by_key(|(id, _)| *id);
+        frames.extend(
+            queries
+                .into_iter()
+                .map(|(id, query)| ClientFrame::Query { id, query }),
+        );
+        let mut blobs: Vec<(u64, ClientFrame)> = self
+            .pending_blob_puts
+            .iter()
+            .map(|(id, f)| (*id, f.clone()))
+            .collect();
+        blobs.sort_by_key(|(id, _)| *id);
+        frames.extend(blobs.into_iter().map(|(_, f)| f));
+        self.write_queue.on_disconnect();
+        self.send_frames(frames)?;
+        self.flush_writes()?;
+        Ok(())
+    }
+
     /// In-flight writes back to `Pending` (same `ClientOpId`), in-flight blob chunks failed.
     fn revert_in_flight(&mut self, reason: &str) {
-        for req_id in self.pending_blob_puts.drain() {
+        for (req_id, _) in self.pending_blob_puts.drain() {
             self.blob_put_outcomes.push(BlobPutOutcome::Failed {
                 req_id,
                 error: Box::new(ApiError {
@@ -683,7 +732,7 @@ impl<T: HubTransport> ClientSession<T> {
                             }
                             Reply::Written(_) => {}
                         }
-                    } else if self.pending_blob_puts.remove(&id) {
+                    } else if self.pending_blob_puts.remove(&id).is_some() {
                         match *reply {
                             Reply::Written(ack) => {
                                 if let WriteResult::BlobStored { blob, complete } = ack.result {

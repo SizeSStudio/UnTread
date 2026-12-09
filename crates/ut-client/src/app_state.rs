@@ -19,6 +19,7 @@ use ut_protocol::api::views::{
     ThreadStatus, ThreadView, WaitingKind, WaitingView,
 };
 use ut_protocol::api::{Command, Decision, ErrorCode, HubFrame, WriteResult};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::blob_spool::{
     ChunkReader, DEFAULT_MAX_ATTACHMENT_BYTES, SpoolWriter, SpooledBlob, UploadWakeup,
@@ -293,11 +294,13 @@ pub struct DesktopAppState {
     /// Keychain store holding per-hub Ed25519 private keys (mock in tests/demo, native OS on desktop).
     pub key_store: DeviceKeyStore,
     /// Pairing link input buffer on the Pairing screen.
-    pub pairing_link_input: String,
+    /// Holds the link's `#secret`: wiped on every change, clear and drop.
+    pub pairing_link_input: Zeroizing<String>,
     /// Self-declared device name submitted during pairing.
     pub pairing_device_name: String,
     /// One-time invite link returned by `Command::PairInvite` (shown once, never persisted).
-    pub generated_invite_link: Option<String>,
+    /// The one-time link (secret fragment included): zeroized when dropped.
+    pub generated_invite_link: Option<ut_protocol::api::types::SecretToken>,
     /// Action waiting for explicit user confirmation (`action.confirm == true`).
     pub confirming_action: Option<(ProjectId, ActionId)>,
     /// Short factual feedback notice shown at top of workspace.
@@ -387,7 +390,7 @@ impl DesktopAppState {
             outbox_drafts: BTreeMap::new(),
             conflict_notice: None,
             key_store,
-            pairing_link_input: String::new(),
+            pairing_link_input: Zeroizing::new(String::new()),
             pairing_device_name: "我的桌面设备".to_owned(),
             generated_invite_link: None,
             confirming_action: None,
@@ -744,7 +747,8 @@ impl DesktopAppState {
 
     /// Updates the pasted pairing link input buffer.
     pub fn set_pairing_link_input(&mut self, value: String) {
-        self.pairing_link_input = value;
+        self.pairing_link_input.zeroize();
+        self.pairing_link_input = Zeroizing::new(value);
     }
 
     /// Updates the device name input buffer for pairing.
@@ -814,7 +818,7 @@ impl DesktopAppState {
 
                 // Swap session and wipe all per-hub UI buffers so nothing from Hub A leaks to Hub B.
                 self.session = new_session;
-                self.pairing_link_input.clear();
+                self.pairing_link_input.zeroize();
                 self.reset_per_hub_ui_state();
                 self.hydrate_initial_views_from_session();
 
@@ -2595,7 +2599,7 @@ impl DesktopAppState {
                         Some(PendingWriteAction::ShowInviteLink),
                         WriteResult::Invite { link, .. },
                     ) => {
-                        self.generated_invite_link = Some(link.0.clone());
+                        self.generated_invite_link = Some(link.clone());
                         self.notice =
                             Some("已生成一次性配对链接（10 分钟有效，用一次作废）".to_owned());
                     }
@@ -3312,7 +3316,8 @@ mod tests {
         assert!(app.poll_events());
         assert!(
             app.generated_invite_link
-                .as_deref()
+                .as_ref()
+                .map(|l| l.0.as_str())
                 .is_some_and(|l| l.contains(DEMO_HUB_ID) && l.contains("&pub="))
         );
     }

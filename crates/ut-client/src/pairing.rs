@@ -100,10 +100,10 @@ pub struct PairedDevice {
 /// anchoring is never bypassed.
 pub fn parse_invite_link(raw: &str) -> Result<ParsedInviteLink, PairingError> {
     let trimmed = raw.trim();
-    let parsed = Url::parse(trimmed).map_err(|e| PairingError::InvalidLink(e.to_string()))?;
-    let secret = parsed
-        .fragment()
-        .map(str::trim)
+    // The secret fragment never goes through `Url` (its buffers aren't zeroized): split it off first.
+    let (head, fragment) = trimmed.split_once('#').unwrap_or((trimmed, ""));
+    let parsed = Url::parse(head).map_err(|e| PairingError::InvalidLink(e.to_string()))?;
+    let secret = Some(fragment.trim())
         .filter(|s| !s.is_empty())
         .ok_or(PairingError::MissingSecret)?;
 

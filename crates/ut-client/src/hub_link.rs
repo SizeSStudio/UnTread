@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, oneshot};
-use ut_protocol::api::types::HubId;
+use ut_protocol::PROTOCOL_VERSION;
+use ut_protocol::api::types::{HandshakeRefusal, HubId, RefusalReason};
 use ut_protocol::api::{ClientFrame, HubFrame};
 
 use crate::connection::{FrameDecodeError, HubEndpoint};
@@ -27,7 +28,12 @@ use crate::transport::{NoiseWsTransport, TransportError, TransportTimeouts};
 
 enum Inbound {
     Frame(HubFrame),
-    UnknownRefusal { code: String, message: String },
+    UnknownRefusal {
+        code: String,
+        message: String,
+    },
+    /// The relay resumed the session (`x-ut-resume`): frames may have been lost both ways.
+    Resumed,
     Ended(String),
 }
 
@@ -39,6 +45,7 @@ pub struct RelayHubTransport {
     hash: [u8; 32],
     ended: Option<String>,
     unknown_refusal: Option<(String, String)>,
+    resumed: bool,
 }
 
 impl RelayHubTransport {
@@ -66,6 +73,7 @@ impl RelayHubTransport {
             hash,
             ended: None,
             unknown_refusal: None,
+            resumed: false,
         }
     }
 
@@ -91,6 +99,7 @@ async fn io_task(
     mut out_rx: mpsc::UnboundedReceiver<ClientFrame>,
     in_tx: std_mpsc::Sender<Inbound>,
 ) {
+    let mut resumes = t.resumes();
     let end = loop {
         tokio::select! {
             out = out_rx.recv() => match out {
@@ -105,18 +114,42 @@ async fn io_task(
                     return;
                 }
             },
-            got = t.recv_frame() => match got {
-                Ok(frame) => {
-                    if in_tx.send(Inbound::Frame(frame)).is_err() {
+            got = t.recv_frame() => {
+                // A resume happened under us: say so before the frames after it, so the session
+                // reconciles (re-send in-flight work, subscribe from its cursor).
+                if t.resumes() != resumes {
+                    resumes = t.resumes();
+                    if in_tx.send(Inbound::Resumed).is_err() {
                         t.close().await;
                         return;
                     }
                 }
-                Err(TransportError::Decode(FrameDecodeError::UnknownRefusal { code, message })) => {
-                    break Inbound::UnknownRefusal { code, message };
+                match got {
+                    Ok(frame) => {
+                        if in_tx.send(Inbound::Frame(frame)).is_err() {
+                            t.close().await;
+                            return;
+                        }
+                    }
+                    Err(TransportError::Decode(FrameDecodeError::UnknownRefusal { code, message })) => {
+                        break Inbound::UnknownRefusal { code, message };
+                    }
+                    // Terminal: this hub speaks something this build can't read. Hand the session
+                    // a refusal so it stops redialling and asks for an upgrade.
+                    Err(TransportError::Decode(FrameDecodeError::UpgradeRequired { frame, detail })) => {
+                        let refusal = HubFrame::Refused(HandshakeRefusal {
+                            reason: RefusalReason::UpgradeRequired {
+                                min_protocol: PROTOCOL_VERSION.saturating_add(1),
+                                min_version: None,
+                            },
+                            message: format!("主发来的 {frame} 本版本读不懂（{detail}），请升级客户端"),
+                        });
+                        let _ = in_tx.send(Inbound::Frame(refusal));
+                        break Inbound::Ended("需要升级客户端".to_owned());
+                    }
+                    Err(e) => break Inbound::Ended(e.to_string()),
                 }
-                Err(e) => break Inbound::Ended(e.to_string()),
-            },
+            }
         }
     };
     let _ = in_tx.send(end);
@@ -147,6 +180,15 @@ impl HubTransport for RelayHubTransport {
         while let Some(ev) = self.next() {
             match ev {
                 Inbound::Frame(f) => frames.push(f),
+                Inbound::Resumed => {
+                    if frames.is_empty() {
+                        self.resumed = true;
+                    } else {
+                        // Frames before the resume go first; the notice waits for the next poll.
+                        self.stash.push_front(Inbound::Resumed);
+                        break;
+                    }
+                }
                 Inbound::UnknownRefusal { code, message } => {
                     self.ended = Some(format!("连接被主拒绝（{code}）：{message}"));
                     self.unknown_refusal = Some((code, message));
@@ -173,6 +215,10 @@ impl HubTransport for RelayHubTransport {
 
     fn handshake_hash(&self) -> [u8; 32] {
         self.hash
+    }
+
+    fn take_resumed(&mut self) -> bool {
+        std::mem::take(&mut self.resumed)
     }
 
     fn wait_for_activity(&mut self, max: Duration) {
@@ -260,6 +306,13 @@ impl HubTransport for DesktopTransport {
         match self {
             Self::Fake(t) => t.wait_for_activity(max),
             Self::Relay(t) => t.wait_for_activity(max),
+        }
+    }
+
+    fn take_resumed(&mut self) -> bool {
+        match self {
+            Self::Fake(t) => t.take_resumed(),
+            Self::Relay(t) => t.take_resumed(),
         }
     }
 }
