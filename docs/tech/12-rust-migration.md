@@ -33,6 +33,7 @@
 | D21 | 节点上的 agent 一律走最宽模式（agy turbo + `--dangerously-skip-permissions`、Claude `bypassPermissions`、Codex 跳过审批和沙箱），不因操作和权限来问我；施工期的 agent 也一样（§3.1） | 尽量不被操作和权限询问打断 |
 | D22 | 轻活（分拣、代拟、承诺检测、六爻日运解读等）默认用 Claude（如 Haiku），经 `claude-agent-acp` 的 `_meta.claudeCode.options` 真正关工具（`tools: []`、`strictMcpConfig: true`、`settingSources: []`）。owner 仍可在 `roles.yaml` 把轻活指给 agy / Gemini 或 pi：这类 agent 关不掉原生工具，就**带着工具跑，不拒绝**；角色表和界面要标出「此角色原生工具未关」（§2.3） | 被注入的消息诱导读本机文件的风险知情接受（同 D3），不为一刀切卡死轻活选型 |
 | D23 | agy 回来后用**正常模式**复核兜底期改动（`base..head`），提示词要求不改任何东西；节点在复核前后比对 HEAD 和工作区（含未跟踪文件），有改动就在结果卡上写明「复核期间改了这些文件」，不判失败、不自动回滚（§4.2） | 信任模型（同 D18）；不需要只读模式，靠前后比对托底 |
+| D24 | 切换时知识库**接受停摆**：`--replace-ts` 停 TS 主后，KB 的在线采集、Mac 边缘出站队列、`⌘5` 工作台、`/api/v1/kb`·`/wiki` 一起停，直到 S3 用 Rust 接回；数据只读存档、不删不改（§9.3 第 8 步） | 先切过来，不为 KB 推迟切换，也不留一套 TS 并跑 |
 
 **三条底线不动**（`CLAUDE.md`「底线」）：以我名义发给别人的消息一律过审批卡；密钥只写不读、不进 agent 上下文和环境变量；`self/`、出生信息、命盘只在我私聊和客户端整份给。§3 写怎么守。
 
@@ -153,7 +154,7 @@
 
 ### 4.3 长期规则只写一份
 - 我的长期规则和写作偏好（先全景后细节、字少、别用比喻、HTML 用系统浏览器看……）存在 `agent-home` 记忆里，一份。
-- **落点**：长期规则和写作偏好写进各 agent 用户级规则文件里由 UT 管理的一段（标记包住，只改这一段；如 `~/.claude/CLAUDE.md`、`~/.gemini/GEMINI.md`、Codex 的用户级 AGENTS.md），这样我自己在 T3、agy 里开的会话也一并生效。UT 的人设和 lane 上下文只走会话级注入（ACP 新建会话时的系统提示或首条上下文），不进用户级文件，不碰仓库里的任何文件；仓库自带的规则照常生效。P2 验证每家的注入方式，并检查跑完后真仓库 `git status` 干净。
+- **落点**：长期规则和写作偏好写进各 agent 用户级规则文件里由 UT 管理的一段（标记包住，只改这一段；如 `~/.claude/CLAUDE.md`、Codex 的用户级 AGENTS.md；agy 写它**实际加载**的位置——作者机器上没有 `~/.gemini/GEMINI.md`，规则在 agy 插件目录的 `rules/AGENTS.md`，以 P2 实测为准，写错位置会静默失效），这样我自己在 T3、agy 里开的会话也一并生效。UT 的人设和 lane 上下文只走会话级注入（ACP 新建会话时的系统提示或首条上下文），不进用户级文件，不碰仓库里的任何文件；仓库自带的规则照常生效。`untread` MCP 只往各家 MCP 配置里**加**一项（agy 是 `~/.gemini/config/mcp_config.json`），不改、不删已有条目（日常在用的飞书、Office、桌面操作等 MCP 和技能照常）。P2 验证每家的注入方式，并检查跑完后真仓库 `git status` 干净。
 - 上下文压缩或开新会话后，重新注入规则、目标和进度（§4.7）。
 - 每天复盘各会话里我的纠正，提成规则候选，出卡让我一键收下（§进1 的自动化）。
 
@@ -277,7 +278,7 @@ TLA+ 留三套，在对应 crate 落成状态机测试（`proptest` / 交错测�
 | 探针 | 验证点 | 门槛 | 不过时 |
 |---|---|---|---|
 | **P1** nsh 桌面 | `Headless` 跑通；macOS 冷启 ≤ 250 ms、空载 ≤ 45 MB；流式中文 `TextView`、`DiffView`、多线程列表、输入法 `composing`、截图粘贴、`rfd`、`examples/tray` | 全过 | `DockArea` 不行换 `SplitView` + `Tabs`；`DiffView` 不行用 `TextView` 渲染统一 diff；托盘不行用 `tray-icon`；不换框架 |
-| **P2** agy-acp（Rust） | `agent-client-protocol` 跑 `agy acp --stdio`：新建、发消息、取消、`session/load`、`session/resume`、`session/set_config_option`、`session/compact`、会话中再发 `session/prompt` 插话、`request_permission`、MCP 桥注入与 §3.2 令牌、会话级人设注入、没容量和额度错误识别；跑完真仓库 `git status` 干净；同一适配跑 `claude-agent-acp` 完成一次交接，并定下它的最宽权限模式 | 全过，且符合 §2.2 | SDK 缺的方法走原始 JSON-RPC；缺的事件给上游提 issue；交接改为新会话 + 交接文本 |
+| **P2** agy-acp（Rust） | `agent-client-protocol` 跑 `agy acp --stdio`：新建、发消息、取消、`session/load`、`session/resume`、`session/set_config_option`、`session/compact`、会话中再发 `session/prompt` 插话、`request_permission`、MCP 桥注入与 §3.2 令牌、会话级人设注入、没容量和额度错误识别；跑完真仓库 `git status` 干净；同一适配跑 `claude-agent-acp` 完成一次交接，并定下它的最宽权限模式；**补验**（Antigravity 复盘，12-09）：agy 自带的子代理、定时、并行编排、内置浏览器、用户技能和已有 MCP 在 ACP 模式下是否可用，规则与 MCP 配置的实际加载路径（§4.3） | 全过，且符合 §2.2；补验项记结果，不设门槛 | SDK 缺的方法走原始 JSON-RPC；缺的事件给上游提 issue；交接改为新会话 + 交接文本；agy 的编排在 ACP 下不可用时，由 `ut-hub` 的 lane、调度、`untread.messages` 承接「派活 → 回告 → 串行审合」，缺口记进 S1 |
 | **P3** 飞书长连接 | 自写 `pbbp2` 帧：保活、3 秒 ack、分包重组、`im.message.receive_v1`、`card.action.trigger`、断线后补拉、CardKit 限频流式更新、日志零密钥 | 全过 | 调退避和限频参数 |
 | **P4** 中继 | `snow` Noise NK 握手、分片、重放拦截；桌面 ↔ 中继 ↔ 主跑通 | 全过 | 硬门槛，不设退路 |
 
@@ -295,7 +296,9 @@ TLA+ 留三套，在对应 crate 落成状态机测试（`proptest` / 交错测�
 | **S2** | 安卓（§5.2）、FCM、分享 | 我在手机上派一次活、批一张卡、看一份 HTML |
 | **S3** | 按真实使用再长：内置终端（`portable-pty` + `vt100`）、知识库、看板、五环视图、命盘图（SVG + `resvg`）、浏览器 MCP 接入 | 按需逐项定 |
 
-**回归样例**（D20）：S0、S1 开发期间我日常主力用 Antigravity。从我的 agy 会话里挑典型任务（改代码、调研、写文档、飞书和邮件事务、并行多线程、没容量后续跑），整理成回归场景：输入、期望行为、怎么判。原始会话只留在本机（`~/.config/ut/regression/`），仓库里只放改写成虚构数据的版本。每周补一次，S1 准出时整套跑。
+**回归样例**（D20）：S0、S1 开发期间我日常主力用 Antigravity。从我的 agy 会话里挑典型任务（改代码、调研、写文档、飞书和邮件事务、并行多线程、没容量后续跑），整理成回归场景：输入、期望行为、怎么判；另补三类（12-09 复盘）：非代码项目的看板巡检、带最多轮次和到期的定时巡检、只读展示页不擅自加输入。原始会话只留在本机（`~/.config/ut/regression/`），仓库里只放改写成虚构数据的版本。每周补一次，S1 准出时整套跑。
+
+**决定清单与交接**：现行的决定清单和最新交接文档散在 agy 会话目录里，切换不会带走。切换前把仍有效的拷进对应项目：UT 自己的进本仓库 `docs/`，其他项目进各自仓库或 `~/.config/ut/`，不进本仓库（底线：公开仓库不放实例数据）。
 
 ### 9.2 改名（D10）
 | 旧 | 新 |
@@ -320,10 +323,12 @@ TLA+ 留三套，在对应 crate 落成状态机测试（`proptest` / 交错测�
 5. 从飞书重读近 30 天※的消息，按 S1 期间比测定下的模型重分拣（§2.3）；花费上限默认 $30※，超了停下问我。
 6. 旧客户端失效；桌面端和节点按新流程配对。
 7. 回滚：停 `ut-hub`，起 TS 主开旧库即可（旧库没动过）；代价是切换期间新产生的记录不在旧库里。
+8. 知识库停摆（D24）：TS 主停后 KB 的在线采集、预览转换、`⌘5` 工作台和 `/api/v1/kb`·`/wiki` 一起停。`kb.sqlite`、原件库、Wiki 产物只读存档，不删不改；Mac 上的边缘出站队列定时器同时停掉，免得积压。期间 Mac 本地 `untread-kb` MCP 仍能检索旧库（不再更新）。S3 用 Rust 接回时从这份存档续上，保留现有的归类规则、同族归并、版本四态和原件无损这些设计结论。
 
 ---
 
 ## 10. 后置清单（S3 以后，按使用再定）
+从 Antigravity 用法借的候选（12-09 复盘，按使用再定落 S1 还是更晚）：每项目决定清单（`ut-project.yaml` 的 `decisions`）、四段加回滚的交接导出、发件箱草稿的评论线程和修订历史、多评审汇总卡、写合分离的审合队列、看门狗与带 `max_runs`/`expires` 的定时、线程头部「当前焦点」、规则沉淀的字节预算和不沉淀清单。
 知识库（联邦检索、在线源、Vault）、作战室、任务依赖图和评审态、改进机制自动开 PR 与 C 级发二进制、自写 Chrome 扩展（用节点上的浏览器 MCP 代替）、Health Connect、Skill 自动提炼、专项幕僚、其余三套 TLA+、Linux 隔离件：`ut-w` 独立账号、bwrap、iptables 出网链（可选运维件，D18 默认不装）。
 
 ## 11. 这一轮否掉的
