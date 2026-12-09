@@ -132,7 +132,6 @@ async fn seat_lease_expiry_cancels_live_fake_acp_turn_and_epoch_change_emits_sta
         last_head: None,
         completed_turns: vec![],
         fenced: false,
-        next_seq: 1,
     });
     ctrl.record_completed_turn(
         &LaneId("console:main".into()),

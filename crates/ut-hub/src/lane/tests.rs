@@ -382,6 +382,10 @@ fn fences_drop_stale_reports() {
     };
     assert_eq!(accept(fence.clone(), 1), Accept::Fresh);
     assert_eq!(accept(fence.clone(), 1), Accept::Duplicate);
+    // 2 was lost on the way: 3 is not applied and the cursor stays at 1 until 2 is re-sent.
+    assert_eq!(accept(fence.clone(), 3), Accept::Gap { expected: 2 });
+    assert_eq!(accept(fence.clone(), 2), Accept::Fresh);
+    assert_eq!(accept(fence.clone(), 3), Accept::Fresh);
     assert_eq!(
         accept(run.fence(), 2),
         Accept::Stale(StaleWhy::OldAttempt { current: 1 }),
@@ -417,7 +421,7 @@ fn fences_drop_stale_reports() {
         Accept::Stale(StaleWhy::OldEpoch { current: Some(2) })
     );
     set_seat(&store, 1, "active", Some("dev_mac"));
-    assert_eq!(accept(fence.clone(), 2), Accept::Fresh);
+    assert_eq!(accept(fence.clone(), 4), Accept::Fresh);
 
     let f = fence.clone();
     store

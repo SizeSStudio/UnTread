@@ -572,7 +572,7 @@
           "$ref": "#/$defs/Fence"
         },
         "seq": {
-          "description": "run 内单调；主按 `(run, attempt, seq)` 去重。",
+          "description": "每个 `(run, attempt)` 从 1 起连续（见模块文档的编号契约）；主按 `(run, attempt, seq)` 去重，\n跳号的拒收待补，补不出的由 [`NodeFrame::EventsLost`] 跳过。",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -2956,6 +2956,53 @@
         }
       ]
     },
+    "EventsLost": {
+      "description": "节点补不出的一段事件 `from_seq..=to_seq`（同一 `(run, attempt)`）。主只在 `from_seq ≤ last + 1 ≤ to_seq`\n时接受：记一条可见的通知条目，`last_event_seq` 推到 `to_seq`；在它前面还缺事件的先不收（节点按游标补发后重报）。",
+      "properties": {
+        "fence": {
+          "$ref": "#/$defs/Fence"
+        },
+        "from_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "$ref": "#/$defs/EventsLostReason"
+        },
+        "to_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "fence",
+        "from_seq",
+        "to_seq",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "EventsLostReason": {
+      "oneOf": [
+        {
+          "const": "buffer_full",
+          "description": "断线期间本地缓冲满了，丢了最早的。",
+          "type": "string"
+        },
+        {
+          "const": "journal_full",
+          "description": "发出去还没确认的日志满了，丢了最早的。",
+          "type": "string"
+        },
+        {
+          "const": "other",
+          "description": "以后加的原因；老的一方按「别的」显示。",
+          "type": "string"
+        }
+      ]
+    },
     "ExecSegment": {
       "description": "一段执行：哪个 agent 在哪台机器上干了 `base..head`（12 §4.2）。",
       "properties": {
@@ -4332,6 +4379,20 @@
           "properties": {
             "t": {
               "const": "project_file",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/EventsLost",
+          "description": "一段补不出的事件（S1 接线 ②，只做加法）：主在 run 上记「丢了 N 条」，游标推到 `to_seq`。",
+          "properties": {
+            "t": {
+              "const": "events_lost",
               "type": "string"
             }
           },

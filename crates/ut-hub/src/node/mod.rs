@@ -50,6 +50,17 @@ use crate::store::{ChangeOp, Store, StoreError, now_ms};
 
 use self::seat::{NodeFact, SeatConfig, SeatOut, SlotAgents};
 
+/// Shortest spacing between two gap re-acks to one node (a burst past one gap draws one ack).
+const GAP_ACK_MS: TsMs = 250;
+/// A gap still open after this many heartbeat periods (10 min at the default 15 s) is recorded as lost
+/// by the hub and skipped: an old node, or a bug, must not stall the run. Long on purpose: a node
+/// replaying a big backlog over a slow relay still has the events (#374 round 2 N2); a node that
+/// really can't resend says so at once with `EventsLost`.
+const GAP_GIVE_UP_BEATS: i64 = 40;
+/// Largest range one `EventsLost` may cover: a bogus `to_seq` (`u64::MAX`) must not push the
+/// cursor out of `i64` or past anything the node could have produced.
+const EVENTS_LOST_MAX_SPAN: u64 = 1 << 20;
+
 /// Node link timings (README Q6). The lease must stay under the takeover time (S3).
 #[derive(Debug, Clone)]
 pub struct NodeOptions {
@@ -110,8 +121,15 @@ struct Placed {
     sent_at: TsMs,
     /// A result or an event came back for it.
     acked: bool,
-    /// Newest event seq taken (memory; streaming chunks never touch the database).
+    /// Newest event seq taken (memory; streaming chunks reach the database in batches).
     seen: u64,
+    /// Newest seq in the database (`runs.last_event_seq`). The resend cursor the node gets: it may
+    /// prune only what survives a hub restart.
+    persisted: u64,
+    /// A gap the node has not filled: `(expected seq, first refused at)`. Past
+    /// [`GAP_GIVE_UP_BEATS`] heartbeats the hub records the loss itself and moves on, but only for
+    /// the node that owns the run under a current fence.
+    gap: Option<(u64, TsMs)>,
     /// Consecutive heartbeats from its node that did not list it / listed its session idle.
     missing: u8,
     idle: u8,
@@ -125,6 +143,8 @@ impl Placed {
             sent_at: now_ms(),
             acked: false,
             seen,
+            persisted: seen,
+            gap: None,
             missing: 0,
             idle: 0,
         }
@@ -179,6 +199,8 @@ struct Inner {
     next_conn: AtomicU64,
     next_cmd: AtomicU64,
     poke: Notify,
+    /// Last gap re-ack per node ([`NodeHub::ack_after_gap`]).
+    gap_acks: Mutex<HashMap<DeviceId, TsMs>>,
     /// Node → hub uploads in progress (G3, [`blob_in`]).
     blob_spools: blob_in::Spools,
 }
@@ -213,6 +235,7 @@ impl NodeHub {
                 next_cmd: AtomicU64::new(1),
                 poke: Notify::new(),
                 blob_spools: blob_in::Spools::default(),
+                gap_acks: Mutex::default(),
             }),
         }
     }
@@ -507,6 +530,29 @@ impl NodeHub {
                 )?;
                 events::record_version(tx, &dev, &version)?;
                 tx.emit(EntityKind::Node, &dev.0, ChangeOp::Upsert)?;
+                // Every open run placed on this node gets followed again (a restarted hub only has the
+                // database), so its cursor is listed and the node keeps its journal for it.
+                let mut open_runs: Vec<(Fence, u64)> = Vec::new();
+                {
+                    let mut st = tx.prepare_cached(
+                        "SELECT id, lane, attempt, epoch, last_event_seq FROM runs
+                         WHERE node_id = ?1 AND status IN ('starting', 'running')",
+                    )?;
+                    let rows = st.query_map([&dev.0], |r| {
+                        Ok((
+                            Fence {
+                                run: RunId(r.get(0)?),
+                                lane: LaneId(r.get(1)?),
+                                attempt: r.get(2)?,
+                                epoch: r.get::<_, Option<i64>>(3)?.map(|e| e as Epoch),
+                            },
+                            r.get::<_, i64>(4)? as u64,
+                        ))
+                    })?;
+                    for row in rows {
+                        open_runs.push(row?);
+                    }
+                }
                 // Only sessions of runs that are still open and were placed on this node are taken back.
                 let mut ours = Vec::new();
                 for s in claimed {
@@ -523,10 +569,10 @@ impl NodeHub {
                     }
                 }
                 let (epoch, grant) = launch::seat_grant_for(tx, &dev)?;
-                Ok::<_, StoreError>((epoch, grant, ours))
+                Ok::<_, StoreError>((epoch, grant, ours, open_runs))
             })
             .await;
-        let (epoch, grant, ours) = match reg {
+        let (epoch, grant, ours, open_runs) = match reg {
             Ok(x) => x,
             Err(e) => {
                 tracing::warn!(error = %e, node = %device, "node registration failed");
@@ -556,6 +602,12 @@ impl NodeHub {
                 let p = runs
                     .entry(s.fence.run.clone())
                     .or_insert_with(|| Placed::new(device.clone(), s.fence.clone(), *seq));
+                p.acked = true;
+            }
+            for (fence, seq) in open_runs {
+                let p = runs
+                    .entry(fence.run.clone())
+                    .or_insert_with(|| Placed::new(device.clone(), fence, seq));
                 p.acked = true;
             }
         }
@@ -608,6 +660,20 @@ impl NodeHub {
         self.drop_link(&device, conn_id);
     }
 
+    /// An event arrived past a gap: re-ack at once (at most every [`GAP_ACK_MS`] per node) so the
+    /// node re-sends from the cursor.
+    async fn ack_after_gap(&self, node: &DeviceId, out: &mpsc::Sender<HubToNode>) {
+        let now = now_ms();
+        {
+            let mut last = lock(&self.inner.gap_acks);
+            if last.get(node).is_some_and(|t| now - t < GAP_ACK_MS) {
+                return;
+            }
+            last.insert(node.clone(), now);
+        }
+        self.ack(node, out).await;
+    }
+
     /// `HeartbeatAck` with the epoch and the resend cursors for this node's runs.
     async fn ack(&self, node: &DeviceId, out: &mpsc::Sender<HubToNode>) {
         let runs = self.cursors(node);
@@ -645,7 +711,7 @@ impl NodeHub {
             .filter(|(_, p)| &p.node == node)
             .map(|(r, p)| RunCursor {
                 run: r.clone(),
-                last_event_seq: p.seen,
+                last_event_seq: p.persisted,
             })
             .collect();
         v.sort_by(|a, b| a.run.0.cmp(&b.run.0));

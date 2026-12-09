@@ -44,6 +44,11 @@ pub enum Accept {
     Fresh,
     /// `seq` already seen for this run and attempt.
     Duplicate,
+    /// Past a gap: `expected` (`last + 1`) never arrived. Not applied; the node re-sends from the
+    /// cursor (`HeartbeatAck.runs`), so the hub never moves its cursor over a lost event.
+    Gap {
+        expected: u64,
+    },
     Stale(StaleWhy),
 }
 
@@ -136,6 +141,9 @@ pub fn accept_event(tx: &WriteTx<'_>, fence: &Fence, seq: u64) -> Result<Accept,
     };
     if seq <= last {
         return Ok(Accept::Duplicate);
+    }
+    if seq > last + 1 {
+        return Ok(Accept::Gap { expected: last + 1 });
     }
     // Two statements: `cl_runs_u` fires on `UPDATE OF status` even when the value is unchanged, so status
     // is only written on the one real transition (else every node event would emit a `run` change).

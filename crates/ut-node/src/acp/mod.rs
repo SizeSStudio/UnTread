@@ -375,6 +375,8 @@ impl Drop for AcpConn {
 
 /// Signal the agent's process group via `kill(1)`: avoids an `unsafe` libc call (workspace denies `unsafe`).
 fn kill_group(pid: Option<u32>, signal: &str) {
+    // `kill -- -0` would signal our own process group (R3-L3).
+    let pid = pid.filter(|p| *p != 0);
     #[cfg(unix)]
     if let Some(pid) = pid {
         let _ = std::process::Command::new("kill")

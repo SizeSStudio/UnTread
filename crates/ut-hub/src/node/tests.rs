@@ -798,23 +798,19 @@ struct Rig {
     store: Store,
     lanes: Lanes,
     hub: NodeHub,
+    opts: NodeOptions,
+    /// The hub's ticker and dispatcher; a restart stops them.
+    tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-async fn rig() -> Rig {
-    rig_with(NodeOptions::default()).await
-}
-
-/// `opts` with test timings (fast tick, 400 ms takeover) unless the test set them.
-async fn rig_with(mut opts: NodeOptions) -> Rig {
-    let dir = TempDir::new().unwrap();
-    let store = open(&dir);
+/// One hub process on `store`: node hub, `/api/v1`, seat ticker, dispatcher.
+fn build_hub(
+    store: &Store,
+    dir: &TempDir,
+    opts: NodeOptions,
+) -> (NodeHub, Lanes, Vec<tokio::task::JoinHandle<()>>) {
     let lanes = Lanes::new(store.clone());
-    lanes.ensure(LaneSpec::main()).await.unwrap();
     let roles = RolesHandle::fixed(RoleTable::defaults());
-    opts.tick = Duration::from_millis(50);
-    if opts.seat.takeover_ms == SeatConfig::default().takeover_ms {
-        opts.seat.takeover_ms = 400;
-    }
     let hub = NodeHub::new(store.clone(), lanes.clone(), roles.clone(), opts);
     let api = Api::builder(
         store.clone(),
@@ -826,8 +822,8 @@ async fn rig_with(mut opts: NodeOptions) -> Rig {
     .nodes(Arc::new(hub.clone()))
     .build();
     hub.attach(api);
-    hub.spawn_ticker();
-    Dispatcher::new(
+    let ticker = hub.spawn_ticker();
+    let dispatcher = Dispatcher::new(
         lanes.clone(),
         roles,
         Arc::new(hub.clone()),
@@ -838,6 +834,40 @@ async fn rig_with(mut opts: NodeOptions) -> Rig {
         },
     )
     .spawn();
+    (hub, lanes, vec![ticker, dispatcher])
+}
+
+impl Rig {
+    /// A hub restart: the old hub's tasks stop and its memory is gone; a new hub opens the same
+    /// database. Drop the fake nodes first (their links belong to the old hub).
+    fn restart(&mut self) {
+        for t in self.tasks.drain(..) {
+            t.abort();
+        }
+        let (hub, lanes, tasks) = build_hub(&self.store, &self._dir, self.opts.clone());
+        self.hub = hub;
+        self.lanes = lanes;
+        self.tasks = tasks;
+    }
+}
+
+async fn rig() -> Rig {
+    rig_with(NodeOptions::default()).await
+}
+
+/// `opts` with test timings (fast tick, 400 ms takeover) unless the test set them.
+async fn rig_with(mut opts: NodeOptions) -> Rig {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    Lanes::new(store.clone())
+        .ensure(LaneSpec::main())
+        .await
+        .unwrap();
+    opts.tick = Duration::from_millis(50);
+    if opts.seat.takeover_ms == SeatConfig::default().takeover_ms {
+        opts.seat.takeover_ms = 400;
+    }
+    let (hub, lanes, tasks) = build_hub(&store, &dir, opts.clone());
     store
         .write(|tx| {
             tx.execute(
@@ -854,6 +884,8 @@ async fn rig_with(mut opts: NodeOptions) -> Rig {
         store,
         lanes,
         hub,
+        opts,
+        tasks,
     }
 }
 
@@ -1533,6 +1565,294 @@ async fn streaming_chunks_are_batched_and_flushed_before_the_next_event() {
         format!("a{}", "b".repeat(48)),
     )
     .await;
+    // …and the event after the chunks is applied, not refused as a gap (wiring ② M1).
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM run_items WHERE node_item = 't'",
+        1,
+    )
+    .await;
+}
+
+fn chunk_ev(text: &str) -> AgentEvent {
+    AgentEvent::MessageChunk {
+        item: "a".into(),
+        text: text.into(),
+    }
+}
+
+fn tool_ev() -> AgentEvent {
+    AgentEvent::ToolCall {
+        item: "t".into(),
+        title: "read".into(),
+        kind: None,
+        input_summary: None,
+        locations: vec![],
+    }
+}
+
+fn turn_end_ev() -> AgentEvent {
+    AgentEvent::TurnEnded {
+        stop_reason: StopReason::EndTurn,
+        snapshot: None,
+        head: None,
+        changed_during_review: vec![],
+    }
+}
+
+async fn run_seq(store: &Store, run: &RunId) -> i64 {
+    val(
+        store,
+        format!("SELECT last_event_seq FROM runs WHERE id = '{}'", run.0),
+    )
+    .await
+}
+
+/// Wiring ② M1 (reproduced in review): chunks taken in memory used to leave the database cursor
+/// behind, so the strict `last + 1` refused the next tool call and turn end forever.
+#[tokio::test(flavor = "multi_thread")]
+async fn streamed_chunks_then_tool_call_and_turn_end_all_land() {
+    let r = rig_with(NodeOptions {
+        flush_ms: 60_000,
+        ..fast()
+    })
+    .await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (_id, s) = node.start().await;
+    node.event(&s.fence, 1, chunk_ev("a")).await;
+    wait_for(
+        &r.store,
+        "SELECT text FROM run_items WHERE node_item = 'a'",
+        "a".to_owned(),
+    )
+    .await;
+    for seq in 2..=4 {
+        node.event(&s.fence, seq, chunk_ev("b")).await;
+    }
+    node.event(&s.fence, 5, tool_ev()).await;
+    node.event(&s.fence, 6, turn_end_ev()).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM run_items WHERE node_item = 't'",
+        1,
+    )
+    .await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE status = 'done'",
+        1,
+    )
+    .await;
+    assert_eq!(run_seq(&r.store, &s.fence.run).await, 6);
+    let text: String = val(
+        &r.store,
+        "SELECT text FROM run_items WHERE node_item = 'a'".into(),
+    )
+    .await;
+    assert_eq!(text, "abbb");
+}
+
+/// Wiring ② M1 + M2: the cursor the node gets is what the database holds, so a hub restart in the
+/// middle of a stream loses nothing: the node resends from that cursor and the turn completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn hub_restart_mid_stream_resends_from_the_persisted_cursor() {
+    let mut r = rig_with(NodeOptions {
+        flush_ms: 60_000,
+        ..fast()
+    })
+    .await;
+    let mut node = connect(&r.hub, None);
+    let grant = node.granted().await;
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (_id, s) = node.start().await;
+    node.event(&s.fence, 1, chunk_ev("a")).await;
+    wait_for(
+        &r.store,
+        "SELECT text FROM run_items WHERE node_item = 'a'",
+        "a".to_owned(),
+    )
+    .await;
+    for seq in 2..=4 {
+        node.event(&s.fence, seq, chunk_ev("b")).await;
+    }
+    // Chunks 2–4 are only in memory: the cursor the node is told stays at what's written.
+    node.beat(vec![session(&s.fence, true)]).await;
+    let c = node.cursors().await;
+    assert_eq!(c[0].last_event_seq, 1, "cursor = persisted, not seen");
+
+    drop(node);
+    r.restart();
+    let mut node = connect_as(
+        &r.hub,
+        "dev_mac",
+        vec![probe("agy", false)],
+        Some(grant.epoch),
+        vec![session(&s.fence, true)],
+    );
+    let HubToNode::Welcome(w) = node.next().await else {
+        panic!("welcome first");
+    };
+    assert_eq!(
+        w.runs,
+        vec![RunCursor {
+            run: s.fence.run.clone(),
+            last_event_seq: 1
+        }]
+    );
+    // The node resends past the cursor, then carries on.
+    for seq in 2..=4 {
+        node.event(&s.fence, seq, chunk_ev("b")).await;
+    }
+    node.event(&s.fence, 5, tool_ev()).await;
+    node.event(&s.fence, 6, turn_end_ev()).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE status = 'done'",
+        1,
+    )
+    .await;
+    assert_eq!(run_seq(&r.store, &s.fence.run).await, 6);
+    let text: String = val(
+        &r.store,
+        "SELECT text FROM run_items WHERE node_item = 'a'".into(),
+    )
+    .await;
+    assert_eq!(text, "abbb", "each chunk exactly once");
+    let tools: i64 = val(
+        &r.store,
+        "SELECT COUNT(*) FROM run_items WHERE node_item = 't'".into(),
+    )
+    .await;
+    assert_eq!(tools, 1);
+}
+
+/// Wiring ② M2: a range the node can't resend is skipped with a visible notice, never stalls the run;
+/// a report that starts past a hole is not taken until the hole is filled.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_lost_records_a_notice_and_moves_the_cursor() {
+    let r = rig_with(fast()).await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (_id, s) = node.start().await;
+    node.event(&s.fence, 1, chunk_ev("a")).await;
+    let lost = |from, to| {
+        NodeFrame::EventsLost(EventsLost {
+            fence: s.fence.clone(),
+            from_seq: from,
+            to_seq: to,
+            reason: EventsLostReason::BufferFull,
+        })
+    };
+    // 3..4 while 2 is still missing: not taken.
+    node.send(lost(3, 4)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(run_seq(&r.store, &s.fence.run).await, 1);
+    node.send(lost(2, 4)).await;
+    node.event(&s.fence, 5, tool_ev()).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM run_items WHERE node_item = 't'",
+        1,
+    )
+    .await;
+    let notice: String = val(
+        &r.store,
+        "SELECT text FROM run_items WHERE kind = 'notice'".into(),
+    )
+    .await;
+    assert!(notice.contains("丢了 3 条事件"), "{notice}");
+    assert_eq!(run_seq(&r.store, &s.fence.run).await, 5);
+    // A repeat is a no-op.
+    node.send(lost(2, 4)).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM run_items WHERE kind = 'notice'",
+        1,
+    )
+    .await;
+}
+
+/// Wiring ② M2: a node that never fills a gap (old build, bug) doesn't stall the run either: past
+/// `GAP_GIVE_UP_BEATS` heartbeat periods the hub records the loss itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gap_nobody_fills_is_skipped_after_the_give_up_limit() {
+    let r = rig_with(fast()).await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (_id, s) = node.start().await;
+    node.event(&s.fence, 1, chunk_ev("a")).await;
+    for _ in 0..80 {
+        node.event(&s.fence, 3, tool_ev()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let n: i64 = val(
+            &r.store,
+            "SELECT COUNT(*) FROM run_items WHERE node_item = 't'".into(),
+        )
+        .await;
+        if n == 1 {
+            break;
+        }
+    }
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM run_items WHERE node_item = 't'",
+        1,
+    )
+    .await;
+    let notice: String = val(
+        &r.store,
+        "SELECT text FROM run_items WHERE kind = 'notice'".into(),
+    )
+    .await;
+    assert!(notice.contains("第 2–2 条"), "{notice}");
+}
+
+/// #374 round 2 N1 (reproduced): past the give-up limit, an event from a node that doesn't own the
+/// run must not record the owner's gap as lost or move the cursor; the owner's resend still lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreign_event_past_the_limit_does_not_skip_the_owners_gap() {
+    let r = rig_with(fast()).await;
+    add_node(&r.store, "dev_vps", 1).await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    let other = connect_as(&r.hub, "dev_vps", vec![probe("agy", true)], None, vec![]);
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (_id, s) = node.start().await;
+    node.event(&s.fence, 1, chunk_ev("a")).await;
+    // The owner's gap opens (2 missing) and stays open past the limit.
+    node.event(&s.fence, 3, tool_ev()).await;
+    let limit = u64::from(fast().heartbeat_ms) * 40;
+    tokio::time::sleep(Duration::from_millis(limit + 500)).await;
+    for _ in 0..5 {
+        other.event(&s.fence, 999, tool_ev()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let notices: i64 = val(
+        &r.store,
+        "SELECT COUNT(*) FROM run_items WHERE kind = 'notice'".into(),
+    )
+    .await;
+    assert_eq!(
+        notices, 0,
+        "a foreign event recorded the owner's gap as lost"
+    );
+    assert!(run_seq(&r.store, &s.fence.run).await < 999);
+    // The owner fills the gap; nothing was skipped.
+    node.event(&s.fence, 2, chunk_ev("b")).await;
+    node.event(&s.fence, 3, tool_ev()).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM run_items WHERE node_item = 't'",
+        1,
+    )
+    .await;
+    assert_eq!(run_seq(&r.store, &s.fence.run).await, 3);
 }
 
 /// Same-batch 7 (reproduced): a lane no node can take backs off and ends in「等你」, not a 10 s loop.
