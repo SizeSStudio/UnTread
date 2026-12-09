@@ -10,7 +10,9 @@
 //! - Clicks arrive as `card.action.trigger` → [`CardActionSink`] → [`Outbox::decide`]; a click only counts
 //!   if it came from the card message we posted for that approval. The ack carries a toast and the
 //!   re-rendered card. Only a DB write sits on the ack path; sending happens in the sender loop, kicked
-//!   after the decision, so the 3-second ack holds.
+//!   after the decision. Wrap it in [`crate::feishu::ack::BudgetedSink`] so the 3-second ack holds even
+//!   when the write is slow; a result that lands after the ack re-renders the card through the message
+//!   API ([`ApprovalCards::sync`]).
 //! - After a reconnect, clicks made during the outage are gone (Feishu does not redeliver) but the cards
 //!   still work, so only cards that changed are updated ([`RepushOnReconnect`]): no flood of re-posts.
 //! - The card callback token is not stored (schema.md「密钥」): cards are updated through the message API.
@@ -32,12 +34,10 @@ use ut_protocol::api::views::{ApprovalStatus, Identity};
 use crate::feishu::FeishuError;
 use crate::feishu::client::{ReconnectBackfillHook, ReconnectContext};
 use crate::feishu::event::{CardActionTrigger, EventHeader};
-use crate::feishu::ingest::CardActionSink;
+use crate::feishu::ingest::{CardActionSink, LateCard};
 use crate::feishu::openapi::{ApiCallError, BoxFut, OpenApi};
 use crate::outbox::{Click, DecideOutcome, NotApplied, Outbox, OutboxError, Surface, parse_tag};
 
-/// Budget for the decision inside the ack (the WS client itself gives up at 2.5 s).
-pub const DEFAULT_ACK_BUDGET: Duration = Duration::from_millis(2_000);
 /// Marker in a button's `value` so other cards' clicks are not taken for approvals.
 const VALUE_TAG: &str = "ut_approval";
 /// Longest card body; longer ones are cut, marked, and lose the approve button.
@@ -295,7 +295,6 @@ pub struct ApprovalCards {
     poster: Arc<dyn CardPoster>,
     owner_open_id: Option<String>,
     kick: Option<Arc<Notify>>,
-    pub ack_budget: Duration,
     /// Hash of the card JSON last pushed per approval, so sync only touches cards that changed. Lost on
     /// restart; the first sync then updates each card in the window once (in place, no new messages).
     pushed: Mutex<HashMap<String, u64>>,
@@ -320,7 +319,6 @@ impl ApprovalCards {
             poster,
             owner_open_id,
             kick,
-            ack_budget: DEFAULT_ACK_BUDGET,
             pushed: Mutex::new(HashMap::new()),
         }
     }
@@ -335,6 +333,30 @@ impl ApprovalCards {
         self.pushed
             .lock()
             .is_ok_and(|m| m.get(approval_id) == Some(&card_hash(card)))
+    }
+
+    /// The approval that owns the clicked message, if the click is for it: the button's own approval, or
+    /// the one that superseded it (approve-with-edit moves the message to the new card).
+    async fn clicked_card(&self, action: &CardActionTrigger) -> Option<CardModel> {
+        let b = parse_button(action)?;
+        let msg = action.context.as_ref()?.open_message_id.clone()?;
+        let id: Option<String> = self
+            .outbox
+            .store()
+            .read(move |c| {
+                Ok::<_, OutboxError>(
+                    c.prepare_cached(
+                        "SELECT a.id FROM approvals a
+                         WHERE a.card_msg_ref = ?1
+                           AND (a.id = ?2 OR a.id = (SELECT superseded_by FROM approvals WHERE id = ?2))",
+                    )?
+                    .query_row(params![msg, b.approval_id], |r| r.get(0))
+                    .optional()?,
+                )
+            })
+            .await
+            .ok()?;
+        self.model(&id?).await.ok()?
     }
 
     async fn model(&self, approval_id: &str) -> Result<Option<CardModel>, OutboxError> {
@@ -569,13 +591,47 @@ impl CardActionSink for ApprovalCards {
         action: CardActionTrigger,
     ) -> BoxFut<'_, Result<Option<Value>, FeishuError>> {
         Box::pin(async move {
-            match tokio::time::timeout(self.ack_budget, self.handle_click(header, action)).await {
-                Ok(Ok(v)) => Ok(v),
-                Ok(Err(e)) => Err(FeishuError::Handler(e.to_string())),
-                // The write may still commit; the toast must not claim either way.
-                Err(_) => Ok(Some(json!({ "toast": toast("info", "已收到，处理中") }))),
-            }
+            self.handle_click(header, action)
+                .await
+                .map_err(|e| FeishuError::Handler(e.to_string()))
         })
+    }
+
+    /// The clicked card rendered from what is stored now, never from the late response: another click
+    /// may have landed meanwhile. Only for a message we posted for this approval (or for the card that
+    /// replaced it after approve-with-edit); anything else is left alone. A failure adds a line asking
+    /// for another click (buttons stay while the card is pending).
+    fn late_card<'a>(
+        &'a self,
+        action: &'a CardActionTrigger,
+        failed: bool,
+    ) -> BoxFut<'a, LateCard> {
+        Box::pin(async move {
+            let Some(m) = self.clicked_card(action).await else {
+                return LateCard::Leave;
+            };
+            let mut card = render_card(&m);
+            if failed && let Some(els) = card["elements"].as_array_mut() {
+                els.insert(
+                    0,
+                    json!({ "tag": "markdown", "content": "**刚才的点击没处理成功，请再点一次。**" }),
+                );
+            }
+            LateCard::Show(card)
+        })
+    }
+}
+
+/// [`CardPoster::update`] as the ack wrapper's late-result path ([`crate::feishu::ack::BudgetedSink`]).
+pub struct PosterUpdater(pub Arc<dyn CardPoster>);
+
+impl crate::feishu::ack::CardMessageUpdate for PosterUpdater {
+    fn update_card_message<'a>(
+        &'a self,
+        msg_ref: &'a str,
+        card: &'a Value,
+    ) -> BoxFut<'a, Result<(), ApiCallError>> {
+        self.0.update(msg_ref, card)
     }
 }
 

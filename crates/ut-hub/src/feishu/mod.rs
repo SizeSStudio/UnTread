@@ -9,6 +9,8 @@
 //! S1 adds ingest (`ingest`): messages into `ut.db`, owner DMs onto the main lane, and history
 //! backfill after reconnects (`openapi`), since Feishu does not redeliver missed events.
 
+pub mod ack;
+pub mod cardkit;
 pub mod client;
 pub mod event;
 pub mod fragment;

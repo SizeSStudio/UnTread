@@ -2266,3 +2266,66 @@ async fn display_name_whitespace_is_normalized_for_storage_ambiguity_and_lookup_
         assert_eq!(title, expected_title);
     }
 }
+
+#[tokio::test]
+async fn a_click_that_failed_after_the_ack_shows_the_card_again_with_a_note() {
+    use crate::feishu::ingest::{CardActionSink, LateCard};
+    let r = rig().await;
+    let (_poster, cards) = card_rig(&r);
+    let a = r
+        .outbox
+        .enqueue(request(Identity::Owner, true, "hi"))
+        .await
+        .unwrap();
+    cards.sync().await.unwrap();
+    let value = json!({ "ut": "ut_approval", "ap": a.approval_id.clone().unwrap(), "v": 1, "d": "approve" });
+    let (_h, act) = card_click("ev_1", OWNER, "om_card_1", value.clone());
+    let LateCard::Show(card) = cards.late_card(&act, true).await else {
+        panic!("our own card message gets the note");
+    };
+    let card = card.to_string();
+    assert!(card.contains("没处理成功，请再点一次"), "{card}");
+    // Still pending: the buttons are there to click again.
+    assert!(card.contains("批准并发出"), "{card}");
+    // Round 3 #13: the same button value from another message is not ours to overwrite.
+    let (_h, act) = card_click("ev_2", OWNER, "om_someone_elses", value);
+    assert_eq!(cards.late_card(&act, true).await, LateCard::Leave);
+}
+
+/// Round 3 #12: a late success re-renders the card from the store, not from the (possibly stale) response.
+#[tokio::test]
+async fn a_late_success_shows_the_card_as_stored_now() {
+    use crate::feishu::ingest::{CardActionSink, LateCard};
+    let r = rig().await;
+    let (_poster, cards) = card_rig(&r);
+    let a = r
+        .outbox
+        .enqueue(request(Identity::Owner, true, "第一版"))
+        .await
+        .unwrap();
+    cards.sync().await.unwrap();
+    let ap1 = a.approval_id.clone().unwrap();
+    // Approve-with-edit from the desktop moved the message to the new card in the meantime.
+    r.outbox
+        .decide(click(
+            &ap1,
+            "k-edit",
+            1,
+            Decision::Approve {
+                text: Some("第二版".into()),
+            },
+        ))
+        .await
+        .unwrap();
+    let value = json!({ "ut": "ut_approval", "ap": ap1, "v": 1, "d": "approve" });
+    let (_h, act) = card_click("ev_1", OWNER, "om_card_1", value);
+    let LateCard::Show(card) = cards.late_card(&act, false).await else {
+        panic!("the message now belongs to the card that replaced the clicked one");
+    };
+    let card = card.to_string();
+    assert!(
+        card.contains("第二版") && !card.contains("第一版"),
+        "{card}"
+    );
+    assert!(!card.contains("批准并发出"), "decided: no buttons: {card}");
+}

@@ -283,6 +283,14 @@ impl OpenApi {
             let status = resp.status();
             let raw: Value = match resp.json().await {
                 Ok(v) => v,
+                // A gateway's plain-text 429 is still "rate limited, not taken": retry with backoff.
+                Err(_) if status.as_u16() == 429 => {
+                    return Err(ApiCallError::Code {
+                        http: 429,
+                        code: -1,
+                        msg: "rate limited (non-JSON body)".into(),
+                    });
+                }
                 // The request was accepted at the HTTP level; whether it took effect is unknown.
                 Err(e) => {
                     return Err(ApiCallError::Uncertain(

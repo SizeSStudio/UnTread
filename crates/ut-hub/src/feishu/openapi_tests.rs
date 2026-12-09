@@ -242,3 +242,163 @@ async fn errors_never_carry_secret_or_token() {
     let err = api(&f.url).list_chats(None).await.unwrap_err().to_string();
     assert!(err.contains("10003") && !err.contains(APP_SECRET), "{err}");
 }
+
+#[tokio::test]
+async fn cardkit_calls_have_the_documented_shapes() {
+    use crate::feishu::cardkit::{CardKitApi, CardTarget, STREAM_ELEMENT, streaming_card};
+    let f = fake(Arc::new(|req: &Req, _| {
+        if req.target.starts_with("/open-apis/auth/") {
+            return token_resp(TOKEN_A);
+        }
+        match (
+            req.method.as_str(),
+            req.target.split('?').next().unwrap_or(""),
+        ) {
+            ("POST", "/open-apis/cardkit/v1/cards") => {
+                json!({ "code": 0, "data": { "card_id": "card_fake_9" } })
+            }
+            ("POST", "/open-apis/im/v1/messages") => {
+                json!({ "code": 0, "data": { "message_id": "om_fake_m" } })
+            }
+            ("PUT", _) | ("PATCH", _) => json!({ "code": 0, "data": {} }),
+            _ => json!({ "code": 99_999, "msg": "unexpected" }),
+        }
+    }))
+    .await;
+    let api = api(&f.url);
+    let card_id = api.create_card(&streaming_card(None, "…")).await.unwrap();
+    assert_eq!(card_id, "card_fake_9");
+    let m = api
+        .send_card(
+            &CardTarget::Chat {
+                chat_id: "oc_fake_g".into(),
+            },
+            &card_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(m, "om_fake_m");
+    api.update_text(&card_id, STREAM_ELEMENT, "abc", 7)
+        .await
+        .unwrap();
+    api.close_streaming(&card_id, 8).await.unwrap();
+
+    let reqs = f.reqs.lock().unwrap().clone();
+    let body_of = |method: &str| reqs.iter().find(|r| r.method == method).unwrap().clone();
+    let create = reqs
+        .iter()
+        .find(|r| r.target == "/open-apis/cardkit/v1/cards")
+        .unwrap();
+    assert_eq!(create.body["type"], "card_json");
+    let data: Value = serde_json::from_str(create.body["data"].as_str().unwrap()).unwrap();
+    assert_eq!(data["config"]["streaming_mode"], true);
+    let send = reqs
+        .iter()
+        .find(|r| r.target.starts_with("/open-apis/im/v1/messages"))
+        .unwrap();
+    assert_eq!(query(&send.target)["receive_id_type"], "chat_id");
+    assert_eq!(send.body["msg_type"], "interactive");
+    let content: Value = serde_json::from_str(send.body["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["data"]["card_id"], "card_fake_9");
+    let put = body_of("PUT");
+    assert_eq!(
+        put.target,
+        format!("/open-apis/cardkit/v1/cards/card_fake_9/elements/{STREAM_ELEMENT}/content")
+    );
+    assert_eq!(put.body, json!({ "content": "abc", "sequence": 7 }));
+    let patch = body_of("PATCH");
+    assert_eq!(
+        patch.target,
+        "/open-apis/cardkit/v1/cards/card_fake_9/settings"
+    );
+    assert_eq!(patch.body["sequence"], 8);
+    let settings: Value = serde_json::from_str(patch.body["settings"].as_str().unwrap()).unwrap();
+    assert_eq!(settings["config"]["streaming_mode"], false);
+    assert_eq!(
+        put.auth.as_deref(),
+        Some(format!("Bearer {TOKEN_A}").as_str())
+    );
+}
+
+#[tokio::test]
+async fn write_errors_say_whether_the_request_may_have_landed() {
+    use crate::feishu::openapi::ApiCallError;
+    let f = fake(Arc::new(|req: &Req, _| {
+        if req.target.starts_with("/open-apis/auth/") {
+            return token_resp(TOKEN_A);
+        }
+        json!({ "code": 230_001, "msg": "bot not in chat" })
+    }))
+    .await;
+    let api = api(&f.url);
+    let e = api
+        .call::<Value>(
+            reqwest::Method::POST,
+            "/im/v1/messages",
+            &[],
+            Some(&json!({})),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, ApiCallError::Code { code: 230_001, .. }),
+        "{e:?}"
+    );
+    // Nothing listening: never reached Feishu.
+    let closed = super::OpenApi::new(
+        Some("http://127.0.0.1:9"),
+        APP_ID,
+        SecretString::new(APP_SECRET),
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let e = closed
+        .call::<Value>(
+            reqwest::Method::POST,
+            "/im/v1/messages",
+            &[],
+            Some(&json!({})),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, ApiCallError::NotSent(_)), "{e:?}");
+    assert!(!e.to_string().contains(APP_SECRET));
+}
+
+#[tokio::test]
+async fn a_plain_text_429_is_rate_limited_not_uncertain() {
+    use crate::feishu::openapi::ApiCallError;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let out = if head.contains("/open-apis/auth/") {
+                    let body = token_resp(TOKEN_A).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nslow down!!!".to_owned()
+                };
+                let _ = s.write_all(out.as_bytes()).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    let e = api(&url)
+        .call::<Value>(
+            reqwest::Method::PUT,
+            "/cardkit/v1/cards/c/elements/e/content",
+            &[],
+            Some(&json!({})),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, ApiCallError::Code { http: 429, .. }), "{e:?}");
+    assert!(crate::feishu::cardkit::is_rate_limited(&e));
+}

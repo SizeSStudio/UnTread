@@ -62,6 +62,28 @@ pub trait CardActionSink: Send + Sync {
         header: EventHeader,
         action: CardActionTrigger,
     ) -> BoxFut<'_, Result<Option<Value>, FeishuError>>;
+
+    /// The click's result arrived after the ack went out (`failed` = the work errored): what to put on
+    /// the clicked message now. The default shows the card the work returned (or a generic "click
+    /// again" notice on failure).
+    fn late_card<'a>(
+        &'a self,
+        _action: &'a CardActionTrigger,
+        _failed: bool,
+    ) -> BoxFut<'a, LateCard> {
+        Box::pin(async { LateCard::Default })
+    }
+}
+
+/// [`CardActionSink::late_card`]'s answer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LateCard {
+    /// Put this card on the clicked message.
+    Show(Value),
+    /// The card from the work's own response; on failure a generic "click again" notice.
+    Default,
+    /// Do not touch the message (it is not one of ours, or the click was not for it).
+    Leave,
 }
 
 /// Until approvals are wired: ack clicks with no card change.

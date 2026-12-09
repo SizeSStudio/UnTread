@@ -1576,3 +1576,108 @@ async fn ws_ingest_persists_before_ack_and_backfills_after_reconnect() {
 
     handle.close().await.expect("clean shutdown");
 }
+
+#[tokio::test]
+async fn ws_card_click_on_an_approval_card_acks_under_3s_and_approves() {
+    use crate::feishu::ack::BudgetedSink;
+    use crate::feishu::ingest::tests::open_store;
+    use crate::outbox::cards::ApprovalCards;
+    use crate::outbox::tests::{FakePoster, request, seed};
+    use crate::outbox::{Outbox, tag};
+    use crate::store::StoreError;
+    use ut_protocol::api::views::{Identity, OutboxStatus};
+
+    let cfg = ServerClientConfig {
+        reconnect_count: -1,
+        reconnect_interval_secs: 5,
+        reconnect_nonce_secs: 0,
+        ping_interval_secs: 20,
+    };
+    let mut gw = FakeGateway::start(cfg.clone(), cfg, 0).await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let store = open_store(&dir);
+    seed(&store).await;
+    let outbox = Outbox::new(store.clone());
+    let rec = outbox
+        .enqueue(request(Identity::Owner, true, "明天十点开会"))
+        .await
+        .unwrap();
+    let cards = Arc::new(ApprovalCards::new(
+        outbox.clone(),
+        Arc::new(FakePoster::default()),
+        Some(TEST_OPEN_ID.into()),
+        None,
+    ));
+    // The card is posted first: a click only counts from the card message the hub posted.
+    assert_eq!(cards.sync().await.unwrap(), (1, 0));
+    let ingest = Arc::new(Ingest::new(
+        store.clone(),
+        IngestConfig {
+            owner_open_id: Some(TEST_OPEN_ID.into()),
+            ..IngestConfig::default()
+        },
+    ));
+    let handler = Arc::new(FeishuInbound::new(
+        ingest,
+        Arc::new(BudgetedSink::new(cards)),
+    ));
+    let client = FeishuWsClient::new(
+        test_ws_config(gw.http_url.clone()),
+        handler,
+        Arc::new(NoopBackfillHook),
+    )
+    .unwrap();
+    let handle = client.start();
+    gw.wait_for_connections(1, Duration::from_secs(3)).await;
+
+    let click = serde_json::to_vec(&json!({
+        "schema": "2.0",
+        "header": { "event_id": "ev_demo_card_approve", "event_type": "card.action.trigger",
+                    "create_time": "1700000001000", "app_id": TEST_APP_ID },
+        "event": {
+            "operator": { "open_id": TEST_OPEN_ID },
+            "action": { "tag": "button",
+                        "value": { "ut": "ut_approval", "ap": rec.approval_id.clone().unwrap(), "v": 1, "d": "approve" } },
+            "context": { "open_message_id": "om_card_1", "open_chat_id": "oc_demo_dm_owner" }
+        }
+    }))
+    .unwrap();
+    let sent_at = Instant::now();
+    gw.send_frame(make_data_frame(
+        301,
+        "om_demo_card_msg_9",
+        message_type::CARD,
+        1,
+        0,
+        click,
+    ));
+    let ack = gw.recv_ack(Duration::from_secs(3)).await;
+    let latency = ack.received_at.duration_since(sent_at);
+    assert!(
+        latency < Duration::from_secs(3),
+        "card ack took {latency:?}"
+    );
+    eprintln!(
+        "[s1-feishu] approval card ack={:.2}ms",
+        latency.as_secs_f64() * 1000.0
+    );
+    let payload: AckPayload =
+        serde_json::from_slice(ack.frame.payload.as_deref().unwrap()).unwrap();
+    assert_eq!(payload.code, 200);
+    let body: Value =
+        serde_json::from_slice(&BASE64_STANDARD.decode(payload.data.unwrap()).unwrap()).unwrap();
+    assert_eq!(body["toast"]["type"], "success");
+    assert_eq!(body["card"]["type"], "raw");
+    let id = rec.outbox_id.clone();
+    let status: String = store
+        .read_blocking(move |c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT status FROM outbox WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(status, tag(&OutboxStatus::Approved));
+    handle.close().await.expect("clean shutdown");
+}
