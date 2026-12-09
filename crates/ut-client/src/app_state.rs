@@ -10,23 +10,27 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ut_protocol::api::project::{ActionNodeKeyword, ActionNodeSel};
 use ut_protocol::api::types::{
-    ActionId, AgentId, AgentSlot, AgentSpec, ApprovalId, BlobRef, ClientOpId, DeviceId, ItemId,
-    LaneId, OutboxId, ProjectId, Seq, TsMs,
+    ActionId, AgentId, AgentSlot, AgentSpec, ApprovalId, BlobRef, ClientOpId, DeviceId, DeviceRole,
+    HandshakeRefusal, HubId, ItemId, LaneId, OutboxId, ProjectId, RefusalReason, Seq, TsMs,
 };
 use ut_protocol::api::views::{
     ApprovalStatus, ApprovalView, ChannelKind, ComponentState, EntityView, Identity, OutboxStatus,
     OutboxView, PatrolStatus, ProjectView, ReviewVerdict, SeatPhase, SeatView, SeatWait,
     ThreadStatus, ThreadView, WaitingKind, WaitingView,
 };
-use ut_protocol::api::{Command, Decision, ErrorCode, WriteResult};
+use ut_protocol::api::{Command, Decision, ErrorCode, HubFrame, WriteResult};
 
 use crate::blob_spool::{
     ChunkReader, DEFAULT_MAX_ATTACHMENT_BYTES, SpoolWriter, SpooledBlob, UploadWakeup,
 };
 use crate::connection::ConnectionState;
 use crate::diff_parser::{ParsedFileDiff, parse_diff_payload};
-use crate::platform;
-use crate::session::{BlobPutOutcome, ClientSession, FakeHubTransport};
+use crate::fake_hub::{DEMO_DEVICE_SEED, DEMO_HUB_ID, FakeHub};
+use crate::keystore::{DeviceKeyStore, DeviceKeypair};
+use crate::pairing::{execute_pairing, parse_invite_link, unpair_hub};
+use crate::platform::{self, KeystoreBackend};
+use crate::session::{BlobPutOutcome, ClientSession, FakeHubTransport, default_desktop_version};
+use crate::store::HubCacheStore;
 use crate::workbench::{AttachmentMeta, ComposerState, DEMO_STREAM_CHUNKS, DiffViewMode};
 use crate::write_queue::{QueuedWriteStatus, WriteOutcome};
 
@@ -47,6 +51,12 @@ pub struct FailedUnsentMessage {
     pub attachments: Vec<AttachmentMeta>,
     pub error: String,
 }
+
+/// Second fictitious 32-char lowercase hex hub_id pre-registered in demo mode for hub-switch pairing tests.
+pub const DEMO_SECOND_HUB_ID: &str = "11111111111111111111111111111111";
+
+/// Loopback endpoint URL for the second fictitious demo hub.
+pub const DEMO_SECOND_HUB_URL: &str = "ws://127.0.0.1:7841/v1/api";
 
 /// Four project workbench tabs defined in 12 §5.1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -92,6 +102,8 @@ pub enum DesktopRoute {
     Waiting,
     /// Global seat & node status overview.
     Seat,
+    /// Pairing, identity keystore, connected devices, and G5 connection status.
+    Pairing,
 }
 
 /// Filter buckets for the global `等你 N` queue.
@@ -136,9 +148,6 @@ pub struct ConflictNotice {
 }
 
 /// Local outbox draft editor buffer pinned to the exact server `draft_version` the user viewed.
-///
-/// Enforces the outbound safety baseline: what the user sees on the card MUST match what gets
-/// approved or saved — neither unsaved edits nor silent external `Durable` updates may slip through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxDraftBuffer {
     /// Exact server `draft_version` that this buffer was loaded from.
@@ -188,6 +197,8 @@ enum PendingWriteAction {
         approval_id: ApprovalId,
         is_send_approve: bool,
     },
+    ShowInviteLink,
+    RemoveDevice,
 }
 
 /// Tracks an acknowledged `OutboxEdit` whose `Durable` event has not arrived yet (N4 split batch).
@@ -238,6 +249,11 @@ pub struct DesktopAppState {
     pub max_attachment_bytes: u64,
     /// Configurable TTL (ms) for approval decisions before they expire unsent / unknown.
     pub offline_approval_ttl_ms: i64,
+    /// Optional G5 `hub_id`-isolated filesystem cache shared across hub switches & unpair.
+    pub cache_store: Option<HubCacheStore>,
+    /// Registered demo hub endpoints keyed by URL so pairing opens a dedicated connection to the
+    /// invite's own endpoint instead of reusing the current session's transport.
+    pub hub_endpoints: BTreeMap<String, FakeHub>,
     pub route: DesktopRoute,
     pub active_lane: LaneId,
     /// Open concurrent threads pinned in the multi-thread tab strip (12 §5.1).
@@ -271,6 +287,14 @@ pub struct DesktopAppState {
     pub outbox_drafts: BTreeMap<OutboxId, OutboxDraftBuffer>,
     /// Active optimistic-lock conflict waiting for explicit user acknowledgement.
     pub conflict_notice: Option<ConflictNotice>,
+    /// Keychain store holding per-hub Ed25519 private keys (mock in tests/demo, native OS on desktop).
+    pub key_store: DeviceKeyStore,
+    /// Pairing link input buffer on the Pairing screen.
+    pub pairing_link_input: String,
+    /// Self-declared device name submitted during pairing.
+    pub pairing_device_name: String,
+    /// One-time invite link returned by `Command::PairInvite` (shown once, never persisted).
+    pub generated_invite_link: Option<String>,
     /// Action waiting for explicit user confirmation (`action.confirm == true`).
     pub confirming_action: Option<(ProjectId, ActionId)>,
     /// Short factual feedback notice shown at top of workspace.
@@ -288,25 +312,119 @@ pub struct DesktopAppState {
 impl DesktopAppState {
     /// Connects to the in-memory `/api/v1` `FakeHub` and loads initial global + project views.
     pub fn new_connected_demo() -> Self {
-        let mut session = ClientSession::demo_fake();
+        Self::new_connected_demo_inner(None)
+    }
+
+    /// Creates a demo desktop state backed by an explicit G5-isolated [`HubCacheStore`].
+    pub fn new_connected_demo_with_cache(cache_store: HubCacheStore) -> Self {
+        Self::new_connected_demo_inner(Some(cache_store))
+    }
+
+    fn new_connected_demo_inner(cache_store: Option<HubCacheStore>) -> Self {
+        let transport = FakeHubTransport::demo();
+        let hub_id = transport.hub.hub_id.clone();
+        let profile = crate::connection::HubProfile {
+            hub_id: hub_id.clone(),
+            label: "演示模式（本机内存假主）".to_owned(),
+            kind: crate::HubProfileKind::LocalSelfHosted,
+            endpoint: crate::connection::HubEndpoint::Loopback {
+                url: "ws://127.0.0.1:7840/v1/api".to_owned(),
+            },
+            device_id: Some(DeviceId::from("dev-desktop-main")),
+        };
+        let mut session = ClientSession::new(
+            profile,
+            default_desktop_version(),
+            transport,
+            cache_store.clone(),
+        );
         let _ = session.connect_and_bootstrap();
 
-        let main_lane = session
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain)
+            .expect("in-memory mock keyring must initialize");
+        let demo_kp = DeviceKeypair::from_seed(DEMO_DEVICE_SEED);
+        let _ = key_store.store_if_absent(&hub_id, &demo_kp);
+
+        // Pre-register a second fictitious demo hub endpoint so pairing switches hubs over a
+        // dedicated connection without reusing the current session's transport.
+        let mut hub_b = FakeHub::demo();
+        hub_b.hub_id = HubId::from(DEMO_SECOND_HUB_ID);
+        hub_b
+            .active_invites
+            .insert("demo-invite-secret-02".to_owned(), DeviceRole::Client);
+        let mut hub_endpoints = BTreeMap::new();
+        hub_endpoints.insert(DEMO_SECOND_HUB_URL.to_owned(), hub_b);
+
+        let mut app = Self {
+            session,
+            is_demo_mode: true,
+            show_demo_controls: false,
+            local_node_id: Some(DeviceId::from("node-mac-main")),
+            max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
+            offline_approval_ttl_ms: DEFAULT_OFFLINE_APPROVAL_TTL_MS,
+            cache_store,
+            hub_endpoints,
+            route: DesktopRoute::MainChat,
+            active_lane: LaneId::from("console:main"),
+            open_threads: Vec::new(),
+            show_diff: false,
+            selected_diff_file: None,
+            show_progress: false,
+            expanded_tools: HashSet::new(),
+            last_opened_html: None,
+            diff_mode: DiffViewMode::Split,
+            composer: ComposerState::default(),
+            waiting_filter: WaitingFilter::All,
+            selected_waiting_id: None,
+            approval_reply_drafts: BTreeMap::new(),
+            approval_reject_reasons: BTreeMap::new(),
+            viewed_approvals: BTreeMap::new(),
+            stale_approval_banners: BTreeMap::new(),
+            outbox_drafts: BTreeMap::new(),
+            conflict_notice: None,
+            key_store,
+            pairing_link_input: String::new(),
+            pairing_device_name: "我的桌面设备".to_owned(),
+            generated_invite_link: None,
+            confirming_action: None,
+            notice: None,
+            draft_attachments: BTreeMap::new(),
+            failed_unsent_by_lane: BTreeMap::new(),
+            next_unsent_id: 1,
+            pending_actions: HashMap::new(),
+            pending_save_syncs: BTreeMap::new(),
+            active_uploads: Vec::new(),
+        };
+        app.hydrate_initial_views_from_session();
+        app
+    }
+
+    /// Registers a fictitious target hub endpoint URL for pairing / hub-switch flows.
+    pub fn register_demo_hub_endpoint(&mut self, url: impl Into<String>, hub: FakeHub) {
+        self.hub_endpoints.insert(url.into(), hub);
+    }
+
+    fn hydrate_initial_views_from_session(&mut self) {
+        let main_lane = self
+            .session
             .store
             .main_thread()
             .map(|t| t.id.clone())
             .unwrap_or_else(|| LaneId::from("console:main"));
-        let _ = session.load_thread(main_lane.clone());
+        let _ = self.session.load_thread(main_lane.clone());
+        self.active_lane = main_lane;
 
-        let first_project = session
+        self.open_threads.clear();
+        let first_project = self
+            .session
             .store
             .projects_sorted()
             .first()
             .map(|p| p.id.clone());
-        let mut open_threads = Vec::new();
         if let Some(pid) = &first_project {
-            let _ = session.load_project_status(pid.clone());
-            let initial_lanes: Vec<LaneId> = session
+            let _ = self.session.load_project_status(pid.clone());
+            let initial_lanes: Vec<LaneId> = self
+                .session
                 .store
                 .threads_for_project(pid)
                 .into_iter()
@@ -314,15 +432,21 @@ impl DesktopAppState {
                 .map(|t| t.id.clone())
                 .collect();
             for lid in initial_lanes {
-                let _ = session.load_thread(lid.clone());
-                let _ = session.load_diff(lid.clone());
-                let _ = session.load_progress(lid.clone());
-                open_threads.push(lid);
+                let _ = self.session.load_thread(lid.clone());
+                let _ = self.session.load_diff(lid.clone());
+                let _ = self.session.load_progress(lid.clone());
+                self.open_threads.push(lid);
             }
         }
 
-        let selected_waiting_id = session.store.waiting_sorted().first().map(|w| w.id.clone());
-        let outbox_drafts = session
+        self.selected_waiting_id = self
+            .session
+            .store
+            .waiting_sorted()
+            .first()
+            .map(|w| w.id.clone());
+        self.outbox_drafts = self
+            .session
             .store
             .outbox
             .iter()
@@ -337,7 +461,8 @@ impl DesktopAppState {
                 )
             })
             .collect();
-        let viewed_approvals = session
+        self.viewed_approvals = self
+            .session
             .store
             .approvals
             .iter()
@@ -351,42 +476,14 @@ impl DesktopAppState {
                 )
             })
             .collect();
-
-        let route = DesktopRoute::MainChat;
-        Self {
-            session,
-            is_demo_mode: true,
-            show_demo_controls: false,
-            local_node_id: Some(DeviceId::from("node-mac-main")),
-            max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
-            offline_approval_ttl_ms: DEFAULT_OFFLINE_APPROVAL_TTL_MS,
-            route,
-            active_lane: main_lane,
-            open_threads,
-            show_diff: false,
-            selected_diff_file: None,
-            show_progress: false,
-            expanded_tools: HashSet::new(),
-            last_opened_html: None,
-            diff_mode: DiffViewMode::Split,
-            composer: ComposerState::default(),
-            waiting_filter: WaitingFilter::All,
-            selected_waiting_id,
-            approval_reply_drafts: BTreeMap::new(),
-            approval_reject_reasons: BTreeMap::new(),
-            viewed_approvals,
-            stale_approval_banners: BTreeMap::new(),
-            outbox_drafts,
-            conflict_notice: None,
-            confirming_action: None,
-            notice: None,
-            draft_attachments: BTreeMap::new(),
-            failed_unsent_by_lane: BTreeMap::new(),
-            next_unsent_id: 1,
-            pending_actions: HashMap::new(),
-            pending_save_syncs: BTreeMap::new(),
-            active_uploads: Vec::new(),
-        }
+        self.stale_approval_banners.clear();
+        let restored_draft = self
+            .session
+            .store
+            .draft_for_lane(&self.active_lane)
+            .to_owned();
+        self.composer = ComposerState::default();
+        self.composer.set_draft(restored_draft);
     }
 
     /// Returns standalone failed unsent messages preserved for `lane` (Round 4 #3).
@@ -399,6 +496,10 @@ impl DesktopAppState {
 
     /// Retries a standalone failed unsent message in `lane` without touching the active composer.
     pub fn retry_failed_unsent(&mut self, lane: &LaneId, entry_id: u64) -> bool {
+        if self.is_unpaired() {
+            self.notice = Some("本机已解除配对，请重新配对后再发送".to_owned());
+            return false;
+        }
         if !self.session.store.can_send_to_lane(lane) {
             self.notice = Some("席位受阻，当前线程只读".to_owned());
             return false;
@@ -605,6 +706,234 @@ impl DesktopAppState {
         self.route = DesktopRoute::Seat;
     }
 
+    /// Opens the Pairing, Keystore & Devices route.
+    pub fn open_pairing(&mut self) {
+        self.save_active_draft();
+        self.confirming_action = None;
+        self.route = DesktopRoute::Pairing;
+    }
+
+    /// Updates the pasted pairing link input buffer.
+    pub fn set_pairing_link_input(&mut self, value: String) {
+        self.pairing_link_input = value;
+    }
+
+    /// Updates the device name input buffer for pairing.
+    pub fn set_pairing_device_name(&mut self, value: String) {
+        self.pairing_device_name = value;
+    }
+
+    /// Parses `pairing_link_input`, opens a dedicated pairing transport to the invite's own
+    /// endpoint (never reusing the active session's transport), executes pairing, and on success
+    /// rebuilds `ClientSession` and clears all per-hub state strictly isolated to the new `hub_id` (G5).
+    pub fn submit_pairing_link(&mut self) -> bool {
+        let invite = match parse_invite_link(&self.pairing_link_input) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                return false;
+            }
+        };
+        let target_url = invite.endpoint.url().to_owned();
+        let Some(target_hub) = self.hub_endpoints.get(&target_url).cloned() else {
+            self.notice = Some(format!(
+                "无法连接配对链接中的目标地址（未注册该演示端点）：{target_url}"
+            ));
+            return false;
+        };
+
+        let name = if self.pairing_device_name.trim().is_empty() {
+            "桌面设备".to_owned()
+        } else {
+            self.pairing_device_name.trim().to_owned()
+        };
+
+        let mut pair_transport = FakeHubTransport::new(target_hub);
+        match execute_pairing(
+            invite,
+            name,
+            std::env::consts::OS.to_owned(),
+            &self.key_store,
+            &mut pair_transport,
+        ) {
+            Ok(paired) => {
+                // Persist the old hub's state strictly under its own G5 cache dir before switching.
+                self.save_active_draft();
+                self.session.persist_cache();
+
+                // Update registered endpoint state (preserving consumed invite & registered device key).
+                self.hub_endpoints
+                    .insert(target_url, pair_transport.hub.clone());
+
+                // Build a brand-new ClientSession isolated to `paired.profile.hub_id` (fresh Store + WriteQueue).
+                let new_hub_id = paired.profile.hub_id.clone();
+                let new_device_id = paired.device_id.clone();
+                let mut new_session = ClientSession::new(
+                    paired.profile,
+                    default_desktop_version(),
+                    pair_transport,
+                    self.cache_store.clone(),
+                );
+                if let Ok(kp) = self.key_store.load(&new_hub_id) {
+                    let dev_id = new_device_id.clone();
+                    new_session.set_challenge_signer(Box::new(move |ch| {
+                        kp.sign_challenge(dev_id.clone(), &[0u8; 32], ch)
+                            .map_err(|e| e.to_string())
+                    }));
+                }
+                let _ = new_session.connect_and_bootstrap();
+
+                // Swap session and wipe all per-hub UI buffers so nothing from Hub A leaks to Hub B.
+                self.session = new_session;
+                self.pairing_link_input.clear();
+                self.reset_per_hub_ui_state();
+                self.hydrate_initial_views_from_session();
+
+                self.notice = Some(if self.key_store.is_mock() {
+                    format!(
+                        "配对成功（演示模式 · 设备 {}，私钥存于内存模拟存储）",
+                        new_device_id
+                    )
+                } else {
+                    format!("配对成功（设备 {}，私钥已存入系统钥匙串）", new_device_id)
+                });
+                true
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    /// Requests a one-time pairing invite link from the hub (`Command::PairInvite`).
+    pub fn generate_pair_invite(&mut self) {
+        match self.session.send_command(Command::PairInvite {
+            role: DeviceRole::Client,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::ShowInviteLink);
+                self.poll_events();
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Revokes/removes a paired device on the hub (`Command::DeviceRemove`).
+    pub fn remove_device(&mut self, device: DeviceId) {
+        match self.session.send_command(Command::DeviceRemove { device }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::RemoveDevice);
+                self.poll_events();
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Unpairs this desktop client from the current hub: deletes private key AND G5 cache directory,
+    /// clears in-memory state, and moves connection into terminal `Unpaired` (never auto-reconnects).
+    pub fn unpair_current_hub(&mut self) {
+        let hub_id = self.session.store.hub_id.clone();
+        match unpair_hub(&hub_id, &self.key_store, self.session.cache_store()) {
+            Ok(()) => {
+                self.session.mark_unpaired("已解除本机配对");
+                self.reset_per_hub_ui_state();
+                self.notice = Some(if self.key_store.is_mock() {
+                    "已解除配对并清除本机演示密钥与缓存".to_owned()
+                } else {
+                    "已解除配对并从钥匙串删除本机私钥与缓存".to_owned()
+                });
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Simulates a G5 `WrongHub` refusal from the transport so UI & Headless tests verify that
+    /// the client stops immediately and never silently switches hubs.
+    pub fn simulate_wrong_hub_refusal(&mut self) {
+        let refusal = HandshakeRefusal {
+            reason: RefusalReason::WrongHub {
+                hub_id: HubId::from("99999999999999999999999999999999"),
+            },
+            message: format!(
+                "目标主标识不匹配（期望 {DEMO_HUB_ID}，对方 99999999999999999999999999999999）；已断开且不会自动切换"
+            ),
+        };
+        let _ = self
+            .session
+            .connection
+            .on_hub_frame(HubFrame::Refused(refusal), |_| unreachable!());
+        self.notice = Some("G5 防脑裂触发：主不匹配，已断开连接".to_owned());
+    }
+
+    /// Returns whether the current connection is blocked by a G5 refusal.
+    pub fn is_connection_refused(&self) -> bool {
+        self.session.connection.state().is_refused()
+    }
+
+    /// Returns whether this desktop client is in terminal `Unpaired` state (N9).
+    pub fn is_unpaired(&self) -> bool {
+        self.session.connection.state().is_unpaired()
+    }
+
+    /// Human-readable label for the active keystore backend (never claims OS keychain for mock).
+    pub fn keystore_label(&self) -> &'static str {
+        if self.key_store.is_mock() {
+            return "演示模式（内存模拟存储，未写入系统钥匙串）";
+        }
+        match self.key_store.backend() {
+            KeystoreBackend::MacOsKeychain => "macOS 系统钥匙串（keyring-core）",
+            KeystoreBackend::WindowsDpapi => "Windows DPAPI 凭据库（keyring-core）",
+            KeystoreBackend::LinuxSecretService => "Linux Secret Service（keyring-core）",
+            KeystoreBackend::AndroidHardwareKeystore => "Android Keystore",
+            KeystoreBackend::PlaintextOrUnavailable => "不可用（拒绝明文）",
+        }
+    }
+
+    /// Current connection state label.
+    pub fn connection_status_label(&self) -> String {
+        self.session.connection.state().status_label()
+    }
+
+    /// Refusal detail message when in [`ConnectionState::Refused`].
+    pub fn refusal_message(&self) -> Option<String> {
+        match self.session.connection.state() {
+            ConnectionState::Refused(r) => Some(r.message.clone()),
+            _ => None,
+        }
+    }
+
+    fn reset_per_hub_ui_state(&mut self) {
+        self.open_threads.clear();
+        self.show_diff = false;
+        self.selected_diff_file = None;
+        self.show_progress = false;
+        self.expanded_tools.clear();
+        self.composer = ComposerState::default();
+        self.selected_waiting_id = None;
+        self.approval_reply_drafts.clear();
+        self.approval_reject_reasons.clear();
+        self.viewed_approvals.clear();
+        self.stale_approval_banners.clear();
+        self.outbox_drafts.clear();
+        self.draft_attachments.clear();
+        self.failed_unsent_by_lane.clear();
+        self.conflict_notice = None;
+        self.generated_invite_link = None;
+        self.confirming_action = None;
+        self.pending_actions.clear();
+        self.pending_save_syncs.clear();
+        self.active_uploads.clear();
+    }
+
     /// Creates a new thread inside the currently active project and focuses it once confirmed.
     pub fn create_thread_in_active_project(&mut self, title: Option<String>) -> Option<LaneId> {
         let project_id = self.active_project_id()?;
@@ -638,6 +967,10 @@ impl DesktopAppState {
     ///   an empty composer; otherwise preserves the message + attachments as a standalone unsent
     ///   entry in that thread (Round 4 #3).
     pub fn submit_composer(&mut self) -> bool {
+        if self.is_unpaired() {
+            self.notice = Some("本机已解除配对，输入已禁用，请先重新配对".to_owned());
+            return false;
+        }
         if !self.can_send_active_lane() {
             self.notice = Some("席位受阻，当前线程只读".to_owned());
             return false;
@@ -901,7 +1234,7 @@ impl DesktopAppState {
 
     /// Whether the active lane currently accepts new user messages.
     pub fn can_send_active_lane(&self) -> bool {
-        self.session.store.can_send_to_lane(&self.active_lane)
+        !self.is_unpaired() && self.session.store.can_send_to_lane(&self.active_lane)
     }
 
     /// Closes an open tab in the parallel multi-thread strip and focuses a neighbor if needed.
@@ -1393,6 +1726,9 @@ impl DesktopAppState {
     /// matches the server's version (blocks Case A unsaved edits, Case B stale versions, pending
     /// save syncs, and in-flight/queued approvals).
     pub fn can_approve_outbox(&self, id: &OutboxId) -> bool {
+        if self.is_unpaired() {
+            return false;
+        }
         let Some(ob) = self.session.store.outbox.get(id) else {
             return false;
         };
@@ -1411,6 +1747,9 @@ impl DesktopAppState {
     /// retry is already queued/in-flight, no unsaved local edits, buffer version matches server,
     /// and any cached linked approval is approved at the current version.
     pub fn can_retry_outbox(&self, id: &OutboxId) -> bool {
+        if self.is_unpaired() {
+            return false;
+        }
         let Some(ob) = self.session.store.outbox.get(id) else {
             return false;
         };
@@ -1435,8 +1774,7 @@ impl DesktopAppState {
         true
     }
 
-    /// Explicitly reloads the server's latest version of `id` into the editor buffer so the user
-    /// can inspect and confirm it before saving or approving.
+    /// Explicitly reloads the server's latest version of `id` into the editor buffer.
     pub fn sync_outbox_to_latest(&mut self, id: &OutboxId) {
         let Some(server) = self.session.store.outbox.get(id).cloned() else {
             return;
@@ -1533,9 +1871,6 @@ impl DesktopAppState {
     }
 
     /// Approves an outbox card using the EXACT version displayed in its editor buffer.
-    ///
-    /// Refuses if there are unsaved local edits (Case A) and sends the rendered `base_version`
-    /// so any unseen external update (Case B) hits `ErrorCode::Conflict` instead of sending.
     pub fn approve_outbox(&mut self, outbox_id: &OutboxId) -> bool {
         if self.outbox_has_unsaved_edits(outbox_id) && !self.outbox_is_stale(outbox_id) {
             self.notice = Some("当前编辑框有未保存的改稿，请先「保存改稿」后再批准发送".to_owned());
@@ -1801,8 +2136,7 @@ impl DesktopAppState {
         true
     }
 
-    /// Simulates an external draft edit on `outbox_id` WITHOUT pushing the durable update to the
-    /// client first, so the next approval attempt triggers a real `ErrorCode::Conflict`.
+    /// Simulates an external draft edit on `outbox_id` WITHOUT pushing the durable update first.
     pub fn simulate_stale_conflict_on_outbox(&mut self, outbox_id: &OutboxId) {
         let _ = self
             .session
@@ -1811,8 +2145,7 @@ impl DesktopAppState {
             .simulate_external_outbox_edit(outbox_id, "外部更新版本：周四 16:00 切换排班接口 v2。");
     }
 
-    /// Simulates switching the main agent seat to the VPS fallback node (`claude-agent-acp`)
-    /// with a Mac-only file marked `等 Mac`.
+    /// Simulates switching the main agent seat to the VPS fallback node (`claude-agent-acp`).
     pub fn simulate_seat_fallback(&mut self) {
         let frames = self.session.transport.hub.set_seat_state(
             SeatPhase::Active,
@@ -2207,6 +2540,23 @@ impl DesktopAppState {
                             "已处理该卡".to_owned()
                         });
                     }
+                    (
+                        Some(PendingWriteAction::ShowInviteLink),
+                        WriteResult::Invite { link, .. },
+                    ) => {
+                        self.generated_invite_link = Some(link.0.clone());
+                        self.notice =
+                            Some("已生成一次性配对链接（10 分钟有效，用一次作废）".to_owned());
+                    }
+                    (
+                        Some(PendingWriteAction::ShowInviteLink),
+                        WriteResult::InviteAlreadyIssued { .. },
+                    ) => {
+                        self.notice = Some("该邀请已签发过，请重新生成".to_owned());
+                    }
+                    (Some(PendingWriteAction::RemoveDevice), _) => {
+                        self.notice = Some("已移除并吊销该设备".to_owned());
+                    }
                     (Some(PendingWriteAction::SendMessage { .. }), _) => {}
                     _ => {}
                 }
@@ -2329,6 +2679,9 @@ impl DesktopAppState {
                     } else {
                         self.notice = Some(error.message);
                     }
+                }
+                Some(PendingWriteAction::RemoveDevice) => {
+                    self.notice = Some(format!("移除设备失败：{}", error.message));
                 }
                 _ => {
                     self.notice = Some(error.message);
@@ -2561,6 +2914,9 @@ impl DesktopAppState {
     }
 
     fn save_active_draft(&mut self) {
+        if self.is_unpaired() {
+            return;
+        }
         self.session
             .store
             .set_draft(self.active_lane.clone(), self.composer.draft.clone());
@@ -2813,6 +3169,8 @@ pub fn format_approval_status(status: ApprovalStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fake_hub::DEMO_HUB_STATIC_PUB;
+    use tempfile::TempDir;
 
     #[test]
     fn switching_threads_preserves_per_lane_composer_drafts() {
@@ -2889,6 +3247,22 @@ mod tests {
         assert_eq!(
             app.active_thread().and_then(|t| t.title.as_deref()),
             Some("异步新线程")
+        );
+    }
+
+    #[test]
+    fn deferred_pair_invite_shows_link_when_late_reply_arrives() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.session.transport.set_deferred(true);
+        app.generate_pair_invite();
+        assert!(app.generated_invite_link.is_none());
+
+        app.session.transport.deliver_all();
+        assert!(app.poll_events());
+        assert!(
+            app.generated_invite_link
+                .as_deref()
+                .is_some_and(|l| l.contains(DEMO_HUB_ID) && l.contains("&pub="))
         );
     }
 
@@ -4609,5 +4983,191 @@ mod tests {
             app.session.store.approvals[&appr_id].status,
             ApprovalStatus::Approved
         );
+    }
+
+    /// Regression #6: pairing with Hub B MUST connect to Hub B's own endpoint and rebuild
+    /// ClientSession/WriteQueue/Store so offline writes and drafts queued for Hub A NEVER leak to Hub B.
+    #[test]
+    fn switching_hub_via_pairing_rebuilds_session_and_never_leaks_hub_a_writes_or_drafts_to_hub_b()
+    {
+        let dir = TempDir::new().expect("tempdir");
+        let cache = HubCacheStore::new(dir.path());
+        let mut app = DesktopAppState::new_connected_demo_with_cache(cache.clone());
+        let hub_a_id = HubId::from(DEMO_HUB_ID);
+        let hub_b_id = HubId::from(DEMO_SECOND_HUB_ID);
+
+        // Disconnect Hub A, queue an offline write and type a composer draft for Hub A.
+        app.session.on_disconnected("hub A offline");
+        app.composer.set_draft("主 A 的未发送草稿");
+        let _ = app.session.send_command(Command::ThreadSend {
+            lane: LaneId::from("console:main"),
+            text: "仅发给主 A 的离线私密消息".to_owned(),
+            attachments: Vec::new(),
+        });
+        assert_eq!(app.session.write_queue.active_count(), 1);
+
+        // Pair with Hub B at DEMO_SECOND_HUB_URL.
+        let pub_b64 = BASE64.encode(DEMO_HUB_STATIC_PUB);
+        app.set_pairing_link_input(format!(
+            "untread://pair?hub={DEMO_SECOND_HUB_ID}&relay={DEMO_SECOND_HUB_URL}&pub={pub_b64}#demo-invite-secret-02"
+        ));
+        assert!(app.submit_pairing_link());
+
+        // Session must now be strictly bound to Hub B with a fresh WriteQueue and empty composer.
+        assert_eq!(app.session.store.hub_id, hub_b_id);
+        assert_eq!(app.session.write_queue.hub_id(), &hub_b_id);
+        assert_eq!(app.session.write_queue.active_count(), 0);
+        assert!(app.composer.draft.is_empty());
+        assert!(app.session.connection.state().is_connected());
+
+        // Hub B must NEVER have received Hub A's offline message!
+        let hub_b_texts: Vec<&str> = app
+            .session
+            .transport
+            .hub
+            .items_by_lane
+            .values()
+            .flatten()
+            .filter_map(|i| i.text.as_deref())
+            .collect();
+        assert!(!hub_b_texts.contains(&"仅发给主 A 的离线私密消息"));
+
+        // Hub A's offline write & draft remain safely isolated in Hub A's cache directory.
+        let saved_a = cache.load(&hub_a_id).expect("load A").expect("saved A");
+        assert_eq!(saved_a.write_queue.active_count(), 1);
+        assert_eq!(
+            saved_a
+                .drafts
+                .get(&LaneId::from("console:main"))
+                .map(String::as_str),
+            Some("主 A 的未发送草稿")
+        );
+    }
+
+    /// Regression #9: unpairing wipes the G5 cache directory on disk, deletes the private key,
+    /// and puts ConnectionMachine into a terminal Unpaired state that never auto-reconnects.
+    #[test]
+    fn unpair_wipes_disk_cache_deletes_key_and_enters_terminal_state_without_auto_reconnect() {
+        let dir = TempDir::new().expect("tempdir");
+        let cache = HubCacheStore::new(dir.path());
+        let mut app = DesktopAppState::new_connected_demo_with_cache(cache.clone());
+        let hub_id = HubId::from(DEMO_HUB_ID);
+
+        app.composer.set_draft("待清理草稿");
+        app.save_active_draft();
+        app.session.persist_cache();
+        assert!(cache.cache_path(&hub_id).expect("path").exists());
+
+        app.unpair_current_hub();
+        assert!(app.is_unpaired());
+        assert!(!app.can_send_active_lane());
+        assert!(!cache.hub_dir(&hub_id).expect("dir").exists());
+        assert!(app.key_store.load(&hub_id).is_err());
+        assert!(matches!(
+            app.session.connection.state(),
+            ConnectionState::Unpaired { .. }
+        ));
+        assert!(app.session.connection.on_disconnected("eof").is_none());
+        assert!(
+            app.session
+                .connection
+                .begin_connect()
+                .expect("noop")
+                .is_empty()
+        );
+
+        // N9: after unpair, terminal state MUST reject command enqueueing, composer submission,
+        // and disk cache persistence (never recreate cache.json!).
+        assert!(matches!(
+            app.session.send_command(Command::ThreadSend {
+                lane: LaneId::from("console:main"),
+                text: "解绑后禁止入队".to_owned(),
+                attachments: Vec::new(),
+            }),
+            Err(crate::session::SessionError::Unpaired)
+        ));
+        assert!(app.session.write_queue.entries().is_empty());
+
+        app.composer.set_draft("解绑后试图发送");
+        assert!(!app.submit_composer());
+        assert!(app.session.write_queue.entries().is_empty());
+
+        app.session.on_disconnected("eof after unpair");
+        app.session.persist_cache();
+        assert!(!cache.cache_path(&hub_id).expect("path").exists());
+        assert!(!cache.hub_dir(&hub_id).expect("dir").exists());
+    }
+
+    /// Regression Round 3 #1 (N9): unpairing in the middle of a reconnect handshake (after Hello,
+    /// before Challenge is processed) MUST NOT sign any subsequent Challenge, MUST keep terminal
+    /// `Unpaired` (never returning to Connected), MUST close the transport, and MUST NOT write
+    /// any cache back to disk.
+    #[test]
+    fn unpair_during_reconnect_handshake_drops_challenge_never_signs_reconnects_or_persists_n9() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use ut_protocol::api::HubFrame;
+        use ut_protocol::api::types::AuthChallenge;
+
+        let dir = TempDir::new().expect("tempdir");
+        let cache = HubCacheStore::new(dir.path());
+        let mut app = DesktopAppState::new_connected_demo_with_cache(cache.clone());
+        let hub_id = HubId::from(DEMO_HUB_ID);
+
+        let sign_calls = Arc::new(AtomicUsize::new(0));
+        let sign_calls_clone = Arc::clone(&sign_calls);
+        app.session.set_challenge_signer(Box::new(move |ch| {
+            sign_calls_clone.fetch_add(1, Ordering::SeqCst);
+            crate::fake_hub::sign_challenge_with_seed(
+                DeviceId::from("dev-desktop-main"),
+                &crate::fake_hub::DEMO_DEVICE_SEED,
+                &[0u8; 32],
+                ch,
+            )
+        }));
+
+        // Drop connection and begin a deferred reconnect handshake (Hello sent, Challenge waiting).
+        app.session.on_disconnected("temporary drop");
+        app.session.transport.set_deferred(true);
+        app.session.begin_connect().expect("send hello");
+        assert!(matches!(
+            app.session.connection.state(),
+            ConnectionState::Handshaking { .. }
+        ));
+        assert!(app.session.transport.deliver_next());
+
+        // User unpairs mid-handshake BEFORE polling the incoming Challenge!
+        app.unpair_current_hub();
+        assert!(app.is_unpaired());
+        assert!(app.session.transport.is_closed());
+        assert!(app.key_store.load(&hub_id).is_err());
+        assert!(!cache.hub_dir(&hub_id).expect("dir").exists());
+
+        // Polling after unpair must NOT sign, must NOT transition to Connected, must NOT write cache.
+        app.poll_events();
+        assert_eq!(sign_calls.load(Ordering::SeqCst), 0);
+        assert!(app.is_unpaired());
+        assert!(!cache.cache_path(&hub_id).expect("path").exists());
+
+        // Even feeding a raw Challenge directly into ConnectionMachine MUST drop it with should_close.
+        let step = app
+            .session
+            .connection
+            .on_hub_frame(
+                HubFrame::Challenge(AuthChallenge {
+                    hub_id: hub_id.clone(),
+                    nonce: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_owned(),
+                }),
+                |_| {
+                    sign_calls.fetch_add(1, Ordering::SeqCst);
+                    Err("must never be called".to_owned())
+                },
+            )
+            .expect("terminal drops frame");
+        assert!(step.should_close);
+        assert!(step.outgoing.is_empty());
+        assert_eq!(sign_calls.load(Ordering::SeqCst), 0);
+        assert!(app.is_unpaired());
+        assert!(!cache.cache_path(&hub_id).expect("path").exists());
     }
 }

@@ -9,10 +9,13 @@ pub mod diff_parser;
 pub mod fake_hub;
 #[cfg(target_os = "windows")]
 mod ffi;
+pub mod keystore;
 pub mod markdown_stream;
+pub mod pairing;
 pub mod platform;
 pub mod session;
 pub mod store;
+pub mod transport;
 pub mod workbench;
 pub mod write_queue;
 

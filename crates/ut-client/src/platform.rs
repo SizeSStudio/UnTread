@@ -5,9 +5,12 @@ use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use thiserror::Error;
+
+static RESOLVED_PROCESS_PATH: OnceLock<String> = OnceLock::new();
 
 /// Default timeout for probing `$SHELL -lic env` on desktop GUI startup (12 §7.2 G4).
 pub const DEFAULT_SHELL_PATH_TIMEOUT: Duration = Duration::from_secs(3);
@@ -171,7 +174,7 @@ fn spawn_os_opener(target: &str) -> Result<(), BrowserOpenError> {
     };
     #[cfg(target_os = "linux")]
     let mut cmd = {
-        let mut c = Command::new("xdg-open");
+        let mut c = command_with_resolved_path("xdg-open");
         c.arg(target);
         c
     };
@@ -213,6 +216,32 @@ pub fn resolve_login_shell_path() -> ShellPathResult {
     let fallback = std::env::var("PATH").unwrap_or_default();
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned());
     resolve_login_shell_path_with(&shell, DEFAULT_SHELL_PATH_TIMEOUT, &fallback)
+}
+
+/// Resolves the desktop login-shell `$PATH` (G4) and caches it in memory for child processes
+/// spawned via [`command_with_resolved_path`] (`Command::env("PATH", ...)`).
+///
+/// Never mutates the current process's global environment (`set_var` is avoided per N11).
+pub fn apply_login_shell_path_to_process() -> ShellPathResult {
+    let res = resolve_login_shell_path();
+    if !res.merged_path.is_empty() {
+        let _ = RESOLVED_PROCESS_PATH.set(res.merged_path.clone());
+    }
+    res
+}
+
+/// Builds a [`Command`] with the cached G4 login-shell `PATH` injected via `Command::env("PATH", ...)`.
+pub fn command_with_resolved_path(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    if let Some(resolved) = resolved_process_path() {
+        cmd.env("PATH", resolved);
+    }
+    cmd
+}
+
+/// Returns the G4 login-shell `$PATH` previously applied via [`apply_login_shell_path_to_process`].
+pub fn resolved_process_path() -> Option<&'static str> {
+    RESOLVED_PROCESS_PATH.get().map(String::as_str)
 }
 
 /// Testable entry point for G4 login-shell `$PATH` resolution with explicit shell, timeout, and fallback.
@@ -337,6 +366,75 @@ pub fn merge_paths(sources: &[&str]) -> String {
         }
     }
     parts.join(&sep.to_string())
+}
+
+/// Default global desktop shortcut (`⌘⇧U` on macOS, `Ctrl+Shift+U` on Windows/Linux, 12 §5.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GlobalHotkeySpec {
+    pub label: &'static str,
+}
+
+impl GlobalHotkeySpec {
+    pub const fn default_toggle() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self { label: "⌘⇧U" }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Self {
+                label: "Ctrl+Shift+U",
+            }
+        }
+    }
+}
+
+/// Live desktop global hotkey registration backed by `global-hotkey` (12 §5.1, §7.1).
+///
+/// Drops cleanly on shutdown; returns `Err` instead of panicking in headless/CI environments
+/// without an OS windowing event loop.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub struct GlobalHotkeyHandle {
+    _manager: global_hotkey::GlobalHotKeyManager,
+    _hotkey: global_hotkey::hotkey::HotKey,
+    pub id: u32,
+    pub spec: GlobalHotkeySpec,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+impl GlobalHotkeyHandle {
+    /// Registers the default global toggle shortcut (`⌘⇧U` / `Ctrl+Shift+U`).
+    pub fn register_default_toggle() -> Result<Self, String> {
+        use global_hotkey::GlobalHotKeyManager;
+        use global_hotkey::hotkey::{Code, HotKey, Modifiers};
+
+        let manager = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
+        #[cfg(target_os = "macos")]
+        let mods = Modifiers::META | Modifiers::SHIFT;
+        #[cfg(not(target_os = "macos"))]
+        let mods = Modifiers::CONTROL | Modifiers::SHIFT;
+
+        let hotkey = HotKey::new(Some(mods), Code::KeyU);
+        let id = hotkey.id();
+        manager.register(hotkey).map_err(|e| e.to_string())?;
+        Ok(Self {
+            _manager: manager,
+            _hotkey: hotkey,
+            id,
+            spec: GlobalHotkeySpec::default_toggle(),
+        })
+    }
+
+    /// Installs a global callback invoked when the registered shortcut is pressed.
+    pub fn on_pressed(hotkey_id: u32, callback: impl Fn() + Send + Sync + 'static) {
+        global_hotkey::GlobalHotKeyEvent::set_event_handler(Some(
+            move |ev: global_hotkey::GlobalHotKeyEvent| {
+                if ev.id == hotkey_id && ev.state == global_hotkey::HotKeyState::Pressed {
+                    callback();
+                }
+            },
+        ));
+    }
 }
 
 #[cfg(test)]

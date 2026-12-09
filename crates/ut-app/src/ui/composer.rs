@@ -26,6 +26,7 @@ pub struct ComposerCallbacks<FChange, FCompose, FSubmit, FPaste, FRemove> {
 pub fn chat_composer<FChange, FCompose, FSubmit, FPaste, FRemove>(
     draft: impl Fn() -> String + Copy + 'static,
     composing: impl Fn() -> bool + Copy + 'static,
+    input_disabled: impl Fn() -> bool + Copy + 'static,
     can_submit: impl Fn() -> bool + Copy + 'static,
     attachments: impl Fn() -> Vec<AttachmentMeta> + Copy + 'static,
     cb: ComposerCallbacks<FChange, FCompose, FSubmit, FPaste, FRemove>,
@@ -89,6 +90,7 @@ where
                 .child(
                     input()
                         .test_id("composer-input")
+                        .disabled(input_disabled)
                         .multiline(true)
                         .submit_behavior(SubmitBehavior::Submit)
                         .paste_behavior(PasteBehavior::Insert)

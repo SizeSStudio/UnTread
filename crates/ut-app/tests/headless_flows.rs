@@ -1,6 +1,10 @@
 //! Headless UI flows for the v0.30 desktop workbench via `nsh_testing::Headless` (12 §5.1, §5.3).
 
-use nsh_core::{Command, PasteEvent, PastedFile, desktop::DesktopCommand, platform::Os};
+use nsh_core::{
+    Command, PasteEvent, PastedFile,
+    desktop::{DesktopCommand, WindowRequest},
+    platform::Os,
+};
 use nsh_engine::{EngineConfig, Environment, Points, Root, Size};
 use nsh_testing::Headless;
 
@@ -414,5 +418,117 @@ fn seat_status_shows_fallback_waiting_on_mac_and_blocked_readonly_mode() -> Resu
     app.press("id:sim-seat-primary")?;
     app.press("id:nav-main-chat")?;
     assert!(app.screen().enabled("id:composer-send")?);
+    Ok(())
+}
+
+#[test]
+fn pairing_flow_generates_invite_pairs_with_demo_keystore_and_unpairs() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    app.press("id:nav-pairing")?;
+    app.wait_for("text:/演示模式：当前连接本机内存假主/")?;
+    app.wait_for("text:/内存模拟存储，未写入系统钥匙串/")?;
+
+    // Generate one-time invite link from hub (must carry canonical 32-hex hub_id and pub).
+    app.press("id:pair-invite-btn")?;
+    app.wait_for("text:/untread:\\/\\/pair\\?hub=0123456789abcdef0123456789abcdef.*&pub=/")?;
+
+    // Paste valid one-time pairing link for the second registered demo hub (tests full G5 hub switch).
+    app.type_text(
+        "id:pair-link-input",
+        "untread://pair?hub=11111111111111111111111111111111&relay=ws://127.0.0.1:7841/v1/api&pub=QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI=#demo-invite-secret-02",
+    )?;
+    app.press("id:pair-submit-btn")?;
+    app.wait_for("text:/配对成功（演示模式 · 设备 dev_.*私钥存于内存模拟存储）/")?;
+    app.wait_for("text:/11111111111111111111111111111111/")?;
+
+    // Unpair deletes private key + G5 cache cleanly and enters terminal Unpaired state (N9).
+    app.press("id:unpair-btn")?;
+    app.wait_for("text:/已解除配对并清除本机演示密钥与缓存/")?;
+    app.wait_for("已解除配对")?;
+    assert!(!app.screen().enabled("id:pair-invite-btn")?);
+    assert!(!app.screen().enabled("id:unpair-btn")?);
+
+    // N9: after unpair, navigating back to main chat shows unpaired banner and disables input & send!
+    app.press("id:nav-main-chat")?;
+    app.wait_for("text:/本机已解除配对：输入与发送已禁用/")?;
+    assert!(!app.screen().enabled("id:composer-input")?);
+    assert!(!app.screen().enabled("id:composer-send")?);
+    Ok(())
+}
+
+#[test]
+fn pairing_screen_surfaces_g5_wrong_hub_refusal_without_silent_fallback() -> Result<(), String> {
+    // Simulation button is hidden in default App without UT_DEMO_CONTROLS.
+    let mut normal = start_desktop();
+    normal.press("id:nav-pairing")?;
+    assert!(normal.screen().enabled("id:sim-wrong-hub-btn").is_err());
+
+    let mut app = start_desktop_with_demo_controls();
+    app.press("id:nav-pairing")?;
+    app.press("id:sim-wrong-hub-btn")?;
+    app.wait_for("text:/G5 防脑裂：绝不静默改连别的主/")?;
+    app.wait_for("text:/99999999999999999999999999999999/")?;
+    app.wait_for("主不匹配")?;
+    Ok(())
+}
+
+#[test]
+fn pairing_screen_revokes_device_and_tray_menu_shows_seat_and_quick_jumps() -> Result<(), String> {
+    let cfg = EngineConfig {
+        viewport: Size::new(Points(1360.0), Points(840.0)),
+        environment: Environment {
+            os: Os::MacOs,
+            ..Environment::default()
+        },
+        ..EngineConfig::new(Root::of::<ut_app::App>())
+    };
+    let mut app = Headless::start(cfg).expect("headless engine should start");
+    app.wait_for("港口排班助手")?;
+
+    // Verify enhanced tray menu carries waiting count, seat summary, and quick jumps.
+    let tray = app
+        .screen()
+        .commands()
+        .iter()
+        .rev()
+        .find_map(|(_, cmd)| {
+            if let Command::Desktop(desktop_cmd) = cmd
+                && let DesktopCommand::SetTray(Some(tray)) = desktop_cmd.as_ref()
+            {
+                Some(tray.clone())
+            } else {
+                None
+            }
+        })
+        .expect("tray command");
+    assert!(
+        tray.tooltip.contains("Mac 节点 · 主 agy"),
+        "tooltip: {}",
+        tray.tooltip
+    );
+    assert!(tray.menu.len() >= 6, "menu items: {}", tray.menu.len());
+
+    // Trigger global hotkey focus bridge and ensure window receives show/focus commands.
+    ut_app::trigger_hotkey_focus();
+    app.press("id:nav-pairing")?;
+    let has_focus_cmd = app.screen().commands().iter().any(|(_, cmd)| {
+        matches!(
+            cmd,
+            Command::Desktop(d)
+                if matches!(
+                    d.as_ref(),
+                    DesktopCommand::Request(WindowRequest::Show | WindowRequest::Focus)
+                )
+        )
+    });
+    assert!(
+        has_focus_cmd,
+        "global hotkey trigger must emit desktop Show/Focus command"
+    );
+
+    // Revoke a paired device from the Pairing screen.
+    app.press("id:device-remove-node-vps-fallback")?;
+    app.wait_for("text:/已移除并吊销该设备/")?;
     Ok(())
 }

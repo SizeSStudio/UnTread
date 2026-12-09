@@ -571,17 +571,27 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
     let callbacks = ComposerCallbacks {
         on_change: move |text: &str| {
             let owned = text.to_owned();
-            store.mutate(|app| app.composer.set_draft(owned));
+            store.mutate(|app| {
+                if !app.is_unpaired() {
+                    app.composer.set_draft(owned);
+                }
+            });
         },
         on_composition: move |composing: bool, text: &str| {
             let owned = text.to_owned();
-            store.mutate(|app| app.composer.set_composition(composing, owned));
+            store.mutate(|app| {
+                if !app.is_unpaired() {
+                    app.composer.set_composition(composing, owned);
+                }
+            });
         },
         on_submit: move || store.submit_composer(),
         on_paste_file: move |name: String, mime: String, size_bytes: u64, bytes: Vec<u8>| {
             store.mutate(|app| {
-                app.composer
-                    .add_attachment_with_bytes(name, mime, size_bytes, bytes);
+                if !app.is_unpaired() {
+                    app.composer
+                        .add_attachment_with_bytes(name, mime, size_bytes, bytes);
+                }
             });
         },
         on_remove_attachment: move |id: u64| {
@@ -640,7 +650,7 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
         )
         .child(when(
             move || store.read(|app| !app.can_send_active_lane()),
-            || {
+            move || {
                 view()
                     .px_4()
                     .py_2()
@@ -648,17 +658,30 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                     .border_t_1()
                     .border_color(ui::border_color)
                     .child(
-                        text("席位受阻：当前席位线程只读，等待首选节点或主 agent 恢复")
-                            .test_id("seat-blocked-banner")
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ui::fg),
+                        text(move || {
+                            store.read(|app| {
+                                if app.is_unpaired() {
+                                    SharedString::from(
+                                        "本机已解除配对：输入与发送已禁用，请前往「配对 · 连接」重新配对",
+                                    )
+                                } else {
+                                    SharedString::from(
+                                        "席位受阻：当前席位线程只读，等待首选节点或主 agent 恢复",
+                                    )
+                                }
+                            })
+                        })
+                        .test_id("seat-blocked-banner")
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ui::fg),
                     )
             },
         ))
         .child(chat_composer(
             move || store.read(|app| app.composer.draft.clone()),
             move || store.read(|app| app.composer.composing),
+            move || store.read(|app| app.is_unpaired()),
             move || store.read(|app| app.can_send_active_lane() && app.composer.can_submit()),
             move || store.read(|app| app.composer.attachments.clone()),
             callbacks,
@@ -769,21 +792,21 @@ pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
                             "agent-opt-default",
                             "默认",
                             false,
-                            || false,
+                            move || store.read(|app| app.is_unpaired()),
                             move || store.set_active_thread_agent(None),
                         ))
                         .child(action_button(
                             "agent-opt-claude",
                             "切 Claude",
                             false,
-                            || false,
+                            move || store.read(|app| app.is_unpaired()),
                             move || store.set_active_thread_agent(Some("claude-agent-acp")),
                         ))
                         .child(action_button(
                             "run-toggle-btn",
                             move || if is_running.get() { "停止" } else { "继续" },
                             false,
-                            || false,
+                            move || store.read(|app| app.is_unpaired()),
                             move || {
                                 if is_running.get() {
                                     store.stop_active_run();

@@ -7,11 +7,17 @@ pub mod ui;
 mod views;
 mod workbench;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll, Waker};
 
 use nsh_core::{element::desktop::window as app_window, prelude::*};
 
 static DISABLE_OS_BROWSER_SPAWN: AtomicBool = AtomicBool::new(false);
+static HOTKEY_FOCUS_GEN: AtomicU64 = AtomicU64::new(0);
+static HOTKEY_WAKERS: Mutex<Vec<Waker>> = Mutex::new(Vec::new());
 
 /// Disables launching the external OS browser process during automated `Headless` UI tests.
 pub fn disable_os_browser_spawn_for_tests() {
@@ -20,6 +26,48 @@ pub fn disable_os_browser_spawn_for_tests() {
 
 pub(crate) fn should_spawn_os_browser() -> bool {
     !DISABLE_OS_BROWSER_SPAWN.load(Ordering::Relaxed)
+}
+
+/// Signals the desktop UI thread to show and focus the main window (wired to `GlobalHotkeyHandle::on_pressed`).
+pub fn trigger_hotkey_focus() {
+    HOTKEY_FOCUS_GEN.fetch_add(1, Ordering::AcqRel);
+    if let Ok(mut guard) = HOTKEY_WAKERS.lock() {
+        for waker in guard.drain(..) {
+            waker.wake();
+        }
+    }
+}
+
+pub(crate) fn current_hotkey_focus_gen() -> u64 {
+    HOTKEY_FOCUS_GEN.load(Ordering::Acquire)
+}
+
+pub(crate) fn wait_for_hotkey_focus(seen: u64) -> HotkeyFocusFuture {
+    HotkeyFocusFuture { seen }
+}
+
+pub(crate) struct HotkeyFocusFuture {
+    seen: u64,
+}
+
+impl Future for HotkeyFocusFuture {
+    type Output = u64;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u64> {
+        let cur = HOTKEY_FOCUS_GEN.load(Ordering::Acquire);
+        if cur != self.seen {
+            return Poll::Ready(cur);
+        }
+        if let Ok(mut guard) = HOTKEY_WAKERS.lock() {
+            guard.push(cx.waker().clone());
+        }
+        let cur = HOTKEY_FOCUS_GEN.load(Ordering::Acquire);
+        if cur != self.seen {
+            Poll::Ready(cur)
+        } else {
+            Poll::Pending
+        }
+    }
 }
 
 /// The app's UI set (`nsh.json` `"rust"`).

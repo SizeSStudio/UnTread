@@ -1,7 +1,7 @@
 //! Root desktop workbench shell assembling the sidebar rail and routed workspace panel (12 §5.1).
 
-use nsh_core::prelude::*;
-use ut_client::app_state::DesktopRoute;
+use nsh_core::{element::desktop::current_window, prelude::*};
+use ut_client::app_state::{DesktopRoute, format_seat_badge};
 
 use crate::store::AppStore;
 use crate::ui::{
@@ -11,8 +11,8 @@ use crate::ui::{
     tray::install_tray,
 };
 use crate::views::{
-    main_chat::main_chat_view, project::project_workbench_view, seat::seat_view,
-    sidebar::sidebar_view, waiting::waiting_view,
+    main_chat::main_chat_view, pairing::pairing_view, project::project_workbench_view,
+    seat::seat_view, sidebar::sidebar_view, waiting::waiting_view,
 };
 
 fn main_panel(store: AppStore) -> AnyElement {
@@ -35,6 +35,10 @@ fn main_panel(store: AppStore) -> AnyElement {
             move || seat_view(store),
         ))
         .child(when(
+            move || matches!(route.get(), DesktopRoute::Pairing),
+            move || pairing_view(store),
+        ))
+        .child(when(
             move || matches!(route.get(), DesktopRoute::Project { .. }),
             move || project_workbench_view(store),
         ))
@@ -46,7 +50,21 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
     let store = AppStore::new_demo(show_demo_controls);
     let dock_layout = signal(initial_workbench_layout());
 
-    install_tray(move || store.read(|app| app.waiting_count()));
+    install_tray(
+        move || store.read(|app| app.waiting_count()),
+        move || store.read(|app| format_seat_badge(app.session.store.seat.as_ref())),
+        move || store.open_waiting(),
+        move || store.open_main_chat(),
+    );
+    let hotkey_win = current_window();
+    let mut last_hotkey_gen = crate::current_hotkey_focus_gen();
+    spawn(async move {
+        loop {
+            last_hotkey_gen = crate::wait_for_hotkey_focus(last_hotkey_gen).await;
+            hotkey_win.show();
+            hotkey_win.focus();
+        }
+    });
     attach_probe_hooks();
 
     view()
