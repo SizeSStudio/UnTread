@@ -1,5 +1,5 @@
 # managed-by: deploy/v030/install.sh (v0.30; the TS units of the same name lack this line)
-# Poll GitHub's latest server release: two small downloads (SHA256SUMS + .sig) per run, binaries only when new.
+# Poll GitHub's server releases: the release list plus SHA256SUMS + .sig per run, binaries only when new.
 [Unit]
 Description=UnTread: poll for a new server release
 

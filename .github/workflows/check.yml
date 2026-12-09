@@ -57,7 +57,7 @@ jobs:
         run: |
           sudo groupadd -f sbot
           sudo bash deploy/core/test/sbot-deploy.test.sh
-      - name: v0.30 install.sh (dry run under a prefix, throwaway key)
+      - name: v0.30 install.sh (real path under a prefix, stand-in systemctl, throwaway key)
         run: bash deploy/v030/test/install.test.sh
 
   rust:

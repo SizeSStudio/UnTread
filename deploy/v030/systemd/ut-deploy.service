@@ -9,6 +9,6 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 EnvironmentFile=-/etc/ut/deploy.env
-ExecStart=/srv/ut/current/ut-deploy --if-new
+ExecStart=/srv/data/ut-app/current/ut-deploy --if-new
 TimeoutStartSec=15min
 Nice=10

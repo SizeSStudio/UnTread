@@ -238,6 +238,7 @@
 
 - 跨 crate 只经 `ut-protocol`，Cargo 编译期强制。`/api/v1`、`/node/v1` 只加不减，快照从 Rust 首版起算（`cargo test -p ut-protocol`）。
 - workspace `unsafe_code = "deny"`；绕不开的 FFI 集中在该 crate 的 `ffi` 模块，模块上 `#![allow(unsafe_code)]`，每处写 `// SAFETY:`。
+- 第 7 个 workspace 成员 `ut-deploy`（`deploy/v030/ut-deploy`，G1 的运维工具）不是产品 crate：不依赖、也不被上面 6 个依赖，只用 `ed25519-dalek`、`sha2`、`hex`、`serde_json`、`libc`（常量）和 std。
 
 ### 7.1 复用清单（2026-12-08 查过均在维护；P 探针确认后锁版本）
 | 需要 | 用 | 我们只写 |
@@ -302,13 +303,15 @@ TLA+ 留三套，在对应 crate 落成状态机测试（`proptest` / 交错测�
 | `sbot-hub.service`、`sbot-relay` | `ut-hub.service`、`ut-relay` |
 | 系统账号 `sbot`（主）、`sbot-h` / `sbot-w`（节点、worker） | `ut`（主；VPS 节点默认也用它，D18）；`ut-w` 只留给可选的隔离件（§10） |
 | `/srv/sbot`、`/srv/data/sbot-app`、`/etc/sbot` | `/srv/ut`、`/srv/data/ut-app`、`/etc/ut` |
+| 系统账号 `sbot-relay` | `ut-relay`（中继独立账号，看不到 `/srv/ut`） |
 | `~/.config/sbot`、`SBOT_HOME` | `~/.config/ut`、`UT_HOME` |
 仓库文档、代码、`deploy/` 里新写的一律用新名；线上路径在 §9.3 切换时一次改完。
+路径语义按旧布局一一对应※：`/srv/ut` = 主的 `UT_HOME`（`config/`、`secrets.env`、`ut.db`、`agent-home`，即旧 `/srv/sbot`）；`/srv/data/ut-app` = 代码与发布目录（`releases/`、`current` 软链、`ut-deploy` 的 root 专属 `state/`，即旧 `/srv/data/sbot-app`）。细节 `deploy/v030/README.md`。
 
 ### 9.3 原地切换（D9、D12）
 1. 切换前在一份线上文件副本上完整演练两遍（仓库规矩）：只走 `shadow`，不连飞书长连接、不发消息（同一应用已有长连接时会冲突，见 `log.md`）。
-2. 停 TS 主。2026-12-08 时它是作者 Mac 上 UnTread 桌面端内置的 local-hub（green VPS 上的旧实例已清空，见 `log.md`），所以这一步同时把主从 Mac 搬到 VPS（D7）。旧库只读存档，**不改动**。
-3. 按 §9.2 改路径和账号；从 Mac 的 local-hub 目录带走 `agent-home`（记忆 git、`self/`）、`self.yaml`、配置、`secrets.env`。
+2. 停 TS 主。2026-12-08 时它是作者 Mac 上 UnTread 桌面端内置的 local-hub；12-09 起在跑的 TS 主是 green VPS 上的 `ut-hub.service`（`log.md`），所以停的是它，unit 同名，由 `deploy/v030/install.sh --replace-ts` 替换（`deploy/v030/README.md`）。旧库只读存档，**不改动**。
+3. 按 §9.2 改路径和账号；在停 TS 主之前带走 `agent-home`（记忆 git、`self/`）、`self.yaml`、配置、`secrets.env`。
 4. `ut-deploy` 装预编译 `ut-hub`，`ut.db` 空库起步；接管同一个飞书应用。
 5. 从飞书重读近 30 天※的消息，按 S1 期间比测定下的模型重分拣（§2.3）；花费上限默认 $30※，超了停下问我。
 6. 旧客户端失效；桌面端和节点按新流程配对。

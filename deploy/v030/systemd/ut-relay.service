@@ -1,7 +1,8 @@
 # managed-by: deploy/v030/install.sh (v0.30; the TS units of the same name lack this line)
 # UnTread relay, v0.30 Rust: forwards Noise ciphertext only, logs metadata. Optional on a host (ut-deploy only
 # try-restarts it). Binds loopback; TLS in front is nginx (deploy/relay/nginx-relay.conf.example still applies).
-# /etc/ut/relay.yaml holds hub public keys and token hashes, no secret. Same unit name as the TS relay's (README.md).
+# /etc/ut/relay.yaml holds hub ids and token hashes, no secret; its format is not the TS relay's
+# /etc/ut-relay/relay.yaml (README.md). Same unit name as the TS relay's.
 [Unit]
 Description=UnTread relay (v0.30, ciphertext only)
 After=network-online.target
@@ -9,11 +10,12 @@ Wants=network-online.target
 
 [Service]
 Type=exec
-User=ut
-Group=ut
+# Its own account, like the TS relay: a relay bug must not reach the hub's home.
+User=ut-relay
+Group=ut-relay
 Environment=LANG=C.UTF-8
 Environment=RUST_LOG=info
-ExecStart=/srv/ut/current/ut-relay --config /etc/ut/relay.yaml
+ExecStart=/srv/data/ut-app/current/ut-relay --config /etc/ut/relay.yaml
 Restart=always
 RestartSec=2
 TimeoutStopSec=5
@@ -21,6 +23,8 @@ MemoryMax=256M
 TasksMax=64
 LimitNOFILE=8192
 
+# UT_HOME (and the TS hub's home while it is kept for reference) are not even visible.
+InaccessiblePaths=/srv/ut -/srv/data/ut-hub -/srv/sbot
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes

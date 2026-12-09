@@ -24,11 +24,14 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// Strict Ed25519 over the raw bytes, then parse. Nothing in an unverified manifest is looked at.
-    pub fn verify(sums: &[u8], sig: &[u8], key: &VerifyingKey) -> Result<Self> {
+    /// Strict Ed25519 over the raw bytes under any of `keys` (two during a rotation), then parse. Nothing in an
+    /// unverified manifest is looked at.
+    pub fn verify(sums: &[u8], sig: &[u8], keys: &[VerifyingKey]) -> Result<Self> {
         let sig: &[u8; 64] = sig.try_into().map_err(|_| Error::Signature)?;
-        key.verify_strict(sums, &Signature::from_bytes(sig))
-            .map_err(|_| Error::Signature)?;
+        let sig = Signature::from_bytes(sig);
+        if !keys.iter().any(|k| k.verify_strict(sums, &sig).is_ok()) {
+            return Err(Error::Signature);
+        }
         let text = std::str::from_utf8(sums).map_err(|_| Error::Manifest("not UTF-8".into()))?;
         Self::parse(text)
     }
@@ -97,10 +100,62 @@ pub fn sha256_file(path: &Path) -> Result<[u8; 32]> {
     Ok(h.finalize().into())
 }
 
-/// `VERSION`: first line is the tag (second is the commit, informational).
+/// Server release tags: `ut-v<major>.<minor>.<patch>[-<pre>]` (RELEASE.md).
+pub const TAG_PREFIX: &str = "ut-v";
+
+/// Ordering of release tags. A `-<pre>` suffix sorts below the same numbers without one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    nums: [u64; 3],
+    release: bool,
+    pre: String,
+}
+
+/// `None` for anything that is not a server release tag (client tags, typos).
+pub fn version_of(tag: &str) -> Option<Version> {
+    let rest = tag.strip_prefix(TAG_PREFIX)?;
+    let (core, pre) = match rest.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (rest, None),
+    };
+    let mut parts = core.split('.');
+    let mut nums = [0u64; 3];
+    for n in &mut nums {
+        let p = parts.next()?;
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *n = p.parse().ok()?;
+    }
+    if parts.next().is_some() || pre.is_some_and(str::is_empty) {
+        return None;
+    }
+    check_tag(tag).ok()?;
+    Some(Version {
+        nums,
+        release: pre.is_none(),
+        pre: pre.unwrap_or("").to_owned(),
+    })
+}
+
+/// The highest server release tag among `tags`; others are ignored.
+pub fn newest<'a>(tags: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    tags.into_iter()
+        .filter_map(|t| version_of(t).map(|v| (v, t)))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, t)| t.to_owned())
+}
+
+/// `VERSION`: first line is the tag (second is the commit, informational). Must be a server release tag, so it can
+/// be ordered against the high-water mark.
 pub fn parse_version(text: &str) -> Result<String> {
     let tag = text.lines().next().unwrap_or("").trim();
     check_tag(tag)?;
+    if version_of(tag).is_none() {
+        return Err(Error::Manifest(format!(
+            "VERSION {tag:?} is not {TAG_PREFIX}<major>.<minor>.<patch>"
+        )));
+    }
     Ok(tag.to_owned())
 }
 
@@ -144,7 +199,7 @@ mod tests {
         let sk = SigningKey::from_bytes(&[1u8; 32]);
         let sums = format!("{H}  VERSION\n{H}  ut-hub-x86_64-linux\n{H} *ut-aarch64-linux\n");
         let sig = sk.sign(sums.as_bytes()).to_bytes();
-        let m = Manifest::verify(sums.as_bytes(), &sig, &sk.verifying_key()).unwrap();
+        let m = Manifest::verify(sums.as_bytes(), &sig, &[sk.verifying_key()]).unwrap();
         assert_eq!(
             m.binaries("x86_64"),
             vec![("ut-hub".to_owned(), "ut-hub-x86_64-linux".to_owned())]
@@ -153,17 +208,19 @@ mod tests {
 
         let other = SigningKey::from_bytes(&[2u8; 32]).verifying_key();
         assert!(matches!(
-            Manifest::verify(sums.as_bytes(), &sig, &other),
+            Manifest::verify(sums.as_bytes(), &sig, &[other]),
             Err(Error::Signature)
         ));
+        // Rotation: either line of the key file is enough.
+        assert!(Manifest::verify(sums.as_bytes(), &sig, &[other, sk.verifying_key()]).is_ok());
         let mut tampered = sums.clone().into_bytes();
         tampered[0] = b'1';
         assert!(matches!(
-            Manifest::verify(&tampered, &sig, &sk.verifying_key()),
+            Manifest::verify(&tampered, &sig, &[sk.verifying_key()]),
             Err(Error::Signature)
         ));
         assert!(matches!(
-            Manifest::verify(sums.as_bytes(), &sig[..63], &sk.verifying_key()),
+            Manifest::verify(sums.as_bytes(), &sig[..63], &[sk.verifying_key()]),
             Err(Error::Signature)
         ));
     }
@@ -181,5 +238,37 @@ mod tests {
             assert!(check_tag(bad).is_err(), "{bad:?}");
         }
         assert_eq!(parse_version("ut-v0.30.0\nabc\n").unwrap(), "ut-v0.30.0");
+        assert!(parse_version("client-v1.2.3\n").is_err());
+    }
+
+    #[test]
+    fn versions_order_numerically() {
+        let v = |t| version_of(t).unwrap();
+        assert!(v("ut-v0.30.10") > v("ut-v0.30.9"));
+        assert!(v("ut-v1.0.0") > v("ut-v0.99.99"));
+        assert!(v("ut-v0.30.0-rc1") < v("ut-v0.30.0"));
+        assert!(v("ut-v0.30.0-rc2") > v("ut-v0.30.0-rc1"));
+        for bad in [
+            "client-v0.30.0",
+            "ut-v0.30",
+            "ut-v0.30.0.1",
+            "ut-v0.x.0",
+            "ut-v0.30.0-",
+            "ut-v",
+        ] {
+            assert!(version_of(bad).is_none(), "{bad}");
+        }
+        assert_eq!(
+            newest([
+                "client-v9.9.9",
+                "ut-v0.30.2",
+                "ut-v0.30.10",
+                "ut-v0.31.0-rc1",
+                "junk"
+            ])
+            .as_deref(),
+            Some("ut-v0.31.0-rc1")
+        );
+        assert_eq!(newest(["client-v1.0.0"]), None);
     }
 }
