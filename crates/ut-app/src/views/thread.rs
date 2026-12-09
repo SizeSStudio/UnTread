@@ -16,6 +16,7 @@ use crate::ui::{
     diff::code_diff_view,
     markdown::streaming_markdown_view,
 };
+use crate::views::waiting::thread_inline_waiting_strip;
 
 fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl IntoElement {
     let item_id = item.get_untracked().id;
@@ -637,6 +638,24 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                     )),
             ),
         )
+        .child(when(
+            move || store.read(|app| !app.can_send_active_lane()),
+            || {
+                view()
+                    .px_4()
+                    .py_2()
+                    .bg(ui::card_bg)
+                    .border_t_1()
+                    .border_color(ui::border_color)
+                    .child(
+                        text("席位受阻：当前席位线程只读，等待首选节点或主 agent 恢复")
+                            .test_id("seat-blocked-banner")
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::fg),
+                    )
+            },
+        ))
         .child(chat_composer(
             move || store.read(|app| app.composer.draft.clone()),
             move || store.read(|app| app.composer.composing),
@@ -807,6 +826,7 @@ pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
                         )),
                 ),
         )
+        .child(thread_inline_waiting_strip(store))
         .child(progress_drawer(store))
         .child(
             view()

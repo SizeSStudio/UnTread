@@ -4,19 +4,21 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use ut_protocol::api::project::{ActionNodeKeyword, ActionNodeSel};
 use ut_protocol::api::types::{
-    ActionId, AgentId, AgentSlot, AgentSpec, BlobRef, ClientOpId, DeviceId, ItemId, LaneId,
-    ProjectId,
+    ActionId, AgentId, AgentSlot, AgentSpec, ApprovalId, BlobRef, ClientOpId, DeviceId, ItemId,
+    LaneId, OutboxId, ProjectId, Seq, TsMs,
 };
 use ut_protocol::api::views::{
-    ChannelKind, Identity, OutboxStatus, PatrolStatus, ProjectView, SeatPhase, SeatView,
-    ThreadStatus, ThreadView,
+    ApprovalStatus, ApprovalView, ChannelKind, ComponentState, EntityView, Identity, OutboxStatus,
+    OutboxView, PatrolStatus, ProjectView, ReviewVerdict, SeatPhase, SeatView, SeatWait,
+    ThreadStatus, ThreadView, WaitingKind, WaitingView,
 };
-use ut_protocol::api::{Command, WriteResult};
+use ut_protocol::api::{Command, Decision, ErrorCode, WriteResult};
 
 use crate::blob_spool::{
     ChunkReader, DEFAULT_MAX_ATTACHMENT_BYTES, SpoolWriter, SpooledBlob, UploadWakeup,
@@ -26,7 +28,10 @@ use crate::diff_parser::{ParsedFileDiff, parse_diff_payload};
 use crate::platform;
 use crate::session::{BlobPutOutcome, ClientSession, FakeHubTransport};
 use crate::workbench::{AttachmentMeta, ComposerState, DEMO_STREAM_CHUNKS, DiffViewMode};
-use crate::write_queue::WriteOutcome;
+use crate::write_queue::{QueuedWriteStatus, WriteOutcome};
+
+/// Default TTL (10 minutes) for an approval clicked while offline before it expires without auto-send.
+pub const DEFAULT_OFFLINE_APPROVAL_TTL_MS: i64 = 10 * 60 * 1_000;
 
 /// Maximum number of 64 KiB `BlobPut` chunks transmitted within a single [`DesktopAppState::poll_events`]
 /// call so large uploads never monopolize a single UI event loop tick (Round 4 #1 / N7).
@@ -89,6 +94,68 @@ pub enum DesktopRoute {
     Seat,
 }
 
+/// Filter buckets for the global `等你 N` queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaitingFilter {
+    #[default]
+    All,
+    ApprovalsAndOutbox,
+    AsksAndGlances,
+    ReviewsAndDeliveries,
+    SeatAndTasks,
+}
+
+impl WaitingFilter {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::ApprovalsAndOutbox => "审批与外发",
+            Self::AsksAndGlances => "询问与看一眼",
+            Self::ReviewsAndDeliveries => "复核与版本",
+            Self::SeatAndTasks => "席位与任务",
+        }
+    }
+
+    pub const fn test_id(self) -> &'static str {
+        match self {
+            Self::All => "waiting-filter-all",
+            Self::ApprovalsAndOutbox => "waiting-filter-approvals",
+            Self::AsksAndGlances => "waiting-filter-asks",
+            Self::ReviewsAndDeliveries => "waiting-filter-reviews",
+            Self::SeatAndTasks => "waiting-filter-seat",
+        }
+    }
+}
+
+/// Optimistic-lock conflict record surfaced when approving/editing a stale `draft_version`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictNotice {
+    pub approval_id: ApprovalId,
+    pub server_version: u32,
+    pub server_text: String,
+}
+
+/// Local outbox draft editor buffer pinned to the exact server `draft_version` the user viewed.
+///
+/// Enforces the outbound safety baseline: what the user sees on the card MUST match what gets
+/// approved or saved — neither unsaved edits nor silent external `Durable` updates may slip through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxDraftBuffer {
+    /// Exact server `draft_version` that this buffer was loaded from.
+    pub base_version: u32,
+    /// Server text at `base_version`.
+    pub base_text: String,
+    /// Current text displayed in the editor box.
+    pub text: String,
+}
+
+/// Exact `(draft_version, detail)` snapshot rendered on an approval card in `等你 N`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewedApprovalSnapshot {
+    pub version: u32,
+    pub detail: String,
+}
+
 /// Follow-up UI transition triggered asynchronously when a write command's reply arrives.
 #[derive(Debug, Clone)]
 enum PendingWriteAction {
@@ -108,6 +175,27 @@ enum PendingWriteAction {
     },
     StopRun,
     ResumeRun,
+    SaveOutboxEdit {
+        outbox_id: OutboxId,
+        base_version: u32,
+        submitted_text: String,
+    },
+    PreflightOutbox,
+    RetryOutbox {
+        outbox_id: OutboxId,
+    },
+    DecideApproval {
+        approval_id: ApprovalId,
+        is_send_approve: bool,
+    },
+}
+
+/// Tracks an acknowledged `OutboxEdit` whose `Durable` event has not arrived yet (N4 split batch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingSaveSync {
+    expected_version: u32,
+    submitted_text: String,
+    ack_seq: Seq,
 }
 
 enum AttachmentSource {
@@ -148,6 +236,8 @@ pub struct DesktopAppState {
     pub local_node_id: Option<DeviceId>,
     /// Configurable per-attachment upload size limit in bytes (default: 16 MiB).
     pub max_attachment_bytes: u64,
+    /// Configurable TTL (ms) for approval decisions before they expire unsent / unknown.
+    pub offline_approval_ttl_ms: i64,
     pub route: DesktopRoute,
     pub active_lane: LaneId,
     /// Open concurrent threads pinned in the multi-thread tab strip (12 §5.1).
@@ -164,6 +254,23 @@ pub struct DesktopAppState {
     pub last_opened_html: Option<String>,
     pub diff_mode: DiffViewMode,
     pub composer: ComposerState,
+    /// Active filter bucket in the `等你 N` view.
+    pub waiting_filter: WaitingFilter,
+    /// Currently selected `WaitingView.id` in the `等你 N` view.
+    pub selected_waiting_id: Option<String>,
+    /// Inline free-text reply drafts for `Ask` cards (keyed by `ApprovalId`).
+    pub approval_reply_drafts: BTreeMap<ApprovalId, String>,
+    /// Optional user-typed rejection reasons for `Send`/`Plan` cards (never hardcoded).
+    pub approval_reject_reasons: BTreeMap<ApprovalId, String>,
+    /// Exact rendered version & detail last viewed by the user on each approval card.
+    pub viewed_approvals: BTreeMap<ApprovalId, ViewedApprovalSnapshot>,
+    /// Exact version & detail pinned in the non-conflict stale banner when it first appeared
+    /// (Round 3 #8: prevents stale banner confirmation from silently acknowledging a newer v3).
+    pub stale_approval_banners: BTreeMap<ApprovalId, ViewedApprovalSnapshot>,
+    /// Inline draft editor buffers for `OutboxView` items pinned to their viewed `base_version`.
+    pub outbox_drafts: BTreeMap<OutboxId, OutboxDraftBuffer>,
+    /// Active optimistic-lock conflict waiting for explicit user acknowledgement.
+    pub conflict_notice: Option<ConflictNotice>,
     /// Action waiting for explicit user confirmation (`action.confirm == true`).
     pub confirming_action: Option<(ProjectId, ActionId)>,
     /// Short factual feedback notice shown at top of workspace.
@@ -174,6 +281,7 @@ pub struct DesktopAppState {
     failed_unsent_by_lane: BTreeMap<LaneId, Vec<FailedUnsentMessage>>,
     next_unsent_id: u64,
     pending_actions: HashMap<ClientOpId, PendingWriteAction>,
+    pending_save_syncs: BTreeMap<OutboxId, PendingSaveSync>,
     active_uploads: Vec<PendingMessageUpload>,
 }
 
@@ -213,6 +321,37 @@ impl DesktopAppState {
             }
         }
 
+        let selected_waiting_id = session.store.waiting_sorted().first().map(|w| w.id.clone());
+        let outbox_drafts = session
+            .store
+            .outbox
+            .iter()
+            .map(|(id, o)| {
+                (
+                    id.clone(),
+                    OutboxDraftBuffer {
+                        base_version: o.draft_version,
+                        base_text: o.text.clone(),
+                        text: o.text.clone(),
+                    },
+                )
+            })
+            .collect();
+        let viewed_approvals = session
+            .store
+            .approvals
+            .iter()
+            .map(|(id, a)| {
+                (
+                    id.clone(),
+                    ViewedApprovalSnapshot {
+                        version: a.draft_version,
+                        detail: a.detail.clone(),
+                    },
+                )
+            })
+            .collect();
+
         let route = DesktopRoute::MainChat;
         Self {
             session,
@@ -220,6 +359,7 @@ impl DesktopAppState {
             show_demo_controls: false,
             local_node_id: Some(DeviceId::from("node-mac-main")),
             max_attachment_bytes: DEFAULT_MAX_ATTACHMENT_BYTES,
+            offline_approval_ttl_ms: DEFAULT_OFFLINE_APPROVAL_TTL_MS,
             route,
             active_lane: main_lane,
             open_threads,
@@ -230,12 +370,21 @@ impl DesktopAppState {
             last_opened_html: None,
             diff_mode: DiffViewMode::Split,
             composer: ComposerState::default(),
+            waiting_filter: WaitingFilter::All,
+            selected_waiting_id,
+            approval_reply_drafts: BTreeMap::new(),
+            approval_reject_reasons: BTreeMap::new(),
+            viewed_approvals,
+            stale_approval_banners: BTreeMap::new(),
+            outbox_drafts,
+            conflict_notice: None,
             confirming_action: None,
             notice: None,
             draft_attachments: BTreeMap::new(),
             failed_unsent_by_lane: BTreeMap::new(),
             next_unsent_id: 1,
             pending_actions: HashMap::new(),
+            pending_save_syncs: BTreeMap::new(),
             active_uploads: Vec::new(),
         }
     }
@@ -318,6 +467,48 @@ impl DesktopAppState {
         let had_outcomes = !outcomes.is_empty();
         for outcome in outcomes {
             self.handle_write_outcome(outcome);
+        }
+        if self.resolve_pending_save_syncs() {
+            progressed = true;
+        }
+        // Populate initial snapshots for brand-new outbox/approval entities without overwriting
+        // already-viewed versions (so external Durable updates surface as stale conflicts!).
+        for (id, ob) in &self.session.store.outbox {
+            self.outbox_drafts
+                .entry(id.clone())
+                .or_insert_with(|| OutboxDraftBuffer {
+                    base_version: ob.draft_version,
+                    base_text: ob.text.clone(),
+                    text: ob.text.clone(),
+                });
+        }
+        for (id, appr) in &self.session.store.approvals {
+            self.viewed_approvals
+                .entry(id.clone())
+                .or_insert_with(|| ViewedApprovalSnapshot {
+                    version: appr.draft_version,
+                    detail: appr.detail.clone(),
+                });
+            let is_stale = appr.status == ApprovalStatus::Pending
+                && self
+                    .viewed_approvals
+                    .get(id)
+                    .is_some_and(|v| v.version != appr.draft_version);
+            if is_stale {
+                // Pin the banner version & detail when stale first surfaces so a subsequent
+                // Durable v3 cannot silently change what "我已看过最新版" confirms (Round 3 #8).
+                self.stale_approval_banners
+                    .entry(id.clone())
+                    .or_insert_with(|| ViewedApprovalSnapshot {
+                        version: appr.draft_version,
+                        detail: appr.detail.clone(),
+                    });
+            } else {
+                self.stale_approval_banners.remove(id);
+            }
+        }
+        if progressed || had_outcomes {
+            self.ensure_waiting_selection();
         }
         progressed || had_outcomes
     }
@@ -581,6 +772,9 @@ impl DesktopAppState {
         restore_attachments: Vec<AttachmentMeta>,
         skipped_empty: usize,
     ) -> bool {
+        self.session
+            .write_queue
+            .clear_failed_or_unknown_for_lane(&lane);
         match self.session.send_command(Command::ThreadSend {
             lane: lane.clone(),
             text: text.clone(),
@@ -599,7 +793,7 @@ impl DesktopAppState {
                     self.notice = Some(format!("有 {skipped_empty} 个未读取到内容的附件未附带"));
                 }
                 self.poll_events();
-                // If an immediate failure occurred, handle_write_outcome set notice starting with error.message.
+                // If an immediate failure occurred, handle_write_outcome set notice containing error.message.
                 !self.session.last_api_error().is_some_and(|e| {
                     self.notice
                         .as_deref()
@@ -666,10 +860,9 @@ impl DesktopAppState {
     }
 
     /// Adds a local workspace directory as a new project (`Command::ProjectAdd`) bound to the
-    /// local machine's node (NEVER the current seat holder, which may be a remote VPS fallback).
+    /// local machine's node (never the remote seat holder).
     pub fn add_project_directory(&mut self, path: String) -> Option<ProjectId> {
-        let before: std::collections::HashSet<ProjectId> =
-            self.session.store.projects.keys().cloned().collect();
+        let before: HashSet<ProjectId> = self.session.store.projects.keys().cloned().collect();
         let node = self.local_node_id.clone();
         if let Ok(op_id) = self
             .session
@@ -858,7 +1051,7 @@ impl DesktopAppState {
             .hub
             .emit_simulated_stream(&lane, DEMO_STREAM_CHUNKS);
         self.session.transport.push_server_frames(frames);
-        let _ = self.session.poll_events();
+        let _ = self.poll_events();
     }
 
     /// Hands a local `.html`/`.htm` artifact off to the OS default browser (never embeds HTML).
@@ -894,8 +1087,7 @@ impl DesktopAppState {
         true
     }
 
-    /// Opens an external URL (`https://`, `http://`, `mailto:`) directly in the OS browser (D3),
-    /// rejecting `javascript:`, unauthorized `file:`, and `-` prefixes, and reflecting spawn status.
+    /// Opens an external URL (`https://`, `http://`, `mailto:`) directly in the OS browser (D3).
     pub fn open_external_url(&mut self, url: &str, spawn_os_process: bool) -> bool {
         let target = match platform::validate_opener_target(url) {
             Ok(t) if platform::can_open_in_os_browser(t) => t.to_owned(),
@@ -920,6 +1112,759 @@ impl DesktopAppState {
             ));
         }
         true
+    }
+
+    // ---------------------------------------------------------------- Waiting, approvals, outbox, seat
+
+    /// Returns waiting items matching `self.waiting_filter`, ordered by priority (`rank DESC, since ASC`).
+    pub fn filtered_waiting(&self) -> Vec<&WaitingView> {
+        let groups = self.session.store.waiting_groups();
+        match self.waiting_filter {
+            WaitingFilter::All => self.session.store.waiting_sorted(),
+            WaitingFilter::ApprovalsAndOutbox => groups.approvals_and_outbox,
+            WaitingFilter::AsksAndGlances => groups.asks_and_glances,
+            WaitingFilter::ReviewsAndDeliveries => groups.reviews_and_deliveries,
+            WaitingFilter::SeatAndTasks => groups.seat_and_tasks,
+        }
+    }
+
+    /// Sets the active filter bucket in `等你 N` and ensures a valid selection.
+    pub fn set_waiting_filter(&mut self, filter: WaitingFilter) {
+        self.waiting_filter = filter;
+        self.ensure_waiting_selection();
+    }
+
+    /// Selects a waiting item by id and opens `等你 N`.
+    pub fn select_waiting_item(&mut self, id: String) {
+        self.save_active_draft();
+        self.route = DesktopRoute::Waiting;
+        self.selected_waiting_id = Some(id);
+        self.conflict_notice = None;
+    }
+
+    /// Returns the currently selected [`WaitingView`] (falling back to the first filtered item).
+    pub fn selected_waiting(&self) -> Option<&WaitingView> {
+        let filtered = self.filtered_waiting();
+        if let Some(sel) = &self.selected_waiting_id
+            && let Some(found) = filtered.iter().find(|w| &w.id == sel)
+        {
+            return Some(*found);
+        }
+        filtered.into_iter().next()
+    }
+
+    /// Pending approval/ask cards linked to `lane` (rendered inline inside the thread header).
+    pub fn pending_approvals_for_lane(&self, lane: &LaneId) -> Vec<&ApprovalView> {
+        self.session
+            .store
+            .approvals_pending()
+            .into_iter()
+            .filter(|a| &a.origin_lane == lane)
+            .collect()
+    }
+
+    /// Updates the inline reply text for an `Ask` card.
+    pub fn set_approval_reply_draft(&mut self, id: ApprovalId, text: String) {
+        self.approval_reply_drafts.insert(id, text);
+    }
+
+    /// Updates the optional user-provided rejection reason for a `Send`/`Plan` card.
+    pub fn set_approval_reject_reason(&mut self, id: ApprovalId, text: String) {
+        self.approval_reject_reasons.insert(id, text);
+    }
+
+    /// Returns the exact `draft_version` rendered on screen for `approval_id`.
+    pub fn approval_rendered_version(&self, id: &ApprovalId) -> Option<u32> {
+        self.viewed_approvals
+            .get(id)
+            .map(|v| v.version)
+            .or_else(|| {
+                self.session
+                    .store
+                    .approvals
+                    .get(id)
+                    .map(|a| a.draft_version)
+            })
+    }
+
+    /// Returns the exact detail text rendered on screen for `approval_id`.
+    pub fn approval_rendered_detail(&self, id: &ApprovalId) -> String {
+        self.viewed_approvals
+            .get(id)
+            .map(|v| v.detail.clone())
+            .or_else(|| {
+                self.session
+                    .store
+                    .approvals
+                    .get(id)
+                    .map(|a| a.detail.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    /// True if an external `Durable` update bumped a still-pending `approval_id`'s `draft_version`
+    /// past what is currently rendered on screen.
+    pub fn approval_is_stale(&self, id: &ApprovalId) -> bool {
+        let Some(server) = self.session.store.approvals.get(id) else {
+            return false;
+        };
+        if server.status != ApprovalStatus::Pending {
+            return false;
+        }
+        self.viewed_approvals
+            .get(id)
+            .is_some_and(|v| v.version != server.draft_version)
+    }
+
+    /// Returns the exact `(version, detail, is_conflict)` currently pinned in the conflict/stale
+    /// banner for `id` (N2 + Round 3 #8: never falls back blindly to live `store.draft_version`).
+    pub fn approval_banner_snapshot(&self, id: &ApprovalId) -> Option<(u32, String, bool)> {
+        if let Some(c) = &self.conflict_notice
+            && &c.approval_id == id
+        {
+            return Some((c.server_version, c.server_text.clone(), true));
+        }
+        if self.approval_is_stale(id)
+            && let Some(b) = self.stale_approval_banners.get(id)
+        {
+            return Some((b.version, b.detail.clone(), false));
+        }
+        None
+    }
+
+    /// Returns the exact server `draft_version` currently displayed in the conflict/stale banner
+    /// for `id` (N2 + Round 3 #8: confirmation checks that the store version still equals this
+    /// pinned banner version).
+    pub fn approval_banner_version(&self, id: &ApprovalId) -> Option<u32> {
+        self.approval_banner_snapshot(id).map(|(v, _, _)| v)
+    }
+
+    /// True if an approval decision for `id` is currently waiting in the offline write queue.
+    pub fn is_approval_queued_offline(&self, id: &ApprovalId) -> bool {
+        self.session.write_queue.has_pending_approval(id)
+    }
+
+    /// True if an approval decision for `id` is currently in flight awaiting hub reply/stream (N8).
+    pub fn is_approval_in_flight(&self, id: &ApprovalId) -> bool {
+        self.session.write_queue.has_in_flight_approval(id)
+    }
+
+    /// True if an approval decision for `id` is either queued offline or in flight (N8: disables clicks).
+    pub fn is_approval_busy(&self, id: &ApprovalId) -> bool {
+        self.session.write_queue.has_active_approval(id)
+    }
+
+    /// True if an approval decision for `id` was sent once, lost its reply, and expired unknown (N8).
+    pub fn is_approval_outcome_unknown(&self, id: &ApprovalId) -> bool {
+        self.session.write_queue.has_unknown_approval(id)
+    }
+
+    /// True if an `OutboxRetry` for `id` is currently waiting in the offline write queue (Round 3 #3).
+    pub fn is_outbox_retry_queued_offline(&self, id: &OutboxId) -> bool {
+        self.session.write_queue.has_pending_outbox_retry(id)
+    }
+
+    /// True if an `OutboxRetry` for `id` is currently in flight awaiting hub reply/stream (Round 3 #3).
+    pub fn is_outbox_retry_in_flight(&self, id: &OutboxId) -> bool {
+        self.session.write_queue.has_in_flight_outbox_retry(id)
+    }
+
+    /// True if an `OutboxRetry` for `id` is either queued offline or in flight (Round 3 #3).
+    pub fn is_outbox_retry_busy(&self, id: &OutboxId) -> bool {
+        self.session.write_queue.has_active_outbox_retry(id)
+    }
+
+    /// True if an `OutboxRetry` for `id` was sent once, lost its reply, and expired unknown.
+    pub fn is_outbox_retry_outcome_unknown(&self, id: &OutboxId) -> bool {
+        self.session.write_queue.has_unknown_outbox_retry(id)
+    }
+
+    /// Returns `(op_id, is_unknown, message)` for the latest `Failed` or `OutcomeUnknown` write
+    /// targeting `approval_id`, if any (Round 3 #6: surfaced to UI with dismiss action).
+    pub fn failed_or_unknown_write_for_approval(
+        &self,
+        id: &ApprovalId,
+    ) -> Option<(ClientOpId, bool, String)> {
+        let entry = self
+            .session
+            .write_queue
+            .latest_failed_or_unknown_for_approval(id)?;
+        match &entry.status {
+            QueuedWriteStatus::OutcomeUnknown { message, .. } => {
+                Some((entry.op_id.clone(), true, message.clone()))
+            }
+            QueuedWriteStatus::Failed { error } => {
+                Some((entry.op_id.clone(), false, error.message.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns `(op_id, is_unknown, message)` for the latest `Failed` or `OutcomeUnknown` write
+    /// targeting `outbox_id`, if any (Round 3 #6: surfaced to UI with dismiss action).
+    pub fn failed_or_unknown_write_for_outbox(
+        &self,
+        id: &OutboxId,
+    ) -> Option<(ClientOpId, bool, String)> {
+        let entry = self
+            .session
+            .write_queue
+            .latest_failed_or_unknown_for_outbox(id)?;
+        match &entry.status {
+            QueuedWriteStatus::OutcomeUnknown { message, .. } => {
+                Some((entry.op_id.clone(), true, message.clone()))
+            }
+            QueuedWriteStatus::Failed { error } => {
+                Some((entry.op_id.clone(), false, error.message.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Dismisses a `Failed` or `OutcomeUnknown` write queue entry from the UI (Round 3 #6).
+    pub fn dismiss_failed_write(&mut self, op_id: &ClientOpId) -> bool {
+        let removed = self.session.write_queue.dismiss_failed(op_id);
+        if removed {
+            self.session.persist_cache();
+            self.notice = Some("已清除操作失败/结果不明提示".to_owned());
+        }
+        removed
+    }
+
+    /// Updates the inline outbox draft editor buffer while preserving its viewed `base_version`.
+    pub fn set_outbox_draft(&mut self, id: OutboxId, text: String) {
+        if let Some(buf) = self.outbox_drafts.get_mut(&id) {
+            buf.text = text;
+        } else if let Some(server) = self.session.store.outbox.get(&id) {
+            self.outbox_drafts.insert(
+                id,
+                OutboxDraftBuffer {
+                    base_version: server.draft_version,
+                    base_text: server.text.clone(),
+                    text,
+                },
+            );
+        }
+    }
+
+    /// Returns the current editor buffer text for an outbox item.
+    pub fn outbox_draft_text(&self, id: &OutboxId) -> String {
+        self.outbox_drafts
+            .get(id)
+            .map(|b| b.text.clone())
+            .or_else(|| self.session.store.outbox.get(id).map(|o| o.text.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Returns the exact `draft_version` that the outbox editor box is based on.
+    pub fn outbox_rendered_version(&self, id: &OutboxId) -> Option<u32> {
+        self.outbox_drafts
+            .get(id)
+            .map(|b| b.base_version)
+            .or_else(|| self.session.store.outbox.get(id).map(|o| o.draft_version))
+    }
+
+    /// True when the user edited text in the outbox editor box without saving yet (Case A).
+    pub fn outbox_has_unsaved_edits(&self, id: &OutboxId) -> bool {
+        let Some(buf) = self.outbox_drafts.get(id) else {
+            return false;
+        };
+        let server_text = self
+            .session
+            .store
+            .outbox
+            .get(id)
+            .map(|o| o.text.as_str())
+            .unwrap_or(&buf.base_text);
+        buf.text != buf.base_text || buf.text != server_text
+    }
+
+    /// True when an external `Durable` updated `id` to a newer version than what the editor shows (Case B).
+    pub fn outbox_is_stale(&self, id: &OutboxId) -> bool {
+        let Some(server) = self.session.store.outbox.get(id) else {
+            return false;
+        };
+        self.outbox_drafts
+            .get(id)
+            .is_some_and(|b| b.base_version != server.draft_version)
+    }
+
+    /// True only when approving `id` guarantees the exact draft currently displayed on screen
+    /// matches the server's version (blocks Case A unsaved edits, Case B stale versions, pending
+    /// save syncs, and in-flight/queued approvals).
+    pub fn can_approve_outbox(&self, id: &OutboxId) -> bool {
+        let Some(ob) = self.session.store.outbox.get(id) else {
+            return false;
+        };
+        let Some(aid) = &ob.approval_id else {
+            return false;
+        };
+        matches!(ob.status, OutboxStatus::QueuedUnsent)
+            && !self.outbox_has_unsaved_edits(id)
+            && !self.outbox_is_stale(id)
+            && !self.pending_save_syncs.contains_key(id)
+            && !self.is_approval_busy(aid)
+    }
+
+    /// True only when retrying `id` is safe (N3 + Round 3 #3 + `policy::outbox_retryable`):
+    /// status is in `outbox_retryable` (`failed | expired | awaiting_auth | unknown`), no active
+    /// retry is already queued/in-flight, no unsaved local edits, buffer version matches server,
+    /// and any cached linked approval is approved at the current version.
+    pub fn can_retry_outbox(&self, id: &OutboxId) -> bool {
+        let Some(ob) = self.session.store.outbox.get(id) else {
+            return false;
+        };
+        if !ut_protocol::api::policy::outbox_retryable(ob.status) {
+            return false;
+        }
+        if self.is_outbox_retry_busy(id) {
+            return false;
+        }
+        if self.outbox_has_unsaved_edits(id)
+            || self.outbox_is_stale(id)
+            || self.pending_save_syncs.contains_key(id)
+        {
+            return false;
+        }
+        if let Some(aid) = &ob.approval_id
+            && let Some(appr) = self.session.store.approvals.get(aid)
+            && (appr.status != ApprovalStatus::Approved || appr.draft_version != ob.draft_version)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Explicitly reloads the server's latest version of `id` into the editor buffer so the user
+    /// can inspect and confirm it before saving or approving.
+    pub fn sync_outbox_to_latest(&mut self, id: &OutboxId) {
+        let Some(server) = self.session.store.outbox.get(id).cloned() else {
+            return;
+        };
+        self.pending_save_syncs.remove(id);
+        self.outbox_drafts.insert(
+            id.clone(),
+            OutboxDraftBuffer {
+                base_version: server.draft_version,
+                base_text: server.text.clone(),
+                text: server.text.clone(),
+            },
+        );
+        if let Some(aid) = &server.approval_id {
+            if let Some(appr) = self.session.store.approvals.get(aid)
+                && appr.draft_version == server.draft_version
+            {
+                self.viewed_approvals.insert(
+                    aid.clone(),
+                    ViewedApprovalSnapshot {
+                        version: appr.draft_version,
+                        detail: appr.detail.clone(),
+                    },
+                );
+            }
+            if self
+                .conflict_notice
+                .as_ref()
+                .is_some_and(|c| &c.approval_id == aid && c.server_version == server.draft_version)
+            {
+                self.conflict_notice = None;
+            }
+            self.stale_approval_banners.remove(aid);
+        }
+        self.notice = Some(format!(
+            "已加载最新版草稿 v{}，请核对内容后再批准",
+            server.draft_version
+        ));
+    }
+
+    /// Saves an edited outbox draft (`Command::OutboxEdit`) using the buffer's `base_version`
+    /// so external edits are NEVER silently overwritten.
+    pub fn save_outbox_edit(&mut self, outbox_id: OutboxId) {
+        let Some(base_version) = self.outbox_rendered_version(&outbox_id) else {
+            return;
+        };
+        self.session
+            .write_queue
+            .clear_failed_or_unknown_for_outbox(&outbox_id);
+        let text = self.outbox_draft_text(&outbox_id);
+        match self.session.send_command(Command::OutboxEdit {
+            outbox: outbox_id.clone(),
+            draft_version: base_version,
+            text: text.clone(),
+        }) {
+            Ok(op_id) => {
+                self.pending_actions.insert(
+                    op_id,
+                    PendingWriteAction::SaveOutboxEdit {
+                        outbox_id,
+                        base_version,
+                        submitted_text: text,
+                    },
+                );
+                self.poll_events();
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Runs dry-run preflight on an outbox draft (`Command::OutboxPreflight`) at its viewed version.
+    pub fn run_outbox_preflight(&mut self, outbox_id: OutboxId) {
+        let Some(base_version) = self.outbox_rendered_version(&outbox_id) else {
+            return;
+        };
+        self.session
+            .write_queue
+            .clear_failed_or_unknown_for_outbox(&outbox_id);
+        match self.session.send_command(Command::OutboxPreflight {
+            outbox: outbox_id,
+            draft_version: base_version,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::PreflightOutbox);
+                self.poll_events();
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Approves an outbox card using the EXACT version displayed in its editor buffer.
+    ///
+    /// Refuses if there are unsaved local edits (Case A) and sends the rendered `base_version`
+    /// so any unseen external update (Case B) hits `ErrorCode::Conflict` instead of sending.
+    pub fn approve_outbox(&mut self, outbox_id: &OutboxId) -> bool {
+        if self.outbox_has_unsaved_edits(outbox_id) && !self.outbox_is_stale(outbox_id) {
+            self.notice = Some("当前编辑框有未保存的改稿，请先「保存改稿」后再批准发送".to_owned());
+            return false;
+        }
+        let Some(aid) = self
+            .session
+            .store
+            .outbox
+            .get(outbox_id)
+            .and_then(|o| o.approval_id.clone())
+        else {
+            return false;
+        };
+        let Some(rendered_version) = self.outbox_rendered_version(outbox_id) else {
+            return false;
+        };
+        self.decide_approval(
+            aid,
+            Decision::Approve { text: None },
+            Some(rendered_version),
+        );
+        self.conflict_notice.is_none()
+            && self
+                .session
+                .store
+                .outbox
+                .get(outbox_id)
+                .is_some_and(|o| o.status != OutboxStatus::QueuedUnsent)
+    }
+
+    /// Retries sending an outbox item whose status satisfies [`ut_protocol::api::policy::outbox_retryable`]
+    /// pinned to its viewed `draft_version` (N3 + Round 3 #3):
+    /// - Blocks duplicate clicks while a retry is already queued offline or in flight.
+    /// - Blocks unsaved local edits, stale buffers, and unapproved current versions.
+    /// - ALWAYS attaches a deadline (`offline_approval_ttl_ms`) regardless of online/offline status,
+    ///   surfaces "待联网后发出" when queued offline, and clears prior failed/unknown queue entries.
+    pub fn retry_outbox(&mut self, outbox_id: OutboxId) -> bool {
+        if self.is_outbox_retry_busy(&outbox_id) {
+            self.notice = Some("该重试正在提交中，请勿重复点击".to_owned());
+            return false;
+        }
+        if self.outbox_has_unsaved_edits(&outbox_id) && !self.outbox_is_stale(&outbox_id) {
+            self.notice =
+                Some("当前编辑框有未保存改动，请先「保存改稿」并重新审批后再发送".to_owned());
+            return false;
+        }
+        if self.outbox_is_stale(&outbox_id) {
+            self.notice = Some("草稿已被外部更新，请先「查看并同步最新版」确认后再试".to_owned());
+            return false;
+        }
+        if !self.can_retry_outbox(&outbox_id) {
+            self.notice = Some("当前草稿尚未获批或状态不可重试，无法直接重发".to_owned());
+            return false;
+        }
+        let Some(rendered_version) = self.outbox_rendered_version(&outbox_id) else {
+            return false;
+        };
+        self.session
+            .write_queue
+            .clear_failed_or_unknown_for_outbox(&outbox_id);
+        let is_offline = !self.session.connection.state().is_connected();
+        let expires_at = Some(now_ms() + self.offline_approval_ttl_ms);
+        match self.session.send_command_with_expiry(
+            Command::OutboxRetry {
+                outbox: outbox_id.clone(),
+                draft_version: Some(rendered_version),
+            },
+            expires_at,
+        ) {
+            Ok(op_id) => {
+                self.pending_actions
+                    .insert(op_id, PendingWriteAction::RetryOutbox { outbox_id });
+                if is_offline {
+                    self.notice =
+                        Some("当前离线，重试已排队，待联网后发出（超时自动失效）".to_owned());
+                } else {
+                    self.poll_events();
+                }
+                true
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    /// Submits a decision on an approval/glance/ask/review card pinned to `rendered_version`.
+    ///
+    /// - N8: blocks duplicate clicks while a decision is already in flight or queued offline.
+    /// - N8: ALWAYS attaches a deadline (`offline_approval_ttl_ms`) regardless of online/offline
+    ///   status so a lost-reply approval never silently replays after expiry.
+    pub fn decide_approval(
+        &mut self,
+        approval_id: ApprovalId,
+        decision: Decision,
+        rendered_version: Option<u32>,
+    ) {
+        if self.is_approval_busy(&approval_id) {
+            self.notice = Some("该审批正在提交中，请勿重复点击".to_owned());
+            return;
+        }
+        let Some(version) =
+            rendered_version.or_else(|| self.approval_rendered_version(&approval_id))
+        else {
+            return;
+        };
+        let is_send_approve = matches!(decision, Decision::Approve { .. })
+            && self
+                .session
+                .store
+                .approvals
+                .get(&approval_id)
+                .is_some_and(|a| a.outbox_id.is_some());
+        let is_offline = !self.session.connection.state().is_connected();
+        self.session
+            .write_queue
+            .clear_failed_or_unknown_for_approval(&approval_id);
+        // N8: ALL ApprovalDecide commands carry an expiry deadline (not only when detected offline).
+        let expires_at = Some(now_ms() + self.offline_approval_ttl_ms);
+
+        match self.session.send_command_with_expiry(
+            Command::ApprovalDecide {
+                approval: approval_id.clone(),
+                draft_version: version,
+                decision,
+            },
+            expires_at,
+        ) {
+            Ok(op_id) => {
+                self.pending_actions.insert(
+                    op_id,
+                    PendingWriteAction::DecideApproval {
+                        approval_id,
+                        is_send_approve,
+                    },
+                );
+                if is_offline {
+                    self.notice = Some("当前离线，已排队，待联网后发出（超时自动失效）".to_owned());
+                } else {
+                    self.poll_events();
+                }
+            }
+            Err(err) => {
+                self.notice = Some(err.to_string());
+            }
+        }
+    }
+
+    /// Acknowledges an optimistic-lock conflict or external update on `approval_id`, verifying
+    /// the store version still equals the banner version before allowing approval (N2).
+    pub fn acknowledge_conflict(&mut self) -> bool {
+        let target_id = self
+            .conflict_notice
+            .as_ref()
+            .map(|c| c.approval_id.clone())
+            .or_else(|| {
+                self.selected_waiting().and_then(|w| {
+                    (w.target.entity == ut_protocol::api::views::EntityKind::Approval)
+                        .then(|| ApprovalId(w.target.id.clone()))
+                })
+            });
+        if let Some(aid) = target_id {
+            self.acknowledge_approval_latest(&aid)
+        } else {
+            self.conflict_notice = None;
+            self.notice = Some("已确认最新版草稿，可以继续审批".to_owned());
+            true
+        }
+    }
+
+    /// Syncs `viewed_approvals` using the currently displayed banner version for `approval_id`.
+    /// Returns `false` and refreshes the banner if the store moved to a newer version (N2).
+    pub fn acknowledge_approval_latest(&mut self, approval_id: &ApprovalId) -> bool {
+        let Some(banner_version) = self.approval_banner_version(approval_id) else {
+            return false;
+        };
+        self.acknowledge_approval_version(approval_id, banner_version)
+    }
+
+    /// Confirms that the user reviewed `expected_banner_version` of `approval_id` (N2):
+    /// - If `store.approvals[approval_id].draft_version != expected_banner_version` (or disagrees
+    ///   with `conflict_notice.server_version`), refreshes `conflict_notice` to the store's newer
+    ///   version, leaves `viewed_approvals` untouched (blocking approval), and returns `false`.
+    /// - Otherwise updates `viewed_approvals` (and matching linked `outbox_drafts`), clears
+    ///   `conflict_notice`, and returns `true`.
+    pub fn acknowledge_approval_version(
+        &mut self,
+        approval_id: &ApprovalId,
+        expected_banner_version: u32,
+    ) -> bool {
+        let Some(appr) = self.session.store.approvals.get(approval_id).cloned() else {
+            return false;
+        };
+        let banner_mismatch = appr.draft_version != expected_banner_version
+            || self.conflict_notice.as_ref().is_some_and(|c| {
+                &c.approval_id == approval_id && c.server_version != appr.draft_version
+            })
+            || self
+                .stale_approval_banners
+                .get(approval_id)
+                .is_some_and(|b| b.version != appr.draft_version);
+        if banner_mismatch {
+            if self
+                .conflict_notice
+                .as_ref()
+                .is_some_and(|c| &c.approval_id == approval_id)
+            {
+                self.conflict_notice = Some(ConflictNotice {
+                    approval_id: approval_id.clone(),
+                    server_version: appr.draft_version,
+                    server_text: appr.detail.clone(),
+                });
+            }
+            self.stale_approval_banners.insert(
+                approval_id.clone(),
+                ViewedApprovalSnapshot {
+                    version: appr.draft_version,
+                    detail: appr.detail,
+                },
+            );
+            self.notice = Some(format!(
+                "草稿在确认前已更新至 v{}，已刷新横幅，请先核对新内容后再确认",
+                appr.draft_version
+            ));
+            return false;
+        }
+
+        self.viewed_approvals.insert(
+            approval_id.clone(),
+            ViewedApprovalSnapshot {
+                version: appr.draft_version,
+                detail: appr.detail.clone(),
+            },
+        );
+        self.stale_approval_banners.remove(approval_id);
+        if let Some(ob_id) = appr.outbox_id
+            && let Some(ob) = self.session.store.outbox.get(&ob_id)
+            && ob.draft_version == appr.draft_version
+        {
+            self.pending_save_syncs.remove(&ob_id);
+            self.outbox_drafts.insert(
+                ob_id,
+                OutboxDraftBuffer {
+                    base_version: ob.draft_version,
+                    base_text: ob.text.clone(),
+                    text: ob.text.clone(),
+                },
+            );
+        }
+        if self
+            .conflict_notice
+            .as_ref()
+            .is_some_and(|c| &c.approval_id == approval_id)
+        {
+            self.conflict_notice = None;
+        }
+        self.notice = Some(format!(
+            "已确认最新版草稿 v{}，可以继续审批",
+            appr.draft_version
+        ));
+        true
+    }
+
+    /// Simulates an external draft edit on `outbox_id` WITHOUT pushing the durable update to the
+    /// client first, so the next approval attempt triggers a real `ErrorCode::Conflict`.
+    pub fn simulate_stale_conflict_on_outbox(&mut self, outbox_id: &OutboxId) {
+        let _ = self
+            .session
+            .transport
+            .hub
+            .simulate_external_outbox_edit(outbox_id, "外部更新版本：周四 16:00 切换排班接口 v2。");
+    }
+
+    /// Simulates switching the main agent seat to the VPS fallback node (`claude-agent-acp`)
+    /// with a Mac-only file marked `等 Mac`.
+    pub fn simulate_seat_fallback(&mut self) {
+        let frames = self.session.transport.hub.set_seat_state(
+            SeatPhase::Active,
+            AgentSlot::Fallback,
+            Some(("node-vps-fallback", "VPS 兜底节点", false)),
+            None,
+            Vec::new(),
+            vec!["local-notes/shift-private.md".to_owned()],
+        );
+        self.session.transport.push_server_frames(frames);
+        let _ = self.poll_events();
+        self.notice = Some("席位已切换至 VPS 兜底期（claude-agent-acp）".to_owned());
+    }
+
+    /// Simulates seat `Blocked` (no available fallback) -> seat lanes become read-only.
+    pub fn simulate_seat_blocked(&mut self) {
+        let frames = self.session.transport.hub.set_seat_state(
+            SeatPhase::Blocked,
+            AgentSlot::Primary,
+            Some(("node-mac-main", "Mac 节点", true)),
+            None,
+            vec![SeatWait::PrimaryAgent, SeatWait::PreferredNode],
+            Vec::new(),
+        );
+        self.session.transport.push_server_frames(frames);
+        let _ = self.poll_events();
+        self.notice = Some("席位受阻：等 agy / 等 Mac，主对话只读".to_owned());
+    }
+
+    /// Restores the main agent seat to preferred Mac primary (`agy`).
+    pub fn simulate_seat_restore_primary(&mut self) {
+        let frames = self.session.transport.hub.set_seat_state(
+            SeatPhase::Active,
+            AgentSlot::Primary,
+            Some(("node-mac-main", "Mac 节点", true)),
+            None,
+            Vec::new(),
+            Vec::new(),
+        );
+        self.session.transport.push_server_frames(frames);
+        let _ = self.poll_events();
+        self.notice = Some("席位已切回首选 Mac 节点（agy）".to_owned());
+    }
+
+    fn ensure_waiting_selection(&mut self) {
+        let valid = self
+            .selected_waiting_id
+            .as_ref()
+            .is_some_and(|sel| self.filtered_waiting().iter().any(|w| &w.id == sel));
+        if !valid {
+            self.selected_waiting_id = self.filtered_waiting().first().map(|w| w.id.clone());
+        }
     }
 
     fn advance_uploads(&mut self, chunk_budget: &mut usize) -> bool {
@@ -1211,6 +2156,57 @@ impl DesktopAppState {
                     (Some(PendingWriteAction::ResumeRun), _) => {
                         self.notice = Some("已继续当前线程".to_owned());
                     }
+                    (
+                        Some(PendingWriteAction::SaveOutboxEdit {
+                            outbox_id,
+                            base_version,
+                            submitted_text,
+                        }),
+                        _,
+                    ) => {
+                        self.apply_saved_outbox_sync(
+                            outbox_id,
+                            base_version + 1,
+                            submitted_text,
+                            ack.seq,
+                        );
+                    }
+                    (Some(PendingWriteAction::PreflightOutbox), WriteResult::Preflight(pf)) => {
+                        self.notice = Some(if pf.ok {
+                            "预检通过，可批准发送".to_owned()
+                        } else {
+                            "预检未通过，请查看下方检查项".to_owned()
+                        });
+                    }
+                    (Some(PendingWriteAction::RetryOutbox { outbox_id }), _) => {
+                        let status = self.session.store.outbox.get(&outbox_id).map(|o| o.status);
+                        self.notice = Some(match status {
+                            Some(OutboxStatus::Sent) => "已发出".to_owned(),
+                            Some(OutboxStatus::Sending) => "已提交重试，发送中".to_owned(),
+                            Some(OutboxStatus::Failed) => "重试发送失败".to_owned(),
+                            Some(OutboxStatus::Unknown) => {
+                                "结果不明（unknown），请先核实对方是否收到".to_owned()
+                            }
+                            _ => "已提交重试，等待发送".to_owned(),
+                        });
+                    }
+                    (
+                        Some(PendingWriteAction::DecideApproval {
+                            approval_id,
+                            is_send_approve,
+                        }),
+                        _,
+                    ) => {
+                        self.conflict_notice = None;
+                        self.stale_approval_banners.remove(&approval_id);
+                        self.approval_reply_drafts.remove(&approval_id);
+                        self.approval_reject_reasons.remove(&approval_id);
+                        self.notice = Some(if is_send_approve {
+                            "已批准，等待发送".to_owned()
+                        } else {
+                            "已处理该卡".to_owned()
+                        });
+                    }
                     (Some(PendingWriteAction::SendMessage { .. }), _) => {}
                     _ => {}
                 }
@@ -1232,6 +2228,108 @@ impl DesktopAppState {
                 Some(PendingWriteAction::PatrolProject { .. }) => {
                     self.notice = Some(format!("巡检失败：{}", error.message));
                 }
+                Some(PendingWriteAction::SaveOutboxEdit { .. }) => {
+                    if error.code == ErrorCode::Conflict
+                        && let Some(EntityView::Outbox(latest)) = error.latest
+                    {
+                        let ob_id = latest.id.clone();
+                        let existing = self.session.store.outbox.get(&ob_id);
+                        if should_apply_conflict_outbox(existing, &latest) {
+                            self.session.store.outbox.insert(ob_id.clone(), latest);
+                        }
+                        let v = self
+                            .session
+                            .store
+                            .outbox
+                            .get(&ob_id)
+                            .map(|o| o.draft_version)
+                            .unwrap_or(0);
+                        self.notice = Some(format!(
+                            "草稿已被外部更新至 v{v}，未覆盖他人改动，请先加载最新版再编辑"
+                        ));
+                    } else {
+                        self.notice = Some(error.message);
+                    }
+                }
+                Some(PendingWriteAction::RetryOutbox { .. }) => {
+                    if error.code == ErrorCode::Conflict
+                        && let Some(EntityView::Outbox(latest)) = error.latest
+                    {
+                        let ob_id = latest.id.clone();
+                        let existing = self.session.store.outbox.get(&ob_id);
+                        if should_apply_conflict_outbox(existing, &latest) {
+                            self.session.store.outbox.insert(ob_id.clone(), latest);
+                        }
+                        let v = self
+                            .session
+                            .store
+                            .outbox
+                            .get(&ob_id)
+                            .map(|o| o.draft_version)
+                            .unwrap_or(0);
+                        self.notice = Some(format!(
+                            "无法重试发送：草稿已变更为 v{v} 或尚未获批，请先查看最新版"
+                        ));
+                    } else {
+                        self.notice = Some(error.message);
+                    }
+                }
+                Some(PendingWriteAction::DecideApproval { .. }) => {
+                    if error.code == ErrorCode::Conflict
+                        && let Some(EntityView::Approval(latest)) = error.latest
+                    {
+                        let aid = latest.id.clone();
+                        let existing = self.session.store.approvals.get(&aid);
+                        if should_apply_conflict_approval(existing, &latest) {
+                            self.session
+                                .store
+                                .approvals
+                                .insert(aid.clone(), latest.clone());
+                        }
+                        let effective = self
+                            .session
+                            .store
+                            .approvals
+                            .get(&aid)
+                            .cloned()
+                            .unwrap_or(latest);
+                        let status = effective.status;
+                        if status != ApprovalStatus::Pending {
+                            // N8: already decided elsewhere — do NOT treat as a draft-version drift.
+                            if self
+                                .conflict_notice
+                                .as_ref()
+                                .is_some_and(|c| c.approval_id == aid)
+                            {
+                                self.conflict_notice = None;
+                            }
+                            self.stale_approval_banners.remove(&aid);
+                            self.session
+                                .write_queue
+                                .clear_failed_or_unknown_for_approval(&aid);
+                            self.viewed_approvals.insert(
+                                aid,
+                                ViewedApprovalSnapshot {
+                                    version: effective.draft_version,
+                                    detail: effective.detail,
+                                },
+                            );
+                            self.notice = Some(format!(
+                                "该审批卡已在别处处理（当前状态：{}），无需重复操作",
+                                format_approval_status(status)
+                            ));
+                        } else {
+                            self.conflict_notice = Some(ConflictNotice {
+                                approval_id: aid,
+                                server_version: effective.draft_version,
+                                server_text: effective.detail,
+                            });
+                            self.notice = Some("草稿已被外部更新，请先确认最新版后再批".to_owned());
+                        }
+                    } else {
+                        self.notice = Some(error.message);
+                    }
+                }
                 _ => {
                     self.notice = Some(error.message);
                 }
@@ -1240,6 +2338,109 @@ impl DesktopAppState {
                 self.notice = Some(message);
             }
         }
+    }
+
+    /// Reconciles an acknowledged `OutboxEdit` reply against `self.session.store` (N1 + N4):
+    /// - Syncs editor buffer & viewed approval snapshot ONLY when `store.draft_version == expected`
+    ///   AND `store.text == submitted_text`.
+    /// - When `store.draft_version < expected` (reply arrived before Durable in split mode),
+    ///   preserves the editor buffer and defers reconciliation until Durable catches up.
+    /// - When `store` already holds someone else's newer draft (e.g. v3), leaves the buffer intact
+    ///   so the stale-version banner triggers instead of adopting another user's draft.
+    fn apply_saved_outbox_sync(
+        &mut self,
+        outbox_id: OutboxId,
+        expected_version: u32,
+        submitted_text: String,
+        ack_seq: Seq,
+    ) {
+        let Some(ob) = self.session.store.outbox.get(&outbox_id).cloned() else {
+            return;
+        };
+        if ob.draft_version == expected_version && ob.text == submitted_text {
+            self.pending_save_syncs.remove(&outbox_id);
+            let next_text = self
+                .outbox_drafts
+                .get(&outbox_id)
+                .map(|b| b.text.clone())
+                .filter(|cur| cur != &submitted_text)
+                .unwrap_or_else(|| submitted_text.clone());
+            self.outbox_drafts.insert(
+                outbox_id,
+                OutboxDraftBuffer {
+                    base_version: expected_version,
+                    base_text: submitted_text.clone(),
+                    text: next_text,
+                },
+            );
+            if let Some(aid) = ob.approval_id
+                && let Some(appr) = self.session.store.approvals.get(&aid)
+                && appr.draft_version == expected_version
+                && appr.detail == submitted_text
+            {
+                self.viewed_approvals.insert(
+                    aid,
+                    ViewedApprovalSnapshot {
+                        version: appr.draft_version,
+                        detail: appr.detail.clone(),
+                    },
+                );
+            }
+            self.notice = Some("已保存改稿并重算哈希，请重新预检".to_owned());
+        } else if ob.draft_version < expected_version {
+            // N4: reply arrived ahead of Durable — keep editor buffer intact until Durable arrives!
+            self.pending_save_syncs.insert(
+                outbox_id,
+                PendingSaveSync {
+                    expected_version,
+                    submitted_text,
+                    ack_seq,
+                },
+            );
+            self.notice = Some("已保存改稿，等待状态同步…".to_owned());
+        } else {
+            // N1: someone else updated the draft (e.g. v3) — never adopt their draft as ours!
+            self.pending_save_syncs.remove(&outbox_id);
+            self.notice = Some(format!(
+                "草稿已被外部更新至 v{}，已保留你的编辑内容，请先查看最新版",
+                ob.draft_version
+            ));
+        }
+    }
+
+    fn resolve_pending_save_syncs(&mut self) -> bool {
+        if self.pending_save_syncs.is_empty() {
+            return false;
+        }
+        let store_seq = self.session.store.last_seq;
+        let ready_ids: Vec<OutboxId> = self
+            .pending_save_syncs
+            .iter()
+            .filter(|(ob_id, sync)| {
+                store_seq >= sync.ack_seq
+                    || self
+                        .session
+                        .store
+                        .outbox
+                        .get(*ob_id)
+                        .is_some_and(|o| o.draft_version >= sync.expected_version)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ready_ids.is_empty() {
+            return false;
+        }
+        for ob_id in ready_ids {
+            if let Some(sync) = self.pending_save_syncs.remove(&ob_id) {
+                self.apply_saved_outbox_sync(
+                    ob_id,
+                    sync.expected_version,
+                    sync.submitted_text,
+                    sync.ack_seq,
+                );
+            }
+        }
+        true
     }
 
     fn load_attachments_into_composer(&mut self, attachments: Vec<AttachmentMeta>) {
@@ -1399,7 +2600,78 @@ impl DesktopAppState {
     }
 }
 
+fn now_ms() -> TsMs {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 // ---------------------------------------------------------------- Plain factual display formatters
+
+const fn outbox_is_final(status: OutboxStatus) -> bool {
+    matches!(
+        status,
+        OutboxStatus::Sent | OutboxStatus::Rejected | OutboxStatus::Invalidated
+    )
+}
+
+const fn outbox_status_rank(status: OutboxStatus) -> u8 {
+    match status {
+        OutboxStatus::QueuedUnsent => 0,
+        OutboxStatus::Approved => 1,
+        OutboxStatus::Sending => 2,
+        OutboxStatus::Failed
+        | OutboxStatus::AwaitingAuth
+        | OutboxStatus::Expired
+        | OutboxStatus::Unknown => 3,
+        OutboxStatus::Sent | OutboxStatus::Rejected | OutboxStatus::Invalidated => 4,
+    }
+}
+
+/// Returns `true` iff a `Conflict` reply's `latest` outbox view is strictly newer than `existing`
+/// by `draft_version`, or on the same `draft_version` advances lifecycle progression without ever
+/// regressing a terminal or later-attempt state (Round 4 #7).
+fn should_apply_conflict_outbox(existing: Option<&OutboxView>, latest: &OutboxView) -> bool {
+    let Some(cur) = existing else {
+        return true;
+    };
+    if latest.draft_version != cur.draft_version {
+        return latest.draft_version > cur.draft_version;
+    }
+    if outbox_is_final(cur.status) {
+        return false;
+    }
+    if outbox_is_final(latest.status) {
+        return true;
+    }
+    (latest.attempts, outbox_status_rank(latest.status))
+        > (cur.attempts, outbox_status_rank(cur.status))
+}
+
+const fn approval_status_rank(status: ApprovalStatus) -> u8 {
+    match status {
+        ApprovalStatus::Pending => 0,
+        ApprovalStatus::Approved
+        | ApprovalStatus::Rejected
+        | ApprovalStatus::Expired
+        | ApprovalStatus::Superseded
+        | ApprovalStatus::Invalidated
+        | ApprovalStatus::Voided => 1,
+    }
+}
+
+/// Returns `true` iff a `Conflict` reply's `latest` approval view is strictly newer than `existing`
+/// by `draft_version`, or on the same `draft_version` advances from `Pending` to a decided state
+/// (never regressing a decided approval back to `Pending`, Round 4 #7).
+fn should_apply_conflict_approval(existing: Option<&ApprovalView>, latest: &ApprovalView) -> bool {
+    let Some(cur) = existing else {
+        return true;
+    };
+    if latest.draft_version != cur.draft_version {
+        return latest.draft_version > cur.draft_version;
+    }
+    approval_status_rank(latest.status) > approval_status_rank(cur.status)
+}
 
 /// Short factual summary of the main agent seat for the persistent header/sidebar badge.
 pub fn format_seat_badge(seat: Option<&SeatView>) -> String {
@@ -1474,8 +2746,67 @@ pub fn format_outbox_status(status: OutboxStatus) -> &'static str {
         OutboxStatus::Failed => "发送失败",
         OutboxStatus::AwaitingAuth => "等待授权",
         OutboxStatus::Expired => "已过期",
-        OutboxStatus::Unknown => "结果不明",
+        OutboxStatus::Unknown => "结果不明（可能已发出）",
         OutboxStatus::Invalidated => "已失效",
+    }
+}
+
+pub fn format_waiting_kind(kind: WaitingKind) -> &'static str {
+    match kind {
+        WaitingKind::Approval => "审批",
+        WaitingKind::Glance => "看一眼",
+        WaitingKind::Ask => "问我",
+        WaitingKind::OutboxConfirm => "外发确认",
+        WaitingKind::AwaitingAuth => "等待授权",
+        WaitingKind::ReviewVerdict => "复核结论",
+        WaitingKind::NotInstalled => "还没装上",
+        WaitingKind::NeedsYou => "等你介入",
+        WaitingKind::SeatAlert => "席位告警",
+    }
+}
+
+pub fn format_seat_phase(phase: SeatPhase) -> &'static str {
+    match phase {
+        SeatPhase::Vacant => "空置",
+        SeatPhase::Active => "运行中",
+        SeatPhase::Draining => "切换中",
+        SeatPhase::Blocked => "受阻（只读）",
+    }
+}
+
+pub fn format_seat_wait(wait: SeatWait) -> &'static str {
+    match wait {
+        SeatWait::PreferredNode => "等 Mac",
+        SeatWait::PrimaryAgent => "等 agy",
+    }
+}
+
+pub fn format_component_state(state: ComponentState) -> &'static str {
+    match state {
+        ComponentState::Ok => "正常",
+        ComponentState::Degraded => "降级",
+        ComponentState::Down => "不可用",
+        ComponentState::Unknown => "未知",
+    }
+}
+
+pub fn format_review_verdict(verdict: Option<ReviewVerdict>) -> &'static str {
+    match verdict {
+        Some(ReviewVerdict::Ok) => "无问题",
+        Some(ReviewVerdict::Issues) => "发现问题",
+        None => "进行中",
+    }
+}
+
+pub fn format_approval_status(status: ApprovalStatus) -> &'static str {
+    match status {
+        ApprovalStatus::Pending => "待处理",
+        ApprovalStatus::Approved => "已批准",
+        ApprovalStatus::Rejected => "已拒绝",
+        ApprovalStatus::Expired => "已过期",
+        ApprovalStatus::Superseded => "已替代",
+        ApprovalStatus::Invalidated => "已失效",
+        ApprovalStatus::Voided => "已作废",
     }
 }
 
@@ -1591,14 +2922,12 @@ mod tests {
         assert_eq!(user_item.attachments.len(), 1);
         assert!(user_item.attachments[0].0.starts_with("blob:"));
 
-        // Simulate hub rejecting ThreadSend while seat is Blocked (bypassing local check by
-        // sending before local store receives the Blocked durable update).
         let _ = app.session.transport.hub.set_seat_state(
             SeatPhase::Blocked,
             AgentSlot::Primary,
             Some(("node-mac-main", "Mac 节点", true)),
             None,
-            vec![ut_protocol::api::views::SeatWait::PrimaryAgent],
+            vec![SeatWait::PrimaryAgent],
             Vec::new(),
         );
         app.composer.set_draft("发送失败必须保留的文字");
@@ -1824,26 +3153,7 @@ mod tests {
     #[test]
     fn add_project_directory_registers_local_node_not_remote_seat_holder() {
         let mut app = DesktopAppState::new_connected_demo();
-        // Move seat to VPS fallback; adding a local directory must still bind to local Mac node.
-        let frames = app.session.transport.hub.set_seat_state(
-            SeatPhase::Active,
-            AgentSlot::Fallback,
-            Some(("node-vps-fallback", "VPS 兜底节点", false)),
-            None,
-            Vec::new(),
-            Vec::new(),
-        );
-        app.session.transport.push_server_frames(frames);
-        app.poll_events();
-        assert_eq!(
-            app.session
-                .store
-                .seat
-                .as_ref()
-                .and_then(|s| s.holder.as_ref()),
-            Some(&DeviceId::from("node-vps-fallback"))
-        );
-
+        app.simulate_seat_fallback();
         let added = app
             .add_project_directory("/Users/demo/local-project".to_owned())
             .expect("project added");
@@ -2203,5 +3513,1101 @@ mod tests {
         let real_path = real_html.display().to_string();
         assert!(app.open_html_artifact(&real_path, false));
         assert_eq!(app.last_opened_html.as_deref(), Some(real_path.as_str()));
+    }
+
+    /// Helper: delivers any held batch-2 Durable events when running in split mode.
+    fn flush_split_events(app: &mut DesktopAppState) {
+        if app.session.transport.held_event_count() > 0 {
+            app.session.transport.deliver_held_events();
+            app.poll_events();
+        }
+    }
+
+    /// Regression 3A (both combined & split reply/events modes): editing an outbox draft without
+    /// saving MUST block approval instead of silently approving the old server text.
+    #[test]
+    fn outbox_unsaved_edit_blocks_approval_of_old_server_draft_3a() {
+        for split in [false, true] {
+            let mut app = DesktopAppState::new_connected_demo();
+            app.session.transport.set_split_reply_and_events(split);
+            let ob_id = OutboxId::from("ob_harbor_vendor_2");
+            assert!(app.can_approve_outbox(&ob_id));
+
+            app.set_outbox_draft(ob_id.clone(), "我刚改过但还没保存的新正文".to_owned());
+            assert!(app.outbox_has_unsaved_edits(&ob_id));
+            assert!(!app.can_approve_outbox(&ob_id));
+
+            assert!(!app.approve_outbox(&ob_id));
+            flush_split_events(&mut app);
+            assert_eq!(
+                app.session.transport.hub.outbox[&ob_id].status,
+                OutboxStatus::QueuedUnsent
+            );
+        }
+    }
+
+    /// Regression 3B (both combined & split modes): when another surface edits the draft to v2 and
+    /// Durable arrives on the client, the outbox editor AND waiting card still show v1 -> approving
+    /// or saving MUST hit Conflict and NEVER approve unseen v2 or silently overwrite v2!
+    #[test]
+    fn outbox_and_waiting_external_durable_v2_prevents_unseen_approval_and_silent_overwrite_3b() {
+        for split in [false, true] {
+            let mut app = DesktopAppState::new_connected_demo();
+            app.session.transport.set_split_reply_and_events(split);
+            let ob_id = OutboxId::from("ob_harbor_vendor_2");
+            let appr_id = ApprovalId::from("ap_send_vendor");
+
+            let frames = app
+                .session
+                .transport
+                .hub
+                .simulate_external_outbox_edit(&ob_id, "别处改的 v2 正文（我还没看过）");
+            app.session.transport.push_server_frames(frames);
+            app.poll_events();
+
+            assert_eq!(app.session.store.outbox[&ob_id].draft_version, 2);
+            assert_eq!(app.outbox_rendered_version(&ob_id), Some(1));
+            assert!(app.outbox_is_stale(&ob_id));
+            assert!(!app.can_approve_outbox(&ob_id));
+            assert!(app.approval_is_stale(&appr_id));
+            assert_eq!(app.approval_rendered_version(&appr_id), Some(1));
+
+            app.set_outbox_draft(ob_id.clone(), "我基于 v1 的改稿".to_owned());
+            app.save_outbox_edit(ob_id.clone());
+            flush_split_events(&mut app);
+            assert_eq!(
+                app.session.transport.hub.outbox[&ob_id].text,
+                "别处改的 v2 正文（我还没看过）"
+            );
+            assert_eq!(app.outbox_draft_text(&ob_id), "我基于 v1 的改稿");
+
+            assert!(!app.approve_outbox(&ob_id));
+            flush_split_events(&mut app);
+            assert!(app.conflict_notice.is_some());
+            assert_eq!(
+                app.session.transport.hub.outbox[&ob_id].status,
+                OutboxStatus::QueuedUnsent
+            );
+
+            app.decide_approval(
+                appr_id.clone(),
+                Decision::Approve { text: None },
+                app.approval_rendered_version(&appr_id),
+            );
+            flush_split_events(&mut app);
+            assert!(app.conflict_notice.is_some());
+            assert_eq!(
+                app.session.transport.hub.outbox[&ob_id].status,
+                OutboxStatus::QueuedUnsent
+            );
+
+            app.sync_outbox_to_latest(&ob_id);
+            assert!(!app.outbox_is_stale(&ob_id));
+            assert!(!app.approval_is_stale(&appr_id));
+            assert!(app.can_approve_outbox(&ob_id));
+            assert_eq!(
+                app.outbox_draft_text(&ob_id),
+                "别处改的 v2 正文（我还没看过）"
+            );
+            let _ = app.approve_outbox(&ob_id);
+            flush_split_events(&mut app);
+            assert_eq!(
+                app.session.transport.hub.outbox[&ob_id].status,
+                OutboxStatus::Approved
+            );
+        }
+    }
+
+    /// Regression N1 (both combined & split modes): when my save (v1->v2) succeeds on hub, then
+    /// another device immediately edits v2->v3 and v3 reaches my store before/when my save reply
+    /// is processed, my save reply MUST NOT adopt v3 as my saved draft!
+    #[test]
+    fn n1_save_reply_never_adopts_external_v3_as_my_saved_draft() {
+        for split in [false, true] {
+            let mut app = DesktopAppState::new_connected_demo();
+            app.session.transport.set_split_reply_and_events(split);
+            let ob_id = OutboxId::from("ob_harbor_vendor_2");
+            let appr_id = ApprovalId::from("ap_send_vendor");
+
+            app.session.transport.set_deferred(true);
+            app.set_outbox_draft(ob_id.clone(), "我提交的 v2 文本".to_owned());
+            app.save_outbox_edit(ob_id.clone());
+
+            // Hub processes my v1->v2 edit, THEN before I finish syncing the durable stream,
+            // someone else edits v2->v3 on the hub!
+            assert_eq!(app.session.transport.deliver_all(), 1);
+            let v3_frames = app
+                .session
+                .transport
+                .hub
+                .simulate_external_outbox_edit(&ob_id, "别人紧接着改的 v3 文本（我没看过）");
+            if split {
+                // Batch 1: Reply(v2) arrives before any Durable -> editor keeps my v2 text.
+                app.poll_events();
+                assert_eq!(app.outbox_draft_text(&ob_id), "我提交的 v2 文本");
+                // Batch 2: Durable(v2) followed in order by Durable(v3) arrive together.
+                app.session.transport.deliver_held_events();
+                app.session.transport.push_server_frames(v3_frames);
+                app.poll_events();
+            } else {
+                // Combined batch: Reply(v2), Durable(v2), and Durable(v3) arrive before outcome runs.
+                app.session.transport.push_server_frames(v3_frames);
+                app.poll_events();
+            }
+
+            // Store is at v3, but my editor buffer MUST still hold my v2 text & stay stale (not v3!),
+            // and viewed_approvals MUST NOT jump to v3.
+            assert_eq!(app.session.store.outbox[&ob_id].draft_version, 3);
+            assert_eq!(app.outbox_draft_text(&ob_id), "我提交的 v2 文本");
+            assert_eq!(app.outbox_rendered_version(&ob_id), Some(1));
+            assert!(app.outbox_is_stale(&ob_id));
+            assert!(!app.can_approve_outbox(&ob_id));
+            assert_eq!(app.approval_rendered_version(&appr_id), Some(1));
+            assert!(app.approval_is_stale(&appr_id));
+        }
+    }
+
+    /// Regression N4: when Reply arrives in batch 1 BEFORE Durable arrives in batch 2, the editor
+    /// MUST NOT snap back to old v1 text; once batch 2 Durable(v2) arrives, buffer & approval sync
+    /// cleanly to v2.
+    #[test]
+    fn n4_split_batch_save_reply_before_durable_never_snaps_editor_back_to_v1() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.session.transport.set_split_reply_and_events(true);
+        let ob_id = OutboxId::from("ob_harbor_vendor_2");
+        let appr_id = ApprovalId::from("ap_send_vendor");
+
+        app.set_outbox_draft(ob_id.clone(), "我修改后的 v2 正式稿".to_owned());
+        app.save_outbox_edit(ob_id.clone());
+
+        // Batch 1 delivered Reply ONLY; Durable v2 is still held in batch 2.
+        assert_eq!(app.session.store.outbox[&ob_id].draft_version, 1);
+        assert!(app.session.transport.held_event_count() >= 1);
+        // Editor MUST keep my v2 text (NOT snap back to old v1!) and block approval until synced.
+        assert_eq!(app.outbox_draft_text(&ob_id), "我修改后的 v2 正式稿");
+        assert!(!app.can_approve_outbox(&ob_id));
+
+        // Batch 2 arrives with Durable v2 -> editor and viewed approval snapshot sync to v2.
+        flush_split_events(&mut app);
+        assert_eq!(app.session.store.outbox[&ob_id].draft_version, 2);
+        assert_eq!(app.outbox_rendered_version(&ob_id), Some(2));
+        assert_eq!(app.outbox_draft_text(&ob_id), "我修改后的 v2 正式稿");
+        assert!(!app.outbox_has_unsaved_edits(&ob_id));
+        assert!(!app.outbox_is_stale(&ob_id));
+        assert_eq!(app.approval_rendered_version(&appr_id), Some(2));
+        assert!(app.can_approve_outbox(&ob_id));
+    }
+
+    /// Regression N2 (both combined & split modes): when the conflict banner displays v2 and a
+    /// Durable v3 arrives before the user clicks confirm, confirmation MUST refuse to acknowledge
+    /// v3, refresh the banner to v3, and keep approval blocked until the user confirms v3!
+    #[test]
+    fn n2_conflict_banner_v2_confirm_refuses_to_ack_v3_and_refreshes_banner() {
+        for split in [false, true] {
+            let mut app = DesktopAppState::new_connected_demo();
+            app.session.transport.set_split_reply_and_events(split);
+            let ob_id = OutboxId::from("ob_harbor_vendor_2");
+            let appr_id = ApprovalId::from("ap_send_vendor");
+
+            // External edit v1 -> v2 (without pushing Durable), user clicks approve v1 -> Conflict v2 banner.
+            app.simulate_stale_conflict_on_outbox(&ob_id);
+            app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(1));
+            flush_split_events(&mut app);
+            assert_eq!(
+                app.conflict_notice.as_ref().map(|c| c.server_version),
+                Some(2)
+            );
+            assert_eq!(app.approval_banner_version(&appr_id), Some(2));
+
+            // Before user clicks confirm, another external edit v2 -> v3 Durable arrives!
+            let v3_frames = app
+                .session
+                .transport
+                .hub
+                .simulate_external_outbox_edit(&ob_id, "外部再次修改 v3 正文（我尚未看过）");
+            app.session.transport.push_server_frames(v3_frames);
+            app.poll_events();
+            assert_eq!(app.session.store.approvals[&appr_id].draft_version, 3);
+
+            // User clicks confirm on the v2 banner -> MUST NOT confirm v3; refreshes banner to v3!
+            assert!(!app.acknowledge_approval_version(&appr_id, 2));
+            assert_eq!(app.approval_rendered_version(&appr_id), Some(1));
+            assert!(app.approval_is_stale(&appr_id));
+            assert_eq!(
+                app.conflict_notice.as_ref().map(|c| c.server_version),
+                Some(3)
+            );
+            assert_eq!(
+                app.conflict_notice.as_ref().map(|c| c.server_text.as_str()),
+                Some("外部再次修改 v3 正文（我尚未看过）")
+            );
+
+            // Only after viewing the refreshed v3 banner and confirming v3 is approval unblocked.
+            assert!(app.acknowledge_approval_version(&appr_id, 3));
+            assert_eq!(app.approval_rendered_version(&appr_id), Some(3));
+            assert!(app.conflict_notice.is_none());
+            assert!(!app.approval_is_stale(&appr_id));
+
+            // Now approve v3 and assert split-batch window invariants BEFORE Durable arrives!
+            app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(3));
+            if split {
+                assert!(app.session.transport.held_event_count() >= 1);
+                assert_eq!(
+                    app.session.store.approvals[&appr_id].status,
+                    ApprovalStatus::Pending
+                );
+                assert!(app.is_approval_in_flight(&appr_id));
+                assert!(app.is_approval_busy(&appr_id));
+                assert!(!app.can_approve_outbox(&ob_id));
+            }
+            flush_split_events(&mut app);
+            assert_eq!(
+                app.session.store.approvals[&appr_id].status,
+                ApprovalStatus::Approved
+            );
+            assert!(!app.is_approval_busy(&appr_id));
+        }
+    }
+
+    /// Regression N2 + Round 3 #8 (both combined & split modes): on the non-conflict STALE banner
+    /// path (Durable v2 arrives -> banner shows v2 -> Durable v3 arrives before user clicks confirm),
+    /// confirming via either `acknowledge_approval_latest` or the rendered banner version MUST refuse
+    /// to confirm v3, keep approval stale/blocked, and refresh the banner to v3!
+    #[test]
+    fn n2_stale_banner_path_v2_confirm_refuses_to_ack_v3_and_refreshes_banner() {
+        for split in [false, true] {
+            let mut app = DesktopAppState::new_connected_demo();
+            app.session.transport.set_split_reply_and_events(split);
+            let ob_id = OutboxId::from("ob_harbor_vendor_2");
+            let appr_id = ApprovalId::from("ap_send_vendor");
+
+            // External Durable v2 arrives directly (NO ConflictNotice — pure stale-banner path!).
+            let v2_frames = app
+                .session
+                .transport
+                .hub
+                .simulate_external_outbox_edit(&ob_id, "外部更新 v2（过期横幅路径）");
+            app.session.transport.push_server_frames(v2_frames);
+            app.poll_events();
+            assert!(app.conflict_notice.is_none());
+            assert!(app.approval_is_stale(&appr_id));
+            assert_eq!(app.approval_rendered_version(&appr_id), Some(1));
+            assert_eq!(app.approval_banner_version(&appr_id), Some(2));
+            let rendered_v2 = app
+                .approval_banner_version(&appr_id)
+                .expect("banner pinned at v2");
+
+            // Before user clicks confirm, external Durable v3 arrives!
+            let v3_frames = app
+                .session
+                .transport
+                .hub
+                .simulate_external_outbox_edit(&ob_id, "外部更新 v3（用户未看过）");
+            app.session.transport.push_server_frames(v3_frames);
+            app.poll_events();
+            assert_eq!(app.session.store.approvals[&appr_id].draft_version, 3);
+            // Pinned banner MUST STILL report v2 (NOT silently jump to v3!).
+            assert_eq!(app.approval_banner_version(&appr_id), Some(2));
+
+            // Clicking confirm with either the rendered v2 OR `acknowledge_approval_latest` MUST fail!
+            assert!(!app.acknowledge_approval_version(&appr_id, rendered_v2));
+            assert_eq!(app.approval_rendered_version(&appr_id), Some(1));
+            assert!(app.approval_is_stale(&appr_id));
+            assert_eq!(app.approval_banner_version(&appr_id), Some(3));
+
+            // Confirming the refreshed v3 banner succeeds and unblocks approval.
+            assert!(app.acknowledge_approval_latest(&appr_id));
+            assert_eq!(app.approval_rendered_version(&appr_id), Some(3));
+            assert!(!app.approval_is_stale(&appr_id));
+            assert!(app.approval_banner_version(&appr_id).is_none());
+        }
+    }
+
+    /// Regression N3a & N3b (both combined & split modes):
+    /// - N3a: retry is disabled when buffer has unsaved edits or is stale; sends `draft_version`.
+    /// - N3b: FakeHub rejects retry when `draft_version` is missing (`None`), stale, or when the
+    ///   current draft version is NOT approved.
+    #[test]
+    fn n3_retry_checks_buffer_sends_draft_version_and_hub_enforces_approved_current_version() {
+        for split in [false, true] {
+            let mut app = DesktopAppState::new_connected_demo();
+            app.session.transport.set_split_reply_and_events(split);
+            let ob_id = OutboxId::from("ob_harbor_auth_3");
+
+            // Initially ob_harbor_auth_3 is AwaitingAuth at approved v1 -> retryable.
+            assert!(app.can_retry_outbox(&ob_id));
+
+            // N3a-1: unsaved local edit disables retry and refuses to send old v1!
+            app.set_outbox_draft(ob_id.clone(), "我改了字但还没保存".to_owned());
+            assert!(!app.can_retry_outbox(&ob_id));
+            assert!(!app.retry_outbox(ob_id.clone()));
+            assert_eq!(
+                app.session.transport.hub.outbox[&ob_id].status,
+                OutboxStatus::AwaitingAuth
+            );
+
+            // Revert unsaved edit -> retryable again.
+            app.sync_outbox_to_latest(&ob_id);
+            assert!(app.can_retry_outbox(&ob_id));
+
+            // N3b-1: FakeHub rejects old client omitting draft_version (`None`).
+            let no_ver =
+                app.session
+                    .transport
+                    .hub
+                    .handle_frame(ut_protocol::api::ClientFrame::Write {
+                        id: 901,
+                        client_op_id: ClientOpId::from("op-n3-no-ver"),
+                        command: Command::OutboxRetry {
+                            outbox: ob_id.clone(),
+                            draft_version: None,
+                        },
+                    });
+            assert!(matches!(
+                &no_ver[0],
+                ut_protocol::api::HubFrame::Reply { reply, .. }
+                if matches!(
+                    reply.as_ref(),
+                    ut_protocol::api::Reply::Error(ut_protocol::api::ApiError {
+                        code: ErrorCode::BadRequest,
+                        ..
+                    })
+                )
+            ));
+
+            // N3a-2: external edit bumps server to v2 (approval now Pending, unapproved!) -> stale.
+            let v2_frames = app
+                .session
+                .transport
+                .hub
+                .simulate_external_outbox_edit(&ob_id, "外部更新 v2 未获批");
+            // Simulate a server card whose status is Failed at v2 while approval is Pending v2.
+            if let Some(ob) = app.session.transport.hub.outbox.get_mut(&ob_id) {
+                ob.status = OutboxStatus::Failed;
+            }
+            if let Some(appr) = app
+                .session
+                .transport
+                .hub
+                .approvals
+                .get_mut(&ApprovalId::from("ap_send_auth"))
+            {
+                appr.status = ApprovalStatus::Pending;
+            }
+            app.session.transport.push_server_frames(v2_frames);
+            app.poll_events();
+
+            assert!(app.outbox_is_stale(&ob_id));
+            assert!(!app.can_retry_outbox(&ob_id));
+            assert!(!app.retry_outbox(ob_id.clone()));
+
+            // N3b-2: even if a client directly sends OutboxRetry with draft_version=Some(2),
+            // FakeHub MUST reject because v2 is NOT approved!
+            let unapproved_retry =
+                app.session
+                    .transport
+                    .hub
+                    .handle_frame(ut_protocol::api::ClientFrame::Write {
+                        id: 902,
+                        client_op_id: ClientOpId::from("op-n3-unapproved"),
+                        command: Command::OutboxRetry {
+                            outbox: ob_id.clone(),
+                            draft_version: Some(2),
+                        },
+                    });
+            assert!(matches!(
+                &unapproved_retry[0],
+                ut_protocol::api::HubFrame::Reply { reply, .. }
+                if matches!(
+                    reply.as_ref(),
+                    ut_protocol::api::Reply::Error(ut_protocol::api::ApiError {
+                        code: ErrorCode::Conflict,
+                        ..
+                    })
+                )
+            ));
+
+            // Now approve v2 properly, fail delivery once, and retry v2 -> succeeds cleanly!
+            let approve_v2 =
+                app.session
+                    .transport
+                    .hub
+                    .handle_frame(ut_protocol::api::ClientFrame::Write {
+                        id: 903,
+                        client_op_id: ClientOpId::from("op-n3-approve-v2"),
+                        command: Command::ApprovalDecide {
+                            approval: ApprovalId::from("ap_send_auth"),
+                            draft_version: 2,
+                            decision: Decision::Approve { text: None },
+                        },
+                    });
+            app.session.transport.push_server_frames(approve_v2);
+            app.session.transport.hub.set_outbox_delivery_outcome(
+                ob_id.clone(),
+                crate::fake_hub::OutboxDeliveryOutcome::Failed("临时故障".to_owned()),
+            );
+            let s1 = app.session.transport.hub.step_outbox_delivery(&ob_id);
+            let s2 = app.session.transport.hub.step_outbox_delivery(&ob_id);
+            app.session.transport.push_server_frames(s1);
+            app.session.transport.push_server_frames(s2);
+            app.poll_events();
+            app.sync_outbox_to_latest(&ob_id);
+
+            assert!(app.can_retry_outbox(&ob_id));
+            assert!(app.retry_outbox(ob_id.clone()));
+            if split {
+                // Split-batch window: Reply arrived before Durable -> store still shows Failed,
+                // retry stays busy/in-flight (AckedWaitingStream) and blocks duplicate clicks!
+                assert!(app.session.transport.held_event_count() >= 1);
+                assert_eq!(
+                    app.session.store.outbox[&ob_id].status,
+                    OutboxStatus::Failed
+                );
+                assert!(app.is_outbox_retry_in_flight(&ob_id));
+                assert!(app.is_outbox_retry_busy(&ob_id));
+                assert!(!app.can_retry_outbox(&ob_id));
+                assert!(!app.retry_outbox(ob_id.clone()));
+            }
+            flush_split_events(&mut app);
+            assert_eq!(
+                app.session.transport.hub.outbox[&ob_id].status,
+                OutboxStatus::Approved
+            );
+            assert_eq!(
+                app.session.store.outbox[&ob_id].status,
+                OutboxStatus::Approved
+            );
+            assert!(!app.is_outbox_retry_busy(&ob_id));
+        }
+    }
+
+    /// Regression N8 (both combined & split modes):
+    /// 1. In-flight approval counts as busy (blocks duplicate clicks).
+    /// 2. Conflict on an already-decided approval is reported as "已在别处处理" (not version drift).
+    /// 3. Online ApprovalDecide ALSO carries a deadline; if sent once, reply lost, and expired,
+    ///    it marks "结果不明", never resends, and never claims "未发出".
+    #[test]
+    fn n8_in_flight_approval_busy_already_decided_distinction_and_sent_once_expiry_unknown() {
+        for split in [false, true] {
+            let mut app = DesktopAppState::new_connected_demo();
+            app.session.transport.set_split_reply_and_events(split);
+            let appr_id = ApprovalId::from("ap_send_vendor");
+            let ob_id = OutboxId::from("ob_harbor_vendor_2");
+
+            // 1. In-flight approval marks busy and rejects duplicate click.
+            app.session.transport.set_deferred(true);
+            app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(1));
+            assert!(app.is_approval_in_flight(&appr_id));
+            assert!(app.is_approval_busy(&appr_id));
+            assert!(!app.can_approve_outbox(&ob_id));
+            assert_eq!(app.session.transport.pending_outbound_count(), 1);
+
+            // Second click while in flight is ignored (no second outbound frame!).
+            app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(1));
+            assert_eq!(app.session.transport.pending_outbound_count(), 1);
+
+            // 2. While in flight, someone else decides the card on Feishu -> our reply gets
+            //    Conflict with status=Approved -> reported as "已在别处处理" (no ConflictNotice!).
+            let _ = app
+                .session
+                .transport
+                .hub
+                .handle_frame(ut_protocol::api::ClientFrame::Write {
+                    id: 950,
+                    client_op_id: ClientOpId::from("op-other-device"),
+                    command: Command::ApprovalDecide {
+                        approval: appr_id.clone(),
+                        draft_version: 1,
+                        decision: Decision::Approve { text: None },
+                    },
+                });
+            assert_eq!(app.session.transport.deliver_all(), 1);
+            app.poll_events();
+            if split {
+                // Split-batch window: Conflict reply already arrived before any trailing events,
+                // so "已在别处处理" is immediately surfaced with no ConflictNotice!
+                assert!(app.conflict_notice.is_none());
+                assert!(
+                    app.notice
+                        .as_deref()
+                        .is_some_and(|n| n.contains("已在别处处理"))
+                );
+            }
+            flush_split_events(&mut app);
+            assert!(app.conflict_notice.is_none());
+            assert!(
+                app.notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("已在别处处理"))
+            );
+
+            // 2b. Verify a successful approval in split-batch mode stays busy during the window
+            //     between batch-1 Reply and batch-2 Durable, blocking duplicate clicks.
+            let ask_id = ApprovalId::from("ap_ask_shift");
+            app.session.transport.set_deferred(false);
+            app.decide_approval(
+                ask_id.clone(),
+                Decision::Reply {
+                    text: "按起算日".to_owned(),
+                },
+                Some(1),
+            );
+            if split {
+                assert!(app.session.transport.held_event_count() >= 1);
+                assert_eq!(
+                    app.session.store.approvals[&ask_id].status,
+                    ApprovalStatus::Pending
+                );
+                assert!(app.is_approval_in_flight(&ask_id));
+                assert!(app.is_approval_busy(&ask_id));
+                // Duplicate click during window is rejected!
+                app.decide_approval(
+                    ask_id.clone(),
+                    Decision::Reply {
+                        text: "重复点击".to_owned(),
+                    },
+                    Some(1),
+                );
+                assert!(
+                    app.notice
+                        .as_deref()
+                        .is_some_and(|n| n.contains("请勿重复点击"))
+                );
+            }
+            flush_split_events(&mut app);
+            assert_eq!(
+                app.session.store.approvals[&ask_id].status,
+                ApprovalStatus::Approved
+            );
+            assert!(!app.is_approval_busy(&ask_id));
+
+            // 3. Online ApprovalDecide ALSO carries a deadline -> sent once, disconnect loses reply,
+            //    TTL expires -> marked "结果不明" and NOT resent on reconnect.
+            let appr2 = ApprovalId::from("ap_send_team");
+            let ob2 = OutboxId::from("ob_harbor_team_1");
+            app.offline_approval_ttl_ms = 5_000;
+            app.session.transport.set_deferred(true);
+            app.decide_approval(appr2.clone(), Decision::Approve { text: None }, Some(1));
+            assert!(app.is_approval_in_flight(&appr2));
+            // Verify online write carries an explicit expires_at deadline.
+            let queued = app
+                .session
+                .write_queue
+                .entries()
+                .iter()
+                .find(|e| {
+                    matches!(
+                        &e.command,
+                        Command::ApprovalDecide { approval, .. } if approval == &appr2
+                    )
+                })
+                .expect("queued approval");
+            assert!(queued.expires_at.is_some());
+            assert!(queued.sent_once);
+
+            // Simulate socket drop before reply returns, then deadline passes before reconnect.
+            app.session.on_disconnected("socket dropped mid-flight");
+            app.session
+                .expire_stale_writes(now_ms() + app.offline_approval_ttl_ms + 1_000);
+            app.poll_events();
+            assert!(app.is_approval_outcome_unknown(&appr2));
+            assert!(
+                app.notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("结果不明") && !n.contains("未自动发出"))
+            );
+            // Reconnect must NOT resend the expired sent-once approval.
+            app.session.transport.set_deferred(false);
+            let _ = app.session.connect_and_bootstrap();
+            app.poll_events();
+            flush_split_events(&mut app);
+            assert_eq!(
+                app.session.transport.hub.outbox[&ob2].status,
+                OutboxStatus::QueuedUnsent
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_conflict_reply_surfaces_conflict_notice_asynchronously() {
+        for split in [false, true] {
+            let mut app = DesktopAppState::new_connected_demo();
+            app.session.transport.set_split_reply_and_events(split);
+            let ob_id = OutboxId::from("ob_harbor_vendor_2");
+            let appr_id = ApprovalId::from("ap_send_vendor");
+            app.simulate_stale_conflict_on_outbox(&ob_id);
+
+            app.session.transport.set_deferred(true);
+            app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(1));
+            assert!(app.conflict_notice.is_none());
+
+            app.session.transport.deliver_all();
+            assert!(app.poll_events());
+            flush_split_events(&mut app);
+            assert!(
+                app.conflict_notice
+                    .as_ref()
+                    .is_some_and(|c| c.approval_id == appr_id && c.server_version == 2)
+            );
+        }
+    }
+
+    #[test]
+    fn offline_approval_queues_with_ttl_and_expires_instead_of_auto_sending_after_deadline() {
+        for split in [false, true] {
+            let mut app = DesktopAppState::new_connected_demo();
+            app.session.transport.set_split_reply_and_events(split);
+            let appr_id = ApprovalId::from("ap_send_vendor");
+            let ob_id = OutboxId::from("ob_harbor_vendor_2");
+            app.offline_approval_ttl_ms = 5_000;
+
+            app.session.on_disconnected("offline");
+            app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(1));
+            assert!(app.is_approval_queued_offline(&appr_id));
+            assert!(
+                app.notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("待联网后发出"))
+            );
+
+            // Expire past TTL before reconnect: must fail locally and NOT approve on reconnect.
+            app.session
+                .expire_stale_writes(now_ms() + app.offline_approval_ttl_ms + 1_000);
+            assert!(!app.is_approval_queued_offline(&appr_id));
+            let _ = app.session.connect_and_bootstrap();
+            app.poll_events();
+            flush_split_events(&mut app);
+            assert_eq!(
+                app.session.transport.hub.outbox[&ob_id].status,
+                OutboxStatus::QueuedUnsent
+            );
+        }
+    }
+
+    /// Regression Round 3 #3: `retry_outbox` MUST carry a deadline (`expires_at`), mark in-flight
+    /// busy (blocking double clicks), queue offline with "待联网后发出", and not resend after TTL.
+    #[test]
+    fn retry_outbox_enforces_deadline_in_flight_busy_and_offline_queue_r3_3() {
+        for split in [false, true] {
+            // 1. Offline click retry: queues with deadline + "待联网后发出", blocks second click,
+            //    and does NOT resend once expired before reconnect.
+            let mut app = DesktopAppState::new_connected_demo();
+            app.session.transport.set_split_reply_and_events(split);
+            let ob_id = OutboxId::from("ob_harbor_auth_3");
+            app.offline_approval_ttl_ms = 5_000;
+
+            app.session.on_disconnected("offline");
+            assert!(app.retry_outbox(ob_id.clone()));
+            assert!(app.is_outbox_retry_queued_offline(&ob_id));
+            assert!(app.is_outbox_retry_busy(&ob_id));
+            assert!(!app.can_retry_outbox(&ob_id));
+            assert!(
+                app.notice
+                    .as_deref()
+                    .is_some_and(|n| n.contains("待联网后发出"))
+            );
+            // Second click while queued offline is rejected.
+            assert!(!app.retry_outbox(ob_id.clone()));
+            let queued = app
+                .session
+                .write_queue
+                .entries()
+                .iter()
+                .find(|e| matches!(&e.command, Command::OutboxRetry { outbox, .. } if outbox == &ob_id))
+                .expect("queued retry");
+            assert!(queued.expires_at.is_some());
+
+            // Expire before reconnect -> must NOT send on reconnect.
+            app.session
+                .expire_stale_writes(now_ms() + app.offline_approval_ttl_ms + 1_000);
+            app.poll_events();
+            assert!(!app.is_outbox_retry_queued_offline(&ob_id));
+            let _ = app.session.connect_and_bootstrap();
+            app.poll_events();
+            flush_split_events(&mut app);
+            assert_eq!(
+                app.session.transport.hub.outbox[&ob_id].status,
+                OutboxStatus::AwaitingAuth
+            );
+
+            // 2. Online double-click while in flight (deferred): only 1 outbound frame emitted,
+            //    button disabled while in flight, deadline attached.
+            let mut app2 = DesktopAppState::new_connected_demo();
+            app2.session.transport.set_split_reply_and_events(split);
+            app2.session.transport.set_deferred(true);
+            assert!(app2.retry_outbox(ob_id.clone()));
+            assert!(app2.is_outbox_retry_in_flight(&ob_id));
+            assert!(app2.is_outbox_retry_busy(&ob_id));
+            assert!(!app2.can_retry_outbox(&ob_id));
+            assert_eq!(app2.session.transport.pending_outbound_count(), 1);
+
+            // Second click ignored while in flight!
+            assert!(!app2.retry_outbox(ob_id.clone()));
+            assert_eq!(app2.session.transport.pending_outbound_count(), 1);
+
+            // Deliver reply -> succeeds cleanly.
+            assert_eq!(app2.session.transport.deliver_all(), 1);
+            app2.poll_events();
+            flush_split_events(&mut app2);
+            assert_eq!(
+                app2.session.store.outbox[&ob_id].status,
+                OutboxStatus::Approved
+            );
+            assert!(!app2.is_outbox_retry_busy(&ob_id));
+        }
+    }
+
+    /// Regression Round 3 #5: a late `Conflict` reply carrying an older `latest` version (v2)
+    /// MUST NEVER overwrite a store already holding v3 (for SaveOutboxEdit, RetryOutbox, and DecideApproval).
+    #[test]
+    fn conflict_reply_with_older_latest_never_regresses_store_r3_5() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let ob_id = OutboxId::from("ob_harbor_vendor_2");
+        let appr_id = ApprovalId::from("ap_send_vendor");
+
+        // Bump hub to v2 (capture v2 snapshot), then bump hub to v3 and sync v3 to client store.
+        let _ = app
+            .session
+            .transport
+            .hub
+            .simulate_external_outbox_edit(&ob_id, "v2 正文");
+        let ob_v2 = app.session.transport.hub.outbox[&ob_id].clone();
+        let appr_v2 = app.session.transport.hub.approvals[&appr_id].clone();
+        let v3_frames = app
+            .session
+            .transport
+            .hub
+            .simulate_external_outbox_edit(&ob_id, "v3 最新正文");
+        app.session.transport.push_server_frames(v3_frames);
+        app.poll_events();
+        assert_eq!(app.session.store.outbox[&ob_id].draft_version, 3);
+        assert_eq!(app.session.store.approvals[&appr_id].draft_version, 3);
+
+        // 1. Late SaveOutboxEdit Conflict carrying v2 must keep store at v3.
+        let op1 = ClientOpId::from("op-r3-5-save");
+        app.pending_actions.insert(
+            op1.clone(),
+            PendingWriteAction::SaveOutboxEdit {
+                outbox_id: ob_id.clone(),
+                base_version: 1,
+                submitted_text: "old".to_owned(),
+            },
+        );
+        app.handle_write_outcome(WriteOutcome::Failed {
+            op_id: op1,
+            command: Command::OutboxEdit {
+                outbox: ob_id.clone(),
+                draft_version: 1,
+                text: "old".to_owned(),
+            },
+            error: Box::new(ut_protocol::api::ApiError {
+                code: ErrorCode::Conflict,
+                message: "stale".to_owned(),
+                latest: Some(EntityView::Outbox(ob_v2.clone())),
+            }),
+        });
+        assert_eq!(app.session.store.outbox[&ob_id].draft_version, 3);
+        assert_eq!(app.session.store.outbox[&ob_id].text, "v3 最新正文");
+
+        // 2. Late RetryOutbox Conflict carrying v2 must keep store at v3.
+        let op2 = ClientOpId::from("op-r3-5-retry");
+        app.pending_actions.insert(
+            op2.clone(),
+            PendingWriteAction::RetryOutbox {
+                outbox_id: ob_id.clone(),
+            },
+        );
+        app.handle_write_outcome(WriteOutcome::Failed {
+            op_id: op2,
+            command: Command::OutboxRetry {
+                outbox: ob_id.clone(),
+                draft_version: Some(1),
+            },
+            error: Box::new(ut_protocol::api::ApiError {
+                code: ErrorCode::Conflict,
+                message: "stale".to_owned(),
+                latest: Some(EntityView::Outbox(ob_v2)),
+            }),
+        });
+        assert_eq!(app.session.store.outbox[&ob_id].draft_version, 3);
+        assert_eq!(app.session.store.outbox[&ob_id].text, "v3 最新正文");
+
+        // 3. Late DecideApproval Conflict carrying v2 must keep store & conflict_notice at v3!
+        let op3 = ClientOpId::from("op-r3-5-appr");
+        app.pending_actions.insert(
+            op3.clone(),
+            PendingWriteAction::DecideApproval {
+                approval_id: appr_id.clone(),
+                is_send_approve: true,
+            },
+        );
+        app.handle_write_outcome(WriteOutcome::Failed {
+            op_id: op3,
+            command: Command::ApprovalDecide {
+                approval: appr_id.clone(),
+                draft_version: 1,
+                decision: Decision::Approve { text: None },
+            },
+            error: Box::new(ut_protocol::api::ApiError {
+                code: ErrorCode::Conflict,
+                message: "stale".to_owned(),
+                latest: Some(EntityView::Approval(appr_v2)),
+            }),
+        });
+        assert_eq!(app.session.store.approvals[&appr_id].draft_version, 3);
+        assert_eq!(
+            app.conflict_notice.as_ref().map(|c| c.server_version),
+            Some(3)
+        );
+    }
+
+    /// Regression Round 3 #6: `OutcomeUnknown` and `Failed` entries MUST clear via:
+    /// (a) UI `dismiss_failed_write`, (b) user acting again, and (c) entity reaching terminal state.
+    #[test]
+    fn failed_and_unknown_queue_entries_clear_on_terminal_entity_reaction_or_dismiss_r3_6() {
+        // (a) Dismiss clears OutcomeUnknown cleanly.
+        let mut app = DesktopAppState::new_connected_demo();
+        let appr_id = ApprovalId::from("ap_send_team");
+        app.offline_approval_ttl_ms = 5_000;
+        app.session.transport.set_deferred(true);
+        app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(1));
+        app.session.on_disconnected("drop");
+        app.session
+            .expire_stale_writes(now_ms() + app.offline_approval_ttl_ms + 1_000);
+        app.poll_events();
+        let (op_id, is_unknown, _) = app
+            .failed_or_unknown_write_for_approval(&appr_id)
+            .expect("unknown entry visible to UI");
+        assert!(is_unknown);
+        assert!(app.dismiss_failed_write(&op_id));
+        assert!(app.failed_or_unknown_write_for_approval(&appr_id).is_none());
+
+        // (b) Acting again clears prior OutcomeUnknown entry automatically.
+        app.session.transport.set_deferred(false);
+        let _ = app.session.connect_and_bootstrap();
+        app.session.transport.set_deferred(true);
+        app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(1));
+        app.session.on_disconnected("drop2");
+        app.session
+            .expire_stale_writes(now_ms() + app.offline_approval_ttl_ms + 1_000);
+        app.poll_events();
+        assert!(app.is_approval_outcome_unknown(&appr_id));
+        app.session.transport.set_deferred(false);
+        let _ = app.session.connect_and_bootstrap();
+        app.decide_approval(
+            appr_id.clone(),
+            Decision::Reject {
+                reason: Some("改期".to_owned()),
+            },
+            Some(1),
+        );
+        assert!(!app.is_approval_outcome_unknown(&appr_id));
+        assert!(app.failed_or_unknown_write_for_approval(&appr_id).is_none());
+
+        // (c) Entity reaching terminal state via Durable clears OutcomeUnknown automatically.
+        let appr2 = ApprovalId::from("ap_send_vendor");
+        app.session.transport.set_deferred(true);
+        app.decide_approval(appr2.clone(), Decision::Approve { text: None }, Some(1));
+        app.session.on_disconnected("drop3");
+        app.session
+            .expire_stale_writes(now_ms() + app.offline_approval_ttl_ms + 1_000);
+        app.poll_events();
+        assert!(app.is_approval_outcome_unknown(&appr2));
+        app.session.transport.set_deferred(false);
+        let _ = app.session.connect_and_bootstrap();
+        // Someone else approves appr2 -> Durable pushes Approved -> OutcomeUnknown cleared!
+        let frames = app
+            .session
+            .transport
+            .hub
+            .handle_frame(ut_protocol::api::ClientFrame::Write {
+                id: 999,
+                client_op_id: ClientOpId::from("op-other-clears-unknown"),
+                command: Command::ApprovalDecide {
+                    approval: appr2.clone(),
+                    draft_version: 1,
+                    decision: Decision::Approve { text: None },
+                },
+            });
+        app.session.transport.push_server_frames(frames);
+        app.poll_events();
+        assert!(!app.is_approval_outcome_unknown(&appr2));
+        assert!(app.failed_or_unknown_write_for_approval(&appr2).is_none());
+    }
+
+    /// Regression Round 4 #7: a `Conflict` reply carrying the SAME `draft_version` with an older
+    /// lifecycle status MUST NOT overwrite a newer status already in `store` (e.g. `Sent` vs
+    /// `QueuedUnsent`, `Sending` vs `Approved`, `Approved` vs `Pending`), while a strictly newer
+    /// status on the same version (e.g. `Pending` -> `Approved`) IS applied.
+    #[test]
+    fn conflict_reply_same_version_older_status_never_regresses_store_r4_7() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let ob_id = OutboxId::from("ob_harbor_vendor_2");
+        let appr_id = ApprovalId::from("ap_send_vendor");
+
+        // 1. Outbox is at v1, status = Sent (attempts = 1); late Conflict carries v1 QueuedUnsent.
+        let mut ob_sent = app.session.store.outbox[&ob_id].clone();
+        ob_sent.draft_version = 1;
+        ob_sent.status = OutboxStatus::Sent;
+        ob_sent.attempts = 1;
+        app.session
+            .store
+            .outbox
+            .insert(ob_id.clone(), ob_sent.clone());
+
+        let mut ob_stale_same_v = ob_sent.clone();
+        ob_stale_same_v.status = OutboxStatus::QueuedUnsent;
+        ob_stale_same_v.attempts = 0;
+
+        let op1 = ClientOpId::from("op-r4-7-ob-edit");
+        app.pending_actions.insert(
+            op1.clone(),
+            PendingWriteAction::SaveOutboxEdit {
+                outbox_id: ob_id.clone(),
+                base_version: 1,
+                submitted_text: "edit".to_owned(),
+            },
+        );
+        app.handle_write_outcome(WriteOutcome::Failed {
+            op_id: op1,
+            command: Command::OutboxEdit {
+                outbox: ob_id.clone(),
+                draft_version: 1,
+                text: "edit".to_owned(),
+            },
+            error: Box::new(ut_protocol::api::ApiError {
+                code: ErrorCode::Conflict,
+                message: "stale".to_owned(),
+                latest: Some(EntityView::Outbox(ob_stale_same_v.clone())),
+            }),
+        });
+        assert_eq!(app.session.store.outbox[&ob_id].status, OutboxStatus::Sent);
+
+        // Same for RetryOutbox conflict: must not regress Sending (attempts=1) back to Approved.
+        let mut ob_sending = ob_sent.clone();
+        ob_sending.status = OutboxStatus::Sending;
+        ob_sending.attempts = 1;
+        app.session
+            .store
+            .outbox
+            .insert(ob_id.clone(), ob_sending.clone());
+        let mut ob_approved = ob_sent.clone();
+        ob_approved.status = OutboxStatus::Approved;
+        ob_approved.attempts = 0;
+        let op2 = ClientOpId::from("op-r4-7-ob-retry");
+        app.pending_actions.insert(
+            op2.clone(),
+            PendingWriteAction::RetryOutbox {
+                outbox_id: ob_id.clone(),
+            },
+        );
+        app.handle_write_outcome(WriteOutcome::Failed {
+            op_id: op2,
+            command: Command::OutboxRetry {
+                outbox: ob_id.clone(),
+                draft_version: Some(1),
+            },
+            error: Box::new(ut_protocol::api::ApiError {
+                code: ErrorCode::Conflict,
+                message: "stale".to_owned(),
+                latest: Some(EntityView::Outbox(ob_approved)),
+            }),
+        });
+        assert_eq!(
+            app.session.store.outbox[&ob_id].status,
+            OutboxStatus::Sending
+        );
+
+        // Newer status on the same version (Sending -> Sent) DOES advance store.
+        let op2b = ClientOpId::from("op-r4-7-ob-advance");
+        app.pending_actions.insert(
+            op2b.clone(),
+            PendingWriteAction::RetryOutbox {
+                outbox_id: ob_id.clone(),
+            },
+        );
+        app.handle_write_outcome(WriteOutcome::Failed {
+            op_id: op2b,
+            command: Command::OutboxRetry {
+                outbox: ob_id.clone(),
+                draft_version: Some(1),
+            },
+            error: Box::new(ut_protocol::api::ApiError {
+                code: ErrorCode::Conflict,
+                message: "already sent".to_owned(),
+                latest: Some(EntityView::Outbox(ob_sent)),
+            }),
+        });
+        assert_eq!(app.session.store.outbox[&ob_id].status, OutboxStatus::Sent);
+
+        // 2. Approval is at v1 Approved; late Conflict carrying v1 Pending must NOT regress it.
+        let mut appr_approved = app.session.store.approvals[&appr_id].clone();
+        appr_approved.draft_version = 1;
+        appr_approved.status = ApprovalStatus::Approved;
+        app.session
+            .store
+            .approvals
+            .insert(appr_id.clone(), appr_approved.clone());
+        let mut appr_pending = appr_approved.clone();
+        appr_pending.status = ApprovalStatus::Pending;
+
+        let op3 = ClientOpId::from("op-r4-7-appr-regress");
+        app.pending_actions.insert(
+            op3.clone(),
+            PendingWriteAction::DecideApproval {
+                approval_id: appr_id.clone(),
+                is_send_approve: true,
+            },
+        );
+        app.handle_write_outcome(WriteOutcome::Failed {
+            op_id: op3,
+            command: Command::ApprovalDecide {
+                approval: appr_id.clone(),
+                draft_version: 1,
+                decision: Decision::Approve { text: None },
+            },
+            error: Box::new(ut_protocol::api::ApiError {
+                code: ErrorCode::Conflict,
+                message: "stale".to_owned(),
+                latest: Some(EntityView::Approval(appr_pending)),
+            }),
+        });
+        assert_eq!(
+            app.session.store.approvals[&appr_id].status,
+            ApprovalStatus::Approved
+        );
+
+        // Conversely, store Pending + Conflict v1 Approved DOES advance store to Approved!
+        let mut appr_pending2 = appr_approved.clone();
+        appr_pending2.status = ApprovalStatus::Pending;
+        app.session
+            .store
+            .approvals
+            .insert(appr_id.clone(), appr_pending2);
+        let op4 = ClientOpId::from("op-r4-7-appr-advance");
+        app.pending_actions.insert(
+            op4.clone(),
+            PendingWriteAction::DecideApproval {
+                approval_id: appr_id.clone(),
+                is_send_approve: true,
+            },
+        );
+        app.handle_write_outcome(WriteOutcome::Failed {
+            op_id: op4,
+            command: Command::ApprovalDecide {
+                approval: appr_id.clone(),
+                draft_version: 1,
+                decision: Decision::Approve { text: None },
+            },
+            error: Box::new(ut_protocol::api::ApiError {
+                code: ErrorCode::Conflict,
+                message: "already approved".to_owned(),
+                latest: Some(EntityView::Approval(appr_approved)),
+            }),
+        });
+        assert_eq!(
+            app.session.store.approvals[&appr_id].status,
+            ApprovalStatus::Approved
+        );
     }
 }

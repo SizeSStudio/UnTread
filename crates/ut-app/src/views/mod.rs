@@ -2,5 +2,7 @@
 
 pub(crate) mod main_chat;
 pub(crate) mod project;
+pub(crate) mod seat;
 pub(crate) mod sidebar;
 pub(crate) mod thread;
+pub(crate) mod waiting;

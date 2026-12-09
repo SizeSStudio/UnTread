@@ -8,9 +8,12 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use nsh_core::prelude::*;
-use ut_client::app_state::{DesktopAppState, ProjectTab};
+use ut_client::app_state::{DesktopAppState, ProjectTab, WaitingFilter};
 use ut_client::blob_spool::UploadWakeup;
-use ut_protocol::api::types::{ActionId, ItemId, LaneId, ProjectId};
+use ut_protocol::api::Decision;
+use ut_protocol::api::types::{
+    ActionId, ApprovalId, ClientOpId, ItemId, LaneId, OutboxId, ProjectId,
+};
 
 use crate::ui::controls::pick_directory_async;
 
@@ -240,5 +243,86 @@ impl AppStore {
         self.mutate(|app| {
             let _ = app.open_html_artifact(&path, spawn_os);
         });
+    }
+
+    pub(crate) fn set_waiting_filter(self, filter: WaitingFilter) {
+        self.mutate(|app| app.set_waiting_filter(filter));
+    }
+
+    pub(crate) fn select_waiting_item(self, id: String) {
+        self.mutate(|app| app.select_waiting_item(id));
+    }
+
+    pub(crate) fn set_approval_reply_draft(self, id: ApprovalId, text: String) {
+        self.mutate(|app| app.set_approval_reply_draft(id, text));
+    }
+
+    pub(crate) fn set_approval_reject_reason(self, id: ApprovalId, text: String) {
+        self.mutate(|app| app.set_approval_reject_reason(id, text));
+    }
+
+    pub(crate) fn decide_approval_at_version(
+        self,
+        id: ApprovalId,
+        decision: Decision,
+        rendered_version: Option<u32>,
+    ) {
+        self.mutate(|app| app.decide_approval(id, decision, rendered_version));
+    }
+
+    pub(crate) fn acknowledge_approval_version(self, id: ApprovalId, expected_banner_version: u32) {
+        self.mutate(|app| {
+            let _ = app.acknowledge_approval_version(&id, expected_banner_version);
+        });
+    }
+
+    pub(crate) fn simulate_stale_conflict(self, outbox_id: OutboxId) {
+        self.mutate(|app| app.simulate_stale_conflict_on_outbox(&outbox_id));
+    }
+
+    pub(crate) fn set_outbox_draft(self, id: OutboxId, text: String) {
+        self.mutate(|app| app.set_outbox_draft(id, text));
+    }
+
+    pub(crate) fn save_outbox_edit(self, id: OutboxId) {
+        self.mutate(|app| app.save_outbox_edit(id));
+    }
+
+    pub(crate) fn sync_outbox_to_latest(self, id: OutboxId) {
+        self.mutate(|app| app.sync_outbox_to_latest(&id));
+    }
+
+    pub(crate) fn approve_outbox(self, id: OutboxId) {
+        self.mutate(|app| {
+            let _ = app.approve_outbox(&id);
+        });
+    }
+
+    pub(crate) fn run_outbox_preflight(self, id: OutboxId) {
+        self.mutate(|app| app.run_outbox_preflight(id));
+    }
+
+    pub(crate) fn retry_outbox(self, id: OutboxId) {
+        self.mutate(|app| {
+            let _ = app.retry_outbox(id);
+        });
+    }
+
+    pub(crate) fn dismiss_failed_write(self, op_id: ClientOpId) {
+        self.mutate(|app| {
+            let _ = app.dismiss_failed_write(&op_id);
+        });
+    }
+
+    pub(crate) fn simulate_seat_fallback(self) {
+        self.mutate(DesktopAppState::simulate_seat_fallback);
+    }
+
+    pub(crate) fn simulate_seat_blocked(self) {
+        self.mutate(DesktopAppState::simulate_seat_blocked);
+    }
+
+    pub(crate) fn simulate_seat_restore_primary(self) {
+        self.mutate(DesktopAppState::simulate_seat_restore_primary);
     }
 }

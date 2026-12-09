@@ -897,6 +897,7 @@ mod tests {
         let _ = q.enqueue_with_expiry(
             Command::OutboxRetry {
                 outbox: ob_id.clone(),
+                draft_version: Some(1),
             },
             10_000,
             Some(12_000),
