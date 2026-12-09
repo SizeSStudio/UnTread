@@ -100,6 +100,7 @@ pub struct Services {
     /// `Err` = why Feishu is not running.
     pub feishu: Result<FeishuIn, FeishuOff>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    home: UtHome,
 }
 
 impl Services {
@@ -109,6 +110,45 @@ impl Services {
             .as_ref()
             .map(|f| f.handle.state())
             .map_err(|o| *o)
+    }
+}
+
+impl Services {
+    /// Orderly stop on SIGTERM, bounded by `grace`:
+    /// 1. the Feishu long connection sends its close frame (Feishu then stops routing events to this
+    ///    connection; a hard drop would split events between it and the next hub for a while, log.md P3);
+    /// 2. the sender finishes the pass it is in (no send is cut off mid-call and left `unknown`);
+    /// 3. `run/status.json` is removed, so `ut status` says "not running" at once;
+    /// 4. every other task is stopped (drop).
+    pub async fn shutdown(mut self, grace: std::time::Duration) {
+        let deadline = tokio::time::Instant::now() + grace;
+        // Status first: from now on the hub is going away, whatever else takes time.
+        for t in &self.tasks {
+            t.abort();
+        }
+        status::remove(&status::path(&self.home));
+        if let Ok(f) = &self.feishu {
+            let mut st = f.handle.subscribe_state();
+            f.handle.shutdown();
+            let closed = tokio::time::timeout_at(
+                deadline,
+                st.wait_for(|s| matches!(s, ConnectionState::Closed | ConnectionState::Failed)),
+            )
+            .await;
+            if closed.is_err() {
+                tracing::warn!("feishu long connection did not close in time");
+            }
+        }
+        if let Some(out) = self.out.take()
+            && tokio::time::timeout_at(deadline, out.quiesce())
+                .await
+                .is_err()
+        {
+            tracing::warn!("outbox sender was still in a pass at shutdown");
+        }
+        // Again: an aborted status writer may still have finished a write in flight.
+        status::remove(&status::path(&self.home));
+        tracing::info!("services stopped");
     }
 }
 
@@ -284,6 +324,7 @@ impl Boot {
             out,
             feishu,
             tasks,
+            home: self.home.clone(),
         })
     }
 }

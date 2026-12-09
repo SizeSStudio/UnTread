@@ -246,6 +246,9 @@ async fn main() -> ExitCode {
         keys.hub_id(),
     );
     shutdown_signal().await;
+    tracing::info!("stopping");
+    // Close frame to Feishu, the sender's pass finished, `run/status.json` gone; then the rest drops.
+    _services.shutdown(std::time::Duration::from_secs(5)).await;
     drop(roles);
     drop(store);
     ExitCode::SUCCESS

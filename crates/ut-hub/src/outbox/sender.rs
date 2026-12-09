@@ -134,6 +134,11 @@ impl Sender {
         }
     }
 
+    /// Held while a pass runs: taking it waits for the pass in progress (shutdown).
+    pub async fn pass_lock(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.pass.lock().await
+    }
+
     /// Wake the loop now (after an approval, after the owner says auth is back).
     pub fn kicker(&self) -> Arc<Notify> {
         self.kick.clone()

@@ -48,8 +48,42 @@ pub struct StatusFile {
 }
 
 impl StatusFile {
+    /// Rewritten within [`STALE_MS`]. A file "from the future" (the clock went back) is not fresh.
     pub fn is_fresh(&self, now: i64) -> bool {
-        now - self.updated_at <= STALE_MS
+        (0..=STALE_MS).contains(&(now - self.updated_at))
+    }
+
+    /// The process that wrote it still exists (Unix; elsewhere assumed). A hub stopped with SIGKILL
+    /// leaves its file behind; this keeps `ut status` from saying `running` for the next 10 s.
+    pub fn pid_alive(&self) -> bool {
+        #[cfg(unix)]
+        {
+            let Some(pid) = i32::try_from(self.pid)
+                .ok()
+                .and_then(rustix::process::Pid::from_raw)
+            else {
+                return false;
+            };
+            match rustix::process::test_kill_process(pid) {
+                Ok(()) => true,
+                // Exists, but another user's (not ours to signal): alive.
+                Err(rustix::io::Errno::PERM) => true,
+                Err(_) => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            true
+        }
+    }
+}
+
+/// Removes the file at shutdown (the hub is going away; `ut status` says so at once).
+pub fn remove(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!(error = %e, "removing run/status.json failed"),
     }
 }
 
@@ -88,8 +122,14 @@ pub fn write(path: &Path, s: &StatusFile) -> std::io::Result<()> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     let tmp = dir.join(".status.json.tmp");
+    // A leftover temp file keeps its old mode (`mode()` only applies on create): start fresh.
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -216,6 +256,28 @@ mod tests {
         assert_eq!(read(&p).unwrap(), s);
         assert!(s.is_fresh(now_ms()));
         assert!(!s.is_fresh(now_ms() + STALE_MS + 1));
+        assert!(!s.is_fresh(now_ms() - 60_000), "clock went back: not fresh");
+        assert!(
+            !s.pid_alive() || s.pid == std::process::id(),
+            "pid 7 is not ours"
+        );
+        let me = StatusFile {
+            pid: std::process::id(),
+            ..s.clone()
+        };
+        assert!(me.pid_alive());
+        // A leftover temp file with a loose mode does not loosen the next write.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = p.parent().unwrap().join(".status.json.tmp");
+            std::fs::write(&tmp, "x").unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+            write(&p, &s).unwrap();
+        }
+        remove(&p);
+        assert!(read(&p).is_none());
+        write(&p, &s).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

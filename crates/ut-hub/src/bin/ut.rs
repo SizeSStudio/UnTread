@@ -93,6 +93,10 @@ fn print_live(home: &UtHome) {
         println!("hub      not running (no run/status.json)");
         return;
     };
+    if !s.pid_alive() {
+        println!("hub      not running (pid {} is gone)", s.pid);
+        return;
+    }
     if !s.is_fresh(now) {
         println!(
             "hub      not running (last seen {} s ago)",
