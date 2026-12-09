@@ -285,6 +285,12 @@ pub struct RelayLink {
 pub const BLOB_WINDOW: u64 = 16;
 /// No `BlobAck` for this long: rewind to the last acknowledged offset.
 pub const BLOB_ACK_TIMEOUT: Duration = Duration::from_secs(20);
+/// This many ack timeouts in a row with no progress fail the upload (the link is alive but the hub
+/// isn't answering; retrying forever would hold the link).
+pub const BLOB_STALLS: u32 = 3;
+/// `Challenge` / `Welcome` / `PairResult` within this. The relay's pings keep the socket's own idle
+/// timer from firing, so a `Hello` lost while the hub re-registered would otherwise wait forever.
+pub const AUTH_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl RelayLink {
     /// Dial exactly `ws_url` on `channel_id` (the hub's loopback entry, or a full relay session URL)
@@ -373,6 +379,13 @@ impl RelayLink {
         }
     }
 
+    /// One handshake step's frame within [`AUTH_STEP_TIMEOUT`] (a lost step is a dropped link).
+    async fn recv_auth_step(&mut self) -> Result<Option<IncomingHubFrame>, LinkError> {
+        tokio::time::timeout(AUTH_STEP_TIMEOUT, self.recv_frame())
+            .await
+            .map_err(|_| LinkError::Closed)?
+    }
+
     /// Run `/node/v1` `Hello -> Challenge -> Auth -> Welcome` handshake.
     ///
     /// Returns [`LinkError::Refused`] if the hub rejects (`WrongHub`, `UpgradeRequired`,
@@ -386,7 +399,7 @@ impl RelayLink {
         let expect_hub = hello.hello.expect_hub.clone();
         self.send_frame(&NodeFrame::Hello(hello)).await?;
 
-        let challenge = match self.recv_frame().await? {
+        let challenge = match self.recv_auth_step().await? {
             Some(IncomingHubFrame::Known(HubToNode::Challenge(ch))) => ch,
             Some(IncomingHubFrame::Known(HubToNode::Refused(r))) => {
                 return Err(LinkError::Refused(r));
@@ -427,8 +440,17 @@ impl RelayLink {
         }))
         .await?;
 
-        match self.recv_frame().await? {
+        match self.recv_auth_step().await? {
             Some(IncomingHubFrame::Known(HubToNode::Welcome(w))) => {
+                if let Err(derived) = dial::check_hub_id(&self.hub_static_pub, &w.hub_id) {
+                    return Err(LinkError::Refused(HandshakeRefusal {
+                        reason: RefusalReason::WrongHub { hub_id: w.hub_id },
+                        message: format!(
+                            "welcome hub_id does not derive from the pinned hub key ({})",
+                            derived.0
+                        ),
+                    }));
+                }
                 if let Some(ref expected) = expect_hub
                     && &w.hub_id != expected
                 {
@@ -456,7 +478,7 @@ impl RelayLink {
         self.send_frame(&NodeFrame::Pair(req)).await?;
 
         loop {
-            match self.recv_frame().await? {
+            match self.recv_auth_step().await? {
                 Some(IncomingHubFrame::Known(HubToNode::Challenge(_))) => continue,
                 Some(IncomingHubFrame::Known(HubToNode::PairResult(res))) => return Ok(res),
                 Some(IncomingHubFrame::Known(HubToNode::Refused(r))) => {
@@ -470,9 +492,13 @@ impl RelayLink {
 
     /// Upload a local file and wait until the hub has it (12 §7.2 G3, relay contract *Large
     /// payloads*): chunks are pipelined up to [`BLOB_WINDOW`] ahead, every `BlobAck` goes through an
-    /// [`AckCursor`] (one rewind per gap), and a missing ack rewinds after [`BLOB_ACK_TIMEOUT`]. A second
-    /// trip back to offset 0 without completing fails the upload. Other hub frames read meanwhile are
-    /// kept for [`Self::recv_frame`]. Returns `(BlobRef, total_bytes)`.
+    /// [`AckCursor`] (one rewind per gap), and a missing ack rewinds after [`BLOB_ACK_TIMEOUT`]
+    /// (a 0-byte blob resends its one message). A second trip back to offset 0 without completing, or
+    /// [`BLOB_STALLS`] timeouts in a row without progress, fails the upload. Other hub frames read
+    /// meanwhile are kept for [`Self::recv_frame`]. Returns `(BlobRef, total_bytes)`.
+    ///
+    /// Holds the link for the whole upload (no heartbeats meanwhile): not for the daemon's
+    /// `run_loop` as is; wire it in as a state machine there.
     pub async fn put_blob(&mut self, path: &Path) -> Result<(BlobRef, u64), LinkError> {
         let digest = ut_protocol::relay_deploy::spool::sha256_file(path)?;
         let blob = blob_ref_of(&digest);
@@ -480,15 +506,18 @@ impl RelayLink {
         let total = reader.total();
         let mut cursor = AckCursor::new(0);
         let mut resets_to_zero = 0u32;
+        let mut stalls = 0u32;
         let failed = |why: &str| LinkError::BlobHashMismatch {
             expected: blob.0.clone(),
             actual: why.to_owned(),
         };
-        if total == 0 {
-            self.send_frame(&NodeFrame::BlobPut(empty_blob_chunk(&blob)))
-                .await?;
-        }
+        let mut send_empty = total == 0;
         loop {
+            if send_empty {
+                self.send_frame(&NodeFrame::BlobPut(empty_blob_chunk(&blob)))
+                    .await?;
+                send_empty = false;
+            }
             // Fill the window.
             while total > 0
                 && reader.offset() < total
@@ -505,13 +534,26 @@ impl RelayLink {
             let ack = tokio::time::timeout(BLOB_ACK_TIMEOUT, self.next_blob_ack(&blob)).await;
             let step = match ack {
                 Err(_) => {
+                    stalls += 1;
+                    if stalls >= BLOB_STALLS {
+                        return Err(failed("no BlobAck from the hub"));
+                    }
                     // Nothing back: go to the first unanswered chunk (counts as the one rewind).
-                    reader.seek(cursor.acked())?;
+                    if total == 0 {
+                        send_empty = true;
+                    } else {
+                        reader.seek(cursor.acked())?;
+                    }
                     cursor.rewound();
                     continue;
                 }
                 Ok(Err(e)) => return Err(e),
-                Ok(Ok((next, complete))) => cursor.on_ack(next, complete),
+                Ok(Ok((next, complete))) => {
+                    if complete || next > cursor.acked() {
+                        stalls = 0;
+                    }
+                    cursor.on_ack(next, complete)
+                }
             };
             match step {
                 AckStep::Complete => return Ok((blob, total)),
@@ -523,7 +565,11 @@ impl RelayLink {
                             return Err(failed("hub refused the upload at offset 0"));
                         }
                     }
-                    reader.seek(at)?;
+                    if total == 0 {
+                        send_empty = true;
+                    } else {
+                        reader.seek(at)?;
+                    }
                 }
             }
         }

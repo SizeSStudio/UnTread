@@ -116,6 +116,10 @@ impl NoiseWsTransport {
     }
 
     /// Connects to exactly `endpoint.url` on `channel_id` using [`TransportTimeouts::default()`].
+    ///
+    /// Test seam only: it does **not** check that the hub's `hub_id` derives from the pinned key
+    /// (G5). Production code dials with [`Self::connect_peer`].
+    #[doc(hidden)]
     pub async fn connect_noise(
         endpoint: &HubEndpoint,
         channel_id: ChannelId,
@@ -124,6 +128,8 @@ impl NoiseWsTransport {
     }
 
     /// Connects to exactly `endpoint.url` with explicit timeouts and completes the Noise NK handshake.
+    /// Test seam only, like [`Self::connect_noise`].
+    #[doc(hidden)]
     pub async fn connect_noise_with_timeouts(
         endpoint: &HubEndpoint,
         channel_id: ChannelId,

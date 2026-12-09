@@ -28,6 +28,8 @@ use ut_node::supervisor::SupervisorConfig;
 use ut_node::version::build_version_report;
 use ut_protocol::api::types::{AgentId, DeviceId, HubId, PairRequest, SecretToken};
 use ut_protocol::noise::NOISE_KEY_LEN;
+use ut_protocol::relay_deploy::dial;
+use ut_protocol::relay_deploy::peer_ws::{self, DialError};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -353,8 +355,9 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
 
     // B: Reconnect loop (seat-state-machine.md §5). Terminal hub refusals (WrongHub /
     // DeviceRevoked / UpgradeRequired, G5) stop immediately without silently switching hubs.
-    let mut backoff = Duration::from_secs(1);
-    let max_backoff = Duration::from_secs(30);
+    // Relay contract dial rules: full-jitter backoff, HTTP floors (429/503 ≥ 3 s, 401/403 ≥ 60 s),
+    // 400/404 stop (retrying can't fix the URL).
+    let mut attempt: u32 = 0;
     let mut final_err: Option<String> = None;
 
     while !*stop_rx.borrow() {
@@ -367,13 +370,20 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
         let mut link = match connect_res {
             Ok(l) => l,
             Err(e) => {
-                tracing::warn!(error = %e, retry_in_s = backoff.as_secs(), "relay connect failed; retrying");
+                let wait = match retry_after(&e, attempt) {
+                    Ok(w) => w,
+                    Err(why) => {
+                        final_err = Some(why);
+                        break;
+                    }
+                };
+                attempt = attempt.saturating_add(1);
+                tracing::warn!(error = %e, retry_in_ms = wait.as_millis() as u64, "relay connect failed; retrying");
                 tokio::select! {
                     biased;
                     _ = wait_for_stop(&mut stop_rx) => break,
-                    _ = tokio::time::sleep(backoff) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
-                backoff = (backoff * 2).min(max_backoff);
                 continue;
             }
         };
@@ -388,7 +398,7 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
         };
         let welcome = match auth_res {
             Ok(w) => {
-                backoff = Duration::from_secs(1);
+                attempt = 0;
                 w
             }
             Err(LinkError::Refused(r)) => {
@@ -401,13 +411,14 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
             }
             Err(e) => {
                 link.close().await;
-                tracing::warn!(error = %e, retry_in_s = backoff.as_secs(), "node auth failed; retrying");
+                let wait = dial::backoff(attempt, Duration::ZERO, peer_ws::jitter());
+                attempt = attempt.saturating_add(1);
+                tracing::warn!(error = %e, retry_in_ms = wait.as_millis() as u64, "node auth failed; retrying");
                 tokio::select! {
                     biased;
                     _ = wait_for_stop(&mut stop_rx) => break,
-                    _ = tokio::time::sleep(backoff) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
-                backoff = (backoff * 2).min(max_backoff);
                 continue;
             }
         };
@@ -434,16 +445,19 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
                 break;
             }
             Ok(()) | Err(_) => {
+                // A link that ran is a fresh start: the first redial waits up to 1 s (jittered),
+                // so nodes behind one NAT don't redial in lockstep.
+                let wait = dial::backoff(attempt, Duration::ZERO, peer_ws::jitter());
+                attempt = attempt.saturating_add(1);
                 tracing::warn!(
-                    retry_in_s = backoff.as_secs(),
+                    retry_in_ms = wait.as_millis() as u64,
                     "relay link closed; reconnecting"
                 );
                 tokio::select! {
                     biased;
                     _ = wait_for_stop(&mut stop_rx) => break,
-                    _ = tokio::time::sleep(backoff) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
-                backoff = (backoff * 2).min(max_backoff);
             }
         }
     }
@@ -459,9 +473,37 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
     }
 }
 
+/// Wait before the next dial after `err`, or `Err` when retrying can't help (relay contract).
+fn retry_after(err: &LinkError, attempt: u32) -> Result<Duration, String> {
+    let floor = match err {
+        LinkError::Dial(DialError::Http(s)) => match dial::on_http(*s) {
+            (dial::PeerAction::Stop, _) => {
+                return Err(format!(
+                    "relay refused the connection with HTTP {s}; check the relay URL"
+                ));
+            }
+            (_, floor) => floor,
+        },
+        _ => Duration::ZERO,
+    };
+    Ok(dial::backoff(attempt, floor, peer_ws::jitter()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dial_retries_follow_the_relay_rules() {
+        let http = |s| LinkError::Dial(DialError::Http(s));
+        assert!(retry_after(&http(404), 0).is_err());
+        assert!(retry_after(&http(400), 3).is_err());
+        assert!(retry_after(&http(429), 0).unwrap() >= dial::MIN_BACKOFF_BUSY);
+        assert!(retry_after(&http(503), 9).unwrap() >= dial::MIN_BACKOFF_BUSY);
+        assert!(retry_after(&http(401), 0).unwrap() >= dial::MIN_BACKOFF_AUTH);
+        assert!(retry_after(&LinkError::Closed, 0).unwrap() <= Duration::from_secs(1));
+        assert!(retry_after(&LinkError::Closed, 20).unwrap() <= dial::MAX_BACKOFF);
+    }
 
     #[tokio::test]
     async fn stop_watch_never_loses_signal_sent_before_waiter_polls() {

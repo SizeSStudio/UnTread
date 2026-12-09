@@ -48,6 +48,13 @@ pub const RESUME_GRACE: Duration = Duration::from_secs(28);
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Envelopes buffered each way between the caller and the I/O task.
 const QUEUE: usize = 256;
+/// The caller left the inbound queue full this long: it is stuck (or blocked on our full outbound
+/// queue), so end the session instead of letting the two queues wait on each other forever.
+pub const DELIVER_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(300)
+} else {
+    Duration::from_secs(30)
+};
 
 /// Why dialling failed.
 #[derive(Debug, thiserror::Error)]
@@ -254,6 +261,8 @@ struct Io {
 enum Pump {
     Local,
     Dropped(Option<u16>),
+    /// The caller stopped draining inbound frames; resuming would not help.
+    Stalled,
 }
 
 async fn io_task(mut io: Io) {
@@ -262,6 +271,10 @@ async fn io_task(mut io: Io) {
             Pump::Local => {
                 let _ = tokio::time::timeout(Duration::from_secs(2), io.ws.close(None)).await;
                 break PeerEnd::Local;
+            }
+            Pump::Stalled => {
+                let _ = tokio::time::timeout(Duration::from_secs(2), io.ws.close(None)).await;
+                break PeerEnd::Dropped(None);
             }
             Pump::Dropped(code) => {
                 let Some(token) = io.token.clone() else {
@@ -288,8 +301,8 @@ async fn pump(io: &mut Io) -> Pump {
     let mut ping = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
     let mut heard = Instant::now();
     loop {
+        // Not `biased`: a steady stream either way must not starve the other (or the pings).
         tokio::select! {
-            biased;
             _ = &mut io.close_rx => return Pump::Local,
             out = io.out_rx.recv() => {
                 let Some(bytes) = out else { return Pump::Local };
@@ -302,9 +315,10 @@ async fn pump(io: &mut Io) -> Pump {
                 let Ok(msg) = msg else { return Pump::Dropped(None) };
                 match msg {
                     Some(Ok(Message::Binary(b))) => {
-                        heard = Instant::now();
-                        if io.in_tx.send(b.to_vec()).await.is_err() {
-                            return Pump::Local;
+                        // Time spent waiting on the caller is not socket silence.
+                        match deliver(io, b.to_vec()).await {
+                            Some(p) => return p,
+                            None => heard = Instant::now(),
                         }
                     }
                     Some(Ok(Message::Close(f))) => return Pump::Dropped(f.map(|f| u16::from(f.code))),
@@ -322,6 +336,19 @@ async fn pump(io: &mut Io) -> Pump {
                 }
             }
         }
+    }
+}
+
+/// Hands one inbound envelope to the caller; `Some` ends the pump (closed, gone, or stalled).
+async fn deliver(io: &mut Io, bytes: Vec<u8>) -> Option<Pump> {
+    tokio::select! {
+        biased;
+        _ = &mut io.close_rx => Some(Pump::Local),
+        r = tokio::time::timeout(DELIVER_TIMEOUT, io.in_tx.send(bytes)) => match r {
+            Ok(Ok(())) => None,
+            Ok(Err(_)) => Some(Pump::Local),
+            Err(_) => Some(Pump::Stalled),
+        },
     }
 }
 
@@ -362,4 +389,39 @@ pub fn jitter() -> f64 {
         return 0.5;
     }
     f64::from(u32::from_le_bytes(b)) / f64::from(u32::MAX)
+}
+
+#[cfg(all(test, feature = "peer-ws"))]
+mod tests {
+    use super::*;
+
+    /// A caller that stops reading must end the session (A1): the I/O task may not sit forever on a
+    /// full inbound queue while the caller sits on a full outbound one.
+    #[tokio::test]
+    async fn a_caller_that_stops_reading_ends_the_session() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            for _ in 0..(QUEUE + 8) {
+                if ws.send(Message::Binary(vec![1u8; 8].into())).await.is_err() {
+                    return;
+                }
+            }
+            // Keep the socket open; only the stalled caller may end the session.
+            while ws.next().await.is_some() {}
+        });
+        let url = format!("ws://{addr}/");
+        let d = dial(&url, None).await.unwrap();
+        let sock = PeerSocket::spawn(d.ws, url, Some("unused".into()));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sock.ended().is_none() {
+            assert!(Instant::now() < deadline, "stalled session never ended");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(sock.ended(), Some(PeerEnd::Dropped(None)));
+        assert_eq!(sock.resumes(), 0, "a stalled caller is not resumed");
+        server.abort();
+    }
 }

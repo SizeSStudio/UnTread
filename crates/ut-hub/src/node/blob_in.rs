@@ -18,14 +18,30 @@ use ut_protocol::relay_deploy::spool::{SpoolError, SpoolWriter, sweep_stale};
 
 use crate::api::blobs::MAX_BLOB_BYTES;
 
-/// In-progress uploads by node; dropped with the node's link.
-pub(super) type Spools = Arc<Mutex<HashMap<(DeviceId, BlobRef), SpoolWriter>>>;
+/// One upload. Its own lock, so file writes and the final `fsync` never hold up other uploads;
+/// `None` once finished or dropped.
+type Slot = Arc<Mutex<Option<SpoolWriter>>>;
+
+/// In-progress uploads by node; dropped with the node's link. The map lock only guards the table.
+pub(super) type Spools = Arc<Mutex<HashMap<(DeviceId, BlobRef), Slot>>>;
 
 /// Spools a crash left behind are older than this.
 const STALE: Duration = Duration::from_secs(24 * 3600);
 
-fn lock(s: &Spools) -> std::sync::MutexGuard<'_, HashMap<(DeviceId, BlobRef), SpoolWriter>> {
-    s.lock().unwrap_or_else(|e| e.into_inner())
+/// Uploads one node may have open at once (each holds a temp file and an fd). A node that keeps
+/// starting and abandoning uploads gets `next_offset: 0` past this instead of filling the disk.
+pub(super) const MAX_SPOOLS_PER_NODE: usize = 4;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Drops `key` from the table if it still maps to `slot` (a newer upload may have replaced it).
+fn remove_slot(spools: &Spools, key: &(DeviceId, BlobRef), slot: &Slot) {
+    let mut map = lock(spools);
+    if map.get(key).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+        map.remove(key);
+    }
 }
 
 fn digest_of(blob: &BlobRef) -> Option<[u8; 32]> {
@@ -51,41 +67,54 @@ pub(super) fn put(dir: &Path, spools: &Spools, node: &DeviceId, chunk: &BlobChun
         return (chunk.total, true);
     }
     let key = (node.clone(), chunk.blob.clone());
-    let mut map = lock(spools);
-    if !map.contains_key(&key) {
-        if chunk.offset != 0 {
-            return (0, false);
-        }
-        if std::fs::create_dir_all(dir).is_err() {
-            return (0, false);
-        }
-        if map.is_empty() {
-            let _ = sweep_stale(dir, STALE);
-        }
-        match SpoolWriter::create(dir, chunk.total, MAX_BLOB_BYTES) {
-            Ok(w) => {
-                map.insert(key.clone(), w);
+    let slot = {
+        let mut map = lock(spools);
+        if let Some(s) = map.get(&key) {
+            s.clone()
+        } else {
+            if chunk.offset != 0 {
+                return (0, false);
             }
-            Err(_) => return (0, false),
+            if map.keys().filter(|(n, _)| n == node).count() >= MAX_SPOOLS_PER_NODE {
+                return (0, false);
+            }
+            if std::fs::create_dir_all(dir).is_err() {
+                return (0, false);
+            }
+            if map.is_empty() {
+                let _ = sweep_stale(dir, STALE);
+            }
+            match SpoolWriter::create(dir, chunk.total, MAX_BLOB_BYTES) {
+                Ok(w) => {
+                    let s: Slot = Arc::new(Mutex::new(Some(w)));
+                    map.insert(key.clone(), s.clone());
+                    s
+                }
+                Err(_) => return (0, false),
+            }
         }
-    }
-    let Some(w) = map.get_mut(&key) else {
+    };
+    let mut guard = lock(&slot);
+    let Some(w) = guard.as_mut() else {
         return (0, false);
     };
     match w.write_blob_chunk(chunk) {
         Ok(_) => {}
         Err(SpoolError::OutOfOrder { expected, .. }) => return (expected, false),
         Err(_) => {
-            map.remove(&key);
+            *guard = None;
+            drop(guard);
+            remove_slot(spools, &key, &slot);
             return (0, false);
         }
     }
     if w.written() < w.total() {
         return (w.written(), false);
     }
-    let Some(w) = map.remove(&key) else {
+    let Some(w) = guard.take() else {
         return (0, false);
     };
+    remove_slot(spools, &key, &slot);
     let total = w.total();
     match w.finish(&dest, &digest) {
         Ok(_) => (total, true),
@@ -157,6 +186,68 @@ mod tests {
             put(dir.path(), &spools, &b, &chunk(&blob, 0, 100, &body[..1])),
             (100, true)
         );
+    }
+
+    #[test]
+    fn a_node_gets_a_bounded_number_of_open_uploads() {
+        let dir = TempDir::new().unwrap();
+        let spools = Spools::default();
+        let (a, b) = (DeviceId("dev_a".into()), DeviceId("dev_b".into()));
+        let body = |i: u8| vec![i; 10];
+        let blob = |i: u8| BlobRef(format!("blob:{}", to_hex(&Sha256::digest(body(i)))));
+        for i in 0..MAX_SPOOLS_PER_NODE as u8 {
+            assert_eq!(
+                put(
+                    dir.path(),
+                    &spools,
+                    &a,
+                    &chunk(&blob(i), 0, 10, &body(i)[..4])
+                ),
+                (4, false)
+            );
+        }
+        let over = MAX_SPOOLS_PER_NODE as u8;
+        assert_eq!(
+            put(
+                dir.path(),
+                &spools,
+                &a,
+                &chunk(&blob(over), 0, 10, &body(over)[..4])
+            ),
+            (0, false),
+            "past the cap a new upload is refused at 0"
+        );
+        // Other nodes have their own allowance.
+        assert_eq!(
+            put(
+                dir.path(),
+                &spools,
+                &b,
+                &chunk(&blob(over), 0, 10, &body(over)[..4])
+            ),
+            (4, false)
+        );
+        // Finishing one frees a place.
+        assert_eq!(
+            put(
+                dir.path(),
+                &spools,
+                &a,
+                &chunk(&blob(0), 4, 10, &body(0)[4..])
+            ),
+            (10, true)
+        );
+        assert_eq!(
+            put(
+                dir.path(),
+                &spools,
+                &a,
+                &chunk(&blob(over), 0, 10, &body(over)[..4])
+            ),
+            (4, false)
+        );
+        forget_node(&spools, &a);
+        assert_eq!(lock(&spools).len(), 1);
     }
 
     #[test]
