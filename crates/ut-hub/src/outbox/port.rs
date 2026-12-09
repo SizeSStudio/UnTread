@@ -1,4 +1,4 @@
-//! The MCP layer's view of the outbox (`untread.send`, #357 `mcp/outbox.rs` at `5e6e55b`).
+//! The MCP layer's view of the outbox (`untread.send`, #357 `mcp/outbox.rs` at `bfabbbd`).
 //!
 //! #357 is not merged yet, so the trait and its request/result types are mirrored here with the same
 //! signatures (its `StubOutboxPort` stays in #357); whichever lands second replaces its copy with a
@@ -184,6 +184,28 @@ pub struct EnqueueOutboxResult {
 ///
 /// Both methods run inside the caller's `BEGIN IMMEDIATE` transaction and must not do I/O other
 /// than SQLite; an `Err` from either rolls back everything the caller did in that transaction.
+///
+/// Contract for implementations (#357 `bfabbbd` round 3 #7). The caller already validated the
+/// request; the implementation enforces the safety rules again rather than trusting it:
+/// - **Owner identity**: force `confirm_required = true` for `Identity::Owner`, then call
+///   [`EnqueueOutboxRequest::validate`] (baseline 1; bots never send email, README Q13).
+/// - **Targets**: [`OutboxTarget::Ref`] is an internal id fixed by `ut-project.yaml`.
+///   [`OutboxTarget::Name`] is a name the agent typed: on `feishu_chat` / `feishu_dm` resolve it to
+///   exactly one internal id from the hub's own tables (`names`, `project_bindings`) and refuse
+///   when it matches none or several (重名拒绝, never pick one); on `email` it is the literal
+///   address(es) and on `*_comment` the literal `<repo>#<n>`. A `Name` target always needs
+///   confirmation: set `confirm_required = true` even if the caller did not.
+/// - **Display**: the name shown on the card comes from the implementation's own tables, never
+///   from the agent.
+/// - **`reply_to`**: only for Feishu (`feishu_chat`, `feishu_dm`); it must be a stored message
+///   (`messages`, `surface = 'feishu'`). In a chat, `chat_ref` equals the resolved target; in a
+///   DM, the message is `p2p` (`media_json.chat_type`) and its `sender_ref` equals the resolved
+///   person. Anything else is refused.
+/// - **Side effect**: call `note_side_effect(req.origin_run)` exactly once, inside `enqueue_tx`,
+///   and return [`OutboxPortError::RunNotActive`] when it reports `false`.
+/// - **Idempotency**: keep `req.idem_key` as the row's and the channel's idempotency key.
+/// - **Result**: `content_hash` in [`EnqueueOutboxResult`] is the implementation's own hash of
+///   what it will send (after resolving), not anything MCP computed.
 pub trait OutboxPort: Send + Sync + 'static {
     /// The row already queued under `idem_key`, if any (a retried MCP call).
     fn find_tx(
@@ -192,15 +214,8 @@ pub trait OutboxPort: Send + Sync + 'static {
         idem_key: &str,
     ) -> Result<Option<EnqueueOutboxResult>, OutboxPortError>;
 
-    /// Inserts a new `queued_unsent` row (and its approval card when confirmation is required).
-    ///
-    /// The implementation, in this transaction and exactly once:
-    /// - resolves [`OutboxTarget::Name`] to an internal id and looks up the display name for the
-    ///   card from its own tables (refusing when it cannot);
-    /// - checks `meta.reply_to` belongs to the resolved target;
-    /// - calls `note_side_effect(req.origin_run)` and returns [`OutboxPortError::RunNotActive`]
-    ///   when it reports `false`;
-    /// - keeps `req.idem_key` as the row's (and the channel's) idempotency key.
+    /// Inserts a new `queued_unsent` row (and its approval card when confirmation is required),
+    /// following the contract on the trait.
     fn enqueue_tx(
         &self,
         tx: &WriteTx<'_>,
@@ -271,8 +286,9 @@ impl OutboxPort for Outbox {
         tx: &WriteTx<'_>,
         mut req: EnqueueOutboxRequest,
     ) -> Result<EnqueueOutboxResult, OutboxPortError> {
-        // Baseline 1: owner-identity sends always require approval regardless of caller flags.
-        if req.identity == Identity::Owner {
+        // Baseline 1 and the trait contract (#357 bfabbbd): owner sends and agent-typed names
+        // always require confirmation regardless of caller flags.
+        if req.identity == Identity::Owner || matches!(req.target, OutboxTarget::Name(_)) {
             req.confirm_required = true;
         }
         req.validate()?;

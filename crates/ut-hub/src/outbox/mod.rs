@@ -434,8 +434,10 @@ pub(crate) fn names_kind(channel: ChannelKind) -> Option<&'static str> {
 }
 
 /// The name the card shows for `target_ref`, looked up here (never the caller's word for it): the
-/// project's binding first, then the name cache. No name → refused, so a card can never say one group
-/// while the row points at another.
+/// live name from `names` comes first, with a differing `project_bindings` name shown alongside as
+/// `实时名（绑定名）`; `project_bindings` is the fallback when `names` has no entry (including when
+/// `project_id` is `None`, matching `port::resolve_target`). No name → refused, so a card can never
+/// say one group while the row points at another.
 pub(crate) fn resolve_target_display(
     conn: &rusqlite::Connection,
     project_id: Option<&str>,
@@ -445,38 +447,75 @@ pub(crate) fn resolve_target_display(
     let Some(kind) = names_kind(channel) else {
         return Ok(target_ref.to_owned());
     };
-    let bound: Option<String> = match project_id {
-        Some(p) => conn
+    let valid = |d: String| (!d.trim().is_empty() && !contains_internal_id(&d)).then_some(d);
+    let live: Option<String> = conn
+        .prepare_cached("SELECT display FROM names WHERE kind = ?1 AND ref = ?2")?
+        .query_row(params![kind, target_ref], |r| r.get(0))
+        .optional()?
+        .and_then(valid);
+    let bound_any = || -> rusqlite::Result<Option<String>> {
+        Ok(conn
             .prepare_cached(
-                "SELECT display FROM project_bindings WHERE project_id = ?1 AND kind = ?2 AND ref = ?3
+                "SELECT display FROM project_bindings WHERE kind = ?1 AND ref = ?2
                  ORDER BY resolved_at DESC LIMIT 1",
             )?
-            .query_row(params![p, kind, target_ref], |r| r.get(0))
-            .optional()?,
-        None => None,
-    };
-    let display = match bound {
-        Some(d) => Some(d),
-        None => conn
-            .prepare_cached("SELECT display FROM names WHERE kind = ?1 AND ref = ?2")?
             .query_row(params![kind, target_ref], |r| r.get(0))
-            .optional()?,
+            .optional()?
+            .and_then(valid))
     };
-    let display = match display {
-        Some(d) if !d.trim().is_empty() && !contains_internal_id(&d) => d,
-        _ => {
+    let bound: Option<String> = match project_id {
+        Some(p) => {
+            let scoped = conn
+                .prepare_cached(
+                    "SELECT display FROM project_bindings WHERE project_id = ?1 AND kind = ?2 AND ref = ?3
+                     ORDER BY resolved_at DESC LIMIT 1",
+                )?
+                .query_row(params![p, kind, target_ref], |r| r.get(0))
+                .optional()?
+                .and_then(valid);
+            match scoped {
+                Some(b) => Some(b),
+                None if live.is_none() => bound_any()?,
+                None => None,
+            }
+        }
+        None => bound_any()?,
+    };
+    let ambiguous = |name: &str| -> rusqlite::Result<bool> {
+        Ok(refs_named(conn, kind, name)?
+            .iter()
+            .any(|r| r != target_ref))
+    };
+    let display = match (live, bound) {
+        (Some(l), Some(b)) if l.trim() != b.trim() => {
+            if ambiguous(&l)? && ambiguous(&b)? {
+                return Err(OutboxError::Invalid(format!(
+                    "「{l}」names more than one {kind}; the card could not tell them apart. Rename one or bind the right one in ut-project.yaml under another name"
+                )));
+            }
+            let combined = format!("{l}（{b}）");
+            if ambiguous(&combined)? {
+                return Err(OutboxError::Invalid(format!(
+                    "「{combined}」names more than one {kind}; the card could not tell them apart. Rename one or bind the right one in ut-project.yaml under another name"
+                )));
+            }
+            combined
+        }
+        (Some(d), _) | (None, Some(d)) => {
+            if ambiguous(&d)? {
+                return Err(OutboxError::Invalid(format!(
+                    "「{d}」names more than one {kind}; the card could not tell them apart. Rename one or bind the right one in ut-project.yaml under another name"
+                )));
+            }
+            d
+        }
+        (None, None) => {
             return Err(OutboxError::Invalid(
                 "target has no known name yet; the outbox only sends where it can show the real group or person name"
                     .into(),
             ));
         }
     };
-    // Two groups (or two people) under one name would give two identical cards for different targets.
-    if refs_named(conn, kind, &display)?.len() > 1 {
-        return Err(OutboxError::Invalid(format!(
-            "「{display}」names more than one {kind}; the card could not tell them apart. Rename one or bind the right one in ut-project.yaml under another name"
-        )));
-    }
     Ok(display)
 }
 

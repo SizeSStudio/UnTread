@@ -1820,3 +1820,173 @@ async fn an_unknown_confirmed_row_goes_back_only_after_the_owner_checked() {
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[0].idem_key, sent[1].idem_key);
 }
+
+// ------------------------------------------------------------------ round 4 (#364)
+
+/// Regression (round 4 N1): `OutboxPort::enqueue_tx` forces confirmation for `OutboxTarget::Name`
+/// even when the caller passes `Identity::Bot` and `confirm_required: false` (#357 `bfabbbd`).
+#[tokio::test]
+async fn bot_name_target_always_requires_confirmation_n1() {
+    use ut_protocol::api::types::{LaneId, OriginKind, RunId};
+    let r = rig().await;
+    r.outbox
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at, side_effects)
+                 VALUES ('r_fake_n1', 'th_fake_lane', 1, 'owner', 'desktop', 'main', '{}', 'running', 0, 0)",
+                [],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let req = EnqueueOutboxRequest {
+        project_id: None,
+        origin_lane: LaneId(LANE.into()),
+        origin_run: RunId("r_fake_n1".into()),
+        origin_kind: OriginKind::Owner,
+        origin_label: "owner@client".into(),
+        outbound_id: None,
+        channel: ChannelKind::FeishuChat,
+        target: OutboxTarget::Name("全员群".into()),
+        identity: Identity::Bot,
+        confirm_required: false,
+        body: "机器人按名字发".into(),
+        meta: OutboxMeta::default(),
+        send_by: None,
+        idem_key: "mcp:n1-bot-name".into(),
+    };
+    let ob = r.outbox.clone();
+    let res = r
+        .outbox
+        .store()
+        .write(move |tx| ob.enqueue_tx(tx, req))
+        .await
+        .unwrap();
+    assert!(
+        res.confirm_required,
+        "OutboxTarget::Name must force confirm_required = true"
+    );
+    let ap_id = res
+        .approval_id
+        .as_ref()
+        .expect("an approval card must be created for Name targets");
+    let card_status: String = one(
+        &r.outbox,
+        "SELECT status FROM approvals WHERE id = ?1",
+        &ap_id.0,
+    );
+    assert_eq!(card_status, "pending");
+    let confirm: i64 = one(
+        &r.outbox,
+        "SELECT confirm_required FROM outbox WHERE id = ?1",
+        &res.outbox_id.0,
+    );
+    assert_eq!(confirm, 1);
+    assert_eq!(
+        r.sender.pass().await.unwrap().sent,
+        0,
+        "must not send without approval"
+    );
+}
+
+/// Regression (round 4 N2): `resolve_target_display` prefers the live name in `names`, shows
+/// `实时名（绑定名）` when `project_bindings` differs, falls back to `project_bindings` when
+/// `names` is absent, and checks `project_bindings` even when `project_id` is `None`.
+#[tokio::test]
+async fn renamed_group_shows_live_name_and_binding_fallback_works_without_project_id_n2() {
+    use ut_protocol::api::types::{LaneId, OriginKind, RunId};
+    let r = rig().await;
+    r.outbox
+        .store()
+        .write(|tx| {
+            tx.execute_batch(
+                "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at, side_effects)
+                 VALUES ('r_fake_n2', 'th_fake_lane', 1, 'owner', 'desktop', 'main', '{}', 'running', 0, 0);
+                 INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+                 VALUES ('proj_alpha', 'chat', '旧项目群', 'oc_fake_group', 100),
+                        ('proj_alpha', 'chat', '仅绑定群', 'oc_fake_bound_only', 100);",
+            )?;
+            // Group was renamed on Feishu so `names` now has the new live name.
+            crate::feishu::ingest::upsert_name(tx, "chat", GROUP, "新项目大群", 200)?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    // 1. With project_id: live name comes first, bound name alongside.
+    let mut q = request(Identity::Owner, true, "群改名后发消息");
+    q.project_id = Some("proj_alpha".into());
+    let rec = r.outbox.enqueue(q).await.unwrap();
+    let title: String = one(
+        &r.outbox,
+        "SELECT title FROM approvals WHERE id = ?1",
+        rec.approval_id.as_deref().unwrap(),
+    );
+    assert_eq!(title, "以你的名义发到群「新项目大群（旧项目群）」");
+
+    // 2. Without project_id: still consults project_bindings and shows live + bound.
+    let rec_none = r
+        .outbox
+        .enqueue(request(Identity::Owner, true, "无项目发改名群"))
+        .await
+        .unwrap();
+    let title_none: String = one(
+        &r.outbox,
+        "SELECT title FROM approvals WHERE id = ?1",
+        rec_none.approval_id.as_deref().unwrap(),
+    );
+    assert_eq!(title_none, "以你的名义发到群「新项目大群（旧项目群）」");
+
+    // 3. When `names` matches the binding name, no duplicate parentheses.
+    r.outbox
+        .store()
+        .write(|tx| {
+            crate::feishu::ingest::upsert_name(tx, "chat", GROUP, "旧项目群", 300)?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let mut q_same = request(Identity::Owner, true, "同名不重复");
+    q_same.project_id = Some("proj_alpha".into());
+    let rec_same = r.outbox.enqueue(q_same).await.unwrap();
+    let title_same: String = one(
+        &r.outbox,
+        "SELECT title FROM approvals WHERE id = ?1",
+        rec_same.approval_id.as_deref().unwrap(),
+    );
+    assert_eq!(title_same, "以你的名义发到群「旧项目群」");
+
+    // 4. When `names` has no entry and `project_id = None`, `OutboxTarget::Name` resolved via
+    // `project_bindings` falls back to `project_bindings` symmetrically.
+    let port_req = EnqueueOutboxRequest {
+        project_id: None,
+        origin_lane: LaneId(LANE.into()),
+        origin_run: RunId("r_fake_n2".into()),
+        origin_kind: OriginKind::Owner,
+        origin_label: "owner@client".into(),
+        outbound_id: None,
+        channel: ChannelKind::FeishuChat,
+        target: OutboxTarget::Name("仅绑定群".into()),
+        identity: Identity::Owner,
+        confirm_required: true,
+        body: "发给仅在绑定表里的群".into(),
+        meta: OutboxMeta::default(),
+        send_by: None,
+        idem_key: "mcp:n2-bound-only".into(),
+    };
+    let ob = r.outbox.clone();
+    let res = r
+        .outbox
+        .store()
+        .write(move |tx| ob.enqueue_tx(tx, port_req))
+        .await
+        .unwrap();
+    let title_bound: String = one(
+        &r.outbox,
+        "SELECT title FROM approvals WHERE id = ?1",
+        &res.approval_id.unwrap().0,
+    );
+    assert_eq!(title_bound, "以你的名义发到群「仅绑定群」");
+}
