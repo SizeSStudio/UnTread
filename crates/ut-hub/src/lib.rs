@@ -4,6 +4,7 @@
 //! `self/` and secrets; agents reach them only through the `untread` MCP (12 §3).
 
 pub mod api;
+pub mod boot;
 pub mod config;
 pub mod feishu;
 pub mod home;

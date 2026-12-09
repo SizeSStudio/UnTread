@@ -53,6 +53,11 @@ zeroize = { version = "=1.9.2", features = ["derive"] }
 # The `ut-hub` binary's log output (same version the relay uses).
 tracing-subscriber = { version = "=0.3.23", features = ["fmt", "env-filter"] }
 
+# `secrets.env` must belong to the running user: safe `geteuid`, `O_NOFOLLOW` open + `fstat` on the fd,
+# core dumps off at start (already in the lock via tempfile/gix).
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "=1.1.6", default-features = false, features = ["std", "process", "fs"] }
+
 [dev-dependencies]
 # Paused-clock tests for the CardKit throttle and the card-ack budget.
 tokio = { version = "=1.54.1", features = ["test-util"] }

@@ -153,7 +153,8 @@ P="$T/root"; U="$P/etc/systemd/system"
 export FAKE_APP="$P/srv/data/ut-app" FAKE_UNITS="$U" FAKE_DATA="$P/srv/ut" UT_INSTALL_FAKE_BIN="$F"
 rm -f "$FAKE_STATE"/hub-fail-* "$FAKE_STATE"/fail-*
 ts_install
-mkdir -p "$P/srv/ut/config"; (umask 077; : > "$P/srv/ut/secrets.env")
+mkdir -p "$P/srv/ut/config" "$P/srv/ut/agent-home"
+(umask 077; printf 'FEISHU_APP_ID=cli_fake_app\nFEISHU_APP_SECRET=fake-app-secret-value\n' > "$P/srv/ut/secrets.env")
 echo active > "$FAKE_STATE/hub"
 make_release "$T/rel" ut-v0.30.0 "$KEY" "$T/ut-deploy"
 run() { : > "$FAKE_LOG"; bash "$T/v030/install.sh" "$@" --prefix "$P" > "$T/out" 2>&1; }
