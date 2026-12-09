@@ -153,7 +153,9 @@ impl OutboxPort for Outbox {
         })
     }
 
+    /// Called after the MCP layer's transaction committed: cards re-sync, and a no-confirm draft goes now.
     fn notify_cards_changed(&self) {
         self.cards_changed();
+        self.kick_sender();
     }
 }

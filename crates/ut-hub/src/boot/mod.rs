@@ -31,7 +31,7 @@ use crate::mcp::redact::SecretRegistry;
 use crate::node::NodeHub;
 use crate::outbox::Outbox;
 use crate::store::{Store, StoreError};
-use crate::timers::{TimerClock, Timers};
+use crate::timers::Timers;
 
 pub use feishu_in::{FeishuApp, FeishuIn, FeishuOff};
 pub use feishu_out::FeishuOut;
@@ -56,6 +56,22 @@ pub struct Boot {
     pub settings: Settings,
     /// Every secret value, for the MCP layer's scrubbing (shared with `UntreadMcp`).
     pub registry: Arc<SecretRegistry>,
+}
+
+/// What the whole process shares and must exist before `/api/v1` and the `untread` MCP service are built
+/// ([`Boot::open`], right after `ut.db`): there is exactly one of each, and every user of it gets this one.
+#[derive(Clone)]
+pub struct Core {
+    /// The hub's one outbox: the MCP `OutboxPort`, the client command hooks, the sender and the approval
+    /// cards all use it, so a write on any path wakes the same card loop and sender.
+    pub outbox: Outbox,
+}
+
+impl Core {
+    /// `/api/v1` command hooks over this outbox (`OutboxRetry`, `ApprovalDecide`, `OutboxEdit`).
+    pub fn api_hooks(&self) -> Arc<dyn crate::api::CommandHooks> {
+        Arc::new(crate::outbox::OutboxHooks::new(self.outbox.clone()))
+    }
 }
 
 /// What the hub binary already opened.
@@ -128,11 +144,38 @@ impl Boot {
         })
     }
 
-    pub async fn start(&self, deps: Deps) -> Result<Services, BootError> {
+    /// The process-wide instances ([`Core`]); call once, right after the store opens.
+    pub fn open(&self, store: &Store) -> Core {
+        Core {
+            outbox: Outbox::new(store.clone()),
+        }
+    }
+
+    /// The `untread` MCP service over this process's own instances: [`Core::outbox`] and the registry
+    /// filled from `secrets.env` and the relay token. The token authority is the caller's (node link key).
+    pub fn mcp(
+        &self,
+        core: &Core,
+        store: Store,
+        roles: RolesHandle,
+        tokens: crate::mcp::TokenAuthority,
+    ) -> crate::mcp::UntreadMcp {
+        crate::mcp::UntreadMcp::new(
+            store,
+            tokens,
+            roles,
+            Arc::new(core.outbox.clone()),
+            self.registry.clone(),
+        )
+    }
+
+    pub async fn start(&self, deps: Deps, core: &Core) -> Result<Services, BootError> {
         let settings = &self.settings;
         let shadow = settings.feishu_mode == FeishuMode::Shadow;
         let mut tasks = Vec::new();
-        let outbox = Outbox::new(deps.store.clone());
+        // One zone for the whole hub (timers, triage): `UT_TZ` > hub.yaml `tz` > system zone.
+        let clock = settings.timer_clock();
+        let outbox = core.outbox.clone();
         let app =
             FeishuApp::from_boot(settings, self.secrets.feishu_app(), self.secrets.redactor())?;
 
@@ -173,7 +216,7 @@ impl Boot {
                     deps.lanes.clone(),
                     Arc::new(deps.nodes.clone()),
                     deps.roles.clone(),
-                    settings.triage(),
+                    settings.triage(&clock),
                     settings.triage_interval(),
                 ));
             }
@@ -187,7 +230,7 @@ impl Boot {
             }
         }
 
-        let timers = Timers::new(deps.store.clone(), TimerClock::from_env());
+        let timers = Timers::new(deps.store.clone(), clock.clone());
         let (jobs, problems) = jobs::read_jobs(&settings.config_dir.join("jobs.yaml"));
         for p in &problems {
             tracing::warn!("{p}");

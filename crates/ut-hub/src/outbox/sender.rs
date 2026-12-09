@@ -126,10 +126,10 @@ enum Resume<'a> {
 impl Sender {
     pub fn new(outbox: Outbox, transport: Arc<dyn Transport>, cfg: SenderConfig) -> Self {
         Self {
+            kick: outbox.sender_signal(),
             outbox,
             transport,
             cfg,
-            kick: Arc::new(Notify::new()),
             pass: tokio::sync::Mutex::new(()),
         }
     }

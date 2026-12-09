@@ -8,6 +8,10 @@
 //!   opened if the run is no longer active.
 //! - The text comes from the node's message deltas (`Api::publish_delta`); when the run ends the final text
 //!   is read from `run_items` (authoritative even if deltas were lagged or dropped) and sent as the final.
+//! - A short answer can end the run before the card is opened (`note_side_effect` then refuses), and an
+//!   agent may send its whole answer as one `MessageDone` with no chunk at all. Neither may lose the reply:
+//!   runs that ended are also picked up from `ut.db` (on every commit), and a run that already ended with
+//!   text gets one finished card. Each run is followed at most once per process.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -100,7 +104,16 @@ async fn follow_run(
     let r = run.clone();
     match store.write(move |tx| note_side_effect(tx, &r)).await {
         Ok(true) => {}
-        Ok(false) => return,
+        // Not active any more: it may simply have finished already. Deliver what it said, once.
+        Ok(false) => {
+            let id = run.0.clone();
+            if let Ok(Some(text)) = store.read(move |c| ended_text(c, &id)).await
+                && !text.trim().is_empty()
+            {
+                deliver_finished(kit, cfg, &run, target, text).await;
+            }
+            return;
+        }
         Err(e) => {
             tracing::warn!(error = %e, "card stream: counting the side effect failed; not streaming");
             return;
@@ -158,7 +171,49 @@ async fn follow_run(
     }
 }
 
-/// Follows every run's deltas; runs that do not answer an owner DM are dropped after one lookup.
+/// One finished card for a run that ended before its stream could open.
+async fn deliver_finished(
+    kit: Arc<dyn CardKitApi>,
+    cfg: StreamConfig,
+    run: &RunId,
+    target: String,
+    text: String,
+) {
+    match StreamWriter::open(
+        kit,
+        &CardTarget::Reply { message_id: target },
+        None,
+        &text,
+        cfg,
+    )
+    .await
+    {
+        Ok(w) => {
+            let stats = w.finish(text).await;
+            tracing::info!(run = %run.0, final_delivered = stats.final_delivered, "card for a finished run sent");
+        }
+        Err(e) => tracing::warn!(error = %e, run = %run.0, "card stream: opening the card failed"),
+    }
+}
+
+/// Main-lane runs that ended after `since` (ms) and answered an owner DM, oldest first.
+fn ended_dm_runs(c: &rusqlite::Connection, since: i64) -> Result<Vec<(String, i64)>, StoreError> {
+    let mut st = c.prepare_cached(
+        "SELECT r.id, r.ended_at FROM runs r
+         WHERE r.lane = 'console:main' AND r.ended_at IS NOT NULL AND r.ended_at >= ?1
+           AND r.status NOT IN ('starting', 'running')
+           AND EXISTS (SELECT 1 FROM inputs i WHERE i.run_id = r.id AND i.kind = 'user'
+                         AND i.source = 'feishu' AND i.origin_kind = 'owner')
+         ORDER BY r.ended_at, r.id",
+    )?;
+    let rows = st
+        .query_map([since], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// Follows every run's deltas, plus owner-DM runs that ended without any (see the module docs); runs
+/// that do not answer an owner DM are dropped after one lookup.
 pub fn spawn(
     api: Api,
     store: Store,
@@ -166,36 +221,81 @@ pub fn spawn(
     cfg: StreamConfig,
 ) -> tokio::task::JoinHandle<()> {
     let mut deltas = api.subscribe_deltas();
+    let mut seq = store.subscribe_seq();
+    // Runs that ended before this process started were answered (or not) by the one before.
+    let mut since = crate::store::now_ms();
     tokio::spawn(async move {
-        // `None` = looked at, not ours.
+        // Runs being followed or looked at; `None` = looked at, not ours.
         let mut runs: HashMap<String, Option<mpsc::UnboundedSender<Delta>>> = HashMap::new();
+        // Owner-DM runs seen ended (→ `ended_at`): never followed again, even for a late delta. Kept a
+        // minute past the scan mark.
+        let mut ended: HashMap<String, i64> = HashMap::new();
+        let follow = |runs: &mut HashMap<String, Option<mpsc::UnboundedSender<Delta>>>,
+                      run: &RunId|
+         -> Option<mpsc::UnboundedSender<Delta>> {
+            runs.entry(run.0.clone())
+                .or_insert_with(|| {
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    tokio::spawn(follow_run(
+                        store.clone(),
+                        kit.clone(),
+                        cfg.clone(),
+                        run.clone(),
+                        rx,
+                    ));
+                    Some(tx)
+                })
+                .clone()
+        };
         loop {
-            let d = match deltas.recv().await {
-                Ok(d) => d,
-                // A lagged stream only loses intermediate text; the final comes from `run_items`.
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => return,
-            };
-            let key = d.run.0.clone();
-            let entry = runs.entry(key.clone()).or_insert_with(|| {
-                let (tx, rx) = mpsc::unbounded_channel();
-                tokio::spawn(follow_run(
-                    store.clone(),
-                    kit.clone(),
-                    cfg.clone(),
-                    d.run.clone(),
-                    rx,
-                ));
-                Some(tx)
-            });
-            if let Some(tx) = entry
-                && tx.send(d).is_err()
-            {
-                *entry = None;
+            tokio::select! {
+                d = deltas.recv() => {
+                    let d = match d {
+                        Ok(d) => d,
+                        // A lagged stream only loses intermediate text; the final comes from `run_items`,
+                        // and runs whose every delta was lost are found by the ended-run scan below.
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => return,
+                    };
+                    if ended.contains_key(&d.run.0) && !runs.contains_key(&d.run.0) {
+                        continue;
+                    }
+                    let run = d.run.clone();
+                    if let Some(tx) = follow(&mut runs, &run)
+                        && tx.send(d).is_err()
+                    {
+                        runs.insert(run.0.clone(), None);
+                    }
+                }
+                changed = seq.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    let from = since;
+                    let found = match store.read(move |c| ended_dm_runs(c, from)).await {
+                        Ok(v) => v,
+                        Err(e) => {
+                            tracing::warn!(error = %e, "card stream: scanning ended runs failed");
+                            continue;
+                        }
+                    };
+                    for (id, ended_at) in found {
+                        since = since.max(ended_at);
+                        if ended.insert(id.clone(), ended_at).is_none() && !runs.contains_key(&id) {
+                            // No delta ever came: `follow_run` finds it ended and sends one finished card.
+                            drop(follow(&mut runs, &RunId(id.clone())));
+                        }
+                    }
+                    ended.retain(|_, t| *t >= since - 60_000);
+                }
             }
-            // Bounded memory: forget finished runs once there are many.
+            // Bounded memory once there are many: forget runs that are not ours, and finished followers the
+            // ended-run scan has already seen (dropping a live follower's sender would cut its card short).
             if runs.len() > 512 {
-                runs.retain(|_, v| v.as_ref().is_some_and(|tx| !tx.is_closed()));
+                runs.retain(|id, v| {
+                    v.as_ref()
+                        .is_some_and(|tx| !tx.is_closed() || !ended.contains_key(id))
+                });
             }
         }
     })
@@ -430,5 +530,108 @@ mod tests {
         api.publish_delta(delta("r_unknown", "y", 1));
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(kit.calls().is_empty());
+    }
+
+    async fn end_run_now(store: &Store, run: &'static str, text: &'static str) {
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE runs SET status = 'done', ended_at = ?2 WHERE id = ?1",
+                    rusqlite::params![run, tx.now()],
+                )?;
+                tx.execute(
+                    "INSERT INTO run_items(lane, run_id, node_item, kind, status, ts, text)
+                     VALUES ('console:main', ?1, 'a1', 'assistant', 'done', 0, ?2)",
+                    [run, text],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn wait_close(kit: &Kit) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !kit.calls().contains(&Call::Close) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("card finished");
+    }
+
+    fn sends(kit: &Kit) -> usize {
+        kit.calls()
+            .iter()
+            .filter(|c| matches!(c, Call::Send(_)))
+            .count()
+    }
+
+    /// #380 MF-4 ①: the run ended (a quick answer) before its first delta reached the stream: the reply
+    /// is still delivered, once, with the stored text.
+    #[tokio::test]
+    async fn a_run_that_ended_before_the_stream_opened_still_gets_its_card() {
+        let (_d, store, api) = setup().await;
+        run_for(&store, "r_fast", true).await;
+        let kit = Arc::new(Kit::default());
+        let _task = spawn(
+            api.clone(),
+            store.clone(),
+            kit.clone(),
+            StreamConfig::default(),
+        );
+        tokio::task::yield_now().await;
+        end_run_now(&store, "r_fast", "好的，收到").await;
+        api.publish_delta(delta("r_fast", "好的", 1));
+        wait_close(&kit).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(sends(&kit), 1, "{:?}", kit.calls());
+        assert!(
+            kit.calls()
+                .iter()
+                .any(|c| matches!(c, Call::Update(t, _) if t == "好的，收到"))
+                || kit.calls().contains(&Call::Replace),
+            "{:?}",
+            kit.calls()
+        );
+    }
+
+    /// #380 MF-4 ②: an agent that answers with one `MessageDone` and no chunk (no delta at all).
+    #[tokio::test]
+    async fn a_run_with_no_deltas_gets_its_card_when_it_ends() {
+        let (_d, store, api) = setup().await;
+        let kit = Arc::new(Kit::default());
+        let _task = spawn(
+            api.clone(),
+            store.clone(),
+            kit.clone(),
+            StreamConfig::default(),
+        );
+        tokio::task::yield_now().await;
+        // A client turn ending is not ours.
+        run_for(&store, "r_client2", false).await;
+        end_run_now(&store, "r_client2", "client answer").await;
+        run_for(&store, "r_quiet", true).await;
+        end_run_now(&store, "r_quiet", "一次说完").await;
+        wait_close(&kit).await;
+        // More commits must not send it again.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO names(kind, ref, display, updated_at) VALUES ('chat', 'oc_fake_x', 'x', 0)",
+                    [],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(sends(&kit), 1, "{:?}", kit.calls());
+        assert_eq!(
+            kit.calls()[1],
+            Call::Send(CardTarget::Reply {
+                message_id: "om_fake_dm_r_quiet".into()
+            })
+        );
     }
 }

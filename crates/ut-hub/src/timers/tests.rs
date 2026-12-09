@@ -737,3 +737,30 @@ fn redefined_lane_timer_posts_each_definition_and_dedupes_refires() {
         .collect();
     assert_eq!(step.len(), 2, "re-fire of a posted due deduped: {step:?}");
 }
+
+/// hub-boot #380 MF-6: a cron due computed in the wrong zone (the hub first ran without `UT_TZ`) is not
+/// locked in when the zone is fixed; re-upserting in the same zone still keeps the pending due.
+#[test]
+fn a_cron_due_from_another_zone_is_recomputed() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let in_zone = |name: &'static str| TimerClock {
+        tz: TimeZone::get(name).unwrap(),
+        late_after: Duration::from_secs(120),
+    };
+    let up = |clock: TimerClock| {
+        let s = spec("job:morning", Cadence::Cron("50 7 * * *".into()));
+        store
+            .write_blocking(move |tx| upsert_in_tx(tx, &s, &clock))
+            .unwrap()
+    };
+    let utc = up(in_zone("UTC"));
+    let again = up(in_zone("UTC"));
+    assert_eq!(utc, again, "same zone keeps the pending due");
+    let tokyo = up(in_zone("Asia/Tokyo"));
+    assert_ne!(tokyo, utc, "the zone fix moves it");
+    // Tokyo has no DST: 07:50 local is 22:50 UTC.
+    let secs_of_day = (tokyo / 1000).rem_euclid(86_400);
+    assert_eq!(secs_of_day, (22 * 60 + 50) * 60);
+    assert_eq!(row(&store, "job:morning").0, tokyo);
+}

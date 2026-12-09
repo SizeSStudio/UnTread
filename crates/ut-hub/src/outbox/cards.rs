@@ -569,6 +569,34 @@ impl ApprovalCards {
                 self.remember(approval_id, &card);
                 Ok(true)
             }
+            // The owner deleted the card. Still pending: drop the ref so the next sync posts a fresh one
+            // (no client may be at hand). Decided: nothing to show any more; stop trying.
+            Err(e) if e.is_gone() => {
+                if m.status == ApprovalStatus::Pending {
+                    let id = approval_id.to_owned();
+                    let cleared = self
+                        .outbox
+                        .store()
+                        .write(move |tx| {
+                            Ok::<_, OutboxError>(tx.execute(
+                                "UPDATE approvals SET card_msg_ref = NULL
+                                 WHERE id = ?1 AND card_msg_ref = ?2 AND status = 'pending'",
+                                rusqlite::params![id, msg_ref],
+                            )?)
+                        })
+                        .await?;
+                    if let Ok(mut p) = self.pushed.lock() {
+                        p.remove(approval_id);
+                    }
+                    if cleared > 0 {
+                        warn!("pending approval card was deleted; posting it again");
+                        self.outbox.cards_changed();
+                    }
+                } else {
+                    self.remember(approval_id, &card);
+                }
+                Ok(false)
+            }
             Err(e) => {
                 warn!(error = %e, "approval card update failed");
                 Ok(false)

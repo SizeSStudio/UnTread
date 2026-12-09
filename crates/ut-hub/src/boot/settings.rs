@@ -82,6 +82,8 @@ struct ChannelsFeishu {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HubFile {
+    /// IANA zone for cron timers and triage clock text, when `UT_TZ` is not set (default: the system zone).
+    pub tz: Option<String>,
     pub feishu: FeishuFile,
     pub outbox: OutboxFile,
     pub triage: TriageFile,
@@ -216,12 +218,20 @@ impl Settings {
         Duration::from_millis(self.hub.outbox.card_tick_ms.unwrap_or(30_000).max(50))
     }
 
-    pub fn triage(&self) -> TriageConfig {
+    /// The one clock for timers and triage: `UT_TZ` > `hub.yaml` `tz` > system zone.
+    pub fn timer_clock(&self) -> crate::timers::TimerClock {
+        crate::timers::TimerClock::from_env_or(self.hub.tz.as_deref())
+    }
+
+    /// `clock` is [`Self::timer_clock`]: triage writes message times in the same zone the timers use,
+    /// unless `triage.tz_offset_min` pins an offset.
+    pub fn triage(&self, clock: &crate::timers::TimerClock) -> TriageConfig {
         let t = &self.hub.triage;
         let d = TriageConfig::default();
+        let zone_offset = clock.tz.to_offset(jiff::Timestamp::now()).seconds() / 60;
         TriageConfig {
             batch: t.batch.unwrap_or(d.batch).max(1),
-            tz_offset_min: t.tz_offset_min.unwrap_or(d.tz_offset_min),
+            tz_offset_min: t.tz_offset_min.unwrap_or(zone_offset),
             owner_ref: self.owner_feishu.clone(),
             agent_timeout: t
                 .agent_timeout_s
@@ -348,7 +358,12 @@ mod tests {
         assert_eq!(s.outbox_tick(), Duration::from_millis(500));
         assert_eq!(s.sender().max_attempts, 2);
         assert_eq!(s.triage_interval(), Duration::from_secs(5));
-        assert_eq!(s.triage().owner_ref.as_deref(), Some("ou_fake_owner"));
+        assert_eq!(
+            s.triage(&crate::timers::TimerClock::default())
+                .owner_ref
+                .as_deref(),
+            Some("ou_fake_owner")
+        );
     }
 
     #[test]

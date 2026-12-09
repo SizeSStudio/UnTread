@@ -161,6 +161,8 @@ struct ToMainLane;
 
 impl TimerHandler for ToMainLane {
     fn fire(&self, tx: &WriteTx<'_>, t: &Fired) -> Result<(), StoreError> {
+        crate::lane::ensure_main_lane(tx)
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         let text = t
             .payload
             .get("text")
@@ -218,15 +220,19 @@ impl TimerHandler for Wake {
 pub fn handlers(sender_kick: Option<Arc<Notify>>, nodes: NodeHub, lanes: Lanes) -> Handlers {
     let rt = tokio::runtime::Handle::current();
     let mut h: Handlers = Handlers::new();
-    if let Some(kick) = sender_kick {
-        h.insert(
-            TimerKind::Outbox,
-            Arc::new(Wake {
-                rt: rt.clone(),
-                wake: Arc::new(move || kick.notify_one()),
-            }),
-        );
-    }
+    // Shadow mode has no sender: outbox deadlines are acknowledged (nothing is sent in shadow), not
+    // reported as undeliverable five times and then as a failure on the main lane.
+    let outbox_wake: Arc<dyn Fn() + Send + Sync> = match sender_kick {
+        Some(kick) => Arc::new(move || kick.notify_one()),
+        None => Arc::new(|| tracing::debug!("outbox timer in shadow mode: nothing to send")),
+    };
+    h.insert(
+        TimerKind::Outbox,
+        Arc::new(Wake {
+            rt: rt.clone(),
+            wake: outbox_wake,
+        }),
+    );
     let rt2 = rt.clone();
     let node_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         lanes.wake();
@@ -248,6 +254,8 @@ pub fn handlers(sender_kick: Option<Arc<Notify>>, nodes: NodeHub, lanes: Lanes) 
     }
     h.insert(TimerKind::Schedule, Arc::new(ToMainLane));
     h.insert(TimerKind::Followup, Arc::new(ToMainLane));
+    // A patrol timer without a lane would otherwise be undeliverable; the owner sees it on the main lane.
+    h.insert(TimerKind::Patrol, Arc::new(ToMainLane));
     h
 }
 

@@ -296,6 +296,10 @@ pub struct Outbox {
     store: Store,
     /// Something about a card changed (new card, decision, send result): the Feishu card loop re-syncs.
     cards: Arc<Notify>,
+    /// Something may be ready to send (a no-confirm draft, an approval, a retry): the sender runs a pass
+    /// now instead of at its next tick. One per outbox, so every path that commits a sendable row (MCP,
+    /// card clicks, client commands) wakes the same sender.
+    sender: Arc<Notify>,
 }
 
 impl std::fmt::Debug for Outbox {
@@ -869,6 +873,7 @@ impl Outbox {
         Self {
             store,
             cards: Arc::new(Notify::new()),
+            sender: Arc::new(Notify::new()),
         }
     }
 
@@ -883,6 +888,15 @@ impl Outbox {
 
     pub(crate) fn cards_changed(&self) {
         self.cards.notify_one();
+    }
+
+    /// Wakes [`sender::Sender::run`] ([`sender::Sender::new`] waits on this signal).
+    pub fn sender_signal(&self) -> Arc<Notify> {
+        self.sender.clone()
+    }
+
+    pub(crate) fn kick_sender(&self) {
+        self.sender.notify_one();
     }
 
     /// `untread.send`: store the draft (and its card), return at once. Never blocks on the owner. The
@@ -903,6 +917,8 @@ impl Outbox {
             .await?;
         if rec.approval_id.is_some() {
             self.cards_changed();
+        } else {
+            self.kick_sender();
         }
         Ok(rec)
     }
@@ -914,6 +930,7 @@ impl Outbox {
         let (outcome, notify_cards) = self.store.write(move |tx| decide_in_tx(tx, &click)).await?;
         if notify_cards {
             self.cards_changed();
+            self.kick_sender();
         }
         Ok(outcome)
     }
@@ -955,9 +972,12 @@ impl Outbox {
         confirm_maybe_sent: bool,
     ) -> Result<OutboxStatus, OutboxError> {
         let id = outbox_id.to_owned();
-        self.store
+        let status = self
+            .store
             .write(move |tx| retry_in_tx(tx, &id, draft_version, confirm_maybe_sent))
-            .await
+            .await?;
+        self.kick_sender();
+        Ok(status)
     }
 
     /// I replied myself where the draft was going (or the trigger was withdrawn): drop the draft and its card.
