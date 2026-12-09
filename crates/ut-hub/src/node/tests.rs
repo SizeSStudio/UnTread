@@ -1777,16 +1777,16 @@ async fn events_lost_records_a_notice_and_moves_the_cursor() {
 }
 
 /// Wiring ② M2: a node that never fills a gap (old build, bug) doesn't stall the run either: past
-/// three heartbeat periods the hub records the loss itself.
+/// `GAP_GIVE_UP_BEATS` heartbeat periods the hub records the loss itself.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_gap_nobody_fills_is_skipped_after_three_heartbeats() {
+async fn a_gap_nobody_fills_is_skipped_after_the_give_up_limit() {
     let r = rig_with(fast()).await;
     let mut node = connect(&r.hub, None);
     node.granted().await;
     r.lanes.post(user("m1", "hello")).await.unwrap();
     let (_id, s) = node.start().await;
     node.event(&s.fence, 1, chunk_ev("a")).await;
-    for _ in 0..20 {
+    for _ in 0..80 {
         node.event(&s.fence, 3, tool_ev()).await;
         tokio::time::sleep(Duration::from_millis(100)).await;
         let n: i64 = val(
@@ -1810,6 +1810,49 @@ async fn a_gap_nobody_fills_is_skipped_after_three_heartbeats() {
     )
     .await;
     assert!(notice.contains("第 2–2 条"), "{notice}");
+}
+
+/// #374 round 2 N1 (reproduced): past the give-up limit, an event from a node that doesn't own the
+/// run must not record the owner's gap as lost or move the cursor; the owner's resend still lands.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreign_event_past_the_limit_does_not_skip_the_owners_gap() {
+    let r = rig_with(fast()).await;
+    add_node(&r.store, "dev_vps", 1).await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    let other = connect_as(&r.hub, "dev_vps", vec![probe("agy", true)], None, vec![]);
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (_id, s) = node.start().await;
+    node.event(&s.fence, 1, chunk_ev("a")).await;
+    // The owner's gap opens (2 missing) and stays open past the limit.
+    node.event(&s.fence, 3, tool_ev()).await;
+    let limit = u64::from(fast().heartbeat_ms) * 40;
+    tokio::time::sleep(Duration::from_millis(limit + 500)).await;
+    for _ in 0..5 {
+        other.event(&s.fence, 999, tool_ev()).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let notices: i64 = val(
+        &r.store,
+        "SELECT COUNT(*) FROM run_items WHERE kind = 'notice'".into(),
+    )
+    .await;
+    assert_eq!(
+        notices, 0,
+        "a foreign event recorded the owner's gap as lost"
+    );
+    assert!(run_seq(&r.store, &s.fence.run).await < 999);
+    // The owner fills the gap; nothing was skipped.
+    node.event(&s.fence, 2, chunk_ev("b")).await;
+    node.event(&s.fence, 3, tool_ev()).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM run_items WHERE node_item = 't'",
+        1,
+    )
+    .await;
+    assert_eq!(run_seq(&r.store, &s.fence.run).await, 3);
 }
 
 /// Same-batch 7 (reproduced): a lane no node can take backs off and ends in「等你」, not a 10 s loop.

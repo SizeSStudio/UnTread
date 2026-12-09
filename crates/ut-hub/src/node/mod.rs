@@ -52,9 +52,14 @@ use self::seat::{NodeFact, SeatConfig, SeatOut, SlotAgents};
 
 /// Shortest spacing between two gap re-acks to one node (a burst past one gap draws one ack).
 const GAP_ACK_MS: TsMs = 250;
-/// A gap still open after this many heartbeat periods (a full resend round or more) is recorded as
-/// lost by the hub and skipped: an old node, or a bug, must not stall the run.
-const GAP_GIVE_UP_BEATS: i64 = 3;
+/// A gap still open after this many heartbeat periods (10 min at the default 15 s) is recorded as lost
+/// by the hub and skipped: an old node, or a bug, must not stall the run. Long on purpose: a node
+/// replaying a big backlog over a slow relay still has the events (#374 round 2 N2); a node that
+/// really can't resend says so at once with `EventsLost`.
+const GAP_GIVE_UP_BEATS: i64 = 40;
+/// Largest range one `EventsLost` may cover: a bogus `to_seq` (`u64::MAX`) must not push the
+/// cursor out of `i64` or past anything the node could have produced.
+const EVENTS_LOST_MAX_SPAN: u64 = 1 << 20;
 
 /// Node link timings (README Q6). The lease must stay under the takeover time (S3).
 #[derive(Debug, Clone)]
@@ -122,7 +127,8 @@ struct Placed {
     /// prune only what survives a hub restart.
     persisted: u64,
     /// A gap the node has not filled: `(expected seq, first refused at)`. Past
-    /// [`GAP_GIVE_UP_BEATS`] heartbeats the hub records the loss itself and moves on.
+    /// [`GAP_GIVE_UP_BEATS`] heartbeats the hub records the loss itself and moves on, but only for
+    /// the node that owns the run under a current fence.
     gap: Option<(u64, TsMs)>,
     /// Consecutive heartbeats from its node that did not list it / listed its session idle.
     missing: u8,

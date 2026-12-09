@@ -25,7 +25,7 @@ use ut_protocol::node::{
 };
 
 use super::launch::{apply_stale, give_back, not_applied, store_err};
-use super::{GAP_GIVE_UP_BEATS, NodeHub, Pending, lock, seat};
+use super::{EVENTS_LOST_MAX_SPAN, GAP_GIVE_UP_BEATS, NodeHub, Pending, lock, seat};
 use crate::lane::{
     Accept, LaneError, RunEnd, StaleWhy, accept_event, check_fence, end_run, finish_run,
     interject_result, set_session_ref, wire_str,
@@ -825,9 +825,14 @@ async fn event(
     let res = hub
         .store()
         .write(move |tx| {
-            if let Some(from) = give_up {
-                tracing::warn!(run = %ev.fence.run, from, to = ev.seq - 1, "node never filled a gap; recording it as lost");
-                mark_lost(tx, &ev.fence, from, ev.seq - 1, None).map_err(store_err)?;
+            // Only for the run's own node under a current fence, and from the database cursor: an
+            // event from another node or an old attempt must not move the cursor (#374 round 2 N1).
+            if give_up.is_some()
+                && let Some(last) = owned_cursor(tx, &dev, &ev.fence).map_err(store_err)?
+                && last + 1 < ev.seq
+            {
+                tracing::warn!(run = %ev.fence.run, from = last + 1, to = ev.seq - 1, "node never filled a gap; recording it as lost");
+                mark_lost(tx, &ev.fence, last + 1, ev.seq - 1, None).map_err(store_err)?;
             }
             apply(tx, &dev, &ev, &mut |_| next).map_err(store_err)
         })
@@ -887,7 +892,7 @@ async fn events_lost(
     out: &mpsc::Sender<HubToNode>,
     l: EventsLost,
 ) {
-    if l.to_seq < l.from_seq {
+    if l.to_seq < l.from_seq || l.to_seq - l.from_seq >= EVENTS_LOST_MAX_SPAN {
         return;
     }
     flush_streams(hub, Some(&l.fence.run)).await;
@@ -896,18 +901,8 @@ async fn events_lost(
     let res = hub
         .store()
         .write(move |tx| {
-            let owner: Option<Option<String>> = tx
-                .query_row(
-                    "SELECT node_id FROM runs WHERE id = ?1",
-                    [&lost.fence.run.0],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if !matches!(owner, Some(Some(ref n)) if *n == dev.0) {
+            let Some(last) = owned_cursor(tx, &dev, &lost.fence).map_err(store_err)? else {
                 return Ok::<_, StoreError>(None);
-            }
-            let Ok(last) = check_fence(tx, &lost.fence).map_err(store_err)? else {
-                return Ok(None);
             };
             if lost.to_seq <= last {
                 return Ok(Some(true)); // already past it
@@ -935,6 +930,25 @@ async fn events_lost(
         Ok(None) => {}
         Err(e) => tracing::warn!(node = %device, error = %e, "recording lost events failed"),
     }
+}
+
+/// The run's database cursor, if `device` owns the run and `fence` is current; else `None`.
+fn owned_cursor(
+    tx: &WriteTx<'_>,
+    device: &DeviceId,
+    fence: &Fence,
+) -> Result<Option<u64>, LaneError> {
+    let owner: Option<Option<String>> = tx
+        .query_row(
+            "SELECT node_id FROM runs WHERE id = ?1",
+            [&fence.run.0],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if !matches!(owner, Some(Some(ref n)) if *n == device.0) {
+        return Ok(None);
+    }
+    Ok(check_fence(tx, fence)?.ok())
 }
 
 /// Records `from..=to` of a run as lost: a `notice` item the timeline shows, and the cursor moved to
