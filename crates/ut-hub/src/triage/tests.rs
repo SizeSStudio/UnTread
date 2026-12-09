@@ -1528,3 +1528,448 @@ async fn deferral_reply_does_not_mark_answered_or_suppress_floor_live_and_eval_n
     assert_eq!(cand.events[0].level.as_deref(), Some("watch"));
     assert_eq!(cand.events[0].state, "open");
 }
+
+// ------------------------------------------------------------------ round 5 (Q10: F1–F4)
+
+/// Regression (round 5 F1, reproduced): a bad review combined with a new `@owner` decide message
+/// must split into pure-batch / pure-reviews so the new message becomes `decide` (not tainted into
+/// `suspects` -> `watch`), while the bad review is isolated on its own (keeping its event `open`)
+/// without spinning backoff via `has_provable_work`.
+#[tokio::test]
+async fn bad_review_splits_and_isolates_without_tainting_new_decide_message_f1() {
+    let r = rig().await;
+    // 1. Create an open `reply` event whose later owner reply triggers a broken review.
+    r.say("om_fake_f1_old", GROUP, ALEX, T0, "请确认☠坏审复☠事项")
+        .await;
+    let seed_agent = Scripted::new(|p| {
+        let idx = msg_lines(p).position(|l| l.contains("坏审复")).unwrap();
+        json!({ "events": [{ "msgs": [idx], "kind": "ask", "level": "reply", "summary": "Alex 问☠坏审复☠事项" }] })
+            .to_string()
+    });
+    r.triage(seed_agent).run_once().await.unwrap();
+    r.reply(
+        "om_fake_f1_owner_reply",
+        GROUP,
+        OWNER,
+        T0 + 1_000,
+        "已处理",
+        "om_fake_f1_old",
+    )
+    .await;
+
+    // 2. A brand-new `@owner` decide message arrives while that bad review is pending.
+    r.send(
+        "om_fake_f1_new_decide",
+        GROUP,
+        BAILEY,
+        T0 + 2_000,
+        "@本人 合同今天签不签，请拍板？",
+        Rel {
+            mentions: vec![(OWNER, "本人")],
+            ..Rel::default()
+        },
+    )
+    .await;
+
+    let agent = Scripted::new(|p| {
+        if p.contains("坏审复") {
+            "崩了".into()
+        } else if let Some(idx) = msg_lines(p).position(|l| l.contains("请拍板")) {
+            json!({ "events": [{ "msgs": [idx], "kind": "decision", "level": "decide", "summary": "Bailey 问合同今天签不签" }] })
+                .to_string()
+        } else if let Some(idx) = msg_lines(p).position(|l| l.contains("报价单")) {
+            json!({ "events": [{ "msgs": [idx], "kind": "ask", "level": "reply", "summary": "Bailey 问报价单能不能批" }] })
+                .to_string()
+        } else {
+            json!({ "events": [] }).to_string()
+        }
+    });
+    let t = Triage::new(
+        r.store.clone(),
+        agent.clone(),
+        RolesHandle::fixed(RoleTable::defaults()),
+        TriageConfig {
+            owner_ref: Some(OWNER.into()),
+            max_failures: 2,
+            backoff: std::time::Duration::ZERO,
+            ..TriageConfig::default()
+        },
+    );
+
+    for _ in 0..20 {
+        match t.run_once().await {
+            Ok(rep) if rep.messages == 0 && rep.reviewed == 0 => break,
+            Ok(_) | Err(TriageError::Output(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    let evs = r.events();
+    assert!(
+        evs.iter()
+            .any(|e| e.1 == "decide" && e.2.contains("合同今天签不签") && e.3 == "open"),
+        "new @owner decide message must become open decide, not tainted watch: {evs:?}"
+    );
+    assert!(
+        evs.iter()
+            .any(|e| e.1 == "reply" && e.2.contains("坏审复") && e.3 == "open"),
+        "bad review's event must stay open: {evs:?}"
+    );
+
+    // 3. Subsequent new messages are not blocked by the already-isolated bad review.
+    r.say(
+        "om_fake_f1_after",
+        GROUP,
+        BAILEY,
+        T0 + 3_000,
+        "报价单今天能批吗？",
+    )
+    .await;
+    let rep = t.run_once().await.unwrap();
+    assert_eq!(rep.events_open, 1);
+    assert_eq!(rep.reviewed, 0, "isolated bad review must stay excluded");
+
+    // 4. With backoff > 0 and only a broken review (no other messages), `has_provable_work`
+    // must not keep clearing backoff once the review is isolated.
+    let r2 = rig().await;
+    r2.say("om_fake_f1_b", GROUP, ALEX, T0, "请确认☠坏审复2☠")
+        .await;
+    let seed2 = Scripted::new(|p| {
+        let idx = msg_lines(p).position(|l| l.contains("坏审复2")).unwrap();
+        json!({ "events": [{ "msgs": [idx], "kind": "ask", "level": "reply", "summary": "Alex 问☠坏审复2☠" }] })
+            .to_string()
+    });
+    r2.triage(seed2).run_once().await.unwrap();
+    r2.reply(
+        "om_fake_f1_b_reply",
+        GROUP,
+        OWNER,
+        T0 + 1_000,
+        "已处理",
+        "om_fake_f1_b",
+    )
+    .await;
+    let bad_only = Scripted::new(|_| "崩了".into());
+    let t2 = Triage::new(
+        r2.store.clone(),
+        bad_only.clone(),
+        RolesHandle::fixed(RoleTable::defaults()),
+        TriageConfig {
+            max_failures: 1,
+            backoff: std::time::Duration::from_secs(60),
+            ..TriageConfig::default()
+        },
+    );
+    // First pass processes the owner reply as skipped (`batch = [owner]`, `reviews = [E0]`) ->
+    // `needs_model = true` fails and isolates `E0`; next pass must stay deferred in backoff.
+    assert!(matches!(t2.run_once().await, Err(TriageError::Output(_))));
+    let rep2 = t2.run_once().await.unwrap();
+    assert!(
+        rep2.deferred,
+        "lone broken review must preserve exponential backoff after isolation"
+    );
+}
+
+/// Regression (round 5 F2, reproduced): an owner reply past `LIMIT` is not shown in the batch's
+/// prompt, so it must neither annotate `（本人已在后面回过）` nor suppress `needs_floor` / in-batch
+/// events; an out-of-table deferral past `LIMIT` leaves the `@owner` question raised (and open).
+#[tokio::test]
+async fn owner_out_of_table_deferral_past_limit_does_not_suppress_event_f2() {
+    // Part A: model respects prompt rule 3 (skips lines marked `本人已在后面回过` unless it sees
+    // the deferral text in the same prompt).
+    let r = rig().await;
+    r.send(
+        "om_fake_f2_q",
+        GROUP,
+        ALEX,
+        T0,
+        "@本人 合同今天能签吗？",
+        Rel {
+            mentions: vec![(OWNER, "本人")],
+            ..Rel::default()
+        },
+    )
+    .await;
+    // Fill the rest of LIMIT = 3 with unrelated group messages so the owner's reply falls into the
+    // next batch.
+    r.say("om_fake_f2_fill1", GROUP, BAILEY, T0 + 1_000, "早安")
+        .await;
+    r.say(
+        "om_fake_f2_fill2",
+        GROUP,
+        BAILEY,
+        T0 + 2_000,
+        "今天天气不错",
+    )
+    .await;
+    // Out-of-table deferral from the owner, past LIMIT.
+    r.reply(
+        "om_fake_f2_defer",
+        GROUP,
+        OWNER,
+        T0 + 3_000,
+        "先挂着，容我想想",
+        "om_fake_f2_q",
+    )
+    .await;
+    assert!(!looks_deferral(Some("先挂着，容我想想")));
+
+    let agent = Scripted::new(|p| {
+        let mut events = Vec::new();
+        for (idx, line) in msg_lines(p).enumerate() {
+            if line.contains("合同今天能签吗") {
+                // Realistic model obeys prompt rule 3: skips if told owner replied without seeing
+                // the deferral text in this prompt.
+                let marked_replied = line.contains("本人已在后面回过");
+                let sees_deferral = p.contains("先挂着");
+                if !marked_replied || sees_deferral {
+                    events.push(json!({
+                        "msgs": [idx],
+                        "kind": "decision",
+                        "level": "decide",
+                        "summary": "Alex 问合同今天能不能签"
+                    }));
+                }
+            }
+        }
+        // In reviews: `先挂着，容我想想` is not settled -> settled stays empty.
+        json!({ "events": events, "settled": [] }).to_string()
+    });
+    let t = Triage::new(
+        r.store.clone(),
+        agent.clone(),
+        RolesHandle::fixed(RoleTable::defaults()),
+        TriageConfig {
+            batch: 3,
+            owner_ref: Some(OWNER.into()),
+            backoff: std::time::Duration::ZERO,
+            ..TriageConfig::default()
+        },
+    );
+
+    // Pass 1: batch 1 has [q, fill1, fill2]; owner reply is NOT in prompt 1.
+    let rep1 = t.run_once().await.unwrap();
+    let prompt1 = agent.prompts.lock().unwrap()[0].clone();
+    assert!(
+        !prompt1.contains("先挂着"),
+        "owner reply past LIMIT must not be in batch 1 prompt: {prompt1}"
+    );
+    assert!(
+        !msg_lines(&prompt1).any(|l| l.contains("本人已在后面回过")),
+        "prompt must not claim owner replied when that reply is not in the batch: {prompt1}"
+    );
+    assert_eq!(rep1.events_open, 1);
+
+    // Pass 2: processes the owner reply + reviews the open decide event -> stays open.
+    let rep2 = t.run_once().await.unwrap();
+    assert_eq!(rep2.reviewed, 1);
+    let evs = r.events();
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].1, "decide");
+    assert_eq!(evs[0].3, "open");
+
+    // Part B: even if the model skips everything (`{"events": []}`), `needs_floor` still fires on
+    // batch 1 because the unseen reply must not set `owner_replied_after`.
+    let r_floor = rig().await;
+    r_floor
+        .send(
+            "om_fake_f2b_q",
+            GROUP,
+            ALEX,
+            T0,
+            "@本人 方案确认一下？",
+            Rel {
+                mentions: vec![(OWNER, "本人")],
+                ..Rel::default()
+            },
+        )
+        .await;
+    r_floor
+        .say("om_fake_f2b_fill1", GROUP, BAILEY, T0 + 1_000, "收到")
+        .await;
+    r_floor
+        .say("om_fake_f2b_fill2", GROUP, BAILEY, T0 + 2_000, "好的")
+        .await;
+    r_floor
+        .reply(
+            "om_fake_f2b_defer",
+            GROUP,
+            OWNER,
+            T0 + 3_000,
+            "先挂着，容我想想",
+            "om_fake_f2b_q",
+        )
+        .await;
+    let empty_agent = Scripted::fixed(json!({ "events": [] }));
+    let t_floor = Triage::new(
+        r_floor.store.clone(),
+        empty_agent.clone(),
+        RolesHandle::fixed(RoleTable::defaults()),
+        TriageConfig {
+            batch: 3,
+            owner_ref: Some(OWNER.into()),
+            backoff: std::time::Duration::ZERO,
+            ..TriageConfig::default()
+        },
+    );
+    let rep_floor = t_floor.run_once().await.unwrap();
+    assert_eq!(
+        rep_floor.events_floor, 1,
+        "unseen owner reply past LIMIT must not suppress the floor"
+    );
+    assert_eq!(
+        r_floor.events().len(),
+        1,
+        "message must be raised as watch, not skipped"
+    );
+    assert_eq!(r_floor.events()[0].1, "watch");
+}
+
+/// Regression (round 5 F3, reproduced): when no other provable work exists, single-suspect
+/// retries rotate through `suspects` via a cursor so a bad message in front cannot starve a
+/// recovered decide message behind it.
+#[tokio::test]
+async fn suspects_round_robin_retry_processes_recovered_decide_message_f3() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let r = rig().await;
+    r.say("om_fake_f3_bad", GROUP, ALEX, T0, "☠永久坏消息☠")
+        .await;
+    r.say(
+        "om_fake_f3_decide",
+        GROUP,
+        BAILEY,
+        T0 + 1_000,
+        "合同今天签不签，请拍板？",
+    )
+    .await;
+
+    let outage = Arc::new(AtomicBool::new(true));
+    let outage_c = outage.clone();
+    let agent = Scripted::new(move |p| {
+        if outage_c.load(Ordering::SeqCst) || p.contains("永久坏消息") {
+            "崩了".into()
+        } else {
+            let idx = msg_lines(p).position(|l| l.contains("请拍板")).unwrap();
+            json!({ "events": [{ "msgs": [idx], "kind": "decision", "level": "decide", "summary": "Bailey 问合同今天签不签" }] })
+                .to_string()
+        }
+    });
+    let t = Triage::new(
+        r.store.clone(),
+        agent.clone(),
+        RolesHandle::fixed(RoleTable::defaults()),
+        TriageConfig {
+            max_failures: 1,
+            backoff: std::time::Duration::ZERO,
+            ..TriageConfig::default()
+        },
+    );
+
+    // During temporary outage, both messages get isolated into `suspects`:
+    // pass 1 halves [bad, decide] -> 1; pass 2 isolates bad; pass 3 isolates decide.
+    for _ in 0..3 {
+        assert!(matches!(t.run_once().await, Err(TriageError::Output(_))));
+    }
+
+    // Model recovers for normal messages; no new messages arrive.
+    outage.store(false, Ordering::SeqCst);
+
+    let mut processed = false;
+    for _ in 0..10 {
+        match t.run_once().await {
+            Ok(rep) if rep.events_open > 0 => {
+                processed = true;
+                break;
+            }
+            Ok(_) | Err(TriageError::Output(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert!(
+        processed,
+        "recovered decide message behind a bad suspect must eventually be processed without new messages"
+    );
+    let evs = r.events();
+    assert!(
+        evs.iter()
+            .any(|e| e.1 == "decide" && e.2.contains("合同今天签不签") && e.3 == "open"),
+        "expected open decide event, got: {evs:?}"
+    );
+}
+
+/// Regression (round 5 F4): `digest()` only lists chats and people from triaged messages
+/// (`done` / `skipped`) and appends `另有 N 条消息待分拣` when pending messages remain in window.
+#[tokio::test]
+async fn digest_only_counts_triaged_messages_and_notes_pending_count_f4() {
+    let r = rig().await;
+    const GROUP2: &str = "oc_fake_group2";
+    r.store
+        .write(|tx| {
+            upsert_name(tx, "chat", GROUP2, "B 需求群", tx.now())?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    // Triage one message in GROUP from ALEX.
+    r.say("om_fake_f4_done", GROUP, ALEX, T0, "午饭吃什么")
+        .await;
+    r.triage(Scripted::fixed(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+
+    // Leave two messages pending in GROUP2 from BAILEY inside the window, plus one outside.
+    r.say(
+        "om_fake_f4_p1",
+        GROUP2,
+        BAILEY,
+        T0 + 1_000,
+        "需求评审改到三点",
+    )
+    .await;
+    r.say("om_fake_f4_p2", GROUP2, BAILEY, T0 + 2_000, "大家看下文档")
+        .await;
+    r.say(
+        "om_fake_f4_outside",
+        GROUP2,
+        BAILEY,
+        T0 + 50_000,
+        "窗口外消息",
+    )
+    .await;
+
+    let d = r
+        .store
+        .read_blocking(|c| Ok::<_, StoreError>(digest(c, T0, T0 + 10_000, 480)?))
+        .unwrap();
+    assert_eq!(d.chats_read, vec!["A 项目群"]);
+    assert_eq!(d.people_read, vec!["Alex"]);
+    assert!(
+        !d.text.contains("B 需求群") && !d.text.contains("Bailey"),
+        "pending chats/people must not be claimed as read: {}",
+        d.text
+    );
+    assert!(
+        d.text.contains("另有 2 条消息待分拣"),
+        "pending count in window must be noted at the end of digest: {}",
+        d.text
+    );
+
+    // Once all messages are triaged, both chats/people appear and the pending note disappears.
+    r.triage(Scripted::fixed(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    let d2 = r
+        .store
+        .read_blocking(|c| Ok::<_, StoreError>(digest(c, T0, T0 + 10_000, 480)?))
+        .unwrap();
+    assert_eq!(d2.chats_read, vec!["A 项目群", "B 需求群"]);
+    assert_eq!(d2.people_read, vec!["Alex", "Bailey"]);
+    assert!(
+        !d2.text.contains("待分拣"),
+        "no pending note when window has no pending messages: {}",
+        d2.text
+    );
+}

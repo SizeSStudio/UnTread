@@ -28,10 +28,13 @@
 //!   (respect the model); for an event raised earlier, it goes into the next batch's「已有事项」section and
 //!   closes only when listed in `settled` (with the deferral keyword list as a keep-open fallback).
 //! - The agent being unreachable (or timing out, or no node) only backs off: it never counts against a
-//!   message. A batch whose *output* keeps breaking is halved until one message breaks it alone; such
-//!   messages are collected into `suspects`, excluded from `load_batch`, and given up on (each as a `watch`
-//!   event quoting it) only after another batch that actually calls the model succeeds. When no provable
-//!   batch exists, exponential backoff is preserved.
+//!   message. When a combined batch+reviews call keeps breaking, it splits into pure-batch and
+//!   pure-reviews passes so broken reviews never taint new messages (F1); broken reviews are isolated
+//!   alone (keeping their events `open`). A pure-message batch whose *output* keeps breaking is halved
+//!   until one message breaks it alone (`reviews.is_empty() && real.len() == 1`); such messages are
+//!   collected into `suspects`, excluded from `load_batch`, and given up on (each as a `watch` event
+//!   quoting it) only after another batch that actually calls the model succeeds. When no other
+//!   provable work exists, single-suspect retries rotate via a cursor (F3) while preserving backoff.
 
 pub mod eval;
 
@@ -583,20 +586,48 @@ pub struct TriageReport {
     pub reviewed: usize,
 }
 
+/// Identifies one reviewable `(event_id, owner_reply_ref)` pair for F1 isolation.
+type ReviewKey = (i64, String);
+
+/// Result of picking one suspect for a round-robin fallback retry (F3).
+type FallbackBatch = (i64, Vec<BatchMessage>, Vec<ChatMsg>);
+
+/// Split state after a combined batch+reviews call hits `max_failures` (F1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitMode {
+    /// Normal: pending messages and pending reviews share one model call.
+    Combined,
+    /// Split phase 1: run pending messages alone (`reviews = []`), never tainted by reviews.
+    BatchOnly,
+    /// Split phase 2: run pending reviews alone (`batch = []`), isolating broken reviews if needed.
+    ReviewsOnly,
+}
+
 /// Retry state across passes.
 #[derive(Debug)]
 struct Failures {
     /// Failures in a row of any kind: sets the backoff.
     in_a_row: u32,
-    /// Unreadable outputs in a row on the current batch: decides halving. The agent being unavailable
-    /// never counts here.
+    /// Unreadable outputs in a row on the current batch: decides splitting / halving. The agent
+    /// being unavailable never counts here.
     bad_output: u32,
     next_try: Option<Instant>,
-    /// Current batch size: halved while a batch keeps failing, doubled back up on each success.
+    /// Current batch size: halved while a pure-message batch keeps failing, doubled back up on
+    /// each success.
     size: usize,
-    /// Messages that broke the model alone, set aside until another batch that actually calls the
-    /// model succeeds (N3/N4).
+    /// Messages that broke the model alone (with `reviews.is_empty()`), set aside until another
+    /// batch that actually calls the model succeeds (N3/N4/F1).
     suspects: BTreeMap<i64, BatchMessage>,
+    /// Round-robin cursor over `suspects` (last tried row id) when no other provable work remains
+    /// (F3).
+    suspect_cursor: Option<i64>,
+    /// Whether messages and reviews are currently split into separate calls (F1).
+    split_mode: SplitMode,
+    /// Current review chunk size when bisecting broken reviews (F1).
+    review_size: usize,
+    /// Reviews (`(event_id, reply_ref)`) that repeatedly broke the model alone: excluded from
+    /// `load_reviews` while keeping their events `open` so they never block new messages (F1).
+    bad_reviews: BTreeSet<ReviewKey>,
 }
 
 pub struct Triage {
@@ -754,8 +785,12 @@ type OpenReplyEvent = (
     Option<String>,
 );
 
-/// Open `reply` / `decide` events with an owner reply the model has not judged yet.
-fn load_reviews(conn: &rusqlite::Connection) -> Result<Vec<Review>, TriageError> {
+/// Open `reply` / `decide` events with an owner reply the model has not judged yet, excluding any
+/// `(event_id, reply_ref)` isolated for repeatedly producing bad output (F1).
+fn load_reviews(
+    conn: &rusqlite::Connection,
+    exclude: &BTreeSet<ReviewKey>,
+) -> Result<Vec<Review>, TriageError> {
     let open: Vec<OpenReplyEvent> = conn
         .prepare_cached(
             "SELECT id, msg_ids_json, summary, chat_ref, actor_ref, reviewed_ref FROM events
@@ -795,6 +830,12 @@ fn load_reviews(conn: &rusqlite::Connection) -> Result<Vec<Review>, TriageError>
             continue;
         };
         if reviewed.as_deref() == Some(o.msg_ref.as_str()) {
+            continue;
+        }
+        if exclude
+            .iter()
+            .any(|(eid, rref)| *eid == id && rref == &o.msg_ref)
+        {
             continue;
         }
         let text = rows
@@ -842,10 +883,14 @@ fn apply_reviews(
     Ok(closed)
 }
 
-/// Whether there is any work excluding `exclude` that would actually invoke the model (a non-owner
-/// pending message or a pending review).
-fn has_provable_work(conn: &rusqlite::Connection, exclude: &[i64]) -> Result<bool, TriageError> {
-    let excluded_json = serde_json::to_string(exclude).unwrap_or_else(|_| "[]".to_owned());
+/// Whether there is any work excluding `exclude_msgs` and `exclude_reviews` that would actually
+/// invoke the model (a non-owner pending message or an un-isolated pending review).
+fn has_provable_work(
+    conn: &rusqlite::Connection,
+    exclude_msgs: &[i64],
+    exclude_reviews: &BTreeSet<ReviewKey>,
+) -> Result<bool, TriageError> {
+    let excluded_json = serde_json::to_string(exclude_msgs).unwrap_or_else(|_| "[]".to_owned());
     let has_msg: bool = conn
         .prepare_cached(
             "SELECT 1 FROM messages
@@ -858,12 +903,18 @@ fn has_provable_work(conn: &rusqlite::Connection, exclude: &[i64]) -> Result<boo
     if has_msg {
         return Ok(true);
     }
-    Ok(!load_reviews(conn)?.is_empty())
+    Ok(!load_reviews(conn, exclude_reviews)?.is_empty())
 }
 
 /// Up to `limit` pending messages (excluding every id in `exclude`), the owner's messages in the
 /// same chats as context (DM replies are stored `skipped` but the model must see them), and the
 /// chats' messages for the "answered" rule.
+///
+/// F2: `view` only includes owner messages that actually appear in `batch` (shown in the prompt),
+/// so `owner_replied_after`, the prompt annotation and in-batch `event_answered` are always
+/// consistent with what the model sees; later owner replies past `LIMIT` or `CONTEXT_MAX` are
+/// handled after storage by `close_answered` / `load_reviews`. Non-owner messages remain in `view`
+/// so soft answers still detect an asker speaking again afterwards.
 fn load_batch(
     conn: &rusqlite::Connection,
     limit: usize,
@@ -886,7 +937,7 @@ fn load_batch(
         *e = (*e).min(r.msg.ts);
     }
     let pending_ids: HashSet<i64> = pending.iter().map(|r| r.id).collect();
-    let mut view: Vec<ChatMsg> = Vec::new();
+    let mut all_chat_rows: Vec<Row> = Vec::new();
     let mut context: Vec<Row> = Vec::new();
     for (chat, t) in &since {
         for r in chat_view(conn, chat, t - CONTEXT_BEFORE_MS)? {
@@ -898,7 +949,7 @@ fn load_batch(
                     pending: false,
                 });
             }
-            view.push(r.msg);
+            all_chat_rows.push(r);
         }
     }
     context.sort_by_key(|r| std::cmp::Reverse(r.msg.ts));
@@ -909,6 +960,12 @@ fn load_batch(
         .chain(context.into_iter().map(|r| (r, true)))
         .collect();
     rows.sort_by_key(|(r, _)| (r.msg.ts, r.id));
+    let in_batch_ids: HashSet<i64> = rows.iter().map(|(r, _)| r.id).collect();
+    let view: Vec<ChatMsg> = all_chat_rows
+        .into_iter()
+        .filter(|r| !r.msg.from_owner || in_batch_ids.contains(&r.id))
+        .map(|r| r.msg)
+        .collect();
     let batch = rows
         .into_iter()
         .map(|(r, context_only)| {
@@ -943,6 +1000,36 @@ fn load_batch(
     Ok((batch, view))
 }
 
+/// Round-robin single-suspect load when no other provable work remains (F3): picks the first
+/// suspect row strictly after `cursor` (wrapping around) and excludes every other suspect so a
+/// bad message in front cannot starve a recovered message behind it.
+fn pick_fallback_suspect(
+    conn: &rusqlite::Connection,
+    owner: Option<&str>,
+    suspect_ids: &[i64],
+    cursor: Option<i64>,
+) -> rusqlite::Result<Option<FallbackBatch>> {
+    if suspect_ids.is_empty() {
+        return Ok(None);
+    }
+    let start = cursor
+        .and_then(|cur| suspect_ids.iter().position(|&id| id > cur))
+        .unwrap_or(0);
+    for offset in 0..suspect_ids.len() {
+        let picked = suspect_ids[(start + offset) % suspect_ids.len()];
+        let exclude_others: Vec<i64> = suspect_ids
+            .iter()
+            .copied()
+            .filter(|&id| id != picked)
+            .collect();
+        let (b, v) = load_batch(conn, 1, owner, &exclude_others)?;
+        if b.iter().any(|m| !m.context_only && m.row == picked) {
+            return Ok(Some((picked, b, v)));
+        }
+    }
+    Ok(None)
+}
+
 impl Triage {
     pub fn new(
         store: Store,
@@ -962,6 +1049,10 @@ impl Triage {
                 next_try: None,
                 size,
                 suspects: BTreeMap::new(),
+                suspect_cursor: None,
+                split_mode: SplitMode::Combined,
+                review_size: usize::MAX,
+                bad_reviews: BTreeSet::new(),
             }),
         }
     }
@@ -973,12 +1064,16 @@ impl Triage {
     /// One pass: close answered events, triage up to `batch` pending messages (and let the model judge
     /// earlier reply / decide events the owner has answered since), close again.
     pub async fn run_once(&self) -> Result<TriageReport, TriageError> {
-        let (limit, deferred, suspect_ids) = {
+        let (limit, deferred, suspect_ids, suspect_cursor, split_mode, review_limit, bad_reviews) = {
             let st = self.state();
             (
                 st.size,
                 st.next_try.is_some_and(|t| Instant::now() < t),
                 st.suspects.keys().copied().collect::<Vec<i64>>(),
+                st.suspect_cursor,
+                st.split_mode,
+                st.review_size,
+                st.bad_reviews.clone(),
             )
         };
         let mut report = TriageReport {
@@ -991,30 +1086,86 @@ impl Triage {
         }
         let owner_cfg = self.cfg.owner_ref.clone();
         let excluded = suspect_ids.clone();
-        let (mut batch, mut view, reviews) = self
-            .store
-            .read(move |c| {
-                let owner = owner_ref(c, owner_cfg.as_deref())?;
-                let (b, v) = load_batch(c, limit, owner.as_deref(), &excluded)?;
-                Ok::<_, TriageError>((b, v, load_reviews(c)?))
-            })
-            .await?;
-        // Nothing else pending at all (and no reviews to prove the model on): try one suspect alone
-        // again (backoff only, never given up without a real model call succeeding on another batch).
-        let mut proving = !suspect_ids.is_empty();
-        if proving && reviews.is_empty() && batch.iter().all(|m| m.context_only) {
-            let owner_cfg = self.cfg.owner_ref.clone();
-            (batch, view) = self
-                .store
+        let (batch, view, reviews, effective_mode, reviews_truncated, proving, fallback_picked) =
+            self.store
                 .read(move |c| {
                     let owner = owner_ref(c, owner_cfg.as_deref())?;
-                    Ok::<_, TriageError>(load_batch(c, 1, owner.as_deref(), &[])?)
+                    let load_r =
+                        |c: &rusqlite::Connection| -> Result<(Vec<Review>, bool), TriageError> {
+                            let mut r = load_reviews(c, &bad_reviews)?;
+                            let truncated = r.len() > review_limit;
+                            r.truncate(review_limit);
+                            Ok((r, truncated))
+                        };
+                    let (mut batch, mut view, reviews, mut mode, mut truncated) = match split_mode {
+                        SplitMode::Combined => {
+                            let (b, v) = load_batch(c, limit, owner.as_deref(), &excluded)?;
+                            let (r, trunc) = load_r(c)?;
+                            (b, v, r, SplitMode::Combined, trunc)
+                        }
+                        SplitMode::BatchOnly => {
+                            let (b, v) = load_batch(c, limit, owner.as_deref(), &excluded)?;
+                            if b.iter().any(|m| !m.context_only) {
+                                (b, v, vec![], SplitMode::BatchOnly, false)
+                            } else {
+                                let (r, trunc) = load_r(c)?;
+                                (vec![], vec![], r, SplitMode::ReviewsOnly, trunc)
+                            }
+                        }
+                        SplitMode::ReviewsOnly => {
+                            let (r, trunc) = load_r(c)?;
+                            if !r.is_empty() {
+                                (vec![], vec![], r, SplitMode::ReviewsOnly, trunc)
+                            } else {
+                                let (b, v) = load_batch(c, limit, owner.as_deref(), &excluded)?;
+                                (b, v, vec![], SplitMode::Combined, false)
+                            }
+                        }
+                    };
+                    // Nothing else pending at all (and no un-isolated reviews to prove the model on):
+                    // rotate through `suspects` one by one (F3; never given up without another batch
+                    // succeeding on a real model call).
+                    let mut proving = !excluded.is_empty();
+                    let mut fallback_picked = None;
+                    if proving && reviews.is_empty() && batch.iter().all(|m| m.context_only) {
+                        if let Some((picked, b, v)) =
+                            pick_fallback_suspect(c, owner.as_deref(), &excluded, suspect_cursor)?
+                        {
+                            batch = b;
+                            view = v;
+                            fallback_picked = Some(picked);
+                            mode = SplitMode::Combined;
+                            truncated = false;
+                        }
+                        proving = false;
+                    }
+                    Ok::<_, TriageError>((
+                        batch,
+                        view,
+                        reviews,
+                        mode,
+                        truncated,
+                        proving,
+                        fallback_picked,
+                    ))
                 })
                 .await?;
-            proving = false;
+        {
+            let mut st = self.state();
+            if effective_mode != split_mode {
+                st.split_mode = effective_mode;
+            }
+            if let Some(picked) = fallback_picked {
+                st.suspect_cursor = Some(picked);
+            }
         }
         let real = batch.iter().filter(|m| !m.context_only).count();
         if real == 0 && reviews.is_empty() {
+            if !suspect_ids.is_empty() {
+                let mut st = self.state();
+                st.suspects.clear();
+                st.suspect_cursor = None;
+            }
             return Ok(report);
         }
         report.messages = real;
@@ -1027,10 +1178,10 @@ impl Triage {
             let call = tokio::time::timeout(self.cfg.agent_timeout, self.agent.run(&role, &prompt));
             match call.await {
                 Ok(Ok(a)) => Some(a),
-                Ok(Err(e)) => return Err(self.failed(e, &batch).await),
+                Ok(Err(e)) => return Err(self.failed(e, &batch, &reviews).await),
                 Err(_) => {
                     let e = TriageError::Agent("timed out".into());
-                    return Err(self.failed(e, &batch).await);
+                    return Err(self.failed(e, &batch, &reviews).await);
                 }
             }
         } else {
@@ -1050,7 +1201,7 @@ impl Triage {
             names.iter().find(|(r, _)| r == id).map(|(_, d)| d.clone())
         }) {
             Ok(p) => p,
-            Err(e) => return Err(self.failed(e, &batch).await),
+            Err(e) => return Err(self.failed(e, &batch, &reviews).await),
         };
         let settled = answer
             .as_deref()
@@ -1065,25 +1216,44 @@ impl Triage {
             st.in_a_row = 0;
             st.bad_output = 0;
             st.next_try = None;
-            st.size = (st.size * 2).min(self.cfg.batch.max(1));
+            if batch.iter().any(|m| !m.msg.from_owner && !m.context_only) {
+                st.size = (st.size * 2).min(self.cfg.batch.max(1));
+            }
+            if !reviews.is_empty() && st.review_size < usize::MAX {
+                st.review_size = st.review_size.saturating_mul(2);
+            }
+            st.split_mode = match effective_mode {
+                SplitMode::BatchOnly => SplitMode::ReviewsOnly,
+                SplitMode::ReviewsOnly if reviews_truncated => SplitMode::ReviewsOnly,
+                SplitMode::ReviewsOnly => {
+                    st.review_size = usize::MAX;
+                    SplitMode::Combined
+                }
+                SplitMode::Combined => SplitMode::Combined,
+            };
             if proving {
+                st.suspect_cursor = None;
                 std::mem::take(&mut st.suspects).into_values().collect()
             } else {
-                // A fallback retry on a suspect succeeded: release the rest to be retried normally.
+                // A fallback retry on a suspect succeeded: model recovered; release the rest to be
+                // retried normally (F3).
                 st.suspects.clear();
+                st.suspect_cursor = None;
                 vec![]
             }
         } else {
             vec![]
         };
         report.events_floor = proposed.iter().filter(|(e, a)| e.floor && !a).count();
-        let (open, done, skipped) = self
-            .store
-            .write(move |tx| write_results(tx, &batch, &view, &proposed))
-            .await?;
-        report.events_open = open;
-        report.events_done += done;
-        report.skipped = skipped;
+        if !batch.is_empty() {
+            let (open, done, skipped) = self
+                .store
+                .write(move |tx| write_results(tx, &batch, &view, &proposed))
+                .await?;
+            report.events_open = open;
+            report.events_done += done;
+            report.skipped = skipped;
+        }
         if !reviews.is_empty() {
             report.events_done += self
                 .store
@@ -1117,11 +1287,22 @@ impl Triage {
     }
 
     /// The model failed on this batch: always back off. An unavailable agent stops there. An unreadable
-    /// answer counts against the batch: after `max_failures` in a row the batch is halved, and a message
-    /// that keeps failing alone is added to `suspects` (given up on only once another batch that calls
-    /// the model works). Exponential backoff is cleared only when a provable batch actually remains.
-    async fn failed(&self, e: TriageError, batch: &[BatchMessage]) -> TriageError {
-        let mut isolated: Option<Vec<i64>> = None;
+    /// answer counts against the batch:
+    /// - If both pending messages and reviews were in the call (F1), split into pure-batch then
+    ///   pure-reviews instead of tainting messages into `suspects`.
+    /// - Pure-message failures halve `size`, and only when `reviews.is_empty() && real.len() == 1`
+    ///   is a single message added to `suspects`.
+    /// - Pure-review failures halve `review_size`, and a single review that keeps failing alone is
+    ///   isolated into `bad_reviews` (event stays `open`, logged) so it never blocks new messages.
+    ///
+    /// Exponential backoff is cleared only when provable un-isolated work actually remains.
+    async fn failed(
+        &self,
+        e: TriageError,
+        batch: &[BatchMessage],
+        reviews: &[Review],
+    ) -> TriageError {
+        let mut check_provable: Option<(Vec<i64>, BTreeSet<ReviewKey>)> = None;
         {
             let mut st = self.state();
             st.in_a_row += 1;
@@ -1144,10 +1325,21 @@ impl Triage {
                 return e;
             }
             st.bad_output = 0;
-            if real.len() > 1 {
+            if !real.is_empty() && !reviews.is_empty() {
+                // F1: split combined batch+reviews call so a broken review never taints messages.
+                st.split_mode = SplitMode::BatchOnly;
+                st.next_try = None;
+                warn!(
+                    error = %e,
+                    messages = real.len(),
+                    reviews = reviews.len(),
+                    "triage combined batch+reviews output keeps breaking; splitting into pure batch then pure reviews"
+                );
+            } else if reviews.is_empty() && real.len() > 1 {
                 st.size = (real.len() / 2).max(1);
                 warn!(error = %e, size = st.size, "triage output keeps breaking; halving the batch");
-            } else if let Some(m) = real.first() {
+            } else if reviews.is_empty() && real.len() == 1 {
+                let m = real[0];
                 // Set aside into the suspect set, not skipped: the next pass runs the rest without
                 // any suspect in the set.
                 let newly_isolated = st.suspects.insert(m.row, (*m).clone()).is_none();
@@ -1159,14 +1351,41 @@ impl Triage {
                 );
                 st.size = self.cfg.batch.max(1);
                 if newly_isolated {
-                    isolated = Some(st.suspects.keys().copied().collect());
+                    check_provable = Some((
+                        st.suspects.keys().copied().collect(),
+                        st.bad_reviews.clone(),
+                    ));
+                }
+            } else if real.is_empty() && reviews.len() > 1 {
+                st.review_size = (reviews.len() / 2).max(1);
+                warn!(
+                    error = %e,
+                    review_size = st.review_size,
+                    "triage output keeps breaking on reviews; halving the review batch"
+                );
+            } else if real.is_empty() && reviews.len() == 1 {
+                let r = &reviews[0];
+                let newly_isolated = st.bad_reviews.insert((r.event_id, r.reply_ref.clone()));
+                warn!(
+                    error = %e,
+                    event_id = r.event_id,
+                    bad_reviews = st.bad_reviews.len(),
+                    "triage output breaks on one review; isolating it while keeping the event open"
+                );
+                st.review_size = usize::MAX;
+                st.split_mode = SplitMode::Combined;
+                if newly_isolated {
+                    check_provable = Some((
+                        st.suspects.keys().copied().collect(),
+                        st.bad_reviews.clone(),
+                    ));
                 }
             }
         }
-        if let Some(excluded) = isolated {
+        if let Some((excluded_msgs, excluded_reviews)) = check_provable {
             let has_provable = self
                 .store
-                .read(move |c| has_provable_work(c, &excluded))
+                .read(move |c| has_provable_work(c, &excluded_msgs, &excluded_reviews))
                 .await
                 .unwrap_or(false);
             if has_provable {
@@ -1261,6 +1480,8 @@ pub struct Digest {
     pub chats_read: Vec<String>,
     pub people_read: Vec<String>,
     pub open_events: usize,
+    /// Messages in the digest window still waiting for triage (`triage_status = 'pending'`).
+    pub pending: usize,
 }
 
 /// Digest for messages in `[since_ms, until_ms)` and every event still open. Built only from stored rows.
@@ -1278,7 +1499,8 @@ pub fn digest(
     {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT chat_ref, sender_ref, sender_kind, json_extract(media_json, '$.chat_type')
-             FROM messages WHERE ts >= ?1 AND ts < ?2",
+             FROM messages
+             WHERE ts >= ?1 AND ts < ?2 AND triage_status IN ('done', 'skipped')",
         )?;
         let rows = stmt.query_map(params![since_ms, until_ms], |r| {
             Ok((
@@ -1301,6 +1523,11 @@ pub fn digest(
             }
         }
     }
+    let pending: usize = conn.query_row(
+        "SELECT count(*) FROM messages WHERE ts >= ?1 AND ts < ?2 AND triage_status = 'pending'",
+        params![since_ms, until_ms],
+        |r| Ok(r.get::<_, i64>(0)?.max(0) as usize),
+    )?;
     let mut lines: Vec<(usize, String)> = Vec::new();
     {
         let mut stmt = conn.prepare(
@@ -1363,6 +1590,9 @@ pub fn digest(
             people_read.join("、")
         },
     );
+    if pending > 0 {
+        let _ = write!(text, "另有 {pending} 条消息待分拣。");
+    }
     // Last line of defence for §6-2: whatever slipped through is replaced.
     let text = replace_internal_ids(&text, |id| lookup_any(conn, id), "（未解析的对象）");
     if text.contains("（未解析的对象）") {
@@ -1373,5 +1603,6 @@ pub fn digest(
         chats_read,
         people_read,
         open_events: lines.len(),
+        pending,
     })
 }
