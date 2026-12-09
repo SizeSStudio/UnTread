@@ -2535,7 +2535,7 @@ async fn progress_by_source() {
         .call(&owner_dm, "progress_update", up("Private goal v2"))
         .await;
     assert_eq!(p2.result["version"], 2);
-    let dm_lane = "feishu:dm:r_pg_dm";
+    let dm_lane = OWNER_DM_LANE_ID;
 
     let own = fx.call(&owner_dm, "untread.progress_get", json!({})).await;
     assert_eq!(own.result["progress"]["version"], 2);
