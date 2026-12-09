@@ -10,6 +10,7 @@
 //!
 //! Layout and key names: `docs/tech/v030/ut-home.md`.
 
+pub mod agent_home;
 pub mod feishu_in;
 pub mod feishu_out;
 pub mod jobs;
