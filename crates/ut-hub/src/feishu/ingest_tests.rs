@@ -16,27 +16,17 @@ const DM: &str = "oc_fake_dm";
 const GROUP: &str = "oc_fake_group";
 const QUIET: &str = "oc_fake_quiet";
 
-#[derive(Default)]
-pub(crate) struct RecordingWake(pub Mutex<Vec<String>>);
-
-impl LaneWake for RecordingWake {
-    fn wake(&self, lane: &str) {
-        self.0.lock().unwrap().push(lane.to_owned());
-    }
-}
-
 pub(crate) fn open_store(dir: &TempDir) -> Store {
     Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap()
 }
 
-pub(crate) fn ingest_with(store: Store, wake: Arc<RecordingWake>) -> Arc<Ingest> {
+pub(crate) fn ingest_with(store: Store) -> Arc<Ingest> {
     Arc::new(Ingest::new(
         store,
         IngestConfig {
             owner_open_id: Some(OWNER.into()),
             ..IngestConfig::default()
         },
-        wake,
     ))
 }
 
@@ -89,8 +79,7 @@ fn count(store: &Store, sql: &'static str) -> i64 {
 #[tokio::test]
 async fn owner_dm_goes_to_main_lane_once() {
     let dir = TempDir::new().unwrap();
-    let wake = Arc::new(RecordingWake::default());
-    let ingest = ingest_with(open_store(&dir), wake.clone());
+    let ingest = ingest_with(open_store(&dir));
 
     let m = msg("om_fake_1", DM, Some("p2p"), OWNER, 1_000, "帮我看下");
     let first = ingest.ingest(m.clone()).await.unwrap();
@@ -118,7 +107,23 @@ async fn owner_dm_goes_to_main_lane_once() {
         ),
         1
     );
-    assert_eq!(*wake.0.lock().unwrap(), vec![MAIN_LANE.to_owned()]);
+    // The owner's own words: kind = user from the owner (lane posting conventions); the dispatcher
+    // picks it up from the commit.
+    assert_eq!(
+        count(
+            store,
+            "SELECT count(*) FROM inputs WHERE lane = 'console:main' AND kind = 'user' AND origin_kind = 'owner'"
+        ),
+        1
+    );
+    // The main lane was created on demand.
+    assert_eq!(
+        count(
+            store,
+            "SELECT count(*) FROM lanes WHERE id = 'console:main'"
+        ),
+        1
+    );
     // No internal id outside `_ref` columns.
     let leaked = count(
         store,
@@ -130,8 +135,7 @@ async fn owner_dm_goes_to_main_lane_once() {
 #[tokio::test]
 async fn group_message_is_triage_only_and_names_mentions() {
     let dir = TempDir::new().unwrap();
-    let wake = Arc::new(RecordingWake::default());
-    let ingest = ingest_with(open_store(&dir), wake.clone());
+    let ingest = ingest_with(open_store(&dir));
 
     let mut m = msg(
         "om_fake_2",
@@ -194,13 +198,12 @@ async fn group_message_is_triage_only_and_names_mentions() {
         ),
         1
     );
-    assert!(wake.0.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
 async fn older_message_does_not_rewind_cursor() {
     let dir = TempDir::new().unwrap();
-    let ingest = ingest_with(open_store(&dir), Arc::default());
+    let ingest = ingest_with(open_store(&dir));
     ingest
         .ingest(msg("om_fake_new", GROUP, Some("group"), ALEX, 9_000, "b"))
         .await
@@ -296,8 +299,7 @@ impl MessageHistory for FakeHistory {
 #[tokio::test]
 async fn backfill_outage_fills_gap_dedupes_and_routes_dm() {
     let dir = TempDir::new().unwrap();
-    let wake = Arc::new(RecordingWake::default());
-    let ingest = ingest_with(open_store(&dir), wake.clone());
+    let ingest = ingest_with(open_store(&dir));
 
     // Before the drop: one DM (teaches us the chat is p2p) and one group message, both live.
     ingest
@@ -315,7 +317,6 @@ async fn backfill_outage_fills_gap_dedupes_and_routes_dm() {
         ))
         .await
         .unwrap();
-    wake.0.lock().unwrap().clear();
 
     let history = Arc::new(FakeHistory {
         groups: vec![
@@ -377,7 +378,6 @@ async fn backfill_outage_fills_gap_dedupes_and_routes_dm() {
         ),
         2
     );
-    assert_eq!(*wake.0.lock().unwrap(), vec![MAIN_LANE.to_owned()]);
     assert_eq!(
         count(store, "SELECT count(*) FROM names WHERE kind = 'chat'"),
         2
@@ -392,7 +392,7 @@ async fn backfill_outage_fills_gap_dedupes_and_routes_dm() {
 #[tokio::test]
 async fn startup_backfill_starts_at_each_cursor_capped_by_lookback() {
     let dir = TempDir::new().unwrap();
-    let ingest = ingest_with(open_store(&dir), Arc::default());
+    let ingest = ingest_with(open_store(&dir));
     let now = 10_000_000_000_i64;
     ingest
         .ingest(msg(
@@ -422,4 +422,99 @@ async fn startup_backfill_starts_at_each_cursor_capped_by_lookback() {
         .collect();
     assert_eq!(calls[GROUP], (now - 60_000 - 30_000) / 1000);
     assert_eq!(calls[DM], (now - 24 * 3600 * 1000) / 1000);
+}
+
+/// Round 3 #7: `chat_type` + chat + sender decide routing in one place; only the owner↔bot DM reaches
+/// the main lane as `kind = user`.
+#[test]
+fn route_sends_only_the_owner_bot_dm_to_the_main_lane() {
+    let cfg = IngestConfig {
+        owner_open_id: Some(OWNER.into()),
+        ..IngestConfig::default()
+    };
+    let main = Some(MAIN_LANE.to_owned());
+    assert_eq!(
+        route(&cfg, Some("p2p"), DM, "owner"),
+        Route {
+            lane: main.clone(),
+            source: SURFACE
+        }
+    );
+    for (ct, sender) in [
+        (Some("group"), "owner"),
+        (Some("topic_group"), "owner"),
+        (None, "owner"),
+        (Some("p2p"), "known"),
+        (Some("p2p"), "bot"),
+    ] {
+        assert_eq!(route(&cfg, ct, DM, sender).lane, None, "{ct:?} {sender}");
+    }
+    assert_eq!(
+        route(&cfg, Some("group"), GROUP, "owner").source,
+        GROUP_SOURCE
+    );
+    // A chat type nobody knows is treated as a group (the narrow side).
+    assert_eq!(route(&cfg, None, GROUP, "other").source, GROUP_SOURCE);
+    // With the DM pinned, the owner in some other p2p chat is not the main lane.
+    let pinned = IngestConfig {
+        owner_dm_chat: Some(DM.into()),
+        ..cfg.clone()
+    };
+    assert_eq!(route(&pinned, Some("p2p"), DM, "owner").lane, main);
+    assert_eq!(
+        route(&pinned, Some("p2p"), "oc_fake_other_dm", "owner").lane,
+        None
+    );
+}
+
+#[tokio::test]
+async fn owner_words_elsewhere_never_become_user_input_on_the_main_lane() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir);
+    let ingest = Arc::new(Ingest::new(
+        store,
+        IngestConfig {
+            owner_open_id: Some(OWNER.into()),
+            owner_dm_chat: Some(DM.into()),
+            ..IngestConfig::default()
+        },
+    ));
+    for (id, chat, ct) in [
+        ("om_fake_g", GROUP, Some("group")),
+        ("om_fake_other_dm", "oc_fake_other_dm", Some("p2p")),
+        ("om_fake_untyped", QUIET, None),
+    ] {
+        let got = ingest
+            .ingest(msg(id, chat, ct, OWNER, 1_000, "我说的话"))
+            .await
+            .unwrap();
+        assert!(got.inserted && got.lane.is_none(), "{id}");
+    }
+    assert_eq!(
+        count(
+            ingest.store(),
+            "SELECT count(*) FROM inputs WHERE kind = 'user'"
+        ),
+        0
+    );
+    // They are triage material instead.
+    assert_eq!(
+        count(
+            ingest.store(),
+            "SELECT count(*) FROM messages WHERE triage_status = 'pending'"
+        ),
+        3
+    );
+    let got = ingest
+        .ingest(msg("om_fake_dm", DM, Some("p2p"), OWNER, 2_000, "帮我看下"))
+        .await
+        .unwrap();
+    assert_eq!(got.lane.as_deref(), Some(MAIN_LANE));
+    assert_eq!(
+        count(
+            ingest.store(),
+            "SELECT count(*) FROM inputs WHERE kind = 'user' AND source = 'feishu' AND lane = 'console:main'"
+        ),
+        1
+    );
 }

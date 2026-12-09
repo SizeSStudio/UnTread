@@ -728,3 +728,58 @@ PRAGMA user_version = 2;
 CREATE INDEX inputs_received ON inputs(lane, id) WHERE status = 'received';
 ALTER TABLE timers ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;  -- 连续投递失败次数；成功清零
 ALTER TABLE timers ADD COLUMN retry_at INTEGER;  -- 一次性定时失败后的下次重试；NULL = 按 due_at。last_result 另加 retrying
+
+-- @migration 3：发件箱守底线（#364 评审）。outbox 的第二条 CHECK 在 approved_hash 或 approval_id 为 NULL 时
+-- 比较结果是 NULL，CHECK 视为通过，拦不住「没批就进了 approved」。不改 CHECK（要重建表），加触发器：
+-- ① 状态只许 OutboxStatus 的十个值；② 白名单：要确认的行除 queued_unsent/rejected/expired/invalidated
+--   之外的状态一律要锁——approved_hash = content_hash，approval_id 指向本行、kind = send、status = approved、
+--   版本 = 本行版本的审批，且这一版上有生效的 approve 点击（新加的状态默认也要锁）；
+-- ③ identity/channel/target_ref/target_display/meta_json 落库后不改，confirm_required 只升不降；
+--   body/content_hash 只能经改稿路径变（清锁、回 queued_unsent、版本 +1）。
+-- NULL 用 IS NULL / IS NOT 显式拦，不能写成 NOT (… = …)。
+-- content_hash 从这一版起用 policy::outbox_preimage_v2（多锁卡上显示的目标名，schema.md「外发」）。
+-- retries：手动重试次数，进 lane 事件的去重键，重试后再失败线程还能收到事件。
+PRAGMA user_version = 3;
+ALTER TABLE outbox ADD COLUMN retries INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER outbox_status_i BEFORE INSERT ON outbox
+WHEN NEW.status NOT IN ('queued_unsent', 'approved', 'rejected', 'sending', 'sent', 'failed',
+                        'awaiting_auth', 'expired', 'unknown', 'invalidated')
+BEGIN SELECT RAISE(ABORT, 'outbox: unknown status'); END;
+CREATE TRIGGER outbox_status_u BEFORE UPDATE OF status ON outbox
+WHEN NEW.status NOT IN ('queued_unsent', 'approved', 'rejected', 'sending', 'sent', 'failed',
+                        'awaiting_auth', 'expired', 'unknown', 'invalidated')
+BEGIN SELECT RAISE(ABORT, 'outbox: unknown status'); END;
+CREATE TRIGGER outbox_lock_i BEFORE INSERT ON outbox
+WHEN NEW.confirm_required <> 0
+ AND NEW.status NOT IN ('queued_unsent', 'rejected', 'expired', 'invalidated')
+ AND (NEW.approval_id IS NULL OR NEW.approved_hash IS NULL
+      OR NEW.approved_hash <> NEW.content_hash
+      OR NOT EXISTS (SELECT 1 FROM approvals a
+                     WHERE a.id = NEW.approval_id AND a.kind = 'send' AND a.outbox_id = NEW.id
+                       AND a.status = 'approved' AND a.draft_version = NEW.draft_version)
+      OR NOT EXISTS (SELECT 1 FROM approval_actions x
+                     WHERE x.approval_id = NEW.approval_id AND x.applied = 1
+                       AND x.action = 'approve' AND x.draft_version = NEW.draft_version))
+BEGIN SELECT RAISE(ABORT, 'outbox: confirmed row needs an applied approval with matching hash'); END;
+CREATE TRIGGER outbox_lock_u BEFORE UPDATE ON outbox
+WHEN NEW.confirm_required <> 0
+ AND NEW.status NOT IN ('queued_unsent', 'rejected', 'expired', 'invalidated')
+ AND (NEW.approval_id IS NULL OR NEW.approved_hash IS NULL
+      OR NEW.approved_hash <> NEW.content_hash
+      OR NOT EXISTS (SELECT 1 FROM approvals a
+                     WHERE a.id = NEW.approval_id AND a.kind = 'send' AND a.outbox_id = NEW.id
+                       AND a.status = 'approved' AND a.draft_version = NEW.draft_version)
+      OR NOT EXISTS (SELECT 1 FROM approval_actions x
+                     WHERE x.approval_id = NEW.approval_id AND x.applied = 1
+                       AND x.action = 'approve' AND x.draft_version = NEW.draft_version))
+BEGIN SELECT RAISE(ABORT, 'outbox: confirmed row needs an applied approval with matching hash'); END;
+CREATE TRIGGER outbox_fixed_u BEFORE UPDATE ON outbox
+WHEN NEW.identity IS NOT OLD.identity OR NEW.channel IS NOT OLD.channel
+  OR NEW.target_ref IS NOT OLD.target_ref OR NEW.target_display IS NOT OLD.target_display
+  OR NEW.meta_json IS NOT OLD.meta_json OR NEW.confirm_required < OLD.confirm_required
+BEGIN SELECT RAISE(ABORT, 'outbox: target, identity and confirmation are fixed once queued'); END;
+CREATE TRIGGER outbox_body_u BEFORE UPDATE OF body, content_hash ON outbox
+WHEN (NEW.body IS NOT OLD.body OR NEW.content_hash IS NOT OLD.content_hash)
+ AND (NEW.approved_hash IS NOT NULL OR NEW.status <> 'queued_unsent'
+      OR NEW.draft_version IS NOT OLD.draft_version + 1)
+BEGIN SELECT RAISE(ABORT, 'outbox: text changes only through an edit (new version, lock cleared)'); END;

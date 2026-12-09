@@ -1929,6 +1929,13 @@ impl DesktopAppState {
         let Some(rendered_version) = self.outbox_rendered_version(&outbox_id) else {
             return false;
         };
+        let confirm_maybe_sent = self
+            .session
+            .store
+            .outbox
+            .get(&outbox_id)
+            .is_some_and(|ob| ob.status == OutboxStatus::Unknown)
+            .then_some(true);
         self.session
             .write_queue
             .clear_failed_or_unknown_for_outbox(&outbox_id);
@@ -1938,6 +1945,7 @@ impl DesktopAppState {
             Command::OutboxRetry {
                 outbox: outbox_id.clone(),
                 draft_version: Some(rendered_version),
+                confirm_maybe_sent,
             },
             expires_at,
         ) {
@@ -4235,6 +4243,7 @@ mod tests {
                         command: Command::OutboxRetry {
                             outbox: ob_id.clone(),
                             draft_version: None,
+                            confirm_maybe_sent: None,
                         },
                     });
             assert!(matches!(
@@ -4287,6 +4296,7 @@ mod tests {
                         command: Command::OutboxRetry {
                             outbox: ob_id.clone(),
                             draft_version: Some(2),
+                            confirm_maybe_sent: None,
                         },
                     });
             assert!(matches!(
@@ -4696,6 +4706,7 @@ mod tests {
             command: Command::OutboxRetry {
                 outbox: ob_id.clone(),
                 draft_version: Some(1),
+                confirm_maybe_sent: None,
             },
             error: Box::new(ut_protocol::api::ApiError {
                 code: ErrorCode::Conflict,
@@ -4880,6 +4891,7 @@ mod tests {
             command: Command::OutboxRetry {
                 outbox: ob_id.clone(),
                 draft_version: Some(1),
+                confirm_maybe_sent: None,
             },
             error: Box::new(ut_protocol::api::ApiError {
                 code: ErrorCode::Conflict,
@@ -4905,6 +4917,7 @@ mod tests {
             command: Command::OutboxRetry {
                 outbox: ob_id.clone(),
                 draft_version: Some(1),
+                confirm_maybe_sent: None,
             },
             error: Box::new(ut_protocol::api::ApiError {
                 code: ErrorCode::Conflict,

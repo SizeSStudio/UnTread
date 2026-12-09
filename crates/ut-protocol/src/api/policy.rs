@@ -159,6 +159,27 @@ pub fn outbox_retryable(status: OutboxStatus) -> bool {
     )
 }
 
+/// v2 原像：在 v1 的五段之后再加卡上显示的目标名（`target_display`）。
+///
+/// 卡上写的「发到哪」和实际发到哪必须是同一个东西：显示名由发件箱按 `target_ref` 自己查，
+/// 再一起锁进哈希，改了显示名旧批准同样失效。前缀 `"ut-outbox/v2"`，编码同 v1。
+pub fn outbox_preimage_v2(
+    identity: Identity,
+    channel: ChannelKind,
+    target_ref: &str,
+    target_display: &str,
+    meta: &OutboxMeta,
+    body: &str,
+) -> Vec<u8> {
+    let v1 = outbox_preimage(identity, channel, target_ref, meta, body);
+    let mut out = b"ut-outbox/v2".to_vec();
+    out.extend_from_slice(&v1[b"ut-outbox/v1".len()..]);
+    let len = u32::try_from(target_display.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(target_display.as_bytes());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +353,32 @@ mod tests {
         assert!(!outbox_retryable(OutboxStatus::Sending));
         assert!(!outbox_retryable(OutboxStatus::Sent));
         assert!(!outbox_retryable(OutboxStatus::Invalidated));
+    }
+
+    #[test]
+    fn outbox_preimage_v2_covers_the_display_name() {
+        let meta = OutboxMeta::default();
+        let a = outbox_preimage_v2(
+            Identity::Owner,
+            ChannelKind::FeishuChat,
+            "t1",
+            "A 群",
+            &meta,
+            "hi",
+        );
+        let b = outbox_preimage_v2(
+            Identity::Owner,
+            ChannelKind::FeishuChat,
+            "t1",
+            "B 群",
+            &meta,
+            "hi",
+        );
+        assert_ne!(a, b);
+        assert_ne!(
+            a,
+            outbox_preimage(Identity::Owner, ChannelKind::FeishuChat, "t1", &meta, "hi")
+        );
+        assert!(a.starts_with(b"ut-outbox/v2"));
     }
 }

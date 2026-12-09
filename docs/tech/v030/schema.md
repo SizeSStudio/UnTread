@@ -40,9 +40,9 @@ DDL 在同目录 `schema.sql`，以它为准；这里写每张表为什么存在
 | 项目 | `projects` | 项目工作区；存 `ut-project.yaml` 的解析结果和错误，因为文件在 Mac 节点上，VPS 上的主读不到原文件 | 持久（config 可重建） | 显式 `project` |
 | | `project_bindings` | 文件里只写显示名，这里记解析成的内部 ID；重名时我选过一次的结果查不回来 | 持久 | — |
 | | `patrols` | 每次巡检一行；最近一条 `ok` 的 `page_md` 就是状态页，旧页用来算「差异」；`sources_read_json` 记这次读了哪些源 | 日志 30 天，每个项目至少留最新 1 条 `ok`（Q11） | 显式 `project` |
-| 外发 | `outbox` | 所有外发先成草稿（§3.3、§5.1）。`content_hash` = `sha256(policy::outbox_preimage(身份, 渠道, 目标, meta, 正文))`，`approved_hash` 锁住它；**CHECK：以我名义的必须要确认；要确认的进了批准及之后的状态必须有审批且两个哈希相等**；`OutboxEdit` 原地升版（旧版进 `outbox_revisions`）；`approval_id UNIQUE` 一个审批最多发一次；`idem_key` 补发沿用；`attempts` 与 `auth_waits` 分开计 | 持久 | 触发器 `outbox` |
+| 外发 | `outbox` | 所有外发先成草稿（§3.3、§5.1）。`content_hash` = `sha256(policy::outbox_preimage_v2(身份, 渠道, 目标, 目标显示名, meta, 正文))`（显示名由发件箱按目标自己查，不收调用方给的；迁移 3 起），`approved_hash` 锁住它；**CHECK：以我名义的必须要确认；要确认的进了批准及之后的状态必须有审批且两个哈希相等**；CHECK 在哈希或审批为 NULL 时拦不住，迁移 3 的触发器补上并加严：`outbox_status_*` 只许十个状态值；`outbox_lock_i` / `outbox_lock_u` 按白名单（除 `queued_unsent`/`rejected`/`expired`/`invalidated` 外都要锁），要求审批是本行的、`kind = send`、`approved`、版本与本行一致，且这一版上有生效的 approve 点击；`outbox_fixed_u` 让身份、渠道、目标、显示名、meta 落库后不变，`confirm_required` 只升不降；`outbox_body_u` 让正文和哈希只能经改稿变（清锁、回 `queued_unsent`、版本 +1）；渠道幂等键第 1 版用 `idem_key`，之后每版加 `:v<n>`（改稿再批不被渠道按旧键去重）；手动重试的状态由 `policy::outbox_retryable` 定，要确认的行只有当前版已获批才能重试；`retries` 记手动重试次数（进 lane 事件去重键）；`OutboxEdit` 原地升版（旧版进 `outbox_revisions`）；`approval_id UNIQUE` 一个审批最多发一次；`idem_key` 补发沿用；`attempts` 与 `auth_waits` 分开计 | 持久 | 触发器 `outbox` |
 | | `outbox_revisions` | 每一版草稿谁改的、改成什么；发出内容的审计 | 持久 | — |
-| | `approvals` | 等我答的卡（外发确认、看一眼、问我、计划、复核结论）；`attempt` 记发起时的 session，session 换了卡作废，`forwarded` 的除外（席位轮边界切走后答案进新 session）；绑定外发改稿时原地升 `draft_version`；`card_msg_ref` 断线恢复后重推未决的卡 | 持久 | 触发器 `approval` |
+| | `approvals` | 等我答的卡（外发确认、看一眼、问我、计划、复核结论）；`attempt` 记发起时的 session，session 换了卡作废，`forwarded` 的除外（席位轮边界切走后答案进新 session）；绑定外发改稿时换新卡（新 approval id，旧卡 `superseded` 指向新卡，新卡不照抄 `expires_at`）：一个 approval id 只对应一版文本；`card_msg_ref` 是飞书上的卡，点击要来自这张卡才认；断线恢复后只更新有变化的卡 | 持久 | 触发器 `approval` |
 | | `approval_actions` | 每次点击一行：`event_key` 去重（飞书同一次点击会来多个事件）；**部分唯一索引 `approval_actions_once` 保证一张卡只生效一次**（`ApprovalOutbox`）；非 owner 的点击也记下但不生效 | 持久 | — |
 | 任务 | `tasks` | 任务 = lane + 节点 session；只存任务自己的（目标、状态、结果）；角色、agent、工作目录在 `lanes`，`attempt`、节点在 `lane_sessions`，不重复存 | 持久 | 触发器 `task` |
 | | `exec_segments` | 「这段是谁干的」：每段执行的 agent、机器、slot、`base..head`；因交接开始的段同时是这条 lane 的交接点（交接文本 blob、没推的改动、只在 Mac 的文件）；复核和界面都靠它 | 持久 | 随 `task` / `thread` 显式 |
@@ -74,7 +74,7 @@ DDL 在同目录 `schema.sql`，以它为准；这里写每张表为什么存在
 | 发出的就是批准的那版 | 发送器在同事务里校验 `status = 'approved' AND approved_hash = content_hash`，不等就不发；CHECK 再兜一层 |
 | 一次 epoch 变更一条交接 | `seat_handoffs.to_epoch UNIQUE` |
 | 一个兜底期一条 lane 一个仓库只复核一次（`TaskLifecycle`） | `reviews UNIQUE(handoff_id, lane, repo)` |
-| 以我名义的外发必经审批，发出的就是批准的那版 | `outbox` 的两条 CHECK |
+| 以我名义的外发必经审批，发出的就是批准的那版 | `outbox` 的两条 CHECK + 迁移 3 的触发器（`outbox_lock_*` 要本行这一版已批的审批和生效的 approve；`outbox_fixed_u`、`outbox_body_u` 锁住目标、身份和正文） |
 | 明文配对链接不落库 | `client_ops.result_json` 的 CHECK |
 | 节点重发不重复 | `run_items UNIQUE(run_id, node_item)`；`runs.last_event_seq` |
 

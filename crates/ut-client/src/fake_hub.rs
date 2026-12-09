@@ -2370,6 +2370,7 @@ impl FakeHub {
             Command::OutboxRetry {
                 outbox,
                 draft_version,
+                confirm_maybe_sent,
             } => {
                 let Some(expected_version) = draft_version else {
                     return Err(api_err(
@@ -2384,6 +2385,12 @@ impl FakeHub {
                     return Err(api_err(
                         ErrorCode::BadRequest,
                         "只有 failed / expired / awaiting_auth / unknown 状态可手动重试",
+                    ));
+                }
+                if ob_snap.status == OutboxStatus::Unknown && confirm_maybe_sent != Some(true) {
+                    return Err(api_err(
+                        ErrorCode::BadRequest,
+                        "状态为 unknown（可能已发出），必须核实并携带 confirm_maybe_sent = true 才能重试",
                     ));
                 }
                 if ob_snap.draft_version != expected_version {
@@ -3110,6 +3117,7 @@ mod tests {
             command: Command::OutboxRetry {
                 outbox: OutboxId::from("ob_harbor_team_1"),
                 draft_version: Some(1),
+                confirm_maybe_sent: None,
             },
         });
         assert!(matches!(
@@ -3118,12 +3126,28 @@ mod tests {
             if matches!(reply.as_ref(), Reply::Error(ApiError { code: ErrorCode::BadRequest, .. }))
         ));
 
-        let retry_unknown = hub.handle_frame(ClientFrame::Write {
+        let retry_unknown_unconfirmed = hub.handle_frame(ClientFrame::Write {
             id: 13,
+            client_op_id: ClientOpId::from("op-retry-unknown-unconfirmed"),
+            command: Command::OutboxRetry {
+                outbox: OutboxId::from("ob_harbor_unknown_4"),
+                draft_version: Some(1),
+                confirm_maybe_sent: None,
+            },
+        });
+        assert!(matches!(
+            &retry_unknown_unconfirmed[0],
+            HubFrame::Reply { reply, .. }
+            if matches!(reply.as_ref(), Reply::Error(ApiError { code: ErrorCode::BadRequest, .. }))
+        ));
+
+        let retry_unknown = hub.handle_frame(ClientFrame::Write {
+            id: 14,
             client_op_id: ClientOpId::from("op-retry-unknown"),
             command: Command::OutboxRetry {
                 outbox: OutboxId::from("ob_harbor_unknown_4"),
                 draft_version: Some(1),
+                confirm_maybe_sent: Some(true),
             },
         });
         assert!(matches!(
@@ -3240,6 +3264,7 @@ mod tests {
             command: Command::OutboxRetry {
                 outbox: ob_id.clone(),
                 draft_version: Some(1),
+                confirm_maybe_sent: None,
             },
         });
         assert!(matches!(

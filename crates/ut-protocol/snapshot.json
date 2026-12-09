@@ -1840,11 +1840,17 @@
           "type": "object"
         },
         {
-          "description": "允许手动重试的状态由 [`policy::outbox_retryable`] 唯一定义（`failed | expired | awaiting_auth | unknown`；\n`unknown` 绝不自动重发，仅允许用户核实卡片上「可能已发出」提示后手动重试）。\n客户端必须携带当前确认过的 `draft_version`；旧客户端不带（`None`）时主侧按拒绝处理。",
+          "description": "允许手动重试的状态由 [`policy::outbox_retryable`] 唯一定义（`failed | expired | awaiting_auth | unknown`；\n`unknown` 绝不自动重发，仅允许用户核实卡片上「可能已发出」提示后手动重试）。\n客户端必须携带当前确认过的 `draft_version`；旧客户端不带（`None`）时主侧按拒绝处理。\n要确认的行只有当前版已获批才能重试（没批的过期行先改稿，开新卡）；`unknown` 的重试必须带\n`confirm_maybe_sent = true`（本人核实过「可能已发出」），缺省 `false` 时主侧拒绝。",
           "properties": {
             "cmd": {
               "const": "outbox_retry",
               "type": "string"
+            },
+            "confirm_maybe_sent": {
+              "type": [
+                "boolean",
+                "null"
+              ]
             },
             "draft_version": {
               "format": "uint32",
@@ -4728,7 +4734,7 @@
       ]
     },
     "OutboxView": {
-      "description": "一条外发。`OutboxEdit` 在同一行原地升版：`draft_version` 加一、重算 `content_hash`、\n清掉预检；已批的回到 `queued_unsent`，绑定的审批卡也原地升版（同一张卡，不另开），旧版本上的点击不生效。",
+      "description": "一条外发。`OutboxEdit` 在同一行原地升版：`draft_version` 加一、重算 `content_hash`、\n清掉预检和 `send_by`；已批的回到 `queued_unsent`。审批卡换一张新卡（新的 approval id，不带旧卡的过期时间），\n旧卡标 `superseded`，旧卡上的点击不生效：一个 approval id 只对应一版文本。",
       "properties": {
         "approval_id": {
           "anyOf": [

@@ -27,6 +27,20 @@ const TOKEN_INVALID_CODES: &[i64] = &[99_991_661, 99_991_663, 99_991_668];
 
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Error from [`OpenApi::call`]; every message is already redacted.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ApiCallError {
+    /// Never reached Feishu (bad URL, token fetch failed, connection refused): safe to retry.
+    #[error("not sent: {0}")]
+    NotSent(String),
+    /// Feishu answered with a non-zero code.
+    #[error("http {http} code={code} msg={msg}")]
+    Code { http: u16, code: i64, msg: String },
+    /// May or may not have taken effect (timeout after sending, unreadable answer).
+    #[error("uncertain: {0}")]
+    Uncertain(String),
+}
+
 /// One page of a paged list call.
 #[derive(Debug, Clone)]
 pub struct Page<T> {
@@ -227,6 +241,76 @@ impl OpenApi {
             }
             return Err(self.api_err(&format!("{path} code={} msg={}", env.code, env.msg)));
         }
+    }
+
+    /// Any-method call with the tenant token, for writes (bot sends, CardKit, card updates). Unlike `get`,
+    /// the error says whether the request may have reached Feishu: a send that timed out must not be retried
+    /// blindly (outbox `unknown`), one that never connected can be.
+    pub(crate) async fn call<T: DeserializeOwned>(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<&Value>,
+    ) -> Result<T, ApiCallError> {
+        let mut url = url::Url::parse(&format!("{}{}", self.inner.base, path))
+            .map_err(|e| ApiCallError::NotSent(self.redact(&e.to_string())))?;
+        if !query.is_empty() {
+            url.query_pairs_mut()
+                .extend_pairs(query.iter().map(|(k, v)| (*k, v.as_str())));
+        }
+        let mut force = false;
+        loop {
+            let token = self
+                .tenant_token(force)
+                .await
+                .map_err(|e| ApiCallError::NotSent(e.to_string()))?;
+            let mut req = self
+                .inner
+                .http
+                .request(method.clone(), url.clone())
+                .bearer_auth(token.expose());
+            if let Some(b) = body {
+                req = req.json(b);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) if e.is_connect() || e.is_builder() => {
+                    return Err(ApiCallError::NotSent(self.redact(&e.to_string())));
+                }
+                Err(e) => return Err(ApiCallError::Uncertain(self.redact(&e.to_string()))),
+            };
+            let status = resp.status();
+            let raw: Value = match resp.json().await {
+                Ok(v) => v,
+                // The request was accepted at the HTTP level; whether it took effect is unknown.
+                Err(e) => {
+                    return Err(ApiCallError::Uncertain(
+                        self.redact(&format!("http {status}: {e}")),
+                    ));
+                }
+            };
+            let code = raw.get("code").and_then(Value::as_i64).unwrap_or(-1);
+            if code == 0 {
+                let data = raw.get("data").cloned().unwrap_or(Value::Null);
+                return serde_json::from_value(data)
+                    .map_err(|e| ApiCallError::Uncertain(self.redact(&e.to_string())));
+            }
+            if !force && TOKEN_INVALID_CODES.contains(&code) {
+                force = true;
+                continue;
+            }
+            let msg = raw.get("msg").and_then(Value::as_str).unwrap_or_default();
+            return Err(ApiCallError::Code {
+                http: status.as_u16(),
+                code,
+                msg: self.redact(msg),
+            });
+        }
+    }
+
+    fn redact(&self, msg: &str) -> String {
+        self.inner.redactor.redact(msg)
     }
 
     fn api_err(&self, msg: &str) -> FeishuError {

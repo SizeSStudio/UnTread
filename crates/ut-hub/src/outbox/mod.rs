@@ -1,0 +1,1348 @@
+//! Outbox and send approvals (12 §3.3, §7.3 `ApprovalOutbox`; schema.md「外发」).
+//!
+//! - `untread.send` lands here as [`Outbox::enqueue`] (or [`port::OutboxPort`] inside the MCP layer's own
+//!   transaction): one row in `outbox` with status `queued_unsent`, returned at once. The calling run keeps
+//!   going; nothing has been sent.
+//! - What the card shows is what goes out (底线 1): the target's display name is looked up here from
+//!   `target_ref` (never taken from the caller) and locked into `content_hash`; a reply must point at a
+//!   message in the target chat, and the card names its sender and quotes it; bare internal ids in the body
+//!   are refused instead of being rewritten on the card only.
+//! - Anything that needs confirming (everything as the owner and bot sends with `confirm`) also gets one
+//!   `approvals(kind = send)` row. Approving locks `approved_hash = content_hash`; editing bumps the version,
+//!   clears the lock and opens a new card (one approval id = one text; the old card is `superseded`).
+//! - [`Outbox::decide`] records every click in `approval_actions` (`event_key` dedups Feishu's repeated
+//!   events; the partial unique index lets one click per card take effect). Migration 3's triggers refuse
+//!   any confirmed row past `approved` without an applied approve on its current version.
+//! - [`sender::Sender`] is the only code that moves a row to `sending`, and only when the lock still matches.
+//!
+//! Every state change the originating lane should know about becomes an input on that lane through
+//! [`crate::lane::post_in_tx`], so its next run sees the real status.
+
+pub mod cards;
+pub mod lark_cli;
+pub mod port;
+pub mod sender;
+pub mod transport;
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use rusqlite::{OptionalExtension, params};
+use serde::Serialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
+use tracing::warn;
+use ut_protocol::api::Decision;
+use ut_protocol::api::policy::{outbox_preimage_v2, outbox_retryable};
+use ut_protocol::api::types::{LaneId, Origin, OriginKind, RunId};
+use ut_protocol::api::views::{
+    ApprovalOption, ApprovalOptionKind, ApprovalStatus, ChannelKind, Identity, OutboxMeta,
+    OutboxStatus,
+};
+
+use crate::feishu::internal_id::{contains_internal_id, replace_internal_ids};
+use crate::lane::{InputKind, InputPayload, LaneError, LaneEvent, note_side_effect, post_in_tx};
+use crate::store::{Store, StoreError, WriteTx, ids};
+
+#[cfg(test)]
+mod model_tests;
+#[cfg(test)]
+pub(crate) mod tests;
+
+#[derive(Debug, thiserror::Error)]
+pub enum OutboxError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("invalid send request: {0}")]
+    Invalid(String),
+    #[error("outbox {0} not found")]
+    NotFound(String),
+    #[error("outbox {id} is {status}; it can no longer be edited")]
+    NotEditable { id: String, status: String },
+    /// The run that asked is no longer active (ended, fenced): nothing was queued.
+    #[error("run {0} is no longer active; nothing was queued")]
+    RunNotActive(String),
+    /// The client acted on a version that is no longer the row's current one.
+    #[error("outbox {id} is at version {current}; reload before acting on it")]
+    StaleVersion { id: String, current: u32 },
+}
+
+impl From<rusqlite::Error> for OutboxError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Store(StoreError::Sqlite(e))
+    }
+}
+
+impl From<serde_json::Error> for OutboxError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::Store(StoreError::Json(e))
+    }
+}
+
+impl From<LaneError> for OutboxError {
+    fn from(e: LaneError) -> Self {
+        match e {
+            LaneError::Store(s) => Self::Store(s),
+            other => Self::Invalid(other.to_string()),
+        }
+    }
+}
+
+/// snake_case name of a unit enum (the form every enum column stores).
+pub(crate) fn tag<T: Serialize>(v: &T) -> String {
+    serde_json::to_string(v)
+        .map(|s| s.trim_matches('"').to_owned())
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_tag<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
+    serde_json::from_value(Value::String(s.to_owned())).ok()
+}
+
+/// `outbox.content_hash`: hex sha256 of the v2 preimage (target display name included, migration 3).
+pub fn content_hash(
+    identity: Identity,
+    channel: ChannelKind,
+    target_ref: &str,
+    target_display: &str,
+    meta: &OutboxMeta,
+    body: &str,
+) -> String {
+    hex::encode(Sha256::digest(outbox_preimage_v2(
+        identity,
+        channel,
+        target_ref,
+        target_display,
+        meta,
+        body,
+    )))
+}
+
+/// `lark-cli --idempotency-key` and the OpenAPI `uuid` take at most 50 characters. Longer keys (the MCP
+/// layer's `mcp:<sha256>`) are hashed down; the same key always maps to the same channel key.
+pub const CHANNEL_IDEM_MAX: usize = 50;
+
+/// The key sent with the message. Version 1 uses the row key; later versions add `:v<n>` so an edited and
+/// re-approved text is not dropped by the channel as a repeat of v1 (Feishu dedups on the key alone),
+/// while retries of one version keep one key.
+pub fn channel_idem_key(idem_key: &str, draft_version: u32) -> String {
+    let raw = if draft_version <= 1 {
+        idem_key.to_owned()
+    } else {
+        format!("{idem_key}:v{draft_version}")
+    };
+    if raw.len() <= CHANNEL_IDEM_MAX && raw.is_ascii() {
+        return raw;
+    }
+    let h = hex::encode(Sha256::digest(raw.as_bytes()));
+    format!("uth{}", &h[..CHANNEL_IDEM_MAX - 3])
+}
+
+/// What a run asks to send (`untread.send`). The display name is not part of it: the outbox looks it up.
+#[derive(Debug, Clone)]
+pub struct SendRequest {
+    pub origin_lane: String,
+    /// The run that asked. Counted as a side effect in the same transaction; an inactive run is refused.
+    pub origin_run: Option<String>,
+    pub origin: Origin,
+    pub project_id: Option<String>,
+    /// `ut-project.yaml` outbound id, if the send came through one.
+    pub outbound_id: Option<String>,
+    pub channel: ChannelKind,
+    /// Internal id (`oc_…` / `ou_…` / address). Never leaves the hub.
+    pub target_ref: String,
+    pub identity: Identity,
+    /// Only meaningful for `identity = bot`; owner sends are always confirmed (底线 1).
+    pub confirm: bool,
+    pub body: String,
+    pub meta: OutboxMeta,
+    /// Give up (status `expired`) if still unsent at this time.
+    pub send_by: Option<i64>,
+}
+
+/// What `untread.send` returns. `status` is always `queued_unsent`: not sent yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SendReceipt {
+    pub outbox_id: String,
+    pub status: OutboxStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approval_id: Option<String>,
+}
+
+impl SendReceipt {
+    /// The MCP tool result. The note is there so the agent cannot read the receipt as "delivered".
+    pub fn tool_result(&self) -> Value {
+        json!({
+            "outbox_id": self.outbox_id,
+            "status": tag(&self.status),
+            "note": if self.approval_id.is_some() {
+                "已进发件箱，等本人批准后才会发出；现在还没发出，不要写「已通知」。批准、拒绝、发出或失败会作为事件回到这条线程。"
+            } else {
+                "已进发件箱，稍后由发件箱发出；现在还没发出，不要写「已通知」。发出或失败会作为事件回到这条线程。"
+            },
+        })
+    }
+}
+
+/// Where a decision came from (`approval_actions.surface`, `approvals.decided_via`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    Desktop,
+    Android,
+    Feishu,
+}
+
+impl Surface {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "desktop",
+            Self::Android => "android",
+            Self::Feishu => "feishu",
+        }
+    }
+}
+
+/// One click / answer on a card.
+#[derive(Debug, Clone)]
+pub struct Click {
+    pub approval_id: String,
+    pub surface: Surface,
+    /// Device id, or the Feishu operator (already checked against the owner by the caller → `is_owner`).
+    pub actor_ref: String,
+    pub is_owner: bool,
+    /// Feishu `event_id` / `<device>:<client_op_id>`: the same click delivered twice is recorded once.
+    pub event_key: String,
+    /// Version the card showed. A click on an older version does not take effect.
+    pub draft_version: u32,
+    pub decision: Decision,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotApplied {
+    NotOwner,
+    StaleVersion {
+        current: u32,
+    },
+    AlreadyDecided(ApprovalStatus),
+    /// The card does not offer this answer (e.g. `reply` on a send card).
+    Unsupported,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecideOutcome {
+    /// This click took effect (on a new card when the click also edited the text).
+    Applied {
+        status: ApprovalStatus,
+        outbox: Option<(String, OutboxStatus)>,
+    },
+    /// Same `event_key` already recorded; nothing changed.
+    Duplicate,
+    /// Recorded in `approval_actions` with `applied = 0`.
+    NotApplied(NotApplied),
+    UnknownApproval,
+}
+
+/// Who edited a draft (`outbox_revisions.by_kind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditBy {
+    Agent,
+    Patrol,
+    Owner,
+}
+
+impl EditBy {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Patrol => "patrol",
+            Self::Owner => "owner",
+        }
+    }
+}
+
+/// Counts for the「等你 N」view (README Q7): a confirm-needing send counts once, as its card; a send stuck
+/// on auth counts separately.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WaitingCounts {
+    pub approvals: u32,
+    pub awaiting_auth: u32,
+}
+
+pub fn waiting_counts(conn: &rusqlite::Connection) -> rusqlite::Result<WaitingCounts> {
+    let approvals: u32 = conn.query_row(
+        "SELECT count(*) FROM approvals WHERE status = 'pending'",
+        [],
+        |r| r.get(0),
+    )?;
+    let awaiting_auth: u32 = conn.query_row(
+        "SELECT count(*) FROM outbox WHERE status = 'awaiting_auth'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(WaitingCounts {
+        approvals,
+        awaiting_auth,
+    })
+}
+
+/// Shared handle over the store. Cheap to clone.
+#[derive(Clone)]
+pub struct Outbox {
+    store: Store,
+    /// Something about a card changed (new card, decision, send result): the Feishu card loop re-syncs.
+    cards: Arc<Notify>,
+}
+
+impl std::fmt::Debug for Outbox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Outbox").finish_non_exhaustive()
+    }
+}
+
+/// An event for the lane that asked to send, through the lane module's single posting entry. Keyed so
+/// re-running the same transition cannot add it twice. `text` is for people (and the agent); the rest
+/// goes in `data`. Returns `false` for a duplicate or a lane that no longer exists (logged: a missing
+/// status event is not a safety problem, a failed send transaction would be).
+pub(crate) fn lane_event(
+    tx: &WriteTx<'_>,
+    lane: &str,
+    key: &str,
+    kind: InputKind,
+    text: String,
+    data: Value,
+) -> Result<bool, OutboxError> {
+    let ev = LaneEvent {
+        lane: LaneId(lane.to_owned()),
+        kind,
+        source: "outbox".into(),
+        source_msg_id: key.to_owned(),
+        origin: Origin {
+            kind: OriginKind::System,
+            label: "发件箱".into(),
+        },
+        device: None,
+        payload: InputPayload {
+            text,
+            data,
+            ..InputPayload::default()
+        },
+        not_before: None,
+    };
+    match post_in_tx(tx, &ev) {
+        Ok(p) => Ok(!p.duplicate),
+        Err(LaneError::UnknownLane(l)) => {
+            warn!(lane = %l.0, key, "outbox event for a lane that does not exist; dropped");
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// One line for the lane: what happened to the send, in words.
+pub(crate) fn status_text(status: OutboxStatus, target: &str) -> String {
+    let what = match status {
+        OutboxStatus::QueuedUnsent => "已回到发件箱，等批准",
+        OutboxStatus::Approved => "已批准，等发送器发出（还没发出）",
+        OutboxStatus::Rejected => "被拒绝，不发",
+        OutboxStatus::Sending => "正在发出",
+        OutboxStatus::Sent => "已发出",
+        OutboxStatus::Failed => "发送失败，没有发出",
+        OutboxStatus::AwaitingAuth => "因授权问题暂未发出，授权恢复后补发",
+        OutboxStatus::Expired => "到期未发，已放弃",
+        OutboxStatus::Unknown => "不确定是否已发出，需要本人到目标处确认",
+        OutboxStatus::Invalidated => "已作废（本人已亲自处理）",
+    };
+    format!("发到「{target}」的消息{what}")
+}
+
+fn send_options() -> Vec<ApprovalOption> {
+    vec![
+        ApprovalOption {
+            id: "approve".into(),
+            label: "批准并发出".into(),
+            kind: ApprovalOptionKind::Approve,
+        },
+        ApprovalOption {
+            id: "reject".into(),
+            label: "不发".into(),
+            kind: ApprovalOptionKind::Reject,
+        },
+    ]
+}
+
+/// Card title: who sends, and whether it goes to a group or one person (a group and a person can share a
+/// name; the title must not leave that open).
+pub(crate) fn approval_title(
+    identity: Identity,
+    channel: ChannelKind,
+    target_display: &str,
+) -> String {
+    let who = match identity {
+        Identity::Owner => "以你的名义",
+        Identity::Bot => "以机器人名义",
+    };
+    let place = match channel {
+        ChannelKind::FeishuChat => format!("发到群「{target_display}」"),
+        ChannelKind::FeishuDm => format!("私聊发给「{target_display}」"),
+        ChannelKind::Email => format!("发邮件给「{target_display}」"),
+        ChannelKind::GithubComment | ChannelKind::GitlabComment => {
+            format!("评论到「{target_display}」")
+        }
+    };
+    format!("{who}{place}")
+}
+
+/// The message a send replies to, as the card shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReplyContext {
+    pub sender: String,
+    pub excerpt: String,
+}
+
+const REPLY_EXCERPT_CHARS: usize = 80;
+
+/// Card detail: header lines (subject, cc, what is replied to), then the exact body that will be sent.
+pub(crate) fn approval_detail(
+    meta: &OutboxMeta,
+    reply: Option<&ReplyContext>,
+    body: &str,
+) -> String {
+    let mut d = String::new();
+    if let Some(s) = &meta.subject {
+        d.push_str(&format!("主题：{s}\n"));
+    }
+    if !meta.cc.is_empty() {
+        d.push_str(&format!("抄送：{}\n", meta.cc.join("、")));
+    }
+    if let Some(r) = reply {
+        d.push_str(&format!("回复 {} 的消息：「{}」\n", r.sender, r.excerpt));
+    }
+    if !d.is_empty() {
+        d.push('\n');
+    }
+    d.push_str(body);
+    d
+}
+
+pub(crate) fn names_kind(channel: ChannelKind) -> Option<&'static str> {
+    match channel {
+        ChannelKind::FeishuChat => Some("chat"),
+        ChannelKind::FeishuDm => Some("person"),
+        // The address / comment location is itself readable and is exactly where it goes.
+        ChannelKind::Email | ChannelKind::GithubComment | ChannelKind::GitlabComment => None,
+    }
+}
+
+/// The name the card shows for `target_ref`, looked up here (never the caller's word for it): the
+/// live name from `names` comes first, with a differing `project_bindings` name shown alongside as
+/// `实时名（绑定名）`; `project_bindings` is the fallback when `names` has no entry (including when
+/// `project_id` is `None`, matching `port::resolve_target`). No name → refused, so a card can never
+/// say one group while the row points at another.
+pub(crate) fn resolve_target_display(
+    conn: &rusqlite::Connection,
+    project_id: Option<&str>,
+    channel: ChannelKind,
+    target_ref: &str,
+) -> Result<String, OutboxError> {
+    let Some(kind) = names_kind(channel) else {
+        return Ok(target_ref.trim().to_owned());
+    };
+    let valid = |d: String| {
+        let d = d.trim().to_owned();
+        (!d.is_empty() && !contains_internal_id(&d)).then_some(d)
+    };
+    let live: Option<String> = conn
+        .prepare_cached("SELECT display FROM names WHERE kind = ?1 AND ref = ?2")?
+        .query_row(params![kind, target_ref], |r| r.get(0))
+        .optional()?
+        .and_then(valid);
+    let bound_any = || -> rusqlite::Result<Option<String>> {
+        Ok(conn
+            .prepare_cached(
+                "SELECT display FROM project_bindings WHERE kind = ?1 AND ref = ?2
+                 ORDER BY resolved_at DESC LIMIT 1",
+            )?
+            .query_row(params![kind, target_ref], |r| r.get(0))
+            .optional()?
+            .and_then(valid))
+    };
+    let bound: Option<String> = match project_id {
+        Some(p) => {
+            let scoped = conn
+                .prepare_cached(
+                    "SELECT display FROM project_bindings WHERE project_id = ?1 AND kind = ?2 AND ref = ?3
+                     ORDER BY resolved_at DESC LIMIT 1",
+                )?
+                .query_row(params![p, kind, target_ref], |r| r.get(0))
+                .optional()?
+                .and_then(valid);
+            match scoped {
+                Some(b) => Some(b),
+                None if live.is_none() => bound_any()?,
+                None => None,
+            }
+        }
+        None => bound_any()?,
+    };
+    let ambiguous = |name: &str| -> rusqlite::Result<bool> {
+        Ok(refs_named(conn, kind, name)?
+            .iter()
+            .any(|r| r != target_ref))
+    };
+    let display = match (live, bound) {
+        (Some(l), Some(b)) if l != b => {
+            if ambiguous(&l)? && ambiguous(&b)? {
+                return Err(OutboxError::Invalid(format!(
+                    "「{l}」names more than one {kind}; the card could not tell them apart. Rename one or bind the right one in ut-project.yaml under another name"
+                )));
+            }
+            let combined = format!("{l}（{b}）");
+            if ambiguous(&combined)? {
+                return Err(OutboxError::Invalid(format!(
+                    "「{combined}」names more than one {kind}; the card could not tell them apart. Rename one or bind the right one in ut-project.yaml under another name"
+                )));
+            }
+            combined
+        }
+        (Some(d), _) | (None, Some(d)) => {
+            if ambiguous(&d)? {
+                return Err(OutboxError::Invalid(format!(
+                    "「{d}」names more than one {kind}; the card could not tell them apart. Rename one or bind the right one in ut-project.yaml under another name"
+                )));
+            }
+            d
+        }
+        (None, None) => {
+            return Err(OutboxError::Invalid(
+                "target has no known name yet; the outbox only sends where it can show the real group or person name"
+                    .into(),
+            ));
+        }
+    };
+    Ok(display)
+}
+
+/// Every internal id the name cache or a project binding knows under `display` (one `kind`),
+/// compared after trimming surrounding whitespace so `"全员群"` and `"全员群 "` are treated alike.
+pub(crate) fn refs_named(
+    conn: &rusqlite::Connection,
+    kind: &str,
+    display: &str,
+) -> rusqlite::Result<Vec<String>> {
+    let target = display.trim();
+    if target.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare_cached(
+        "SELECT ref, display FROM names WHERE kind = ?1
+         UNION ALL SELECT ref, display FROM project_bindings WHERE kind = ?1",
+    )?;
+    let mut out = BTreeSet::new();
+    let mut rows = stmt.query([kind])?;
+    while let Some(row) = rows.next()? {
+        let r: String = row.get(0)?;
+        let d: String = row.get(1)?;
+        if d.trim() == target {
+            out.insert(r);
+        }
+    }
+    Ok(out.into_iter().collect())
+}
+
+fn person_name(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<String>> {
+    Ok(conn
+        .prepare_cached("SELECT display FROM names WHERE kind = 'person' AND ref = ?1")?
+        .query_row([id], |r| r.get::<_, String>(0))
+        .optional()?
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty()))
+}
+
+/// Checks `meta.reply_to` against `target_ref` and builds what the card shows about it. The transport
+/// replies by message id alone, so the message must be in the target chat (DM: from the target person),
+/// or the card would name one place while the reply lands in another.
+pub(crate) fn reply_context(
+    conn: &rusqlite::Connection,
+    channel: ChannelKind,
+    target_ref: &str,
+    meta: &OutboxMeta,
+) -> Result<Option<ReplyContext>, OutboxError> {
+    let Some(reply_to) = meta.reply_to.as_deref() else {
+        return Ok(None);
+    };
+    if !matches!(channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm) {
+        return Err(OutboxError::Invalid(
+            "reply_to is only supported for Feishu messages".into(),
+        ));
+    }
+    let row: Option<(String, String, String, String, Option<String>)> = conn
+        .prepare_cached(
+            "SELECT chat_ref, sender_ref, sender_kind, text, json_extract(media_json, '$.chat_type')
+             FROM messages WHERE surface = 'feishu' AND msg_ref = ?1",
+        )?
+        .query_row([reply_to], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .optional()?;
+    let Some((chat_ref, sender_ref, sender_kind, text, chat_type)) = row else {
+        return Err(OutboxError::Invalid(
+            "reply_to is not a stored message; cannot show what is being replied to".into(),
+        ));
+    };
+    let same_place = match channel {
+        ChannelKind::FeishuChat => chat_ref == target_ref,
+        _ => chat_type.as_deref() == Some("p2p") && sender_ref == target_ref,
+    };
+    if !same_place {
+        return Err(OutboxError::Invalid(
+            "reply_to is not a message in the target chat".into(),
+        ));
+    }
+    let sender = if sender_kind == "owner" {
+        "你".to_owned()
+    } else {
+        person_name(conn, &sender_ref)?.unwrap_or_else(|| "（未解析的发送人）".to_owned())
+    };
+    let mut names = conn.prepare_cached("SELECT display FROM names WHERE ref = ?1 LIMIT 1")?;
+    let text = replace_internal_ids(
+        &text,
+        |id| names.query_row([id], |r| r.get::<_, String>(0)).ok(),
+        "（未解析的对象）",
+    );
+    let excerpt = match text.char_indices().nth(REPLY_EXCERPT_CHARS) {
+        Some((i, _)) => format!("{}…", &text[..i]),
+        None => text,
+    };
+    Ok(Some(ReplyContext {
+        sender,
+        excerpt: excerpt.replace('\n', " "),
+    }))
+}
+
+/// The card shows the body as it will be sent; a bare internal id there would either leak onto the
+/// owner's screen or (if the card replaced it with a name) show something other than what is sent.
+fn check_text(what: &str, text: &str) -> Result<(), OutboxError> {
+    if contains_internal_id(text) {
+        return Err(OutboxError::Invalid(format!(
+            "{what} contains an internal id; write the person's or group's name instead"
+        )));
+    }
+    if contains_at_tag(text) {
+        return Err(OutboxError::Invalid(format!(
+            "{what} contains an <at> tag; the card would show the tag while Feishu notifies people (even everyone)"
+        )));
+    }
+    Ok(())
+}
+
+/// `<at user_id="…">` (any case, any attribute or none): Feishu turns it into a mention, so the card's
+/// plain text would not be what recipients get.
+pub(crate) fn contains_at_tag(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.match_indices("<at").any(|(i, m)| {
+        lower[i + m.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || c == '>' || c == '/')
+    })
+}
+
+fn validate_content(
+    channel: ChannelKind,
+    meta: &OutboxMeta,
+    body: &str,
+) -> Result<(), OutboxError> {
+    if body.trim().is_empty() {
+        return Err(OutboxError::Invalid("body is empty".into()));
+    }
+    if channel != ChannelKind::Email && (meta.subject.is_some() || !meta.cc.is_empty()) {
+        return Err(OutboxError::Invalid(
+            "subject and cc are only supported for email".into(),
+        ));
+    }
+    check_text("body", body)?;
+    if let Some(s) = &meta.subject {
+        check_text("subject", s)?;
+    }
+    for c in &meta.cc {
+        check_text("cc", c)?;
+    }
+    Ok(())
+}
+
+fn validate(req: &SendRequest) -> Result<(), OutboxError> {
+    validate_content(req.channel, &req.meta, &req.body)?;
+    if req.target_ref.trim().is_empty() {
+        return Err(OutboxError::Invalid("target is empty".into()));
+    }
+    if req.identity == Identity::Bot && req.channel == ChannelKind::Email {
+        return Err(OutboxError::Invalid(
+            "bot identity cannot send email (README Q13)".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Row fields the decision and edit paths need.
+struct OutboxRow {
+    id: String,
+    origin_lane: String,
+    status: String,
+    identity: Identity,
+    channel: ChannelKind,
+    target_ref: String,
+    target_display: String,
+    meta: OutboxMeta,
+    draft_version: u32,
+    approval_id: Option<String>,
+}
+
+fn load_outbox(tx: &rusqlite::Connection, id: &str) -> Result<Option<OutboxRow>, OutboxError> {
+    let row = tx
+        .prepare_cached(
+            "SELECT id, origin_lane, status, identity, channel, target_ref, target_display, meta_json,
+                    draft_version, approval_id
+             FROM outbox WHERE id = ?1",
+        )?
+        .query_row([id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, u32>(8)?,
+                r.get::<_, Option<String>>(9)?,
+            ))
+        })
+        .optional()?;
+    let Some((id, lane, status, identity, channel, target_ref, target_display, meta, v, ap)) = row
+    else {
+        return Ok(None);
+    };
+    let bad = |what: &str| OutboxError::Invalid(format!("outbox row has unknown {what}"));
+    Ok(Some(OutboxRow {
+        id,
+        origin_lane: lane,
+        status,
+        identity: parse_tag(&identity).ok_or_else(|| bad("identity"))?,
+        channel: parse_tag(&channel).ok_or_else(|| bad("channel"))?,
+        target_ref,
+        target_display,
+        meta: serde_json::from_str(&meta)?,
+        draft_version: v,
+        approval_id: ap,
+    }))
+}
+
+/// Statuses a draft can still be edited in. Once sending started (or ended) the text is history.
+const EDITABLE: &[&str] = &[
+    "queued_unsent",
+    "approved",
+    "awaiting_auth",
+    "failed",
+    "expired",
+];
+
+/// Result of an edit: the new version and the card that now has to approve it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edited {
+    pub draft_version: u32,
+    /// The new card (always a new id when the row is confirmed: one approval id = one text).
+    pub approval_id: Option<String>,
+    /// The card it replaced, now `superseded`.
+    pub superseded: Option<String>,
+}
+
+/// Edit inside an existing write transaction.
+fn edit_in_tx(
+    tx: &WriteTx<'_>,
+    row: &OutboxRow,
+    body: &str,
+    by: EditBy,
+    by_ref: Option<&str>,
+) -> Result<Edited, OutboxError> {
+    if !EDITABLE.contains(&row.status.as_str()) {
+        return Err(OutboxError::NotEditable {
+            id: row.id.clone(),
+            status: row.status.clone(),
+        });
+    }
+    validate_content(row.channel, &row.meta, body)?;
+    let reply = reply_context(tx, row.channel, &row.target_ref, &row.meta)?;
+    let v = row.draft_version + 1;
+    let hash = content_hash(
+        row.identity,
+        row.channel,
+        &row.target_ref,
+        &row.target_display,
+        &row.meta,
+        body,
+    );
+    let now = tx.now();
+    tx.prepare_cached(
+        "INSERT INTO outbox_revisions(outbox_id, draft_version, body, content_hash, by_kind, by_ref, ts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?
+    .execute(params![row.id, v, body, hash, by.as_str(), by_ref, now])?;
+    // Back to the start: the old approval was for other text. Attempts and auth waits restart too (new
+    // content, new chances); `send_by` belonged to the old draft and its card.
+    tx.prepare_cached(
+        "UPDATE outbox SET body = ?2, draft_version = ?3, content_hash = ?4, approved_hash = NULL,
+                preflight_json = NULL, status = 'queued_unsent', attempts = 0, auth_waits = 0,
+                next_try_at = NULL, error_json = NULL, send_by = NULL, updated_at = ?5
+         WHERE id = ?1",
+    )?
+    .execute(params![row.id, body, v, hash, now])?;
+    let mut approval_id = None;
+    let mut superseded = None;
+    if let Some(ap) = &row.approval_id {
+        // A new card for the new text; the old one (pending or decided) is superseded and points to it.
+        // `expires_at` is not copied: it was the old draft's deadline.
+        let new_ap = ids::new_id("ap");
+        tx.prepare_cached(
+            "INSERT INTO approvals(id, kind, status, origin_lane, run_id, task_id, outbox_id, draft_version,
+                                   title, detail, options_json, trigger_msg_ref, created_at)
+             SELECT ?2, kind, 'pending', origin_lane, run_id, task_id, outbox_id, ?3, title, ?4, options_json,
+                    trigger_msg_ref, ?5
+             FROM approvals WHERE id = ?1",
+        )?
+        .execute(params![
+            ap,
+            new_ap,
+            v,
+            approval_detail(&row.meta, reply.as_ref(), body),
+            now
+        ])?;
+        tx.execute(
+            "UPDATE approvals SET status = 'superseded', superseded_by = ?2
+             WHERE id = ?1 AND status IN ('pending', 'approved', 'expired')",
+            params![ap, new_ap],
+        )?;
+        tx.execute(
+            "UPDATE outbox SET approval_id = ?2 WHERE id = ?1",
+            params![row.id, new_ap],
+        )?;
+        superseded = Some(ap.clone());
+        approval_id = Some(new_ap);
+    }
+    Ok(Edited {
+        draft_version: v,
+        approval_id,
+        superseded,
+    })
+}
+
+impl Outbox {
+    pub fn new(store: Store) -> Self {
+        Self {
+            store,
+            cards: Arc::new(Notify::new()),
+        }
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Fires whenever a card may need posting or re-rendering ([`cards::ApprovalCards::run`] waits on it).
+    pub fn card_signal(&self) -> Arc<Notify> {
+        self.cards.clone()
+    }
+
+    pub(crate) fn cards_changed(&self) {
+        self.cards.notify_one();
+    }
+
+    /// `untread.send`: store the draft (and its card), return at once. Never blocks on the owner. The
+    /// originating run is counted as having a side effect in the same transaction; an inactive run is
+    /// refused rather than queuing a send nobody tracks.
+    pub async fn enqueue(&self, req: SendRequest) -> Result<SendReceipt, OutboxError> {
+        validate(&req)?;
+        let rec = self
+            .store
+            .write(move |tx| {
+                if let Some(run) = &req.origin_run
+                    && !note_side_effect(tx, &RunId(run.clone()))?
+                {
+                    return Err(OutboxError::RunNotActive(run.clone()));
+                }
+                enqueue_in_tx(tx, &req, None)
+            })
+            .await?;
+        if rec.approval_id.is_some() {
+            self.cards_changed();
+        }
+        Ok(rec)
+    }
+
+    /// Records one click; applies it if it is the first decisive one from the owner on the current version.
+    /// `Approve { text: Some(..) }` on a send card = edit (new card), then approve the new card in the same
+    /// transaction.
+    pub async fn decide(&self, click: Click) -> Result<DecideOutcome, OutboxError> {
+        let outcome = self.store.write(move |tx| decide_in_tx(tx, &click)).await?;
+        if matches!(outcome, DecideOutcome::Applied { .. }) {
+            self.cards_changed();
+        }
+        Ok(outcome)
+    }
+
+    /// `OutboxEdit`: same row, version + 1, old lock cleared; a new card asks again and the old card is
+    /// marked superseded (the card loop posts the new one and re-renders the old one).
+    pub async fn edit(
+        &self,
+        outbox_id: &str,
+        body: String,
+        by: EditBy,
+        by_ref: Option<String>,
+    ) -> Result<Edited, OutboxError> {
+        let id = outbox_id.to_owned();
+        let ed = self
+            .store
+            .write(move |tx| {
+                let row = load_outbox(tx, &id)?.ok_or_else(|| OutboxError::NotFound(id.clone()))?;
+                edit_in_tx(tx, &row, &body, by, by_ref.as_deref())
+            })
+            .await?;
+        self.cards_changed();
+        Ok(ed)
+    }
+
+    /// `OutboxRetry`: a row in a [`outbox_retryable`] state goes back to the queue with its lock and
+    /// idempotency key unchanged (the channel dedups on the key, so a retry after an ambiguous failure
+    /// cannot double-send).
+    ///
+    /// - `draft_version` is the version the client showed; missing (an old client) or stale → refused.
+    /// - A confirmed row only goes back when its current version is approved: one that expired before
+    ///   anyone approved it would otherwise sit in the queue with a dead card. Edit it instead (new card).
+    /// - An `unknown` row (may already have been sent) only goes back with `confirm_maybe_sent = true`,
+    ///   the owner's word that they checked (the client shows「可能已发出」before asking).
+    pub async fn retry(
+        &self,
+        outbox_id: &str,
+        draft_version: Option<u32>,
+        confirm_maybe_sent: bool,
+    ) -> Result<OutboxStatus, OutboxError> {
+        let id = outbox_id.to_owned();
+        self.store
+            .write(move |tx| {
+                let row = load_outbox(tx, &id)?.ok_or_else(|| OutboxError::NotFound(id.clone()))?;
+                let status: Option<OutboxStatus> = parse_tag(&row.status);
+                if !status.is_some_and(outbox_retryable) {
+                    return Err(OutboxError::NotEditable {
+                        id: id.clone(),
+                        status: row.status,
+                    });
+                }
+                match draft_version {
+                    None => {
+                        return Err(OutboxError::Invalid(
+                            "retry must name the draft version it was shown".into(),
+                        ));
+                    }
+                    Some(v) if v != row.draft_version => {
+                        return Err(OutboxError::StaleVersion {
+                            id: id.clone(),
+                            current: row.draft_version,
+                        });
+                    }
+                    Some(_) => {}
+                }
+                if status == Some(OutboxStatus::Unknown) && !confirm_maybe_sent {
+                    return Err(OutboxError::Invalid(
+                        "this message may already have been sent; retry needs confirm_maybe_sent after checking"
+                            .into(),
+                    ));
+                }
+                // Same conditions as migration 3's lock trigger, checked here to refuse with a reason.
+                let (confirm, approved): (bool, bool) = tx.query_row(
+                    "SELECT o.confirm_required,
+                            o.approved_hash = o.content_hash AND EXISTS(
+                                SELECT 1 FROM approvals a
+                                WHERE a.id = o.approval_id AND a.kind = 'send' AND a.outbox_id = o.id
+                                  AND a.status = 'approved' AND a.draft_version = o.draft_version)
+                     FROM outbox o WHERE o.id = ?1",
+                    [&id],
+                    |r| Ok((r.get(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or(false))),
+                )?;
+                if confirm && !approved {
+                    return Err(OutboxError::Invalid(
+                        "this version was never approved; edit it to get a new card".into(),
+                    ));
+                }
+                let next = if confirm {
+                    OutboxStatus::Approved
+                } else {
+                    OutboxStatus::QueuedUnsent
+                };
+                tx.execute(
+                    "UPDATE outbox SET status = ?2, attempts = 0, auth_waits = 0, next_try_at = NULL,
+                            error_json = NULL, send_by = NULL, retries = retries + 1, updated_at = ?3
+                     WHERE id = ?1",
+                    params![id, tag(&next), tx.now()],
+                )?;
+                Ok(next)
+            })
+            .await
+    }
+
+    /// I replied myself where the draft was going (or the trigger was withdrawn): drop the draft and its card.
+    pub async fn invalidate(&self, outbox_id: &str, why: &str) -> Result<bool, OutboxError> {
+        let id = outbox_id.to_owned();
+        let why = why.to_owned();
+        let changed = self
+            .store
+            .write(move |tx| {
+                let Some(row) = load_outbox(tx, &id)? else {
+                    return Ok::<_, OutboxError>(false);
+                };
+                if !matches!(
+                    row.status.as_str(),
+                    "queued_unsent" | "approved" | "awaiting_auth"
+                ) {
+                    return Ok(false);
+                }
+                tx.execute(
+                    "UPDATE outbox SET status = 'invalidated', approved_hash = NULL, updated_at = ?2 WHERE id = ?1",
+                    params![id, tx.now()],
+                )?;
+                if let Some(ap) = &row.approval_id {
+                    tx.execute(
+                        "UPDATE approvals SET status = 'invalidated' WHERE id = ?1 AND status IN ('pending', 'approved')",
+                        [ap],
+                    )?;
+                }
+                lane_event(
+                    tx,
+                    &row.origin_lane,
+                    &format!("{id}:v{}:invalidated", row.draft_version),
+                    InputKind::Outbox,
+                    status_text(OutboxStatus::Invalidated, &row.target_display),
+                    json!({ "outbox_id": id, "status": "invalidated", "target": row.target_display, "reason": why }),
+                )?;
+                Ok(true)
+            })
+            .await?;
+        if changed {
+            self.cards_changed();
+        }
+        Ok(changed)
+    }
+}
+
+/// Inserts the row (and its card) inside the caller's transaction. `idem_key = None` uses the row id.
+/// The caller has already counted the side effect (or has no run).
+pub(crate) fn enqueue_in_tx(
+    tx: &WriteTx<'_>,
+    req: &SendRequest,
+    idem_key: Option<&str>,
+) -> Result<SendReceipt, OutboxError> {
+    validate(req)?;
+    let target_display =
+        resolve_target_display(tx, req.project_id.as_deref(), req.channel, &req.target_ref)?;
+    let reply = reply_context(tx, req.channel, &req.target_ref, &req.meta)?;
+    let id = ids::new_id("ob");
+    let now = tx.now();
+    let confirm = req.identity == Identity::Owner || req.confirm;
+    let meta_json = serde_json::to_string(&req.meta)?;
+    let hash = content_hash(
+        req.identity,
+        req.channel,
+        &req.target_ref,
+        &target_display,
+        &req.meta,
+        &req.body,
+    );
+    tx.prepare_cached(
+        "INSERT INTO outbox(id, project_id, origin_lane, origin_run, origin_kind, origin_label, outbound_id,
+                            channel, target_ref, target_display, identity, confirm_required, body, meta_json,
+                            content_hash, status, idem_key, send_by, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 'queued_unsent', ?16, ?17, ?18, ?18)",
+    )?
+    .execute(params![
+        id,
+        req.project_id,
+        req.origin_lane,
+        req.origin_run,
+        tag(&req.origin.kind),
+        req.origin.label,
+        req.outbound_id,
+        tag(&req.channel),
+        req.target_ref,
+        target_display,
+        tag(&req.identity),
+        confirm,
+        req.body,
+        meta_json,
+        hash,
+        idem_key.unwrap_or(&id),
+        req.send_by,
+        now,
+    ])?;
+    let by = match req.origin.kind {
+        OriginKind::Owner => EditBy::Owner,
+        OriginKind::Job if req.origin.label == "patrol" => EditBy::Patrol,
+        _ => EditBy::Agent,
+    };
+    tx.prepare_cached(
+        "INSERT INTO outbox_revisions(outbox_id, draft_version, body, content_hash, by_kind, by_ref, ts)
+         VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![
+        id,
+        req.body,
+        hash,
+        by.as_str(),
+        req.origin_run,
+        now
+    ])?;
+
+    let mut approval_id = None;
+    if confirm {
+        let ap = ids::new_id("ap");
+        tx.prepare_cached(
+            "INSERT INTO approvals(id, kind, status, origin_lane, run_id, outbox_id, draft_version, title, detail,
+                                   options_json, expires_at, trigger_msg_ref, created_at)
+             VALUES (?1, 'send', 'pending', ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )?
+        .execute(params![
+            ap,
+            req.origin_lane,
+            req.origin_run,
+            id,
+            approval_title(req.identity, req.channel, &target_display),
+            approval_detail(&req.meta, reply.as_ref(), &req.body),
+            serde_json::to_string(&send_options())?,
+            req.send_by,
+            req.meta.reply_to,
+            now,
+        ])?;
+        tx.execute(
+            "UPDATE outbox SET approval_id = ?2 WHERE id = ?1",
+            params![id, ap],
+        )?;
+        approval_id = Some(ap);
+    }
+    Ok(SendReceipt {
+        outbox_id: id,
+        status: OutboxStatus::QueuedUnsent,
+        approval_id,
+    })
+}
+
+fn action_name(d: &Decision) -> &'static str {
+    match d {
+        Decision::Approve { .. } => "approve",
+        Decision::Reject { .. } => "reject",
+        Decision::Choose { .. } => "choose",
+        Decision::Reply { .. } => "reply",
+        Decision::Ack => "ack",
+    }
+}
+
+fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<DecideOutcome, OutboxError> {
+    let seen = tx
+        .prepare_cached("SELECT 1 FROM approval_actions WHERE event_key = ?1")?
+        .exists([&click.event_key])?;
+    if seen {
+        return Ok(DecideOutcome::Duplicate);
+    }
+    let ap = tx
+        .prepare_cached(
+            "SELECT kind, status, draft_version, outbox_id, origin_lane FROM approvals WHERE id = ?1",
+        )?
+        .query_row([&click.approval_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, u32>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })
+        .optional()?;
+    let Some((kind, status, version, outbox_id, origin_lane)) = ap else {
+        return Ok(DecideOutcome::UnknownApproval);
+    };
+    let status: ApprovalStatus = parse_tag(&status).unwrap_or(ApprovalStatus::Voided);
+
+    let record = |approval_id: &str,
+                  applied: bool,
+                  version: u32,
+                  note: Option<String>|
+     -> rusqlite::Result<()> {
+        tx.prepare_cached(
+            "INSERT INTO approval_actions(approval_id, ts, surface, actor_ref, event_key, action, draft_version, applied, note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        )?
+        .execute(params![
+            approval_id,
+            tx.now(),
+            click.surface.as_str(),
+            click.actor_ref,
+            click.event_key,
+            action_name(&click.decision),
+            version,
+            applied,
+            note,
+        ])?;
+        Ok(())
+    };
+
+    let refuse = |why: NotApplied| -> Result<DecideOutcome, OutboxError> {
+        record(
+            &click.approval_id,
+            false,
+            click.draft_version,
+            Some(format!("{why:?}")),
+        )?;
+        Ok(DecideOutcome::NotApplied(why))
+    };
+    if !click.is_owner {
+        return refuse(NotApplied::NotOwner);
+    }
+    if status != ApprovalStatus::Pending {
+        return refuse(NotApplied::AlreadyDecided(status));
+    }
+    if click.draft_version != version {
+        return refuse(NotApplied::StaleVersion { current: version });
+    }
+    let is_send = kind == "send";
+    if is_send
+        && !matches!(
+            click.decision,
+            Decision::Approve { .. } | Decision::Reject { .. }
+        )
+    {
+        return refuse(NotApplied::Unsupported);
+    }
+    let row = match (&outbox_id, is_send) {
+        (Some(ob), true) => load_outbox(tx, ob)?,
+        _ => None,
+    };
+    // A send card must be the row's current card; anything else is a card the row has moved past.
+    if is_send
+        && row
+            .as_ref()
+            .is_none_or(|r| r.approval_id.as_deref() != Some(click.approval_id.as_str()))
+    {
+        return refuse(NotApplied::AlreadyDecided(ApprovalStatus::Superseded));
+    }
+
+    let mut version = version;
+    let mut approval_id = click.approval_id.clone();
+    let mut row = row;
+    if let (Decision::Approve { text: Some(t) }, Some(r)) = (&click.decision, &row)
+        && !t.trim().is_empty()
+    {
+        // Edit → new card for the new text, and this click approves that card. The Feishu message (if
+        // any) moves to the new card so it re-renders with the outcome.
+        let ed = edit_in_tx(tx, r, t, EditBy::Owner, Some(click.actor_ref.as_str()))?;
+        version = ed.draft_version;
+        if let Some(new_ap) = ed.approval_id {
+            tx.execute(
+                "UPDATE approvals SET card_msg_ref = (SELECT card_msg_ref FROM approvals WHERE id = ?1)
+                 WHERE id = ?2",
+                params![click.approval_id, new_ap],
+            )?;
+            tx.execute(
+                "UPDATE approvals SET card_msg_ref = NULL WHERE id = ?1",
+                [&click.approval_id],
+            )?;
+            approval_id = new_ap;
+        }
+        row = load_outbox(tx, &r.id)?;
+    }
+
+    let new_status = match click.decision {
+        Decision::Reject { .. } => ApprovalStatus::Rejected,
+        _ => ApprovalStatus::Approved,
+    };
+    record(&approval_id, true, version, None)?;
+    let device = matches!(click.surface, Surface::Desktop | Surface::Android)
+        .then_some(click.actor_ref.as_str());
+    tx.prepare_cached(
+        "UPDATE approvals SET status = ?2, decision_json = ?3, decided_by_device = ?4, decided_via = ?5,
+                decided_at = ?6
+         WHERE id = ?1",
+    )?
+    .execute(params![
+        approval_id,
+        tag(&new_status),
+        serde_json::to_string(&click.decision)?,
+        device,
+        click.surface.as_str(),
+        tx.now(),
+    ])?;
+
+    let mut outbox_change = None;
+    if let Some(row) = row {
+        let (ob_status, reason) = match &click.decision {
+            Decision::Reject { reason } => {
+                tx.execute(
+                    "UPDATE outbox SET status = 'rejected', error_json = ?2, updated_at = ?3
+                     WHERE id = ?1 AND status IN ('queued_unsent', 'failed', 'expired', 'awaiting_auth')",
+                    params![
+                        row.id,
+                        json!({ "reason": reason.clone().unwrap_or_else(|| "本人拒绝".into()) })
+                            .to_string(),
+                        tx.now()
+                    ],
+                )?;
+                (OutboxStatus::Rejected, reason.clone())
+            }
+            _ => {
+                // Lock exactly the text the card showed at `version`.
+                tx.execute(
+                    "UPDATE outbox SET status = 'approved', approved_hash = content_hash, next_try_at = NULL,
+                            updated_at = ?2
+                     WHERE id = ?1 AND status = 'queued_unsent' AND draft_version = ?3",
+                    params![row.id, tx.now(), version],
+                )?;
+                (OutboxStatus::Approved, None)
+            }
+        };
+        let key = format!("{}:v{version}:{}", row.id, tag(&ob_status));
+        lane_event(
+            tx,
+            &row.origin_lane,
+            &key,
+            InputKind::Outbox,
+            status_text(ob_status, &row.target_display),
+            json!({
+                "outbox_id": row.id,
+                "status": tag(&ob_status),
+                "target": row.target_display,
+                "draft_version": version,
+                "reason": reason,
+                "via": click.surface.as_str(),
+            }),
+        )?;
+        outbox_change = Some((row.id, ob_status));
+    } else {
+        let text = match new_status {
+            ApprovalStatus::Rejected => "本人拒绝了这张卡",
+            _ => "本人已答复这张卡",
+        };
+        lane_event(
+            tx,
+            &origin_lane,
+            &format!("{}:{}", click.approval_id, tag(&new_status)),
+            InputKind::Approval,
+            text.to_owned(),
+            json!({
+                "approval_id": click.approval_id,
+                "status": tag(&new_status),
+                "decision": click.decision,
+            }),
+        )?;
+    }
+    Ok(DecideOutcome::Applied {
+        status: new_status,
+        outbox: outbox_change,
+    })
+}

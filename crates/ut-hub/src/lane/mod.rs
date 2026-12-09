@@ -30,8 +30,8 @@
 //!   post a summary under the poster's own source (`kind = system` / `feishu`, `origin = job`).
 //! - A run that ended `interrupted` waits for the owner: [`Lanes::resume_run`] re-queues its inputs,
 //!   [`Lanes::abandon_run`] drops them; either clears its `needs_you` item.
-//! - No wake call is needed: the dispatcher sees every committed insert through `change_log`. The
-//!   Feishu ingest's `LaneWake` can go.
+//! - No wake call is needed: the dispatcher sees every committed insert through `change_log` (the Feishu
+//!   ingest and the outbox post this way; their old `LaneWake` is gone).
 //! - `console:main` must exist before anything is posted to it: call [`ensure_main_lane`] (or
 //!   [`Lanes::ensure_main`]) at startup, else posts fail with [`LaneError::UnknownLane`].
 

@@ -898,6 +898,7 @@ mod tests {
             Command::OutboxRetry {
                 outbox: ob_id.clone(),
                 draft_version: Some(1),
+                confirm_maybe_sent: None,
             },
             10_000,
             Some(12_000),
