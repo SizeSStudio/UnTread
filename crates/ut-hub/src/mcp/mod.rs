@@ -13,6 +13,9 @@ mod tools;
 pub(crate) mod tests;
 
 pub use outbound::{ConfirmOutcome, confirm_outbound, reconcile_outbound_confirmations};
+pub(crate) use outbound::{
+    normalize_gitlab_host, normalize_gitlab_project, validate_github_repo, validate_safe_config_id,
+};
 pub use outbox::{
     EnqueueOutboxRequest, EnqueueOutboxResult, IDEM_KEY_MAX_CHARS, OutboxPort, OutboxPortError,
     OutboxTarget, StubOutboxPort, StubRecord,

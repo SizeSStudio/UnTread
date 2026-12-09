@@ -35,7 +35,7 @@ use tokio::sync::Notify;
 use tracing::warn;
 use ut_protocol::api::Decision;
 use ut_protocol::api::policy::{outbox_preimage_v2, outbox_retryable};
-use ut_protocol::api::types::{LaneId, Origin, OriginKind, RunId};
+use ut_protocol::api::types::{LaneId, Origin, OriginKind, OutboundId, ProjectId, RunId};
 use ut_protocol::api::views::{
     ApprovalOption, ApprovalOptionKind, ApprovalStatus, ChannelKind, Identity, OutboxMeta,
     OutboxStatus,
@@ -43,6 +43,7 @@ use ut_protocol::api::views::{
 
 use crate::feishu::internal_id::{contains_internal_id, replace_internal_ids};
 use crate::lane::{InputKind, InputPayload, LaneError, LaneEvent, note_side_effect, post_in_tx};
+use crate::mcp::{ConfirmOutcome, confirm_outbound};
 use crate::store::{Store, StoreError, WriteTx, ids};
 
 #[cfg(test)]
@@ -648,6 +649,15 @@ pub(crate) fn contains_at_tag(text: &str) -> bool {
     })
 }
 
+fn check_single_line(what: &str, text: &str) -> Result<(), OutboxError> {
+    if text.chars().any(char::is_control) {
+        return Err(OutboxError::Invalid(format!(
+            "{what} contains control characters"
+        )));
+    }
+    Ok(())
+}
+
 fn validate_content(
     channel: ChannelKind,
     meta: &OutboxMeta,
@@ -664,17 +674,31 @@ fn validate_content(
     check_text("body", body)?;
     if let Some(s) = &meta.subject {
         check_text("subject", s)?;
+        check_single_line("subject", s)?;
     }
     for c in &meta.cc {
         check_text("cc", c)?;
+        check_single_line("cc", c)?;
     }
     Ok(())
 }
 
 fn validate(req: &SendRequest) -> Result<(), OutboxError> {
     validate_content(req.channel, &req.meta, &req.body)?;
-    if req.target_ref.trim().is_empty() {
+    let trimmed_target = req.target_ref.trim();
+    if trimmed_target.is_empty() {
         return Err(OutboxError::Invalid("target is empty".into()));
+    }
+    // Non-Feishu channels show `target_ref` verbatim on the card (and email targets map to headers),
+    // so reject bare internal ids, `<at>`, line breaks, and any embedded control characters.
+    if names_kind(req.channel).is_none() {
+        check_text("target", trimmed_target)?;
+        if req.target_ref.contains(['\r', '\n']) {
+            return Err(OutboxError::Invalid(
+                "target contains control characters".into(),
+            ));
+        }
+        check_single_line("target", trimmed_target)?;
     }
     if req.identity == Identity::Bot && req.channel == ChannelKind::Email {
         return Err(OutboxError::Invalid(
@@ -884,8 +908,8 @@ impl Outbox {
     /// `Approve { text: Some(..) }` on a send card = edit (new card), then approve the new card in the same
     /// transaction.
     pub async fn decide(&self, click: Click) -> Result<DecideOutcome, OutboxError> {
-        let outcome = self.store.write(move |tx| decide_in_tx(tx, &click)).await?;
-        if matches!(outcome, DecideOutcome::Applied { .. }) {
+        let (outcome, notify_cards) = self.store.write(move |tx| decide_in_tx(tx, &click)).await?;
+        if notify_cards {
             self.cards_changed();
         }
         Ok(outcome)
@@ -1042,9 +1066,15 @@ pub(crate) fn enqueue_in_tx(
     idem_key: Option<&str>,
 ) -> Result<SendReceipt, OutboxError> {
     validate(req)?;
+    // Trim non-Feishu target_ref before hashing and storage so `target_ref` and `target_display` match.
+    let target_ref = if names_kind(req.channel).is_none() {
+        req.target_ref.trim()
+    } else {
+        req.target_ref.as_str()
+    };
     let target_display =
-        resolve_target_display(tx, req.project_id.as_deref(), req.channel, &req.target_ref)?;
-    let reply = reply_context(tx, req.channel, &req.target_ref, &req.meta)?;
+        resolve_target_display(tx, req.project_id.as_deref(), req.channel, target_ref)?;
+    let reply = reply_context(tx, req.channel, target_ref, &req.meta)?;
     let id = ids::new_id("ob");
     let now = tx.now();
     let confirm = req.identity == Identity::Owner || req.confirm;
@@ -1052,7 +1082,7 @@ pub(crate) fn enqueue_in_tx(
     let hash = content_hash(
         req.identity,
         req.channel,
-        &req.target_ref,
+        target_ref,
         &target_display,
         &req.meta,
         &req.body,
@@ -1072,7 +1102,7 @@ pub(crate) fn enqueue_in_tx(
         req.origin.label,
         req.outbound_id,
         tag(&req.channel),
-        req.target_ref,
+        target_ref,
         target_display,
         tag(&req.identity),
         confirm,
@@ -1144,16 +1174,109 @@ fn action_name(d: &Decision) -> &'static str {
     }
 }
 
-fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<DecideOutcome, OutboxError> {
+/// Parsed `outbound_relaxation` glance card metadata from `approvals.detail`.
+enum GlancePayload {
+    Other,
+    OutboundRelaxation {
+        project_id: ProjectId,
+        outbound_id: OutboundId,
+        spec_hash: String,
+    },
+    /// Marked `what = "outbound_relaxation"` but missing required fields; never confirm.
+    MalformedOutboundRelaxation,
+}
+
+fn parse_glance_payload(detail: &str) -> GlancePayload {
+    let Ok(v) = serde_json::from_str::<Value>(detail) else {
+        return GlancePayload::Other;
+    };
+    if v.get("what").and_then(Value::as_str) != Some("outbound_relaxation") {
+        return GlancePayload::Other;
+    }
+    let field = |k: &str| {
+        v.get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    match (
+        field("project_id"),
+        field("outbound_id"),
+        field("spec_hash"),
+    ) {
+        (Some(p), Some(o), Some(h)) => GlancePayload::OutboundRelaxation {
+            project_id: ProjectId(p),
+            outbound_id: OutboundId(o),
+            spec_hash: h,
+        },
+        _ => GlancePayload::MalformedOutboundRelaxation,
+    }
+}
+
+/// Maps a decision on a `kind = 'glance'` approval to `Approved` or `Rejected`, or `None` to
+/// refuse as `NotApplied::Unsupported`. On `outbound_relaxation` cards only `Approve` / `Reject`
+/// options are accepted; on other glance cards `AllowOnce` and `AllowClassInTask` also approve,
+/// while `Reject` always rejects and unknown / non-approve options are refused so they can never
+/// silently become `Approved`.
+fn resolve_glance_decision(
+    decision: &Decision,
+    options_json: &str,
+    is_outbound_relaxation: bool,
+) -> Option<ApprovalStatus> {
+    match decision {
+        Decision::Approve { .. } => {
+            if !is_outbound_relaxation {
+                let options: Vec<ApprovalOption> = serde_json::from_str(options_json).ok()?;
+                let has_approve = options.iter().any(|o| {
+                    matches!(
+                        o.kind,
+                        ApprovalOptionKind::Approve
+                            | ApprovalOptionKind::AllowOnce
+                            | ApprovalOptionKind::AllowClassInTask
+                    )
+                });
+                if !has_approve {
+                    return None;
+                }
+            }
+            Some(ApprovalStatus::Approved)
+        }
+        Decision::Reject { .. } => Some(ApprovalStatus::Rejected),
+        Decision::Choose { option } => {
+            let options: Vec<ApprovalOption> = serde_json::from_str(options_json).ok()?;
+            let opt = options.iter().find(|o| o.id == *option)?;
+            match opt.kind {
+                ApprovalOptionKind::Approve => Some(ApprovalStatus::Approved),
+                ApprovalOptionKind::AllowOnce | ApprovalOptionKind::AllowClassInTask
+                    if !is_outbound_relaxation =>
+                {
+                    Some(ApprovalStatus::Approved)
+                }
+                ApprovalOptionKind::Reject => Some(ApprovalStatus::Rejected),
+                ApprovalOptionKind::AllowOnce
+                | ApprovalOptionKind::AllowClassInTask
+                | ApprovalOptionKind::Reply
+                | ApprovalOptionKind::Ack => None,
+            }
+        }
+        Decision::Reply { .. } | Decision::Ack => None,
+    }
+}
+
+/// Returns `(outcome, cards_changed)`. `cards_changed` is true whenever the card loop should sync
+/// (applied decision, or a stale outbound-relaxation glance card superseded / replaced).
+fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool), OutboxError> {
     let seen = tx
         .prepare_cached("SELECT 1 FROM approval_actions WHERE event_key = ?1")?
         .exists([&click.event_key])?;
     if seen {
-        return Ok(DecideOutcome::Duplicate);
+        return Ok((DecideOutcome::Duplicate, false));
     }
     let ap = tx
         .prepare_cached(
-            "SELECT kind, status, draft_version, outbox_id, origin_lane FROM approvals WHERE id = ?1",
+            "SELECT kind, status, draft_version, outbox_id, origin_lane, detail, options_json
+             FROM approvals WHERE id = ?1",
         )?
         .query_row([&click.approval_id], |r| {
             Ok((
@@ -1162,11 +1285,13 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<DecideOutcome, Outbox
                 r.get::<_, u32>(2)?,
                 r.get::<_, Option<String>>(3)?,
                 r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })
         .optional()?;
-    let Some((kind, status, version, outbox_id, origin_lane)) = ap else {
-        return Ok(DecideOutcome::UnknownApproval);
+    let Some((kind, status, version, outbox_id, origin_lane, detail, options_json)) = ap else {
+        return Ok((DecideOutcome::UnknownApproval, false));
     };
     let status: ApprovalStatus = parse_tag(&status).unwrap_or(ApprovalStatus::Voided);
 
@@ -1193,14 +1318,14 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<DecideOutcome, Outbox
         Ok(())
     };
 
-    let refuse = |why: NotApplied| -> Result<DecideOutcome, OutboxError> {
+    let refuse = |why: NotApplied| -> Result<(DecideOutcome, bool), OutboxError> {
         record(
             &click.approval_id,
             false,
             click.draft_version,
             Some(format!("{why:?}")),
         )?;
-        Ok(DecideOutcome::NotApplied(why))
+        Ok((DecideOutcome::NotApplied(why), false))
     };
     if !click.is_owner {
         return refuse(NotApplied::NotOwner);
@@ -1220,6 +1345,58 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<DecideOutcome, Outbox
     {
         return refuse(NotApplied::Unsupported);
     }
+
+    // Glance cards (including desktop `Decision::Choose { option }`): map options explicitly and
+    // refuse unknown / non-approve options so `Choose("reject")` can never become `Approved`.
+    // Outbound-relaxation glance cards (#357): approving calls `confirm_outbound` in this same
+    // transaction. On `Stale`, supersede this card (without asserting row count, since
+    // `confirm_outbound` -> `raise_relaxation_glance` may already have marked it superseded) and
+    // wake the card loop so the superseded card re-renders and any newer glance card is posted.
+    let mut glance_status: Option<ApprovalStatus> = None;
+    if kind == "glance" {
+        let payload = parse_glance_payload(&detail);
+        let is_outbound_relaxation = !matches!(payload, GlancePayload::Other);
+        let Some(resolved) =
+            resolve_glance_decision(&click.decision, &options_json, is_outbound_relaxation)
+        else {
+            return refuse(NotApplied::Unsupported);
+        };
+        if is_outbound_relaxation && resolved == ApprovalStatus::Approved {
+            let outcome = match payload {
+                GlancePayload::OutboundRelaxation {
+                    project_id,
+                    outbound_id,
+                    spec_hash,
+                } => confirm_outbound(tx, &project_id, &outbound_id, &spec_hash)?,
+                GlancePayload::MalformedOutboundRelaxation | GlancePayload::Other => {
+                    ConfirmOutcome::Stale {
+                        superseded_by: None,
+                    }
+                }
+            };
+            if let ConfirmOutcome::Stale { superseded_by } = outcome {
+                tx.execute(
+                    "UPDATE approvals SET status = 'superseded', superseded_by = ?2, decided_at = ?3
+                     WHERE id = ?1",
+                    params![click.approval_id, superseded_by, tx.now()],
+                )?;
+                record(
+                    &click.approval_id,
+                    false,
+                    click.draft_version,
+                    Some("Stale".to_owned()),
+                )?;
+                return Ok((
+                    DecideOutcome::NotApplied(NotApplied::AlreadyDecided(
+                        ApprovalStatus::Superseded,
+                    )),
+                    true,
+                ));
+            }
+        }
+        glance_status = Some(resolved);
+    }
+
     let row = match (&outbox_id, is_send) {
         (Some(ob), true) => load_outbox(tx, ob)?,
         _ => None,
@@ -1258,10 +1435,10 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<DecideOutcome, Outbox
         row = load_outbox(tx, &r.id)?;
     }
 
-    let new_status = match click.decision {
+    let new_status = glance_status.unwrap_or(match click.decision {
         Decision::Reject { .. } => ApprovalStatus::Rejected,
         _ => ApprovalStatus::Approved,
-    };
+    });
     record(&approval_id, true, version, None)?;
     let device = matches!(click.surface, Surface::Desktop | Surface::Android)
         .then_some(click.actor_ref.as_str());
@@ -1341,8 +1518,11 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<DecideOutcome, Outbox
             }),
         )?;
     }
-    Ok(DecideOutcome::Applied {
-        status: new_status,
-        outbox: outbox_change,
-    })
+    Ok((
+        DecideOutcome::Applied {
+            status: new_status,
+            outbox: outbox_change,
+        },
+        true,
+    ))
 }

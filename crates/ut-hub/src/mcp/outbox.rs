@@ -217,6 +217,10 @@ pub trait OutboxPort: Send + Sync + 'static {
         tx: &WriteTx<'_>,
         req: EnqueueOutboxRequest,
     ) -> Result<EnqueueOutboxResult, OutboxPortError>;
+
+    /// Wakes any approval-card sync loop after a transaction changed approval cards outside
+    /// [`Self::enqueue_tx`] (for example, `record_sighting` raising or superseding a glance card).
+    fn notify_cards_changed(&self) {}
 }
 
 /// Minimal outbox for unit tests and bootstrap before `src/outbox/` lands: resolves names through

@@ -1497,3 +1497,308 @@ async fn manual_git_commit_while_running_is_indexed_on_next_write() {
         "file deleted in owner's manual commit must leave the index"
     );
 }
+
+/// Follow-up (item 4): after a manual commit in `agent-home`, syncing `memory_docs` / `memory_fts`
+/// uses an incremental tree diff (leaving unchanged paths' `commit_sha` untouched) and skips
+/// binary and oversized blobs (also purging stale index rows if a text file turns binary/oversized).
+#[tokio::test]
+async fn incremental_tree_diff_after_manual_commit_skips_binary_and_oversized_blobs() {
+    let fx = MemFixture::new();
+    let keep = fx
+        .memory
+        .write_page(
+            "work/unchanged.md",
+            "# Keep\nunchanged_marker\n",
+            "seed keep",
+        )
+        .await
+        .unwrap();
+    fx.memory
+        .write_page(
+            "work/becomes_bin.md",
+            "# BinSoon\nold_text_marker\n",
+            "seed bin",
+        )
+        .await
+        .unwrap();
+    fx.memory
+        .write_page(
+            "work/becomes_big.md",
+            "# BigSoon\nold_big_marker\n",
+            "seed big",
+        )
+        .await
+        .unwrap();
+    let root = fx.memory.root().to_path_buf();
+
+    // Helper: create a manual git commit directly via gix.
+    let commit_manual = |edits: Vec<(&str, Option<Vec<u8>>)>| {
+        let repo = gix::open(&root).unwrap();
+        let parent = repo.head_id().unwrap().detach();
+        let base_tree = repo
+            .find_commit(parent)
+            .unwrap()
+            .tree_id()
+            .unwrap()
+            .detach();
+        let mut editor = repo.find_tree(base_tree).unwrap().edit().unwrap();
+        for (path, data) in &edits {
+            match data {
+                Some(bytes) => {
+                    let blob = repo.write_blob(bytes).unwrap().detach();
+                    editor
+                        .upsert(*path, gix::objs::tree::EntryKind::Blob, blob)
+                        .unwrap();
+                    let full = root.join(path);
+                    if let Some(p) = full.parent() {
+                        std::fs::create_dir_all(p).unwrap();
+                    }
+                    std::fs::write(full, bytes).unwrap();
+                }
+                None => {
+                    editor.remove(*path).unwrap();
+                    let _ = std::fs::remove_file(root.join(path));
+                }
+            }
+        }
+        let new_tree = editor.write().unwrap().detach();
+        let sig = gix::actor::Signature {
+            name: "Owner".into(),
+            email: "owner@localhost".into(),
+            time: gix::date::Time::new(1_700_000_001, 0),
+        };
+        let mut buf = gix::date::parse::TimeBuf::default();
+        let sig_ref = sig.to_ref(&mut buf);
+        let commit_id = repo
+            .new_commit_as(sig_ref, sig_ref, "manual edit", new_tree, [parent])
+            .unwrap()
+            .id;
+        let head_name = repo.head_name().unwrap().unwrap();
+        repo.reference(
+            head_name,
+            commit_id,
+            gix::refs::transaction::PreviousValue::MustExistAndMatch(gix::refs::Target::Object(
+                parent,
+            )),
+            "manual commit",
+        )
+        .unwrap();
+        commit_id.to_hex().to_string()
+    };
+
+    let oversized = vec![b'a'; super::repo::MAX_INDEX_BLOB_BYTES + 1];
+    let binary = vec![0x89, b'P', b'N', b'G', 0x00, 0xff, b'x'];
+    let _manual_sha = commit_manual(vec![
+        (
+            "work/added.md",
+            Some(b"# Added\nmanual_added_token\n".to_vec()),
+        ),
+        ("work/photo.png", Some(binary.clone())),
+        ("work/huge.md", Some(oversized.clone())),
+        ("work/becomes_bin.md", Some(binary)),
+        ("work/becomes_big.md", Some(oversized)),
+    ]);
+
+    // Hub write triggers incremental tree diff inside the write transaction.
+    let agent = fx
+        .memory
+        .write_page("work/agent.md", "# Agent\nagent_next_token\n", "agent")
+        .await
+        .unwrap();
+
+    let doc_sha = |path: &'static str| {
+        let store = fx.base.store.clone();
+        async move {
+            store
+                .read(move |c| {
+                    use rusqlite::OptionalExtension;
+                    Ok::<_, StoreError>(
+                        c.query_row(
+                            "SELECT commit_sha FROM memory_docs WHERE path = ?1",
+                            [path],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?,
+                    )
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    // Unchanged file kept its original `commit_sha` — proof it was not wiped and re-indexed.
+    assert_eq!(
+        doc_sha("work/unchanged.md").await.as_deref(),
+        Some(keep.commit_sha.as_str())
+    );
+    // Added and agent-written text files are indexed under the new HEAD.
+    assert_eq!(
+        doc_sha("work/added.md").await.as_deref(),
+        Some(agent.commit_sha.as_str())
+    );
+    assert_eq!(
+        doc_sha("work/agent.md").await.as_deref(),
+        Some(agent.commit_sha.as_str())
+    );
+    assert_eq!(
+        fx.memory
+            .search("manual_added_token", &["work"], 5)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // Binary and oversized blobs are skipped, and paths that turned binary/oversized were purged.
+    for skipped in [
+        "work/photo.png",
+        "work/huge.md",
+        "work/becomes_bin.md",
+        "work/becomes_big.md",
+    ] {
+        assert_eq!(
+            doc_sha(skipped).await,
+            None,
+            "{skipped} must not be in memory_docs"
+        );
+    }
+    assert!(
+        fx.memory
+            .search("old_text_marker", &["work"], 5)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        fx.memory
+            .search("old_big_marker", &["work"], 5)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Reconcile after another manual commit while stopped is also incremental and skips binary/huge.
+    let manual2 = commit_manual(vec![
+        (
+            "work/after_stop.md",
+            Some(b"# Stop\nafter_stop_token\n".to_vec()),
+        ),
+        ("work/added.md", None),
+    ]);
+    assert!(fx.memory.reconcile().await.unwrap());
+    assert_eq!(fx.indexed_head().await.as_deref(), Some(manual2.as_str()));
+    assert_eq!(
+        doc_sha("work/unchanged.md").await.as_deref(),
+        Some(keep.commit_sha.as_str()),
+        "reconcile must also keep unchanged rows untouched"
+    );
+    assert_eq!(doc_sha("work/added.md").await, None);
+    assert_eq!(
+        doc_sha("work/after_stop.md").await.as_deref(),
+        Some(manual2.as_str())
+    );
+}
+
+/// Regression (round-2 L5): when `prev_indexed`'s top-level commit/tree is still readable but a
+/// nested subtree object from `prev_indexed` is missing/corrupt, `plan_tree_sync` logs a warning
+/// and falls back to a full rebuild from the new `HEAD` instead of failing every write/reconcile.
+#[tokio::test]
+async fn l5_plan_tree_sync_falls_back_to_full_rebuild_when_old_subtree_is_corrupt() {
+    let fx = MemFixture::new();
+    let root = fx.memory.root().to_path_buf();
+
+    // 1. Create a file inside a nested directory so `prev_indexed` has a dedicated subtree object.
+    let first = fx
+        .memory
+        .write_page(
+            "work/sub/old.md",
+            "# Old\nold_subtree_token\n",
+            "seed nested",
+        )
+        .await
+        .unwrap();
+    let prev_sha = first.commit_sha.clone();
+
+    // Locate the loose object file for `work/sub` in `prev_indexed`.
+    let old_sub_tree_hex = {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", &format!("{prev_sha}:work/sub")])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+
+    // 2. Make a manual commit that replaces `work/sub/old.md` with `work/sub/new.md` so the new
+    // `HEAD` has a brand-new `work/sub` subtree oid (keeping `HEAD` healthy while `old_sub_tree_hex`
+    // belongs only to `prev_indexed`).
+    std::fs::remove_file(root.join("work/sub/old.md")).unwrap();
+    std::fs::write(root.join("work/sub/new.md"), "# New\nnew_subtree_token\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .env("GIT_AUTHOR_NAME", "Owner")
+            .env("GIT_AUTHOR_EMAIL", "owner@localhost")
+            .env("GIT_COMMITTER_NAME", "Owner")
+            .env("GIT_COMMITTER_EMAIL", "owner@localhost")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "manual: replace work/sub file"]);
+
+    // Delete `prev_indexed`'s `work/sub` loose tree object so `old_tree_id` is readable at top
+    // level but `diff_tree_pair` fails when descending into `work/sub`.
+    let loose_obj = root
+        .join(".git/objects")
+        .join(&old_sub_tree_hex[..2])
+        .join(&old_sub_tree_hex[2..]);
+    assert!(
+        loose_obj.exists(),
+        "expected loose subtree object at {}",
+        loose_obj.display()
+    );
+    std::fs::remove_file(&loose_obj).unwrap();
+
+    // 3. `write_page` detects the manual commit, fails the incremental diff on the missing old
+    // subtree, falls back to a full rebuild, and succeeds with the new index intact.
+    let next = fx
+        .memory
+        .write_page(
+            "work/after_corrupt.md",
+            "# After\nrecovered_after_corrupt\n",
+            "write after corrupt subtree",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.indexed_head().await.as_deref(),
+        Some(next.commit_sha.as_str())
+    );
+    assert!(
+        fx.memory
+            .search("old_subtree_token", &["work"], 5)
+            .await
+            .unwrap()
+            .is_empty(),
+        "stale doc from deleted file must be gone after full rebuild fallback"
+    );
+    assert_eq!(
+        fx.memory
+            .search("new_subtree_token", &["work"], 5)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        fx.memory
+            .search("recovered_after_corrupt", &["work"], 5)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
