@@ -245,8 +245,10 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let home = UtHome::new(dir.path());
         let p = path(&home);
+        // Above any pid_max (Linux ≤ 2^22, macOS 99 999): never a live process. A small pid like 7 is a
+        // real process on a CI container and broke this test there.
         let s = StatusFile {
-            pid: 7,
+            pid: i32::MAX as u32,
             updated_at: now_ms(),
             feishu: feishu_text(Err(FeishuOff::NoCredentials)),
             relay: relay_text(LinkState::Off),
@@ -257,10 +259,7 @@ mod tests {
         assert!(s.is_fresh(now_ms()));
         assert!(!s.is_fresh(now_ms() + STALE_MS + 1));
         assert!(!s.is_fresh(now_ms() - 60_000), "clock went back: not fresh");
-        assert!(
-            !s.pid_alive() || s.pid == std::process::id(),
-            "pid 7 is not ours"
-        );
+        assert!(!s.pid_alive(), "an impossible pid is not alive");
         let me = StatusFile {
             pid: std::process::id(),
             ..s.clone()
