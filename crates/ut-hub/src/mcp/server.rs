@@ -40,6 +40,7 @@ use super::token::{
     TokenAuthority, TokenError, VerifiedRun, ensure_run_live, origin_to_str, scope_to_str,
     venue_to_str,
 };
+use super::tools;
 use crate::config::roles::RolesHandle;
 use crate::memory::{LONG_TERM_RULES_PATH, MemoryRepo, render_managed_block};
 use crate::store::{Store, StoreError};
@@ -327,15 +328,56 @@ impl UntreadMcp {
             ToolId::RulesRead => self.exec_rules_read().await,
             ToolId::RulesWrite => self.exec_rules_write(run, args).await,
 
-            ToolId::ProgressUpdate
-            | ToolId::ProgressGet
-            | ToolId::EventsQuery
-            | ToolId::MessagesSearch
-            | ToolId::WaitingList => Err(format!(
-                "tool {} authorized (grant={}), implementation pending in follow-up PR",
-                tool.name(),
-                access.grant_label()
-            )),
+            ToolId::ProgressUpdate => {
+                let params: ut_protocol::mcp::ProgressUpdateArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                tools::exec_progress_update(
+                    &self.store,
+                    run,
+                    params.goal,
+                    params.done,
+                    params.next,
+                    params.constraints,
+                )
+                .await
+            }
+            ToolId::ProgressGet => {
+                let params: ut_protocol::mcp::ProgressGetArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                tools::exec_progress_get(&self.store, run, &access, params.lane).await
+            }
+            ToolId::EventsQuery => {
+                let params: ut_protocol::mcp::EventsQueryArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                tools::exec_events_query(
+                    &self.store,
+                    access,
+                    params.days,
+                    params.source,
+                    params.level,
+                    params.state,
+                    params.query,
+                    params.limit,
+                )
+                .await
+            }
+            ToolId::MessagesSearch => {
+                let params: ut_protocol::mcp::MessagesSearchArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                tools::exec_messages_search(
+                    &self.store,
+                    &access,
+                    params.query,
+                    params.surface,
+                    params.limit,
+                )
+                .await
+            }
+            ToolId::WaitingList => {
+                let params: ut_protocol::mcp::WaitingListArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                tools::exec_waiting_list(&self.store, run, &access, params.limit).await
+            }
         }
     }
 

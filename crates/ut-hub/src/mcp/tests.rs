@@ -2257,3 +2257,445 @@ async fn owner_runs_outside_client_and_own_dm_never_get_full() {
         .unwrap_err();
     assert!(matches!(err, TokenError::LaneUnknown), "{err:?}");
 }
+
+/// Synthetic Feishu-like ids built at runtime so leak-guard never sees literal ones.
+fn fake_ref(prefix: &str, tail: &str) -> String {
+    format!("{prefix}_{tail}")
+}
+
+/// Seeds: a registered project chat (work), an unregistered chat and the owner DM (owner domain),
+/// names, events, and waiting items on a work lane, a personal lane and the owner DM lane.
+async fn seed_messages_and_waiting(fx: &TestFixture) -> (String, String, String, String) {
+    let work_chat = fake_ref("oc", "11223344556677889900aabb");
+    let other_chat = fake_ref("oc", "aa00bb11cc22dd33ee44ff55");
+    let dm_chat = fake_ref("oc", "0f1e2d3c4b5a69788796a5b4");
+    let person = fake_ref("ou", "aabbccddeeff001122334455");
+    let (w, o, d, p) = (
+        work_chat.clone(),
+        other_chat.clone(),
+        dm_chat.clone(),
+        person.clone(),
+    );
+    fx.store
+        .write(move |tx| {
+            let now = tx.now();
+            tx.execute(
+                "INSERT INTO projects(id, slug, name, root_path, config_json, created_at, updated_at)
+                 VALUES ('pj_w', 'w', 'W', '/w', '{}', 0, 0)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+                 VALUES ('pj_w', 'chat', 'Alpha Dev Group', ?1, 0)",
+                params![w],
+            )?;
+            tx.execute(
+                "INSERT INTO names(kind, ref, display, updated_at) VALUES
+                 ('chat', ?1, 'Alpha Dev Group', ?4), ('chat', ?2, 'Family', ?4), ('person', ?3, 'Alice Demo', ?4)",
+                params![w, o, p, now],
+            )?;
+            for (i, (chat, text)) in [
+                (&w, "请确认周五排班和发布窗口"),
+                (&o, "家里周五排班吃饭"),
+                (&d, "私聊：周五排班看医生"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                tx.execute(
+                    "INSERT INTO messages(surface, chat_ref, msg_ref, sender_ref, sender_kind, ts, text)
+                     VALUES ('feishu', ?1, ?2, ?3, 'known', ?4, ?5)",
+                    params![chat, format!("msg-{i}"), p, now, text],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO events(source, ref, chat_ref, actor_ref, kind, level, summary, domain, state, created_at)
+                 VALUES
+                 ('feishu', 'ev-work-1', ?1, ?2, 'ask', 'reply', 'Review release checklist', 'work', 'open', ?3),
+                 ('owner', 'ev-pers-1', NULL, ?2, 'info', 'fyi', 'Personal dentist reminder', 'personal', 'open', ?3)",
+                params![w, p, now],
+            )?;
+            tx.execute(
+                "INSERT INTO lanes(id, kind, domain, role, created_at) VALUES
+                 ('th_w_work', 'general', 'work', 'main', 0),
+                 ('th_c_personal', 'general', 'personal', 'main', 0)",
+                [],
+            )?;
+            // Approval on the DM lane, outbox awaiting auth on a personal lane, task on a work lane,
+            // pending delivery, blocked seat.
+            tx.execute(
+                "INSERT INTO approvals(id, kind, status, origin_lane, outbox_id, draft_version, title, detail, options_json, created_at)
+                 VALUES ('ap_1', 'send', 'pending', 'feishu:dm:owner', 'ob_1', 1, 'Reply to doctor', 'detail', '[]', ?1)",
+                params![now],
+            )?;
+            tx.execute(
+                "INSERT INTO outbox(id, origin_lane, origin_kind, origin_label, channel, target_ref, target_display,
+                                    identity, confirm_required, body, content_hash, approved_hash, approval_id, status, idem_key, created_at, updated_at)
+                 VALUES
+                 ('ob_1', 'feishu:dm:owner', 'owner', 'owner@dm', 'feishu_dm', 't1', 'Doctor',
+                  'owner', 1, 'body1', 'h1', NULL, 'ap_1', 'queued_unsent', 'idem-1', ?1, ?1),
+                 ('ob_2', 'th_c_personal', 'owner', 'owner@client', 'feishu_chat', 't2', 'Family',
+                  'owner', 1, 'body2', 'h2', 'h2', 'ap_2', 'awaiting_auth', 'idem-2', ?1, ?1)",
+                params![now],
+            )?;
+            tx.execute(
+                "INSERT INTO deliveries(commit_sha, title, lane, components_json, status, created_at)
+                 VALUES ('abc1234', 'Fix reconnect race', 'th_c_personal', '[\"desktop\"]', 'pending', ?1)",
+                params![now],
+            )?;
+            tx.execute(
+                "INSERT INTO tasks(id, lane, goal, status, created_at)
+                 VALUES ('t1', 'th_w_work', 'Verify backup restore', 'needs_you', ?1)",
+                params![now],
+            )?;
+            tx.execute(
+                "INSERT INTO seat(role, epoch, phase, slot, agent_json, since, updated_at)
+                 VALUES ('main', 1, 'blocked', 'primary', '{\"agent\":\"agy\"}', ?1, ?1)",
+                params![now],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    (work_chat, other_chat, dm_chat, person)
+}
+
+/// Review #1 regression + #17: `messages_search` per source. Only owner in DM/client sees DMs and
+/// unregistered chats; everyone else only registered project chats.
+#[tokio::test]
+async fn messages_search_by_source() {
+    let fx = TestFixture::new();
+    let (work_chat, other_chat, dm_chat, person) = seed_messages_and_waiting(&fx).await;
+    let cases = [
+        (OriginKind::Owner, Venue::Dm, Some(3)),
+        (OriginKind::Owner, Venue::Client, Some(3)),
+        (OriginKind::Owner, Venue::Group, Some(1)),
+        (OriginKind::Owner, Venue::Workbench, Some(1)),
+        (OriginKind::Job, Venue::Dm, Some(1)),
+        (OriginKind::Job, Venue::Client, Some(1)),
+        (OriginKind::System, Venue::Client, Some(1)),
+        (OriginKind::Other, Venue::Dm, None),
+    ];
+    for (i, (origin, venue, want)) in cases.into_iter().enumerate() {
+        let tok = fx.issue(&format!("r_ms_{i}"), origin, venue, None).await;
+        let r = fx
+            .call(&tok, "untread.messages_search", json!({ "query": "排班" }))
+            .await;
+        let Some(want) = want else {
+            assert!(!r.ok, "({origin:?}, {venue:?})");
+            continue;
+        };
+        assert!(r.ok, "({origin:?}, {venue:?}) {r:?}");
+        assert_eq!(r.result["count"], want, "({origin:?}, {venue:?}) {r:?}");
+        let text = r.result.to_string();
+        for raw in [&work_chat, &other_chat, &dm_chat, &person] {
+            assert!(!text.contains(raw.as_str()), "raw id leaked: {text}");
+        }
+        if want == 1 {
+            assert_eq!(r.result["messages"][0]["chat"], "Alpha Dev Group");
+            assert_eq!(r.result["messages"][0]["sender"], "Alice Demo");
+            assert!(!text.contains("看医生") && !text.contains("家里"));
+        }
+    }
+}
+
+/// Review #4 regression + #17: `waiting_list` per source.
+#[tokio::test]
+async fn waiting_list_by_source() {
+    let fx = TestFixture::new();
+    seed_messages_and_waiting(&fx).await;
+    let kinds = |r: &McpResult| -> Vec<String> {
+        r.result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["kind"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let owner = fx
+        .issue("r_wl_o", OriginKind::Owner, Venue::Client, None)
+        .await;
+    let r = fx.call(&owner, "untread.waiting_list", json!({})).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(
+        kinds(&r),
+        [
+            "seat_alert",
+            "outbox_confirm",
+            "awaiting_auth",
+            "needs_you",
+            "not_installed"
+        ]
+    );
+
+    for (i, (origin, venue)) in [
+        (OriginKind::Owner, Venue::Group),
+        (OriginKind::Job, Venue::Workbench),
+        (OriginKind::System, Venue::Client),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tok = fx.issue(&format!("r_wl_{i}"), origin, venue, None).await;
+        let r = fx.call(&tok, "untread.waiting_list", json!({})).await;
+        assert!(r.ok, "{r:?}");
+        assert_eq!(
+            kinds(&r),
+            ["seat_alert", "needs_you"],
+            "({origin:?}, {venue:?})"
+        );
+        let text = r.result.to_string();
+        assert!(!text.contains("doctor") && !text.contains("Doctor") && !text.contains("Family"));
+    }
+
+    // ※ Round 2 N8: a Job / System run on a personal lane or `console:main` does not get the
+    // own-lane exemption, so the owner's items there (and the main conversation's approval titles)
+    // stay hidden.
+    fx.sql(
+        "INSERT INTO approvals(id, kind, status, origin_lane, draft_version, title, detail, options_json, created_at)
+         VALUES ('ap_main', 'plan', 'pending', 'console:main', 1, 'Main-chat private plan', 'd', '[]', 0)",
+        Vec::new(),
+    )
+    .await;
+    fx.seed_run(
+        "th_c_personal",
+        "general",
+        "personal",
+        "r_wl_own",
+        OriginKind::Job,
+        None,
+    )
+    .await;
+    fx.seed_run(
+        "console:main",
+        "main",
+        "personal",
+        "r_wl_main",
+        OriginKind::System,
+        None,
+    )
+    .await;
+    for (lane, run, origin) in [
+        ("th_c_personal", "r_wl_own", OriginKind::Job),
+        ("console:main", "r_wl_main", OriginKind::System),
+    ] {
+        let tok = fx.issue_on(lane, run, origin, None).await;
+        let r = fx.call(&tok, "untread.waiting_list", json!({})).await;
+        assert!(r.ok, "{r:?}");
+        assert_eq!(kinds(&r), ["seat_alert", "needs_you"], "{lane}");
+        assert!(!r.result.to_string().contains("Main-chat private plan"));
+    }
+    // On a work lane the own-lane items are listed as before.
+    fx.seed_run(
+        "th_w_job",
+        "general",
+        "work",
+        "r_wl_work",
+        OriginKind::Job,
+        None,
+    )
+    .await;
+    fx.sql(
+        "INSERT INTO approvals(id, kind, status, origin_lane, draft_version, title, detail, options_json, created_at)
+         VALUES ('ap_work', 'ask', 'pending', 'th_w_job', 1, 'Which branch?', 'd', '[]', 0)",
+        Vec::new(),
+    )
+    .await;
+    let tok = fx
+        .issue_on("th_w_job", "r_wl_work", OriginKind::Job, None)
+        .await;
+    let r = fx.call(&tok, "untread.waiting_list", json!({})).await;
+    assert_eq!(kinds(&r), ["seat_alert", "ask", "needs_you"]);
+    // The owner in the client still sees the main conversation's card.
+    let r = fx.call(&owner, "untread.waiting_list", json!({})).await;
+    assert!(r.result.to_string().contains("Main-chat private plan"));
+
+    let other = fx
+        .issue("r_wl_x", OriginKind::Other, Venue::Group, None)
+        .await;
+    assert!(!fx.call(&other, "untread.waiting_list", json!({})).await.ok);
+}
+
+/// Review #4 regression + #17: `progress_get` per source; another lane needs owner DM/client.
+#[tokio::test]
+async fn progress_by_source() {
+    let fx = TestFixture::new();
+    let owner_dm = fx
+        .issue("r_pg_dm", OriginKind::Owner, Venue::Dm, None)
+        .await;
+    let up =
+        |goal: &'static str| json!({ "goal": goal, "done": "d", "next": "n", "constraints": "" });
+    let p1 = fx
+        .call(&owner_dm, "untread.progress_update", up("Private goal"))
+        .await;
+    assert!(p1.ok, "{p1:?}");
+    assert_eq!(p1.result["version"], 1);
+    let p2 = fx
+        .call(&owner_dm, "progress_update", up("Private goal v2"))
+        .await;
+    assert_eq!(p2.result["version"], 2);
+    let dm_lane = OWNER_DM_LANE_ID;
+
+    let own = fx.call(&owner_dm, "untread.progress_get", json!({})).await;
+    assert_eq!(own.result["progress"]["version"], 2);
+    assert_eq!(own.result["progress"]["goal"], "Private goal v2");
+
+    let owner_client = fx
+        .issue("r_pg_c", OriginKind::Owner, Venue::Client, None)
+        .await;
+    let r = fx
+        .call(
+            &owner_client,
+            "untread.progress_get",
+            json!({ "lane": dm_lane }),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["progress"]["goal"], "Private goal v2");
+
+    // `own_ok`: ※ round 2 N8 — a Job / System run reads its own lane only on a work lane.
+    for (i, (origin, venue, own_ok)) in [
+        (OriginKind::Owner, Venue::Group, true),
+        (OriginKind::Owner, Venue::Workbench, true),
+        (OriginKind::Job, Venue::Workbench, true),
+        (OriginKind::Job, Venue::Client, false),
+        (OriginKind::System, Venue::Dm, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tok = fx.issue(&format!("r_pg_{i}"), origin, venue, None).await;
+        let cross = fx
+            .call(&tok, "untread.progress_get", json!({ "lane": dm_lane }))
+            .await;
+        assert!(!cross.ok, "({origin:?}, {venue:?}) {cross:?}");
+        assert!(!cross.result.to_string().contains("Private goal"));
+        let mine = fx.call(&tok, "untread.progress_get", json!({})).await;
+        assert_eq!(mine.ok, own_ok, "({origin:?}, {venue:?}) {mine:?}");
+        if own_ok {
+            assert_eq!(mine.result["found"], false);
+        }
+    }
+
+    // ※ N8 regression: a timer run that lands on `console:main` cannot read the main
+    // conversation's progress through the own-lane exemption.
+    fx.seed_run(
+        "console:main",
+        "main",
+        "personal",
+        "r_pg_main_o",
+        OriginKind::Owner,
+        None,
+    )
+    .await;
+    let main_owner = fx
+        .issue_on("console:main", "r_pg_main_o", OriginKind::Owner, None)
+        .await;
+    let w = fx
+        .call(
+            &main_owner,
+            "untread.progress_update",
+            up("Main private goal"),
+        )
+        .await;
+    assert!(w.ok, "{w:?}");
+    // One live run per lane: the owner's turn ends, then the timer fires.
+    fx.sql(
+        "UPDATE runs SET status = 'done' WHERE id = 'r_pg_main_o'",
+        Vec::new(),
+    )
+    .await;
+    fx.seed_run(
+        "console:main",
+        "main",
+        "personal",
+        "r_pg_main_j",
+        OriginKind::Job,
+        None,
+    )
+    .await;
+    let main_job = fx
+        .issue_on("console:main", "r_pg_main_j", OriginKind::Job, None)
+        .await;
+    for args in [json!({}), json!({ "lane": "console:main" })] {
+        let r = fx.call(&main_job, "untread.progress_get", args).await;
+        assert!(!r.ok, "{r:?}");
+        assert!(!r.result.to_string().contains("Main private goal"));
+    }
+
+    let other = fx.issue("r_pg_x", OriginKind::Other, Venue::Dm, None).await;
+    assert!(!fx.call(&other, "untread.progress_get", json!({})).await.ok);
+}
+
+#[tokio::test]
+async fn events_query_scoped_to_work_and_ids_resolved() {
+    let fx = TestFixture::new();
+    let (work_chat, _, _, person) = seed_messages_and_waiting(&fx).await;
+    let owner = fx
+        .issue("r_ev_o", OriginKind::Owner, Venue::Client, None)
+        .await;
+    let r = fx
+        .call(&owner, "untread.events_query", json!({ "days": 7 }))
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["count"], 2);
+    let text = r.result.to_string();
+    assert!(text.contains("Alpha Dev Group") && text.contains("Alice Demo"));
+    assert!(!text.contains(&work_chat) && !text.contains(&person));
+
+    let job = fx
+        .issue("r_ev_j", OriginKind::Job, Venue::Workbench, None)
+        .await;
+    let r = fx
+        .call(&job, "untread.events_query", json!({ "days": 7 }))
+        .await;
+    assert_eq!(r.result["work_only"], true);
+    assert_eq!(r.result["count"], 1);
+    assert!(!r.result.to_string().contains("Personal dentist"));
+}
+
+/// Round 2 N10: `progress_update` re-checks, in its own write transaction, that the run is still
+/// live and its seat epoch unchanged; a run that ended (or a seat that moved) after `verify`
+/// writes nothing.
+#[tokio::test]
+async fn progress_update_refuses_a_run_that_ended_or_moved_after_verify() {
+    let fx = TestFixture::new();
+    let tok = fx
+        .issue("r_pu_live", OriginKind::Owner, Venue::Client, Some(4))
+        .await;
+    let run = fx.tokens.verify(&tok, None).await.unwrap();
+    let write = |run: VerifiedRun| {
+        let store = fx.store.clone();
+        async move {
+            tools::exec_progress_update(
+                &store,
+                &run,
+                "g".into(),
+                "d".into(),
+                "n".into(),
+                String::new(),
+            )
+            .await
+        }
+    };
+    assert!(write(run.clone()).await.is_ok());
+
+    // The seat moved on.
+    fx.sql("UPDATE seat SET epoch = 5 WHERE role = 'main'", Vec::new())
+        .await;
+    let err = write(run.clone()).await.unwrap_err();
+    assert!(err.contains("run no longer live"), "{err}");
+
+    // The run ended.
+    fx.sql("UPDATE seat SET epoch = 4 WHERE role = 'main'", Vec::new())
+        .await;
+    fx.sql(
+        "UPDATE runs SET status = 'done' WHERE id = 'r_pu_live'",
+        Vec::new(),
+    )
+    .await;
+    let err = write(run).await.unwrap_err();
+    assert!(err.contains("run no longer live"), "{err}");
+    assert_eq!(fx.count("SELECT count(*) FROM progress").await, 1);
+}
