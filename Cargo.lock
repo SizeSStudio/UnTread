@@ -6552,6 +6552,7 @@ dependencies = [
 name = "ut-protocol"
 version = "0.30.0"
 dependencies = [
+ "base64",
  "getrandom 0.4.4",
  "schemars 1.2.3",
  "serde",
@@ -6559,6 +6560,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2 0.11.3",
  "snow",
+ "tempfile",
  "thiserror",
  "zeroize",
 ]
@@ -6570,7 +6572,9 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "serde",
+ "serde_json",
  "serde_yaml_ng",
+ "tempfile",
  "thiserror",
  "tokio",
  "tokio-tungstenite 0.30.0",

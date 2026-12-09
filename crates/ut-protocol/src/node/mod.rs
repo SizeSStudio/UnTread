@@ -51,7 +51,7 @@ pub enum NodeFrame {
         #[serde(default)]
         offset: u64,
     },
-    /// 往主传一段 blob（截图、大 diff、日志），64 KiB 一段，按 sha256 幂等；主回 `BlobAck`。
+    /// 往主传一段 blob（截图、大 diff、日志），一段一条消息、封成一个信封，按 sha256 幂等；主回 `BlobAck`。
     BlobPut(BlobChunk),
     /// 节点发现 `ut-project.yaml` 变了（含新建、删除、解析不了），推原文给主解析。
     ProjectFile(ProjectFileReport),

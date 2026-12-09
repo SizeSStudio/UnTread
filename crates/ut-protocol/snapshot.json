@@ -1002,7 +1002,7 @@
           "$ref": "#/$defs/BlobRef"
         },
         "data": {
-          "description": "base64，最多 64 KiB 原文。",
+          "description": "base64。发端保证一条 blob 消息封成一个信封；收端接受原文最多 `STREAM_CHUNK_BYTES`。",
           "type": "string"
         },
         "done": {
@@ -4259,7 +4259,7 @@
         },
         {
           "$ref": "#/$defs/BlobChunk",
-          "description": "往主传一段 blob（截图、大 diff、日志），64 KiB 一段，按 sha256 幂等；主回 `BlobAck`。",
+          "description": "往主传一段 blob（截图、大 diff、日志），一段一条消息、封成一个信封，按 sha256 幂等；主回 `BlobAck`。",
           "properties": {
             "t": {
               "const": "blob_put",
@@ -5546,7 +5546,7 @@
           "type": "object"
         },
         {
-          "description": "按 64 KiB 分片读一个 blob（G3）。",
+          "description": "从 `offset` 起分片读一个 blob（G3）：每片一条 `BlobChunk`，发端保证一条消息封成一个信封。",
           "properties": {
             "blob": {
               "$ref": "#/$defs/BlobRef"

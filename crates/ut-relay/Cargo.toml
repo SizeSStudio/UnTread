@@ -23,3 +23,9 @@ tokio-tungstenite = "=0.30.0"
 tracing = "=0.1.44"
 tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
 ut-protocol.workspace = true
+
+[dev-dependencies]
+# Test temp dirs clean themselves up (G3 transfer over the relay).
+tempfile = "=3.27.0"
+# G3 test sends real `/node/v1` blob messages (JSON); same version ut-protocol locks.
+serde_json = "=1.0.157"

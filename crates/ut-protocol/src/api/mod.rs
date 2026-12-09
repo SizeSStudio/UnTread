@@ -122,7 +122,7 @@ pub enum Query {
     Progress {
         lane: LaneId,
     },
-    /// 按 64 KiB 分片读一个 blob（G3）。
+    /// 从 `offset` 起分片读一个 blob（G3）：每片一条 `BlobChunk`，发端保证一条消息封成一个信封。
     BlobRead {
         blob: BlobRef,
         #[serde(default)]
@@ -251,7 +251,7 @@ pub struct BlobChunk {
     pub blob: BlobRef,
     pub offset: u64,
     pub total: u64,
-    /// base64，最多 64 KiB 原文。
+    /// base64。发端保证一条 blob 消息封成一个信封；收端接受原文最多 `STREAM_CHUNK_BYTES`。
     pub data: String,
     pub done: bool,
 }
