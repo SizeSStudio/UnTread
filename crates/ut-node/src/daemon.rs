@@ -1488,14 +1488,18 @@ impl RuntimeInner {
         let child_pid = lane.pid().unwrap_or(0);
         let session_ref = lane.session_id.clone();
 
-        let init_turn_seq = next_snapshot_seq_async(
-            cwd.clone(),
-            start.fence.lane.0.clone(),
-            start.fence.epoch.unwrap_or(0),
-        )
-        .await;
         // A scratch cwd is not a project: no seat repo, no snapshots, no HEAD reports for it.
         let scratch = is_scratch_dir(&self.config.cache_dir, &cwd);
+        let init_turn_seq = if scratch {
+            1
+        } else {
+            next_snapshot_seq_async(
+                cwd.clone(),
+                start.fence.lane.0.clone(),
+                start.fence.epoch.unwrap_or(0),
+            )
+            .await
+        };
         let repo_for_seat = if scratch {
             None
         } else {
@@ -2286,44 +2290,48 @@ impl RuntimeInner {
                     None
                 };
                 let head = inspect_head_state_async(ml.cwd.clone()).await;
-
-                if let Some(lane) = lane_guard.as_mut() {
-                    let last_stop = match stop_reason {
-                        StopReason::MaxTokens => Some("max_tokens"),
-                        _ => Some("end_turn"),
-                    };
-                    let rules_text = me
-                        .read_managed_rules_text_after(me.rules_seq.load(Ordering::SeqCst))
-                        .await;
-                    let prog = ml
-                        .progress
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone();
-                    let me_hook = me.clone();
-                    let ml_hook = ml.clone();
-                    let lane_id_hook = lane_id.clone();
-                    let fence_hook = fence.clone();
-                    let _ = rollover_or_compact_with_hook(
-                        lane,
-                        &ml.base_injection,
-                        &ml.spec,
-                        ml.mode,
-                        ml.model.as_deref(),
-                        rules_text.as_deref(),
-                        prog.as_ref(),
-                        me.config.rollover,
-                        last_stop,
-                        false,
-                        || effective_patch.clone(),
-                        |new_lane| {
-                            me_hook.on_lane_swapped(&ml_hook, &lane_id_hook, &fence_hook, new_lane);
-                        },
-                    )
-                    .await;
-                }
                 (snap, head)
             };
+
+            // §4.7 rollover / compact runs for every unfenced lane, including scratch lanes
+            // (console:main and project-less threads). Scratch skips only git snapshots & HEAD.
+            if stop_reason != StopReason::Fenced
+                && let Some(lane) = lane_guard.as_mut()
+            {
+                let last_stop = match stop_reason {
+                    StopReason::MaxTokens => Some("max_tokens"),
+                    _ => Some("end_turn"),
+                };
+                let rules_text = me
+                    .read_managed_rules_text_after(me.rules_seq.load(Ordering::SeqCst))
+                    .await;
+                let prog = ml
+                    .progress
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let me_hook = me.clone();
+                let ml_hook = ml.clone();
+                let lane_id_hook = lane_id.clone();
+                let fence_hook = fence.clone();
+                let _ = rollover_or_compact_with_hook(
+                    lane,
+                    &ml.base_injection,
+                    &ml.spec,
+                    ml.mode,
+                    ml.model.as_deref(),
+                    rules_text.as_deref(),
+                    prog.as_ref(),
+                    me.config.rollover,
+                    last_stop,
+                    false,
+                    || effective_patch.clone(),
+                    |new_lane| {
+                        me_hook.on_lane_swapped(&ml_hook, &lane_id_hook, &fence_hook, new_lane);
+                    },
+                )
+                .await;
+            }
             drop(lane_guard);
 
             {

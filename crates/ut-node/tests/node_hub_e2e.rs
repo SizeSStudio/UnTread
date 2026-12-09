@@ -57,6 +57,7 @@ use ut_protocol::api::types::{
     AgentId, AgentSlot, AgentSpec, AuthChallenge, BlobRef, DeviceId, HandoffId, HandshakeRefusal,
     HubId, InputId, LaneId, RefusalReason, RoleName, RunId, SecretToken,
 };
+use ut_protocol::api::views::ProgressView;
 use ut_protocol::frame::{ChannelId, Envelope, EnvelopeKind, MAX_ENVELOPE_BYTES, SecureChannel};
 use ut_protocol::node::{
     AgentEvent, BridgeGrant, CommandOutcome, CommandResult, Fence, HubToNode, Injection,
@@ -5336,4 +5337,285 @@ async fn round3_local_expect_hub_check_partial_blob_disconnect_and_mcp_fast_fail
         bridge.stop();
     }
     }).await;
+}
+
+/// Regression (#377 round-3 M1): workdir-less scratch lanes (`console:main`, project-less threads)
+/// skip git snapshots and HEAD reporting, but MUST still run §4.7 rollover with rules + progress
+/// re-injected into the fresh session.
+#[tokio::test]
+async fn scratch_lane_still_rolls_over_with_progress_injected() {
+    common::run_bounded("scratch_lane_still_rolls_over_with_progress_injected", async move {
+        let (relay_addr, _stop_relay) = start_loopback_relay().await;
+        let hub_kp = StaticKeypair::generate().unwrap();
+        let hub_id = derive_hub_id(hub_kp.public_key());
+        let identity = NodeIdentity::generate().unwrap();
+        let expected_pub = identity.public_key_b64();
+        let device_id = DeviceId("node-scratch-rollover".into());
+        let tmp = TempDir::new().unwrap();
+
+        let mut agents = HashMap::new();
+        agents.insert(
+            AgentId("agy".into()),
+            fake(
+                AgentKind::Agy,
+                json!({
+                    "no_compact": true,
+                    "turns": [[
+                        {"usage": {"used": 950, "size": 1000, "inputTokens": 900, "outputTokens": 50}},
+                        {"echo_persona": true}
+                    ]]
+                }),
+            ),
+        );
+        let mut runtime = NodeRuntime::new(NodeConfig {
+            platform: "macos".into(),
+            home_dir: tmp.path().join("home"),
+            cache_dir: tmp.path().join("cache"),
+            node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
+            expect_hub: Some(hub_id.clone()),
+            headless: false,
+            agents,
+            supervisor: SupervisorConfig::default(),
+            rollover: RolloverConfig::default(),
+            run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+            run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
+            probe_on_connect: false,
+        });
+
+        let cid = ChannelId::random().unwrap();
+        let url = format!("ws://{relay_addr}/v1/channel/{cid}");
+        let hub_task = {
+            let url_c = url.clone();
+            let kp = hub_kp.clone();
+            let pubk = expected_pub.clone();
+            let hid = hub_id.clone();
+            let did = device_id.clone();
+            tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&url_c, cid, &kp).await;
+                handshake_welcome(
+                    &mut hub,
+                    &pubk,
+                    &hid,
+                    &did,
+                    500,
+                    5_000,
+                    Some(SeatGrant {
+                        epoch: 1,
+                        slot: AgentSlot::Primary,
+                        agent: AgentSpec {
+                            agent: AgentId("agy".into()),
+                            model: None,
+                        },
+                        handoff: HandoffId("ho-scratch".into()),
+                    }),
+                )
+                .await;
+
+                // Sync managed rules so rollover must carry them into the new session.
+                let rules_text = "Rule: keep scratch lane rollover working";
+                let rules_hash = hash_rules_text(rules_text);
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-rules-scratch".into(),
+                    cmd: NodeCmd::RulesSync(ManagedRules {
+                        hash: rules_hash,
+                        text: rules_text.into(),
+                    }),
+                }))
+                .await;
+                let rules_res = next_result(&mut hub).await;
+                assert_eq!(rules_res.id, "cmd-rules-scratch");
+                assert!(
+                    matches!(rules_res.outcome, CommandOutcome::RulesSynced { .. }),
+                    "{rules_res:?}"
+                );
+
+                // Turn 1 on console:main with no path and no remote -> scratch lane.
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-start-scratch".into(),
+                    cmd: NodeCmd::StartSession(Box::new(StartSession {
+                        fence: Fence {
+                            lane: LaneId("console:main".into()),
+                            run: RunId("run-scratch-1".into()),
+                            attempt: 1,
+                            epoch: Some(1),
+                        },
+                        role: RoleName::Main,
+                        agent: AgentSpec {
+                            agent: AgentId("agy".into()),
+                            model: None,
+                        },
+                        mode: SessionMode::Widest,
+                        workdir: WorkdirSpec {
+                            path: None,
+                            remote: None,
+                            branch: None,
+                            worktree: false,
+                        },
+                        resume: None,
+                        injection: Injection {
+                            system: "You are UnTread main.".into(),
+                            resume_context: None,
+                            progress: Some(ProgressView {
+                                lane: LaneId("console:main".into()),
+                                version: 1,
+                                goal: "Finish scratch rollover".into(),
+                                done: "Turn 1 done".into(),
+                                next: "Continue in fresh session".into(),
+                                constraints: "No git snapshots on scratch".into(),
+                                updated_at: 1000,
+                                updated_by: None,
+                            }),
+                        },
+                        bridge: BridgeGrant {
+                            token: SecretToken("ut1.scratch1.secret".into()),
+                            expires_at: 9_999_999_999_000,
+                        },
+                        input: TurnInput {
+                            text: "turn 1".into(),
+                            attachments: vec![],
+                            inputs: vec![],
+                        },
+                        headless: false,
+                    })),
+                }))
+                .await;
+
+                let mut saw_ok = false;
+                let mut saw_ended = false;
+                let mut started_count = 0usize;
+                while !(saw_ok && saw_ended) {
+                    match hub.recv().await {
+                        NodeFrame::Result(r) if r.id == "cmd-start-scratch" => {
+                            assert!(matches!(r.outcome, CommandOutcome::Ok), "{r:?}");
+                            saw_ok = true;
+                        }
+                        NodeFrame::Event(ef) if ef.fence.lane == LaneId("console:main".into()) => {
+                            match ef.event {
+                                AgentEvent::SessionStarted { .. } => started_count += 1,
+                                AgentEvent::TurnEnded {
+                                    stop_reason,
+                                    snapshot,
+                                    head,
+                                    ..
+                                } => {
+                                    assert_eq!(stop_reason, StopReason::EndTurn);
+                                    assert!(
+                                        snapshot.is_none(),
+                                        "scratch lane must skip git snapshots"
+                                    );
+                                    assert!(
+                                        head.is_none(),
+                                        "scratch lane must skip HEAD reporting"
+                                    );
+                                    saw_ended = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        NodeFrame::Heartbeat(_)
+                        | NodeFrame::Probes { .. }
+                        | NodeFrame::Version(_) => {}
+                        other => panic!("unexpected frame during scratch turn 1: {other:?}"),
+                    }
+                }
+                assert_eq!(
+                    started_count, 2,
+                    "scratch lane at 95% context usage must roll over and emit a 2nd SessionStarted"
+                );
+
+                // Turn 2 runs on the freshly rolled-over session and echoes its injected persona.
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-prompt-scratch-2".into(),
+                    cmd: NodeCmd::Prompt {
+                        fence: Fence {
+                            lane: LaneId("console:main".into()),
+                            run: RunId("run-scratch-2".into()),
+                            attempt: 1,
+                            epoch: Some(1),
+                        },
+                        bridge: Some(BridgeGrant {
+                            token: SecretToken("ut1.scratch2.secret".into()),
+                            expires_at: 9_999_999_999_000,
+                        }),
+                        input: TurnInput {
+                            text: "turn 2".into(),
+                            attachments: vec![],
+                            inputs: vec![],
+                        },
+                        interject: false,
+                    },
+                }))
+                .await;
+
+                let mut saw_ok2 = false;
+                let mut saw_ended2 = false;
+                let mut turn2_persona = String::new();
+                while !(saw_ok2 && saw_ended2) {
+                    match hub.recv().await {
+                        NodeFrame::Result(r) if r.id == "cmd-prompt-scratch-2" => {
+                            assert!(matches!(r.outcome, CommandOutcome::Ok), "{r:?}");
+                            saw_ok2 = true;
+                        }
+                        NodeFrame::Event(ef) if ef.fence.lane == LaneId("console:main".into()) => {
+                            match ef.event {
+                                AgentEvent::MessageChunk { text, .. } => {
+                                    turn2_persona.push_str(&text);
+                                }
+                                AgentEvent::TurnEnded {
+                                    snapshot, head, ..
+                                } => {
+                                    assert!(snapshot.is_none());
+                                    assert!(head.is_none());
+                                    saw_ended2 = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        NodeFrame::Heartbeat(_)
+                        | NodeFrame::Probes { .. }
+                        | NodeFrame::Version(_) => {}
+                        other => panic!("unexpected frame during scratch turn 2: {other:?}"),
+                    }
+                }
+                for expected in [
+                    "Rule: keep scratch lane rollover working",
+                    "Finish scratch rollover",
+                    "Turn 1 done",
+                    "Continue in fresh session",
+                    "No git snapshots on scratch",
+                ] {
+                    assert!(
+                        turn2_persona.contains(expected),
+                        "rolled-over scratch session persona missing {expected:?}: {turn2_persona}"
+                    );
+                }
+                hub.close().await;
+            })
+        };
+
+        let mut link = RelayLink::connect(&url, cid, hub_kp.public_key())
+            .await
+            .unwrap();
+        let w = link
+            .authenticate(
+                runtime.build_hello(false).await,
+                device_id.clone(),
+                &identity,
+            )
+            .await
+            .unwrap();
+        let (sd_tx, sd_rx) = oneshot::channel();
+        let node = tokio::spawn(async move {
+            let _ = runtime.run_loop(&mut link, w, sd_rx).await;
+            runtime.shutdown_all().await;
+            link.close().await;
+        });
+        tokio::time::timeout(Duration::from_secs(15), hub_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = sd_tx.send(());
+        let _ = node.await;
+    })
+    .await;
 }

@@ -734,9 +734,10 @@ fn lane_scratch_dir(cache_root: &Path, lane: &str) -> Result<PathBuf, GitError> 
         // A cache root someone else owns (e.g. under a shared temp dir) could be swapped under us.
         use std::os::unix::fs::MetadataExt;
         let ours = std::fs::symlink_metadata(&root)?.uid();
-        if std::fs::metadata(cache_root)?.uid() != ours {
+        let cache_meta = std::fs::symlink_metadata(cache_root)?;
+        if cache_meta.file_type().is_symlink() || cache_meta.uid() != ours {
             return Err(GitError::InvalidWorkdir(format!(
-                "{} belongs to another user; refusing it as the node cache",
+                "{} is a symlink or belongs to another user; refusing it as the node cache",
                 cache_root.display()
             )));
         }

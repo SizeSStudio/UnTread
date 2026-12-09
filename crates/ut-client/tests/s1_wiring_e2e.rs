@@ -848,7 +848,11 @@ async fn self_profile_only_reaches_full_origins_through_the_node_bridge() {
             "Full list: {list}"
         );
         assert!(
-            !call.contains("denied") && !call.contains("unauthorized"),
+            call.contains(r#"\"found\""#)
+                && !call.contains(r#""isError":true"#)
+                && !call.contains("fake_error")
+                && !call.contains("denied")
+                && !call.contains("unauthorized"),
             "Full call: {call}"
         );
 
