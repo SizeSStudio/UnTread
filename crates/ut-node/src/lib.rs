@@ -5,8 +5,11 @@
 pub mod acp;
 #[cfg(unix)]
 pub mod bridge;
+pub mod fallback;
+pub mod git_ops;
 pub mod oneshot;
 pub mod redact;
+pub mod seat;
 pub mod supervisor;
 pub mod version;
 
