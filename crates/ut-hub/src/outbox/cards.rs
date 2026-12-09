@@ -134,6 +134,20 @@ pub struct CardModel {
 }
 
 impl CardModel {
+    /// Whether this glance card represents an `outbound_relaxation` confirmation (as opposed to
+    /// generic permission / node glance cards).
+    fn is_outbound_relaxation(&self) -> bool {
+        self.kind == ApprovalKind::Glance
+            && serde_json::from_str::<Value>(&self.detail)
+                .ok()
+                .and_then(|v| {
+                    v.get("what")
+                        .and_then(Value::as_str)
+                        .map(|w| w == "outbound_relaxation")
+                })
+                .unwrap_or(false)
+    }
+
     /// Human-readable body text: glance cards store structured metadata JSON with a `text` field.
     fn display_detail(&self) -> Cow<'_, str> {
         if self.kind == ApprovalKind::Glance
@@ -218,13 +232,16 @@ fn status_line(m: &CardModel) -> String {
         "expired" => "已过期未发",
         _ => "",
     });
+    let is_relaxation = m.is_outbound_relaxation();
     let decided = match m.status {
         ApprovalStatus::Pending => "等你批",
         ApprovalStatus::Approved => "已批准",
-        ApprovalStatus::Rejected if m.kind == ApprovalKind::Glance => "已拒绝，仍需确认",
+        ApprovalStatus::Rejected if is_relaxation => "已拒绝，仍需确认",
+        ApprovalStatus::Rejected if m.kind == ApprovalKind::Glance => "已拒绝",
         ApprovalStatus::Rejected => "已拒绝，不发",
         ApprovalStatus::Expired => "已过期",
-        ApprovalStatus::Superseded if m.kind == ApprovalKind::Glance => "配置已变动，请看新卡",
+        ApprovalStatus::Superseded if is_relaxation => "配置已变动，请看新卡",
+        ApprovalStatus::Superseded if m.kind == ApprovalKind::Glance => "已作废",
         ApprovalStatus::Superseded => "已有新稿",
         ApprovalStatus::Invalidated => "你已亲自处理，作废",
         ApprovalStatus::Voided => "已作废",
@@ -260,7 +277,8 @@ pub fn render_card(m: &CardModel) -> Value {
                 "value": { "ut": VALUE_TAG, "ap": m.approval_id, "v": m.draft_version, "d": decision },
             })
         };
-        let (approve_label, reject_label) = if m.kind == ApprovalKind::Glance {
+        let is_relaxation = m.is_outbound_relaxation();
+        let (approve_label, reject_label, can_approve) = if is_relaxation {
             let approve = m
                 .options
                 .iter()
@@ -273,11 +291,37 @@ pub fn render_card(m: &CardModel) -> Value {
                 .find(|o| o.kind == ApprovalOptionKind::Reject)
                 .map(|o| o.label.as_str())
                 .unwrap_or("仍要确认");
-            (approve, reject)
+            (approve, reject, true)
+        } else if m.kind == ApprovalKind::Glance {
+            let approve_opt = m
+                .options
+                .iter()
+                .find(|o| o.kind == ApprovalOptionKind::Approve)
+                .or_else(|| {
+                    m.options
+                        .iter()
+                        .find(|o| o.kind == ApprovalOptionKind::AllowOnce)
+                })
+                .or_else(|| {
+                    m.options
+                        .iter()
+                        .find(|o| o.kind == ApprovalOptionKind::AllowClassInTask)
+                });
+            let reject = m
+                .options
+                .iter()
+                .find(|o| o.kind == ApprovalOptionKind::Reject)
+                .map(|o| o.label.as_str())
+                .unwrap_or("拒绝");
+            (
+                approve_opt.map(|o| o.label.as_str()).unwrap_or("批准"),
+                reject,
+                approve_opt.is_some(),
+            )
         } else {
-            ("批准并发出", "不发")
+            ("批准并发出", "不发", true)
         };
-        let actions = if m.truncated() {
+        let actions = if m.truncated() || !can_approve {
             vec![button(reject_label, "danger", "reject")]
         } else {
             vec![
@@ -592,46 +636,55 @@ impl ApprovalCards {
             },
         };
         let is_glance = m.kind == ApprovalKind::Glance;
+        let is_relaxation = m.is_outbound_relaxation();
         let outcome = self.outbox.decide(click).await?;
-        let t = match &outcome {
-            DecideOutcome::Applied {
-                status: ApprovalStatus::Approved,
-                ..
-            } => {
-                if !is_glance && let Some(k) = &self.kick {
-                    k.notify_one();
+        let t =
+            match &outcome {
+                DecideOutcome::Applied {
+                    status: ApprovalStatus::Approved,
+                    ..
+                } => {
+                    if !is_glance && let Some(k) = &self.kick {
+                        k.notify_one();
+                    }
+                    if is_relaxation {
+                        toast("success", "已批准，免确认已生效")
+                    } else if is_glance {
+                        toast("success", "已批准")
+                    } else {
+                        toast("success", "已批准，正在发出")
+                    }
                 }
-                if is_glance {
-                    toast("success", "已批准，免确认已生效")
-                } else {
-                    toast("success", "已批准，正在发出")
+                DecideOutcome::Applied { .. } => {
+                    if is_relaxation {
+                        toast("info", "已拒绝，仍需确认")
+                    } else if is_glance {
+                        toast("info", "已拒绝")
+                    } else {
+                        toast("info", "已拒绝，不发")
+                    }
                 }
-            }
-            DecideOutcome::Applied { .. } => {
-                if is_glance {
-                    toast("info", "已拒绝，仍需确认")
-                } else {
-                    toast("info", "已拒绝，不发")
+                DecideOutcome::Duplicate => toast("info", "已收到"),
+                DecideOutcome::NotApplied(NotApplied::NotOwner) => {
+                    toast("error", "只有本人能批这张卡")
                 }
-            }
-            DecideOutcome::Duplicate => toast("info", "已收到"),
-            DecideOutcome::NotApplied(NotApplied::NotOwner) => toast("error", "只有本人能批这张卡"),
-            DecideOutcome::NotApplied(NotApplied::StaleVersion { .. }) => {
-                toast("warning", "草稿已改过，请看新版本再批")
-            }
-            DecideOutcome::NotApplied(NotApplied::AlreadyDecided(ApprovalStatus::Superseded))
-                if is_glance =>
-            {
-                toast("warning", "配置已变动，请看新卡再批")
-            }
-            DecideOutcome::NotApplied(NotApplied::AlreadyDecided(_)) => {
-                toast("info", "这张卡已经处理过了")
-            }
-            DecideOutcome::NotApplied(NotApplied::Unsupported) => {
-                toast("error", "这张卡不支持这个操作")
-            }
-            DecideOutcome::UnknownApproval => toast("error", "找不到这张卡"),
-        };
+                DecideOutcome::NotApplied(NotApplied::StaleVersion { .. }) => {
+                    toast("warning", "草稿已改过，请看新版本再批")
+                }
+                DecideOutcome::NotApplied(NotApplied::AlreadyDecided(
+                    ApprovalStatus::Superseded,
+                )) if is_relaxation => toast("warning", "配置已变动，请看新卡再批"),
+                DecideOutcome::NotApplied(NotApplied::AlreadyDecided(
+                    ApprovalStatus::Superseded,
+                )) if is_glance => toast("info", "这张卡已作废"),
+                DecideOutcome::NotApplied(NotApplied::AlreadyDecided(_)) => {
+                    toast("info", "这张卡已经处理过了")
+                }
+                DecideOutcome::NotApplied(NotApplied::Unsupported) => {
+                    toast("error", "这张卡不支持这个操作")
+                }
+                DecideOutcome::UnknownApproval => toast("error", "找不到这张卡"),
+            };
         let mut resp = json!({ "toast": t });
         if let Some(m) = self.model(&b.approval_id).await? {
             let card = render_card(&m);

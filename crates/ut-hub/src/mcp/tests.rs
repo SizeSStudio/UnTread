@@ -2993,4 +2993,59 @@ async fn gitlab_host_rejects_path_query_fragment_userinfo_whitespace_and_checks_
             "bad gitlab project `{bad_proj}` must be rejected: {r:?}"
         );
     }
+
+    // Round-3 L3: `load_entry` / `source_repo` also reject control chars and internal-id shapes
+    // in `outbound[].id`, `sources[].id`, and `github.repo` even when written directly to db.
+    for (oid, sid, repo) in [
+        ("bad\nid", "gh", "demo-org/demo"),
+        ("oc_0123456789abcdef", "gh", "demo-org/demo"),
+        ("gh-bot", "src\nid", "demo-org/demo"),
+        ("gh-bot", "ou_0123456789abcdef", "demo-org/demo"),
+        ("gh-bot", "gh", "demo-org/demo\nextra"),
+        ("gh-bot", "gh", "demo-org/oc_0123456789abcdef"),
+    ] {
+        let bad_file = ut_protocol::api::project::ProjectFile {
+            version: 1,
+            name: "Demo".into(),
+            slug: None,
+            dirs: vec![],
+            sources: vec![ut_protocol::api::project::SourceSpec::Github {
+                id: ut_protocol::api::types::SourceId(sid.into()),
+                repo: repo.into(),
+                issues: None,
+                pulls: None,
+            }],
+            patrol: None,
+            actions: vec![],
+            roles: None,
+            outbound: vec![ut_protocol::api::project::OutboundSpec::Bot {
+                id: ut_protocol::api::types::OutboundId(oid.into()),
+                channel: ut_protocol::api::project::BotChannelSpec::GithubComment {
+                    source: ut_protocol::api::types::SourceId(sid.into()),
+                },
+                confirm: false,
+            }],
+        };
+        fx.sql(
+            "UPDATE projects SET config_json = ?1 WHERE id = 'pj_demo'",
+            vec![serde_json::to_string(&bad_file).unwrap().into()],
+        )
+        .await;
+        let r = fx
+            .call(
+                &tok,
+                "untread.send",
+                json!({
+                    "channel": "github_comment",
+                    "outbound_id": oid,
+                    "target": format!("{repo}#1"),
+                    "body": "hi",
+                }),
+            )
+            .await;
+        assert!(
+            !r.ok,
+            "bad config ({oid:?}, {sid:?}, {repo:?}) must be rejected by load_entry: {r:?}"
+        );
+    }
 }

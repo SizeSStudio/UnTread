@@ -2217,9 +2217,9 @@ async fn m3_watch_review_settles_ack_records_in_batch_ref_and_keeps_substantive_
     );
 }
 
-/// Regression (round-2 L3): unrelated `p2p` chatter (new turn after review, or past the 24h soft
-/// review window) must not keep re-triggering reviews of an old open `watch` event, while a direct
-/// quote-reply (`parent_ref`) still triggers review and settles it.
+/// Regression (L3 + round-3 M1): `reviewed_ref` dedup prevents re-reviewing the same owner reply
+/// when unrelated chatter arrives or subsequent passes run, and unrelated group chatter does not
+/// trigger review, while a real reply still triggers review and settles the event.
 #[tokio::test]
 async fn l3_unrelated_p2p_chatter_does_not_retrigger_old_watch_review() {
     let r = rig().await;
@@ -2233,7 +2233,7 @@ async fn l3_unrelated_p2p_chatter_does_not_retrigger_old_watch_review() {
     assert_eq!(rep1.events_open, 1);
     assert_eq!(r.events()[0].1, "watch");
 
-    // First owner deferral in DM is reviewed once and kept open.
+    // First owner deferral in DM is reviewed once and kept open (`reviewed_ref = om_fake_l3_def`).
     r.say("om_fake_l3_def", DM, OWNER, T0 + 60_000, "明天看")
         .await;
     let rep2 = r
@@ -2244,21 +2244,15 @@ async fn l3_unrelated_p2p_chatter_does_not_retrigger_old_watch_review() {
     assert_eq!(rep2.reviewed, 1);
     assert_eq!(r.states(), ["open"]);
 
-    // Same day: Bailey starts unrelated chatter and owner answers -> must NOT re-review old watch.
+    // Unrelated chatter in another chat or from Bailey alone must NOT re-review `om_fake_l3_def`.
+    r.say("om_fake_l3_grp1", GROUP, ALEX, T0 + 3_600_000, "大家午好")
+        .await;
     r.say(
         "om_fake_l3_chat1",
         DM,
         BAILEY,
         T0 + 2 * 3_600_000,
         "中午吃啥",
-    )
-    .await;
-    r.say(
-        "om_fake_l3_chat2",
-        DM,
-        OWNER,
-        T0 + 2 * 3_600_000 + 60_000,
-        "拉面",
     )
     .await;
     let rep3 = r
@@ -2268,20 +2262,51 @@ async fn l3_unrelated_p2p_chatter_does_not_retrigger_old_watch_review() {
         .unwrap();
     assert_eq!(
         rep3.reviewed, 0,
-        "unrelated p2p chatter after a new turn must not re-trigger review of old watch"
+        "unrelated chatter without a new owner reply must not re-review the previous reply"
     );
 
-    // 48h later (outside 24h soft window): bare DM message from owner must NOT re-trigger review.
-    r.say("om_fake_l3_late", DM, OWNER, T0 + 48 * 3_600_000, "早安")
-        .await;
+    // Owner sends a new p2p message `"拉面"`: reviewed at most once, kept open, and advances
+    // `reviewed_ref` so subsequent passes / unrelated chatter do NOT re-review `"拉面"`.
+    r.say(
+        "om_fake_l3_chat2",
+        DM,
+        OWNER,
+        T0 + 2 * 3_600_000 + 60_000,
+        "拉面",
+    )
+    .await;
     let rep4 = r
+        .triage(Scripted::fixed(json!({ "events": [], "settled": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep4.reviewed, 1);
+    assert_eq!(r.states(), ["open"]);
+
+    r.say(
+        "om_fake_l3_grp2",
+        GROUP,
+        ALEX,
+        T0 + 3 * 3_600_000,
+        "下午三点开会",
+    )
+    .await;
+    r.say(
+        "om_fake_l3_grp_owner",
+        GROUP,
+        OWNER,
+        T0 + 3 * 3_600_000 + 60_000,
+        "好的",
+    )
+    .await;
+    let rep5 = r
         .triage(Scripted::fixed(json!({ "events": [] })))
         .run_once()
         .await
         .unwrap();
     assert_eq!(
-        rep4.reviewed, 0,
-        "soft p2p message past 24h window must not re-trigger review"
+        rep5.reviewed, 0,
+        "already-reviewed p2p reply must not be re-reviewed when unrelated chatter lands"
     );
 
     // Direct quote-reply (`parent_ref`) still triggers review even 48h later and settles it.
@@ -2294,12 +2319,354 @@ async fn l3_unrelated_p2p_chatter_does_not_retrigger_old_watch_review() {
         "om_fake_l3_q",
     )
     .await;
-    let rep5 = r
+    let rep6 = r
         .triage(settling(json!({ "events": [] })))
         .run_once()
         .await
         .unwrap();
-    assert_eq!(rep5.reviewed, 1);
-    assert_eq!(rep5.events_done, 1);
+    assert_eq!(rep6.reviewed, 1);
+    assert_eq!(rep6.events_done, 1);
+    assert_eq!(r.states(), ["done"]);
+}
+
+/// Regression (round-3 M1 case 1): a first owner reply arriving the next day or after a weekend
+/// (e.g. 63h later) via p2p adjacency, topic `thread_ref`, or group `@asker` must never be dropped.
+#[tokio::test]
+async fn m1_first_reply_after_weekend_is_not_dropped() {
+    let r = rig().await;
+    let weekend = 63 * 3_600_000;
+    // 1) p2p question -> floored watch
+    r.say("om_fake_m1c1_dm", DM, BAILEY, T0, "下周发布窗口确认一下？")
+        .await;
+    // 2) group topic thread question -> decide
+    r.send(
+        "om_fake_m1c1_topic",
+        GROUP,
+        ALEX,
+        T0 + 1_000,
+        "这个需求要排进下个迭代吗？",
+        Rel {
+            topic: Some("omt_fake_m1c1"),
+            ..Rel::default()
+        },
+    )
+    .await;
+    // 3) group @owner question -> reply
+    r.send(
+        "om_fake_m1c1_grp",
+        GROUP,
+        BAILEY,
+        T0 + 2_000,
+        "@本人 预算表麻烦批一下",
+        Rel {
+            mentions: vec![(OWNER, "本人")],
+            ..Rel::default()
+        },
+    )
+    .await;
+
+    let rep1 = r
+        .triage(Scripted::fixed(json!({ "events": [
+            { "msgs": [1], "kind": "decision", "level": "decide", "summary": "Alex 问需求是否排进下个迭代" },
+            { "msgs": [2], "kind": "ask", "level": "reply", "summary": "Bailey 请批预算表" }
+        ]})))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep1.events_open, 3);
+    assert_eq!(r.states(), ["open", "open", "open"]);
+
+    // Monday morning (63h later): owner answers each via soft match (no parent_ref).
+    r.say(
+        "om_fake_m1c1_dm_ans",
+        DM,
+        OWNER,
+        T0 + weekend,
+        "确认，排在周二晚上发布",
+    )
+    .await;
+    r.send(
+        "om_fake_m1c1_topic_ans",
+        GROUP,
+        OWNER,
+        T0 + weekend + 1_000,
+        "排进下个迭代",
+        Rel {
+            topic: Some("omt_fake_m1c1"),
+            ..Rel::default()
+        },
+    )
+    .await;
+    r.send(
+        "om_fake_m1c1_grp_ans",
+        GROUP,
+        OWNER,
+        T0 + weekend + 2_000,
+        "@Bailey 预算表已批",
+        Rel {
+            mentions: vec![(BAILEY, "Bailey")],
+            ..Rel::default()
+        },
+    )
+    .await;
+
+    let rep2 = r
+        .triage(settling(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep2.reviewed, 3);
+    assert_eq!(rep2.events_done, 3);
+    assert_eq!(r.states(), ["done", "done", "done"]);
+}
+
+/// Regression (round-3 M1 case 2): after a `"明天看"` or `"下周看"` deferral keeps an item open,
+/// the real soft-matched answer arriving >24h or 5 days later must trigger review and settle it.
+#[tokio::test]
+async fn m1_real_answer_after_tomorrow_and_next_week_deferral_settles() {
+    let r = rig().await;
+    r.say("om_fake_m1c2_dm", DM, BAILEY, T0, "明天方案能定吗？")
+        .await;
+    r.send(
+        "om_fake_m1c2_topic",
+        GROUP,
+        ALEX,
+        T0 + 1_000,
+        "下周评审时间定在周几？",
+        Rel {
+            topic: Some("omt_fake_m1c2"),
+            ..Rel::default()
+        },
+    )
+    .await;
+    let rep1 = r
+        .triage(Scripted::fixed(json!({ "events": [
+            { "msgs": [0], "kind": "decision", "level": "decide", "summary": "Bailey 问明天方案能否定" },
+            { "msgs": [1], "kind": "ask", "level": "reply", "summary": "Alex 问下周评审时间" }
+        ]})))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep1.events_open, 2);
+
+    // Owner defers both.
+    r.say("om_fake_m1c2_def1", DM, OWNER, T0 + 60_000, "明天看")
+        .await;
+    r.send(
+        "om_fake_m1c2_def2",
+        GROUP,
+        OWNER,
+        T0 + 120_000,
+        "下周看",
+        Rel {
+            topic: Some("omt_fake_m1c2"),
+            ..Rel::default()
+        },
+    )
+    .await;
+    let rep2 = r
+        .triage(settling(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep2.reviewed, 2);
+    assert_eq!(rep2.events_done, 0);
+    assert_eq!(r.states(), ["open", "open"]);
+
+    // 28h later: owner gives real answer in DM (no parent_ref).
+    r.say(
+        "om_fake_m1c2_ans1",
+        DM,
+        OWNER,
+        T0 + 28 * 3_600_000,
+        "定下来了，按方案 B 走",
+    )
+    .await;
+    // 5 days later: owner gives real answer in topic (no parent_ref).
+    r.send(
+        "om_fake_m1c2_ans2",
+        GROUP,
+        OWNER,
+        T0 + 5 * 24 * 3_600_000,
+        "定在周三下午两点",
+        Rel {
+            topic: Some("omt_fake_m1c2"),
+            ..Rel::default()
+        },
+    )
+    .await;
+
+    let rep3 = r
+        .triage(settling(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep3.reviewed, 2);
+    assert_eq!(rep3.events_done, 2);
+    assert_eq!(r.states(), ["done", "done"]);
+}
+
+/// Regression (round-3 M1 case 3): multi-hop `root_ref` (and `parent_ref`) reply chains always
+/// trigger review at any depth, even past 24h and even if the asker spoke afterwards.
+#[tokio::test]
+async fn m1_multihop_root_ref_reply_chain_triggers_review_and_settles() {
+    let r = rig().await;
+    // Event 1: Feishu multi-hop chain with `root_ref = M1` (`M1 <- M2 <- M3`).
+    r.say("om_fake_m1c3_m1", GROUP, ALEX, T0, "线上配置这周要切吗？")
+        .await;
+    // Event 2: 3-hop `parent_ref` chain even when `root_ref` is omitted (`P1 <- P2 <- P3`).
+    r.say(
+        "om_fake_m1c3_p1",
+        GROUP,
+        BAILEY,
+        T0 + 1_000,
+        "合同条款最终确认一下？",
+    )
+    .await;
+    let rep1 = r
+        .triage(Scripted::fixed(json!({ "events": [
+            { "msgs": [0], "kind": "decision", "level": "decide", "summary": "Alex 问线上配置是否切换" },
+            { "msgs": [1], "kind": "decision", "level": "decide", "summary": "Bailey 请确认合同条款" }
+        ]})))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep1.events_open, 2);
+
+    // Hop 1: owner defers on M1 (`parent=M1, root=M1`) and on P1 (`parent=P1, root=None`).
+    r.reply(
+        "om_fake_m1c3_m2",
+        GROUP,
+        OWNER,
+        T0 + 60_000,
+        "收到，下周看",
+        "om_fake_m1c3_m1",
+    )
+    .await;
+    r.send(
+        "om_fake_m1c3_p2",
+        GROUP,
+        OWNER,
+        T0 + 61_000,
+        "稍后看",
+        Rel {
+            parent: Some("om_fake_m1c3_p1"),
+            ..Rel::default()
+        },
+    )
+    .await;
+    let rep2 = r
+        .triage(settling(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep2.reviewed, 2);
+    assert_eq!(rep2.events_done, 0);
+    assert_eq!(r.states(), ["open", "open"]);
+
+    // 4 days later: owner replies to M2 (`parent=M2, root=M1`) and P2 (`parent=P2, root=None`).
+    // Even if Alex posts a quick "收到谢谢" right after M3 before triage runs, linked M3 still
+    // triggers review.
+    let later = T0 + 4 * 24 * 3_600_000;
+    r.send(
+        "om_fake_m1c3_m3",
+        GROUP,
+        OWNER,
+        later,
+        "确认本周三切换",
+        Rel {
+            parent: Some("om_fake_m1c3_m2"),
+            root: Some("om_fake_m1c3_m1"),
+            ..Rel::default()
+        },
+    )
+    .await;
+    r.say(
+        "om_fake_m1c3_alex_ack",
+        GROUP,
+        ALEX,
+        later + 1_000,
+        "收到谢谢",
+    )
+    .await;
+    r.send(
+        "om_fake_m1c3_p3",
+        GROUP,
+        OWNER,
+        later + 2_000,
+        "条款确认无误，可以签",
+        Rel {
+            parent: Some("om_fake_m1c3_p2"),
+            ..Rel::default()
+        },
+    )
+    .await;
+
+    let rep3 = r
+        .triage(settling(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep3.reviewed, 2);
+    assert_eq!(rep3.events_done, 2);
+    assert_eq!(r.states(), ["done", "done"]);
+}
+
+/// Regression (round-3 M1 case 4): in p2p, after an owner deferral is reviewed and the colleague
+/// replies with a polite acknowledgement (`"好的，不急"`), the owner's subsequent real answer must
+/// still trigger review and settle the event.
+#[tokio::test]
+async fn m1_p2p_answer_after_polite_ack_triggers_review_and_settles() {
+    let r = rig().await;
+    r.say("om_fake_m1c4_q", DM, BAILEY, T0, "明天排期帮我确认一下？")
+        .await;
+    let rep1 = r
+        .triage(Scripted::fixed(json!({ "events": [
+            { "msgs": [0], "kind": "ask", "level": "reply", "summary": "Bailey 请确认明天排期" }
+        ]})))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep1.events_open, 1);
+
+    // T+1m: owner defers -> reviewed once, kept open.
+    r.say("om_fake_m1c4_def", DM, OWNER, T0 + 60_000, "等我十分钟查下")
+        .await;
+    let rep2 = r
+        .triage(settling(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep2.reviewed, 1);
+    assert_eq!(rep2.events_done, 0);
+    assert_eq!(r.states(), ["open"]);
+
+    // T+2m: colleague politely acknowledges (no new event).
+    r.say("om_fake_m1c4_ack", DM, BAILEY, T0 + 120_000, "好的，不急")
+        .await;
+    let rep3 = r
+        .triage(Scripted::fixed(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep3.reviewed, 0);
+    assert_eq!(r.states(), ["open"]);
+
+    // T+10m: owner posts the real answer in DM (bare p2p message).
+    r.say(
+        "om_fake_m1c4_ans",
+        DM,
+        OWNER,
+        T0 + 600_000,
+        "查好了，按原计划定",
+    )
+    .await;
+    let rep4 = r
+        .triage(settling(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep4.reviewed, 1);
+    assert_eq!(rep4.events_done, 1);
     assert_eq!(r.states(), ["done"]);
 }

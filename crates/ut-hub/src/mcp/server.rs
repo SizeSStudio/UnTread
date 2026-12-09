@@ -763,7 +763,7 @@ impl UntreadMcp {
         let run = run.clone();
         let outbox = Arc::clone(&self.outbox);
 
-        let (enqueued, replayed) = self
+        let (enqueued, replayed, sighting_cards_changed) = self
             .store
             .write(move |tx| {
                 // Round 3 #6 (N10): the seat may have moved since the token was verified; check it
@@ -796,7 +796,7 @@ impl UntreadMcp {
                 };
                 let target =
                     resolve_target(tx, &params, identity, &ctx).map_err(SendError::Refused)?;
-                record_sighting(tx, &run.lane, &target)?;
+                let sighting_cards_changed = record_sighting(tx, &run.lane, &target)?;
                 let meta = params.meta.unwrap_or_default();
                 // Round 2 N4 / round 3 new finding 8: a send that skips confirmation may only reply
                 // inside its own target (DM: a p2p message from the target person).
@@ -836,14 +836,21 @@ impl UntreadMcp {
                 req.idem_key = short_idem_key("mcp:", &raw);
                 req.validate()?;
                 if let Some(existing) = outbox.find_tx(tx, &req.idem_key)? {
-                    return Ok((existing, true));
+                    return Ok((existing, true, sighting_cards_changed));
                 }
                 // The outbox counts the side effect (`note_side_effect`) exactly once.
                 let enqueued = outbox.enqueue_tx(tx, req)?;
-                Ok::<(EnqueueOutboxResult, bool), SendError>((enqueued, false))
+                Ok::<(EnqueueOutboxResult, bool, bool), SendError>((
+                    enqueued,
+                    false,
+                    sighting_cards_changed,
+                ))
             })
             .await
             .map_err(|e| e.to_string())?;
+        if sighting_cards_changed {
+            self.outbox.notify_cards_changed();
+        }
 
         Ok(json!({
             "outbox_id": enqueued.outbox_id,

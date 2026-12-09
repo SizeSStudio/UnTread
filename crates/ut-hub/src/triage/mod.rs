@@ -435,10 +435,6 @@ fn looks_postponement(text: Option<&str>) -> bool {
 
 const NEEDS_ANSWER: &[&str] = &["reply", "decide"];
 const NEEDS_REVIEW: &[&str] = &["watch", "reply", "decide"];
-/// Soft-matched (non-`parent_ref`) replies older than this after the event's last message stop
-/// re-triggering model reviews, so unrelated p2p / topic chatter does not keep dragging old open
-/// events into every prompt; direct quote-replies (`parent_ref`) always trigger review.
-const SOFT_REVIEW_WINDOW_MS: i64 = 24 * 3600 * 1000;
 
 /// Must not be lost to a model that skipped it: @ the owner, or a question in a one-to-one chat.
 fn needs_floor(m: &BatchMessage) -> bool {
@@ -834,33 +830,37 @@ type OpenReplyEvent = (
     Option<String>,
 );
 
-fn is_direct_reply(o: &ChatMsg, event: &[&ChatMsg]) -> bool {
-    event
-        .iter()
-        .any(|x| o.parent_ref.as_deref() == Some(x.msg_ref.as_str()))
-}
-
-fn soft_review_eligible(
-    o: &ChatMsg,
-    event: &[&ChatMsg],
-    last_event_ts: i64,
-    other_spoke_after_review: bool,
-) -> bool {
-    if o.ts.saturating_sub(last_event_ts) > SOFT_REVIEW_WINDOW_MS {
-        return false;
-    }
-    if !other_spoke_after_review {
+/// Whether owner message `o` is linked to any message in `event` via `parent_ref` or `root_ref`
+/// at any depth. Linked replies always trigger review regardless of elapsed time or later chatter.
+fn is_linked_reply(o: &ChatMsg, event: &[&ChatMsg], view: &[ChatMsg]) -> bool {
+    let matches_event = |parent: Option<&str>, root: Option<&str>| {
+        event.iter().any(|x| {
+            parent == Some(x.msg_ref.as_str())
+                || root == Some(x.msg_ref.as_str())
+                || (x.root_ref.is_some() && root == x.root_ref.as_deref())
+                || (x.root_ref.is_some() && parent == x.root_ref.as_deref())
+        })
+    };
+    if matches_event(o.parent_ref.as_deref(), o.root_ref.as_deref()) {
         return true;
     }
-    // After an earlier review AND another turn from the other party, bare p2p adjacency belongs to
-    // the new chatter, not the old open event; require an explicit thread/chain/@ link or a direct
-    // reply (handled before this function).
-    event.iter().any(|x| {
-        let same_chain = o.root_ref.as_deref() == Some(x.msg_ref.as_str())
-            || (x.root_ref.is_some() && o.root_ref == x.root_ref);
-        let same_topic = x.thread_ref.is_some() && o.thread_ref == x.thread_ref;
-        same_chain || same_topic || o.mentions.contains(&x.sender_ref)
-    })
+    // Walk multi-hop `parent_ref` chains within `view` (cycle-guarded) in case `root_ref` is
+    // absent or only populated on an intermediate hop.
+    let mut cur = o.parent_ref.as_deref();
+    let mut seen = HashSet::new();
+    while let Some(pid) = cur {
+        if !seen.insert(pid) {
+            break;
+        }
+        let Some(parent) = view.iter().find(|m| m.msg_ref == pid) else {
+            break;
+        };
+        if matches_event(parent.parent_ref.as_deref(), parent.root_ref.as_deref()) {
+            return true;
+        }
+        cur = parent.parent_ref.as_deref();
+    }
+    false
 }
 
 /// Open `watch` / `reply` / `decide` events with an owner reply the model has not judged yet,
@@ -911,22 +911,17 @@ fn load_reviews(
         let reviewed_pos = reviewed
             .as_deref()
             .and_then(|rref| view.iter().position(|m| m.msg_ref == rref));
-        let other_spoke_after_review = reviewed_pos.is_some_and(|pos| {
-            let rts = view[pos].ts;
-            view[pos + 1..].iter().any(|m| !m.from_owner && m.ts >= rts)
-        });
 
+        // Linked replies (`parent_ref` or `root_ref` at any depth) always trigger review; soft
+        // adjacency matches (`answered_by`: p2p, same topic, @asker) have no wall-clock cutoff and
+        // no "other spoke" heuristic so real delayed replies are never dropped. Dedup relies on
+        // `reviewed_ref` / `reviewed_pos` so the same owner message is never reviewed twice.
         let eligible: Vec<usize> = view
             .iter()
             .enumerate()
             .filter(|(_, o)| o.from_owner && o.ts > last_ts)
             .filter(|(_, o)| {
-                if is_direct_reply(o, &refs) {
-                    true
-                } else {
-                    refs.iter().any(|x| answered_by(o, x, &view))
-                        && soft_review_eligible(o, &refs, last_ts, other_spoke_after_review)
-                }
+                is_linked_reply(o, &refs, &view) || refs.iter().any(|x| answered_by(o, x, &view))
             })
             .map(|(idx, _)| idx)
             .collect();

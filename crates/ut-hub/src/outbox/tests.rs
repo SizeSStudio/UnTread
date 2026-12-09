@@ -3535,3 +3535,419 @@ outbound:
         }
     );
 }
+
+/// Regression (round-3 L1): generic `kind = 'glance'` cards (not `outbound_relaxation`) render
+/// permission-option labels (`允许本次` / `拒绝`) and generic status/toast copy without hardcoding
+/// 「免确认」, and `Decision::Approve` on `GlancePayload::Other` validates `options_json`.
+#[tokio::test]
+async fn r3_l1_generic_glance_card_uses_generic_copy_and_checks_approve_options() {
+    use crate::feishu::ingest::CardActionSink;
+
+    let r = rig().await;
+    let (poster, cards) = card_rig(&r);
+
+    let perm_opts = serde_json::to_string(&[
+        ApprovalOption {
+            id: "allow_once".into(),
+            label: "允许本次".into(),
+            kind: ApprovalOptionKind::AllowOnce,
+        },
+        ApprovalOption {
+            id: "allow_class".into(),
+            label: "本任务允许同类".into(),
+            kind: ApprovalOptionKind::AllowClassInTask,
+        },
+        ApprovalOption {
+            id: "reject".into(),
+            label: "拒绝".into(),
+            kind: ApprovalOptionKind::Reject,
+        },
+    ])
+    .unwrap();
+    let reject_only_opts = serde_json::to_string(&[
+        ApprovalOption {
+            id: "reject".into(),
+            label: "拒绝".into(),
+            kind: ApprovalOptionKind::Reject,
+        },
+        ApprovalOption {
+            id: "ack".into(),
+            label: "知道了".into(),
+            kind: ApprovalOptionKind::Ack,
+        },
+    ])
+    .unwrap();
+
+    r.outbox
+        .store()
+        .write({
+            let perm_opts = perm_opts.clone();
+            let reject_only_opts = reject_only_opts.clone();
+            move |tx| {
+                for (id, opts) in [
+                    ("ap_perm_ok", &perm_opts),
+                    ("ap_perm_rej", &perm_opts),
+                    ("ap_perm_no_approve", &reject_only_opts),
+                ] {
+                    tx.execute(
+                        "INSERT INTO approvals(id, kind, status, origin_lane, title, detail, options_json, created_at)
+                         VALUES (?1, 'glance', 'pending', ?2, '权限确认', '执行命令？', ?3, ?4)",
+                        params![id, LANE, opts, tx.now()],
+                    )?;
+                }
+                Ok::<_, StoreError>(())
+            }
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(cards.push_pending().await.unwrap(), 3);
+    let posted = poster.posted.lock().unwrap().clone();
+    let ok_card = posted[0].to_string();
+    assert!(ok_card.contains("允许本次"), "{ok_card}");
+    assert!(ok_card.contains("拒绝"), "{ok_card}");
+    assert!(
+        !ok_card.contains("免确认"),
+        "generic glance card must not render outbound-relaxation copy: {ok_card}"
+    );
+    let no_approve_card = posted[2].to_string();
+    assert!(
+        !no_approve_card.contains("\"d\":\"approve\""),
+        "generic glance card without approve option must omit approve button: {no_approve_card}"
+    );
+
+    // Click approve on `ap_perm_ok` -> generic toast ("已批准"), not "免确认已生效".
+    let ok_msg = one::<String>(
+        &r.outbox,
+        "SELECT card_msg_ref FROM approvals WHERE id = ?1",
+        "ap_perm_ok",
+    );
+    let (h_ok, a_ok) = card_click(
+        "ev-r3-l1-ok",
+        OWNER,
+        &ok_msg,
+        json!({ "ut": "ut_approval", "ap": "ap_perm_ok", "v": 1, "d": "approve" }),
+    );
+    let resp_ok = cards.on_card_action(h_ok, a_ok).await.unwrap().unwrap();
+    assert_eq!(resp_ok["toast"]["content"], json!("已批准"));
+
+    // Click reject on `ap_perm_rej` -> generic toast ("已拒绝") and status ("已拒绝").
+    let rej_msg = one::<String>(
+        &r.outbox,
+        "SELECT card_msg_ref FROM approvals WHERE id = ?1",
+        "ap_perm_rej",
+    );
+    let (h_rej, a_rej) = card_click(
+        "ev-r3-l1-rej",
+        OWNER,
+        &rej_msg,
+        json!({ "ut": "ut_approval", "ap": "ap_perm_rej", "v": 1, "d": "reject" }),
+    );
+    let resp_rej = cards.on_card_action(h_rej, a_rej).await.unwrap().unwrap();
+    assert_eq!(resp_rej["toast"]["content"], json!("已拒绝"));
+    let rej_card_str = resp_rej["card"]["data"].to_string();
+    assert!(
+        rej_card_str.contains("已拒绝") && !rej_card_str.contains("仍需确认"),
+        "{rej_card_str}"
+    );
+
+    // Direct `Decision::Approve` on a `GlancePayload::Other` card without any approve-like option
+    // in `options_json` must be refused as `Unsupported`.
+    let res = r
+        .outbox
+        .decide(Click {
+            approval_id: "ap_perm_no_approve".into(),
+            surface: Surface::Desktop,
+            actor_ref: OWNER.into(),
+            is_owner: true,
+            event_key: "r3-l1-no-approve".into(),
+            draft_version: 1,
+            decision: Decision::Approve { text: None },
+        })
+        .await
+        .unwrap();
+    assert_eq!(res, DecideOutcome::NotApplied(NotApplied::Unsupported));
+}
+
+/// Regression (round-3 L2):
+/// 1. Rejecting a `confirm: false` relaxation on target A (`H1`), switching config to target B
+///    (`H2`, still `confirm: false`, no send in between), and switching back to target A (`H1`)
+///    resets the reject suppression so a subsequent send raises a fresh glance card.
+/// 2. When a confirmed bot send (no new `approval_id`) runs `record_sighting` and supersedes a
+///    stale pending glance card for another entry of the same project, `outbox.card_signal()` is
+///    notified immediately.
+#[tokio::test]
+async fn r3_l2_reject_reset_across_target_roundtrip_and_sighting_wakes_card_signal() {
+    use crate::config::roles::{RoleTable, RolesHandle};
+    use crate::mcp::{IssueTokenRequest, SecretRegistry, TokenAuthority, TokenSigner, UntreadMcp};
+    use ut_protocol::api::types::{DeviceId, LaneId, OriginKind, ProjectId, RunId};
+    use ut_protocol::node::McpCall;
+
+    let r = rig().await;
+    let store = r.outbox.store().clone();
+
+    let yaml_a = r#"
+version: 1
+name: Demo
+sources:
+  - { kind: github, id: gh, repo: demo-org/demo }
+outbound:
+  - as: bot
+    id: chat-bot
+    confirm: false
+    channel: { kind: feishu_chat, chat: "项目群A" }
+  - as: bot
+    id: gh-bot
+    confirm: false
+    channel: { kind: github_comment, source: gh }
+"#;
+    let yaml_b = yaml_a.replace("项目群A", "项目群B");
+    let yaml_gh_changed = yaml_a.replace("demo-org/demo", "other-org/other");
+    let parse_cfg = |y: &str| {
+        let p = crate::config::project::parse_project(y).unwrap();
+        serde_json::to_string(&p.file).unwrap()
+    };
+
+    let node_id = DeviceId("nd_r3_l2".into());
+    store
+        .write({
+            let cfg_a = parse_cfg(yaml_a);
+            move |tx| {
+                let now = tx.now();
+                tx.execute(
+                    "INSERT INTO projects(id, slug, name, root_path, config_json, created_at, updated_at)
+                     VALUES ('pj_r3_l2', 'demo', 'Demo', '/demo', ?1, ?2, ?2)",
+                    params![cfg_a, now],
+                )?;
+                tx.execute(
+                    "UPDATE lanes SET project_id = 'pj_r3_l2' WHERE id = ?1",
+                    [LANE],
+                )?;
+                tx.execute(
+                    "INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+                     VALUES ('pj_r3_l2', 'chat', '项目群A', 'oc_fake_r3_l2_a', ?1),
+                            ('pj_r3_l2', 'chat', '项目群B', 'oc_fake_r3_l2_b', ?1)",
+                    params![now],
+                )?;
+                tx.execute(
+                    "INSERT INTO names(kind, ref, display, updated_at)
+                     VALUES ('chat', 'oc_fake_r3_l2_a', '项目群A', ?1),
+                            ('chat', 'oc_fake_r3_l2_b', '项目群B', ?1)",
+                    params![now],
+                )?;
+                tx.execute(
+                    "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at, side_effects)
+                     VALUES ('run_r3_l2', ?1, 1, 'job', 'job@workbench', 'main', '{}', 'running', ?2, 0)",
+                    params![LANE, now],
+                )?;
+                Ok::<_, StoreError>(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let tokens = TokenAuthority::new(store.clone(), TokenSigner::from_key([0x78; 32]));
+    let issued = tokens
+        .issue(IssueTokenRequest {
+            lane: LaneId(LANE.into()),
+            run_id: RunId("run_r3_l2".into()),
+            origin_kind: OriginKind::Job,
+            venue: None,
+            epoch: None,
+            attempt: 1,
+            node_id: node_id.clone(),
+            ttl_ms: None,
+        })
+        .await
+        .unwrap();
+    let mcp = UntreadMcp::new(
+        store.clone(),
+        tokens,
+        RolesHandle::fixed(RoleTable::defaults()),
+        Arc::new(r.outbox.clone()),
+        Arc::new(SecretRegistry::new()),
+    );
+
+    // Part 1: raise and reject glance card on `chat-bot` targeting 项目群A.
+    let res1 = mcp
+        .handle_node_call(
+            &node_id,
+            McpCall {
+                call_id: "c-l2-1".into(),
+                token: issued.token.clone(),
+                tool: "untread.send".into(),
+                args: json!({ "channel": "feishu_chat", "outbound_id": "chat-bot", "body": "hi A" }),
+            },
+        )
+        .await;
+    assert!(res1.ok, "{res1:?}");
+    assert_eq!(res1.result["confirm_required"], json!(true));
+    let gid1: String = store
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT id FROM approvals WHERE kind = 'glance' AND status = 'pending'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        r.outbox
+            .decide(Click {
+                approval_id: gid1,
+                surface: Surface::Desktop,
+                actor_ref: OWNER.into(),
+                is_owner: true,
+                event_key: "r3-l2-rej-a".into(),
+                draft_version: 1,
+                decision: Decision::Reject { reason: None },
+            })
+            .await
+            .unwrap(),
+        DecideOutcome::Applied {
+            status: ApprovalStatus::Rejected,
+            outbox: None,
+        }
+    );
+
+    // Config changes to 项目群B (still `confirm: false`) and reconciles (no send), then changes
+    // back to 项目群A and reconciles (no send).
+    for y in [yaml_b.as_str(), yaml_a] {
+        let cfg = parse_cfg(y);
+        store
+            .write(move |tx| {
+                tx.execute(
+                    "UPDATE projects SET config_json = ?1 WHERE id = 'pj_r3_l2'",
+                    params![cfg],
+                )?;
+                let _ = crate::mcp::reconcile_outbound_confirmations(
+                    tx,
+                    &ProjectId("pj_r3_l2".into()),
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    // Next send to 项目群A must raise a fresh glance card!
+    let res2 = mcp
+        .handle_node_call(
+            &node_id,
+            McpCall {
+                call_id: "c-l2-2".into(),
+                token: issued.token.clone(),
+                tool: "untread.send".into(),
+                args: json!({ "channel": "feishu_chat", "outbound_id": "chat-bot", "body": "hi A2" }),
+            },
+        )
+        .await;
+    assert!(res2.ok, "{res2:?}");
+    assert_eq!(res2.result["confirm_required"], json!(true));
+    let gid2: String = store
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT id FROM approvals WHERE kind = 'glance' AND status = 'pending'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+
+    // Part 2: approve `chat-bot` so future sends to it have `confirm_required = false` (no send
+    // approval_id). Raise a pending glance card for `gh-bot`, then mutate `gh`'s repo directly
+    // (simulating config edit before reconcile) so `chat-bot`'s confirmed send supersedes `gh-bot`'s
+    // stale pending glance card via `record_sighting` -> must immediately wake `card_signal()`.
+    assert_eq!(
+        r.outbox
+            .decide(Click {
+                approval_id: gid2,
+                surface: Surface::Desktop,
+                actor_ref: OWNER.into(),
+                is_owner: true,
+                event_key: "r3-l2-app-a".into(),
+                draft_version: 1,
+                decision: Decision::Approve { text: None },
+            })
+            .await
+            .unwrap(),
+        DecideOutcome::Applied {
+            status: ApprovalStatus::Approved,
+            outbox: None,
+        }
+    );
+    let _ = mcp
+        .handle_node_call(
+            &node_id,
+            McpCall {
+                call_id: "c-l2-gh".into(),
+                token: issued.token.clone(),
+                tool: "untread.send".into(),
+                args: json!({
+                    "channel": "github_comment",
+                    "outbound_id": "gh-bot",
+                    "target": "demo-org/demo#1",
+                    "body": "comment"
+                }),
+            },
+        )
+        .await;
+    let gh_gid: String = store
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT id FROM approvals WHERE kind = 'glance' AND status = 'pending'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+
+    // Update `gh` repo without calling reconcile yet.
+    let cfg_gh_changed = parse_cfg(&yaml_gh_changed);
+    store
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE projects SET config_json = ?1 WHERE id = 'pj_r3_l2'",
+                params![cfg_gh_changed],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    // Arm card signal listener before the confirmed `chat-bot` send (which creates NO approval_id).
+    let sig = r.outbox.card_signal();
+    let notified = sig.notified();
+    tokio::pin!(notified);
+    let _ = notified.as_mut().enable();
+
+    let res3 = mcp
+        .handle_node_call(
+            &node_id,
+            McpCall {
+                call_id: "c-l2-3".into(),
+                token: issued.token.clone(),
+                tool: "untread.send".into(),
+                args: json!({ "channel": "feishu_chat", "outbound_id": "chat-bot", "body": "confirmed send" }),
+            },
+        )
+        .await;
+    assert!(res3.ok, "{res3:?}");
+    assert_eq!(res3.result["confirm_required"], json!(false));
+    assert!(res3.result["approval_id"].is_null());
+
+    assert_eq!(
+        one::<String>(
+            &r.outbox,
+            "SELECT status FROM approvals WHERE id = ?1",
+            &gh_gid
+        ),
+        "superseded"
+    );
+    tokio::time::timeout(std::time::Duration::from_millis(50), notified)
+        .await
+        .expect("record_sighting superseding another entry's glance card must wake card_signal()");
+}

@@ -152,4 +152,8 @@ impl OutboxPort for Outbox {
             confirm_required: req.confirm_required,
         })
     }
+
+    fn notify_cards_changed(&self) {
+        self.cards_changed();
+    }
 }

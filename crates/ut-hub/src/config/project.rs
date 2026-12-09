@@ -69,8 +69,8 @@ pub fn validate_project(f: &ProjectFile) -> Result<Option<PatrolCadence>, Config
     for s in &f.sources {
         let (id, kind) = match s {
             SourceSpec::Github { id, repo, .. } => {
-                if !repo.contains('/') {
-                    issues.push(format!("source `{id}`: repo must be `owner/name`"));
+                if let Err(e) = crate::mcp::validate_github_repo(repo) {
+                    issues.push(format!("source `{id}`: {e}"));
                 }
                 (id, "github")
             }
@@ -98,6 +98,9 @@ pub fn validate_project(f: &ProjectFile) -> Result<Option<PatrolCadence>, Config
                 (id, "email_label")
             }
         };
+        if let Err(e) = crate::mcp::validate_safe_config_id("source id", &id.0) {
+            issues.push(e);
+        }
         if source_kinds.insert(id.0.as_str(), kind).is_some() {
             issues.push(format!("source id `{id}` is used twice"));
         }
@@ -175,6 +178,9 @@ pub fn validate_project(f: &ProjectFile) -> Result<Option<PatrolCadence>, Config
             OutboundSpec::Owner { id, channel } => (id, channel_refs(channel)),
             OutboundSpec::Bot { id, channel, .. } => (id, bot_channel_refs(channel)),
         };
+        if let Err(e) = crate::mcp::validate_safe_config_id("outbound id", &id.0) {
+            issues.push(e);
+        }
         if !outbound_ids.insert(id.0.as_str()) {
             issues.push(format!("outbound id `{id}` is used twice"));
         }
@@ -503,6 +509,7 @@ outbound:
             "team/app#frag",
             "team/../app",
             "team/app extra",
+            "team/oc_deadbeef01234567",
         ] {
             let y = format!(
                 "version: 1\nname: x\nsources:\n  - {{ kind: gitlab, id: gl, project: \"{bad_proj}\" }}\n"
@@ -510,6 +517,54 @@ outbound:
             assert!(
                 parse_project(&y).is_err(),
                 "expected invalid project error for `{bad_proj}`"
+            );
+        }
+    }
+
+    #[test]
+    fn r3_l3_rejects_control_chars_and_internal_ids_in_ids_and_github_repo() {
+        // Control characters and internal-id shapes in `outbound[].id`.
+        for bad_oid in [
+            "bad\\nid",
+            "bad\\rid",
+            "oc_0123456789abcdef",
+            "bot-ou_deadbeef01",
+        ] {
+            let y = format!(
+                "version: 1\nname: x\noutbound:\n  - as: bot\n    id: \"{bad_oid}\"\n    channel: {{ kind: feishu_chat, chat: 项目群 }}\n"
+            );
+            assert!(
+                parse_project(&y).is_err(),
+                "expected outbound id `{bad_oid}` to be rejected"
+            );
+        }
+        // Control characters and internal-id shapes in `sources[].id`.
+        for bad_sid in ["src\\nid", "om_0123456789abcdef", "src-ou_deadbeef01"] {
+            let y = format!(
+                "version: 1\nname: x\nsources:\n  - {{ kind: github, id: \"{bad_sid}\", repo: org/app }}\n"
+            );
+            assert!(
+                parse_project(&y).is_err(),
+                "expected source id `{bad_sid}` to be rejected"
+            );
+        }
+        // Control characters, internal-id shapes, and malformed paths in `github.repo`.
+        for bad_repo in [
+            "org/app\\nextra",
+            "org/oc_0123456789abcdef",
+            "ou_0123456789abcdef/app",
+            "onlyrepo",
+            "org/",
+            "/app",
+            "org/a/b",
+            "org/app?x=1",
+        ] {
+            let y = format!(
+                "version: 1\nname: x\nsources:\n  - {{ kind: github, id: gh, repo: \"{bad_repo}\" }}\n"
+            );
+            assert!(
+                parse_project(&y).is_err(),
+                "expected github repo `{bad_repo}` to be rejected"
             );
         }
     }

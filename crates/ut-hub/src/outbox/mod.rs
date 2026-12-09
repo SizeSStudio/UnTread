@@ -1225,7 +1225,23 @@ fn resolve_glance_decision(
     is_outbound_relaxation: bool,
 ) -> Option<ApprovalStatus> {
     match decision {
-        Decision::Approve { .. } => Some(ApprovalStatus::Approved),
+        Decision::Approve { .. } => {
+            if !is_outbound_relaxation {
+                let options: Vec<ApprovalOption> = serde_json::from_str(options_json).ok()?;
+                let has_approve = options.iter().any(|o| {
+                    matches!(
+                        o.kind,
+                        ApprovalOptionKind::Approve
+                            | ApprovalOptionKind::AllowOnce
+                            | ApprovalOptionKind::AllowClassInTask
+                    )
+                });
+                if !has_approve {
+                    return None;
+                }
+            }
+            Some(ApprovalStatus::Approved)
+        }
         Decision::Reject { .. } => Some(ApprovalStatus::Rejected),
         Decision::Choose { option } => {
             let options: Vec<ApprovalOption> = serde_json::from_str(options_json).ok()?;

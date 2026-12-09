@@ -148,6 +148,8 @@ fn load_entry(
     file: &ProjectFile,
     spec: &OutboundSpec,
 ) -> Result<Entry, ResolveError> {
+    validate_safe_config_id("outbound id", &outbound_spec_id(spec).0)
+        .map_err(ResolveError::Invalid)?;
     let (identity, file_confirm, channel, registered) = match spec {
         OutboundSpec::Owner { channel, .. } => {
             let (kind, reg) = owner_channel(channel, file).map_err(ResolveError::Invalid)?;
@@ -475,7 +477,7 @@ pub fn confirm_outbound(
     };
     if r.spec_hash != spec_hash {
         let origin_lane = latest_glance_lane(tx, project_id, outbound_id, spec_hash)?;
-        let new_card = raise_relaxation_glance(tx, &origin_lane, &r)?;
+        let (new_card, _) = raise_relaxation_glance(tx, &origin_lane, &r)?;
         return Ok(ConfirmOutcome::Stale {
             superseded_by: new_card,
         });
@@ -601,7 +603,8 @@ pub fn reconcile_outbound_confirmations(
     }
 
     // If a previously rejected relaxation was tightened (`confirm: true`), switched to `as: owner`,
-    // or removed, a later flip back to `confirm: false` should raise a fresh glance card.
+    // removed, or edited to a different target / hash (even while staying `confirm: false` without
+    // an intervening send), a later flip back to the rejected config should raise a fresh card.
     for oid_str in rejected_oids {
         let outbound_id = OutboundId(oid_str);
         let spec = file.as_ref().and_then(|f| {
@@ -609,9 +612,36 @@ pub fn reconcile_outbound_confirmations(
                 .iter()
                 .find(|o| outbound_spec_id(o) == &outbound_id)
         });
-        match spec {
-            Some(OutboundSpec::Bot { confirm: false, .. }) => {}
-            Some(OutboundSpec::Bot { confirm: true, .. }) => {
+        match (file.as_ref(), spec) {
+            (Some(f), Some(s @ OutboundSpec::Bot { confirm: false, .. })) => {
+                let latest_decided: Option<(String, Option<String>)> = tx
+                    .query_row(
+                        "SELECT status, json_extract(detail, '$.spec_hash') FROM approvals
+                         WHERE kind = 'glance' AND status != 'pending'
+                           AND json_valid(detail)
+                           AND json_extract(detail, '$.what') = 'outbound_relaxation'
+                           AND json_extract(detail, '$.project_id') = ?1
+                           AND json_extract(detail, '$.outbound_id') = ?2
+                         ORDER BY COALESCE(decided_at, created_at) DESC, rowid DESC
+                         LIMIT 1",
+                        params![project_id.0, outbound_id.0],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((st, Some(rejected_hash))) = latest_decided
+                    && st == "rejected"
+                {
+                    let matches_rejected = match load_entry(tx, project_id, f, s) {
+                        Ok(entry) => entry.hash == rejected_hash,
+                        Err(ResolveError::Invalid(_)) => false,
+                        Err(ResolveError::Store(e)) => return Err(e),
+                    };
+                    if !matches_rejected {
+                        mark_strict_or_reset_reject(tx, project_id, &outbound_id, false)?;
+                    }
+                }
+            }
+            (_, Some(OutboundSpec::Bot { confirm: true, .. })) => {
                 mark_strict_or_reset_reject(tx, project_id, &outbound_id, true)?;
             }
             _ => {
@@ -698,23 +728,28 @@ fn mark_strict_or_reset_reject(
 /// After [`resolve_target`], in the send's transaction: remembers a strict bot entry (clearing any
 /// stale confirmation for it), raises the 「看一眼」 card for an unconfirmed relaxation, and
 /// reconciles any other stale confirmations for the same project (tightened, deleted, or switched
-/// to `as: owner`).
+/// to `as: owner`). Returns `true` when approval cards were created or superseded so the caller
+/// can wake [`crate::mcp::OutboxPort::notify_cards_changed`] after commit.
 pub(crate) fn record_sighting(
     tx: &WriteTx<'_>,
     origin_lane: &LaneId,
     target: &ResolvedTarget,
-) -> Result<(), StoreError> {
+) -> Result<bool, StoreError> {
+    let mut cards_changed = false;
     if let Some((p, o)) = &target.strict_entry {
         mark_strict_or_reset_reject(tx, p, o, true)?;
         tx.execute("DELETE FROM kv WHERE key = ?1", params![confirm_key(p, o)])?;
     }
     if let Some(r) = &target.unconfirmed {
-        let _ = raise_relaxation_glance(tx, origin_lane, r)?;
+        let (_, changed) = raise_relaxation_glance(tx, origin_lane, r)?;
+        cards_changed |= changed;
     }
-    if let Some(project_id) = &target.project_id {
-        let _ = reconcile_outbound_confirmations(tx, project_id)?;
+    if let Some(project_id) = &target.project_id
+        && reconcile_outbound_confirmations(tx, project_id)? > 0
+    {
+        cards_changed = true;
     }
-    Ok(())
+    Ok(cards_changed)
 }
 
 fn channel_label(c: ChannelKind) -> &'static str {
@@ -727,8 +762,10 @@ fn channel_label(c: ChannelKind) -> &'static str {
     }
 }
 
-/// Raises the 「看一眼」 card for an unconfirmed relaxation and returns its id (`None` when the
-/// owner already rejected this exact `spec_hash` and the entry has not been tightened since).
+/// Raises the 「看一眼」 card for an unconfirmed relaxation and returns `(card_id, cards_changed)`.
+/// `card_id` is `None` when the owner already rejected this exact `spec_hash` and the entry has
+/// not been tightened or changed since; `cards_changed` is `true` whenever a card was inserted or
+/// an older pending card was marked `superseded`.
 /// Round 3 #2, #3: the hub writes title and detail from the resolved entry (channel, live display
 /// name, what changed — never raw internal ids) — the agent-chosen id is only secondary; a pending
 /// card for the same version is reused, and pending cards for older versions of the entry are
@@ -737,7 +774,7 @@ pub(crate) fn raise_relaxation_glance(
     tx: &WriteTx<'_>,
     origin_lane: &LaneId,
     r: &Relaxation,
-) -> Result<Option<String>, StoreError> {
+) -> Result<(Option<String>, bool), StoreError> {
     let pending: Vec<(String, Option<String>)> = tx
         .prepare_cached(
             "SELECT id, json_extract(detail, '$.spec_hash') FROM approvals
@@ -755,7 +792,7 @@ pub(crate) fn raise_relaxation_glance(
         .iter()
         .find(|(_, h)| h.as_deref() == Some(r.spec_hash.as_str()))
     {
-        return Ok(Some(id.clone()));
+        return Ok((Some(id.clone()), false));
     }
 
     let strict_key = was_strict_key(&r.project_id, &r.outbound_id);
@@ -805,14 +842,15 @@ pub(crate) fn raise_relaxation_glance(
             Some((st, Some(h))) if st == "rejected" && h == &r.spec_hash
         )
     {
+        let mut superseded = 0usize;
         for (old, _) in &pending {
-            tx.execute(
+            superseded += tx.execute(
                 "UPDATE approvals SET status = 'superseded', superseded_by = NULL, decided_at = ?2
                  WHERE id = ?1 AND status = 'pending'",
                 params![old, tx.now()],
             )?;
         }
-        return Ok(None);
+        return Ok((None, superseded > 0));
     }
 
     let confirmed_before = confirmed_spec_hash(tx, &r.project_id, &r.outbound_id)
@@ -893,7 +931,7 @@ pub(crate) fn raise_relaxation_glance(
             tx.execute("DELETE FROM kv WHERE key = ?1", params![strict_key])?;
         }
     }
-    Ok(Some(id))
+    Ok((Some(id), true))
 }
 
 /// `reply_to` must be a stored Feishu message of the target: in a chat, a message of that chat; in
@@ -1127,9 +1165,72 @@ pub(crate) fn normalize_gitlab_host(host: Option<&str>) -> Result<String, String
     Ok(clean.to_owned())
 }
 
+/// Validates a config identifier (`outbound[].id`, `sources[].id`) so it cannot inject control
+/// characters or Feishu internal-id-shaped tokens into public project files or approval cards.
+pub(crate) fn validate_safe_config_id(label: &str, id: &str) -> Result<(), String> {
+    if id.trim().is_empty() {
+        return Err(format!("{label} is empty"));
+    }
+    if id.chars().any(char::is_control) {
+        return Err(format!("{label} `{id}` contains control characters"));
+    }
+    let has_internal_id = crate::config::looks_like_internal_id(id)
+        || crate::feishu::internal_id::contains_internal_id(id)
+        || id.split('-').any(|seg| {
+            crate::config::looks_like_internal_id(seg)
+                || crate::feishu::internal_id::contains_internal_id(seg)
+        });
+    if has_internal_id {
+        return Err(format!(
+            "{label} `{id}` must not look like an internal id (this file may be public)"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a GitHub `owner/name` repo string: rejects control characters, internal-id-shaped
+/// tokens, whitespace, `?`, `#`, `@`, `\`, and requires exactly two non-empty path segments
+/// (not `.` or `..`).
+pub(crate) fn validate_github_repo(repo: &str) -> Result<String, String> {
+    if repo.chars().any(char::is_control) {
+        return Err(format!(
+            "invalid github repo `{repo}`: contains control characters"
+        ));
+    }
+    let trimmed = repo.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '?' | '#' | '@' | '\\'))
+    {
+        return Err(format!(
+            "invalid github repo `{repo}`: must be `owner/name`"
+        ));
+    }
+    if crate::config::looks_like_internal_id(trimmed)
+        || crate::feishu::internal_id::contains_internal_id(trimmed)
+    {
+        return Err(format!(
+            "invalid github repo `{repo}`: must not look like an internal id"
+        ));
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments.len() != 2
+        || segments
+            .iter()
+            .any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return Err(format!(
+            "invalid github repo `{repo}`: must be `owner/name`"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Normalizes and validates a GitLab `project` path (`group/name` or `group/subgroup/name`):
 /// trims whitespace and leading/trailing `/`, requires at least two non-empty segments, and
-/// rejects control/whitespace characters, `?`, `#`, `@`, `\`, `.`, and `..` segments.
+/// rejects control/whitespace characters, internal-id-shaped tokens, `?`, `#`, `@`, `\`, `.`, and
+/// `..` segments.
 pub(crate) fn normalize_gitlab_project(project: &str) -> Result<String, String> {
     if project.chars().any(char::is_control) {
         return Err(format!(
@@ -1144,6 +1245,13 @@ pub(crate) fn normalize_gitlab_project(project: &str) -> Result<String, String> 
     {
         return Err(format!(
             "invalid gitlab project `{project}`: expected `group/name`"
+        ));
+    }
+    if crate::config::looks_like_internal_id(proj)
+        || crate::feishu::internal_id::contains_internal_id(proj)
+    {
+        return Err(format!(
+            "invalid gitlab project `{project}`: must not look like an internal id"
         ));
     }
     let segments: Vec<&str> = proj.split('/').collect();
@@ -1169,11 +1277,12 @@ fn source_id(s: &SourceSpec) -> &str {
 }
 
 fn source_repo(file: &ProjectFile, channel: ChannelKind, source: &str) -> Result<String, String> {
+    validate_safe_config_id("source id", source)?;
     let Some(spec) = file.sources.iter().find(|s| source_id(s) == source) else {
         return Err(format!("source `{source}` not found in ut-project.yaml"));
     };
     match (channel, spec) {
-        (ChannelKind::GithubComment, SourceSpec::Github { repo, .. }) => Ok(repo.clone()),
+        (ChannelKind::GithubComment, SourceSpec::Github { repo, .. }) => validate_github_repo(repo),
         (ChannelKind::GithubComment, _) => Err(format!("source `{source}` is not a github source")),
         (ChannelKind::GitlabComment, SourceSpec::Gitlab { host, project, .. }) => {
             let norm_host = normalize_gitlab_host(host.as_deref())?;
