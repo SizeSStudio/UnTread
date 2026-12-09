@@ -2,8 +2,9 @@
 //!
 //! - Format and key names are the frozen TS hub's (`hub/src/secrets.ts`), so the §9.3 cutover copies the
 //!   file unchanged: `KEY=VALUE` per line, `#` comments, optional `export `, optional matching quotes.
-//! - The hub refuses to start unless the file is a regular file, owned by the running user and has no
-//!   group/other bits (0600 or stricter): the values are the Feishu app secret and the like.
+//! - The hub refuses to start unless the file is a regular file (not a symlink), owned by the running user
+//!   and has no group/other bits (0600 or stricter): the values are the Feishu app secret and the like.
+//!   Checked on the opened fd, not the path (`private_file`).
 //! - Values live only in [`SecretString`]s inside this process. They never go into `std::env` (agent
 //!   children and `lark-cli` start from a cleared environment anyway), logs, the event stream or MCP output:
 //!   every value is registered with the MCP [`SecretRegistry`] and the Feishu [`Redactor`] at load.
@@ -13,8 +14,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use zeroize::Zeroizing;
-
+use super::private_file::{FileError, Strictness, read_checked};
 use crate::feishu::redact::{Redactor, SecretString};
 use crate::mcp::redact::SecretRegistry;
 
@@ -51,7 +51,7 @@ const MAX_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SecretsError {
-    #[error("{path} is not a regular file")]
+    #[error("{path} is not a regular file (symlinks are refused)")]
     NotAFile { path: PathBuf },
     #[error("{path} must be 0600 (it is {mode:o}): chmod 600 it")]
     Mode { path: PathBuf, mode: u32 },
@@ -78,50 +78,55 @@ pub struct Secrets {
     values: BTreeMap<String, SecretString>,
     /// 1-based numbers of lines that were neither blank, comment nor `KEY=VALUE` (reported, never shown).
     skipped_lines: Vec<usize>,
+    /// Text of skipped quoted multi-line values: never used, only taught to the scrubbers.
+    fragments: Vec<SecretString>,
 }
 
 impl fmt::Debug for Secrets {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Secrets")
-            .field("keys", &self.values.keys().collect::<Vec<_>>())
+            .field("keys", &self.known_key_names().collect::<Vec<_>>())
+            .field("others", &self.other_key_count())
             .finish()
     }
 }
 
 impl Secrets {
-    /// Loads `path`. A missing file is an empty set (fresh home; Feishu etc. stay off).
+    /// Loads `path`. A missing file is an empty set (fresh home; Feishu etc. stay off). Opened once and
+    /// checked on the open fd (`private_file`), so nothing can be swapped in between check and read.
     pub fn load(path: &Path) -> Result<Self, SecretsError> {
-        let meta = match std::fs::symlink_metadata(path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(source) => {
-                return Err(SecretsError::Io {
-                    path: path.to_owned(),
-                    source,
-                });
-            }
+        let bytes = match read_checked(path, MAX_BYTES, Strictness::Private) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
         };
-        check_file(path, &meta)?;
-        if meta.len() > MAX_BYTES {
-            return Err(SecretsError::TooLarge {
-                path: path.to_owned(),
-            });
-        }
-        let bytes = Zeroizing::new(std::fs::read(path).map_err(|source| SecretsError::Io {
-            path: path.to_owned(),
-            source,
-        })?);
         let text = std::str::from_utf8(&bytes).map_err(|_| SecretsError::NotUtf8 {
             path: path.to_owned(),
         })?;
         Ok(Self::parse(text))
     }
 
-    /// Same rules as the TS `parseEnv`. Later lines win for a repeated key.
+    /// Same rules as the TS `parseEnv`, plus two safety cases. Later lines win for a repeated key.
+    ///
+    /// - A leading UTF-8 BOM is dropped (TS `trim` does; Rust's does not, and the first key would vanish).
+    /// - A value that opens a quote and does not close it on its line (a pasted multi-line PEM) is skipped
+    ///   up to the line that closes it: its continuation lines would otherwise parse as `KEY=` lines whose
+    ///   "key" is a piece of the private key. Those lines are kept only for redaction.
     pub fn parse(text: &str) -> Self {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut out = Self::default();
+        let mut open_quote: Option<u8> = None;
         for (i, raw) in text.lines().enumerate() {
             let line = raw.trim();
+            if let Some(q) = open_quote {
+                out.skipped_lines.push(i + 1);
+                out.fragments
+                    .push(SecretString::new(line.trim_matches(q as char)));
+                if line.as_bytes().last() == Some(&q) {
+                    open_quote = None;
+                }
+                continue;
+            }
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
@@ -139,6 +144,19 @@ impl Secrets {
                 continue;
             }
             let v = v.trim_start();
+            if let Some(q) = unclosed_quote(v) {
+                // Only treat it as a block when a closing line exists; otherwise just this line goes.
+                if text
+                    .lines()
+                    .skip(i + 1)
+                    .any(|l| l.trim_end().as_bytes().last() == Some(&q))
+                {
+                    open_quote = Some(q);
+                }
+                out.skipped_lines.push(i + 1);
+                out.fragments.push(SecretString::new(&v[1..]));
+                continue;
+            }
             let v = unquote(v);
             out.values.insert(k.to_owned(), SecretString::new(v));
         }
@@ -153,9 +171,18 @@ impl Secrets {
         self.get(key).is_some()
     }
 
-    /// Key names present (for logs and `ut status`; names are not secret).
-    pub fn key_names(&self) -> impl Iterator<Item = &str> {
-        self.values.keys().map(String::as_str)
+    /// Key names present that the hub knows ([`keys::KNOWN`]). Only these are ever logged: an unknown
+    /// "key" can be a piece of a value that was split across lines.
+    pub fn known_key_names(&self) -> impl Iterator<Item = &str> {
+        self.values
+            .keys()
+            .map(String::as_str)
+            .filter(|k| keys::KNOWN.contains(k))
+    }
+
+    /// How many keys are present that [`keys::KNOWN`] does not list (counted, never named).
+    pub fn other_key_count(&self) -> usize {
+        self.values.len() - self.known_key_names().count()
     }
 
     pub fn len(&self) -> usize {
@@ -170,16 +197,31 @@ impl Secrets {
         &self.skipped_lines
     }
 
+    /// Every value, plus the pieces of skipped multi-line values and any unknown key long enough to be
+    /// such a piece: what the scrubbers must know.
+    fn scrub_list(&self) -> impl Iterator<Item = &str> {
+        self.values
+            .values()
+            .chain(&self.fragments)
+            .map(SecretString::expose)
+            .chain(
+                self.values
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|k| !keys::KNOWN.contains(k)),
+            )
+    }
+
     /// Teaches the MCP scrubber every value (values under 8 bytes are ignored there, as in TS).
     pub fn register(&self, registry: &SecretRegistry) {
-        for v in self.values.values() {
-            registry.register(v.expose());
+        for v in self.scrub_list() {
+            registry.register(v);
         }
     }
 
     /// A Feishu-side redactor that also knows every value.
     pub fn redactor(&self) -> Redactor {
-        Redactor::new(self.values.values().map(|v| v.expose().to_owned()))
+        Redactor::new(self.scrub_list().map(str::to_owned))
     }
 
     /// Feishu app credentials, when both are set.
@@ -206,6 +248,13 @@ fn valid_key(k: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// The quote a value opens and does not close on the same line.
+fn unclosed_quote(v: &str) -> Option<u8> {
+    let b = v.as_bytes();
+    let q = *b.first().filter(|c| matches!(c, b'"' | b'\''))?;
+    (b.len() < 2 || b[b.len() - 1] != q).then_some(q)
+}
+
 fn unquote(v: &str) -> &str {
     let b = v.as_bytes();
     if b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0] {
@@ -215,42 +264,24 @@ fn unquote(v: &str) -> &str {
     }
 }
 
-#[cfg(unix)]
-fn check_file(path: &Path, meta: &std::fs::Metadata) -> Result<(), SecretsError> {
-    use std::os::unix::fs::MetadataExt;
-    if !meta.file_type().is_file() {
-        return Err(SecretsError::NotAFile {
-            path: path.to_owned(),
-        });
+impl From<FileError> for SecretsError {
+    fn from(e: FileError) -> Self {
+        match e {
+            FileError::NotAFile { path } => Self::NotAFile { path },
+            FileError::Mode { path, mode, .. } => Self::Mode { path, mode },
+            FileError::Owner {
+                path,
+                expected,
+                actual,
+            } => Self::Owner {
+                path,
+                expected,
+                actual,
+            },
+            FileError::TooLarge { path, .. } => Self::TooLarge { path },
+            FileError::Io { path, source } => Self::Io { path, source },
+        }
     }
-    let mode = meta.mode() & 0o7777;
-    // ※ 0400 is accepted too: stricter than 0600 is not a reason to refuse.
-    if mode & 0o077 != 0 {
-        return Err(SecretsError::Mode {
-            path: path.to_owned(),
-            mode,
-        });
-    }
-    let expected = rustix::process::geteuid().as_raw();
-    if meta.uid() != expected {
-        return Err(SecretsError::Owner {
-            path: path.to_owned(),
-            expected,
-            actual: meta.uid(),
-        });
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_file(path: &Path, meta: &std::fs::Metadata) -> Result<(), SecretsError> {
-    // No POSIX modes: the account's profile ACLs are the protection there.
-    if !meta.file_type().is_file() {
-        return Err(SecretsError::NotAFile {
-            path: path.to_owned(),
-        });
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -290,6 +321,46 @@ mod tests {
         let reg = SecretRegistry::new();
         s.register(&reg);
         assert!(reg.contains_secret(&format!("leak:{FAKE_SECRET}")));
+    }
+
+    #[test]
+    fn bom_is_dropped() {
+        let s = Secrets::parse("\u{feff}FEISHU_APP_ID=cli_fake_app\n");
+        assert!(s.has(keys::FEISHU_APP_ID));
+        assert!(s.skipped_lines().is_empty());
+    }
+
+    #[test]
+    fn pem_continuation_lines_are_never_key_names() {
+        // Fake base64: a continuation line that ends in `=` and is all alphanumerics looks like `KEY=`.
+        let text = "FEISHU_APP_ID=cli_fake_app\nFCM_PRIVATE_KEY=\"-----BEGIN FAKE KEY-----\n\
+                    FakeBase64ContinuationLineAbc0123=\n-----END FAKE KEY-----\"\nFEISHU_APP_SECRET=x\n";
+        let s = Secrets::parse(text);
+        let dbg = format!("{s:?}");
+        assert!(!dbg.contains("FakeBase64"), "{dbg}");
+        assert_eq!(s.other_key_count(), 0);
+        assert!(!s.has(keys::FCM_PRIVATE_KEY));
+        assert!(
+            s.has(keys::FEISHU_APP_SECRET),
+            "lines after the block still parse"
+        );
+        assert_eq!(s.skipped_lines(), &[2, 3, 4]);
+        assert!(
+            !s.redactor()
+                .redact("x FakeBase64ContinuationLineAbc0123= y")
+                .contains("FakeBase64")
+        );
+        // An unknown key that is a lone continuation line (no opening quote): counted, not named, scrubbed.
+        let s = Secrets::parse("FakeBase64LoneLineXyz987=\n");
+        assert_eq!(s.other_key_count(), 1);
+        assert!(!format!("{s:?}").contains("FakeBase64"));
+        let reg = SecretRegistry::new();
+        s.register(&reg);
+        assert!(reg.contains_secret("FakeBase64LoneLineXyz987"));
+        // Unclosed quote with no closing line anywhere: only that line is skipped.
+        let s = Secrets::parse("A=\"oops\nFEISHU_APP_ID=cli_fake_app\n");
+        assert!(s.has(keys::FEISHU_APP_ID));
+        assert_eq!(s.skipped_lines(), &[1]);
     }
 
     #[test]

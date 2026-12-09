@@ -52,6 +52,8 @@ SystemCallArchitectures=native
 CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=0077
+# A core file would hold every secret in clear (zeroize cannot reach a crash); ut-hub also sets RLIMIT_CORE 0.
+LimitCORE=0
 
 [Install]
 WantedBy=multi-user.target

@@ -34,20 +34,77 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Crates whose debug/trace output carries request headers, frames or tool payloads (`Authorization`,
+/// token exchanges, MCP results). Capped at `info` whatever `RUST_LOG` says.
+const CAPPED_LOG_TARGETS: &[&str] = &[
+    "hyper",
+    "hyper_util",
+    "h2",
+    "reqwest",
+    "rustls",
+    "tungstenite",
+    "tokio_tungstenite",
+    "rmcp",
+];
+
+fn init_logs() {
+    use std::io::IsTerminal;
+    use tracing_subscriber::prelude::*;
+    let env = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let cap = tracing_subscriber::filter::filter_fn(|m| {
+        *m.level() <= tracing::Level::INFO
+            || !CAPPED_LOG_TARGETS.iter().any(|t| {
+                m.target()
+                    .strip_prefix(t)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+            })
+    });
+    tracing_subscriber::registry()
+        .with(cap)
+        .with(env)
+        // stderr, so stdout keeps the `hub up` health line for `ut-deploy`. No colour codes in the journal.
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_target(false)
+                .with_ansi(std::io::stderr().is_terminal()),
+        )
+        .init();
+}
+
+/// A crash must not leave a core file with every secret in it (`zeroize` cannot reach a crash). The unit
+/// also sets `LimitCORE=0`; this covers a hub started by hand.
+fn no_core_dumps() {
+    #[cfg(unix)]
+    {
+        let zero = rustix::process::Rlimit {
+            current: Some(0),
+            maximum: Some(0),
+        };
+        if let Err(e) = rustix::process::setrlimit(rustix::process::Resource::Core, zero) {
+            tracing::warn!(error = %e, "could not turn core dumps off");
+        }
+        // Also keeps same-account processes from ptrace-reading the hub's memory.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Err(e) =
+            rustix::process::set_dumpable_behavior(rustix::process::DumpableBehavior::NotDumpable)
+        {
+            tracing::warn!(error = %e, "could not mark the process non-dumpable");
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
-    // stderr, so stdout keeps the `hub up` health line for `ut-deploy`.
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .with_writer(std::io::stderr)
-        .with_target(false)
-        .init();
+    init_logs();
+    no_core_dumps();
     let Some(home) = UtHome::from_env() else {
         return fail("set UT_HOME (or HOME)");
     };
+    if let Err(e) = home.ensure_private_root() {
+        return fail(format!("UT_HOME {}: {e}", home.root().display()));
+    }
     // Secrets and config first: a loose or foreign `secrets.env` stops the hub before anything opens.
     let boot = match ut_hub::boot::Boot::load(&home) {
         Ok(b) => b,
@@ -114,14 +171,8 @@ async fn main() -> ExitCode {
         Ok(s) => s,
         Err(e) => return fail(format!("bridge key: {e}")),
     };
-    let secrets = Arc::new(ut_hub::mcp::SecretRegistry::new());
-    // Instance secrets without a fixed prefix are only masked if registered (tool output, logs).
-    if let Ok(t) = std::fs::read_to_string(home.relay_token()) {
-        let t = zeroize::Zeroizing::new(t);
-        if !t.trim().is_empty() {
-            secrets.register(t.trim());
-        }
-    }
+    // The process's one secret registry (`secrets.env` values and the relay token, `Boot::load`).
+    let secrets = boot.registry.clone();
     let memory =
         match ut_hub::memory::MemoryRepo::open(home.agent_home(), store.clone(), secrets.clone())
             .await

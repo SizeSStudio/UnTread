@@ -4,11 +4,11 @@
 
 | 路径 | 谁写 | 格式 / 权限 | 说明 |
 |---|---|---|---|
-| `secrets.env` | owner | `KEY=VALUE`，0600（或更严），属主 = 跑 `ut-hub` 的账号 | 不符就**拒绝启动**；缺文件 = 空（飞书等全关）。格式同 TS `hub/src/secrets.ts`：`#` 注释、可带 `export `、可带成对引号；原样拷过来即可 |
-| `config/` | owner | YAML | 见下表；TS 的其它文件和键原样放着，主不读也不报错 |
+| `secrets.env` | owner | `KEY=VALUE`，0600（或更严），属主 = 跑 `ut-hub` 的账号，不能是符号链接 | 不符就**拒绝启动**（打开一次、对 fd 查，不留查后换文件的空当）；缺文件 = 空（飞书等全关）。格式同 TS `hub/src/secrets.ts`：`#` 注释、可带 `export `、可带成对引号；开头的 BOM 去掉；引号没在本行闭合的值（多行 PEM）整段跳过、只拿去打码；原样拷过来即可 |
+| `config/` | owner | YAML | 见下表；TS 的其它文件和键原样放着，主不读也不报错。主读的 `people.yaml`、`channels.yaml`、`hub.yaml` 须是普通文件、属主 = 跑 `ut-hub` 的账号、组和其他人不可写 ※，否则拒绝启动；`config/` 本身是符号链接只告警 |
 | `agent-home/` | 主 | git 仓库 | 记忆 git，含 `self/`；只经 `untread` MCP 读写（12 §3.1）。TS 的 `agent-home/` 整个拷过来 |
 | `agent-home/self.yaml` | 主 | YAML | 出生信息与镜头设置的唯一位置。首次启动时若它不在、而 `UT_HOME/self.yaml` 或 `config/self.yaml` 在，主把那份**提交进** `agent-home`（日志只记「已导入」，不记内容），原文件不动 |
-| `ut.db` | 主 | SQLite | 空库起步（D12） |
+| `ut.db` | 主 | SQLite，0600（`-wal`/`-shm` 同） | 空库起步（D12）；主启动时把 `UT_HOME` 收成 0700 |
 | `hub.key` | 主 | 0600 | Noise 静态密钥（G5） |
 | `config/relay.token` | owner | 一行，0600 | 设了 `UT_RELAY_URL` 才读 |
 | `blobs/` | 主 | `blob:<sha256>` | 大载荷 |
@@ -24,7 +24,7 @@
 | `FCM_PROJECT_ID`、`FCM_CLIENT_EMAIL`、`FCM_PRIVATE_KEY` | 安卓推送（S2） | 现在只加载、打码 |
 | `RELAY_TOKEN`、`RELAY_REMOTE_TOKEN`、`RUSTFS_*`、`UT_S3_*`、`UT_VAULT_PERSONAL_KEY` | TS 用过 | 只加载、打码；v0.30 中继令牌在 `config/relay.token` |
 
-文件里的其它键也加载、也打码，只是不用。所有值进 `SecretString`（`Debug`/`Display` 打码，drop 时清零），注册到 MCP `SecretRegistry` 和飞书 `Redactor`；主从不写进 `std::env`，`lark-cli` 和节点上的 agent 子进程都是清空环境后按白名单起（`outbox/lark_cli.rs`、`ut-node/src/acp/mod.rs`），日志、事件流、MCP 输出、`ut status` 里都没有值。报错只写文件名、行号或键名。
+文件里的其它键也加载、也打码，只是不用；日志只列上表里的键名，其它键只报个数（一个“键”可能是被拆行的值的一段）。所有值进 `SecretString`（`Debug`/`Display` 打码，drop 时清零），注册到进程唯一的 MCP `SecretRegistry`（`config/relay.token` 也在里面，`UntreadMcp` 用的就是这一份）和飞书 `Redactor`（门槛同为 8 字节）；主从不写进 `std::env`，`lark-cli` 和节点上的 agent 子进程都是清空环境后按白名单起（`outbox/lark_cli.rs`、`ut-node/src/acp/mod.rs`），日志、事件流、MCP 输出、`ut status` 里都没有值。报错只写文件名、行号或键名。
 
 ## `config/` 里主读的键
 
@@ -34,7 +34,7 @@
 | `people.yaml` | `owner.ids.feishu` | owner 在本应用下的 `open_id`（TS 同名）。不设：飞书消息只进分拣、不进任何 lane，卡片点击都不算 owner 的 |
 | `channels.yaml` | `feishu.mode` | `live`（默认）/ `shadow`：不连长连接、不收卡片回调、不发任何东西（切换演练用，12 §9.3.1） |
 | `jobs.yaml` | 每项 `every`/`at`/`weekday`/`day`/`do`/`lane`/`text`/`enabled` | TS 格式；每项变成一个 `job:<名>` 定时，按 `UT_TZ` 到点向 `lane`（默认主对话）投一条 `timer` 输入 |
-| `hub.yaml` ※ | 见下 | v0.30 新增，只放 Rust 主自己的旋钮；全部可省；**未知键拒绝启动**（防拼错） |
+| `hub.yaml` ※ | 见下 | v0.30 新增，只放 Rust 主自己的旋钮；全部可省；**未知键拒绝启动**（防拼错）；`feishu.domain` 只许 `https://`（回环地址可 `http://`，给本地假网关），不许带用户信息、查询串、片段 |
 
 ```yaml
 # config/hub.yaml（虚构样例；全部可省）
@@ -68,4 +68,4 @@ lark_cli:
 
 ## `install.sh --replace-ts` 的数据检查
 
-停 TS 之前和 `--sync-cmd` 之后各查一次，和主启动时的检查一致：`config/` 是目录；`secrets.env` 在、0600（或更严）、属 `ut`、含 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 两个键（只按键名查，不读值）；`agent-home/` 在且是目录。新装（不带 `--replace-ts`）缺这些只提示。
+停 TS 之前和 `--sync-cmd` 之后各查一次，和主启动时的检查一致：`config/` 是目录；`secrets.env` 在、0600（或更严）、属 `ut`、含 `FEISHU_APP_ID` 和 `FEISHU_APP_SECRET` 两个键且值非空（空值或只有一对引号按没有算，同主；值不打印）；`config/*.yaml` 不是符号链接、组和其他人不可写；`agent-home/` 在且是目录；`config/`、`agent-home/` 里没有不属 `ut` 的文件。第二次查失败时 TS 已停，报错写「TS 会被放回」，随后回滚。新装（不带 `--replace-ts`）缺这些只提示。

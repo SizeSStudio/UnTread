@@ -2,12 +2,14 @@
 //! `/api/v1`; everything else the product needs is started here so the binary stays a few lines:
 //!
 //! 1. [`Boot::load`], before anything opens: `secrets.env` (refuse to start on a loose or foreign file)
-//!    and `config/` settings. Secrets go into the MCP [`SecretRegistry`] at once.
+//!    and `config/` settings. Secrets (and the relay token) go into the process's one [`SecretRegistry`]
+//!    at once; the binary builds `UntreadMcp` with that same registry.
 //! 2. [`Boot::start`], after the API is built: timers with their handlers, and the services added by the
 //!    later hub-boot PRs. Returns [`Services`], which owns every task; dropping it stops them.
 //!
 //! Layout and key names: `docs/tech/v030/ut-home.md`.
 
+mod private_file;
 pub mod secrets;
 pub mod settings;
 
@@ -74,13 +76,22 @@ impl Boot {
     pub fn load(home: &UtHome) -> Result<Self, BootError> {
         let secrets = Secrets::load(&home.secrets_env())?;
         let settings = Settings::load(home)?;
+        // The one registry of the process: `UntreadMcp` scrubs tool output with it (bin/ut_hub.rs).
         let registry = Arc::new(SecretRegistry::new());
         secrets.register(&registry);
+        // The relay token has no fixed prefix either: only masked if registered.
+        if let Ok(t) = std::fs::read_to_string(home.relay_token()) {
+            let t = zeroize::Zeroizing::new(t);
+            if !t.trim().is_empty() {
+                registry.register(t.trim());
+            }
+        }
         if !secrets.skipped_lines().is_empty() {
             tracing::warn!(lines = ?secrets.skipped_lines(), "secrets.env: lines that are not KEY=VALUE were skipped");
         }
-        let names: Vec<&str> = secrets.key_names().collect();
-        tracing::info!(count = names.len(), keys = ?names, "secrets.env loaded");
+        // Known names only: an unknown "key" may be a piece of a value split across lines.
+        let names: Vec<&str> = secrets.known_key_names().collect();
+        tracing::info!(count = names.len(), others = secrets.other_key_count(), keys = ?names, "secrets.env loaded");
         Ok(Self {
             home: home.clone(),
             secrets,

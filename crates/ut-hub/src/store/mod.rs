@@ -140,6 +140,7 @@ impl Store {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
+        restrict_db_files(&path)?;
         let mut conn = Connection::open(&path)?;
         schema::configure_writer(&conn)?;
         schema::migrate(&mut conn)?;
@@ -261,3 +262,38 @@ impl Drop for Inner {
 
 #[cfg(test)]
 mod tests;
+
+/// `ut.db` holds message text: 0600 whatever the umask. The file is created empty with that mode before
+/// SQLite opens it (an empty file is an empty database), and SQLite gives `-wal`/`-shm` the database
+/// file's mode. Existing files from an older start are tightened too.
+#[cfg(unix)]
+fn restrict_db_files(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        let p = Path::new(&name);
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.file_type().is_file() && m.permissions().mode() & 0o077 != 0 => {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600))?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn restrict_db_files(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}

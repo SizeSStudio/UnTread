@@ -26,6 +26,27 @@ impl UtHome {
         &self.root
     }
 
+    /// Creates `$UT_HOME` as 0700, or tightens it to 0700: it holds `ut.db` (message text), the agent-home
+    /// with `self/`, and the hub's keys. The unit's `UMask=0077` covers the VPS; this covers a Mac with
+    /// the default umask.
+    pub fn ensure_private_root(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&self.root)?;
+            let meta = std::fs::metadata(&self.root)?;
+            if meta.permissions().mode() & 0o077 != 0 {
+                std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&self.root)?;
+        Ok(())
+    }
+
     pub fn db(&self) -> PathBuf {
         self.root.join("ut.db")
     }

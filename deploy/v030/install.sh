@@ -146,10 +146,12 @@ ensure_accounts() {
 # §9.3.2 data (config/, secrets.env, agent-home …) must be in UT_HOME: copied once before the cutover (checked before
 # the TS hub stops), and again after the --sync-cmd hook. The new hub reads it on its first start. Fresh installs warn.
 check_config() {
-  local strict=$1 d="$P$DATA"
+  # $2 = after: the TS hub is already stopped, so a refusal now puts it back (on_exit) rather than changing nothing.
+  local strict=$1 d="$P$DATA" tail="nothing was changed"
+  [ "${2:-}" = after ] && tail="the TS hub is put back"
   if [ -L "$d" ] || { [ -e "$d" ] && [ ! -d "$d" ]; }; then die "$DATA is not a directory"; fi
   if [ ! -d "$d/config" ] || [ ! -f "$d/secrets.env" ]; then
-    [ "$strict" = 1 ] && die "$DATA/config/ and $DATA/secrets.env are not there yet: make the first copy of the §9.3.2 data now, with TS still running, then --replace-ts --sync-cmd '<final sync>' (README.md); nothing was changed"
+    [ "$strict" = 1 ] && die "$DATA/config/ and $DATA/secrets.env are not there yet: make the first copy of the §9.3.2 data now, with TS still running, then --replace-ts --sync-cmd '<final sync>' (README.md); $tail"
     say "note: no $DATA/config/ or secrets.env yet; the hub starts with defaults"
   fi
   if [ -f "$d/secrets.env" ]; then
@@ -157,15 +159,31 @@ check_config() {
     [ "$(perms "$d/secrets.env" | cut -c4-9)" = "------" ] || die "$DATA/secrets.env must be 0600"
     [ -n "$P" ] || [ "$(owner "$d/secrets.env")" = ut ] || die "$DATA/secrets.env must belong to ut"
   fi
+  # ut-hub refuses config files that are symlinks, group/other writable or not its own (boot/settings.rs).
+  local f; for f in "$d"/config/*.yaml; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    [ ! -L "$f" ] || die "$DATA/config/${f##*/} must be a regular file, not a symlink (ut-hub refuses it); $tail"
+    case "$(perms "$f")" in ????w????|???????w?) die "$DATA/config/${f##*/} is group/other writable (ut-hub refuses it): chmod go-w; $tail" ;; esac
+  done
   # Same layout ut-hub reads (docs/tech/v030/ut-home.md). The cutover takes over the TS hub's Feishu app, so
-  # both app keys must be there; only key names are matched, values are never printed.
+  # both app keys must be there with a value; only key names are matched, values are never printed.
   if [ "$strict" = 1 ]; then
-    local k; for k in FEISHU_APP_ID FEISHU_APP_SECRET; do
-      grep -Eq "^[[:space:]]*(export[[:space:]]+)?$k[[:space:]]*=[[:space:]]*[^[:space:]]" "$d/secrets.env" ||
-        die "$DATA/secrets.env has no $k (key names as in the TS secrets.env, docs/tech/v030/ut-home.md); nothing was changed"
+    local k v; for k in FEISHU_APP_ID FEISHU_APP_SECRET; do
+      # The last line wins, as in ut-hub; an empty value or a bare pair of quotes counts as unset there.
+      v=$(grep -E "^[[:space:]]*(export[[:space:]]+)?${k}[[:space:]]*=" "$d/secrets.env" | tail -n 1 |
+        sed -E 's/^[^=]*=[[:space:]]*//; s/[[:space:]]*$//') || true
+      case "$v" in ''|'""'|"''")
+        v=""; die "$DATA/secrets.env has no $k (key names as in the TS secrets.env, docs/tech/v030/ut-home.md); $tail" ;;
+      esac
+      v=""
     done
     [ -d "$d/agent-home" ] && [ ! -L "$d/agent-home" ] ||
-      die "$DATA/agent-home/ (memory git, self/) is not there yet: copy it with the §9.3.2 data; nothing was changed"
+      die "$DATA/agent-home/ (memory git, self/) is not there yet: copy it with the §9.3.2 data; $tail"
+    # Data copied as root is the usual cutover slip: the hub would only find out when it fails to start.
+    if [ -z "$P" ]; then
+      [ -z "$(find "$d/config" "$d/agent-home" ! -user ut -print -quit 2>/dev/null)" ] ||
+        die "$DATA/config/ and $DATA/agent-home/ must belong to ut (chown -R ut:ut them); $tail"
+    fi
   fi
   if [ -e "$P$ETC/deploy.env" ] && ! ours "$P$ETC/deploy.env" && [ "$strict" = 0 ]; then
     die "$ETC/deploy.env is not ours (the TS one?); use --replace-ts"
@@ -293,7 +311,7 @@ replace_ts() {
     # Strict mode: a failing step in the middle (or in a pipe) fails the hook, not just its last command.
     sys bash -euo pipefail -c "$sync_cmd" || die "--sync-cmd failed"
   fi
-  [ "$dry" = 1 ] || check_config 1
+  [ "$dry" = 1 ] || check_config 1 after
   install_files
   first_release
   enable_ours

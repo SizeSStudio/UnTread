@@ -58,11 +58,15 @@ impl fmt::Display for SecretString {
     }
 }
 
+/// Shortest literal secret worth masking (matches `mcp::redact::SecretRegistry`).
+const MIN_SECRET_LEN: usize = 8;
+
 /// Redacts registered secrets plus known Feishu token, query-secret, and user-identity shapes.
 #[derive(Clone, Default)]
 pub struct Redactor {
-    /// Known literal secrets, sorted longest-first so shorter substrings do not break masking.
-    secrets: Vec<String>,
+    /// Known literal secrets, sorted longest-first so shorter substrings do not break masking. Wiped when
+    /// each copy of the redactor goes.
+    secrets: Vec<zeroize::Zeroizing<String>>,
 }
 
 impl fmt::Debug for Redactor {
@@ -80,10 +84,12 @@ impl Redactor {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let mut list: Vec<String> = secrets
+        // Same floor as the MCP `SecretRegistry`: a short value (`true`, a project name) would mask every
+        // occurrence of that word in the logs.
+        let mut list: Vec<zeroize::Zeroizing<String>> = secrets
             .into_iter()
-            .map(Into::into)
-            .filter(|s| s.len() >= 4)
+            .map(|s| zeroize::Zeroizing::new(s.into()))
+            .filter(|s| s.len() >= MIN_SECRET_LEN)
             .collect();
         list.sort_by_key(|b| std::cmp::Reverse(b.len()));
         list.dedup();
@@ -215,7 +221,8 @@ fn redact_bearer_tokens(input: &str) -> String {
 
     while i < bytes.len() {
         if i + 7 <= bytes.len()
-            && input[i..i + 6].eq_ignore_ascii_case("bearer")
+            // Compare bytes: `i + 6` may fall inside a multi-byte character, and slicing `&str` there panics.
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer")
             && bytes[i + 6].is_ascii_whitespace()
             && (i == 0 || !is_word_byte(bytes[i - 1]))
         {
@@ -255,7 +262,7 @@ fn redact_query_params(input: &str) -> String {
             for key in SENSITIVE_QUERY_KEYS {
                 let end = i + key.len();
                 if end < bytes.len()
-                    && input[i..end].eq_ignore_ascii_case(key)
+                    && bytes[i..end].eq_ignore_ascii_case(key.as_bytes())
                     && bytes[end] == b'='
                 {
                     matched = Some(end + 1);
@@ -403,4 +410,74 @@ fn is_email_local_byte(b: u8) -> bool {
 
 fn is_email_domain_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn mixed_script_does_not_panic() {
+        let r = Redactor::new(["fake-secret-value"]);
+        // Each of these used to slice `&str` inside a multi-byte character.
+        for s in [
+            "code 230002: 机器人不在群里",
+            "鉴权失败 bearer 令牌",
+            "中ticket=中",
+            "参数token=值&x",
+            "bearer机器人",
+            "fake-secret-value，已拒绝",
+        ] {
+            let out = r.redact(s);
+            assert!(!out.contains("fake-secret-value"), "{out}");
+        }
+        assert_eq!(
+            r.redact("code 230002: 机器人不在群里"),
+            "code 230002: 机器人不在群里"
+        );
+        assert_eq!(r.redact("x Bearer 令牌abc y"), "x Bearer [REDACTED] y");
+    }
+
+    // Pieces that steer every scanner (bearer, query keys, JSON keys, ID prefixes, emails) next to CJK
+    // and other multi-byte characters, so match windows end inside a character.
+    fn piece() -> impl Strategy<Value = String> {
+        prop_oneof![
+            Just("bearer ".to_owned()),
+            Just("Bearer".to_owned()),
+            Just("ticket=".to_owned()),
+            Just("token".to_owned()),
+            Just("\"name\":\"".to_owned()),
+            Just("\"".to_owned()),
+            Just("ou_".to_owned()),
+            Just("t-".to_owned()),
+            Just("@".to_owned()),
+            Just(".".to_owned()),
+            Just("=".to_owned()),
+            Just(" ".to_owned()),
+            Just("\\".to_owned()),
+            "[a-z0-9_]{0,6}",
+            "[\u{4e00}-\u{4e20}]{1,3}",
+            "[é€😀]{1,2}",
+            any::<char>().prop_map(String::from),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+        #[test]
+        fn redact_never_panics_and_masks_secrets(
+            parts in proptest::collection::vec(piece(), 0..24),
+            split in 0usize..24,
+        ) {
+            let secret = "Fake9Secret9Value";
+            let mut text: String = parts.concat();
+            let at = text.char_indices().map(|(i, _)| i).nth(split).unwrap_or(text.len());
+            text.insert_str(at, secret);
+            let r = Redactor::new([secret]);
+            let out = r.redact(&text);
+            prop_assert!(!out.contains(secret));
+            let _ = r.redact(&parts.concat());
+        }
+    }
 }

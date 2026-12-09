@@ -44,13 +44,17 @@ pub(crate) struct TestFixture {
 
 impl TestFixture {
     pub(crate) fn new() -> Self {
+        Self::with_secrets(Arc::new(SecretRegistry::new()))
+    }
+
+    /// With the given registry (the hub binary passes `Boot::load`'s).
+    pub(crate) fn with_secrets(secrets: Arc<SecretRegistry>) -> Self {
         let dir = TempDir::new().unwrap();
         let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
         let signer = TokenSigner::from_key([0x42; 32]);
         let tokens = TokenAuthority::new(store.clone(), signer);
         let roles = RolesHandle::fixed(RoleTable::defaults());
         let outbox = Arc::new(StubOutboxPort::new());
-        let secrets = Arc::new(SecretRegistry::new());
         let mcp = UntreadMcp::new(
             store.clone(),
             tokens.clone(),
@@ -2390,6 +2394,58 @@ async fn seed_messages_and_waiting(fx: &TestFixture) -> (String, String, String,
         .await
         .unwrap();
     (work_chat, other_chat, dm_chat, person)
+}
+
+/// hub-boot M1: the registry `Boot::load` fills from `secrets.env` (and the relay token) is the one the
+/// MCP layer scrubs with. A message that quotes the app secret comes back masked.
+#[cfg(unix)]
+#[tokio::test]
+async fn secrets_env_values_are_scrubbed_from_tool_results() {
+    use std::os::unix::fs::PermissionsExt;
+    const APP_SECRET: &str = "FakeAppSecretValue0123456789";
+    const OTHER: &str = "fake-owner-extra-credential-42";
+    const RELAY: &str = "fake-relay-token-abcdef0123";
+    let home_dir = TempDir::new().unwrap();
+    let home = crate::home::UtHome::new(home_dir.path());
+    std::fs::create_dir_all(home.config_dir()).unwrap();
+    std::fs::write(
+        home.secrets_env(),
+        format!(
+            "FEISHU_APP_ID=cli_fake_app\nFEISHU_APP_SECRET={APP_SECRET}\nOWNER_EXTRA=\"{OTHER}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(home.secrets_env(), std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(home.relay_token(), format!("{RELAY}\n")).unwrap();
+    let boot = crate::boot::Boot::load(&home).unwrap();
+    let fx = TestFixture::with_secrets(boot.registry.clone());
+    seed_messages_and_waiting(&fx).await;
+    fx.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE messages SET text = text || ?1 WHERE msg_ref = 'msg-0'",
+                [format!(" 密钥{APP_SECRET}，另{OTHER}，中继{RELAY}")],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let tok = fx
+        .issue("r_sec_env", OriginKind::Owner, Venue::Client, None)
+        .await;
+    let r = fx
+        .call(&tok, "untread.messages_search", json!({ "query": "排班" }))
+        .await;
+    assert!(r.ok, "{r:?}");
+    let text = r.result.to_string();
+    assert!(
+        text.contains("请确认周五排班"),
+        "the message is there: {text}"
+    );
+    for v in [APP_SECRET, OTHER, RELAY] {
+        assert!(!text.contains(v), "{v} leaked: {text}");
+    }
+    assert!(text.contains(REDACTED_MASK), "{text}");
 }
 
 /// Review #1 regression + #17: `messages_search` per source. Only owner in DM/client sees DMs and

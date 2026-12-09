@@ -467,3 +467,29 @@ fn concurrent_opens_run_each_migration_once() {
         assert_eq!(schema::user_version(&c).unwrap(), SCHEMA_VERSION);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn db_and_wal_files_are_0600_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = TempDir::new().unwrap();
+    let db = dir.path().join("ut.db");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    {
+        let store = open(&dir);
+        store
+            .write_blocking(|tx| Ok::<_, StoreError>(insert_lane(tx, "lane:a")?))
+            .unwrap();
+        for p in [
+            db.clone(),
+            dir.path().join("ut.db-wal"),
+            dir.path().join("ut.db-shm"),
+        ] {
+            assert_eq!(mode(&p), 0o600, "{}", p.display());
+        }
+    }
+    // A database left 0644 by an older start is tightened.
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _store = open(&dir);
+    assert_eq!(mode(&db), 0o600);
+}
