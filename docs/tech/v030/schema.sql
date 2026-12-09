@@ -718,3 +718,13 @@ CREATE TRIGGER cl_reviews_u AFTER UPDATE ON reviews BEGIN
 
 CREATE TRIGGER cl_progress_i AFTER INSERT ON progress BEGIN
   INSERT INTO change_log(ts, entity, ref, op) VALUES (CAST(unixepoch('subsec') * 1000 AS INTEGER), 'progress', NEW.lane, 'upsert'); END;
+
+-- ============================================================ 迁移（只追加；`-- @migration <n>` 开一段，user_version 加一）
+-- 开库时按标记切段：首个标记之前是版本 1，之后每段把 user_version 从 n-1 带到 n。
+
+-- @migration 2：调度器每一轮只看 received 的输入，部分索引让它不随历史行数变慢（#361 评审第 8 条）；
+-- 一次性定时投递失败后退避重试要记次数（第 9 条）。
+PRAGMA user_version = 2;
+CREATE INDEX inputs_received ON inputs(lane, id) WHERE status = 'received';
+ALTER TABLE timers ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;  -- 连续投递失败次数；成功清零
+ALTER TABLE timers ADD COLUMN retry_at INTEGER;  -- 一次性定时失败后的下次重试；NULL = 按 due_at。last_result 另加 retrying

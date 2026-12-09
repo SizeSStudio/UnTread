@@ -311,3 +311,153 @@ fn memory_search_respects_visibility() {
     assert_eq!(search("不排夜班", &["owner"]), vec!["self/profile.md"]);
     assert_eq!(search("排班", &[]), Vec::<String>::new());
 }
+
+#[test]
+fn version_one_database_gets_appended_migrations() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ut.db");
+    {
+        let c = Connection::open(&path).unwrap();
+        c.execute_batch(schema::migrations()[0]).unwrap();
+        assert_eq!(schema::user_version(&c).unwrap(), 1);
+    }
+    const { assert!(SCHEMA_VERSION >= 2) };
+    let store = Store::open(&path, StoreOptions::default()).unwrap();
+    let (version, index, failures): (u32, i64, i64) = store
+        .read_blocking(|c| {
+            Ok::<_, StoreError>((
+                schema::user_version(c)?,
+                c.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type = 'index' AND name = 'inputs_received'",
+                    [],
+                    |r| r.get(0),
+                )?,
+                c.query_row(
+                    "SELECT count(*) FROM pragma_table_info('timers') WHERE name IN ('failures', 'retry_at')",
+                    [],
+                    |r| r.get(0),
+                )?,
+            ))
+        })
+        .unwrap();
+    assert_eq!((version, index, failures), (SCHEMA_VERSION, 1, 2));
+}
+
+/// sha256 of each landed migration section (trailing whitespace trimmed, so appending the next marker
+/// after a blank line or not does not count as an edit). Landed sections never change: to alter the
+/// schema, append `-- @migration <n>` at the end of `schema.sql` and add its hash here.
+const FROZEN_SECTIONS: [&str; 2] = [
+    "6d1a88a9bcf011c1e48b65ab59eec6d479cb1763dd28962b527a4f6385d99049",
+    "e24a91eb9be873c88232bb3a8533c73cffdff4d6e165b3e77791a1bc269ca3ad",
+];
+
+fn section_hash(sql: &str) -> String {
+    use sha2::Digest;
+    // CRLF checkouts (Windows autocrlf) must hash the same as the LF bytes that landed.
+    let lf = sql.replace("\r\n", "\n");
+    hex::encode(sha2::Sha256::digest(lf.trim_end().as_bytes()))
+}
+
+/// Regression (#361 round 2, 3): an edited landed section would silently diverge from databases that
+/// already ran it.
+#[test]
+fn landed_migration_sections_are_frozen() {
+    let sections = schema::parse(include_str!("../../../../docs/tech/v030/schema.sql")).unwrap();
+    assert_eq!(sections.len(), SCHEMA_VERSION as usize);
+    assert!(
+        sections.len() >= FROZEN_SECTIONS.len(),
+        "a landed migration section was removed"
+    );
+    for (m, want) in sections.iter().zip(FROZEN_SECTIONS) {
+        assert_eq!(
+            section_hash(m.sql),
+            want,
+            "migration {} changed after it landed; append a new section instead",
+            m.version
+        );
+    }
+    assert_eq!(
+        sections.len(),
+        FROZEN_SECTIONS.len(),
+        "new migration section: add its hash to FROZEN_SECTIONS"
+    );
+}
+
+/// Regression (#361 round 2, 3): sections were applied by position and the number in the marker was
+/// never read, so a duplicate or out-of-place number, or a typo'd marker, went unnoticed.
+#[test]
+fn migration_markers_must_match_their_position() {
+    let ok = "PRAGMA user_version = 1;\nCREATE TABLE a(x);\n\n-- @migration 2：add b\nPRAGMA user_version = 2;\nCREATE TABLE b(x);\n";
+    let parsed = schema::parse(ok).unwrap();
+    assert_eq!(parsed.iter().map(|m| m.version).collect::<Vec<_>>(), [1, 2]);
+    let bad = [
+        (
+            "duplicate number",
+            "PRAGMA user_version = 1;\n-- @migration 2\nPRAGMA user_version = 2;\n-- @migration 2\nPRAGMA user_version = 3;\n",
+        ),
+        (
+            "number ahead of position",
+            "PRAGMA user_version = 1;\n-- @migration 3\nPRAGMA user_version = 3;\n",
+        ),
+        (
+            "pragma disagrees with marker",
+            "PRAGMA user_version = 1;\n-- @migration 2\nPRAGMA user_version = 3;\n",
+        ),
+        (
+            "missing pragma",
+            "PRAGMA user_version = 1;\n-- @migration 2\nCREATE TABLE b(x);\n",
+        ),
+        (
+            "two pragmas",
+            "PRAGMA user_version = 1;\n-- @migration 2\nPRAGMA user_version = 2;\nPRAGMA user_version = 2;\n",
+        ),
+        (
+            "no space",
+            "PRAGMA user_version = 1;\n--@migration 2\nPRAGMA user_version = 2;\n",
+        ),
+        (
+            "not a number",
+            "PRAGMA user_version = 1;\n-- @migration two\nPRAGMA user_version = 2;\n",
+        ),
+        (
+            "trailing junk",
+            "PRAGMA user_version = 1;\n-- @migration 2x\nPRAGMA user_version = 2;\n",
+        ),
+        (
+            "leading zero",
+            "PRAGMA user_version = 1;\n-- @migration 02\nPRAGMA user_version = 2;\n",
+        ),
+        (
+            "indented marker",
+            "PRAGMA user_version = 1;\n  -- @migration 2\nPRAGMA user_version = 2;\n",
+        ),
+    ];
+    for (why, sql) in bad {
+        assert!(schema::parse(sql).is_err(), "{why} accepted");
+    }
+}
+
+/// Regression (#361 round 2, 3): `user_version` was read before the IMMEDIATE transaction, so two
+/// processes opening a fresh file could both run section 1 (the second fails on "table already exists").
+#[test]
+fn concurrent_opens_run_each_migration_once() {
+    for _ in 0..8 {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("ut.db");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (path, barrier) = (path.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    Store::open(&path, StoreOptions::default()).map(|_| ())
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let c = Connection::open(&path).unwrap();
+        assert_eq!(schema::user_version(&c).unwrap(), SCHEMA_VERSION);
+    }
+}

@@ -3,7 +3,7 @@
 //! 放在协议 crate 里是因为它们决定线上字段的含义（哪条 lane 带 `epoch`、
 //! 桥令牌给多少 `self/`、`content_hash` 怎么算），写两份迟早不一致。
 
-use super::types::{OriginKind, RoleName, SelfScope};
+use super::types::{Domain, LaneId, OriginKind, ProjectId, RoleName, SelfScope};
 use super::views::{ChannelKind, Identity, OutboxMeta, ThreadKind};
 
 /// 席位 lane：主对话和我开的一般线程里、角色是 `main` / `fallback` 的那些。
@@ -27,6 +27,72 @@ pub enum Venue {
     Group,
     /// 工作台：项目里的线程、`domain = work` 的线程。
     Workbench,
+}
+
+impl Venue {
+    /// 认不出的 lane 落到这一档：群（`owner` 只给条目级，旁人可能在看）。绝不落到 `Client`。
+    pub const NARROWEST: Venue = Venue::Group;
+}
+
+/// 主对话 lane 的 id（schema.sql `lanes.id`）。
+pub const MAIN_LANE_ID: &str = "console:main";
+/// 飞书私聊镜像 lane 的 id 前缀（`feishu:dm:<人>`）。
+pub const FEISHU_DM_LANE_PREFIX: &str = "feishu:dm:";
+/// 我和机器人的私聊镜像 lane（schema.sql `lanes.id` 里唯一的私聊 lane）。
+pub const OWNER_DM_LANE_ID: &str = "feishu:dm:owner";
+/// 飞书群镜像 lane 的 id 前缀（`feishu:chat:<n>`）。
+pub const FEISHU_CHAT_LANE_PREFIX: &str = "feishu:chat:";
+/// 我在客户端开的一般线程（`th_<ms36><4hex>`）。
+pub const THREAD_LANE_PREFIX: &str = "th_";
+/// 任务 lane（`task:<task_id>`）。
+pub const TASK_LANE_PREFIX: &str = "task:";
+/// 一键动作的输出线程（`act:<id>`）。
+pub const ACTION_LANE_PREFIX: &str = "act:";
+
+/// run 的场所只看 lane，不看单条输入：签桥令牌、给 `RunStart` 填场所都调这一个（跨包只此一处）。
+///
+/// 同一条 lane 上所有 run 场所相同；插话不改场所，也就不改 `self_scope`（12 §3.2）。按顺序：
+/// 1. 带 `project_id`（不论 `domain`）→ `Workbench`。
+/// 2. `console:main`（kind `main`）→ `Client`：我在私聊里说的话也进主对话，同样是主对话（#359）。
+/// 3. 飞书镜像（kind `feishu`）：只有我自己的私聊 `feishu:dm:owner` → `Dm`；别人的 `feishu:dm:*`
+///    → [`Venue::NARROWEST`]（那是别人的会话，不能因为来源是我就给整份）；`feishu:chat:*` → `Group`。
+/// 4. 一般线程 `th_*`：`domain = work` → `Workbench`，`personal` → `Client`。
+/// 5. 任务 `task:*`、动作 `act:*`：`domain = work` → `Workbench`，`personal` → [`Venue::NARROWEST`]。
+///    底线：任务、审批、系统事件触发的 run 不能整份读 `self/`（§读5.1），所以个人域的任务也不给 `Client`。
+/// 6. 其余（kind 和 id 前缀对不上，比如 kind `main` 却不是 `console:main`、kind `feishu` 却不是这两种前缀）
+///    → [`Venue::NARROWEST`]。库里 kind / domain 读不出来的 lane 也按这一档（调用方无法构造参数时用它）。
+pub fn venue_for_lane(
+    lane: &LaneId,
+    kind: ThreadKind,
+    domain: Domain,
+    project: Option<&ProjectId>,
+) -> Venue {
+    if project.is_some() {
+        return Venue::Workbench;
+    }
+    let id = lane.0.as_str();
+    let by_domain = || match domain {
+        Domain::Work => Venue::Workbench,
+        Domain::Personal => Venue::Client,
+    };
+    let personal_or_workbench = |v: Venue| match domain {
+        Domain::Personal => v,
+        Domain::Work => Venue::Workbench,
+    };
+    let work_or_narrowest = || match domain {
+        Domain::Work => Venue::Workbench,
+        Domain::Personal => Venue::NARROWEST,
+    };
+    match kind {
+        // Both are personal by construction; a work-domain copy (miswritten or edited) gets the workbench.
+        ThreadKind::Main if id == MAIN_LANE_ID => personal_or_workbench(Venue::Client),
+        ThreadKind::Feishu if id == OWNER_DM_LANE_ID => personal_or_workbench(Venue::Dm),
+        ThreadKind::Feishu if id.starts_with(FEISHU_CHAT_LANE_PREFIX) => Venue::Group,
+        ThreadKind::General if id.starts_with(THREAD_LANE_PREFIX) => by_domain(),
+        ThreadKind::Task if id.starts_with(TASK_LANE_PREFIX) => work_or_narrowest(),
+        ThreadKind::Action if id.starts_with(ACTION_LANE_PREFIX) => work_or_narrowest(),
+        _ => Venue::NARROWEST,
+    }
 }
 
 /// 签发桥令牌时按来源和场所算 `self_scope`，之后这个 run 里不再变（插话不升级，12 §3.2）。
@@ -109,6 +175,96 @@ mod tests {
             SelfScope::Item
         );
         assert_eq!(self_scope(OriginKind::Other, Venue::Dm), SelfScope::None);
+    }
+
+    #[test]
+    fn venue_is_a_function_of_the_lane() {
+        use Domain::{Personal, Work};
+        let v = |id: &str, kind, domain, project: Option<&str>| {
+            venue_for_lane(
+                &LaneId::from(id),
+                kind,
+                domain,
+                project.map(ProjectId::from).as_ref(),
+            )
+        };
+        assert_eq!(
+            v("console:main", ThreadKind::Main, Personal, None),
+            Venue::Client
+        );
+        assert_eq!(
+            v("th_a1", ThreadKind::General, Personal, None),
+            Venue::Client
+        );
+        assert_eq!(
+            v("th_a1", ThreadKind::General, Work, None),
+            Venue::Workbench
+        );
+        assert_eq!(v("task:t1", ThreadKind::Task, Work, None), Venue::Workbench);
+        // Personal tasks and actions are task-triggered runs: never the whole of self/.
+        assert_eq!(
+            v("act:x", ThreadKind::Action, Personal, None),
+            Venue::NARROWEST
+        );
+        assert_eq!(
+            v("task:t1", ThreadKind::Task, Personal, None),
+            Venue::NARROWEST
+        );
+        // Only the owner's own DM mirror is a DM; someone else's DM is not.
+        assert_eq!(
+            v("feishu:dm:someone", ThreadKind::Feishu, Personal, None),
+            Venue::NARROWEST
+        );
+        assert_eq!(
+            v("feishu:dm:owner", ThreadKind::Feishu, Personal, None),
+            Venue::Dm
+        );
+        assert_eq!(
+            v("feishu:chat:3", ThreadKind::Feishu, Work, None),
+            Venue::Group
+        );
+        // The main lane and the owner's DM give the whole only in the personal domain.
+        assert_eq!(
+            v("console:main", ThreadKind::Main, Work, None),
+            Venue::Workbench
+        );
+        assert_eq!(
+            v("feishu:dm:owner", ThreadKind::Feishu, Work, None),
+            Venue::Workbench
+        );
+        // A project wins, personal domain or not.
+        assert_eq!(
+            v("th_a1", ThreadKind::General, Personal, Some("p1")),
+            Venue::Workbench
+        );
+        assert_eq!(
+            v("feishu:dm:owner", ThreadKind::Feishu, Personal, Some("p1")),
+            Venue::Workbench
+        );
+    }
+
+    #[test]
+    fn unrecognized_lanes_fall_to_the_narrowest_venue() {
+        assert_ne!(Venue::NARROWEST, Venue::Client);
+        assert_eq!(
+            self_scope(OriginKind::Owner, Venue::NARROWEST),
+            SelfScope::Item
+        );
+        let cases = [
+            ("th_x", ThreadKind::Main),
+            ("feishu:x", ThreadKind::Feishu),
+            ("console:main", ThreadKind::General),
+            ("feishu:dm:owner", ThreadKind::General),
+            ("weird", ThreadKind::Task),
+            ("task:t1", ThreadKind::Action),
+        ];
+        for (id, kind) in cases {
+            assert_eq!(
+                venue_for_lane(&LaneId::from(id), kind, Domain::Personal, None),
+                Venue::NARROWEST,
+                "{id} as {kind:?}"
+            );
+        }
     }
 
     #[test]
