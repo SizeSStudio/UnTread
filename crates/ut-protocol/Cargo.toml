@@ -22,6 +22,8 @@ schemars = "=1.2.3"
 # G3 spools: owner-only temp file in the destination dir, deleted on drop, atomic persist();
 # already locked in the workspace (ut-hub, ut-relay tests).
 tempfile = "=3.27.0"
+# G3 helpers encode a chunk as a blob message's `data` (base64); already locked (ut-hub, same engine).
+base64 = "=0.23.1"
 
 [dev-dependencies]
 # Only to check the example roles.yaml / ut-project.yaml deserialize into the config types.

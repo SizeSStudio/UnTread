@@ -1,20 +1,41 @@
-//! G3 large payloads (12 §7.2): anything over [`SPOOL_THRESHOLD_BYTES`] moves in chunks of at most
-//! [`CHUNK_DATA_BYTES`] through a temp file with an incremental SHA-256, so neither end ever holds
-//! the whole payload in memory. Works the same in both directions (peer → hub, hub → peer).
+//! G3 large payloads (12 §7.2): local tools for the two ends of a transfer. **Not a wire format**
+//! and not part of the frozen relay contract: what crosses the wire is the `/api/v1` and
+//! `/node/v1` blob messages, JSON with an `offset` and base64 `data`:
 //!
-//! - Sender: [`ChunkReader`] reads a file one chunk at a time and hashes as it goes; after a
-//!   reconnect, [`ChunkReader::seek`] to the receiver's [`SpoolWriter::written`] and carry on.
-//! - Wire: each chunk is one application message `offset(u64 BE) | bytes` ([`encode_chunk`],
-//!   [`parse_chunk`]), sized so it seals into exactly one envelope. Length, digest and naming
-//!   travel in the caller's own messages (e.g. `BlobPut`); the digest may come up front or with
-//!   the last chunk.
-//! - Receiver: [`SpoolWriter`] appends chunks to an owner-only temp file in the destination's
-//!   directory, hashes as it goes, and [`SpoolWriter::finish`] checks length and the sender's
-//!   digest (always required), fsyncs and renames into place. An unfinished spool deletes its temp
-//!   file on drop; [`sweep_stale`] removes ones a crash left behind.
+//! | direction | message | answer |
+//! |---|---|---|
+//! | client → hub | `ClientFrame::Write { command: Command::BlobPut { sha256, offset, total, data } }` | `WriteResult::BlobStored { complete }` |
+//! | hub → client | `Query::BlobRead` → `QueryResult::BlobRead(BlobChunk)` | — |
+//! | node → hub | `NodeFrame::BlobPut(BlobChunk)` | `HubToNode::BlobAck { next_offset, complete }` |
+//! | hub → node | `NodeFrame::BlobGet { blob, offset }` → `HubToNode::Blob(BlobChunk)` | — |
 //!
-//! Chunks must arrive in order. A resent chunk that was already written (e.g. after a reconnect)
-//! is compared with what is on disk: identical is a no-op, different is an error.
+//! Anything over [`SPOOL_THRESHOLD_BYTES`] must go this way, so neither end holds the whole
+//! payload in memory:
+//!
+//! - Sender: [`ChunkReader`] reads the file one chunk at a time (hashing as it goes) and
+//!   [`ChunkReader::next_blob_chunk`] / [`encode_chunk`] turn a chunk into a message. A chunk
+//!   is at most [`CHUNK_DATA_BYTES`], sized so one blob message (JSON, base64, the request frame
+//!   around it) seals into exactly one Noise envelope: a lost envelope then loses a whole chunk,
+//!   never half a message (see *Loss and reconciliation* in the module above).
+//! - Receiver: [`SpoolWriter`] appends chunks ([`SpoolWriter::write_blob_chunk`] /
+//!   [`parse_chunk`]) to an owner-only temp file in the destination's directory, hashes as it
+//!   goes, and [`SpoolWriter::finish`] checks length and the expected SHA-256 (the blob is named by
+//!   its digest, so it is known up front), fsyncs and renames into place. An unfinished spool
+//!   deletes its temp file on drop; [`sweep_stale`] removes ones a crash left behind.
+//!
+//! # Resuming and gaps
+//!
+//! The sender keeps track of the first chunk without an answer. After a resume (or any `Resumed`
+//! on the hub side, or a request timeout) it seeks back there and sends on; it never needs more
+//! than that. The receiver takes chunks strictly in order:
+//!
+//! - a chunk at [`SpoolWriter::written`] is appended;
+//! - a chunk wholly or partly before it (a resend) is compared with the bytes on disk: identical
+//!   is a no-op (any new tail is appended), different is [`SpoolError::ResendMismatch`] — drop the
+//!   upload and start over from 0;
+//! - a chunk past it (one before it was lost) is [`SpoolError::OutOfOrder`] with `expected` =
+//!   `written()`: answer with that offset (`BlobAck { next_offset }`, or an `/api/v1` error
+//!   `conflict` naming it) and the sender calls [`ChunkReader::seek`] there.
 //!
 //! All I/O here is blocking (`std::fs`). From async code run it on a blocking thread
 //! (`tokio::task::spawn_blocking`); `finish` fsyncs and can take milliseconds.
@@ -24,26 +45,32 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::STREAM_CHUNK_BYTES;
+use crate::api::BlobChunk;
+use crate::api::types::BlobRef;
 use crate::frame::MAX_FRAGMENT_DATA_BYTES;
 
 use super::to_hex;
 
 /// Payloads above this size must stream through a spool instead of one in-memory buffer.
 pub const SPOOL_THRESHOLD_BYTES: u64 = 1024 * 1024;
-/// `offset(u64 BE)` in front of each chunk message.
-pub const CHUNK_HEADER_LEN: usize = 8;
-/// Chunk size [`ChunkReader`] produces: header plus data fill one Noise fragment exactly, so one
-/// chunk is one envelope (a full 64 KiB would spill a few bytes into a second one).
-pub const CHUNK_DATA_BYTES: usize = MAX_FRAGMENT_DATA_BYTES - CHUNK_HEADER_LEN;
+/// Raw bytes per chunk [`ChunkReader`] produces: base64 makes 61,440 B of it, leaving
+/// [`CHUNK_MESSAGE_HEADROOM`] bytes of one Noise fragment for the JSON around it (field names,
+/// ids, the 64-hex digest, offsets). A multiple of 3, so the base64 has no padding.
+pub const CHUNK_DATA_BYTES: usize = 45 * 1024;
+/// Room left in one fragment after a full chunk's base64; a whole blob message must fit in it.
+pub const CHUNK_MESSAGE_HEADROOM: usize = MAX_FRAGMENT_DATA_BYTES - CHUNK_DATA_BYTES / 3 * 4;
 
 const SPOOL_PREFIX: &str = ".ut-spool-";
 const SPOOL_SUFFIX: &str = ".part";
 
-const _: () = assert!(CHUNK_DATA_BYTES <= STREAM_CHUNK_BYTES);
+const _: () = assert!(CHUNK_DATA_BYTES <= STREAM_CHUNK_BYTES && CHUNK_DATA_BYTES.is_multiple_of(3));
+const _: () = assert!(CHUNK_MESSAGE_HEADROOM >= 2048);
 
 /// Errors while spooling or reading a large payload.
 #[derive(Debug, thiserror::Error)]
@@ -54,8 +81,10 @@ pub enum SpoolError {
     TooLarge { total: u64, limit: u64 },
     #[error("chunk of {len} bytes exceeds {STREAM_CHUNK_BYTES}")]
     ChunkTooLarge { len: usize },
-    #[error("malformed chunk message")]
+    #[error("chunk data is not base64")]
     BadChunk,
+    #[error("chunk declares total {declared}, spool expects {total}")]
+    TotalChanged { declared: u64, total: u64 },
     #[error("chunk at offset {offset} out of order (expected {expected})")]
     OutOfOrder { offset: u64, expected: u64 },
     #[error("chunk ends past declared total {total}")]
@@ -68,24 +97,21 @@ pub enum SpoolError {
     DigestMismatch,
 }
 
-/// `offset(u64 BE) | data`: one chunk as an application message.
+/// A chunk's bytes as the `data` field of a blob message (standard base64, padded).
 #[must_use]
-pub fn encode_chunk(offset: u64, data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(CHUNK_HEADER_LEN + data.len());
-    out.extend_from_slice(&offset.to_be_bytes());
-    out.extend_from_slice(data);
-    out
+pub fn encode_chunk(data: &[u8]) -> String {
+    B64.encode(data)
 }
 
-/// Splits a chunk message into `(offset, data)`.
-pub fn parse_chunk(msg: &[u8]) -> Result<(u64, &[u8]), SpoolError> {
-    let (head, data) = msg
-        .split_first_chunk::<CHUNK_HEADER_LEN>()
-        .ok_or(SpoolError::BadChunk)?;
-    if data.len() > STREAM_CHUNK_BYTES {
-        return Err(SpoolError::ChunkTooLarge { len: data.len() });
+/// The bytes of a blob message's `data` field; refuses more than [`STREAM_CHUNK_BYTES`] (the
+/// protocol's per-chunk cap) before decoding anything.
+pub fn parse_chunk(data: &str) -> Result<Vec<u8>, SpoolError> {
+    if data.len() > STREAM_CHUNK_BYTES.div_ceil(3) * 4 {
+        return Err(SpoolError::ChunkTooLarge {
+            len: data.len() / 4 * 3,
+        });
     }
-    Ok((u64::from_be_bytes(*head), data))
+    B64.decode(data).map_err(|_| SpoolError::BadChunk)
 }
 
 /// Receiving side: temp file + running digest.
@@ -130,7 +156,8 @@ impl SpoolWriter {
         self.total
     }
 
-    /// Appends one chunk. Returns `false` when it repeats bytes already written (checked equal).
+    /// Appends one chunk (rules in the module docs). Returns `false` when nothing new was
+    /// written (an identical resend).
     pub fn write_chunk(&mut self, offset: u64, data: &[u8]) -> Result<bool, SpoolError> {
         if data.len() > STREAM_CHUNK_BYTES {
             return Err(SpoolError::ChunkTooLarge { len: data.len() });
@@ -139,23 +166,39 @@ impl SpoolWriter {
             .checked_add(data.len() as u64)
             .filter(|end| *end <= self.total)
             .ok_or(SpoolError::PastTotal { total: self.total })?;
-        if offset != self.written {
-            if end <= self.written {
-                self.check_resent(offset, data)?;
-                return Ok(false);
-            }
+        if offset > self.written {
             return Err(SpoolError::OutOfOrder {
                 offset,
                 expected: self.written,
             });
         }
-        if data.is_empty() {
+        // Whatever overlaps what is already on disk must match it byte for byte.
+        let seen = usize::try_from(self.written - offset)
+            .unwrap_or(usize::MAX)
+            .min(data.len());
+        if seen > 0 {
+            self.check_resent(offset, &data[..seen])?;
+        }
+        let fresh = &data[seen..];
+        if fresh.is_empty() {
             return Ok(false);
         }
-        self.file.as_file_mut().write_all(data)?;
-        self.hasher.update(data);
+        self.file.as_file_mut().write_all(fresh)?;
+        self.hasher.update(fresh);
         self.written = end;
         Ok(true)
+    }
+
+    /// [`write_chunk`](Self::write_chunk) for a `BlobChunk` (`/node/v1` `BlobPut`, `/api/v1`
+    /// `BlobRead`); its `total` must match the spool's.
+    pub fn write_blob_chunk(&mut self, chunk: &BlobChunk) -> Result<bool, SpoolError> {
+        if chunk.total != self.total {
+            return Err(SpoolError::TotalChanged {
+                declared: chunk.total,
+                total: self.total,
+            });
+        }
+        self.write_chunk(chunk.offset, &parse_chunk(&chunk.data)?)
     }
 
     fn check_resent(&mut self, offset: u64, data: &[u8]) -> Result<(), SpoolError> {
@@ -309,6 +352,18 @@ impl ChunkReader {
         Ok(filled)
     }
 
+    /// The next chunk as a `BlobChunk` for `blob` (`done` on the last one), or `None` at the end.
+    pub fn next_blob_chunk(&mut self, blob: &BlobRef) -> Result<Option<BlobChunk>, SpoolError> {
+        let total = self.total;
+        Ok(self.next_chunk()?.map(|(offset, data)| BlobChunk {
+            blob: blob.clone(),
+            offset,
+            total,
+            data: encode_chunk(data),
+            done: offset + data.len() as u64 == total,
+        }))
+    }
+
     /// SHA-256 of the file; call after `next_chunk` returned `None`.
     #[must_use]
     pub fn digest(self) -> [u8; 32] {
@@ -326,6 +381,7 @@ pub fn sha256_file(path: &Path) -> Result<[u8; 32], SpoolError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::fragment_message;
     use std::path::PathBuf;
     use tempfile::TempDir;
 
@@ -367,17 +423,18 @@ mod tests {
         let mut r = ChunkReader::open(&src).unwrap();
         assert!(r.total() > SPOOL_THRESHOLD_BYTES);
         let mut w = SpoolWriter::create(dir.path(), r.total(), NO_LIMIT).unwrap();
+        let blob = BlobRef(format!("blob:{}", to_hex(&want)));
         let mut chunks = 0;
-        while let Some((off, chunk)) = r.next_chunk().unwrap() {
-            let msg = encode_chunk(off, chunk);
-            assert!(
-                msg.len() <= MAX_FRAGMENT_DATA_BYTES,
-                "one fragment per chunk"
-            );
-            let (off2, data2) = parse_chunk(&msg).unwrap();
-            assert!(w.write_chunk(off2, data2).unwrap());
+        let mut done = false;
+        while let Some(c) = r.next_blob_chunk(&blob).unwrap() {
+            assert!(!done, "only the last chunk is done");
+            done = c.done;
+            let msg = serde_json::to_vec(&crate::node::NodeFrame::BlobPut(c.clone())).unwrap();
+            assert_eq!(fragment_message(0, &msg).unwrap().len(), 1, "one envelope");
+            assert!(w.write_blob_chunk(&c).unwrap());
             chunks += 1;
         }
+        assert!(done);
         assert_eq!(chunks, data.len().div_ceil(CHUNK_DATA_BYTES));
         assert_eq!(r.digest(), want);
         let dest = dir.path().join("dest.bin");
@@ -403,14 +460,75 @@ mod tests {
             w.write_chunk(0, &forged),
             Err(SpoolError::ResendMismatch { offset: 0 })
         ));
+        // A chunk past `written()` (one before it was lost) names where to resume.
         assert!(matches!(
             w.write_chunk(3 * c as u64 - 10, &[0; 10]),
-            Err(SpoolError::OutOfOrder { .. })
+            Err(SpoolError::OutOfOrder { expected, .. }) if expected == 2 * c as u64
+        ));
+        // A resend straddling `written()` (e.g. other chunk boundaries): the overlap is
+        // compared, the new tail appended.
+        let from = 2 * c - 100;
+        assert!(w.write_chunk(from as u64, &data[from..from + 300]).unwrap());
+        assert_eq!(w.written(), (from + 300) as u64);
+        let mut bad = data[from..from + 400].to_vec();
+        bad[0] ^= 1;
+        assert!(matches!(
+            w.write_chunk(from as u64, &bad),
+            Err(SpoolError::ResendMismatch { .. })
         ));
         assert!(w.write_chunk(2 * c as u64, part(2)).unwrap());
         let dest = dir.path().join("d");
         w.finish(&dest, &sha(&data)).unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), data);
+    }
+
+    /// N8: every blob message, with the widest values its fields can take, seals into exactly
+    /// one envelope at full chunk size, so a lost envelope loses a whole chunk and nothing else.
+    #[test]
+    fn a_full_chunk_blob_message_is_one_envelope() {
+        use crate::api::types::ClientOpId;
+        use crate::api::{ClientFrame, Command, HubFrame, QueryResult, Reply};
+        use crate::node::{HubToNode, NodeFrame};
+
+        let data = encode_chunk(&[0xff; CHUNK_DATA_BYTES]);
+        let sha = "f".repeat(64);
+        let chunk = BlobChunk {
+            blob: BlobRef(format!("blob:{sha}")),
+            offset: u64::MAX,
+            total: u64::MAX,
+            data: data.clone(),
+            done: false,
+        };
+        let messages = [
+            serde_json::to_vec(&ClientFrame::Write {
+                id: u64::MAX,
+                // Far longer than any client's op id (uuid-sized in practice).
+                client_op_id: ClientOpId("o".repeat(256)),
+                command: Command::BlobPut {
+                    sha256: sha.clone(),
+                    offset: u64::MAX,
+                    total: u64::MAX,
+                    data,
+                },
+            }),
+            serde_json::to_vec(&HubFrame::Reply {
+                id: u64::MAX,
+                reply: Box::new(Reply::Ok {
+                    result: QueryResult::BlobRead(chunk.clone()),
+                }),
+            }),
+            serde_json::to_vec(&NodeFrame::BlobPut(chunk.clone())),
+            serde_json::to_vec(&HubToNode::Blob(chunk)),
+        ];
+        for msg in messages {
+            let msg = msg.unwrap();
+            assert!(
+                msg.len() + 1024 <= MAX_FRAGMENT_DATA_BYTES,
+                "{} bytes leave under 1 KiB of headroom",
+                msg.len()
+            );
+            assert_eq!(fragment_message(7, &msg).unwrap().len(), 1);
+        }
     }
 
     #[test]
@@ -461,7 +579,33 @@ mod tests {
         drop(w);
         assert_eq!(tmp_files(&dir), 0);
 
-        assert!(matches!(parse_chunk(&[0; 7]), Err(SpoolError::BadChunk)));
+        assert!(matches!(
+            parse_chunk("not base64!"),
+            Err(SpoolError::BadChunk)
+        ));
+        let huge = encode_chunk(&vec![0; STREAM_CHUNK_BYTES + 3]);
+        assert!(matches!(
+            parse_chunk(&huge),
+            Err(SpoolError::ChunkTooLarge { .. })
+        ));
+        assert_eq!(parse_chunk(&encode_chunk(b"abc")).unwrap(), b"abc");
+
+        // A blob chunk must agree with the spool on the total.
+        let mut w = SpoolWriter::create(dir.path(), 10, NO_LIMIT).unwrap();
+        let c = BlobChunk {
+            blob: BlobRef("blob:x".into()),
+            offset: 0,
+            total: 11,
+            data: encode_chunk(b"0123456789"),
+            done: true,
+        };
+        assert!(matches!(
+            w.write_blob_chunk(&c),
+            Err(SpoolError::TotalChanged {
+                declared: 11,
+                total: 10
+            })
+        ));
     }
 
     #[test]

@@ -176,11 +176,11 @@
 //!
 //! # Large payloads (G3)
 //!
-//! Over [`spool::SPOOL_THRESHOLD_BYTES`], send a file with [`spool::ChunkReader`], one
-//! [`spool::encode_chunk`] message per chunk (one envelope each), and receive into a
-//! [`spool::SpoolWriter`] in the destination's directory; `finish` needs the sender's digest.
-//! After a reconnect, `ChunkReader::seek(spool.written())` and continue. Blocking I/O: wrap it in
-//! `spawn_blocking`; call [`spool::sweep_stale`] on each spool directory at startup.
+//! Nothing relay-specific: payloads over [`spool::SPOOL_THRESHOLD_BYTES`] cross as the `/api/v1`
+//! and `/node/v1` blob messages (`BlobPut` / `BlobChunk` / `BlobAck`, JSON with `offset` and
+//! base64 `data`), one chunk of at most [`spool::CHUNK_DATA_BYTES`] per message so each message
+//! is one envelope. [`spool`] has the local helpers both ends use to read, write, hash and resume
+//! them; it is not a wire format.
 //!
 //! # Known limits
 //!

@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use ut_protocol::api::types::HubId;
 use ut_protocol::frame::{ChannelId, Envelope, EnvelopeKind, SecureChannel};
 use ut_protocol::noise::{NoiseHandshake, StaticKeypair};
-use ut_protocol::relay_deploy::link::{self, LinkFrame, LinkTag, MAX_LINK_FRAME_BYTES};
+use ut_protocol::relay_deploy::link::{self, LinkFrame, LinkTag, MAX_LINK_FRAME_BYTES, SendWindow};
 use ut_protocol::relay_deploy::{
     HEADER_HUB_ID, HEADER_LINK_VERSION, HEADER_REAL_IP, HEADER_RESUME, HUB_PATH, derive_hub_id,
     peer_path, relay_token_digest,
@@ -410,4 +410,63 @@ async fn pump(
 
 pub fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Body of a `Credit` frame.
+pub fn credit_of(body: &[u8]) -> u32 {
+    u32::from_be_bytes(body.try_into().expect("credit body"))
+}
+
+/// Next non-`Credit` frame for the hub, folding `Credit` for `cid` into `window`.
+pub async fn hub_next_tracked(
+    ws: &mut Ws,
+    cid: ChannelId,
+    window: &mut SendWindow,
+) -> (LinkTag, ChannelId, Vec<u8>) {
+    loop {
+        let (tag, c, body) = hub_next_raw(ws).await;
+        match tag {
+            LinkTag::Credit if c == cid => window.grant(credit_of(&body)),
+            LinkTag::Credit | LinkTag::Synced => {}
+            _ => return (tag, c, body),
+        }
+    }
+}
+
+/// Noise handshake that keeps the hub's credit books.
+pub async fn tracked_handshake(
+    hub_ws: &mut Ws,
+    kp: &StaticKeypair,
+    peer_ws: &mut Ws,
+    cid: ChannelId,
+) -> (SecureChannel, SecureChannel, SendWindow) {
+    let mut window = SendWindow::default();
+    let (tag, c, _) = hub_next_tracked(hub_ws, cid, &mut window).await;
+    assert_eq!((tag, c), (LinkTag::Open, cid));
+    let mut ini = NoiseHandshake::new_initiator(kp.public_key()).expect("ini");
+    let mut resp = NoiseHandshake::new_responder(kp).expect("resp");
+    let m1 = ini.write_message(b"m1").expect("m1");
+    peer_send_env(
+        peer_ws,
+        &Envelope::new(EnvelopeKind::Handshake, cid, 0, m1).expect("e1"),
+    )
+    .await;
+    let (tag, _, body) = hub_next_tracked(hub_ws, cid, &mut window).await;
+    assert_eq!(tag, LinkTag::Data);
+    resp.read_message(&Envelope::decode(&body).expect("e1").payload)
+        .expect("read m1");
+    let m2 = resp.write_message(b"m2").expect("m2");
+    assert!(window.take(), "credit granted with Open");
+    hub_send_env(
+        hub_ws,
+        &Envelope::new(EnvelopeKind::Handshake, cid, 1, m2).expect("e2"),
+    )
+    .await;
+    let e2 = peer_recv_env(peer_ws).await;
+    ini.read_message(&e2.payload).expect("read m2");
+    (
+        SecureChannel::new(cid, ini.into_transport().expect("ini t")),
+        SecureChannel::new(cid, resp.into_transport().expect("resp t")),
+        window,
+    )
 }
