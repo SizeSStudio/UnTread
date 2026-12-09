@@ -1,11 +1,13 @@
 //! Thin wrappers over `nsh_base` controls and platform folder picker (`rfd`).
+//!
+//! Visual baseline (12 §5.1): large readable typography, low word count, overview-first layout.
 
 use nsh_base::{button, theme};
 use nsh_core::prelude::*;
 
 /// Primary or subtle action button wrapped once with UnTread styling.
 pub fn action_button(
-    test_id: &'static str,
+    test_id: &str,
     label: impl IntoReactive<SharedString>,
     primary: bool,
     disabled: impl Fn() -> bool + 'static,
@@ -15,8 +17,8 @@ pub fn action_button(
         .test_id(test_id)
         .disabled(disabled)
         .on_press(on_press)
-        .h_8()
-        .px_3()
+        .h_9()
+        .px_4()
         .items_center()
         .justify_center()
         .rounded(move || theme().radius)
@@ -31,7 +33,7 @@ pub fn action_button(
         .focus_visible(|s| s.outline(px(2.0)).outline_color(move || theme().ring))
         .child(
             text(label)
-                .text_xs()
+                .text_sm()
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if primary {
@@ -43,7 +45,40 @@ pub fn action_button(
         )
 }
 
-/// Selectable row used in the left sidebar for projects and threads.
+/// Horizontal tab button for switching the 4 project sections (`线程 / 状态 / 发件箱 / 动作`).
+pub fn tab_button(
+    test_id: &str,
+    label: impl IntoReactive<SharedString>,
+    selected: impl Fn() -> bool + 'static,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
+    let selected = computed(selected);
+    button()
+        .test_id(test_id)
+        .selected(selected)
+        .on_press(on_press)
+        .h_9()
+        .px_4()
+        .items_center()
+        .justify_center()
+        .rounded(move || theme().radius)
+        .hover(|s| s.bg(move || theme().muted))
+        .style_when(selected, |s| s.bg(move || theme().primary))
+        .child(
+            text(label)
+                .text_base()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(move || {
+                    if selected.get() {
+                        theme().primary_foreground
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
+}
+
+/// Selectable row used in the left sidebar for global views, projects, and threads.
 pub fn sidebar_row<T, U, V, W>(
     test_id: &str,
     title: T,
@@ -71,7 +106,7 @@ where
         .style_when(selected, |s| s.bg(move || theme().accent))
         .child(
             text(title)
-                .text_sm()
+                .text_base()
                 .font_weight(FontWeight::MEDIUM)
                 .number_of_lines(1)
                 .text_color(move || theme().foreground),
@@ -87,7 +122,7 @@ where
 /// Compact pill badge for status labels and waiting counts.
 pub fn pill_badge(label: impl IntoReactive<SharedString>, accent: bool) -> impl IntoElement {
     view()
-        .px_2()
+        .px_3()
         .py_1()
         .rounded_full()
         .when(accent, |v| v.bg(move || theme().primary))
@@ -95,7 +130,7 @@ pub fn pill_badge(label: impl IntoReactive<SharedString>, accent: bool) -> impl 
         .child(
             text(label)
                 .text_xs()
-                .font_weight(FontWeight::MEDIUM)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || {
                     if accent {
                         theme().primary_foreground
@@ -104,6 +139,23 @@ pub fn pill_badge(label: impl IntoReactive<SharedString>, accent: bool) -> impl 
                     }
                 }),
         )
+}
+
+/// Short section header used in left rail and overview panels.
+pub fn section_label(label: impl IntoReactive<SharedString>) -> impl IntoElement {
+    text(label)
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(move || theme().muted_foreground)
+}
+
+/// Simple empty state block with concise factual text.
+pub fn empty_state(label: &'static str) -> impl IntoElement {
+    view().p_6().items_center().justify_center().child(
+        text(label)
+            .text_base()
+            .text_color(move || theme().muted_foreground),
+    )
 }
 
 /// Invokes `rfd` folder picker on the platform main thread (required by AppKit `NSOpenPanel` on macOS)

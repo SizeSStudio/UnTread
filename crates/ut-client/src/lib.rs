@@ -2,6 +2,8 @@
 //!
 //! No nsh types here, so `cargo test -p ut-client` stays fast; `ut-app` renders on top.
 
+pub mod app_state;
+pub mod blob_spool;
 pub mod connection;
 pub mod fake_hub;
 #[cfg(target_os = "windows")]

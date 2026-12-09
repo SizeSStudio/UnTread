@@ -2,7 +2,9 @@
 //!
 //! All nsh components go through `ui` (thin wrappers, stable ids); state lives in `ut_client`.
 
+mod store;
 pub mod ui;
+mod views;
 mod workbench;
 
 use nsh_core::{element::desktop::window as app_window, prelude::*};
@@ -19,7 +21,7 @@ fn native(registry: &mut Registry) {
 pub fn App() -> impl IntoElement {
     app_window()
         .id("main")
-        .title("UnTread · S0 P1")
+        .title("UnTread")
         .content(workbench::workbench)
 }
 
