@@ -13,7 +13,8 @@
 //! planned per-row failures (transient / refused / unknown outcome), auth going down (renewable or a
 //! missing scope) and up, renew that says ready while sends are still refused, the owner saying "I
 //! re-authorized", sender passes, a pass whose results never get recorded followed by a restart, manual
-//! retries (with and without confirming an `unknown`), and invalidation.
+//! retries (with and without confirming an `unknown`, with a missing or stale version; weighted so retry
+//! × unknown shows up at the default case count), and invalidation.
 //!
 //! At the end, with auth up and no planned failures, every approved row is delivered exactly once.
 
@@ -73,6 +74,10 @@ enum Op {
     Retry {
         row: usize,
         ack: bool,
+        /// Send no version or a wrong one (an old client, a stale screen).
+        stale: bool,
+        /// Pick an `unknown` row when there is one, so retry × unknown shows up at the default case count.
+        unknown_first: bool,
     },
     Invalidate {
         row: usize,
@@ -90,7 +95,7 @@ fn op() -> impl Strategy<Value = Op> {
                 row, old_card, stale, owner, approve, edit, reuse_key,
             }),
         2 => row.clone().prop_map(|row| Op::Edit { row }),
-        2 => (row.clone(), prop_oneof![Just(Fail::Transient), Just(Fail::Refused), Just(Fail::Unknown)])
+        4 => (row.clone(), prop_oneof![1 => Just(Fail::Transient), 1 => Just(Fail::Refused), 3 => Just(Fail::Unknown)])
             .prop_map(|(row, fail)| Op::Plan { row, fail }),
         1 => any::<bool>().prop_map(|scope| Op::AuthDown { scope }),
         1 => Just(Op::AuthUp),
@@ -99,7 +104,8 @@ fn op() -> impl Strategy<Value = Op> {
         5 => Just(Op::Pass),
         1 => Just(Op::CrashPass),
         1 => Just(Op::Restart),
-        1 => (row.clone(), any::<bool>()).prop_map(|(row, ack)| Op::Retry { row, ack }),
+        4 => (row.clone(), any::<bool>(), prop::bool::weighted(0.2), prop::bool::weighted(0.7))
+            .prop_map(|(row, ack, stale, unknown_first)| Op::Retry { row, ack, stale, unknown_first }),
         1 => row.prop_map(|row| Op::Invalidate { row }),
     ]
 }
@@ -673,23 +679,39 @@ impl World {
                     }
                 }
             }
-            Op::Retry { row, ack } => {
-                let Some(i) = self.pick(row) else {
+            Op::Retry {
+                row,
+                ack,
+                stale,
+                unknown_first,
+            } => {
+                let unknown = unknown_first
+                    .then(|| self.model.rows.iter().position(|r| r.status == St::Unknown))
+                    .flatten();
+                let Some(i) = unknown.or_else(|| self.pick(row)) else {
                     return Ok(());
                 };
-                let got = self.outbox.retry(&self.model.rows[i].id, ack).await;
-                let r = &mut self.model.rows[i];
-                let allowed = match r.status {
-                    St::Failed | St::Expired => true,
-                    St::Unknown => ack,
-                    _ => false,
+                let v = self.model.rows[i].version();
+                let shown = match (stale, row % 2) {
+                    (false, _) => Some(v),
+                    (true, 0) => None,
+                    (true, _) => Some(v + 1),
                 };
+                let got = self.outbox.retry(&self.model.rows[i].id, shown, ack).await;
+                let r = &mut self.model.rows[i];
+                let approved_now = r.locked == Some(v)
+                    && r.cards
+                        .last()
+                        .is_some_and(|c| c.version == v && c.status == Card::Approved);
+                let allowed = !stale
+                    && match r.status {
+                        St::Failed | St::Expired | St::Awaiting { .. } => true,
+                        St::Unknown => ack,
+                        _ => false,
+                    }
+                    && (!r.confirm || approved_now);
                 if allowed {
-                    let next = if r.confirm && r.locked == Some(r.version()) {
-                        St::Approved
-                    } else {
-                        St::Queued
-                    };
+                    let next = r.resume_to();
                     prop_assert_eq!(got.unwrap(), parse_tag::<OutboxStatus>(next.db()).unwrap());
                     r.status = next;
                     r.attempts = 0;

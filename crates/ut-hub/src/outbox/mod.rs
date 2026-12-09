@@ -33,7 +33,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 use tracing::warn;
 use ut_protocol::api::Decision;
-use ut_protocol::api::policy::outbox_preimage_v2;
+use ut_protocol::api::policy::{outbox_preimage_v2, outbox_retryable};
 use ut_protocol::api::types::{LaneId, Origin, OriginKind, RunId};
 use ut_protocol::api::views::{
     ApprovalOption, ApprovalOptionKind, ApprovalStatus, ChannelKind, Identity, OutboxMeta,
@@ -62,6 +62,9 @@ pub enum OutboxError {
     /// The run that asked is no longer active (ended, fenced): nothing was queued.
     #[error("run {0} is no longer active; nothing was queued")]
     RunNotActive(String),
+    /// The client acted on a version that is no longer the row's current one.
+    #[error("outbox {id} is at version {current}; reload before acting on it")]
+    StaleVersion { id: String, current: u32 },
 }
 
 impl From<rusqlite::Error> for OutboxError {
@@ -119,11 +122,19 @@ pub fn content_hash(
 /// layer's `mcp:<sha256>`) are hashed down; the same key always maps to the same channel key.
 pub const CHANNEL_IDEM_MAX: usize = 50;
 
-pub fn channel_idem_key(idem_key: &str) -> String {
-    if idem_key.len() <= CHANNEL_IDEM_MAX && idem_key.is_ascii() {
-        return idem_key.to_owned();
+/// The key sent with the message. Version 1 uses the row key; later versions add `:v<n>` so an edited and
+/// re-approved text is not dropped by the channel as a repeat of v1 (Feishu dedups on the key alone),
+/// while retries of one version keep one key.
+pub fn channel_idem_key(idem_key: &str, draft_version: u32) -> String {
+    let raw = if draft_version <= 1 {
+        idem_key.to_owned()
+    } else {
+        format!("{idem_key}:v{draft_version}")
+    };
+    if raw.len() <= CHANNEL_IDEM_MAX && raw.is_ascii() {
+        return raw;
     }
-    let h = hex::encode(Sha256::digest(idem_key.as_bytes()));
+    let h = hex::encode(Sha256::digest(raw.as_bytes()));
     format!("uth{}", &h[..CHANNEL_IDEM_MAX - 3])
 }
 
@@ -359,11 +370,26 @@ fn send_options() -> Vec<ApprovalOption> {
     ]
 }
 
-pub(crate) fn approval_title(identity: Identity, target_display: &str) -> String {
-    match identity {
-        Identity::Owner => format!("以你的名义发到「{target_display}」"),
-        Identity::Bot => format!("以机器人名义发到「{target_display}」"),
-    }
+/// Card title: who sends, and whether it goes to a group or one person (a group and a person can share a
+/// name; the title must not leave that open).
+pub(crate) fn approval_title(
+    identity: Identity,
+    channel: ChannelKind,
+    target_display: &str,
+) -> String {
+    let who = match identity {
+        Identity::Owner => "以你的名义",
+        Identity::Bot => "以机器人名义",
+    };
+    let place = match channel {
+        ChannelKind::FeishuChat => format!("发到群「{target_display}」"),
+        ChannelKind::FeishuDm => format!("私聊发给「{target_display}」"),
+        ChannelKind::Email => format!("发邮件给「{target_display}」"),
+        ChannelKind::GithubComment | ChannelKind::GitlabComment => {
+            format!("评论到「{target_display}」")
+        }
+    };
+    format!("{who}{place}")
 }
 
 /// The message a send replies to, as the card shows it.
@@ -398,7 +424,7 @@ pub(crate) fn approval_detail(
     d
 }
 
-fn names_kind(channel: ChannelKind) -> Option<&'static str> {
+pub(crate) fn names_kind(channel: ChannelKind) -> Option<&'static str> {
     match channel {
         ChannelKind::FeishuChat => Some("chat"),
         ChannelKind::FeishuDm => Some("person"),
@@ -436,13 +462,36 @@ pub(crate) fn resolve_target_display(
             .query_row(params![kind, target_ref], |r| r.get(0))
             .optional()?,
     };
-    match display {
-        Some(d) if !d.trim().is_empty() && !contains_internal_id(&d) => Ok(d),
-        _ => Err(OutboxError::Invalid(
-            "target has no known name yet; the outbox only sends where it can show the real group or person name"
-                .into(),
-        )),
+    let display = match display {
+        Some(d) if !d.trim().is_empty() && !contains_internal_id(&d) => d,
+        _ => {
+            return Err(OutboxError::Invalid(
+                "target has no known name yet; the outbox only sends where it can show the real group or person name"
+                    .into(),
+            ));
+        }
+    };
+    // Two groups (or two people) under one name would give two identical cards for different targets.
+    if refs_named(conn, kind, &display)?.len() > 1 {
+        return Err(OutboxError::Invalid(format!(
+            "「{display}」names more than one {kind}; the card could not tell them apart. Rename one or bind the right one in ut-project.yaml under another name"
+        )));
     }
+    Ok(display)
+}
+
+/// Every internal id the name cache or a project binding knows under `display` (one `kind`).
+pub(crate) fn refs_named(
+    conn: &rusqlite::Connection,
+    kind: &str,
+    display: &str,
+) -> rusqlite::Result<Vec<String>> {
+    conn.prepare_cached(
+        "SELECT ref FROM names WHERE kind = ?1 AND display = ?2
+         UNION SELECT ref FROM project_bindings WHERE kind = ?1 AND display = ?2",
+    )?
+    .query_map(params![kind, display], |r| r.get(0))?
+    .collect()
 }
 
 fn person_name(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<String>> {
@@ -520,7 +569,24 @@ fn check_text(what: &str, text: &str) -> Result<(), OutboxError> {
             "{what} contains an internal id; write the person's or group's name instead"
         )));
     }
+    if contains_at_tag(text) {
+        return Err(OutboxError::Invalid(format!(
+            "{what} contains an <at> tag; the card would show the tag while Feishu notifies people (even everyone)"
+        )));
+    }
     Ok(())
+}
+
+/// `<at user_id="…">` (any case, any attribute or none): Feishu turns it into a mention, so the card's
+/// plain text would not be what recipients get.
+pub(crate) fn contains_at_tag(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.match_indices("<at").any(|(i, m)| {
+        lower[i + m.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| c.is_whitespace() || c == '>' || c == '/')
+    })
 }
 
 fn validate_content(meta: &OutboxMeta, body: &str) -> Result<(), OutboxError> {
@@ -778,48 +844,80 @@ impl Outbox {
         Ok(ed)
     }
 
-    /// `OutboxRetry`: a `failed` / `expired` row goes back to the queue with its lock and idempotency key
-    /// unchanged (the channel dedups on the key, so a retry after an ambiguous failure cannot double-send).
+    /// `OutboxRetry`: a row in a [`outbox_retryable`] state goes back to the queue with its lock and
+    /// idempotency key unchanged (the channel dedups on the key, so a retry after an ambiguous failure
+    /// cannot double-send).
     ///
-    /// An `unknown` row (may already have been sent) only goes back when the owner says they checked:
-    /// `maybe_sent_ok = true` is that confirmation (the client shows「可能已发出」before asking).
+    /// - `draft_version` is the version the client showed; missing (an old client) or stale → refused.
+    /// - A confirmed row only goes back when its current version is approved: one that expired before
+    ///   anyone approved it would otherwise sit in the queue with a dead card. Edit it instead (new card).
+    /// - An `unknown` row (may already have been sent) only goes back with `confirm_maybe_sent = true`,
+    ///   the owner's word that they checked (the client shows「可能已发出」before asking).
     pub async fn retry(
         &self,
         outbox_id: &str,
-        maybe_sent_ok: bool,
+        draft_version: Option<u32>,
+        confirm_maybe_sent: bool,
     ) -> Result<OutboxStatus, OutboxError> {
         let id = outbox_id.to_owned();
         self.store
             .write(move |tx| {
                 let row = load_outbox(tx, &id)?.ok_or_else(|| OutboxError::NotFound(id.clone()))?;
-                let allowed = match row.status.as_str() {
-                    "failed" | "expired" => true,
-                    "unknown" => maybe_sent_ok,
-                    _ => false,
-                };
-                if !allowed {
+                let status: Option<OutboxStatus> = parse_tag(&row.status);
+                if !status.is_some_and(outbox_retryable) {
                     return Err(OutboxError::NotEditable {
                         id: id.clone(),
                         status: row.status,
                     });
                 }
-                // Confirmed rows keep their lock only if it still matches (the triggers check the applied
-                // approve too); otherwise they need a new approval.
-                let next: String = tx.query_row(
-                    "SELECT CASE WHEN confirm_required = 0 THEN 'queued_unsent'
-                                 WHEN approved_hash = content_hash AND approval_id IS NOT NULL THEN 'approved'
-                                 ELSE 'queued_unsent' END
-                     FROM outbox WHERE id = ?1",
+                match draft_version {
+                    None => {
+                        return Err(OutboxError::Invalid(
+                            "retry must name the draft version it was shown".into(),
+                        ));
+                    }
+                    Some(v) if v != row.draft_version => {
+                        return Err(OutboxError::StaleVersion {
+                            id: id.clone(),
+                            current: row.draft_version,
+                        });
+                    }
+                    Some(_) => {}
+                }
+                if status == Some(OutboxStatus::Unknown) && !confirm_maybe_sent {
+                    return Err(OutboxError::Invalid(
+                        "this message may already have been sent; retry needs confirm_maybe_sent after checking"
+                            .into(),
+                    ));
+                }
+                // Same conditions as migration 3's lock trigger, checked here to refuse with a reason.
+                let (confirm, approved): (bool, bool) = tx.query_row(
+                    "SELECT o.confirm_required,
+                            o.approved_hash = o.content_hash AND EXISTS(
+                                SELECT 1 FROM approvals a
+                                WHERE a.id = o.approval_id AND a.kind = 'send' AND a.outbox_id = o.id
+                                  AND a.status = 'approved' AND a.draft_version = o.draft_version)
+                     FROM outbox o WHERE o.id = ?1",
                     [&id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get::<_, Option<bool>>(1)?.unwrap_or(false))),
                 )?;
+                if confirm && !approved {
+                    return Err(OutboxError::Invalid(
+                        "this version was never approved; edit it to get a new card".into(),
+                    ));
+                }
+                let next = if confirm {
+                    OutboxStatus::Approved
+                } else {
+                    OutboxStatus::QueuedUnsent
+                };
                 tx.execute(
                     "UPDATE outbox SET status = ?2, attempts = 0, auth_waits = 0, next_try_at = NULL,
                             error_json = NULL, send_by = NULL, retries = retries + 1, updated_at = ?3
                      WHERE id = ?1",
-                    params![id, next, tx.now()],
+                    params![id, tag(&next), tx.now()],
                 )?;
-                Ok(parse_tag(&next).unwrap_or(OutboxStatus::QueuedUnsent))
+                Ok(next)
             })
             .await
     }
@@ -948,7 +1046,7 @@ pub(crate) fn enqueue_in_tx(
             req.origin_lane,
             req.origin_run,
             id,
-            approval_title(req.identity, &target_display),
+            approval_title(req.identity, req.channel, &target_display),
             approval_detail(&req.meta, reply.as_ref(), &req.body),
             serde_json::to_string(&send_options())?,
             req.send_by,

@@ -22,7 +22,9 @@ use crate::feishu::event::{CardActionTrigger, EventHandler, EventHeader, FeishuE
 use crate::feishu::message::IncomingMessage;
 use crate::feishu::openapi::{BoxFut, MessageHistory};
 use crate::feishu::redact::Redactor;
-use crate::lane::{InputKind, InputPayload, LaneError, LaneEvent, ensure_main_lane, post_in_tx};
+use crate::lane::{
+    GROUP_SOURCE, InputKind, InputPayload, LaneError, LaneEvent, ensure_main_lane, post_in_tx,
+};
 use crate::store::{Store, StoreError, WriteTx, now_ms};
 use ut_protocol::api::types::{LaneId, Origin, OriginKind};
 
@@ -81,6 +83,10 @@ impl CardActionSink for NoopCardSink {
 pub struct IngestConfig {
     /// Owner's `open_id` under this app. `None`: nothing routes to a lane, everything is triage-only.
     pub owner_open_id: Option<String>,
+    /// The owner↔bot DM's `chat_id`, when known. Set: only that chat reaches the main lane. `None`: any
+    /// `p2p` chat the owner writes in does — under the bot's own event stream the only p2p chats are its
+    /// own, but a history import under another identity would not be.
+    pub owner_dm_chat: Option<String>,
     pub main_lane: String,
 }
 
@@ -88,6 +94,7 @@ impl Default for IngestConfig {
     fn default() -> Self {
         Self {
             owner_open_id: None,
+            owner_dm_chat: None,
             main_lane: MAIN_LANE.to_owned(),
         }
     }
@@ -162,6 +169,35 @@ fn known_chat_type(conn: &rusqlite::Connection, chat_id: &str) -> rusqlite::Resu
     .optional()
 }
 
+/// Where a stored message goes: the lane (if any) and the `inputs.source` it is posted under.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Route {
+    /// `Some` only for the owner's own words in the owner↔bot DM (posted as `kind = user`).
+    pub lane: Option<String>,
+    /// [`SURFACE`] for a p2p chat; [`GROUP_SOURCE`] for groups and for a chat type nobody knows (the
+    /// narrow side: the lane module refuses group input anywhere but a group mirror).
+    pub source: &'static str,
+}
+
+/// The one place `chat_type` + chat + sender decide routing (#361 review). The owner talking in someone
+/// else's DM, a group or an unknown chat is triage material, never `kind = user` on the main lane: that
+/// lane's runs read all of `self/`.
+pub(crate) fn route(
+    cfg: &IngestConfig,
+    chat_type: Option<&str>,
+    chat_id: &str,
+    sender_kind: &str,
+) -> Route {
+    let p2p = chat_type == Some("p2p");
+    let owner_dm = p2p
+        && sender_kind == "owner"
+        && cfg.owner_dm_chat.as_deref().is_none_or(|dm| dm == chat_id);
+    Route {
+        lane: owner_dm.then(|| cfg.main_lane.clone()),
+        source: if p2p { SURFACE } else { GROUP_SOURCE },
+    }
+}
+
 fn store_message(
     tx: &WriteTx<'_>,
     cfg: &IngestConfig,
@@ -184,7 +220,8 @@ fn store_message(
         None => known_chat_type(tx, &msg.chat_id)?,
     };
     let kind = sender_kind(tx, cfg, msg)?;
-    let to_lane = kind == "owner" && chat_type.as_deref() == Some("p2p");
+    let route = route(cfg, chat_type.as_deref(), &msg.chat_id, kind);
+    let to_lane = route.lane.is_some();
     // Bot's own messages and owner DMs (handled by the agent) are not triage material.
     let triage = if kind == "bot" || to_lane {
         "skipped"
@@ -233,7 +270,7 @@ fn store_message(
     .execute(params![msg.chat_id, msg.create_time_ms, msg.message_id, now])?;
 
     let mut lane = None;
-    if to_lane {
+    if let Some(target) = route.lane {
         // The main lane is created on demand so the message is never lost to a missing lane row.
         if cfg.main_lane == MAIN_LANE {
             ensure_main_lane(tx)?;
@@ -242,9 +279,9 @@ fn store_message(
         // conventions). Keyed on the message row, so ids stay in `_ref` columns and re-delivery cannot
         // add a second input.
         let ev = LaneEvent {
-            lane: LaneId(cfg.main_lane.clone()),
+            lane: LaneId(target.clone()),
             kind: InputKind::User,
-            source: SURFACE.to_owned(),
+            source: route.source.to_owned(),
             source_msg_id: format!("msg:{row}"),
             origin: Origin {
                 kind: OriginKind::Owner,
@@ -259,7 +296,7 @@ fn store_message(
             not_before: None,
         };
         match post_in_tx(tx, &ev) {
-            Ok(p) if !p.duplicate => lane = Some(cfg.main_lane.clone()),
+            Ok(p) if !p.duplicate => lane = Some(target),
             Ok(_) => {}
             // A configured lane that does not exist must not fail storing the message itself.
             Err(LaneError::UnknownLane(l)) => {

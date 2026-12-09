@@ -332,10 +332,14 @@ pub enum Command {
     /// 允许手动重试的状态由 [`policy::outbox_retryable`] 唯一定义（`failed | expired | awaiting_auth | unknown`；
     /// `unknown` 绝不自动重发，仅允许用户核实卡片上「可能已发出」提示后手动重试）。
     /// 客户端必须携带当前确认过的 `draft_version`；旧客户端不带（`None`）时主侧按拒绝处理。
+    /// 要确认的行只有当前版已获批才能重试（没批的过期行先改稿，开新卡）；`unknown` 的重试必须带
+    /// `confirm_maybe_sent = true`（本人核实过「可能已发出」），缺省 `false` 时主侧拒绝。
     OutboxRetry {
         outbox: OutboxId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         draft_version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirm_maybe_sent: Option<bool>,
     },
     /// 把一个目录加成项目；目录在哪台节点上由 `node` 指。
     ProjectAdd {

@@ -530,7 +530,7 @@ fn claim_in_tx(
                 target_ref: row.target_ref,
                 meta: serde_json::from_str(&row.meta)?,
                 body: row.body,
-                idem_key: channel_idem_key(&row.idem),
+                idem_key: channel_idem_key(&row.idem, row.version),
             },
             origin_lane: row.lane,
             target_display: row.display,

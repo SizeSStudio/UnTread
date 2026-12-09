@@ -1,20 +1,25 @@
-//! The MCP layer's view of the outbox (`untread.send`, #357 `mcp/outbox.rs`).
+//! The MCP layer's view of the outbox (`untread.send`, #357 `mcp/outbox.rs` at `5e6e55b`).
 //!
 //! #357 is not merged yet, so the trait and its request/result types are mirrored here with the same
-//! signatures; whichever lands second replaces its copy with a re-export of the other (merge order is the
-//! integrator's call). [`Outbox`] implements it for real: synchronous, inside the caller's transaction.
+//! signatures (its `StubOutboxPort` stays in #357); whichever lands second replaces its copy with a
+//! re-export of the other. [`Outbox`] implements it for real: synchronous, inside the caller's
+//! transaction.
 //!
-//! Differences from the stub that matter for 底线 1:
-//! - `target_display` in the request is ignored: the outbox looks the name up from `target_ref` and locks
-//!   it into the hash, so an injected agent cannot make the card say one group while the row targets
-//!   another.
-//! - The caller's `idem_key` is kept as the row's key (a retried MCP call finds its row); the key handed
-//!   to the channel is shortened to ≤ 50 characters by [`super::channel_idem_key`] at send time.
-//! - The caller counts the run's side effect (`note_side_effect`) before `enqueue_tx`; the outbox refuses
-//!   a run that is not active rather than counting twice.
+//! Division of work (※ round 2/3): MCP hands over only "target + body + idempotency key (≤ 50 chars)"
+//! plus the confirmation rule it derived from `ut-project.yaml`. Everything else happens here, once:
+//! - an [`OutboxTarget::Name`] is resolved to an internal id from the hub's own tables (refused when it
+//!   matches nothing or more than one), and the card's display name is looked up from the resolved id
+//!   and locked into the hash, so an injected agent cannot make the card say one group while the row
+//!   targets another;
+//! - `meta.reply_to` is checked against the resolved target;
+//! - the run's side effect is counted (`note_side_effect`) in the same transaction, and a run that is no
+//!   longer active gets [`OutboxPortError::RunNotActive`];
+//! - the caller's `idem_key` is kept as the row's key (a retried MCP call finds its row); the key handed
+//!   to the channel is derived from it per draft version by [`super::channel_idem_key`].
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use ut_protocol::api::policy::outbox_preimage;
 use ut_protocol::api::types::Origin;
 use ut_protocol::api::types::{
@@ -22,14 +27,22 @@ use ut_protocol::api::types::{
 };
 use ut_protocol::api::views::{ChannelKind, Identity, OutboxMeta, OutboxStatus};
 
-use super::{Outbox, OutboxError, SendRequest, enqueue_in_tx, parse_tag};
+use super::{Outbox, OutboxError, SendRequest, enqueue_in_tx, names_kind, parse_tag, refs_named};
+use crate::lane::note_side_effect;
 use crate::store::{StoreError, WriteTx};
+
+/// `lark-cli --idempotency-key` accepts at most 50 characters; the key is cut on the hub side so
+/// every outbox implementation can pass it through unchanged.
+pub const IDEM_KEY_MAX_CHARS: usize = 50;
 
 /// Errors returned by [`OutboxPort`].
 #[derive(Debug, thiserror::Error)]
 pub enum OutboxPortError {
     #[error("invalid outbox request: {0}")]
     Invalid(String),
+    /// `note_side_effect` found the run no longer `starting`/`running`.
+    #[error("run is no longer active; nothing was queued")]
+    RunNotActive,
     #[error("outbox unavailable: {0}")]
     Unavailable(String),
     #[error("store: {0}")]
@@ -46,12 +59,41 @@ impl From<OutboxError> for OutboxPortError {
     fn from(e: OutboxError) -> Self {
         match e {
             OutboxError::Store(s) => Self::Store(s),
+            OutboxError::RunNotActive(_) => Self::RunNotActive,
             other => Self::Invalid(other.to_string()),
         }
     }
 }
 
-/// Request handed from `untread.send` to the outbox.
+/// Where `untread.send` wants the message to go.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum OutboxTarget {
+    /// Internal ref fixed by `ut-project.yaml` (a bound chat / person, the registered email
+    /// recipients, or a `<repo>#<n>` item of a registered source). The outbox still looks up the
+    /// display name itself.
+    Ref(String),
+    /// A name the agent gave for an unregistered target. The outbox resolves it to an internal id
+    /// (refusing when it cannot); MCP never stores it as `target_ref`.
+    Name(String),
+}
+
+impl OutboxTarget {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Ref(s) | Self::Name(s) => s,
+        }
+    }
+
+    fn tag(&self) -> &'static str {
+        match self {
+            Self::Ref(_) => "ref",
+            Self::Name(_) => "name",
+        }
+    }
+}
+
+/// Request handed from `untread.send` to the hub's outbox subsystem.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnqueueOutboxRequest {
     pub project_id: Option<ProjectId>,
@@ -61,29 +103,37 @@ pub struct EnqueueOutboxRequest {
     pub origin_label: String,
     pub outbound_id: Option<OutboundId>,
     pub channel: ChannelKind,
-    pub target_ref: String,
-    /// Ignored by [`Outbox`]: the outbox looks the display name up itself (底线 1, #364 review).
-    pub target_display: String,
+    pub target: OutboxTarget,
     pub identity: Identity,
-    /// Forced `true` whenever `identity == Identity::Owner` (baseline 1).
+    /// Forced `true` whenever `identity == Identity::Owner` (baseline 1), the target is not
+    /// registered in `ut-project.yaml` (※ review #11), a relaxation there is not owner-confirmed yet
+    /// (※ N2), or a non-`Full` run sends through another project's outbound (※ N5).
     pub confirm_required: bool,
     pub body: String,
+    /// `reply_to` is passed through; the outbox checks it belongs to the resolved target.
     pub meta: OutboxMeta,
     pub send_by: Option<TsMs>,
-    /// Written to `outbox.idem_key`: one MCP call → one row.
+    /// Written to `outbox.idem_key` and used as the channel-side key: one MCP call → one row.
+    /// At most [`IDEM_KEY_MAX_CHARS`].
     pub idem_key: String,
 }
 
 impl EnqueueOutboxRequest {
-    /// Baseline invariants before calling an outbox implementation.
+    /// Validates baseline invariants before calling an outbox implementation:
+    /// - Body and target must be non-empty; the idempotency key fits the channel's limit.
+    /// - `Identity::Owner` MUST require confirmation (baseline 1).
+    /// - `Identity::Bot` cannot send email (README Q13).
     pub fn validate(&self) -> Result<(), OutboxPortError> {
         if self.body.trim().is_empty() {
             return Err(OutboxPortError::Invalid("body cannot be empty".into()));
         }
-        if self.target_ref.trim().is_empty() {
-            return Err(OutboxPortError::Invalid(
-                "target_ref cannot be empty".into(),
-            ));
+        if self.target.as_str().trim().is_empty() {
+            return Err(OutboxPortError::Invalid("target cannot be empty".into()));
+        }
+        if self.idem_key.is_empty() || self.idem_key.chars().count() > IDEM_KEY_MAX_CHARS {
+            return Err(OutboxPortError::Invalid(format!(
+                "idem_key must be 1..={IDEM_KEY_MAX_CHARS} characters"
+            )));
         }
         if self.identity == Identity::Owner && !self.confirm_required {
             return Err(OutboxPortError::Invalid(
@@ -98,33 +148,42 @@ impl EnqueueOutboxRequest {
         Ok(())
     }
 
-    /// Fingerprint of what was asked (v1 preimage, no display name): the MCP layer folds it into its
-    /// idempotency key. The stored `outbox.content_hash` is the v2 hash with the looked-up name.
-    pub fn content_hash(&self) -> String {
-        use sha2::{Digest, Sha256};
-        hex::encode(Sha256::digest(outbox_preimage(
-            self.identity,
-            self.channel,
-            &self.target_ref,
-            &self.meta,
-            &self.body,
-        )))
+    /// Bytes the MCP idempotency key is derived from: everything the agent asked for, before the
+    /// outbox resolves anything (the resolved `content_hash` is the outbox's business).
+    pub fn request_preimage(&self) -> Vec<u8> {
+        let target = format!("{}:{}", self.target.tag(), self.target.as_str());
+        outbox_preimage(self.identity, self.channel, &target, &self.meta, &self.body)
     }
 }
 
-/// Immediate acknowledgement returned by `untread.send`; `status` is always `queued_unsent`.
+/// Shortens an arbitrary key to `<prefix><hex>` of at most [`IDEM_KEY_MAX_CHARS`] characters by
+/// hashing it (the raw key may be arbitrarily long and is not needed once hashed).
+pub fn short_idem_key(prefix: &str, raw: &[u8]) -> String {
+    let hex = hex::encode(Sha256::digest(raw));
+    let room = IDEM_KEY_MAX_CHARS
+        .saturating_sub(prefix.chars().count())
+        .min(40);
+    format!("{prefix}{}", &hex[..room])
+}
+
+/// Immediate acknowledgement returned by `untread.send` (12 §3.3).
+/// `status` is always [`OutboxStatus::QueuedUnsent`] — the message has NOT been sent yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnqueueOutboxResult {
     pub outbox_id: OutboxId,
     pub status: OutboxStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_id: Option<ApprovalId>,
+    /// From [`Outbox`]: the stored `outbox.content_hash`, i.e. the v2 hash (`outbox_preimage_v2`, the
+    /// looked-up display name included), the same value the approval locks.
     pub content_hash: String,
     pub confirm_required: bool,
 }
 
-/// Boundary trait the MCP layer calls. Both methods run inside the caller's `BEGIN IMMEDIATE`
-/// transaction and do no I/O other than SQLite; an `Err` rolls back everything the caller did.
+/// Boundary trait implemented by `src/outbox/` (and `StubOutboxPort` in #357's tests/bootstrap).
+///
+/// Both methods run inside the caller's `BEGIN IMMEDIATE` transaction and must not do I/O other
+/// than SQLite; an `Err` from either rolls back everything the caller did in that transaction.
 pub trait OutboxPort: Send + Sync + 'static {
     /// The row already queued under `idem_key`, if any (a retried MCP call).
     fn find_tx(
@@ -134,11 +193,42 @@ pub trait OutboxPort: Send + Sync + 'static {
     ) -> Result<Option<EnqueueOutboxResult>, OutboxPortError>;
 
     /// Inserts a new `queued_unsent` row (and its approval card when confirmation is required).
+    ///
+    /// The implementation, in this transaction and exactly once:
+    /// - resolves [`OutboxTarget::Name`] to an internal id and looks up the display name for the
+    ///   card from its own tables (refusing when it cannot);
+    /// - checks `meta.reply_to` belongs to the resolved target;
+    /// - calls `note_side_effect(req.origin_run)` and returns [`OutboxPortError::RunNotActive`]
+    ///   when it reports `false`;
+    /// - keeps `req.idem_key` as the row's (and the channel's) idempotency key.
     fn enqueue_tx(
         &self,
         tx: &WriteTx<'_>,
         req: EnqueueOutboxRequest,
     ) -> Result<EnqueueOutboxResult, OutboxPortError>;
+}
+
+/// [`OutboxTarget`] → internal id. A name is looked up in the name cache and project bindings of the
+/// channel's kind and must match exactly one id; channels without names (email, comments) use the
+/// string itself, which reads the same to the owner as on the wire.
+fn resolve_target(
+    tx: &WriteTx<'_>,
+    channel: ChannelKind,
+    target: &OutboxTarget,
+) -> Result<String, OutboxPortError> {
+    let (OutboxTarget::Name(name), Some(kind)) = (target, names_kind(channel)) else {
+        return Ok(target.as_str().trim().to_owned());
+    };
+    let name = name.trim();
+    match refs_named(tx, kind, name)?.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(OutboxPortError::Invalid(format!(
+            "cannot resolve `{name}` to a known {kind}"
+        ))),
+        _ => Err(OutboxPortError::Invalid(format!(
+            "`{name}` names several {kind}s; register it in ut-project.yaml"
+        ))),
+    }
 }
 
 impl OutboxPort for Outbox {
@@ -181,22 +271,12 @@ impl OutboxPort for Outbox {
         tx: &WriteTx<'_>,
         mut req: EnqueueOutboxRequest,
     ) -> Result<EnqueueOutboxResult, OutboxPortError> {
+        // Baseline 1: owner-identity sends always require approval regardless of caller flags.
         if req.identity == Identity::Owner {
             req.confirm_required = true;
         }
         req.validate()?;
-        // The caller counted the side effect; still refuse a run nobody is tracking any more.
-        let active = tx
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM runs WHERE id = ?1 AND status IN ('starting', 'running'))",
-            )?
-            .query_row([&req.origin_run.0], |r| r.get::<_, bool>(0))?;
-        if !active {
-            return Err(OutboxPortError::Invalid(format!(
-                "run {} is no longer active; nothing was queued",
-                req.origin_run.0
-            )));
-        }
+        let target_ref = resolve_target(tx, req.channel, &req.target)?;
         let send = SendRequest {
             origin_lane: req.origin_lane.0.clone(),
             origin_run: Some(req.origin_run.0.clone()),
@@ -207,15 +287,19 @@ impl OutboxPort for Outbox {
             project_id: req.project_id.as_ref().map(|p| p.0.clone()),
             outbound_id: req.outbound_id.as_ref().map(|o| o.0.clone()),
             channel: req.channel,
-            target_ref: req.target_ref.clone(),
+            target_ref,
             identity: req.identity,
             confirm: req.confirm_required,
             body: req.body.clone(),
             meta: req.meta.clone(),
             send_by: req.send_by,
         };
-        let idem = (!req.idem_key.is_empty()).then_some(req.idem_key.as_str());
-        let rec = enqueue_in_tx(tx, &send, idem)?;
+        // Counted here, once (#357 no longer counts in `server.rs`); `Outbox::enqueue` counts on its
+        // own path. Any later refusal rolls the count back with the caller's transaction.
+        if !note_side_effect(tx, &req.origin_run).map_err(OutboxError::from)? {
+            return Err(OutboxPortError::RunNotActive);
+        }
+        let rec = enqueue_in_tx(tx, &send, Some(req.idem_key.as_str()))?;
         let content_hash: String = tx.query_row(
             "SELECT content_hash FROM outbox WHERE id = ?1",
             [&rec.outbox_id],

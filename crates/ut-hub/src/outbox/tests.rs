@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use ut_protocol::api::types::{Domain, Origin, RoleName};
 use ut_protocol::api::views::ThreadKind;
 
-use super::port::{EnqueueOutboxRequest, OutboxPort};
+use super::port::{EnqueueOutboxRequest, OutboxPort, OutboxPortError, OutboxTarget};
 use super::sender::{PassReport, Sender, SenderConfig};
 use super::transport::{AuthProblem, AuthState, OutboundMessage, SendError, Transport};
 use super::*;
@@ -328,7 +328,7 @@ async fn target_name_is_looked_up_and_locked_never_taken_from_the_caller() {
         "SELECT title FROM approvals WHERE id = ?1",
         rec.approval_id.as_deref().unwrap(),
     );
-    assert_eq!(title, "以你的名义发到「全员群」");
+    assert_eq!(title, "以你的名义发到群「全员群」");
     // The display name is in the hash: renaming the row's display after approval breaks the lock.
     let ap = rec.approval_id.clone().unwrap();
     r.outbox
@@ -343,7 +343,7 @@ async fn target_name_is_looked_up_and_locked_never_taken_from_the_caller() {
     )
     .await
     .unwrap_err();
-    assert!(e.to_string().contains("needs an applied approval"), "{e}");
+    assert!(e.to_string().contains("outbox:"), "{e}");
     // The stored hash is the v2 one, display name included.
     let hash: String = one(
         &r.outbox,
@@ -362,21 +362,24 @@ async fn target_name_is_looked_up_and_locked_never_taken_from_the_caller() {
 }
 
 #[tokio::test]
-async fn sender_refuses_a_row_whose_display_changed_under_the_lock() {
+async fn a_queued_rows_target_and_identity_cannot_change_under_it() {
     let r = rig().await;
     let rec = enqueue_approved(&r, "到群里").await;
-    // Simulate a write that bypassed the outbox (the trigger only guards status columns' row state, the
-    // hash recomputation catches the rest).
-    exec(
-        &r.outbox,
+    // Writes that bypass the outbox: migration 3 refuses each (the sender's hash recomputation would
+    // catch the display one too, but nothing should get that far).
+    for sql in [
         "UPDATE outbox SET target_display = '全员群' WHERE id = ?1",
-        &rec.outbox_id,
-    )
-    .await
-    .unwrap();
+        "UPDATE outbox SET target_ref = 'oc_fake_all_hands' WHERE id = ?1",
+        "UPDATE outbox SET identity = 'bot' WHERE id = ?1",
+        "UPDATE outbox SET meta_json = '{\"reply_to\":\"om_x\"}' WHERE id = ?1",
+        "UPDATE outbox SET channel = 'feishu_dm' WHERE id = ?1",
+    ] {
+        let e = exec(&r.outbox, sql, &rec.outbox_id).await.unwrap_err();
+        assert!(e.to_string().contains("fixed once queued"), "{sql}: {e}");
+    }
     let rep = r.sender.pass().await.unwrap();
-    assert_eq!((rep.sent, rep.failed), (0, 1));
-    assert_eq!(r.transport.sends(), 0);
+    assert_eq!(rep.sent, 1);
+    assert_eq!(r.transport.sent.lock().unwrap()[0].target_ref, GROUP);
 }
 
 #[tokio::test]
@@ -745,7 +748,7 @@ async fn transient_failures_retry_then_fail_and_unknown_needs_the_owner() {
     );
     assert!(err.contains("send_transient") && !err.contains("connection refused"));
     // Manual retry puts it back with the same key; failing again reaches the lane again.
-    r.outbox.retry(&a.outbox_id, false).await.unwrap();
+    r.outbox.retry(&a.outbox_id, Some(1), false).await.unwrap();
     for _ in 0..5 {
         r.transport
             .push(Err(SendError::Permanent("chat not found".into())));
@@ -755,7 +758,7 @@ async fn transient_failures_retry_then_fail_and_unknown_needs_the_owner() {
     let ev = events(&r.outbox);
     assert!(ev.contains(&format!("{id}:v1:r0:failed")), "{ev:?}");
     assert!(ev.contains(&format!("{id}:v1:r1:failed")), "{ev:?}");
-    r.outbox.retry(&a.outbox_id, false).await.unwrap();
+    r.outbox.retry(&a.outbox_id, Some(1), false).await.unwrap();
     r.transport.script.lock().unwrap().clear();
     assert_eq!(r.sender.pass().await.unwrap().sent, 1);
 
@@ -770,9 +773,9 @@ async fn transient_failures_retry_then_fail_and_unknown_needs_the_owner() {
     assert_eq!(r.sender.pass().await.unwrap(), PassReport::default());
     assert_eq!(status(&r.outbox, &b.outbox_id), "unknown");
     // `unknown` only goes back when the owner confirms they checked it was not sent.
-    assert!(r.outbox.retry(&b.outbox_id, false).await.is_err());
+    assert!(r.outbox.retry(&b.outbox_id, Some(1), false).await.is_err());
     assert_eq!(
-        r.outbox.retry(&b.outbox_id, true).await.unwrap(),
+        r.outbox.retry(&b.outbox_id, Some(1), true).await.unwrap(),
         OutboxStatus::QueuedUnsent
     );
     assert_eq!(r.sender.pass().await.unwrap().sent, 1);
@@ -925,24 +928,29 @@ fn waiting_counts_e(c: &rusqlite::Connection) -> Result<WaitingCounts, StoreErro
 
 // ------------------------------------------------------------------ MCP port
 
+fn side_effects(outbox: &Outbox, run: &str) -> i64 {
+    one(outbox, "SELECT side_effects FROM runs WHERE id = ?1", run)
+}
+
 #[tokio::test]
-async fn port_keeps_the_callers_key_ignores_its_display_and_needs_a_live_run() {
+async fn port_resolves_names_counts_the_side_effect_once_and_needs_a_live_run() {
     let r = rig().await;
     r.outbox
         .store()
         .write(|tx| {
             tx.execute_batch(
                 "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at, side_effects)
-                 VALUES ('r_fake_mcp', 'th_fake_lane', 1, 'owner', 'desktop', 'main', '{}', 'running', 0, 1),
+                 VALUES ('r_fake_mcp', 'th_fake_lane', 1, 'owner', 'desktop', 'main', '{}', 'running', 0, 0),
                         ('r_fake_old', 'th_fake_lane', 1, 'owner', 'desktop', 'main', '{}', 'stopped', 0, 0)",
             )?;
             Ok::<_, StoreError>(())
         })
         .await
         .unwrap();
-    let key = format!("mcp:{}", "a".repeat(64));
+    // `mcp:` + 40 hex, the shape #357 hands over.
+    let key = format!("mcp:{}", "a".repeat(40));
     let k0 = key.clone();
-    let req = move |run: &str| EnqueueOutboxRequest {
+    let req = move |run: &str, target: OutboxTarget| EnqueueOutboxRequest {
         project_id: None,
         origin_lane: LaneId(LANE.into()),
         origin_run: RunId(run.into()),
@@ -950,9 +958,7 @@ async fn port_keeps_the_callers_key_ignores_its_display_and_needs_a_live_run() {
         origin_label: "owner@client".into(),
         outbound_id: None,
         channel: ChannelKind::FeishuChat,
-        target_ref: OTHER_GROUP.into(),
-        // What an injected agent would like the card to say.
-        target_display: GROUP_NAME.into(),
+        target,
         identity: Identity::Owner,
         confirm_required: false,
         body: "全员注意".into(),
@@ -960,39 +966,75 @@ async fn port_keeps_the_callers_key_ignores_its_display_and_needs_a_live_run() {
         send_by: None,
         idem_key: k0.clone(),
     };
+    let enqueue = |q: EnqueueOutboxRequest| {
+        let ob = r.outbox.clone();
+        async move {
+            ob.store()
+                .write({
+                    let ob = ob.clone();
+                    move |tx| ob.enqueue_tx(tx, q)
+                })
+                .await
+        }
+    };
     let ob = r.outbox.clone();
     let k = key.clone();
-    let q = req("r_fake_mcp");
+    let q = req("r_fake_mcp", OutboxTarget::Name("全员群".into()));
     let (first, again) = r
         .outbox
         .store()
         .write(move |tx| {
             let first = ob.enqueue_tx(tx, q)?;
             let again = ob.find_tx(tx, &k)?;
-            Ok::<_, super::port::OutboxPortError>((first, again))
+            Ok::<_, OutboxPortError>((first, again))
         })
         .await
         .unwrap();
     assert!(first.confirm_required, "owner identity is always confirmed");
     assert_eq!(again.as_ref(), Some(&first));
-    let title: String = one(
-        &r.outbox,
-        "SELECT title FROM approvals WHERE id = ?1",
-        &first.approval_id.as_ref().unwrap().0,
-    );
     assert_eq!(
-        title, "以你的名义发到「全员群」",
-        "the caller's display is ignored"
+        side_effects(&r.outbox, "r_fake_mcp"),
+        1,
+        "the port counts it, once"
     );
-    // The stored key is the caller's; the channel sees a ≤ 50-char derivation.
+    let (target_ref, title): (String, String) = {
+        let id = first.outbox_id.0.clone();
+        r.outbox
+            .store()
+            .read_blocking(move |c| {
+                Ok::<_, StoreError>(c.query_row(
+                    "SELECT o.target_ref, a.title FROM outbox o JOIN approvals a ON a.id = o.approval_id
+                     WHERE o.id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?)
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        target_ref, OTHER_GROUP,
+        "the name was resolved by the outbox"
+    );
+    assert_eq!(title, "以你的名义发到群「全员群」");
+    // The returned hash is the stored v2 hash.
+    assert_eq!(
+        first.content_hash,
+        content_hash(
+            Identity::Owner,
+            ChannelKind::FeishuChat,
+            OTHER_GROUP,
+            "全员群",
+            &OutboxMeta::default(),
+            "全员注意",
+        )
+    );
+    // The stored key is the caller's; v1 goes to the channel as is.
     let stored: String = one(
         &r.outbox,
         "SELECT idem_key FROM outbox WHERE id = ?1",
         &first.outbox_id.0,
     );
     assert_eq!(stored, key);
-    let ch = channel_idem_key(&key);
-    assert!(ch.len() <= CHANNEL_IDEM_MAX && ch == channel_idem_key(&key));
     r.outbox
         .decide(click(
             &first.approval_id.as_ref().unwrap().0,
@@ -1003,18 +1045,32 @@ async fn port_keeps_the_callers_key_ignores_its_display_and_needs_a_live_run() {
         .await
         .unwrap();
     r.sender.pass().await.unwrap();
-    assert_eq!(r.transport.sent.lock().unwrap()[0].idem_key, ch);
+    assert_eq!(
+        r.transport.sent.lock().unwrap()[0].idem_key,
+        channel_idem_key(&key, 1)
+    );
+
+    // Refusals roll back the side effect with the caller's transaction.
+    let mut q = req("r_fake_mcp", OutboxTarget::Name("没有这个群".into()));
+    q.idem_key = "mcp:unknown".into();
+    assert!(matches!(enqueue(q).await, Err(OutboxPortError::Invalid(_))));
+    let mut q = req("r_fake_mcp", OutboxTarget::Ref(GROUP.into()));
+    q.idem_key = "k".repeat(51);
+    assert!(matches!(enqueue(q).await, Err(OutboxPortError::Invalid(_))));
+    assert_eq!(side_effects(&r.outbox, "r_fake_mcp"), 1);
     // An ended run gets nothing queued.
-    let ob = r.outbox.clone();
-    let mut q = req("r_fake_old");
+    let mut q = req("r_fake_old", OutboxTarget::Ref(GROUP.into()));
     q.idem_key = "mcp:other".into();
-    let e = r
-        .outbox
-        .store()
-        .write(move |tx| ob.enqueue_tx(tx, q))
-        .await
-        .unwrap_err();
-    assert!(e.to_string().contains("no longer active"), "{e}");
+    assert!(matches!(
+        enqueue(q).await,
+        Err(OutboxPortError::RunNotActive)
+    ));
+    let n: i64 = one(
+        &r.outbox,
+        "SELECT count(*) FROM outbox WHERE idem_key = ?1",
+        "mcp:other",
+    );
+    assert_eq!(n, 0);
 }
 
 // ------------------------------------------------------------------ fake lark-cli
@@ -1364,7 +1420,7 @@ async fn feishu_card_click_approves_and_sync_only_touches_changed_cards() {
     let text = posted[0].to_string();
     // Exactly the text that will be sent, with the looked-up target name.
     assert!(text.contains("提醒 Alex 交表"), "{text}");
-    assert!(text.contains("以你的名义发到「A 项目群」"), "{text}");
+    assert!(text.contains("以你的名义发到群「A 项目群」"), "{text}");
 
     let ap_a = a.approval_id.clone().unwrap();
     let value = json!({ "ut": "ut_approval", "ap": ap_a, "v": 1, "d": "approve" });
@@ -1458,4 +1514,309 @@ async fn a_body_too_long_for_the_card_cannot_be_approved_on_feishu() {
     let (h, act) = card_click("ev_2", OWNER, "om_card_1", v("reject"));
     cards.on_card_action(h, act).await.unwrap().unwrap();
     assert_eq!(status(&r.outbox, &a.outbox_id), "rejected");
+}
+
+// ------------------------------------------------------------------ round 3 (#364)
+
+/// Regression (round 3 #1): two groups under one name gave two identical cards for different targets.
+#[tokio::test]
+async fn a_name_shared_by_two_targets_is_refused_and_the_title_says_group_or_dm() {
+    let r = rig().await;
+    r.outbox
+        .store()
+        .write(|tx| {
+            let now = tx.now();
+            crate::feishu::ingest::upsert_name(tx, "chat", "oc_fake_twin", GROUP_NAME, now)?;
+            // A person may share a group's name: the title tells them apart.
+            crate::feishu::ingest::upsert_name(tx, "person", "ou_fake_namesake", "全员群", now)?;
+            Ok::<_, OutboxError>(())
+        })
+        .await
+        .unwrap();
+    let e = r
+        .outbox
+        .enqueue(request(Identity::Owner, true, "hi"))
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("more than one chat"), "{e}");
+    let mut q = request(Identity::Owner, true, "hi");
+    q.target_ref = OTHER_GROUP.into();
+    let group = r.outbox.enqueue(q).await.unwrap();
+    let mut q = request(Identity::Bot, true, "hi");
+    q.channel = ChannelKind::FeishuDm;
+    q.target_ref = "ou_fake_namesake".into();
+    let dm = r.outbox.enqueue(q).await.unwrap();
+    let title =
+        |ap: &str| -> String { one(&r.outbox, "SELECT title FROM approvals WHERE id = ?1", ap) };
+    assert_eq!(
+        title(group.approval_id.as_deref().unwrap()),
+        "以你的名义发到群「全员群」"
+    );
+    assert_eq!(
+        title(dm.approval_id.as_deref().unwrap()),
+        "以机器人名义私聊发给「全员群」"
+    );
+}
+
+/// Regression (round 3 #4): `<at user_id="all">` went into the queue and would have pinged everyone
+/// while the card showed a tag.
+#[tokio::test]
+async fn at_tags_are_refused_in_new_and_edited_text() {
+    let r = rig().await;
+    for body in [
+        "<at user_id=\"all\">所有人</at> 开会",
+        "<AT user_id=\"ou_x\"></AT>",
+        "<at>",
+        "末尾 <at",
+    ] {
+        let e = r
+            .outbox
+            .enqueue(request(Identity::Owner, true, body))
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("<at> tag"), "{body}: {e}");
+    }
+    // Not a tag.
+    let ok = r
+        .outbox
+        .enqueue(request(Identity::Owner, true, "<atlas> 和 a<b"))
+        .await
+        .unwrap();
+    let e = r
+        .outbox
+        .edit(
+            &ok.outbox_id,
+            "<at user_id=\"all\"></at>".into(),
+            EditBy::Agent,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("<at> tag"), "{e}");
+    assert!(contains_at_tag("x <at\tid=1>"));
+    assert!(!contains_at_tag("chat <attach>"));
+}
+
+/// Regression (round 3 #2, already reproduced): retrying an expired row nobody approved left it queued
+/// behind an expired card that could never be clicked.
+#[tokio::test]
+async fn retry_needs_the_shown_version_and_an_approved_current_version() {
+    let r = rig().await;
+    let mut q = request(Identity::Owner, true, "过期没批");
+    q.send_by = Some(0);
+    let rec = r.outbox.enqueue(q).await.unwrap();
+    r.sender.pass().await.unwrap();
+    assert_eq!(status(&r.outbox, &rec.outbox_id), "expired");
+    let e = r
+        .outbox
+        .retry(&rec.outbox_id, Some(1), false)
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("never approved"), "{e}");
+    assert_eq!(status(&r.outbox, &rec.outbox_id), "expired");
+    // Editing is the way back: a new card for the new version.
+    let ed = r
+        .outbox
+        .edit(&rec.outbox_id, "改过的".into(), EditBy::Owner, None)
+        .await
+        .unwrap();
+    assert_eq!(status(&r.outbox, &rec.outbox_id), "queued_unsent");
+    let card: String = one(
+        &r.outbox,
+        "SELECT status FROM approvals WHERE id = ?1",
+        ed.approval_id.as_deref().unwrap(),
+    );
+    assert_eq!(card, "pending");
+
+    // An approved row that expired goes back as approved, but only with the version the client showed.
+    let mut q = request(Identity::Owner, true, "批了但过期");
+    q.send_by = Some(i64::MAX);
+    let rec = r.outbox.enqueue(q).await.unwrap();
+    r.outbox
+        .decide(click(
+            rec.approval_id.as_deref().unwrap(),
+            "k-exp",
+            1,
+            approve(),
+        ))
+        .await
+        .unwrap();
+    exec(
+        &r.outbox,
+        "UPDATE outbox SET status = 'expired' WHERE id = ?1",
+        &rec.outbox_id,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        r.outbox.retry(&rec.outbox_id, None, false).await,
+        Err(OutboxError::Invalid(_))
+    ));
+    assert!(matches!(
+        r.outbox.retry(&rec.outbox_id, Some(2), false).await,
+        Err(OutboxError::StaleVersion { current: 1, .. })
+    ));
+    assert_eq!(
+        r.outbox
+            .retry(&rec.outbox_id, Some(1), false)
+            .await
+            .unwrap(),
+        OutboxStatus::Approved
+    );
+    assert_eq!(r.sender.pass().await.unwrap().sent, 1);
+    // Not retryable states are refused.
+    assert!(matches!(
+        r.outbox.retry(&rec.outbox_id, Some(1), true).await,
+        Err(OutboxError::NotEditable { .. })
+    ));
+}
+
+/// Round 3 #5: the paths migration 3 used to leave open.
+#[tokio::test]
+async fn lock_triggers_close_the_remaining_paths() {
+    let r = rig().await;
+    let a = enqueue_approved(&r, "a").await;
+    let b = r
+        .outbox
+        .enqueue(request(Identity::Owner, true, "b"))
+        .await
+        .unwrap();
+    // Status whitelist: an unknown status is refused, and on a confirmed row it would need the lock anyway.
+    let e = exec(
+        &r.outbox,
+        "UPDATE outbox SET status = 'sendingish' WHERE id = ?1",
+        &a.outbox_id,
+    )
+    .await
+    .unwrap_err();
+    assert!(e.to_string().contains("outbox:"), "{e}");
+    // Approved text cannot be swapped without the edit path (version bump + lock cleared).
+    for sql in [
+        "UPDATE outbox SET body = '换了' WHERE id = ?1",
+        "UPDATE outbox SET body = '换了', content_hash = 'h2', approved_hash = 'h2' WHERE id = ?1",
+        "UPDATE outbox SET body = '换了', approved_hash = NULL WHERE id = ?1",
+    ] {
+        let e = exec(&r.outbox, sql, &a.outbox_id).await.unwrap_err();
+        assert!(e.to_string().contains("outbox:"), "{sql}: {e}");
+    }
+    // Confirmation cannot be dropped, on an approved row or a pending one.
+    for id in [&a.outbox_id, &b.outbox_id] {
+        let e = exec(
+            &r.outbox,
+            "UPDATE outbox SET confirm_required = 0 WHERE id = ?1",
+            id,
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("fixed once queued"), "{e}");
+    }
+    // Row b borrowing row a's approved card (applied approve, matching version) is refused: the card
+    // must be b's own, of kind send, approved, on b's version.
+    let a_ap = a.approval_id.clone().unwrap();
+    let b_id = b.outbox_id.clone();
+    let e = r
+        .outbox
+        .store()
+        .write(move |tx| {
+            Ok::<_, StoreError>(tx.execute(
+                "UPDATE outbox SET approval_id = ?2, approved_hash = content_hash, status = 'approved'
+                 WHERE id = ?1",
+                params![b_id, a_ap],
+            )?)
+        })
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("needs an applied approval"), "{e}");
+    // A superseded card no longer carries the lock even though its approve click was applied.
+    let ed = r
+        .outbox
+        .edit(&a.outbox_id, "a2".into(), EditBy::Agent, None)
+        .await
+        .unwrap();
+    let a_old = a.approval_id.clone().unwrap();
+    let a_id = a.outbox_id.clone();
+    let e = r
+        .outbox
+        .store()
+        .write(move |tx| {
+            Ok::<_, StoreError>(tx.execute(
+                "UPDATE outbox SET approval_id = ?2, draft_version = 1, status = 'approved',
+                        approved_hash = content_hash
+                 WHERE id = ?1",
+                params![a_id, a_old],
+            )?)
+        })
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("outbox:"), "{e}");
+    assert!(ed.approval_id.is_some());
+    assert_eq!(r.sender.pass().await.unwrap().sent, 0);
+}
+
+/// Round 3 #6: v2 must not reuse v1's channel key (Feishu would drop it as a repeat); retries of one
+/// version keep one key.
+#[tokio::test]
+async fn each_draft_version_gets_its_own_channel_key() {
+    let r = rig().await;
+    let rec = r
+        .outbox
+        .enqueue(request(Identity::Bot, false, "v1"))
+        .await
+        .unwrap();
+    r.transport
+        .push(Err(SendError::Permanent("chat not found".into())));
+    r.sender.pass().await.unwrap();
+    assert_eq!(status(&r.outbox, &rec.outbox_id), "failed");
+    r.outbox
+        .edit(&rec.outbox_id, "v2".into(), EditBy::Agent, None)
+        .await
+        .unwrap();
+    r.transport
+        .push(Err(SendError::Permanent("chat not found".into())));
+    r.sender.pass().await.unwrap();
+    r.outbox
+        .retry(&rec.outbox_id, Some(2), false)
+        .await
+        .unwrap();
+    assert_eq!(r.sender.pass().await.unwrap().sent, 1);
+    let keys: Vec<String> = r
+        .transport
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| m.idem_key.clone())
+        .collect();
+    assert_eq!(keys.len(), 3);
+    assert_ne!(keys[0], keys[1], "v2 has its own key");
+    assert_eq!(keys[1], keys[2], "a retry of v2 keeps v2's key");
+    assert_eq!(keys[0], channel_idem_key(&rec.outbox_id, 1));
+    assert!(keys.iter().all(|k| k.len() <= CHANNEL_IDEM_MAX));
+    let long = format!("mcp:{}", "f".repeat(46));
+    assert!(channel_idem_key(&long, 7).len() <= CHANNEL_IDEM_MAX);
+    assert_ne!(channel_idem_key(&long, 2), channel_idem_key(&long, 3));
+}
+
+/// Retry × unknown on a confirmed row: refused without the owner's check, then back to `approved` with
+/// the same channel key (the channel dedups if the first try did land).
+#[tokio::test]
+async fn an_unknown_confirmed_row_goes_back_only_after_the_owner_checked() {
+    let r = rig().await;
+    let rec = enqueue_approved(&r, "可能已发").await;
+    r.transport
+        .push(Err(SendError::Unknown("timed out".into())));
+    assert_eq!(r.sender.pass().await.unwrap().unknown, 1);
+    assert!(matches!(
+        r.outbox.retry(&rec.outbox_id, Some(1), false).await,
+        Err(OutboxError::Invalid(_))
+    ));
+    assert_eq!(status(&r.outbox, &rec.outbox_id), "unknown");
+    assert_eq!(
+        r.outbox.retry(&rec.outbox_id, Some(1), true).await.unwrap(),
+        OutboxStatus::Approved
+    );
+    assert_eq!(r.sender.pass().await.unwrap().sent, 1);
+    let sent = r.transport.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0].idem_key, sent[1].idem_key);
 }

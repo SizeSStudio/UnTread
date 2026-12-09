@@ -349,8 +349,8 @@ fn version_one_database_gets_appended_migrations() {
 const FROZEN_SECTIONS: [&str; 3] = [
     "6d1a88a9bcf011c1e48b65ab59eec6d479cb1763dd28962b527a4f6385d99049",
     "e24a91eb9be873c88232bb3a8533c73cffdff4d6e165b3e77791a1bc269ca3ad",
-    // 3: outbox lock triggers + outbox.retries (#364).
-    "1b02f877545d837260ee378161ff48e77068b8b4435311667efcff3c180ec8e3",
+    // 3: outbox status/lock/fixed-column triggers + outbox.retries (#364, round 3).
+    "2e9926e34751a44000cce81f8dfb2efda91c7290b43dc17088ff226f98c756c6",
 ];
 
 fn section_hash(sql: &str) -> String {

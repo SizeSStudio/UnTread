@@ -423,3 +423,98 @@ async fn startup_backfill_starts_at_each_cursor_capped_by_lookback() {
     assert_eq!(calls[GROUP], (now - 60_000 - 30_000) / 1000);
     assert_eq!(calls[DM], (now - 24 * 3600 * 1000) / 1000);
 }
+
+/// Round 3 #7: `chat_type` + chat + sender decide routing in one place; only the owner↔bot DM reaches
+/// the main lane as `kind = user`.
+#[test]
+fn route_sends_only_the_owner_bot_dm_to_the_main_lane() {
+    let cfg = IngestConfig {
+        owner_open_id: Some(OWNER.into()),
+        ..IngestConfig::default()
+    };
+    let main = Some(MAIN_LANE.to_owned());
+    assert_eq!(
+        route(&cfg, Some("p2p"), DM, "owner"),
+        Route {
+            lane: main.clone(),
+            source: SURFACE
+        }
+    );
+    for (ct, sender) in [
+        (Some("group"), "owner"),
+        (Some("topic_group"), "owner"),
+        (None, "owner"),
+        (Some("p2p"), "known"),
+        (Some("p2p"), "bot"),
+    ] {
+        assert_eq!(route(&cfg, ct, DM, sender).lane, None, "{ct:?} {sender}");
+    }
+    assert_eq!(
+        route(&cfg, Some("group"), GROUP, "owner").source,
+        GROUP_SOURCE
+    );
+    // A chat type nobody knows is treated as a group (the narrow side).
+    assert_eq!(route(&cfg, None, GROUP, "other").source, GROUP_SOURCE);
+    // With the DM pinned, the owner in some other p2p chat is not the main lane.
+    let pinned = IngestConfig {
+        owner_dm_chat: Some(DM.into()),
+        ..cfg.clone()
+    };
+    assert_eq!(route(&pinned, Some("p2p"), DM, "owner").lane, main);
+    assert_eq!(
+        route(&pinned, Some("p2p"), "oc_fake_other_dm", "owner").lane,
+        None
+    );
+}
+
+#[tokio::test]
+async fn owner_words_elsewhere_never_become_user_input_on_the_main_lane() {
+    let dir = TempDir::new().unwrap();
+    let store = open_store(&dir);
+    let ingest = Arc::new(Ingest::new(
+        store,
+        IngestConfig {
+            owner_open_id: Some(OWNER.into()),
+            owner_dm_chat: Some(DM.into()),
+            ..IngestConfig::default()
+        },
+    ));
+    for (id, chat, ct) in [
+        ("om_fake_g", GROUP, Some("group")),
+        ("om_fake_other_dm", "oc_fake_other_dm", Some("p2p")),
+        ("om_fake_untyped", QUIET, None),
+    ] {
+        let got = ingest
+            .ingest(msg(id, chat, ct, OWNER, 1_000, "我说的话"))
+            .await
+            .unwrap();
+        assert!(got.inserted && got.lane.is_none(), "{id}");
+    }
+    assert_eq!(
+        count(
+            ingest.store(),
+            "SELECT count(*) FROM inputs WHERE kind = 'user'"
+        ),
+        0
+    );
+    // They are triage material instead.
+    assert_eq!(
+        count(
+            ingest.store(),
+            "SELECT count(*) FROM messages WHERE triage_status = 'pending'"
+        ),
+        3
+    );
+    let got = ingest
+        .ingest(msg("om_fake_dm", DM, Some("p2p"), OWNER, 2_000, "帮我看下"))
+        .await
+        .unwrap();
+    assert_eq!(got.lane.as_deref(), Some(MAIN_LANE));
+    assert_eq!(
+        count(
+            ingest.store(),
+            "SELECT count(*) FROM inputs WHERE kind = 'user' AND source = 'feishu' AND lane = 'console:main'"
+        ),
+        1
+    );
+}
