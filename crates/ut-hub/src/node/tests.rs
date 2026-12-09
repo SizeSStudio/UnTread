@@ -1350,6 +1350,40 @@ fn keep_beating(node: &FakeNode) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// Live test 12-10 (reproduced): a session still starting (not answered, not listed yet) is not
+/// carried over by heartbeats; it gets the `ack_ms` deadline instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_starting_run_is_not_lost_to_heartbeats() {
+    let r = rig_with(NodeOptions {
+        ack_ms: 10_000,
+        ..fast()
+    })
+    .await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (_id, s) = node.start().await;
+    for _ in 0..6 {
+        node.beat(vec![]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let dropped: i64 = val(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE stop_reason = 'node_dropped_run'".into(),
+    )
+    .await;
+    assert_eq!(dropped, 0, "a starting run was carried over");
+    // The session starts late; its events land on the same run.
+    node.event(&s.fence, 1, chunk_ev("a")).await;
+    node.event(&s.fence, 2, tool_ev()).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM run_items WHERE node_item = 't'",
+        1,
+    )
+    .await;
+}
+
 /// Must-fix 2 (reproduced): a run command the node never answers no longer wedges the lane.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unanswered_run_command_goes_back_and_is_redelivered() {
