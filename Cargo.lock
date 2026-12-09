@@ -6522,6 +6522,7 @@ dependencies = [
  "reqwest",
  "rmcp",
  "rusqlite",
+ "rustix",
  "schemars 1.2.3",
  "serde",
  "serde_json",

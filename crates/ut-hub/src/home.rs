@@ -60,6 +60,12 @@ impl UtHome {
         self.root.join("pair-link.request")
     }
 
+    /// The hub's own credentials (`KEY=VALUE`, 0600, owned by the hub account). Read once at start
+    /// ([`crate::boot::secrets`]); never handed to anything else.
+    pub fn secrets_env(&self) -> PathBuf {
+        self.root.join("secrets.env")
+    }
+
     /// Content-addressed large payloads (`blob:<sha256>`, schema.md「大载荷」).
     pub fn blobs(&self) -> PathBuf {
         self.root.join("blobs")

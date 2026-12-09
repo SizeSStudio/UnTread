@@ -39,6 +39,13 @@ impl From<&str> for SecretString {
     }
 }
 
+// Wipe the bytes when the last copy goes (hub-boot: secrets.env values live in these).
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+    }
+}
+
 impl fmt::Debug for SecretString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("[REDACTED]")

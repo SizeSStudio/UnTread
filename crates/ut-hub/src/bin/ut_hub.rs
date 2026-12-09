@@ -15,7 +15,6 @@
 //! - `RUST_LOG`: log filter (default `info`). Logs go to stderr; secrets never reach them (tokens and keys
 //!   are redacted types, Feishu fields go through `feishu::redact`).
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -27,7 +26,6 @@ use ut_hub::lane::{Dispatcher, DispatcherOptions, LaneSpec, Lanes};
 use ut_hub::node::{NodeHub, NodeOptions};
 use ut_hub::pair_link::{PairLinks, Step};
 use ut_hub::store::{Store, StoreOptions};
-use ut_hub::timers::{TimerClock, Timers};
 
 const DEFAULT_LOOPBACK: &str = "127.0.0.1:7840";
 
@@ -49,6 +47,11 @@ async fn main() -> ExitCode {
         .init();
     let Some(home) = UtHome::from_env() else {
         return fail("set UT_HOME (or HOME)");
+    };
+    // Secrets and config first: a loose or foreign `secrets.env` stops the hub before anything opens.
+    let boot = match ut_hub::boot::Boot::load(&home) {
+        Ok(b) => b,
+        Err(e) => return fail(e),
     };
     let store = match Store::open(home.db(), StoreOptions::default()) {
         Ok(s) => s,
@@ -144,7 +147,18 @@ async fn main() -> ExitCode {
         DispatcherOptions::default(),
     )
     .spawn();
-    let _timers = Timers::new(store.clone(), TimerClock::from_env()).spawn(HashMap::new());
+    // Timers, Feishu, outbox, triage, agent-home (`ut_hub::boot`).
+    let deps = ut_hub::boot::Deps {
+        store: store.clone(),
+        lanes: lanes.clone(),
+        roles: roles.clone(),
+        api: api.clone(),
+        nodes: nodes.clone(),
+    };
+    let _services = match boot.start(deps).await {
+        Ok(s) => s,
+        Err(e) => return fail(e),
+    };
     let (bound, _loopback) = match loopback::serve(api.clone(), loopback_addr).await {
         Ok(x) => x,
         Err(e) => return fail(format!("loopback {loopback_addr}: {e}")),

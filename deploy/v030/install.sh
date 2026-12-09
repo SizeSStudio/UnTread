@@ -153,8 +153,19 @@ check_config() {
     say "note: no $DATA/config/ or secrets.env yet; the hub starts with defaults"
   fi
   if [ -f "$d/secrets.env" ]; then
+    [ ! -L "$d/secrets.env" ] || die "$DATA/secrets.env must be a regular file, not a symlink (ut-hub refuses it)"
     [ "$(perms "$d/secrets.env" | cut -c4-9)" = "------" ] || die "$DATA/secrets.env must be 0600"
     [ -n "$P" ] || [ "$(owner "$d/secrets.env")" = ut ] || die "$DATA/secrets.env must belong to ut"
+  fi
+  # Same layout ut-hub reads (docs/tech/v030/ut-home.md). The cutover takes over the TS hub's Feishu app, so
+  # both app keys must be there; only key names are matched, values are never printed.
+  if [ "$strict" = 1 ]; then
+    local k; for k in FEISHU_APP_ID FEISHU_APP_SECRET; do
+      grep -Eq "^[[:space:]]*(export[[:space:]]+)?$k[[:space:]]*=[[:space:]]*[^[:space:]]" "$d/secrets.env" ||
+        die "$DATA/secrets.env has no $k (key names as in the TS secrets.env, docs/tech/v030/ut-home.md); nothing was changed"
+    done
+    [ -d "$d/agent-home" ] && [ ! -L "$d/agent-home" ] ||
+      die "$DATA/agent-home/ (memory git, self/) is not there yet: copy it with the §9.3.2 data; nothing was changed"
   fi
   if [ -e "$P$ETC/deploy.env" ] && ! ours "$P$ETC/deploy.env" && [ "$strict" = 0 ]; then
     die "$ETC/deploy.env is not ours (the TS one?); use --replace-ts"
