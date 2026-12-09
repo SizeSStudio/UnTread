@@ -1236,7 +1236,6 @@ impl RuntimeInner {
                     start.fence.lane.clone(),
                     start.bridge.token.clone(),
                     self.mcp_tx.clone(),
-                    vec![],
                 ))
                 .await
             else {

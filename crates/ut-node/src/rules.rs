@@ -73,6 +73,15 @@ pub fn sync_managed_rules(home: &Path, rules: &ManagedRules) -> CommandOutcome {
         };
     }
 
+    // The hash goes into the marker line: it must be exactly the text's hash (64 lowercase hex), so
+    // nothing in it can close the comment early.
+    if rules.hash != hash_rules_text(&rules.text) {
+        return CommandOutcome::Failed {
+            class: ut_protocol::api::types::ErrorClass::Other,
+            message: "refusing RulesSync: hash does not match the rules text".into(),
+        };
+    }
+
     let redactor = Redactor::new();
     if redactor.redact(&rules.text) != rules.text {
         return CommandOutcome::Failed {

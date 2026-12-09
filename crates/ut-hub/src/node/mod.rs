@@ -357,6 +357,10 @@ impl NodeHub {
     async fn rules_for(&self, node_hash: Option<&str>) -> Option<ut_protocol::node::ManagedRules> {
         let mem = self.mcp()?.memory()?;
         let rules = mem.read_managed_rules().await.ok()?;
+        // Nothing to manage yet and the node has no block: don't create empty blocks in its files.
+        if rules.text.trim().is_empty() && node_hash.is_none() {
+            return None;
+        }
         (node_hash != Some(rules.hash.as_str())).then_some(rules)
     }
 

@@ -108,6 +108,13 @@ async fn main() -> ExitCode {
         Err(e) => return fail(format!("bridge key: {e}")),
     };
     let secrets = Arc::new(ut_hub::mcp::SecretRegistry::new());
+    // Instance secrets without a fixed prefix are only masked if registered (tool output, logs).
+    if let Ok(t) = std::fs::read_to_string(home.relay_token()) {
+        let t = zeroize::Zeroizing::new(t);
+        if !t.trim().is_empty() {
+            secrets.register(t.trim());
+        }
+    }
     let memory =
         match ut_hub::memory::MemoryRepo::open(home.agent_home(), store.clone(), secrets.clone())
             .await

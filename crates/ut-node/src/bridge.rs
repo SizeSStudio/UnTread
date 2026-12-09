@@ -29,7 +29,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 use ut_protocol::api::types::{LaneId, SecretToken};
-use ut_protocol::mcp::{McpTool, TOOLS_LIST, ToolSpec, ToolsListResult};
+use ut_protocol::mcp::{TOOLS_LIST, ToolSpec, ToolsListResult};
 use ut_protocol::node::{McpCall, McpResult};
 
 /// What a bridge token is bound to (12 §3.2). The hub signs it; S0 carries the claims only.
@@ -335,18 +335,12 @@ impl HubMcpBridge {
         lane: LaneId,
         initial_token: SecretToken,
         forward_tx: mpsc::UnboundedSender<ForwardedMcpCall>,
-        tools_list: Vec<Value>,
     ) -> std::io::Result<Self> {
         let dir = private_dir()?;
         let socket = dir.join("b.sock");
         let _ = std::fs::remove_file(&socket);
         let listener = UnixListener::bind(&socket)?;
         let token = Arc::new(RwLock::new(Some(initial_token)));
-        let tools_list = Arc::new(if tools_list.is_empty() {
-            default_untread_tools()
-        } else {
-            tools_list
-        });
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
         let token_srv = token.clone();
@@ -358,11 +352,10 @@ impl HubMcpBridge {
                         let Ok((stream, _)) = accepted else { break };
                         let token_c = token_srv.clone();
                         let forward_c = forward_tx.clone();
-                        let tools_c = tools_list.clone();
                         let lane_c = lane.clone();
                         tokio::spawn(async move {
                             let (r, w) = stream.into_split();
-                            let _ = serve_forwarding_mcp(r, w, lane_c, token_c, forward_c, tools_c).await;
+                            let _ = serve_forwarding_mcp(r, w, lane_c, token_c, forward_c).await;
                         });
                     }
                     _ = &mut shutdown_rx => {
@@ -426,13 +419,6 @@ impl Drop for HubMcpBridge {
     }
 }
 
-/// Fallback when the hub can't answer `tools/list`: every tool the protocol defines (the hub still
-/// refuses the ones this run may not call).
-fn default_untread_tools() -> Vec<Value> {
-    let specs: Vec<ToolSpec> = McpTool::ALL.iter().map(|t| t.spec()).collect();
-    mcp_tools(&specs)
-}
-
 /// Protocol tool specs → MCP `tools/list` entries.
 fn mcp_tools(specs: &[ToolSpec]) -> Vec<Value> {
     specs
@@ -451,7 +437,7 @@ fn mcp_tools(specs: &[ToolSpec]) -> Vec<Value> {
 /// Call ids for forwarded calls, unique per node process.
 static CALL_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// How long a forwarded `tools/list` may take before the bridge answers from [`default_untread_tools`].
+/// How long a forwarded `tools/list` may take before the bridge answers with an error.
 const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Forward one call to the hub with the run's current token and wait for its result.
@@ -486,7 +472,6 @@ async fn serve_forwarding_mcp<R, W>(
     lane: LaneId,
     token: Arc<RwLock<Option<SecretToken>>>,
     forward_tx: mpsc::UnboundedSender<ForwardedMcpCall>,
-    tools_list: Arc<Vec<Value>>,
 ) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -524,14 +509,41 @@ where
                     LIST_TIMEOUT,
                 )
                 .await
-                .filter(|r| r.ok)
-                .and_then(|r| serde_json::from_value::<ToolsListResult>(r.result).ok())
-                .map(|l| mcp_tools(&l.tools));
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": { "tools": listed.unwrap_or_else(|| (*tools_list).clone()) }
-                })
+                .map(|r| {
+                    if r.ok {
+                        serde_json::from_value::<ToolsListResult>(r.result)
+                            .map(|l| mcp_tools(&l.tools))
+                            .ok()
+                    } else {
+                        // A refusal (token expired, run over, no MCP) lists nothing.
+                        Some(Vec::new())
+                    }
+                });
+                // Fail closed (12 §3.2): never a local full list, which would show `self_*` /
+                // `rules_write` to origins that may not see them. No token lists nothing; no answer
+                // is an error, so the agent asks again instead of caching a list.
+                let listed = if token.read().ok().is_some_and(|g| g.is_none()) {
+                    Some(Some(Vec::new()))
+                } else {
+                    listed
+                };
+                match listed {
+                    Some(Some(tools)) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "tools": tools }
+                    }),
+                    Some(None) => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32603, "message": "hub sent an unreadable tools/list" }
+                    }),
+                    None => json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": { "code": -32603, "message": "hub unavailable for tools/list" }
+                    }),
+                }
             }
             "tools/call" => {
                 let tool = params
@@ -617,24 +629,40 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ut_protocol::mcp::McpTool;
 
-    async fn ask_list(token: Option<SecretToken>, hub_answers: bool) -> Value {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Hub {
+        Lists,
+        Refuses,
+        Silent,
+    }
+
+    async fn ask_list(token: Option<SecretToken>, hub: Hub) -> Value {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let (sr, sw) = tokio::io::split(server);
         let (fwd_tx, mut fwd_rx) = mpsc::unbounded_channel::<ForwardedMcpCall>();
-        let hub = tokio::spawn(async move {
+        let hub_task = tokio::spawn(async move {
             while let Some(f) = fwd_rx.recv().await {
                 assert_eq!(f.call.tool, TOOLS_LIST);
-                if hub_answers {
-                    let listed = ToolsListResult {
-                        tools: vec![McpTool::ALL[0].spec()],
-                    };
-                    let _ = f.reply.send(McpResult {
+                let reply = match hub {
+                    Hub::Lists => McpResult {
                         call_id: f.call.call_id,
                         ok: true,
-                        result: serde_json::to_value(listed).unwrap(),
-                    });
-                }
+                        result: serde_json::to_value(ToolsListResult {
+                            tools: vec![McpTool::ALL[0].spec()],
+                        })
+                        .unwrap(),
+                    },
+                    Hub::Refuses => McpResult {
+                        call_id: f.call.call_id,
+                        ok: false,
+                        result: json!({ "error": "unauthorized: run ended" }),
+                    },
+                    // Dropping the reply sender = the link went away mid-call.
+                    Hub::Silent => continue,
+                };
+                let _ = f.reply.send(reply);
             }
         });
         let serve = tokio::spawn(serve_forwarding_mcp(
@@ -643,7 +671,6 @@ mod tests {
             LaneId("lane:t".into()),
             Arc::new(RwLock::new(token)),
             fwd_tx,
-            Arc::new(vec![json!({ "name": "local-fallback" })]),
         ));
         let (cr, mut cw) = tokio::io::split(client);
         cw.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
@@ -657,13 +684,25 @@ mod tests {
             .unwrap();
         drop(cw);
         serve.abort();
-        hub.abort();
+        hub_task.abort();
         serde_json::from_str(&line).unwrap()
     }
 
+    fn names(reply: &Value) -> Vec<String> {
+        reply
+            .pointer("/result/tools")
+            .and_then(Value::as_array)
+            .map(|a| {
+                a.iter()
+                    .map(|t| t["name"].as_str().unwrap_or("").to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     #[tokio::test]
-    async fn tools_list_comes_from_the_hub_with_fallback_when_it_cannot_answer() {
-        let from_hub = ask_list(Some(SecretToken("tok".into())), true).await;
+    async fn tools_list_comes_from_the_hub_and_fails_closed() {
+        let from_hub = ask_list(Some(SecretToken("tok".into())), Hub::Lists).await;
         let tools = from_hub
             .pointer("/result/tools")
             .unwrap()
@@ -678,22 +717,18 @@ mod tests {
             json!(spec.read_only)
         );
 
-        // No run token: nothing to ask the hub with; the local list answers.
-        let no_token = ask_list(None, true).await;
-        assert_eq!(
-            no_token.pointer("/result/tools/0/name"),
-            Some(&json!("local-fallback"))
-        );
-    }
-
-    #[test]
-    fn default_list_is_the_protocol_tool_set() {
-        let names: Vec<String> = default_untread_tools()
-            .iter()
-            .map(|t| t["name"].as_str().unwrap().to_owned())
-            .collect();
-        let want: Vec<String> = McpTool::ALL.iter().map(|t| t.spec().name).collect();
-        assert_eq!(names, want);
+        // No run token, or the hub refuses: nothing listed (never the full protocol set).
+        for reply in [
+            ask_list(None, Hub::Lists).await,
+            ask_list(Some(SecretToken("tok".into())), Hub::Refuses).await,
+        ] {
+            assert!(reply.pointer("/result/tools").is_some(), "{reply}");
+            assert_eq!(names(&reply), Vec::<String>::new(), "{reply}");
+        }
+        // The hub never answers: an error, so the agent doesn't cache a list.
+        let silent = ask_list(Some(SecretToken("tok".into())), Hub::Silent).await;
+        assert_eq!(silent.pointer("/error/code"), Some(&json!(-32603)));
+        assert!(silent.pointer("/result").is_none());
     }
 
     #[test]
