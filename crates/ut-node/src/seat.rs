@@ -18,8 +18,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ut_protocol::api::types::{Attempt, Epoch, LaneId, RunId, TsMs};
 use ut_protocol::api::views::ProgressView;
 use ut_protocol::node::{
-    AgentEvent, AgentEventFrame, Fence, HeadState, LiveSession, SeatGrant, StaleReport, StaleTurn,
-    StopReason,
+    AgentEvent, AgentEventFrame, EventsLostReason, Fence, HeadState, LiveSession, SeatGrant,
+    StaleReport, StaleTurn, StopReason,
 };
 
 use crate::acp::session::{LaneHandle, PermissionPolicy, SharedPermissionPolicy};
@@ -136,9 +136,15 @@ pub struct SeatController {
     /// Reconnected with prior seat state but no hub epoch yet: seat lanes stay fenced until the
     /// first `HeartbeatAck` says whether the epoch moved, even with no seat lane registered (R3-L1).
     awaiting_epoch: bool,
-    /// Next event `seq` per `(run, attempt)`. Every event is numbered here, at emission, so the
-    /// stream the hub sees is contiguous from 1 and a cursor gap means a lost frame.
-    next_seq: HashMap<(RunId, Attempt), u64>,
+    /// Next event `seq` per `(run, attempt)`, with the tick it was last used. Every event is numbered
+    /// here, at emission, so the stream the hub sees is contiguous from 1 and a cursor gap means a
+    /// lost frame.
+    next_seq: HashMap<(RunId, Attempt), (u64, u64)>,
+    /// Use counter for [`Self::next_seq`] eviction (least recently used goes first).
+    seq_tick: u64,
+    /// Numbered events dropped from the full buffer: reported to the hub as `EventsLost` (the
+    /// daemon moves them into the journal) instead of leaving a gap it would wait on.
+    lost: Vec<(Fence, u64, EventsLostReason)>,
 }
 
 /// `(run, attempt)` seq counters kept; older runs are forgotten past this.
@@ -163,23 +169,43 @@ impl SeatController {
             buffered_events: VecDeque::new(),
             awaiting_epoch: false,
             next_seq: HashMap::new(),
+            seq_tick: 0,
+            lost: Vec::new(),
         }
     }
 
-    /// Give `frame` the next `seq` of its `(run, attempt)` (1, 2, 3, …).
+    /// Give `frame` the next `seq` of its `(run, attempt)` (1, 2, 3, …). A run's counter goes with its
+    /// `TurnEnded`; past [`MAX_SEQ_COUNTERS`] the least recently used one goes, never a busy run's.
     pub fn stamp(&mut self, frame: &mut AgentEventFrame) {
         let key = (frame.fence.run.clone(), frame.fence.attempt);
+        self.seq_tick += 1;
         if !self.next_seq.contains_key(&key) {
             // A newer attempt restarts the run's numbering; the old attempt's events are stale.
             self.next_seq
                 .retain(|(run, attempt), _| run != &key.0 || *attempt > key.1);
-            if self.next_seq.len() >= MAX_SEQ_COUNTERS {
-                self.next_seq.clear();
+            if self.next_seq.len() >= MAX_SEQ_COUNTERS
+                && let Some(oldest) = self
+                    .next_seq
+                    .iter()
+                    .min_by_key(|(_, (_, tick))| *tick)
+                    .map(|(k, _)| k.clone())
+            {
+                self.next_seq.remove(&oldest);
             }
         }
-        let next = self.next_seq.entry(key).or_insert(1);
-        frame.seq = *next;
-        *next += 1;
+        let tick = self.seq_tick;
+        let entry = self.next_seq.entry(key.clone()).or_insert((1, tick));
+        frame.seq = entry.0;
+        entry.0 += 1;
+        entry.1 = tick;
+        if matches!(frame.event, AgentEvent::TurnEnded { .. }) {
+            self.next_seq.remove(&key);
+        }
+    }
+
+    /// Numbered events the full buffer dropped since the last call (see [`Self::lost`]).
+    pub fn take_lost(&mut self) -> Vec<(Fence, u64, EventsLostReason)> {
+        std::mem::take(&mut self.lost)
     }
 
     /// `true` while seat lanes wait for the first `HeartbeatAck` after a reconnect.
@@ -390,8 +416,11 @@ impl SeatController {
 
     /// Buffer an event locally when disconnected or fenced (never dropped silently until epoch changes).
     pub fn buffer_event(&mut self, frame: AgentEventFrame) {
-        if self.buffered_events.len() >= MAX_BUFFERED_EVENTS {
-            self.buffered_events.pop_front();
+        if self.buffered_events.len() >= MAX_BUFFERED_EVENTS
+            && let Some(old) = self.buffered_events.pop_front()
+        {
+            self.lost
+                .push((old.fence, old.seq, EventsLostReason::BufferFull));
         }
         self.buffered_events.push_back(frame);
     }
@@ -400,8 +429,11 @@ impl SeatController {
     /// (used when a flush or drain fails mid-disconnect so sequence order is preserved).
     pub fn requeue_buffered_events_front(&mut self, events: Vec<AgentEventFrame>) {
         for frame in events.into_iter().rev() {
-            if self.buffered_events.len() >= MAX_BUFFERED_EVENTS {
-                self.buffered_events.pop_back();
+            if self.buffered_events.len() >= MAX_BUFFERED_EVENTS
+                && let Some(old) = self.buffered_events.pop_back()
+            {
+                self.lost
+                    .push((old.fence, old.seq, EventsLostReason::BufferFull));
             }
             self.buffered_events.push_front(frame);
         }
@@ -1077,6 +1109,54 @@ mod tests {
         assert_eq!(stamped("r2", 1), 1);
         assert_eq!(stamped("r1", 2), 1, "a new attempt restarts at 1");
         assert_eq!(stamped("r1", 2), 2);
+    }
+
+    /// Wiring ② F1: a full counter table drops the least recently used counter, never a busy run's,
+    /// and a run's counter goes with its `TurnEnded`.
+    #[test]
+    fn seq_counters_evict_lru_and_end_with_the_turn() {
+        let mut ctrl = SeatController::new(45_000);
+        let stamp = |ctrl: &mut SeatController, run: &str, event: AgentEvent| {
+            let mut ev = make_event("task:1", None, 0);
+            ev.fence.run = RunId(run.into());
+            ev.event = event;
+            ctrl.stamp(&mut ev);
+            ev.seq
+        };
+        let chunk = || AgentEvent::MessageChunk {
+            item: "m".into(),
+            text: "x".into(),
+        };
+        assert_eq!(stamp(&mut ctrl, "busy", chunk()), 1);
+        for i in 0..MAX_SEQ_COUNTERS {
+            stamp(&mut ctrl, &format!("old{i}"), chunk());
+            if i % 512 == 0 {
+                // The busy run keeps emitting, so it is never the oldest.
+                stamp(&mut ctrl, "busy", chunk());
+            }
+        }
+        let next = stamp(&mut ctrl, "busy", chunk());
+        assert!(next > 2, "busy run kept its counter (got {next})");
+        let end = AgentEvent::TurnEnded {
+            stop_reason: StopReason::EndTurn,
+            snapshot: None,
+            head: None,
+            changed_during_review: vec![],
+        };
+        assert_eq!(stamp(&mut ctrl, "busy", end), next + 1);
+        assert!(!ctrl.next_seq.keys().any(|(r, _)| r.0 == "busy"));
+    }
+
+    /// Wiring ② M2: an event the full buffer drops is remembered as lost, not silently gone.
+    #[test]
+    fn a_full_buffer_reports_what_it_drops() {
+        let mut ctrl = SeatController::new(45_000);
+        for seq in 1..=(MAX_BUFFERED_EVENTS as u64 + 2) {
+            ctrl.buffer_event(make_event("task:1", None, seq));
+        }
+        let lost: Vec<u64> = ctrl.take_lost().into_iter().map(|(_, s, _)| s).collect();
+        assert_eq!(lost, vec![1, 2]);
+        assert!(ctrl.take_lost().is_empty());
     }
 
     #[test]

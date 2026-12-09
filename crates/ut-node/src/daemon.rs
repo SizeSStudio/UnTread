@@ -49,7 +49,7 @@ use crate::git_ops::{
     diff_workspace_snapshots_async, inspect_head_state_async, is_git_repo, next_snapshot_seq_async,
     prepare_workdir_async, remove_worktree_async,
 };
-use crate::journal::EventJournal;
+use crate::journal::{EventJournal, Resend};
 use crate::oneshot::{DEFAULT_ONESHOT_TIMEOUT, run_oneshot};
 use crate::progress::{ProgressRecord, RolloverConfig, rollover_or_compact_with_hook};
 use crate::redact::Redactor;
@@ -407,9 +407,11 @@ impl RuntimeInner {
         }
         // Numbered here, under the seat lock and in send order, whatever `seq` the caller used: the
         // hub accepts only `last + 1`, so the cursor in `runs` names exactly what it is missing.
-        seat.stamp(&mut frame);
+        // Only events that go out or into the buffer get a number (a numbered event that is never
+        // sent is a gap nobody can fill).
         match seat.can_start_turn(is_seat, frame.fence.epoch, Instant::now()) {
             Ok(()) => {
+                seat.stamp(&mut frame);
                 drop(seat);
                 let _ = self.out_tx.send(NodeFrame::Event(frame));
             }
@@ -419,6 +421,7 @@ impl RuntimeInner {
             Err(
                 FenceError::Disconnected | FenceError::LeaseExpired { .. } | FenceError::Fenced,
             ) => {
+                seat.stamp(&mut frame);
                 seat.buffer_event(frame);
             }
         }
@@ -2781,33 +2784,38 @@ impl NodeRuntime {
 
     /// Re-send journaled events past the hub's `runs` cursors (relay contract, *Loss and
     /// reconciliation* ②). Seat events of an epoch we have since lost are not re-sent.
+    /// Ranges it can't resend (dropped from a full buffer or journal) go as `EventsLost`, in seq
+    /// order with the rest, so the hub records them and moves on instead of waiting. `all`: a new
+    /// link, resend everything; otherwise what was sent just now is assumed still in flight.
     async fn resend_journal(
         &self,
         link: &mut RelayLink,
         runs: &[ut_protocol::node::RunCursor],
+        all: bool,
     ) -> Result<(), LinkError> {
-        let missing = self
-            .inner
-            .journal
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .resend_after(runs);
-        if missing.is_empty() {
-            return Ok(());
-        }
-        let seen = self
-            .inner
-            .seat
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .epoch_seen();
-        for ev in missing {
-            if let (Some(ep), Some(seen)) = (ev.fence.epoch, seen)
+        let (lost, seen) = {
+            let mut seat = self.inner.seat.lock().unwrap_or_else(|p| p.into_inner());
+            (seat.take_lost(), seat.epoch_seen())
+        };
+        let missing = {
+            let mut j = self.inner.journal.lock().unwrap_or_else(|p| p.into_inner());
+            for (fence, seq, reason) in lost {
+                j.note_lost(&fence, seq, reason);
+            }
+            j.resend_after(runs, all)
+        };
+        for r in missing {
+            let fence = r.fence();
+            if let (Some(ep), Some(seen)) = (fence.epoch, seen)
                 && seen > ep
             {
                 continue;
             }
-            link.send_frame(&NodeFrame::Event(ev)).await?;
+            let frame = match r {
+                Resend::Event(ev) => NodeFrame::Event(ev),
+                Resend::Lost(l) => NodeFrame::EventsLost(l),
+            };
+            link.send_frame(&frame).await?;
         }
         Ok(())
     }
@@ -2860,7 +2868,7 @@ impl NodeRuntime {
 
         // Sent before the drop but past the hub's cursor: lost on the way. These are older than
         // anything buffered, so they go first.
-        if let Err(e) = self.resend_journal(link, &welcome_runs).await {
+        if let Err(e) = self.resend_journal(link, &welcome_runs, true).await {
             self.inner
                 .seat
                 .lock()
@@ -3109,7 +3117,7 @@ impl NodeRuntime {
                                         .lock()
                                         .unwrap_or_else(|p| p.into_inner())
                                         .on_heartbeat_ack(epoch, Instant::now());
-                                    if let Err(e) = self.resend_journal(link, &runs).await {
+                                    if let Err(e) = self.resend_journal(link, &runs, false).await {
                                         self.inner.seat.lock().unwrap_or_else(|p| p.into_inner()).on_disconnect();
                                         break Err(e);
                                     }

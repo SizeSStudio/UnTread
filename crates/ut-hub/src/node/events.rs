@@ -4,7 +4,13 @@
 //!
 //! Streaming chunks don't get a write transaction each: the first chunk of an item creates its row, later
 //! ones are checked against the placed run in memory, go out as deltas at once, and are appended to the
-//! row in batches (every `flush_ms`, and before the item's next non-chunk event).
+//! row in batches (every `flush_ms`, and before the run's next slow-path event). A batch moves
+//! `runs.last_event_seq` up to the newest chunk it holds, in the same transaction, so the cursor the
+//! node gets (and the strict `last + 1` check) always matches what is in the database.
+//!
+//! Seq contract (`ut_protocol::node`): contiguous per `(run, attempt)` from 1; a gap is refused and
+//! re-acked; `NodeFrame::EventsLost` (or a gap open past `GAP_GIVE_UP_BEATS` heartbeats) records a
+//! visible "events lost" notice on the run and moves the cursor past it.
 
 use rusqlite::{OptionalExtension, params};
 use tokio::sync::mpsc;
@@ -14,12 +20,12 @@ use ut_protocol::api::views::{
     ApprovalOption, ApprovalOptionKind, EntityKind, RunStatus, ToolCallView,
 };
 use ut_protocol::node::{
-    AgentEvent, AgentEventFrame, CommandOutcome, CommandResult, Fence, HubToNode, McpResult,
-    NodeCmd, NodeFrame, StaleReport, StopReason, WaitOption,
+    AgentEvent, AgentEventFrame, CommandOutcome, CommandResult, EventsLost, EventsLostReason,
+    Fence, HubToNode, McpResult, NodeCmd, NodeFrame, StaleReport, StopReason, WaitOption,
 };
 
 use super::launch::{apply_stale, give_back, not_applied, store_err};
-use super::{NodeHub, Pending, lock, seat};
+use super::{GAP_GIVE_UP_BEATS, NodeHub, Pending, lock, seat};
 use crate::lane::{
     Accept, LaneError, RunEnd, StaleWhy, accept_event, check_fence, end_run, finish_run,
     interject_result, set_session_ref, wire_str,
@@ -165,6 +171,7 @@ pub(super) async fn handle(
         NodeFrame::ProjectFile(p) => {
             tracing::debug!(node = %device, root = %p.root_path, "project file report (projects not wired yet)");
         }
+        NodeFrame::EventsLost(l) => events_lost(hub, device, out, l).await,
         NodeFrame::Hello(_) | NodeFrame::Auth(_) | NodeFrame::Pair(_) => {}
     }
 }
@@ -294,7 +301,8 @@ fn upsert_item(tx: &WriteTx<'_>, ev: &AgentEventFrame, it: Item<'_>) -> Result<i
 enum Applied {
     Done(After),
     Duplicate,
-    Gap,
+    /// Refused: this seq is expected next.
+    Gap(u64),
     Stale(StaleWhy),
 }
 
@@ -323,7 +331,7 @@ fn apply(
     match accept_event(tx, &ev.fence, ev.seq)? {
         Accept::Fresh => {}
         Accept::Duplicate => return Ok(Applied::Duplicate),
-        Accept::Gap { .. } => return Ok(Applied::Gap),
+        Accept::Gap { expected } => return Ok(Applied::Gap(expected)),
         Accept::Stale(why) => {
             tracing::info!(run = %ev.fence.run, ?why, "dropping stale node event");
             return Ok(Applied::Stale(why));
@@ -689,19 +697,46 @@ fn chunk_in_memory(hub: &NodeHub, device: &DeviceId, ev: &AgentEventFrame) -> Op
     Some(true)
 }
 
-/// Writes buffered streaming text: everything due (`flush_ms`), or all of one run's before its next
-/// non-chunk event. Each buffer re-checks its fence in the transaction (S2).
+/// One run's share of a flush: its fence, the cursor to persist, and `(row, text)` appends.
+type RunFlush = (Fence, u64, Vec<(i64, String)>);
+
+/// Writes buffered streaming text and moves each run's database cursor up to the newest chunk taken:
+/// every run with text due (`flush_ms`), or just `run` (before its next slow-path event). A run's buffers go together, with the `seen` read under the same locks, so
+/// the cursor never covers text that isn't written. Each run re-checks its fence in the transaction (S2).
 pub(super) async fn flush_streams(hub: &NodeHub, run: Option<&RunId>) {
     let due_before = now_ms() - hub.inner.opts.flush_ms;
-    let todo: Vec<(Fence, i64, String)> = {
+    let todo: Vec<RunFlush> = {
         let mut streams = lock(&hub.inner.streams);
-        streams
-            .iter_mut()
-            .filter(|((r, _), b)| {
-                !b.pending.is_empty() && (run.is_some_and(|x| x == r) || b.since <= due_before)
-            })
-            .map(|(_, b)| (b.fence.clone(), b.row, std::mem::take(&mut b.pending)))
-            .collect()
+        let runs = lock(&hub.inner.runs);
+        let mut picked: Vec<RunId> = Vec::new();
+        for ((r, _), b) in streams.iter() {
+            let due = !b.pending.is_empty() && b.since <= due_before;
+            if (run.is_some_and(|x| x == r) || due) && !picked.contains(r) {
+                picked.push(r.clone());
+            }
+        }
+        // Before a slow-path event the run's cursor catches up even with no text pending (chunks
+        // with empty text); the periodic pass only follows due text, to keep the batching.
+        if let Some(r) = run
+            && runs.get(r).is_some_and(|p| p.seen > p.persisted)
+            && !picked.contains(r)
+        {
+            picked.push(r.clone());
+        }
+        let mut out = Vec::new();
+        for r in picked {
+            let Some(p) = runs.get(&r) else { continue };
+            let texts: Vec<(i64, String)> = streams
+                .iter_mut()
+                .filter(|((sr, _), b)| sr == &r && !b.pending.is_empty())
+                .map(|(_, b)| (b.row, std::mem::take(&mut b.pending)))
+                .collect();
+            if texts.is_empty() && p.seen <= p.persisted {
+                continue;
+            }
+            out.push((p.fence.clone(), p.seen, texts));
+        }
+        out
     };
     if todo.is_empty() {
         return;
@@ -709,20 +744,36 @@ pub(super) async fn flush_streams(hub: &NodeHub, run: Option<&RunId>) {
     let res = hub
         .store()
         .write(move |tx| {
-            for (fence, row, text) in &todo {
+            let mut done = Vec::new();
+            for (fence, upto, texts) in &todo {
                 if check_fence(tx, fence).map_err(store_err)?.is_err() {
                     continue;
                 }
+                for (row, text) in texts {
+                    tx.execute(
+                        "UPDATE run_items SET text = COALESCE(text, '') || ?2 WHERE id = ?1",
+                        params![row, text],
+                    )?;
+                }
                 tx.execute(
-                    "UPDATE run_items SET text = COALESCE(text, '') || ?2 WHERE id = ?1",
-                    params![row, text],
+                    "UPDATE runs SET last_event_seq = ?2 WHERE id = ?1 AND last_event_seq < ?2",
+                    params![fence.run.0, *upto as i64],
                 )?;
+                done.push((fence.run.clone(), *upto));
             }
-            Ok::<_, StoreError>(())
+            Ok::<_, StoreError>(done)
         })
         .await;
-    if let Err(e) = res {
-        tracing::warn!(error = %e, "flushing streamed text failed");
+    match res {
+        Ok(done) => {
+            let mut runs = lock(&hub.inner.runs);
+            for (r, upto) in done {
+                if let Some(p) = runs.get_mut(&r) {
+                    p.persisted = p.persisted.max(upto);
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "flushing streamed text failed"),
     }
 }
 
@@ -741,10 +792,18 @@ async fn event(
     if chunk_in_memory(hub, device, &ev).is_some() {
         return;
     }
-    // Buffered text goes in before anything else from this run, so the timeline keeps its order.
-    if is_chunk(&ev.event).is_none() {
-        flush_streams(hub, Some(&ev.fence.run)).await;
-    }
+    // Buffered text goes in before anything else from this run, so the timeline keeps its order, and
+    // the database cursor catches up with the chunks taken in memory (else `last + 1` refuses this).
+    flush_streams(hub, Some(&ev.fence.run)).await;
+    // A gap the node never filled (an old node, or a bug): past the limit, record it and move on.
+    let give_up = {
+        let limit = GAP_GIVE_UP_BEATS * i64::from(hub.inner.opts.heartbeat_ms);
+        lock(&hub.inner.runs)
+            .get(&ev.fence.run)
+            .and_then(|p| p.gap)
+            .filter(|(expected, since)| ev.seq > *expected && now_ms() - since >= limit)
+            .map(|(expected, _)| expected)
+    };
     // Delta chunk numbers are per item, in memory: a gap only makes the client wait for a snapshot.
     let mut seqs = {
         let chunks = lock(&hub.inner.chunks);
@@ -765,12 +824,20 @@ async fn event(
     let dev = device.clone();
     let res = hub
         .store()
-        .write(move |tx| apply(tx, &dev, &ev, &mut |_| next).map_err(store_err))
+        .write(move |tx| {
+            if let Some(from) = give_up {
+                tracing::warn!(run = %ev.fence.run, from, to = ev.seq - 1, "node never filled a gap; recording it as lost");
+                mark_lost(tx, &ev.fence, from, ev.seq - 1, None).map_err(store_err)?;
+            }
+            apply(tx, &dev, &ev, &mut |_| next).map_err(store_err)
+        })
         .await;
     match res {
         Ok(Applied::Done(after)) => {
             if let Some(p) = lock(&hub.inner.runs).get_mut(&run) {
                 p.seen = p.seen.max(seq);
+                p.persisted = p.persisted.max(seq);
+                p.gap = None;
             }
             hub.acked(&run);
             if let Some((item, row)) = after.row {
@@ -799,10 +866,115 @@ async fn event(
         Ok(Applied::Duplicate) => {}
         // Something before this event was lost (relay drop, link re-registration): tell the node
         // where we are now instead of at the next heartbeat.
-        Ok(Applied::Gap) => hub.ack_after_gap(device, out).await,
+        Ok(Applied::Gap(expected)) => {
+            if let Some(p) = lock(&hub.inner.runs).get_mut(&run)
+                && p.gap.is_none_or(|(e, _)| e != expected)
+            {
+                p.gap = Some((expected, now_ms()));
+            }
+            hub.ack_after_gap(device, out).await;
+        }
         Ok(Applied::Stale(why)) => stop_stale(hub, device, out, fence, why).await,
         Err(e) => tracing::warn!(node = %device, error = %e, "applying node event failed"),
     }
+}
+
+/// The node can't resend `from_seq..=to_seq`. Taken only when it starts at or before the next seq the
+/// hub expects and reaches past it; anything still missing before it is resent first.
+async fn events_lost(
+    hub: &NodeHub,
+    device: &DeviceId,
+    out: &mpsc::Sender<HubToNode>,
+    l: EventsLost,
+) {
+    if l.to_seq < l.from_seq {
+        return;
+    }
+    flush_streams(hub, Some(&l.fence.run)).await;
+    let dev = device.clone();
+    let lost = l.clone();
+    let res = hub
+        .store()
+        .write(move |tx| {
+            let owner: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT node_id FROM runs WHERE id = ?1",
+                    [&lost.fence.run.0],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if !matches!(owner, Some(Some(ref n)) if *n == dev.0) {
+                return Ok::<_, StoreError>(None);
+            }
+            let Ok(last) = check_fence(tx, &lost.fence).map_err(store_err)? else {
+                return Ok(None);
+            };
+            if lost.to_seq <= last {
+                return Ok(Some(true)); // already past it
+            }
+            if lost.from_seq > last + 1 {
+                return Ok(Some(false)); // something before it is missing: resend first
+            }
+            mark_lost(tx, &lost.fence, last + 1, lost.to_seq, Some(lost.reason))
+                .map_err(store_err)?;
+            Ok(Some(true))
+        })
+        .await;
+    match res {
+        Ok(Some(true)) => {
+            if let Some(p) = lock(&hub.inner.runs).get_mut(&l.fence.run) {
+                p.seen = p.seen.max(l.to_seq);
+                p.persisted = p.persisted.max(l.to_seq);
+                p.gap = None;
+            }
+            hub.acked(&l.fence.run);
+            // Tell the node at once so it sends what follows the lost range.
+            hub.ack_after_gap(device, out).await;
+        }
+        Ok(Some(false)) => hub.ack_after_gap(device, out).await,
+        Ok(None) => {}
+        Err(e) => tracing::warn!(node = %device, error = %e, "recording lost events failed"),
+    }
+}
+
+/// Records `from..=to` of a run as lost: a `notice` item the timeline shows, and the cursor moved to
+/// `to`. `reason = None`: the hub gave up waiting for a resend.
+fn mark_lost(
+    tx: &WriteTx<'_>,
+    fence: &Fence,
+    from: u64,
+    to: u64,
+    reason: Option<EventsLostReason>,
+) -> Result<(), LaneError> {
+    let n = to - from + 1;
+    let why = match reason {
+        Some(EventsLostReason::BufferFull) => "节点断线缓冲满了",
+        Some(EventsLostReason::JournalFull) => "节点未确认日志满了",
+        Some(EventsLostReason::Other) => "节点补不出",
+        None => "节点一直没补上",
+    };
+    tracing::warn!(run = %fence.run, from, to, why, "node events lost");
+    tx.execute(
+        "INSERT INTO run_items(lane, run_id, node_item, kind, status, ts, ended_at, text)
+         VALUES (?1, ?2, ?3, 'notice', 'done', ?4, ?4, ?5)
+         ON CONFLICT(run_id, node_item) DO NOTHING",
+        params![
+            fence.lane.0,
+            fence.run.0,
+            format!("ut:events_lost:{}:{from}", fence.attempt),
+            tx.now(),
+            format!("丢了 {n} 条事件（第 {from}–{to} 条，{why}），这段输出可能不完整。"),
+        ],
+    )?;
+    tx.execute(
+        "UPDATE lanes SET last_item_at = ?2 WHERE id = ?1",
+        params![fence.lane.0, tx.now()],
+    )?;
+    tx.prepare_cached("UPDATE runs SET last_event_seq = ?2 WHERE id = ?1 AND last_event_seq < ?2")?
+        .execute(params![fence.run.0, to as i64])?;
+    tx.prepare_cached("UPDATE runs SET status = 'running' WHERE id = ?1 AND status = 'starting'")?
+        .execute([&fence.run.0])?;
+    Ok(())
 }
 
 /// The node is still producing for a run the hub dropped (ended, older attempt or epoch): tell it once

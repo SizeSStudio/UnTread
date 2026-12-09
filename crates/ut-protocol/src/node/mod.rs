@@ -11,8 +11,11 @@
 //! ① 主对没回执的 [`NodeCommand`] 原样重发；节点收到见过的命令 id：已有结果的立刻回已存的
 //! [`CommandResult`]，还在跑的不重跑、跑完照常回。已存回执至少保留一个可配置下限（默认最近 1024 条
 //! 或 10 分钟，取大者），清掉之后重发会重跑。② 节点 → 主的 `Event` 由主带每个 run 的 `last_event_seq`
-//! （主已收到的最后一个 `seq`）在 `HeartbeatAck` / `Welcome` 里告诉节点，节点从它之后补发
-//! （字段由 hub-core #368 加，同名）。③ `StaleReport`、`ProjectFile`、`Version`、`Probes` 没有回执，
+//! （主已**落库**的最后一个 `seq`）在 `HeartbeatAck` / `Welcome` 里告诉节点，节点从它之后补发
+//! （字段由 hub-core #368 加，同名）。编号契约（S1 接线 ②）：每个 `(run, attempt)` 的 `seq` 从 1 起
+//! **连续**；主只收 `last + 1`，跳号的不应用、游标不动并立即回 `HeartbeatAck` 让节点补发；节点补不出
+//! 的一段（缓冲或日志满了丢掉的）发 [`NodeFrame::EventsLost`]，主在 run 上记一条看得见的「丢了 N 条」，
+//! 把游标推过去接着收——不卡住，也不静默丢。③ `StaleReport`、`ProjectFile`、`Version`、`Probes` 没有回执，
 //! 重连后节点重发最新一份即可（幂等覆盖）；`McpCall` 丢了由桥超时后 agent 重试，主按 `call_id` 幂等。
 
 use schemars::JsonSchema;
@@ -55,6 +58,8 @@ pub enum NodeFrame {
     BlobPut(BlobChunk),
     /// 节点发现 `ut-project.yaml` 变了（含新建、删除、解析不了），推原文给主解析。
     ProjectFile(ProjectFileReport),
+    /// 一段补不出的事件（S1 接线 ②，只做加法）：主在 run 上记「丢了 N 条」，游标推到 `to_seq`。
+    EventsLost(EventsLost),
 }
 
 /// 主 → 节点。
@@ -327,6 +332,28 @@ pub struct Injection {
     pub progress: Option<ProgressView>,
 }
 
+/// 节点补不出的一段事件 `from_seq..=to_seq`（同一 `(run, attempt)`）。主只在 `from_seq ≤ last + 1 ≤ to_seq`
+/// 时接受：记一条可见的通知条目，`last_event_seq` 推到 `to_seq`；在它前面还缺事件的先不收（节点按游标补发后重报）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct EventsLost {
+    pub fence: Fence,
+    pub from_seq: u64,
+    pub to_seq: u64,
+    pub reason: EventsLostReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EventsLostReason {
+    /// 断线期间本地缓冲满了，丢了最早的。
+    BufferFull,
+    /// 发出去还没确认的日志满了，丢了最早的。
+    JournalFull,
+    /// 以后加的原因；老的一方按「别的」显示。
+    #[serde(other)]
+    Other,
+}
+
 /// 一个 run 在主这边的事件水位（`HeartbeatAck.runs`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RunCursor {
@@ -416,7 +443,8 @@ pub struct SeatGrant {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AgentEventFrame {
     pub fence: Fence,
-    /// run 内单调；主按 `(run, attempt, seq)` 去重。
+    /// 每个 `(run, attempt)` 从 1 起连续（见模块文档的编号契约）；主按 `(run, attempt, seq)` 去重，
+    /// 跳号的拒收待补，补不出的由 [`NodeFrame::EventsLost`] 跳过。
     pub seq: u64,
     pub ts: TsMs,
     pub event: AgentEvent,
