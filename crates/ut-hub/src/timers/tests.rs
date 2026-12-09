@@ -148,7 +148,7 @@ fn lane_timer_posts_once_per_due_and_catches_up_once() {
         })
         .unwrap();
     assert_eq!(inputs.len(), 2);
-    assert_eq!(inputs[0].0, format!("job:daily:{due0}"));
+    assert!(inputs[0].0.starts_with(&format!("job:daily:{due0}:")));
     assert_eq!(inputs[0].1, "timer");
     assert_eq!(inputs[0].2, "job");
     let payload: InputPayload = serde_json::from_str(&inputs[1].3).unwrap();
@@ -634,4 +634,106 @@ async fn scheduler_loop_fires_and_wakes_on_upsert() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     handle.abort();
+}
+
+/// The redefinition chain the proptest found (seed `75d9e954…`): one id goes every 5 min → every 60 s →
+/// once, each new definition starting at a due the previous one already delivered. Each definition is a
+/// new schedule (upsert reschedules on a changed cadence), so each fires exactly once there; re-upserting
+/// the finished once-timer does not fire it again.
+fn redefine_chain(store: &Store, lane: Option<&str>, h: &Handlers) -> Vec<(TsMs, TsMs)> {
+    let d = ms("2026-01-05T07:00:00Z");
+    let mut out = Vec::new();
+    for cadence in [
+        Cadence::Every(Duration::from_secs(300)),
+        Cadence::Every(Duration::from_secs(60)),
+        Cadence::Once,
+    ] {
+        let mut s = spec("fu_x", cadence);
+        s.kind = TimerKind::Followup;
+        s.lane = lane.map(|l| LaneId(l.into()));
+        s.first_due = Some(d);
+        assert_eq!(upsert(store, s), d);
+        let fired = fire(store, d, h.clone()).fired;
+        assert_eq!(fired.len(), 1, "a new definition fires at its first due");
+        out.push((fired[0].due_at, row(store, "fu_x").0));
+    }
+    assert_eq!(row(store, "fu_x").1, "done");
+    // Same once definition again (every boot reloads it): stays done, no second fire.
+    let mut s = spec("fu_x", Cadence::Once);
+    s.kind = TimerKind::Followup;
+    s.lane = lane.map(|l| LaneId(l.into()));
+    s.first_due = Some(d);
+    upsert(store, s);
+    assert!(fire(store, d + 1_000, h.clone()).fired.is_empty());
+    assert_eq!(row(store, "fu_x").1, "done");
+    out
+}
+
+#[test]
+fn redefined_timer_fires_once_at_a_due_the_old_schedule_delivered() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    let (h, fail, ok) = flaky();
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    let d = ms("2026-01-05T07:00:00Z");
+    // (fired due, due after the fire): each schedule moves on by its own rule.
+    assert_eq!(
+        redefine_chain(&store, None, &h),
+        vec![(d, d + 300_000), (d, d + 60_000), (d, d)]
+    );
+    assert_eq!(*ok.lock().unwrap(), vec![("fu_x".to_owned(), d); 3]);
+}
+
+/// Lane timers dedupe on `source_msg_id`; with `<id>:<due>` alone the second and third definitions'
+/// fires were swallowed as replays and the timer still ended `done`/`ok` — lost fires.
+#[test]
+fn redefined_lane_timer_posts_each_definition_and_dedupes_refires() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    store
+        .write_blocking(|tx| {
+            ensure_lane(
+                tx,
+                &LaneSpec::new(
+                    "th_fu",
+                    ThreadKind::General,
+                    Domain::Personal,
+                    RoleName::Main,
+                ),
+            )
+        })
+        .unwrap();
+    redefine_chain(&store, Some("th_fu"), &Handlers::new());
+    let keys = |store: &Store| -> Vec<String> {
+        store
+            .read_blocking(|c| {
+                c.prepare("SELECT source_msg_id FROM inputs WHERE source = 'timer' ORDER BY id")?
+                    .query_map([], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(StoreError::from)
+            })
+            .unwrap()
+    };
+    let posted = keys(&store);
+    assert_eq!(posted.len(), 3, "one input per definition: {posted:?}");
+    let d = ms("2026-01-05T07:00:00Z");
+    assert!(posted.iter().all(|k| k.starts_with(&format!("fu_x:{d}:"))));
+
+    // One schedule re-firing a due it already posted (clock stepped back onto it) stays one input.
+    let mut s = spec("job:step", Cadence::Every(Duration::from_secs(300)));
+    s.lane = Some(LaneId("th_fu".into()));
+    s.first_due = Some(d);
+    upsert(&store, s);
+    fire(&store, d, Handlers::new());
+    fire(&store, d + 300_000, Handlers::new());
+    // Back to just before `d`: the due is pulled back onto `d`, which fires again.
+    let out = fire(&store, d - 1, Handlers::new());
+    assert!(out.fired.is_empty());
+    assert_eq!(row(&store, "job:step").0, d);
+    assert_eq!(fire(&store, d, Handlers::new()).fired.len(), 1);
+    let step: Vec<String> = keys(&store)
+        .into_iter()
+        .filter(|k| k.starts_with("job:step:"))
+        .collect();
+    assert_eq!(step.len(), 2, "re-fire of a posted due deduped: {step:?}");
 }

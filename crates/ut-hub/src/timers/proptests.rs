@@ -73,6 +73,9 @@ struct Row {
     retry_at: Option<i64>,
 }
 
+/// (timer, definition generation, due).
+type Delivery = (String, u32, TsMs);
+
 struct World {
     _dir: TempDir,
     store: Store,
@@ -83,9 +86,13 @@ struct World {
     real: TsMs,
     now: TsMs,
     specs: HashMap<usize, TimerSpec>,
-    /// Successful deliveries per (timer, due).
-    delivered: Arc<Mutex<HashMap<(String, TsMs), u32>>>,
-    /// Last delivered due per periodic timer, and whether the clock stepped back since.
+    /// Definition generation per timer: bumped when an upsert reschedules (see [`reschedules`]).
+    generation: HashMap<String, u32>,
+    /// Successful deliveries per (timer, generation, due). A new definition is a new schedule and may
+    /// legitimately fire at a due an old one already delivered, so counts are per generation.
+    delivered: Arc<Mutex<HashMap<Delivery, u32>>>,
+    /// Last delivered due per periodic timer in its current generation, and whether the clock stepped
+    /// back since.
     last_due: HashMap<String, (TsMs, bool)>,
     /// Timers whose `due_at` was last set by a fire (the period bound applies to them).
     settled: HashMap<String, bool>,
@@ -117,6 +124,7 @@ impl World {
             real: t0,
             now: t0,
             specs: HashMap::new(),
+            generation: HashMap::new(),
             delivered: Arc::default(),
             last_due: HashMap::new(),
             settled: HashMap::new(),
@@ -181,6 +189,14 @@ impl World {
                     created_by: "prop".into(),
                 };
                 self.upsert(spec.clone());
+                if self
+                    .specs
+                    .get(&id)
+                    .is_none_or(|old| reschedules(old, &spec))
+                {
+                    *self.generation.entry(IDS[id].into()).or_default() += 1;
+                    self.last_due.remove(IDS[id]);
+                }
                 self.specs.insert(id, spec);
                 self.settled.insert(IDS[id].into(), false);
             }
@@ -239,7 +255,7 @@ impl World {
                 .delivered
                 .lock()
                 .unwrap()
-                .entry((f.id.clone(), f.due_at))
+                .entry(self.key(&f.id, f.due_at))
                 .or_default() += 1;
             let periodic = self
                 .row(&f.id)
@@ -294,6 +310,11 @@ impl World {
         }
     }
 
+    fn key(&self, id: &str, due: TsMs) -> Delivery {
+        let g = self.generation.get(id).copied().unwrap_or(0);
+        (id.to_owned(), g, due)
+    }
+
     fn check(&self) {
         let delivered = self.delivered.lock().unwrap();
         for (id, spec) in &self.specs {
@@ -302,7 +323,7 @@ impl World {
                 continue;
             }
             let n = delivered
-                .get(&(IDS[*id].to_owned(), r.due))
+                .get(&self.key(IDS[*id], r.due))
                 .copied()
                 .unwrap_or(0);
             assert!(n <= 1, "once-timer {} delivered {n} times", IDS[*id]);
@@ -387,7 +408,7 @@ impl World {
             let r = self.row(IDS[*id]).unwrap();
             assert_eq!(r.status, "done", "once-timer {} never finished", IDS[*id]);
             let n = delivered
-                .get(&(IDS[*id].to_owned(), r.due))
+                .get(&self.key(IDS[*id], r.due))
                 .copied()
                 .unwrap_or(0);
             assert!(n == 1 || r.last_result.as_deref() == Some("gave_up"));
@@ -395,8 +416,19 @@ impl World {
     }
 }
 
+/// Whether upserting `new` over `old` starts a new schedule (the contract of [`upsert_in_tx`]): a changed
+/// cadence does, and so does a once-timer moved to another time. The same periodic cadence keeps its
+/// pending due and the same once time keeps its state, `done` included, so those continue the generation.
+fn reschedules(old: &TimerSpec, new: &TimerSpec) -> bool {
+    old.cadence != new.cadence || (new.cadence == Cadence::Once && old.first_due != new.first_due)
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 96, ..ProptestConfig::default() })]
+    // `PROPTEST_CASES` raises the count for soak runs (an explicit `cases` would otherwise ignore it).
+    #![proptest_config(ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(96),
+        ..ProptestConfig::default()
+    })]
 
     #[test]
     fn timers_state_machine(ops in prop::collection::vec(op(), 1..80)) {

@@ -3,7 +3,8 @@
 //! Definitions live in `jobs.yaml` / `ut-project.yaml` and are upserted here at load; this table only
 //! holds run state. A timer fires inside one write transaction that both delivers it and moves `due_at`
 //! on, so a fire is never lost or doubled across crashes:
-//! - lane timers post an input with `source_msg_id = <timer_id>:<due_at>` (deduped even if re-fired);
+//! - lane timers post an input with `source_msg_id = <timer_id>:<due_at>:<schedule>` (deduped even if
+//!   re-fired; see [`dedupe_key`] for why the schedule is in it);
 //! - other kinds (probe, outbox retry, release …) call a [`TimerHandler`] registered for the kind, in the
 //!   same transaction (behind a savepoint, so one failing handler does not block the rest).
 //!
@@ -517,7 +518,8 @@ pub fn fire_due(
             missed,
             payload: serde_json::from_str(&payload).unwrap_or(serde_json::Value::Null),
         };
-        match deliver(tx, &fired, handlers) {
+        let key = dedupe_key(&fired, cron.as_deref(), every);
+        match deliver(tx, &fired, &key, handlers) {
             Ok(()) => {
                 let result = if fired.catchup { "catchup" } else { "ok" };
                 settle(tx, &id, next, now, result, 0)?;
@@ -607,9 +609,14 @@ fn count_cron_missed(cron: &Cron, due_at: TsMs, now: TsMs, tz: &TimeZone) -> u32
 
 /// Delivers one fire behind a savepoint. A fire nobody takes (lane gone, no handler) is an error like any
 /// other failed delivery, so a once-timer retries and then gives up loudly instead of ending silently.
-fn deliver(tx: &WriteTx<'_>, fired: &Fired, handlers: &Handlers) -> Result<(), TimerError> {
+fn deliver(
+    tx: &WriteTx<'_>,
+    fired: &Fired,
+    key: &str,
+    handlers: &Handlers,
+) -> Result<(), TimerError> {
     tx.execute_batch("SAVEPOINT timer_fire")?;
-    let result = deliver_inner(tx, fired, handlers);
+    let result = deliver_inner(tx, fired, key, handlers);
     match &result {
         Ok(_) => tx.execute_batch("RELEASE timer_fire")?,
         Err(_) => tx.execute_batch("ROLLBACK TO timer_fire; RELEASE timer_fire")?,
@@ -617,7 +624,33 @@ fn deliver(tx: &WriteTx<'_>, fired: &Fired, handlers: &Handlers) -> Result<(), T
     result
 }
 
-fn deliver_inner(tx: &WriteTx<'_>, fired: &Fired, handlers: &Handlers) -> Result<(), TimerError> {
+/// `source_msg_id` of a lane fire: `<timer_id>:<due_at>:<8 hex of the schedule>`.
+///
+/// The inbox dedupes on it and reports a replay as success, so a key shared by two different fires
+/// silently drops the second. `<timer_id>:<due_at>` alone was shared: an upsert that changes the schedule
+/// (periodic → once, another period) starts a new one from `first_due`, and that can be a due the old
+/// schedule already delivered; the new fire was marked `ok` with no input posted. The schedule (kind, lane,
+/// cadence — what an upsert reschedules on) keeps re-fires of one schedule deduped (clock stepped back
+/// onto a due it already fired) and gives a changed one its own key. Changing back to an earlier schedule
+/// at a due that schedule already delivered stays deduped: same job, same time, already posted.
+fn dedupe_key(fired: &Fired, cron: Option<&str>, every: Option<i64>) -> String {
+    let schedule = format!(
+        "{}\n{}\n{}\n{}",
+        crate::lane::wire_str(&fired.kind),
+        fired.lane.as_ref().map_or("", |l| l.0.as_str()),
+        cron.unwrap_or(""),
+        every.map(|ms| ms.to_string()).unwrap_or_default()
+    );
+    let h = crate::config::sha256_hex(schedule.as_bytes());
+    format!("{}:{}:{}", fired.id, fired.due_at, &h[..8])
+}
+
+fn deliver_inner(
+    tx: &WriteTx<'_>,
+    fired: &Fired,
+    key: &str,
+    handlers: &Handlers,
+) -> Result<(), TimerError> {
     if let Some(lane) = &fired.lane {
         let text = fired
             .payload
@@ -639,7 +672,7 @@ fn deliver_inner(tx: &WriteTx<'_>, fired: &Fired, handlers: &Handlers) -> Result
                 InputKind::Timer
             },
             source: "timer".into(),
-            source_msg_id: format!("{}:{}", fired.id, fired.due_at),
+            source_msg_id: key.to_owned(),
             origin: Origin {
                 kind: OriginKind::Job,
                 label,
