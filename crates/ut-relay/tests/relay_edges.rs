@@ -21,13 +21,6 @@ fn credit_of(body: &[u8]) -> u32 {
     u32::from_be_bytes(body.try_into().expect("credit body"))
 }
 
-fn close_of(body: &[u8]) -> (u16, String) {
-    (
-        u16::from_be_bytes([body[0], body[1]]),
-        String::from_utf8(body[2..].to_vec()).expect("utf8 reason"),
-    )
-}
-
 /// Next non-`Credit` frame for the hub, folding `Credit` for `cid` into `window`.
 async fn hub_next_tracked(
     ws: &mut Ws,
@@ -95,7 +88,9 @@ async fn wait_for_connections(relay: &ut_relay::RelayHandle, want: usize, within
 }
 
 /// N1: a hub link reading 1 MiB/s while one peer uploads flat out. A new session must still get
-/// its `Open` early and complete the handshake instead of timing out with 4408.
+/// its `Open` early and complete the handshake instead of timing out with 4408. The first-reply
+/// limit (1.5 s) is below how long the `Open` waits behind the upload (~2 s), so a clock started
+/// at attach instead of when the `Open` is written fails here.
 #[tokio::test]
 async fn new_session_handshakes_while_a_slow_hub_is_saturated() {
     const HUB_BYTES_PER_S: f64 = 1024.0 * 1024.0;
@@ -103,7 +98,7 @@ async fn new_session_handshakes_while_a_slow_hub_is_saturated() {
     let relay = start_relay(
         &[&hub],
         Limits {
-            first_reply_ms: 6_000,
+            first_reply_ms: 1_500,
             ..test_limits()
         },
     )
@@ -370,10 +365,10 @@ async fn peer_that_never_answers_a_close_is_released_after_the_linger() {
     relay.shutdown().await;
 }
 
-/// N4: an invalid envelope from the hub still costs one credit, so garbage can't run past the
-/// window; the first frame beyond it ends the session.
+/// N4 + C1: an invalid envelope from the hub costs one credit, and the relay returns it at once
+/// (nothing reached the peer queue, so no dequeue would). The window is whole again afterwards.
 #[tokio::test]
-async fn invalid_envelopes_from_the_hub_cost_credit() {
+async fn invalid_envelopes_cost_credit_that_comes_back_at_once() {
     const WINDOW: usize = 8;
     let hub = FakeHub::new("token");
     let relay = start_relay(
@@ -388,24 +383,93 @@ async fn invalid_envelopes_from_the_hub_cost_credit() {
     let mut hub_ws = connect_hub(addr, &hub.id.0, &hub.token).await.expect("hub");
     let cid = ChannelId::random().expect("cid");
     let (mut ws, _) = connect_peer(addr, &hub.id, cid, None).await.expect("peer");
-    let (_pc, mut hc, mut window) = tracked_handshake(&mut hub_ws, &hub.kp, &mut ws, cid).await;
-    // m2 used one credit; the rest goes on frames that aren't envelopes.
+    let (mut pc, mut hc, mut window) = tracked_handshake(&mut hub_ws, &hub.kp, &mut ws, cid).await;
+    // m2 used one credit; spend the rest on frames that aren't envelopes.
+    let mut spent = 0;
     while window.take() {
         hub_send_raw(
             &mut hub_ws,
             link::encode(LinkTag::Data, cid, &[0xee; 40]).expect("frame"),
         )
         .await;
+        spent += 1;
     }
-    hub_send_msg(&mut hub_ws, &mut hc, b"one too many").await;
-    let body = loop {
-        let (tag, c, body) = hub_next(&mut hub_ws).await;
-        if (tag, c) == (LinkTag::Close, cid) {
-            break body;
+    assert!(spent > 0);
+    // Without the immediate top-up no `Credit` would come: the read below times out.
+    while window.available() < WINDOW as u64 {
+        let (tag, c, body) = hub_next_raw(&mut hub_ws).await;
+        assert_eq!((tag, c), (LinkTag::Credit, cid), "only credit comes back");
+        window.grant(credit_of(&body));
+    }
+    assert_eq!(window.available(), WINDOW as u64, "exactly the full window");
+    for i in 0..WINDOW as u32 {
+        assert!(window.take());
+        hub_send_msg(&mut hub_ws, &mut hc, &i.to_be_bytes()).await;
+    }
+    for i in 0..WINDOW as u32 {
+        assert_eq!(peer_recv_msg(&mut ws, &mut pc).await, i.to_be_bytes());
+    }
+    relay.shutdown().await;
+}
+
+/// N6: the close linger starts only once the writer has flushed. A peer that reads slowly (the
+/// flush takes well over the 5 s linger) and keeps pinging must still get every frame, then the
+/// close code. Starting the linger at the close decision would stop reading mid-flush; the
+/// peer's pings then sit unread and closing the socket resets it, losing the tail and the code.
+#[tokio::test]
+async fn close_linger_starts_after_the_flush() {
+    const FRAMES: usize = 60;
+    let hub = FakeHub::new("token");
+    let relay = start_relay(
+        &[&hub],
+        Limits {
+            peer_queue_frames: 64,
+            ..test_limits()
+        },
+    )
+    .await;
+    let addr = relay.local_addr();
+    let mut hub_ws = connect_hub(addr, &hub.id.0, &hub.token).await.expect("hub");
+    let cid = ChannelId::random().expect("cid");
+    let (mut ws, _) = connect_peer_with(addr, &hub.id, cid, None, None, Some(SMALL_RCVBUF))
+        .await
+        .expect("peer");
+    let (_pc, _hc, mut window) = tracked_handshake(&mut hub_ws, &hub.kp, &mut ws, cid).await;
+    assert!(window.available() >= FRAMES as u64);
+    for seq in 0..FRAMES as u64 {
+        assert!(window.take());
+        let env =
+            Envelope::new(EnvelopeKind::Transport, cid, 100 + seq, vec![9; 60_000]).expect("env");
+        hub_send_env(&mut hub_ws, &env).await;
+    }
+    hub_send_close(&mut hub_ws, cid, 4001, "done").await;
+    let hub_reader = tokio::spawn(async move { while hub_ws.next().await.is_some() {} });
+
+    let t = Instant::now();
+    let mut got = 0;
+    let code = loop {
+        tokio::time::sleep(Duration::from_millis(160)).await;
+        // Traffic the relay must keep reading while it flushes.
+        let _ = ws.send(Message::Ping(Vec::new().into())).await;
+        match next_msg(&mut ws).await {
+            Got::Binary(b) => {
+                assert_eq!(Envelope::decode(&b).expect("env").seq, 100 + got);
+                got += 1;
+            }
+            Got::Closed(code) => break code,
         }
     };
-    assert_eq!(close_of(&body), (close::PROTOCOL, "no_credit".to_owned()));
-    assert_eq!(expect_peer_closed(&mut ws).await, Some(close::SLOW));
+    let took = t.elapsed();
+    assert_eq!(
+        got, FRAMES as u64,
+        "every frame before the close ({took:?})"
+    );
+    assert_eq!(code, Some(4001));
+    assert!(
+        took > Duration::from_secs(6),
+        "flush outlasted the linger ({took:?})"
+    );
+    hub_reader.abort();
     relay.shutdown().await;
 }
 
@@ -435,4 +499,34 @@ async fn shutdown_sends_1001_everywhere_and_waits_for_the_sockets() {
     for r in readers {
         assert_eq!(r.await.expect("reader"), Some(close::GOING_AWAY));
     }
+}
+
+/// D6: the relay answers every hub upgrade with `x-ut-link-version` = the lower of the two
+/// versions (absent on the request = 1); a malformed value is a 400.
+#[tokio::test]
+async fn link_version_is_negotiated_down_in_the_upgrade() {
+    let hub = FakeHub::new("token");
+    let relay = start_relay(&[&hub], test_limits()).await;
+    let addr = relay.local_addr();
+    for (asked, want) in [(None, "1"), (Some("1"), "1"), (Some("7"), "1")] {
+        let (mut ws, answered) = connect_hub_versioned(addr, &hub.id.0, &hub.token, asked)
+            .await
+            .expect("hub");
+        assert_eq!(answered.as_deref(), Some(want), "asked {asked:?}");
+        assert_eq!(hub_next_raw(&mut ws).await.0, LinkTag::Synced);
+        drop(ws);
+    }
+    for bad in ["0", "01", "+2", "1.0", "x", "99999999999"] {
+        let err = connect_hub_versioned(addr, &hub.id.0, &hub.token, Some(bad))
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{bad:?} accepted"));
+        match err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status().as_u16(), 400, "{bad:?}");
+            }
+            other => panic!("{bad:?}: {other:?}"),
+        }
+    }
+    relay.shutdown().await;
 }

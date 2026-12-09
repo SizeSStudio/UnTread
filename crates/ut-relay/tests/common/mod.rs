@@ -18,8 +18,8 @@ use ut_protocol::frame::{ChannelId, Envelope, EnvelopeKind, SecureChannel};
 use ut_protocol::noise::{NoiseHandshake, StaticKeypair};
 use ut_protocol::relay_deploy::link::{self, LinkFrame, LinkTag, MAX_LINK_FRAME_BYTES};
 use ut_protocol::relay_deploy::{
-    HEADER_HUB_ID, HEADER_REAL_IP, HEADER_RESUME, HUB_PATH, derive_hub_id, peer_path,
-    relay_token_digest,
+    HEADER_HUB_ID, HEADER_LINK_VERSION, HEADER_REAL_IP, HEADER_RESUME, HUB_PATH, derive_hub_id,
+    peer_path, relay_token_digest,
 };
 use ut_relay::{HubEntry, Limits, RelayConfig, RelayHandle, RelayServer};
 
@@ -128,6 +128,37 @@ pub async fn connect_hub_with(
     let tcp = tcp_connect(addr, rcvbuf).await;
     let (ws, _) = tokio_tungstenite::client_async_with_config(req, tcp, Some(ws_config())).await?;
     Ok(ws)
+}
+
+/// Registers with `x-ut-link-version: <asked>` (if any); returns the version the `101` answered.
+pub async fn connect_hub_versioned(
+    addr: SocketAddr,
+    hub_id: &str,
+    token: &str,
+    asked: Option<&str>,
+) -> Result<(Ws, Option<String>), WsError> {
+    let mut req = format!("ws://{addr}{HUB_PATH}")
+        .into_client_request()
+        .expect("request");
+    req.headers_mut()
+        .insert(HEADER_HUB_ID, HeaderValue::from_str(hub_id).expect("hdr"));
+    req.headers_mut().insert(
+        "authorization",
+        HeaderValue::from_str(&format!("Bearer {token}")).expect("hdr"),
+    );
+    if let Some(v) = asked {
+        req.headers_mut()
+            .insert(HEADER_LINK_VERSION, HeaderValue::from_str(v).expect("hdr"));
+    }
+    let tcp = tcp_connect(addr, None).await;
+    let (ws, resp) =
+        tokio_tungstenite::client_async_with_config(req, tcp, Some(ws_config())).await?;
+    let answered = resp
+        .headers()
+        .get(HEADER_LINK_VERSION)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    Ok((ws, answered))
 }
 
 /// Opens (or resumes) a peer session; returns the socket and the resume token the relay issued.

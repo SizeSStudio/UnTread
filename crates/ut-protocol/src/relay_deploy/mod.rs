@@ -19,27 +19,37 @@
 //! 3. On `101` keep the [`HEADER_RESUME`] token from the response (32 lowercase hex) next to the
 //!    Noise state; it is the only proof the session is yours.
 //! 4. Send Noise message 1 as the only frame (≤ [`MAX_FIRST_FRAME_BYTES`]) and wait for message 2.
-//!    The relay holds any further frame until the hub's first reply, and ends the session with
-//!    [`close::FIRST_REPLY_TIMEOUT`] if the hub hasn't replied `first_reply_ms` (10 s) after it
-//!    was told about the session.
+//!    The relay holds any further frame until the hub's first reply. Don't run your own timer for
+//!    message 2: the relay ends the session with [`close::FIRST_REPLY_TIMEOUT`] when the hub is
+//!    late, and its clock starts only once the hub has been told (*Hub: connect*), which on a busy
+//!    hub link can be well after your `101`. A silent socket is still a drop (*Keepalive*).
 //! 5. Read the socket continuously for the whole session (see *Keepalive*).
+//!
+//! The handshake is complete for the peer once it has read message 2.
 //!
 //! # Peer: resume
 //!
-//! After a drop without a close code, or with a code whose action below is *resume*, redial the
-//! **same** path with `x-ut-resume: <token>` within `resume_grace_s` (30 s):
+//! After a drop without a close code, or with a code whose action in [`close`] is *resume*, redial
+//! the **same** path with `x-ut-resume: <token>` within `resume_grace_s` (30 s), but only if the
+//! handshake was complete. A session dropped before message 2 is never resumed: start over on a
+//! new channel.
 //!
-//! - `101` echoing the same token: the same session; keep the Noise state, then reconcile.
-//! - `101` then close [`close::SESSION_GONE`] (4411): the session is gone; start over on a new
-//!   channel. A `101` echoing a *different* token means the same (this relay never sends one).
+//! - `101`: the response echoes the token you sent whether or not the session still exists, so
+//!   the echo confirms nothing. If the session is gone the relay sends close
+//!   [`close::SESSION_GONE`] (4411) right after the `101`: treat every frame you sent on that
+//!   socket as lost and start over on a new channel. If no 4411 comes, it is the same session:
+//!   keep the Noise state and reconcile.
 //! - HTTP `409`: someone holds that channel with another token; start over on a new channel.
+//! - Any other refusal: see *Upgrade refusals*.
 //!
 //! *Start over on a new channel* = drop the old Noise state and token, pick a new random
 //! `ChannelId`, handshake again, reconcile. Never handshake again on the old channel id.
 //!
 //! A newer socket of yours takes the session over; the relay closes the older one (if still open)
-//! with [`close::REPLACED`]. A 4409 on a socket you already replaced is expected: don't touch the
-//! session or its Noise state because of it.
+//! with [`close::REPLACED`] (4409). A 4409 on a socket you have already replaced is expected:
+//! ignore it, and don't touch the session or its Noise state. A 4409 on your current socket with
+//! no newer socket of yours in flight means someone else resumed with your token: start over on a
+//! new channel.
 //!
 //! # Loss and reconciliation
 //!
@@ -55,15 +65,23 @@
 //! before it), or from the registration sync. So:
 //!
 //! - **Hub**: on every `Resumed` reconcile that session at once. A hub with no Noise state for it
-//!   (restarted, already dropped it) answers `Close` with [`close::SESSION_GONE`] instead; the
-//!   relay forwards 4411 and the peer starts over on a new channel. `/api/v1`: send a `Beat` with
-//!   the current `seq` right away. `/node/v1`: send `HeartbeatAck` right away and re-send every
-//!   `NodeCommand` without a `CommandResult` (the node runs a command id once).
-//! - **Peer**: after its own resume, and on every `Beat` / `HeartbeatAck` (the peer can't see a
-//!   hub-side re-registration), assume anything unanswered was lost. `/api/v1`: a `Beat.seq` past
-//!   the cursor → `Subscribe { after: cursor }`; re-send every request without a reply (writes are
-//!   idempotent by `client_op_id`, queries are reads); `Delta` gaps wait for the next `Snapshot`.
-//!   Uploads continue from the first chunk without a reply (*Large payloads*, G3).
+//!   (restarted, already dropped it, handshake not complete: *Hub: connect*) answers `Close` with
+//!   [`close::SESSION_GONE`] instead; the relay forwards 4411 and the peer starts over on a new
+//!   channel. `/api/v1`: send a `Beat` with the current `seq` right away. `/node/v1`: send
+//!   `HeartbeatAck` right away and re-send every `NodeCommand` without a `CommandResult`.
+//! - **Peer**: after its own resume, assume anything unanswered was lost. Without a resume of its
+//!   own it can't see a hub-side loss (a re-registration), so on every `Beat` / `HeartbeatAck` it
+//!   assumes lost what it sent **before the previous** `Beat` / `HeartbeatAck` and still has no
+//!   reply (younger requests may simply be in progress). `/api/v1`: a `Beat.seq` past the cursor →
+//!   `Subscribe { after: cursor }`; re-send those requests (writes are idempotent by
+//!   `client_op_id`, queries are reads); `Delta` gaps wait for the next `Snapshot`. Uploads
+//!   continue from the first chunk without a reply (*Large payloads*, G3).
+//! - **`/node/v1`** (details in [`crate::node`], which is authoritative): ① the node answers a
+//!   command id it has seen with the `CommandResult` it stored (still running: its current state),
+//!   never by silently ignoring it, so a re-sent command always gets an answer; ② node → hub
+//!   `Event`s are recovered from the hub's side: `HeartbeatAck` and `Welcome` carry each run's
+//!   `last_event_seq` (the last `seq` the hub holds), and the node re-sends that run's events
+//!   after it.
 //! - **Half-reassembled messages**: a message sealed into several envelopes can lose some of them.
 //!   `SecureChannel` keeps the parts (at most `DEFAULT_MAX_INFLIGHT_MESSAGES` such messages, then
 //!   `TooManyInflightMessages`). Keep messages that may be in flight at a resume to one envelope
@@ -75,49 +93,87 @@
 //! The relay pings every socket every `ping_s` (25 s). A socket it hears nothing from (no frame,
 //! not even a pong) for two periods (50 s) is closed with [`close::IDLE`]; one that doesn't accept
 //! a write for 50 s is dropped. WebSocket libraries answer pings only while the socket is being
-//! read, so read continuously, even when idle. Peers may ping too; it counts as traffic.
+//! read, so read continuously, even when idle. Peers may ping too; it counts as traffic. An
+//! endpoint that hears nothing at all (not even a ping) for 50 s may treat the socket as dropped
+//! without a close code.
 //!
 //! # Upgrade refusals (HTTP, before `101`)
 //!
 //! | status | route | meaning | do |
 //! |---|---|---|---|
-//! | 400 | any | query string, or malformed `x-ut-resume` | fix the client |
-//! | 401 | hub | unknown `x-ut-hub-id` or wrong token; counts toward a ban | fix config; retry ≥ 60 s |
+//! | 400 | any | query string, malformed `x-ut-resume` or `x-ut-link-version` | fix the client |
+//! | 401 | hub | unknown `x-ut-hub-id` or wrong token; counts toward a ban | fix config; wait ≥ 60 s |
 //! | 403 | hub | this IP is banned after repeated wrong tokens (the right token still works) | fix the token |
 //! | 404 | any | unknown path, non-canonical `hub_id`/`channel_id`, all-zero channel | fix the client |
 //! | 409 | peer | channel held by a session whose token you don't have | new channel |
-//! | 429 | any | per-IP connection rate (`conn_per_min`, 20/min) | back off, see below |
+//! | 429 | any | per-IP connection rate (`conn_per_min`, 20/min) | back off |
 //! | 503 | any | `max_connections`, `max_hubs`, `max_sessions_per_hub`, or relay shutting down | back off |
+//! | other | any | not from the relay (e.g. 502/504 from a proxy in front of it) | as 503 |
 //!
-//! Reconnect backoff for every endpoint: exponential with full jitter, **at least 3 s** before
-//! the first retry after a 429 or 503 (the rate bucket refills one connection per 3 s), at most
-//! 60 s. Everyone behind one NAT (or one IPv6 /64) shares one bucket, so don't burst on start-up:
-//! space new sockets out, and resume rather than open new channels where you can.
+//! Reconnect backoff for every endpoint: exponential with full jitter, at most 60 s, and **at
+//! least 3 s** before the first retry after a 429, a 503 or an unlisted status (the rate bucket
+//! refills one connection per 3 s). After a 401 wait **at least 60 s** before every retry: this
+//! floor is not subject to the 60 s cap. Everyone behind one NAT (or one IPv6 /64) shares one rate
+//! bucket, so don't burst on start-up: space new sockets out, and resume rather than open new
+//! channels where you can.
 //!
 //! # Close codes (after `101`)
 //!
 //! See [`close`] for what each code means and what a peer or hub does with it. Codes from the hub
 //! (`1000`, `4000..=4999`) are forwarded as-is (see [`sanitize_close`]); `4400..=4499` keep the
 //! meanings in [`close`] whoever sends them, and hubs use `4000..=4399` for their own reasons.
+//! A code you don't know (a newer relay's, or a hub reason your build doesn't know): a peer treats
+//! the session as over and starts over on a new channel after backoff; a hub re-registers after
+//! backoff.
 //!
 //! # Hub: connect
 //!
-//! Dial `wss://<relay>/v1/hub` with [`HEADER_HUB_ID`] and `Authorization: Bearer <relay token>`.
-//! On `101` the relay first names every session it still holds (`Resumed` + `Credit`, or
-//! `Detached`), then sends `Synced`; drop any session not named before `Synced`. Every
-//! [`link::SendWindow`] starts at zero on each registration; spend one credit per `Data`. Details,
-//! ordering and the per-session lifecycle: [`link`].
+//! Dial `wss://<relay>/v1/hub` with [`HEADER_HUB_ID`] and `Authorization: Bearer <relay token>`,
+//! optionally [`HEADER_LINK_VERSION`] (*Versions*). On `101` the relay first names every session
+//! it still holds (`Resumed`, followed by a `Credit` when the peer queue has room; or `Detached`),
+//! then sends `Synced`; drop any session not named before `Synced`. Every [`link::SendWindow`]
+//! starts at zero on each registration; spend one credit per `Data`. Details, ordering and the
+//! per-session lifecycle: [`link`].
 //!
-//! After a drop (1001, 4410, network) re-register with backoff within `hub_grace_s` (15 s) so
-//! sessions survive. After [`close::REPLACED`] (4409) another registration with this `hub_id` holds
-//! the link: do **not** reconnect on your own (two hub processes would take it from each other
-//! forever); report it and stop.
+//! - **First reply**: answer Noise message 1 (the first `Data` after `Open`) within
+//!   `first_reply_ms` (10 s) of the relay writing the `Open` to the link, or the relay ends the
+//!   session with [`close::FIRST_REPLY_TIMEOUT`]. Read the link continuously (*Known limits*).
+//! - **Unfinished handshakes**: a session you haven't sent message 2 for is not resumed. Answer
+//!   its `Detached` or `Resumed` with `Close` [`close::SESSION_GONE`]; the peer starts over.
+//! - **Unknown sessions**: for a channel you hold no session for, ignore `Data`, `Credit`,
+//!   `Detached` and `Close` (they crossed a `Close` of yours, or arrived after you dropped it);
+//!   answer only `Resumed` (from a peer, a takeover or the sync) with `Close`
+//!   [`close::SESSION_GONE`]. An `Open` for a channel you still hold replaces it: drop the old
+//!   state and start a new session.
+//!
+//! After a drop (1001, 4410, 1002/1003 after logging the bug, a code you don't know, or a network
+//! error) re-register with backoff within `hub_grace_s` (15 s) so sessions survive.
+//! [`close::REPLACED`] (4409) on your **current** link (the newest one you opened) with no newer
+//! registration of yours in flight means another registration with this `hub_id` holds the link:
+//! do **not** reconnect on your own (two hub processes would take it from each other forever);
+//! report it and stop. A 4409 on an older link of yours (you re-registered before the relay saw
+//! the old one die) is expected: ignore it.
 //!
 //! # Versions
 //!
-//! New link tags or frame meanings are negotiated in the upgrade with [`HEADER_LINK_VERSION`]:
-//! absent means version 1, which is everything in this module. An unknown tag is a protocol
-//! error, so a relay never sends a tag the hub didn't ask for.
+//! New link tags or frame meanings are negotiated in the hub's upgrade with
+//! [`HEADER_LINK_VERSION`], a decimal integer ≥ 1 (no sign, no leading zero; anything else is a
+//! 400):
+//!
+//! - the hub may send the highest version it speaks; absent means 1;
+//! - the relay answers in the `101` with `x-ut-link-version` = the lower of the hub's and its own;
+//!   a `101` without the header means 1;
+//! - the hub uses nothing above the answered version, and the relay sends nothing above it (an
+//!   unknown tag is a protocol error). A version 1 hub may ignore the response header.
+//!
+//! Version 1 is everything in this module. Peer sockets carry envelopes ([`crate::frame`]) and
+//! negotiate nothing here.
+//!
+//! # Known limits
+//!
+//! The first-reply clock starts when the relay has written the `Open` into the link socket's
+//! kernel buffer, not when the hub reads it. A hub that reads its link slower than about
+//! 100 KiB/s while peers upload can still lose new sessions to 4408.
 
 pub mod link;
 
@@ -141,8 +197,8 @@ pub const HEADER_HUB_ID: &str = "x-ut-hub-id";
 pub const HEADER_RESUME: &str = "x-ut-resume";
 /// Set by a reverse proxy on loopback; only trusted when the TCP peer is loopback.
 pub const HEADER_REAL_IP: &str = "x-real-ip";
-/// Hub upgrade header naming the link version it speaks; absent = [`LINK_VERSION`]. Reserved for
-/// later link tags: version 1 relays ignore it.
+/// Link version, decimal `u32` ≥ 1. Hub request: the highest version it speaks (absent = 1).
+/// Relay `101`: the version in use, the lower of the two (absent = 1). See *Versions*.
 pub const HEADER_LINK_VERSION: &str = "x-ut-link-version";
 /// The link version described by [`link`].
 pub const LINK_VERSION: u32 = 1;
@@ -159,7 +215,8 @@ pub const MAX_FIRST_FRAME_BYTES: usize = 4096;
 
 /// WebSocket close codes after `101`, with what the receiver does. *Resume* = redial with the
 /// token (peer) or re-register (hub), with backoff; *new channel* = start over on a new channel
-/// (module docs). A peer that gets no close frame at all (EOF, reset) resumes.
+/// (module docs). A peer that gets no close frame at all (EOF, reset) resumes. Any code not listed
+/// here: peer: new channel after backoff; hub: re-register after backoff.
 pub mod close {
     /// The session ended normally (hub or relay). Peer: new channel when it needs one again.
     pub const NORMAL: u16 = 1000;
@@ -173,19 +230,22 @@ pub mod close {
     pub const UNSUPPORTED: u16 = 1003;
     /// Per-hub session cap reached; nothing was opened. Peer: new channel after backoff.
     pub const TRY_AGAIN: u16 = 1013;
-    /// Hub not registered, or did not come back within its grace. Peer: back off, then resume
-    /// (or a new channel if there is no session yet).
+    /// Hub not registered, or did not come back within its grace; the relay holds no session
+    /// for this channel any more. Peer: back off, then new channel.
     pub const HUB_OFFLINE: u16 = 4404;
     /// The hub did not answer Noise message 1 in time; the session is over. Peer: new channel
     /// after backoff.
     pub const FIRST_REPLY_TIMEOUT: u16 = 4408;
-    /// A newer connection took over. Peer: this socket was replaced by your own resume; leave the
-    /// session alone. Hub: another registration holds this `hub_id`; don't reconnect on your own.
+    /// A newer connection took over. Peer: on a socket you already replaced, ignore it and leave
+    /// the session alone; on your current socket with no newer one of yours in flight, new
+    /// channel. Hub: on an older link of yours, ignore it; on your current link with no newer
+    /// registration in flight, another process holds this `hub_id`: stop, don't reconnect.
     pub const REPLACED: u16 = 4409;
     /// Nothing heard (not even a pong) for two ping periods. Peer: resume. Hub: re-register.
     pub const IDLE: u16 = 4410;
     /// The session is gone (expired, relay restarted, or the hub has no state for it). Peer: new
-    /// channel. Hubs send this for a `Resumed` they hold no Noise state for.
+    /// channel. Hubs send this for a `Resumed` they hold no Noise state for, and for a `Detached`
+    /// or `Resumed` of a session whose handshake they haven't finished.
     pub const SESSION_GONE: u16 = 4411;
     /// The hub sent `Data` beyond its credit; the session is over. Peer: new channel.
     pub const SLOW: u16 = 4429;

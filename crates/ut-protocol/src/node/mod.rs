@@ -6,6 +6,12 @@
 //!
 //! 写入防线：每条带 [`Fence`]。主只认当前 `epoch`（席位 lane）和当前 `attempt`
 //! （每条 lane 的 session 代数），旧的晚到直接丢（`TaskLifecycle`，seat-state-machine.md）。
+//!
+//! 丢帧补法（中继续接、主链路重注册都会两头丢在途帧，`relay_deploy` 模块文档）：
+//! ① 主对没回执的 [`NodeCommand`] 原样重发；节点收到见过的命令 id 回**已存的** [`CommandResult`]
+//! （还在跑就回当前状态），绝不静默忽略。② 节点 → 主的 `Event` 由主带每个 run 的 `last_event_seq`
+//! （主已收到的最后一个 `seq`）在 `HeartbeatAck` / `Welcome` 里告诉节点，节点从它之后补发
+//! （字段由 hub-core #368 加，同名）。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

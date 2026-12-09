@@ -48,9 +48,10 @@ use ut_protocol::relay_deploy::link::{
     self, LINK_HEADER_LEN, LinkFrame, LinkTag, MAX_LINK_FRAME_BYTES,
 };
 use ut_protocol::relay_deploy::{
-    HEADER_HUB_ID, HEADER_REAL_IP, HEADER_RESUME, HEALTH_PATH, HUB_PATH, MAX_FIRST_FRAME_BYTES,
-    PEER_PATH_PREFIX, RESUME_TOKEN_BYTES, close, is_canonical_resume_token, parse_peer_path,
-    peer_path, relay_token_digest, sanitize_close, to_hex,
+    HEADER_HUB_ID, HEADER_LINK_VERSION, HEADER_REAL_IP, HEADER_RESUME, HEALTH_PATH, HUB_PATH,
+    LINK_VERSION, MAX_FIRST_FRAME_BYTES, PEER_PATH_PREFIX, RESUME_TOKEN_BYTES, close,
+    is_canonical_resume_token, parse_peer_path, peer_path, relay_token_digest, sanitize_close,
+    to_hex,
 };
 
 pub use config::{ConfigError, DEFAULT_RELAY_PORT, HubEntry, Limits, RelayConfig};
@@ -261,6 +262,8 @@ impl Drop for ConnGuard {
 enum Route {
     Hub {
         hub_id: HubId,
+        /// Link version agreed in the upgrade, echoed in the `101`.
+        link_version: u32,
     },
     Peer {
         hub_id: HubId,
@@ -505,10 +508,17 @@ impl Shared {
         let cb = |req: &Request, mut resp: Response| -> Result<Response, ErrorResponse> {
             let client = self.client(req, peer.ip());
             let route = self.route(req, client).map_err(reject_http)?;
-            if let Route::Peer { resume, .. } = &route {
-                let v = HeaderValue::from_str(resume)
-                    .map_err(|_| reject_http(StatusCode::INTERNAL_SERVER_ERROR))?;
-                resp.headers_mut().insert(HEADER_RESUME, v);
+            match &route {
+                Route::Peer { resume, .. } => {
+                    let v = HeaderValue::from_str(resume)
+                        .map_err(|_| reject_http(StatusCode::INTERNAL_SERVER_ERROR))?;
+                    resp.headers_mut().insert(HEADER_RESUME, v);
+                }
+                // Always answered, so a hub never has to guess what an absent header meant.
+                Route::Hub { link_version, .. } => {
+                    resp.headers_mut()
+                        .insert(HEADER_LINK_VERSION, HeaderValue::from(*link_version));
+                }
             }
             decided = Some((route, client));
             Ok(resp)
@@ -572,6 +582,13 @@ impl Shared {
         }
 
         if path == HUB_PATH {
+            let link_version = match req.headers().get(HEADER_LINK_VERSION) {
+                None => LINK_VERSION,
+                Some(v) => match v.to_str().ok().and_then(parse_link_version) {
+                    Some(asked) => asked.min(LINK_VERSION),
+                    None => return Err(refuse(StatusCode::BAD_REQUEST)),
+                },
+            };
             let hub = req
                 .headers()
                 .get(HEADER_HUB_ID)
@@ -604,7 +621,10 @@ impl Shared {
             if !inner.hubs.contains_key(&hub_id) && inner.hubs.len() >= l.max_hubs {
                 return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
             }
-            return Ok(Route::Hub { hub_id });
+            return Ok(Route::Hub {
+                hub_id,
+                link_version,
+            });
         }
 
         let Some((hub_id, channel)) = parse_peer_path(path) else {
@@ -655,7 +675,7 @@ impl Shared {
 
     async fn attach(self: &Arc<Self>, ws: Ws, route: Route, client: Client, conn: Arc<ConnGuard>) {
         let refused = match route {
-            Route::Hub { hub_id } => self.attach_hub(ws, hub_id, client.ip, Arc::clone(&conn)),
+            Route::Hub { hub_id, .. } => self.attach_hub(ws, hub_id, client.ip, Arc::clone(&conn)),
             Route::Peer {
                 hub_id,
                 channel,
@@ -936,6 +956,7 @@ impl Shared {
     }
 
     fn on_hub_frame(&self, hub_id: &HubId, epoch: u64, f: LinkFrame<'_>, whole: &Bytes) {
+        let window = self.window();
         let mut inner = self.lock();
         let Some(slot) = inner.hubs.get_mut(hub_id) else {
             return;
@@ -946,6 +967,7 @@ impl Shared {
         let cid = f.channel_id;
         match f.tag {
             LinkTag::Data => {
+                let out = slot.link.as_ref().map(|l| &l.out);
                 let Some(s) = slot.sessions.get_mut(&cid) else {
                     return; // crossed the session's Close
                 };
@@ -957,6 +979,9 @@ impl Shared {
                     Some(left) if !valid => {
                         s.outstanding = left;
                         warn!(hub = %short(&hub_id.0), "hub sent an invalid envelope; dropped");
+                        // Nothing reached the peer queue, so no dequeue will hand the credit
+                        // back; return it now or the session's window shrinks for good.
+                        top_up(out, cid, s, window, true);
                         false
                     }
                     Some(left) => {
@@ -1474,6 +1499,14 @@ async fn drain_request_head(stream: &mut TcpStream) -> bool {
         }
     }
     true
+}
+
+/// `x-ut-link-version` value: a plain decimal `u32` ≥ 1 (no sign, no leading zero).
+fn parse_link_version(v: &str) -> Option<u32> {
+    if v.is_empty() || v.starts_with('0') || !v.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    v.parse().ok()
 }
 
 fn reject_http(status: StatusCode) -> ErrorResponse {

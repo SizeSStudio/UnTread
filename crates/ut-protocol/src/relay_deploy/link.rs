@@ -5,6 +5,10 @@
 //! else is relay metadata. An unknown tag or malformed body is a protocol error (the relay closes
 //! the link with `1002`; a hub should do the same), so new tags need a new link version.
 //!
+//! A well-formed frame for a session the receiver doesn't hold is not an error. The relay ignores
+//! hub `Data` and `Close` for unknown sessions. The hub ignores `Data`, `Credit`, `Detached` and
+//! `Close` for them and answers only `Resumed` with `Close(4411)` (module docs, *Hub: connect*).
+//!
 //! | tag | direction | body | meaning |
 //! |---|---|---|---|
 //! | `Data` 0x01 | both | one envelope | relay → hub: from the peer; hub → relay: costs one credit |
@@ -35,18 +39,20 @@
 //!                                         was still attached, so no `Detached` comes first
 //! ```
 //!
-//! `Credit` frames can arrive at any point while the peer is attached. A session the hub ends with
-//! its own `Close` gets no `Close` back.
+//! `Credit` frames can arrive at any point while the peer is attached, and only then: `Resumed` is
+//! followed by a `Credit` only when the peer queue has room. A session the hub ends with its own
+//! `Close` gets no `Close` back; frames for it that crossed that `Close` still arrive: ignore them.
 //!
 //! # Registration sync
 //!
 //! On every registration of `/v1/hub` (first or re-registration) the relay first names each
-//! session it still holds — `Resumed` then `Credit` if a peer is attached, `Detached` if not —
-//! then sends one `Synced`, before any session `Data`. A session the hub holds that was not named
-//! before `Synced` is gone (it ended while the link was down, or the relay restarted): drop its
-//! Noise state. A named session the hub has no Noise state for: answer `Close` with
-//! [`super::close::SESSION_GONE`]. Frames in flight on the old link are lost both ways, so a
-//! `Resumed` here means *reconcile*, exactly like one from a peer reconnect.
+//! session it still holds — `Resumed` if a peer is attached (followed by a `Credit` when its queue
+//! has room), `Detached` if not — then sends one `Synced`, before any session `Data`. A session
+//! the hub holds that was not named before `Synced` is gone (it ended while the link was down, or
+//! the relay restarted): drop its Noise state. A named session the hub has no Noise state for, or
+//! hasn't sent Noise message 2 for: answer `Close` with [`super::close::SESSION_GONE`]. Frames in
+//! flight on the old link are lost both ways, so a `Resumed` here means *reconcile*, exactly like
+//! one from a peer reconnect.
 //!
 //! # Flow control (hub → peer)
 //!
@@ -55,8 +61,9 @@
 //! and on every registration; `Detached` and `Resumed` leave it alone. `Data` sent while the
 //! session is detached is dropped by the relay but still costs its credit; the relay returns that
 //! credit with the `Resumed`, so hold data while detached instead of spending credit on nothing.
-//! An invalid envelope also costs its credit. `Data` beyond the credit ends the session: the hub
-//! gets `Close(1002, "no_credit")`, the peer gets what was already queued, then
+//! An invalid envelope (dropped, never forwarded) also costs its credit; the relay returns it at
+//! once with a `Credit`, so the window doesn't shrink. `Data` beyond the credit ends the session:
+//! the hub gets `Close(1002, "no_credit")`, the peer gets what was already queued, then
 //! [`super::close::SLOW`].
 //!
 //! Peer → hub needs no credit: when the link (or the hub reading it) is slow, the relay stops
@@ -68,8 +75,10 @@
 //!
 //! Ends the session: the relay flushes what the peer already has queued, then closes the peer
 //! socket with the hub's code. Codes other than `1000` and `4000..=4999` become `1000`; the
-//! reason is forwarded only if it is `[a-z_]{1,32}` (see [`super::sanitize_close`]). `Close` for
-//! an unknown session is ignored.
+//! reason is forwarded only if it is `[a-z_]{1,32}` (see [`super::sanitize_close`]). A reason
+//! longer than [`MAX_CLOSE_REASON_BYTES`] (32) bytes or not UTF-8 makes the frame malformed: the
+//! relay closes the whole link with `1002`, so trim reasons before sending ([`close_body`] does).
+//! `Close` for an unknown session is ignored.
 
 use crate::frame::{CHANNEL_ID_LEN, ChannelId, MAX_ENVELOPE_BYTES};
 
@@ -98,6 +107,7 @@ pub enum LinkTag {
     Resumed = 0x03,
     /// Relay → hub: the peer's socket dropped; the relay holds the slot for the resume grace.
     /// `Data` sent now is dropped (and costs credit, returned on `Resumed`); hold it until then.
+    /// A session whose Noise handshake the hub hasn't finished is answered with `Close(4411)`.
     Detached = 0x04,
     /// Both directions: the session ended. Body is `code(u16 BE) | reason`.
     Close = 0x05,
