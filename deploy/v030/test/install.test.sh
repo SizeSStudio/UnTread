@@ -97,9 +97,11 @@ order=$(grep -E 'disable --now ut-deploy.timer|is-active ut-deploy.service|disab
   uniq | tr '\n' '|')
 # The timer is disabled first (before waiting), and again with the other TS units when they are backed up. The sync
 # runs with TS stopped and before the new hub starts; install.sh then checks the unit is active itself.
-want='systemctl disable --now ut-deploy.timer|systemctl is-active ut-deploy.service|systemctl disable --now ut-hub.service|systemctl disable --now ut-deploy.timer|sync-ran|systemctl start ut-hub.service|systemctl is-active ut-hub.service|systemctl enable ut-hub.service|'
+# Before the sync, every stopped TS unit is checked to be really down (F2).
+want='systemctl disable --now ut-deploy.timer|systemctl is-active ut-deploy.service|systemctl disable --now ut-hub.service|systemctl disable --now ut-deploy.timer|systemctl is-active ut-hub.service|systemctl is-active ut-deploy.service|sync-ran|systemctl start ut-hub.service|systemctl is-active ut-hub.service|systemctl enable ut-hub.service|'
 [ "$order" = "$want" ] || fail "order: $order"
-[ "$(grep -c 'is-active ut-deploy.service' "$FAKE_LOG")" = 3 ] || fail "did not wait for the running TS deployer"
+# Three polls while waiting for the TS deployer, one more for the stopped-check.
+[ "$(grep -c 'is-active ut-deploy.service' "$FAKE_LOG")" = 4 ] || fail "did not wait for the running TS deployer"
 grep -q 'journalctl _SYSTEMD_INVOCATION_ID=inv' "$FAKE_LOG" || fail "the deployer did not read this start's journal"
 grep -q 'chown ut:ut .*/srv/ut$' "$FAKE_LOG" && grep -q 'useradd .* ut-relay' "$FAKE_LOG" || fail "accounts / ownership"
 ok "retry after the fix goes live: wait for TS deployer, back up TS, last sync, real ut-deploy, hub up, unit active"
@@ -142,6 +144,25 @@ run --from "$rel" --replace-ts --sync-cmd "rm -rf '$P/srv/ut/config'" && fail "d
 restored && grep -q 'not there yet' "$S/out" || fail "data not checked again after the hook"
 mkdir -p "$P/srv/ut/config"
 ok "data is checked again after --sync-cmd; missing data rolls back to TS"
+
+run --from "$rel" --replace-ts --sync-cmd 'false; true' && fail "hook with a failing middle step"
+restored && grep -q -- '--sync-cmd failed' "$S/out" || fail "a failing middle step of the hook was ignored"
+run --from "$rel" --replace-ts --sync-cmd 'false | cat' && fail "hook with a failing pipe stage"
+restored && grep -q -- '--sync-cmd failed' "$S/out" || fail "a failing pipe stage of the hook was ignored"
+ok "--sync-cmd runs strict: a failing middle step or pipe stage rolls back to TS"
+
+touch "$FAKE_STATE/fail-disable-now-ut-hub.service"
+run --from "$rel" --replace-ts --sync-cmd "touch '$S/hook-ran'" && fail "TS hub that would not stop"
+rm "$FAKE_STATE/fail-disable-now-ut-hub.service"
+restored && grep -q 'could not stop TS ut-hub.service' "$S/out" || fail "a TS unit that failed to stop was ignored"
+[ ! -e "$S/hook-ran" ] || fail "the hook ran while TS could not be stopped"
+touch "$FAKE_STATE/ts-stays-active"
+run --from "$rel" --replace-ts --sync-cmd "touch '$S/hook-ran'" && fail "TS hub still running after disable"
+rm "$FAKE_STATE/ts-stays-active"
+restored && grep -q 'TS ut-hub.service is still active' "$S/out" || fail "a TS hub still running was not caught"
+[ ! -e "$S/hook-ran" ] || fail "the hook ran while TS was still running"
+! grep -q 'systemctl start ut-hub.service' "$FAKE_LOG" || fail "the new hub started while TS was still running"
+ok "TS must really be down before the sync: a unit that won't stop, or still runs, rolls back to TS"
 
 echo forever > "$FAKE_STATE/ts-busy"
 UT_INSTALL_TS_WAIT_SECS=10 run --from "$rel" --replace-ts && fail "TS deployer that never finishes"

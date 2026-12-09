@@ -10,6 +10,7 @@
 #   fail-<verb>-<unit>     that call fails; fail-<verb>-<unit>-once only the next time (verb: start, stop, enable,
 #                          enable-now, disable, disable-now)
 #   ts-busy                how many is-active polls report the TS ut-deploy.service activating (`forever`: always)
+#   ts-stays-active        disable --now ut-hub.service "succeeds" but the hub keeps running
 #   gh/releases.json, gh/<tag>/<file>   what curl serves for https://api.example.invalid/… and https://dl.example.invalid/r/…
 # $FAKE_APP is the app root (its current/ut-hub is what a start of our ut-hub.service runs, synchronously: it prints
 # and exits 0 for a good start), $FAKE_UNITS the unit directory (decides LoadState, FragmentPath, ours or TS),
@@ -46,7 +47,7 @@ case "$verb" in
     v=$verb; [ "$2" != --now ] || v=$verb-now
     if flag "$v-$unit"; then echo "Failed to $verb $unit." >&2; exit 1; fi
     if [ "$unit" = ut-hub.service ] && [ "$2" = --now ]; then
-      if [ "$verb" = disable ]; then echo inactive > "$S/hub"; else start_hub; fi
+      if [ "$verb" = disable ]; then [ -e "$S/ts-stays-active" ] || echo inactive > "$S/hub"; else start_hub; fi
     fi ;;
   is-active)
     case "$unit" in
