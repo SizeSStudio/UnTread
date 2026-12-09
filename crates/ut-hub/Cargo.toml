@@ -39,6 +39,9 @@ thiserror = "=2.0.21"
 tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-tungstenite = { version = "=0.30.0", features = ["rustls-tls-webpki-roots"] }
 tracing = "=0.1.44"
+# NFC before case-folding paths (round 3 #10): macOS stores names decomposed, so `café` and
+# `cafe\u{301}` are one file. Already in the lock via `url`/`idna`.
+unicode-normalization = "=0.1.26"
 url = "=2.5.9"
 zeroize = { version = "=1.9.2", features = ["derive"] }
 

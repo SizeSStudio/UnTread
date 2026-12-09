@@ -738,33 +738,75 @@ async fn seed_names(fx: &TestFixture) {
 /// The owner confirms `outbound_id` as the file currently writes it (what approving the
 /// 「看一眼」 card does).
 async fn owner_confirms(fx: &TestFixture, outbound_id: &str) {
+    let hash = current_hash(fx, outbound_id)
+        .await
+        .expect("a relaxation to confirm");
+    assert_eq!(
+        confirm_with(fx, outbound_id, &hash).await,
+        ConfirmOutcome::Confirmed
+    );
+}
+
+/// The hash a 「看一眼」 card for `outbound_id` would carry right now.
+async fn current_hash(fx: &TestFixture, outbound_id: &str) -> Option<String> {
     let id = outbound_id.to_owned();
     fx.store
+        .read(move |c| {
+            Ok::<_, StoreError>(
+                outbound::current_relaxation(
+                    c,
+                    &ut_protocol::api::types::ProjectId("pj_demo".into()),
+                    &ut_protocol::api::types::OutboundId(id),
+                )
+                .unwrap()
+                .map(|r| r.spec_hash),
+            )
+        })
+        .await
+        .unwrap()
+}
+
+/// What the approval handler calls with the hash from the card the owner approved.
+async fn confirm_with(fx: &TestFixture, outbound_id: &str, hash: &str) -> ConfirmOutcome {
+    let (id, hash) = (outbound_id.to_owned(), hash.to_owned());
+    fx.store
         .write(move |tx| {
-            let json: String = tx.query_row(
-                "SELECT config_json FROM projects WHERE id = 'pj_demo'",
-                [],
-                |r| r.get(0),
-            )?;
-            let file: ut_protocol::api::project::ProjectFile = serde_json::from_str(&json).unwrap();
-            let spec = file
-                .outbound
-                .iter()
-                .find(|o| match o {
-                    ut_protocol::api::project::OutboundSpec::Bot { id: i, .. }
-                    | ut_protocol::api::project::OutboundSpec::Owner { id: i, .. } => i.0 == id,
-                })
-                .unwrap();
             confirm_outbound(
                 tx,
                 &ut_protocol::api::types::ProjectId("pj_demo".into()),
-                &ut_protocol::api::types::OutboundId(id.clone()),
-                &outbound::outbound_spec_hash(spec),
-            )?;
-            Ok::<_, StoreError>(())
+                &ut_protocol::api::types::OutboundId(id),
+                &hash,
+            )
         })
         .await
-        .unwrap();
+        .unwrap()
+}
+
+/// Pending 「看一眼」 cards: `(id, title, detail)`.
+async fn glance_cards(fx: &TestFixture, status: &'static str) -> Vec<(String, String, Value)> {
+    fx.store
+        .read(move |c| {
+            let mut stmt = c.prepare(
+                "SELECT id, title, detail FROM approvals WHERE kind = 'glance' AND status = ?1
+                 ORDER BY created_at, rowid",
+            )?;
+            let rows = stmt
+                .query_map([status], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok::<_, StoreError>(
+                rows.into_iter()
+                    .map(|(i, t, d)| (i, t, serde_json::from_str(&d).unwrap()))
+                    .collect(),
+            )
+        })
+        .await
+        .unwrap()
 }
 
 /// Issues a token on a lane that belongs to `pj_demo` (work-domain project thread).
@@ -1092,6 +1134,278 @@ async fn unconfirmed_send_reply_to_must_belong_to_target() {
     assert_eq!(r.result["confirm_required"], json!(false));
 }
 
+const REPO_YAML: &str = r#"
+version: 1
+name: Demo
+sources:
+  - kind: github
+    id: gh
+    repo: demo-org/demo
+outbound:
+  - as: bot
+    id: demo-bot
+    channel: { kind: feishu_chat, chat: Demo Group }
+    confirm: false
+  - as: bot
+    id: gh-bot
+    channel: { kind: github_comment, source: gh }
+    confirm: false
+  - as: bot
+    id: dm-bot
+    channel: { kind: feishu_dm, person: Pat Demo }
+    confirm: false
+"#;
+
+/// Round 3 #1 (reproduced): the confirmation covers what the entry resolves to. Rebinding the
+/// display name or pointing the `sources[]` entry at another repo keeps the outbound entry's text
+/// identical, and must still need a new confirmation.
+#[tokio::test]
+async fn confirmation_hash_covers_the_resolved_target() {
+    let fx = TestFixture::new();
+    seed_project(&fx).await;
+    set_project_file(&fx, REPO_YAML).await;
+    owner_confirms(&fx, "demo-bot").await;
+    owner_confirms(&fx, "gh-bot").await;
+    let tok = issue_in_demo_project(&fx, "r_hash", OriginKind::Job).await;
+    let gh = |t: &str| json!({ "channel": "github_comment", "outbound_id": "gh-bot", "target": t, "body": "c" });
+
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "a")).await;
+    assert_eq!(r.result["confirm_required"], json!(false), "{r:?}");
+    let r = fx.call(&tok, "untread.send", gh("demo-org/demo#7")).await;
+    assert_eq!(r.result["confirm_required"], json!(false), "{r:?}");
+
+    // The binding behind 「Demo Group」 now points at another chat.
+    fx.sql(
+        "UPDATE project_bindings SET ref = 'chat_ref_elsewhere'
+         WHERE project_id = 'pj_demo' AND display = 'Demo Group'",
+        Vec::new(),
+    )
+    .await;
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "b")).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(true));
+
+    // `sources[]` now names another repo; the outbound entry itself is unchanged.
+    set_project_file(
+        &fx,
+        &REPO_YAML.replace("repo: demo-org/demo", "repo: other-org/other"),
+    )
+    .await;
+    let r = fx.call(&tok, "untread.send", gh("other-org/other#7")).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(true));
+}
+
+/// Round 3 #2 (reproduced): the card is written by the hub from the resolved entry — channel,
+/// destination name and ref, and what changed — not from the agent-chosen id.
+#[tokio::test]
+async fn glance_card_shows_resolved_destination_and_change() {
+    let fx = TestFixture::new();
+    seed_project(&fx).await;
+    let tok = issue_in_demo_project(&fx, "r_card", OriginKind::Job).await;
+
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "a")).await;
+    assert!(r.ok, "{r:?}");
+    let cards = glance_cards(&fx, "pending").await;
+    assert_eq!(cards.len(), 1);
+    let (_, title, detail) = &cards[0];
+    assert!(
+        title.contains("飞书群") && title.contains("Demo Group"),
+        "{title}"
+    );
+    assert!(title.contains("新增"), "{title}");
+    assert!(!title.contains("demo-bot"), "id is secondary: {title}");
+    assert_eq!(detail["target_display"], json!("Demo Group"));
+    assert_eq!(detail["target_ref"], json!("chat_ref_demo"));
+    assert_eq!(detail["channel"], json!("feishu_chat"));
+    assert_eq!(detail["change"], json!("new"));
+
+    // `demo-strict` was seen as `confirm: true`, then the file flips it.
+    let r = fx
+        .call(&tok, "untread.send", send("demo-strict", "b"))
+        .await;
+    assert!(r.ok, "{r:?}");
+    set_project_file(
+        &fx,
+        &DEMO_YAML.replace(
+            "    id: demo-strict\n    channel: { kind: feishu_chat, chat: Demo Group }\n    confirm: true",
+            "    id: demo-strict\n    channel: { kind: feishu_chat, chat: Demo Group }\n    confirm: false",
+        ),
+    )
+    .await;
+    let r = fx
+        .call(&tok, "untread.send", send("demo-strict", "c"))
+        .await;
+    assert!(r.ok, "{r:?}");
+    let cards = glance_cards(&fx, "pending").await;
+    let flipped = cards
+        .iter()
+        .find(|(_, _, d)| d["outbound_id"] == json!("demo-strict"))
+        .unwrap();
+    assert_eq!(flipped.2["change"], json!("flipped"));
+    assert!(
+        flipped.1.contains("由「逐条确认」改为免确认"),
+        "{}",
+        flipped.1
+    );
+}
+
+/// Round 3 #3 (reproduced): approving an old card after the file changed confirms nothing; a new
+/// version supersedes the pending card; dedupe looks at pending cards only.
+#[tokio::test]
+async fn confirm_outbound_accepts_only_the_current_version() {
+    let fx = TestFixture::new();
+    seed_project(&fx).await;
+    let tok = issue_in_demo_project(&fx, "r_ver", OriginKind::Job).await;
+
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "a")).await;
+    assert!(r.ok, "{r:?}");
+    let old = glance_cards(&fx, "pending").await;
+    assert_eq!(old.len(), 1);
+    let old_hash = old[0].2["spec_hash"].as_str().unwrap().to_owned();
+
+    // The agent moves the entry to another chat before the owner looks.
+    fx.sql(
+        "INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+         VALUES ('pj_demo', 'chat', 'All Hands', 'chat_ref_all', 0)",
+        Vec::new(),
+    )
+    .await;
+    let moved = DEMO_YAML.replace(
+        "    id: demo-bot\n    channel: { kind: feishu_chat, chat: Demo Group }",
+        "    id: demo-bot\n    channel: { kind: feishu_chat, chat: All Hands }",
+    );
+    set_project_file(&fx, &moved).await;
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "b")).await;
+    assert!(r.ok, "{r:?}");
+    let pending = glance_cards(&fx, "pending").await;
+    assert_eq!(pending.len(), 1, "one pending card per entry");
+    assert_ne!(pending[0].0, old[0].0);
+    assert_eq!(pending[0].2["target_display"], json!("All Hands"));
+    let superseded = glance_cards(&fx, "superseded").await;
+    assert_eq!(superseded.len(), 1);
+    assert_eq!(superseded[0].0, old[0].0);
+
+    // The owner approves the OLD card: nothing is recorded, sends still ask.
+    assert_eq!(
+        confirm_with(&fx, "demo-bot", &old_hash).await,
+        ConfirmOutcome::Stale
+    );
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "c")).await;
+    assert_eq!(r.result["confirm_required"], json!(true), "{r:?}");
+
+    // The owner rejects the current card; the next send raises a fresh one (no permanent marker).
+    fx.sql(
+        "UPDATE approvals SET status = 'rejected' WHERE kind = 'glance' AND status = 'pending'",
+        Vec::new(),
+    )
+    .await;
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "d")).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(glance_cards(&fx, "pending").await.len(), 1);
+
+    // Approving the current card works.
+    let cur = glance_cards(&fx, "pending").await[0].2["spec_hash"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        confirm_with(&fx, "demo-bot", &cur).await,
+        ConfirmOutcome::Confirmed
+    );
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "e")).await;
+    assert_eq!(r.result["confirm_required"], json!(false), "{r:?}");
+}
+
+/// Round 3 #5: a comment target is one item, `<repo>#<number>`.
+#[tokio::test]
+async fn comment_target_must_be_repo_hash_number() {
+    let fx = TestFixture::new();
+    seed_project(&fx).await;
+    set_project_file(&fx, REPO_YAML).await;
+    let tok = issue_in_demo_project(&fx, "r_gh", OriginKind::Job).await;
+    let gh = |t: &str| json!({ "channel": "github_comment", "outbound_id": "gh-bot", "target": t, "body": "c" });
+    for bad in [
+        "demo-org/demo",
+        "demo-org/demo#",
+        "demo-org/demo#abc",
+        "demo-org/demo#1/../2",
+        "demo-org/demo-evil#1",
+    ] {
+        let r = fx.call(&tok, "untread.send", gh(bad)).await;
+        assert!(!r.ok, "{bad}: {r:?}");
+    }
+    let r = fx.call(&tok, "untread.send", gh("demo-org/demo#12")).await;
+    assert!(r.ok, "{r:?}");
+}
+
+/// Round 3 #6 (N10): the seat moving between token verification and the send's transaction queues
+/// nothing.
+#[tokio::test]
+async fn send_rechecks_seat_epoch_in_its_transaction() {
+    let fx = TestFixture::new();
+    seed_names(&fx).await;
+    let tok = fx
+        .issue("r_ep", OriginKind::Owner, Venue::Client, Some(4))
+        .await;
+    let verified = fx.tokens.verify(&tok, None).await.unwrap();
+    fx.sql("UPDATE seat SET epoch = 5 WHERE role = 'main'", Vec::new())
+        .await;
+    let err = fx
+        .mcp
+        .exec_send(
+            &verified,
+            json!({ "channel": "feishu_chat", "target": "Chat X", "body": "late" }),
+            Some("c-ep"),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.contains("epoch"), "{err}");
+    assert_eq!(fx.count("SELECT count(*) FROM outbox").await, 0);
+    assert_eq!(
+        fx.count("SELECT side_effects FROM runs WHERE id = 'r_ep'")
+            .await,
+        0
+    );
+}
+
+/// Round 3 new finding 8: in a DM, `reply_to` is a p2p message from the target person (same rule
+/// as #364), not a message whose `chat_ref` happens to equal the person's ref.
+#[tokio::test]
+async fn dm_reply_to_is_a_p2p_message_from_the_target_person() {
+    let fx = TestFixture::new();
+    seed_project(&fx).await;
+    set_project_file(&fx, REPO_YAML).await;
+    fx.sql(
+        "INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+         VALUES ('pj_demo', 'person', 'Pat Demo', 'ou_pat', 0)",
+        Vec::new(),
+    )
+    .await;
+    owner_confirms(&fx, "dm-bot").await;
+    fx.sql(
+        "INSERT INTO messages(surface, chat_ref, msg_ref, sender_ref, sender_kind, ts, text, media_json) VALUES
+           ('feishu', 'oc_p2p_pat', 'om_pat_dm', 'ou_pat', 'known', 1, 'q', '{\"chat_type\":\"p2p\"}'),
+           ('feishu', 'ou_pat', 'om_odd', 'ou_other', 'other', 1, 'q', '{\"chat_type\":\"group\"}'),
+           ('feishu', 'oc_p2p_other', 'om_other_dm', 'ou_other', 'known', 1, 'q', '{\"chat_type\":\"p2p\"}')",
+        Vec::new(),
+    )
+    .await;
+    let tok = issue_in_demo_project(&fx, "r_dm", OriginKind::Job).await;
+    let reply = |m: &str| {
+        json!({ "channel": "feishu_dm", "outbound_id": "dm-bot", "body": format!("re {m}"),
+                "meta": { "reply_to": m } })
+    };
+    for bad in ["om_odd", "om_other_dm"] {
+        let r = fx.call(&tok, "untread.send", reply(bad)).await;
+        assert!(!r.ok, "{bad}: {r:?}");
+        assert!(r.result["error"].as_str().unwrap().contains("reply_to"));
+    }
+    let r = fx.call(&tok, "untread.send", reply("om_pat_dm")).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(false));
+}
+
 /// Review #12: a retried call queues once and counts one side effect; a run that is no longer live
 /// queues nothing. Round 2: the outbox (here the stub) counts the side effect, and the key fits
 /// the channel's 50-character limit.
@@ -1331,6 +1645,12 @@ fn redaction_scrubs_bridge_tokens_api_keys_pems_and_registered_secrets() {
 
 #[test]
 fn private_paths_case_variants_and_scoped_summaries() {
+    // Round 3 #10: composed and decomposed spellings fold to the same name.
+    assert_eq!(
+        fold_path("notes/Cafe\u{301}.md"),
+        fold_path("notes/café.md")
+    );
+    assert_eq!(fold_path("Ç.md"), fold_path("c\u{327}.md"));
     assert!(is_private_memory_path("self/habits.md"));
     assert!(is_private_memory_path("VOICE.md"));
     assert!(is_private_memory_path("config/self.yaml"));

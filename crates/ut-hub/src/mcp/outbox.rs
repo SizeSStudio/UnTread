@@ -25,6 +25,7 @@ use ut_protocol::api::types::{
 };
 use ut_protocol::api::views::{ChannelKind, Identity, OutboxMeta, OutboxStatus};
 
+use super::outbound::check_reply_to;
 use super::token::{origin_to_str, sha256_hex};
 use crate::store::ids::new_id;
 use crate::store::{StoreError, WriteTx};
@@ -170,6 +171,28 @@ pub struct EnqueueOutboxResult {
 ///
 /// Both methods run inside the caller's `BEGIN IMMEDIATE` transaction and must not do I/O other
 /// than SQLite; an `Err` from either rolls back everything the caller did in that transaction.
+///
+/// Contract for implementations (round 3 #7). The caller already validated the request; the
+/// implementation enforces the safety rules again rather than trusting it:
+/// - **Owner identity**: force `confirm_required = true` for `Identity::Owner`, then call
+///   [`EnqueueOutboxRequest::validate`] (baseline 1; bots never send email, README Q13).
+/// - **Targets**: [`OutboxTarget::Ref`] is an internal id fixed by `ut-project.yaml`.
+///   [`OutboxTarget::Name`] is a name the agent typed: on `feishu_chat` / `feishu_dm` resolve it to
+///   exactly one internal id from the hub's own tables (`names`, `project_bindings`) and refuse
+///   when it matches none or several (重名拒绝, never pick one); on `email` it is the literal
+///   address(es) and on `*_comment` the literal `<repo>#<n>`. A `Name` target always needs
+///   confirmation: set `confirm_required = true` even if the caller did not.
+/// - **Display**: the name shown on the card comes from the implementation's own tables, never
+///   from the agent.
+/// - **`reply_to`**: only for Feishu (`feishu_chat`, `feishu_dm`); it must be a stored message
+///   (`messages`, `surface = 'feishu'`). In a chat, `chat_ref` equals the resolved target; in a
+///   DM, the message is `p2p` (`media_json.chat_type`) and its `sender_ref` equals the resolved
+///   person. Anything else is refused.
+/// - **Side effect**: call `note_side_effect(req.origin_run)` exactly once, inside `enqueue_tx`,
+///   and return [`OutboxPortError::RunNotActive`] when it reports `false`.
+/// - **Idempotency**: keep `req.idem_key` as the row's and the channel's idempotency key.
+/// - **Result**: `content_hash` in [`EnqueueOutboxResult`] is the implementation's own hash of
+///   what it will send (after resolving), not anything MCP computed.
 pub trait OutboxPort: Send + Sync + 'static {
     /// The row already queued under `idem_key`, if any (a retried MCP call).
     fn find_tx(
@@ -178,15 +201,8 @@ pub trait OutboxPort: Send + Sync + 'static {
         idem_key: &str,
     ) -> Result<Option<EnqueueOutboxResult>, OutboxPortError>;
 
-    /// Inserts a new `queued_unsent` row (and its approval card when confirmation is required).
-    ///
-    /// The implementation, in this transaction and exactly once:
-    /// - resolves [`OutboxTarget::Name`] to an internal id and looks up the display name for the
-    ///   card from its own tables (refusing when it cannot);
-    /// - checks `meta.reply_to` belongs to the resolved target;
-    /// - calls `note_side_effect(req.origin_run)` and returns [`OutboxPortError::RunNotActive`]
-    ///   when it reports `false`;
-    /// - keeps `req.idem_key` as the row's (and the channel's) idempotency key.
+    /// Inserts a new `queued_unsent` row (and its approval card when confirmation is required),
+    /// following the contract on the trait.
     fn enqueue_tx(
         &self,
         tx: &WriteTx<'_>,
@@ -282,28 +298,19 @@ fn stub_resolve(
     }
 }
 
-/// `reply_to` must be a message of the resolved target (until the real outbox checks it, #364).
+/// `reply_to` must be a stored message of the resolved target, by the same rule as #364.
 fn stub_check_reply_to(
     tx: &WriteTx<'_>,
+    channel: ChannelKind,
     meta: &OutboxMeta,
     target_ref: &str,
 ) -> Result<(), OutboxPortError> {
-    let Some(reply_to) = meta.reply_to.as_deref() else {
-        return Ok(());
-    };
-    let ok: Option<i64> = tx
-        .query_row(
-            "SELECT 1 FROM messages WHERE msg_ref = ?1 AND chat_ref = ?2 LIMIT 1",
-            params![reply_to, target_ref],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if ok.is_none() {
-        return Err(OutboxPortError::Invalid(
-            "reply_to is not a message of the target".into(),
-        ));
+    match meta.reply_to.as_deref() {
+        None => Ok(()),
+        Some(reply_to) => {
+            check_reply_to(tx, channel, reply_to, target_ref).map_err(OutboxPortError::Invalid)
+        }
     }
-    Ok(())
 }
 
 impl OutboxPort for StubOutboxPort {
@@ -347,13 +354,13 @@ impl OutboxPort for StubOutboxPort {
         tx: &WriteTx<'_>,
         mut req: EnqueueOutboxRequest,
     ) -> Result<EnqueueOutboxResult, OutboxPortError> {
-        // Baseline 1: owner-identity sends always require approval regardless of caller flags.
-        if req.identity == Identity::Owner {
+        // Baseline 1 and the trait contract: owner sends and agent-typed names always ask.
+        if req.identity == Identity::Owner || matches!(req.target, OutboxTarget::Name(_)) {
             req.confirm_required = true;
         }
         req.validate()?;
         let (target_ref, target_display) = stub_resolve(tx, &req)?;
-        stub_check_reply_to(tx, &req.meta, &target_ref)?;
+        stub_check_reply_to(tx, req.channel, &req.meta, &target_ref)?;
         if !note_side_effect(tx, &req.origin_run)? {
             return Err(OutboxPortError::RunNotActive);
         }

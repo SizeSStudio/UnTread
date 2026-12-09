@@ -15,6 +15,10 @@
 //!   otherwise work domain / own lane (※ visibility model, review #1, #4).
 //!   - `Other` (`SelfScope::None`): no access to `self/`, memory, outbox, events, messages, waiting,
 //!     progress, or roles (only `untread.whoami`).
+//! - ※ The venue (and so `SelfScope`) is computed once, when the token is issued
+//!   (`venue_for_lane` on the lane as it is then), and frozen in the token for the run's life: a
+//!   thread attached to a project mid-run keeps its issue-time venue until the next run. Accepted
+//!   (round 3); the next turn's token picks up the new lane.
 
 use rusqlite::params;
 use ut_protocol::api::types::{OriginKind, SelfScope};
@@ -201,9 +205,12 @@ const PROTECTED_SEGMENTS: [&str; 16] = [
     "journal",
 ];
 
-/// Case-folds for comparisons. `ſ` (long s) folds to `s` on APFS/HFS+, so `ſelf/` must not dodge `self/`.
+/// Case-folds for comparisons. NFC first (round 3 #10): APFS/HFS+ treat composed and decomposed
+/// spellings as one name, so `café` and `cafe\u{301}` must compare equal. `ſ` (long s) folds to
+/// `s` there too, so `ſelf/` must not dodge `self/`.
 pub fn fold_path(s: &str) -> String {
-    s.to_lowercase().replace('ſ', "s")
+    use unicode_normalization::UnicodeNormalization;
+    s.nfc().collect::<String>().to_lowercase().replace('ſ', "s")
 }
 
 /// Normalizes a relative `agent-home` path. `None` for absolute paths, traversal (`..`), git

@@ -26,7 +26,7 @@ use ut_protocol::api::views::Identity;
 use ut_protocol::mcp::{SendArgs, TOOLS_LIST, ToolSpec, ToolsListResult};
 use ut_protocol::node::{McpCall, McpResult};
 
-use super::outbound::{SendContext, check_reply_to, raise_relaxation_glance, resolve_target};
+use super::outbound::{SendContext, check_reply_to, record_sighting, resolve_target};
 use super::outbox::{
     EnqueueOutboxRequest, EnqueueOutboxResult, OutboxPort, OutboxPortError, OutboxTarget,
     short_idem_key,
@@ -341,7 +341,7 @@ impl UntreadMcp {
     /// call (retry), else hand "target + body + idempotency key" to the outbox, which resolves
     /// names, counts the run's side effect and inserts (review #12, round 2 division of work).
     /// Confirmation comes from `ut-project.yaml` once the owner confirmed it (※ review #11, N2, N5).
-    async fn exec_send(
+    pub(super) async fn exec_send(
         &self,
         run: &VerifiedRun,
         args: Value,
@@ -365,6 +365,21 @@ impl UntreadMcp {
         let (enqueued, replayed) = self
             .store
             .write(move |tx| {
+                // Round 3 #6 (N10): the seat may have moved since the token was verified; check it
+                // in this transaction (`note_side_effect` in the outbox covers the run itself).
+                if let Some(epoch) = run.epoch {
+                    let seat: Option<i64> = tx
+                        .query_row("SELECT epoch FROM seat WHERE role = 'main'", [], |r| {
+                            r.get(0)
+                        })
+                        .optional()
+                        .map_err(StoreError::from)?;
+                    if seat != Some(epoch as i64) {
+                        return Err(SendError::Refused(
+                            "seat epoch changed; nothing was queued".to_owned(),
+                        ));
+                    }
+                }
                 let lane_project: Option<String> = tx
                     .query_row(
                         "SELECT project_id FROM lanes WHERE id = ?1",
@@ -380,17 +395,17 @@ impl UntreadMcp {
                 };
                 let target =
                     resolve_target(tx, &params, identity, &ctx).map_err(SendError::Refused)?;
-                if let Some(r) = &target.unconfirmed {
-                    raise_relaxation_glance(tx, &run.lane, r)?;
-                }
+                record_sighting(tx, &run.lane, &target)?;
                 let meta = params.meta.unwrap_or_default();
-                // Round 2 N4: until the outbox checks `reply_to` (#364), a send that skips
-                // confirmation may only reply inside its own target.
+                // Round 2 N4 / round 3 new finding 8: a send that skips confirmation may only reply
+                // inside its own target (DM: a p2p message from the target person).
+                // TODO(#364): the outbox checks this itself; drop this call once it is merged.
                 if !target.confirm_required
                     && let (Some(reply_to), OutboxTarget::Ref(target_ref)) =
                         (meta.reply_to.as_deref(), &target.target)
                 {
-                    check_reply_to(tx, reply_to, target_ref).map_err(SendError::Refused)?;
+                    check_reply_to(tx, params.channel, reply_to, target_ref)
+                        .map_err(SendError::Refused)?;
                 }
                 let mut req = EnqueueOutboxRequest {
                     project_id: target.project_id,
