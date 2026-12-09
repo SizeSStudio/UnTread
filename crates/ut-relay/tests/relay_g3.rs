@@ -16,7 +16,8 @@ use ut_protocol::frame::{ChannelId, Envelope, SecureChannel};
 use ut_protocol::node::{HubToNode, NodeFrame};
 use ut_protocol::relay_deploy::link::LinkTag;
 use ut_protocol::relay_deploy::spool::{
-    CHUNK_DATA_BYTES, ChunkReader, SPOOL_THRESHOLD_BYTES, SpoolError, SpoolWriter, sha256_file,
+    AckCursor, AckStep, CHUNK_DATA_BYTES, ChunkReader, SPOOL_THRESHOLD_BYTES, SpoolError,
+    SpoolWriter, sha256_file,
 };
 use ut_protocol::relay_deploy::to_hex;
 use ut_relay::Limits;
@@ -291,6 +292,110 @@ async fn upload_resumes_from_written_after_the_node_drops() {
         assert!(spool.write_blob_chunk(&got).expect("spool write"));
     }
 
+    let dest = recv_dir.path().join("blob.bin");
+    let hex = spool.finish(&dest, &digest).expect("finish");
+    check_dest(&dest, &src, &hex);
+    relay.shutdown().await;
+}
+
+/// G3: the node pipelines 8 chunks; one is lost on the way. Each chunk behind it draws the same
+/// `BlobAck { next_offset: <gap> }`; the node goes back once and ignores the rest, so the tail is
+/// resent once, not once per pipelined chunk, and the blob completes.
+#[tokio::test]
+async fn pipelined_upload_with_one_lost_chunk_rewinds_once() {
+    const PIPELINE: u64 = 8;
+    const LOST: u64 = 5;
+    let hub = FakeHub::new("token");
+    let relay = start_relay(&[&hub], test_limits()).await;
+    let s = open_session(relay.local_addr(), &hub).await;
+    let Session {
+        mut hub_ws,
+        mut peer_ws,
+        mut pc,
+        mut hc,
+        ..
+    } = s;
+    let (send_dir, recv_dir) = (TempDir::new().expect("tmp"), TempDir::new().expect("tmp"));
+    let src = make_file(&send_dir, 2 * 1024 * 1024 + 9, 3);
+    let (digest, blob) = blob_of(&src);
+    let total = std::fs::metadata(&src).expect("meta").len();
+    let chunk = CHUNK_DATA_BYTES as u64;
+    let chunks = total.div_ceil(chunk);
+
+    // The hub: spool each chunk, answer every one with a `BlobAck`.
+    let ack_blob = blob.clone();
+    let recv_path = recv_dir.path().to_owned();
+    let hub_task = tokio::spawn(async move {
+        let mut spool = SpoolWriter::create(&recv_path, total, LIMIT).expect("spool");
+        loop {
+            let put = as_put(&hub_recv_msg(&mut hub_ws, &mut hc).await);
+            let next_offset = match spool.write_blob_chunk(&put) {
+                Ok(_) => spool.written(),
+                Err(SpoolError::OutOfOrder { expected, .. }) => expected,
+                Err(e) => panic!("hub spool: {e}"),
+            };
+            let complete = next_offset == total;
+            let ack = serde_json::to_vec(&HubToNode::BlobAck {
+                blob: ack_blob.clone(),
+                next_offset,
+                complete,
+            })
+            .expect("json");
+            hub_send_msg(&mut hub_ws, &mut hc, &ack).await;
+            if complete {
+                return spool;
+            }
+        }
+    });
+
+    // The node: keep up to PIPELINE chunks past the last acknowledged byte in flight.
+    let mut reader = ChunkReader::open(&src).expect("open");
+    let mut cursor = AckCursor::new(0);
+    let (mut sent, mut rewinds, mut ignored, mut lost) = (0u64, 0u32, 0u32, false);
+    loop {
+        while reader.offset() < total && reader.offset() < cursor.acked() + PIPELINE * chunk {
+            let c = reader.next_blob_chunk(&blob).expect("read").expect("chunk");
+            if !lost && c.offset == LOST * chunk {
+                lost = true; // dropped on the way: the hub never sees it
+                continue;
+            }
+            let env = seal_one(&mut pc, &up_msg(c));
+            peer_send_env(&mut peer_ws, &env).await;
+            sent += 1;
+        }
+        let (next_offset, complete) =
+            match serde_json::from_slice(&peer_recv_msg(&mut peer_ws, &mut pc).await)
+                .expect("hub frame")
+            {
+                HubToNode::BlobAck {
+                    next_offset,
+                    complete,
+                    ..
+                } => (next_offset, complete),
+                other => panic!("expected BlobAck, got {other:?}"),
+            };
+        match cursor.on_ack(next_offset, complete) {
+            AckStep::Complete => break,
+            AckStep::Progress => {}
+            AckStep::Rewind(at) => {
+                rewinds += 1;
+                reader.seek(at).expect("seek");
+            }
+            AckStep::Ignore => ignored += 1,
+        }
+    }
+    assert!(lost);
+    assert_eq!(rewinds, 1, "one rewind for one gap");
+    assert_eq!(
+        ignored,
+        PIPELINE as u32 - 2,
+        "the other answers behind the gap"
+    );
+    assert!(
+        sent <= chunks + PIPELINE,
+        "sent {sent} messages for {chunks} chunks: the tail went out more than once"
+    );
+    let spool = hub_task.await.expect("hub");
     let dest = recv_dir.path().join("blob.bin");
     let hex = spool.finish(&dest, &digest).expect("finish");
     check_dest(&dest, &src, &hex);

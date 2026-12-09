@@ -1,6 +1,7 @@
 //! Relay wire contract shared by `ut-relay` and its endpoints: the hub, and peers (node, desktop,
 //! Android). Frozen once merged: later versions only add (constants, close codes, link tags behind
-//! [`HEADER_LINK_VERSION`]); nothing here changes meaning.
+//! [`HEADER_LINK_VERSION`]); nothing here changes meaning. [`spool`] is excepted: local helpers,
+//! not wire, free to change.
 //!
 //! - A peer opens one WebSocket per Noise session on `/v1/peer/<hub_id>/<channel_id>`; every binary
 //!   message is one [`crate::frame::Envelope`] for that `channel_id`, forwarded verbatim.
@@ -176,11 +177,31 @@
 //!
 //! # Large payloads (G3)
 //!
-//! Nothing relay-specific: payloads over [`spool::SPOOL_THRESHOLD_BYTES`] cross as the `/api/v1`
-//! and `/node/v1` blob messages (`BlobPut` / `BlobChunk` / `BlobAck`, JSON with `offset` and
-//! base64 `data`), one chunk of at most [`spool::CHUNK_DATA_BYTES`] per message so each message
-//! is one envelope. [`spool`] has the local helpers both ends use to read, write, hash and resume
-//! them; it is not a wire format.
+//! Nothing relay-specific: payloads over 1 MiB cross as the `/api/v1` and `/node/v1` blob
+//! messages (`BlobPut` / `BlobChunk` / `BlobAck`, JSON with `offset` and base64 `data`), streamed
+//! through files at both ends, never whole in memory.
+//!
+//! - **Size**: the sender keeps each blob message to one envelope, so a lost envelope loses a
+//!   whole chunk, never half a message. The receiver accepts `data` of up to
+//!   [`crate::STREAM_CHUNK_BYTES`] raw bytes per message.
+//! - **Order**: the receiver appends chunks strictly in order and answers every chunk. A resend
+//!   of bytes it already has must match them (the bytes behind one digest can't differ; on a
+//!   mismatch it drops what it has and the sender starts over from 0: `/node/v1` answers
+//!   `BlobAck { next_offset: 0 }`, `/api/v1` an error). A chunk past what it has (one before it
+//!   was lost) writes nothing and is answered: `/node/v1` with
+//!   `BlobAck { next_offset: <bytes it has>, complete: false }`, `/api/v1` with an error
+//!   (`bad_request`; it names no offset, and `conflict` is not used here).
+//! - **Going back**: the sender may pipeline chunks. After a resume or timeout it goes back to
+//!   the first chunk without an answer. `/node/v1`: a `BlobAck` whose `next_offset` is not above
+//!   every earlier one (nor above the offset the upload started or resumed at) means a gap: go
+//!   back to that `next_offset` **once**, and ignore further non-advancing `BlobAck`s until one
+//!   advances (each chunk pipelined behind the lost one draws the same answer; a resume or
+//!   timeout rewind counts as the once). `/api/v1`: on the first error, go back to the first chunk without a
+//!   `BlobStored` and resend from there with **new** `client_op_id`s (the old ones replay the
+//!   stored error), ignoring errors for chunks sent before that.
+//! - **Empty**: a 0-byte payload is one message, `offset: 0, total: 0, data: "", done: true`.
+//!
+//! [`spool`] has the local helpers both ends use for this (not frozen).
 //!
 //! # Known limits
 //!

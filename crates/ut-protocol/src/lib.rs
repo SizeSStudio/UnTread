@@ -3,7 +3,8 @@
 //! - No workspace dependencies; every cross-crate type lives here.
 //! - `/api/v1` and `/node/v1` only widen; the snapshot baseline is the first Rust release (`cargo test -p ut-protocol`),
 //!   with no TS wire parity.
-//! - Payloads above `STREAM_CHUNK_BYTES` stream in 64 KiB chunks (12 §7.2 G3).
+//! - Large payloads stream as blob messages: the sender keeps each message to one envelope, the
+//!   receiver accepts up to `STREAM_CHUNK_BYTES` raw bytes per chunk (12 §7.2 G3).
 
 pub mod api;
 pub mod frame;
