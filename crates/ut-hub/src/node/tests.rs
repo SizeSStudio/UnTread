@@ -1567,7 +1567,17 @@ async fn streaming_chunks_are_batched_and_flushed_before_the_next_event() {
         "a".to_owned(),
     )
     .await;
-    let log_before: i64 = val(&r.store, "SELECT COUNT(*) FROM change_log".into()).await;
+    // Let the first event's own follow-up writes (ack, status) land before taking the baseline: on a
+    // loaded CI runner one landed inside the window below and looked like a chunk write.
+    let mut log_before: i64 = val(&r.store, "SELECT COUNT(*) FROM change_log".into()).await;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let now: i64 = val(&r.store, "SELECT COUNT(*) FROM change_log".into()).await;
+        if now == log_before {
+            break;
+        }
+        log_before = now;
+    }
     for seq in 2..50 {
         node.event(&s.fence, seq, chunk("b")).await;
     }
@@ -2635,6 +2645,8 @@ async fn light_runs_with_native_tools_on_are_marked() {
 async fn one_shot_goes_out_as_one_shot_and_waits_for_its_result() {
     let r = rig_with(fast()).await;
     let mut node = connect_as(&r.hub, "dev_mac", vec![probe("agy", false)], None, vec![]);
+    // The link must be registered first, or `one_shot` answers `NoNode` and nothing goes out (CI flake).
+    node.granted().await;
     let agent = AgentSpec {
         agent: AgentId("agy".into()),
         model: None,
