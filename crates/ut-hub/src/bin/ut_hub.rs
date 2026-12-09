@@ -1,40 +1,149 @@
-//! `ut-hub`: opens `ut.db`, loads `roles.yaml`, prints `hub up`, runs until SIGINT/SIGTERM.
+//! `ut-hub`: opens `ut.db`, loads `roles.yaml`, starts the dispatcher, timers, the node link and both
+//! `/api/v1` entries (loopback, and the relay when configured), prints `hub up`, runs until SIGINT/SIGTERM.
 //!
 //! `ut-deploy` treats the `hub up` line as the health signal: no line within 15 s → roll back (12 §7.2 G1).
 //! So print it only after everything the hub needs to serve has opened.
+//!
+//! Environment (instance settings, not in the repo):
+//! - `UT_HOME`: data dir (`ut.db`, `hub.key`, `blobs/`, `config/`).
+//! - `UT_LOOPBACK`: loopback listen address, default `127.0.0.1:7840` (loopback only).
+//! - `UT_RELAY_URL`: relay base URL (`wss://…`); the token is read from `$UT_HOME/config/relay.token`.
+//! - `RUST_LOG`: log filter (default `info`). Logs go to stderr; secrets never reach them (tokens and keys
+//!   are redacted types, Feishu fields go through `feishu::redact`).
 
+use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::process::ExitCode;
+use std::sync::Arc;
 
+use ut_hub::api::{Api, ApiOptions, HubKeys, loopback, relay};
 use ut_hub::config::roles::{ROLES_POLL, watch_roles};
 use ut_hub::home::UtHome;
+use ut_hub::lane::{Dispatcher, DispatcherOptions, LaneSpec, Lanes};
+use ut_hub::node::{NodeHub, NodeOptions};
+use ut_hub::pair_link::{PairLinks, Step};
 use ut_hub::store::{Store, StoreOptions};
+use ut_hub::timers::{TimerClock, Timers};
+
+const DEFAULT_LOOPBACK: &str = "127.0.0.1:7840";
+
+fn fail(msg: impl std::fmt::Display) -> ExitCode {
+    eprintln!("ut-hub: {msg}");
+    ExitCode::FAILURE
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // stderr, so stdout keeps the `hub up` health line for `ut-deploy`.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .init();
     let Some(home) = UtHome::from_env() else {
-        eprintln!("ut-hub: set UT_HOME (or HOME)");
-        return ExitCode::FAILURE;
+        return fail("set UT_HOME (or HOME)");
     };
     let store = match Store::open(home.db(), StoreOptions::default()) {
         Ok(s) => s,
-        Err(e) => {
-            eprintln!("ut-hub: opening {}: {e}", home.db().display());
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return fail(format!("opening {}: {e}", home.db().display())),
     };
     let roles = match watch_roles(store.clone(), home.roles_yaml(), ROLES_POLL).await {
         Ok(r) => r,
+        Err(e) => return fail(format!("loading roles: {e}")),
+    };
+    let keys = match HubKeys::load_or_create(&home.hub_key()) {
+        Ok(k) => k,
+        Err(e) => return fail(format!("hub.key: {e}")),
+    };
+    let loopback_addr: SocketAddr = match std::env::var("UT_LOOPBACK")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .as_deref()
+        .unwrap_or(DEFAULT_LOOPBACK)
+        .parse()
+    {
+        Ok(a) => a,
+        Err(e) => return fail(format!("UT_LOOPBACK: {e}")),
+    };
+    let relay_url = std::env::var("UT_RELAY_URL").ok().filter(|v| !v.is_empty());
+
+    let lanes = Lanes::new(store.clone());
+    if let Err(e) = lanes.ensure(LaneSpec::main()).await {
+        return fail(format!("main lane: {e}"));
+    }
+    let nodes = NodeHub::new(
+        store.clone(),
+        lanes.clone(),
+        roles.clone(),
+        NodeOptions::default(),
+    );
+    let mut opts = ApiOptions::new(home.blobs());
+    // Pairing links point at the relay when there is one, else at this machine's loopback entry.
+    opts.invite_url = Some(
+        relay_url
+            .clone()
+            .unwrap_or_else(|| format!("ws://{loopback_addr}/v1/api")),
+    );
+    let api = Api::builder(
+        store.clone(),
+        lanes.clone(),
+        roles.clone(),
+        keys.clone(),
+        opts,
+    )
+    .nodes(Arc::new(nodes.clone()))
+    .build();
+    nodes.attach(api.clone());
+
+    let _seat = nodes.spawn_ticker();
+    let _dispatcher = Dispatcher::new(
+        lanes.clone(),
+        roles.clone(),
+        Arc::new(nodes.clone()),
+        DispatcherOptions::default(),
+    )
+    .spawn();
+    let _timers = Timers::new(store.clone(), TimerClock::from_env()).spawn(HashMap::new());
+    let (bound, _loopback) = match loopback::serve(api.clone(), loopback_addr).await {
+        Ok(x) => x,
+        Err(e) => return fail(format!("loopback {loopback_addr}: {e}")),
+    };
+    let _relay = match relay_url {
+        Some(url) => match relay::RelayConfig::from_file(url, &home.relay_token()) {
+            Ok(cfg) => Some(relay::spawn(api.clone(), cfg)),
+            Err(e) => return fail(format!("relay token {}: {e}", home.relay_token().display())),
+        },
+        None => None,
+    };
+    // Pairing links on this machine: kept while nothing is paired, answered for `ut pair-link`.
+    let _pair_links = match PairLinks::new(api.clone(), home.clone()).await {
+        Ok(mut links) => {
+            match links.step().await {
+                Ok(Step::Wrote { .. }) => println!(
+                    "no device paired yet: pairing link (10 min, single use) in {}",
+                    home.pair_link().display()
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "writing the pairing link failed"),
+            }
+            Some(links.spawn())
+        }
         Err(e) => {
-            eprintln!("ut-hub: loading roles: {e}");
-            return ExitCode::FAILURE;
+            tracing::warn!(error = %e, "pairing link upkeep unavailable");
+            None
         }
     };
+
     println!(
-        "hub up (ut-hub v{}, protocol v{}, schema v{}, roles {})",
+        "hub up (ut-hub v{}, protocol v{}, schema v{}, roles {}, hub {}, loopback {bound})",
         env!("CARGO_PKG_VERSION"),
         ut_protocol::PROTOCOL_VERSION,
         ut_hub::store::SCHEMA_VERSION,
         roles.current().snapshot_id.as_deref().unwrap_or("defaults"),
+        keys.hub_id(),
     );
     shutdown_signal().await;
     drop(roles);

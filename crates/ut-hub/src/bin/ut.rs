@@ -1,5 +1,7 @@
-//! `ut` CLI. For now only `ut status`, read straight from `ut.db` (read-only, never migrates or creates it);
-//! once `/api/v1` lands it asks the running hub instead.
+//! `ut` CLI.
+//! - `ut status`: read straight from `ut.db` (read-only, never migrates or creates it).
+//! - `ut pair-link [--node]`: asks the running hub for a pairing link; says which 0600 file it is in and
+//!   never prints the link (stdout ends up in logs and scrollback).
 
 use std::process::ExitCode;
 
@@ -10,13 +12,45 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("status") => status(),
+        Some("pair-link") => pair_link(args.get(1).map(String::as_str)),
         Some("--version" | "-V") => {
             ut_hub::print_bootstrap_banner("ut");
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: ut status | ut --version");
+            eprintln!("usage: ut status | ut pair-link [--node] | ut --version");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn pair_link(flag: Option<&str>) -> ExitCode {
+    let role = match flag {
+        None => ut_protocol::api::types::DeviceRole::Client,
+        Some("--node") => ut_protocol::api::types::DeviceRole::Node,
+        Some(other) => {
+            eprintln!("ut pair-link: unknown option {other}");
+            return ExitCode::from(2);
+        }
+    };
+    let Some(home) = UtHome::from_env() else {
+        eprintln!("ut: set UT_HOME (or HOME)");
+        return ExitCode::FAILURE;
+    };
+    match ut_hub::pair_link::request(&home, role, std::time::Duration::from_secs(10)) {
+        Ok(Some(path)) => {
+            println!("pairing link (10 min, single use) in {}", path.display());
+            ExitCode::SUCCESS
+        }
+        Ok(None) => {
+            eprintln!(
+                "ut pair-link: no answer from ut-hub within 10 s; is it running with this UT_HOME?"
+            );
+            ExitCode::FAILURE
+        }
+        Err(e) => {
+            eprintln!("ut pair-link: {e}");
+            ExitCode::FAILURE
         }
     }
 }

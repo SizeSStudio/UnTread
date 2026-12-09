@@ -2213,6 +2213,25 @@
             "files"
           ],
           "type": "object"
+        },
+        {
+          "description": "节点不认识这条命令（比它新的主发来的新变体）；主按「这台做不了」处理，不重发。",
+          "properties": {
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "const": "unsupported",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -3379,6 +3398,13 @@
               "minimum": 0,
               "type": "integer"
             },
+            "runs": {
+              "description": "这台节点上主还在跟的每个 run 已收到的最后事件序号。节点把 `seq` 更大的缓存事件重发\n（链路换过、中继重注册后丢在路上的）。中继提示可能丢帧时主会立即补发一次。",
+              "items": {
+                "$ref": "#/$defs/RunCursor"
+              },
+              "type": "array"
+            },
             "t": {
               "const": "heartbeat_ack",
               "type": "string"
@@ -3496,6 +3522,17 @@
     "Injection": {
       "description": "会话级注入（12 §4.3）：不写用户级文件之外的任何地方，不碰仓库。",
       "properties": {
+        "progress": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgressView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "结构化任务进度（12 §4.7）；节点优先读取此字段，缺失时兼容解析 `resume_context` 文本块。"
+        },
         "resume_context": {
           "description": "目标 + 进度 + 交接文本（新会话、压缩后、换席位时）。",
           "type": [
@@ -4455,6 +4492,15 @@
         "device_id": {
           "$ref": "#/$defs/DeviceId"
         },
+        "epoch": {
+          "description": "主眼里的全局席位 epoch（不论这台持不持有）。节点据此判重连后是同 epoch 还是已换人：\n同 epoch 照旧上报缓存事件，变了只发 `StaleReport`（seat-state-machine.md §5）。\n旧主没有这个字段时节点等首个 `HeartbeatAck` 再放行。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "heartbeat_ms": {
           "description": "心跳间隔。",
           "format": "uint32",
@@ -4474,6 +4520,13 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "runs": {
+          "description": "同 `HeartbeatAck.runs`：主还在跟的、这台节点上的 run 已收到的最后事件序号，节点从它之后补发。",
+          "items": {
+            "$ref": "#/$defs/RunCursor"
+          },
+          "type": "array"
         },
         "seat": {
           "anyOf": [
@@ -6505,6 +6558,24 @@
       "required": [
         "path",
         "ok"
+      ],
+      "type": "object"
+    },
+    "RunCursor": {
+      "description": "一个 run 在主这边的事件水位（`HeartbeatAck.runs`）。",
+      "properties": {
+        "last_event_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        }
+      },
+      "required": [
+        "run",
+        "last_event_seq"
       ],
       "type": "object"
     },

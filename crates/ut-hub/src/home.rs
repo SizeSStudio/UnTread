@@ -39,6 +39,27 @@ impl UtHome {
         self.config_dir().join("roles.yaml")
     }
 
+    /// The hub's Noise static keypair (0600); `hub_id` is derived from its public half (G5).
+    pub fn hub_key(&self) -> PathBuf {
+        self.root.join("hub.key")
+    }
+
+    /// Token this hub registers with on the relay (`/v1/hub`), one line, 0600. Written by the owner.
+    pub fn relay_token(&self) -> PathBuf {
+        self.config_dir().join("relay.token")
+    }
+
+    /// The current pairing link made on this machine (0600, one line). Never printed; removed once used
+    /// or expired ([`crate::pair_link`]).
+    pub fn pair_link(&self) -> PathBuf {
+        self.root.join("pair-link")
+    }
+
+    /// `ut pair-link` drops this (body: `client` / `node`); the running hub answers with a fresh link.
+    pub fn pair_link_request(&self) -> PathBuf {
+        self.root.join("pair-link.request")
+    }
+
     /// Content-addressed large payloads (`blob:<sha256>`, schema.md「大载荷」).
     pub fn blobs(&self) -> PathBuf {
         self.root.join("blobs")

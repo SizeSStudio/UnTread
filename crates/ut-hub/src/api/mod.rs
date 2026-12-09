@@ -18,7 +18,7 @@ pub mod loopback;
 pub mod relay;
 pub mod views;
 
-mod blobs;
+pub(crate) mod blobs;
 mod devices;
 mod query;
 mod session;
@@ -318,6 +318,17 @@ impl Api {
             .await
     }
 
+    /// Whether a link from [`invite`](Self::invite) can still pair a device (unused, unexpired).
+    pub async fn invite_open(&self, link: &SecretToken) -> Result<bool, StoreError> {
+        let link = link.clone();
+        self.inner
+            .store
+            .read(move |c| {
+                devices::invite_open(c, &link, crate::store::now_ms()).map_err(StoreError::from)
+            })
+            .await
+    }
+
     /// Token increments for expanded items (the node link publishes `MessageChunk`s here).
     pub fn publish_delta(&self, delta: Delta) {
         let _ = self.inner.deltas.send(delta);
@@ -408,6 +419,11 @@ impl Api {
             waiting,
         }
     }
+}
+
+/// 32 bytes from the OS CSPRNG (bridge tokens, invite secrets, nonces).
+pub(crate) fn random_secret() -> [u8; 32] {
+    devices::random_bytes::<32>()
 }
 
 pub(crate) fn api_error(code: ErrorCode, message: impl Into<String>) -> ApiError {

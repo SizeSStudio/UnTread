@@ -18,9 +18,17 @@ pub fn ms36(ms: i64) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
+/// Suffix source: a per-process counter from a random start. Ids made in the same millisecond (a
+/// handoff and its segments, reviews and cards, all in one transaction) then differ unless 65 536 are
+/// made in one millisecond; random draws collided once in a few thousand handoffs (seat proptest), and a
+/// colliding `rv_` id would be dropped by `INSERT OR IGNORE`.
+static SUFFIX: std::sync::LazyLock<std::sync::atomic::AtomicU16> =
+    std::sync::LazyLock::new(|| std::sync::atomic::AtomicU16::new(fastrand::u16(..)));
+
 /// `ob_…`, `ap_…`, `pj_…`, `th_…`, `ho_…`, `rv_…`.
 pub fn new_id(prefix: &str) -> String {
-    format!("{prefix}_{}{:04x}", ms36(now_ms()), fastrand::u16(..))
+    let n = SUFFIX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}_{}{n:04x}", ms36(now_ms()))
 }
 
 /// `r_<ms36>_<6hex>` (runs are hot; the wider suffix keeps same-millisecond runs on many lanes apart).
@@ -36,6 +44,12 @@ pub fn new_thread_lane() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ids_made_together_never_collide() {
+        let ids: std::collections::HashSet<String> = (0..10_000).map(|_| new_id("ho")).collect();
+        assert_eq!(ids.len(), 10_000);
+    }
 
     #[test]
     fn ms36_is_fixed_width_and_sortable_for_current_era() {
