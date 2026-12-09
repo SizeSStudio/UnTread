@@ -33,7 +33,7 @@ use super::outbox::{
 };
 use super::policy::{
     ToolAccess, ToolId, allowed_memory_visibilities, audit_self_access, evaluate_tool,
-    is_private_memory_path, memory_visibility, normalize_rel_path, scoped_summary,
+    is_private_memory_path, memory_visibility, normalize_rel_path, scoped_summary, scoped_title,
 };
 use super::redact::SecretRegistry;
 use super::token::{
@@ -392,7 +392,7 @@ impl UntreadMcp {
         Ok(rel)
     }
 
-    /// `Full`: the text. `Scoped`: title, size and the explicit `ut_summary:` field only — the same
+    /// `Full`: the text. `Scoped`: file name, size and the explicit `ut_summary:` field only — the same
     /// rule as `self_list`, and nothing at all beyond title/size for birth/profile files, so
     /// `self_read` cannot be used to get round `self_profile` (review #3).
     async fn exec_self_read(
@@ -420,9 +420,15 @@ impl UntreadMcp {
         let Some(page) = mem.read_page(&rel).await.map_err(|e| e.to_string())? else {
             return Err(format!("not found: {rel}"));
         };
+        // ※ Round 3 new finding 6: outside `Full` the title is the file name, never a body line.
+        let title = if access == ToolAccess::Full {
+            page.title.clone()
+        } else {
+            scoped_title(&page.path)
+        };
         let mut out = json!({
             "path": page.path,
-            "title": page.title,
+            "title": title,
             "grant": access.grant_label(),
             "bytes": page.bytes,
         });
@@ -502,6 +508,16 @@ impl UntreadMcp {
                     summary: None,
                 },
             );
+        }
+        // ※ Round 3 new finding 6: an H1 can carry birth data (`# 1990-01-01 …`); outside `Full`
+        // owner-private entries show only their file name (summary only from `ut_summary:`).
+        if access != ToolAccess::Full {
+            for item in items
+                .iter_mut()
+                .filter(|i| i.visibility == crate::memory::MemoryVisibility::Owner)
+            {
+                item.title = scoped_title(&item.path);
+            }
         }
         Ok(json!({
             "grant": access.grant_label(),

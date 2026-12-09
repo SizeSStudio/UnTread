@@ -9,6 +9,7 @@ use super::*;
 use crate::config::roles::{RoleTable, RolesHandle};
 use crate::mcp::UntreadMcp;
 use crate::mcp::tests::{TestFixture, node};
+use crate::memory::repo::Crash;
 use crate::store::StoreError;
 
 struct MemFixture {
@@ -434,7 +435,7 @@ async fn mcp_memory_self_and_rules_return_only_what_each_scope_may_see() {
         !s.contains("DemoCity") && !s.contains("1990") && !s.contains("never be shown"),
         "{s}"
     );
-    assert_eq!(birth.result["title"], "self");
+    assert_eq!(birth.result["title"], "self.yaml");
     assert!(birth.result["bytes"].as_u64().unwrap() > 0);
     assert!(
         !fx.call(&owner_grp, "untread.self_profile", json!({}))
@@ -746,12 +747,13 @@ async fn reconcile_warns_instead_of_failing_on_unrestorable_files() {
 }
 
 /// Round 2 N7 (reproduced): reconcile used to overwrite the owner's uncommitted edits with `HEAD`.
-/// It now restores only missing files and files still holding the last indexed version.
+/// ※ Round 3: crash leftovers are settled from the write journal (tests below); without one, a
+/// `kv` behind `HEAD` only rebuilds the index and an existing file is never overwritten — not even
+/// one that holds an older committed version (that used to be guessed to be a crash leftover).
 #[tokio::test]
-async fn reconcile_keeps_owner_edits_and_restores_only_crash_leftovers() {
+async fn reconcile_without_a_journal_never_overwrites_files() {
     let fx = MemFixture::new();
-    let v1 = fx
-        .memory
+    fx.memory
         .write_page("work/a.md", "# A\nv1\n", "v1")
         .await
         .unwrap();
@@ -766,12 +768,10 @@ async fn reconcile_keeps_owner_edits_and_restores_only_crash_leftovers() {
         .unwrap();
     let root = fx.memory.root().to_path_buf();
 
-    // Crash leftover: `ut.db` still at the commit before v2, disk still holds that version of a.md.
-    // The owner meanwhile edited b.md by hand.
+    // a.md holds an older committed version, b.md a hand edit; `kv` is behind `HEAD`.
     std::fs::write(root.join("work/a.md"), "# A\nv1\n").unwrap();
     std::fs::write(root.join("work/b.md"), "# B\nmy own edit\n").unwrap();
     let before_v2 = fx.memory.history(3).await.unwrap()[1].sha.clone();
-    assert_ne!(before_v2, v1.commit_sha);
     fx.base
         .sql(
             "UPDATE kv SET value_json = ?1 WHERE key = 'memory.head'",
@@ -782,30 +782,18 @@ async fn reconcile_keeps_owner_edits_and_restores_only_crash_leftovers() {
     assert!(fx.memory.reconcile().await.unwrap());
     assert_eq!(
         std::fs::read_to_string(root.join("work/a.md")).unwrap(),
-        "# A\nv2\n"
+        "# A\nv1\n"
     );
     assert_eq!(
         std::fs::read_to_string(root.join("work/b.md")).unwrap(),
         "# B\nmy own edit\n"
     );
+    // The `ut.db` index follows git.
     assert_eq!(
         fx.indexed_head().await.as_deref(),
         Some(v2.commit_sha.as_str())
     );
-
-    // With no usable indexed commit, a differing file is never overwritten either.
-    std::fs::write(root.join("work/a.md"), "# A\nhand\n").unwrap();
-    fx.base
-        .sql(
-            "UPDATE kv SET value_json = '\"stale\"' WHERE key = 'memory.head'",
-            Vec::new(),
-        )
-        .await;
-    assert!(fx.memory.reconcile().await.unwrap());
-    assert_eq!(
-        std::fs::read_to_string(root.join("work/a.md")).unwrap(),
-        "# A\nhand\n"
-    );
+    assert_eq!(fx.memory.search("v2", &["work"], 5).await.unwrap().len(), 1);
 }
 
 /// Round 2 N13: only `rules.md` itself goes through the rules channel; `rules/…` is an ordinary
@@ -910,4 +898,383 @@ async fn self_profile_never_reaches_project_threads_other_dms_or_tasks() {
     let prof = fx.call(&own_dm, "untread.self_profile", json!({})).await;
     assert!(prof.ok, "{prof:?}");
     assert_eq!(prof.result["parsed"]["birth"]["city"], "FableTown");
+}
+
+/// Bytes of `rel` in commit `sha` (`None` if absent).
+fn file_at(fx: &MemFixture, sha: &str, rel: &str) -> Option<String> {
+    let repo = gix::open(fx.memory.root()).unwrap();
+    let id = gix::ObjectId::from_hex(sha.as_bytes()).unwrap();
+    let tree = repo.find_commit(id).unwrap().tree().unwrap();
+    let entry = tree.lookup_entry_by_path(rel).unwrap()?;
+    let blob = repo.find_object(entry.object_id()).unwrap();
+    Some(String::from_utf8(blob.data.clone()).unwrap())
+}
+
+fn journal_exists(fx: &MemFixture) -> bool {
+    fx.memory.root().join(".git/ut-write.journal").exists()
+}
+
+/// Drops every handle on the repo (releasing its lock) and opens it again the way the hub starts.
+async fn restart(fx: MemFixture) -> (MemoryRepo, TestFixture) {
+    let root = fx.memory.root().to_path_buf();
+    let (store, secrets) = (fx.base.store.clone(), fx.base.secrets.clone());
+    let MemFixture { base, memory, mcp } = fx;
+    drop(mcp);
+    drop(memory);
+    (MemoryRepo::open(root, store, secrets).await.unwrap(), base)
+}
+
+/// ※ Round 3 new finding 6 (底线): outside `Full`, an owner-private document's title is its file
+/// name — a `# ` heading can carry birth data. Only an explicit `ut_summary:` adds text. `Full` is
+/// unchanged.
+#[tokio::test]
+async fn scoped_titles_are_file_names_never_body_lines() {
+    let fx = MemFixture::new();
+    fx.memory
+        .write_page(
+            "self/notes.md",
+            "# 1990-01-01 08:00 生于 DemoCity\nprivate body\n",
+            "seed notes",
+        )
+        .await
+        .unwrap();
+    fx.memory
+        .write_page(
+            "self/rhythm.md",
+            "---\nut_summary: steady weekly rhythm\n---\n# Rhythm 1990\nbody\n",
+            "seed rhythm",
+        )
+        .await
+        .unwrap();
+
+    for venue in [Venue::Group, Venue::Workbench] {
+        let tok = fx
+            .issue(&format!("r_t6_{venue:?}"), OriginKind::Owner, venue)
+            .await;
+        let list = fx.call(&tok, "untread.self_list", json!({})).await;
+        assert!(list.ok, "{list:?}");
+        let text = list.result.to_string();
+        assert!(!text.contains("1990"), "{venue:?}: {text}");
+        let items = list.result["items"].as_array().unwrap();
+        let notes = items.iter().find(|i| i["path"] == "self/notes.md").unwrap();
+        assert_eq!(notes["title"], json!("notes.md"));
+        let rhythm = items
+            .iter()
+            .find(|i| i["path"] == "self/rhythm.md")
+            .unwrap();
+        assert_eq!(rhythm["title"], json!("rhythm.md"));
+        assert_eq!(rhythm["summary"], json!("steady weekly rhythm"));
+
+        let read = fx
+            .call(&tok, "untread.self_read", json!({ "path": "notes.md" }))
+            .await;
+        assert!(read.ok, "{read:?}");
+        assert_eq!(read.result["title"], json!("notes.md"));
+        assert!(!read.result.to_string().contains("1990"), "{read:?}");
+    }
+
+    // `Full`: the heading as before.
+    let tok = fx
+        .issue("r_t6_full", OriginKind::Owner, Venue::Client)
+        .await;
+    let read = fx
+        .call(&tok, "untread.self_read", json!({ "path": "notes.md" }))
+        .await;
+    assert_eq!(
+        read.result["title"],
+        json!("1990-01-01 08:00 生于 DemoCity")
+    );
+}
+
+/// ※ Round 3 new finding 4 (reproduced): an agent write over a file the owner edited by hand used to
+/// replace the edit with nothing in git to recover it from. The disk version is committed first.
+#[tokio::test]
+async fn agent_write_first_commits_the_owners_uncommitted_edit() {
+    let fx = MemFixture::new();
+    fx.memory
+        .write_page("work/a.md", "# A\nv1\n", "v1")
+        .await
+        .unwrap();
+    let root = fx.memory.root().to_path_buf();
+    std::fs::write(root.join("work/a.md"), "# A\nmy hand edit\n").unwrap();
+    std::fs::write(root.join("work/new.md"), "# New\nmine too\n").unwrap();
+
+    let w = fx
+        .memory
+        .write_page("work/a.md", "# A\nagent v2\n", "agent v2")
+        .await
+        .unwrap();
+    let w2 = fx
+        .memory
+        .write_page("work/new.md", "# New\nagent\n", "agent new")
+        .await
+        .unwrap();
+    let hist = fx.memory.history(10).await.unwrap();
+    let summaries: Vec<&str> = hist.iter().map(|c| c.summary.as_str()).collect();
+    assert_eq!(
+        summaries,
+        [
+            "agent new",
+            "保存 owner 未提交的改动：work/new.md",
+            "agent v2",
+            "保存 owner 未提交的改动：work/a.md",
+            "v1"
+        ]
+    );
+    assert_eq!(
+        file_at(&fx, &hist[3].sha, "work/a.md").as_deref(),
+        Some("# A\nmy hand edit\n")
+    );
+    assert_eq!(
+        file_at(&fx, &hist[1].sha, "work/new.md").as_deref(),
+        Some("# New\nmine too\n")
+    );
+    assert_eq!(hist[2].sha, w.commit_sha);
+    assert_eq!(hist[0].sha, w2.commit_sha);
+
+    // A clean file gets no extra commit.
+    fx.memory
+        .write_page("work/a.md", "# A\nagent v3\n", "agent v3")
+        .await
+        .unwrap();
+    assert_eq!(fx.memory.history(10).await.unwrap().len(), 6);
+
+    // A refused write leaves the owner's edit where it was, uncommitted.
+    std::fs::write(root.join("work/a.md"), "# A\nedit again\n").unwrap();
+    let refuse: WriteGuard = Box::new(|_tx| Err("run ended".to_owned()));
+    fx.memory
+        .write_page_guarded("work/a.md", "x", "x", Some(refuse))
+        .await
+        .unwrap_err();
+    assert_eq!(fx.memory.history(10).await.unwrap().len(), 6);
+    assert_eq!(
+        std::fs::read_to_string(root.join("work/a.md")).unwrap(),
+        "# A\nedit again\n"
+    );
+}
+
+/// ※ Round 3 new finding 5: the guard runs before anything is committed, in the same transaction.
+#[tokio::test]
+async fn guard_runs_before_the_commit() {
+    let fx = MemFixture::new();
+    let first = fx
+        .memory
+        .write_page("work/a.md", "# A\nv1\n", "v1")
+        .await
+        .unwrap();
+    let root = fx.memory.root().to_path_buf();
+    let seen: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+    let seen_in_guard = Arc::clone(&seen);
+    let guard: WriteGuard = Box::new(move |_tx| {
+        let head = gix::open(&root)
+            .unwrap()
+            .head_id()
+            .unwrap()
+            .to_hex()
+            .to_string();
+        *seen_in_guard.lock().unwrap() = Some(head);
+        Err("run ended".to_owned())
+    });
+    fx.memory
+        .write_page_guarded("work/a.md", "# A\nv2\n", "v2", Some(guard))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        seen.lock().unwrap().as_deref(),
+        Some(first.commit_sha.as_str()),
+        "the guard must see HEAD before any commit"
+    );
+    assert_eq!(head_of(&fx), first.commit_sha);
+    assert!(!journal_exists(&fx));
+}
+
+/// ※ Round 3 new finding 5: a crash after `HEAD` moved but before `ut.db` indexed the write is
+/// rolled back at start from the journal — a dead run's write does not land, and the owner's edit
+/// it had saved first is back on disk.
+#[tokio::test]
+async fn crash_before_indexing_is_rolled_back_from_the_journal() {
+    let fx = MemFixture::new();
+    let v1 = fx
+        .memory
+        .write_page("work/a.md", "# A\nv1\n", "v1")
+        .await
+        .unwrap();
+    let root = fx.memory.root().to_path_buf();
+    std::fs::write(root.join("work/a.md"), "# A\nhand\n").unwrap();
+    fx.memory.crash_next_write(Crash::BeforeIndex);
+    let err = fx
+        .memory
+        .write_page("work/a.md", "# A\nv2\n", "v2")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MemoryError::SimulatedCrash), "{err:?}");
+    assert_ne!(head_of(&fx), v1.commit_sha, "the crash left HEAD moved");
+    assert!(journal_exists(&fx));
+
+    let (reopened, base) = restart(fx).await;
+    let repo = gix::open(reopened.root()).unwrap();
+    assert_eq!(repo.head_id().unwrap().to_hex().to_string(), v1.commit_sha);
+    assert_eq!(
+        std::fs::read_to_string(root.join("work/a.md")).unwrap(),
+        "# A\nhand\n"
+    );
+    assert!(!root.join(".git/ut-write.journal").exists());
+    assert!(
+        reopened
+            .search("v2", &["work"], 5)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(base.count("SELECT count(*) FROM memory_docs").await, 1);
+}
+
+/// ※ Round 3 new finding 5: a crash after `ut.db` indexed the write (journal not yet removed) is
+/// rolled forward: the write stands.
+#[tokio::test]
+async fn crash_after_indexing_is_rolled_forward() {
+    let fx = MemFixture::new();
+    fx.memory
+        .write_page("work/a.md", "# A\nv1\n", "v1")
+        .await
+        .unwrap();
+    fx.memory.crash_next_write(Crash::AfterIndex);
+    let v2 = fx
+        .memory
+        .write_page("work/a.md", "# A\nv2\n", "v2")
+        .await
+        .unwrap();
+    assert!(journal_exists(&fx));
+    let root = fx.memory.root().to_path_buf();
+
+    let (reopened, _base) = restart(fx).await;
+    let repo = gix::open(reopened.root()).unwrap();
+    assert_eq!(repo.head_id().unwrap().to_hex().to_string(), v2.commit_sha);
+    assert_eq!(
+        std::fs::read_to_string(root.join("work/a.md")).unwrap(),
+        "# A\nv2\n"
+    );
+    assert!(!root.join(".git/ut-write.journal").exists());
+    assert_eq!(reopened.search("v2", &["work"], 5).await.unwrap().len(), 1);
+}
+
+/// Round 3 #9 (reproduced): a `HEAD` blob that cannot be read, or a `.git/index` that cannot be
+/// written, used to fail `open` — the hub would not start. Both are warnings now.
+#[tokio::test]
+async fn open_survives_unreadable_blobs_and_an_unwritable_git_index() {
+    let fx = MemFixture::new();
+    fx.memory
+        .write_page("work/x.md", "# X\nxray\n", "x")
+        .await
+        .unwrap();
+    fx.memory
+        .write_page("work/y.md", "# Y\nyankee\n", "y")
+        .await
+        .unwrap();
+    let root = fx.memory.root().to_path_buf();
+    // Lose y.md's blob from the object store.
+    let y_id = {
+        let repo = gix::open(&root).unwrap();
+        let tree = repo.head_commit().unwrap().tree().unwrap();
+        tree.lookup_entry_by_path("work/y.md")
+            .unwrap()
+            .unwrap()
+            .object_id()
+            .to_hex()
+            .to_string()
+    };
+    std::fs::remove_file(root.join(".git/objects").join(&y_id[..2]).join(&y_id[2..])).unwrap();
+    // x.md is missing on disk (to be restored), and `.git/index` is locked by someone else.
+    std::fs::remove_file(root.join("work/x.md")).unwrap();
+    std::fs::write(root.join(".git/index.lock"), "").unwrap();
+    fx.base
+        .sql(
+            "UPDATE kv SET value_json = '\"stale\"' WHERE key = 'memory.head'",
+            Vec::new(),
+        )
+        .await;
+
+    let (reopened, _base) = restart(fx).await;
+    assert_eq!(
+        std::fs::read_to_string(root.join("work/x.md")).unwrap(),
+        "# X\nxray\n"
+    );
+    assert_eq!(
+        reopened.search("xray", &["work"], 5).await.unwrap().len(),
+        1
+    );
+    assert!(
+        reopened
+            .search("yankee", &["work"], 5)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// Round 3 #10 (reproduced): a write used to rebuild `.git/index` from the tree, dropping what the
+/// owner had staged for other paths. Only the written path's entry changes now.
+#[tokio::test]
+async fn write_keeps_what_the_owner_staged_elsewhere() {
+    let fx = MemFixture::new();
+    fx.memory
+        .write_page("work/a.md", "# A\nv1\n", "a")
+        .await
+        .unwrap();
+    fx.memory
+        .write_page("work/b.md", "# B\nv1\n", "b")
+        .await
+        .unwrap();
+    let root = fx.memory.root().to_path_buf();
+    // The owner stages a new version of b.md (`git add`), without committing.
+    let staged = {
+        let repo = gix::open(&root).unwrap();
+        let id = repo.write_blob(b"# B\nstaged\n").unwrap().detach();
+        let mut index = repo.open_index().unwrap();
+        let i = index.entry_index_by_path("work/b.md".into()).unwrap();
+        index.entries_mut()[i].id = id;
+        index.remove_tree();
+        index
+            .write(gix::index::write::Options::default(), Default::default())
+            .unwrap();
+        id
+    };
+    let w = fx
+        .memory
+        .write_page("work/a.md", "# A\nv2\n", "a2")
+        .await
+        .unwrap();
+    let repo = gix::open(&root).unwrap();
+    let index = repo.open_index().unwrap();
+    let b = &index.entries()[index.entry_index_by_path("work/b.md".into()).unwrap()];
+    assert_eq!(b.id, staged, "the owner's staged b.md is still staged");
+    let a = &index.entries()[index.entry_index_by_path("work/a.md".into()).unwrap()];
+    let tree = repo.head_commit().unwrap().tree().unwrap();
+    assert_eq!(
+        a.id,
+        tree.lookup_entry_by_path("work/a.md")
+            .unwrap()
+            .unwrap()
+            .object_id()
+    );
+    assert_eq!(repo.head_id().unwrap().to_hex().to_string(), w.commit_sha);
+}
+
+/// Round 3 #10: macOS stores names decomposed, so a composed and a decomposed spelling are one
+/// file; the second is refused as a collision before anything is committed.
+#[tokio::test]
+async fn composed_and_decomposed_spellings_collide() {
+    let fx = MemFixture::new();
+    fx.memory
+        .write_page("work/café.md", "# C\n", "c")
+        .await
+        .unwrap();
+    let head = head_of(&fx);
+    let err = fx
+        .memory
+        .write_page("work/cafe\u{301}.md", "# D\n", "d")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MemoryError::CaseCollision(_)), "{err:?}");
+    assert_eq!(head_of(&fx), head);
 }

@@ -6,10 +6,10 @@
 //! - `self/`, birth info, and natal charts (`self.yaml`, `self/`, `VOICE.md`, `studies/`, `body/`,
 //!   `timeline*`, `birth*`):
 //!   - `Owner` in `Client` or `Dm` (`SelfScope::Full`): full read and write.
-//!   - `Owner` in `Group` or `Workbench` (`SelfScope::Item`): title (file name), size and an
-//!     explicit `ut_summary:` field only (never a cut of the body; birth/profile files give title
-//!     and size only); whole-file reads (`self_profile`, private `memory_read`) and writes are
-//!     refused.
+//!   - `Owner` in `Group` or `Workbench` (`SelfScope::Item`): file name, size and an explicit
+//!     `ut_summary:` field only (never a line of the body, not even a `# ` heading, ※ round 3;
+//!     birth/profile files give file name and size only);
+//!     whole-file reads (`self_profile`, private `memory_read`) and writes are refused.
 //!   - `Job` / `System` (`SelfScope::Item`): cannot read or write whole `self/` files or profile
 //!     (baseline); only `self_list` at the same item level.
 //!   - Note (round 4 #7): non-`Full` callers (`Owner + Item`, `Job`, `System`) can still see file
@@ -320,6 +320,13 @@ pub fn is_birth_profile_path(rel_path: &str) -> bool {
         p.as_str(),
         "self.yaml" | "self.yml" | "self/profile.yaml" | "self/profile.yml"
     ) || p.split('/').any(|seg| seg.starts_with("birth"))
+}
+
+/// Title of an owner-private document outside `SelfScope::Full`: the file name only (※ round 3 new
+/// finding 6). Never a line of the body, not even a Markdown `# ` heading, which may carry birth
+/// data; the only text beyond it is an explicit [`scoped_summary`].
+pub fn scoped_title(rel_path: &str) -> String {
+    rel_path.rsplit('/').next().unwrap_or(rel_path).to_owned()
 }
 
 /// Front-matter / YAML key the owner writes to give a scoped run "one or two sentences". A
