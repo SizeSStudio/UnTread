@@ -1,9 +1,10 @@
 //! Card callbacks must be acked within 3 seconds or Feishu shows the clicker an error (12 §6, P3). The WS
 //! client already answers 500 at 2.5 s; this wrapper answers *200 with a neutral toast* earlier, so a slow
 //! decision (busy writer, slow disk) still looks fine on the phone. The wrapped work keeps running to
-//! completion in the background, and its result is not dropped: a late success puts the card it rendered
-//! on the message (through the message API, the ack is gone), a late failure is logged and the card says
-//! the click did not go through so the owner clicks again.
+//! completion in the background, and its result is not dropped: a late success puts the card on the
+//! message (through the message API, the ack is gone) as the sink re-renders it from what is stored now,
+//! a late failure is logged and the card says the click did not go through so the owner clicks again.
+//! The sink decides whether the clicked message is its own ([`LateCard::Leave`] otherwise).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,7 @@ use tracing::{debug, warn};
 
 use crate::feishu::FeishuError;
 use crate::feishu::event::{CardActionTrigger, EventHeader};
-use crate::feishu::ingest::CardActionSink;
+use crate::feishu::ingest::{CardActionSink, LateCard};
 use crate::feishu::openapi::{ApiCallError, BoxFut};
 
 /// Leaves 500 ms under the WS client's 2.5 s handler budget for encoding and the wire.
@@ -79,18 +80,25 @@ async fn deliver_late(
         .context
         .as_ref()
         .and_then(|c| c.open_message_id.clone());
+    // A success is re-rendered by the sink from what is stored now (another click may have landed in
+    // between); a failure gets the card as it stands plus "click again".
     let card = match result {
-        Ok(Some(resp)) => match resp.pointer("/card/data") {
-            Some(card) => card.clone(),
-            None => return,
-        },
         Ok(None) => return,
+        Ok(Some(resp)) => match inner.late_card(action, false).await {
+            LateCard::Show(card) => card,
+            LateCard::Leave => return,
+            LateCard::Default => match resp.pointer("/card/data") {
+                Some(card) => card.clone(),
+                None => return,
+            },
+        },
         Err(e) => {
             warn!(error = %e, "card action failed after the ack; asking for another click");
-            inner
-                .failed_card(action)
-                .await
-                .unwrap_or_else(failed_notice)
+            match inner.late_card(action, true).await {
+                LateCard::Show(card) => card,
+                LateCard::Leave => return,
+                LateCard::Default => failed_notice(),
+            }
         }
     };
     let (Some(updater), Some(msg_ref)) = (updater, msg_ref) else {
@@ -192,8 +200,15 @@ mod tests {
                 Err(FeishuError::Handler("disk full".into()))
             })
         }
-        fn failed_card<'a>(&'a self, _action: &'a CardActionTrigger) -> BoxFut<'a, Option<Value>> {
-            Box::pin(async { Some(json!({ "retry": true })) })
+        fn late_card<'a>(
+            &'a self,
+            _action: &'a CardActionTrigger,
+            failed: bool,
+        ) -> BoxFut<'a, LateCard> {
+            Box::pin(async move {
+                assert!(failed);
+                LateCard::Show(json!({ "retry": true }))
+            })
         }
     }
 

@@ -34,7 +34,7 @@ use ut_protocol::api::views::{ApprovalStatus, Identity};
 use crate::feishu::FeishuError;
 use crate::feishu::client::{ReconnectBackfillHook, ReconnectContext};
 use crate::feishu::event::{CardActionTrigger, EventHeader};
-use crate::feishu::ingest::CardActionSink;
+use crate::feishu::ingest::{CardActionSink, LateCard};
 use crate::feishu::openapi::{ApiCallError, BoxFut, OpenApi};
 use crate::outbox::{Click, DecideOutcome, NotApplied, Outbox, OutboxError, Surface, parse_tag};
 
@@ -335,6 +335,30 @@ impl ApprovalCards {
             .is_ok_and(|m| m.get(approval_id) == Some(&card_hash(card)))
     }
 
+    /// The approval that owns the clicked message, if the click is for it: the button's own approval, or
+    /// the one that superseded it (approve-with-edit moves the message to the new card).
+    async fn clicked_card(&self, action: &CardActionTrigger) -> Option<CardModel> {
+        let b = parse_button(action)?;
+        let msg = action.context.as_ref()?.open_message_id.clone()?;
+        let id: Option<String> = self
+            .outbox
+            .store()
+            .read(move |c| {
+                Ok::<_, OutboxError>(
+                    c.prepare_cached(
+                        "SELECT a.id FROM approvals a
+                         WHERE a.card_msg_ref = ?1
+                           AND (a.id = ?2 OR a.id = (SELECT superseded_by FROM approvals WHERE id = ?2))",
+                    )?
+                    .query_row(params![msg, b.approval_id], |r| r.get(0))
+                    .optional()?,
+                )
+            })
+            .await
+            .ok()?;
+        self.model(&id?).await.ok()?
+    }
+
     async fn model(&self, approval_id: &str) -> Result<Option<CardModel>, OutboxError> {
         let id = approval_id.to_owned();
         self.outbox
@@ -573,20 +597,27 @@ impl CardActionSink for ApprovalCards {
         })
     }
 
-    /// The card as it stands now (buttons included while still pending) with a line asking for another
-    /// click; used when the decision failed after the ack had already gone out.
-    fn failed_card<'a>(&'a self, action: &'a CardActionTrigger) -> BoxFut<'a, Option<Value>> {
+    /// The clicked card rendered from what is stored now, never from the late response: another click
+    /// may have landed meanwhile. Only for a message we posted for this approval (or for the card that
+    /// replaced it after approve-with-edit); anything else is left alone. A failure adds a line asking
+    /// for another click (buttons stay while the card is pending).
+    fn late_card<'a>(
+        &'a self,
+        action: &'a CardActionTrigger,
+        failed: bool,
+    ) -> BoxFut<'a, LateCard> {
         Box::pin(async move {
-            let b = parse_button(action)?;
-            let m = self.model(&b.approval_id).await.ok()??;
+            let Some(m) = self.clicked_card(action).await else {
+                return LateCard::Leave;
+            };
             let mut card = render_card(&m);
-            if let Some(els) = card["elements"].as_array_mut() {
+            if failed && let Some(els) = card["elements"].as_array_mut() {
                 els.insert(
                     0,
                     json!({ "tag": "markdown", "content": "**刚才的点击没处理成功，请再点一次。**" }),
                 );
             }
-            Some(card)
+            LateCard::Show(card)
         })
     }
 }

@@ -34,6 +34,8 @@ struct Recorder {
     limit: Mutex<u32>,
     errors: Mutex<u32>,
     refuse: Mutex<Vec<String>>,
+    /// Updates with this text never answer (a hung request).
+    hang: Mutex<Vec<String>>,
 }
 
 impl Recorder {
@@ -47,6 +49,7 @@ impl Recorder {
             limit: Mutex::new(limit),
             errors: Mutex::new(errors),
             refuse: Mutex::new(refuse.iter().map(|s| (*s).to_owned()).collect()),
+            hang: Mutex::new(vec![]),
         })
     }
     fn calls(&self) -> Vec<Call> {
@@ -97,6 +100,9 @@ impl CardKitApi for Recorder {
                 seq: sequence,
                 at: self.t0.elapsed(),
             });
+            if self.hang.lock().unwrap().iter().any(|h| h == content) {
+                std::future::pending::<()>().await;
+            }
             let mut l = self.limit.lock().unwrap();
             if *l > 0 {
                 *l -= 1;
@@ -323,6 +329,31 @@ async fn a_final_text_that_will_not_land_replaces_the_whole_card() {
     assert_eq!(card["header"]["title"]["content"], "回答");
     assert!(stats.final_delivered && stats.final_by_replace && stats.closed);
     assert!(seqs_strictly_increase(&calls));
+}
+
+/// Round 3 #14: a final-text call that never answers no longer holds the card past the deadline.
+#[tokio::test(start_paused = true)]
+async fn a_hung_final_text_call_still_falls_back_by_the_deadline() {
+    let api = Recorder::new(0);
+    api.hang.lock().unwrap().push("FINAL".into());
+    let cfg = StreamConfig {
+        final_deadline: Duration::from_secs(3),
+        ..StreamConfig::default()
+    };
+    let w = StreamWriter::start_titled(
+        api.clone(),
+        "card_fake_1".into(),
+        "om_x".into(),
+        Some("回答".into()),
+        cfg,
+    );
+    w.push("half");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let t0 = Instant::now();
+    let stats = w.finish("FINAL").await;
+    assert!(t0.elapsed() <= Duration::from_secs(4), "{:?}", t0.elapsed());
+    assert!(stats.final_delivered && stats.final_by_replace && stats.closed);
+    assert!(matches!(api.calls().last(), Some(Call::Replace { .. })));
 }
 
 #[tokio::test(start_paused = true)]

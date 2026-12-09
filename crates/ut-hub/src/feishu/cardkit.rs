@@ -27,6 +27,21 @@ use tracing::{debug, warn};
 
 use crate::feishu::openapi::{ApiCallError, BoxFut, OpenApi};
 
+/// Longest one CardKit call may take ※. A request that hangs must not hold the final text past its
+/// deadline (the whole-card fallback has to get its turn) or keep the writer from closing the card.
+pub const CALL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// `fut` bounded by `limit`; running out counts as an uncertain failure (it may still land, which is
+/// harmless: the next update or the fallback carries the same text).
+async fn timed<T>(
+    limit: Duration,
+    fut: BoxFut<'_, Result<T, ApiCallError>>,
+) -> Result<T, ApiCallError> {
+    tokio::time::timeout(limit, fut)
+        .await
+        .unwrap_or_else(|_| Err(ApiCallError::Uncertain("cardkit call timed out".into())))
+}
+
 /// Throttle settings. All are defaults ※; the hub config can override them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamConfig {
@@ -443,9 +458,20 @@ async fn send_one(
             }
             tokio::time::sleep_until(next).await;
         }
+        // The final text's calls also stop at its deadline, so the fallback still runs on time.
+        let limit = match until {
+            Some(u) => {
+                let left = u.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                left.min(CALL_TIMEOUT)
+            }
+            None => CALL_TIMEOUT,
+        };
         let seq = cur.next_seq();
         cur.last_at = Some(Instant::now());
-        match api.update_text(card_id, STREAM_ELEMENT, text, seq).await {
+        match timed(limit, api.update_text(card_id, STREAM_ELEMENT, text, seq)).await {
             Ok(()) => {
                 cur.stats.updates += 1;
                 cur.sent = Some(text.to_owned());
@@ -526,10 +552,8 @@ async fn writer(
             // The element update would not land: replace the whole card (non-streaming) with the final
             // text, so the reader is not left with a half answer.
             let seq = cur.next_seq();
-            match api
-                .replace_card(&card.id, &card_json(card.title.as_deref(), &t, false), seq)
-                .await
-            {
+            let full = card_json(card.title.as_deref(), &t, false);
+            match timed(CALL_TIMEOUT, api.replace_card(&card.id, &full, seq)).await {
                 Ok(()) => {
                     cur.stats.final_delivered = true;
                     cur.stats.final_by_replace = true;
@@ -544,7 +568,7 @@ async fn writer(
         cur.stats.closed = true;
     } else {
         let seq = cur.next_seq();
-        match api.close_streaming(&card.id, seq).await {
+        match timed(CALL_TIMEOUT, api.close_streaming(&card.id, seq)).await {
             Ok(()) => cur.stats.closed = true,
             Err(e) => warn!(error = %e, "cardkit close streaming failed"),
         }
