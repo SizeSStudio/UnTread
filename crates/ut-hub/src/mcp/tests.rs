@@ -2706,3 +2706,214 @@ async fn progress_update_refuses_a_run_that_ended_or_moved_after_verify() {
     assert!(err.contains("run no longer live"), "{err}");
     assert_eq!(fx.count("SELECT count(*) FROM progress").await, 1);
 }
+
+/// Follow-up (item 2): `reconcile_outbound_confirmations` marks pending outbound-relaxation glance
+/// cards that no longer match `ut-project.yaml` (or bindings) as `superseded`, even when no `kv`
+/// confirmation exists yet, while keeping matching pending cards intact.
+#[tokio::test]
+async fn reconcile_outbound_confirmations_supersedes_mismatched_pending_glance_cards() {
+    let fx = TestFixture::new();
+    seed_project(&fx).await;
+    fx.sql(
+        "INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+         VALUES ('pj_demo', 'chat', 'Keep Group', 'chat_ref_keep', 0)",
+        Vec::new(),
+    )
+    .await;
+    let two_bots = r#"
+version: 1
+name: Demo
+outbound:
+  - as: bot
+    id: demo-bot
+    channel: { kind: feishu_chat, chat: Demo Group }
+    confirm: false
+  - as: bot
+    id: keep-bot
+    channel: { kind: feishu_chat, chat: Keep Group }
+    confirm: false
+"#;
+    set_project_file(&fx, two_bots).await;
+    let tok = issue_in_demo_project(&fx, "r_rec_g", OriginKind::Job).await;
+
+    // Raise pending glance cards for both unconfirmed bots (no `kv` confirmations exist yet).
+    assert!(
+        fx.call(&tok, "untread.send", send("demo-bot", "a"))
+            .await
+            .ok
+    );
+    assert!(
+        fx.call(&tok, "untread.send", send("keep-bot", "b"))
+            .await
+            .ok
+    );
+    let pending = glance_cards(&fx, "pending").await;
+    assert_eq!(pending.len(), 2);
+
+    // 1. Tighten `demo-bot` to `confirm: true` while `keep-bot` stays unchanged -> reconcile
+    // supersedes only `demo-bot`'s pending glance card (and sets `decided_at`).
+    let tightened = two_bots.replace(
+        "    id: demo-bot\n    channel: { kind: feishu_chat, chat: Demo Group }\n    confirm: false",
+        "    id: demo-bot\n    channel: { kind: feishu_chat, chat: Demo Group }\n    confirm: true",
+    );
+    set_project_file(&fx, &tightened).await;
+    fx.store
+        .write(|tx| {
+            outbound::reconcile_outbound_confirmations(
+                tx,
+                &ut_protocol::api::types::ProjectId("pj_demo".into()),
+            )
+        })
+        .await
+        .unwrap();
+    let still_pending = glance_cards(&fx, "pending").await;
+    assert_eq!(still_pending.len(), 1);
+    assert_eq!(still_pending[0].2["outbound_id"], json!("keep-bot"));
+    let superseded = glance_cards(&fx, "superseded").await;
+    assert_eq!(superseded.len(), 1);
+    assert_eq!(superseded[0].2["outbound_id"], json!("demo-bot"));
+    let decided_at: Option<i64> = fx
+        .store
+        .read({
+            let id = superseded[0].0.clone();
+            move |c| {
+                Ok::<_, StoreError>(c.query_row(
+                    "SELECT decided_at FROM approvals WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )?)
+            }
+        })
+        .await
+        .unwrap();
+    assert!(
+        decided_at.is_some(),
+        "reconcile must stamp decided_at for card sync"
+    );
+
+    // 2. Rebinding `Keep Group` to a different ref changes its resolved hash -> reconcile
+    // supersedes `keep-bot`'s pending glance card too.
+    fx.sql(
+        "UPDATE project_bindings SET ref = 'chat_ref_keep_v2'
+         WHERE project_id = 'pj_demo' AND kind = 'chat' AND display = 'Keep Group'",
+        Vec::new(),
+    )
+    .await;
+    fx.store
+        .write(|tx| {
+            outbound::reconcile_outbound_confirmations(
+                tx,
+                &ut_protocol::api::types::ProjectId("pj_demo".into()),
+            )
+        })
+        .await
+        .unwrap();
+    assert!(glance_cards(&fx, "pending").await.is_empty());
+    assert_eq!(glance_cards(&fx, "superseded").await.len(), 2);
+}
+
+/// Follow-up (item 3): GitLab `host` accepts only `host[:port]` (no `/?#@` or whitespace),
+/// preventing `host`/`project` collision in `{host}/{project}` even if written directly to
+/// `projects.config_json`.
+#[tokio::test]
+async fn gitlab_host_rejects_path_query_fragment_userinfo_whitespace_and_checks_port() {
+    let fx = TestFixture::new();
+    seed_project(&fx).await;
+    let tok = issue_in_demo_project(&fx, "r_gl_host", OriginKind::Job).await;
+    let gl = |t: &str| json!({ "channel": "gitlab_comment", "outbound_id": "gl-bot", "target": t, "body": "c" });
+
+    // Valid `host:port` works, enters the destination and confirmation hash, and changing port
+    // invalidates confirmation.
+    let with_port = GITLAB_YAML.replace(
+        "  - kind: gitlab\n    id: gl\n    project: team/app",
+        "  - kind: gitlab\n    id: gl\n    host: https://Git.Example.Local:8443/\n    project: team/app",
+    );
+    set_project_file(&fx, &with_port).await;
+    let r = fx
+        .call(
+            &tok,
+            "untread.send",
+            gl("git.example.local:8443/team/app#1"),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(true));
+    owner_confirms(&fx, "gl-bot").await;
+    let r = fx
+        .call(
+            &tok,
+            "untread.send",
+            gl("git.example.local:8443/team/app#2"),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(false));
+
+    let other_port = with_port.replace(":8443", ":9443");
+    set_project_file(&fx, &other_port).await;
+    let r = fx
+        .call(
+            &tok,
+            "untread.send",
+            gl("git.example.local:9443/team/app#3"),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(
+        r.result["confirm_required"],
+        json!(true),
+        "changing port must invalidate prior confirmation"
+    );
+
+    // Every disallowed `host` form is rejected even when written directly into `config_json`.
+    for bad_host in [
+        "gitlab.com/team",
+        "https://gitlab.com/team/",
+        "gitlab.com//",
+        "gitlab.com?x=1",
+        "gitlab.com#frag",
+        "user@localhost",
+        "gitlab.com extra",
+        "gitlab.com:0",
+        "gitlab.com:99999",
+        "gitlab.com:abc",
+        "https://",
+        "/",
+    ] {
+        let bad_file = ut_protocol::api::project::ProjectFile {
+            version: 1,
+            name: "Demo".into(),
+            slug: None,
+            dirs: vec![],
+            sources: vec![ut_protocol::api::project::SourceSpec::Gitlab {
+                id: ut_protocol::api::types::SourceId("gl".into()),
+                host: Some(bad_host.into()),
+                project: "app".into(),
+                issues: None,
+                merge_requests: None,
+            }],
+            patrol: None,
+            actions: vec![],
+            roles: None,
+            outbound: vec![ut_protocol::api::project::OutboundSpec::Bot {
+                id: ut_protocol::api::types::OutboundId("gl-bot".into()),
+                channel: ut_protocol::api::project::BotChannelSpec::GitlabComment {
+                    source: ut_protocol::api::types::SourceId("gl".into()),
+                },
+                confirm: false,
+            }],
+        };
+        fx.sql(
+            "UPDATE projects SET config_json = ?1 WHERE id = 'pj_demo'",
+            vec![serde_json::to_string(&bad_file).unwrap().into()],
+        )
+        .await;
+        let r = fx
+            .call(&tok, "untread.send", gl("gitlab.com/team/app#9"))
+            .await;
+        assert!(
+            !r.ok,
+            "bad gitlab host `{bad_host}` must be rejected: {r:?}"
+        );
+    }
+}

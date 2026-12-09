@@ -2329,3 +2329,523 @@ async fn a_late_success_shows_the_card_as_stored_now() {
     );
     assert!(!card.contains("批准并发出"), "decided: no buttons: {card}");
 }
+
+/// Follow-up (item 5a): non-Feishu channels (`email`, `github_comment`, `gitlab_comment`) reject
+/// bare internal ids and `<at>` tags in `target_ref`, and trim `target_ref` before hashing and
+/// storing so `outbox.target_ref`, `outbox.target_display`, and `content_hash` agree.
+#[tokio::test]
+async fn non_feishu_target_ref_runs_check_text_and_trims_before_insert() {
+    use ut_protocol::api::types::{LaneId, OriginKind, RunId};
+    let r = rig().await;
+    r.outbox
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at, side_effects)
+                 VALUES ('r_fake_nonfs', 'th_fake_lane', 1, 'owner', 'desktop', 'main', '{}', 'running', 0, 0)",
+                [],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    let non_feishu = [
+        (
+            ChannelKind::Email,
+            Identity::Owner,
+            "  bob@localhost  ",
+            "bob@localhost",
+        ),
+        (
+            ChannelKind::GithubComment,
+            Identity::Bot,
+            "  demo-org/demo#42\t",
+            "demo-org/demo#42",
+        ),
+        (
+            ChannelKind::GitlabComment,
+            Identity::Bot,
+            " gitlab.com/team/app#7 ",
+            "gitlab.com/team/app#7",
+        ),
+    ];
+
+    for (channel, identity, padded, trimmed) in non_feishu {
+        // 1. Bare internal IDs and `<at>` tags in `target_ref` are rejected on both direct and port paths.
+        for bad_target in [
+            "ou_0123456789abcdef",
+            "oc_0123456789abcdef@localhost",
+            "demo/repo#1 om_0123456789abcdef",
+            "<at user_id=\"all\">所有人</at>",
+            "bob+<AT>@localhost",
+        ] {
+            let mut q = request(identity, true, "正文");
+            q.channel = channel;
+            q.target_ref = bad_target.into();
+            let err = r.outbox.enqueue(q).await.unwrap_err();
+            assert!(
+                matches!(err, OutboxError::Invalid(_)),
+                "{channel:?} + {bad_target}: {err}"
+            );
+
+            let port_req = EnqueueOutboxRequest {
+                project_id: None,
+                origin_lane: LaneId(LANE.into()),
+                origin_run: RunId("r_fake_nonfs".into()),
+                origin_kind: OriginKind::Owner,
+                origin_label: "owner@client".into(),
+                outbound_id: None,
+                channel,
+                target: OutboxTarget::Ref(bad_target.into()),
+                identity,
+                confirm_required: true,
+                body: "正文".into(),
+                meta: OutboxMeta::default(),
+                send_by: None,
+                idem_key: format!("mcp:bad-{}-{:?}", bad_target.len(), channel),
+            };
+            let ob = r.outbox.clone();
+            let err = r
+                .outbox
+                .store()
+                .write(move |tx| ob.enqueue_tx(tx, port_req))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, OutboxPortError::Invalid(_)),
+                "{channel:?} + {bad_target} via port: {err}"
+            );
+        }
+
+        // 2. Surrounding whitespace is trimmed before insert and before computing content_hash.
+        let mut q = request(identity, true, "正文");
+        q.channel = channel;
+        q.target_ref = padded.into();
+        let rec = r.outbox.enqueue(q).await.unwrap();
+        let (stored_ref, stored_display, stored_hash): (String, String, String) = r
+            .outbox
+            .store()
+            .read({
+                let id = rec.outbox_id.clone();
+                move |c| {
+                    Ok::<_, StoreError>(c.query_row(
+                        "SELECT target_ref, target_display, content_hash FROM outbox WHERE id = ?1",
+                        [id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )?)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored_ref, trimmed);
+        assert_eq!(stored_display, trimmed);
+        assert_eq!(
+            stored_hash,
+            content_hash(
+                identity,
+                channel,
+                trimmed,
+                trimmed,
+                &OutboxMeta::default(),
+                "正文"
+            )
+        );
+    }
+}
+
+/// Follow-up (item 1): Feishu approval path wires `confirm_outbound` for `outbound_relaxation`
+/// glance cards, including `push_pending` for `kind='glance'`, safe default until confirmed,
+/// `Stale { superseded_by: Some(_) }` and `Stale { superseded_by: None }` handling + `cards_changed()`,
+/// and confirmation hash covering bound ref and `sources[]` repo.
+#[tokio::test]
+async fn feishu_glance_card_wires_confirm_outbound_and_handles_stale() {
+    use crate::config::roles::{RoleTable, RolesHandle};
+    use crate::feishu::ingest::CardActionSink;
+    use crate::mcp::{IssueTokenRequest, SecretRegistry, TokenAuthority, TokenSigner, UntreadMcp};
+    use ut_protocol::api::types::{DeviceId, LaneId, OriginKind, RunId};
+    use ut_protocol::node::McpCall;
+
+    let r = rig().await;
+    let (poster, cards) = card_rig(&r);
+
+    let yaml = r#"
+version: 1
+name: Demo
+sources:
+  - kind: github
+    id: gh
+    repo: demo-org/demo
+outbound:
+  - as: bot
+    id: demo-bot
+    channel: { kind: feishu_chat, chat: A 项目群 }
+    confirm: false
+  - as: bot
+    id: gh-bot
+    channel: { kind: github_comment, source: gh }
+    confirm: false
+"#;
+    let parsed = crate::config::project::parse_project(yaml).unwrap();
+    let config_json = serde_json::to_string(&parsed.file).unwrap();
+    r.outbox
+        .store()
+        .write({
+            let config_json = config_json.clone();
+            move |tx| {
+                tx.execute(
+                    "INSERT INTO projects(id, slug, name, root_path, config_json, created_at, updated_at)
+                     VALUES ('pj_w', 'demo', 'Demo', '/demo', ?1, 0, 0)",
+                    [config_json],
+                )?;
+                tx.execute(
+                    "UPDATE lanes SET project_id = 'pj_w' WHERE id = ?1",
+                    [LANE],
+                )?;
+                tx.execute(
+                    "INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+                     VALUES ('pj_w', 'chat', ?1, ?2, 0)",
+                    params![GROUP_NAME, GROUP],
+                )?;
+                tx.execute(
+                    "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at, side_effects)
+                     VALUES ('r_wire', ?1, 1, 'job', 'job@workbench', 'main', '{}', 'running', 0, 0)",
+                    [LANE],
+                )?;
+                Ok::<_, StoreError>(())
+            }
+        })
+        .await
+        .unwrap();
+
+    let node_id = DeviceId("nd_fake".into());
+    let tokens = TokenAuthority::new(r.outbox.store().clone(), TokenSigner::from_key([0x55; 32]));
+    let issued = tokens
+        .issue(IssueTokenRequest {
+            lane: LaneId(LANE.into()),
+            run_id: RunId("r_wire".into()),
+            origin_kind: OriginKind::Job,
+            venue: None,
+            epoch: None,
+            attempt: 1,
+            node_id: node_id.clone(),
+            ttl_ms: None,
+        })
+        .await
+        .unwrap();
+    let mcp = UntreadMcp::new(
+        r.outbox.store().clone(),
+        tokens,
+        RolesHandle::fixed(RoleTable::defaults()),
+        Arc::new(r.outbox.clone()),
+        Arc::new(SecretRegistry::new()),
+    );
+
+    let send_demo = |body: &str| {
+        let mcp = mcp.clone();
+        let tok = issued.token.clone();
+        let node = node_id.clone();
+        let body = body.to_owned();
+        async move {
+            mcp.handle_node_call(
+                &node,
+                McpCall {
+                    call_id: format!("c-demo-{}", fastrand::u32(..)),
+                    token: tok,
+                    tool: "untread.send".into(),
+                    args: json!({ "channel": "feishu_chat", "outbound_id": "demo-bot", "body": body }),
+                },
+            )
+            .await
+        }
+    };
+
+    // 1. Safe default: unconfirmed relaxation still asks and raises a pending glance card.
+    let res = send_demo("first").await;
+    assert!(res.ok, "{res:?}");
+    assert_eq!(res.result["confirm_required"], json!(true));
+
+    // `push_pending` posts BOTH the send card and the glance card.
+    assert_eq!(cards.push_pending().await.unwrap(), 2);
+    let (glance_id, glance_msg): (String, String) = r
+        .outbox
+        .store()
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT id, card_msg_ref FROM approvals WHERE kind = 'glance' AND status = 'pending'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    let posted = poster.posted.lock().unwrap().clone();
+    let glance_card_json = posted
+        .iter()
+        .find(|c| c.to_string().contains("允许免确认"))
+        .expect("glance card posted with approve label")
+        .to_string();
+    assert!(
+        !glance_card_json.contains("\"spec_hash\""),
+        "glance card renders human-readable text, not raw metadata JSON: {glance_card_json}"
+    );
+
+    // 2. Non-owner click on the glance card is refused and leaves relaxation unconfirmed.
+    let approve_val = json!({ "ut": "ut_approval", "ap": glance_id, "v": 1, "d": "approve" });
+    let (h, act) = card_click("ev_g_stranger", ALEX, &glance_msg, approve_val.clone());
+    let resp = cards.on_card_action(h, act).await.unwrap().unwrap();
+    assert_eq!(resp["toast"]["type"], "error");
+    assert_eq!(
+        send_demo("still-asks").await.result["confirm_required"],
+        json!(true)
+    );
+
+    // 3. Rebind `A 项目群` to a different internal ref behind the same display name -> clicking
+    // approve on the old glance card hits `ConfirmOutcome::Stale { superseded_by: Some(new_id) }`,
+    // supersedes the old card with `superseded_by` + `decided_at`, notifies `cards_changed()`,
+    // and keeps the relaxation unconfirmed.
+    r.outbox
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "UPDATE project_bindings SET ref = ?1 WHERE project_id = 'pj_w' AND kind = 'chat' AND display = ?2",
+                params![OTHER_GROUP, GROUP_NAME],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let signal = r.outbox.card_signal();
+    let waiter = tokio::spawn(async move {
+        signal.notified().await;
+    });
+    tokio::task::yield_now().await;
+    let (h, act) = card_click("ev_g_stale_1", OWNER, &glance_msg, approve_val);
+    let resp = cards.on_card_action(h, act).await.unwrap().unwrap();
+    assert_eq!(resp["toast"]["type"], "warning");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .is_ok(),
+        "Stale branch must call cards_changed()"
+    );
+    let (old_status, superseded_by, decided_at): (String, Option<String>, Option<i64>) = r
+        .outbox
+        .store()
+        .read({
+            let gid = glance_id.clone();
+            move |c| {
+                Ok::<_, StoreError>(c.query_row(
+                    "SELECT status, superseded_by, decided_at FROM approvals WHERE id = ?1",
+                    [gid],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(old_status, "superseded");
+    let new_glance_id = superseded_by.expect("newer pending glance card id");
+    assert!(decided_at.is_some());
+    assert_eq!(
+        send_demo("still-asks-after-stale").await.result["confirm_required"],
+        json!(true)
+    );
+
+    // Sync posts the new glance card (`new_glance_id`).
+    cards.sync().await.unwrap();
+    let new_glance_msg: String = one(
+        &r.outbox,
+        "SELECT card_msg_ref FROM approvals WHERE id = ?1",
+        &new_glance_id,
+    );
+
+    // 4. Tighten `demo-bot` to `confirm: true` -> clicking approve on `new_glance_id` hits
+    // `ConfirmOutcome::Stale { superseded_by: None }`, marks it superseded with `superseded_by = NULL`
+    // and `decided_at IS NOT NULL`, and notifies `cards_changed()`.
+    let tightened_yaml = yaml.replace(
+        "    id: demo-bot\n    channel: { kind: feishu_chat, chat: A 项目群 }\n    confirm: false",
+        "    id: demo-bot\n    channel: { kind: feishu_chat, chat: A 项目群 }\n    confirm: true",
+    );
+    let tightened_json = serde_json::to_string(
+        &crate::config::project::parse_project(&tightened_yaml)
+            .unwrap()
+            .file,
+    )
+    .unwrap();
+    r.outbox
+        .store()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE projects SET config_json = ?1 WHERE id = 'pj_w'",
+                [tightened_json],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let signal = r.outbox.card_signal();
+    let waiter = tokio::spawn(async move {
+        signal.notified().await;
+    });
+    tokio::task::yield_now().await;
+    let val2 = json!({ "ut": "ut_approval", "ap": new_glance_id, "v": 1, "d": "approve" });
+    let (h, act) = card_click("ev_g_stale_none", OWNER, &new_glance_msg, val2);
+    let resp = cards.on_card_action(h, act).await.unwrap().unwrap();
+    assert_eq!(resp["toast"]["type"], "warning");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(2), waiter)
+            .await
+            .is_ok(),
+        "Stale(None) branch must also call cards_changed()"
+    );
+    let (st2, sup2, dec2): (String, Option<String>, Option<i64>) = r
+        .outbox
+        .store()
+        .read({
+            let gid = new_glance_id.clone();
+            move |c| {
+                Ok::<_, StoreError>(c.query_row(
+                    "SELECT status, superseded_by, decided_at FROM approvals WHERE id = ?1",
+                    [gid],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )?)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(st2, "superseded");
+    assert_eq!(sup2, None);
+    assert!(dec2.is_some());
+
+    // 5. Restore original `confirm: false` and binding, raise a fresh glance card, approve via
+    // Feishu -> `Confirmed`! Subsequent `untread.send` skips confirmation.
+    r.outbox
+        .store()
+        .write({
+            let config_json = config_json.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE projects SET config_json = ?1 WHERE id = 'pj_w'",
+                    [config_json],
+                )?;
+                tx.execute(
+                    "UPDATE project_bindings SET ref = ?1 WHERE project_id = 'pj_w' AND kind = 'chat' AND display = ?2",
+                    params![GROUP, GROUP_NAME],
+                )?;
+                Ok::<_, StoreError>(())
+            }
+        })
+        .await
+        .unwrap();
+    let res = send_demo("raise-fresh").await;
+    assert_eq!(res.result["confirm_required"], json!(true));
+    cards.sync().await.unwrap();
+    let (fresh_id, fresh_msg): (String, String) = r
+        .outbox
+        .store()
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT id, card_msg_ref FROM approvals WHERE kind = 'glance' AND status = 'pending'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    let val3 = json!({ "ut": "ut_approval", "ap": fresh_id, "v": 1, "d": "approve" });
+    let (h, act) = card_click("ev_g_confirm", OWNER, &fresh_msg, val3);
+    let resp = cards.on_card_action(h, act).await.unwrap().unwrap();
+    assert_eq!(resp["toast"]["type"], "success");
+    assert_eq!(
+        one::<String>(
+            &r.outbox,
+            "SELECT status FROM approvals WHERE id = ?1",
+            &fresh_id
+        ),
+        "approved"
+    );
+    let res = send_demo("after-confirm").await;
+    assert!(res.ok, "{res:?}");
+    assert_eq!(res.result["confirm_required"], json!(false));
+
+    // 6. Changing a `sources[]` repo invalidates confirmation for `gh-bot` too.
+    let gh_res = mcp
+        .handle_node_call(
+            &node_id,
+            McpCall {
+                call_id: "c-gh-1".into(),
+                token: issued.token.clone(),
+                tool: "untread.send".into(),
+                args: json!({ "channel": "github_comment", "outbound_id": "gh-bot", "target": "demo-org/demo#1", "body": "c" }),
+            },
+        )
+        .await;
+    assert_eq!(gh_res.result["confirm_required"], json!(true));
+    cards.sync().await.unwrap();
+    let (gh_gid, gh_msg): (String, String) = r
+        .outbox
+        .store()
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT id, card_msg_ref FROM approvals WHERE kind = 'glance' AND status = 'pending'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    let (h, act) = card_click(
+        "ev_g_gh_ok",
+        OWNER,
+        &gh_msg,
+        json!({ "ut": "ut_approval", "ap": gh_gid, "v": 1, "d": "approve" }),
+    );
+    assert_eq!(
+        cards.on_card_action(h, act).await.unwrap().unwrap()["toast"]["type"],
+        "success"
+    );
+    let gh_ok = mcp
+        .handle_node_call(
+            &node_id,
+            McpCall {
+                call_id: "c-gh-2".into(),
+                token: issued.token.clone(),
+                tool: "untread.send".into(),
+                args: json!({ "channel": "github_comment", "outbound_id": "gh-bot", "target": "demo-org/demo#2", "body": "c" }),
+            },
+        )
+        .await;
+    assert_eq!(gh_ok.result["confirm_required"], json!(false));
+
+    let moved_repo_yaml = yaml.replace("repo: demo-org/demo", "repo: other-org/other");
+    let moved_repo_json = serde_json::to_string(
+        &crate::config::project::parse_project(&moved_repo_yaml)
+            .unwrap()
+            .file,
+    )
+    .unwrap();
+    r.outbox
+        .store()
+        .write(move |tx| {
+            tx.execute(
+                "UPDATE projects SET config_json = ?1 WHERE id = 'pj_w'",
+                [moved_repo_json],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let gh_after_move = mcp
+        .handle_node_call(
+            &node_id,
+            McpCall {
+                call_id: "c-gh-3".into(),
+                token: issued.token.clone(),
+                tool: "untread.send".into(),
+                args: json!({ "channel": "github_comment", "outbound_id": "gh-bot", "target": "other-org/other#3", "body": "c" }),
+            },
+        )
+        .await;
+    assert_eq!(gh_after_move.result["confirm_required"], json!(true));
+}

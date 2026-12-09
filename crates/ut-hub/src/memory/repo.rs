@@ -22,7 +22,7 @@
 //! existing files never overwritten. Nothing in reconcile fails the start (round 3 #9).
 //! A lock file (`.git/ut-write.lock`, `flock`) keeps a second hub process from writing the same repo.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -51,6 +51,9 @@ const LOCK_FILE: &str = "ut-write.lock";
 /// The write in flight (see [`Journal`]).
 const JOURNAL_FILE: &str = "ut-write.journal";
 const UNBORN: &str = "unborn";
+/// Blobs larger than this are skipped from the `memory_docs` / `memory_fts` text index so large
+/// files committed by hand never bloat SQLite FTS5 or memory (aligned with G3's 1 MiB threshold).
+pub(crate) const MAX_INDEX_BLOB_BYTES: usize = 1024 * 1024;
 
 /// Errors from `agent-home` git operations, validation, or index updates.
 #[derive(Debug, thiserror::Error)]
@@ -341,11 +344,12 @@ impl MemoryRepo {
                 if crash == Some(Crash::BeforeIndex) {
                     return Err(MemoryError::SimulatedCrash);
                 }
-                // Round 4 #4: if the owner committed by hand while the hub was running,
-                // `kv['memory.head']` lags behind `journal.parent`. Never silently jump
+                // Round 4 #4 & follow-up: if the owner committed by hand while the hub was
+                // running, `kv['memory.head']` lags behind `journal.parent`. Never silently jump
                 // `kv['memory.head']` to `journal.new` (which would leave the owner's commit
-                // permanently unindexed); rebuild `memory_docs` / `memory_fts` from `journal.new`
-                // inside this same transaction instead.
+                // permanently unindexed); apply an incremental tree diff from `prev_indexed` to
+                // `journal.new` (falling back to a full rebuild only if `prev_indexed` is missing
+                // or unreachable), skipping binary and oversized blobs.
                 let prev_indexed = read_indexed_head(tx)?;
                 let head_matched = match (prev_indexed.as_deref(), journal.parent.as_deref()) {
                     (None, None) | (Some(UNBORN), None) => true,
@@ -353,20 +357,20 @@ impl MemoryRepo {
                     _ => false,
                 };
                 if head_matched {
-                    upsert_doc(tx, &doc, &journal.new)?;
+                    if indexable_text(doc.body.as_bytes()).is_some() {
+                        upsert_doc(tx, &doc, &journal.new)?;
+                    } else {
+                        delete_doc(tx, &doc.path)?;
+                    }
                 } else {
                     tracing::info!(
                         indexed = ?prev_indexed,
                         parent = ?journal.parent,
                         new = %journal.new,
-                        "agent-home: HEAD moved outside hub; rebuilding index from HEAD"
+                        "agent-home: HEAD moved outside hub; syncing index incrementally from tree diff"
                     );
-                    let docs = read_tree_docs(&root, &journal.new)?;
-                    tx.execute("DELETE FROM memory_docs", [])?;
-                    tx.execute("DELETE FROM memory_fts", [])?;
-                    for d in &docs {
-                        upsert_doc(tx, d, &journal.new)?;
-                    }
+                    let sync = plan_tree_sync(&root, prev_indexed.as_deref(), &journal.new)?;
+                    apply_tree_sync(tx, &sync, &journal.new)?;
                 }
                 set_indexed_head(tx, &journal.new)?;
                 Ok::<_, MemoryError>(journal)
@@ -559,8 +563,24 @@ impl MemoryRepo {
         if indexed.as_deref() == Some(head.as_str()) {
             return Ok(changed);
         }
-        tracing::info!(indexed = ?indexed, head = %head, "agent-home index out of date; rebuilding from HEAD");
-        self.rebuild_index().await?;
+        tracing::info!(indexed = ?indexed, head = %head, "agent-home index out of date; syncing from HEAD");
+        let _guard = self.write_lock.lock().await;
+        let root = self.root.clone();
+        let prev = indexed.clone();
+        let head_clone = head.clone();
+        let sync = tokio::task::spawn_blocking(move || -> Result<TreeSync, MemoryError> {
+            restore_missing_from_head(&root)?;
+            plan_tree_sync(&root, prev.as_deref(), &head_clone)
+        })
+        .await
+        .map_err(|e| MemoryError::Join(e.to_string()))??;
+        self.store
+            .write(move |tx| {
+                apply_tree_sync(tx, &sync, &head)?;
+                set_indexed_head(tx, &head)?;
+                Ok::<_, StoreError>(())
+            })
+            .await?;
         Ok(true)
     }
 
@@ -678,6 +698,12 @@ struct IndexedDoc {
     visibility: MemoryVisibility,
     title: String,
     body: String,
+}
+
+fn delete_doc(tx: &crate::store::WriteTx<'_>, path: &str) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM memory_docs WHERE path = ?1", params![path])?;
+    tx.execute("DELETE FROM memory_fts WHERE path = ?1", params![path])?;
+    Ok(())
 }
 
 fn upsert_doc(
@@ -1271,50 +1297,254 @@ fn update_index_entry(
     Ok(())
 }
 
-/// Reads every blob of `commit_sha`'s tree for `ut.db` indexing without touching working-tree
-/// files (round 4 #4). Unreadable blobs log a warning and are skipped (round 3 #9).
-fn read_tree_docs(root: &Path, commit_sha: &str) -> Result<Vec<IndexedDoc>, MemoryError> {
+/// Plan produced by comparing `prev_indexed` against `new_commit_sha`.
+enum TreeSync {
+    /// Only paths added, modified, or deleted between the two commits.
+    Incremental {
+        upserts: Vec<IndexedDoc>,
+        deletes: Vec<String>,
+    },
+    /// Fallback when `prev_indexed` is absent, unborn, or no longer reachable in git.
+    Full(Vec<IndexedDoc>),
+}
+
+fn apply_tree_sync(
+    tx: &crate::store::WriteTx<'_>,
+    sync: &TreeSync,
+    commit_sha: &str,
+) -> rusqlite::Result<()> {
+    match sync {
+        TreeSync::Incremental { upserts, deletes } => {
+            for path in deletes {
+                delete_doc(tx, path)?;
+            }
+            for doc in upserts {
+                upsert_doc(tx, doc, commit_sha)?;
+            }
+        }
+        TreeSync::Full(docs) => {
+            tx.execute("DELETE FROM memory_docs", [])?;
+            tx.execute("DELETE FROM memory_fts", [])?;
+            for doc in docs {
+                upsert_doc(tx, doc, commit_sha)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns `Some(text)` if `bytes` fits within [`MAX_INDEX_BLOB_BYTES`] and is non-binary UTF-8
+/// (no NUL byte, valid UTF-8).
+fn indexable_text(bytes: &[u8]) -> Option<String> {
+    if bytes.len() > MAX_INDEX_BLOB_BYTES || bytes.contains(&0) {
+        return None;
+    }
+    std::str::from_utf8(bytes).ok().map(str::to_owned)
+}
+
+fn is_blob_kind(kind: EntryKind) -> bool {
+    matches!(kind, EntryKind::Blob | EntryKind::BlobExecutable)
+}
+
+/// Loads one git blob for text indexing, checking object header size before reading its payload so
+/// oversized blobs are never allocated. Unreadable, binary, or oversized blobs are skipped.
+fn read_indexable_blob(
+    repo: &gix::Repository,
+    rel: &str,
+    blob_id: gix::ObjectId,
+) -> Option<IndexedDoc> {
+    match repo.find_header(blob_id) {
+        Ok(hdr) if hdr.size() > MAX_INDEX_BLOB_BYTES as u64 => {
+            tracing::info!(
+                path = %rel,
+                bytes = hdr.size(),
+                max = MAX_INDEX_BLOB_BYTES,
+                "agent-home: skipping oversized blob from text index"
+            );
+            return None;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::warn!(path = %rel, error = %e, "agent-home: cannot inspect blob header; skipping it");
+            return None;
+        }
+    }
+    let blob = match repo.find_object(blob_id) {
+        Ok(blob) => blob,
+        Err(e) => {
+            tracing::warn!(path = %rel, error = %e, "agent-home: cannot read blob; skipping it");
+            return None;
+        }
+    };
+    let Some(body) = indexable_text(&blob.data) else {
+        tracing::info!(
+            path = %rel,
+            bytes = blob.data.len(),
+            "agent-home: skipping binary or oversized blob from text index"
+        );
+        return None;
+    };
+    Some(IndexedDoc {
+        visibility: MemoryVisibility::for_path(rel),
+        title: extract_title(rel, &body),
+        path: rel.to_owned(),
+        body,
+    })
+}
+
+fn tree_children(
+    repo: &gix::Repository,
+    tree_id: gix::ObjectId,
+) -> Result<BTreeMap<String, (EntryKind, gix::ObjectId)>, MemoryError> {
+    let tree = repo
+        .find_tree(tree_id)
+        .map_err(|e| git_err("find_tree")(&e))?;
+    let mut map = BTreeMap::new();
+    for entry in tree.iter() {
+        let entry = entry.map_err(|e| git_err("tree entry")(&e))?;
+        let name = String::from_utf8_lossy(entry.filename()).into_owned();
+        map.insert(name, (entry.mode().kind(), entry.oid().to_owned()));
+    }
+    Ok(map)
+}
+
+/// Recursively diffs `old_tree` against `new_tree`, skipping identical subtrees and unchanged
+/// blobs in O(1), and skipping binary / oversized blobs from `upserts` (removing any stale index
+/// entry if an existing path turned binary, oversized, or non-blob).
+fn diff_tree_pair(
+    repo: &gix::Repository,
+    prefix: &str,
+    old_tree: Option<gix::ObjectId>,
+    new_tree: Option<gix::ObjectId>,
+    upserts: &mut Vec<IndexedDoc>,
+    deletes: &mut Vec<String>,
+) -> Result<(), MemoryError> {
+    if old_tree == new_tree {
+        return Ok(());
+    }
+    let mut old_children = match old_tree {
+        Some(id) => tree_children(repo, id)?,
+        None => BTreeMap::new(),
+    };
+    let new_children = match new_tree {
+        Some(id) => tree_children(repo, id)?,
+        None => BTreeMap::new(),
+    };
+    for (name, (new_kind, new_oid)) in new_children {
+        let child_path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let old_entry = old_children.remove(&name);
+        match (old_entry, new_kind) {
+            (Some((old_kind, old_oid)), nk) if old_kind == nk && old_oid == new_oid => {}
+            (Some((EntryKind::Tree, old_tid)), EntryKind::Tree) => {
+                diff_tree_pair(
+                    repo,
+                    &child_path,
+                    Some(old_tid),
+                    Some(new_oid),
+                    upserts,
+                    deletes,
+                )?;
+            }
+            (None, EntryKind::Tree) => {
+                diff_tree_pair(repo, &child_path, None, Some(new_oid), upserts, deletes)?;
+            }
+            (Some((old_kind, _)), EntryKind::Tree) => {
+                if is_blob_kind(old_kind) {
+                    deletes.push(child_path.clone());
+                }
+                diff_tree_pair(repo, &child_path, None, Some(new_oid), upserts, deletes)?;
+            }
+            (Some((EntryKind::Tree, old_tid)), nk) => {
+                diff_tree_pair(repo, &child_path, Some(old_tid), None, upserts, deletes)?;
+                if is_blob_kind(nk)
+                    && let Some(doc) = read_indexable_blob(repo, &child_path, new_oid)
+                {
+                    upserts.push(doc);
+                }
+            }
+            (old_opt, nk) => {
+                if is_blob_kind(nk) {
+                    if let Some(doc) = read_indexable_blob(repo, &child_path, new_oid) {
+                        upserts.push(doc);
+                    } else if old_opt.is_some_and(|(ok, _)| is_blob_kind(ok)) {
+                        // Previously indexed text file became binary / oversized: drop stale row.
+                        deletes.push(child_path);
+                    }
+                } else if old_opt.is_some_and(|(ok, _)| is_blob_kind(ok)) {
+                    deletes.push(child_path);
+                }
+            }
+        }
+    }
+    for (name, (old_kind, old_oid)) in old_children {
+        let child_path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        if old_kind == EntryKind::Tree {
+            diff_tree_pair(repo, &child_path, Some(old_oid), None, upserts, deletes)?;
+        } else if is_blob_kind(old_kind) {
+            deletes.push(child_path);
+        }
+    }
+    Ok(())
+}
+
+/// Plans an incremental tree diff between `prev_indexed` and `new_commit_sha`, falling back to a
+/// full walk of `new_commit_sha` if `prev_indexed` is missing, unborn, or unreachable.
+fn plan_tree_sync(
+    root: &Path,
+    prev_indexed: Option<&str>,
+    new_commit_sha: &str,
+) -> Result<TreeSync, MemoryError> {
+    if new_commit_sha == UNBORN {
+        return Ok(TreeSync::Full(Vec::new()));
+    }
     let repo = open_gix_repo(root)?;
-    let commit_id = oid(commit_sha)?;
-    let tree_id = repo
-        .find_commit(commit_id)
+    let new_commit_id = oid(new_commit_sha)?;
+    let new_tree_id = repo
+        .find_commit(new_commit_id)
         .map_err(|e| git_err("find_commit")(&e))?
         .tree_id()
         .map_err(|e| git_err("tree_id")(&e))?
         .detach();
-    let index = repo
-        .index_from_tree(&tree_id)
-        .map_err(|e| git_err("index_from_tree")(&e))?;
-    let mut docs = Vec::with_capacity(index.entries().len());
-    for entry in index.entries() {
-        let rel = entry.path(&index).to_string();
-        let bytes = match repo.find_object(entry.id) {
-            Ok(blob) => blob.data.clone(),
-            Err(e) => {
-                tracing::warn!(path = %rel, error = %e, "agent-home: cannot read a HEAD blob; skipping it");
-                continue;
-            }
-        };
-        let body = String::from_utf8_lossy(&bytes).into_owned();
-        docs.push(IndexedDoc {
-            visibility: MemoryVisibility::for_path(&rel),
-            title: extract_title(&rel, &body),
-            path: rel,
-            body,
-        });
+    let old_tree_id = prev_indexed
+        .filter(|s| *s != UNBORN)
+        .and_then(|s| oid(s).ok())
+        .and_then(|id| repo.find_commit(id).ok())
+        .and_then(|c| c.tree_id().ok())
+        .map(|t| t.detach());
+    if let Some(old_tid) = old_tree_id {
+        let mut upserts = Vec::new();
+        let mut deletes = Vec::new();
+        diff_tree_pair(
+            &repo,
+            "",
+            Some(old_tid),
+            Some(new_tree_id),
+            &mut upserts,
+            &mut deletes,
+        )?;
+        Ok(TreeSync::Incremental { upserts, deletes })
+    } else {
+        let mut docs = Vec::new();
+        let mut _deletes = Vec::new();
+        diff_tree_pair(&repo, "", None, Some(new_tree_id), &mut docs, &mut _deletes)?;
+        Ok(TreeSync::Full(docs))
     }
-    Ok(docs)
 }
 
-/// Reads every blob of `HEAD` for the `ut.db` index. Without a journal, `kv != HEAD` means the
-/// owner moved `HEAD` by hand: only a file missing on disk is restored; an existing file is never
-/// overwritten (no guessing which version is a crash leftover, ※ round 3). A blob that cannot be
-/// read, a file that cannot be restored and a `.git/index` that cannot be written are warnings,
-/// never a failed start (round 3 #9).
-fn restore_from_head(root: &Path) -> Result<(String, Vec<IndexedDoc>), MemoryError> {
+/// Restores any `HEAD` files missing on disk without overwriting existing files (see
+/// [`MemoryRepo::reconcile`]). Errors on individual files or `.git/index` are logged and skipped.
+fn restore_missing_from_head(root: &Path) -> Result<(), MemoryError> {
     let repo = open_gix_repo(root)?;
     let Ok(head_id) = repo.head_id() else {
-        return Ok((UNBORN.to_owned(), Vec::new()));
+        return Ok(());
     };
     let tree_id = repo
         .find_commit(head_id)
@@ -1325,50 +1555,53 @@ fn restore_from_head(root: &Path) -> Result<(String, Vec<IndexedDoc>), MemoryErr
     let index = repo
         .index_from_tree(&tree_id)
         .map_err(|e| git_err("index_from_tree")(&e))?;
-    let mut docs = Vec::with_capacity(index.entries().len());
     let mut restored: Vec<(String, gix::ObjectId)> = Vec::new();
     for entry in index.entries() {
         let rel = entry.path(&index).to_string();
-        let bytes = match repo.find_object(entry.id) {
-            Ok(blob) => blob.data.clone(),
-            Err(e) => {
-                tracing::warn!(path = %rel, error = %e, "agent-home: cannot read a HEAD blob; skipping it");
-                continue;
-            }
-        };
         let full = root.join(&rel);
         match fs::symlink_metadata(&full) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match atomic_write(root, &rel, &bytes) {
+                let blob = match repo.find_object(entry.id) {
+                    Ok(blob) => blob,
+                    Err(e) => {
+                        tracing::warn!(path = %rel, error = %e, "agent-home: cannot read a HEAD blob; skipping it");
+                        continue;
+                    }
+                };
+                match atomic_write(root, &rel, &blob.data) {
                     Ok(()) => restored.push((rel.clone(), entry.id)),
                     Err(e) => {
                         tracing::warn!(path = %rel, error = %e, "agent-home: cannot restore file from HEAD; leaving it");
                     }
                 }
             }
-            Ok(_) => {
-                if fs::read(&full).ok().as_deref() != Some(bytes.as_slice()) {
-                    tracing::warn!(path = %rel, "agent-home: keeping a file that differs from HEAD");
-                }
-            }
+            Ok(_) => {}
             Err(e) => {
                 tracing::warn!(path = %rel, error = %e, "agent-home: cannot read file to reconcile; leaving it");
             }
         }
-        let body = String::from_utf8_lossy(&bytes).into_owned();
-        docs.push(IndexedDoc {
-            visibility: MemoryVisibility::for_path(&rel),
-            title: extract_title(&rel, &body),
-            path: rel,
-            body,
-        });
     }
     for (rel, id) in &restored {
         if let Err(e) = update_index_entry(&repo, root, rel, Some(*id), true) {
             tracing::warn!(path = %rel, error = %e, "agent-home: cannot update .git/index");
         }
     }
-    Ok((head_id.to_hex().to_string(), docs))
+    Ok(())
+}
+
+/// Reads every indexable blob of `HEAD` for a full `ut.db` index rebuild, restoring any files
+/// missing on disk (never overwriting existing files) and skipping binary / oversized blobs.
+fn restore_from_head(root: &Path) -> Result<(String, Vec<IndexedDoc>), MemoryError> {
+    let repo = open_gix_repo(root)?;
+    let Ok(head_id) = repo.head_id() else {
+        return Ok((UNBORN.to_owned(), Vec::new()));
+    };
+    restore_missing_from_head(root)?;
+    let head_hex = head_id.to_hex().to_string();
+    let TreeSync::Full(docs) = plan_tree_sync(root, None, &head_hex)? else {
+        unreachable!("plan_tree_sync(None) always returns Full");
+    };
+    Ok((head_hex, docs))
 }
 
 fn read_history(root: &Path, limit: usize) -> Result<Vec<CommitSummary>, MemoryError> {

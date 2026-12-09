@@ -17,6 +17,7 @@
 //!   still work, so only cards that changed are updated ([`RepushOnReconnect`]): no flood of re-posts.
 //! - The card callback token is not stored (schema.md「密钥」): cards are updated through the message API.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -29,7 +30,9 @@ use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tracing::warn;
 use ut_protocol::api::Decision;
-use ut_protocol::api::views::{ApprovalStatus, Identity};
+use ut_protocol::api::views::{
+    ApprovalKind, ApprovalOption, ApprovalOptionKind, ApprovalStatus, Identity,
+};
 
 use crate::feishu::FeishuError;
 use crate::feishu::client::{ReconnectBackfillHook, ReconnectContext};
@@ -118,10 +121,12 @@ impl CardPoster for BotCardPoster {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardModel {
     pub approval_id: String,
+    pub kind: ApprovalKind,
     pub status: ApprovalStatus,
     pub draft_version: u32,
     pub title: String,
     pub detail: String,
+    pub options: Vec<ApprovalOption>,
     pub identity: Option<Identity>,
     /// Outbox status as text (`sent`, `awaiting_auth` …), for the decided card's footer.
     pub outbox_status: Option<String>,
@@ -129,19 +134,31 @@ pub struct CardModel {
 }
 
 impl CardModel {
+    /// Human-readable body text: glance cards store structured metadata JSON with a `text` field.
+    fn display_detail(&self) -> Cow<'_, str> {
+        if self.kind == ApprovalKind::Glance
+            && let Ok(v) = serde_json::from_str::<Value>(&self.detail)
+            && let Some(text) = v.get("text").and_then(Value::as_str)
+        {
+            return Cow::Owned(text.to_owned());
+        }
+        Cow::Borrowed(&self.detail)
+    }
+
     /// The card cannot show the whole text, so it must not offer to approve it.
     pub fn truncated(&self) -> bool {
-        self.detail.chars().count() > CARD_BODY_MAX
+        self.display_detail().chars().count() > CARD_BODY_MAX
     }
 
     fn body(&self) -> String {
-        let n = self.detail.chars().count();
-        match self.detail.char_indices().nth(CARD_BODY_MAX) {
+        let text = self.display_detail();
+        let n = text.chars().count();
+        match text.char_indices().nth(CARD_BODY_MAX) {
             Some((i, _)) => format!(
                 "{}\n\n……（已截断，共 {n} 字。飞书卡片放不下全文，请在客户端看完全文后批准）",
-                &self.detail[..i]
+                &text[..i]
             ),
-            None => self.detail.clone(),
+            None => text.into_owned(),
         }
     }
 }
@@ -152,7 +169,8 @@ pub fn load_card_model(
 ) -> rusqlite::Result<Option<CardModel>> {
     let row = conn
         .prepare_cached(
-            "SELECT a.id, a.status, a.draft_version, a.title, a.detail, o.identity, o.status, a.card_msg_ref
+            "SELECT a.id, a.kind, a.status, a.draft_version, a.title, a.detail, a.options_json,
+                    o.identity, o.status, a.card_msg_ref
              FROM approvals a LEFT JOIN outbox o ON o.id = a.outbox_id
              WHERE a.id = ?1",
         )?
@@ -160,25 +178,30 @@ pub fn load_card_model(
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, u32>(2)?,
-                r.get::<_, String>(3)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, u32>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
                 r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<String>>(8)?,
+                r.get::<_, Option<String>>(9)?,
             ))
         })
         .optional()?;
-    let Some((id, status, v, title, detail, identity, ob_status, card)) = row else {
+    let Some((id, kind, status, v, title, detail, options_json, identity, ob_status, card)) = row
+    else {
         return Ok(None);
     };
     // Shown as stored: the title's name was looked up at enqueue and the body is what will be sent.
     Ok(Some(CardModel {
         approval_id: id,
+        kind: parse_tag(&kind).unwrap_or(ApprovalKind::Send),
         status: parse_tag(&status).unwrap_or(ApprovalStatus::Voided),
         draft_version: v,
         title,
         detail,
+        options: serde_json::from_str(&options_json).unwrap_or_default(),
         identity: identity.as_deref().and_then(parse_tag),
         outbox_status: ob_status,
         card_msg_ref: card,
@@ -198,8 +221,10 @@ fn status_line(m: &CardModel) -> String {
     let decided = match m.status {
         ApprovalStatus::Pending => "等你批",
         ApprovalStatus::Approved => "已批准",
+        ApprovalStatus::Rejected if m.kind == ApprovalKind::Glance => "已拒绝，仍需确认",
         ApprovalStatus::Rejected => "已拒绝，不发",
         ApprovalStatus::Expired => "已过期",
+        ApprovalStatus::Superseded if m.kind == ApprovalKind::Glance => "配置已变动，请看新卡",
         ApprovalStatus::Superseded => "已有新稿",
         ApprovalStatus::Invalidated => "你已亲自处理，作废",
         ApprovalStatus::Voided => "已作废",
@@ -235,12 +260,29 @@ pub fn render_card(m: &CardModel) -> Value {
                 "value": { "ut": VALUE_TAG, "ap": m.approval_id, "v": m.draft_version, "d": decision },
             })
         };
+        let (approve_label, reject_label) = if m.kind == ApprovalKind::Glance {
+            let approve = m
+                .options
+                .iter()
+                .find(|o| o.kind == ApprovalOptionKind::Approve)
+                .map(|o| o.label.as_str())
+                .unwrap_or("允许免确认");
+            let reject = m
+                .options
+                .iter()
+                .find(|o| o.kind == ApprovalOptionKind::Reject)
+                .map(|o| o.label.as_str())
+                .unwrap_or("仍要确认");
+            (approve, reject)
+        } else {
+            ("批准并发出", "不发")
+        };
         let actions = if m.truncated() {
-            vec![button("不发", "danger", "reject")]
+            vec![button(reject_label, "danger", "reject")]
         } else {
             vec![
-                button("批准并发出", "primary", "approve"),
-                button("不发", "danger", "reject"),
+                button(approve_label, "primary", "approve"),
+                button(reject_label, "danger", "reject"),
             ]
         };
         elements.push(json!({ "tag": "action", "actions": actions }));
@@ -414,11 +456,11 @@ impl ApprovalCards {
         }
     }
 
-    /// Posts a card for each pending send approval that has none yet. Returns how many were posted.
+    /// Posts a card for each pending send or glance approval that has none yet. Returns how many were posted.
     pub async fn push_pending(&self) -> Result<usize, OutboxError> {
         let mut n = 0;
         for id in self
-            .ids("SELECT id FROM approvals WHERE status = 'pending' AND kind = 'send' AND card_msg_ref IS NULL ORDER BY created_at")
+            .ids("SELECT id FROM approvals WHERE status = 'pending' AND kind IN ('send', 'glance') AND card_msg_ref IS NULL ORDER BY created_at")
             .await?
         {
             if let Some(m) = self.model(&id).await?
@@ -549,22 +591,38 @@ impl ApprovalCards {
                 Decision::Reject { reason }
             },
         };
+        let is_glance = m.kind == ApprovalKind::Glance;
         let outcome = self.outbox.decide(click).await?;
         let t = match &outcome {
             DecideOutcome::Applied {
                 status: ApprovalStatus::Approved,
                 ..
             } => {
-                if let Some(k) = &self.kick {
+                if !is_glance && let Some(k) = &self.kick {
                     k.notify_one();
                 }
-                toast("success", "已批准，正在发出")
+                if is_glance {
+                    toast("success", "已批准，免确认已生效")
+                } else {
+                    toast("success", "已批准，正在发出")
+                }
             }
-            DecideOutcome::Applied { .. } => toast("info", "已拒绝，不发"),
+            DecideOutcome::Applied { .. } => {
+                if is_glance {
+                    toast("info", "已拒绝，仍需确认")
+                } else {
+                    toast("info", "已拒绝，不发")
+                }
+            }
             DecideOutcome::Duplicate => toast("info", "已收到"),
             DecideOutcome::NotApplied(NotApplied::NotOwner) => toast("error", "只有本人能批这张卡"),
             DecideOutcome::NotApplied(NotApplied::StaleVersion { .. }) => {
                 toast("warning", "草稿已改过，请看新版本再批")
+            }
+            DecideOutcome::NotApplied(NotApplied::AlreadyDecided(ApprovalStatus::Superseded))
+                if is_glance =>
+            {
+                toast("warning", "配置已变动，请看新卡再批")
             }
             DecideOutcome::NotApplied(NotApplied::AlreadyDecided(_)) => {
                 toast("info", "这张卡已经处理过了")

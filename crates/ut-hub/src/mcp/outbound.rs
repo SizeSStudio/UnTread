@@ -473,8 +473,9 @@ pub fn confirm_outbound(
 
 /// Drops every stored `outbound_confirmed:<project_id>:*` that no longer matches a current
 /// `confirm: false` bot entry in `projects.config_json` (tightened to `confirm: true`, switched to
-/// `as: owner`, removed, rebound, or project archived). Also records `outbound_was_strict` when a
-/// previously confirmed entry was tightened to `confirm: true`.
+/// `as: owner`, removed, rebound, or project archived), and marks any pending `outbound_relaxation`
+/// glance card for `project_id` that no longer matches as `superseded`. Also records
+/// `outbound_was_strict` when a previously confirmed entry was tightened to `confirm: true`.
 ///
 /// Project-file sync MUST call this in the same transaction whenever `projects.config_json` is
 /// written, so an entry tightened by the owner cannot be silently re-enabled if an agent later
@@ -492,7 +493,23 @@ pub fn reconcile_outbound_confirmations(
         let mapped = stmt.query_map(params![prefix, upper], |r| Ok((r.get(0)?, r.get(1)?)))?;
         mapped.collect::<Result<_, _>>()?
     };
-    if rows.is_empty() {
+    let pending_cards: Vec<(String, Option<String>, Option<String>)> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT id,
+                    json_extract(detail, '$.outbound_id'),
+                    json_extract(detail, '$.spec_hash')
+             FROM approvals
+             WHERE kind = 'glance' AND status = 'pending'
+               AND json_valid(detail)
+               AND json_extract(detail, '$.what') = 'outbound_relaxation'
+               AND json_extract(detail, '$.project_id') = ?1",
+        )?;
+        let mapped = stmt.query_map(params![project_id.0], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        mapped.collect::<Result<_, _>>()?
+    };
+    if rows.is_empty() && pending_cards.is_empty() {
         return Ok(());
     }
 
@@ -544,6 +561,43 @@ pub fn reconcile_outbound_confirmations(
                     params![was_strict_key(project_id, &outbound_id), tx.now()],
                 )?;
             }
+        }
+    }
+
+    for (card_id, outbound_id_opt, card_hash) in &pending_cards {
+        let current_hash: Option<String> = match (file.as_ref(), outbound_id_opt.as_deref()) {
+            (Some(f), Some(oid_str)) => {
+                let oid = OutboundId(oid_str.to_owned());
+                match f.outbound.iter().find(|o| outbound_spec_id(o) == &oid) {
+                    Some(s) => match load_entry(tx, project_id, f, s) {
+                        Ok(entry) if entry.identity == Identity::Bot && !entry.file_confirm => {
+                            Some(entry.hash)
+                        }
+                        Ok(_) | Err(ResolveError::Invalid(_)) => None,
+                        Err(ResolveError::Store(e)) => return Err(e),
+                    },
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        let matches = current_hash.is_some() && card_hash == &current_hash;
+        if !matches {
+            let replacement = current_hash.as_deref().and_then(|cur| {
+                pending_cards
+                    .iter()
+                    .find_map(|(other_id, other_oid, other_h)| {
+                        (other_id != card_id
+                            && other_oid == outbound_id_opt
+                            && other_h.as_deref() == Some(cur))
+                        .then(|| other_id.clone())
+                    })
+            });
+            tx.execute(
+                "UPDATE approvals SET status = 'superseded', superseded_by = ?2, decided_at = ?3
+                 WHERE id = ?1 AND status = 'pending'",
+                params![card_id, replacement, tx.now()],
+            )?;
         }
     }
     Ok(())
@@ -848,23 +902,75 @@ fn bot_channel(
     })
 }
 
-/// Normalizes a GitLab `host` field (`None` / blank → `gitlab.com`; strips optional scheme,
-/// trailing slashes, and ASCII-lowercases). Included in the resolved destination, confirmation
-/// hash, and 「看一眼」 card so changing the host invalidates prior confirmation (round 4 #3).
-fn normalize_gitlab_host(host: Option<&str>) -> String {
-    let lower = host
-        .map(|h| h.trim().to_ascii_lowercase())
-        .unwrap_or_default();
+/// Normalizes and validates a GitLab `host` field (`None` / blank → `gitlab.com`; strips optional
+/// `http://` or `https://` scheme and at most one trailing `/`, and ASCII-lowercases). Accepts
+/// only `host[:port]` (hostname / IPv4 / bracketed IPv6, optional valid port 1–65535; no `/`,
+/// `?`, `#`, `@`, or whitespace) so `host` and `project` cannot collide in `{host}/{project}`
+/// (round 4 #3 & follow-up).
+pub(crate) fn normalize_gitlab_host(host: Option<&str>) -> Result<String, String> {
+    let Some(raw) = host.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok("gitlab.com".to_owned());
+    };
+    if raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!(
+            "invalid gitlab host `{raw}`: expected host[:port] without whitespace"
+        ));
+    }
+    let lower = raw.to_ascii_lowercase();
     let no_scheme = lower
         .strip_prefix("https://")
         .or_else(|| lower.strip_prefix("http://"))
         .unwrap_or(&lower);
-    let clean = no_scheme.trim_end_matches('/');
-    if clean.is_empty() {
-        "gitlab.com".to_owned()
-    } else {
-        clean.to_owned()
+    let clean = no_scheme.strip_suffix('/').unwrap_or(no_scheme);
+    if clean.is_empty()
+        || clean
+            .chars()
+            .any(|c| matches!(c, '/' | '?' | '#' | '@' | '\\'))
+    {
+        return Err(format!(
+            "invalid gitlab host `{raw}`: expected host[:port] without path, query, fragment, or userinfo"
+        ));
     }
+    let valid_port = |p: &str| {
+        !p.is_empty()
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && p.parse::<u16>().is_ok_and(|n| n > 0)
+    };
+    if let Some(after_open) = clean.strip_prefix('[') {
+        let Some((addr, rest)) = after_open.split_once(']') else {
+            return Err(format!(
+                "invalid gitlab host `{raw}`: unclosed IPv6 literal"
+            ));
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!("invalid gitlab host `{raw}`: invalid IPv6 address"));
+        }
+        if !rest.is_empty() && !rest.strip_prefix(':').is_some_and(valid_port) {
+            return Err(format!("invalid gitlab host `{raw}`: invalid port"));
+        }
+        return Ok(clean.to_owned());
+    }
+    let (host_part, port_part) = match clean.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (clean, None),
+    };
+    if let Some(p) = port_part
+        && !valid_port(p)
+    {
+        return Err(format!("invalid gitlab host `{raw}`: invalid port"));
+    }
+    let host_ok = !host_part.is_empty()
+        && host_part.len() <= 253
+        && host_part
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+        && host_part
+            .split('.')
+            .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'));
+    if !host_ok {
+        return Err(format!("invalid gitlab host `{raw}`: expected host[:port]"));
+    }
+    Ok(clean.to_owned())
 }
 
 fn source_id(s: &SourceSpec) -> &str {
@@ -884,8 +990,15 @@ fn source_repo(file: &ProjectFile, channel: ChannelKind, source: &str) -> Result
         (ChannelKind::GithubComment, SourceSpec::Github { repo, .. }) => Ok(repo.clone()),
         (ChannelKind::GithubComment, _) => Err(format!("source `{source}` is not a github source")),
         (ChannelKind::GitlabComment, SourceSpec::Gitlab { host, project, .. }) => {
-            let norm_host = normalize_gitlab_host(host.as_deref());
+            let norm_host = normalize_gitlab_host(host.as_deref())?;
             let proj = project.trim().trim_matches('/');
+            if proj.is_empty()
+                || proj
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '?' | '#' | '@'))
+            {
+                return Err(format!("source `{source}` has an invalid gitlab project"));
+            }
             Ok(format!("{norm_host}/{proj}"))
         }
         (ChannelKind::GitlabComment, _) => Err(format!("source `{source}` is not a gitlab source")),

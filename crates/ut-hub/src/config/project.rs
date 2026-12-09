@@ -74,9 +74,16 @@ pub fn validate_project(f: &ProjectFile) -> Result<Option<PatrolCadence>, Config
                 }
                 (id, "github")
             }
-            SourceSpec::Gitlab { id, project, .. } => {
+            SourceSpec::Gitlab {
+                id, host, project, ..
+            } => {
                 if !project.contains('/') {
                     issues.push(format!("source `{id}`: project must be `group/name`"));
+                }
+                if let Some(h) = host
+                    && let Err(e) = crate::mcp::normalize_gitlab_host(Some(h))
+                {
+                    issues.push(format!("source `{id}`: {e}"));
                 }
                 (id, "gitlab")
             }
@@ -441,5 +448,42 @@ outbound:
         assert!(check_cron("0 9 * *").is_err());
         assert!(check_cron("5-1 * * * *").is_err());
         assert!(check_cron("*/0 * * * *").is_err());
+    }
+
+    #[test]
+    fn gitlab_host_validation_accepts_only_host_or_host_port() {
+        for good in [
+            "gitlab.com",
+            "https://GitLab.COM/",
+            "http://git.example.com:8443/",
+            "127.0.0.1:8080",
+            "[::1]:8443",
+        ] {
+            let y = format!(
+                "version: 1\nname: x\nsources:\n  - {{ kind: gitlab, id: gl, host: \"{good}\", project: team/app }}\n"
+            );
+            assert!(parse_project(&y).is_ok(), "expected ok for `{good}`");
+        }
+        for bad in [
+            "gitlab.com/team",
+            "https://gitlab.com/team",
+            "gitlab.com?x=1",
+            "gitlab.com#frag",
+            "user@localhost",
+            "gitlab.com extra",
+            "gitlab.com:0",
+            "gitlab.com:99999",
+            "gitlab.com:abc",
+            "https://",
+            "gitlab.com//",
+        ] {
+            let y = format!(
+                "version: 1\nname: x\nsources:\n  - {{ kind: gitlab, id: gl, host: \"{bad}\", project: team/app }}\n"
+            );
+            assert!(
+                parse_project(&y).is_err(),
+                "expected invalid host error for `{bad}`"
+            );
+        }
     }
 }

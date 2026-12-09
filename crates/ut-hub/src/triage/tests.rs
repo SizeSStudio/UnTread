@@ -1817,12 +1817,52 @@ async fn owner_out_of_table_deferral_past_limit_does_not_suppress_event_f2() {
         rep_floor.events_floor, 1,
         "unseen owner reply past LIMIT must not suppress the floor"
     );
+    let floor_evs = r_floor.events();
     assert_eq!(
-        r_floor.events().len(),
+        floor_evs.len(),
         1,
         "message must be raised as watch, not skipped"
     );
-    assert_eq!(r_floor.events()[0].1, "watch");
+    assert_eq!(floor_evs[0].1, "watch");
+    assert_eq!(
+        floor_evs[0].3, "open",
+        "close_answered must not prematurely close a floored watch event on an out-of-table deferral"
+    );
+
+    // Pass 2: the owner's out-of-table deferral is reviewed by the model (`settled: []`) and the
+    // floored watch event stays open.
+    let rep_floor2 = t_floor.run_once().await.unwrap();
+    assert_eq!(rep_floor2.reviewed, 1);
+    let floor_evs2 = r_floor.events();
+    assert_eq!(floor_evs2[0].1, "watch");
+    assert_eq!(floor_evs2[0].3, "open");
+
+    // Once the owner actually settles it and the model lists E0 in `settled`, the watch event closes.
+    r_floor
+        .reply(
+            "om_fake_f2b_settle",
+            GROUP,
+            OWNER,
+            T0 + 4_000,
+            "确认通过，按方案 A 推进",
+            "om_fake_f2b_q",
+        )
+        .await;
+    let settling_t = Triage::new(
+        r_floor.store.clone(),
+        settling(json!({ "events": [] })),
+        RolesHandle::fixed(RoleTable::defaults()),
+        TriageConfig {
+            batch: 3,
+            owner_ref: Some(OWNER.into()),
+            backoff: std::time::Duration::ZERO,
+            ..TriageConfig::default()
+        },
+    );
+    let rep_floor3 = settling_t.run_once().await.unwrap();
+    assert_eq!(rep_floor3.reviewed, 1);
+    assert_eq!(rep_floor3.events_done, 1);
+    assert_eq!(r_floor.events()[0].3, "done");
 }
 
 /// Regression (round 5 F3, reproduced): when no other provable work exists, single-suspect

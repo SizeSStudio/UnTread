@@ -23,10 +23,13 @@
 //!   without an @ — or a question in a one-to-one chat gets at least a `watch` event unless the owner
 //!   already answered it with a non-deferral reply; the model calling such a message `fyi` is raised to
 //!   `watch`;
-//! - an owner reply closes a `reply` / `decide` event only when the model says it is settled: in the same
-//!   batch, if the model still raises `reply` / `decide` after seeing the owner's reply, it stays `open`
-//!   (respect the model); for an event raised earlier, it goes into the next batch's「已有事项」section and
-//!   closes only when listed in `settled` (with the deferral keyword list as a keep-open fallback).
+//! - an owner reply closes an earlier `watch` / `reply` / `decide` event (including floor and give-up
+//!   `watch` events, so an out-of-table deferral cannot prematurely kill a floored `@owner` matter)
+//!   only when the model says it is settled: in the same batch, if the model still raises `reply` /
+//!   `decide` after seeing the owner's reply, it stays `open` (respect the model); for an event raised
+//!   earlier, it goes into the next batch's「已有事项」section and closes only when listed in `settled`
+//!   (with the deferral keyword list as a keep-open fallback). Only `fyi` events auto-close directly
+//!   in [`close_answered`].
 //! - The agent being unreachable (or timing out, or no node) only backs off: it never counts against a
 //!   message. When a combined batch+reviews call keeps breaking, it splits into pure-batch and
 //!   pure-reviews passes so broken reviews never taint new messages (F1); broken reviews are isolated
@@ -726,15 +729,17 @@ fn owner_ref(conn: &rusqlite::Connection, cfg: Option<&str>) -> rusqlite::Result
         .optional()
 }
 
-/// Owner replies close events (§6-1) by [`event_answered`]: an owner message later than the event's last
-/// message that answers one of them — live or found by backfill after a reconnect.
+/// Owner replies close `fyi` events (§6-1) by [`event_answered`]: an owner message later than the
+/// event's last message that answers one of them — live or found by backfill after a reconnect.
 ///
-/// `reply` / `decide` events are not closed here: the model judges the owner's reply first ([`Review`]).
+/// `watch` / `reply` / `decide` events (including floor and give-up `watch` events) are NOT closed
+/// here: the model judges the owner's reply first ([`Review`]), so an out-of-table deferral past
+/// batch `LIMIT` cannot silently close a floored `@owner` question before the model reviews it.
 pub fn close_answered(tx: &WriteTx<'_>) -> Result<usize, TriageError> {
     let open: Vec<(i64, String)> = tx
         .prepare_cached(
             "SELECT id, msg_ids_json FROM events
-             WHERE state IN ('open', 'seen') AND level NOT IN ('reply', 'decide')",
+             WHERE state IN ('open', 'seen') AND level NOT IN ('watch', 'reply', 'decide')",
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
@@ -785,8 +790,8 @@ type OpenReplyEvent = (
     Option<String>,
 );
 
-/// Open `reply` / `decide` events with an owner reply the model has not judged yet, excluding any
-/// `(event_id, reply_ref)` isolated for repeatedly producing bad output (F1).
+/// Open `watch` / `reply` / `decide` events with an owner reply the model has not judged yet,
+/// excluding any `(event_id, reply_ref)` isolated for repeatedly producing bad output (F1).
 fn load_reviews(
     conn: &rusqlite::Connection,
     exclude: &BTreeSet<ReviewKey>,
@@ -794,7 +799,7 @@ fn load_reviews(
     let open: Vec<OpenReplyEvent> = conn
         .prepare_cached(
             "SELECT id, msg_ids_json, summary, chat_ref, actor_ref, reviewed_ref FROM events
-             WHERE state IN ('open', 'seen') AND level IN ('reply', 'decide') ORDER BY id",
+             WHERE state IN ('open', 'seen') AND level IN ('watch', 'reply', 'decide') ORDER BY id",
         )?
         .query_map([], |r| {
             Ok((
