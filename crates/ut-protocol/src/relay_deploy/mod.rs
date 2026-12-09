@@ -184,21 +184,35 @@
 //! - **Size**: the sender keeps each blob message to one envelope, so a lost envelope loses a
 //!   whole chunk, never half a message. The receiver accepts `data` of up to
 //!   [`crate::STREAM_CHUNK_BYTES`] raw bytes per message.
-//! - **Order**: the receiver appends chunks strictly in order and answers every chunk. A resend
-//!   of bytes it already has must match them (the bytes behind one digest can't differ; on a
-//!   mismatch it drops what it has and the sender starts over from 0: `/node/v1` answers
-//!   `BlobAck { next_offset: 0 }`, `/api/v1` an error). A chunk past what it has (one before it
-//!   was lost) writes nothing and is answered: `/node/v1` with
-//!   `BlobAck { next_offset: <bytes it has>, complete: false }`, `/api/v1` with an error
-//!   (`bad_request`; it names no offset, and `conflict` is not used here).
+//! - **Isolation**: the receiver keeps in-progress spools separate per `(device or session, blob)`
+//!   — never shared across sessions by digest alone, so one session cannot corrupt or stall
+//!   another's upload.
+//! - **Order and integrity**: the receiver appends chunks strictly in order and answers every
+//!   chunk. A resend of bytes it already has must match them (the bytes behind one digest can't
+//!   differ); likewise, when all bytes arrive (`written == total`) but the final SHA-256 does not
+//!   match the expected digest, the receiver handles it the same way: drop what it has and send
+//!   the sender back to 0 (`/node/v1`: `BlobAck { next_offset: 0, complete: false }`; `/api/v1`:
+//!   an error). A chunk past what it has (one before it was lost) writes nothing and is answered:
+//!   `/node/v1` with `BlobAck { next_offset: <bytes it has>, complete: false }`, `/api/v1` with an
+//!   error (`bad_request`; it names no offset, and `conflict` is not used here). Before sending
+//!   the final (`done`) chunk, the sender checks the file's running SHA-256 against the expected
+//!   digest ([`spool::ChunkReader::digest`]); if the file changed, it fails with an error and does
+//!   not send the final chunk.
 //! - **Going back**: the sender may pipeline chunks. After a resume or timeout it goes back to
 //!   the first chunk without an answer. `/node/v1`: a `BlobAck` whose `next_offset` is not above
-//!   every earlier one (nor above the offset the upload started or resumed at) means a gap: go
-//!   back to that `next_offset` **once**, and ignore further non-advancing `BlobAck`s until one
-//!   advances (each chunk pipelined behind the lost one draws the same answer; a resume or
-//!   timeout rewind counts as the once). `/api/v1`: on the first error, go back to the first chunk without a
-//!   `BlobStored` and resend from there with **new** `client_op_id`s (the old ones replay the
-//!   stored error), ignoring errors for chunks sent before that.
+//!   the baseline (the highest `next_offset` since the upload started, resumed, or last rewound)
+//!   means a gap or reset: lower the baseline to that `next_offset`, go back there **once**, and
+//!   ignore further `BlobAck`s that do not advance past that baseline until one does (each chunk
+//!   pipelined behind a lost one draws the same answer; a resume or timeout rewind counts as the
+//!   once). `/api/v1`: on the first error, go back to the first chunk without a `BlobStored` and
+//!   resend from there with **new** `client_op_id`s (the old ones replay the stored error),
+//!   ignoring errors for chunks sent before that. For both protocols: if the first chunk resent
+//!   after a rewind is rejected again, start over once from offset `0`; if offset `0` is also
+//!   rejected — or if the same blob is sent back to `0` a second time without completing in
+//!   between — give up and fail the upload with an error. Permanent refusals on `/node/v1` have no
+//!   dedicated blob error frame: the hub answers `BlobAck { next_offset: 0, complete: false }`
+//!   (leaving offset `0` rejected) and the node surfaces the failure via the existing `/node/v1`
+//!   error results (`CommandOutcome::Failed` / `CommandOutcome::Rejected` or `AgentEvent::Error`).
 //! - **Empty**: a 0-byte payload is one message, `offset: 0, total: 0, data: "", done: true`.
 //!
 //! [`spool`] has the local helpers both ends use for this (not frozen).

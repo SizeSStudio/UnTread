@@ -18,7 +18,8 @@
 //!   around it) seals into exactly one Noise envelope: a lost envelope then loses a whole chunk,
 //!   never half a message (see *Loss and reconciliation* in the module above).
 //! - Receiver: [`SpoolWriter`] appends chunks ([`SpoolWriter::write_blob_chunk`] /
-//!   [`parse_chunk`]) to an owner-only temp file in the destination's directory, hashes as it
+//!   [`parse_chunk`]) to an owner-only temp file in the destination's directory (isolated per
+//!   `(device or session, blob)`, never shared across sessions by digest alone), hashes as it
 //!   goes, and [`SpoolWriter::finish`] checks length and the expected SHA-256 (the blob is named by
 //!   its digest, so it is known up front), fsyncs and renames into place. An unfinished spool
 //!   deletes its temp file on drop; [`sweep_stale`] removes ones a crash left behind.
@@ -35,23 +36,32 @@
 //! - a chunk at [`SpoolWriter::written`] is appended;
 //! - a chunk wholly or partly before it (a resend) is compared with the bytes on disk: identical
 //!   is a no-op (any new tail is appended), different is [`SpoolError::ResendMismatch`] — drop the
-//!   upload and start over from 0;
+//!   upload and send the sender back to 0 (`/node/v1`: `BlobAck { next_offset: 0, complete: false }`;
+//!   `/api/v1`: an error). A final [`SpoolError::DigestMismatch`] at `written == total` does the
+//!   same;
 //! - a chunk past it (one before it was lost) is [`SpoolError::OutOfOrder`]; nothing is written.
 //!   `/node/v1`: answer `BlobAck { next_offset: written(), complete: false }`. `/api/v1`: answer
 //!   the write with an error (`bad_request`; no offset, and never `conflict`).
 //!
 //! The sender may pipeline chunks and calls [`ChunkReader::seek`] to go back:
 //!
+//! - before sending the final (`done`) chunk, verify [`ChunkReader::digest`] matches the expected
+//!   SHA-256; if the file changed, fail immediately and do not send the final chunk;
 //! - after a resume, any `Resumed` on the hub side, or a request timeout: to the first chunk
 //!   without an answer (then [`AckCursor::rewound`]);
 //! - `/node/v1`: feed every `BlobAck` to an [`AckCursor`]; seek where it says
-//!   [`AckStep::Rewind`] and ignore [`AckStep::Ignore`]. It rewinds once per gap: the chunks
+//!   [`AckStep::Rewind`] and ignore [`AckStep::Ignore`]. It rewinds once per gap/reset (lowering
+//!   its baseline to `next_offset` so a reset to `0` still catches later gaps): the chunks
 //!   pipelined behind a lost one each draw the same non-advancing `BlobAck`, and obeying every
 //!   one would resend the tail again for each;
 //! - `/api/v1`: on the first error reply, go back to the first chunk without a `BlobStored` and
 //!   resend from there, each with a **new** `client_op_id` (the old one would replay the stored
 //!   error; `BlobPut` is idempotent by digest and offset anyway); ignore errors for chunks sent
-//!   before that rewind.
+//!   before that rewind;
+//! - if the first chunk resent after a rewind is rejected again, start over once from offset `0`;
+//!   if offset `0` is also rejected — or if the same blob is sent back to `0` a second time
+//!   without completing in between — fail the upload with an error (on `/node/v1`, surface via
+//!   existing `CommandOutcome` / `AgentEvent::Error`).
 //!
 //! All I/O here is blocking (`std::fs`). From async code run it on a blocking thread
 //! (`tokio::task::spawn_blocking`); `finish` fsyncs and can take milliseconds.
@@ -413,11 +423,12 @@ impl ChunkReader {
         }))
     }
 
-    /// SHA-256 of the file; call after `next_chunk` returned `None`. `None` for an
-    /// [`open_at`](Self::open_at) reader.
+    /// SHA-256 of the bytes read so far (the whole file once `offset() == total()`, e.g. right
+    /// after reading the `done` chunk so the sender can self-check before sending it without
+    /// consuming the reader). `None` for an [`open_at`](Self::open_at) reader.
     #[must_use]
-    pub fn digest(self) -> Option<[u8; 32]> {
-        self.hasher.map(|h| h.finalize().into())
+    pub fn digest(&self) -> Option<[u8; 32]> {
+        self.hasher.as_ref().map(|h| h.clone().finalize().into())
     }
 }
 
@@ -426,7 +437,7 @@ impl ChunkReader {
 pub enum AckStep {
     /// The receiver moved on; keep sending.
     Progress,
-    /// A chunk was lost: [`ChunkReader::seek`] here and send on.
+    /// A chunk was lost (or the receiver reset): [`ChunkReader::seek`] here and send on.
     Rewind(u64),
     /// Another answer to a chunk sent behind the same gap; already handled.
     Ignore,
@@ -436,9 +447,10 @@ pub enum AckStep {
 
 /// Sender-side reading of `BlobAck`s for a pipelined upload: rewind once per gap.
 ///
-/// A `BlobAck` whose `next_offset` is above every earlier one is progress. One that isn't means
-/// the chunk it answers came after a lost one: rewind to its `next_offset`, and until an ack
-/// advances again, ignore every further non-advancing one.
+/// A `BlobAck` whose `next_offset` is above the baseline (the highest `next_offset` since the
+/// upload started, resumed, or last rewound) is progress. One that isn't means a gap or reset:
+/// lower the baseline to `next_offset`, rewind there once, and ignore further `BlobAck`s that do
+/// not advance past that baseline until one does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AckCursor {
     acked: u64,
@@ -455,7 +467,7 @@ impl AckCursor {
         }
     }
 
-    /// Highest `next_offset` acknowledged so far.
+    /// Current baseline: highest `next_offset` acknowledged since start, resume, or last rewind.
     #[must_use]
     pub const fn acked(&self) -> u64 {
         self.acked
@@ -474,6 +486,7 @@ impl AckCursor {
         if self.rewound {
             return AckStep::Ignore;
         }
+        self.acked = next_offset;
         self.rewound = true;
         AckStep::Rewind(next_offset)
     }
@@ -844,5 +857,74 @@ mod tests {
         assert_eq!(c.on_ack(40, false), AckStep::Ignore);
         assert_eq!(c.acked(), 40);
         assert_eq!(c.on_ack(40, true), AckStep::Complete);
+    }
+
+    /// B2: a rewind lowers the baseline to `next_offset`, so after a receiver reset to 0 a gap
+    /// during the replay still triggers a rewind instead of being ignored against the old 6-chunk
+    /// watermark.
+    #[test]
+    fn ack_cursor_lowers_baseline_on_rewind_to_zero() {
+        let mut c = AckCursor::new(0);
+        for i in 1..=6u64 {
+            assert_eq!(c.on_ack(i * 10, false), AckStep::Progress);
+        }
+        assert_eq!(c.acked(), 60);
+        // Receiver clears spool and sends the sender back to 0.
+        assert_eq!(c.on_ack(0, false), AckStep::Rewind(0));
+        assert_eq!(c.acked(), 0);
+        // Another stale 0 behind the reset is ignored.
+        assert_eq!(c.on_ack(0, false), AckStep::Ignore);
+        // Replay advances chunks 0, 1, 2 (offsets 10, 20, 30) — all below the old 60 watermark.
+        assert_eq!(c.on_ack(10, false), AckStep::Progress);
+        assert_eq!(c.on_ack(20, false), AckStep::Progress);
+        assert_eq!(c.on_ack(30, false), AckStep::Progress);
+        // Chunk 3 is lost during replay: must rewind to 30 once, then ignore duplicates.
+        assert_eq!(c.on_ack(30, false), AckStep::Rewind(30));
+        assert_eq!(c.acked(), 30);
+        assert_eq!(c.on_ack(30, false), AckStep::Ignore);
+        assert_eq!(c.on_ack(40, false), AckStep::Progress);
+        assert_eq!(c.on_ack(70, true), AckStep::Complete);
+    }
+
+    /// B3: the sender checks `ChunkReader::digest()` right after reading the final (`done`) chunk
+    /// and before sending it. If the file changed on disk mid-upload, the mismatch is caught
+    /// locally without consuming the reader (or sending the final chunk).
+    #[test]
+    fn sender_digest_self_check_catches_mid_upload_change_before_last_chunk() {
+        let dir = TempDir::new().unwrap();
+        let data = sample(3 * CHUNK_DATA_BYTES - 17);
+        let src = write_src(&dir, &data);
+        let expected = sha256_file(&src).unwrap();
+        let blob = BlobRef(format!("blob:{}", to_hex(&expected)));
+
+        // Clean file: digest matches right when `done == true`, and reader stays usable for seek.
+        let mut clean = ChunkReader::open(&src).unwrap();
+        let mut last = None;
+        while let Some(c) = clean.next_blob_chunk(&blob).unwrap() {
+            if c.done {
+                assert_eq!(clean.digest(), Some(expected));
+                last = Some(c);
+            }
+        }
+        assert!(last.is_some());
+        clean.seek(0).unwrap();
+        assert_eq!(clean.offset(), 0);
+
+        // File modified before the final chunk is read: self-check catches it before sending.
+        let mut r = ChunkReader::open(&src).unwrap();
+        let c0 = r.next_blob_chunk(&blob).unwrap().unwrap();
+        assert!(!c0.done);
+        let c1 = r.next_blob_chunk(&blob).unwrap().unwrap();
+        assert!(!c1.done);
+        let mut mutated = data;
+        mutated[2 * CHUNK_DATA_BYTES + 10] ^= 0xff;
+        std::fs::write(&src, &mutated).unwrap();
+        let c2 = r.next_blob_chunk(&blob).unwrap().unwrap();
+        assert!(c2.done);
+        assert_ne!(
+            r.digest(),
+            Some(expected),
+            "modified file must fail self-check before sending the done chunk"
+        );
     }
 }
