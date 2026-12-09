@@ -135,6 +135,13 @@ impl FeishuOut {
         tracing::info!(cards = self.cards.is_some(), "outbox sender started");
     }
 
+    /// Waits for the sender's current pass to end, then stops the loops (dropping `self`).
+    pub async fn quiesce(self) {
+        let sender = self.sender.clone();
+        let _pass = sender.pass_lock().await;
+        drop(self);
+    }
+
     pub fn kicker(&self) -> Arc<Notify> {
         self.sender.kicker()
     }

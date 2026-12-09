@@ -1,5 +1,6 @@
 //! `ut` CLI.
-//! - `ut status`: read straight from `ut.db` (read-only, never migrates or creates it).
+//! - `ut status`: read straight from `ut.db` (read-only, never migrates or creates it) plus the running hub's
+//!   `run/status.json` (Feishu, relay, nodes). Prints states, counts and names only, never a secret.
 //! - `ut pair-link [--node]`: asks the running hub for a pairing link; says which 0600 file it is in and
 //!   never prints the link (stdout ends up in logs and scrollback).
 
@@ -62,6 +63,7 @@ fn status() -> ExitCode {
     };
     let db = home.db();
     println!("home     {}", home.root().display());
+    print_live(&home);
     if !db.exists() {
         println!("db       missing (start ut-hub once to create it)");
         return ExitCode::FAILURE;
@@ -78,6 +80,63 @@ fn status() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The running hub's own view (`run/status.json`), or that it is not running.
+fn print_live(home: &UtHome) {
+    use ut_hub::boot::status;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let Some(s) = status::read(&status::path(home)) else {
+        println!("hub      not running (no run/status.json)");
+        return;
+    };
+    if !s.pid_alive() {
+        println!("hub      not running (pid {} is gone)", s.pid);
+        return;
+    }
+    if !s.is_fresh(now) {
+        println!(
+            "hub      not running (last seen {} s ago)",
+            (now - s.updated_at) / 1000
+        );
+        return;
+    }
+    let on = |b: bool| if b { "on" } else { "off" };
+    println!(
+        "hub      running (pid {}, v{}, up {} s)",
+        s.pid,
+        s.version,
+        (now - s.started_at) / 1000
+    );
+    println!("feishu   {}", s.feishu);
+    println!("relay    {}", s.relay);
+    let nodes = if s.nodes.is_empty() {
+        "none paired".to_owned()
+    } else {
+        s.nodes
+            .iter()
+            .map(|n| {
+                if n.online {
+                    format!("{} online ({} sessions)", n.name, n.running_sessions)
+                } else {
+                    format!("{} offline", n.name)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!("nodes    {nodes}");
+    println!(
+        "services sender {}, cards {}, triage {}, card stream {}, agent-home {}",
+        on(s.outbox_sender),
+        on(s.approval_cards),
+        on(s.triage),
+        on(s.card_stream),
+        on(s.agent_home)
+    );
 }
 
 fn read_status(
@@ -126,10 +185,34 @@ fn read_status(
             "waiting",
             one("SELECT count(*) FROM approvals WHERE status = 'pending'")?.to_string(),
         ),
+        ("outbox", outbox_line(&c)?),
         (
             "devices",
             one("SELECT count(*) FROM devices WHERE removed_at IS NULL")?.to_string(),
         ),
         ("seat", seat),
     ])
+}
+
+/// Unfinished outbox rows by status (`queued_unsent` waits for approval or the sender).
+fn outbox_line(c: &Connection) -> ut_hub::store::rusqlite::Result<String> {
+    let mut st = c.prepare(
+        "SELECT status, count(*) FROM outbox
+         WHERE status IN ('queued_unsent', 'approved', 'sending', 'awaiting_auth', 'unknown')
+         GROUP BY status ORDER BY status",
+    )?;
+    let parts = st
+        .query_map([], |r| {
+            Ok(format!(
+                "{} {}",
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?
+            ))
+        })?
+        .collect::<ut_hub::store::rusqlite::Result<Vec<_>>>()?;
+    Ok(if parts.is_empty() {
+        "empty".into()
+    } else {
+        parts.join(", ")
+    })
 }
