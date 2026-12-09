@@ -1,6 +1,7 @@
 # v0.30 server release (docs/tech/12-rust-migration.md §7.2 G1: the VPS never compiles).
 # Tag `ut-v<version>` → Linux x86_64 / aarch64 binaries + SHA256SUMS + Ed25519 signature on a GitHub release.
 # Formats, owner setup and key rotation: deploy/v030/RELEASE.md. `ut-deploy` (deploy/v030/) consumes the release.
+# Never marked "latest" on GitHub: ut-deploy picks the highest `ut-v` tag itself, so client releases can't shadow it.
 name: release v0.30 (server)
 
 on:
@@ -18,6 +19,9 @@ concurrency:
 env:
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
+  # Pinned, not the floating `stable` of rust-toolchain.toml: a release build must be reproducible from its tag.
+  # Bump by PR. RUSTUP_TOOLCHAIN overrides the toolchain file.
+  RUSTUP_TOOLCHAIN: "1.100.1"
 
 jobs:
   build:
@@ -37,19 +41,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: toolchain (rust-toolchain.toml)
-        run: rustup toolchain install && cargo --version
+      - name: toolchain (pinned)
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal && cargo --version
       - name: pick shipped binaries
         id: bins
         run: |
           set -euo pipefail
-          # Every bin target of the server-side crates, so a new server bin (ut-deploy) ships without editing this
-          # file; test-only bins never ship.
+          # Every bin target of the server-side crates, so a new server bin ships without editing this file; test-only
+          # bins never ship. ut-deploy is required: the server updates itself only through the release's own deployer.
           bins=$(cargo metadata --no-deps --format-version 1 --locked |
             jq -r '.packages[] | select(.name | IN("ut-hub", "ut-relay", "ut-node", "ut-deploy"))
                    | .targets[] | select(.kind == ["bin"]) | .name' |
             grep -vx -e fake-acp | sort | tr '\n' ' ')
-          for need in ut ut-hub ut-relay ut-node; do
+          for need in ut ut-hub ut-relay ut-node ut-deploy; do
             case " $bins " in *" $need "*) ;; *) echo "::error::missing bin $need"; exit 1 ;; esac
           done
           echo "list=$bins" >> "$GITHUB_OUTPUT"
@@ -92,29 +96,47 @@ jobs:
     permissions:
       contents: write
     steps:
+      # Full history (blobs fetched lazily) for the ancestry check; the working tree is just the public key file.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+          filter: blob:none
           sparse-checkout: deploy/v030/release-signing.pub
           sparse-checkout-cone-mode: false
+      - name: tagged commit is on refactor/rust-v030 or main
+        run: |
+          set -euo pipefail
+          # A tag on a commit that never went through review (a side branch, a fork's commit pushed as a tag) is
+          # not signed, whoever pushed the tag.
+          for b in refactor/rust-v030 main; do
+            if git rev-parse -q --verify "refs/remotes/origin/$b" >/dev/null &&
+              git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$b"; then
+              echo "$GITHUB_SHA is on $b"; exit 0
+            fi
+          done
+          echo "::error::$GITHUB_SHA is not an ancestor of refactor/rust-v030 or main; not signing"
+          exit 1
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: bin-*
           path: dist
           merge-multiple: true
-      - name: baked public key
+      - name: baked public keys
         id: pub
         run: |
           set -euo pipefail
-          # Same parse as ut-deploy: skip blank and # lines, the one remaining line is 64 hex chars.
+          # Same parse as ut-deploy: skip blank and # lines; one or two lines remain (current key, next key during a
+          # rotation), each 64 lowercase hex chars.
           f=deploy/v030/release-signing.pub
           [ -f "$f" ] || { echo "::error::$f missing"; exit 1; }
-          hex=$(grep -vE '^[[:space:]]*(#|$)' "$f" | tr -d '[:space:]')
-          if ! grep -qxE '[0-9a-f]{64}' <<< "$hex"; then
-            echo "::error::$f still holds the placeholder (or is not 64 lowercase hex); see deploy/v030/RELEASE.md"
+          keys=$(grep -vE '^[[:space:]]*(#|$)' "$f" | tr -d ' \t\r')
+          n=$(grep -c . <<< "$keys" || true)
+          if [ "$n" -lt 1 ] || [ "$n" -gt 2 ] || grep -vqxE '[0-9a-f]{64}' <<< "$keys"; then
+            echo "::error::$f must hold one or two 64-hex key lines (placeholder still there?); see deploy/v030/RELEASE.md"
             exit 1
           fi
-          echo "hex=$hex" >> "$GITHUB_OUTPUT"
+          echo "hex=$(tr '\n' ' ' <<< "$keys")" >> "$GITHUB_OUTPUT"
       - name: VERSION + SHA256SUMS
         run: |
           set -euo pipefail
@@ -136,16 +158,20 @@ jobs:
           printf '%s\n' "$UT_RELEASE_SIGNING_KEY" > "$key"
           openssl pkeyutl -sign -inkey "$key" -rawin -in dist/SHA256SUMS -out dist/SHA256SUMS.sig
           [ "$(stat -c %s dist/SHA256SUMS.sig)" = 64 ] || { echo "::error::signature is not 64 bytes"; exit 1; }
-      - name: verify with the baked key (what ut-deploy will do)
+      - name: verify with the baked keys (what ut-deploy will do)
         env:
           PUB_HEX: ${{ steps.pub.outputs.hex }}
         run: |
           set -euo pipefail
-          # Raw 32-byte key → SubjectPublicKeyInfo DER (fixed 12-byte Ed25519 prefix), so openssl can check it.
-          printf '302a300506032b6570032100%s' "$PUB_HEX" | xxd -r -p > "$RUNNER_TEMP/pub.der"
-          openssl pkeyutl -verify -pubin -keyform DER -inkey "$RUNNER_TEMP/pub.der" -rawin \
-            -in dist/SHA256SUMS -sigfile dist/SHA256SUMS.sig ||
-            { echo "::error::signing key does not match deploy/v030/release-signing.pub"; exit 1; }
+          # ut-deploy accepts a signature from either key line, so the release must verify under at least one.
+          ok=0
+          for hex in $PUB_HEX; do
+            # Raw 32-byte key → SubjectPublicKeyInfo DER (fixed 12-byte Ed25519 prefix), so openssl can check it.
+            printf '302a300506032b6570032100%s' "$hex" | xxd -r -p > "$RUNNER_TEMP/pub.der"
+            if openssl pkeyutl -verify -pubin -keyform DER -inkey "$RUNNER_TEMP/pub.der" -rawin \
+              -in dist/SHA256SUMS -sigfile dist/SHA256SUMS.sig; then ok=1; echo "verified under ${hex:0:16}…"; fi
+          done
+          [ "$ok" = 1 ] || { echo "::error::signing key matches no line of deploy/v030/release-signing.pub"; exit 1; }
           (cd dist && sha256sum -c --strict SHA256SUMS)
       - name: create release
         env:
@@ -153,7 +179,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME (server)" \
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest=false --title "$GITHUB_REF_NAME (server)" \
             --notes "Linux x86_64 / aarch64 server binaries for $GITHUB_SHA. Install and verify: deploy/v030/README.md."
 
   # macOS desktop packaging (12 §7.2 G4): sign inside-out, notarize, bake the nsh-updater key. Slot only; it ships with
