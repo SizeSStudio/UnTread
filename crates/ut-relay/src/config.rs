@@ -61,7 +61,9 @@ pub struct Limits {
     /// Frames queued towards one peer (≈ 64 KiB each); also the hub's credit window per session.
     pub peer_queue_frames: usize,
     /// Data frames queued towards one hub link; full = peers pause (backpressure, no buffering).
-    /// Lifecycle frames queue behind these, so this also bounds how late a hub hears `Open`.
+    /// Lifecycle frames queue behind these, so this also bounds how late a hub hears `Open`:
+    /// 32 × 64 KiB = 2 MiB, about 2 s on a hub link reading 1 MiB/s (the first-reply clock only
+    /// starts once `Open` is written, so a slow link delays a new session but can't time it out).
     pub hub_queue_frames: usize,
 }
 
@@ -83,7 +85,7 @@ impl Default for Limits {
             session_bytes_per_s: 4_000_000,
             session_burst_bytes: 16_000_000,
             peer_queue_frames: 256,
-            hub_queue_frames: 256,
+            hub_queue_frames: 32,
         }
     }
 }

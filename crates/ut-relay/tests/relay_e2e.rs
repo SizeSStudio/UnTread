@@ -186,16 +186,21 @@ async fn peer_reconnect_resumes_the_same_noise_session() {
     hub_expect(&mut hub_ws, LinkTag::Resumed, cid).await;
     assert_eq!(expect_peer_closed(&mut ws).await, Some(close::REPLACED));
 
-    // Past the grace the session is gone: the hub gets Close, an old token gets a fresh session.
+    // Past the grace the session is gone: the hub gets Close, and resuming with the old token
+    // gets 4411 (start over on a new channel), never a fresh session under the old channel id.
     drop(ws2);
     hub_expect(&mut hub_ws, LinkTag::Detached, cid).await;
     let body = hub_expect(&mut hub_ws, LinkTag::Close, cid).await;
     assert_eq!(u16::from_be_bytes([body[0], body[1]]), close::GOING_AWAY);
-    let (_ws3, fresh) = connect_peer(addr, &hub.id, cid, Some(&token))
+    let (mut ws3, echoed) = connect_peer(addr, &hub.id, cid, Some(&token))
         .await
-        .expect("new");
-    assert_ne!(fresh, token, "a new token means: handshake again");
-    hub_expect(&mut hub_ws, LinkTag::Open, cid).await;
+        .expect("upgrade");
+    assert_eq!(echoed, token);
+    assert_eq!(
+        expect_peer_closed(&mut ws3).await,
+        Some(close::SESSION_GONE)
+    );
+    assert_eq!(relay.stats().sessions, 0, "no session was opened for it");
 
     // An explicit close ends the session at once, no grace.
     let cid2 = ChannelId::random().expect("cid");
@@ -414,7 +419,7 @@ async fn limits_refuse_with_clear_codes() {
 
     relay.shutdown().await;
 
-    // Per-IP connection rate.
+    // Per-IP connection rate (real client addresses only, as nginx reports them).
     let relay = start_relay(
         &[&hub],
         Limits {
@@ -423,14 +428,29 @@ async fn limits_refuse_with_clear_codes() {
         },
     )
     .await;
-    let cid = ChannelId::random().expect("cid");
+    let addr = relay.local_addr();
+    let from = Some("198.51.100.20");
     for _ in 0..2 {
-        let _ = connect_peer(relay.local_addr(), &hub.id, cid, None).await;
+        let cid = ChannelId::random().expect("cid");
+        let _ = connect_peer_with(addr, &hub.id, cid, None, from, None).await;
     }
-    let err = connect_peer(relay.local_addr(), &hub.id, cid, None)
+    let cid = ChannelId::random().expect("cid");
+    let err = connect_peer_with(addr, &hub.id, cid, None, from, None)
         .await
         .expect_err("rate");
     assert_eq!(http_status(err), StatusCode::TOO_MANY_REQUESTS);
+    // Another address has its own bucket; loopback without X-Real-IP (every local client at
+    // once) is never rate-counted, like it is never banned.
+    let cid = ChannelId::random().expect("cid");
+    connect_peer_with(addr, &hub.id, cid, None, Some("198.51.100.21"), None)
+        .await
+        .expect("other address");
+    for _ in 0..5 {
+        let cid = ChannelId::random().expect("cid");
+        connect_peer(addr, &hub.id, cid, None)
+            .await
+            .expect("loopback is not rate-limited");
+    }
     relay.shutdown().await;
 }
 
@@ -448,6 +468,12 @@ async fn bad_paths_and_health() {
     let err = tokio_tungstenite::client_async(req, tcp)
         .await
         .expect_err("404");
+    assert_eq!(http_status(err), StatusCode::NOT_FOUND);
+    // The all-zero channel is the link-wide id (`Synced`); no peer may use it.
+    let zero = ChannelId::from_bytes([0; 16]);
+    let err = connect_peer(addr, &hub.id, zero, None)
+        .await
+        .expect_err("zero channel");
     assert_eq!(http_status(err), StatusCode::NOT_FOUND);
 
     let mut tcp = TcpStream::connect(addr).await.expect("tcp");

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -82,12 +82,35 @@ pub async fn connect_hub(addr: SocketAddr, hub_id: &str, token: &str) -> Result<
     connect_hub_from(addr, hub_id, token, None).await
 }
 
+/// TCP connection with an optional small receive buffer, so a test reader that reads slowly
+/// really backs the relay up instead of parking megabytes in the kernel.
+pub async fn tcp_connect(addr: SocketAddr, rcvbuf: Option<u32>) -> TcpStream {
+    let sock = TcpSocket::new_v4().expect("socket");
+    if let Some(n) = rcvbuf {
+        sock.set_recv_buffer_size(n).expect("rcvbuf");
+    }
+    let tcp = sock.connect(addr).await.expect("tcp");
+    tcp.set_nodelay(true).expect("nodelay");
+    tcp
+}
+
 /// Like [`connect_hub`], claiming to come from `real_ip` through a loopback proxy.
 pub async fn connect_hub_from(
     addr: SocketAddr,
     hub_id: &str,
     token: &str,
     real_ip: Option<&str>,
+) -> Result<Ws, WsError> {
+    connect_hub_with(addr, hub_id, token, real_ip, None).await
+}
+
+/// [`connect_hub`] with every knob.
+pub async fn connect_hub_with(
+    addr: SocketAddr,
+    hub_id: &str,
+    token: &str,
+    real_ip: Option<&str>,
+    rcvbuf: Option<u32>,
 ) -> Result<Ws, WsError> {
     let mut req = format!("ws://{addr}{HUB_PATH}")
         .into_client_request()
@@ -102,8 +125,7 @@ pub async fn connect_hub_from(
         req.headers_mut()
             .insert(HEADER_REAL_IP, HeaderValue::from_str(ip).expect("hdr"));
     }
-    let tcp = TcpStream::connect(addr).await.expect("tcp");
-    tcp.set_nodelay(true).expect("nodelay");
+    let tcp = tcp_connect(addr, rcvbuf).await;
     let (ws, _) = tokio_tungstenite::client_async_with_config(req, tcp, Some(ws_config())).await?;
     Ok(ws)
 }
@@ -115,6 +137,18 @@ pub async fn connect_peer(
     cid: ChannelId,
     resume: Option<&str>,
 ) -> Result<(Ws, String), WsError> {
+    connect_peer_with(addr, hub_id, cid, resume, None, None).await
+}
+
+/// [`connect_peer`] with every knob: `real_ip` as set by a loopback proxy, a small `rcvbuf`.
+pub async fn connect_peer_with(
+    addr: SocketAddr,
+    hub_id: &HubId,
+    cid: ChannelId,
+    resume: Option<&str>,
+    real_ip: Option<&str>,
+    rcvbuf: Option<u32>,
+) -> Result<(Ws, String), WsError> {
     let mut req = format!("ws://{addr}{}", peer_path(hub_id, cid))
         .into_client_request()
         .expect("request");
@@ -122,8 +156,11 @@ pub async fn connect_peer(
         req.headers_mut()
             .insert(HEADER_RESUME, HeaderValue::from_str(t).expect("hdr"));
     }
-    let tcp = TcpStream::connect(addr).await.expect("tcp");
-    tcp.set_nodelay(true).expect("nodelay");
+    if let Some(ip) = real_ip {
+        req.headers_mut()
+            .insert(HEADER_REAL_IP, HeaderValue::from_str(ip).expect("hdr"));
+    }
+    let tcp = tcp_connect(addr, rcvbuf).await;
     let (ws, resp) =
         tokio_tungstenite::client_async_with_config(req, tcp, Some(ws_config())).await?;
     let token = resp

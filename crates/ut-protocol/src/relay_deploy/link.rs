@@ -1,38 +1,75 @@
-//! Hub link frames: the only framing on the hub's single `/v1/hub` WebSocket.
+//! Hub link frames: the only framing on the hub's single `/v1/hub` WebSocket (link version 1).
 //!
-//! `tag(1) | channel_id(16) | body`. The relay multiplexes every peer session of a hub over this
-//! link and tells the hub when sessions open, drop, come back, or close.
+//! Each binary WebSocket message is one frame: `tag(1) | channel_id(16) | body`, at most
+//! [`MAX_LINK_FRAME_BYTES`]. `Data` bodies are untouched envelope bytes (ciphertext); everything
+//! else is relay metadata. An unknown tag or malformed body is a protocol error (the relay closes
+//! the link with `1002`; a hub should do the same), so new tags need a new link version.
+//!
+//! | tag | direction | body | meaning |
+//! |---|---|---|---|
+//! | `Data` 0x01 | both | one envelope | relay → hub: from the peer; hub → relay: costs one credit |
+//! | `Open` 0x02 | relay → hub | — | new session; credit 0; Noise message 1 follows |
+//! | `Resumed` 0x03 | relay → hub | — | the session continues; reconcile it (see below) |
+//! | `Detached` 0x04 | relay → hub | — | the peer's socket dropped; slot held for the resume grace |
+//! | `Close` 0x05 | both | `code(u16 BE) \| reason` | the session is over |
+//! | `Credit` 0x06 | relay → hub | `u32 BE`, never 0 | the hub may send this many more `Data` |
+//! | `Synced` 0x07 | relay → hub | — | on [`LINK_CHANNEL`]: end of the registration sync |
 //!
 //! # Ordering
 //!
 //! Relay → hub frames leave in one queue, so per session the hub sees them in the order they
 //! happened: every `Data` a peer sent before closing arrives before that session's `Close`, and
-//! `Detached` always precedes the `Resumed` that undoes it.
+//! a `Detached` always comes before the `Resumed` that undoes it. Frames of different sessions
+//! interleave freely.
 //!
 //! # Session lifecycle (relay → hub)
 //!
 //! ```text
-//! Open, Credit ──► (Data | Credit)* ──► Detached ──► Resumed[, Credit] ──► (Data | Credit)* ──► Close
-//!                                            └──────── resume grace expires ──────────────────► Close
+//! Open, Credit ─► (Data | Credit)* ─┬─► Close            peer closed, or the relay ended it
+//!                                   │                    (4408 no first reply, 1002 protocol, …)
+//!                                   ├─► Detached ─┬─► Resumed[, Credit] ─► (Data | Credit)* ─► …
+//!                                   │             │     the peer came back with its token
+//!                                   │             └─► Close(1001, "peer_gone")   grace over
+//!                                   └─► Resumed[, Credit] ─► (Data | Credit)* ─► …
+//!                                         takeover: a newer socket resumed while the old one
+//!                                         was still attached, so no `Detached` comes first
 //! ```
 //!
-//! On every registration of `/v1/hub` (first or re-registration) the relay first names each session
-//! it still holds — `Resumed` + `Credit` if a peer is attached, `Detached` if not — then sends one
-//! `Synced`. Any session the hub holds that was not named before `Synced` is gone (it ended while
-//! the link was down, or the relay restarted): the hub drops its Noise state for it.
+//! `Credit` frames can arrive at any point while the peer is attached. A session the hub ends with
+//! its own `Close` gets no `Close` back.
+//!
+//! # Registration sync
+//!
+//! On every registration of `/v1/hub` (first or re-registration) the relay first names each
+//! session it still holds — `Resumed` then `Credit` if a peer is attached, `Detached` if not —
+//! then sends one `Synced`, before any session `Data`. A session the hub holds that was not named
+//! before `Synced` is gone (it ended while the link was down, or the relay restarted): drop its
+//! Noise state. A named session the hub has no Noise state for: answer `Close` with
+//! [`super::close::SESSION_GONE`]. Frames in flight on the old link are lost both ways, so a
+//! `Resumed` here means *reconcile*, exactly like one from a peer reconnect.
 //!
 //! # Flow control (hub → peer)
 //!
-//! The hub may send a session's `Data` only while it holds credit for that session; one `Data`
-//! frame costs one credit, `Credit` frames add to it ([`SendWindow`]). A session's window starts
-//! at zero on `Open` and on every link registration; `Detached`/`Resumed` do **not** reset it (the
-//! relay accounts for frames it dropped while detached). A hub that sends `Data` without credit
-//! loses that session (`Close` with [`super::close::PROTOCOL`]); the peer gets the frames already
-//! queued, then [`super::close::SLOW`]. Peer → hub needs no credit: the relay pauses reading from
-//! peers when the hub link is slow (TCP backpressure).
+//! The hub may send a session's `Data` only while it holds credit for it: one `Data` costs one
+//! credit, each `Credit` frame adds to it ([`SendWindow`]). The window starts at zero on `Open`
+//! and on every registration; `Detached` and `Resumed` leave it alone. `Data` sent while the
+//! session is detached is dropped by the relay but still costs its credit; the relay returns that
+//! credit with the `Resumed`, so hold data while detached instead of spending credit on nothing.
+//! An invalid envelope also costs its credit. `Data` beyond the credit ends the session: the hub
+//! gets `Close(1002, "no_credit")`, the peer gets what was already queued, then
+//! [`super::close::SLOW`].
 //!
-//! `Data` bodies are untouched envelope bytes (ciphertext); everything else is relay metadata.
-//! An unknown tag is a protocol error, so new tags need a new protocol version.
+//! Peer → hub needs no credit: when the link (or the hub reading it) is slow, the relay stops
+//! reading from peers (TCP backpressure); at most `hub_queue_frames` (32) data frames wait in the
+//! relay for the link. A hub should therefore read the link continuously and buffer per session
+//! rather than stall the whole link on one slow session.
+//!
+//! # Hub → relay `Close`
+//!
+//! Ends the session: the relay flushes what the peer already has queued, then closes the peer
+//! socket with the hub's code. Codes other than `1000` and `4000..=4999` become `1000`; the
+//! reason is forwarded only if it is `[a-z_]{1,32}` (see [`super::sanitize_close`]). `Close` for
+//! an unknown session is ignored.
 
 use crate::frame::{CHANNEL_ID_LEN, ChannelId, MAX_ENVELOPE_BYTES};
 
@@ -55,11 +92,12 @@ pub enum LinkTag {
     Data = 0x01,
     /// Relay → hub: a new session attached; its credit window starts at zero.
     Open = 0x02,
-    /// Relay → hub: the session continues (peer reconnected, or the hub link re-registered while
-    /// the relay held the session). A hub with no Noise state for it answers `Close`.
+    /// Relay → hub: the session continues (peer reconnected or took over, or the hub link
+    /// re-registered while the relay held the session). Frames may have been lost both ways:
+    /// reconcile. A hub with no Noise state for it answers `Close` with `SESSION_GONE` (4411).
     Resumed = 0x03,
     /// Relay → hub: the peer's socket dropped; the relay holds the slot for the resume grace.
-    /// `Data` sent now is dropped; hold it until `Resumed`.
+    /// `Data` sent now is dropped (and costs credit, returned on `Resumed`); hold it until then.
     Detached = 0x04,
     /// Both directions: the session ended. Body is `code(u16 BE) | reason`.
     Close = 0x05,

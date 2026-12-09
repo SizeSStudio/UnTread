@@ -8,13 +8,17 @@
 //!
 //! Session continuity, with no crypto state on the relay:
 //! - a peer whose socket drops keeps its slot for `resume_grace_s`; reconnecting with the
-//!   `x-ut-resume` token it got at attach re-binds it (the hub sees `Detached` → `Resumed`);
+//!   `x-ut-resume` token it got at attach re-binds it (the hub sees `Detached` → `Resumed`, or a
+//!   bare `Resumed` on a takeover); a token for a session that is gone gets 4411;
 //! - a hub link that drops keeps its sessions paused for `hub_grace_s`; when the same `hub_id`
 //!   registers again it is told about every held session, then `Synced`, before any data.
 //!
 //! Flow: relay → hub frames share one ordered queue (lifecycle frames can't overtake a session's
 //! data); its data share is capped by a semaphore, so a slow hub pauses peers instead of growing it.
 //! Hub → peer data is credit-based: each session's peer queue is the hub's window.
+//!
+//! Closing: a relay-side close flushes the socket's queue (each frame within the send timeout),
+//! sends the code, then waits up to 5 s for the far side's close; shutdown waits for all of that.
 
 mod config;
 mod guard;
@@ -45,8 +49,8 @@ use ut_protocol::relay_deploy::link::{
 };
 use ut_protocol::relay_deploy::{
     HEADER_HUB_ID, HEADER_REAL_IP, HEADER_RESUME, HEALTH_PATH, HUB_PATH, MAX_FIRST_FRAME_BYTES,
-    PEER_PATH_PREFIX, RESUME_TOKEN_BYTES, close, parse_peer_path, peer_path, relay_token_digest,
-    sanitize_close, to_hex,
+    PEER_PATH_PREFIX, RESUME_TOKEN_BYTES, close, is_canonical_resume_token, parse_peer_path,
+    peer_path, relay_token_digest, sanitize_close, to_hex,
 };
 
 pub use config::{ConfigError, DEFAULT_RELAY_PORT, HubEntry, Limits, RelayConfig};
@@ -82,14 +86,18 @@ pub struct RelayStats {
 }
 
 type Ws = WebSocketStream<TcpStream>;
+/// An upgraded socket the relay turns away with `(code, reason)`.
+type Refused = Box<(Ws, u16, &'static str)>;
 type WsSink = SplitSink<Ws, Message>;
 type WsStream = SplitStream<Ws>;
 
 /// One queued frame. Peer → hub `Data` carries a permit of the link's data budget, released once
-/// the frame is written.
+/// the frame is written; `written` fires once the socket accepted it (`Open` starts the
+/// first-reply timer there, not when queued behind a slow link).
 struct Item {
     bytes: Bytes,
     permit: Option<OwnedSemaphorePermit>,
+    written: Option<oneshot::Sender<()>>,
 }
 
 impl Item {
@@ -97,6 +105,7 @@ impl Item {
         Self {
             bytes: bytes.into(),
             permit: None,
+            written: None,
         }
     }
 }
@@ -115,6 +124,17 @@ struct LinkTx {
 impl LinkTx {
     fn push(&self, frame: Vec<u8>) {
         let _ = self.tx.send(Item::plain(frame));
+    }
+
+    /// Like [`push`](Self::push); the receiver resolves once the frame is on the socket (or errs
+    /// when the link died first).
+    fn push_tracked(&self, frame: Vec<u8>) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(Item {
+            written: Some(tx),
+            ..Item::plain(frame)
+        });
+        rx
     }
 }
 
@@ -210,6 +230,8 @@ struct Inner {
     hubs: HashMap<HubId, HubSlot>,
     guard: IpGuard,
     next_epoch: u64,
+    /// Set by shutdown: handshakes still in flight are turned away instead of attaching.
+    closing: bool,
 }
 
 impl Inner {
@@ -295,6 +317,7 @@ impl RelayServer {
                     hubs: HashMap::new(),
                     guard: IpGuard::default(),
                     next_epoch: 0,
+                    closing: false,
                 }),
                 conns: AtomicUsize::new(0),
             }),
@@ -322,12 +345,19 @@ impl RelayServer {
         }
     }
 
-    /// Runs the accept loop until `shutdown_rx` becomes `true`, then closes every socket.
+    /// Runs the accept loop until `shutdown_rx` becomes `true`, then closes every socket with
+    /// `1001` and waits (up to [`SHUTDOWN_WAIT`]) until they are all gone, so a SIGTERM still
+    /// gets the code to every peer and hub before the process exits.
     pub async fn serve_until(self, mut shutdown_rx: watch::Receiver<bool>) {
+        let Self {
+            listener,
+            local_addr,
+            shared,
+        } = self;
         info!(
-            addr = %self.local_addr,
+            addr = %local_addr,
             protocol_version = supported_protocol_version(),
-            hubs = self.shared.cfg.hubs.len(),
+            hubs = shared.cfg.hubs.len(),
             "ut-relay listening"
         );
         let mut prune = tokio::time::interval(Duration::from_secs(60));
@@ -339,17 +369,23 @@ impl RelayServer {
                     }
                 }
                 _ = prune.tick() => {
-                    let l = &self.shared.cfg.limits;
-                    self.shared.lock().guard.prune(Instant::now(), l);
+                    let l = &shared.cfg.limits;
+                    shared.lock().guard.prune(Instant::now(), l);
                 }
-                accepted = self.listener.accept() => match accepted {
-                    Ok((stream, peer)) => self.shared.accept(stream, peer),
+                accepted = listener.accept() => match accepted {
+                    Ok((stream, peer)) => shared.accept(stream, peer),
                     Err(err) => warn!(error = %err, "ut-relay accept error"),
                 },
             }
         }
-        self.shared.shutdown_all();
-        info!(addr = %self.local_addr, "ut-relay stopped");
+        // Stop taking connections now rather than leaving them in the backlog unanswered.
+        drop(listener);
+        shared.shutdown_all();
+        let deadline = tokio::time::Instant::now() + SHUTDOWN_WAIT;
+        while shared.conns.load(Ordering::Relaxed) > 0 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        info!(addr = %local_addr, left = shared.conns.load(Ordering::Relaxed), "ut-relay stopped");
     }
 }
 
@@ -384,10 +420,12 @@ impl RelayHandle {
         self.shared.stats()
     }
 
-    /// Stops accepting, closes every socket with `1001`, and waits for the accept loop.
-    pub async fn shutdown(self) {
+    /// Stops accepting, closes every socket with `1001`, waits until they are gone (bounded by
+    /// [`SHUTDOWN_WAIT`]) and returns the counters at that point.
+    pub async fn shutdown(self) -> RelayStats {
         let _ = self.shutdown_tx.send(true);
         let _ = self.join.await;
+        self.shared.stats()
     }
 }
 
@@ -521,7 +559,12 @@ impl Shared {
             debug!(ip = %mask_ip(ip), path = %path_label(path), status = status.as_u16(), "upgrade refused");
             status
         };
-        if !inner.guard.admit(ip, now, l) {
+        if inner.closing {
+            return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
+        }
+        // Like bans, the rate only counts real client addresses: loopback without X-Real-IP is
+        // every local client at once, and one shared bucket would let one starve the rest.
+        if client.countable && !inner.guard.admit(ip, now, l) {
             return Err(refuse(StatusCode::TOO_MANY_REQUESTS));
         }
         if req.uri().query().is_some() {
@@ -583,12 +626,23 @@ impl Shared {
                 // Someone else's live or held session; never let a guessed id take it over.
                 _ => Err(refuse(StatusCode::CONFLICT)),
             },
+            // The named session is gone (grace over, hub gone, relay restarted): upgrade and close
+            // with 4411, the one signal peers act on to start over on a new channel. Never hand
+            // out a fresh session under a channel the peer thinks is its old one.
+            None if offered.is_some() => match offered.filter(|t| is_canonical_resume_token(t)) {
+                Some(t) => Ok(Route::Peer {
+                    hub_id,
+                    channel,
+                    resume: t.to_owned(),
+                    resumed: true,
+                }),
+                None => Err(refuse(StatusCode::BAD_REQUEST)),
+            },
             None => {
                 let count = slot.map_or(0, |s| s.sessions.len());
                 if count >= l.max_sessions_per_hub {
                     return Err(refuse(StatusCode::SERVICE_UNAVAILABLE));
                 }
-                // A fresh token tells a peer that offered an old one: the session is new, handshake again.
                 Ok(Route::Peer {
                     hub_id,
                     channel,
@@ -600,35 +654,54 @@ impl Shared {
     }
 
     async fn attach(self: &Arc<Self>, ws: Ws, route: Route, client: Client, conn: Arc<ConnGuard>) {
-        match route {
-            Route::Hub { hub_id } => self.attach_hub(ws, hub_id, client.ip, conn),
+        let refused = match route {
+            Route::Hub { hub_id } => self.attach_hub(ws, hub_id, client.ip, Arc::clone(&conn)),
             Route::Peer {
                 hub_id,
                 channel,
                 resume,
                 resumed,
-            } => {
-                if let Err(refused) =
-                    self.attach_peer(ws, hub_id, channel, resume, resumed, client.ip, conn)
-                {
-                    let (mut ws, code, reason) = *refused;
-                    let _ = ws.send(close_msg(code, reason)).await;
-                    let _ = ws.close(None).await;
-                }
-            }
+            } => self.attach_peer(
+                ws,
+                hub_id,
+                channel,
+                resume,
+                resumed,
+                client.ip,
+                Arc::clone(&conn),
+            ),
+        };
+        // Refusals after the 101 (4404, 4411, 1013, 1001 …) close like any other relay-side close:
+        // send the code, then wait briefly for the far side's close so it isn't lost to an RST.
+        // `conn` stays held until then: the socket is still open.
+        if let Err(refused) = refused {
+            let (mut ws, code, reason) = *refused;
+            let limit = self.cfg.limits.idle();
+            let _ = tokio::time::timeout(limit, ws.send(close_msg(code, reason))).await;
+            let _ = tokio::time::timeout(CLOSE_LINGER, read_until_close(&mut ws)).await;
         }
+        drop(conn);
     }
 
-    fn attach_hub(self: &Arc<Self>, ws: Ws, hub_id: HubId, ip: IpAddr, conn: Arc<ConnGuard>) {
+    fn attach_hub(
+        self: &Arc<Self>,
+        ws: Ws,
+        hub_id: HubId,
+        ip: IpAddr,
+        conn: Arc<ConnGuard>,
+    ) -> Result<(), Refused> {
         let l = &self.cfg.limits;
         let window = self.window();
+        let mut inner = self.lock();
+        if inner.closing {
+            return Err(Box::new((ws, close::GOING_AWAY, "shutdown")));
+        }
         let (sink, stream) = ws.split();
         let (tx, rx) = mpsc::unbounded_channel();
         let out = LinkTx {
             tx,
             permits: Arc::new(Semaphore::new(l.hub_queue_frames)),
         };
-        let mut inner = self.lock();
         let epoch = inner.epoch();
         let slot = inner
             .hubs
@@ -678,6 +751,7 @@ impl Shared {
         });
         slot.link_tx.send_replace(Some(out));
         info!(hub = %short(&hub_id.0), ip = %mask_ip(ip), replaced, held = slot.sessions.len(), "hub up");
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -690,13 +764,21 @@ impl Shared {
         resumed: bool,
         ip: IpAddr,
         conn: Arc<ConnGuard>,
-    ) -> Result<(), Box<(Ws, u16, &'static str)>> {
+    ) -> Result<(), Refused> {
         let l = &self.cfg.limits;
         let window = self.window();
         let mut inner = self.lock();
+        if inner.closing {
+            return Err(Box::new((ws, close::GOING_AWAY, "shutdown")));
+        }
         let epoch = inner.epoch();
         let Some(slot) = inner.hubs.get_mut(&hub_id) else {
-            return Err(Box::new((ws, close::HUB_OFFLINE, "hub_offline")));
+            // A resume names a session; with the hub slot gone, so is the session.
+            return Err(if resumed {
+                Box::new((ws, close::SESSION_GONE, "session_gone"))
+            } else {
+                Box::new((ws, close::HUB_OFFLINE, "hub_offline"))
+            });
         };
         let hub_online = slot.link.is_some();
         let count = slot.sessions.len();
@@ -737,14 +819,16 @@ impl Shared {
             close_peer(old, close::REPLACED, "replaced");
         }
         // Tell the hub before the peer's tasks exist, so `Open`/`Resumed` precede its first `Data`.
-        if let Some(out) = out {
-            let tag = if fresh {
-                LinkTag::Open
-            } else {
-                LinkTag::Resumed
-            };
-            out.push(link::encode_event(tag, cid));
-        }
+        // A peer that takes over a still-attached session (old socket replaced above) also yields
+        // a bare `Resumed`, with no `Detached` before it.
+        let opened = match out {
+            Some(out) if fresh => Some(out.push_tracked(link::encode_event(LinkTag::Open, cid))),
+            Some(out) => {
+                out.push(link::encode_event(LinkTag::Resumed, cid));
+                None
+            }
+            None => None,
+        };
 
         let (sink, stream) = ws.split();
         let (tx, rx) = mpsc::channel(l.peer_queue_frames);
@@ -791,6 +875,11 @@ impl Shared {
             let shared = Arc::clone(self);
             let wait = l.first_reply();
             tokio::spawn(async move {
+                // The hub can't answer an `Open` still queued behind data, so the clock starts
+                // once it is written. A link that dies first errs here; start the clock anyway.
+                if let Some(opened) = opened {
+                    let _ = opened.await;
+                }
                 tokio::time::sleep(wait).await;
                 shared.first_reply_expired(&hub_id, cid, epoch);
             });
@@ -842,7 +931,7 @@ impl Shared {
             self.link_down(&hub_id, epoch, code);
         }
         if stop.borrow().is_some() {
-            linger(&mut stream).await;
+            linger(&mut stream, &mut writer_dead).await;
         }
     }
 
@@ -857,15 +946,19 @@ impl Shared {
         let cid = f.channel_id;
         match f.tag {
             LinkTag::Data => {
-                if Envelope::validate_wire_header(f.body, cid).is_err() {
-                    warn!(hub = %short(&hub_id.0), "hub sent an invalid envelope; dropped");
-                    return;
-                }
                 let Some(s) = slot.sessions.get_mut(&cid) else {
                     return; // crossed the session's Close
                 };
+                // An invalid envelope still costs its credit (the hub spent one on it), so the
+                // books stay in step with the hub's `SendWindow` and garbage can't bypass credit.
+                let valid = Envelope::validate_wire_header(f.body, cid).is_ok();
                 let overrun = match s.outstanding.checked_sub(1) {
                     None => true,
+                    Some(left) if !valid => {
+                        s.outstanding = left;
+                        warn!(hub = %short(&hub_id.0), "hub sent an invalid envelope; dropped");
+                        false
+                    }
                     Some(left) => {
                         s.outstanding = left;
                         s.replied.send_if_modified(|r| !std::mem::replace(r, true));
@@ -1038,7 +1131,7 @@ impl Shared {
             self.peer_ended(&hub_id, cid, epoch, end);
         }
         if stop.borrow().is_some() {
-            linger(&mut stream).await;
+            linger(&mut stream, &mut writer_dead).await;
         }
     }
 
@@ -1145,6 +1238,7 @@ impl Shared {
 
     fn shutdown_all(&self) {
         let mut inner = self.lock();
+        inner.closing = true;
         for (_, slot) in inner.hubs.drain() {
             if let Some(l) = slot.link {
                 close_link(l, close::GOING_AWAY, "shutdown");
@@ -1181,8 +1275,8 @@ async fn forward(link_rx: &mut watch::Receiver<Option<LinkTx>>, bytes: Bytes) ->
             if let Some(permit) = permit
                 && l.tx
                     .send(Item {
-                        bytes: bytes.clone(),
                         permit: Some(permit),
+                        ..Item::plain(bytes.clone())
                     })
                     .is_ok()
             {
@@ -1239,7 +1333,7 @@ impl WriterCfg {
 
 /// One writer per socket. Frames leave in queue order; on stop, what is already queued is flushed
 /// before the close frame, so a close never overtakes data. Keepalive pings go first. Exiting for
-/// any reason drops `dead`, which wakes the socket's reader.
+/// any reason drops `dead`, which wakes the socket's reader (and starts its close linger).
 async fn write_loop(
     mut sink: WsSink,
     mut rx: Queue,
@@ -1260,11 +1354,9 @@ async fn write_loop(
             }
             r = stop.changed() => break if r.is_ok() { stop.borrow().clone() } else { None },
             item = rx.recv() => match item {
-                Some(Item { bytes, permit }) => {
+                Some(item) => {
                     on_item();
-                    let ok = send(&mut sink, Message::Binary(bytes), cfg.send_timeout).await;
-                    drop(permit);
-                    if !ok {
+                    if !send_item(&mut sink, item, cfg.send_timeout).await {
                         return;
                     }
                 }
@@ -1272,22 +1364,33 @@ async fn write_loop(
             },
         }
     };
+    // Flush what is queued (bounded: the peer queue, or the link's data permits, now closed).
+    // Each frame gets its own timeout: a slow reader that keeps taking frames gets all of them and
+    // then the close code; only one that stalls for a whole timeout is cut off.
     rx.close();
-    let flushed = tokio::time::timeout(cfg.send_timeout, async {
-        while let Some(item) = rx.recv().await {
-            if sink.send(Message::Binary(item.bytes)).await.is_err() {
-                return false;
-            }
+    while let Some(item) = rx.recv().await {
+        if !send_item(&mut sink, item, cfg.send_timeout).await {
+            return;
         }
-        true
-    })
-    .await;
-    if matches!(flushed, Ok(true))
-        && let Some((code, reason)) = close
-    {
+    }
+    if let Some((code, reason)) = close {
         let _ = send(&mut sink, close_msg(code, &reason), cfg.send_timeout).await;
     }
     let _ = tokio::time::timeout(cfg.send_timeout, sink.close()).await;
+}
+
+async fn send_item(sink: &mut WsSink, item: Item, limit: Duration) -> bool {
+    let Item {
+        bytes,
+        permit,
+        written,
+    } = item;
+    let ok = send(sink, Message::Binary(bytes), limit).await;
+    drop(permit);
+    if ok && let Some(w) = written {
+        let _ = w.send(());
+    }
+    ok
 }
 
 async fn send(sink: &mut WsSink, msg: Message, limit: Duration) -> bool {
@@ -1309,20 +1412,36 @@ fn close_link(l: LinkHandle, code: u16, reason: &str) {
 
 /// Longest a reader waits for the far side to answer a close the relay sent.
 const CLOSE_LINGER: Duration = Duration::from_secs(5);
+/// Longest shutdown waits for sockets to finish closing (flush, close frame, linger). systemd's
+/// default stop timeout is 90 s; peers that answer promptly are gone in milliseconds.
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(10);
 
-/// After the relay sends a close, keep reading (and discarding) until the far side's close or
-/// EOF. Dropping the socket right away would leave the far side writing (e.g. pongs) into a
-/// closed socket; the resulting RST makes its kernel discard the unread close frame, and it
-/// would see a bare drop instead of the code.
-async fn linger(stream: &mut WsStream) {
-    let _ = tokio::time::timeout(CLOSE_LINGER, async {
-        while let Some(Ok(m)) = stream.next().await {
-            if m.is_close() {
-                break;
-            }
+/// After the relay decides to close, keep reading (and discarding) while the writer flushes and
+/// sends the close frame, then up to [`CLOSE_LINGER`] more for the far side's close or EOF.
+/// Dropping the socket early would leave the far side writing (e.g. pongs) into a closed socket;
+/// the resulting RST makes its kernel discard the unread data and close frame, and it would see a
+/// bare drop instead of the code. The linger clock starts only once the writer is done, so a slow
+/// flush doesn't eat it.
+async fn linger(stream: &mut WsStream, writer_done: &mut oneshot::Receiver<()>) {
+    if !writer_done.is_terminated() {
+        tokio::select! {
+            _ = &mut *writer_done => {}
+            // Far side closed or dropped mid-flush: nothing left to wait for.
+            () = read_until_close(stream) => return,
         }
-    })
-    .await;
+    }
+    let _ = tokio::time::timeout(CLOSE_LINGER, read_until_close(stream)).await;
+}
+
+async fn read_until_close<S>(stream: &mut S)
+where
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    while let Some(Ok(m)) = stream.next().await {
+        if m.is_close() {
+            break;
+        }
+    }
 }
 
 fn close_msg(code: u16, reason: &str) -> Message {
@@ -1471,13 +1590,24 @@ mod tests {
             ip: IpAddr::from([127, 0, 0, 1]),
             countable: false,
         };
-        shared.attach(ws, route, who, conn).await;
+        // `attach` lingers for the client's close reply, so drive it alongside the client.
+        let attach = tokio::spawn({
+            let shared = Arc::clone(&shared);
+            async move { shared.attach(ws, route, who, conn).await }
+        });
         match client.next().await {
             Some(Ok(Message::Close(Some(f)))) => {
                 assert_eq!(u16::from(f.code), close::SESSION_GONE);
             }
             other => panic!("expected a 4411 close, got {other:?}"),
         }
+        let started = Instant::now();
+        assert!(client.next().await.is_none(), "close handshake completes");
+        attach.await.unwrap();
+        assert!(
+            started.elapsed() < CLOSE_LINGER,
+            "released on the close reply, not the linger timeout"
+        );
         assert_eq!(shared.stats().sessions, 0);
         assert_eq!(shared.conns.load(Ordering::Relaxed), 0);
     }
