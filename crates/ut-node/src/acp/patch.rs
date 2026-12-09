@@ -1,18 +1,19 @@
-//! Per-agent differences on top of the one generic adapter (12 §2.2, D21).
+//! Per-agent differences on top of the one generic adapter (12 §2.2, D21, D22, D23).
 //!
 //! Everything here is derived from P2 measurements (`docs/tech/log.md`, v0.30 P2 row), official CLI
-//! `--help`/docs, and D21:
+//! `--help`/docs, and owner decisions D21–D23:
 //! - `agy`: unmodified official `agy acp --stdio --dangerously-skip-permissions`, session `mode=auto`,
 //!   persona via `_meta.antigravity.systemPrompt.append`. Never extracts credentials or patches the binary.
-//!   Does NOT support enforced tool-disabled one-shot or read-only mode (`agy acp` has no `--no-tools`/
-//!   `--no-mcp`/`--settings` flag or read-only mode; `default`/`plan` still run `read_file` without
-//!   prompting and custom `--agent` still exposes global MCP servers).
+//!   Cannot disable native tools over ACP: per D22, one-shot runs with native tools and reports
+//!   `native_tools_unrestricted = true`; per D23, read-only/review roles run in normal mode with
+//!   before/after workspace diff auditing.
 //! - `claude-agent-acp`: Node >= 24 (Node 24 LTS recommended; Node 25+ allowed with warning),
 //!   `bypassPermissions` for widest mode, enforced one-shot (`_meta.claudeCode.options.tools = []` +
-//!   `strictMcpConfig = true` + `default` mode), enforced read-only (`tools = ["Read","Glob","Grep"]` +
-//!   `disallowedTools` + `strictMcpConfig = true` + `plan` mode), persona via ACP `systemPrompt`.
-//! - `pi` / `pi-acp`: `pi-acp` hardcodes `pi --mode rpc --no-themes` with no `--no-tools`/`--tools`
-//!   forwarding and no permission gate for built-in tools; refused for one-shot and read-only roles.
+//!   `strictMcpConfig = true` + `settingSources = []` + `default` mode), enforced read-only
+//!   (`tools = ["Read","Glob","Grep"]` + `disallowedTools` + `strictMcpConfig = true` +
+//!   `settingSources = ["user"]` + `plan` mode), persona via ACP `systemPrompt`.
+//! - `pi` / `pi-acp`: cannot disable native tools over ACP; follows D22/D23 (unrestricted flag /
+//!   before-after audit) rather than refusing.
 
 use std::path::{Path, PathBuf};
 
@@ -20,7 +21,7 @@ use agent_client_protocol::v1::schema::{ContentBlock, Meta, SystemPrompt, TextCo
 use serde_json::{Value, json};
 use ut_protocol::api::types::AgentCapabilities;
 
-use super::{AcpError, AgentCommand};
+use super::AgentCommand;
 
 /// Minimum supported Node.js major version for `claude-agent-acp` (24 LTS recommended; >= 24 allowed).
 pub const REQUIRED_CLAUDE_NODE_MAJOR: u32 = 24;
@@ -55,10 +56,31 @@ pub enum ToolPolicy {
     /// Normal widest-mode coding session (D21).
     #[default]
     Full,
-    /// Enforced read-only (`review` / `patrol`): read/search tools only, zero mutations, no user global MCP.
+    /// Enforced read-only (`claude-agent-acp`): read/search tools only, no project/local settings, `plan` mode.
     ReadOnly,
-    /// Enforced tool-disabled (`oneshot` light roles): zero native tools, zero user global MCP.
+    /// D23 prompt-enforced read-only (`agy` / `pi` / `generic`): normal mode + before/after workspace audit.
+    ReadOnlyAudit,
+    /// Enforced tool-disabled (`claude-agent-acp` one-shot): `tools: []`, `strictMcpConfig: true`, `settingSources: []`.
     NoTools,
+    /// D22 unrestricted one-shot (`agy` / `pi` / `generic`): runs with native tools enabled, disclosed via flag & audit log.
+    OneShotUnrestricted,
+}
+
+/// Prepared one-shot patch with D22 disclosure on whether native tools remain active.
+#[derive(Debug, Clone)]
+pub struct OneShotPatch {
+    pub patch: AgentPatch,
+    /// `true` when the agent cannot disable native tools (`agy`, `pi`, `generic`).
+    pub native_tools_unrestricted: bool,
+}
+
+/// Prepared read-only patch with D23 disclosure on whether tool restriction is enforced or audited.
+#[derive(Debug, Clone)]
+pub struct ReadOnlyPatch {
+    pub patch: AgentPatch,
+    /// `true` when the agent enforces read-only tools (`claude-agent-acp`);
+    /// `false` when the agent runs in normal mode with before/after workspace diff auditing (`agy`, `pi`, `generic`).
+    pub enforced: bool,
 }
 
 /// How to put the agent into a target permission mode (12 §3.1, D21).
@@ -214,61 +236,54 @@ impl AgentPatch {
         }
     }
 
-    /// Clone this patch configured for a one-shot light role with native tools disabled (12 §2.3, §3.1).
+    /// Clone this patch configured for a one-shot light role (12 §2.3, §3.1, D22).
     ///
-    /// Only agents that genuinely disable all native tools and user-global MCP servers via official
-    /// parameters/session options are accepted; others are explicitly refused rather than relying on
-    /// prompt instructions alone.
-    pub fn for_one_shot(&self) -> Result<Self, AcpError> {
+    /// - `claude-agent-acp`: genuinely disables all native tools, MCP, and `settingSources` (`[]`),
+    ///   returning `native_tools_unrestricted = false`.
+    /// - `agy` / `pi` / `generic`: runs with native tools active (not refused per D22) and returns
+    ///   `native_tools_unrestricted = true` so the caller logs an audit record and reports the flag.
+    pub fn for_one_shot(&self) -> OneShotPatch {
+        let mut cloned = self.clone();
         match self.kind {
             AgentKind::ClaudeAgentAcp => {
-                let mut cloned = self.clone();
                 cloned.tool_policy = ToolPolicy::NoTools;
-                Ok(cloned)
+                OneShotPatch {
+                    patch: cloned,
+                    native_tools_unrestricted: false,
+                }
             }
-            AgentKind::Agy => Err(AcpError::new(
-                None,
-                "agy acp cannot run tool-disabled one-shot roles: agy acp exposes no --no-tools/--no-mcp/--settings flag or ACP tool-disable option (default/plan modes still run read_file without prompting, and custom --agent still loads user-global MCP servers); use claude-agent-acp",
-                None,
-            )),
-            AgentKind::Pi => Err(AcpError::new(
-                None,
-                "pi-acp cannot run tool-disabled one-shot roles: pi-acp hardcodes 'pi --mode rpc --no-themes' without --no-tools and does not gate built-in tools via session/request_permission; use claude-agent-acp",
-                None,
-            )),
-            AgentKind::Generic => Err(AcpError::new(
-                None,
-                "generic ACP agent cannot guarantee native tools are disabled for one-shot roles; use claude-agent-acp",
-                None,
-            )),
+            AgentKind::Agy | AgentKind::Pi | AgentKind::Generic => {
+                cloned.tool_policy = ToolPolicy::OneShotUnrestricted;
+                OneShotPatch {
+                    patch: cloned,
+                    native_tools_unrestricted: true,
+                }
+            }
         }
     }
 
-    /// Clone this patch configured for an enforced read-only role (`review` / `patrol`).
+    /// Clone this patch configured for a read-only role (`review` / `patrol`, D23).
     ///
-    /// Agents without genuine write/shell-blocking enforcement are refused with a clear explanation.
-    pub fn for_read_only(&self) -> Result<Self, AcpError> {
+    /// - `claude-agent-acp`: enforced read-only (`tools: ["Read","Glob","Grep"]`, `disallowedTools`,
+    ///   `strictMcpConfig: true`, `settingSources: ["user"]`, `plan` mode), `enforced = true`.
+    /// - `agy` / `pi` / `generic`: normal mode + before/after workspace diff audit (`enforced = false`).
+    pub fn for_read_only(&self) -> ReadOnlyPatch {
+        let mut cloned = self.clone();
         match self.kind {
             AgentKind::ClaudeAgentAcp => {
-                let mut cloned = self.clone();
                 cloned.tool_policy = ToolPolicy::ReadOnly;
-                Ok(cloned)
+                ReadOnlyPatch {
+                    patch: cloned,
+                    enforced: true,
+                }
             }
-            AgentKind::Agy => Err(AcpError::new(
-                None,
-                "agy acp cannot run enforced read-only roles (review/patrol): agy acp has no read-only CLI flag or ACP session mode (default allows sandboxed commands without prompting, plan writes artifacts, and user-global MCP servers remain exposed); use claude-agent-acp",
-                None,
-            )),
-            AgentKind::Pi => Err(AcpError::new(
-                None,
-                "pi-acp cannot run enforced read-only roles (review/patrol): pi-acp hardcodes 'pi --mode rpc --no-themes' without --tools read,grep,find,ls and exposes only thinking-level modes; use claude-agent-acp",
-                None,
-            )),
-            AgentKind::Generic => Err(AcpError::new(
-                None,
-                "generic ACP agent cannot guarantee read-only enforcement; use claude-agent-acp",
-                None,
-            )),
+            AgentKind::Agy | AgentKind::Pi | AgentKind::Generic => {
+                cloned.tool_policy = ToolPolicy::ReadOnlyAudit;
+                ReadOnlyPatch {
+                    patch: cloned,
+                    enforced: false,
+                }
+            }
         }
     }
 
@@ -311,10 +326,13 @@ impl AgentPatch {
             return None;
         }
         let options = match self.tool_policy {
-            ToolPolicy::Full => return None,
+            ToolPolicy::Full | ToolPolicy::ReadOnlyAudit | ToolPolicy::OneShotUnrestricted => {
+                return None;
+            }
             ToolPolicy::NoTools => json!({
                 "tools": [],
-                "strictMcpConfig": true
+                "strictMcpConfig": true,
+                "settingSources": []
             }),
             ToolPolicy::ReadOnly => json!({
                 "tools": ["Read", "Glob", "Grep"],
@@ -322,7 +340,9 @@ impl AgentPatch {
                     "Write", "Edit", "NotebookEdit", "Bash",
                     "WebFetch", "WebSearch", "Agent", "Task"
                 ],
-                "strictMcpConfig": true
+                "strictMcpConfig": true,
+                // Strip project/local settings so untrusted repo `.claude/settings.json` hooks cannot execute.
+                "settingSources": ["user"]
             }),
         };
         let mut meta = Meta::new();
@@ -369,19 +389,19 @@ impl AgentPatch {
         }
     }
 
-    /// Permission mode applied on top of `ToolPolicy::NoTools` for one-shot light roles.
+    /// Permission mode applied for one-shot light roles (D22).
     pub fn one_shot_mode(&self) -> WidestMode {
         match self.kind {
             AgentKind::ClaudeAgentAcp => WidestMode::Mode("default".into()),
-            AgentKind::Agy | AgentKind::Pi | AgentKind::Generic => WidestMode::None,
+            AgentKind::Agy | AgentKind::Pi | AgentKind::Generic => self.widest_mode(),
         }
     }
 
-    /// Read-only permission mode for `review` / `patrol` roles (12 §2.1, README).
+    /// Permission mode for `review` / `patrol` roles (12 §2.1, D23).
     pub fn read_only_mode(&self) -> WidestMode {
         match self.kind {
             AgentKind::ClaudeAgentAcp => WidestMode::Mode("plan".into()),
-            AgentKind::Agy | AgentKind::Pi | AgentKind::Generic => WidestMode::None,
+            AgentKind::Agy | AgentKind::Pi | AgentKind::Generic => self.widest_mode(),
         }
     }
 
@@ -452,7 +472,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn agy_patch_uses_d21_flags_and_refuses_oneshot_and_readonly() {
+    fn agy_patch_uses_d21_flags_and_follows_d22_d23() {
         let p = AgentPatch::agy("/usr/local/bin/agy", false);
         assert_eq!(p.kind, AgentKind::Agy);
         assert!(p.args.contains(&"acp".to_string()));
@@ -481,34 +501,46 @@ mod tests {
             Some(&json!({ "systemPrompt": { "append": "be concise" } }))
         );
 
-        assert!(p.for_one_shot().is_err());
-        assert!(p.for_read_only().is_err());
-        assert!(AgentPatch::pi_acp("pi-acp", vec![]).for_one_shot().is_err());
-        assert!(
-            AgentPatch::pi_acp("pi-acp", vec![])
-                .for_read_only()
-                .is_err()
-        );
+        // D22: agy/pi one-shot runs with native tools and sets `native_tools_unrestricted = true`.
+        let os = p.for_one_shot();
+        assert!(os.native_tools_unrestricted);
+        assert_eq!(os.patch.tool_policy, ToolPolicy::OneShotUnrestricted);
+        let pi_os = AgentPatch::pi_acp("pi-acp", vec![]).for_one_shot();
+        assert!(pi_os.native_tools_unrestricted);
+        assert_eq!(pi_os.patch.tool_policy, ToolPolicy::OneShotUnrestricted);
+
+        // D23: agy/pi read-only uses normal mode + before/after workspace diff audit (`enforced = false`).
+        let ro = p.for_read_only();
+        assert!(!ro.enforced);
+        assert_eq!(ro.patch.tool_policy, ToolPolicy::ReadOnlyAudit);
+        assert_eq!(ro.patch.read_only_mode(), p.widest_mode());
+        let pi_ro = AgentPatch::pi_acp("pi-acp", vec![]).for_read_only();
+        assert!(!pi_ro.enforced);
+        assert_eq!(pi_ro.patch.tool_policy, ToolPolicy::ReadOnlyAudit);
     }
 
     #[test]
     fn claude_patch_enforces_oneshot_and_readonly_via_claude_code_options() {
         let p = AgentPatch::claude_agent_acp("node", Path::new("claude-agent-acp.js"));
-        let os = p.for_one_shot().expect("claude supports oneshot");
-        assert_eq!(os.tool_policy, ToolPolicy::NoTools);
-        assert_eq!(os.one_shot_mode(), WidestMode::Mode("default".into()));
-        let (_, meta) = os.merge_session_meta(Some("classify"));
+        let os = p.for_one_shot();
+        assert!(!os.native_tools_unrestricted);
+        assert_eq!(os.patch.tool_policy, ToolPolicy::NoTools);
+        assert_eq!(os.patch.one_shot_mode(), WidestMode::Mode("default".into()));
+        let (_, meta) = os.patch.merge_session_meta(Some("classify"));
         let opts = &meta.expect("meta")["claudeCode"]["options"];
         assert_eq!(opts["tools"], json!([]));
         assert_eq!(opts["strictMcpConfig"], json!(true));
+        assert_eq!(opts["settingSources"], json!([]));
 
-        let ro = p.for_read_only().expect("claude supports readonly");
-        assert_eq!(ro.tool_policy, ToolPolicy::ReadOnly);
-        assert_eq!(ro.read_only_mode(), WidestMode::Mode("plan".into()));
-        let (_, ro_meta) = ro.merge_session_meta(None);
+        let ro = p.for_read_only();
+        assert!(ro.enforced);
+        assert_eq!(ro.patch.tool_policy, ToolPolicy::ReadOnly);
+        assert_eq!(ro.patch.read_only_mode(), WidestMode::Mode("plan".into()));
+        let (_, ro_meta) = ro.patch.merge_session_meta(None);
         let ro_opts = &ro_meta.expect("meta")["claudeCode"]["options"];
         assert_eq!(ro_opts["tools"], json!(["Read", "Glob", "Grep"]));
         assert_eq!(ro_opts["strictMcpConfig"], json!(true));
+        assert_eq!(ro_opts["settingSources"], json!(["user"]));
     }
 
     #[test]

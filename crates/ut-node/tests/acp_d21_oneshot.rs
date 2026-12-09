@@ -17,7 +17,7 @@ use ut_node::acp::session::{Lane, PermissionPolicy, SessionSpec, SharedPermissio
 use ut_node::oneshot::{DEFAULT_ONESHOT_TIMEOUT, run_oneshot};
 use ut_node::redact::Redactor;
 use ut_protocol::api::types::{AgentId, AgentSpec, BlobRef, RoleName};
-use ut_protocol::node::{AgentEvent, OneShot, SessionMode};
+use ut_protocol::node::{AgentEvent, CommandOutcome, OneShot, SessionMode};
 
 fn fake_with_kind(kind: AgentKind, script: Value) -> AgentPatch {
     match kind {
@@ -349,6 +349,7 @@ async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
     .await
     .unwrap();
     assert_eq!(res.call_id, "os-1");
+    assert!(!res.native_tools_unrestricted);
     assert_eq!(res.permission_attempts, 1);
     assert!(res.output.contains("silent_read:blocked"), "{}", res.output);
     assert!(
@@ -390,28 +391,37 @@ async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
     )
     .await
     .unwrap();
+    assert!(!res2.native_tools_unrestricted);
     let parsed: Value = serde_json::from_str(&res2.output).unwrap();
     assert_eq!(parsed["action"], json!("ignore"));
 
-    // 3. Agents without genuine tool-disabling (agy, pi, generic) are explicitly refused.
+    // 3. D22: agy / pi / generic one-shot is NOT refused; runs with native tools and reports
+    //    `native_tools_unrestricted = true` in both OneShotResult and CommandOutcome::OneShot.
     for kind in [AgentKind::Agy, AgentKind::Pi, AgentKind::Generic] {
-        let err = run_oneshot(
-            &fake_with_kind(kind, json!({"turns": [[{"chunk": "hi"}]]})),
+        let res_u = run_oneshot(
+            &fake_with_kind(kind, json!({"turns": [[{"chunk": "triaged"}]]})),
             &req,
             &[],
             DEFAULT_ONESHOT_TIMEOUT,
             &Redactor::new(),
         )
         .await
-        .expect_err("agent without tool-disabling must be refused");
+        .expect("D22: agy/pi/generic one-shot must succeed rather than refuse");
         assert!(
-            err.message.contains("one-shot"),
-            "unexpected refusal message for {kind:?}: {}",
-            err.message
+            res_u.native_tools_unrestricted,
+            "{kind:?} must report native_tools_unrestricted = true"
         );
+        assert_eq!(res_u.output, "triaged");
+        assert!(matches!(
+            res_u.into_outcome(),
+            CommandOutcome::OneShot {
+                native_tools_unrestricted: true,
+                ..
+            }
+        ));
     }
 
-    // 4. Mode-switch failure during one-shot setup must fail the call (never swallowed).
+    // 4. Mode-switch failure during enforced claude one-shot setup must fail the call (never swallowed).
     let fail_mode_err = run_oneshot(
         &fake_with_kind(
             AgentKind::ClaudeAgentAcp,
@@ -432,23 +442,39 @@ async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
 }
 
 #[tokio::test]
-async fn readonly_enforces_silent_tools_and_refuses_unsupported_agents() {
+async fn readonly_enforces_claude_and_runs_d23_normal_mode_for_agy_pi() {
     let dir = TempDir::new().unwrap();
     let file_in_repo = dir.path().join("README.md");
     let write_target = dir.path().join("evil.txt");
     std::fs::write(&file_in_repo, "repo-contents").unwrap();
 
-    // agy, pi, generic refused for read-only.
+    // D23: agy, pi, generic use normal mode + before/after workspace diff audit (`enforced = false`).
     for kind in [AgentKind::Agy, AgentKind::Pi, AgentKind::Generic] {
+        let prepared = fake_with_kind(kind, json!({"turns": [[{"chunk": "ok"}]]})).for_read_only();
         assert!(
-            fake_with_kind(kind, json!({"turns": [[]]}))
-                .for_read_only()
-                .is_err(),
-            "{kind:?} must be refused for read-only"
+            !prepared.enforced,
+            "{kind:?} read-only must be marked enforced=false (D23)"
         );
+        let mut lane = Lane::connect(prepared.patch, dir.path()).await.unwrap();
+        lane.new_session(&SessionSpec {
+            cwd: dir.path().to_path_buf(),
+            mcp_servers: vec![],
+            persona: None,
+        })
+        .await
+        .unwrap();
+        lane.apply_session_mode(SessionMode::ReadOnly)
+            .await
+            .expect("D23 normal-mode read-only must succeed for agy/pi/generic");
+        let out = lane
+            .prompt("patrol", PermissionPolicy::AutoAllowAlways)
+            .await;
+        assert!(out.error.is_none(), "{:?}", out.error);
+        assert_eq!(out.text, "ok");
+        lane.shutdown().await;
     }
 
-    // claude-agent-acp read-only allows silent_read and blocks silent_write without relying on request_permission.
+    // claude-agent-acp read-only enforces silent_read / blocks silent_write AND removes project/local settingSources.
     let script = json!({
         "turns": [[
             {"silent_read": file_in_repo.display().to_string()},
@@ -456,10 +482,9 @@ async fn readonly_enforces_silent_tools_and_refuses_unsupported_agents() {
             {"silent_write": {"path": write_target.display().to_string(), "content": "nope"}}
         ]]
     });
-    let ro_patch = fake_with_kind(AgentKind::ClaudeAgentAcp, script)
-        .for_read_only()
-        .expect("claude supports read-only");
-    let mut lane = Lane::connect(ro_patch, dir.path()).await.unwrap();
+    let ro_prepared = fake_with_kind(AgentKind::ClaudeAgentAcp, script).for_read_only();
+    assert!(ro_prepared.enforced);
+    let mut lane = Lane::connect(ro_prepared.patch, dir.path()).await.unwrap();
     lane.new_session(&SessionSpec {
         cwd: dir.path().to_path_buf(),
         mcp_servers: vec![],
@@ -467,6 +492,8 @@ async fn readonly_enforces_silent_tools_and_refuses_unsupported_agents() {
     })
     .await
     .unwrap();
+    let echo_opts = &lane.session_info["_meta"]["echo"]["meta"]["claudeCode"]["options"];
+    assert_eq!(echo_opts["settingSources"], json!(["user"]));
     lane.apply_session_mode(SessionMode::ReadOnly)
         .await
         .unwrap();
@@ -481,14 +508,13 @@ async fn readonly_enforces_silent_tools_and_refuses_unsupported_agents() {
     assert!(!write_target.exists());
     lane.shutdown().await;
 
-    // Mode-switch failure must NOT be swallowed for read-only sessions either.
+    // Mode-switch failure must NOT be swallowed for enforced read-only sessions either.
     let fail_ro = fake_with_kind(
         AgentKind::ClaudeAgentAcp,
         json!({"fail_set_mode": true, "turns": [[]]}),
     )
-    .for_read_only()
-    .unwrap();
-    let mut lane2 = Lane::connect(fail_ro, dir.path()).await.unwrap();
+    .for_read_only();
+    let mut lane2 = Lane::connect(fail_ro.patch, dir.path()).await.unwrap();
     lane2
         .new_session(&SessionSpec {
             cwd: dir.path().to_path_buf(),
@@ -568,5 +594,25 @@ async fn prompt_timeout_sends_session_cancel_and_send_steer_does_not_block() {
         "send_steer must not block for turn completion: {steer_latency:?}"
     );
     assert!(out2.text.contains("steer:FAST"), "{}", out2.text);
+
+    // A steer sent after turn end must return an error immediately and NEVER linger into the next turn.
+    let err = lane2
+        .handle()
+        .send_steer("LATE_STEER")
+        .await
+        .expect_err("send_steer between turns must fail");
+    assert!(
+        err.message.contains("turn ended"),
+        "unexpected error: {}",
+        err.message
+    );
+    let out3 = lane2
+        .prompt("clean turn", PermissionPolicy::AutoAllowAlways)
+        .await;
+    assert!(
+        !out3.text.contains("LATE_STEER"),
+        "stale steer leaked into next turn: {}",
+        out3.text
+    );
     lane2.shutdown().await;
 }

@@ -31,6 +31,8 @@
 | D19 | Mac 离线时 VPS 也接正常干活，agent 用 headless 模式，代码从仓库远端拉 | 代码平时及时推 git，问题不大 |
 | D20 | S1 不拆，一波做完；开发期间我日常主力用 Antigravity，给回归样例当参照（§9.1） | — |
 | D21 | 节点上的 agent 一律走最宽模式（agy turbo + `--dangerously-skip-permissions`、Claude `bypassPermissions`、Codex 跳过审批和沙箱），不因操作和权限来问我；施工期的 agent 也一样（§3.1） | 尽量不被操作和权限询问打断 |
+| D22 | 轻活（分拣、代拟、承诺检测、六爻日运解读等）默认用 Claude（如 Haiku），经 `claude-agent-acp` 的 `_meta.claudeCode.options` 真正关工具（`tools: []`、`strictMcpConfig: true`、`settingSources: []`）。owner 仍可在 `roles.yaml` 把轻活指给 agy / Gemini 或 pi：这类 agent 关不掉原生工具，就**带着工具跑，不拒绝**；角色表和界面要标出「此角色原生工具未关」（§2.3） | 被注入的消息诱导读本机文件的风险知情接受（同 D3），不为一刀切卡死轻活选型 |
+| D23 | agy 回来后用**正常模式**复核兜底期改动（`base..head`），提示词要求不改任何东西；节点在复核前后比对 HEAD 和工作区（含未跟踪文件），有改动就在结果卡上写明「复核期间改了这些文件」，不判失败、不自动回滚（§4.2） | 信任模型（同 D18）；不需要只读模式，靠前后比对托底 |
 
 **三条底线不动**（`CLAUDE.md`「底线」）：以我名义发给别人的消息一律过审批卡；密钥只写不读、不进 agent 上下文和环境变量；`self/`、出生信息、命盘只在我私聊和客户端整份给。§3 写怎么守。
 
@@ -74,8 +76,8 @@
 |---|---|---|---|
 | `main`（主对话、我开的线程） | agy | 全开，最宽模式（D21） | 席位见 §1 |
 | `fallback` | Claude Code（`claude-agent-acp`） | 同 `main` | §4.2 |
-| `review` | 和产出方不同的那家 | 只读 | 兜底后的复核、我点名的交叉审 |
-| `triage`、`draft`、`commit_check`、`lens_read`、`dream`、`title` | S1 期间实测后定（§2.3）；未定前用 pi + magpie 上的便宜模型※ | 关 | 每个角色可单独指定 `agent` + `model`；`lens_read`、`dream` 固定 `node: hub`（§3.1） |
+| `review` | 和产出方不同的那家 | Claude 强制只读；agy 正常模式 + 前后比对（D23） | 兜底后的复核、我点名的交叉审 |
+| `triage`、`draft`、`commit_check`、`lens_read`、`dream`、`title` | 默认 Claude（如 Haiku，经 `claude-agent-acp` 关工具）；可在 `roles.yaml` 改指 agy / Gemini / pi（D22） | Claude 关；agy / pi 原生工具未关（界面标出） | 每个角色可单独指定 `agent` + `model`；`lens_read`、`dream` 固定 `node: hub`（§3.1） |
 
 - 一条记录 = `{ agent, model?, node? }`（`node: hub` 表示只在主账号下跑）。字段 schema 和虚构样例在 S0 定稿。没有档位、没有端点、没有 Key 池（D5）。agent 的登录和额度都是它自己的。
 - 我在线程里可以当场换 agent，只对这条线程生效。
@@ -88,8 +90,9 @@
 - ACP 用官方 Rust SDK `agent-client-protocol`，锁精确版本（2026-12-08 是 5.7.0，两周 5 个版本，只含核心类型和 trait）；SDK 没有类型的方法（TS 版在用的 `session/resume`、`session/set_config_option`、`session/compact`、会话中再发 `session/prompt` 当插话）走原始 JSON-RPC。agy、`claude-agent-acp`、`pi-acp` 共用同一个适配，各家差异写成小的 per-agent 补丁。
 - `claude-agent-acp` 是 Node 包（内含 Claude Agent SDK），包版本和 Node 运行时都锁。它新会话默认 `auto`、不发权限请求（log.md 实测）；兜底席位用 `bypassPermissions`（P2 实测 0 次权限请求）。
 
-### 2.3 轻活选模型：init 时比一次（D15）
-- 候选：Gemini Hydrogen、Claude Haiku（`claude-haiku-5-5`）、magpie 上的 Qwen 等便宜开源模型；都经 agent 一次性调用（pi、`claude -p` 等），不在 UT 里直连 API。
+### 2.3 轻活选模型与工具隔离（D15、D22）
+- 默认用 Claude（如 Haiku），经 `claude-agent-acp` 的 `_meta.claudeCode.options` 真正关工具（`tools: []`、`strictMcpConfig: true`、`settingSources: []`）。owner 仍可在 `roles.yaml` 把轻活指给 agy / Gemini 或 pi：这类 agent 关不掉原生工具，就**带着工具跑，不拒绝**；「被注入的消息诱导它读本机文件」的风险 owner 知情接受（同 D3），角色表和界面标出「此角色原生工具未关」。
+- 候选：Gemini Hydrogen、Claude Haiku（`claude-haiku-5-5`）、magpie 上的 Qwen 等便宜开源模型；都经 agent 一次性调用（`claude-agent-acp`、agy、pi 等），不在 UT 里直连 API。
 - 时机：S1 开发期间先跑，不压到切换当天。样本从旧库只读抽 200 条※（只在本机，不进仓库），我标其中 50 条当金标；每个候选各跑一遍，Opus 和 Neon 各自盲评质量（按 §6 的验收口径：不夸大、不漏、不立闲聊），对照金标，记成本和时延。切换当天按定下的模型重分拣，只抽查。
 - 结果写进 `roles.yaml`，并存一份评测记录；两个裁判分歧大的样本出一张卡给我看。以后换模型可以重跑同一套样本。
 
@@ -140,10 +143,10 @@
 - 前三类同一会话里自动退避后继续（等于替我说「继续」）；同一错误指纹连续 N 次※（默认 5）才出卡。额度用完按订阅窗口到点续跑。登录失效、封号直接出卡并说清是哪家。
 - 自动重试计入用量，按指纹熔断。
 
-### 4.2 兜底和回来复核（D14）
+### 4.2 兜底和回来复核（D14、D23）
 - agy 走完 §4.1 仍不行（没容量持续超过 10 分钟※，或额度用完）：席位交给 `fallback`（Claude Code），交接点记下 commit（`base`），交接文本见 §1。
 - 「恢复」用探针判：每 5 分钟※起一个最小 agy 会话问一句，通了才算，不按时间猜。
-- 恢复后席位交回 agy，交接点记 `head`；自动开 `review` 任务，agy 只读复核 `base..head` 这一段，结论出一张卡（没问题 / 有问题及位置）。
+- 恢复后席位交回 agy，交接点记 `head`；自动开 `review` 任务：agy 用**正常模式**复核 `base..head`（D23），提示词要求不改任何东西；节点在复核前后比对 HEAD 和工作区（含未跟踪文件），有改动就在复核卡上写明「复核期间改了这些文件」，不判失败、不自动回滚，结论照常出卡（没问题 / 有问题及位置）。
 - 兜底期间已推送或已合并的改动，复核只出结论，不自动回滚。
 - 复核途中 agy 又没容量：复核暂停等它，不再触发兜底，避免来回倒。
 - 界面一直标出「这段是谁干的」（`base..head` 与执行 agent 记进任务记录）。

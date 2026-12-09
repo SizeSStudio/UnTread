@@ -1,8 +1,11 @@
-//! One-shot light role calls (12 §2.3, §3.1).
+//! One-shot light role calls (12 §2.3, §3.1, D22).
 //!
 //! Light roles (`triage`, `draft`, `commit_check`, `lens_read`, `dream`, `title`) run one prompt
-//! against a single agent with native tools disabled, `cwd` set to an empty temporary directory,
-//! zero MCP servers, and only the explicitly supplied data blobs.
+//! against a single agent in an empty temporary directory with zero MCP servers and only the
+//! explicitly supplied data blobs.
+//! - `claude-agent-acp` (default): genuinely disables native tools, MCP, and `settingSources: []`.
+//! - `agy` / `pi` / `generic` (D22): cannot disable native tools over ACP, so they run with native
+//!   tools active (not refused), emit a structured audit line, and set `native_tools_unrestricted = true`.
 
 use std::time::Duration;
 
@@ -26,6 +29,8 @@ pub struct OneShotResult {
     pub output: String,
     pub cost_usd: Option<f64>,
     pub permission_attempts: usize,
+    /// D22: `true` when the agent ran with native tools enabled (`agy` / `pi` / `generic`).
+    pub native_tools_unrestricted: bool,
 }
 
 impl OneShotResult {
@@ -34,14 +39,17 @@ impl OneShotResult {
             call_id: self.call_id,
             output: self.output,
             cost_usd: self.cost_usd,
+            native_tools_unrestricted: self.native_tools_unrestricted,
         }
     }
 }
 
-/// Run a single light-role call with native tools disabled and an empty temporary `cwd`.
+/// Run a single light-role call in an empty temporary `cwd` with zero MCP servers (D22).
 ///
-/// Agents that cannot genuinely disable native tools and user-global MCP servers (e.g. `agy`,
-/// `pi-acp`, `generic`) are refused before spawning. Mode-switch failures are fatal.
+/// - `claude-agent-acp`: genuinely disables native tools (`tools: []`, `strictMcpConfig: true`,
+///   `settingSources: []`, `mode=default`, `PermissionPolicy::Reject`); mode-switch failure is fatal.
+/// - `agy` / `pi` / `generic`: runs with native tools active per D22, emits an audit log line,
+///   and returns `native_tools_unrestricted = true`.
 pub async fn run_oneshot(
     patch: &AgentPatch,
     req: &OneShot,
@@ -49,9 +57,11 @@ pub async fn run_oneshot(
     timeout: Duration,
     redactor: &Redactor,
 ) -> Result<OneShotResult, AcpError> {
-    let oneshot_patch = patch.for_one_shot()?;
+    let prepared = patch.for_one_shot();
+    let unrestricted = prepared.native_tools_unrestricted;
+    let oneshot_patch = prepared.patch;
     let mode_spec = oneshot_patch.one_shot_mode();
-    if mode_spec == WidestMode::None {
+    if !unrestricted && mode_spec == WidestMode::None {
         return Err(AcpError::new(
             None,
             format!(
@@ -62,12 +72,26 @@ pub async fn run_oneshot(
         ));
     }
 
+    if unrestricted {
+        tracing::info!(
+            target: "ut_node::audit",
+            agent = oneshot_patch.kind.canonical_id(),
+            role = ?req.role,
+            call_id = %req.call_id,
+            native_tools_unrestricted = true,
+            "audit=oneshot_unrestricted_tools agent={} role={:?} call_id={} native_tools_unrestricted=true",
+            oneshot_patch.kind.canonical_id(),
+            req.role,
+            req.call_id
+        );
+    }
+
     let empty_dir = TempDir::new()
         .map_err(|e| AcpError::transport(format!("create empty oneshot dir: {e}")))?;
 
     let mut lane = Lane::connect(oneshot_patch, empty_dir.path()).await?;
 
-    let persona = build_oneshot_persona(req.output_schema.as_ref());
+    let persona = build_oneshot_persona(req.output_schema.as_ref(), unrestricted);
     let spec = SessionSpec {
         cwd: empty_dir.path().to_path_buf(),
         // Light roles never receive MCP tools (README「ut-project.yaml 要点」).
@@ -76,7 +100,11 @@ pub async fn run_oneshot(
     };
     let setup = async {
         lane.new_session(&spec).await?;
-        lane.apply_mode_spec(&mode_spec).await?;
+        if !unrestricted {
+            lane.apply_mode_spec(&mode_spec).await?;
+        } else if mode_spec != WidestMode::None {
+            let _ = lane.apply_mode_spec(&mode_spec).await;
+        }
         if let Some(model) = req.agent.model.as_deref() {
             lane.apply_model(Some(model)).await?;
         }
@@ -90,7 +118,11 @@ pub async fn run_oneshot(
     }
 
     let full_prompt = assemble_oneshot_prompt(&req.prompt, data_blobs, req.output_schema.as_ref());
-    let policy = SharedPermissionPolicy::new(PermissionPolicy::Reject);
+    let policy = SharedPermissionPolicy::new(if unrestricted {
+        PermissionPolicy::AutoAllowAlways
+    } else {
+        PermissionPolicy::Reject
+    });
     let outcome = lane
         .prompt_streamed(
             vec![agent_client_protocol::v1::schema::ContentBlock::Text(
@@ -129,15 +161,24 @@ pub async fn run_oneshot(
         output,
         cost_usd,
         permission_attempts: outcome.permissions.len(),
+        native_tools_unrestricted: unrestricted,
     })
 }
 
-fn build_oneshot_persona(output_schema: Option<&Value>) -> String {
-    let mut s = String::from(
-        "You are running a one-shot UnTread light task. \
-         Native tools, shell execution, filesystem reads/writes, and network fetches are DISABLED. \
-         Answer strictly using the data provided in the user prompt.",
-    );
+fn build_oneshot_persona(output_schema: Option<&Value>, unrestricted: bool) -> String {
+    let mut s = if unrestricted {
+        String::from(
+            "You are running a one-shot UnTread light task. \
+             Do NOT invoke tools, read local files, run shell commands, or fetch network URLs. \
+             Answer strictly using the data provided in the user prompt.",
+        )
+    } else {
+        String::from(
+            "You are running a one-shot UnTread light task. \
+             Native tools, shell execution, filesystem reads/writes, and network fetches are DISABLED. \
+             Answer strictly using the data provided in the user prompt.",
+        )
+    };
     if output_schema.is_some() {
         s.push_str(
             " Return ONLY valid JSON matching the requested JSON Schema with no extra prose.",

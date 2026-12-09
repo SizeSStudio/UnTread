@@ -2119,6 +2119,11 @@
                 "null"
               ]
             },
+            "native_tools_unrestricted": {
+              "default": false,
+              "description": "D22: true when the selected agent cannot disable native tools (e.g. `agy`, `pi`).",
+              "type": "boolean"
+            },
             "output": {
               "type": "string"
             },

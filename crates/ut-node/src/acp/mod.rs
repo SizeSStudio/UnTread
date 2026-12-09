@@ -353,9 +353,13 @@ impl AcpConn {
             .await
             .is_err()
         {
-            kill_group(self.pid, "-KILL");
             let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
         }
+        // Always send -KILL to the entire process group even if the leader exited first,
+        // so helper grandchildren cannot survive as orphans.
+        kill_group(self.pid, "-KILL");
+        self.pid = None;
     }
 }
 

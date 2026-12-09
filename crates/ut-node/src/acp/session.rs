@@ -9,8 +9,8 @@ use agent_client_protocol::v1::schema::{
     InitializeRequest, LoadSessionRequest, McpServer, NewSessionRequest, PromptRequest,
     ResumeSessionRequest, SetSessionConfigOptionRequest, SetSessionModeRequest, TextContent,
 };
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -190,9 +190,9 @@ pub struct Lane {
     pub context_size: Option<u64>,
     /// Slash commands from the latest `available_commands_update`.
     pub commands: Vec<String>,
-    steer_tx: mpsc::UnboundedSender<SteerRequest>,
-    steer_rx: mpsc::UnboundedReceiver<SteerRequest>,
-    running: Arc<AtomicBool>,
+    /// Active turn steer channel: `Some(tx)` only while a turn is running. Checking and enqueueing
+    /// under this mutex guarantees a steer racing turn-end never lingers into the next turn.
+    active_steer_tx: Arc<StdMutex<Option<mpsc::UnboundedSender<SteerRequest>>>>,
 }
 
 /// Cloneable steer/cancel side of a lane, usable while `Lane::prompt` holds the lane.
@@ -200,26 +200,36 @@ pub struct Lane {
 pub struct LaneHandle {
     conn: ConnHandle,
     session_id: String,
-    steer_tx: mpsc::UnboundedSender<SteerRequest>,
-    running: Arc<AtomicBool>,
+    active_steer_tx: Arc<StdMutex<Option<mpsc::UnboundedSender<SteerRequest>>>>,
 }
 
 impl LaneHandle {
+    fn enqueue_steer(&self, req: SteerRequest) -> Result<(), AcpError> {
+        let guard = self
+            .active_steer_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let Some(tx) = guard.as_ref() else {
+            return Err(AcpError::new(
+                None,
+                "turn ended before the steer was sent",
+                None,
+            ));
+        };
+        tx.send(req)
+            .map_err(|_| AcpError::new(None, "turn ended before the steer was sent", None))
+    }
+
     /// Steer the running turn and wait for the steer `session/prompt` response.
     /// Note: on `agy`, the steer request carries the remainder of the turn and only resolves at turn
     /// end; event-loop callers that must not block should use [`Self::send_steer`] instead.
     pub async fn steer(&self, text: &str) -> Result<Value, AcpError> {
-        if !self.running.load(Ordering::SeqCst) {
-            return Err(AcpError::new(None, "no turn running", None));
-        }
         let (tx, rx) = oneshot::channel();
-        self.steer_tx
-            .send(SteerRequest {
-                text: text.to_string(),
-                dispatched: None,
-                reply: Some(tx),
-            })
-            .map_err(|_| AcpError::transport("lane gone"))?;
+        self.enqueue_steer(SteerRequest {
+            text: text.to_string(),
+            dispatched: None,
+            reply: Some(tx),
+        })?;
         rx.await.unwrap_or_else(|_| {
             Err(AcpError::new(
                 None,
@@ -232,17 +242,12 @@ impl LaneHandle {
     /// Dispatch a mid-turn steer and confirm as soon as it is accepted into the active turn,
     /// without waiting for the steer `session/prompt` response (which on agy waits for turn end).
     pub async fn send_steer(&self, text: &str) -> Result<(), AcpError> {
-        if !self.running.load(Ordering::SeqCst) {
-            return Err(AcpError::new(None, "no turn running", None));
-        }
         let (tx, rx) = oneshot::channel();
-        self.steer_tx
-            .send(SteerRequest {
-                text: text.to_string(),
-                dispatched: Some(tx),
-                reply: None,
-            })
-            .map_err(|_| AcpError::transport("lane gone"))?;
+        self.enqueue_steer(SteerRequest {
+            text: text.to_string(),
+            dispatched: Some(tx),
+            reply: None,
+        })?;
         rx.await.unwrap_or_else(|_| {
             Err(AcpError::new(
                 None,
@@ -288,7 +293,6 @@ impl Lane {
             }
         };
         let caps = SessionCaps::from_initialize(&init);
-        let (steer_tx, steer_rx) = mpsc::unbounded_channel();
         Ok(Self {
             conn,
             inbound,
@@ -302,9 +306,7 @@ impl Lane {
             context_used: None,
             context_size: None,
             commands: vec![],
-            steer_tx,
-            steer_rx,
-            running: Arc::new(AtomicBool::new(false)),
+            active_steer_tx: Arc::new(StdMutex::new(None)),
         })
     }
 
@@ -312,8 +314,7 @@ impl Lane {
         LaneHandle {
             conn: self.conn.handle(),
             session_id: self.session_id.clone(),
-            steer_tx: self.steer_tx.clone(),
-            running: self.running.clone(),
+            active_steer_tx: self.active_steer_tx.clone(),
         }
     }
 
@@ -415,13 +416,31 @@ impl Lane {
 
     /// Apply a protocol [`SessionMode`] (`Widest` or `ReadOnly`) using this agent's patch.
     ///
-    /// For `SessionMode::ReadOnly`, the patch must have been prepared via `AgentPatch::for_read_only()`
-    /// and must expose a concrete read-only mode; agents without enforced read-only support fail here.
+    /// For `SessionMode::ReadOnly`, the patch must have been prepared via `AgentPatch::for_read_only()`:
+    /// - `ToolPolicy::ReadOnly` (`claude-agent-acp`): enforces a concrete read-only mode (`plan`) and
+    ///   fails loudly on mode-switch error.
+    /// - `ToolPolicy::ReadOnlyAudit` (`agy` / `pi` / `generic`, D23): runs in normal widest mode with
+    ///   before/after workspace diff auditing.
     pub async fn apply_session_mode(&mut self, mode: SessionMode) -> Result<WidestMode, AcpError> {
         let spec = match mode {
             SessionMode::Widest => self.patch.widest_mode(),
-            SessionMode::ReadOnly => {
-                if self.patch.tool_policy != ToolPolicy::ReadOnly {
+            SessionMode::ReadOnly => match self.patch.tool_policy {
+                ToolPolicy::ReadOnly => {
+                    let ro = self.patch.read_only_mode();
+                    if ro == WidestMode::None {
+                        return Err(AcpError::new(
+                            None,
+                            format!(
+                                "agent {} does not support an enforced read-only mode",
+                                self.patch.kind.canonical_id()
+                            ),
+                            None,
+                        ));
+                    }
+                    ro
+                }
+                ToolPolicy::ReadOnlyAudit => self.patch.read_only_mode(),
+                _ => {
                     return Err(AcpError::new(
                         None,
                         format!(
@@ -431,19 +450,7 @@ impl Lane {
                         None,
                     ));
                 }
-                let ro = self.patch.read_only_mode();
-                if ro == WidestMode::None {
-                    return Err(AcpError::new(
-                        None,
-                        format!(
-                            "agent {} does not support an enforced read-only mode",
-                            self.patch.kind.canonical_id()
-                        ),
-                        None,
-                    ));
-                }
-                ro
-            }
+            },
         };
         self.apply_mode_spec(&spec).await?;
         Ok(spec)
@@ -583,7 +590,13 @@ impl Lane {
                 .await
         };
         tokio::pin!(fut);
-        self.running.store(true, Ordering::SeqCst);
+        // Per-turn steer channel installed under the mutex so steers racing turn-end never leak
+        // into a subsequent turn.
+        let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<SteerRequest>();
+        *self
+            .active_steer_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(steer_tx);
         // Every prompt request of this turn (the original and any steers) must resolve before the turn is over.
         let mut steers: JoinSet<(usize, Result<Value, AcpError>, Option<SteerReply>)> =
             JoinSet::new();
@@ -605,7 +618,7 @@ impl Lane {
                     }
                     main = Some(r);
                 }
-                Some(sreq) = self.steer_rx.recv() => {
+                Some(sreq) = steer_rx.recv() => {
                     let idx = out.steers.len();
                     out.steers.push(SteerRecord { text: sreq.text.clone(), sent: started.elapsed(), answered: None, stop_reason: None });
                     let h = handle.clone();
@@ -654,9 +667,13 @@ impl Lane {
                 },
             }
         }
-        self.running.store(false, Ordering::SeqCst);
-        // Steers that raced the end of the turn go back to the caller to queue.
-        while let Ok(sreq) = self.steer_rx.try_recv() {
+        // Detach this turn's steer sender atomically before draining, so any concurrent `send_steer`
+        // either landed in this `steer_rx` (rejected below) or immediately sees `None`.
+        *self
+            .active_steer_tx
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = None;
+        while let Ok(sreq) = steer_rx.try_recv() {
             if let Some(ack) = sreq.dispatched {
                 let _ = ack.send(Err(AcpError::new(
                     None,
