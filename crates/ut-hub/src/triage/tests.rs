@@ -2013,3 +2013,293 @@ async fn digest_only_counts_triaged_messages_and_notes_pending_count_f4() {
         d2.text
     );
 }
+
+/// Regression (round-2 M3):
+/// 1. Non-question `watch` items settle when the owner acknowledges them (`"收到"` / `"收到，辛苦"`),
+///    while explicit postponements (`"收到，明天看"`) and question `watch` items still stay `open`.
+/// 2. `write_results` records `reviewed_ref` for an open `watch` item whose deferral reply was
+///    already in the same batch, so the next pass does not invoke the model again for nothing.
+/// 3. A substantive owner answer followed by a short `"收到"` before the next triage pass is not
+///    masked by the trailing `"收到"`.
+#[tokio::test]
+async fn m3_watch_review_settles_ack_records_in_batch_ref_and_keeps_substantive_reply() {
+    // Part 1: non-question watch settles on "收到，辛苦", stays open on "收到，明天看";
+    // question watch stays open on plain "收到".
+    let r = rig().await;
+    r.send(
+        "om_fake_m3_info",
+        GROUP,
+        ALEX,
+        T0,
+        "@本人 今天 18:00 已完成发版",
+        Rel {
+            mentions: vec![(OWNER, "本人")],
+            ..Rel::default()
+        },
+    )
+    .await;
+    r.send(
+        "om_fake_m3_info2",
+        GROUP,
+        BAILEY,
+        T0 + 500,
+        "@本人 本周发布清单已同步",
+        Rel {
+            mentions: vec![(OWNER, "本人")],
+            ..Rel::default()
+        },
+    )
+    .await;
+    r.send(
+        "om_fake_m3_q",
+        GROUP,
+        ALEX,
+        T0 + 1_000,
+        "@本人 方案确认一下？",
+        Rel {
+            mentions: vec![(OWNER, "本人")],
+            ..Rel::default()
+        },
+    )
+    .await;
+    // Model returns fyi for the two notifications (upgraded to watch by `propose`) and skips the
+    // question (floored to watch by `needs_floor`).
+    let pass1 = json!({ "events": [
+        { "msgs": [0], "kind": "info", "level": "fyi", "summary": "Alex 同步已完成发版" },
+        { "msgs": [1], "kind": "progress", "level": "fyi", "summary": "Bailey 同步发布清单" }
+    ]});
+    let triage_with_owner = |store: Store, agent: Arc<dyn TriageAgent>| {
+        Triage::new(
+            store,
+            agent,
+            RolesHandle::fixed(RoleTable::defaults()),
+            TriageConfig {
+                owner_ref: Some(OWNER.into()),
+                ..TriageConfig::default()
+            },
+        )
+    };
+    let rep1 = triage_with_owner(r.store.clone(), Scripted::fixed(pass1))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep1.events_open, 3);
+    assert!(r.events().iter().all(|e| e.1 == "watch" && e.3 == "open"));
+
+    r.reply(
+        "om_fake_m3_ack",
+        GROUP,
+        OWNER,
+        T0 + 2_000,
+        "收到，辛苦",
+        "om_fake_m3_info",
+    )
+    .await;
+    r.reply(
+        "om_fake_m3_postpone",
+        GROUP,
+        OWNER,
+        T0 + 2_500,
+        "收到，明天看",
+        "om_fake_m3_info2",
+    )
+    .await;
+    r.reply(
+        "om_fake_m3_q_ack",
+        GROUP,
+        OWNER,
+        T0 + 3_000,
+        "收到",
+        "om_fake_m3_q",
+    )
+    .await;
+
+    let rep2 = r
+        .triage(settling(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep2.reviewed, 3);
+    assert_eq!(rep2.events_done, 1);
+    assert_eq!(
+        r.states(),
+        ["done", "open", "open"],
+        "only the acknowledged non-question watch should settle; postponement and question stay open"
+    );
+
+    // Part 2: same-batch deferral on an open `watch` writes `reviewed_ref` so next pass makes 0 calls.
+    let r2 = rig().await;
+    r2.send(
+        "om_fake_m3_b1",
+        GROUP,
+        ALEX,
+        T0,
+        "@本人 方案确认一下？",
+        Rel {
+            mentions: vec![(OWNER, "本人")],
+            ..Rel::default()
+        },
+    )
+    .await;
+    r2.reply(
+        "om_fake_m3_b1_def",
+        GROUP,
+        OWNER,
+        T0 + 1_000,
+        "稍后看",
+        "om_fake_m3_b1",
+    )
+    .await;
+    let agent2 = Scripted::fixed(json!({ "events": [] }));
+    let rep_b1 = triage_with_owner(r2.store.clone(), agent2.clone())
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep_b1.events_open, 1);
+    assert_eq!(agent2.prompts.lock().unwrap().len(), 1);
+    let reviewed_ref: Option<String> = r2
+        .store
+        .read_blocking(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT reviewed_ref FROM events LIMIT 1",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(reviewed_ref.as_deref(), Some("om_fake_m3_b1_def"));
+
+    let rep_b2 = r2.triage(agent2.clone()).run_once().await.unwrap();
+    assert_eq!(rep_b2.reviewed, 0);
+    assert_eq!(
+        agent2.prompts.lock().unwrap().len(),
+        1,
+        "next pass must not re-call the model for an already-seen in-batch deferral"
+    );
+
+    // Part 3: substantive reply followed by a short "收到，我盯一下" before the next pass settles.
+    let r3 = rig().await;
+    r3.say("om_fake_m3_d", GROUP, ALEX, T0, "合同今天能签吗？")
+        .await;
+    r3.triage(Scripted::fixed(json!({ "events": [
+        { "msgs": [0], "kind": "decision", "level": "decide", "summary": "Alex 问合同今天能不能签" }
+    ]})))
+    .run_once()
+    .await
+    .unwrap();
+    r3.reply(
+        "om_fake_m3_d_real",
+        GROUP,
+        OWNER,
+        T0 + 1_000,
+        "确认，今天签",
+        "om_fake_m3_d",
+    )
+    .await;
+    r3.reply(
+        "om_fake_m3_d_tail",
+        GROUP,
+        OWNER,
+        T0 + 2_000,
+        "收到，我盯一下",
+        "om_fake_m3_d",
+    )
+    .await;
+    let agent3 = settling(json!({ "events": [] }));
+    let rep3 = r3.triage(agent3.clone()).run_once().await.unwrap();
+    assert_eq!(rep3.reviewed, 1);
+    assert_eq!(rep3.events_done, 1);
+    assert_eq!(r3.states(), ["done"]);
+    let p3 = agent3.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        p3.contains("确认，今天签"),
+        "substantive reply must reach the prompt even when followed by a short deferral: {p3}"
+    );
+}
+
+/// Regression (round-2 L3): unrelated `p2p` chatter (new turn after review, or past the 24h soft
+/// review window) must not keep re-triggering reviews of an old open `watch` event, while a direct
+/// quote-reply (`parent_ref`) still triggers review and settles it.
+#[tokio::test]
+async fn l3_unrelated_p2p_chatter_does_not_retrigger_old_watch_review() {
+    let r = rig().await;
+    r.say("om_fake_l3_q", DM, BAILEY, T0, "明天的排期帮我确认一下？")
+        .await;
+    let rep1 = r
+        .triage(Scripted::fixed(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep1.events_open, 1);
+    assert_eq!(r.events()[0].1, "watch");
+
+    // First owner deferral in DM is reviewed once and kept open.
+    r.say("om_fake_l3_def", DM, OWNER, T0 + 60_000, "明天看")
+        .await;
+    let rep2 = r
+        .triage(Scripted::fixed(json!({ "events": [], "settled": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep2.reviewed, 1);
+    assert_eq!(r.states(), ["open"]);
+
+    // Same day: Bailey starts unrelated chatter and owner answers -> must NOT re-review old watch.
+    r.say(
+        "om_fake_l3_chat1",
+        DM,
+        BAILEY,
+        T0 + 2 * 3_600_000,
+        "中午吃啥",
+    )
+    .await;
+    r.say(
+        "om_fake_l3_chat2",
+        DM,
+        OWNER,
+        T0 + 2 * 3_600_000 + 60_000,
+        "拉面",
+    )
+    .await;
+    let rep3 = r
+        .triage(Scripted::fixed(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(
+        rep3.reviewed, 0,
+        "unrelated p2p chatter after a new turn must not re-trigger review of old watch"
+    );
+
+    // 48h later (outside 24h soft window): bare DM message from owner must NOT re-trigger review.
+    r.say("om_fake_l3_late", DM, OWNER, T0 + 48 * 3_600_000, "早安")
+        .await;
+    let rep4 = r
+        .triage(Scripted::fixed(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(
+        rep4.reviewed, 0,
+        "soft p2p message past 24h window must not re-trigger review"
+    );
+
+    // Direct quote-reply (`parent_ref`) still triggers review even 48h later and settles it.
+    r.reply(
+        "om_fake_l3_direct",
+        DM,
+        OWNER,
+        T0 + 48 * 3_600_000 + 60_000,
+        "排期确认按原计划",
+        "om_fake_l3_q",
+    )
+    .await;
+    let rep5 = r
+        .triage(settling(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep5.reviewed, 1);
+    assert_eq!(rep5.events_done, 1);
+    assert_eq!(r.states(), ["done"]);
+}

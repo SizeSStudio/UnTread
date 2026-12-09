@@ -77,8 +77,8 @@ pub fn validate_project(f: &ProjectFile) -> Result<Option<PatrolCadence>, Config
             SourceSpec::Gitlab {
                 id, host, project, ..
             } => {
-                if !project.contains('/') {
-                    issues.push(format!("source `{id}`: project must be `group/name`"));
+                if let Err(e) = crate::mcp::normalize_gitlab_project(project) {
+                    issues.push(format!("source `{id}`: {e}"));
                 }
                 if let Some(h) = host
                     && let Err(e) = crate::mcp::normalize_gitlab_host(Some(h))
@@ -483,6 +483,33 @@ outbound:
             assert!(
                 parse_project(&y).is_err(),
                 "expected invalid host error for `{bad}`"
+            );
+        }
+        for good_proj in ["team/app", "team/sub/app", "/team/app/"] {
+            let y = format!(
+                "version: 1\nname: x\nsources:\n  - {{ kind: gitlab, id: gl, project: \"{good_proj}\" }}\n"
+            );
+            assert!(
+                parse_project(&y).is_ok(),
+                "expected ok for project `{good_proj}`"
+            );
+        }
+        for bad_proj in [
+            "app",
+            "team/",
+            "/team",
+            "team//app",
+            "team/app?x=1",
+            "team/app#frag",
+            "team/../app",
+            "team/app extra",
+        ] {
+            let y = format!(
+                "version: 1\nname: x\nsources:\n  - {{ kind: gitlab, id: gl, project: \"{bad_proj}\" }}\n"
+            );
+            assert!(
+                parse_project(&y).is_err(),
+                "expected invalid project error for `{bad_proj}`"
             );
         }
     }

@@ -394,9 +394,9 @@ fn looks_like_question(text: &str) -> bool {
     text.contains('?') || text.contains('？') || t.ends_with('吗') || t.ends_with('呢')
 }
 
-/// Owner words that put a matter off rather than settle it (fallback only: the model judges first).
-const DEFERRALS: &[&str] = &[
-    "收到",
+/// Explicit postponement phrases that put a matter off to later (excluding plain acknowledgement
+/// like `"收到"`, which settles a non-question `watch` notification when the model agrees).
+const POSTPONEMENTS: &[&str] = &[
     "稍后",
     "晚点",
     "回头",
@@ -414,17 +414,31 @@ const DEFERRALS: &[&str] = &[
     "一会",
 ];
 
-/// Reads as a deferral: short, and made of a deferral phrase. Unknown text (`None`) counts as one, so a
-/// reply the code cannot see keeps the event open.
+/// Reads as a deferral for a question/decision: short, and made of `"收到"` or a postponement
+/// phrase. Unknown text (`None`) counts as one, so a reply the code cannot see keeps the event open.
 pub fn looks_deferral(text: Option<&str>) -> bool {
     let Some(t) = text else {
         return true;
     };
     let t = t.trim().to_lowercase();
-    t.chars().count() <= 20 && DEFERRALS.iter().any(|d| t.contains(d))
+    t.chars().count() <= 20 && (t.contains("收到") || POSTPONEMENTS.iter().any(|d| t.contains(d)))
+}
+
+/// Reads as an explicit postponement (not a plain `"收到"` acknowledgement).
+fn looks_postponement(text: Option<&str>) -> bool {
+    let Some(t) = text else {
+        return true;
+    };
+    let t = t.trim().to_lowercase();
+    t.chars().count() <= 20 && POSTPONEMENTS.iter().any(|d| t.contains(d))
 }
 
 const NEEDS_ANSWER: &[&str] = &["reply", "decide"];
+const NEEDS_REVIEW: &[&str] = &["watch", "reply", "decide"];
+/// Soft-matched (non-`parent_ref`) replies older than this after the event's last message stop
+/// re-triggering model reviews, so unrelated p2p / topic chatter does not keep dragging old open
+/// events into every prompt; direct quote-replies (`parent_ref`) always trigger review.
+const SOFT_REVIEW_WINDOW_MS: i64 = 24 * 3600 * 1000;
 
 /// Must not be lost to a model that skipped it: @ the owner, or a question in a one-to-one chat.
 fn needs_floor(m: &BatchMessage) -> bool {
@@ -475,11 +489,29 @@ pub fn propose(
                 false
             } else {
                 let msgs: Vec<&ChatMsg> = e.msgs.iter().map(|i| &batch[*i].msg).collect();
-                event_answered(&msgs, chat)
+                let watch_non_question = e.level == "watch"
+                    && e.kind != "decision"
+                    && !e.msgs.iter().any(|i| looks_like_question(&batch[*i].text));
+                if watch_non_question {
+                    event_acknowledged(&msgs, chat)
+                } else {
+                    event_answered(&msgs, chat)
+                }
             };
             (e, answered)
         })
         .collect())
+}
+
+/// Non-question `watch` equivalent of [`event_answered`]: a plain acknowledgement like `"收到"`
+/// settles a notification, while explicit postponements (`"稍后"`, `"明天"`, …) still keep it open.
+fn event_acknowledged(event: &[&ChatMsg], chat: &[ChatMsg]) -> bool {
+    let Some(last) = event.iter().map(|m| m.ts).max() else {
+        return false;
+    };
+    chat.iter()
+        .filter(|o| o.from_owner && o.ts > last && !looks_postponement(Some(&o.text)))
+        .any(|o| event.iter().any(|x| answered_by(o, x, chat)))
 }
 
 /// The latest owner message that answers the event ([`event_answered`]'s witness).
@@ -503,7 +535,8 @@ pub fn give_up_event(i: usize, m: &BatchMessage) -> ProposedEvent {
     }
 }
 
-/// An earlier `reply` / `decide` event the owner has since answered: shown to the model to judge.
+/// An earlier `watch` / `reply` / `decide` event the owner has since answered: shown to the model
+/// to judge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Review {
     pub event_id: i64,
@@ -511,8 +544,16 @@ pub struct Review {
     pub asker: String,
     pub summary: String,
     pub reply_ref: String,
-    /// Ids masked.
+    /// Ids masked. When several unreviewed owner replies landed before this pass, they are joined
+    /// so a trailing short `"收到"` never hides a preceding substantive answer.
     pub reply_text: String,
+    /// Whether this event owes an actual answer/decision (`reply` / `decide`, or a question /
+    /// decision `watch`). Non-question `watch` items only guard against explicit postponements.
+    pub needs_answer: bool,
+    /// True if at least one unreviewed owner reply in this turn is not a deferral (`!looks_deferral`).
+    pub has_substantive_reply: bool,
+    /// True if at least one unreviewed owner reply in this turn is not an explicit postponement.
+    pub has_non_postponement_reply: bool,
 }
 
 /// Which「已有事项」the model says are settled (`"settled": ["E0", …]`, numbers accepted).
@@ -780,15 +821,47 @@ pub fn close_answered(tx: &WriteTx<'_>) -> Result<usize, TriageError> {
     Ok(closed)
 }
 
-/// `(id, msg_ids_json, summary, chat_ref, actor_ref, reviewed_ref)` of an open reply / decide event.
+/// `(id, msg_ids_json, kind, level, summary, chat_ref, actor_ref, reviewed_ref)` of an open
+/// reviewable event.
 type OpenReplyEvent = (
     i64,
+    String,
+    String,
     String,
     String,
     Option<String>,
     Option<String>,
     Option<String>,
 );
+
+fn is_direct_reply(o: &ChatMsg, event: &[&ChatMsg]) -> bool {
+    event
+        .iter()
+        .any(|x| o.parent_ref.as_deref() == Some(x.msg_ref.as_str()))
+}
+
+fn soft_review_eligible(
+    o: &ChatMsg,
+    event: &[&ChatMsg],
+    last_event_ts: i64,
+    other_spoke_after_review: bool,
+) -> bool {
+    if o.ts.saturating_sub(last_event_ts) > SOFT_REVIEW_WINDOW_MS {
+        return false;
+    }
+    if !other_spoke_after_review {
+        return true;
+    }
+    // After an earlier review AND another turn from the other party, bare p2p adjacency belongs to
+    // the new chatter, not the old open event; require an explicit thread/chain/@ link or a direct
+    // reply (handled before this function).
+    event.iter().any(|x| {
+        let same_chain = o.root_ref.as_deref() == Some(x.msg_ref.as_str())
+            || (x.root_ref.is_some() && o.root_ref == x.root_ref);
+        let same_topic = x.thread_ref.is_some() && o.thread_ref == x.thread_ref;
+        same_chain || same_topic || o.mentions.contains(&x.sender_ref)
+    })
+}
 
 /// Open `watch` / `reply` / `decide` events with an owner reply the model has not judged yet,
 /// excluding any `(event_id, reply_ref)` isolated for repeatedly producing bad output (F1).
@@ -798,7 +871,7 @@ fn load_reviews(
 ) -> Result<Vec<Review>, TriageError> {
     let open: Vec<OpenReplyEvent> = conn
         .prepare_cached(
-            "SELECT id, msg_ids_json, summary, chat_ref, actor_ref, reviewed_ref FROM events
+            "SELECT id, msg_ids_json, kind, level, summary, chat_ref, actor_ref, reviewed_ref FROM events
              WHERE state IN ('open', 'seen') AND level IN ('watch', 'reply', 'decide') ORDER BY id",
         )?
         .query_map([], |r| {
@@ -809,11 +882,13 @@ fn load_reviews(
                 r.get(3)?,
                 r.get(4)?,
                 r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let mut out = Vec::new();
-    for (id, msg_ids, summary, chat, actor, reviewed) in open {
+    for (id, msg_ids, kind, level, summary, chat, actor, reviewed) in open {
         let ids: Vec<i64> = serde_json::from_str(&msg_ids).unwrap_or_default();
         let mut event: Vec<ChatMsg> = Vec::new();
         for mid in ids {
@@ -828,26 +903,69 @@ fn load_reviews(
         let Some(first) = event.iter().min_by_key(|m| m.ts) else {
             continue;
         };
+        let last_ts = event.iter().map(|m| m.ts).max().unwrap_or(first.ts);
         let rows = chat_view(conn, &first.chat_ref, first.ts)?;
         let view: Vec<ChatMsg> = rows.iter().map(|r| r.msg.clone()).collect();
         let refs: Vec<&ChatMsg> = event.iter().collect();
-        let Some(o) = answering(&refs, &view) else {
+
+        let reviewed_pos = reviewed
+            .as_deref()
+            .and_then(|rref| view.iter().position(|m| m.msg_ref == rref));
+        let other_spoke_after_review = reviewed_pos.is_some_and(|pos| {
+            let rts = view[pos].ts;
+            view[pos + 1..].iter().any(|m| !m.from_owner && m.ts >= rts)
+        });
+
+        let eligible: Vec<usize> = view
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| o.from_owner && o.ts > last_ts)
+            .filter(|(_, o)| {
+                if is_direct_reply(o, &refs) {
+                    true
+                } else {
+                    refs.iter().any(|x| answered_by(o, x, &view))
+                        && soft_review_eligible(o, &refs, last_ts, other_spoke_after_review)
+                }
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        let Some(&latest_idx) = eligible.last() else {
             continue;
         };
-        if reviewed.as_deref() == Some(o.msg_ref.as_str()) {
+        let latest = &view[latest_idx];
+        if reviewed.as_deref() == Some(latest.msg_ref.as_str()) {
+            continue;
+        }
+        if let Some(pos) = reviewed_pos
+            && latest_idx <= pos
+        {
             continue;
         }
         if exclude
             .iter()
-            .any(|(eid, rref)| *eid == id && rref == &o.msg_ref)
+            .any(|(eid, rref)| *eid == id && rref == &latest.msg_ref)
         {
             continue;
         }
-        let text = rows
+
+        let unreviewed_indices: Vec<usize> = eligible
+            .into_iter()
+            .filter(|&idx| reviewed_pos.is_none_or(|pos| idx > pos))
+            .collect();
+        let masked_replies: Vec<String> = unreviewed_indices
             .iter()
-            .find(|r| r.msg.msg_ref == o.msg_ref)
-            .map(|r| r.text.clone())
-            .unwrap_or_default();
+            .map(|&idx| {
+                replace_internal_ids(&rows[idx].text, |mid| lookup_any(conn, mid), "（某人）")
+            })
+            .collect();
+        let has_substantive_reply = masked_replies.iter().any(|t| !looks_deferral(Some(t)));
+        let has_non_postponement_reply =
+            masked_replies.iter().any(|t| !looks_postponement(Some(t)));
+        let needs_answer = level != "watch"
+            || kind == "decision"
+            || event.iter().any(|m| looks_like_question(&m.text));
+
         out.push(Review {
             event_id: id,
             chat: chat
@@ -857,15 +975,19 @@ fn load_reviews(
                 .and_then(|a| lookup_name(conn, "person", &a))
                 .unwrap_or_else(|| "某人".to_owned()),
             summary,
-            reply_ref: o.msg_ref.clone(),
-            reply_text: replace_internal_ids(&text, |id| lookup_any(conn, id), "（某人）"),
+            reply_ref: latest.msg_ref.clone(),
+            reply_text: masked_replies.join("\n"),
+            needs_answer,
+            has_substantive_reply,
+            has_non_postponement_reply,
         });
     }
     Ok(out)
 }
 
-/// The model's verdict on the reviews: settled (and not a deferral by the fallback list) → done; anything
-/// else stays open and remembers the reply it was judged on.
+/// The model's verdict on the reviews: settled (and passing the deferral / postponement fallback
+/// appropriate to whether the event owes an answer) → done; anything else stays open and remembers
+/// the latest reply it was judged on.
 fn apply_reviews(
     tx: &WriteTx<'_>,
     reviews: &[Review],
@@ -873,7 +995,12 @@ fn apply_reviews(
 ) -> Result<usize, TriageError> {
     let mut closed = 0;
     for (i, r) in reviews.iter().enumerate() {
-        if settled.contains(&i) && !looks_deferral(Some(&r.reply_text)) {
+        let allow_settle = if r.needs_answer {
+            r.has_substantive_reply
+        } else {
+            r.has_non_postponement_reply
+        };
+        if settled.contains(&i) && allow_settle {
             closed += tx
                 .prepare_cached(
                     "UPDATE events SET state = 'done', done_at = ?2, done_by = 'owner@feishu'
@@ -1416,9 +1543,10 @@ fn write_results(
         let rows: Vec<i64> = e.msgs.iter().map(|i| batch[*i].row).collect();
         // Already answered: recorded for the ledger, never shown as something to chase.
         let state = if *answered { "done" } else { "open" };
-        // If the model kept a reply / decide event open after already seeing the latest owner reply
-        // in this batch, remember that reply so the next pass does not re-ask about the same text.
-        let reviewed_ref: Option<&str> = if !*answered && NEEDS_ANSWER.contains(&e.level.as_str()) {
+        // If the model kept a watch / reply / decide event open after already seeing the latest
+        // owner reply in this batch, remember that reply so the next pass does not re-ask about
+        // the same text.
+        let reviewed_ref: Option<&str> = if !*answered && NEEDS_REVIEW.contains(&e.level.as_str()) {
             let msgs: Vec<&ChatMsg> = e.msgs.iter().map(|i| &batch[*i].msg).collect();
             answering(&msgs, view)
                 .filter(|o| batch.iter().any(|b| b.msg.msg_ref == o.msg_ref))

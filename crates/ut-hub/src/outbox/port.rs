@@ -46,7 +46,13 @@ fn resolve_target(
     target: &OutboxTarget,
 ) -> Result<String, OutboxPortError> {
     let (OutboxTarget::Name(name), Some(kind)) = (target, names_kind(channel)) else {
-        return Ok(target.as_str().trim().to_owned());
+        let raw = target.as_str();
+        if names_kind(channel).is_none() && raw.contains(['\r', '\n']) {
+            return Err(OutboxPortError::Invalid(
+                "target contains control characters".into(),
+            ));
+        }
+        return Ok(raw.trim().to_owned());
     };
     let name = name.trim();
     match refs_named(tx, kind, name)?.as_slice() {

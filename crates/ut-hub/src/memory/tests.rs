@@ -1697,3 +1697,108 @@ async fn incremental_tree_diff_after_manual_commit_skips_binary_and_oversized_bl
         Some(manual2.as_str())
     );
 }
+
+/// Regression (round-2 L5): when `prev_indexed`'s top-level commit/tree is still readable but a
+/// nested subtree object from `prev_indexed` is missing/corrupt, `plan_tree_sync` logs a warning
+/// and falls back to a full rebuild from the new `HEAD` instead of failing every write/reconcile.
+#[tokio::test]
+async fn l5_plan_tree_sync_falls_back_to_full_rebuild_when_old_subtree_is_corrupt() {
+    let fx = MemFixture::new();
+    let root = fx.memory.root().to_path_buf();
+
+    // 1. Create a file inside a nested directory so `prev_indexed` has a dedicated subtree object.
+    let first = fx
+        .memory
+        .write_page(
+            "work/sub/old.md",
+            "# Old\nold_subtree_token\n",
+            "seed nested",
+        )
+        .await
+        .unwrap();
+    let prev_sha = first.commit_sha.clone();
+
+    // Locate the loose object file for `work/sub` in `prev_indexed`.
+    let old_sub_tree_hex = {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", &format!("{prev_sha}:work/sub")])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+
+    // 2. Make a manual commit that replaces `work/sub/old.md` with `work/sub/new.md` so the new
+    // `HEAD` has a brand-new `work/sub` subtree oid (keeping `HEAD` healthy while `old_sub_tree_hex`
+    // belongs only to `prev_indexed`).
+    std::fs::remove_file(root.join("work/sub/old.md")).unwrap();
+    std::fs::write(root.join("work/sub/new.md"), "# New\nnew_subtree_token\n").unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .env("GIT_AUTHOR_NAME", "Owner")
+            .env("GIT_AUTHOR_EMAIL", "owner@localhost")
+            .env("GIT_COMMITTER_NAME", "Owner")
+            .env("GIT_COMMITTER_EMAIL", "owner@localhost")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["add", "-A"]);
+    git(&["commit", "-m", "manual: replace work/sub file"]);
+
+    // Delete `prev_indexed`'s `work/sub` loose tree object so `old_tree_id` is readable at top
+    // level but `diff_tree_pair` fails when descending into `work/sub`.
+    let loose_obj = root
+        .join(".git/objects")
+        .join(&old_sub_tree_hex[..2])
+        .join(&old_sub_tree_hex[2..]);
+    assert!(
+        loose_obj.exists(),
+        "expected loose subtree object at {}",
+        loose_obj.display()
+    );
+    std::fs::remove_file(&loose_obj).unwrap();
+
+    // 3. `write_page` detects the manual commit, fails the incremental diff on the missing old
+    // subtree, falls back to a full rebuild, and succeeds with the new index intact.
+    let next = fx
+        .memory
+        .write_page(
+            "work/after_corrupt.md",
+            "# After\nrecovered_after_corrupt\n",
+            "write after corrupt subtree",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.indexed_head().await.as_deref(),
+        Some(next.commit_sha.as_str())
+    );
+    assert!(
+        fx.memory
+            .search("old_subtree_token", &["work"], 5)
+            .await
+            .unwrap()
+            .is_empty(),
+        "stale doc from deleted file must be gone after full rebuild fallback"
+    );
+    assert_eq!(
+        fx.memory
+            .search("new_subtree_token", &["work"], 5)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        fx.memory
+            .search("recovered_after_corrupt", &["work"], 5)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}

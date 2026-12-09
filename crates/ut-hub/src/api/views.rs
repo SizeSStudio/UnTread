@@ -364,9 +364,23 @@ const APPROVAL_COLS: &str =
     a.decided_at, a.decided_via, (SELECT identity FROM outbox o WHERE o.id = a.outbox_id)";
 
 fn approval_row(r: &Row<'_>) -> rusqlite::Result<ApprovalView> {
+    let kind = wire_parse(&r.get::<_, String>(1)?).unwrap_or(ApprovalKind::Glance);
+    let raw_detail: String = r.get(12)?;
+    let detail = if kind == ApprovalKind::Glance {
+        serde_json::from_str::<serde_json::Value>(&raw_detail)
+            .ok()
+            .and_then(|v| {
+                v.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or(raw_detail)
+    } else {
+        raw_detail
+    };
     Ok(ApprovalView {
         id: ApprovalId(r.get(0)?),
-        kind: wire_parse(&r.get::<_, String>(1)?).unwrap_or(ApprovalKind::Glance),
+        kind,
         status: wire_parse(&r.get::<_, String>(2)?).unwrap_or(ApprovalStatus::Voided),
         origin_lane: LaneId(r.get(3)?),
         task_id: r.get::<_, Option<String>>(4)?.map(TaskId),
@@ -378,7 +392,7 @@ fn approval_row(r: &Row<'_>) -> rusqlite::Result<ApprovalView> {
         created_at: r.get(9)?,
         expires_at: r.get(10)?,
         title: r.get(11)?,
-        detail: r.get(12)?,
+        detail,
         options: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_default(),
         decided_at: r.get(14)?,
         decided_via: r.get(15)?,

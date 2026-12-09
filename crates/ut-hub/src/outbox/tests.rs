@@ -2372,13 +2372,17 @@ async fn non_feishu_target_ref_runs_check_text_and_trims_before_insert() {
     ];
 
     for (channel, identity, padded, trimmed) in non_feishu {
-        // 1. Bare internal IDs and `<at>` tags in `target_ref` are rejected on both direct and port paths.
+        // 1. Bare internal IDs, `<at>` tags, and control characters in `target_ref` are rejected on
+        // both direct and port paths (including `OutboxTarget::Name`).
         for bad_target in [
             "ou_0123456789abcdef",
             "oc_0123456789abcdef@localhost",
             "demo/repo#1 om_0123456789abcdef",
             "<at user_id=\"all\">所有人</at>",
             "bob+<AT>@localhost",
+            "bob@localhost\r\nBcc: evil@localhost",
+            "bob@localhost\n",
+            "demo/repo#1\x00extra",
         ] {
             let mut q = request(identity, true, "正文");
             q.channel = channel;
@@ -2386,36 +2390,42 @@ async fn non_feishu_target_ref_runs_check_text_and_trims_before_insert() {
             let err = r.outbox.enqueue(q).await.unwrap_err();
             assert!(
                 matches!(err, OutboxError::Invalid(_)),
-                "{channel:?} + {bad_target}: {err}"
+                "{channel:?} + {bad_target:?}: {err}"
             );
 
-            let port_req = EnqueueOutboxRequest {
-                project_id: None,
-                origin_lane: LaneId(LANE.into()),
-                origin_run: RunId("r_fake_nonfs".into()),
-                origin_kind: OriginKind::Owner,
-                origin_label: "owner@client".into(),
-                outbound_id: None,
-                channel,
-                target: OutboxTarget::Ref(bad_target.into()),
-                identity,
-                confirm_required: true,
-                body: "正文".into(),
-                meta: OutboxMeta::default(),
-                send_by: None,
-                idem_key: format!("mcp:bad-{}-{:?}", bad_target.len(), channel),
-            };
-            let ob = r.outbox.clone();
-            let err = r
-                .outbox
-                .store()
-                .write(move |tx| ob.enqueue_tx(tx, port_req))
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(err, OutboxPortError::Invalid(_)),
-                "{channel:?} + {bad_target} via port: {err}"
-            );
+            for target_kind in [
+                OutboxTarget::Ref(bad_target.into()),
+                OutboxTarget::Name(bad_target.into()),
+            ] {
+                let is_name = matches!(target_kind, OutboxTarget::Name(_));
+                let port_req = EnqueueOutboxRequest {
+                    project_id: None,
+                    origin_lane: LaneId(LANE.into()),
+                    origin_run: RunId("r_fake_nonfs".into()),
+                    origin_kind: OriginKind::Owner,
+                    origin_label: "owner@client".into(),
+                    outbound_id: None,
+                    channel,
+                    target: target_kind,
+                    identity,
+                    confirm_required: true,
+                    body: "正文".into(),
+                    meta: OutboxMeta::default(),
+                    send_by: None,
+                    idem_key: format!("mcp:bad-{}-{is_name}-{:?}", bad_target.len(), channel),
+                };
+                let ob = r.outbox.clone();
+                let err = r
+                    .outbox
+                    .store()
+                    .write(move |tx| ob.enqueue_tx(tx, port_req))
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(err, OutboxPortError::Invalid(_)),
+                    "{channel:?} + {bad_target:?} (name={is_name}) via port: {err}"
+                );
+            }
         }
 
         // 2. Surrounding whitespace is trimmed before insert and before computing content_hash.
@@ -2452,6 +2462,25 @@ async fn non_feishu_target_ref_runs_check_text_and_trims_before_insert() {
             )
         );
     }
+
+    // L4: email subject and cc also reject control characters.
+    let mut bad_subj = request(Identity::Owner, true, "正文");
+    bad_subj.channel = ChannelKind::Email;
+    bad_subj.target_ref = "bob@localhost".into();
+    bad_subj.meta.subject = Some("Hello\r\nBcc: evil@localhost".into());
+    assert!(matches!(
+        r.outbox.enqueue(bad_subj).await.unwrap_err(),
+        OutboxError::Invalid(_)
+    ));
+
+    let mut bad_cc = request(Identity::Owner, true, "正文");
+    bad_cc.channel = ChannelKind::Email;
+    bad_cc.target_ref = "bob@localhost".into();
+    bad_cc.meta.cc = vec!["cc@localhost\nX-Injected: 1".into()];
+    assert!(matches!(
+        r.outbox.enqueue(bad_cc).await.unwrap_err(),
+        OutboxError::Invalid(_)
+    ));
 }
 
 /// Follow-up (item 1): Feishu approval path wires `confirm_outbound` for `outbound_relaxation`
@@ -2589,6 +2618,34 @@ outbound:
         !glance_card_json.contains("\"spec_hash\""),
         "glance card renders human-readable text, not raw metadata JSON: {glance_card_json}"
     );
+    assert!(
+        !contains_internal_id(&glance_card_json),
+        "M1: glance card must never contain raw internal ids: {glance_card_json}"
+    );
+    let raw_detail: String = one(
+        &r.outbox,
+        "SELECT detail FROM approvals WHERE id = ?1",
+        &glance_id,
+    );
+    assert!(
+        !contains_internal_id(&raw_detail),
+        "M1: approvals.detail must never store raw internal ids: {raw_detail}"
+    );
+    let view = r
+        .outbox
+        .store()
+        .read({
+            let gid = glance_id.clone();
+            move |c| Ok::<_, StoreError>(crate::api::views::approval(c, &gid)?)
+        })
+        .await
+        .unwrap()
+        .expect("approval view");
+    assert!(
+        !view.detail.contains("\"spec_hash\"") && !contains_internal_id(&view.detail),
+        "M1: ApprovalView.detail must unwrap text and hide internal ids: {}",
+        view.detail
+    );
 
     // 2. Non-owner click on the glance card is refused and leaves relaxation unconfirmed.
     let approve_val = json!({ "ut": "ut_approval", "ap": glance_id, "v": 1, "d": "approve" });
@@ -2652,12 +2709,22 @@ outbound:
         json!(true)
     );
 
-    // Sync posts the new glance card (`new_glance_id`).
+    // Sync posts the new glance card (`new_glance_id`), which must surface the live name `全员群（A 项目群）`
+    // and never leak `oc_fake_all_hands`.
     cards.sync().await.unwrap();
     let new_glance_msg: String = one(
         &r.outbox,
         "SELECT card_msg_ref FROM approvals WHERE id = ?1",
         &new_glance_id,
+    );
+    let posted_after_rebind = poster.posted.lock().unwrap().last().unwrap().to_string();
+    assert!(
+        posted_after_rebind.contains("全员群（A 项目群）"),
+        "M1: rebound glance card must show live name alongside bound name: {posted_after_rebind}"
+    );
+    assert!(
+        !contains_internal_id(&posted_after_rebind),
+        "M1: rebound glance card must never expose internal id: {posted_after_rebind}"
     );
 
     // 4. Tighten `demo-bot` to `confirm: true` -> clicking approve on `new_glance_id` hits
@@ -2848,4 +2915,623 @@ outbound:
         )
         .await;
     assert_eq!(gh_after_move.result["confirm_required"], json!(true));
+}
+
+/// Regression (round-2 M1 + L2): glance cards resolve live display names from `names`, never emit
+/// raw Feishu internal IDs (`oc_`/`ou_`) into card JSON / `approvals.detail` / `ApprovalView`,
+/// invalidate the confirmation hash when the live group name changes, and stamp `decided_at` when
+/// superseding an older (> 3 day) pending glance card so `ApprovalCards::sync()` refreshes it.
+#[tokio::test]
+async fn m1_l2_glance_live_name_rename_invalidates_and_old_superseded_card_syncs() {
+    use crate::config::roles::{RoleTable, RolesHandle};
+    use crate::mcp::{IssueTokenRequest, SecretRegistry, TokenAuthority, TokenSigner, UntreadMcp};
+    use ut_protocol::api::types::{DeviceId, LaneId, OriginKind, RunId};
+    use ut_protocol::node::McpCall;
+
+    let r = rig().await;
+    let (poster, cards) = card_rig(&r);
+
+    let yaml = r#"
+version: 1
+name: Demo
+outbound:
+  - as: bot
+    id: demo-bot
+    channel: { kind: feishu_chat, chat: A 项目群 }
+    confirm: false
+"#;
+    let config_json =
+        serde_json::to_string(&crate::config::project::parse_project(yaml).unwrap().file).unwrap();
+    r.outbox
+        .store()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO projects(id, slug, name, root_path, config_json, created_at, updated_at)
+                 VALUES ('pj_m1', 'demo', 'Demo', '/demo', ?1, 0, 0)",
+                [config_json],
+            )?;
+            tx.execute(
+                "UPDATE lanes SET project_id = 'pj_m1' WHERE id = ?1",
+                [LANE],
+            )?;
+            tx.execute(
+                "INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+                 VALUES ('pj_m1', 'chat', ?1, ?2, 0)",
+                params![GROUP_NAME, GROUP],
+            )?;
+            tx.execute(
+                "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at, side_effects)
+                 VALUES ('r_m1', ?1, 1, 'job', 'job@workbench', 'main', '{}', 'running', 0, 0)",
+                [LANE],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    let node_id = DeviceId("nd_fake".into());
+    let tokens = TokenAuthority::new(r.outbox.store().clone(), TokenSigner::from_key([0x66; 32]));
+    let issued = tokens
+        .issue(IssueTokenRequest {
+            lane: LaneId(LANE.into()),
+            run_id: RunId("r_m1".into()),
+            origin_kind: OriginKind::Job,
+            venue: None,
+            epoch: None,
+            attempt: 1,
+            node_id: node_id.clone(),
+            ttl_ms: None,
+        })
+        .await
+        .unwrap();
+    let mcp = UntreadMcp::new(
+        r.outbox.store().clone(),
+        tokens,
+        RolesHandle::fixed(RoleTable::defaults()),
+        Arc::new(r.outbox.clone()),
+        Arc::new(SecretRegistry::new()),
+    );
+    let send_demo = |body: &str, target: Option<&str>| {
+        let mcp = mcp.clone();
+        let tok = issued.token.clone();
+        let node = node_id.clone();
+        let mut args = json!({ "channel": "feishu_chat", "outbound_id": "demo-bot", "body": body });
+        if let Some(t) = target {
+            args["target"] = json!(t);
+        }
+        async move {
+            mcp.handle_node_call(
+                &node,
+                McpCall {
+                    call_id: format!("c-m1-{}", fastrand::u32(..)),
+                    token: tok,
+                    tool: "untread.send".into(),
+                    args,
+                },
+            )
+            .await
+        }
+    };
+
+    // 1. Raise a pending glance card, backdate its `created_at` to > 3 days ago, and push it.
+    let res = send_demo("first", None).await;
+    assert!(res.ok, "{res:?}");
+    assert_eq!(res.result["confirm_required"], json!(true));
+    assert_eq!(cards.push_pending().await.unwrap(), 2);
+    let old_glance_id: String = r
+        .outbox
+        .store()
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT id FROM approvals WHERE kind = 'glance' AND status = 'pending'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    let five_days_ago = crate::store::now_ms() - 5 * 24 * 3600 * 1000;
+    r.outbox
+        .store()
+        .write({
+            let gid = old_glance_id.clone();
+            move |tx| {
+                tx.execute(
+                    "UPDATE approvals SET created_at = ?2 WHERE id = ?1",
+                    params![gid, five_days_ago],
+                )?;
+                Ok::<_, StoreError>(())
+            }
+        })
+        .await
+        .unwrap();
+
+    // 2. Rename the group in `names` (same `oc_fake_group` ref!) -> triggers a new glance card
+    // and supersedes the 5-day-old pending card WITH `decided_at` stamped so `sync()` updates it.
+    r.outbox
+        .store()
+        .write(|tx| {
+            let now = tx.now();
+            crate::feishu::ingest::upsert_name(tx, "chat", GROUP, "全员广播群", now)?;
+            Ok::<_, OutboxError>(())
+        })
+        .await
+        .unwrap();
+    let res2 = send_demo("after-rename", Some(GROUP_NAME)).await;
+    assert!(res2.ok, "{res2:?}");
+    assert_eq!(res2.result["confirm_required"], json!(true));
+
+    let (old_status, old_decided_at): (String, Option<i64>) = r
+        .outbox
+        .store()
+        .read({
+            let gid = old_glance_id.clone();
+            move |c| {
+                Ok::<_, StoreError>(c.query_row(
+                    "SELECT status, decided_at FROM approvals WHERE id = ?1",
+                    [gid],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(old_status, "superseded");
+    assert!(
+        old_decided_at.is_some(),
+        "L2: superseding an older pending glance card must stamp decided_at"
+    );
+
+    let (_posted, updated) = cards.sync().await.unwrap();
+    assert!(
+        updated >= 1,
+        "L2: sync() must refresh the 5-day-old superseded glance card in place"
+    );
+    let updated_cards = poster.updated.lock().unwrap().clone();
+    assert!(
+        updated_cards
+            .iter()
+            .any(|(_, c)| c.to_string().contains("配置已变动")),
+        "old glance card must re-render as superseded: {updated_cards:?}"
+    );
+
+    // 3. The new glance card shows `全员广播群（A 项目群）`, hides `oc_fake_group`, and approving
+    // it via desktop `Decision::Choose` confirms only the new live-name hash.
+    let (new_gid, new_title, new_detail): (String, String, String) = r
+        .outbox
+        .store()
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT id, title, detail FROM approvals WHERE kind = 'glance' AND status = 'pending'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert!(
+        new_title.contains("全员广播群（A 项目群）"),
+        "title={new_title}"
+    );
+    assert!(
+        !contains_internal_id(&new_title) && !contains_internal_id(&new_detail),
+        "M1: no internal id in title/detail: {new_title} / {new_detail}"
+    );
+    let posted_all = poster.posted.lock().unwrap().clone();
+    for card in &posted_all {
+        let s = card.to_string();
+        assert!(
+            !contains_internal_id(&s),
+            "M1: posted card must never contain raw internal id: {s}"
+        );
+    }
+
+    // Confirm under `全员广播群（A 项目群）`.
+    let d_ok = r
+        .outbox
+        .decide(Click {
+            approval_id: new_gid.clone(),
+            surface: Surface::Desktop,
+            actor_ref: "dev_desktop".into(),
+            is_owner: true,
+            event_key: "desktop:m1-approve".into(),
+            draft_version: 1,
+            decision: Decision::Choose {
+                option: "approve".into(),
+            },
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        d_ok,
+        DecideOutcome::Applied {
+            status: ApprovalStatus::Approved,
+            outbox: None,
+        }
+    );
+    assert_eq!(
+        send_demo("now-confirmed", None).await.result["confirm_required"],
+        json!(false)
+    );
+
+    // 4. Rename the group AGAIN in `names` -> prior confirmation hash is immediately invalidated!
+    r.outbox
+        .store()
+        .write(|tx| {
+            let now = tx.now();
+            crate::feishu::ingest::upsert_name(tx, "chat", GROUP, "对外公告群", now)?;
+            Ok::<_, OutboxError>(())
+        })
+        .await
+        .unwrap();
+    let after_second_rename = send_demo("after-rename-2", None).await;
+    assert!(after_second_rename.ok, "{after_second_rename:?}");
+    assert_eq!(
+        after_second_rename.result["confirm_required"],
+        json!(true),
+        "M1: renaming a group in `names` must invalidate the prior confirmation hash"
+    );
+}
+
+/// Regression (round-2 M2 + L1): desktop client sends `Decision::Choose { option }` for
+/// `ApprovalKind::Glance`. `outbound_relaxation` accepts `Choose("approve")` and `Choose("reject")`,
+/// refuses unknown / non-approve options, and on EVERY glance card `Choose("reject")` or any
+/// non-approve option can never count as `Approved`.
+#[tokio::test]
+async fn m2_l1_desktop_choose_on_glance_cards_maps_options_explicitly_and_never_misapproves() {
+    use crate::config::roles::{RoleTable, RolesHandle};
+    use crate::mcp::{IssueTokenRequest, SecretRegistry, TokenAuthority, TokenSigner, UntreadMcp};
+    use ut_protocol::api::types::{DeviceId, LaneId, OriginKind, RunId};
+    use ut_protocol::node::McpCall;
+
+    let r = rig().await;
+
+    let yaml = r#"
+version: 1
+name: Demo
+sources:
+  - kind: github
+    id: gh
+    repo: demo-org/demo
+outbound:
+  - as: bot
+    id: demo-bot
+    channel: { kind: feishu_chat, chat: A 项目群 }
+    confirm: false
+  - as: bot
+    id: gh-bot
+    channel: { kind: github_comment, source: gh }
+    confirm: false
+"#;
+    let config_json =
+        serde_json::to_string(&crate::config::project::parse_project(yaml).unwrap().file).unwrap();
+    r.outbox
+        .store()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO projects(id, slug, name, root_path, config_json, created_at, updated_at)
+                 VALUES ('pj_m2', 'demo', 'Demo', '/demo', ?1, 0, 0)",
+                [config_json],
+            )?;
+            tx.execute(
+                "UPDATE lanes SET project_id = 'pj_m2' WHERE id = ?1",
+                [LANE],
+            )?;
+            tx.execute(
+                "INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+                 VALUES ('pj_m2', 'chat', ?1, ?2, 0)",
+                params![GROUP_NAME, GROUP],
+            )?;
+            tx.execute(
+                "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at, side_effects)
+                 VALUES ('r_m2', ?1, 1, 'job', 'job@workbench', 'main', '{}', 'running', 0, 0)",
+                [LANE],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    let node_id = DeviceId("nd_fake".into());
+    let tokens = TokenAuthority::new(r.outbox.store().clone(), TokenSigner::from_key([0x77; 32]));
+    let issued = tokens
+        .issue(IssueTokenRequest {
+            lane: LaneId(LANE.into()),
+            run_id: RunId("r_m2".into()),
+            origin_kind: OriginKind::Job,
+            venue: None,
+            epoch: None,
+            attempt: 1,
+            node_id: node_id.clone(),
+            ttl_ms: None,
+        })
+        .await
+        .unwrap();
+    let mcp = UntreadMcp::new(
+        r.outbox.store().clone(),
+        tokens,
+        RolesHandle::fixed(RoleTable::defaults()),
+        Arc::new(r.outbox.clone()),
+        Arc::new(SecretRegistry::new()),
+    );
+    let desktop_click = |ap_id: &str, key: &str, decision: Decision| Click {
+        approval_id: ap_id.into(),
+        surface: Surface::Desktop,
+        actor_ref: "dev_desktop".into(),
+        is_owner: true,
+        event_key: key.into(),
+        draft_version: 1,
+        decision,
+    };
+
+    // 1. Raise outbound_relaxation glance card for `demo-bot`.
+    let res = mcp
+        .handle_node_call(
+            &node_id,
+            McpCall {
+                call_id: "c-m2-1".into(),
+                token: issued.token.clone(),
+                tool: "untread.send".into(),
+                args: json!({ "channel": "feishu_chat", "outbound_id": "demo-bot", "body": "a" }),
+            },
+        )
+        .await;
+    assert!(res.ok, "{res:?}");
+    let demo_gid: String = r
+        .outbox
+        .store()
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT id FROM approvals WHERE kind = 'glance' AND status = 'pending'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+
+    // Unknown option, Ack, and Reply are refused on outbound_relaxation.
+    for (k, d) in [
+        (
+            "m2-unk",
+            Decision::Choose {
+                option: "bogus".into(),
+            },
+        ),
+        ("m2-ack", Decision::Ack),
+        ("m2-rep", Decision::Reply { text: "ok".into() }),
+    ] {
+        assert_eq!(
+            r.outbox
+                .decide(desktop_click(&demo_gid, k, d))
+                .await
+                .unwrap(),
+            DecideOutcome::NotApplied(NotApplied::Unsupported),
+            "{k}"
+        );
+    }
+
+    // `Choose("reject")` rejects cleanly and does NOT confirm relaxation.
+    assert_eq!(
+        r.outbox
+            .decide(desktop_click(
+                &demo_gid,
+                "m2-rej",
+                Decision::Choose {
+                    option: "reject".into(),
+                },
+            ))
+            .await
+            .unwrap(),
+        DecideOutcome::Applied {
+            status: ApprovalStatus::Rejected,
+            outbox: None,
+        }
+    );
+    assert_eq!(
+        one::<String>(
+            &r.outbox,
+            "SELECT status FROM approvals WHERE id = ?1",
+            &demo_gid
+        ),
+        "rejected"
+    );
+
+    // L1: next send for the same rejected `spec_hash` still asks and does NOT re-raise the card.
+    let res2 = mcp
+        .handle_node_call(
+            &node_id,
+            McpCall {
+                call_id: "c-m2-2".into(),
+                token: issued.token.clone(),
+                tool: "untread.send".into(),
+                args: json!({ "channel": "feishu_chat", "outbound_id": "demo-bot", "body": "b" }),
+            },
+        )
+        .await;
+    assert_eq!(res2.result["confirm_required"], json!(true));
+    let pending_glance_count: i64 = r
+        .outbox
+        .store()
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT COUNT(*) FROM approvals WHERE kind = 'glance' AND status = 'pending'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(pending_glance_count, 0);
+
+    // 2. `Choose("approve")` on `gh-bot`'s outbound_relaxation card confirms it!
+    let gh1 = mcp
+        .handle_node_call(
+            &node_id,
+            McpCall {
+                call_id: "c-m2-gh1".into(),
+                token: issued.token.clone(),
+                tool: "untread.send".into(),
+                args: json!({ "channel": "github_comment", "outbound_id": "gh-bot", "target": "demo-org/demo#1", "body": "c" }),
+            },
+        )
+        .await;
+    assert_eq!(gh1.result["confirm_required"], json!(true));
+    let gh_gid: String = r
+        .outbox
+        .store()
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT id FROM approvals WHERE kind = 'glance' AND status = 'pending'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        r.outbox
+            .decide(desktop_click(
+                &gh_gid,
+                "m2-gh-ok",
+                Decision::Choose {
+                    option: "approve".into(),
+                },
+            ))
+            .await
+            .unwrap(),
+        DecideOutcome::Applied {
+            status: ApprovalStatus::Approved,
+            outbox: None,
+        }
+    );
+    let gh2 = mcp
+        .handle_node_call(
+            &node_id,
+            McpCall {
+                call_id: "c-m2-gh2".into(),
+                token: issued.token.clone(),
+                tool: "untread.send".into(),
+                args: json!({ "channel": "github_comment", "outbound_id": "gh-bot", "target": "demo-org/demo#2", "body": "d" }),
+            },
+        )
+        .await;
+    assert_eq!(gh2.result["confirm_required"], json!(false));
+
+    // 3. Generic (`GlancePayload::Other`) glance cards: `Choose("reject")` -> `Rejected` (NEVER
+    // `Approved`), `Choose("ack")` / `Choose("unknown")` / `Decision::Ack` -> `Unsupported`, and
+    // `Choose("allow_once")` -> `Approved`.
+    let opts = serde_json::to_string(&[
+        ApprovalOption {
+            id: "allow_once".into(),
+            label: "允许本次".into(),
+            kind: ApprovalOptionKind::AllowOnce,
+        },
+        ApprovalOption {
+            id: "reject".into(),
+            label: "拒绝".into(),
+            kind: ApprovalOptionKind::Reject,
+        },
+        ApprovalOption {
+            id: "ack".into(),
+            label: "知道了".into(),
+            kind: ApprovalOptionKind::Ack,
+        },
+    ])
+    .unwrap();
+    r.outbox
+        .store()
+        .write({
+            let opts = opts.clone();
+            move |tx| {
+                for id in ["ap_other_rej", "ap_other_allow"] {
+                    tx.execute(
+                        "INSERT INTO approvals(id, kind, status, origin_lane, title, detail, options_json, created_at)
+                         VALUES (?1, 'glance', 'pending', ?2, '权限确认', '执行命令？', ?3, ?4)",
+                        params![id, LANE, opts, tx.now()],
+                    )?;
+                }
+                Ok::<_, StoreError>(())
+            }
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        r.outbox
+            .decide(desktop_click(
+                "ap_other_rej",
+                "m2-other-unk",
+                Decision::Choose {
+                    option: "nope".into(),
+                },
+            ))
+            .await
+            .unwrap(),
+        DecideOutcome::NotApplied(NotApplied::Unsupported)
+    );
+    assert_eq!(
+        r.outbox
+            .decide(desktop_click(
+                "ap_other_rej",
+                "m2-other-ack",
+                Decision::Choose {
+                    option: "ack".into(),
+                },
+            ))
+            .await
+            .unwrap(),
+        DecideOutcome::NotApplied(NotApplied::Unsupported)
+    );
+    assert_eq!(
+        r.outbox
+            .decide(desktop_click(
+                "ap_other_rej",
+                "m2-other-dack",
+                Decision::Ack
+            ))
+            .await
+            .unwrap(),
+        DecideOutcome::NotApplied(NotApplied::Unsupported)
+    );
+    assert_eq!(
+        r.outbox
+            .decide(desktop_click(
+                "ap_other_rej",
+                "m2-other-rej",
+                Decision::Choose {
+                    option: "reject".into(),
+                },
+            ))
+            .await
+            .unwrap(),
+        DecideOutcome::Applied {
+            status: ApprovalStatus::Rejected,
+            outbox: None,
+        }
+    );
+    assert_eq!(
+        one::<String>(
+            &r.outbox,
+            "SELECT status FROM approvals WHERE id = ?1",
+            "ap_other_rej"
+        ),
+        "rejected"
+    );
+    assert_eq!(
+        r.outbox
+            .decide(desktop_click(
+                "ap_other_allow",
+                "m2-other-allow",
+                Decision::Choose {
+                    option: "allow_once".into(),
+                },
+            ))
+            .await
+            .unwrap(),
+        DecideOutcome::Applied {
+            status: ApprovalStatus::Approved,
+            outbox: None,
+        }
+    );
 }

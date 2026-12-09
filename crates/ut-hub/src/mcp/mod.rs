@@ -12,8 +12,8 @@ mod tools;
 #[cfg(test)]
 pub(crate) mod tests;
 
-pub(crate) use outbound::normalize_gitlab_host;
 pub use outbound::{ConfirmOutcome, confirm_outbound, reconcile_outbound_confirmations};
+pub(crate) use outbound::{normalize_gitlab_host, normalize_gitlab_project};
 pub use outbox::{
     EnqueueOutboxRequest, EnqueueOutboxResult, IDEM_KEY_MAX_CHARS, OutboxPort, OutboxPortError,
     OutboxTarget, StubOutboxPort, StubRecord,

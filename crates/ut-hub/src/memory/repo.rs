@@ -1522,21 +1522,30 @@ fn plan_tree_sync(
     if let Some(old_tid) = old_tree_id {
         let mut upserts = Vec::new();
         let mut deletes = Vec::new();
-        diff_tree_pair(
+        match diff_tree_pair(
             &repo,
             "",
             Some(old_tid),
             Some(new_tree_id),
             &mut upserts,
             &mut deletes,
-        )?;
-        Ok(TreeSync::Incremental { upserts, deletes })
-    } else {
-        let mut docs = Vec::new();
-        let mut _deletes = Vec::new();
-        diff_tree_pair(&repo, "", None, Some(new_tree_id), &mut docs, &mut _deletes)?;
-        Ok(TreeSync::Full(docs))
+        ) {
+            Ok(()) => return Ok(TreeSync::Incremental { upserts, deletes }),
+            Err(e) => {
+                // If an old subtree object was pruned/corrupted while the top-level commit/tree
+                // remained readable, self-heal by falling back to a full rebuild from `new_tree_id`.
+                tracing::warn!(
+                    prev = ?prev_indexed,
+                    error = %e,
+                    "agent-home: incremental tree diff failed; falling back to full rebuild"
+                );
+            }
+        }
     }
+    let mut docs = Vec::new();
+    let mut _deletes = Vec::new();
+    diff_tree_pair(&repo, "", None, Some(new_tree_id), &mut docs, &mut _deletes)?;
+    Ok(TreeSync::Full(docs))
 }
 
 /// Restores any `HEAD` files missing on disk without overwriting existing files (see
