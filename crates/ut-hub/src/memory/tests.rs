@@ -1278,3 +1278,222 @@ async fn composed_and_decomposed_spellings_collide() {
     assert!(matches!(err, MemoryError::CaseCollision(_)), "{err:?}");
     assert_eq!(head_of(&fx), head);
 }
+
+/// Round 4 #1 (reproduced): on a system account without `~/.gitconfig`, `gix` failed `move_head`
+/// while writing the reflog. Runs in a child test process whose `HOME` is an empty `TempDir` (no
+/// `unsafe` env mutation, never touches real `$HOME`).
+#[tokio::test]
+async fn write_succeeds_with_empty_home_and_no_global_gitconfig() {
+    if std::env::var_os("UT_TEST_EMPTY_HOME_CHILD").is_none() {
+        let empty_home = tempfile::TempDir::new().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "memory::tests::write_succeeds_with_empty_home_and_no_global_gitconfig",
+                "--nocapture",
+            ])
+            .env("HOME", empty_home.path())
+            .env("XDG_CONFIG_HOME", empty_home.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("UT_TEST_EMPTY_HOME_CHILD", "1")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_COMMITTER_NAME")
+            .env_remove("GIT_COMMITTER_EMAIL")
+            .env_remove("GIT_AUTHOR_NAME")
+            .env_remove("GIT_AUTHOR_EMAIL")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "empty-HOME child failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    assert!(!home.join(".gitconfig").exists());
+
+    // 1. Fresh repo initialized by `MemoryRepo::open_or_init`.
+    let fx = MemFixture::new();
+    let w = fx
+        .memory
+        .write_page("work/hello.md", "# Hello\nno global gitconfig\n", "init")
+        .await
+        .unwrap();
+    assert_eq!(head_of(&fx), w.commit_sha);
+    let cfg = std::fs::read_to_string(fx.memory.root().join(".git/config")).unwrap();
+    assert!(
+        cfg.contains("UnTread") && cfg.contains("ut@localhost"),
+        "{cfg}"
+    );
+
+    // 2. Pre-existing repo (initialized without `[user]`) opened by `MemoryRepo::open`, plus
+    //    rollback via `move_head`.
+    let pre = tempfile::TempDir::new().unwrap();
+    gix::init(pre.path()).unwrap();
+    let pre_fx = TestFixture::new();
+    let repo = MemoryRepo::open(pre.path(), pre_fx.store.clone(), pre_fx.secrets.clone())
+        .await
+        .unwrap();
+    let w1 = repo
+        .write_page("work/a.md", "# A\nv1\n", "v1")
+        .await
+        .unwrap();
+    assert_eq!(
+        gix::open(pre.path())
+            .unwrap()
+            .head_id()
+            .unwrap()
+            .to_hex()
+            .to_string(),
+        w1.commit_sha
+    );
+    let refuse: WriteGuard = Box::new(|_tx| Err("guard refused".to_owned()));
+    let err = repo
+        .write_page_guarded("work/a.md", "# A\nv2\n", "v2", Some(refuse))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MemoryError::Refused(_)), "{err:?}");
+
+    // 3. Existing custom local `[user]` is preserved.
+    let custom = tempfile::TempDir::new().unwrap();
+    gix::init(custom.path()).unwrap();
+    let cfg_path = custom.path().join(".git/config");
+    let mut raw = std::fs::read_to_string(&cfg_path).unwrap();
+    raw.push_str("\n[user]\n\tname = Owner Custom\n\temail = owner@localhost\n");
+    std::fs::write(&cfg_path, raw).unwrap();
+    let custom_fx = TestFixture::new();
+    let repo2 = MemoryRepo::open(
+        custom.path(),
+        custom_fx.store.clone(),
+        custom_fx.secrets.clone(),
+    )
+    .await
+    .unwrap();
+    repo2.write_page("work/c.md", "# C\n", "c").await.unwrap();
+    let cfg_after = std::fs::read_to_string(&cfg_path).unwrap();
+    assert!(
+        cfg_after.contains("Owner Custom") && cfg_after.contains("owner@localhost"),
+        "{cfg_after}"
+    );
+}
+
+/// Round 4 #4 (reproduced): an owner manual `git commit` while the hub is running advances `HEAD`
+/// past `kv['memory.head']`. The next hub write must not jump `kv['memory.head']` straight to the
+/// new commit while leaving the owner's commit unindexed.
+#[tokio::test]
+async fn manual_git_commit_while_running_is_indexed_on_next_write() {
+    let fx = MemFixture::new();
+    fx.memory
+        .write_page("work/old.md", "# Old\nobsolete_token\n", "seed old")
+        .await
+        .unwrap();
+    let before_manual = fx
+        .memory
+        .write_page("work/a.md", "# A\nv1\n", "seed a")
+        .await
+        .unwrap();
+    let root = fx.memory.root().to_path_buf();
+
+    // Owner manually commits: adds `work/hand.md`, updates `work/a.md`, deletes `work/old.md`.
+    let manual_sha = {
+        let repo = gix::open(&root).unwrap();
+        let parent = repo.head_id().unwrap().detach();
+        let base_tree = repo
+            .find_commit(parent)
+            .unwrap()
+            .tree_id()
+            .unwrap()
+            .detach();
+        let hand_blob = repo
+            .write_blob(b"# Hand\nhand_written_keyword\n")
+            .unwrap()
+            .detach();
+        let a_blob = repo
+            .write_blob(b"# A\nowner_updated_keyword\n")
+            .unwrap()
+            .detach();
+        let mut editor = repo.find_tree(base_tree).unwrap().edit().unwrap();
+        editor
+            .upsert("work/hand.md", gix::objs::tree::EntryKind::Blob, hand_blob)
+            .unwrap();
+        editor
+            .upsert("work/a.md", gix::objs::tree::EntryKind::Blob, a_blob)
+            .unwrap();
+        editor.remove("work/old.md").unwrap();
+        let new_tree = editor.write().unwrap().detach();
+        let sig = gix::actor::Signature {
+            name: "Owner".into(),
+            email: "owner@localhost".into(),
+            time: gix::date::Time::new(1_700_000_000, 0),
+        };
+        let mut buf = gix::date::parse::TimeBuf::default();
+        let sig_ref = sig.to_ref(&mut buf);
+        let commit_id = repo
+            .new_commit_as(sig_ref, sig_ref, "owner manual commit", new_tree, [parent])
+            .unwrap()
+            .id;
+        let head_name = repo.head_name().unwrap().unwrap();
+        repo.reference(
+            head_name,
+            commit_id,
+            gix::refs::transaction::PreviousValue::MustExistAndMatch(gix::refs::Target::Object(
+                parent,
+            )),
+            "manual commit",
+        )
+        .unwrap();
+        std::fs::write(root.join("work/hand.md"), "# Hand\nhand_written_keyword\n").unwrap();
+        std::fs::write(root.join("work/a.md"), "# A\nowner_updated_keyword\n").unwrap();
+        std::fs::remove_file(root.join("work/old.md")).unwrap();
+        commit_id.to_hex().to_string()
+    };
+    assert_eq!(head_of(&fx), manual_sha);
+    assert_eq!(
+        fx.indexed_head().await.as_deref(),
+        Some(before_manual.commit_sha.as_str())
+    );
+
+    // Hub writes another page while running: must index both the owner's manual commit and this write.
+    let agent_write = fx
+        .memory
+        .write_page("work/agent.md", "# Agent\nagent_keyword\n", "agent write")
+        .await
+        .unwrap();
+    assert_eq!(
+        fx.indexed_head().await.as_deref(),
+        Some(agent_write.commit_sha.as_str())
+    );
+    let hand_hits = fx
+        .memory
+        .search("hand_written_keyword", &["work"], 5)
+        .await
+        .unwrap();
+    assert_eq!(hand_hits.len(), 1);
+    assert_eq!(hand_hits[0].path, "work/hand.md");
+    let a_hits = fx
+        .memory
+        .search("owner_updated_keyword", &["work"], 5)
+        .await
+        .unwrap();
+    assert_eq!(a_hits.len(), 1);
+    assert_eq!(a_hits[0].path, "work/a.md");
+    let agent_hits = fx
+        .memory
+        .search("agent_keyword", &["work"], 5)
+        .await
+        .unwrap();
+    assert_eq!(agent_hits.len(), 1);
+    assert_eq!(agent_hits[0].path, "work/agent.md");
+    assert!(
+        fx.memory
+            .search("obsolete_token", &["work"], 5)
+            .await
+            .unwrap()
+            .is_empty(),
+        "file deleted in owner's manual commit must leave the index"
+    );
+}

@@ -238,6 +238,9 @@ impl MemoryRepo {
         } else {
             gix::open(&root).map_err(|e| MemoryError::Git(format!("open failed: {e}")))?;
         }
+        // Round 4 #1: production `ut` accounts may have no global `~/.gitconfig`, which makes
+        // `move_head` fail when gix writes a reflog entry. Seed local `[user]` if absent.
+        ensure_local_committer(&root)?;
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -338,7 +341,33 @@ impl MemoryRepo {
                 if crash == Some(Crash::BeforeIndex) {
                     return Err(MemoryError::SimulatedCrash);
                 }
-                upsert_doc(tx, &doc, &journal.new)?;
+                // Round 4 #4: if the owner committed by hand while the hub was running,
+                // `kv['memory.head']` lags behind `journal.parent`. Never silently jump
+                // `kv['memory.head']` to `journal.new` (which would leave the owner's commit
+                // permanently unindexed); rebuild `memory_docs` / `memory_fts` from `journal.new`
+                // inside this same transaction instead.
+                let prev_indexed = read_indexed_head(tx)?;
+                let head_matched = match (prev_indexed.as_deref(), journal.parent.as_deref()) {
+                    (None, None) | (Some(UNBORN), None) => true,
+                    (Some(indexed), Some(parent)) => indexed == parent,
+                    _ => false,
+                };
+                if head_matched {
+                    upsert_doc(tx, &doc, &journal.new)?;
+                } else {
+                    tracing::info!(
+                        indexed = ?prev_indexed,
+                        parent = ?journal.parent,
+                        new = %journal.new,
+                        "agent-home: HEAD moved outside hub; rebuilding index from HEAD"
+                    );
+                    let docs = read_tree_docs(&root, &journal.new)?;
+                    tx.execute("DELETE FROM memory_docs", [])?;
+                    tx.execute("DELETE FROM memory_fts", [])?;
+                    for d in &docs {
+                        upsert_doc(tx, d, &journal.new)?;
+                    }
+                }
                 set_indexed_head(tx, &journal.new)?;
                 Ok::<_, MemoryError>(journal)
             })
@@ -538,18 +567,8 @@ impl MemoryRepo {
     async fn indexed_head(&self) -> Result<Option<String>, MemoryError> {
         Ok(self
             .store
-            .read(|conn| {
-                Ok::<_, StoreError>(
-                    conn.query_row(
-                        "SELECT value_json FROM kv WHERE key = ?1",
-                        params![KV_MEMORY_HEAD],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?,
-                )
-            })
-            .await?
-            .and_then(|v| serde_json::from_str(&v).ok()))
+            .read(|conn| Ok::<_, StoreError>(read_indexed_head(conn)?))
+            .await?)
     }
 
     /// Rebuilds the `ut.db` index from `HEAD`, restoring only files missing on disk (see
@@ -692,6 +711,17 @@ fn upsert_doc(
     Ok(())
 }
 
+fn read_indexed_head(conn: &rusqlite::Connection) -> rusqlite::Result<Option<String>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM kv WHERE key = ?1",
+            params![KV_MEMORY_HEAD],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|v| serde_json::from_str(&v).ok()))
+}
+
 fn set_indexed_head(tx: &crate::store::WriteTx<'_>, sha: &str) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO kv(key, value_json, updated_at) VALUES (?1, ?2, ?3)
@@ -709,8 +739,55 @@ fn git_err(what: &'static str) -> impl Fn(&dyn std::fmt::Display) -> MemoryError
     move |e| MemoryError::Git(format!("{what}: {e}"))
 }
 
-fn head_sha(root: &Path) -> Result<String, MemoryError> {
+/// Ensures `agent-home/.git/config` has local `[user] name` and `[user] email` so `gix` reflog
+/// writes (`move_head`) work on accounts without a global `~/.gitconfig` (round 4 #1). Existing
+/// local values are preserved.
+fn ensure_local_committer(root: &Path) -> Result<(), MemoryError> {
+    let config_path = root.join(".git").join("config");
+    let mut cfg = if config_path.exists() {
+        gix::config::File::from_path_no_includes(config_path, gix::config::Source::Local)
+            .map_err(|e| git_err("read .git/config")(&e))?
+    } else {
+        gix::config::File::new(gix::config::file::Metadata::from(
+            gix::config::Source::Local,
+        ))
+    };
+    let mut changed = false;
+    if cfg.string("user.name").is_none() {
+        cfg.set_raw_value("user.name", GIT_AUTHOR_NAME)
+            .map_err(|e| git_err("set user.name")(&e))?;
+        changed = true;
+    }
+    if cfg.string("user.email").is_none() {
+        cfg.set_raw_value("user.email", GIT_AUTHOR_EMAIL)
+            .map_err(|e| git_err("set user.email")(&e))?;
+        changed = true;
+    }
+    if changed {
+        atomic_write(root, ".git/config", cfg.to_bstring().as_ref())?;
+    }
+    Ok(())
+}
+
+/// Opens the `agent-home` repo, injecting a fallback committer override if neither local nor
+/// global git config provides one (belt-and-suspenders for round 4 #1).
+fn open_gix_repo(root: &Path) -> Result<gix::Repository, MemoryError> {
     let repo = gix::open(root).map_err(|e| git_err("open")(&e))?;
+    if repo.committer().is_some() {
+        return Ok(repo);
+    }
+    gix::open_opts(
+        root,
+        gix::open::Options::default().config_overrides([
+            format!("user.name={GIT_AUTHOR_NAME}"),
+            format!("user.email={GIT_AUTHOR_EMAIL}"),
+        ]),
+    )
+    .map_err(|e| git_err("open with committer override")(&e))
+}
+
+fn head_sha(root: &Path) -> Result<String, MemoryError> {
+    let repo = open_gix_repo(root)?;
     Ok(repo
         .head_id()
         .map(|id| id.to_hex().to_string())
@@ -936,7 +1013,7 @@ fn commit_and_place(
     content: &str,
     commit_message: &str,
 ) -> Result<Journal, MemoryError> {
-    let repo = gix::open(root).map_err(|e| git_err("open")(&e))?;
+    let repo = open_gix_repo(root)?;
     if repo
         .head_name()
         .map_err(|e| git_err("head name")(&e))?
@@ -1044,7 +1121,7 @@ fn commit_and_place(
 /// file back to what was on disk before (the owner's saved edit, else the parent's version) — only
 /// if it still holds what the write put there — and its `.git/index` entry back to the parent's.
 fn roll_back(root: &Path, j: &Journal) -> Result<(), MemoryError> {
-    let repo = gix::open(root).map_err(|e| git_err("open")(&e))?;
+    let repo = open_gix_repo(root)?;
     let new = oid(&j.new)?;
     let parent = j.parent.as_deref().map(oid).transpose()?;
     let saved = j.saved.as_deref().map(oid).transpose()?;
@@ -1084,7 +1161,7 @@ fn roll_back(root: &Path, j: &Journal) -> Result<(), MemoryError> {
 /// Completes the journal's write: `HEAD` on it (moved from its parent if needed), the file holding
 /// it unless the owner changed it since, and its `.git/index` entry.
 fn roll_forward(root: &Path, j: &Journal) -> Result<(), MemoryError> {
-    let repo = gix::open(root).map_err(|e| git_err("open")(&e))?;
+    let repo = open_gix_repo(root)?;
     let new = oid(&j.new)?;
     let parent = j.parent.as_deref().map(oid).transpose()?;
     let saved = j.saved.as_deref().map(oid).transpose()?;
@@ -1194,13 +1271,48 @@ fn update_index_entry(
     Ok(())
 }
 
+/// Reads every blob of `commit_sha`'s tree for `ut.db` indexing without touching working-tree
+/// files (round 4 #4). Unreadable blobs log a warning and are skipped (round 3 #9).
+fn read_tree_docs(root: &Path, commit_sha: &str) -> Result<Vec<IndexedDoc>, MemoryError> {
+    let repo = open_gix_repo(root)?;
+    let commit_id = oid(commit_sha)?;
+    let tree_id = repo
+        .find_commit(commit_id)
+        .map_err(|e| git_err("find_commit")(&e))?
+        .tree_id()
+        .map_err(|e| git_err("tree_id")(&e))?
+        .detach();
+    let index = repo
+        .index_from_tree(&tree_id)
+        .map_err(|e| git_err("index_from_tree")(&e))?;
+    let mut docs = Vec::with_capacity(index.entries().len());
+    for entry in index.entries() {
+        let rel = entry.path(&index).to_string();
+        let bytes = match repo.find_object(entry.id) {
+            Ok(blob) => blob.data.clone(),
+            Err(e) => {
+                tracing::warn!(path = %rel, error = %e, "agent-home: cannot read a HEAD blob; skipping it");
+                continue;
+            }
+        };
+        let body = String::from_utf8_lossy(&bytes).into_owned();
+        docs.push(IndexedDoc {
+            visibility: MemoryVisibility::for_path(&rel),
+            title: extract_title(&rel, &body),
+            path: rel,
+            body,
+        });
+    }
+    Ok(docs)
+}
+
 /// Reads every blob of `HEAD` for the `ut.db` index. Without a journal, `kv != HEAD` means the
 /// owner moved `HEAD` by hand: only a file missing on disk is restored; an existing file is never
 /// overwritten (no guessing which version is a crash leftover, ※ round 3). A blob that cannot be
 /// read, a file that cannot be restored and a `.git/index` that cannot be written are warnings,
 /// never a failed start (round 3 #9).
 fn restore_from_head(root: &Path) -> Result<(String, Vec<IndexedDoc>), MemoryError> {
-    let repo = gix::open(root).map_err(|e| git_err("open")(&e))?;
+    let repo = open_gix_repo(root)?;
     let Ok(head_id) = repo.head_id() else {
         return Ok((UNBORN.to_owned(), Vec::new()));
     };
@@ -1260,7 +1372,7 @@ fn restore_from_head(root: &Path) -> Result<(String, Vec<IndexedDoc>), MemoryErr
 }
 
 fn read_history(root: &Path, limit: usize) -> Result<Vec<CommitSummary>, MemoryError> {
-    let repo = gix::open(root).map_err(|e| git_err("open")(&e))?;
+    let repo = open_gix_repo(root)?;
     let Ok(head_id) = repo.head_id() else {
         return Ok(Vec::new());
     };

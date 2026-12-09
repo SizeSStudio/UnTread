@@ -325,6 +325,9 @@ pub fn is_birth_profile_path(rel_path: &str) -> bool {
 /// Title of an owner-private document outside `SelfScope::Full`: the file name only (※ round 3 new
 /// finding 6). Never a line of the body, not even a Markdown `# ` heading, which may carry birth
 /// data; the only text beyond it is an explicit [`scoped_summary`].
+///
+/// Reminder (round 4 #7): because non-`Full` callers can see file and directory names under
+/// `self/`, owner-private file names should not contain sensitive literals.
 pub fn scoped_title(rel_path: &str) -> String {
     rel_path.rsplit('/').next().unwrap_or(rel_path).to_owned()
 }
