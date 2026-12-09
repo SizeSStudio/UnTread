@@ -4,18 +4,21 @@
 //! 1. [`Boot::load`], before anything opens: `secrets.env` (refuse to start on a loose or foreign file)
 //!    and `config/` settings. Secrets (and the relay token) go into the process's one [`SecretRegistry`]
 //!    at once; the binary builds `UntreadMcp` with that same registry.
-//! 2. [`Boot::start`], after the API is built: timers with their handlers, and the services added by the
-//!    later hub-boot PRs. Returns [`Services`], which owns every task; dropping it stops them.
+//! 2. [`Boot::start`], after the API is built: the outbox, its sender and approval cards, the Feishu long
+//!    connection with backfill, triage, CardKit streaming of DM replies, `jobs.yaml` and the timers with
+//!    their handlers. Returns [`Services`], which owns every task; dropping it stops them.
 //!
 //! Layout and key names: `docs/tech/v030/ut-home.md`.
 
 pub mod feishu_in;
+pub mod feishu_out;
+pub mod jobs;
 mod private_file;
 pub mod secrets;
 pub mod settings;
+pub mod stream;
 pub mod triage;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::api::Api;
@@ -26,10 +29,12 @@ use crate::home::UtHome;
 use crate::lane::Lanes;
 use crate::mcp::redact::SecretRegistry;
 use crate::node::NodeHub;
-use crate::store::Store;
+use crate::outbox::Outbox;
+use crate::store::{Store, StoreError};
 use crate::timers::{TimerClock, Timers};
 
 pub use feishu_in::{FeishuApp, FeishuIn, FeishuOff};
+pub use feishu_out::FeishuOut;
 pub use secrets::{Secrets, SecretsError};
 pub use settings::{FeishuMode, Settings, SettingsError};
 
@@ -66,6 +71,10 @@ pub struct Deps {
 /// Running services. Dropping it aborts their tasks.
 pub struct Services {
     pub timers: Timers,
+    /// The hub's one outbox (the MCP layer's `OutboxPort` must be this instance: cards watch its signal).
+    pub outbox: Outbox,
+    /// Sender and approval cards; `None` in shadow mode.
+    pub out: Option<FeishuOut>,
     /// `Err` = why Feishu is not running.
     pub feishu: Result<FeishuIn, FeishuOff>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -120,41 +129,86 @@ impl Boot {
     }
 
     pub async fn start(&self, deps: Deps) -> Result<Services, BootError> {
+        let settings = &self.settings;
+        let shadow = settings.feishu_mode == FeishuMode::Shadow;
         let mut tasks = Vec::new();
-        let app = FeishuApp::from_boot(
-            &self.settings,
-            self.secrets.feishu_app(),
-            self.secrets.redactor(),
-        )?;
+        let outbox = Outbox::new(deps.store.clone());
+        let app =
+            FeishuApp::from_boot(settings, self.secrets.feishu_app(), self.secrets.redactor())?;
+
+        // Out first: the long connection hands card clicks to the approval cards.
+        let out = (!shadow).then(|| {
+            let mut out = FeishuOut::build(&outbox, settings, app.as_ref().ok(), None);
+            out.run(settings);
+            out
+        });
+        if shadow {
+            tracing::info!("outbox sender and approval cards off (shadow mode)");
+        }
+
         let feishu = match &app {
-            Ok(app) => Ok(FeishuIn::start(
-                app,
-                &self.settings,
-                deps.store.clone(),
-                Arc::new(NoopCardSink),
-                None,
-                Vec::new(),
-            )?),
+            Ok(app) => {
+                let (cards, updater, hooks) = match &out {
+                    Some(o) => (o.card_sink(), o.updater(), o.reconnect_hooks()),
+                    None => (None, None, Vec::new()),
+                };
+                Ok(FeishuIn::start(
+                    app,
+                    settings,
+                    deps.store.clone(),
+                    cards.unwrap_or_else(|| Arc::new(NoopCardSink)),
+                    updater,
+                    hooks,
+                )?)
+            }
             Err(off) => {
                 tracing::info!("feishu {}", off.as_str());
                 Err(*off)
             }
         };
-        if feishu.is_ok() && self.settings.hub.triage.enabled != Some(false) {
-            tasks.push(triage::spawn_loop(
-                deps.store.clone(),
-                deps.lanes.clone(),
-                Arc::new(deps.nodes.clone()),
-                deps.roles.clone(),
-                self.settings.triage(),
-                self.settings.triage_interval(),
-            ));
+        if let Ok(app) = &app {
+            if settings.hub.triage.enabled != Some(false) {
+                tasks.push(triage::spawn_loop(
+                    deps.store.clone(),
+                    deps.lanes.clone(),
+                    Arc::new(deps.nodes.clone()),
+                    deps.roles.clone(),
+                    settings.triage(),
+                    settings.triage_interval(),
+                ));
+            }
+            if settings.hub.feishu.stream_replies != Some(false) {
+                tasks.push(stream::spawn(
+                    deps.api.clone(),
+                    deps.store.clone(),
+                    Arc::new(app.api.clone()),
+                    settings.cardkit(),
+                ));
+            }
         }
 
         let timers = Timers::new(deps.store.clone(), TimerClock::from_env());
-        tasks.push(timers.spawn(HashMap::new()));
+        let (jobs, problems) = jobs::read_jobs(&settings.config_dir.join("jobs.yaml"));
+        for p in &problems {
+            tracing::warn!("{p}");
+        }
+        let clock = timers.clock().clone();
+        let active = deps
+            .store
+            .write(move |tx| jobs::sync_jobs_in_tx(tx, &jobs, &clock))
+            .await
+            .map_err(|e: StoreError| BootError::Start(format!("jobs.yaml: {e}")))?;
+        tracing::info!(active, "jobs.yaml loaded");
+        let handlers = jobs::handlers(
+            out.as_ref().map(|o| o.kicker()),
+            deps.nodes.clone(),
+            deps.lanes.clone(),
+        );
+        tasks.push(timers.spawn_with_alerts(handlers, jobs::alert_sink(deps.lanes.clone())));
         Ok(Services {
             timers,
+            outbox,
+            out,
             feishu,
             tasks,
         })
