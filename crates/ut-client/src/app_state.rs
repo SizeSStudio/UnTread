@@ -26,6 +26,7 @@ use crate::blob_spool::{
 use crate::connection::ConnectionState;
 use crate::diff_parser::{ParsedFileDiff, parse_diff_payload};
 use crate::fake_hub::{DEMO_DEVICE_SEED, DEMO_HUB_ID, FakeHub};
+use crate::hub_link::DesktopTransport;
 use crate::keystore::{DeviceKeyStore, DeviceKeypair};
 use crate::pairing::{execute_pairing, parse_invite_link, unpair_hub};
 use crate::platform::{self, KeystoreBackend};
@@ -238,7 +239,7 @@ struct PendingMessageUpload {
 
 /// Complete desktop application state (pure Rust, zero nsh dependency).
 pub struct DesktopAppState {
-    pub session: ClientSession<FakeHubTransport>,
+    pub session: ClientSession<DesktopTransport>,
     /// True when connected to the built-in in-memory `FakeHub` demo instead of a live hub.
     pub is_demo_mode: bool,
     /// When `true`, exposes debug/demo simulation controls (hidden from normal UI by default).
@@ -258,6 +259,8 @@ pub struct DesktopAppState {
     pub active_lane: LaneId,
     /// Open concurrent threads pinned in the multi-thread tab strip (12 §5.1).
     pub open_threads: Vec<LaneId>,
+    /// Drives the session over a live link (drops, refusals, redials); `None` in demo mode.
+    pub reconnector: Option<crate::hub_link::Reconnector>,
     /// Whether the right-side Diff inspector is currently open on the thread screen.
     pub show_diff: bool,
     /// Currently selected file path inside the Diff inspector.
@@ -335,7 +338,7 @@ impl DesktopAppState {
         let mut session = ClientSession::new(
             profile,
             default_desktop_version(),
-            transport,
+            DesktopTransport::from(transport),
             cache_store.clone(),
         );
         let _ = session.connect_and_bootstrap();
@@ -367,6 +370,7 @@ impl DesktopAppState {
             route: DesktopRoute::MainChat,
             active_lane: LaneId::from("console:main"),
             open_threads: Vec::new(),
+            reconnector: None,
             show_diff: false,
             selected_diff_file: None,
             show_progress: false,
@@ -547,6 +551,23 @@ impl DesktopAppState {
         })
     }
 
+    /// Switches to a live hub: `session` runs over a [`crate::hub_link::RelayHubTransport`] and
+    /// `reconnector` keeps it connected. The demo hub and its controls are left behind.
+    pub fn attach_live(
+        &mut self,
+        session: ClientSession<DesktopTransport>,
+        reconnector: crate::hub_link::Reconnector,
+    ) {
+        self.save_active_draft();
+        self.session.persist_cache();
+        self.session = session;
+        self.reconnector = Some(reconnector);
+        self.is_demo_mode = false;
+        self.show_demo_controls = false;
+        self.reset_per_hub_ui_state();
+        self.hydrate_initial_views_from_session();
+    }
+
     /// Polls any pending asynchronous transport frames, background G3 attachment uploads, and
     /// write outcomes.
     ///
@@ -557,7 +578,15 @@ impl DesktopAppState {
     pub fn poll_events(&mut self) -> bool {
         let mut chunk_budget = MAX_UPLOAD_CHUNKS_PER_POLL;
         let mut progressed = self.advance_uploads(&mut chunk_budget);
-        let frames = self.session.drive_to_idle().unwrap_or(0);
+        let frames = match &mut self.reconnector {
+            // Live: a transport error is a drop (writes back to Pending, backoff, redial), not lost.
+            Some(r) => match r.pump(&mut self.session) {
+                crate::hub_link::Pumped::Frames(n) => n,
+                crate::hub_link::Pumped::Dropped(_) => 1,
+                crate::hub_link::Pumped::Redialling | crate::hub_link::Pumped::Terminal => 0,
+            },
+            None => self.session.drive_to_idle().unwrap_or(0),
+        };
         if frames > 0 {
             progressed = true;
         }
@@ -771,13 +800,13 @@ impl DesktopAppState {
                 let mut new_session = ClientSession::new(
                     paired.profile,
                     default_desktop_version(),
-                    pair_transport,
+                    DesktopTransport::from(pair_transport),
                     self.cache_store.clone(),
                 );
                 if let Ok(kp) = self.key_store.load(&new_hub_id) {
                     let dev_id = new_device_id.clone();
-                    new_session.set_challenge_signer(Box::new(move |ch| {
-                        kp.sign_challenge(dev_id.clone(), &[0u8; 32], ch)
+                    new_session.set_challenge_signer(Box::new(move |ch, h| {
+                        kp.sign_challenge(dev_id.clone(), h, ch)
                             .map_err(|e| e.to_string())
                     }));
                 }
@@ -1377,13 +1406,13 @@ impl DesktopAppState {
 
     /// Feeds simulated streaming `Delta`/`Snapshot` frames on the active lane through `FakeHub`.
     pub fn simulate_live_stream_on_active_lane(&mut self) {
+        // Demo controls drive the in-memory hub; a live link has none.
+        let Some(fake) = self.session.transport.fake_mut() else {
+            return;
+        };
         let lane = self.active_lane.clone();
-        let frames = self
-            .session
-            .transport
-            .hub
-            .emit_simulated_stream(&lane, DEMO_STREAM_CHUNKS);
-        self.session.transport.push_server_frames(frames);
+        let frames = fake.hub.emit_simulated_stream(&lane, DEMO_STREAM_CHUNKS);
+        fake.push_server_frames(frames);
         let _ = self.poll_events();
     }
 
@@ -2146,16 +2175,22 @@ impl DesktopAppState {
 
     /// Simulates an external draft edit on `outbox_id` WITHOUT pushing the durable update first.
     pub fn simulate_stale_conflict_on_outbox(&mut self, outbox_id: &OutboxId) {
-        let _ = self
-            .session
-            .transport
+        // Demo controls drive the in-memory hub; a live link has none.
+        let Some(fake) = self.session.transport.fake_mut() else {
+            return;
+        };
+        let _ = fake
             .hub
             .simulate_external_outbox_edit(outbox_id, "外部更新版本：周四 16:00 切换排班接口 v2。");
     }
 
     /// Simulates switching the main agent seat to the VPS fallback node (`claude-agent-acp`).
     pub fn simulate_seat_fallback(&mut self) {
-        let frames = self.session.transport.hub.set_seat_state(
+        // Demo controls drive the in-memory hub; a live link has none.
+        let Some(fake) = self.session.transport.fake_mut() else {
+            return;
+        };
+        let frames = fake.hub.set_seat_state(
             SeatPhase::Active,
             AgentSlot::Fallback,
             Some(("node-vps-fallback", "VPS 兜底节点", false)),
@@ -2163,14 +2198,18 @@ impl DesktopAppState {
             Vec::new(),
             vec!["local-notes/shift-private.md".to_owned()],
         );
-        self.session.transport.push_server_frames(frames);
+        fake.push_server_frames(frames);
         let _ = self.poll_events();
         self.notice = Some("席位已切换至 VPS 兜底期（claude-agent-acp）".to_owned());
     }
 
     /// Simulates seat `Blocked` (no available fallback) -> seat lanes become read-only.
     pub fn simulate_seat_blocked(&mut self) {
-        let frames = self.session.transport.hub.set_seat_state(
+        // Demo controls drive the in-memory hub; a live link has none.
+        let Some(fake) = self.session.transport.fake_mut() else {
+            return;
+        };
+        let frames = fake.hub.set_seat_state(
             SeatPhase::Blocked,
             AgentSlot::Primary,
             Some(("node-mac-main", "Mac 节点", true)),
@@ -2178,14 +2217,18 @@ impl DesktopAppState {
             vec![SeatWait::PrimaryAgent, SeatWait::PreferredNode],
             Vec::new(),
         );
-        self.session.transport.push_server_frames(frames);
+        fake.push_server_frames(frames);
         let _ = self.poll_events();
         self.notice = Some("席位受阻：等 agy / 等 Mac，主对话只读".to_owned());
     }
 
     /// Restores the main agent seat to preferred Mac primary (`agy`).
     pub fn simulate_seat_restore_primary(&mut self) {
-        let frames = self.session.transport.hub.set_seat_state(
+        // Demo controls drive the in-memory hub; a live link has none.
+        let Some(fake) = self.session.transport.fake_mut() else {
+            return;
+        };
+        let frames = fake.hub.set_seat_state(
             SeatPhase::Active,
             AgentSlot::Primary,
             Some(("node-mac-main", "Mac 节点", true)),
@@ -2193,7 +2236,7 @@ impl DesktopAppState {
             Vec::new(),
             Vec::new(),
         );
-        self.session.transport.push_server_frames(frames);
+        fake.push_server_frames(frames);
         let _ = self.poll_events();
         self.notice = Some("席位已切回首选 Mac 节点（agy）".to_owned());
     }
@@ -3242,14 +3285,14 @@ mod tests {
         app.open_project(pid, ProjectTab::Threads);
         let original_lane = app.active_lane.clone();
 
-        app.session.transport.set_deferred(true);
+        app.session.transport.expect_fake().set_deferred(true);
         assert!(
             app.create_thread_in_active_project(Some("异步新线程".to_owned()))
                 .is_none()
         );
         assert_eq!(app.active_lane, original_lane);
 
-        app.session.transport.deliver_all();
+        app.session.transport.expect_fake().deliver_all();
         assert!(app.poll_events());
         assert_ne!(app.active_lane, original_lane);
         assert_eq!(
@@ -3261,11 +3304,11 @@ mod tests {
     #[test]
     fn deferred_pair_invite_shows_link_when_late_reply_arrives() {
         let mut app = DesktopAppState::new_connected_demo();
-        app.session.transport.set_deferred(true);
+        app.session.transport.expect_fake().set_deferred(true);
         app.generate_pair_invite();
         assert!(app.generated_invite_link.is_none());
 
-        app.session.transport.deliver_all();
+        app.session.transport.expect_fake().deliver_all();
         assert!(app.poll_events());
         assert!(
             app.generated_invite_link
@@ -3304,7 +3347,7 @@ mod tests {
         assert_eq!(user_item.attachments.len(), 1);
         assert!(user_item.attachments[0].0.starts_with("blob:"));
 
-        let _ = app.session.transport.hub.set_seat_state(
+        let _ = app.session.transport.expect_fake().hub.set_seat_state(
             SeatPhase::Blocked,
             AgentSlot::Primary,
             Some(("node-mac-main", "Mac 节点", true)),
@@ -3340,7 +3383,7 @@ mod tests {
         let mut session = ClientSession::new(
             profile,
             crate::session::default_desktop_version(),
-            transport,
+            DesktopTransport::from(transport),
             Some(cache.clone()),
         );
         session.connect_and_bootstrap().expect("connect");
@@ -3364,38 +3407,44 @@ mod tests {
 
         // Enable deferred transport so we deterministically verify off-UI-thread spooling and
         // per-poll chunk pacing without any machine-speed / wall-clock assertions.
-        app.session.transport.set_deferred(true);
+        app.session.transport.expect_fake().set_deferred(true);
         assert!(app.submit_composer());
         assert!(app.has_active_uploads());
         // Spooling happens on a background thread, so zero BlobPut frames were sent synchronously.
-        assert_eq!(app.session.transport.pending_outbound_count(), 0);
+        assert_eq!(
+            app.session.transport.expect_fake().pending_outbound_count(),
+            0
+        );
 
         // Wait for the background spool thread to finish and enqueue chunk 1 only.
         for _ in 0..20_000 {
             app.poll_events();
-            if app.session.transport.pending_outbound_count() > 0 {
+            if app.session.transport.expect_fake().pending_outbound_count() > 0 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(
-            app.session.transport.pending_outbound_count(),
+            app.session.transport.expect_fake().pending_outbound_count(),
             1,
             "first poll after spool must enqueue only chunk 1, never all 65 chunks"
         );
-        assert!(app.session.transport.hub.blobs.is_empty());
+        assert!(app.session.transport.expect_fake().hub.blobs.is_empty());
 
         // Deliver chunk 1 (complete=false) -> poll advances only to chunk 2; blob still incomplete.
-        assert!(app.session.transport.deliver_next());
+        assert!(app.session.transport.expect_fake().deliver_next());
         assert!(app.poll_events());
         assert!(app.has_active_uploads());
-        assert_eq!(app.session.transport.pending_outbound_count(), 1);
-        assert!(app.session.transport.hub.blobs.is_empty());
+        assert_eq!(
+            app.session.transport.expect_fake().pending_outbound_count(),
+            1
+        );
+        assert!(app.session.transport.expect_fake().hub.blobs.is_empty());
 
         // Deliver chunk 2 and switch to immediate delivery to verify the per-poll chunk budget
         // (`MAX_UPLOAD_CHUNKS_PER_POLL`): remaining 63 chunks MUST span multiple poll_events() calls.
-        assert!(app.session.transport.deliver_next());
-        app.session.transport.set_deferred(false);
+        assert!(app.session.transport.expect_fake().deliver_next());
+        app.session.transport.expect_fake().set_deferred(false);
         let mut streaming_polls = 0usize;
         while app.has_active_uploads() {
             assert!(
@@ -3413,10 +3462,11 @@ mod tests {
         );
 
         // Verify FakeHub received the exact 4 MiB blob and ThreadSend carries its BlobRef.
-        assert_eq!(app.session.transport.hub.blobs.len(), 1);
+        assert_eq!(app.session.transport.expect_fake().hub.blobs.len(), 1);
         let (stored_sha, stored_bytes) = app
             .session
             .transport
+            .expect_fake()
             .hub
             .blobs
             .iter()
@@ -3470,7 +3520,7 @@ mod tests {
         app.composer.attachments.clear();
 
         // 2. Multi-chunk deferred upload (150 KiB = 3 chunks): ThreadSend only fires after chunk 3.
-        app.session.transport.set_deferred(true);
+        app.session.transport.expect_fake().set_deferred(true);
         let payload = vec![0x5Au8; 150 * 1024];
         app.composer.set_draft("分片上传测试");
         app.composer.add_attachment_with_bytes(
@@ -3483,7 +3533,7 @@ mod tests {
         // Wait for background spooling thread to finish and enqueue chunk 1.
         for _ in 0..200 {
             app.poll_events();
-            if app.session.transport.pending_outbound_count() > 0 {
+            if app.session.transport.expect_fake().pending_outbound_count() > 0 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -3497,7 +3547,7 @@ mod tests {
             .count();
 
         // Chunk 1 -> complete == false -> ThreadSend NOT sent yet.
-        assert!(app.session.transport.deliver_next());
+        assert!(app.session.transport.expect_fake().deliver_next());
         app.poll_events();
         assert!(app.has_active_uploads());
         assert_eq!(
@@ -3511,15 +3561,15 @@ mod tests {
         );
 
         // Chunk 2 -> complete == false -> still waiting.
-        assert!(app.session.transport.deliver_next());
+        assert!(app.session.transport.expect_fake().deliver_next());
         app.poll_events();
         assert!(app.has_active_uploads());
 
         // Chunk 3 -> complete == true -> ThreadSend enqueued and delivered.
-        assert!(app.session.transport.deliver_next());
+        assert!(app.session.transport.expect_fake().deliver_next());
         app.poll_events();
         assert!(!app.has_active_uploads());
-        assert!(app.session.transport.deliver_all() >= 1);
+        assert!(app.session.transport.expect_fake().deliver_all() >= 1);
         app.poll_events();
         assert_eq!(
             app.session
@@ -3552,7 +3602,7 @@ mod tests {
     #[test]
     fn upload_disconnect_mid_stream_fails_in_flight_chunks_and_restores_composer() {
         let mut app = DesktopAppState::new_connected_demo();
-        app.session.transport.set_deferred(true);
+        app.session.transport.expect_fake().set_deferred(true);
 
         let payload = vec![0x7Bu8; 150 * 1024]; // 3 x 64 KiB chunks
         app.composer.set_draft("断线后必须恢复的消息正文");
@@ -3574,7 +3624,7 @@ mod tests {
         // Wait for background spooling to enqueue chunk 1.
         for _ in 0..200 {
             app.poll_events();
-            if app.session.transport.pending_outbound_count() > 0 {
+            if app.session.transport.expect_fake().pending_outbound_count() > 0 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
@@ -3582,7 +3632,7 @@ mod tests {
         assert_eq!(app.session.pending_blob_put_count(), 1);
 
         // Deliver chunk 1 (complete=false) -> app sends chunk 2 which stays in-flight.
-        assert!(app.session.transport.deliver_next());
+        assert!(app.session.transport.expect_fake().deliver_next());
         app.poll_events();
         assert!(app.has_active_uploads());
         assert_eq!(app.session.pending_blob_put_count(), 1);
@@ -3639,7 +3689,7 @@ mod tests {
      {
         let mut app = DesktopAppState::new_connected_demo();
         let lane_a = LaneId::from("console:main");
-        app.session.transport.set_deferred(true);
+        app.session.transport.expect_fake().set_deferred(true);
 
         let payload = vec![0x33u8; 150 * 1024];
         app.composer.set_draft("线程A带附件消息");
@@ -3652,7 +3702,7 @@ mod tests {
         assert!(app.submit_composer());
         for _ in 0..2000 {
             app.poll_events();
-            if app.session.transport.pending_outbound_count() > 0 {
+            if app.session.transport.expect_fake().pending_outbound_count() > 0 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -3690,7 +3740,7 @@ mod tests {
         assert!(!notice.contains("已恢复到当前输入框"));
 
         // Reconnect and one-click retry the unsent entry -> succeeds and leaves lane B composer untouched.
-        app.session.transport.set_deferred(false);
+        app.session.transport.expect_fake().set_deferred(false);
         app.session.connect_and_bootstrap().expect("reconnect");
         assert!(app.retry_failed_unsent(&lane_a, entry_id));
         assert!(app.failed_unsent_for_lane(&lane_a).is_empty());
@@ -3723,7 +3773,7 @@ mod tests {
     fn upload_disconnect_after_typing_next_message_keeps_unsent_entry_without_mixing() {
         let mut app = DesktopAppState::new_connected_demo();
         let lane = LaneId::from("console:main");
-        app.session.transport.set_deferred(true);
+        app.session.transport.expect_fake().set_deferred(true);
 
         let payload = vec![0x44u8; 150 * 1024];
         app.composer.set_draft("第一条带附件消息");
@@ -3736,7 +3786,7 @@ mod tests {
         assert!(app.submit_composer());
         for _ in 0..2000 {
             app.poll_events();
-            if app.session.transport.pending_outbound_count() > 0 {
+            if app.session.transport.expect_fake().pending_outbound_count() > 0 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -3786,7 +3836,7 @@ mod tests {
 
         // Part 1: HubFrame::Reset (Connected -> Bootstrapping) must NOT abort an in-flight upload.
         let mut app = DesktopAppState::new_connected_demo();
-        app.session.transport.set_deferred(true);
+        app.session.transport.expect_fake().set_deferred(true);
         let payload = vec![0x61u8; 100 * 1024]; // 2 chunks
         app.composer.set_draft("Reset 后应继续上传");
         app.composer.add_attachment_with_bytes(
@@ -3798,7 +3848,7 @@ mod tests {
         assert!(app.submit_composer());
         for _ in 0..2000 {
             app.poll_events();
-            if app.session.transport.pending_outbound_count() > 0 {
+            if app.session.transport.expect_fake().pending_outbound_count() > 0 {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -3808,6 +3858,7 @@ mod tests {
         // Hub sends Reset -> connection enters Bootstrapping (NOT connected, NOT reconnecting/terminal).
         app.session
             .transport
+            .expect_fake()
             .push_server_frames(vec![HubFrame::Reset]);
         app.poll_events();
         assert!(matches!(
@@ -3821,8 +3872,8 @@ mod tests {
         assert!(app.composer.draft.is_empty());
 
         // Deliver Bootstrap + remaining upload chunks -> completes cleanly!
-        app.session.transport.set_deferred(false);
-        app.session.transport.deliver_all();
+        app.session.transport.expect_fake().set_deferred(false);
+        app.session.transport.expect_fake().deliver_all();
         for _ in 0..2000 {
             app.poll_events();
             if !app.has_active_uploads() {
@@ -3831,13 +3882,13 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(!app.has_active_uploads());
-        assert_eq!(app.session.transport.hub.blobs.len(), 1);
+        assert_eq!(app.session.transport.expect_fake().hub.blobs.len(), 1);
 
         // Part 2 (mutation guard): Hub sends Refused(DeviceRevoked) mid-upload WITHOUT calling
         // `session.on_disconnected()`, so `blob_put_outcomes` is empty. Only the connection-state
         // fallback in `advance_uploads` can fail & exit this upload!
         let mut app2 = DesktopAppState::new_connected_demo();
-        app2.session.transport.set_deferred(true);
+        app2.session.transport.expect_fake().set_deferred(true);
         let payload2 = vec![0x62u8; 100 * 1024];
         app2.composer.set_draft("终态兜底必须触发");
         app2.composer.add_attachment_with_bytes(
@@ -3849,7 +3900,13 @@ mod tests {
         assert!(app2.submit_composer());
         for _ in 0..2000 {
             app2.poll_events();
-            if app2.session.transport.pending_outbound_count() > 0 {
+            if app2
+                .session
+                .transport
+                .expect_fake()
+                .pending_outbound_count()
+                > 0
+            {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -3858,6 +3915,7 @@ mod tests {
 
         app2.session
             .transport
+            .expect_fake()
             .push_server_frames(vec![HubFrame::Refused(HandshakeRefusal {
                 reason: RefusalReason::DeviceRevoked,
                 message: "设备已吊销".to_owned(),
@@ -3899,8 +3957,8 @@ mod tests {
 
     /// Helper: delivers any held batch-2 Durable events when running in split mode.
     fn flush_split_events(app: &mut DesktopAppState) {
-        if app.session.transport.held_event_count() > 0 {
-            app.session.transport.deliver_held_events();
+        if app.session.transport.expect_fake().held_event_count() > 0 {
+            app.session.transport.expect_fake().deliver_held_events();
             app.poll_events();
         }
     }
@@ -3911,7 +3969,10 @@ mod tests {
     fn outbox_unsaved_edit_blocks_approval_of_old_server_draft_3a() {
         for split in [false, true] {
             let mut app = DesktopAppState::new_connected_demo();
-            app.session.transport.set_split_reply_and_events(split);
+            app.session
+                .transport
+                .expect_fake()
+                .set_split_reply_and_events(split);
             let ob_id = OutboxId::from("ob_harbor_vendor_2");
             assert!(app.can_approve_outbox(&ob_id));
 
@@ -3922,7 +3983,7 @@ mod tests {
             assert!(!app.approve_outbox(&ob_id));
             flush_split_events(&mut app);
             assert_eq!(
-                app.session.transport.hub.outbox[&ob_id].status,
+                app.session.transport.expect_fake().hub.outbox[&ob_id].status,
                 OutboxStatus::QueuedUnsent
             );
         }
@@ -3935,16 +3996,23 @@ mod tests {
     fn outbox_and_waiting_external_durable_v2_prevents_unseen_approval_and_silent_overwrite_3b() {
         for split in [false, true] {
             let mut app = DesktopAppState::new_connected_demo();
-            app.session.transport.set_split_reply_and_events(split);
+            app.session
+                .transport
+                .expect_fake()
+                .set_split_reply_and_events(split);
             let ob_id = OutboxId::from("ob_harbor_vendor_2");
             let appr_id = ApprovalId::from("ap_send_vendor");
 
             let frames = app
                 .session
                 .transport
+                .expect_fake()
                 .hub
                 .simulate_external_outbox_edit(&ob_id, "别处改的 v2 正文（我还没看过）");
-            app.session.transport.push_server_frames(frames);
+            app.session
+                .transport
+                .expect_fake()
+                .push_server_frames(frames);
             app.poll_events();
 
             assert_eq!(app.session.store.outbox[&ob_id].draft_version, 2);
@@ -3958,7 +4026,7 @@ mod tests {
             app.save_outbox_edit(ob_id.clone());
             flush_split_events(&mut app);
             assert_eq!(
-                app.session.transport.hub.outbox[&ob_id].text,
+                app.session.transport.expect_fake().hub.outbox[&ob_id].text,
                 "别处改的 v2 正文（我还没看过）"
             );
             assert_eq!(app.outbox_draft_text(&ob_id), "我基于 v1 的改稿");
@@ -3967,7 +4035,7 @@ mod tests {
             flush_split_events(&mut app);
             assert!(app.conflict_notice.is_some());
             assert_eq!(
-                app.session.transport.hub.outbox[&ob_id].status,
+                app.session.transport.expect_fake().hub.outbox[&ob_id].status,
                 OutboxStatus::QueuedUnsent
             );
 
@@ -3979,7 +4047,7 @@ mod tests {
             flush_split_events(&mut app);
             assert!(app.conflict_notice.is_some());
             assert_eq!(
-                app.session.transport.hub.outbox[&ob_id].status,
+                app.session.transport.expect_fake().hub.outbox[&ob_id].status,
                 OutboxStatus::QueuedUnsent
             );
 
@@ -3994,7 +4062,7 @@ mod tests {
             let _ = app.approve_outbox(&ob_id);
             flush_split_events(&mut app);
             assert_eq!(
-                app.session.transport.hub.outbox[&ob_id].status,
+                app.session.transport.expect_fake().hub.outbox[&ob_id].status,
                 OutboxStatus::Approved
             );
         }
@@ -4007,20 +4075,24 @@ mod tests {
     fn n1_save_reply_never_adopts_external_v3_as_my_saved_draft() {
         for split in [false, true] {
             let mut app = DesktopAppState::new_connected_demo();
-            app.session.transport.set_split_reply_and_events(split);
+            app.session
+                .transport
+                .expect_fake()
+                .set_split_reply_and_events(split);
             let ob_id = OutboxId::from("ob_harbor_vendor_2");
             let appr_id = ApprovalId::from("ap_send_vendor");
 
-            app.session.transport.set_deferred(true);
+            app.session.transport.expect_fake().set_deferred(true);
             app.set_outbox_draft(ob_id.clone(), "我提交的 v2 文本".to_owned());
             app.save_outbox_edit(ob_id.clone());
 
             // Hub processes my v1->v2 edit, THEN before I finish syncing the durable stream,
             // someone else edits v2->v3 on the hub!
-            assert_eq!(app.session.transport.deliver_all(), 1);
+            assert_eq!(app.session.transport.expect_fake().deliver_all(), 1);
             let v3_frames = app
                 .session
                 .transport
+                .expect_fake()
                 .hub
                 .simulate_external_outbox_edit(&ob_id, "别人紧接着改的 v3 文本（我没看过）");
             if split {
@@ -4028,12 +4100,18 @@ mod tests {
                 app.poll_events();
                 assert_eq!(app.outbox_draft_text(&ob_id), "我提交的 v2 文本");
                 // Batch 2: Durable(v2) followed in order by Durable(v3) arrive together.
-                app.session.transport.deliver_held_events();
-                app.session.transport.push_server_frames(v3_frames);
+                app.session.transport.expect_fake().deliver_held_events();
+                app.session
+                    .transport
+                    .expect_fake()
+                    .push_server_frames(v3_frames);
                 app.poll_events();
             } else {
                 // Combined batch: Reply(v2), Durable(v2), and Durable(v3) arrive before outcome runs.
-                app.session.transport.push_server_frames(v3_frames);
+                app.session
+                    .transport
+                    .expect_fake()
+                    .push_server_frames(v3_frames);
                 app.poll_events();
             }
 
@@ -4055,7 +4133,10 @@ mod tests {
     #[test]
     fn n4_split_batch_save_reply_before_durable_never_snaps_editor_back_to_v1() {
         let mut app = DesktopAppState::new_connected_demo();
-        app.session.transport.set_split_reply_and_events(true);
+        app.session
+            .transport
+            .expect_fake()
+            .set_split_reply_and_events(true);
         let ob_id = OutboxId::from("ob_harbor_vendor_2");
         let appr_id = ApprovalId::from("ap_send_vendor");
 
@@ -4064,7 +4145,7 @@ mod tests {
 
         // Batch 1 delivered Reply ONLY; Durable v2 is still held in batch 2.
         assert_eq!(app.session.store.outbox[&ob_id].draft_version, 1);
-        assert!(app.session.transport.held_event_count() >= 1);
+        assert!(app.session.transport.expect_fake().held_event_count() >= 1);
         // Editor MUST keep my v2 text (NOT snap back to old v1!) and block approval until synced.
         assert_eq!(app.outbox_draft_text(&ob_id), "我修改后的 v2 正式稿");
         assert!(!app.can_approve_outbox(&ob_id));
@@ -4087,7 +4168,10 @@ mod tests {
     fn n2_conflict_banner_v2_confirm_refuses_to_ack_v3_and_refreshes_banner() {
         for split in [false, true] {
             let mut app = DesktopAppState::new_connected_demo();
-            app.session.transport.set_split_reply_and_events(split);
+            app.session
+                .transport
+                .expect_fake()
+                .set_split_reply_and_events(split);
             let ob_id = OutboxId::from("ob_harbor_vendor_2");
             let appr_id = ApprovalId::from("ap_send_vendor");
 
@@ -4105,9 +4189,13 @@ mod tests {
             let v3_frames = app
                 .session
                 .transport
+                .expect_fake()
                 .hub
                 .simulate_external_outbox_edit(&ob_id, "外部再次修改 v3 正文（我尚未看过）");
-            app.session.transport.push_server_frames(v3_frames);
+            app.session
+                .transport
+                .expect_fake()
+                .push_server_frames(v3_frames);
             app.poll_events();
             assert_eq!(app.session.store.approvals[&appr_id].draft_version, 3);
 
@@ -4133,7 +4221,7 @@ mod tests {
             // Now approve v3 and assert split-batch window invariants BEFORE Durable arrives!
             app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(3));
             if split {
-                assert!(app.session.transport.held_event_count() >= 1);
+                assert!(app.session.transport.expect_fake().held_event_count() >= 1);
                 assert_eq!(
                     app.session.store.approvals[&appr_id].status,
                     ApprovalStatus::Pending
@@ -4159,7 +4247,10 @@ mod tests {
     fn n2_stale_banner_path_v2_confirm_refuses_to_ack_v3_and_refreshes_banner() {
         for split in [false, true] {
             let mut app = DesktopAppState::new_connected_demo();
-            app.session.transport.set_split_reply_and_events(split);
+            app.session
+                .transport
+                .expect_fake()
+                .set_split_reply_and_events(split);
             let ob_id = OutboxId::from("ob_harbor_vendor_2");
             let appr_id = ApprovalId::from("ap_send_vendor");
 
@@ -4167,9 +4258,13 @@ mod tests {
             let v2_frames = app
                 .session
                 .transport
+                .expect_fake()
                 .hub
                 .simulate_external_outbox_edit(&ob_id, "外部更新 v2（过期横幅路径）");
-            app.session.transport.push_server_frames(v2_frames);
+            app.session
+                .transport
+                .expect_fake()
+                .push_server_frames(v2_frames);
             app.poll_events();
             assert!(app.conflict_notice.is_none());
             assert!(app.approval_is_stale(&appr_id));
@@ -4183,9 +4278,13 @@ mod tests {
             let v3_frames = app
                 .session
                 .transport
+                .expect_fake()
                 .hub
                 .simulate_external_outbox_edit(&ob_id, "外部更新 v3（用户未看过）");
-            app.session.transport.push_server_frames(v3_frames);
+            app.session
+                .transport
+                .expect_fake()
+                .push_server_frames(v3_frames);
             app.poll_events();
             assert_eq!(app.session.store.approvals[&appr_id].draft_version, 3);
             // Pinned banner MUST STILL report v2 (NOT silently jump to v3!).
@@ -4213,7 +4312,10 @@ mod tests {
     fn n3_retry_checks_buffer_sends_draft_version_and_hub_enforces_approved_current_version() {
         for split in [false, true] {
             let mut app = DesktopAppState::new_connected_demo();
-            app.session.transport.set_split_reply_and_events(split);
+            app.session
+                .transport
+                .expect_fake()
+                .set_split_reply_and_events(split);
             let ob_id = OutboxId::from("ob_harbor_auth_3");
 
             // Initially ob_harbor_auth_3 is AwaitingAuth at approved v1 -> retryable.
@@ -4224,7 +4326,7 @@ mod tests {
             assert!(!app.can_retry_outbox(&ob_id));
             assert!(!app.retry_outbox(ob_id.clone()));
             assert_eq!(
-                app.session.transport.hub.outbox[&ob_id].status,
+                app.session.transport.expect_fake().hub.outbox[&ob_id].status,
                 OutboxStatus::AwaitingAuth
             );
 
@@ -4233,19 +4335,17 @@ mod tests {
             assert!(app.can_retry_outbox(&ob_id));
 
             // N3b-1: FakeHub rejects old client omitting draft_version (`None`).
-            let no_ver =
-                app.session
-                    .transport
-                    .hub
-                    .handle_frame(ut_protocol::api::ClientFrame::Write {
-                        id: 901,
-                        client_op_id: ClientOpId::from("op-n3-no-ver"),
-                        command: Command::OutboxRetry {
-                            outbox: ob_id.clone(),
-                            draft_version: None,
-                            confirm_maybe_sent: None,
-                        },
-                    });
+            let no_ver = app.session.transport.expect_fake().hub.handle_frame(
+                ut_protocol::api::ClientFrame::Write {
+                    id: 901,
+                    client_op_id: ClientOpId::from("op-n3-no-ver"),
+                    command: Command::OutboxRetry {
+                        outbox: ob_id.clone(),
+                        draft_version: None,
+                        confirm_maybe_sent: None,
+                    },
+                },
+            );
             assert!(matches!(
                 &no_ver[0],
                 ut_protocol::api::HubFrame::Reply { reply, .. }
@@ -4262,22 +4362,34 @@ mod tests {
             let v2_frames = app
                 .session
                 .transport
+                .expect_fake()
                 .hub
                 .simulate_external_outbox_edit(&ob_id, "外部更新 v2 未获批");
             // Simulate a server card whose status is Failed at v2 while approval is Pending v2.
-            if let Some(ob) = app.session.transport.hub.outbox.get_mut(&ob_id) {
+            if let Some(ob) = app
+                .session
+                .transport
+                .expect_fake()
+                .hub
+                .outbox
+                .get_mut(&ob_id)
+            {
                 ob.status = OutboxStatus::Failed;
             }
             if let Some(appr) = app
                 .session
                 .transport
+                .expect_fake()
                 .hub
                 .approvals
                 .get_mut(&ApprovalId::from("ap_send_auth"))
             {
                 appr.status = ApprovalStatus::Pending;
             }
-            app.session.transport.push_server_frames(v2_frames);
+            app.session
+                .transport
+                .expect_fake()
+                .push_server_frames(v2_frames);
             app.poll_events();
 
             assert!(app.outbox_is_stale(&ob_id));
@@ -4286,19 +4398,17 @@ mod tests {
 
             // N3b-2: even if a client directly sends OutboxRetry with draft_version=Some(2),
             // FakeHub MUST reject because v2 is NOT approved!
-            let unapproved_retry =
-                app.session
-                    .transport
-                    .hub
-                    .handle_frame(ut_protocol::api::ClientFrame::Write {
-                        id: 902,
-                        client_op_id: ClientOpId::from("op-n3-unapproved"),
-                        command: Command::OutboxRetry {
-                            outbox: ob_id.clone(),
-                            draft_version: Some(2),
-                            confirm_maybe_sent: None,
-                        },
-                    });
+            let unapproved_retry = app.session.transport.expect_fake().hub.handle_frame(
+                ut_protocol::api::ClientFrame::Write {
+                    id: 902,
+                    client_op_id: ClientOpId::from("op-n3-unapproved"),
+                    command: Command::OutboxRetry {
+                        outbox: ob_id.clone(),
+                        draft_version: Some(2),
+                        confirm_maybe_sent: None,
+                    },
+                },
+            );
             assert!(matches!(
                 &unapproved_retry[0],
                 ut_protocol::api::HubFrame::Reply { reply, .. }
@@ -4312,28 +4422,43 @@ mod tests {
             ));
 
             // Now approve v2 properly, fail delivery once, and retry v2 -> succeeds cleanly!
-            let approve_v2 =
-                app.session
-                    .transport
-                    .hub
-                    .handle_frame(ut_protocol::api::ClientFrame::Write {
-                        id: 903,
-                        client_op_id: ClientOpId::from("op-n3-approve-v2"),
-                        command: Command::ApprovalDecide {
-                            approval: ApprovalId::from("ap_send_auth"),
-                            draft_version: 2,
-                            decision: Decision::Approve { text: None },
-                        },
-                    });
-            app.session.transport.push_server_frames(approve_v2);
-            app.session.transport.hub.set_outbox_delivery_outcome(
-                ob_id.clone(),
-                crate::fake_hub::OutboxDeliveryOutcome::Failed("临时故障".to_owned()),
+            let approve_v2 = app.session.transport.expect_fake().hub.handle_frame(
+                ut_protocol::api::ClientFrame::Write {
+                    id: 903,
+                    client_op_id: ClientOpId::from("op-n3-approve-v2"),
+                    command: Command::ApprovalDecide {
+                        approval: ApprovalId::from("ap_send_auth"),
+                        draft_version: 2,
+                        decision: Decision::Approve { text: None },
+                    },
+                },
             );
-            let s1 = app.session.transport.hub.step_outbox_delivery(&ob_id);
-            let s2 = app.session.transport.hub.step_outbox_delivery(&ob_id);
-            app.session.transport.push_server_frames(s1);
-            app.session.transport.push_server_frames(s2);
+            app.session
+                .transport
+                .expect_fake()
+                .push_server_frames(approve_v2);
+            app.session
+                .transport
+                .expect_fake()
+                .hub
+                .set_outbox_delivery_outcome(
+                    ob_id.clone(),
+                    crate::fake_hub::OutboxDeliveryOutcome::Failed("临时故障".to_owned()),
+                );
+            let s1 = app
+                .session
+                .transport
+                .expect_fake()
+                .hub
+                .step_outbox_delivery(&ob_id);
+            let s2 = app
+                .session
+                .transport
+                .expect_fake()
+                .hub
+                .step_outbox_delivery(&ob_id);
+            app.session.transport.expect_fake().push_server_frames(s1);
+            app.session.transport.expect_fake().push_server_frames(s2);
             app.poll_events();
             app.sync_outbox_to_latest(&ob_id);
 
@@ -4342,7 +4467,7 @@ mod tests {
             if split {
                 // Split-batch window: Reply arrived before Durable -> store still shows Failed,
                 // retry stays busy/in-flight (AckedWaitingStream) and blocks duplicate clicks!
-                assert!(app.session.transport.held_event_count() >= 1);
+                assert!(app.session.transport.expect_fake().held_event_count() >= 1);
                 assert_eq!(
                     app.session.store.outbox[&ob_id].status,
                     OutboxStatus::Failed
@@ -4354,7 +4479,7 @@ mod tests {
             }
             flush_split_events(&mut app);
             assert_eq!(
-                app.session.transport.hub.outbox[&ob_id].status,
+                app.session.transport.expect_fake().hub.outbox[&ob_id].status,
                 OutboxStatus::Approved
             );
             assert_eq!(
@@ -4374,29 +4499,35 @@ mod tests {
     fn n8_in_flight_approval_busy_already_decided_distinction_and_sent_once_expiry_unknown() {
         for split in [false, true] {
             let mut app = DesktopAppState::new_connected_demo();
-            app.session.transport.set_split_reply_and_events(split);
+            app.session
+                .transport
+                .expect_fake()
+                .set_split_reply_and_events(split);
             let appr_id = ApprovalId::from("ap_send_vendor");
             let ob_id = OutboxId::from("ob_harbor_vendor_2");
 
             // 1. In-flight approval marks busy and rejects duplicate click.
-            app.session.transport.set_deferred(true);
+            app.session.transport.expect_fake().set_deferred(true);
             app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(1));
             assert!(app.is_approval_in_flight(&appr_id));
             assert!(app.is_approval_busy(&appr_id));
             assert!(!app.can_approve_outbox(&ob_id));
-            assert_eq!(app.session.transport.pending_outbound_count(), 1);
+            assert_eq!(
+                app.session.transport.expect_fake().pending_outbound_count(),
+                1
+            );
 
             // Second click while in flight is ignored (no second outbound frame!).
             app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(1));
-            assert_eq!(app.session.transport.pending_outbound_count(), 1);
+            assert_eq!(
+                app.session.transport.expect_fake().pending_outbound_count(),
+                1
+            );
 
             // 2. While in flight, someone else decides the card on Feishu -> our reply gets
             //    Conflict with status=Approved -> reported as "已在别处处理" (no ConflictNotice!).
-            let _ = app
-                .session
-                .transport
-                .hub
-                .handle_frame(ut_protocol::api::ClientFrame::Write {
+            let _ = app.session.transport.expect_fake().hub.handle_frame(
+                ut_protocol::api::ClientFrame::Write {
                     id: 950,
                     client_op_id: ClientOpId::from("op-other-device"),
                     command: Command::ApprovalDecide {
@@ -4404,8 +4535,9 @@ mod tests {
                         draft_version: 1,
                         decision: Decision::Approve { text: None },
                     },
-                });
-            assert_eq!(app.session.transport.deliver_all(), 1);
+                },
+            );
+            assert_eq!(app.session.transport.expect_fake().deliver_all(), 1);
             app.poll_events();
             if split {
                 // Split-batch window: Conflict reply already arrived before any trailing events,
@@ -4428,7 +4560,7 @@ mod tests {
             // 2b. Verify a successful approval in split-batch mode stays busy during the window
             //     between batch-1 Reply and batch-2 Durable, blocking duplicate clicks.
             let ask_id = ApprovalId::from("ap_ask_shift");
-            app.session.transport.set_deferred(false);
+            app.session.transport.expect_fake().set_deferred(false);
             app.decide_approval(
                 ask_id.clone(),
                 Decision::Reply {
@@ -4437,7 +4569,7 @@ mod tests {
                 Some(1),
             );
             if split {
-                assert!(app.session.transport.held_event_count() >= 1);
+                assert!(app.session.transport.expect_fake().held_event_count() >= 1);
                 assert_eq!(
                     app.session.store.approvals[&ask_id].status,
                     ApprovalStatus::Pending
@@ -4470,7 +4602,7 @@ mod tests {
             let appr2 = ApprovalId::from("ap_send_team");
             let ob2 = OutboxId::from("ob_harbor_team_1");
             app.offline_approval_ttl_ms = 5_000;
-            app.session.transport.set_deferred(true);
+            app.session.transport.expect_fake().set_deferred(true);
             app.decide_approval(appr2.clone(), Decision::Approve { text: None }, Some(1));
             assert!(app.is_approval_in_flight(&appr2));
             // Verify online write carries an explicit expires_at deadline.
@@ -4501,12 +4633,12 @@ mod tests {
                     .is_some_and(|n| n.contains("结果不明") && !n.contains("未自动发出"))
             );
             // Reconnect must NOT resend the expired sent-once approval.
-            app.session.transport.set_deferred(false);
+            app.session.transport.expect_fake().set_deferred(false);
             let _ = app.session.connect_and_bootstrap();
             app.poll_events();
             flush_split_events(&mut app);
             assert_eq!(
-                app.session.transport.hub.outbox[&ob2].status,
+                app.session.transport.expect_fake().hub.outbox[&ob2].status,
                 OutboxStatus::QueuedUnsent
             );
         }
@@ -4516,16 +4648,19 @@ mod tests {
     fn deferred_conflict_reply_surfaces_conflict_notice_asynchronously() {
         for split in [false, true] {
             let mut app = DesktopAppState::new_connected_demo();
-            app.session.transport.set_split_reply_and_events(split);
+            app.session
+                .transport
+                .expect_fake()
+                .set_split_reply_and_events(split);
             let ob_id = OutboxId::from("ob_harbor_vendor_2");
             let appr_id = ApprovalId::from("ap_send_vendor");
             app.simulate_stale_conflict_on_outbox(&ob_id);
 
-            app.session.transport.set_deferred(true);
+            app.session.transport.expect_fake().set_deferred(true);
             app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(1));
             assert!(app.conflict_notice.is_none());
 
-            app.session.transport.deliver_all();
+            app.session.transport.expect_fake().deliver_all();
             assert!(app.poll_events());
             flush_split_events(&mut app);
             assert!(
@@ -4540,7 +4675,10 @@ mod tests {
     fn offline_approval_queues_with_ttl_and_expires_instead_of_auto_sending_after_deadline() {
         for split in [false, true] {
             let mut app = DesktopAppState::new_connected_demo();
-            app.session.transport.set_split_reply_and_events(split);
+            app.session
+                .transport
+                .expect_fake()
+                .set_split_reply_and_events(split);
             let appr_id = ApprovalId::from("ap_send_vendor");
             let ob_id = OutboxId::from("ob_harbor_vendor_2");
             app.offline_approval_ttl_ms = 5_000;
@@ -4562,7 +4700,7 @@ mod tests {
             app.poll_events();
             flush_split_events(&mut app);
             assert_eq!(
-                app.session.transport.hub.outbox[&ob_id].status,
+                app.session.transport.expect_fake().hub.outbox[&ob_id].status,
                 OutboxStatus::QueuedUnsent
             );
         }
@@ -4576,7 +4714,10 @@ mod tests {
             // 1. Offline click retry: queues with deadline + "待联网后发出", blocks second click,
             //    and does NOT resend once expired before reconnect.
             let mut app = DesktopAppState::new_connected_demo();
-            app.session.transport.set_split_reply_and_events(split);
+            app.session
+                .transport
+                .expect_fake()
+                .set_split_reply_and_events(split);
             let ob_id = OutboxId::from("ob_harbor_auth_3");
             app.offline_approval_ttl_ms = 5_000;
 
@@ -4610,27 +4751,42 @@ mod tests {
             app.poll_events();
             flush_split_events(&mut app);
             assert_eq!(
-                app.session.transport.hub.outbox[&ob_id].status,
+                app.session.transport.expect_fake().hub.outbox[&ob_id].status,
                 OutboxStatus::AwaitingAuth
             );
 
             // 2. Online double-click while in flight (deferred): only 1 outbound frame emitted,
             //    button disabled while in flight, deadline attached.
             let mut app2 = DesktopAppState::new_connected_demo();
-            app2.session.transport.set_split_reply_and_events(split);
-            app2.session.transport.set_deferred(true);
+            app2.session
+                .transport
+                .expect_fake()
+                .set_split_reply_and_events(split);
+            app2.session.transport.expect_fake().set_deferred(true);
             assert!(app2.retry_outbox(ob_id.clone()));
             assert!(app2.is_outbox_retry_in_flight(&ob_id));
             assert!(app2.is_outbox_retry_busy(&ob_id));
             assert!(!app2.can_retry_outbox(&ob_id));
-            assert_eq!(app2.session.transport.pending_outbound_count(), 1);
+            assert_eq!(
+                app2.session
+                    .transport
+                    .expect_fake()
+                    .pending_outbound_count(),
+                1
+            );
 
             // Second click ignored while in flight!
             assert!(!app2.retry_outbox(ob_id.clone()));
-            assert_eq!(app2.session.transport.pending_outbound_count(), 1);
+            assert_eq!(
+                app2.session
+                    .transport
+                    .expect_fake()
+                    .pending_outbound_count(),
+                1
+            );
 
             // Deliver reply -> succeeds cleanly.
-            assert_eq!(app2.session.transport.deliver_all(), 1);
+            assert_eq!(app2.session.transport.expect_fake().deliver_all(), 1);
             app2.poll_events();
             flush_split_events(&mut app2);
             assert_eq!(
@@ -4653,16 +4809,21 @@ mod tests {
         let _ = app
             .session
             .transport
+            .expect_fake()
             .hub
             .simulate_external_outbox_edit(&ob_id, "v2 正文");
-        let ob_v2 = app.session.transport.hub.outbox[&ob_id].clone();
-        let appr_v2 = app.session.transport.hub.approvals[&appr_id].clone();
+        let ob_v2 = app.session.transport.expect_fake().hub.outbox[&ob_id].clone();
+        let appr_v2 = app.session.transport.expect_fake().hub.approvals[&appr_id].clone();
         let v3_frames = app
             .session
             .transport
+            .expect_fake()
             .hub
             .simulate_external_outbox_edit(&ob_id, "v3 最新正文");
-        app.session.transport.push_server_frames(v3_frames);
+        app.session
+            .transport
+            .expect_fake()
+            .push_server_frames(v3_frames);
         app.poll_events();
         assert_eq!(app.session.store.outbox[&ob_id].draft_version, 3);
         assert_eq!(app.session.store.approvals[&appr_id].draft_version, 3);
@@ -4754,7 +4915,7 @@ mod tests {
         let mut app = DesktopAppState::new_connected_demo();
         let appr_id = ApprovalId::from("ap_send_team");
         app.offline_approval_ttl_ms = 5_000;
-        app.session.transport.set_deferred(true);
+        app.session.transport.expect_fake().set_deferred(true);
         app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(1));
         app.session.on_disconnected("drop");
         app.session
@@ -4768,16 +4929,16 @@ mod tests {
         assert!(app.failed_or_unknown_write_for_approval(&appr_id).is_none());
 
         // (b) Acting again clears prior OutcomeUnknown entry automatically.
-        app.session.transport.set_deferred(false);
+        app.session.transport.expect_fake().set_deferred(false);
         let _ = app.session.connect_and_bootstrap();
-        app.session.transport.set_deferred(true);
+        app.session.transport.expect_fake().set_deferred(true);
         app.decide_approval(appr_id.clone(), Decision::Approve { text: None }, Some(1));
         app.session.on_disconnected("drop2");
         app.session
             .expire_stale_writes(now_ms() + app.offline_approval_ttl_ms + 1_000);
         app.poll_events();
         assert!(app.is_approval_outcome_unknown(&appr_id));
-        app.session.transport.set_deferred(false);
+        app.session.transport.expect_fake().set_deferred(false);
         let _ = app.session.connect_and_bootstrap();
         app.decide_approval(
             appr_id.clone(),
@@ -4791,21 +4952,18 @@ mod tests {
 
         // (c) Entity reaching terminal state via Durable clears OutcomeUnknown automatically.
         let appr2 = ApprovalId::from("ap_send_vendor");
-        app.session.transport.set_deferred(true);
+        app.session.transport.expect_fake().set_deferred(true);
         app.decide_approval(appr2.clone(), Decision::Approve { text: None }, Some(1));
         app.session.on_disconnected("drop3");
         app.session
             .expire_stale_writes(now_ms() + app.offline_approval_ttl_ms + 1_000);
         app.poll_events();
         assert!(app.is_approval_outcome_unknown(&appr2));
-        app.session.transport.set_deferred(false);
+        app.session.transport.expect_fake().set_deferred(false);
         let _ = app.session.connect_and_bootstrap();
         // Someone else approves appr2 -> Durable pushes Approved -> OutcomeUnknown cleared!
-        let frames = app
-            .session
-            .transport
-            .hub
-            .handle_frame(ut_protocol::api::ClientFrame::Write {
+        let frames = app.session.transport.expect_fake().hub.handle_frame(
+            ut_protocol::api::ClientFrame::Write {
                 id: 999,
                 client_op_id: ClientOpId::from("op-other-clears-unknown"),
                 command: Command::ApprovalDecide {
@@ -4813,8 +4971,12 @@ mod tests {
                     draft_version: 1,
                     decision: Decision::Approve { text: None },
                 },
-            });
-        app.session.transport.push_server_frames(frames);
+            },
+        );
+        app.session
+            .transport
+            .expect_fake()
+            .push_server_frames(frames);
         app.poll_events();
         assert!(!app.is_approval_outcome_unknown(&appr2));
         assert!(app.failed_or_unknown_write_for_approval(&appr2).is_none());
@@ -5037,6 +5199,7 @@ mod tests {
         let hub_b_texts: Vec<&str> = app
             .session
             .transport
+            .expect_fake()
             .hub
             .items_by_lane
             .values()
@@ -5129,30 +5292,30 @@ mod tests {
 
         let sign_calls = Arc::new(AtomicUsize::new(0));
         let sign_calls_clone = Arc::clone(&sign_calls);
-        app.session.set_challenge_signer(Box::new(move |ch| {
+        app.session.set_challenge_signer(Box::new(move |ch, h| {
             sign_calls_clone.fetch_add(1, Ordering::SeqCst);
             crate::fake_hub::sign_challenge_with_seed(
                 DeviceId::from("dev-desktop-main"),
                 &crate::fake_hub::DEMO_DEVICE_SEED,
-                &[0u8; 32],
+                h,
                 ch,
             )
         }));
 
         // Drop connection and begin a deferred reconnect handshake (Hello sent, Challenge waiting).
         app.session.on_disconnected("temporary drop");
-        app.session.transport.set_deferred(true);
+        app.session.transport.expect_fake().set_deferred(true);
         app.session.begin_connect().expect("send hello");
         assert!(matches!(
             app.session.connection.state(),
             ConnectionState::Handshaking { .. }
         ));
-        assert!(app.session.transport.deliver_next());
+        assert!(app.session.transport.expect_fake().deliver_next());
 
         // User unpairs mid-handshake BEFORE polling the incoming Challenge!
         app.unpair_current_hub();
         assert!(app.is_unpaired());
-        assert!(app.session.transport.is_closed());
+        assert!(app.session.transport.expect_fake().is_closed());
         assert!(app.key_store.load(&hub_id).is_err());
         assert!(!cache.hub_dir(&hub_id).expect("dir").exists());
 

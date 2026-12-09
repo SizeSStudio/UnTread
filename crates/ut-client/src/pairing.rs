@@ -63,7 +63,9 @@ pub enum PairingError {
     Rejected(String),
     #[error("主返回的 hub_id 与配对链接不一致（期望 {expected}，返回 {actual}）")]
     HubIdMismatch { expected: HubId, actual: HubId },
-    #[error("等待主返回 PairResult 超时（{0:?}）")]
+    #[error(
+        "等待主返回 PairResult 超时（{0:?}）；主可能已登记了这台设备，请到设备列表检查并移除残留的设备记录"
+    )]
     Timeout(Duration),
     #[error(
         "设备私钥写入钥匙串失败（设备 ID：{device_id}，{}）：{source}",
@@ -228,10 +230,11 @@ pub fn execute_pairing_with_timeout<T: HubTransport>(
         }) {
             break res;
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(PairingError::Timeout(timeout));
         }
-        std::thread::sleep(Duration::from_millis(5));
+        transport.wait_for_activity(deadline - now);
     };
 
     match pair_result {
@@ -308,7 +311,9 @@ fn best_effort_revoke_orphan_device<T: HubTransport>(
         return false;
     };
 
-    let Ok(proof) = keypair.sign_challenge(device_id.clone(), &[0u8; 32], &challenge) else {
+    let Ok(proof) =
+        keypair.sign_challenge(device_id.clone(), &transport.handshake_hash(), &challenge)
+    else {
         return false;
     };
     if transport.send(ClientFrame::Auth(proof)).is_err() {
@@ -354,10 +359,11 @@ fn wait_for_frame<T: HubTransport, R>(
                 return Some(found);
             }
         }
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return None;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        transport.wait_for_activity(deadline - now);
     }
 }
 
@@ -552,6 +558,12 @@ mod tests {
             }
             fn close(&mut self) {
                 self.inner.close();
+            }
+            fn handshake_hash(&self) -> [u8; 32] {
+                self.inner.handshake_hash()
+            }
+            fn wait_for_activity(&mut self, max: Duration) {
+                self.inner.wait_for_activity(max);
             }
         }
 

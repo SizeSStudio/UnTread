@@ -46,6 +46,10 @@ pub const DEMO_HUB_ID: &str = "0123456789abcdef0123456789abcdef";
 pub const DEMO_HUB_STATIC_PUB: [u8; 32] = [0x42u8; 32];
 
 /// Fictitious deterministic Ed25519 seed for the pre-paired `dev-desktop-main` demo device.
+/// The fake hub's stand-in Noise handshake hash: fixed and non-zero, so a proof signed over an
+/// all-zero hash (the old placeholder) is refused like on a real hub.
+pub const TEST_HANDSHAKE_HASH: [u8; 32] = [0x5a; 32];
+
 pub const DEMO_DEVICE_SEED: [u8; 32] = [0x17u8; 32];
 
 /// Configured terminal outcome when [`FakeHub::step_outbox_delivery`] finishes sending an outbox item.
@@ -1288,7 +1292,7 @@ impl FakeHub {
             active_invites,
             revoked_devices: Vec::new(),
             device_public_keys,
-            handshake_hash: [0u8; 32],
+            handshake_hash: TEST_HANDSHAKE_HASH,
             pending_challenge: None,
             outbox_delivery_outcomes: HashMap::new(),
             max_blob_bytes: DEFAULT_FAKE_HUB_MAX_BLOB_BYTES,
@@ -3195,7 +3199,7 @@ mod tests {
         let valid_proof = sign_challenge_with_seed(
             DeviceId::from("dev-desktop-main"),
             &DEMO_DEVICE_SEED,
-            &[0u8; 32],
+            &hub.handshake_hash,
             &challenge2,
         )
         .expect("sign");
