@@ -27,7 +27,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use ut_protocol::STREAM_CHUNK_BYTES;
 use ut_protocol::api::BlobChunk;
 use ut_protocol::api::types::{
-    AuthProof, BlobRef, DeviceId, HandshakeRefusal, HubId, PairRequest, PairResult, auth_transcript,
+    AuthProof, BlobRef, DeviceId, HandshakeRefusal, HubId, PairRequest, PairResult, RefusalReason,
+    auth_transcript,
 };
 use ut_protocol::frame::{
     ChannelId, Envelope, EnvelopeKind, FrameError, MAX_ENVELOPE_BYTES, SecureChannel,
@@ -60,6 +61,8 @@ pub enum LinkError {
     UnexpectedFrame(String),
     #[error("blob hash mismatch: expected {expected}, computed {actual}")]
     BlobHashMismatch { expected: String, actual: String },
+    #[error("blob chunk offset mismatch: expected {expected}, got {actual}")]
+    BlobOffsetMismatch { expected: u64, actual: u64 },
     #[error("relay connection closed")]
     Closed,
 }
@@ -382,6 +385,7 @@ impl RelayLink {
         device_id: DeviceId,
         identity: &NodeIdentity,
     ) -> Result<NodeWelcome, LinkError> {
+        let expect_hub = hello.hello.expect_hub.clone();
         self.send_frame(&NodeFrame::Hello(hello)).await?;
 
         let challenge = match self.recv_frame().await? {
@@ -393,6 +397,18 @@ impl RelayLink {
             None => return Err(LinkError::Closed),
         };
 
+        // Defense in depth (G5): verify `expect_hub` locally before signing the challenge.
+        if let Some(ref expected) = expect_hub
+            && &challenge.hub_id != expected
+        {
+            return Err(LinkError::Refused(HandshakeRefusal {
+                reason: RefusalReason::WrongHub {
+                    hub_id: challenge.hub_id,
+                },
+                message: format!("hub identity mismatch: expected {}", expected.0),
+            }));
+        }
+
         let signature =
             identity.sign_auth(self.handshake_hash(), &challenge.hub_id, &challenge.nonce)?;
         self.send_frame(&NodeFrame::Auth(AuthProof {
@@ -402,7 +418,17 @@ impl RelayLink {
         .await?;
 
         match self.recv_frame().await? {
-            Some(IncomingHubFrame::Known(HubToNode::Welcome(w))) => Ok(w),
+            Some(IncomingHubFrame::Known(HubToNode::Welcome(w))) => {
+                if let Some(ref expected) = expect_hub
+                    && &w.hub_id != expected
+                {
+                    return Err(LinkError::Refused(HandshakeRefusal {
+                        reason: RefusalReason::WrongHub { hub_id: w.hub_id },
+                        message: format!("welcome hub identity mismatch: expected {}", expected.0),
+                    }));
+                }
+                Ok(w)
+            }
             Some(IncomingHubFrame::Known(HubToNode::Refused(r))) => Err(LinkError::Refused(r)),
             Some(other) => Err(LinkError::UnexpectedFrame(format!("{other:?}"))),
             None => Err(LinkError::Closed),
@@ -519,8 +545,14 @@ impl BlobReceiver {
         })
     }
 
-    /// Append one `BlobChunk`; returns `Ok(Some(file))` when `eof` arrives and SHA-256 matches.
+    /// Append one `BlobChunk`; returns `Ok(Ok(file))` when `done` arrives and SHA-256 matches.
     pub fn push(mut self, chunk: &BlobChunk) -> Result<Result<NamedTempFile, Self>, LinkError> {
+        if chunk.offset != self.written {
+            return Err(LinkError::BlobOffsetMismatch {
+                expected: self.written,
+                actual: chunk.offset,
+            });
+        }
         let raw = B64
             .decode(chunk.data.as_bytes())
             .map_err(|e| LinkError::InvalidKey(format!("blob base64: {e}")))?;
@@ -612,5 +644,53 @@ mod tests {
         let nonce_b64 = B64.encode([0x11u8; 32]);
         let sig = id.sign_auth(&h, &hub_id, &nonce_b64).unwrap();
         NodeIdentity::verify_auth(&id.public_key_b64(), &h, &hub_id, &nonce_b64, &sig).unwrap();
+    }
+
+    #[test]
+    fn blob_receiver_rejects_mismatched_offset() {
+        let dir = TempDir::new().unwrap();
+        let data = b"hello world";
+        let mut h = Sha256::new();
+        h.update(data);
+        let hex: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let blob_ref = BlobRef(format!("blob:{hex}"));
+
+        let rec = BlobReceiver::new_in(blob_ref.clone(), dir.path()).unwrap();
+        let rec = match rec
+            .push(&BlobChunk {
+                blob: blob_ref.clone(),
+                offset: 0,
+                total: data.len() as u64,
+                data: B64.encode(&data[..5]),
+                done: false,
+            })
+            .unwrap()
+        {
+            Err(next) => next,
+            Ok(_) => panic!("partial chunk must not complete"),
+        };
+
+        // Re-sending offset 0 against a partially-filled receiver must fail immediately instead of
+        // appending duplicate bytes.
+        let err = rec
+            .push(&BlobChunk {
+                blob: blob_ref,
+                offset: 0,
+                total: data.len() as u64,
+                data: B64.encode(&data[..5]),
+                done: false,
+            })
+            .err()
+            .expect("wrong offset must fail");
+        assert!(
+            matches!(
+                err,
+                LinkError::BlobOffsetMismatch {
+                    expected: 5,
+                    actual: 0
+                }
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

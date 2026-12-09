@@ -49,6 +49,8 @@ struct Shared {
     allowed_tools: Option<Vec<String>>,
     /// Explicit `_meta.claudeCode.options.disallowedTools`.
     disallowed_tools: Vec<String>,
+    /// Persona text captured from the latest `session/new` so tests can assert rule injection.
+    last_persona: String,
 }
 
 struct Fake {
@@ -232,6 +234,13 @@ impl Fake {
                             .collect()
                     })
                     .unwrap_or_default();
+                sh.last_persona = params
+                    .pointer("/_meta/antigravity/systemPrompt/append")
+                    .or_else(|| params.pointer("/_meta/claudeCode/options/systemPrompt/append"))
+                    .or_else(|| params.get("systemPrompt"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let seq = self.next_session.fetch_add(1, Ordering::SeqCst) + 1;
                 let sid =
                     if self.script.get("session_id_seq").and_then(Value::as_bool) == Some(true) {
@@ -437,6 +446,10 @@ impl Fake {
             } else if step.get("echo_prompt").and_then(Value::as_bool) == Some(true) {
                 said.push_str(&text);
                 self.send(chunk(&session, "agent_message_chunk", &text));
+            } else if step.get("echo_persona").and_then(Value::as_bool) == Some(true) {
+                let p = self.shared.lock().await.last_persona.clone();
+                said.push_str(&p);
+                self.send(chunk(&session, "agent_message_chunk", &p));
             } else if step.get("cwd").and_then(Value::as_bool) == Some(true) {
                 let cwd = std::env::current_dir()
                     .map(|p| p.display().to_string())

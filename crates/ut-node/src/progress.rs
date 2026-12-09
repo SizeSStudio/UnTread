@@ -15,9 +15,9 @@ use ut_protocol::api::views::ProgressView;
 use ut_protocol::node::{Injection, SessionMode};
 
 use crate::acp::AcpError;
-use crate::acp::patch::AgentPatch;
+use crate::acp::patch::{AgentPatch, ToolPolicy};
 use crate::acp::session::{Lane, PermissionPolicy, SessionSpec};
-use crate::rules::build_session_persona;
+use crate::rules::{D23_READ_ONLY_AUDIT_SUFFIX, build_session_persona};
 
 /// Default context fill ratio (85%) at which a lane rolls over to a fresh session.
 pub const DEFAULT_ROLLOVER_THRESHOLD: f64 = 0.85;
@@ -330,7 +330,10 @@ where
     }
 
     let caps = lane.capabilities(true);
-    let injected_persona = build_session_persona(base_injection, rules_text, progress);
+    let mut injected_persona = build_session_persona(base_injection, rules_text, progress);
+    if mode == SessionMode::ReadOnly && lane.patch.tool_policy != ToolPolicy::ReadOnly {
+        injected_persona.push_str(D23_READ_ONLY_AUDIT_SUFFIX);
+    }
 
     // Path A: agent supports real compaction (NOT agy).
     if caps.compact && !matches!(last_stop_reason, Some("max_tokens")) {
@@ -379,9 +382,11 @@ where
     };
 
     // Start a fresh session in a clean agent process so old context memory is completely reset.
-    let mut fresh = Lane::connect(make_patch(), &new_spec.cwd).await?;
+    let patch = make_patch();
+    let ro_enforced = patch.tool_policy == ToolPolicy::ReadOnly;
+    let mut fresh = Lane::connect(patch, &new_spec.cwd).await?;
     fresh.new_session(&new_spec).await?;
-    if mode == SessionMode::ReadOnly {
+    if mode == SessionMode::ReadOnly && ro_enforced {
         if let Err(e) = fresh.apply_session_mode(mode).await {
             fresh.shutdown().await;
             return Err(e);

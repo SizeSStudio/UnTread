@@ -23,7 +23,7 @@ use ut_protocol::api::types::{ErrorClass as ProtoErrorClass, TsMs};
 use ut_protocol::node::{AgentEvent, SessionMode, StopReason};
 
 use crate::acp::errors::parse_reset_delay;
-use crate::acp::patch::AgentPatch;
+use crate::acp::patch::{AgentPatch, ToolPolicy};
 use crate::acp::session::{Lane, PROMPT_TIMEOUT, SessionSpec, SharedPermissionPolicy, TurnOutcome};
 use crate::acp::{AcpError, ErrorClass};
 use crate::redact::Redactor;
@@ -136,10 +136,14 @@ impl TurnControl {
 
     /// Sleep for `dur`, waking immediately if cancelled or fenced.
     async fn sleep_interruptible(&self, dur: Duration) -> Result<(), StopReason> {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         self.check()?;
         tokio::select! {
+            biased;
+            _ = &mut notified => self.check(),
             _ = tokio::time::sleep(dur) => self.check(),
-            _ = self.notify.notified() => self.check(),
         }
     }
 }
@@ -590,6 +594,7 @@ async fn reconnect_lane(
     mode: SessionMode,
     model: Option<&str>,
 ) -> Result<(Lane, bool), AcpError> {
+    let ro_enforced = patch.tool_policy == ToolPolicy::ReadOnly;
     let mut new_lane = Lane::connect(patch, &spec.cwd).await?;
     let mut started_fresh = false;
     let attached = if !old_session_id.is_empty() && new_lane.caps.resume {
@@ -608,7 +613,7 @@ async fn reconnect_lane(
             started_fresh = true;
         }
     }
-    if mode == SessionMode::ReadOnly {
+    if mode == SessionMode::ReadOnly && ro_enforced {
         if let Err(e) = new_lane.apply_session_mode(mode).await {
             new_lane.shutdown().await;
             return Err(e);
@@ -625,4 +630,45 @@ fn now_ms() -> TsMs {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as TsMs)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn turn_control_sleep_interruptible_wakes_immediately_on_fence_and_cancel() {
+        // Pre-fenced before sleep starts.
+        let ctrl = TurnControl::new();
+        ctrl.fence();
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            ctrl.sleep_interruptible(Duration::from_secs(60)),
+        )
+        .await
+        .expect("pre-fenced sleep must not block");
+        assert_eq!(res, Err(StopReason::Fenced));
+
+        // Fenced concurrently after sleep starts.
+        let ctrl2 = TurnControl::new();
+        let c2 = ctrl2.clone();
+        let sleeper =
+            tokio::spawn(async move { c2.sleep_interruptible(Duration::from_secs(60)).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        ctrl2.fence();
+        let res2 = tokio::time::timeout(Duration::from_secs(2), sleeper)
+            .await
+            .expect("concurrently fenced sleep must wake immediately")
+            .unwrap();
+        assert_eq!(res2, Err(StopReason::Fenced));
+
+        // Cancelled before first poll of the future.
+        let ctrl3 = TurnControl::new();
+        let fut = ctrl3.sleep_interruptible(Duration::from_secs(60));
+        ctrl3.cancel();
+        let res3 = tokio::time::timeout(Duration::from_secs(2), fut)
+            .await
+            .expect("cancelled-before-poll sleep must wake immediately");
+        assert_eq!(res3, Err(StopReason::Cancelled));
+    }
 }

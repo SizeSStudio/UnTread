@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::{oneshot, watch};
 use ut_node::acp::patch::AgentPatch;
 use ut_node::daemon::{
     DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES, DEFAULT_RUN_COMMAND_TIMEOUT, NodeConfig, NodeRuntime,
@@ -323,6 +323,28 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+/// Wait until the shutdown watch flips to `true`.
+///
+/// Uses `watch::Receiver::wait_for`, which inspects the current value before parking so a signal
+/// arriving before the waiter is first polled can never be lost.
+async fn wait_for_stop(stop_rx: &mut watch::Receiver<bool>) {
+    let _ = stop_rx.wait_for(|stopped| *stopped).await;
+}
+
+/// Bridge a `watch::Receiver<bool>` shutdown signal onto a `oneshot::Receiver<()>` for
+/// [`NodeRuntime::run_loop`], with zero lost-wakeup window if stop fired before the task is polled.
+fn spawn_stop_bridge(
+    mut stop_rx: watch::Receiver<bool>,
+) -> (oneshot::Receiver<()>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        if stop_rx.wait_for(|stopped| *stopped).await.is_ok() {
+            let _ = tx.send(());
+        }
+    });
+    (rx, handle)
+}
+
 async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
     let relay = require_flag(opts, "relay")?;
     let channel: ChannelId = require_flag(opts, "channel")?
@@ -337,15 +359,12 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
     let cfg = build_node_config(opts);
     let mut runtime = NodeRuntime::new(cfg);
 
-    let stop_notify = std::sync::Arc::new(Notify::new());
-    let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (stop_tx, mut stop_rx) = watch::channel(false);
     {
-        let n = stop_notify.clone();
-        let f = stop_flag.clone();
+        let tx = stop_tx.clone();
         tokio::spawn(async move {
             wait_for_shutdown_signal().await;
-            f.store(true, std::sync::atomic::Ordering::SeqCst);
-            n.notify_waiters();
+            let _ = tx.send(true);
         });
     }
 
@@ -355,10 +374,11 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
     let max_backoff = Duration::from_secs(30);
     let mut final_err: Option<String> = None;
 
-    while !stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+    while !*stop_rx.borrow() {
         let hello = runtime.build_hello(false).await;
         let connect_res = tokio::select! {
-            _ = stop_notify.notified() => break,
+            biased;
+            _ = wait_for_stop(&mut stop_rx) => break,
             r = RelayLink::connect(&relay_url, channel, &hub_key) => r,
         };
         let mut link = match connect_res {
@@ -366,7 +386,8 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
             Err(e) => {
                 tracing::warn!(error = %e, retry_in_s = backoff.as_secs(), "relay connect failed; retrying");
                 tokio::select! {
-                    _ = stop_notify.notified() => break,
+                    biased;
+                    _ = wait_for_stop(&mut stop_rx) => break,
                     _ = tokio::time::sleep(backoff) => {}
                 }
                 backoff = (backoff * 2).min(max_backoff);
@@ -375,7 +396,8 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
         };
 
         let auth_res = tokio::select! {
-            _ = stop_notify.notified() => {
+            biased;
+            _ = wait_for_stop(&mut stop_rx) => {
                 link.close().await;
                 break;
             }
@@ -398,7 +420,8 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
                 link.close().await;
                 tracing::warn!(error = %e, retry_in_s = backoff.as_secs(), "node auth failed; retrying");
                 tokio::select! {
-                    _ = stop_notify.notified() => break,
+                    biased;
+                    _ = wait_for_stop(&mut stop_rx) => break,
                     _ = tokio::time::sleep(backoff) => {}
                 }
                 backoff = (backoff * 2).min(max_backoff);
@@ -406,23 +429,17 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
             }
         };
 
-        let (loop_stop_tx, loop_stop_rx) = oneshot::channel::<()>();
-        let stop_n = stop_notify.clone();
-        let stop_f = stop_flag.clone();
-        let bridge_stop = tokio::spawn(async move {
-            if stop_f.load(std::sync::atomic::Ordering::SeqCst) {
-                let _ = loop_stop_tx.send(());
-                return;
-            }
-            stop_n.notified().await;
-            let _ = loop_stop_tx.send(());
-        });
+        if *stop_rx.borrow() {
+            link.close().await;
+            break;
+        }
+        let (loop_stop_rx, bridge_stop) = spawn_stop_bridge(stop_rx.clone());
 
         let run_res = runtime.run_loop(&mut link, welcome, loop_stop_rx).await;
         bridge_stop.abort();
         link.close().await;
 
-        if stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
+        if *stop_rx.borrow() {
             break;
         }
         match run_res {
@@ -439,13 +456,17 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
                     "relay link closed; reconnecting"
                 );
                 tokio::select! {
-                    _ = stop_notify.notified() => break,
+                    biased;
+                    _ = wait_for_stop(&mut stop_rx) => break,
                     _ = tokio::time::sleep(backoff) => {}
                 }
                 backoff = (backoff * 2).min(max_backoff);
             }
         }
     }
+
+    // Keep `stop_tx` alive across the loop so `wait_for_stop` never sees premature channel closure.
+    drop(stop_tx);
 
     // B: Always explicitly shut down all active lanes (killing agent process groups) before exit.
     runtime.shutdown_all().await;
@@ -477,5 +498,49 @@ mod tests {
             ),
             "wss://relay.example.invalid/v1/channel/0123456789abcdef0123456789abcdef"
         );
+    }
+
+    #[tokio::test]
+    async fn stop_watch_never_loses_signal_sent_before_waiter_polls() {
+        // Case 1: stop fires BEFORE `spawn_stop_bridge` is even created or polled.
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        stop_tx.send(true).unwrap();
+        let (loop_stop_rx, bridge_handle) = spawn_stop_bridge(stop_rx.clone());
+        tokio::time::timeout(Duration::from_secs(2), loop_stop_rx)
+            .await
+            .expect("bridge must not hang when stop fired before spawn")
+            .expect("bridge oneshot must deliver ()");
+        let _ = bridge_handle.await;
+
+        // Case 2: `wait_for_stop` future created BEFORE stop, polled AFTER stop fires.
+        let (stop_tx2, mut stop_rx2) = watch::channel(false);
+        let fut = wait_for_stop(&mut stop_rx2);
+        stop_tx2.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), fut)
+            .await
+            .expect("wait_for_stop must resolve immediately when stop fired before first poll");
+
+        // Case 3: `spawn_stop_bridge` spawned (not yet polled), then stop fires immediately.
+        let (stop_tx3, stop_rx3) = watch::channel(false);
+        let (loop_stop_rx3, bridge_handle3) = spawn_stop_bridge(stop_rx3);
+        stop_tx3.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), loop_stop_rx3)
+            .await
+            .expect("bridge must not hang when stop fires before spawned task polls")
+            .expect("bridge oneshot must deliver ()");
+        let _ = bridge_handle3.await;
+
+        // Case 4: backoff `select!` exits immediately when stop was already set.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::select! {
+                biased;
+                _ = wait_for_stop(&mut stop_rx) => {}
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {
+                    panic!("backoff sleep must not run after stop was already signalled");
+                }
+            }
+        })
+        .await
+        .expect("select! must wake immediately on pre-signalled watch");
     }
 }

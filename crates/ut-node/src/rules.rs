@@ -18,6 +18,10 @@ const START_PREFIX: &str = "<!-- UT:MANAGED:START hash=";
 const START_SUFFIX: &str = " -->";
 const END_MARKER: &str = "<!-- UT:MANAGED:END -->";
 
+/// Prompt-level read-only reminder appended for D23 audited agents (`agy`/`pi`) whose native tool
+/// permissions cannot be hard-restricted to read-only (kept across §4.7 session rollovers).
+pub const D23_READ_ONLY_AUDIT_SUFFIX: &str = "\n\n[Read-only role (D23)] Do NOT modify, create, delete, or revert any files in the workspace.";
+
 /// User-level rule file paths relative to `$HOME` (12 §4.3).
 pub const USER_RULE_TARGETS: &[&str] =
     &[".claude/CLAUDE.md", ".gemini/GEMINI.md", ".codex/AGENTS.md"];

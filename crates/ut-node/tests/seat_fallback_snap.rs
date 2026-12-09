@@ -221,7 +221,9 @@ async fn seat_lease_expiry_cancels_live_fake_acp_turn_and_epoch_change_emits_sta
             mut stale_reports,
             git_targets,
             preserved_sessions,
+            buffered_events,
         } => {
+            assert!(buffered_events.is_empty());
             populate_stale_git_info(&mut stale_reports, &git_targets);
             assert_eq!(old_epoch, 5);
             assert_eq!(new_epoch, 6);

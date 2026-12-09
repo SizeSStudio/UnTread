@@ -389,3 +389,92 @@ async fn s4_7_rollover_seeds_from_hub_injection_and_fires_handle_replacement_hoo
     )
     .await;
 }
+
+#[tokio::test]
+async fn d23_readonly_rollover_preserves_audit_suffix_and_tolerates_non_enforced_mode() {
+    common::run_bounded(
+        "d23_readonly_rollover_preserves_audit_suffix_and_tolerates_non_enforced_mode",
+        async move {
+            let tmp = TempDir::new().unwrap();
+            let ro1 = fake(
+                AgentKind::Agy,
+                json!({
+                    "session_id_seq": true,
+                    "no_compact": true,
+                    "turns": [[
+                        {"usage": {"used": 95000, "size": 100000}},
+                        {"chunk": "review part 1"}
+                    ]]
+                }),
+            )
+            .for_read_only()
+            .patch;
+            let ro2 = fake(
+                AgentKind::Agy,
+                json!({
+                    "session_id_seq": true,
+                    "fail_set_mode": true,
+                    "turns": [[{"chunk": "review part 2"}]]
+                }),
+            )
+            .for_read_only()
+            .patch;
+
+            let inj = Injection {
+                system: "You are D23 Reviewer.".into(),
+                resume_context: Some("Read-only patrol".into()),
+                progress: None,
+            };
+            let spec = SessionSpec {
+                cwd: tmp.path().to_path_buf(),
+                mcp_servers: vec![],
+                persona: Some("You are D23 Reviewer.".into()),
+            };
+            let mut lane = Lane::connect(ro1, tmp.path()).await.unwrap();
+            lane.new_session(&spec).await.unwrap();
+            let _ = lane
+                .prompt("check", PermissionPolicy::AutoAllowAlways)
+                .await;
+
+            let res = rollover_or_compact_with_hook(
+                &mut lane,
+                &inj,
+                &spec,
+                SessionMode::ReadOnly,
+                None,
+                Some("Rule-RO: Never touch files."),
+                None,
+                RolloverConfig::default(),
+                Some("end_turn"),
+                false,
+                || ro2.clone(),
+                |_| {},
+            )
+            .await
+            .expect("D23 ReadOnlyAudit rollover must succeed even when set_mode is unsupported");
+
+            match res {
+                RolloverOutcome::RolledOverToNewSession {
+                    injected_persona, ..
+                } => {
+                    assert!(
+                        injected_persona.contains("[Read-only role (D23)]"),
+                        "rollover must keep D23 read-only suffix: {injected_persona}"
+                    );
+                    let echoed = lane
+                        .session_info
+                        .pointer("/_meta/echo/meta/antigravity/systemPrompt/append")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    assert!(
+                        echoed.contains("[Read-only role (D23)]"),
+                        "new rolled-over session must receive D23 suffix: {echoed}"
+                    );
+                }
+                other => panic!("expected rollover: {other:?}"),
+            }
+            lane.shutdown().await;
+        },
+    )
+    .await;
+}

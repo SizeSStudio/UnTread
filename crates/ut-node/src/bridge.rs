@@ -554,7 +554,12 @@ where
                                 "result": { "content": [{ "type": "text", "text": text }], "isError": !res.ok }
                             })
                         }
-                        _ => json!({
+                        Ok(Err(_)) => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "content": [{ "type": "text", "text": "hub link disconnected" }], "isError": true }
+                        }),
+                        Err(_) => json!({
                             "jsonrpc": "2.0",
                             "id": id,
                             "result": { "content": [{ "type": "text", "text": "hub MCP call timed out" }], "isError": true }
