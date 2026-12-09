@@ -1781,7 +1781,6 @@ async fn hub_mcp_bridge_forwards_per_lane_rotates_and_clears_run_token() {
         LaneId("console:main".into()),
         SecretToken("tok-run-1".into()),
         fwd_tx,
-        vec![],
     )
     .await
     .unwrap();
@@ -1871,6 +1870,22 @@ async fn hub_mcp_bridge_forwards_per_lane_rotates_and_clears_run_token() {
         line3.contains("no active run bridge token"),
         "expected stray call between runs rejected: {line3}"
     );
+
+    // Between runs `tools/list` fails closed through the real bridge binary: an empty list, never the
+    // protocol's full tool set (which would show `self_*` to whatever asks next).
+    stdin
+        .write_all(
+            format!(
+                "{}\n",
+                json!({"jsonrpc":"2.0","id":4,"method":"tools/list"})
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let line4: serde_json::Value =
+        serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(line4.pointer("/result/tools"), Some(&json!([])), "{line4}");
 
     let seen = hub_mcp.await.unwrap();
     assert_eq!(
@@ -5272,7 +5287,6 @@ async fn round3_local_expect_hub_check_partial_blob_disconnect_and_mcp_fast_fail
             LaneId("console:main".into()),
             SecretToken("tok-fast-fail".into()),
             fwd_tx,
-            vec![],
         )
         .await
         .unwrap();

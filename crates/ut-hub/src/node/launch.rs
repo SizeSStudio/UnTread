@@ -224,11 +224,12 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
                 .any(|s| s.fence.lane == run.lane.id && s.fence.attempt == run.attempt && !s.busy)
     });
     let ttl = hub.inner.opts.bridge_ttl_ms;
+    let tokens = hub.mcp().map(|m| m.tokens().clone());
     let r = run.clone();
     let n = node.clone();
     let prepared = hub
         .store()
-        .write(move |tx| prepare(tx, &r, &n, live, ttl).map_err(store_err))
+        .write(move |tx| prepare(tx, &r, &n, live, ttl, tokens.as_ref()).map_err(store_err))
         .await;
     let (fence, cmd, last_seq) = match prepared {
         Ok(Some(x)) => x,
@@ -258,6 +259,7 @@ fn prepare(
     node: &DeviceId,
     reuse: bool,
     ttl: i64,
+    tokens: Option<&crate::mcp::TokenAuthority>,
 ) -> Result<Option<(Fence, NodeCmd, u64)>, LaneError> {
     let last_seq: Option<i64> = tx
         .query_row(
@@ -330,14 +332,44 @@ fn prepare(
     // The one venue rule (`policy::venue_for_lane`), computed by the dispatcher for this lane.
     let venue = run.venue;
     let scope = self_scope(run.origin.kind, venue);
-    let secret = SecretToken(B64URL.encode(crate::api::random_secret()));
-    let expires_at = tx.now() + ttl;
+    // Signed by the MCP authority when there is one, so the service verifies it; the row below is
+    // what it checks the live run against. A hub without MCP still records an (unusable) token.
+    let (secret, token_hash, expires_at) = match tokens {
+        Some(auth) => {
+            let signed = auth
+                .sign(
+                    &crate::mcp::RunTokenFacts {
+                        lane: &run.lane.id,
+                        run: &run.run,
+                        origin_kind: run.origin.kind,
+                        venue,
+                        epoch: run.epoch,
+                        attempt,
+                        node,
+                    },
+                    tx.now(),
+                    ttl,
+                )
+                .map_err(|e| {
+                    // Only the OS RNG or JSON can fail here; the run backs off and retries.
+                    LaneError::Store(crate::store::StoreError::Io(std::io::Error::other(
+                        format!("bridge token: {e}"),
+                    )))
+                })?;
+            (signed.token, signed.token_hash, signed.expires_at)
+        }
+        None => {
+            let secret = SecretToken(B64URL.encode(crate::api::random_secret()));
+            let hash = hex::encode(Sha256::digest(secret.0.as_bytes()));
+            (secret, hash, tx.now() + ttl)
+        }
+    };
     tx.execute(
         "INSERT INTO bridge_tokens(token_hash, lane, run_id, origin_kind, venue, self_scope, epoch, attempt,
                                    node_id, issued_at, expires_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
-            hex::encode(Sha256::digest(secret.0.as_bytes())),
+            token_hash,
             run.lane.id.0,
             run.run.0,
             wire_str(&run.origin.kind),

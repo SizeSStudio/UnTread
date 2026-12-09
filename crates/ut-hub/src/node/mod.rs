@@ -180,6 +180,9 @@ struct Inner {
     roles: RolesHandle,
     opts: NodeOptions,
     api: OnceLock<Api>,
+    /// The `untread` MCP service (12 §3.2): node `McpCall`s go to it, and run tokens are signed by
+    /// its authority so the service accepts them. Without it every call is refused.
+    mcp: OnceLock<crate::mcp::UntreadMcp>,
     boot: TsMs,
     links: Mutex<HashMap<DeviceId, Link>>,
     /// Last heartbeat of nodes that dropped (E1 counts from it, not from the disconnect).
@@ -219,6 +222,7 @@ impl NodeHub {
                 roles,
                 opts,
                 api: OnceLock::new(),
+                mcp: OnceLock::new(),
                 boot: now_ms(),
                 links: Mutex::default(),
                 last_seen: Mutex::default(),
@@ -320,6 +324,48 @@ impl NodeHub {
                 }
             }
         })
+    }
+
+    /// Plugs in the `untread` MCP service (once; later calls are ignored). With a memory repo, every
+    /// change to `rules.md` is pushed to the linked nodes as `RulesSync` (12 §4.3).
+    pub fn attach_mcp(&self, mcp: crate::mcp::UntreadMcp) {
+        let rules = mcp.memory().map(|m| m.subscribe_rules());
+        if self.inner.mcp.set(mcp).is_err() {
+            return;
+        }
+        if let Some(mut rx) = rules {
+            let hub = self.clone();
+            tokio::spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let Some(rules) = rx.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    let nodes: Vec<DeviceId> = lock(&hub.inner.links).keys().cloned().collect();
+                    for node in nodes {
+                        hub.send_cmd(
+                            &node,
+                            NodeCmd::RulesSync(rules.clone()),
+                            Pending::Other("rules_sync"),
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    /// The managed rules when `node_hash` differs from them (`None` = nothing to send).
+    async fn rules_for(&self, node_hash: Option<&str>) -> Option<ut_protocol::node::ManagedRules> {
+        let mem = self.mcp()?.memory()?;
+        let rules = mem.read_managed_rules().await.ok()?;
+        // Nothing to manage yet and the node has no block: don't create empty blocks in its files.
+        if rules.text.trim().is_empty() && node_hash.is_none() {
+            return None;
+        }
+        (node_hash != Some(rules.hash.as_str())).then_some(rules)
+    }
+
+    pub(crate) fn mcp(&self) -> Option<&crate::mcp::UntreadMcp> {
+        self.inner.mcp.get()
     }
 
     /// Facts for the seat machine: paired seat nodes from the database, liveness from memory.
@@ -634,6 +680,14 @@ impl NodeHub {
         );
         self.inner.poke.notify_one();
         self.inner.lanes.wake();
+        // Its user-level rule files are behind the hub's (or missing): bring them up to date.
+        if let Some(rules) = self.rules_for(conn.hello.rules_hash.as_deref()).await {
+            self.send_cmd(
+                &device,
+                NodeCmd::RulesSync(rules),
+                Pending::Other("rules_sync"),
+            );
+        }
 
         loop {
             tokio::select! {

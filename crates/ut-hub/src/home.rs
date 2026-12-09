@@ -64,4 +64,9 @@ impl UtHome {
     pub fn blobs(&self) -> PathBuf {
         self.root.join("blobs")
     }
+
+    /// The memory git repo (`agent-home`: memory pages, `self/`, `rules.md`), created on first start.
+    pub fn agent_home(&self) -> PathBuf {
+        self.root.join("agent-home")
+    }
 }

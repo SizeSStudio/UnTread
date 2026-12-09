@@ -191,6 +191,26 @@ pub struct IssueTokenRequest {
     pub ttl_ms: Option<i64>,
 }
 
+/// What a run-bound token says, for [`TokenAuthority::sign`].
+#[derive(Debug, Clone, Copy)]
+pub struct RunTokenFacts<'a> {
+    pub lane: &'a LaneId,
+    pub run: &'a RunId,
+    pub origin_kind: OriginKind,
+    pub venue: Venue,
+    pub epoch: Option<Epoch>,
+    pub attempt: Attempt,
+    pub node: &'a DeviceId,
+}
+
+/// A signed token plus what goes into its `bridge_tokens` row.
+#[derive(Debug, Clone)]
+pub struct SignedToken {
+    pub token: SecretToken,
+    pub token_hash: String,
+    pub expires_at: TsMs,
+}
+
 /// Reason recorded in `bridge_tokens.revoke_reason`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevokeReason {
@@ -283,6 +303,47 @@ impl TokenAuthority {
     ///
     /// The run must already be claimed (`runs` row `starting`/`running`) with the same lane, origin,
     /// attempt and epoch; its `node_id`, if set, must be `req.node_id`.
+    /// Signs a token for facts the caller has already checked against `runs` / `lanes` (the run
+    /// launcher, inside its own transaction) and returns it with the hash and expiry to store in
+    /// `bridge_tokens`. [`Self::issue`] is the checked, self-storing form.
+    pub fn sign(
+        &self,
+        facts: &RunTokenFacts<'_>,
+        issued_at: TsMs,
+        ttl_ms: i64,
+    ) -> Result<SignedToken, TokenError> {
+        let ttl_ms = ttl_ms.clamp(1_000, self.max_ttl_ms);
+        let mut jti_bytes = [0u8; 16];
+        getrandom::fill(&mut jti_bytes).map_err(|e| TokenError::Random(e.to_string()))?;
+        let expires_at = issued_at.saturating_add(ttl_ms);
+        // Round up to next whole second so `exp` in seconds is never earlier than `expires_at` ms.
+        let exp_secs = u64::try_from((expires_at.max(0) + 999) / 1_000).unwrap_or(0);
+        let claims = WireClaims {
+            lane: facts.lane.0.clone(),
+            run: facts.run.0.clone(),
+            source: origin_to_str(facts.origin_kind).to_owned(),
+            venue: venue_to_str(facts.venue).to_owned(),
+            self_scope: scope_to_str(policy::self_scope(facts.origin_kind, facts.venue)).to_owned(),
+            epoch: facts.epoch,
+            attempt: facts.attempt,
+            node: facts.node.0.clone(),
+            exp: exp_secs,
+            jti: hex::encode(jti_bytes),
+        };
+        let payload_bytes = serde_json::to_vec(&claims).map_err(StoreError::from)?;
+        let sig = self.signer.sign(&payload_bytes);
+        let token_str = format!(
+            "{TOKEN_PREFIX}.{}.{}",
+            hex::encode(&payload_bytes),
+            hex::encode(sig)
+        );
+        Ok(SignedToken {
+            token_hash: sha256_hex(token_str.as_bytes()),
+            token: SecretToken(token_str),
+            expires_at,
+        })
+    }
+
     pub async fn issue(&self, req: IssueTokenRequest) -> Result<BridgeGrant, TokenError> {
         let ttl_ms = req
             .ttl_ms
@@ -343,38 +404,24 @@ impl TokenAuthority {
         }
 
         let scope = policy::self_scope(req.origin_kind, venue);
-
-        let mut jti_bytes = [0u8; 16];
-        getrandom::fill(&mut jti_bytes).map_err(|e| TokenError::Random(e.to_string()))?;
-        let jti = hex::encode(jti_bytes);
-
         let issued_at = now_ms();
-        let expires_at = issued_at.saturating_add(ttl_ms);
-        // Round up to next whole second so `exp` in seconds is never earlier than `expires_at` ms.
-        let exp_secs = u64::try_from((expires_at.max(0) + 999) / 1_000).unwrap_or(0);
-
-        let claims = WireClaims {
-            lane: req.lane.0.clone(),
-            run: req.run_id.0.clone(),
-            source: origin_to_str(req.origin_kind).to_owned(),
-            venue: venue_to_str(venue).to_owned(),
-            self_scope: scope_to_str(scope).to_owned(),
-            epoch: req.epoch,
-            attempt: req.attempt,
-            node: req.node_id.0.clone(),
-            exp: exp_secs,
-            jti,
-        };
-
-        let payload_bytes = serde_json::to_vec(&claims).map_err(StoreError::from)?;
-        let sig = self.signer.sign(&payload_bytes);
-        let token_str = format!(
-            "{TOKEN_PREFIX}.{}.{}",
-            hex::encode(&payload_bytes),
-            hex::encode(sig)
-        );
-        let token_hash = sha256_hex(token_str.as_bytes());
-        let token = SecretToken(token_str);
+        let SignedToken {
+            token,
+            token_hash,
+            expires_at,
+        } = self.sign(
+            &RunTokenFacts {
+                lane: &req.lane,
+                run: &req.run_id,
+                origin_kind: req.origin_kind,
+                venue,
+                epoch: req.epoch,
+                attempt: req.attempt,
+                node: &req.node_id,
+            },
+            issued_at,
+            ttl_ms,
+        )?;
 
         let lane = req.lane.0;
         let run_id = req.run_id.0;
