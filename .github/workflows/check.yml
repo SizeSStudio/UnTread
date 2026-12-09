@@ -91,3 +91,33 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: cargo check -p ut-client (Windows)
         run: cargo check -p ut-client
+
+  release-toolchain:
+    # The release builds with a pinned toolchain (release-v030.yml RUSTUP_TOOLCHAIN), not the `stable` above: build the
+    # shipped bins with that exact pin on the release's runner image, so a pin that no longer builds fails here on the
+    # PR instead of at tag time. The pin is read from release-v030.yml so there is one place to bump it.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain (release pin)
+        run: |
+          set -euo pipefail
+          tc=$(sed -n 's/^  RUSTUP_TOOLCHAIN: "\([^"]*\)"$/\1/p' .github/workflows/release-v030.yml)
+          [ -n "$tc" ] || { echo "::error::no RUSTUP_TOOLCHAIN pin in release-v030.yml"; exit 1; }
+          rustup toolchain install "$tc" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$tc" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-toolchain
+      - name: build shipped bins (same selection as release-v030.yml)
+        run: |
+          set -euo pipefail
+          cargo --version
+          bins=$(cargo metadata --no-deps --format-version 1 --locked |
+            jq -r '.packages[] | select(.name | IN("ut-hub", "ut-relay", "ut-node", "ut-deploy"))
+                   | .targets[] | select(.kind == ["bin"]) | .name' |
+            grep -vx -e fake-acp | sort)
+          args=(); for b in $bins; do args+=(--bin "$b"); done
+          echo "building: $bins"
+          cargo build --locked "${args[@]}"

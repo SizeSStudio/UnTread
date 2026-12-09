@@ -1,6 +1,6 @@
 # v0.30 服务端发布（12 §7.2 G1：VPS 不编译）
 
-`.github/workflows/release-v030.yml`。打 `ut-v<主>.<次>.<补丁>` tag（如 `ut-v0.30.0`）触发；和客户端的 `client-v*` 分开。两种 release 在 GitHub 上都**不标 latest**（`--latest=false`）：服务端不看 GitHub 的 “latest”，`ut-deploy` 自己列 release、按 `ut-v` 前缀挑版本号最高的（`README.md`）。
+`.github/workflows/release-v030.yml`。打 `ut-v<主>.<次>.<补丁>` tag（如 `ut-v0.30.0`）触发；带 `-` 后缀的（如 `ut-v0.31.0-rc.1`）是测试版，自动发成 **prerelease**，线上 `ut-deploy` 自动模式不拿，只有显式 `--version` 才装。和客户端的 `client-v*` 分开。两种 release 在 GitHub 上都**不标 latest**（`--latest=false`）：服务端不看 GitHub 的 “latest”，`ut-deploy` 自己列 release、按 `ut-v` 前缀挑版本号最高的（`README.md`）。
 
 ## 产物（一个 GitHub release）
 | 文件 | 内容 |
@@ -12,11 +12,11 @@
 
 信任链：`ut-deploy` 编译期烤入的公钥（一把，换钥期间两把）→ `SHA256SUMS.sig` → `SHA256SUMS` → 每个文件。`VERSION` 也在 `SHA256SUMS` 里，所以版本号同样受签名保护。
 
-谁能让服务器跑新代码：只有 owner。打 `ut-v*` tag 只有 owner 能做（tag 规则），签名还要 owner 在浏览器里批一次（`release` environment 的 Required reviewers），被签的提交必须已经在 `refactor/rust-v030` 或 `main` 上（`publish` 第一步查）。
+谁能让服务器跑新代码：只有 owner。真正的闸是两道：打 `ut-v*` tag 只有 owner 能做（tag 规则），签名还要 owner 在浏览器里批一次（`release` environment 的 Required reviewers）。`publish` 第一步查被签的提交已经在 `refactor/rust-v030` 或 `main` 上，这是**防误打 tag**（打在侧分支、没合的 PR 上），不是权限闸。
 
 ## 流水线怎么隔离密钥
 - `build`（每架构一台原生 runner，不交叉编译）：`cargo build --release --locked`，**不碰任何 secret、不用构建缓存**——依赖的 build script 在这里跑，碰不到私钥，也不吃 PR 留下的缓存。
-- `publish`：第一步查 tag 指的提交是 `refactor/rust-v030` 或 `main` 的祖先，不是就失败（侧分支、fork 的提交被打上 tag 也不签）。然后 sparse checkout 拿 `release-signing.pub`（历史按需取 blob，只为上面的祖先检查），下载两份产物，生成 `VERSION`、`SHA256SUMS`，用 secret 签名，再用仓库里的公钥验一遍（私钥和烤入的任何一把公钥都不配对就失败，不发布），最后建 release。私钥写进 `$RUNNER_TEMP` 的 0600 文件，步骤结束删掉；不打印。
+- `publish`：第一步查 tag 指的提交是 `refactor/rust-v030` 或 `main` 的祖先，不是就失败（防误打 tag；权限靠上面两道闸）。然后 sparse checkout 拿 `release-signing.pub`（历史按需取 blob，只为上面的祖先检查），下载两份产物，生成 `VERSION`、`SHA256SUMS`，用 secret 签名，再用仓库里的公钥验一遍（私钥和烤入的任何一把公钥都不配对就失败，不发布），最后建 release。私钥写进 `$RUNNER_TEMP` 的 0600 文件，步骤结束删掉；不打印。
 - 工具链锁到具体版本（workflow 里的 `RUSTUP_TOOLCHAIN`，不跟浮动的 `stable`），升级走 PR。
 - action 一律锁 commit SHA。
 
@@ -43,7 +43,7 @@ openssl pkey -in ut-release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 64
 - 换钥（计划内）：
   1. 生成新钥对，把新公钥作为**第二行**加进 `release-signing.pub`（第一行旧钥不动），PR 合进去。
   2. 用**旧**私钥（secret 还没换）发一版：线上 `ut-deploy` 用旧钥验过、切过去；这版里的 `ut-deploy` 两把都认。
-  3. 把 secret `UT_RELEASE_SIGNING_KEY` 换成新私钥，再发一版：线上用新钥验过。
+  3. **先确认线上已是第 2 步那版**（服务器上 `sudo /srv/data/ut-app/current/ut-deploy --status` 显示的 tag 就是它，`/srv/data/ut-app/deploys.log` 最后一条是它的 `ok`）——还在旧版上的 `ut-deploy` 只认旧钥，这时换钥线上就再也升不上去。确认后把 secret `UT_RELEASE_SIGNING_KEY` 换成新私钥，再发一版：线上用新钥验过。
   4. 删掉 `release-signing.pub` 里的旧钥那行，PR 合进去，下一版起只认新钥。旧私钥销毁。
 - 私钥泄露：换 secret、把公钥文件改成只有新钥一行、合进去，在服务器上手动装一次新版（`README.md`「首次安装」用 checkout 里的新公钥验签），因为线上的旧 `ut-deploy` 还认泄露的那把。
 
@@ -52,7 +52,7 @@ openssl pkey -in ut-release.pem -pubout -outform DER | tail -c 32 | xxd -p -c 64
 git tag -s ut-v0.30.0 <commit on refactor/rust-v030 或 main>   # 带签名的 tag 更好，非必需
 git push origin ut-v0.30.0
 ```
-推完 tag，到 Actions 里批 `publish`（Required reviewers）。线上 `ut-deploy.timer` 每 5 分钟用 GitHub API 列一次 release，只看 `ut-v` 开头、不是 draft 也不是 prerelease 的，挑版本号最高的那个；不用 GitHub 的 “latest”（客户端 release 会抢它）。测试版本打完把它标成 prerelease 就不会被线上自动拿走。定时器只往上升：不高于「曾上线最高版本」的不装；要回滚到旧版用 `ut-deploy --version <tag> --allow-downgrade`（`README.md`）。
+推完 tag，到 Actions 里批 `publish`（Required reviewers）。线上 `ut-deploy.timer` 每 5 分钟用 GitHub API 列一次 release，只看 `ut-v` 开头、不是 draft 也不是 prerelease 的，挑版本号最高的那个；不用 GitHub 的 “latest”（客户端 release 会抢它）。测试版本打带 `-` 的 tag（`ut-v0.31.0-rc.1`），workflow 自动标 prerelease，线上不会自动拿走；`ut-deploy` 自动模式也直接跳过带后缀的版本号，就算有人手动把 prerelease 勾掉也一样，要装只能 `--version <tag>`。定时器只往上升：不高于「曾上线最高版本」的不装；要回滚到旧版用 `ut-deploy --version <tag> --allow-downgrade`（`README.md`）。
 
 ## macOS 桌面打包（空位）
 workflow 里的 `macos-desktop` job 是空位（仓库变量 `UT_MACOS_DESKTOP` 不设就不跑，step 只有一行 echo），等 `ut-app` 桌面端能打包时补：由内向外逐个 `codesign`（先内嵌的 helper / dylib，最后 `.app`）→ `notarytool` 公证 → `stapler`；`nsh-updater` 的 Ed25519 验签公钥编译期烤入（可复用本节的密钥，也可单独一把，届时定）。预计要的 secret（现在都不存在，不用配）：`MACOS_CERT_P12`、`MACOS_CERT_PASSWORD`、`MACOS_NOTARY_KEY`（App Store Connect API key）、`MACOS_NOTARY_KEY_ID`、`MACOS_NOTARY_ISSUER`。苹果证书和公证费用由 owner 定（design/08 D10）。

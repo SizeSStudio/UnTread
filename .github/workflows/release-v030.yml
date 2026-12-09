@@ -107,8 +107,8 @@ jobs:
       - name: tagged commit is on refactor/rust-v030 or main
         run: |
           set -euo pipefail
-          # A tag on a commit that never went through review (a side branch, a fork's commit pushed as a tag) is
-          # not signed, whoever pushed the tag.
+          # Guards against a mistagged commit (a side branch, an unmerged PR head). Not the access gate: who may tag
+          # and who approves the signing are the tag ruleset and the environment's Required reviewers.
           for b in refactor/rust-v030 main; do
             if git rev-parse -q --verify "refs/remotes/origin/$b" >/dev/null &&
               git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/$b"; then
@@ -179,7 +179,13 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest=false --title "$GITHUB_REF_NAME (server)" \
+          # A suffixed tag (`ut-v0.31.0-rc.1`) is a test build: published as a prerelease, which ut-deploy's automatic
+          # mode never picks (only an explicit `--version` installs it).
+          pre=false
+          # Strip the prefix first: `ut-v` itself contains a `-`.
+          case "${GITHUB_REF_NAME#ut-v}" in *-*) pre=true ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest=false --prerelease="$pre" \
+            --title "$GITHUB_REF_NAME (server)" \
             --notes "Linux x86_64 / aarch64 server binaries for $GITHUB_SHA. Install and verify: deploy/v030/README.md."
 
   # macOS desktop packaging (12 §7.2 G4): sign inside-out, notarize, bake the nsh-updater key. Slot only; it ships with
