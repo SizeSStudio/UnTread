@@ -3,7 +3,8 @@
 //! `TempDir`. Nothing here talks to a live system.
 //!
 //! The binaries come from the workspace target dir (`cargo test --workspace` builds them first; set
-//! `UT_E2E_BIN_DIR` to point elsewhere). A missing binary fails the test with what to build.
+//! `UT_E2E_BIN_DIR` to point elsewhere). A missing binary, or one older than its crate's (or
+//! `ut-protocol`'s) `.rs` sources, fails the test with what to build.
 //!
 //! 1. `relay_restart_mcp_blob_and_no_event_loss`: pair desktop and node through the relay, give the
 //!    node the seat, run a turn on `console:main` whose agent calls `tools/list` and `tools/call`
@@ -57,7 +58,68 @@ fn bin(name: &str) -> PathBuf {
         "{} missing: run `cargo build --workspace --bins` (or `cargo test --workspace`) first",
         p.display()
     );
+    // These tests run whatever sits in the target dir; a binary older than its sources would test the
+    // wrong code and still pass. (`cargo test -p ut-client` alone does not rebuild other packages'
+    // binaries, and a test can't run cargo itself: cargo holds the build lock while tests run.)
+    if std::env::var_os("UT_E2E_BIN_DIR").is_none() {
+        let built = mtime(&p);
+        let krate = match name {
+            "ut" => "ut-hub",
+            "fake-acp" => "ut-node",
+            other => other,
+        };
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        // The `.rs` sources cargo itself watches by mtime for these binaries (manifests and the lock
+        // file are fingerprinted by content, so a checkout that only touches them is not "newer").
+        for src in [
+            root.join("crates").join(krate).join("src"),
+            root.join("crates/ut-protocol/src"),
+        ] {
+            if let Some((newer, at)) = newest(&src)
+                && at > built
+            {
+                panic!(
+                    "{} is older than {}: run `cargo build --workspace --bins` (or `cargo test --workspace`) first",
+                    p.display(),
+                    newer.display()
+                );
+            }
+        }
+    }
     p
+}
+
+fn mtime(p: &Path) -> std::time::SystemTime {
+    std::fs::metadata(p)
+        .and_then(|m| m.modified())
+        .unwrap_or(std::time::UNIX_EPOCH)
+}
+
+/// The newest `.rs` file under `p`.
+fn newest(p: &Path) -> Option<(PathBuf, std::time::SystemTime)> {
+    let meta = std::fs::metadata(p).ok()?;
+    if meta.is_file() {
+        return Some((p.to_owned(), meta.modified().ok()?));
+    }
+    let mut best: Option<(PathBuf, std::time::SystemTime)> = None;
+    for e in std::fs::read_dir(p).ok()?.flatten() {
+        let path = e.path();
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let pick = if path.is_dir() {
+            newest(&path)
+        } else if name.ends_with(".rs") {
+            Some((path.clone(), mtime(&path)))
+        } else {
+            None
+        };
+        if let Some(c) = pick
+            && best.as_ref().is_none_or(|b| c.1 > b.1)
+        {
+            best = Some(c);
+        }
+    }
+    best
 }
 
 fn log_dir(tmp: &Path) -> PathBuf {

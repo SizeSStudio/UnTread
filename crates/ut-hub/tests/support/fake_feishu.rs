@@ -36,6 +36,8 @@ pub(crate) struct FakeFeishu {
     reqs: Arc<Mutex<Vec<Req>>>,
     history: Arc<Mutex<Vec<Value>>>,
     conns: Arc<AtomicUsize>,
+    /// Close frames the hub sent (an orderly shutdown sends one).
+    closes: Arc<AtomicUsize>,
     conn_notify: Arc<Notify>,
     acks: tokio::sync::Mutex<mpsc::UnboundedReceiver<Frame>>,
     cmd: mpsc::UnboundedSender<Cmd>,
@@ -57,7 +59,8 @@ fn route(method: &str, path: &str, query: &str, history: &[Value], n: usize) -> 
         ("POST", "/open-apis/auth/v3/tenant_access_token/internal") => json!({
             "code": 0, "msg": "ok", "tenant_access_token": "t-fake-tenant-token-000000", "expire": 7200
         }),
-        ("GET", "/open-apis/im/v1/chats") => ok(json!({ "items": [], "has_more": false })),
+        // Feishu sends `null` for an empty list; the hub must take it as empty.
+        ("GET", "/open-apis/im/v1/chats") => ok(json!({ "items": null, "has_more": false })),
         ("GET", "/open-apis/im/v1/messages") => {
             let chat = param(query, "container_id").unwrap_or_default();
             let start: i64 = param(query, "start_time")
@@ -183,7 +186,8 @@ impl FakeFeishu {
         let conn_notify = Arc::new(Notify::new());
         let (ack_tx, ack_rx) = mpsc::unbounded_channel();
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
-        let (cn, nn) = (conns.clone(), conn_notify.clone());
+        let closes = Arc::new(AtomicUsize::new(0));
+        let (cn, nn, cl) = (conns.clone(), conn_notify.clone(), closes.clone());
         let ws_task = tokio::spawn(async move {
             while let Ok((stream, _)) = ws.accept().await {
                 let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
@@ -220,7 +224,8 @@ impl FakeFeishu {
                                 }
                             }
                             Some(Ok(Message::Ping(d))) => { let _ = ws.send(Message::Pong(d)).await; }
-                            Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                            Some(Ok(Message::Close(_))) => { cl.fetch_add(1, Ordering::SeqCst); break; }
+                            Some(Err(_)) | None => break,
                             _ => {}
                         }
                     }
@@ -233,6 +238,7 @@ impl FakeFeishu {
             reqs,
             history,
             conns,
+            closes,
             conn_notify,
             acks: tokio::sync::Mutex::new(ack_rx),
             cmd: cmd_tx,
@@ -243,6 +249,10 @@ impl FakeFeishu {
 
     pub(crate) fn requests(&self) -> Vec<Req> {
         self.reqs.lock().unwrap().clone()
+    }
+
+    pub(crate) fn close_frames(&self) -> usize {
+        self.closes.load(Ordering::SeqCst)
     }
 
     pub(crate) fn connections(&self) -> usize {
