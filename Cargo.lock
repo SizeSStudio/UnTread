@@ -6506,6 +6506,7 @@ version = "0.30.0"
 dependencies = [
  "base64",
  "croner",
+ "ed25519-dalek",
  "fastrand",
  "futures-util",
  "getrandom 0.4.4",
