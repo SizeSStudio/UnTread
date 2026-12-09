@@ -8,15 +8,18 @@
 
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
 use ut_protocol::node::{CommandOutcome, Injection, ManagedRules, RuleFileState};
 
 use crate::progress::ProgressRecord;
 use crate::redact::Redactor;
 
-const START_PREFIX: &str = "<!-- UT:MANAGED:START hash=";
-const START_SUFFIX: &str = " -->";
-const END_MARKER: &str = "<!-- UT:MANAGED:END -->";
+// One block format for hub and node (§4.3): markers, normalized hash and splice live in
+// `ut_protocol::mcp`, so a block the hub renders and one the node writes can't drift.
+use ut_protocol::mcp::{
+    MANAGED_END_MARKER as END_MARKER, MANAGED_START_PREFIX as START_PREFIX,
+    MANAGED_START_SUFFIX as START_SUFFIX,
+};
+pub use ut_protocol::mcp::{extract_managed_hash, hash_rules_text};
 
 /// Prompt-level read-only reminder appended for D23 audited agents (`agy`/`pi`) whose native tool
 /// permissions cannot be hard-restricted to read-only (kept across §4.7 session rollovers).
@@ -31,58 +34,24 @@ pub fn rule_file_paths(home: &Path) -> Vec<PathBuf> {
     USER_RULE_TARGETS.iter().map(|rel| home.join(rel)).collect()
 }
 
-/// Compute canonical SHA-256 hex digest of rules text.
-pub fn hash_rules_text(text: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(text.as_bytes());
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Render the UT-managed section with markers.
+/// The marked block for `hash` / `text` (`ut_protocol::mcp::render_managed_block`).
 pub fn render_managed_block(hash: &str, text: &str) -> String {
-    format!(
-        "{START_PREFIX}{hash}{START_SUFFIX}\n{}\n{END_MARKER}",
-        text.trim()
-    )
+    ut_protocol::mcp::render_managed_block(&ManagedRules {
+        hash: hash.to_owned(),
+        text: text.to_owned(),
+    })
 }
 
-/// Extract the `hash` from an existing UT-managed block in `content`, if present.
-pub fn extract_managed_hash(content: &str) -> Option<String> {
-    let start = content.find(START_PREFIX)?;
-    let after = &content[start + START_PREFIX.len()..];
-    let end = after.find(START_SUFFIX)?;
-    let hash = after[..end].trim();
-    if hash.is_empty() || content[start..].find(END_MARKER).is_none() {
-        return None;
-    }
-    Some(hash.to_string())
-}
-
-/// Replace only the UT-managed section in `existing`, preserving all surrounding user content.
+/// Replace only the UT-managed section in `existing`, preserving all surrounding user content
+/// (`ut_protocol::mcp::splice_managed_section`).
 pub fn splice_managed_section(existing: &str, hash: &str, text: &str) -> String {
-    let block = render_managed_block(hash, text);
-    if let Some(start) = existing.find(START_PREFIX)
-        && let Some(end_rel) = existing[start..].find(END_MARKER)
-    {
-        let end = start + end_rel + END_MARKER.len();
-        let before = &existing[..start];
-        let after = &existing[end..];
-        let mut out = String::with_capacity(before.len() + block.len() + after.len() + 2);
-        out.push_str(before);
-        out.push_str(&block);
-        out.push_str(after);
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        return out;
-    }
-
-    let trimmed_end = existing.trim_end_matches('\n');
-    if trimmed_end.is_empty() {
-        format!("{block}\n")
-    } else {
-        format!("{trimmed_end}\n\n{block}\n")
-    }
+    ut_protocol::mcp::splice_managed_section(
+        existing,
+        &ManagedRules {
+            hash: hash.to_owned(),
+            text: text.to_owned(),
+        },
+    )
 }
 
 /// Sync `ManagedRules` into every user-level agent rule file under `home` (`NodeCmd::RulesSync`).
@@ -209,24 +178,10 @@ pub fn read_current_rules_hash(home: &Path) -> Option<String> {
 
 /// Read the managed rules body text (without markers) from the first available user rule file.
 pub fn read_managed_rules_text(home: &Path) -> Option<String> {
-    for path in rule_file_paths(home) {
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Some(start) = content.find(START_PREFIX) else {
-            continue;
-        };
-        let after_start = &content[start..];
-        let Some(header_end) = after_start.find(START_SUFFIX) else {
-            continue;
-        };
-        let body_start = start + header_end + START_SUFFIX.len();
-        let Some(end_rel) = content[body_start..].find(END_MARKER) else {
-            continue;
-        };
-        return Some(content[body_start..body_start + end_rel].trim().to_string());
-    }
-    None
+    rule_file_paths(home).into_iter().find_map(|path| {
+        let content = std::fs::read_to_string(&path).ok()?;
+        ut_protocol::mcp::extract_managed_text(&content)
+    })
 }
 
 /// Assemble the session-level system persona string (12 §4.3, §4.7):
@@ -263,6 +218,24 @@ pub fn build_session_persona(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn node_and_hub_agree_on_hash_and_block() {
+        // The hub renders from normalized text (CRLF, trailing blanks); the node must report and
+        // write the very same hash and block, or `NodeHello.rules_hash` never matches.
+        let raw = "- Be concise.  \r\n- No metaphors.\r\n\r\n";
+        let hub = ut_protocol::mcp::managed_rules(raw);
+        assert_eq!(hash_rules_text(raw), hub.hash);
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(matches!(
+            sync_managed_rules(dir.path(), &hub),
+            CommandOutcome::RulesSynced { .. }
+        ));
+        assert_eq!(read_current_rules_hash(dir.path()), Some(hub.hash.clone()));
+        assert_eq!(read_managed_rules_text(dir.path()), Some(hub.text.clone()));
+        let written = std::fs::read_to_string(dir.path().join(USER_RULE_TARGETS[0])).unwrap();
+        assert!(written.contains(&ut_protocol::mcp::render_managed_block(&hub)));
+    }
 
     #[test]
     fn splice_preserves_user_content_and_updates_idempotently() {

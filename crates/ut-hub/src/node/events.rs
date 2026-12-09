@@ -127,14 +127,23 @@ pub(super) async fn handle(
             hub.inner.poke.notify_one();
         }
         NodeFrame::McpCall(call) => {
-            // The untread MCP server is its own package; until it plugs in, every call is refused.
-            let _ = out
-                .send(HubToNode::McpResult(McpResult {
+            let result = match hub.mcp() {
+                // Its own task: a slow tool must not hold up this node's event stream.
+                Some(mcp) => {
+                    let (mcp, dev, out) = (mcp.clone(), device.clone(), out.clone());
+                    tokio::spawn(async move {
+                        let res = mcp.handle_node_call(&dev, call).await;
+                        let _ = out.send(HubToNode::McpResult(res)).await;
+                    });
+                    return;
+                }
+                None => McpResult {
                     call_id: call.call_id,
                     ok: false,
-                    result: serde_json::json!({ "error": "untread MCP is not available on this hub yet" }),
-                }))
-                .await;
+                    result: serde_json::json!({ "error": "untread MCP is not available on this hub" }),
+                },
+            };
+            let _ = out.send(HubToNode::McpResult(result)).await;
         }
         NodeFrame::BlobGet { blob, offset } => {
             let Some(dir) = hub.api().map(|a| a.opts().blobs_dir.clone()) else {

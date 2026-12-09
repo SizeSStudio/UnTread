@@ -29,6 +29,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};
 use ut_protocol::api::types::{LaneId, SecretToken};
+use ut_protocol::mcp::{McpTool, TOOLS_LIST, ToolSpec, ToolsListResult};
 use ut_protocol::node::{McpCall, McpResult};
 
 /// What a bridge token is bound to (12 §3.2). The hub signs it; S0 carries the claims only.
@@ -313,7 +314,7 @@ pub struct ForwardedMcpCall {
     pub reply: oneshot::Sender<McpResult>,
 }
 
-/// S1 in-process Unix-socket MCP bridge that forwards `tools/call` to `ut-hub` via
+/// S1 in-process Unix-socket MCP bridge that forwards `tools/list` and `tools/call` to `ut-hub` via
 /// `NodeFrame::McpCall` with the current run's [`SecretToken`] attached (12 §3.2).
 ///
 /// The agent still spawns `ut-node mcp-bridge connect --socket <path>` with zero environment
@@ -425,40 +426,58 @@ impl Drop for HubMcpBridge {
     }
 }
 
+/// Fallback when the hub can't answer `tools/list`: every tool the protocol defines (the hub still
+/// refuses the ones this run may not call).
 fn default_untread_tools() -> Vec<Value> {
-    vec![
-        json!({
-            "name": "untread.send",
-            "description": "Queue an outbound message (enters outbox/approval gate; returns queued_unsent).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "channel": { "type": "string" },
-                    "target": { "type": "string" },
-                    "text": { "type": "string" }
-                },
-                "required": ["channel", "target", "text"]
-            }
-        }),
-        json!({
-            "name": "untread.progress_update",
-            "description": "Update this lane's task progress record (goal, done, next, constraints).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "goal": { "type": "string" },
-                    "done": { "type": "string" },
-                    "next": { "type": "string" },
-                    "constraints": { "type": "string" }
-                }
-            }
-        }),
-        json!({
-            "name": "ut_whoami",
-            "description": "Report which UnTread lane and run this session belongs to.",
-            "inputSchema": { "type": "object", "properties": {} }
-        }),
-    ]
+    let specs: Vec<ToolSpec> = McpTool::ALL.iter().map(|t| t.spec()).collect();
+    mcp_tools(&specs)
+}
+
+/// Protocol tool specs → MCP `tools/list` entries.
+fn mcp_tools(specs: &[ToolSpec]) -> Vec<Value> {
+    specs
+        .iter()
+        .map(|t| {
+            json!({
+                "name": t.name,
+                "description": t.description,
+                "inputSchema": t.input_schema,
+                "annotations": { "readOnlyHint": t.read_only },
+            })
+        })
+        .collect()
+}
+
+/// Call ids for forwarded calls, unique per node process.
+static CALL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// How long a forwarded `tools/list` may take before the bridge answers from [`default_untread_tools`].
+const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Forward one call to the hub with the run's current token and wait for its result.
+async fn forward_to_hub(
+    forward_tx: &mpsc::UnboundedSender<ForwardedMcpCall>,
+    lane: &LaneId,
+    token: &RwLock<Option<SecretToken>>,
+    tool: &str,
+    args: Value,
+    limit: std::time::Duration,
+) -> Option<McpResult> {
+    let token = token.read().ok().and_then(|g| g.clone())?;
+    let (tx, rx) = oneshot::channel();
+    forward_tx
+        .send(ForwardedMcpCall {
+            lane: lane.clone(),
+            call: McpCall {
+                call_id: format!("mcp-{}", CALL_SEQ.fetch_add(1, Ordering::Relaxed)),
+                token,
+                tool: tool.to_owned(),
+                args,
+            },
+            reply: tx,
+        })
+        .ok()?;
+    tokio::time::timeout(limit, rx).await.ok()?.ok()
 }
 
 async fn serve_forwarding_mcp<R, W>(
@@ -473,7 +492,6 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    static CALL_SEQ: AtomicU64 = AtomicU64::new(1);
     let mut lines = BufReader::new(r).lines();
     while let Some(line) = lines.next_line().await? {
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
@@ -495,11 +513,26 @@ where
                 }
             }),
             "ping" => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
-            "tools/list" => json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "tools": *tools_list }
-            }),
+            "tools/list" => {
+                // The hub is the source (12 §3.2): it lists only what this run's origin may call.
+                let listed = forward_to_hub(
+                    &forward_tx,
+                    &lane,
+                    &token,
+                    TOOLS_LIST,
+                    json!({}),
+                    LIST_TIMEOUT,
+                )
+                .await
+                .filter(|r| r.ok)
+                .and_then(|r| serde_json::from_value::<ToolsListResult>(r.result).ok())
+                .map(|l| mcp_tools(&l.tools));
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "tools": listed.unwrap_or_else(|| (*tools_list).clone()) }
+                })
+            }
             "tools/call" => {
                 let tool = params
                     .get("name")
@@ -584,6 +617,84 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn ask_list(token: Option<SecretToken>, hub_answers: bool) -> Value {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (sr, sw) = tokio::io::split(server);
+        let (fwd_tx, mut fwd_rx) = mpsc::unbounded_channel::<ForwardedMcpCall>();
+        let hub = tokio::spawn(async move {
+            while let Some(f) = fwd_rx.recv().await {
+                assert_eq!(f.call.tool, TOOLS_LIST);
+                if hub_answers {
+                    let listed = ToolsListResult {
+                        tools: vec![McpTool::ALL[0].spec()],
+                    };
+                    let _ = f.reply.send(McpResult {
+                        call_id: f.call.call_id,
+                        ok: true,
+                        result: serde_json::to_value(listed).unwrap(),
+                    });
+                }
+            }
+        });
+        let serve = tokio::spawn(serve_forwarding_mcp(
+            sr,
+            sw,
+            LaneId("lane:t".into()),
+            Arc::new(RwLock::new(token)),
+            fwd_tx,
+            Arc::new(vec![json!({ "name": "local-fallback" })]),
+        ));
+        let (cr, mut cw) = tokio::io::split(client);
+        cw.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n")
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(cr).lines();
+        let line = tokio::time::timeout(std::time::Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        drop(cw);
+        serve.abort();
+        hub.abort();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn tools_list_comes_from_the_hub_with_fallback_when_it_cannot_answer() {
+        let from_hub = ask_list(Some(SecretToken("tok".into())), true).await;
+        let tools = from_hub
+            .pointer("/result/tools")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(tools.len(), 1);
+        let spec = McpTool::ALL[0].spec();
+        assert_eq!(tools[0]["name"], json!(spec.name));
+        assert_eq!(tools[0]["inputSchema"], spec.input_schema);
+        assert_eq!(
+            tools[0]["annotations"]["readOnlyHint"],
+            json!(spec.read_only)
+        );
+
+        // No run token: nothing to ask the hub with; the local list answers.
+        let no_token = ask_list(None, true).await;
+        assert_eq!(
+            no_token.pointer("/result/tools/0/name"),
+            Some(&json!("local-fallback"))
+        );
+    }
+
+    #[test]
+    fn default_list_is_the_protocol_tool_set() {
+        let names: Vec<String> = default_untread_tools()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap().to_owned())
+            .collect();
+        let want: Vec<String> = McpTool::ALL.iter().map(|t| t.spec().name).collect();
+        assert_eq!(names, want);
+    }
 
     #[test]
     fn token_roundtrip_and_tool_answers() {

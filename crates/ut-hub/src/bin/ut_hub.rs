@@ -5,7 +5,8 @@
 //! So print it only after everything the hub needs to serve has opened.
 //!
 //! Environment (instance settings, not in the repo):
-//! - `UT_HOME`: data dir (`ut.db`, `hub.key`, `blobs/`, `config/`).
+//! - `UT_HOME`: data dir (`ut.db`, `hub.key`, `keys/bridge.key`, `agent-home/`, `blobs/`, `config/`);
+//!   an empty directory is fine: everything is created on first start.
 //! - `UT_LOOPBACK`: loopback listen address, default `127.0.0.1:7840` (loopback only).
 //! - `UT_RELAY_URL`: relay base URL (`wss://…`); the token is read from `$UT_HOME/config/relay.token`.
 //! - `RUST_LOG`: log filter (default `info`). Logs go to stderr; secrets never reach them (tokens and keys
@@ -97,6 +98,32 @@ async fn main() -> ExitCode {
     .nodes(Arc::new(nodes.clone()))
     .build();
     nodes.attach(api.clone());
+
+    // The `untread` MCP service (12 §3.2): node bridges call it through the node link, run tokens are
+    // signed by its key, and `agent-home` backs memory and the §4.3 managed rules.
+    let signer = match ut_hub::mcp::TokenSigner::load_or_create(
+        &ut_hub::mcp::TokenSigner::key_path(home.root()),
+    ) {
+        Ok(s) => s,
+        Err(e) => return fail(format!("bridge key: {e}")),
+    };
+    let secrets = Arc::new(ut_hub::mcp::SecretRegistry::new());
+    let memory =
+        match ut_hub::memory::MemoryRepo::open(home.agent_home(), store.clone(), secrets.clone())
+            .await
+        {
+            Ok(m) => Arc::new(m),
+            Err(e) => return fail(format!("agent-home {}: {e}", home.agent_home().display())),
+        };
+    let mcp = ut_hub::mcp::UntreadMcp::new(
+        store.clone(),
+        ut_hub::mcp::TokenAuthority::new(store.clone(), signer),
+        roles.clone(),
+        Arc::new(ut_hub::outbox::Outbox::new(store.clone())),
+        secrets,
+    )
+    .with_memory(memory);
+    nodes.attach_mcp(mcp);
 
     let _seat = nodes.spawn_ticker();
     let _dispatcher = Dispatcher::new(

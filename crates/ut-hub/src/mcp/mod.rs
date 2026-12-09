@@ -31,3 +31,4 @@ pub use token::{
     BRIDGE_KEY_REL_PATH, DEFAULT_TOKEN_MAX_TTL_MS, IssueTokenRequest, RevokeReason, TokenAuthority,
     TokenError, TokenSigner, VerifiedRun,
 };
+pub use token::{RunTokenFacts, SignedToken};
