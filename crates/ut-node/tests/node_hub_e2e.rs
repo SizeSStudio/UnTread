@@ -293,6 +293,8 @@ async fn handshake_welcome(
         heartbeat_ms,
         lease_ms,
         seat,
+        epoch: None,
+        runs: Vec::new(),
     }))
     .await;
 }
@@ -1081,6 +1083,7 @@ async fn daemon_heartbeat_lease_fence_reconnect_and_epoch_revocation() {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
                                 epoch: 1,
+                                runs: Vec::new(),
                             })
                             .await;
                         }
@@ -1140,6 +1143,7 @@ async fn daemon_heartbeat_lease_fence_reconnect_and_epoch_revocation() {
                 hub.send(&HubToNode::HeartbeatAck {
                     ts: first_hb.ts,
                     epoch: 1,
+                    runs: Vec::new(),
                 })
                 .await;
 
@@ -1160,6 +1164,7 @@ async fn daemon_heartbeat_lease_fence_reconnect_and_epoch_revocation() {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
                                 epoch: 1,
+                                runs: Vec::new(),
                             })
                             .await;
                         }
@@ -1213,6 +1218,7 @@ async fn daemon_heartbeat_lease_fence_reconnect_and_epoch_revocation() {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
                                 epoch: 1,
+                                runs: Vec::new(),
                             })
                             .await;
                         }
@@ -1226,6 +1232,7 @@ async fn daemon_heartbeat_lease_fence_reconnect_and_epoch_revocation() {
                         hub.send(&HubToNode::HeartbeatAck {
                             ts: hb.ts,
                             epoch: 2,
+                            runs: Vec::new(),
                         })
                         .await;
                         break;
@@ -1375,7 +1382,7 @@ async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
                 NodeFrame::Heartbeat(hb) => {
                     hub.send(&HubToNode::HeartbeatAck {
                         ts: hb.ts,
-                        epoch: 1,
+                        epoch: 1, runs: Vec::new(),
                     })
                     .await;
                 }
@@ -1475,7 +1482,7 @@ async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
                     heartbeats_during_turn += 1;
                     hub.send(&HubToNode::HeartbeatAck {
                         ts: hb.ts,
-                        epoch: 1,
+                        epoch: 1, runs: Vec::new(),
                     })
                     .await;
                 }
@@ -1523,7 +1530,7 @@ async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
                 NodeFrame::Heartbeat(hb) => {
                     hub.send(&HubToNode::HeartbeatAck {
                         ts: hb.ts,
-                        epoch: 1,
+                        epoch: 1, runs: Vec::new(),
                     })
                     .await;
                 }
@@ -1567,7 +1574,7 @@ async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
                 NodeFrame::Heartbeat(hb) => {
                     hub.send(&HubToNode::HeartbeatAck {
                         ts: hb.ts,
-                        epoch: 1,
+                        epoch: 1, runs: Vec::new(),
                     })
                     .await;
                 }
@@ -2030,6 +2037,7 @@ async fn seat_revoke_during_active_turn_kills_agent_process() {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
                                 epoch: 1,
+                                runs: Vec::new(),
                             })
                             .await;
                         }
@@ -2193,6 +2201,7 @@ async fn delayed_heartbeat_ack_beyond_lease_unfences_without_disconnect() {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
                                 epoch: 1,
+                                runs: Vec::new(),
                             })
                             .await;
                         }
@@ -2217,6 +2226,7 @@ async fn delayed_heartbeat_ack_beyond_lease_unfences_without_disconnect() {
                 hub.send(&HubToNode::HeartbeatAck {
                     ts: last_hb_ts,
                     epoch: 1,
+                    runs: Vec::new(),
                 })
                 .await;
 
@@ -2237,6 +2247,7 @@ async fn delayed_heartbeat_ack_beyond_lease_unfences_without_disconnect() {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
                                 epoch: 1,
+                                runs: Vec::new(),
                             })
                             .await;
                         }
@@ -2288,6 +2299,7 @@ async fn delayed_heartbeat_ack_beyond_lease_unfences_without_disconnect() {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
                                 epoch: 1,
+                                runs: Vec::new(),
                             })
                             .await;
                         }
@@ -2408,7 +2420,7 @@ async fn reconnect_welcome_same_epoch_and_new_epoch_paths() {
                     NodeFrame::Heartbeat(hb) => {
                         hub.send(&HubToNode::HeartbeatAck {
                             ts: hb.ts,
-                            epoch: 1,
+                            epoch: 1, runs: Vec::new(),
                         })
                         .await;
                     }
@@ -2516,7 +2528,7 @@ async fn reconnect_welcome_same_epoch_and_new_epoch_paths() {
                     NodeFrame::Heartbeat(hb) => {
                         hub.send(&HubToNode::HeartbeatAck {
                             ts: hb.ts,
-                            epoch: 1,
+                            epoch: 1, runs: Vec::new(),
                         })
                         .await;
                     }
@@ -2610,7 +2622,7 @@ async fn reconnect_welcome_same_epoch_and_new_epoch_paths() {
                     NodeFrame::Heartbeat(hb) => {
                         hub.send(&HubToNode::HeartbeatAck {
                             ts: hb.ts,
-                            epoch: 2,
+                            epoch: 2, runs: Vec::new(),
                         })
                         .await;
                     }
@@ -2733,7 +2745,7 @@ async fn daemon_supervisor_backoff_cancel_fence_and_lane_swap_handles() {
                         NodeFrame::Heartbeat(hb) => {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
-                                epoch: 1,
+                                epoch: 1, runs: Vec::new(),
                             })
                             .await;
                         }
@@ -2773,7 +2785,7 @@ async fn daemon_supervisor_backoff_cancel_fence_and_lane_swap_handles() {
                         NodeFrame::Heartbeat(hb) => {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
-                                epoch: 1,
+                                epoch: 1, runs: Vec::new(),
                             })
                             .await;
                         }
@@ -2812,7 +2824,7 @@ async fn daemon_supervisor_backoff_cancel_fence_and_lane_swap_handles() {
                         NodeFrame::Heartbeat(hb) => {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
-                                epoch: 1,
+                                epoch: 1, runs: Vec::new(),
                             })
                             .await;
                         }
@@ -3017,7 +3029,7 @@ async fn daemon_supervisor_backoff_cancel_fence_and_lane_swap_handles() {
                         NodeFrame::Heartbeat(hb) => {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
-                                epoch: 1,
+                                epoch: 1, runs: Vec::new(),
                             })
                             .await;
                         }
@@ -3056,7 +3068,7 @@ async fn daemon_supervisor_backoff_cancel_fence_and_lane_swap_handles() {
                         NodeFrame::Heartbeat(hb) => {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
-                                epoch: 1,
+                                epoch: 1, runs: Vec::new(),
                             })
                             .await;
                         }
@@ -3095,7 +3107,7 @@ async fn daemon_supervisor_backoff_cancel_fence_and_lane_swap_handles() {
                         NodeFrame::Heartbeat(hb) => {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
-                                epoch: 1,
+                                epoch: 1, runs: Vec::new(),
                             })
                             .await;
                         }
@@ -3246,7 +3258,7 @@ async fn startup_window_cancel_revoke_ordering_and_flush_mid_disconnect() {
                         NodeFrame::Heartbeat(hb) => {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
-                                epoch: 1,
+                                epoch: 1, runs: Vec::new(),
                             })
                             .await;
                         }
@@ -3297,7 +3309,7 @@ async fn startup_window_cancel_revoke_ordering_and_flush_mid_disconnect() {
                             );
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
-                                epoch: 1,
+                                epoch: 1, runs: Vec::new(),
                             })
                             .await;
                         }
@@ -3344,7 +3356,7 @@ async fn startup_window_cancel_revoke_ordering_and_flush_mid_disconnect() {
                         NodeFrame::Heartbeat(hb) => {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
-                                epoch: 2,
+                                epoch: 2, runs: Vec::new(),
                             })
                             .await;
                         }
@@ -3449,7 +3461,7 @@ async fn startup_window_cancel_revoke_ordering_and_flush_mid_disconnect() {
                 };
                 hub.send(&HubToNode::HeartbeatAck {
                     ts: hb.ts,
-                    epoch: 1,
+                    epoch: 1, runs: Vec::new(),
                 })
                 .await;
                 // Immediately close socket without draining buffered events!
@@ -3515,7 +3527,7 @@ async fn startup_window_cancel_revoke_ordering_and_flush_mid_disconnect() {
                         Ok(NodeFrame::Heartbeat(hb)) => {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
-                                epoch: 1,
+                                epoch: 1, runs: Vec::new(),
                             })
                             .await;
                             // Once a heartbeat arrives after Welcome(Some(same_epoch)) flush completed, stop waiting.
@@ -3669,7 +3681,7 @@ async fn main_binary_reconnect_loop_sigterm_refused_and_no_orphans() {
                 NodeFrame::Heartbeat(hb) => {
                     hub1.send(&HubToNode::HeartbeatAck {
                         ts: hb.ts,
-                        epoch: 1,
+                        epoch: 1, runs: Vec::new(),
                     })
                     .await;
                 }
@@ -3788,7 +3800,7 @@ async fn main_binary_reconnect_loop_sigterm_refused_and_no_orphans() {
                 hub_r
                     .send(&HubToNode::HeartbeatAck {
                         ts: hb.ts,
-                        epoch: 1,
+                        epoch: 1, runs: Vec::new(),
                     })
                     .await;
             }
@@ -4045,7 +4057,7 @@ async fn d22_oneshot_d23_readonly_patrol_change_detection_and_run_command_harden
                 NodeFrame::Heartbeat(hb) => {
                     hub.send(&HubToNode::HeartbeatAck {
                         ts: hb.ts,
-                        epoch: 1,
+                        epoch: 1, runs: Vec::new(),
                     })
                     .await;
                 }
@@ -4109,7 +4121,7 @@ async fn d22_oneshot_d23_readonly_patrol_change_detection_and_run_command_harden
                     NodeFrame::Heartbeat(hb) => {
                         hub.send(&HubToNode::HeartbeatAck {
                             ts: hb.ts,
-                            epoch: 1,
+                            epoch: 1, runs: Vec::new(),
                         })
                         .await;
                     }
@@ -4167,7 +4179,7 @@ async fn d22_oneshot_d23_readonly_patrol_change_detection_and_run_command_harden
                 NodeFrame::Heartbeat(hb) => {
                     hub.send(&HubToNode::HeartbeatAck {
                         ts: hb.ts,
-                        epoch: 1,
+                        epoch: 1, runs: Vec::new(),
                     })
                     .await;
                 }
@@ -4495,7 +4507,7 @@ async fn round3_non_seat_buffered_flushes_and_late_ack_ordering() {
                     .buffer_event(make_ev("patrol:await", "r-patrol", None, 3));
                 hub.send(&HubToNode::HeartbeatAck {
                     ts: hb_ts.unwrap(),
-                    epoch: 2,
+                    epoch: 2, runs: Vec::new(),
                 })
                 .await;
 
@@ -4690,7 +4702,7 @@ async fn round3_inline_ordering_release_rules_sync_and_fast_run_command_cancel()
                     NodeFrame::Heartbeat(hb) => {
                         hub.send(&HubToNode::HeartbeatAck {
                             ts: hb.ts,
-                            epoch: 1,
+                            epoch: 1, runs: Vec::new(),
                         })
                         .await;
                     }
@@ -4756,7 +4768,7 @@ async fn round3_inline_ordering_release_rules_sync_and_fast_run_command_cancel()
                         NodeFrame::Heartbeat(hb) => {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
-                                epoch: 1,
+                                epoch: 1, runs: Vec::new(),
                             })
                             .await;
                         }
@@ -4854,7 +4866,7 @@ async fn round3_inline_ordering_release_rules_sync_and_fast_run_command_cancel()
                         NodeFrame::Heartbeat(hb) => {
                             hub.send(&HubToNode::HeartbeatAck {
                                 ts: hb.ts,
-                                epoch: 1,
+                                epoch: 1, runs: Vec::new(),
                             })
                             .await;
                         }
@@ -4915,7 +4927,7 @@ async fn round3_inline_ordering_release_rules_sync_and_fast_run_command_cancel()
                     NodeFrame::Heartbeat(hb) => {
                         hub.send(&HubToNode::HeartbeatAck {
                             ts: hb.ts,
-                            epoch: 1,
+                            epoch: 1, runs: Vec::new(),
                         })
                         .await;
                     }
@@ -4967,7 +4979,7 @@ async fn round3_inline_ordering_release_rules_sync_and_fast_run_command_cancel()
                     NodeFrame::Heartbeat(hb) => {
                         hub.send(&HubToNode::HeartbeatAck {
                             ts: hb.ts,
-                            epoch: 1,
+                            epoch: 1, runs: Vec::new(),
                         })
                         .await;
                     }

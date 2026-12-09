@@ -242,6 +242,8 @@ impl LocalFakeHub {
             heartbeat_ms,
             lease_ms,
             seat,
+            epoch: None,
+            runs: Vec::new(),
         }))
         .await;
     }
@@ -251,8 +253,12 @@ impl LocalFakeHub {
             match self.recv().await {
                 NodeFrame::Result(r) => return r,
                 NodeFrame::Heartbeat(hb) => {
-                    self.send(&HubToNode::HeartbeatAck { ts: hb.ts, epoch })
-                        .await;
+                    self.send(&HubToNode::HeartbeatAck {
+                        ts: hb.ts,
+                        epoch,
+                        runs: Vec::new(),
+                    })
+                    .await;
                 }
                 NodeFrame::Probes { .. } | NodeFrame::Version(_) | NodeFrame::Event(_) => {}
                 other => panic!("unexpected frame waiting for Result: {other:?}"),
@@ -400,6 +406,7 @@ async fn main() {
                     hub.send(&HubToNode::HeartbeatAck {
                         ts: hb.ts,
                         epoch: 1,
+                        runs: Vec::new(),
                     })
                     .await;
                 }
@@ -553,6 +560,7 @@ async fn main() {
                     hub.send(&HubToNode::HeartbeatAck {
                         ts: hb.ts,
                         epoch: 1,
+                        runs: Vec::new(),
                     })
                     .await;
                 }
@@ -667,6 +675,7 @@ async fn main() {
                     hub.send(&HubToNode::HeartbeatAck {
                         ts: hb.ts,
                         epoch: 1,
+                        runs: Vec::new(),
                     })
                     .await;
                 }
@@ -743,6 +752,7 @@ async fn main() {
                     hub.send(&HubToNode::HeartbeatAck {
                         ts: hb.ts,
                         epoch: 1,
+                        runs: Vec::new(),
                     })
                     .await;
                 }
@@ -814,6 +824,7 @@ async fn main() {
         hub.send(&HubToNode::HeartbeatAck {
             ts: first_hb.ts,
             epoch: 1,
+            runs: Vec::new(),
         })
         .await;
 
@@ -838,6 +849,7 @@ async fn main() {
                     hub.send(&HubToNode::HeartbeatAck {
                         ts: hb.ts,
                         epoch: 1,
+                        runs: Vec::new(),
                     })
                     .await;
                 }
@@ -878,6 +890,7 @@ async fn main() {
                     hub.send(&HubToNode::HeartbeatAck {
                         ts: hb.ts,
                         epoch: 1,
+                        runs: Vec::new(),
                     })
                     .await;
                 }
@@ -908,6 +921,7 @@ async fn main() {
                 hub.send(&HubToNode::HeartbeatAck {
                     ts: hb.ts,
                     epoch: 2,
+                    runs: Vec::new(),
                 })
                 .await;
                 break;
@@ -981,6 +995,7 @@ async fn main() {
                         hub.send(&HubToNode::HeartbeatAck {
                             ts: hb.ts,
                             epoch: 2,
+                            runs: Vec::new(),
                         })
                         .await;
                     }
