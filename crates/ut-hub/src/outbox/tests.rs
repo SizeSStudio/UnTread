@@ -2266,3 +2266,22 @@ async fn display_name_whitespace_is_normalized_for_storage_ambiguity_and_lookup_
         assert_eq!(title, expected_title);
     }
 }
+
+#[tokio::test]
+async fn a_click_that_failed_after_the_ack_shows_the_card_again_with_a_note() {
+    use crate::feishu::ingest::CardActionSink;
+    let r = rig().await;
+    let (_poster, cards) = card_rig(&r);
+    let a = r
+        .outbox
+        .enqueue(request(Identity::Owner, true, "hi"))
+        .await
+        .unwrap();
+    cards.sync().await.unwrap();
+    let value = json!({ "ut": "ut_approval", "ap": a.approval_id.clone().unwrap(), "v": 1, "d": "approve" });
+    let (_h, act) = card_click("ev_1", OWNER, "om_card_1", value);
+    let card = cards.failed_card(&act).await.unwrap().to_string();
+    assert!(card.contains("没处理成功，请再点一次"), "{card}");
+    // Still pending: the buttons are there to click again.
+    assert!(card.contains("批准并发出"), "{card}");
+}

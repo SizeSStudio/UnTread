@@ -1580,9 +1580,9 @@ async fn ws_ingest_persists_before_ack_and_backfills_after_reconnect() {
 #[tokio::test]
 async fn ws_card_click_on_an_approval_card_acks_under_3s_and_approves() {
     use crate::feishu::ack::BudgetedSink;
-    use crate::feishu::ingest::tests::{RecordingWake, open_store};
+    use crate::feishu::ingest::tests::open_store;
     use crate::outbox::cards::ApprovalCards;
-    use crate::outbox::tests::{FakePoster, request};
+    use crate::outbox::tests::{FakePoster, request, seed};
     use crate::outbox::{Outbox, tag};
     use crate::store::StoreError;
     use ut_protocol::api::views::{Identity, OutboxStatus};
@@ -1596,8 +1596,8 @@ async fn ws_card_click_on_an_approval_card_acks_under_3s_and_approves() {
     let mut gw = FakeGateway::start(cfg.clone(), cfg, 0).await;
     let dir = tempfile::TempDir::new().unwrap();
     let store = open_store(&dir);
-    let wake = Arc::new(RecordingWake::default());
-    let outbox = Outbox::new(store.clone(), wake.clone());
+    seed(&store).await;
+    let outbox = Outbox::new(store.clone());
     let rec = outbox
         .enqueue(request(Identity::Owner, true, "明天十点开会"))
         .await
@@ -1608,13 +1608,14 @@ async fn ws_card_click_on_an_approval_card_acks_under_3s_and_approves() {
         Some(TEST_OPEN_ID.into()),
         None,
     ));
+    // The card is posted first: a click only counts from the card message the hub posted.
+    assert_eq!(cards.sync().await.unwrap(), (1, 0));
     let ingest = Arc::new(Ingest::new(
         store.clone(),
         IngestConfig {
             owner_open_id: Some(TEST_OPEN_ID.into()),
             ..IngestConfig::default()
         },
-        wake,
     ));
     let handler = Arc::new(FeishuInbound::new(
         ingest,
@@ -1637,7 +1638,7 @@ async fn ws_card_click_on_an_approval_card_acks_under_3s_and_approves() {
             "operator": { "open_id": TEST_OPEN_ID },
             "action": { "tag": "button",
                         "value": { "ut": "ut_approval", "ap": rec.approval_id.clone().unwrap(), "v": 1, "d": "approve" } },
-            "context": { "open_message_id": "om_demo_card_msg_9", "open_chat_id": "oc_demo_dm_owner" }
+            "context": { "open_message_id": "om_card_1", "open_chat_id": "oc_demo_dm_owner" }
         }
     }))
     .unwrap();

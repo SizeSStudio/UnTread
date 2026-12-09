@@ -4,8 +4,16 @@
 //! Updates are throttled: callers push the latest full text as often as they like; a writer task sends at
 //! most one update per `min_interval`, always the newest text (intermediate texts are dropped, never
 //! queued). P3 measured 40 updates at 300 ms and 100 ms gaps with 0 rate-limit errors, so the default is
-//! 100 ms ※; on a rate-limit answer the interval doubles (up to `max_interval`) and the same text is
-//! retried. Every request carries a strictly increasing `sequence`, as CardKit requires.
+//! 100 ms ※. On any failed update (rate limit or otherwise) the interval doubles (up to `max_interval`)
+//! and the same text is retried; each success halves it back towards `min_interval`. Every request
+//! carries a strictly increasing `sequence`, as CardKit requires.
+//!
+//! The final text matters most: it is retried until `final_deadline`, and if it still did not land the
+//! whole card is replaced with it (which also ends streaming). [`StreamStats::final_delivered`] says
+//! whether the reader ended up seeing it. Dropping a writer without `finish` still closes streaming.
+//!
+//! A card sent for a run is a side effect of that run: the caller counts it
+//! ([`crate::lane::note_side_effect`], refusing when it returns `false`) before [`StreamWriter::open`].
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,6 +36,8 @@ pub struct StreamConfig {
     pub max_interval: Duration,
     /// Give up on one update after this many rate-limited / failed tries (the next text still goes out).
     pub max_retries: u32,
+    /// How long the final text keeps being retried before falling back to replacing the whole card.
+    pub final_deadline: Duration,
 }
 
 /// `feishu.cardkit` in the hub config (milliseconds); missing fields keep the defaults.
@@ -37,6 +47,7 @@ pub struct StreamConfigFile {
     pub min_interval_ms: Option<u64>,
     pub max_interval_ms: Option<u64>,
     pub max_retries: Option<u32>,
+    pub final_deadline_ms: Option<u64>,
 }
 
 impl From<StreamConfigFile> for StreamConfig {
@@ -52,6 +63,9 @@ impl From<StreamConfigFile> for StreamConfig {
                 .map_or(d.max_interval, Duration::from_millis)
                 .max(min_interval),
             max_retries: f.max_retries.unwrap_or(d.max_retries),
+            final_deadline: f
+                .final_deadline_ms
+                .map_or(d.final_deadline, Duration::from_millis),
         }
     }
 }
@@ -62,6 +76,7 @@ impl Default for StreamConfig {
             min_interval: Duration::from_millis(100),
             max_interval: Duration::from_secs(2),
             max_retries: 3,
+            final_deadline: Duration::from_secs(10),
         }
     }
 }
@@ -104,6 +119,13 @@ pub trait CardKitApi: Send + Sync {
     fn close_streaming<'a>(
         &'a self,
         card_id: &'a str,
+        sequence: u64,
+    ) -> BoxFut<'a, Result<(), ApiCallError>>;
+    /// Replaces the whole card entity (fallback when the final text update would not land).
+    fn replace_card<'a>(
+        &'a self,
+        card_id: &'a str,
+        card: &'a Value,
         sequence: u64,
     ) -> BoxFut<'a, Result<(), ApiCallError>>;
 }
@@ -217,10 +239,32 @@ impl CardKitApi for OpenApi {
             Ok(())
         })
     }
+
+    fn replace_card<'a>(
+        &'a self,
+        card_id: &'a str,
+        card: &'a Value,
+        sequence: u64,
+    ) -> BoxFut<'a, Result<(), ApiCallError>> {
+        Box::pin(async move {
+            let _: Value = self
+                .call(
+                    reqwest::Method::PUT,
+                    &format!("/cardkit/v1/cards/{card_id}"),
+                    &[],
+                    Some(&json!({
+                        "card": { "type": "card_json", "data": card.to_string() },
+                        "sequence": sequence,
+                    })),
+                )
+                .await?;
+            Ok(())
+        })
+    }
 }
 
-/// Rate limited: back off and retry the same text. Feishu's frequency-limit code, HTTP 429, and the
-/// CardKit "too frequent" family.
+/// Rate limited: Feishu's frequency-limit code, HTTP 429 (JSON or not, see `OpenApi::call`), and the
+/// CardKit "too frequent" family. Counted separately; every failure backs off the same way.
 pub fn is_rate_limited(e: &ApiCallError) -> bool {
     matches!(e, ApiCallError::Code { http: 429, .. })
         || matches!(e, ApiCallError::Code { code, .. } if [99_991_400, 230_020, 300_317].contains(code))
@@ -231,9 +275,13 @@ pub const STREAM_ELEMENT: &str = "stream_md";
 
 /// Card JSON 2.0 in streaming mode with one markdown element.
 pub fn streaming_card(title: Option<&str>, initial: &str) -> Value {
+    card_json(title, initial, true)
+}
+
+fn card_json(title: Option<&str>, initial: &str, streaming: bool) -> Value {
     let mut card = json!({
         "schema": "2.0",
-        "config": { "streaming_mode": true, "update_multi": true },
+        "config": { "streaming_mode": streaming, "update_multi": true },
         "body": { "elements": [
             { "tag": "markdown", "content": if initial.is_empty() { "…" } else { initial }, "element_id": STREAM_ELEMENT }
         ]},
@@ -255,11 +303,18 @@ pub struct StreamStats {
     pub rate_limited: u64,
     /// Updates given up after `max_retries` (a later text still went out).
     pub dropped: u64,
+    /// Failed updates other than rate limits (they back off too).
+    pub errors: u64,
     pub closed: bool,
+    /// The reader sees the final text: its update landed, or the whole-card fallback did.
+    pub final_delivered: bool,
+    /// The final text needed the whole-card replacement.
+    pub final_by_replace: bool,
 }
 
 /// Handle to a streaming card. Push the full text as it grows; `finish` sends the final text and closes
-/// streaming. Dropping without `finish` stops the writer after its in-flight update.
+/// streaming. Dropping without `finish` stops the writer after its in-flight update and closes streaming
+/// (the card keeps the last text that landed).
 pub struct StreamWriter {
     text: watch::Sender<Option<String>>,
     finish: Option<oneshot::Sender<String>>,
@@ -280,7 +335,13 @@ impl StreamWriter {
     ) -> Result<Self, ApiCallError> {
         let card_id = api.create_card(&streaming_card(title, initial)).await?;
         let message_id = api.send_card(target, &card_id).await?;
-        Ok(Self::start(api, card_id, message_id, cfg))
+        Ok(Self::start_titled(
+            api,
+            card_id,
+            message_id,
+            title.map(str::to_owned),
+            cfg,
+        ))
     }
 
     /// Starts the writer for an existing streaming card.
@@ -290,13 +351,27 @@ impl StreamWriter {
         message_id: String,
         cfg: StreamConfig,
     ) -> Self {
+        Self::start_titled(api, card_id, message_id, None, cfg)
+    }
+
+    /// [`Self::start`] with the card's title, kept for the whole-card fallback of the final text.
+    pub fn start_titled(
+        api: Arc<dyn CardKitApi>,
+        card_id: String,
+        message_id: String,
+        title: Option<String>,
+        cfg: StreamConfig,
+    ) -> Self {
         let (text_tx, text_rx) = watch::channel(None);
         let (fin_tx, fin_rx) = oneshot::channel();
         let (done_tx, done_rx) = oneshot::channel();
         let pushed = Arc::new(AtomicU64::new(0));
         tokio::spawn(writer(
             api,
-            card_id.clone(),
+            WriterCard {
+                id: card_id.clone(),
+                title,
+            },
             cfg,
             text_rx,
             fin_rx,
@@ -346,20 +421,27 @@ impl Cursor {
     }
 }
 
-/// One content update with the interval honoured and rate-limit backoff.
+/// One content update with the interval honoured and backoff on every failure. Normal updates give up
+/// after `max_retries`; with `until` (the final text) it keeps trying until that time. `true` = landed.
 async fn send_one(
     api: &dyn CardKitApi,
     card_id: &str,
     cfg: &StreamConfig,
     cur: &mut Cursor,
     text: &str,
-) {
+    until: Option<Instant>,
+) -> bool {
     if cur.sent.as_deref() == Some(text) {
-        return;
+        return true;
     }
-    for attempt in 0..=cfg.max_retries {
+    let mut attempt: u32 = 0;
+    loop {
         if let Some(at) = cur.last_at {
-            tokio::time::sleep_until(at + cur.interval).await;
+            let next = at + cur.interval;
+            if until.is_some_and(|u| next > u) {
+                break;
+            }
+            tokio::time::sleep_until(next).await;
         }
         let seq = cur.next_seq();
         cur.last_at = Some(Instant::now());
@@ -367,27 +449,42 @@ async fn send_one(
             Ok(()) => {
                 cur.stats.updates += 1;
                 cur.sent = Some(text.to_owned());
-                return;
+                // Back towards the configured pace, a step per success.
+                cur.interval = (cur.interval / 2).max(cfg.min_interval);
+                return true;
             }
-            Err(e) if is_rate_limited(&e) => {
-                cur.stats.rate_limited += 1;
+            Err(e) => {
+                if is_rate_limited(&e) {
+                    cur.stats.rate_limited += 1;
+                } else {
+                    cur.stats.errors += 1;
+                    warn!(error = %e, attempt, "cardkit update failed");
+                }
                 cur.interval = (cur.interval * 2).min(cfg.max_interval);
                 debug!(
                     interval_ms = cur.interval.as_millis() as u64,
-                    "cardkit rate limited; backing off"
+                    "cardkit update backing off"
                 );
             }
-            Err(e) => {
-                warn!(error = %e, attempt, "cardkit update failed");
-            }
+        }
+        attempt += 1;
+        if until.is_none() && attempt > cfg.max_retries {
+            break;
         }
     }
     cur.stats.dropped += 1;
+    false
+}
+
+/// The card a writer owns: its id, and its title for the whole-card fallback.
+struct WriterCard {
+    id: String,
+    title: Option<String>,
 }
 
 async fn writer(
     api: Arc<dyn CardKitApi>,
-    card_id: String,
+    card: WriterCard,
     cfg: StreamConfig,
     mut text: watch::Receiver<Option<String>>,
     mut finish: oneshot::Receiver<String>,
@@ -415,15 +512,39 @@ async fn writer(
                 }
                 let latest = text.borrow_and_update().clone();
                 if let Some(t) = latest {
-                    send_one(api.as_ref(), &card_id, &cfg, &mut cur, &t).await;
+                    send_one(api.as_ref(), &card.id, &cfg, &mut cur, &t, None).await;
                 }
             }
         }
     };
+    let mut closed_by_replace = false;
     if let Some(t) = final_text {
-        send_one(api.as_ref(), &card_id, &cfg, &mut cur, &t).await;
+        let until = Instant::now() + cfg.final_deadline;
+        if send_one(api.as_ref(), &card.id, &cfg, &mut cur, &t, Some(until)).await {
+            cur.stats.final_delivered = true;
+        } else {
+            // The element update would not land: replace the whole card (non-streaming) with the final
+            // text, so the reader is not left with a half answer.
+            let seq = cur.next_seq();
+            match api
+                .replace_card(&card.id, &card_json(card.title.as_deref(), &t, false), seq)
+                .await
+            {
+                Ok(()) => {
+                    cur.stats.final_delivered = true;
+                    cur.stats.final_by_replace = true;
+                    closed_by_replace = true;
+                }
+                Err(e) => warn!(error = %e, "cardkit final text not delivered"),
+            }
+        }
+    }
+    // Closed on finish and on drop alike: a dropped writer must not leave the card "typing" forever.
+    if closed_by_replace {
+        cur.stats.closed = true;
+    } else {
         let seq = cur.next_seq();
-        match api.close_streaming(&card_id, seq).await {
+        match api.close_streaming(&card.id, seq).await {
             Ok(()) => cur.stats.closed = true,
             Err(e) => warn!(error = %e, "cardkit close streaming failed"),
         }

@@ -62,6 +62,12 @@ pub trait CardActionSink: Send + Sync {
         header: EventHeader,
         action: CardActionTrigger,
     ) -> BoxFut<'_, Result<Option<Value>, FeishuError>>;
+
+    /// The click's work failed after the ack went out: what the card should show now (the current state
+    /// plus "click again"). `None` = a generic notice.
+    fn failed_card<'a>(&'a self, _action: &'a CardActionTrigger) -> BoxFut<'a, Option<Value>> {
+        Box::pin(async { None })
+    }
 }
 
 /// Until approvals are wired: ack clicks with no card change.

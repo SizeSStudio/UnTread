@@ -572,6 +572,36 @@ impl CardActionSink for ApprovalCards {
                 .map_err(|e| FeishuError::Handler(e.to_string()))
         })
     }
+
+    /// The card as it stands now (buttons included while still pending) with a line asking for another
+    /// click; used when the decision failed after the ack had already gone out.
+    fn failed_card<'a>(&'a self, action: &'a CardActionTrigger) -> BoxFut<'a, Option<Value>> {
+        Box::pin(async move {
+            let b = parse_button(action)?;
+            let m = self.model(&b.approval_id).await.ok()??;
+            let mut card = render_card(&m);
+            if let Some(els) = card["elements"].as_array_mut() {
+                els.insert(
+                    0,
+                    json!({ "tag": "markdown", "content": "**刚才的点击没处理成功，请再点一次。**" }),
+                );
+            }
+            Some(card)
+        })
+    }
+}
+
+/// [`CardPoster::update`] as the ack wrapper's late-result path ([`crate::feishu::ack::BudgetedSink`]).
+pub struct PosterUpdater(pub Arc<dyn CardPoster>);
+
+impl crate::feishu::ack::CardMessageUpdate for PosterUpdater {
+    fn update_card_message<'a>(
+        &'a self,
+        msg_ref: &'a str,
+        card: &'a Value,
+    ) -> BoxFut<'a, Result<(), ApiCallError>> {
+        self.0.update(msg_ref, card)
+    }
 }
 
 /// Reconnect hook: post missing cards and update changed ones (clicks during the outage never arrive, but

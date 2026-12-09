@@ -364,3 +364,41 @@ async fn write_errors_say_whether_the_request_may_have_landed() {
     assert!(matches!(e, ApiCallError::NotSent(_)), "{e:?}");
     assert!(!e.to_string().contains(APP_SECRET));
 }
+
+#[tokio::test]
+async fn a_plain_text_429_is_rate_limited_not_uncertain() {
+    use crate::feishu::openapi::ApiCallError;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let out = if head.contains("/open-apis/auth/") {
+                    let body = token_resp(TOKEN_A).to_string();
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nslow down!!!".to_owned()
+                };
+                let _ = s.write_all(out.as_bytes()).await;
+                let _ = s.shutdown().await;
+            });
+        }
+    });
+    let e = api(&url)
+        .call::<Value>(
+            reqwest::Method::PUT,
+            "/cardkit/v1/cards/c/elements/e/content",
+            &[],
+            Some(&json!({})),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(e, ApiCallError::Code { http: 429, .. }), "{e:?}");
+    assert!(crate::feishu::cardkit::is_rate_limited(&e));
+}

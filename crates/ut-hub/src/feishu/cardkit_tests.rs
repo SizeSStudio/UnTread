@@ -1,5 +1,6 @@
 //! CardKit streamer: throttle and coalescing under a paused clock, strictly increasing sequences,
-//! rate-limit backoff, and the close call.
+//! backoff on every failure and its recovery, retries running out, the final text's deadline and
+//! whole-card fallback, and closing on finish and on drop.
 
 use std::sync::Mutex;
 
@@ -19,21 +20,33 @@ enum Call {
     Close {
         seq: u64,
     },
+    Replace {
+        seq: u64,
+        card: Value,
+    },
 }
 
-/// Records every call with its (paused-clock) time; the first `limit` updates answer "rate limited".
+/// Records every call with its (paused-clock) time; the first `limit` updates answer "rate limited",
+/// the next `errors` fail otherwise, and updates whose text is in `refuse` always fail.
 struct Recorder {
     t0: Instant,
     calls: Mutex<Vec<Call>>,
     limit: Mutex<u32>,
+    errors: Mutex<u32>,
+    refuse: Mutex<Vec<String>>,
 }
 
 impl Recorder {
     fn new(limit: u32) -> Arc<Self> {
+        Self::with(limit, 0, &[])
+    }
+    fn with(limit: u32, errors: u32, refuse: &[&str]) -> Arc<Self> {
         Arc::new(Self {
             t0: Instant::now(),
             calls: Mutex::new(vec![]),
             limit: Mutex::new(limit),
+            errors: Mutex::new(errors),
+            refuse: Mutex::new(refuse.iter().map(|s| (*s).to_owned()).collect()),
         })
     }
     fn calls(&self) -> Vec<Call> {
@@ -93,6 +106,11 @@ impl CardKitApi for Recorder {
                     msg: "request trigger frequency limit".into(),
                 });
             }
+            let mut e = self.errors.lock().unwrap();
+            if *e > 0 || self.refuse.lock().unwrap().iter().any(|r| r == content) {
+                *e = e.saturating_sub(1);
+                return Err(ApiCallError::Uncertain("http 502".into()));
+            }
             Ok(())
         })
     }
@@ -109,13 +127,29 @@ impl CardKitApi for Recorder {
             Ok(())
         })
     }
+    fn replace_card<'a>(
+        &'a self,
+        _card_id: &'a str,
+        card: &'a Value,
+        sequence: u64,
+    ) -> BoxFut<'a, Result<(), ApiCallError>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(Call::Replace {
+                seq: sequence,
+                card: card.clone(),
+            });
+            Ok(())
+        })
+    }
 }
 
 fn seqs_strictly_increase(calls: &[Call]) -> bool {
     let seqs: Vec<u64> = calls
         .iter()
         .filter_map(|c| match c {
-            Call::Update { seq, .. } | Call::Close { seq } => Some(*seq),
+            Call::Update { seq, .. } | Call::Close { seq } | Call::Replace { seq, .. } => {
+                Some(*seq)
+            }
             _ => None,
         })
         .collect();
@@ -203,17 +237,112 @@ async fn rate_limit_doubles_the_interval_and_retries_the_same_text() {
     tokio::time::sleep(Duration::from_millis(5)).await;
     let stats = w.finish("一二").await;
     let ups = api.updates();
-    // Tries: "一" limited at 0, retry at +600 limited, retry at +1200 ok; then the final at +2400.
+    // Tries: "一" limited at 0, retry at +600 limited, retry at +1200 ok (interval steps back to 600);
+    // then the final 600 later.
     assert_eq!(
         ups.iter().map(|u| u.0.as_str()).collect::<Vec<_>>(),
         ["一", "一", "一", "一二"]
     );
     assert_eq!(ups[1].2 - ups[0].2, Duration::from_millis(600));
     assert_eq!(ups[2].2 - ups[1].2, Duration::from_millis(1200));
-    assert_eq!(ups[3].2 - ups[2].2, Duration::from_millis(1200));
+    assert_eq!(ups[3].2 - ups[2].2, Duration::from_millis(600));
     assert_eq!(stats.rate_limited, 2);
     assert_eq!(stats.updates, 2);
+    assert!(stats.final_delivered && !stats.final_by_replace);
     assert!(seqs_strictly_increase(&api.calls()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn other_errors_back_off_too_and_the_pace_recovers() {
+    let api = Recorder::with(0, 2, &[]);
+    let cfg = StreamConfig {
+        min_interval: Duration::from_millis(100),
+        ..StreamConfig::default()
+    };
+    let w = StreamWriter::start(api.clone(), "card_fake_1".into(), "om_x".into(), cfg);
+    w.push("a");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let stats = w.finish("ab").await;
+    let ups = api.updates();
+    let gaps: Vec<u128> = ups
+        .windows(2)
+        .map(|w| (w[1].2 - w[0].2).as_millis())
+        .collect();
+    // Failed at 0 and +200 (interval 100 → 200 → 400), ok at +400 more; then back to 200 for the final.
+    assert_eq!(gaps, [200, 400, 200], "{ups:?}");
+    assert_eq!((stats.errors, stats.rate_limited), (2, 0));
+    assert!(stats.final_delivered);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_update_that_runs_out_of_retries_is_dropped_but_later_text_goes_out() {
+    let api = Recorder::with(0, 0, &["stuck"]);
+    let cfg = StreamConfig {
+        max_retries: 2,
+        ..StreamConfig::default()
+    };
+    let w = StreamWriter::start(api.clone(), "card_fake_1".into(), "om_x".into(), cfg);
+    w.push("stuck");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let stats = w.finish("done").await;
+    let ups = api.updates();
+    assert_eq!(ups.iter().filter(|u| u.0 == "stuck").count(), 3);
+    assert_eq!(ups.last().unwrap().0, "done");
+    assert_eq!(stats.dropped, 1);
+    assert!(stats.final_delivered && stats.closed);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_final_text_that_will_not_land_replaces_the_whole_card() {
+    let api = Recorder::with(0, 0, &["FINAL"]);
+    let cfg = StreamConfig {
+        final_deadline: Duration::from_secs(5),
+        ..StreamConfig::default()
+    };
+    let w = StreamWriter::start_titled(
+        api.clone(),
+        "card_fake_1".into(),
+        "om_x".into(),
+        Some("回答".into()),
+        cfg,
+    );
+    w.push("half");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let t0 = Instant::now();
+    let stats = w.finish("FINAL").await;
+    // Retried well past max_retries, until the deadline.
+    let finals = api.updates().iter().filter(|u| u.0 == "FINAL").count();
+    assert!(finals > 4, "{finals}");
+    assert!(t0.elapsed() <= Duration::from_secs(6));
+    let calls = api.calls();
+    let Some(Call::Replace { card, .. }) = calls.last() else {
+        panic!("{calls:?}")
+    };
+    assert_eq!(card["body"]["elements"][0]["content"], "FINAL");
+    assert_eq!(card["config"]["streaming_mode"], false);
+    assert_eq!(card["header"]["title"]["content"], "回答");
+    assert!(stats.final_delivered && stats.final_by_replace && stats.closed);
+    assert!(seqs_strictly_increase(&calls));
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_the_writer_without_finish_still_closes_streaming() {
+    let api = Recorder::new(0);
+    let w = StreamWriter::start(
+        api.clone(),
+        "card_fake_1".into(),
+        "om_x".into(),
+        StreamConfig::default(),
+    );
+    w.push("partial");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(w);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let calls = api.calls();
+    assert!(
+        matches!(calls.last(), Some(Call::Close { .. })),
+        "{calls:?}"
+    );
 }
 
 #[test]
