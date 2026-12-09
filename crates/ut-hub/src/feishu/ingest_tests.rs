@@ -43,6 +43,8 @@ fn msg(
         chat_id: chat.into(),
         chat_type: chat_type.map(Into::into),
         thread_id: None,
+        root_id: None,
+        parent_id: None,
         sender_id: Some(sender.into()),
         sender_type: "user".into(),
         create_time_ms: ts,
