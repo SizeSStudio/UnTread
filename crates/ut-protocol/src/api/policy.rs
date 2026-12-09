@@ -75,13 +75,18 @@ pub fn venue_for_lane(
         Domain::Work => Venue::Workbench,
         Domain::Personal => Venue::Client,
     };
+    let personal_or_workbench = |v: Venue| match domain {
+        Domain::Personal => v,
+        Domain::Work => Venue::Workbench,
+    };
     let work_or_narrowest = || match domain {
         Domain::Work => Venue::Workbench,
         Domain::Personal => Venue::NARROWEST,
     };
     match kind {
-        ThreadKind::Main if id == MAIN_LANE_ID => Venue::Client,
-        ThreadKind::Feishu if id == OWNER_DM_LANE_ID => Venue::Dm,
+        // Both are personal by construction; a work-domain copy (miswritten or edited) gets the workbench.
+        ThreadKind::Main if id == MAIN_LANE_ID => personal_or_workbench(Venue::Client),
+        ThreadKind::Feishu if id == OWNER_DM_LANE_ID => personal_or_workbench(Venue::Dm),
         ThreadKind::Feishu if id.starts_with(FEISHU_CHAT_LANE_PREFIX) => Venue::Group,
         ThreadKind::General if id.starts_with(THREAD_LANE_PREFIX) => by_domain(),
         ThreadKind::Task if id.starts_with(TASK_LANE_PREFIX) => work_or_narrowest(),
@@ -217,6 +222,15 @@ mod tests {
         assert_eq!(
             v("feishu:chat:3", ThreadKind::Feishu, Work, None),
             Venue::Group
+        );
+        // The main lane and the owner's DM give the whole only in the personal domain.
+        assert_eq!(
+            v("console:main", ThreadKind::Main, Work, None),
+            Venue::Workbench
+        );
+        assert_eq!(
+            v("feishu:dm:owner", ThreadKind::Feishu, Work, None),
+            Venue::Workbench
         );
         // A project wins, personal domain or not.
         assert_eq!(

@@ -409,6 +409,13 @@ fn fences_drop_stale_reports() {
         accept(fence.clone(), 2),
         Accept::Stale(StaleWhy::OldEpoch { current: Some(2) })
     );
+    // An old-epoch run relabeled with the new epoch is still stale (the run's own epoch is checked).
+    let mut relabeled = fence.clone();
+    relabeled.epoch = Some(2);
+    assert_eq!(
+        accept(relabeled, 2),
+        Accept::Stale(StaleWhy::OldEpoch { current: Some(2) })
+    );
     set_seat(&store, 1, "active", Some("dev_mac"));
     assert_eq!(accept(fence.clone(), 2), Accept::Fresh);
 
@@ -1105,7 +1112,8 @@ fn a_corrupt_row_fails_alone() {
 }
 
 /// Regression (#361 round 2, 7): recovery ran once at boot, so a run whose node vanished later (and whose
-/// launcher never called `end_run`) blocked its lane for good. The sweep ends it on its second sighting.
+/// launcher never called `end_run`) blocked its lane for good. The sweep ends it once `is_live` denies it
+/// at two consecutive sweeps (one denial, e.g. a node mid-reconnect, is not enough).
 #[test]
 fn orphan_sweep_ends_runs_no_node_holds() {
     let dir = TempDir::new().unwrap();
@@ -1121,13 +1129,13 @@ fn orphan_sweep_ends_runs_no_node_holds() {
     accept(&store, &run("th_b").fence(), 1);
     let held = run("th_b").run;
 
-    // First sweep only records what is active; nothing is judged yet.
+    // First sweep only records the denied runs; nothing is ended yet.
     let (ended, seen) = store
         .write_blocking(move |tx| sweep_orphans(tx, &[], &|_| false))
         .unwrap();
     assert!(ended.is_empty());
     assert_eq!(seen.len(), 2);
-    // A run claimed after that sweep is not a candidate at the next one.
+    // A run claimed after that sweep is only a suspect at the next one.
     post(&store, user("th_c", "3"));
     let fresh = starts(&tick_at(&store, now)).remove(0).run;
     let (h2, f2) = (held.clone(), fresh.clone());
@@ -1145,13 +1153,40 @@ fn orphan_sweep_ends_runs_no_node_holds() {
         "processing",
         "held run untouched"
     );
-    assert!(seen.contains(&held) && seen.contains(&f2));
-    // The node holding th_b goes away: next sweep interrupts it (it had a node event).
+    assert_eq!(seen, vec![f2], "held run is live, so not a suspect");
+    // The node holding th_b blips: one denial only makes it a suspect.
+    let (h3, fr3) = (held.clone(), fresh.clone());
+    let (ended, seen) = store
+        .write_blocking(move |tx| sweep_orphans(tx, &seen, &|r| *r == fr3))
+        .unwrap();
+    assert!(ended.is_empty(), "one denial ends nothing");
+    assert_eq!(seen, vec![h3]);
+    // It reconnected in time: live again, so it is cleared.
+    let (h4, fr4) = (held.clone(), fresh.clone());
+    let (ended, seen) = store
+        .write_blocking(move |tx| sweep_orphans(tx, &seen, &|r| *r == h4 || *r == fr4))
+        .unwrap();
+    assert!(ended.is_empty() && seen.is_empty());
+    // Gone for good: denied twice in a row, so interrupted (it had a node event), as `node_lost`.
+    let fr5 = fresh.clone();
+    let (_, seen) = store
+        .write_blocking(move |tx| sweep_orphans(tx, &seen, &|r| *r == fr5))
+        .unwrap();
     let (ended, _) = store
         .write_blocking(move |tx| sweep_orphans(tx, &seen, &|r| *r == fresh))
         .unwrap();
-    assert_eq!(ended, vec![held]);
+    assert_eq!(ended, vec![held.clone()]);
     assert_eq!(input_status(&store, &b.input), "interrupted");
+    let reason: String = store
+        .read_blocking(move |c| {
+            Ok::<_, LaneError>(c.query_row(
+                "SELECT stop_reason FROM runs WHERE id = ?1",
+                [&held.0],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(reason, "node_lost");
 }
 
 /// Regression (#361 round 2, 8): an interrupted run's「等你」item could only go away by continuing it.

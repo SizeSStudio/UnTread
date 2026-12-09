@@ -143,9 +143,10 @@ pub trait RunLauncher: Send + Sync + 'static {
     /// `applied = false` for each input.
     fn interject(&self, req: InterjectRequest);
 
-    /// Whether a node still holds this run. Asked after the restart grace for runs that were active when
-    /// the hub started, and by the periodic orphan sweep for runs active across two sweeps, so it must be
-    /// truthful for runs this launcher started: `false` ends the run ([`recover_runs`]). The default
+    /// Whether this launcher is still responsible for the run: queued for a node, held by one, or within
+    /// the node's reconnect grace. Asked after the restart grace for runs that were active when the hub
+    /// started (one `false` ends the run, [`recover_runs`]), and by the periodic orphan sweep (two `false`
+    /// answers at consecutive sweeps end it, [`sweep_orphans`]). The default
     /// (`false`) only suits launchers that never hold runs across a sweep (tests).
     fn is_live(&self, _run: &RunId) -> bool {
         false
@@ -550,6 +551,17 @@ pub fn recover_runs(
     candidates: &[RunId],
     is_live: &dyn Fn(&RunId) -> bool,
 ) -> Result<Vec<RunId>, LaneError> {
+    end_unheld(tx, candidates, is_live, "hub_restart")
+}
+
+/// [`recover_runs`] with the `stop_reason` to record, so a run ended by the sweep reads `node_lost`, not
+/// `hub_restart`.
+fn end_unheld(
+    tx: &WriteTx<'_>,
+    candidates: &[RunId],
+    is_live: &dyn Fn(&RunId) -> bool,
+    reason: &str,
+) -> Result<Vec<RunId>, LaneError> {
     let mut ended = Vec::new();
     for run in candidates {
         let row: Option<(String, i64, i64)> = tx
@@ -568,13 +580,13 @@ pub fn recover_runs(
         let fresh = status == "starting" && last_seq == 0 && side_effects == 0;
         let end = if fresh {
             RunEnd {
-                stop_reason: Some("hub_restart".into()),
+                stop_reason: Some(reason.into()),
                 requeue: Some(None),
                 ..RunEnd::new(RunStatus::Failed)
             }
         } else {
             RunEnd {
-                stop_reason: Some("hub_restart".into()),
+                stop_reason: Some(reason.into()),
                 ..RunEnd::new(RunStatus::Interrupted)
             }
         };
@@ -586,12 +598,12 @@ pub fn recover_runs(
 }
 
 /// Periodic safety net for runs a launcher lost track of (its node vanished and nobody called
-/// [`end_run`]): ends the runs that were active at the `previous` sweep, are still active, and no node
-/// holds ([`RunLauncher::is_live`]), by the same rules as [`recover_runs`].
+/// [`end_run`]): ends, by the same rules as [`recover_runs`] (recorded as `node_lost`), the active runs
+/// that [`RunLauncher::is_live`] denied at this sweep **and** at the `previous` one.
 ///
-/// Only runs seen at two sweeps in a row are candidates, so a run claimed a moment ago (its launcher may
-/// not have registered it yet) is never judged. Returns `(ended, active_now)`; pass `active_now` as
-/// `previous` next time.
+/// Two denials in a row, a period apart, so neither a run claimed a moment ago (its launcher may not have
+/// registered it yet) nor a run whose node is mid-reconnect is ended on one unlucky answer. Returns
+/// `(ended, suspects)`; pass `suspects` (active, denied now, not ended) as `previous` next time.
 pub fn sweep_orphans(
     tx: &WriteTx<'_>,
     previous: &[RunId],
@@ -604,14 +616,14 @@ pub fn sweep_orphans(
         .filter(|r| prev.contains(r))
         .cloned()
         .collect();
-    let ended = recover_runs(tx, &candidates, is_live)?;
+    let ended = end_unheld(tx, &candidates, is_live, "node_lost")?;
     let gone: HashSet<&RunId> = ended.iter().collect();
-    let still: Vec<RunId> = active
+    let suspects: Vec<RunId> = active
         .iter()
-        .filter(|r| !gone.contains(r))
+        .filter(|r| !gone.contains(r) && !is_live(r))
         .cloned()
         .collect();
-    Ok((ended, still))
+    Ok((ended, suspects))
 }
 
 /// Loop timing.
@@ -729,14 +741,14 @@ impl Dispatcher {
                     .write(move |tx| sweep_orphans(tx, &prev, &|r| launcher.is_live(r)))
                     .await
                 {
-                    Ok((ended, still)) => {
+                    Ok((ended, suspects)) => {
                         if !ended.is_empty() {
                             tracing::warn!(
                                 count = ended.len(),
                                 "ended runs no node holds any more"
                             );
                         }
-                        sweep_prev = Arc::new(still);
+                        sweep_prev = Arc::new(suspects);
                     }
                     Err(LaneError::Store(crate::store::StoreError::Closed)) => return,
                     Err(e) => tracing::warn!(error = %e, "orphan sweep failed; trying next period"),

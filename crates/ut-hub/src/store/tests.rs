@@ -353,7 +353,9 @@ const FROZEN_SECTIONS: [&str; 2] = [
 
 fn section_hash(sql: &str) -> String {
     use sha2::Digest;
-    hex::encode(sha2::Sha256::digest(sql.trim_end().as_bytes()))
+    // CRLF checkouts (Windows autocrlf) must hash the same as the LF bytes that landed.
+    let lf = sql.replace("\r\n", "\n");
+    hex::encode(sha2::Sha256::digest(lf.trim_end().as_bytes()))
 }
 
 /// Regression (#361 round 2, 3): an edited landed section would silently diverge from databases that
