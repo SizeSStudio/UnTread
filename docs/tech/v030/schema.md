@@ -33,7 +33,7 @@ DDL 在同目录 `schema.sql`，以它为准；这里写每张表为什么存在
 | | `inputs` | 收件箱：先落库再 ack；`(source, source_msg_id)` 去重；`not_before` 让定时事件等上游恢复；`kind = user` 只收 `origin = owner`（只有它能插话）；部分索引 `inputs_received` 让调度器每轮只扫 received，不随历史变慢（v2） | 持久 | 触发器 `input` |
 | | `runs` | 每轮一行；**部分唯一索引 `runs_one_active` 在库里守住「一条 lane 同时一个 run」**；`side_effects > 0` 的重启后不自动重跑；`last_event_seq` 给节点事件去重；存 `TurnEnded` 的快照 ref 和 `head`（交接拼「没推的改动」、复核取 head 都要，节点离线时查不回来） | 持久 | 触发器 `run` |
 | | `run_items` | 时间线里库里别处没有的：回复、工具调用、计划、通知；进表前打码；`(run_id, node_item)` 唯一，节点重发不重复 | 持久 | 触发器 `item` |
-| 消息 | `messages` + `messages_fts` | 渠道消息原文，检索和分拣用；trigram FTS，外部内容表 + 同步触发器 | 重读 | — |
+| 消息 | `messages` + `messages_fts` | 渠道消息原文，检索和分拣用；trigram FTS，外部内容表 + 同步触发器；`thread_ref` 只放话题 id，`parent_ref` / `root_ref` 是回复关系，`mention_refs` 是被 @ 的人（迁移 4，分拣认「回过」用） | 重读 | — |
 | | `source_cursors` | 每个群 / 源读到哪；断线恢复后从这里补拉（§6 验收 1、5） | 持久 | — |
 | | `names` | 内部 ID → 显示名缓存；给我看的文字不出现 ID | 可重建 | — |
 | | `events` | 事件账本：分拣出的「我会去追的事」，`(source, ref)` 去重；我在别处回过就 `done` | 持久 | 显式 `event`（S1 加进 EntityKind） |

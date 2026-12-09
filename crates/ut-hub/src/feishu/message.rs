@@ -24,8 +24,12 @@ pub struct IncomingMessage {
     pub chat_id: String,
     /// `p2p` | `group` | … ; `None` when backfill could not tell.
     pub chat_type: Option<String>,
-    /// Topic / reply-chain anchor (`thread_id`, else `root_id`).
+    /// Topic id (`omt_…`) when the message is in a topic; not a message id.
     pub thread_id: Option<String>,
+    /// Root of the reply chain (a message id), kept apart from the topic id: triage needs both.
+    pub root_id: Option<String>,
+    /// The message this one directly replies to.
+    pub parent_id: Option<String>,
     /// `open_id` for users, `app_id` for apps; `None` when Feishu omitted it.
     pub sender_id: Option<String>,
     /// `user` | `app` | …
@@ -43,7 +47,9 @@ impl IncomingMessage {
             message_id: m.message_id.clone(),
             chat_id: m.chat_id.clone(),
             chat_type: Some(m.chat_type.clone()),
-            thread_id: m.thread_id.clone().or_else(|| m.root_id.clone()),
+            thread_id: m.thread_id.clone(),
+            root_id: m.root_id.clone(),
+            parent_id: m.parent_id.clone(),
             sender_id: ev
                 .sender
                 .sender_id
@@ -63,7 +69,9 @@ impl IncomingMessage {
             message_id: item.message_id.clone(),
             chat_id: item.chat_id.clone(),
             chat_type,
-            thread_id: item.thread_id.clone().or_else(|| item.root_id.clone()),
+            thread_id: item.thread_id.clone(),
+            root_id: item.root_id.clone(),
+            parent_id: item.parent_id.clone(),
             sender_id: item.sender.id.clone(),
             sender_type: item.sender.sender_type.clone(),
             create_time_ms: item.create_time.parse().unwrap_or(0),
@@ -103,6 +111,8 @@ pub struct HistoryMessage {
     pub message_id: String,
     #[serde(default)]
     pub root_id: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
     #[serde(default)]
     pub thread_id: Option<String>,
     pub msg_type: String,

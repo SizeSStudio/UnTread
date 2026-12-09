@@ -783,3 +783,10 @@ WHEN (NEW.body IS NOT OLD.body OR NEW.content_hash IS NOT OLD.content_hash)
  AND (NEW.approved_hash IS NOT NULL OR NEW.status <> 'queued_unsent'
       OR NEW.draft_version IS NOT OLD.draft_version + 1)
 BEGIN SELECT RAISE(ABORT, 'outbox: text changes only through an edit (new version, lock cleared)'); END;
+
+-- @migration 4：分拣认「回过」要用飞书的回复关系（#367 评审）。thread_ref 只放话题 id（omt_…，不是消息 id）；
+-- 直接回复的那条和回复链的根分开存；被 @ 的人按 open_id 存，@ 匹配不再按显示名做子串查找。
+PRAGMA user_version = 4;
+ALTER TABLE messages ADD COLUMN parent_ref TEXT;    -- 直接回复的那条（飞书 parent_id）
+ALTER TABLE messages ADD COLUMN root_ref TEXT;      -- 回复链的根（飞书 root_id）
+ALTER TABLE messages ADD COLUMN mention_refs TEXT;  -- 被 @ 的人，JSON 数组（open_id）

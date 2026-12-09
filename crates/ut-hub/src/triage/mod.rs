@@ -4,21 +4,30 @@
 //! hands it a one-shot prompt through [`TriageAgent`] (hub-core implements it over a node; tests use a
 //! scripted fake). Everything around the call is deterministic and enforces §6 regardless of the model:
 //!
-//! 1. 回过的不提醒 — before and after the call, an event whose chat has an owner message after the event's
-//!    last message is `done` (`done_by = owner@feishu`); that includes owner messages that only arrived by
-//!    backfill after a reconnect.
+//! 1. 回过的不提醒 — [`answered_by`] is the one rule, used live, by [`close_answered`] and by the offline
+//!    evaluation: a *direct* reply (Feishu `parent_id`) always counts; the softer signals (one-to-one chat,
+//!    same topic or reply chain, an exact @ of the asker) count only while the asker has not spoken again
+//!    after the owner. An event closes only on an owner reply later than its *last* message; owner replies
+//!    that only arrived by backfill after a reconnect count the same.
 //! 2. 不出现内部 ID — the model only ever sees names (ids are replaced before the prompt), and every summary
 //!    is scrubbed again on the way into the db and into the digest.
-//! 3. 闲聊不立事、粒度合理 — the prompt asks for events at "would I chase this" granularity; messages the
-//!    model does not put in an event are `skipped`, a message can belong to one event only.
+//! 3. 闲聊不立事、粒度合理 — the prompt asks for events at "would I chase this" granularity; a message can
+//!    belong to one event only. The owner's own words in those chats (DM replies included) are context.
 //! 4. 只写确实发生的 — an event must cite messages of this batch; citations outside it are dropped, an
 //!    event with none left is dropped. The digest is built only from stored events and says which chats and
 //!    people were read.
+//!
+//! What the model leaves out is not trusted blindly either: a message that @-mentions the owner, or a
+//! question in a one-to-one chat, gets at least a `watch` event unless the owner already answered it.
+//! A failing model is retried with backoff; a batch that keeps failing is halved until the message that
+//! breaks it is found, logged and skipped, so it cannot block everything after it.
 
 pub mod eval;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -74,23 +83,79 @@ pub const KINDS: &[&str] = &[
 /// `events.level`, lowest to highest.
 pub const LEVELS: &[&str] = &["fyi", "watch", "reply", "decide"];
 
-/// A message as the model sees it: names only, no ids.
+/// One message as the "answered" rule sees it. Refs are opaque (Feishu ids live, names in the offline
+/// evaluation); nothing here reaches a prompt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatMsg {
+    pub msg_ref: String,
+    pub chat_ref: String,
+    pub sender_ref: String,
+    pub ts: i64,
+    pub from_owner: bool,
+    /// One-to-one chat.
+    pub p2p: bool,
+    /// Directly replies to this message (Feishu `parent_id`).
+    pub parent_ref: Option<String>,
+    /// Root of its reply chain (`root_id`).
+    pub root_ref: Option<String>,
+    /// Topic (`thread_id`, `omt_…`).
+    pub thread_ref: Option<String>,
+    /// Who it @-mentions (refs, exact).
+    pub mentions: Vec<String>,
+}
+
+/// Did owner message `o` answer `x`? `chat` holds the messages of that chat seen so far (any order).
+///
+/// - A direct reply to `x` always counts.
+/// - Replying in `x`'s chain or topic, writing in a one-to-one chat, or @-ing `x`'s sender counts only if
+///   the asker has not said anything in that chat after `o` (speaking again means it is not settled).
+/// - Merely speaking later in a busy group never counts.
+pub fn answered_by(o: &ChatMsg, x: &ChatMsg, chat: &[ChatMsg]) -> bool {
+    if !o.from_owner || x.from_owner || o.chat_ref != x.chat_ref || o.ts <= x.ts {
+        return false;
+    }
+    if o.parent_ref.as_deref() == Some(x.msg_ref.as_str()) {
+        return true;
+    }
+    let same_chain = o.root_ref.as_deref() == Some(x.msg_ref.as_str())
+        || (x.root_ref.is_some() && o.root_ref == x.root_ref);
+    let same_topic = x.thread_ref.is_some() && o.thread_ref == x.thread_ref;
+    let soft = same_chain || same_topic || x.p2p || o.mentions.contains(&x.sender_ref);
+    soft && !chat
+        .iter()
+        .any(|f| f.chat_ref == x.chat_ref && f.sender_ref == x.sender_ref && f.ts > o.ts)
+}
+
+/// The owner answered `x` at some point in `chat`.
+pub fn owner_replied(x: &ChatMsg, chat: &[ChatMsg]) -> bool {
+    chat.iter().any(|o| answered_by(o, x, chat))
+}
+
+/// An event is answered only by an owner message later than its last message that answers one of them.
+pub fn event_answered(event: &[&ChatMsg], chat: &[ChatMsg]) -> bool {
+    let Some(last) = event.iter().map(|m| m.ts).max() else {
+        return false;
+    };
+    chat.iter()
+        .filter(|o| o.from_owner && o.ts > last)
+        .any(|o| event.iter().any(|x| answered_by(o, x, chat)))
+}
+
+/// A message in the batch: what the rule needs, plus names for the prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchMessage {
     /// `messages.id` (0 in offline evaluation).
     pub row: i64,
-    /// Source ref; stays in the hub, never goes into the prompt.
-    pub msg_ref: String,
-    pub chat_ref: String,
-    pub sender_ref: String,
+    pub msg: ChatMsg,
     pub chat: String,
     pub sender: String,
-    pub ts: i64,
     pub text: String,
-    /// Sent by the owner: context only, never part of an event.
-    pub from_owner: bool,
-    /// The owner spoke in this chat after this message (anywhere we can see, backfill included).
+    /// @-mentions the owner.
+    pub mentions_owner: bool,
+    /// The owner answered it already ([`owner_replied`]).
     pub owner_replied_after: bool,
+    /// Not pending itself: an owner message from the same chats, shown as context only.
+    pub context_only: bool,
 }
 
 /// A validated event, indices into the batch.
@@ -101,6 +166,8 @@ pub struct ProposedEvent {
     pub level: String,
     pub summary: String,
     pub domain: String,
+    /// Raised by the code's floor, not by the model.
+    pub floor: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -147,12 +214,12 @@ pub fn build_prompt(batch: &[BatchMessage], tz_offset_min: i32) -> String {
          \"level\":\"fyi|watch|reply|decide\",\"summary\":\"…\",\"domain\":\"work|personal\"}]}\n\n消息：\n",
     );
     for (i, m) in batch.iter().enumerate() {
-        let who = if m.from_owner {
+        let who = if m.msg.from_owner {
             "本人".to_owned()
         } else {
             m.sender.clone()
         };
-        let note = if !m.from_owner && m.owner_replied_after {
+        let note = if !m.msg.from_owner && m.owner_replied_after {
             "（本人已在后面回过）"
         } else {
             ""
@@ -160,7 +227,7 @@ pub fn build_prompt(batch: &[BatchMessage], tz_offset_min: i32) -> String {
         let _ = writeln!(
             p,
             "[{i}] {} {} / {who}{note}：{}",
-            clock(m.ts, tz_offset_min),
+            clock(m.msg.ts, tz_offset_min),
             m.chat,
             m.text.replace('\n', " ")
         );
@@ -192,6 +259,28 @@ fn json_object(answer: &str) -> Option<&str> {
     (end > start).then(|| &answer[start..=end])
 }
 
+/// Model's level → ours. Case and spacing do not matter; anything unrecognised goes *up* to `reply`
+/// (a level we cannot read must not silence a message as `fyi`).
+pub fn normalize_level(raw: &str) -> &'static str {
+    let l = raw.trim().to_ascii_lowercase();
+    match l.as_str() {
+        "fyi" | "info" | "low" => "fyi",
+        "watch" | "medium" | "normal" => "watch",
+        "reply" | "respond" | "high" => "reply",
+        "decide" | "decision" | "urgent" | "critical" => "decide",
+        _ => "reply",
+    }
+}
+
+fn normalize_kind(raw: &str) -> String {
+    let k = raw.trim().to_ascii_lowercase();
+    if KINDS.contains(&k.as_str()) {
+        k
+    } else {
+        "info".to_owned()
+    }
+}
+
 /// Parses and enforces the rules the model may have bent. `resolve` maps an internal id to a name.
 pub fn validate(
     answer: &str,
@@ -214,7 +303,7 @@ pub fn validate(
             })
             .filter_map(|i| usize::try_from(i).ok())
             // Only real messages of this batch, not the owner's, each in at most one event.
-            .filter(|i| batch.get(*i).is_some_and(|m| !m.from_owner))
+            .filter(|i| batch.get(*i).is_some_and(|m| !m.msg.from_owner))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .filter(|i| !used.contains(i))
@@ -224,17 +313,7 @@ pub fn validate(
             continue;
         }
         used.extend(&msgs);
-        let kind = if KINDS.contains(&e.kind.as_str()) {
-            e.kind
-        } else {
-            "info".to_owned()
-        };
-        let level = if LEVELS.contains(&e.level.as_str()) {
-            e.level
-        } else {
-            "fyi".to_owned()
-        };
-        let domain = if e.domain == "personal" {
+        let domain = if e.domain.trim().eq_ignore_ascii_case("personal") {
             "personal"
         } else {
             "work"
@@ -243,18 +322,72 @@ pub fn validate(
         let mut summary = replace_internal_ids(e.summary.trim(), &mut resolve, "（未解析的对象）");
         if summary.trim().is_empty() {
             // Fall back to what was said, not to anything inferred.
-            let first = &batch[msgs[0]];
-            summary = format!("{}：{}", first.sender, truncate_chars(&first.text, 60));
+            summary = said(&batch[msgs[0]]);
         }
         out.push(ProposedEvent {
             msgs,
-            kind,
-            level,
+            kind: normalize_kind(&e.kind),
+            level: normalize_level(&e.level).to_owned(),
             summary: truncate_chars(summary.trim(), SUMMARY_MAX),
             domain,
+            floor: false,
         });
     }
     Ok(out)
+}
+
+/// "Sender: first words" — the factual fallback summary.
+fn said(m: &BatchMessage) -> String {
+    format!("{}：{}", m.sender, truncate_chars(&m.text, 60))
+}
+
+/// A question in so many words (question mark, or a trailing 吗 / 呢).
+fn looks_like_question(text: &str) -> bool {
+    let t = text.trim_end_matches(|c: char| c.is_whitespace() || "。.!！~～".contains(c));
+    text.contains('?') || text.contains('？') || t.ends_with('吗') || t.ends_with('呢')
+}
+
+/// Must not be lost to a model that skipped it: @ the owner, or a question in a one-to-one chat.
+fn needs_floor(m: &BatchMessage) -> bool {
+    !m.msg.from_owner
+        && !m.context_only
+        && !m.owner_replied_after
+        && (m.mentions_owner || (m.msg.p2p && looks_like_question(&m.text)))
+}
+
+/// Model events, validated, plus the code's floor, each with "already answered" decided by
+/// [`event_answered`] over `chat` (the batch's chats as far as we have seen them).
+pub fn propose(
+    answer: Option<&str>,
+    batch: &[BatchMessage],
+    chat: &[ChatMsg],
+    resolve: impl FnMut(&str) -> Option<String>,
+) -> Result<Vec<(ProposedEvent, bool)>, TriageError> {
+    let mut events = match answer {
+        Some(a) => validate(a, batch, resolve)?,
+        None => vec![],
+    };
+    let covered: HashSet<usize> = events.iter().flat_map(|e| e.msgs.clone()).collect();
+    for (i, m) in batch.iter().enumerate() {
+        if !covered.contains(&i) && needs_floor(m) {
+            events.push(ProposedEvent {
+                msgs: vec![i],
+                kind: "ask".into(),
+                level: "watch".into(),
+                summary: said(m),
+                domain: "work".into(),
+                floor: true,
+            });
+        }
+    }
+    Ok(events
+        .into_iter()
+        .map(|e| {
+            let msgs: Vec<&ChatMsg> = e.msgs.iter().map(|i| &batch[*i].msg).collect();
+            let answered = event_answered(&msgs, chat);
+            (e, answered)
+        })
+        .collect())
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +396,13 @@ pub struct TriageConfig {
     pub batch: usize,
     /// Instance timezone for clock times in the prompt and digest ※ (UTC+8).
     pub tz_offset_min: i32,
+    /// The owner's Feishu ref (for "@ the owner"); `None` falls back to the sender of owner messages.
+    pub owner_ref: Option<String>,
+    /// Model failures in a row before the batch is halved ※.
+    pub max_failures: u32,
+    /// First wait after a model failure; doubles per failure up to `max_backoff` ※.
+    pub backoff: Duration,
+    pub max_backoff: Duration,
 }
 
 impl Default for TriageConfig {
@@ -270,6 +410,10 @@ impl Default for TriageConfig {
         Self {
             batch: 50,
             tz_offset_min: 8 * 60,
+            owner_ref: None,
+            max_failures: 3,
+            backoff: Duration::from_secs(30),
+            max_backoff: Duration::from_secs(30 * 60),
         }
     }
 }
@@ -280,7 +424,22 @@ pub struct TriageReport {
     pub events_open: usize,
     /// Created already `done` because the owner had replied, or closed this pass by an owner reply.
     pub events_done: usize,
+    /// Of `events_open`, raised by the floor rather than the model.
+    pub events_floor: usize,
     pub skipped: usize,
+    /// Not run: waiting out the backoff after a model failure.
+    pub deferred: bool,
+    /// Messages given up on after the model kept failing on them alone.
+    pub gave_up: usize,
+}
+
+/// Retry state across passes.
+#[derive(Debug)]
+struct Failures {
+    in_a_row: u32,
+    next_try: Option<Instant>,
+    /// Current batch size: halved while a batch keeps failing, doubled back up on each success.
+    size: usize,
 }
 
 pub struct Triage {
@@ -288,6 +447,7 @@ pub struct Triage {
     agent: std::sync::Arc<dyn TriageAgent>,
     roles: RolesHandle,
     pub cfg: TriageConfig,
+    failures: Mutex<Failures>,
 }
 
 /// Name for an internal id from the `names` cache.
@@ -309,83 +469,173 @@ fn lookup_any(conn: &rusqlite::Connection, id: &str) -> Option<String> {
         .flatten()
 }
 
-/// "The owner answered message `x`" for an owner message `o` (SQL over aliases `o`, `x`): `o` comes later in
-/// the same chat and either replies to `x` or sits in its thread, or @-mentions `x`'s sender, or the chat is
-/// one-to-one. Merely speaking later in a busy group does not count: that would silence unrelated asks.
-const ANSWERED_BY: &str =
-    "o.surface = x.surface AND o.chat_ref = x.chat_ref AND o.sender_kind = 'owner' AND o.ts > x.ts
-   AND (o.thread_ref = x.msg_ref
-        OR (o.thread_ref IS NOT NULL AND o.thread_ref = x.thread_ref)
-        OR json_extract(x.media_json, '$.chat_type') = 'p2p'
-        OR EXISTS (SELECT 1 FROM names n WHERE n.kind = 'person' AND n.ref = x.sender_ref
-                   AND instr(o.text, '@' || n.display) > 0))";
+const MSG_COLS: &str = "id, msg_ref, chat_ref, sender_ref, sender_kind, ts,
+    json_extract(media_json, '$.chat_type'), parent_ref, root_ref, thread_ref, mention_refs, text, triage_status";
 
-/// Owner replies close events (§6-1): any of the event's messages answered by a later owner message,
-/// wherever it came from (live, or backfill after a reconnect).
-pub fn close_answered(tx: &WriteTx<'_>) -> rusqlite::Result<usize> {
-    tx.prepare_cached(&format!(
-        "UPDATE events SET state = 'done', done_at = ?1, done_by = 'owner@' || source
-         WHERE state IN ('open', 'seen')
-           AND EXISTS (
-             SELECT 1 FROM messages x, messages o
-             WHERE x.id IN (SELECT value FROM json_each(events.msg_ids_json)) AND {ANSWERED_BY})"
-    ))?
-    .execute([tx.now()])
+struct Row {
+    id: i64,
+    msg: ChatMsg,
+    text: String,
+    pending: bool,
 }
 
-fn load_batch(conn: &rusqlite::Connection, limit: usize) -> rusqlite::Result<Vec<BatchMessage>> {
-    let mut stmt = conn.prepare(&format!(
-        "SELECT x.id, x.msg_ref, x.chat_ref, x.sender_ref, x.sender_kind, x.ts, x.text,
-                EXISTS(SELECT 1 FROM messages o WHERE {ANSWERED_BY}),
-                json_extract(x.media_json, '$.chat_type')
-         FROM messages x
-         WHERE x.triage_status = 'pending'
-         ORDER BY x.ts, x.id LIMIT ?1"
-    ))?;
-    let rows = stmt
-        .query_map([limit as i64], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, bool>(7)?,
-                r.get::<_, Option<String>>(8)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows
-        .into_iter()
-        .map(
-            |(row, msg_ref, chat_ref, sender_ref, kind, ts, text, replied, chat_type)| {
-                let chat = lookup_name(conn, "chat", &chat_ref).unwrap_or_else(|| {
-                    if chat_type.as_deref() == Some("p2p") {
-                        "私聊".to_owned()
-                    } else {
-                        "某群".to_owned()
-                    }
+fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+    let mentions: Option<String> = r.get(10)?;
+    let chat_type: Option<String> = r.get(6)?;
+    let status: String = r.get(12)?;
+    Ok(Row {
+        id: r.get(0)?,
+        msg: ChatMsg {
+            msg_ref: r.get(1)?,
+            chat_ref: r.get(2)?,
+            sender_ref: r.get(3)?,
+            from_owner: r.get::<_, String>(4)? == "owner",
+            ts: r.get(5)?,
+            p2p: chat_type.as_deref() == Some("p2p"),
+            parent_ref: r.get(7)?,
+            root_ref: r.get(8)?,
+            thread_ref: r.get(9)?,
+            mentions: mentions
+                .and_then(|m| serde_json::from_str(&m).ok())
+                .unwrap_or_default(),
+        },
+        text: r.get(11)?,
+        pending: status == "pending",
+    })
+}
+
+/// How far before the oldest pending message the owner's own words are still useful context.
+const CONTEXT_BEFORE_MS: i64 = 6 * 3600 * 1000;
+/// At most this many owner messages as context per batch (the latest ones).
+const CONTEXT_MAX: usize = 20;
+
+/// Every message of `chat` from `since` on (the view the rule judges against).
+fn chat_view(conn: &rusqlite::Connection, chat: &str, since: i64) -> rusqlite::Result<Vec<Row>> {
+    conn.prepare_cached(&format!(
+        "SELECT {MSG_COLS} FROM messages WHERE surface = 'feishu' AND chat_ref = ?1 AND ts >= ?2 ORDER BY ts, id"
+    ))?
+    .query_map(params![chat, since], read_row)?
+    .collect()
+}
+
+fn owner_ref(conn: &rusqlite::Connection, cfg: Option<&str>) -> rusqlite::Result<Option<String>> {
+    if let Some(o) = cfg {
+        return Ok(Some(o.to_owned()));
+    }
+    conn.prepare_cached("SELECT sender_ref FROM messages WHERE sender_kind = 'owner' LIMIT 1")?
+        .query_row([], |r| r.get(0))
+        .optional()
+}
+
+/// Owner replies close events (§6-1) by [`event_answered`]: an owner message later than the event's last
+/// message that answers one of them — live or found by backfill after a reconnect.
+pub fn close_answered(tx: &WriteTx<'_>) -> Result<usize, TriageError> {
+    let open: Vec<(i64, String)> = tx
+        .prepare_cached("SELECT id, msg_ids_json FROM events WHERE state IN ('open', 'seen')")?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut views: HashMap<(String, i64), Vec<ChatMsg>> = HashMap::new();
+    let mut closed = 0;
+    for (id, msg_ids) in open {
+        let ids: Vec<i64> = serde_json::from_str(&msg_ids).unwrap_or_default();
+        let mut event: Vec<ChatMsg> = Vec::new();
+        for mid in ids {
+            if let Some(r) = tx
+                .prepare_cached(&format!("SELECT {MSG_COLS} FROM messages WHERE id = ?1"))?
+                .query_row([mid], read_row)
+                .optional()?
+            {
+                event.push(r.msg);
+            }
+        }
+        let Some(first) = event.iter().min_by_key(|m| m.ts) else {
+            continue;
+        };
+        let key = (first.chat_ref.clone(), first.ts);
+        if !views.contains_key(&key) {
+            let v = chat_view(tx, &key.0, key.1)?
+                .into_iter()
+                .map(|r| r.msg)
+                .collect();
+            views.insert(key.clone(), v);
+        }
+        let refs: Vec<&ChatMsg> = event.iter().collect();
+        if event_answered(&refs, &views[&key]) {
+            closed += tx
+                .prepare_cached(
+                    "UPDATE events SET state = 'done', done_at = ?2, done_by = 'owner@' || source WHERE id = ?1",
+                )?
+                .execute(params![id, tx.now()])?;
+        }
+    }
+    Ok(closed)
+}
+
+/// Up to `limit` pending messages, the owner's messages in the same chats as context (DM replies are
+/// stored `skipped` but the model must see them), and the chats' messages for the "answered" rule.
+fn load_batch(
+    conn: &rusqlite::Connection,
+    limit: usize,
+    owner: Option<&str>,
+) -> rusqlite::Result<(Vec<BatchMessage>, Vec<ChatMsg>)> {
+    let pending: Vec<Row> = conn
+        .prepare(&format!(
+            "SELECT {MSG_COLS} FROM messages WHERE triage_status = 'pending' ORDER BY ts, id LIMIT ?1"
+        ))?
+        .query_map([limit as i64], read_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut since: HashMap<String, i64> = HashMap::new();
+    for r in &pending {
+        let e = since.entry(r.msg.chat_ref.clone()).or_insert(r.msg.ts);
+        *e = (*e).min(r.msg.ts);
+    }
+    let pending_ids: HashSet<i64> = pending.iter().map(|r| r.id).collect();
+    let mut view: Vec<ChatMsg> = Vec::new();
+    let mut context: Vec<Row> = Vec::new();
+    for (chat, t) in &since {
+        for r in chat_view(conn, chat, t - CONTEXT_BEFORE_MS)? {
+            if r.msg.from_owner && !r.pending && !pending_ids.contains(&r.id) {
+                context.push(Row {
+                    id: r.id,
+                    msg: r.msg.clone(),
+                    text: r.text.clone(),
+                    pending: false,
                 });
-                let sender =
-                    lookup_name(conn, "person", &sender_ref).unwrap_or_else(|| "某人".to_owned());
-                let text = replace_internal_ids(&text, |id| lookup_any(conn, id), "（某人）");
-                BatchMessage {
-                    row,
-                    msg_ref,
-                    chat_ref,
-                    sender_ref,
-                    chat,
-                    sender,
-                    ts,
-                    text,
-                    from_owner: kind == "owner",
-                    owner_replied_after: replied,
-                }
-            },
-        )
-        .collect())
+            }
+            view.push(r.msg);
+        }
+    }
+    context.sort_by_key(|r| std::cmp::Reverse(r.msg.ts));
+    context.truncate(CONTEXT_MAX);
+    let mut rows: Vec<(Row, bool)> = pending
+        .into_iter()
+        .map(|r| (r, false))
+        .chain(context.into_iter().map(|r| (r, true)))
+        .collect();
+    rows.sort_by_key(|(r, _)| (r.msg.ts, r.id));
+    let batch = rows
+        .into_iter()
+        .map(|(r, context_only)| {
+            let chat = lookup_name(conn, "chat", &r.msg.chat_ref)
+                .unwrap_or_else(|| if r.msg.p2p { "私聊" } else { "某群" }.to_owned());
+            let sender =
+                lookup_name(conn, "person", &r.msg.sender_ref).unwrap_or_else(|| "某人".to_owned());
+            let text = replace_internal_ids(&r.text, |id| lookup_any(conn, id), "（某人）");
+            let mentions_owner = owner.is_some_and(|o| r.msg.mentions.iter().any(|m| m == o));
+            let owner_replied_after = owner_replied(&r.msg, &view);
+            BatchMessage {
+                row: r.id,
+                msg: r.msg,
+                chat,
+                sender,
+                text,
+                mentions_owner,
+                owner_replied_after,
+                context_only,
+            }
+        })
+        .collect();
+    Ok((batch, view))
 }
 
 impl Triage {
@@ -395,52 +645,86 @@ impl Triage {
         roles: RolesHandle,
         cfg: TriageConfig,
     ) -> Self {
+        let size = cfg.batch.max(1);
         Self {
             store,
             agent,
             roles,
             cfg,
+            failures: Mutex::new(Failures {
+                in_a_row: 0,
+                next_try: None,
+                size,
+            }),
         }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, Failures> {
+        self.failures.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// One pass: close answered events, triage up to `batch` pending messages, close again.
     pub async fn run_once(&self) -> Result<TriageReport, TriageError> {
+        let (limit, deferred) = {
+            let st = self.state();
+            (st.size, st.next_try.is_some_and(|t| Instant::now() < t))
+        };
         let mut report = TriageReport {
-            events_done: self
-                .store
-                .write(|tx| Ok::<_, TriageError>(close_answered(tx)?))
-                .await?,
+            events_done: self.store.write(close_answered).await?,
             ..TriageReport::default()
         };
-        let limit = self.cfg.batch;
-        let batch = self
-            .store
-            .read(move |c| Ok::<_, TriageError>(load_batch(c, limit)?))
-            .await?;
-        if batch.is_empty() {
+        if deferred {
+            report.deferred = true;
             return Ok(report);
         }
-        report.messages = batch.len();
-        let proposed = if batch.iter().all(|m| m.from_owner) {
-            vec![]
+        let owner_cfg = self.cfg.owner_ref.clone();
+        let (batch, view) = self
+            .store
+            .read(move |c| {
+                let owner = owner_ref(c, owner_cfg.as_deref())?;
+                Ok::<_, TriageError>(load_batch(c, limit, owner.as_deref())?)
+            })
+            .await?;
+        let real = batch.iter().filter(|m| !m.context_only).count();
+        if real == 0 {
+            return Ok(report);
+        }
+        report.messages = real;
+        let answer = if batch.iter().all(|m| m.msg.from_owner || m.context_only) {
+            None
         } else {
             let role = self.roles.current().resolve(RoleName::Triage);
             let prompt = build_prompt(&batch, self.cfg.tz_offset_min);
-            let answer = self.agent.run(&role, &prompt).await?;
-            let names: Vec<(String, String)> = self
-                .store
-                .read(|c| {
-                    let v = c
-                        .prepare("SELECT ref, display FROM names")?
-                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    Ok::<_, TriageError>(v)
-                })
-                .await?;
-            validate(&answer, &batch, |id| {
-                names.iter().find(|(r, _)| r == id).map(|(_, d)| d.clone())
-            })?
+            match self.agent.run(&role, &prompt).await {
+                Ok(a) => Some(a),
+                Err(e) => return self.failed(e, &batch, report).await,
+            }
         };
+        let names: Vec<(String, String)> = self
+            .store
+            .read(|c| {
+                let v = c
+                    .prepare("SELECT ref, display FROM names")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, TriageError>(v)
+            })
+            .await?;
+        let proposed = match propose(answer.as_deref(), &batch, &view, |id| {
+            names.iter().find(|(r, _)| r == id).map(|(_, d)| d.clone())
+        }) {
+            Ok(p) => p,
+            Err(e) => return self.failed(e, &batch, report).await,
+        };
+        {
+            // Grow back gradually: jumping straight to the full size would pull a bad message right back
+            // in and restart the search.
+            let mut st = self.state();
+            st.in_a_row = 0;
+            st.next_try = None;
+            st.size = (st.size * 2).min(self.cfg.batch.max(1));
+        }
+        report.events_floor = proposed.iter().filter(|(e, a)| e.floor && !a).count();
         let (open, done, skipped) = self
             .store
             .write(move |tx| write_results(tx, &batch, &proposed))
@@ -448,11 +732,60 @@ impl Triage {
         report.events_open = open;
         report.events_done += done;
         report.skipped = skipped;
-        report.events_done += self
-            .store
-            .write(|tx| Ok::<_, TriageError>(close_answered(tx)?))
-            .await?;
+        report.events_done += self.store.write(close_answered).await?;
         info!(?report, "triage pass");
+        Ok(report)
+    }
+
+    /// The model failed on this batch: back off; after `max_failures` in a row halve the batch, and when a
+    /// single message keeps failing alone, log it and skip it so it stops blocking the rest.
+    async fn failed(
+        &self,
+        e: TriageError,
+        batch: &[BatchMessage],
+        mut report: TriageReport,
+    ) -> Result<TriageReport, TriageError> {
+        let give_up: Option<i64> = {
+            let mut st = self.state();
+            st.in_a_row += 1;
+            let wait = self
+                .cfg
+                .backoff
+                .saturating_mul(1 << st.in_a_row.saturating_sub(1).min(16))
+                .min(self.cfg.max_backoff);
+            st.next_try = Some(Instant::now() + wait);
+            let real = batch.iter().filter(|m| !m.context_only).count();
+            if st.in_a_row < self.cfg.max_failures {
+                None
+            } else if real > 1 {
+                st.size = (real / 2).max(1);
+                st.in_a_row = 0;
+                warn!(error = %e, size = st.size, "triage keeps failing; halving the batch");
+                None
+            } else {
+                st.in_a_row = 0;
+                st.size = self.cfg.batch.max(1);
+                batch
+                    .iter()
+                    .find(|m| !m.context_only && !m.msg.from_owner)
+                    .map(|m| m.row)
+            }
+        };
+        let Some(row) = give_up else {
+            return Err(e);
+        };
+        // Alerted, not silent: the message is marked and logged, and everything after it moves on.
+        warn!(error = %e, row, "triage gave up on a message the model keeps failing on; skipped");
+        report.gave_up = self
+            .store
+            .write(move |tx| {
+                Ok::<_, TriageError>(tx.execute(
+                    "UPDATE messages SET triage_status = 'skipped' WHERE id = ?1 AND triage_status = 'pending'",
+                    [row],
+                )?)
+            })
+            .await?;
+        report.skipped += report.gave_up;
         Ok(report)
     }
 }
@@ -460,17 +793,16 @@ impl Triage {
 fn write_results(
     tx: &WriteTx<'_>,
     batch: &[BatchMessage],
-    proposed: &[ProposedEvent],
+    proposed: &[(ProposedEvent, bool)],
 ) -> Result<(usize, usize, usize), TriageError> {
     let now = tx.now();
     let (mut open, mut done) = (0, 0);
     let mut in_event: HashSet<usize> = HashSet::new();
-    for e in proposed {
+    for (e, answered) in proposed {
         let first = &batch[e.msgs[0]];
         let rows: Vec<i64> = e.msgs.iter().map(|i| batch[*i].row).collect();
         // Already answered: recorded for the ledger, never shown as something to chase.
-        let answered = e.msgs.iter().all(|i| batch[*i].owner_replied_after);
-        let state = if answered { "done" } else { "open" };
+        let state = if *answered { "done" } else { "open" };
         let n = tx
             .prepare_cached(
                 "INSERT INTO events(source, ref, chat_ref, actor_ref, kind, level, summary, domain, state, done_at,
@@ -479,9 +811,9 @@ fn write_results(
                  ON CONFLICT(source, ref) DO NOTHING",
             )?
             .execute(params![
-                first.msg_ref,
-                first.chat_ref,
-                first.sender_ref,
+                first.msg.msg_ref,
+                first.msg.chat_ref,
+                first.msg.sender_ref,
                 e.kind,
                 e.level,
                 e.summary,
@@ -496,7 +828,7 @@ fn write_results(
             continue;
         }
         let event_id = tx.last_insert_rowid();
-        if answered {
+        if *answered {
             done += 1;
         } else {
             open += 1;
@@ -511,7 +843,7 @@ fn write_results(
     }
     let mut skipped = 0;
     for (i, m) in batch.iter().enumerate() {
-        if !in_event.contains(&i) {
+        if !in_event.contains(&i) && !m.context_only {
             skipped += tx
                 .prepare_cached(
                     "UPDATE messages SET triage_status = 'skipped' WHERE id = ?1 AND triage_status = 'pending'",

@@ -3,6 +3,9 @@
 //! scripted fake standing in for the `triage` role's agent, as S11 prescribes).
 //! Acceptance 5 and 7 (send cards, auth renew, approve on Feishu) are covered in `outbox::tests` and
 //! `feishu::tests`; 6 (daily jobs) belongs to the timer package.
+//!
+//! Reply data has Feishu's real shape: a topic id is `omt_…` and is not a message id; `parent_id` is the
+//! message replied to, `root_id` the chain's first message (待真机: confirm both on live topic replies).
 
 use std::sync::{Arc, Mutex};
 
@@ -14,9 +17,10 @@ use super::eval::{CandidateCase, GoldCase, parse_jsonl, run_case, score};
 use super::*;
 use crate::config::roles::RoleTable;
 use crate::feishu::IngestConfig;
-use crate::feishu::ingest::tests::{FakeHistory, OWNER, RecordingWake, history_item, open_store};
+use crate::feishu::ingest::tests::{FakeHistory, OWNER, history_item, open_store};
 use crate::feishu::ingest::{Backfiller, Ingest, upsert_name};
 use crate::feishu::internal_id::contains_internal_id;
+use crate::feishu::message::Mention;
 use crate::feishu::redact::Redactor;
 
 const GROUP: &str = "oc_fake_group";
@@ -74,7 +78,6 @@ async fn rig() -> Rig {
             owner_open_id: Some(OWNER.into()),
             ..IngestConfig::default()
         },
-        Arc::new(RecordingWake::default()),
     ));
     store
         .write(|tx| {
@@ -93,27 +96,57 @@ async fn rig() -> Rig {
     }
 }
 
+/// How a message relates to earlier ones (Feishu's real fields).
+#[derive(Default, Clone)]
+struct Rel<'a> {
+    /// `parent_id`: directly replies to this message.
+    parent: Option<&'a str>,
+    /// `root_id`: first message of the reply chain.
+    root: Option<&'a str>,
+    /// `thread_id`: the topic (`omt_…`), not a message id.
+    topic: Option<&'a str>,
+    /// @-mentions (open ids, with names).
+    mentions: Vec<(&'a str, &'a str)>,
+}
+
 impl Rig {
     async fn say(&self, id: &str, chat: &str, sender: &str, ts: i64, text: &str) {
-        self.reply(id, chat, sender, ts, text, None).await;
+        self.send(id, chat, sender, ts, text, Rel::default()).await;
     }
 
-    /// `reply_to`: the message this one answers (Feishu's thread / root id).
-    async fn reply(
-        &self,
-        id: &str,
-        chat: &str,
-        sender: &str,
-        ts: i64,
-        text: &str,
-        reply_to: Option<&str>,
-    ) {
+    /// A direct reply to `to` (parent and root both point at it, as Feishu sends for a reply to a root).
+    async fn reply(&self, id: &str, chat: &str, sender: &str, ts: i64, text: &str, to: &str) {
+        let rel = Rel {
+            parent: Some(to),
+            root: Some(to),
+            ..Rel::default()
+        };
+        self.send(id, chat, sender, ts, text, rel).await;
+    }
+
+    async fn send(&self, id: &str, chat: &str, sender: &str, ts: i64, text: &str, rel: Rel<'_>) {
         let mut m = crate::feishu::message::IncomingMessage::from_history(
             &history_item(id, chat, sender, ts, text),
             Some(if chat == DM { "p2p" } else { "group" }.into()),
         );
-        m.thread_id = reply_to.map(Into::into);
+        m.parent_id = rel.parent.map(Into::into);
+        m.root_id = rel.root.map(Into::into);
+        m.thread_id = rel.topic.map(Into::into);
+        m.mentions = rel
+            .mentions
+            .iter()
+            .enumerate()
+            .map(|(i, (id, name))| Mention {
+                key: format!("@_user_{}", i + 1),
+                open_id: Some((*id).into()),
+                name: (*name).into(),
+            })
+            .collect();
         self.ingest.ingest(m).await.unwrap();
+    }
+
+    fn states(&self) -> Vec<String> {
+        self.events().into_iter().map(|e| e.3).collect()
     }
 
     fn triage(&self, agent: Arc<Scripted>) -> Triage {
@@ -121,7 +154,10 @@ impl Rig {
             self.store.clone(),
             agent,
             RolesHandle::fixed(RoleTable::defaults()),
-            TriageConfig::default(),
+            TriageConfig {
+                backoff: std::time::Duration::ZERO,
+                ..TriageConfig::default()
+            },
         )
     }
 
@@ -148,18 +184,7 @@ const T0: i64 = 1_765_000_000_000;
 
 #[test]
 fn validator_keeps_only_real_citations_and_one_event_per_message() {
-    let m = |text: &str, owner: bool| BatchMessage {
-        row: 1,
-        msg_ref: "r".into(),
-        chat_ref: "c".into(),
-        sender_ref: "s".into(),
-        chat: "A 项目群".into(),
-        sender: "Alex".into(),
-        ts: T0,
-        text: text.into(),
-        from_owner: owner,
-        owner_replied_after: false,
-    };
+    let m = |text: &str, owner: bool| batch_msg("r", text, owner);
     let batch = vec![m("a", false), m("b", false), m("我回了", true)];
     let answer = r#"好的，结果如下：
 ```json
@@ -173,6 +198,7 @@ fn validator_keeps_only_real_citations_and_one_event_per_message() {
 ```"#;
     let out = validate(answer, &batch, |id| (id == ALEX).then(|| "Alex".into())).unwrap();
     assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].level, "reply");
     assert_eq!(out[0].msgs, [0, 1]);
     assert_eq!(out[0].summary, "Alex 问 （未解析的对象） 的进度");
     assert!(validate("not json", &batch, |_| None).is_err());
@@ -180,24 +206,52 @@ fn validator_keeps_only_real_citations_and_one_event_per_message() {
 
 #[test]
 fn prompt_carries_names_not_ids_and_marks_owner_and_answered() {
-    let batch = vec![BatchMessage {
-        row: 1,
-        msg_ref: "om_fake_secret_ref".into(),
-        chat_ref: GROUP.into(),
-        sender_ref: ALEX.into(),
-        chat: "A 项目群".into(),
-        sender: "Alex".into(),
-        ts: T0,
-        text: "在吗".into(),
-        from_owner: false,
-        owner_replied_after: true,
-    }];
+    let mut m = batch_msg("om_fake_secret_ref", "在吗", false);
+    m.msg.chat_ref = GROUP.into();
+    m.msg.sender_ref = ALEX.into();
+    m.owner_replied_after = true;
+    let batch = vec![m];
     let p = build_prompt(&batch, 480);
     assert!(!contains_internal_id(&p), "{p}");
     assert!(
         p.contains("[0] 12-06 13:46 A 项目群 / Alex（本人已在后面回过）：在吗"),
         "{p}"
     );
+}
+
+fn batch_msg(msg_ref: &str, text: &str, owner: bool) -> BatchMessage {
+    BatchMessage {
+        row: 1,
+        msg: ChatMsg {
+            msg_ref: msg_ref.into(),
+            chat_ref: "c".into(),
+            sender_ref: "s".into(),
+            ts: T0,
+            from_owner: owner,
+            p2p: false,
+            parent_ref: None,
+            root_ref: None,
+            thread_ref: None,
+            mentions: vec![],
+        },
+        chat: "A 项目群".into(),
+        sender: "Alex".into(),
+        text: text.into(),
+        mentions_owner: false,
+        owner_replied_after: false,
+        context_only: false,
+    }
+}
+
+#[test]
+fn levels_are_normalized_and_unknown_goes_up() {
+    assert_eq!(normalize_level(" Reply "), "reply");
+    assert_eq!(normalize_level("DECIDE"), "decide");
+    assert_eq!(normalize_level("fyi\n"), "fyi");
+    assert_eq!(normalize_level("urgent"), "decide");
+    // Unreadable: not silenced as fyi.
+    assert_eq!(normalize_level("要你看看"), "reply");
+    assert_eq!(normalize_level(""), "reply");
 }
 
 #[test]
@@ -244,7 +298,7 @@ async fn s11_batch_triage_merges_fragments_and_drops_chitchat() {
         OWNER,
         T0 + 20_000,
         "不改，按原文",
-        Some("om_fake_9"),
+        "om_fake_9",
     )
     .await;
 
@@ -329,6 +383,7 @@ async fn acceptance_1_owner_reply_seen_after_reconnect_closes_the_event() {
     // backfill finds all three.
     let history = Arc::new(FakeHistory::default());
     let mut threaded = history_item("om_fake_owner_a", GROUP, OWNER, T0 + 60_000, "可以，下午给");
+    threaded.parent_id = Some("om_fake_q".into());
     threaded.root_id = Some("om_fake_q".into());
     history.push(threaded);
     history.push(history_item(
@@ -426,10 +481,15 @@ async fn unreadable_model_output_leaves_messages_pending() {
     let r = rig().await;
     r.say("om_fake_1", GROUP, ALEX, T0, "进度？").await;
     let bad = Scripted::new(|_| "抱歉我不能".into());
-    assert!(matches!(
-        r.triage(bad).run_once().await,
-        Err(TriageError::Output(_))
-    ));
+    let t = Triage::new(
+        r.store.clone(),
+        bad,
+        RolesHandle::fixed(RoleTable::defaults()),
+        TriageConfig::default(),
+    );
+    assert!(matches!(t.run_once().await, Err(TriageError::Output(_))));
+    // Backing off: the next pass does not call the model straight away.
+    assert!(t.run_once().await.unwrap().deferred);
     let pending: i64 = r
         .store
         .read_blocking(|c| {
@@ -443,6 +503,244 @@ async fn unreadable_model_output_leaves_messages_pending() {
     assert_eq!(pending, 1);
 }
 
+/// Review #367 high 1: an event closes only on an owner reply later than its last message. Answering the
+/// first of two asks before the second arrived says nothing about the second.
+#[tokio::test]
+async fn a_reply_before_the_events_last_message_does_not_close_it() {
+    let r = rig().await;
+    r.say("om_fake_a1", GROUP, ALEX, T0, "预算表发了吗？").await;
+    r.reply("om_fake_o1", GROUP, OWNER, T0 + 1_000, "发了", "om_fake_a1")
+        .await;
+    r.say("om_fake_a2", GROUP, ALEX, T0 + 2_000, "另外合同谁签？")
+        .await;
+    // The model merges both asks into one event (fine granularity-wise).
+    let agent = Scripted::fixed(json!({ "events": [
+        { "msgs": [0, 2], "kind": "ask", "level": "reply", "summary": "Alex 问预算表和合同" }
+    ]}));
+    r.triage(agent.clone()).run_once().await.unwrap();
+    assert_eq!(r.states(), ["open"], "the second ask is still open");
+    // A later direct reply to the second one closes it.
+    r.reply("om_fake_o2", GROUP, OWNER, T0 + 3_000, "我签", "om_fake_a2")
+        .await;
+    r.triage(agent).run_once().await.unwrap();
+    assert_eq!(r.states(), ["done"]);
+}
+
+/// Review #367 high 2 and medium 3, with Feishu's real topic shape (`thread_id` = `omt_…`).
+#[tokio::test]
+async fn topic_replies_count_only_while_the_asker_is_quiet() {
+    let r = rig().await;
+    let topic = Rel {
+        topic: Some("omt_fake_topic_1"),
+        ..Rel::default()
+    };
+    r.send(
+        "om_fake_t1",
+        GROUP,
+        ALEX,
+        T0,
+        "测试环境今天能恢复吗？",
+        topic.clone(),
+    )
+    .await;
+    r.send(
+        "om_fake_t2",
+        GROUP,
+        BAILEY,
+        T0 + 500,
+        "上线时间定了没？",
+        Rel::default(),
+    )
+    .await;
+    let agent = Scripted::fixed(json!({ "events": [
+        { "msgs": [0], "kind": "ask", "level": "reply", "summary": "Alex 问测试环境" },
+        { "msgs": [1], "kind": "ask", "level": "reply", "summary": "Bailey 问上线时间" }
+    ]}));
+    r.triage(agent.clone()).run_once().await.unwrap();
+    assert_eq!(r.states(), ["open", "open"]);
+    // The owner answers in the topic (not a direct reply), and names Bailey in plain text without a real
+    // @ (a substring match on the display name would have counted it).
+    r.send(
+        "om_fake_o1",
+        GROUP,
+        OWNER,
+        T0 + 1_000,
+        "下午三点前",
+        Rel {
+            topic: Some("omt_fake_topic_1"),
+            root: Some("om_fake_t1"),
+            ..Rel::default()
+        },
+    )
+    .await;
+    r.say("om_fake_o2", GROUP, OWNER, T0 + 1_100, "@Bailey 明天定")
+        .await;
+    r.triage(agent.clone()).run_once().await.unwrap();
+    assert_eq!(
+        r.states(),
+        ["done", "open"],
+        "topic reply counts; a fake @ does not"
+    );
+    // Alex asks again in the same topic: a new event, and the earlier topic reply does not close it (it
+    // came before; and the asker speaking again means the topic is not settled).
+    r.send(
+        "om_fake_t3",
+        GROUP,
+        ALEX,
+        T0 + 2_000,
+        "三点前不行的话还有别的办法吗？",
+        Rel {
+            topic: Some("omt_fake_topic_1"),
+            root: Some("om_fake_t1"),
+            ..Rel::default()
+        },
+    )
+    .await;
+    let agent2 = Scripted::new(|p| {
+        if p.contains("别的办法") {
+            json!({ "events": [{ "msgs": [p.lines().filter(|l| l.starts_with('[')).position(|l| l.contains("别的办法")).unwrap()], "kind": "ask", "level": "reply", "summary": "Alex 追问" }] }).to_string()
+        } else {
+            json!({ "events": [] }).to_string()
+        }
+    });
+    r.triage(agent2).run_once().await.unwrap();
+    assert_eq!(r.states(), ["done", "open", "open"]);
+    // A real @ of Bailey (mention ref), and Bailey stays quiet: closes Bailey's ask.
+    r.send(
+        "om_fake_o3",
+        GROUP,
+        OWNER,
+        T0 + 3_000,
+        "@Bailey 明天定",
+        Rel {
+            mentions: vec![(BAILEY, "Bailey")],
+            ..Rel::default()
+        },
+    )
+    .await;
+    r.triage(agent).run_once().await.unwrap();
+    assert_eq!(r.states(), ["done", "done", "open"]);
+}
+
+/// Review #367 medium 4: what the model leaves out is not lost when it @-mentions the owner or asks in a
+/// one-to-one chat; chitchat still is.
+#[tokio::test]
+async fn floor_keeps_owner_mentions_and_dm_questions() {
+    let r = rig().await;
+    r.send(
+        "om_fake_m1",
+        GROUP,
+        ALEX,
+        T0,
+        "@Owner 这个你拍一下",
+        Rel {
+            mentions: vec![(OWNER, "Owner")],
+            ..Rel::default()
+        },
+    )
+    .await;
+    r.say("om_fake_m2", DM, BAILEY, T0 + 1_000, "明天能来开会吗")
+        .await;
+    r.say("om_fake_m3", DM, BAILEY, T0 + 2_000, "哈哈哈").await;
+    r.say("om_fake_m4", GROUP, ALEX, T0 + 3_000, "午饭吃啥")
+        .await;
+    let agent = Scripted::fixed(json!({ "events": [] }));
+    let t = Triage::new(
+        r.store.clone(),
+        agent,
+        RolesHandle::fixed(RoleTable::defaults()),
+        TriageConfig {
+            owner_ref: Some(OWNER.into()),
+            ..TriageConfig::default()
+        },
+    );
+    let rep = t.run_once().await.unwrap();
+    assert_eq!((rep.events_open, rep.events_floor, rep.skipped), (2, 2, 2));
+    let ev = r.events();
+    assert!(ev.iter().all(|e| e.0 == "ask" && e.1 == "watch"), "{ev:?}");
+    assert!(ev[0].2.starts_with("Alex："), "{ev:?}");
+    assert!(ev[1].2.contains("明天能来开会吗"), "{ev:?}");
+}
+
+/// Review #367 medium 3: the owner's DM replies are stored `skipped` but are context for the model.
+#[tokio::test]
+async fn owner_dm_replies_reach_the_prompt_as_context() {
+    let r = rig().await;
+    r.say("om_fake_d0", DM, OWNER, T0, "周五的材料我放共享盘了")
+        .await;
+    r.say("om_fake_d1", DM, BAILEY, T0 + 1_000, "收到，周一再对一下？")
+        .await;
+    let agent = Scripted::fixed(json!({ "events": [] }));
+    r.triage(agent.clone()).run_once().await.unwrap();
+    let prompt = agent.prompts.lock().unwrap()[0].clone();
+    assert!(
+        prompt.contains("/ 本人：周五的材料我放共享盘了"),
+        "{prompt}"
+    );
+    // Context only: the owner's line is not re-marked or counted.
+    let status: String = r
+        .store
+        .read_blocking(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT triage_status FROM messages WHERE msg_ref = 'om_fake_d0'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(status, "skipped");
+}
+
+/// Review #367 medium 6: a message the model keeps failing on is found (the batch is halved), logged and
+/// skipped; the others are triaged.
+#[tokio::test]
+async fn a_message_that_breaks_the_model_is_isolated_and_skipped() {
+    let r = rig().await;
+    r.say("om_fake_g1", GROUP, ALEX, T0, "周五交报告").await;
+    r.say("om_fake_bad", GROUP, ALEX, T0 + 1_000, "☠坏消息☠")
+        .await;
+    r.say("om_fake_g2", GROUP, BAILEY, T0 + 2_000, "下周一开会")
+        .await;
+    let agent = Scripted::new(|p| {
+        if p.contains("坏消息") {
+            "崩了".into()
+        } else {
+            let n = p.lines().filter(|l| l.starts_with('[')).count();
+            json!({ "events": (0..n).map(|i| json!({ "msgs": [i], "kind": "info", "level": "fyi", "summary": "事" })).collect::<Vec<_>>() }).to_string()
+        }
+    });
+    let t = r.triage(agent.clone());
+    let mut gave_up = 0;
+    for _ in 0..30 {
+        match t.run_once().await {
+            Ok(rep) => gave_up += rep.gave_up,
+            Err(TriageError::Output(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert_eq!(gave_up, 1);
+    let statuses: Vec<(String, String)> = r
+        .store
+        .read_blocking(|c| {
+            let v = c
+                .prepare("SELECT msg_ref, triage_status FROM messages ORDER BY id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, StoreError>(v)
+        })
+        .unwrap();
+    assert_eq!(
+        statuses,
+        [
+            ("om_fake_g1".to_owned(), "done".to_owned()),
+            ("om_fake_bad".to_owned(), "skipped".to_owned()),
+            ("om_fake_g2".to_owned(), "done".to_owned()),
+        ]
+    );
+    let calls = agent.prompts.lock().unwrap().len();
+    assert!(calls <= 16, "bounded model calls: {calls}");
+}
+
 // ------------------------------------------------------------------ offline evaluation (Q10)
 
 fn sample_gold() -> Vec<GoldCase> {
@@ -452,7 +750,7 @@ fn sample_gold() -> Vec<GoldCase> {
 #[test]
 fn gold_sample_parses_and_perfect_candidates_pass() {
     let gold = sample_gold();
-    assert_eq!(gold.len(), 3);
+    assert_eq!(gold.len(), 4);
     let perfect: Vec<CandidateCase> = gold
         .iter()
         .map(|g| CandidateCase {
@@ -463,6 +761,8 @@ fn gold_sample_parses_and_perfect_candidates_pass() {
                 .iter()
                 .map(|e| eval::CandidateEvent {
                     msgs: e.msgs.clone(),
+                    level: e.level.clone(),
+                    state: e.state.clone(),
                 })
                 .collect(),
         })
@@ -473,33 +773,54 @@ fn gold_sample_parses_and_perfect_candidates_pass() {
 }
 
 #[test]
-fn scoring_catches_split_merge_chitchat_and_must_misses() {
+fn scoring_catches_split_merge_chitchat_level_closure_and_must_misses() {
     let gold = sample_gold();
     let cands: Vec<CandidateCase> = parse_jsonl(
-        r#"{"id":"g001","events":[{"msgs":["m1","m2"]},{"msgs":["m3","m4"]},{"msgs":["m5"]}]}
-{"id":"g002","events":[]}"#,
+        r#"{"id":"g001","events":[{"msgs":["m1","m2"],"level":"reply"},{"msgs":["m3","m4"],"level":"reply"},{"msgs":["m5"]}]}
+{"id":"g002","events":[]}
+{"id":"g003","events":[{"msgs":["q1"],"level":"decide"}]}
+{"id":"g004","events":[{"msgs":["t1","t3"],"level":"reply","state":"done"}]}"#,
     )
     .unwrap();
     let rep = score(&gold, &cands);
-    // g001 split in two (granularity miss), chitchat m5 raised; g002's event missed; g003 has no candidate.
-    assert_eq!(rep.missing_candidates, ["g003"]);
-    assert!(
-        (rep.chitchat_false_rate - 1.0 / 3.0).abs() < 1e-9,
-        "{rep:?}"
+    // g001 split in two (granularity miss), chitchat m5 raised; g002's event missed; g003 answered but left
+    // open (a false reminder); g004 still open but closed by the code (a must miss).
+    assert!(rep.missing_candidates.is_empty());
+    let g003 = rep.per_case.iter().find(|c| c.id == "g003").unwrap();
+    assert_eq!((g003.chitchat, g003.chitchat_raised), (2, 1));
+    let g004 = rep.per_case.iter().find(|c| c.id == "g004").unwrap();
+    assert_eq!(
+        (g004.missed, g004.wrongly_closed, g004.must_missed),
+        (1, 1, 1)
     );
-    assert_eq!(rep.granularity_rate, 0.0);
-    assert!((rep.miss_rate - 0.5).abs() < 1e-9);
-    assert_eq!(rep.must_missed, 0);
+    assert_eq!(rep.must_missed, 1);
     assert!(!rep.pass);
+    // A must event raised at the wrong level counts as missed too.
+    let wrong_level: Vec<CandidateCase> =
+        parse_jsonl(r#"{"id":"g001","events":[{"msgs":["m1","m2","m3","m4"],"level":"fyi"}]}"#)
+            .unwrap();
+    let rep = score(&gold[..1], &wrong_level);
+    assert_eq!(rep.must_missed, 1, "{rep:?}");
     let none = score(&gold, &[]);
     assert_eq!(
-        none.must_missed, 1,
-        "g001 needs a reply and nothing raised it"
+        none.must_missed, 2,
+        "g001 and g004 need a reply and nothing raised them"
     );
 }
 
+#[test]
+fn gold_answered_uses_the_production_rule() {
+    let gold = sample_gold();
+    // g003: a direct reply closes it even though Dana spoke again afterwards.
+    let b = eval::batch_of(&gold[2]);
+    assert!(b[0].owner_replied_after);
+    // g004: a reply in the topic, then Eli asks again: not answered.
+    let b = eval::batch_of(&gold[3]);
+    assert!(!b[0].owner_replied_after);
+}
+
 #[tokio::test]
-async fn run_case_uses_the_production_prompt_and_validator() {
+async fn run_case_uses_the_production_prompt_validator_floor_and_closing() {
     let gold = sample_gold();
     let agent = Scripted::new(|prompt| {
         // A model that merges the fragments and leaves the joke alone.
@@ -509,8 +830,13 @@ async fn run_case_uses_the_production_prompt_and_validator() {
         } else if prompt.contains("断电") {
             json!({ "events": [{ "msgs": [0], "kind": "deadline", "level": "watch", "summary": "确认迁移窗口" }] })
                 .to_string()
+        } else if prompt.contains("合同") {
+            // Raises the answered question; the code closes it.
+            json!({ "events": [{ "msgs": [0], "kind": "decision", "level": "decide", "summary": "Dana 问合同" }] })
+                .to_string()
         } else {
-            json!({ "events": [] }).to_string()
+            json!({ "events": [{ "msgs": [0, 2], "kind": "ask", "level": "reply", "summary": "Eli 问测试环境" }] })
+                .to_string()
         }
     });
     let role = RoleTable::defaults().resolve(RoleName::Triage);
@@ -518,9 +844,11 @@ async fn run_case_uses_the_production_prompt_and_validator() {
     for g in &gold {
         cands.push(run_case(agent.as_ref(), &role, g, 480).await.unwrap());
     }
+    assert_eq!(cands[2].events[0].state, "done");
+    assert_eq!(cands[3].events[0].state, "open");
     let rep = score(&gold, &cands);
     assert!(rep.pass, "{rep:?}");
-    // g003: the owner's own line is marked as answered context in the prompt.
+    // g003: the owner's direct reply marks the question as answered in the prompt.
     let prompts = agent.prompts.lock().unwrap();
     assert!(
         prompts[2].contains("Dana（本人已在后面回过）"),

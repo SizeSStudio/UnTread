@@ -7,23 +7,37 @@
 //! ```json
 //! {"id": "g001",
 //!  "messages": [{"ref": "m1", "chat": "A 项目群", "sender": "Alex", "ts": 1765000000000, "text": "…"},
-//!               {"ref": "m2", "chat": "A 项目群", "sender": "本人", "ts": 1765000060000, "text": "…", "owner": true}],
-//!  "expect": {"events": [{"msgs": ["m1"], "must": true}], "chitchat": ["m3"]}}
+//!               {"ref": "m2", "chat": "A 项目群", "sender": "本人", "ts": 1765000060000, "text": "…", "owner": true,
+//!                "reply_to": "m1", "root": "m1", "thread": "omt_x", "mentions": ["Alex"]}],
+//!  "expect": {"events": [{"msgs": ["m1"], "must": true, "level": "reply", "state": "done"}], "chitchat": ["m3"]}}
 //! ```
 //!
+//! - Messages carry what the live "answered" rule needs: `reply_to` (Feishu `parent_id`), `root`
+//!   (`root_id`), `thread` (topic id), `mentions` (names; `本人` is the owner), `p2p` for one-to-one chats.
+//!   The rule is the production one ([`crate::triage::answered_by`]), called directly.
 //! - `expect.events[].msgs`: the messages that make up one thing the owner would chase (granularity).
-//! - `must`: needs a reply or a decision — missing one of these fails the run outright (Q10: 0 misses).
+//! - `must`: needs a reply or a decision — missing one (or raising it at another `level`, when the gold
+//!   gives one) fails the run outright (Q10: 0 misses).
+//! - `state`: `open` (default) — the owner should be reminded; `done` — the owner already answered, so the
+//!   code must close it. An open gold event the code closed counts as missed; a done one left open counts
+//!   as a false alarm, like raised chitchat.
 //! - `chitchat`: messages that must not become events.
 //!
 //! Candidate file (when scoring outputs produced elsewhere): JSON Lines `{"id": "g001", "events":
-//! [{"msgs": ["m1"]}]}`.
+//! [{"msgs": ["m1"], "level": "reply", "state": "open"}]}` (`level` and `state` optional; `state`
+//! defaults to `open`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::roles::ResolvedRole;
-use crate::triage::{BatchMessage, TriageAgent, TriageError, build_prompt, validate};
+use crate::triage::{
+    BatchMessage, ChatMsg, TriageAgent, TriageError, build_prompt, owner_replied, propose,
+};
+
+/// How the owner appears in gold `sender` / `mentions`.
+pub const OWNER_NAME: &str = "本人";
 
 /// README Q10 thresholds.
 pub const MAX_CHITCHAT_FALSE_RATE: f64 = 0.05;
@@ -40,6 +54,20 @@ pub struct GoldMessage {
     pub text: String,
     #[serde(default)]
     pub owner: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<String>,
+    #[serde(default)]
+    pub p2p: bool,
+}
+
+fn open_state() -> String {
+    "open".to_owned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +75,10 @@ pub struct GoldEvent {
     pub msgs: Vec<String>,
     #[serde(default)]
     pub must: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(default = "open_state")]
+    pub state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -68,6 +100,10 @@ pub struct GoldCase {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateEvent {
     pub msgs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(default = "open_state")]
+    pub state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,30 +122,46 @@ pub fn parse_jsonl<T: serde::de::DeserializeOwned>(text: &str) -> Result<Vec<T>,
         .collect()
 }
 
-/// A gold case as the model would see it (names only; the owner's lines marked).
-pub fn batch_of(case: &GoldCase) -> Vec<BatchMessage> {
+/// The gold messages as the "answered" rule sees them.
+pub fn chat_of(case: &GoldCase) -> Vec<ChatMsg> {
     case.messages
         .iter()
-        .map(|m| BatchMessage {
-            row: 0,
+        .map(|m| ChatMsg {
             msg_ref: m.msg_ref.clone(),
             chat_ref: m.chat.clone(),
             sender_ref: m.sender.clone(),
-            chat: m.chat.clone(),
-            sender: m.sender.clone(),
             ts: m.ts,
-            text: m.text.clone(),
             from_owner: m.owner,
-            owner_replied_after: !m.owner
-                && case
-                    .messages
-                    .iter()
-                    .any(|o| o.owner && o.chat == m.chat && o.ts > m.ts),
+            p2p: m.p2p,
+            parent_ref: m.reply_to.clone(),
+            root_ref: m.root.clone(),
+            thread_ref: m.thread.clone(),
+            mentions: m.mentions.clone(),
         })
         .collect()
 }
 
-/// Runs the candidate agent over one case with the production prompt and validator.
+/// A gold case as the model would see it (names only; the owner's lines marked), with "answered" decided
+/// by the production rule.
+pub fn batch_of(case: &GoldCase) -> Vec<BatchMessage> {
+    let chat = chat_of(case);
+    case.messages
+        .iter()
+        .zip(chat.iter())
+        .map(|(m, c)| BatchMessage {
+            row: 0,
+            msg: c.clone(),
+            chat: m.chat.clone(),
+            sender: m.sender.clone(),
+            text: m.text.clone(),
+            mentions_owner: m.mentions.iter().any(|n| n == OWNER_NAME),
+            owner_replied_after: owner_replied(c, &chat),
+            context_only: false,
+        })
+        .collect()
+}
+
+/// Runs the candidate agent over one case with the production prompt, validator, floor and closing rule.
 pub async fn run_case(
     agent: &dyn TriageAgent,
     role: &ResolvedRole,
@@ -117,13 +169,20 @@ pub async fn run_case(
     tz_offset_min: i32,
 ) -> Result<CandidateCase, TriageError> {
     let batch = batch_of(case);
+    let chat = chat_of(case);
     let answer = agent
         .run(role, &build_prompt(&batch, tz_offset_min))
         .await?;
-    let events = validate(&answer, &batch, |_| None)?
+    let events = propose(Some(&answer), &batch, &chat, |_| None)?
         .into_iter()
-        .map(|e| CandidateEvent {
-            msgs: e.msgs.iter().map(|i| batch[*i].msg_ref.clone()).collect(),
+        .map(|(e, answered)| CandidateEvent {
+            msgs: e
+                .msgs
+                .iter()
+                .map(|i| batch[*i].msg.msg_ref.clone())
+                .collect(),
+            level: Some(e.level),
+            state: if answered { "done" } else { "open" }.to_owned(),
         })
         .collect();
     Ok(CandidateCase {
@@ -135,11 +194,16 @@ pub async fn run_case(
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CaseScore {
     pub id: String,
+    /// Things that must not reach the owner: gold chitchat plus gold events already answered (`done`).
     pub chitchat: usize,
+    /// Of those, raised as an open event.
     pub chitchat_raised: usize,
+    /// Gold events the owner should be reminded of (`open`).
     pub gold_events: usize,
     pub granularity_ok: usize,
     pub missed: usize,
+    /// Of `missed`: the code closed it as answered although the gold says it is still open.
+    pub wrongly_closed: usize,
     pub must_missed: usize,
 }
 
@@ -168,44 +232,71 @@ fn rate(num: usize, den: usize) -> f64 {
 }
 
 pub fn score_case(gold: &GoldCase, cand: &CandidateCase) -> CaseScore {
-    let cand_sets: Vec<BTreeSet<&str>> = cand
+    let set = |msgs: &[String]| -> BTreeSet<String> { msgs.iter().cloned().collect() };
+    // Only open candidate events reach the owner; closed ones are the code saying "already answered".
+    let open: Vec<(BTreeSet<String>, Option<&str>)> = cand
         .events
         .iter()
-        .map(|e| e.msgs.iter().map(String::as_str).collect())
+        .filter(|e| e.state != "done")
+        .map(|e| (set(&e.msgs), e.level.as_deref()))
         .collect();
-    let gold_sets: Vec<BTreeSet<&str>> = gold
-        .expect
+    let closed: Vec<BTreeSet<String>> = cand
         .events
         .iter()
-        .map(|e| e.msgs.iter().map(String::as_str).collect())
+        .filter(|e| e.state == "done")
+        .map(|e| set(&e.msgs))
         .collect();
-    let raised: BTreeSet<&str> = cand_sets.iter().flatten().copied().collect();
-    let chitchat_raised = gold
+    let raised: BTreeSet<&String> = open.iter().flat_map(|(s, _)| s.iter()).collect();
+    let mut chitchat = gold.expect.chitchat.len();
+    let mut chitchat_raised = gold
         .expect
         .chitchat
         .iter()
-        .filter(|m| raised.contains(m.as_str()))
+        .filter(|m| raised.contains(m))
         .count();
-    let (mut granularity_ok, mut missed, mut must_missed) = (0, 0, 0);
-    for (gi, g) in gold_sets.iter().enumerate() {
-        let touching: Vec<usize> = cand_sets
+    let gold_open: Vec<(usize, BTreeSet<String>)> = gold
+        .expect
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.state != "done")
+        .map(|(i, e)| (i, set(&e.msgs)))
+        .collect();
+    for g in gold.expect.events.iter().filter(|e| e.state == "done") {
+        chitchat += 1;
+        let g = set(&g.msgs);
+        if open.iter().any(|(c, _)| !c.is_disjoint(&g)) {
+            chitchat_raised += 1;
+        }
+    }
+    let (mut granularity_ok, mut missed, mut wrongly_closed, mut must_missed) = (0, 0, 0, 0);
+    for (gi, g) in &gold_open {
+        let ge = &gold.expect.events[*gi];
+        let touching: Vec<usize> = open
             .iter()
             .enumerate()
-            .filter(|(_, c)| !c.is_disjoint(g))
+            .filter(|(_, (c, _))| !c.is_disjoint(g))
             .map(|(i, _)| i)
             .collect();
-        if touching.is_empty() {
+        let level_ok = ge.level.as_deref().is_none_or(|want| {
+            touching
+                .iter()
+                .any(|ci| open[*ci].1.is_some_and(|l| l == want))
+        });
+        if touching.is_empty() || (ge.must && !level_ok) {
             missed += 1;
-            if gold.expect.events[gi].must {
+            if touching.is_empty() && closed.iter().any(|c| !c.is_disjoint(g)) {
+                wrongly_closed += 1;
+            }
+            if ge.must {
                 must_missed += 1;
             }
             continue;
         }
         let merged_with_other = touching.iter().any(|ci| {
-            gold_sets
+            gold_open
                 .iter()
-                .enumerate()
-                .any(|(oj, o)| oj != gi && !cand_sets[*ci].is_disjoint(o))
+                .any(|(oj, o)| oj != gi && !open[*ci].0.is_disjoint(o))
         });
         if touching.len() == 1 && !merged_with_other {
             granularity_ok += 1;
@@ -213,11 +304,12 @@ pub fn score_case(gold: &GoldCase, cand: &CandidateCase) -> CaseScore {
     }
     CaseScore {
         id: gold.id.clone(),
-        chitchat: gold.expect.chitchat.len(),
+        chitchat,
         chitchat_raised,
-        gold_events: gold_sets.len(),
+        gold_events: gold_open.len(),
         granularity_ok,
         missed,
+        wrongly_closed,
         must_missed,
     }
 }

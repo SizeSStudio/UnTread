@@ -258,9 +258,20 @@ fn store_message(
         .clone()
         .unwrap_or_else(|| "unknown".to_owned());
 
+    // Reply relations and mentions stay as refs: triage decides "answered" from them (migration 4).
+    let mentions: Vec<&str> = msg
+        .mentions
+        .iter()
+        .filter_map(|m| m.open_id.as_deref())
+        .collect();
+    let mention_refs = (!mentions.is_empty())
+        .then(|| serde_json::to_string(&mentions))
+        .transpose()
+        .map_err(StoreError::from)?;
     tx.prepare_cached(
-        "INSERT INTO messages(surface, chat_ref, thread_ref, msg_ref, sender_ref, sender_kind, ts, text, media_json, triage_status)
-         VALUES ('feishu', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO messages(surface, chat_ref, thread_ref, msg_ref, sender_ref, sender_kind, ts, text, media_json,
+                              triage_status, parent_ref, root_ref, mention_refs)
+         VALUES ('feishu', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?
     .execute(params![
         msg.chat_id,
@@ -272,6 +283,9 @@ fn store_message(
         text,
         media.to_string(),
         triage,
+        msg.parent_id,
+        msg.root_id,
+        mention_refs,
     ])?;
     let row = tx.last_insert_rowid();
 
