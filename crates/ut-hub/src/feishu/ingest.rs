@@ -1,6 +1,6 @@
 //! Feishu → `ut.db`: every chat message lands in `messages` (for triage and search) before the event is
-//! acked; the owner's DMs also become an `inputs` row on the main lane and wake it (12 §6: DMs still
-//! reach the main agent). After a reconnect, [`Backfiller`] lists each chat's history for the outage
+//! acked; the owner's DMs also become a `kind = user` input on the main lane through
+//! [`crate::lane::post_in_tx`] (12 §6: DMs still reach the main agent; the dispatcher wakes on the commit). After a reconnect, [`Backfiller`] lists each chat's history for the outage
 //! window because Feishu does not redeliver (log.md P3).
 //!
 //! Idempotent by construction: `messages UNIQUE(surface, msg_ref)` absorbs the same message arriving
@@ -22,11 +22,13 @@ use crate::feishu::event::{CardActionTrigger, EventHandler, EventHeader, FeishuE
 use crate::feishu::message::IncomingMessage;
 use crate::feishu::openapi::{BoxFut, MessageHistory};
 use crate::feishu::redact::Redactor;
+use crate::lane::{InputKind, InputPayload, LaneError, LaneEvent, ensure_main_lane, post_in_tx};
 use crate::store::{Store, StoreError, WriteTx, now_ms};
+use ut_protocol::api::types::{LaneId, Origin, OriginKind};
 
 pub const SURFACE: &str = "feishu";
 /// Main conversation lane (12 §6: DMs go to the main agent).
-pub const MAIN_LANE: &str = "console:main";
+pub const MAIN_LANE: &str = crate::lane::MAIN_LANE;
 /// Re-read this much before the drop: events in flight when the socket died may never have been acked.
 pub const DEFAULT_BACKFILL_SLACK: Duration = Duration::from_secs(30);
 /// Startup catch-up never reaches further back than this ※ (the 30-day re-read is the init job's).
@@ -40,18 +42,14 @@ pub enum IngestError {
     Store(#[from] StoreError),
     #[error(transparent)]
     Feishu(#[from] FeishuError),
+    #[error(transparent)]
+    Lane(#[from] LaneError),
 }
 
 impl From<rusqlite::Error> for IngestError {
     fn from(e: rusqlite::Error) -> Self {
         Self::Store(StoreError::Sqlite(e))
     }
-}
-
-/// Wakes a lane after its inbox got a new row. Hub-core's dispatcher implements this; inputs are
-/// already committed when it is called, so a lost wake only delays, never drops.
-pub trait LaneWake: Send + Sync {
-    fn wake(&self, lane: &str);
 }
 
 /// Card button clicks (`card.action.trigger`). The outbox / approval side implements this; the
@@ -110,36 +108,26 @@ pub struct Ingested {
 pub struct Ingest {
     store: Store,
     config: IngestConfig,
-    wake: Arc<dyn LaneWake>,
 }
 
 impl Ingest {
-    pub fn new(store: Store, config: IngestConfig, wake: Arc<dyn LaneWake>) -> Self {
+    pub fn new(store: Store, config: IngestConfig) -> Self {
         if config.owner_open_id.is_none() {
             warn!("feishu ingest has no owner open_id; DMs will not reach the main lane");
         }
-        Self {
-            store,
-            config,
-            wake,
-        }
+        Self { store, config }
     }
 
     pub fn store(&self) -> &Store {
         &self.store
     }
 
-    /// Stores `msg` (one transaction) and wakes the lane it was routed to.
+    /// Stores `msg` (one transaction, the lane input included; the dispatcher wakes on the commit).
     pub async fn ingest(&self, msg: IncomingMessage) -> Result<Ingested, IngestError> {
         let cfg = self.config.clone();
-        let out = self
-            .store
+        self.store
             .write(move |tx| store_message(tx, &cfg, &msg))
-            .await?;
-        if let Some(lane) = &out.lane {
-            self.wake.wake(lane);
-        }
-        Ok(out)
+            .await
     }
 }
 
@@ -246,21 +234,38 @@ fn store_message(
 
     let mut lane = None;
     if to_lane {
-        // Keyed on the message row, so ids stay in `_ref` columns and re-delivery cannot add a second input.
-        let n = tx
-            .prepare_cached(
-                "INSERT INTO inputs(lane, kind, source, source_msg_id, origin_kind, origin_label, payload_json, status, ts)
-                 VALUES (?1, 'feishu', 'feishu', ?2, 'owner', '飞书私聊', ?3, 'received', ?4)
-                 ON CONFLICT(source, source_msg_id) DO NOTHING",
-            )?
-            .execute(params![
-                cfg.main_lane,
-                format!("msg:{row}"),
-                json!({ "text": text, "message_row": row }).to_string(),
-                now,
-            ])?;
-        if n > 0 {
-            lane = Some(cfg.main_lane.clone());
+        // The main lane is created on demand so the message is never lost to a missing lane row.
+        if cfg.main_lane == MAIN_LANE {
+            ensure_main_lane(tx)?;
+        }
+        // The owner's own words: `kind = user` from the owner, whatever the channel (lane posting
+        // conventions). Keyed on the message row, so ids stay in `_ref` columns and re-delivery cannot
+        // add a second input.
+        let ev = LaneEvent {
+            lane: LaneId(cfg.main_lane.clone()),
+            kind: InputKind::User,
+            source: SURFACE.to_owned(),
+            source_msg_id: format!("msg:{row}"),
+            origin: Origin {
+                kind: OriginKind::Owner,
+                label: "飞书私聊".to_owned(),
+            },
+            device: None,
+            payload: InputPayload {
+                text: text.clone(),
+                data: json!({ "message_row": row }),
+                ..InputPayload::default()
+            },
+            not_before: None,
+        };
+        match post_in_tx(tx, &ev) {
+            Ok(p) if !p.duplicate => lane = Some(cfg.main_lane.clone()),
+            Ok(_) => {}
+            // A configured lane that does not exist must not fail storing the message itself.
+            Err(LaneError::UnknownLane(l)) => {
+                warn!(lane = %l.0, "owner DM not routed: lane does not exist");
+            }
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(Ingested {

@@ -1458,7 +1458,7 @@ fn owner_dm_event_json(event_id: &str, message_id: &str, text: &str, create_ms: 
 
 #[tokio::test]
 async fn ws_ingest_persists_before_ack_and_backfills_after_reconnect() {
-    use crate::feishu::ingest::tests::{FakeHistory, RecordingWake, history_item, open_store};
+    use crate::feishu::ingest::tests::{FakeHistory, history_item, open_store};
     use crate::store::{Store, StoreError};
 
     fn count(store: &Store, sql: &'static str) -> i64 {
@@ -1477,14 +1477,12 @@ async fn ws_ingest_persists_before_ack_and_backfills_after_reconnect() {
 
     let dir = tempfile::TempDir::new().unwrap();
     let store = open_store(&dir);
-    let wake = Arc::new(RecordingWake::default());
     let ingest = Arc::new(Ingest::new(
         store.clone(),
         IngestConfig {
             owner_open_id: Some(TEST_OPEN_ID.into()),
             ..IngestConfig::default()
         },
-        wake.clone(),
     ));
     let history = Arc::new(FakeHistory::default());
     let backfill = Arc::new(Backfiller::new(
@@ -1563,8 +1561,10 @@ async fn ws_ingest_persists_before_ack_and_backfills_after_reconnect() {
         serde_json::from_slice(ack.frame.payload.as_deref().unwrap()).unwrap();
     assert_eq!(payload.code, 200);
     assert_eq!(count(&store, "SELECT count(*) FROM messages"), 2);
-    assert_eq!(count(&store, "SELECT count(*) FROM inputs"), 2);
-    assert_eq!(wake.0.lock().unwrap().len(), 2);
+    assert_eq!(
+        count(&store, "SELECT count(*) FROM inputs WHERE kind = 'user'"),
+        2
+    );
     // Shown text has names, not ids.
     assert_eq!(
         count(

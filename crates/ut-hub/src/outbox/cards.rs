@@ -1,22 +1,31 @@
 //! Approval cards on Feishu (12 §6-7: with only Feishu on the phone, every send card can be approved there).
 //!
-//! - [`ApprovalCards::push_pending`] posts a card (bot → owner's DM) for each pending approval without one.
-//! - Clicks arrive as `card.action.trigger` → [`CardActionSink`] → [`Outbox::decide`]; the ack carries a
-//!   toast and the re-rendered card. Only a DB write sits on the ack path; sending happens in the sender
-//!   loop, kicked after the decision, so the 3-second ack holds.
-//! - After a reconnect, clicks made during the outage are gone (Feishu does not redeliver), so every still
-//!   pending card is posted again ([`RepushOnReconnect`]).
+//! - [`ApprovalCards::sync`] posts a card (bot → owner's DM) for each pending approval without one and
+//!   re-renders, in place, every card whose content changed since it was last pushed (decided, superseded
+//!   by an edit, sent, failed …). [`ApprovalCards::run`] calls it whenever the outbox signals a change.
+//! - The card shows exactly what will be sent: title with the looked-up target name, the reply context,
+//!   and the body verbatim (the outbox refuses bodies with bare internal ids instead of the card hiding
+//!   them). A body too long for a card is cut with「已截断，共 N 字」and that card has no approve button:
+//!   the owner approves after reading it all in a client.
+//! - Clicks arrive as `card.action.trigger` → [`CardActionSink`] → [`Outbox::decide`]; a click only counts
+//!   if it came from the card message we posted for that approval. The ack carries a toast and the
+//!   re-rendered card. Only a DB write sits on the ack path; sending happens in the sender loop, kicked
+//!   after the decision, so the 3-second ack holds.
+//! - After a reconnect, clicks made during the outage are gone (Feishu does not redeliver) but the cards
+//!   still work, so only cards that changed are updated ([`RepushOnReconnect`]): no flood of re-posts.
 //! - The card callback token is not stored (schema.md「密钥」): cards are updated through the message API.
 
+use std::collections::HashMap;
 use std::future::Future;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
-use tracing::{debug, warn};
+use tracing::warn;
 use ut_protocol::api::Decision;
 use ut_protocol::api::views::{ApprovalStatus, Identity};
 
@@ -24,7 +33,6 @@ use crate::feishu::FeishuError;
 use crate::feishu::client::{ReconnectBackfillHook, ReconnectContext};
 use crate::feishu::event::{CardActionTrigger, EventHeader};
 use crate::feishu::ingest::CardActionSink;
-use crate::feishu::internal_id::replace_internal_ids;
 use crate::feishu::openapi::{ApiCallError, BoxFut, OpenApi};
 use crate::outbox::{Click, DecideOutcome, NotApplied, Outbox, OutboxError, Surface, parse_tag};
 
@@ -32,8 +40,10 @@ use crate::outbox::{Click, DecideOutcome, NotApplied, Outbox, OutboxError, Surfa
 pub const DEFAULT_ACK_BUDGET: Duration = Duration::from_millis(2_000);
 /// Marker in a button's `value` so other cards' clicks are not taken for approvals.
 const VALUE_TAG: &str = "ut_approval";
-/// Card text is a preview; the full body is on the desktop / in the card detail.
+/// Longest card body; longer ones are cut, marked, and lose the approve button.
 const CARD_BODY_MAX: usize = 3_000;
+/// Cards decided longer ago than this are left alone by [`ApprovalCards::sync`].
+const SYNC_WINDOW_MS: i64 = 3 * 24 * 3600 * 1000;
 
 /// Posts and updates interactive cards in the owner's DM.
 pub trait CardPoster: Send + Sync {
@@ -118,10 +128,21 @@ pub struct CardModel {
     pub card_msg_ref: Option<String>,
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
-    match s.char_indices().nth(max) {
-        Some((i, _)) => format!("{}…", &s[..i]),
-        None => s.to_owned(),
+impl CardModel {
+    /// The card cannot show the whole text, so it must not offer to approve it.
+    pub fn truncated(&self) -> bool {
+        self.detail.chars().count() > CARD_BODY_MAX
+    }
+
+    fn body(&self) -> String {
+        let n = self.detail.chars().count();
+        match self.detail.char_indices().nth(CARD_BODY_MAX) {
+            Some((i, _)) => format!(
+                "{}\n\n……（已截断，共 {n} 字。飞书卡片放不下全文，请在客户端看完全文后批准）",
+                &self.detail[..i]
+            ),
+            None => self.detail.clone(),
+        }
     }
 }
 
@@ -151,10 +172,7 @@ pub fn load_card_model(
     let Some((id, status, v, title, detail, identity, ob_status, card)) = row else {
         return Ok(None);
     };
-    let mut names = conn.prepare_cached("SELECT display FROM names WHERE ref = ?1 LIMIT 1")?;
-    let mut resolve = |id: &str| names.query_row([id], |r| r.get::<_, String>(0)).ok();
-    let title = replace_internal_ids(&title, &mut resolve, "（未解析的对象）");
-    let detail = replace_internal_ids(&detail, &mut resolve, "（未解析的对象）");
+    // Shown as stored: the title's name was looked up at enqueue and the body is what will be sent.
     Ok(Some(CardModel {
         approval_id: id,
         status: parse_tag(&status).unwrap_or(ApprovalStatus::Voided),
@@ -173,7 +191,7 @@ fn status_line(m: &CardModel) -> String {
         "sent" => "已发出",
         "awaiting_auth" => "等授权恢复后自动补发",
         "failed" => "发送失败",
-        "unknown" => "不确定是否发出，请到目标处确认",
+        "unknown" => "可能已发出，请到目标处确认；确认没发出再在客户端重试",
         "expired" => "已过期未发",
         _ => "",
     });
@@ -201,8 +219,9 @@ pub fn render_card(m: &CardModel) -> Value {
         Some(Identity::Bot) => "以机器人名义",
         None => "",
     };
+    // Plain text, not markdown: what the card shows is what `--text` sends, character for character.
     let mut elements = vec![
-        json!({ "tag": "markdown", "content": truncate_chars(&m.detail, CARD_BODY_MAX) }),
+        json!({ "tag": "div", "text": { "tag": "plain_text", "content": m.body() } }),
         json!({ "tag": "note", "elements": [
             { "tag": "plain_text", "content": format!("{} · 第 {} 版 {}", status_line(m), m.draft_version, who) }
         ]}),
@@ -216,10 +235,15 @@ pub fn render_card(m: &CardModel) -> Value {
                 "value": { "ut": VALUE_TAG, "ap": m.approval_id, "v": m.draft_version, "d": decision },
             })
         };
-        elements.push(json!({
-            "tag": "action",
-            "actions": [button("批准并发出", "primary", "approve"), button("不发", "danger", "reject")],
-        }));
+        let actions = if m.truncated() {
+            vec![button("不发", "danger", "reject")]
+        } else {
+            vec![
+                button("批准并发出", "primary", "approve"),
+                button("不发", "danger", "reject"),
+            ]
+        };
+        elements.push(json!({ "tag": "action", "actions": actions }));
     }
     let template = match m.status {
         ApprovalStatus::Pending => "orange",
@@ -272,6 +296,15 @@ pub struct ApprovalCards {
     owner_open_id: Option<String>,
     kick: Option<Arc<Notify>>,
     pub ack_budget: Duration,
+    /// Hash of the card JSON last pushed per approval, so sync only touches cards that changed. Lost on
+    /// restart; the first sync then updates each card in the window once (in place, no new messages).
+    pushed: Mutex<HashMap<String, u64>>,
+}
+
+fn card_hash(card: &Value) -> u64 {
+    let mut h = DefaultHasher::new();
+    card.to_string().hash(&mut h);
+    h.finish()
 }
 
 impl ApprovalCards {
@@ -288,7 +321,20 @@ impl ApprovalCards {
             owner_open_id,
             kick,
             ack_budget: DEFAULT_ACK_BUDGET,
+            pushed: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn remember(&self, approval_id: &str, card: &Value) {
+        if let Ok(mut m) = self.pushed.lock() {
+            m.insert(approval_id.to_owned(), card_hash(card));
+        }
+    }
+
+    fn unchanged(&self, approval_id: &str, card: &Value) -> bool {
+        self.pushed
+            .lock()
+            .is_ok_and(|m| m.get(approval_id) == Some(&card_hash(card)))
     }
 
     async fn model(&self, approval_id: &str) -> Result<Option<CardModel>, OutboxError> {
@@ -299,27 +345,29 @@ impl ApprovalCards {
             .await
     }
 
-    async fn pending_ids(&self, with_card: bool) -> Result<Vec<String>, OutboxError> {
+    async fn ids(&self, sql: &'static str) -> Result<Vec<String>, OutboxError> {
+        let cut = crate::store::now_ms() - SYNC_WINDOW_MS;
         self.outbox
             .store()
             .read(move |c| {
-                let sql = if with_card {
-                    "SELECT id FROM approvals WHERE status = 'pending' AND card_msg_ref IS NOT NULL ORDER BY created_at"
+                let mut st = c.prepare(sql)?;
+                let ids = if sql.contains("?1") {
+                    st.query_map([cut], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()?
                 } else {
-                    "SELECT id FROM approvals WHERE status = 'pending' AND card_msg_ref IS NULL ORDER BY created_at"
+                    st.query_map([], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()?
                 };
-                let ids = c
-                    .prepare(sql)?
-                    .query_map([], |r| r.get(0))?
-                    .collect::<rusqlite::Result<Vec<String>>>()?;
                 Ok::<_, OutboxError>(ids)
             })
             .await
     }
 
     async fn post_and_store(&self, m: &CardModel) -> Result<bool, OutboxError> {
-        match self.poster.post(&render_card(m)).await {
-            Ok(msg_ref) => {
+        let card = render_card(m);
+        match self.poster.post(&card).await {
+            Ok(msg_ref) if !msg_ref.is_empty() => {
+                self.remember(&m.approval_id, &card);
                 let id = m.approval_id.clone();
                 self.outbox
                     .store()
@@ -333,6 +381,10 @@ impl ApprovalCards {
                     .await?;
                 Ok(true)
             }
+            Ok(_) => {
+                warn!("approval card posted without a message id; will retry on the next push");
+                Ok(false)
+            }
             Err(e) => {
                 warn!(error = %e, "approval card post failed; will retry on the next push");
                 Ok(false)
@@ -340,10 +392,13 @@ impl ApprovalCards {
         }
     }
 
-    /// Posts a card for each pending approval that has none yet. Returns how many were posted.
+    /// Posts a card for each pending send approval that has none yet. Returns how many were posted.
     pub async fn push_pending(&self) -> Result<usize, OutboxError> {
         let mut n = 0;
-        for id in self.pending_ids(false).await? {
+        for id in self
+            .ids("SELECT id FROM approvals WHERE status = 'pending' AND kind = 'send' AND card_msg_ref IS NULL ORDER BY created_at")
+            .await?
+        {
             if let Some(m) = self.model(&id).await?
                 && self.post_and_store(&m).await?
             {
@@ -353,33 +408,43 @@ impl ApprovalCards {
         Ok(n)
     }
 
-    /// After a reconnect: post every still-pending card again (clicks during the outage were lost), and
-    /// turn the old copy into a pointer to the new one.
-    pub async fn repush_pending(&self) -> Result<usize, OutboxError> {
-        let mut n = 0;
-        for id in self.pending_ids(true).await? {
-            let Some(m) = self.model(&id).await? else {
-                continue;
-            };
-            let old = m.card_msg_ref.clone();
-            if self.post_and_store(&m).await? {
-                n += 1;
-                if let Some(old) = old {
-                    let note = json!({
-                        "config": { "wide_screen_mode": true, "update_multi": true },
-                        "header": { "title": { "tag": "plain_text", "content": m.title }, "template": "grey" },
-                        "elements": [{ "tag": "markdown", "content": "连接中断过，这张卡已重新推送，请在新卡上操作。" }],
-                    });
-                    if let Err(e) = self.poster.update(&old, &note).await {
-                        debug!(error = %e, "old approval card not updated");
-                    }
-                }
+    /// Posts missing cards, then updates in place every recent card whose rendering changed since it was
+    /// last pushed (decided, superseded, sent …). Returns (posted, updated).
+    pub async fn sync(&self) -> Result<(usize, usize), OutboxError> {
+        let posted = self.push_pending().await?;
+        let mut updated = 0;
+        for id in self
+            .ids(
+                "SELECT a.id FROM approvals a LEFT JOIN outbox o ON o.id = a.outbox_id
+                 WHERE a.card_msg_ref IS NOT NULL
+                   AND (a.status = 'pending' OR a.decided_at >= ?1 OR o.updated_at >= ?1 OR a.created_at >= ?1)
+                 ORDER BY a.created_at",
+            )
+            .await?
+        {
+            if self.refresh(&id).await? {
+                updated += 1;
             }
         }
-        Ok(n)
+        Ok((posted, updated))
     }
 
-    /// Re-render one card in place (after a decision elsewhere, an edit, or a send result).
+    /// Keeps Feishu cards in step with the database: on every outbox signal, and at least every `tick`
+    /// (a signal sent before its transaction committed is caught by the next tick).
+    pub async fn run(self: Arc<Self>, tick: Duration) {
+        let signal = self.outbox.card_signal();
+        loop {
+            if let Err(e) = self.sync().await {
+                warn!(error = %e, "approval card sync failed");
+            }
+            tokio::select! {
+                () = signal.notified() => {}
+                () = tokio::time::sleep(tick) => {}
+            }
+        }
+    }
+
+    /// Re-render one card in place if it changed since it was last pushed. `true` = updated.
     pub async fn refresh(&self, approval_id: &str) -> Result<bool, OutboxError> {
         let Some(m) = self.model(approval_id).await? else {
             return Ok(false);
@@ -387,8 +452,15 @@ impl ApprovalCards {
         let Some(msg_ref) = m.card_msg_ref.clone() else {
             return Ok(false);
         };
-        match self.poster.update(&msg_ref, &render_card(&m)).await {
-            Ok(()) => Ok(true),
+        let card = render_card(&m);
+        if self.unchanged(approval_id, &card) {
+            return Ok(false);
+        }
+        match self.poster.update(&msg_ref, &card).await {
+            Ok(()) => {
+                self.remember(approval_id, &card);
+                Ok(true)
+            }
             Err(e) => {
                 warn!(error = %e, "approval card update failed");
                 Ok(false)
@@ -404,6 +476,25 @@ impl ApprovalCards {
         let Some(b) = parse_button(&action) else {
             return Ok(None);
         };
+        let Some(m) = self.model(&b.approval_id).await? else {
+            return Ok(Some(json!({ "toast": toast("error", "找不到这张卡") })));
+        };
+        // The click must come from the card message we posted for this approval: a button value copied
+        // into some other card (or an old copy) is not a decision on this one.
+        let from = action
+            .context
+            .as_ref()
+            .and_then(|c| c.open_message_id.as_deref());
+        if m.card_msg_ref.is_none() || from != m.card_msg_ref.as_deref() {
+            return Ok(Some(
+                json!({ "toast": toast("error", "这张卡不是这条审批的卡，没有生效") }),
+            ));
+        }
+        if b.approve && m.truncated() {
+            return Ok(Some(json!({
+                "toast": toast("warning", "正文太长，卡上没显示全；请在客户端看完全文后批准")
+            })));
+        }
         let operator = action.operator.open_id.clone().unwrap_or_default();
         let is_owner = self
             .owner_open_id
@@ -463,7 +554,9 @@ impl ApprovalCards {
         };
         let mut resp = json!({ "toast": t });
         if let Some(m) = self.model(&b.approval_id).await? {
-            resp["card"] = json!({ "type": "raw", "data": render_card(&m) });
+            let card = render_card(&m);
+            self.remember(&m.approval_id, &card);
+            resp["card"] = json!({ "type": "raw", "data": card });
         }
         Ok(Some(resp))
     }
@@ -486,7 +579,8 @@ impl CardActionSink for ApprovalCards {
     }
 }
 
-/// Reconnect hook: re-post pending cards (clicks during the outage never arrive).
+/// Reconnect hook: post missing cards and update changed ones (clicks during the outage never arrive, but
+/// the existing cards still work, so nothing unchanged is re-posted).
 pub struct RepushOnReconnect(pub Arc<ApprovalCards>);
 
 impl ReconnectBackfillHook for RepushOnReconnect {
@@ -496,7 +590,7 @@ impl ReconnectBackfillHook for RepushOnReconnect {
     ) -> Pin<Box<dyn Future<Output = Result<(), FeishuError>> + Send + '_>> {
         Box::pin(async move {
             self.0
-                .repush_pending()
+                .sync()
                 .await
                 .map(|_| ())
                 .map_err(|e| FeishuError::Handler(e.to_string()))

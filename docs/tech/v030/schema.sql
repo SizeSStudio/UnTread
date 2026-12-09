@@ -728,3 +728,29 @@ PRAGMA user_version = 2;
 CREATE INDEX inputs_received ON inputs(lane, id) WHERE status = 'received';
 ALTER TABLE timers ADD COLUMN failures INTEGER NOT NULL DEFAULT 0;  -- 连续投递失败次数；成功清零
 ALTER TABLE timers ADD COLUMN retry_at INTEGER;  -- 一次性定时失败后的下次重试；NULL = 按 due_at。last_result 另加 retrying
+
+-- @migration 3：发件箱守底线（#364 评审）。outbox 的第二条 CHECK 在 approved_hash 或 approval_id 为 NULL 时
+-- 比较结果是 NULL，CHECK 视为通过，拦不住「没批就进了 approved」。不改 CHECK（要重建表），加两个触发器，
+-- 并加严：必须有这一版上生效的 approve 点击。NULL 用 IS NULL 显式拦，不能写成 NOT (… = …)。
+-- content_hash 从这一版起用 policy::outbox_preimage_v2（多锁卡上显示的目标名，schema.md「外发」）。
+-- retries：手动重试次数，进 lane 事件的去重键，重试后再失败线程还能收到事件。
+PRAGMA user_version = 3;
+ALTER TABLE outbox ADD COLUMN retries INTEGER NOT NULL DEFAULT 0;
+CREATE TRIGGER outbox_lock_i BEFORE INSERT ON outbox
+WHEN NEW.confirm_required <> 0
+ AND NEW.status IN ('approved', 'sending', 'sent', 'failed', 'awaiting_auth', 'unknown')
+ AND (NEW.approval_id IS NULL OR NEW.approved_hash IS NULL
+      OR NEW.approved_hash <> NEW.content_hash
+      OR NOT EXISTS (SELECT 1 FROM approval_actions x
+                     WHERE x.approval_id = NEW.approval_id AND x.applied = 1
+                       AND x.action = 'approve' AND x.draft_version = NEW.draft_version))
+BEGIN SELECT RAISE(ABORT, 'outbox: confirmed row needs an applied approval with matching hash'); END;
+CREATE TRIGGER outbox_lock_u BEFORE UPDATE ON outbox
+WHEN NEW.confirm_required <> 0
+ AND NEW.status IN ('approved', 'sending', 'sent', 'failed', 'awaiting_auth', 'unknown')
+ AND (NEW.approval_id IS NULL OR NEW.approved_hash IS NULL
+      OR NEW.approved_hash <> NEW.content_hash
+      OR NOT EXISTS (SELECT 1 FROM approval_actions x
+                     WHERE x.approval_id = NEW.approval_id AND x.applied = 1
+                       AND x.action = 'approve' AND x.draft_version = NEW.draft_version))
+BEGIN SELECT RAISE(ABORT, 'outbox: confirmed row needs an applied approval with matching hash'); END;

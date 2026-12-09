@@ -346,9 +346,11 @@ fn version_one_database_gets_appended_migrations() {
 /// sha256 of each landed migration section (trailing whitespace trimmed, so appending the next marker
 /// after a blank line or not does not count as an edit). Landed sections never change: to alter the
 /// schema, append `-- @migration <n>` at the end of `schema.sql` and add its hash here.
-const FROZEN_SECTIONS: [&str; 2] = [
+const FROZEN_SECTIONS: [&str; 3] = [
     "6d1a88a9bcf011c1e48b65ab59eec6d479cb1763dd28962b527a4f6385d99049",
     "e24a91eb9be873c88232bb3a8533c73cffdff4d6e165b3e77791a1bc269ca3ad",
+    // 3: outbox lock triggers + outbox.retries (#364).
+    "1b02f877545d837260ee378161ff48e77068b8b4435311667efcff3c180ec8e3",
 ];
 
 fn section_hash(sql: &str) -> String {

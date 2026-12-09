@@ -2,7 +2,8 @@
 //!
 //! - The process gets a minimal environment (`PATH`, `HOME` = the CLI's own login dir, `LANG`): nothing from
 //!   the hub's environment (secrets) reaches it.
-//! - The message body goes over stdin, never argv (argv shows up in `ps`).
+//! - The message body goes over stdin, never argv (argv shows up in `ps`), as plain text (`--text`): with
+//!   `--markdown` the CLI would fetch image links found in the body.
 //! - Logs carry the subcommand and outcome only; stderr is redacted (tokens, ids, emails) and truncated.
 //! - Only the outbox calls the send methods, and only for a row whose approval lock matches (`sender`).
 
@@ -96,12 +97,17 @@ impl LarkCli {
             }
             Err(e) => return Err(LarkCliError::Spawn(self.redactor.redact(&e.to_string()))),
         };
-        if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            // A CLI that exits before reading stdin is reported by its exit status below.
-            let _ = pipe.write_all(input.as_bytes()).await;
-            drop(pipe);
-        }
-        let out = match tokio::time::timeout(self.cfg.timeout, child.wait_with_output()).await {
+        let pipe = child.stdin.take();
+        // Writing stdin is inside the timeout too: a CLI that never reads would otherwise hang us.
+        let io = async move {
+            if let (Some(input), Some(mut pipe)) = (stdin, pipe) {
+                // A CLI that exits before reading stdin is reported by its exit status below.
+                let _ = pipe.write_all(input.as_bytes()).await;
+                drop(pipe);
+            }
+            child.wait_with_output().await
+        };
+        let out = match tokio::time::timeout(self.cfg.timeout, io).await {
             Ok(Ok(o)) => o,
             Ok(Err(e)) => return Err(LarkCliError::Spawn(self.redactor.redact(&e.to_string()))),
             Err(_) => {
@@ -138,7 +144,7 @@ impl LarkCli {
         match self.run(&args, None).await {
             Ok(out) => parse_user_auth(&out, crate::store::now_ms()),
             Err(LarkCliError::Missing) => AuthState::NotReady(AuthProblem::CliMissing),
-            Err(LarkCliError::Failed { output, .. }) => match classify_auth(&output) {
+            Err(LarkCliError::Failed { code, output }) => match classify_failure(code, &output) {
                 Some(p) => AuthState::NotReady(p),
                 None => AuthState::NotReady(AuthProblem::Missing),
             },
@@ -210,7 +216,7 @@ impl LarkCli {
         args.extend([
             "--as",
             "user",
-            "--markdown",
+            "--text",
             "-",
             "--idempotency-key",
             msg.idem_key.as_str(),
@@ -220,45 +226,38 @@ impl LarkCli {
     }
 }
 
-/// Error text → "re-authorize" problem (codes from the Feishu OpenAPI; 230027 is the IM "user not
-/// authorized" seen in S14).
+/// Feishu error codes that mean "re-authorize" (exact codes only: a word like "scope" or "unauthorized"
+/// in some other message must not park a send). 230027 is the IM "user not authorized" seen in S14.
+const SCOPE_CODES: &[i64] = &[99_991_672, 99_991_679];
+const EXPIRED_CODES: &[i64] = &[99_991_677];
+const MISSING_CODES: &[i64] = &[230_027, 99_991_663, 99_991_668];
+
+/// Error text → "re-authorize" problem, by the numeric codes in it.
 pub fn classify_auth(err: &str) -> Option<AuthProblem> {
-    let e = err.to_ascii_lowercase();
-    let has = |needles: &[&str]| needles.iter().any(|n| e.contains(n));
-    if has(&["not installed", "command not found"]) {
+    let codes: Vec<i64> = err
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|t| !t.is_empty())
+        .filter_map(|t| t.parse().ok())
+        .collect();
+    let any = |set: &[i64]| codes.iter().any(|c| set.contains(c));
+    if any(SCOPE_CODES) {
+        Some(AuthProblem::ScopeMissing)
+    } else if any(EXPIRED_CODES) {
+        Some(AuthProblem::Expired)
+    } else if any(MISSING_CODES) {
+        Some(AuthProblem::Missing)
+    } else {
+        None
+    }
+}
+
+/// [`classify_auth`] plus the shell's "command not found" exit status (a wrapper script whose target
+/// is gone).
+fn classify_failure(code: Option<i32>, output: &str) -> Option<AuthProblem> {
+    if code == Some(127) {
         return Some(AuthProblem::CliMissing);
     }
-    if has(&[
-        "99991672",
-        "99991679",
-        "scope",
-        "lack of permission",
-        "insufficient",
-    ]) {
-        return Some(AuthProblem::ScopeMissing);
-    }
-    if has(&[
-        "99991677",
-        "token expired",
-        "expired token",
-        "refresh token",
-    ]) {
-        return Some(AuthProblem::Expired);
-    }
-    if has(&[
-        "230027",
-        "99991663",
-        "99991668",
-        "user_unauthorized",
-        "unauthorized",
-        "unauthorised",
-        "not logged in",
-        "auth login",
-        "no user",
-    ]) {
-        return Some(AuthProblem::Missing);
-    }
-    None
+    classify_auth(output)
 }
 
 /// Failure text that means the request never left the machine.
@@ -374,7 +373,10 @@ impl Transport for LarkCli {
                             None => SendError::Permanent(truncate(&text, STDERR_KEEP)),
                         });
                     }
-                    Ok(message_id_of(&v).unwrap_or_default())
+                    // Exit 0 without a message id: maybe sent, maybe not. Never call it sent.
+                    message_id_of(&v).filter(|m| !m.is_empty()).ok_or_else(|| {
+                        SendError::Unknown("lark-cli answered without a message id".into())
+                    })
                 }
                 Err(LarkCliError::Missing) => Err(SendError::Auth {
                     problem: AuthProblem::CliMissing,
@@ -384,14 +386,16 @@ impl Transport for LarkCli {
                 // Killed mid-flight: the message may be out. The idempotency key would absorb a resend for a
                 // while, but the rule is simpler: never resend on doubt.
                 Err(LarkCliError::Timeout) => Err(SendError::Unknown("lark-cli timed out".into())),
-                Err(LarkCliError::Failed { output, .. }) => Err(match classify_auth(&output) {
-                    Some(problem) => SendError::Auth {
-                        problem,
-                        detail: output,
-                    },
-                    None if looks_unsent(&output) => SendError::Transient(output),
-                    None => SendError::Permanent(output),
-                }),
+                Err(LarkCliError::Failed { code, output }) => {
+                    Err(match classify_failure(code, &output) {
+                        Some(problem) => SendError::Auth {
+                            problem,
+                            detail: output,
+                        },
+                        None if looks_unsent(&output) => SendError::Transient(output),
+                        None => SendError::Permanent(output),
+                    })
+                }
             }
         })
     }
@@ -460,5 +464,12 @@ mod tests {
             Some(AuthProblem::ScopeMissing)
         );
         assert_eq!(classify_auth("chat not found"), None);
+        // Words alone do not count; only the exact codes do.
+        assert_eq!(classify_auth("insufficient scope, unauthorized"), None);
+        assert_eq!(classify_auth("code=2300271"), None);
+        assert_eq!(
+            classify_failure(Some(127), "sh: lark-cli: not found"),
+            Some(AuthProblem::CliMissing)
+        );
     }
 }

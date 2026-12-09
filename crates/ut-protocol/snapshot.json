@@ -4728,7 +4728,7 @@
       ]
     },
     "OutboxView": {
-      "description": "一条外发。`OutboxEdit` 在同一行原地升版：`draft_version` 加一、重算 `content_hash`、\n清掉预检；已批的回到 `queued_unsent`，绑定的审批卡也原地升版（同一张卡，不另开），旧版本上的点击不生效。",
+      "description": "一条外发。`OutboxEdit` 在同一行原地升版：`draft_version` 加一、重算 `content_hash`、\n清掉预检和 `send_by`；已批的回到 `queued_unsent`。审批卡换一张新卡（新的 approval id，不带旧卡的过期时间），\n旧卡标 `superseded`，旧卡上的点击不生效：一个 approval id 只对应一版文本。",
       "properties": {
         "approval_id": {
           "anyOf": [

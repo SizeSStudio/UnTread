@@ -40,7 +40,7 @@ pub use fragment::{
 };
 pub use ingest::{
     BackfillReport, Backfiller, CardActionSink, FeishuInbound, Ingest, IngestConfig, IngestError,
-    Ingested, LaneWake, MAIN_LANE, NoopCardSink,
+    Ingested, MAIN_LANE, NoopCardSink,
 };
 pub use message::{IncomingMessage, Mention};
 pub use openapi::{ApiCallError, ChatInfo, MessageHistory, OpenApi, Page};

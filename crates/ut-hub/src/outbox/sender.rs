@@ -1,15 +1,22 @@
 //! The only code that sends. Each pass:
 //!
 //! 1. claims due rows in one transaction (`approved`, or `queued_unsent` without confirm) by moving them
-//!    to `sending` — and only if `approved_hash = content_hash` still holds for confirmed rows;
+//!    to `sending` — and only if `approved_hash = content_hash` still holds for confirmed rows (migration
+//!    3's triggers also insist on an applied approve for the current version);
 //! 2. recomputes the hash from the claimed snapshot and refuses to send on mismatch (belt and braces);
-//! 3. hands each to the [`Transport`] outside any transaction, then records the result.
+//! 3. hands each to the [`Transport`] outside any transaction, then records the result. A failed record
+//!    does not stop the batch: the rest are still sent and recorded.
 //!
-//! Auth failures park the row in `awaiting_auth` (not an attempt). The pass then asks the transport to
-//! renew; if that works the parked rows go straight back to `approved` and are sent in the same pass, still
-//! with their original lock and idempotency key (12 §3.3, S14). Rows found in `sending` at startup are
+//! Auth failures park the row in `awaiting_auth` (not an attempt). Only a problem renewing can fix
+//! (expired login, the IM "not authorized" code) is renewed automatically, and a row is renewed-and-resent
+//! at most once per pass; a missing scope or a missing CLI waits for the owner ([`Sender::auth_restored`]).
+//! After `max_auth_waits` consecutive refusals the row is `failed`. Rows found in `sending` at startup are
 //! marked `unknown`: the process died mid-send and we never resend on doubt.
+//!
+//! Lane events carry a class code and a fixed hint; the channel's own error text goes to the log only
+//! (it is not for the agent's context).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,8 +26,11 @@ use tokio::sync::Notify;
 use tracing::{info, warn};
 use ut_protocol::api::views::{Identity, OutboxStatus};
 
+use crate::lane::InputKind;
 use crate::outbox::transport::{AuthState, OutboundMessage, SendError, Transport};
-use crate::outbox::{Outbox, OutboxError, content_hash, lane_event, parse_tag, tag};
+use crate::outbox::{
+    Outbox, OutboxError, channel_idem_key, content_hash, lane_event, parse_tag, status_text, tag,
+};
 use crate::store::{WriteTx, now_ms};
 
 #[derive(Debug, Clone)]
@@ -30,8 +40,11 @@ pub struct SenderConfig {
     /// First retry delay; doubles per attempt ※.
     pub backoff: Duration,
     pub max_backoff: Duration,
-    /// How often a row waiting on auth re-checks by itself ※ (the owner saying "authorized" checks at once).
+    /// How often a row waiting on a renewable auth problem re-checks by itself ※ (the owner saying
+    /// "authorized" checks at once).
     pub auth_recheck: Duration,
+    /// Consecutive auth refusals before the row is `failed` instead of waiting again ※.
+    pub max_auth_waits: u32,
     /// Rows claimed per pass.
     pub batch: usize,
 }
@@ -43,6 +56,7 @@ impl Default for SenderConfig {
             backoff: Duration::from_secs(30),
             max_backoff: Duration::from_secs(30 * 60),
             auth_recheck: Duration::from_secs(10 * 60),
+            max_auth_waits: 5,
             batch: 20,
         }
     }
@@ -58,6 +72,8 @@ pub struct PassReport {
     pub unknown: usize,
     pub expired: usize,
     pub resumed_after_auth: usize,
+    /// Results that could not be written (the row stays `sending` → `unknown` after a restart).
+    pub record_errors: usize,
 }
 
 pub struct Sender {
@@ -77,11 +93,34 @@ struct Claimed {
     content_hash: String,
     confirm_required: bool,
     attempts: u32,
+    auth_waits: u32,
+    draft_version: u32,
+    retries: u32,
+}
+
+impl Claimed {
+    /// Event key prefix: version and manual-retry count, so a retried or edited row reports again.
+    fn key(&self, what: &str) -> String {
+        format!(
+            "{}:v{}:r{}:{what}",
+            self.msg.outbox_id, self.draft_version, self.retries
+        )
+    }
 }
 
 enum Outcome {
     Sent(String),
     Failed(SendError),
+}
+
+/// Which rows a resume may touch.
+enum Resume<'a> {
+    /// Periodic re-check: only problems a renew can fix.
+    Renewable,
+    /// The owner says auth is back: everything parked for that identity.
+    All,
+    /// These rows, after this pass's renew.
+    Rows(&'a [String]),
 }
 
 impl Sender {
@@ -118,53 +157,59 @@ impl Sender {
 
     /// Rows left in `sending` by a crash → `unknown` (never resent automatically), with an event each.
     pub async fn recover_after_restart(&self) -> Result<usize, OutboxError> {
-        let (n, lanes) = self
+        let n = self
             .outbox
             .store()
             .write(|tx| {
-                let rows: Vec<(String, String, String)> = tx
-                    .prepare("SELECT id, origin_lane, target_display FROM outbox WHERE status = 'sending'")?
-                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                let rows: Vec<(String, String, String, u32, u32)> = tx
+                    .prepare(
+                        "SELECT id, origin_lane, target_display, draft_version, retries FROM outbox
+                         WHERE status = 'sending'",
+                    )?
+                    .query_map([], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })?
                     .collect::<rusqlite::Result<_>>()?;
-                let mut lanes = vec![];
-                for (id, lane, target) in &rows {
+                for (id, lane, target, v, retries) in &rows {
                     tx.execute(
                         "UPDATE outbox SET status = 'unknown', error_json = ?2, updated_at = ?3 WHERE id = ?1",
                         params![
                             id,
-                            json!({ "reason": "主重启时这条正在发送，不确定是否已发出；请到目标处确认，需要时手动重试" })
+                            json!({ "reason": "restart_mid_send", "hint": "主重启时这条正在发送，可能已发出；请到目标处确认，确认没发出再手动重试" })
                                 .to_string(),
                             tx.now()
                         ],
                     )?;
-                    if lane_event(
+                    lane_event(
                         tx,
                         lane,
-                        &format!("{id}:unknown:restart"),
-                        &json!({ "outbox_id": id, "status": "unknown", "target": target }),
-                    )? {
-                        lanes.push(lane.clone());
-                    }
+                        &format!("{id}:v{v}:r{retries}:unknown:restart"),
+                        InputKind::Outbox,
+                        status_text(OutboxStatus::Unknown, target),
+                        json!({ "outbox_id": id, "status": "unknown", "target": target, "reason": "restart_mid_send" }),
+                    )?;
                 }
-                Ok::<_, OutboxError>((rows.len(), lanes))
+                Ok::<_, OutboxError>(rows.len())
             })
             .await?;
-        self.outbox.wake_all(&lanes);
+        if n > 0 {
+            self.outbox.cards_changed();
+        }
         Ok(n)
     }
 
-    /// The owner says auth is back (or a probe saw it): check, and if usable, resend parked rows now.
+    /// The owner says auth is back (or re-installed the CLI): check, and if usable, resend parked rows now.
     pub async fn auth_restored(&self, identity: Identity) -> Result<PassReport, OutboxError> {
         if self.transport.renew(identity).await != AuthState::Ready {
             return Ok(PassReport::default());
         }
-        let resumed = self.resume_parked(identity).await?;
+        let resumed = self.resume_parked(identity, Resume::All).await?.len();
         let mut report = self.pass().await?;
         report.resumed_after_auth += resumed;
         Ok(report)
     }
 
-    /// One pass: expire, re-check parked rows that are due, claim, send, renew-and-resend on auth failure.
+    /// One pass: expire, re-check parked rows that are due, claim, send, renew-and-resend once on auth failure.
     pub async fn pass(&self) -> Result<PassReport, OutboxError> {
         let _guard = self.pass.lock().await;
         let mut report = PassReport {
@@ -172,25 +217,30 @@ impl Sender {
             ..PassReport::default()
         };
 
-        // Parked rows whose re-check time came: try renewing before claiming.
+        // Rows renewed-and-resent in this pass: at most once each.
+        let mut renewed: HashSet<String> = HashSet::new();
+        // Parked rows whose re-check time came (renewable problems only): renew before claiming.
         for identity in self.parked_due().await? {
             if self.transport.renew(identity).await == AuthState::Ready {
-                report.resumed_after_auth += self.resume_parked(identity).await?;
+                let ids = self.resume_parked(identity, Resume::Renewable).await?;
+                report.resumed_after_auth += ids.len();
+                renewed.extend(ids);
             }
         }
 
-        // At most two rounds: the second only re-sends what a successful renew just un-parked.
+        let mut claimed = self.claim(None).await?;
+        // At most two rounds: the second only re-sends the rows this pass's renew just un-parked.
         for _round in 0..2 {
-            let claimed = self.claim().await?;
             if claimed.is_empty() {
                 break;
             }
-            let mut auth_hit: Vec<Identity> = Vec::new();
+            let mut auth_hit: Vec<(Identity, String)> = Vec::new();
             for c in claimed {
                 let outcome = if content_hash(
                     c.msg.identity,
                     c.msg.channel,
                     &c.msg.target_ref,
+                    &c.target_display,
                     &c.msg.meta,
                     &c.msg.body,
                 ) != c.content_hash
@@ -205,23 +255,45 @@ impl Sender {
                         Err(e) => Outcome::Failed(e),
                     }
                 };
-                if let Outcome::Failed(SendError::Auth { .. }) = &outcome
-                    && !auth_hit.contains(&c.msg.identity)
+                if let Outcome::Failed(SendError::Auth { problem, .. }) = &outcome
+                    && problem.renewable()
+                    && !renewed.contains(&c.msg.outbox_id)
                 {
-                    auth_hit.push(c.msg.identity);
+                    auth_hit.push((c.msg.identity, c.msg.outbox_id.clone()));
                 }
-                self.record(c, outcome, &mut report).await?;
-            }
-            let mut resumed = 0;
-            for identity in auth_hit {
-                if self.transport.renew(identity).await == AuthState::Ready {
-                    resumed += self.resume_parked(identity).await?;
+                let id = c.msg.outbox_id.clone();
+                if let Err(e) = self.record(c, outcome, &mut report).await {
+                    // Keep going: the rest of the batch is already claimed and must be sent and recorded.
+                    warn!(outbox = %id, error = %e, "outbox result not recorded; row stays sending");
+                    report.record_errors += 1;
+                    auth_hit.retain(|(_, r)| r != &id);
                 }
             }
-            report.resumed_after_auth += resumed;
-            if resumed == 0 {
+            let mut retry_rows: Vec<String> = Vec::new();
+            let mut identities: Vec<Identity> = Vec::new();
+            for (i, _) in &auth_hit {
+                if !identities.contains(i) {
+                    identities.push(*i);
+                }
+            }
+            for identity in identities {
+                if self.transport.renew(identity).await != AuthState::Ready {
+                    continue;
+                }
+                let rows: Vec<String> = auth_hit
+                    .iter()
+                    .filter(|(i, _)| *i == identity)
+                    .map(|(_, r)| r.clone())
+                    .collect();
+                let ids = self.resume_parked(identity, Resume::Rows(&rows)).await?;
+                report.resumed_after_auth += ids.len();
+                renewed.extend(ids.iter().cloned());
+                retry_rows.extend(ids);
+            }
+            if retry_rows.is_empty() {
                 break;
             }
+            claimed = self.claim(Some(retry_rows)).await?;
         }
         if report != PassReport::default() {
             info!(?report, "outbox pass");
@@ -230,20 +302,21 @@ impl Sender {
     }
 
     async fn expire_due(&self) -> Result<usize, OutboxError> {
-        let (n, lanes) = self
+        let n = self
             .outbox
             .store()
             .write(|tx| {
-                let rows: Vec<(String, String, String)> = tx
+                let rows: Vec<(String, String, String, u32, u32)> = tx
                     .prepare(
-                        "SELECT id, origin_lane, target_display FROM outbox
+                        "SELECT id, origin_lane, target_display, draft_version, retries FROM outbox
                          WHERE send_by IS NOT NULL AND send_by <= ?1
                            AND status IN ('queued_unsent', 'approved', 'awaiting_auth')",
                     )?
-                    .query_map([tx.now()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .query_map([tx.now()], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })?
                     .collect::<rusqlite::Result<_>>()?;
-                let mut lanes = vec![];
-                for (id, lane, target) in &rows {
+                for (id, lane, target, v, retries) in &rows {
                     tx.execute(
                         "UPDATE outbox SET status = 'expired', updated_at = ?2 WHERE id = ?1",
                         params![id, tx.now()],
@@ -252,19 +325,21 @@ impl Sender {
                         "UPDATE approvals SET status = 'expired' WHERE outbox_id = ?1 AND status = 'pending'",
                         [id],
                     )?;
-                    if lane_event(
+                    lane_event(
                         tx,
                         lane,
-                        &format!("{id}:expired"),
-                        &json!({ "outbox_id": id, "status": "expired", "target": target }),
-                    )? {
-                        lanes.push(lane.clone());
-                    }
+                        &format!("{id}:v{v}:r{retries}:expired"),
+                        InputKind::Outbox,
+                        status_text(OutboxStatus::Expired, target),
+                        json!({ "outbox_id": id, "status": "expired", "target": target }),
+                    )?;
                 }
-                Ok::<_, OutboxError>((rows.len(), lanes))
+                Ok::<_, OutboxError>(rows.len())
             })
             .await?;
-        self.outbox.wake_all(&lanes);
+        if n > 0 {
+            self.outbox.cards_changed();
+        }
         Ok(n)
     }
 
@@ -276,7 +351,8 @@ impl Sender {
                 let ids: Vec<String> = c
                     .prepare(
                         "SELECT DISTINCT identity FROM outbox
-                         WHERE status = 'awaiting_auth' AND (next_try_at IS NULL OR next_try_at <= ?1)",
+                         WHERE status = 'awaiting_auth' AND next_try_at IS NOT NULL AND next_try_at <= ?1
+                           AND json_extract(error_json, '$.renewable') = 1",
                     )?
                     .query_map([now], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
@@ -285,28 +361,49 @@ impl Sender {
             .await
     }
 
-    /// `awaiting_auth` → back in the queue with lock and key untouched.
-    async fn resume_parked(&self, identity: Identity) -> Result<usize, OutboxError> {
+    /// `awaiting_auth` → back in the queue with lock and key untouched. Returns the rows it moved.
+    async fn resume_parked(
+        &self,
+        identity: Identity,
+        which: Resume<'_>,
+    ) -> Result<Vec<String>, OutboxError> {
         let ident = tag(&identity);
+        let (filter, rows): (&str, Option<Vec<String>>) = match which {
+            Resume::All => ("1", None),
+            Resume::Renewable => ("json_extract(error_json, '$.renewable') = 1", None),
+            Resume::Rows(r) => ("id IN (SELECT value FROM json_each(?3))", Some(r.to_vec())),
+        };
+        let sql = format!(
+            "UPDATE outbox SET status = CASE WHEN confirm_required = 1 THEN 'approved' ELSE 'queued_unsent' END,
+                    next_try_at = NULL, updated_at = ?2
+             WHERE status = 'awaiting_auth' AND identity = ?1 AND {filter}
+             RETURNING id"
+        );
         self.outbox
             .store()
             .write(move |tx| {
-                let n = tx.execute(
-                    "UPDATE outbox SET status = CASE WHEN confirm_required = 1 THEN 'approved' ELSE 'queued_unsent' END,
-                            next_try_at = NULL, updated_at = ?2
-                     WHERE status = 'awaiting_auth' AND identity = ?1",
-                    params![ident, tx.now()],
-                )?;
-                Ok::<_, OutboxError>(n)
+                let mut st = tx.prepare(&sql)?;
+                let ids = match &rows {
+                    None => st
+                        .query_map(params![ident, tx.now()], |r| r.get(0))?
+                        .collect::<rusqlite::Result<Vec<String>>>()?,
+                    Some(rows) => st
+                        .query_map(
+                            params![ident, tx.now(), serde_json::to_string(rows)?],
+                            |r| r.get(0),
+                        )?
+                        .collect::<rusqlite::Result<Vec<String>>>()?,
+                };
+                Ok::<_, OutboxError>(ids)
             })
             .await
     }
 
-    async fn claim(&self) -> Result<Vec<Claimed>, OutboxError> {
+    async fn claim(&self, only: Option<Vec<String>>) -> Result<Vec<Claimed>, OutboxError> {
         let batch = self.cfg.batch as i64;
         self.outbox
             .store()
-            .write(move |tx| claim_in_tx(tx, batch))
+            .write(move |tx| claim_in_tx(tx, batch, only.as_deref()))
             .await
     }
 
@@ -317,23 +414,30 @@ impl Sender {
         report: &mut PassReport,
     ) -> Result<(), OutboxError> {
         let cfg = self.cfg.clone();
-        let (status, lane) = match &outcome {
-            Outcome::Sent(_) => (OutboxStatus::Sent, true),
-            Outcome::Failed(SendError::Auth { .. }) => (OutboxStatus::AwaitingAuth, true),
-            Outcome::Failed(SendError::Transient(_)) if c.attempts + 1 < cfg.max_attempts => {
-                // Stays in the queue; not worth an event per retry.
-                (
-                    if c.confirm_required {
-                        OutboxStatus::Approved
-                    } else {
-                        OutboxStatus::QueuedUnsent
-                    },
-                    false,
-                )
+        let status = match &outcome {
+            Outcome::Sent(_) => OutboxStatus::Sent,
+            Outcome::Failed(SendError::Auth { .. }) if c.auth_waits + 1 >= cfg.max_auth_waits => {
+                OutboxStatus::Failed
             }
-            Outcome::Failed(SendError::Unknown(_)) => (OutboxStatus::Unknown, true),
-            Outcome::Failed(_) => (OutboxStatus::Failed, true),
+            Outcome::Failed(SendError::Auth { .. }) => OutboxStatus::AwaitingAuth,
+            Outcome::Failed(SendError::Transient(_)) if c.attempts + 1 < cfg.max_attempts => {
+                if c.confirm_required {
+                    OutboxStatus::Approved
+                } else {
+                    OutboxStatus::QueuedUnsent
+                }
+            }
+            Outcome::Failed(SendError::Unknown(_)) => OutboxStatus::Unknown,
+            Outcome::Failed(_) => OutboxStatus::Failed,
         };
+        if let Outcome::Failed(e) = &outcome {
+            // The channel's words stay here (already redacted); events get a class code only.
+            warn!(outbox = %c.msg.outbox_id, class = e.class(), detail = %e, "outbox send failed");
+        }
+        self.outbox
+            .store()
+            .write(move |tx| record_in_tx(tx, &c, &outcome, status, &cfg))
+            .await?;
         match status {
             OutboxStatus::Sent => report.sent += 1,
             OutboxStatus::AwaitingAuth => report.awaiting_auth += 1,
@@ -341,17 +445,18 @@ impl Sender {
             OutboxStatus::Failed => report.failed += 1,
             _ => report.retry_later += 1,
         }
-        let woke = self
-            .outbox
-            .store()
-            .write(move |tx| record_in_tx(tx, &c, &outcome, status, lane, &cfg))
-            .await?;
-        self.outbox.wake_all(&woke);
+        if !matches!(status, OutboxStatus::Approved | OutboxStatus::QueuedUnsent) {
+            self.outbox.cards_changed();
+        }
         Ok(())
     }
 }
 
-fn claim_in_tx(tx: &WriteTx<'_>, batch: i64) -> Result<Vec<Claimed>, OutboxError> {
+fn claim_in_tx(
+    tx: &WriteTx<'_>,
+    batch: i64,
+    only: Option<&[String]>,
+) -> Result<Vec<Claimed>, OutboxError> {
     struct Row {
         id: String,
         identity: String,
@@ -365,17 +470,22 @@ fn claim_in_tx(tx: &WriteTx<'_>, batch: i64) -> Result<Vec<Claimed>, OutboxError
         confirm: bool,
         attempts: u32,
         hash: String,
+        auth_waits: u32,
+        version: u32,
+        retries: u32,
     }
+    let only_json = only.map(serde_json::to_string).transpose()?;
     let rows: Vec<Row> = tx
         .prepare(
             "SELECT id, identity, channel, target_ref, meta_json, body, idem_key, origin_lane, target_display,
-                    confirm_required, attempts, content_hash
+                    confirm_required, attempts, content_hash, auth_waits, draft_version, retries
              FROM outbox
              WHERE (status = 'approved' OR (status = 'queued_unsent' AND confirm_required = 0))
                AND (next_try_at IS NULL OR next_try_at <= ?1)
+               AND (?3 IS NULL OR id IN (SELECT value FROM json_each(?3)))
              ORDER BY updated_at LIMIT ?2",
         )?
-        .query_map(params![tx.now(), batch], |r| {
+        .query_map(params![tx.now(), batch, only_json], |r| {
             Ok(Row {
                 id: r.get(0)?,
                 identity: r.get(1)?,
@@ -389,6 +499,9 @@ fn claim_in_tx(tx: &WriteTx<'_>, batch: i64) -> Result<Vec<Claimed>, OutboxError
                 confirm: r.get(9)?,
                 attempts: r.get(10)?,
                 hash: r.get(11)?,
+                auth_waits: r.get(12)?,
+                version: r.get(13)?,
+                retries: r.get(14)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -417,13 +530,16 @@ fn claim_in_tx(tx: &WriteTx<'_>, batch: i64) -> Result<Vec<Claimed>, OutboxError
                 target_ref: row.target_ref,
                 meta: serde_json::from_str(&row.meta)?,
                 body: row.body,
-                idem_key: row.idem,
+                idem_key: channel_idem_key(&row.idem),
             },
             origin_lane: row.lane,
             target_display: row.display,
             content_hash: row.hash,
             confirm_required: row.confirm,
             attempts: row.attempts,
+            auth_waits: row.auth_waits,
+            draft_version: row.version,
+            retries: row.retries,
         });
     }
     Ok(out)
@@ -440,61 +556,82 @@ fn record_in_tx(
     c: &Claimed,
     outcome: &Outcome,
     status: OutboxStatus,
-    emit: bool,
     cfg: &SenderConfig,
-) -> Result<Vec<String>, OutboxError> {
+) -> Result<(), OutboxError> {
     let id = &c.msg.outbox_id;
     let now = tx.now();
-    let mut payload =
-        json!({ "outbox_id": id, "status": tag(&status), "target": c.target_display });
+    let mut data = json!({ "outbox_id": id, "status": tag(&status), "target": c.target_display });
     let key = match outcome {
         Outcome::Sent(sent_ref) => {
             tx.execute(
                 "UPDATE outbox SET status = 'sent', sent_ref = ?2, sent_at = ?3, error_json = NULL, next_try_at = NULL,
-                        updated_at = ?3
+                        auth_waits = 0, updated_at = ?3
                  WHERE id = ?1 AND status = 'sending'",
                 params![id, sent_ref, now],
             )?;
-            format!("{id}:sent")
+            Some(c.key("sent"))
         }
         Outcome::Failed(SendError::Auth { problem, .. }) => {
-            let reason = format!("awaiting_auth:{}", problem.code());
+            let waits = c.auth_waits + 1;
+            let renewable = problem.renewable();
+            let (reason, hint) = if status == OutboxStatus::Failed {
+                (
+                    format!("auth_waits_exhausted:{}", problem.code()),
+                    "授权多次未恢复，已停止补发；恢复授权后可在客户端手动重试",
+                )
+            } else {
+                (format!("awaiting_auth:{}", problem.code()), problem.hint())
+            };
+            // Only a renewable problem re-checks by itself; the rest wait for the owner.
+            let next = (status == OutboxStatus::AwaitingAuth && renewable)
+                .then(|| now + cfg.auth_recheck.as_millis() as i64);
             tx.execute(
-                "UPDATE outbox SET status = 'awaiting_auth', auth_waits = auth_waits + 1, next_try_at = ?2,
-                        error_json = ?3, updated_at = ?4
+                "UPDATE outbox SET status = ?2, auth_waits = ?3, next_try_at = ?4, error_json = ?5, updated_at = ?6
                  WHERE id = ?1 AND status = 'sending'",
                 params![
                     id,
-                    now + cfg.auth_recheck.as_millis() as i64,
-                    json!({ "reason": reason, "action_hint": "settings:connectors", "hint": problem.hint() })
+                    tag(&status),
+                    waits,
+                    next,
+                    json!({ "reason": reason, "renewable": renewable, "action_hint": "settings:connectors", "hint": hint })
                         .to_string(),
                     now
                 ],
             )?;
-            payload["reason"] = json!(reason);
-            payload["hint"] = json!(problem.hint());
-            let waits: i64 =
-                tx.query_row("SELECT auth_waits FROM outbox WHERE id = ?1", [id], |r| {
-                    r.get(0)
-                })?;
-            format!("{id}:awaiting_auth:{waits}")
+            data["reason"] = json!(reason);
+            data["hint"] = json!(hint);
+            Some(c.key(&format!("{}:{waits}", tag(&status))))
         }
         Outcome::Failed(e) => {
-            let next = matches!(status, OutboxStatus::Approved | OutboxStatus::QueuedUnsent)
-                .then(|| now + backoff_ms(cfg, c.attempts));
+            let retrying = matches!(status, OutboxStatus::Approved | OutboxStatus::QueuedUnsent);
+            let next = retrying.then(|| now + backoff_ms(cfg, c.attempts));
             tx.execute(
                 "UPDATE outbox SET status = ?2, attempts = attempts + 1, next_try_at = ?3, error_json = ?4,
                         updated_at = ?5
                  WHERE id = ?1 AND status = 'sending'",
-                params![id, tag(&status), next, json!({ "reason": e.to_string() }).to_string(), now],
+                params![
+                    id,
+                    tag(&status),
+                    next,
+                    json!({ "reason": e.class(), "hint": e.hint() }).to_string(),
+                    now
+                ],
             )?;
-            payload["reason"] = json!(e.to_string());
-            format!("{id}:{}", tag(&status))
+            data["reason"] = json!(e.class());
+            data["hint"] = json!(e.hint());
+            // A transient failure that will be retried is not worth an event per retry.
+            (!retrying).then(|| c.key(&tag(&status)))
         }
     };
-    let mut lanes = vec![];
-    if emit && lane_event(tx, &c.origin_lane, &key, &payload)? {
-        lanes.push(c.origin_lane.clone());
+    if let Some(key) = key {
+        lane_event(
+            tx,
+            &c.origin_lane,
+            &key,
+            InputKind::Outbox,
+            status_text(status, &c.target_display),
+            data,
+        )?;
     }
-    Ok(lanes)
+    Ok(())
 }

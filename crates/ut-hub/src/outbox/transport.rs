@@ -18,7 +18,7 @@ pub struct OutboundMessage {
     pub target_ref: String,
     pub meta: OutboxMeta,
     pub body: String,
-    /// Channel-side idempotency key (≤ 50 chars), the same on every retry of this row.
+    /// Channel-side idempotency key (≤ 50 chars, [`super::channel_idem_key`]), the same on every retry.
     pub idem_key: String,
 }
 
@@ -43,6 +43,12 @@ impl AuthProblem {
             Self::Expired => "user_auth_expired",
             Self::ScopeMissing => "user_scope_missing",
         }
+    }
+
+    /// Can the hub fix it by itself (refresh the login)? A missing scope or a missing CLI needs the
+    /// owner; retrying those automatically only re-sends into the same refusal.
+    pub fn renewable(self) -> bool {
+        matches!(self, Self::Missing | Self::Expired)
     }
 
     /// One line for the owner: what to do, not what broke.
@@ -73,6 +79,28 @@ pub enum SendError {
     /// May have been sent. Never retried automatically (status `unknown`).
     #[error("unknown outcome: {0}")]
     Unknown(String),
+}
+
+impl SendError {
+    /// Class code for events and `error_json` (the detail text only goes to the log).
+    pub fn class(&self) -> &'static str {
+        match self {
+            Self::Auth { problem, .. } => problem.code(),
+            Self::Transient(_) => "send_transient",
+            Self::Permanent(_) => "send_refused",
+            Self::Unknown(_) => "send_outcome_unknown",
+        }
+    }
+
+    /// Fixed hint for the owner, per class.
+    pub fn hint(&self) -> &'static str {
+        match self {
+            Self::Auth { problem, .. } => problem.hint(),
+            Self::Transient(_) => "暂时发不出去（网络或对方限流），没有发出；稍后可在客户端重试",
+            Self::Permanent(_) => "对方拒收（目标不存在、机器人不在群里或没权限），没有发出",
+            Self::Unknown(_) => "可能已发出；请到目标处确认，确认没发出再手动重试",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +176,8 @@ impl Transport for BotTransport {
     fn send<'a>(&'a self, msg: &'a OutboundMessage) -> BoxFut<'a, Result<String, SendError>> {
         Box::pin(async move {
             let content = json!({ "text": msg.body }).to_string();
+            // With `reply_to` the target is the replied message's chat; the outbox checked at enqueue that
+            // it is `target_ref` (and locked it into the hash), so the card names where the reply lands.
             let (path, query, body) = match (&msg.meta.reply_to, msg.channel) {
                 (Some(reply_to), ChannelKind::FeishuChat | ChannelKind::FeishuDm) => (
                     format!("/im/v1/messages/{reply_to}/reply"),
@@ -175,7 +205,10 @@ impl Transport for BotTransport {
                 .call(reqwest::Method::POST, &path, &query, Some(&body))
                 .await
                 .map_err(map_api_error)?;
-            Ok(data.message_id.unwrap_or_default())
+            // Code 0 without a message id: we cannot tell what happened, so never call it sent.
+            data.message_id
+                .filter(|m| !m.is_empty())
+                .ok_or_else(|| SendError::Unknown("send answered without a message id".into()))
         })
     }
 
