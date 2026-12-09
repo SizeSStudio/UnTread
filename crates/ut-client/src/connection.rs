@@ -221,6 +221,8 @@ pub struct ConnectionMachine {
     max_unknown_refusals: u32,
     next_req_id: u64,
     pending_bootstrap_id: Option<u64>,
+    /// The Beat seq we last re-subscribed for (see the `Beat` arm of `on_hub_frame`).
+    resubscribed_for: Option<Seq>,
 }
 
 impl ConnectionMachine {
@@ -247,6 +249,7 @@ impl ConnectionMachine {
             max_unknown_refusals: DEFAULT_MAX_CONSECUTIVE_UNKNOWN_REFUSALS,
             next_req_id: start_req_id.max(1),
             pending_bootstrap_id: None,
+            resubscribed_for: None,
         }
     }
 
@@ -363,7 +366,9 @@ impl ConnectionMachine {
                     return Ok(step);
                 }
                 self.profile.device_id = Some(welcome.device_id.clone());
-                self.reconnect_attempt = 0;
+                // The handshake was accepted: unknown refusals no longer count. The redial backoff is
+                // reset only once Bootstrap succeeds: a hub that welcomes and then fails (undecodable
+                // Bootstrap, drop) must not turn into a 1 Hz redial loop.
                 self.consecutive_unknown_refusals = 0;
                 self.state = ConnectionState::Bootstrapping {
                     hub_id: welcome.hub.hub_id,
@@ -407,6 +412,8 @@ impl ConnectionMachine {
                             }
                             let seq = boot.seq;
                             self.cursor = Some(seq);
+                            self.reconnect_attempt = 0;
+                            self.resubscribed_for = None;
                             if let ConnectionState::Bootstrapping {
                                 hub_id,
                                 device_id,
@@ -445,8 +452,27 @@ impl ConnectionMachine {
             HubFrame::Snapshot(snapshot) => {
                 step.events.push(ConnectionEvent::Snapshot(snapshot));
             }
-            HubFrame::Beat(beat) => {
-                self.advance_cursor(beat.seq);
+            HubFrame::Beat(mut beat) => {
+                // Relay contract (*Loss and reconciliation*): a Beat ahead of our cursor means events
+                // were lost on the way. Subscribe again from our cursor instead of jumping over them.
+                // If the next Beat still names the same seq after that replay, what remains above
+                // our cursor isn't for us: catch up then.
+                if let (true, Some(cur)) = (self.state.is_connected(), self.cursor)
+                    && beat.seq > cur
+                {
+                    if self.resubscribed_for == Some(beat.seq) {
+                        self.resubscribed_for = None;
+                        self.advance_cursor(beat.seq);
+                    } else {
+                        self.resubscribed_for = Some(beat.seq);
+                        step.outgoing
+                            .push(ClientFrame::Subscribe { after: Some(cur) });
+                    }
+                }
+                // Consumers only see the seq we actually hold (the write queue and cache key off it).
+                if let Some(cur) = self.cursor {
+                    beat.seq = beat.seq.min(cur);
+                }
                 step.events.push(ConnectionEvent::Beat(beat));
             }
             HubFrame::Reset => {
@@ -543,6 +569,31 @@ impl ConnectionMachine {
         self.consecutive_unknown_refusals = 0;
         self.pending_bootstrap_id = None;
         self.state = ConnectionState::Disconnected { reason: None };
+    }
+
+    /// The relay resumed the session: frames may have been lost both ways. Returns what to send to
+    /// reconcile (`Subscribe` from our cursor when live, the `Bootstrap` query again while
+    /// bootstrapping), or `None` when the handshake itself may have lost a frame and only a new
+    /// session can recover.
+    pub fn on_resumed(&mut self) -> Option<Vec<ClientFrame>> {
+        match &self.state {
+            ConnectionState::Connected { .. } => {
+                self.resubscribed_for = None;
+                Some(vec![ClientFrame::Subscribe { after: self.cursor }])
+            }
+            ConnectionState::Bootstrapping { .. } => Some(
+                self.pending_bootstrap_id
+                    .map(|id| {
+                        vec![ClientFrame::Query {
+                            id,
+                            query: Query::Bootstrap,
+                        }]
+                    })
+                    .unwrap_or_default(),
+            ),
+            ConnectionState::Connecting { .. } | ConnectionState::Handshaking { .. } => None,
+            _ => Some(Vec::new()),
+        }
     }
 
     fn advance_cursor(&mut self, seq: Seq) {
@@ -1044,6 +1095,33 @@ mod tests {
         // Auto-reconnect must stay disabled after G5 refusal.
         assert!(sm.on_disconnected("socket closed").is_none());
         assert!(sm.begin_connect().expect("refused noop").is_empty());
+    }
+
+    /// Wiring ④ M3: a Welcome alone doesn't reset the redial backoff (only a good Bootstrap does).
+    #[test]
+    fn welcome_without_bootstrap_keeps_backing_off() {
+        let hub_id = HubId::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let mut sm = ConnectionMachine::new(loopback_profile(&hub_id.0), sample_version(), None);
+        let first = sm.on_disconnected("drop").expect("retry");
+        let second = sm.on_disconnected("drop").expect("retry");
+        assert!(second > first);
+        let _ = sm.begin_connect().expect("begin");
+        let _ = sm
+            .on_hub_frame(
+                HubFrame::Welcome(ut_protocol::api::Welcome {
+                    hub: ut_protocol::api::views::HubInfo {
+                        hub_id: hub_id.clone(),
+                        protocol: PROTOCOL_VERSION,
+                        version: sample_version(),
+                    },
+                    device_id: DeviceId::from("dev-1"),
+                    role: DeviceRole::Client,
+                }),
+                |_| unreachable!(),
+            )
+            .expect("welcome");
+        let third = sm.on_disconnected("bootstrap failed").expect("retry");
+        assert!(third > second, "{third:?} after {second:?}");
     }
 
     #[test]

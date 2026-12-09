@@ -45,10 +45,17 @@ fn main_panel(store: AppStore) -> AnyElement {
         .into_element()
 }
 
+/// How often the UI drains the hub link.
+const EVENT_PUMP_PERIOD: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Root workbench view mounted inside the desktop window.
 pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
     let store = AppStore::new_demo(show_demo_controls);
     let dock_layout = signal(initial_workbench_layout());
+    // The event pump (#356): inbound frames and write receipts, plus drops and redials on a live link.
+    // Each run only drains channels, so it never blocks the UI thread. nsh tasks are detached: this
+    // runs until the workbench (its owner) goes away.
+    set_interval(EVENT_PUMP_PERIOD, move || store.poll_events());
 
     install_tray(
         move || store.read(|app| app.waiting_count()),

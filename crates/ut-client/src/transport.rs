@@ -189,7 +189,8 @@ impl NoiseWsTransport {
 
     /// Serializes, fragments, encrypts, and sends one [`ClientFrame`].
     pub async fn send_frame(&mut self, frame: &ClientFrame) -> Result<(), TransportError> {
-        let plaintext = serde_json::to_vec(frame)?;
+        // `Pair` carries the invite secret: wipe the plaintext once sealed.
+        let plaintext = zeroize::Zeroizing::new(serde_json::to_vec(frame)?);
         let envelopes = self.channel.seal_message(&plaintext)?;
         for env in envelopes {
             if !self.io.send(env.encode()?).await {
@@ -201,8 +202,17 @@ impl NoiseWsTransport {
 
     /// Receives, authenticates, reassembles, and tolerantly decodes the next [`HubFrame`],
     /// enforcing the configured `beat` liveness deadline.
+    /// The deadline is absolute (last frame heard + `beat`), so a caller that cancels and re-polls
+    /// this (a `select!` with outbound sends) can't keep pushing it back.
     pub async fn recv_frame(&mut self) -> Result<HubFrame, TransportError> {
-        self.recv_frame_with_timeout(self.timeouts.beat).await
+        let beat = self.timeouts.beat;
+        let left = (self.last_activity + beat).saturating_duration_since(Instant::now());
+        self.recv_frame_with_timeout(left)
+            .await
+            .map_err(|e| match e {
+                TransportError::BeatTimeout(_) => TransportError::BeatTimeout(beat),
+                other => other,
+            })
     }
 
     /// Receives the next [`HubFrame`] within `deadline`. Cancel-safe up to a whole envelope.

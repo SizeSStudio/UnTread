@@ -9,6 +9,7 @@ pub mod diff_parser;
 pub mod fake_hub;
 #[cfg(target_os = "windows")]
 mod ffi;
+pub mod hub_link;
 pub mod keystore;
 pub mod markdown_stream;
 pub mod pairing;

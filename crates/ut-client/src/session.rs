@@ -2,7 +2,7 @@
 //! [`ClientStore`], and an async event-driven [`HubTransport`] (backed by [`FakeHub`] in
 //! offline/UI tests).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use thiserror::Error;
@@ -24,8 +24,11 @@ use crate::fake_hub::{DEMO_DEVICE_SEED, FakeHub, sign_challenge_with_seed};
 use crate::store::{ClientStore, HubCacheStore};
 use crate::write_queue::{WriteOutcome, WriteQueue};
 
-/// Callback used to sign [`AuthChallenge`] frames with the device's Ed25519 private key.
-pub type ChallengeSigner = Box<dyn Fn(&AuthChallenge) -> Result<AuthProof, String> + Send + Sync>;
+/// Callback used to sign [`AuthChallenge`] frames with the device's Ed25519 private key. The second
+/// argument is the transport's Noise handshake hash (`h`), which the proof binds to; it comes from the
+/// live transport at signing time, never a constant.
+pub type ChallengeSigner =
+    Box<dyn Fn(&AuthChallenge, &[u8; 32]) -> Result<AuthProof, String> + Send + Sync>;
 
 /// Non-blocking, event-driven frame transport between [`ClientSession`] and a hub
 /// (in-memory fake or async Noise NK WebSocket channel).
@@ -38,6 +41,19 @@ pub trait HubTransport {
 
     /// Closes the underlying transport and drops buffered frames (e.g. on terminal `Unpaired` or `Refused`).
     fn close(&mut self);
+
+    /// The Noise handshake hash of the session this transport carries (`AuthProof` binds to it).
+    fn handshake_hash(&self) -> [u8; 32];
+
+    /// Blocks until a frame may have arrived or `max` has passed, whichever is first. For waits off
+    /// the UI thread (pairing); the UI pump uses [`Self::poll`] only.
+    fn wait_for_activity(&mut self, max: std::time::Duration);
+
+    /// `true` once after the relay resumed this session (`x-ut-resume`): frames in flight may have
+    /// been lost both ways and the session reconciles. Transports without resume never say so.
+    fn take_resumed(&mut self) -> bool {
+        false
+    }
 }
 
 /// In-memory [`HubTransport`] wrapping [`FakeHub`] for tests and offline desktop runs.
@@ -202,6 +218,17 @@ impl HubTransport for FakeHubTransport {
         self.inbound_ready.clear();
         self.held_events.clear();
     }
+
+    fn handshake_hash(&self) -> [u8; 32] {
+        self.hub.handshake_hash
+    }
+
+    fn wait_for_activity(&mut self, max: std::time::Duration) {
+        // In-memory: replies are queued synchronously on `send`; a short nap stands in for latency.
+        if self.inbound_ready.is_empty() {
+            std::thread::sleep(max.min(std::time::Duration::from_millis(5)));
+        }
+    }
 }
 
 /// Outcome of a single non-persistent `Command::BlobPut` chunk upload on the ephemeral blob channel.
@@ -241,7 +268,8 @@ pub struct ClientSession<T: HubTransport = FakeHubTransport> {
     pub transport: T,
     challenge_signer: ChallengeSigner,
     pending_queries: HashMap<u64, Query>,
-    pending_blob_puts: HashSet<u64>,
+    /// In-flight `BlobPut` chunks by request id, kept to re-send after a resume.
+    pending_blob_puts: HashMap<u64, ClientFrame>,
     blob_put_outcomes: Vec<BlobPutOutcome>,
     last_write_outcomes: Vec<WriteOutcome>,
     last_api_error: Option<ApiError>,
@@ -302,9 +330,10 @@ impl<T: HubTransport> ClientSession<T> {
             initial_cursor,
             start_req_id,
         );
-        let challenge_signer: ChallengeSigner = Box::new(move |ch: &AuthChallenge| {
-            sign_challenge_with_seed(device_id.clone(), &DEMO_DEVICE_SEED, &[0u8; 32], ch)
-        });
+        let challenge_signer: ChallengeSigner =
+            Box::new(move |ch: &AuthChallenge, h: &[u8; 32]| {
+                sign_challenge_with_seed(device_id.clone(), &DEMO_DEVICE_SEED, h, ch)
+            });
 
         Self {
             connection,
@@ -313,7 +342,7 @@ impl<T: HubTransport> ClientSession<T> {
             transport,
             challenge_signer,
             pending_queries: HashMap::new(),
-            pending_blob_puts: HashSet::new(),
+            pending_blob_puts: HashMap::new(),
             blob_put_outcomes: Vec::new(),
             last_write_outcomes: Vec::new(),
             last_api_error: None,
@@ -429,8 +458,7 @@ impl<T: HubTransport> ClientSession<T> {
         let req_id = self.connection.alloc_request_id();
         let prefix = &sha256[..sha256.len().min(16)];
         let client_op_id = ClientOpId(format!("blob_{prefix}_{offset}"));
-        self.pending_blob_puts.insert(req_id);
-        self.send_frames(vec![ClientFrame::Write {
+        let frame = ClientFrame::Write {
             id: req_id,
             client_op_id,
             command: Command::BlobPut {
@@ -439,7 +467,9 @@ impl<T: HubTransport> ClientSession<T> {
                 total,
                 data,
             },
-        }])?;
+        };
+        self.pending_blob_puts.insert(req_id, frame.clone());
+        self.send_frames(vec![frame])?;
         Ok(req_id)
     }
 
@@ -485,12 +515,17 @@ impl<T: HubTransport> ClientSession<T> {
     /// and write queue, and transmitting any resulting outbound frames.
     pub fn poll_events(&mut self) -> Result<usize, SessionError> {
         let frames = self.transport.poll().map_err(SessionError::Transport)?;
+        if self.transport.take_resumed() {
+            self.on_resumed()?;
+        }
         let count = frames.len();
         let mut should_persist = false;
         for frame in frames {
-            let is_blob_reply =
-                matches!(&frame, HubFrame::Reply { id, .. } if self.pending_blob_puts.contains(id));
-            if !is_blob_reply {
+            // Streaming text (Delta / Snapshot) and blob chunk replies don't change what the cache
+            // holds; writing cache.json for each of them would hit the disk ~20×/s on the UI thread.
+            let transient = matches!(&frame, HubFrame::Delta(_) | HubFrame::Snapshot(_))
+                || matches!(&frame, HubFrame::Reply { id, .. } if self.pending_blob_puts.contains_key(id));
+            if !transient {
                 should_persist = true;
             }
             let outgoing = self.ingest_hub_frame(frame)?;
@@ -524,12 +559,70 @@ impl<T: HubTransport> ClientSession<T> {
     /// and failing any in-flight ephemeral `BlobPut` chunks so uploads restore composer state.
     ///
     /// N9: no-op once the session has entered terminal `Unpaired` (never persists cache).
-    pub fn on_disconnected(&mut self, reason: impl Into<String>) {
+    ///
+    /// Returns the delay before the next redial, or `None` when the session must not redial.
+    pub fn on_disconnected(&mut self, reason: impl Into<String>) -> Option<std::time::Duration> {
         if self.connection.state().is_terminal() {
-            return;
+            return None;
         }
         let reason = reason.into();
-        for req_id in self.pending_blob_puts.drain() {
+        self.revert_in_flight(&reason);
+        let delay = self.connection.on_disconnected(reason);
+        self.persist_cache();
+        delay
+    }
+
+    /// Like [`Self::on_disconnected`] for a refusal code this build doesn't know: retried with backoff
+    /// up to the machine's cap (default 5 in a row), then terminal `UpgradeRequired` (`None`).
+    pub fn on_unknown_refusal(&mut self, code: &str, message: &str) -> Option<std::time::Duration> {
+        if self.connection.state().is_terminal() {
+            return None;
+        }
+        self.revert_in_flight(&format!("连接被主拒绝（{code}）"));
+        let delay = self.connection.on_unknown_refusal(code, message);
+        self.persist_cache();
+        delay
+    }
+
+    /// The relay resumed the session (relay contract, *Loss and reconciliation*): anything in
+    /// flight may be lost both ways. Subscribe again from the durable cursor (or re-ask for the
+    /// Bootstrap), re-send unanswered queries and blob chunks under their ids (the hub answers a
+    /// repeated write id from `client_ops`), and put in-flight writes back to `Pending` so they go
+    /// out again with the same `ClientOpId`. A resume mid-handshake can't be reconciled: `Err`, and
+    /// the caller starts a new session.
+    pub fn on_resumed(&mut self) -> Result<(), SessionError> {
+        let Some(mut frames) = self.connection.on_resumed() else {
+            return Err(SessionError::Transport(
+                "会话续接时握手尚未完成，重新连接".to_owned(),
+            ));
+        };
+        let mut queries: Vec<(u64, Query)> = self
+            .pending_queries
+            .iter()
+            .map(|(id, q)| (*id, q.clone()))
+            .collect();
+        queries.sort_by_key(|(id, _)| *id);
+        frames.extend(
+            queries
+                .into_iter()
+                .map(|(id, query)| ClientFrame::Query { id, query }),
+        );
+        let mut blobs: Vec<(u64, ClientFrame)> = self
+            .pending_blob_puts
+            .iter()
+            .map(|(id, f)| (*id, f.clone()))
+            .collect();
+        blobs.sort_by_key(|(id, _)| *id);
+        frames.extend(blobs.into_iter().map(|(_, f)| f));
+        self.write_queue.on_disconnect();
+        self.send_frames(frames)?;
+        self.flush_writes()?;
+        Ok(())
+    }
+
+    /// In-flight writes back to `Pending` (same `ClientOpId`), in-flight blob chunks failed.
+    fn revert_in_flight(&mut self, reason: &str) {
+        for (req_id, _) in self.pending_blob_puts.drain() {
             self.blob_put_outcomes.push(BlobPutOutcome::Failed {
                 req_id,
                 error: Box::new(ApiError {
@@ -540,8 +633,6 @@ impl<T: HubTransport> ClientSession<T> {
             });
         }
         self.write_queue.on_disconnect();
-        let _ = self.connection.on_disconnected(reason);
-        self.persist_cache();
     }
 
     /// Transitions the session into a terminal unpaired state (never auto-reconnects, clears queue,
@@ -556,8 +647,9 @@ impl<T: HubTransport> ClientSession<T> {
         self.last_api_error = None;
         self.write_queue = WriteQueue::new(hub_id.clone());
         self.store = ClientStore::new(hub_id.clone());
-        self.challenge_signer =
-            Box::new(|_ch: &AuthChallenge| Err("本机已解除配对，拒绝签名任何认证挑战".to_owned()));
+        self.challenge_signer = Box::new(|_ch: &AuthChallenge, _h: &[u8; 32]| {
+            Err("本机已解除配对，拒绝签名任何认证挑战".to_owned())
+        });
         self.connection.mark_unpaired(reason);
         self.transport.close();
         if let Some(cache) = &self.cache_store {
@@ -610,9 +702,10 @@ impl<T: HubTransport> ClientSession<T> {
 
     fn ingest_hub_frame(&mut self, frame: HubFrame) -> Result<Vec<ClientFrame>, SessionError> {
         let signer = &self.challenge_signer;
+        let hash = self.transport.handshake_hash();
         let step = self
             .connection
-            .on_hub_frame(frame, |ch: &AuthChallenge| signer(ch))?;
+            .on_hub_frame(frame, |ch: &AuthChallenge| signer(ch, &hash))?;
         if step.should_close {
             self.transport.close();
         }
@@ -639,7 +732,7 @@ impl<T: HubTransport> ClientSession<T> {
                             }
                             Reply::Written(_) => {}
                         }
-                    } else if self.pending_blob_puts.remove(&id) {
+                    } else if self.pending_blob_puts.remove(&id).is_some() {
                         match *reply {
                             Reply::Written(ack) => {
                                 if let WriteResult::BlobStored { blob, complete } = ack.result {
@@ -1194,6 +1287,10 @@ mod tests {
             fn close(&mut self) {
                 self.closed = true;
             }
+            fn handshake_hash(&self) -> [u8; 32] {
+                crate::fake_hub::TEST_HANDSHAKE_HASH
+            }
+            fn wait_for_activity(&mut self, _max: std::time::Duration) {}
         }
 
         let dir = TempDir::new().expect("tempdir");
@@ -1221,14 +1318,9 @@ mod tests {
         );
         let sign_calls = Arc::new(AtomicUsize::new(0));
         let sign_calls_clone = Arc::clone(&sign_calls);
-        session.set_challenge_signer(Box::new(move |ch| {
+        session.set_challenge_signer(Box::new(move |ch, h| {
             sign_calls_clone.fetch_add(1, Ordering::SeqCst);
-            sign_challenge_with_seed(
-                DeviceId::from("dev-desktop-main"),
-                &DEMO_DEVICE_SEED,
-                &[0u8; 32],
-                ch,
-            )
+            sign_challenge_with_seed(DeviceId::from("dev-desktop-main"), &DEMO_DEVICE_SEED, h, ch)
         }));
 
         // Start reconnect handshake (sends Hello), then unpair BEFORE Challenge arrives.

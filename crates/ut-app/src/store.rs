@@ -76,11 +76,12 @@ impl AppStore {
         self.mutate(DesktopAppState::open_main_chat);
     }
 
-    #[allow(dead_code)]
+    /// One pump of inbound frames, write receipts and (on a live link) drops and redials. Notifies
+    /// subscribers only when something changed, so an idle pump doesn't re-render.
     pub(crate) fn poll_events(self) {
-        self.mutate(|app| {
-            let _ = app.poll_events();
-        });
+        if self.inner.with(DesktopAppState::poll_events) {
+            self.rev.update(|v| *v = v.wrapping_add(1));
+        }
     }
 
     pub(crate) fn open_waiting(self) {
