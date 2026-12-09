@@ -109,15 +109,15 @@ impl Source for Https {
         let mut tags = Vec::new();
         for page in 1..=MAX_PAGES {
             let url = format!("{}?per_page={PER_PAGE}&page={page}", self.api);
-            let out = self
-                .curl()
-                .args(["--max-time", "60", "--max-filesize", "16777216"])
-                .args(["-H", "Accept: application/vnd.github+json"])
-                .args(["-H", "X-GitHub-Api-Version: 2022-11-28"])
-                .arg(&url)
-                .stderr(Stdio::inherit())
-                .output()
-                .map_err(|e| Error::Fetch(format!("running curl: {e}")))?;
+            let out = crate::exec::output(
+                self.curl()
+                    .args(["--max-time", "60", "--max-filesize", "16777216"])
+                    .args(["-H", "Accept: application/vnd.github+json"])
+                    .args(["-H", "X-GitHub-Api-Version: 2022-11-28"])
+                    .arg(&url)
+                    .stderr(Stdio::inherit()),
+            )
+            .map_err(|e| Error::Fetch(format!("running curl: {e}")))?;
             if !out.status.success() {
                 return Err(Error::Fetch(format!("{url}: curl {}", out.status)));
             }
@@ -148,13 +148,13 @@ impl Source for Https {
     fn fetch(&self, tag: Option<&str>, name: &str, dest: &Path) -> Result<()> {
         let tag = tag.ok_or_else(|| Error::Fetch(format!("{name}: no tag to fetch from")))?;
         let url = self.url(tag, name);
-        let status = self
-            .curl()
-            .args(["--max-time", "600", "--max-filesize", "268435456", "-o"])
-            .arg(dest)
-            .arg(&url)
-            .status()
-            .map_err(|e| Error::Fetch(format!("running curl: {e}")))?;
+        let status = crate::exec::status(
+            self.curl()
+                .args(["--max-time", "600", "--max-filesize", "268435456", "-o"])
+                .arg(dest)
+                .arg(&url),
+        )
+        .map_err(|e| Error::Fetch(format!("running curl: {e}")))?;
         if status.success() {
             Ok(())
         } else {

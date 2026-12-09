@@ -547,16 +547,17 @@ fn stage(
 
 fn probe_deployer(cfg: &Config, rel: &Path) -> Result<()> {
     let bin = rel.join("ut-deploy");
-    let out = Command::new(&bin)
-        .arg("--status")
-        .env("UT_DEPLOY_ROOT", &cfg.root)
-        .env("UT_DEPLOY_DATA", &cfg.data)
-        .env("UT_DEPLOY_STATE", &cfg.state)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| Error::Service(format!("the new ut-deploy does not run here: {e}")))?;
+    let out = crate::exec::output(
+        Command::new(&bin)
+            .arg("--status")
+            .env("UT_DEPLOY_ROOT", &cfg.root)
+            .env("UT_DEPLOY_DATA", &cfg.data)
+            .env("UT_DEPLOY_STATE", &cfg.state)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped()),
+    )
+    .map_err(|e| Error::Service(format!("the new ut-deploy does not run here: {e}")))?;
     if out.status.success() {
         Ok(())
     } else {
