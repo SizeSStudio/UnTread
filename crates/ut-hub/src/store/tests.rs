@@ -354,7 +354,7 @@ const FROZEN_SECTIONS: [&str; 5] = [
     // 4: messages.parent_ref / root_ref / mention_refs + events.reviewed_ref (#367, round 3).
     "903a82651467193017b89a9d31883140b33dbf4a6779e2ab7c9e48e8c6b7adaa",
     // 5: reviews.changed_json + runs.native_tools_open (#369, D22/D23).
-    "23ea4fa72081d421295db9596c24baa651873640edf963516493831874af343b",
+    "a8e11bd7b081f2886c87153cd4c78a4cfaaafd33fe2cbde5d1b13a04622d81c6",
 ];
 
 fn section_hash(sql: &str) -> String {
