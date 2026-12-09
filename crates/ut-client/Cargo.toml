@@ -11,7 +11,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-ut-protocol.workspace = true
+ut-protocol = { workspace = true, features = ["peer-ws"] }
 pulldown-cmark.workspace = true
 rfd.workspace = true
 base64 = "=0.23.1"

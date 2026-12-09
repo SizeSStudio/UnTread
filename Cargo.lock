@@ -6565,6 +6565,7 @@ name = "ut-protocol"
 version = "0.30.0"
 dependencies = [
  "base64",
+ "futures-util",
  "getrandom 0.4.4",
  "schemars 1.2.3",
  "serde",
@@ -6574,6 +6575,8 @@ dependencies = [
  "snow",
  "tempfile",
  "thiserror",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
  "zeroize",
 ]
 

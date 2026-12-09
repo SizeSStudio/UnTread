@@ -8,6 +8,7 @@ pub mod bridge;
 pub mod daemon;
 pub mod fallback;
 pub mod git_ops;
+pub mod journal;
 pub mod oneshot;
 pub mod progress;
 pub mod redact;

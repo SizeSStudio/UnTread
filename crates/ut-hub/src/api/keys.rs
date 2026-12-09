@@ -9,24 +9,12 @@ use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use sha2::{Digest, Sha256};
 use ut_protocol::api::types::HubId;
 use ut_protocol::noise::{NOISE_KEY_LEN, StaticKeypair};
 
-/// Domain separator for [`derive_hub_id`].
-const HUB_ID_CONTEXT: &[u8] = b"ut-hub-id/1";
-const HUB_ID_BYTES: usize = 16;
-
-/// `hub_id = lowercase hex of sha256("ut-hub-id/1" || pubkey)[..16]`.
-///
-/// TODO(#351): replace with `ut_protocol::relay_deploy::derive_hub_id` once the relay PR merges; same
-/// formula, kept here so the hub does not wait on it (the test below pins the bytes both must produce).
-pub fn derive_hub_id(hub_static_pub: &[u8; NOISE_KEY_LEN]) -> HubId {
-    let mut h = Sha256::new();
-    h.update(HUB_ID_CONTEXT);
-    h.update(hub_static_pub);
-    HubId(hex::encode(&h.finalize()[..HUB_ID_BYTES]))
-}
+/// `hub_id = lowercase hex of sha256("ut-hub-id/1" || pubkey)[..16]`: the one formula the relay routes
+/// by and peers check (#351).
+pub use ut_protocol::relay_deploy::derive_hub_id;
 
 #[derive(Debug, thiserror::Error)]
 pub enum KeyError {
@@ -181,6 +169,7 @@ mod tests {
     #[test]
     fn hub_id_formula_is_pinned() {
         // sha256("ut-hub-id/1" || [7; 32])[..16], computed independently of this function.
+        use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
         h.update(b"ut-hub-id/1");
         h.update([7u8; 32]);

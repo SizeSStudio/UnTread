@@ -64,6 +64,7 @@ use ut_protocol::node::{
     SessionMode, StartSession, StopReason, TurnInput, WaitAnswer, WorkdirSpec,
 };
 use ut_protocol::noise::{NoiseHandshake, StaticKeypair};
+use ut_protocol::relay_deploy::derive_hub_id;
 
 type ServerWs = WebSocketStream<TcpStream>;
 
@@ -75,8 +76,8 @@ async fn start_loopback_relay() -> (SocketAddr, oneshot::Sender<()>) {
         .unwrap();
     let addr = listener.local_addr().unwrap();
     let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
-    let waiting: Arc<Mutex<HashMap<ChannelId, oneshot::Sender<ServerWs>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    type Waiter = oneshot::Sender<(ServerWs, Option<ChannelId>)>;
+    let waiting: Arc<Mutex<HashMap<String, Waiter>>> = Arc::new(Mutex::new(HashMap::new()));
 
     tokio::spawn(async move {
         loop {
@@ -85,7 +86,9 @@ async fn start_loopback_relay() -> (SocketAddr, oneshot::Sender<()>) {
                 Ok((stream, _)) = listener.accept() => {
                     let waiting = waiting.clone();
                     tokio::spawn(async move {
-                        let mut cid_opt = None;
+                        // Routes: `/v1/channel/<cid>` (both ends name the channel), and the relay's
+                        // `/v1/peer/<hub_id>/<cid>` paired with the fake hub's `/v1/fakehub/<hub_id>`.
+                        let mut route: Option<(String, Option<ChannelId>)> = None;
                         let mut cfg = WebSocketConfig::default();
                         cfg.max_message_size = Some(MAX_ENVELOPE_BYTES);
                         cfg.max_frame_size = Some(MAX_ENVELOPE_BYTES);
@@ -93,40 +96,49 @@ async fn start_loopback_relay() -> (SocketAddr, oneshot::Sender<()>) {
                             stream,
                             |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
                              resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
-                                let Some(raw_cid) = req.uri().path().strip_prefix("/v1/channel/")
-                                else {
+                                let path = req.uri().path();
+                                let parsed = if let Some(raw) = path.strip_prefix("/v1/channel/") {
+                                    raw.parse::<ChannelId>().ok().map(|c| (c.to_string(), Some(c)))
+                                } else if let Some((hub, cid)) =
+                                    ut_protocol::relay_deploy::parse_peer_path(path)
+                                {
+                                    Some((format!("hub:{}", hub.0), Some(cid)))
+                                } else {
+                                    path.strip_prefix("/v1/fakehub/")
+                                        .map(|h| (format!("hub:{h}"), None))
+                                };
+                                let Some(r) = parsed else {
                                     let err = tokio_tungstenite::tungstenite::http::Response::builder()
-                                        .status(400)
-                                        .body(Some("missing /v1/channel/<cid>".into()))
+                                        .status(404)
+                                        .body(Some("unknown route".into()))
                                         .unwrap();
                                     return Err(err);
                                 };
-                                let Ok(cid) = raw_cid.parse::<ChannelId>() else {
-                                    let err = tokio_tungstenite::tungstenite::http::Response::builder()
-                                        .status(400)
-                                        .body(Some("invalid channel id".into()))
-                                        .unwrap();
-                                    return Err(err);
-                                };
-                                cid_opt = Some(cid);
+                                route = Some(r);
                                 Ok(resp)
                             },
                             Some(cfg),
                         )
                         .await else { return };
-                        let cid = cid_opt.unwrap();
-                        let partner = {
-                            let mut map = waiting.lock().unwrap();
-                            if let Some(tx) = map.remove(&cid) {
-                                let _ = tx.send(ws);
-                                return;
-                            } else {
-                                let (tx, rx) = oneshot::channel();
-                                map.insert(cid, tx);
-                                rx
+                        let (key, my_cid) = route.unwrap();
+                        let mut ws = ws;
+                        let (ws_b, their_cid) = loop {
+                            let tx = waiting.lock().unwrap().remove(&key);
+                            match tx {
+                                Some(tx) => match tx.send((ws, my_cid)) {
+                                    Ok(()) => return,
+                                    // That waiter gave up; wait ourselves instead.
+                                    Err((back, _)) => ws = back,
+                                },
+                                None => {
+                                    let (tx, rx) = oneshot::channel();
+                                    waiting.lock().unwrap().insert(key.clone(), tx);
+                                    let Ok(pair) = rx.await else { return };
+                                    break pair;
+                                }
                             }
                         };
-                        let Ok(ws_b) = partner.await else { return };
+                        let Some(cid) = my_cid.or(their_cid) else { return };
                         let (mut sink_a, mut stream_a) = ws.split();
                         let (mut sink_b, mut stream_b) = ws_b.split();
                         let a2b = async {
@@ -162,6 +174,19 @@ struct FakeHubConn {
 
 impl FakeHubConn {
     async fn accept(url: &str, cid: ChannelId, kp: &StaticKeypair) -> Self {
+        Self::accept_on(url, Some(cid), kp).await
+    }
+
+    /// Waits on `/v1/fakehub/<hub_id>` for the next peer session, whatever channel it picked.
+    async fn accept_any(relay_base: &str, kp: &StaticKeypair) -> Self {
+        let url = format!(
+            "{relay_base}/v1/fakehub/{}",
+            derive_hub_id(kp.public_key()).0
+        );
+        Self::accept_on(&url, None, kp).await
+    }
+
+    async fn accept_on(url: &str, cid: Option<ChannelId>, kp: &StaticKeypair) -> Self {
         let mut cfg = WebSocketConfig::default();
         cfg.max_message_size = Some(MAX_ENVELOPE_BYTES);
         cfg.max_frame_size = Some(MAX_ENVELOPE_BYTES);
@@ -174,6 +199,7 @@ impl FakeHubConn {
                 break Envelope::decode(&b).unwrap();
             }
         };
+        let cid = cid.unwrap_or(m1.channel_id);
         hs.read_message(&m1.payload).unwrap();
         let m2 = hs.write_message(&[]).unwrap();
         let env2 = Envelope::new(EnvelopeKind::Handshake, cid, 1, m2).unwrap();
@@ -334,7 +360,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
 
     let identity = NodeIdentity::load_or_create(&cache.join("node.key")).unwrap();
     let expected_pub = identity.public_key_b64();
-    let hub_id = HubId("hub_test_01".into());
+    let hub_id = derive_hub_id(hub_kp.public_key());
     let device_id = DeviceId("dev_node_mac".into());
 
     let hub_url = url.clone();
@@ -965,7 +991,7 @@ async fn daemon_heartbeat_lease_fence_reconnect_and_epoch_revocation() {
 
             let identity = NodeIdentity::load_or_create(&cache.join("node.key")).unwrap();
             let expected_pub = identity.public_key_b64();
-            let hub_id = HubId("hub_lease_01".into());
+            let hub_id = derive_hub_id(hub_kp.public_key());
             let device_id = DeviceId("dev_node_lease".into());
 
             let mut agents = HashMap::new();
@@ -1298,7 +1324,7 @@ async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
 
     let identity = NodeIdentity::load_or_create(&cache.join("node.key")).unwrap();
     let expected_pub = identity.public_key_b64();
-    let hub_id = HubId("hub_steer_01".into());
+    let hub_id = derive_hub_id(hub_kp.public_key());
     let device_id = DeviceId("dev_node_steer".into());
 
     let hub_url = url.clone();
@@ -1968,7 +1994,7 @@ async fn seat_revoke_during_active_turn_kills_agent_process() {
             let url = format!("ws://{relay_addr}/v1/channel/{cid}");
             let identity = NodeIdentity::generate().unwrap();
             let expected_pub = identity.public_key_b64();
-            let hub_id = HubId("hub_revoke_kill".into());
+            let hub_id = derive_hub_id(hub_kp.public_key());
             let device_id = DeviceId("dev_revoke_kill".into());
 
             let mut agents = HashMap::new();
@@ -2127,7 +2153,7 @@ async fn delayed_heartbeat_ack_beyond_lease_unfences_without_disconnect() {
             let url = format!("ws://{relay_addr}/v1/channel/{cid}");
             let identity = NodeIdentity::generate().unwrap();
             let expected_pub = identity.public_key_b64();
-            let hub_id = HubId("hub_late_ack".into());
+            let hub_id = derive_hub_id(hub_kp.public_key());
             let device_id = DeviceId("dev_late_ack".into());
 
             let mut agents = HashMap::new();
@@ -2347,7 +2373,7 @@ async fn reconnect_welcome_same_epoch_and_new_epoch_paths() {
     let hub_kp = StaticKeypair::generate().unwrap();
     let identity = NodeIdentity::generate().unwrap();
     let expected_pub = identity.public_key_b64();
-    let hub_id = HubId("hub_reconn_paths".into());
+    let hub_id = derive_hub_id(hub_kp.public_key());
     let device_id = DeviceId("dev_reconn_paths".into());
 
     let mut agents = HashMap::new();
@@ -2671,7 +2697,7 @@ async fn daemon_supervisor_backoff_cancel_fence_and_lane_swap_handles() {
     let hub_kp = StaticKeypair::generate().unwrap();
     let identity = NodeIdentity::generate().unwrap();
     let expected_pub = identity.public_key_b64();
-    let hub_id = HubId("hub_sup_01".into());
+    let hub_id = derive_hub_id(hub_kp.public_key());
     let device_id = DeviceId("dev_sup_01".into());
 
     // Part A: Cancel in retry backoff + Fence in retry backoff (long 10s backoff so we deterministically hit the backoff sleep!).
@@ -3157,7 +3183,7 @@ async fn startup_window_cancel_revoke_ordering_and_flush_mid_disconnect() {
     let hub_kp = StaticKeypair::generate().unwrap();
     let identity = NodeIdentity::generate().unwrap();
     let expected_pub = identity.public_key_b64();
-    let hub_id = HubId("hub_m1_m2".into());
+    let hub_id = derive_hub_id(hub_kp.public_key());
     let device_id = DeviceId("dev_m1_m2".into());
 
     // Part A (Must-fix 1): slow `session/new` (1500ms) interrupted by Cancel and SeatRevoke,
@@ -3586,7 +3612,7 @@ async fn main_binary_reconnect_loop_sigterm_refused_and_no_orphans() {
     let (relay_addr, _relay_stop) = start_loopback_relay().await;
     let hub_kp = StaticKeypair::generate().unwrap();
     let hub_key_b64 = B64.encode(hub_kp.public_key());
-    let hub_id = HubId("hub_cli_e2e".into());
+    let hub_id = derive_hub_id(hub_kp.public_key());
     let device_id = DeviceId("dev_cli_e2e".into());
 
     // Wrapper that records the fake-acp PID to a file before exec-ing fake-acp with a slow turn.
@@ -3614,9 +3640,7 @@ async fn main_binary_reconnect_loop_sigterm_refused_and_no_orphans() {
     }
 
     // 1) Reconnect loop + SIGTERM + zero orphans:
-    let cid = ChannelId::random().unwrap();
     let relay_base = format!("ws://{relay_addr}");
-    let chan_url = format!("{relay_base}/v1/channel/{cid}");
     let identity_path = tmp.path().join("node1.key");
     let identity = NodeIdentity::load_or_create(&identity_path).unwrap();
     let expected_pub = identity.public_key_b64();
@@ -3626,8 +3650,6 @@ async fn main_binary_reconnect_loop_sigterm_refused_and_no_orphans() {
             "run",
             "--relay",
             &relay_base,
-            "--channel",
-            &cid.to_string(),
             "--hub-key",
             &hub_key_b64,
             "--device-id",
@@ -3652,7 +3674,7 @@ async fn main_binary_reconnect_loop_sigterm_refused_and_no_orphans() {
 
     // Hub Conn 1: authenticate, start a long turn, confirm agent PID alive, then drop link!
     {
-        let mut hub1 = FakeHubConn::accept(&chan_url, cid, &hub_kp).await;
+        let mut hub1 = FakeHubConn::accept_any(&relay_base, &hub_kp).await;
         handshake_welcome(
             &mut hub1,
             &expected_pub,
@@ -3704,7 +3726,7 @@ async fn main_binary_reconnect_loop_sigterm_refused_and_no_orphans() {
     // Hub Conn 2: verify `ut-node` binary automatically reconnects over the same channel!
     let mut hub2 = tokio::time::timeout(
         Duration::from_secs(10),
-        FakeHubConn::accept(&chan_url, cid, &hub_kp),
+        FakeHubConn::accept_any(&relay_base, &hub_kp),
     )
     .await
     .expect("ut-node binary must reconnect after hub disconnect");
@@ -3739,15 +3761,11 @@ async fn main_binary_reconnect_loop_sigterm_refused_and_no_orphans() {
 
     // 2) HubToNode::Refused mid-run must exit non-zero AND kill running agent child (zero orphans)!
     let _ = std::fs::remove_file(&pid_file);
-    let cid_r = ChannelId::random().unwrap();
-    let chan_url_r = format!("{relay_base}/v1/channel/{cid_r}");
     let mut ut_node_refused = tokio::process::Command::new(env!("CARGO_BIN_EXE_ut-node"))
         .args([
             "run",
             "--relay",
             &relay_base,
-            "--channel",
-            &cid_r.to_string(),
             "--hub-key",
             &hub_key_b64,
             "--device-id",
@@ -3769,7 +3787,7 @@ async fn main_binary_reconnect_loop_sigterm_refused_and_no_orphans() {
         .spawn()
         .expect("spawn ut-node binary for Refused test");
 
-    let mut hub_r = FakeHubConn::accept(&chan_url_r, cid_r, &hub_kp).await;
+    let mut hub_r = FakeHubConn::accept_any(&relay_base, &hub_kp).await;
     handshake_welcome(
         &mut hub_r,
         &expected_pub,
@@ -3888,7 +3906,7 @@ async fn d22_oneshot_d23_readonly_patrol_change_detection_and_run_command_harden
     let url = format!("ws://{relay_addr}/v1/channel/{cid}");
     let identity = NodeIdentity::generate().unwrap();
     let expected_pub = identity.public_key_b64();
-    let hub_id = HubId("hub_d22_d23".into());
+    let hub_id = derive_hub_id(hub_kp.public_key());
     let device_id = DeviceId("dev_d22_d23".into());
 
     let mut runtime = NodeRuntime::new(NodeConfig {
@@ -4226,7 +4244,7 @@ async fn round3_non_seat_buffered_flushes_and_late_ack_ordering() {
     let hub_kp = StaticKeypair::generate().unwrap();
     let identity = NodeIdentity::generate().unwrap();
     let expected_pub = identity.public_key_b64();
-    let hub_id = HubId("hub_r3_m2".into());
+    let hub_id = derive_hub_id(hub_kp.public_key());
     let device_id = DeviceId("dev_r3_m2".into());
 
     // Part A: Fresh reconnect (node never held a seat) during an active non-seat turn.
@@ -4629,7 +4647,7 @@ async fn round3_inline_ordering_release_rules_sync_and_fast_run_command_cancel()
     let hub_kp = StaticKeypair::generate().unwrap();
     let identity = NodeIdentity::generate().unwrap();
     let expected_pub = identity.public_key_b64();
-    let hub_id = HubId("hub_r3_m3".into());
+    let hub_id = derive_hub_id(hub_kp.public_key());
     let device_id = DeviceId("dev_r3_m3".into());
 
     let mut agents = HashMap::new();
@@ -5091,7 +5109,7 @@ async fn round3_local_expect_hub_check_partial_blob_disconnect_and_mcp_fast_fail
     // L4: Partial HubToNode::Blob interrupted by disconnect is cleared so reconnect retry from
     // offset 0 completes cleanly and OneShot reads it.
     {
-        let hub_id = HubId("hub_r3_blob".into());
+        let hub_id = derive_hub_id(hub_kp.public_key());
         let mut agents = HashMap::new();
         agents.insert(
             AgentId("claude-agent-acp".into()),

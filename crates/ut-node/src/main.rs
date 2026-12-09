@@ -3,8 +3,11 @@
 //! Subcommands:
 //! - `ut-node version`
 //! - `ut-node probe [--agy <bin>] [--node <bin>] [--claude-acp <entry>] [--headless]`
-//! - `ut-node run --relay <ws_url> --channel <32-hex> --hub-key <b64> --device-id <id> --identity <file> [...]`
-//! - `ut-node pair --relay <ws_url> --channel <32-hex> --hub-key <b64> (--invite-file <path> | --invite-stdin) --name <name> --identity <file>`
+//! - `ut-node run --relay <url> --hub-key <b64> --device-id <id> --identity <file> [...]`
+//! - `ut-node pair --relay <url> --hub-key <b64> (--invite-file <path> | --invite-stdin) --name <name> --identity <file>`
+//!
+//! `--relay` is the pairing link's `relay=`: a relay base URL (each connect dials
+//! `/v1/peer/<derive_hub_id(hub-key)>/<new random channel>`) or the hub's loopback `/v1/api`.
 //! - `ut-node mcp-bridge serve|connect --socket <path>`
 
 use std::collections::HashMap;
@@ -24,8 +27,9 @@ use ut_node::relay_link::{LinkError, NodeIdentity, RelayLink};
 use ut_node::supervisor::SupervisorConfig;
 use ut_node::version::build_version_report;
 use ut_protocol::api::types::{AgentId, DeviceId, HubId, PairRequest, SecretToken};
-use ut_protocol::frame::ChannelId;
 use ut_protocol::noise::NOISE_KEY_LEN;
+use ut_protocol::relay_deploy::dial;
+use ut_protocol::relay_deploy::peer_ws::{self, DialError};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -100,8 +104,8 @@ fn main() {
                  Usage:\n  \
                  ut-node version\n  \
                  ut-node probe [--agy <bin>] [--node <bin>] [--claude-acp <entry>] [--headless]\n  \
-                 ut-node pair --relay <url> --channel <hex> --hub-key <b64> (--invite-file <path> | --invite-stdin) --name <name> --identity <path>\n  \
-                 ut-node run --relay <url> --channel <hex> --hub-key <b64> --device-id <id> --identity <path> [--expect-hub <id>]\n  \
+                 ut-node pair --relay <url> --hub-key <b64> (--invite-file <path> | --invite-stdin) --name <name> --identity <path>\n  \
+                 ut-node run --relay <url> --hub-key <b64> --device-id <id> --identity <path> [--expect-hub <id>]\n  \
                  ut-node mcp-bridge serve|connect --socket <path>",
                 env!("CARGO_PKG_VERSION"),
                 ut_protocol::PROTOCOL_VERSION
@@ -249,23 +253,8 @@ fn read_invite_secret(opts: &HashMap<String, String>) -> Result<SecretToken, Str
     Err("missing invite secret: pass --invite-file <path> or --invite-stdin".into())
 }
 
-/// Normalize `--relay` + `--channel`: if `--relay` does not already include `/v1/channel/`,
-/// append `/v1/channel/<channel>` so callers may pass either a relay base URL or full channel URL.
-fn resolve_channel_url(relay: &str, channel: ChannelId) -> String {
-    let trimmed = relay.trim_end_matches('/');
-    if trimmed.contains("/v1/channel/") {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}/v1/channel/{channel}")
-    }
-}
-
 async fn cmd_pair(opts: &HashMap<String, String>) -> Result<(), String> {
     let relay = require_flag(opts, "relay")?;
-    let channel: ChannelId = require_flag(opts, "channel")?
-        .parse()
-        .map_err(|e| format!("invalid --channel: {e}"))?;
-    let relay_url = resolve_channel_url(relay, channel);
     let hub_key = decode_hub_key(require_flag(opts, "hub-key")?)?;
     let invite_secret = read_invite_secret(opts)?;
     let name = require_flag(opts, "name")?;
@@ -276,7 +265,7 @@ async fn cmd_pair(opts: &HashMap<String, String>) -> Result<(), String> {
     let mut runtime = NodeRuntime::new(cfg);
     let hello = runtime.build_hello(false).await;
 
-    let mut link = RelayLink::connect(&relay_url, channel, &hub_key)
+    let mut link = RelayLink::connect_peer(relay, &hub_key)
         .await
         .map_err(|e| e.to_string())?;
     let res = link
@@ -347,10 +336,6 @@ fn spawn_stop_bridge(
 
 async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
     let relay = require_flag(opts, "relay")?;
-    let channel: ChannelId = require_flag(opts, "channel")?
-        .parse()
-        .map_err(|e| format!("invalid --channel: {e}"))?;
-    let relay_url = resolve_channel_url(relay, channel);
     let hub_key = decode_hub_key(require_flag(opts, "hub-key")?)?;
     let device_id = DeviceId(require_flag(opts, "device-id")?.to_string());
     let identity_path = PathBuf::from(require_flag(opts, "identity")?);
@@ -370,8 +355,9 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
 
     // B: Reconnect loop (seat-state-machine.md §5). Terminal hub refusals (WrongHub /
     // DeviceRevoked / UpgradeRequired, G5) stop immediately without silently switching hubs.
-    let mut backoff = Duration::from_secs(1);
-    let max_backoff = Duration::from_secs(30);
+    // Relay contract dial rules: full-jitter backoff, HTTP floors (429/503 ≥ 3 s, 401/403 ≥ 60 s),
+    // 400/404 stop (retrying can't fix the URL).
+    let mut attempt: u32 = 0;
     let mut final_err: Option<String> = None;
 
     while !*stop_rx.borrow() {
@@ -379,18 +365,25 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
         let connect_res = tokio::select! {
             biased;
             _ = wait_for_stop(&mut stop_rx) => break,
-            r = RelayLink::connect(&relay_url, channel, &hub_key) => r,
+            r = RelayLink::connect_peer(relay, &hub_key) => r,
         };
         let mut link = match connect_res {
             Ok(l) => l,
             Err(e) => {
-                tracing::warn!(error = %e, retry_in_s = backoff.as_secs(), "relay connect failed; retrying");
+                let wait = match retry_after(&e, attempt) {
+                    Ok(w) => w,
+                    Err(why) => {
+                        final_err = Some(why);
+                        break;
+                    }
+                };
+                attempt = attempt.saturating_add(1);
+                tracing::warn!(error = %e, retry_in_ms = wait.as_millis() as u64, "relay connect failed; retrying");
                 tokio::select! {
                     biased;
                     _ = wait_for_stop(&mut stop_rx) => break,
-                    _ = tokio::time::sleep(backoff) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
-                backoff = (backoff * 2).min(max_backoff);
                 continue;
             }
         };
@@ -405,7 +398,7 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
         };
         let welcome = match auth_res {
             Ok(w) => {
-                backoff = Duration::from_secs(1);
+                attempt = 0;
                 w
             }
             Err(LinkError::Refused(r)) => {
@@ -418,13 +411,14 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
             }
             Err(e) => {
                 link.close().await;
-                tracing::warn!(error = %e, retry_in_s = backoff.as_secs(), "node auth failed; retrying");
+                let wait = dial::backoff(attempt, Duration::ZERO, peer_ws::jitter());
+                attempt = attempt.saturating_add(1);
+                tracing::warn!(error = %e, retry_in_ms = wait.as_millis() as u64, "node auth failed; retrying");
                 tokio::select! {
                     biased;
                     _ = wait_for_stop(&mut stop_rx) => break,
-                    _ = tokio::time::sleep(backoff) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
-                backoff = (backoff * 2).min(max_backoff);
                 continue;
             }
         };
@@ -451,16 +445,19 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
                 break;
             }
             Ok(()) | Err(_) => {
+                // A link that ran is a fresh start: the first redial waits up to 1 s (jittered),
+                // so nodes behind one NAT don't redial in lockstep.
+                let wait = dial::backoff(attempt, Duration::ZERO, peer_ws::jitter());
+                attempt = attempt.saturating_add(1);
                 tracing::warn!(
-                    retry_in_s = backoff.as_secs(),
+                    retry_in_ms = wait.as_millis() as u64,
                     "relay link closed; reconnecting"
                 );
                 tokio::select! {
                     biased;
                     _ = wait_for_stop(&mut stop_rx) => break,
-                    _ = tokio::time::sleep(backoff) => {}
+                    _ = tokio::time::sleep(wait) => {}
                 }
-                backoff = (backoff * 2).min(max_backoff);
             }
         }
     }
@@ -476,28 +473,36 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
     }
 }
 
+/// Wait before the next dial after `err`, or `Err` when retrying can't help (relay contract).
+fn retry_after(err: &LinkError, attempt: u32) -> Result<Duration, String> {
+    let floor = match err {
+        LinkError::Dial(DialError::Http(s)) => match dial::on_http(*s) {
+            (dial::PeerAction::Stop, _) => {
+                return Err(format!(
+                    "relay refused the connection with HTTP {s}; check the relay URL"
+                ));
+            }
+            (_, floor) => floor,
+        },
+        _ => Duration::ZERO,
+    };
+    Ok(dial::backoff(attempt, floor, peer_ws::jitter()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn resolve_channel_url_appends_channel_path_when_missing() {
-        let cid: ChannelId = "0123456789abcdef0123456789abcdef".parse().unwrap();
-        assert_eq!(
-            resolve_channel_url("ws://127.0.0.1:7840", cid),
-            "ws://127.0.0.1:7840/v1/channel/0123456789abcdef0123456789abcdef"
-        );
-        assert_eq!(
-            resolve_channel_url("wss://relay.example.invalid/", cid),
-            "wss://relay.example.invalid/v1/channel/0123456789abcdef0123456789abcdef"
-        );
-        assert_eq!(
-            resolve_channel_url(
-                "wss://relay.example.invalid/v1/channel/0123456789abcdef0123456789abcdef",
-                cid
-            ),
-            "wss://relay.example.invalid/v1/channel/0123456789abcdef0123456789abcdef"
-        );
+    fn dial_retries_follow_the_relay_rules() {
+        let http = |s| LinkError::Dial(DialError::Http(s));
+        assert!(retry_after(&http(404), 0).is_err());
+        assert!(retry_after(&http(400), 3).is_err());
+        assert!(retry_after(&http(429), 0).unwrap() >= dial::MIN_BACKOFF_BUSY);
+        assert!(retry_after(&http(503), 9).unwrap() >= dial::MIN_BACKOFF_BUSY);
+        assert!(retry_after(&http(401), 0).unwrap() >= dial::MIN_BACKOFF_AUTH);
+        assert!(retry_after(&LinkError::Closed, 0).unwrap() <= Duration::from_secs(1));
+        assert!(retry_after(&LinkError::Closed, 20).unwrap() <= dial::MAX_BACKOFF);
     }
 
     #[tokio::test]
