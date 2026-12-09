@@ -46,8 +46,9 @@ use crate::acp::session::{
 use crate::bridge::{ForwardedMcpCall, HubMcpBridge};
 use crate::git_ops::{
     capture_workspace_snapshot_async, compute_git_diff_async, create_turn_snapshot_async,
-    diff_workspace_snapshots_async, inspect_head_state_async, is_git_repo, next_snapshot_seq_async,
-    prepare_workdir_async, remove_worktree_async,
+    diff_workspace_snapshots_async, inspect_head_state_async, is_git_repo, is_scratch_dir,
+    next_snapshot_seq_async, prepare_workdir_async, remove_lane_scratch_dir, remove_worktree_async,
+    sweep_scratch_dirs,
 };
 use crate::journal::{EventJournal, Resend};
 use crate::oneshot::{DEFAULT_ONESHOT_TIMEOUT, run_oneshot};
@@ -350,6 +351,7 @@ enum PreparedDispatch {
         required_rules_seq: u64,
     },
     Release {
+        lane: LaneId,
         detached_lane: Option<Arc<ManagedLane>>,
     },
     RunCommand {
@@ -864,7 +866,10 @@ impl RuntimeInner {
             }
             NodeCmd::Release { fence } => {
                 let detached_lane = self.detach_lane_for_release(&fence.lane);
-                PreparedDispatch::Release { detached_lane }
+                PreparedDispatch::Release {
+                    lane: fence.lane.clone(),
+                    detached_lane,
+                }
             }
             NodeCmd::RunCommand {
                 fence,
@@ -975,7 +980,11 @@ impl RuntimeInner {
                 self.cmd_start_session(*start, starting, required_rules_seq)
                     .await
             }
-            PreparedDispatch::Release { detached_lane } => {
+            PreparedDispatch::Release {
+                lane,
+                detached_lane,
+            } => {
+                let released = detached_lane.is_some();
                 if let Some(ml) = detached_lane {
                     let acquired =
                         tokio::time::timeout(Duration::from_secs(3), ml.lane.lock()).await;
@@ -992,6 +1001,14 @@ impl RuntimeInner {
                             }
                         }
                     }
+                }
+                // A one-shot lane's scratch cwd goes with it.
+                if released {
+                    let cache = self.config.cache_dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        remove_lane_scratch_dir(&cache, &lane.0)
+                    })
+                    .await;
                 }
                 CommandOutcome::Ok
             }
@@ -1477,7 +1494,13 @@ impl RuntimeInner {
             start.fence.epoch.unwrap_or(0),
         )
         .await;
-        let repo_for_seat = is_git_repo_async(cwd.clone()).await.then_some(cwd.clone());
+        // A scratch cwd is not a project: no seat repo, no snapshots, no HEAD reports for it.
+        let scratch = is_scratch_dir(&self.config.cache_dir, &cwd);
+        let repo_for_seat = if scratch {
+            None
+        } else {
+            is_git_repo_async(cwd.clone()).await.then_some(cwd.clone())
+        };
 
         // 必修 1: Re-check cancellation, draining, and `can_start_turn` right before registering
         // the lane into `seat` and `lanes`, so a `Cancel` or `SeatRevoke` during startup can NEVER
@@ -2243,7 +2266,10 @@ impl RuntimeInner {
             } else {
                 stop_reason
             };
-            let (snapshot, head) = if stop_reason == StopReason::Fenced {
+            let scratch = is_scratch_dir(&me.config.cache_dir, &ml.cwd);
+            let (snapshot, head) = if scratch {
+                (None, None)
+            } else if stop_reason == StopReason::Fenced {
                 (None, inspect_head_state_async(ml.cwd.clone()).await)
             } else {
                 let turn_seq = ml.turn_seq.load(Ordering::SeqCst);
@@ -2480,6 +2506,7 @@ impl NodeRuntime {
         if blobs_dir.exists() {
             let _ = std::fs::remove_dir_all(&blobs_dir);
         }
+        sweep_scratch_dirs(&config.cache_dir);
         let pins_path = config.cache_dir.join("external-pins.json");
         let pins = ExternalPinStore::load(&pins_path).unwrap_or_default();
         let (out_tx, out_rx) = mpsc::unbounded_channel();

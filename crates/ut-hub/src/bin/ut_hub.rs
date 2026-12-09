@@ -210,6 +210,10 @@ fn node_options() -> Result<NodeOptions, String> {
     if let Some(v) = ms("UT_SEAT_TAKEOVER_MS")? {
         o.seat.takeover_ms = v;
     }
+    // The seat ticker must look at least once per heartbeat when heartbeats are shortened.
+    o.tick = o.tick.min(std::time::Duration::from_millis(
+        u64::from(o.heartbeat_ms).max(50),
+    ));
     if !(i64::from(o.heartbeat_ms) < i64::from(o.lease_ms)
         && i64::from(o.lease_ms) < o.seat.takeover_ms)
     {

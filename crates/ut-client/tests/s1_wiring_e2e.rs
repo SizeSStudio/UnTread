@@ -12,6 +12,9 @@
 //! 2. `seat_epoch_fence`: freeze the seat node past the takeover; the hub moves the epoch on, the old
 //!    epoch's late chunks never land, and after the node comes back a new run goes through.
 
+// Drives processes with POSIX signals (`kill -STOP/-CONT/-TERM`).
+#![cfg(unix)]
+
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -48,7 +51,7 @@ fn bin_dir() -> PathBuf {
 }
 
 fn bin(name: &str) -> PathBuf {
-    let p = bin_dir().join(name);
+    let p = bin_dir().join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
     assert!(
         p.exists(),
         "{} missing: run `cargo build --workspace --bins` (or `cargo test --workspace`) first",
@@ -78,7 +81,10 @@ struct Proc {
 
 impl Proc {
     fn spawn(name: &'static str, mut cmd: Command, logs: &Path) -> Self {
-        let log = logs.join(format!("{name}-{}.log", std::process::id()));
+        // Tests in this binary run in parallel in one process: a counter keeps their logs apart.
+        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let log = logs.join(format!("{name}-{}-{n}.log", std::process::id()));
         let err = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -140,7 +146,20 @@ impl Proc {
         self.child.id().expect("running")
     }
 
+    /// SIGTERM first so `ut-node` runs its shutdown (kills the agents' process groups), then SIGKILL.
     async fn stop(mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .status();
+            if tokio::time::timeout(Duration::from_secs(5), self.child.wait())
+                .await
+                .is_ok()
+            {
+                return;
+            }
+        }
         let _ = self.child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
     }
@@ -701,13 +720,195 @@ async fn relay_restart_mcp_blob_and_no_event_loss() {
         }
         let recover_s = t_kill.elapsed();
         assert_each_chunk_once(&d.run_text(&run2));
-        assert!(d.session.connection.state().is_connected());
+        // The hub re-registers its own relay link after the restart too, which may cost the desktop
+        // one more redial: it must end up connected, not be connected at this exact instant.
+        d.pump_until(Duration::from_secs(15), "the desktop connected after the restart", |d| {
+            d.session.connection.state().is_connected()
+        })
+        .await;
         eprintln!(
             "E2E-NUMBERS paired_s={:.2} turn_s={:.2} blob_1p5mib_s={:.2} relay_restart_to_turn_done_s={:.2}",
             t_paired.as_secs_f64(),
             turn_s.as_secs_f64(),
             blob_s.as_secs_f64(),
             recover_s.as_secs_f64()
+        );
+    })
+    .await;
+    if res.is_err() {
+        panic!("timed out\n{}", stack.dump());
+    }
+    for p in [stack.node.take(), stack.hub.take(), stack.relay.take()]
+        .into_iter()
+        .flatten()
+    {
+        p.stop().await;
+    }
+}
+
+/// Text of every item of `run` on `lane`, in timeline order.
+fn lane_run_text(d: &Desktop, lane: &LaneId, run: &RunId) -> String {
+    d.session
+        .store
+        .items_for_lane(lane)
+        .iter()
+        .filter(|i| i.run_id.as_ref() == Some(run))
+        .filter_map(|i| i.text.clone())
+        .collect()
+}
+
+/// Posts `text` to `lane` and waits until a new run there shows `last`.
+async fn lane_turn(d: &mut Desktop, lane: &LaneId, text: &str, last: &str) -> String {
+    let runs = |d: &Desktop| -> Vec<RunId> {
+        let mut v: Vec<RunId> = Vec::new();
+        for i in d.session.store.items_for_lane(lane) {
+            if let Some(r) = &i.run_id
+                && !v.contains(r)
+            {
+                v.push(r.clone());
+            }
+        }
+        v
+    };
+    let before = runs(d);
+    d.session
+        .send_command(ApiCommand::ThreadSend {
+            lane: lane.clone(),
+            text: text.to_owned(),
+            attachments: vec![],
+        })
+        .expect("send");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut next_load = Instant::now();
+    loop {
+        d.pump();
+        if Instant::now() >= next_load {
+            let _ = d.session.load_thread(lane.clone());
+            next_load = Instant::now() + Duration::from_millis(400);
+        }
+        if let Some(run) = runs(d).into_iter().find(|r| !before.contains(r)) {
+            let t = lane_run_text(d, lane, &run);
+            if t.contains(last) {
+                return t;
+            }
+        }
+        assert!(Instant::now() < deadline, "turn on {lane} did not finish");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// 12 §3.2 through the real node bridge → relay → hub: the owner in the client (`console:main`, Full)
+/// sees and may call `untread.self_profile`; the same owner in a project thread (workbench,
+/// item-level) neither sees it in `tools/list` nor may call it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn self_profile_only_reaches_full_origins_through_the_node_bridge() {
+    let mut stack = boot(&Timing {
+        heartbeat_ms: 1_000,
+        lease_ms: 30_000,
+        takeover_ms: 45_000,
+    })
+    .await;
+    let res = tokio::time::timeout(Duration::from_secs(180), async {
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+        let mut d = pair_desktop(&stack, &key_store).await;
+        let turn = serde_json::json!([
+            { "mcp": { "method": "tools/list" } },
+            { "mcp": { "method": "tools/call",
+                "params": { "name": "untread.self_profile", "arguments": {} } } },
+        ]);
+        let node = start_node(&mut stack, &turn).await;
+        give_seat(&mut d, &node).await;
+
+        let names = |list: &str| -> Vec<String> {
+            let v: serde_json::Value = serde_json::from_str(list.trim()).unwrap_or_default();
+            v.pointer("/tools")
+                .and_then(|t| t.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let split = |text: &str| -> (String, String) {
+            let after_list = text.split("mcp:tools/list:").nth(1).expect("tools/list");
+            let (list, call) = after_list
+                .split_once("mcp:tools/call:")
+                .expect("tools/call");
+            (list.to_owned(), call.to_owned())
+        };
+
+        // Full: owner in the client.
+        let main = LaneId::from(MAIN);
+        let text = lane_turn(&mut d, &main, "who am i", "mcp:tools/call:").await;
+        let (list, call) = split(&text);
+        let full = names(&list);
+        assert!(
+            full.iter().any(|n| n == "untread.self_profile"),
+            "Full list: {list}"
+        );
+        assert!(
+            !call.contains("denied") && !call.contains("unauthorized"),
+            "Full call: {call}"
+        );
+
+        // Not Full: the same owner in a project thread (workbench).
+        let proj_dir = stack.dir.path().join("node-home").join("proj");
+        std::fs::create_dir_all(&proj_dir).expect("project dir");
+        let db = rusqlite::Connection::open(stack.ut_home.join("ut.db")).expect("hub db");
+        db.busy_timeout(Duration::from_secs(5))
+            .expect("busy timeout");
+        db.execute(
+            "INSERT INTO projects(id, slug, name, node_id, root_path, created_at, updated_at)
+             VALUES ('pj_e2e', 'e2e', 'e2e', ?1, ?2, 0, 0)",
+            rusqlite::params![node.0, proj_dir.to_string_lossy()],
+        )
+        .expect("seed project");
+        drop(db);
+        d.session
+            .send_command(ApiCommand::ThreadCreate {
+                project: Some(ut_protocol::api::types::ProjectId("pj_e2e".into())),
+                title: Some("workbench".into()),
+                role: None,
+                agent: None,
+                workdir: None,
+            })
+            .expect("thread create");
+        let mut lane = None;
+        d.pump_until(Duration::from_secs(20), "the project thread", |d| {
+            lane = d
+                .session
+                .store
+                .threads
+                .iter()
+                .find(|(_, t)| t.project_id.as_ref().is_some_and(|p| p.0 == "pj_e2e"))
+                .map(|(l, _)| l.clone());
+            lane.is_some()
+        })
+        .await;
+        let lane = lane.expect("lane");
+        let text = lane_turn(&mut d, &lane, "who am i here", "mcp:tools/call:").await;
+        let (list, call) = split(&text);
+        let narrow = names(&list);
+        assert!(
+            !narrow.is_empty(),
+            "the hub listed tools for the workbench run: {list}"
+        );
+        for hidden in [
+            "untread.self_profile",
+            "untread.self_write",
+            "untread.rules_write",
+        ] {
+            assert!(
+                !narrow.iter().any(|n| n == hidden),
+                "{hidden} visible: {list}"
+            );
+        }
+        assert!(
+            call.contains("denied")
+                || call.contains("unauthorized")
+                || call.contains("not allowed"),
+            "workbench self_profile call must be refused: {call}"
         );
     })
     .await;
