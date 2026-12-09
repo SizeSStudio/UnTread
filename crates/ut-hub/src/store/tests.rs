@@ -351,8 +351,8 @@ const FROZEN_SECTIONS: [&str; 4] = [
     "e24a91eb9be873c88232bb3a8533c73cffdff4d6e165b3e77791a1bc269ca3ad",
     // 3: outbox status/lock/fixed-column triggers + outbox.retries (#364, round 3).
     "2e9926e34751a44000cce81f8dfb2efda91c7290b43dc17088ff226f98c756c6",
-    // 4: messages.parent_ref / root_ref / mention_refs (#367).
-    "6e5f7121f6c0e91fe07c9868a2bb9057ea22d7fcb7e56fc6de5edb0364078714",
+    // 4: messages.parent_ref / root_ref / mention_refs + events.reviewed_ref (#367, round 3).
+    "903a82651467193017b89a9d31883140b33dbf4a6779e2ab7c9e48e8c6b7adaa",
 ];
 
 fn section_hash(sql: &str) -> String {

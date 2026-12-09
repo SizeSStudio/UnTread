@@ -785,8 +785,11 @@ WHEN (NEW.body IS NOT OLD.body OR NEW.content_hash IS NOT OLD.content_hash)
 BEGIN SELECT RAISE(ABORT, 'outbox: text changes only through an edit (new version, lock cleared)'); END;
 
 -- @migration 4：分拣认「回过」要用飞书的回复关系（#367 评审）。thread_ref 只放话题 id（omt_…，不是消息 id）；
--- 直接回复的那条和回复链的根分开存；被 @ 的人按 open_id 存，@ 匹配不再按显示名做子串查找。
+-- 直接回复的那条和回复链的根分开存；被 @ 的人按 open_id 存，@ 匹配不再按显示名做子串查找；「@所有人」
+-- 存保留值 `@_all`。events.reviewed_ref（第三轮）：本人回过的 reply/decide 事项不由代码直接关，交给下一批
+-- 提示词由模型判断；模型判「还没了结」时记下它看过的那条本人回复，同一条回复不再重复问。
 PRAGMA user_version = 4;
 ALTER TABLE messages ADD COLUMN parent_ref TEXT;    -- 直接回复的那条（飞书 parent_id）
 ALTER TABLE messages ADD COLUMN root_ref TEXT;      -- 回复链的根（飞书 root_id）
 ALTER TABLE messages ADD COLUMN mention_refs TEXT;  -- 被 @ 的人，JSON 数组（open_id）
+ALTER TABLE events ADD COLUMN reviewed_ref TEXT;  -- 模型最近一次判「还没了结」时看过的那条本人回复

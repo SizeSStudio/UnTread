@@ -9,6 +9,10 @@ use serde_json::Value;
 
 use crate::feishu::event::{ImMessageReceiveV1, MessageMention};
 
+/// Feishu's key for「@所有人」(`@_all` in the content; the mention, when listed, has no open id). Stored
+/// as is in `messages.mention_refs` as a reserved value: triage treats it like an @ of the owner.
+pub const MENTION_ALL: &str = "@_all";
+
 /// A mentioned user: placeholder key in the text (`@_user_1`), id if Feishu gave one, display name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mention {

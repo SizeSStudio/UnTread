@@ -16,16 +16,22 @@
 //!   (`root_id`), `thread` (topic id), `mentions` (names; `本人` is the owner), `p2p` for one-to-one chats.
 //!   The rule is the production one ([`crate::triage::answered_by`]), called directly.
 //! - `expect.events[].msgs`: the messages that make up one thing the owner would chase (granularity).
-//! - `must`: needs a reply or a decision — missing one (or raising it at another `level`, when the gold
-//!   gives one) fails the run outright (Q10: 0 misses).
+//! - `must`: needs a reply or a decision — missing one fails the run outright (Q10: 0 misses). So does
+//!   raising it at another `level` when the gold gives one, or below `reply` when it does not (the floor's
+//!   `watch` is a safety net, not a hit).
 //! - `state`: `open` (default) — the owner should be reminded; `done` — the owner already answered, so the
 //!   code must close it. An open gold event the code closed counts as missed; a done one left open counts
-//!   as a false alarm, like raised chitchat.
+//!   as「该关没关」, reported on its own (`left_open_rate`), not mixed into the chitchat rate.
 //! - `chitchat`: messages that must not become events.
 //!
-//! Candidate file (when scoring outputs produced elsewhere): JSON Lines `{"id": "g001", "events":
-//! [{"msgs": ["m1"], "level": "reply", "state": "open"}]}` (`level` and `state` optional; `state`
-//! defaults to `open`).
+//! Model answers file (outputs produced elsewhere, e.g. on the init machine): JSON Lines `{"id": "g001",
+//! "answer": "<the agent's raw text>"}`, or `{"id": "g002", "error": "…"}` for a call that failed. Every
+//! answer goes through [`run_answer`] — the production validator, floor and closing rule — so raw model
+//! output is never scored directly; a failed call takes the give-up path (each message a `watch` event).
+//!
+//! Known deviation from live: one case = one batch, and no open events carried over from earlier batches
+//! (live, an owner reply to an earlier `reply` / `decide` event is judged in the next batch's「已有事项」;
+//! here such a reply is only judged in the same batch it arrives with).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,7 +39,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::roles::ResolvedRole;
 use crate::triage::{
-    BatchMessage, ChatMsg, TriageAgent, TriageError, build_prompt, owner_replied, propose,
+    BatchMessage, ChatMsg, LEVELS, TriageAgent, TriageError, build_prompt, give_up_event,
+    owner_replied, propose,
 };
 
 /// How the owner appears in gold `sender` / `mentions`.
@@ -43,6 +50,8 @@ pub const OWNER_NAME: &str = "本人";
 pub const MAX_CHITCHAT_FALSE_RATE: f64 = 0.05;
 pub const MIN_GRANULARITY_RATE: f64 = 0.85;
 pub const MAX_MISS_RATE: f64 = 0.05;
+/// Gold `done` events left open (「该关没关」) ※: not in Q10, same bar as chitchat.
+pub const MAX_LEFT_OPEN_RATE: f64 = 0.05;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoldMessage {
@@ -154,14 +163,18 @@ pub fn batch_of(case: &GoldCase) -> Vec<BatchMessage> {
             chat: m.chat.clone(),
             sender: m.sender.clone(),
             text: m.text.clone(),
-            mentions_owner: m.mentions.iter().any(|n| n == OWNER_NAME),
+            // Same widening as live: @所有人 and a reply to one of the owner's messages count as an @.
+            mentions_owner: m.mentions.iter().any(|n| n == OWNER_NAME || n == "所有人")
+                || m.reply_to
+                    .as_deref()
+                    .is_some_and(|p| case.messages.iter().any(|o| o.owner && o.msg_ref == p)),
             owner_replied_after: owner_replied(c, &chat),
             context_only: false,
         })
         .collect()
 }
 
-/// Runs the candidate agent over one case with the production prompt, validator, floor and closing rule.
+/// Runs the candidate agent over one case with the production prompt, then [`run_answer`].
 pub async fn run_case(
     agent: &dyn TriageAgent,
     role: &ResolvedRole,
@@ -169,11 +182,30 @@ pub async fn run_case(
     tz_offset_min: i32,
 ) -> Result<CandidateCase, TriageError> {
     let batch = batch_of(case);
+    let answer = agent.run(role, &build_prompt(&batch, tz_offset_min)).await;
+    run_answer(case, answer)
+}
+
+/// One model answer through the production validator, floor and closing rule. A failed call (or an answer
+/// the validator cannot read) takes the give-up path: every message the owner did not write becomes a
+/// `watch` event quoting it, as live raises them once it gives up — never a silent skip.
+pub fn run_answer(
+    case: &GoldCase,
+    answer: Result<String, TriageError>,
+) -> Result<CandidateCase, TriageError> {
+    let batch = batch_of(case);
     let chat = chat_of(case);
-    let answer = agent
-        .run(role, &build_prompt(&batch, tz_offset_min))
-        .await?;
-    let events = propose(Some(&answer), &batch, &chat, |_| None)?
+    let proposed = match answer.and_then(|a| propose(Some(&a), &batch, &chat, |_| None)) {
+        Ok(p) => p,
+        Err(TriageError::Store(e)) => return Err(TriageError::Store(e)),
+        Err(_) => batch
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.msg.from_owner)
+            .map(|(i, m)| (give_up_event(i, m), false))
+            .collect(),
+    };
+    let events = proposed
         .into_iter()
         .map(|(e, answered)| CandidateEvent {
             msgs: e
@@ -191,6 +223,37 @@ pub async fn run_case(
     })
 }
 
+/// A line of the model answers file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnswerCase {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Runs every answer through [`run_answer`] (matched to gold by `id`; unknown ids ignored).
+pub fn candidates_from_answers(
+    gold: &[GoldCase],
+    answers: &[AnswerCase],
+) -> Result<Vec<CandidateCase>, TriageError> {
+    let by_id: BTreeMap<&str, &GoldCase> = gold.iter().map(|g| (g.id.as_str(), g)).collect();
+    answers
+        .iter()
+        .filter_map(|a| by_id.get(a.id.as_str()).map(|g| (*g, a)))
+        .map(|(g, a)| {
+            let answer = match &a.answer {
+                Some(t) => Ok(t.clone()),
+                None => Err(TriageError::Agent(
+                    a.error.clone().unwrap_or_else(|| "no answer".into()),
+                )),
+            };
+            run_answer(g, answer)
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CaseScore {
     pub id: String,
@@ -205,6 +268,10 @@ pub struct CaseScore {
     /// Of `missed`: the code closed it as answered although the gold says it is still open.
     pub wrongly_closed: usize,
     pub must_missed: usize,
+    /// Gold events the owner already answered (`done`): the code should close them.
+    pub should_close: usize,
+    /// Of those, left open (「该关没关」).
+    pub left_open: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -214,8 +281,10 @@ pub struct EvalReport {
     pub chitchat_false_rate: f64,
     /// Gold events matched by exactly one candidate event that touches no other gold event.
     pub granularity_rate: f64,
-    /// Gold events no candidate event touches.
+    /// Gold events no candidate event touches (or `must` ones raised too low).
     pub miss_rate: f64,
+    /// Gold `done` events left open / gold `done` events.
+    pub left_open_rate: f64,
     pub must_missed: usize,
     pub pass: bool,
     /// Cases with no candidate output at all (counted as all-missed).
@@ -247,8 +316,8 @@ pub fn score_case(gold: &GoldCase, cand: &CandidateCase) -> CaseScore {
         .map(|e| set(&e.msgs))
         .collect();
     let raised: BTreeSet<&String> = open.iter().flat_map(|(s, _)| s.iter()).collect();
-    let mut chitchat = gold.expect.chitchat.len();
-    let mut chitchat_raised = gold
+    let chitchat = gold.expect.chitchat.len();
+    let chitchat_raised = gold
         .expect
         .chitchat
         .iter()
@@ -262,11 +331,12 @@ pub fn score_case(gold: &GoldCase, cand: &CandidateCase) -> CaseScore {
         .filter(|(_, e)| e.state != "done")
         .map(|(i, e)| (i, set(&e.msgs)))
         .collect();
+    let (mut should_close, mut left_open) = (0, 0);
     for g in gold.expect.events.iter().filter(|e| e.state == "done") {
-        chitchat += 1;
+        should_close += 1;
         let g = set(&g.msgs);
         if open.iter().any(|(c, _)| !c.is_disjoint(&g)) {
-            chitchat_raised += 1;
+            left_open += 1;
         }
     }
     let (mut granularity_ok, mut missed, mut wrongly_closed, mut must_missed) = (0, 0, 0, 0);
@@ -278,11 +348,17 @@ pub fn score_case(gold: &GoldCase, cand: &CandidateCase) -> CaseScore {
             .filter(|(_, (c, _))| !c.is_disjoint(g))
             .map(|(i, _)| i)
             .collect();
-        let level_ok = ge.level.as_deref().is_none_or(|want| {
-            touching
+        let rank = |l: &str| LEVELS.iter().position(|x| *x == l);
+        let level_ok = match ge.level.as_deref() {
+            Some(want) => touching
                 .iter()
-                .any(|ci| open[*ci].1.is_some_and(|l| l == want))
-        });
+                .any(|ci| open[*ci].1.is_some_and(|l| l == want)),
+            // A must without a level needs at least `reply`: the floor's `watch` is not a hit.
+            None if ge.must => touching
+                .iter()
+                .any(|ci| open[*ci].1.and_then(rank) >= rank("reply")),
+            None => true,
+        };
         if touching.is_empty() || (ge.must && !level_ok) {
             missed += 1;
             if touching.is_empty() && closed.iter().any(|c| !c.is_disjoint(g)) {
@@ -311,6 +387,8 @@ pub fn score_case(gold: &GoldCase, cand: &CandidateCase) -> CaseScore {
         missed,
         wrongly_closed,
         must_missed,
+        should_close,
+        left_open,
     }
 }
 
@@ -336,14 +414,17 @@ pub fn score(gold: &[GoldCase], cands: &[CandidateCase]) -> EvalReport {
     let chitchat_false_rate = rate(sum(|c| c.chitchat_raised), sum(|c| c.chitchat));
     let granularity_rate = rate(sum(|c| c.granularity_ok), sum(|c| c.gold_events));
     let miss_rate = rate(sum(|c| c.missed), sum(|c| c.gold_events));
+    let left_open_rate = rate(sum(|c| c.left_open), sum(|c| c.should_close));
     let must_missed = sum(|c| c.must_missed);
     EvalReport {
         cases: gold.len(),
         chitchat_false_rate,
         granularity_rate,
         miss_rate,
+        left_open_rate,
         must_missed,
         pass: chitchat_false_rate <= MAX_CHITCHAT_FALSE_RATE
+            && left_open_rate <= MAX_LEFT_OPEN_RATE
             && granularity_rate >= MIN_GRANULARITY_RATE
             && miss_rate <= MAX_MISS_RATE
             && must_missed == 0,

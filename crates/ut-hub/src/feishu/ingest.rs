@@ -19,7 +19,7 @@ use tracing::{debug, info, warn};
 use crate::feishu::FeishuError;
 use crate::feishu::client::{ReconnectBackfillHook, ReconnectContext};
 use crate::feishu::event::{CardActionTrigger, EventHandler, EventHeader, FeishuEvent};
-use crate::feishu::message::IncomingMessage;
+use crate::feishu::message::{IncomingMessage, MENTION_ALL};
 use crate::feishu::openapi::{BoxFut, MessageHistory};
 use crate::feishu::redact::Redactor;
 use crate::lane::{
@@ -259,11 +259,15 @@ fn store_message(
         .unwrap_or_else(|| "unknown".to_owned());
 
     // Reply relations and mentions stay as refs: triage decides "answered" from them (migration 4).
-    let mentions: Vec<&str> = msg
+    let mut mentions: Vec<&str> = msg
         .mentions
         .iter()
         .filter_map(|m| m.open_id.as_deref())
         .collect();
+    // 「@所有人」 reaches the owner too: kept as a reserved value so triage can treat it like an @.
+    if msg.mentions.iter().any(|m| m.key == MENTION_ALL) || msg.content.contains(MENTION_ALL) {
+        mentions.push(MENTION_ALL);
+    }
     let mention_refs = (!mentions.is_empty())
         .then(|| serde_json::to_string(&mentions))
         .transpose()

@@ -63,6 +63,22 @@ impl TriageAgent for Scripted {
     }
 }
 
+/// `events`, plus every「已有事项」shown marked settled: a model that accepts each owner reply it is shown.
+fn settling(events: serde_json::Value) -> Arc<Scripted> {
+    Scripted::new(move |p| {
+        let n = p.lines().filter(|l| l.starts_with("[E")).count();
+        let mut v = events.clone();
+        v["settled"] = json!((0..n).map(|i| format!("E{i}")).collect::<Vec<_>>());
+        v.to_string()
+    })
+}
+
+/// Message lines of a prompt (not the「已有事项」ones).
+fn msg_lines(p: &str) -> impl Iterator<Item = &str> {
+    p.lines()
+        .filter(|l| l.starts_with('[') && !l.starts_with("[E"))
+}
+
 struct Rig {
     _dir: TempDir,
     store: Store,
@@ -370,7 +386,7 @@ async fn acceptance_1_owner_reply_seen_after_reconnect_closes_the_event() {
         .await;
     r.say("om_fake_dm_q", DM, BAILEY, T0 + 2000, "明天的会还开吗")
         .await;
-    let agent = Scripted::fixed(json!({ "events": [
+    let agent = settling(json!({ "events": [
         { "msgs": [0], "kind": "ask", "level": "reply", "summary": "Alex 问今天能否给结论" },
         { "msgs": [1], "kind": "ask", "level": "reply", "summary": "Bailey 问预算表谁来填" },
         { "msgs": [2], "kind": "ask", "level": "reply", "summary": "Bailey 问明天的会还开不开" }
@@ -407,8 +423,14 @@ async fn acceptance_1_owner_reply_seen_after_reconnect_closes_the_event() {
         .unwrap();
     assert_eq!(rep.inserted, 3);
 
-    let rep = r.triage(agent).run_once().await.unwrap();
-    assert_eq!(rep.events_done, 2);
+    // Reply-level events: the model is shown the two owner replies and judges them settled.
+    let rep = r.triage(agent.clone()).run_once().await.unwrap();
+    assert_eq!((rep.reviewed, rep.events_done), (2, 2));
+    let last = agent.prompts.lock().unwrap().last().cloned().unwrap();
+    assert!(
+        last.contains("本人回复：可以，下午给") && last.contains("本人回复：开"),
+        "{last}"
+    );
     let states: Vec<String> = r.events().into_iter().map(|e| e.3).collect();
     assert_eq!(states, ["done", "open", "done"]);
     let d = r.digest();
@@ -514,7 +536,7 @@ async fn a_reply_before_the_events_last_message_does_not_close_it() {
     r.say("om_fake_a2", GROUP, ALEX, T0 + 2_000, "另外合同谁签？")
         .await;
     // The model merges both asks into one event (fine granularity-wise).
-    let agent = Scripted::fixed(json!({ "events": [
+    let agent = settling(json!({ "events": [
         { "msgs": [0, 2], "kind": "ask", "level": "reply", "summary": "Alex 问预算表和合同" }
     ]}));
     r.triage(agent.clone()).run_once().await.unwrap();
@@ -552,7 +574,7 @@ async fn topic_replies_count_only_while_the_asker_is_quiet() {
         Rel::default(),
     )
     .await;
-    let agent = Scripted::fixed(json!({ "events": [
+    let agent = settling(json!({ "events": [
         { "msgs": [0], "kind": "ask", "level": "reply", "summary": "Alex 问测试环境" },
         { "msgs": [1], "kind": "ask", "level": "reply", "summary": "Bailey 问上线时间" }
     ]}));
@@ -573,7 +595,7 @@ async fn topic_replies_count_only_while_the_asker_is_quiet() {
         },
     )
     .await;
-    r.say("om_fake_o2", GROUP, OWNER, T0 + 1_100, "@Bailey 明天定")
+    r.say("om_fake_o2", GROUP, OWNER, T0 + 1_100, "@Bailey 周三上线")
         .await;
     r.triage(agent.clone()).run_once().await.unwrap();
     assert_eq!(
@@ -598,7 +620,7 @@ async fn topic_replies_count_only_while_the_asker_is_quiet() {
     .await;
     let agent2 = Scripted::new(|p| {
         if p.contains("别的办法") {
-            json!({ "events": [{ "msgs": [p.lines().filter(|l| l.starts_with('[')).position(|l| l.contains("别的办法")).unwrap()], "kind": "ask", "level": "reply", "summary": "Alex 追问" }] }).to_string()
+            json!({ "events": [{ "msgs": [msg_lines(p).position(|l| l.contains("别的办法")).unwrap()], "kind": "ask", "level": "reply", "summary": "Alex 追问" }] }).to_string()
         } else {
             json!({ "events": [] }).to_string()
         }
@@ -611,7 +633,7 @@ async fn topic_replies_count_only_while_the_asker_is_quiet() {
         GROUP,
         OWNER,
         T0 + 3_000,
-        "@Bailey 明天定",
+        "@Bailey 周三上线",
         Rel {
             mentions: vec![(BAILEY, "Bailey")],
             ..Rel::default()
@@ -694,7 +716,7 @@ async fn owner_dm_replies_reach_the_prompt_as_context() {
 /// Review #367 medium 6: a message the model keeps failing on is found (the batch is halved), logged and
 /// skipped; the others are triaged.
 #[tokio::test]
-async fn a_message_that_breaks_the_model_is_isolated_and_skipped() {
+async fn a_message_that_breaks_the_model_is_isolated_and_raised_as_watch() {
     let r = rig().await;
     r.say("om_fake_g1", GROUP, ALEX, T0, "周五交报告").await;
     r.say("om_fake_bad", GROUP, ALEX, T0 + 1_000, "☠坏消息☠")
@@ -719,6 +741,13 @@ async fn a_message_that_breaks_the_model_is_isolated_and_skipped() {
         }
     }
     assert_eq!(gave_up, 1);
+    // Round 3 #10: giving up raises a watch event quoting the message, not a silent skip.
+    let evs = r.events();
+    assert!(
+        evs.iter()
+            .any(|e| e.1 == "watch" && e.2.contains("坏消息") && e.3 == "open"),
+        "{evs:?}"
+    );
     let statuses: Vec<(String, String)> = r
         .store
         .read_blocking(|c| {
@@ -733,7 +762,7 @@ async fn a_message_that_breaks_the_model_is_isolated_and_skipped() {
         statuses,
         [
             ("om_fake_g1".to_owned(), "done".to_owned()),
-            ("om_fake_bad".to_owned(), "skipped".to_owned()),
+            ("om_fake_bad".to_owned(), "done".to_owned()),
             ("om_fake_g2".to_owned(), "done".to_owned()),
         ]
     );
@@ -784,10 +813,19 @@ fn scoring_catches_split_merge_chitchat_level_closure_and_must_misses() {
     .unwrap();
     let rep = score(&gold, &cands);
     // g001 split in two (granularity miss), chitchat m5 raised; g002's event missed; g003 answered but left
-    // open (a false reminder); g004 still open but closed by the code (a must miss).
+    // open (「该关没关」, its own column, not chitchat); g004 still open but closed by the code (a must miss).
     assert!(rep.missing_candidates.is_empty());
     let g003 = rep.per_case.iter().find(|c| c.id == "g003").unwrap();
-    assert_eq!((g003.chitchat, g003.chitchat_raised), (2, 1));
+    assert_eq!(
+        (
+            g003.chitchat,
+            g003.chitchat_raised,
+            g003.should_close,
+            g003.left_open
+        ),
+        (1, 0, 1, 1)
+    );
+    assert_eq!(rep.left_open_rate, 1.0);
     let g004 = rep.per_case.iter().find(|c| c.id == "g004").unwrap();
     assert_eq!(
         (g004.missed, g004.wrongly_closed, g004.must_missed),
@@ -801,6 +839,18 @@ fn scoring_catches_split_merge_chitchat_level_closure_and_must_misses() {
             .unwrap();
     let rep = score(&gold[..1], &wrong_level);
     assert_eq!(rep.must_missed, 1, "{rep:?}");
+    // Round 3 #12: a must without a level needs at least `reply`; the floor's `watch` is not a hit.
+    let mut no_level = gold[0].clone();
+    no_level.expect.events[0].level = None;
+    let floor_only: Vec<CandidateCase> =
+        parse_jsonl(r#"{"id":"g001","events":[{"msgs":["m1","m2","m3","m4"],"level":"watch"}]}"#)
+            .unwrap();
+    let rep = score(std::slice::from_ref(&no_level), &floor_only);
+    assert_eq!(rep.must_missed, 1, "{rep:?}");
+    let decided: Vec<CandidateCase> =
+        parse_jsonl(r#"{"id":"g001","events":[{"msgs":["m1","m2","m3","m4"],"level":"decide"}]}"#)
+            .unwrap();
+    assert_eq!(score(&[no_level], &decided).must_missed, 0);
     let none = score(&gold, &[]);
     assert_eq!(
         none.must_missed, 2,
@@ -855,4 +905,334 @@ async fn run_case_uses_the_production_prompt_validator_floor_and_closing() {
         "{}",
         prompts[2]
     );
+}
+
+// ------------------------------------------------------------------ round 3 (Q10: 0 misses)
+
+/// Fails every call as "agent unavailable" while `down` is set.
+struct Flaky {
+    down: std::sync::atomic::AtomicBool,
+    inner: Arc<Scripted>,
+}
+
+impl TriageAgent for Flaky {
+    fn run<'a>(
+        &'a self,
+        role: &'a ResolvedRole,
+        prompt: &'a str,
+    ) -> BoxFut<'a, Result<String, TriageError>> {
+        Box::pin(async move {
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(TriageError::Agent("no node".into()));
+            }
+            self.inner.run(role, prompt).await
+        })
+    }
+}
+
+/// Regression (round 3 #9, reproduced: 6 decide messages all lost): an unavailable agent only backs off.
+#[tokio::test]
+async fn an_unavailable_agent_never_costs_a_message() {
+    let r = rig().await;
+    for i in 0..6 {
+        r.say(
+            &format!("om_fake_d{i}"),
+            GROUP,
+            ALEX,
+            T0 + i * 1_000,
+            &format!("第 {i} 件要你拍板：选 A 还是 B？"),
+        )
+        .await;
+    }
+    let flaky = Arc::new(Flaky {
+        down: true.into(),
+        inner: Scripted::new(|p| {
+            let n = msg_lines(p).count();
+            json!({ "events": (0..n).map(|i| json!({ "msgs": [i], "kind": "decision", "level": "decide", "summary": format!("拍板 {i}") })).collect::<Vec<_>>() }).to_string()
+        }),
+    });
+    let t = Triage::new(
+        r.store.clone(),
+        flaky.clone(),
+        RolesHandle::fixed(RoleTable::defaults()),
+        TriageConfig {
+            backoff: std::time::Duration::ZERO,
+            ..TriageConfig::default()
+        },
+    );
+    for _ in 0..40 {
+        assert!(matches!(t.run_once().await, Err(TriageError::Agent(_))));
+    }
+    let pending: i64 = r
+        .store
+        .read_blocking(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT count(*) FROM messages WHERE triage_status = 'pending'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(pending, 6, "nothing skipped while the agent was away");
+    flaky.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let rep = t.run_once().await.unwrap();
+    assert_eq!((rep.events_open, rep.gave_up), (6, 0));
+    assert!(r.events().iter().all(|e| e.1 == "decide"));
+
+    // A call that never returns counts as unavailable too.
+    struct Hang;
+    impl TriageAgent for Hang {
+        fn run<'a>(
+            &'a self,
+            _role: &'a ResolvedRole,
+            _prompt: &'a str,
+        ) -> BoxFut<'a, Result<String, TriageError>> {
+            Box::pin(std::future::pending())
+        }
+    }
+    r.say(
+        "om_fake_late",
+        GROUP,
+        ALEX,
+        T0 + 9_000,
+        "还有一件：签不签？",
+    )
+    .await;
+    let t = Triage::new(
+        r.store.clone(),
+        Arc::new(Hang),
+        RolesHandle::fixed(RoleTable::defaults()),
+        TriageConfig {
+            backoff: std::time::Duration::ZERO,
+            agent_timeout: std::time::Duration::from_millis(20),
+            ..TriageConfig::default()
+        },
+    );
+    for _ in 0..5 {
+        assert!(matches!(t.run_once().await, Err(TriageError::Agent(_))));
+    }
+}
+
+/// Round 3 #9: a message that breaks the model alone is not given up on without proof that the model works.
+#[tokio::test]
+async fn a_lone_bad_message_is_not_given_up_without_proof() {
+    let r = rig().await;
+    r.say("om_fake_bad", GROUP, ALEX, T0, "☠坏消息☠").await;
+    let t = r.triage(Scripted::new(|_| "崩了".into()));
+    for _ in 0..20 {
+        assert!(matches!(t.run_once().await, Err(TriageError::Output(_))));
+    }
+    assert!(r.events().is_empty());
+    let status: String = r
+        .store
+        .read_blocking(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT triage_status FROM messages WHERE msg_ref = 'om_fake_bad'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(status, "pending");
+}
+
+/// Round 3 #11: @ of the owner never ends as fyi; @所有人 and a reply to the owner's message count as an @.
+#[tokio::test]
+async fn mentions_of_the_owner_all_and_follow_ups_are_floored() {
+    let r = rig().await;
+    r.say("om_fake_owner_said", GROUP, OWNER, T0, "方案我发群里了")
+        .await;
+    r.send(
+        "om_fake_at",
+        GROUP,
+        ALEX,
+        T0 + 1_000,
+        "@本人 看下这个",
+        Rel {
+            mentions: vec![(OWNER, "本人")],
+            ..Rel::default()
+        },
+    )
+    .await;
+    let mut all = crate::feishu::message::IncomingMessage::from_history(
+        &history_item(
+            "om_fake_all",
+            GROUP,
+            BAILEY,
+            T0 + 2_000,
+            "@_all 明天几点集合？",
+        ),
+        Some("group".into()),
+    );
+    all.mentions = vec![Mention {
+        key: crate::feishu::message::MENTION_ALL.into(),
+        open_id: None,
+        name: "所有人".into(),
+    }];
+    r.ingest.ingest(all).await.unwrap();
+    r.reply(
+        "om_fake_follow",
+        GROUP,
+        BAILEY,
+        T0 + 3_000,
+        "那预算部分谁写",
+        "om_fake_owner_said",
+    )
+    .await;
+    let stored: Option<String> = r
+        .store
+        .read_blocking(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT mention_refs FROM messages WHERE msg_ref = 'om_fake_all'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(stored.as_deref(), Some("[\"@_all\"]"));
+    // The model calls the @ fyi and skips the other two.
+    let agent = Scripted::new(|p| {
+        let i = msg_lines(p).position(|l| l.contains("看下这个")).unwrap();
+        json!({ "events": [{ "msgs": [i], "kind": "info", "level": "fyi", "summary": "Alex 让看" }] })
+            .to_string()
+    });
+    r.triage(agent).run_once().await.unwrap();
+    let evs = r.events();
+    assert_eq!(evs.len(), 3, "{evs:?}");
+    assert!(
+        evs.iter().all(|e| e.1 == "watch" && e.3 == "open"),
+        "{evs:?}"
+    );
+}
+
+/// Round 3 #11: a deferral does not close a reply / decide matter; other replies are judged by the model.
+#[tokio::test]
+async fn deferrals_keep_reply_events_open_and_the_model_judges_the_rest() {
+    let r = rig().await;
+    r.say("om_fake_q1", GROUP, ALEX, T0, "合同今天能签吗？")
+        .await;
+    r.say("om_fake_q2", GROUP, BAILEY, T0 + 500, "报价按哪版？")
+        .await;
+    let first = json!({ "events": [
+        { "msgs": [0], "kind": "decision", "level": "decide", "summary": "Alex 问合同今天能不能签" },
+        { "msgs": [1], "kind": "ask", "level": "reply", "summary": "Bailey 问报价版本" }
+    ]});
+    r.triage(Scripted::fixed(first.clone()))
+        .run_once()
+        .await
+        .unwrap();
+    r.reply(
+        "om_fake_o1",
+        GROUP,
+        OWNER,
+        T0 + 1_000,
+        "收到，明天看",
+        "om_fake_q1",
+    )
+    .await;
+    r.reply(
+        "om_fake_o2",
+        GROUP,
+        OWNER,
+        T0 + 1_100,
+        "按第二版",
+        "om_fake_q2",
+    )
+    .await;
+    // A model that says "not settled" for everything: both stay open, each remembers its reply.
+    let stubborn = Scripted::fixed(json!({ "events": [], "settled": [] }));
+    let rep = r.triage(stubborn.clone()).run_once().await.unwrap();
+    assert_eq!(rep.reviewed, 2);
+    assert_eq!(r.states(), ["open", "open"]);
+    // Not asked again about the same replies.
+    let rep = r.triage(stubborn).run_once().await.unwrap();
+    assert_eq!(rep.reviewed, 0);
+    // A new owner reply is shown; a model that settles everything closes the real answer, but the
+    // deferral stays open whatever the model says (keyword fallback).
+    r.reply(
+        "om_fake_o3",
+        GROUP,
+        OWNER,
+        T0 + 2_000,
+        "好，按第二版走",
+        "om_fake_q2",
+    )
+    .await;
+    r.reply(
+        "om_fake_o4",
+        GROUP,
+        OWNER,
+        T0 + 2_100,
+        "稍后回",
+        "om_fake_q1",
+    )
+    .await;
+    let rep = r
+        .triage(settling(json!({ "events": [] })))
+        .run_once()
+        .await
+        .unwrap();
+    assert_eq!(rep.reviewed, 2);
+    assert_eq!(r.states(), ["open", "done"]);
+    // In-batch: the model raising a decide matter whose only reply is a deferral leaves it open.
+    r.say("om_fake_q3", GROUP, ALEX, T0 + 3_000, "下周的预算批不批？")
+        .await;
+    r.reply(
+        "om_fake_o5",
+        GROUP,
+        OWNER,
+        T0 + 3_100,
+        "回头说",
+        "om_fake_q3",
+    )
+    .await;
+    let agent = Scripted::new(|p| {
+        let i = msg_lines(p).position(|l| l.contains("预算批不批")).unwrap();
+        json!({ "events": [{ "msgs": [i], "kind": "decision", "level": "decide", "summary": "Alex 问预算" }] })
+            .to_string()
+    });
+    r.triage(agent).run_once().await.unwrap();
+    assert_eq!(r.states(), ["open", "done", "open"]);
+}
+
+#[test]
+fn deferral_fallback_and_settled_parsing() {
+    assert!(looks_deferral(Some("收到，明天看")));
+    assert!(looks_deferral(Some("稍后")));
+    assert!(
+        looks_deferral(None),
+        "a reply the code cannot read keeps it open"
+    );
+    assert!(!looks_deferral(Some("按第二版")));
+    assert!(!looks_deferral(Some(
+        "收到，合同条款我都看过了没问题，今天下午就签，你把盖章版发我"
+    )));
+    assert_eq!(
+        parse_settled(r#"{"events":[],"settled":["E1","e0",2,"E9"]}"#, 3),
+        [0, 1, 2]
+    );
+    assert!(parse_settled("not json", 3).is_empty());
+}
+
+/// Round 3 #12: the eval runs raw answers through the production path; a failed call takes the give-up
+/// path (watch), which a `must` gold event does not accept.
+#[test]
+fn eval_runs_answers_through_the_production_path() {
+    let gold = sample_gold();
+    let answers: Vec<eval::AnswerCase> = parse_jsonl(
+        r#"{"id":"g001","error":"timed out"}
+{"id":"g003","answer":"{\"events\":[{\"msgs\":[0],\"kind\":\"decision\",\"level\":\"decide\",\"summary\":\"Dana 问合同\"}]}"}"#,
+    )
+    .unwrap();
+    let cands = eval::candidates_from_answers(&gold, &answers).unwrap();
+    assert_eq!(cands.len(), 2);
+    assert!(
+        cands[0]
+            .events
+            .iter()
+            .all(|e| e.level.as_deref() == Some("watch") && e.state == "open")
+    );
+    assert_eq!(cands[1].events[0].state, "done", "closing rule applied");
+    let rep = score(&gold[..1], &cands[..1]);
+    assert_eq!(rep.must_missed, 1, "give-up watch is not a hit for a must");
 }
