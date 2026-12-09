@@ -851,3 +851,63 @@ async fn only_rules_md_takes_the_rules_channel() {
         .await;
     assert!(!denied.ok, "{denied:?}");
 }
+
+/// Round 2 N1 (底线, reproduced on this branch): `self_profile` on an owner run in a personal thread
+/// that belongs to a project returned the birth info. With hub-core's venue rule that run is on the
+/// workbench: no profile, and `self_read` of the profile gives title and size only. The same holds
+/// for another person's DM and a personal task lane; the owner's own DM still gets it.
+#[tokio::test]
+async fn self_profile_never_reaches_project_threads_other_dms_or_tasks() {
+    let fx = MemFixture::new();
+    fx.memory
+        .write_page(
+            "self.yaml",
+            "birth:\n  year: 1987\n  city: FableTown\n",
+            "seed profile",
+        )
+        .await
+        .unwrap();
+    fx.base
+        .sql(
+            "INSERT INTO projects(id, slug, name, root_path, created_at, updated_at)
+             VALUES ('pj_n1m', 'n1m', 'N1M', '/n1m', 0, 0)",
+            Vec::new(),
+        )
+        .await;
+    for (i, (lane, kind, project)) in [
+        ("th_n1m_proj", "general", true),
+        ("feishu:dm:colleague", "feishu", false),
+        ("task:t_n1m", "task", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = format!("r_n1m_{i}");
+        fx.base
+            .seed_run(lane, kind, "personal", &run, OriginKind::Owner, None)
+            .await;
+        if project {
+            fx.base
+                .sql(
+                    "UPDATE lanes SET project_id = 'pj_n1m' WHERE id = ?1",
+                    vec![lane.to_owned().into()],
+                )
+                .await;
+        }
+        let tok = fx.base.issue_on(lane, &run, OriginKind::Owner, None).await;
+        let prof = fx.call(&tok, "untread.self_profile", json!({})).await;
+        assert!(!prof.ok, "{lane}: {prof:?}");
+        let read = fx
+            .call(&tok, "untread.self_read", json!({ "path": "self.yaml" }))
+            .await;
+        let text = format!("{prof:?} {read:?}");
+        assert!(
+            !text.contains("FableTown") && !text.contains("1987"),
+            "{lane}: {text}"
+        );
+    }
+    let own_dm = fx.issue("r_n1m_dm", OriginKind::Owner, Venue::Dm).await;
+    let prof = fx.call(&own_dm, "untread.self_profile", json!({})).await;
+    assert!(prof.ok, "{prof:?}");
+    assert_eq!(prof.result["parsed"]["birth"]["city"], "FableTown");
+}
