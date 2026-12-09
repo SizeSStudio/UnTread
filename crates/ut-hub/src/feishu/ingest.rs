@@ -37,6 +37,17 @@ pub const DEFAULT_BACKFILL_SLACK: Duration = Duration::from_secs(30);
 pub const DEFAULT_MAX_LOOKBACK: Duration = Duration::from_secs(24 * 3600);
 /// Stop paging a chat after this many pages; a burst that big is a re-read job, not a catch-up.
 const MAX_PAGES_PER_CHAT: usize = 200;
+/// Backfill windows end this far past "now": the host clock may lag Feishu's, and a message sent at
+/// the reconnect instant must not fall outside. Re-reading is free (rows dedupe on `msg_ref`).
+const END_SLACK_S: i64 = 60;
+/// Chats that failed in a startup catch-up are tried again after these delays.
+pub const STARTUP_RETRY: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+];
+/// Same after a reconnect, kept short: the hooks after the backfill (card re-push) wait for it.
+pub const OUTAGE_RETRY: [Duration; 2] = [Duration::from_secs(2), Duration::from_secs(10)];
 
 #[derive(Debug, thiserror::Error)]
 pub enum IngestError {
@@ -239,7 +250,11 @@ fn store_message(
 
     let chat_type = match &msg.chat_type {
         Some(t) => Some(t.clone()),
-        None => known_chat_type(tx, &msg.chat_id)?,
+        // History items carry no chat type. On a fresh database nothing is known yet, but the owner↔bot
+        // DM, when configured, is p2p by definition: the owner's words there still reach the main lane.
+        None => known_chat_type(tx, &msg.chat_id)?.or_else(|| {
+            (cfg.owner_dm_chat.as_deref() == Some(msg.chat_id.as_str())).then(|| "p2p".to_owned())
+        }),
     };
     let kind = sender_kind(tx, cfg, msg)?;
     let route = route(cfg, chat_type.as_deref(), &msg.chat_id, kind);
@@ -435,6 +450,9 @@ pub struct Backfiller {
     redactor: Redactor,
     pub slack: Duration,
     pub max_lookback: Duration,
+    /// Delays between retries of chats that failed ([`STARTUP_RETRY`], [`OUTAGE_RETRY`]; tests shrink them).
+    pub startup_retry: Vec<Duration>,
+    pub outage_retry: Vec<Duration>,
     // Reconnects can come in quick succession; overlapping passes would only duplicate API calls.
     running: tokio::sync::Mutex<()>,
 }
@@ -447,23 +465,37 @@ impl Backfiller {
             redactor,
             slack: DEFAULT_BACKFILL_SLACK,
             max_lookback: DEFAULT_MAX_LOOKBACK,
+            startup_retry: STARTUP_RETRY.to_vec(),
+            outage_retry: OUTAGE_RETRY.to_vec(),
             running: tokio::sync::Mutex::new(()),
         }
     }
 
-    /// After a reconnect: every known chat, from just before the drop until now.
+    /// After a reconnect: every known chat, from just before the drop until now, or from its own cursor
+    /// when that is older (an earlier catch-up that failed for it is redone, not lost), never further
+    /// back than `max_lookback`. Failed chats are retried ([`Self::outage_retry`]).
     pub async fn backfill_outage(
         &self,
         disconnected_at_ms: i64,
         until_ms: i64,
     ) -> Result<BackfillReport, IngestError> {
-        let from = disconnected_at_ms - self.slack.as_millis() as i64;
-        let chats = self.chats().await?;
-        let windows = chats.into_keys().map(|c| (c, from)).collect();
-        self.run(windows, until_ms).await
+        let slack = self.slack.as_millis() as i64;
+        let floor = until_ms - self.max_lookback.as_millis() as i64;
+        let from = disconnected_at_ms - slack;
+        let windows = self
+            .chats()
+            .await?
+            .into_iter()
+            .map(|(c, last)| (c, last.map_or(from, |t| (t - slack).min(from)).max(floor)))
+            .collect();
+        self.run_with_retries(windows, until_ms, &self.outage_retry)
+            .await
     }
 
-    /// At hub start: each chat from its own cursor (capped at `max_lookback`) until now.
+    /// At hub start (after the long connection is up): each chat from its own cursor (capped at
+    /// `max_lookback`) until now. Failed chats are retried with the same windows
+    /// ([`Self::startup_retry`]): live messages move the cursors meanwhile, so recomputing would skip
+    /// the gap.
     pub async fn backfill_since_cursors(
         &self,
         until_ms: i64,
@@ -476,7 +508,29 @@ impl Backfiller {
             .into_iter()
             .map(|(c, last)| (c, last.map_or(floor, |t| (t - slack).max(floor))))
             .collect();
-        self.run(windows, until_ms).await
+        self.run_with_retries(windows, until_ms, &self.startup_retry)
+            .await
+    }
+
+    async fn run_with_retries(
+        &self,
+        windows: Vec<(String, i64)>,
+        until_ms: i64,
+        delays: &[Duration],
+    ) -> Result<BackfillReport, IngestError> {
+        let (mut report, mut failed) = self.run(windows, until_ms).await?;
+        for delay in delays {
+            if failed.is_empty() {
+                break;
+            }
+            tokio::time::sleep(*delay).await;
+            let (again, still) = self.run(failed, until_ms).await?;
+            report.fetched += again.fetched;
+            report.inserted += again.inserted;
+            report.failed_chats = still.len();
+            failed = still;
+        }
+        Ok(report)
     }
 
     /// Chats to scan → their cursor (if any): every chat we have a cursor for, plus the bot's groups.
@@ -516,6 +570,10 @@ impl Backfiller {
                 }
             }
         }
+        // The owner↔bot DM is not in the group list; on a fresh database there is no cursor for it either.
+        if let Some(dm) = &self.ingest.config.owner_dm_chat {
+            out.entry(dm.clone()).or_insert(None);
+        }
         if !groups.is_empty() {
             let named: Vec<(String, String)> = groups
                 .iter()
@@ -539,15 +597,17 @@ impl Backfiller {
         Ok(out)
     }
 
+    /// One pass; returns the windows that failed (to retry as they were).
     async fn run(
         &self,
         windows: Vec<(String, i64)>,
         until_ms: i64,
-    ) -> Result<BackfillReport, IngestError> {
+    ) -> Result<(BackfillReport, Vec<(String, i64)>), IngestError> {
         let _guard = self.running.lock().await;
         let mut report = BackfillReport::default();
-        // Feishu filters on whole seconds; round outward so the window edges are included.
-        let end_s = until_ms.div_euclid(1000) + 1;
+        let mut failed = Vec::new();
+        // Feishu filters on whole seconds; round outward, with room for clock skew at the end.
+        let end_s = until_ms.div_euclid(1000) + END_SLACK_S;
         for (chat, from_ms) in windows {
             report.chats += 1;
             let start_s = from_ms.max(0).div_euclid(1000);
@@ -556,6 +616,7 @@ impl Backfiller {
                 Err(e) => {
                     report.failed_chats += 1;
                     warn!(error = %self.redactor.redact(&e.to_string()), "feishu backfill failed for one chat");
+                    failed.push((chat, from_ms));
                 }
             }
         }
@@ -566,7 +627,7 @@ impl Backfiller {
             failed = report.failed_chats,
             "feishu backfill done"
         );
-        Ok(report)
+        Ok((report, failed))
     }
 
     async fn backfill_chat(
@@ -594,7 +655,10 @@ impl Backfiller {
                             .await?,
                     );
                 }
-                let msg = IncomingMessage::from_history(item, chat_type.clone().flatten());
+                let mut msg = IncomingMessage::from_history(item, chat_type.clone().flatten());
+                if msg.chat_id.is_empty() {
+                    chat.clone_into(&mut msg.chat_id);
+                }
                 if self.ingest.ingest(msg).await?.inserted {
                     report.inserted += 1;
                 }

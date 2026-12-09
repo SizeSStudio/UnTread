@@ -1077,6 +1077,10 @@ async fn result(hub: &NodeHub, r: CommandResult) {
     let Some(pending) = lock(&hub.inner.pending).remove(&r.id) else {
         return;
     };
+    if let Pending::OneShot { call_id, .. } = &pending.what {
+        hub.one_shot_answered(call_id, r.outcome);
+        return;
+    }
     let failed = match &r.outcome {
         CommandOutcome::Rejected { reason } => Some(format!("rejected: {reason}")),
         CommandOutcome::Failed { class, message } => Some(format!("failed ({class:?}): {message}")),

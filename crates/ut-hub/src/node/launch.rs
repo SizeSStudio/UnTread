@@ -14,7 +14,8 @@ use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use ut_protocol::api::policy::{Venue, self_scope};
 use ut_protocol::api::types::{
-    AgentProbe, AgentSlot, DeviceId, Epoch, HandoffId, LaneId, RoleName, RunId, SecretToken,
+    AgentProbe, AgentSlot, AgentSpec, DeviceId, Epoch, HandoffId, LaneId, RoleName, RunId,
+    SecretToken,
 };
 use ut_protocol::api::views::{RunStatus, WorkdirView};
 use ut_protocol::node::{
@@ -94,6 +95,11 @@ fn joined(inputs: &[StartInput]) -> TurnInput {
 
 /// Node for a non-seat run: connected, has the agent ready, under `max_parallel`; best `seat_rank` first.
 async fn pick_node(hub: &NodeHub, run: &RunStart) -> Option<DeviceId> {
+    pick_node_for(hub, &run.agent).await
+}
+
+/// The online node with `agent` ready, lowest seat rank first, then the least busy.
+pub(super) async fn pick_node_for(hub: &NodeHub, agent: &AgentSpec) -> Option<DeviceId> {
     let rows: Vec<NodeRow> = hub
         .store()
         .read(|c| {
@@ -125,7 +131,7 @@ async fn pick_node(hub: &NodeHub, run: &RunStart) -> Option<DeviceId> {
         let probes: Vec<AgentProbe> = probes
             .and_then(|p| serde_json::from_str(&p).ok())
             .unwrap_or_default();
-        if !probes.iter().any(|p| p.agent == run.agent.agent && p.ready) {
+        if !probes.iter().any(|p| p.agent == agent.agent && p.ready) {
             continue;
         }
         let key = (rank.unwrap_or(i64::MAX), *running, dev.clone());

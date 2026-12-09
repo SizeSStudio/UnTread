@@ -233,6 +233,8 @@ pub(crate) struct FakeHistory {
     pub messages: Mutex<BTreeMap<String, Vec<HistoryMessage>>>,
     pub groups: Vec<ChatInfo>,
     pub failing: BTreeSet<String>,
+    /// Chats that fail this many more times, then work (a transient error).
+    pub fail_times: Mutex<BTreeMap<String, usize>>,
     pub calls: Mutex<Vec<(String, i64, i64)>>,
 }
 
@@ -264,6 +266,12 @@ impl MessageHistory for FakeHistory {
             }
             if self.failing.contains(chat_id) {
                 return Err(FeishuError::Endpoint("code=230002 bot not in chat".into()));
+            }
+            if let Some(n) = self.fail_times.lock().unwrap().get_mut(chat_id)
+                && *n > 0
+            {
+                *n -= 1;
+                return Err(FeishuError::Endpoint("code=99991400 rate limited".into()));
             }
             let all: Vec<HistoryMessage> = self
                 .messages
@@ -350,8 +358,11 @@ async fn backfill_outage_fills_gap_dedupes_and_routes_dm() {
     deleted.deleted = true;
     history.push(deleted);
 
-    let bf = Backfiller::new(ingest.clone(), history.clone(), Redactor::default());
-    // Disconnected at 200 s; slack reaches back to 170 s, so the 100 s messages are outside the window.
+    let mut bf = Backfiller::new(ingest.clone(), history.clone(), Redactor::default());
+    bf.outage_retry = vec![Duration::from_millis(1)];
+    // Disconnected at 200 s; slack reaches back to 170 s. Chats with an older cursor (the 100 s messages)
+    // start from it instead (minus slack), so a failed earlier catch-up is redone; a chat with no cursor
+    // starts at 170 s. The end has 60 s of room for clock skew.
     let report = bf.backfill_outage(200_000, 240_000).await.unwrap();
     assert_eq!(report.chats, 3);
     assert_eq!(
@@ -359,12 +370,21 @@ async fn backfill_outage_fills_gap_dedupes_and_routes_dm() {
         "one chat failing must not stop the others"
     );
     assert_eq!(report.inserted, 4);
-    assert_eq!(report.fetched, 4);
+    assert_eq!(
+        report.fetched, 5,
+        "the 100.5 s overlap is re-read and deduped"
+    );
 
     let calls = history.calls.lock().unwrap().clone();
-    assert!(
-        calls.iter().all(|(_, s, e)| *s == 170 && *e == 241),
-        "{calls:?}"
+    let starts: BTreeMap<&str, i64> = calls.iter().map(|(c, s, _)| (c.as_str(), *s)).collect();
+    assert_eq!(starts[GROUP], 70, "{calls:?}");
+    assert_eq!(starts[DM], 70, "{calls:?}");
+    assert_eq!(starts[QUIET], 170, "{calls:?}");
+    assert!(calls.iter().all(|(_, _, e)| *e == 300), "{calls:?}");
+    assert_eq!(
+        calls.iter().filter(|(c, _, _)| c == QUIET).count(),
+        2,
+        "the failing chat is retried once more"
     );
 
     let store = ingest.store();
@@ -424,6 +444,72 @@ async fn startup_backfill_starts_at_each_cursor_capped_by_lookback() {
         .collect();
     assert_eq!(calls[GROUP], (now - 60_000 - 30_000) / 1000);
     assert_eq!(calls[DM], (now - 24 * 3600 * 1000) / 1000);
+}
+
+/// #379 MF-2: a chat that failed in the startup catch-up is retried with the same window (live
+/// messages move cursors meanwhile), and on a fresh database the configured owner↔bot DM is scanned
+/// and the owner's words there still reach the main lane.
+#[tokio::test]
+async fn startup_retries_failed_chats_and_finds_the_owner_dm_on_a_fresh_db() {
+    let dir = TempDir::new().unwrap();
+    let ingest = Arc::new(Ingest::new(
+        open_store(&dir),
+        IngestConfig {
+            owner_open_id: Some(OWNER.into()),
+            owner_dm_chat: Some(DM.into()),
+            ..IngestConfig::default()
+        },
+    ));
+    let now = 10_000_000_000_i64;
+    let history = Arc::new(FakeHistory {
+        groups: vec![ChatInfo {
+            chat_id: GROUP.into(),
+            name: "项目A群".into(),
+        }],
+        fail_times: Mutex::new([(GROUP.to_owned(), 2)].into()),
+        ..FakeHistory::default()
+    });
+    history.push(history_item(
+        "om_fake_d1",
+        DM,
+        OWNER,
+        now - 5_000,
+        "停机时说的",
+    ));
+    history.push(history_item("om_fake_g1", GROUP, ALEX, now - 4_000, "群里"));
+    let mut bf = Backfiller::new(ingest.clone(), history.clone(), Redactor::default());
+    bf.startup_retry = vec![Duration::from_millis(1); 3];
+    let report = bf.backfill_since_cursors(now).await.unwrap();
+    assert_eq!(report.failed_chats, 0, "{report:?}");
+    assert_eq!(report.inserted, 2);
+    let store = ingest.store();
+    assert_eq!(
+        count(
+            store,
+            "SELECT count(*) FROM inputs WHERE lane = 'console:main'"
+        ),
+        1,
+        "the owner's DM reached the main lane"
+    );
+    assert_eq!(
+        count(
+            store,
+            "SELECT count(*) FROM messages WHERE triage_status = 'pending'"
+        ),
+        1,
+        "the group message waits for triage"
+    );
+    // Retries reuse the first window.
+    let starts: Vec<i64> = history
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(c, _, _)| c == GROUP)
+        .map(|(_, s, _)| *s)
+        .collect();
+    assert_eq!(starts.len(), 3);
+    assert!(starts.iter().all(|s| *s == starts[0]), "{starts:?}");
 }
 
 /// Round 3 #7: `chat_type` + chat + sender decide routing in one place; only the owner↔bot DM reaches
@@ -519,4 +605,20 @@ async fn owner_words_elsewhere_never_become_user_input_on_the_main_lane() {
         ),
         1
     );
+}
+
+/// Carbon FU-5: Feishu's `null` for empty lists must not fail a whole page.
+#[test]
+fn null_lists_and_missing_chat_id_parse() {
+    let item: HistoryMessage = serde_json::from_value(json!({
+        "message_id": "om_fake_n1",
+        "msg_type": "text",
+        "create_time": "1000",
+        "sender": { "id": ALEX, "id_type": "open_id", "sender_type": "user" },
+        "body": { "content": json!({ "text": "x" }).to_string() },
+        "mentions": null,
+        "deleted": null
+    }))
+    .unwrap();
+    assert!(item.mentions.is_empty() && item.chat_id.is_empty() && !item.deleted);
 }

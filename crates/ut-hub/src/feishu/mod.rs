@@ -69,3 +69,13 @@ pub enum FeishuError {
     #[error("internal error: {0}")]
     Internal(String),
 }
+
+/// `#[serde(default, deserialize_with = "null_as_default")]`: Feishu sends `"items": null` /
+/// `"mentions": null` for empty lists, and `default` alone only covers a missing field.
+pub(crate) fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de> + Default,
+{
+    Ok(<Option<T> as serde::Deserialize>::deserialize(d)?.unwrap_or_default())
+}

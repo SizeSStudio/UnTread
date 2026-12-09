@@ -83,10 +83,11 @@ struct Envelope<T> {
 }
 
 #[derive(Deserialize)]
+#[serde(bound(deserialize = "T: Deserialize<'de>"))]
 struct ListData<T> {
-    #[serde(default = "Vec::new")]
+    #[serde(default, deserialize_with = "crate::feishu::null_as_default")]
     items: Vec<T>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::feishu::null_as_default")]
     has_more: bool,
     #[serde(default)]
     page_token: Option<String>,

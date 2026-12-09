@@ -9,15 +9,19 @@
 //!
 //! Layout and key names: `docs/tech/v030/ut-home.md`.
 
+pub mod feishu_in;
 mod private_file;
 pub mod secrets;
 pub mod settings;
+pub mod triage;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::api::Api;
 use crate::config::roles::RolesHandle;
+use crate::feishu::client::ConnectionState;
+use crate::feishu::ingest::NoopCardSink;
 use crate::home::UtHome;
 use crate::lane::Lanes;
 use crate::mcp::redact::SecretRegistry;
@@ -25,6 +29,7 @@ use crate::node::NodeHub;
 use crate::store::Store;
 use crate::timers::{TimerClock, Timers};
 
+pub use feishu_in::{FeishuApp, FeishuIn, FeishuOff};
 pub use secrets::{Secrets, SecretsError};
 pub use settings::{FeishuMode, Settings, SettingsError};
 
@@ -61,7 +66,19 @@ pub struct Deps {
 /// Running services. Dropping it aborts their tasks.
 pub struct Services {
     pub timers: Timers,
+    /// `Err` = why Feishu is not running.
+    pub feishu: Result<FeishuIn, FeishuOff>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Services {
+    /// Feishu long-connection state, or why it is off.
+    pub fn feishu_state(&self) -> Result<ConnectionState, FeishuOff> {
+        self.feishu
+            .as_ref()
+            .map(|f| f.handle.state())
+            .map_err(|o| *o)
+    }
 }
 
 impl Drop for Services {
@@ -103,8 +120,43 @@ impl Boot {
     }
 
     pub async fn start(&self, deps: Deps) -> Result<Services, BootError> {
+        let mut tasks = Vec::new();
+        let app = FeishuApp::from_boot(
+            &self.settings,
+            self.secrets.feishu_app(),
+            self.secrets.redactor(),
+        )?;
+        let feishu = match &app {
+            Ok(app) => Ok(FeishuIn::start(
+                app,
+                &self.settings,
+                deps.store.clone(),
+                Arc::new(NoopCardSink),
+                None,
+                Vec::new(),
+            )?),
+            Err(off) => {
+                tracing::info!("feishu {}", off.as_str());
+                Err(*off)
+            }
+        };
+        if feishu.is_ok() && self.settings.hub.triage.enabled != Some(false) {
+            tasks.push(triage::spawn_loop(
+                deps.store.clone(),
+                deps.lanes.clone(),
+                Arc::new(deps.nodes.clone()),
+                deps.roles.clone(),
+                self.settings.triage(),
+                self.settings.triage_interval(),
+            ));
+        }
+
         let timers = Timers::new(deps.store.clone(), TimerClock::from_env());
-        let tasks = vec![timers.spawn(HashMap::new())];
-        Ok(Services { timers, tasks })
+        tasks.push(timers.spawn(HashMap::new()));
+        Ok(Services {
+            timers,
+            feishu,
+            tasks,
+        })
     }
 }

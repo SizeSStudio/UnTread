@@ -23,7 +23,10 @@ pub mod seat;
 pub(crate) mod blob_in;
 mod events;
 mod launch;
+mod oneshot;
 mod review;
+
+pub use oneshot::{OneShotError, OneShotReply};
 
 #[cfg(test)]
 mod tests;
@@ -155,6 +158,11 @@ enum Pending {
     Run(RunId),
     Interject(InterjectRequest),
     Other(&'static str),
+    /// A light-role call ([`NodeHub::one_shot`]); answered by its result, not within `ack_ms`.
+    OneShot {
+        call_id: String,
+        deadline: TsMs,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +212,9 @@ struct Inner {
     gap_acks: Mutex<HashMap<DeviceId, TsMs>>,
     /// Node → hub uploads in progress (G3, [`blob_in`]).
     blob_spools: blob_in::Spools,
+    /// Callers waiting on a one-shot result, by `call_id`.
+    one_shots:
+        Mutex<HashMap<String, tokio::sync::oneshot::Sender<ut_protocol::node::CommandOutcome>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -238,6 +249,7 @@ impl NodeHub {
                 poke: Notify::new(),
                 blob_spools: blob_in::Spools::default(),
                 gap_acks: Mutex::default(),
+                one_shots: Mutex::default(),
             }),
         }
     }
@@ -496,7 +508,11 @@ impl NodeHub {
             let mut pending = lock(&self.inner.pending);
             let ids: Vec<String> = pending
                 .iter()
-                .filter(|(_, p)| now - p.sent_at > ack_ms)
+                .filter(|(_, p)| match &p.what {
+                    // A one-shot runs a whole agent turn; its caller sets how long it waits.
+                    Pending::OneShot { deadline, .. } => now > *deadline,
+                    _ => now - p.sent_at > ack_ms,
+                })
                 .map(|(id, _)| id.clone())
                 .collect();
             ids.iter().filter_map(|id| pending.remove(id)).collect()
@@ -512,6 +528,10 @@ impl NodeHub {
                 }
                 Pending::Interject(req) => launch::not_applied(self, &req).await,
                 Pending::Other(_) => {}
+                // Dropping the waiter tells the caller.
+                Pending::OneShot { call_id, .. } => {
+                    lock(&self.inner.one_shots).remove(&call_id);
+                }
             }
         }
     }
