@@ -136,7 +136,7 @@ grep -q 'ut-v0.30.2 FAILED prev=ut-v0.30.0 rolled back to ut-v0.30.0' "$APP/depl
 ok "recover: the interrupted bad release is rolled back and its snapshot restored"
 
 if have_flock; then
-  flock "$APP/.lock" sleep 3 & holder=$!
+  flock "$APP/.lock" sleep 6 & holder=$!   # outlasts two runs that each retry the lock for ~1 s
   sleep 0.5
   ud --if-new || fail "timer while locked should exit 0"
   grep -q 'another deploy is running' "$T/out" || fail "timer did not see the lock"
