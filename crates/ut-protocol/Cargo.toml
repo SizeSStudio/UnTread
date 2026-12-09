@@ -16,6 +16,8 @@ zeroize = "=1.9.2"
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.157"
 schemars = "=1.2.3"
+# Managed-rules hash (§4.3) must be computed identically by hub and node; already in the lock via ut-hub/ut-node.
+sha2 = "=0.11.3"
 
 [dev-dependencies]
 # Only to check the example roles.yaml / ut-project.yaml deserialize into the config types.

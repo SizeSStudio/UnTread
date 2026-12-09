@@ -19,7 +19,7 @@ pub use outbox::{
 pub use policy::{
     SUMMARY_MAX_CHARS, ToolAccess, ToolId, allowed_memory_visibilities, audit_self_access,
     evaluate_tool, fold_path, is_birth_profile_path, is_private_memory_path, memory_visibility,
-    normalize_rel_path, record_self_access, scoped_summary,
+    normalize_rel_path, record_self_access, scoped_summary, scoped_title,
 };
 pub use redact::{REDACTED_MASK, SecretRegistry, redact_patterns};
 pub use server::{UntreadMcp, UntreadMcpSession};

@@ -33,14 +33,18 @@ use super::outbox::{
 };
 use super::policy::{
     ToolAccess, ToolId, allowed_memory_visibilities, audit_self_access, evaluate_tool,
-    memory_visibility, normalize_rel_path,
+    is_private_memory_path, memory_visibility, normalize_rel_path, scoped_summary, scoped_title,
 };
 use super::redact::SecretRegistry;
 use super::token::{
-    TokenAuthority, TokenError, VerifiedRun, origin_to_str, scope_to_str, venue_to_str,
+    TokenAuthority, TokenError, VerifiedRun, ensure_run_live, origin_to_str, scope_to_str,
+    venue_to_str,
 };
 use crate::config::roles::RolesHandle;
+use crate::memory::{LONG_TERM_RULES_PATH, MemoryRepo, render_managed_block};
 use crate::store::{Store, StoreError};
+
+const DEFAULT_MEMORY_MAX_CHARS: usize = 12_000;
 
 /// Hub-side `untread` MCP service shared across all active run sessions and `/node/v1` bridges.
 #[derive(Clone)]
@@ -50,6 +54,7 @@ pub struct UntreadMcp {
     roles: RolesHandle,
     outbox: Arc<dyn OutboxPort>,
     secrets: Arc<SecretRegistry>,
+    memory: Option<Arc<MemoryRepo>>,
 }
 
 impl std::fmt::Debug for UntreadMcp {
@@ -76,7 +81,18 @@ impl UntreadMcp {
             roles,
             outbox,
             secrets,
+            memory: None,
         }
+    }
+
+    /// Attaches the hub's `agent-home` [`MemoryRepo`] backend (`gix` + FTS5 + §4.3 managed rules).
+    pub fn with_memory(mut self, memory: Arc<MemoryRepo>) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    pub fn memory(&self) -> Option<&Arc<MemoryRepo>> {
+        self.memory.as_ref()
     }
 
     pub fn store(&self) -> &Store {
@@ -301,31 +317,17 @@ impl UntreadMcp {
                 }))
             }
 
-            // Wired in PR ② (`memory` + `gix` + §4.3 managed rules) and PR ③ (progress/events/messages/waiting).
-            ToolId::SelfProfile | ToolId::SelfRead | ToolId::SelfWrite | ToolId::SelfList => {
-                let target = extract_target_hint(tool, &args);
-                audit_self_access(
-                    &self.store,
-                    run,
-                    tool.name(),
-                    &target,
-                    access.grant_label(),
-                    Some("memory backend not yet attached"),
-                )
-                .await?;
-                Err(format!(
-                    "tool {} authorized (grant={}), but memory backend is not attached yet",
-                    tool.name(),
-                    access.grant_label()
-                ))
-            }
+            ToolId::SelfProfile => self.exec_self_profile(run, access).await,
+            ToolId::SelfRead => self.exec_self_read(run, access, args).await,
+            ToolId::SelfWrite => self.exec_self_write(run, access, args).await,
+            ToolId::SelfList => self.exec_self_list(run, access).await,
+            ToolId::MemoryRead => self.exec_memory_read(run, access, args).await,
+            ToolId::MemoryWrite => self.exec_memory_write(run, access, args).await,
+            ToolId::MemorySearch => self.exec_memory_search(run, args).await,
+            ToolId::RulesRead => self.exec_rules_read().await,
+            ToolId::RulesWrite => self.exec_rules_write(run, args).await,
 
-            ToolId::MemoryRead
-            | ToolId::MemoryWrite
-            | ToolId::MemorySearch
-            | ToolId::RulesRead
-            | ToolId::RulesWrite
-            | ToolId::ProgressUpdate
+            ToolId::ProgressUpdate
             | ToolId::ProgressGet
             | ToolId::EventsQuery
             | ToolId::MessagesSearch
@@ -335,6 +337,363 @@ impl UntreadMcp {
                 access.grant_label()
             )),
         }
+    }
+
+    fn require_memory(&self) -> Result<&Arc<MemoryRepo>, String> {
+        self.memory
+            .as_ref()
+            .ok_or_else(|| "memory backend is not attached to UntreadMcp".to_owned())
+    }
+
+    /// Birth info / chart profile. The matrix lets only `Owner + Full` get here.
+    async fn exec_self_profile(
+        &self,
+        run: &VerifiedRun,
+        access: ToolAccess,
+    ) -> Result<Value, String> {
+        let mem = self.require_memory()?;
+        if access != ToolAccess::Full {
+            return Err("denied: self_profile needs owner DM or client".to_owned());
+        }
+        audit_self_access(
+            &self.store,
+            run,
+            ToolId::SelfProfile.name(),
+            "self.yaml",
+            access.grant_label(),
+            None,
+        )
+        .await?;
+        match mem.read_self_profile().await.map_err(|e| e.to_string())? {
+            Some(doc) => Ok(json!({
+                "found": true,
+                "path": doc.path,
+                "parsed": doc.parsed,
+                "raw_yaml": doc.raw_yaml,
+                "history": doc.history,
+            })),
+            None => Ok(json!({ "found": false })),
+        }
+    }
+
+    /// Owner-private path for `self_read` / `self_write`: bare names live under `self/`.
+    fn self_path(raw: &str) -> Result<String, String> {
+        let raw = raw.trim();
+        let prefixed = if raw.starts_with("self/") || raw == "self.yaml" || raw == "VOICE.md" {
+            raw.to_owned()
+        } else {
+            format!("self/{raw}")
+        };
+        let rel = normalize_rel_path(&prefixed)
+            .ok_or_else(|| "invalid path: must be relative under self/".to_owned())?;
+        if !is_private_memory_path(&rel) {
+            return Err("self_read / self_write only touch private self/ paths".to_owned());
+        }
+        Ok(rel)
+    }
+
+    /// `Full`: the text. `Scoped`: file name, size and the explicit `ut_summary:` field only — the same
+    /// rule as `self_list`, and nothing at all beyond title/size for birth/profile files, so
+    /// `self_read` cannot be used to get round `self_profile` (review #3).
+    async fn exec_self_read(
+        &self,
+        run: &VerifiedRun,
+        access: ToolAccess,
+        args: Value,
+    ) -> Result<Value, String> {
+        let mem = self.require_memory()?;
+        let params: ut_protocol::mcp::PathReadArgs =
+            serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+        let rel = Self::self_path(&params.path)?;
+        if let ToolAccess::Deny(r) = access {
+            return Err(format!("denied: {r}"));
+        }
+        audit_self_access(
+            &self.store,
+            run,
+            ToolId::SelfRead.name(),
+            &rel,
+            access.grant_label(),
+            None,
+        )
+        .await?;
+        let Some(page) = mem.read_page(&rel).await.map_err(|e| e.to_string())? else {
+            return Err(format!("not found: {rel}"));
+        };
+        // ※ Round 3 new finding 6: outside `Full` the title is the file name, never a body line.
+        let title = if access == ToolAccess::Full {
+            page.title.clone()
+        } else {
+            scoped_title(&page.path)
+        };
+        let mut out = json!({
+            "path": page.path,
+            "title": title,
+            "grant": access.grant_label(),
+            "bytes": page.bytes,
+        });
+        if access == ToolAccess::Full {
+            out["content"] = json!(slice_chars(
+                &page.content,
+                params.offset.unwrap_or(0),
+                params.max_chars.unwrap_or(DEFAULT_MEMORY_MAX_CHARS),
+            ));
+        } else {
+            out["summary"] = json!(scoped_summary(&page.path, &page.content));
+            out["note"] = json!("只给标题和摘要字段：这一轮读不了整份");
+        }
+        Ok(out)
+    }
+
+    async fn exec_self_write(
+        &self,
+        run: &VerifiedRun,
+        access: ToolAccess,
+        args: Value,
+    ) -> Result<Value, String> {
+        let mem = self.require_memory()?;
+        let params: ut_protocol::mcp::PathWriteArgs =
+            serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+        let rel = Self::self_path(&params.path)?;
+        if access != ToolAccess::Full {
+            return Err("denied: self_write needs owner DM or client".to_owned());
+        }
+        audit_self_access(
+            &self.store,
+            run,
+            ToolId::SelfWrite.name(),
+            &rel,
+            access.grant_label(),
+            None,
+        )
+        .await?;
+        let msg = params
+            .commit_message
+            .unwrap_or_else(|| format!("self: update {rel}"));
+        let res = mem
+            .write_page_guarded(&rel, &params.content, &msg, Some(live_run_guard(run)))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "path": res.path,
+            "commit_sha": res.commit_sha,
+            "bytes": res.bytes,
+        }))
+    }
+
+    async fn exec_self_list(&self, run: &VerifiedRun, access: ToolAccess) -> Result<Value, String> {
+        let mem = self.require_memory()?;
+        audit_self_access(
+            &self.store,
+            run,
+            ToolId::SelfList.name(),
+            "self/",
+            access.grant_label(),
+            None,
+        )
+        .await?;
+        let mut items = mem.list_prefix("self").await.map_err(|e| e.to_string())?;
+        if let Some(p) = mem
+            .read_page("self.yaml")
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            items.insert(
+                0,
+                crate::memory::MemoryListItem {
+                    path: p.path,
+                    title: p.title,
+                    visibility: p.visibility,
+                    bytes: p.bytes,
+                    summary: None,
+                },
+            );
+        }
+        // ※ Round 3 new finding 6: an H1 can carry birth data (`# 1990-01-01 …`); outside `Full`
+        // owner-private entries show only their file name (summary only from `ut_summary:`).
+        if access != ToolAccess::Full {
+            for item in items
+                .iter_mut()
+                .filter(|i| i.visibility == crate::memory::MemoryVisibility::Owner)
+            {
+                item.title = scoped_title(&item.path);
+            }
+        }
+        Ok(json!({
+            "grant": access.grant_label(),
+            "items": items,
+        }))
+    }
+
+    /// Visibility was already checked in `dispatch_raw` before anything was read.
+    async fn exec_memory_read(
+        &self,
+        run: &VerifiedRun,
+        access: ToolAccess,
+        args: Value,
+    ) -> Result<Value, String> {
+        let mem = self.require_memory()?;
+        let params: ut_protocol::mcp::PathReadArgs =
+            serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+        let rel = normalize_rel_path(&params.path)
+            .ok_or_else(|| "invalid path: must be relative inside agent-home".to_owned())?;
+        let vis = memory_visibility(&rel);
+        if !allowed_memory_visibilities(run.origin_kind, run.self_scope).contains(&vis) {
+            return Err("denied: this memory path is owner-only".to_owned());
+        }
+        if vis == "owner" {
+            audit_self_access(
+                &self.store,
+                run,
+                ToolId::MemoryRead.name(),
+                &rel,
+                access.grant_label(),
+                None,
+            )
+            .await?;
+        }
+        let Some(page) = mem.read_page(&rel).await.map_err(|e| e.to_string())? else {
+            return Err(format!("not found: {rel}"));
+        };
+        Ok(json!({
+            "path": page.path,
+            "title": page.title,
+            "visibility": page.visibility,
+            "bytes": page.bytes,
+            "content": slice_chars(
+                &page.content,
+                params.offset.unwrap_or(0),
+                params.max_chars.unwrap_or(DEFAULT_MEMORY_MAX_CHARS),
+            ),
+        }))
+    }
+
+    async fn exec_memory_write(
+        &self,
+        run: &VerifiedRun,
+        access: ToolAccess,
+        args: Value,
+    ) -> Result<Value, String> {
+        let mem = self.require_memory()?;
+        let params: ut_protocol::mcp::PathWriteArgs =
+            serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+        let rel = normalize_rel_path(&params.path)
+            .ok_or_else(|| "invalid path: must be relative inside agent-home".to_owned())?;
+        // Only `rules.md` itself goes through the rules channel (same gate as
+        // `untread.rules_write`); `rules/…` is an ordinary path with ordinary visibility (N13).
+        if rel == LONG_TERM_RULES_PATH {
+            if access != ToolAccess::Full {
+                return Err(
+                    "denied: writing long-term rules requires owner DM or client session"
+                        .to_owned(),
+                );
+            }
+            let (res, managed) = mem
+                .write_long_term_rules_guarded(
+                    &params.content,
+                    params.commit_message.as_deref(),
+                    Some(live_run_guard(run)),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            return Ok(json!({
+                "path": res.path,
+                "commit_sha": res.commit_sha,
+                "bytes": res.bytes,
+                "managed_rules": managed,
+            }));
+        }
+        let vis = memory_visibility(&rel);
+        if !allowed_memory_visibilities(run.origin_kind, run.self_scope).contains(&vis) {
+            return Err(format!(
+                "denied: cannot write visibility '{vis}' in this session"
+            ));
+        }
+        if vis == "owner" {
+            audit_self_access(
+                &self.store,
+                run,
+                ToolId::MemoryWrite.name(),
+                &rel,
+                access.grant_label(),
+                None,
+            )
+            .await?;
+        }
+        let msg = params
+            .commit_message
+            .unwrap_or_else(|| format!("memory: update {rel}"));
+        let res = mem
+            .write_page_guarded(&rel, &params.content, &msg, Some(live_run_guard(run)))
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(json!({
+            "path": res.path,
+            "commit_sha": res.commit_sha,
+            "bytes": res.bytes,
+            "visibility": res.visibility,
+        }))
+    }
+
+    async fn exec_memory_search(&self, run: &VerifiedRun, args: Value) -> Result<Value, String> {
+        let mem = self.require_memory()?;
+        let params: ut_protocol::mcp::MemorySearchArgs =
+            serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+        let vis = allowed_memory_visibilities(run.origin_kind, run.self_scope);
+        let hits = mem
+            .search(&params.query, vis, params.limit.unwrap_or(20))
+            .await
+            .map_err(|e| e.to_string())?;
+        // N9: a `Full` search that returns owner-private snippets is a `self/` read like any other;
+        // no audit row, no result.
+        for hit in hits.iter().filter(|h| h.visibility == "owner") {
+            audit_self_access(
+                &self.store,
+                run,
+                ToolId::MemorySearch.name(),
+                &hit.path,
+                ToolAccess::Full.grant_label(),
+                None,
+            )
+            .await?;
+        }
+        Ok(json!({
+            "visibilities": vis,
+            "hits": hits,
+        }))
+    }
+
+    async fn exec_rules_read(&self) -> Result<Value, String> {
+        let mem = self.require_memory()?;
+        let managed = mem.read_managed_rules().await.map_err(|e| e.to_string())?;
+        let block = render_managed_block(&managed);
+        Ok(json!({
+            "path": LONG_TERM_RULES_PATH,
+            "managed_rules": managed,
+            "managed_block": block,
+        }))
+    }
+
+    async fn exec_rules_write(&self, run: &VerifiedRun, args: Value) -> Result<Value, String> {
+        let mem = self.require_memory()?;
+        let params: ut_protocol::mcp::RulesWriteArgs =
+            serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+        let (res, managed) = mem
+            .write_long_term_rules_guarded(
+                &params.content,
+                params.commit_message.as_deref(),
+                Some(live_run_guard(run)),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        let block = render_managed_block(&managed);
+        Ok(json!({
+            "path": res.path,
+            "commit_sha": res.commit_sha,
+            "bytes": res.bytes,
+            "managed_rules": managed,
+            "managed_block": block,
+        }))
     }
 
     /// Queues an outbound draft. In one `ut.db` transaction: return the row already queued for this
@@ -454,6 +813,13 @@ impl UntreadMcp {
             "note": "Queued in outbox (queued_unsent). The message has NOT been sent yet; do not tell the user it was sent.",
         }))
     }
+}
+
+/// N10: a memory write lands only if the run is still live (and its seat epoch unchanged) in the
+/// same `ut.db` transaction that indexes it; otherwise the commit is rolled back.
+fn live_run_guard(run: &VerifiedRun) -> crate::memory::WriteGuard {
+    let run = run.clone();
+    Box::new(move |tx| ensure_run_live(tx, &run).map_err(|e| format!("run no longer live: {e}")))
 }
 
 /// Error inside the `untread.send` write transaction (any `Err` rolls it back).
@@ -589,5 +955,23 @@ fn extract_target_hint(tool: ToolId, args: &Value) -> String {
         ToolId::SelfProfile => "self.yaml".to_owned(),
         ToolId::SelfList => "self/".to_owned(),
         _ => tool.name().to_owned(),
+    }
+}
+
+/// Slices `text` by Unicode char count, prepending an explicit truncation header if cut (never silent).
+fn slice_chars(text: &str, offset: usize, max_chars: usize) -> String {
+    let total = text.chars().count();
+    let max_chars = max_chars.max(1);
+    let part: String = text.chars().skip(offset).take(max_chars).collect();
+    let end = offset.saturating_add(part.chars().count()).min(total);
+    if offset > 0 || end < total {
+        let next_hint = if end < total {
+            format!("，接着读用 offset={end}")
+        } else {
+            String::new()
+        };
+        format!("（读到 {end} / 共 {total} 字{next_hint}）\n{part}")
+    } else {
+        part
     }
 }
