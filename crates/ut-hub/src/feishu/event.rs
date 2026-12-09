@@ -173,7 +173,7 @@ pub struct EventMessage {
     pub chat_type: String,
     pub message_type: String,
     pub content: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::feishu::null_as_default")]
     pub mentions: Vec<MessageMention>,
     #[serde(default)]
     pub user_agent: Option<String>,

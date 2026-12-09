@@ -1681,3 +1681,126 @@ async fn ws_card_click_on_an_approval_card_acks_under_3s_and_approves() {
     assert_eq!(status, tag(&OutboxStatus::Approved));
     handle.close().await.expect("clean shutdown");
 }
+
+/// Card clicks take the whole card budget, messages a store write; records the order per chat.
+struct LoadHandler {
+    card_delay: Duration,
+    msg_delay: Duration,
+    seen: Mutex<Vec<(String, String)>>,
+}
+
+impl EventHandler for LoadHandler {
+    fn handle(
+        &self,
+        event: FeishuEvent,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<Value>, FeishuError>> + Send + '_>> {
+        Box::pin(async move {
+            match &event {
+                FeishuEvent::CardActionTrigger { .. } => tokio::time::sleep(self.card_delay).await,
+                FeishuEvent::ImMessageReceiveV1 { event: e, .. } => {
+                    tokio::time::sleep(self.msg_delay).await;
+                    self.seen
+                        .lock()
+                        .unwrap()
+                        .push((e.message.chat_id.clone(), e.message.message_id.clone()));
+                }
+                FeishuEvent::Unknown { .. } => {}
+            }
+            Ok(None)
+        })
+    }
+}
+
+fn im_message_in(chat: &str, message_id: &str) -> Vec<u8> {
+    let mut v: Value = serde_json::from_slice(&sample_im_message_json("load")).unwrap();
+    v["header"]["event_id"] = json!(format!("ev_{message_id}"));
+    v["event"]["message"]["chat_id"] = json!(chat);
+    v["event"]["message"]["message_id"] = json!(message_id);
+    serde_json::to_vec(&v).unwrap()
+}
+
+/// #379 MF-3 load test: a burst of slow card clicks and messages across chats. Each frame is acked
+/// within the budget counted from when it was sent (no head-of-line wait behind slower frames), pings
+/// keep the connection up, and messages of one chat are still handled in the order they came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ws_burst_of_slow_frames_acks_each_within_budget_and_keeps_chat_order() {
+    let cfg = ServerClientConfig {
+        reconnect_count: -1,
+        reconnect_interval_secs: 5,
+        reconnect_nonce_secs: 0,
+        ping_interval_secs: 5, // 100 ms at the test timing unit
+    };
+    let mut gw = FakeGateway::start(cfg.clone(), cfg, 0).await;
+    let handler = Arc::new(LoadHandler {
+        card_delay: Duration::from_millis(1_000),
+        msg_delay: Duration::from_millis(150),
+        seen: Mutex::new(Vec::new()),
+    });
+    let client = FeishuWsClient::new(
+        test_ws_config(gw.http_url.clone()),
+        Arc::clone(&handler) as Arc<dyn EventHandler>,
+        Arc::new(NoopBackfillHook),
+    )
+    .expect("build client");
+    let handle = client.start();
+    gw.wait_for_connections(1, Duration::from_secs(3)).await;
+
+    let chats = ["oc_fake_c1", "oc_fake_c2", "oc_fake_c3"];
+    let mut sent = std::collections::HashMap::new();
+    let mut seq = 500u64;
+    for round in 0..4 {
+        for _ in 0..2 {
+            seq += 1;
+            sent.insert(seq, Instant::now());
+            gw.send_frame(make_data_frame(
+                seq,
+                &format!("om_fake_card_{seq}"),
+                message_type::CARD,
+                1,
+                0,
+                sample_card_action_json(),
+            ));
+        }
+        for chat in chats {
+            seq += 1;
+            sent.insert(seq, Instant::now());
+            gw.send_frame(make_data_frame(
+                seq,
+                &format!("om_fake_frame_{seq}"),
+                message_type::EVENT,
+                1,
+                0,
+                im_message_in(chat, &format!("om_fake_{chat}_{round}")),
+            ));
+        }
+    }
+    let total = sent.len();
+    let mut worst = Duration::ZERO;
+    for _ in 0..total {
+        let ack = gw.recv_ack(Duration::from_secs(5)).await;
+        let lat = ack.received_at.duration_since(sent[&ack.frame.seq_id]);
+        worst = worst.max(lat);
+        let payload: AckPayload =
+            serde_json::from_slice(ack.frame.payload.as_deref().unwrap()).unwrap();
+        assert_eq!(payload.code, 200, "frame {} timed out", ack.frame.seq_id);
+    }
+    // Serial handling would be 8 × 1 s + 12 × 150 ms ≈ 9.8 s for the last ack. Each chat's four
+    // messages in a row take ~600 ms; a card ~1 s.
+    assert!(worst < Duration::from_millis(1_400), "worst ack {worst:?}");
+    eprintln!(
+        "[load] {total} frames, worst ack {:.0} ms",
+        worst.as_secs_f64() * 1000.0
+    );
+    assert_eq!(handle.state(), ConnectionState::Connected);
+    let seen = handler.seen.lock().unwrap().clone();
+    for chat in chats {
+        let order: Vec<&str> = seen
+            .iter()
+            .filter(|(c, _)| c == chat)
+            .map(|(_, m)| m.as_str())
+            .collect();
+        let want: Vec<String> = (0..4).map(|r| format!("om_fake_{chat}_{r}")).collect();
+        assert_eq!(order, want, "{chat} out of order");
+    }
+    handle.close().await.expect("clean shutdown");
+}

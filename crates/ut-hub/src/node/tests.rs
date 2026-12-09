@@ -2628,3 +2628,85 @@ async fn light_runs_with_native_tools_on_are_marked() {
     assert!(!roles.native_tools_open.contains(&RoleName::Main));
     assert!(!roles.native_tools_open.contains(&RoleName::Review));
 }
+
+/// hub-boot #379 MF-1: light calls go out as `NodeCmd::OneShot` (no session, no bridge), wait past
+/// `ack_ms` for the agent's answer, and carry the D22 tools mark back.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_shot_goes_out_as_one_shot_and_waits_for_its_result() {
+    let r = rig_with(fast()).await;
+    let mut node = connect_as(&r.hub, "dev_mac", vec![probe("agy", false)], None, vec![]);
+    let agent = AgentSpec {
+        agent: AgentId("agy".into()),
+        model: None,
+    };
+    let hub = r.hub.clone();
+    let a = agent.clone();
+    let call = tokio::spawn(async move {
+        hub.one_shot(
+            RoleName::Triage,
+            a,
+            "sort these".into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+    });
+    let (id, req) = loop {
+        let c = node.command().await;
+        if let NodeCmd::OneShot(o) = c.cmd {
+            break (c.id, o);
+        }
+    };
+    assert_eq!(req.role, RoleName::Triage);
+    assert_eq!(req.prompt, "sort these");
+    assert!(req.data.is_empty());
+    // Longer than `ack_ms` (400 ms): a one-shot is not expired like a run command.
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    node.send(NodeFrame::Result(CommandResult {
+        id,
+        outcome: CommandOutcome::OneShot {
+            call_id: req.call_id.clone(),
+            output: "{\"events\":[]}".into(),
+            cost_usd: None,
+            native_tools_unrestricted: true,
+        },
+    }))
+    .await;
+    let reply = call.await.unwrap().unwrap();
+    assert_eq!(reply.output, "{\"events\":[]}");
+    assert!(reply.native_tools_open);
+    assert_eq!(reply.node, DeviceId("dev_mac".into()));
+    let tokens: i64 = val(&r.store, "SELECT count(*) FROM bridge_tokens".into()).await;
+    assert_eq!(tokens, 0, "no bridge token for a light call");
+
+    // Unanswered: the caller's timeout, and the waiter is gone.
+    let err = r
+        .hub
+        .one_shot(
+            RoleName::Triage,
+            agent,
+            "p".into(),
+            None,
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, OneShotError::Timeout);
+    assert!(lock(&r.hub.inner.one_shots).is_empty());
+    // An agent no node has ready.
+    let err = r
+        .hub
+        .one_shot(
+            RoleName::Triage,
+            AgentSpec {
+                agent: AgentId("claude".into()),
+                model: None,
+            },
+            "p".into(),
+            None,
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OneShotError::NoNode(_)), "{err:?}");
+}

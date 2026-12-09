@@ -144,6 +144,7 @@ impl Boot {
             tasks.push(triage::spawn_loop(
                 deps.store.clone(),
                 deps.lanes.clone(),
+                Arc::new(deps.nodes.clone()),
                 deps.roles.clone(),
                 self.settings.triage(),
                 self.settings.triage_interval(),

@@ -1,178 +1,179 @@
-//! Triage wiring: [`LaneTriageAgent`] makes the `triage` role's one-shot call through an ordinary lane,
-//! and [`spawn_loop`] runs [`Triage::run_once`] whenever messages are pending (batching is the triage
-//! module's: up to `batch` messages per call).
+//! Triage wiring: [`NodeTriageAgent`] makes the `triage` role's call as a node one-shot
+//! ([`NodeHub::one_shot`]), and [`spawn_loop`] runs [`Triage::run_once`] whenever messages are pending
+//! (batching is the triage module's: up to `batch` messages per call).
 //!
-//! The call goes through the dispatcher like any other run (12 §2: the hub runs no model loop), on the
-//! work-domain lane [`TRIAGE_LANE`] with role `triage`, so the node starts the agent `roles.yaml` names
-//! for it in the role's mode (one-shot = read-only, tools off where the agent allows, D22). The prompt is
-//! a `system` input; the answer is the run's assistant text. A call abandoned by the triage timeout
-//! withdraws its input if no run took it yet, so it does not run later for nobody.
+//! The batch is other people's messages, i.e. untrusted text (D22, 12 §2.3): the call is a fresh one-shot
+//! each time (no session carried from batch to batch), with no MCP bridge and no bridge token, in an empty
+//! temporary directory; on `claude-agent-acp` native tools are really off (`tools: []`,
+//! `strictMcpConfig: true`, `settingSources: []`). If the owner points `triage` at agy or pi in
+//! `roles.yaml`, those can't switch their tools off: the call runs with them on, and the audit run says
+//! so (`runs.native_tools_open`). Nothing of `self/` is in the prompt, and with no bridge no tool can
+//! fetch it.
+//!
+//! Each call leaves one finished run on [`TRIAGE_LANE`] for the record (who ran it, on which node, the
+//! answer, the tools mark). It is written after the answer, never `running`, so the dispatcher and the
+//! seat ticker never see it.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use rusqlite::OptionalExtension;
-use ut_protocol::api::types::{Domain, InputId, LaneId, Origin, OriginKind, RoleName};
+use rusqlite::params;
+use ut_protocol::api::types::{AgentSpec, Domain, RoleName};
 use ut_protocol::api::views::ThreadKind;
 
 use crate::config::roles::{ResolvedRole, RolesHandle};
 use crate::feishu::openapi::BoxFut;
-use crate::lane::{InputKind, InputPayload, LaneEvent, LaneSpec, Lanes};
-use crate::store::{Store, StoreError};
+use crate::lane::{LaneSpec, Lanes};
+use crate::node::{NodeHub, OneShotReply};
+use crate::store::{Store, StoreError, ids, now_ms};
 use crate::triage::{Triage, TriageAgent, TriageConfig, TriageError};
+use ut_protocol::api::roles::AgentChoice;
 
-/// The lane triage calls run on. Work domain: the batch is other people's messages, never `self/`.
+/// The lane the triage audit runs are recorded on. Work domain: the batch is other people's messages.
 pub const TRIAGE_LANE: &str = "task:triage";
-/// Source of triage prompts in `inputs`.
-const SOURCE: &str = "triage";
+/// `origin_label` of the audit runs.
+const LABEL: &str = "分拣";
 
-/// Polls this often for the run while the store is quiet (it also wakes on every commit).
-const POLL: Duration = Duration::from_millis(500);
-
-pub struct LaneTriageAgent {
-    lanes: Lanes,
+/// Where a one-shot goes (the node link in the hub; a fake in tests).
+pub trait OneShotPort: Send + Sync {
+    fn one_shot(
+        &self,
+        agent: AgentSpec,
+        prompt: String,
+        timeout: Duration,
+    ) -> BoxFut<'_, Result<OneShotReply, String>>;
 }
 
-impl LaneTriageAgent {
-    pub fn new(lanes: Lanes) -> Self {
-        Self { lanes }
+impl OneShotPort for NodeHub {
+    fn one_shot(
+        &self,
+        agent: AgentSpec,
+        prompt: String,
+        timeout: Duration,
+    ) -> BoxFut<'_, Result<OneShotReply, String>> {
+        Box::pin(async move {
+            NodeHub::one_shot(self, RoleName::Triage, agent, prompt, None, timeout)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+pub struct NodeTriageAgent {
+    lanes: Lanes,
+    port: Arc<dyn OneShotPort>,
+    timeout: Duration,
+}
+
+/// The agent a role resolves to (first candidate for `other_than_producer`; same rule as the dispatcher).
+fn agent_of(role: &ResolvedRole) -> AgentSpec {
+    AgentSpec {
+        agent: match &role.agent {
+            AgentChoice::Fixed(a) => a.clone(),
+            AgentChoice::OtherThanProducer(o) => o
+                .other_than_producer
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "agy".into()),
+        },
+        model: role.model.clone(),
+    }
+}
+
+impl NodeTriageAgent {
+    pub fn new(lanes: Lanes, port: Arc<dyn OneShotPort>, timeout: Duration) -> Self {
+        Self {
+            lanes,
+            port,
+            timeout,
+        }
     }
 
-    pub async fn ensure_lane(&self) -> Result<(), TriageError> {
+    async fn ensure_lane(&self) -> Result<(), TriageError> {
         let mut spec = LaneSpec::new(
             TRIAGE_LANE,
             ThreadKind::Task,
             Domain::Work,
             RoleName::Triage,
         );
-        spec.title = Some("分拣".to_owned());
+        spec.title = Some(LABEL.to_owned());
         self.lanes
             .ensure(spec)
             .await
             .map(|_| ())
             .map_err(|e| TriageError::Agent(e.to_string()))
     }
-}
 
-/// Withdraws the input if the call is dropped before a run took it.
-struct Withdraw {
-    lanes: Lanes,
-    input: Option<InputId>,
-}
-
-impl Drop for Withdraw {
-    fn drop(&mut self) {
-        if let Some(input) = self.input.take() {
-            let lanes = self.lanes.clone();
-            tokio::spawn(async move {
-                let _ = lanes.withdraw(input).await;
-            });
+    /// One finished run on [`TRIAGE_LANE`]: the record of this call.
+    async fn record(
+        &self,
+        agent: &AgentSpec,
+        started_at: i64,
+        result: &Result<OneShotReply, String>,
+    ) -> Result<(), TriageError> {
+        let agent_json =
+            serde_json::to_string(agent).map_err(|e| TriageError::Agent(e.to_string()))?;
+        let (status, node, text, open, why) = match result {
+            Ok(r) => (
+                "done",
+                Some(r.node.0.clone()),
+                Some(r.output.clone()),
+                r.native_tools_open,
+                None,
+            ),
+            Err(e) => ("failed", None, None, false, Some(e.clone())),
+        };
+        if open {
+            tracing::info!(agent = %agent.agent.0, "triage ran with the agent's native tools on (D22)");
         }
+        let run = ids::new_run_id();
+        self.lanes
+            .store()
+            .write(move |tx| {
+                let now = tx.now();
+                // `origin_kind = system`: started by the hub. No bridge token exists for it, so the
+                // scope that kind would get (`SelfScope::Item`) grants nothing here.
+                tx.execute(
+                    "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, node_id,
+                                      status, stop_reason, started_at, ended_at, native_tools_open)
+                     VALUES (?1, ?2, 1, 'system', ?3, 'triage', ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![run, TRIAGE_LANE, LABEL, agent_json, node, status, why, started_at, now, open],
+                )?;
+                if let Some(text) = text {
+                    tx.execute(
+                        "INSERT INTO run_items(lane, run_id, node_item, kind, status, ts, ended_at, author_json, text)
+                         VALUES (?1, ?2, 'oneshot', 'assistant', 'done', ?3, ?4, ?5, ?6)",
+                        params![TRIAGE_LANE, run, started_at, now, agent_json, text],
+                    )?;
+                }
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .map_err(|e| TriageError::Agent(e.to_string()))
     }
 }
 
-enum Seen {
-    Waiting,
-    Done(Option<String>),
-    Failed(String),
-}
-
-fn check(store_conn: &rusqlite::Connection, input: i64) -> Result<Seen, StoreError> {
-    let row: Option<(String, Option<String>, Option<String>)> = store_conn
-        .query_row(
-            "SELECT i.status, i.run_id, r.status FROM inputs i LEFT JOIN runs r ON r.id = i.run_id
-             WHERE i.id = ?1",
-            [input],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?;
-    let Some((input_status, run, run_status)) = row else {
-        return Ok(Seen::Failed("triage input vanished".into()));
-    };
-    match (run, run_status.as_deref()) {
-        (Some(run), Some("done")) => {
-            let mut st = store_conn.prepare(
-                "SELECT text FROM run_items WHERE run_id = ?1 AND kind = 'assistant' AND text IS NOT NULL
-                 ORDER BY id",
-            )?;
-            let parts = st
-                .query_map([&run], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(Seen::Done(Some(parts.join("\n"))))
-        }
-        (Some(_), Some("starting" | "running")) => Ok(Seen::Waiting),
-        (Some(_), Some(other)) => Ok(Seen::Failed(format!("triage run ended {other}"))),
-        _ => match input_status.as_str() {
-            "received" | "processing" => Ok(Seen::Waiting),
-            other => Ok(Seen::Failed(format!("triage input {other}"))),
-        },
-    }
-}
-
-impl TriageAgent for LaneTriageAgent {
+impl TriageAgent for NodeTriageAgent {
     fn run<'a>(
         &'a self,
-        _role: &'a ResolvedRole,
+        role: &'a ResolvedRole,
         prompt: &'a str,
     ) -> BoxFut<'a, Result<String, TriageError>> {
         Box::pin(async move {
             self.ensure_lane().await?;
-            let key = format!("{}:{:08x}", crate::store::now_ms(), fastrand::u32(..));
-            let posted = self
-                .lanes
-                .post(LaneEvent {
-                    lane: LaneId(TRIAGE_LANE.to_owned()),
-                    kind: InputKind::System,
-                    source: SOURCE.to_owned(),
-                    source_msg_id: key,
-                    origin: Origin {
-                        kind: OriginKind::System,
-                        label: "分拣".to_owned(),
-                    },
-                    device: None,
-                    payload: InputPayload {
-                        text: prompt.to_owned(),
-                        exclusive: true,
-                        ..InputPayload::default()
-                    },
-                    not_before: None,
-                })
-                .await
-                .map_err(|e| TriageError::Agent(e.to_string()))?;
-            let id: i64 = posted
-                .input
-                .0
-                .parse()
-                .map_err(|_| TriageError::Agent("bad input id".into()))?;
-            let mut guard = Withdraw {
-                lanes: self.lanes.clone(),
-                input: Some(posted.input),
-            };
-            let store = self.lanes.store().clone();
-            let mut seq = store.subscribe_seq();
-            loop {
-                let seen = store
-                    .read(move |c| check(c, id))
-                    .await
-                    .map_err(|e| TriageError::Agent(e.to_string()))?;
-                match seen {
-                    Seen::Waiting => {}
-                    Seen::Done(text) => {
-                        guard.input = None;
-                        return text
-                            .filter(|t| !t.trim().is_empty())
-                            .ok_or_else(|| TriageError::Agent("triage run said nothing".into()));
-                    }
-                    Seen::Failed(why) => {
-                        guard.input = None;
-                        return Err(TriageError::Agent(why));
-                    }
-                }
-                tokio::select! {
-                    r = seq.changed() => if r.is_err() { return Err(TriageError::Agent("store closed".into())); },
-                    () = tokio::time::sleep(POLL) => {}
-                }
+            let agent = agent_of(role);
+            let started_at = now_ms();
+            let result = self
+                .port
+                .one_shot(agent.clone(), prompt.to_owned(), self.timeout)
+                .await;
+            if let Err(e) = self.record(&agent, started_at, &result).await {
+                tracing::warn!(error = %e, "recording the triage run failed");
             }
+            let reply = result.map_err(TriageError::Agent)?;
+            Some(reply.output)
+                .filter(|t| !t.trim().is_empty())
+                .ok_or_else(|| TriageError::Agent("triage call said nothing".into()))
         })
     }
 }
@@ -190,11 +191,12 @@ fn pending(c: &rusqlite::Connection) -> Result<i64, StoreError> {
 pub fn spawn_loop(
     store: Store,
     lanes: Lanes,
+    port: Arc<dyn OneShotPort>,
     roles: RolesHandle,
     cfg: TriageConfig,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    let agent = Arc::new(LaneTriageAgent::new(lanes));
+    let agent = Arc::new(NodeTriageAgent::new(lanes, port, cfg.agent_timeout));
     let triage = Triage::new(store.clone(), agent, roles, cfg);
     let check_every = interval.min(Duration::from_secs(5));
     tokio::spawn(async move {
@@ -225,109 +227,131 @@ pub fn spawn_loop(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
     use crate::store::StoreOptions;
+    use ut_protocol::api::types::DeviceId;
 
-    fn roles_resolved() -> ResolvedRole {
-        crate::config::roles::RoleTable::defaults().resolve(RoleName::Triage)
+    /// Records what was asked; answers with a fixed reply.
+    struct FakePort {
+        reply: Result<OneShotReply, String>,
+        asked: Mutex<Vec<(AgentSpec, String)>>,
     }
 
-    async fn setup() -> (tempfile::TempDir, Store, LaneTriageAgent) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
-        let agent = LaneTriageAgent::new(Lanes::new(store.clone()));
-        (dir, store, agent)
-    }
-
-    /// Plays the dispatcher + node: takes the newest triage input into a run that ends `status`.
-    async fn answer(store: &Store, status: &'static str, text: &'static str) {
-        loop {
-            let done = store
-                .write(move |tx| {
-                    let id: Option<i64> = tx
-                        .query_row(
-                            "SELECT id FROM inputs WHERE lane = ?1 AND status = 'received' ORDER BY id DESC LIMIT 1",
-                            [TRIAGE_LANE],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    let Some(id) = id else { return Ok::<_, StoreError>(false) };
-                    let run = format!("r_test_{id}");
-                    tx.execute(
-                        "INSERT INTO runs(id, lane, attempt, origin_kind, origin_label, role, agent_json, status, started_at)
-                         VALUES (?1, ?2, 1, 'system', '分拣', 'triage', '{}', ?3, 0)",
-                        rusqlite::params![run, TRIAGE_LANE, status],
-                    )?;
-                    tx.execute(
-                        "UPDATE inputs SET status = 'processing', run_id = ?2 WHERE id = ?1",
-                        rusqlite::params![id, run],
-                    )?;
-                    tx.execute(
-                        "INSERT INTO run_items(lane, run_id, node_item, kind, status, ts, text)
-                         VALUES (?1, ?2, 'i1', 'assistant', 'done', 0, ?3)",
-                        rusqlite::params![TRIAGE_LANE, run, text],
-                    )?;
-                    Ok(true)
-                })
-                .await
-                .unwrap();
-            if done {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+    impl OneShotPort for FakePort {
+        fn one_shot(
+            &self,
+            agent: AgentSpec,
+            prompt: String,
+            _timeout: Duration,
+        ) -> BoxFut<'_, Result<OneShotReply, String>> {
+            self.asked.lock().unwrap().push((agent, prompt));
+            let r = self.reply.clone();
+            Box::pin(async move { r })
         }
     }
 
-    #[tokio::test]
-    async fn the_answer_is_the_runs_assistant_text() {
-        let (_d, store, agent) = setup().await;
-        let role = roles_resolved();
-        let call = agent.run(&role, "batch prompt");
-        let (out, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(call, answer(&store, "done", "{\"events\":[]}"))
+    fn reply(output: &str, open: bool) -> Result<OneShotReply, String> {
+        Ok(OneShotReply {
+            output: output.to_owned(),
+            node: DeviceId::from("node-fake-1"),
+            native_tools_open: open,
+            cost_usd: None,
         })
-        .await
-        .unwrap();
-        assert_eq!(out.unwrap(), "{\"events\":[]}");
+    }
+
+    fn setup(
+        reply: Result<OneShotReply, String>,
+    ) -> (tempfile::TempDir, Store, Arc<FakePort>, NodeTriageAgent) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+        let port = Arc::new(FakePort {
+            reply,
+            asked: Mutex::new(Vec::new()),
+        });
+        let agent = NodeTriageAgent::new(
+            Lanes::new(store.clone()),
+            port.clone(),
+            Duration::from_secs(5),
+        );
+        (dir, store, port, agent)
+    }
+
+    fn role() -> ResolvedRole {
+        crate::config::roles::RoleTable::defaults().resolve(RoleName::Triage)
+    }
+
+    async fn runs(store: &Store) -> Vec<(String, String, Option<String>, bool, i64)> {
+        store
+            .read(|c| {
+                let mut st = c.prepare(
+                    "SELECT r.status, r.origin_kind, r.node_id, r.native_tools_open,
+                            (SELECT count(*) FROM run_items i WHERE i.run_id = r.id)
+                     FROM runs r WHERE r.lane = ?1",
+                )?;
+                let v = st
+                    .query_map([TRIAGE_LANE], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, StoreError>(v)
+            })
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
-    async fn a_failed_run_is_an_agent_error() {
-        let (_d, store, agent) = setup().await;
-        let role = roles_resolved();
-        let (out, ()) = tokio::time::timeout(Duration::from_secs(10), async {
-            tokio::join!(agent.run(&role, "p"), answer(&store, "failed", ""))
-        })
-        .await
-        .unwrap();
-        assert!(matches!(out, Err(TriageError::Agent(_))));
+    async fn one_shot_answer_is_the_output_and_leaves_a_finished_run() {
+        let (_d, store, port, agent) = setup(reply("{\"events\":[]}", false));
+        let out = agent.run(&role(), "batch prompt").await.unwrap();
+        assert_eq!(out, "{\"events\":[]}");
+        let asked = port.asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, agent_of(&role()), "the triage role's agent");
+        assert_eq!(asked[0].1, "batch prompt");
+        let r = runs(&store).await;
+        assert_eq!(
+            r,
+            vec![(
+                "done".into(),
+                "system".into(),
+                Some("node-fake-1".into()),
+                false,
+                1
+            )]
+        );
+        // Never a live run on the lane: no input for the dispatcher, no bridge token for MCP.
+        let (inputs, tokens): (i64, i64) = store
+            .read(|c| {
+                Ok::<_, StoreError>((
+                    c.query_row("SELECT count(*) FROM inputs", [], |r| r.get(0))?,
+                    c.query_row("SELECT count(*) FROM bridge_tokens", [], |r| r.get(0))?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!((inputs, tokens), (0, 0));
     }
 
     #[tokio::test]
-    async fn an_abandoned_call_withdraws_its_input() {
-        let (_d, store, agent) = setup().await;
-        let role = roles_resolved();
-        let _ = tokio::time::timeout(Duration::from_millis(300), agent.run(&role, "p")).await;
-        let status = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let s: String = store
-                    .read(|c| {
-                        Ok::<_, StoreError>(c.query_row(
-                            "SELECT status FROM inputs WHERE lane = ?1",
-                            [TRIAGE_LANE],
-                            |r| r.get(0),
-                        )?)
-                    })
-                    .await
-                    .unwrap();
-                if s != "received" {
-                    return s;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(status, "withdrawn");
+    async fn agents_that_keep_their_tools_are_run_and_marked() {
+        let (_d, store, _port, agent) = setup(reply("{\"events\":[]}", true));
+        agent.run(&role(), "p").await.unwrap();
+        assert!(runs(&store).await[0].3, "native_tools_open recorded");
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_is_an_agent_error_and_recorded() {
+        let (_d, store, _port, agent) = setup(Err("no online node has a ready claude".into()));
+        assert!(matches!(
+            agent.run(&role(), "p").await,
+            Err(TriageError::Agent(_))
+        ));
+        let r = runs(&store).await;
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].0, "failed");
+        let (_d, _s, _p, agent) = setup(reply("  ", false));
+        assert!(agent.run(&role(), "p").await.is_err(), "empty answer");
     }
 }

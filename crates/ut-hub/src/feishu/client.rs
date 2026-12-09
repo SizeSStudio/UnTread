@@ -771,6 +771,14 @@ impl FeishuWsClient {
         let mut sweep_interval = tokio::time::interval(sweep_period);
         sweep_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        // Data frames are handled off this loop (#379 MF-3): one slow store write or card decision must
+        // not hold the next frame's 3 s ack, nor pongs. Acks come back over this channel. Messages of one
+        // chat still run in arrival order (each waits for the one before it); different chats and card
+        // clicks run side by side.
+        let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<Frame>(256);
+        let mut order: std::collections::HashMap<String, tokio::sync::oneshot::Receiver<()>> =
+            std::collections::HashMap::new();
+
         loop {
             let liveness_fut = async {
                 match liveness_deadline {
@@ -825,6 +833,20 @@ impl FeishuWsClient {
 
                 _ = sweep_interval.tick() => {
                     assembler.purge_expired(Instant::now(), &self.redactor);
+                    // Forget chats whose last message is done.
+                    order.retain(|_, rx| matches!(rx.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+                }
+
+                Some(ack_frame) = ack_rx.recv() => {
+                    let encoded = ack_frame.encode_to_bytes();
+                    if let Err(err) = ws.send(Message::Binary(encoded.into())).await {
+                        warn!(
+                            error = %self.redactor.redact(&err.to_string()),
+                            "feishu ws failed to send ack frame"
+                        );
+                        assembler.clear();
+                        return SessionExit::Disconnected;
+                    }
                 }
 
                 maybe_msg = ws.next() => {
@@ -841,17 +863,7 @@ impl FeishuWsClient {
                                             }
                                         }
                                         Some(FrameMethod::Data) => {
-                                            if let Some(ack_frame) = self.handle_data_frame(&frame, &mut assembler).await {
-                                                let encoded = ack_frame.encode_to_bytes();
-                                                if let Err(err) = ws.send(Message::Binary(encoded.into())).await {
-                                                    warn!(
-                                                        error = %self.redactor.redact(&err.to_string()),
-                                                        "feishu ws failed to send ack frame"
-                                                    );
-                                                    assembler.clear();
-                                                    return SessionExit::Disconnected;
-                                                }
-                                            }
+                                            self.dispatch_data_frame(frame, &mut assembler, &mut order, &ack_tx);
                                         }
                                         None => {
                                             warn!(method = frame.method, "ignoring feishu ws frame with unknown method");
@@ -971,11 +983,106 @@ impl FeishuWsClient {
         }
     }
 
-    async fn handle_data_frame(
+    /// Reassembles one data frame and starts handling the event it completes, off the read loop. Its
+    /// ack is sent through `acks` when the handler is done, at the latest `ack_timeout` after now.
+    fn dispatch_data_frame(
+        &self,
+        frame: Frame,
+        assembler: &mut FragmentAssembler,
+        order: &mut std::collections::HashMap<String, tokio::sync::oneshot::Receiver<()>>,
+        acks: &tokio::sync::mpsc::Sender<Frame>,
+    ) {
+        let started = Instant::now();
+        let Some(assembled) = self.assemble_data_frame(&frame, assembler) else {
+            return;
+        };
+        let event = match FeishuEvent::from_json_bytes(&assembled) {
+            Ok(ev) => ev,
+            Err(err) => {
+                warn!(
+                    error = %self.redactor.redact(&err.to_string()),
+                    "failed to parse feishu event json payload"
+                );
+                let ack = AckPayload::internal_error();
+                if let Ok(f) = Frame::new_ack(&frame, started.elapsed().as_millis(), &ack) {
+                    let _ = acks.try_send(f);
+                }
+                return;
+            }
+        };
+        debug!(
+            event_type = event.event_type(),
+            event_id = %self.redactor.redact(event.event_id()),
+            "dispatching feishu ws event"
+        );
+        // Same chat = same order as received; the chain link is made here, synchronously.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let prev = match &event {
+            FeishuEvent::ImMessageReceiveV1 { event: e, .. } => {
+                order.insert(e.message.chat_id.clone(), done_rx)
+            }
+            _ => None,
+        };
+        let handler = Arc::clone(&self.handler);
+        let redactor = self.redactor.clone();
+        let deadline = tokio::time::Instant::from_std(started) + self.config.ack_timeout;
+        let ack_timeout = self.config.ack_timeout;
+        let acks = acks.clone();
+        tokio::spawn(async move {
+            let handled = tokio::time::timeout_at(deadline, async {
+                if let Some(prev) = prev {
+                    // Err = the earlier one was dropped (timed out): it is over either way.
+                    let _ = prev.await;
+                }
+                handler.handle(event).await
+            })
+            .await;
+            drop(done_tx);
+            let ack_payload = match handled {
+                Ok(Ok(response_body)) => match AckPayload::ok(response_body.as_ref()) {
+                    Ok(ack) => ack,
+                    Err(err) => {
+                        warn!(
+                            error = %redactor.redact(&err.to_string()),
+                            "failed to serialize feishu event handler ack body"
+                        );
+                        AckPayload::internal_error()
+                    }
+                },
+                Ok(Err(err)) => {
+                    warn!(
+                        error = %redactor.redact(&err.to_string()),
+                        "feishu event handler returned error"
+                    );
+                    AckPayload::internal_error()
+                }
+                Err(_) => {
+                    warn!(
+                        ack_timeout_ms = ack_timeout.as_millis() as u64,
+                        "feishu event handler exceeded ack timeout; replying 500 to meet 3s gateway SLA"
+                    );
+                    AckPayload::internal_error()
+                }
+            };
+            match Frame::new_ack(&frame, started.elapsed().as_millis(), &ack_payload) {
+                // A closed channel = the session ended; that connection can't carry the ack anyway.
+                Ok(ack_frame) => {
+                    let _ = acks.send(ack_frame).await;
+                }
+                Err(err) => warn!(
+                    error = %redactor.redact(&err.to_string()),
+                    "failed to build feishu ack frame"
+                ),
+            }
+        });
+    }
+
+    /// The complete payload once the last fragment of an event or card frame arrived.
+    fn assemble_data_frame(
         &self,
         frame: &Frame,
         assembler: &mut FragmentAssembler,
-    ) -> Option<Frame> {
+    ) -> Option<Vec<u8>> {
         let msg_type = frame.header(header_key::TYPE).unwrap_or("");
         if msg_type != message_type::EVENT && msg_type != message_type::CARD {
             warn!(msg_type, "dropping unsupported feishu ws data frame type");
@@ -1014,76 +1121,13 @@ impl FeishuWsClient {
         };
         let payload = frame.payload.clone().unwrap_or_default();
 
-        let assembled = match assembler.push(meta, payload, Instant::now(), &self.redactor) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => return None,
+        match assembler.push(meta, payload, Instant::now(), &self.redactor) {
+            Ok(Some(bytes)) => Some(bytes),
+            Ok(None) => None,
             Err(err) => {
                 warn!(
                     error = %self.redactor.redact(&err.to_string()),
                     "failed to reassemble feishu ws fragment"
-                );
-                return None;
-            }
-        };
-
-        let started = Instant::now();
-        let event = match FeishuEvent::from_json_bytes(&assembled) {
-            Ok(ev) => ev,
-            Err(err) => {
-                warn!(
-                    error = %self.redactor.redact(&err.to_string()),
-                    "failed to parse feishu event json payload"
-                );
-                let ack = AckPayload::internal_error();
-                return Frame::new_ack(frame, started.elapsed().as_millis(), &ack).ok();
-            }
-        };
-
-        debug!(
-            event_type = event.event_type(),
-            event_id = %self.redactor.redact(event.event_id()),
-            "dispatching feishu ws event"
-        );
-
-        let ack_payload = match tokio::time::timeout(
-            self.config.ack_timeout,
-            self.handler.handle(event),
-        )
-        .await
-        {
-            Ok(Ok(response_body)) => match AckPayload::ok(response_body.as_ref()) {
-                Ok(ack) => ack,
-                Err(err) => {
-                    warn!(
-                        error = %self.redactor.redact(&err.to_string()),
-                        "failed to serialize feishu event handler ack body"
-                    );
-                    AckPayload::internal_error()
-                }
-            },
-            Ok(Err(err)) => {
-                warn!(
-                    error = %self.redactor.redact(&err.to_string()),
-                    "feishu event handler returned error"
-                );
-                AckPayload::internal_error()
-            }
-            Err(_) => {
-                warn!(
-                    ack_timeout_ms = self.config.ack_timeout.as_millis() as u64,
-                    "feishu event handler exceeded ack timeout; replying 500 to meet 3s gateway SLA"
-                );
-                AckPayload::internal_error()
-            }
-        };
-
-        let elapsed_ms = started.elapsed().as_millis();
-        match Frame::new_ack(frame, elapsed_ms, &ack_payload) {
-            Ok(ack_frame) => Some(ack_frame),
-            Err(err) => {
-                warn!(
-                    error = %self.redactor.redact(&err.to_string()),
-                    "failed to build feishu ack frame"
                 );
                 None
             }

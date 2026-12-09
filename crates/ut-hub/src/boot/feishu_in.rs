@@ -5,8 +5,8 @@
 //! - Every message lands in `ut.db` before its ack ([`FeishuInbound`]); the owner's own words in the
 //!   owner↔bot DM become a `kind = user` input on the main lane (`payload.data.message_row`); the rest
 //!   waits for triage (`messages.triage_status = pending`, [`super::triage`]).
-//! - Feishu does not redeliver (log.md P3): at start every chat is re-read from its own cursor, and after a
-//!   reconnect from just before the drop ([`Backfiller`]). Further reconnect hooks (re-pushing pending
+//! - Feishu does not redeliver (log.md P3): once connected, every chat is re-read from its own cursor, and
+//!   after a reconnect from just before the drop or its cursor, whichever is older ([`Backfiller`]). Further reconnect hooks (re-pushing pending
 //!   approval cards) are chained after it.
 //! - Card clicks go through the given sink wrapped in [`BudgetedSink`], so the 3 s ack holds however slow
 //!   the decision is.
@@ -175,10 +175,20 @@ impl FeishuIn {
         let handle = client.start();
         let watcher = tokio::spawn(log_states(handle.subscribe_state()));
 
-        // Startup catch-up: messages sent while the hub was down (no event will ever come for them).
+        // Startup catch-up: messages sent while the hub was down (no event will ever come for them). Only
+        // once the long connection is up: the window must reach the moment live events start arriving,
+        // and the client's reconnect backfill only covers drops after a first connect.
         let bf = backfiller.clone();
         let redactor = app.redactor.clone();
+        let mut state = handle.subscribe_state();
         let catchup = tokio::spawn(async move {
+            if state
+                .wait_for(|s| *s == ConnectionState::Connected)
+                .await
+                .is_err()
+            {
+                return;
+            }
             match bf.backfill_since_cursors(now_ms()).await {
                 Ok(r) => tracing::info!(
                     chats = r.chats,
@@ -189,7 +199,7 @@ impl FeishuIn {
                 ),
                 Err(e) => tracing::warn!(
                     error = %redactor.redact(&e.to_string()),
-                    "feishu startup catch-up failed; the next reconnect backfills again"
+                    "feishu startup catch-up failed; the next reconnect re-reads from each chat's cursor"
                 ),
             }
         });

@@ -121,13 +121,15 @@ pub struct HistoryMessage {
     pub thread_id: Option<String>,
     pub msg_type: String,
     pub create_time: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::feishu::null_as_default")]
     pub deleted: bool,
+    /// Empty when the item leaves it out; the backfill fills in the chat it asked for.
+    #[serde(default, deserialize_with = "crate::feishu::null_as_default")]
     pub chat_id: String,
     pub sender: HistorySender,
     #[serde(default)]
     pub body: HistoryBody,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::feishu::null_as_default")]
     pub mentions: Vec<HistoryMention>,
 }
 
