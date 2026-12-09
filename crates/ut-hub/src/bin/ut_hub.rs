@@ -8,6 +8,8 @@
 //! - `UT_HOME`: data dir (`ut.db`, `hub.key`, `blobs/`, `config/`).
 //! - `UT_LOOPBACK`: loopback listen address, default `127.0.0.1:7840` (loopback only).
 //! - `UT_RELAY_URL`: relay base URL (`wss://…`); the token is read from `$UT_HOME/config/relay.token`.
+//! - `RUST_LOG`: log filter (default `info`). Logs go to stderr; secrets never reach them (tokens and keys
+//!   are redacted types, Feishu fields go through `feishu::redact`).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -19,9 +21,9 @@ use ut_hub::config::roles::{ROLES_POLL, watch_roles};
 use ut_hub::home::UtHome;
 use ut_hub::lane::{Dispatcher, DispatcherOptions, LaneSpec, Lanes};
 use ut_hub::node::{NodeHub, NodeOptions};
+use ut_hub::pair_link::{PairLinks, Step};
 use ut_hub::store::{Store, StoreOptions};
 use ut_hub::timers::{TimerClock, Timers};
-use ut_protocol::api::types::DeviceRole;
 
 const DEFAULT_LOOPBACK: &str = "127.0.0.1:7840";
 
@@ -32,6 +34,15 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // stderr, so stdout keeps the `hub up` health line for `ut-deploy`.
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_writer(std::io::stderr)
+        .with_target(false)
+        .init();
     let Some(home) = UtHome::from_env() else {
         return fail("set UT_HOME (or HOME)");
     };
@@ -107,9 +118,24 @@ async fn main() -> ExitCode {
         },
         None => None,
     };
-    if let Err(e) = first_invite(&api, &home).await {
-        tracing::warn!(error = %e, "writing first-device invite failed");
-    }
+    // Pairing links on this machine: kept while nothing is paired, answered for `ut pair-link`.
+    let _pair_links = match PairLinks::new(api.clone(), home.clone()).await {
+        Ok(mut links) => {
+            match links.step().await {
+                Ok(Step::Wrote { .. }) => println!(
+                    "no device paired yet: pairing link (10 min, single use) in {}",
+                    home.pair_link().display()
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "writing the pairing link failed"),
+            }
+            Some(links.spawn())
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "pairing link upkeep unavailable");
+            None
+        }
+    };
 
     println!(
         "hub up (ut-hub v{}, protocol v{}, schema v{}, roles {}, hub {}, loopback {bound})",
@@ -123,52 +149,6 @@ async fn main() -> ExitCode {
     drop(roles);
     drop(store);
     ExitCode::SUCCESS
-}
-
-/// With no client paired yet, nobody can issue an invite over `/api/v1`; write one link to a 0600 file
-/// (never stdout, which ends up in the journal) and say only where it is.
-async fn first_invite(api: &Api, home: &UtHome) -> std::io::Result<()> {
-    let path = home.first_invite();
-    let clients: i64 = api
-        .store()
-        .read(|c| {
-            c.query_row(
-                "SELECT COUNT(*) FROM devices WHERE role = 'client' AND removed_at IS NULL",
-                [],
-                |r| r.get(0),
-            )
-            .map_err(ut_hub::store::StoreError::from)
-        })
-        .await
-        .map_err(std::io::Error::other)?;
-    if clients > 0 {
-        let _ = std::fs::remove_file(&path);
-        return Ok(());
-    }
-    let Some((link, _expires)) = api
-        .invite(DeviceRole::Client)
-        .await
-        .map_err(std::io::Error::other)?
-    else {
-        return Ok(());
-    };
-    let _ = std::fs::remove_file(&path);
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    use std::io::Write;
-    let mut f = opts.open(&path)?;
-    f.write_all(link.0.as_bytes())?;
-    f.write_all(b"\n")?;
-    println!(
-        "no device paired yet: pairing link (10 min, single use) in {}",
-        path.display()
-    );
-    Ok(())
 }
 
 async fn shutdown_signal() {

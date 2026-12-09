@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod memory;
 pub mod node;
 pub mod outbox;
+pub mod pair_link;
 pub mod store;
 pub mod timers;
 pub mod triage;

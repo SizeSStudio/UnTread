@@ -1,6 +1,12 @@
 //! `RunLauncher`: claimed runs → nodes. Picks the node, opens (or reuses) the lane's session, issues the
-//! run's bridge token, and sends `StartSession` / `Prompt`. A run that cannot be delivered is ended with
-//! its inputs re-queued, so nothing is lost (DispatcherInbox bug09).
+//! run's bridge token, and sends `StartSession` / `Prompt`.
+//!
+//! - A run that cannot be delivered goes back to the queue with a per-lane exponential backoff; after
+//!   `retry_limit` tries in a row it ends `interrupted` with a「等你」item instead of looping forever.
+//! - From `start()` until the run is placed (or given back) it is held as "starting", so the dispatcher's
+//!   liveness check never mistakes a run in delivery for a lost one.
+//! - Seat runs make sure their lane has an exec segment for the epoch ([`seat::ensure_segment`]): a lane
+//!   that first runs inside a fallback period is reviewed like the others.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64URL;
@@ -8,15 +14,15 @@ use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use ut_protocol::api::policy::{Venue, self_scope};
 use ut_protocol::api::types::{
-    AgentProbe, AgentSlot, DeviceId, Domain, Epoch, HandoffId, RoleName, SecretToken, TsMs,
+    AgentProbe, AgentSlot, DeviceId, Epoch, HandoffId, LaneId, RoleName, RunId, SecretToken,
 };
-use ut_protocol::api::views::{RunStatus, ThreadKind, WorkdirView};
+use ut_protocol::api::views::{RunStatus, WorkdirView};
 use ut_protocol::node::{
-    BridgeGrant, Fence, HeadState, Injection, NodeCmd, SeatGrant, SessionMode, StartSession,
-    TurnInput, WorkdirSpec,
+    BridgeGrant, Fence, HeadState, Injection, NodeCmd, SeatGrant, SessionMode, StaleReport,
+    StartSession, TurnInput, WorkdirSpec,
 };
 
-use super::{NodeHub, Pending, Placed, lock};
+use super::{NodeHub, Pending, Placed, lock, seat};
 use crate::config::roles::{RoleMode, role_mode};
 use crate::lane::{
     InterjectRequest, LaneError, RunEnd, RunStart, StartInput, end_run, interject_result,
@@ -24,8 +30,6 @@ use crate::lane::{
 };
 use crate::store::{StoreError, WriteTx, now_ms};
 
-/// Retry delay for a run no node could take.
-const RETRY_MS: i64 = 10_000;
 /// Budget for the handoff / resume text (code-assembled, not model-summarised; 12 §1).
 const HANDOFF_BUDGET: usize = 8 * 1024;
 
@@ -38,6 +42,7 @@ type SegRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    String,
     String,
 );
 
@@ -134,39 +139,75 @@ async fn pick_node(hub: &NodeHub, run: &RunStart) -> Option<DeviceId> {
     best.map(|b| b.2)
 }
 
-fn store_err(e: LaneError) -> StoreError {
+pub(super) fn store_err(e: LaneError) -> StoreError {
     match e {
         LaneError::Store(s) => s,
         other => StoreError::Io(std::io::Error::other(other.to_string())),
     }
 }
 
-/// Ends a run that could not be delivered; its inputs queue again after `RETRY_MS`.
-pub(super) async fn give_back(hub: &NodeHub, run: &ut_protocol::api::types::RunId, why: &str) {
+/// Ends a run that could not be delivered. Its inputs queue again after a per-lane backoff
+/// (`retry_base_ms`, doubling, capped); after `retry_limit` failures in a row the run ends `interrupted`
+/// and waits for the owner (「等你」) instead of retrying forever.
+pub(super) async fn give_back(hub: &NodeHub, run: &RunId, why: &str) {
+    lock(&hub.inner.starting).remove(run);
+    lock(&hub.inner.runs).remove(run);
     let r = run.clone();
-    let why = why.to_owned();
+    let lane: Option<String> = hub
+        .store()
+        .read(move |c| {
+            c.query_row("SELECT lane FROM runs WHERE id = ?1", [&r.0], |row| {
+                row.get(0)
+            })
+            .optional()
+            .map_err(StoreError::from)
+        })
+        .await
+        .ok()
+        .flatten();
+    let opts = &hub.inner.opts;
+    let tries = match &lane {
+        Some(l) => {
+            let mut retries = lock(&hub.inner.retries);
+            let n = retries.entry(LaneId(l.clone())).or_insert(0);
+            *n += 1;
+            *n
+        }
+        None => 1,
+    };
+    let end = if tries > opts.retry_limit {
+        if let Some(l) = &lane {
+            lock(&hub.inner.retries).remove(&LaneId(l.clone()));
+        }
+        tracing::warn!(run = %run, why, tries, "run could not be placed; waiting for the owner");
+        RunEnd {
+            stop_reason: Some(format!("{why}; gave up after {} tries", tries - 1)),
+            ..RunEnd::new(RunStatus::Interrupted)
+        }
+    } else {
+        let delay = opts
+            .retry_base_ms
+            .saturating_mul(1i64 << (tries - 1).min(20))
+            .min(opts.retry_cap_ms);
+        RunEnd {
+            stop_reason: Some(why.to_owned()),
+            requeue: Some(Some(now_ms() + delay)),
+            ..RunEnd::new(RunStatus::Failed)
+        }
+    };
+    let r = run.clone();
     let res = hub
         .store()
-        .write(move |tx| {
-            end_run(
-                tx,
-                &r,
-                &RunEnd {
-                    stop_reason: Some(why),
-                    requeue: Some(Some(now_ms() + RETRY_MS)),
-                    ..RunEnd::new(RunStatus::Failed)
-                },
-            )
-            .map_err(store_err)
-        })
+        .write(move |tx| end_run(tx, &r, &end).map_err(store_err))
         .await;
     if let Err(e) = res {
         tracing::warn!(run = %run, error = %e, "giving a run back failed");
     }
-    lock(&hub.inner.runs).remove(run);
 }
 
 pub(super) async fn start(hub: NodeHub, run: RunStart) {
+    // Held until placed or given back, so `is_live` never reports a run in delivery as lost.
+    lock(&hub.inner.starting).insert(run.run.clone());
     let node = match run.node.clone() {
         Some(n) => Some(n),
         None => pick_node(&hub, &run).await,
@@ -189,54 +230,45 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
         .store()
         .write(move |tx| prepare(tx, &r, &n, live, ttl).map_err(store_err))
         .await;
-    let (fence, cmd) = match prepared {
+    let (fence, cmd, last_seq) = match prepared {
         Ok(Some(x)) => x,
         // The run ended meanwhile (stopped, fenced): nothing to deliver.
-        Ok(None) => return,
+        Ok(None) => {
+            lock(&hub.inner.starting).remove(&run.run);
+            return;
+        }
         Err(e) => {
             tracing::warn!(run = %run.run, error = %e, "preparing run failed");
             give_back(&hub, &run.run, "prepare_failed").await;
             return;
         }
     };
-    lock(&hub.inner.runs).insert(
-        run.run.clone(),
-        Placed {
-            node: node.clone(),
-            fence,
-        },
-    );
+    lock(&hub.inner.runs).insert(run.run.clone(), Placed::new(node.clone(), fence, last_seq));
+    lock(&hub.inner.starting).remove(&run.run);
     if !hub.send_cmd(&node, cmd, Pending::Run(run.run.clone())) {
         give_back(&hub, &run.run, "node_unreachable").await;
     }
 }
 
-fn venue(kind: ThreadKind, domain: Domain, project: bool) -> Venue {
-    match kind {
-        ThreadKind::Feishu => Venue::Dm,
-        _ if project || domain == Domain::Work => Venue::Workbench,
-        _ => Venue::Client,
-    }
-}
-
-/// In one transaction: session (new or reused), bridge token, and the command to send.
+/// In one transaction: session (new or reused), bridge token, exec segment, and the command to send.
+/// Also returns the run's `last_event_seq` (the resend cursor).
 fn prepare(
     tx: &WriteTx<'_>,
     run: &RunStart,
     node: &DeviceId,
     reuse: bool,
     ttl: i64,
-) -> Result<Option<(Fence, NodeCmd)>, LaneError> {
-    let active: Option<String> = tx
+) -> Result<Option<(Fence, NodeCmd, u64)>, LaneError> {
+    let last_seq: Option<i64> = tx
         .query_row(
-            "SELECT status FROM runs WHERE id = ?1 AND status IN ('starting', 'running')",
+            "SELECT last_event_seq FROM runs WHERE id = ?1 AND status IN ('starting', 'running')",
             [&run.run.0],
             |r| r.get(0),
         )
         .optional()?;
-    if active.is_none() {
+    let Some(last_seq) = last_seq else {
         return Ok(None);
-    }
+    };
     let slot = if run.lane.seat_lane {
         tx.query_row("SELECT slot FROM seat WHERE role = 'main'", [], |r| {
             r.get::<_, String>(0)
@@ -247,6 +279,7 @@ fn prepare(
     } else {
         AgentSlot::Primary
     };
+    let agent_json = serde_json::to_string(&run.agent)?;
     let (attempt, resume) = if reuse {
         tx.execute(
             "UPDATE runs SET node_id = ?2 WHERE id = ?1",
@@ -255,18 +288,25 @@ fn prepare(
         (run.attempt, None)
     } else {
         let attempt = open_session(tx, &run.run, node, &run.agent, slot, "released")?;
-        // Resume the newest session this node had for the lane (§5: Mac resumes its own generation).
+        // Resume the newest session this node had for the lane with the same agent (§5: the Mac resumes
+        // its own generation). Another agent's session id means nothing to this one.
         let resume: Option<String> = tx
             .query_row(
                 "SELECT session_ref FROM lane_sessions
                  WHERE lane = ?1 AND node_id = ?2 AND session_ref IS NOT NULL AND attempt < ?3
+                   AND json_extract(agent_json, '$.agent') = json_extract(?4, '$.agent')
                  ORDER BY attempt DESC LIMIT 1",
-                params![run.lane.id.0, node.0, attempt],
+                params![run.lane.id.0, node.0, attempt, agent_json],
                 |r| r.get(0),
             )
             .optional()?;
         (attempt, resume)
     };
+    if run.lane.seat_lane
+        && let Some(epoch) = run.epoch
+    {
+        seat::ensure_segment(tx, &run.lane.id, epoch, node, slot, &run.agent, attempt)?;
+    }
     let fence = Fence {
         lane: run.lane.id.clone(),
         run: run.run.clone(),
@@ -274,13 +314,13 @@ fn prepare(
         epoch: run.epoch,
     };
 
-    let (domain, workdir): (String, Option<String>) = tx.query_row(
-        "SELECT domain, workdir_json FROM lanes WHERE id = ?1",
+    let workdir: Option<String> = tx.query_row(
+        "SELECT workdir_json FROM lanes WHERE id = ?1",
         [&run.lane.id.0],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| r.get(0),
     )?;
-    let domain: Domain = wire_parse(&domain).unwrap_or(Domain::Work);
-    let venue = venue(run.lane.kind, domain, run.lane.project_id.is_some());
+    // The one venue rule (`policy::venue_for_lane`), computed by the dispatcher for this lane.
+    let venue = run.venue;
     let scope = self_scope(run.origin.kind, venue);
     let secret = SecretToken(B64URL.encode(crate::api::random_secret()));
     let expires_at = tx.now() + ttl;
@@ -316,6 +356,7 @@ fn prepare(
                 interject: false,
                 bridge: Some(bridge),
             },
+            last_seq as u64,
         )));
     }
     let workdir: Option<WorkdirView> = workdir.and_then(|w| serde_json::from_str(&w).ok());
@@ -324,6 +365,7 @@ fn prepare(
         RoleMode::Session(m) => m,
         RoleMode::OneShot => SessionMode::ReadOnly,
     };
+    let head = last_head(tx, &run.lane.id.0)?;
     let cmd = NodeCmd::StartSession(Box::new(StartSession {
         fence: fence.clone(),
         role: run.lane.role,
@@ -335,20 +377,25 @@ fn prepare(
                 .as_ref()
                 .filter(|w| w.node.as_ref().is_none_or(|n| n == node))
                 .map(|w| w.path.clone()),
-            remote: None,
-            branch: workdir.as_ref().and_then(|w| w.branch.clone()),
+            remote: head.as_ref().and_then(|h| remote_of(&h.repo)),
+            branch: workdir
+                .as_ref()
+                .and_then(|w| w.branch.clone())
+                .or_else(|| head.as_ref().and_then(|h| h.branch.clone())),
             worktree: workdir.as_ref().is_some_and(|w| w.worktree),
         },
         resume,
         injection: Injection {
             system: persona(run.lane.role, &run.lane.id.0),
             resume_context: handoff_text(tx, &run.lane.id.0)?,
+            // TODO(node-rules-progress): field as on that branch; drop this note once it merges.
+            progress: crate::api::views::progress(tx, &run.lane.id.0)?,
         },
         bridge,
         input,
         headless: !preferred,
     }));
-    Ok(Some((fence, cmd)))
+    Ok(Some((fence, cmd, last_seq as u64)))
 }
 
 fn venue_str(v: Venue) -> &'static str {
@@ -358,6 +405,25 @@ fn venue_str(v: Venue) -> &'static str {
         Venue::Group => "group",
         Venue::Workbench => "workbench",
     }
+}
+
+/// `HeadState.repo` is the sanitised `origin` URL when the repo has one, else a local path; only the
+/// former is something another machine can clone (D19).
+fn remote_of(repo: &str) -> Option<String> {
+    let looks_remote = repo.contains("://")
+        || (!repo.starts_with('/') && !repo.starts_with('.') && repo.contains(':'));
+    looks_remote.then(|| repo.to_owned())
+}
+
+fn last_head(tx: &WriteTx<'_>, lane: &str) -> rusqlite::Result<Option<HeadState>> {
+    Ok(tx
+        .prepare_cached(
+            "SELECT head_json FROM runs WHERE lane = ?1 AND head_json IS NOT NULL
+             ORDER BY COALESCE(ended_at, started_at) DESC, rowid DESC LIMIT 1",
+        )?
+        .query_row([lane], |r| r.get::<_, String>(0))
+        .optional()?
+        .and_then(|h| serde_json::from_str(&h).ok()))
 }
 
 /// The best-ranked seat node is "preferred"; everyone else runs headless (D19).
@@ -381,9 +447,11 @@ fn persona(role: RoleName, lane: &str) -> String {
     )
 }
 
-/// Goal + progress + branch and commit ranges + unpushed changes, within a fixed budget. Code-built,
-/// so a model never summarises away the goal (12 §1, §4.7).
-fn handoff_text(tx: &WriteTx<'_>, lane: &str) -> rusqlite::Result<Option<String>> {
+/// Goal + progress + branch and commit ranges + unpushed changes + files only on the old holder (from
+/// its `StaleReport`), within a fixed budget. Code-built, so a model never summarises away the goal
+/// (12 §1, §4.7). The structured progress also goes out as `Injection.progress`; this text is the
+/// fallback for nodes that only read `resume_context`.
+pub(crate) fn handoff_text(tx: &WriteTx<'_>, lane: &str) -> rusqlite::Result<Option<String>> {
     let mut out = String::new();
     if let Some((goal, done, next, constraints)) = tx
         .query_row(
@@ -399,16 +467,25 @@ fn handoff_text(tx: &WriteTx<'_>, lane: &str) -> rusqlite::Result<Option<String>
     }
     let segs: Vec<SegRow> = tx
         .prepare_cached(
-            "SELECT node_id, slot, repo, branch, base_commit, head_commit, unpushed_json FROM exec_segments
-             WHERE lane = ?1 ORDER BY started_at DESC LIMIT 4",
+            "SELECT node_id, slot, repo, branch, base_commit, head_commit, unpushed_json, local_only_json
+             FROM exec_segments WHERE lane = ?1 ORDER BY started_at DESC, id DESC LIMIT 4",
         )?
         .query_map([lane], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+            ))
         })?
         .collect::<Result<_, _>>()?;
     if !segs.is_empty() {
         out.push_str("## Segments (newest first)\n");
-        for (node, slot, repo, branch, base, head, unpushed) in segs {
+        for (node, slot, repo, branch, base, head, unpushed, local_only) in segs {
             out.push_str(&format!(
                 "- {node} ({slot}) {} {} {}..{}\n",
                 repo.unwrap_or_default(),
@@ -419,11 +496,17 @@ fn handoff_text(tx: &WriteTx<'_>, lane: &str) -> rusqlite::Result<Option<String>
             let unpushed: Vec<HeadState> = serde_json::from_str(&unpushed).unwrap_or_default();
             for h in unpushed {
                 out.push_str(&format!(
-                    "  - not pushed on that node: {} {} ahead {}, dirty {}\n",
+                    "  - not pushed on the previous holder: {} {} ahead {}, dirty {}\n",
                     h.repo,
                     h.branch.unwrap_or_default(),
                     h.ahead,
                     h.dirty.len()
+                ));
+            }
+            let local: Vec<String> = serde_json::from_str(&local_only).unwrap_or_default();
+            for f in local {
+                out.push_str(&format!(
+                    "  - only on the previous holder, not in git (waiting for that machine / 等 Mac): {f}\n"
                 ));
             }
         }
@@ -439,6 +522,31 @@ fn handoff_text(tx: &WriteTx<'_>, lane: &str) -> rusqlite::Result<Option<String>
         out.truncate(cut);
     }
     Ok(Some(out))
+}
+
+/// A verified `StaleReport` lands on the segments the handoff opened for its lane: what was not pushed
+/// and what exists only on the old holder show up in the next handoff text, marked「等 Mac」.
+pub(super) fn apply_stale(
+    tx: &WriteTx<'_>,
+    handoff: &str,
+    r: &StaleReport,
+) -> rusqlite::Result<()> {
+    if r.unpushed.is_empty() && r.local_only.is_empty() {
+        return Ok(());
+    }
+    tx.execute(
+        "UPDATE exec_segments
+         SET unpushed_json = CASE WHEN ?3 = '[]' THEN unpushed_json ELSE ?3 END,
+             local_only_json = CASE WHEN ?4 = '[]' THEN local_only_json ELSE ?4 END
+         WHERE handoff_id = ?1 AND lane = ?2",
+        params![
+            handoff,
+            r.lane.0,
+            serde_json::to_string(&r.unpushed).unwrap_or_else(|_| "[]".into()),
+            serde_json::to_string(&r.local_only).unwrap_or_else(|_| "[]".into())
+        ],
+    )?;
+    Ok(())
 }
 
 pub(super) async fn interject(hub: NodeHub, req: InterjectRequest) {
@@ -475,14 +583,4 @@ pub(super) async fn not_applied(hub: &NodeHub, req: &InterjectRequest) {
     if let Err(e) = res {
         tracing::warn!(error = %e, "settling interjection failed");
     }
-}
-
-/// Exposed for the event side (`TurnEnded`): the run's tokens die with it.
-pub(super) fn revoke_run_tokens(tx: &WriteTx<'_>, run: &str, now: TsMs) -> rusqlite::Result<()> {
-    tx.execute(
-        "UPDATE bridge_tokens SET revoked_at = ?2, revoke_reason = 'run_ended'
-         WHERE run_id = ?1 AND revoked_at IS NULL",
-        params![run, now],
-    )?;
-    Ok(())
 }

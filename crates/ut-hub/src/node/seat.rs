@@ -2,21 +2,36 @@
 //!
 //! - The hub is the only writer: [`tick`] runs in one write transaction and returns the grants and
 //!   revokes to send after the commit (§2).
-//! - Implemented transitions: T1 (vacant → filled), T2 / T3 (holder lost, 60 s without heartbeat),
-//!   T4 (preferred node stable for `return_stable_ms` → draining, or straight to T6 when idle), T6 (switch
-//!   at the turn boundary with the reverse handoff), T7 (draining target dropped), T11 (restart: state
-//!   from the row, "online since" from live connections only). E4 / E5 / E8 (agent health, probes) feed
-//!   T5, T8–T10 and T12–T17; they need the session supervisor and are not wired yet.
+//! - Implemented transitions: T1 (vacant → filled: preferred node first, then the slot it can run), T2 /
+//!   T3 (holder lost, 60 s without heartbeat; a new holder that has agy ready goes back to `primary`), T4
+//!   (preferred node stable for `return_stable_ms` → draining, or straight to T6 when idle), a minimal T5
+//!   (holding `fallback` while some node's agy probes ready → draining towards `primary`), T6 (switch at
+//!   the turn boundary with the reverse handoff), T7 (draining target dropped or no longer able), T11
+//!   (restart: state from the row, "online since" from live connections only). E4 / E8 (the session
+//!   supervisor's health verdicts) feed T8–T10 and T13–T17 and are not wired yet; E5 here is only the
+//!   probe result the node reports.
+//! - Runs cut off by a handoff are carried over ([`carry_over`]): one that never produced an event re-runs
+//!   its inputs; one that did (or had side effects) gets an exclusive "continue" input with the handoff
+//!   text instead, so the new holder picks the work up rather than starting it again (§4.1 / §4.2).
 //! - Every epoch change goes through [`handoff`], which also does the fallback-period bookkeeping (S13):
 //!   one code path for every transition.
 
 use rusqlite::{OptionalExtension, params};
-use ut_protocol::api::types::{AgentId, AgentProbe, AgentSlot, AgentSpec, DeviceId, Epoch, TsMs};
+use ut_protocol::api::types::{
+    AgentId, AgentProbe, AgentSlot, AgentSpec, DeviceId, Epoch, LaneId, Origin, OriginKind, RunId,
+    TsMs,
+};
 use ut_protocol::api::views::RunStatus;
 use ut_protocol::node::{HeadState, SeatGrant};
 
-use crate::lane::{LaneError, RunEnd, end_run, wire_parse, wire_str};
+use crate::lane::{
+    InputKind, InputPayload, LaneError, LaneEvent, RunEnd, end_run, post_in_tx, wire_parse,
+    wire_str,
+};
 use crate::store::{WriteTx, ids};
+
+/// Longest original request quoted into a "continue" input.
+const CONTINUE_QUOTE_BUDGET: usize = 4 * 1024;
 
 /// Timings (README Q6; ※ defaults).
 #[derive(Debug, Clone)]
@@ -239,6 +254,26 @@ pub fn tick(
 ) -> Result<Vec<SeatOut>, LaneError> {
     ensure_row(tx, agents, cfg)?;
     let mut row = load(tx)?;
+    // A node silent past the takeover time can't take anything, even if its link has not dropped yet:
+    // otherwise the seat E1 just moved away would be handed straight back to it.
+    let fresh: Vec<NodeFact> = facts
+        .iter()
+        .map(|n| {
+            let mut n = n.clone();
+            if now - n.last_heartbeat > cfg.takeover_ms {
+                n.online = false;
+                n.online_since = None;
+            }
+            n
+        })
+        .collect();
+    let silent_of = |id: &DeviceId| {
+        facts
+            .iter()
+            .find(|n| &n.id == id)
+            .is_none_or(|n| now - n.last_heartbeat > cfg.takeover_ms)
+    };
+    let facts = &fresh[..];
     let pref = preferred(tx, facts, agents)?;
     let pref_id = pref.map(|p| p.id.clone());
     let best_rank_id = ranked(facts).first().map(|n| n.id.clone());
@@ -257,60 +292,99 @@ pub fn tick(
     }
 
     // E1: the holder went silent.
-    if let Some(holder) = row.holder.clone() {
-        let fact = facts.iter().find(|n| n.id == holder);
-        let silent = fact.is_none_or(|n| now - n.last_heartbeat > cfg.takeover_ms);
-        if silent {
-            if Some(&holder) == best_rank_id.as_ref() {
-                note_preferred_loss(tx, &mut row, now, cfg)?;
-            }
-            let same = pick(tx, facts, row.slot, pref_id.as_ref(), Some(&holder), agents)?;
-            let other_slot = flip(row.slot);
-            let to = match same {
-                Some(n) => Some((n, row.slot)),
-                None => pick(
-                    tx,
-                    facts,
-                    other_slot,
-                    pref_id.as_ref(),
-                    Some(&holder),
-                    agents,
-                )?
-                .map(|n| (n, other_slot)),
-            };
-            // T2 with a node, T3 without: either way the old epoch is fenced off.
-            return handoff(tx, &row, to, "holder_lost", true, agents, now);
+    if let Some(holder) = row.holder.clone()
+        && silent_of(&holder)
+    {
+        if Some(&holder) == best_rank_id.as_ref() {
+            note_preferred_loss(tx, &mut row, now, cfg)?;
         }
+        let same = pick(tx, facts, row.slot, pref_id.as_ref(), Some(&holder), agents)?;
+        let other_slot = flip(row.slot);
+        let to = match same {
+            // Slot kept if it can be (§4 T2), except that a new holder with agy ready ends the
+            // fallback period rather than carrying it on.
+            Some(n) => {
+                let back = row.slot == AgentSlot::Fallback
+                    && facts.iter().find(|f| f.id == n).is_some_and(|f| {
+                        can_take(
+                            tx,
+                            f,
+                            AgentSlot::Primary,
+                            Some(&f.id) == pref_id.as_ref(),
+                            agents,
+                        )
+                        .unwrap_or(false)
+                    });
+                Some((n, if back { AgentSlot::Primary } else { row.slot }))
+            }
+            None => pick(
+                tx,
+                facts,
+                other_slot,
+                pref_id.as_ref(),
+                Some(&holder),
+                agents,
+            )?
+            .map(|n| (n, other_slot)),
+        };
+        // T2 with a node, T3 without: either way the old epoch is fenced off.
+        return handoff(tx, &row, to, "holder_lost", true, agents, now);
     }
 
     match row.phase.as_str() {
         "vacant" => {
-            // T1: primary if anyone can run it, else fallback (starts a fallback period).
-            let to = match pick(
-                tx,
-                facts,
-                AgentSlot::Primary,
-                pref_id.as_ref(),
-                None,
-                agents,
-            )? {
-                Some(n) => Some((n, AgentSlot::Primary)),
-                None => pick(
+            // T1 (§4): the preferred node first, then the slot — `primary` if agy can run there, else
+            // `fallback` (which starts a fallback period).
+            if let Some(p) = pref {
+                let slot = if can_take(tx, p, AgentSlot::Primary, true, agents)? {
+                    AgentSlot::Primary
+                } else {
+                    AgentSlot::Fallback
+                };
+                return handoff(
                     tx,
-                    facts,
-                    AgentSlot::Fallback,
-                    pref_id.as_ref(),
-                    None,
+                    &row,
+                    Some((p.id.clone(), slot)),
+                    "vacant_filled",
+                    false,
                     agents,
-                )?
-                .map(|n| (n, AgentSlot::Fallback)),
-            };
-            if to.is_some() {
-                return handoff(tx, &row, to, "vacant_filled", false, agents, now);
+                    now,
+                );
             }
         }
         "active" => {
             backoff_reset(tx, &mut row, pref_id.as_ref(), now, cfg)?;
+            // E5 → T5 (probe-only): holding `fallback` while some node can run agy → back to `primary`
+            // at the turn boundary. Picked by rank, so when T4 would also fire this is the same target.
+            if row.slot == AgentSlot::Fallback
+                && let Some(n) = pick(
+                    tx,
+                    facts,
+                    AgentSlot::Primary,
+                    pref_id.as_ref(),
+                    None,
+                    agents,
+                )?
+            {
+                if seat_idle(tx, now, cfg)? {
+                    return handoff(
+                        tx,
+                        &row,
+                        Some((n, AgentSlot::Primary)),
+                        "primary_back",
+                        false,
+                        agents,
+                        now,
+                    );
+                }
+                tx.execute(
+                    "UPDATE seat SET phase = 'draining', target_node = ?1, target_slot = 'primary',
+                                     target_reason = 'primary_back', updated_at = ?2
+                     WHERE role = 'main'",
+                    params![n.0, now],
+                )?;
+                return Ok(Vec::new());
+            }
             // E3 → T4: the preferred node has been back long enough and can take the current slot.
             if let Some(p) = pref
                 && Some(&p.id) != row.holder.as_ref()
@@ -358,6 +432,7 @@ pub fn tick(
                 } else {
                     "preferred_back"
                 };
+                // T6 itself waits for E6 (S5): only `seat_idle` gets us here.
                 return handoff(tx, &row, Some((target, slot)), reason, false, agents, now);
             }
         }
@@ -498,12 +573,14 @@ fn handoff(
         ],
     )?;
 
-    // Old-epoch runs: fenced. Their inputs go back to the queue so the new holder carries on.
-    let runs: Vec<(String, i64)> = tx
-        .prepare_cached("SELECT id, side_effects FROM runs WHERE status IN ('starting', 'running') AND epoch = ?1")?
-        .query_map([old as i64], |r| Ok((r.get(0)?, r.get(1)?)))?
+    // Old-epoch runs: fenced, and carried over to the new holder (see `carry_over`).
+    let runs: Vec<String> = tx
+        .prepare_cached(
+            "SELECT id FROM runs WHERE status IN ('starting', 'running') AND epoch = ?1",
+        )?
+        .query_map([old as i64], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    for (run, _side_effects) in &runs {
+    for run in &runs {
         // Cards first: immediate switch → void (nobody left to answer); boundary → forwarded (§5, S10).
         let sql = if immediate {
             "UPDATE approvals SET status = 'voided' WHERE run_id = ?1 AND status = 'pending'
@@ -513,14 +590,12 @@ fn handoff(
                                                 AND kind IN ('glance', 'ask')"
         };
         tx.execute(sql, [run])?;
-        end_run(
+        carry_over(
             tx,
-            &ut_protocol::api::types::RunId(run.clone()),
-            &RunEnd {
-                stop_reason: Some("epoch_changed".into()),
-                requeue: Some(None),
-                ..RunEnd::new(RunStatus::Fenced)
-            },
+            &RunId(run.clone()),
+            RunStatus::Fenced,
+            "epoch_changed",
+            "the seat moved to another node or agent",
         )?;
     }
     // S9: old-epoch bridge tokens die with the epoch.
@@ -608,12 +683,15 @@ fn handoff(
     Ok(out)
 }
 
-/// One review per (lane, repo) touched by the fallback slot during the period (S6). The unique key makes
-/// a repeated recovery signal a no-op.
+/// One review per (lane, repo) the fallback slot touched during the period (S6): every fallback segment
+/// from the period's first epoch on counts, including segments the launcher opened for lanes that first
+/// ran inside the period ([`ensure_segment`]) and repos only `TurnEnded.head` revealed ([`note_head`]).
+/// Base = the earliest known base in the period, head = the newest head. The unique key makes a repeated
+/// recovery signal a no-op.
 fn create_reviews(tx: &WriteTx<'_>, period: &str, now: TsMs) -> rusqlite::Result<()> {
     let start: Option<i64> = tx
         .query_row(
-            "SELECT created_at FROM seat_handoffs WHERE id = ?1",
+            "SELECT to_epoch FROM seat_handoffs WHERE id = ?1",
             [period],
             |r| r.get(0),
         )
@@ -621,32 +699,266 @@ fn create_reviews(tx: &WriteTx<'_>, period: &str, now: TsMs) -> rusqlite::Result
     let Some(start) = start else {
         return Ok(());
     };
-    let touched: Vec<(String, String, Option<String>, Option<String>)> = tx
+    type Touched = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let touched: Vec<Touched> = tx
         .prepare_cached(
-            "SELECT lane, repo, MIN(branch), (SELECT base_commit FROM exec_segments f
-                                               WHERE f.lane = s.lane AND f.repo = s.repo AND f.slot = 'fallback'
-                                                 AND f.started_at >= ?1 AND f.base_commit IS NOT NULL
-                                               ORDER BY f.started_at LIMIT 1)
+            "SELECT s.lane, s.repo,
+                    (SELECT f.branch FROM exec_segments f WHERE f.lane = s.lane AND f.repo = s.repo
+                       AND f.slot = 'fallback' AND f.epoch >= ?1 AND f.branch IS NOT NULL
+                     ORDER BY f.id DESC LIMIT 1),
+                    (SELECT f.base_commit FROM exec_segments f WHERE f.lane = s.lane AND f.repo = s.repo
+                       AND f.slot = 'fallback' AND f.epoch >= ?1 AND f.base_commit IS NOT NULL
+                     ORDER BY f.id LIMIT 1),
+                    (SELECT f.head_commit FROM exec_segments f WHERE f.lane = s.lane AND f.repo = s.repo
+                       AND f.slot = 'fallback' AND f.epoch >= ?1 AND f.head_commit IS NOT NULL
+                     ORDER BY f.id DESC LIMIT 1)
              FROM exec_segments s
-             WHERE slot = 'fallback' AND started_at >= ?1 AND repo IS NOT NULL
-             GROUP BY lane, repo",
+             WHERE s.slot = 'fallback' AND s.epoch >= ?1 AND s.repo IS NOT NULL
+             GROUP BY s.lane, s.repo",
         )?
-        .query_map([start], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .query_map([start], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })?
         .collect::<Result<_, _>>()?;
-    for (lane, repo, branch, base) in touched {
-        let head = last_head(tx, &lane)?.filter(|h| h.repo == repo);
+    for (lane, repo, branch, base, head) in touched {
+        // A segment that never reported a head: the lane's newest head on that repo.
+        let head = head.or_else(|| {
+            last_head(tx, &lane)
+                .ok()
+                .flatten()
+                .filter(|h| h.repo == repo)
+                .map(|h| h.commit)
+        });
         let (Some(base), Some(head)) = (base, head) else {
             continue;
         };
-        if base == head.commit {
+        if base == head {
             continue;
         }
         tx.execute(
             "INSERT OR IGNORE INTO reviews(id, handoff_id, lane, repo, branch, base_commit, head_commit, status,
                                            created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'pending', ?8)",
-            params![ids::new_id("rv"), period, lane, repo, branch, base, head.commit, now],
+            params![ids::new_id("rv"), period, lane, repo, branch, base, head, now],
         )?;
     }
     Ok(())
+}
+
+/// The launcher is about to run a seat lane under `epoch`: make sure the lane has an open segment for it.
+/// Handoffs open one per seat lane that existed then; a lane created (or first run) later in the epoch
+/// gets its segment here, so work in a fallback period on a new thread is still reviewed (S6).
+pub(crate) fn ensure_segment(
+    tx: &WriteTx<'_>,
+    lane: &LaneId,
+    epoch: Epoch,
+    node: &DeviceId,
+    slot: AgentSlot,
+    agent: &AgentSpec,
+    attempt: ut_protocol::api::types::Attempt,
+) -> Result<(), LaneError> {
+    let open: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM exec_segments WHERE lane = ?1 AND epoch = ?2 AND ended_at IS NULL)",
+        params![lane.0, epoch as i64],
+        |r| r.get(0),
+    )?;
+    if open {
+        return Ok(());
+    }
+    let head = last_head(tx, &lane.0)?;
+    let handoff: Option<String> = tx
+        .query_row(
+            "SELECT id FROM seat_handoffs WHERE to_epoch = ?1",
+            [epoch as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    tx.execute(
+        "INSERT INTO exec_segments(lane, attempt, epoch, slot, agent_json, node_id, repo, branch, base_commit,
+                                   handoff_id, started_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            lane.0,
+            i64::from(attempt),
+            epoch as i64,
+            wire_str(&slot),
+            serde_json::to_string(agent)?,
+            node.0,
+            head.as_ref().map(|h| h.repo.as_str()),
+            head.as_ref().and_then(|h| h.branch.as_deref()),
+            head.as_ref().map(|h| h.commit.as_str()),
+            handoff,
+            tx.now()
+        ],
+    )?;
+    Ok(())
+}
+
+/// `TurnEnded.head` on a seat lane: the open segment learns its repo, branch and head. A segment that
+/// started without a known base (a new lane) takes `head~ahead` — the last pushed commit, i.e. where this
+/// work branched off the remote — so its review still has a range. If the turn moved to another repo,
+/// a new segment for that repo opens next to it.
+pub(crate) fn note_head(
+    tx: &WriteTx<'_>,
+    lane: &LaneId,
+    epoch: Epoch,
+    head: &HeadState,
+) -> Result<(), LaneError> {
+    let seg: Option<(i64, Option<String>)> = tx
+        .query_row(
+            "SELECT id, repo FROM exec_segments WHERE lane = ?1 AND epoch = ?2 AND ended_at IS NULL
+             ORDER BY id DESC LIMIT 1",
+            params![lane.0, epoch as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((id, repo)) = seg else {
+        return Ok(());
+    };
+    let guessed_base = if head.ahead > 0 {
+        format!("{}~{}", head.commit, head.ahead)
+    } else {
+        head.commit.clone()
+    };
+    match repo {
+        Some(r) if r != head.repo => {
+            tx.execute(
+                "INSERT INTO exec_segments(lane, attempt, epoch, slot, agent_json, node_id, repo, branch,
+                                           base_commit, head_commit, handoff_id, started_at)
+                 SELECT lane, attempt, epoch, slot, agent_json, node_id, ?2, ?3, ?4, ?5, handoff_id, ?6
+                 FROM exec_segments WHERE id = ?1",
+                params![id, head.repo, head.branch, guessed_base, head.commit, tx.now()],
+            )?;
+        }
+        _ => {
+            tx.execute(
+                "UPDATE exec_segments SET repo = ?2, branch = COALESCE(?3, branch),
+                                          base_commit = COALESCE(base_commit, ?4), head_commit = ?5
+                 WHERE id = ?1",
+                params![id, head.repo, head.branch, guessed_base, head.commit],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Ends a run the hub had to cut off (seat moved, node lost the run, a fenced turn) and decides how the
+/// work goes on:
+///
+/// - no event yet and nothing noted → the agent never got going: its inputs simply queue again;
+/// - otherwise it may already have done things (in the repo, outside the hub) → its inputs close, and
+///   one exclusive "continue" input carries the original request plus the handoff text, so whoever runs
+///   next continues instead of redoing (§4.1 / §4.2 long-task resilience). Same origin as the run, so its
+///   `self/` scope can't change.
+///
+/// Returns `false` when the run had already ended.
+pub(crate) fn carry_over(
+    tx: &WriteTx<'_>,
+    run: &RunId,
+    status: RunStatus,
+    stop_reason: &str,
+    why: &str,
+) -> Result<bool, LaneError> {
+    type Row = (String, i64, i64, String, String);
+    let row: Option<Row> = tx
+        .query_row(
+            "SELECT lane, last_event_seq, side_effects, origin_kind, origin_label FROM runs
+             WHERE id = ?1 AND status IN ('starting', 'running')",
+            [&run.0],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()?;
+    let Some((lane, last_seq, side_effects, origin_kind, origin_label)) = row else {
+        return Ok(false);
+    };
+    if last_seq == 0 && side_effects == 0 {
+        return end_run(
+            tx,
+            run,
+            &RunEnd {
+                stop_reason: Some(stop_reason.into()),
+                requeue: Some(None),
+                ..RunEnd::new(status)
+            },
+        );
+    }
+    let asked: Vec<String> = tx
+        .prepare_cached(
+            "SELECT json_extract(payload_json, '$.text') FROM inputs
+             WHERE run_id = ?1 AND status = 'processing' ORDER BY id",
+        )?
+        .query_map([&run.0], |r| r.get::<_, Option<String>>(0))?
+        .filter_map(|t| t.transpose())
+        .collect::<Result<_, _>>()?;
+    let inputs: Vec<i64> = tx
+        .prepare_cached("SELECT id FROM inputs WHERE run_id = ?1 AND status = 'processing'")?
+        .query_map([&run.0], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let ended = end_run(
+        tx,
+        run,
+        &RunEnd {
+            stop_reason: Some(stop_reason.into()),
+            ..RunEnd::new(status)
+        },
+    )?;
+    if !ended {
+        return Ok(false);
+    }
+    // The agent had them; the work goes on in the "continue" input, so they are not failures.
+    for id in inputs {
+        tx.prepare_cached("UPDATE inputs SET status = 'done' WHERE id = ?1")?
+            .execute([id])?;
+    }
+    let mut text = format!(
+        "[UnTread] The previous turn on this thread was cut off ({why}). Continue the same task from \
+         where it stopped: check the progress record, the handoff notes and the repository state first, \
+         and do not redo steps that are already done.\n"
+    );
+    let mut quoted = asked.join("\n\n");
+    if quoted.len() > CONTINUE_QUOTE_BUDGET {
+        let mut cut = CONTINUE_QUOTE_BUDGET;
+        while !quoted.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        quoted.truncate(cut);
+        quoted.push('…');
+    }
+    if !quoted.is_empty() {
+        text.push_str("\n## Original request\n");
+        text.push_str(&quoted);
+        text.push('\n');
+    }
+    if let Some(h) = super::launch::handoff_text(tx, &lane)? {
+        text.push_str("\n## Handoff\n");
+        text.push_str(&h);
+    }
+    post_in_tx(
+        tx,
+        &LaneEvent {
+            lane: LaneId(lane),
+            kind: InputKind::System,
+            source: "hub".into(),
+            source_msg_id: format!("continue:{}", run.0),
+            origin: Origin {
+                kind: wire_parse::<OriginKind>(&origin_kind).unwrap_or(OriginKind::System),
+                label: origin_label,
+            },
+            device: None,
+            payload: InputPayload {
+                text,
+                exclusive: true,
+                data: serde_json::json!({ "continues": run.0 }),
+                ..InputPayload::default()
+            },
+            not_before: None,
+        },
+    )?;
+    Ok(true)
 }

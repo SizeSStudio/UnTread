@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::api::BlobChunk;
 use crate::api::types::*;
-use crate::api::views::{DiffPayload, FileLocation};
+use crate::api::views::{DiffPayload, FileLocation, ProgressView};
 
 // ---------------------------------------------------------------- 帧
 
@@ -68,6 +68,10 @@ pub enum HubToNode {
         ts: TsMs,
         /// 主眼里的当前席位 epoch，节点据此自查是否已被换下。
         epoch: Epoch,
+        /// 这台节点上主还在跟的每个 run 已收到的最后事件序号。节点把 `seq` 更大的缓存事件重发
+        /// （链路换过、中继重注册后丢在路上的）。中继提示可能丢帧时主会立即补发一次。
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        runs: Vec<RunCursor>,
     },
     Command(NodeCommand),
     McpResult(McpResult),
@@ -118,6 +122,9 @@ pub struct NodeWelcome {
     /// 旧主没有这个字段时节点等首个 `HeartbeatAck` 再放行。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epoch: Option<Epoch>,
+    /// 同 `HeartbeatAck.runs`：主还在跟的、这台节点上的 run 已收到的最后事件序号，节点从它之后补发。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<RunCursor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -315,6 +322,16 @@ pub struct Injection {
     /// 目标 + 进度 + 交接文本（新会话、压缩后、换席位时）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_context: Option<String>,
+    /// 结构化任务进度（12 §4.7）；节点优先读取此字段，缺失时兼容解析 `resume_context` 文本块。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressView>,
+}
+
+/// 一个 run 在主这边的事件水位（`HeartbeatAck.runs`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RunCursor {
+    pub run: RunId,
+    pub last_event_seq: u64,
 }
 
 /// 给 MCP 桥的令牌。节点只经桥自己的管道交给桥进程，

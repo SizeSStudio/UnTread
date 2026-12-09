@@ -50,6 +50,8 @@ unicode-normalization = "=0.1.26"
 url = "=2.5.9"
 # Wipe hub.key bytes and relay token after use (same version ut-protocol uses).
 zeroize = { version = "=1.9.2", features = ["derive"] }
+# The `ut-hub` binary's log output (same version the relay uses).
+tracing-subscriber = { version = "=0.3.23", features = ["fmt", "env-filter"] }
 
 [dev-dependencies]
 # Paused-clock tests for the CardKit throttle and the card-ack budget.
@@ -58,7 +60,6 @@ tokio = { version = "=1.54.1", features = ["test-util"] }
 proptest = { version = "=1.12.0", default-features = false, features = ["std"] }
 rmcp = { version = "=3.12.1", default-features = false, features = ["client", "server", "transport-async-rw", "schemars"] }
 tempfile = "=3.27.0"
-tracing-subscriber = { version = "=0.3.23", features = ["fmt", "env-filter"] }
 
 [[bin]]
 name = "ut"

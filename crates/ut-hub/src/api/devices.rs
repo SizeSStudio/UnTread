@@ -98,6 +98,19 @@ pub(crate) fn create_invite(
     Ok((secret, expires_at))
 }
 
+/// `true` while the invite behind `link` (its `#secret`) is unused and unexpired.
+pub(crate) fn invite_open(c: &Connection, link: &SecretToken, now: i64) -> rusqlite::Result<bool> {
+    let Some((_, secret)) = link.0.split_once('#') else {
+        return Ok(false);
+    };
+    c.prepare_cached(
+        "SELECT 1 FROM device_invites WHERE secret_hash = ?1 AND used_by IS NULL AND expires_at > ?2",
+    )?
+    .query_row(params![secret_hash(secret), now], |_| Ok(()))
+    .optional()
+    .map(|o| o.is_some())
+}
+
 /// Builds `untread://pair?hub=<id>&relay=<url>&pub=<b64>#<secret>` (the format `ut-client` parses).
 pub(crate) fn invite_link(
     hub: &HubId,

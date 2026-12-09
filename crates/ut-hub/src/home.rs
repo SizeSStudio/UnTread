@@ -49,9 +49,15 @@ impl UtHome {
         self.config_dir().join("relay.token")
     }
 
-    /// First-device pairing link, written (0600) only while no client is paired. Never printed.
-    pub fn first_invite(&self) -> PathBuf {
-        self.root.join("first-invite")
+    /// The current pairing link made on this machine (0600, one line). Never printed; removed once used
+    /// or expired ([`crate::pair_link`]).
+    pub fn pair_link(&self) -> PathBuf {
+        self.root.join("pair-link")
+    }
+
+    /// `ut pair-link` drops this (body: `client` / `node`); the running hub answers with a fresh link.
+    pub fn pair_link_request(&self) -> PathBuf {
+        self.root.join("pair-link.request")
     }
 
     /// Content-addressed large payloads (`blob:<sha256>`, schema.md「大载荷」).

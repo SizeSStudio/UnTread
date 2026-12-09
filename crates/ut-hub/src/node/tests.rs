@@ -217,8 +217,9 @@ async fn mac_lost_goes_to_vps_and_comes_back_at_the_turn_boundary() {
         assert_eq!(r1, "fenced");
         let input: String = one(&store, "SELECT status FROM inputs WHERE source_msg_id = 'r1'");
         assert_eq!(input, "received", "fenced turn's input goes back to the queue");
-        let revoked: Option<String> = one(&store, "SELECT revoke_reason FROM bridge_tokens WHERE run_id = 'r1'");
-        assert_eq!(revoked.as_deref(), Some("epoch_changed"));
+        // Dead either way: `end_run` revokes the run's token (`run_ended`) before the epoch sweep would.
+        let live: i64 = one(&store, "SELECT COUNT(*) FROM bridge_tokens WHERE run_id = 'r1' AND revoked_at IS NULL");
+        assert_eq!(live, 0);
 
         // The Mac comes back at 70 s; the VPS is mid-turn.
         busy(&store, "r2", 2);
@@ -349,20 +350,40 @@ enum Op {
     Disconnect(usize),
     Beat(usize),
     Advance(i64),
-    StartRun,
-    EndRun,
+    /// agy on node `i` probes ready / not ready (E5 input).
+    Agy(usize, bool),
+    /// The hub restarts: live connections are re-made now, nodes not seen get the takeover window (T11).
+    Restart,
+    /// A seat run starts on lane 0 (`console:main`) or 1 (`th_x`, created on first use).
+    StartRun(usize),
+    /// The active run ends, reporting a head on repo 0 or 1.
+    EndRun(usize),
+    /// The active run parks on a glance card.
+    Card,
+    /// A late event fenced with an epoch that is gone.
+    OldEvent,
 }
 
 fn op() -> impl Strategy<Value = Op> {
     prop_oneof![
-        (0usize..3).prop_map(Op::Connect),
-        (0usize..3).prop_map(Op::Disconnect),
-        (0usize..3).prop_map(Op::Beat),
-        (1i64..90_000).prop_map(Op::Advance),
-        Just(Op::StartRun),
-        Just(Op::EndRun),
+        3 => (0usize..3).prop_map(Op::Connect),
+        2 => (0usize..3).prop_map(Op::Disconnect),
+        2 => (0usize..3).prop_map(Op::Beat),
+        4 => (1i64..90_000).prop_map(Op::Advance),
+        2 => (0usize..3, any::<bool>()).prop_map(|(i, b)| Op::Agy(i, b)),
+        1 => Just(Op::Restart),
+        3 => (0usize..2).prop_map(Op::StartRun),
+        3 => (0usize..2).prop_map(Op::EndRun),
+        1 => Just(Op::Card),
+        1 => Just(Op::OldEvent),
     ]
 }
+
+const LANES: [&str; 2] = ["console:main", "th_x"];
+const REPOS: [&str; 2] = [
+    "https://example.invalid/demo/app.git",
+    "https://example.invalid/demo/lib.git",
+];
 
 fn check_invariants(store: &Store) -> Result<(), TestCaseError> {
     let s = seat_row(store);
@@ -407,22 +428,173 @@ fn check_invariants(store: &Store) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+/// Nodes as the model sees them at `now`: one silent past the takeover time is gone.
+fn model_live(nodes: &[NodeFact], now: i64, takeover: i64) -> Vec<NodeFact> {
+    nodes
+        .iter()
+        .map(|n| {
+            let mut n = n.clone();
+            if now - n.last_heartbeat > takeover {
+                n.online = false;
+                n.online_since = None;
+            }
+            n
+        })
+        .collect()
+}
+
+/// The model's view of who may hold what, computed from the facts alone (not from `seat.rs`).
+fn can_run(n: &NodeFact, agent: &str, preferred: bool) -> bool {
+    n.online
+        && n.seat_rank.is_some()
+        && n.probes
+            .iter()
+            .any(|p| p.agent.0 == agent && p.ready && (preferred || p.capabilities.headless))
+}
+
+fn model_preferred(nodes: &[NodeFact]) -> Option<&NodeFact> {
+    let mut v: Vec<&NodeFact> = nodes.iter().filter(|n| n.seat_rank.is_some()).collect();
+    v.sort_by(|a, b| (a.seat_rank, &a.id.0).cmp(&(b.seat_rank, &b.id.0)));
+    v.into_iter()
+        .find(|n| can_run(n, "agy", true) || can_run(n, "claude-agent-acp", true))
+}
+
+fn agent_for(slot: &str) -> &'static str {
+    if slot == "primary" {
+        "agy"
+    } else {
+        "claude-agent-acp"
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Handoff {
+    id: String,
+    reason: String,
+    to_epoch: i64,
+    to_node: Option<String>,
+    from_slot: String,
+    to_slot: String,
+}
+
+fn handoffs_after(store: &Store, epoch: i64) -> Vec<Handoff> {
+    store
+        .read_blocking(move |c| {
+            c.prepare(
+                "SELECT id, reason, to_epoch, to_node, from_slot, to_slot FROM seat_handoffs
+                 WHERE to_epoch > ?1 ORDER BY to_epoch",
+            )?
+            .query_map([epoch], |r| {
+                Ok(Handoff {
+                    id: r.get(0)?,
+                    reason: r.get(1)?,
+                    to_epoch: r.get(2)?,
+                    to_node: r.get(3)?,
+                    from_slot: r.get(4)?,
+                    to_slot: r.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+        })
+        .unwrap()
+}
+
+/// A seat run as the launcher would start it: run row, input, token, and the lane's segment (S6).
+fn start_seat_run(store: &Store, id: &str, lane: &str, epoch: i64, node: &str, slot: &str) {
+    let (id, lane, node, slot) = (
+        id.to_owned(),
+        lane.to_owned(),
+        node.to_owned(),
+        slot.to_owned(),
+    );
+    store
+        .write_blocking(move |tx| {
+            tx.execute(
+                "INSERT INTO runs(id, lane, attempt, epoch, origin_kind, origin_label, role, agent_json, status,
+                                  node_id, started_at)
+                 VALUES (?1, ?2, 0, ?3, 'owner', 'owner@test', 'main', '{\"agent\":\"agy\"}', 'running', ?4, 0)",
+                params![id, lane, epoch, node],
+            )?;
+            tx.execute(
+                "INSERT INTO inputs(lane, kind, source, source_msg_id, origin_kind, origin_label, payload_json,
+                                    status, run_id, ts)
+                 VALUES (?2, 'user', 'test', ?1, 'owner', 'owner@test', '{\"text\":\"x\"}', 'processing', ?1, 0)",
+                params![id, lane],
+            )?;
+            let slot: AgentSlot = crate::lane::wire_parse(&slot).unwrap();
+            seat::ensure_segment(
+                tx,
+                &LaneId(lane),
+                epoch as u64,
+                &DeviceId(node),
+                slot,
+                &agents().get(slot).clone(),
+                0,
+            )
+            .map_err(super::launch::store_err)?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+}
+
+/// `TurnEnded` with a head, as the event path applies it (segment learns the head, run done).
+fn end_seat_run(store: &Store, id: &str, lane: &str, epoch: i64, repo: &str, commit: &str) {
+    let (id, lane) = (id.to_owned(), lane.to_owned());
+    let head = HeadState {
+        repo: repo.into(),
+        branch: Some("main".into()),
+        commit: commit.into(),
+        ahead: 1,
+        dirty: vec![],
+    };
+    store
+        .write_blocking(move |tx| {
+            seat::note_head(tx, &LaneId(lane), epoch as u64, &head)
+                .map_err(super::launch::store_err)?;
+            tx.execute(
+                "UPDATE runs SET status = 'done', ended_at = 1, head_json = ?2 WHERE id = ?1",
+                params![id, serde_json::to_string(&head).unwrap()],
+            )?;
+            tx.execute("UPDATE inputs SET status = 'done' WHERE run_id = ?1", [&id])?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+}
+
+/// Seat-lane work in progress at `now`, by the model's own rule: an active seat run not parked on a card
+/// for `drain_wait_ms`.
+fn model_busy(store: &Store, now: i64, drain_wait: i64) -> bool {
+    store
+        .read_blocking(move |c| {
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM runs r
+                 WHERE r.status = 'running' AND r.epoch IS NOT NULL
+                   AND COALESCE((SELECT MIN(created_at) FROM approvals a
+                                 WHERE a.run_id = r.id AND a.status = 'pending'), ?1 + 1) > ?1 - ?2",
+                params![now, drain_wait],
+                |r| r.get(0),
+            )?;
+            Ok::<_, StoreError>(n > 0)
+        })
+        .unwrap()
+}
+
 proptest! {
-    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+    #![proptest_config(ProptestConfig { cases: 96, ..ProptestConfig::default() })]
 
     #[test]
-    fn seat_invariants_hold_under_random_interleavings(ops in prop::collection::vec(op(), 1..60)) {
+    fn seat_matches_an_independent_model_under_random_interleavings(
+        ops in prop::collection::vec(op(), 1..80),
+    ) {
         let dir = TempDir::new().unwrap();
         let store = open(&dir);
         store
-            .write_blocking(|tx| crate::lane::ensure_lane(tx, &LaneSpec::main()).map(|_| ()).map_err(|e| match e {
-                crate::lane::LaneError::Store(s) => s,
-                o => StoreError::Io(std::io::Error::other(o.to_string())),
-            }))
+            .write_blocking(|tx| crate::lane::ensure_lane(tx, &LaneSpec::main()).map(|_| ()).map_err(super::launch::store_err))
             .unwrap();
         let cfg = SeatConfig::default();
         let mut nodes = vec![
-            fact("n0", 0, vec![probe("agy", false)]),
+            fact("n0", 0, vec![probe("agy", false), probe("claude-agent-acp", false)]),
             fact("n1", 1, vec![probe("agy", true), probe("claude-agent-acp", true)]),
             fact("n2", 2, vec![probe("claude-agent-acp", true)]),
         ];
@@ -431,8 +603,13 @@ proptest! {
             n.online_since = None;
         }
         let mut now = 0i64;
-        let mut runs = 0;
-        // Creates the seat row (vacant).
+        let mut n_runs = 0;
+        let mut th_x = false;
+        let mut ended: Vec<(String, String, i64)> = Vec::new();
+        // Model of fallback periods: the open one (its handoff id) and what it touched.
+        let mut period: Option<String> = None;
+        let mut touched: std::collections::BTreeSet<(String, String)> = Default::default();
+        let mut expected_reviews: std::collections::BTreeMap<String, usize> = Default::default();
         tick(&store, now, nodes.clone(), &cfg);
         for op in ops {
             match op {
@@ -448,36 +625,169 @@ proptest! {
                 Op::Beat(i) if nodes[i].online => nodes[i].last_heartbeat = now,
                 Op::Advance(ms) => {
                     now += ms;
-                    // Online nodes keep beating unless the op sequence says otherwise.
                     for n in nodes.iter_mut().filter(|n| n.online) {
                         if ms < 30_000 {
                             n.last_heartbeat = now;
                         }
                     }
                 }
-                Op::StartRun => {
-                    let s = seat_row(&store);
-                    let active: i64 = one(&store, "SELECT COUNT(*) FROM runs WHERE status IN ('starting', 'running')");
-                    if s.phase == "active" && active == 0 {
-                        runs += 1;
-                        busy(&store, &format!("p{runs}"), s.epoch);
+                Op::Agy(i, ready) => {
+                    for p in nodes[i].probes.iter_mut().filter(|p| p.agent.0 == "agy") {
+                        p.ready = ready;
                     }
                 }
-                Op::EndRun => {
-                    let id: Option<String> = store
+                Op::Restart => {
+                    for n in nodes.iter_mut() {
+                        n.last_heartbeat = now;
+                        if n.online {
+                            n.online_since = Some(now);
+                        }
+                    }
+                }
+                Op::StartRun(l) => {
+                    let s = seat_row(&store);
+                    let active: i64 = one(&store, "SELECT COUNT(*) FROM runs WHERE status IN ('starting', 'running')");
+                    if s.phase == "active" && active == 0 && let Some(h) = s.holder.clone() {
+                        if l == 1 && !th_x {
+                            let spec = LaneSpec::new("th_x", ut_protocol::api::views::ThreadKind::General,
+                                Domain::Personal, RoleName::Main);
+                            store.write_blocking(move |tx| crate::lane::ensure_lane(tx, &spec)
+                                .map(|_| ()).map_err(super::launch::store_err)).unwrap();
+                            th_x = true;
+                        }
+                        n_runs += 1;
+                        start_seat_run(&store, &format!("p{n_runs}"), LANES[l], s.epoch, &h, &s.slot);
+                    }
+                }
+                Op::EndRun(repo) => {
+                    let row: Option<(String, String, i64)> = store
                         .read_blocking(|c| c.query_row(
-                            "SELECT id FROM runs WHERE status IN ('starting', 'running')", [], |r| r.get(0),
+                            "SELECT id, lane, epoch FROM runs WHERE status IN ('starting', 'running')", [],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         ).optional().map_err(StoreError::from))
                         .unwrap();
-                    if let Some(id) = id {
-                        finish(&store, &id, Some(&format!("h{now}")));
+                    if let Some((id, lane, epoch)) = row {
+                        n_runs += 1;
+                        end_seat_run(&store, &id, &lane, epoch, REPOS[repo], &format!("h{n_runs}"));
+                        if seat_row(&store).slot == "fallback" {
+                            touched.insert((lane.clone(), REPOS[repo].to_owned()));
+                        }
+                        ended.push((id, lane, epoch));
+                    }
+                }
+                Op::Card => {
+                    store.write_blocking(move |tx| {
+                        tx.execute(
+                            "INSERT INTO approvals(id, kind, status, origin_lane, run_id, request_id, attempt, title,
+                                                   detail, options_json, created_at)
+                             SELECT 'ap_' || id, 'glance', 'pending', lane, id, 'req', 0, 't', 'd', '[]', ?1
+                             FROM runs WHERE status = 'running'
+                               AND NOT EXISTS (SELECT 1 FROM approvals WHERE id = 'ap_' || runs.id)",
+                            [now],
+                        )?;
+                        Ok::<_, StoreError>(())
+                    }).unwrap();
+                }
+                Op::OldEvent => {
+                    let s = seat_row(&store);
+                    if s.epoch >= 2 {
+                        let fence = Fence {
+                            lane: LaneId(MAIN_LANE.into()),
+                            run: RunId("p1".into()),
+                            attempt: 0,
+                            epoch: Some((s.epoch - 1) as u64),
+                        };
+                        let before: i64 = one(&store, "SELECT COALESCE(SUM(last_event_seq), 0) FROM runs");
+                        let got = store.write_blocking(move |tx| crate::lane::accept_event(tx, &fence, 99)
+                            .map_err(super::launch::store_err)).unwrap();
+                        prop_assert!(matches!(got, crate::lane::Accept::Stale(_)), "old fence accepted");
+                        let after: i64 = one(&store, "SELECT COALESCE(SUM(last_event_seq), 0) FROM runs");
+                        prop_assert_eq!(before, after);
                     }
                 }
                 _ => {}
             }
+
+            // --- what the model expects from this tick, from the facts and the row before it
+            let before = seat_row(&store);
+            let row_stable: i64 = one(&store, "SELECT return_stable_ms FROM seat WHERE role = 'main'");
+            let busy = model_busy(&store, now, cfg.drain_wait_ms);
+            let silent = before.holder.as_ref().is_some_and(|h| {
+                nodes.iter().find(|n| &n.id.0 == h).is_none_or(|n| now - n.last_heartbeat > cfg.takeover_ms)
+            });
+
             tick(&store, now, nodes.clone(), &cfg);
             check_invariants(&store)?;
+            let after = seat_row(&store);
+            let live = model_live(&nodes, now, cfg.takeover_ms);
+            let nodes = &live;
+            let new = handoffs_after(&store, before.epoch);
+
+            // E1 exactly when the holder has been silent past the takeover time, and only then.
+            if silent {
+                prop_assert!(new.first().is_some_and(|h| h.reason == "holder_lost"),
+                    "holder silent > {} ms but kept the seat", cfg.takeover_ms);
+            }
+            for h in &new {
+                if h.reason == "holder_lost" {
+                    prop_assert!(silent, "holder_lost while the holder was still beating");
+                }
+                // E3 / E5 land only at a turn boundary (S5).
+                if h.reason == "preferred_back" || h.reason == "primary_back" {
+                    prop_assert!(!busy, "{} switched mid-turn", h.reason);
+                }
+                // A new holder can run the slot it got.
+                if let Some(n) = &h.to_node {
+                    let f = nodes.iter().find(|f| &f.id.0 == n).unwrap();
+                    let pref = model_preferred(nodes).is_some_and(|p| &p.id.0 == n);
+                    prop_assert!(can_run(f, agent_for(&h.to_slot), pref), "{} can't run {}", n, h.to_slot);
+                }
+                // Fallback periods, by the model.
+                if h.to_slot == "fallback" && h.to_node.is_some() && period.is_none() {
+                    period = Some(h.id.clone());
+                    touched.clear();
+                } else if h.to_slot == "primary" && h.to_node.is_some() && let Some(p) = period.take() {
+                    expected_reviews.insert(p, touched.len());
+                    touched.clear();
+                }
+                let _ = (&h.from_slot, h.to_epoch);
+            }
+            // T1: a vacant seat with a preferred node is filled by it, on agy if it can run it.
+            if before.phase == "vacant" && !silent && let Some(p) = model_preferred(nodes) {
+                prop_assert_eq!(after.holder.as_deref(), Some(p.id.0.as_str()));
+                let want = if can_run(p, "agy", true) { "primary" } else { "fallback" };
+                prop_assert_eq!(after.slot.as_str(), want);
+            }
+            // T5: a tick that changes nothing leaves no seat active on fallback while some node can run agy
+            // (a handoff tick may land on fallback via T1's node-first rule; the next tick drains back).
+            // Same for a tick that ends a draining (T7 drops the target; T5 re-targets next tick).
+            if new.is_empty() && before.phase == "active" && after.phase == "active" && after.slot == "fallback" {
+                let pref = model_preferred(nodes).map(|p| p.id.clone());
+                prop_assert!(!nodes.iter().any(|n| can_run(n, "agy", Some(&n.id) == pref.as_ref())),
+                    "stuck on fallback while agy is ready somewhere");
+            }
+            // T4: a preferred node stable long enough that can run the current primary slot is drained to.
+            if !silent && before.phase == "active" && before.slot == "primary" && new.is_empty()
+                && let Some(p) = model_preferred(nodes)
+                && before.holder.as_deref() != Some(p.id.0.as_str())
+                && p.online_since.is_some_and(|s| now - s >= row_stable)
+                && can_run(p, "agy", true)
+            {
+                let target: Option<String> = one(&store, "SELECT target_node FROM seat WHERE role = 'main'");
+                prop_assert!(after.phase == "draining" && target.as_deref() == Some(p.id.0.as_str()),
+                    "preferred node stable but not drained to");
+            }
         }
+        // S6: one review per (lane, repo) the fallback slot touched in each closed period.
+        for (period, want) in &expected_reviews {
+            let p = period.clone();
+            let got: i64 = store.read_blocking(move |c| c.query_row(
+                "SELECT COUNT(*) FROM reviews WHERE handoff_id = ?1", [p], |r| r.get(0))
+                .map_err(StoreError::from)).unwrap();
+            prop_assert_eq!(got as usize, *want, "reviews for period {}", period);
+        }
+        let total: i64 = one(&store, "SELECT COUNT(*) FROM reviews");
+        prop_assert_eq!(total as usize, expected_reviews.values().sum::<usize>());
     }
 }
 
@@ -491,19 +801,20 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_with(NodeOptions::default()).await
+}
+
+/// `opts` with test timings (fast tick, 400 ms takeover) unless the test set them.
+async fn rig_with(mut opts: NodeOptions) -> Rig {
     let dir = TempDir::new().unwrap();
     let store = open(&dir);
     let lanes = Lanes::new(store.clone());
     lanes.ensure(LaneSpec::main()).await.unwrap();
     let roles = RolesHandle::fixed(RoleTable::defaults());
-    let opts = NodeOptions {
-        tick: Duration::from_millis(50),
-        seat: SeatConfig {
-            takeover_ms: 400,
-            ..SeatConfig::default()
-        },
-        ..NodeOptions::default()
-    };
+    opts.tick = Duration::from_millis(50);
+    if opts.seat.takeover_ms == SeatConfig::default().takeover_ms {
+        opts.seat.takeover_ms = 400;
+    }
     let hub = NodeHub::new(store.clone(), lanes.clone(), roles.clone(), opts);
     let api = Api::builder(
         store.clone(),
@@ -523,6 +834,7 @@ async fn rig() -> Rig {
         DispatcherOptions {
             restart_grace: Duration::from_secs(3600),
             idle_tick: Duration::from_millis(200),
+            orphan_sweep: None,
         },
     )
     .spawn();
@@ -548,15 +860,34 @@ async fn rig() -> Rig {
 struct FakeNode {
     frames: mpsc::Sender<NodeFrame>,
     out: mpsc::Receiver<HubToNode>,
+    /// What the relay session layer pokes after a `Resumed` / re-registration.
+    resync: mpsc::Sender<()>,
 }
 
 fn connect(hub: &NodeHub, epoch_seen: Option<Epoch>) -> FakeNode {
+    connect_as(
+        hub,
+        "dev_mac",
+        vec![probe("agy", false)],
+        epoch_seen,
+        vec![],
+    )
+}
+
+fn connect_as(
+    hub: &NodeHub,
+    device: &str,
+    agents: Vec<AgentProbe>,
+    epoch_seen: Option<Epoch>,
+    sessions: Vec<LiveSession>,
+) -> FakeNode {
     let (ftx, frx) = mpsc::channel(64);
     let (otx, orx) = mpsc::channel(64);
+    let (rtx, rrx) = mpsc::channel(1);
     let mut version = crate::api::hub_version();
     version.component = Component::Node;
     let conn = crate::api::NodeConn {
-        device: DeviceId("dev_mac".into()),
+        device: DeviceId(device.into()),
         hello: NodeHello {
             hello: ChannelHello {
                 protocol: ut_protocol::PROTOCOL_VERSION,
@@ -564,18 +895,20 @@ fn connect(hub: &NodeHub, epoch_seen: Option<Epoch>) -> FakeNode {
                 expect_hub: None,
             },
             platform: "macos".into(),
-            agents: vec![probe("agy", false)],
-            sessions: vec![],
+            agents,
+            sessions,
             epoch_seen,
             rules_hash: None,
         },
         frames: frx,
         out: otx,
+        resync: rrx,
     };
     tokio::spawn(crate::api::NodeEntry::serve(hub, conn));
     FakeNode {
         frames: ftx,
         out: orx,
+        resync: rtx,
     }
 }
 
@@ -853,4 +1186,689 @@ async fn node_gets_seat_runs_turns_and_reconnects_across_epochs() {
         "SELECT COUNT(*) FROM run_items WHERE node_item = 'late'",
     );
     assert_eq!(late, 0);
+}
+
+// ---------------------------------------------------------------- review regressions (#368)
+
+async fn add_node(store: &Store, id: &str, rank: i64) {
+    let id = id.to_owned();
+    store
+        .write(move |tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO devices(id, public_key, name, platform, role, seat_rank, created_at)
+                 VALUES (?1, 'pk-' || ?1, 'Test node', 'linux', 'node', ?2, 0)",
+                params![id, rank],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+}
+
+async fn val<T>(store: &Store, sql: String) -> T
+where
+    T: Send + 'static + rusqlite::types::FromSql,
+{
+    store
+        .read(move |c| {
+            c.query_row(&sql, [], |r| r.get(0))
+                .map_err(StoreError::from)
+        })
+        .await
+        .unwrap()
+}
+
+async fn eventually(store: &Store, sql: &str, want: i64) {
+    for _ in 0..100 {
+        if val::<i64>(store, sql.to_owned()).await == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("{sql} never became {want}");
+}
+
+impl FakeNode {
+    async fn granted(&mut self) -> SeatGrant {
+        loop {
+            if let NodeCmd::SeatGrant(g) = self.command().await.cmd {
+                return g;
+            }
+        }
+    }
+
+    /// Next `StartSession` (skipping other commands): `(command id, start)`.
+    async fn start(&mut self) -> (String, StartSession) {
+        loop {
+            let c = self.command().await;
+            if let NodeCmd::StartSession(s) = c.cmd {
+                return (c.id, *s);
+            }
+        }
+    }
+
+    async fn beat(&self, sessions: Vec<LiveSession>) {
+        self.send(NodeFrame::Heartbeat(Heartbeat { ts: 1, sessions }))
+            .await;
+    }
+
+    /// Next `HeartbeatAck` that lists at least one run cursor.
+    async fn cursors(&mut self) -> Vec<RunCursor> {
+        loop {
+            if let HubToNode::HeartbeatAck { runs, .. } = self.next().await
+                && !runs.is_empty()
+            {
+                return runs;
+            }
+        }
+    }
+
+    /// Commands that arrive within `ms`.
+    async fn commands_within(&mut self, ms: u64) -> Vec<NodeCmd> {
+        let mut v = Vec::new();
+        let until = tokio::time::Instant::now() + Duration::from_millis(ms);
+        while let Ok(Some(f)) = tokio::time::timeout_at(until, self.out.recv()).await {
+            if let HubToNode::Command(c) = f {
+                v.push(c.cmd);
+            }
+        }
+        v
+    }
+}
+
+fn session(fence: &Fence, busy: bool) -> LiveSession {
+    LiveSession {
+        fence: fence.clone(),
+        session_ref: "sess".into(),
+        busy,
+        waiting: false,
+    }
+}
+
+/// Short command / retry timings; a long takeover so a fake node that doesn't beat keeps the seat.
+fn fast() -> NodeOptions {
+    NodeOptions {
+        heartbeat_ms: 100,
+        ack_ms: 400,
+        retry_base_ms: 100,
+        retry_cap_ms: 200,
+        seat: SeatConfig {
+            takeover_ms: 30_000,
+            ..SeatConfig::default()
+        },
+        ..NodeOptions::default()
+    }
+}
+
+/// Heartbeats every 100 ms until the node's frame channel closes (a node that stays fresh).
+fn keep_beating(node: &FakeNode) -> tokio::task::JoinHandle<()> {
+    let frames = node.frames.clone();
+    tokio::spawn(async move {
+        loop {
+            let hb = NodeFrame::Heartbeat(Heartbeat {
+                ts: 1,
+                sessions: vec![],
+            });
+            if frames.send(hb).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+}
+
+/// Must-fix 2 (reproduced): a run command the node never answers no longer wedges the lane.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_run_command_goes_back_and_is_redelivered() {
+    let r = rig_with(fast()).await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (_id, first) = node.start().await;
+    // Silence: no result, no event.
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE stop_reason = 'no_answer'",
+        1,
+    )
+    .await;
+    let (_id, again) = node.start().await;
+    assert_eq!(again.input.text, "hello");
+    assert_ne!(again.fence.run, first.fence.run);
+}
+
+/// Must-fix 2: a run the node stops listing is carried over; a session idle while its run stays open
+/// closes the run; a relay resync gets the resend cursors at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn dropped_and_idle_runs_are_settled_and_resync_sends_cursors() {
+    let r = rig_with(fast()).await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (_id, s) = node.start().await;
+    node.event(
+        &s.fence,
+        1,
+        AgentEvent::SessionStarted {
+            session_ref: "sess".into(),
+            resumed: false,
+        },
+    )
+    .await;
+    wait_for(
+        &r.store,
+        "SELECT session_ref FROM lane_sessions WHERE session_ref IS NOT NULL",
+        "sess".to_owned(),
+    )
+    .await;
+    // Resync from the relay: the hub says where it is for this run.
+    node.resync.send(()).await.unwrap();
+    let c = node.cursors().await;
+    assert_eq!(
+        c,
+        vec![RunCursor {
+            run: s.fence.run.clone(),
+            last_event_seq: 1
+        }]
+    );
+    // Two heartbeats without it: lost. It had started, so the work continues instead of re-running.
+    node.beat(vec![]).await;
+    node.beat(vec![]).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE stop_reason = 'node_dropped_run'",
+        1,
+    )
+    .await;
+    let m1: String = val(
+        &r.store,
+        "SELECT status FROM inputs WHERE source_msg_id = 'm1'".into(),
+    )
+    .await;
+    assert_eq!(m1, "done");
+    let (_id, cont) = node.start().await;
+    assert!(
+        cont.input.text.starts_with("[UnTread]"),
+        "{}",
+        cont.input.text
+    );
+    assert!(cont.input.text.contains("hello"));
+    // This one runs, then the node's session sits idle twice with the run still open: closed as done.
+    node.event(
+        &cont.fence,
+        1,
+        AgentEvent::SessionStarted {
+            session_ref: "sess2".into(),
+            resumed: false,
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    node.beat(vec![session(&cont.fence, false)]).await;
+    node.beat(vec![session(&cont.fence, false)]).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE stop_reason = 'turn_end_lost' AND status = 'done'",
+        1,
+    )
+    .await;
+}
+
+/// Must-fix 3 + same-batch 8: a fenced turn continues as a "continue" input; events for it afterwards
+/// make the hub tell the node to stop, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn fenced_turn_continues_and_late_events_draw_one_cancel() {
+    let r = rig_with(fast()).await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    r.lanes
+        .post(user("m1", "refactor the parser"))
+        .await
+        .unwrap();
+    let (_id, s) = node.start().await;
+    node.event(
+        &s.fence,
+        1,
+        AgentEvent::MessageChunk {
+            item: "a".into(),
+            text: "working".into(),
+        },
+    )
+    .await;
+    node.event(
+        &s.fence,
+        2,
+        AgentEvent::TurnEnded {
+            stop_reason: StopReason::Fenced,
+            snapshot: None,
+            head: None,
+        },
+    )
+    .await;
+    let (_id, cont) = node.start().await;
+    assert!(cont.input.text.contains("## Original request"));
+    assert!(cont.input.text.contains("refactor the parser"));
+    let continues: i64 = val(
+        &r.store,
+        "SELECT COUNT(*) FROM inputs WHERE source = 'hub' AND json_extract(payload_json, '$.exclusive') = 1"
+            .into(),
+    )
+    .await;
+    assert_eq!(continues, 1);
+    // The node keeps talking about the ended run: one Cancel, not one per event.
+    for seq in 3..6 {
+        node.event(
+            &s.fence,
+            seq,
+            AgentEvent::MessageChunk {
+                item: "a".into(),
+                text: "more".into(),
+            },
+        )
+        .await;
+    }
+    let cancels = node
+        .commands_within(500)
+        .await
+        .into_iter()
+        .filter(|c| matches!(c, NodeCmd::Cancel { fence } if fence.run == s.fence.run))
+        .count();
+    assert_eq!(cancels, 1);
+}
+
+/// Same-batch 9 (reproduced): streaming chunks don't each take a write transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn streaming_chunks_are_batched_and_flushed_before_the_next_event() {
+    let r = rig_with(NodeOptions {
+        flush_ms: 60_000,
+        ..fast()
+    })
+    .await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (_id, s) = node.start().await;
+    let chunk = |t: &str| AgentEvent::MessageChunk {
+        item: "a".into(),
+        text: t.into(),
+    };
+    node.event(&s.fence, 1, chunk("a")).await;
+    wait_for(
+        &r.store,
+        "SELECT text FROM run_items WHERE node_item = 'a'",
+        "a".to_owned(),
+    )
+    .await;
+    let log_before: i64 = val(&r.store, "SELECT COUNT(*) FROM change_log".into()).await;
+    for seq in 2..50 {
+        node.event(&s.fence, seq, chunk("b")).await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let log_after: i64 = val(&r.store, "SELECT COUNT(*) FROM change_log".into()).await;
+    assert_eq!(log_before, log_after, "48 chunks wrote nothing");
+    let text: String = val(
+        &r.store,
+        "SELECT text FROM run_items WHERE node_item = 'a'".into(),
+    )
+    .await;
+    assert_eq!(text, "a");
+    // The next non-chunk event flushes first, so the timeline keeps its order.
+    node.event(
+        &s.fence,
+        50,
+        AgentEvent::ToolCall {
+            item: "t".into(),
+            title: "read".into(),
+            kind: None,
+            input_summary: None,
+            locations: vec![],
+        },
+    )
+    .await;
+    wait_for(
+        &r.store,
+        "SELECT text FROM run_items WHERE node_item = 'a'",
+        format!("a{}", "b".repeat(48)),
+    )
+    .await;
+}
+
+/// Same-batch 7 (reproduced): a lane no node can take backs off and ends in「等你」, not a 10 s loop.
+#[tokio::test(flavor = "multi_thread")]
+async fn unplaceable_runs_back_off_then_wait_for_the_owner() {
+    let r = rig_with(NodeOptions {
+        retry_base_ms: 50,
+        retry_cap_ms: 100,
+        retry_limit: 2,
+        ..fast()
+    })
+    .await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    let spec = LaneSpec::new(
+        "task:t1",
+        ut_protocol::api::views::ThreadKind::Task,
+        Domain::Work,
+        RoleName::Review,
+    );
+    r.lanes.ensure(spec).await.unwrap();
+    r.store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE lanes SET agent_override_json = '{\"agent\":\"nobody\"}' WHERE id = 'task:t1'",
+                [],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let mut ev = user("t1", "look");
+    ev.lane = LaneId("task:t1".into());
+    r.lanes.post(ev).await.unwrap();
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE lane = 'task:t1' AND status = 'interrupted'",
+        1,
+    )
+    .await;
+    // Two backed-off retries, then it waits: exactly three attempts, and no more after.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let runs: i64 = val(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE lane = 'task:t1'".into(),
+    )
+    .await;
+    assert_eq!(runs, 3);
+}
+
+/// Same-batch 11: only the epoch's holder may hand in a StaleReport; a repeat replaces it; its
+/// local-only files reach the handoff text marked「等 Mac」.
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_reports_are_checked_deduped_and_used() {
+    let r = rig().await;
+    add_node(&r.store, "dev_vps", 1).await;
+    let mut mac = connect(&r.hub, None);
+    mac.granted().await;
+    let mut vps = connect_as(&r.hub, "dev_vps", vec![probe("agy", true)], None, vec![]);
+    let _beat = keep_beating(&vps);
+    drop(mac);
+    let g = vps.granted().await;
+    assert_eq!(g.epoch, 2);
+    let report = |files: &[&str]| {
+        NodeFrame::StaleReport(StaleReport {
+            epoch: 1,
+            lane: LaneId(MAIN_LANE.into()),
+            turns: vec![],
+            unpushed: vec![],
+            local_only: files.iter().map(|f| (*f).to_owned()).collect(),
+        })
+    };
+    // Not the holder of epoch 1: ignored.
+    vps.send(report(&["forged.txt"])).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let n: i64 = val(
+        &r.store,
+        "SELECT json_array_length(stale_json) FROM seat_handoffs WHERE from_epoch = 1".into(),
+    )
+    .await;
+    assert_eq!(n, 0);
+    let mac = connect(&r.hub, Some(1));
+    mac.send(report(&["notes.txt"])).await;
+    mac.send(report(&["notes.txt"])).await;
+    eventually(
+        &r.store,
+        "SELECT json_array_length(stale_json) FROM seat_handoffs WHERE from_epoch = 1",
+        1,
+    )
+    .await;
+    let local: String = val(
+        &r.store,
+        "SELECT local_only_json FROM exec_segments WHERE epoch = 2 AND lane = 'console:main'"
+            .into(),
+    )
+    .await;
+    assert!(local.contains("notes.txt") && !local.contains("forged"));
+    let text = r
+        .store
+        .write(|tx| super::launch::handoff_text(tx, MAIN_LANE).map_err(StoreError::from))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        text.contains("notes.txt") && text.contains("等 Mac"),
+        "{text}"
+    );
+}
+
+/// Stop goes to the node holding the run; removing the holder's device moves the seat at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_run_reaches_the_node_and_removing_the_holder_frees_the_seat() {
+    let r = rig().await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (_id, s) = node.start().await;
+    assert!(crate::api::NodeEntry::stop_run(&r.hub, &s.fence.run));
+    let got = loop {
+        if let NodeCmd::Cancel { fence } = node.command().await.cmd {
+            break fence;
+        }
+    };
+    assert_eq!(got, s.fence);
+    r.store
+        .write(|tx| {
+            tx.execute("UPDATE devices SET removed_at = 1 WHERE id = 'dev_mac'", [])?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    crate::api::NodeEntry::kick(&r.hub, &DeviceId("dev_mac".into()));
+    eventually(&r.store, "SELECT epoch FROM seat WHERE role = 'main'", 2).await;
+    let phase: String = val(
+        &r.store,
+        "SELECT phase FROM seat WHERE role = 'main'".into(),
+    )
+    .await;
+    assert_eq!(phase, "vacant");
+}
+
+/// Must-fix 6 + low: a run counts as live through its node's reconnect grace; events from a node the run
+/// was not placed on are dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn liveness_grace_and_events_only_from_the_placed_node() {
+    let r = rig_with(NodeOptions {
+        orphan_ms: 500,
+        seat: SeatConfig {
+            takeover_ms: 30_000,
+            ..SeatConfig::default()
+        },
+        ..fast()
+    })
+    .await;
+    add_node(&r.store, "dev_vps", 1).await;
+    let mut mac = connect(&r.hub, None);
+    mac.granted().await;
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (_id, s) = mac.start().await;
+    let vps = connect_as(&r.hub, "dev_vps", vec![probe("agy", true)], None, vec![]);
+    vps.event(
+        &s.fence,
+        1,
+        AgentEvent::MessageChunk {
+            item: "x".into(),
+            text: "forged".into(),
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let n: i64 = val(
+        &r.store,
+        "SELECT COUNT(*) FROM run_items WHERE node_item = 'x'".into(),
+    )
+    .await;
+    assert_eq!(n, 0);
+    drop(mac);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        RunLauncher::is_live(&r.hub, &s.fence.run),
+        "inside the grace"
+    );
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !RunLauncher::is_live(&r.hub, &s.fence.run),
+        "past the grace"
+    );
+}
+
+/// Must-fix 3 (hub side): a handoff carries a started run over as "continue"; an unstarted one re-runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn handoff_carries_started_work_over_and_reruns_unstarted_work() {
+    let (_d, store) = setup().await;
+    let cfg = SeatConfig::default();
+    tokio::task::spawn_blocking(move || {
+        tick(&store, 1_000, vec![mac(), vps()], &cfg);
+        busy(&store, "r1", 1);
+        store
+            .write_blocking(|tx| {
+                tx.execute("UPDATE runs SET last_event_seq = 3 WHERE id = 'r1'", [])?;
+                Ok::<_, StoreError>(())
+            })
+            .unwrap();
+        let mut m = mac();
+        m.online = false;
+        let mut v = vps();
+        v.last_heartbeat = 61_500;
+        tick(&store, 61_500, vec![m, v], &cfg);
+        let r1: String = one(&store, "SELECT status FROM runs WHERE id = 'r1'");
+        assert_eq!(r1, "fenced");
+        let orig: String = one(&store, "SELECT status FROM inputs WHERE source_msg_id = 'r1'");
+        assert_eq!(orig, "done", "not re-run");
+        let (text, excl, origin): (String, i64, String) = store
+            .read_blocking(|c| {
+                c.query_row(
+                    "SELECT json_extract(payload_json, '$.text'), json_extract(payload_json, '$.exclusive'),
+                            origin_kind
+                     FROM inputs WHERE source_msg_id = 'continue:r1' AND status = 'received'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(StoreError::from)
+            })
+            .unwrap();
+        assert!(text.contains("cut off"));
+        assert_eq!((excl, origin.as_str()), (1, "owner"));
+    })
+    .await
+    .unwrap();
+}
+
+/// Must-fix 4 (reproduced): a lane that first runs inside a fallback period, and a second repo a turn
+/// moved to, are both reviewed.
+#[tokio::test(flavor = "multi_thread")]
+async fn fallback_work_on_a_new_lane_and_a_second_repo_is_reviewed() {
+    let (_d, store) = setup().await;
+    let cfg = SeatConfig::default();
+    tokio::task::spawn_blocking(move || {
+        let only_claude = fact("vps", 1, vec![probe("claude-agent-acp", true)]);
+        tick(&store, 0, vec![only_claude.clone()], &cfg);
+        assert_eq!(seat_row(&store).slot, "fallback");
+        let spec = LaneSpec::new(
+            "th_new",
+            ut_protocol::api::views::ThreadKind::General,
+            Domain::Personal,
+            RoleName::Main,
+        );
+        store
+            .write_blocking(move |tx| {
+                crate::lane::ensure_lane(tx, &spec)
+                    .map(|_| ())
+                    .map_err(super::launch::store_err)
+            })
+            .unwrap();
+        start_seat_run(&store, "f1", "th_new", 1, "vps", "fallback");
+        end_seat_run(&store, "f1", "th_new", 1, REPOS[0], "c1");
+        start_seat_run(&store, "f2", "th_new", 1, "vps", "fallback");
+        end_seat_run(&store, "f2", "th_new", 1, REPOS[1], "c2");
+        // agy shows up on a node: back to primary at the boundary, one review per (lane, repo).
+        let mut v = only_claude.clone();
+        v.probes.push(probe("agy", true));
+        v.last_heartbeat = 1_000;
+        tick(&store, 1_000, vec![v], &cfg);
+        assert_eq!(seat_row(&store).slot, "primary");
+        let pairs: Vec<(String, String, String, String)> = store
+            .read_blocking(|c| {
+                c.prepare("SELECT lane, repo, base_commit, head_commit FROM reviews ORDER BY repo")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(StoreError::from)
+            })
+            .unwrap();
+        assert_eq!(pairs.len(), 2, "{pairs:?}");
+        assert!(pairs.iter().all(|p| p.0 == "th_new"));
+        assert_eq!((pairs[0].2.as_str(), pairs[0].3.as_str()), ("c1~1", "c1"));
+        assert_eq!((pairs[1].2.as_str(), pairs[1].3.as_str()), ("c2~1", "c2"));
+    })
+    .await
+    .unwrap();
+}
+
+/// Relay contract: on a resync the hub re-sends every unanswered command with its original id, and a
+/// reconnecting node gets each held run's resend cursor in its `Welcome`.
+#[tokio::test(flavor = "multi_thread")]
+async fn resync_resends_unanswered_commands_and_welcome_carries_cursors() {
+    let r = rig_with(NodeOptions {
+        ack_ms: 10_000,
+        ..fast()
+    })
+    .await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (id, s) = node.start().await;
+    node.resync.send(()).await.unwrap();
+    let again = loop {
+        if let HubToNode::Command(c) = node.next().await
+            && matches!(c.cmd, NodeCmd::StartSession(_))
+        {
+            break c;
+        }
+    };
+    assert_eq!(
+        again.id, id,
+        "same id, so the node can answer from its store"
+    );
+    node.event(
+        &s.fence,
+        1,
+        AgentEvent::SessionStarted {
+            session_ref: "sess".into(),
+            resumed: false,
+        },
+    )
+    .await;
+    wait_for(
+        &r.store,
+        "SELECT last_event_seq FROM runs WHERE status = 'running'",
+        1i64,
+    )
+    .await;
+    drop(node);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut node = connect_as(
+        &r.hub,
+        "dev_mac",
+        vec![probe("agy", false)],
+        Some(1),
+        vec![session(&s.fence, true)],
+    );
+    let HubToNode::Welcome(w) = node.next().await else {
+        panic!("welcome first");
+    };
+    assert_eq!(
+        w.runs,
+        vec![RunCursor {
+            run: s.fence.run.clone(),
+            last_event_seq: 1
+        }]
+    );
 }
