@@ -249,6 +249,7 @@ fn batch_msg(msg_ref: &str, text: &str, owner: bool) -> BatchMessage {
             root_ref: None,
             thread_ref: None,
             mentions: vec![],
+            text: text.into(),
         },
         chat: "A 项目群".into(),
         sender: "Alex".into(),
@@ -318,12 +319,13 @@ async fn s11_batch_triage_merges_fragments_and_drops_chitchat() {
     )
     .await;
 
-    // The fixed answer a model would give (S11 fake script): it also wrongly re-raises [9].
+    // The fixed answer a model would give (S11 fake script): [9] was already answered by the owner,
+    // so the model logs it as `fyi` rather than asking the owner to decide again (the code marks it `done`).
     let agent = Scripted::fixed(json!({ "events": [
         { "msgs": [0, 1, 2, 3], "kind": "ask", "level": "reply", "summary": "Alex 问周五前能否补上另外 5 个环境的差异" },
         { "msgs": [7], "kind": "info", "level": "fyi", "summary": "Alex 请 Bailey 查看" },
         { "msgs": [8], "kind": "deadline", "level": "watch", "summary": "下周二机房断电维护，需要确认迁移窗口" },
-        { "msgs": [9], "kind": "decision", "level": "decide", "summary": "Alex 问合同第 4 条要不要改" }
+        { "msgs": [9], "kind": "decision", "level": "fyi", "summary": "Alex 问合同第 4 条要不要改" }
     ]}));
     let rep = r.triage(agent.clone()).run_once().await.unwrap();
     assert_eq!(rep.messages, 11);
@@ -881,8 +883,8 @@ async fn run_case_uses_the_production_prompt_validator_floor_and_closing() {
             json!({ "events": [{ "msgs": [0], "kind": "deadline", "level": "watch", "summary": "确认迁移窗口" }] })
                 .to_string()
         } else if prompt.contains("合同") {
-            // Raises the answered question; the code closes it.
-            json!({ "events": [{ "msgs": [0], "kind": "decision", "level": "decide", "summary": "Dana 问合同" }] })
+            // Raises the answered question at fyi (not reply/decide); the code closes it as done.
+            json!({ "events": [{ "msgs": [0], "kind": "decision", "level": "fyi", "summary": "Dana 问合同" }] })
                 .to_string()
         } else {
             json!({ "events": [{ "msgs": [0, 2], "kind": "ask", "level": "reply", "summary": "Eli 问测试环境" }] })
@@ -1221,7 +1223,7 @@ fn eval_runs_answers_through_the_production_path() {
     let gold = sample_gold();
     let answers: Vec<eval::AnswerCase> = parse_jsonl(
         r#"{"id":"g001","error":"timed out"}
-{"id":"g003","answer":"{\"events\":[{\"msgs\":[0],\"kind\":\"decision\",\"level\":\"decide\",\"summary\":\"Dana 问合同\"}]}"}"#,
+{"id":"g003","answer":"{\"events\":[{\"msgs\":[0],\"kind\":\"decision\",\"level\":\"fyi\",\"summary\":\"Dana 问合同\"}]}"}"#,
     )
     .unwrap();
     let cands = eval::candidates_from_answers(&gold, &answers).unwrap();
@@ -1233,6 +1235,296 @@ fn eval_runs_answers_through_the_production_path() {
             .all(|e| e.level.as_deref() == Some("watch") && e.state == "open")
     );
     assert_eq!(cands[1].events[0].state, "done", "closing rule applied");
+    // N5: if the model raises `decide` after seeing the owner's reply, respect the model and leave it open.
+    let decide_ans: Vec<eval::AnswerCase> = parse_jsonl(
+        r#"{"id":"g003","answer":"{\"events\":[{\"msgs\":[0],\"kind\":\"decision\",\"level\":\"decide\",\"summary\":\"Dana 问合同\"}]}"}"#,
+    )
+    .unwrap();
+    let decide_cands = eval::candidates_from_answers(&gold, &decide_ans).unwrap();
+    assert_eq!(decide_cands[0].events[0].state, "open");
     let rep = score(&gold[..1], &cands[..1]);
     assert_eq!(rep.must_missed, 1, "give-up watch is not a hit for a must");
+}
+
+// ------------------------------------------------------------------ round 4 (Q10: N3–N6)
+
+/// Regression (round 4 N3, reproduced): two bad messages before a normal decide message must not
+/// ping-pong in a single suspect slot and starve the decide message; both bad messages become
+/// `watch` events once the good batch succeeds.
+#[tokio::test]
+async fn two_bad_messages_do_not_starve_a_following_decide_message_n3() {
+    let r = rig().await;
+    r.say("om_fake_bad1", GROUP, ALEX, T0, "☠坏消息1☠").await;
+    r.say("om_fake_bad2", GROUP, ALEX, T0 + 1_000, "☠坏消息2☠")
+        .await;
+    r.say(
+        "om_fake_good_decide",
+        GROUP,
+        BAILEY,
+        T0 + 2_000,
+        "合同今天签不签，请拍板？",
+    )
+    .await;
+    let agent = Scripted::new(|p| {
+        if p.contains("坏消息") {
+            "崩了".into()
+        } else {
+            let idx = msg_lines(p).position(|l| l.contains("请拍板")).unwrap();
+            json!({ "events": [{ "msgs": [idx], "kind": "decision", "level": "decide", "summary": "Bailey 问合同今天签不签" }] })
+                .to_string()
+        }
+    });
+    let t = r.triage(agent.clone());
+    let mut gave_up = 0;
+    for _ in 0..40 {
+        match t.run_once().await {
+            Ok(rep) => {
+                gave_up += rep.gave_up;
+                if rep.messages == 0 && rep.reviewed == 0 {
+                    break;
+                }
+            }
+            Err(TriageError::Output(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert_eq!(
+        gave_up, 2,
+        "both bad messages given up after good batch succeeds"
+    );
+    let evs = r.events();
+    assert!(
+        evs.iter()
+            .any(|e| e.1 == "decide" && e.2.contains("合同今天签不签") && e.3 == "open"),
+        "normal decide message must be processed, got: {evs:?}"
+    );
+    assert!(
+        evs.iter()
+            .any(|e| e.1 == "watch" && e.2.contains("坏消息1") && e.3 == "open"),
+        "bad1 must become watch: {evs:?}"
+    );
+    assert!(
+        evs.iter()
+            .any(|e| e.1 == "watch" && e.2.contains("坏消息2") && e.3 == "open"),
+        "bad2 must become watch: {evs:?}"
+    );
+}
+
+/// Regression (round 4 N3, reproduced): when no provable batch remains after isolating suspects,
+/// exponential backoff (`next_try`) must be preserved instead of spinning immediately.
+#[tokio::test]
+async fn no_provable_batch_preserves_exponential_backoff_n3() {
+    let r = rig().await;
+    r.say("om_fake_lone_bad", GROUP, ALEX, T0, "☠唯一坏消息☠")
+        .await;
+    let agent = Scripted::new(|_| "崩了".into());
+    let t = Triage::new(
+        r.store.clone(),
+        agent.clone(),
+        RolesHandle::fixed(RoleTable::defaults()),
+        TriageConfig {
+            max_failures: 1,
+            backoff: std::time::Duration::from_secs(60),
+            ..TriageConfig::default()
+        },
+    );
+    assert!(matches!(t.run_once().await, Err(TriageError::Output(_))));
+    let rep = t.run_once().await.unwrap();
+    assert!(
+        rep.deferred,
+        "must stay in exponential backoff when no provable batch exists"
+    );
+    assert_eq!(agent.prompts.lock().unwrap().len(), 1);
+}
+
+/// Regression (round 4 N4, reproduced): a pass that never called the model (e.g. only owner
+/// messages pending alongside a suspect) must not prove the model healthy or give up the suspect.
+#[tokio::test]
+async fn owner_only_batch_without_model_call_does_not_give_up_suspect_n4() {
+    let r = rig().await;
+    r.say("om_fake_bad_n4", GROUP, ALEX, T0, "☠坏消息☠").await;
+    // Owner message in a group is stored `pending`, so excluding the suspect yields a non-empty
+    // batch with `needs_model == false`.
+    r.say("om_fake_owner_n4", GROUP, OWNER, T0 + 1_000, "大家好")
+        .await;
+    let agent = Scripted::new(|_| "崩了".into());
+    let t = Triage::new(
+        r.store.clone(),
+        agent.clone(),
+        RolesHandle::fixed(RoleTable::defaults()),
+        TriageConfig {
+            max_failures: 1,
+            backoff: std::time::Duration::ZERO,
+            ..TriageConfig::default()
+        },
+    );
+    // Pass 1 fails on [bad, owner] (only 1 non-owner message) and isolates `bad` as suspect.
+    assert!(matches!(t.run_once().await, Err(TriageError::Output(_))));
+    let calls_after_p1 = agent.prompts.lock().unwrap().len();
+    // Pass 2 excludes `bad` and sees only the owner message: no model call happens.
+    let rep = t.run_once().await.unwrap();
+    assert_eq!(
+        agent.prompts.lock().unwrap().len(),
+        calls_after_p1,
+        "owner-only batch must not call the model"
+    );
+    assert_eq!(
+        rep.gave_up, 0,
+        "must not give up suspect when the model was not called"
+    );
+    assert!(r.events().is_empty(), "no watch event without model proof");
+    let status: String = r
+        .store
+        .read_blocking(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT triage_status FROM messages WHERE msg_ref = 'om_fake_bad_n4'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(status, "pending", "suspect must remain pending");
+}
+
+/// Regression (round 4 N5, reproduced): when the owner replies with a long deferral (>20 chars)
+/// in the same batch and the model still raises `decide`, respect the model and keep it `open`.
+#[tokio::test]
+async fn long_deferral_keeps_model_raised_decide_open_n5() {
+    let r = rig().await;
+    r.say("om_fake_n5_q1", GROUP, ALEX, T0, "Q3 预算今天能拍板吗？")
+        .await;
+    r.reply(
+        "om_fake_n5_o1",
+        GROUP,
+        OWNER,
+        T0 + 1_000,
+        "这个预算金额比较大，我今天下午开完两个会之后仔细核对一下数据，最晚周五前给你准信",
+        "om_fake_n5_q1",
+    )
+    .await;
+    let agent = Scripted::new(|p| {
+        let idx = msg_lines(p).position(|l| l.contains("Q3 预算")).unwrap();
+        json!({ "events": [{ "msgs": [idx], "kind": "decision", "level": "decide", "summary": "Alex 问 Q3 预算拍板（本人称核对后周五前答复）" }] })
+            .to_string()
+    });
+    let rep = r.triage(agent).run_once().await.unwrap();
+    assert_eq!(rep.events_open, 1);
+    assert_eq!(
+        r.states(),
+        ["open"],
+        "long deferral raised as decide must stay open"
+    );
+}
+
+/// Regression (round 4 N5, reproduced): when the owner replies with an out-of-table deferral
+/// phrase in the same batch and the model still raises `reply`, respect the model and keep it `open`.
+#[tokio::test]
+async fn out_of_table_deferral_keeps_model_raised_reply_open_n5() {
+    let r = rig().await;
+    r.say("om_fake_n5_q2", GROUP, BAILEY, T0, "新供应商报价能确认吗？")
+        .await;
+    r.reply(
+        "om_fake_n5_o2",
+        GROUP,
+        OWNER,
+        T0 + 1_000,
+        "先挂着，容我想想",
+        "om_fake_n5_q2",
+    )
+    .await;
+    assert!(
+        !looks_deferral(Some("先挂着，容我想想")),
+        "test specifically exercises a deferral outside the keyword table"
+    );
+    let agent = Scripted::new(|p| {
+        let idx = msg_lines(p)
+            .position(|l| l.contains("新供应商报价"))
+            .unwrap();
+        json!({ "events": [{ "msgs": [idx], "kind": "ask", "level": "reply", "summary": "Bailey 问新供应商报价（本人称先挂着）" }] })
+            .to_string()
+    });
+    let rep = r.triage(agent).run_once().await.unwrap();
+    assert_eq!(rep.events_open, 1);
+    assert_eq!(
+        r.states(),
+        ["open"],
+        "out-of-table deferral raised as reply must stay open"
+    );
+}
+
+/// Regression (round 4 N6, reproduced): a deferral owner reply must not set `owner_replied_after`,
+/// must not mark the prompt with `（本人已在后面回过）`, and must not suppress `needs_floor` —
+/// using the exact same function live and in offline eval.
+#[tokio::test]
+async fn deferral_reply_does_not_mark_answered_or_suppress_floor_live_and_eval_n6() {
+    let r = rig().await;
+    r.send(
+        "om_fake_n6_q",
+        GROUP,
+        ALEX,
+        T0,
+        "@本人 合同今天能签吗？",
+        Rel {
+            mentions: vec![(OWNER, "本人")],
+            ..Rel::default()
+        },
+    )
+    .await;
+    r.reply(
+        "om_fake_n6_o",
+        GROUP,
+        OWNER,
+        T0 + 1_000,
+        "收到，明天看",
+        "om_fake_n6_q",
+    )
+    .await;
+    // Model skips it: floor must still raise an open watch event, and prompt must not say replied.
+    let agent = Scripted::fixed(json!({ "events": [] }));
+    let t = Triage::new(
+        r.store.clone(),
+        agent.clone(),
+        RolesHandle::fixed(RoleTable::defaults()),
+        TriageConfig {
+            owner_ref: Some(OWNER.into()),
+            backoff: std::time::Duration::ZERO,
+            ..TriageConfig::default()
+        },
+    );
+    let rep = t.run_once().await.unwrap();
+    let prompt = agent.prompts.lock().unwrap()[0].clone();
+    assert!(
+        !msg_lines(&prompt).any(|l| l.contains("本人已在后面回过")),
+        "deferral must not annotate message line as already replied: {prompt}"
+    );
+    assert_eq!(
+        rep.events_floor, 1,
+        "deferral must not suppress needs_floor"
+    );
+    assert_eq!(
+        r.states(),
+        ["open"],
+        "floored watch event must stay open despite deferral"
+    );
+
+    // Same case in offline eval (`eval::batch_of` + `eval::run_answer`).
+    let gold: GoldCase = serde_json::from_value(json!({
+        "id": "n6",
+        "messages": [
+            { "ref": "q1", "chat": "A 项目群", "sender": "Alex", "ts": T0, "text": "@本人 合同今天能签吗？", "mentions": ["本人"] },
+            { "ref": "o1", "chat": "A 项目群", "sender": "本人", "ts": T0 + 1_000, "text": "收到，明天看", "owner": true, "reply_to": "q1", "root": "q1" }
+        ],
+        "expect": { "events": [{ "msgs": ["q1"], "must": true, "level": "reply" }], "chitchat": [] }
+    }))
+    .unwrap();
+    let batch = eval::batch_of(&gold);
+    assert!(
+        !batch[0].owner_replied_after,
+        "eval batch_of must not treat deferral as answered"
+    );
+    assert!(!msg_lines(&build_prompt(&batch, 480)).any(|l| l.contains("本人已在后面回过")));
+    let cand = eval::run_answer(&gold, Ok(json!({ "events": [] }).to_string())).unwrap();
+    assert_eq!(cand.events.len(), 1);
+    assert_eq!(cand.events[0].level.as_deref(), Some("watch"));
+    assert_eq!(cand.events[0].state, "open");
 }

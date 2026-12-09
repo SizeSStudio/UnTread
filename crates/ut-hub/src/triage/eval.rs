@@ -146,6 +146,7 @@ pub fn chat_of(case: &GoldCase) -> Vec<ChatMsg> {
             root_ref: m.root.clone(),
             thread_ref: m.thread.clone(),
             mentions: m.mentions.clone(),
+            text: m.text.clone(),
         })
         .collect()
 }
