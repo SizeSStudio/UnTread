@@ -32,7 +32,8 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use ut_protocol::api::policy::{self, Venue};
 use ut_protocol::api::types::{
-    Attempt, DeviceId, Domain, Epoch, LaneId, OriginKind, RunId, SecretToken, SelfScope, TsMs,
+    Attempt, DeviceId, Domain, Epoch, LaneId, OriginKind, ProjectId, RunId, SecretToken, SelfScope,
+    TsMs,
 };
 use ut_protocol::api::views::ThreadKind;
 use ut_protocol::node::BridgeGrant;
@@ -293,11 +294,11 @@ impl TokenAuthority {
             let run = req.run_id.0.clone();
             self.store
                 .read(move |conn| {
-                    let lane_row: Option<(String, String)> = conn
+                    let lane_row: Option<(String, String, Option<String>)> = conn
                         .query_row(
-                            "SELECT kind, domain FROM lanes WHERE id = ?1",
+                            "SELECT kind, domain, project_id FROM lanes WHERE id = ?1",
                             params![lane],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )
                         .optional()
                         .map_err(StoreError::from)?;
@@ -306,12 +307,18 @@ impl TokenAuthority {
                 })
                 .await?
         };
-        let (Some((kind_s, domain_s)), run_row) = facts else {
+        // A lane with no row, or whose kind / domain cannot be read, is refused outright rather
+        // than given a venue (round 2: never fall through to `Client`).
+        let (Some((kind_s, domain_s, project)), run_row) = facts else {
             return Err(TokenError::LaneUnknown);
         };
         let kind: ThreadKind = parse_snake(&kind_s).ok_or(TokenError::LaneUnknown)?;
         let domain: Domain = parse_snake(&domain_s).ok_or(TokenError::LaneUnknown)?;
-        let venue = policy::venue_for_lane(&req.lane, kind, domain);
+        // The one venue rule (hub-core #361, round 2 N1): a lane with a project is the workbench,
+        // only the owner's own DM is a DM, personal tasks / actions and other people's DMs get the
+        // narrowest venue.
+        let project = project.map(ProjectId);
+        let venue = policy::venue_for_lane(&req.lane, kind, domain, project.as_ref());
         if req.venue.is_some_and(|v| v != venue) {
             return Err(TokenError::RunMismatch("venue"));
         }

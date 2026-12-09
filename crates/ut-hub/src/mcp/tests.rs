@@ -6,7 +6,7 @@ use rmcp::service::ServiceExt;
 use rusqlite::params;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use ut_protocol::api::policy::Venue;
+use ut_protocol::api::policy::{OWNER_DM_LANE_ID, Venue};
 use ut_protocol::api::types::{DeviceId, LaneId, OriginKind, RunId, SecretToken, SelfScope};
 use ut_protocol::api::views::{Identity, OutboxStatus};
 use ut_protocol::mcp::ToolsListResult;
@@ -22,11 +22,12 @@ pub(crate) fn node() -> DeviceId {
     DeviceId::from(NODE)
 }
 
-/// Lane id and `(kind, domain)` that make `policy::venue_for_lane` return `venue`.
+/// Lane id and `(kind, domain)` that make `policy::venue_for_lane` return `venue`. Only the
+/// owner's own DM lane is a DM (#361 round 2), so every `Dm` run shares `feishu:dm:owner`.
 pub(crate) fn lane_for(run: &str, venue: Venue) -> (String, &'static str, &'static str) {
     match venue {
         Venue::Client => (format!("th_c_{run}"), "general", "personal"),
-        Venue::Dm => (format!("feishu:dm:{run}"), "feishu", "personal"),
+        Venue::Dm => (OWNER_DM_LANE_ID.to_owned(), "feishu", "personal"),
         Venue::Group => (format!("feishu:chat:{run}"), "feishu", "work"),
         Venue::Workbench => (format!("th_w_{run}"), "general", "work"),
     }
@@ -138,6 +139,15 @@ impl TestFixture {
         epoch: Option<u64>,
     ) -> SecretToken {
         let (lane, kind, domain) = lane_for(run, venue);
+        if venue == Venue::Dm {
+            // One live run per lane: the previous turn on the owner's DM has ended.
+            self.sql(
+                "UPDATE runs SET status = 'done'
+                 WHERE lane = ?1 AND status IN ('starting', 'running')",
+                vec![lane.clone().into()],
+            )
+            .await;
+        }
         self.seed_run(&lane, kind, domain, run, origin_kind, epoch)
             .await;
         self.issue_on(&lane, run, origin_kind, epoch).await
@@ -1247,7 +1257,7 @@ async fn rmcp_server_handler_roundtrip_over_duplex_transport() {
     let text = who.content[0].as_text().unwrap().text.as_str();
     assert!(!text.contains(&tok.0), "token leaked in whoami output");
     let parsed: Value = serde_json::from_str(text).unwrap();
-    assert_eq!(parsed["lane"], "feishu:dm:r_rmcp_1");
+    assert_eq!(parsed["lane"], "feishu:dm:owner");
     assert_eq!(parsed["run"], "r_rmcp_1");
     assert_eq!(parsed["origin"], "owner");
     assert_eq!(parsed["venue"], "dm");
@@ -1451,4 +1461,117 @@ async fn mcp_tool_errors_and_outputs_scrub_registered_secrets() {
         "registered secret leaked into MCP error: {err}"
     );
     assert!(err.contains(REDACTED_MASK));
+}
+
+/// Round 2 N1 (底线, reproduced): an owner run on a personal thread that belongs to a project got
+/// `Full` and could read the birth profile. The venue now comes from hub-core's single
+/// `policy::venue_for_lane` (#361): project lanes are the workbench, only the owner's own DM is a
+/// DM, other people's DMs and personal task / action lanes get the narrowest venue.
+#[tokio::test]
+async fn owner_runs_outside_client_and_own_dm_never_get_full() {
+    let fx = TestFixture::new();
+    fx.sql(
+        "INSERT INTO projects(id, slug, name, root_path, created_at, updated_at)
+         VALUES ('pj_n1', 'n1', 'N1', '/n1', 0, 0)",
+        Vec::new(),
+    )
+    .await;
+    // (lane, kind, domain, project, venue, scope)
+    let cases = [
+        (
+            "th_n1_proj",
+            "general",
+            "personal",
+            Some("pj_n1"),
+            "workbench",
+            "item",
+        ),
+        (
+            "feishu:chat:n1",
+            "feishu",
+            "personal",
+            Some("pj_n1"),
+            "workbench",
+            "item",
+        ),
+        (
+            "feishu:dm:someone_else",
+            "feishu",
+            "personal",
+            None,
+            "group",
+            "item",
+        ),
+        ("task:t_n1", "task", "personal", None, "group", "item"),
+        ("act:a_n1", "action", "personal", None, "group", "item"),
+        ("task:t_n1w", "task", "work", None, "workbench", "item"),
+        ("th_n1_work", "general", "work", None, "workbench", "item"),
+        // A lane whose kind and id disagree is not recognised: never `Client`.
+        ("th_n1_odd", "main", "personal", None, "group", "item"),
+        // Still `Full` where the owner really is in the client or their own DM.
+        (
+            "th_n1_personal",
+            "general",
+            "personal",
+            None,
+            "client",
+            "full",
+        ),
+        ("console:main", "main", "personal", None, "client", "full"),
+        (OWNER_DM_LANE_ID, "feishu", "personal", None, "dm", "full"),
+    ];
+    for (i, (lane, kind, domain, project, venue, scope)) in cases.into_iter().enumerate() {
+        let run = format!("r_n1_{i}");
+        fx.seed_run(lane, kind, domain, &run, OriginKind::Owner, None)
+            .await;
+        if let Some(p) = project {
+            fx.sql(
+                "UPDATE lanes SET project_id = ?1 WHERE id = ?2",
+                vec![p.to_owned().into(), lane.to_owned().into()],
+            )
+            .await;
+        }
+        let tok = fx.issue_on(lane, &run, OriginKind::Owner, None).await;
+        let who = fx.call(&tok, "untread.whoami", json!({})).await;
+        assert!(who.ok, "{lane}: {who:?}");
+        assert_eq!(who.result["venue"], venue, "{lane}");
+        assert_eq!(who.result["self_scope"], scope, "{lane}");
+        let listed = fx.call(&tok, "tools/list", json!({})).await;
+        let list: ToolsListResult = serde_json::from_value(listed.result).unwrap();
+        let has_profile = list.tools.iter().any(|t| t.name == "untread.self_profile");
+        assert_eq!(has_profile, scope == "full", "{lane}");
+        if scope != "full" {
+            let r = fx.call(&tok, "untread.self_profile", json!({})).await;
+            assert!(!r.ok, "{lane}: {r:?}");
+            assert!(r.result["error"].as_str().unwrap().starts_with("denied"));
+        }
+    }
+
+    // A lane with no row is refused, not given a venue.
+    fx.seed_run(
+        "th_n1_gone",
+        "general",
+        "personal",
+        "r_n1_gone",
+        OriginKind::Owner,
+        None,
+    )
+    .await;
+    fx.sql("DELETE FROM lanes WHERE id = 'th_n1_gone'", Vec::new())
+        .await;
+    let err = fx
+        .tokens
+        .issue(IssueTokenRequest {
+            lane: LaneId::from("th_n1_gone"),
+            run_id: RunId::from("r_n1_gone"),
+            origin_kind: OriginKind::Owner,
+            venue: None,
+            epoch: None,
+            attempt: 1,
+            node_id: node(),
+            ttl_ms: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TokenError::LaneUnknown), "{err:?}");
 }
