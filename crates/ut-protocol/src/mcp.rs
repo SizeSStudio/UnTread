@@ -2,7 +2,9 @@
 //!
 //! 主是唯一真源：节点桥收到 agent 的 `tools/list` 原样转给主（`McpCall.tool = "tools/list"`），
 //! 主按令牌的来源和 scope 回可见工具和它们的 JSON Schema。节点不再自带一份工具表，
-//! 两边对参数名的理解就不会再分叉（评审 #13：节点曾公布 `channel/target/text`，主要的是 `target_ref/body`）。
+//! 两边对参数名的理解就不会再分叉（评审 #13：节点曾公布 `channel/target/text`，主曾要 `target_ref/body`；现在统一为 `target/body`）。
+//! `untread.send` 只收「目标名 + 正文」：显示名、名字→ID、`reply_to` 归发件箱解析（第二轮分工），
+//! agent 不传显示名，也不传内部 ID。
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -231,18 +233,18 @@ pub struct ToolsListResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EmptyArgs {}
 
-/// `untread.send`。
+/// `untread.send`。拒收未知字段：去掉的 `target_display` / `target_ref` 再传就报错，不静默忽略。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SendArgs {
     /// Outbound channel: `feishu_chat`, `feishu_dm`, `email`, `github_comment`, `gitlab_comment`.
     pub channel: ChannelKind,
-    /// Target identifier in the channel. For an `outbound_id` registered in ut-project.yaml it may be
-    /// omitted; if given it must match the registered target.
+    /// Who to send to, by the name the owner knows (a person or chat name), or `<repo>#<number>` for a
+    /// comment. Never an internal id: the outbox resolves names and shows its own display name on the
+    /// card. For a registered `outbound_id` omit it (ut-project.yaml fixes the target); if given it
+    /// must name that target.
     #[serde(default)]
-    pub target_ref: Option<String>,
-    /// Human-readable target display name shown on approval cards (no raw internal IDs).
-    #[serde(default)]
-    pub target_display: Option<String>,
+    pub target: Option<String>,
     /// Message body to draft into the outbox.
     pub body: String,
     /// Sending identity: `owner` (always requires approval) or `bot` (default `bot`).
@@ -360,11 +362,14 @@ mod tests {
     }
 
     #[test]
-    fn send_schema_uses_target_ref_and_body() {
+    fn send_schema_takes_a_target_name_and_body() {
         let s = McpTool::Send.input_schema().to_string();
-        assert!(s.contains("\"target_ref\""));
+        assert!(s.contains("\"target\""));
         assert!(s.contains("\"body\""));
         assert!(!s.contains("\"text\""));
+        // 显示名和内部 ID 归发件箱：agent 不再能填（第二轮 N3）。
+        assert!(!s.contains("\"target_display\""));
+        assert!(!s.contains("\"target_ref\""));
         let required = McpTool::Send.input_schema()["required"].clone();
         let req: Vec<&str> = required
             .as_array()
@@ -373,6 +378,6 @@ mod tests {
             .filter_map(Value::as_str)
             .collect();
         assert!(req.contains(&"channel") && req.contains(&"body"));
-        assert!(!req.contains(&"target_ref"));
+        assert!(!req.contains(&"target"));
     }
 }

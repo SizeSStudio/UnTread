@@ -430,6 +430,19 @@ async fn bridge_key_persists_across_restart_and_is_private() {
     }
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 32);
     assert_eq!(format!("{signer:?}"), "TokenSigner(***)");
+    // Round 2 N11: written via temp file + link, so nothing but the finished key is left behind.
+    let entries: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["bridge.key".to_owned()]);
+    // A stale temp file from a crashed start does not block or replace anything.
+    let fresh_home = TempDir::new().unwrap();
+    let fresh = TokenSigner::key_path(fresh_home.path());
+    std::fs::create_dir_all(fresh.parent().unwrap()).unwrap();
+    std::fs::write(fresh.with_extension("tmp-deadbeef"), b"").unwrap();
+    TokenSigner::load_or_create(&fresh).unwrap();
+    assert_eq!(std::fs::metadata(&fresh).unwrap().len(), 32);
 
     fx.seed_run("th_k", "general", "work", "r_k", OriginKind::Job, None)
         .await;
@@ -621,7 +634,7 @@ async fn capability_matrix_matches_hand_written_table() {
 }
 
 /// Review #13: `tools/list` over `/node/v1` returns exactly the visible tools with the shared
-/// JSON Schemas (`untread.send` takes `target_ref` / `body`).
+/// JSON Schemas (`untread.send` takes `target` / `body`).
 #[tokio::test]
 async fn node_tools_list_returns_visible_tools_with_shared_schemas() {
     let fx = TestFixture::new();
@@ -643,7 +656,7 @@ async fn node_tools_list_returns_visible_tools_with_shared_schemas() {
         .unwrap();
     assert_eq!(send.input_schema, ToolId::Send.input_schema());
     let props = send.input_schema["properties"].as_object().unwrap();
-    assert!(props.contains_key("target_ref") && props.contains_key("body"));
+    assert!(props.contains_key("target") && props.contains_key("body"));
 
     let other = fx
         .issue("r_tl_other", OriginKind::Other, Venue::Group, None)
@@ -659,9 +672,7 @@ async fn node_tools_list_returns_visible_tools_with_shared_schemas() {
     assert!(!bad.ok);
 }
 
-/// A project with one bot outbound (no confirmation) and one owner outbound, plus the chat binding.
-async fn seed_project(fx: &TestFixture) {
-    let yaml = r#"
+const DEMO_YAML: &str = r#"
 version: 1
 name: Demo
 outbound:
@@ -672,26 +683,101 @@ outbound:
   - as: owner
     id: demo-owner
     channel: { kind: feishu_chat, chat: Demo Group }
+  - as: bot
+    id: demo-strict
+    channel: { kind: feishu_chat, chat: Demo Group }
+    confirm: true
 "#;
+
+async fn set_project_file(fx: &TestFixture, yaml: &str) {
     let parsed = crate::config::project::parse_project(yaml).unwrap();
     let json = serde_json::to_string(&parsed.file).unwrap();
     fx.sql(
         "INSERT INTO projects(id, slug, name, root_path, config_json, created_at, updated_at)
-         VALUES ('pj_demo', 'demo', 'Demo', '/x', ?1, 0, 0)",
+         VALUES ('pj_demo', 'demo', 'Demo', '/x', ?1, 0, 0)
+         ON CONFLICT(id) DO UPDATE SET config_json = excluded.config_json",
         vec![json.into()],
     )
     .await;
+}
+
+/// A project with bot outbounds (one `confirm: false`, one `confirm: true`) and one owner
+/// outbound, plus the chat binding and a name the outbox can resolve.
+async fn seed_project(fx: &TestFixture) {
+    set_project_file(fx, DEMO_YAML).await;
     fx.sql(
         "INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
          VALUES ('pj_demo', 'chat', 'Demo Group', 'chat_ref_demo', 0)",
         Vec::new(),
     )
     .await;
+    seed_names(fx).await;
+}
+
+/// Names the (stub) outbox resolves unregistered targets with.
+async fn seed_names(fx: &TestFixture) {
+    fx.sql(
+        "INSERT OR IGNORE INTO names(kind, ref, display, updated_at) VALUES
+           ('chat', 'chat_ref_alpha', 'Project Alpha', 0),
+           ('chat', 'chat_ref_x', 'Chat X', 0)",
+        Vec::new(),
+    )
+    .await;
+}
+
+/// The owner confirms `outbound_id` as the file currently writes it (what approving the
+/// 「看一眼」 card does).
+async fn owner_confirms(fx: &TestFixture, outbound_id: &str) {
+    let id = outbound_id.to_owned();
+    fx.store
+        .write(move |tx| {
+            let json: String = tx.query_row(
+                "SELECT config_json FROM projects WHERE id = 'pj_demo'",
+                [],
+                |r| r.get(0),
+            )?;
+            let file: ut_protocol::api::project::ProjectFile = serde_json::from_str(&json).unwrap();
+            let spec = file
+                .outbound
+                .iter()
+                .find(|o| match o {
+                    ut_protocol::api::project::OutboundSpec::Bot { id: i, .. }
+                    | ut_protocol::api::project::OutboundSpec::Owner { id: i, .. } => i.0 == id,
+                })
+                .unwrap();
+            confirm_outbound(
+                tx,
+                &ut_protocol::api::types::ProjectId("pj_demo".into()),
+                &ut_protocol::api::types::OutboundId(id.clone()),
+                &outbound::outbound_spec_hash(spec),
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+}
+
+/// Issues a token on a lane that belongs to `pj_demo` (work-domain project thread).
+async fn issue_in_demo_project(fx: &TestFixture, run: &str, origin: OriginKind) -> SecretToken {
+    let lane = format!("th_p_{run}");
+    fx.seed_run(&lane, "general", "work", run, origin, None)
+        .await;
+    fx.sql(
+        "UPDATE lanes SET project_id = 'pj_demo' WHERE id = ?1",
+        vec![lane.clone().into()],
+    )
+    .await;
+    fx.issue_on(&lane, run, origin, None).await
+}
+
+fn send(outbound: &str, body: &str) -> Value {
+    json!({ "channel": "feishu_chat", "outbound_id": outbound, "body": body })
 }
 
 #[tokio::test]
 async fn untread_send_returns_queued_unsent_and_enforces_baselines() {
     let fx = TestFixture::new();
+    seed_names(&fx).await;
     let owner_tok = fx
         .issue("r_send_1", OriginKind::Owner, Venue::Client, Some(1))
         .await;
@@ -702,8 +788,7 @@ async fn untread_send_returns_queued_unsent_and_enforces_baselines() {
             "untread.send",
             json!({
                 "channel": "feishu_chat",
-                "target_ref": "chat_demo_1",
-                "target_display": "Project Alpha",
+                "target": "Project Alpha",
                 "body": "Status update draft",
                 "identity": "owner",
                 "confirm_required": false
@@ -723,8 +808,8 @@ async fn untread_send_returns_queued_unsent_and_enforces_baselines() {
 
     let recorded = fx.outbox.recorded();
     assert_eq!(recorded.len(), 1);
-    assert_eq!(recorded[0].0.identity, Identity::Owner);
-    assert!(recorded[0].0.confirm_required);
+    assert_eq!(recorded[0].0.req.identity, Identity::Owner);
+    assert!(recorded[0].0.req.confirm_required);
     assert_eq!(recorded[0].1.status, OutboxStatus::QueuedUnsent);
 
     let email_res = fx
@@ -733,7 +818,7 @@ async fn untread_send_returns_queued_unsent_and_enforces_baselines() {
             "untread.send",
             json!({
                 "channel": "email",
-                "target_ref": "demo-recipient",
+                "target": "demo-recipient",
                 "body": "hello",
                 "identity": "bot"
             }),
@@ -748,39 +833,96 @@ async fn untread_send_returns_queued_unsent_and_enforces_baselines() {
     );
 }
 
-/// ※ review #11: confirmation comes only from ut-project.yaml; the agent can only tighten it, and
-/// an unregistered target always needs confirmation.
+/// Round 2 N3: the agent gives a name, never a display name or an internal id. The name goes to the
+/// outbox as a name (not stored as `target_ref` by MCP); the display on the card is the outbox's.
+#[tokio::test]
+async fn send_passes_a_name_and_the_outbox_resolves_display() {
+    let fx = TestFixture::new();
+    seed_names(&fx).await;
+    let tok = fx
+        .issue("r_name", OriginKind::Job, Venue::Workbench, None)
+        .await;
+
+    // An agent-supplied display name is no longer a parameter at all.
+    let r = fx
+        .call(
+            &tok,
+            "untread.send",
+            json!({ "channel": "feishu_chat", "target": "Chat X", "target_display": "张三", "body": "a" }),
+        )
+        .await;
+    assert!(!r.ok, "{r:?}");
+    assert!(
+        r.result["error"]
+            .as_str()
+            .unwrap()
+            .contains("invalid arguments")
+    );
+
+    let r = fx
+        .call(
+            &tok,
+            "untread.send",
+            json!({ "channel": "feishu_chat", "target": "Chat X", "body": "a" }),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    let rec = fx.outbox.recorded().pop().unwrap().0;
+    assert_eq!(rec.req.target, OutboxTarget::Name("Chat X".into()));
+    assert_eq!(rec.target_ref, "chat_ref_x");
+    assert_eq!(rec.target_display, "Chat X");
+
+    // A name the outbox cannot resolve queues nothing.
+    let r = fx
+        .call(
+            &tok,
+            "untread.send",
+            json!({ "channel": "feishu_chat", "target": "Nobody", "body": "a" }),
+        )
+        .await;
+    assert!(!r.ok);
+    assert_eq!(fx.count("SELECT count(*) FROM outbox").await, 1);
+}
+
+/// ※ review #11 + round 2 N2/N12: confirmation comes only from ut-project.yaml, and a relaxation
+/// there takes effect only after the owner confirmed it; the agent can only tighten.
 #[tokio::test]
 async fn send_confirmation_comes_from_project_file() {
     let fx = TestFixture::new();
     seed_project(&fx).await;
-    let tok = fx
-        .issue("r_cfg", OriginKind::Job, Venue::Workbench, None)
-        .await;
+    let tok = issue_in_demo_project(&fx, "r_cfg", OriginKind::Job).await;
 
     // Unregistered bot target: the agent's `false` is ignored.
     let r = fx
         .call(
             &tok,
             "untread.send",
-            json!({ "channel": "feishu_chat", "target_ref": "chat_x", "body": "a", "confirm_required": false }),
+            json!({ "channel": "feishu_chat", "target": "Chat X", "body": "a", "confirm_required": false }),
         )
         .await;
     assert!(r.ok, "{r:?}");
     assert_eq!(r.result["confirm_required"], json!(true));
 
-    // Registered bot outbound with `confirm: false`: target comes from the binding.
-    let r = fx
-        .call(
-            &tok,
-            "untread.send",
-            json!({ "channel": "feishu_chat", "outbound_id": "demo-bot", "body": "b" }),
-        )
-        .await;
+    // ※ N2: `confirm: false` in the file, not confirmed by the owner yet → still asks, and one
+    // 「看一眼」 card is raised (not one per send).
+    for body in ["b0", "b1"] {
+        let r = fx.call(&tok, "untread.send", send("demo-bot", body)).await;
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.result["confirm_required"], json!(true));
+    }
+    assert_eq!(
+        fx.count("SELECT count(*) FROM approvals WHERE kind = 'glance' AND status = 'pending'")
+            .await,
+        1
+    );
+
+    // Owner confirmed: target comes from the binding, display from the outbox.
+    owner_confirms(&fx, "demo-bot").await;
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "b")).await;
     assert!(r.ok, "{r:?}");
     assert_eq!(r.result["confirm_required"], json!(false));
     let last = fx.outbox.recorded().pop().unwrap().0;
-    assert_eq!(last.target_ref, "chat_ref_demo");
+    assert_eq!(last.req.target, OutboxTarget::Ref("chat_ref_demo".into()));
     assert_eq!(last.target_display, "Demo Group");
 
     // The agent can tighten.
@@ -793,12 +935,23 @@ async fn send_confirmation_comes_from_project_file() {
         .await;
     assert_eq!(r.result["confirm_required"], json!(true));
 
-    // A target_ref other than the registered one is refused.
+    // N12: the file says `confirm: true`; the agent's `false` cannot loosen it.
     let r = fx
         .call(
             &tok,
             "untread.send",
-            json!({ "channel": "feishu_chat", "outbound_id": "demo-bot", "target_ref": "chat_other", "body": "d" }),
+            json!({ "channel": "feishu_chat", "outbound_id": "demo-strict", "body": "c2", "confirm_required": false }),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(true));
+
+    // A target other than the registered one is refused.
+    let r = fx
+        .call(
+            &tok,
+            "untread.send",
+            json!({ "channel": "feishu_chat", "outbound_id": "demo-bot", "target": "Other Group", "body": "d" }),
         )
         .await;
     assert!(!r.ok);
@@ -810,13 +963,7 @@ async fn send_confirmation_comes_from_project_file() {
     );
 
     // Identity must match the registration; the owner outbound always confirms.
-    let r = fx
-        .call(
-            &tok,
-            "untread.send",
-            json!({ "channel": "feishu_chat", "outbound_id": "demo-owner", "body": "e" }),
-        )
-        .await;
+    let r = fx.call(&tok, "untread.send", send("demo-owner", "e")).await;
     assert!(!r.ok);
     let r = fx
         .call(
@@ -829,35 +976,137 @@ async fn send_confirmation_comes_from_project_file() {
     assert_eq!(r.result["confirm_required"], json!(true));
 
     // Unknown outbound id.
-    let r = fx
-        .call(
-            &tok,
-            "untread.send",
-            json!({ "channel": "feishu_chat", "outbound_id": "nope", "body": "f" }),
-        )
-        .await;
+    let r = fx.call(&tok, "untread.send", send("nope", "f")).await;
     assert!(!r.ok);
+
+    // ※ N2: an agent edits the file — flips `demo-strict` to `confirm: false` and adds a new bot
+    // channel with `confirm: false`. Neither takes effect until the owner confirms; the entry it
+    // already confirmed keeps working.
+    let edited = DEMO_YAML.replace(
+        "    id: demo-strict\n    channel: { kind: feishu_chat, chat: Demo Group }\n    confirm: true",
+        "    id: demo-strict\n    channel: { kind: feishu_chat, chat: Demo Group }\n    confirm: false\n  - as: bot\n    id: demo-new\n    channel: { kind: feishu_chat, chat: Demo Group }\n    confirm: false",
+    );
+    assert_ne!(edited, DEMO_YAML);
+    set_project_file(&fx, &edited).await;
+    for id in ["demo-strict", "demo-new"] {
+        let r = fx.call(&tok, "untread.send", send(id, "g")).await;
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.result["confirm_required"], json!(true), "{id}");
+    }
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "g")).await;
+    assert_eq!(r.result["confirm_required"], json!(false));
+    assert_eq!(
+        fx.count("SELECT count(*) FROM approvals WHERE kind = 'glance'")
+            .await,
+        3
+    );
+
+    // Editing a confirmed entry (another chat) needs a new confirmation too.
+    let moved = edited.replace(
+        "    id: demo-bot\n    channel: { kind: feishu_chat, chat: Demo Group }",
+        "    id: demo-bot\n    channel: { kind: feishu_chat, chat: All Hands }",
+    );
+    set_project_file(&fx, &moved).await;
+    fx.sql(
+        "INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+         VALUES ('pj_demo', 'chat', 'All Hands', 'chat_ref_all', 0)",
+        Vec::new(),
+    )
+    .await;
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "h")).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(true));
+}
+
+/// ※ Round 2 N5: outside `Full`, only the lane's own project's outbound may skip confirmation.
+#[tokio::test]
+async fn send_through_another_projects_outbound_asks_unless_full() {
+    let fx = TestFixture::new();
+    seed_project(&fx).await;
+    owner_confirms(&fx, "demo-bot").await;
+
+    // Same project: unasked.
+    let tok = issue_in_demo_project(&fx, "r_same", OriginKind::Job).await;
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "a")).await;
+    assert_eq!(r.result["confirm_required"], json!(false), "{r:?}");
+
+    // A work lane of no / another project: asks.
+    let tok = fx
+        .issue("r_other", OriginKind::Job, Venue::Workbench, None)
+        .await;
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "b")).await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(true));
+    let tok = fx
+        .issue("r_grp", OriginKind::Owner, Venue::Group, None)
+        .await;
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "c")).await;
+    assert_eq!(r.result["confirm_required"], json!(true), "{r:?}");
+
+    // The owner in the client (`Full`) may use any project's outbound.
+    let tok = fx
+        .issue("r_full", OriginKind::Owner, Venue::Client, None)
+        .await;
+    let r = fx.call(&tok, "untread.send", send("demo-bot", "d")).await;
+    assert_eq!(r.result["confirm_required"], json!(false), "{r:?}");
+}
+
+/// Round 2 N4: a send that skips confirmation may only reply to a message of its target.
+#[tokio::test]
+async fn unconfirmed_send_reply_to_must_belong_to_target() {
+    let fx = TestFixture::new();
+    seed_project(&fx).await;
+    owner_confirms(&fx, "demo-bot").await;
+    fx.sql(
+        "INSERT INTO messages(surface, chat_ref, msg_ref, sender_ref, sender_kind, ts, text) VALUES
+           ('feishu', 'chat_ref_demo', 'om_in_demo', 'u1', 'known', 1, 'q'),
+           ('feishu', 'chat_ref_all', 'om_elsewhere', 'u2', 'known', 1, 'q')",
+        Vec::new(),
+    )
+    .await;
+    let tok = issue_in_demo_project(&fx, "r_reply", OriginKind::Job).await;
+    let with_reply = |reply: &str| {
+        json!({ "channel": "feishu_chat", "outbound_id": "demo-bot", "body": format!("re {reply}"),
+                "meta": { "reply_to": reply } })
+    };
+    for bad in ["om_elsewhere", "om_unknown"] {
+        let r = fx.call(&tok, "untread.send", with_reply(bad)).await;
+        assert!(!r.ok, "{bad}: {r:?}");
+        assert!(r.result["error"].as_str().unwrap().contains("reply_to"));
+    }
+    assert_eq!(fx.count("SELECT count(*) FROM outbox").await, 0);
+    let r = fx
+        .call(&tok, "untread.send", with_reply("om_in_demo"))
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(r.result["confirm_required"], json!(false));
 }
 
 /// Review #12: a retried call queues once and counts one side effect; a run that is no longer live
-/// queues nothing.
+/// queues nothing. Round 2: the outbox (here the stub) counts the side effect, and the key fits
+/// the channel's 50-character limit.
 #[tokio::test]
 async fn send_is_idempotent_and_counts_side_effects() {
     let fx = TestFixture::new();
+    seed_names(&fx).await;
     let tok = fx
         .issue("r_idem", OriginKind::Job, Venue::Workbench, None)
         .await;
-    let args = json!({ "channel": "feishu_chat", "target_ref": "chat_x", "body": "once" });
+    let args = json!({ "channel": "feishu_chat", "target": "Chat X", "body": "once" });
+    let long_id = format!("bridge-{}", "7".repeat(200));
     let a = fx
-        .call_id(&tok, "untread.send", args.clone(), "bridge-7")
+        .call_id(&tok, "untread.send", args.clone(), &long_id)
         .await;
     let b = fx
-        .call_id(&tok, "untread.send", args.clone(), "bridge-7")
+        .call_id(&tok, "untread.send", args.clone(), &long_id)
         .await;
     assert!(a.ok && b.ok, "{a:?} {b:?}");
     assert_eq!(a.result["outbox_id"], b.result["outbox_id"]);
     assert_eq!(b.result["replayed"], json!(true));
     assert_eq!(fx.count("SELECT count(*) FROM outbox").await, 1);
+    assert!(
+        fx.count("SELECT max(length(idem_key)) FROM outbox").await <= IDEM_KEY_MAX_CHARS as i64
+    );
     assert_eq!(
         fx.count("SELECT side_effects FROM runs WHERE id = 'r_idem'")
             .await,
@@ -869,8 +1118,8 @@ async fn send_is_idempotent_and_counts_side_effects() {
         .call_id(
             &tok,
             "untread.send",
-            json!({ "channel": "feishu_chat", "target_ref": "chat_x", "body": "twice" }),
-            "bridge-7",
+            json!({ "channel": "feishu_chat", "target": "Chat X", "body": "twice" }),
+            &long_id,
         )
         .await;
     assert!(c.ok);
@@ -882,7 +1131,7 @@ async fn send_is_idempotent_and_counts_side_effects() {
     );
 
     // Run over: nothing more is queued (verification refuses it; a run ending between verification
-    // and the write transaction is caught by `note_side_effect` returning false, which rolls back).
+    // and the write transaction is caught by `note_side_effect` in the outbox, which rolls back).
     fx.sql(
         "UPDATE runs SET status = 'done' WHERE id = 'r_idem'",
         Vec::new(),
@@ -891,6 +1140,55 @@ async fn send_is_idempotent_and_counts_side_effects() {
     let d = fx.call_id(&tok, "untread.send", args, "bridge-8").await;
     assert!(!d.ok);
     assert_eq!(fx.count("SELECT count(*) FROM outbox").await, 2);
+}
+
+/// Round 2: the stub (like the real outbox) refuses when `note_side_effect` reports a dead run, and
+/// that rolls the whole transaction back.
+#[tokio::test]
+async fn outbox_refuses_and_rolls_back_for_a_run_that_ended() {
+    let fx = TestFixture::new();
+    seed_names(&fx).await;
+    fx.seed_run(
+        "th_dead",
+        "general",
+        "work",
+        "r_dead",
+        OriginKind::Job,
+        None,
+    )
+    .await;
+    fx.sql(
+        "UPDATE runs SET status = 'done' WHERE id = 'r_dead'",
+        Vec::new(),
+    )
+    .await;
+    let outbox = fx.outbox.clone();
+    let err = fx
+        .store
+        .write(move |tx| {
+            let req = EnqueueOutboxRequest {
+                project_id: None,
+                origin_lane: LaneId::from("th_dead"),
+                origin_run: RunId::from("r_dead"),
+                origin_kind: OriginKind::Job,
+                origin_label: "job@workbench".into(),
+                outbound_id: None,
+                channel: ut_protocol::api::views::ChannelKind::FeishuChat,
+                target: OutboxTarget::Name("Chat X".into()),
+                identity: Identity::Bot,
+                confirm_required: true,
+                body: "x".into(),
+                meta: Default::default(),
+                send_by: None,
+                idem_key: "mcp:dead".into(),
+            };
+            outbox.enqueue_tx(tx, req)?;
+            Ok::<_, OutboxPortError>(())
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(err, OutboxPortError::RunNotActive), "{err:?}");
+    assert_eq!(fx.count("SELECT count(*) FROM outbox").await, 0);
 }
 
 /// Review #6: a full/item grant whose audit row cannot be written is refused.
@@ -1071,30 +1369,46 @@ fn private_paths_case_variants_and_scoped_summaries() {
     assert_eq!(memory_visibility("self/a.md"), "owner");
 
     // Review #3: scoped summary = only an explicit summary field, never a cut of the body.
-    let md = "---\nsummary: keeps priorities sharp\n---\n# Focus\nPrivate line\n";
+    // Round 2: only the dedicated `ut_summary:` key counts; a generic `summary:` (machine-exported
+    // chart YAML can carry one) is ignored.
+    let md = "---\nut_summary: keeps priorities sharp\n---\n# Focus\nPrivate line\n";
     assert_eq!(
         scoped_summary("self/focus.md", md).as_deref(),
         Some("keeps priorities sharp")
+    );
+    assert_eq!(
+        scoped_summary(
+            "self/focus.md",
+            "---\nsummary: born 1991-01-01 03:00\n---\n"
+        ),
+        None
+    );
+    assert_eq!(
+        scoped_summary("self/chart.yaml", "summary: 1991 子时 紫微在命\n"),
+        None
     );
     assert_eq!(
         scoped_summary("self/focus.md", "# Focus\nPrivate line\n"),
         None
     );
     assert_eq!(
-        scoped_summary("self/x.yaml", "summary: short note\nsecret: yes\n").as_deref(),
+        scoped_summary("self/x.yaml", "ut_summary: short note\nsecret: yes\n").as_deref(),
         Some("short note")
     );
     assert_eq!(
-        scoped_summary("self/x.yaml", "nested:\n  summary: hidden\n"),
+        scoped_summary("self/x.yaml", "nested:\n  ut_summary: hidden\n"),
         None
     );
-    assert_eq!(scoped_summary("self.yaml", "summary: born in 1991\n"), None);
-    assert_eq!(scoped_summary("self/profile.yaml", "summary: x\n"), None);
     assert_eq!(
-        scoped_summary("self/birth.md", "---\nsummary: x\n---\n"),
+        scoped_summary("self.yaml", "ut_summary: born in 1991\n"),
         None
     );
-    let long = format!("summary: {}\n", "长".repeat(300));
+    assert_eq!(scoped_summary("self/profile.yaml", "ut_summary: x\n"), None);
+    assert_eq!(
+        scoped_summary("self/birth.md", "---\nut_summary: x\n---\n"),
+        None
+    );
+    let long = format!("ut_summary: {}\n", "长".repeat(300));
     assert_eq!(
         scoped_summary("self/l.yaml", &long)
             .unwrap()

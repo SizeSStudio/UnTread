@@ -6,7 +6,7 @@
 //! - `self/`, birth info, and natal charts (`self.yaml`, `self/`, `VOICE.md`, `studies/`, `body/`,
 //!   `timeline*`, `birth*`):
 //!   - `Owner` in `Client` or `Dm` (`SelfScope::Full`): full read and write.
-//!   - `Owner` in `Group` or `Workbench` (`SelfScope::Item`): title, size and an explicit `summary:`
+//!   - `Owner` in `Group` or `Workbench` (`SelfScope::Item`): title, size and an explicit `ut_summary:`
 //!     field only (never a cut of the body; birth/profile files give title and size only);
 //!     whole-file reads (`self_profile`, private `memory_read`) and writes are refused.
 //!   - `Job` / `System` (`SelfScope::Item`): cannot read or write whole `self/` files or profile
@@ -22,7 +22,7 @@ use ut_protocol::api::types::{OriginKind, SelfScope};
 use super::token::{VerifiedRun, origin_to_str};
 use crate::store::{Store, StoreError};
 
-/// Maximum Unicode scalar values in a scoped summary (taken only from an explicit `summary:` field).
+/// Maximum Unicode scalar values in a scoped summary (taken only from an explicit `ut_summary:` field).
 pub const SUMMARY_MAX_CHARS: usize = 120;
 
 /// Tool ids are the wire names in `ut-protocol` (one table shared with the node bridge, review #13).
@@ -304,8 +304,13 @@ pub fn is_birth_profile_path(rel_path: &str) -> bool {
     ) || p.split('/').any(|seg| seg.starts_with("birth"))
 }
 
+/// Front-matter / YAML key the owner writes to give a scoped run "one or two sentences". A
+/// dedicated key, not the generic `summary:`: machine-exported chart YAML can carry its own
+/// `summary:` full of birth details (round 2, ※).
+pub const SCOPED_SUMMARY_KEY: &str = "ut_summary:";
+
 /// The "one or two sentences" a scoped run may see about an owner-private document: ONLY an
-/// explicit `summary:` field the owner wrote (YAML top level, or Markdown front matter), capped to
+/// explicit `ut_summary:` field the owner wrote (YAML top level, or Markdown front matter), capped to
 /// [`SUMMARY_MAX_CHARS`]. Never a cut of the body; `None` for birth/profile files (review #3).
 pub fn scoped_summary(rel_path: &str, text: &str) -> Option<String> {
     if is_birth_profile_path(rel_path) {
@@ -323,8 +328,8 @@ pub fn scoped_summary(rel_path: &str, text: &str) -> Option<String> {
         lines.take_while(|l| l.trim() != "---").collect()
     };
     let value = header.iter().find_map(|l| {
-        // Top level only: an indented `summary:` belongs to some nested mapping.
-        l.strip_prefix("summary:").map(str::trim)
+        // Top level only: an indented key belongs to some nested mapping.
+        l.strip_prefix(SCOPED_SUMMARY_KEY).map(str::trim)
     })?;
     let value = value.trim_matches(|c| c == '"' || c == '\'').trim();
     if value.is_empty() || value == "|" || value == ">" {

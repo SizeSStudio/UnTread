@@ -19,15 +19,17 @@ use rmcp::model::{
     ToolAnnotations,
 };
 use rmcp::service::{RequestContext, RoleServer};
+use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
-use ut_protocol::api::types::{DeviceId, SecretToken, TsMs};
+use ut_protocol::api::types::{DeviceId, ProjectId, SecretToken, SelfScope, TsMs};
 use ut_protocol::api::views::Identity;
 use ut_protocol::mcp::{SendArgs, TOOLS_LIST, ToolSpec, ToolsListResult};
 use ut_protocol::node::{McpCall, McpResult};
 
-use super::outbound::resolve_target;
+use super::outbound::{SendContext, check_reply_to, raise_relaxation_glance, resolve_target};
 use super::outbox::{
-    EnqueueOutboxRequest, EnqueueOutboxResult, OutboxPort, OutboxPortError, note_side_effect,
+    EnqueueOutboxRequest, EnqueueOutboxResult, OutboxPort, OutboxPortError, OutboxTarget,
+    short_idem_key,
 };
 use super::policy::{
     ToolAccess, ToolId, allowed_memory_visibilities, audit_self_access, evaluate_tool,
@@ -35,7 +37,7 @@ use super::policy::{
 };
 use super::redact::SecretRegistry;
 use super::token::{
-    TokenAuthority, TokenError, VerifiedRun, origin_to_str, scope_to_str, sha256_hex, venue_to_str,
+    TokenAuthority, TokenError, VerifiedRun, origin_to_str, scope_to_str, venue_to_str,
 };
 use crate::config::roles::RolesHandle;
 use crate::store::{Store, StoreError};
@@ -336,8 +338,9 @@ impl UntreadMcp {
     }
 
     /// Queues an outbound draft. In one `ut.db` transaction: return the row already queued for this
-    /// call (retry), else count the run's side effect (refusing if the run is no longer live), then
-    /// insert (review #12). Confirmation comes from `ut-project.yaml` (※ review #11).
+    /// call (retry), else hand "target + body + idempotency key" to the outbox, which resolves
+    /// names, counts the run's side effect and inserts (review #12, round 2 division of work).
+    /// Confirmation comes from `ut-project.yaml` once the owner confirmed it (※ review #11, N2, N5).
     async fn exec_send(
         &self,
         run: &VerifiedRun,
@@ -362,8 +365,34 @@ impl UntreadMcp {
         let (enqueued, replayed) = self
             .store
             .write(move |tx| {
-                let target = resolve_target(tx, &params, identity).map_err(SendError::Refused)?;
-                let req = EnqueueOutboxRequest {
+                let lane_project: Option<String> = tx
+                    .query_row(
+                        "SELECT project_id FROM lanes WHERE id = ?1",
+                        [&run.lane.0],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(StoreError::from)?
+                    .flatten();
+                let ctx = SendContext {
+                    lane_project: lane_project.map(ProjectId),
+                    full: run.self_scope == SelfScope::Full,
+                };
+                let target =
+                    resolve_target(tx, &params, identity, &ctx).map_err(SendError::Refused)?;
+                if let Some(r) = &target.unconfirmed {
+                    raise_relaxation_glance(tx, &run.lane, r)?;
+                }
+                let meta = params.meta.unwrap_or_default();
+                // Round 2 N4: until the outbox checks `reply_to` (#364), a send that skips
+                // confirmation may only reply inside its own target.
+                if !target.confirm_required
+                    && let (Some(reply_to), OutboxTarget::Ref(target_ref)) =
+                        (meta.reply_to.as_deref(), &target.target)
+                {
+                    check_reply_to(tx, reply_to, target_ref).map_err(SendError::Refused)?;
+                }
+                let mut req = EnqueueOutboxRequest {
                     project_id: target.project_id,
                     origin_lane: run.lane.clone(),
                     origin_run: run.run_id.clone(),
@@ -375,33 +404,26 @@ impl UntreadMcp {
                     ),
                     outbound_id: target.outbound_id,
                     channel: params.channel,
-                    target_ref: target.target_ref,
-                    target_display: target.target_display,
+                    target: target.target,
                     identity,
                     confirm_required: target.confirm_required,
                     body: params.body,
-                    meta: params.meta.unwrap_or_default(),
+                    meta,
                     send_by: params.send_by,
                     idem_key: String::new(),
                 };
+                // The request is part of the key: request ids restart per bridge connection, so a
+                // reused id with different content must not swallow a new message. Hashed and cut
+                // to the channel's 50-character limit on this side (round 2).
+                let mut raw = format!("{}\n{call_key}\n", run.run_id.0).into_bytes();
+                raw.extend_from_slice(&req.request_preimage());
+                req.idem_key = short_idem_key("mcp:", &raw);
                 req.validate()?;
-                // The content hash is part of the key: request ids restart per bridge connection,
-                // so a reused id with different content must not swallow a new message.
-                let idem_key = format!(
-                    "mcp:{}",
-                    sha256_hex(
-                        format!("{}\n{call_key}\n{}", run.run_id.0, req.content_hash()).as_bytes()
-                    )
-                );
-                if let Some(existing) = outbox.find_tx(tx, &idem_key)? {
+                if let Some(existing) = outbox.find_tx(tx, &req.idem_key)? {
                     return Ok((existing, true));
                 }
-                if !note_side_effect(tx, &run.run_id).map_err(StoreError::from)? {
-                    return Err(SendError::Refused(
-                        "run is no longer active; nothing was queued".to_owned(),
-                    ));
-                }
-                let enqueued = outbox.enqueue_tx(tx, EnqueueOutboxRequest { idem_key, ..req })?;
+                // The outbox counts the side effect (`note_side_effect`) exactly once.
+                let enqueued = outbox.enqueue_tx(tx, req)?;
                 Ok::<(EnqueueOutboxResult, bool), SendError>((enqueued, false))
             })
             .await

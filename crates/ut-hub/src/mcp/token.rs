@@ -118,44 +118,41 @@ impl TokenSigner {
     /// Reads the 32-byte key at `path`, or creates it (0600, parent 0700) from the OS CSPRNG on first
     /// start. Never logs or prints the key. Refuses a key file of the wrong length rather than
     /// silently replacing it (that would kill every live run's token).
+    ///
+    /// The new key is written to a private temp file, synced, then hard-linked to the final name
+    /// (round 2 N11): the final name only ever appears with all 32 bytes, so a crash mid-write
+    /// cannot leave a 0-byte `bridge.key` that blocks the next start. `link` fails if another start
+    /// won the race, and then that key is read instead.
     pub fn load_or_create(path: &Path) -> Result<Self, TokenError> {
         let key_err = |what: &str, e: std::io::Error| TokenError::Key(format!("{what}: {e}"));
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| key_err("create key dir", e))?;
             restrict_mode(parent, 0o700).map_err(|e| key_err("chmod key dir", e))?;
         }
-        let mut key = [0u8; 32];
-        match open_new_private(path) {
-            Ok(mut f) => {
-                getrandom::fill(&mut key).map_err(|e| TokenError::Random(e.to_string()))?;
-                let written = f.write_all(&key).and_then(|()| f.sync_all());
-                if let Err(e) = written {
-                    key.zeroize();
-                    // Do not leave a short key behind for the next start to trip over.
-                    let _ = std::fs::remove_file(path);
-                    return Err(key_err("write key", e));
-                }
+        if !path.exists() {
+            match create_key_file(path) {
+                Ok(key) => return Ok(Self { key }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(key_err("create key", e)),
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                restrict_mode(path, 0o600).map_err(|e| key_err("chmod key", e))?;
-                let mut f = std::fs::File::open(path).map_err(|e| key_err("open key", e))?;
-                let mut buf = Vec::with_capacity(33);
-                Read::by_ref(&mut f)
-                    .take(33)
-                    .read_to_end(&mut buf)
-                    .map_err(|e| key_err("read key", e))?;
-                if buf.len() != key.len() {
-                    buf.zeroize();
-                    return Err(TokenError::Key(format!(
-                        "{} is not 32 bytes; refusing to replace it",
-                        path.display()
-                    )));
-                }
-                key.copy_from_slice(&buf);
-                buf.zeroize();
-            }
-            Err(e) => return Err(key_err("create key", e)),
         }
+        restrict_mode(path, 0o600).map_err(|e| key_err("chmod key", e))?;
+        let mut f = std::fs::File::open(path).map_err(|e| key_err("open key", e))?;
+        let mut buf = Vec::with_capacity(33);
+        Read::by_ref(&mut f)
+            .take(33)
+            .read_to_end(&mut buf)
+            .map_err(|e| key_err("read key", e))?;
+        let mut key = [0u8; 32];
+        if buf.len() != key.len() {
+            buf.zeroize();
+            return Err(TokenError::Key(format!(
+                "{} is not 32 bytes; refusing to replace it",
+                path.display()
+            )));
+        }
+        key.copy_from_slice(&buf);
+        buf.zeroize();
         Ok(Self { key })
     }
 
@@ -680,6 +677,34 @@ fn load_run(conn: &rusqlite::Connection, run_id: &str) -> Result<Option<RunFacts
 /// Parses a snake_case enum stored as plain text (`lanes.kind`, `lanes.domain`).
 fn parse_snake<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
     serde_json::from_value(serde_json::Value::String(s.to_owned())).ok()
+}
+
+/// Writes a fresh random key to a private temp file next to `path`, then links it into place.
+/// `AlreadyExists` = someone else created `path` first (read theirs).
+fn create_key_file(path: &Path) -> std::io::Result<[u8; 32]> {
+    let mut nonce = [0u8; 8];
+    getrandom::fill(&mut nonce).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension(format!("tmp-{}", hex::encode(nonce)));
+    let mut key = [0u8; 32];
+    let result = (|| {
+        getrandom::fill(&mut key).map_err(std::io::Error::other)?;
+        let mut f = open_new_private(&tmp)?;
+        f.write_all(&key)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::hard_link(&tmp, path)?;
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            // Best effort: make the new directory entry durable too.
+            let _ = dir.sync_all();
+        }
+        Ok(key)
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    // The caller owns the returned copy; wipe this one either way.
+    key.zeroize();
+    result
 }
 
 /// Creates `path` exclusively with mode 0600 (fails with `AlreadyExists` if present).
