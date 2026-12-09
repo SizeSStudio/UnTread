@@ -17,6 +17,7 @@ pub mod jobs;
 mod private_file;
 pub mod secrets;
 pub mod settings;
+pub mod status;
 pub mod stream;
 pub mod triage;
 
@@ -259,6 +260,24 @@ impl Boot {
             deps.lanes.clone(),
         );
         tasks.push(timers.spawn_with_alerts(handlers, jobs::alert_sink(deps.lanes.clone())));
+
+        // What only memory knows, for `ut status` (no secrets in it).
+        let cards = out.as_ref().is_some_and(|o| o.cards.is_some());
+        let feishu_on = feishu.is_ok();
+        tasks.push(status::spawn(status::Sources {
+            home: self.home.clone(),
+            api: deps.api.clone(),
+            nodes: deps.nodes.clone(),
+            store: deps.store.clone(),
+            feishu: feishu.as_ref().map(|f| f.state()).map_err(|o| *o),
+            flags: [
+                out.is_some(),
+                cards,
+                feishu_on && settings.hub.triage.enabled != Some(false),
+                feishu_on && settings.hub.feishu.stream_replies != Some(false),
+                true,
+            ],
+        }));
         Ok(Services {
             timers,
             outbox,
