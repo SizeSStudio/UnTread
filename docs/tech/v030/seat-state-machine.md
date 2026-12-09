@@ -92,7 +92,7 @@
 
 **兜底与回来复核（T8 / T9 → T5 → T6）**
 - 进入兜底：§2 记 `fallback_handoff_id`；每条席位 lane 开新段（`slot = fallback`，`base_commit` = 交接点）。
-- 恢复只认探针（E5）。探针跑在装了 agy、在线、`seat_rank` 最小的节点上。回到 `primary` 时每条席位 lane 在每个仓库的 `head` = 当前分支 HEAD，按 `(fallback_handoff_id, lane, repo)` 建复核（唯一约束防重复），开 `review` 任务：agy 只读复核 `base..head`，结论出一张 `review` 卡（没问题 / 有问题及位置）。
+- 恢复只认探针（E5）。探针跑在装了 agy、在线、`seat_rank` 最小的节点上。回到 `primary` 时每条席位 lane 在每个仓库的 `head` = 当前分支 HEAD，按 `(fallback_handoff_id, lane, repo)` 建复核（唯一约束防重复），开 `review` 任务：agy 用正常模式复核 `base..head`（D23，提示词要求不改动），节点在复核前后比对 HEAD 和工作区（含未跟踪文件），有改动就在 `review` 卡上写明「复核期间改了这些文件」，不判失败、不自动回滚，结论照常出一张 `review` 卡（没问题 / 有问题及位置）。
 - 兜底期间已推送或合并的改动只出结论，不自动回滚。
 - 复核途中 agy 又不可用：复核 `paused`，等探针通了再继续；复核自己的失败不触发兜底（S7）。
 - **登录失效 / 封号（Q2）**：都立刻按 E4 切 `fallback` 并出卡写清是哪家。登录失效只标 `agent_health(这台, agy)`，别的节点上的 agy 不受影响，探针在这台跑（我重新登录后通）。封号是账号级：该 agent 的每一行都标 `unavailable`、`probe_paused = 1`，探针停，等我在卡上确认后再探。

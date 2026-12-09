@@ -9,6 +9,7 @@
 pub mod errors;
 pub mod patch;
 pub mod session;
+pub mod translate;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -88,6 +89,8 @@ pub struct AcpError {
     /// Boxed: keeps `Result<_, AcpError>` small (clippy `result_large_err`).
     pub data: Option<Box<Value>>,
     pub class: ErrorClass,
+    /// `true` when this error came from a local request timeout (so callers can send `session/cancel`).
+    pub is_timeout: bool,
 }
 
 impl AcpError {
@@ -100,6 +103,7 @@ impl AcpError {
             message,
             data,
             class,
+            is_timeout: false,
         }
     }
 
@@ -110,6 +114,7 @@ impl AcpError {
             class: ErrorClass::Network,
             message: format!("transport closed: {message}"),
             data: None,
+            is_timeout: false,
         }
     }
 
@@ -119,7 +124,13 @@ impl AcpError {
             class: ErrorClass::Network,
             message: format!("{method} timed out after {}s", after.as_secs()),
             data: None,
+            is_timeout: true,
         }
+    }
+
+    /// Stable circuit-breaker fingerprint computed before any appended stderr tail.
+    pub fn fingerprint(&self) -> String {
+        self.class.fingerprint(self.code, &self.message)
     }
 }
 
@@ -342,9 +353,13 @@ impl AcpConn {
             .await
             .is_err()
         {
-            kill_group(self.pid, "-KILL");
             let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
         }
+        // Always send -KILL to the entire process group even if the leader exited first,
+        // so helper grandchildren cannot survive as orphans.
+        kill_group(self.pid, "-KILL");
+        self.pid = None;
     }
 }
 

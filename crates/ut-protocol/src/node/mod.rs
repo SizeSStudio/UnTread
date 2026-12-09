@@ -576,6 +576,9 @@ pub enum CommandOutcome {
         output: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
+        /// D22: true when the selected agent cannot disable native tools (e.g. `agy`, `pi`).
+        #[serde(default)]
+        native_tools_unrestricted: bool,
     },
     Probe {
         ok: bool,

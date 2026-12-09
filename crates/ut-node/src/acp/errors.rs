@@ -8,7 +8,11 @@
 //! - the frozen TS `node/src/adapters/quota.ts` and `hub/src/retry.ts`;
 //! - `docs/tech/log.md` 11-28: Google answered 403 with a ToS notice when it stopped an account.
 
+use std::time::Duration;
+
 use serde_json::Value;
+use sha2::{Digest, Sha256};
+use ut_protocol::api::types::ErrorClass as ProtoErrorClass;
 
 /// What went wrong, in the terms §4.1 acts on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,8 +41,130 @@ impl ErrorClass {
 
     /// §4.2: classes that can move the seat to `fallback`.
     pub fn may_fall_back(&self) -> bool {
-        matches!(self, Self::NoCapacity | Self::Quota { .. })
+        matches!(
+            self,
+            Self::NoCapacity | Self::Quota { .. } | Self::AuthExpired | Self::Banned
+        )
     }
+
+    /// Map to the wire `/node/v1` error class.
+    pub fn to_protocol(&self) -> ProtoErrorClass {
+        match self {
+            Self::Network => ProtoErrorClass::Network,
+            Self::Server => ProtoErrorClass::Upstream5xx,
+            Self::NoCapacity => ProtoErrorClass::NoCapacity,
+            Self::Quota { .. } => ProtoErrorClass::Quota,
+            Self::AuthExpired => ProtoErrorClass::AuthExpired,
+            Self::Banned => ProtoErrorClass::Banned,
+            Self::Other => ProtoErrorClass::Other,
+        }
+    }
+
+    /// Short, stable tag for fingerprinting and logs.
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Server => "upstream_5xx",
+            Self::NoCapacity => "no_capacity",
+            Self::Quota { .. } => "quota",
+            Self::AuthExpired => "auth_expired",
+            Self::Banned => "banned",
+            Self::Other => "other",
+        }
+    }
+
+    /// Stable circuit-breaker fingerprint (12 §4.1): groups identical error shapes while ignoring
+    /// ephemeral numbers like request IDs or timestamps and any appended stderr tail.
+    pub fn fingerprint(&self, code: Option<i64>, message: &str) -> String {
+        let base_message = message
+            .split_once(" | stderr: ")
+            .map(|(head, _)| head)
+            .unwrap_or(message);
+        let mut h = Sha256::new();
+        h.update(self.tag().as_bytes());
+        h.update(b":");
+        if let Some(c) = code {
+            h.update(c.to_string().as_bytes());
+        }
+        h.update(b":");
+        let mut norm = String::with_capacity(160);
+        let mut prev_digit = false;
+        for c in base_message.chars().take(160) {
+            if c.is_ascii_digit() {
+                if !prev_digit {
+                    norm.push('#');
+                    prev_digit = true;
+                }
+            } else {
+                prev_digit = false;
+                norm.push(c.to_ascii_lowercase());
+            }
+        }
+        h.update(norm.as_bytes());
+        let digest = h.finalize();
+        let hex: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+        format!("{}:{hex}", self.tag())
+    }
+}
+
+/// Parse a relative delay out of a quota reset hint (e.g. `reset after 2h3m`, `try again in ~12 min`,
+/// `reset after 45s`). Returns `None` for wall-clock hints without a timezone reference.
+pub fn parse_reset_delay(hint: &str) -> Option<Duration> {
+    let lower = hint.to_ascii_lowercase();
+    let tail = lower
+        .split_once("reset after ")
+        .map(|(_, r)| r)
+        .or_else(|| lower.split_once("try again in ").map(|(_, r)| r))
+        .unwrap_or(&lower);
+    let mut total_secs: u64 = 0;
+    let mut matched = false;
+    let mut chars = tail.chars().peekable();
+    while let Some(&c) = chars.peek() {
+        if !c.is_ascii_digit() {
+            chars.next();
+            continue;
+        }
+        let mut num: u64 = 0;
+        while let Some(&d) = chars.peek() {
+            if let Some(v) = d.to_digit(10) {
+                num = num.saturating_mul(10).saturating_add(u64::from(v));
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        while matches!(chars.peek(), Some(' ' | '~')) {
+            chars.next();
+        }
+        let mut unit = String::new();
+        while let Some(&u) = chars.peek() {
+            if u.is_ascii_alphabetic() {
+                unit.push(u);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        match unit.as_str() {
+            "h" | "hr" | "hrs" | "hour" | "hours" => {
+                total_secs = total_secs.saturating_add(num.saturating_mul(3600));
+                matched = true;
+            }
+            "m" | "min" | "mins" | "minute" | "minutes" => {
+                total_secs = total_secs.saturating_add(num.saturating_mul(60));
+                matched = true;
+            }
+            "s" | "sec" | "secs" | "second" | "seconds" => {
+                total_secs = total_secs.saturating_add(num);
+                matched = true;
+            }
+            "ms" if matched || total_secs == 0 => {
+                return Some(Duration::from_millis(num));
+            }
+            _ => {}
+        }
+    }
+    matched.then(|| Duration::from_secs(total_secs))
 }
 
 /// ACP reserves -32000 for "authentication required".
@@ -308,5 +434,46 @@ mod tests {
             classify(None, "invalid params: cwd", None),
             ErrorClass::Other
         );
+    }
+
+    #[test]
+    fn fingerprint_normalizes_numbers_and_maps_protocol() {
+        let c = ErrorClass::NoCapacity;
+        assert_eq!(c.to_protocol(), ProtoErrorClass::NoCapacity);
+        assert_eq!(
+            ErrorClass::Server.to_protocol(),
+            ProtoErrorClass::Upstream5xx
+        );
+        let f1 = c.fingerprint(Some(-32603), "503 overloaded req=12345");
+        let f2 = c.fingerprint(Some(-32603), "503 overloaded req=99999");
+        let f3 = c.fingerprint(
+            Some(-32603),
+            "503 overloaded req=42 | stderr: random trace alpha",
+        );
+        let f4 = c.fingerprint(
+            Some(-32603),
+            "503 overloaded req=77 | stderr: totally different beta",
+        );
+        assert_eq!(f1, f2);
+        assert_eq!(f1, f3);
+        assert_eq!(f3, f4);
+        assert!(f1.starts_with("no_capacity:"));
+    }
+
+    #[test]
+    fn parse_reset_delay_handles_gemini_and_generic_hints() {
+        assert_eq!(
+            parse_reset_delay("reset after 2h3m"),
+            Some(Duration::from_secs(2 * 3600 + 3 * 60))
+        );
+        assert_eq!(
+            parse_reset_delay("try again in ~12 min"),
+            Some(Duration::from_secs(12 * 60))
+        );
+        assert_eq!(
+            parse_reset_delay("reset after 45s"),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(parse_reset_delay("resets 3:40pm"), None);
     }
 }
