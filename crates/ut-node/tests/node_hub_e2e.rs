@@ -21,6 +21,8 @@
 //! - >1 MiB `BlobPut` 64 KiB streaming + incremental SHA-256 verification (G3)
 //! - `HubMcpBridge` per-lane forwarding, token rotation, and `clear_token` run boundary enforcement
 
+mod common;
+
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -42,7 +44,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use ut_node::acp::patch::{AgentKind, AgentPatch};
 use ut_node::bridge::{ForwardedMcpCall, HubMcpBridge};
-use ut_node::daemon::{DEFAULT_RUN_COMMAND_TIMEOUT, NodeConfig, NodeRuntime};
+use ut_node::daemon::{
+    DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES, DEFAULT_RUN_COMMAND_TIMEOUT, NodeConfig, NodeRuntime,
+};
 use ut_node::progress::RolloverConfig;
 use ut_node::relay_link::{BlobReceiver, LinkError, NodeIdentity, RelayLink};
 use ut_node::rules::hash_rules_text;
@@ -89,13 +93,21 @@ async fn start_loopback_relay() -> (SocketAddr, oneshot::Sender<()>) {
                             stream,
                             |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
                              resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
-                                let cid: ChannelId = req
-                                    .uri()
-                                    .path()
-                                    .strip_prefix("/v1/channel/")
-                                    .unwrap()
-                                    .parse()
-                                    .unwrap();
+                                let Some(raw_cid) = req.uri().path().strip_prefix("/v1/channel/")
+                                else {
+                                    let err = tokio_tungstenite::tungstenite::http::Response::builder()
+                                        .status(400)
+                                        .body(Some("missing /v1/channel/<cid>".into()))
+                                        .unwrap();
+                                    return Err(err);
+                                };
+                                let Ok(cid) = raw_cid.parse::<ChannelId>() else {
+                                    let err = tokio_tungstenite::tungstenite::http::Response::builder()
+                                        .status(400)
+                                        .body(Some("invalid channel id".into()))
+                                        .unwrap();
+                                    return Err(err);
+                                };
                                 cid_opt = Some(cid);
                                 Ok(resp)
                             },
@@ -302,6 +314,7 @@ fn make_blob_chunk(data: &[u8]) -> (BlobRef, BlobChunk) {
 
 #[tokio::test]
 async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
+    common::run_bounded("node_v1_full_lifecycle_over_noise_relay_with_fake_acp", async move {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let cache = tmp.path().join("cache");
@@ -446,15 +459,16 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
             CommandOutcome::Probe { ok: true, .. }
         ));
 
-        // F: pi and agy must be REJECTED for OneShot (cannot truly disable native tools).
-        for disallowed in ["pi", "agy"] {
+        // D22: pi and agy OneShot are NOT refused; they run with native tools and report
+        // `native_tools_unrestricted: true`.
+        for unrestricted_agent in ["pi", "agy"] {
             hub.send(&HubToNode::Command(NodeCommand {
-                id: format!("cmd-oneshot-deny-{disallowed}"),
+                id: format!("cmd-oneshot-d22-{unrestricted_agent}"),
                 cmd: NodeCmd::OneShot(OneShot {
-                    call_id: format!("os-deny-{disallowed}"),
+                    call_id: format!("os-d22-{unrestricted_agent}"),
                     role: RoleName::Triage,
                     agent: AgentSpec {
-                        agent: AgentId(disallowed.into()),
+                        agent: AgentId(unrestricted_agent.into()),
                         model: None,
                     },
                     prompt: "triage".into(),
@@ -465,8 +479,14 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
             .await;
             let res = next_result(&mut hub).await;
             assert!(
-                matches!(res.outcome, CommandOutcome::Rejected { .. }),
-                "{disallowed} must be rejected for OneShot, got {res:?}"
+                matches!(
+                    res.outcome,
+                    CommandOutcome::OneShot {
+                        native_tools_unrestricted: true,
+                        ..
+                    }
+                ),
+                "D22: {unrestricted_agent} OneShot must succeed with native_tools_unrestricted=true, got {res:?}"
             );
         }
 
@@ -510,13 +530,17 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
         let res = next_result(&mut hub).await;
         assert!(matches!(
             res.outcome,
-            CommandOutcome::OneShot { ref call_id, ref output, .. }
-                if call_id == "os-e2e" && output == "triaged-ok"
+            CommandOutcome::OneShot {
+                ref call_id,
+                ref output,
+                native_tools_unrestricted: false,
+                ..
+            } if call_id == "os-e2e" && output == "triaged-ok"
         ));
 
-        // G: StartSession(ReadOnly) on agy must be REJECTED.
+        // D23: StartSession(ReadOnly) on agy runs in normal mode + before/after workspace diff audit.
         hub.send(&HubToNode::Command(NodeCommand {
-            id: "cmd-start-ro-deny".into(),
+            id: "cmd-start-ro-agy".into(),
             cmd: NodeCmd::StartSession(Box::new(StartSession {
                 fence: Fence {
                     lane: LaneId("patrol:1".into()),
@@ -540,6 +564,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
                 injection: Injection {
                     system: "Read-only patrol.".into(),
                     resume_context: None,
+                    progress: None,
                 },
                 bridge: BridgeGrant {
                     token: SecretToken("ut1.ro.secret".into()),
@@ -554,11 +579,28 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
             })),
         }))
         .await;
-        let res = next_result(&mut hub).await;
-        assert!(
-            matches!(res.outcome, CommandOutcome::Rejected { .. }),
-            "agy ReadOnly must be rejected: {res:?}"
-        );
+        let mut saw_ro_ok = false;
+        let mut saw_ro_end = false;
+        while !(saw_ro_ok && saw_ro_end) {
+            match hub.recv().await {
+                NodeFrame::Result(r) if r.id == "cmd-start-ro-agy" => {
+                    assert!(matches!(r.outcome, CommandOutcome::Ok), "{r:?}");
+                    saw_ro_ok = true;
+                }
+                NodeFrame::Event(ef) if ef.fence.lane == LaneId("patrol:1".into()) => {
+                    if let AgentEvent::TurnEnded {
+                        changed_during_review,
+                        ..
+                    } = ef.event
+                    {
+                        assert!(changed_during_review.is_empty());
+                        saw_ro_end = true;
+                    }
+                }
+                NodeFrame::Heartbeat(_) | NodeFrame::Probes { .. } | NodeFrame::Version(_) => {}
+                other => panic!("unexpected frame during agy ReadOnly patrol: {other:?}"),
+            }
+        }
 
         // R: Answer must return Rejected (not silent Ok).
         hub.send(&HubToNode::Command(NodeCommand {
@@ -604,6 +646,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
                 injection: Injection {
                     system: "You are UT main.".into(),
                     resume_context: None,
+                    progress: None,
                 },
                 bridge: BridgeGrant {
                     token: SecretToken("ut1.run1.secret".into()),
@@ -868,6 +911,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
         supervisor: SupervisorConfig::default(),
         rollover: RolloverConfig::default(),
         run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+        run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
         probe_on_connect: true,
     });
 
@@ -893,334 +937,344 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
         .unwrap();
     let _ = shutdown_tx.send(());
     let _ = node_task.await;
+}).await;
 }
 
 #[tokio::test]
 async fn daemon_heartbeat_lease_fence_reconnect_and_epoch_revocation() {
-    let tmp = TempDir::new().unwrap();
-    let home = tmp.path().join("home");
-    let cache = tmp.path().join("cache");
-    let repo = tmp.path().join("repo");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::create_dir_all(&cache).unwrap();
-    std::fs::create_dir_all(&repo).unwrap();
-    init_git_repo(&repo);
+    common::run_bounded(
+        "daemon_heartbeat_lease_fence_reconnect_and_epoch_revocation",
+        async move {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            let cache = tmp.path().join("cache");
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::create_dir_all(&repo).unwrap();
+            init_git_repo(&repo);
 
-    let (relay_addr, _relay_stop) = start_loopback_relay().await;
-    let hub_kp = StaticKeypair::generate().unwrap();
-    let cid1 = ChannelId::random().unwrap();
-    let url1 = format!("ws://{relay_addr}/v1/channel/{cid1}");
-    let cid2 = ChannelId::random().unwrap();
-    let url2 = format!("ws://{relay_addr}/v1/channel/{cid2}");
+            let (relay_addr, _relay_stop) = start_loopback_relay().await;
+            let hub_kp = StaticKeypair::generate().unwrap();
+            let cid1 = ChannelId::random().unwrap();
+            let url1 = format!("ws://{relay_addr}/v1/channel/{cid1}");
+            let cid2 = ChannelId::random().unwrap();
+            let url2 = format!("ws://{relay_addr}/v1/channel/{cid2}");
 
-    let identity = NodeIdentity::load_or_create(&cache.join("node.key")).unwrap();
-    let expected_pub = identity.public_key_b64();
-    let hub_id = HubId("hub_lease_01".into());
-    let device_id = DeviceId("dev_node_lease".into());
+            let identity = NodeIdentity::load_or_create(&cache.join("node.key")).unwrap();
+            let expected_pub = identity.public_key_b64();
+            let hub_id = HubId("hub_lease_01".into());
+            let device_id = DeviceId("dev_node_lease".into());
 
-    let mut agents = HashMap::new();
-    agents.insert(
-        AgentId("agy".into()),
-        fake(
-            AgentKind::Agy,
-            json!({
-                "turns": [
-                    [ {"chunk": "working..."}, {"sleep_ms": 5000}, {"chunk": "never"} ],
-                    [ {"chunk": "after-unfence-ok"} ]
-                ]
-            }),
-        ),
-    );
-    let mut runtime = NodeRuntime::new(NodeConfig {
-        platform: "macos".into(),
-        home_dir: home,
-        cache_dir: cache,
-        node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
-        expect_hub: Some(hub_id.clone()),
-        headless: false,
-        agents,
-        supervisor: SupervisorConfig::default(),
-        rollover: RolloverConfig::default(),
-        run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
-        probe_on_connect: false,
-    });
-
-    // --- Connection 1: short heartbeat_ms=80, lease_ms=250 ---
-    let hub_kp1 = hub_kp.clone();
-    let url1_c = url1.clone();
-    let hub_id1 = hub_id.clone();
-    let dev_id1 = device_id.clone();
-    let pub1 = expected_pub.clone();
-    let repo_str = repo.display().to_string();
-    let hub1_task = tokio::spawn(async move {
-        let mut hub = FakeHubConn::accept(&url1_c, cid1, &hub_kp1).await;
-        handshake_welcome(
-            &mut hub,
-            &pub1,
-            &hub_id1,
-            &dev_id1,
-            80,
-            250,
-            Some(SeatGrant {
-                epoch: 1,
-                slot: AgentSlot::Primary,
-                agent: AgentSpec {
-                    agent: AgentId("agy".into()),
-                    model: None,
-                },
-                handoff: HandoffId("ho-lease".into()),
-            }),
-        )
-        .await;
-
-        // Start a long turn (5s sleep).
-        hub.send(&HubToNode::Command(NodeCommand {
-            id: "cmd-start".into(),
-            cmd: NodeCmd::StartSession(Box::new(StartSession {
-                fence: Fence {
-                    lane: LaneId("console:main".into()),
-                    run: RunId("run-long".into()),
-                    attempt: 1,
-                    epoch: Some(1),
-                },
-                role: RoleName::Main,
-                agent: AgentSpec {
-                    agent: AgentId("agy".into()),
-                    model: None,
-                },
-                mode: SessionMode::Widest,
-                workdir: WorkdirSpec {
-                    path: Some(repo_str),
-                    remote: None,
-                    branch: None,
-                    worktree: false,
-                },
-                resume: None,
-                injection: Injection {
-                    system: "sys".into(),
-                    resume_context: None,
-                },
-                bridge: BridgeGrant {
-                    token: SecretToken("ut1.lease1.secret".into()),
-                    expires_at: 9_999_999_999_000,
-                },
-                input: TurnInput {
-                    text: "long task".into(),
-                    attachments: vec![],
-                    inputs: vec![],
-                },
+            let mut agents = HashMap::new();
+            agents.insert(
+                AgentId("agy".into()),
+                fake(
+                    AgentKind::Agy,
+                    json!({
+                        "turns": [
+                            [ {"chunk": "working..."}, {"sleep_ms": 5000}, {"chunk": "never"} ],
+                            [ {"chunk": "after-unfence-ok"} ]
+                        ]
+                    }),
+                ),
+            );
+            let mut runtime = NodeRuntime::new(NodeConfig {
+                platform: "macos".into(),
+                home_dir: home,
+                cache_dir: cache,
+                node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
+                expect_hub: Some(hub_id.clone()),
                 headless: false,
-            })),
-        }))
-        .await;
+                agents,
+                supervisor: SupervisorConfig::default(),
+                rollover: RolloverConfig::default(),
+                run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+                run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
+                probe_on_connect: false,
+            });
 
-        // Verify real Heartbeat arrives with busy=true & fence=run-long (T), reply HeartbeatAck once,
-        // wait for first chunk, then DROP the connection!
-        let mut saw_hb_busy = false;
-        let mut saw_chunk = false;
-        while !(saw_hb_busy && saw_chunk) {
-            match hub.recv().await {
-                NodeFrame::Heartbeat(hb) => {
-                    if hb
-                        .sessions
-                        .iter()
-                        .any(|s| s.busy && s.fence.run == RunId("run-long".into()))
-                    {
-                        saw_hb_busy = true;
-                    }
-                    hub.send(&HubToNode::HeartbeatAck {
-                        ts: hb.ts,
+            // --- Connection 1: short heartbeat_ms=80, lease_ms=250 ---
+            let hub_kp1 = hub_kp.clone();
+            let url1_c = url1.clone();
+            let hub_id1 = hub_id.clone();
+            let dev_id1 = device_id.clone();
+            let pub1 = expected_pub.clone();
+            let repo_str = repo.display().to_string();
+            let hub1_task = tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&url1_c, cid1, &hub_kp1).await;
+                handshake_welcome(
+                    &mut hub,
+                    &pub1,
+                    &hub_id1,
+                    &dev_id1,
+                    80,
+                    250,
+                    Some(SeatGrant {
                         epoch: 1,
-                    })
-                    .await;
-                }
-                NodeFrame::Event(ef) => {
-                    if let AgentEvent::MessageChunk { text, .. } = ef.event
-                        && text.contains("working")
-                    {
-                        saw_chunk = true;
+                        slot: AgentSlot::Primary,
+                        agent: AgentSpec {
+                            agent: AgentId("agy".into()),
+                            model: None,
+                        },
+                        handoff: HandoffId("ho-lease".into()),
+                    }),
+                )
+                .await;
+
+                // Start a long turn (5s sleep).
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-start".into(),
+                    cmd: NodeCmd::StartSession(Box::new(StartSession {
+                        fence: Fence {
+                            lane: LaneId("console:main".into()),
+                            run: RunId("run-long".into()),
+                            attempt: 1,
+                            epoch: Some(1),
+                        },
+                        role: RoleName::Main,
+                        agent: AgentSpec {
+                            agent: AgentId("agy".into()),
+                            model: None,
+                        },
+                        mode: SessionMode::Widest,
+                        workdir: WorkdirSpec {
+                            path: Some(repo_str),
+                            remote: None,
+                            branch: None,
+                            worktree: false,
+                        },
+                        resume: None,
+                        injection: Injection {
+                            system: "sys".into(),
+                            resume_context: None,
+                            progress: None,
+                        },
+                        bridge: BridgeGrant {
+                            token: SecretToken("ut1.lease1.secret".into()),
+                            expires_at: 9_999_999_999_000,
+                        },
+                        input: TurnInput {
+                            text: "long task".into(),
+                            attachments: vec![],
+                            inputs: vec![],
+                        },
+                        headless: false,
+                    })),
+                }))
+                .await;
+
+                // Verify real Heartbeat arrives with busy=true & fence=run-long (T), reply HeartbeatAck once,
+                // wait for first chunk, then DROP the connection!
+                let mut saw_hb_busy = false;
+                let mut saw_chunk = false;
+                while !(saw_hb_busy && saw_chunk) {
+                    match hub.recv().await {
+                        NodeFrame::Heartbeat(hb) => {
+                            if hb
+                                .sessions
+                                .iter()
+                                .any(|s| s.busy && s.fence.run == RunId("run-long".into()))
+                            {
+                                saw_hb_busy = true;
+                            }
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        NodeFrame::Event(ef) => {
+                            if let AgentEvent::MessageChunk { text, .. } = ef.event
+                                && text.contains("working")
+                            {
+                                saw_chunk = true;
+                            }
+                        }
+                        NodeFrame::Result(_) => {}
+                        other => panic!("unexpected frame on conn1: {other:?}"),
                     }
                 }
-                NodeFrame::Result(_) => {}
-                other => panic!("unexpected frame on conn1: {other:?}"),
-            }
-        }
-        // Drop connection while turn is running!
-        hub.close().await;
-    });
+                // Drop connection while turn is running!
+                hub.close().await;
+            });
 
-    let mut link1 = RelayLink::connect(&url1, cid1, hub_kp.public_key())
-        .await
-        .unwrap();
-    let w1 = link1
-        .authenticate(
-            runtime.build_hello(false).await,
-            device_id.clone(),
-            &identity,
-        )
-        .await
-        .unwrap();
-    let (_sd1_tx, sd1_rx) = oneshot::channel();
-    let run1_res = runtime.run_loop(&mut link1, w1, sd1_rx).await;
-    assert!(run1_res.is_err(), "link1 should terminate when hub drops");
-    hub1_task.await.unwrap();
+            let mut link1 = RelayLink::connect(&url1, cid1, hub_kp.public_key())
+                .await
+                .unwrap();
+            let w1 = link1
+                .authenticate(
+                    runtime.build_hello(false).await,
+                    device_id.clone(),
+                    &identity,
+                )
+                .await
+                .unwrap();
+            let (_sd1_tx, sd1_rx) = oneshot::channel();
+            let run1_res = runtime.run_loop(&mut link1, w1, sd1_rx).await;
+            assert!(run1_res.is_err(), "link1 should terminate when hub drops");
+            hub1_task.await.unwrap();
 
-    // Wait > lease_ms (250ms) WHILE DISCONNECTED: independent lease watcher must fence & cancel
-    // the in-flight turn and buffer TurnEnded { stop_reason: StopReason::Fenced }! (D & E)
-    tokio::time::sleep(Duration::from_millis(500)).await;
+            // Wait > lease_ms (250ms) WHILE DISCONNECTED: independent lease watcher must fence & cancel
+            // the in-flight turn and buffer TurnEnded { stop_reason: StopReason::Fenced }! (D & E)
+            tokio::time::sleep(Duration::from_millis(500)).await;
 
-    // --- Connection 2: Welcome with seat: None (AwaitingEpoch!) -> HeartbeatAck(epoch=1) unfences
-    // and delivers buffered Fenced -> new Prompt succeeds -> HeartbeatAck(epoch=2) revokes & emits StaleReport! ---
-    let hub_kp2 = hub_kp.clone();
-    let url2_c = url2.clone();
-    let hub_id2 = hub_id.clone();
-    let dev_id2 = device_id.clone();
-    let pub2 = expected_pub.clone();
-    let hub2_task = tokio::spawn(async move {
-        let mut hub = FakeHubConn::accept(&url2_c, cid2, &hub_kp2).await;
-        // C: Reconnect with seat: None -> AwaitingEpoch.
-        handshake_welcome(&mut hub, &pub2, &hub_id2, &dev_id2, 80, 250, None).await;
+            // --- Connection 2: Welcome with seat: None (AwaitingEpoch!) -> HeartbeatAck(epoch=1) unfences
+            // and delivers buffered Fenced -> new Prompt succeeds -> HeartbeatAck(epoch=2) revokes & emits StaleReport! ---
+            let hub_kp2 = hub_kp.clone();
+            let url2_c = url2.clone();
+            let hub_id2 = hub_id.clone();
+            let dev_id2 = device_id.clone();
+            let pub2 = expected_pub.clone();
+            let hub2_task = tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&url2_c, cid2, &hub_kp2).await;
+                // C: Reconnect with seat: None -> AwaitingEpoch.
+                handshake_welcome(&mut hub, &pub2, &hub_id2, &dev_id2, 80, 250, None).await;
 
-        // Node MUST send Heartbeat first (NOT leak buffered Fenced event before ack!).
-        let first_hb = match hub.recv().await {
-            NodeFrame::Heartbeat(hb) => hb,
-            other => panic!("expected immediate Heartbeat in AwaitingEpoch, got {other:?}"),
-        };
-        // Acknowledge epoch=1 -> unfences lane & flushes buffered TurnEnded { Fenced }!
-        hub.send(&HubToNode::HeartbeatAck {
-            ts: first_hb.ts,
-            epoch: 1,
-        })
-        .await;
-
-        let mut saw_fenced = false;
-        while !saw_fenced {
-            match hub.recv().await {
-                NodeFrame::Event(ef) => {
-                    if let AgentEvent::TurnEnded {
-                        stop_reason: StopReason::Fenced,
-                        ..
-                    } = ef.event
-                    {
-                        assert_eq!(ef.fence.run, RunId("run-long".into()));
-                        saw_fenced = true;
-                    }
-                }
-                NodeFrame::Heartbeat(hb) => {
-                    hub.send(&HubToNode::HeartbeatAck {
-                        ts: hb.ts,
-                        epoch: 1,
-                    })
-                    .await;
-                }
-                other => panic!("unexpected frame waiting for Fenced: {other:?}"),
-            }
-        }
-
-        // D: After LeaseRenewed unfenced the lane, a new Prompt on the same lane must SUCCEED!
-        hub.send(&HubToNode::Command(NodeCommand {
-            id: "cmd-after-unfence".into(),
-            cmd: NodeCmd::Prompt {
-                fence: Fence {
-                    lane: LaneId("console:main".into()),
-                    run: RunId("run-after".into()),
-                    attempt: 1,
-                    epoch: Some(1),
-                },
-                input: TurnInput {
-                    text: "continue after unfence".into(),
-                    attachments: vec![],
-                    inputs: vec![],
-                },
-                interject: false,
-                bridge: Some(BridgeGrant {
-                    token: SecretToken("ut1.lease2.secret".into()),
-                    expires_at: 9_999_999_999_000,
-                }),
-            },
-        }))
-        .await;
-
-        let mut saw_after_ok = false;
-        let mut saw_after_ended = false;
-        while !(saw_after_ok && saw_after_ended) {
-            match hub.recv().await {
-                NodeFrame::Result(r) if r.id == "cmd-after-unfence" => {
-                    assert!(matches!(r.outcome, CommandOutcome::Ok), "{r:?}");
-                    saw_after_ok = true;
-                }
-                NodeFrame::Event(ef) => {
-                    if let AgentEvent::TurnEnded {
-                        stop_reason: StopReason::EndTurn,
-                        ..
-                    } = ef.event
-                    {
-                        assert_eq!(ef.fence.run, RunId("run-after".into()));
-                        saw_after_ended = true;
-                    }
-                }
-                NodeFrame::Heartbeat(hb) => {
-                    hub.send(&HubToNode::HeartbeatAck {
-                        ts: hb.ts,
-                        epoch: 1,
-                    })
-                    .await;
-                }
-                other => panic!("unexpected frame after unfence: {other:?}"),
-            }
-        }
-
-        // Now send HeartbeatAck with epoch=2 -> EpochRevoked -> node emits StaleReport & cleans up lane! (C & U)
-        loop {
-            if let NodeFrame::Heartbeat(hb) = hub.recv().await {
+                // Node MUST send Heartbeat first (NOT leak buffered Fenced event before ack!).
+                let first_hb = match hub.recv().await {
+                    NodeFrame::Heartbeat(hb) => hb,
+                    other => panic!("expected immediate Heartbeat in AwaitingEpoch, got {other:?}"),
+                };
+                // Acknowledge epoch=1 -> unfences lane & flushes buffered TurnEnded { Fenced }!
                 hub.send(&HubToNode::HeartbeatAck {
-                    ts: hb.ts,
-                    epoch: 2,
+                    ts: first_hb.ts,
+                    epoch: 1,
                 })
                 .await;
-                break;
-            }
-        }
 
-        let mut saw_stale = false;
-        while !saw_stale {
-            match hub.recv().await {
-                NodeFrame::StaleReport(sr) => {
-                    assert_eq!(sr.epoch, 1);
-                    assert_eq!(sr.turns.len(), 1);
-                    assert_eq!(sr.turns[0].run, RunId("run-after".into()));
-                    saw_stale = true;
+                let mut saw_fenced = false;
+                while !saw_fenced {
+                    match hub.recv().await {
+                        NodeFrame::Event(ef) => {
+                            if let AgentEvent::TurnEnded {
+                                stop_reason: StopReason::Fenced,
+                                ..
+                            } = ef.event
+                            {
+                                assert_eq!(ef.fence.run, RunId("run-long".into()));
+                                saw_fenced = true;
+                            }
+                        }
+                        NodeFrame::Heartbeat(hb) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        other => panic!("unexpected frame waiting for Fenced: {other:?}"),
+                    }
                 }
-                NodeFrame::Heartbeat(_) => {}
-                other => panic!("unexpected frame waiting for StaleReport: {other:?}"),
-            }
-        }
-    });
 
-    let mut link2 = RelayLink::connect(&url2, cid2, hub_kp.public_key())
-        .await
-        .unwrap();
-    let w2 = link2
-        .authenticate(runtime.build_hello(false).await, device_id, &identity)
-        .await
-        .unwrap();
-    let (sd2_tx, sd2_rx) = oneshot::channel();
-    let node2_task = tokio::spawn(async move {
-        let _ = runtime.run_loop(&mut link2, w2, sd2_rx).await;
-        runtime.shutdown_all().await;
-        link2.close().await;
-    });
+                // D: After LeaseRenewed unfenced the lane, a new Prompt on the same lane must SUCCEED!
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-after-unfence".into(),
+                    cmd: NodeCmd::Prompt {
+                        fence: Fence {
+                            lane: LaneId("console:main".into()),
+                            run: RunId("run-after".into()),
+                            attempt: 1,
+                            epoch: Some(1),
+                        },
+                        input: TurnInput {
+                            text: "continue after unfence".into(),
+                            attachments: vec![],
+                            inputs: vec![],
+                        },
+                        interject: false,
+                        bridge: Some(BridgeGrant {
+                            token: SecretToken("ut1.lease2.secret".into()),
+                            expires_at: 9_999_999_999_000,
+                        }),
+                    },
+                }))
+                .await;
 
-    tokio::time::timeout(Duration::from_secs(15), hub2_task)
-        .await
-        .expect("hub2 task timed out")
-        .unwrap();
-    let _ = sd2_tx.send(());
-    let _ = node2_task.await;
+                let mut saw_after_ok = false;
+                let mut saw_after_ended = false;
+                while !(saw_after_ok && saw_after_ended) {
+                    match hub.recv().await {
+                        NodeFrame::Result(r) if r.id == "cmd-after-unfence" => {
+                            assert!(matches!(r.outcome, CommandOutcome::Ok), "{r:?}");
+                            saw_after_ok = true;
+                        }
+                        NodeFrame::Event(ef) => {
+                            if let AgentEvent::TurnEnded {
+                                stop_reason: StopReason::EndTurn,
+                                ..
+                            } = ef.event
+                            {
+                                assert_eq!(ef.fence.run, RunId("run-after".into()));
+                                saw_after_ended = true;
+                            }
+                        }
+                        NodeFrame::Heartbeat(hb) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        other => panic!("unexpected frame after unfence: {other:?}"),
+                    }
+                }
+
+                // Now send HeartbeatAck with epoch=2 -> EpochRevoked -> node emits StaleReport & cleans up lane! (C & U)
+                loop {
+                    if let NodeFrame::Heartbeat(hb) = hub.recv().await {
+                        hub.send(&HubToNode::HeartbeatAck {
+                            ts: hb.ts,
+                            epoch: 2,
+                        })
+                        .await;
+                        break;
+                    }
+                }
+
+                let mut saw_stale = false;
+                while !saw_stale {
+                    match hub.recv().await {
+                        NodeFrame::StaleReport(sr) => {
+                            assert_eq!(sr.epoch, 1);
+                            assert_eq!(sr.turns.len(), 1);
+                            assert_eq!(sr.turns[0].run, RunId("run-after".into()));
+                            saw_stale = true;
+                        }
+                        NodeFrame::Heartbeat(_) => {}
+                        other => panic!("unexpected frame waiting for StaleReport: {other:?}"),
+                    }
+                }
+            });
+
+            let mut link2 = RelayLink::connect(&url2, cid2, hub_kp.public_key())
+                .await
+                .unwrap();
+            let w2 = link2
+                .authenticate(runtime.build_hello(false).await, device_id, &identity)
+                .await
+                .unwrap();
+            let (sd2_tx, sd2_rx) = oneshot::channel();
+            let node2_task = tokio::spawn(async move {
+                let _ = runtime.run_loop(&mut link2, w2, sd2_rx).await;
+                runtime.shutdown_all().await;
+                link2.close().await;
+            });
+
+            tokio::time::timeout(Duration::from_secs(15), hub2_task)
+                .await
+                .expect("hub2 task timed out")
+                .unwrap();
+            let _ = sd2_tx.send(());
+            let _ = node2_task.await;
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
+    common::run_bounded("daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel", async move {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("home");
     let cache = tmp.path().join("cache");
@@ -1292,6 +1346,7 @@ async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
                 injection: Injection {
                     system: "sys".into(),
                     resume_context: None,
+                    progress: None,
                 },
                 bridge: BridgeGrant {
                     token: SecretToken("ut1.steer1.secret".into()),
@@ -1546,6 +1601,7 @@ async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
         supervisor: SupervisorConfig::default(),
         rollover: RolloverConfig::default(),
         run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+        run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
         probe_on_connect: false,
     });
 
@@ -1569,111 +1625,123 @@ async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
         .unwrap();
     let _ = shutdown_tx.send(());
     let _ = node_task.await;
+}).await;
 }
 
 #[tokio::test]
 async fn wrong_hub_refusal_fails_explicitly_and_blob_streams_over_1mib_g3() {
-    let tmp = TempDir::new().unwrap();
-    let (relay_addr, _relay_stop) = start_loopback_relay().await;
-    let hub_kp = StaticKeypair::generate().unwrap();
+    common::run_bounded(
+        "wrong_hub_refusal_fails_explicitly_and_blob_streams_over_1mib_g3",
+        async move {
+            let tmp = TempDir::new().unwrap();
+            let (relay_addr, _relay_stop) = start_loopback_relay().await;
+            let hub_kp = StaticKeypair::generate().unwrap();
 
-    // 1. G5 WrongHub refusal must return LinkError::Refused cleanly.
-    let cid1 = ChannelId::random().unwrap();
-    let url1 = format!("ws://{relay_addr}/v1/channel/{cid1}");
-    let hub_kp1 = hub_kp.clone();
-    let url1_c = url1.clone();
-    let h1 = tokio::spawn(async move {
-        let mut hub = FakeHubConn::accept(&url1_c, cid1, &hub_kp1).await;
-        let _ = hub.recv().await;
-        hub.send(&HubToNode::Refused(HandshakeRefusal {
-            reason: RefusalReason::WrongHub {
-                hub_id: HubId("hub_other".into()),
-            },
-            message: "expected hub_a, connected to hub_other".into(),
-        }))
-        .await;
-    });
+            // 1. G5 WrongHub refusal must return LinkError::Refused cleanly.
+            let cid1 = ChannelId::random().unwrap();
+            let url1 = format!("ws://{relay_addr}/v1/channel/{cid1}");
+            let hub_kp1 = hub_kp.clone();
+            let url1_c = url1.clone();
+            let h1 = tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&url1_c, cid1, &hub_kp1).await;
+                let _ = hub.recv().await;
+                hub.send(&HubToNode::Refused(HandshakeRefusal {
+                    reason: RefusalReason::WrongHub {
+                        hub_id: HubId("hub_other".into()),
+                    },
+                    message: "expected hub_a, connected to hub_other".into(),
+                }))
+                .await;
+            });
 
-    let id = NodeIdentity::generate().unwrap();
-    let rt = NodeRuntime::new(NodeConfig {
-        platform: "linux".into(),
-        home_dir: tmp.path().to_path_buf(),
-        cache_dir: tmp.path().to_path_buf(),
-        node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
-        expect_hub: Some(HubId("hub_a".into())),
-        headless: true,
-        agents: HashMap::new(),
-        supervisor: SupervisorConfig::default(),
-        rollover: RolloverConfig::default(),
-        run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
-        probe_on_connect: false,
-    });
-    let mut link1 = RelayLink::connect(&url1, cid1, hub_kp.public_key())
-        .await
-        .unwrap();
-    let err = link1
-        .authenticate(rt.build_hello(false).await, DeviceId("dev-1".into()), &id)
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        LinkError::Refused(HandshakeRefusal {
-            reason: RefusalReason::WrongHub { .. },
-            ..
-        })
-    ));
-    h1.await.unwrap();
+            let id = NodeIdentity::generate().unwrap();
+            let rt = NodeRuntime::new(NodeConfig {
+                platform: "linux".into(),
+                home_dir: tmp.path().to_path_buf(),
+                cache_dir: tmp.path().to_path_buf(),
+                node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
+                expect_hub: Some(HubId("hub_a".into())),
+                headless: true,
+                agents: HashMap::new(),
+                supervisor: SupervisorConfig::default(),
+                rollover: RolloverConfig::default(),
+                run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+                run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
+                probe_on_connect: false,
+            });
+            let mut link1 = RelayLink::connect(&url1, cid1, hub_kp.public_key())
+                .await
+                .unwrap();
+            let err = link1
+                .authenticate(rt.build_hello(false).await, DeviceId("dev-1".into()), &id)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                LinkError::Refused(HandshakeRefusal {
+                    reason: RefusalReason::WrongHub { .. },
+                    ..
+                })
+            ));
+            h1.await.unwrap();
 
-    // 2. G3 >1 MiB streaming BlobPut in 64 KiB chunks + incremental SHA-256 verification.
-    let big_file = tmp.path().join("big.bin");
-    let big_bytes: Vec<u8> = (0..(1024 * 1024 + 5000))
-        .map(|i| ((i * 31 + 7) % 256) as u8)
-        .collect();
-    std::fs::write(&big_file, &big_bytes).unwrap();
+            // 2. G3 >1 MiB streaming BlobPut in 64 KiB chunks + incremental SHA-256 verification.
+            let big_file = tmp.path().join("big.bin");
+            let big_bytes: Vec<u8> = (0..(1024 * 1024 + 5000))
+                .map(|i| ((i * 31 + 7) % 256) as u8)
+                .collect();
+            std::fs::write(&big_file, &big_bytes).unwrap();
 
-    let cid2 = ChannelId::random().unwrap();
-    let url2 = format!("ws://{relay_addr}/v1/channel/{cid2}");
-    let url2_c = url2.clone();
-    let expected_len = big_bytes.len();
-    let hub_kp2 = hub_kp.clone();
-    let h2 = tokio::spawn(async move {
-        let mut hub = FakeHubConn::accept(&url2_c, cid2, &hub_kp2).await;
-        let mut receiver: Option<BlobReceiver> = None;
-        let mut chunks = 0usize;
-        loop {
-            match hub.recv().await {
-                NodeFrame::BlobPut(chunk) => {
-                    chunks += 1;
-                    let rec = receiver
-                        .take()
-                        .unwrap_or_else(|| BlobReceiver::new(chunk.blob.clone()).unwrap());
-                    match rec.push(&chunk).unwrap() {
-                        Ok(tmp_file) => {
-                            let got = std::fs::read(tmp_file.path()).unwrap();
-                            assert_eq!(got.len(), expected_len);
-                            assert!(chunks >= 17, "expected >=17 64KiB chunks, got {chunks}");
-                            break;
+            let cid2 = ChannelId::random().unwrap();
+            let url2 = format!("ws://{relay_addr}/v1/channel/{cid2}");
+            let url2_c = url2.clone();
+            let expected_len = big_bytes.len();
+            let hub_kp2 = hub_kp.clone();
+            let h2 = tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&url2_c, cid2, &hub_kp2).await;
+                let mut receiver: Option<BlobReceiver> = None;
+                let mut chunks = 0usize;
+                loop {
+                    match hub.recv().await {
+                        NodeFrame::BlobPut(chunk) => {
+                            chunks += 1;
+                            let rec = receiver
+                                .take()
+                                .unwrap_or_else(|| BlobReceiver::new(chunk.blob.clone()).unwrap());
+                            match rec.push(&chunk).unwrap() {
+                                Ok(tmp_file) => {
+                                    let got = std::fs::read(tmp_file.path()).unwrap();
+                                    assert_eq!(got.len(), expected_len);
+                                    assert!(
+                                        chunks >= 17,
+                                        "expected >=17 64KiB chunks, got {chunks}"
+                                    );
+                                    break;
+                                }
+                                Err(next_rec) => receiver = Some(next_rec),
+                            }
                         }
-                        Err(next_rec) => receiver = Some(next_rec),
+                        other => panic!("expected BlobPut: {other:?}"),
                     }
                 }
-                other => panic!("expected BlobPut: {other:?}"),
-            }
-        }
-    });
+            });
 
-    let mut link2 = RelayLink::connect(&url2, cid2, hub_kp.public_key())
-        .await
-        .unwrap();
-    let (blob_ref, total) = link2.stream_blob_put(&big_file).await.unwrap();
-    assert!(blob_ref.0.starts_with("blob:"));
-    assert_eq!(total as usize, big_bytes.len());
-    h2.await.unwrap();
-    link2.close().await;
+            let mut link2 = RelayLink::connect(&url2, cid2, hub_kp.public_key())
+                .await
+                .unwrap();
+            let (blob_ref, total) = link2.stream_blob_put(&big_file).await.unwrap();
+            assert!(blob_ref.0.starts_with("blob:"));
+            assert_eq!(total as usize, big_bytes.len());
+            h2.await.unwrap();
+            link2.close().await;
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn hub_mcp_bridge_forwards_per_lane_rotates_and_clears_run_token() {
+    common::run_bounded("hub_mcp_bridge_forwards_per_lane_rotates_and_clears_run_token", async move {
     let (fwd_tx, mut fwd_rx) = tokio::sync::mpsc::unbounded_channel::<ForwardedMcpCall>();
     let bridge = HubMcpBridge::start(
         Path::new(env!("CARGO_BIN_EXE_ut-node")),
@@ -1788,4 +1856,2344 @@ async fn hub_mcp_bridge_forwards_per_lane_rotates_and_clears_run_token() {
         ]
     );
     bridge.stop();
+}).await;
+}
+
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+async fn wait_until_pid_dead(pid: u32, max_wait: Duration) -> bool {
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        if !pid_is_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    !pid_is_alive(pid)
+}
+
+fn seat_grant_agy(epoch: u64) -> SeatGrant {
+    SeatGrant {
+        epoch,
+        slot: AgentSlot::Primary,
+        agent: AgentSpec {
+            agent: AgentId("agy".into()),
+            model: None,
+        },
+        handoff: HandoffId(format!("ho-{epoch}")),
+    }
+}
+
+fn start_seat_session_cmd(
+    id: &str,
+    lane: &str,
+    run: &str,
+    epoch: u64,
+    repo: &str,
+    text: &str,
+) -> HubToNode {
+    HubToNode::Command(NodeCommand {
+        id: id.into(),
+        cmd: NodeCmd::StartSession(Box::new(StartSession {
+            fence: Fence {
+                lane: LaneId(lane.into()),
+                run: RunId(run.into()),
+                attempt: 1,
+                epoch: Some(epoch),
+            },
+            role: RoleName::Main,
+            agent: AgentSpec {
+                agent: AgentId("agy".into()),
+                model: None,
+            },
+            mode: SessionMode::Widest,
+            workdir: WorkdirSpec {
+                path: Some(repo.into()),
+                remote: None,
+                branch: None,
+                worktree: false,
+            },
+            resume: None,
+            injection: Injection {
+                system: "sys".into(),
+                resume_context: None,
+                progress: None,
+            },
+            bridge: BridgeGrant {
+                token: SecretToken(format!("ut1.{run}.secret")),
+                expires_at: 9_999_999_999_000,
+            },
+            input: TurnInput {
+                text: text.into(),
+                attachments: vec![],
+                inputs: vec![],
+            },
+            headless: false,
+        })),
+    })
+}
+
+/// Round-2 test 1: SeatRevoke during an active turn genuinely kills the agent OS process.
+#[cfg(unix)]
+#[tokio::test]
+async fn seat_revoke_during_active_turn_kills_agent_process() {
+    common::run_bounded(
+        "seat_revoke_during_active_turn_kills_agent_process",
+        async move {
+            let tmp = TempDir::new().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            init_git_repo(&repo);
+
+            let (relay_addr, _relay_stop) = start_loopback_relay().await;
+            let hub_kp = StaticKeypair::generate().unwrap();
+            let cid = ChannelId::random().unwrap();
+            let url = format!("ws://{relay_addr}/v1/channel/{cid}");
+            let identity = NodeIdentity::generate().unwrap();
+            let expected_pub = identity.public_key_b64();
+            let hub_id = HubId("hub_revoke_kill".into());
+            let device_id = DeviceId("dev_revoke_kill".into());
+
+            let mut agents = HashMap::new();
+            agents.insert(
+                AgentId("agy".into()),
+                fake(
+                    AgentKind::Agy,
+                    json!({ "turns": [[ {"chunk": "alive-now"}, {"sleep_ms": 30000} ]] }),
+                ),
+            );
+            let mut runtime = NodeRuntime::new(NodeConfig {
+                platform: "macos".into(),
+                home_dir: tmp.path().join("home"),
+                cache_dir: tmp.path().join("cache"),
+                node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
+                expect_hub: Some(hub_id.clone()),
+                headless: false,
+                agents,
+                supervisor: SupervisorConfig::default(),
+                rollover: RolloverConfig::default(),
+                run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+                run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
+                probe_on_connect: false,
+            });
+
+            let pid_lookup = runtime.lane_pid_lookup();
+
+            let hub_url = url.clone();
+            let hub_kp_c = hub_kp.clone();
+            let hub_id_c = hub_id.clone();
+            let dev_id_c = device_id.clone();
+            let repo_str = repo.display().to_string();
+            let hub_task = tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&hub_url, cid, &hub_kp_c).await;
+                handshake_welcome(
+                    &mut hub,
+                    &expected_pub,
+                    &hub_id_c,
+                    &dev_id_c,
+                    100,
+                    5_000,
+                    Some(seat_grant_agy(1)),
+                )
+                .await;
+
+                hub.send(&start_seat_session_cmd(
+                    "cmd-start",
+                    "console:main",
+                    "run-alive",
+                    1,
+                    &repo_str,
+                    "work",
+                ))
+                .await;
+
+                loop {
+                    match hub.recv().await {
+                        NodeFrame::Event(ef) => {
+                            if let AgentEvent::MessageChunk { text, .. } = ef.event
+                                && text.contains("alive-now")
+                            {
+                                break;
+                            }
+                        }
+                        NodeFrame::Heartbeat(hb) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        NodeFrame::Result(_) => {}
+                        other => panic!("unexpected: {other:?}"),
+                    }
+                }
+
+                // Capture real agent child PID while the turn is running.
+                let child_pid = pid_lookup(&LaneId("console:main".into()))
+                    .expect("active lane must have live child PID");
+                assert!(
+                    pid_is_alive(child_pid),
+                    "agent child {child_pid} must be alive"
+                );
+
+                // Send SeatRevoke while turn is still mid-flight.
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-revoke".into(),
+                    cmd: NodeCmd::SeatRevoke { epoch: 1 },
+                }))
+                .await;
+
+                let mut saw_ok = false;
+                let mut saw_stale = false;
+                while !(saw_ok && saw_stale) {
+                    match hub.recv().await {
+                        NodeFrame::Result(r) if r.id == "cmd-revoke" => {
+                            assert!(matches!(r.outcome, CommandOutcome::Ok));
+                            saw_ok = true;
+                        }
+                        NodeFrame::StaleReport(sr) => {
+                            assert_eq!(sr.epoch, 1);
+                            saw_stale = true;
+                        }
+                        NodeFrame::Heartbeat(_) => {}
+                        _ => {}
+                    }
+                }
+
+                assert!(
+                    wait_until_pid_dead(child_pid, Duration::from_secs(5)).await,
+                    "agent child PID {child_pid} must be terminated after SeatRevoke!"
+                );
+            });
+
+            let mut link = RelayLink::connect(&url, cid, hub_kp.public_key())
+                .await
+                .unwrap();
+            let welcome = link
+                .authenticate(runtime.build_hello(false).await, device_id, &identity)
+                .await
+                .unwrap();
+            let (sd_tx, sd_rx) = oneshot::channel();
+            let node_task = tokio::spawn(async move {
+                let _ = runtime.run_loop(&mut link, welcome, sd_rx).await;
+                runtime.shutdown_all().await;
+                link.close().await;
+            });
+
+            tokio::time::timeout(Duration::from_secs(15), hub_task)
+                .await
+                .expect("seat_revoke kill test timed out")
+                .unwrap();
+            let _ = sd_tx.send(());
+            let _ = node_task.await;
+        },
+    )
+    .await;
+}
+
+/// Round-2 test 2: Unbroken link with HeartbeatAck delayed past lease_ms fences the turn and
+/// then unfences cleanly when the late same-epoch HeartbeatAck arrives.
+#[tokio::test]
+async fn delayed_heartbeat_ack_beyond_lease_unfences_without_disconnect() {
+    common::run_bounded(
+        "delayed_heartbeat_ack_beyond_lease_unfences_without_disconnect",
+        async move {
+            let tmp = TempDir::new().unwrap();
+            let repo = tmp.path().join("repo");
+            std::fs::create_dir_all(&repo).unwrap();
+            init_git_repo(&repo);
+
+            let (relay_addr, _relay_stop) = start_loopback_relay().await;
+            let hub_kp = StaticKeypair::generate().unwrap();
+            let cid = ChannelId::random().unwrap();
+            let url = format!("ws://{relay_addr}/v1/channel/{cid}");
+            let identity = NodeIdentity::generate().unwrap();
+            let expected_pub = identity.public_key_b64();
+            let hub_id = HubId("hub_late_ack".into());
+            let device_id = DeviceId("dev_late_ack".into());
+
+            let mut agents = HashMap::new();
+            agents.insert(
+                AgentId("agy".into()),
+                fake(
+                    AgentKind::Agy,
+                    json!({
+                        "turns": [
+                            [ {"chunk": "started"}, {"sleep_ms": 10000} ],
+                            [ {"chunk": "post-late-ack-ok"} ]
+                        ]
+                    }),
+                ),
+            );
+            let mut runtime = NodeRuntime::new(NodeConfig {
+                platform: "macos".into(),
+                home_dir: tmp.path().join("home"),
+                cache_dir: tmp.path().join("cache"),
+                node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
+                expect_hub: Some(hub_id.clone()),
+                headless: false,
+                agents,
+                supervisor: SupervisorConfig::default(),
+                rollover: RolloverConfig::default(),
+                run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+                run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
+                probe_on_connect: false,
+            });
+
+            let hub_url = url.clone();
+            let hub_kp_c = hub_kp.clone();
+            let hub_id_c = hub_id.clone();
+            let dev_id_c = device_id.clone();
+            let repo_str = repo.display().to_string();
+            let hub_task = tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&hub_url, cid, &hub_kp_c).await;
+                handshake_welcome(
+                    &mut hub,
+                    &expected_pub,
+                    &hub_id_c,
+                    &dev_id_c,
+                    80,
+                    250,
+                    Some(seat_grant_agy(1)),
+                )
+                .await;
+
+                hub.send(&start_seat_session_cmd(
+                    "cmd-start",
+                    "console:main",
+                    "run-late",
+                    1,
+                    &repo_str,
+                    "work",
+                ))
+                .await;
+
+                // Wait until first chunk confirms turn is running, then STOP sending HeartbeatAck while
+                // keeping the WebSocket connection open!
+                loop {
+                    match hub.recv().await {
+                        NodeFrame::Event(ef) => {
+                            if let AgentEvent::MessageChunk { text, .. } = ef.event
+                                && text.contains("started")
+                            {
+                                break;
+                            }
+                        }
+                        NodeFrame::Heartbeat(hb) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        NodeFrame::Result(_) => {}
+                        other => panic!("unexpected: {other:?}"),
+                    }
+                }
+
+                // Withhold HeartbeatAck past lease_ms (250ms) on the SAME live connection.
+                let withhold_until = Instant::now() + Duration::from_millis(500);
+                let mut last_hb_ts = 0;
+                while Instant::now() < withhold_until {
+                    if let Ok(frame) =
+                        tokio::time::timeout(Duration::from_millis(120), hub.recv()).await
+                        && let NodeFrame::Heartbeat(hb) = frame
+                    {
+                        last_hb_ts = hb.ts;
+                    }
+                }
+
+                // Now send the late HeartbeatAck with SAME epoch=1 -> must flush buffered TurnEnded{Fenced} & unfence!
+                hub.send(&HubToNode::HeartbeatAck {
+                    ts: last_hb_ts,
+                    epoch: 1,
+                })
+                .await;
+
+                let mut saw_fenced = false;
+                while !saw_fenced {
+                    match hub.recv().await {
+                        NodeFrame::Event(ef) => {
+                            if let AgentEvent::TurnEnded {
+                                stop_reason: StopReason::Fenced,
+                                ..
+                            } = ef.event
+                            {
+                                assert_eq!(ef.fence.run, RunId("run-late".into()));
+                                saw_fenced = true;
+                            }
+                        }
+                        NodeFrame::Heartbeat(hb) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Verify a new Prompt succeeds immediately after late-ack unfencing.
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-p2".into(),
+                    cmd: NodeCmd::Prompt {
+                        fence: Fence {
+                            lane: LaneId("console:main".into()),
+                            run: RunId("run-after-late".into()),
+                            attempt: 1,
+                            epoch: Some(1),
+                        },
+                        input: TurnInput {
+                            text: "continue".into(),
+                            attachments: vec![],
+                            inputs: vec![],
+                        },
+                        interject: false,
+                        bridge: Some(BridgeGrant {
+                            token: SecretToken("ut1.late2.secret".into()),
+                            expires_at: 9_999_999_999_000,
+                        }),
+                    },
+                }))
+                .await;
+
+                let mut saw_end = false;
+                while !saw_end {
+                    match hub.recv().await {
+                        NodeFrame::Result(r) if r.id == "cmd-p2" => {
+                            assert!(matches!(r.outcome, CommandOutcome::Ok), "{r:?}");
+                        }
+                        NodeFrame::Event(ef) => {
+                            if let AgentEvent::TurnEnded {
+                                stop_reason: StopReason::EndTurn,
+                                ..
+                            } = ef.event
+                            {
+                                assert_eq!(ef.fence.run, RunId("run-after-late".into()));
+                                saw_end = true;
+                            }
+                        }
+                        NodeFrame::Heartbeat(hb) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+            });
+
+            let mut link = RelayLink::connect(&url, cid, hub_kp.public_key())
+                .await
+                .unwrap();
+            let welcome = link
+                .authenticate(runtime.build_hello(false).await, device_id, &identity)
+                .await
+                .unwrap();
+            let (sd_tx, sd_rx) = oneshot::channel();
+            let node_task = tokio::spawn(async move {
+                let _ = runtime.run_loop(&mut link, welcome, sd_rx).await;
+                runtime.shutdown_all().await;
+                link.close().await;
+            });
+
+            tokio::time::timeout(Duration::from_secs(15), hub_task)
+                .await
+                .expect("delayed ack test timed out")
+                .unwrap();
+            let _ = sd_tx.send(());
+            let _ = node_task.await;
+        },
+    )
+    .await;
+}
+
+/// Round-2 test 3: Reconnect with `Welcome.seat = Some(same_epoch)` flushes buffered events directly,
+/// and `Welcome.seat = Some(new_epoch)` revokes old epoch, discards stale events, and emits StaleReport.
+#[tokio::test]
+async fn reconnect_welcome_same_epoch_and_new_epoch_paths() {
+    common::run_bounded("reconnect_welcome_same_epoch_and_new_epoch_paths", async move {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+
+    let (relay_addr, _relay_stop) = start_loopback_relay().await;
+    let hub_kp = StaticKeypair::generate().unwrap();
+    let identity = NodeIdentity::generate().unwrap();
+    let expected_pub = identity.public_key_b64();
+    let hub_id = HubId("hub_reconn_paths".into());
+    let device_id = DeviceId("dev_reconn_paths".into());
+
+    let mut agents = HashMap::new();
+    agents.insert(
+        AgentId("agy".into()),
+        fake(
+            AgentKind::Agy,
+            json!({
+                "turns": [
+                    [ {"chunk": "turn-1"}, {"sleep_ms": 10000} ],
+                    [ {"chunk": "turn-2-ok"} ],
+                    [ {"chunk": "turn-3-new-epoch"} ]
+                ]
+            }),
+        ),
+    );
+    let mut runtime = NodeRuntime::new(NodeConfig {
+        platform: "macos".into(),
+        home_dir: tmp.path().join("home"),
+        cache_dir: tmp.path().join("cache"),
+        node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
+        expect_hub: Some(hub_id.clone()),
+        headless: false,
+        agents,
+        supervisor: SupervisorConfig::default(),
+        rollover: RolloverConfig::default(),
+        run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+        run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
+        probe_on_connect: false,
+    });
+
+    // Conn 1: start turn under epoch 1, then drop link so lease expires and buffers Fenced.
+    let cid1 = ChannelId::random().unwrap();
+    let url1 = format!("ws://{relay_addr}/v1/channel/{cid1}");
+    let repo_str = repo.display().to_string();
+    let h1 = {
+        let url1_c = url1.clone();
+        let kp = hub_kp.clone();
+        let pubk = expected_pub.clone();
+        let hid = hub_id.clone();
+        let did = device_id.clone();
+        let repo_s = repo_str.clone();
+        tokio::spawn(async move {
+            let mut hub = FakeHubConn::accept(&url1_c, cid1, &kp).await;
+            handshake_welcome(
+                &mut hub,
+                &pubk,
+                &hid,
+                &did,
+                80,
+                200,
+                Some(seat_grant_agy(1)),
+            )
+            .await;
+            hub.send(&start_seat_session_cmd(
+                "cmd-1",
+                "console:main",
+                "run-1",
+                1,
+                &repo_s,
+                "start",
+            ))
+            .await;
+            loop {
+                match hub.recv().await {
+                    NodeFrame::Event(ef) if matches!(ef.event, AgentEvent::MessageChunk { ref text, .. } if text.contains("turn-1")) =>
+                    {
+                        break;
+                    }
+                    NodeFrame::Heartbeat(hb) => {
+                        hub.send(&HubToNode::HeartbeatAck {
+                            ts: hb.ts,
+                            epoch: 1,
+                        })
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+            hub.close().await;
+        })
+    };
+    let mut link1 = RelayLink::connect(&url1, cid1, hub_kp.public_key())
+        .await
+        .unwrap();
+    let w1 = link1
+        .authenticate(
+            runtime.build_hello(false).await,
+            device_id.clone(),
+            &identity,
+        )
+        .await
+        .unwrap();
+    let (_sd1_tx, sd1_rx) = oneshot::channel();
+    assert!(runtime.run_loop(&mut link1, w1, sd1_rx).await.is_err());
+    h1.await.unwrap();
+
+    // Let lease expire offline so TurnEnded{Fenced} is buffered.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Conn 2: Welcome with `seat: Some(same_epoch = 1)` -> flushes TurnEnded{Fenced} immediately
+    // WITHOUT needing HeartbeatAck first, then completes turn-2, then drops!
+    let cid2 = ChannelId::random().unwrap();
+    let url2 = format!("ws://{relay_addr}/v1/channel/{cid2}");
+    let h2 = {
+        let url2_c = url2.clone();
+        let kp = hub_kp.clone();
+        let pubk = expected_pub.clone();
+        let hid = hub_id.clone();
+        let did = device_id.clone();
+        tokio::spawn(async move {
+            let mut hub = FakeHubConn::accept(&url2_c, cid2, &kp).await;
+            handshake_welcome(
+                &mut hub,
+                &pubk,
+                &hid,
+                &did,
+                500,
+                250,
+                Some(seat_grant_agy(1)),
+            )
+            .await;
+            // Expect buffered TurnEnded{Fenced} directly after Welcome (no HeartbeatAck sent!).
+            loop {
+                match hub.recv().await {
+                    NodeFrame::Event(ef) => {
+                        if let AgentEvent::TurnEnded {
+                            stop_reason: StopReason::Fenced,
+                            ..
+                        } = ef.event
+                        {
+                            assert_eq!(ef.fence.run, RunId("run-1".into()));
+                            break;
+                        }
+                    }
+                    NodeFrame::Heartbeat(_) => {}
+                    other => panic!(
+                        "expected flushed Fenced on Welcome(Some(same_epoch)), got {other:?}"
+                    ),
+                }
+            }
+            // Complete one turn under epoch=1 so StaleReport on Conn 3 has a completed turn.
+            hub.send(&HubToNode::Command(NodeCommand {
+                id: "cmd-2".into(),
+                cmd: NodeCmd::Prompt {
+                    fence: Fence {
+                        lane: LaneId("console:main".into()),
+                        run: RunId("run-2".into()),
+                        attempt: 1,
+                        epoch: Some(1),
+                    },
+                    input: TurnInput {
+                        text: "step 2".into(),
+                        attachments: vec![],
+                        inputs: vec![],
+                    },
+                    interject: false,
+                    bridge: Some(BridgeGrant {
+                        token: SecretToken("ut1.r2.secret".into()),
+                        expires_at: 9_999_999_999_000,
+                    }),
+                },
+            }))
+            .await;
+            loop {
+                match hub.recv().await {
+                    NodeFrame::Event(ef)
+                        if matches!(
+                            ef.event,
+                            AgentEvent::TurnEnded {
+                                stop_reason: StopReason::EndTurn,
+                                ..
+                            }
+                        ) =>
+                    {
+                        break;
+                    }
+                    NodeFrame::Heartbeat(hb) => {
+                        hub.send(&HubToNode::HeartbeatAck {
+                            ts: hb.ts,
+                            epoch: 1,
+                        })
+                        .await;
+                    }
+                    NodeFrame::Result(_) => {}
+                    _ => {}
+                }
+            }
+            hub.close().await;
+        })
+    };
+    let mut link2 = RelayLink::connect(&url2, cid2, hub_kp.public_key())
+        .await
+        .unwrap();
+    let w2 = link2
+        .authenticate(
+            runtime.build_hello(false).await,
+            device_id.clone(),
+            &identity,
+        )
+        .await
+        .unwrap();
+    let (_sd2_tx, sd2_rx) = oneshot::channel();
+    assert!(runtime.run_loop(&mut link2, w2, sd2_rx).await.is_err());
+    h2.await.unwrap();
+
+    // Conn 3: Welcome with `seat: Some(new_epoch = 2)` -> immediately revokes epoch 1, emits
+    // StaleReport (no stale epoch 1 events), and accepts a new epoch 2 StartSession!
+    let cid3 = ChannelId::random().unwrap();
+    let url3 = format!("ws://{relay_addr}/v1/channel/{cid3}");
+    let h3 = {
+        let url3_c = url3.clone();
+        let kp = hub_kp.clone();
+        let pubk = expected_pub.clone();
+        let hid = hub_id.clone();
+        let did = device_id.clone();
+        let repo_s = repo_str.clone();
+        tokio::spawn(async move {
+            let mut hub = FakeHubConn::accept(&url3_c, cid3, &kp).await;
+            handshake_welcome(
+                &mut hub,
+                &pubk,
+                &hid,
+                &did,
+                200,
+                5_000,
+                Some(seat_grant_agy(2)),
+            )
+            .await;
+            loop {
+                match hub.recv().await {
+                    NodeFrame::StaleReport(sr) => {
+                        assert_eq!(sr.epoch, 1);
+                        assert!(sr.turns.iter().any(|t| t.run == RunId("run-2".into())));
+                        break;
+                    }
+                    NodeFrame::Event(ef) => {
+                        assert_ne!(
+                            ef.fence.epoch,
+                            Some(1),
+                            "stale epoch=1 event must never be sent after Welcome(Some(epoch=2))!"
+                        );
+                    }
+                    NodeFrame::Heartbeat(_) => {}
+                    other => panic!("unexpected frame on Welcome(Some(new_epoch)): {other:?}"),
+                }
+            }
+            // Start a turn under new epoch 2.
+            hub.send(&start_seat_session_cmd(
+                "cmd-3",
+                "console:main",
+                "run-3",
+                2,
+                &repo_s,
+                "new epoch work",
+            ))
+            .await;
+            loop {
+                match hub.recv().await {
+                    NodeFrame::Event(ef)
+                        if matches!(
+                            ef.event,
+                            AgentEvent::TurnEnded {
+                                stop_reason: StopReason::EndTurn,
+                                ..
+                            }
+                        ) =>
+                    {
+                        assert_eq!(ef.fence.epoch, Some(2));
+                        break;
+                    }
+                    NodeFrame::Heartbeat(hb) => {
+                        hub.send(&HubToNode::HeartbeatAck {
+                            ts: hb.ts,
+                            epoch: 2,
+                        })
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        })
+    };
+    let mut link3 = RelayLink::connect(&url3, cid3, hub_kp.public_key())
+        .await
+        .unwrap();
+    let w3 = link3
+        .authenticate(runtime.build_hello(false).await, device_id, &identity)
+        .await
+        .unwrap();
+    let (sd3_tx, sd3_rx) = oneshot::channel();
+    let n3 = tokio::spawn(async move {
+        let _ = runtime.run_loop(&mut link3, w3, sd3_rx).await;
+        runtime.shutdown_all().await;
+        link3.close().await;
+    });
+
+    tokio::time::timeout(Duration::from_secs(15), h3)
+        .await
+        .expect("reconnect paths test timed out")
+        .unwrap();
+    let _ = sd3_tx.send(());
+    let _ = n3.await;
+}).await;
+}
+
+/// Round-2 test 4: Daemon-level supervisor retries:
+/// - Cancel during retry backoff ends turn promptly with `StopReason::Cancelled`
+/// - Disconnect + lease expiry during retry backoff buffers `StopReason::Fenced`
+/// - After supervisor reconnect swaps the Lane (crash + respawn), Cancel & interject hit the NEW handle!
+#[tokio::test]
+async fn daemon_supervisor_backoff_cancel_fence_and_lane_swap_handles() {
+    common::run_bounded("daemon_supervisor_backoff_cancel_fence_and_lane_swap_handles", async move {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    let repo_str = repo.display().to_string();
+
+    let (relay_addr, _relay_stop) = start_loopback_relay().await;
+    let hub_kp = StaticKeypair::generate().unwrap();
+    let identity = NodeIdentity::generate().unwrap();
+    let expected_pub = identity.public_key_b64();
+    let hub_id = HubId("hub_sup_01".into());
+    let device_id = DeviceId("dev_sup_01".into());
+
+    // Part A: Cancel in retry backoff + Fence in retry backoff (long 10s backoff so we deterministically hit the backoff sleep!).
+    {
+        let mut agents = HashMap::new();
+        agents.insert(
+            AgentId("agy".into()),
+            fake(
+                AgentKind::Agy,
+                json!({ "turns": [[ {"error": {"code": -32603, "message": "MODEL_CAPACITY_EXHAUSTED"}} ]] }),
+            ),
+        );
+        let sup_cfg = SupervisorConfig {
+            initial_backoff: Duration::from_secs(10),
+            max_backoff: Duration::from_secs(10),
+            ..SupervisorConfig::default()
+        };
+        let mut runtime = NodeRuntime::new(NodeConfig {
+            platform: "macos".into(),
+            home_dir: tmp.path().join("home-a"),
+            cache_dir: tmp.path().join("cache-a"),
+            node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
+            expect_hub: Some(hub_id.clone()),
+            headless: false,
+            agents,
+            supervisor: sup_cfg,
+            rollover: RolloverConfig::default(),
+            run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+            run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
+            probe_on_connect: false,
+        });
+
+        let cid1 = ChannelId::random().unwrap();
+        let url1 = format!("ws://{relay_addr}/v1/channel/{cid1}");
+        let h1 = {
+            let url_c = url1.clone();
+            let kp = hub_kp.clone();
+            let pubk = expected_pub.clone();
+            let hid = hub_id.clone();
+            let did = device_id.clone();
+            let repo_s = repo_str.clone();
+            tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&url_c, cid1, &kp).await;
+                handshake_welcome(
+                    &mut hub,
+                    &pubk,
+                    &hid,
+                    &did,
+                    80,
+                    250,
+                    Some(seat_grant_agy(1)),
+                )
+                .await;
+
+                // 1) Start turn -> hits NoCapacity -> enters 10s backoff -> Cancel cancels immediately!
+                hub.send(&start_seat_session_cmd(
+                    "cmd-sup-1",
+                    "console:main",
+                    "run-backoff-cancel",
+                    1,
+                    &repo_s,
+                    "go",
+                ))
+                .await;
+                // Wait for the Error event signaling supervisor entered backoff.
+                loop {
+                    match hub.recv().await {
+                        NodeFrame::Event(ef) if matches!(ef.event, AgentEvent::Error { .. }) => {
+                            break;
+                        }
+                        NodeFrame::Heartbeat(hb) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+                let cancel_at = Instant::now();
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-cancel-backoff".into(),
+                    cmd: NodeCmd::Cancel {
+                        fence: Fence {
+                            lane: LaneId("console:main".into()),
+                            run: RunId("run-backoff-cancel".into()),
+                            attempt: 1,
+                            epoch: Some(1),
+                        },
+                    },
+                }))
+                .await;
+                loop {
+                    match hub.recv().await {
+                        NodeFrame::Event(ef)
+                            if matches!(
+                                ef.event,
+                                AgentEvent::TurnEnded {
+                                    stop_reason: StopReason::Cancelled,
+                                    ..
+                                }
+                            ) =>
+                        {
+                            assert!(
+                                cancel_at.elapsed() < Duration::from_secs(2),
+                                "cancel during 10s backoff must resolve promptly"
+                            );
+                            break;
+                        }
+                        NodeFrame::Heartbeat(hb) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // 2) Start another turn -> enters 10s backoff -> drop connection -> lease expires -> Fenced buffered!
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-sup-2".into(),
+                    cmd: NodeCmd::Prompt {
+                        fence: Fence {
+                            lane: LaneId("console:main".into()),
+                            run: RunId("run-backoff-fence".into()),
+                            attempt: 1,
+                            epoch: Some(1),
+                        },
+                        input: TurnInput {
+                            text: "go2".into(),
+                            attachments: vec![],
+                            inputs: vec![],
+                        },
+                        interject: false,
+                        bridge: Some(BridgeGrant {
+                            token: SecretToken("ut1.sup2.secret".into()),
+                            expires_at: 9_999_999_999_000,
+                        }),
+                    },
+                }))
+                .await;
+                loop {
+                    match hub.recv().await {
+                        NodeFrame::Event(ef) if matches!(ef.event, AgentEvent::Error { .. }) => {
+                            break;
+                        }
+                        NodeFrame::Heartbeat(hb) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+                hub.close().await;
+            })
+        };
+        let mut link1 = RelayLink::connect(&url1, cid1, hub_kp.public_key())
+            .await
+            .unwrap();
+        let w1 = link1
+            .authenticate(
+                runtime.build_hello(false).await,
+                device_id.clone(),
+                &identity,
+            )
+            .await
+            .unwrap();
+        let (_sd1_tx, sd1_rx) = oneshot::channel();
+        assert!(runtime.run_loop(&mut link1, w1, sd1_rx).await.is_err());
+        h1.await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(450)).await;
+
+        // Reconnect with same epoch and verify Fenced from backoff was buffered and delivered!
+        let cid2 = ChannelId::random().unwrap();
+        let url2 = format!("ws://{relay_addr}/v1/channel/{cid2}");
+        let h2 = {
+            let url_c = url2.clone();
+            let kp = hub_kp.clone();
+            let pubk = expected_pub.clone();
+            let hid = hub_id.clone();
+            let did = device_id.clone();
+            tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&url_c, cid2, &kp).await;
+                handshake_welcome(
+                    &mut hub,
+                    &pubk,
+                    &hid,
+                    &did,
+                    200,
+                    5_000,
+                    Some(seat_grant_agy(1)),
+                )
+                .await;
+                loop {
+                    match hub.recv().await {
+                        NodeFrame::Event(ef)
+                            if matches!(
+                                ef.event,
+                                AgentEvent::TurnEnded {
+                                    stop_reason: StopReason::Fenced,
+                                    ..
+                                }
+                            ) =>
+                        {
+                            assert_eq!(ef.fence.run, RunId("run-backoff-fence".into()));
+                            break;
+                        }
+                        NodeFrame::Heartbeat(_) => {}
+                        _ => {}
+                    }
+                }
+            })
+        };
+        let mut link2 = RelayLink::connect(&url2, cid2, hub_kp.public_key())
+            .await
+            .unwrap();
+        let w2 = link2
+            .authenticate(
+                runtime.build_hello(false).await,
+                device_id.clone(),
+                &identity,
+            )
+            .await
+            .unwrap();
+        let (sd2_tx, sd2_rx) = oneshot::channel();
+        let n2 = tokio::spawn(async move {
+            let _ = runtime.run_loop(&mut link2, w2, sd2_rx).await;
+            runtime.shutdown_all().await;
+            link2.close().await;
+        });
+        tokio::time::timeout(Duration::from_secs(10), h2)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = sd2_tx.send(());
+        let _ = n2.await;
+    }
+
+    // Part B: Crash-and-respawn swaps Lane inside supervisor -> interject & cancel hit the NEW handle!
+    {
+        // Use a tiny shell script that runs crash-on-1st-start, then slow-steerable-on-2nd-start.
+        let marker = tmp.path().join("crashed-once.flag");
+        let wrapper = tmp.path().join("swap-agent.sh");
+        let fake_bin = env!("CARGO_BIN_EXE_fake-acp");
+        let script1 = json!({ "turns": [[ {"chunk": "before-crash"}, {"exit": 1} ]] }).to_string();
+        let script2 = json!({
+            "steer_supersedes": true,
+            "session_id_seq": true,
+            "turns": [
+                [ {"chunk": "respawned-ready"}, {"sleep_ms": 5000}, {"chunk": "done"} ]
+            ]
+        })
+        .to_string();
+        let s1_path = tmp.path().join("s1.json");
+        let s2_path = tmp.path().join("s2.json");
+        std::fs::write(&s1_path, script1).unwrap();
+        std::fs::write(&s2_path, script2).unwrap();
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nif [ ! -f '{}' ]; then\n  touch '{}'\n  exec '{}' '{}'\nelse\n  exec '{}' '{}'\nfi\n",
+                marker.display(),
+                marker.display(),
+                fake_bin,
+                s1_path.display(),
+                fake_bin,
+                s2_path.display(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut agents = HashMap::new();
+        let mut p = AgentPatch::generic(wrapper, vec![]);
+        p.kind = AgentKind::Agy;
+        agents.insert(AgentId("agy".into()), p);
+
+        let sup_cfg = SupervisorConfig {
+            initial_backoff: Duration::from_millis(50),
+            max_backoff: Duration::from_millis(100),
+            ..SupervisorConfig::default()
+        };
+        let mut runtime = NodeRuntime::new(NodeConfig {
+            platform: "macos".into(),
+            home_dir: tmp.path().join("home-b"),
+            cache_dir: tmp.path().join("cache-b"),
+            node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
+            expect_hub: Some(hub_id.clone()),
+            headless: false,
+            agents,
+            supervisor: sup_cfg,
+            rollover: RolloverConfig::default(),
+            run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+            run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
+            probe_on_connect: false,
+        });
+
+        let cid = ChannelId::random().unwrap();
+        let url = format!("ws://{relay_addr}/v1/channel/{cid}");
+        let hub_task = {
+            let url_c = url.clone();
+            let kp = hub_kp.clone();
+            let pubk = expected_pub.clone();
+            let hid = hub_id.clone();
+            let did = device_id.clone();
+            let repo_s = repo_str.clone();
+            tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&url_c, cid, &kp).await;
+                handshake_welcome(
+                    &mut hub,
+                    &pubk,
+                    &hid,
+                    &did,
+                    100,
+                    5_000,
+                    Some(seat_grant_agy(1)),
+                )
+                .await;
+
+                hub.send(&start_seat_session_cmd(
+                    "cmd-swap",
+                    "console:main",
+                    "run-swap",
+                    1,
+                    &repo_s,
+                    "start",
+                ))
+                .await;
+
+                // Wait until 2nd SessionStarted + "respawned-ready" proves the lane was swapped!
+                let mut started_count = 0usize;
+                let mut saw_respawned = false;
+                while !(started_count >= 2 && saw_respawned) {
+                    match hub.recv().await {
+                        NodeFrame::Event(ef) => match ef.event {
+                            AgentEvent::SessionStarted { .. } => started_count += 1,
+                            AgentEvent::MessageChunk { text, .. }
+                                if text.contains("respawned-ready") =>
+                            {
+                                saw_respawned = true;
+                            }
+                            _ => {}
+                        },
+                        NodeFrame::Heartbeat(hb) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Interject MUST reach the NEW swapped LaneHandle!
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-steer-new".into(),
+                    cmd: NodeCmd::Prompt {
+                        fence: Fence {
+                            lane: LaneId("console:main".into()),
+                            run: RunId("run-swap".into()),
+                            attempt: 1,
+                            epoch: Some(1),
+                        },
+                        input: TurnInput {
+                            text: "HIT_NEW_HANDLE".into(),
+                            attachments: vec![],
+                            inputs: vec![InputId("in-new".into())],
+                        },
+                        interject: true,
+                        bridge: None,
+                    },
+                }))
+                .await;
+                loop {
+                    match hub.recv().await {
+                        NodeFrame::Event(ef) => {
+                            if let AgentEvent::InterjectResult { applied, .. } = ef.event {
+                                assert!(applied, "interject must apply to the NEW swapped handle");
+                                break;
+                            }
+                        }
+                        NodeFrame::Heartbeat(hb) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Cancel MUST ALSO reach the NEW swapped LaneHandle!
+                let cancel_at = Instant::now();
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-cancel-new".into(),
+                    cmd: NodeCmd::Cancel {
+                        fence: Fence {
+                            lane: LaneId("console:main".into()),
+                            run: RunId("run-swap".into()),
+                            attempt: 1,
+                            epoch: Some(1),
+                        },
+                    },
+                }))
+                .await;
+                loop {
+                    match hub.recv().await {
+                        NodeFrame::Event(ef)
+                            if matches!(
+                                ef.event,
+                                AgentEvent::TurnEnded {
+                                    stop_reason: StopReason::Cancelled,
+                                    ..
+                                }
+                            ) =>
+                        {
+                            assert!(cancel_at.elapsed() < Duration::from_secs(2));
+                            break;
+                        }
+                        NodeFrame::Heartbeat(hb) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+        };
+        let mut link = RelayLink::connect(&url, cid, hub_kp.public_key())
+            .await
+            .unwrap();
+        let w = link
+            .authenticate(runtime.build_hello(false).await, device_id, &identity)
+            .await
+            .unwrap();
+        let (sd_tx, sd_rx) = oneshot::channel();
+        let node_task = tokio::spawn(async move {
+            let _ = runtime.run_loop(&mut link, w, sd_rx).await;
+            runtime.shutdown_all().await;
+            link.close().await;
+        });
+        tokio::time::timeout(Duration::from_secs(15), hub_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = sd_tx.send(());
+        let _ = node_task.await;
+    }
+}).await;
+}
+
+/// Round-2 test 5:
+/// - Must-fix 1: `SeatGrant` immediately followed by `StartSession` preserves order;
+///   `Cancel` / `SeatRevoke` during the `session/new` startup window aborts startup cleanly.
+/// - Must-fix 2: Disconnecting mid-flush on `HeartbeatAck` does NOT panic on reconnect and
+///   preserves unsent buffered events!
+#[tokio::test]
+async fn startup_window_cancel_revoke_ordering_and_flush_mid_disconnect() {
+    common::run_bounded("startup_window_cancel_revoke_ordering_and_flush_mid_disconnect", async move {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    let repo_str = repo.display().to_string();
+
+    let (relay_addr, _relay_stop) = start_loopback_relay().await;
+    let hub_kp = StaticKeypair::generate().unwrap();
+    let identity = NodeIdentity::generate().unwrap();
+    let expected_pub = identity.public_key_b64();
+    let hub_id = HubId("hub_m1_m2".into());
+    let device_id = DeviceId("dev_m1_m2".into());
+
+    // Part A (Must-fix 1): slow `session/new` (1500ms) interrupted by Cancel and SeatRevoke,
+    // plus burst `SeatGrant` -> `StartSession` ordering.
+    {
+        let mut agents = HashMap::new();
+        agents.insert(
+            AgentId("agy".into()),
+            fake(
+                AgentKind::Agy,
+                json!({
+                    "new_session_delay_ms": 1500,
+                    "turns": [[ {"chunk": "SHOULD_NOT_RUN_WHEN_ABORTED"} ]]
+                }),
+            ),
+        );
+        let mut runtime = NodeRuntime::new(NodeConfig {
+            platform: "macos".into(),
+            home_dir: tmp.path().join("home-m1"),
+            cache_dir: tmp.path().join("cache-m1"),
+            node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
+            expect_hub: Some(hub_id.clone()),
+            headless: false,
+            agents,
+            supervisor: SupervisorConfig::default(),
+            rollover: RolloverConfig::default(),
+            run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+            run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
+            probe_on_connect: false,
+        });
+
+        let cid = ChannelId::random().unwrap();
+        let url = format!("ws://{relay_addr}/v1/channel/{cid}");
+        let hub_task = {
+            let url_c = url.clone();
+            let kp = hub_kp.clone();
+            let pubk = expected_pub.clone();
+            let hid = hub_id.clone();
+            let did = device_id.clone();
+            let repo_s = repo_str.clone();
+            tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&url_c, cid, &kp).await;
+                // Welcome with NO initial seat; SeatGrant will arrive in a burst with StartSession!
+                handshake_welcome(&mut hub, &pubk, &hid, &did, 100, 5_000, None).await;
+
+                // 1) Burst: SeatGrant(epoch=1) + StartSession(epoch=1) + immediate Cancel during session/new!
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-grant-1".into(),
+                    cmd: NodeCmd::SeatGrant(seat_grant_agy(1)),
+                }))
+                .await;
+                hub.send(&start_seat_session_cmd(
+                    "cmd-start-cancel-win",
+                    "console:main",
+                    "run-cancel-win",
+                    1,
+                    &repo_s,
+                    "slow start",
+                ))
+                .await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-cancel-win".into(),
+                    cmd: NodeCmd::Cancel {
+                        fence: Fence {
+                            lane: LaneId("console:main".into()),
+                            run: RunId("run-cancel-win".into()),
+                            attempt: 1,
+                            epoch: Some(1),
+                        },
+                    },
+                }))
+                .await;
+
+                let mut saw_grant = false;
+                let mut saw_start_rejected = false;
+                let mut saw_cancel_ok = false;
+                while !(saw_grant && saw_start_rejected && saw_cancel_ok) {
+                    match hub.recv().await {
+                        NodeFrame::Result(r) if r.id == "cmd-grant-1" => {
+                            assert!(matches!(r.outcome, CommandOutcome::Ok));
+                            saw_grant = true;
+                        }
+                        NodeFrame::Result(r) if r.id == "cmd-start-cancel-win" => {
+                            assert!(
+                                matches!(r.outcome, CommandOutcome::Rejected { .. }),
+                                "StartSession cancelled during startup window must be Rejected: {r:?}"
+                            );
+                            saw_start_rejected = true;
+                        }
+                        NodeFrame::Result(r) if r.id == "cmd-cancel-win" => {
+                            assert!(matches!(r.outcome, CommandOutcome::Ok));
+                            saw_cancel_ok = true;
+                        }
+                        NodeFrame::Event(ef) => {
+                            panic!("aborted StartSession must NOT emit any turn events: {ef:?}");
+                        }
+                        NodeFrame::Heartbeat(hb) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // 2) StartSession(epoch=1) followed immediately by SeatRevoke(epoch=1) during session/new!
+                hub.send(&start_seat_session_cmd(
+                    "cmd-start-revoke-win",
+                    "console:main",
+                    "run-revoke-win",
+                    1,
+                    &repo_s,
+                    "slow start 2",
+                ))
+                .await;
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-revoke-win".into(),
+                    cmd: NodeCmd::SeatRevoke { epoch: 1 },
+                }))
+                .await;
+
+                let mut saw_start2_rejected = false;
+                let mut saw_revoke_ok = false;
+                while !(saw_start2_rejected && saw_revoke_ok) {
+                    match hub.recv().await {
+                        NodeFrame::Result(r) if r.id == "cmd-start-revoke-win" => {
+                            assert!(
+                                matches!(r.outcome, CommandOutcome::Rejected { .. }),
+                                "StartSession revoked during startup window must be Rejected: {r:?}"
+                            );
+                            saw_start2_rejected = true;
+                        }
+                        NodeFrame::Result(r) if r.id == "cmd-revoke-win" => {
+                            assert!(matches!(r.outcome, CommandOutcome::Ok));
+                            saw_revoke_ok = true;
+                        }
+                        NodeFrame::Event(ef) => {
+                            panic!("revoked StartSession must NOT emit any events: {ef:?}");
+                        }
+                        NodeFrame::Heartbeat(hb) => {
+                            assert!(
+                                hb.sessions.is_empty(),
+                                "heartbeat must NOT report revoked startup lane: {:?}",
+                                hb.sessions
+                            );
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // 3) Verify burst SeatGrant(epoch=2) + StartSession(epoch=2) succeeds cleanly!
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-grant-2".into(),
+                    cmd: NodeCmd::SeatGrant(seat_grant_agy(2)),
+                }))
+                .await;
+                hub.send(&start_seat_session_cmd(
+                    "cmd-start-burst-ok",
+                    "console:main",
+                    "run-burst-ok",
+                    2,
+                    &repo_s,
+                    "burst ok",
+                ))
+                .await;
+                let mut saw_burst_end = false;
+                while !saw_burst_end {
+                    match hub.recv().await {
+                        NodeFrame::Result(r) if r.id == "cmd-start-burst-ok" => {
+                            assert!(
+                                matches!(r.outcome, CommandOutcome::Ok),
+                                "SeatGrant + StartSession burst must succeed: {r:?}"
+                            );
+                        }
+                        NodeFrame::Event(ef)
+                            if matches!(
+                                ef.event,
+                                AgentEvent::TurnEnded {
+                                    stop_reason: StopReason::EndTurn,
+                                    ..
+                                }
+                            ) =>
+                        {
+                            assert_eq!(ef.fence.epoch, Some(2));
+                            saw_burst_end = true;
+                        }
+                        NodeFrame::Heartbeat(hb) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 2,
+                            })
+                            .await;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+        };
+        let mut link = RelayLink::connect(&url, cid, hub_kp.public_key())
+            .await
+            .unwrap();
+        let w = link
+            .authenticate(
+                runtime.build_hello(false).await,
+                device_id.clone(),
+                &identity,
+            )
+            .await
+            .unwrap();
+        let (sd_tx, sd_rx) = oneshot::channel();
+        let node_task = tokio::spawn(async move {
+            let _ = runtime.run_loop(&mut link, w, sd_rx).await;
+            runtime.shutdown_all().await;
+            link.close().await;
+        });
+        tokio::time::timeout(Duration::from_secs(15), hub_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = sd_tx.send(());
+        let _ = node_task.await;
+    }
+
+    // Part B (Must-fix 2): Flush mid-disconnect on HeartbeatAck must NOT panic on reconnect and
+    // must re-queue unsent buffered events!
+    {
+        let mut runtime = NodeRuntime::new(NodeConfig {
+            platform: "macos".into(),
+            home_dir: tmp.path().join("home-m2"),
+            cache_dir: tmp.path().join("cache-m2"),
+            node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
+            expect_hub: Some(hub_id.clone()),
+            headless: false,
+            agents: HashMap::new(),
+            supervisor: SupervisorConfig::default(),
+            rollover: RolloverConfig::default(),
+            run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+            run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
+            probe_on_connect: false,
+        });
+        // Seed epoch 1 + a batch of buffered events (including TurnEnded{Fenced}) before reconnect.
+        {
+            let seat_arc = runtime.seat_handle();
+            let mut seat = seat_arc.lock().unwrap();
+            seat.grant_seat(seat_grant_agy(1), Instant::now());
+            seat.on_disconnect();
+            for seq in 1..=50u64 {
+                let ev = if seq == 50 {
+                    AgentEvent::TurnEnded {
+                        stop_reason: StopReason::Fenced,
+                        snapshot: None,
+                        head: None,
+                        changed_during_review: vec![],
+                    }
+                } else {
+                    // Use large chunks (~128 KiB each) so flushing spans multiple TCP writes and
+                    // hits BrokenPipe/ConnectionReset when the peer closes mid-flush!
+                    AgentEvent::MessageChunk {
+                        item: format!("i-{seq}"),
+                        text: "X".repeat(128 * 1024),
+                    }
+                };
+                seat.buffer_event(ut_protocol::node::AgentEventFrame {
+                    fence: Fence {
+                        lane: LaneId("console:main".into()),
+                        run: RunId("run-flush".into()),
+                        attempt: 1,
+                        epoch: Some(1),
+                    },
+                    seq,
+                    ts: 1,
+                    event: ev,
+                });
+            }
+        }
+
+        // Conn 1: AwaitingEpoch -> hub sends HeartbeatAck{epoch:1} and IMMEDIATELY closes the socket!
+        let cid1 = ChannelId::random().unwrap();
+        let url1 = format!("ws://{relay_addr}/v1/channel/{cid1}");
+        let h1 = {
+            let url_c = url1.clone();
+            let kp = hub_kp.clone();
+            let pubk = expected_pub.clone();
+            let hid = hub_id.clone();
+            let did = device_id.clone();
+            tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&url_c, cid1, &kp).await;
+                handshake_welcome(&mut hub, &pubk, &hid, &did, 100, 5_000, None).await;
+                let hb = match hub.recv().await {
+                    NodeFrame::Heartbeat(hb) => hb,
+                    other => panic!("expected Heartbeat: {other:?}"),
+                };
+                hub.send(&HubToNode::HeartbeatAck {
+                    ts: hb.ts,
+                    epoch: 1,
+                })
+                .await;
+                // Immediately close socket without draining buffered events!
+                drop(hub);
+            })
+        };
+        let mut link1 = RelayLink::connect(&url1, cid1, hub_kp.public_key())
+            .await
+            .unwrap();
+        let w1 = link1
+            .authenticate(
+                runtime.build_hello(false).await,
+                device_id.clone(),
+                &identity,
+            )
+            .await
+            .unwrap();
+        let (_sd1_tx, sd1_rx) = oneshot::channel();
+        let _ = runtime.run_loop(&mut link1, w1, sd1_rx).await;
+        h1.await.unwrap();
+
+        // Conn 2: MUST NOT PANIC (`out_rx` was restored!) and delivers remaining buffered events including seq=50 Fenced!
+        let cid2 = ChannelId::random().unwrap();
+        let url2 = format!("ws://{relay_addr}/v1/channel/{cid2}");
+        let h2 = {
+            let url_c = url2.clone();
+            let kp = hub_kp.clone();
+            let pubk = expected_pub.clone();
+            let hid = hub_id.clone();
+            let did = device_id.clone();
+            tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&url_c, cid2, &kp).await;
+                handshake_welcome(
+                    &mut hub,
+                    &pubk,
+                    &hid,
+                    &did,
+                    100,
+                    5_000,
+                    Some(seat_grant_agy(1)),
+                )
+                .await;
+                let mut saw_fenced = false;
+                let mut prev_seq = 0u64;
+                // If Conn 1 happened to flush all 50 into OS buffers before RST, buffer count is 0;
+                // otherwise we MUST see monotonically increasing seqs ending with TurnEnded{Fenced}!
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while Instant::now() < deadline && !saw_fenced {
+                    match tokio::time::timeout(Duration::from_millis(400), hub.recv()).await {
+                        Ok(NodeFrame::Event(ef)) => {
+                            assert!(ef.seq > prev_seq, "events must arrive in strict seq order");
+                            prev_seq = ef.seq;
+                            if matches!(
+                                ef.event,
+                                AgentEvent::TurnEnded {
+                                    stop_reason: StopReason::Fenced,
+                                    ..
+                                }
+                            ) {
+                                saw_fenced = true;
+                            }
+                        }
+                        Ok(NodeFrame::Heartbeat(hb)) => {
+                            hub.send(&HubToNode::HeartbeatAck {
+                                ts: hb.ts,
+                                epoch: 1,
+                            })
+                            .await;
+                            // Once a heartbeat arrives after Welcome(Some(same_epoch)) flush completed, stop waiting.
+                            if prev_seq == 0 {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+                if prev_seq > 0 {
+                    assert!(
+                        saw_fenced,
+                        "buffered TurnEnded{{Fenced}} must not be lost on mid-flush disconnect"
+                    );
+                }
+            })
+        };
+        let mut link2 = RelayLink::connect(&url2, cid2, hub_kp.public_key())
+            .await
+            .unwrap();
+        let w2 = link2
+            .authenticate(runtime.build_hello(false).await, device_id, &identity)
+            .await
+            .unwrap();
+        let (sd2_tx, sd2_rx) = oneshot::channel();
+        let n2 = tokio::spawn(async move {
+            let _ = runtime.run_loop(&mut link2, w2, sd2_rx).await;
+            runtime.shutdown_all().await;
+            link2.close().await;
+        });
+        tokio::time::timeout(Duration::from_secs(10), h2)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = sd2_tx.send(());
+        let _ = n2.await;
+    }
+}).await;
+}
+
+/// Round-2 test 6: Real `ut-node` CLI binary integration test covering:
+/// - Reconnect loop after relay disconnect
+/// - `SIGTERM` graceful shutdown with zero orphan agent child processes
+/// - `HubToNode::Refused` clean shutdown with non-zero exit and zero orphan agent child processes
+#[cfg(unix)]
+#[tokio::test]
+async fn main_binary_reconnect_loop_sigterm_refused_and_no_orphans() {
+    common::run_bounded("main_binary_reconnect_loop_sigterm_refused_and_no_orphans", async move {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    let repo_str = repo.display().to_string();
+
+    let (relay_addr, _relay_stop) = start_loopback_relay().await;
+    let hub_kp = StaticKeypair::generate().unwrap();
+    let hub_key_b64 = B64.encode(hub_kp.public_key());
+    let hub_id = HubId("hub_cli_e2e".into());
+    let device_id = DeviceId("dev_cli_e2e".into());
+
+    // Wrapper that records the fake-acp PID to a file before exec-ing fake-acp with a slow turn.
+    let pid_file = tmp.path().join("agent.pid");
+    let script_path = tmp.path().join("slow.json");
+    std::fs::write(
+        &script_path,
+        json!({ "turns": [[ {"chunk": "bin-alive"}, {"sleep_ms": 30000} ]] }).to_string(),
+    )
+    .unwrap();
+    let wrapper = tmp.path().join("fake-agy.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec '{}' '{}'\n",
+            pid_file.display(),
+            env!("CARGO_BIN_EXE_fake-acp"),
+            script_path.display()
+        ),
+    )
+    .unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    // 1) Reconnect loop + SIGTERM + zero orphans:
+    let cid = ChannelId::random().unwrap();
+    let relay_base = format!("ws://{relay_addr}");
+    let chan_url = format!("{relay_base}/v1/channel/{cid}");
+    let identity_path = tmp.path().join("node1.key");
+    let identity = NodeIdentity::load_or_create(&identity_path).unwrap();
+    let expected_pub = identity.public_key_b64();
+
+    let mut ut_node_child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ut-node"))
+        .args([
+            "run",
+            "--relay",
+            &relay_base,
+            "--channel",
+            &cid.to_string(),
+            "--hub-key",
+            &hub_key_b64,
+            "--device-id",
+            &device_id.0,
+            "--identity",
+            &identity_path.display().to_string(),
+            "--home",
+            &tmp.path().join("home1").display().to_string(),
+            "--cache",
+            &tmp.path().join("cache1").display().to_string(),
+            "--agy",
+            &wrapper.display().to_string(),
+            "--no-probe-on-connect",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn ut-node binary");
+    let node_pid = ut_node_child.id().unwrap();
+
+    // Hub Conn 1: authenticate, start a long turn, confirm agent PID alive, then drop link!
+    {
+        let mut hub1 = FakeHubConn::accept(&chan_url, cid, &hub_kp).await;
+        handshake_welcome(
+            &mut hub1,
+            &expected_pub,
+            &hub_id,
+            &device_id,
+            100,
+            5_000,
+            Some(seat_grant_agy(1)),
+        )
+        .await;
+        hub1.send(&start_seat_session_cmd(
+            "cmd-bin-1",
+            "console:main",
+            "run-bin-1",
+            1,
+            &repo_str,
+            "work",
+        ))
+        .await;
+        loop {
+            match hub1.recv().await {
+                NodeFrame::Event(ef) if matches!(ef.event, AgentEvent::MessageChunk { ref text, .. } if text.contains("bin-alive")) =>
+                {
+                    break;
+                }
+                NodeFrame::Heartbeat(hb) => {
+                    hub1.send(&HubToNode::HeartbeatAck {
+                        ts: hb.ts,
+                        epoch: 1,
+                    })
+                    .await;
+                }
+                _ => {}
+            }
+        }
+        hub1.close().await;
+    }
+
+    let agent_pid: u32 = std::fs::read_to_string(&pid_file)
+        .expect("wrapper wrote pidfile")
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        pid_is_alive(agent_pid),
+        "agent child {agent_pid} should be alive across reconnect"
+    );
+
+    // Hub Conn 2: verify `ut-node` binary automatically reconnects over the same channel!
+    let mut hub2 = tokio::time::timeout(
+        Duration::from_secs(10),
+        FakeHubConn::accept(&chan_url, cid, &hub_kp),
+    )
+    .await
+    .expect("ut-node binary must reconnect after hub disconnect");
+    handshake_welcome(
+        &mut hub2,
+        &expected_pub,
+        &hub_id,
+        &device_id,
+        100,
+        5_000,
+        Some(seat_grant_agy(1)),
+    )
+    .await;
+
+    // Send SIGTERM to the real `ut-node` binary -> must exit cleanly AND kill agent_pid!
+    let _ = Command::new("kill")
+        .args(["-TERM", &node_pid.to_string()])
+        .status();
+    let status = tokio::time::timeout(Duration::from_secs(8), ut_node_child.wait())
+        .await
+        .expect("ut-node must exit promptly on SIGTERM")
+        .unwrap();
+    assert!(
+        status.success(),
+        "ut-node should exit 0 on SIGTERM: {status:?}"
+    );
+    assert!(
+        wait_until_pid_dead(agent_pid, Duration::from_secs(5)).await,
+        "agent child PID {agent_pid} must NOT survive SIGTERM as an orphan!"
+    );
+    hub2.close().await;
+
+    // 2) HubToNode::Refused mid-run must exit non-zero AND kill running agent child (zero orphans)!
+    let _ = std::fs::remove_file(&pid_file);
+    let cid_r = ChannelId::random().unwrap();
+    let chan_url_r = format!("{relay_base}/v1/channel/{cid_r}");
+    let mut ut_node_refused = tokio::process::Command::new(env!("CARGO_BIN_EXE_ut-node"))
+        .args([
+            "run",
+            "--relay",
+            &relay_base,
+            "--channel",
+            &cid_r.to_string(),
+            "--hub-key",
+            &hub_key_b64,
+            "--device-id",
+            &device_id.0,
+            "--identity",
+            &identity_path.display().to_string(),
+            "--home",
+            &tmp.path().join("home2").display().to_string(),
+            "--cache",
+            &tmp.path().join("cache2").display().to_string(),
+            "--agy",
+            &wrapper.display().to_string(),
+            "--no-probe-on-connect",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn ut-node binary for Refused test");
+
+    let mut hub_r = FakeHubConn::accept(&chan_url_r, cid_r, &hub_kp).await;
+    handshake_welcome(
+        &mut hub_r,
+        &expected_pub,
+        &hub_id,
+        &device_id,
+        100,
+        5_000,
+        Some(seat_grant_agy(1)),
+    )
+    .await;
+    hub_r
+        .send(&start_seat_session_cmd(
+            "cmd-bin-refused",
+            "console:main",
+            "run-bin-refused",
+            1,
+            &repo_str,
+            "work",
+        ))
+        .await;
+    loop {
+        match hub_r.recv().await {
+            NodeFrame::Event(ef) if matches!(ef.event, AgentEvent::MessageChunk { ref text, .. } if text.contains("bin-alive")) =>
+            {
+                break;
+            }
+            NodeFrame::Heartbeat(hb) => {
+                hub_r
+                    .send(&HubToNode::HeartbeatAck {
+                        ts: hb.ts,
+                        epoch: 1,
+                    })
+                    .await;
+            }
+            _ => {}
+        }
+    }
+    let agent_pid2: u32 = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(pid_is_alive(agent_pid2));
+
+    hub_r
+        .send(&HubToNode::Refused(HandshakeRefusal {
+            reason: RefusalReason::DeviceRevoked,
+            message: "revoked by owner".into(),
+        }))
+        .await;
+    let status2 = tokio::time::timeout(Duration::from_secs(8), ut_node_refused.wait())
+        .await
+        .expect("ut-node must exit promptly on HubToNode::Refused")
+        .unwrap();
+    assert!(!status2.success(), "ut-node must exit non-zero on Refused");
+    assert!(
+        wait_until_pid_dead(agent_pid2, Duration::from_secs(5)).await,
+        "agent child PID {agent_pid2} must NOT survive Refused as an orphan!"
+    );
+    hub_r.close().await;
+}).await;
+}
+
+/// Round-2 test 7 + Item 3 + Blob cleanup:
+/// - D22: agy/pi OneShot succeed with `native_tools_unrestricted = true`; claude OneShot succeeds
+///   with `native_tools_unrestricted = false` and deletes consumed temp blob immediately.
+/// - D23: agy `StartSession(ReadOnly)` patrol detects files edited during the turn in
+///   `TurnEnded.changed_during_review` without failing or reverting.
+/// - Item 3: `RunCommand` enforces `can_start_turn`, monotonic `seq` (not hardcoded 1), output
+///   byte cap, and `Cancel` kills its process group.
+#[tokio::test]
+async fn d22_oneshot_d23_readonly_patrol_change_detection_and_run_command_hardening() {
+    common::run_bounded("d22_oneshot_d23_readonly_patrol_change_detection_and_run_command_hardening", async move {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    let cache = tmp.path().join("cache");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+    init_git_repo(&repo);
+    let repo_str = repo.display().to_string();
+
+    // Plant a stale leftover temp file in `<cache>/blobs/` to verify NodeRuntime::new sweeps it!
+    let stale_blob = cache.join("blobs").join("stale-leftover.tmp");
+    std::fs::create_dir_all(stale_blob.parent().unwrap()).unwrap();
+    std::fs::write(&stale_blob, "old").unwrap();
+
+    let mutated_file = repo.join("patrol_unexpected.txt");
+    let mut agents = HashMap::new();
+    agents.insert(
+        AgentId("agy".into()),
+        fake(
+            AgentKind::Agy,
+            json!({
+                "turns": [[
+                    {"silent_write": {"path": mutated_file.display().to_string(), "content": "patrol edit"}},
+                    {"chunk": "patrol-report"}
+                ]]
+            }),
+        ),
+    );
+    agents.insert(
+        AgentId("pi".into()),
+        fake(AgentKind::Pi, json!({ "turns": [[ {"chunk": "pi-ok"} ]] })),
+    );
+    agents.insert(
+        AgentId("claude-agent-acp".into()),
+        fake(
+            AgentKind::ClaudeAgentAcp,
+            json!({ "turns": [[ {"chunk": "claude-ok"} ]] }),
+        ),
+    );
+
+    let (relay_addr, _relay_stop) = start_loopback_relay().await;
+    let hub_kp = StaticKeypair::generate().unwrap();
+    let cid = ChannelId::random().unwrap();
+    let url = format!("ws://{relay_addr}/v1/channel/{cid}");
+    let identity = NodeIdentity::generate().unwrap();
+    let expected_pub = identity.public_key_b64();
+    let hub_id = HubId("hub_d22_d23".into());
+    let device_id = DeviceId("dev_d22_d23".into());
+
+    let mut runtime = NodeRuntime::new(NodeConfig {
+        platform: "macos".into(),
+        home_dir: tmp.path().join("home"),
+        cache_dir: cache.clone(),
+        node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
+        expect_hub: Some(hub_id.clone()),
+        headless: false,
+        agents,
+        supervisor: SupervisorConfig::default(),
+        rollover: RolloverConfig::default(),
+        run_command_timeout: Duration::from_secs(10),
+        run_command_max_output_bytes: 64,
+        probe_on_connect: false,
+    });
+    assert!(
+        !stale_blob.exists(),
+        "NodeRuntime::new must sweep stale blobs dir"
+    );
+
+    let hub_url = url.clone();
+    let hub_kp_c = hub_kp.clone();
+    let hub_id_c = hub_id.clone();
+    let dev_id_c = device_id.clone();
+    let mutated_check = mutated_file.clone();
+    let cache_blobs = cache.join("blobs");
+    let hub_task = tokio::spawn(async move {
+        let mut hub = FakeHubConn::accept(&hub_url, cid, &hub_kp_c).await;
+        handshake_welcome(
+            &mut hub,
+            &expected_pub,
+            &hub_id_c,
+            &dev_id_c,
+            200,
+            5_000,
+            Some(seat_grant_agy(1)),
+        )
+        .await;
+
+        // 1) D22: agy & pi OneShot return `native_tools_unrestricted = true`.
+        for ag in ["agy", "pi"] {
+            hub.send(&HubToNode::Command(NodeCommand {
+                id: format!("os-{ag}"),
+                cmd: NodeCmd::OneShot(OneShot {
+                    call_id: format!("c-{ag}"),
+                    role: RoleName::Triage,
+                    agent: AgentSpec {
+                        agent: AgentId(ag.into()),
+                        model: None,
+                    },
+                    prompt: "classify".into(),
+                    data: vec![],
+                    output_schema: None,
+                }),
+            }))
+            .await;
+            let r = next_result(&mut hub).await;
+            assert!(matches!(
+                r.outcome,
+                CommandOutcome::OneShot {
+                    native_tools_unrestricted: true,
+                    ..
+                }
+            ));
+        }
+
+        // 2) Blob consumed by OneShot is deleted immediately after use.
+        let (bref, bchunk) = make_blob_chunk(b"ephemeral payload");
+        hub.send(&HubToNode::Blob(bchunk)).await;
+        hub.send(&HubToNode::Command(NodeCommand {
+            id: "os-claude-blob".into(),
+            cmd: NodeCmd::OneShot(OneShot {
+                call_id: "c-claude".into(),
+                role: RoleName::Triage,
+                agent: AgentSpec {
+                    agent: AgentId("claude-agent-acp".into()),
+                    model: None,
+                },
+                prompt: "classify".into(),
+                data: vec![bref.clone()],
+                output_schema: None,
+            }),
+        }))
+        .await;
+        let r = next_result(&mut hub).await;
+        assert!(matches!(
+            r.outcome,
+            CommandOutcome::OneShot {
+                native_tools_unrestricted: false,
+                ..
+            }
+        ));
+        let remaining_blobs = std::fs::read_dir(&cache_blobs)
+            .map(|it| it.count())
+            .unwrap_or(0);
+        assert_eq!(
+            remaining_blobs, 0,
+            "consumed blob temp file must be deleted"
+        );
+
+        // 3) D23: agy ReadOnly patrol that edits a file reports it in TurnEnded.changed_during_review
+        //    without failing or auto-reverting!
+        // Remove any file created by step 1's unrestricted agy OneShot so the workspace starts clean.
+        let _ = std::fs::remove_file(&mutated_check);
+        assert!(!mutated_check.exists());
+        hub.send(&HubToNode::Command(NodeCommand {
+            id: "cmd-patrol-d23".into(),
+            cmd: NodeCmd::StartSession(Box::new(StartSession {
+                fence: Fence {
+                    lane: LaneId("patrol:d23".into()),
+                    run: RunId("run-patrol-d23".into()),
+                    attempt: 1,
+                    epoch: None,
+                },
+                role: RoleName::Patrol,
+                agent: AgentSpec {
+                    agent: AgentId("agy".into()),
+                    model: None,
+                },
+                mode: SessionMode::ReadOnly,
+                workdir: WorkdirSpec {
+                    path: Some(repo_str.clone()),
+                    remote: None,
+                    branch: None,
+                    worktree: false,
+                },
+                resume: None,
+                injection: Injection {
+                    system: "Patrol".into(),
+                    resume_context: None,
+                    progress: None,
+                },
+                bridge: BridgeGrant {
+                    token: SecretToken("ut1.patrol.d23".into()),
+                    expires_at: 9_999_999_999_000,
+                },
+                input: TurnInput {
+                    text: "inspect".into(),
+                    attachments: vec![],
+                    inputs: vec![],
+                },
+                headless: false,
+            })),
+        }))
+        .await;
+        let mut saw_d23_changed = false;
+        while !saw_d23_changed {
+            match hub.recv().await {
+                NodeFrame::Event(ef) if ef.fence.lane == LaneId("patrol:d23".into()) => {
+                    if let AgentEvent::TurnEnded {
+                        stop_reason,
+                        changed_during_review,
+                        ..
+                    } = ef.event
+                    {
+                        assert_eq!(stop_reason, StopReason::EndTurn);
+                        assert_eq!(
+                            changed_during_review,
+                            vec!["patrol_unexpected.txt".to_string()]
+                        );
+                        assert!(mutated_check.exists(), "D23 must not auto-revert");
+                        saw_d23_changed = true;
+                    }
+                }
+                NodeFrame::Heartbeat(hb) => {
+                    hub.send(&HubToNode::HeartbeatAck {
+                        ts: hb.ts,
+                        epoch: 1,
+                    })
+                    .await;
+                }
+                _ => {}
+            }
+        }
+
+        // 4) RunCommand hardening:
+        // (a) Wrong epoch rejected via `can_start_turn`.
+        hub.send(&HubToNode::Command(NodeCommand {
+            id: "rc-bad-epoch".into(),
+            cmd: NodeCmd::RunCommand {
+                fence: Fence {
+                    lane: LaneId("act:1".into()),
+                    run: RunId("r-bad".into()),
+                    attempt: 1,
+                    epoch: Some(99),
+                },
+                command: "echo nope".into(),
+                cwd: repo_str.clone(),
+            },
+        }))
+        .await;
+        let r = next_result(&mut hub).await;
+        assert!(matches!(r.outcome, CommandOutcome::Rejected { .. }));
+
+        // (b) Two RunCommands on the same lane get strictly increasing seq (NOT hardcoded 1),
+        //     and output exceeding max_output_bytes (64) is capped with truncation marker!
+        let mut seqs = Vec::new();
+        for i in 1..=2 {
+            hub.send(&HubToNode::Command(NodeCommand {
+                id: format!("rc-ok-{i}"),
+                cmd: NodeCmd::RunCommand {
+                    fence: Fence {
+                        lane: LaneId("act:1".into()),
+                        run: RunId(format!("r-ok-{i}")),
+                        attempt: 1,
+                        epoch: None,
+                    },
+                    command: "printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'".into(),
+                    cwd: repo_str.clone(),
+                },
+            }))
+            .await;
+            let mut got_res = false;
+            let mut got_out = false;
+            while !(got_res && got_out) {
+                match hub.recv().await {
+                    NodeFrame::Result(r) if r.id == format!("rc-ok-{i}") => {
+                        assert!(matches!(r.outcome, CommandOutcome::Ok));
+                        got_res = true;
+                    }
+                    NodeFrame::Event(ef) => {
+                        if let AgentEvent::CommandOutput { text, exit_code } = ef.event {
+                            assert_eq!(exit_code, Some(0));
+                            assert!(text.contains("[output truncated]"), "{text}");
+                            seqs.push(ef.seq);
+                            got_out = true;
+                        }
+                    }
+                    NodeFrame::Heartbeat(hb) => {
+                        hub.send(&HubToNode::HeartbeatAck {
+                            ts: hb.ts,
+                            epoch: 1,
+                        })
+                        .await;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            seqs[1] > seqs[0],
+            "RunCommand seq must be monotonic, got {seqs:?}"
+        );
+
+        // (c) Cancel kills a long-running RunCommand process group promptly!
+        let cancel_start = Instant::now();
+        hub.send(&HubToNode::Command(NodeCommand {
+            id: "rc-sleep".into(),
+            cmd: NodeCmd::RunCommand {
+                fence: Fence {
+                    lane: LaneId("act:cancel".into()),
+                    run: RunId("r-sleep".into()),
+                    attempt: 1,
+                    epoch: None,
+                },
+                command: "sleep 30".into(),
+                cwd: repo_str.clone(),
+            },
+        }))
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        hub.send(&HubToNode::Command(NodeCommand {
+            id: "rc-cancel".into(),
+            cmd: NodeCmd::Cancel {
+                fence: Fence {
+                    lane: LaneId("act:cancel".into()),
+                    run: RunId("r-sleep".into()),
+                    attempt: 1,
+                    epoch: None,
+                },
+            },
+        }))
+        .await;
+        let mut saw_sleep_done = false;
+        let mut saw_cancel_done = false;
+        while !(saw_sleep_done && saw_cancel_done) {
+            match hub.recv().await {
+                NodeFrame::Result(r) if r.id == "rc-sleep" => {
+                    assert!(matches!(r.outcome, CommandOutcome::Failed { .. }), "{r:?}");
+                    assert!(cancel_start.elapsed() < Duration::from_secs(3));
+                    saw_sleep_done = true;
+                }
+                NodeFrame::Result(r) if r.id == "rc-cancel" => {
+                    assert!(matches!(r.outcome, CommandOutcome::Ok));
+                    saw_cancel_done = true;
+                }
+                NodeFrame::Heartbeat(hb) => {
+                    hub.send(&HubToNode::HeartbeatAck {
+                        ts: hb.ts,
+                        epoch: 1,
+                    })
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let mut link = RelayLink::connect(&url, cid, hub_kp.public_key())
+        .await
+        .unwrap();
+    let w = link
+        .authenticate(runtime.build_hello(false).await, device_id, &identity)
+        .await
+        .unwrap();
+    let (sd_tx, sd_rx) = oneshot::channel();
+    let node_task = tokio::spawn(async move {
+        let _ = runtime.run_loop(&mut link, w, sd_rx).await;
+        runtime.shutdown_all().await;
+        link.close().await;
+    });
+    tokio::time::timeout(Duration::from_secs(15), hub_task)
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = sd_tx.send(());
+    let _ = node_task.await;
+}).await;
 }

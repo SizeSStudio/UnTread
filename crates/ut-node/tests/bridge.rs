@@ -1,6 +1,8 @@
 //! §3.2: the bridge token reaches `serve` over its own pipe; what the agent runs (`connect`) carries no token,
 //! yet tool calls through it are bound to the token's lane/run. Expired tokens are refused.
 
+mod common;
+
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -57,53 +59,59 @@ async fn call_whoami(server: &McpServer) -> Value {
 
 #[tokio::test]
 async fn token_travels_by_pipe_only() {
-    let claims = TokenClaims {
-        lane: "lane-demo".into(),
-        run: "run-42".into(),
-        source: "job".into(),
-        exp: now() + 600,
-    };
-    let token = mint_token(&claims, "fakesig");
-    let bridge = Bridge::start(env!("CARGO_BIN_EXE_ut-node").as_ref(), &token)
-        .await
-        .unwrap();
-    let server = bridge.mcp_server("untread");
-    let text = serde_json::to_string(&server).unwrap();
-    assert!(
-        !text.contains(&token) && !text.contains("fakesig"),
-        "token leaked into mcpServers: {text}"
-    );
+    common::run_bounded("token_travels_by_pipe_only", async move {
+        let claims = TokenClaims {
+            lane: "lane-demo".into(),
+            run: "run-42".into(),
+            source: "job".into(),
+            exp: now() + 600,
+        };
+        let token = mint_token(&claims, "fakesig");
+        let bridge = Bridge::start(env!("CARGO_BIN_EXE_ut-node").as_ref(), &token)
+            .await
+            .unwrap();
+        let server = bridge.mcp_server("untread");
+        let text = serde_json::to_string(&server).unwrap();
+        assert!(
+            !text.contains(&token) && !text.contains("fakesig"),
+            "token leaked into mcpServers: {text}"
+        );
 
-    let r = call_whoami(&server).await;
-    let body: Value = serde_json::from_str(
-        r.pointer("/result/content/0/text")
-            .and_then(Value::as_str)
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        body,
-        json!({"lane": "lane-demo", "run": "run-42", "source": "job"})
-    );
-    assert_eq!(r.pointer("/result/isError"), Some(&json!(false)));
-    bridge.stop().await;
+        let r = call_whoami(&server).await;
+        let body: Value = serde_json::from_str(
+            r.pointer("/result/content/0/text")
+                .and_then(Value::as_str)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            body,
+            json!({"lane": "lane-demo", "run": "run-42", "source": "job"})
+        );
+        assert_eq!(r.pointer("/result/isError"), Some(&json!(false)));
+        bridge.stop().await;
+    })
+    .await;
 }
 
 #[tokio::test]
 async fn expired_token_is_refused() {
-    let claims = TokenClaims {
-        lane: "l".into(),
-        run: "r".into(),
-        source: "owner".into(),
-        exp: now() - 1,
-    };
-    let bridge = Bridge::start(
-        env!("CARGO_BIN_EXE_ut-node").as_ref(),
-        &mint_token(&claims, "s"),
-    )
-    .await
-    .unwrap();
-    let r = call_whoami(&bridge.mcp_server("untread")).await;
-    assert_eq!(r.pointer("/result/isError"), Some(&json!(true)));
-    bridge.stop().await;
+    common::run_bounded("expired_token_is_refused", async move {
+        let claims = TokenClaims {
+            lane: "l".into(),
+            run: "r".into(),
+            source: "owner".into(),
+            exp: now() - 1,
+        };
+        let bridge = Bridge::start(
+            env!("CARGO_BIN_EXE_ut-node").as_ref(),
+            &mint_token(&claims, "s"),
+        )
+        .await
+        .unwrap();
+        let r = call_whoami(&bridge.mcp_server("untread")).await;
+        assert_eq!(r.pointer("/result/isError"), Some(&json!(true)));
+        bridge.stop().await;
+    })
+    .await;
 }

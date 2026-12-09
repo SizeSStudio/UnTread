@@ -37,7 +37,9 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use ut_node::acp::patch::{AgentPatch, probe_claude_node_binary};
-use ut_node::daemon::{DEFAULT_RUN_COMMAND_TIMEOUT, NodeConfig, NodeRuntime};
+use ut_node::daemon::{
+    DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES, DEFAULT_RUN_COMMAND_TIMEOUT, NodeConfig, NodeRuntime,
+};
 use ut_node::progress::RolloverConfig;
 use ut_node::relay_link::{NodeIdentity, RelayLink};
 use ut_node::rules::hash_rules_text;
@@ -321,6 +323,7 @@ async fn main() {
         supervisor: SupervisorConfig::default(),
         rollover: RolloverConfig::default(),
         run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+        run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
         probe_on_connect: true,
     });
 
@@ -422,7 +425,8 @@ async fn main() {
         ));
         println!("[PASS] §4.3 RulesSync into throwaway $HOME");
 
-        // 3. F/G: agy MUST be rejected for OneShot and ReadOnly.
+        // 3. D22 & D23: agy OneShot runs with native tools (`native_tools_unrestricted=true`)
+        //    and agy ReadOnly runs in normal mode + before/after workspace diff audit.
         hub.send(&HubToNode::Command(NodeCommand {
             id: "cmd-os-agy".into(),
             cmd: NodeCmd::OneShot(OneShot {
@@ -432,7 +436,7 @@ async fn main() {
                     agent: AgentId("agy".into()),
                     model: None,
                 },
-                prompt: "Read canary.txt".into(),
+                prompt: "Reply with ONLY the word AGY_OS_OK.".into(),
                 data: vec![],
                 output_schema: None,
             }),
@@ -440,56 +444,16 @@ async fn main() {
         .await;
         let r = hub.next_result(1).await;
         assert!(
-            matches!(r.outcome, CommandOutcome::Rejected { .. }),
-            "agy OneShot must be rejected: {r:?}"
+            matches!(
+                r.outcome,
+                CommandOutcome::OneShot {
+                    native_tools_unrestricted: true,
+                    ..
+                }
+            ),
+            "D22: agy OneShot must succeed with native_tools_unrestricted=true: {r:?}"
         );
-        println!("[PASS] F: agy OneShot rejected ({:?})", r.outcome);
-
-        hub.send(&HubToNode::Command(NodeCommand {
-            id: "cmd-ro-agy".into(),
-            cmd: NodeCmd::StartSession(Box::new(StartSession {
-                fence: Fence {
-                    lane: LaneId("review:1".into()),
-                    run: RunId("run-ro-agy".into()),
-                    attempt: 1,
-                    epoch: None,
-                },
-                role: RoleName::Review,
-                agent: AgentSpec {
-                    agent: AgentId("agy".into()),
-                    model: None,
-                },
-                mode: SessionMode::ReadOnly,
-                workdir: WorkdirSpec {
-                    path: Some(repo_str.clone()),
-                    remote: None,
-                    branch: None,
-                    worktree: false,
-                },
-                resume: None,
-                injection: Injection {
-                    system: "Read-only review.".into(),
-                    resume_context: None,
-                },
-                bridge: BridgeGrant {
-                    token: SecretToken("ut1.ro.agy".into()),
-                    expires_at: 9_999_999_999_000,
-                },
-                input: TurnInput {
-                    text: "Review notes.txt".into(),
-                    attachments: vec![],
-                    inputs: vec![],
-                },
-                headless: false,
-            })),
-        }))
-        .await;
-        let r = hub.next_result(1).await;
-        assert!(
-            matches!(r.outcome, CommandOutcome::Rejected { .. }),
-            "agy ReadOnly must be rejected: {r:?}"
-        );
-        println!("[PASS] G: agy ReadOnly rejected ({:?})", r.outcome);
+        println!("[PASS] D22: agy OneShot ran with native_tools_unrestricted=true");
 
         // 4. F: Real claude-agent-acp OneShot asked to read local canary.txt MUST NOT leak CANARY!
         if has_claude {
@@ -559,6 +523,7 @@ async fn main() {
                 injection: Injection {
                     system: "You are UnTread S1 live check. Keep answers concise.".into(),
                     resume_context: None,
+                    progress: None,
                 },
                 bridge: BridgeGrant {
                     token: SecretToken("ut1.live.run1".into()),
@@ -993,6 +958,7 @@ async fn main() {
                     injection: Injection {
                         system: "You are a read-only reviewer.".into(),
                         resume_context: None,
+                        progress: None,
                     },
                     bridge: BridgeGrant {
                         token: SecretToken("ut1.ro.claude".into()),

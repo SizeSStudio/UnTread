@@ -205,6 +205,13 @@ impl Fake {
                 }),
             )),
             "session/new" => {
+                if let Some(ms) = self
+                    .script
+                    .get("new_session_delay_ms")
+                    .and_then(Value::as_u64)
+                {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
                 let mut sh = self.shared.lock().await;
                 sh.history.clear();
                 let cc_opts = params.pointer("/_meta/claudeCode/options");

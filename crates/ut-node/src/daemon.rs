@@ -24,12 +24,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Command as TokioCommand;
 use tokio::sync::{Mutex as TokioMutex, Notify, mpsc, oneshot};
 use ut_protocol::PROTOCOL_VERSION;
 use ut_protocol::api::types::{
-    AgentId, AgentProbe, BlobRef, ChannelHello, ErrorClass as ProtoErrorClass, HubId, InputId,
-    LaneId, SecretToken, TsMs,
+    AgentId, AgentProbe, BlobRef, ChannelHello, Epoch, ErrorClass as ProtoErrorClass, HubId,
+    InputId, LaneId, SecretToken, TsMs,
 };
 use ut_protocol::node::{
     AgentEvent, AgentEventFrame, CommandOutcome, CommandResult, Fence, HubToNode, McpResult,
@@ -44,8 +45,9 @@ use crate::acp::session::{
 #[cfg(unix)]
 use crate::bridge::{ForwardedMcpCall, HubMcpBridge};
 use crate::git_ops::{
-    compute_git_diff, create_turn_snapshot, inspect_head_state, is_git_repo, next_snapshot_seq,
-    prepare_workdir, remove_worktree,
+    capture_workspace_snapshot_async, compute_git_diff_async, create_turn_snapshot_async,
+    diff_workspace_snapshots_async, inspect_head_state_async, is_git_repo, next_snapshot_seq_async,
+    prepare_workdir_async, remove_worktree_async,
 };
 use crate::oneshot::{DEFAULT_ONESHOT_TIMEOUT, run_oneshot};
 use crate::progress::{ProgressRecord, RolloverConfig, rollover_or_compact_with_hook};
@@ -56,6 +58,7 @@ use crate::rules::{
 };
 use crate::seat::{
     AckOutcome, ActiveSeatLane, DEFAULT_LEASE_MS, FenceError, ReconnectOutcome, SeatController,
+    populate_stale_git_info_async,
 };
 use crate::supervisor::{SupervisedOutcome, SupervisorConfig, TurnControl, TurnSupervisor};
 use crate::version::{
@@ -66,6 +69,8 @@ use crate::version::{
 const MAX_PROJECT_FILE_BYTES: u64 = 1024 * 1024;
 /// Default timeout for `NodeCmd::RunCommand`.
 pub const DEFAULT_RUN_COMMAND_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default output byte ceiling for `NodeCmd::RunCommand` (256 KiB).
+pub const DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Configuration for [`NodeRuntime`].
 #[derive(Debug, Clone)]
@@ -90,6 +95,8 @@ pub struct NodeConfig {
     pub rollover: RolloverConfig,
     /// Timeout for `NodeCmd::RunCommand` (default 300s).
     pub run_command_timeout: Duration,
+    /// Output byte cap for `NodeCmd::RunCommand` (default 256 KiB; 0 uses default).
+    pub run_command_max_output_bytes: usize,
     /// Whether `run_loop` spawns agent probes + `Probes`/`Version` reporting right after `Welcome`.
     pub probe_on_connect: bool,
 }
@@ -119,7 +126,10 @@ struct ManagedLane {
     turn_seq: Arc<AtomicU64>,
     event_seq: Arc<AtomicU64>,
     turn_running: Arc<AtomicBool>,
-    active_control: Arc<StdMutex<Option<TurnControl>>>,
+    /// Monotonic generation for turns on this `ManagedLane` so an older turn's cleanup never clears
+    /// a newer turn's `active_control`.
+    turn_gen: Arc<AtomicU64>,
+    active_control: Arc<StdMutex<Option<(u64, TurnControl)>>>,
     #[cfg(unix)]
     bridge: Arc<StdMutex<Option<HubMcpBridge>>>,
     progress: Arc<StdMutex<Option<ProgressRecord>>>,
@@ -170,7 +180,7 @@ impl ManagedLane {
     }
 
     fn signal_cancel(&self) {
-        if let Some(ref ctrl) = *self
+        if let Some((_, ref ctrl)) = *self
             .active_control
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -181,7 +191,7 @@ impl ManagedLane {
     }
 
     fn signal_fence(&self) {
-        if let Some(ref ctrl) = *self
+        if let Some((_, ref ctrl)) = *self
             .active_control
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -210,6 +220,113 @@ impl ManagedLane {
     }
 }
 
+/// Handle registered inline when `StartSession` arrives, so `Cancel` / `SeatRevoke` arriving
+/// during the 2-3s spawn + `session/new` window immediately aborts startup and kills any child.
+#[derive(Clone)]
+struct StartingHandle {
+    id: u64,
+    epoch: Option<Epoch>,
+    cancelled: Arc<AtomicBool>,
+    revoked: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+    child_pid: Arc<AtomicU32>,
+}
+
+impl StartingHandle {
+    fn new(id: u64, epoch: Option<Epoch>) -> Self {
+        Self {
+            id,
+            epoch,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            revoked: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+            child_pid: Arc::new(AtomicU32::new(0)),
+        }
+    }
+
+    fn is_aborted(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst) || self.revoked.load(Ordering::SeqCst)
+    }
+
+    fn abort_reason(&self) -> &'static str {
+        if self.revoked.load(Ordering::SeqCst) {
+            "seat revoked before session started"
+        } else {
+            "cancelled before session started"
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        let pid = self.child_pid.load(Ordering::SeqCst);
+        if pid > 0 {
+            kill_pid_group(pid);
+        }
+    }
+
+    fn revoke(&self) {
+        self.revoked.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        let pid = self.child_pid.load(Ordering::SeqCst);
+        if pid > 0 {
+            kill_pid_group(pid);
+        }
+    }
+
+    async fn run_cancellable<T, F: std::future::Future<Output = T>>(&self, fut: F) -> Option<T> {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_aborted() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = &mut notified => None,
+            v = fut => {
+                if self.is_aborted() {
+                    None
+                } else {
+                    Some(v)
+                }
+            }
+        }
+    }
+}
+
+/// Active `NodeCmd::RunCommand` tracked so `Cancel`, `SeatRevoke`, and `shutdown_all` kill its group.
+#[derive(Clone)]
+struct RunningCommand {
+    id: u64,
+    lane: LaneId,
+    epoch: Option<Epoch>,
+    pid: Arc<AtomicU32>,
+    cancelled: Arc<AtomicBool>,
+    fenced: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl RunningCommand {
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        let pid = self.pid.load(Ordering::SeqCst);
+        if pid > 0 {
+            kill_pid_group(pid);
+        }
+    }
+
+    fn fence(&self) {
+        self.fenced.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        let pid = self.pid.load(Ordering::SeqCst);
+        if pid > 0 {
+            kill_pid_group(pid);
+        }
+    }
+}
+
 struct PendingMcp {
     lane: LaneId,
     tool: String,
@@ -223,6 +340,10 @@ struct RuntimeInner {
     pins: Arc<StdMutex<ExternalPinStore>>,
     cached_probes: Arc<StdMutex<Vec<AgentProbe>>>,
     lanes: Arc<StdMutex<HashMap<LaneId, Arc<ManagedLane>>>>,
+    starting_lanes: Arc<StdMutex<HashMap<LaneId, StartingHandle>>>,
+    running_commands: Arc<StdMutex<Vec<RunningCommand>>>,
+    command_seqs: Arc<StdMutex<HashMap<LaneId, Arc<AtomicU64>>>>,
+    next_op_id: Arc<AtomicU64>,
     session_refs: Arc<StdMutex<HashMap<LaneId, String>>>,
     seen_commands: Arc<StdMutex<HashMap<String, CommandOutcome>>>,
     in_flight_commands: Arc<StdMutex<HashSet<String>>>,
@@ -337,14 +458,103 @@ impl RuntimeInner {
         changed
     }
 
-    /// Clean up every managed lane belonging to a revoked epoch (cancel turn, close MCP bridge,
-    /// preserve `session_ref`, and shut down the agent process group asynchronously).
+    fn next_command_seq(&self, lane_id: &LaneId) -> u64 {
+        if let Some(ml) = self
+            .lanes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(lane_id)
+            .cloned()
+        {
+            return ml.event_seq.fetch_add(1, Ordering::SeqCst);
+        }
+        let counter = {
+            let mut map = self.command_seqs.lock().unwrap_or_else(|p| p.into_inner());
+            map.entry(lane_id.clone())
+                .or_insert_with(|| Arc::new(AtomicU64::new(1)))
+                .clone()
+        };
+        counter.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn register_starting(&self, lane_id: &LaneId, epoch: Option<Epoch>) -> StartingHandle {
+        let id = self.next_op_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let handle = StartingHandle::new(id, epoch);
+        let prev = self
+            .starting_lanes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(lane_id.clone(), handle.clone());
+        if let Some(old) = prev {
+            old.cancel();
+        }
+        handle
+    }
+
+    fn clear_starting(&self, lane_id: &LaneId, id: u64) {
+        let mut map = self
+            .starting_lanes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if map.get(lane_id).is_some_and(|h| h.id == id) {
+            map.remove(lane_id);
+        }
+    }
+
+    fn cache_command_outcome(&self, cmd_id: &str, outcome: &CommandOutcome) {
+        let mut seen = self.seen_commands.lock().unwrap_or_else(|p| p.into_inner());
+        if seen.len() > 1024 {
+            seen.clear();
+        }
+        seen.insert(cmd_id.to_string(), outcome.clone());
+    }
+
+    /// Clean up every managed lane, in-flight `StartSession`, and `RunCommand` belonging to
+    /// `epoch <= revoked_epoch` (matching `seat.rs`), cancelling turns, closing MCP bridges,
+    /// preserving `session_ref`, and shutting down agent process groups asynchronously.
     fn cleanup_revoked_lanes(&self, revoked_epoch: u64) {
+        // 1. Abort any in-flight StartSession with `epoch <= revoked_epoch` (必修 1).
+        let aborted_starts: Vec<StartingHandle> = {
+            let mut map = self
+                .starting_lanes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let ids: Vec<LaneId> = map
+                .iter()
+                .filter(|(_, h)| h.epoch.is_some_and(|ep| ep <= revoked_epoch))
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter().filter_map(|id| map.remove(&id)).collect()
+        };
+        for h in aborted_starts {
+            h.revoke();
+        }
+
+        // 2. Fence and kill any active RunCommand with `epoch <= revoked_epoch` (同批 3).
+        let fenced_cmds: Vec<RunningCommand> = {
+            let cmds = self
+                .running_commands
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cmds.iter()
+                .filter(|c| c.epoch.is_some_and(|ep| ep <= revoked_epoch))
+                .cloned()
+                .collect()
+        };
+        for c in fenced_cmds {
+            c.fence();
+        }
+
+        // 3. Remove and shut down all active ManagedLanes with `epoch <= revoked_epoch`.
         let removed: Vec<(LaneId, Arc<ManagedLane>)> = {
             let mut map = self.lanes.lock().unwrap_or_else(|p| p.into_inner());
             let ids: Vec<LaneId> = map
                 .iter()
-                .filter(|(_, ml)| ml.current_fence().epoch == Some(revoked_epoch))
+                .filter(|(_, ml)| {
+                    ml.current_fence()
+                        .epoch
+                        .is_some_and(|ep| ep <= revoked_epoch)
+                })
                 .map(|(id, _)| id.clone())
                 .collect();
             ids.into_iter()
@@ -378,7 +588,95 @@ impl RuntimeInner {
         }
     }
 
-    /// Execute a command directly (used by unit tests and spawned command tasks).
+    fn cancel_lane_inline(&self, lane_id: &LaneId) {
+        if let Some(h) = self
+            .starting_lanes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(lane_id)
+            .cloned()
+        {
+            h.cancel();
+        }
+        let cmds: Vec<RunningCommand> = self
+            .running_commands
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|c| &c.lane == lane_id)
+            .cloned()
+            .collect();
+        for c in cmds {
+            c.cancel();
+        }
+        if let Some(ml) = self
+            .lanes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(lane_id)
+            .cloned()
+        {
+            ml.signal_cancel();
+        }
+    }
+
+    /// Execute instant control commands inline in arrival order (`SeatGrant`, `SeatRevoke`,
+    /// `Cancel`, `Drain`, `Answer`, `ProjectUnwatch`), returning `Some(outcome)` if handled inline
+    /// or `None` if the command should run asynchronously.
+    fn try_dispatch_inline(&self, cmd: &NodeCmd) -> Option<CommandOutcome> {
+        match cmd {
+            NodeCmd::SeatGrant(grant) => {
+                self.seat
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .grant_seat(grant.clone(), Instant::now());
+                Some(CommandOutcome::Ok)
+            }
+            NodeCmd::SeatRevoke { epoch } => {
+                let (reports, git_targets) = self
+                    .seat
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .revoke_epoch(*epoch);
+                self.cleanup_revoked_lanes(*epoch);
+                if git_targets.is_empty() {
+                    for sr in reports {
+                        let _ = self.out_tx.send(NodeFrame::StaleReport(sr));
+                    }
+                } else {
+                    let out_tx = self.out_tx.clone();
+                    tokio::spawn(async move {
+                        let hydrated = populate_stale_git_info_async(reports, git_targets).await;
+                        for sr in hydrated {
+                            let _ = out_tx.send(NodeFrame::StaleReport(sr));
+                        }
+                    });
+                }
+                Some(CommandOutcome::Ok)
+            }
+            NodeCmd::Cancel { fence } => {
+                self.cancel_lane_inline(&fence.lane);
+                Some(CommandOutcome::Ok)
+            }
+            NodeCmd::Drain { .. } => {
+                self.draining.store(true, Ordering::SeqCst);
+                Some(CommandOutcome::Ok)
+            }
+            NodeCmd::Answer { .. } => Some(CommandOutcome::Rejected {
+                reason: "NodeCmd::Answer is unsupported under D21 auto-allow mode".into(),
+            }),
+            NodeCmd::ProjectUnwatch { root_path } => {
+                self.watched_projects
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(root_path);
+                Some(CommandOutcome::Ok)
+            }
+            _ => None,
+        }
+    }
+
+    /// Execute a command directly (used by unit tests).
     async fn execute_command(self: &Arc<Self>, cmd: NodeCommand) -> CommandResult {
         {
             let seen = self.seen_commands.lock().unwrap_or_else(|p| p.into_inner());
@@ -389,23 +687,32 @@ impl RuntimeInner {
                 };
             }
         }
-        let outcome = self.dispatch_cmd(cmd.cmd).await;
-        {
-            let mut seen = self.seen_commands.lock().unwrap_or_else(|p| p.into_inner());
-            if seen.len() > 1024 {
-                seen.clear();
-            }
-            seen.insert(cmd.id.clone(), outcome.clone());
-        }
+        let outcome = if let Some(inline_out) = self.try_dispatch_inline(&cmd.cmd) {
+            inline_out
+        } else {
+            let starting = match &cmd.cmd {
+                NodeCmd::StartSession(start) => {
+                    Some(self.register_starting(&start.fence.lane, start.fence.epoch))
+                }
+                _ => None,
+            };
+            self.dispatch_cmd_async(cmd.cmd, starting).await
+        };
+        self.cache_command_outcome(&cmd.id, &outcome);
         CommandResult {
             id: cmd.id,
             outcome,
         }
     }
 
-    /// Non-blocking command entry point for `run_loop`: handles idempotency & spawns execution
-    /// so no command can stall heartbeats, MCP forwarding, `Cancel`, `interject`, or `SeatRevoke`.
-    fn spawn_command(self: &Arc<Self>, cmd: NodeCommand) {
+    /// Ordered command entry point for `run_loop` (必修 1):
+    /// - Instant control commands (`SeatGrant`, `SeatRevoke`, `Cancel`, `Drain`, `Answer`,
+    ///   `ProjectUnwatch`) execute **inline in exact arrival order** so `SeatGrant` always takes
+    ///   effect before a following `StartSession` and `Cancel`/`SeatRevoke` take effect immediately.
+    /// - `StartSession` registers a [`StartingHandle`] inline BEFORE spawning so `Cancel` /
+    ///   `SeatRevoke` arriving during the process-spawn / `session/new` window aborts it cleanly.
+    /// - Long-running commands spawn asynchronously so heartbeats & MCP never stall.
+    fn handle_incoming_command(self: &Arc<Self>, cmd: NodeCommand) {
         {
             let seen = self.seen_commands.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(cached) = seen.get(&cmd.id) {
@@ -416,6 +723,14 @@ impl RuntimeInner {
                 return;
             }
         }
+        if let Some(outcome) = self.try_dispatch_inline(&cmd.cmd) {
+            self.cache_command_outcome(&cmd.id, &outcome);
+            let _ = self.out_tx.send(NodeFrame::Result(CommandResult {
+                id: cmd.id,
+                outcome,
+            }));
+            return;
+        }
         {
             let mut inflight = self
                 .in_flight_commands
@@ -425,17 +740,18 @@ impl RuntimeInner {
                 return;
             }
         }
+        // Register StartSession's cancellation handle inline BEFORE spawning (必修 1)!
+        let starting = match &cmd.cmd {
+            NodeCmd::StartSession(start) => {
+                Some(self.register_starting(&start.fence.lane, start.fence.epoch))
+            }
+            _ => None,
+        };
         let me = self.clone();
         tokio::spawn(async move {
             let cmd_id = cmd.id.clone();
-            let outcome = me.dispatch_cmd(cmd.cmd).await;
-            {
-                let mut seen = me.seen_commands.lock().unwrap_or_else(|p| p.into_inner());
-                if seen.len() > 1024 {
-                    seen.clear();
-                }
-                seen.insert(cmd_id.clone(), outcome.clone());
-            }
+            let outcome = me.dispatch_cmd_async(cmd.cmd, starting).await;
+            me.cache_command_outcome(&cmd_id, &outcome);
             me.in_flight_commands
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -447,31 +763,26 @@ impl RuntimeInner {
         });
     }
 
-    async fn dispatch_cmd(self: &Arc<Self>, cmd: NodeCmd) -> CommandOutcome {
+    async fn dispatch_cmd_async(
+        self: &Arc<Self>,
+        cmd: NodeCmd,
+        starting: Option<StartingHandle>,
+    ) -> CommandOutcome {
         match cmd {
-            NodeCmd::StartSession(start) => self.cmd_start_session(*start).await,
+            NodeCmd::StartSession(start) => {
+                let handle = starting.unwrap_or_else(|| {
+                    self.register_starting(&start.fence.lane, start.fence.epoch)
+                });
+                self.cmd_start_session(*start, handle).await
+            }
             NodeCmd::Prompt {
                 fence,
                 input,
                 interject,
                 bridge,
             } => self.cmd_prompt(fence, input, interject, bridge).await,
-            NodeCmd::Cancel { fence } => {
-                let ml = self
-                    .lanes
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get(&fence.lane)
-                    .cloned();
-                if let Some(ml) = ml {
-                    ml.signal_cancel();
-                }
-                CommandOutcome::Ok
-            }
-            NodeCmd::Answer { .. } => CommandOutcome::Rejected {
-                reason: "NodeCmd::Answer is unsupported under D21 auto-allow mode".into(),
-            },
             NodeCmd::Release { fence } => {
+                self.cancel_lane_inline(&fence.lane);
                 let ml = self
                     .lanes
                     .lock()
@@ -497,25 +808,6 @@ impl RuntimeInner {
             }
             NodeCmd::Compact { fence } => self.cmd_compact(fence).await,
             NodeCmd::OneShot(req) => self.cmd_oneshot(req).await,
-            NodeCmd::SeatGrant(grant) => {
-                self.seat
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .grant_seat(grant, Instant::now());
-                CommandOutcome::Ok
-            }
-            NodeCmd::SeatRevoke { epoch } => {
-                let reports = self
-                    .seat
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .revoke_epoch(epoch);
-                self.cleanup_revoked_lanes(epoch);
-                for sr in reports {
-                    let _ = self.out_tx.send(NodeFrame::StaleReport(sr));
-                }
-                CommandOutcome::Ok
-            }
             NodeCmd::Probe { agent } => {
                 let Some(patch) = self.config.agents.get(&agent.agent).cloned() else {
                     return CommandOutcome::Probe {
@@ -546,23 +838,21 @@ impl RuntimeInner {
                 let _ = self.out_tx.send(self.build_version_frame());
                 CommandOutcome::Probe { ok, class }
             }
-            NodeCmd::Drain { .. } => {
-                self.draining.store(true, Ordering::SeqCst);
-                CommandOutcome::Ok
-            }
             NodeCmd::RunCommand {
                 fence,
                 command,
                 cwd,
             } => self.cmd_run_command(fence, &command, &cwd).await,
-            NodeCmd::WorktreeRemove { path } => match remove_worktree(Path::new(&path)) {
-                Ok(()) => CommandOutcome::Ok,
-                Err(e) => CommandOutcome::Failed {
-                    class: ProtoErrorClass::Other,
-                    message: e.to_string(),
-                },
-            },
-            NodeCmd::GitDiff(req) => match compute_git_diff(&req) {
+            NodeCmd::WorktreeRemove { path } => {
+                match remove_worktree_async(PathBuf::from(path)).await {
+                    Ok(()) => CommandOutcome::Ok,
+                    Err(e) => CommandOutcome::Failed {
+                        class: ProtoErrorClass::Other,
+                        message: e.to_string(),
+                    },
+                }
+            }
+            NodeCmd::GitDiff(req) => match compute_git_diff_async(req).await {
                 Ok(diff) => CommandOutcome::Diff(diff),
                 Err(e) => CommandOutcome::Failed {
                     class: ProtoErrorClass::Other,
@@ -577,14 +867,11 @@ impl RuntimeInner {
                     .insert(root_path, report.hash.clone());
                 CommandOutcome::ProjectFile(report)
             }
-            NodeCmd::ProjectUnwatch { root_path } => {
-                self.watched_projects
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .remove(&root_path);
-                CommandOutcome::Ok
-            }
             NodeCmd::RulesSync(rules) => sync_managed_rules(&self.config.home_dir, &rules),
+            // Inline commands should have been caught by `try_dispatch_inline`, handle defensively.
+            other => self
+                .try_dispatch_inline(&other)
+                .unwrap_or(CommandOutcome::Ok),
         }
     }
 
@@ -595,27 +882,34 @@ impl RuntimeInner {
                 message: format!("unknown agent `{}`", req.agent.agent),
             };
         };
-        if let Err(e) = patch.for_one_shot() {
-            return CommandOutcome::Rejected { reason: e.message };
-        }
 
         // Load any explicitly requested data blobs received via `HubToNode::Blob`; reject if missing
-        // instead of silently passing `&[]`.
-        let mut data_blobs: Vec<(BlobRef, Vec<u8>)> = Vec::with_capacity(req.data.len());
-        for blob_ref in &req.data {
-            let path_opt = self
+        // without consuming partial blobs, then remove & delete temp files immediately after read.
+        let consumed_files: Vec<(BlobRef, NamedTempFile)> = {
+            let mut map = self
                 .received_blobs
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(blob_ref)
-                .map(|f| f.path().to_path_buf());
-            let Some(path) = path_opt else {
-                return CommandOutcome::Rejected {
-                    reason: format!("missing one-shot data blob `{blob_ref}`"),
-                };
-            };
-            match tokio::fs::read(&path).await {
-                Ok(bytes) => data_blobs.push((blob_ref.clone(), bytes)),
+                .unwrap_or_else(|p| p.into_inner());
+            for blob_ref in &req.data {
+                if !map.contains_key(blob_ref) {
+                    return CommandOutcome::Rejected {
+                        reason: format!("missing one-shot data blob `{blob_ref}`"),
+                    };
+                }
+            }
+            let mut taken = Vec::with_capacity(req.data.len());
+            for blob_ref in &req.data {
+                if let Some(f) = map.remove(blob_ref) {
+                    taken.push((blob_ref.clone(), f));
+                }
+            }
+            taken
+        };
+
+        let mut data_blobs: Vec<(BlobRef, Vec<u8>)> = Vec::with_capacity(consumed_files.len());
+        for (blob_ref, temp_file) in consumed_files {
+            match tokio::fs::read(temp_file.path()).await {
+                Ok(bytes) => data_blobs.push((blob_ref, bytes)),
                 Err(e) => {
                     return CommandOutcome::Failed {
                         class: ProtoErrorClass::Other,
@@ -623,8 +917,10 @@ impl RuntimeInner {
                     };
                 }
             }
+            // `temp_file` drops here and removes the file from disk immediately.
         }
 
+        // D22: agy/pi/generic are NOT refused; `run_oneshot` logs audit & sets `native_tools_unrestricted`.
         match run_oneshot(
             &patch,
             &req,
@@ -642,7 +938,27 @@ impl RuntimeInner {
         }
     }
 
-    async fn cmd_start_session(self: &Arc<Self>, start: StartSession) -> CommandOutcome {
+    async fn cmd_start_session(
+        self: &Arc<Self>,
+        start: StartSession,
+        starting: StartingHandle,
+    ) -> CommandOutcome {
+        let lane_id = start.fence.lane.clone();
+        let outcome = self.cmd_start_session_inner(start, &starting).await;
+        self.clear_starting(&lane_id, starting.id);
+        outcome
+    }
+
+    async fn cmd_start_session_inner(
+        self: &Arc<Self>,
+        start: StartSession,
+        starting: &StartingHandle,
+    ) -> CommandOutcome {
+        if starting.is_aborted() {
+            return CommandOutcome::Rejected {
+                reason: starting.abort_reason().into(),
+            };
+        }
         if self.draining.load(Ordering::SeqCst) {
             return CommandOutcome::Rejected {
                 reason: "node is draining".into(),
@@ -671,19 +987,29 @@ impl RuntimeInner {
             };
         };
 
-        // G: Enforce real read-only configuration before spawning any agent process.
-        let effective_patch = match start.mode {
-            SessionMode::Widest => base_patch,
-            SessionMode::ReadOnly => match base_patch.for_read_only() {
-                Ok(p) => p,
-                Err(e) => {
-                    return CommandOutcome::Rejected { reason: e.message };
-                }
-            },
+        // D23: Claude enforces read-only (`enforced=true`); agy/pi run normal mode + before/after
+        // workspace diff audit (`enforced=false`).
+        let (effective_patch, ro_enforced) = match start.mode {
+            SessionMode::Widest => (base_patch, false),
+            SessionMode::ReadOnly => {
+                let ro = base_patch.for_read_only();
+                (ro.patch, ro.enforced)
+            }
         };
 
-        let cwd = match prepare_workdir(&start.workdir, &self.config.cache_dir, &start.fence.lane.0)
-        {
+        let Some(cwd_res) = starting
+            .run_cancellable(prepare_workdir_async(
+                start.workdir.clone(),
+                self.config.cache_dir.clone(),
+                start.fence.lane.0.clone(),
+            ))
+            .await
+        else {
+            return CommandOutcome::Rejected {
+                reason: starting.abort_reason().into(),
+            };
+        };
+        let cwd = match cwd_res {
             Ok(p) => p,
             Err(e) => {
                 return CommandOutcome::Failed {
@@ -696,54 +1022,104 @@ impl RuntimeInner {
         let redactor = Redactor::new().with_secret(start.bridge.token.0.clone());
 
         #[cfg(unix)]
-        let (bridge_opt, mcp_servers) = match HubMcpBridge::start(
-            &self.config.node_exe,
-            start.fence.lane.clone(),
-            start.bridge.token.clone(),
-            self.mcp_tx.clone(),
-            vec![],
-        )
-        .await
-        {
-            Ok(b) => {
-                let srv = b.mcp_server("untread");
-                (Some(b), vec![srv])
-            }
-            Err(e) => {
-                return CommandOutcome::Failed {
-                    class: ProtoErrorClass::Other,
-                    message: format!("start MCP bridge: {e}"),
+        let (bridge_opt, mcp_servers) = {
+            let Some(bridge_res) = starting
+                .run_cancellable(HubMcpBridge::start(
+                    &self.config.node_exe,
+                    start.fence.lane.clone(),
+                    start.bridge.token.clone(),
+                    self.mcp_tx.clone(),
+                    vec![],
+                ))
+                .await
+            else {
+                return CommandOutcome::Rejected {
+                    reason: starting.abort_reason().into(),
                 };
+            };
+            match bridge_res {
+                Ok(b) => {
+                    let srv = b.mcp_server("untread");
+                    (Some(b), vec![srv])
+                }
+                Err(e) => {
+                    return CommandOutcome::Failed {
+                        class: ProtoErrorClass::Other,
+                        message: format!("start MCP bridge: {e}"),
+                    };
+                }
             }
         };
         #[cfg(not(unix))]
         let mcp_servers = vec![];
 
-        // K: Seed per-lane ProgressRecord from hub injection (if present).
+        let stop_start_bridge = |#[cfg(unix)] bridge_opt: Option<HubMcpBridge>| {
+            #[cfg(unix)]
+            if let Some(b) = bridge_opt {
+                b.clear_token();
+                b.stop();
+            }
+        };
+
+        // K: Seed per-lane ProgressRecord from hub injection (structured `Injection.progress` first).
         let seeded_progress =
             ProgressRecord::from_injection(start.fence.lane.clone(), &start.injection);
 
         let rules_text = read_managed_rules_text(&self.config.home_dir);
-        let persona = build_session_persona(
+        let mut persona = build_session_persona(
             &start.injection,
             rules_text.as_deref(),
             seeded_progress.as_ref(),
         );
+        if start.mode == SessionMode::ReadOnly && !ro_enforced {
+            persona.push_str(
+                "\n\n[Read-only role (D23)] Do NOT modify, create, delete, or revert any files in the workspace.",
+            );
+        }
         let spec = SessionSpec {
             cwd: cwd.clone(),
             mcp_servers,
             persona: Some(persona),
         };
 
-        let mut lane = match Lane::connect(effective_patch.clone(), &cwd).await {
+        let Some(connect_res) = starting
+            .run_cancellable(Lane::connect(effective_patch.clone(), &cwd))
+            .await
+        else {
+            stop_start_bridge(
+                #[cfg(unix)]
+                bridge_opt,
+            );
+            return CommandOutcome::Rejected {
+                reason: starting.abort_reason().into(),
+            };
+        };
+        let mut lane = match connect_res {
             Ok(l) => l,
             Err(e) => {
+                stop_start_bridge(
+                    #[cfg(unix)]
+                    bridge_opt,
+                );
                 return CommandOutcome::Failed {
                     class: e.class.to_protocol(),
                     message: redactor.redact(&e.message),
                 };
             }
         };
+        starting
+            .child_pid
+            .store(lane.pid().unwrap_or(0), Ordering::SeqCst);
+        if starting.is_aborted() {
+            lane.shutdown().await;
+            stop_start_bridge(
+                #[cfg(unix)]
+                bridge_opt,
+            );
+            return CommandOutcome::Rejected {
+                reason: starting.abort_reason().into(),
+            };
+        }
 
         let mut resumed = false;
         let resume_target = start.resume.clone().or_else(|| {
@@ -753,58 +1129,144 @@ impl RuntimeInner {
                 .get(&start.fence.lane)
                 .cloned()
         });
-        if let Some(ref sid) = resume_target
-            && ((lane.caps.resume && lane.resume_session(sid, &spec).await.is_ok())
-                || (lane.caps.load && lane.load_session(sid, &spec).await.is_ok()))
-        {
-            resumed = true;
+        if let Some(ref sid) = resume_target {
+            if lane.caps.resume {
+                match starting
+                    .run_cancellable(lane.resume_session(sid, &spec))
+                    .await
+                {
+                    Some(Ok(_)) => resumed = true,
+                    Some(Err(_)) => {}
+                    None => {
+                        lane.shutdown().await;
+                        stop_start_bridge(
+                            #[cfg(unix)]
+                            bridge_opt,
+                        );
+                        return CommandOutcome::Rejected {
+                            reason: starting.abort_reason().into(),
+                        };
+                    }
+                }
+            }
+            if !resumed && lane.caps.load {
+                match starting
+                    .run_cancellable(lane.load_session(sid, &spec))
+                    .await
+                {
+                    Some(Ok(_)) => resumed = true,
+                    Some(Err(_)) => {}
+                    None => {
+                        lane.shutdown().await;
+                        stop_start_bridge(
+                            #[cfg(unix)]
+                            bridge_opt,
+                        );
+                        return CommandOutcome::Rejected {
+                            reason: starting.abort_reason().into(),
+                        };
+                    }
+                }
+            }
         }
-        if !resumed && let Err(e) = lane.new_session(&spec).await {
-            lane.shutdown().await;
-            return CommandOutcome::Failed {
-                class: e.class.to_protocol(),
-                message: redactor.redact(&e.message),
-            };
+        if !resumed {
+            match starting.run_cancellable(lane.new_session(&spec)).await {
+                Some(Ok(_)) => {}
+                Some(Err(e)) => {
+                    lane.shutdown().await;
+                    stop_start_bridge(
+                        #[cfg(unix)]
+                        bridge_opt,
+                    );
+                    return CommandOutcome::Failed {
+                        class: e.class.to_protocol(),
+                        message: redactor.redact(&e.message),
+                    };
+                }
+                None => {
+                    lane.shutdown().await;
+                    stop_start_bridge(
+                        #[cfg(unix)]
+                        bridge_opt,
+                    );
+                    return CommandOutcome::Rejected {
+                        reason: starting.abort_reason().into(),
+                    };
+                }
+            }
         }
 
-        // G: Never swallow ReadOnly mode-switch errors!
-        if start.mode == SessionMode::ReadOnly {
-            if let Err(e) = lane.apply_session_mode(SessionMode::ReadOnly).await {
+        // Apply session mode: for enforced Claude ReadOnly, mode-switch failure is fatal.
+        match starting
+            .run_cancellable(lane.apply_session_mode(start.mode))
+            .await
+        {
+            Some(Ok(_)) => {}
+            Some(Err(e)) if start.mode == SessionMode::ReadOnly && ro_enforced => {
                 lane.shutdown().await;
+                stop_start_bridge(
+                    #[cfg(unix)]
+                    bridge_opt,
+                );
                 return CommandOutcome::Failed {
                     class: e.class.to_protocol(),
                     message: format!("failed to enter enforced read-only mode: {}", e.message),
                 };
             }
-        } else {
-            let _ = lane.apply_session_mode(start.mode).await;
+            Some(Err(_)) => {}
+            None => {
+                lane.shutdown().await;
+                stop_start_bridge(
+                    #[cfg(unix)]
+                    bridge_opt,
+                );
+                return CommandOutcome::Rejected {
+                    reason: starting.abort_reason().into(),
+                };
+            }
         }
-        let _ = lane.apply_model(start.agent.model.as_deref()).await;
+        if starting
+            .run_cancellable(lane.apply_model(start.agent.model.as_deref()))
+            .await
+            .is_none()
+        {
+            lane.shutdown().await;
+            stop_start_bridge(
+                #[cfg(unix)]
+                bridge_opt,
+            );
+            return CommandOutcome::Rejected {
+                reason: starting.abort_reason().into(),
+            };
+        }
 
         let initial_policy = match start.mode {
             SessionMode::Widest => PermissionPolicy::AutoAllowAlways,
-            SessionMode::ReadOnly => PermissionPolicy::ReadOnly,
+            SessionMode::ReadOnly => {
+                if ro_enforced {
+                    PermissionPolicy::ReadOnly
+                } else {
+                    PermissionPolicy::AutoAllowAlways
+                }
+            }
         };
         let shared_policy = SharedPermissionPolicy::new(initial_policy);
         let lane_handle = lane.handle();
         let child_pid = lane.pid().unwrap_or(0);
         let session_ref = lane.session_id.clone();
 
+        let init_turn_seq = next_snapshot_seq_async(
+            cwd.clone(),
+            start.fence.lane.0.clone(),
+            start.fence.epoch.unwrap_or(0),
+        )
+        .await;
+        let repo_for_seat = is_git_repo_async(cwd.clone()).await.then_some(cwd.clone());
+
+        // 必修 1: Re-check cancellation, draining, and `can_start_turn` right before registering
+        // the lane into `seat` and `lanes`, so a `Cancel` or `SeatRevoke` during startup can NEVER
+        // leave a zombie lane or stale-epoch heartbeat behind!
         let event_seq = Arc::new(AtomicU64::new(1));
-        let seq = event_seq.fetch_add(1, Ordering::SeqCst);
-        self.emit_event(AgentEventFrame {
-            fence: start.fence.clone(),
-            seq,
-            ts: now_ms(),
-            event: AgentEvent::SessionStarted {
-                session_ref: session_ref.clone(),
-                resumed,
-            },
-        });
-
-        let init_turn_seq =
-            next_snapshot_seq(&cwd, &start.fence.lane.0, start.fence.epoch.unwrap_or(0));
-
         let ml = Arc::new(ManagedLane {
             lane: Arc::new(TokioMutex::new(Some(lane))),
             handle: Arc::new(StdRwLock::new(lane_handle.clone())),
@@ -818,53 +1280,96 @@ impl RuntimeInner {
             cwd: cwd.clone(),
             policy: shared_policy.clone(),
             turn_seq: Arc::new(AtomicU64::new(init_turn_seq)),
-            event_seq,
+            event_seq: event_seq.clone(),
             turn_running: Arc::new(AtomicBool::new(true)),
+            turn_gen: Arc::new(AtomicU64::new(0)),
             active_control: Arc::new(StdMutex::new(None)),
             #[cfg(unix)]
             bridge: Arc::new(StdMutex::new(bridge_opt)),
             progress: Arc::new(StdMutex::new(seeded_progress)),
         });
 
-        if is_seat {
-            self.seat
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .register_lane(ActiveSeatLane {
-                    fence: start.fence.clone(),
-                    session_ref,
-                    busy: true,
-                    waiting: false,
-                    handle: Some(lane_handle),
-                    permission_policy: shared_policy,
-                    normal_policy: initial_policy,
-                    turn_control: None,
-                    repo_path: is_git_repo(&cwd).then_some(cwd),
-                    completed_turns: vec![],
-                    fenced: false,
-                    next_seq: 100_000,
-                });
+        let register_err: Option<String> = {
+            let mut seat = self.seat.lock().unwrap_or_else(|p| p.into_inner());
+            if starting.is_aborted() {
+                Some(starting.abort_reason().to_string())
+            } else if self.draining.load(Ordering::SeqCst) {
+                Some("node is draining".to_string())
+            } else if let Err(e) = seat.can_start_turn(is_seat, start.fence.epoch, Instant::now()) {
+                Some(e.to_string())
+            } else {
+                if is_seat {
+                    seat.register_lane(ActiveSeatLane {
+                        fence: start.fence.clone(),
+                        session_ref: session_ref.clone(),
+                        busy: true,
+                        waiting: false,
+                        handle: Some(lane_handle),
+                        permission_policy: shared_policy,
+                        normal_policy: initial_policy,
+                        turn_control: None,
+                        repo_path: repo_for_seat,
+                        last_head: None,
+                        completed_turns: vec![],
+                        fenced: false,
+                        next_seq: 100_000,
+                    });
+                }
+                None
+            }
+        };
+        if let Some(reason) = register_err {
+            ml.shutdown_lane().await;
+            return CommandOutcome::Rejected { reason };
         }
 
-        // Replace any stale previous ManagedLane cleanly.
-        let prev = self
-            .lanes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(start.fence.lane.clone(), ml.clone());
+        // Replace any stale previous ManagedLane cleanly, re-checking `starting.is_aborted()`
+        // under the `lanes` lock so a `Cancel`/`SeatRevoke` arriving between `seat` and `lanes`
+        // locks can never leave a zombie lane behind.
+        let prev = {
+            let mut map = self.lanes.lock().unwrap_or_else(|p| p.into_inner());
+            if starting.is_aborted() {
+                drop(map);
+                if is_seat {
+                    self.seat
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove_lane(&start.fence.lane);
+                }
+                ml.shutdown_lane().await;
+                return CommandOutcome::Rejected {
+                    reason: starting.abort_reason().into(),
+                };
+            }
+            map.insert(start.fence.lane.clone(), ml.clone())
+        };
         if let Some(old_ml) = prev {
             old_ml.signal_cancel();
             tokio::spawn(async move { old_ml.shutdown_lane().await });
         }
 
+        let seq = event_seq.fetch_add(1, Ordering::SeqCst);
+        self.emit_event(AgentEventFrame {
+            fence: start.fence.clone(),
+            seq,
+            ts: now_ms(),
+            event: AgentEvent::SessionStarted {
+                session_ref,
+                resumed,
+            },
+        });
+
         self.spawn_turn_on_lane(
-            ml,
+            ml.clone(),
             start.fence.lane.clone(),
             start.fence,
             start.input.text,
             None,
             redactor,
         );
+        if starting.is_aborted() {
+            ml.signal_cancel();
+        }
         CommandOutcome::Ok
     }
 
@@ -979,10 +1484,7 @@ impl RuntimeInner {
         };
         let effective_patch = match ml.mode {
             SessionMode::Widest => base_patch,
-            SessionMode::ReadOnly => match base_patch.for_read_only() {
-                Ok(p) => p,
-                Err(e) => return CommandOutcome::Rejected { reason: e.message },
-            },
+            SessionMode::ReadOnly => base_patch.for_read_only().patch,
         };
 
         let rules_text = read_managed_rules_text(&self.config.home_dir);
@@ -1029,44 +1531,177 @@ impl RuntimeInner {
     }
 
     async fn cmd_run_command(&self, fence: Fence, command: &str, cwd: &str) -> CommandOutcome {
+        if self.draining.load(Ordering::SeqCst) {
+            return CommandOutcome::Rejected {
+                reason: "node is draining".into(),
+            };
+        }
+        let is_seat = fence.epoch.is_some();
+        if let Err(e) = self
+            .seat
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .can_start_turn(is_seat, fence.epoch, Instant::now())
+        {
+            return CommandOutcome::Rejected {
+                reason: e.to_string(),
+            };
+        }
+
         let redactor = Redactor::new();
         let mut cmd = TokioCommand::new("sh");
         cmd.args(["-c", command])
             .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let output = tokio::time::timeout(self.config.run_command_timeout, cmd.output()).await;
-        match output {
-            Ok(Ok(out)) => {
-                let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
-                let stderr = String::from_utf8_lossy(&out.stderr);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                return CommandOutcome::Failed {
+                    class: ProtoErrorClass::Other,
+                    message: e.to_string(),
+                };
+            }
+        };
+        let pid = child.id().unwrap_or(0);
+        let run_id = self.next_op_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let handle = RunningCommand {
+            id: run_id,
+            lane: fence.lane.clone(),
+            epoch: fence.epoch,
+            pid: Arc::new(AtomicU32::new(pid)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            fenced: Arc::new(AtomicBool::new(false)),
+            notify: Arc::new(Notify::new()),
+        };
+        self.running_commands
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(handle.clone());
+
+        let max_bytes = if self.config.run_command_max_output_bytes == 0 {
+            DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES
+        } else {
+            self.config.run_command_max_output_bytes
+        };
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_task = tokio::spawn(async move {
+            match stdout_pipe {
+                Some(r) => read_bounded(r, max_bytes).await,
+                None => (Vec::new(), false),
+            }
+        });
+        let stderr_task = tokio::spawn(async move {
+            match stderr_pipe {
+                Some(r) => read_bounded(r, max_bytes).await,
+                None => (Vec::new(), false),
+            }
+        });
+
+        let notified = handle.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        enum RunStop {
+            Exited(std::io::Result<std::process::ExitStatus>),
+            TimedOut,
+            Signalled,
+        }
+        let stop =
+            if handle.cancelled.load(Ordering::SeqCst) || handle.fenced.load(Ordering::SeqCst) {
+                RunStop::Signalled
+            } else {
+                tokio::select! {
+                    status = child.wait() => RunStop::Exited(status),
+                    _ = tokio::time::sleep(self.config.run_command_timeout) => RunStop::TimedOut,
+                    _ = &mut notified => RunStop::Signalled,
+                }
+            };
+
+        // Always kill the entire process group on timeout, cancel/fence, OR normal exit so
+        // background grandchildren spawned by `sh -c ...` cannot survive as orphans.
+        if pid > 0 {
+            kill_pid_group(pid);
+        }
+        if !matches!(stop, RunStop::Exited(_)) {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        self.running_commands
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|c| c.id != run_id);
+
+        let (stdout_bytes, stdout_trunc) = stdout_task.await.unwrap_or_default();
+        let (stderr_bytes, stderr_trunc) = stderr_task.await.unwrap_or_default();
+
+        if handle.fenced.load(Ordering::SeqCst) {
+            return CommandOutcome::Rejected {
+                reason: "RunCommand stopped: seat revoked".into(),
+            };
+        }
+        if handle.cancelled.load(Ordering::SeqCst) {
+            return CommandOutcome::Failed {
+                class: ProtoErrorClass::Other,
+                message: "RunCommand cancelled".into(),
+            };
+        }
+
+        match stop {
+            RunStop::Exited(Ok(status)) => {
+                let mut combined = String::from_utf8_lossy(&stdout_bytes).to_string();
+                let stderr = String::from_utf8_lossy(&stderr_bytes);
                 if !stderr.is_empty() {
                     if !combined.is_empty() {
                         combined.push('\n');
                     }
                     combined.push_str(&stderr);
                 }
+                let mut truncated = stdout_trunc || stderr_trunc;
+                if combined.len() > max_bytes {
+                    let mut end = max_bytes;
+                    while end > 0 && !combined.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    combined.truncate(end);
+                    truncated = true;
+                }
+                if truncated {
+                    combined.push_str("\n...[output truncated]");
+                }
                 let safe = redactor.redact(&combined);
+                let seq = self.next_command_seq(&fence.lane);
                 self.emit_event(AgentEventFrame {
                     fence,
-                    seq: 1,
+                    seq,
                     ts: now_ms(),
                     event: AgentEvent::CommandOutput {
                         text: safe,
-                        exit_code: out.status.code(),
+                        exit_code: status.code(),
                     },
                 });
                 CommandOutcome::Ok
             }
-            Ok(Err(e)) => CommandOutcome::Failed {
+            RunStop::Exited(Err(e)) => CommandOutcome::Failed {
                 class: ProtoErrorClass::Other,
                 message: e.to_string(),
             },
-            Err(_) => CommandOutcome::Failed {
+            RunStop::TimedOut => CommandOutcome::Failed {
                 class: ProtoErrorClass::Other,
                 message: format!(
                     "RunCommand timed out after {}s",
                     self.config.run_command_timeout.as_secs()
                 ),
+            },
+            RunStop::Signalled => CommandOutcome::Failed {
+                class: ProtoErrorClass::Other,
+                message: "RunCommand cancelled".into(),
             },
         }
     }
@@ -1111,13 +1746,7 @@ impl RuntimeInner {
         };
         let effective_patch = match ml.mode {
             SessionMode::Widest => base_patch,
-            SessionMode::ReadOnly => match base_patch.for_read_only() {
-                Ok(p) => p,
-                Err(_) => {
-                    ml.turn_running.store(false, Ordering::SeqCst);
-                    return;
-                }
-            },
+            SessionMode::ReadOnly => base_patch.for_read_only().patch,
         };
 
         // E & T: Wire TurnControl to SeatController::can_start_turn and register live fence/busy!
@@ -1129,7 +1758,9 @@ impl RuntimeInner {
             seat.can_start_turn(is_seat, check_epoch, Instant::now())
                 .map_err(|_| StopReason::Fenced)
         });
-        *ml.active_control.lock().unwrap_or_else(|p| p.into_inner()) = Some(control.clone());
+        let my_gen = ml.turn_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        *ml.active_control.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((my_gen, control.clone()));
         if is_seat {
             self.seat
                 .lock()
@@ -1139,6 +1770,14 @@ impl RuntimeInner {
 
         let me = self.clone();
         tokio::spawn(async move {
+            // D23: For ReadOnly roles (`review` / `patrol`), snapshot workspace before the turn so
+            // any unexpected edits (e.g. from agy normal-mode patrol) are reported in `TurnEnded`.
+            let before_ro_snap = if ml.mode == SessionMode::ReadOnly {
+                capture_workspace_snapshot_async(ml.cwd.clone()).await
+            } else {
+                None
+            };
+
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
             let me_fwd = me.clone();
             let fence_fwd = fence.clone();
@@ -1310,6 +1949,28 @@ impl RuntimeInner {
                 None => (StopReason::Cancelled, String::new()),
             };
 
+            // D23: Compare before/after workspace snapshot for ReadOnly roles (patrol/review).
+            let changed_during_review = if let Some(before) = before_ro_snap {
+                if let Some(after) = capture_workspace_snapshot_async(ml.cwd.clone()).await {
+                    let diff = diff_workspace_snapshots_async(ml.cwd.clone(), before, after).await;
+                    if !diff.is_empty() {
+                        tracing::info!(
+                            target: "ut_node::audit",
+                            lane = %lane_id.0,
+                            files = ?diff,
+                            "audit=readonly_workspace_mutated lane={} changed_during_review={:?}",
+                            lane_id.0,
+                            diff
+                        );
+                    }
+                    diff
+                } else {
+                    vec![]
+                }
+            } else {
+                vec![]
+            };
+
             // U: When fenced (lease expired or seat revoked), skip snapshot & rollover!
             let stop_reason = if control.is_fenced() && stop_reason != StopReason::Fenced {
                 StopReason::Fenced
@@ -1317,16 +1978,22 @@ impl RuntimeInner {
                 stop_reason
             };
             let (snapshot, head) = if stop_reason == StopReason::Fenced {
-                (None, inspect_head_state(&ml.cwd))
+                (None, inspect_head_state_async(ml.cwd.clone()).await)
             } else {
                 let turn_seq = ml.turn_seq.load(Ordering::SeqCst);
-                let snap = if is_git_repo(&ml.cwd) {
-                    create_turn_snapshot(&ml.cwd, &lane_id.0, fence.epoch.unwrap_or(0), turn_seq)
-                        .ok()
+                let snap = if is_git_repo_async(ml.cwd.clone()).await {
+                    create_turn_snapshot_async(
+                        ml.cwd.clone(),
+                        lane_id.0.clone(),
+                        fence.epoch.unwrap_or(0),
+                        turn_seq,
+                    )
+                    .await
+                    .ok()
                 } else {
                     None
                 };
-                let head = inspect_head_state(&ml.cwd);
+                let head = inspect_head_state_async(ml.cwd.clone()).await;
 
                 if let Some(lane) = lane_guard.as_mut() {
                     let last_stop = match stop_reason {
@@ -1365,7 +2032,12 @@ impl RuntimeInner {
             };
             drop(lane_guard);
 
-            *ml.active_control.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            {
+                let mut ac = ml.active_control.lock().unwrap_or_else(|p| p.into_inner());
+                if ac.as_ref().is_some_and(|(g, _)| *g == my_gen) {
+                    *ac = None;
+                }
+            }
             ml.turn_running.store(false, Ordering::SeqCst);
 
             let seq = ml.event_seq.fetch_add(1, Ordering::SeqCst);
@@ -1376,17 +2048,21 @@ impl RuntimeInner {
                 event: AgentEvent::TurnEnded {
                     stop_reason,
                     snapshot,
-                    head,
+                    head: head.clone(),
+                    changed_during_review,
                 },
             });
 
             if is_seat {
                 let mut seat = me.seat.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(h) = head {
+                    seat.update_lane_head(&lane_id, h);
+                }
                 if stop_reason == StopReason::EndTurn {
                     let short_summary: String = summary_text.chars().take(200).collect();
-                    seat.record_completed_turn(&lane_id, fence.run, short_summary);
+                    seat.record_completed_turn_for_fence(&lane_id, &fence, short_summary);
                 } else {
-                    seat.finish_turn(&lane_id);
+                    seat.finish_turn_if_fence(&lane_id, &fence);
                 }
             }
         });
@@ -1436,6 +2112,7 @@ impl RuntimeInner {
 
     fn handle_blob_chunk(&self, chunk: ut_protocol::api::BlobChunk) {
         let blob_ref = chunk.blob.clone();
+        let blobs_dir = self.config.cache_dir.join("blobs");
         let rec = {
             let mut inflight = self
                 .blob_in_flight
@@ -1443,7 +2120,7 @@ impl RuntimeInner {
                 .unwrap_or_else(|p| p.into_inner());
             match inflight.remove(&blob_ref) {
                 Some(r) => r,
-                None => match BlobReceiver::new(blob_ref.clone()) {
+                None => match BlobReceiver::new_in(blob_ref.clone(), &blobs_dir) {
                     Ok(r) => r,
                     Err(e) => {
                         tracing::warn!(blob = %blob_ref.0, error = %e, "failed to create BlobReceiver");
@@ -1470,7 +2147,57 @@ impl RuntimeInner {
             }
         }
     }
+
+    async fn shutdown_all_inner(&self) {
+        // 1. Abort all in-flight StartSessions and kill any spawned children.
+        let starts: Vec<StartingHandle> = self
+            .starting_lanes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain()
+            .map(|(_, h)| h)
+            .collect();
+        for h in starts {
+            h.cancel();
+        }
+        // 2. Kill all active RunCommand process groups.
+        let cmds: Vec<RunningCommand> = self
+            .running_commands
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+            .collect();
+        for c in cmds {
+            c.cancel();
+        }
+        // 3. Cancel & shut down all active ManagedLanes and MCP bridges.
+        let all: Vec<Arc<ManagedLane>> = self
+            .lanes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain()
+            .map(|(_, ml)| ml)
+            .collect();
+        for ml in &all {
+            ml.signal_cancel();
+        }
+        for ml in all {
+            ml.shutdown_lane().await;
+        }
+        // 4. Drop any remaining received temp blobs so temp files are removed cleanly.
+        self.received_blobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+        self.blob_in_flight
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
 }
+
+/// Cloneable closure for reading a lane's live child OS PID while `run_loop` is running.
+pub type LanePidLookup = Arc<dyn Fn(&LaneId) -> Option<u32> + Send + Sync>;
 
 /// Core `/node/v1` runtime state.
 pub struct NodeRuntime {
@@ -1483,6 +2210,11 @@ pub struct NodeRuntime {
 
 impl NodeRuntime {
     pub fn new(config: NodeConfig) -> Self {
+        // Sweep any orphaned temp blob files from prior runs under `<cache_dir>/blobs`.
+        let blobs_dir = config.cache_dir.join("blobs");
+        if blobs_dir.exists() {
+            let _ = std::fs::remove_dir_all(&blobs_dir);
+        }
         let pins_path = config.cache_dir.join("external-pins.json");
         let pins = ExternalPinStore::load(&pins_path).unwrap_or_default();
         let (out_tx, out_rx) = mpsc::unbounded_channel();
@@ -1496,6 +2228,10 @@ impl NodeRuntime {
             pins: Arc::new(StdMutex::new(pins)),
             cached_probes: Arc::new(StdMutex::new(Vec::new())),
             lanes: Arc::new(StdMutex::new(HashMap::new())),
+            starting_lanes: Arc::new(StdMutex::new(HashMap::new())),
+            running_commands: Arc::new(StdMutex::new(Vec::new())),
+            command_seqs: Arc::new(StdMutex::new(HashMap::new())),
+            next_op_id: Arc::new(AtomicU64::new(0)),
             session_refs: Arc::new(StdMutex::new(HashMap::new())),
             seen_commands: Arc::new(StdMutex::new(HashMap::new())),
             in_flight_commands: Arc::new(StdMutex::new(HashSet::new())),
@@ -1536,6 +2272,33 @@ impl NodeRuntime {
 
     pub fn seat_handle(&self) -> Arc<StdMutex<SeatController>> {
         self.inner.seat.clone()
+    }
+
+    /// Return the OS PID of the currently running ACP agent child for `lane`, if any.
+    pub fn lane_child_pid(&self, lane: &LaneId) -> Option<u32> {
+        let pid = self
+            .inner
+            .lanes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(lane)
+            .map(|ml| ml.child_pid.load(Ordering::SeqCst))
+            .unwrap_or(0);
+        (pid > 0).then_some(pid)
+    }
+
+    /// Cloneable PID lookup closure usable concurrently while `run_loop` borrows `&mut self`.
+    pub fn lane_pid_lookup(&self) -> LanePidLookup {
+        let lanes = self.inner.lanes.clone();
+        Arc::new(move |lane: &LaneId| {
+            let pid = lanes
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(lane)
+                .map(|ml| ml.child_pid.load(Ordering::SeqCst))
+                .unwrap_or(0);
+            (pid > 0).then_some(pid)
+        })
     }
 
     /// Build [`NodeHello`] for handshake authentication or pairing.
@@ -1583,23 +2346,77 @@ impl NodeRuntime {
         self.inner.execute_command(cmd).await
     }
 
-    /// Explicitly cancel & shut down every managed lane and MCP bridge before process exit (B).
+    /// Explicitly cancel & shut down every managed lane, starting lane, running command, and MCP
+    /// bridge before process exit (B).
     pub async fn shutdown_all(&mut self) {
         self.lease_stop.notify_waiters();
-        let all: Vec<Arc<ManagedLane>> = self
-            .inner
-            .lanes
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .drain()
-            .map(|(_, ml)| ml)
-            .collect();
-        for ml in &all {
-            ml.signal_cancel();
+        self.inner.shutdown_all_inner().await;
+    }
+
+    /// Drain any `NodeFrame::Event` frames sitting in `out_rx` on disconnect into `SeatController`'s
+    /// buffer (in original order ahead of newer post-disconnect events), preserving non-Event frames
+    /// in `out_tx` (同批 5).
+    fn drain_out_rx_events_into_seat(
+        &self,
+        out_rx: &mut mpsc::UnboundedReceiver<NodeFrame>,
+        first_unsent: Option<AgentEventFrame>,
+    ) {
+        let mut events = Vec::new();
+        if let Some(ev) = first_unsent {
+            events.push(ev);
         }
-        for ml in all {
-            ml.shutdown_lane().await;
+        let mut non_events = Vec::new();
+        while let Ok(frame) = out_rx.try_recv() {
+            match frame {
+                NodeFrame::Event(ev) => events.push(ev),
+                other => non_events.push(other),
+            }
         }
+        for other in non_events {
+            let _ = self.inner.out_tx.send(other);
+        }
+        if !events.is_empty() {
+            self.inner
+                .seat
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .requeue_buffered_events_front(events);
+        }
+    }
+
+    /// Flush buffered events over `link` in order; on send failure marks disconnect, drains any
+    /// queued `out_rx` events ahead of post-disconnect buffered events, and puts `unsent` at the
+    /// very front so `[unsent..., out_rx..., post_disconnect...]` preserves exact seq order (必修 2 + 同批 5).
+    async fn flush_buffered_events(
+        &self,
+        link: &mut RelayLink,
+        mut buffered_events: Vec<AgentEventFrame>,
+        out_rx: Option<&mut mpsc::UnboundedReceiver<NodeFrame>>,
+    ) -> Result<(), LinkError> {
+        order_events_per_fence_by_seq(&mut buffered_events);
+        let mut iter = buffered_events.into_iter();
+        while let Some(ev) = iter.next() {
+            if let Err(e) = link.send_frame(&NodeFrame::Event(ev.clone())).await {
+                let mut unsent = Vec::new();
+                unsent.push(ev);
+                unsent.extend(iter);
+                self.inner
+                    .seat
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .on_disconnect();
+                if let Some(rx) = out_rx {
+                    self.drain_out_rx_events_into_seat(rx, None);
+                }
+                self.inner
+                    .seat
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .requeue_buffered_events_front(unsent);
+                return Err(e);
+            }
+        }
+        Ok(())
     }
 
     /// Run the duplex `/node/v1` event loop on an authenticated [`RelayLink`] until closed or
@@ -1610,6 +2427,30 @@ impl NodeRuntime {
         welcome: NodeWelcome,
         mut shutdown_rx: oneshot::Receiver<()>,
     ) -> Result<(), LinkError> {
+        //同批 5: Move any stray `NodeFrame::Event` left in `out_rx` before reconnect into the seat
+        // buffer BEFORE `on_reconnect`, so SameEpoch flushes them in strict seq order and
+        // EpochChanged discards stale-epoch events completely!
+        if let Some(ref mut rx) = self.out_rx {
+            let mut stray_events = Vec::new();
+            let mut non_events = Vec::new();
+            while let Ok(frame) = rx.try_recv() {
+                match frame {
+                    NodeFrame::Event(ev) => stray_events.push(ev),
+                    other => non_events.push(other),
+                }
+            }
+            for other in non_events {
+                let _ = self.inner.out_tx.send(other);
+            }
+            if !stray_events.is_empty() {
+                self.inner
+                    .seat
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .requeue_buffered_events_front(stray_events);
+            }
+        }
+
         let initial_epoch = welcome.seat.as_ref().map(|s| s.epoch);
         let reconnect_outcome = self
             .inner
@@ -1628,24 +2469,22 @@ impl NodeRuntime {
             ReconnectOutcome::SameEpoch {
                 buffered_events, ..
             } => {
-                for ev in buffered_events {
-                    if let Err(e) = link.send_frame(&NodeFrame::Event(ev)).await {
-                        self.inner
-                            .seat
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .on_disconnect();
-                        return Err(e);
-                    }
-                }
+                let mut rx_opt = self.out_rx.take();
+                let res = self
+                    .flush_buffered_events(link, buffered_events, rx_opt.as_mut())
+                    .await;
+                self.out_rx = rx_opt;
+                res?;
             }
             ReconnectOutcome::EpochChanged {
                 old_epoch,
                 stale_reports,
+                git_targets,
                 ..
             } => {
                 self.inner.cleanup_revoked_lanes(old_epoch);
-                for sr in stale_reports {
+                let hydrated = populate_stale_git_info_async(stale_reports, git_targets).await;
+                for sr in hydrated {
                     if let Err(e) = link.send_frame(&NodeFrame::StaleReport(sr)).await {
                         self.inner
                             .seat
@@ -1707,6 +2546,7 @@ impl NodeRuntime {
         let mut watch_tick = tokio::time::interval(Duration::from_secs(2));
         watch_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
+        let mut drained_on_disconnect = false;
         let result = loop {
             tokio::select! {
                 _ = &mut shutdown_rx => {
@@ -1741,12 +2581,42 @@ impl NodeRuntime {
                     }
                 }
                 Some(frame) = out_rx.recv() => {
-                    if let Err(e) = link.send_frame(&frame).await {
-                        let mut seat = self.inner.seat.lock().unwrap_or_else(|p| p.into_inner());
-                        seat.on_disconnect();
-                        if let NodeFrame::Event(ev) = frame {
-                            seat.buffer_event(ev);
+                    // Re-verify epoch/fence right before writing an Event over the wire (同批 5).
+                    if let NodeFrame::Event(ev) = frame {
+                        let decision = {
+                            let mut seat = self.inner.seat.lock().unwrap_or_else(|p| p.into_inner());
+                            let is_seat = ev.fence.epoch.is_some();
+                            if let Some(ep) = ev.fence.epoch
+                                && seat.epoch_seen().is_some_and(|seen| seen > ep)
+                            {
+                                0u8 // stale -> drop
+                            } else {
+                                match seat.can_start_turn(is_seat, ev.fence.epoch, Instant::now()) {
+                                    Ok(()) => 1u8, // send now
+                                    Err(FenceError::NoSeat | FenceError::EpochMismatch { .. }) => 0u8,
+                                    Err(
+                                        FenceError::Disconnected
+                                        | FenceError::LeaseExpired { .. }
+                                        | FenceError::Fenced,
+                                    ) => {
+                                        seat.buffer_event(ev.clone());
+                                        2u8 // buffered
+                                    }
+                                }
+                            }
+                        };
+                        if decision == 1
+                            && let Err(e) = link.send_frame(&NodeFrame::Event(ev.clone())).await
+                        {
+                            self.inner.seat.lock().unwrap_or_else(|p| p.into_inner()).on_disconnect();
+                            self.drain_out_rx_events_into_seat(&mut out_rx, Some(ev));
+                            drained_on_disconnect = true;
+                            break Err(e);
                         }
+                    } else if let Err(e) = link.send_frame(&frame).await {
+                        self.inner.seat.lock().unwrap_or_else(|p| p.into_inner()).on_disconnect();
+                        self.drain_out_rx_events_into_seat(&mut out_rx, None);
+                        drained_on_disconnect = true;
                         break Err(e);
                     }
                 }
@@ -1798,25 +2668,34 @@ impl NodeRuntime {
                                         .on_heartbeat_ack(epoch, Instant::now());
                                     match outcome {
                                         AckOutcome::LeaseRenewed { buffered_events, .. } => {
-                                            for ev in buffered_events {
-                                                if let Err(e) = link.send_frame(&NodeFrame::Event(ev)).await {
-                                                    self.inner.seat.lock().unwrap_or_else(|p| p.into_inner()).on_disconnect();
-                                                    return Err(e);
-                                                }
+                                            // 必修 2: break Err(e) (never return Err(e)) so out_rx/mcp_rx
+                                            // are restored and unsent buffered events are re-queued!
+                                            if let Err(e) = self
+                                                .flush_buffered_events(link, buffered_events, Some(&mut out_rx))
+                                                .await
+                                            {
+                                                drained_on_disconnect = true;
+                                                break Err(e);
                                             }
                                         }
-                                        AckOutcome::EpochRevoked { old_epoch, stale_reports, .. } => {
-                                            // U: Also clean up managed lanes, agent processes & bridges!
+                                        AckOutcome::EpochRevoked {
+                                            old_epoch,
+                                            stale_reports,
+                                            git_targets,
+                                            ..
+                                        } => {
+                                            // U: Clean up managed lanes, starting lanes, RunCommands & bridges!
                                             self.inner.cleanup_revoked_lanes(old_epoch);
-                                            for sr in stale_reports {
+                                            let hydrated = populate_stale_git_info_async(stale_reports, git_targets).await;
+                                            for sr in hydrated {
                                                 let _ = link.send_frame(&NodeFrame::StaleReport(sr)).await;
                                             }
                                         }
                                     }
                                 }
                                 HubToNode::Command(cmd) => {
-                                    // A: Spawn command execution so event loop stays responsive!
-                                    self.inner.spawn_command(cmd);
+                                    // 必修 1: Inline control commands + ordered StartSession cancellation handle.
+                                    self.inner.handle_incoming_command(cmd);
                                 }
                                 HubToNode::McpResult(res) => {
                                     self.inner.handle_mcp_result(res);
@@ -1826,6 +2705,8 @@ impl NodeRuntime {
                                 }
                                 HubToNode::Refused(r) => {
                                     self.inner.seat.lock().unwrap_or_else(|p| p.into_inner()).on_disconnect();
+                                    // 低: Shut down all active lanes/commands before returning Refused.
+                                    self.inner.shutdown_all_inner().await;
                                     break Err(LinkError::Refused(r));
                                 }
                                 HubToNode::Challenge(_)
@@ -1843,6 +2724,19 @@ impl NodeRuntime {
             }
         };
 
+        // 同批 5: If we exited due to disconnect (and did not already drain into the seat buffer
+        // ahead of re-queued unsent events), transfer remaining `out_rx` events now.
+        if !drained_on_disconnect
+            && !self
+                .inner
+                .seat
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_connected()
+        {
+            self.drain_out_rx_events_into_seat(&mut out_rx, None);
+        }
+
         self.out_rx = Some(out_rx);
         #[cfg(unix)]
         {
@@ -1850,6 +2744,29 @@ impl NodeRuntime {
         }
         result
     }
+}
+
+async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> (Vec<u8>, bool) {
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = (max_bytes - out.len()).min(n);
+                    out.extend_from_slice(&buf[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    (out, truncated)
 }
 
 impl Drop for NodeRuntime {
@@ -1934,6 +2851,49 @@ pub fn read_project_file(root_path: &str) -> ProjectFileReport {
             text: None,
             error: Some(e.to_string()),
         },
+    }
+}
+
+async fn is_git_repo_async(path: PathBuf) -> bool {
+    tokio::task::spawn_blocking(move || is_git_repo(&path))
+        .await
+        .unwrap_or(false)
+}
+
+/// Ensure buffered events sharing the same `(lane, run, attempt, epoch)` fence are ordered by
+/// ascending `seq` while preserving relative positions across distinct fences.
+fn order_events_per_fence_by_seq(events: &mut [AgentEventFrame]) {
+    if events.len() < 2 {
+        return;
+    }
+    let mut slots_by_fence: HashMap<(String, String, u32, Option<Epoch>), Vec<usize>> =
+        HashMap::new();
+    for (idx, ev) in events.iter().enumerate() {
+        slots_by_fence
+            .entry((
+                ev.fence.lane.0.clone(),
+                ev.fence.run.0.clone(),
+                ev.fence.attempt,
+                ev.fence.epoch,
+            ))
+            .or_default()
+            .push(idx);
+    }
+    for indices in slots_by_fence.into_values() {
+        if indices.len() < 2 {
+            continue;
+        }
+        let already_sorted = indices
+            .windows(2)
+            .all(|w| events[w[0]].seq <= events[w[1]].seq);
+        if already_sorted {
+            continue;
+        }
+        let mut group: Vec<AgentEventFrame> = indices.iter().map(|&i| events[i].clone()).collect();
+        group.sort_by_key(|ev| ev.seq);
+        for (&slot, ev) in indices.iter().zip(group) {
+            events[slot] = ev;
+        }
     }
 }
 

@@ -16,7 +16,9 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use tokio::sync::{Notify, oneshot};
 use ut_node::acp::patch::AgentPatch;
-use ut_node::daemon::{DEFAULT_RUN_COMMAND_TIMEOUT, NodeConfig, NodeRuntime};
+use ut_node::daemon::{
+    DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES, DEFAULT_RUN_COMMAND_TIMEOUT, NodeConfig, NodeRuntime,
+};
 use ut_node::progress::RolloverConfig;
 use ut_node::relay_link::{LinkError, NodeIdentity, RelayLink};
 use ut_node::supervisor::SupervisorConfig;
@@ -84,7 +86,10 @@ fn main() {
             init_tracing();
             let opts = parse_flags(rest);
             let rt = build_runtime(true);
-            if let Err(e) = rt.block_on(cmd_run(&opts)) {
+            let res = rt.block_on(cmd_run(&opts));
+            // Drop runtime cleanly before exit so any background cleanup completes.
+            drop(rt);
+            if let Err(e) = res {
                 eprintln!("ut-node run: {e}");
                 std::process::exit(1);
             }
@@ -207,7 +212,8 @@ fn build_node_config(opts: &HashMap<String, String>) -> NodeConfig {
         supervisor: SupervisorConfig::default(),
         rollover: RolloverConfig::default(),
         run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
-        probe_on_connect: true,
+        run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
+        probe_on_connect: opts.get("no-probe-on-connect").is_none(),
     }
 }
 
@@ -243,11 +249,23 @@ fn read_invite_secret(opts: &HashMap<String, String>) -> Result<SecretToken, Str
     Err("missing invite secret: pass --invite-file <path> or --invite-stdin".into())
 }
 
+/// Normalize `--relay` + `--channel`: if `--relay` does not already include `/v1/channel/`,
+/// append `/v1/channel/<channel>` so callers may pass either a relay base URL or full channel URL.
+fn resolve_channel_url(relay: &str, channel: ChannelId) -> String {
+    let trimmed = relay.trim_end_matches('/');
+    if trimmed.contains("/v1/channel/") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/v1/channel/{channel}")
+    }
+}
+
 async fn cmd_pair(opts: &HashMap<String, String>) -> Result<(), String> {
     let relay = require_flag(opts, "relay")?;
     let channel: ChannelId = require_flag(opts, "channel")?
         .parse()
         .map_err(|e| format!("invalid --channel: {e}"))?;
+    let relay_url = resolve_channel_url(relay, channel);
     let hub_key = decode_hub_key(require_flag(opts, "hub-key")?)?;
     let invite_secret = read_invite_secret(opts)?;
     let name = require_flag(opts, "name")?;
@@ -258,7 +276,7 @@ async fn cmd_pair(opts: &HashMap<String, String>) -> Result<(), String> {
     let mut runtime = NodeRuntime::new(cfg);
     let hello = runtime.build_hello(false).await;
 
-    let mut link = RelayLink::connect(relay, channel, &hub_key)
+    let mut link = RelayLink::connect(&relay_url, channel, &hub_key)
         .await
         .map_err(|e| e.to_string())?;
     let res = link
@@ -310,6 +328,7 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
     let channel: ChannelId = require_flag(opts, "channel")?
         .parse()
         .map_err(|e| format!("invalid --channel: {e}"))?;
+    let relay_url = resolve_channel_url(relay, channel);
     let hub_key = decode_hub_key(require_flag(opts, "hub-key")?)?;
     let device_id = DeviceId(require_flag(opts, "device-id")?.to_string());
     let identity_path = PathBuf::from(require_flag(opts, "identity")?);
@@ -340,7 +359,7 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
         let hello = runtime.build_hello(false).await;
         let connect_res = tokio::select! {
             _ = stop_notify.notified() => break,
-            r = RelayLink::connect(relay, channel, &hub_key) => r,
+            r = RelayLink::connect(&relay_url, channel, &hub_key) => r,
         };
         let mut link = match connect_res {
             Ok(l) => l,
@@ -433,5 +452,30 @@ async fn cmd_run(opts: &HashMap<String, String>) -> Result<(), String> {
     match final_err {
         Some(msg) => Err(msg),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_channel_url_appends_channel_path_when_missing() {
+        let cid: ChannelId = "0123456789abcdef0123456789abcdef".parse().unwrap();
+        assert_eq!(
+            resolve_channel_url("ws://127.0.0.1:7840", cid),
+            "ws://127.0.0.1:7840/v1/channel/0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            resolve_channel_url("wss://relay.example.invalid/", cid),
+            "wss://relay.example.invalid/v1/channel/0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            resolve_channel_url(
+                "wss://relay.example.invalid/v1/channel/0123456789abcdef0123456789abcdef",
+                cid
+            ),
+            "wss://relay.example.invalid/v1/channel/0123456789abcdef0123456789abcdef"
+        );
     }
 }

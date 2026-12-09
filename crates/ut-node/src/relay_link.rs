@@ -507,6 +507,18 @@ impl BlobReceiver {
         })
     }
 
+    /// Create a streaming receiver backed by a temporary file inside `dir` (so startup can sweep
+    /// any orphaned temp blobs from a prior crashed process).
+    pub fn new_in(expected_ref: BlobRef, dir: &Path) -> Result<Self, LinkError> {
+        std::fs::create_dir_all(dir)?;
+        Ok(Self {
+            expected_ref,
+            file: NamedTempFile::new_in(dir)?,
+            hasher: Sha256::new(),
+            written: 0,
+        })
+    }
+
     /// Append one `BlobChunk`; returns `Ok(Some(file))` when `eof` arrives and SHA-256 matches.
     pub fn push(mut self, chunk: &BlobChunk) -> Result<Result<NamedTempFile, Self>, LinkError> {
         let raw = B64

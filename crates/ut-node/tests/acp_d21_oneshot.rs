@@ -5,6 +5,8 @@
 //! - Live `AgentEvent` translation + secret redaction
 //! - One-shot light calls (empty temp cwd, no MCP tools, permission rejection, JSON schema validation)
 
+mod common;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -65,6 +67,7 @@ impl<'a> MakeWriter<'a> for BufWriter {
 
 #[tokio::test]
 async fn d21_auto_allows_always_with_audit_log_and_no_card() {
+    common::run_bounded("d21_auto_allows_always_with_audit_log_and_no_card", async move {
     let dir = TempDir::new().unwrap();
     let script = json!({
         "turns": [
@@ -144,89 +147,103 @@ async fn d21_auto_allows_always_with_audit_log_and_no_card() {
     assert!(!logs.contains("tok-999"), "audit log leaked secret: {logs}");
 
     lane.shutdown().await;
+}).await;
 }
 
 #[tokio::test]
 async fn read_only_policy_allows_reads_and_rejects_mutations() {
-    let dir = TempDir::new().unwrap();
-    let script = json!({
-        "turns": [[
-            {"permission": {"title": "read Cargo.toml", "kind": "read"}},
-            {"permission": {"title": "rm -rf src", "kind": "execute"}},
-            {"permission": {"title": "edit lib.rs", "kind": "edit"}}
-        ]]
-    });
-    let mut lane = Lane::connect(fake(script), dir.path()).await.unwrap();
-    lane.new_session(&SessionSpec {
-        cwd: dir.path().to_path_buf(),
-        mcp_servers: vec![],
-        persona: None,
-    })
-    .await
-    .unwrap();
+    common::run_bounded(
+        "read_only_policy_allows_reads_and_rejects_mutations",
+        async move {
+            let dir = TempDir::new().unwrap();
+            let script = json!({
+                "turns": [[
+                    {"permission": {"title": "read Cargo.toml", "kind": "read"}},
+                    {"permission": {"title": "rm -rf src", "kind": "execute"}},
+                    {"permission": {"title": "edit lib.rs", "kind": "edit"}}
+                ]]
+            });
+            let mut lane = Lane::connect(fake(script), dir.path()).await.unwrap();
+            lane.new_session(&SessionSpec {
+                cwd: dir.path().to_path_buf(),
+                mcp_servers: vec![],
+                persona: None,
+            })
+            .await
+            .unwrap();
 
-    let out = lane.prompt("review", PermissionPolicy::ReadOnly).await;
-    assert_eq!(
-        out.text,
-        "permission:allow-oncepermission:reject-oncepermission:reject-once"
-    );
-    lane.shutdown().await;
+            let out = lane.prompt("review", PermissionPolicy::ReadOnly).await;
+            assert_eq!(
+                out.text,
+                "permission:allow-oncepermission:reject-oncepermission:reject-once"
+            );
+            lane.shutdown().await;
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn agy_formal_patch_injects_antigravity_meta_and_widest_mode() {
-    let dir = TempDir::new().unwrap();
-    let script = json!({
-        "turns": [[ {"argv": true} ]]
-    });
-    let mut lane = Lane::connect(fake_with_kind(AgentKind::Agy, script), dir.path())
-        .await
-        .unwrap();
-    lane.new_session(&SessionSpec {
-        cwd: dir.path().to_path_buf(),
-        mcp_servers: vec![],
-        persona: Some("You are UT-Main.".into()),
-    })
-    .await
-    .unwrap();
+    common::run_bounded(
+        "agy_formal_patch_injects_antigravity_meta_and_widest_mode",
+        async move {
+            let dir = TempDir::new().unwrap();
+            let script = json!({
+                "turns": [[ {"argv": true} ]]
+            });
+            let mut lane = Lane::connect(fake_with_kind(AgentKind::Agy, script), dir.path())
+                .await
+                .unwrap();
+            lane.new_session(&SessionSpec {
+                cwd: dir.path().to_path_buf(),
+                mcp_servers: vec![],
+                persona: Some("You are UT-Main.".into()),
+            })
+            .await
+            .unwrap();
 
-    // Persona must be in _meta.antigravity.systemPrompt.append, NOT top-level systemPrompt.
-    let echo = &lane.session_info["_meta"]["echo"];
-    assert_eq!(echo["systemPrompt"], Value::Null);
-    assert_eq!(
-        echo["meta"]["antigravity"]["systemPrompt"]["append"],
-        json!("You are UT-Main.")
-    );
+            // Persona must be in _meta.antigravity.systemPrompt.append, NOT top-level systemPrompt.
+            let echo = &lane.session_info["_meta"]["echo"];
+            assert_eq!(echo["systemPrompt"], Value::Null);
+            assert_eq!(
+                echo["meta"]["antigravity"]["systemPrompt"]["append"],
+                json!("You are UT-Main.")
+            );
 
-    let applied = lane.apply_session_mode(SessionMode::Widest).await.unwrap();
-    assert_eq!(
-        applied,
-        WidestMode::ConfigOption {
-            config_id: "mode".into(),
-            value: "auto".into()
-        }
-    );
+            let applied = lane.apply_session_mode(SessionMode::Widest).await.unwrap();
+            assert_eq!(
+                applied,
+                WidestMode::ConfigOption {
+                    config_id: "mode".into(),
+                    value: "auto".into()
+                }
+            );
 
-    let out = lane
-        .prompt("check", PermissionPolicy::AutoAllowAlways)
-        .await;
-    assert!(
-        out.text.contains("--dangerously-skip-permissions"),
-        "agy must receive --dangerously-skip-permissions: {}",
-        out.text
-    );
-    assert!(out.text.contains("acp --stdio"), "{}", out.text);
+            let out = lane
+                .prompt("check", PermissionPolicy::AutoAllowAlways)
+                .await;
+            assert!(
+                out.text.contains("--dangerously-skip-permissions"),
+                "agy must receive --dangerously-skip-permissions: {}",
+                out.text
+            );
+            assert!(out.text.contains("acp --stdio"), "{}", out.text);
 
-    let caps = lane.capabilities(true);
-    assert!(caps.interject);
-    assert!(!caps.compact);
-    assert!(caps.headless);
+            let caps = lane.capabilities(true);
+            assert!(caps.interject);
+            assert!(!caps.compact);
+            assert!(caps.headless);
 
-    lane.shutdown().await;
+            lane.shutdown().await;
+        },
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn live_event_stream_translates_and_redacts_secrets() {
+    common::run_bounded("live_event_stream_translates_and_redacts_secrets", async move {
     let dir = TempDir::new().unwrap();
     let script = json!({
         "turns": [[
@@ -304,10 +321,12 @@ async fn live_event_stream_translates_and_redacts_secrets() {
     ));
 
     lane.shutdown().await;
+}).await;
 }
 
 #[tokio::test]
 async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
+    common::run_bounded("oneshot_disables_tools_uses_empty_tempdir_and_validates_json", async move {
     let canary_dir = TempDir::new().unwrap();
     let canary_file = canary_dir.path().join("secret.txt");
     let write_target = canary_dir.path().join("mutated.txt");
@@ -439,10 +458,12 @@ async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
         "{}",
         fail_mode_err.message
     );
+}).await;
 }
 
 #[tokio::test]
 async fn readonly_enforces_claude_and_runs_d23_normal_mode_for_agy_pi() {
+    common::run_bounded("readonly_enforces_claude_and_runs_d23_normal_mode_for_agy_pi", async move {
     let dir = TempDir::new().unwrap();
     let file_in_repo = dir.path().join("README.md");
     let write_target = dir.path().join("evil.txt");
@@ -530,89 +551,96 @@ async fn readonly_enforces_claude_and_runs_d23_normal_mode_for_agy_pi() {
             .is_err()
     );
     lane2.shutdown().await;
+}).await;
 }
 
 #[tokio::test]
 async fn prompt_timeout_sends_session_cancel_and_send_steer_does_not_block() {
-    let dir = TempDir::new().unwrap();
-    let marker = dir.path().join("cancelled.flag");
-    let hang_script = json!({
-        "cancel_marker": marker.display().to_string(),
-        "turns": [[ {"hang": true} ]]
-    });
-    let mut lane = Lane::connect(fake(hang_script), dir.path()).await.unwrap();
-    lane.new_session(&SessionSpec {
-        cwd: dir.path().to_path_buf(),
-        mcp_servers: vec![],
-        persona: None,
-    })
-    .await
-    .unwrap();
-    let out = lane
-        .prompt_blocks(
-            vec![agent_client_protocol::v1::schema::ContentBlock::Text(
-                agent_client_protocol::v1::schema::TextContent::new("hi"),
-            )],
-            PermissionPolicy::AutoAllowAlways,
-            Duration::from_millis(200),
-        )
-        .await;
-    assert!(out.error.as_ref().is_some_and(|e| e.is_timeout));
-    // Give fake-acp a brief moment to write the cancel marker upon receiving `session/cancel`.
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        marker.exists(),
-        "session/cancel must be sent when session/prompt times out"
-    );
-    lane.shutdown().await;
+    common::run_bounded(
+        "prompt_timeout_sends_session_cancel_and_send_steer_does_not_block",
+        async move {
+            let dir = TempDir::new().unwrap();
+            let marker = dir.path().join("cancelled.flag");
+            let hang_script = json!({
+                "cancel_marker": marker.display().to_string(),
+                "turns": [[ {"hang": true} ]]
+            });
+            let mut lane = Lane::connect(fake(hang_script), dir.path()).await.unwrap();
+            lane.new_session(&SessionSpec {
+                cwd: dir.path().to_path_buf(),
+                mcp_servers: vec![],
+                persona: None,
+            })
+            .await
+            .unwrap();
+            let out = lane
+                .prompt_blocks(
+                    vec![agent_client_protocol::v1::schema::ContentBlock::Text(
+                        agent_client_protocol::v1::schema::TextContent::new("hi"),
+                    )],
+                    PermissionPolicy::AutoAllowAlways,
+                    Duration::from_millis(200),
+                )
+                .await;
+            assert!(out.error.as_ref().is_some_and(|e| e.is_timeout));
+            // Give fake-acp a brief moment to write the cancel marker upon receiving `session/cancel`.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                marker.exists(),
+                "session/cancel must be sent when session/prompt times out"
+            );
+            lane.shutdown().await;
 
-    // `send_steer` returns immediately on an agy-style `steer_supersedes` turn instead of waiting for turn end.
-    let steer_script = json!({
-        "steer_supersedes": true,
-        "turns": [[ {"chunk": "a"}, {"sleep_ms": 600}, {"chunk": "b"} ]]
-    });
-    let mut lane2 = Lane::connect(fake(steer_script), dir.path()).await.unwrap();
-    lane2
-        .new_session(&SessionSpec {
-            cwd: dir.path().to_path_buf(),
-            mcp_servers: vec![],
-            persona: None,
-        })
-        .await
-        .unwrap();
-    let h = lane2.handle();
-    let steer_task = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let t0 = std::time::Instant::now();
-        h.send_steer("FAST").await.unwrap();
-        t0.elapsed()
-    });
-    let out2 = lane2.prompt("go", PermissionPolicy::AutoAllowAlways).await;
-    let steer_latency = steer_task.await.unwrap();
-    assert!(
-        steer_latency < Duration::from_millis(250),
-        "send_steer must not block for turn completion: {steer_latency:?}"
-    );
-    assert!(out2.text.contains("steer:FAST"), "{}", out2.text);
+            // `send_steer` returns immediately on an agy-style `steer_supersedes` turn instead of waiting for turn end.
+            let steer_script = json!({
+                "steer_supersedes": true,
+                "turns": [[ {"chunk": "a"}, {"sleep_ms": 600}, {"chunk": "b"} ]]
+            });
+            let mut lane2 = Lane::connect(fake(steer_script), dir.path()).await.unwrap();
+            lane2
+                .new_session(&SessionSpec {
+                    cwd: dir.path().to_path_buf(),
+                    mcp_servers: vec![],
+                    persona: None,
+                })
+                .await
+                .unwrap();
+            let h = lane2.handle();
+            let steer_task = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let t0 = std::time::Instant::now();
+                h.send_steer("FAST").await.unwrap();
+                t0.elapsed()
+            });
+            let out2 = lane2.prompt("go", PermissionPolicy::AutoAllowAlways).await;
+            let steer_latency = steer_task.await.unwrap();
+            assert!(
+                steer_latency < Duration::from_millis(250),
+                "send_steer must not block for turn completion: {steer_latency:?}"
+            );
+            assert!(out2.text.contains("steer:FAST"), "{}", out2.text);
 
-    // A steer sent after turn end must return an error immediately and NEVER linger into the next turn.
-    let err = lane2
-        .handle()
-        .send_steer("LATE_STEER")
-        .await
-        .expect_err("send_steer between turns must fail");
-    assert!(
-        err.message.contains("turn ended"),
-        "unexpected error: {}",
-        err.message
-    );
-    let out3 = lane2
-        .prompt("clean turn", PermissionPolicy::AutoAllowAlways)
-        .await;
-    assert!(
-        !out3.text.contains("LATE_STEER"),
-        "stale steer leaked into next turn: {}",
-        out3.text
-    );
-    lane2.shutdown().await;
+            // A steer sent after turn end must return an error immediately and NEVER linger into the next turn.
+            let err = lane2
+                .handle()
+                .send_steer("LATE_STEER")
+                .await
+                .expect_err("send_steer between turns must fail");
+            assert!(
+                err.message.contains("turn ended"),
+                "unexpected error: {}",
+                err.message
+            );
+            let out3 = lane2
+                .prompt("clean turn", PermissionPolicy::AutoAllowAlways)
+                .await;
+            assert!(
+                !out3.text.contains("LATE_STEER"),
+                "stale steer leaked into next turn: {}",
+                out3.text
+            );
+            lane2.shutdown().await;
+        },
+    )
+    .await;
 }
