@@ -165,10 +165,7 @@ impl Service for Systemd {
 }
 
 fn run(cmd: &std::path::Path, args: &[&str]) -> Result<Output> {
-    Command::new(cmd)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
+    crate::exec::output(Command::new(cmd).args(args).stdin(Stdio::null()))
         .map_err(|e| Error::Service(format!("running {}: {e}", cmd.display())))
 }
 

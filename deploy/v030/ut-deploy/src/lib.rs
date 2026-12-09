@@ -7,6 +7,7 @@
 
 pub mod deploy;
 mod error;
+mod exec;
 pub mod key;
 pub mod release;
 pub mod service;
