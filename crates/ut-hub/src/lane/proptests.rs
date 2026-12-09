@@ -969,6 +969,8 @@ proptest! {
                         Accept::Stale(StaleWhy::OldAttempt { current: opened })
                     } else if seq <= last_seq {
                         Accept::Duplicate
+                    } else if seq > last_seq + 1 {
+                        Accept::Gap { expected: last_seq + 1 }
                     } else {
                         last_seq = seq;
                         Accept::Fresh

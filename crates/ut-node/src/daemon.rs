@@ -49,6 +49,7 @@ use crate::git_ops::{
     diff_workspace_snapshots_async, inspect_head_state_async, is_git_repo, next_snapshot_seq_async,
     prepare_workdir_async, remove_worktree_async,
 };
+use crate::journal::EventJournal;
 use crate::oneshot::{DEFAULT_ONESHOT_TIMEOUT, run_oneshot};
 use crate::progress::{ProgressRecord, RolloverConfig, rollover_or_compact_with_hook};
 use crate::redact::Redactor;
@@ -349,7 +350,6 @@ enum PreparedDispatch {
         required_rules_seq: u64,
     },
     Release {
-        lane_id: LaneId,
         detached_lane: Option<Arc<ManagedLane>>,
     },
     RunCommand {
@@ -384,6 +384,8 @@ struct RuntimeInner {
     draining: Arc<AtomicBool>,
     pending_mcp: Arc<StdMutex<HashMap<String, PendingMcp>>>,
     blob_in_flight: Arc<StdMutex<HashMap<BlobRef, BlobReceiver>>>,
+    /// Events written to a link and not yet confirmed by a hub cursor; outlives each link.
+    journal: Arc<StdMutex<EventJournal>>,
     received_blobs: Arc<StdMutex<HashMap<BlobRef, NamedTempFile>>>,
     out_tx: mpsc::UnboundedSender<NodeFrame>,
     #[cfg(unix)]
@@ -395,7 +397,7 @@ impl RuntimeInner {
     /// - Old-epoch / revoked-seat events are dropped silently.
     /// - Events generated while disconnected, lease-expired, or fenced (including `AwaitingEpoch`)
     ///   are buffered in `SeatController` until epoch continuity is confirmed.
-    fn emit_event(&self, frame: AgentEventFrame) {
+    fn emit_event(&self, mut frame: AgentEventFrame) {
         let mut seat = self.seat.lock().unwrap_or_else(|p| p.into_inner());
         let is_seat = frame.fence.epoch.is_some();
         if let Some(ep) = frame.fence.epoch
@@ -403,6 +405,9 @@ impl RuntimeInner {
         {
             return;
         }
+        // Numbered here, under the seat lock and in send order, whatever `seq` the caller used: the
+        // hub accepts only `last + 1`, so the cursor in `runs` names exactly what it is missing.
+        seat.stamp(&mut frame);
         match seat.can_start_turn(is_seat, frame.fence.epoch, Instant::now()) {
             Ok(()) => {
                 drop(seat);
@@ -592,10 +597,28 @@ impl RuntimeInner {
             .unwrap_or_else(|p| p.into_inner())
             .remove_lane(lane_id);
         if let Some(ref ml) = ml {
+            // Inline, not after the async shutdown (R3-L2): a `StartSession` right behind the Release
+            // must already see this session to resume it.
+            self.remember_session(lane_id, ml);
             ml.signal_cancel();
             ml.stop_bridge();
         }
         ml
+    }
+
+    /// Record `ml`'s current session as the lane's resume target.
+    fn remember_session(&self, lane_id: &LaneId, ml: &ManagedLane) {
+        let sid = ml
+            .handle
+            .read()
+            .map(|h| h.session_id().to_owned())
+            .unwrap_or_default();
+        if !sid.is_empty() {
+            self.session_refs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(lane_id.clone(), sid);
+        }
     }
 
     fn enqueue_rules_sync(&self, rules: ManagedRules) -> oneshot::Receiver<CommandOutcome> {
@@ -707,18 +730,14 @@ impl RuntimeInner {
                 .collect()
         };
         for (lane_id, ml) in removed {
+            self.remember_session(&lane_id, &ml);
             ml.signal_fence();
             ml.stop_bridge();
-            let session_refs = self.session_refs.clone();
             tokio::spawn(async move {
                 let acquired = tokio::time::timeout(Duration::from_secs(3), ml.lane.lock()).await;
                 match acquired {
                     Ok(mut guard) => {
                         if let Some(lane) = guard.take() {
-                            session_refs
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .insert(lane_id, lane.session_id.clone());
                             lane.shutdown().await;
                         }
                     }
@@ -842,10 +861,7 @@ impl RuntimeInner {
             }
             NodeCmd::Release { fence } => {
                 let detached_lane = self.detach_lane_for_release(&fence.lane);
-                PreparedDispatch::Release {
-                    lane_id: fence.lane,
-                    detached_lane,
-                }
+                PreparedDispatch::Release { detached_lane }
             }
             NodeCmd::RunCommand {
                 fence,
@@ -956,27 +972,13 @@ impl RuntimeInner {
                 self.cmd_start_session(*start, starting, required_rules_seq)
                     .await
             }
-            PreparedDispatch::Release {
-                lane_id,
-                detached_lane,
-            } => {
+            PreparedDispatch::Release { detached_lane } => {
                 if let Some(ml) = detached_lane {
                     let acquired =
                         tokio::time::timeout(Duration::from_secs(3), ml.lane.lock()).await;
                     match acquired {
                         Ok(mut guard) => {
                             if let Some(lane) = guard.take() {
-                                let replaced = self
-                                    .lanes
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .contains_key(&lane_id);
-                                if !replaced {
-                                    self.session_refs
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .insert(lane_id, lane.session_id.clone());
-                                }
                                 lane.shutdown().await;
                             }
                         }
@@ -1524,7 +1526,6 @@ impl RuntimeInner {
                         last_head: None,
                         completed_turns: vec![],
                         fenced: false,
-                        next_seq: 100_000,
                     });
                 }
                 None
@@ -1553,6 +1554,7 @@ impl RuntimeInner {
                     reason: starting.abort_reason().into(),
                 };
             }
+            self.remember_session(&start.fence.lane, &ml);
             map.insert(start.fence.lane.clone(), ml.clone())
         };
         if let Some(old_ml) = prev {
@@ -2521,6 +2523,7 @@ impl NodeRuntime {
             draining: Arc::new(AtomicBool::new(false)),
             pending_mcp: Arc::new(StdMutex::new(HashMap::new())),
             blob_in_flight: Arc::new(StdMutex::new(HashMap::new())),
+            journal: Arc::new(StdMutex::new(EventJournal::default())),
             received_blobs: Arc::new(StdMutex::new(HashMap::new())),
             out_tx,
             #[cfg(unix)]
@@ -2776,6 +2779,39 @@ impl NodeRuntime {
         Ok(())
     }
 
+    /// Re-send journaled events past the hub's `runs` cursors (relay contract, *Loss and
+    /// reconciliation* ②). Seat events of an epoch we have since lost are not re-sent.
+    async fn resend_journal(
+        &self,
+        link: &mut RelayLink,
+        runs: &[ut_protocol::node::RunCursor],
+    ) -> Result<(), LinkError> {
+        let missing = self
+            .inner
+            .journal
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .resend_after(runs);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let seen = self
+            .inner
+            .seat
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .epoch_seen();
+        for ev in missing {
+            if let (Some(ep), Some(seen)) = (ev.fence.epoch, seen)
+                && seen > ep
+            {
+                continue;
+            }
+            link.send_frame(&NodeFrame::Event(ev)).await?;
+        }
+        Ok(())
+    }
+
     /// Run the duplex `/node/v1` event loop on an authenticated [`RelayLink`] until closed or
     /// `shutdown_rx` signals stop.
     pub async fn run_loop(
@@ -2808,18 +2844,31 @@ impl NodeRuntime {
             }
         }
 
-        let initial_epoch = welcome.seat.as_ref().map(|s| s.epoch);
+        link.attach_journal(self.inner.journal.clone());
+        // The hub's global epoch, when it sends one, settles same-or-moved at once; only an old hub
+        // without it leaves us waiting for the first `HeartbeatAck` (`AwaitingEpoch`).
+        let hub_epoch = welcome
+            .epoch
+            .or_else(|| welcome.seat.as_ref().map(|s| s.epoch));
+        let welcome_runs = welcome.runs.clone();
         let reconnect_outcome = self
             .inner
             .seat
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .on_reconnect(
-                welcome.lease_ms,
-                initial_epoch,
-                welcome.seat,
-                Instant::now(),
-            );
+            .on_reconnect(welcome.lease_ms, hub_epoch, welcome.seat, Instant::now());
+
+        // Sent before the drop but past the hub's cursor: lost on the way. These are older than
+        // anything buffered, so they go first.
+        if let Err(e) = self.resend_journal(link, &welcome_runs).await {
+            self.inner
+                .seat
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .on_disconnect();
+            self.inner.clear_link_ephemeral_state();
+            return Err(e);
+        }
 
         // C: Act on every ReconnectOutcome variant (never drop!).
         // Flush surviving non-seat buffered events on Fresh/EpochChanged/AwaitingEpoch as well so
@@ -3053,13 +3102,17 @@ impl NodeRuntime {
                         Ok(Some(IncomingHubFrame::Unknown { .. })) => {}
                         Ok(Some(IncomingHubFrame::Known(frame))) => {
                             match frame {
-                                HubToNode::HeartbeatAck { epoch, .. } => {
+                                HubToNode::HeartbeatAck { epoch, runs, .. } => {
                                     let outcome = self
                                         .inner
                                         .seat
                                         .lock()
                                         .unwrap_or_else(|p| p.into_inner())
                                         .on_heartbeat_ack(epoch, Instant::now());
+                                    if let Err(e) = self.resend_journal(link, &runs).await {
+                                        self.inner.seat.lock().unwrap_or_else(|p| p.into_inner()).on_disconnect();
+                                        break Err(e);
+                                    }
                                     match outcome {
                                         AckOutcome::LeaseRenewed { buffered_events, .. } => {
                                             // Merge any already-queued `out_rx` events with buffered
@@ -3211,6 +3264,10 @@ impl Drop for NodeRuntime {
 }
 
 fn kill_pid_group(pid: u32) {
+    // `kill -- -0` would signal our own process group (R3-L3); callers check too, this is the backstop.
+    if pid == 0 {
+        return;
+    }
     #[cfg(unix)]
     {
         let _ = std::process::Command::new("kill")

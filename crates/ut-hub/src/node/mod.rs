@@ -50,6 +50,9 @@ use crate::store::{ChangeOp, Store, StoreError, now_ms};
 
 use self::seat::{NodeFact, SeatConfig, SeatOut, SlotAgents};
 
+/// Shortest spacing between two gap re-acks to one node (a burst past one gap draws one ack).
+const GAP_ACK_MS: TsMs = 250;
+
 /// Node link timings (README Q6). The lease must stay under the takeover time (S3).
 #[derive(Debug, Clone)]
 pub struct NodeOptions {
@@ -179,6 +182,8 @@ struct Inner {
     next_conn: AtomicU64,
     next_cmd: AtomicU64,
     poke: Notify,
+    /// Last gap re-ack per node ([`NodeHub::ack_after_gap`]).
+    gap_acks: Mutex<HashMap<DeviceId, TsMs>>,
     /// Node → hub uploads in progress (G3, [`blob_in`]).
     blob_spools: blob_in::Spools,
 }
@@ -213,6 +218,7 @@ impl NodeHub {
                 next_cmd: AtomicU64::new(1),
                 poke: Notify::new(),
                 blob_spools: blob_in::Spools::default(),
+                gap_acks: Mutex::default(),
             }),
         }
     }
@@ -606,6 +612,20 @@ impl NodeHub {
             }
         }
         self.drop_link(&device, conn_id);
+    }
+
+    /// An event arrived past a gap: re-ack at once (at most every [`GAP_ACK_MS`] per node) so the
+    /// node re-sends from the cursor.
+    async fn ack_after_gap(&self, node: &DeviceId, out: &mpsc::Sender<HubToNode>) {
+        let now = now_ms();
+        {
+            let mut last = lock(&self.inner.gap_acks);
+            if last.get(node).is_some_and(|t| now - t < GAP_ACK_MS) {
+                return;
+            }
+            last.insert(node.clone(), now);
+        }
+        self.ack(node, out).await;
     }
 
     /// `HeartbeatAck` with the epoch and the resend cursors for this node's runs.

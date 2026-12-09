@@ -58,6 +58,10 @@ fn mirror_lock(mirror: &Path) -> Arc<Mutex<()>> {
 }
 
 fn kill_git_group(pid: u32) {
+    // `kill -- -0` would signal our own process group (R3-L3); callers check too, this is the backstop.
+    if pid == 0 {
+        return;
+    }
     #[cfg(unix)]
     {
         let _ = Command::new("kill")

@@ -4102,8 +4102,9 @@ async fn d22_oneshot_d23_readonly_patrol_change_detection_and_run_command_harden
         let r = next_result(&mut hub).await;
         assert!(matches!(r.outcome, CommandOutcome::Rejected { .. }));
 
-        // (b) Two RunCommands on the same lane get strictly increasing seq (NOT hardcoded 1),
-        //     and output exceeding max_output_bytes (64) is capped with truncation marker!
+        // (b) Two RunCommands on the same lane, each its own run: events are numbered per
+        //     (run, attempt) from 1 (the hub's cursor counts per run), and output exceeding
+        //     max_output_bytes (64) is capped with truncation marker!
         let mut seqs = Vec::new();
         for i in 1..=2 {
             hub.send(&HubToNode::Command(NodeCommand {
@@ -4147,10 +4148,7 @@ async fn d22_oneshot_d23_readonly_patrol_change_detection_and_run_command_harden
                 }
             }
         }
-        assert!(
-            seqs[1] > seqs[0],
-            "RunCommand seq must be monotonic, got {seqs:?}"
-        );
+        assert_eq!(seqs, vec![1, 1], "each run numbers its events from 1");
 
         // (c) Cancel kills a long-running RunCommand process group promptly!
         let cancel_start = Instant::now();

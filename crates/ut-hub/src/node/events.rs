@@ -294,6 +294,7 @@ fn upsert_item(tx: &WriteTx<'_>, ev: &AgentEventFrame, it: Item<'_>) -> Result<i
 enum Applied {
     Done(After),
     Duplicate,
+    Gap,
     Stale(StaleWhy),
 }
 
@@ -322,6 +323,7 @@ fn apply(
     match accept_event(tx, &ev.fence, ev.seq)? {
         Accept::Fresh => {}
         Accept::Duplicate => return Ok(Applied::Duplicate),
+        Accept::Gap { .. } => return Ok(Applied::Gap),
         Accept::Stale(why) => {
             tracing::info!(run = %ev.fence.run, ?why, "dropping stale node event");
             return Ok(Applied::Stale(why));
@@ -656,6 +658,9 @@ fn chunk_in_memory(hub: &NodeHub, device: &DeviceId, ev: &AgentEventFrame) -> Op
     if ev.seq <= placed.seen {
         return Some(true); // duplicate
     }
+    if ev.seq != placed.seen + 1 {
+        return None; // a gap: the slow path drops it and re-acks
+    }
     placed.seen = ev.seq;
     placed.acked = true;
     if buf.pending.is_empty() {
@@ -792,6 +797,9 @@ async fn event(
             }
         }
         Ok(Applied::Duplicate) => {}
+        // Something before this event was lost (relay drop, link re-registration): tell the node
+        // where we are now instead of at the next heartbeat.
+        Ok(Applied::Gap) => hub.ack_after_gap(device, out).await,
         Ok(Applied::Stale(why)) => stop_stale(hub, device, out, fence, why).await,
         Err(e) => tracing::warn!(node = %device, error = %e, "applying node event failed"),
     }

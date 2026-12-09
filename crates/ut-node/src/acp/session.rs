@@ -204,6 +204,11 @@ pub struct LaneHandle {
 }
 
 impl LaneHandle {
+    /// The session this handle currently drives (updated on every swap).
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
     fn enqueue_steer(&self, req: SteerRequest) -> Result<(), AcpError> {
         let guard = self
             .active_steer_tx

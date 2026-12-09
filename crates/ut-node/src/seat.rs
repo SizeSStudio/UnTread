@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ut_protocol::api::types::{Epoch, LaneId, RunId, TsMs};
+use ut_protocol::api::types::{Attempt, Epoch, LaneId, RunId, TsMs};
 use ut_protocol::api::views::ProgressView;
 use ut_protocol::node::{
     AgentEvent, AgentEventFrame, Fence, HeadState, LiveSession, SeatGrant, StaleReport, StaleTurn,
@@ -65,7 +65,6 @@ pub struct ActiveSeatLane {
     pub last_head: Option<HeadState>,
     pub completed_turns: Vec<StaleTurn>,
     pub fenced: bool,
-    pub next_seq: u64,
 }
 
 /// Outcome of processing a `HubToNode::HeartbeatAck { epoch }`.
@@ -134,7 +133,16 @@ pub struct SeatController {
     preserved_sessions: HashMap<LaneId, String>,
     /// Events buffered locally while disconnected or fenced.
     buffered_events: VecDeque<AgentEventFrame>,
+    /// Reconnected with prior seat state but no hub epoch yet: seat lanes stay fenced until the
+    /// first `HeartbeatAck` says whether the epoch moved, even with no seat lane registered (R3-L1).
+    awaiting_epoch: bool,
+    /// Next event `seq` per `(run, attempt)`. Every event is numbered here, at emission, so the
+    /// stream the hub sees is contiguous from 1 and a cursor gap means a lost frame.
+    next_seq: HashMap<(RunId, Attempt), u64>,
 }
+
+/// `(run, attempt)` seq counters kept; older runs are forgotten past this.
+const MAX_SEQ_COUNTERS: usize = 4096;
 
 impl Default for SeatController {
     fn default() -> Self {
@@ -153,7 +161,30 @@ impl SeatController {
             lanes: HashMap::new(),
             preserved_sessions: HashMap::new(),
             buffered_events: VecDeque::new(),
+            awaiting_epoch: false,
+            next_seq: HashMap::new(),
         }
+    }
+
+    /// Give `frame` the next `seq` of its `(run, attempt)` (1, 2, 3, …).
+    pub fn stamp(&mut self, frame: &mut AgentEventFrame) {
+        let key = (frame.fence.run.clone(), frame.fence.attempt);
+        if !self.next_seq.contains_key(&key) {
+            // A newer attempt restarts the run's numbering; the old attempt's events are stale.
+            self.next_seq
+                .retain(|(run, attempt), _| run != &key.0 || *attempt > key.1);
+            if self.next_seq.len() >= MAX_SEQ_COUNTERS {
+                self.next_seq.clear();
+            }
+        }
+        let next = self.next_seq.entry(key).or_insert(1);
+        frame.seq = *next;
+        *next += 1;
+    }
+
+    /// `true` while seat lanes wait for the first `HeartbeatAck` after a reconnect.
+    pub fn awaiting_epoch(&self) -> bool {
+        self.awaiting_epoch
     }
 
     pub fn lease_duration(&self) -> Duration {
@@ -200,6 +231,7 @@ impl SeatController {
 
     /// Grant this node a new seat epoch (`NodeCmd::SeatGrant`).
     pub fn grant_seat(&mut self, grant: SeatGrant, now: Instant) {
+        self.awaiting_epoch = false;
         self.epoch_seen = Some(
             self.epoch_seen
                 .map_or(grant.epoch, |prev| prev.max(grant.epoch)),
@@ -338,6 +370,9 @@ impl SeatController {
             });
         }
         if is_seat_lane {
+            if self.awaiting_epoch {
+                return Err(FenceError::Fenced);
+            }
             let seat = self.seat.as_ref().ok_or(FenceError::NoSeat)?;
             let req_epoch = fence_epoch.ok_or(FenceError::NoSeat)?;
             if seat.epoch != req_epoch {
@@ -428,11 +463,9 @@ impl SeatController {
                 let _ = h.cancel();
             }
             if !has_turn_task && was_busy {
-                let seq = lane.next_seq;
-                lane.next_seq += 1;
                 fenced_frames.push(AgentEventFrame {
                     fence: lane.fence.clone(),
-                    seq,
+                    seq: 0,
                     ts: now_ms(),
                     event: AgentEvent::TurnEnded {
                         stop_reason: StopReason::Fenced,
@@ -444,7 +477,8 @@ impl SeatController {
             }
             newly_fenced.push(lane_id.clone());
         }
-        for frame in fenced_frames {
+        for mut frame in fenced_frames {
+            self.stamp(&mut frame);
             self.buffer_event(frame);
         }
         newly_fenced
@@ -460,6 +494,7 @@ impl SeatController {
         &mut self,
         revoked_epoch: Epoch,
     ) -> (Vec<StaleReport>, Vec<(LaneId, PathBuf)>) {
+        self.awaiting_epoch = false;
         let (reports, git_targets) = self.collect_stale_reports(revoked_epoch);
         // Stop old seat lanes (`epoch <= revoked_epoch`) and keep their `session_ref` for return.
         let to_remove: Vec<LaneId> = self
@@ -499,6 +534,7 @@ impl SeatController {
     /// delayed ack > `lease_ms` or an `AwaitingEpoch` reconnect), restores each lane's normal
     /// permission policy, and drains buffered events for delivery.
     pub fn on_heartbeat_ack(&mut self, hub_epoch: Epoch, now: Instant) -> AckOutcome {
+        self.awaiting_epoch = false;
         self.connected = true;
         self.last_ack = Some(now);
         let prev_epoch = self.seat.as_ref().map(|s| s.epoch).or(self.epoch_seen);
@@ -548,6 +584,7 @@ impl SeatController {
         self.lease_ms = lease_ms;
         self.connected = true;
         self.last_ack = Some(now);
+        self.awaiting_epoch = false;
 
         let prev_epoch = self.seat.as_ref().map(|s| s.epoch).or(self.epoch_seen);
         let resolved_epoch = hub_epoch.or_else(|| new_seat.as_ref().map(|s| s.epoch));
@@ -557,6 +594,7 @@ impl SeatController {
                 // Prior seat existed, but Welcome had no epoch: keep seat lanes fenced & policy
                 // Reject until the first HeartbeatAck reveals the authoritative hub epoch, while
                 // flushing any buffered non-seat events (`fence.epoch == None`).
+                self.awaiting_epoch = true;
                 for lane in self.lanes.values_mut() {
                     lane.fenced = true;
                     lane.permission_policy.set(PermissionPolicy::Reject);
@@ -816,7 +854,6 @@ mod tests {
             last_head: None,
             completed_turns: vec![],
             fenced: false,
-            next_seq: 1,
         });
 
         assert!(
@@ -883,7 +920,6 @@ mod tests {
             last_head: None,
             completed_turns: vec![],
             fenced: false,
-            next_seq: 1,
         });
         ctrl.record_completed_turn(
             &LaneId("console:main".into()),
@@ -1001,6 +1037,46 @@ mod tests {
                 text: format!("ev-{seq}"),
             },
         }
+    }
+
+    #[test]
+    fn awaiting_epoch_fences_seat_turns_even_without_registered_lanes() {
+        let t0 = Instant::now();
+        let mut ctrl = SeatController::new(45_000);
+        ctrl.grant_seat(sample_grant(4), t0);
+        ctrl.on_disconnect();
+        // Old hub: Welcome without an epoch and without a seat. No seat lane is registered.
+        assert!(matches!(
+            ctrl.on_reconnect(45_000, None, None, t0),
+            ReconnectOutcome::AwaitingEpoch { .. }
+        ));
+        assert!(ctrl.awaiting_epoch());
+        assert_eq!(
+            ctrl.can_start_turn(true, Some(4), t0),
+            Err(FenceError::Fenced)
+        );
+        // Non-seat lanes are not held back.
+        assert_eq!(ctrl.can_start_turn(false, None, t0), Ok(()));
+        let _ = ctrl.on_heartbeat_ack(4, t0);
+        assert!(!ctrl.awaiting_epoch());
+        assert_eq!(ctrl.can_start_turn(true, Some(4), t0), Ok(()));
+    }
+
+    #[test]
+    fn events_are_numbered_per_run_and_attempt_from_one() {
+        let mut ctrl = SeatController::new(45_000);
+        let mut stamped = |run: &str, attempt: u32| {
+            let mut ev = make_event("task:1", None, 999);
+            ev.fence.run = RunId(run.into());
+            ev.fence.attempt = attempt;
+            ctrl.stamp(&mut ev);
+            ev.seq
+        };
+        assert_eq!(stamped("r1", 1), 1);
+        assert_eq!(stamped("r1", 1), 2);
+        assert_eq!(stamped("r2", 1), 1);
+        assert_eq!(stamped("r1", 2), 1, "a new attempt restarts at 1");
+        assert_eq!(stamped("r1", 2), 2);
     }
 
     #[test]
