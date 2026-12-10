@@ -207,6 +207,10 @@ struct Inner {
     holder: Mutex<Option<DeviceId>>,
     next_conn: AtomicU64,
     next_cmd: AtomicU64,
+    /// Command ids are `c<n>.<cmd_tag>`, the tag fresh each boot. A node outlives hub restarts and
+    /// answers a repeated id from its cache, so a bare `c<n>` reused by the next hub got the old
+    /// command's answer for a command it never ran (live test 12-10 F1).
+    cmd_tag: String,
     poke: Notify,
     /// Last gap re-ack per node ([`NodeHub::ack_after_gap`]).
     gap_acks: Mutex<HashMap<DeviceId, TsMs>>,
@@ -217,6 +221,14 @@ struct Inner {
         Mutex<HashMap<String, tokio::sync::oneshot::Sender<ut_protocol::node::CommandOutcome>>>,
 }
 
+/// `n` of a `c<n>.<tag>` command id.
+fn cmd_seq(id: &str) -> u64 {
+    id.strip_prefix('c')
+        .and_then(|rest| rest.split('.').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(u64::MAX)
+}
+
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     // A panic while holding one of these maps must not wedge every node link.
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -224,6 +236,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 impl NodeHub {
     pub fn new(store: Store, lanes: Lanes, roles: RolesHandle, opts: NodeOptions) -> Self {
+        let boot = now_ms();
         Self {
             inner: Arc::new(Inner {
                 store,
@@ -232,7 +245,7 @@ impl NodeHub {
                 opts,
                 api: OnceLock::new(),
                 mcp: OnceLock::new(),
-                boot: now_ms(),
+                boot,
                 links: Mutex::default(),
                 last_seen: Mutex::default(),
                 runs: Mutex::default(),
@@ -246,6 +259,7 @@ impl NodeHub {
                 holder: Mutex::default(),
                 next_conn: AtomicU64::new(1),
                 next_cmd: AtomicU64::new(1),
+                cmd_tag: format!("{}{:04x}", crate::store::ids::ms36(boot), fastrand::u16(..)),
                 poke: Notify::new(),
                 blob_spools: blob_in::Spools::default(),
                 gap_acks: Mutex::default(),
@@ -283,10 +297,16 @@ impl NodeHub {
         }
     }
 
+    /// A command id no earlier hub on this database used (see [`Inner::cmd_tag`]).
+    fn next_cmd_id(&self) -> String {
+        let n = self.inner.next_cmd.fetch_add(1, Ordering::Relaxed);
+        format!("c{n}.{}", self.inner.cmd_tag)
+    }
+
     /// Queues a command; `false` if the node is not connected or its queue is full (callers retry or give
     /// the work back).
     fn send_cmd(&self, node: &DeviceId, cmd: NodeCmd, pending: Pending) -> bool {
-        let id = format!("c{}", self.inner.next_cmd.fetch_add(1, Ordering::Relaxed));
+        let id = self.next_cmd_id();
         let out = lock(&self.inner.links).get(node).map(|l| l.out.clone());
         let Some(out) = out else {
             return false;
@@ -767,8 +787,8 @@ impl NodeHub {
             .filter(|(_, p)| &p.node == node)
             .map(|(id, p)| (id.clone(), p.cmd.clone()))
             .collect();
-        // Ids are `c<n>`: oldest first keeps the original order.
-        todo.sort_by_key(|(id, _)| id[1..].parse::<u64>().unwrap_or(u64::MAX));
+        // Ids are `c<n>.<tag>`, one tag per hub: oldest first keeps the original order.
+        todo.sort_by_key(|(id, _)| cmd_seq(id));
         for (id, cmd) in todo {
             if out
                 .send(HubToNode::Command(NodeCommand { id, cmd }))
