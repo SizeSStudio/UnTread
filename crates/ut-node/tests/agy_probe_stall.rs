@@ -17,8 +17,7 @@ fn fake_agy(home: &Path, script: Value) -> AgentPatch {
     p.kind = AgentKind::Agy;
     p.set_env
         .push(("FAKE_ACP_SCRIPT".into(), script.to_string()));
-    p.set_env
-        .push(("HOME".into(), home.display().to_string()));
+    p.set_env.push(("HOME".into(), home.display().to_string()));
     p
 }
 
@@ -69,7 +68,10 @@ async fn agy_stuck_on_a_profile_link_fails_the_probe_and_names_the_link() {
     let cwd = TempDir::new().unwrap();
     let probe = probe_acp_agent("agy", &agy, cwd.path(), false, budget()).await;
     let reason = probe.reason.clone().unwrap_or_default();
-    assert!(!probe.ready, "agy can't answer, so the probe must fail: {probe:?}");
+    assert!(
+        !probe.ready,
+        "agy can't answer, so the probe must fail: {probe:?}"
+    );
     assert!(reason.contains("session/prompt timed out"), "{reason}");
     assert!(reason.contains("agy sent nothing in the turn"), "{reason}");
     assert!(
@@ -80,7 +82,10 @@ async fn agy_stuck_on_a_profile_link_fails_the_probe_and_names_the_link() {
         reason.contains(&p.stuck_link.display().to_string()),
         "the stuck link is named: {reason}"
     );
-    assert!(!reason.contains("fine-skill"), "readable links are not: {reason}");
+    assert!(
+        !reason.contains("fine-skill"),
+        "readable links are not: {reason}"
+    );
 }
 
 #[tokio::test]

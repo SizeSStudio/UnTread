@@ -13,7 +13,11 @@ use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
 /// Profile folders agy walks for skills and plugins, relative to the agent's `HOME`.
-pub const PROFILE_ROOTS: &[&str] = &[".gemini/config", ".gemini/antigravity-cli/skills", ".agents"];
+pub const PROFILE_ROOTS: &[&str] = &[
+    ".gemini/config",
+    ".gemini/antigravity-cli/skills",
+    ".agents",
+];
 
 /// How long one link may take to open before it counts as stuck.
 pub const LINK_OPEN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -112,11 +116,7 @@ fn walk(dir: &Path, depth: usize, out: &mut Vec<(PathBuf, PathBuf)>) {
         let path = entry.path();
         if ft.is_symlink() {
             if let Ok(t) = std::fs::read_link(&path) {
-                let target = if t.is_absolute() {
-                    t
-                } else {
-                    dir.join(t)
-                };
+                let target = if t.is_absolute() { t } else { dir.join(t) };
                 out.push((path, target));
             }
         } else if ft.is_dir() && entry.file_name() != "node_modules" {
@@ -197,6 +197,10 @@ mod tests {
         std::fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, skills.join("ok")).unwrap();
         std::os::unix::fs::symlink(home.path().join("gone"), skills.join("dangling")).unwrap();
-        assert!(stuck_links(home.path(), Duration::from_secs(2)).await.is_empty());
+        assert!(
+            stuck_links(home.path(), Duration::from_secs(2))
+                .await
+                .is_empty()
+        );
     }
 }
