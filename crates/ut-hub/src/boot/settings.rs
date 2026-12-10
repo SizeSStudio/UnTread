@@ -373,13 +373,13 @@ mod tests {
         let s = Settings::load(&UtHome::new(dir.path())).unwrap();
         assert_eq!(s.owner_feishu, None);
         assert_eq!(s.owner_name, None);
+        assert_eq!(s.feishu_mode, FeishuMode::Live);
+        assert_eq!(s.cardkit(), StreamConfig::default());
+        assert_eq!(s.lark_cli_home(), dir.path().join("lark"));
         assert_eq!(
             s.ack_reaction(),
             Some(crate::feishu::reaction::ReactionConfig::default())
         );
-        assert_eq!(s.feishu_mode, FeishuMode::Live);
-        assert_eq!(s.cardkit(), StreamConfig::default());
-        assert_eq!(s.lark_cli_home(), dir.path().join("lark"));
     }
 
     #[test]
@@ -412,6 +412,24 @@ mod tests {
                 .as_deref(),
             Some("ou_fake_owner")
         );
+    }
+
+    #[test]
+    fn ack_reaction_can_be_turned_off_or_changed() {
+        let (_d, home) = home_with(&[(
+            "hub.yaml",
+            "feishu:\n  ack_reaction: { emoji: Typing, done_emoji: DONE }\n",
+        )]);
+        let r = Settings::load(&home).unwrap().ack_reaction().unwrap();
+        assert_eq!(
+            (r.working.as_str(), r.done.as_deref()),
+            ("Typing", Some("DONE"))
+        );
+        let (_d, home) =
+            home_with(&[("hub.yaml", "feishu:\n  ack_reaction: { enabled: false }\n")]);
+        assert_eq!(Settings::load(&home).unwrap().ack_reaction(), None);
+        let (_d, home) = home_with(&[("hub.yaml", "feishu:\n  ack_reaction: { emojii: x }\n")]);
+        assert!(Settings::load(&home).is_err(), "typos are refused");
     }
 
     #[test]
