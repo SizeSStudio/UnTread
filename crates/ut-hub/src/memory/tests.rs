@@ -566,7 +566,7 @@ async fn mcp_memory_self_and_rules_return_only_what_each_scope_may_see() {
         .store
         .read(|c| {
             Ok::<_, StoreError>(c.query_row(
-                "SELECT target FROM self_access WHERE tool = 'untread.memory_search'",
+                "SELECT target FROM self_access WHERE tool = 'memory_search'",
                 [],
                 |r| r.get(0),
             )?)

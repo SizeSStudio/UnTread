@@ -5,8 +5,8 @@
 //!    and `config/` settings. Secrets (and the relay token) go into the process's one [`SecretRegistry`]
 //!    at once; the binary builds `UntreadMcp` with that same registry.
 //! 2. [`Boot::start`], after the API is built: the outbox, its sender and approval cards, the Feishu long
-//!    connection with backfill, triage, CardKit streaming of DM replies, `jobs.yaml` and the timers with
-//!    their handlers. Returns [`Services`], which owns every task; dropping it stops them.
+//!    connection with backfill, triage, CardKit streaming of DM replies, the "on it" reaction on the
+//!    owner's DM, `jobs.yaml` and the timers with their handlers. Returns [`Services`], which owns every task; dropping it stops them.
 //!
 //! Layout and key names: `docs/tech/v030/ut-home.md`.
 
@@ -282,6 +282,13 @@ impl Boot {
                     deps.roles.clone(),
                     settings.triage(&clock),
                     settings.triage_interval(),
+                ));
+            }
+            if let Some(cfg) = settings.ack_reaction() {
+                tasks.push(crate::feishu::reaction::spawn(
+                    deps.store.clone(),
+                    Arc::new(app.api.clone()),
+                    cfg,
                 ));
             }
             if settings.hub.feishu.stream_replies != Some(false) {

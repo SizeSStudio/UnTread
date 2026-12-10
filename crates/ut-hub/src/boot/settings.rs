@@ -110,6 +110,19 @@ pub struct FeishuFile {
     pub stream_replies: Option<bool>,
     /// WS timing unit in ms (tests shrink the server's seconds); default 1000.
     pub timing_unit_ms: Option<u64>,
+    /// Emoji reaction on the owner's DM while a run handles it (`feishu::reaction`).
+    pub ack_reaction: AckReactionFile,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AckReactionFile {
+    /// Default on.
+    pub enabled: Option<bool>,
+    /// Feishu `emoji_type` while handled (default `OnIt`).
+    pub emoji: Option<String>,
+    /// Put on when done, after the working one comes off (default: none, just take it off).
+    pub done_emoji: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -196,6 +209,25 @@ impl Settings {
             hub,
             config_dir: dir,
             ut_home: home.root().to_owned(),
+        })
+    }
+
+    /// `None` when `feishu.ack_reaction.enabled` is `false`.
+    pub fn ack_reaction(&self) -> Option<crate::feishu::reaction::ReactionConfig> {
+        let f = &self.hub.feishu.ack_reaction;
+        if f.enabled == Some(false) {
+            return None;
+        }
+        let pick = |s: &Option<String>| {
+            s.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let d = crate::feishu::reaction::ReactionConfig::default();
+        Some(crate::feishu::reaction::ReactionConfig {
+            working: pick(&f.emoji).unwrap_or(d.working),
+            done: pick(&f.done_emoji),
         })
     }
 
@@ -341,6 +373,10 @@ mod tests {
         let s = Settings::load(&UtHome::new(dir.path())).unwrap();
         assert_eq!(s.owner_feishu, None);
         assert_eq!(s.owner_name, None);
+        assert_eq!(
+            s.ack_reaction(),
+            Some(crate::feishu::reaction::ReactionConfig::default())
+        );
         assert_eq!(s.feishu_mode, FeishuMode::Live);
         assert_eq!(s.cardkit(), StreamConfig::default());
         assert_eq!(s.lark_cli_home(), dir.path().join("lark"));

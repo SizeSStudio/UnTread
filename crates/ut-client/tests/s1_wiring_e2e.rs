@@ -737,7 +737,7 @@ async fn relay_restart_mcp_blob_and_no_event_loss() {
         let text = d.run_text(&run);
         assert_each_chunk_once(&text);
         let list = text.split("mcp:tools/list:").nth(1).expect("tools/list result");
-        assert!(list.contains("untread.whoami"), "hub's tool list: {list}");
+        assert!(list.contains("\"whoami\""), "hub's tool list: {list}");
         let call = text.split("mcp:tools/call:").nth(1).expect("tools/call result");
         assert!(call.contains(MAIN) && !call.contains("fake_error"), "whoami: {call}");
 
@@ -925,7 +925,7 @@ async fn self_profile_only_reaches_full_origins_through_the_node_bridge() {
         let (list, call) = split(&text);
         let full = names(&list);
         assert!(
-            full.iter().any(|n| n == "untread.self_profile"),
+            full.iter().any(|n| n == "self_profile"),
             "Full list: {list}"
         );
         assert!(
