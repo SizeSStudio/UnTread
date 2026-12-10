@@ -52,6 +52,8 @@ pub struct ActiveSeatLane {
     pub fence: Fence,
     pub session_ref: String,
     pub busy: bool,
+    /// Opened by `WarmSession`, no run bound yet (reported as `LiveSession.warm`).
+    pub warm: bool,
     pub waiting: bool,
     pub handle: Option<LaneHandle>,
     pub permission_policy: SharedPermissionPolicy,
@@ -246,6 +248,7 @@ impl SeatController {
                 session_ref: l.session_ref.clone(),
                 busy: l.busy,
                 waiting: l.waiting,
+                warm: l.warm && !l.busy,
             })
             .collect()
     }
@@ -294,6 +297,7 @@ impl SeatController {
         if let Some(l) = self.lanes.get_mut(lane_id) {
             l.fence = fence;
             l.busy = true;
+            l.warm = false;
             l.turn_control = Some(control);
         }
     }
@@ -877,6 +881,7 @@ mod tests {
             },
             session_ref: "sid-mac-1".into(),
             busy: true,
+            warm: false,
             waiting: false,
             handle: None,
             permission_policy: policy.clone(),
@@ -943,6 +948,7 @@ mod tests {
             },
             session_ref: "sid-mac-2".into(),
             busy: true,
+            warm: false,
             waiting: false,
             handle: None,
             permission_policy: policy.clone(),

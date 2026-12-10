@@ -28,6 +28,9 @@ pub struct NodeStatus {
     pub name: String,
     pub online: bool,
     pub running_sessions: u32,
+    /// Opened ahead of a run, idle (the warmed main lane).
+    #[serde(default)]
+    pub warm_sessions: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -179,6 +182,7 @@ async fn sample(src: &Sources, started_at: i64) -> StatusFile {
                 name,
                 online: live.online,
                 running_sessions: live.running_sessions,
+                warm_sessions: live.warm_sessions,
             }
         })
         .collect();

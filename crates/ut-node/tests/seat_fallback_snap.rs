@@ -123,6 +123,7 @@ async fn seat_lease_expiry_cancels_live_fake_acp_turn_and_epoch_change_emits_sta
         },
         session_ref: lane.session_id.clone(),
         busy: true,
+        warm: false,
         waiting: false,
         handle: Some(lane.handle()),
         permission_policy: policy.clone(),

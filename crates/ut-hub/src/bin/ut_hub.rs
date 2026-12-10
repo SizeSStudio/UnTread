@@ -12,6 +12,8 @@
 //! - `UT_HEARTBEAT_MS`, `UT_LEASE_MS`, `UT_SEAT_TAKEOVER_MS`: node heartbeat, node self-fence lease and
 //!   seat takeover (defaults 15 s / 45 s / 60 s, seat-state-machine.md). Must keep
 //!   heartbeat < lease < takeover (invariant S3), or the hub refuses to start.
+//! - `UT_WARM_MAIN_LANE=off`: don't open the main lane's session ahead of the first run after a start,
+//!   node reconnect or seat grant (on by default; `node::warm`).
 //! - `RUST_LOG`: log filter (default `info`). Logs go to stderr; secrets never reach them (tokens and keys
 //!   are redacted types, Feishu fields go through `feishu::redact`).
 
@@ -276,6 +278,15 @@ fn node_options() -> Result<NodeOptions, String> {
     }
     if let Some(v) = ms("UT_SEAT_TAKEOVER_MS")? {
         o.seat.takeover_ms = v;
+    }
+    match std::env::var("UT_WARM_MAIN_LANE").ok().as_deref() {
+        None | Some("" | "on" | "1" | "true") => {}
+        Some("off" | "0" | "false") => o.warm_main_lane = false,
+        Some(other) => {
+            return Err(format!(
+                "UT_WARM_MAIN_LANE must be on or off, not `{other}`"
+            ));
+        }
     }
     // The seat ticker must look at least once per heartbeat when heartbeats are shortened.
     o.tick = o.tick.min(std::time::Duration::from_millis(

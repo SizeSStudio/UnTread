@@ -198,6 +198,11 @@ impl Proc {
         }
     }
 
+    /// The whole log, ANSI colours stripped (tracing colours its fields even into a file).
+    fn log_text(&self) -> String {
+        strip_ansi(&std::fs::read_to_string(&self.log).unwrap_or_default())
+    }
+
     fn tail(&self) -> String {
         let s = std::fs::read_to_string(&self.log).unwrap_or_default();
         let lines: Vec<&str> = s.lines().collect();
@@ -225,6 +230,27 @@ impl Proc {
         let _ = self.child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
     }
+}
+
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' {
+            // CSI: ESC [ … final byte in @..~
+            if it.peek() == Some(&'[') {
+                it.next();
+                for d in it.by_ref() {
+                    if ('@'..='~').contains(&d) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn signal(pid: u32, sig: &str) {
@@ -278,6 +304,19 @@ struct Stack {
     hub: Option<Proc>,
     node: Option<Proc>,
     hub_id: String,
+    /// How `ut-node run` was started, to start it again (a node restart).
+    node_run: Option<NodeRun>,
+}
+
+/// `ut-node run` arguments for a paired node.
+struct NodeRun {
+    relay: String,
+    hub_pub: String,
+    device: DeviceId,
+    identity: PathBuf,
+    agy: PathBuf,
+    node_home: PathBuf,
+    agent_home: PathBuf,
 }
 
 impl Stack {
@@ -392,6 +431,7 @@ async fn boot(t: &Timing) -> Stack {
         hub: None,
         node: None,
         hub_id,
+        node_run: None,
     };
     stack.start_relay();
     stack.wait_relay().await;
@@ -557,14 +597,15 @@ async fn pair_desktop(stack: &Stack, key_store: &DeviceKeyStore) -> Desktop {
 /// Pairs a node with `ut pair-link --node` + `ut-node pair`, then runs `ut-node run` with `fake-acp`
 /// as its `agy`. Returns the node's device id.
 async fn start_node(stack: &mut Stack, turn: &serde_json::Value) -> DeviceId {
+    start_node_script(stack, serde_json::json!({ "turns": [turn] })).await
+}
+
+/// [`start_node`] with a whole `fake-acp` script (turns plus options).
+async fn start_node_script(stack: &mut Stack, script: serde_json::Value) -> DeviceId {
     let node_home = stack.dir.path().join("node-home");
     std::fs::create_dir_all(&node_home).expect("node home");
     // The agent's env is an allowlist; fake-acp finds its script in $HOME.
-    std::fs::write(
-        node_home.join(".fake-acp.json"),
-        serde_json::json!({ "turns": [turn] }).to_string(),
-    )
-    .expect("script");
+    std::fs::write(node_home.join(".fake-acp.json"), script.to_string()).expect("script");
     start_node_with(stack, bin("fake-acp"), node_home.clone(), node_home).await
 }
 
@@ -629,32 +670,49 @@ async fn start_node_with(
     assert_eq!(res["status"], "paired", "{res}");
     let device = DeviceId(res["device_id"].as_str().expect("device_id").to_owned());
 
-    let mut cmd = Command::new(bin("ut-node"));
-    cmd.args([
-        "run",
-        "--relay",
-        &relay,
-        "--hub-key",
-        &hub_pub,
-        "--device-id",
-        &device.0,
-    ])
-    .args(["--expect-hub", &stack.hub_id])
-    .arg("--identity")
-    .arg(&identity)
-    .arg("--agy")
-    .arg(&agy)
-    .arg("--home")
-    .arg(&node_home)
-    .arg("--cache")
-    .arg(node_home.join("cache"))
-    .env("HOME", &agent_home)
-    .env(
-        "RUST_LOG",
-        std::env::var("UT_E2E_LOG").unwrap_or_else(|_| "info".into()),
-    );
-    stack.node = Some(Proc::spawn("node", cmd, &stack.logs()));
+    stack.node_run = Some(NodeRun {
+        relay,
+        hub_pub,
+        device: device.clone(),
+        identity,
+        agy,
+        node_home,
+        agent_home,
+    });
+    stack.run_node();
     device
+}
+
+impl Stack {
+    /// Starts `ut-node run` for the paired node (again, after a stop: a node restart).
+    fn run_node(&mut self) {
+        let n = self.node_run.as_ref().expect("a paired node");
+        let mut cmd = Command::new(bin("ut-node"));
+        cmd.args([
+            "run",
+            "--relay",
+            &n.relay,
+            "--hub-key",
+            &n.hub_pub,
+            "--device-id",
+            &n.device.0,
+        ])
+        .args(["--expect-hub", &self.hub_id])
+        .arg("--identity")
+        .arg(&n.identity)
+        .arg("--agy")
+        .arg(&n.agy)
+        .arg("--home")
+        .arg(&n.node_home)
+        .arg("--cache")
+        .arg(n.node_home.join("cache"))
+        .env("HOME", &n.agent_home)
+        .env(
+            "RUST_LOG",
+            std::env::var("UT_E2E_LOG").unwrap_or_else(|_| "info".into()),
+        );
+        self.node = Some(Proc::spawn("node", cmd, &self.logs()));
+    }
 }
 
 /// Seat to `node` (the owner ranks it first) and wait until the hub has granted it.
@@ -1104,6 +1162,308 @@ async fn seat_epoch_fence() {
             .await;
         assert_each_chunk_once(&d.run_text(&run2));
         eprintln!("E2E-NUMBERS fence epoch {epoch} -> {moved} -> {back}");
+    })
+    .await;
+    if res.is_err() {
+        panic!("timed out\n{}", stack.dump());
+    }
+    for p in [stack.node.take(), stack.hub.take(), stack.relay.take()]
+        .into_iter()
+        .flatten()
+    {
+        p.stop().await;
+    }
+}
+
+// ------------------------------------------------------------------ warming the main lane
+
+/// How long `fake-acp` takes to open a session (`session/new` or `session/resume`) in the warm tests:
+/// a stand-in for agy's ~2 s `session/new` plus its MCP warm-up, so a cold first turn shows.
+const OPEN_MS: u64 = 1_500;
+
+/// `fake-acp` script for the warm tests: opens take [`OPEN_MS`], list the MCP tools while opening
+/// (like agy) and log each open to `opens`; every turn reports the tools listed at open.
+fn warm_script(opens: &Path, extra: serde_json::Value) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "turns": [[{ "cached_tools": true }, { "chunk": "<done>" }]],
+        "new_session_delay_ms": OPEN_MS,
+        "resume_delay_ms": OPEN_MS,
+        "list_tools_on_open": true,
+        "session_log": opens,
+        "session_id_seq": true,
+    });
+    if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
+        o.extend(e.clone());
+    }
+    v
+}
+
+/// Session opens `fake-acp` logged so far (`new`, `load`, `resume`), across agent processes; the
+/// node's agent probes (in their own `probe-cwd`) left out.
+fn opens(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.contains("probe-cwd"))
+        .map(|l| l.split(' ').next().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// Log lines of `p` containing every needle.
+fn log_lines(p: &Proc, needles: &[&str]) -> Vec<String> {
+    p.log_text()
+        .lines()
+        .filter(|l| needles.iter().all(|n| l.contains(n)))
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn wait_log(p: &Proc, needles: &[&str], limit: Duration) -> String {
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(l) = log_lines(p, needles).pop() {
+            return l;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{}: no line with {needles:?} within {limit:?}\n{}",
+            p.name,
+            p.tail()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// `ut status` output.
+async fn ut_status(stack: &Stack) -> String {
+    let out = Command::new(bin("ut"))
+        .arg("status")
+        .env("UT_HOME", &stack.ut_home)
+        .output()
+        .await
+        .expect("ut status");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Prints the `timing:` lines (#392) hub and node logged for `run`, for the before/after in the output.
+fn print_timing(stack: &Stack, label: &str, run: &RunId) {
+    for p in [&stack.hub, &stack.node].into_iter().flatten() {
+        for l in log_lines(p, &["timing:", &run.0]) {
+            let at = l.find("timing:").unwrap_or(0);
+            eprintln!("TIMING {label} {}: {}", p.name, &l[at..]);
+        }
+    }
+}
+
+/// #392 follow-up: after the seat grant and after a node restart the hub opens the main lane's session
+/// with no run (`WarmSession`); the first message then runs on it with no session open on the turn path,
+/// and the tools agy-like agents list while opening come from the warm token (the owner's list).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_message_after_a_restart_reuses_the_warmed_session() {
+    let mut stack = boot(&Timing {
+        heartbeat_ms: 1_000,
+        lease_ms: 30_000,
+        takeover_ms: 45_000,
+    })
+    .await;
+    let res = tokio::time::timeout(Duration::from_secs(240), async {
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+        let mut d = pair_desktop(&stack, &key_store).await;
+        let log = stack.dir.path().join("session-opens.log");
+        let node = start_node_script(&mut stack, warm_script(&log, serde_json::json!({}))).await;
+        give_seat(&mut d, &node).await;
+
+        // Warmed on its own after the grant: one open, no run.
+        wait_for(Duration::from_secs(30), "the warm session open", || {
+            opens(&log).len() == 1
+        })
+        .await;
+        let node_p = stack.node.as_ref().expect("node");
+        wait_log(node_p, &["timing: session ready", "warm=true"], Duration::from_secs(20)).await;
+        let mut status = String::new();
+        for _ in 0..100 {
+            status = ut_status(&stack).await;
+            if status.contains("1 warm") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(status.contains("1 warm"), "ut status shows the warm session:\n{status}");
+
+        let t0 = Instant::now();
+        let run = d.run_turn("first after start", Duration::from_secs(60), "<done>").await;
+        let warm_ms = t0.elapsed().as_millis();
+        assert_eq!(opens(&log), vec!["new"], "no session open on the turn path");
+        let text = d.run_text(&run);
+        let listed = text.split("cached_tools:").nth(1).expect("cached tools");
+        assert!(
+            listed.contains("\"self_profile\"") && listed.contains("\"send\""),
+            "tools listed at open with the warm token are the owner's: {listed}"
+        );
+        let node_p = stack.node.as_ref().expect("node");
+        assert!(
+            !log_lines(node_p, &["prompt received (session reused)", &run.0, "warm=true"]).is_empty(),
+            "the run bound the warm session\n{}",
+            node_p.tail()
+        );
+        let hub_p = stack.hub.as_ref().expect("hub");
+        assert!(
+            !log_lines(hub_p, &["timing: run sent to node", &run.0, "new_session=false"]).is_empty(),
+            "{}",
+            hub_p.tail()
+        );
+        print_timing(&stack, "warm-after-start", &run);
+
+        // Node restart: it comes back with no session and is warmed again (resuming the lane's
+        // session); the next message reuses that one too.
+        stack.node.take().expect("node").stop().await;
+        stack.run_node();
+        wait_for(Duration::from_secs(40), "the second warm open", || {
+            opens(&log).len() == 2
+        })
+        .await;
+        assert_eq!(opens(&log)[1], "resume", "the warm resumes the lane's last session");
+        let node_p = stack.node.as_ref().expect("node");
+        wait_log(node_p, &["timing: session ready", "warm=true"], Duration::from_secs(20)).await;
+        let t1 = Instant::now();
+        let run2 = d
+            .run_turn("first after node restart", Duration::from_secs(60), "<done>")
+            .await;
+        let warm_restart_ms = t1.elapsed().as_millis();
+        assert_eq!(opens(&log).len(), 2, "no session open on the turn path: {:?}", opens(&log));
+        let hub_p = stack.hub.as_ref().expect("hub");
+        assert!(
+            !log_lines(hub_p, &["timing: run sent to node", &run2.0, "new_session=false"]).is_empty(),
+            "{}",
+            hub_p.tail()
+        );
+        print_timing(&stack, "warm-after-node-restart", &run2);
+        eprintln!(
+            "E2E-NUMBERS open_ms={OPEN_MS} warm_first_turn_ms={warm_ms} warm_first_turn_after_node_restart_ms={warm_restart_ms}"
+        );
+    })
+    .await;
+    if res.is_err() {
+        panic!("timed out\n{}", stack.dump());
+    }
+    for p in [stack.node.take(), stack.hub.take(), stack.relay.take()]
+        .into_iter()
+        .flatten()
+    {
+        p.stop().await;
+    }
+}
+
+/// The first message lands while the warm session is still opening: its run waits for the warm one and
+/// binds it. Exactly one session open in total.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_message_racing_the_warm_gets_exactly_one_session() {
+    let mut stack = boot(&Timing {
+        heartbeat_ms: 1_000,
+        lease_ms: 30_000,
+        takeover_ms: 45_000,
+    })
+    .await;
+    let res = tokio::time::timeout(Duration::from_secs(180), async {
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+        let mut d = pair_desktop(&stack, &key_store).await;
+        let log = stack.dir.path().join("session-opens.log");
+        let script = warm_script(&log, serde_json::json!({ "new_session_delay_ms": 4_000 }));
+        let node = start_node_script(&mut stack, script).await;
+        give_seat(&mut d, &node).await;
+        // The warm is under way on the node: send the first message now.
+        let node_p = stack.node.as_ref().expect("node");
+        wait_log(
+            node_p,
+            &["timing: start_session received", "warm=true"],
+            Duration::from_secs(30),
+        )
+        .await;
+        let run = d
+            .run_turn("racing the warm", Duration::from_secs(60), "<done>")
+            .await;
+        assert_eq!(opens(&log), vec!["new"], "exactly one session");
+        let hub_p = stack.hub.as_ref().expect("hub");
+        assert!(
+            !log_lines(
+                hub_p,
+                &["timing: run sent to node", &run.0, "new_session=false"]
+            )
+            .is_empty(),
+            "{}",
+            hub_p.tail()
+        );
+        assert!(
+            !log_lines(hub_p, &["timing: run waited for the warm session", "Ready"]).is_empty(),
+            "{}",
+            hub_p.tail()
+        );
+        print_timing(&stack, "racing", &run);
+    })
+    .await;
+    if res.is_err() {
+        panic!("timed out\n{}", stack.dump());
+    }
+    for p in [stack.node.take(), stack.hub.take(), stack.relay.take()]
+        .into_iter()
+        .flatten()
+    {
+        p.stop().await;
+    }
+}
+
+/// The warm's `session/new` fails: the hub logs it and the first message opens its own session exactly
+/// as before (today's cold path; its timing is the "before" for the warm test above).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_warm_falls_back_to_a_cold_first_turn() {
+    let mut stack = boot(&Timing {
+        heartbeat_ms: 1_000,
+        lease_ms: 30_000,
+        takeover_ms: 45_000,
+    })
+    .await;
+    let res = tokio::time::timeout(Duration::from_secs(180), async {
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+        let mut d = pair_desktop(&stack, &key_store).await;
+        let log = stack.dir.path().join("session-opens.log");
+        let marker = stack.dir.path().join("fail-open.marker");
+        let script = warm_script(&log, serde_json::json!({ "fail_open_marker": marker }));
+        let node = start_node_script(&mut stack, script).await;
+        give_seat(&mut d, &node).await;
+        let hub_p = stack.hub.as_ref().expect("hub");
+        wait_log(
+            hub_p,
+            &["warming the main lane failed"],
+            Duration::from_secs(30),
+        )
+        .await;
+        assert!(marker.exists(), "the warm's open was the one that failed");
+
+        let t0 = Instant::now();
+        let run = d
+            .run_turn("after a failed warm", Duration::from_secs(60), "<done>")
+            .await;
+        let cold_ms = t0.elapsed().as_millis();
+        assert_eq!(
+            opens(&log),
+            vec!["new", "new"],
+            "the run opened its own session"
+        );
+        let text = d.run_text(&run);
+        let listed = text.split("cached_tools:").nth(1).expect("cached tools");
+        assert!(listed.contains("\"self_profile\""), "{listed}");
+        let hub_p = stack.hub.as_ref().expect("hub");
+        assert!(
+            !log_lines(
+                hub_p,
+                &["timing: run sent to node", &run.0, "new_session=true"]
+            )
+            .is_empty(),
+            "{}",
+            hub_p.tail()
+        );
+        print_timing(&stack, "cold-after-failed-warm", &run);
+        eprintln!("E2E-NUMBERS open_ms={OPEN_MS} cold_first_turn_ms={cold_ms}");
     })
     .await;
     if res.is_err() {

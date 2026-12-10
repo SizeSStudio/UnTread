@@ -151,6 +151,9 @@ pub struct LiveSession {
     /// 停在等待点上（看一眼、问我）。
     #[serde(default)]
     pub waiting: bool,
+    /// 预热的会话（[`NodeCmd::WarmSession`]）：开好了、还没有 run 绑上来。第一轮 `Prompt` 绑上后清掉。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub warm: bool,
 }
 
 /// 写入防线：节点上来的每一条都带。
@@ -178,6 +181,11 @@ pub struct NodeCommand {
 pub enum NodeCmd {
     /// 开（或续接）一个 session 并发第一条。
     StartSession(Box<StartSession>),
+    /// 预热（只做加法）：照 `StartSession` 开好 session，但不发第一条、不出事件；回 `Ok` = 开好了。
+    /// `fence.run` 是占位（`warm:<attempt>`，不是 run），`input` 为空，`bridge` 是只能列工具、不能调用的预热令牌。
+    /// 第一轮 `Prompt`（`interject = false`，带新 run 的令牌）把真 run 绑上：节点换令牌，先补发
+    /// `SessionStarted`，再照常跑这一轮。不认识它的旧节点回 `Unsupported`，主不再发。
+    WarmSession(Box<StartSession>),
     /// 往活着的 session 发一轮；`interject` = 会话中插话。
     ///
     /// 桥令牌绑 run（12 §3.2）：新 run（`interject = false`）必须带新签发的 `bridge`，

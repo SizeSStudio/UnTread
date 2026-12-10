@@ -25,6 +25,7 @@ mod events;
 mod launch;
 mod oneshot;
 mod review;
+mod warm;
 
 pub use oneshot::{OneShotError, OneShotReply};
 
@@ -84,6 +85,9 @@ pub struct NodeOptions {
     pub retry_limit: u32,
     /// Streaming text reaches the timeline table at most this often (deltas go out at once).
     pub flush_ms: i64,
+    /// Open the main lane's session on the seat holder ahead of the first run after a hub start, node
+    /// (re)connect or seat grant ([`warm`]). `UT_WARM_MAIN_LANE=off` turns it off.
+    pub warm_main_lane: bool,
 }
 
 impl Default for NodeOptions {
@@ -100,6 +104,7 @@ impl Default for NodeOptions {
             retry_cap_ms: 10 * 60_000,
             retry_limit: 6,
             flush_ms: 1_500,
+            warm_main_lane: true,
         }
     }
 }
@@ -114,6 +119,10 @@ struct Link {
     /// The seat epoch this node was last told it holds (`Welcome.seat` / `SeatGrant`); `None` = told it
     /// holds nothing. Reconciled against the seat row every tick.
     granted: Option<Epoch>,
+    /// The epoch this link last warmed the main lane for ([`warm`]): once per link and epoch.
+    warm_tried: Option<Epoch>,
+    /// The node answered `WarmSession` with `Unsupported` (older build): never asked again on this link.
+    warm_unsupported: bool,
 }
 
 /// Where a run went, for stop / interject / liveness / resend.
@@ -169,6 +178,8 @@ enum Pending {
         call_id: String,
         deadline: TsMs,
     },
+    /// `WarmSession` for this (placeholder) fence ([`warm`]).
+    Warm(Fence),
 }
 
 #[derive(Debug, Clone)]
@@ -225,6 +236,8 @@ struct Inner {
     /// Callers waiting on a one-shot result, by `call_id`.
     one_shots:
         Mutex<HashMap<String, tokio::sync::oneshot::Sender<ut_protocol::node::CommandOutcome>>>,
+    /// Warms in flight, by lane ([`warm`]).
+    warm: Mutex<HashMap<LaneId, warm::Warm>>,
 }
 
 /// `n` of a `c<n>.<tag>` command id.
@@ -270,6 +283,7 @@ impl NodeHub {
                 blob_spools: blob_in::Spools::default(),
                 gap_acks: Mutex::default(),
                 one_shots: Mutex::default(),
+                warm: Mutex::default(),
             }),
         }
     }
@@ -478,6 +492,7 @@ impl NodeHub {
             }
         }
         self.reconcile_grants(holder.as_ref(), grant.as_ref());
+        warm::maybe_warm(self, holder.as_ref());
         self.expire_commands().await;
         events::flush_streams(self, None).await;
         self.sweep_orphans().await?;
@@ -556,6 +571,7 @@ impl NodeHub {
                     }
                 }
                 Pending::Interject(req) => launch::not_applied(self, &req).await,
+                Pending::Warm(fence) => warm::lost(self, &fence).await,
                 Pending::Other(_) => {}
                 // Dropping the waiter tells the caller.
                 Pending::OneShot { call_id, .. } => {
@@ -614,6 +630,9 @@ impl NodeHub {
         let version = conn.hello.hello.version.clone();
         let dev = device.clone();
         let claimed = conn.hello.sessions.clone();
+        // Every session the node says it has, warm or idle ones included: the run launcher reuses an
+        // idle one and warming skips a lane that has one (the first heartbeat would list them anyway).
+        let listed = conn.hello.sessions.clone();
         let reg = self
             .store()
             .write(move |tx| {
@@ -720,9 +739,11 @@ impl NodeHub {
                 out: conn.out.clone(),
                 online_since: now,
                 last_heartbeat: now,
-                sessions: ours.iter().map(|(s, _)| s.clone()).collect(),
+                sessions: listed,
                 agents: conn.hello.agents.clone(),
                 granted: grant.map(|g| g.epoch),
+                warm_tried: None,
+                warm_unsupported: false,
             },
         );
         self.inner.poke.notify_one();
@@ -827,6 +848,7 @@ impl NodeHub {
             }
             blob_in::forget_node(&self.inner.blob_spools, device);
             drop(links);
+            warm::on_node_gone(self, device);
             let store = self.store().clone();
             let dev = device.clone();
             tokio::spawn(async move {
@@ -846,8 +868,16 @@ impl NodeHub {
     /// started 1 ms after the previous turn ended, still saw the session `busy` from the last beat, and
     /// opened a new agy session: a cold start (spawn, `session/load`, agy's MCP warm-up) of ~8 s more to
     /// the first output than the warm turns before it. `idle = false`: a session just started (busy);
-    /// `true`: its turn ended cleanly. The next heartbeat overwrites this either way.
-    fn note_session(&self, node: &DeviceId, fence: &Fence, session_ref: Option<&str>, idle: bool) {
+    /// `true`: its turn ended cleanly. `warm`: opened ahead of a run ([`warm`]), no run bound yet. The
+    /// next heartbeat overwrites this either way.
+    fn note_session(
+        &self,
+        node: &DeviceId,
+        fence: &Fence,
+        session_ref: Option<&str>,
+        idle: bool,
+        warm: bool,
+    ) {
         let mut links = lock(&self.inner.links);
         let Some(l) = links.get_mut(node) else {
             return;
@@ -857,6 +887,7 @@ impl NodeHub {
             Some(s) => {
                 s.fence = fence.clone();
                 s.busy = !idle;
+                s.warm = warm;
                 if let Some(r) = session_ref {
                     s.session_ref = r.to_owned();
                 }
@@ -869,6 +900,7 @@ impl NodeHub {
                     session_ref: session_ref.unwrap_or_default().to_owned(),
                     busy: !idle,
                     waiting: false,
+                    warm,
                 });
             }
         }
@@ -950,11 +982,13 @@ impl NodeEntry for NodeHub {
             Some(l) => NodeLive {
                 online: true,
                 running_sessions: l.sessions.iter().filter(|s| s.busy).count() as u32,
+                warm_sessions: l.sessions.iter().filter(|s| s.warm && !s.busy).count() as u32,
                 last_heartbeat: Some(l.last_heartbeat),
             },
             None => NodeLive {
                 online: false,
                 running_sessions: 0,
+                warm_sessions: 0,
                 last_heartbeat: lock(&self.inner.last_seen).get(device).copied(),
             },
         }

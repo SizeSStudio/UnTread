@@ -14,7 +14,7 @@ use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use ut_protocol::api::policy::{Venue, self_scope};
 use ut_protocol::api::types::{
-    AgentProbe, AgentSlot, AgentSpec, DeviceId, Epoch, HandoffId, LaneId, RoleName, RunId,
+    AgentProbe, AgentSlot, AgentSpec, Attempt, DeviceId, Epoch, HandoffId, LaneId, RoleName, RunId,
     SecretToken,
 };
 use ut_protocol::api::views::{RunStatus, WorkdirView};
@@ -29,6 +29,7 @@ use crate::lane::{
     InterjectRequest, LaneError, RunEnd, RunStart, StartInput, end_run, interject_result,
     open_session, wire_parse, wire_str,
 };
+use crate::mcp::RunTokenFacts;
 use crate::store::{StoreError, WriteTx, now_ms};
 
 /// Budget for the handoff / resume text (code-assembled, not model-summarised; 12 §1).
@@ -222,6 +223,11 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
         give_back(&hub, &run.run, "no_node").await;
         return;
     };
+    // A session being warmed for this lane on this node is about as far along as a new one would get,
+    // so wait for it (bounded) and reuse it instead of opening a second one.
+    if run.lane.seat_lane {
+        super::warm::wait(&hub, &run.lane.id, &node).await;
+    }
     // Reuse the node's live session for this lane if it is the lane's current one. Seat lanes only:
     // nodes now list task-type sessions too (so heartbeats don't drop their runs), but those runs
     // pick their agent per run (`other_than_producer`) and each start their own session as before.
@@ -321,18 +327,7 @@ fn prepare(
         (run.attempt, None)
     } else {
         let attempt = open_session(tx, &run.run, node, &run.agent, slot, "released")?;
-        // Resume the newest session this node had for the lane with the same agent (§5: the Mac resumes
-        // its own generation). Another agent's session id means nothing to this one.
-        let resume: Option<String> = tx
-            .query_row(
-                "SELECT session_ref FROM lane_sessions
-                 WHERE lane = ?1 AND node_id = ?2 AND session_ref IS NOT NULL AND attempt < ?3
-                   AND json_extract(agent_json, '$.agent') = json_extract(?4, '$.agent')
-                 ORDER BY attempt DESC LIMIT 1",
-                params![run.lane.id.0, node.0, attempt, agent_json],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let resume = resume_ref(tx, &run.lane.id, node, attempt, &agent_json)?;
         (attempt, resume)
     };
     if run.lane.seat_lane
@@ -347,38 +342,95 @@ fn prepare(
         epoch: run.epoch,
     };
 
-    let workdir: Option<String> = tx.query_row(
-        "SELECT workdir_json FROM lanes WHERE id = ?1",
-        [&run.lane.id.0],
-        |r| r.get(0),
-    )?;
     // The one venue rule (`policy::venue_for_lane`), computed by the dispatcher for this lane.
-    let venue = run.venue;
-    let scope = self_scope(run.origin.kind, venue);
+    let bridge = issue_bridge(
+        tx,
+        tokens,
+        &RunTokenFacts {
+            lane: &run.lane.id,
+            run: &run.run,
+            origin_kind: run.origin.kind,
+            venue: run.venue,
+            epoch: run.epoch,
+            attempt,
+            node,
+        },
+        ttl,
+    )?;
+    let input = joined(&run.inputs);
+    if reuse {
+        // A warm session's list-only token ends here: from now on the bridge carries this run's.
+        tx.execute(
+            "UPDATE bridge_tokens SET revoked_at = ?3, revoke_reason = 'bound'
+             WHERE lane = ?1 AND attempt = ?2 AND run_id LIKE 'warm:%' AND revoked_at IS NULL",
+            params![run.lane.id.0, attempt, tx.now()],
+        )?;
+        return Ok(Some((
+            fence.clone(),
+            NodeCmd::Prompt {
+                fence,
+                input,
+                interject: false,
+                bridge: Some(bridge),
+            },
+            last_seq as u64,
+        )));
+    }
+    let start = start_session(
+        tx,
+        fence.clone(),
+        run.lane.role,
+        &run.agent,
+        node,
+        resume,
+        bridge,
+        input,
+    )?;
+    Ok(Some((
+        fence,
+        NodeCmd::StartSession(Box::new(start)),
+        last_seq as u64,
+    )))
+}
+
+/// The newest session this node had for the lane with the same agent, before `attempt` (§5: the Mac
+/// resumes its own generation). Another agent's session id means nothing to this one.
+pub(super) fn resume_ref(
+    tx: &WriteTx<'_>,
+    lane: &LaneId,
+    node: &DeviceId,
+    attempt: Attempt,
+    agent_json: &str,
+) -> rusqlite::Result<Option<String>> {
+    tx.query_row(
+        "SELECT session_ref FROM lane_sessions
+         WHERE lane = ?1 AND node_id = ?2 AND session_ref IS NOT NULL AND attempt < ?3
+           AND json_extract(agent_json, '$.agent') = json_extract(?4, '$.agent')
+         ORDER BY attempt DESC LIMIT 1",
+        params![lane.0, node.0, attempt, agent_json],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Signs a bridge token for `facts` and records its row in `bridge_tokens` (only the hash).
+pub(super) fn issue_bridge(
+    tx: &WriteTx<'_>,
+    tokens: Option<&crate::mcp::TokenAuthority>,
+    facts: &RunTokenFacts<'_>,
+    ttl: i64,
+) -> Result<BridgeGrant, LaneError> {
+    let scope = self_scope(facts.origin_kind, facts.venue);
     // Signed by the MCP authority when there is one, so the service verifies it; the row below is
     // what it checks the live run against. A hub without MCP still records an (unusable) token.
     let (secret, token_hash, expires_at) = match tokens {
         Some(auth) => {
-            let signed = auth
-                .sign(
-                    &crate::mcp::RunTokenFacts {
-                        lane: &run.lane.id,
-                        run: &run.run,
-                        origin_kind: run.origin.kind,
-                        venue,
-                        epoch: run.epoch,
-                        attempt,
-                        node,
-                    },
-                    tx.now(),
-                    ttl,
-                )
-                .map_err(|e| {
-                    // Only the OS RNG or JSON can fail here; the run backs off and retries.
-                    LaneError::Store(crate::store::StoreError::Io(std::io::Error::other(
-                        format!("bridge token: {e}"),
-                    )))
-                })?;
+            let signed = auth.sign(facts, tx.now(), ttl).map_err(|e| {
+                // Only the OS RNG or JSON can fail here; the run backs off and retries.
+                LaneError::Store(crate::store::StoreError::Io(std::io::Error::other(
+                    format!("bridge token: {e}"),
+                )))
+            })?;
             (signed.token, signed.token_hash, signed.expires_at)
         }
         None => {
@@ -393,46 +445,55 @@ fn prepare(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             token_hash,
-            run.lane.id.0,
-            run.run.0,
-            wire_str(&run.origin.kind),
-            venue_str(venue),
+            facts.lane.0,
+            facts.run.0,
+            wire_str(&facts.origin_kind),
+            venue_str(facts.venue),
             wire_str(&scope),
-            run.epoch.map(|e| e as i64),
-            attempt,
-            node.0,
+            facts.epoch.map(|e| e as i64),
+            facts.attempt,
+            facts.node.0,
             tx.now(),
             expires_at
         ],
     )?;
-    let bridge = BridgeGrant {
+    Ok(BridgeGrant {
         token: secret,
         expires_at,
-    };
-    let input = joined(&run.inputs);
-    if reuse {
-        return Ok(Some((
-            fence.clone(),
-            NodeCmd::Prompt {
-                fence,
-                input,
-                interject: false,
-                bridge: Some(bridge),
-            },
-            last_seq as u64,
-        )));
-    }
+    })
+}
+
+/// The `StartSession` for a new session on `fence.lane`: workdir, mode, persona, handoff text and
+/// progress as the lane has them now. A warm session (`NodeCmd::WarmSession`) is built the same way,
+/// so the run that later takes it over finds what it would have opened itself.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn start_session(
+    tx: &WriteTx<'_>,
+    fence: Fence,
+    role: RoleName,
+    agent: &AgentSpec,
+    node: &DeviceId,
+    resume: Option<String>,
+    bridge: BridgeGrant,
+    input: TurnInput,
+) -> Result<StartSession, LaneError> {
+    let lane = fence.lane.0.clone();
+    let workdir: Option<String> = tx.query_row(
+        "SELECT workdir_json FROM lanes WHERE id = ?1",
+        [&lane],
+        |r| r.get(0),
+    )?;
     let workdir: Option<WorkdirView> = workdir.and_then(|w| serde_json::from_str(&w).ok());
     let preferred = is_preferred(tx, node)?;
-    let mode = match role_mode(run.lane.role) {
+    let mode = match role_mode(role) {
         RoleMode::Session(m) => m,
         RoleMode::OneShot => SessionMode::ReadOnly,
     };
-    let head = last_head(tx, &run.lane.id.0)?;
-    let cmd = NodeCmd::StartSession(Box::new(StartSession {
-        fence: fence.clone(),
-        role: run.lane.role,
-        agent: run.agent.clone(),
+    let head = last_head(tx, &lane)?;
+    Ok(StartSession {
+        fence,
+        role,
+        agent: agent.clone(),
         mode,
         workdir: WorkdirSpec {
             // A node other than the one holding the directory pulls from the remote (D19).
@@ -449,16 +510,15 @@ fn prepare(
         },
         resume,
         injection: Injection {
-            system: persona(run.lane.role, &run.lane.id.0),
-            resume_context: handoff_text(tx, &run.lane.id.0)?,
+            system: persona(role, &lane),
+            resume_context: handoff_text(tx, &lane)?,
             // TODO(node-rules-progress): field as on that branch; drop this note once it merges.
-            progress: crate::api::views::progress(tx, &run.lane.id.0)?,
+            progress: crate::api::views::progress(tx, &lane)?,
         },
         bridge,
         input,
         headless: !preferred,
-    }));
-    Ok(Some((fence, cmd, last_seq as u64)))
+    })
 }
 
 fn venue_str(v: Venue) -> &'static str {

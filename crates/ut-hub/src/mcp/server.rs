@@ -185,9 +185,15 @@ impl UntreadMcp {
         token: &SecretToken,
         now_override_ms: Option<TsMs>,
     ) -> Result<Value, String> {
-        let run = self
-            .verify_for(token, Some(caller), now_override_ms)
-            .await?;
+        let run = match self.verify_for(token, Some(caller), now_override_ms).await {
+            Ok(run) => run,
+            // A warm session lists what an owner run on its lane would see; it can call nothing.
+            Err(e) => self
+                .tokens
+                .verify_warm_list(token, caller, now_override_ms)
+                .await
+                .map_err(|_| e)?,
+        };
         let tools: Vec<ToolSpec> = visible_tools(&run).map(ToolId::spec).collect();
         serde_json::to_value(ToolsListResult { tools }).map_err(|e| e.to_string())
     }

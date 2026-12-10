@@ -197,6 +197,38 @@ pub fn open_session(
     Ok(next)
 }
 
+/// Opens a session generation for `lane` without a run (warming, `NodeCmd::WarmSession`): like
+/// [`open_session`] the attempt goes up by one and the previous open session closes, so the next run
+/// claimed on the lane carries this attempt and reuses the warm session through the usual check.
+pub fn open_warm_session(
+    tx: &WriteTx<'_>,
+    lane: &str,
+    epoch: Option<Epoch>,
+    node: &DeviceId,
+    agent: &AgentSpec,
+    slot: AgentSlot,
+) -> Result<Attempt, LaneError> {
+    let next = current_attempt(tx, lane)? + 1;
+    tx.prepare_cached(
+        "UPDATE lane_sessions SET closed_at = ?2, close_reason = ?3 WHERE lane = ?1 AND closed_at IS NULL",
+    )?
+    .execute(params![lane, tx.now(), "released"])?;
+    tx.prepare_cached(
+        "INSERT INTO lane_sessions(lane, attempt, epoch, node_id, agent_json, slot, opened_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?
+    .execute(params![
+        lane,
+        next,
+        epoch.map(|e| e as i64),
+        node.0,
+        serde_json::to_string(agent)?,
+        wire_str(&slot),
+        tx.now(),
+    ])?;
+    Ok(next)
+}
+
 /// Records the agent's session id once the node reports `SessionStarted` (for resuming later).
 pub fn set_session_ref(
     tx: &WriteTx<'_>,

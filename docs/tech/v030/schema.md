@@ -59,7 +59,7 @@ DDL 在同目录 `schema.sql`，以它为准；这里写每张表为什么存在
 | | `deliveries` | 一个修复等我的设备报出含它的版本才算交付，之前进「等你」标「还没装上」；「含」按 `build_seq >= min_build_seq` 判，VPS 不用 git | 持久 | 显式 `waiting` |
 | 角色 | `roles_snapshots` | 每次加载 `roles.yaml` 一份；run 记用的哪份。实例配置不进仓库，历史只在这里 | 持久 | — |
 | 进度 | `progress` | 目标、已完成、下一步、约束（§4.7）；每次更新加一版，旧版防 agent 改丢目标 | 持久 | 触发器 `progress` |
-| 令牌 | `bridge_tokens` | 桥令牌只存 sha256；一个 run 一张（新 run 换发、插话沿用）；绑定 lane、run、来源、场所、`self_scope`（签发时按 `policy::self_scope` 算死）、epoch / attempt；run 结束或 epoch 变了一并吊销（§3.2） | 日志 7 天 | — |
+| 令牌 | `bridge_tokens` | 桥令牌只存 sha256；一个 run 一张（新 run 换发、插话沿用）；绑定 lane、run、来源、场所、`self_scope`（签发时按 `policy::self_scope` 算死）、epoch / attempt；run 结束或 epoch 变了一并吊销（§3.2）。预热的主 lane 会话（`NodeCmd::WarmSession`）另有一张：`run_id = warm:<attempt>`、来源 owner，只能列工具、不能调用，第一个 run 绑上时吊销（`bound`），预热失败吊销（`warm_failed`） | 日志 7 天 | — |
 | 记忆 | `memory_docs` + `memory_fts` | `agent-home` git 的检索索引；`visibility` 决定谁搜得到；少于 3 字的中文查询回退 `LIKE`（G2） | 可重建 | — |
 | | `self_access` | `self/` 每次访问一行：哪个 run、什么来源、整份 / 条目 / 被拒；只追加 | 持久 | — |
 | 定时 | `timers` | 主是唯一调度器：定时任务、follow-up、巡检、恢复探针、重试、空闲释放都在这；定义在 `jobs.yaml` / `ut-project.yaml`，这里只存运行状态。一次性定时投递失败不结束：`failures` 计数、`retry_at` 退避重试，满 5 次 `gave_up` 并告警；周期的直接排下一期，连续失败满 5 次告警（v2） | 持久 | — |

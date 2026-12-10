@@ -114,6 +114,11 @@ pub(super) async fn handle(
         // one-shot picker and the seat machine read `probes_json`, so an agent that comes up later is
         // usable at once.
         NodeFrame::Probes { agents } => {
+            // The hello carries the node's cached probes, empty on its first connect; the real ones
+            // arrive here. Placement and warming read the link's copy.
+            if let Some(l) = lock(&hub.inner.links).get_mut(device) {
+                l.agents = agents.clone();
+            }
             let d = device.clone();
             let _ = hub
                 .store()
@@ -868,9 +873,9 @@ async fn event(
             hub.acked(&run);
             log_timing(hub, &run, &note, after.ended);
             match &note {
-                SessionNote::Started(r) => hub.note_session(device, &fence, Some(r), false),
+                SessionNote::Started(r) => hub.note_session(device, &fence, Some(r), false, false),
                 SessionNote::Ended { reusable: true } if after.ended => {
-                    hub.note_session(device, &fence, None, true)
+                    hub.note_session(device, &fence, None, true, false)
                 }
                 _ => {}
             }
@@ -1150,6 +1155,10 @@ async fn result(hub: &NodeHub, r: CommandResult) {
     };
     if let Pending::OneShot { call_id, .. } = &pending.what {
         hub.one_shot_answered(call_id, r.outcome);
+        return;
+    }
+    if let Pending::Warm(fence) = &pending.what {
+        super::warm::answered(hub, &pending.node, fence, &r.outcome).await;
         return;
     }
     let failed = match &r.outcome {

@@ -3197,3 +3197,127 @@ async fn gitlab_host_rejects_path_query_fragment_userinfo_whitespace_and_checks_
         );
     }
 }
+
+/// A warm session's token (`node::warm`): lists the owner's tools on its lane while its session
+/// generation is the lane's current, open one on that node and epoch; calls nothing; dies when a run
+/// binds the session (revoked), the lane opens a newer generation, or the seat moves.
+#[tokio::test]
+async fn warm_token_lists_only_while_its_session_is_current_and_calls_nothing() {
+    let fx = TestFixture::new();
+    let lane = "console:main";
+    fx.store
+        .write(move |tx| {
+            let now = tx.now();
+            tx.execute(
+                "INSERT OR IGNORE INTO lanes(id, kind, domain, role, created_at)
+                 VALUES (?1, 'main', 'personal', 'main', ?2)",
+                params![lane, now],
+            )?;
+            tx.execute(
+                "INSERT INTO seat(role, epoch, phase, slot, agent_json, since, updated_at)
+                 VALUES ('main', 3, 'active', 'primary', '{}', ?1, ?1)
+                 ON CONFLICT(role) DO UPDATE SET epoch = excluded.epoch",
+                params![now],
+            )?;
+            tx.execute(
+                "INSERT INTO lane_sessions(lane, attempt, epoch, node_id, agent_json, slot, opened_at)
+                 VALUES (?1, 1, 3, ?2, '{}', 'primary', ?3)",
+                params![lane, NODE, now],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let lane_id = LaneId::from(lane);
+    let run = RunId::from("warm:1");
+    let signed = fx
+        .tokens
+        .sign(
+            &RunTokenFacts {
+                lane: &lane_id,
+                run: &run,
+                origin_kind: OriginKind::Owner,
+                venue: Venue::Client,
+                epoch: Some(3),
+                attempt: 1,
+                node: &node(),
+            },
+            crate::store::now_ms(),
+            60_000,
+        )
+        .unwrap();
+    let (hash, exp) = (signed.token_hash.clone(), signed.expires_at);
+    fx.store
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO bridge_tokens(token_hash, lane, run_id, origin_kind, venue, self_scope, epoch,
+                                           attempt, node_id, issued_at, expires_at)
+                 VALUES (?1, 'console:main', 'warm:1', 'owner', 'client', 'full', 3, 1, ?2, ?3, ?4)",
+                params![hash, NODE, tx.now(), exp],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let warm = signed.token;
+
+    let res = fx.call(&warm, "tools/list", json!({})).await;
+    assert!(res.ok, "{res:?}");
+    let list: ToolsListResult = serde_json::from_value(res.result).unwrap();
+    let names: Vec<&str> = list.tools.iter().map(|t| t.name.as_str()).collect();
+    assert!(
+        names.contains(&"self_profile") && names.contains(&"send"),
+        "an owner run on console:main lists these: {names:?}"
+    );
+    for tool in ["whoami", "send", "self_profile"] {
+        let res = fx.call(&warm, tool, json!({})).await;
+        assert!(!res.ok, "{tool} must be refused for a warm token: {res:?}");
+    }
+    // Another node presenting it is refused.
+    let other = fx
+        .mcp
+        .handle_node_call(
+            &DeviceId::from("node-other"),
+            McpCall {
+                call_id: "c-other".into(),
+                token: warm.clone(),
+                tool: "tools/list".into(),
+                args: json!({}),
+            },
+        )
+        .await;
+    assert!(!other.ok, "{other:?}");
+
+    // The lane moved on to a newer generation: no longer listed.
+    fx.sql(
+        "UPDATE lane_sessions SET closed_at = 1, close_reason = 'released' WHERE lane = 'console:main'",
+        vec![],
+    )
+    .await;
+    fx.sql(
+        "INSERT INTO lane_sessions(lane, attempt, epoch, node_id, agent_json, slot, opened_at)
+         VALUES ('console:main', 2, 3, ?1, '{}', 'primary', 1)",
+        vec![NODE.to_owned().into()],
+    )
+    .await;
+    assert!(!fx.call(&warm, "tools/list", json!({})).await.ok);
+
+    // Back on its generation but revoked at bind: refused too.
+    fx.sql(
+        "DELETE FROM lane_sessions WHERE lane = 'console:main' AND attempt = 2",
+        vec![],
+    )
+    .await;
+    fx.sql(
+        "UPDATE lane_sessions SET closed_at = NULL WHERE lane = 'console:main'",
+        vec![],
+    )
+    .await;
+    assert!(fx.call(&warm, "tools/list", json!({})).await.ok);
+    fx.sql(
+        "UPDATE bridge_tokens SET revoked_at = 1, revoke_reason = 'bound' WHERE run_id = 'warm:1'",
+        vec![],
+    )
+    .await;
+    assert!(!fx.call(&warm, "tools/list", json!({})).await.ok);
+}
