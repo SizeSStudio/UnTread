@@ -195,8 +195,20 @@ impl Boot {
     /// before it has done anything else.
     pub async fn open(&self, store: &Store) -> Result<Core, BootError> {
         let memory = agent_home::open(&self.home, store.clone(), self.registry.clone()).await?;
+        // The owner is addressable (`owner`, their name) from the first send on, even on a fresh
+        // database where no Feishu message has named anyone yet.
+        if let Some(open_id) = self.settings.owner_feishu.clone() {
+            let name = self.settings.owner_name.clone();
+            store
+                .write(move |tx| {
+                    crate::outbox::seed_owner_name(tx, &open_id, name.as_deref())
+                        .map_err(StoreError::from)
+                })
+                .await
+                .map_err(|e| BootError::Start(format!("seeding the owner's name: {e}")))?;
+        }
         Ok(Core {
-            outbox: Outbox::new(store.clone()),
+            outbox: Outbox::new(store.clone()).with_owner(self.settings.owner_feishu.clone()),
             memory,
         })
     }

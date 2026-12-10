@@ -52,6 +52,8 @@ use crate::store::{Store, StoreError, WriteTx, ids};
 #[cfg(test)]
 mod model_tests;
 #[cfg(test)]
+mod resolve_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 
 #[derive(Debug, thiserror::Error)]
@@ -300,6 +302,8 @@ pub struct Outbox {
     /// now instead of at its next tick. One per outbox, so every path that commits a sendable row (MCP,
     /// card clicks, client commands) wakes the same sender.
     sender: Arc<Notify>,
+    /// The owner's Feishu `open_id` (`people.yaml`): what `owner` / `self` / `本人` address in a send.
+    owner_ref: Option<Arc<str>>,
 }
 
 impl std::fmt::Debug for Outbox {
@@ -522,10 +526,9 @@ pub(crate) fn resolve_target_display(
             d
         }
         (None, None) => {
-            return Err(OutboxError::Invalid(
-                "target has no known name yet; the outbox only sends where it can show the real group or person name"
-                    .into(),
-            ));
+            return Err(OutboxError::Invalid(format!(
+                "the hub knows no name for this {kind} yet, and the approval card must show who it goes to; address it by its Feishu name, or ask the owner to bind it in ut-project.yaml"
+            )));
         }
     };
     Ok(display)
@@ -556,6 +559,72 @@ pub(crate) fn refs_named(
         }
     }
     Ok(out.into_iter().collect())
+}
+
+/// Name shown for the owner when `people.yaml` has no `owner.name`.
+pub const OWNER_FALLBACK_NAME: &str = "本人";
+
+/// Puts the owner in the name cache so a send to them resolves on a fresh database (nothing else
+/// would: Feishu events carry no sender names). A configured `owner.name` wins over what the cache
+/// holds; without one, [`OWNER_FALLBACK_NAME`] only fills a gap and never overwrites a learned name.
+pub fn seed_owner_name(
+    tx: &WriteTx<'_>,
+    open_id: &str,
+    name: Option<&str>,
+) -> rusqlite::Result<()> {
+    let open_id = open_id.trim();
+    if open_id.is_empty() {
+        return Ok(());
+    }
+    let now = tx.now();
+    match name.map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) => crate::feishu::ingest::upsert_name(tx, "person", open_id, n, now),
+        None => tx
+            .prepare_cached(
+                "INSERT INTO names(kind, ref, display, updated_at) VALUES ('person', ?1, ?2, ?3)
+                 ON CONFLICT(kind, ref) DO NOTHING",
+            )?
+            .execute(params![open_id, OWNER_FALLBACK_NAME, now])
+            .map(drop),
+    }
+}
+
+/// Up to `limit` names an agent can use as a target of `kind`, most recently seen first: the lane's
+/// project bindings always, the whole name cache only when `all` (the cache spans the owner's own
+/// chats, which a group or workbench run must not learn about from an error message).
+pub(crate) fn known_target_names(
+    conn: &rusqlite::Connection,
+    kind: &str,
+    project_id: Option<&str>,
+    all: bool,
+    limit: usize,
+) -> rusqlite::Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |d: String| {
+        let d = d.trim().to_owned();
+        if !d.is_empty() && !contains_internal_id(&d) && !out.contains(&d) {
+            out.push(d);
+        }
+    };
+    if let Some(p) = project_id {
+        let mut st = conn.prepare_cached(
+            "SELECT display FROM project_bindings WHERE project_id = ?1 AND kind = ?2
+             ORDER BY resolved_at DESC",
+        )?;
+        for d in st.query_map(params![p, kind], |r| r.get::<_, String>(0))? {
+            push(d?);
+        }
+    }
+    if all {
+        let mut st = conn.prepare_cached(
+            "SELECT display FROM names WHERE kind = ?1 ORDER BY updated_at DESC, display",
+        )?;
+        for d in st.query_map([kind], |r| r.get::<_, String>(0))? {
+            push(d?);
+        }
+    }
+    out.truncate(limit);
+    Ok(out)
 }
 
 fn person_name(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<String>> {
@@ -874,7 +943,23 @@ impl Outbox {
             store,
             cards: Arc::new(Notify::new()),
             sender: Arc::new(Notify::new()),
+            owner_ref: None,
         }
+    }
+
+    /// Lets `untread.send` address the owner by alias ([`port::OWNER_ALIASES`]). Pair it with
+    /// [`seed_owner_name`] so the card has a name to show.
+    #[must_use]
+    pub fn with_owner(mut self, open_id: Option<String>) -> Self {
+        self.owner_ref = open_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(Into::into);
+        self
+    }
+
+    pub(crate) fn owner_ref(&self) -> Option<&str> {
+        self.owner_ref.as_deref()
     }
 
     pub fn store(&self) -> &Store {

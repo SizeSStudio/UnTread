@@ -838,8 +838,22 @@ impl UntreadMcp {
                 if let Some(existing) = outbox.find_tx(tx, &req.idem_key)? {
                     return Ok((existing, true, sighting_cards_changed));
                 }
+                let hint_kind = crate::outbox::names_kind(req.channel);
+                // The lane's own project, not a caller-supplied one: the hint must not read across projects.
+                let hint_project = ctx.lane_project.clone();
                 // The outbox counts the side effect (`note_side_effect`) exactly once.
-                let enqueued = outbox.enqueue_tx(tx, req)?;
+                let enqueued = match outbox.enqueue_tx(tx, req) {
+                    Err(OutboxPortError::UnknownTarget(msg)) => {
+                        return Err(SendError::Refused(unknown_target_message(
+                            tx,
+                            &msg,
+                            hint_kind,
+                            hint_project.as_ref(),
+                            ctx.full,
+                        )?));
+                    }
+                    other => other?,
+                };
                 Ok::<(EnqueueOutboxResult, bool, bool), SendError>((
                     enqueued,
                     false,
@@ -880,6 +894,37 @@ enum SendError {
     Outbox(#[from] OutboxPortError),
     #[error("store: {0}")]
     Store(#[from] StoreError),
+}
+
+/// How many names an unresolved send lists back: enough to pick from, short enough to read.
+const KNOWN_NAMES_HINT: usize = 12;
+
+/// The outbox's "cannot resolve" plus the names this run may use (a live run in r3 spent 15 calls
+/// guessing). Outside owner DM/client only the lane's project bindings are listed: the name cache spans
+/// the owner's own chats.
+fn unknown_target_message(
+    tx: &crate::store::WriteTx<'_>,
+    msg: &str,
+    kind: Option<&str>,
+    project: Option<&ProjectId>,
+    full: bool,
+) -> Result<String, StoreError> {
+    let Some(kind) = kind else {
+        return Ok(msg.to_owned());
+    };
+    let names = crate::outbox::known_target_names(
+        tx,
+        kind,
+        project.map(|p| p.0.as_str()),
+        full,
+        KNOWN_NAMES_HINT,
+    )?;
+    Ok(if names.is_empty() {
+        format!("{msg} No {kind} names are known to this run yet.")
+    } else {
+        let list: Vec<String> = names.iter().map(|n| format!("「{n}」")).collect();
+        format!("{msg} Known {kind}s: {}", list.join(" "))
+    })
 }
 
 /// Tools the verified run may call, in canonical order (`tools/list` on both entrypoints).

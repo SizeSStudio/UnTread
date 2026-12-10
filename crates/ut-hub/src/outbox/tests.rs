@@ -1055,7 +1055,10 @@ async fn port_resolves_names_counts_the_side_effect_once_and_needs_a_live_run() 
     // Refusals roll back the side effect with the caller's transaction.
     let mut q = req("r_fake_mcp", OutboxTarget::Name("没有这个群".into()));
     q.idem_key = "mcp:unknown".into();
-    assert!(matches!(enqueue(q).await, Err(OutboxPortError::Invalid(_))));
+    assert!(matches!(
+        enqueue(q).await,
+        Err(OutboxPortError::UnknownTarget(_))
+    ));
     let mut q = req("r_fake_mcp", OutboxTarget::Ref(GROUP.into()));
     q.idem_key = "k".repeat(51);
     assert!(matches!(enqueue(q).await, Err(OutboxPortError::Invalid(_))));

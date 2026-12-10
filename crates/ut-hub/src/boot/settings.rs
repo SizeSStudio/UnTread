@@ -55,6 +55,9 @@ struct PeopleFile {
 
 #[derive(Debug, Default, Deserialize)]
 struct PeopleOwner {
+    /// What cards call the owner (TS `ownerName`); also an address `untread.send` resolves.
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     ids: Option<PeopleIds>,
 }
@@ -150,6 +153,8 @@ pub struct LarkCliFile {
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub owner_feishu: Option<String>,
+    /// `people.yaml` `owner.name`, trimmed; `None` when unset or blank.
+    pub owner_name: Option<String>,
     pub feishu_mode: FeishuMode,
     pub hub: HubFile,
     pub config_dir: PathBuf,
@@ -174,14 +179,19 @@ impl Settings {
                 msg: format!("feishu.domain: {msg}"),
             })?;
         }
-        let owner_feishu = people
-            .owner
-            .and_then(|o| o.ids)
+        let owner = people.owner.unwrap_or_default();
+        let owner_name = owner
+            .name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let owner_feishu = owner
+            .ids
             .and_then(|i| i.feishu)
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
         Ok(Self {
             owner_feishu,
+            owner_name,
             feishu_mode: channels.feishu.and_then(|f| f.mode).unwrap_or_default(),
             hub,
             config_dir: dir,
@@ -330,6 +340,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let s = Settings::load(&UtHome::new(dir.path())).unwrap();
         assert_eq!(s.owner_feishu, None);
+        assert_eq!(s.owner_name, None);
         assert_eq!(s.feishu_mode, FeishuMode::Live);
         assert_eq!(s.cardkit(), StreamConfig::default());
         assert_eq!(s.lark_cli_home(), dir.path().join("lark"));
@@ -353,6 +364,7 @@ mod tests {
         ]);
         let s = Settings::load(&home).unwrap();
         assert_eq!(s.owner_feishu.as_deref(), Some("ou_fake_owner"));
+        assert_eq!(s.owner_name.as_deref(), Some("Fake Owner"));
         assert_eq!(s.feishu_mode, FeishuMode::Shadow);
         assert_eq!(s.cardkit().min_interval, Duration::from_millis(250));
         assert_eq!(s.outbox_tick(), Duration::from_millis(500));

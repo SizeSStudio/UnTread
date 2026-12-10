@@ -940,6 +940,83 @@ async fn send_passes_a_name_and_the_outbox_resolves_display() {
     assert_eq!(fx.count("SELECT count(*) FROM outbox").await, 1);
 }
 
+/// Live test r1 (F3): on a fresh database the owner is addressable, and a target nobody knows is refused
+/// with the names this run may use, so the agent stops guessing. Real outbox, not the stub.
+#[tokio::test]
+async fn send_with_the_real_outbox_resolves_the_owner_and_lists_known_names() {
+    let mut fx = TestFixture::new();
+    seed_project(&fx).await;
+    fx.sql(
+        "INSERT INTO names(kind, ref, display, updated_at) VALUES ('chat', 'oc_fake_family', '家人群', 0)",
+        Vec::new(),
+    )
+    .await;
+    fx.store
+        .write(|tx| {
+            crate::outbox::seed_owner_name(tx, "ou_fake_owner", Some("Fake Owner"))
+                .map_err(StoreError::from)
+        })
+        .await
+        .unwrap();
+    fx.mcp = UntreadMcp::new(
+        fx.store.clone(),
+        fx.tokens.clone(),
+        RolesHandle::fixed(RoleTable::defaults()),
+        Arc::new(
+            crate::outbox::Outbox::new(fx.store.clone()).with_owner(Some("ou_fake_owner".into())),
+        ),
+        fx.secrets.clone(),
+    );
+
+    let client = fx
+        .issue("r_real_c", OriginKind::Owner, Venue::Client, None)
+        .await;
+    let r = fx
+        .call(
+            &client,
+            "send",
+            json!({ "channel": "feishu_dm", "target": "owner", "body": "提醒我五点走" }),
+        )
+        .await;
+    assert!(r.ok, "{r:?}");
+    assert_eq!(
+        r.result["confirm_required"],
+        json!(true),
+        "agent-typed: always a card"
+    );
+    assert_eq!(r.result["status"], json!("queued_unsent"));
+
+    let r = fx
+        .call(
+            &client,
+            "send",
+            json!({ "channel": "feishu_chat", "target": "Nobody", "body": "a" }),
+        )
+        .await;
+    assert!(!r.ok);
+    let err = r.result["error"].as_str().unwrap();
+    assert!(
+        err.contains("cannot resolve") && err.contains("「家人群」"),
+        "{err}"
+    );
+    assert!(!err.contains("oc_"), "no internal ids in the hint: {err}");
+
+    // Outside owner DM/client only the lane's project bindings are named.
+    let wb = issue_in_demo_project(&fx, "r_real_w", OriginKind::Owner).await;
+    let r = fx
+        .call(
+            &wb,
+            "untread.send",
+            json!({ "channel": "feishu_chat", "target": "Nobody", "body": "a" }),
+        )
+        .await;
+    assert!(!r.ok);
+    let err = r.result["error"].as_str().unwrap();
+    assert!(err.contains("「Demo Group」"), "{err}");
+    assert!(!err.contains("家人群") && !err.contains("Chat X"), "{err}");
+    assert_eq!(fx.count("SELECT count(*) FROM outbox").await, 1);
+}
+
 /// ※ review #11 + round 2 N2/N12: confirmation comes only from ut-project.yaml, and a relaxation
 /// there takes effect only after the owner confirmed it; the agent can only tighten.
 #[tokio::test]

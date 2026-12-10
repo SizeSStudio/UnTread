@@ -4,7 +4,8 @@
 //! `refactor/rust-v030`) and are re-exported here. [`Outbox`] implements it synchronously inside
 //! the caller's `BEGIN IMMEDIATE` transaction:
 //! - an [`OutboxTarget::Name`] is resolved to an internal id from the hub's own tables (refused
-//!   when it matches nothing or more than one, trimmed consistently), and the card's display name
+//!   when it matches nothing or more than one, trimmed consistently; the owner by alias, and an id
+//!   the hub has already seen, are accepted too: see `resolve_target`), and the card's display name
 //!   is looked up from the resolved id and locked into the hash, so an injected agent cannot make
 //!   the card say one group while the row targets another;
 //! - `meta.reply_to` is checked against the resolved target;
@@ -36,14 +37,56 @@ impl From<OutboxError> for OutboxPortError {
     }
 }
 
-/// [`OutboxTarget`] → internal id. A name is looked up in the name cache and project bindings of the
-/// channel's kind (compared after trimming whitespace) and must match exactly one id; channels
-/// without names (email, comments) use the string itself, which reads the same to the owner as on
-/// the wire.
+/// Names that address the owner in a `feishu_dm` send (compared ignoring ASCII case). `ent:person:owner`
+/// is the entity form agents see elsewhere.
+pub const OWNER_ALIASES: [&str; 7] = [
+    "owner",
+    "self",
+    "me",
+    "本人",
+    "我",
+    "自己",
+    "ent:person:owner",
+];
+
+/// `ou_…` (person) / `oc_…` (chat): the whole string is one Feishu id of the kind the channel takes.
+fn is_feishu_id(kind: &str, s: &str) -> bool {
+    let prefix = if kind == "person" { "ou_" } else { "oc_" };
+    s.starts_with(prefix)
+        && matches!(crate::feishu::internal_id::find_internal_ids(s).as_slice(), [r] if *r == (0..s.len()))
+}
+
+/// The hub has met this id: in the name cache, a project binding, or a stored Feishu message (as the
+/// sender for a person, as the chat for a chat). An id it never saw is refused like an unknown name.
+fn seen_feishu_ref(tx: &WriteTx<'_>, kind: &str, id: &str) -> rusqlite::Result<bool> {
+    let msg_col = if kind == "person" {
+        "sender_ref"
+    } else {
+        "chat_ref"
+    };
+    tx.prepare_cached(&format!(
+        "SELECT EXISTS(SELECT 1 FROM names WHERE kind = ?1 AND ref = ?2)
+             OR EXISTS(SELECT 1 FROM project_bindings WHERE kind = ?1 AND ref = ?2)
+             OR EXISTS(SELECT 1 FROM messages WHERE surface = 'feishu' AND {msg_col} = ?2)"
+    ))?
+    .query_row(params![kind, id], |r| r.get(0))
+}
+
+/// [`OutboxTarget`] → internal id. For Feishu, in this order:
+/// - on `feishu_dm`, an [`OWNER_ALIASES`] entry → the owner's `open_id` (`people.yaml`);
+/// - a name in the name cache or project bindings of the channel's kind (compared after trimming), which
+///   must match exactly one id;
+/// - an id (bare or `feishu:`-prefixed) the hub has already seen ([`seen_feishu_ref`]).
+///
+/// Anything else is [`OutboxPortError::UnknownTarget`], which tells the agent what forms work. Channels
+/// without names (email, comments) use the string itself, which reads the same to the owner as on the
+/// wire. Whatever matched, the card shows the name the outbox looks up for the resolved id, and a
+/// `Name` target is always confirmed ([`OutboxPort::enqueue_tx`]).
 fn resolve_target(
     tx: &WriteTx<'_>,
     channel: ChannelKind,
     target: &OutboxTarget,
+    owner: Option<&str>,
 ) -> Result<String, OutboxPortError> {
     let (OutboxTarget::Name(name), Some(kind)) = (target, names_kind(channel)) else {
         let raw = target.as_str();
@@ -55,15 +98,34 @@ fn resolve_target(
         return Ok(raw.trim().to_owned());
     };
     let name = name.trim();
-    match refs_named(tx, kind, name)?.as_slice() {
-        [one] => Ok(one.clone()),
-        [] => Err(OutboxPortError::Invalid(format!(
-            "cannot resolve `{name}` to a known {kind}"
-        ))),
-        _ => Err(OutboxPortError::Invalid(format!(
-            "`{name}` names several {kind}s; register it in ut-project.yaml"
-        ))),
+    let bare = name.strip_prefix("feishu:").map_or(name, str::trim);
+    if kind == "person" && OWNER_ALIASES.iter().any(|a| a.eq_ignore_ascii_case(bare)) {
+        return owner.map(str::to_owned).ok_or_else(|| {
+            OutboxPortError::UnknownTarget(
+                "the owner has no Feishu id configured (people.yaml owner.ids.feishu); send to the owner in the client instead".into(),
+            )
+        });
     }
+    match refs_named(tx, kind, name)?.as_slice() {
+        [one] => return Ok(one.clone()),
+        [] => {}
+        _ => {
+            return Err(OutboxPortError::Invalid(format!(
+                "`{name}` names several {kind}s; register it in ut-project.yaml"
+            )));
+        }
+    }
+    if is_feishu_id(kind, bare) && seen_feishu_ref(tx, kind, bare)? {
+        return Ok(bare.to_owned());
+    }
+    let how = if kind == "person" {
+        "Address a person by their Feishu display name, or the owner as `owner`."
+    } else {
+        "Address a chat by its Feishu group name."
+    };
+    Err(OutboxPortError::UnknownTarget(format!(
+        "cannot resolve `{name}` to a known {kind}. {how} An id works only once the hub has seen it in a message."
+    )))
 }
 
 impl OutboxPort for Outbox {
@@ -112,7 +174,7 @@ impl OutboxPort for Outbox {
             req.confirm_required = true;
         }
         req.validate()?;
-        let target_ref = resolve_target(tx, req.channel, &req.target)?;
+        let target_ref = resolve_target(tx, req.channel, &req.target, self.owner_ref())?;
         let send = SendRequest {
             origin_lane: req.origin_lane.0.clone(),
             origin_run: Some(req.origin_run.0.clone()),
