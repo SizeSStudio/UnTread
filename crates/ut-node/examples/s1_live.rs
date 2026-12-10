@@ -331,6 +331,7 @@ async fn main() {
         run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
         run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
         probe_on_connect: true,
+        probe: ut_node::probes::ProbeOptions::default(),
     });
 
     // ---------------- Connection 1: Probes, RulesSync, OneShot, Interject, Cancel, Disconnect ----------------

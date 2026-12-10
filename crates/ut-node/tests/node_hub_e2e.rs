@@ -942,6 +942,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
         run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
         run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
         probe_on_connect: true,
+        probe: ut_node::probes::ProbeOptions::default(),
     });
 
     let hello = runtime.build_hello(false).await;
@@ -1021,6 +1022,7 @@ async fn daemon_heartbeat_lease_fence_reconnect_and_epoch_revocation() {
                 run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
                 run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
                 probe_on_connect: false,
+                probe: ut_node::probes::ProbeOptions::default(),
             });
 
             // --- Connection 1: short heartbeat_ms=80, lease_ms=250 ---
@@ -1637,6 +1639,7 @@ async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
         run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
         run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
         probe_on_connect: false,
+        probe: ut_node::probes::ProbeOptions::default(),
     });
 
     let mut link = RelayLink::connect(&url, cid, hub_kp.public_key())
@@ -1702,6 +1705,7 @@ async fn wrong_hub_refusal_fails_explicitly_and_blob_streams_over_1mib_g3() {
                 run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
                 run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
                 probe_on_connect: false,
+                probe: ut_node::probes::ProbeOptions::default(),
             });
             let mut link1 = RelayLink::connect(&url1, cid1, hub_kp.public_key())
                 .await
@@ -2034,6 +2038,7 @@ async fn seat_revoke_during_active_turn_kills_agent_process() {
                 run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
                 run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
                 probe_on_connect: false,
+                probe: ut_node::probes::ProbeOptions::default(),
             });
 
             let pid_lookup = runtime.lane_pid_lookup();
@@ -2198,6 +2203,7 @@ async fn delayed_heartbeat_ack_beyond_lease_unfences_without_disconnect() {
                 run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
                 run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
                 probe_on_connect: false,
+                probe: ut_node::probes::ProbeOptions::default(),
             });
 
             let hub_url = url.clone();
@@ -2419,6 +2425,7 @@ async fn reconnect_welcome_same_epoch_and_new_epoch_paths() {
         run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
         run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
         probe_on_connect: false,
+        probe: ut_node::probes::ProbeOptions::default(),
     });
 
     // Conn 1: start turn under epoch 1, then drop link so lease expires and buffers Fenced.
@@ -2744,6 +2751,7 @@ async fn daemon_supervisor_backoff_cancel_fence_and_lane_swap_handles() {
             run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
             run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
             probe_on_connect: false,
+            probe: ut_node::probes::ProbeOptions::default(),
         });
 
         let cid1 = ChannelId::random().unwrap();
@@ -3020,6 +3028,7 @@ async fn daemon_supervisor_backoff_cancel_fence_and_lane_swap_handles() {
             run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
             run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
             probe_on_connect: false,
+            probe: ut_node::probes::ProbeOptions::default(),
         });
 
         let cid = ChannelId::random().unwrap();
@@ -3229,6 +3238,7 @@ async fn startup_window_cancel_revoke_ordering_and_flush_mid_disconnect() {
             run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
             run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
             probe_on_connect: false,
+            probe: ut_node::probes::ProbeOptions::default(),
         });
 
         let cid = ChannelId::random().unwrap();
@@ -3448,6 +3458,7 @@ async fn startup_window_cancel_revoke_ordering_and_flush_mid_disconnect() {
             run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
             run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
             probe_on_connect: false,
+            probe: ut_node::probes::ProbeOptions::default(),
         });
         // Seed epoch 1 + a batch of buffered events (including TurnEnded{Fenced}) before reconnect.
         {
@@ -3938,6 +3949,7 @@ async fn d22_oneshot_d23_readonly_patrol_change_detection_and_run_command_harden
         run_command_timeout: Duration::from_secs(10),
         run_command_max_output_bytes: 64,
         probe_on_connect: false,
+        probe: ut_node::probes::ProbeOptions::default(),
     });
     assert!(
         !stale_blob.exists(),
@@ -4294,6 +4306,7 @@ async fn round3_non_seat_buffered_flushes_and_late_ack_ordering() {
             run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
             run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
             probe_on_connect: false,
+            probe: ut_node::probes::ProbeOptions::default(),
         });
 
         let cid1 = ChannelId::random().unwrap();
@@ -4469,6 +4482,7 @@ async fn round3_non_seat_buffered_flushes_and_late_ack_ordering() {
             run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
             run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
             probe_on_connect: false,
+            probe: ut_node::probes::ProbeOptions::default(),
         });
         let seat_handle = runtime.seat_handle();
         let make_ev = |lane: &str, run: &str, epoch: Option<u64>, seq: u64| {
@@ -4690,6 +4704,7 @@ async fn round3_inline_ordering_release_rules_sync_and_fast_run_command_cancel()
         run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
         run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
         probe_on_connect: false,
+        probe: ut_node::probes::ProbeOptions::default(),
     });
 
     let cid = ChannelId::random().unwrap();
@@ -5145,6 +5160,7 @@ async fn round3_local_expect_hub_check_partial_blob_disconnect_and_mcp_fast_fail
             run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
             run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
             probe_on_connect: false,
+            probe: ut_node::probes::ProbeOptions::default(),
         });
 
         let payload = b"part-one-bytes|part-two-bytes-after-reconnect";
@@ -5380,6 +5396,7 @@ async fn scratch_lane_still_rolls_over_with_progress_injected() {
             run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
             run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
             probe_on_connect: false,
+            probe: ut_node::probes::ProbeOptions::default(),
         });
 
         let cid = ChannelId::random().unwrap();
@@ -5782,6 +5799,7 @@ async fn non_seat_run_is_listed_in_every_heartbeat(
         run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
         run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
         probe_on_connect: false,
+        probe: ut_node::probes::ProbeOptions::default(),
     });
     let mut link = RelayLink::connect(&url, cid, hub_kp.public_key())
         .await
@@ -5826,5 +5844,194 @@ async fn a_patrol_run_is_listed_in_every_heartbeat() {
         )
         .await;
     })
+    .await;
+}
+
+/// Next `Probes` frame within 15 s.
+async fn next_probes(
+    hub: &mut FakeHubConn,
+) -> Result<Vec<ut_protocol::api::types::AgentProbe>, tokio::time::error::Elapsed> {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let NodeFrame::Probes { agents } = hub.recv().await {
+                return agents;
+            }
+        }
+    })
+    .await
+}
+
+/// Live 12-10 (reproduced with fake-acp): claude-agent-acp failed its probe at connect, and the hub kept
+/// that result until the next reconnect, so triage never ran. Now the node retries a failed probe on
+/// its backoff and sends the full list again, without a reconnect. Also: the adapter gets the provider
+/// env from the user's Claude settings (only the provider keys; the token is redacted in what goes
+/// back), and agy gets none of it even when asked to.
+#[tokio::test]
+async fn failed_probe_is_retried_and_reported_and_only_claude_gets_the_provider_env() {
+    common::run_bounded(
+        "failed_probe_is_retried_and_reported_and_only_claude_gets_the_provider_env",
+        async move {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            let cache = tmp.path().join("cache");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&cache).unwrap();
+
+            // Fictional login, in the shape of a Claude settings `env` block.
+            let settings = tmp.path().join("claude-settings.json");
+            std::fs::write(
+                &settings,
+                r#"{"env":{"ANTHROPIC_BASE_URL":"https://llm.example.invalid","ANTHROPIC_AUTH_TOKEN":"fake-e2e-provider-token-7f3a","ENABLE_TOOL_SEARCH":"true"},"hooks":{}}"#,
+            )
+            .unwrap();
+            let provider = Some(ut_node::acp::provider_env::ProviderEnvSource::ClaudeSettings(
+                settings,
+            ));
+            let env_steps = json!([
+                {"env": "ANTHROPIC_BASE_URL"},
+                {"chunk": " "},
+                {"env": "ANTHROPIC_AUTH_TOKEN"},
+                {"chunk": " "},
+                {"env": "ENABLE_TOOL_SEARCH"}
+            ]);
+            // The claude fake reads its script from a file, so the test can bring it "up" later.
+            let script = tmp.path().join("claude-script.json");
+            std::fs::write(
+                &script,
+                json!({ "turns": [[ {"error": {"code": -32000, "message": "Authentication required"}} ]] })
+                    .to_string(),
+            )
+            .unwrap();
+            let mut claude = AgentPatch::generic(
+                env!("CARGO_BIN_EXE_fake-acp"),
+                vec![script.display().to_string()],
+            );
+            claude.kind = AgentKind::ClaudeAgentAcp;
+            let claude = claude.with_provider_env(provider.clone());
+            let agy = fake(AgentKind::Agy, json!({ "turns": [env_steps] })).with_provider_env(provider);
+            assert!(agy.provider_env.is_none(), "agy never carries the provider env");
+
+            let (relay_addr, _relay_stop) = start_loopback_relay().await;
+            let hub_kp = StaticKeypair::generate().unwrap();
+            let cid = ChannelId::random().unwrap();
+            let url = format!("ws://{relay_addr}/v1/channel/{cid}");
+            let identity = NodeIdentity::load_or_create(&cache.join("node.key")).unwrap();
+            let expected_pub = identity.public_key_b64();
+            let hub_id = derive_hub_id(hub_kp.public_key());
+            let device_id = DeviceId("dev_node_probe".into());
+
+            let hub_url = url.clone();
+            let hub_id_c = hub_id.clone();
+            let dev_id_c = device_id.clone();
+            let hub_kp_task = hub_kp.clone();
+            let script_c = script.clone();
+            let hub_task = tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&hub_url, cid, &hub_kp_task).await;
+                handshake_welcome(&mut hub, &expected_pub, &hub_id_c, &dev_id_c, 60_000, 45_000, None)
+                    .await;
+                // Connect pass: claude down, agy up.
+                let first = next_probes(&mut hub).await.expect("connect probes");
+                let claude_p = first
+                    .iter()
+                    .find(|p| p.agent.0 == "claude-agent-acp")
+                    .unwrap();
+                assert!(!claude_p.ready);
+                assert!(
+                    claude_p.reason.as_deref().unwrap_or("").contains("Authentication required"),
+                    "{claude_p:?}"
+                );
+                assert!(first.iter().any(|p| p.agent.0 == "agy" && p.ready));
+
+                // The adapter comes up (a login appears); no reconnect, no hub command.
+                std::fs::write(&script_c, json!({ "turns": [env_steps] }).to_string()).unwrap();
+                let later = loop {
+                    let agents = next_probes(&mut hub).await.expect("a retried probe");
+                    if agents.iter().any(|p| p.agent.0 == "claude-agent-acp" && p.ready) {
+                        break agents;
+                    }
+                };
+                // Full list: agy is still there.
+                assert!(later.iter().any(|p| p.agent.0 == "agy" && p.ready), "{later:?}");
+
+                // Env: claude has the provider keys (token masked on the way back), nothing else.
+                let mut outputs = HashMap::new();
+                for agent in ["claude-agent-acp", "agy"] {
+                    hub.send(&HubToNode::Command(NodeCommand {
+                        id: format!("cmd-env-{agent}"),
+                        cmd: NodeCmd::OneShot(OneShot {
+                            call_id: format!("os-env-{agent}"),
+                            role: RoleName::Triage,
+                            agent: AgentSpec {
+                                agent: AgentId(agent.into()),
+                                model: None,
+                            },
+                            prompt: "env".into(),
+                            data: vec![],
+                            output_schema: None,
+                        }),
+                    }))
+                    .await;
+                    let res = next_result(&mut hub).await;
+                    let CommandOutcome::OneShot { output, .. } = res.outcome else {
+                        panic!("{agent}: {res:?}");
+                    };
+                    outputs.insert(agent, output);
+                }
+                assert_eq!(
+                    outputs["claude-agent-acp"],
+                    "env:ANTHROPIC_BASE_URL=https://llm.example.invalid env:ANTHROPIC_AUTH_TOKEN=[REDACTED] env:ENABLE_TOOL_SEARCH=unset"
+                );
+                assert_eq!(
+                    outputs["agy"],
+                    "env:ANTHROPIC_BASE_URL=unset env:ANTHROPIC_AUTH_TOKEN=unset env:ENABLE_TOOL_SEARCH=unset"
+                );
+                hub.close().await;
+            });
+
+            let mut agents = HashMap::new();
+            agents.insert(AgentId("agy".into()), agy);
+            agents.insert(AgentId("claude-agent-acp".into()), claude);
+            let mut runtime = NodeRuntime::new(NodeConfig {
+                platform: "macos".into(),
+                home_dir: home,
+                cache_dir: cache,
+                node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
+                expect_hub: Some(hub_id),
+                headless: false,
+                agents,
+                supervisor: SupervisorConfig::default(),
+                rollover: RolloverConfig::default(),
+                run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+                run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
+                probe_on_connect: true,
+                probe: ut_node::probes::ProbeOptions {
+                    budget: ut_node::version::ProbeBudget {
+                        start: Duration::from_secs(10),
+                        turn: Duration::from_secs(10),
+                    },
+                    retry_base: Duration::from_millis(300),
+                    retry_cap: Duration::from_millis(600),
+                    ..ut_node::probes::ProbeOptions::default()
+                },
+            });
+            let hello = runtime.build_hello(false).await;
+            let mut link = RelayLink::connect(&url, cid, hub_kp.public_key())
+                .await
+                .unwrap();
+            let welcome = link.authenticate(hello, device_id, &identity).await.unwrap();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let node_task = tokio::spawn(async move {
+                let _ = runtime.run_loop(&mut link, welcome, shutdown_rx).await;
+                runtime.shutdown_all().await;
+                link.close().await;
+            });
+            tokio::time::timeout(Duration::from_secs(40), hub_task)
+                .await
+                .expect("hub task timed out")
+                .unwrap();
+            let _ = shutdown_tx.send(());
+            let _ = node_task.await;
+        },
+    )
     .await;
 }

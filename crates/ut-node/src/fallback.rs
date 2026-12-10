@@ -28,7 +28,7 @@ use crate::git_ops::{
     inspect_head_state, inspect_head_state_async,
 };
 use crate::redact::Redactor;
-use crate::version::probe_acp_agent;
+use crate::version::{ProbeBudget, probe_acp_agent};
 
 /// Record captured at the moment the seat hands off from `primary` (`agy`) to `fallback` (`claude`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +99,14 @@ pub async fn run_recovery_probe(
     if segment.primary_banned {
         return RecoveryProbeResult::PausedBanned;
     }
-    let probe = probe_acp_agent("agy", primary_patch, cwd, true, timeout).await;
+    let probe = probe_acp_agent(
+        "agy",
+        primary_patch,
+        cwd,
+        true,
+        ProbeBudget::uniform(timeout),
+    )
+    .await;
     if probe.ready {
         RecoveryProbeResult::Recovered {
             version: probe.version,

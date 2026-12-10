@@ -9,10 +9,38 @@ use zeroize::Zeroizing;
 
 const REDACTED: &str = "[REDACTED]";
 
+/// Process-wide secrets every [`Redactor`] masks: credentials the node hands to an agent process
+/// (`claude-agent-acp`'s provider token, `acp::provider_env`), which that agent might echo back.
+static GLOBAL_SECRETS: std::sync::Mutex<Vec<Zeroizing<String>>> = std::sync::Mutex::new(Vec::new());
+
+/// Shorter values are not registered: masking every occurrence of a short string would garble text.
+const MIN_GLOBAL_SECRET_LEN: usize = 8;
+
+/// Mask `secret` in every [`Redactor`] created from now on (and in this process only).
+pub fn register_global_secret(secret: &str) {
+    if secret.len() < MIN_GLOBAL_SECRET_LEN {
+        return;
+    }
+    let mut g = GLOBAL_SECRETS.lock().unwrap_or_else(|p| p.into_inner());
+    if !g.iter().any(|s| s.as_str() == secret) {
+        g.push(Zeroizing::new(secret.to_owned()));
+    }
+}
+
 /// Redacts registered per-run secrets and well-known credential patterns.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Redactor {
     literals: Vec<Zeroizing<String>>,
+}
+
+impl Default for Redactor {
+    fn default() -> Self {
+        let literals = GLOBAL_SECRETS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        Self { literals }
+    }
 }
 
 impl std::fmt::Debug for Redactor {

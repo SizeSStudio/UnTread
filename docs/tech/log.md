@@ -4,6 +4,7 @@
 
 ## 断点
 
+- **分拣一直跑不起来（12-10，Mac 线上库只读 + 真 claude-agent-acp 0.115.1 单独跑）**：线上 `probes_json` 两个 agent 都不通（claude `session/new` 60 s 超时、agy 探针轮 30 s 超时），主只在连上时收探针，之后再没更新。真适配器按轻活起（`settingSources: []`）不带供应商环境：0.4 s 回 `Authentication required`；带上 Claude 设置 `env` 段里的 `ANTHROPIC_*`：6.9 s 回 OK（~3.5k 缓存写入、4 输出 token）；完整模式探针 8–10 s 通过。改为节点只给 claude-agent-acp 传供应商键、探针按轻活模式测、轮时限 30→90 s、没通的按 30 s→5 min 退避重测并上报，主按 agent 合并 `Probes`（`v030/node.md`）。
 - **飞书真机全链路第一轮（12-10，`ef226276`，Mac 空 UT_HOME + 真 agy 节点，TS 主停约 22 分钟）**：
   - 私聊进 `console:main`、agy 回答、CardKit 流式卡（14 次更新、10 次合并、0 限流）都通了。
   - 发现五处，修复中：

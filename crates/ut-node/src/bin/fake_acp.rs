@@ -1,5 +1,7 @@
 //! `fake-acp`: a scripted ACP agent for tests (12 §4 end-to-end, P2).
 //!
+//! `fake-acp --version` prints a Node 24 version line (it stands in for `node` in claude-agent-acp probes).
+//!
 //! `fake-acp <script.json>` (or `FAKE_ACP_SCRIPT=<json>`, or `$HOME/.fake-acp.json` when started by a
 //! real node, which passes only allowlisted env and its own agent argv). Each `session/prompt` plays the next turn; the last
 //! turn repeats. Steps:
@@ -69,6 +71,11 @@ struct Fake {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    // Stands in for `node` too: the claude-agent-acp probe checks `<program> --version` for Node >= 24.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("v24.0.0");
+        return;
+    }
     let script = load_script();
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
     tokio::spawn(async move {

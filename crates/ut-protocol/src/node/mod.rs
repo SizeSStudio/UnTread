@@ -45,6 +45,8 @@ pub enum NodeFrame {
     StaleReport(StaleReport),
     /// 升级或锁版本变化后重报。
     Version(VersionReport),
+    /// 新的探针结果：连上后、`NodeCmd::Probe` 后、节点自己重测没通的 agent 后各发一次。主只替换其中列出的
+    /// agent（`NodeHello.agents` 才整份替换），轻活选节点和席位「可接」随即用上。
     Probes {
         agents: Vec<AgentProbe>,
     },

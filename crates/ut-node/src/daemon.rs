@@ -53,6 +53,7 @@ use crate::git_ops::{
 };
 use crate::journal::{EventJournal, Resend};
 use crate::oneshot::{DEFAULT_ONESHOT_TIMEOUT, run_oneshot};
+use crate::probes::{ProbeBook, ProbeOptions};
 use crate::progress::{ProgressRecord, RolloverConfig, rollover_or_compact_with_hook};
 use crate::redact::Redactor;
 use crate::relay_link::{BlobReceiver, IncomingHubFrame, LinkError, RelayLink};
@@ -65,9 +66,7 @@ use crate::seat::{
     populate_stale_git_info_async,
 };
 use crate::supervisor::{SupervisedOutcome, SupervisorConfig, TurnControl, TurnSupervisor};
-use crate::version::{
-    DEFAULT_PROBE_TIMEOUT, ExternalPinStore, build_version_report, probe_acp_agent,
-};
+use crate::version::{ExternalPinStore, build_version_report, probe_acp_agent};
 
 /// Maximum size of a `ut-project.yaml` file accepted by `ProjectWatch` (1 MiB, per `ut-protocol`).
 const MAX_PROJECT_FILE_BYTES: u64 = 1024 * 1024;
@@ -101,8 +100,11 @@ pub struct NodeConfig {
     pub run_command_timeout: Duration,
     /// Output byte cap for `NodeCmd::RunCommand` (default 256 KiB; 0 uses default).
     pub run_command_max_output_bytes: usize,
-    /// Whether `run_loop` spawns agent probes + `Probes`/`Version` reporting right after `Welcome`.
+    /// Whether `run_loop` spawns agent probes + `Probes`/`Version` reporting right after `Welcome`, and
+    /// failed probes are retried in the background ([`crate::probes`]).
     pub probe_on_connect: bool,
+    /// Probe budget, retry backoff and reuse window.
+    pub probe: ProbeOptions,
 }
 
 impl NodeConfig {
@@ -391,7 +393,12 @@ struct RuntimeInner {
     config: NodeConfig,
     seat: Arc<StdMutex<SeatController>>,
     pins: Arc<StdMutex<ExternalPinStore>>,
-    cached_probes: Arc<StdMutex<Vec<AgentProbe>>>,
+    /// Last probe result per agent and the retry schedule.
+    probe_book: Arc<StdMutex<ProbeBook>>,
+    /// One probe pass at a time (connect pass, retries, `NodeCmd::Probe`).
+    probe_gate: Arc<TokioMutex<()>>,
+    /// Wakes the retry loop when the schedule changes.
+    probe_wake: Arc<Notify>,
     lanes: Arc<StdMutex<HashMap<LaneId, Arc<ManagedLane>>>>,
     starting_lanes: Arc<StdMutex<HashMap<LaneId, StartingHandle>>>,
     running_commands: Arc<StdMutex<Vec<RunningCommand>>>,
@@ -452,26 +459,76 @@ impl RuntimeInner {
         }
     }
 
+    /// Probe every configured agent now; returns the full list.
     async fn probe_all_agents(&self) -> Vec<AgentProbe> {
+        let mut ids: Vec<AgentId> = self.config.agents.keys().cloned().collect();
+        ids.sort();
+        self.probe_agents(&ids).await;
+        self.probe_list()
+    }
+
+    fn probe_list(&self) -> Vec<AgentProbe> {
+        self.probe_book
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .list()
+    }
+
+    /// Probe `ids` one after another (never two passes at once) and record the results. Returns them.
+    async fn probe_agents(&self, ids: &[AgentId]) -> Vec<AgentProbe> {
+        let _gate = self.probe_gate.lock().await;
         let probe_dir = self.config.cache_dir.join("probe-cwd");
         let _ = std::fs::create_dir_all(&probe_dir);
         let mut out = Vec::new();
-        for (id, patch) in &self.config.agents {
+        for id in ids {
+            let Some(patch) = self.config.agents.get(id) else {
+                continue;
+            };
             let p = probe_acp_agent(
                 id.0.clone(),
                 patch,
                 &probe_dir,
                 self.config.headless,
-                DEFAULT_PROBE_TIMEOUT,
+                self.config.probe.budget,
             )
             .await;
+            if p.ready {
+                tracing::info!(agent = %id.0, "agent probe passed");
+            } else {
+                tracing::warn!(agent = %id.0, reason = p.reason.as_deref().unwrap_or(""), "agent probe failed");
+            }
             self.record_probe_in_pins(&p, &patch.program);
+            self.probe_book
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record(p.clone(), Instant::now(), &self.config.probe);
             out.push(p);
         }
-        if let Ok(mut cached) = self.cached_probes.lock() {
-            *cached = out.clone();
-        }
+        self.probe_wake.notify_one();
         out
+    }
+
+    /// Send the full probe list and the version report to the hub.
+    fn report_probes(&self) {
+        let _ = self.out_tx.send(NodeFrame::Probes {
+            agents: self.probe_list(),
+        });
+        let _ = self.out_tx.send(self.build_version_frame());
+    }
+
+    /// Connect pass: probe what is not known ready and fresh, then report the full list.
+    async fn probe_on_connect(&self) {
+        let due = self
+            .probe_book
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .due_on_connect(
+                self.config.agents.keys(),
+                Instant::now(),
+                &self.config.probe,
+            );
+        self.probe_agents(&due).await;
+        self.report_probes();
     }
 
     fn record_probe_in_pins(&self, probe: &AgentProbe, program: &Path) {
@@ -1090,23 +1147,22 @@ impl RuntimeInner {
                 NodeCmd::Compact { fence } => self.cmd_compact(fence).await,
                 NodeCmd::OneShot(req) => self.cmd_oneshot(req).await,
                 NodeCmd::Probe { agent } => {
-                    let Some(patch) = self.config.agents.get(&agent.agent).cloned() else {
+                    if !self.config.agents.contains_key(&agent.agent) {
+                        return CommandOutcome::Probe {
+                            ok: false,
+                            class: Some(ProtoErrorClass::Other),
+                        };
+                    }
+                    let Some(p) = self
+                        .probe_agents(std::slice::from_ref(&agent.agent))
+                        .await
+                        .pop()
+                    else {
                         return CommandOutcome::Probe {
                             ok: false,
                             class: Some(ProtoErrorClass::Other),
                         };
                     };
-                    let probe_dir = self.config.cache_dir.join("probe-cwd");
-                    let _ = std::fs::create_dir_all(&probe_dir);
-                    let p = probe_acp_agent(
-                        agent.agent.0,
-                        &patch,
-                        &probe_dir,
-                        self.config.headless,
-                        DEFAULT_PROBE_TIMEOUT,
-                    )
-                    .await;
-                    self.record_probe_in_pins(&p, &patch.program);
                     let ok = p.ready;
                     let class = if ok {
                         None
@@ -1114,9 +1170,9 @@ impl RuntimeInner {
                         let msg = p.reason.as_deref().unwrap_or("");
                         Some(crate::acp::classify(None, msg, None).to_protocol())
                     };
-                    // Also push full AgentProbe (with capabilities & headless) + updated VersionReport.
-                    let _ = self.out_tx.send(NodeFrame::Probes { agents: vec![p] });
-                    let _ = self.out_tx.send(self.build_version_frame());
+                    // The full list (capabilities, headless) + updated VersionReport: a one-agent list
+                    // would read as "the other agents are gone" to a hub that replaces.
+                    self.report_probes();
                     CommandOutcome::Probe { ok, class }
                 }
                 NodeCmd::WorktreeRemove { path } => {
@@ -2634,6 +2690,8 @@ pub struct NodeRuntime {
     #[cfg(unix)]
     mcp_rx: Option<mpsc::UnboundedReceiver<ForwardedMcpCall>>,
     lease_stop: Arc<Notify>,
+    /// Stops the probe retry loop.
+    probe_stop: watch::Sender<bool>,
 }
 
 impl NodeRuntime {
@@ -2673,7 +2731,9 @@ impl NodeRuntime {
             config,
             seat: seat.clone(),
             pins: Arc::new(StdMutex::new(pins)),
-            cached_probes: Arc::new(StdMutex::new(Vec::new())),
+            probe_book: Arc::new(StdMutex::new(ProbeBook::default())),
+            probe_gate: Arc::new(TokioMutex::new(())),
+            probe_wake: Arc::new(Notify::new()),
             lanes: Arc::new(StdMutex::new(HashMap::new())),
             starting_lanes: Arc::new(StdMutex::new(HashMap::new())),
             running_commands: Arc::new(StdMutex::new(Vec::new())),
@@ -2712,12 +2772,22 @@ impl NodeRuntime {
             }
         });
 
+        let (probe_stop, probe_stop_rx) = watch::channel(false);
+        if inner.config.probe_on_connect {
+            spawn_probe_retries(
+                Arc::downgrade(&inner),
+                inner.probe_wake.clone(),
+                probe_stop_rx,
+            );
+        }
+
         Self {
             inner,
             out_rx: Some(out_rx),
             #[cfg(unix)]
             mcp_rx: Some(mcp_rx),
             lease_stop,
+            probe_stop,
         }
     }
 
@@ -2757,11 +2827,7 @@ impl NodeRuntime {
         let agent_probes = if run_probes {
             self.inner.probe_all_agents().await
         } else {
-            self.inner
-                .cached_probes
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone()
+            self.inner.probe_list()
         };
         let exts = self
             .inner
@@ -2810,6 +2876,7 @@ impl NodeRuntime {
     /// bridge before process exit (B).
     pub async fn shutdown_all(&mut self) {
         self.lease_stop.notify_waiters();
+        let _ = self.probe_stop.send(true);
         self.inner.shutdown_all_inner().await;
     }
 
@@ -3126,11 +3193,7 @@ impl NodeRuntime {
         // I & Q: Probe agents asynchronously right after connect and emit Probes + Version.
         if self.inner.config.probe_on_connect {
             let inner_p = self.inner.clone();
-            tokio::spawn(async move {
-                let probes = inner_p.probe_all_agents().await;
-                let _ = inner_p.out_tx.send(NodeFrame::Probes { agents: probes });
-                let _ = inner_p.out_tx.send(inner_p.build_version_frame());
-            });
+            tokio::spawn(async move { inner_p.probe_on_connect().await });
         }
 
         let mut out_rx = self
@@ -3431,7 +3494,56 @@ async fn read_bounded<R: AsyncRead + Unpin>(mut reader: R, max_bytes: usize) -> 
 impl Drop for NodeRuntime {
     fn drop(&mut self) {
         self.lease_stop.notify_waiters();
+        let _ = self.probe_stop.send(true);
     }
+}
+
+/// Retries failed probes on their backoff schedule and reports each pass ([`crate::probes`]). Holds the
+/// runtime weakly: it ends with the runtime or on `stop`.
+fn spawn_probe_retries(
+    inner: std::sync::Weak<RuntimeInner>,
+    wake: Arc<Notify>,
+    mut stop: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        loop {
+            if *stop.borrow() {
+                return;
+            }
+            let next = match inner.upgrade() {
+                Some(i) => i
+                    .probe_book
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .next_retry_at(),
+                None => return,
+            };
+            let woke_for_retry = match next {
+                Some(at) => tokio::select! {
+                    _ = tokio::time::sleep_until(at.into()) => true,
+                    _ = wake.notified() => false,
+                    _ = stop.changed() => return,
+                },
+                None => tokio::select! {
+                    _ = wake.notified() => false,
+                    _ = stop.changed() => return,
+                },
+            };
+            if !woke_for_retry {
+                continue;
+            }
+            let Some(i) = inner.upgrade() else { return };
+            let due = i
+                .probe_book
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .due_retries(Instant::now());
+            if !due.is_empty() {
+                i.probe_agents(&due).await;
+                i.report_probes();
+            }
+        }
+    });
 }
 
 fn kill_pid_group(pid: u32) {
@@ -3599,6 +3711,7 @@ mod tests {
             run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
             run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
             probe_on_connect: false,
+            probe: crate::probes::ProbeOptions::default(),
         })
     }
 

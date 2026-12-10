@@ -8,6 +8,7 @@
 
 pub mod errors;
 pub mod patch;
+pub mod provider_env;
 pub mod session;
 pub mod translate;
 
@@ -79,6 +80,9 @@ pub struct AgentCommand {
     pub extra_env_keys: Vec<String>,
     /// Values set explicitly (never secrets).
     pub set_env: Vec<(String, String)>,
+    /// The agent's own provider login (`claude-agent-acp` only). Set on this child alone, after the
+    /// allowlist; `Debug` shows key names only.
+    pub provider_env: provider_env::ProviderEnv,
 }
 
 /// A JSON-RPC error or a transport failure, with its §4.1 class.
@@ -204,6 +208,9 @@ impl AcpConn {
             }
         }
         for (k, v) in &cmd.set_env {
+            command.env(k, v);
+        }
+        for (k, v) in cmd.provider_env.iter() {
             command.env(k, v);
         }
         // Own process group, so dropping the lane also takes the agent's helpers (claude-agent-acp runs `claude`).

@@ -3035,3 +3035,143 @@ async fn a_turn_that_ended_in_error_does_not_mark_its_session_reusable() {
         "expected a new session, got {cmd:?}"
     );
 }
+
+fn down(agent: &str) -> AgentProbe {
+    AgentProbe {
+        ready: false,
+        reason: Some("session/new timed out after 60s (Network)".into()),
+        ..probe(agent, false)
+    }
+}
+
+async fn probes_of(store: &Store) -> Vec<AgentProbe> {
+    let raw: String = val(
+        store,
+        "SELECT probes_json FROM devices WHERE id = 'dev_mac'".into(),
+    )
+    .await;
+    serde_json::from_str(&raw).unwrap()
+}
+
+/// Live 12-10: claude-agent-acp failed its probe at hello, and triage then failed every pass with
+/// `NoNode`. A later `Probes` from the node (its retry) makes the one-shot picker take it; a one-agent
+/// list replaces that agent only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_probe_update_makes_the_one_shot_picker_see_the_agent() {
+    let r = rig_with(fast()).await;
+    let mut node = connect_as(
+        &r.hub,
+        "dev_mac",
+        vec![probe("agy", false), down("claude-agent-acp")],
+        None,
+        vec![],
+    );
+    node.granted().await;
+    let claude = AgentSpec {
+        agent: AgentId("claude-agent-acp".into()),
+        model: None,
+    };
+    let err = r
+        .hub
+        .one_shot(
+            RoleName::Triage,
+            claude.clone(),
+            "sort".into(),
+            None,
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, OneShotError::NoNode("claude-agent-acp".into()));
+
+    node.send(NodeFrame::Probes {
+        agents: vec![probe("claude-agent-acp", false)],
+    })
+    .await;
+    let mut merged = Vec::new();
+    for _ in 0..100 {
+        merged = probes_of(&r.store).await;
+        if merged
+            .iter()
+            .any(|p| p.agent.0 == "claude-agent-acp" && p.ready)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let ready: Vec<(&str, bool)> = merged
+        .iter()
+        .map(|p| (p.agent.0.as_str(), p.ready))
+        .collect();
+    assert_eq!(ready, [("agy", true), ("claude-agent-acp", true)]);
+
+    let hub = r.hub.clone();
+    let call = tokio::spawn(async move {
+        hub.one_shot(
+            RoleName::Triage,
+            claude,
+            "sort".into(),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+    });
+    let (id, req) = loop {
+        let c = node.command().await;
+        if let NodeCmd::OneShot(o) = c.cmd {
+            break (c.id, o);
+        }
+    };
+    assert_eq!(req.agent.agent.0, "claude-agent-acp");
+    node.send(NodeFrame::Result(CommandResult {
+        id,
+        outcome: CommandOutcome::OneShot {
+            call_id: req.call_id.clone(),
+            output: "{\"events\":[]}".into(),
+            cost_usd: None,
+            native_tools_unrestricted: false,
+        },
+    }))
+    .await;
+    let reply = call.await.unwrap().unwrap();
+    assert_eq!(reply.node, DeviceId("dev_mac".into()));
+
+    // A full list from a reconnect's hello replaces everything (an agent the node dropped is gone).
+    assert_eq!(
+        super::events::merge_probes(
+            Some(&serde_json::to_string(&merged).unwrap()),
+            vec![down("agy")]
+        ),
+        serde_json::to_string(&vec![down("agy"), probe("claude-agent-acp", false)]).unwrap()
+    );
+}
+
+/// Probes gate taking the seat, not keeping it (seat-state-machine.md §3 E5): the holder's agy probe
+/// turning unready neither moves the seat nor holds back main-lane runs. Real turns (E4) and silence
+/// (E1) move it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_holder_whose_probe_turns_unready_still_gets_seat_runs() {
+    let r = rig_with(fast()).await;
+    let mut node = connect(&r.hub, None);
+    let grant = node.granted().await;
+    assert_eq!(grant.slot, AgentSlot::Primary);
+    let _beat = keep_beating(&node);
+    node.send(NodeFrame::Probes {
+        agents: vec![down("agy")],
+    })
+    .await;
+    for _ in 0..100 {
+        if probes_of(&r.store).await.iter().all(|p| !p.ready) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (_id, start) = node.start().await;
+    assert_eq!(start.fence.epoch, Some(grant.epoch));
+    assert_eq!(start.input.text, "hello");
+    let row = seat_row(&r.store);
+    assert_eq!(row.holder.as_deref(), Some("dev_mac"));
+    assert_eq!(row.epoch, grant.epoch as i64);
+    assert_eq!(row.phase, "active");
+}
