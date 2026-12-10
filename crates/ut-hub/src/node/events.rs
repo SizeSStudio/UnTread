@@ -830,6 +830,7 @@ async fn event(
     let run = ev.fence.run.clone();
     let fence = ev.fence.clone();
     let seq = ev.seq;
+    let note = SessionNote::of(&ev.event);
     let dev = device.clone();
     let res = hub
         .store()
@@ -854,6 +855,14 @@ async fn event(
                 p.gap = None;
             }
             hub.acked(&run);
+            log_timing(hub, &run, &note, after.ended);
+            match &note {
+                SessionNote::Started(r) => hub.note_session(device, &fence, Some(r), false),
+                SessionNote::Ended { reusable: true } if after.ended => {
+                    hub.note_session(device, &fence, None, true)
+                }
+                _ => {}
+            }
             if let Some((item, row)) = after.row {
                 lock(&hub.inner.streams)
                     .entry((run.clone(), item))
@@ -890,6 +899,62 @@ async fn event(
         }
         Ok(Applied::Stale(why)) => stop_stale(hub, device, out, fence, why).await,
         Err(e) => tracing::warn!(node = %device, error = %e, "applying node event failed"),
+    }
+}
+
+/// What an applied event says about the run's session and timing.
+enum SessionNote {
+    Started(String),
+    /// `reusable`: the turn ended cleanly and the session is still there to take the next prompt.
+    Ended {
+        reusable: bool,
+    },
+    Output(&'static str),
+    Other,
+}
+
+impl SessionNote {
+    fn of(ev: &AgentEvent) -> Self {
+        match ev {
+            AgentEvent::SessionStarted { session_ref, .. } => Self::Started(session_ref.clone()),
+            AgentEvent::TurnEnded { stop_reason, .. } => Self::Ended {
+                reusable: matches!(
+                    stop_reason,
+                    StopReason::EndTurn
+                        | StopReason::MaxTokens
+                        | StopReason::Refusal
+                        | StopReason::Cancelled
+                ),
+            },
+            AgentEvent::MessageChunk { .. } => Self::Output("message"),
+            AgentEvent::ThoughtChunk { .. } => Self::Output("thought"),
+            AgentEvent::ToolCall { .. } => Self::Output("tool"),
+            AgentEvent::Plan { .. } => Self::Output("plan"),
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Info-level timing per run, no content: when the agent's session was ready, its first output, the end
+/// (ms since the hub sent the command). Read with the node's own lines to split session start from model.
+fn log_timing(hub: &NodeHub, run: &RunId, note: &SessionNote, ended: bool) {
+    let mut runs = lock(&hub.inner.runs);
+    let Some(p) = runs.get_mut(run) else {
+        return;
+    };
+    let ms = p.sent_at.elapsed().as_millis() as u64;
+    match note {
+        SessionNote::Started(_) => {
+            tracing::info!(run = %run, lane = %p.fence.lane.0, ms, "timing: agent session ready");
+        }
+        SessionNote::Output(kind) if !p.first_output => {
+            p.first_output = true;
+            tracing::info!(run = %run, lane = %p.fence.lane.0, ms, kind, "timing: first agent output");
+        }
+        SessionNote::Ended { .. } if ended => {
+            tracing::info!(run = %run, lane = %p.fence.lane.0, ms, "timing: turn ended");
+        }
+        _ => {}
     }
 }
 

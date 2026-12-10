@@ -2949,3 +2949,89 @@ async fn a_long_task_run_the_node_lists_is_kept_and_the_next_run_opens_its_own_s
     assert_eq!(s2.fence.lane, s.fence.lane);
     assert_ne!(s2.fence.run, s.fence.run);
 }
+
+/// A system event on the main lane (does not interject into a running owner turn).
+fn system_note(id: &str) -> LaneEvent {
+    LaneEvent {
+        kind: InputKind::System,
+        origin: Origin {
+            kind: OriginKind::System,
+            label: "test".into(),
+        },
+        ..user(id, "status")
+    }
+}
+
+/// Runs one turn on the main lane; while it runs a system input queues behind it, and the node's last
+/// heartbeat lists the session busy. Then the turn ends with `stop`. Returns the next run command.
+async fn queued_after_turn_end(stop: StopReason) -> (StartSession, NodeCmd) {
+    let r = rig_with(fast()).await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (id, s) = node.start().await;
+    node.send(NodeFrame::Result(CommandResult {
+        id,
+        outcome: CommandOutcome::Ok,
+    }))
+    .await;
+    node.event(
+        &s.fence,
+        1,
+        AgentEvent::SessionStarted {
+            session_ref: "sess-1".into(),
+            resumed: false,
+        },
+    )
+    .await;
+    node.beat(vec![session(&s.fence, true)]).await;
+    r.lanes.post(system_note("n1")).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    node.event(
+        &s.fence,
+        2,
+        AgentEvent::TurnEnded {
+            stop_reason: stop,
+            snapshot: None,
+            head: None,
+            changed_during_review: vec![],
+        },
+    )
+    .await;
+    // No heartbeat between the turn's end and the next command.
+    loop {
+        let c = node.command().await;
+        if matches!(c.cmd, NodeCmd::Prompt { .. } | NodeCmd::StartSession(_)) {
+            return (s, c.cmd);
+        }
+    }
+}
+
+/// Live 12-10: an outbox status queued behind a turn started 1 ms after it ended, saw the session still
+/// `busy` in the 15 s-old heartbeat, and opened a new agy session (cold start, ~13 s to first output vs
+/// ~5.5 s warm). A clean turn end now marks the session idle at once, so the queued input reuses it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_input_reuses_the_session_its_turn_just_ended_in() {
+    let (s, cmd) = queued_after_turn_end(StopReason::EndTurn).await;
+    let NodeCmd::Prompt {
+        fence, interject, ..
+    } = cmd
+    else {
+        panic!("opened a new session instead of reusing the idle one: {cmd:?}");
+    };
+    assert!(!interject);
+    assert_eq!(fence.lane, s.fence.lane);
+    assert_eq!(fence.attempt, s.fence.attempt, "same session generation");
+    assert_ne!(fence.run, s.fence.run);
+}
+
+/// A turn that ended in an error may have left no usable session: the hub waits for the node's
+/// heartbeat to say so, as before, and starts a session meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_ended_in_error_does_not_mark_its_session_reusable() {
+    let (_s, cmd) = queued_after_turn_end(StopReason::Error).await;
+    assert!(
+        matches!(cmd, NodeCmd::StartSession(_)),
+        "expected a new session, got {cmd:?}"
+    );
+}

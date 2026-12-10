@@ -253,11 +253,24 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
             return;
         }
     };
+    let new_session = matches!(cmd, NodeCmd::StartSession(_));
     lock(&hub.inner.runs).insert(run.run.clone(), Placed::new(node.clone(), fence, last_seq));
     lock(&hub.inner.starting).remove(&run.run);
     if !hub.send_cmd(&node, cmd, Pending::Run(run.run.clone())) {
         give_back(&hub, &run.run, "node_unreachable").await;
+        return;
     }
+    // Timing, no content: how long the oldest input waited, and whether this turn pays a session start.
+    let oldest = run.inputs.iter().map(|i| i.ts).min().unwrap_or_else(now_ms);
+    tracing::info!(
+        run = %run.run,
+        lane = %run.lane.id.0,
+        node = %node,
+        inputs = run.inputs.len(),
+        queued_ms = now_ms().saturating_sub(oldest),
+        new_session,
+        "timing: run sent to node"
+    );
 }
 
 /// In one transaction: session (new or reused), bridge token, exec segment, and the command to send.

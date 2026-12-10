@@ -135,6 +135,10 @@ struct Placed {
     /// Consecutive heartbeats from its node that did not list it / listed its session idle.
     missing: u8,
     idle: u8,
+    /// When the command went to the node, and whether the agent has said anything yet: timing logs only
+    /// (where a slow reply spends its time: session start vs the model).
+    sent_at: std::time::Instant,
+    first_output: bool,
 }
 
 impl Placed {
@@ -148,6 +152,8 @@ impl Placed {
             gap: None,
             missing: 0,
             idle: 0,
+            sent_at: std::time::Instant::now(),
+            first_output: false,
         }
     }
 }
@@ -832,6 +838,39 @@ impl NodeHub {
                     .await;
             });
             self.inner.poke.notify_one();
+        }
+    }
+
+    /// Keeps the node's session list current between heartbeats, so the next run on the lane reuses the
+    /// session ([`launch::start`] checks it). Heartbeats come every 15 s; live 12-10 a queued input
+    /// started 1 ms after the previous turn ended, still saw the session `busy` from the last beat, and
+    /// opened a new agy session: a cold start (spawn, `session/load`, agy's MCP warm-up) of ~8 s more to
+    /// the first output than the warm turns before it. `idle = false`: a session just started (busy);
+    /// `true`: its turn ended cleanly. The next heartbeat overwrites this either way.
+    fn note_session(&self, node: &DeviceId, fence: &Fence, session_ref: Option<&str>, idle: bool) {
+        let mut links = lock(&self.inner.links);
+        let Some(l) = links.get_mut(node) else {
+            return;
+        };
+        let same = |s: &LiveSession| s.fence.lane == fence.lane && s.fence.attempt == fence.attempt;
+        match l.sessions.iter_mut().find(|s| same(s)) {
+            Some(s) => {
+                s.fence = fence.clone();
+                s.busy = !idle;
+                if let Some(r) = session_ref {
+                    s.session_ref = r.to_owned();
+                }
+            }
+            None => {
+                // A newer generation on the lane replaces the older one (the node keeps one per lane).
+                l.sessions.retain(|s| s.fence.lane != fence.lane);
+                l.sessions.push(LiveSession {
+                    fence: fence.clone(),
+                    session_ref: session_ref.unwrap_or_default().to_owned(),
+                    busy: !idle,
+                    waiting: false,
+                });
+            }
         }
     }
 
