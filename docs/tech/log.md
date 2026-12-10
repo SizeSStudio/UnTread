@@ -4,6 +4,17 @@
 
 ## 断点
 
+- **飞书真机全链路第一轮（12-10，`ef226276`，Mac 空 UT_HOME + 真 agy 节点，TS 主停约 22 分钟）**：
+  - 私聊进 `console:main`、agy 回答、CardKit 流式卡（14 次更新、10 次合并、0 限流）都通了。
+  - 发现五处，修复中：
+    - F1：#385 之后首轮仍在 22 s 被判 `node_dropped_run` 重跑，用户首条等了约 32 s。
+    - F2：agy run 没标 `native_tools_open`。
+    - F3：空库上 `untread.send` 解析不到任何人（`names` 无 person、不读 `people.yaml` 的 owner），agy 试了 15 次、花了 230 s。
+    - F4：没有「处理中」表情回应。
+    - F5：agy 把工具叫成 `untread.x` 时失败。
+  - D25 记下：agy 用用户自己的 profile，`lark-cli --as user` 不拦。
+  - 另外，影子模式 dry-run 因 BSD `sed` 不认 `\s` 误起成 live，和 TS 主同连飞书约 1–2 s（已告知用户），之后每次起前校验 `mode`。
+
 - **Antigravity 复盘（12-09）**：12-07～12-09 的 agy 用法盘点后改了 12：D24 切换时 KB 接受停摆（§9.3 第 8 步写清存档和 `untread-kb` 只读）；§4.3 agy 规则落点按实际加载位置（作者机器无 `~/.gemini/GEMINI.md`），`untread` MCP 只加不改；P2 补验 agy 自带编排、浏览器、技能在 ACP 下是否可用；回归样例补三类；决定清单切换前拷进对应项目；§10 加借鉴候选。完整报告只在本机。
 - **[v0.30 · `refactor/rust-v030` · 2026-12-08]**：两轮评审 + 逐题拍板后，`12-rust-migration.md` 按 §0 的 D1–D16 从头重写（替代 #332），Fable 终审已过（D18–D20）。
   - **S0 已合**：13 crate 合成 6 个（#335）；P4 中继（#336）。
