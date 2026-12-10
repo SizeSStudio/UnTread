@@ -3,6 +3,7 @@
 //! One generic ACP adapter (`agent-client-protocol`) with small per-agent patches; no built-in terminal in S1.
 
 pub mod acp;
+pub mod agy_profile;
 #[cfg(unix)]
 pub mod bridge;
 mod command_cache;

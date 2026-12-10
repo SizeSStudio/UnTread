@@ -14,6 +14,7 @@
 //! | `{"error": {"code": -32603, "message": "...", "data": {...}}}` | fail the prompt with that JSON-RPC error (no capacity, quota…) |
 //! | `{"exit": 1}` | die mid-turn without answering (network drop / crash) |
 //! | `{"hang": true}` | never answer (slow upstream; tests cancel or time out) |
+//! | `{"open": "/path"}` | open the path and wait for it (a FIFO with no writer blocks, like agy reading a skill link the OS holds) |
 //! | `{"env": "NAME"}` | stream `env:NAME=<value or unset>` (proves what reached the agent's environment) |
 //! | `{"stop": "end_turn"}` | answer the prompt (default `end_turn` if the turn just runs out) |
 //! | `{"mcp": {"method": "tools/list", "params": {...}}}` | start the session's first stdio `mcpServers` entry like a real agent, `initialize`, send the request, stream `mcp:<method>:<result or error JSON>` |
@@ -24,6 +25,8 @@
 //! session, as agy does inside `session/new`), `session_log` (append `<method> <cwd>` of every session
 //! open to this file: counts opens across agent processes), `fail_open_marker` (fail the first
 //! non-probe `session/new` of all processes: the marker file is created then).
+//!
+//! Script flag `"no_commands": true` skips the `available_commands_update` after `session/new`.
 //!
 //! A `session/prompt` that arrives during a turn is a steer: the turn streams `steer:<text>` at its next step.
 //! By default the steer request is answered with `end_turn` at that point. With `"steer_supersedes": true` the
@@ -343,8 +346,11 @@ impl Fake {
                 state["_meta"] = json!({ "echo": { "systemPrompt": params.get("systemPrompt"), "meta": params.get("_meta"),
                     "mcpServers": params.get("mcpServers") } });
                 self.send(reply(&id, state));
-                self.send(update(&sid, json!({ "sessionUpdate": "available_commands_update",
-                    "availableCommands": [{ "name": "compact", "description": "Compact the conversation now" }] })));
+                // agy stuck loading its customizations never lists its commands (live 12-10).
+                if self.script.get("no_commands").and_then(Value::as_bool) != Some(true) {
+                    self.send(update(&sid, json!({ "sessionUpdate": "available_commands_update",
+                        "availableCommands": [{ "name": "compact", "description": "Compact the conversation now" }] })));
+                }
             }
             "session/load" => {
                 self.log_open("load", &params);
@@ -596,6 +602,10 @@ impl Fake {
                 std::process::exit(i32::try_from(code).unwrap_or(1));
             } else if step.get("hang").is_some() {
                 std::future::pending::<()>().await;
+            } else if let Some(path) = step.get("open").and_then(Value::as_str) {
+                // Like agy loading a skill its profile links to: the turn can't go on until the read returns.
+                let path = std::path::PathBuf::from(path);
+                let _ = tokio::task::spawn_blocking(move || std::fs::File::open(path)).await;
             } else if let Some(name) = step.get("env").and_then(Value::as_str) {
                 let t = format!(
                     "env:{name}={}",

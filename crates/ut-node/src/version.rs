@@ -93,6 +93,8 @@ pub fn build_version_report(externals: Vec<ExternalVersion>) -> VersionReport {
 ///   skips plugin and settings loading, so the probe is cheaper and does not pass on settings a light
 ///   role never sees.
 /// - The failure reason goes to the hub (`probes_json`): it is redacted like agent output.
+/// - An agy turn that times out with no output gets a hint: whether agy listed its slash commands, and
+///   which of the owner's profile links the node can't open (see [`crate::agy_profile`]).
 pub async fn probe_acp_agent(
     agent_id: impl Into<String>,
     patch: &AgentPatch,
@@ -185,10 +187,21 @@ async fn probe_inner(
             budget.turn,
         )
         .await;
+    let listed_commands = !lane.commands.is_empty();
+    let is_agy = lane.patch.kind == AgentKind::Agy;
+    let agent_home = lane.patch.agent_home();
     lane.shutdown().await;
 
     if let Some(err) = out.error {
-        return fail(version, capabilities, format!("probe turn failed: {err}"));
+        let mut reason = format!("probe turn failed: {err}");
+        // Live 12-10: under launchd agy hung loading a skill linked into ~/Documents; say so instead of
+        // leaving a bare timeout that looks like a slow upstream.
+        if is_agy && err.is_timeout && out.first_activity.is_none() {
+            reason.push_str(
+                &crate::agy_profile::stall_hint(agent_home.as_deref(), listed_commands).await,
+            );
+        }
+        return fail(version, capabilities, reason);
     }
 
     AgentProbe {
