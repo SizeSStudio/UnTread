@@ -624,6 +624,132 @@ async fn one_click_takes_effect_and_the_sender_sends_once() {
     assert_eq!(applied, 1);
 }
 
+/// `(text, passive)` of every outbox event on the lane, in order.
+fn event_flags(outbox: &Outbox) -> Vec<(String, bool)> {
+    outbox
+        .store()
+        .read_blocking(|c| {
+            let v = c
+                .prepare(
+                    "SELECT json_extract(payload_json, '$.data.status'),
+                            COALESCE(json_extract(payload_json, '$.passive'), 0)
+                     FROM inputs WHERE source = 'outbox' ORDER BY id",
+                )?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<(String, bool)>>>()?;
+            Ok::<_, StoreError>(v)
+        })
+        .unwrap()
+}
+
+/// One dispatcher pass with the main seat active: the inputs of each run it starts.
+async fn dispatch_once(outbox: &Outbox) -> Vec<Vec<String>> {
+    outbox
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO seat(role, epoch, phase, holder_node, slot, agent_json, since, updated_at)
+                 VALUES ('main', 1, 'active', 'dev_fake_mac', 'primary', '{\"agent\":\"agy\"}', ?1, ?1)
+                 ON CONFLICT(role) DO NOTHING",
+                [tx.now()],
+            )?;
+            let roles = crate::config::roles::RoleTable::defaults();
+            let out = crate::lane::tick(tx, tx.now(), &roles, &|_| true)
+                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+            Ok::<_, StoreError>(
+                out.actions
+                    .into_iter()
+                    .filter_map(|a| match a {
+                        crate::lane::Action::Start(r) => Some(
+                            r.inputs
+                                .iter()
+                                .map(|i| i.payload.data["status"].as_str().unwrap_or("").to_owned())
+                                .collect(),
+                        ),
+                        crate::lane::Action::Interject(_) => None,
+                    })
+                    .collect(),
+            )
+        })
+        .await
+        .unwrap()
+}
+
+/// Live 12-10: "approved" and "sent" each woke a full agent turn (~16 s) on the main lane that only
+/// re-read the waiting list. Routine progress is now a passive note: recorded, starts nothing, and rides
+/// along with the next run; a failure still wakes the agent (12 §3.3).
+#[tokio::test]
+async fn routine_status_is_recorded_without_waking_the_agent() {
+    let r = rig().await;
+    enqueue_approved(&r, "周五对一下进度").await;
+    assert_eq!(r.sender.pass().await.unwrap().sent, 1);
+    assert_eq!(
+        event_flags(&r.outbox),
+        [("approved".into(), true), ("sent".into(), true)]
+    );
+    assert!(
+        dispatch_once(&r.outbox).await.is_empty(),
+        "approved / sent start no run"
+    );
+
+    r.transport.push(Err(SendError::Permanent(
+        "code=230002 bot not in chat".into(),
+    )));
+    let rec = enqueue_approved(&r, "第二条").await;
+    r.sender.pass().await.unwrap();
+    assert_eq!(status(&r.outbox, &rec.outbox_id), "failed");
+    assert_eq!(
+        event_flags(&r.outbox).last(),
+        Some(&("failed".into(), false))
+    );
+    // The failure starts one run, and the routine notes before it ride along, in order.
+    assert_eq!(
+        dispatch_once(&r.outbox).await,
+        [vec!["approved", "sent", "approved", "failed"]]
+    );
+}
+
+/// A rejection that says why is something to act on; a bare "no" is only recorded.
+#[tokio::test]
+async fn rejection_wakes_the_agent_only_with_a_reason() {
+    let r = rig().await;
+    let mut bare = None;
+    for (i, reason) in [
+        None,
+        Some("换个说法，别提截止日期".to_owned()),
+        Some("  ".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rec = r
+            .outbox
+            .enqueue(request(Identity::Owner, true, &format!("草稿 {i}")))
+            .await
+            .unwrap();
+        let ap = rec.approval_id.clone().unwrap();
+        r.outbox
+            .decide(click(
+                &ap,
+                &format!("rej-{i}"),
+                1,
+                Decision::Reject { reason },
+            ))
+            .await
+            .unwrap();
+        bare.get_or_insert(rec.outbox_id);
+    }
+    assert_eq!(
+        event_flags(&r.outbox),
+        [
+            ("rejected".into(), true),
+            ("rejected".into(), false),
+            ("rejected".into(), true),
+        ]
+    );
+    assert_eq!(status(&r.outbox, &bare.unwrap()), "rejected");
+}
+
 #[tokio::test]
 async fn edit_opens_a_new_card_and_voids_the_old_one() {
     let r = rig().await;

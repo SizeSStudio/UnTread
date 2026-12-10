@@ -314,8 +314,10 @@ impl std::fmt::Debug for Outbox {
 
 /// An event for the lane that asked to send, through the lane module's single posting entry. Keyed so
 /// re-running the same transition cannot add it twice. `text` is for people (and the agent); the rest
-/// goes in `data`. Returns `false` for a duplicate or a lane that no longer exists (logged: a missing
-/// status event is not a safety problem, a failed send transaction would be).
+/// goes in `data`. `wake = false` posts a passive note ([`InputPayload::passive`]): kept on the lane and
+/// seen by its next run, but it starts none ([`wakes_agent`]). Returns `false` for a duplicate or a lane
+/// that no longer exists (logged: a missing status event is not a safety problem, a failed send
+/// transaction would be).
 pub(crate) fn lane_event(
     tx: &WriteTx<'_>,
     lane: &str,
@@ -323,6 +325,7 @@ pub(crate) fn lane_event(
     kind: InputKind,
     text: String,
     data: Value,
+    wake: bool,
 ) -> Result<bool, OutboxError> {
     let ev = LaneEvent {
         lane: LaneId(lane.to_owned()),
@@ -337,6 +340,7 @@ pub(crate) fn lane_event(
         payload: InputPayload {
             text,
             data,
+            passive: !wake,
             ..InputPayload::default()
         },
         not_before: None,
@@ -348,6 +352,26 @@ pub(crate) fn lane_event(
             Ok(false)
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether a status change needs the agent to act, so it starts a run on the lane that asked to send.
+/// Routine progress (approved, sent, the owner handled it) is only recorded: the next run sees it, and the
+/// outbox and its card show it meanwhile. Live 12-10, each such wake-up was a full ~16 s agent turn that
+/// only re-read the waiting list and held the main lane while the owner's next message queued behind it.
+/// Failures, expiry, an unclear result, an auth problem, and a rejection that says why still wake it.
+pub(crate) fn wakes_agent(status: OutboxStatus, reason: Option<&str>) -> bool {
+    match status {
+        OutboxStatus::Failed
+        | OutboxStatus::AwaitingAuth
+        | OutboxStatus::Expired
+        | OutboxStatus::Unknown => true,
+        OutboxStatus::Rejected => reason.is_some_and(|r| !r.trim().is_empty()),
+        OutboxStatus::QueuedUnsent
+        | OutboxStatus::Approved
+        | OutboxStatus::Sending
+        | OutboxStatus::Sent
+        | OutboxStatus::Invalidated => false,
     }
 }
 
@@ -1098,6 +1122,7 @@ impl Outbox {
                     InputKind::Outbox,
                     status_text(OutboxStatus::Invalidated, &row.target_display),
                     json!({ "outbox_id": id, "status": "invalidated", "target": row.target_display, "reason": why }),
+                    wakes_agent(OutboxStatus::Invalidated, None),
                 )?;
                 Ok(true)
             })
@@ -1549,6 +1574,7 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
                 "reason": reason,
                 "via": click.surface.as_str(),
             }),
+            wakes_agent(ob_status, reason.as_deref()),
         )?;
         outbox_change = Some((row.id, ob_status));
     } else {
@@ -1567,6 +1593,7 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
                 "status": tag(&new_status),
                 "decision": click.decision,
             }),
+            true,
         )?;
     }
     Ok((

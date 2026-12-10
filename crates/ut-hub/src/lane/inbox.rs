@@ -23,6 +23,9 @@ pub fn post_in_tx(tx: &WriteTx<'_>, ev: &LaneEvent) -> Result<Posted, LaneError>
     if ev.kind == InputKind::User && ev.origin.kind != OriginKind::Owner {
         return Err(LaneError::UserFromNonOwner(ev.origin.kind));
     }
+    if ev.payload.passive && (ev.origin.kind != OriginKind::System || ev.payload.exclusive) {
+        return Err(LaneError::BadPassive(ev.origin.kind));
+    }
     if let Some(id) = existing(tx, ev)? {
         return Ok(Posted {
             input: id,

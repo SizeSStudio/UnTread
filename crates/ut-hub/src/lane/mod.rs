@@ -20,6 +20,9 @@
 //!   ([`LaneError::UserFromNonOwner`]) because an owner run can read all of `self/`.
 //! - Poster-specific data goes in [`InputPayload::data`] (message row, timer fire, outbox id …), never as
 //!   extra top-level payload keys.
+//! - Status the agent need not act on (an outbox message approved or sent) is posted
+//!   [`passive`](InputPayload::passive): on the lane and in its timeline, taken by the next run, but it
+//!   starts none. Only `origin = system` may post one.
 //! - **Every poster goes through [`post_in_tx`]**, never a raw `INSERT INTO inputs`: the checks here live
 //!   there. Known offenders to move over: the Feishu ingest's owner-DM insert (#359) and the Feishu
 //!   outbox events of #364 (which also put their data at the top level instead of in `data`).
@@ -157,6 +160,13 @@ pub struct InputPayload {
     /// "continue after interruption" or a forwarded answer). Earlier inputs finish first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exclusive: bool,
+    /// A record, not a request: never starts a run on its own or interjects, rides along with the next run
+    /// the lane starts for another reason (12 §3.3「下一个 run 看得到」). For routine status the agent need
+    /// not act on (an approved or sent outbox message): waking an agent turn per status cost ~16 s of a
+    /// busy main lane each (live 12-10). Only the hub's own `origin = system` notes may be passive, never
+    /// exclusive ([`LaneError::BadPassive`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub passive: bool,
     /// Poster-specific context (timer id, outbox id, Feishu message refs …). Opaque to the dispatcher.
     #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
     pub data: serde_json::Value,
@@ -204,6 +214,10 @@ pub enum LaneError {
     /// under that lane's venue, wider than a group's.
     #[error("group-sourced input posted to {0}, which is not a group mirror lane")]
     GroupInputOffMirror(LaneId),
+    /// A passive input from anything but `origin = system`, or one marked exclusive: passive notes join
+    /// runs of any origin, so only the hub's own status lines may be one.
+    #[error("passive input must be origin=system and not exclusive (got {0:?})")]
+    BadPassive(OriginKind),
 }
 
 impl From<rusqlite::Error> for LaneError {
