@@ -160,7 +160,7 @@ pub async fn stall_hint(home: Option<&Path>, listed_commands: bool) -> String {
     hint
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use tempfile::TempDir;

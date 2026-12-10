@@ -3,6 +3,7 @@
 //! its slash commands and never answered. Real turns hung the same way, so the probe was right to fail.
 //! These tests reproduce the stall with fake-acp: a FIFO with no writer stands in for the folder the
 //! OS holds, so `open()` blocks just like agy's read did.
+#![cfg(unix)] // FIFOs and unix symlinks; the stall is a macOS launchd case anyway.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
