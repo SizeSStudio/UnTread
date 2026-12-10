@@ -39,6 +39,10 @@ pub const IDEM_KEY_MAX_CHARS: usize = 50;
 pub enum OutboxPortError {
     #[error("invalid outbox request: {0}")]
     Invalid(String),
+    /// The target matches no known person or chat. The message says which forms work; the MCP layer
+    /// adds the names this run may see.
+    #[error("invalid outbox request: {0}")]
+    UnknownTarget(String),
     /// `note_side_effect` found the run no longer `starting`/`running`.
     #[error("run is no longer active; nothing was queued")]
     RunNotActive,

@@ -242,10 +242,11 @@ pub struct EmptyArgs {}
 pub struct SendArgs {
     /// Outbound channel: `feishu_chat`, `feishu_dm`, `email`, `github_comment`, `gitlab_comment`.
     pub channel: ChannelKind,
-    /// Who to send to, by the name the owner knows (a person or chat name), or `<repo>#<number>` for a
-    /// comment. Never an internal id: the outbox resolves names and shows its own display name on the
-    /// card. For a registered `outbound_id` omit it (ut-project.yaml fixes the target); if given it
-    /// must name that target.
+    /// Who to send to: a person's or chat's Feishu display name, `owner` for the owner (`feishu_dm`), or
+    /// `<repo>#<number>` for a comment. A Feishu id is accepted only if the hub has already seen it in a
+    /// message; the card always shows the outbox's own display name. An unknown target is refused with
+    /// the names this run may use. For a registered `outbound_id` omit it (ut-project.yaml fixes the
+    /// target); if given it must name that target.
     #[serde(default)]
     pub target: Option<String>,
     /// Message body to draft into the outbox.
