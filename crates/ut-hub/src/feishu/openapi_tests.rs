@@ -321,6 +321,44 @@ async fn cardkit_calls_have_the_documented_shapes() {
 }
 
 #[tokio::test]
+async fn reaction_calls_have_the_documented_shapes() {
+    use crate::feishu::reaction::ReactionApi;
+    let f = fake(Arc::new(|req: &Req, _| {
+        if req.target.starts_with("/open-apis/auth/") {
+            return token_resp(TOKEN_A);
+        }
+        match (req.method.as_str(), req.target.as_str()) {
+            ("POST", "/open-apis/im/v1/messages/om_fake_dm/reactions") => {
+                json!({ "code": 0, "data": { "reaction_id": "rc_fake_1", "reaction_type": { "emoji_type": "OnIt" } } })
+            }
+            ("DELETE", "/open-apis/im/v1/messages/om_fake_dm/reactions/rc_fake_1") => {
+                json!({ "code": 0, "data": { "reaction_id": "rc_fake_1" } })
+            }
+            _ => json!({ "code": 99_999, "msg": "unexpected" }),
+        }
+    }))
+    .await;
+    let api = api(&f.url);
+    let id = api.add_reaction("om_fake_dm", "OnIt").await.unwrap();
+    assert_eq!(id, "rc_fake_1");
+    api.delete_reaction("om_fake_dm", &id).await.unwrap();
+    let reqs = f.reqs.lock().unwrap().clone();
+    let add = reqs
+        .iter()
+        .find(|r| r.method == "POST" && r.target.contains("/reactions"))
+        .unwrap();
+    assert_eq!(
+        add.body,
+        json!({ "reaction_type": { "emoji_type": "OnIt" } })
+    );
+    assert_eq!(
+        add.auth.as_deref(),
+        Some(format!("Bearer {TOKEN_A}").as_str())
+    );
+    assert!(reqs.iter().any(|r| r.method == "DELETE"));
+}
+
+#[tokio::test]
 async fn write_errors_say_whether_the_request_may_have_landed() {
     use crate::feishu::openapi::ApiCallError;
     let f = fake(Arc::new(|req: &Req, _| {

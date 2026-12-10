@@ -45,6 +45,7 @@ feishu:
   backfill_max_lookback_s: 86400   # 启动补拉最多回看
   backfill_slack_s: 30             # 断线前多补这么久
   stream_replies: true             # 主对话回复 owner 私聊时用 CardKit 流式卡
+  ack_reaction: { enabled: true, emoji: OnIt }  # run 接手 owner 私聊时在原消息上点的表情，处理完摘掉；done_emoji 设了就换成它
   cardkit: { min_interval_ms: 100, max_interval_ms: 2000, max_retries: 3, final_deadline_ms: 10000 }
 outbox:
   tick_ms: 30000                   # 发送兜底周期（批准时立即跑）

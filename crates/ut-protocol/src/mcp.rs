@@ -63,26 +63,29 @@ impl McpTool {
         Self::RolesList,
     ];
 
-    /// `tools/list` 里公布的名字。
+    /// `tools/list` 里公布的名字：不带前缀。服务器本身叫 `untread`，客户端按服务器名加命名空间
+    /// （Claude Code 显示为 `mcp__untread__send`）。公布带点的 `untread.whoami` 时，agy 照名字调会被它自己
+    /// 拒掉（`not enabled for server untread`），改调 `whoami` 才通（实测 r1 F5）。调用时两种写法都认
+    /// （[`Self::from_name`]），旧节点、旧提示词不受影响。
     pub fn name(self) -> &'static str {
         match self {
-            Self::Whoami => "untread.whoami",
-            Self::Send => "untread.send",
-            Self::SelfProfile => "untread.self_profile",
-            Self::SelfRead => "untread.self_read",
-            Self::SelfWrite => "untread.self_write",
-            Self::SelfList => "untread.self_list",
-            Self::MemoryRead => "untread.memory_read",
-            Self::MemoryWrite => "untread.memory_write",
-            Self::MemorySearch => "untread.memory_search",
-            Self::RulesRead => "untread.rules_read",
-            Self::RulesWrite => "untread.rules_write",
-            Self::ProgressUpdate => "untread.progress_update",
-            Self::ProgressGet => "untread.progress_get",
-            Self::EventsQuery => "untread.events_query",
-            Self::MessagesSearch => "untread.messages_search",
-            Self::WaitingList => "untread.waiting_list",
-            Self::RolesList => "untread.roles_list",
+            Self::Whoami => "whoami",
+            Self::Send => "send",
+            Self::SelfProfile => "self_profile",
+            Self::SelfRead => "self_read",
+            Self::SelfWrite => "self_write",
+            Self::SelfList => "self_list",
+            Self::MemoryRead => "memory_read",
+            Self::MemoryWrite => "memory_write",
+            Self::MemorySearch => "memory_search",
+            Self::RulesRead => "rules_read",
+            Self::RulesWrite => "rules_write",
+            Self::ProgressUpdate => "progress_update",
+            Self::ProgressGet => "progress_get",
+            Self::EventsQuery => "events_query",
+            Self::MessagesSearch => "messages_search",
+            Self::WaitingList => "waiting_list",
+            Self::RolesList => "roles_list",
         }
     }
 
@@ -236,7 +239,7 @@ pub struct ToolsListResult {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct EmptyArgs {}
 
-/// `untread.send`。拒收未知字段：去掉的 `target_display` / `target_ref` 再传就报错，不静默忽略。
+/// `untread` 服务器的 `send`。拒收未知字段：去掉的 `target_display` / `target_ref` 再传就报错，不静默忽略。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SendArgs {
@@ -451,6 +454,18 @@ mod tests {
     fn names_round_trip_and_aliases_resolve() {
         for t in McpTool::ALL {
             assert_eq!(McpTool::from_name(t.name()), Some(t));
+            // Published bare (agy refuses a dotted name it lists, r1 F5); the old prefixed form still calls.
+            assert!(
+                t.name()
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b == b'_'),
+                "{}",
+                t.name()
+            );
+            assert_eq!(
+                McpTool::from_name(&format!("untread.{}", t.name())),
+                Some(t)
+            );
         }
         assert_eq!(McpTool::from_name("ut_whoami"), Some(McpTool::Whoami));
         assert_eq!(McpTool::from_name("send"), Some(McpTool::Send));

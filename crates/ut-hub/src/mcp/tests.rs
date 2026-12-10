@@ -659,15 +659,11 @@ async fn node_tools_list_returns_visible_tools_with_shared_schemas() {
     assert!(res.ok, "{res:?}");
     let list: ToolsListResult = serde_json::from_value(res.result).unwrap();
     let names: Vec<&str> = list.tools.iter().map(|t| t.name.as_str()).collect();
-    assert!(names.contains(&"untread.send"));
-    assert!(names.contains(&"untread.self_list"));
-    assert!(!names.contains(&"untread.self_profile"));
-    assert!(!names.contains(&"untread.self_read"));
-    let send = list
-        .tools
-        .iter()
-        .find(|t| t.name == "untread.send")
-        .unwrap();
+    assert!(names.contains(&"send"));
+    assert!(names.contains(&"self_list"));
+    assert!(!names.contains(&"self_profile"));
+    assert!(!names.contains(&"self_read"));
+    let send = list.tools.iter().find(|t| t.name == "send").unwrap();
     assert_eq!(send.input_schema, ToolId::Send.input_schema());
     let props = send.input_schema["properties"].as_object().unwrap();
     assert!(props.contains_key("target") && props.contains_key("body"));
@@ -678,7 +674,7 @@ async fn node_tools_list_returns_visible_tools_with_shared_schemas() {
     let res = fx.call(&other, "tools/list", json!({})).await;
     let list: ToolsListResult = serde_json::from_value(res.result).unwrap();
     assert_eq!(list.tools.len(), 1);
-    assert_eq!(list.tools[0].name, "untread.whoami");
+    assert_eq!(list.tools[0].name, "whoami");
 
     let bad = fx
         .call(&SecretToken("ut1.00.00".into()), "tools/list", json!({}))
@@ -2326,7 +2322,7 @@ async fn owner_runs_outside_client_and_own_dm_never_get_full() {
         assert_eq!(who.result["self_scope"], scope, "{lane}");
         let listed = fx.call(&tok, "tools/list", json!({})).await;
         let list: ToolsListResult = serde_json::from_value(listed.result).unwrap();
-        let has_profile = list.tools.iter().any(|t| t.name == "untread.self_profile");
+        let has_profile = list.tools.iter().any(|t| t.name == "self_profile");
         assert_eq!(has_profile, scope == "full", "{lane}");
         if scope != "full" {
             let r = fx.call(&tok, "untread.self_profile", json!({})).await;

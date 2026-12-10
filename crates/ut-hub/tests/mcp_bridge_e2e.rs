@@ -215,8 +215,8 @@ async fn node_call_full_path_tools_list_send_and_interjected_job_still_denied_se
     assert!(listed.ok, "{listed:?}");
     let list: ToolsListResult = serde_json::from_value(listed.result).unwrap();
     let names: Vec<&str> = list.tools.iter().map(|t| t.name.as_str()).collect();
-    assert!(names.contains(&"untread.send"));
-    assert!(!names.contains(&"untread.self_profile") && !names.contains(&"untread.self_read"));
+    assert!(names.contains(&"send"));
+    assert!(!names.contains(&"self_profile") && !names.contains(&"self_read"));
     for spec in &list.tools {
         let tool = McpTool::from_name(&spec.name).unwrap();
         assert_eq!(spec.input_schema, tool.input_schema(), "{}", spec.name);
@@ -225,7 +225,7 @@ async fn node_call_full_path_tools_list_send_and_interjected_job_still_denied_se
     // 2. untread.send with arguments shaped by the listed schema.
     let send_args = args_from_schema(
         &list,
-        "untread.send",
+        "send",
         &json!({
             "channel": "feishu_chat",
             "target": "E2E Demo Group",

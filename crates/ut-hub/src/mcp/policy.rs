@@ -78,7 +78,7 @@ pub fn evaluate_tool(origin: OriginKind, scope: SelfScope, tool: ToolId) -> Tool
         ToolId::SelfProfile => match (origin, scope) {
             (Owner, Full) => ToolAccess::Full,
             (Owner, Item) => ToolAccess::Deny(
-                "self_profile (birth info & chart) is only readable whole in owner DM or client; in group/workbench use untread.self_list for a brief item summary",
+                "self_profile (birth info & chart) is only readable whole in owner DM or client; in group/workbench use self_list for a brief item summary",
             ),
             (Job | System, _) => ToolAccess::Deny(
                 "self_profile is denied for timer/approval/task/system runs (baseline); interjections do not upgrade a running job",
@@ -97,7 +97,7 @@ pub fn evaluate_tool(origin: OriginKind, scope: SelfScope, tool: ToolId) -> Tool
             (Owner, Full) => ToolAccess::Full,
             (Owner, Item) => ToolAccess::Scoped,
             (Job | System, _) => ToolAccess::Deny(
-                "self_read is denied for timer/approval/task/system runs (baseline); use untread.self_list for item-level metadata",
+                "self_read is denied for timer/approval/task/system runs (baseline); use self_list for item-level metadata",
             ),
             (Other, _) | (_, NoSelf) => {
                 ToolAccess::Deny("self/ is not accessible outside owner sessions")
@@ -130,7 +130,7 @@ pub fn evaluate_tool(origin: OriginKind, scope: SelfScope, tool: ToolId) -> Tool
         // Outbound send: always enqueues as `queued_unsent` (baseline 1). Denied for external users.
         ToolId::Send => match origin {
             Owner | Job | System => ToolAccess::Full,
-            Other => ToolAccess::Deny("untread.send is not available in other users' sessions"),
+            Other => ToolAccess::Deny("send is not available in other users' sessions"),
         },
 
         // Memory read/write/search: Owner+Full sees all visibilities; Owner+Item / Job / System are scoped

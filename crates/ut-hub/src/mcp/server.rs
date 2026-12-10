@@ -963,7 +963,7 @@ impl ServerHandler for UntreadMcpSession {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("untread", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-                "UnTread hub MCP server. Outbound messages via untread.send always return queued_unsent and are not delivered until approved.",
+                "UnTread hub MCP server. Outbound messages via the send tool always return queued_unsent and are not delivered until approved.",
             )
     }
 

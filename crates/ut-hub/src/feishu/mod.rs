@@ -20,6 +20,7 @@ pub mod internal_id;
 pub mod message;
 pub mod openapi;
 pub mod proto;
+pub mod reaction;
 pub mod redact;
 
 #[cfg(test)]
