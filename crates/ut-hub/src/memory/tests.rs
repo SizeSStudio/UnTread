@@ -888,7 +888,8 @@ async fn self_profile_never_reaches_project_threads_other_dms_or_tasks() {
         let read = fx
             .call(&tok, "untread.self_read", json!({ "path": "self.yaml" }))
             .await;
-        let text = format!("{prof:?} {read:?}");
+        // Results only: the call id is random and once contained "1987" (CI flake, 12-10).
+        let text = format!("{} {}", prof.result, read.result);
         assert!(
             !text.contains("FableTown") && !text.contains("1987"),
             "{lane}: {text}"
