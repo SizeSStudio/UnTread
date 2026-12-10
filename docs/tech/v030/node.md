@@ -22,7 +22,9 @@
   - `NodeCmd::Probe`：当场测那一个，回执之外也发整份 `Probes`。
   - 同一时刻只跑一批探针。
 - **主怎么用**：`NodeHello.agents` 整份替换 `devices.probes_json`；`Probes` 只替换它列出的 agent，其余保留（兼容只发一个 agent 的老节点）。轻活挑节点（`pick_node_for`）和席位的「可接」都读这一列，所以 agent 后来通了，下一次轻活就能派到。
-- **代价**：每台节点每个 agent，冷启动一次、之后只在没通时按退避测；一次探针一个极短的轮次（claude 轻活模式 12-10 实测约 3.5k 缓存写入 token、个位数输出 token）。
+- **代价**：每台节点每个 agent，冷启动一次、之后只在没通时按退避测；一次探针一个极短的轮次（claude 轻活模式 12-10 实测约 3.5k 缓存写入 token、个位数输出 token；agy 一轮在上游是 2 次生成调用：会话标题 + 回答）。
+- **agy 一轮没出声就超时**：原因后面补一句提示——agy 有没有列出斜杠命令（没列 = 还卡在加载技能/插件），以及节点用自己的进程打不开（3 秒内不返回）的档案软链（`~/.gemini/config`、`~/.gemini/antigravity-cli/skills`、`~/.agents` 下，`agy_profile.rs`）。打开放在独立线程上：卡在内核里的 open 取消不了，同一个目标只留一个线程，下次重测直接算卡住。
+  - 12-10 真因：Mac 上 launchd 起的节点读不了 `~/Documents`（TCC），owner 档案里有技能软链指进 `~/Documents/...`，agy 每轮都卡在 `collectSkills`。这时真实轮次也一样卡，探针失败是对的；从终端起（继承终端的授权）就通。修法在 owner 侧：给节点进程该目录的权限（ad-hoc 签名的 `ut-node` 每次重编译可能都要重新授权），或把技能挪出受保护目录。
 
 ## 席位 run 不看探针
 

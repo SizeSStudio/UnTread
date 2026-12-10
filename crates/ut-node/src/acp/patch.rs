@@ -304,6 +304,16 @@ impl AgentPatch {
         self
     }
 
+    /// The `HOME` the agent process will get: an explicit `set_env` value, else the node's own.
+    pub fn agent_home(&self) -> Option<PathBuf> {
+        self.set_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| PathBuf::from(v))
+            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+    }
+
     pub fn command(&self, cwd: &Path) -> AgentCommand {
         let provider_env = match (&self.provider_env, self.kind) {
             (Some(src), AgentKind::ClaudeAgentAcp) => match src.load() {
