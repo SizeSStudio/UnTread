@@ -17,7 +17,8 @@ use ut_node::acp::session::{Lane, PermissionPolicy, SessionSpec, SharedPermissio
 use ut_node::redact::Redactor;
 use ut_node::supervisor::{SupervisedOutcome, SupervisorConfig, TurnControl, TurnSupervisor};
 use ut_node::version::{
-    ExternalPinStore, PinnedBinary, UpgradeOutcome, build_version_report, probe_acp_agent,
+    ExternalPinStore, PinnedBinary, ProbeBudget, UpgradeOutcome, build_version_report,
+    probe_acp_agent,
 };
 use ut_protocol::api::types::{Component, ErrorClass as ProtoErrorClass, ProbeState};
 use ut_protocol::node::{AgentEvent, SessionMode, StopReason};
@@ -408,7 +409,7 @@ async fn s4_4_and_s4_5_version_report_and_probe_before_switch_rollback() {
         &good_patch,
         dir.path(),
         true,
-        Duration::from_secs(10),
+        ProbeBudget::uniform(Duration::from_secs(10)),
     )
     .await;
     assert!(good_probe.ready, "{good_probe:?}");
@@ -434,7 +435,7 @@ async fn s4_4_and_s4_5_version_report_and_probe_before_switch_rollback() {
             },
             |_| async move {
                 let p =
-                    probe_acp_agent("agy", &bad_clone, &cwd, true, Duration::from_secs(10)).await;
+                    probe_acp_agent("agy", &bad_clone, &cwd, true, ProbeBudget::uniform(Duration::from_secs(10))).await;
                 if p.ready {
                     Ok(())
                 } else {
@@ -691,4 +692,38 @@ async fn s4_1_supervisor_respects_cancel_fence_during_backoff_and_invokes_lane_r
     assert_eq!(swapped.load(Ordering::SeqCst), 1);
     lane_r.shutdown().await;
 }).await;
+}
+
+/// Live 12-10: agy's probe turn had the same 30 s as start-up and failed on a slow cold start (agy can
+/// sit 12–20 s before its first token). The turn now has its own, longer budget.
+#[tokio::test]
+async fn probe_turn_has_its_own_budget() {
+    let defaults = ProbeBudget::default();
+    assert!(defaults.turn >= Duration::from_secs(60), "{defaults:?}");
+    assert!(defaults.start <= defaults.turn);
+
+    let dir = TempDir::new().unwrap();
+    let slow = fake(
+        AgentKind::Agy,
+        json!({ "turns": [[ {"sleep_ms": 1500}, {"chunk": "OK"} ]] }),
+    );
+    let tight = ProbeBudget {
+        start: Duration::from_secs(10),
+        turn: Duration::from_millis(500),
+    };
+    let p = probe_acp_agent("agy", &slow, dir.path(), false, tight).await;
+    assert!(!p.ready);
+    assert!(
+        p.reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("session/prompt timed out"),
+        "{p:?}"
+    );
+    let roomy = ProbeBudget {
+        start: Duration::from_millis(500),
+        turn: Duration::from_secs(10),
+    };
+    let p = probe_acp_agent("agy", &slow, dir.path(), false, roomy).await;
+    assert!(p.ready, "a slow turn within the turn budget passes: {p:?}");
 }

@@ -15,7 +15,7 @@
 use rusqlite::{OptionalExtension, params};
 use tokio::sync::mpsc;
 use ut_protocol::api::stream::Delta;
-use ut_protocol::api::types::{DeviceId, ItemId, RunId, TsMs, VersionReport};
+use ut_protocol::api::types::{AgentProbe, DeviceId, ItemId, RunId, TsMs, VersionReport};
 use ut_protocol::api::views::{
     ApprovalOption, ApprovalOptionKind, EntityKind, RunStatus, ToolCallView,
 };
@@ -110,12 +110,23 @@ pub(super) async fn handle(
                 .write(move |tx| record_version(tx, &d, &v).map_err(StoreError::from))
                 .await;
         }
+        // Fresh results after connect, after a `NodeCmd::Probe`, or from the node's own retries: the
+        // one-shot picker and the seat machine read `probes_json`, so an agent that comes up later is
+        // usable at once.
         NodeFrame::Probes { agents } => {
             let d = device.clone();
-            let probes = serde_json::to_string(&agents).unwrap_or_else(|_| "[]".into());
             let _ = hub
                 .store()
                 .write(move |tx| {
+                    let old: Option<String> = tx
+                        .query_row(
+                            "SELECT probes_json FROM devices WHERE id = ?1",
+                            [&d.0],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    let probes = merge_probes(old.as_deref(), agents);
                     tx.execute(
                         "UPDATE devices SET probes_json = ?2 WHERE id = ?1",
                         params![d.0, probes],
@@ -1231,4 +1242,16 @@ async fn stale(hub: &NodeHub, device: &DeviceId, r: StaleReport) {
     if let Err(e) = res {
         tracing::warn!(error = %e, "attaching stale report failed");
     }
+}
+
+/// `Probes` replaces the entries of the agents it lists and keeps the rest (an older node sends one
+/// agent after `NodeCmd::Probe`); `NodeHello` replaces the whole list.
+pub(super) fn merge_probes(old: Option<&str>, fresh: Vec<AgentProbe>) -> String {
+    let mut all: Vec<AgentProbe> = old
+        .and_then(|o| serde_json::from_str(o).ok())
+        .unwrap_or_default();
+    all.retain(|p| !fresh.iter().any(|f| f.agent == p.agent));
+    all.extend(fresh);
+    all.sort_by(|a, b| a.agent.cmp(&b.agent));
+    serde_json::to_string(&all).unwrap_or_else(|_| "[]".into())
 }

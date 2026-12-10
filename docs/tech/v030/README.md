@@ -9,6 +9,8 @@
 | 3 | 配置文件 schema + 虚构样例 | `roles.schema.json` + `roles.example.yaml`；`ut-project.schema.json` + `ut-project.example.yaml` |
 | 4 | 席位状态机 | `seat-state-machine.md` |
 
+之后补的：`ut-home.md`（主的 `UT_HOME` 布局），`node.md`（节点给 claude-agent-acp 的供应商环境、探针时机与时限）。
+
 ## 怎么验证
 
 ```

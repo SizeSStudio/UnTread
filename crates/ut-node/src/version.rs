@@ -20,8 +20,38 @@ use ut_protocol::api::types::{
 use crate::acp::patch::{AgentKind, AgentPatch, probe_claude_node_binary};
 use crate::acp::session::{Lane, PermissionPolicy, SessionSpec};
 
-/// Default timeout for a live external-CLI probe session.
+/// Default start-up budget (spawn + `initialize`) of a live external-CLI probe session.
 pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default budget for the probe's one model turn. agy can sit 12–20 s before its first token on a cold
+/// session (docs/tech/log.md, 12-10: MCP warm-up 0–13 s, then the model), so the old 30 s marked a slow
+/// but healthy agent unready; 90 s leaves room for that and a slow upstream.
+pub const DEFAULT_PROBE_TURN_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Time limits of one probe. `session/new` has the session layer's own limit (60 s).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProbeBudget {
+    /// Spawn + `initialize`.
+    pub start: Duration,
+    /// The one `session/prompt`.
+    pub turn: Duration,
+}
+
+impl Default for ProbeBudget {
+    fn default() -> Self {
+        Self {
+            start: DEFAULT_PROBE_TIMEOUT,
+            turn: DEFAULT_PROBE_TURN_TIMEOUT,
+        }
+    }
+}
+
+impl ProbeBudget {
+    /// Same limit for start-up and the turn (tests, recovery probes with an explicit timeout).
+    pub fn uniform(t: Duration) -> Self {
+        Self { start: t, turn: t }
+    }
+}
 
 /// Build this node binary's [`VersionReport`] for `NodeHello` / `NodeFrame::Version` (12 §4.4).
 pub fn build_version_report(externals: Vec<ExternalVersion>) -> VersionReport {
@@ -55,47 +85,68 @@ pub fn build_version_report(externals: Vec<ExternalVersion>) -> VersionReport {
 /// Run a real minimal ACP session probe against `patch` (12 §4.2, §4.5).
 ///
 /// Status lights only trust live handshake + minimal prompt results, never config switches.
+///
+/// - No MCP servers and an empty prompt context: the probe checks the agent and its upstream, not the
+///   tools a session would get, and stays a single short turn (it costs one tiny model call).
+/// - `claude-agent-acp` is probed the way light roles run it (D22: `tools: []`, `strictMcpConfig`,
+///   `settingSources: []`): that is the use that depends on the provider env the node hands it, and it
+///   skips plugin and settings loading, so the probe is cheaper and does not pass on settings a light
+///   role never sees.
+/// - The failure reason goes to the hub (`probes_json`): it is redacted like agent output.
 pub async fn probe_acp_agent(
     agent_id: impl Into<String>,
     patch: &AgentPatch,
     cwd: &Path,
     headless: bool,
-    timeout: Duration,
+    budget: ProbeBudget,
 ) -> AgentProbe {
     let agent = AgentId(agent_id.into());
+    let mut probe = probe_inner(agent, patch, cwd, headless, budget).await;
+    if let Some(reason) = probe.reason.take() {
+        probe.reason = Some(crate::redact::Redactor::new().redact(&reason));
+    }
+    probe
+}
+
+async fn probe_inner(
+    agent: AgentId,
+    patch: &AgentPatch,
+    cwd: &Path,
+    headless: bool,
+    budget: ProbeBudget,
+) -> AgentProbe {
+    let fail =
+        |version: Option<String>, capabilities: AgentCapabilities, reason: String| AgentProbe {
+            agent: agent.clone(),
+            version,
+            ready: false,
+            capabilities,
+            reason: Some(reason),
+        };
 
     // For claude-agent-acp, verify Node >= 24 (Node 24 LTS recommended; Node 25+ warns and proceeds).
     if patch.kind == AgentKind::ClaudeAgentAcp
         && let Err(e) = probe_claude_node_binary(&patch.program)
     {
-        return AgentProbe {
-            agent,
-            version: None,
-            ready: false,
-            capabilities: AgentCapabilities::default(),
-            reason: Some(e.to_string()),
-        };
+        return fail(None, AgentCapabilities::default(), e.to_string());
     }
 
-    let mut lane = match tokio::time::timeout(timeout, Lane::connect(patch.clone(), cwd)).await {
+    let (patch, light) = if patch.kind == AgentKind::ClaudeAgentAcp {
+        (patch.for_one_shot().patch, true)
+    } else {
+        (patch.clone(), false)
+    };
+    let mode = patch.one_shot_mode();
+
+    let mut lane = match tokio::time::timeout(budget.start, Lane::connect(patch, cwd)).await {
         Ok(Ok(l)) => l,
-        Ok(Err(e)) => {
-            return AgentProbe {
-                agent,
-                version: None,
-                ready: false,
-                capabilities: AgentCapabilities::default(),
-                reason: Some(e.to_string()),
-            };
-        }
+        Ok(Err(e)) => return fail(None, AgentCapabilities::default(), e.to_string()),
         Err(_) => {
-            return AgentProbe {
-                agent,
-                version: None,
-                ready: false,
-                capabilities: AgentCapabilities::default(),
-                reason: Some(format!("initialize timed out after {}s", timeout.as_secs())),
-            };
+            return fail(
+                None,
+                AgentCapabilities::default(),
+                format!("initialize timed out after {}s", budget.start.as_secs()),
+            );
         }
     };
 
@@ -111,15 +162,18 @@ pub async fn probe_acp_agent(
         mcp_servers: vec![],
         persona: None,
     };
-    if let Err(e) = lane.new_session(&spec).await {
+    let setup = async {
+        lane.new_session(&spec).await?;
+        // Light roles run in the strict mode; a probe that skipped it would pass on a mode they can't get.
+        if light {
+            lane.apply_mode_spec(&mode).await?;
+        }
+        Ok::<(), crate::acp::AcpError>(())
+    }
+    .await;
+    if let Err(e) = setup {
         lane.shutdown().await;
-        return AgentProbe {
-            agent,
-            version,
-            ready: false,
-            capabilities,
-            reason: Some(format!("session/new failed: {e}")),
-        };
+        return fail(version, capabilities, format!("session/new failed: {e}"));
     }
 
     let out = lane
@@ -128,19 +182,13 @@ pub async fn probe_acp_agent(
                 agent_client_protocol::v1::schema::TextContent::new("Reply with OK."),
             )],
             PermissionPolicy::Reject,
-            timeout,
+            budget.turn,
         )
         .await;
     lane.shutdown().await;
 
     if let Some(err) = out.error {
-        return AgentProbe {
-            agent,
-            version,
-            ready: false,
-            capabilities,
-            reason: Some(format!("probe turn failed: {err}")),
-        };
+        return fail(version, capabilities, format!("probe turn failed: {err}"));
     }
 
     AgentProbe {

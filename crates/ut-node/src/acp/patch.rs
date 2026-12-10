@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 use ut_protocol::api::types::AgentCapabilities;
 
 use super::AgentCommand;
+use super::provider_env::{ProviderEnv, ProviderEnvSource};
 
 /// Minimum supported Node.js major version for `claude-agent-acp` (24 LTS recommended; >= 24 allowed).
 pub const REQUIRED_CLAUDE_NODE_MAJOR: u32 = 24;
@@ -165,6 +166,9 @@ pub struct AgentPatch {
     pub extra_env_keys: Vec<String>,
     pub set_env: Vec<(String, String)>,
     pub tool_policy: ToolPolicy,
+    /// The agent's own provider login, read at each spawn (`claude-agent-acp` only; see
+    /// [`super::provider_env`]). `None` for every other agent.
+    pub provider_env: Option<ProviderEnvSource>,
 }
 
 impl AgentPatch {
@@ -197,6 +201,7 @@ impl AgentPatch {
             extra_env_keys: vec![],
             set_env: vec![],
             tool_policy: ToolPolicy::Full,
+            provider_env: None,
         }
     }
 
@@ -210,6 +215,7 @@ impl AgentPatch {
             extra_env_keys: vec!["CLAUDE_CONFIG_DIR".into()],
             set_env: vec![],
             tool_policy: ToolPolicy::Full,
+            provider_env: None,
         }
     }
 
@@ -222,6 +228,7 @@ impl AgentPatch {
             extra_env_keys: vec![],
             set_env: vec![],
             tool_policy: ToolPolicy::Full,
+            provider_env: None,
         }
     }
 
@@ -233,6 +240,7 @@ impl AgentPatch {
             extra_env_keys: vec![],
             set_env: vec![],
             tool_policy: ToolPolicy::Full,
+            provider_env: None,
         }
     }
 
@@ -287,13 +295,34 @@ impl AgentPatch {
         }
     }
 
+    /// Give `claude-agent-acp` its provider login from `source` (no-op for other agents: the
+    /// login is never handed to agy, pi or a generic agent).
+    pub fn with_provider_env(mut self, source: Option<ProviderEnvSource>) -> Self {
+        if self.kind == AgentKind::ClaudeAgentAcp {
+            self.provider_env = source;
+        }
+        self
+    }
+
     pub fn command(&self, cwd: &Path) -> AgentCommand {
+        let provider_env = match (&self.provider_env, self.kind) {
+            (Some(src), AgentKind::ClaudeAgentAcp) => match src.load() {
+                Ok(env) => env,
+                Err(e) => {
+                    // Names the file and line only (ProviderEnvError never carries a value).
+                    tracing::warn!(error = %e, "claude-agent-acp provider env not loaded; starting without it");
+                    ProviderEnv::default()
+                }
+            },
+            _ => ProviderEnv::default(),
+        };
         AgentCommand {
             program: self.program.clone(),
             args: self.args.clone(),
             cwd: cwd.to_path_buf(),
             extra_env_keys: self.extra_env_keys.clone(),
             set_env: self.set_env.clone(),
+            provider_env,
         }
     }
 

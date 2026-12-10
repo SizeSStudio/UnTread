@@ -9,6 +9,10 @@
 //! `--relay` is the pairing link's `relay=`: a relay base URL (each connect dials
 //! `/v1/peer/<derive_hub_id(hub-key)>/<new random channel>`) or the hub's loopback `/v1/api`.
 //! - `ut-node mcp-bridge serve|connect --socket <path>`
+//!
+//! `probe` and `run` take `--claude-env-file <path>` (a 0600 `KEY=VALUE` file) or `--no-claude-env`:
+//! where `claude-agent-acp` gets its provider login (`acp::provider_env`). Default: the `env` block of
+//! the user's Claude settings.
 
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -19,6 +23,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use tokio::sync::{oneshot, watch};
 use ut_node::acp::patch::AgentPatch;
+use ut_node::acp::provider_env::ProviderEnvSource;
 use ut_node::daemon::{
     DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES, DEFAULT_RUN_COMMAND_TIMEOUT, NodeConfig, NodeRuntime,
 };
@@ -104,6 +109,7 @@ fn main() {
                  Usage:\n  \
                  ut-node version\n  \
                  ut-node probe [--agy <bin>] [--node <bin>] [--claude-acp <entry>] [--headless]\n  \
+                 \x20     [--claude-env-file <0600 file> | --no-claude-env]  (also for run)\n  \
                  ut-node pair --relay <url> --hub-key <b64> (--invite-file <path> | --invite-stdin) --name <name> --identity <path>\n  \
                  ut-node run --relay <url> --hub-key <b64> --device-id <id> --identity <path> [--expect-hub <id>]\n  \
                  ut-node mcp-bridge serve|connect --socket <path>",
@@ -196,9 +202,19 @@ fn build_node_config(opts: &HashMap<String, String>) -> NodeConfig {
             .cloned()
             .or_else(|| std::env::var("UT_NODE").ok())
             .unwrap_or_else(|| "node".into());
+        // Its own provider login: an explicit env file, else the user's Claude settings `env` block
+        // (D22 light roles run with `settingSources: []` and would not read it themselves).
+        let provider_env = if opts.contains_key("no-claude-env") {
+            None
+        } else if let Some(file) = opts.get("claude-env-file") {
+            Some(ProviderEnvSource::EnvFile(PathBuf::from(file)))
+        } else {
+            ProviderEnvSource::default_claude_settings()
+        };
         agents.insert(
             AgentId("claude-agent-acp".into()),
-            AgentPatch::claude_agent_acp(node_bin, &PathBuf::from(entry)),
+            AgentPatch::claude_agent_acp(node_bin, &PathBuf::from(entry))
+                .with_provider_env(provider_env),
         );
     }
     if let Some(pi_acp_bin) = opts.get("pi-acp") {
@@ -218,6 +234,7 @@ fn build_node_config(opts: &HashMap<String, String>) -> NodeConfig {
         run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
         run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
         probe_on_connect: opts.get("no-probe-on-connect").is_none(),
+        probe: ut_node::probes::ProbeOptions::default(),
     }
 }
 
