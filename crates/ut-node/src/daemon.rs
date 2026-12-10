@@ -1234,6 +1234,16 @@ impl RuntimeInner {
         starting: &StartingHandle,
         required_rules_seq: u64,
     ) -> CommandOutcome {
+        // Timing (info, no content): splits a slow first reply into session start vs the model.
+        let received = Instant::now();
+        tracing::info!(
+            lane = %start.fence.lane.0,
+            run = %start.fence.run.0,
+            attempt = start.fence.attempt,
+            agent = %start.agent.agent.0,
+            resume = start.resume.is_some(),
+            "timing: start_session received"
+        );
         if starting.is_aborted() {
             return CommandOutcome::Rejected {
                 reason: starting.abort_reason().into(),
@@ -1371,6 +1381,8 @@ impl RuntimeInner {
             persona: Some(persona),
         };
 
+        let prep_ms = received.elapsed().as_millis() as u64;
+        let connect_at = Instant::now();
         let Some(connect_res) = starting
             .run_cancellable(Lane::connect(effective_patch.clone(), &cwd))
             .await
@@ -1396,6 +1408,14 @@ impl RuntimeInner {
                 };
             }
         };
+        tracing::info!(
+            lane = %start.fence.lane.0,
+            run = %start.fence.run.0,
+            prep_ms,
+            spawn_init_ms = connect_at.elapsed().as_millis() as u64,
+            ms = received.elapsed().as_millis() as u64,
+            "timing: agent process up"
+        );
         starting
             .child_pid
             .store(lane.pid().unwrap_or(0), Ordering::SeqCst);
@@ -1410,6 +1430,8 @@ impl RuntimeInner {
             };
         }
 
+        let session_at = Instant::now();
+        let mut how = "new";
         let mut resumed = false;
         let resume_target = start.resume.clone().or_else(|| {
             self.session_refs
@@ -1424,7 +1446,10 @@ impl RuntimeInner {
                     .run_cancellable(lane.resume_session(sid, &spec))
                     .await
                 {
-                    Some(Ok(_)) => resumed = true,
+                    Some(Ok(_)) => {
+                        resumed = true;
+                        how = "resume";
+                    }
                     Some(Err(_)) => {}
                     None => {
                         lane.shutdown().await;
@@ -1443,7 +1468,10 @@ impl RuntimeInner {
                     .run_cancellable(lane.load_session(sid, &spec))
                     .await
                 {
-                    Some(Ok(_)) => resumed = true,
+                    Some(Ok(_)) => {
+                        resumed = true;
+                        how = "load";
+                    }
                     Some(Err(_)) => {}
                     None => {
                         lane.shutdown().await;
@@ -1485,6 +1513,8 @@ impl RuntimeInner {
             }
         }
 
+        let session_ms = session_at.elapsed().as_millis() as u64;
+        let mode_at = Instant::now();
         // Apply session mode: for enforced Claude ReadOnly, mode-switch failure is fatal.
         match starting
             .run_cancellable(lane.apply_session_mode(start.mode))
@@ -1528,6 +1558,16 @@ impl RuntimeInner {
                 reason: starting.abort_reason().into(),
             };
         }
+
+        tracing::info!(
+            lane = %start.fence.lane.0,
+            run = %start.fence.run.0,
+            how,
+            session_ms,
+            mode_model_ms = mode_at.elapsed().as_millis() as u64,
+            ms = received.elapsed().as_millis() as u64,
+            "timing: session ready"
+        );
 
         let initial_policy = match start.mode {
             SessionMode::Widest => PermissionPolicy::AutoAllowAlways,
@@ -1660,11 +1700,11 @@ impl RuntimeInner {
 
         self.spawn_turn_on_lane(
             ml.clone(),
-            start.fence.lane.clone(),
             start.fence,
             start.input.text,
             None,
             redactor,
+            received,
         );
         if starting.is_aborted() {
             ml.signal_cancel();
@@ -1679,6 +1719,7 @@ impl RuntimeInner {
         interject: bool,
         bridge: Option<ut_protocol::node::BridgeGrant>,
     ) -> CommandOutcome {
+        let received = Instant::now();
         if self.draining.load(Ordering::SeqCst) {
             return CommandOutcome::Rejected {
                 reason: "node is draining".into(),
@@ -1744,6 +1785,12 @@ impl RuntimeInner {
             };
         }
 
+        tracing::info!(
+            lane = %fence.lane.0,
+            run = %fence.run.0,
+            attempt = fence.attempt,
+            "timing: prompt received (session reused)"
+        );
         let mut redactor = Redactor::new();
         let pending_token = bridge.map(|g| {
             redactor.add_secret(g.token.0.clone());
@@ -1752,14 +1799,7 @@ impl RuntimeInner {
         *ml.fence.lock().unwrap_or_else(|p| p.into_inner()) = fence.clone();
         ml.turn_seq.fetch_add(1, Ordering::SeqCst);
 
-        self.spawn_turn_on_lane(
-            ml,
-            fence.lane.clone(),
-            fence,
-            input.text,
-            pending_token,
-            redactor,
-        );
+        self.spawn_turn_on_lane(ml, fence, input.text, pending_token, redactor, received);
         CommandOutcome::Ok
     }
 
@@ -2083,12 +2123,13 @@ impl RuntimeInner {
     fn spawn_turn_on_lane(
         self: &Arc<Self>,
         ml: Arc<ManagedLane>,
-        lane_id: LaneId,
         fence: Fence,
         prompt_text: String,
         pending_bridge_token: Option<SecretToken>,
         redactor: Redactor,
+        received: Instant,
     ) {
+        let lane_id = fence.lane.clone();
         let Some(base_patch) = self.config.agents.get(&ml.agent_id).cloned() else {
             ml.turn_running.store(false, Ordering::SeqCst);
             return;
@@ -2131,8 +2172,24 @@ impl RuntimeInner {
             let me_fwd = me.clone();
             let fence_fwd = fence.clone();
             let seq_fwd = ml.event_seq.clone();
+            // Set right before the prompt goes to the agent; the first output is timed from it.
+            let prompt_at = Arc::new(StdMutex::new(Instant::now()));
+            let prompt_at_fwd = prompt_at.clone();
             let fwd_task = tokio::spawn(async move {
+                let mut first = true;
                 while let Some(ev) = ev_rx.recv().await {
+                    if first && let Some(kind) = output_kind(&ev) {
+                        first = false;
+                        let sent = *prompt_at_fwd.lock().unwrap_or_else(|p| p.into_inner());
+                        tracing::info!(
+                            lane = %fence_fwd.lane.0,
+                            run = %fence_fwd.run.0,
+                            kind,
+                            model_ms = sent.elapsed().as_millis() as u64,
+                            ms = received.elapsed().as_millis() as u64,
+                            "timing: first agent update"
+                        );
+                    }
                     let seq = seq_fwd.fetch_add(1, Ordering::SeqCst);
                     me_fwd.emit_event(AgentEventFrame {
                         fence: fence_fwd.clone(),
@@ -2161,6 +2218,13 @@ impl RuntimeInner {
                 let ml_hook = ml.clone();
                 let lane_id_hook = lane_id.clone();
                 let fence_hook = fence.clone();
+                *prompt_at.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+                tracing::info!(
+                    lane = %lane_id.0,
+                    run = %fence.run.0,
+                    ms = received.elapsed().as_millis() as u64,
+                    "timing: prompt sent"
+                );
                 Some(
                     supervisor
                         .run_turn_controlled(
@@ -2397,6 +2461,15 @@ impl RuntimeInner {
                 }
             }
             ml.turn_running.store(false, Ordering::SeqCst);
+            let prompt_sent = *prompt_at.lock().unwrap_or_else(|p| p.into_inner());
+            tracing::info!(
+                lane = %lane_id.0,
+                run = %fence.run.0,
+                stop = ?stop_reason,
+                turn_ms = prompt_sent.elapsed().as_millis() as u64,
+                ms = received.elapsed().as_millis() as u64,
+                "timing: turn ended"
+            );
 
             let seq = ml.event_seq.fetch_add(1, Ordering::SeqCst);
             me.emit_event(AgentEventFrame {
@@ -3484,6 +3557,17 @@ fn order_events_per_fence_by_seq(events: &mut [AgentEventFrame]) {
         for (&slot, ev) in indices.iter().zip(group) {
             events[slot] = ev;
         }
+    }
+}
+
+/// The agent's own output (what the owner waits for), by kind, for the timing log.
+fn output_kind(ev: &AgentEvent) -> Option<&'static str> {
+    match ev {
+        AgentEvent::MessageChunk { .. } | AgentEvent::MessageDone { .. } => Some("message"),
+        AgentEvent::ThoughtChunk { .. } => Some("thought"),
+        AgentEvent::ToolCall { .. } => Some("tool"),
+        AgentEvent::Plan { .. } => Some("plan"),
+        _ => None,
     }
 }
 

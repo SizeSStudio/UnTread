@@ -14,6 +14,7 @@
     - F5：agy 把工具叫成 `untread.x` 时失败。
   - D25 记下：agy 用用户自己的 profile，`lark-cli --as user` 不拦。
   - 另外，影子模式 dry-run 因 BSD `sed` 不认 `\s` 误起成 live，和 TS 主同连飞书约 1–2 s（已告知用户），之后每次起前校验 `mode`。
+- **「整体反应有点慢」（12-10，Mac 真 agy 1.5.25 单独跑 + 线上库只读）**：线上暖会话首个输出 5.5–5.7 s，冷会话 13.1–13.6 s；主排队 4 ms。agy 起进程+`initialize` 52–64 ms，`session/new` 1.82–2.08 s（`session/load` 1.76 s）；挂一个 MCP 时 `session/new` 后立刻发的首轮首个 token 3.9–16.9 s（n=9，中位 5.7 s），先空 12–20 s 再发 3.0–4.5 s（n=7），不挂 MCP 3.5–4.2 s，暖会话 3.0–4.8 s：冷会话多出 ~2 s 会话 + agy 的 MCP 预热 0–13 s，其余是模型。线上第 4 轮（发件箱「已发出」）在前一轮结束 1 ms 后起，主按 15 s 前的心跳当会话还忙，新开会话（attempt 3→4）；已改为 `TurnEnded` 当场标空闲（#392），发件箱进度改只记一笔不起 run（#391）。`fake-acp` 下 `session_ms` 152 ms 几乎全是 `drain_idle` 的 150 ms 静默窗。
 
 - **Antigravity 复盘（12-09）**：12-07～12-09 的 agy 用法盘点后改了 12：D24 切换时 KB 接受停摆（§9.3 第 8 步写清存档和 `untread-kb` 只读）；§4.3 agy 规则落点按实际加载位置（作者机器无 `~/.gemini/GEMINI.md`），`untread` MCP 只加不改；P2 补验 agy 自带编排、浏览器、技能在 ACP 下是否可用；回归样例补三类；决定清单切换前拷进对应项目；§10 加借鉴候选。完整报告只在本机。
 - **[v0.30 · `refactor/rust-v030` · 2026-12-08]**：两轮评审 + 逐题拍板后，`12-rust-migration.md` 按 §0 的 D1–D16 从头重写（替代 #332），Fable 终审已过（D18–D20）。
