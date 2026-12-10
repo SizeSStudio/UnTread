@@ -2722,3 +2722,158 @@ async fn one_shot_goes_out_as_one_shot_and_waits_for_its_result() {
         .unwrap_err();
     assert!(matches!(err, OneShotError::NoNode(_)), "{err:?}");
 }
+
+/// Commands up to and including the next `StartSession`, each recorded with `answer` the way a node's
+/// dedup cache keeps them: `(id, start)`.
+async fn start_recording(
+    node: &mut FakeNode,
+    seen: &mut HashMap<String, CommandOutcome>,
+) -> (String, StartSession) {
+    loop {
+        let c = node.command().await;
+        let is_start = matches!(c.cmd, NodeCmd::StartSession(_));
+        if !is_start {
+            seen.insert(c.id.clone(), CommandOutcome::Ok);
+        }
+        if let NodeCmd::StartSession(s) = c.cmd {
+            return (c.id, *s);
+        }
+    }
+}
+
+/// Live test 12-10 F1 (reproduced): the node process outlived a hub restart, and its dedup cache
+/// answers a repeated command id with the old answer. The new hub numbered its commands from `c1`
+/// again, so its first `StartSession` came back `Ok` without the node running it; two heartbeats
+/// later the run was carried over as `node_dropped_run`. The fake node here keeps that cache.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_hub_never_reuses_a_command_id_the_node_answered() {
+    let mut r = rig_with(NodeOptions {
+        ack_ms: 10_000,
+        ..fast()
+    })
+    .await;
+    let mut answered: HashMap<String, CommandOutcome> = HashMap::new();
+    let mut node = connect(&r.hub, None);
+    r.lanes.post(user("m1", "first")).await.unwrap();
+    let (id, s) = start_recording(&mut node, &mut answered).await;
+    node.send(NodeFrame::Result(CommandResult {
+        id: id.clone(),
+        outcome: CommandOutcome::Ok,
+    }))
+    .await;
+    answered.insert(id, CommandOutcome::Ok);
+    node.event(&s.fence, 1, turn_end_ev()).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE status = 'done'",
+        1,
+    )
+    .await;
+    let epoch = s.fence.epoch;
+
+    // Same node process, new hub on the same database.
+    drop(node);
+    r.restart();
+    let mut node = connect_as(&r.hub, "dev_mac", vec![probe("agy", false)], epoch, vec![]);
+    r.lanes.post(user("m2", "second")).await.unwrap();
+    let (id, s2) = start_recording(&mut node, &mut answered).await;
+    assert_eq!(s2.input.text, "second");
+    let cached = answered.get(&id).cloned();
+    // As the node does: a known id gets its cached answer and nothing runs; a new one starts a session.
+    node.send(NodeFrame::Result(CommandResult {
+        id: id.clone(),
+        outcome: cached.clone().unwrap_or(CommandOutcome::Ok),
+    }))
+    .await;
+    let listed = if cached.is_some() {
+        vec![]
+    } else {
+        vec![session(&s2.fence, true)]
+    };
+    for _ in 0..4 {
+        node.beat(listed.clone()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        cached.is_none(),
+        "the restarted hub sent `{id}`, an id the node already answered for the old hub"
+    );
+    let dropped: i64 = val(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE stop_reason = 'node_dropped_run'".into(),
+    )
+    .await;
+    assert_eq!(dropped, 0, "the new turn was carried over");
+}
+
+/// Resends keep their order, whatever the boot tag.
+#[test]
+fn command_ids_carry_their_sequence() {
+    assert_eq!(cmd_seq("c7.abc1234"), 7);
+    assert_eq!(cmd_seq("c12.abc1234"), 12);
+    assert_eq!(cmd_seq("x"), u64::MAX);
+}
+
+/// Live test 12-10 F2 (reproduced): `main` runs on agy ran shell commands and read the agent's own
+/// profile with its native tools, yet stayed `native_tools_open = 0`: only light (one-shot) roles were
+/// marked. Every run on an agent that can't close its tools is marked, new session or reused one.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_runs_on_an_agent_that_cannot_close_its_tools_are_marked() {
+    let r = rig_with(fast()).await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let (id, s) = node.start().await;
+    assert_eq!(s.agent.agent.0, "agy");
+    assert_eq!(s.role, RoleName::Main);
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE native_tools_open = 1",
+        1,
+    )
+    .await;
+    let run = s.fence.run.0.clone();
+    let view = r
+        .store
+        .read(move |c| crate::api::views::run(c, &run).map_err(StoreError::from))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(view.native_tools_unrestricted);
+
+    // The next turn on the same lane (reused session or a new one) is marked as well.
+    node.send(NodeFrame::Result(CommandResult {
+        id,
+        outcome: CommandOutcome::Ok,
+    }))
+    .await;
+    node.event(&s.fence, 1, turn_end_ev()).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE status = 'done'",
+        1,
+    )
+    .await;
+    node.beat(vec![session(&s.fence, false)]).await;
+    r.lanes.post(user("m2", "again")).await.unwrap();
+    loop {
+        let c = node.command().await;
+        if matches!(c.cmd, NodeCmd::Prompt { .. } | NodeCmd::StartSession(_)) {
+            break;
+        }
+    }
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE native_tools_open = 1",
+        2,
+    )
+    .await;
+
+    // Claude closes its tools for light calls; its sessions are not marked as "no switch".
+    assert!(!crate::config::roles::run_native_tools_open(&AgentId(
+        "claude-agent-acp".into()
+    )));
+    assert!(crate::config::roles::run_native_tools_open(&AgentId(
+        "pi".into()
+    )));
+}

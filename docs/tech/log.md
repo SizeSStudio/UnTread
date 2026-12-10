@@ -62,6 +62,7 @@
   - **现状**：现在在跑的 TS 主是 green VPS 上的 `ut-hub.service`（Mac 上的 local-hub 12-07 起已停）；P3 真机期间临时停过，测完已拉起。S1 切换同时把主搬到 Rust（12 §9.3）。
   - **S1 hub-boot（12-10，`crates/ut-hub/src/boot/` + 真二进制 e2e `tests/hub_boot_e2e.rs`）**：空 `UT_HOME` 起 `ut-hub` 到 `hub up` 575–632 ms（n=6，门槛 15 s）；`secrets.env` 0644 → 拒绝启动、不建库；带本地假飞书：私聊 ack 0.7–4.4 ms、落主对话 `kind=user`（`payload.data.message_row`）；强制断线后重连 < 1 ms（nonce 0），断线窗口补拉 54–57 ms 落库、起点 = 断线前 slack；发件箱卡点前 0 条外发，点后 ack 0.7–2.8 ms、53–56 ms 经 bot 发出并 `sent`；`RUST_LOG=debug` 下 stdout/stderr、`run/status.json`、`ut status` 无密钥值、租户令牌、WS ticket；3 轮 × 3 条全过。CardKit 流式需节点，库级测：更新间隔 ≥ `min_interval`、终稿取 `run_items`、计入副作用。
   - **S1 hub-boot 第二轮（12-10，rebase 到 `17021b0`）**：`hub up` 577–793 ms（n=6）；SIGTERM 后 1.5–2.1 ms 退出 0、飞书收到 close 帧、`run/status.json` 已删、`ut status` 立刻「not running」；他人私聊/群消息（含 owner 在群里）只进分拣、主对话 inputs 不变；非本人点卡被拒、0 外发；本人点卡 ack 2.2–2.4 ms、54–55 ms 发出；断线补拉 54–56 ms；`ut.db`(-wal/-shm) 0600、`UT_HOME` 0700、非终端日志无 ANSI；WS 突发 8 个 1 s 卡点 + 12 条消息每条 ack < 1.4 s（串行约 9.8 s）、同会话保序；`hub_boot_e2e` 与 `s1_wiring_e2e` 各 3 轮全过（2.4–2.6 s / 27.4–30.0 s）；工作区测试 783 过 0 败。
+  - **飞书真机第一轮 F1/F2 修复（12-10）**：F1 首轮被判 `node_dropped_run` 的真因是节点进程跨主重启存活，按命令 id 去重的缓存还在，新主命令号又从 `c1` 起，`StartSession` 拿到旧命令的 `Ok`、会话根本没起（不是「先应答后注册」）；改为主的命令 id 带每次启动的标签 `c<n>.<tag>`，节点去重键改为 id + 命令体 SHA-256。F2 `native_tools_open` 原先只标轻活角色，改为凡关不掉原生工具的 agent（非 Claude 适配器）的 run 一律标，含 `main` 会话。回归测试 3 条，改前各自失败。
 
 ### 历史 TS 基线断点（`main`，2026-12-08 起冻结）
 

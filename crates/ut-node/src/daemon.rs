@@ -114,6 +114,26 @@ impl NodeConfig {
     }
 }
 
+/// Dedup key for hub commands: the id and a hash of the command body. A resend is the same id with
+/// the same body; the same id with another body is a new command. A hub that restarts numbers its
+/// ids again, and a node that outlived it used to answer the new command from its cache without
+/// running it (live test 12-10 F1: the first turn was "accepted", never started, then dropped).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CommandKey {
+    id: String,
+    body: [u8; 32],
+}
+
+impl CommandKey {
+    fn of(cmd: &NodeCommand) -> Self {
+        let json = serde_json::to_vec(&cmd.cmd).unwrap_or_default();
+        Self {
+            id: cmd.id.clone(),
+            body: Sha256::digest(&json).into(),
+        }
+    }
+}
+
 struct ManagedLane {
     lane: Arc<TokioMutex<Option<Lane>>>,
     handle: Arc<StdRwLock<LaneHandle>>,
@@ -380,8 +400,9 @@ struct RuntimeInner {
     rules_done_rx: watch::Receiver<u64>,
     rules_sync_tx: mpsc::UnboundedSender<RulesSyncJob>,
     session_refs: Arc<StdMutex<HashMap<LaneId, String>>>,
-    seen_commands: Arc<StdMutex<HashMap<String, CommandOutcome>>>,
-    in_flight_commands: Arc<StdMutex<HashSet<String>>>,
+    /// Answers by [`CommandKey`]: a resend gets the same answer, never runs twice.
+    seen_commands: Arc<StdMutex<HashMap<CommandKey, CommandOutcome>>>,
+    in_flight_commands: Arc<StdMutex<HashSet<CommandKey>>>,
     watched_projects: Arc<StdMutex<HashMap<String, Option<String>>>>,
     draining: Arc<AtomicBool>,
     pending_mcp: Arc<StdMutex<HashMap<String, PendingMcp>>>,
@@ -674,12 +695,12 @@ impl RuntimeInner {
             .clear();
     }
 
-    fn cache_command_outcome(&self, cmd_id: &str, outcome: &CommandOutcome) {
+    fn cache_command_outcome(&self, key: CommandKey, outcome: &CommandOutcome) {
         let mut seen = self.seen_commands.lock().unwrap_or_else(|p| p.into_inner());
         if seen.len() > 1024 {
             seen.clear();
         }
-        seen.insert(cmd_id.to_string(), outcome.clone());
+        seen.insert(key, outcome.clone());
     }
 
     /// Clean up every managed lane, in-flight `StartSession`, and `RunCommand` belonging to
@@ -894,9 +915,10 @@ impl RuntimeInner {
 
     /// Execute a command directly (used by unit tests).
     async fn execute_command(self: &Arc<Self>, cmd: NodeCommand) -> CommandResult {
+        let key = CommandKey::of(&cmd);
         {
             let seen = self.seen_commands.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(cached) = seen.get(&cmd.id) {
+            if let Some(cached) = seen.get(&key) {
                 return CommandResult {
                     id: cmd.id,
                     outcome: cached.clone(),
@@ -909,7 +931,7 @@ impl RuntimeInner {
             let prepared = self.prepare_command_inline(cmd.cmd);
             self.dispatch_prepared_async(prepared).await
         };
-        self.cache_command_outcome(&cmd.id, &outcome);
+        self.cache_command_outcome(key, &outcome);
         CommandResult {
             id: cmd.id,
             outcome,
@@ -923,9 +945,10 @@ impl RuntimeInner {
     ///   via [`Self::prepare_command_inline`] BEFORE spawning async work.
     /// - Long-running work runs on spawned tasks so heartbeats & MCP never stall.
     fn handle_incoming_command(self: &Arc<Self>, cmd: NodeCommand) {
+        let key = CommandKey::of(&cmd);
         {
             let seen = self.seen_commands.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(cached) = seen.get(&cmd.id) {
+            if let Some(cached) = seen.get(&key) {
                 let _ = self.out_tx.send(NodeFrame::Result(CommandResult {
                     id: cmd.id,
                     outcome: cached.clone(),
@@ -934,7 +957,7 @@ impl RuntimeInner {
             }
         }
         if let Some(outcome) = self.try_dispatch_inline(&cmd.cmd) {
-            self.cache_command_outcome(&cmd.id, &outcome);
+            self.cache_command_outcome(key, &outcome);
             let _ = self.out_tx.send(NodeFrame::Result(CommandResult {
                 id: cmd.id,
                 outcome,
@@ -946,22 +969,21 @@ impl RuntimeInner {
                 .in_flight_commands
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            if !inflight.insert(cmd.id.clone()) {
+            if !inflight.insert(key.clone()) {
                 return;
             }
         }
         let prepared = self.prepare_command_inline(cmd.cmd);
         let me = self.clone();
         tokio::spawn(async move {
-            let cmd_id = cmd.id.clone();
             let outcome = me.dispatch_prepared_async(prepared).await;
-            me.cache_command_outcome(&cmd_id, &outcome);
+            me.cache_command_outcome(key.clone(), &outcome);
             me.in_flight_commands
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .remove(&cmd_id);
+                .remove(&key);
             let _ = me.out_tx.send(NodeFrame::Result(CommandResult {
-                id: cmd_id,
+                id: cmd.id,
                 outcome,
             }));
         });
@@ -3640,6 +3662,84 @@ mod tests {
         );
 
         rt.out_rx = Some(out_rx);
+        rt.shutdown_all().await;
+    }
+
+    /// Live test 12-10 F1 (reproduced): this node outlived a hub restart and the new hub reused an id
+    /// the old one had sent. The cache answered the new `StartSession` with the old command's `Ok`,
+    /// nothing started, and the hub dropped the run two heartbeats later. A resend (same id, same
+    /// body) still gets the cached answer; another command under that id runs.
+    #[tokio::test]
+    async fn a_reused_command_id_with_another_body_runs_instead_of_replaying() {
+        use ut_protocol::api::types::RoleName;
+        use ut_protocol::node::{BridgeGrant, Injection, TurnInput, WorkdirSpec};
+
+        let tmp = TempDir::new().unwrap();
+        let mut rt = test_runtime(&tmp);
+        let fence = Fence {
+            lane: LaneId("console:main".into()),
+            run: RunId("r-old".into()),
+            attempt: 1,
+            epoch: None,
+        };
+        let old = NodeCommand {
+            id: "c1".into(),
+            cmd: NodeCmd::Cancel {
+                fence: fence.clone(),
+            },
+        };
+        assert_eq!(
+            rt.handle_command(old.clone()).await.outcome,
+            CommandOutcome::Ok
+        );
+        // A resend of the same command: answered from the cache.
+        assert_eq!(rt.handle_command(old).await.outcome, CommandOutcome::Ok);
+
+        // The restarted hub's first command, same id. Not connected here, so a real start is refused.
+        let start = NodeCommand {
+            id: "c1".into(),
+            cmd: NodeCmd::StartSession(Box::new(StartSession {
+                fence: Fence {
+                    run: RunId("r-new".into()),
+                    ..fence
+                },
+                role: RoleName::Main,
+                agent: AgentSpec {
+                    agent: AgentId("agy".into()),
+                    model: None,
+                },
+                mode: SessionMode::Widest,
+                workdir: WorkdirSpec {
+                    path: None,
+                    remote: None,
+                    branch: None,
+                    worktree: false,
+                },
+                resume: None,
+                injection: Injection {
+                    system: "test".into(),
+                    resume_context: None,
+                    progress: None,
+                },
+                bridge: BridgeGrant {
+                    token: SecretToken("ut1.test.fake".into()),
+                    expires_at: 9_999_999_999_000,
+                },
+                input: TurnInput {
+                    text: "hello".into(),
+                    attachments: vec![],
+                    inputs: vec![],
+                },
+                headless: false,
+            })),
+        };
+        let res = rt.handle_command(start).await;
+        assert_eq!(res.id, "c1");
+        assert!(
+            matches!(res.outcome, CommandOutcome::Rejected { .. }),
+            "the new command must run, not replay the old answer: {:?}",
+            res.outcome
+        );
         rt.shutdown_all().await;
     }
 }

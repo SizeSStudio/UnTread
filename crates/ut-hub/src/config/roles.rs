@@ -62,9 +62,19 @@ pub fn closes_native_tools(agent: &AgentId) -> bool {
     agent.0.starts_with("claude")
 }
 
-/// D22: a light (one-shot) role bound to an agent that can't close its native tools.
+/// D22: a light (one-shot) role bound to an agent that can't close its native tools. This is the
+/// roles-table mark (「此角色原生工具未关」); a run's own mark is [`run_native_tools_open`].
 pub fn native_tools_open(role: RoleName, agent: &AgentId) -> bool {
     role_mode(role) == RoleMode::OneShot && !closes_native_tools(agent)
+}
+
+/// D22: `runs.native_tools_open` for a run on `agent`, whatever its role. An agent that can't close
+/// its native tools has them on in every mode, sessions included (live test 12-10 F2: agy `main` runs
+/// ran shell commands and read its profile while unmarked, because only one-shot roles were marked).
+/// Claude sessions also run with tools (D21 widest mode), but there UT keeps them on by choice and
+/// closes them for light calls; the mark is for "UT has no switch".
+pub fn run_native_tools_open(agent: &AgentId) -> bool {
+    !closes_native_tools(agent)
 }
 
 /// Roles that read `self/` and so may only run under the hub account (12 §3.1).

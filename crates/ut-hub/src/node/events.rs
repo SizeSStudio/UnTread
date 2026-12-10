@@ -1024,12 +1024,7 @@ async fn stop_stale(
             return;
         }
     }
-    let id = format!(
-        "c{}",
-        hub.inner
-            .next_cmd
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    );
+    let id = hub.next_cmd_id();
     tracing::info!(run = %fence.run, node = %device, ?why, "telling the node to stop a stale run");
     let _ = out
         .send(HubToNode::Command(ut_protocol::node::NodeCommand {
