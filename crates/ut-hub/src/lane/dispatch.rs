@@ -286,6 +286,63 @@ fn lane_row(tx: &WriteTx<'_>, lane: &str) -> Result<Lookup, LaneError> {
     })))
 }
 
+/// A lane the node link may open a session for ahead of its first run (warming, `NodeCmd::WarmSession`):
+/// its info and the agent a run claimed now would get (the same rule as [`tick_lane`]).
+#[derive(Debug, Clone)]
+pub struct WarmTarget {
+    pub info: LaneInfo,
+    pub agent: AgentSpec,
+}
+
+/// `Some` only when nothing waits on `lane`: no active run and no queued input that could start one now.
+/// A queued input means a run is about to be claimed and opens its own session as before (warming must
+/// never stand in a real turn's way). Read in the caller's write transaction, so a claim can't race it.
+pub fn warm_target(
+    tx: &WriteTx<'_>,
+    now: TsMs,
+    roles: &RoleTable,
+    lane: &str,
+) -> Result<Option<WarmTarget>, LaneError> {
+    let Lookup::Found(row) = lane_row(tx, lane)? else {
+        return Ok(None);
+    };
+    let active: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE lane = ?1 AND status IN ('starting', 'running'))",
+        )?
+        .query_row([lane], |r| r.get(0))?;
+    if active {
+        return Ok(None);
+    }
+    if pending(tx, lane)?
+        .iter()
+        .any(|p| !p.payload.passive && p.eligible(now))
+    {
+        return Ok(None);
+    }
+    let agent = lane_agent(&row, roles);
+    Ok(Some(WarmTarget {
+        info: row.info,
+        agent,
+    }))
+}
+
+/// Lane override, else the role's binding (first candidate for `other_than_producer`).
+fn lane_agent(row: &LaneRow, roles: &RoleTable) -> AgentSpec {
+    let resolved = roles.resolve(row.info.role);
+    row.agent_override.clone().unwrap_or_else(|| AgentSpec {
+        agent: match &resolved.agent {
+            AgentChoice::Fixed(a) => a.clone(),
+            AgentChoice::OtherThanProducer(o) => o
+                .other_than_producer
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "agy".into()),
+        },
+        model: resolved.model.clone(),
+    })
+}
+
 fn pending(tx: &WriteTx<'_>, lane: &str) -> Result<Vec<Pending>, LaneError> {
     let mut stmt = tx.prepare_cached(
         "SELECT id, kind, origin_kind, origin_label, device_id, payload_json, interject_applied,
@@ -449,18 +506,7 @@ fn tick_lane(
         return Ok(None);
     }
 
-    let resolved = roles.resolve(row.info.role);
-    let agent = row.agent_override.clone().unwrap_or_else(|| AgentSpec {
-        agent: match &resolved.agent {
-            AgentChoice::Fixed(a) => a.clone(),
-            AgentChoice::OtherThanProducer(o) => o
-                .other_than_producer
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "agy".into()),
-        },
-        model: resolved.model.clone(),
-    });
+    let agent = lane_agent(&row, roles);
     let attempt = current_attempt(tx, lane)?;
     // The run's origin is its first trigger's: passive notes (`system`) ride along, they never set it.
     let origin = batch

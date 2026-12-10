@@ -3786,6 +3786,10 @@
           "default": false,
           "description": "停在等待点上（看一眼、问我）。",
           "type": "boolean"
+        },
+        "warm": {
+          "description": "预热的会话（[`NodeCmd::WarmSession`]）：开好了、还没有 run 绑上来。第一轮 `Prompt` 绑上后清掉。",
+          "type": "boolean"
         }
       },
       "required": [
@@ -3872,6 +3876,20 @@
           "properties": {
             "cmd": {
               "const": "start_session",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/StartSession",
+          "description": "预热（只做加法）：照 `StartSession` 开好 session，但不发第一条、不出事件；回 `Ok` = 开好了。\n`fence.run` 是占位（`warm:<attempt>`，不是 run），`input` 为空，`bridge` 是只能列工具、不能调用的预热令牌。\n第一轮 `Prompt`（`interject = false`，带新 run 的令牌）把真 run 绑上：节点换令牌，先补发\n`SessionStarted`，再照常跑这一轮。不认识它的旧节点回 `Unsupported`，主不再发。",
+          "properties": {
+            "cmd": {
+              "const": "warm_session",
               "type": "string"
             }
           },
@@ -4547,6 +4565,13 @@
             "integer",
             "null"
           ]
+        },
+        "warm_sessions": {
+          "default": 0,
+          "description": "预热好、还没接活的会话数（主 lane 重启后先开好的那个）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [

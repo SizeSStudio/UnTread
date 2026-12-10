@@ -877,6 +877,8 @@ pub fn project_status(
 pub struct NodeLive {
     pub online: bool,
     pub running_sessions: u32,
+    /// Opened ahead of a run and idle (warm main lane).
+    pub warm_sessions: u32,
     pub last_heartbeat: Option<TsMs>,
 }
 
@@ -1077,6 +1079,7 @@ fn node_row(r: &Row<'_>, live: &dyn Fn(&DeviceId) -> NodeLive) -> rusqlite::Resu
         seat_rank: r.get::<_, Option<i64>>(7)?.map(|v| v as u32),
         agents: json(r.get(9)?).unwrap_or_default(),
         running_sessions: l.running_sessions,
+        warm_sessions: l.warm_sessions,
         max_parallel: r.get::<_, Option<i64>>(8)?.map(|v| v as u32),
         last_heartbeat: l.last_heartbeat,
         device_id: id,

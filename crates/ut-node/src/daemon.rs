@@ -159,6 +159,11 @@ struct ManagedLane {
     #[cfg(unix)]
     bridge: Arc<StdMutex<Option<HubMcpBridge>>>,
     progress: Arc<StdMutex<Option<ProgressRecord>>>,
+    /// Opened by `WarmSession`: no run bound yet. The first `Prompt` binds its run and clears it.
+    warm: Arc<AtomicBool>,
+    /// `SessionStarted` of a warm session, held back until a run is bound: a warm session has no run
+    /// on the hub, so an event under its placeholder fence would be dropped as stale (and stop it).
+    pending_started: Arc<StdMutex<Option<(String, bool)>>>,
 }
 
 impl ManagedLane {
@@ -372,6 +377,8 @@ enum PreparedDispatch {
         start: Box<StartSession>,
         starting: StartingHandle,
         required_rules_seq: u64,
+        /// `WarmSession`: open the session, run no turn.
+        warm: bool,
     },
     Release {
         lane: LaneId,
@@ -387,6 +394,12 @@ enum PreparedDispatch {
         done_rx: oneshot::Receiver<CommandOutcome>,
     },
     Other(NodeCmd),
+}
+
+/// Which of the two session-opening commands `prepare_command_inline` got.
+enum CmdKind {
+    Warm,
+    Other,
 }
 
 struct RuntimeInner {
@@ -718,6 +731,7 @@ impl RuntimeInner {
                 session_ref: ml.current_handle().session_id().to_owned(),
                 busy: ml.turn_running.load(Ordering::SeqCst),
                 waiting: false,
+                warm: ml.warm.load(Ordering::SeqCst),
                 fence,
             });
         }
@@ -966,14 +980,21 @@ impl RuntimeInner {
     /// - `RulesSync`: enqueues sequentially onto the `spawn_blocking` rules worker so a following
     ///   `StartSession` waits for the new rules before reading them.
     fn prepare_command_inline(&self, cmd: NodeCmd) -> PreparedDispatch {
+        let cmd_kind = if matches!(cmd, NodeCmd::WarmSession(_)) {
+            CmdKind::Warm
+        } else {
+            CmdKind::Other
+        };
         match cmd {
-            NodeCmd::StartSession(start) => {
+            NodeCmd::StartSession(start) | NodeCmd::WarmSession(start) => {
+                let warm = matches!(cmd_kind, CmdKind::Warm);
                 let starting = self.register_starting(&start.fence.lane, start.fence.epoch);
                 let required_rules_seq = self.rules_seq.load(Ordering::SeqCst);
                 PreparedDispatch::StartSession {
                     start,
                     starting,
                     required_rules_seq,
+                    warm,
                 }
             }
             NodeCmd::Release { fence } => {
@@ -1089,8 +1110,9 @@ impl RuntimeInner {
                 start,
                 starting,
                 required_rules_seq,
+                warm,
             } => {
-                self.cmd_start_session(*start, starting, required_rules_seq)
+                self.cmd_start_session(*start, starting, required_rules_seq, warm)
                     .await
             }
             PreparedDispatch::Release {
@@ -1275,20 +1297,25 @@ impl RuntimeInner {
         start: StartSession,
         starting: StartingHandle,
         required_rules_seq: u64,
+        warm: bool,
     ) -> CommandOutcome {
         let lane_id = start.fence.lane.clone();
         let outcome = self
-            .cmd_start_session_inner(start, &starting, required_rules_seq)
+            .cmd_start_session_inner(start, &starting, required_rules_seq, warm)
             .await;
         self.clear_starting(&lane_id, starting.id);
         outcome
     }
 
+    /// `StartSession`, or with `warm` a `WarmSession`: the same session (workdir, MCP bridge, rules,
+    /// persona, resume, mode, model) but no first turn and no events; the lane waits idle for the
+    /// `Prompt` that binds a run ([`Self::cmd_prompt`]).
     async fn cmd_start_session_inner(
         self: &Arc<Self>,
         start: StartSession,
         starting: &StartingHandle,
         required_rules_seq: u64,
+        warm: bool,
     ) -> CommandOutcome {
         // Timing (info, no content): splits a slow first reply into session start vs the model.
         let received = Instant::now();
@@ -1298,6 +1325,7 @@ impl RuntimeInner {
             attempt = start.fence.attempt,
             agent = %start.agent.agent.0,
             resume = start.resume.is_some(),
+            warm,
             "timing: start_session received"
         );
         if starting.is_aborted() {
@@ -1619,6 +1647,7 @@ impl RuntimeInner {
             lane = %start.fence.lane.0,
             run = %start.fence.run.0,
             how,
+            warm,
             session_ms,
             mode_model_ms = mode_at.elapsed().as_millis() as u64,
             ms = received.elapsed().as_millis() as u64,
@@ -1676,12 +1705,14 @@ impl RuntimeInner {
             policy: shared_policy.clone(),
             turn_seq: Arc::new(AtomicU64::new(init_turn_seq)),
             event_seq: event_seq.clone(),
-            turn_running: Arc::new(AtomicBool::new(true)),
+            turn_running: Arc::new(AtomicBool::new(!warm)),
             turn_gen: Arc::new(AtomicU64::new(0)),
             active_control: Arc::new(StdMutex::new(None)),
             #[cfg(unix)]
             bridge: Arc::new(StdMutex::new(bridge_opt)),
             progress: Arc::new(StdMutex::new(seeded_progress)),
+            warm: Arc::new(AtomicBool::new(warm)),
+            pending_started: Arc::new(StdMutex::new(warm.then(|| (session_ref.clone(), resumed)))),
         });
 
         let register_err: Option<String> = {
@@ -1697,7 +1728,8 @@ impl RuntimeInner {
                     seat.register_lane(ActiveSeatLane {
                         fence: start.fence.clone(),
                         session_ref: session_ref.clone(),
-                        busy: true,
+                        busy: !warm,
+                        warm,
                         waiting: false,
                         handle: Some(lane_handle),
                         permission_policy: shared_policy,
@@ -1741,6 +1773,15 @@ impl RuntimeInner {
         if let Some(old_ml) = prev {
             old_ml.signal_cancel();
             tokio::spawn(async move { old_ml.shutdown_lane().await });
+        }
+
+        if warm {
+            // Ready and idle: the bridge keeps the list-only warm token until a run's `Prompt`
+            // rotates in that run's token. A Cancel / Revoke that raced the end of startup still wins.
+            if starting.is_aborted() {
+                ml.signal_cancel();
+            }
+            return CommandOutcome::Ok;
         }
 
         let seq = event_seq.fetch_add(1, Ordering::SeqCst);
@@ -1841,10 +1882,15 @@ impl RuntimeInner {
             };
         }
 
+        // The first run on a warm session binds it: the hub learns the session from this run's
+        // `SessionStarted`, exactly as if the run had opened it, and the turn numbering starts where a
+        // `StartSession` would have started it.
+        let was_warm = ml.warm.swap(false, Ordering::SeqCst);
         tracing::info!(
             lane = %fence.lane.0,
             run = %fence.run.0,
             attempt = fence.attempt,
+            warm = was_warm,
             "timing: prompt received (session reused)"
         );
         let mut redactor = Redactor::new();
@@ -1853,7 +1899,27 @@ impl RuntimeInner {
             g.token
         });
         *ml.fence.lock().unwrap_or_else(|p| p.into_inner()) = fence.clone();
-        ml.turn_seq.fetch_add(1, Ordering::SeqCst);
+        if was_warm {
+            let started = ml
+                .pending_started
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
+            if let Some((session_ref, resumed)) = started {
+                let seq = ml.event_seq.fetch_add(1, Ordering::SeqCst);
+                self.emit_event(AgentEventFrame {
+                    fence: fence.clone(),
+                    seq,
+                    ts: now_ms(),
+                    event: AgentEvent::SessionStarted {
+                        session_ref,
+                        resumed,
+                    },
+                });
+            }
+        } else {
+            ml.turn_seq.fetch_add(1, Ordering::SeqCst);
+        }
 
         self.spawn_turn_on_lane(ml, fence, input.text, pending_token, redactor, received);
         CommandOutcome::Ok

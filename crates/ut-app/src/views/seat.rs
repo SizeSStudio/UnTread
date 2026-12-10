@@ -244,8 +244,15 @@ pub(crate) fn seat_view(store: AppStore) -> impl IntoElement {
                                             format!("{} ({ver})", a.agent)
                                         })
                                         .collect();
+                                    // Busy vs warm: a warm session is open and idle, waiting
+                                    // for the first message after a restart.
+                                    let warm = if n.warm_sessions > 0 {
+                                        format!(" · 预热 {}", n.warm_sessions)
+                                    } else {
+                                        String::new()
+                                    };
                                     SharedString::from(format!(
-                                        "会话 {}/{} · {}",
+                                        "会话 {}/{}{warm} · {}",
                                         n.running_sessions,
                                         n.max_parallel
                                             .map(|m| m.to_string())

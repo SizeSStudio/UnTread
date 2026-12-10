@@ -469,6 +469,110 @@ impl TokenAuthority {
         token: &SecretToken,
         now_override_ms: Option<TsMs>,
     ) -> Result<VerifiedRun, TokenError> {
+        let now = now_override_ms.unwrap_or_else(now_ms);
+        let (claims, token_hash) = self.parse_signed(token, now)?;
+        let run_key = claims.run.clone();
+        let (row, run_row, seat_epoch) = self
+            .store
+            .read(move |conn| {
+                let rec = load_token_row(conn, &token_hash)?;
+                let run_row = load_run(conn, &run_key)?;
+                let seat_epoch = load_seat_epoch(conn)?;
+                Ok::<_, TokenError>((rec, run_row, seat_epoch))
+            })
+            .await?;
+        let checked = check_row(row, &claims, now)?;
+        let row = &checked.row;
+
+        // The token lives exactly as long as its run (※ review #7, #8).
+        let run = run_row.ok_or(TokenError::RunNotActive)?;
+        if !run.active() {
+            return Err(TokenError::RunNotActive);
+        }
+        if run.lane != row.lane
+            || run.attempt != row.attempt
+            || run.origin_kind != row.origin_kind
+            || run.epoch != row.epoch
+            || run.node_id.as_ref().is_some_and(|n| *n != row.node_id)
+        {
+            return Err(TokenError::ClaimsMismatch);
+        }
+        if let Some(epoch) = row.epoch
+            && seat_epoch != Some(epoch)
+        {
+            return Err(TokenError::EpochChanged);
+        }
+        Ok(checked.into_verified())
+    }
+
+    /// A warm session's token (`run_id = warm:<attempt>`, `node::warm`), for `tools/list` only: it has no
+    /// run, so [`Self::verify`] refuses it and with it every `tools/call`. It lists while its session
+    /// generation is the lane's current, still open one on `caller` and the seat is still on its epoch.
+    /// Once a run binds the session the token is revoked (`bound`), and the run's own token takes over.
+    pub async fn verify_warm_list(
+        &self,
+        token: &SecretToken,
+        caller: &DeviceId,
+        now_override_ms: Option<TsMs>,
+    ) -> Result<VerifiedRun, TokenError> {
+        let now = now_override_ms.unwrap_or_else(now_ms);
+        let (claims, token_hash) = self.parse_signed(token, now)?;
+        if !claims.run.starts_with(WARM_RUN_PREFIX) {
+            return Err(TokenError::RunNotActive);
+        }
+        let (lane, attempt) = (claims.lane.clone(), claims.attempt);
+        let (row, session, current, seat_epoch) = self
+            .store
+            .read(move |conn| {
+                let rec = load_token_row(conn, &token_hash)?;
+                let session: Option<(String, Option<i64>)> = conn
+                    .query_row(
+                        "SELECT node_id, epoch FROM lane_sessions
+                         WHERE lane = ?1 AND attempt = ?2 AND closed_at IS NULL",
+                        params![lane, attempt],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()
+                    .map_err(StoreError::from)?;
+                let current: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(attempt), 0) FROM lane_sessions WHERE lane = ?1",
+                        params![lane],
+                        |r| r.get(0),
+                    )
+                    .map_err(StoreError::from)?;
+                let seat_epoch = load_seat_epoch(conn)?;
+                Ok::<_, TokenError>((rec, session, current, seat_epoch))
+            })
+            .await?;
+        let checked = check_row(row, &claims, now)?;
+        let row = &checked.row;
+        if row.node_id != caller.0 {
+            return Err(TokenError::ClaimsMismatch);
+        }
+        let Some((node, epoch)) = session else {
+            return Err(TokenError::RunNotActive);
+        };
+        if current != i64::from(row.attempt)
+            || node != row.node_id
+            || epoch.map(|e| e as u64) != row.epoch
+        {
+            return Err(TokenError::RunNotActive);
+        }
+        if let Some(epoch) = row.epoch
+            && seat_epoch != Some(epoch)
+        {
+            return Err(TokenError::EpochChanged);
+        }
+        Ok(checked.into_verified())
+    }
+
+    /// Format, signature and the signed expiry; returns the claims and the token's hash.
+    fn parse_signed(
+        &self,
+        token: &SecretToken,
+        now: TsMs,
+    ) -> Result<(WireClaims, String), TokenError> {
         let trimmed = token.0.trim();
         let mut parts = trimmed.split('.');
         let Some(prefix) = parts.next() else {
@@ -494,120 +598,11 @@ impl TokenAuthority {
         let claims: WireClaims =
             serde_json::from_slice(&payload_bytes).map_err(|_| TokenError::Malformed)?;
 
-        let now = now_override_ms.unwrap_or_else(now_ms);
         let now_secs = u64::try_from(now.max(0) / 1_000).unwrap_or(0);
         if claims.exp <= now_secs {
             return Err(TokenError::Expired);
         }
-
-        let token_hash = sha256_hex(trimmed.as_bytes());
-        let run_key = claims.run.clone();
-        let (row, run_row, seat_epoch) = self
-            .store
-            .read(move |conn| {
-                let rec = conn
-                    .query_row(
-                        "SELECT lane, run_id, origin_kind, venue, self_scope,
-                                epoch, attempt, node_id, issued_at, expires_at,
-                                revoked_at, revoke_reason
-                         FROM bridge_tokens
-                         WHERE token_hash = ?1",
-                        params![token_hash],
-                        |r| {
-                            Ok(DbTokenRow {
-                                lane: r.get(0)?,
-                                run_id: r.get(1)?,
-                                origin_kind: r.get(2)?,
-                                venue: r.get(3)?,
-                                self_scope: r.get(4)?,
-                                epoch: r.get::<_, Option<i64>>(5)?.map(|e| e as u64),
-                                attempt: r.get::<_, i64>(6)? as u32,
-                                node_id: r.get(7)?,
-                                issued_at: r.get(8)?,
-                                expires_at: r.get(9)?,
-                                revoked_at: r.get(10)?,
-                                revoke_reason: r.get(11)?,
-                            })
-                        },
-                    )
-                    .optional()
-                    .map_err(StoreError::from)?;
-                let run_row = load_run(conn, &run_key)?;
-                let seat_epoch: Option<u64> = conn
-                    .query_row("SELECT epoch FROM seat WHERE role = 'main'", [], |r| {
-                        r.get::<_, i64>(0)
-                    })
-                    .optional()
-                    .map_err(StoreError::from)?
-                    .map(|e| e as u64);
-                Ok::<_, TokenError>((rec, run_row, seat_epoch))
-            })
-            .await?;
-
-        let Some(row) = row else {
-            return Err(TokenError::Unknown);
-        };
-        if row.revoked_at.is_some() {
-            return Err(TokenError::Revoked(
-                row.revoke_reason.unwrap_or_else(|| "revoked".to_owned()),
-            ));
-        }
-        if now >= row.expires_at {
-            return Err(TokenError::Expired);
-        }
-
-        // Defense in depth: signed wire claims and persisted DB row must match exactly.
-        if row.lane != claims.lane
-            || row.run_id != claims.run
-            || row.origin_kind != claims.source
-            || row.venue != claims.venue
-            || row.self_scope != claims.self_scope
-            || row.epoch != claims.epoch
-            || row.attempt != claims.attempt
-            || row.node_id != claims.node
-        {
-            return Err(TokenError::ClaimsMismatch);
-        }
-
-        let origin_kind = str_to_origin(&row.origin_kind).ok_or(TokenError::ClaimsMismatch)?;
-        let venue = str_to_venue(&row.venue).ok_or(TokenError::ClaimsMismatch)?;
-        let self_scope = str_to_scope(&row.self_scope).ok_or(TokenError::ClaimsMismatch)?;
-        // Never trust a wider scope than policy allows even if a DB row were hand-edited.
-        if self_scope != policy::self_scope(origin_kind, venue) {
-            return Err(TokenError::ClaimsMismatch);
-        }
-
-        // The token lives exactly as long as its run (※ review #7, #8).
-        let run = run_row.ok_or(TokenError::RunNotActive)?;
-        if !run.active() {
-            return Err(TokenError::RunNotActive);
-        }
-        if run.lane != row.lane
-            || run.attempt != row.attempt
-            || run.origin_kind != row.origin_kind
-            || run.epoch != row.epoch
-            || run.node_id.as_ref().is_some_and(|n| *n != row.node_id)
-        {
-            return Err(TokenError::ClaimsMismatch);
-        }
-        if let Some(epoch) = row.epoch
-            && seat_epoch != Some(epoch)
-        {
-            return Err(TokenError::EpochChanged);
-        }
-
-        Ok(VerifiedRun {
-            lane: LaneId(row.lane),
-            run_id: RunId(row.run_id),
-            origin_kind,
-            venue,
-            self_scope,
-            epoch: row.epoch,
-            attempt: row.attempt,
-            node_id: DeviceId(row.node_id),
-            issued_at: row.issued_at,
-            expires_at: row.expires_at,
-        })
+        Ok((claims, sha256_hex(trimmed.as_bytes())))
     }
 
     /// Revokes all active tokens belonging to `run_id` (e.g. when a run finishes or stops).
@@ -691,6 +686,123 @@ impl TokenAuthority {
             })
             .await
     }
+}
+
+/// `bridge_tokens.run_id` of a warm session's token (`node::warm`); never a real run id (`r_…`).
+pub(crate) const WARM_RUN_PREFIX: &str = "warm:";
+
+/// A `bridge_tokens` row that exists, is not revoked or expired, agrees with the signed claims, and
+/// whose scope is the one policy gives its origin and venue.
+struct CheckedRow {
+    row: DbTokenRow,
+    origin_kind: OriginKind,
+    venue: Venue,
+    self_scope: SelfScope,
+}
+
+impl CheckedRow {
+    fn into_verified(self) -> VerifiedRun {
+        let row = self.row;
+        VerifiedRun {
+            lane: LaneId(row.lane),
+            run_id: RunId(row.run_id),
+            origin_kind: self.origin_kind,
+            venue: self.venue,
+            self_scope: self.self_scope,
+            epoch: row.epoch,
+            attempt: row.attempt,
+            node_id: DeviceId(row.node_id),
+            issued_at: row.issued_at,
+            expires_at: row.expires_at,
+        }
+    }
+}
+
+fn check_row(
+    row: Option<DbTokenRow>,
+    claims: &WireClaims,
+    now: TsMs,
+) -> Result<CheckedRow, TokenError> {
+    let Some(row) = row else {
+        return Err(TokenError::Unknown);
+    };
+    if row.revoked_at.is_some() {
+        return Err(TokenError::Revoked(
+            row.revoke_reason.unwrap_or_else(|| "revoked".to_owned()),
+        ));
+    }
+    if now >= row.expires_at {
+        return Err(TokenError::Expired);
+    }
+
+    // Defense in depth: signed wire claims and persisted DB row must match exactly.
+    if row.lane != claims.lane
+        || row.run_id != claims.run
+        || row.origin_kind != claims.source
+        || row.venue != claims.venue
+        || row.self_scope != claims.self_scope
+        || row.epoch != claims.epoch
+        || row.attempt != claims.attempt
+        || row.node_id != claims.node
+    {
+        return Err(TokenError::ClaimsMismatch);
+    }
+
+    let origin_kind = str_to_origin(&row.origin_kind).ok_or(TokenError::ClaimsMismatch)?;
+    let venue = str_to_venue(&row.venue).ok_or(TokenError::ClaimsMismatch)?;
+    let self_scope = str_to_scope(&row.self_scope).ok_or(TokenError::ClaimsMismatch)?;
+    // Never trust a wider scope than policy allows even if a DB row were hand-edited.
+    if self_scope != policy::self_scope(origin_kind, venue) {
+        return Err(TokenError::ClaimsMismatch);
+    }
+    Ok(CheckedRow {
+        row,
+        origin_kind,
+        venue,
+        self_scope,
+    })
+}
+
+fn load_token_row(
+    conn: &rusqlite::Connection,
+    token_hash: &str,
+) -> Result<Option<DbTokenRow>, TokenError> {
+    conn.query_row(
+        "SELECT lane, run_id, origin_kind, venue, self_scope,
+                epoch, attempt, node_id, issued_at, expires_at,
+                revoked_at, revoke_reason
+         FROM bridge_tokens
+         WHERE token_hash = ?1",
+        params![token_hash],
+        |r| {
+            Ok(DbTokenRow {
+                lane: r.get(0)?,
+                run_id: r.get(1)?,
+                origin_kind: r.get(2)?,
+                venue: r.get(3)?,
+                self_scope: r.get(4)?,
+                epoch: r.get::<_, Option<i64>>(5)?.map(|e| e as u64),
+                attempt: r.get::<_, i64>(6)? as u32,
+                node_id: r.get(7)?,
+                issued_at: r.get(8)?,
+                expires_at: r.get(9)?,
+                revoked_at: r.get(10)?,
+                revoke_reason: r.get(11)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| TokenError::Store(StoreError::from(e)))
+}
+
+fn load_seat_epoch(conn: &rusqlite::Connection) -> Result<Option<u64>, TokenError> {
+    Ok(conn
+        .query_row("SELECT epoch FROM seat WHERE role = 'main'", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .optional()
+        .map_err(StoreError::from)?
+        .map(|e| e as u64))
 }
 
 /// Re-checks, inside the caller's transaction, that `run` is still live: `runs` row

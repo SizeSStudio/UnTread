@@ -17,6 +17,13 @@
 //! | `{"env": "NAME"}` | stream `env:NAME=<value or unset>` (proves what reached the agent's environment) |
 //! | `{"stop": "end_turn"}` | answer the prompt (default `end_turn` if the turn just runs out) |
 //! | `{"mcp": {"method": "tools/list", "params": {...}}}` | start the session's first stdio `mcpServers` entry like a real agent, `initialize`, send the request, stream `mcp:<method>:<result or error JSON>` |
+//! | `{"cached_tools": true}` | stream `cached_tools:<JSON>`: what `list_tools_on_open` listed when the session opened |
+//!
+//! Script-level options: `new_session_delay_ms` / `resume_delay_ms` (a slow `session/new`, or
+//! `session/load|resume`, like agy's ~2 s), `list_tools_on_open` (list the MCP tools while opening the
+//! session, as agy does inside `session/new`), `session_log` (append `<method> <cwd>` of every session
+//! open to this file: counts opens across agent processes), `fail_open_marker` (fail the first
+//! non-probe `session/new` of all processes: the marker file is created then).
 //!
 //! A `session/prompt` that arrives during a turn is a steer: the turn streams `steer:<text>` at its next step.
 //! By default the steer request is answered with `end_turn` at that point. With `"steer_supersedes": true` the
@@ -57,6 +64,8 @@ struct Shared {
     last_persona: String,
     /// `mcpServers` from the latest `session/new` (the `mcp` step talks to the first stdio one).
     mcp_servers: Value,
+    /// `tools/list` answer taken while opening the session (`list_tools_on_open`).
+    cached_tools: Option<String>,
 }
 
 struct Fake {
@@ -170,6 +179,50 @@ impl Fake {
         let _ = self.out.send(v);
     }
 
+    /// `session_log`: one line `<method> <cwd>` per session open, across every agent process a test
+    /// starts (the node's probes open sessions too, in their own cwd).
+    fn log_open(&self, how: &str, params: &Value) {
+        if let Some(path) = self.script.get("session_log").and_then(Value::as_str) {
+            use std::io::Write as _;
+            let cwd = params.get("cwd").and_then(Value::as_str).unwrap_or("");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+            {
+                let _ = writeln!(f, "{how} {cwd}");
+            }
+        }
+    }
+
+    async fn open_delay(&self) {
+        if let Some(ms) = self.script.get("resume_delay_ms").and_then(Value::as_u64) {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
+    }
+
+    /// `list_tools_on_open`: like agy, list the MCP tools while the session opens, before answering.
+    async fn list_tools_on_open(&self, params: &Value) {
+        if self
+            .script
+            .get("list_tools_on_open")
+            .and_then(Value::as_bool)
+            != Some(true)
+        {
+            return;
+        }
+        let Some(servers) = params.get("mcpServers").cloned() else {
+            return;
+        };
+        let listed = match mcp_roundtrip(&servers, "tools/list", json!({})).await {
+            Ok(v) => v.to_string(),
+            Err(e) => json!({ "fake_error": e }).to_string(),
+        };
+        let mut sh = self.shared.lock().await;
+        sh.mcp_servers = servers;
+        sh.cached_tools = Some(listed);
+    }
+
     fn session_state(&self, id: &str, shared: &Shared) -> Value {
         json!({
             "sessionId": id,
@@ -224,6 +277,22 @@ impl Fake {
                 }),
             )),
             "session/new" => {
+                self.log_open("new", &params);
+                let probe = params
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.contains("probe-cwd"));
+                if let Some(marker) = self.script.get("fail_open_marker").and_then(Value::as_str)
+                    && !probe
+                    && std::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(marker)
+                        .is_ok()
+                {
+                    self.send(fail(&id, -32603, "fake: session/new failed", None));
+                    return;
+                }
                 if let Some(ms) = self
                     .script
                     .get("new_session_delay_ms")
@@ -231,6 +300,7 @@ impl Fake {
                 {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                 }
+                self.list_tools_on_open(&params).await;
                 let mut sh = self.shared.lock().await;
                 sh.history.clear();
                 let cc_opts = params.pointer("/_meta/claudeCode/options");
@@ -277,6 +347,9 @@ impl Fake {
                     "availableCommands": [{ "name": "compact", "description": "Compact the conversation now" }] })));
             }
             "session/load" => {
+                self.log_open("load", &params);
+                self.open_delay().await;
+                self.list_tools_on_open(&params).await;
                 let sh = self.shared.lock().await;
                 for (user, agent) in &sh.history {
                     self.send(chunk(&session, "user_message_chunk", user));
@@ -286,6 +359,9 @@ impl Fake {
                 self.send(reply(&id, state));
             }
             "session/resume" => {
+                self.log_open("resume", &params);
+                self.open_delay().await;
+                self.list_tools_on_open(&params).await;
                 let sh = self.shared.lock().await;
                 let state = self.session_state(&session, &sh);
                 self.send(reply(&id, state));
@@ -394,6 +470,11 @@ impl Fake {
                 self.send(chunk(&session, "agent_message_chunk", t));
             } else if let Some(t) = step.get("thought").and_then(Value::as_str) {
                 self.send(chunk(&session, "agent_thought_chunk", t));
+            } else if step.get("cached_tools").is_some() {
+                let listed = self.shared.lock().await.cached_tools.clone();
+                let t = format!("cached_tools:{}", listed.unwrap_or_else(|| "null".into()));
+                said.push_str(&t);
+                self.send(chunk(&session, "agent_message_chunk", &t));
             } else if let Some(req) = step.get("mcp") {
                 let servers = self.shared.lock().await.mcp_servers.clone();
                 let method = req

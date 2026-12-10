@@ -855,8 +855,20 @@ async fn rig() -> Rig {
     rig_with(NodeOptions::default()).await
 }
 
-/// `opts` with test timings (fast tick, 400 ms takeover) unless the test set them.
+/// `opts` with test timings (fast tick, 400 ms takeover) unless the test set them. Warming the main lane
+/// is off: these fake nodes script every command they expect ([`rig_warm`] turns it on).
 async fn rig_with(mut opts: NodeOptions) -> Rig {
+    opts.warm_main_lane = false;
+    rig_inner(opts).await
+}
+
+/// [`rig_with`] with the main lane warmed after a grant (`NodeCmd::WarmSession`).
+async fn rig_warm(mut opts: NodeOptions) -> Rig {
+    opts.warm_main_lane = true;
+    rig_inner(opts).await
+}
+
+async fn rig_inner(mut opts: NodeOptions) -> Rig {
     let dir = TempDir::new().unwrap();
     let store = open(&dir);
     Lanes::new(store.clone())
@@ -1147,6 +1159,7 @@ async fn node_gets_seat_runs_turns_and_reconnects_across_epochs() {
             session_ref: "sess-1".into(),
             busy: false,
             waiting: false,
+            warm: false,
         }],
     }))
     .await;
@@ -1315,6 +1328,7 @@ fn session(fence: &Fence, busy: bool) -> LiveSession {
         session_ref: "sess".into(),
         busy,
         waiting: false,
+        warm: false,
     }
 }
 
@@ -3174,4 +3188,284 @@ async fn a_holder_whose_probe_turns_unready_still_gets_seat_runs() {
     assert_eq!(row.holder.as_deref(), Some("dev_mac"));
     assert_eq!(row.epoch, grant.epoch as i64);
     assert_eq!(row.phase, "active");
+}
+
+// ------------------------------------------------------------------ warming the main lane (#392 follow-up)
+
+impl FakeNode {
+    /// Next `WarmSession` (skipping other commands): `(command id, start)`.
+    async fn warm_cmd(&mut self) -> (String, StartSession) {
+        loop {
+            let c = self.command().await;
+            if let NodeCmd::WarmSession(s) = c.cmd {
+                return (c.id, *s);
+            }
+        }
+    }
+
+    async fn answer(&self, id: &str, outcome: CommandOutcome) {
+        self.send(NodeFrame::Result(CommandResult {
+            id: id.to_owned(),
+            outcome,
+        }))
+        .await;
+    }
+}
+
+fn warm_session(fence: &Fence) -> LiveSession {
+    LiveSession {
+        fence: fence.clone(),
+        session_ref: "sess-warm".into(),
+        busy: false,
+        waiting: false,
+        warm: true,
+    }
+}
+
+async fn eventually_live(hub: &NodeHub, f: impl Fn(&NodeLive) -> bool) {
+    let dev = DeviceId("dev_mac".into());
+    for _ in 0..100 {
+        if f(&crate::api::NodeEntry::live(hub, &dev)) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("node live state never matched");
+}
+
+/// After the grant the hub opens the main lane's session without a run, built like a run's own; the first
+/// message then binds that session with a `Prompt` (no `StartSession` on the turn path) and the warm
+/// token is retired. A reconnecting node without the session is warmed again.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_main_lane_is_warmed_after_a_grant_and_the_first_run_reuses_it() {
+    let r = rig_warm(fast()).await;
+    let mut node = connect(&r.hub, None);
+    let grant = node.granted().await;
+    let (id, warm) = node.warm_cmd().await;
+    assert_eq!(warm.fence.lane, LaneId(MAIN_LANE.into()));
+    assert!(warm.fence.run.0.starts_with("warm:"), "{:?}", warm.fence);
+    assert_eq!(warm.fence.attempt, 1);
+    assert_eq!(warm.fence.epoch, Some(grant.epoch));
+    assert!(warm.input.text.is_empty() && warm.input.inputs.is_empty());
+    assert_eq!(warm.mode, SessionMode::Widest);
+    assert_eq!(warm.role, RoleName::Main);
+    assert!(warm.injection.system.contains(MAIN_LANE));
+    assert_eq!(
+        one::<i64>(
+            &r.store,
+            "SELECT COUNT(*) FROM bridge_tokens WHERE run_id = 'warm:1' AND origin_kind = 'owner'
+             AND revoked_at IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        one::<i64>(
+            &r.store,
+            "SELECT COUNT(*) FROM lane_sessions WHERE lane = 'console:main' AND closed_at IS NULL"
+        ),
+        1
+    );
+    node.answer(&id, CommandOutcome::Ok).await;
+    eventually_live(&r.hub, |l| l.warm_sessions == 1 && l.running_sessions == 0).await;
+
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let cmd = node.command().await;
+    let NodeCmd::Prompt {
+        fence,
+        input,
+        interject,
+        bridge,
+    } = cmd.cmd
+    else {
+        panic!(
+            "expected the warm session reused with Prompt, got {:?}",
+            cmd.cmd
+        );
+    };
+    assert!(!interject && bridge.is_some());
+    assert_eq!(input.text, "hello");
+    assert_eq!(fence.attempt, warm.fence.attempt);
+    assert!(fence.run.0.starts_with("r_"), "{fence:?}");
+    assert_eq!(
+        one::<String>(
+            &r.store,
+            "SELECT revoke_reason FROM bridge_tokens WHERE run_id = 'warm:1'"
+        ),
+        "bound"
+    );
+    assert_eq!(
+        one::<i64>(
+            &r.store,
+            "SELECT COUNT(*) FROM lane_sessions WHERE lane = 'console:main'"
+        ),
+        1,
+        "one session generation: the warm one"
+    );
+    // The node binds the run and reports the session under the run's fence, as a fresh start would.
+    node.event(
+        &fence,
+        1,
+        AgentEvent::SessionStarted {
+            session_ref: "sess-warm".into(),
+            resumed: false,
+        },
+    )
+    .await;
+    wait_for(
+        &r.store,
+        "SELECT COALESCE(session_ref, '') FROM lane_sessions WHERE lane = 'console:main' AND attempt = 1",
+        "sess-warm".to_owned(),
+    )
+    .await;
+    node.event(
+        &fence,
+        2,
+        AgentEvent::TurnEnded {
+            stop_reason: StopReason::EndTurn,
+            snapshot: None,
+            head: None,
+            changed_during_review: vec![],
+        },
+    )
+    .await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE status = 'done'",
+        1,
+    )
+    .await;
+    // Once per link and epoch: no second warm while the session lives.
+    let again = node.commands_within(400).await;
+    assert!(
+        !again.iter().any(|c| matches!(c, NodeCmd::WarmSession(_))),
+        "{again:?}"
+    );
+
+    // A node that comes back without its sessions (restart) is warmed again, next generation.
+    drop(node);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut node = connect(&r.hub, Some(grant.epoch));
+    let (_, warm2) = node.warm_cmd().await;
+    assert_eq!(warm2.fence.attempt, 2);
+    assert_eq!(
+        warm2.resume.as_deref(),
+        Some("sess-warm"),
+        "a warm session resumes the lane's last session like a run would"
+    );
+}
+
+/// A node that still lists an idle session for the lane (only the hub restarted) is not warmed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_still_has_the_lanes_session_is_not_warmed() {
+    let r = rig_warm(fast()).await;
+    let fence = Fence {
+        lane: LaneId(MAIN_LANE.into()),
+        run: RunId("r_old".into()),
+        attempt: 0,
+        epoch: Some(1),
+    };
+    let mut node = connect_as(
+        &r.hub,
+        "dev_mac",
+        vec![probe("agy", false)],
+        None,
+        vec![session(&fence, false)],
+    );
+    node.granted().await;
+    let cmds = node.commands_within(600).await;
+    assert!(
+        !cmds.iter().any(|c| matches!(c, NodeCmd::WarmSession(_))),
+        "{cmds:?}"
+    );
+}
+
+/// The first message racing an unfinished warm waits for it and binds it: exactly one session.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_racing_the_warm_gets_the_warm_session_and_only_one() {
+    let r = rig_warm(NodeOptions {
+        ack_ms: 5_000,
+        ..fast()
+    })
+    .await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    let (id, warm) = node.warm_cmd().await;
+    // The message lands while the node is still opening the warm session.
+    r.lanes.post(user("m1", "quick")).await.unwrap();
+    let early = node.commands_within(500).await;
+    assert!(
+        early.is_empty(),
+        "the run waits for the warm instead of starting its own: {early:?}"
+    );
+    node.answer(&id, CommandOutcome::Ok).await;
+    let cmd = node.command().await;
+    let NodeCmd::Prompt { fence, .. } = cmd.cmd else {
+        panic!("expected Prompt on the warm session, got {:?}", cmd.cmd);
+    };
+    assert_eq!(fence.attempt, warm.fence.attempt);
+    assert_eq!(
+        one::<i64>(
+            &r.store,
+            "SELECT COUNT(*) FROM lane_sessions WHERE lane = 'console:main'"
+        ),
+        1
+    );
+    // Heartbeats listing the bound session (busy) keep it one.
+    node.beat(vec![LiveSession {
+        busy: true,
+        warm: false,
+        ..warm_session(&fence)
+    }])
+    .await;
+    let more = node.commands_within(300).await;
+    assert!(
+        !more
+            .iter()
+            .any(|c| matches!(c, NodeCmd::StartSession(_) | NodeCmd::WarmSession(_))),
+        "{more:?}"
+    );
+}
+
+/// A warm that fails (or that an old node doesn't know) changes nothing for the first run: it starts
+/// its own session as before, on the next generation.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_or_unsupported_warm_falls_back_to_a_normal_start() {
+    for outcome in [
+        CommandOutcome::Failed {
+            class: ErrorClass::Other,
+            message: "agent did not start".into(),
+        },
+        CommandOutcome::Unsupported { reason: None },
+    ] {
+        let r = rig_warm(fast()).await;
+        let mut node = connect(&r.hub, None);
+        node.granted().await;
+        let (id, warm) = node.warm_cmd().await;
+        node.answer(&id, outcome.clone()).await;
+        wait_for(
+            &r.store,
+            "SELECT revoked_at IS NOT NULL FROM bridge_tokens WHERE run_id LIKE 'warm:%'",
+            true,
+        )
+        .await;
+        eventually_live(&r.hub, |l| l.warm_sessions == 0).await;
+        r.lanes.post(user("m1", "hello")).await.unwrap();
+        let (_, start) = node.start().await;
+        assert_eq!(start.input.text, "hello", "{outcome:?}");
+        assert_eq!(start.fence.attempt, warm.fence.attempt + 1, "{outcome:?}");
+    }
+}
+
+/// A warm the node never answers holds the first run no longer than the command deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unanswered_warm_does_not_hold_the_first_run() {
+    let r = rig_warm(fast()).await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    let (_, warm) = node.warm_cmd().await;
+    r.lanes.post(user("m1", "hello")).await.unwrap();
+    let at = std::time::Instant::now();
+    let (_, start) = node.start().await;
+    assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
+    assert_eq!(start.fence.attempt, warm.fence.attempt + 1);
 }

@@ -58,7 +58,8 @@ use crate::store::{Store, StoreError, WriteTx};
 
 pub use dispatch::{
     Action, Dispatcher, DispatcherOptions, InterjectRequest, LaneInfo, RunLauncher, RunStart,
-    StartInput, TickOutcome, active_runs, recover_runs, sweep_orphans, tick,
+    StartInput, TickOutcome, WarmTarget, active_runs, recover_runs, sweep_orphans, tick,
+    warm_target,
 };
 pub use inbox::{
     abandon_run_in_tx, interrupted_waiting, post_in_tx, resume_interrupted_in_tx, resume_run_in_tx,
@@ -66,7 +67,7 @@ pub use inbox::{
 };
 pub use runs::{
     Accept, RunEnd, StaleWhy, accept_event, check_fence, close_session, end_run, finish_run,
-    interject_result, note_side_effect, open_session, set_session_ref,
+    interject_result, note_side_effect, open_session, open_warm_session, set_session_ref,
 };
 
 /// The owner's main conversation (`console:main`, schema.md `lanes.id`).

@@ -119,7 +119,12 @@ fn print_live(home: &UtHome) {
         s.nodes
             .iter()
             .map(|n| {
-                if n.online {
+                if n.online && n.warm_sessions > 0 {
+                    format!(
+                        "{} online ({} busy, {} warm)",
+                        n.name, n.running_sessions, n.warm_sessions
+                    )
+                } else if n.online {
                     format!("{} online ({} sessions)", n.name, n.running_sessions)
                 } else {
                     format!("{} offline", n.name)

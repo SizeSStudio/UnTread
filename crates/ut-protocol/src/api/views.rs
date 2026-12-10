@@ -806,6 +806,9 @@ pub struct NodeView {
     pub agents: Vec<AgentProbe>,
     #[serde(default)]
     pub running_sessions: u32,
+    /// 预热好、还没接活的会话数（主 lane 重启后先开好的那个）。
+    #[serde(default)]
+    pub warm_sessions: u32,
     /// 我给这台设的同时数；空 = 不限。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_parallel: Option<u32>,
