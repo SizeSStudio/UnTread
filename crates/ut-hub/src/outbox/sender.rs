@@ -30,6 +30,7 @@ use crate::lane::InputKind;
 use crate::outbox::transport::{AuthState, OutboundMessage, SendError, Transport};
 use crate::outbox::{
     Outbox, OutboxError, channel_idem_key, content_hash, lane_event, parse_tag, status_text, tag,
+    wakes_agent,
 };
 use crate::store::{WriteTx, now_ms};
 
@@ -192,6 +193,7 @@ impl Sender {
                         InputKind::Outbox,
                         status_text(OutboxStatus::Unknown, target),
                         json!({ "outbox_id": id, "status": "unknown", "target": target, "reason": "restart_mid_send" }),
+                        wakes_agent(OutboxStatus::Unknown, None),
                     )?;
                 }
                 Ok::<_, OutboxError>(rows.len())
@@ -337,6 +339,7 @@ impl Sender {
                         InputKind::Outbox,
                         status_text(OutboxStatus::Expired, target),
                         json!({ "outbox_id": id, "status": "expired", "target": target }),
+                        wakes_agent(OutboxStatus::Expired, None),
                     )?;
                 }
                 Ok::<_, OutboxError>(rows.len())
@@ -636,6 +639,7 @@ fn record_in_tx(
             InputKind::Outbox,
             status_text(status, &c.target_display),
             data,
+            wakes_agent(status, None),
         )?;
     }
     Ok(())

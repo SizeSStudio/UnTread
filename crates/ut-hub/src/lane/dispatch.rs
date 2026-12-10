@@ -13,7 +13,9 @@
 //! - **Only the owner interjects.** An input is offered to a running turn only if it is `kind = user`
 //!   *and* `origin = owner` ([`InputKind::interjects`](super::InputKind::interjects)).
 //! - **Origin doesn't mix.** A batch only takes inputs with the first input's origin kind, so the run's
-//!   origin (and `self/` scope) is the origin of everything in it (12 §3.2).
+//!   origin (and `self/` scope) is the origin of everything in it (12 §3.2). The one exception is passive
+//!   notes (hub-authored `system` status lines such as "sent"): they never start a run and ride along with
+//!   the next one whatever its origin.
 //! - **Pre-start failures settle.** The claim (run row + inputs → `processing`) commits in one
 //!   transaction; a launcher that cannot go on ends the run through [`end_run`](super::end_run), and a
 //!   restart recovers runs no node still holds ([`recover_runs`]): only a run that never got a node event
@@ -204,7 +206,8 @@ pub fn tick(
     let lanes: Vec<String> = tx
         .prepare_cached(
             "SELECT DISTINCT lane FROM inputs
-             WHERE status = 'received' AND (not_before IS NULL OR not_before <= ?1)",
+             WHERE status = 'received' AND (not_before IS NULL OR not_before <= ?1)
+               AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.passive') END IS NOT 1",
         )?
         .query_map([now], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
@@ -216,7 +219,8 @@ pub fn tick(
     }
     out.next_wake = tx
         .prepare_cached(
-            "SELECT MIN(not_before) FROM inputs WHERE status = 'received' AND not_before > ?1",
+            "SELECT MIN(not_before) FROM inputs WHERE status = 'received' AND not_before > ?1
+               AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.passive') END IS NOT 1",
         )?
         .query_row([now], |r| r.get(0))?;
     Ok(out)
@@ -394,6 +398,7 @@ fn tick_lane(
             .filter(|p| {
                 p.id < barrier
                     && p.eligible(now)
+                    && !p.payload.passive
                     && p.kind.interjects(p.origin.kind)
                     && p.interject_applied.is_none()
             })
@@ -457,7 +462,13 @@ fn tick_lane(
         model: resolved.model.clone(),
     });
     let attempt = current_attempt(tx, lane)?;
-    let origin = batch[0].origin.clone();
+    // The run's origin is its first trigger's: passive notes (`system`) ride along, they never set it.
+    let origin = batch
+        .iter()
+        .find(|p| !p.payload.passive)
+        .unwrap_or(&batch[0])
+        .origin
+        .clone();
     let venue = row.info.venue();
     let run = RunId(ids::new_run_id());
     tx.prepare_cached(
@@ -500,30 +511,46 @@ fn tick_lane(
 
 /// Picks the next run's inputs from a lane's queue (ordered by id).
 ///
-/// - An exclusive input at the head (nothing earlier still queued, deferred ones included) runs alone.
-/// - Otherwise: eligible inputs before the first exclusive one, in order, sharing the first one's origin
+/// Only non-passive inputs ("triggers") decide whether a run starts and with which origin:
+/// - An exclusive trigger at the head (no earlier trigger still queued, deferred ones included) runs alone.
+/// - Otherwise: eligible triggers before the first exclusive one, in order, sharing the first one's origin
 ///   kind; deferred (`not_before` in the future) ones are skipped, not waited for.
+///
+/// Passive notes ([`InputPayload::passive`](super::InputPayload::passive), hub-authored `system` records)
+/// never start a run; eligible ones before the barrier ride along with a non-exclusive batch, in id order,
+/// in whatever room `MAX_BATCH` leaves.
 fn choose_batch(queue: &[Pending], barrier: i64, now: TsMs) -> Vec<&Pending> {
-    let Some(first) = queue.iter().find(|p| p.eligible(now)) else {
+    let triggers: Vec<&Pending> = queue.iter().filter(|p| !p.payload.passive).collect();
+    let Some(first) = triggers.iter().copied().find(|p| p.eligible(now)) else {
         return Vec::new();
     };
     if first.id > barrier {
         return Vec::new();
     }
     if first.payload.exclusive {
-        // `first.id == barrier`; anything before it is deferred and must finish first.
-        return if queue[0].id == first.id {
+        // `first.id == barrier`; any trigger before it is deferred and must finish first.
+        return if triggers[0].id == first.id {
             vec![first]
         } else {
             Vec::new()
         };
     }
-    queue
+    let mut batch: Vec<&Pending> = triggers
         .iter()
+        .copied()
         .filter(|p| p.id < barrier && p.eligible(now))
         .take_while(|p| p.origin.kind == first.origin.kind)
         .take(MAX_BATCH)
-        .collect()
+        .collect();
+    let room = MAX_BATCH - batch.len();
+    batch.extend(
+        queue
+            .iter()
+            .filter(|p| p.payload.passive && p.id < barrier && p.eligible(now))
+            .take(room),
+    );
+    batch.sort_by_key(|p| p.id);
+    batch
 }
 
 /// Runs that are active right now. The dispatcher takes this set once at start, before its first claim,

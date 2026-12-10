@@ -38,7 +38,8 @@ const THREAD_COLS: &str =
     "l.id, l.kind, l.domain, l.title, l.project_id, l.role, l.agent_override_json,
     l.pinned, l.archived, l.created_at, l.last_item_at, l.task_id, l.workdir_json,
     (SELECT id FROM runs r WHERE r.lane = l.id AND r.status IN ('starting', 'running')),
-    (SELECT COUNT(*) FROM inputs i WHERE i.lane = l.id AND i.status = 'received'),
+    (SELECT COUNT(*) FROM inputs i WHERE i.lane = l.id AND i.status = 'received'
+                                        AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json, '$.passive') END IS NOT 1),
     (SELECT COUNT(*) FROM approvals a WHERE a.origin_lane = l.id AND a.status = 'pending'
                                            AND a.kind IN ('glance', 'ask')),
     (SELECT COUNT(*) FROM inputs i WHERE i.lane = l.id AND i.status = 'interrupted')";

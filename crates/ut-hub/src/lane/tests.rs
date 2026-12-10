@@ -819,6 +819,110 @@ fn user_kind_from_non_owner_is_refused_and_never_interjects() {
     );
 }
 
+fn note(lane: &str, id: &str) -> LaneEvent {
+    let mut e = ev(lane, id, OriginKind::System, InputKind::Outbox);
+    e.payload.passive = true;
+    e
+}
+
+/// A passive note (routine outbox status) never starts a run or interjects; the next run of any origin
+/// takes it along, in id order, and the thread does not count it as queued.
+#[test]
+fn passive_notes_ride_along_and_never_start_a_run() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    ensure(&store, general("th_a"));
+    post(&store, note("th_a", "n1"));
+    post(&store, note("th_a", "n2"));
+    let now = crate::store::now_ms();
+    assert!(
+        tick_at(&store, now).actions.is_empty(),
+        "notes alone start nothing"
+    );
+    let queued: i64 = store
+        .read_blocking(|c| {
+            Ok::<_, LaneError>(c.query_row(
+                &format!(
+                    "SELECT {} FROM lanes l WHERE l.id = 'th_a'",
+                    "(SELECT COUNT(*) FROM inputs i WHERE i.lane = l.id AND i.status = 'received'
+                                        AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json, '$.passive') END IS NOT 1)"
+                ),
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(queued, 0);
+
+    post(&store, user("th_a", "u1"));
+    post(&store, note("th_a", "n3"));
+    let run = starts(&tick_at(&store, now)).remove(0);
+    assert_eq!(texts(&run), ["msg n1", "msg n2", "msg u1", "msg n3"]);
+    assert_eq!(run.origin.kind, OriginKind::Owner, "the trigger's origin");
+    accept(&store, &run.fence(), 1);
+
+    // Never offered into a running turn.
+    let late = post(&store, note("th_a", "n4"));
+    assert!(tick_at(&store, now).actions.is_empty());
+    finish(&store, &run, RunStatus::Done);
+    assert_eq!(input_status(&store, &run.inputs[0].id), "done");
+    assert!(tick_at(&store, now).actions.is_empty());
+    assert_eq!(input_status(&store, &late.input), "received");
+
+    // A job run takes it too.
+    post(&store, ev("th_a", "job", OriginKind::Job, InputKind::Timer));
+    let job = starts(&tick_at(&store, now)).remove(0);
+    assert_eq!(texts(&job), ["msg n4", "msg job"]);
+    assert_eq!(job.origin.kind, OriginKind::Job);
+}
+
+/// Notes do not hold an exclusive input back (it "waits for every earlier input") and do not join it.
+#[test]
+fn passive_notes_do_not_block_or_join_an_exclusive_input() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    ensure(&store, general("th_a"));
+    post(&store, note("th_a", "n1"));
+    let mut x = user("th_a", "x");
+    x.payload.exclusive = true;
+    post(&store, x);
+    let now = crate::store::now_ms();
+    let run = starts(&tick_at(&store, now)).remove(0);
+    assert_eq!(texts(&run), ["msg x"], "exclusive runs alone");
+    finish(&store, &run, RunStatus::Done);
+    post(&store, user("th_a", "u"));
+    assert_eq!(
+        texts(&starts(&tick_at(&store, now))[0]),
+        ["msg n1", "msg u"]
+    );
+}
+
+/// Passive notes join runs of any origin, so only the hub's own `system` lines may be one.
+#[test]
+fn passive_is_only_for_system_notes() {
+    let dir = TempDir::new().unwrap();
+    let store = open(&dir);
+    ensure(&store, general("th_a"));
+    for (origin, kind) in [
+        (OriginKind::Owner, InputKind::User),
+        (OriginKind::Other, InputKind::Feishu),
+        (OriginKind::Job, InputKind::Timer),
+    ] {
+        let mut e = ev("th_a", "p", origin, kind);
+        e.payload.passive = true;
+        let err = store
+            .write_blocking(move |tx| post_in_tx(tx, &e))
+            .unwrap_err();
+        assert!(matches!(err, LaneError::BadPassive(o) if o == origin));
+    }
+    let mut e = note("th_a", "px");
+    e.payload.exclusive = true;
+    let err = store
+        .write_blocking(move |tx| post_in_tx(tx, &e))
+        .unwrap_err();
+    assert!(matches!(err, LaneError::BadPassive(OriginKind::System)));
+}
+
 /// Regression (#361 review 3): every node event wrote a `run` row to `change_log`.
 #[test]
 fn node_events_emit_one_run_change() {
@@ -852,8 +956,10 @@ fn tick_queries_use_the_received_index() {
         .read_blocking(|c| {
             let mut out = Vec::new();
             for sql in [
-                "SELECT DISTINCT lane FROM inputs WHERE status = 'received' AND (not_before IS NULL OR not_before <= 1)",
-                "SELECT MIN(not_before) FROM inputs WHERE status = 'received' AND not_before > 1",
+                "SELECT DISTINCT lane FROM inputs WHERE status = 'received' AND (not_before IS NULL OR not_before <= 1)
+                   AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.passive') END IS NOT 1",
+                "SELECT MIN(not_before) FROM inputs WHERE status = 'received' AND not_before > 1
+                   AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.passive') END IS NOT 1",
                 "SELECT id FROM inputs WHERE lane = 'x' AND status = 'received' ORDER BY id LIMIT 256",
             ] {
                 let detail: Vec<String> = c

@@ -179,7 +179,7 @@ fn read_status(
         ),
         (
             "inbox",
-            one("SELECT count(*) FROM inputs WHERE status = 'received'")?.to_string(),
+            one("SELECT count(*) FROM inputs WHERE status = 'received' AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.passive') END IS NOT 1")?.to_string(),
         ),
         (
             "waiting",
