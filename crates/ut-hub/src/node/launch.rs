@@ -222,13 +222,16 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
         give_back(&hub, &run.run, "no_node").await;
         return;
     };
-    // Reuse the node's live session for this lane if it is the lane's current one.
-    let live = lock(&hub.inner.links).get(&node).is_some_and(|l| {
-        run.attempt > 0
-            && l.sessions
-                .iter()
-                .any(|s| s.fence.lane == run.lane.id && s.fence.attempt == run.attempt && !s.busy)
-    });
+    // Reuse the node's live session for this lane if it is the lane's current one. Seat lanes only:
+    // nodes now list task-type sessions too (so heartbeats don't drop their runs), but those runs
+    // pick their agent per run (`other_than_producer`) and each start their own session as before.
+    let live = run.lane.seat_lane
+        && lock(&hub.inner.links).get(&node).is_some_and(|l| {
+            run.attempt > 0
+                && l.sessions.iter().any(|s| {
+                    s.fence.lane == run.lane.id && s.fence.attempt == run.attempt && !s.busy
+                })
+        });
     let ttl = hub.inner.opts.bridge_ttl_ms;
     let tokens = hub.mcp().map(|m| m.tokens().clone());
     let r = run.clone();

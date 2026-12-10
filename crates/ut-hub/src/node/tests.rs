@@ -2672,8 +2672,12 @@ async fn one_shot_goes_out_as_one_shot_and_waits_for_its_result() {
     assert_eq!(req.role, RoleName::Triage);
     assert_eq!(req.prompt, "sort these");
     assert!(req.data.is_empty());
-    // Longer than `ack_ms` (400 ms): a one-shot is not expired like a run command.
-    tokio::time::sleep(Duration::from_millis(900)).await;
+    // Longer than `ack_ms` (400 ms): a one-shot is not expired like a run command. It is not a run
+    // either, so heartbeats that list no session don't touch it.
+    for _ in 0..9 {
+        node.beat(vec![]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     node.send(NodeFrame::Result(CommandResult {
         id,
         outcome: CommandOutcome::OneShot {
@@ -2876,4 +2880,72 @@ async fn session_runs_on_an_agent_that_cannot_close_its_tools_are_marked() {
     assert!(crate::config::roles::run_native_tools_open(&AgentId(
         "pi".into()
     )));
+}
+
+/// Live r1 follow-up of #387: a task-lane run (no epoch) that the node lists while it works is kept
+/// however many beats it takes, and the next run on that lane starts its own session even though the
+/// node still lists the idle one: only seat lanes reuse a live session (task-type runs pick their
+/// agent per run).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_task_run_the_node_lists_is_kept_and_the_next_run_opens_its_own_session() {
+    let r = rig_with(NodeOptions {
+        ack_ms: 10_000,
+        ..fast()
+    })
+    .await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    let spec = LaneSpec::new(
+        "task:t1",
+        ut_protocol::api::views::ThreadKind::Task,
+        Domain::Work,
+        RoleName::Main,
+    );
+    r.lanes.ensure(spec).await.unwrap();
+    let mut ev = user("t1", "long job");
+    ev.lane = LaneId("task:t1".into());
+    r.lanes.post(ev).await.unwrap();
+    let (id, s) = node.start().await;
+    assert_eq!(s.fence.epoch, None);
+    node.send(NodeFrame::Result(CommandResult {
+        id,
+        outcome: CommandOutcome::Ok,
+    }))
+    .await;
+    node.event(&s.fence, 1, chunk_ev("working")).await;
+    for _ in 0..6 {
+        node.beat(vec![session(&s.fence, true)]).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let dropped: i64 = val(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE stop_reason = 'node_dropped_run'".into(),
+    )
+    .await;
+    assert_eq!(dropped, 0, "a listed task run was carried over");
+    node.event(&s.fence, 2, turn_end_ev()).await;
+    eventually(
+        &r.store,
+        "SELECT COUNT(*) FROM runs WHERE lane = 'task:t1' AND status = 'done'",
+        1,
+    )
+    .await;
+
+    // The node keeps the idle session and lists it; the next run still opens a new one.
+    node.beat(vec![session(&s.fence, false)]).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut ev = user("t2", "next step");
+    ev.lane = LaneId("task:t1".into());
+    r.lanes.post(ev).await.unwrap();
+    let next = loop {
+        let c = node.command().await;
+        match c.cmd {
+            NodeCmd::StartSession(s2) => break Ok(*s2),
+            NodeCmd::Prompt { fence, .. } if fence.lane == s.fence.lane => break Err(fence),
+            _ => {}
+        }
+    };
+    let s2 = next.unwrap_or_else(|f| panic!("the task lane reused the node's session: {f:?}"));
+    assert_eq!(s2.fence.lane, s.fence.lane);
+    assert_ne!(s2.fence.run, s.fence.run);
 }

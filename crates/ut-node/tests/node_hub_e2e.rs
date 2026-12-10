@@ -5619,3 +5619,212 @@ async fn scratch_lane_still_rolls_over_with_progress_injected() {
     })
     .await;
 }
+
+/// Live r1 follow-up of #387: a run on a lane without an epoch (`task:`, `patrol:`) has to be in the
+/// node's heartbeats while it works and after it ends. The hub judges every run it placed against
+/// that list and drops one that stays missing for two beats as `node_dropped_run`; heartbeats used
+/// to list seat lanes only, so every such run still going after two beats was lost.
+async fn non_seat_run_is_listed_in_every_heartbeat(
+    lane: &'static str,
+    role: RoleName,
+    mode: SessionMode,
+) {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let cache = tmp.path().join("cache");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cache).unwrap();
+    std::fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+
+    let (relay_addr, _relay_stop) = start_loopback_relay().await;
+    let hub_kp = StaticKeypair::generate().unwrap();
+    let cid = ChannelId::random().unwrap();
+    let url = format!("ws://{relay_addr}/v1/channel/{cid}");
+    let identity = NodeIdentity::load_or_create(&cache.join("node.key")).unwrap();
+    let expected_pub = identity.public_key_b64();
+    let hub_id = derive_hub_id(hub_kp.public_key());
+    let device_id = DeviceId("dev_node_nonseat".into());
+
+    let fence = Fence {
+        lane: LaneId(lane.into()),
+        run: RunId("run-long".into()),
+        attempt: 1,
+        epoch: None,
+    };
+    let hub_url = url.clone();
+    let hub_id_c = hub_id.clone();
+    let dev_id_c = device_id.clone();
+    let repo_str = repo.display().to_string();
+    let hub_kp_task = hub_kp.clone();
+    let f = fence.clone();
+    let hub_task = tokio::spawn(async move {
+        let mut hub = FakeHubConn::accept(&hub_url, cid, &hub_kp_task).await;
+        // No seat: task-type runs go to any node, seat or not.
+        handshake_welcome(
+            &mut hub,
+            &expected_pub,
+            &hub_id_c,
+            &dev_id_c,
+            80,
+            5_000,
+            None,
+        )
+        .await;
+        hub.send(&HubToNode::Command(NodeCommand {
+            id: "cmd-start".into(),
+            cmd: NodeCmd::StartSession(Box::new(StartSession {
+                fence: f.clone(),
+                role,
+                agent: AgentSpec {
+                    agent: AgentId("agy".into()),
+                    model: None,
+                },
+                mode,
+                workdir: WorkdirSpec {
+                    path: Some(repo_str),
+                    remote: None,
+                    branch: None,
+                    worktree: false,
+                },
+                resume: None,
+                injection: Injection {
+                    system: "sys".into(),
+                    resume_context: None,
+                    progress: None,
+                },
+                bridge: BridgeGrant {
+                    token: SecretToken("ut1.nonseat.secret".into()),
+                    expires_at: 9_999_999_999_000,
+                },
+                input: TurnInput {
+                    text: "long job".into(),
+                    attachments: vec![],
+                    inputs: vec![],
+                },
+                headless: false,
+            })),
+        }))
+        .await;
+
+        let mut started = false;
+        let mut ended = false;
+        let mut busy_beats = 0usize;
+        let mut idle_beats = 0usize;
+        while idle_beats < 2 {
+            match hub.recv().await {
+                NodeFrame::Result(r) if r.id == "cmd-start" => {
+                    assert!(matches!(r.outcome, CommandOutcome::Ok), "{r:?}");
+                    started = true;
+                }
+                NodeFrame::Event(ef) => {
+                    assert_eq!(ef.fence, f);
+                    if matches!(ef.event, AgentEvent::TurnEnded { .. }) {
+                        ended = true;
+                    }
+                }
+                NodeFrame::Heartbeat(hb) => {
+                    hub.send(&HubToNode::HeartbeatAck {
+                        ts: hb.ts,
+                        epoch: 1,
+                        runs: Vec::new(),
+                    })
+                    .await;
+                    // The hub judges only answered runs; from then on the run must be listed.
+                    if !started {
+                        continue;
+                    }
+                    let listed = hb.sessions.iter().find(|s| s.fence == f);
+                    let Some(s) = listed else {
+                        panic!(
+                            "heartbeat after the start does not list the {lane} run \
+                             (ended: {ended}, busy beats so far: {busy_beats}): {:?}",
+                            hb.sessions
+                        );
+                    };
+                    assert!(!s.session_ref.is_empty());
+                    if ended {
+                        // Idle, not missing: a run whose `TurnEnded` got lost is closed, not re-run.
+                        assert!(!s.busy, "{s:?}");
+                        idle_beats += 1;
+                    } else if s.busy {
+                        busy_beats += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            busy_beats >= 3,
+            "the run should outlast the hub's two-beat limit; busy beats: {busy_beats}"
+        );
+    });
+
+    let mut agents = HashMap::new();
+    agents.insert(
+        AgentId("agy".into()),
+        fake(
+            AgentKind::Agy,
+            json!({ "turns": [[ {"chunk": "working"}, {"sleep_ms": 800}, {"chunk": "done"} ]] }),
+        ),
+    );
+    let mut runtime = NodeRuntime::new(NodeConfig {
+        platform: "macos".into(),
+        home_dir: home,
+        cache_dir: cache,
+        node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
+        expect_hub: Some(hub_id),
+        headless: false,
+        agents,
+        supervisor: SupervisorConfig::default(),
+        rollover: RolloverConfig::default(),
+        run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+        run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
+        probe_on_connect: false,
+    });
+    let mut link = RelayLink::connect(&url, cid, hub_kp.public_key())
+        .await
+        .unwrap();
+    let welcome = link
+        .authenticate(runtime.build_hello(false).await, device_id, &identity)
+        .await
+        .unwrap();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let node_task = tokio::spawn(async move {
+        let _ = runtime.run_loop(&mut link, welcome, shutdown_rx).await;
+        runtime.shutdown_all().await;
+        link.close().await;
+    });
+
+    let res = tokio::time::timeout(Duration::from_secs(20), hub_task)
+        .await
+        .expect("hub task timed out");
+    let _ = shutdown_tx.send(());
+    let _ = node_task.await;
+    if let Err(e) = res {
+        std::panic::resume_unwind(e.into_panic());
+    }
+}
+
+#[tokio::test]
+async fn a_long_task_run_is_listed_in_every_heartbeat() {
+    common::run_bounded("a_long_task_run_is_listed_in_every_heartbeat", async {
+        non_seat_run_is_listed_in_every_heartbeat("task:t1", RoleName::Main, SessionMode::Widest)
+            .await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_patrol_run_is_listed_in_every_heartbeat() {
+    common::run_bounded("a_patrol_run_is_listed_in_every_heartbeat", async {
+        non_seat_run_is_listed_in_every_heartbeat(
+            "patrol:p1",
+            RoleName::Patrol,
+            SessionMode::ReadOnly,
+        )
+        .await;
+    })
+    .await;
+}

@@ -5,6 +5,7 @@
 pub mod acp;
 #[cfg(unix)]
 pub mod bridge;
+mod command_cache;
 pub mod daemon;
 pub mod fallback;
 pub mod git_ops;
