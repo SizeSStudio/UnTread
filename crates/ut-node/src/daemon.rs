@@ -33,9 +33,9 @@ use ut_protocol::api::types::{
     InputId, LaneId, SecretToken, TsMs,
 };
 use ut_protocol::node::{
-    AgentEvent, AgentEventFrame, CommandOutcome, CommandResult, Fence, HubToNode, ManagedRules,
-    McpResult, NodeCmd, NodeCommand, NodeFrame, NodeHello, NodeWelcome, ProjectFileReport,
-    SessionMode, StartSession, StopReason,
+    AgentEvent, AgentEventFrame, CommandOutcome, CommandResult, Fence, HubToNode, LiveSession,
+    ManagedRules, McpResult, NodeCmd, NodeCommand, NodeFrame, NodeHello, NodeWelcome,
+    ProjectFileReport, SessionMode, StartSession, StopReason,
 };
 
 use crate::acp::patch::AgentPatch;
@@ -44,6 +44,7 @@ use crate::acp::session::{
 };
 #[cfg(unix)]
 use crate::bridge::{ForwardedMcpCall, HubMcpBridge};
+use crate::command_cache::CommandCache;
 use crate::git_ops::{
     capture_workspace_snapshot_async, compute_git_diff_async, create_turn_snapshot_async,
     diff_workspace_snapshots_async, inspect_head_state_async, is_git_repo, is_scratch_dir,
@@ -400,8 +401,9 @@ struct RuntimeInner {
     rules_done_rx: watch::Receiver<u64>,
     rules_sync_tx: mpsc::UnboundedSender<RulesSyncJob>,
     session_refs: Arc<StdMutex<HashMap<LaneId, String>>>,
-    /// Answers by [`CommandKey`]: a resend gets the same answer, never runs twice.
-    seen_commands: Arc<StdMutex<HashMap<CommandKey, CommandOutcome>>>,
+    /// Answers by [`CommandKey`]: a resend gets the same answer, never runs twice. Bounded by age
+    /// and count ([`CommandCache`]).
+    seen_commands: Arc<StdMutex<CommandCache<CommandKey, CommandOutcome>>>,
     in_flight_commands: Arc<StdMutex<HashSet<CommandKey>>>,
     watched_projects: Arc<StdMutex<HashMap<String, Option<String>>>>,
     draining: Arc<AtomicBool>,
@@ -632,6 +634,39 @@ impl RuntimeInner {
         ml
     }
 
+    /// Every session this node holds, for `NodeHello` / `Heartbeat`: seat lanes from the seat
+    /// controller, and lanes without an epoch (`task:`, `patrol:`, review, mirror lanes, light roles
+    /// run as a session) from `lanes`. The hub judges every run it placed here against this list and
+    /// drops one that stays missing for two beats, so a session left off it is a run lost
+    /// (live r1 follow-up of #387: only seat lanes were listed).
+    fn live_sessions(&self) -> Vec<LiveSession> {
+        let mut sessions = self
+            .seat
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .live_sessions();
+        let lanes: Vec<Arc<ManagedLane>> = self
+            .lanes
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .cloned()
+            .collect();
+        for ml in lanes {
+            let fence = ml.current_fence();
+            if fence.epoch.is_some() || sessions.iter().any(|s| s.fence.lane == fence.lane) {
+                continue;
+            }
+            sessions.push(LiveSession {
+                session_ref: ml.current_handle().session_id().to_owned(),
+                busy: ml.turn_running.load(Ordering::SeqCst),
+                waiting: false,
+                fence,
+            });
+        }
+        sessions
+    }
+
     /// Record `ml`'s current session as the lane's resume target.
     fn remember_session(&self, lane_id: &LaneId, ml: &ManagedLane) {
         let sid = ml
@@ -696,11 +731,10 @@ impl RuntimeInner {
     }
 
     fn cache_command_outcome(&self, key: CommandKey, outcome: &CommandOutcome) {
-        let mut seen = self.seen_commands.lock().unwrap_or_else(|p| p.into_inner());
-        if seen.len() > 1024 {
-            seen.clear();
-        }
-        seen.insert(key, outcome.clone());
+        self.seen_commands
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(key, outcome.clone(), Instant::now());
     }
 
     /// Clean up every managed lane, in-flight `StartSession`, and `RunCommand` belonging to
@@ -918,10 +952,10 @@ impl RuntimeInner {
         let key = CommandKey::of(&cmd);
         {
             let seen = self.seen_commands.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(cached) = seen.get(&key) {
+            if let Some(cached) = seen.get(&key, Instant::now()) {
                 return CommandResult {
                     id: cmd.id,
-                    outcome: cached.clone(),
+                    outcome: cached,
                 };
             }
         }
@@ -948,10 +982,10 @@ impl RuntimeInner {
         let key = CommandKey::of(&cmd);
         {
             let seen = self.seen_commands.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(cached) = seen.get(&key) {
+            if let Some(cached) = seen.get(&key, Instant::now()) {
                 let _ = self.out_tx.send(NodeFrame::Result(CommandResult {
                     id: cmd.id,
-                    outcome: cached.clone(),
+                    outcome: cached,
                 }));
                 return;
             }
@@ -2576,7 +2610,7 @@ impl NodeRuntime {
             rules_done_rx,
             rules_sync_tx,
             session_refs: Arc::new(StdMutex::new(HashMap::new())),
-            seen_commands: Arc::new(StdMutex::new(HashMap::new())),
+            seen_commands: Arc::new(StdMutex::new(CommandCache::default())),
             in_flight_commands: Arc::new(StdMutex::new(HashSet::new())),
             watched_projects: Arc::new(StdMutex::new(HashMap::new())),
             draining: Arc::new(AtomicBool::new(false)),
@@ -2662,10 +2696,13 @@ impl NodeRuntime {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .to_external_versions();
-        let (sessions, epoch_seen) = {
-            let seat = self.inner.seat.lock().unwrap_or_else(|p| p.into_inner());
-            (seat.live_sessions(), seat.epoch_seen())
-        };
+        let epoch_seen = self
+            .inner
+            .seat
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .epoch_seen();
+        let sessions = self.inner.live_sessions();
         let target_rules_seq = self.inner.rules_seq.load(Ordering::SeqCst);
         self.inner.wait_for_rules_seq(target_rules_seq).await;
         let rules_home = self.inner.config.home_dir.clone();
@@ -2987,12 +3024,7 @@ impl NodeRuntime {
                 }
                 // Send an immediate Heartbeat so the hub replies with HeartbeatAck { epoch }
                 // and resolves whether our fenced lanes stay on the same epoch or get revoked.
-                let sessions = self
-                    .inner
-                    .seat
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .live_sessions();
+                let sessions = self.inner.live_sessions();
                 let hb = NodeFrame::Heartbeat(ut_protocol::node::Heartbeat {
                     ts: now_ms(),
                     sessions,
@@ -3051,11 +3083,13 @@ impl NodeRuntime {
                     break Ok(());
                 }
                 _ = hb_tick.tick() => {
-                    let sessions = {
-                        let mut seat = self.inner.seat.lock().unwrap_or_else(|p| p.into_inner());
-                        let _ = seat.check_lease(Instant::now());
-                        seat.live_sessions()
-                    };
+                    let _ = self
+                        .inner
+                        .seat
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .check_lease(Instant::now());
+                    let sessions = self.inner.live_sessions();
                     let hb = NodeFrame::Heartbeat(ut_protocol::node::Heartbeat {
                         ts: now_ms(),
                         sessions,
