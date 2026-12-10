@@ -68,7 +68,7 @@ pub fn native_tools_open(role: RoleName, agent: &AgentId) -> bool {
     role_mode(role) == RoleMode::OneShot && !closes_native_tools(agent)
 }
 
-/// D22: `runs.native_tools_open` for a run on `agent`, whatever its role. An agent that can't close
+/// D22, D25: `runs.native_tools_open` for a run on `agent`, whatever its role. An agent that can't close
 /// its native tools has them on in every mode, sessions included (live test 12-10 F2: agy `main` runs
 /// ran shell commands and read its profile while unmarked, because only one-shot roles were marked).
 /// Claude sessions also run with tools (D21 widest mode), but there UT keeps them on by choice and
