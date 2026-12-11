@@ -1,0 +1,10 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 95ddfd8d0b10e83348082d9ee785dca1e16e4d3a771424d866ce8ef241bde9e9 # shrinks to ops = [StartRun]
+cc 49b7dad34739ce53723a3702c5bd5bf085268e5802972e3a405103675dd774c5 # shrinks to ops = [Connect(0), Connect(2), Advance(60001)]
+cc d27611a6376398a7d1e194997cff53c18862670d15a6c10e073bdcaf18746527 # shrinks to ops = [Connect(0), Connect(1), Agy(0, false), Advance(60001), Advance(1)]
+cc d4ae9fe14dea1a9a053c031340ea7ae8ef2e5c13e92991b7e7827afed2c3e98f # shrinks to ops = [Connect(2), Connect(0), Connect(1), Advance(60001), Beat(2), StartRun(0), Advance(1), Disconnect(0)]

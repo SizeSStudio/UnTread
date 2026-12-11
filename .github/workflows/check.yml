@@ -2,7 +2,7 @@ name: check
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, refactor/rust-v030]
 permissions:
   contents: read
 jobs:
@@ -57,3 +57,76 @@ jobs:
         run: |
           sudo groupadd -f sbot
           sudo bash deploy/core/test/sbot-deploy.test.sh
+
+  rust:
+    # v0.30 full-stack Rust workspace gate (docs/tech/12-rust-migration.md).
+    runs-on: ubuntu-latest
+    # The job ran ~24.5 min with the cache save; the real-binary e2e tests (s1_wiring_e2e) add ~45 s.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
+      - name: install Linux desktop & D-Bus dev headers (nsh-platform-linux + secret-service)
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev libdbus-1-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check (all workspace crates & targets)
+        run: cargo check --workspace --all-targets
+      - name: cargo clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test
+        run: cargo test --workspace
+      # The real ut-deploy (throwaway key baked in at compile time) against stand-in systemctl / journalctl / curl, in
+      # temp dirs only: install.sh's real path unprivileged, then the root half (owners, flock, recover) under sudo.
+      - name: v0.30 deploy end to end (install.sh + real ut-deploy; root half under sudo)
+        run: |
+          set -euo pipefail
+          bash deploy/v030/test/build-test-deployer.sh "$RUNNER_TEMP/ut-e2e"
+          UT_E2E="$RUNNER_TEMP/ut-e2e" bash deploy/v030/test/install.test.sh
+          sudo env UT_E2E="$RUNNER_TEMP/ut-e2e" bash deploy/v030/test/root.test.sh
+
+  rust-windows:
+    # Verify Windows-only FFI (`ShellExecuteW`) and Windows platform bindings compile.
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-tags: true
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo check -p ut-client (Windows)
+        run: cargo check -p ut-client
+
+  release-toolchain:
+    # The release builds with a pinned toolchain (release-v030.yml RUSTUP_TOOLCHAIN), not the `stable` above: build the
+    # shipped bins with that exact pin on the release's runner image, so a pin that no longer builds fails here on the
+    # PR instead of at tag time. The pin is read from release-v030.yml so there is one place to bump it.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain (release pin)
+        run: |
+          set -euo pipefail
+          tc=$(sed -n 's/^  RUSTUP_TOOLCHAIN: "\([^"]*\)"$/\1/p' .github/workflows/release-v030.yml)
+          [ -n "$tc" ] || { echo "::error::no RUSTUP_TOOLCHAIN pin in release-v030.yml"; exit 1; }
+          rustup toolchain install "$tc" --profile minimal
+          echo "RUSTUP_TOOLCHAIN=$tc" >> "$GITHUB_ENV"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: release-toolchain
+      - name: build shipped bins (same selection as release-v030.yml)
+        run: |
+          set -euo pipefail
+          cargo --version
+          bins=$(cargo metadata --no-deps --format-version 1 --locked |
+            jq -r '.packages[] | select(.name | IN("ut-hub", "ut-relay", "ut-node", "ut-deploy"))
+                   | .targets[] | select(.kind == ["bin"]) | .name' |
+            grep -vx -e fake-acp | sort)
+          args=(); for b in $bins; do args+=(--bin "$b"); done
+          echo "building: $bins"
+          cargo build --locked "${args[@]}"

@@ -1,0 +1,515 @@
+//! `/api/v1` server and event stream (§触6.4, §触6.7; types in `ut_protocol::api`).
+//!
+//! - **Two entries, one session driver.** Loopback ([`loopback`]: a WebSocket on 127.0.0.1, one
+//!   connection = one session) and the relay ([`relay`]: the hub's single `/v1/hub` link, sessions
+//!   multiplexed by `channel_id`). Both carry the same Noise NK envelopes into [`session`], so the
+//!   handshake, device auth and frame handling exist once.
+//! - **Auth.** Noise NK proves the hub to the device (the pairing code carries `hub.key`'s public half);
+//!   the device proves itself by signing [`auth_transcript`](ut_protocol::api::types::auth_transcript),
+//!   which binds the Noise handshake hash. The hub stores only device public keys.
+//! - **Writes** are idempotent per `(device, client_op_id)` through `client_ops`, in the same transaction
+//!   as the change. **Events** replay `change_log` after the client's cursor, then follow
+//!   [`Store::subscribe_seq`](crate::store::Store::subscribe_seq); views are read at send time.
+//! - Node devices authenticate here too and are handed to a [`NodeEntry`] (the `/node/v1` side).
+
+pub mod keys;
+pub mod link;
+pub mod loopback;
+pub mod relay;
+pub mod views;
+
+pub(crate) mod blobs;
+mod devices;
+mod query;
+mod session;
+mod stream;
+mod write;
+
+#[cfg(test)]
+mod tests;
+
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::time::Duration;
+
+use tokio::sync::{broadcast, mpsc};
+use ut_protocol::api::stream::Delta;
+use ut_protocol::api::types::{
+    AgentSpec, ClientOpId, Component, DeviceId, DeviceRole, RoleName, RunId, SecretToken,
+    VersionReport,
+};
+use ut_protocol::api::views::{ComponentState, ComponentStatus, EntityView, HubInfo, HubStatus};
+use ut_protocol::api::{ApiError, Command, ErrorCode, WriteResult};
+use ut_protocol::node::{HubToNode, NodeFrame, NodeHello};
+
+use crate::config::roles::RolesHandle;
+use crate::lane::Lanes;
+use crate::node::{OneShotError, OneShotReply};
+use crate::store::{Store, StoreError, WriteTx};
+
+pub use devices::{INVITE_TTL_MS, device_id_for};
+pub use keys::{HubKeys, derive_hub_id};
+pub use views::NodeLive;
+
+/// Beat interval (§触6.4: 20 s, carries the newest `seq`).
+pub const BEAT: Duration = Duration::from_secs(20);
+
+/// An authenticated node connection, handed to [`NodeEntry::serve`]. The entry sends the `Welcome`
+/// itself (it knows the seat and its epoch).
+pub struct NodeConn {
+    pub device: DeviceId,
+    pub hello: NodeHello,
+    /// Frames from the node, in order. Closed when the transport drops.
+    pub frames: mpsc::Receiver<NodeFrame>,
+    /// Frames to the node. Dropping every clone closes the session.
+    pub out: mpsc::Sender<HubToNode>,
+    /// Fires when the relay may have lost frames in either direction (peer resumed, link
+    /// re-registered): the entry re-sends what the node needs to catch up (`last_event_seq`).
+    pub resync: mpsc::Receiver<()>,
+}
+
+/// The `/node/v1` side, plugged into the shared entries. The default refuses nodes.
+pub trait NodeEntry: Send + Sync + 'static {
+    /// Owns the connection until the returned future ends.
+    fn serve(&self, conn: NodeConn) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    /// What only memory knows about a node (online, sessions, last heartbeat).
+    fn live(&self, _device: &DeviceId) -> NodeLive {
+        NodeLive::default()
+    }
+
+    /// Owner pressed stop (`RunStop`): cancel the run on its node. `false` = no node holds it.
+    fn stop_run(&self, _run: &RunId) -> bool {
+        false
+    }
+
+    /// The device was removed: drop its link now.
+    fn kick(&self, _device: &DeviceId) {}
+
+    /// Runs a light-role one-shot prompt on the best online node (used by `OutboxAiRevise`).
+    fn one_shot(
+        &self,
+        _role: RoleName,
+        agent: AgentSpec,
+        _prompt: String,
+        _timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<OneShotReply, OneShotError>> + Send>> {
+        Box::pin(async move { Err(OneShotError::NoNode(agent.agent.0)) })
+    }
+}
+
+/// Refuses every node (`/api/v1` alone, tests).
+#[derive(Debug, Default)]
+pub struct NoNodes;
+
+impl NodeEntry for NoNodes {
+    fn serve(&self, conn: NodeConn) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        Box::pin(async move {
+            let _ = conn
+                .out
+                .send(HubToNode::Refused(
+                    ut_protocol::api::types::HandshakeRefusal {
+                        reason: ut_protocol::api::types::RefusalReason::AuthFailed,
+                        message: "this hub does not accept nodes".into(),
+                    },
+                ))
+                .await;
+        })
+    }
+}
+
+/// Who is writing, for commands handled outside this module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteCtx {
+    pub device: DeviceId,
+    pub client_op_id: ClientOpId,
+    /// `desktop`, `android`: the origin label's surface and `decided_via`.
+    pub surface: String,
+}
+
+/// Commands owned by other packages (approvals and outbox, projects and actions). Runs inside the write
+/// transaction that also records `client_ops`, so a retry gets the same answer. `None` = not handled
+/// (the server answers `unavailable`).
+pub trait CommandHooks: Send + Sync + 'static {
+    fn write_in_tx(
+        &self,
+        _tx: &WriteTx<'_>,
+        _ctx: &WriteCtx,
+        _cmd: &Command,
+    ) -> Option<Result<WriteResult, Box<ApiError>>> {
+        None
+    }
+
+    /// After a write committed (also a replayed one: its first wake-up may have died with the process).
+    /// Wake whatever acts on what was written; never fails.
+    fn after_commit(&self, _cmd: &Command) {}
+}
+
+#[derive(Debug, Default)]
+pub struct NoHooks;
+impl CommandHooks for NoHooks {}
+
+/// Chains multiple [`CommandHooks`] in order: the first hook returning `Some(..)` handles the write,
+/// and `after_commit` notifies every registered hook.
+#[derive(Default)]
+pub struct CompositeHooks {
+    hooks: Vec<Arc<dyn CommandHooks>>,
+}
+
+impl CompositeHooks {
+    pub fn new(hooks: Vec<Arc<dyn CommandHooks>>) -> Self {
+        Self { hooks }
+    }
+}
+
+impl CommandHooks for CompositeHooks {
+    fn write_in_tx(
+        &self,
+        tx: &WriteTx<'_>,
+        ctx: &WriteCtx,
+        cmd: &Command,
+    ) -> Option<Result<WriteResult, Box<ApiError>>> {
+        for hook in &self.hooks {
+            if let Some(res) = hook.write_in_tx(tx, ctx, cmd) {
+                return Some(res);
+            }
+        }
+        None
+    }
+
+    fn after_commit(&self, cmd: &Command) {
+        for hook in &self.hooks {
+            hook.after_commit(cmd);
+        }
+    }
+}
+
+/// Server settings.
+#[derive(Debug, Clone)]
+pub struct ApiOptions {
+    pub beat: Duration,
+    /// Base for pairing links (`relay=` in `untread://pair?...`): the relay's `wss://` URL, or the
+    /// loopback `ws://127.0.0.1:<port>/v1/api` when the hub has no relay.
+    pub invite_url: Option<String>,
+    /// Content-addressed blobs (`$UT_HOME/blobs`).
+    pub blobs_dir: PathBuf,
+}
+
+impl ApiOptions {
+    pub fn new(blobs_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            beat: BEAT,
+            invite_url: None,
+            blobs_dir: blobs_dir.into(),
+        }
+    }
+}
+
+/// Relay link state for the component lights (`HubStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LinkState {
+    Off = 0,
+    Connecting = 1,
+    Up = 2,
+    Down = 3,
+    /// Gave up reconnecting (replaced by another hub, token refused): red until the owner acts.
+    Stopped = 4,
+}
+
+/// The server. Cheap to clone.
+#[derive(Clone)]
+pub struct Api {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    store: Store,
+    lanes: Lanes,
+    roles: RolesHandle,
+    keys: HubKeys,
+    info: HubInfo,
+    opts: ApiOptions,
+    nodes: Arc<dyn NodeEntry>,
+    hooks: Arc<dyn CommandHooks>,
+    deltas: broadcast::Sender<Delta>,
+    kicks: broadcast::Sender<DeviceId>,
+    relay: AtomicU8,
+    relay_detail: std::sync::Mutex<Option<String>>,
+    auth_failures: devices::FailureLimiter,
+    /// Client uploads in progress, isolated per `(device, session_id, blob)` (G3) with a
+    /// per-device concurrent cap; a session's spools drop when that session ends.
+    blob_spools: crate::node::blob_in::Spools,
+    next_session_id: AtomicU64,
+}
+
+impl std::fmt::Debug for Api {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Api")
+            .field("hub_id", self.inner.keys.hub_id())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Builds an [`Api`].
+pub struct ApiBuilder {
+    store: Store,
+    lanes: Lanes,
+    roles: RolesHandle,
+    keys: HubKeys,
+    opts: ApiOptions,
+    nodes: Arc<dyn NodeEntry>,
+    hooks: Arc<dyn CommandHooks>,
+}
+
+impl ApiBuilder {
+    pub fn nodes(mut self, nodes: Arc<dyn NodeEntry>) -> Self {
+        self.nodes = nodes;
+        self
+    }
+
+    pub fn hooks(mut self, hooks: Arc<dyn CommandHooks>) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    pub fn build(self) -> Api {
+        let (deltas, _) = broadcast::channel(1024);
+        let (kicks, _) = broadcast::channel(64);
+        let info = HubInfo {
+            hub_id: self.keys.hub_id().clone(),
+            protocol: ut_protocol::PROTOCOL_VERSION,
+            version: hub_version(),
+        };
+        Api {
+            inner: Arc::new(Inner {
+                store: self.store,
+                lanes: self.lanes,
+                roles: self.roles,
+                keys: self.keys,
+                info,
+                opts: self.opts,
+                nodes: self.nodes,
+                hooks: self.hooks,
+                deltas,
+                kicks,
+                relay: AtomicU8::new(LinkState::Off as u8),
+                relay_detail: std::sync::Mutex::new(None),
+                auth_failures: devices::FailureLimiter::default(),
+                blob_spools: crate::node::blob_in::Spools::default(),
+                next_session_id: AtomicU64::new(1),
+            }),
+        }
+    }
+}
+
+/// This build's version report (CI sets `UT_BUILD_COMMIT` / `UT_BUILD_SEQ` at compile time).
+pub fn hub_version() -> VersionReport {
+    VersionReport {
+        component: Component::Hub,
+        version: env!("CARGO_PKG_VERSION").into(),
+        commit: option_env!("UT_BUILD_COMMIT").unwrap_or("dev").into(),
+        build_seq: option_env!("UT_BUILD_SEQ").and_then(|s| s.parse().ok()),
+        built_at: None,
+        target: None,
+        externals: Vec::new(),
+    }
+}
+
+impl Api {
+    pub fn builder(
+        store: Store,
+        lanes: Lanes,
+        roles: RolesHandle,
+        keys: HubKeys,
+        opts: ApiOptions,
+    ) -> ApiBuilder {
+        ApiBuilder {
+            store,
+            lanes,
+            roles,
+            keys,
+            opts,
+            nodes: Arc::new(NoNodes),
+            hooks: Arc::new(NoHooks),
+        }
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.inner.store
+    }
+
+    pub fn keys(&self) -> &HubKeys {
+        &self.inner.keys
+    }
+
+    pub fn info(&self) -> &HubInfo {
+        &self.inner.info
+    }
+
+    pub fn lanes(&self) -> &Lanes {
+        &self.inner.lanes
+    }
+
+    pub fn roles(&self) -> &RolesHandle {
+        &self.inner.roles
+    }
+
+    /// A pairing link made on the hub's own machine (the first device has nobody to invite it).
+    /// `None` when no relay or loopback address is configured for links. The link is shown once.
+    pub async fn invite(&self, role: DeviceRole) -> Result<Option<(SecretToken, i64)>, StoreError> {
+        let Some(url) = self.inner.opts.invite_url.clone() else {
+            return Ok(None);
+        };
+        let keys = self.inner.keys.clone();
+        self.inner
+            .store
+            .write(move |tx| {
+                let (secret, expires) =
+                    devices::create_invite(tx, role, &DeviceId("local".into()))?;
+                let link = devices::invite_link(keys.hub_id(), &url, &keys.public_b64(), &secret);
+                Ok::<_, StoreError>(Some((link, expires)))
+            })
+            .await
+    }
+
+    /// Whether a link from [`invite`](Self::invite) can still pair a device (unused, unexpired).
+    pub async fn invite_open(&self, link: &SecretToken) -> Result<bool, StoreError> {
+        let link = link.clone();
+        self.inner
+            .store
+            .read(move |c| {
+                devices::invite_open(c, &link, crate::store::now_ms()).map_err(StoreError::from)
+            })
+            .await
+    }
+
+    /// Token increments for expanded items (the node link publishes `MessageChunk`s here).
+    pub fn publish_delta(&self, delta: Delta) {
+        let _ = self.inner.deltas.send(delta);
+    }
+
+    pub(crate) fn subscribe_deltas(&self) -> broadcast::Receiver<Delta> {
+        self.inner.deltas.subscribe()
+    }
+
+    /// Closes every session of `device` (removed, or revoked).
+    pub fn kick(&self, device: &DeviceId) {
+        let _ = self.inner.kicks.send(device.clone());
+        self.inner.nodes.kick(device);
+    }
+
+    pub(crate) fn blob_spools(&self) -> &crate::node::blob_in::Spools {
+        &self.inner.blob_spools
+    }
+
+    pub(crate) fn next_session_id(&self) -> u64 {
+        self.inner.next_session_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn subscribe_kicks(&self) -> broadcast::Receiver<DeviceId> {
+        self.inner.kicks.subscribe()
+    }
+
+    pub(crate) fn nodes(&self) -> &Arc<dyn NodeEntry> {
+        &self.inner.nodes
+    }
+
+    pub(crate) fn hooks(&self) -> &Arc<dyn CommandHooks> {
+        &self.inner.hooks
+    }
+
+    pub(crate) fn opts(&self) -> &ApiOptions {
+        &self.inner.opts
+    }
+
+    pub(crate) fn set_relay_state(&self, s: LinkState, detail: Option<String>) {
+        if let Ok(mut d) = self.inner.relay_detail.lock() {
+            *d = detail;
+        }
+        self.inner.relay.store(s as u8, Ordering::Relaxed);
+    }
+
+    pub fn relay_state(&self) -> LinkState {
+        match self.inner.relay.load(Ordering::Relaxed) {
+            1 => LinkState::Connecting,
+            2 => LinkState::Up,
+            3 => LinkState::Down,
+            4 => LinkState::Stopped,
+            _ => LinkState::Off,
+        }
+    }
+
+    pub(crate) fn auth_failures(&self) -> &devices::FailureLimiter {
+        &self.inner.auth_failures
+    }
+
+    /// `true` when `device` is paired and not removed (the write path and kick fallbacks ask this).
+    pub(crate) async fn device_active(&self, device: &DeviceId) -> bool {
+        let d = device.0.clone();
+        self.inner
+            .store
+            .read(move |c| devices::is_active(c, &d).map_err(StoreError::from))
+            .await
+            .unwrap_or(false)
+    }
+
+    /// Component lights; only measured facts (12 §4.5).
+    pub(crate) fn status(&self, waiting: u32) -> HubStatus {
+        let relay = match self.relay_state() {
+            LinkState::Off => None,
+            LinkState::Up => Some(ComponentState::Ok),
+            LinkState::Connecting => Some(ComponentState::Degraded),
+            LinkState::Down | LinkState::Stopped => Some(ComponentState::Down),
+        };
+        let detail = self.inner.relay_detail.lock().ok().and_then(|d| d.clone());
+        let mut components = vec![ComponentStatus {
+            name: "hub".into(),
+            state: ComponentState::Ok,
+            detail: None,
+            version: Some(self.inner.info.version.version.clone()),
+        }];
+        if let Some(state) = relay {
+            components.push(ComponentStatus {
+                name: "relay".into(),
+                state,
+                detail,
+                version: None,
+            });
+        }
+        HubStatus {
+            components,
+            waiting,
+        }
+    }
+}
+
+/// 32 bytes from the OS CSPRNG (bridge tokens, invite secrets, nonces).
+pub(crate) fn random_secret() -> [u8; 32] {
+    devices::random_bytes::<32>()
+}
+
+pub(crate) fn api_error(code: ErrorCode, message: impl Into<String>) -> ApiError {
+    ApiError {
+        code,
+        message: message.into(),
+        latest: None,
+    }
+}
+
+pub(crate) fn conflict(message: impl Into<String>, latest: Option<EntityView>) -> ApiError {
+    ApiError {
+        code: ErrorCode::Conflict,
+        message: message.into(),
+        latest,
+    }
+}
+
+/// Maps store failures to `internal` without leaking SQL text to clients.
+pub(crate) fn internal<E: std::fmt::Display>(e: E) -> ApiError {
+    tracing::warn!(error = %e, "api request failed");
+    api_error(ErrorCode::Internal, "internal error")
+}

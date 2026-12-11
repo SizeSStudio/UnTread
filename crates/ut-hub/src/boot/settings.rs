@@ -1,0 +1,492 @@
+//! Instance settings the hub boot reads from `$UT_HOME/config/` (not in the repo).
+//!
+//! - `people.yaml` `owner.ids.feishu`: the owner's `open_id` under this app (TS name, copied unchanged at
+//!   the cutover). Unset: no Feishu message reaches a lane and no card click counts as the owner's.
+//! - `channels.yaml` `feishu.mode`: `live` (default) or `shadow` (TS semantics, 12 §9.3.1 rehearsals: no
+//!   long connection, no card callbacks, nothing sent).
+//! - `hub.yaml` ※ (new in v0.30): the Rust hub's own knobs, every field optional (`docs/tech/v030/ut-home.md`).
+//!   Unknown keys are refused so a typo does not silently keep a default.
+//!
+//! The TS files keep their other keys; only the ones above are read, the rest is ignored.
+//!
+//! These files decide who the owner is, where the app secret is sent (`feishu.domain`) and which program
+//! runs (`lark_cli.bin`), so each must be a regular file owned by the hub's user and not group/other
+//! writable ※ (checked on the opened fd, `private_file`). `feishu.domain` must be `https://` (plain
+//! `http://` only to a loopback address, for local fakes) with no user info, query or fragment.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use super::private_file::{Strictness, read_checked};
+use crate::feishu::cardkit::{StreamConfig, StreamConfigFile};
+use crate::feishu::redact::Redactor;
+use crate::home::UtHome;
+use crate::outbox::sender::SenderConfig;
+use crate::triage::TriageConfig;
+
+#[derive(Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error("{path}: {msg}")]
+    Parse { path: PathBuf, msg: String },
+    #[error("reading {path}: {source}")]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeishuMode {
+    #[default]
+    Live,
+    Shadow,
+}
+
+// ---- TS files (only the keys we read; the rest passes) ----
+
+#[derive(Debug, Default, Deserialize)]
+struct PeopleFile {
+    #[serde(default)]
+    owner: Option<PeopleOwner>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PeopleOwner {
+    /// What cards call the owner (TS `ownerName`); also an address `untread.send` resolves.
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    ids: Option<PeopleIds>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PeopleIds {
+    #[serde(default)]
+    feishu: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ChannelsFile {
+    #[serde(default)]
+    feishu: Option<ChannelsFeishu>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ChannelsFeishu {
+    #[serde(default)]
+    mode: Option<FeishuMode>,
+}
+
+// ---- hub.yaml ----
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HubFile {
+    /// IANA zone for cron timers and triage clock text, when `UT_TZ` is not set (default: the system zone).
+    pub tz: Option<String>,
+    pub feishu: FeishuFile,
+    pub outbox: OutboxFile,
+    pub triage: TriageFile,
+    pub lark_cli: LarkCliFile,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FeishuFile {
+    /// Open platform base URL. Production default; tests point it at a local fake.
+    pub domain: Option<String>,
+    /// The owner↔bot DM `chat_id`, when known: only that chat reaches the main lane.
+    pub owner_dm_chat: Option<String>,
+    /// Startup catch-up never reaches further back than this (default 24 h, `feishu::ingest`).
+    pub backfill_max_lookback_s: Option<u64>,
+    /// Re-read this much before a drop (default 30 s).
+    pub backfill_slack_s: Option<u64>,
+    /// CardKit throttle (`feishu::cardkit`).
+    pub cardkit: StreamConfigFile,
+    /// Stream main-lane replies to the owner's DM as CardKit cards (default on).
+    pub stream_replies: Option<bool>,
+    /// WS timing unit in ms (tests shrink the server's seconds); default 1000.
+    pub timing_unit_ms: Option<u64>,
+    /// Emoji reaction on the owner's DM while a run handles it (`feishu::reaction`).
+    pub ack_reaction: AckReactionFile,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AckReactionFile {
+    /// Default on.
+    pub enabled: Option<bool>,
+    /// Feishu `emoji_type` while handled (default `OnIt`).
+    pub emoji: Option<String>,
+    /// Put on when done, after the working one comes off (default: none, just take it off).
+    pub done_emoji: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OutboxFile {
+    /// Sender safety-net period (it also runs on every approval).
+    pub tick_ms: Option<u64>,
+    /// Approval-card sync safety-net period (it also runs on every outbox change).
+    pub card_tick_ms: Option<u64>,
+    pub max_attempts: Option<u32>,
+    pub backoff_ms: Option<u64>,
+    pub max_backoff_ms: Option<u64>,
+    pub auth_recheck_ms: Option<u64>,
+    pub max_auth_waits: Option<u32>,
+    pub batch: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TriageFile {
+    /// Off: messages are stored but nobody sorts them. Default on when Feishu is.
+    pub enabled: Option<bool>,
+    /// How often a pass runs (it also runs soon after new messages land).
+    pub interval_s: Option<u64>,
+    pub batch: Option<usize>,
+    pub tz_offset_min: Option<i32>,
+    pub agent_timeout_s: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LarkCliFile {
+    /// Binary (default `lark-cli` on `PATH`).
+    pub bin: Option<PathBuf>,
+    /// `HOME` for the CLI, where the owner's user login lives (default `$UT_HOME/lark`).
+    pub home: Option<PathBuf>,
+    pub timeout_s: Option<u64>,
+}
+
+/// Everything boot needs from `config/`.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub owner_feishu: Option<String>,
+    /// `people.yaml` `owner.name`, trimmed; `None` when unset or blank.
+    pub owner_name: Option<String>,
+    pub feishu_mode: FeishuMode,
+    pub hub: HubFile,
+    pub config_dir: PathBuf,
+    pub ut_home: PathBuf,
+}
+
+impl Settings {
+    pub fn load(home: &UtHome) -> Result<Self, SettingsError> {
+        let dir = home.config_dir();
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            // Allowed (some setups link config from elsewhere) but the target's permissions are then
+            // outside UT_HOME's 0700.
+            tracing::warn!(path = %dir.display(), "config/ is a symlink; make sure its target is not writable by others");
+        }
+        let people: PeopleFile = read_yaml(&dir.join("people.yaml"))?.unwrap_or_default();
+        let channels: ChannelsFile = read_yaml(&dir.join("channels.yaml"))?.unwrap_or_default();
+        let hub_path = dir.join("hub.yaml");
+        let hub: HubFile = read_yaml(&hub_path)?.unwrap_or_default();
+        if let Some(d) = &hub.feishu.domain {
+            check_domain(d).map_err(|msg| SettingsError::Parse {
+                path: hub_path.clone(),
+                msg: format!("feishu.domain: {msg}"),
+            })?;
+        }
+        let owner = people.owner.unwrap_or_default();
+        let owner_name = owner
+            .name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let owner_feishu = owner
+            .ids
+            .and_then(|i| i.feishu)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Ok(Self {
+            owner_feishu,
+            owner_name,
+            feishu_mode: channels.feishu.and_then(|f| f.mode).unwrap_or_default(),
+            hub,
+            config_dir: dir,
+            ut_home: home.root().to_owned(),
+        })
+    }
+
+    /// `None` when `feishu.ack_reaction.enabled` is `false`.
+    pub fn ack_reaction(&self) -> Option<crate::feishu::reaction::ReactionConfig> {
+        let f = &self.hub.feishu.ack_reaction;
+        if f.enabled == Some(false) {
+            return None;
+        }
+        let pick = |s: &Option<String>| {
+            s.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let d = crate::feishu::reaction::ReactionConfig::default();
+        Some(crate::feishu::reaction::ReactionConfig {
+            working: pick(&f.emoji).unwrap_or(d.working),
+            done: pick(&f.done_emoji),
+        })
+    }
+
+    pub fn cardkit(&self) -> StreamConfig {
+        self.hub.feishu.cardkit.clone().into()
+    }
+
+    pub fn sender(&self) -> SenderConfig {
+        let o = &self.hub.outbox;
+        let d = SenderConfig::default();
+        SenderConfig {
+            max_attempts: o.max_attempts.unwrap_or(d.max_attempts),
+            backoff: o.backoff_ms.map_or(d.backoff, Duration::from_millis),
+            max_backoff: o
+                .max_backoff_ms
+                .map_or(d.max_backoff, Duration::from_millis),
+            auth_recheck: o
+                .auth_recheck_ms
+                .map_or(d.auth_recheck, Duration::from_millis),
+            max_auth_waits: o.max_auth_waits.unwrap_or(d.max_auth_waits),
+            batch: o.batch.unwrap_or(d.batch).max(1),
+        }
+    }
+
+    pub fn outbox_tick(&self) -> Duration {
+        Duration::from_millis(self.hub.outbox.tick_ms.unwrap_or(30_000).max(50))
+    }
+
+    pub fn card_tick(&self) -> Duration {
+        Duration::from_millis(self.hub.outbox.card_tick_ms.unwrap_or(30_000).max(50))
+    }
+
+    /// The one clock for timers and triage: `UT_TZ` > `hub.yaml` `tz` > system zone.
+    pub fn timer_clock(&self) -> crate::timers::TimerClock {
+        crate::timers::TimerClock::from_env_or(self.hub.tz.as_deref())
+    }
+
+    /// `clock` is [`Self::timer_clock`]: triage writes message times in the same zone the timers use,
+    /// unless `triage.tz_offset_min` pins an offset.
+    pub fn triage(&self, clock: &crate::timers::TimerClock) -> TriageConfig {
+        let t = &self.hub.triage;
+        let d = TriageConfig::default();
+        let zone_offset = clock.tz.to_offset(jiff::Timestamp::now()).seconds() / 60;
+        TriageConfig {
+            batch: t.batch.unwrap_or(d.batch).max(1),
+            tz_offset_min: t.tz_offset_min.unwrap_or(zone_offset),
+            owner_ref: self.owner_feishu.clone(),
+            agent_timeout: t
+                .agent_timeout_s
+                .map_or(d.agent_timeout, Duration::from_secs),
+            ..d
+        }
+    }
+
+    pub fn triage_interval(&self) -> Duration {
+        Duration::from_secs(self.hub.triage.interval_s.unwrap_or(60).max(1))
+    }
+
+    pub fn lark_cli_bin(&self) -> PathBuf {
+        self.hub
+            .lark_cli
+            .bin
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("lark-cli"))
+    }
+
+    pub fn lark_cli_home(&self) -> PathBuf {
+        self.hub
+            .lark_cli
+            .home
+            .clone()
+            .unwrap_or_else(|| self.ut_home.join("lark"))
+    }
+}
+
+/// Largest config file read.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+
+/// `None` when the file does not exist. Parse errors are redacted (they can quote a value).
+fn read_yaml<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, SettingsError> {
+    let bytes = match read_checked(path, MAX_CONFIG_BYTES, Strictness::NoForeignWrite) {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(None),
+        Err(e) => {
+            return Err(SettingsError::Parse {
+                path: path.to_owned(),
+                msg: e.to_string(),
+            });
+        }
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| SettingsError::Parse {
+        path: path.to_owned(),
+        msg: "not UTF-8".into(),
+    })?;
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    serde_yaml_ng::from_str::<Option<T>>(text).map_err(|e| SettingsError::Parse {
+        path: path.to_owned(),
+        msg: Redactor::new(Vec::<String>::new()).redact(&e.to_string()),
+    })
+}
+
+/// The app secret goes to this host: TLS only, except a loopback fake in tests and rehearsals.
+fn check_domain(raw: &str) -> Result<(), String> {
+    let u = url::Url::parse(raw.trim()).map_err(|e| format!("not a URL ({e})"))?;
+    if !u.username().is_empty() || u.password().is_some() {
+        return Err("must not contain user info".into());
+    }
+    if u.query().is_some() || u.fragment().is_some() {
+        return Err("must not contain a query or fragment".into());
+    }
+    let loopback = match u.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(d)) => d.eq_ignore_ascii_case("localhost"),
+        None => return Err("needs a host".into()),
+    };
+    match u.scheme() {
+        "https" => Ok(()),
+        "http" if loopback => Ok(()),
+        s => Err(format!("must be https:// (got {s}://)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn home_with(files: &[(&str, &str)]) -> (tempfile::TempDir, UtHome) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let home = UtHome::new(dir.path());
+        std::fs::create_dir_all(home.config_dir()).unwrap();
+        for (name, body) in files {
+            std::fs::write(home.config_dir().join(name), body).unwrap();
+        }
+        (dir, home)
+    }
+
+    #[test]
+    fn empty_home_is_all_defaults() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let s = Settings::load(&UtHome::new(dir.path())).unwrap();
+        assert_eq!(s.owner_feishu, None);
+        assert_eq!(s.owner_name, None);
+        assert_eq!(s.feishu_mode, FeishuMode::Live);
+        assert_eq!(s.cardkit(), StreamConfig::default());
+        assert_eq!(s.lark_cli_home(), dir.path().join("lark"));
+        assert_eq!(
+            s.ack_reaction(),
+            Some(crate::feishu::reaction::ReactionConfig::default())
+        );
+    }
+
+    #[test]
+    fn reads_ts_files_ignoring_their_other_keys() {
+        let (_d, home) = home_with(&[
+            (
+                "people.yaml",
+                "owner:\n  name: Fake Owner\n  ids:\n    feishu: ou_fake_owner\n    wechat: x\nothers: []\n",
+            ),
+            (
+                "channels.yaml",
+                "outlets: { main: [client] }\nfeishu:\n  mode: shadow\n  admin_chat: oc_fake\n",
+            ),
+            (
+                "hub.yaml",
+                "feishu:\n  cardkit: { min_interval_ms: 250 }\noutbox: { tick_ms: 500, max_attempts: 2 }\ntriage: { interval_s: 5 }\n",
+            ),
+        ]);
+        let s = Settings::load(&home).unwrap();
+        assert_eq!(s.owner_feishu.as_deref(), Some("ou_fake_owner"));
+        assert_eq!(s.owner_name.as_deref(), Some("Fake Owner"));
+        assert_eq!(s.feishu_mode, FeishuMode::Shadow);
+        assert_eq!(s.cardkit().min_interval, Duration::from_millis(250));
+        assert_eq!(s.outbox_tick(), Duration::from_millis(500));
+        assert_eq!(s.sender().max_attempts, 2);
+        assert_eq!(s.triage_interval(), Duration::from_secs(5));
+        assert_eq!(
+            s.triage(&crate::timers::TimerClock::default())
+                .owner_ref
+                .as_deref(),
+            Some("ou_fake_owner")
+        );
+    }
+
+    #[test]
+    fn ack_reaction_can_be_turned_off_or_changed() {
+        let (_d, home) = home_with(&[(
+            "hub.yaml",
+            "feishu:\n  ack_reaction: { emoji: Typing, done_emoji: DONE }\n",
+        )]);
+        let r = Settings::load(&home).unwrap().ack_reaction().unwrap();
+        assert_eq!(
+            (r.working.as_str(), r.done.as_deref()),
+            ("Typing", Some("DONE"))
+        );
+        let (_d, home) =
+            home_with(&[("hub.yaml", "feishu:\n  ack_reaction: { enabled: false }\n")]);
+        assert_eq!(Settings::load(&home).unwrap().ack_reaction(), None);
+        let (_d, home) = home_with(&[("hub.yaml", "feishu:\n  ack_reaction: { emojii: x }\n")]);
+        assert!(Settings::load(&home).is_err(), "typos are refused");
+    }
+
+    #[test]
+    fn non_ascii_keys_give_a_clean_error_not_a_panic() {
+        let (_d, home) = home_with(&[("hub.yaml", "飞书:\n  域名: 机器人\n")]);
+        let e = Settings::load(&home).unwrap_err().to_string();
+        assert!(e.contains("hub.yaml"), "{e}");
+        let (_d, home) = home_with(&[("people.yaml", "owner: 机器人不在群里 [\n")]);
+        let e = Settings::load(&home).unwrap_err().to_string();
+        assert!(e.contains("people.yaml"), "{e}");
+    }
+
+    #[test]
+    fn feishu_domain_must_be_https_without_userinfo() {
+        for (d, ok) in [
+            ("https://open.feishu.example", true),
+            ("http://127.0.0.1:9", true),
+            ("http://localhost:9", true),
+            ("http://[::1]:9", true),
+            ("http://open.feishu.example", false),
+            ("https://user:pw@localhost", false),
+            ("https://x@localhost", false),
+            ("https://open.feishu.example/?a=b", false),
+            ("ftp://open.feishu.example", false),
+            ("not a url", false),
+        ] {
+            let (_d, home) = home_with(&[("hub.yaml", &format!("feishu:\n  domain: \"{d}\"\n"))]);
+            let r = Settings::load(&home);
+            assert_eq!(r.is_ok(), ok, "{d}: {r:?}");
+            if let Err(e) = r {
+                assert!(!e.to_string().contains("pw@"), "{e}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_or_linked_config_files_are_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, home) = home_with(&[("hub.yaml", "outbox: { tick_ms: 500 }\n")]);
+        let p = home.config_dir().join("hub.yaml");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let e = Settings::load(&home).unwrap_err().to_string();
+        assert!(e.contains("hub.yaml") && e.contains("writable"), "{e}");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Settings::load(&home).is_ok());
+        let other = d.path().join("elsewhere.yaml");
+        std::fs::write(&other, "owner: { ids: { feishu: ou_fake_other } }\n").unwrap();
+        std::os::unix::fs::symlink(&other, home.config_dir().join("people.yaml")).unwrap();
+        let e = Settings::load(&home).unwrap_err().to_string();
+        assert!(e.contains("people.yaml") && e.contains("symlink"), "{e}");
+    }
+
+    #[test]
+    fn hub_yaml_typos_are_refused_with_the_file_named() {
+        let (_d, home) = home_with(&[("hub.yaml", "feishu:\n  domian: http://x\n")]);
+        let e = Settings::load(&home).unwrap_err().to_string();
+        assert!(e.contains("hub.yaml"), "{e}");
+    }
+}

@@ -1,0 +1,31 @@
+[package]
+name = "ut-relay"
+description = "Ciphertext-only WSS relay library and standalone daemon (depends only on ut-protocol)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+futures-util = "=0.3.34"
+# Already in the tree (ut-protocol): resume tokens.
+getrandom = "=0.4.4"
+# relay.yaml; same versions ut-protocol already locks.
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_yaml_ng = "=0.10.0"
+thiserror = "=2.0.21"
+tokio = { version = "=1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite = "=0.30.0"
+tracing = "=0.1.44"
+tracing-subscriber = { version = "=0.3.23", features = ["env-filter"] }
+ut-protocol.workspace = true
+
+[dev-dependencies]
+# Test temp dirs clean themselves up (G3 transfer over the relay).
+tempfile = "=3.27.0"
+# G3 test sends real `/node/v1` blob messages (JSON); same version ut-protocol locks.
+serde_json = "=1.0.157"

@@ -2,23 +2,24 @@
 
 设计（`docs/DESIGN.md`、`docs/design/`）定做什么、为什么；这里定怎么搭：目录、协议、表、模块、施工顺序。两边对不上时，行为以设计为准，实现细节以这里为准；改了哪边都在同一个 PR 里把另一边对上。
 
-整体重写（T1）：新目录 `protocol/`、`hub/`、`node/`、`relay/`、`clients/`，`core/` 冻结，W7 切换后删。
+整体重写（T1）：第一代 TS 重写落在新目录 `protocol/`、`hub/`、`node/`、`relay/`、`clients/`，`core/` 冻结；**v0.30 起在集成分支 `refactor/rust-v030` 用 Rust 整体重来（见 [12-rust-migration.md](12-rust-migration.md)）**：`ut.db` 空库起步，S1 原地切换后清理旧 TS 目录与 `core/`。01–11 为第一代 TS 规约，只作参考。
 
 ## 文件
 
 | 文件 | 内容 |
 |---|---|
-| [01-layout.md](01-layout.md) | 目录、依赖方向、包、代码约定、跨平台、CI、部署 |
+| [01-layout.md](01-layout.md) | 目录、依赖方向、包、代码约定、跨平台、CI、部署（TS 基线） |
 | [02-protocol.md](02-protocol.md) | Noise 通道、应用帧、`client_ops`、大载荷、`/api/v1` 和 `/node/v1` 路由、节点调主的 MCP、版本 |
 | [03-hub.md](03-hub.md) | 主的模块：runner、tools、approvals、outbox、channels、push、proxy、api、link、tasks、improve、backup、cli、配置键变化 |
 | [04-schema.md](04-schema.md) | 新库全部表（取代 §底5）、`change_log` 触发器、清理和 blob GC、和旧库的差异、量级 |
 | [05-node.md](05-node.md) | 节点程序：适配器、统一事件、权限、MCP、worktree 和 CI、升级、安装配对 |
 | [06-relay.md](06-relay.md) | 中继、信封、主和设备的密钥、认证、配对、设备管理、角色、开关 |
-| [07-clients.md](07-clients.md) | 客户端：依赖、连接、store、不可信内容渲染、diff、Electron 壳、安卓、CI |
+| [07-clients.md](07-clients.md) | 客户端：依赖、连接、store、不可信内容渲染、diff、Electron 壳、安卓、CI（TS 基线） |
 | [08-probes.md](08-probes.md) | W0 探针 P1–P11：门槛和退路，结果写回这里 |
-| [09-waves.md](09-waves.md) | 波次 W0–W7、重建数据、演练对账、切换和退回 |
+| [09-waves.md](09-waves.md) | 波次 W0–W7、重建数据、演练对账、切换和退回（TS 基线） |
 | [10-port.md](10-port.md) | 旧代码逐文件去向、能照搬的件、§附2.21 的代码事实 |
 | [11-cutover.md](11-cutover.md) | W7 切换手册：布局、先导后补、预检、步骤和退回、冒烟、彩排 |
+| [**12-rust-migration.md**](12-rust-migration.md) | **v0.30 唯一施工真源：我定的 D1–D16、整体形态、角色→agent、底线怎么守、长任务韧性、客户端、飞书重做、6 个 crate、探针、波次 S0–S3 与原地切换** |
 | [log.md](log.md) | 施工记录：每波状态、PR、验收、断点、等你过目 |
 
 ## 决定（2026-11-27）

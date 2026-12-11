@@ -1,0 +1,59 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ut-protocol",
+    "crates/ut-relay",
+    "crates/ut-hub",
+    "crates/ut-node",
+    "crates/ut-client",
+    "crates/ut-app",
+    # Ops tool for the VPS (12 §7.2 G1), not one of the six product crates: std + Ed25519/SHA-256 only.
+    "deploy/v030/ut-deploy",
+]
+
+[workspace.package]
+version = "0.30.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+
+[workspace.lints.rust]
+# FFI goes through wrapper crates (keyring-core stores, rfd, tray-icon) where possible; unavoidable FFI lives in a
+# per-crate `ffi` module with `#![allow(unsafe_code)]` and a SAFETY comment per block (12-rust-migration.md §7).
+unsafe_code = "deny"
+unreachable_pub = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "warn"
+
+[workspace.dependencies]
+ut-protocol = { path = "crates/ut-protocol" }
+ut-client = { path = "crates/ut-client" }
+
+# longbridge/nsh v0.8.1 (pinned by commit SHA; crates.io `nsh` is an unrelated crate).
+nsh-core = { git = "https://github.com/longbridge/nsh.git", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", features = ["svg"] }
+nsh-base = { git = "https://github.com/longbridge/nsh.git", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false, features = ["editor", "highlight"] }
+nsh-platform-macos = { git = "https://github.com/longbridge/nsh.git", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false, features = ["editor", "highlight", "svg"] }
+nsh-platform-linux = { git = "https://github.com/longbridge/nsh.git", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false, features = ["editor", "highlight", "svg"] }
+nsh-platform-windows = { git = "https://github.com/longbridge/nsh.git", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false, features = ["editor", "highlight", "svg"] }
+nsh-engine = { git = "https://github.com/longbridge/nsh.git", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false }
+nsh-testing = { git = "https://github.com/longbridge/nsh.git", rev = "98b97b1cca7ee1a316e22747458d11c112b44c47", default-features = false }
+
+# P1 reuse list (12 §7.1): streaming Markdown parser & native directory picker.
+pulldown-cmark = { version = "=0.13.6", default-features = false }
+rfd = "=0.18.0"
+
+# Optimize third-party dependencies in dev builds so pure-Rust NSH UI
+# and SQLite/crypto stay fast while keeping workspace crates at opt-level = 0 for <2s incremental builds.
+[profile.dev]
+opt-level = 0
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

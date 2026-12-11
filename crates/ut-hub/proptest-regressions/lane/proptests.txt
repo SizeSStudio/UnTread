@@ -1,0 +1,11 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 090bc7f5c738270b463cf9593db2f3103c2f7d872043f48e96ba9651937c6978 # shrinks to ops = [Post { lane: 0, owner: false, user: false, exclusive: false, defer: 0 }, Post { lane: 0, owner: false, user: false, exclusive: false, defer: 0 }, Post { lane: 0, owner: false, user: false, exclusive: false, defer: 0 }, Post { lane: 0, owner: false, user: false, exclusive: false, defer: 0 }, Post { lane: 0, owner: false, user: false, exclusive: false, defer: 0 }, Post { lane: 2, owner: true, user: false, exclusive: true, defer: 0 }, Post { lane: 0, owner: false, user: false, exclusive: false, defer: 0 }, Post { lane: 2, owner: true, user: true, exclusive: false, defer: 0 }, Tick(7), Post { lane: 0, owner: false, user: false, exclusive: false, defer: 0 }, Begin { lane: 2, new_session: false }, Tick(7)]
+cc c8452d406b92dd169c364e7a709a83b6ac08e9fa2d067d4bbd7ef01ee44f94cd # shrinks to ops = [Seat { phase: 1, holder: true }, Post { lane: 0, owner: false, user: false, exclusive: false, defer: 0 }, Tick(7)]
+cc 9bfa5140f0737275b4821661a5941b4eec5763af8c148aa23a0741b52e5c2c03 # shrinks to ops = [Seat { phase: 0, holder: false }, RawUser(0), Tick(7)]
+cc 103688b299728867a873d9cf369a6b6cfb71ed11fb9c48529673de26a0cfad33 # shrinks to ops = [Post { lane: 0, owner: false, user: false, exclusive: false, defer: 0 }, Post { lane: 0, owner: false, user: false, exclusive: false, defer: 0 }, Post { lane: 2, owner: false, user: false, exclusive: false, defer: 0 }, Tick(7), Begin { lane: 2, new_session: false }, Restart(0)]
+cc c4fef49ea986554883df5e23361637dd55aab0e41ad28ed43fb8da0415ba3b9a # shrinks to ops = [RawUser(2), Tick(7), RawUser(2), Begin { lane: 2, new_session: false }, Restart(0), Tick(7), Begin { lane: 2, new_session: false }, Restart(0)]

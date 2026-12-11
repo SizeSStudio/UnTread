@@ -1,0 +1,188 @@
+//! Writing to `inputs`: post (deduped), withdraw, resume after interruption.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use ut_protocol::api::policy::FEISHU_CHAT_LANE_PREFIX;
+use ut_protocol::api::types::{InputId, LaneId, OriginKind, RunId};
+use ut_protocol::api::views::{EntityKind, EntityRef, ThreadKind, WaitingKind, WaitingView};
+
+use super::{GROUP_SOURCE, InputKind, LaneError, LaneEvent, Posted, wire_parse, wire_str};
+use crate::store::{ChangeOp, WriteTx};
+
+/// Queues `ev` on its lane inside the caller's transaction. Commit order is delivery order.
+///
+/// A replay of the same `(source, source_msg_id)` returns the first row and changes nothing, so posters
+/// can retry freely and ack their source only after this commits.
+///
+/// `kind = user` is only accepted from `origin = owner` ([`LaneError::UserFromNonOwner`]): `user` is what
+/// may interject into an owner run, and an owner run can read all of `self/`.
+///
+/// Group-sourced input (`source = feishu_group`) only goes to a group mirror lane (`feishu:chat:*`, kind
+/// `feishu`) ([`LaneError::GroupInputOffMirror`]): the venue is the lane's, so group text on any other lane
+/// would run with that lane's wider `self/` scope.
+pub fn post_in_tx(tx: &WriteTx<'_>, ev: &LaneEvent) -> Result<Posted, LaneError> {
+    if ev.kind == InputKind::User && ev.origin.kind != OriginKind::Owner {
+        return Err(LaneError::UserFromNonOwner(ev.origin.kind));
+    }
+    if ev.payload.passive && (ev.origin.kind != OriginKind::System || ev.payload.exclusive) {
+        return Err(LaneError::BadPassive(ev.origin.kind));
+    }
+    if let Some(id) = existing(tx, ev)? {
+        return Ok(Posted {
+            input: id,
+            duplicate: true,
+        });
+    }
+    let lane_kind: Option<String> = tx
+        .prepare_cached("SELECT kind FROM lanes WHERE id = ?1")?
+        .query_row([&ev.lane.0], |r| r.get(0))
+        .optional()?;
+    let Some(lane_kind) = lane_kind else {
+        return Err(LaneError::UnknownLane(ev.lane.clone()));
+    };
+    if ev.source == GROUP_SOURCE && !is_group_mirror(&ev.lane, &lane_kind) {
+        return Err(LaneError::GroupInputOffMirror(ev.lane.clone()));
+    }
+    let payload = serde_json::to_string(&ev.payload)?;
+    tx.prepare_cached(
+        "INSERT INTO inputs(lane, kind, source, source_msg_id, origin_kind, origin_label, device_id,
+                            payload_json, status, not_before, ts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'received', ?9, ?10)",
+    )?
+    .execute(params![
+        ev.lane.0,
+        ev.kind.as_str(),
+        ev.source,
+        ev.source_msg_id,
+        wire_str(&ev.origin.kind),
+        ev.origin.label,
+        ev.device.as_ref().map(|d| d.0.as_str()),
+        payload,
+        ev.not_before,
+        tx.now(),
+    ])?;
+    Ok(Posted {
+        input: InputId(tx.last_insert_rowid().to_string()),
+        duplicate: false,
+    })
+}
+
+/// A Feishu group mirror lane: kind `feishu`, id `feishu:chat:*` (its venue is `Group`).
+fn is_group_mirror(lane: &LaneId, kind: &str) -> bool {
+    wire_parse::<ThreadKind>(kind) == Some(ThreadKind::Feishu)
+        && lane.0.starts_with(FEISHU_CHAT_LANE_PREFIX)
+}
+
+fn existing(tx: &WriteTx<'_>, ev: &LaneEvent) -> rusqlite::Result<Option<InputId>> {
+    tx.prepare_cached("SELECT id FROM inputs WHERE source = ?1 AND source_msg_id = ?2")?
+        .query_row(params![ev.source, ev.source_msg_id], |r| r.get::<_, i64>(0))
+        .optional()
+        .map(|id| id.map(|i| InputId(i.to_string())))
+}
+
+/// Withdraws a queued input. Only `received` ones: once a run took it, it is the agent's.
+pub fn withdraw_in_tx(tx: &WriteTx<'_>, input: &InputId) -> Result<bool, LaneError> {
+    let Ok(id) = input.0.parse::<i64>() else {
+        return Ok(false);
+    };
+    let n = tx
+        .prepare_cached(
+            "UPDATE inputs SET status = 'withdrawn' WHERE id = ?1 AND status = 'received'",
+        )?
+        .execute([id])?;
+    Ok(n == 1)
+}
+
+/// "Continue" on a lane: re-queues the inputs of the lane's most recently interrupted run that still
+/// has interrupted inputs. Older interrupted runs stay as their own `needs_you` items
+/// ([`interrupted_waiting`]) and resume through [`resume_run_in_tx`].
+pub fn resume_interrupted_in_tx(tx: &WriteTx<'_>, lane: &LaneId) -> Result<usize, LaneError> {
+    let run: Option<String> = tx
+        .prepare_cached(
+            "SELECT r.id FROM runs r
+             WHERE r.lane = ?1 AND r.status = 'interrupted'
+               AND EXISTS (SELECT 1 FROM inputs i WHERE i.run_id = r.id AND i.status = 'interrupted')
+             ORDER BY r.ended_at DESC, r.rowid DESC LIMIT 1",
+        )?
+        .query_row([&lane.0], |r| r.get(0))
+        .optional()?;
+    match run {
+        Some(run) => resume_run_in_tx(tx, &RunId(run)),
+        None => Ok(0),
+    }
+}
+
+/// The owner said "continue" on one run that was interrupted (schema.md `runs`: a run that may have had
+/// side effects never re-runs on its own). Only that run's inputs queue again.
+pub fn resume_run_in_tx(tx: &WriteTx<'_>, run: &RunId) -> Result<usize, LaneError> {
+    let n = tx
+        .prepare_cached(
+            "UPDATE inputs SET status = 'received', run_id = NULL, interject_applied = NULL
+             WHERE run_id = ?1 AND status = 'interrupted'",
+        )?
+        .execute([&run.0])?;
+    if n > 0 {
+        tx.emit(EntityKind::Waiting, &waiting_id(run), ChangeOp::Delete)?;
+    }
+    Ok(n)
+}
+
+/// The owner chose not to continue an interrupted run: its interrupted inputs become `dropped` (kept, never
+/// queued again) and its「等你」item goes away. Returns how many inputs were dropped; 0 if the run has none
+/// left (already resumed or abandoned).
+pub fn abandon_run_in_tx(tx: &WriteTx<'_>, run: &RunId) -> Result<usize, LaneError> {
+    let n = tx
+        .prepare_cached(
+            "UPDATE inputs SET status = 'dropped', interject_applied = NULL
+             WHERE run_id = ?1 AND status = 'interrupted'",
+        )?
+        .execute([&run.0])?;
+    if n > 0 {
+        tx.emit(EntityKind::Waiting, &waiting_id(run), ChangeOp::Delete)?;
+    }
+    Ok(n)
+}
+
+pub(super) fn waiting_id(run: &RunId) -> String {
+    format!("run:{}", run.0)
+}
+
+/// `needs_you` items for runs that were interrupted and still hold inputs (hub restart mid-turn,
+/// whatever the run's origin, timers included). The waiting aggregator merges these into「等你 N」.
+pub fn interrupted_waiting(conn: &Connection) -> Result<Vec<WaitingView>, LaneError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT r.id, r.lane, l.project_id, COALESCE(r.ended_at, r.started_at), count(i.id)
+         FROM runs r
+         JOIN inputs i ON i.run_id = r.id AND i.status = 'interrupted'
+         LEFT JOIN lanes l ON l.id = r.lane
+         WHERE r.status = 'interrupted'
+         GROUP BY r.id ORDER BY 4 DESC",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (run, lane, project, since, n) = row?;
+        let run = RunId(run);
+        out.push(WaitingView {
+            id: waiting_id(&run),
+            kind: WaitingKind::NeedsYou,
+            title: format!("这一轮中断了（{n} 条输入），要不要继续"),
+            target: EntityRef {
+                entity: EntityKind::Run,
+                id: run.0,
+            },
+            lane: Some(LaneId(lane)),
+            project_id: project.map(ut_protocol::api::types::ProjectId),
+            since,
+            rank: 0,
+        });
+    }
+    Ok(out)
+}

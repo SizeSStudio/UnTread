@@ -1,0 +1,1311 @@
+//! Rows → `/api/v1` views. Every view is read fresh when sent (`change_log` only says *what* changed),
+//! so replays are idempotent and intermediate states may be skipped (§触6.4).
+//!
+//! Values this build does not know (a newer writer's enum value) degrade to the least surprising variant
+//! instead of failing the whole read.
+
+use std::collections::BTreeMap;
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use ut_protocol::api::policy::is_seat_lane;
+use ut_protocol::api::project::{
+    ActionNodeKeyword, ActionNodeSel, ActionRun, ProjectFile, SourceSpec,
+};
+use ut_protocol::api::roles::AgentChoice;
+use ut_protocol::api::types::*;
+use ut_protocol::api::views::*;
+
+use crate::config::roles::{ALL_ROLES, RoleTable, native_tools_open};
+use crate::lane::{InputPayload, wire_parse};
+
+/// Longest `InputView.preview`.
+const PREVIEW_CHARS: usize = 120;
+
+fn json<T: serde::de::DeserializeOwned>(s: Option<String>) -> Option<T> {
+    s.and_then(|s| serde_json::from_str(&s).ok())
+}
+
+fn agent_or_unknown(s: &str) -> AgentSpec {
+    serde_json::from_str(s).unwrap_or_else(|_| AgentSpec {
+        agent: AgentId("unknown".into()),
+        model: None,
+    })
+}
+
+// ---------------------------------------------------------------- threads, runs, inputs
+
+const THREAD_COLS: &str =
+    "l.id, l.kind, l.domain, l.title, l.project_id, l.role, l.agent_override_json,
+    l.pinned, l.archived, l.created_at, l.last_item_at, l.task_id, l.workdir_json,
+    (SELECT id FROM runs r WHERE r.lane = l.id AND r.status IN ('starting', 'running')),
+    (SELECT COUNT(*) FROM inputs i WHERE i.lane = l.id AND i.status = 'received'
+                                        AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json, '$.passive') END IS NOT 1),
+    (SELECT COUNT(*) FROM approvals a WHERE a.origin_lane = l.id AND a.status = 'pending'
+                                           AND a.kind IN ('glance', 'ask')),
+    (SELECT COUNT(*) FROM inputs i WHERE i.lane = l.id AND i.status = 'interrupted')";
+
+fn thread_row(r: &Row<'_>) -> rusqlite::Result<ThreadView> {
+    let kind = wire_parse(&r.get::<_, String>(1)?).unwrap_or(ThreadKind::General);
+    let archived: bool = r.get(8)?;
+    let current_run: Option<String> = r.get(13)?;
+    let queued: i64 = r.get(14)?;
+    let waits: i64 = r.get(15)?;
+    let interrupted: i64 = r.get(16)?;
+    let status = if archived {
+        ThreadStatus::Archived
+    } else if current_run.is_some() && waits > 0 {
+        ThreadStatus::Waiting
+    } else if current_run.is_some() {
+        ThreadStatus::Running
+    } else if interrupted > 0 {
+        ThreadStatus::Interrupted
+    } else if queued > 0 {
+        ThreadStatus::Queued
+    } else {
+        ThreadStatus::Idle
+    };
+    Ok(ThreadView {
+        id: LaneId(r.get(0)?),
+        kind,
+        domain: wire_parse(&r.get::<_, String>(2)?).unwrap_or(Domain::Work),
+        title: r.get(3)?,
+        project_id: r.get::<_, Option<String>>(4)?.map(ProjectId),
+        role: wire_parse(&r.get::<_, String>(5)?).unwrap_or(RoleName::Main),
+        agent_override: json(r.get(6)?),
+        status,
+        pinned: r.get(7)?,
+        created_at: r.get(9)?,
+        last_item_at: r.get(10)?,
+        task_id: r.get::<_, Option<String>>(11)?.map(TaskId),
+        workdir: json(r.get(12)?),
+        current_run: current_run.map(RunId),
+        queued_inputs: queued.max(0) as u32,
+    })
+}
+
+pub fn thread(c: &Connection, lane: &str) -> rusqlite::Result<Option<ThreadView>> {
+    c.prepare_cached(&format!(
+        "SELECT {THREAD_COLS} FROM lanes l WHERE l.id = ?1"
+    ))?
+    .query_row([lane], thread_row)
+    .optional()
+}
+
+/// Sort key for thread pages: newest activity first.
+const THREAD_ORDER: &str = "COALESCE(l.last_item_at, l.created_at)";
+
+/// `(threads, next)`; `before` is the previous page's `next` (`<sortkey>|<id>`).
+pub fn threads(
+    c: &Connection,
+    project: Option<&str>,
+    archived: Option<bool>,
+    before: Option<&str>,
+    limit: u32,
+) -> rusqlite::Result<(Vec<ThreadView>, Option<String>)> {
+    let (bk, bid) = parse_cursor(before);
+    let sql = format!(
+        "SELECT {THREAD_COLS}, {THREAD_ORDER} FROM lanes l
+         WHERE (?1 IS NULL OR l.project_id = ?1) AND (?2 IS NULL OR l.archived = ?2)
+           AND (?3 IS NULL OR ({THREAD_ORDER}, l.id) < (?3, ?4))
+         ORDER BY {THREAD_ORDER} DESC, l.id DESC LIMIT ?5"
+    );
+    let mut out = Vec::new();
+    let mut last_key = None;
+    let mut stmt = c.prepare_cached(&sql)?;
+    let rows = stmt.query_map(
+        params![project, archived, bk, bid, i64::from(limit) + 1],
+        |r| Ok((thread_row(r)?, r.get::<_, i64>(17)?)),
+    )?;
+    for row in rows {
+        let (t, key) = row?;
+        if out.len() == limit as usize {
+            let next = last_key.map(|(k, id): (i64, String)| format!("{k}|{id}"));
+            return Ok((out, next));
+        }
+        last_key = Some((key, t.id.0.clone()));
+        out.push(t);
+    }
+    Ok((out, None))
+}
+
+fn parse_cursor(c: Option<&str>) -> (Option<i64>, Option<String>) {
+    match c.and_then(|c| c.split_once('|')) {
+        Some((k, id)) => (k.parse().ok(), Some(id.to_owned())),
+        None => (None, None),
+    }
+}
+
+/// Generic page helper for prefixed-id tables ordered by `created_at` (approvals, outbox, tasks, reviews).
+fn cursor_page<T>(rows: Vec<(T, i64, String)>, limit: u32) -> (Vec<T>, Option<String>) {
+    let mut out = Vec::new();
+    let mut next = None;
+    for (i, (v, k, id)) in rows.into_iter().enumerate() {
+        if i == limit as usize {
+            break;
+        }
+        next = Some(format!("{k}|{id}"));
+        out.push(v);
+    }
+    let full = out.len() == limit as usize;
+    (out, if full { next } else { None })
+}
+
+const RUN_COLS: &str =
+    "id, lane, status, origin_kind, origin_label, agent_json, node_id, epoch, attempt,
+    started_at, ended_at, stop_reason, native_tools_open";
+
+fn run_row(r: &Row<'_>) -> rusqlite::Result<RunView> {
+    Ok(RunView {
+        id: RunId(r.get(0)?),
+        lane: LaneId(r.get(1)?),
+        status: wire_parse(&r.get::<_, String>(2)?).unwrap_or(RunStatus::Failed),
+        origin: Origin {
+            kind: wire_parse(&r.get::<_, String>(3)?).unwrap_or(OriginKind::Other),
+            label: r.get(4)?,
+        },
+        agent: agent_or_unknown(&r.get::<_, String>(5)?),
+        node: r.get::<_, Option<String>>(6)?.map(DeviceId),
+        epoch: r.get::<_, Option<i64>>(7)?.map(|e| e as Epoch),
+        attempt: r.get(8)?,
+        started_at: r.get(9)?,
+        ended_at: r.get(10)?,
+        stop_reason: r.get(11)?,
+        native_tools_unrestricted: r.get::<_, i64>(12)? != 0,
+    })
+}
+
+pub fn run(c: &Connection, id: &str) -> rusqlite::Result<Option<RunView>> {
+    c.prepare_cached(&format!("SELECT {RUN_COLS} FROM runs WHERE id = ?1"))?
+        .query_row([id], run_row)
+        .optional()
+}
+
+pub fn active_runs(c: &Connection) -> rusqlite::Result<Vec<RunView>> {
+    c.prepare_cached(&format!(
+        "SELECT {RUN_COLS} FROM runs WHERE status IN ('starting', 'running') ORDER BY started_at"
+    ))?
+    .query_map([], run_row)?
+    .collect()
+}
+
+const INPUT_COLS: &str =
+    "id, lane, origin_kind, origin_label, status, ts, payload_json, interject_applied, run_id";
+
+fn input_row(r: &Row<'_>) -> rusqlite::Result<InputView> {
+    let payload: InputPayload = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
+    Ok(InputView {
+        id: InputId(r.get::<_, i64>(0)?.to_string()),
+        lane: LaneId(r.get(1)?),
+        origin: Origin {
+            kind: wire_parse(&r.get::<_, String>(2)?).unwrap_or(OriginKind::Other),
+            label: r.get(3)?,
+        },
+        status: wire_parse(&r.get::<_, String>(4)?).unwrap_or(InputStatus::Failed),
+        ts: r.get(5)?,
+        preview: payload.text.chars().take(PREVIEW_CHARS).collect(),
+        interject_applied: r.get::<_, Option<i64>>(7)?.map(|v| v == 1),
+        run_id: r.get::<_, Option<String>>(8)?.map(RunId),
+    })
+}
+
+pub fn input(c: &Connection, id: &str) -> rusqlite::Result<Option<InputView>> {
+    let Ok(n) = id.parse::<i64>() else {
+        return Ok(None);
+    };
+    c.prepare_cached(&format!("SELECT {INPUT_COLS} FROM inputs WHERE id = ?1"))?
+        .query_row([n], input_row)
+        .optional()
+}
+
+// ---------------------------------------------------------------- timeline
+
+const ITEM_COLS: &str =
+    "id, lane, run_id, kind, status, ts, ended_at, author_json, text, truncated, tool_json";
+
+fn item_row(r: &Row<'_>) -> rusqlite::Result<TimelineItem> {
+    Ok(TimelineItem {
+        id: ItemId(r.get::<_, i64>(0)?.to_string()),
+        lane: LaneId(r.get(1)?),
+        run_id: r.get::<_, Option<String>>(2)?.map(RunId),
+        kind: wire_parse(&r.get::<_, String>(3)?).unwrap_or(ItemKind::Notice),
+        status: wire_parse(&r.get::<_, String>(4)?).unwrap_or(ItemStatus::Done),
+        ts: r.get(5)?,
+        ended_at: r.get(6)?,
+        author: json(r.get(7)?),
+        text: r.get(8)?,
+        truncated: r.get(9)?,
+        tool: json(r.get(10)?),
+        origin: None,
+        input: None,
+        attachments: Vec::new(),
+    })
+}
+
+/// An owner/other input as a `kind = user` timeline entry (`id = in:<input>`).
+fn input_item_row(r: &Row<'_>) -> rusqlite::Result<TimelineItem> {
+    let id: i64 = r.get(0)?;
+    let payload: InputPayload = serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default();
+    let status: String = r.get(4)?;
+    Ok(TimelineItem {
+        id: ItemId(format!("in:{id}")),
+        lane: LaneId(r.get(1)?),
+        run_id: r.get::<_, Option<String>>(8)?.map(RunId),
+        kind: ItemKind::User,
+        status: match status.as_str() {
+            "failed" | "dropped" => ItemStatus::Failed,
+            "withdrawn" => ItemStatus::Cancelled,
+            _ => ItemStatus::Done,
+        },
+        ts: r.get(5)?,
+        ended_at: None,
+        author: None,
+        text: Some(payload.text),
+        truncated: false,
+        tool: None,
+        origin: Some(Origin {
+            kind: wire_parse(&r.get::<_, String>(2)?).unwrap_or(OriginKind::Other),
+            label: r.get(3)?,
+        }),
+        input: Some(InputId(id.to_string())),
+        attachments: payload.attachments,
+    })
+}
+
+pub fn item(c: &Connection, id: &str) -> rusqlite::Result<Option<TimelineItem>> {
+    if let Some(input) = id.strip_prefix("in:") {
+        let Ok(n) = input.parse::<i64>() else {
+            return Ok(None);
+        };
+        return c
+            .prepare_cached(&format!("SELECT {INPUT_COLS} FROM inputs WHERE id = ?1"))?
+            .query_row([n], input_item_row)
+            .optional();
+    }
+    let Ok(n) = id.parse::<i64>() else {
+        return Ok(None);
+    };
+    c.prepare_cached(&format!("SELECT {ITEM_COLS} FROM run_items WHERE id = ?1"))?
+        .query_row([n], item_row)
+        .optional()
+}
+
+/// Newest first; inputs and run items merged by `(ts, class, id)` (an input sorts before an item at the
+/// same millisecond). `(items, more)`.
+pub fn thread_items(
+    c: &Connection,
+    lane: &str,
+    before: Option<&str>,
+    limit: u32,
+) -> rusqlite::Result<(Vec<TimelineItem>, bool)> {
+    // Cursor key of `before` (or +∞).
+    let key: (i64, i64, i64) = match before {
+        Some(b) => match b.strip_prefix("in:") {
+            Some(n) => match n.parse::<i64>() {
+                Ok(n) => c
+                    .query_row("SELECT ts FROM inputs WHERE id = ?1", [n], |r| r.get(0))
+                    .optional()?
+                    .map_or((i64::MAX, 0, 0), |ts| (ts, 0, n)),
+                Err(_) => (i64::MAX, 0, 0),
+            },
+            None => match b.parse::<i64>() {
+                Ok(n) => c
+                    .query_row("SELECT ts FROM run_items WHERE id = ?1", [n], |r| r.get(0))
+                    .optional()?
+                    .map_or((i64::MAX, 0, 0), |ts| (ts, 1, n)),
+                Err(_) => (i64::MAX, 0, 0),
+            },
+        },
+        None => (i64::MAX, 2, 0),
+    };
+    let take = i64::from(limit) + 1;
+    let mut all: Vec<((i64, i64, i64), TimelineItem)> = Vec::new();
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {INPUT_COLS} FROM inputs
+         WHERE lane = ?1 AND (ts, 0, id) < (?2, ?3, ?4)
+         ORDER BY ts DESC, id DESC LIMIT ?5"
+    ))?;
+    for row in stmt.query_map(params![lane, key.0, key.1, key.2, take], |r| {
+        Ok((
+            (r.get::<_, i64>(5)?, 0, r.get::<_, i64>(0)?),
+            input_item_row(r)?,
+        ))
+    })? {
+        all.push(row?);
+    }
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {ITEM_COLS} FROM run_items
+         WHERE lane = ?1 AND (ts, 1, id) < (?2, ?3, ?4)
+         ORDER BY ts DESC, id DESC LIMIT ?5"
+    ))?;
+    for row in stmt.query_map(params![lane, key.0, key.1, key.2, take], |r| {
+        Ok(((r.get::<_, i64>(5)?, 1, r.get::<_, i64>(0)?), item_row(r)?))
+    })? {
+        all.push(row?);
+    }
+    all.sort_by_key(|x| std::cmp::Reverse(x.0));
+    let more = all.len() > limit as usize;
+    all.truncate(limit as usize);
+    Ok((all.into_iter().map(|(_, i)| i).collect(), more))
+}
+
+/// Items still streaming (for the `Snapshot` frames sent after a subscribe).
+pub fn streaming_items(c: &Connection) -> rusqlite::Result<Vec<TimelineItem>> {
+    c.prepare_cached(&format!(
+        "SELECT {ITEM_COLS} FROM run_items WHERE status = 'streaming' ORDER BY id"
+    ))?
+    .query_map([], item_row)?
+    .collect()
+}
+
+// ---------------------------------------------------------------- approvals, outbox
+
+const APPROVAL_COLS: &str =
+    "a.id, a.kind, a.status, a.origin_lane, a.task_id, a.outbox_id, a.review_id,
+    a.forwarded, a.draft_version, a.created_at, a.expires_at, a.title, a.detail, a.options_json,
+    a.decided_at, a.decided_via, (SELECT identity FROM outbox o WHERE o.id = a.outbox_id)";
+
+fn approval_row(r: &Row<'_>) -> rusqlite::Result<ApprovalView> {
+    let kind = wire_parse(&r.get::<_, String>(1)?).unwrap_or(ApprovalKind::Glance);
+    let raw_detail: String = r.get(12)?;
+    let detail = if kind == ApprovalKind::Glance {
+        serde_json::from_str::<serde_json::Value>(&raw_detail)
+            .ok()
+            .and_then(|v| {
+                v.get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or(raw_detail)
+    } else {
+        raw_detail
+    };
+    Ok(ApprovalView {
+        id: ApprovalId(r.get(0)?),
+        kind,
+        status: wire_parse(&r.get::<_, String>(2)?).unwrap_or(ApprovalStatus::Voided),
+        origin_lane: LaneId(r.get(3)?),
+        task_id: r.get::<_, Option<String>>(4)?.map(TaskId),
+        outbox_id: r.get::<_, Option<String>>(5)?.map(OutboxId),
+        identity: r.get::<_, Option<String>>(16)?.and_then(|s| wire_parse(&s)),
+        review_id: r.get::<_, Option<String>>(6)?.map(ReviewId),
+        forwarded: r.get(7)?,
+        draft_version: r.get(8)?,
+        created_at: r.get(9)?,
+        expires_at: r.get(10)?,
+        title: r.get(11)?,
+        detail,
+        options: serde_json::from_str(&r.get::<_, String>(13)?).unwrap_or_default(),
+        decided_at: r.get(14)?,
+        decided_via: r.get(15)?,
+    })
+}
+
+pub fn approval(c: &Connection, id: &str) -> rusqlite::Result<Option<ApprovalView>> {
+    c.prepare_cached(&format!(
+        "SELECT {APPROVAL_COLS} FROM approvals a WHERE a.id = ?1"
+    ))?
+    .query_row([id], approval_row)
+    .optional()
+}
+
+pub fn approvals(
+    c: &Connection,
+    status: Option<ApprovalStatus>,
+    lane: Option<&str>,
+    before: Option<&str>,
+    limit: u32,
+) -> rusqlite::Result<(Vec<ApprovalView>, Option<String>)> {
+    let (bk, bid) = parse_cursor(before);
+    let status = status.map(|s| crate::lane::wire_str(&s));
+    let rows = c
+        .prepare_cached(&format!(
+            "SELECT {APPROVAL_COLS} FROM approvals a
+             WHERE (?1 IS NULL OR a.status = ?1) AND (?2 IS NULL OR a.origin_lane = ?2)
+               AND (?3 IS NULL OR (a.created_at, a.id) < (?3, ?4))
+             ORDER BY a.created_at DESC, a.id DESC LIMIT ?5"
+        ))?
+        .query_map(params![status, lane, bk, bid, i64::from(limit) + 1], |r| {
+            let v = approval_row(r)?;
+            let k = v.created_at;
+            let id = v.id.0.clone();
+            Ok((v, k, id))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(cursor_page(rows, limit))
+}
+
+const OUTBOX_COLS: &str = "id, project_id, origin_lane, origin_kind, origin_label, channel, target_display,
+    identity, body, meta_json, draft_version, content_hash, status, confirm_required, preflight_json,
+    approval_id, attempts, send_by, sent_at, error_json, created_at, updated_at";
+
+fn outbox_row(r: &Row<'_>) -> rusqlite::Result<OutboxView> {
+    Ok(OutboxView {
+        id: OutboxId(r.get(0)?),
+        project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
+        origin_lane: LaneId(r.get(2)?),
+        origin: Origin {
+            kind: wire_parse(&r.get::<_, String>(3)?).unwrap_or(OriginKind::Other),
+            label: r.get(4)?,
+        },
+        channel: wire_parse(&r.get::<_, String>(5)?).unwrap_or(ChannelKind::FeishuDm),
+        target: TargetView {
+            display: r.get(6)?,
+            detail: None,
+        },
+        identity: wire_parse(&r.get::<_, String>(7)?).unwrap_or(Identity::Owner),
+        text: r.get(8)?,
+        meta: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+        draft_version: r.get(10)?,
+        content_hash: r.get(11)?,
+        status: wire_parse(&r.get::<_, String>(12)?).unwrap_or(OutboxStatus::Unknown),
+        confirm_required: r.get(13)?,
+        preflight: json(r.get(14)?),
+        approval_id: r.get::<_, Option<String>>(15)?.map(ApprovalId),
+        attempts: r.get(16)?,
+        send_by: r.get(17)?,
+        sent_at: r.get(18)?,
+        error: json(r.get(19)?),
+        created_at: r.get(20)?,
+        updated_at: r.get(21)?,
+    })
+}
+
+pub fn outbox(c: &Connection, id: &str) -> rusqlite::Result<Option<OutboxView>> {
+    c.prepare_cached(&format!("SELECT {OUTBOX_COLS} FROM outbox WHERE id = ?1"))?
+        .query_row([id], outbox_row)
+        .optional()
+}
+
+/// Not yet terminal (for `Bootstrap`).
+const OUTBOX_OPEN: &str =
+    "('queued_unsent', 'approved', 'sending', 'awaiting_auth', 'failed', 'unknown')";
+
+pub fn outbox_page(
+    c: &Connection,
+    project: Option<&str>,
+    status: Option<OutboxStatus>,
+    open_only: bool,
+    before: Option<&str>,
+    limit: u32,
+) -> rusqlite::Result<(Vec<OutboxView>, Option<String>)> {
+    let (bk, bid) = parse_cursor(before);
+    let status = status.map(|s| crate::lane::wire_str(&s));
+    let rows = c
+        .prepare_cached(&format!(
+            "SELECT {OUTBOX_COLS} FROM outbox
+             WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR status = ?2)
+               AND (?3 = 0 OR status IN {OUTBOX_OPEN})
+               AND (?4 IS NULL OR (created_at, id) < (?4, ?5))
+             ORDER BY created_at DESC, id DESC LIMIT ?6"
+        ))?
+        .query_map(
+            params![project, status, open_only, bk, bid, i64::from(limit) + 1],
+            |r| {
+                let v = outbox_row(r)?;
+                let k = v.created_at;
+                let id = v.id.0.clone();
+                Ok((v, k, id))
+            },
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(cursor_page(rows, limit))
+}
+
+// ---------------------------------------------------------------- tasks, reviews, progress
+
+const TASK_COLS: &str = "t.id, t.lane, t.origin_lane, t.goal, t.status, t.review_id, t.result_json,
+    t.created_at, t.ended_at, l.workdir_json, l.agent_override_json, l.role";
+
+fn task_row(c: &Connection, r: &Row<'_>, roles: &RoleTable) -> rusqlite::Result<TaskView> {
+    let lane: String = r.get(1)?;
+    let session: Option<(u32, String, String)> = c
+        .prepare_cached(
+            "SELECT attempt, node_id, agent_json FROM lane_sessions WHERE lane = ?1
+             ORDER BY attempt DESC LIMIT 1",
+        )?
+        .query_row([&lane], |s| Ok((s.get(0)?, s.get(1)?, s.get(2)?)))
+        .optional()?;
+    let role: RoleName = r
+        .get::<_, Option<String>>(11)?
+        .and_then(|s| wire_parse(&s))
+        .unwrap_or(RoleName::Main);
+    let agent = match (&session, json::<AgentSpec>(r.get(10)?)) {
+        (Some((_, _, a)), _) => agent_or_unknown(a),
+        (None, Some(a)) => a,
+        (None, None) => role_agent(roles, role),
+    };
+    let result: Option<serde_json::Value> = json(r.get(6)?);
+    Ok(TaskView {
+        id: TaskId(r.get(0)?),
+        lane: LaneId(lane.clone()),
+        origin_lane: r.get::<_, Option<String>>(2)?.map(LaneId),
+        goal: r.get(3)?,
+        status: wire_parse(&r.get::<_, String>(4)?).unwrap_or(TaskStatus::NeedsYou),
+        attempt: session.as_ref().map_or(0, |s| s.0),
+        node: session.map(|s| DeviceId(s.1)),
+        agent,
+        workdir: json(r.get(9)?),
+        segments: segments(c, &lane)?,
+        review_id: r.get::<_, Option<String>>(5)?.map(ReviewId),
+        created_at: r.get(7)?,
+        ended_at: r.get(8)?,
+        result_summary: result
+            .and_then(|v| v.get("summary").and_then(|s| s.as_str()).map(str::to_owned)),
+    })
+}
+
+fn segments(c: &Connection, lane: &str) -> rusqlite::Result<Vec<ExecSegment>> {
+    c.prepare_cached(
+        "SELECT agent_json, node_id, slot, epoch, attempt, repo, branch, base_commit, head_commit,
+                started_at, ended_at
+         FROM exec_segments WHERE lane = ?1 ORDER BY started_at, id",
+    )?
+    .query_map([lane], |r| {
+        let repo: Option<String> = r.get(5)?;
+        Ok(ExecSegment {
+            agent: agent_or_unknown(&r.get::<_, String>(0)?),
+            node: DeviceId(r.get(1)?),
+            slot: wire_parse(&r.get::<_, String>(2)?).unwrap_or(AgentSlot::Primary),
+            epoch: r.get::<_, Option<i64>>(3)?.map(|e| e as Epoch),
+            attempt: r.get(4)?,
+            range: match repo {
+                Some(repo) => Some(CommitRange {
+                    repo,
+                    branch: r.get(6)?,
+                    base: r.get(7)?,
+                    head: r.get(8)?,
+                }),
+                None => None,
+            },
+            started_at: r.get(9)?,
+            ended_at: r.get(10)?,
+        })
+    })?
+    .collect()
+}
+
+pub fn task(c: &Connection, id: &str, roles: &RoleTable) -> rusqlite::Result<Option<TaskView>> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {TASK_COLS} FROM tasks t LEFT JOIN lanes l ON l.id = t.lane WHERE t.id = ?1"
+    ))?;
+    let mut rows = stmt.query([id])?;
+    match rows.next()? {
+        Some(r) => task_row(c, r, roles).map(Some),
+        None => Ok(None),
+    }
+}
+
+const TASK_OPEN: &str = "('queued', 'running', 'waiting', 'waiting_node', 'needs_you')";
+
+pub fn tasks(
+    c: &Connection,
+    roles: &RoleTable,
+    status: Option<TaskStatus>,
+    open_only: bool,
+    before: Option<&str>,
+    limit: u32,
+) -> rusqlite::Result<(Vec<TaskView>, Option<String>)> {
+    let (bk, bid) = parse_cursor(before);
+    let status = status.map(|s| crate::lane::wire_str(&s));
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {TASK_COLS} FROM tasks t LEFT JOIN lanes l ON l.id = t.lane
+         WHERE (?1 IS NULL OR t.status = ?1) AND (?2 = 0 OR t.status IN {TASK_OPEN})
+           AND (?3 IS NULL OR (t.created_at, t.id) < (?3, ?4))
+         ORDER BY t.created_at DESC, t.id DESC LIMIT ?5"
+    ))?;
+    let mut rows = stmt.query(params![status, open_only, bk, bid, i64::from(limit) + 1])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let v = task_row(c, r, roles)?;
+        let k = v.created_at;
+        let id = v.id.0.clone();
+        out.push((v, k, id));
+    }
+    Ok(cursor_page(out, limit))
+}
+
+const REVIEW_COLS: &str =
+    "id, handoff_id, lane, repo, branch, base_commit, head_commit, status, verdict,
+    findings, task_id, created_at, changed_json, approval_id";
+
+fn review_row(r: &Row<'_>) -> rusqlite::Result<ReviewView> {
+    Ok(ReviewView {
+        id: ReviewId(r.get(0)?),
+        handoff_id: HandoffId(r.get(1)?),
+        lane: LaneId(r.get(2)?),
+        range: CommitRange {
+            repo: r.get(3)?,
+            branch: r.get(4)?,
+            base: Some(r.get(5)?),
+            head: Some(r.get(6)?),
+        },
+        status: wire_parse(&r.get::<_, String>(7)?).unwrap_or(ReviewStatus::Pending),
+        verdict: r.get::<_, Option<String>>(8)?.and_then(|s| wire_parse(&s)),
+        findings: r.get(9)?,
+        task_id: r.get::<_, Option<String>>(10)?.map(TaskId),
+        created_at: r.get(11)?,
+        changed_during_review: serde_json::from_str(&r.get::<_, String>(12)?).unwrap_or_default(),
+        approval_id: r.get::<_, Option<String>>(13)?.map(ApprovalId),
+    })
+}
+
+pub fn review(c: &Connection, id: &str) -> rusqlite::Result<Option<ReviewView>> {
+    c.prepare_cached(&format!("SELECT {REVIEW_COLS} FROM reviews WHERE id = ?1"))?
+        .query_row([id], review_row)
+        .optional()
+}
+
+pub fn reviews(
+    c: &Connection,
+    status: Option<ReviewStatus>,
+    open_only: bool,
+    before: Option<&str>,
+    limit: u32,
+) -> rusqlite::Result<(Vec<ReviewView>, Option<String>)> {
+    let (bk, bid) = parse_cursor(before);
+    let status = status.map(|s| crate::lane::wire_str(&s));
+    let rows = c
+        .prepare_cached(&format!(
+            "SELECT {REVIEW_COLS} FROM reviews
+             WHERE (?1 IS NULL OR status = ?1) AND (?2 = 0 OR status IN ('pending', 'running', 'paused'))
+               AND (?3 IS NULL OR (created_at, id) < (?3, ?4))
+             ORDER BY created_at DESC, id DESC LIMIT ?5"
+        ))?
+        .query_map(params![status, open_only, bk, bid, i64::from(limit) + 1], |r| {
+            let v = review_row(r)?;
+            let k = v.created_at;
+            let id = v.id.0.clone();
+            Ok((v, k, id))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(cursor_page(rows, limit))
+}
+
+pub fn progress(c: &Connection, lane: &str) -> rusqlite::Result<Option<ProgressView>> {
+    c.prepare_cached(
+        "SELECT lane, version, goal, done, next, constraints, updated_at, run_id FROM progress
+         WHERE lane = ?1 ORDER BY version DESC LIMIT 1",
+    )?
+    .query_row([lane], |r| {
+        Ok(ProgressView {
+            lane: LaneId(r.get(0)?),
+            version: r.get(1)?,
+            goal: r.get(2)?,
+            done: r.get(3)?,
+            next: r.get(4)?,
+            constraints: r.get(5)?,
+            updated_at: r.get(6)?,
+            updated_by: r.get::<_, Option<String>>(7)?.map(RunId),
+        })
+    })
+    .optional()
+}
+
+// ---------------------------------------------------------------- projects
+
+pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>> {
+    type ProjectRow = (
+        String,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+    );
+    let row: Option<ProjectRow> = c
+        .prepare_cached(
+            "SELECT id, name, node_id, root_path, config_path, config_hash, config_json, config_error,
+                    default_role, group_name
+             FROM projects WHERE id = ?1",
+        )?
+        .query_row([id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+            ))
+        })
+        .optional()?;
+    let Some((id, name, node, root, cpath, chash, cjson, cerr, role, group_name)) = row else {
+        return Ok(None);
+    };
+    let file: Option<ProjectFile> = json(cjson);
+    let group = group_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            file.as_ref()
+                .and_then(|f| f.group.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    let node_id = node.map(DeviceId);
+    let mut dirs = vec![ProjectDirView {
+        path: root.clone(),
+        node: node_id.clone(),
+    }];
+    let (actions, sources) = match &file {
+        Some(f) => {
+            for d in f.dirs.iter().skip(1) {
+                dirs.push(ProjectDirView {
+                    path: d.path.clone(),
+                    node: node_id.clone(),
+                });
+            }
+            let actions = f
+                .actions
+                .iter()
+                .map(|a| ActionView {
+                    id: a.id.clone(),
+                    title: a.title.clone(),
+                    node: a
+                        .node
+                        .clone()
+                        .unwrap_or(ActionNodeSel::Keyword(ActionNodeKeyword::Seat)),
+                    agent: matches!(a.run, ActionRun::Agent(_)),
+                    confirm: a.confirm,
+                })
+                .collect();
+            let sources = f.sources.iter().map(source_view).collect();
+            (actions, sources)
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+    let patrol: Option<(String, i64, Option<String>)> = c
+        .prepare_cached(
+            "SELECT status, started_at, summary FROM patrols WHERE project_id = ?1
+             ORDER BY started_at DESC LIMIT 1",
+        )?
+        .query_row([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    let next_due: Option<i64> = c
+        .prepare_cached(
+            "SELECT due_at FROM timers WHERE kind = 'patrol' AND project_id = ?1 AND status = 'active'",
+        )?
+        .query_row([&id], |r| r.get(0))
+        .optional()?;
+    let outbox_pending: i64 = c
+        .prepare_cached(&format!(
+            "SELECT COUNT(*) FROM outbox WHERE project_id = ?1 AND status IN {OUTBOX_OPEN}"
+        ))?
+        .query_row([&id], |r| r.get(0))?;
+    Ok(Some(ProjectView {
+        id: ProjectId(id),
+        name,
+        group,
+        dirs,
+        config: ProjectConfigState {
+            path: cpath,
+            hash: chash,
+            error: cerr,
+        },
+        patrol: PatrolView {
+            status: match patrol.as_ref().map(|p| p.0.as_str()) {
+                None => PatrolStatus::Never,
+                Some("running") => PatrolStatus::Running,
+                Some("ok") => PatrolStatus::Ok,
+                Some(_) => PatrolStatus::Failed,
+            },
+            last_at: patrol.as_ref().map(|p| p.1),
+            next_due_at: next_due,
+            summary: patrol.and_then(|p| p.2),
+        },
+        actions,
+        sources,
+        default_role: wire_parse(&role).unwrap_or(RoleName::Main),
+        outbox_pending: outbox_pending.max(0) as u32,
+    }))
+}
+
+fn source_view(s: &SourceSpec) -> SourceView {
+    let (id, kind, display) = match s {
+        SourceSpec::Github { id, repo, .. } => (id, "github", repo.clone()),
+        SourceSpec::Gitlab { id, project, .. } => (id, "gitlab", project.clone()),
+        SourceSpec::FeishuChat { id, chat } => (id, "feishu_chat", chat.clone()),
+        SourceSpec::EmailLabel { id, label, .. } => (id, "email_label", label.clone()),
+    };
+    SourceView {
+        id: id.clone(),
+        kind: kind.to_owned(),
+        display,
+    }
+}
+
+pub fn projects(c: &Connection) -> rusqlite::Result<Vec<ProjectView>> {
+    let ids: Vec<String> = c
+        .prepare_cached("SELECT id FROM projects WHERE archived_at IS NULL ORDER BY name")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(p) = project(c, &id)? {
+            out.push(p);
+        }
+    }
+    Ok(out)
+}
+
+/// Latest good status page.
+pub fn project_status(
+    c: &Connection,
+    id: &str,
+    roles: &RoleTable,
+) -> rusqlite::Result<Option<ProjectStatusPage>> {
+    c.prepare_cached(
+        "SELECT ended_at, started_at, page_md, sources_read_json, agent_json FROM patrols
+         WHERE project_id = ?1 AND status = 'ok' AND page_md IS NOT NULL
+         ORDER BY started_at DESC LIMIT 1",
+    )?
+    .query_row([id], |r| {
+        Ok(ProjectStatusPage {
+            project_id: ProjectId(id.to_owned()),
+            generated_at: r.get::<_, Option<i64>>(0)?.unwrap_or(r.get(1)?),
+            markdown: r.get(2)?,
+            sources_read: serde_json::from_str(&r.get::<_, String>(3)?).unwrap_or_default(),
+            agent: r
+                .get::<_, Option<String>>(4)?
+                .map(|a| agent_or_unknown(&a))
+                .unwrap_or_else(|| role_agent(roles, RoleName::Patrol)),
+        })
+    })
+    .optional()
+}
+
+// ---------------------------------------------------------------- seat, devices, nodes
+
+/// Live facts about a node that only the hub's memory knows (the node link fills them in).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NodeLive {
+    pub online: bool,
+    pub running_sessions: u32,
+    /// Opened ahead of a run and idle (warm main lane).
+    pub warm_sessions: u32,
+    pub last_heartbeat: Option<TsMs>,
+}
+
+/// Agent a role resolves to (first candidate for `other_than_producer`).
+pub fn role_agent(roles: &RoleTable, role: RoleName) -> AgentSpec {
+    let r = roles.resolve(role);
+    AgentSpec {
+        agent: match r.agent {
+            AgentChoice::Fixed(a) => a,
+            AgentChoice::OtherThanProducer(o) => o
+                .other_than_producer
+                .first()
+                .cloned()
+                .unwrap_or_else(|| AgentId("agy".into())),
+        },
+        model: r.model,
+    }
+}
+
+pub fn seat(
+    c: &Connection,
+    roles: &RoleTable,
+    live: &dyn Fn(&DeviceId) -> NodeLive,
+) -> rusqlite::Result<SeatView> {
+    type SeatRow = (
+        i64,
+        String,
+        String,
+        Option<String>,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let row: Option<SeatRow> = c
+        .prepare_cached(
+            "SELECT epoch, phase, blocked_on_json, holder_node, slot, agent_json, since, target_node,
+                    target_slot, target_reason, last_handoff_id
+             FROM seat WHERE role = 'main'",
+        )?
+        .query_row([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+            ))
+        })
+        .optional()?;
+    let preferred = preferred_node(c, live)?;
+    let Some((epoch, phase, blocked, holder, slot, agent, since, tnode, tslot, treason, last)) =
+        row
+    else {
+        return Ok(SeatView {
+            epoch: 0,
+            phase: SeatPhase::Vacant,
+            holder: None,
+            holder_name: None,
+            on_preferred: false,
+            slot: AgentSlot::Primary,
+            agent: role_agent(roles, RoleName::Main),
+            since: 0,
+            target: None,
+            last_handoff: None,
+            waiting_on_preferred: Vec::new(),
+            blocked_on: Vec::new(),
+        });
+    };
+    let holder_name = match &holder {
+        Some(h) => c
+            .prepare_cached("SELECT name FROM devices WHERE id = ?1")?
+            .query_row([h], |r| r.get(0))
+            .optional()?,
+        None => None,
+    };
+    let on_preferred = holder.is_some() && holder == preferred.as_ref().map(|p| p.0.clone());
+    Ok(SeatView {
+        epoch: epoch as Epoch,
+        phase: wire_parse(&phase).unwrap_or(SeatPhase::Vacant),
+        holder: holder.map(DeviceId),
+        holder_name,
+        on_preferred,
+        slot: wire_parse(&slot).unwrap_or(AgentSlot::Primary),
+        agent: agent_or_unknown(&agent),
+        since,
+        target: match (tnode, tslot) {
+            (Some(n), Some(s)) => Some(SeatTarget {
+                node: DeviceId(n),
+                slot: wire_parse(&s).unwrap_or(AgentSlot::Primary),
+                reason: treason.unwrap_or_default(),
+            }),
+            _ => None,
+        },
+        last_handoff: last.map(HandoffId),
+        // Files only on the preferred node are recorded per segment; the seat view lists none until the
+        // handoff text names them (filled by the seat module when it writes exec_segments).
+        waiting_on_preferred: Vec::new(),
+        blocked_on: serde_json::from_str(&blocked).unwrap_or_default(),
+    })
+}
+
+/// Online node with the smallest `seat_rank` (ties by id, Q12).
+fn preferred_node(
+    c: &Connection,
+    live: &dyn Fn(&DeviceId) -> NodeLive,
+) -> rusqlite::Result<Option<DeviceId>> {
+    let ids: Vec<String> = c
+        .prepare_cached(
+            "SELECT id FROM devices WHERE role = 'node' AND removed_at IS NULL AND seat_rank IS NOT NULL
+             ORDER BY seat_rank, id",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(ids.into_iter().map(DeviceId).find(|d| live(d).online))
+}
+
+const DEVICE_COLS: &str =
+    "id, name, platform, role, created_at, last_seen, last_ip_masked, seat_rank,
+    max_parallel, probes_json";
+
+fn versions(c: &Connection, device: &str) -> rusqlite::Result<Vec<VersionReport>> {
+    // Latest report per component.
+    c.prepare_cached(
+        "SELECT component, version, commit_sha, build_seq, built_at, target, externals_json
+         FROM version_reports v WHERE device_id = ?1
+           AND reported_at = (SELECT MAX(reported_at) FROM version_reports w
+                              WHERE w.device_id = v.device_id AND w.component = v.component)
+         ORDER BY component",
+    )?
+    .query_map([device], |r| {
+        Ok(VersionReport {
+            component: wire_parse(&r.get::<_, String>(0)?).unwrap_or(Component::Node),
+            version: r.get(1)?,
+            commit: r.get(2)?,
+            build_seq: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+            built_at: r.get(4)?,
+            target: r.get(5)?,
+            externals: serde_json::from_str(&r.get::<_, String>(6)?).unwrap_or_default(),
+        })
+    })?
+    .collect()
+}
+
+fn device_row(c: &Connection, r: &Row<'_>) -> rusqlite::Result<DeviceView> {
+    let id: String = r.get(0)?;
+    Ok(DeviceView {
+        versions: versions(c, &id)?,
+        id: DeviceId(id),
+        name: r.get(1)?,
+        platform: r.get(2)?,
+        role: wire_parse(&r.get::<_, String>(3)?).unwrap_or(DeviceRole::Client),
+        created_at: r.get(4)?,
+        last_seen: r.get(5)?,
+        ip_masked: r.get(6)?,
+    })
+}
+
+/// `None` also for removed devices: the stream turns that into a delete.
+pub fn device(c: &Connection, id: &str) -> rusqlite::Result<Option<DeviceView>> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {DEVICE_COLS} FROM devices WHERE id = ?1 AND removed_at IS NULL"
+    ))?;
+    let mut rows = stmt.query([id])?;
+    match rows.next()? {
+        Some(r) => device_row(c, r).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub fn devices(c: &Connection) -> rusqlite::Result<Vec<DeviceView>> {
+    let mut stmt = c.prepare_cached(&format!(
+        "SELECT {DEVICE_COLS} FROM devices WHERE removed_at IS NULL ORDER BY created_at"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(device_row(c, r)?);
+    }
+    Ok(out)
+}
+
+fn node_row(r: &Row<'_>, live: &dyn Fn(&DeviceId) -> NodeLive) -> rusqlite::Result<NodeView> {
+    let id = DeviceId(r.get(0)?);
+    let l = live(&id);
+    Ok(NodeView {
+        name: r.get(1)?,
+        online: l.online,
+        seat_rank: r.get::<_, Option<i64>>(7)?.map(|v| v as u32),
+        agents: json(r.get(9)?).unwrap_or_default(),
+        running_sessions: l.running_sessions,
+        warm_sessions: l.warm_sessions,
+        max_parallel: r.get::<_, Option<i64>>(8)?.map(|v| v as u32),
+        last_heartbeat: l.last_heartbeat,
+        device_id: id,
+    })
+}
+
+pub fn node(
+    c: &Connection,
+    id: &str,
+    live: &dyn Fn(&DeviceId) -> NodeLive,
+) -> rusqlite::Result<Option<NodeView>> {
+    c.prepare_cached(&format!(
+        "SELECT {DEVICE_COLS} FROM devices WHERE id = ?1 AND role = 'node' AND removed_at IS NULL"
+    ))?
+    .query_row([id], |r| node_row(r, live))
+    .optional()
+}
+
+pub fn nodes(
+    c: &Connection,
+    live: &dyn Fn(&DeviceId) -> NodeLive,
+) -> rusqlite::Result<Vec<NodeView>> {
+    c.prepare_cached(&format!(
+        "SELECT {DEVICE_COLS} FROM devices WHERE role = 'node' AND removed_at IS NULL
+         ORDER BY seat_rank IS NULL, seat_rank, id"
+    ))?
+    .query_map([], |r| node_row(r, live))?
+    .collect()
+}
+
+// ---------------------------------------------------------------- waiting, roles
+
+/// 「等你 N」, computed by the hub so every surface shows the same N (README Q7). A send approval and
+/// its outbox row count once (the card); `awaiting_auth` is its own entry.
+pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
+    let mut out = Vec::new();
+    let mut stmt = c.prepare_cached(
+        "SELECT a.id, a.kind, a.title, a.origin_lane, a.created_at, l.project_id FROM approvals a
+         LEFT JOIN lanes l ON l.id = a.origin_lane
+         WHERE a.status = 'pending' ORDER BY a.created_at",
+    )?;
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, Option<String>>(5)?,
+        ))
+    })? {
+        let (id, kind, title, lane, since, project) = row?;
+        let (kind, rank) = match wire_parse::<ApprovalKind>(&kind) {
+            Some(ApprovalKind::Send) => (WaitingKind::OutboxConfirm, 10),
+            Some(ApprovalKind::Ask) => (WaitingKind::Ask, 20),
+            Some(ApprovalKind::Glance) => (WaitingKind::Glance, 20),
+            Some(ApprovalKind::Review) => (WaitingKind::ReviewVerdict, 40),
+            _ => (WaitingKind::Approval, 30),
+        };
+        out.push(WaitingView {
+            id: format!("approval:{id}"),
+            kind,
+            title,
+            target: EntityRef {
+                entity: EntityKind::Approval,
+                id,
+            },
+            lane: Some(LaneId(lane)),
+            project_id: project.map(ProjectId),
+            since,
+            rank,
+        });
+    }
+    let mut stmt = c.prepare_cached(
+        "SELECT id, target_display, origin_lane, project_id, updated_at FROM outbox
+         WHERE status = 'awaiting_auth' ORDER BY updated_at",
+    )?;
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })? {
+        let (id, target, lane, project, since) = row?;
+        out.push(WaitingView {
+            id: format!("outbox:{id}"),
+            kind: WaitingKind::AwaitingAuth,
+            title: target,
+            target: EntityRef {
+                entity: EntityKind::Outbox,
+                id,
+            },
+            lane: Some(LaneId(lane)),
+            project_id: project.map(ProjectId),
+            since,
+            rank: 15,
+        });
+    }
+    let mut stmt = c.prepare_cached(
+        "SELECT t.id, t.goal, t.lane, l.project_id, t.created_at FROM tasks t
+         LEFT JOIN lanes l ON l.id = t.lane WHERE t.status = 'needs_you' ORDER BY t.created_at",
+    )?;
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })? {
+        let (id, goal, lane, project, since) = row?;
+        out.push(WaitingView {
+            id: format!("task:{id}"),
+            kind: WaitingKind::NeedsYou,
+            title: goal,
+            target: EntityRef {
+                entity: EntityKind::Task,
+                id,
+            },
+            lane: Some(LaneId(lane)),
+            project_id: project.map(ProjectId),
+            since,
+            rank: 25,
+        });
+    }
+    let blocked: Option<i64> = c
+        .prepare_cached("SELECT since FROM seat WHERE role = 'main' AND phase = 'blocked'")?
+        .query_row([], |r| r.get(0))
+        .optional()?;
+    if let Some(since) = blocked {
+        out.push(WaitingView {
+            id: "seat:main".into(),
+            kind: WaitingKind::SeatAlert,
+            title: "主对话暂停：席位在等".into(),
+            target: EntityRef {
+                entity: EntityKind::Seat,
+                id: "main".into(),
+            },
+            lane: Some(LaneId(crate::lane::MAIN_LANE.into())),
+            project_id: None,
+            since,
+            rank: 5,
+        });
+    }
+    out.sort_by(|a, b| a.rank.cmp(&b.rank).then(a.since.cmp(&b.since)));
+    Ok(out)
+}
+
+pub fn roles_view(c: &Connection, roles: &RoleTable) -> rusqlite::Result<RolesView> {
+    let meta: Option<(String, i64)> = match &roles.snapshot_id {
+        Some(id) => c
+            .prepare_cached("SELECT hash, loaded_at FROM roles_snapshots WHERE id = ?1")?
+            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?,
+        None => None,
+    };
+    // Errors of the newest load if it failed (the hub kept the last good table).
+    let errors: Vec<String> = c
+        .prepare_cached("SELECT errors_json FROM roles_snapshots ORDER BY loaded_at DESC LIMIT 1")?
+        .query_row([], |r| r.get::<_, String>(0))
+        .optional()?
+        .and_then(|e| serde_json::from_str(&e).ok())
+        .unwrap_or_default();
+    let mut map = BTreeMap::new();
+    for r in roles.all() {
+        map.insert(
+            r.role,
+            ut_protocol::api::roles::RoleBinding {
+                agent: r.agent,
+                model: r.model,
+                node: Some(r.node),
+                note: None,
+            },
+        );
+    }
+    Ok(RolesView {
+        snapshot_id: roles
+            .snapshot_id
+            .clone()
+            .unwrap_or_else(|| "defaults".into()),
+        hash: meta.as_ref().map(|m| m.0.clone()).unwrap_or_default(),
+        loaded_at: meta.map_or(0, |m| m.1),
+        roles: map,
+        errors,
+        native_tools_open: ALL_ROLES
+            .iter()
+            .copied()
+            .filter(|r| native_tools_open(*r, &role_agent(roles, *r).agent))
+            .collect(),
+    })
+}
+
+/// Is this lane a seat lane (`policy::is_seat_lane`), and does it exist?
+pub fn lane_kind(
+    c: &Connection,
+    lane: &str,
+) -> rusqlite::Result<Option<(ThreadKind, RoleName, bool)>> {
+    c.prepare_cached("SELECT kind, role FROM lanes WHERE id = ?1")?
+        .query_row([lane], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .optional()
+        .map(|o| {
+            o.map(|(k, r)| {
+                let k = wire_parse(&k).unwrap_or(ThreadKind::General);
+                let r = wire_parse(&r).unwrap_or(RoleName::Main);
+                (k, r, is_seat_lane(k, r))
+            })
+        })
+}

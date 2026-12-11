@@ -1,0 +1,8 @@
+{
+  "name": "UnTread",
+  "id": "com.untread.app",
+  "appearance": "system",
+  "theme": "theme.json",
+  "rust": ".",
+  "root": "App"
+}

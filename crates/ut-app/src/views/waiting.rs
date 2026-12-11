@@ -1,0 +1,873 @@
+//! Global `等你 N` queue and interactive approval / glance / ask / review / auth-retry cards (12 §5.1).
+
+use nsh_core::prelude::*;
+use ut_client::app_state::{
+    WaitingFilter, format_approval_status, format_identity, format_review_verdict,
+    format_waiting_kind,
+};
+use ut_protocol::api::Decision;
+use ut_protocol::api::types::{ApprovalId, OutboxId};
+use ut_protocol::api::views::{
+    ApprovalKind, ApprovalOption, ApprovalView, EntityKind, WaitingView,
+};
+
+use crate::store::AppStore;
+use crate::ui::{
+    self,
+    controls::{action_button, empty_state, pill_badge, sidebar_row, tab_button, text_field},
+    markdown::streaming_markdown_view,
+};
+
+/// Renders an interactive approval / ask / glance / review card with optimistic-lock conflict and
+/// stale-banner guards (reused by both the `等你 N` queue and the right-hand `活页` inspector).
+pub(crate) fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> impl IntoElement {
+    let aid_title = approval_id.clone();
+    let aid_meta = approval_id.clone();
+    let aid_detail = approval_id.clone();
+    let aid_conflict = approval_id.clone();
+    let aid_stale = approval_id.clone();
+    let aid_stale_banner = approval_id.clone();
+    let aid_ack_conflict = approval_id.clone();
+    let aid_offline = approval_id.clone();
+    let aid_inflight = approval_id.clone();
+    let aid_busy = approval_id.clone();
+    let aid_unknown = approval_id.clone();
+    let aid_status = approval_id.clone();
+    let aid_send = approval_id.clone();
+    let aid_glance = approval_id.clone();
+    let aid_ask = approval_id.clone();
+    let aid_review = approval_id.clone();
+    let aid_outbox_sim = approval_id.clone();
+
+    let kind = computed(move || {
+        store.read(|app| app.session.store.approvals.get(&aid_send).map(|a| a.kind))
+    });
+    let is_pending = computed(move || {
+        store.read(|app| {
+            app.session
+                .store
+                .approvals
+                .get(&aid_status)
+                .is_some_and(|a| a.status == ut_protocol::api::views::ApprovalStatus::Pending)
+        })
+    });
+    let has_conflict = computed(move || {
+        store.read(|app| {
+            app.conflict_notice
+                .as_ref()
+                .is_some_and(|c| c.approval_id == aid_conflict)
+        })
+    });
+    let is_stale = computed(move || store.read(|app| app.approval_is_stale(&aid_stale)));
+    let is_queued_offline =
+        computed(move || store.read(|app| app.is_approval_queued_offline(&aid_offline)));
+    let is_in_flight = computed(move || store.read(|app| app.is_approval_in_flight(&aid_inflight)));
+    let is_busy = computed(move || store.read(|app| app.is_approval_busy(&aid_busy)));
+    let failed_write =
+        computed(move || store.read(|app| app.failed_or_unknown_write_for_approval(&aid_unknown)));
+    let banner_list = computed(move || {
+        store
+            .read(|app| app.approval_banner_snapshot(&aid_stale_banner))
+            .into_iter()
+            .collect::<Vec<_>>()
+    });
+    let detail_memo = computed(move || store.read(|app| app.approval_rendered_detail(&aid_detail)));
+
+    view()
+        .p_5()
+        .gap_4()
+        .rounded(ui::radius)
+        .border_1()
+        .border_color(ui::border_color)
+        .bg(ui::card_bg)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(move || {
+                        store.read(|app| {
+                            app.session
+                                .store
+                                .approvals
+                                .get(&aid_title)
+                                .map(|a| SharedString::from(a.title.clone()))
+                                .unwrap_or_default()
+                        })
+                    })
+                    .test_id("approval-card-title")
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(ui::fg),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(when(
+                            move || is_queued_offline.get(),
+                            || pill_badge("待联网后发出", true),
+                        ))
+                        .child(when(
+                            move || is_in_flight.get(),
+                            || pill_badge("提交中…", true),
+                        ))
+                        .child(when(
+                            move || failed_write.with(Option::is_some),
+                            move || {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(pill_badge(
+                                        move || {
+                                            failed_write.with(|fw| match fw {
+                                                Some((_, true, _)) => {
+                                                    SharedString::from("结果不明")
+                                                }
+                                                Some((_, false, _)) => {
+                                                    SharedString::from("提交失败")
+                                                }
+                                                None => SharedString::default(),
+                                            })
+                                        },
+                                        true,
+                                    ))
+                                    .child(action_button(
+                                        "dismiss-failed-approval-btn",
+                                        "清除提示",
+                                        false,
+                                        || false,
+                                        move || {
+                                            if let Some((op_id, _, _)) =
+                                                failed_write.get_untracked()
+                                            {
+                                                store.dismiss_failed_write(op_id);
+                                            }
+                                        },
+                                    ))
+                            },
+                        ))
+                        .child(pill_badge(
+                            move || {
+                                store.read(|app| {
+                                    let Some(a) = app.session.store.approvals.get(&aid_meta) else {
+                                        return SharedString::default();
+                                    };
+                                    let rendered_v = app
+                                        .approval_rendered_version(&aid_meta)
+                                        .unwrap_or(a.draft_version);
+                                    let id_str = a.identity.map(format_identity).unwrap_or("确认");
+                                    let fwd = if a.forwarded {
+                                        " · 已转交新席位"
+                                    } else {
+                                        ""
+                                    };
+                                    SharedString::from(format!(
+                                        "{id_str} · v{rendered_v} · {}{fwd}",
+                                        format_approval_status(a.status)
+                                    ))
+                                })
+                            },
+                            true,
+                        )),
+                ),
+        )
+        .child(each(
+            banner_list,
+            |(v, _, is_conflict): &(u32, String, bool)| format!("{is_conflict}:{v}"),
+            move |banner, _| {
+                // Capture the exact rendered banner version into the button closure (Round 3 #8)
+                // so clicking confirm NEVER reads a newer store version that the user hasn't seen.
+                let (rendered_v, rendered_text, is_conflict) = banner.get_untracked();
+                let ack_id = aid_ack_conflict.clone();
+                let prefix = if is_conflict {
+                    format!("草稿冲突（最新版 v{rendered_v}）：{rendered_text}")
+                } else {
+                    format!("草稿已被外部更新（最新版 v{rendered_v}）：{rendered_text}")
+                };
+                view()
+                    .p_3()
+                    .gap_2()
+                    .rounded(ui::radius)
+                    .border_1()
+                    .border_color(ui::border_color)
+                    .bg(ui::surface_bg)
+                    .child(
+                        text(prefix)
+                            .test_id("conflict-banner")
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ui::fg),
+                    )
+                    .child(action_button(
+                        "conflict-ack-btn",
+                        "我已看过最新版",
+                        true,
+                        || false,
+                        move || {
+                            store.acknowledge_approval_version(ack_id.clone(), rendered_v);
+                        },
+                    ))
+            },
+        ))
+        .child(
+            view()
+                .p_4()
+                .rounded(ui::radius)
+                .bg(ui::surface_bg)
+                .border_1()
+                .border_color(ui::border_color)
+                .child(streaming_markdown_view(move || detail_memo.get(), || false)),
+        )
+        .child(when(
+            move || matches!(kind.get(), Some(ApprovalKind::Send | ApprovalKind::Plan)),
+            move || {
+                let id_approve = approval_id.clone();
+                let id_reject = approval_id.clone();
+                let id_rej_val = approval_id.clone();
+                let id_rej_chg = approval_id.clone();
+                let id_sim = aid_outbox_sim.clone();
+                view()
+                    .gap_2()
+                    .child(text_field(
+                        "appr-reject-reason-input",
+                        "可选：填写拒绝理由…",
+                        false,
+                        move || {
+                            store.read(|app| {
+                                app.approval_reject_reasons
+                                    .get(&id_rej_val)
+                                    .cloned()
+                                    .unwrap_or_default()
+                            })
+                        },
+                        move |v| store.set_approval_reject_reason(id_rej_chg.clone(), v.to_owned()),
+                    ))
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(action_button(
+                                "appr-approve-btn",
+                                "批准发送",
+                                true,
+                                move || {
+                                    has_conflict.get()
+                                        || is_stale.get()
+                                        || is_busy.get()
+                                        || !is_pending.get()
+                                },
+                                move || {
+                                    let ver = store.read_untracked(|app| {
+                                        app.approval_rendered_version(&id_approve)
+                                    });
+                                    store.decide_approval_at_version(
+                                        id_approve.clone(),
+                                        Decision::Approve { text: None },
+                                        ver,
+                                    )
+                                },
+                            ))
+                            .child(action_button(
+                                "appr-reject-btn",
+                                "拒绝",
+                                false,
+                                move || is_busy.get() || !is_pending.get(),
+                                move || {
+                                    let (ver, reason) = store.read_untracked(|app| {
+                                        let v = app.approval_rendered_version(&id_reject);
+                                        let r = app
+                                            .approval_reject_reasons
+                                            .get(&id_reject)
+                                            .map(|s| s.trim().to_owned())
+                                            .filter(|s| !s.is_empty());
+                                        (v, r)
+                                    });
+                                    store.decide_approval_at_version(
+                                        id_reject.clone(),
+                                        Decision::Reject { reason },
+                                        ver,
+                                    )
+                                },
+                            ))
+                            .child(when(
+                                move || store.read(|app| app.show_demo_controls),
+                                move || {
+                                    let id_s = id_sim.clone();
+                                    action_button(
+                                        "appr-sim-conflict-btn",
+                                        "模拟外部改稿冲突",
+                                        false,
+                                        || false,
+                                        move || {
+                                            if let Some(ob_id) = store.read_untracked(|app| {
+                                                app.session
+                                                    .store
+                                                    .approvals
+                                                    .get(&id_s)
+                                                    .and_then(|a| a.outbox_id.clone())
+                                            }) {
+                                                store.simulate_stale_conflict(ob_id);
+                                            }
+                                        },
+                                    )
+                                },
+                            )),
+                    )
+            },
+        ))
+        .child(when(
+            move || matches!(kind.get(), Some(ApprovalKind::Glance)),
+            move || {
+                let id_opts = aid_glance.clone();
+                let opts = computed(move || {
+                    store.read(|app| {
+                        app.session
+                            .store
+                            .approvals
+                            .get(&id_opts)
+                            .map(|a| a.options.clone())
+                            .unwrap_or_default()
+                    })
+                });
+                let id_choose = aid_glance.clone();
+                view().flex_row().flex_wrap().gap_2().child(each(
+                    opts,
+                    |o: &ApprovalOption| o.id.clone(),
+                    move |opt, _| {
+                        let opt_id = opt.get_untracked().id;
+                        let opt_label = opt.get_untracked().label;
+                        let btn_id = format!("appr-opt-{opt_id}");
+                        let aid = id_choose.clone();
+                        action_button(
+                            &btn_id,
+                            opt_label,
+                            false,
+                            move || is_busy.get() || !is_pending.get(),
+                            move || {
+                                let ver =
+                                    store.read_untracked(|app| app.approval_rendered_version(&aid));
+                                store.decide_approval_at_version(
+                                    aid.clone(),
+                                    Decision::Choose {
+                                        option: opt_id.clone(),
+                                    },
+                                    ver,
+                                )
+                            },
+                        )
+                    },
+                ))
+            },
+        ))
+        .child(when(
+            move || matches!(kind.get(), Some(ApprovalKind::Ask)),
+            move || {
+                let id_val = aid_ask.clone();
+                let id_chg = aid_ask.clone();
+                let id_btn = aid_ask.clone();
+                let id_dis = aid_ask.clone();
+                view()
+                    .gap_2()
+                    .child(text_field(
+                        "appr-reply-input",
+                        "输入你的答复…",
+                        true,
+                        move || {
+                            store.read(|app| {
+                                app.approval_reply_drafts
+                                    .get(&id_val)
+                                    .cloned()
+                                    .unwrap_or_default()
+                            })
+                        },
+                        move |v| store.set_approval_reply_draft(id_chg.clone(), v.to_owned()),
+                    ))
+                    .child(action_button(
+                        "appr-reply-btn",
+                        "发送回复",
+                        true,
+                        move || {
+                            is_busy.get()
+                                || !is_pending.get()
+                                || store.read(|app| {
+                                    app.approval_reply_drafts
+                                        .get(&id_dis)
+                                        .is_none_or(|s| s.trim().is_empty())
+                                })
+                        },
+                        move || {
+                            let (ver, reply_text) = store.read_untracked(|app| {
+                                (
+                                    app.approval_rendered_version(&id_btn),
+                                    app.approval_reply_drafts
+                                        .get(&id_btn)
+                                        .cloned()
+                                        .unwrap_or_default(),
+                                )
+                            });
+                            store.decide_approval_at_version(
+                                id_btn.clone(),
+                                Decision::Reply { text: reply_text },
+                                ver,
+                            );
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || matches!(kind.get(), Some(ApprovalKind::Review)),
+            move || {
+                let id_rev = aid_review.clone();
+                let id_ack = aid_review.clone();
+                view()
+                    .gap_3()
+                    .child(
+                        text(move || {
+                            store.read(|app| {
+                                let Some(rev_id) = app
+                                    .session
+                                    .store
+                                    .approvals
+                                    .get(&id_rev)
+                                    .and_then(|a| a.review_id.as_ref())
+                                else {
+                                    return SharedString::default();
+                                };
+                                let Some(rev) = app.session.store.reviews.get(rev_id) else {
+                                    return SharedString::default();
+                                };
+                                let range = format!(
+                                    "{} ({}..{})",
+                                    rev.range.repo,
+                                    rev.range.base.as_deref().unwrap_or("?"),
+                                    rev.range.head.as_deref().unwrap_or("HEAD")
+                                );
+                                let findings = rev.findings.as_deref().unwrap_or("无问题");
+                                SharedString::from(format!(
+                                    "结论：{} · {range}\n{findings}",
+                                    format_review_verdict(rev.verdict)
+                                ))
+                            })
+                        })
+                        .test_id("review-findings-text")
+                        .text_sm()
+                        .text_color(ui::fg),
+                    )
+                    .child(action_button(
+                        "appr-ack-btn",
+                        "知道了",
+                        true,
+                        move || is_busy.get() || !is_pending.get(),
+                        move || {
+                            let ver =
+                                store.read_untracked(|app| app.approval_rendered_version(&id_ack));
+                            store.decide_approval_at_version(id_ack.clone(), Decision::Ack, ver)
+                        },
+                    ))
+            },
+        ))
+}
+
+fn outbox_waiting_detail(store: AppStore, outbox_id: OutboxId) -> impl IntoElement {
+    let ob_info = outbox_id.clone();
+    let ob_title = outbox_id.clone();
+    let ob_dis = outbox_id.clone();
+    let ob_offline = outbox_id.clone();
+    let ob_inflight = outbox_id.clone();
+    let ob_failed = outbox_id.clone();
+    let ob_retry = outbox_id;
+
+    let is_queued_offline =
+        computed(move || store.read(|app| app.is_outbox_retry_queued_offline(&ob_offline)));
+    let is_in_flight =
+        computed(move || store.read(|app| app.is_outbox_retry_in_flight(&ob_inflight)));
+    let failed_write =
+        computed(move || store.read(|app| app.failed_or_unknown_write_for_outbox(&ob_failed)));
+
+    view()
+        .p_5()
+        .gap_3()
+        .rounded(ui::radius)
+        .border_1()
+        .border_color(ui::border_color)
+        .bg(ui::card_bg)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(move || {
+                        store.read(|app| {
+                            let is_unknown =
+                                app.session.store.outbox.get(&ob_title).is_some_and(|o| {
+                                    o.status == ut_protocol::api::views::OutboxStatus::Unknown
+                                });
+                            if is_unknown {
+                                SharedString::from("结果不明外发（可能已发出，核实后可手动重试）")
+                            } else {
+                                SharedString::from("授权过期外发（等待续期后补发）")
+                            }
+                        })
+                    })
+                    .text_lg()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(ui::fg),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(when(
+                            move || is_queued_offline.get(),
+                            || pill_badge("待联网后发出", true),
+                        ))
+                        .child(when(
+                            move || is_in_flight.get(),
+                            || pill_badge("提交中…", true),
+                        ))
+                        .child(when(
+                            move || failed_write.with(Option::is_some),
+                            move || {
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(pill_badge(
+                                        move || {
+                                            failed_write.with(|fw| match fw {
+                                                Some((_, true, _)) => {
+                                                    SharedString::from("结果不明")
+                                                }
+                                                Some((_, false, _)) => {
+                                                    SharedString::from("重试失败")
+                                                }
+                                                None => SharedString::default(),
+                                            })
+                                        },
+                                        true,
+                                    ))
+                                    .child(action_button(
+                                        "dismiss-failed-outbox-btn",
+                                        "清除提示",
+                                        false,
+                                        || false,
+                                        move || {
+                                            if let Some((op_id, _, _)) =
+                                                failed_write.get_untracked()
+                                            {
+                                                store.dismiss_failed_write(op_id);
+                                            }
+                                        },
+                                    ))
+                            },
+                        )),
+                ),
+        )
+        .child(
+            text(move || {
+                store.read(|app| {
+                    let Some(ob) = app.session.store.outbox.get(&ob_info) else {
+                        return SharedString::default();
+                    };
+                    let err = ob
+                        .error
+                        .as_ref()
+                        .map(|e| e.reason.as_str())
+                        .unwrap_or("等待授权");
+                    SharedString::from(format!(
+                        "目标：{} · 原因：{err}\n正文：{}",
+                        ob.target.display, ob.text
+                    ))
+                })
+            })
+            .text_base()
+            .text_color(ui::fg),
+        )
+        .child(action_button(
+            "waiting-retry-outbox-btn",
+            "续期后立即重试",
+            true,
+            move || !store.read(|app| app.can_retry_outbox(&ob_dis)),
+            move || store.retry_outbox(ob_retry.clone()),
+        ))
+}
+
+/// Renders the global `等你 N` operational inbox with filters and interactive cards.
+pub(crate) fn waiting_view(store: AppStore) -> impl IntoElement {
+    let filter = computed(move || store.read(|app| app.waiting_filter));
+    let items = computed(move || {
+        store.read(|app| {
+            app.filtered_waiting()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let selected = computed(move || store.read(|app| app.selected_waiting().cloned()));
+
+    view()
+        .flex_1()
+        .min_w(px(0.0))
+        .bg(ui::surface_bg)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .px_5()
+                .py_3()
+                .gap_3()
+                .border_b_1()
+                .border_color(ui::border_color)
+                .child(
+                    text(move || {
+                        SharedString::from(format!(
+                            "等你 {}",
+                            store.read(|app| app.waiting_count())
+                        ))
+                    })
+                    .test_id("route-title")
+                    .text_xl()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(ui::fg),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(tab_button(
+                            WaitingFilter::All.test_id(),
+                            WaitingFilter::All.label(),
+                            move || filter.get() == WaitingFilter::All,
+                            move || store.set_waiting_filter(WaitingFilter::All),
+                        ))
+                        .child(tab_button(
+                            WaitingFilter::ApprovalsAndOutbox.test_id(),
+                            WaitingFilter::ApprovalsAndOutbox.label(),
+                            move || filter.get() == WaitingFilter::ApprovalsAndOutbox,
+                            move || store.set_waiting_filter(WaitingFilter::ApprovalsAndOutbox),
+                        ))
+                        .child(tab_button(
+                            WaitingFilter::AsksAndGlances.test_id(),
+                            WaitingFilter::AsksAndGlances.label(),
+                            move || filter.get() == WaitingFilter::AsksAndGlances,
+                            move || store.set_waiting_filter(WaitingFilter::AsksAndGlances),
+                        ))
+                        .child(tab_button(
+                            WaitingFilter::ReviewsAndDeliveries.test_id(),
+                            WaitingFilter::ReviewsAndDeliveries.label(),
+                            move || filter.get() == WaitingFilter::ReviewsAndDeliveries,
+                            move || store.set_waiting_filter(WaitingFilter::ReviewsAndDeliveries),
+                        ))
+                        .child(tab_button(
+                            WaitingFilter::SeatAndTasks.test_id(),
+                            WaitingFilter::SeatAndTasks.label(),
+                            move || filter.get() == WaitingFilter::SeatAndTasks,
+                            move || store.set_waiting_filter(WaitingFilter::SeatAndTasks),
+                        )),
+                ),
+        )
+        .child(when(
+            move || store.read(|app| app.notice.is_some()),
+            move || {
+                view()
+                    .px_5()
+                    .py_2()
+                    .bg(ui::card_bg)
+                    .border_b_1()
+                    .border_color(ui::border_color)
+                    .child(
+                        text(move || {
+                            store.read(|app| {
+                                SharedString::from(app.notice.clone().unwrap_or_default())
+                            })
+                        })
+                        .test_id("waiting-notice")
+                        .text_xs()
+                        .text_color(ui::muted_fg),
+                    )
+            },
+        ))
+        .child(
+            view()
+                .flex_1()
+                .flex_row()
+                .min_w(px(0.0))
+                .child(
+                    view()
+                        .w(px(340.0))
+                        .border_r_1()
+                        .border_color(ui::border_color)
+                        .bg(ui::card_bg)
+                        .p_3()
+                        .gap_1()
+                        .child(when(
+                            move || items.with(|list| list.is_empty()),
+                            || empty_state("当前分类无待处理事项"),
+                        ))
+                        .child(scroll().flex_1().child(view().gap_1().child(each(
+                            items,
+                            |w: &WaitingView| w.id.clone(),
+                            move |w, _| {
+                                let id = w.get_untracked().id;
+                                let id_sel = id.clone();
+                                let id_press = id.clone();
+                                let test_id = format!("waiting-item-{}", id.replace(':', "-"));
+                                sidebar_row(
+                                    &test_id,
+                                    move || w.with(|x| SharedString::from(x.title.clone())),
+                                    move || {
+                                        w.with(|x| SharedString::from(format_waiting_kind(x.kind)))
+                                    },
+                                    move || {
+                                        selected.with(|sel| {
+                                            sel.as_ref().is_some_and(|x| x.id == id_sel)
+                                        })
+                                    },
+                                    move || store.select_waiting_item(id_press.clone()),
+                                )
+                            },
+                        )))),
+                )
+                .child(
+                    scroll()
+                        .flex_1()
+                        .child(view().p_5().child(match_selected_waiting(store, selected))),
+                ),
+        )
+}
+
+fn match_selected_waiting(
+    store: AppStore,
+    selected: Memo<Option<WaitingView>>,
+) -> impl IntoElement {
+    let target_key = computed(move || {
+        selected.with(|sel| sel.as_ref().map(|w| (w.target.entity, w.target.id.clone())))
+    });
+
+    view()
+        .flex_1()
+        .child(when(
+            move || target_key.with(Option::is_none),
+            || empty_state("全部处理完成"),
+        ))
+        .child(when(
+            move || target_key.with(|t| matches!(t, Some((EntityKind::Approval, _)))),
+            move || {
+                let single = computed(move || {
+                    target_key
+                        .get()
+                        .and_then(|(k, id)| (k == EntityKind::Approval).then_some(ApprovalId(id)))
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                });
+                each(
+                    single,
+                    |id: &ApprovalId| id.0.clone(),
+                    move |id_sig, _| approval_detail_card(store, id_sig.get_untracked()),
+                )
+            },
+        ))
+        .child(when(
+            move || target_key.with(|t| matches!(t, Some((EntityKind::Outbox, _)))),
+            move || {
+                let single = computed(move || {
+                    target_key
+                        .get()
+                        .and_then(|(k, id)| (k == EntityKind::Outbox).then_some(OutboxId(id)))
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                });
+                each(
+                    single,
+                    |id: &OutboxId| id.0.clone(),
+                    move |id_sig, _| outbox_waiting_detail(store, id_sig.get_untracked()),
+                )
+            },
+        ))
+        .child(when(
+            move || target_key.with(|t| matches!(t, Some((EntityKind::Seat, _)))),
+            move || {
+                view().gap_3().child(action_button(
+                    "waiting-open-seat-btn",
+                    "查看席位详情",
+                    true,
+                    || false,
+                    move || store.open_seat(),
+                ))
+            },
+        ))
+}
+
+/// Compact strip rendered inside a thread when that thread owns pending approval/ask cards.
+pub(crate) fn thread_inline_waiting_strip(store: AppStore) -> impl IntoElement {
+    let pending = computed(move || {
+        store.read(|app| {
+            app.pending_approvals_for_lane(&app.active_lane)
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+
+    when(
+        move || pending.with(|list| !list.is_empty()),
+        move || {
+            view()
+                .flex_row()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .px_4()
+                .py_2()
+                .bg(ui::card_bg)
+                .border_b_1()
+                .border_color(ui::border_color)
+                .child(each(
+                    pending,
+                    |a: &ApprovalView| a.id.0.clone(),
+                    move |appr, _| {
+                        let aid = appr.get_untracked().id;
+                        let outbox_id = appr.get_untracked().outbox_id;
+                        let btn_id = format!("inline-appr-{}", aid.0);
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(pill_badge(
+                                move || {
+                                    appr.with(|a| {
+                                        SharedString::from(format!("待处理：{}", a.title))
+                                    })
+                                },
+                                true,
+                            ))
+                            .child(action_button(
+                                &btn_id,
+                                "处理",
+                                false,
+                                || false,
+                                move || {
+                                    if let Some(ob_id) = outbox_id.clone() {
+                                        store.open_outbox_inspector(ob_id);
+                                    } else {
+                                        store.open_approval_inspector(aid.clone());
+                                    }
+                                },
+                            ))
+                    },
+                ))
+        },
+    )
+}

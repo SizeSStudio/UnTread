@@ -1,0 +1,8576 @@
+{
+  "$defs": {
+    "ActionId": {
+      "description": "`ut-project.yaml` 里一键动作的 id。",
+      "type": "string"
+    },
+    "ActionNodeKeyword": {
+      "oneOf": [
+        {
+          "const": "seat",
+          "description": "跟着主 agent 席位走。",
+          "type": "string"
+        },
+        {
+          "const": "any",
+          "description": "任一在线节点。",
+          "type": "string"
+        }
+      ]
+    },
+    "ActionNodeSel": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ActionNodeKeyword"
+        },
+        {
+          "$ref": "#/$defs/NamedNode"
+        }
+      ],
+      "description": "一键动作在哪跑。没有 `hub`：项目动作不得在主账号下跑命令或带工具的 agent（12 §3.1，\n主账号下只跑关工具的轻活），所以单列一个不含 `hub` 的枚举，文件里写了直接解析失败。"
+    },
+    "ActionRun": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/CommandRun"
+        },
+        {
+          "$ref": "#/$defs/AgentRun"
+        }
+      ],
+      "description": "直接跑命令，或交给一个 agent 按说明干。"
+    },
+    "ActionSpec": {
+      "additionalProperties": false,
+      "description": "一键动作：点了在节点上跑，输出进一条线程。",
+      "properties": {
+        "confirm": {
+          "default": false,
+          "description": "点了先问一句再跑。",
+          "type": "boolean"
+        },
+        "cwd": {
+          "description": "相对项目根；空 = 第一个 `dirs`。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/ActionId"
+        },
+        "node": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActionNodeSel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "空 = `seat`。不能写 `hub`。"
+        },
+        "run": {
+          "$ref": "#/$defs/ActionRun"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "run"
+      ],
+      "type": "object"
+    },
+    "ActionView": {
+      "properties": {
+        "agent": {
+          "description": "是让 agent 干的（prompt），不是直接跑命令。",
+          "type": "boolean"
+        },
+        "confirm": {
+          "type": "boolean"
+        },
+        "id": {
+          "$ref": "#/$defs/ActionId"
+        },
+        "node": {
+          "$ref": "#/$defs/ActionNodeSel"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "node",
+        "agent",
+        "confirm"
+      ],
+      "type": "object"
+    },
+    "AgentCapabilities": {
+      "description": "agent 的能力；主和客户端只看能力，不认名字（§办3.2）。",
+      "properties": {
+        "ask": {
+          "default": false,
+          "description": "会主动提问（如 `AskUserQuestion`）。",
+          "type": "boolean"
+        },
+        "compact": {
+          "default": false,
+          "description": "`session/compact`。",
+          "type": "boolean"
+        },
+        "headless": {
+          "default": false,
+          "description": "能跑无界面模式（VPS 接手的前提，D19）。",
+          "type": "boolean"
+        },
+        "interject": {
+          "default": false,
+          "description": "会话中再发 prompt 当插话。",
+          "type": "boolean"
+        },
+        "permission_request": {
+          "default": false,
+          "description": "会发 `request_permission`。",
+          "type": "boolean"
+        },
+        "resume": {
+          "default": false,
+          "description": "`session/load` 或 `session/resume`。",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "AgentChoice": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentId"
+        },
+        {
+          "$ref": "#/$defs/OtherThanProducer"
+        }
+      ],
+      "description": "固定一个 agent，或「和产出方不同的那家」（`review` 用）。"
+    },
+    "AgentEvent": {
+      "description": "每家 agent 的翻译层都转成这一组事件，不丢、不乱序（§办3.2）。\n文本在节点上先打码再上来（「密钥只写不读」守在进 `run_items` 之前）。",
+      "oneOf": [
+        {
+          "properties": {
+            "ev": {
+              "const": "session_started",
+              "type": "string"
+            },
+            "resumed": {
+              "description": "true = 续接上了旧 session；false = 开了新的。",
+              "type": "boolean"
+            },
+            "session_ref": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ev",
+            "session_ref",
+            "resumed"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "ev": {
+              "const": "message_chunk",
+              "type": "string"
+            },
+            "item": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ev",
+            "item",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "ev": {
+              "const": "message_done",
+              "type": "string"
+            },
+            "item": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ev",
+            "item",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "ev": {
+              "const": "thought_chunk",
+              "type": "string"
+            },
+            "item": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ev",
+            "item",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "ev": {
+              "const": "tool_call",
+              "type": "string"
+            },
+            "input_summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "item": {
+              "type": "string"
+            },
+            "kind": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "locations": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/FileLocation"
+              },
+              "type": "array"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ev",
+            "item",
+            "title"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "diff": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DiffPayload"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ev": {
+              "const": "tool_update",
+              "type": "string"
+            },
+            "item": {
+              "type": "string"
+            },
+            "output_summary": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "$ref": "#/$defs/ToolStatus"
+            }
+          },
+          "required": [
+            "ev",
+            "item",
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entries": {
+              "items": {
+                "$ref": "#/$defs/PlanEntry"
+              },
+              "type": "array"
+            },
+            "ev": {
+              "const": "plan",
+              "type": "string"
+            }
+          },
+          "required": [
+            "ev",
+            "entries"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "agent 的 `request_permission` → 看一眼卡。等的时候占着进程，不设超时。",
+          "properties": {
+            "class": {
+              "description": "风险类（`delete`、`outside_workdir` …）；碰密钥路径的为空，不给「本任务允许同类」。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "detail": {
+              "description": "命令、路径、参数，完整不截断。",
+              "type": "string"
+            },
+            "ev": {
+              "const": "permission_request",
+              "type": "string"
+            },
+            "options": {
+              "items": {
+                "$ref": "#/$defs/WaitOption"
+              },
+              "type": "array"
+            },
+            "request_id": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ev",
+            "request_id",
+            "title",
+            "detail",
+            "options"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "ev": {
+              "const": "ask",
+              "type": "string"
+            },
+            "options": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/WaitOption"
+              },
+              "type": "array"
+            },
+            "question": {
+              "type": "string"
+            },
+            "request_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ev",
+            "request_id",
+            "question"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "applied": {
+              "type": "boolean"
+            },
+            "ev": {
+              "const": "interject_result",
+              "type": "string"
+            },
+            "input": {
+              "$ref": "#/$defs/InputId"
+            }
+          },
+          "required": [
+            "ev",
+            "input",
+            "applied"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "会话监工的原料：主按 `fingerprint` 计数熔断（12 §4.1）。",
+          "properties": {
+            "class": {
+              "$ref": "#/$defs/ErrorClass"
+            },
+            "ev": {
+              "const": "error",
+              "type": "string"
+            },
+            "fingerprint": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            },
+            "retry_at": {
+              "description": "额度类：上游报的恢复时间。",
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "ev",
+            "class",
+            "fingerprint",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cost_usd": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "ev": {
+              "const": "usage",
+              "type": "string"
+            },
+            "input_tokens": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "output_tokens": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "ev"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "一轮结束。节点已提交本地快照 `refs/ut/snap/<lane>/<epoch>/<n>`（不推远端，§4.6）。",
+          "properties": {
+            "changed_during_review": {
+              "description": "D23：复核或只读巡检期间如果工作区/HEAD 发生改动，列出变更文件（不判失败、不回滚）。",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "ev": {
+              "const": "turn_ended",
+              "type": "string"
+            },
+            "head": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HeadState"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "当前分支 HEAD 与是否已推送，交接和复核取 `base..head` 用。"
+            },
+            "snapshot": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SnapshotRef"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "stop_reason": {
+              "$ref": "#/$defs/StopReason"
+            }
+          },
+          "required": [
+            "ev",
+            "stop_reason"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "一键动作命令的输出与退出码。",
+          "properties": {
+            "ev": {
+              "const": "command_output",
+              "type": "string"
+            },
+            "exit_code": {
+              "format": "int32",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "ev",
+            "text"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "AgentEventFrame": {
+      "properties": {
+        "event": {
+          "$ref": "#/$defs/AgentEvent"
+        },
+        "fence": {
+          "$ref": "#/$defs/Fence"
+        },
+        "seq": {
+          "description": "每个 `(run, attempt)` 从 1 起连续（见模块文档的编号契约）；主按 `(run, attempt, seq)` 去重，\n跳号的拒收待补，补不出的由 [`NodeFrame::EventsLost`] 跳过。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ts": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "fence",
+        "seq",
+        "ts",
+        "event"
+      ],
+      "type": "object"
+    },
+    "AgentId": {
+      "description": "agent 的标识，节点探测上报的名字：`agy`、`claude-agent-acp`、`pi` …",
+      "type": "string"
+    },
+    "AgentProbe": {
+      "description": "节点对一个 agent 的探测结果。",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "capabilities": {
+          "$ref": "#/$defs/AgentCapabilities"
+        },
+        "ready": {
+          "type": "boolean"
+        },
+        "reason": {
+          "description": "不可用时的原因，照原话显示。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent",
+        "ready",
+        "capabilities"
+      ],
+      "type": "object"
+    },
+    "AgentRun": {
+      "additionalProperties": false,
+      "description": "交给 agent 干。要写发件箱、状态页这类经 `untread` MCP 的事，角色得是开会话的\n（`main`、`patrol` …）；`draft`、`triage` 这类一次性调用关工具、没有 MCP，只能出一段文字。",
+      "properties": {
+        "prompt": {
+          "type": "string"
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoleName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "空 = 项目的默认角色。"
+        }
+      },
+      "required": [
+        "prompt"
+      ],
+      "type": "object"
+    },
+    "AgentSlot": {
+      "description": "席位上跑的是主 agent 还是兜底 agent。",
+      "oneOf": [
+        {
+          "const": "primary",
+          "description": "`main`（agy）。",
+          "type": "string"
+        },
+        {
+          "const": "fallback",
+          "description": "`fallback`（Claude Code）。",
+          "type": "string"
+        }
+      ]
+    },
+    "AgentSpec": {
+      "description": "一个具体的 agent（可附模型）。",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent"
+      ],
+      "type": "object"
+    },
+    "ApiError": {
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "latest": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EntityView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    },
+    "ApprovalId": {
+      "description": "审批 / 看一眼 / 问我 / 复核结论卡。",
+      "type": "string"
+    },
+    "ApprovalKind": {
+      "oneOf": [
+        {
+          "const": "send",
+          "description": "外发确认：以我名义的是底线 1 的审批卡；以机器人名义且要先确认的也走这里。",
+          "type": "string"
+        },
+        {
+          "const": "glance",
+          "description": "看一眼：agent 自己来问的权限请求。",
+          "type": "string"
+        },
+        {
+          "const": "ask",
+          "description": "agent 问我一个问题。",
+          "type": "string"
+        },
+        {
+          "const": "plan",
+          "description": "计划类审批，批了往原 lane 投事件。",
+          "type": "string"
+        },
+        {
+          "const": "review",
+          "description": "兜底复核结论，要我看一眼。",
+          "type": "string"
+        }
+      ]
+    },
+    "ApprovalOption": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ApprovalOptionKind"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ApprovalOptionKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "approve",
+            "reject",
+            "allow_once",
+            "reply",
+            "ack"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "allow_class_in_task",
+          "description": "本任务允许同类：记在节点这次 session 上，不转给 agent 当规则。",
+          "type": "string"
+        }
+      ]
+    },
+    "ApprovalStatus": {
+      "oneOf": [
+        {
+          "enum": [
+            "pending",
+            "approved",
+            "rejected",
+            "expired"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "superseded",
+          "description": "同一来源有了新稿。",
+          "type": "string"
+        },
+        {
+          "const": "invalidated",
+          "description": "我已亲自回复、触发消息被撤回。",
+          "type": "string"
+        },
+        {
+          "const": "voided",
+          "description": "节点或 agent 进程重启，等待点作废（§办3.3）。",
+          "type": "string"
+        }
+      ]
+    },
+    "ApprovalView": {
+      "properties": {
+        "created_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "decided_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "decided_via": {
+          "description": "在哪批的：`desktop`、`android`、`feishu`。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "detail": {
+          "description": "要批的命令、路径、参数，完整不截断；客户端折叠显示。",
+          "type": "string"
+        },
+        "draft_version": {
+          "description": "乐观锁：决定必须带上当前版本，过期版本的点击不生效。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "expires_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "forwarded": {
+          "default": false,
+          "description": "席位切走后仍可答的卡：答案作为新输入进新 session，不回旧 session（seat-state-machine.md §5）。",
+          "type": "boolean"
+        },
+        "id": {
+          "$ref": "#/$defs/ApprovalId"
+        },
+        "identity": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Identity"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`kind = send` 时以谁的名义发；卡上标明身份（README Q8）。"
+        },
+        "kind": {
+          "$ref": "#/$defs/ApprovalKind"
+        },
+        "options": {
+          "items": {
+            "$ref": "#/$defs/ApprovalOption"
+          },
+          "type": "array"
+        },
+        "origin_lane": {
+          "$ref": "#/$defs/LaneId"
+        },
+        "outbox_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OutboxId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "review_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReviewId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/ApprovalStatus"
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "status",
+        "origin_lane",
+        "draft_version",
+        "created_at",
+        "title",
+        "detail",
+        "options"
+      ],
+      "type": "object"
+    },
+    "ApprovalsPage": {
+      "properties": {
+        "approvals": {
+          "items": {
+            "$ref": "#/$defs/ApprovalView"
+          },
+          "type": "array"
+        },
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "approvals"
+      ],
+      "type": "object"
+    },
+    "AuthChallenge": {
+      "description": "主给的一次性挑战（Noise 握手之后，§触6.7）。",
+      "properties": {
+        "hub_id": {
+          "$ref": "#/$defs/HubId"
+        },
+        "nonce": {
+          "description": "base64，32 字节随机数。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "hub_id",
+        "nonce"
+      ],
+      "type": "object"
+    },
+    "AuthProof": {
+      "description": "设备用自己的 Ed25519 私钥签挑战。\n\n签的是 [`auth_transcript`]：把 Noise 握手哈希一起签进去，签名就只对这一条通道有效，\n中间人把挑战转给真设备、再把签名搬回自己的通道也用不上。",
+      "properties": {
+        "device_id": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "signature": {
+          "description": "base64 Ed25519 签名，签的是 [`auth_transcript`] 的输出。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "device_id",
+        "signature"
+      ],
+      "type": "object"
+    },
+    "Beat": {
+      "description": "20 秒一次；带最新 `seq`，被权限滤掉的事件也让游标前进。",
+      "properties": {
+        "seq": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HubStatus"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "seq"
+      ],
+      "type": "object"
+    },
+    "BlobChunk": {
+      "properties": {
+        "blob": {
+          "$ref": "#/$defs/BlobRef"
+        },
+        "data": {
+          "description": "base64。发端保证一条 blob 消息封成一个信封；收端接受原文最多 `STREAM_CHUNK_BYTES`。",
+          "type": "string"
+        },
+        "done": {
+          "type": "boolean"
+        },
+        "offset": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "blob",
+        "offset",
+        "total",
+        "data",
+        "done"
+      ],
+      "type": "object"
+    },
+    "BlobRef": {
+      "description": "内容寻址的大载荷：`blob:<sha256>`。",
+      "type": "string"
+    },
+    "Bootstrap": {
+      "properties": {
+        "active_runs": {
+          "items": {
+            "$ref": "#/$defs/RunView"
+          },
+          "type": "array"
+        },
+        "approvals": {
+          "default": [],
+          "description": "未决的卡（`pending`）。",
+          "items": {
+            "$ref": "#/$defs/ApprovalView"
+          },
+          "type": "array"
+        },
+        "devices": {
+          "items": {
+            "$ref": "#/$defs/DeviceView"
+          },
+          "type": "array"
+        },
+        "hub": {
+          "$ref": "#/$defs/HubInfo"
+        },
+        "nodes": {
+          "items": {
+            "$ref": "#/$defs/NodeView"
+          },
+          "type": "array"
+        },
+        "outbox": {
+          "default": [],
+          "description": "没到终态的外发（未发、已批、发送中、等授权、失败、不明）。",
+          "items": {
+            "$ref": "#/$defs/OutboxView"
+          },
+          "type": "array"
+        },
+        "projects": {
+          "items": {
+            "$ref": "#/$defs/ProjectView"
+          },
+          "type": "array"
+        },
+        "reviews": {
+          "default": [],
+          "description": "没结束的复核。",
+          "items": {
+            "$ref": "#/$defs/ReviewView"
+          },
+          "type": "array"
+        },
+        "roles": {
+          "$ref": "#/$defs/RolesView"
+        },
+        "seat": {
+          "$ref": "#/$defs/SeatView"
+        },
+        "seq": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/HubStatus"
+        },
+        "tasks": {
+          "default": [],
+          "description": "没结束的任务。",
+          "items": {
+            "$ref": "#/$defs/TaskView"
+          },
+          "type": "array"
+        },
+        "threads": {
+          "items": {
+            "$ref": "#/$defs/ThreadView"
+          },
+          "type": "array"
+        },
+        "waiting": {
+          "items": {
+            "$ref": "#/$defs/WaitingView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "hub",
+        "seq",
+        "threads",
+        "active_runs",
+        "projects",
+        "waiting",
+        "seat",
+        "devices",
+        "nodes",
+        "roles",
+        "status"
+      ],
+      "type": "object"
+    },
+    "BotChannelSpec": {
+      "description": "机器人名义能用的渠道：[`ChannelSpec`] 去掉 `email`。",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "chat": {
+              "description": "群的显示名。",
+              "type": "string"
+            },
+            "kind": {
+              "const": "feishu_chat",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "chat"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "feishu_dm",
+              "type": "string"
+            },
+            "person": {
+              "description": "人的显示名或 `people.yaml` 里的键。",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "person"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "github_comment",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/SourceId",
+              "description": "指向 `sources` 里的 github 源。"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "gitlab_comment",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/SourceId"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "BridgeGrant": {
+      "description": "给 MCP 桥的令牌。节点只经桥自己的管道交给桥进程，\n不进 agent 环境变量、`mcpServers` 文本或任何规则文件（12 §3.2）。\n\n一个 run 一张：主签发时把来源和 `self_scope` 算死存进 `bridge_tokens`（`policy::self_scope`），\n节点不需要知道它们，也改不了。",
+      "properties": {
+        "expires_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "token": {
+          "$ref": "#/$defs/SecretToken"
+        }
+      },
+      "required": [
+        "token",
+        "expires_at"
+      ],
+      "type": "object"
+    },
+    "Change": {
+      "oneOf": [
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/EntityView"
+            },
+            "op": {
+              "const": "upsert",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "entity": {
+              "$ref": "#/$defs/EntityKind"
+            },
+            "id": {
+              "type": "string"
+            },
+            "op": {
+              "const": "delete",
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "entity",
+            "id"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ChannelHello": {
+      "description": "通道握手后的第一帧（客户端和节点共用）。",
+      "properties": {
+        "expect_hub": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HubId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "客户端缓存的 `hub_id`；对不上时主拒绝，客户端绝不静默改连（G5）。"
+        },
+        "protocol": {
+          "description": "本端说的协议主版本（`PROTOCOL_VERSION`）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version": {
+          "$ref": "#/$defs/VersionReport"
+        }
+      },
+      "required": [
+        "protocol",
+        "version"
+      ],
+      "type": "object"
+    },
+    "ChannelKind": {
+      "description": "外发渠道（与 `ut-project.yaml` 的 `channel.kind` 同名）。",
+      "enum": [
+        "feishu_chat",
+        "feishu_dm",
+        "email",
+        "github_comment",
+        "gitlab_comment"
+      ],
+      "type": "string"
+    },
+    "ChannelSpec": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "chat": {
+              "description": "群的显示名。",
+              "type": "string"
+            },
+            "kind": {
+              "const": "feishu_chat",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "chat"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "feishu_dm",
+              "type": "string"
+            },
+            "person": {
+              "description": "人的显示名或 `people.yaml` 里的键。",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "person"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "cc": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "const": "email",
+              "type": "string"
+            },
+            "to": {
+              "description": "收件人；可写 `people.yaml` 里的键。",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind",
+            "to"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "github_comment",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/SourceId",
+              "description": "指向 `sources` 里的 github 源。"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "const": "gitlab_comment",
+              "type": "string"
+            },
+            "source": {
+              "$ref": "#/$defs/SourceId"
+            }
+          },
+          "required": [
+            "kind",
+            "source"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ClientFrame": {
+      "description": "客户端 → 主。",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ChannelHello",
+          "properties": {
+            "t": {
+              "const": "hello",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/AuthProof",
+          "properties": {
+            "t": {
+              "const": "auth",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PairRequest",
+          "properties": {
+            "t": {
+              "const": "pair",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "只读查询。",
+          "properties": {
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "query": {
+              "$ref": "#/$defs/Query"
+            },
+            "t": {
+              "const": "query",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t",
+            "id",
+            "query"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "写操作；同设备同 `client_op_id` 重试拿到同一个结果，换了内容回 `client_op_reused`。",
+          "properties": {
+            "client_op_id": {
+              "$ref": "#/$defs/ClientOpId"
+            },
+            "command": {
+              "$ref": "#/$defs/Command"
+            },
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "t": {
+              "const": "write",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t",
+            "id",
+            "client_op_id",
+            "command"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "订阅事件流：先补 `seq > after`，再发运行中条目的快照，再转实时。",
+          "properties": {
+            "after": {
+              "format": "int64",
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "t": {
+              "const": "subscribe",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "展开 / 折上一项：只有展开的连接收这一项的增量。",
+          "properties": {
+            "expanded": {
+              "type": "boolean"
+            },
+            "item": {
+              "$ref": "#/$defs/ItemId"
+            },
+            "t": {
+              "const": "expand",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t",
+            "item",
+            "expanded"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ClientOpId": {
+      "description": "客户端写操作的幂等键，同设备内唯一（§触6.4）。",
+      "type": "string"
+    },
+    "Command": {
+      "oneOf": [
+        {
+          "description": "开线程；`project` 为空 = 不属于项目。",
+          "properties": {
+            "agent": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "cmd": {
+              "const": "thread_create",
+              "type": "string"
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "role": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RoleName"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "workdir": {
+              "description": "工作目录；空 = 项目第一个目录。",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "发消息。run 进行中按能力插话，插不进排到下一轮。\n席位 `blocked` 时发往席位 lane 回 `unavailable`（主对话可读不可写）；`vacant` / `draining` 照收排队。",
+          "properties": {
+            "attachments": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/BlobRef"
+              },
+              "type": "array"
+            },
+            "cmd": {
+              "const": "thread_send",
+              "type": "string"
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "lane",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "archived": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "cmd": {
+              "const": "thread_update",
+              "type": "string"
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            },
+            "pinned": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "cmd",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "当场换 agent，只对这条线程生效；`agent` 为空 = 回到角色默认。",
+          "properties": {
+            "agent": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentSpec"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "cmd": {
+              "const": "thread_set_agent",
+              "type": "string"
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            }
+          },
+          "required": [
+            "cmd",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "停这一轮（ACP `session/cancel`），线程留着能接着说。",
+          "properties": {
+            "cmd": {
+              "const": "run_stop",
+              "type": "string"
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            }
+          },
+          "required": [
+            "cmd",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "有副作用被打断的 run，我说「继续」。",
+          "properties": {
+            "cmd": {
+              "const": "run_resume",
+              "type": "string"
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            }
+          },
+          "required": [
+            "cmd",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cmd": {
+              "const": "input_withdraw",
+              "type": "string"
+            },
+            "input": {
+              "$ref": "#/$defs/InputId"
+            }
+          },
+          "required": [
+            "cmd",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cmd": {
+              "const": "task_cancel",
+              "type": "string"
+            },
+            "task": {
+              "$ref": "#/$defs/TaskId"
+            }
+          },
+          "required": [
+            "cmd",
+            "task"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "回答审批、看一眼、问我、复核卡。要带当前 `draft_version`，过期回 `conflict`。",
+          "properties": {
+            "approval": {
+              "$ref": "#/$defs/ApprovalId"
+            },
+            "cmd": {
+              "const": "approval_decide",
+              "type": "string"
+            },
+            "decision": {
+              "$ref": "#/$defs/Decision"
+            },
+            "draft_version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "cmd",
+            "approval",
+            "draft_version",
+            "decision"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "改稿：同一行原地升版（`draft_version` 加一、写 `outbox_revisions`、重算哈希、清预检）；\n已批的回到 `queued_unsent`，绑定的审批卡原地升版、要重新批，旧版本上的点击不生效。",
+          "properties": {
+            "cmd": {
+              "const": "outbox_edit",
+              "type": "string"
+            },
+            "draft_version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "outbox": {
+              "$ref": "#/$defs/OutboxId"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "outbox",
+            "draft_version",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cmd": {
+              "const": "outbox_preflight",
+              "type": "string"
+            },
+            "draft_version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "outbox": {
+              "$ref": "#/$defs/OutboxId"
+            }
+          },
+          "required": [
+            "cmd",
+            "outbox",
+            "draft_version"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "发件箱内联 AI 改稿：由 `draft` 角色按指令改写正文，原地升版并清空既有批准与预检。",
+          "properties": {
+            "cmd": {
+              "const": "outbox_ai_revise",
+              "type": "string"
+            },
+            "draft_version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "instruction": {
+              "type": "string"
+            },
+            "outbox": {
+              "$ref": "#/$defs/OutboxId"
+            }
+          },
+          "required": [
+            "cmd",
+            "outbox",
+            "draft_version",
+            "instruction"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "允许手动重试的状态由 [`policy::outbox_retryable`] 唯一定义（`failed | expired | awaiting_auth | unknown`；\n`unknown` 绝不自动重发，仅允许用户核实卡片上「可能已发出」提示后手动重试）。\n客户端必须携带当前确认过的 `draft_version`；旧客户端不带（`None`）时主侧按拒绝处理。\n要确认的行只有当前版已获批才能重试（没批的过期行先改稿，开新卡）；`unknown` 的重试必须带\n`confirm_maybe_sent = true`（本人核实过「可能已发出」），缺省 `false` 时主侧拒绝。",
+          "properties": {
+            "cmd": {
+              "const": "outbox_retry",
+              "type": "string"
+            },
+            "confirm_maybe_sent": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "draft_version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "outbox": {
+              "$ref": "#/$defs/OutboxId"
+            }
+          },
+          "required": [
+            "cmd",
+            "outbox"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "把一个目录加成项目；目录在哪台节点上由 `node` 指。",
+          "properties": {
+            "cmd": {
+              "const": "project_add",
+              "type": "string"
+            },
+            "node": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/DeviceId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "设置或清除项目分组（`group` 为 `None` 或空白串时清除分组）。",
+          "properties": {
+            "cmd": {
+              "const": "project_group_set",
+              "type": "string"
+            },
+            "group": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "cmd",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cmd": {
+              "const": "project_patrol_now",
+              "type": "string"
+            },
+            "project": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "cmd",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "点一键动作；输出进一条新线程，回执里给它的 lane。",
+          "properties": {
+            "action": {
+              "$ref": "#/$defs/ActionId"
+            },
+            "cmd": {
+              "const": "action_run",
+              "type": "string"
+            },
+            "project": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "cmd",
+            "project",
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cmd": {
+              "const": "device_rename",
+              "type": "string"
+            },
+            "device": {
+              "$ref": "#/$defs/DeviceId"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "device",
+            "name"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "删立刻生效：当场断通道、排队输入作废、它发起的 run 停掉。",
+          "properties": {
+            "cmd": {
+              "const": "device_remove",
+              "type": "string"
+            },
+            "device": {
+              "$ref": "#/$defs/DeviceId"
+            }
+          },
+          "required": [
+            "cmd",
+            "device"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "生成配对邀请。明文链接只在这一次回执里出现，不持久化：`client_ops` 只存\n`invite_already_issued`，同一个 `client_op_id` 重试拿到的是它（请重新生成），不是原链接。",
+          "properties": {
+            "cmd": {
+              "const": "pair_invite",
+              "type": "string"
+            },
+            "role": {
+              "$ref": "#/$defs/DeviceRole"
+            }
+          },
+          "required": [
+            "cmd",
+            "role"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "节点设置，整份覆盖：两项都按这次的值写，空 = 不限 / 不接席位。\n只改一项时客户端先读 `NodeView` 把另一项原样带上；不存在「空 = 不改」。",
+          "properties": {
+            "cmd": {
+              "const": "node_settings",
+              "type": "string"
+            },
+            "device": {
+              "$ref": "#/$defs/DeviceId"
+            },
+            "max_parallel": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "seat_rank": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "cmd",
+            "device"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "分片上传（截图粘贴、拖文件）。按 sha256 幂等。",
+          "properties": {
+            "cmd": {
+              "const": "blob_put",
+              "type": "string"
+            },
+            "data": {
+              "type": "string"
+            },
+            "offset": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sha256": {
+              "type": "string"
+            },
+            "total": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "cmd",
+            "sha256",
+            "offset",
+            "total",
+            "data"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CommandOutcome": {
+      "oneOf": [
+        {
+          "properties": {
+            "status": {
+              "const": "ok",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "节点拒绝（epoch 已过期、排空中、同时数满）。",
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "const": "rejected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "class": {
+              "$ref": "#/$defs/ErrorClass"
+            },
+            "message": {
+              "type": "string"
+            },
+            "status": {
+              "const": "failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "class",
+            "message"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "call_id": {
+              "type": "string"
+            },
+            "cost_usd": {
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "native_tools_unrestricted": {
+              "default": false,
+              "description": "D22: true when the selected agent cannot disable native tools (e.g. `agy`, `pi`).",
+              "type": "boolean"
+            },
+            "output": {
+              "type": "string"
+            },
+            "status": {
+              "const": "one_shot",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "call_id",
+            "output"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "class": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ErrorClass"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "ok": {
+              "type": "boolean"
+            },
+            "status": {
+              "const": "probe",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "ok"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/DiffPayload",
+          "properties": {
+            "status": {
+              "const": "diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProjectFileReport",
+          "properties": {
+            "status": {
+              "const": "project_file",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "files": {
+              "items": {
+                "$ref": "#/$defs/RuleFileState"
+              },
+              "type": "array"
+            },
+            "hash": {
+              "type": "string"
+            },
+            "status": {
+              "const": "rules_synced",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "hash",
+            "files"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "节点不认识这条命令（比它新的主发来的新变体）；主按「这台做不了」处理，不重发。",
+          "properties": {
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "status": {
+              "const": "unsupported",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "CommandResult": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "outcome": {
+          "$ref": "#/$defs/CommandOutcome"
+        }
+      },
+      "required": [
+        "id",
+        "outcome"
+      ],
+      "type": "object"
+    },
+    "CommandRun": {
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "description": "在登录 shell 里跑。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "command"
+      ],
+      "type": "object"
+    },
+    "CommitRange": {
+      "description": "一段 git 范围。复核取 `base..head`；`head` 为空表示还在进行。",
+      "properties": {
+        "base": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "repo": {
+          "description": "仓库标识：远端 URL 去掉凭据，或本机路径。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo"
+      ],
+      "type": "object"
+    },
+    "Component": {
+      "description": "上报版本的组件。",
+      "enum": [
+        "hub",
+        "node",
+        "desktop",
+        "android",
+        "relay"
+      ],
+      "type": "string"
+    },
+    "ComponentState": {
+      "enum": [
+        "ok",
+        "degraded",
+        "down",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "ComponentStatus": {
+      "description": "组件灯：只认实测（12 §4.5）。坏了写清是哪个依赖、哪个版本。",
+      "properties": {
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/ComponentState"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "state"
+      ],
+      "type": "object"
+    },
+    "Decision": {
+      "description": "对一张卡的回答。卡上给了哪些选项，就只能答哪些。",
+      "oneOf": [
+        {
+          "description": "批准；`text` 非空 = 改稿后批（等于先 `OutboxEdit` 再批，版本加一）。",
+          "properties": {
+            "decision": {
+              "const": "approve",
+              "type": "string"
+            },
+            "text": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "decision"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "decision": {
+              "const": "reject",
+              "type": "string"
+            },
+            "reason": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "decision"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "选卡上的某个选项（看一眼的「允许本次」「本任务允许同类」等）。",
+          "properties": {
+            "decision": {
+              "const": "choose",
+              "type": "string"
+            },
+            "option": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "decision",
+            "option"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "回答 agent 的问题。",
+          "properties": {
+            "decision": {
+              "const": "reply",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "decision",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "decision": {
+              "const": "ack",
+              "type": "string"
+            }
+          },
+          "required": [
+            "decision"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "DeliveryError": {
+      "properties": {
+        "action_hint": {
+          "description": "去哪修：如 `settings:connectors`。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "reason"
+      ],
+      "type": "object"
+    },
+    "Delta": {
+      "description": "token 增量。只发给展开了这一项的连接；`chunk_seq` 不是上次加一就丢掉等快照。",
+      "properties": {
+        "chunk_seq": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "item": {
+          "$ref": "#/$defs/ItemId"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run",
+        "item",
+        "chunk_seq",
+        "text"
+      ],
+      "type": "object"
+    },
+    "DeviceId": {
+      "description": "设备 = 公钥 hash；节点也是设备（role = node）。",
+      "type": "string"
+    },
+    "DeviceRole": {
+      "description": "设备角色。`node` 批不了审批、答不了看一眼（§触6.7）。",
+      "enum": [
+        "client",
+        "node"
+      ],
+      "type": "string"
+    },
+    "DeviceView": {
+      "properties": {
+        "created_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "id": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "ip_masked": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_seen": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "platform": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/DeviceRole"
+        },
+        "versions": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/VersionReport"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "platform",
+        "role",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "DiffFileStat": {
+      "properties": {
+        "added": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "path": {
+          "type": "string"
+        },
+        "removed": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "path",
+        "added",
+        "removed"
+      ],
+      "type": "object"
+    },
+    "DiffPayload": {
+      "description": "统一 diff。事件里只带统计，点开再拉全文（`TaskDiff`、`ItemGet`）。",
+      "properties": {
+        "blob": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BlobRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "files": {
+          "items": {
+            "$ref": "#/$defs/DiffFileStat"
+          },
+          "type": "array"
+        },
+        "unified": {
+          "description": "统一 diff 文本；太大时为空，全文在 `blob`。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "files"
+      ],
+      "type": "object"
+    },
+    "DiffRequest": {
+      "description": "`GitDiff` 的参数。`base` 为空 = 相对 HEAD 的工作区改动；`head` 为空 = 工作区。",
+      "properties": {
+        "base": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "head": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_inline_bytes": {
+          "description": "统一 diff 超过这么多字节就只给统计，全文走 `BlobPut`。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "DirKind": {
+      "enum": [
+        "repo",
+        "docs",
+        "other"
+      ],
+      "type": "string"
+    },
+    "DirSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/DirKind",
+          "default": "repo"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "Domain": {
+      "enum": [
+        "work",
+        "personal"
+      ],
+      "type": "string"
+    },
+    "Durable": {
+      "description": "「某个实体变了」：内容是发送时现取的最新视图，重放幂等，中间态可被合并。",
+      "properties": {
+        "change": {
+          "$ref": "#/$defs/Change"
+        },
+        "seq": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "ts": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seq",
+        "ts",
+        "change"
+      ],
+      "type": "object"
+    },
+    "EntityKind": {
+      "description": "实体类型，用在删除事件和引用里。",
+      "enum": [
+        "thread",
+        "run",
+        "input",
+        "item",
+        "approval",
+        "outbox",
+        "task",
+        "project",
+        "seat",
+        "device",
+        "node",
+        "waiting",
+        "progress",
+        "review"
+      ],
+      "type": "string"
+    },
+    "EntityRef": {
+      "description": "跨实体引用。",
+      "properties": {
+        "entity": {
+          "$ref": "#/$defs/EntityKind"
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "entity",
+        "id"
+      ],
+      "type": "object"
+    },
+    "EntityView": {
+      "description": "持久事件和查询里带的实体内容，按 `entity` 区分。",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ThreadView",
+          "properties": {
+            "entity": {
+              "const": "thread",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/RunView",
+          "properties": {
+            "entity": {
+              "const": "run",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/InputView",
+          "properties": {
+            "entity": {
+              "const": "input",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/TimelineItem",
+          "properties": {
+            "entity": {
+              "const": "item",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ApprovalView",
+          "properties": {
+            "entity": {
+              "const": "approval",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/OutboxView",
+          "properties": {
+            "entity": {
+              "const": "outbox",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/TaskView",
+          "properties": {
+            "entity": {
+              "const": "task",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProjectView",
+          "properties": {
+            "entity": {
+              "const": "project",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SeatView",
+          "properties": {
+            "entity": {
+              "const": "seat",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/DeviceView",
+          "properties": {
+            "entity": {
+              "const": "device",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/NodeView",
+          "properties": {
+            "entity": {
+              "const": "node",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/WaitingView",
+          "properties": {
+            "entity": {
+              "const": "waiting",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProgressView",
+          "properties": {
+            "entity": {
+              "const": "progress",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ReviewView",
+          "properties": {
+            "entity": {
+              "const": "review",
+              "type": "string"
+            }
+          },
+          "required": [
+            "entity"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ErrorClass": {
+      "description": "会话监工的错误分类（12 §4.1）。",
+      "enum": [
+        "network",
+        "upstream5xx",
+        "no_capacity",
+        "quota",
+        "auth_expired",
+        "banned",
+        "other"
+      ],
+      "type": "string"
+    },
+    "ErrorCode": {
+      "oneOf": [
+        {
+          "enum": [
+            "bad_request",
+            "not_found",
+            "unavailable",
+            "internal"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "conflict",
+          "description": "乐观锁冲突，`latest` 带最新内容。",
+          "type": "string"
+        },
+        {
+          "const": "client_op_reused",
+          "description": "同一个 `client_op_id` 换了内容。",
+          "type": "string"
+        },
+        {
+          "const": "forbidden",
+          "description": "这个角色做不了（如 `node` 批审批）。",
+          "type": "string"
+        },
+        {
+          "const": "upgrade",
+          "description": "协议太旧，要升级。",
+          "type": "string"
+        },
+        {
+          "const": "wrong_hub",
+          "description": "连的不是缓存里那个主（G5）。",
+          "type": "string"
+        }
+      ]
+    },
+    "EventsLost": {
+      "description": "节点补不出的一段事件 `from_seq..=to_seq`（同一 `(run, attempt)`）。主只在 `from_seq ≤ last + 1 ≤ to_seq`\n时接受：记一条可见的通知条目，`last_event_seq` 推到 `to_seq`；在它前面还缺事件的先不收（节点按游标补发后重报）。",
+      "properties": {
+        "fence": {
+          "$ref": "#/$defs/Fence"
+        },
+        "from_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "reason": {
+          "$ref": "#/$defs/EventsLostReason"
+        },
+        "to_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "fence",
+        "from_seq",
+        "to_seq",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "EventsLostReason": {
+      "oneOf": [
+        {
+          "const": "buffer_full",
+          "description": "断线期间本地缓冲满了，丢了最早的。",
+          "type": "string"
+        },
+        {
+          "const": "journal_full",
+          "description": "发出去还没确认的日志满了，丢了最早的。",
+          "type": "string"
+        },
+        {
+          "const": "other",
+          "description": "以后加的原因；老的一方按「别的」显示。",
+          "type": "string"
+        }
+      ]
+    },
+    "ExecSegment": {
+      "description": "一段执行：哪个 agent 在哪台机器上干了 `base..head`（12 §4.2）。",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentSpec"
+        },
+        "attempt": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ended_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "epoch": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "node": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "range": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommitRange"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "slot": {
+          "$ref": "#/$defs/AgentSlot"
+        },
+        "started_at": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "agent",
+        "node",
+        "slot",
+        "attempt",
+        "started_at"
+      ],
+      "type": "object"
+    },
+    "ExternalVersion": {
+      "description": "外部 CLI 的锁定版本与实测状态。",
+      "properties": {
+        "name": {
+          "description": "`agy`、`claude`、`claude-agent-acp`、`node`、`pi`、`lark-cli`。",
+          "type": "string"
+        },
+        "pinned": {
+          "description": "是锁定版本；false 表示探针没过、退回了上一版。",
+          "type": "boolean"
+        },
+        "probe": {
+          "$ref": "#/$defs/ProbeState",
+          "description": "状态灯只认实测（握手、探针），不认配置开关。"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version",
+        "pinned",
+        "probe"
+      ],
+      "type": "object"
+    },
+    "FeishuCardAction": {
+      "description": "飞书结构化卡片的动作按钮描述。",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "primary": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
+    "FeishuCardField": {
+      "description": "飞书结构化卡片的一个键值字段。",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "value"
+      ],
+      "type": "object"
+    },
+    "FeishuCardSpec": {
+      "description": "飞书结构化卡片元数据（仅飞书渠道使用，自动参与 `outbox_preimage_v2` 哈希锁）。",
+      "properties": {
+        "actions": {
+          "items": {
+            "$ref": "#/$defs/FeishuCardAction"
+          },
+          "type": "array"
+        },
+        "fields": {
+          "items": {
+            "$ref": "#/$defs/FeishuCardField"
+          },
+          "type": "array"
+        },
+        "header": {
+          "type": "string"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "header"
+      ],
+      "type": "object"
+    },
+    "Fence": {
+      "description": "写入防线：节点上来的每一条都带。",
+      "properties": {
+        "attempt": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "epoch": {
+          "description": "席位 lane 才有；任务 lane 为空。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "lane": {
+          "$ref": "#/$defs/LaneId"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        }
+      },
+      "required": [
+        "lane",
+        "run",
+        "attempt"
+      ],
+      "type": "object"
+    },
+    "FileLocation": {
+      "properties": {
+        "line": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "HandoffId": {
+      "description": "席位交接记录。",
+      "type": "string"
+    },
+    "HandshakeRefusal": {
+      "description": "握手阶段主拒绝连接（客户端和节点共用），发完就断。\n客户端据此给明确提示，不重试、不静默改连（G5）。",
+      "properties": {
+        "message": {
+          "description": "给人看的一句话。",
+          "type": "string"
+        },
+        "reason": {
+          "$ref": "#/$defs/RefusalReason"
+        }
+      },
+      "required": [
+        "reason",
+        "message"
+      ],
+      "type": "object"
+    },
+    "HeadState": {
+      "properties": {
+        "ahead": {
+          "description": "本地领先远端的提交数；0 = 已推。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "commit": {
+          "type": "string"
+        },
+        "dirty": {
+          "default": [],
+          "description": "未提交的文件。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "repo": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "repo",
+        "commit",
+        "ahead"
+      ],
+      "type": "object"
+    },
+    "Heartbeat": {
+      "properties": {
+        "sessions": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/LiveSession"
+          },
+          "type": "array"
+        },
+        "ts": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ts"
+      ],
+      "type": "object"
+    },
+    "HubFrame": {
+      "description": "主 → 客户端。",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/AuthChallenge",
+          "properties": {
+            "t": {
+              "const": "challenge",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Welcome",
+          "properties": {
+            "t": {
+              "const": "welcome",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PairResult",
+          "properties": {
+            "t": {
+              "const": "pair_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/HandshakeRefusal",
+          "description": "握手阶段拒绝（连错主、要升级、设备已吊销），发完断开。",
+          "properties": {
+            "t": {
+              "const": "refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "id": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "reply": {
+              "$ref": "#/$defs/Reply"
+            },
+            "t": {
+              "const": "reply",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t",
+            "id",
+            "reply"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Durable",
+          "properties": {
+            "t": {
+              "const": "durable",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Delta",
+          "properties": {
+            "t": {
+              "const": "delta",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Snapshot",
+          "properties": {
+            "t": {
+              "const": "snapshot",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Beat",
+          "properties": {
+            "t": {
+              "const": "beat",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "游标比保留期还旧：重新 bootstrap。",
+          "properties": {
+            "t": {
+              "const": "reset",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "HubId": {
+      "description": "`hub.key` 公钥指纹派生（G5）；客户端缓存、草稿、游标按它隔离。",
+      "type": "string"
+    },
+    "HubInfo": {
+      "properties": {
+        "hub_id": {
+          "$ref": "#/$defs/HubId"
+        },
+        "protocol": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "version": {
+          "$ref": "#/$defs/VersionReport"
+        }
+      },
+      "required": [
+        "hub_id",
+        "protocol",
+        "version"
+      ],
+      "type": "object"
+    },
+    "HubStatus": {
+      "properties": {
+        "components": {
+          "items": {
+            "$ref": "#/$defs/ComponentStatus"
+          },
+          "type": "array"
+        },
+        "waiting": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "components",
+        "waiting"
+      ],
+      "type": "object"
+    },
+    "HubToNode": {
+      "description": "主 → 节点。",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/AuthChallenge",
+          "properties": {
+            "t": {
+              "const": "challenge",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/NodeWelcome",
+          "properties": {
+            "t": {
+              "const": "welcome",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PairResult",
+          "properties": {
+            "t": {
+              "const": "pair_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "epoch": {
+              "description": "主眼里的当前席位 epoch，节点据此自查是否已被换下。",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "runs": {
+              "description": "这台节点上主还在跟的每个 run 已收到的最后事件序号。节点把 `seq` 更大的缓存事件重发\n（链路换过、中继重注册后丢在路上的）。中继提示可能丢帧时主会立即补发一次。",
+              "items": {
+                "$ref": "#/$defs/RunCursor"
+              },
+              "type": "array"
+            },
+            "t": {
+              "const": "heartbeat_ack",
+              "type": "string"
+            },
+            "ts": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "t",
+            "ts",
+            "epoch"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/NodeCommand",
+          "properties": {
+            "t": {
+              "const": "command",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/McpResult",
+          "properties": {
+            "t": {
+              "const": "mcp_result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/HandshakeRefusal",
+          "description": "握手阶段拒绝（连错主、要升级、设备已吊销），发完断开。",
+          "properties": {
+            "t": {
+              "const": "refused",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/BlobChunk",
+          "description": "回 `BlobGet` 的一段。",
+          "properties": {
+            "t": {
+              "const": "blob",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "回 `BlobPut`：下一段从 `next_offset` 起；`complete` = 收齐且哈希对上。",
+          "properties": {
+            "blob": {
+              "$ref": "#/$defs/BlobRef"
+            },
+            "complete": {
+              "type": "boolean"
+            },
+            "next_offset": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "t": {
+              "const": "blob_ack",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t",
+            "blob",
+            "next_offset",
+            "complete"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Identity": {
+      "description": "以谁的名义发。",
+      "oneOf": [
+        {
+          "const": "owner",
+          "description": "以我名义：一律过审批卡（底线 1）。",
+          "type": "string"
+        },
+        {
+          "const": "bot",
+          "description": "机器人名义：默认也先确认，项目可改成直接发。",
+          "type": "string"
+        }
+      ]
+    },
+    "Injection": {
+      "description": "会话级注入（12 §4.3）：不写用户级文件之外的任何地方，不碰仓库。",
+      "properties": {
+        "progress": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProgressView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "结构化任务进度（12 §4.7）；节点优先读取此字段，缺失时兼容解析 `resume_context` 文本块。"
+        },
+        "resume_context": {
+          "description": "目标 + 进度 + 交接文本（新会话、压缩后、换席位时）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "system": {
+          "description": "人设和 lane 上下文。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "system"
+      ],
+      "type": "object"
+    },
+    "InputId": {
+      "description": "进队的一条输入（`inputs`）。",
+      "type": "string"
+    },
+    "InputStatus": {
+      "oneOf": [
+        {
+          "enum": [
+            "received",
+            "processing",
+            "done",
+            "failed",
+            "dropped",
+            "interrupted"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "withdrawn",
+          "description": "我撤回了。",
+          "type": "string"
+        }
+      ]
+    },
+    "InputView": {
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/InputId"
+        },
+        "interject_applied": {
+          "description": "插话：`Some(false)` = 插不进，「下一轮带上」。",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "lane": {
+          "$ref": "#/$defs/LaneId"
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "preview": {
+          "description": "开头一段，给排队条看。",
+          "type": "string"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/InputStatus"
+        },
+        "ts": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "lane",
+        "origin",
+        "status",
+        "ts",
+        "preview"
+      ],
+      "type": "object"
+    },
+    "ItemFilter": {
+      "additionalProperties": false,
+      "description": "issue / PR / MR 的筛选；写 `{}` 表示全部打开的。",
+      "properties": {
+        "assignee": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "labels": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "state": {
+          "$ref": "#/$defs/ItemState",
+          "default": "open"
+        }
+      },
+      "type": "object"
+    },
+    "ItemId": {
+      "description": "时间线条目（`run_items`）。",
+      "type": "string"
+    },
+    "ItemKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "assistant",
+            "thought",
+            "tool",
+            "plan"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "user",
+          "description": "我（或其他来源）发进来的一条输入；`ThreadItems` 把 `inputs` 和 `run_items` 按时间合在一起。",
+          "type": "string"
+        },
+        {
+          "const": "notice",
+          "description": "通知：不拦人、不用我答（§触1.1）。",
+          "type": "string"
+        }
+      ]
+    },
+    "ItemState": {
+      "enum": [
+        "open",
+        "closed",
+        "all"
+      ],
+      "type": "string"
+    },
+    "ItemStatus": {
+      "enum": [
+        "streaming",
+        "done",
+        "failed",
+        "cancelled"
+      ],
+      "type": "string"
+    },
+    "ItemsPage": {
+      "properties": {
+        "items": {
+          "items": {
+            "$ref": "#/$defs/TimelineItem"
+          },
+          "type": "array"
+        },
+        "more": {
+          "description": "还有更早的。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "items",
+        "more"
+      ],
+      "type": "object"
+    },
+    "LaneId": {
+      "description": "lane = 线程。`console:main`、`th_…`、`task:t12`、`feishu:dm:owner`。",
+      "type": "string"
+    },
+    "LiveSession": {
+      "description": "节点上一条活着的会话。",
+      "properties": {
+        "busy": {
+          "description": "正在跑一轮。",
+          "type": "boolean"
+        },
+        "fence": {
+          "$ref": "#/$defs/Fence"
+        },
+        "session_ref": {
+          "type": "string"
+        },
+        "waiting": {
+          "default": false,
+          "description": "停在等待点上（看一眼、问我）。",
+          "type": "boolean"
+        },
+        "warm": {
+          "description": "预热的会话（[`NodeCmd::WarmSession`]）：开好了、还没有 run 绑上来。第一轮 `Prompt` 绑上后清掉。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "fence",
+        "session_ref",
+        "busy"
+      ],
+      "type": "object"
+    },
+    "ManagedRules": {
+      "description": "UT 管理的长期规则段：原文在主的 `agent-home`，一份（12 §4.3）。",
+      "properties": {
+        "hash": {
+          "type": "string"
+        },
+        "text": {
+          "description": "写进标记段的正文（Markdown）。不含密钥、`self/` 内容。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "hash",
+        "text"
+      ],
+      "type": "object"
+    },
+    "McpCall": {
+      "description": "MCP 调用：令牌每次都带，主无状态地校验（哈希比对、到期、绑定的 lane / run / epoch）。",
+      "properties": {
+        "args": true,
+        "call_id": {
+          "type": "string"
+        },
+        "token": {
+          "$ref": "#/$defs/SecretToken"
+        },
+        "tool": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "call_id",
+        "token",
+        "tool",
+        "args"
+      ],
+      "type": "object"
+    },
+    "McpResult": {
+      "properties": {
+        "call_id": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "result": true
+      },
+      "required": [
+        "call_id",
+        "ok",
+        "result"
+      ],
+      "type": "object"
+    },
+    "NamedNode": {
+      "additionalProperties": false,
+      "description": "指定一台节点，按配对时起的名字。",
+      "properties": {
+        "node": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "node"
+      ],
+      "type": "object"
+    },
+    "NodeCmd": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/StartSession",
+          "description": "开（或续接）一个 session 并发第一条。",
+          "properties": {
+            "cmd": {
+              "const": "start_session",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/StartSession",
+          "description": "预热（只做加法）：照 `StartSession` 开好 session，但不发第一条、不出事件；回 `Ok` = 开好了。\n`fence.run` 是占位（`warm:<attempt>`，不是 run），`input` 为空，`bridge` 是只能列工具、不能调用的预热令牌。\n第一轮 `Prompt`（`interject = false`，带新 run 的令牌）把真 run 绑上：节点换令牌，先补发\n`SessionStarted`，再照常跑这一轮。不认识它的旧节点回 `Unsupported`，主不再发。",
+          "properties": {
+            "cmd": {
+              "const": "warm_session",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "往活着的 session 发一轮；`interject` = 会话中插话。\n\n桥令牌绑 run（12 §3.2）：新 run（`interject = false`）必须带新签发的 `bridge`，\n节点换给桥进程，上一个 run 的令牌随之作废；插话（`interject = true`）不带，\n沿用当前 run 的令牌和来源，所以定时 run 里我插话不会把它升级成 `owner`。",
+          "properties": {
+            "bridge": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BridgeGrant"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "cmd": {
+              "const": "prompt",
+              "type": "string"
+            },
+            "fence": {
+              "$ref": "#/$defs/Fence"
+            },
+            "input": {
+              "$ref": "#/$defs/TurnInput"
+            },
+            "interject": {
+              "default": false,
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "cmd",
+            "fence",
+            "input"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cmd": {
+              "const": "cancel",
+              "type": "string"
+            },
+            "fence": {
+              "$ref": "#/$defs/Fence"
+            }
+          },
+          "required": [
+            "cmd",
+            "fence"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "回答等待点，原样回到同一个 session。",
+          "properties": {
+            "answer": {
+              "$ref": "#/$defs/WaitAnswer"
+            },
+            "cmd": {
+              "const": "answer",
+              "type": "string"
+            },
+            "fence": {
+              "$ref": "#/$defs/Fence"
+            },
+            "request_id": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "fence",
+            "request_id",
+            "answer"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "空闲释放进程，session 留着下次续接。",
+          "properties": {
+            "cmd": {
+              "const": "release",
+              "type": "string"
+            },
+            "fence": {
+              "$ref": "#/$defs/Fence"
+            }
+          },
+          "required": [
+            "cmd",
+            "fence"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cmd": {
+              "const": "compact",
+              "type": "string"
+            },
+            "fence": {
+              "$ref": "#/$defs/Fence"
+            }
+          },
+          "required": [
+            "cmd",
+            "fence"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/OneShot",
+          "description": "一次性调用（轻活）：关原生工具、空临时目录、只给需要的数据。",
+          "properties": {
+            "cmd": {
+              "const": "one_shot",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SeatGrant",
+          "description": "授予席位：从此只认这个 epoch。",
+          "properties": {
+            "cmd": {
+              "const": "seat_grant",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "收回席位：停掉这个 epoch 的全部席位 lane，交回 `StaleReport`。",
+          "properties": {
+            "cmd": {
+              "const": "seat_revoke",
+              "type": "string"
+            },
+            "epoch": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "cmd",
+            "epoch"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "起一个最小会话问一句，判 agent 是否恢复（12 §4.2）。",
+          "properties": {
+            "agent": {
+              "$ref": "#/$defs/AgentSpec"
+            },
+            "cmd": {
+              "const": "probe",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "agent"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "升级前排空：不接新活，等当前轮结束，超过 `deadline` 按重启处理。",
+          "properties": {
+            "cmd": {
+              "const": "drain",
+              "type": "string"
+            },
+            "deadline": {
+              "format": "int64",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "cmd",
+            "deadline"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "跑项目的一键动作命令，输出按 `Event` 回到 `fence.lane`。",
+          "properties": {
+            "cmd": {
+              "const": "run_command",
+              "type": "string"
+            },
+            "command": {
+              "type": "string"
+            },
+            "cwd": {
+              "type": "string"
+            },
+            "fence": {
+              "$ref": "#/$defs/Fence"
+            }
+          },
+          "required": [
+            "cmd",
+            "fence",
+            "command",
+            "cwd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "我点了才删的 worktree。",
+          "properties": {
+            "cmd": {
+              "const": "worktree_remove",
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/DiffRequest",
+          "description": "算一个工作目录的 diff（供 `Query::Diff`），回 `CommandOutcome::Diff`。",
+          "properties": {
+            "cmd": {
+              "const": "git_diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "读一个项目目录的 `ut-project.yaml` 并开始盯着它，回 `CommandOutcome::ProjectFile`；\n之后有变化由节点主动推 `NodeFrame::ProjectFile`。",
+          "properties": {
+            "cmd": {
+              "const": "project_watch",
+              "type": "string"
+            },
+            "root_path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "root_path"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "cmd": {
+              "const": "project_unwatch",
+              "type": "string"
+            },
+            "root_path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "root_path"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ManagedRules",
+          "description": "把长期规则写进各 agent 用户级规则文件里 UT 管理的那一段（标记包住，只改这一段；12 §4.3）。",
+          "properties": {
+            "cmd": {
+              "const": "rules_sync",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "NodeCommand": {
+      "properties": {
+        "cmd": {
+          "$ref": "#/$defs/NodeCmd"
+        },
+        "id": {
+          "description": "主生成，回执原样带回；重发同一个 id 节点只做一次。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "cmd"
+      ],
+      "type": "object"
+    },
+    "NodeFrame": {
+      "description": "节点 → 主。",
+      "oneOf": [
+        {
+          "$ref": "#/$defs/NodeHello",
+          "properties": {
+            "t": {
+              "const": "hello",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/AuthProof",
+          "properties": {
+            "t": {
+              "const": "auth",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/PairRequest",
+          "properties": {
+            "t": {
+              "const": "pair",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Heartbeat",
+          "properties": {
+            "t": {
+              "const": "heartbeat",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/AgentEventFrame",
+          "description": "agent 会话里发生的事，按 run 内 `seq` 去重。",
+          "properties": {
+            "t": {
+              "const": "event",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/CommandResult",
+          "description": "对一条 [`NodeCommand`] 的回执。",
+          "properties": {
+            "t": {
+              "const": "result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/McpCall",
+          "description": "`untread` MCP 桥转上来的一次工具调用。",
+          "properties": {
+            "t": {
+              "const": "mcp_call",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/StaleReport",
+          "description": "失去席位后交回已完成的结果和没推的改动；只附进交接记录，不改 lane 状态。",
+          "properties": {
+            "t": {
+              "const": "stale_report",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/VersionReport",
+          "description": "升级或锁版本变化后重报。",
+          "properties": {
+            "t": {
+              "const": "version",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "新的探针结果：连上后、`NodeCmd::Probe` 后、节点自己重测没通的 agent 后各发一次。主只替换其中列出的\nagent（`NodeHello.agents` 才整份替换），轻活选节点和席位「可接」随即用上。",
+          "properties": {
+            "agents": {
+              "items": {
+                "$ref": "#/$defs/AgentProbe"
+              },
+              "type": "array"
+            },
+            "t": {
+              "const": "probes",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t",
+            "agents"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "向主要一段 blob（附件、交接文本），主回 `HubToNode::Blob`。",
+          "properties": {
+            "blob": {
+              "$ref": "#/$defs/BlobRef"
+            },
+            "offset": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "t": {
+              "const": "blob_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t",
+            "blob"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/BlobChunk",
+          "description": "往主传一段 blob（截图、大 diff、日志），一段一条消息、封成一个信封，按 sha256 幂等；主回 `BlobAck`。",
+          "properties": {
+            "t": {
+              "const": "blob_put",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProjectFileReport",
+          "description": "节点发现 `ut-project.yaml` 变了（含新建、删除、解析不了），推原文给主解析。",
+          "properties": {
+            "t": {
+              "const": "project_file",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/EventsLost",
+          "description": "一段补不出的事件（S1 接线 ②，只做加法）：主在 run 上记「丢了 N 条」，游标推到 `to_seq`。",
+          "properties": {
+            "t": {
+              "const": "events_lost",
+              "type": "string"
+            }
+          },
+          "required": [
+            "t"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "NodeHello": {
+      "description": "通道握手后的第一帧（客户端和节点共用）。",
+      "properties": {
+        "agents": {
+          "items": {
+            "$ref": "#/$defs/AgentProbe"
+          },
+          "type": "array"
+        },
+        "epoch_seen": {
+          "description": "节点最后一次知道的席位 epoch。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "expect_hub": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HubId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "客户端缓存的 `hub_id`；对不上时主拒绝，客户端绝不静默改连（G5）。"
+        },
+        "platform": {
+          "type": "string"
+        },
+        "protocol": {
+          "description": "本端说的协议主版本（`PROTOCOL_VERSION`）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "rules_hash": {
+          "description": "节点上 UT 管理的那段长期规则的哈希；和主的不同就发 `RulesSync`（12 §4.3）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sessions": {
+          "default": [],
+          "description": "节点重连时还活着的 session（主据此决定续接还是作废）。",
+          "items": {
+            "$ref": "#/$defs/LiveSession"
+          },
+          "type": "array"
+        },
+        "version": {
+          "$ref": "#/$defs/VersionReport"
+        }
+      },
+      "required": [
+        "protocol",
+        "version",
+        "platform",
+        "agents"
+      ],
+      "type": "object"
+    },
+    "NodeKeyword": {
+      "oneOf": [
+        {
+          "const": "hub",
+          "description": "主账号下，原生工具关、空临时目录（含 `self/` 的轻活只能在这）。",
+          "type": "string"
+        },
+        {
+          "const": "seat",
+          "description": "跟着主 agent 席位走（Mac 优先，VPS 兜底）。",
+          "type": "string"
+        },
+        {
+          "const": "any",
+          "description": "任一在线、装了这个 agent 的节点。",
+          "type": "string"
+        }
+      ]
+    },
+    "NodeSel": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NodeKeyword"
+        },
+        {
+          "$ref": "#/$defs/NamedNode"
+        }
+      ],
+      "description": "在哪台机器上跑。"
+    },
+    "NodeView": {
+      "properties": {
+        "agents": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/AgentProbe"
+          },
+          "type": "array"
+        },
+        "device_id": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "last_heartbeat": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_parallel": {
+          "description": "我给这台设的同时数；空 = 不限。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "online": {
+          "type": "boolean"
+        },
+        "running_sessions": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "seat_rank": {
+          "description": "席位优先级，小的优先；空 = 不接席位。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "warm_sessions": {
+          "default": 0,
+          "description": "预热好、还没接活的会话数（主 lane 重启后先开好的那个）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "device_id",
+        "name",
+        "online"
+      ],
+      "type": "object"
+    },
+    "NodeWelcome": {
+      "properties": {
+        "device_id": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "epoch": {
+          "description": "主眼里的全局席位 epoch（不论这台持不持有）。节点据此判重连后是同 epoch 还是已换人：\n同 epoch 照旧上报缓存事件，变了只发 `StaleReport`（seat-state-machine.md §5）。\n旧主没有这个字段时节点等首个 `HeartbeatAck` 再放行。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "heartbeat_ms": {
+          "description": "心跳间隔。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "hub_id": {
+          "$ref": "#/$defs/HubId"
+        },
+        "lease_ms": {
+          "description": "自我隔离时限：这么久没收到 `HeartbeatAck` 就不再发起新的工具轮。\n必须小于主判定掉线的时限（seat-state-machine.md 不变量 S3）。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "protocol": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "runs": {
+          "description": "同 `HeartbeatAck.runs`：主还在跟的、这台节点上的 run 已收到的最后事件序号，节点从它之后补发。",
+          "items": {
+            "$ref": "#/$defs/RunCursor"
+          },
+          "type": "array"
+        },
+        "seat": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SeatGrant"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "这台节点当前持有的席位；没有 = 不是席位节点。"
+        }
+      },
+      "required": [
+        "hub_id",
+        "protocol",
+        "device_id",
+        "heartbeat_ms",
+        "lease_ms"
+      ],
+      "type": "object"
+    },
+    "OneShot": {
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentSpec"
+        },
+        "call_id": {
+          "type": "string"
+        },
+        "data": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/BlobRef"
+          },
+          "type": "array"
+        },
+        "output_schema": {
+          "description": "要求的输出 JSON Schema；空 = 自由文本。"
+        },
+        "prompt": {
+          "type": "string"
+        },
+        "role": {
+          "$ref": "#/$defs/RoleName"
+        }
+      },
+      "required": [
+        "call_id",
+        "role",
+        "agent",
+        "prompt"
+      ],
+      "type": "object"
+    },
+    "Origin": {
+      "description": "来源标签，如 `owner@desktop`、`job@patrol`。",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/OriginKind"
+        },
+        "label": {
+          "description": "`@` 后面那段：surface 或任务名。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "label"
+      ],
+      "type": "object"
+    },
+    "OriginKind": {
+      "description": "谁触发的：跟 run 走，不跟插话走（12 §3.2）。",
+      "oneOf": [
+        {
+          "const": "owner",
+          "description": "我亲手发的。",
+          "type": "string"
+        },
+        {
+          "const": "job",
+          "description": "定时、巡检。",
+          "type": "string"
+        },
+        {
+          "const": "system",
+          "description": "系统、任务回告、审批结果。",
+          "type": "string"
+        },
+        {
+          "const": "other",
+          "description": "他人。",
+          "type": "string"
+        }
+      ]
+    },
+    "OtherThanProducer": {
+      "additionalProperties": false,
+      "description": "按顺序取第一个和产出方不同的 agent。",
+      "properties": {
+        "other_than_producer": {
+          "items": {
+            "$ref": "#/$defs/AgentId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "other_than_producer"
+      ],
+      "type": "object"
+    },
+    "OutboundId": {
+      "description": "`ut-project.yaml` 里外发渠道的 id。",
+      "type": "string"
+    },
+    "OutboundSpec": {
+      "description": "外发渠道。以我名义的没有 `confirm` 字段：底线 1 不能在文件里关掉。\n机器人名义只能用 [`BotChannelSpec`]：没有机器人邮箱，`as: bot` 写邮件在 schema 层就过不去（README Q13）。",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "as": {
+              "const": "owner",
+              "type": "string"
+            },
+            "channel": {
+              "$ref": "#/$defs/ChannelSpec"
+            },
+            "id": {
+              "$ref": "#/$defs/OutboundId"
+            }
+          },
+          "required": [
+            "as",
+            "id",
+            "channel"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "as": {
+              "const": "bot",
+              "type": "string"
+            },
+            "channel": {
+              "$ref": "#/$defs/BotChannelSpec"
+            },
+            "confirm": {
+              "default": true,
+              "description": "默认 true（照 kickoff 先确认）；false = 直接发 ※。",
+              "type": "boolean"
+            },
+            "id": {
+              "$ref": "#/$defs/OutboundId"
+            }
+          },
+          "required": [
+            "as",
+            "id",
+            "channel"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "OutboxId": {
+      "description": "发件箱一条外发。",
+      "type": "string"
+    },
+    "OutboxMeta": {
+      "description": "外发的附加信息，和正文一起进 `content_hash`（`policy::outbox_preimage`）。",
+      "properties": {
+        "cc": {
+          "default": [],
+          "description": "抄送，显示名。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "feishu_card": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FeishuCardSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "飞书结构化卡片元数据（仅飞书渠道使用；`None` 时跳过序列化以保持既有哈希字节一致）。"
+        },
+        "reply_to": {
+          "description": "回复哪条（群消息、邮件、评论）；内部定位，不显示给人。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "subject": {
+          "description": "邮件主题。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "OutboxPage": {
+      "properties": {
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "outbox": {
+          "items": {
+            "$ref": "#/$defs/OutboxView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "outbox"
+      ],
+      "type": "object"
+    },
+    "OutboxStatus": {
+      "oneOf": [
+        {
+          "enum": [
+            "rejected",
+            "sending",
+            "sent",
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "queued_unsent",
+          "description": "已排队、还没发出；`untread.send` 返回的就是它（12 §3.3）。",
+          "type": "string"
+        },
+        {
+          "const": "approved",
+          "description": "批了，等发送器取。",
+          "type": "string"
+        },
+        {
+          "const": "awaiting_auth",
+          "description": "授权过期或缺失，什么都没发；恢复后用原行原哈希补发一次。",
+          "type": "string"
+        },
+        {
+          "const": "expired",
+          "description": "到了 `send_by` 还没发出。",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "发了但不知道成没成；绝不自动重发。",
+          "type": "string"
+        },
+        {
+          "const": "invalidated",
+          "description": "我已在原处亲自回复、触发消息撤回。",
+          "type": "string"
+        }
+      ]
+    },
+    "OutboxView": {
+      "description": "一条外发。`OutboxEdit` 在同一行原地升版：`draft_version` 加一、重算 `content_hash`、\n清掉预检和 `send_by`；已批的回到 `queued_unsent`。审批卡换一张新卡（新的 approval id，不带旧卡的过期时间），\n旧卡标 `superseded`，旧卡上的点击不生效：一个 approval id 只对应一版文本。",
+      "properties": {
+        "approval_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attempts": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "channel": {
+          "$ref": "#/$defs/ChannelKind"
+        },
+        "confirm_required": {
+          "type": "boolean"
+        },
+        "content_hash": {
+          "description": "`sha256(policy::outbox_preimage(identity, channel, target, meta, text))`；批准锁的就是它，发出的必须等于它。",
+          "type": "string"
+        },
+        "created_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "draft_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeliveryError"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/OutboxId"
+        },
+        "identity": {
+          "$ref": "#/$defs/Identity"
+        },
+        "meta": {
+          "$ref": "#/$defs/OutboxMeta",
+          "default": {
+            "cc": []
+          }
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "origin_lane": {
+          "$ref": "#/$defs/LaneId"
+        },
+        "preflight": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Preflight"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "send_by": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sent_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/OutboxStatus"
+        },
+        "target": {
+          "$ref": "#/$defs/TargetView"
+        },
+        "text": {
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "origin_lane",
+        "origin",
+        "channel",
+        "target",
+        "identity",
+        "text",
+        "draft_version",
+        "content_hash",
+        "status",
+        "confirm_required",
+        "created_at",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "PairRequest": {
+      "description": "用配对码配一台新设备。\n\n不带 `role`：角色以邀请记录（`device_invites.role`）为准，设备自己说了不算，\n免得拿一张客户端邀请配成节点、或反过来提权。",
+      "properties": {
+        "invite_secret": {
+          "$ref": "#/$defs/SecretToken",
+          "description": "配对码里的一次性密钥；当密码对待。"
+        },
+        "name": {
+          "description": "自称的名字，界面上标「自称」。",
+          "type": "string"
+        },
+        "platform": {
+          "description": "`macos`、`windows`、`linux`、`android`。",
+          "type": "string"
+        },
+        "public_key": {
+          "description": "base64 Ed25519 公钥；`device_id` 由主按它算。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "invite_secret",
+        "public_key",
+        "name",
+        "platform"
+      ],
+      "type": "object"
+    },
+    "PairResult": {
+      "oneOf": [
+        {
+          "properties": {
+            "device_id": {
+              "$ref": "#/$defs/DeviceId"
+            },
+            "hub_id": {
+              "$ref": "#/$defs/HubId"
+            },
+            "role": {
+              "$ref": "#/$defs/DeviceRole",
+              "description": "邀请记录给的角色。"
+            },
+            "status": {
+              "const": "paired",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "device_id",
+            "hub_id",
+            "role"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "reason": {
+              "type": "string"
+            },
+            "status": {
+              "const": "rejected",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "reason"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "PatrolSpec": {
+      "additionalProperties": false,
+      "description": "巡检节奏：`every` 与 `cron` 二选一（主加载时检查）。",
+      "properties": {
+        "cron": {
+          "description": "五段 cron，按我的时区。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "every": {
+          "description": "间隔，如 `30m`、`2h`、`1d`。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notes": {
+          "description": "给巡检 agent 的额外说明。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sources": {
+          "default": [],
+          "description": "读哪些源；空 = 全部。",
+          "items": {
+            "$ref": "#/$defs/SourceId"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "PatrolStatus": {
+      "enum": [
+        "never",
+        "running",
+        "ok",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "PatrolView": {
+      "properties": {
+        "last_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "next_due_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/PatrolStatus"
+        },
+        "summary": {
+          "description": "状态页的一句话摘要；全文用 `ProjectStatus` 拉。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status"
+      ],
+      "type": "object"
+    },
+    "PlanEntry": {
+      "properties": {
+        "content": {
+          "type": "string"
+        },
+        "status": {
+          "description": "`pending`、`in_progress`、`completed`，未知照原样。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "content",
+        "status"
+      ],
+      "type": "object"
+    },
+    "Preflight": {
+      "description": "预检（dry-run）结果；只对 `content_hash` 那一版有效。",
+      "properties": {
+        "at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "checks": {
+          "items": {
+            "$ref": "#/$defs/PreflightCheck"
+          },
+          "type": "array"
+        },
+        "content_hash": {
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "ok",
+        "at",
+        "content_hash",
+        "checks"
+      ],
+      "type": "object"
+    },
+    "PreflightCheck": {
+      "properties": {
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "description": "`target_resolved`、`identity_ready`、`content_safe`、`dry_run` …",
+          "type": "string"
+        },
+        "ok": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "ok"
+      ],
+      "type": "object"
+    },
+    "ProbeState": {
+      "enum": [
+        "ok",
+        "failed",
+        "unknown"
+      ],
+      "type": "string"
+    },
+    "ProgressView": {
+      "description": "进度记录（12 §4.7）。",
+      "properties": {
+        "constraints": {
+          "type": "string"
+        },
+        "done": {
+          "type": "string"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "lane": {
+          "$ref": "#/$defs/LaneId"
+        },
+        "next": {
+          "type": "string"
+        },
+        "updated_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "updated_by": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "lane",
+        "version",
+        "goal",
+        "done",
+        "next",
+        "constraints",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "ProjectConfigState": {
+      "properties": {
+        "error": {
+          "description": "解析错误照原话给，项目照样能开线程。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hash": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "`ut-project.yaml` 的路径；没有这份文件时为空。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "ProjectDirView": {
+      "properties": {
+        "node": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "目录在哪台节点上；主读不到时由那台节点代读。"
+        },
+        "path": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "ProjectFile": {
+      "additionalProperties": false,
+      "description": "`ut-project.yaml` 的根。",
+      "properties": {
+        "actions": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ActionSpec"
+          },
+          "type": "array"
+        },
+        "dirs": {
+          "default": [],
+          "description": "项目包含的目录，相对这份文件；空 = 只有文件所在目录。",
+          "items": {
+            "$ref": "#/$defs/DirSpec"
+          },
+          "type": "array"
+        },
+        "group": {
+          "description": "项目分组（可选；用于桌面端高并发分组折叠）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "outbound": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/OutboundSpec"
+          },
+          "type": "array"
+        },
+        "patrol": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PatrolSpec"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "roles": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectRoles"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "slug": {
+          "description": "稳定的短名；空 = 由 `name` 派生。改了算新项目。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sources": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SourceSpec"
+          },
+          "type": "array"
+        },
+        "version": {
+          "description": "文件格式版本，现在是 1。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "name"
+      ],
+      "type": "object"
+    },
+    "ProjectFileReport": {
+      "description": "节点读到的 `ut-project.yaml`。原文交给主解析（主存 `projects.config_json` / `config_error`）。",
+      "properties": {
+        "config_path": {
+          "description": "文件路径；没有这份文件时为空。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "error": {
+          "description": "读不了（权限、太大）时的原话。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hash": {
+          "description": "原文的 sha256；没文件时为空。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "root_path": {
+          "type": "string"
+        },
+        "text": {
+          "description": "原文；超过 1 MiB 拒读，填 `error`。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "root_path"
+      ],
+      "type": "object"
+    },
+    "ProjectId": {
+      "description": "项目。",
+      "type": "string"
+    },
+    "ProjectRoles": {
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RoleName"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "项目里新开线程默认用的角色；空 = `main`。"
+        },
+        "patrol": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReadOnlyRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "巡检用的角色；空 = `patrol`。只能选只读角色：这份文件 agent 也能代写，\n放开就等于 agent 能把巡检改成可写（README Q1）。"
+        }
+      },
+      "type": "object"
+    },
+    "ProjectStatusPage": {
+      "description": "巡检写的状态页：进展、卡点、差异、待拍板，每条附出处（12 §5.1）。",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentSpec"
+        },
+        "generated_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "markdown": {
+          "type": "string"
+        },
+        "project_id": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "sources_read": {
+          "description": "这次读了哪些源（§6 验收 4）。",
+          "items": {
+            "$ref": "#/$defs/SourceRead"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "project_id",
+        "generated_at",
+        "markdown",
+        "sources_read",
+        "agent"
+      ],
+      "type": "object"
+    },
+    "ProjectView": {
+      "properties": {
+        "actions": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ActionView"
+          },
+          "type": "array"
+        },
+        "config": {
+          "$ref": "#/$defs/ProjectConfigState"
+        },
+        "default_role": {
+          "$ref": "#/$defs/RoleName"
+        },
+        "dirs": {
+          "items": {
+            "$ref": "#/$defs/ProjectDirView"
+          },
+          "type": "array"
+        },
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/ProjectId"
+        },
+        "name": {
+          "type": "string"
+        },
+        "outbox_pending": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "patrol": {
+          "$ref": "#/$defs/PatrolView"
+        },
+        "sources": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SourceView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "dirs",
+        "config",
+        "patrol",
+        "default_role"
+      ],
+      "type": "object"
+    },
+    "Query": {
+      "oneOf": [
+        {
+          "description": "快照 + 当时的 `seq`（一次同步读，内容和 seq 一致）。",
+          "properties": {
+            "q": {
+              "const": "bootstrap",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "翻历史，从新到旧；我发的输入以 `kind = user` 的条目合在里面。",
+          "properties": {
+            "before": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ItemId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "q": {
+              "const": "thread_items",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "拉一条的全文（事件里只推摘要）。",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/ItemId"
+            },
+            "q": {
+              "const": "item_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "item"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "project": {
+              "$ref": "#/$defs/ProjectId"
+            },
+            "q": {
+              "const": "project_status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "outbox": {
+              "$ref": "#/$defs/OutboxId"
+            },
+            "q": {
+              "const": "outbox_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "outbox"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "任务（或线程工作目录）当前的 diff。",
+          "properties": {
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            },
+            "q": {
+              "const": "diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            },
+            "q": {
+              "const": "progress",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "从 `offset` 起分片读一个 blob（G3）：每片一条 `BlobChunk`，发端保证一条消息封成一个信封。",
+          "properties": {
+            "blob": {
+              "$ref": "#/$defs/BlobRef"
+            },
+            "offset": {
+              "default": 0,
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "q": {
+              "const": "blob_read",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "blob"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "线程列表（含归档），从新到旧；`before` 是上一页的 `next`。",
+          "properties": {
+            "archived": {
+              "default": false,
+              "type": "boolean"
+            },
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "q": {
+              "const": "thread_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            },
+            "q": {
+              "const": "thread_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "审批卡列表；`status` 为空 = 全部。",
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lane": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LaneId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "q": {
+              "const": "approval_list",
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ApprovalStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "approval": {
+              "$ref": "#/$defs/ApprovalId"
+            },
+            "q": {
+              "const": "approval_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "approval"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "q": {
+              "const": "outbox_list",
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/OutboxStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "q": {
+              "const": "task_list",
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TaskStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "q": {
+              "const": "task_get",
+              "type": "string"
+            },
+            "task": {
+              "$ref": "#/$defs/TaskId"
+            }
+          },
+          "required": [
+            "q",
+            "task"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "before": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "q": {
+              "const": "review_list",
+              "type": "string"
+            },
+            "status": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ReviewStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "q": {
+              "const": "review_get",
+              "type": "string"
+            },
+            "review": {
+              "$ref": "#/$defs/ReviewId"
+            }
+          },
+          "required": [
+            "q",
+            "review"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "QueryResult": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Bootstrap",
+          "properties": {
+            "q": {
+              "const": "bootstrap",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ItemsPage",
+          "properties": {
+            "q": {
+              "const": "thread_items",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/TimelineItem",
+          "properties": {
+            "q": {
+              "const": "item_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProjectStatusPage",
+          "properties": {
+            "q": {
+              "const": "project_status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/OutboxView",
+          "properties": {
+            "q": {
+              "const": "outbox_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/DiffPayload",
+          "properties": {
+            "q": {
+              "const": "diff",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProgressView",
+          "properties": {
+            "q": {
+              "const": "progress",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/BlobChunk",
+          "properties": {
+            "q": {
+              "const": "blob_read",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ThreadsPage",
+          "properties": {
+            "q": {
+              "const": "thread_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ThreadView",
+          "properties": {
+            "q": {
+              "const": "thread_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ApprovalsPage",
+          "properties": {
+            "q": {
+              "const": "approval_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ApprovalView",
+          "properties": {
+            "q": {
+              "const": "approval_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/OutboxPage",
+          "properties": {
+            "q": {
+              "const": "outbox_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/TasksPage",
+          "properties": {
+            "q": {
+              "const": "task_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/TaskView",
+          "properties": {
+            "q": {
+              "const": "task_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ReviewsPage",
+          "properties": {
+            "q": {
+              "const": "review_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ReviewView",
+          "properties": {
+            "q": {
+              "const": "review_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ReadOnlyRole": {
+      "description": "只读模式的角色（`SessionMode::ReadOnly`）。",
+      "enum": [
+        "patrol",
+        "review"
+      ],
+      "type": "string"
+    },
+    "RefusalReason": {
+      "oneOf": [
+        {
+          "description": "`expect_hub` 对不上：连的不是缓存里那个主。",
+          "properties": {
+            "code": {
+              "const": "wrong_hub",
+              "type": "string"
+            },
+            "hub_id": {
+              "$ref": "#/$defs/HubId"
+            }
+          },
+          "required": [
+            "code",
+            "hub_id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "本端协议或版本太旧，要先升级。",
+          "properties": {
+            "code": {
+              "const": "upgrade_required",
+              "type": "string"
+            },
+            "min_protocol": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "min_version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "code",
+            "min_protocol"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "设备已被删除（吊销），要重新配对。",
+          "properties": {
+            "code": {
+              "const": "device_revoked",
+              "type": "string"
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "签名不对或设备不认识。",
+          "properties": {
+            "code": {
+              "const": "auth_failed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Reply": {
+      "oneOf": [
+        {
+          "properties": {
+            "result": {
+              "$ref": "#/$defs/QueryResult"
+            },
+            "status": {
+              "const": "ok",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status",
+            "result"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/WriteAck",
+          "properties": {
+            "status": {
+              "const": "written",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ApiError",
+          "properties": {
+            "status": {
+              "const": "error",
+              "type": "string"
+            }
+          },
+          "required": [
+            "status"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "ReviewId": {
+      "description": "复核任务。",
+      "type": "string"
+    },
+    "ReviewStatus": {
+      "oneOf": [
+        {
+          "enum": [
+            "pending",
+            "running",
+            "done",
+            "cancelled"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "paused",
+          "description": "agy 又没容量：暂停等它，不触发兜底（12 §4.2）。",
+          "type": "string"
+        }
+      ]
+    },
+    "ReviewVerdict": {
+      "enum": [
+        "ok",
+        "issues"
+      ],
+      "type": "string"
+    },
+    "ReviewView": {
+      "properties": {
+        "approval_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ApprovalId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "结论卡（`approvals.kind = review`）。"
+        },
+        "changed_during_review": {
+          "description": "D23：复核期间工作区或 HEAD 被改了的文件（节点前后比对）。只列出，不判失败、不回滚。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "created_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "findings": {
+          "description": "有问题时的位置与说明（md）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "handoff_id": {
+          "$ref": "#/$defs/HandoffId",
+          "description": "进入兜底那次交接；一个兜底期、一条 lane、一个仓库一条复核。"
+        },
+        "id": {
+          "$ref": "#/$defs/ReviewId"
+        },
+        "lane": {
+          "$ref": "#/$defs/LaneId",
+          "description": "兜底期里在这个仓库上干活的席位 lane。"
+        },
+        "range": {
+          "$ref": "#/$defs/CommitRange"
+        },
+        "status": {
+          "$ref": "#/$defs/ReviewStatus"
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verdict": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReviewVerdict"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "handoff_id",
+        "lane",
+        "range",
+        "status",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "ReviewsPage": {
+      "properties": {
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reviews": {
+          "items": {
+            "$ref": "#/$defs/ReviewView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "reviews"
+      ],
+      "type": "object"
+    },
+    "RoleBinding": {
+      "additionalProperties": false,
+      "description": "一个角色绑哪个 agent。",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentChoice"
+        },
+        "model": {
+          "description": "交给 agent 的模型名，原样传；空 = agent 自己的默认。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "node": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeSel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "在哪跑。`lens_read`、`dream` 只能是 `hub`，写别的主拒绝加载。"
+        },
+        "note": {
+          "description": "怎么定下来的（如「2026-12 init 比测胜出」），给人看。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent"
+      ],
+      "type": "object"
+    },
+    "RoleName": {
+      "description": "角色名（12 §2.1）。`patrol` 是 S0 补的（README Q1）。",
+      "enum": [
+        "main",
+        "fallback",
+        "review",
+        "triage",
+        "draft",
+        "commit_check",
+        "lens_read",
+        "dream",
+        "title",
+        "patrol"
+      ],
+      "type": "string"
+    },
+    "RolesFile": {
+      "additionalProperties": false,
+      "description": "`roles.yaml` 的根。",
+      "properties": {
+        "roles": {
+          "additionalProperties": false,
+          "description": "没写的角色用代码里的默认（README「角色默认」）。",
+          "properties": {
+            "commit_check": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "draft": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "dream": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "fallback": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "lens_read": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "main": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "patrol": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "review": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "title": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "triage": {
+              "$ref": "#/$defs/RoleBinding"
+            }
+          },
+          "type": "object"
+        },
+        "version": {
+          "description": "文件格式版本，现在是 1。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "version",
+        "roles"
+      ],
+      "type": "object"
+    },
+    "RolesView": {
+      "properties": {
+        "errors": {
+          "default": [],
+          "description": "文件有错时照原话列出，仍沿用上一份快照。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "hash": {
+          "type": "string"
+        },
+        "loaded_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "native_tools_open": {
+          "description": "D22：跑轻活、但绑的 agent 关不掉原生工具的角色（带着工具跑），界面标「此角色原生工具未关」。",
+          "items": {
+            "$ref": "#/$defs/RoleName"
+          },
+          "type": "array"
+        },
+        "roles": {
+          "additionalProperties": false,
+          "properties": {
+            "commit_check": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "draft": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "dream": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "fallback": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "lens_read": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "main": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "patrol": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "review": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "title": {
+              "$ref": "#/$defs/RoleBinding"
+            },
+            "triage": {
+              "$ref": "#/$defs/RoleBinding"
+            }
+          },
+          "type": "object"
+        },
+        "snapshot_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "snapshot_id",
+        "hash",
+        "loaded_at",
+        "roles"
+      ],
+      "type": "object"
+    },
+    "RuleFileState": {
+      "description": "一个规则文件的同步结果。",
+      "properties": {
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "path": {
+          "description": "如 `~/.claude/CLAUDE.md`、`~/.gemini/GEMINI.md`。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "ok"
+      ],
+      "type": "object"
+    },
+    "RunCursor": {
+      "description": "一个 run 在主这边的事件水位（`HeartbeatAck.runs`）。",
+      "properties": {
+        "last_event_seq": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        }
+      },
+      "required": [
+        "run",
+        "last_event_seq"
+      ],
+      "type": "object"
+    },
+    "RunId": {
+      "description": "一个 run（lane 上跑的一轮）。",
+      "type": "string"
+    },
+    "RunStatus": {
+      "oneOf": [
+        {
+          "enum": [
+            "starting",
+            "running",
+            "done",
+            "failed"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "stopped",
+          "description": "我停的（ACP `session/cancel`）。",
+          "type": "string"
+        },
+        {
+          "const": "interrupted",
+          "description": "主重启时有副作用，不自动重跑。",
+          "type": "string"
+        },
+        {
+          "const": "fenced",
+          "description": "席位 epoch 变了，这一轮的后续写不再认。",
+          "type": "string"
+        }
+      ]
+    },
+    "RunView": {
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentSpec"
+        },
+        "attempt": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "ended_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "epoch": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/RunId"
+        },
+        "lane": {
+          "$ref": "#/$defs/LaneId"
+        },
+        "native_tools_unrestricted": {
+          "description": "D22：这一轮的 agent 关不掉原生工具（agy、pi 跑轻活），界面标「原生工具未关」。",
+          "type": "boolean"
+        },
+        "node": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "origin": {
+          "$ref": "#/$defs/Origin"
+        },
+        "started_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "status": {
+          "$ref": "#/$defs/RunStatus"
+        },
+        "stop_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "lane",
+        "status",
+        "origin",
+        "agent",
+        "attempt",
+        "started_at"
+      ],
+      "type": "object"
+    },
+    "SeatGrant": {
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentSpec"
+        },
+        "epoch": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "handoff": {
+          "$ref": "#/$defs/HandoffId"
+        },
+        "slot": {
+          "$ref": "#/$defs/AgentSlot"
+        }
+      },
+      "required": [
+        "epoch",
+        "slot",
+        "agent",
+        "handoff"
+      ],
+      "type": "object"
+    },
+    "SeatPhase": {
+      "oneOf": [
+        {
+          "enum": [
+            "active"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "vacant",
+          "description": "没有可用节点；消息排队。",
+          "type": "string"
+        },
+        {
+          "const": "draining",
+          "description": "已决定切换，等当前轮结束。",
+          "type": "string"
+        },
+        {
+          "const": "blocked",
+          "description": "持有方在，但主 agent 不可用且没有能接的兜底：主对话可读不可写，标「等 Mac / 等 agy」。",
+          "type": "string"
+        }
+      ]
+    },
+    "SeatTarget": {
+      "properties": {
+        "node": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "slot": {
+          "$ref": "#/$defs/AgentSlot"
+        }
+      },
+      "required": [
+        "node",
+        "slot",
+        "reason"
+      ],
+      "type": "object"
+    },
+    "SeatView": {
+      "description": "主 agent 在哪台机器、谁在干、是不是兜底期（12 §5.1「全局」）。",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentSpec"
+        },
+        "blocked_on": {
+          "default": [],
+          "description": "`phase = blocked` 时在等什么。",
+          "items": {
+            "$ref": "#/$defs/SeatWait"
+          },
+          "type": "array"
+        },
+        "epoch": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "holder": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "holder_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "last_handoff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HandoffId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "on_preferred": {
+          "description": "席位在首选机器（Mac）上。",
+          "type": "boolean"
+        },
+        "phase": {
+          "$ref": "#/$defs/SeatPhase"
+        },
+        "since": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "slot": {
+          "$ref": "#/$defs/AgentSlot"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SeatTarget"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "waiting_on_preferred": {
+          "default": [],
+          "description": "只在 Mac 本机、不在 git 里的文件，界面标「等 Mac」。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "epoch",
+        "phase",
+        "on_preferred",
+        "slot",
+        "agent",
+        "since"
+      ],
+      "type": "object"
+    },
+    "SeatWait": {
+      "description": "`blocked` 时在等什么；任一项满足就解除。",
+      "oneOf": [
+        {
+          "const": "preferred_node",
+          "description": "等首选节点（Mac）上线，它装了兜底 agent。",
+          "type": "string"
+        },
+        {
+          "const": "primary_agent",
+          "description": "等主 agent（agy）探针通过。",
+          "type": "string"
+        }
+      ]
+    },
+    "SecretToken": {
+      "description": "只写不读的口令（桥令牌、配对一次性密钥）。`Debug` 打码，防止误入日志；\n丢弃时清零内存（底线「密钥只写不读」：不留在堆上等别人读）。",
+      "type": "string"
+    },
+    "SessionMode": {
+      "description": "权限模式：按角色写死在主的代码里，不来自任何配置文件。",
+      "oneOf": [
+        {
+          "const": "widest",
+          "description": "agent 自己最宽的模式（agy 最宽档、Claude 跳过权限确认）。",
+          "type": "string"
+        },
+        {
+          "const": "read_only",
+          "description": "只读（复核）。",
+          "type": "string"
+        }
+      ]
+    },
+    "Snapshot": {
+      "description": "运行中条目的全文快照；`chunk_seq` = 已含几段。",
+      "properties": {
+        "chunk_seq": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "item": {
+          "$ref": "#/$defs/ItemId"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "text": {
+          "type": "string"
+        },
+        "tool": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "run",
+        "item",
+        "text",
+        "chunk_seq"
+      ],
+      "type": "object"
+    },
+    "SnapshotRef": {
+      "properties": {
+        "commit": {
+          "type": "string"
+        },
+        "git_ref": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "git_ref",
+        "commit"
+      ],
+      "type": "object"
+    },
+    "SourceId": {
+      "description": "`ut-project.yaml` 里外部源的 id。",
+      "type": "string"
+    },
+    "SourceRead": {
+      "properties": {
+        "display": {
+          "type": "string"
+        },
+        "items": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "since": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/SourceId"
+        }
+      },
+      "required": [
+        "source",
+        "display",
+        "items"
+      ],
+      "type": "object"
+    },
+    "SourceSpec": {
+      "description": "外部源。巡检读它们，事实留在源里，UT 不手工维护待办。",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/SourceId"
+            },
+            "issues": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ItemFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "github",
+              "type": "string"
+            },
+            "pulls": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ItemFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "repo": {
+              "description": "`owner/name`。",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "repo"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "host": {
+              "description": "自建实例的主机名；空 = gitlab.com。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "$ref": "#/$defs/SourceId"
+            },
+            "issues": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ItemFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "kind": {
+              "const": "gitlab",
+              "type": "string"
+            },
+            "merge_requests": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ItemFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "project": {
+              "description": "`group/name`。",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "chat": {
+              "description": "群的显示名。",
+              "type": "string"
+            },
+            "id": {
+              "$ref": "#/$defs/SourceId"
+            },
+            "kind": {
+              "const": "feishu_chat",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "chat"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "account": {
+              "description": "多个邮箱时指哪个，写显示名或别名。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "$ref": "#/$defs/SourceId"
+            },
+            "kind": {
+              "const": "email_label",
+              "type": "string"
+            },
+            "label": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "label"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SourceView": {
+      "properties": {
+        "display": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/SourceId"
+        },
+        "kind": {
+          "description": "`github`、`gitlab`、`feishu_chat`、`email_label`。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "display"
+      ],
+      "type": "object"
+    },
+    "StaleReport": {
+      "properties": {
+        "epoch": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "lane": {
+          "$ref": "#/$defs/LaneId"
+        },
+        "local_only": {
+          "default": [],
+          "description": "只在本机、不在 git 里的文件，界面标「等 Mac」。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "turns": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/StaleTurn"
+          },
+          "type": "array"
+        },
+        "unpushed": {
+          "default": [],
+          "description": "Mac 上没推的改动，列进交接文本。",
+          "items": {
+            "$ref": "#/$defs/HeadState"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "epoch",
+        "lane"
+      ],
+      "type": "object"
+    },
+    "StaleTurn": {
+      "properties": {
+        "ended_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "run": {
+          "$ref": "#/$defs/RunId"
+        },
+        "summary": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "run",
+        "ended_at",
+        "summary"
+      ],
+      "type": "object"
+    },
+    "StartSession": {
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentSpec"
+        },
+        "bridge": {
+          "$ref": "#/$defs/BridgeGrant"
+        },
+        "fence": {
+          "$ref": "#/$defs/Fence"
+        },
+        "headless": {
+          "default": false,
+          "description": "无界面模式（VPS 接手）。",
+          "type": "boolean"
+        },
+        "injection": {
+          "$ref": "#/$defs/Injection"
+        },
+        "input": {
+          "$ref": "#/$defs/TurnInput"
+        },
+        "mode": {
+          "$ref": "#/$defs/SessionMode"
+        },
+        "resume": {
+          "description": "有值 = 先试 `session/load` / `session/resume`，接不上再开新的。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "role": {
+          "$ref": "#/$defs/RoleName"
+        },
+        "workdir": {
+          "$ref": "#/$defs/WorkdirSpec"
+        }
+      },
+      "required": [
+        "fence",
+        "role",
+        "agent",
+        "mode",
+        "workdir",
+        "injection",
+        "bridge",
+        "input"
+      ],
+      "type": "object"
+    },
+    "StopReason": {
+      "oneOf": [
+        {
+          "enum": [
+            "end_turn",
+            "cancelled",
+            "max_tokens",
+            "refusal",
+            "error"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "fenced",
+          "description": "节点自我隔离（连不上主）时主动停的。",
+          "type": "string"
+        }
+      ]
+    },
+    "TargetView": {
+      "description": "发给谁。只给显示名，内部 ID（`oc_`、`ou_`）不出主（§6 验收 2）。",
+      "properties": {
+        "detail": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "display": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "display"
+      ],
+      "type": "object"
+    },
+    "TaskId": {
+      "description": "任务，`t<n>`。任务本身也是一条 lane（`task:<id>`）。",
+      "type": "string"
+    },
+    "TaskStatus": {
+      "oneOf": [
+        {
+          "enum": [
+            "queued",
+            "running",
+            "done",
+            "failed",
+            "cancelled"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "waiting",
+          "description": "等我（看一眼、问我）。",
+          "type": "string"
+        },
+        {
+          "const": "waiting_node",
+          "description": "等这台机器。",
+          "type": "string"
+        },
+        {
+          "const": "needs_you",
+          "description": "卡住、等待点作废、续接不上，进「等你」。",
+          "type": "string"
+        }
+      ]
+    },
+    "TaskView": {
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentSpec"
+        },
+        "attempt": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "created_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "ended_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "goal": {
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "lane": {
+          "$ref": "#/$defs/LaneId"
+        },
+        "node": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "origin_lane": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LaneId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "result_summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "review_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReviewId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "segments": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ExecSegment"
+          },
+          "type": "array"
+        },
+        "status": {
+          "$ref": "#/$defs/TaskStatus"
+        },
+        "workdir": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkdirView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "lane",
+        "goal",
+        "status",
+        "attempt",
+        "agent",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "TasksPage": {
+      "properties": {
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tasks": {
+          "items": {
+            "$ref": "#/$defs/TaskView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "tasks"
+      ],
+      "type": "object"
+    },
+    "ThreadKind": {
+      "oneOf": [
+        {
+          "const": "main",
+          "description": "主对话 `console:main`。",
+          "type": "string"
+        },
+        {
+          "const": "general",
+          "description": "我开的一般线程。",
+          "type": "string"
+        },
+        {
+          "const": "task",
+          "description": "任务 lane。",
+          "type": "string"
+        },
+        {
+          "const": "action",
+          "description": "一键动作的输出线程。",
+          "type": "string"
+        },
+        {
+          "const": "feishu",
+          "description": "飞书私聊 / 群的镜像（先只读）。",
+          "type": "string"
+        }
+      ]
+    },
+    "ThreadStatus": {
+      "oneOf": [
+        {
+          "enum": [
+            "idle",
+            "queued",
+            "running",
+            "archived"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "waiting",
+          "description": "有等待点（看一眼、问我）。",
+          "type": "string"
+        },
+        {
+          "const": "interrupted",
+          "description": "主重启时有副作用的 run 被打断，等我说继续。",
+          "type": "string"
+        }
+      ]
+    },
+    "ThreadView": {
+      "description": "线程 = lane（一条线程一条 lane，一一对应，不另设 thread id）。",
+      "properties": {
+        "agent_override": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "我当场换的 agent，只对这条线程生效。"
+        },
+        "created_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "current_run": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "domain": {
+          "$ref": "#/$defs/Domain"
+        },
+        "id": {
+          "$ref": "#/$defs/LaneId"
+        },
+        "kind": {
+          "$ref": "#/$defs/ThreadKind"
+        },
+        "last_item_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pinned": {
+          "default": false,
+          "type": "boolean"
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "queued_inputs": {
+          "default": 0,
+          "description": "排着没被读到的输入数。",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "role": {
+          "$ref": "#/$defs/RoleName"
+        },
+        "status": {
+          "$ref": "#/$defs/ThreadStatus"
+        },
+        "task_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TaskId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "workdir": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WorkdirView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "domain",
+        "role",
+        "status",
+        "created_at"
+      ],
+      "type": "object"
+    },
+    "ThreadsPage": {
+      "description": "列表查询的一页，从新到旧；`next` 非空 = 还有更早的，原样带回 `before`。",
+      "properties": {
+        "next": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threads": {
+          "items": {
+            "$ref": "#/$defs/ThreadView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "threads"
+      ],
+      "type": "object"
+    },
+    "TimelineItem": {
+      "description": "一条时间线条目。正文进表前已打码；超过 16 KB 只给预览，`ItemGet` 拉全文。\n\n`kind = user` 的条目来自 `inputs`：`id` 是 `in:<input id>`，`input` 指回那条输入，\n`origin` 说明是谁发的（我、定时、他人），`attachments` 是附件。",
+      "properties": {
+        "attachments": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/BlobRef"
+          },
+          "type": "array"
+        },
+        "author": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "这段是谁干的（兜底期标出来，12 §4.2）。"
+        },
+        "ended_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/ItemId"
+        },
+        "input": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/InputId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "输入条目：对应的 `inputs` 行。"
+        },
+        "kind": {
+          "$ref": "#/$defs/ItemKind"
+        },
+        "lane": {
+          "$ref": "#/$defs/LaneId"
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Origin"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "输入条目：来源。"
+        },
+        "run_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/ItemStatus"
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolCallView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "truncated": {
+          "default": false,
+          "type": "boolean"
+        },
+        "ts": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "lane",
+        "kind",
+        "status",
+        "ts"
+      ],
+      "type": "object"
+    },
+    "ToolCallView": {
+      "properties": {
+        "diff": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DiffPayload"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "input_summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "ACP 的 tool kind（read、edit、execute …），未知照原样。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "locations": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/FileLocation"
+          },
+          "type": "array"
+        },
+        "output_summary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title"
+      ],
+      "type": "object"
+    },
+    "ToolStatus": {
+      "enum": [
+        "pending",
+        "running",
+        "completed",
+        "failed"
+      ],
+      "type": "string"
+    },
+    "TurnInput": {
+      "properties": {
+        "attachments": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/BlobRef"
+          },
+          "type": "array"
+        },
+        "inputs": {
+          "default": [],
+          "description": "合批的输入 id，结果回告时对上。",
+          "items": {
+            "$ref": "#/$defs/InputId"
+          },
+          "type": "array"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "type": "object"
+    },
+    "VersionReport": {
+      "description": "启动和更新后上报（12 §4.4）：「修好了」以设备报出的 commit 为准。",
+      "properties": {
+        "build_seq": {
+          "description": "CI 给 `main` 每次构建发的单调序号。主据此判「装上的版本包含某提交」\n（`deliveries.min_build_seq`），VPS 上不用 git。本机构建为空。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "built_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "commit": {
+          "description": "构建所用的完整提交 SHA。",
+          "type": "string"
+        },
+        "component": {
+          "$ref": "#/$defs/Component"
+        },
+        "externals": {
+          "default": [],
+          "description": "节点上锁版本的外部 CLI（12 §4.5）；客户端为空。",
+          "items": {
+            "$ref": "#/$defs/ExternalVersion"
+          },
+          "type": "array"
+        },
+        "target": {
+          "description": "目标三元组，如 `aarch64-apple-darwin`。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "语义版本，如 `0.30.0`。",
+          "type": "string"
+        }
+      },
+      "required": [
+        "component",
+        "version",
+        "commit"
+      ],
+      "type": "object"
+    },
+    "WaitAnswer": {
+      "oneOf": [
+        {
+          "description": "选 agent 给的某个选项（不转「总是允许」一类）。",
+          "properties": {
+            "answer": {
+              "const": "option",
+              "type": "string"
+            },
+            "option": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer",
+            "option"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "本任务允许同类：节点记在这次 attempt 上，按风险类，不交给 agent。",
+          "properties": {
+            "answer": {
+              "const": "allow_class",
+              "type": "string"
+            },
+            "class": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer",
+            "class"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "answer": {
+              "const": "reject",
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "answer": {
+              "const": "reply",
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "answer",
+            "text"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "WaitOption": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "description": "ACP 的 option kind（`allow_once`、`reject_once` …）。节点已滤掉「总是允许」。",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "WaitingKind": {
+      "oneOf": [
+        {
+          "enum": [
+            "approval",
+            "glance",
+            "ask",
+            "outbox_confirm",
+            "awaiting_auth",
+            "review_verdict",
+            "needs_you",
+            "seat_alert"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "not_installed",
+          "description": "修复还没出现在我正在用的设备上（12 §4.4）。",
+          "type": "string"
+        }
+      ]
+    },
+    "WaitingView": {
+      "description": "「等你 N」的一条。主算，桌面、安卓、飞书、托盘看到同一个 N（README Q7）。\n\n去重：一条要确认的外发只算一条——有 `approvals(kind = send)` 时算那张卡（`kind = outbox_confirm`），\n不再为同一条 `outbox` 另算；`awaiting_auth` 是发送侧的事，单独一条。",
+      "properties": {
+        "id": {
+          "description": "`<entity>:<id>`。",
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/WaitingKind"
+        },
+        "lane": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LaneId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "rank": {
+          "description": "排序键，大的先：按该谁动、多急由主算。",
+          "format": "int32",
+          "type": "integer"
+        },
+        "since": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "target": {
+          "$ref": "#/$defs/EntityRef"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "title",
+        "target",
+        "since",
+        "rank"
+      ],
+      "type": "object"
+    },
+    "Welcome": {
+      "properties": {
+        "device_id": {
+          "$ref": "#/$defs/DeviceId"
+        },
+        "hub": {
+          "$ref": "#/$defs/HubInfo"
+        },
+        "role": {
+          "$ref": "#/$defs/DeviceRole"
+        }
+      },
+      "required": [
+        "hub",
+        "device_id",
+        "role"
+      ],
+      "type": "object"
+    },
+    "WorkdirSpec": {
+      "properties": {
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "description": "本机路径；VPS 接手时为空，用 `remote` 拉。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remote": {
+          "description": "仓库远端（不含凭据），VPS 接手时从这里拉（D19）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "worktree": {
+          "default": false,
+          "description": "同仓库已有线程在动时开 worktree（§4.6）。",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "WorkdirView": {
+      "description": "线程在哪台机器、哪个目录干活。",
+      "properties": {
+        "branch": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "node": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DeviceId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "path": {
+          "type": "string"
+        },
+        "worktree": {
+          "default": false,
+          "description": "是自动开的 worktree（§4.6）。",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "WriteAck": {
+      "description": "写的回执：`seq` 是这次写入对应的序号，客户端追到它再去掉乐观层。",
+      "properties": {
+        "result": {
+          "$ref": "#/$defs/WriteResult"
+        },
+        "seq": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "seq",
+        "result"
+      ],
+      "type": "object"
+    },
+    "WriteResult": {
+      "oneOf": [
+        {
+          "properties": {
+            "kind": {
+              "const": "done",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "thread_created",
+              "type": "string"
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            }
+          },
+          "required": [
+            "kind",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/InputId"
+            },
+            "interjected": {
+              "description": "插进了正在跑的一轮；false = 下一轮带上。",
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "input_queued",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "input",
+            "interjected"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Preflight",
+          "properties": {
+            "kind": {
+              "const": "preflight",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "draft_version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "outbox_revised",
+              "type": "string"
+            },
+            "outbox": {
+              "$ref": "#/$defs/OutboxId"
+            }
+          },
+          "required": [
+            "kind",
+            "outbox",
+            "draft_version"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "action_started",
+              "type": "string"
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            }
+          },
+          "required": [
+            "kind",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "kind": {
+              "const": "project_added",
+              "type": "string"
+            },
+            "project": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "kind",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "expires_at": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "kind": {
+              "const": "invite",
+              "type": "string"
+            },
+            "link": {
+              "$ref": "#/$defs/SecretToken",
+              "description": "配对链接，一次性密钥在 `#` 后面；10 分钟过期，用一次失效。不进 `client_ops`。"
+            }
+          },
+          "required": [
+            "kind",
+            "link",
+            "expires_at"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "重试 `PairInvite` 时的回执：邀请已签发过，明文没留，请重新生成。",
+          "properties": {
+            "expires_at": {
+              "format": "int64",
+              "type": "integer"
+            },
+            "kind": {
+              "const": "invite_already_issued",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "expires_at"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "blob": {
+              "$ref": "#/$defs/BlobRef"
+            },
+            "complete": {
+              "type": "boolean"
+            },
+            "kind": {
+              "const": "blob_stored",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "blob",
+            "complete"
+          ],
+          "type": "object"
+        }
+      ]
+    }
+  },
+  "format": 1,
+  "roots": {
+    "api.ClientFrame": {
+      "$ref": "#/$defs/ClientFrame"
+    },
+    "api.HubFrame": {
+      "$ref": "#/$defs/HubFrame"
+    },
+    "config.ProjectFile": {
+      "$ref": "#/$defs/ProjectFile"
+    },
+    "config.RolesFile": {
+      "$ref": "#/$defs/RolesFile"
+    },
+    "node.HubToNode": {
+      "$ref": "#/$defs/HubToNode"
+    },
+    "node.NodeFrame": {
+      "$ref": "#/$defs/NodeFrame"
+    }
+  }
+}

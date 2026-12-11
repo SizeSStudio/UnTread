@@ -1,0 +1,170 @@
+{
+  "$defs": {
+    "AgentChoice": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AgentId"
+        },
+        {
+          "$ref": "#/$defs/OtherThanProducer"
+        }
+      ],
+      "description": "固定一个 agent，或「和产出方不同的那家」（`review` 用）。"
+    },
+    "AgentId": {
+      "description": "agent 的标识，节点探测上报的名字：`agy`、`claude-agent-acp`、`pi` …",
+      "type": "string"
+    },
+    "NamedNode": {
+      "additionalProperties": false,
+      "description": "指定一台节点，按配对时起的名字。",
+      "properties": {
+        "node": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "node"
+      ],
+      "type": "object"
+    },
+    "NodeKeyword": {
+      "oneOf": [
+        {
+          "const": "hub",
+          "description": "主账号下，原生工具关、空临时目录（含 `self/` 的轻活只能在这）。",
+          "type": "string"
+        },
+        {
+          "const": "seat",
+          "description": "跟着主 agent 席位走（Mac 优先，VPS 兜底）。",
+          "type": "string"
+        },
+        {
+          "const": "any",
+          "description": "任一在线、装了这个 agent 的节点。",
+          "type": "string"
+        }
+      ]
+    },
+    "NodeSel": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/NodeKeyword"
+        },
+        {
+          "$ref": "#/$defs/NamedNode"
+        }
+      ],
+      "description": "在哪台机器上跑。"
+    },
+    "OtherThanProducer": {
+      "additionalProperties": false,
+      "description": "按顺序取第一个和产出方不同的 agent。",
+      "properties": {
+        "other_than_producer": {
+          "items": {
+            "$ref": "#/$defs/AgentId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "other_than_producer"
+      ],
+      "type": "object"
+    },
+    "RoleBinding": {
+      "additionalProperties": false,
+      "description": "一个角色绑哪个 agent。",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/AgentChoice"
+        },
+        "model": {
+          "description": "交给 agent 的模型名，原样传；空 = agent 自己的默认。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "node": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NodeSel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "在哪跑。`lens_read`、`dream` 只能是 `hub`，写别的主拒绝加载。"
+        },
+        "note": {
+          "description": "怎么定下来的（如「2026-12 init 比测胜出」），给人看。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "`roles.yaml` 的根。",
+  "properties": {
+    "roles": {
+      "additionalProperties": false,
+      "description": "没写的角色用代码里的默认（README「角色默认」）。",
+      "properties": {
+        "commit_check": {
+          "$ref": "#/$defs/RoleBinding"
+        },
+        "draft": {
+          "$ref": "#/$defs/RoleBinding"
+        },
+        "dream": {
+          "$ref": "#/$defs/RoleBinding"
+        },
+        "fallback": {
+          "$ref": "#/$defs/RoleBinding"
+        },
+        "lens_read": {
+          "$ref": "#/$defs/RoleBinding"
+        },
+        "main": {
+          "$ref": "#/$defs/RoleBinding"
+        },
+        "patrol": {
+          "$ref": "#/$defs/RoleBinding"
+        },
+        "review": {
+          "$ref": "#/$defs/RoleBinding"
+        },
+        "title": {
+          "$ref": "#/$defs/RoleBinding"
+        },
+        "triage": {
+          "$ref": "#/$defs/RoleBinding"
+        }
+      },
+      "type": "object"
+    },
+    "version": {
+      "description": "文件格式版本，现在是 1。",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "version",
+    "roles"
+  ],
+  "title": "RolesFile",
+  "type": "object"
+}

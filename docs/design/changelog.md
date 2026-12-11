@@ -2,6 +2,38 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 桌面端工作台形态定版（D26）：Direction A v8 原型归档、一键发件箱、右侧活页 WebView 与 S1/Phase 2 边界（2026-12-11）
+更新 `docs/tech/12-rust-migration.md`（§0 新增 D26，同步 §5.1），归档已验收定版的 Direction A v8 交互原型至 `docs/brand/v030-prototypes/`（`index.html`、`dir-a.html`、`app.js`、`data.js`、`shared.css`）：
+- **视觉与导航**：锁定 Direction A v8（单色石墨底盘、0.5px 细线、克制语义色；全站去掉「私域 / 仅本人可见 / 仅本机」胶囊标签，隐私策略继续由后台能力边界静默守护）；`今日`（纯定夺与跨项目总览板，无底部输入框）与 `主对话`（独立侧栏入口）彻底分离；左栏单树面向 12+ 项目高并发（分组折叠、关键词/人名/线程筛选、仅看活跃、顶部运行中/待复核快跳、多项目独立展开、超 4 线程折叠）。
+- **发件箱**：取消滑动确认，改为一次点击即完成哈希锁（`outbox_preimage_v2`）与干跑预检并直接发出（失配或检出内部 ID 即阻断）；支持内联「让 AI 帮我改稿」（走 `draft` 角色原地 `draft_version + 1` 并记 `outbox_revisions`）与仅限飞书渠道的结构化卡片预览（卡片元数据锁入哈希）。
+- **项目页与右侧 `活页`（修订 D3 / §5.1 看文件）**：项目页改为单列叙事档案（巡检现状判断 + 待批外发条 + 动作/派活开线程），所有证据、外发草稿、HTML 产物、图片与 Diff 统一在右侧按需展开的 `活页`（Inspector）中查看；桌面端右侧 `活页` 直接用 `nsh` 原生 `<WebView>`（`web_view_html`，无 JS 桥、无密钥访问）在应用内渲染 agent 产出的完整独立 HTML 产物，保留「在系统浏览器打开」按钮，UT 不向 agent 注入窄聊天小卡片提示词。
+- **S1 / Phase 2（S2/S3）边界**：完整 `人 × 事` KB 拓扑图谱、跨项目 7 日结构化事件账本/Sparkline 与 `复盘 | 六爻 | 紫微 | 八字` 四视图原生 GUI 留在 S2/S3，不绑架 S1 首版交付；S1 保持复盘/卦象在 `主对话` 经 `lens_read` 对话交互。
+
+### v0.30 第二轮：UT 不跑模型循环、主 agent 是节点上的 agy、底线靠拿走能力守、空库原地切换（2026-12-08）
+重写 `tech/12-rust-migration.md`（替代 #332 的修订）；同步 `CLAUDE.md`、`99-appendix.md`、`tech/README.md`、`tech/log.md`，design 正文清理旧段落。
+- **缘由**：两轮评审（拉远看、找矛盾、Neon）一致认为「干活差」的根因是主 agent 没有手：自写循环不挂原生工具，干活只能派出去等回告；Rust 旧稿把这套原样换了语言。
+- **我定**（12 §0 D4–D16）：一个界面解决干活；UT 不做模型网关和多 Key 轮转，角色直接指定 agent；客户端自己用 nsh 写；主 agent 席位在节点（Mac 优先、VPS 兜底），默认 agy（合规 agy-acp），没容量时 Claude Code 接手、agy 回来复核；第一段桌面先行，安卓第二段先做派单交流；直接原地切换；`sbot` 全改 `ut`；飞书交互重做；切换只带文件、`ut.db` 空库起步；轻活模型在 init 时由 Opus 和 Neon 当裁判比性价比；开工前 Fable 终审。
+- **推出来的**：底线改为拿走能力守（外发凭证只在主、`send` 不挂起任务、`self/` 只经 MCP、系统和他人 run 关原生工具），删任务默认 strict、命令正则守卫和 allow/ask/deny；长任务韧性（自动续跑、兜底与复核、规则单一真源、修复以我设备版本为准、上游锁版本）进第一段；13 crate 合成 6 个；知识库、作战室、任务依赖图等后置。
+- **Fable 终审后补（我定）**：D18 节点不做账号隔离，兜底期 `self/` 和密钥靠模型自觉，知情接受；D19 Mac 离线时 VPS 也接正常干活（headless，代码从远端拉）；D20 S1 不拆，开发期间日常主力用 Antigravity，收回归样例。
+- **D21（我定，同日）**：节点上的 agent 一律最宽模式（agy turbo + `--dangerously-skip-permissions`、Claude `bypassPermissions`、Codex 跳过审批和沙箱），权限询问自动允许不出卡；施工期 agent 也一样。
+- **改正**：上一版推荐的 `lark-cli event consume` 在 `tech/log.md` 已实测不行，飞书长连接改为 Rust 自写。
+
+### v0.30 方向与技术栈重构：全栈纯 Rust + `longbridge/nsh` 统一原生客户端、Calm ↔ ADE 双态精炼与十大工程护栏（2026-12-08）
+更新 `DESIGN.md`、§办1.1（`01-do.md`）、§触6.1–6.3 / §触6.8–6.10（`08-client.md`）、§底1.3（`09-base.md`）、§附1 / §附4（`99-appendix.md`）、`tech/README.md`、`tech/log.md`、`CLAUDE.md`，并新增总规约 `docs/tech/12-rust-migration.md`（独立重构集成分支 `refactor/rust-v030`）：
+- **同日补充（我定）**：① TS 基线冻结，Rust 侧重来不移植，只保数据兼容（`sbot.db` v9、`kb.db`、Pi JSONL、配置），不做 Rust↔TS 线协议互通，R7 设备重新配对一次；② 复用优先、我们写胶水，选型表见 `tech/12-rust-migration.md` §0.2（`genai`、`rmcp`、`agent-client-protocol`、`snow`、`lark-cli`、`xberg`、`keyring-core`、`object_store`、`tyme4rs`、浏览器 MCP 等）；③ 安全放宽再次确认，主壳远程图片与制品联网的外带风险知情接受。
+- **缘由**：现网并存 Node/Electron/React/Expo/Python 多套运行时，桌面内存与多端维护成本高，模型对话层耦合 Anthropic 协议假设，且早期沿袭自公网 Web / Electron DOM 时代的双协议 XSS 暂存与外链强弹窗仪式限制了日常 ADE 协同灵活度。
+- **全栈纯 Rust 13-Crate 拓扑与原地数据兼容**：
+  - 根 `Cargo.toml` 统一纳管 `crates/ut-{protocol,relay,kb,hub-db,hub-runner,hub-feishu,hub-lens,hub,node,client-core,platform,app,interop-tests}`，由 Cargo 编译期硬约束依赖边界（`ut-hub` 仅经 `readonly` feature 访问 `ut-kb`）；原地打开现网 `sbot.db`（`PRAGMA user_version = 9`）与 `kb.db`，采用 **1 写线程 Actor（`BEGIN IMMEDIATE`）+ N 只读池（`query_only = ON`）** 防多线程 `SQLITE_BUSY` 死锁，零数据重建。
+  - `ut-kb` 拔掉外部 `node .mjs` 与 `python3` 运行时尾巴（4 个内置在线源与 HTML/Office/PDF 提取全部纯 Rust 内置）；`ut-hub-lens` 以纯 Rust 生成确定性 SVG + `resvg` PNG 统一服务器飞书卡与多端命盘/五环渲染。
+- **统一原生客户端（`longbridge/nsh` 纯 Rust 模式，零 QuickJS VM）与用户拍板精炼（D14 修订）**：
+  - 一套纯 Rust 代码直出 macOS / Windows / Linux 原生窗口与 Android（`embed-android` 薄壳嵌 `nsh.aar`，保原 `applicationId` 与签名无缝覆盖升级，承接系统「分享到 UnTread」`ACTION_SEND`、FCM、Keystore、Health Connect 与 `onTrimMemory`）。
+  - **Calm 陪伴态 ↔ ADE 工程态**（`⌘⇧A`）：基于 `<DockArea>` 自由分屏停靠主对话、`<Terminal>`、`<Editor>`、`<DiffView>`、知识库 3 栏工作台与 `<WebView>` 制品预览；`ut-platform` 以原生 `rfd` 选目录拿真实路径。
+  - **我亲自拍板放开的旧包袱**：纯 Rust 主壳无 HTML DOM 与 JS 引擎，主壳 `<TextView>` 正常渲染富文本/图片/公式/代码块，制品统一在无密钥桥的 `<WebView>` 中预览（默认联网），撤除 `ut-artifact://` 双协议暂存、逐件切离线 CSP、27 样本 `--selftest` 及常规 `https://` 外链每次弹窗确认；Linux `sbot-w`/`bwrap`/`iptables` 退为纯可选运维项。**三条真底线（L2 外发审批卡、密钥只写不读与硬件/OS 密钥库、`self/` 与个人域严格隔离 §读5.1）丝毫不松**。
+- **`ut-node` 双通道（否掉 `herdr-core` 硬依赖）与 Alma 实战吸收**：
+  - 一手尽调确认 `herdr` 分裂为停更 TUI 与 `0.1.23` 早期 `herdr-core`（协议断代且含活跃掉端/句柄泄漏/屏抓误报缺陷），定由 `ut-node` 内置 **通道 A `ut-pty` 持久终端池（`portable-pty` + OSC 7501）** + **通道 B 结构化适配器（`agy acp` / Claude CLI或ACP / Codex / Pi / ACP）**。
+  - 吸收 Alma 6 项核心能力（`Project→主线程→子任务` 折叠树、多目录 Workspace 与代码行号智能链接路由、MCP 三档压缩 + Active Image Manager 批量淘汰保 Prefix Cache、单端点多 Key 故障轮转、按 Tab 显式授权 Chrome Browser Relay、带溯源的 Skill 提炼）及 `INV-A1`–`INV-A6` 六条首日防坑不变量。
+  - 线上部署禁止 VPS 现场编译 Rust，统一改为 CI 预编译签名单二进制 + `ut-deploy` 秒级原子切换与 15s 健康回滚；客户端按 `hub_id` 隔离本机/云端缓存防脑裂。
+
 ### 轻量 Project 容器模型与线程/任务自动继承（#307，PD-08 M1，2026-12-07）
 更新 `docs/tech/04-schema.md`、协议层（`protocol/api/projects.ts`、纯加法扩展）与共享客户端层：
 - **缘由**：自动分拣产生的零碎 `matters` 与用户长期经营的 Project 工作区职责冲突，导致多线程与多 Agent 后台任务找不到归属项目。
