@@ -636,8 +636,10 @@ fn today_route_opens_outbox_in_right_inspector_and_supports_ai_revise_and_one_cl
 -> Result<(), String> {
     let mut app = start_desktop();
 
-    // 1. Starts on `今日` without a bottom chat composer and shows all 5 pending items.
-    app.wait_for("text:/5 件事等你定夺 · 2 个项目/")?;
+    // 1. Starts on `今日` without a bottom chat composer and shows all 5 pending items
+    //    with synced running / pending-review counts matching the sidebar quick-jump button.
+    app.wait_for("text:/5 件事等你定夺 · 2 个项目 · 0 条运行中 · 1 条待复核/")?;
+    app.wait_for("● 待复核 1")?;
     assert!(!app.screen().matches("id:composer-input")?);
 
     // Switch cross-project board tabs (`需关注` -> `全部项目` -> `按分组`).
@@ -738,13 +740,32 @@ fn sidebar_group_collapse_filter_active_only_and_running_popover_work() -> Resul
     app.press("id:sidebar-active-only-btn")?;
     app.wait_for("id:project-proj-ops-handbook")?;
 
-    // 6. Running/review quick-jump popover lists active review thread and jumps straight into it.
+    // 6. Running/review quick-jump popover distinguishes running vs review counts and jumps cleanly.
+    app.wait_for("● 待复核 1")?;
     app.press("id:running-popover-btn")?;
     app.wait_for("id:running-popover")?;
+    app.wait_for("运行中 0 · 待复核 1")?;
     app.wait_for("id:running-jump-th_harbor_api")?;
     app.press("id:running-jump-th_harbor_api")?;
     app.wait_for("text:/供应商字段 v2 兼容适配草稿/")?;
     assert!(!app.screen().matches("id:running-popover")?);
+
+    // 7. Starting a run on the review thread itself transitions to `review == 0, running == 1`
+    //    (`● 运行中 1` in sidebar and `1 条线程运行中` on `今日`); starting another thread while
+    //    `th_harbor_api` is back in review shows `● 运行中 2` and `1 条运行中 · 1 条待复核`.
+    app.press("id:run-toggle-btn")?;
+    app.wait_for("● 运行中 1")?;
+    app.press("id:nav-today")?;
+    app.wait_for("text:/5 件事等你定夺 · 2 个项目 · 1 条线程运行中/")?;
+
+    app.press("id:sidebar-thread-th_harbor_api")?;
+    app.press("id:run-toggle-btn")?;
+    app.wait_for("● 待复核 1")?;
+    app.press("id:sidebar-thread-th_harbor_sched")?;
+    app.press("id:run-toggle-btn")?;
+    app.wait_for("● 运行中 2")?;
+    app.press("id:nav-today")?;
+    app.wait_for("text:/5 件事等你定夺 · 2 个项目 · 1 条运行中 · 1 条待复核/")?;
     Ok(())
 }
 
