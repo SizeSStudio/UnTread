@@ -8,7 +8,10 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use nsh_core::prelude::*;
-use ut_client::app_state::{DesktopAppState, ProjectTab, WaitingFilter};
+use ut_client::app_state::{
+    DesktopAppState, InspectorState, InspectorWidth, PaletteTarget, ProjectTab, ThreadArtifactTab,
+    TodayBoardTab, WaitingFilter,
+};
 use ut_client::blob_spool::UploadWakeup;
 use ut_protocol::api::Decision;
 use ut_protocol::api::types::{
@@ -35,22 +38,39 @@ impl Future for YieldOnce {
     }
 }
 
+/// Pending "dispatch prompt into newly created project thread" payload for async live hubs.
+struct PendingProjectDispatch {
+    project_id: ProjectId,
+    prev_lane: LaneId,
+    prompt: String,
+}
+
 /// Reactive handle to [`DesktopAppState`] (`Copy` so event closures capture it freely).
 #[derive(Clone, Copy)]
 pub(crate) struct AppStore {
     pub owner: Owner,
     inner: Stored<DesktopAppState>,
+    pending_dispatch: Stored<Option<PendingProjectDispatch>>,
     rev: Signal<u64>,
 }
 
 impl AppStore {
     /// The saved paired hub, live; the demo only while nothing is paired (#378).
+    ///
+    /// Startup default route (Direction A v8 / D26): unpaired live clients open `Pairing`; paired
+    /// live clients and demo sessions land on `DesktopRoute::Today`.
     pub(crate) fn startup(show_demo_controls: bool) -> Self {
         let mut state = crate::create_startup_state();
         state.show_demo_controls = show_demo_controls && state.is_demo_mode;
+        if state.is_unpaired() && !state.is_demo_mode {
+            state.open_pairing();
+        } else {
+            state.open_today();
+        }
         Self {
             owner: Owner::current(),
             inner: stored(state),
+            pending_dispatch: stored(None),
             rev: signal(0),
         }
     }
@@ -73,16 +93,48 @@ impl AppStore {
         result
     }
 
-    pub(crate) fn open_main_chat(self) {
-        self.mutate(DesktopAppState::open_main_chat);
-    }
-
     /// One pump of inbound frames, write receipts and (on a live link) drops and redials. Notifies
     /// subscribers only when something changed, so an idle pump doesn't re-render.
     pub(crate) fn poll_events(self) {
-        if self.inner.with(DesktopAppState::poll_events) {
+        let changed = self.inner.with(DesktopAppState::poll_events);
+        let dispatch_wakeup = if changed {
+            self.try_complete_pending_dispatch()
+        } else {
+            None
+        };
+        if changed {
             self.rev.update(|v| *v = v.wrapping_add(1));
         }
+        if dispatch_wakeup.is_some() {
+            self.drive_upload_pump(dispatch_wakeup);
+        }
+    }
+
+    fn try_complete_pending_dispatch(self) -> Option<UploadWakeup> {
+        let ready = self.pending_dispatch.with(|slot| {
+            let pending = slot.as_ref()?;
+            let matched = self.inner.with(|app| {
+                app.active_project_id().as_ref() == Some(&pending.project_id)
+                    && app.active_lane != pending.prev_lane
+            });
+            if matched { slot.take() } else { None }
+        });
+        let pending = ready?;
+        self.inner.with(|app| {
+            app.composer.set_draft(pending.prompt);
+            let _ = app.submit_composer();
+            app.active_upload_wakeup()
+        })
+    }
+
+    // ---------------------------------------------------------------- Routes & theme
+
+    pub(crate) fn open_today(self) {
+        self.mutate(DesktopAppState::open_today);
+    }
+
+    pub(crate) fn open_main_chat(self) {
+        self.mutate(DesktopAppState::open_main_chat);
     }
 
     pub(crate) fn open_waiting(self) {
@@ -91,6 +143,10 @@ impl AppStore {
 
     pub(crate) fn open_seat(self) {
         self.mutate(DesktopAppState::open_seat);
+    }
+
+    pub(crate) fn open_pairing(self) {
+        self.mutate(DesktopAppState::open_pairing);
     }
 
     pub(crate) fn open_project(self, project_id: ProjectId, tab: ProjectTab) {
@@ -102,8 +158,131 @@ impl AppStore {
     }
 
     pub(crate) fn select_thread(self, lane: LaneId) {
-        self.mutate(|app| app.select_thread(lane));
+        self.mutate(|app| {
+            app.running_popover_open = false;
+            app.select_thread(lane);
+        });
     }
+
+    pub(crate) fn toggle_theme(self) {
+        let dark = self.mutate(|app| {
+            app.toggle_theme();
+            app.theme_dark
+        });
+        crate::ui::apply_color_scheme(dark);
+    }
+
+    // ---------------------------------------------------------------- High-concurrency sidebar & Today board
+
+    pub(crate) fn set_sidebar_filter(self, filter: String) {
+        self.mutate(|app| app.set_sidebar_filter(filter));
+    }
+
+    pub(crate) fn toggle_sidebar_active_only(self) {
+        self.mutate(DesktopAppState::toggle_sidebar_active_only);
+    }
+
+    pub(crate) fn toggle_group_collapsed(self, group: String) {
+        self.mutate(|app| app.toggle_group_collapsed(group));
+    }
+
+    pub(crate) fn toggle_project_expanded(self, project_id: ProjectId) {
+        self.mutate(|app| app.toggle_project_expanded(project_id));
+    }
+
+    pub(crate) fn toggle_show_all_threads(self, project_id: ProjectId) {
+        self.mutate(|app| app.toggle_show_all_threads(project_id));
+    }
+
+    pub(crate) fn toggle_running_popover(self) {
+        self.mutate(DesktopAppState::toggle_running_popover);
+    }
+
+    pub(crate) fn set_today_board_tab(self, tab: TodayBoardTab) {
+        self.mutate(|app| app.set_today_board_tab(tab));
+    }
+
+    pub(crate) fn set_project_group(self, project: ProjectId, group: Option<String>) {
+        self.mutate(|app| {
+            let _ = app.set_project_group(project, group);
+        });
+    }
+
+    // ---------------------------------------------------------------- Right-hand `活页` (Inspector)
+
+    pub(crate) fn open_outbox_inspector(self, id: OutboxId) {
+        self.mutate(|app| app.open_outbox_inspector(id));
+    }
+
+    pub(crate) fn open_approval_inspector(self, id: ApprovalId) {
+        self.mutate(|app| app.open_approval_inspector(id));
+    }
+
+    pub(crate) fn open_html_artifact_inspector(self, path: String) {
+        self.mutate(|app| app.open_html_artifact_inspector(path));
+    }
+
+    pub(crate) fn open_diff_inspector(self, file: Option<String>) {
+        self.mutate(|app| app.open_diff_inspector(file));
+    }
+
+    pub(crate) fn open_progress_inspector(self) {
+        self.mutate(DesktopAppState::open_progress_inspector);
+    }
+
+    pub(crate) fn close_inspector(self) {
+        self.mutate(DesktopAppState::close_inspector);
+    }
+
+    pub(crate) fn set_inspector_width(self, width: InspectorWidth) {
+        self.mutate(|app| app.set_inspector_width(width));
+    }
+
+    // ---------------------------------------------------------------- Outbox AI revise & one-click send
+
+    pub(crate) fn set_outbox_ai_instruction(self, id: OutboxId, text: String) {
+        self.mutate(|app| app.set_outbox_ai_instruction(id, text));
+    }
+
+    pub(crate) fn revise_outbox_with_ai(self, id: OutboxId, instruction: String) {
+        self.mutate(|app| {
+            let _ = app.revise_outbox_with_ai(id, instruction);
+        });
+    }
+
+    pub(crate) fn one_click_send_outbox(self, id: OutboxId) {
+        self.mutate(|app| {
+            let _ = app.one_click_send_outbox(id);
+        });
+    }
+
+    // ---------------------------------------------------------------- ⌘K command palette & toast
+
+    pub(crate) fn open_command_palette(self) {
+        self.mutate(DesktopAppState::open_command_palette);
+    }
+
+    pub(crate) fn close_command_palette(self) {
+        self.mutate(DesktopAppState::close_command_palette);
+    }
+
+    pub(crate) fn toggle_command_palette(self) {
+        self.mutate(DesktopAppState::toggle_command_palette);
+    }
+
+    pub(crate) fn set_command_palette_query(self, query: String) {
+        self.mutate(|app| app.set_command_palette_query(query));
+    }
+
+    pub(crate) fn select_palette_item(self, target: PaletteTarget) {
+        self.mutate(|app| app.select_palette_item(target));
+    }
+
+    pub(crate) fn dismiss_toast(self) {
+        self.mutate(DesktopAppState::dismiss_toast);
+    }
+
+    // ---------------------------------------------------------------- Threads, composer, uploads
 
     pub(crate) fn create_project_thread(self) {
         self.mutate(|app| {
@@ -112,6 +291,34 @@ impl AppStore {
             });
             let _ = app.create_thread_in_active_project(Some(format!("新线程 #{count}")));
         });
+    }
+
+    /// Creates a new thread in the active project and dispatches `prompt` as its opening message.
+    pub(crate) fn dispatch_project_thread(self, prompt: String) {
+        let trimmed = prompt.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let title: String = trimmed.chars().take(24).collect();
+        let wakeup = self.mutate(|app| {
+            let project_id = app.active_project_id()?;
+            let prev_lane = app.active_lane.clone();
+            if app.create_thread_in_active_project(Some(title)).is_some() {
+                app.composer.set_draft(trimmed.clone());
+                let _ = app.submit_composer();
+                return app.active_upload_wakeup();
+            }
+            // Async live hub: queue prompt so `poll_events` submits once `ThreadCreated` arrives.
+            self.pending_dispatch.with(|slot| {
+                *slot = Some(PendingProjectDispatch {
+                    project_id,
+                    prev_lane,
+                    prompt: trimmed.clone(),
+                });
+            });
+            None
+        });
+        self.drive_upload_pump(wakeup);
     }
 
     fn drive_upload_pump(self, initial_wakeup: Option<UploadWakeup>) {
@@ -200,12 +407,18 @@ impl AppStore {
         self.mutate(|app| app.close_open_thread(&lane));
     }
 
+    /// Toggles the Diff view inside the unified right-hand `活页` inspector.
     pub(crate) fn toggle_diff_panel(self) {
-        self.mutate(DesktopAppState::toggle_diff_panel);
-    }
-
-    pub(crate) fn open_diff_for_file(self, file: Option<String>) {
-        self.mutate(|app| app.open_diff_for_file(file));
+        self.mutate(|app| {
+            if matches!(
+                app.inspector,
+                Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Diff))
+            ) {
+                app.close_inspector();
+            } else {
+                app.open_diff_inspector(None);
+            }
+        });
     }
 
     pub(crate) fn toggle_diff_mode(self) {
@@ -216,8 +429,18 @@ impl AppStore {
         self.mutate(|app| app.select_diff_file(path));
     }
 
+    /// Toggles the Progress view inside the unified right-hand `活页` inspector.
     pub(crate) fn toggle_progress(self) {
-        self.mutate(DesktopAppState::toggle_progress);
+        self.mutate(|app| {
+            if matches!(
+                app.inspector,
+                Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress))
+            ) {
+                app.close_inspector();
+            } else {
+                app.open_progress_inspector();
+            }
+        });
     }
 
     pub(crate) fn toggle_tool_expanded(self, item_id: ItemId) {
@@ -246,6 +469,8 @@ impl AppStore {
             let _ = app.open_html_artifact(&path, spawn_os);
         });
     }
+
+    // ---------------------------------------------------------------- Waiting, approvals, outbox, seat, pairing
 
     pub(crate) fn set_waiting_filter(self, filter: WaitingFilter) {
         self.mutate(|app| app.set_waiting_filter(filter));
@@ -326,10 +551,6 @@ impl AppStore {
 
     pub(crate) fn simulate_seat_restore_primary(self) {
         self.mutate(DesktopAppState::simulate_seat_restore_primary);
-    }
-
-    pub(crate) fn open_pairing(self) {
-        self.mutate(DesktopAppState::open_pairing);
     }
 
     pub(crate) fn set_pairing_link_input(self, value: String) {

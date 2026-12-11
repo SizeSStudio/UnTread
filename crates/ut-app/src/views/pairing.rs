@@ -25,10 +25,12 @@ pub(crate) fn pairing_view(store: AppStore) -> impl IntoElement {
     });
     let hotkey_label = GlobalHotkeySpec::default_toggle().label;
 
-    scroll().flex_1().child(
-        view()
-            .p_5()
-            .gap_4()
+    scroll().flex_1().bg(ui::surface_bg).child(
+        view().w_full().items_center().px_6().py_6().child(
+            view()
+                .w_full()
+                .max_w(px(840.0))
+                .gap_4()
             .child(
                 view()
                     .flex_row()
@@ -300,5 +302,6 @@ pub(crate) fn pairing_view(store: AppStore) -> impl IntoElement {
                         ))
                 },
             ))),
+        ),
     )
 }
