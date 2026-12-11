@@ -11,7 +11,7 @@ use nsh_core::prelude::*;
 
 /// Panel key for the left global & project navigation rail.
 pub const PANEL_SIDEBAR: &str = "sidebar";
-/// Panel key for the primary workbench / main chat / waiting / seat content.
+/// Panel key for the primary workbench / today / main chat / project / seat / inspector area.
 pub const PANEL_MAIN: &str = "main";
 
 /// Builds the initial workbench dock layout where every `DockNode` carries a stable `NodeId`
@@ -19,7 +19,7 @@ pub const PANEL_MAIN: &str = "main";
 pub fn initial_workbench_layout() -> DockAreaLayout {
     let center = DockLayout::tabs().panel(PANEL_MAIN);
     let mut left = DockRegion::new(DockLayout::tabs().panel(PANEL_SIDEBAR));
-    left.size = Some(px(270.0));
+    left.size = Some(px(276.0));
     left.open = Some(true);
     left.collapsible = Some(true);
 
@@ -71,22 +71,22 @@ where
     dock_area()
         .layout(move || layout.get())
         .on_layout_change(move |next: &DockAreaLayout| layout.set(next.clone()))
-        .tab_bar_class("flex-row items-center h-9 px-2 gap-1 border-b border-border bg-card")
+        .tab_bar_class("flex-row items-center h-8 px-2 gap-1 border-b border-border bg-sidebar")
         .handle_class("bg-border")
         .render_tab(|tab: &DockTab| {
             let label = tab_label(tab.panel.as_str());
             let active = tab.active;
             view()
                 .test_id(&format!("dock-tab-{}", tab.panel))
-                .px_3()
-                .py_1()
+                .px_2p5()
+                .py_0p5()
                 .rounded_sm()
                 .when(active, |v| v.bg(move || theme().muted))
                 .child(
                     text(label)
                         .text_xs()
                         .font_weight(if active {
-                            FontWeight::SEMIBOLD
+                            FontWeight::MEDIUM
                         } else {
                             FontWeight::NORMAL
                         })

@@ -18,7 +18,9 @@ use crate::ui::{
     markdown::streaming_markdown_view,
 };
 
-fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> impl IntoElement {
+/// Renders an interactive approval / ask / glance / review card with optimistic-lock conflict and
+/// stale-banner guards (reused by both the `等你 N` queue and the right-hand `活页` inspector).
+pub(crate) fn approval_detail_card(store: AppStore, approval_id: ApprovalId) -> impl IntoElement {
     let aid_title = approval_id.clone();
     let aid_meta = approval_id.clone();
     let aid_detail = approval_id.clone();
@@ -836,8 +838,9 @@ pub(crate) fn thread_inline_waiting_strip(store: AppStore) -> impl IntoElement {
                     pending,
                     |a: &ApprovalView| a.id.0.clone(),
                     move |appr, _| {
-                        let waiting_id = format!("approval:{}", appr.get_untracked().id);
-                        let btn_id = format!("inline-appr-{}", appr.get_untracked().id.0);
+                        let aid = appr.get_untracked().id;
+                        let outbox_id = appr.get_untracked().outbox_id;
+                        let btn_id = format!("inline-appr-{}", aid.0);
                         view()
                             .flex_row()
                             .items_center()
@@ -855,7 +858,13 @@ pub(crate) fn thread_inline_waiting_strip(store: AppStore) -> impl IntoElement {
                                 "处理",
                                 false,
                                 || false,
-                                move || store.select_waiting_item(waiting_id.clone()),
+                                move || {
+                                    if let Some(ob_id) = outbox_id.clone() {
+                                        store.open_outbox_inspector(ob_id);
+                                    } else {
+                                        store.open_approval_inspector(aid.clone());
+                                    }
+                                },
                             ))
                     },
                 ))

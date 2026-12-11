@@ -1,0 +1,1529 @@
+//! On-demand right-hand contextual `活页` (Inspector) pane (12 §5.1, D26).
+//!
+//! Three modes sharing a quiet hairline frame with `½` / `⅔` width presets and close button:
+//! 1. `InspectorState::Outbox(outbox_id)` — letter-sheet draft editor, Feishu structured card
+//!    preview, inline AI draft revision, live sha256 lock, and sticky bottom one-click send bar.
+//! 2. `InspectorState::Approval(approval_id)` — approval / ask / glance / review cards with full
+//!    optimistic-lock conflict & stale-banner protection.
+//! 3. `InspectorState::ThreadArtifact(tab)` — native sandboxed `<WebView>` HTML preview (with
+//!    system browser fallback), Split/Unified `DiffView`, and Progress record.
+
+use nsh_core::prelude::*;
+use ut_client::app_state::{
+    InspectorState, InspectorWidth, ThreadArtifactTab, format_channel, format_identity,
+    format_outbox_status,
+};
+use ut_client::diff_parser::ParsedFileDiff;
+use ut_client::workbench::DiffViewMode;
+use ut_protocol::api::Decision;
+use ut_protocol::api::types::{ApprovalId, OutboxId};
+use ut_protocol::api::views::{
+    ChannelKind, FeishuCardAction, FeishuCardField, FeishuCardSpec, Identity, OutboxStatus,
+    PreflightCheck,
+};
+
+use crate::store::AppStore;
+use crate::ui::{
+    self,
+    controls::{
+        action_button, chip_button, danger_button, empty_state, ime_input_field, pill_badge,
+        quiet_button, section_label, status_dot, tab_button, text_field,
+    },
+    diff::code_diff_view,
+    markdown::streaming_markdown_view,
+    webview::sandboxed_html_webview,
+};
+use crate::views::waiting::approval_detail_card;
+
+// ---------------------------------------------------------------- Mode 1: Outbox letter inspector
+
+fn feishu_card_preview(
+    card_sig: Memo<Option<FeishuCardSpec>>,
+    body_text: impl Fn() -> String + Copy + 'static,
+) -> impl IntoElement {
+    let fields = computed(move || {
+        card_sig.with(|c| {
+            c.as_ref()
+                .map(|x| x.fields.iter().cloned().enumerate().collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+    });
+    let actions = computed(move || {
+        card_sig.with(|c| {
+            c.as_ref()
+                .map(|x| x.actions.iter().cloned().enumerate().collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+    });
+
+    when(
+        move || card_sig.with(Option::is_some),
+        move || {
+            view()
+                .test_id("feishu-card-preview")
+                .gap_2()
+                .child(
+                    text("飞书卡片预览 · 收件人看到的样子")
+                        .text_xs()
+                        .text_color(ui::muted_fg),
+                )
+                .child(
+                    view()
+                        .rounded(ui::radius)
+                        .border_1()
+                        .border_color(ui::border_color)
+                        .bg(ui::surface_bg)
+                        .overflow_hidden()
+                        // Card header band
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .px_3()
+                                .py_2p5()
+                                .bg(ui::card_bg)
+                                .border_b_1()
+                                .border_color(ui::border_color)
+                                .child(
+                                    text(move || {
+                                        card_sig.with(|c| {
+                                            SharedString::from(
+                                                c.as_ref()
+                                                    .map(|x| x.header.clone())
+                                                    .unwrap_or_default(),
+                                            )
+                                        })
+                                    })
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ui::fg),
+                                )
+                                .child(when(
+                                    move || {
+                                        card_sig.with(|c| {
+                                            c.as_ref()
+                                                .and_then(|x| x.tag.as_deref())
+                                                .is_some_and(|t| !t.is_empty())
+                                        })
+                                    },
+                                    move || {
+                                        pill_badge(
+                                            move || {
+                                                card_sig.with(|c| {
+                                                    SharedString::from(
+                                                        c.as_ref()
+                                                            .and_then(|x| x.tag.clone())
+                                                            .unwrap_or_default(),
+                                                    )
+                                                })
+                                            },
+                                            false,
+                                        )
+                                    },
+                                )),
+                        )
+                        // Card body: two-column key/value fields + markdown + action buttons + note
+                        .child(
+                            view()
+                                .p_3()
+                                .gap_3()
+                                .child(when(
+                                    move || fields.with(|f| !f.is_empty()),
+                                    move || {
+                                        view().flex_row().flex_wrap().gap_3().child(each(
+                                            fields,
+                                            |(idx, _): &(usize, FeishuCardField)| *idx,
+                                            |f_sig, _| {
+                                                view()
+                                                    .min_w(px(140.0))
+                                                    .gap_0p5()
+                                                    .child(
+                                                        text(move || {
+                                                            f_sig.with(|(_, f)| {
+                                                                SharedString::from(f.label.clone())
+                                                            })
+                                                        })
+                                                        .text_xs()
+                                                        .text_color(ui::muted_fg),
+                                                    )
+                                                    .child(
+                                                        text(move || {
+                                                            f_sig.with(|(_, f)| {
+                                                                SharedString::from(f.value.clone())
+                                                            })
+                                                        })
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(ui::fg),
+                                                    )
+                                            },
+                                        ))
+                                    },
+                                ))
+                                .child(streaming_markdown_view(body_text, || false))
+                                .child(when(
+                                    move || actions.with(|a| !a.is_empty()),
+                                    move || {
+                                        view()
+                                            .pt_2()
+                                            .border_t_1()
+                                            .border_color(ui::border_color)
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(each(
+                                                actions,
+                                                |(idx, _): &(usize, FeishuCardAction)| *idx,
+                                                |a_sig, _| {
+                                                    let is_primary =
+                                                        a_sig.get_untracked().1.primary;
+                                                    pill_badge(
+                                                        move || {
+                                                            a_sig.with(|(_, a)| {
+                                                                SharedString::from(a.label.clone())
+                                                            })
+                                                        },
+                                                        is_primary,
+                                                    )
+                                                },
+                                            ))
+                                    },
+                                ))
+                                .child(when(
+                                    move || {
+                                        card_sig.with(|c| {
+                                            c.as_ref()
+                                                .and_then(|x| x.note.as_deref())
+                                                .is_some_and(|n| !n.is_empty())
+                                        })
+                                    },
+                                    move || {
+                                        text(move || {
+                                            card_sig.with(|c| {
+                                                SharedString::from(
+                                                    c.as_ref()
+                                                        .and_then(|x| x.note.clone())
+                                                        .unwrap_or_default(),
+                                                )
+                                            })
+                                        })
+                                        .text_xs()
+                                        .text_color(ui::muted_fg)
+                                    },
+                                )),
+                        ),
+                )
+        },
+    )
+}
+
+fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoElement {
+    let id_memo = outbox_id.clone();
+    let ob_memo =
+        computed(move || store.read(|app| app.session.store.outbox.get(&id_memo).cloned()));
+
+    let id_stale = outbox_id.clone();
+    let id_dirty = outbox_id.clone();
+    let id_ai_pending = outbox_id.clone();
+    let id_ai_val = outbox_id.clone();
+    let id_ai_chg = outbox_id.clone();
+    let id_ai_submit = outbox_id.clone();
+    let id_ai_btn = outbox_id.clone();
+    let id_chip_short = outbox_id.clone();
+    let id_chip_soft = outbox_id.clone();
+    let id_chip_deadline = outbox_id.clone();
+    let id_draft_val = outbox_id.clone();
+    let id_draft_chg = outbox_id.clone();
+    let id_card_body = outbox_id.clone();
+    let id_sync = outbox_id.clone();
+    let id_save = outbox_id.clone();
+    let id_pf = outbox_id.clone();
+    let id_send = outbox_id.clone();
+    let id_send_dis = outbox_id.clone();
+    let id_reject = outbox_id.clone();
+    let id_retry = outbox_id.clone();
+    let id_retry_dis = outbox_id.clone();
+    let id_offline = outbox_id.clone();
+    let id_inflight = outbox_id.clone();
+    let id_failed = outbox_id.clone();
+
+    let is_stale = computed(move || store.read(|app| app.outbox_is_stale(&id_stale)));
+    let has_unsaved = computed(move || store.read(|app| app.outbox_has_unsaved_edits(&id_dirty)));
+    let ai_pending =
+        computed(move || store.read(|app| app.outbox_ai_pending.contains(&id_ai_pending)));
+    let is_queued_offline = computed(move || {
+        store.read(|app| {
+            app.is_outbox_retry_queued_offline(&id_offline)
+                || app
+                    .session
+                    .store
+                    .outbox
+                    .get(&id_offline)
+                    .and_then(|o| o.approval_id.as_ref())
+                    .is_some_and(|aid| app.is_approval_queued_offline(aid))
+        })
+    });
+    let is_in_flight = computed(move || {
+        store.read(|app| {
+            app.is_outbox_retry_in_flight(&id_inflight)
+                || app
+                    .session
+                    .store
+                    .outbox
+                    .get(&id_inflight)
+                    .and_then(|o| o.approval_id.as_ref())
+                    .is_some_and(|aid| app.is_approval_in_flight(aid))
+        })
+    });
+    let failed_write =
+        computed(move || store.read(|app| app.failed_or_unknown_write_for_outbox(&id_failed)));
+
+    let feishu_card = computed(move || {
+        ob_memo.with(|opt| {
+            let ob = opt.as_ref()?;
+            if matches!(ob.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm) {
+                ob.meta.feishu_card.clone()
+            } else {
+                None
+            }
+        })
+    });
+    let checks = computed(move || {
+        ob_memo.with(|opt| {
+            opt.as_ref()
+                .and_then(|o| o.preflight.as_ref())
+                .map(|p| p.checks.clone())
+                .unwrap_or_default()
+        })
+    });
+    let is_editable = move || {
+        ob_memo.with(|opt| {
+            opt.as_ref().is_some_and(|o| {
+                matches!(
+                    o.status,
+                    OutboxStatus::QueuedUnsent | OutboxStatus::Approved | OutboxStatus::Failed
+                )
+            })
+        })
+    };
+    let supports_ai = move || {
+        ob_memo.with(|opt| {
+            opt.as_ref().is_some_and(|o| {
+                !matches!(
+                    o.status,
+                    OutboxStatus::Sending
+                        | OutboxStatus::Sent
+                        | OutboxStatus::Rejected
+                        | OutboxStatus::Unknown
+                        | OutboxStatus::Invalidated
+                )
+            })
+        })
+    };
+    let is_pending_send = move || {
+        ob_memo.with(|opt| {
+            opt.as_ref()
+                .is_some_and(|o| o.status == OutboxStatus::QueuedUnsent && o.approval_id.is_some())
+        })
+    };
+    let is_retryable = move || {
+        ob_memo.with(|opt| {
+            opt.as_ref()
+                .is_some_and(|o| ut_protocol::api::policy::outbox_retryable(o.status))
+        })
+    };
+    let is_unknown = move || {
+        ob_memo.with(|opt| {
+            opt.as_ref()
+                .is_some_and(|o| o.status == OutboxStatus::Unknown)
+        })
+    };
+
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        .child(when(
+            move || ob_memo.with(Option::is_none),
+            || empty_state("找不到该发件箱草稿"),
+        ))
+        .child(when(
+            move || ob_memo.with(Option::is_some),
+            move || {
+                let id_card = id_card_body.clone();
+                let card_body_memo =
+                    computed(move || store.read(|app| app.outbox_draft_text(&id_card)));
+                let id_draft_val = id_draft_val.clone();
+                let id_sim = outbox_id.clone();
+                let id_save_retry = outbox_id.clone();
+                let id_draft_chg = id_draft_chg.clone();
+                let id_sync = id_sync.clone();
+                let id_ai_val = id_ai_val.clone();
+                let id_ai_chg = id_ai_chg.clone();
+                let id_ai_submit = id_ai_submit.clone();
+                let id_ai_btn = id_ai_btn.clone();
+                let id_chip_short = id_chip_short.clone();
+                let id_chip_soft = id_chip_soft.clone();
+                let id_chip_deadline = id_chip_deadline.clone();
+                let id_send = id_send.clone();
+                let id_send_dis = id_send_dis.clone();
+                let id_save = id_save.clone();
+                let id_pf = id_pf.clone();
+                let id_reject = id_reject.clone();
+                let id_retry = id_retry.clone();
+                let id_retry_dis = id_retry_dis.clone();
+
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    // Scrollable letter content
+                    .child(
+                        scroll().flex_1().child(
+                            view()
+                                .p_4()
+                                .gap_4()
+                                // Identity, channel, target, status, version
+                                .child(
+                                    view()
+                                        .gap_1p5()
+                                        .pb_3()
+                                        .border_b_1()
+                                        .border_color(ui::border_color)
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(status_dot(move || {
+                                                            ob_memo.with(|opt| match opt {
+                                                                Some(o)
+                                                                    if o.status
+                                                                        == OutboxStatus::Sent =>
+                                                                {
+                                                                    ui::status_online_color()
+                                                                }
+                                                                Some(o)
+                                                                    if matches!(
+                                                                        o.status,
+                                                                        OutboxStatus::Failed
+                                                                            | OutboxStatus::Unknown
+                                                                            | OutboxStatus::Rejected
+                                                                    ) =>
+                                                                {
+                                                                    ui::status_danger_color()
+                                                                }
+                                                                Some(o)
+                                                                    if o.identity
+                                                                        == Identity::Owner =>
+                                                                {
+                                                                    ui::status_pending_color()
+                                                                }
+                                                                _ => ui::muted_fg(),
+                                                            })
+                                                        }))
+                                                        .child(
+                                                            text(move || {
+                                                                ob_memo.with(|opt| {
+                                                                    let Some(o) = opt else {
+                                                                        return SharedString::default();
+                                                                    };
+                                                                    SharedString::from(format!(
+                                                                        "{} · {} · {}",
+                                                                        format_identity(o.identity),
+                                                                        format_channel(o.channel),
+                                                                        format_outbox_status(
+                                                                            o.status
+                                                                        )
+                                                                    ))
+                                                                })
+                                                            })
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(ui::fg),
+                                                        ),
+                                                )
+                                                .child(
+                                                    text(move || {
+                                                        ob_memo.with(|opt| {
+                                                            opt.as_ref()
+                                                                .map(|o| {
+                                                                    SharedString::from(format!(
+                                                                        "v{}",
+                                                                        o.draft_version
+                                                                    ))
+                                                                })
+                                                                .unwrap_or_default()
+                                                        })
+                                                    })
+                                                    .test_id("inspector-outbox-version")
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(ui::muted_fg),
+                                                ),
+                                        )
+                                        .child(
+                                            text(move || {
+                                                ob_memo.with(|opt| {
+                                                    let Some(o) = opt else {
+                                                        return SharedString::default();
+                                                    };
+                                                    match o.meta.subject.as_deref() {
+                                                        Some(subj) if !subj.is_empty() => {
+                                                            SharedString::from(format!(
+                                                                "致 {} · {subj}",
+                                                                o.target.display
+                                                            ))
+                                                        }
+                                                        _ => SharedString::from(format!(
+                                                            "致 {}",
+                                                            o.target.display
+                                                        )),
+                                                    }
+                                                })
+                                            })
+                                            .text_base()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ui::fg),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .child(when(
+                                                    move || is_queued_offline.get(),
+                                                    || pill_badge("待联网后发出", true),
+                                                ))
+                                                .child(when(
+                                                    move || is_in_flight.get(),
+                                                    || pill_badge("提交中…", true),
+                                                ))
+                                                .child(when(
+                                                    move || failed_write.with(Option::is_some),
+                                                    move || {
+                                                        view()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap_1()
+                                                            .child(pill_badge(
+                                                                move || {
+                                                                    failed_write.with(|fw| match fw
+                                                                    {
+                                                                        Some((_, true, _)) => {
+                                                                            SharedString::from(
+                                                                                "结果不明",
+                                                                            )
+                                                                        }
+                                                                        Some((_, false, _)) => {
+                                                                            SharedString::from(
+                                                                                "操作失败",
+                                                                            )
+                                                                        }
+                                                                        None => {
+                                                                            SharedString::default()
+                                                                        }
+                                                                    })
+                                                                },
+                                                                true,
+                                                            ))
+                                                            .child(quiet_button(
+                                                                "inspector-dismiss-failed-btn",
+                                                                "清除提示",
+                                                                || false,
+                                                                || false,
+                                                                move || {
+                                                                    if let Some((op_id, _, _)) =
+                                                                        failed_write.get_untracked()
+                                                                    {
+                                                                        store.dismiss_failed_write(
+                                                                            op_id,
+                                                                        );
+                                                                    }
+                                                                },
+                                                            ))
+                                                    },
+                                                )),
+                                        ),
+                                )
+                                // Stale draft notice
+                                .child(when(
+                                    move || is_stale.get(),
+                                    move || {
+                                        let isync = id_sync.clone();
+                                        view()
+                                            .p_3()
+                                            .gap_2()
+                                            .rounded(ui::radius)
+                                            .border_1()
+                                            .border_color(ui::status_pending_color)
+                                            .bg(ui::status_pending_soft)
+                                            .child(
+                                                text("草稿已被外部更新，请先加载最新版核对后再发出")
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ui::fg),
+                                            )
+                                            .child(action_button(
+                                                "inspector-outbox-sync-btn",
+                                                "同步最新版",
+                                                true,
+                                                || false,
+                                                move || store.sync_outbox_to_latest(isync.clone()),
+                                            ))
+                                    },
+                                ))
+                                // Unknown delivery warning
+                                .child(when(
+                                    is_unknown,
+                                    || {
+                                        view()
+                                            .p_3()
+                                            .rounded(ui::radius)
+                                            .border_1()
+                                            .border_color(ui::status_danger_color)
+                                            .bg(ui::status_danger_soft)
+                                            .child(
+                                                text("可能已发出：发件结果不明，重试前请先核实对方是否已收到")
+                                                    .text_xs()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(ui::status_danger_color),
+                                            )
+                                    },
+                                ))
+                                // Delivery error note
+                                .child(when(
+                                    move || {
+                                        ob_memo.with(|opt| {
+                                            opt.as_ref().is_some_and(|o| o.error.is_some())
+                                        })
+                                    },
+                                    move || {
+                                        text(move || {
+                                            ob_memo.with(|opt| {
+                                                opt.as_ref()
+                                                    .and_then(|o| o.error.as_ref())
+                                                    .map(|e| {
+                                                        SharedString::from(format!(
+                                                            "错误：{}",
+                                                            e.reason
+                                                        ))
+                                                    })
+                                                    .unwrap_or_default()
+                                            })
+                                        })
+                                        .text_xs()
+                                        .text_color(ui::status_danger_color)
+                                    },
+                                ))
+                                // Feishu structured card preview (Feishu channels only)
+                                .child(feishu_card_preview(feishu_card, move || {
+                                    card_body_memo.get()
+                                }))
+                                // Body editor + live sha256 hash
+                                .child(
+                                    view()
+                                        .gap_2()
+                                        .child(when(is_editable, move || {
+                                            let iv = id_draft_val.clone();
+                                            let ic = id_draft_chg.clone();
+                                            text_field(
+                                                "inspector-outbox-editor",
+                                                "编辑外发正文…",
+                                                true,
+                                                move || store.read(|app| app.outbox_draft_text(&iv)),
+                                                move |v| {
+                                                    store.set_outbox_draft(ic.clone(), v.to_owned())
+                                                },
+                                            )
+                                        }))
+                                        .child(when(
+                                            move || !is_editable(),
+                                            move || {
+                                                view()
+                                                    .p_3()
+                                                    .rounded(ui::radius)
+                                                    .border_1()
+                                                    .border_color(ui::border_color)
+                                                    .bg(ui::card_bg)
+                                                    .child(
+                                                        text(move || {
+                                                            ob_memo.with(|opt| {
+                                                                SharedString::from(
+                                                                    opt.as_ref()
+                                                                        .map(|o| o.text.clone())
+                                                                        .unwrap_or_default(),
+                                                                )
+                                                            })
+                                                        })
+                                                        .text_sm()
+                                                        .text_color(ui::fg),
+                                                    )
+                                            },
+                                        ))
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    view()
+                                                        .flex_row()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(status_dot(move || {
+                                                            ob_memo.with(|opt| {
+                                                                let ok = opt.as_ref().is_some_and(
+                                                                    |o| {
+                                                                        o.preflight
+                                                                            .as_ref()
+                                                                            .is_some_and(|p| {
+                                                                                p.ok
+                                                                                    && p.content_hash
+                                                                                        == o.content_hash
+                                                                            })
+                                                                    },
+                                                                );
+                                                                if ok {
+                                                                    ui::status_online_color()
+                                                                } else {
+                                                                    ui::muted_fg()
+                                                                }
+                                                            })
+                                                        }))
+                                                        .child(
+                                                            text(move || {
+                                                                ob_memo.with(|opt| {
+                                                                    let Some(o) = opt else {
+                                                                        return SharedString::default();
+                                                                    };
+                                                                    let short = &o.content_hash
+                                                                        [..o.content_hash
+                                                                            .len()
+                                                                            .min(12)];
+                                                                    SharedString::from(format!(
+                                                                        "sha256 {short}"
+                                                                    ))
+                                                                })
+                                                            })
+                                                            .test_id("inspector-outbox-hash")
+                                                            .text_xs()
+                                                            .text_color(ui::muted_fg),
+                                                        ),
+                                                )
+                                                .child(
+                                                    text(move || {
+                                                        if feishu_card.with(Option::is_some) {
+                                                            "卡片元数据已锁入哈希"
+                                                        } else {
+                                                            "改稿后重算哈希"
+                                                        }
+                                                    })
+                                                    .text_xs()
+                                                    .text_color(ui::muted_fg),
+                                                ),
+                                        ),
+                                )
+                                // Inline AI revision bar
+                                .child(when(supports_ai, move || {
+                                    let av = id_ai_val.clone();
+                                    let ac = id_ai_chg.clone();
+                                    let asub = id_ai_submit.clone();
+                                    let abtn = id_ai_btn.clone();
+                                    let cs = id_chip_short.clone();
+                                    let cso = id_chip_soft.clone();
+                                    let cdl = id_chip_deadline.clone();
+
+                                    view()
+                                        .p_3()
+                                        .gap_2()
+                                        .rounded(ui::radius)
+                                        .border_1()
+                                        .border_color(ui::border_color)
+                                        .bg(ui::card_bg)
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(section_label("让 AI 帮我改稿"))
+                                                .child(when(
+                                                    move || ai_pending.get(),
+                                                    || {
+                                                        text("AI 正在改稿中…")
+                                                            .test_id("outbox-ai-loading")
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(ui::status_pending_color)
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .child(ime_input_field(
+                                                    "outbox-ai-input",
+                                                    "例如：更简短、语气更委婉、补截止日…",
+                                                    move || ai_pending.get(),
+                                                    move || {
+                                                        store.read(|app| {
+                                                            app.outbox_ai_instructions
+                                                                .get(&av)
+                                                                .cloned()
+                                                                .unwrap_or_default()
+                                                        })
+                                                    },
+                                                    move |v| {
+                                                        store.set_outbox_ai_instruction(
+                                                            ac.clone(),
+                                                            v.to_owned(),
+                                                        )
+                                                    },
+                                                    move |v| {
+                                                        store.revise_outbox_with_ai(
+                                                            asub.clone(),
+                                                            v.to_owned(),
+                                                        )
+                                                    },
+                                                ))
+                                                .child(action_button(
+                                                    "outbox-ai-send-btn",
+                                                    "改稿",
+                                                    false,
+                                                    move || ai_pending.get(),
+                                                    move || {
+                                                        let instr = store.read_untracked(|app| {
+                                                            app.outbox_ai_instructions
+                                                                .get(&abtn)
+                                                                .cloned()
+                                                                .unwrap_or_default()
+                                                        });
+                                                        store.revise_outbox_with_ai(
+                                                            abtn.clone(),
+                                                            instr,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .flex_wrap()
+                                                .gap_1p5()
+                                                .child(chip_button(
+                                                    "outbox-ai-chip-short",
+                                                    "更简短",
+                                                    move || ai_pending.get(),
+                                                    move || {
+                                                        store.revise_outbox_with_ai(
+                                                            cs.clone(),
+                                                            "更简短".to_owned(),
+                                                        )
+                                                    },
+                                                ))
+                                                .child(chip_button(
+                                                    "outbox-ai-chip-soft",
+                                                    "更委婉",
+                                                    move || ai_pending.get(),
+                                                    move || {
+                                                        store.revise_outbox_with_ai(
+                                                            cso.clone(),
+                                                            "更委婉".to_owned(),
+                                                        )
+                                                    },
+                                                ))
+                                                .child(chip_button(
+                                                    "outbox-ai-chip-deadline",
+                                                    "补截止日",
+                                                    move || ai_pending.get(),
+                                                    move || {
+                                                        store.revise_outbox_with_ai(
+                                                            cdl.clone(),
+                                                            "补截止日".to_owned(),
+                                                        )
+                                                    },
+                                                )),
+                                        )
+                                }))
+                                // Preflight check chips
+                                .child(when(
+                                    move || checks.with(|list| !list.is_empty()),
+                                    move || {
+                                        view().flex_row().flex_wrap().gap_1p5().child(each(
+                                            checks,
+                                            |c: &PreflightCheck| c.name.clone(),
+                                            |chk, _| {
+                                                pill_badge(
+                                                    move || {
+                                                        chk.with(|c| {
+                                                            let mark =
+                                                                if c.ok { "通过" } else { "失败" };
+                                                            let detail =
+                                                                c.detail.as_deref().unwrap_or("");
+                                                            SharedString::from(format!(
+                                                                "{}：{mark} {detail}",
+                                                                c.name
+                                                            ))
+                                                        })
+                                                    },
+                                                    false,
+                                                )
+                                            },
+                                        ))
+                                    },
+                                )),
+                        ),
+                    )
+                    // Fixed sticky bottom action bar (never scrolls out of viewport)
+                    .child(
+                        view()
+                            .px_4()
+                            .py_3()
+                            .gap_2()
+                            .border_t_1()
+                            .border_color(ui::border_color)
+                            .bg(ui::card_bg)
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        text(move || {
+                                            ob_memo.with(|opt| {
+                                                let Some(o) = opt else {
+                                                    return SharedString::default();
+                                                };
+                                                let short = &o.content_hash
+                                                    [..o.content_hash.len().min(8)];
+                                                SharedString::from(format!(
+                                                    "哈希锁 #{short} · v{}",
+                                                    o.draft_version
+                                                ))
+                                            })
+                                        })
+                                        .text_xs()
+                                        .text_color(ui::muted_fg),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            if has_unsaved.get() {
+                                                "有未保存手改"
+                                            } else {
+                                                "点击即完成预检与哈希锁校验并发出"
+                                            }
+                                        })
+                                        .text_xs()
+                                        .text_color(ui::muted_fg),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(when(is_pending_send, move || {
+                                        let isnd = id_send.clone();
+                                        let isnd_dis = id_send_dis.clone();
+                                        let isv = id_save.clone();
+                                        let ipf = id_pf.clone();
+                                        let irej = id_reject.clone();
+                                        let isim_outer = id_sim.clone();
+
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(action_button(
+                                                "outbox-one-click-send",
+                                                move || {
+                                                    ob_memo.with(|opt| match opt {
+                                                        Some(o) if o.identity == Identity::Owner => {
+                                                            SharedString::from("以我名义发出")
+                                                        }
+                                                        _ => SharedString::from("以机器人名义发出"),
+                                                    })
+                                                },
+                                                true,
+                                                move || {
+                                                    store.read(|app| {
+                                                        app.is_unpaired()
+                                                            || app.outbox_is_stale(&isnd_dis)
+                                                            || app
+                                                                .outbox_ai_pending
+                                                                .contains(&isnd_dis)
+                                                            || app
+                                                                .session
+                                                                .store
+                                                                .outbox
+                                                                .get(&isnd_dis)
+                                                                .and_then(|o| o.approval_id.as_ref())
+                                                                .is_some_and(|aid| {
+                                                                    app.is_approval_busy(aid)
+                                                                })
+                                                    })
+                                                },
+                                                move || store.one_click_send_outbox(isnd.clone()),
+                                            ))
+                                            .child(when(
+                                                move || has_unsaved.get(),
+                                                move || {
+                                                    let isv_inner = isv.clone();
+                                                    action_button(
+                                                        "inspector-outbox-save-btn",
+                                                        "保存手改",
+                                                        false,
+                                                        || false,
+                                                        move || {
+                                                            store.save_outbox_edit(
+                                                                isv_inner.clone(),
+                                                            )
+                                                        },
+                                                    )
+                                                },
+                                            ))
+                                            .child(quiet_button(
+                                                "inspector-outbox-preflight-btn",
+                                                "预检",
+                                                || false,
+                                                move || ai_pending.get(),
+                                                move || store.run_outbox_preflight(ipf.clone()),
+                                            ))
+                                            .child(danger_button(
+                                                "inspector-outbox-reject-btn",
+                                                "退回",
+                                                move || ai_pending.get(),
+                                                move || {
+                                                    let target = store.read_untracked(|app| {
+                                                        let aid = app
+                                                            .session
+                                                            .store
+                                                            .outbox
+                                                            .get(&irej)
+                                                            .and_then(|o| o.approval_id.clone())?;
+                                                        let ver =
+                                                            app.outbox_rendered_version(&irej);
+                                                        Some((aid, ver))
+                                                    });
+                                                    if let Some((aid, ver)) = target {
+                                                        store.decide_approval_at_version(
+                                                            aid,
+                                                            Decision::Reject { reason: None },
+                                                            ver,
+                                                        );
+                                                    }
+                                                },
+                                            ))
+                                            .child(when(
+                                                move || store.read(|app| app.show_demo_controls),
+                                                move || {
+                                                    let isim = isim_outer.clone();
+                                                    quiet_button(
+                                                        "inspector-sim-conflict-btn",
+                                                        "模拟外部改稿",
+                                                        || false,
+                                                        || false,
+                                                        move || {
+                                                            store.simulate_stale_conflict(
+                                                                isim.clone(),
+                                                            )
+                                                        },
+                                                    )
+                                                },
+                                            ))
+                                    }))
+                                    .child(when(is_retryable, move || {
+                                        let ir = id_retry.clone();
+                                        let ird = id_retry_dis.clone();
+                                        let isv_retry = id_save_retry.clone();
+
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(action_button(
+                                                "inspector-outbox-retry-btn",
+                                                move || {
+                                                    if is_unknown() {
+                                                        SharedString::from("重试发送（可能已发出）")
+                                                    } else {
+                                                        SharedString::from("重试发送")
+                                                    }
+                                                },
+                                                !is_unknown(),
+                                                move || {
+                                                    !store.read(|app| app.can_retry_outbox(&ird))
+                                                },
+                                                move || store.retry_outbox(ir.clone()),
+                                            ))
+                                            .child(when(
+                                                move || has_unsaved.get(),
+                                                move || {
+                                                    let isv_inner = isv_retry.clone();
+                                                    action_button(
+                                                        "inspector-outbox-save-btn",
+                                                        "保存手改",
+                                                        false,
+                                                        || false,
+                                                        move || {
+                                                            store.save_outbox_edit(
+                                                                isv_inner.clone(),
+                                                            )
+                                                        },
+                                                    )
+                                                },
+                                            ))
+                                    }))
+                                    .child(when(
+                                        move || {
+                                            ob_memo.with(|opt| {
+                                                opt.as_ref().is_some_and(|o| {
+                                                    matches!(
+                                                        o.status,
+                                                        OutboxStatus::Sent | OutboxStatus::Rejected
+                                                    )
+                                                })
+                                            })
+                                        },
+                                        move || {
+                                            text(move || {
+                                                ob_memo.with(|opt| match opt {
+                                                    Some(o) if o.status == OutboxStatus::Sent => {
+                                                        SharedString::from(
+                                                            "已锁定哈希发出，审计记录已回写发起线程",
+                                                        )
+                                                    }
+                                                    _ => SharedString::from("已退回，不会发出"),
+                                                })
+                                            })
+                                            .text_xs()
+                                            .text_color(ui::muted_fg)
+                                        },
+                                    )),
+                            ),
+                    )
+            },
+        ))
+}
+
+// ---------------------------------------------------------------- Mode 3: Thread artifacts (HTML / Diff / Progress)
+
+fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
+    let remembered_html_path = signal::<Option<String>>(None);
+    let active_tab = computed(move || {
+        store.read(|app| match &app.inspector {
+            Some(InspectorState::ThreadArtifact(tab)) => Some(tab.clone()),
+            _ => None,
+        })
+    });
+    effect(move || {
+        if let Some(ThreadArtifactTab::HtmlPreview { path, .. }) = active_tab.get() {
+            remembered_html_path.set(Some(path));
+        }
+    });
+    let has_html_tab = computed(move || {
+        remembered_html_path.with(Option::is_some)
+            || store.read(|app| app.last_opened_html.is_some())
+    });
+    let files = computed(move || store.read(|app| app.active_lane_diffs()));
+
+    view()
+        .flex_1()
+        .min_h(px(0.0))
+        // Sub-tab switcher
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .px_4()
+                .py_2()
+                .border_b_1()
+                .border_color(ui::border_color)
+                .child(when(
+                    move || has_html_tab.get(),
+                    move || {
+                        tab_button(
+                            "inspector-tab-html",
+                            "HTML 预览",
+                            move || {
+                                matches!(
+                                    active_tab.get(),
+                                    Some(ThreadArtifactTab::HtmlPreview { .. })
+                                )
+                            },
+                            move || {
+                                let path = remembered_html_path.get_untracked().or_else(|| {
+                                    store.read_untracked(|app| app.last_opened_html.clone())
+                                });
+                                if let Some(path) = path {
+                                    store.open_html_artifact_inspector(path);
+                                }
+                            },
+                        )
+                    },
+                ))
+                .child(tab_button(
+                    "inspector-tab-diff",
+                    "Diff",
+                    move || matches!(active_tab.get(), Some(ThreadArtifactTab::Diff)),
+                    move || store.open_diff_inspector(None),
+                ))
+                .child(tab_button(
+                    "inspector-tab-progress",
+                    "进度",
+                    move || matches!(active_tab.get(), Some(ThreadArtifactTab::Progress)),
+                    move || store.open_progress_inspector(),
+                )),
+        )
+        // HTML Preview tab
+        .child(when(
+            move || {
+                matches!(
+                    active_tab.get(),
+                    Some(ThreadArtifactTab::HtmlPreview { .. })
+                )
+            },
+            move || {
+                let html_path = computed(move || {
+                    active_tab.with(|t| match t {
+                        Some(ThreadArtifactTab::HtmlPreview { path, .. }) => path.clone(),
+                        _ => String::new(),
+                    })
+                });
+                let html_content = computed(move || {
+                    active_tab.with(|t| match t {
+                        Some(ThreadArtifactTab::HtmlPreview { html, .. }) => html.clone(),
+                        _ => None,
+                    })
+                });
+                let html_error = computed(move || {
+                    active_tab.with(|t| match t {
+                        Some(ThreadArtifactTab::HtmlPreview { error, .. }) => error.clone(),
+                        _ => None,
+                    })
+                });
+
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .p_4()
+                    .gap_3()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                text(move || SharedString::from(html_path.get()))
+                                    .test_id("inspector-html-path")
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_xs()
+                                    .number_of_lines(1)
+                                    .text_color(ui::muted_fg),
+                            )
+                            .child(action_button(
+                                "inspector-html-browser-btn",
+                                "系统浏览器打开",
+                                false,
+                                move || html_path.with(String::is_empty),
+                                move || store.open_html_in_browser(html_path.get_untracked()),
+                            )),
+                    )
+                    .child(when(
+                        move || html_content.with(Option::is_some),
+                        move || {
+                            sandboxed_html_webview(move || html_content.get().unwrap_or_default())
+                        },
+                    ))
+                    .child(when(
+                        move || html_content.with(Option::is_none),
+                        move || {
+                            view()
+                                .p_4()
+                                .gap_2()
+                                .rounded(ui::radius)
+                                .border_1()
+                                .border_color(ui::border_color)
+                                .bg(ui::card_bg)
+                                .child(
+                                    text("无法在活页内直接预览此 HTML 文件")
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ui::fg),
+                                )
+                                .child(
+                                    text(move || {
+                                        SharedString::from(html_error.get().unwrap_or_else(|| {
+                                            "文件不可读或超出预览限制".to_owned()
+                                        }))
+                                    })
+                                    .test_id("inspector-html-error")
+                                    .text_xs()
+                                    .text_color(ui::muted_fg),
+                                )
+                        },
+                    ))
+            },
+        ))
+        // Diff tab
+        .child(when(
+            move || matches!(active_tab.get(), Some(ThreadArtifactTab::Diff)),
+            move || {
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .p_4()
+                    .gap_2p5()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text("变更 Diff")
+                                    .test_id("diff-inspector-title")
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ui::fg),
+                            )
+                            .child(action_button(
+                                "toggle-diff-mode-btn",
+                                move || match store.read(|app| app.diff_mode) {
+                                    DiffViewMode::Split => "Split",
+                                    DiffViewMode::Unified => "Unified",
+                                },
+                                false,
+                                || false,
+                                move || store.toggle_diff_mode(),
+                            )),
+                    )
+                    .child(view().flex_row().flex_wrap().gap_1p5().child(each(
+                        files,
+                        |f: &ParsedFileDiff| f.path.clone(),
+                        move |f_sig, idx| {
+                            let path = f_sig.get_untracked().path;
+                            let path_press = path.clone();
+                            let btn_id = format!("diff-file-{}", idx.get_untracked());
+                            chip_button(
+                                &btn_id,
+                                move || {
+                                    f_sig.with(|f| {
+                                        SharedString::from(format!(
+                                            "{} (+{} -{})",
+                                            f.path, f.added, f.removed
+                                        ))
+                                    })
+                                },
+                                || false,
+                                move || store.select_diff_file(path_press.clone()),
+                            )
+                        },
+                    )))
+                    .child(when(
+                        move || store.read(|app| app.selected_parsed_diff().is_none()),
+                        || empty_state("当前线程暂无代码变更"),
+                    ))
+                    .child(when(
+                        move || store.read(|app| app.selected_parsed_diff().is_some()),
+                        move || {
+                            code_diff_view(
+                                move || {
+                                    store.read(|app| {
+                                        app.selected_parsed_diff()
+                                            .map(|d| SharedString::from(d.old_text))
+                                            .unwrap_or_default()
+                                    })
+                                },
+                                move || {
+                                    store.read(|app| {
+                                        app.selected_parsed_diff()
+                                            .map(|d| SharedString::from(d.new_text))
+                                            .unwrap_or_default()
+                                    })
+                                },
+                                move || {
+                                    store.read(|app| {
+                                        app.selected_parsed_diff()
+                                            .map(|d| SharedString::from(d.language))
+                                    })
+                                },
+                                move || store.read(|app| app.diff_mode),
+                            )
+                        },
+                    ))
+            },
+        ))
+        // Progress tab
+        .child(when(
+            move || matches!(active_tab.get(), Some(ThreadArtifactTab::Progress)),
+            move || {
+                scroll().flex_1().child(
+                    view()
+                        .p_4()
+                        .gap_3()
+                        .child(section_label("进度记录（12 §4.7）"))
+                        .child(
+                            view()
+                                .p_4()
+                                .rounded(ui::radius)
+                                .border_1()
+                                .border_color(ui::border_color)
+                                .bg(ui::card_bg)
+                                .child(
+                                    text(move || {
+                                        store.read(|app| {
+                                            let Some(p) = app
+                                                .session
+                                                .store
+                                                .progress_by_lane
+                                                .get(&app.active_lane)
+                                            else {
+                                                return SharedString::from("当前线程暂无进度记录");
+                                            };
+                                            SharedString::from(format!(
+                                                "目标：{}\n已完成：{}\n下一步：{}\n约束：{}",
+                                                p.goal, p.done, p.next, p.constraints
+                                            ))
+                                        })
+                                    })
+                                    .test_id("progress-summary")
+                                    .text_sm()
+                                    .text_color(ui::fg),
+                                ),
+                        ),
+                )
+            },
+        ))
+}
+
+// ---------------------------------------------------------------- Root Inspector Panel
+
+/// Renders the right-hand contextual `活页` pane when `app.inspector.is_some()`.
+pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
+    let width_preset = computed(move || store.read(|app| app.inspector_width));
+    let outbox_slot = computed(move || {
+        store.read(|app| match &app.inspector {
+            Some(InspectorState::Outbox(id)) => vec![id.clone()],
+            _ => Vec::new(),
+        })
+    });
+    let approval_slot = computed(move || {
+        store.read(|app| match &app.inspector {
+            Some(InspectorState::Approval(id)) => vec![id.clone()],
+            _ => Vec::new(),
+        })
+    });
+    let is_artifact = computed(move || {
+        store.read(|app| matches!(app.inspector, Some(InspectorState::ThreadArtifact(_))))
+    });
+
+    view()
+        .test_id("right-inspector")
+        .w(move || match width_preset.get() {
+            InspectorWidth::Half => px(460.0),
+            InspectorWidth::TwoThirds => px(640.0),
+        })
+        .min_w(px(360.0))
+        .border_l_1()
+        .border_color(ui::border_color)
+        .bg(ui::surface_bg)
+        // Shared inspector header (`title` + `½` / `⅔` + `×`)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_4()
+                .py_2p5()
+                .border_b_1()
+                .border_color(ui::border_color)
+                .child(
+                    text(move || {
+                        store.read(|app| match &app.inspector {
+                            Some(InspectorState::Outbox(_)) => SharedString::from("发件箱核对"),
+                            Some(InspectorState::Approval(_)) => SharedString::from("待你定夺"),
+                            Some(InspectorState::ThreadArtifact(
+                                ThreadArtifactTab::HtmlPreview { .. },
+                            )) => SharedString::from("HTML 产物预览"),
+                            Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Diff)) => {
+                                SharedString::from("活页 · Diff")
+                            }
+                            Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress)) => {
+                                SharedString::from("活页 · 进度")
+                            }
+                            None => SharedString::from("活页"),
+                        })
+                    })
+                    .test_id("inspector-title")
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ui::fg),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(quiet_button(
+                            "inspector-width-half",
+                            "½",
+                            move || width_preset.get() == InspectorWidth::Half,
+                            || false,
+                            move || store.set_inspector_width(InspectorWidth::Half),
+                        ))
+                        .child(quiet_button(
+                            "inspector-width-wide",
+                            "⅔",
+                            move || width_preset.get() == InspectorWidth::TwoThirds,
+                            || false,
+                            move || store.set_inspector_width(InspectorWidth::TwoThirds),
+                        ))
+                        .child(quiet_button(
+                            "inspector-close-btn",
+                            "×",
+                            || false,
+                            || false,
+                            move || store.close_inspector(),
+                        )),
+                ),
+        )
+        // Mode 1: Outbox (keyed by OutboxId so switching items remounts cleanly)
+        .child(each(
+            outbox_slot,
+            |id: &OutboxId| id.0.clone(),
+            move |id_sig, _| outbox_inspector_body(store, id_sig.get_untracked()),
+        ))
+        // Mode 2: Approval (keyed by ApprovalId)
+        .child(each(
+            approval_slot,
+            |id: &ApprovalId| id.0.clone(),
+            move |id_sig, _| {
+                scroll().flex_1().child(
+                    view()
+                        .p_4()
+                        .child(approval_detail_card(store, id_sig.get_untracked())),
+                )
+            },
+        ))
+        // Mode 3: ThreadArtifact (HTML / Diff / Progress)
+        .child(when(
+            move || is_artifact.get(),
+            move || thread_artifact_inspector_body(store),
+        ))
+}

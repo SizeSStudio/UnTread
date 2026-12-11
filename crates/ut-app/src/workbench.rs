@@ -1,48 +1,267 @@
-//! Root desktop workbench shell assembling the sidebar rail and routed workspace panel (12 §5.1).
+//! Root desktop workbench shell assembling the sidebar rail, routed center workspace, on-demand
+//! right-hand contextual `活页` (Inspector), `⌘K` command palette, and single-slot toast (12 §5.1, D26).
 
-use nsh_core::{element::desktop::current_window, prelude::*};
-use ut_client::app_state::{DesktopRoute, format_seat_badge};
+use nsh_core::{element::desktop::current_window, keymap::When, prelude::*};
+use ut_client::app_state::{DesktopRoute, PaletteItem, ToastTone, format_seat_badge};
 
 use crate::store::AppStore;
 use crate::ui::{
     self,
+    controls::{clickable_row, empty_state, ime_input_field, pill_badge, quiet_button, status_dot},
     dock::{PANEL_MAIN, PANEL_SIDEBAR, initial_workbench_layout, workspace_dock},
     probe::{attach_probe_hooks, note_first_layout},
     tray::install_tray,
 };
 use crate::views::{
-    main_chat::main_chat_view, pairing::pairing_view, project::project_workbench_view,
-    seat::seat_view, sidebar::sidebar_view, waiting::waiting_view,
+    inspector::inspector_panel, main_chat::main_chat_view, pairing::pairing_view,
+    project::project_workbench_view, seat::seat_view, sidebar::sidebar_view, today::today_view,
+    waiting::waiting_view,
 };
+
+fn sanitize_cmdk_id(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
 
 fn main_panel(store: AppStore) -> AnyElement {
     let route = computed(move || store.read(|app| app.route.clone()));
+    let inspector_open = computed(move || store.read(|app| app.inspector.is_some()));
 
     view()
         .flex_1()
+        .flex_row()
         .min_w(px(0.0))
         .bg(ui::surface_bg)
+        .child(
+            view()
+                .flex_1()
+                .min_w(px(0.0))
+                .bg(ui::surface_bg)
+                .child(when(
+                    move || matches!(route.get(), DesktopRoute::Today),
+                    move || today_view(store),
+                ))
+                .child(when(
+                    move || matches!(route.get(), DesktopRoute::MainChat),
+                    move || main_chat_view(store),
+                ))
+                .child(when(
+                    move || matches!(route.get(), DesktopRoute::Waiting),
+                    move || waiting_view(store),
+                ))
+                .child(when(
+                    move || matches!(route.get(), DesktopRoute::Seat),
+                    move || seat_view(store),
+                ))
+                .child(when(
+                    move || matches!(route.get(), DesktopRoute::Pairing),
+                    move || pairing_view(store),
+                ))
+                .child(when(
+                    move || matches!(route.get(), DesktopRoute::Project { .. }),
+                    move || project_workbench_view(store),
+                )),
+        )
         .child(when(
-            move || matches!(route.get(), DesktopRoute::MainChat),
-            move || main_chat_view(store),
-        ))
-        .child(when(
-            move || matches!(route.get(), DesktopRoute::Waiting),
-            move || waiting_view(store),
-        ))
-        .child(when(
-            move || matches!(route.get(), DesktopRoute::Seat),
-            move || seat_view(store),
-        ))
-        .child(when(
-            move || matches!(route.get(), DesktopRoute::Pairing),
-            move || pairing_view(store),
-        ))
-        .child(when(
-            move || matches!(route.get(), DesktopRoute::Project { .. }),
-            move || project_workbench_view(store),
+            move || inspector_open.get(),
+            move || inspector_panel(store),
         ))
         .into_element()
+}
+
+fn command_palette_overlay(store: AppStore) -> impl IntoElement {
+    let results = computed(move || store.read(|app| app.command_palette_results()));
+
+    view()
+        .test_id("cmdk-overlay")
+        .absolute()
+        .inset(px(0.0))
+        .z_index(40)
+        .bg(ui::backdrop_color)
+        .items_center()
+        .pt(px(88.0))
+        .px_4()
+        .child(
+            view()
+                .w_full()
+                .max_w(px(560.0))
+                .max_h(px(460.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(ui::border_color)
+                .bg(ui::surface_bg)
+                .overflow_hidden()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2p5()
+                        .border_b_1()
+                        .border_color(ui::border_color)
+                        .child(ime_input_field(
+                            "cmdk-input",
+                            "搜索项目、线程、待定夺或入口…",
+                            || false,
+                            move || store.read(|app| app.command_palette_query.clone()),
+                            move |v| store.set_command_palette_query(v.to_owned()),
+                            move |_| {
+                                if let Some(first) = results.with_untracked(|list| {
+                                    list.first().map(|item| item.target.clone())
+                                }) {
+                                    store.select_palette_item(first);
+                                }
+                            },
+                        ))
+                        .child(quiet_button(
+                            "cmdk-close-btn",
+                            "Esc",
+                            || false,
+                            || false,
+                            move || store.close_command_palette(),
+                        )),
+                )
+                .child(
+                    scroll().flex_1().child(
+                        view()
+                            .p_2()
+                            .gap_0p5()
+                            .child(when(
+                                move || results.with(Vec::is_empty),
+                                || empty_state("没有匹配结果"),
+                            ))
+                            .child(each(
+                                results,
+                                |item: &PaletteItem| item.id.clone(),
+                                move |item_sig, _| {
+                                    let item_init = item_sig.get_untracked();
+                                    let tid =
+                                        format!("cmdk-item-{}", sanitize_cmdk_id(&item_init.id));
+                                    let target = item_init.target;
+                                    let category = item_init.category;
+                                    clickable_row(
+                                        &tid,
+                                        || false,
+                                        move || store.select_palette_item(target.clone()),
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .px_2p5()
+                                            .py_2()
+                                            .gap_3()
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(0.0))
+                                                    .gap_0p5()
+                                                    .child(
+                                                        text(move || {
+                                                            item_sig.with(|i| {
+                                                                SharedString::from(i.title.clone())
+                                                            })
+                                                        })
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .number_of_lines(1)
+                                                        .text_color(ui::fg),
+                                                    )
+                                                    .child(
+                                                        text(move || {
+                                                            item_sig.with(|i| {
+                                                                SharedString::from(
+                                                                    i.subtitle.clone(),
+                                                                )
+                                                            })
+                                                        })
+                                                        .text_xs()
+                                                        .number_of_lines(1)
+                                                        .text_color(ui::muted_fg),
+                                                    ),
+                                            )
+                                            .child(pill_badge(category, false)),
+                                    )
+                                },
+                            )),
+                    ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .px_3()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(ui::border_color)
+                        .bg(ui::card_bg)
+                        .child(
+                            text("Enter 直达首项 · Esc 关闭")
+                                .text_xs()
+                                .text_color(ui::muted_fg),
+                        )
+                        .child(text("UnTread").text_xs().text_color(ui::muted_fg)),
+                ),
+        )
+}
+
+fn toast_overlay(store: AppStore) -> impl IntoElement {
+    view()
+        .test_id("toast-banner")
+        .absolute()
+        .bottom(px(16.0))
+        .right(px(16.0))
+        .z_index(50)
+        .max_w(px(420.0))
+        .flex_row()
+        .items_center()
+        .gap_2p5()
+        .px_3()
+        .py_2()
+        .rounded(ui::radius)
+        .border_1()
+        .border_color(ui::border_color)
+        .bg(ui::card_bg)
+        .child(status_dot(move || {
+            store.read(|app| match app.toast.as_ref().map(|t| t.tone) {
+                Some(ToastTone::Positive) => ui::status_online_color(),
+                Some(ToastTone::Pending) => ui::status_pending_color(),
+                Some(ToastTone::Danger) => ui::status_danger_color(),
+                _ => ui::muted_fg(),
+            })
+        }))
+        .child(
+            text(move || {
+                store.read(|app| {
+                    SharedString::from(
+                        app.toast
+                            .as_ref()
+                            .map(|t| t.text.clone())
+                            .unwrap_or_default(),
+                    )
+                })
+            })
+            .test_id("toast-text")
+            .flex_1()
+            .min_w(px(0.0))
+            .text_xs()
+            .text_color(ui::fg),
+        )
+        .child(quiet_button(
+            "toast-dismiss-btn",
+            "×",
+            || false,
+            || false,
+            move || store.dismiss_toast(),
+        ))
 }
 
 /// How often the UI drains the hub link.
@@ -57,10 +276,43 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
     // runs until the workbench (its owner) goes away.
     set_interval(EVENT_PUMP_PERIOD, move || store.poll_events());
 
+    // Global workbench keyboard shortcuts (`⌘K` / `Ctrl+K` command palette, `Esc` dismiss).
+    on_key_with(
+        "mod+k",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| store.toggle_command_palette(),
+    );
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| {
+            let (cmdk_open, pop_open, insp_open) = store.read_untracked(|app| {
+                (
+                    app.command_palette_open,
+                    app.running_popover_open,
+                    app.inspector.is_some(),
+                )
+            });
+            if cmdk_open {
+                store.close_command_palette();
+            } else if pop_open {
+                store.toggle_running_popover();
+            } else if insp_open {
+                store.close_inspector();
+            }
+        },
+    );
+
     install_tray(
         move || store.read(|app| app.waiting_count()),
         move || store.read(|app| format_seat_badge(app.session.store.seat.as_ref())),
-        move || store.open_waiting(),
+        move || store.open_today(),
         move || store.open_main_chat(),
     );
     let hotkey_win = current_window();
@@ -75,6 +327,7 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
     attach_probe_hooks();
 
     view()
+        .relative()
         .flex_1()
         .bg(ui::surface_bg)
         .text_color(ui::fg)
@@ -86,5 +339,13 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
                 PANEL_MAIN => main_panel(store),
                 _ => view().flex_1().into_element(),
             },
+        ))
+        .child(when(
+            move || store.read(|app| app.command_palette_open),
+            move || command_palette_overlay(store),
+        ))
+        .child(when(
+            move || store.read(|app| app.toast.is_some()),
+            move || toast_overlay(store),
         ))
 }

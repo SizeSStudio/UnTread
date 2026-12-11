@@ -1,10 +1,12 @@
-//! Rich thread workspace: parallel multi-thread strip, live streaming Markdown, collapsible
-//! tool calls, unified/split Diff inspector, progress drawer, agent switcher, and OS-browser HTML opener.
+//! Quiet editorial thread workspace: parallel multi-thread strip, live streaming Markdown,
+//! collapsible tool traces opening Diff in the right-hand `活页`, D26 native `<WebView>` HTML
+//! preview with OS-browser fallback, agent switcher, stop/resume, and composer (12 §5.1, D26).
 
 use nsh_core::prelude::*;
-use ut_client::app_state::{FailedUnsentMessage, format_thread_status};
-use ut_client::diff_parser::{ParsedFileDiff, extract_html_paths};
-use ut_client::workbench::DiffViewMode;
+use ut_client::app_state::{
+    FailedUnsentMessage, InspectorState, ThreadArtifactTab, format_thread_status,
+};
+use ut_client::diff_parser::extract_html_paths;
 use ut_protocol::api::types::LaneId;
 use ut_protocol::api::views::{ItemKind, ItemStatus, ThreadStatus, TimelineItem};
 
@@ -12,8 +14,7 @@ use crate::store::AppStore;
 use crate::ui::{
     self,
     composer::{ComposerCallbacks, chat_composer},
-    controls::{action_button, empty_state, pill_badge, section_label},
-    diff::code_diff_view,
+    controls::{action_button, empty_state, pill_badge, quiet_button, section_label, status_dot},
     markdown::streaming_markdown_view,
 };
 use crate::views::waiting::thread_inline_waiting_strip;
@@ -63,25 +64,28 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
                             SharedString::from(summary.to_owned())
                         })
                     })
-                    .text_sm()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_xs()
+                    .number_of_lines(1)
                     .text_color(ui::fg),
                 )
                 .child(
                     view()
                         .flex_row()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
                         .child(pill_badge(stat_badge, false))
-                        .child(action_button(
+                        .child(quiet_button(
                             &toggle_test_id,
                             move || {
                                 if is_expanded.get() {
-                                    "收起"
+                                    SharedString::from("收起")
                                 } else {
-                                    "详情"
+                                    SharedString::from("详情")
                                 }
                             },
-                            false,
+                            move || is_expanded.get(),
                             || false,
                             move || store.toggle_tool_expanded(id_for_toggle.clone()),
                         )),
@@ -153,10 +157,10 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
                             let target = first_file.clone();
                             action_button(
                                 &diff_btn_id,
-                                "在右侧打开 Diff",
+                                "在右侧活页看 Diff",
                                 true,
                                 || false,
-                                move || store.open_diff_for_file(target.clone()),
+                                move || store.open_diff_inspector(target.clone()),
                             )
                         },
                     ))
@@ -164,6 +168,8 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
         ))
 }
 
+/// D26 HTML artifact action bar: clicking the primary artifact button previews the standalone
+/// HTML inside the right-hand `活页` sandboxed `<WebView>`, with a companion "外部浏览器" button.
 fn html_artifacts_bar(store: AppStore, item: ReadSignal<TimelineItem>) -> impl IntoElement {
     let html_paths = computed(move || {
         item.with(|i| {
@@ -182,26 +188,42 @@ fn html_artifacts_bar(store: AppStore, item: ReadSignal<TimelineItem>) -> impl I
                 |p: &String| p.clone(),
                 move |path_sig, idx| {
                     let path_val = path_sig.get_untracked();
-                    let btn_id = format!("open-html-btn-{}", idx.get_untracked());
-                    action_button(
-                        &btn_id,
-                        format!("用浏览器打开 {path_val}"),
-                        false,
-                        || false,
-                        move || store.open_html_in_browser(path_val.clone()),
-                    )
+                    let path_preview = path_val.clone();
+                    let path_browser = path_val.clone();
+                    let idx_num = idx.get_untracked();
+                    let preview_btn_id = format!("open-html-btn-{idx_num}");
+                    let browser_btn_id = format!("open-html-browser-btn-{idx_num}");
+
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(action_button(
+                            &preview_btn_id,
+                            format!("在活页预览 {path_val}"),
+                            false,
+                            || false,
+                            move || store.open_html_artifact_inspector(path_preview.clone()),
+                        ))
+                        .child(quiet_button(
+                            &browser_btn_id,
+                            "外部浏览器",
+                            || false,
+                            || false,
+                            move || store.open_html_in_browser(path_browser.clone()),
+                        ))
                 },
             ))
         },
     )
 }
 
-/// Renders one timeline item (user input, assistant reply, live tool call, thought, plan, notice).
+/// Renders one timeline item in Direction A v8 quiet editorial styling.
 pub(crate) fn timeline_item_card(
     store: AppStore,
     item: ReadSignal<TimelineItem>,
 ) -> impl IntoElement {
-    let is_user = move || item.with(|i| i.kind == ItemKind::User);
+    let kind = item.get_untracked().kind;
     let is_streaming = move || item.with(|i| i.status == ItemStatus::Streaming);
     let has_tool = move || item.with(|i| i.tool.is_some());
 
@@ -229,31 +251,92 @@ pub(crate) fn timeline_item_card(
         })
     };
 
+    if kind == ItemKind::User {
+        return view()
+            .w_full()
+            .items_end()
+            .child(
+                view()
+                    .max_w(px(620.0))
+                    .px_4()
+                    .py_2p5()
+                    .gap_1p5()
+                    .rounded(px(10.0))
+                    .bg(ui::muted_bg)
+                    .child(when(
+                        move || item.with(|i| i.text.as_ref().is_some_and(|t| !t.is_empty())),
+                        move || {
+                            text(move || {
+                                item.with(|i| {
+                                    SharedString::from(i.text.clone().unwrap_or_default())
+                                })
+                            })
+                            .text_sm()
+                            .line_height(px(22.0))
+                            .text_color(ui::fg)
+                        },
+                    ))
+                    .child(when(
+                        move || item.with(|i| !i.attachments.is_empty()),
+                        move || {
+                            pill_badge(
+                                move || {
+                                    item.with(|i| {
+                                        SharedString::from(format!(
+                                            "附件 {} 个",
+                                            i.attachments.len()
+                                        ))
+                                    })
+                                },
+                                false,
+                            )
+                        },
+                    )),
+            )
+            .into_element();
+    }
+
+    if kind == ItemKind::Tool {
+        return view()
+            .py_2()
+            .px_3()
+            .gap_1p5()
+            .rounded(ui::radius)
+            .border_1()
+            .border_color(ui::border_color)
+            .bg(ui::card_bg)
+            .child(
+                text(header_label)
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ui::muted_fg),
+            )
+            .child(when(has_tool, move || tool_call_section(store, item)))
+            .into_element();
+    }
+
     view()
-        .p_4()
+        .py_2()
         .gap_2()
-        .rounded(ui::radius)
-        .border_1()
-        .border_color(ui::border_color)
-        .bg(move || {
-            if is_user() {
-                ui::card_bg()
-            } else {
-                ui::surface_bg()
-            }
-        })
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .justify_between()
+                .gap_2()
                 .child(
                     text(header_label)
-                        .text_sm()
+                        .text_xs()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(ui::muted_fg),
                 )
-                .child(when(is_streaming, || pill_badge("输出中", true))),
+                .child(when(is_streaming, || {
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(status_dot(ui::status_online_color))
+                        .child(text("输出中").text_xs().text_color(ui::status_online_color))
+                })),
         )
         .child(when(has_tool, move || tool_call_section(store, item)))
         .child(when(
@@ -279,6 +362,7 @@ pub(crate) fn timeline_item_card(
             },
         ))
         .child(html_artifacts_bar(store, item))
+        .into_element()
 }
 
 /// Parallel multi-thread strip allowing instant switching across concurrent threads.
@@ -292,9 +376,9 @@ fn open_threads_strip(store: AppStore) -> impl IntoElement {
                 .flex_row()
                 .items_center()
                 .flex_wrap()
-                .gap_2()
+                .gap_1p5()
                 .px_4()
-                .py_2()
+                .py_1p5()
                 .border_b_1()
                 .border_color(ui::border_color)
                 .bg(ui::card_bg)
@@ -318,7 +402,7 @@ fn open_threads_strip(store: AppStore) -> impl IntoElement {
                             .items_center()
                             .gap_1()
                             .px_2()
-                            .py_1()
+                            .py_0p5()
                             .rounded(ui::radius)
                             .border_1()
                             .border_color(ui::border_color)
@@ -363,127 +447,6 @@ fn open_threads_strip(store: AppStore) -> impl IntoElement {
     )
 }
 
-fn progress_drawer(store: AppStore) -> impl IntoElement {
-    when(
-        move || store.read(|app| app.show_progress),
-        move || {
-            view()
-                .px_4()
-                .py_3()
-                .gap_1()
-                .border_b_1()
-                .border_color(ui::border_color)
-                .bg(ui::card_bg)
-                .child(section_label("进度记录（12 §4.7）"))
-                .child(
-                    text(move || {
-                        store.read(|app| {
-                            let Some(p) = app.session.store.progress_by_lane.get(&app.active_lane)
-                            else {
-                                return SharedString::from("当前线程暂无进度记录");
-                            };
-                            SharedString::from(format!(
-                                "目标：{} · 已完成：{} · 下一步：{} · 约束：{}",
-                                p.goal, p.done, p.next, p.constraints
-                            ))
-                        })
-                    })
-                    .test_id("progress-summary")
-                    .text_sm()
-                    .text_color(ui::fg),
-                )
-        },
-    )
-}
-
-fn diff_inspector_panel(store: AppStore) -> impl IntoElement {
-    let files = computed(move || store.read(|app| app.active_lane_diffs()));
-
-    view()
-        .w(px(460.0))
-        .min_w(px(320.0))
-        .border_l_1()
-        .border_color(ui::border_color)
-        .bg(ui::surface_bg)
-        .p_3()
-        .gap_2()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    text("变更 Diff")
-                        .test_id("diff-inspector-title")
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(ui::fg),
-                )
-                .child(action_button(
-                    "toggle-diff-mode-btn",
-                    move || match store.read(|app| app.diff_mode) {
-                        DiffViewMode::Split => "Split",
-                        DiffViewMode::Unified => "Unified",
-                    },
-                    false,
-                    || false,
-                    move || store.toggle_diff_mode(),
-                )),
-        )
-        .child(view().flex_row().flex_wrap().gap_1().child(each(
-            files,
-            |f: &ParsedFileDiff| f.path.clone(),
-            move |f_sig, idx| {
-                let path = f_sig.get_untracked().path;
-                let path_press = path.clone();
-                let btn_id = format!("diff-file-{}", idx.get_untracked());
-                action_button(
-                    &btn_id,
-                    move || {
-                        f_sig.with(|f| {
-                            SharedString::from(format!("{} (+{} -{})", f.path, f.added, f.removed))
-                        })
-                    },
-                    false,
-                    || false,
-                    move || store.select_diff_file(path_press.clone()),
-                )
-            },
-        )))
-        .child(when(
-            move || store.read(|app| app.selected_parsed_diff().is_none()),
-            || empty_state("当前线程暂无代码变更"),
-        ))
-        .child(when(
-            move || store.read(|app| app.selected_parsed_diff().is_some()),
-            move || {
-                code_diff_view(
-                    move || {
-                        store.read(|app| {
-                            app.selected_parsed_diff()
-                                .map(|d| SharedString::from(d.old_text))
-                                .unwrap_or_default()
-                        })
-                    },
-                    move || {
-                        store.read(|app| {
-                            app.selected_parsed_diff()
-                                .map(|d| SharedString::from(d.new_text))
-                                .unwrap_or_default()
-                        })
-                    },
-                    move || {
-                        store.read(|app| {
-                            app.selected_parsed_diff()
-                                .map(|d| SharedString::from(d.language))
-                        })
-                    },
-                    move || store.read(|app| app.diff_mode),
-                )
-            },
-        ))
-}
-
 fn failed_unsent_card(store: AppStore, entry: ReadSignal<FailedUnsentMessage>) -> impl IntoElement {
     let entry_val = entry.get_untracked();
     let entry_id = entry_val.id;
@@ -493,12 +456,12 @@ fn failed_unsent_card(store: AppStore, entry: ReadSignal<FailedUnsentMessage>) -
     let discard_id = format!("unsent-discard-{entry_id}");
 
     view()
-        .p_4()
+        .p_3()
         .gap_2()
         .rounded(ui::radius)
         .border_1()
-        .border_color(ui::border_color)
-        .bg(ui::card_bg)
+        .border_color(ui::status_danger_color)
+        .bg(ui::status_danger_soft)
         .child(
             view()
                 .flex_row()
@@ -509,7 +472,7 @@ fn failed_unsent_card(store: AppStore, entry: ReadSignal<FailedUnsentMessage>) -
                     view()
                         .flex_row()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
                         .child(action_button(
                             &retry_id,
                             "重发",
@@ -529,13 +492,13 @@ fn failed_unsent_card(store: AppStore, entry: ReadSignal<FailedUnsentMessage>) -
         .child(
             text(move || entry.with(|e| SharedString::from(format!("失败原因：{}", e.error))))
                 .text_xs()
-                .text_color(ui::muted_fg),
+                .text_color(ui::status_danger_color),
         )
         .child(when(
             move || entry.with(|e| !e.text.is_empty()),
             move || {
                 text(move || entry.with(|e| SharedString::from(e.text.clone())))
-                    .text_base()
+                    .text_sm()
                     .text_color(ui::fg)
             },
         ))
@@ -560,7 +523,7 @@ fn failed_unsent_card(store: AppStore, entry: ReadSignal<FailedUnsentMessage>) -
         ))
 }
 
-/// Shared timeline + composer area rendered for both global `主对话` and project threads.
+/// Shared centered editorial timeline + composer area rendered for both `主对话` and project threads.
 pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
     let items = computed(move || {
         store.read(|app| app.session.store.items_for_lane(&app.active_lane).to_vec())
@@ -608,7 +571,7 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
             move || {
                 view()
                     .px_4()
-                    .py_2()
+                    .py_1p5()
                     .bg(ui::card_bg)
                     .border_b_1()
                     .border_color(ui::border_color)
@@ -626,26 +589,29 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
         ))
         .child(
             scroll().flex_1().child(
-                view()
-                    .p_4()
-                    .gap_3()
-                    .child(when(
-                        move || {
-                            items.with(|list| list.is_empty())
-                                && unsent_items.with(|list| list.is_empty())
-                        },
-                        || empty_state("暂无消息，直接发一句开始"),
-                    ))
-                    .child(each(
-                        items,
-                        |it: &TimelineItem| it.id.0.clone(),
-                        move |it, _| timeline_item_card(store, it),
-                    ))
-                    .child(each(
-                        unsent_items,
-                        |e: &FailedUnsentMessage| e.id.to_string(),
-                        move |entry, _| failed_unsent_card(store, entry),
-                    )),
+                view().w_full().items_center().px_5().py_5().child(
+                    view()
+                        .w_full()
+                        .max_w(px(800.0))
+                        .gap_4()
+                        .child(when(
+                            move || {
+                                items.with(|list| list.is_empty())
+                                    && unsent_items.with(|list| list.is_empty())
+                            },
+                            || empty_state("暂无消息，直接发一句开始"),
+                        ))
+                        .child(each(
+                            items,
+                            |it: &TimelineItem| it.id.0.clone(),
+                            move |it, _| timeline_item_card(store, it),
+                        ))
+                        .child(each(
+                            unsent_items,
+                            |e: &FailedUnsentMessage| e.id.to_string(),
+                            move |entry, _| failed_unsent_card(store, entry),
+                        )),
+                ),
             ),
         )
         .child(when(
@@ -654,7 +620,7 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                 view()
                     .px_4()
                     .py_2()
-                    .bg(ui::card_bg)
+                    .bg(ui::status_danger_soft)
                     .border_t_1()
                     .border_color(ui::border_color)
                     .child(
@@ -662,7 +628,7 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                             store.read(|app| {
                                 if app.is_unpaired() {
                                     SharedString::from(
-                                        "本机已解除配对：输入与发送已禁用，请前往「配对 · 连接」重新配对",
+                                        "本机已解除配对：输入与发送已禁用，请前往「配对」重新配对",
                                     )
                                 } else {
                                     SharedString::from(
@@ -672,9 +638,9 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                             })
                         })
                         .test_id("seat-blocked-banner")
-                        .text_sm()
+                        .text_xs()
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(ui::fg),
+                        .text_color(ui::status_danger_color),
                     )
             },
         ))
@@ -688,9 +654,25 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
         ))
 }
 
-/// Complete project thread workspace: parallel thread strip, toolbar, progress drawer, timeline, and Diff inspector.
+/// Complete project thread workspace: parallel thread strip, quiet toolbar (routing Diff & Progress
+/// into the unified right-hand `活页`), inline pending strip, and centered conversation stream.
 pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
-    let show_diff = computed(move || store.read(|app| app.show_diff));
+    let diff_open = computed(move || {
+        store.read(|app| {
+            matches!(
+                app.inspector,
+                Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Diff))
+            )
+        })
+    });
+    let progress_open = computed(move || {
+        store.read(|app| {
+            matches!(
+                app.inspector,
+                Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress))
+            )
+        })
+    });
     let is_running = computed(move || {
         store.read(|app| {
             app.active_thread()
@@ -728,7 +710,7 @@ pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
                                 })
                             })
                             .test_id("active-thread-title")
-                            .text_base()
+                            .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ui::fg),
                         )
@@ -787,25 +769,31 @@ pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .flex_wrap()
-                        .gap_2()
-                        .child(action_button(
+                        .gap_1p5()
+                        .child(quiet_button(
                             "agent-opt-default",
                             "默认",
-                            false,
+                            || false,
                             move || store.read(|app| app.is_unpaired()),
                             move || store.set_active_thread_agent(None),
                         ))
-                        .child(action_button(
+                        .child(quiet_button(
                             "agent-opt-claude",
                             "切 Claude",
-                            false,
+                            || false,
                             move || store.read(|app| app.is_unpaired()),
                             move || store.set_active_thread_agent(Some("claude-agent-acp")),
                         ))
-                        .child(action_button(
+                        .child(quiet_button(
                             "run-toggle-btn",
-                            move || if is_running.get() { "停止" } else { "继续" },
-                            false,
+                            move || {
+                                if is_running.get() {
+                                    SharedString::from("停止")
+                                } else {
+                                    SharedString::from("继续")
+                                }
+                            },
+                            move || is_running.get(),
                             move || store.read(|app| app.is_unpaired()),
                             move || {
                                 if is_running.get() {
@@ -815,33 +803,33 @@ pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
                                 }
                             },
                         ))
-                        .child(action_button(
+                        .child(quiet_button(
                             "toggle-progress-btn",
                             "进度",
-                            false,
+                            move || progress_open.get(),
                             || false,
                             move || store.toggle_progress(),
                         ))
-                        .child(action_button(
+                        .child(quiet_button(
                             "toggle-diff-panel-btn",
                             move || {
-                                if show_diff.get() {
-                                    "收起 Diff"
+                                if diff_open.get() {
+                                    SharedString::from("收起 Diff")
                                 } else {
-                                    "Diff"
+                                    SharedString::from("Diff")
                                 }
                             },
-                            false,
+                            move || diff_open.get(),
                             || false,
                             move || store.toggle_diff_panel(),
                         ))
                         .child(when(
                             move || store.read(|app| app.show_demo_controls),
                             move || {
-                                action_button(
+                                quiet_button(
                                     "stream-sim-btn",
                                     "流式探针",
-                                    false,
+                                    || false,
                                     || false,
                                     move || store.simulate_live_stream(),
                                 )
@@ -850,16 +838,5 @@ pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
                 ),
         )
         .child(thread_inline_waiting_strip(store))
-        .child(progress_drawer(store))
-        .child(
-            view()
-                .flex_1()
-                .flex_row()
-                .min_w(px(0.0))
-                .child(lane_conversation_view(store))
-                .child(when(
-                    move || show_diff.get(),
-                    move || diff_inspector_panel(store),
-                )),
-        )
+        .child(lane_conversation_view(store))
 }
