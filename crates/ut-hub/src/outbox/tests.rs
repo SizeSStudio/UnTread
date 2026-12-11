@@ -4356,3 +4356,294 @@ async fn a_deleted_pending_card_is_posted_again() {
         "not reposted once decided"
     );
 }
+
+#[tokio::test]
+async fn feishu_card_only_allowed_on_feishu_channels_and_enters_content_hash() {
+    use ut_protocol::api::views::{FeishuCardAction, FeishuCardField, FeishuCardSpec};
+
+    let r = rig().await;
+    let card = FeishuCardSpec {
+        header: "项目周报确认".into(),
+        tag: Some("里程碑".into()),
+        tone: Some("blue".into()),
+        fields: vec![FeishuCardField {
+            label: "完成度".into(),
+            value: "95%".into(),
+        }],
+        note: Some("请在周五前核对".into()),
+        actions: vec![FeishuCardAction {
+            label: "查看详情".into(),
+            primary: true,
+        }],
+    };
+    let card_meta = OutboxMeta {
+        feishu_card: Some(card.clone()),
+        ..OutboxMeta::default()
+    };
+
+    // Non-Feishu channels MUST reject `feishu_card` on enqueue.
+    for (channel, target) in [
+        (ChannelKind::Email, "ut@localhost"),
+        (ChannelKind::GithubComment, "example-org/repo#12"),
+        (ChannelKind::GitlabComment, "example-org/repo#34"),
+    ] {
+        let mut req = request(Identity::Owner, true, "非飞书带卡片必须拦截");
+        req.channel = channel;
+        req.target_ref = target.into();
+        req.meta = card_meta.clone();
+        let err = r.outbox.enqueue(req).await.unwrap_err();
+        assert!(
+            matches!(err, OutboxError::Invalid(ref m) if m.contains("feishu_card")),
+            "expected Invalid for {channel:?}, got {err:?}"
+        );
+    }
+
+    // MCP `EnqueueOutboxRequest::validate` also rejects `feishu_card` on non-Feishu channels.
+    let mcp_req = crate::mcp::outbox::EnqueueOutboxRequest {
+        project_id: None,
+        origin_lane: LaneId("console:main".into()),
+        origin_run: RunId("r_test".into()),
+        origin_kind: OriginKind::Owner,
+        origin_label: "owner@desktop".into(),
+        outbound_id: None,
+        channel: ChannelKind::Email,
+        target: crate::mcp::outbox::OutboxTarget::Ref("ut@localhost".into()),
+        identity: Identity::Owner,
+        confirm_required: true,
+        body: "测试邮件".into(),
+        meta: card_meta.clone(),
+        send_by: None,
+        idem_key: "mcp:card-email-test".into(),
+    };
+    assert!(matches!(
+        mcp_req.validate(),
+        Err(crate::mcp::outbox::OutboxPortError::Invalid(m)) if m.contains("feishu_card")
+    ));
+
+    // Internal ID inside `feishu_card` is rejected on enqueue.
+    let mut bad_card = card.clone();
+    bad_card.note = Some("请联系 ou_fake_alex".into());
+    let mut bad_req = request(Identity::Owner, true, "正文干净但卡片带内部 ID");
+    bad_req.meta = OutboxMeta {
+        feishu_card: Some(bad_card),
+        ..OutboxMeta::default()
+    };
+    assert!(matches!(
+        r.outbox.enqueue(bad_req).await,
+        Err(OutboxError::Invalid(_))
+    ));
+
+    // Feishu channels accept `feishu_card`, and `content_hash` covers the card metadata.
+    let mut req_plain = request(Identity::Owner, true, "同正文无卡片");
+    req_plain.meta = OutboxMeta::default();
+    let rec_plain = r.outbox.enqueue(req_plain).await.unwrap();
+
+    let mut req_card = request(Identity::Owner, true, "同正文无卡片");
+    req_card.meta = card_meta.clone();
+    let rec_card = r.outbox.enqueue(req_card).await.unwrap();
+
+    let mut modified_card = card;
+    modified_card.header = "项目周报确认（修订）".into();
+    let mut req_card2 = request(Identity::Owner, true, "同正文无卡片");
+    req_card2.meta = OutboxMeta {
+        feishu_card: Some(modified_card),
+        ..OutboxMeta::default()
+    };
+    let rec_card2 = r.outbox.enqueue(req_card2).await.unwrap();
+
+    let (h_plain, h_card, h_card2, view_card): (
+        String,
+        String,
+        String,
+        ut_protocol::api::views::OutboxView,
+    ) = r
+        .outbox
+        .store()
+        .read({
+            let (id0, id1, id2) = (
+                rec_plain.outbox_id.clone(),
+                rec_card.outbox_id.clone(),
+                rec_card2.outbox_id.clone(),
+            );
+            move |c| {
+                let h0: String = c.query_row(
+                    "SELECT content_hash FROM outbox WHERE id = ?1",
+                    [&id0],
+                    |r| r.get(0),
+                )?;
+                let h1: String = c.query_row(
+                    "SELECT content_hash FROM outbox WHERE id = ?1",
+                    [&id1],
+                    |r| r.get(0),
+                )?;
+                let h2: String = c.query_row(
+                    "SELECT content_hash FROM outbox WHERE id = ?1",
+                    [&id2],
+                    |r| r.get(0),
+                )?;
+                let v = crate::api::views::outbox(c, &id1)?.unwrap();
+                Ok::<_, StoreError>((h0, h1, h2, v))
+            }
+        })
+        .await
+        .unwrap();
+    assert_ne!(
+        h_plain, h_card,
+        "feishu_card must participate in content_hash"
+    );
+    assert_ne!(
+        h_card, h_card2,
+        "changing feishu_card.header must change content_hash"
+    );
+    assert_eq!(view_card.meta.feishu_card, card_meta.feishu_card);
+}
+
+#[tokio::test]
+async fn outbox_preflight_passes_clean_draft_and_flags_internal_id_and_bad_card_channel() {
+    use crate::api::{CommandHooks, WriteCtx};
+    use ut_protocol::api::types::{ClientOpId, DeviceId, OutboxId};
+    use ut_protocol::api::views::{EntityView, FeishuCardSpec};
+    use ut_protocol::api::{Command, ErrorCode, WriteResult};
+
+    let r = rig().await;
+    let hooks = OutboxHooks::new(r.outbox.clone());
+    let run_pf = |id: String, draft_version: u32| {
+        let store = r.outbox.store().clone();
+        let hooks = hooks.clone();
+        async move {
+            store
+                .write(move |tx| {
+                    let ctx = WriteCtx {
+                        device: DeviceId("dev_pf".into()),
+                        client_op_id: ClientOpId(format!("pf_{id}_{draft_version}")),
+                        surface: "desktop".into(),
+                    };
+                    let cmd = Command::OutboxPreflight {
+                        outbox: OutboxId(id),
+                        draft_version,
+                    };
+                    Ok::<_, StoreError>(hooks.write_in_tx(tx, &ctx, &cmd).unwrap())
+                })
+                .await
+                .unwrap()
+        }
+    };
+
+    // 1. Clean FeishuChat draft with feishu_card passes every check and writes `preflight_json` + change_log.
+    let mut req = request(Identity::Owner, true, "周五评审按原计划推进");
+    req.meta = OutboxMeta {
+        feishu_card: Some(FeishuCardSpec {
+            header: "评审同步".into(),
+            tag: None,
+            tone: None,
+            fields: vec![],
+            note: None,
+            actions: vec![],
+        }),
+        ..OutboxMeta::default()
+    };
+    let rec = r.outbox.enqueue(req).await.unwrap();
+    let seq_before = r.outbox.store().current_seq();
+
+    // Stale version returns Conflict with latest Outbox view.
+    let stale_err = run_pf(rec.outbox_id.clone(), 99).await.unwrap_err();
+    assert_eq!(stale_err.code, ErrorCode::Conflict);
+    assert!(matches!(stale_err.latest, Some(EntityView::Outbox(_))));
+
+    let WriteResult::Preflight(pf) = run_pf(rec.outbox_id.clone(), 1).await.unwrap() else {
+        panic!("expected WriteResult::Preflight");
+    };
+    assert!(pf.ok, "{pf:?}");
+    assert!(pf.checks.iter().any(|c| c.name == "body_non_empty" && c.ok));
+    assert!(pf.checks.iter().any(|c| c.name == "target_valid" && c.ok));
+    assert!(
+        pf.checks
+            .iter()
+            .any(|c| c.name == "no_internal_ids" && c.ok)
+    );
+    assert!(
+        pf.checks
+            .iter()
+            .any(|c| c.name == "channel_card_compat" && c.ok)
+    );
+    assert!(
+        r.outbox.store().current_seq() > seq_before,
+        "change_log emitted"
+    );
+    let view = r
+        .outbox
+        .store()
+        .read({
+            let id = rec.outbox_id.clone();
+            move |c| Ok::<_, StoreError>(crate::api::views::outbox(c, &id)?.unwrap())
+        })
+        .await
+        .unwrap();
+    assert_eq!(view.preflight, Some(pf));
+
+    // 2. Draft row with bare internal ID in body is flagged by `no_internal_ids`.
+    r.outbox
+        .store()
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO outbox(id, origin_lane, origin_kind, origin_label, channel, target_ref, target_display,
+                                    identity, confirm_required, body, meta_json, draft_version, content_hash,
+                                    status, idem_key, created_at, updated_at)
+                 VALUES ('ob_leak', 'console:main', 'owner', 'owner@desktop', 'feishu_chat', 'oc_fake_1', '测试群',
+                         'owner', 1, '请找 ou_fake_alex 确认', '{}', 1, 'h_leak', 'queued_unsent', 'ik_leak', 0, 0)",
+                [],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let WriteResult::Preflight(pf_leak) = run_pf("ob_leak".into(), 1).await.unwrap() else {
+        panic!("expected WriteResult::Preflight");
+    };
+    assert!(!pf_leak.ok);
+    assert!(
+        pf_leak
+            .checks
+            .iter()
+            .any(|c| c.name == "no_internal_ids" && !c.ok)
+    );
+
+    // 3. Draft row on Email carrying `feishu_card` is flagged by `channel_card_compat`.
+    let bad_meta = serde_json::to_string(&OutboxMeta {
+        feishu_card: Some(FeishuCardSpec {
+            header: "错渠道卡片".into(),
+            tag: None,
+            tone: None,
+            fields: vec![],
+            note: None,
+            actions: vec![],
+        }),
+        ..OutboxMeta::default()
+    })
+    .unwrap();
+    r.outbox
+        .store()
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO outbox(id, origin_lane, origin_kind, origin_label, channel, target_ref, target_display,
+                                    identity, confirm_required, body, meta_json, draft_version, content_hash,
+                                    status, idem_key, created_at, updated_at)
+                 VALUES ('ob_badcard', 'console:main', 'owner', 'owner@desktop', 'email', 'ut@localhost', 'ut@localhost',
+                         'owner', 1, '正常正文', ?1, 1, 'h_badcard', 'queued_unsent', 'ik_badcard', 0, 0)",
+                [bad_meta],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let WriteResult::Preflight(pf_badcard) = run_pf("ob_badcard".into(), 1).await.unwrap() else {
+        panic!("expected WriteResult::Preflight");
+    };
+    assert!(!pf_badcard.ok);
+    assert!(
+        pf_badcard
+            .checks
+            .iter()
+            .any(|c| c.name == "channel_card_compat" && !c.ok)
+    );
+}

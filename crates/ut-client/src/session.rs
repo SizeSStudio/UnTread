@@ -868,6 +868,7 @@ impl<T: HubTransport> ClientSession<T> {
                 Command::OutboxRetry { outbox, .. }
                 | Command::OutboxEdit { outbox, .. }
                 | Command::OutboxPreflight { outbox, .. }
+                | Command::OutboxAiRevise { outbox, .. }
                     if self.store.outbox.get(outbox).is_none_or(|o| {
                         matches!(
                             o.status,

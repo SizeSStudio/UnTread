@@ -262,8 +262,13 @@ pub fn project_slug(f: &ProjectFile) -> String {
     if let Some(s) = &f.slug {
         return s.clone();
     }
+    slug_from_name(&f.name)
+}
+
+/// Derives a valid slug (`1..=64` of `a-z`, `0-9`, `-`) from an arbitrary project name.
+pub fn slug_from_name(name: &str) -> String {
     let mut out = String::new();
-    for c in f.name.chars() {
+    for c in name.chars() {
         if c.is_ascii_alphanumeric() {
             out.push(c.to_ascii_lowercase());
         } else if !out.ends_with('-') && !out.is_empty() {
@@ -272,7 +277,7 @@ pub fn project_slug(f: &ProjectFile) -> String {
     }
     let out = out.trim_end_matches('-');
     if out.is_empty() {
-        format!("p-{}", &sha256_hex(f.name.as_bytes())[..8])
+        format!("p-{}", &sha256_hex(name.as_bytes())[..8])
     } else {
         out.chars()
             .take(64)

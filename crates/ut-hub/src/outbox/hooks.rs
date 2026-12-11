@@ -10,13 +10,14 @@
 //! After commit the hub's one [`Outbox`] wakes its card loop and its sender, so a client approval goes out
 //! at once (not at the next sender tick) whether or not Feishu cards are on.
 
+use ut_protocol::api::views::EntityView;
 use ut_protocol::api::{ApiError, Command, ErrorCode, WriteResult};
 
 use super::{
     Click, DecideOutcome, EditBy, NotApplied, Outbox, OutboxError, Surface, decide_in_tx,
-    edit_in_tx, load_outbox, retry_in_tx,
+    edit_in_tx, load_outbox, preflight_in_tx, retry_in_tx,
 };
-use crate::api::{CommandHooks, WriteCtx, api_error};
+use crate::api::{CommandHooks, WriteCtx, api_error, conflict, views};
 use crate::store::WriteTx;
 
 /// Registered with the `/api/v1` server by `ut-hub`, over the hub's one outbox.
@@ -53,7 +54,7 @@ impl CommandHooks for OutboxHooks {
                 confirm_maybe_sent.unwrap_or(false),
             )
             .map(|_| WriteResult::Done)
-            .map_err(to_api),
+            .map_err(|e| to_api_with_latest(tx, &outbox.0, e)),
             Command::ApprovalDecide {
                 approval,
                 draft_version,
@@ -92,7 +93,13 @@ impl CommandHooks for OutboxHooks {
                     edit_in_tx(tx, &row, text, EditBy::Owner, Some(&ctx.device.0))
                 })
                 .map(|_| WriteResult::Done)
-                .map_err(to_api),
+                .map_err(|e| to_api_with_latest(tx, &outbox.0, e)),
+            Command::OutboxPreflight {
+                outbox,
+                draft_version,
+            } => preflight_in_tx(tx, &outbox.0, *draft_version)
+                .map(WriteResult::Preflight)
+                .map_err(|e| to_api_with_latest(tx, &outbox.0, e)),
             _ => return None,
         };
         Some(r)
@@ -107,6 +114,7 @@ impl CommandHooks for OutboxHooks {
             Command::OutboxRetry { .. }
                 | Command::ApprovalDecide { .. }
                 | Command::OutboxEdit { .. }
+                | Command::OutboxAiRevise { .. }
         ) {
             outbox.cards_changed();
             outbox.kick_sender();
@@ -136,7 +144,21 @@ fn decided(outcome: DecideOutcome) -> Result<WriteResult, Box<ApiError>> {
     Err(Box::new(api_error(code, msg)))
 }
 
-fn to_api(e: OutboxError) -> Box<ApiError> {
+fn to_api_with_latest(tx: &WriteTx<'_>, outbox_id: &str, e: OutboxError) -> Box<ApiError> {
+    if matches!(
+        e,
+        OutboxError::StaleVersion { .. } | OutboxError::NotEditable { .. }
+    ) {
+        let latest = views::outbox(tx, outbox_id)
+            .ok()
+            .flatten()
+            .map(EntityView::Outbox);
+        return Box::new(conflict(e.to_string(), latest));
+    }
+    to_api(e)
+}
+
+pub(crate) fn to_api(e: OutboxError) -> Box<ApiError> {
     let code = match &e {
         OutboxError::NotFound(_) => ErrorCode::NotFound,
         OutboxError::NotEditable { .. } | OutboxError::StaleVersion { .. } => ErrorCode::Conflict,

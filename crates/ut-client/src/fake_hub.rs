@@ -160,6 +160,7 @@ impl FakeHub {
             ProjectView {
                 id: proj_harbor.clone(),
                 name: "港口排班助手".to_owned(),
+                group: None,
                 dirs: vec![
                     ProjectDirView {
                         path: "/workspace/harbor-roster".to_owned(),
@@ -232,6 +233,7 @@ impl FakeHub {
             ProjectView {
                 id: proj_handbook.clone(),
                 name: "巡检文档库".to_owned(),
+                group: None,
                 dirs: vec![ProjectDirView {
                     path: "/workspace/ops-handbook".to_owned(),
                     node: Some(mac_node.clone()),
@@ -654,6 +656,7 @@ impl FakeHub {
             subject: Some("排班接口 v2 切换窗口确认".to_owned()),
             cc: vec!["项目经理".to_owned()],
             reply_to: None,
+            feishu_card: None,
         };
         let vendor_body = "您好，下周三 14:00 切换排班接口 v2 字段是否可行？请确认回执。";
         let vendor_hash = compute_outbox_hash(
@@ -2376,6 +2379,56 @@ impl FakeHub {
                 }
                 Ok((WriteResult::Preflight(preflight), None))
             }
+            Command::OutboxAiRevise {
+                outbox,
+                draft_version,
+                instruction,
+            } => {
+                let instruction = instruction.trim();
+                if instruction.is_empty() {
+                    return Err(api_err(ErrorCode::BadRequest, "改稿指令不能为空"));
+                }
+                let Some(ob) = self.outbox.get(&outbox).cloned() else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该发件箱草稿"));
+                };
+                if ob.draft_version != draft_version {
+                    return Err(Box::new(ApiError {
+                        code: ErrorCode::Conflict,
+                        message: format!(
+                            "发件箱草稿版本冲突（当前 v{}，提交 v{}）",
+                            ob.draft_version, draft_version
+                        ),
+                        latest: Some(EntityView::Outbox(ob)),
+                    }));
+                }
+                let ts = self.tick();
+                let mut updated = ob;
+                updated.draft_version += 1;
+                updated.text = format!("{}（已按指令改写：{}）", updated.text, instruction);
+                updated.content_hash = compute_outbox_hash(
+                    updated.identity,
+                    updated.channel,
+                    &updated.target.display,
+                    &updated.meta,
+                    &updated.text,
+                );
+                updated.preflight = None;
+                updated.status = OutboxStatus::QueuedUnsent;
+                updated.updated_at = ts;
+                let next_version = updated.draft_version;
+                self.outbox.insert(outbox.clone(), updated.clone());
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Outbox(updated)),
+                }));
+                events.extend(self.sync_waiting_events());
+                Ok((
+                    WriteResult::OutboxRevised {
+                        outbox,
+                        draft_version: next_version,
+                    },
+                    None,
+                ))
+            }
             Command::OutboxRetry {
                 outbox,
                 draft_version,
@@ -2456,6 +2509,7 @@ impl FakeHub {
                 let project = ProjectView {
                     id: id.clone(),
                     name,
+                    group: None,
                     dirs: vec![ProjectDirView { path, node }],
                     config: ProjectConfigState {
                         path: None,
@@ -2478,6 +2532,21 @@ impl FakeHub {
                     data: Box::new(EntityView::Project(project)),
                 }));
                 Ok((WriteResult::ProjectAdded { project: id }, None))
+            }
+            Command::ProjectGroupSet { project, group } => {
+                let Some(proj) = self.projects.get_mut(&project) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该项目"));
+                };
+                proj.group = group
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(48).collect());
+                let cloned = proj.clone();
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Project(cloned)),
+                }));
+                Ok((WriteResult::Done, None))
             }
             Command::ProjectPatrolNow { project } => {
                 let Some(proj) = self.projects.get_mut(&project) else {

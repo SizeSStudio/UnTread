@@ -38,7 +38,8 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use ut_protocol::api::stream::Delta;
 use ut_protocol::api::types::{
-    ClientOpId, Component, DeviceId, DeviceRole, RunId, SecretToken, VersionReport,
+    AgentSpec, ClientOpId, Component, DeviceId, DeviceRole, RoleName, RunId, SecretToken,
+    VersionReport,
 };
 use ut_protocol::api::views::{ComponentState, ComponentStatus, EntityView, HubInfo, HubStatus};
 use ut_protocol::api::{ApiError, Command, ErrorCode, WriteResult};
@@ -46,6 +47,7 @@ use ut_protocol::node::{HubToNode, NodeFrame, NodeHello};
 
 use crate::config::roles::RolesHandle;
 use crate::lane::Lanes;
+use crate::node::{OneShotError, OneShotReply};
 use crate::store::{Store, StoreError, WriteTx};
 
 pub use devices::{INVITE_TTL_MS, device_id_for};
@@ -86,6 +88,17 @@ pub trait NodeEntry: Send + Sync + 'static {
 
     /// The device was removed: drop its link now.
     fn kick(&self, _device: &DeviceId) {}
+
+    /// Runs a light-role one-shot prompt on the best online node (used by `OutboxAiRevise`).
+    fn one_shot(
+        &self,
+        _role: RoleName,
+        agent: AgentSpec,
+        _prompt: String,
+        _timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<OneShotReply, OneShotError>> + Send>> {
+        Box::pin(async move { Err(OneShotError::NoNode(agent.agent.0)) })
+    }
 }
 
 /// Refuses every node (`/api/v1` alone, tests).
@@ -138,6 +151,41 @@ pub trait CommandHooks: Send + Sync + 'static {
 #[derive(Debug, Default)]
 pub struct NoHooks;
 impl CommandHooks for NoHooks {}
+
+/// Chains multiple [`CommandHooks`] in order: the first hook returning `Some(..)` handles the write,
+/// and `after_commit` notifies every registered hook.
+#[derive(Default)]
+pub struct CompositeHooks {
+    hooks: Vec<Arc<dyn CommandHooks>>,
+}
+
+impl CompositeHooks {
+    pub fn new(hooks: Vec<Arc<dyn CommandHooks>>) -> Self {
+        Self { hooks }
+    }
+}
+
+impl CommandHooks for CompositeHooks {
+    fn write_in_tx(
+        &self,
+        tx: &WriteTx<'_>,
+        ctx: &WriteCtx,
+        cmd: &Command,
+    ) -> Option<Result<WriteResult, Box<ApiError>>> {
+        for hook in &self.hooks {
+            if let Some(res) = hook.write_in_tx(tx, ctx, cmd) {
+                return Some(res);
+            }
+        }
+        None
+    }
+
+    fn after_commit(&self, cmd: &Command) {
+        for hook in &self.hooks {
+            hook.after_commit(cmd);
+        }
+    }
+}
 
 /// Server settings.
 #[derive(Debug, Clone)]

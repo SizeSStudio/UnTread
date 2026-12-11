@@ -74,9 +74,23 @@ pub struct Core {
 }
 
 impl Core {
-    /// `/api/v1` command hooks over this outbox (`OutboxRetry`, `ApprovalDecide`, `OutboxEdit`).
+    /// `/api/v1` command hooks: outbox (`OutboxRetry`, `ApprovalDecide`, `OutboxEdit`,
+    /// `OutboxPreflight`, `OutboxAiRevise` wake-ups) + projects (`ProjectAdd`, `ProjectGroupSet`,
+    /// `ProjectPatrolNow`, `ActionRun`).
     pub fn api_hooks(&self) -> Arc<dyn crate::api::CommandHooks> {
-        Arc::new(crate::outbox::OutboxHooks::new(self.outbox.clone()))
+        Arc::new(crate::api::CompositeHooks::new(vec![
+            Arc::new(crate::outbox::OutboxHooks::new(self.outbox.clone())),
+            Arc::new(crate::config::hooks::ProjectHooks::default()),
+        ]))
+    }
+
+    /// Same as [`Self::api_hooks`], wired with the hub's [`Lanes`] handle so `ProjectPatrolNow`
+    /// and `ActionRun` also call `lanes.wake()` immediately after commit.
+    pub fn api_hooks_with_lanes(&self, lanes: Lanes) -> Arc<dyn crate::api::CommandHooks> {
+        Arc::new(crate::api::CompositeHooks::new(vec![
+            Arc::new(crate::outbox::OutboxHooks::new(self.outbox.clone())),
+            Arc::new(crate::config::hooks::ProjectHooks::new(lanes)),
+        ]))
     }
 }
 

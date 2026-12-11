@@ -5,6 +5,7 @@
 //! a separate JSON-Schema validator would only re-check the same rules from a second copy. What the schema
 //! cannot express (cross-field and cross-reference rules) is checked here and reported all at once.
 
+pub mod hooks;
 pub mod project;
 pub mod roles;
 
