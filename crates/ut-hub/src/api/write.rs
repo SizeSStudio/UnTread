@@ -9,10 +9,16 @@
 //! The writing device is re-checked inside the transaction: a removal that commits while the session's
 //! kick is still in flight can't be followed by a write from it.
 
+use std::time::Duration;
+
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
-use ut_protocol::api::types::{DeviceRole, Domain, LaneId, Origin, OriginKind, RunId};
-use ut_protocol::api::views::{EntityKind, RunStatus, SeatPhase, ThreadKind, WorkdirView};
+use ut_protocol::api::types::{
+    DeviceRole, Domain, LaneId, Origin, OriginKind, OutboxId, RoleName, RunId,
+};
+use ut_protocol::api::views::{
+    ChannelKind, EntityKind, EntityView, RunStatus, SeatPhase, ThreadKind, WorkdirView,
+};
 use ut_protocol::api::{ApiError, Command, ErrorCode, Reply, WriteAck, WriteResult};
 
 use super::devices::{audit_in_tx, create_invite, emit_device, invite_link};
@@ -22,7 +28,14 @@ use crate::lane::{
     InputKind, InputPayload, LaneError, LaneEvent, LaneSpec, RunEnd, end_run, ensure_lane,
     post_in_tx, resume_interrupted_in_tx, wire_parse, withdraw_in_tx,
 };
+use crate::node::OneShotError;
+use crate::outbox::{EditBy, OutboxError};
 use crate::store::{ChangeOp, StoreError, WriteTx, ids};
+
+/// Timeout for light-role `draft` one-shot revision (`OutboxAiRevise`).
+const OUTBOX_AI_REVISE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Hard cap on user revision instruction length (chars).
+const OUTBOX_AI_INSTRUCTION_MAX_CHARS: usize = 500;
 
 /// Work to do after the commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +128,25 @@ pub(crate) async fn write(api: &Api, ctx: WriteCtx, session_id: u64, cmd: Comman
             Ok(Err(e)) => Reply::Error(*e),
             Err(e) => Reply::Error(internal(e)),
         };
+    }
+
+    // Inline AI draft revision runs an async one-shot call before committing the edited draft inside
+    // an idempotent `client_ops` write transaction.
+    if let Command::OutboxAiRevise {
+        outbox,
+        draft_version,
+        instruction,
+    } = &cmd
+    {
+        return write_outbox_ai_revise(
+            api,
+            ctx,
+            cmd.clone(),
+            outbox.clone(),
+            *draft_version,
+            instruction.clone(),
+        )
+        .await;
     }
 
     let hash = request_hash(&cmd);
@@ -557,7 +589,9 @@ fn apply(
             emit_device(tx, device, DeviceRole::Node)?;
             WriteResult::Done
         }
-        Command::BlobPut { .. } => return Err(err(ErrorCode::BadRequest, "unexpected")),
+        Command::BlobPut { .. } | Command::OutboxAiRevise { .. } => {
+            return Err(err(ErrorCode::BadRequest, "unexpected"));
+        }
         // Approvals and outbox, projects and actions: owned by their packages (CommandHooks).
         other => match api.hooks().write_in_tx(tx, ctx, other) {
             Some(r) => r?,
@@ -576,4 +610,265 @@ fn command_name(cmd: &Command) -> String {
         .ok()
         .and_then(|v| v.get("cmd").and_then(|c| c.as_str()).map(str::to_owned))
         .unwrap_or_else(|| "command".into())
+}
+
+enum RevisePrecheck {
+    Replay(WriteAck),
+    Ready {
+        channel: ChannelKind,
+        target_display: String,
+        body: String,
+        instruction: String,
+    },
+}
+
+fn build_outbox_revise_prompt(
+    channel: ChannelKind,
+    target_display: &str,
+    body: &str,
+    instruction: &str,
+) -> String {
+    let channel_label = match channel {
+        ChannelKind::FeishuChat => "飞书群聊 (feishu_chat)",
+        ChannelKind::FeishuDm => "飞书私聊 (feishu_dm)",
+        ChannelKind::Email => "邮件 (email)",
+        ChannelKind::GithubComment => "GitHub 评论 (github_comment)",
+        ChannelKind::GitlabComment => "GitLab 评论 (gitlab_comment)",
+    };
+    format!(
+        "请根据用户改稿指令重写以下待发送消息正文。\n\
+         要求：\n\
+         1. 只输出改写后的纯文本正文，不要附加解释、引号、前后缀或 Markdown 代码块。\n\
+         2. 保持原意清晰准确，不要编造事实，不要包含任何内部 ID（如 ou_/oc_/om_）或 <at> 标签。\n\n\
+         渠道：{channel_label}\n\
+         发送目标：{target_display}\n\
+         改稿指令：{instruction}\n\n\
+         当前正文：\n{body}"
+    )
+}
+
+async fn write_outbox_ai_revise(
+    api: &Api,
+    ctx: WriteCtx,
+    committed_cmd: Command,
+    outbox: OutboxId,
+    draft_version: u32,
+    instruction: String,
+) -> Reply {
+    let hash = request_hash(&committed_cmd);
+    let precheck = api
+        .store()
+        .read({
+            let device = ctx.device.0.clone();
+            let op_id = ctx.client_op_id.0.clone();
+            let hash = hash.clone();
+            let outbox_id = outbox.0.clone();
+            let instruction = instruction.clone();
+            move |c| -> Result<RevisePrecheck, WErr> {
+                if !super::devices::is_active(c, &device)? {
+                    return Err(removed());
+                }
+                let prior: Option<(String, String, i64)> = c
+                    .prepare_cached(
+                        "SELECT request_hash, result_json, seq FROM client_ops
+                         WHERE device_id = ?1 AND client_op_id = ?2",
+                    )?
+                    .query_row(params![device, op_id], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .optional()?;
+                if let Some((h, result, seq)) = prior {
+                    if h != hash {
+                        return Err(err(
+                            ErrorCode::ClientOpReused,
+                            "client_op_id was used for a different write",
+                        ));
+                    }
+                    return Ok(RevisePrecheck::Replay(WriteAck {
+                        seq,
+                        result: serde_json::from_str(&result)?,
+                    }));
+                }
+                let trimmed = instruction.trim();
+                if trimmed.is_empty() {
+                    return Err(err(
+                        ErrorCode::BadRequest,
+                        "改稿指令不能为空 / revision instruction cannot be empty",
+                    ));
+                }
+                let instruction: String = trimmed
+                    .chars()
+                    .take(OUTBOX_AI_INSTRUCTION_MAX_CHARS)
+                    .collect();
+                let row = crate::outbox::load_outbox(c, &outbox_id)
+                    .map_err(|e| WErr::Api(crate::outbox::hooks::to_api(e)))?
+                    .ok_or_else(|| {
+                        err(ErrorCode::NotFound, format!("outbox {outbox_id} not found"))
+                    })?;
+                if !crate::outbox::is_editable(&row.status) {
+                    let latest = views::outbox(c, &outbox_id)?.map(EntityView::Outbox);
+                    return Err(WErr::Api(Box::new(conflict(
+                        format!(
+                            "outbox {} is {}; it can no longer be edited",
+                            row.id, row.status
+                        ),
+                        latest,
+                    ))));
+                }
+                if row.draft_version != draft_version {
+                    let latest = views::outbox(c, &outbox_id)?.map(EntityView::Outbox);
+                    return Err(WErr::Api(Box::new(conflict(
+                        format!(
+                            "outbox {} is at version {}; reload before acting on it",
+                            row.id, row.draft_version
+                        ),
+                        latest,
+                    ))));
+                }
+                Ok(RevisePrecheck::Ready {
+                    channel: row.channel,
+                    target_display: row.target_display,
+                    body: row.body,
+                    instruction,
+                })
+            }
+        })
+        .await;
+
+    let (channel, target_display, body, instruction) = match precheck {
+        Ok(RevisePrecheck::Replay(ack)) => {
+            api.hooks().after_commit(&committed_cmd);
+            return Reply::Written(ack);
+        }
+        Ok(RevisePrecheck::Ready {
+            channel,
+            target_display,
+            body,
+            instruction,
+        }) => (channel, target_display, body, instruction),
+        Err(WErr::Api(e)) => return Reply::Error(*e),
+        Err(WErr::Store(e)) => return Reply::Error(internal(e)),
+    };
+
+    let prompt = build_outbox_revise_prompt(channel, &target_display, &body, &instruction);
+    let agent = views::role_agent(&api.roles().current(), RoleName::Draft);
+    let reply = match api
+        .nodes()
+        .one_shot(RoleName::Draft, agent, prompt, OUTBOX_AI_REVISE_TIMEOUT)
+        .await
+    {
+        Ok(r) => r,
+        Err(OneShotError::NoNode(agent_name)) => {
+            return Reply::Error(api_error(
+                ErrorCode::Unavailable,
+                format!(
+                    "当前无可用在线节点运行改稿角色（{agent_name}），请先确认节点在线 / no online node has a ready {agent_name} for draft revision"
+                ),
+            ));
+        }
+        Err(e) => {
+            return Reply::Error(api_error(
+                ErrorCode::Unavailable,
+                format!("AI 改稿暂不可用：{e} / AI draft revision unavailable: {e}"),
+            ));
+        }
+    };
+
+    let revised = reply.output.trim().to_owned();
+    if revised.is_empty() {
+        return Reply::Error(api_error(
+            ErrorCode::Unavailable,
+            "AI 改稿返回了空正文，请重试 / AI draft revision returned empty text",
+        ));
+    }
+
+    let res = api
+        .store()
+        .write(move |tx| -> Result<WriteAck, WErr> {
+            if !super::devices::is_active(tx, &ctx.device.0)? {
+                return Err(removed());
+            }
+            let prior: Option<(String, String, i64)> = tx
+                .prepare_cached(
+                    "SELECT request_hash, result_json, seq FROM client_ops
+                     WHERE device_id = ?1 AND client_op_id = ?2",
+                )?
+                .query_row(params![ctx.device.0, ctx.client_op_id.0], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .optional()?;
+            if let Some((h, result, seq)) = prior {
+                if h != hash {
+                    return Err(err(
+                        ErrorCode::ClientOpReused,
+                        "client_op_id was used for a different write",
+                    ));
+                }
+                return Ok(WriteAck {
+                    seq,
+                    result: serde_json::from_str(&result)?,
+                });
+            }
+            let row = crate::outbox::load_outbox(tx, &outbox.0)
+                .map_err(|e| WErr::Api(crate::outbox::hooks::to_api(e)))?
+                .ok_or_else(|| {
+                    err(
+                        ErrorCode::NotFound,
+                        format!("outbox {} not found", outbox.0),
+                    )
+                })?;
+            if row.draft_version != draft_version {
+                let latest = views::outbox(tx, &outbox.0)?.map(EntityView::Outbox);
+                return Err(WErr::Api(Box::new(conflict(
+                    format!(
+                        "outbox {} is at version {}; reload before acting on it",
+                        row.id, row.draft_version
+                    ),
+                    latest,
+                ))));
+            }
+            let edited =
+                crate::outbox::edit_in_tx(tx, &row, &revised, EditBy::Agent, Some(&ctx.device.0))
+                    .map_err(|e| match e {
+                    OutboxError::NotEditable { .. } | OutboxError::StaleVersion { .. } => {
+                        let latest = views::outbox(tx, &outbox.0)
+                            .ok()
+                            .flatten()
+                            .map(EntityView::Outbox);
+                        WErr::Api(Box::new(conflict(e.to_string(), latest)))
+                    }
+                    other => WErr::Api(crate::outbox::hooks::to_api(other)),
+                })?;
+            let seq: i64 =
+                tx.query_row("SELECT COALESCE(MAX(seq), 0) FROM change_log", [], |r| {
+                    r.get(0)
+                })?;
+            let result = WriteResult::OutboxRevised {
+                outbox: outbox.clone(),
+                draft_version: edited.draft_version,
+            };
+            tx.prepare_cached(
+                "INSERT INTO client_ops(device_id, client_op_id, request_hash, result_json, seq, ts)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![
+                ctx.device.0,
+                ctx.client_op_id.0,
+                hash,
+                serde_json::to_string(&result)?,
+                seq,
+                tx.now()
+            ])?;
+            Ok(WriteAck { seq, result })
+        })
+        .await;
+
+    match res {
+        Ok(ack) => {
+            api.hooks().after_commit(&committed_cmd);
+            Reply::Written(ack)
+        }
+        Err(WErr::Api(e)) => Reply::Error(*e),
+        Err(WErr::Store(e)) => Reply::Error(internal(e)),
+    }
 }

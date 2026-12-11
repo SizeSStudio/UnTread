@@ -63,6 +63,9 @@ pub struct ProjectFile {
     /// 稳定的短名；空 = 由 `name` 派生。改了算新项目。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slug: Option<String>,
+    /// 项目分组（可选；用于桌面端高并发分组折叠）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// 项目包含的目录，相对这份文件；空 = 只有文件所在目录。
     #[serde(default)]
     pub dirs: Vec<DirSpec>,

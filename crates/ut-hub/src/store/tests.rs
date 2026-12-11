@@ -343,10 +343,70 @@ fn version_one_database_gets_appended_migrations() {
     assert_eq!((version, index, failures), (SCHEMA_VERSION, 1, 2));
 }
 
+#[test]
+fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ut.db");
+    {
+        let c = Connection::open(&path).unwrap();
+        let sections = schema::migrations();
+        for sql in &sections[..5] {
+            c.execute_batch(sql).unwrap();
+        }
+        assert_eq!(schema::user_version(&c).unwrap(), 5);
+        c.execute(
+            "INSERT INTO projects(id, slug, name, root_path, config_json, default_role, created_at, updated_at)
+             VALUES ('pj_old', 'old-proj', 'Old Project', '/tmp/old', '{\"version\":1,\"name\":\"Old Project\",\"group\":\"YAML组\"}', 'main', 100, 100)",
+            [],
+        )
+        .unwrap();
+    }
+    const { assert!(SCHEMA_VERSION == 6) };
+    let store = Store::open(&path, StoreOptions::default()).unwrap();
+    let (version, name, group_col, view_group): (u32, String, Option<String>, Option<String>) =
+        store
+            .read_blocking(|c| {
+                let (name, group_col): (String, Option<String>) = c.query_row(
+                    "SELECT name, group_name FROM projects WHERE id = 'pj_old'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let view = crate::api::views::project(c, "pj_old")?.expect("project view");
+                Ok::<_, StoreError>((schema::user_version(c)?, name, group_col, view.group))
+            })
+            .unwrap();
+    assert_eq!(version, 6);
+    assert_eq!(name, "Old Project");
+    assert_eq!(group_col, None);
+    // Falls back to `file.group` when `projects.group_name` is NULL.
+    assert_eq!(view_group.as_deref(), Some("YAML组"));
+
+    // Updating `group_name` overrides the YAML fallback.
+    store
+        .write_blocking(|tx| {
+            tx.execute(
+                "UPDATE projects SET group_name = '自定义组', updated_at = 200 WHERE id = 'pj_old'",
+                [],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    let updated_group = store
+        .read_blocking(|c| {
+            Ok::<_, StoreError>(
+                crate::api::views::project(c, "pj_old")?
+                    .expect("project view")
+                    .group,
+            )
+        })
+        .unwrap();
+    assert_eq!(updated_group.as_deref(), Some("自定义组"));
+}
+
 /// sha256 of each landed migration section (trailing whitespace trimmed, so appending the next marker
 /// after a blank line or not does not count as an edit). Landed sections never change: to alter the
 /// schema, append `-- @migration <n>` at the end of `schema.sql` and add its hash here.
-const FROZEN_SECTIONS: [&str; 5] = [
+const FROZEN_SECTIONS: [&str; 6] = [
     "6d1a88a9bcf011c1e48b65ab59eec6d479cb1763dd28962b527a4f6385d99049",
     "e24a91eb9be873c88232bb3a8533c73cffdff4d6e165b3e77791a1bc269ca3ad",
     // 3: outbox status/lock/fixed-column triggers + outbox.retries (#364, round 3).
@@ -355,6 +415,8 @@ const FROZEN_SECTIONS: [&str; 5] = [
     "903a82651467193017b89a9d31883140b33dbf4a6779e2ab7c9e48e8c6b7adaa",
     // 5: reviews.changed_json + runs.native_tools_open (#369, D22/D23).
     "a8e11bd7b081f2886c87153cd4c78a4cfaaafd33fe2cbde5d1b13a04622d81c6",
+    // 6: projects.group_name (v0.30 S1 project grouping).
+    "6aa6151aed5c0e0cff5c97cab1e9c3a2e32115301acf1123d462547e314d2580",
 ];
 
 fn section_hash(sql: &str) -> String {

@@ -329,6 +329,12 @@ pub enum Command {
         outbox: OutboxId,
         draft_version: u32,
     },
+    /// 发件箱内联 AI 改稿：由 `draft` 角色按指令改写正文，原地升版并清空既有批准与预检。
+    OutboxAiRevise {
+        outbox: OutboxId,
+        draft_version: u32,
+        instruction: String,
+    },
     /// 允许手动重试的状态由 [`policy::outbox_retryable`] 唯一定义（`failed | expired | awaiting_auth | unknown`；
     /// `unknown` 绝不自动重发，仅允许用户核实卡片上「可能已发出」提示后手动重试）。
     /// 客户端必须携带当前确认过的 `draft_version`；旧客户端不带（`None`）时主侧按拒绝处理。
@@ -346,6 +352,12 @@ pub enum Command {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         node: Option<DeviceId>,
+    },
+    /// 设置或清除项目分组（`group` 为 `None` 或空白串时清除分组）。
+    ProjectGroupSet {
+        project: ProjectId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        group: Option<String>,
     },
     ProjectPatrolNow {
         project: ProjectId,
@@ -430,6 +442,10 @@ pub enum WriteResult {
         interjected: bool,
     },
     Preflight(Preflight),
+    OutboxRevised {
+        outbox: OutboxId,
+        draft_version: u32,
+    },
     ActionStarted {
         lane: LaneId,
     },

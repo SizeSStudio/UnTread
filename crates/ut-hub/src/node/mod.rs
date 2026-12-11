@@ -1012,6 +1012,17 @@ impl NodeEntry for NodeHub {
         }
         self.inner.poke.notify_one();
     }
+
+    fn one_shot(
+        &self,
+        role: ut_protocol::api::types::RoleName,
+        agent: ut_protocol::api::types::AgentSpec,
+        prompt: String,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<OneShotReply, OneShotError>> + Send>> {
+        let hub = self.clone();
+        Box::pin(async move { NodeHub::one_shot(&hub, role, agent, prompt, None, timeout).await })
+    }
 }
 
 impl RunLauncher for NodeHub {

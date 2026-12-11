@@ -1444,3 +1444,390 @@ async fn zero_byte_wrong_digest_and_digest_mismatch_fail() {
     assert_eq!(err.code, ErrorCode::BadRequest);
     assert!(!dir.path().join(&wrong_nonempty).exists());
 }
+
+#[tokio::test]
+async fn outbox_ai_revise_idempotent_replay_concurrent_conflict_and_offline_unavailable() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+    use ut_protocol::api::views::{ChannelKind, Identity, OutboxMeta};
+
+    use crate::node::{OneShotError, OneShotReply};
+    use crate::outbox::{Outbox, OutboxHooks, SendRequest};
+
+    type CallGate = Arc<Mutex<Option<(Arc<Notify>, Arc<Notify>)>>>;
+
+    struct ScriptedNodes {
+        calls: Arc<AtomicUsize>,
+        seen: Arc<Mutex<Vec<(RoleName, String)>>>,
+        next_reply: Arc<Mutex<Result<String, OneShotError>>>,
+        on_call: CallGate,
+    }
+
+    impl NodeEntry for ScriptedNodes {
+        fn serve(
+            &self,
+            _conn: NodeConn,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+            Box::pin(async {})
+        }
+
+        fn one_shot(
+            &self,
+            role: RoleName,
+            _agent: AgentSpec,
+            prompt: String,
+            _timeout: Duration,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<OneShotReply, OneShotError>> + Send>,
+        > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.seen.lock().unwrap().push((role, prompt));
+            let res = self.next_reply.lock().unwrap().clone();
+            let hook = self.on_call.lock().unwrap().take();
+            Box::pin(async move {
+                if let Some((entered, release)) = hook {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                res.map(|output| OneShotReply {
+                    output,
+                    node: DeviceId("node_fake".into()),
+                    native_tools_open: false,
+                    cost_usd: None,
+                })
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+    let lanes = Lanes::new(store.clone());
+    lanes.ensure(LaneSpec::main()).await.unwrap();
+    let outbox = Outbox::new(store.clone());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let next_reply: Arc<Mutex<Result<String, OneShotError>>> = Arc::new(Mutex::new(Err(
+        OneShotError::NoNode("claude-agent-acp".into()),
+    )));
+    let on_call = Arc::new(Mutex::new(None));
+    let scripted = Arc::new(ScriptedNodes {
+        calls: calls.clone(),
+        seen: seen.clone(),
+        next_reply: next_reply.clone(),
+        on_call: on_call.clone(),
+    });
+    let hooks: Arc<dyn CommandHooks> = Arc::new(CompositeHooks::new(vec![
+        Arc::new(OutboxHooks::new(outbox.clone())),
+        Arc::new(crate::config::hooks::ProjectHooks::new(lanes.clone())),
+    ]));
+
+    let mut opts = ApiOptions::new(dir.path().join("blobs"));
+    opts.invite_url = Some("ws://127.0.0.1:7840/v1/api".into());
+    let api = Api::builder(
+        store.clone(),
+        lanes,
+        RolesHandle::fixed(RoleTable::defaults()),
+        HubKeys::generate().unwrap(),
+        opts,
+    )
+    .nodes(scripted)
+    .hooks(hooks)
+    .build();
+    let (addr, _task) = loopback::serve(api.clone(), "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let h = Hub {
+        _dir: dir,
+        api: api.clone(),
+        addr,
+    };
+    let mut c = connect(&h).await;
+    let (key, dev) = pair_new(&mut c, &h.api, DeviceRole::Client).await;
+    let mut c = connect(&h).await;
+    assert!(matches!(
+        auth(&mut c, &key, &dev).await,
+        HubFrame::Welcome(_)
+    ));
+
+    // Seed target name & enqueue a draft.
+    store
+        .write(|tx| {
+            tx.execute(
+                "INSERT INTO names(kind, ref, display, updated_at) VALUES ('chat', 'oc_fake_team_1', '假研发群', 0)",
+                [],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    let rec = outbox
+        .enqueue(SendRequest {
+            origin_lane: "console:main".into(),
+            origin_run: None,
+            origin: Origin {
+                kind: OriginKind::Owner,
+                label: "owner@desktop".into(),
+            },
+            project_id: None,
+            outbound_id: None,
+            channel: ChannelKind::FeishuChat,
+            target_ref: "oc_fake_team_1".into(),
+            identity: Identity::Owner,
+            confirm: true,
+            body: "原稿：明天开会。".into(),
+            meta: OutboxMeta::default(),
+            send_by: None,
+        })
+        .await
+        .unwrap();
+    let ob_id = OutboxId(rec.outbox_id.clone());
+
+    // Run preflight on v1 so we can verify AI revise clears `preflight_json`.
+    let pf_reply = c
+        .write(
+            "op_pf_1",
+            Command::OutboxPreflight {
+                outbox: ob_id.clone(),
+                draft_version: 1,
+            },
+        )
+        .await;
+    assert!(matches!(
+        pf_reply,
+        Reply::Written(WriteAck {
+            result: WriteResult::Preflight(ref pf),
+            ..
+        }) if pf.ok
+    ));
+
+    // 1. Offline / no online node -> ErrorCode::Unavailable.
+    let unavail = c
+        .write(
+            "op_rev_offline",
+            Command::OutboxAiRevise {
+                outbox: ob_id.clone(),
+                draft_version: 1,
+                instruction: "更委婉一点".into(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(unavail, Reply::Error(ref e) if e.code == ErrorCode::Unavailable),
+        "expected Unavailable, got {unavail:?}"
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 2. Empty instruction -> BadRequest without calling one_shot.
+    let bad = c
+        .write(
+            "op_rev_empty",
+            Command::OutboxAiRevise {
+                outbox: ob_id.clone(),
+                draft_version: 1,
+                instruction: "   ".into(),
+            },
+        )
+        .await;
+    assert!(matches!(bad, Reply::Error(ref e) if e.code == ErrorCode::BadRequest));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 3. Successful AI revision: bumps version to 2, clears preflight, records `agent` revision,
+    //    wakes outbox cards & sender, never leaks `target_ref` in prompt.
+    *next_reply.lock().unwrap() =
+        Ok("  各位好，明天的同步会我们按原定时间推进，麻烦提前看下议程。  ".into());
+    let card_sig = outbox.card_signal();
+    let sender_sig = outbox.sender_signal();
+    let card_woke = card_sig.notified();
+    let sender_woke = sender_sig.notified();
+    let long_inst = format!("语气更专业简洁，补充议程提醒 {}", "请".repeat(600));
+    let cmd_rev1 = Command::OutboxAiRevise {
+        outbox: ob_id.clone(),
+        draft_version: 1,
+        instruction: long_inst,
+    };
+    let r1 = c.write("op_rev_1", cmd_rev1.clone()).await;
+    let ack1 = match r1 {
+        Reply::Written(ack) => ack,
+        other => panic!("expected Written, got {other:?}"),
+    };
+    assert_eq!(
+        ack1.result,
+        WriteResult::OutboxRevised {
+            outbox: ob_id.clone(),
+            draft_version: 2,
+        }
+    );
+    tokio::time::timeout(Duration::from_secs(1), card_woke)
+        .await
+        .expect("OutboxAiRevise must wake card_signal");
+    tokio::time::timeout(Duration::from_secs(1), sender_woke)
+        .await
+        .expect("OutboxAiRevise must wake sender_signal");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    {
+        let calls_seen = seen.lock().unwrap();
+        let (role, prompt) = calls_seen.last().unwrap();
+        assert_eq!(*role, RoleName::Draft);
+        assert!(prompt.contains("假研发群"));
+        assert!(prompt.contains("原稿：明天开会。"));
+        assert!(
+            !prompt.contains("oc_fake_team_1"),
+            "must never leak target_ref"
+        );
+        // Overlong instruction was capped to 500 chars.
+        assert!(
+            prompt.chars().count() < 800,
+            "prompt not capped: {}",
+            prompt.len()
+        );
+    }
+
+    let (view_v2, rev_by): (ut_protocol::api::views::OutboxView, String) = store
+        .read({
+            let id = ob_id.0.clone();
+            move |conn| {
+                let v = super::views::outbox(conn, &id)?.unwrap();
+                let by: String = conn.query_row(
+                    "SELECT by_kind FROM outbox_revisions WHERE outbox_id = ?1 AND draft_version = 2",
+                    [&id],
+                    |r| r.get(0),
+                )?;
+                Ok::<_, StoreError>((v, by))
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(view_v2.draft_version, 2);
+    assert_eq!(
+        view_v2.text,
+        "各位好，明天的同步会我们按原定时间推进，麻烦提前看下议程。"
+    );
+    assert_eq!(
+        view_v2.preflight, None,
+        "AI revise must clear stale preflight"
+    );
+    assert_eq!(rev_by, "agent");
+
+    // 4. Idempotent replay with same `client_op_id` returns exact same WriteAck WITHOUT calling one_shot again!
+    let replay = c.write("op_rev_1", cmd_rev1).await;
+    assert_eq!(replay, Reply::Written(ack1));
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "idempotent replay must not invoke one_shot a second time"
+    );
+
+    // 5. Reusing same `client_op_id` with different content returns ClientOpReused without calling one_shot.
+    let reused = c
+        .write(
+            "op_rev_1",
+            Command::OutboxAiRevise {
+                outbox: ob_id.clone(),
+                draft_version: 1,
+                instruction: "换一条指令".into(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        reused,
+        Reply::Error(ref e) if e.code == ErrorCode::ClientOpReused
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+    // 6. Concurrent version conflict: while one_shot is in flight for v2, an owner OutboxEdit bumps
+    //    the draft to v3; the AI revise must fail with Conflict and leave v3 intact.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *on_call.lock().unwrap() = Some((entered.clone(), release.clone()));
+    *next_reply.lock().unwrap() = Ok("迟到的 AI 改稿不应覆盖 v3".into());
+
+    let mut c2 = connect(&h).await;
+    assert!(matches!(
+        auth(&mut c2, &key, &dev).await,
+        HubFrame::Welcome(_)
+    ));
+
+    let ob_for_task = ob_id.clone();
+    let ai_task = tokio::spawn(async move {
+        c2.write(
+            "op_rev_race",
+            Command::OutboxAiRevise {
+                outbox: ob_for_task,
+                draft_version: 2,
+                instruction: "精简一下".into(),
+            },
+        )
+        .await
+    });
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .expect("one_shot entered");
+
+    // Concurrent edit bumps v2 -> v3 while AI one_shot is still running.
+    let edit_reply = c
+        .write(
+            "op_edit_v3",
+            Command::OutboxEdit {
+                outbox: ob_id.clone(),
+                draft_version: 2,
+                text: "本人手动改成 v3".into(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        edit_reply,
+        Reply::Written(WriteAck {
+            result: WriteResult::Done,
+            ..
+        })
+    ));
+
+    // Release one_shot -> write tx re-checks draft_version and returns Conflict.
+    release.notify_one();
+    let race_reply = ai_task.await.unwrap();
+    assert!(
+        matches!(
+            race_reply,
+            Reply::Error(ref e)
+                if e.code == ErrorCode::Conflict
+                    && matches!(&e.latest, Some(EntityView::Outbox(v)) if v.draft_version == 3)
+        ),
+        "expected Conflict with latest v3, got {race_reply:?}"
+    );
+    let final_v = store
+        .read({
+            let id = ob_id.0.clone();
+            move |conn| Ok::<_, StoreError>(super::views::outbox(conn, &id)?.unwrap())
+        })
+        .await
+        .unwrap();
+    assert_eq!(final_v.draft_version, 3);
+    assert_eq!(final_v.text, "本人手动改成 v3");
+
+    // 7. AI returning an internal ID is rejected cleanly (rollback, draft stays at v3).
+    *next_reply.lock().unwrap() = Ok("请联系 ou_fake_alex 确认".into());
+    let leak_reply = c
+        .write(
+            "op_rev_leak",
+            Command::OutboxAiRevise {
+                outbox: ob_id.clone(),
+                draft_version: 3,
+                instruction: "加上联系人".into(),
+            },
+        )
+        .await;
+    assert!(matches!(
+        leak_reply,
+        Reply::Error(ref e) if e.code == ErrorCode::Forbidden
+    ));
+    let after_leak = store
+        .read({
+            let id = ob_id.0.clone();
+            move |conn| Ok::<_, StoreError>(super::views::outbox(conn, &id)?.unwrap())
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_leak.draft_version, 3);
+    assert_eq!(after_leak.text, "本人手动改成 v3");
+}

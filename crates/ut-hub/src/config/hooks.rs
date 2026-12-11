@@ -1,0 +1,1035 @@
+//! `/api/v1` project command hooks (`ProjectAdd`, `ProjectGroupSet`, `ProjectPatrolNow`, `ActionRun`).
+//!
+//! Runs inside the `/api/v1` write transaction that records `client_ops`, so retries get the exact
+//! same receipt. After commit, `ProjectPatrolNow` and `ActionRun` wake the dispatcher through
+//! [`Lanes::wake`] (in addition to `change_log`'s seq watch).
+
+use std::path::Path;
+
+use rusqlite::{OptionalExtension, params};
+use serde_json::json;
+use ut_protocol::api::project::{ActionNodeSel, ActionRun, ProjectFile};
+use ut_protocol::api::types::{
+    ActionId, DeviceId, Domain, LaneId, Origin, OriginKind, ProjectId, RoleName,
+};
+use ut_protocol::api::views::{EntityKind, ThreadKind, WorkdirView};
+use ut_protocol::api::{ApiError, Command, ErrorCode, WriteResult};
+
+use super::project::{parse_project, slug_from_name};
+use super::roles::{RoleMode, hub_only, role_mode};
+use super::sha256_hex;
+use crate::api::{CommandHooks, WriteCtx, api_error};
+use crate::lane::{
+    InputKind, InputPayload, LaneError, LaneEvent, LaneSpec, Lanes, ensure_lane, post_in_tx,
+    wire_str,
+};
+use crate::store::{ChangeOp, WriteTx, ids};
+
+/// Maximum characters stored in `projects.group_name`.
+const MAX_GROUP_CHARS: usize = 48;
+
+/// Registered with the `/api/v1` server alongside [`crate::outbox::OutboxHooks`] via
+/// [`crate::api::CompositeHooks`].
+#[derive(Clone, Default)]
+pub struct ProjectHooks {
+    lanes: Option<Lanes>,
+}
+
+impl ProjectHooks {
+    pub fn new(lanes: Lanes) -> Self {
+        Self { lanes: Some(lanes) }
+    }
+}
+
+impl CommandHooks for ProjectHooks {
+    fn write_in_tx(
+        &self,
+        tx: &WriteTx<'_>,
+        ctx: &WriteCtx,
+        cmd: &Command,
+    ) -> Option<Result<WriteResult, Box<ApiError>>> {
+        let r = match cmd {
+            Command::ProjectAdd { path, node } => project_add_in_tx(tx, path, node.as_ref()),
+            Command::ProjectGroupSet { project, group } => {
+                project_group_set_in_tx(tx, project, group.as_deref())
+            }
+            Command::ProjectPatrolNow { project } => project_patrol_now_in_tx(tx, ctx, project),
+            Command::ActionRun { project, action } => action_run_in_tx(tx, ctx, project, action),
+            _ => return None,
+        };
+        Some(r)
+    }
+
+    fn after_commit(&self, cmd: &Command) {
+        let Some(lanes) = &self.lanes else {
+            return;
+        };
+        if matches!(
+            cmd,
+            Command::ProjectPatrolNow { .. } | Command::ActionRun { .. }
+        ) {
+            lanes.wake();
+        }
+    }
+}
+
+fn bad_request(msg: impl Into<String>) -> Box<ApiError> {
+    Box::new(api_error(ErrorCode::BadRequest, msg))
+}
+
+fn not_found(msg: impl Into<String>) -> Box<ApiError> {
+    Box::new(api_error(ErrorCode::NotFound, msg))
+}
+
+fn forbidden(msg: impl Into<String>) -> Box<ApiError> {
+    Box::new(api_error(ErrorCode::Forbidden, msg))
+}
+
+fn internal_err(e: impl std::fmt::Display) -> Box<ApiError> {
+    tracing::warn!(error = %e, "project hook failed");
+    Box::new(api_error(ErrorCode::Internal, "internal error"))
+}
+
+fn lane_err(e: LaneError) -> Box<ApiError> {
+    match e {
+        LaneError::UnknownLane(l) => not_found(format!("no such thread {l}")),
+        LaneError::Store(s) => internal_err(s),
+        other => Box::new(api_error(ErrorCode::Conflict, other.to_string())),
+    }
+}
+
+fn normalize_group(group: Option<&str>) -> Option<String> {
+    group
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(MAX_GROUP_CHARS).collect())
+}
+
+fn basename_from_path(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("project")
+        .to_owned()
+}
+
+fn unique_slug(tx: &WriteTx<'_>, base: &str) -> rusqlite::Result<String> {
+    let base = if base.is_empty() { "project" } else { base };
+    let exists = |candidate: &str| -> rusqlite::Result<bool> {
+        tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM projects WHERE slug = ?1)")?
+            .query_row([candidate], |r| r.get(0))
+    };
+    if !exists(base)? {
+        return Ok(base.to_owned());
+    }
+    for n in 2..100u32 {
+        let suffix = format!("-{n}");
+        let prefix: String = base
+            .chars()
+            .take(64usize.saturating_sub(suffix.len()))
+            .collect();
+        let candidate = format!("{}{suffix}", prefix.trim_end_matches('-'));
+        if !exists(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    loop {
+        let suffix = format!("-{:04x}", fastrand::u16(..));
+        let prefix: String = base
+            .chars()
+            .take(64usize.saturating_sub(suffix.len()))
+            .collect();
+        let candidate = format!("{}{suffix}", prefix.trim_end_matches('-'));
+        if !exists(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+}
+
+fn project_add_in_tx(
+    tx: &WriteTx<'_>,
+    path: &str,
+    node: Option<&DeviceId>,
+) -> Result<WriteResult, Box<ApiError>> {
+    let root_path = path.trim();
+    if root_path.is_empty() {
+        return Err(bad_request("project path cannot be empty"));
+    }
+    if root_path.chars().any(char::is_control) {
+        return Err(bad_request("project path contains control characters"));
+    }
+    let node_id = node
+        .map(|d| d.0.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let fallback_name = basename_from_path(root_path);
+    let yaml_path = Path::new(root_path).join("ut-project.yaml");
+
+    let (name, base_slug, group_name, config_path, config_hash, config_json, config_error, role) =
+        match std::fs::read_to_string(&yaml_path) {
+            Ok(yaml) => match parse_project(&yaml) {
+                Ok(parsed) => {
+                    let name = parsed.file.name.trim().to_owned();
+                    let group = normalize_group(parsed.file.group.as_deref());
+                    let default_role = parsed
+                        .file
+                        .roles
+                        .as_ref()
+                        .and_then(|r| r.default)
+                        .map(|r| wire_str(&r))
+                        .unwrap_or_else(|| "main".to_owned());
+                    let json = serde_json::to_string(&parsed.file).map_err(internal_err)?;
+                    (
+                        name,
+                        parsed.slug,
+                        group,
+                        Some(yaml_path.to_string_lossy().into_owned()),
+                        Some(parsed.hash),
+                        Some(json),
+                        None,
+                        default_role,
+                    )
+                }
+                Err(err) => (
+                    fallback_name.clone(),
+                    slug_from_name(&fallback_name),
+                    None,
+                    Some(yaml_path.to_string_lossy().into_owned()),
+                    Some(sha256_hex(yaml.as_bytes())),
+                    None,
+                    Some(err.issues().join("; ")),
+                    "main".to_owned(),
+                ),
+            },
+            Err(_) => (
+                fallback_name.clone(),
+                slug_from_name(&fallback_name),
+                None,
+                None,
+                None,
+                None,
+                None,
+                "main".to_owned(),
+            ),
+        };
+
+    let slug = unique_slug(tx, &base_slug).map_err(internal_err)?;
+    let id = ids::new_id("pj");
+    let now = tx.now();
+    tx.prepare_cached(
+        "INSERT INTO projects(id, slug, name, node_id, root_path, config_path, config_hash,
+                              config_json, config_error, default_role, group_name, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+    )
+    .map_err(internal_err)?
+    .execute(params![
+        id,
+        slug,
+        name,
+        node_id,
+        root_path,
+        config_path,
+        config_hash,
+        config_json,
+        config_error,
+        role,
+        group_name,
+        now,
+    ])
+    .map_err(internal_err)?;
+    tx.emit(EntityKind::Project, &id, ChangeOp::Upsert)
+        .map_err(internal_err)?;
+    Ok(WriteResult::ProjectAdded {
+        project: ProjectId(id),
+    })
+}
+
+fn project_group_set_in_tx(
+    tx: &WriteTx<'_>,
+    project: &ProjectId,
+    group: Option<&str>,
+) -> Result<WriteResult, Box<ApiError>> {
+    let exists: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NULL)",
+        )
+        .map_err(internal_err)?
+        .query_row([&project.0], |r| r.get(0))
+        .map_err(internal_err)?;
+    if !exists {
+        return Err(not_found("no such project"));
+    }
+    let normalized = normalize_group(group);
+    tx.prepare_cached(
+        "UPDATE projects SET group_name = ?2, updated_at = ?3 WHERE id = ?1 AND archived_at IS NULL",
+    )
+    .map_err(internal_err)?
+    .execute(params![project.0, normalized, tx.now()])
+    .map_err(internal_err)?;
+    tx.emit(EntityKind::Project, &project.0, ChangeOp::Upsert)
+        .map_err(internal_err)?;
+    Ok(WriteResult::Done)
+}
+
+struct ActiveProject {
+    name: String,
+    node_id: Option<String>,
+    root_path: String,
+    config_json: Option<String>,
+}
+
+fn load_active_project(
+    tx: &WriteTx<'_>,
+    project: &ProjectId,
+) -> Result<ActiveProject, Box<ApiError>> {
+    tx.prepare_cached(
+        "SELECT name, node_id, root_path, config_json FROM projects
+         WHERE id = ?1 AND archived_at IS NULL",
+    )
+    .map_err(internal_err)?
+    .query_row([&project.0], |r| {
+        Ok(ActiveProject {
+            name: r.get(0)?,
+            node_id: r.get(1)?,
+            root_path: r.get(2)?,
+            config_json: r.get(3)?,
+        })
+    })
+    .optional()
+    .map_err(internal_err)?
+    .ok_or_else(|| not_found("no such project"))
+}
+
+fn project_patrol_now_in_tx(
+    tx: &WriteTx<'_>,
+    ctx: &WriteCtx,
+    project: &ProjectId,
+) -> Result<WriteResult, Box<ApiError>> {
+    let ActiveProject {
+        name,
+        node_id,
+        root_path,
+        config_json,
+    } = load_active_project(tx, project)?;
+    let file: Option<ProjectFile> = config_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok());
+    // Patrol role is strictly read-only (`ReadOnlyRole` -> Patrol | Review).
+    let patrol_role = file
+        .as_ref()
+        .and_then(|f| f.roles.as_ref())
+        .and_then(|r| r.patrol)
+        .map(RoleName::from)
+        .unwrap_or(RoleName::Patrol);
+
+    let lane = LaneId(format!("patrol:{}", project.0));
+    let mut spec = LaneSpec::new(lane.0.clone(), ThreadKind::Task, Domain::Work, patrol_role);
+    spec.title = Some(format!("巡检 · {name}").chars().take(200).collect());
+    spec.project_id = Some(project.clone());
+    spec.workdir = Some(WorkdirView {
+        node: node_id.clone().map(DeviceId),
+        path: root_path.clone(),
+        branch: None,
+        worktree: false,
+    });
+    spec.created_by_device = Some(ctx.device.clone());
+    ensure_lane(tx, &spec).map_err(lane_err)?;
+
+    let now = tx.now();
+    tx.prepare_cached(
+        "INSERT INTO patrols(project_id, status, started_at) VALUES (?1, 'running', ?2)",
+    )
+    .map_err(internal_err)?
+    .execute(params![project.0, now])
+    .map_err(internal_err)?;
+    let patrol_id = tx.last_insert_rowid();
+
+    let mut prompt = format!(
+        "立即巡检项目「{name}」\n根目录：{root_path}\n触发来源：手动巡检（{}）",
+        ctx.surface
+    );
+    if let Some(notes) = file
+        .as_ref()
+        .and_then(|f| f.patrol.as_ref())
+        .and_then(|p| p.notes.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        prompt.push_str(&format!("\n巡检说明：{notes}"));
+    }
+
+    post_in_tx(
+        tx,
+        &LaneEvent {
+            lane: lane.clone(),
+            kind: InputKind::Patrol,
+            source: "project_patrol".into(),
+            source_msg_id: format!(
+                "patrol:{}:{}:{}",
+                project.0, ctx.device.0, ctx.client_op_id.0
+            ),
+            origin: Origin {
+                kind: OriginKind::Job,
+                label: "patrol".into(),
+            },
+            device: Some(ctx.device.clone()),
+            payload: InputPayload {
+                text: prompt,
+                data: json!({
+                    "patrol_id": patrol_id,
+                    "project_id": project.0,
+                    "project_name": name,
+                    "root_path": root_path,
+                    "trigger": "manual",
+                    "surface": ctx.surface,
+                }),
+                ..InputPayload::default()
+            },
+            not_before: None,
+        },
+    )
+    .map_err(lane_err)?;
+
+    tx.prepare_cached("UPDATE lanes SET last_item_at = ?2 WHERE id = ?1")
+        .map_err(internal_err)?
+        .execute(params![lane.0, now])
+        .map_err(internal_err)?;
+    tx.emit(EntityKind::Project, &project.0, ChangeOp::Upsert)
+        .map_err(internal_err)?;
+    tx.emit(EntityKind::Thread, &lane.0, ChangeOp::Upsert)
+        .map_err(internal_err)?;
+    Ok(WriteResult::Done)
+}
+
+fn action_run_in_tx(
+    tx: &WriteTx<'_>,
+    ctx: &WriteCtx,
+    project: &ProjectId,
+    action: &ActionId,
+) -> Result<WriteResult, Box<ApiError>> {
+    let ActiveProject {
+        name,
+        node_id,
+        root_path,
+        config_json,
+    } = load_active_project(tx, project)?;
+    let file: ProjectFile = config_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .ok_or_else(|| not_found("project has no configured actions"))?;
+    let spec = file
+        .actions
+        .iter()
+        .find(|a| a.id == *action)
+        .ok_or_else(|| not_found(format!("no such action `{action}`")))?;
+
+    let project_default_role = file.roles.as_ref().and_then(|r| r.default);
+    let (role, prompt, mode) = match &spec.run {
+        ActionRun::Agent(agent_run) => {
+            let role = agent_run
+                .role
+                .or(project_default_role)
+                .unwrap_or(RoleName::Main);
+            if hub_only(role) || role_mode(role) == RoleMode::OneShot {
+                return Err(forbidden("this role cannot hold an action thread"));
+            }
+            (role, agent_run.prompt.clone(), "agent")
+        }
+        ActionRun::Command(cmd_run) => {
+            let role = project_default_role
+                .filter(|r| !hub_only(*r) && role_mode(*r) != RoleMode::OneShot)
+                .unwrap_or(RoleName::Main);
+            let text = format!(
+                "执行项目「{name}」一键动作「{}」：\n```sh\n{}\n```",
+                spec.title, cmd_run.command
+            );
+            (role, text, "command")
+        }
+    };
+
+    let workdir_path = match spec.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(rel) => Path::new(&root_path)
+            .join(rel)
+            .to_string_lossy()
+            .into_owned(),
+        None => root_path.clone(),
+    };
+    let workdir_node = match &spec.node {
+        Some(ActionNodeSel::Named(named)) => tx
+            .prepare_cached(
+                "SELECT id FROM devices WHERE role = 'node' AND removed_at IS NULL AND name = ?1 LIMIT 1",
+            )
+            .map_err(internal_err)?
+            .query_row([&named.node], |r| r.get::<_, String>(0))
+            .optional()
+            .map_err(internal_err)?
+            .or(node_id)
+            .map(DeviceId),
+        _ => node_id.map(DeviceId),
+    };
+
+    let lane = LaneId(ids::new_id("act").replacen('_', ":", 1));
+    let mut lane_spec = LaneSpec::new(lane.0.clone(), ThreadKind::Action, Domain::Work, role);
+    lane_spec.title = Some(format!("动作：{}", spec.title).chars().take(200).collect());
+    lane_spec.project_id = Some(project.clone());
+    lane_spec.workdir = Some(WorkdirView {
+        node: workdir_node,
+        path: workdir_path,
+        branch: None,
+        worktree: false,
+    });
+    lane_spec.created_by_device = Some(ctx.device.clone());
+    ensure_lane(tx, &lane_spec).map_err(lane_err)?;
+
+    let now = tx.now();
+    post_in_tx(
+        tx,
+        &LaneEvent {
+            lane: lane.clone(),
+            kind: InputKind::System,
+            source: "action".into(),
+            source_msg_id: format!(
+                "action:{}:{}:{}:{}",
+                project.0, action.0, ctx.device.0, ctx.client_op_id.0
+            ),
+            origin: Origin {
+                kind: OriginKind::Owner,
+                label: format!("action@{}", ctx.surface),
+            },
+            device: Some(ctx.device.clone()),
+            payload: InputPayload {
+                text: prompt,
+                data: json!({
+                    "project_id": project.0,
+                    "action_id": action.0,
+                    "action_title": spec.title,
+                    "mode": mode,
+                }),
+                ..InputPayload::default()
+            },
+            not_before: None,
+        },
+    )
+    .map_err(lane_err)?;
+
+    tx.prepare_cached("UPDATE lanes SET last_item_at = ?2 WHERE id = ?1")
+        .map_err(internal_err)?
+        .execute(params![lane.0, now])
+        .map_err(internal_err)?;
+    Ok(WriteResult::ActionStarted { lane })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+    use ut_protocol::api::types::{ClientOpId, OutboxId};
+    use ut_protocol::api::views::{
+        ChannelKind, Identity, OutboxMeta, PatrolStatus, ProjectView, ThreadView,
+    };
+
+    use super::*;
+    use crate::api::{CompositeHooks, views};
+    use crate::outbox::{Outbox, OutboxHooks, SendRequest};
+    use crate::store::{Store, StoreError, StoreOptions};
+
+    fn ctx(op: &str) -> WriteCtx {
+        WriteCtx {
+            device: DeviceId("dev_test".into()),
+            client_op_id: ClientOpId(op.into()),
+            surface: "desktop".into(),
+        }
+    }
+
+    async fn run_cmd(
+        store: &Store,
+        hooks: &Arc<dyn CommandHooks>,
+        op: &str,
+        cmd: Command,
+    ) -> Result<WriteResult, Box<ApiError>> {
+        let h = hooks.clone();
+        let c = cmd.clone();
+        let wctx = ctx(op);
+        let out = store
+            .write(move |tx| Ok::<_, StoreError>(h.write_in_tx(tx, &wctx, &c).expect("handled")))
+            .await
+            .unwrap();
+        if out.is_ok() {
+            hooks.after_commit(&cmd);
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn project_add_reads_yaml_and_falls_back_with_unique_slugs() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+        let lanes = Lanes::new(store.clone());
+        let hooks: Arc<dyn CommandHooks> = Arc::new(ProjectHooks::new(lanes));
+
+        // 1. Directory with valid `ut-project.yaml` including `group`, `roles`, and `actions`.
+        let p1_dir = dir.path().join("harbor");
+        std::fs::create_dir_all(&p1_dir).unwrap();
+        std::fs::write(
+            p1_dir.join("ut-project.yaml"),
+            r#"
+version: 1
+name: Harbor Roster
+slug: harbor-roster
+group: 核心研发
+roles:
+  default: main
+  patrol: patrol
+patrol:
+  every: 2h
+  notes: 检查阻断 PR 与发件箱
+actions:
+  - id: test
+    title: 跑单测
+    run: { command: "cargo test" }
+    cwd: crates/core
+  - id: triage-pr
+    title: 整理 PR
+    run: { prompt: "汇总本周打开的 PR 风险", role: main }
+"#,
+        )
+        .unwrap();
+
+        let WriteResult::ProjectAdded { project: p1 } = run_cmd(
+            &store,
+            &hooks,
+            "add1",
+            Command::ProjectAdd {
+                path: p1_dir.to_string_lossy().into_owned(),
+                node: None,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected ProjectAdded");
+        };
+
+        let view1 = store
+            .read({
+                let id = p1.0.clone();
+                move |c| Ok::<_, StoreError>(views::project(c, &id)?.unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!(view1.name, "Harbor Roster");
+        assert_eq!(view1.group.as_deref(), Some("核心研发"));
+        assert_eq!(view1.actions.len(), 2);
+        assert!(view1.config.hash.is_some());
+        assert!(view1.config.error.is_none());
+
+        // Emitted `EntityKind::Project` in change_log.
+        let emitted: i64 = store
+            .read({
+                let id = p1.0.clone();
+                move |c| {
+                    Ok::<_, StoreError>(c.query_row(
+                        "SELECT count(*) FROM change_log WHERE entity = 'project' AND ref = ?1",
+                        [&id],
+                        |r| r.get(0),
+                    )?)
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(emitted, 1);
+
+        // 2. Directories without `ut-project.yaml` sharing the same basename get distinct slugs.
+        let dup_a = dir.path().join("a").join("my-app");
+        let dup_b = dir.path().join("b").join("my-app");
+        std::fs::create_dir_all(&dup_a).unwrap();
+        std::fs::create_dir_all(&dup_b).unwrap();
+        let WriteResult::ProjectAdded { project: p2 } = run_cmd(
+            &store,
+            &hooks,
+            "add2",
+            Command::ProjectAdd {
+                path: dup_a.to_string_lossy().into_owned(),
+                node: Some(DeviceId("node_mac".into())),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected ProjectAdded");
+        };
+        let WriteResult::ProjectAdded { project: p3 } = run_cmd(
+            &store,
+            &hooks,
+            "add3",
+            Command::ProjectAdd {
+                path: dup_b.to_string_lossy().into_owned(),
+                node: None,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected ProjectAdded");
+        };
+        assert_ne!(p2, p3);
+        let slugs: (String, String) = store
+            .read({
+                let (id2, id3) = (p2.0.clone(), p3.0.clone());
+                move |c| {
+                    Ok::<_, StoreError>((
+                        c.query_row("SELECT slug FROM projects WHERE id = ?1", [&id2], |r| {
+                            r.get(0)
+                        })?,
+                        c.query_row("SELECT slug FROM projects WHERE id = ?1", [&id3], |r| {
+                            r.get(0)
+                        })?,
+                    ))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(slugs.0, "my-app");
+        assert_eq!(slugs.1, "my-app-2");
+
+        // 3. Empty path is rejected with BadRequest.
+        let err = run_cmd(
+            &store,
+            &hooks,
+            "add_empty",
+            Command::ProjectAdd {
+                path: "   ".into(),
+                node: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadRequest);
+    }
+
+    #[tokio::test]
+    async fn project_group_set_updates_truncates_and_clears() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+        let hooks: Arc<dyn CommandHooks> = Arc::new(ProjectHooks::new(Lanes::new(store.clone())));
+
+        let pdir = dir.path().join("solo");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let WriteResult::ProjectAdded { project } = run_cmd(
+            &store,
+            &hooks,
+            "add",
+            Command::ProjectAdd {
+                path: pdir.to_string_lossy().into_owned(),
+                node: None,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected ProjectAdded");
+        };
+
+        // Long group name is trimmed and capped at 48 chars.
+        let long = format!("  {}  ", "组".repeat(60));
+        let res = run_cmd(
+            &store,
+            &hooks,
+            "grp1",
+            Command::ProjectGroupSet {
+                project: project.clone(),
+                group: Some(long),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, WriteResult::Done);
+        let view = store
+            .read({
+                let id = project.0.clone();
+                move |c| Ok::<_, StoreError>(views::project(c, &id)?.unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!(view.group.as_deref().map(|s| s.chars().count()), Some(48));
+
+        // Blank string clears `projects.group_name` to NULL.
+        run_cmd(
+            &store,
+            &hooks,
+            "grp2",
+            Command::ProjectGroupSet {
+                project: project.clone(),
+                group: Some("   ".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let view = store
+            .read({
+                let id = project.0.clone();
+                move |c| Ok::<_, StoreError>(views::project(c, &id)?.unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!(view.group, None);
+
+        // Missing project returns NotFound.
+        let err = run_cmd(
+            &store,
+            &hooks,
+            "grp_missing",
+            Command::ProjectGroupSet {
+                project: ProjectId("pj_missing".into()),
+                group: Some("A".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn project_patrol_now_and_action_run_post_inputs_and_wake_lanes() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+        let lanes = Lanes::new(store.clone());
+        let hooks: Arc<dyn CommandHooks> = Arc::new(ProjectHooks::new(lanes.clone()));
+
+        let pdir = dir.path().join("ops");
+        std::fs::create_dir_all(&pdir).unwrap();
+        std::fs::write(
+            pdir.join("ut-project.yaml"),
+            r#"
+version: 1
+name: Ops Console
+patrol:
+  every: 1h
+  notes: 关注线上延迟
+actions:
+  - id: deploy-check
+    title: 发布前检查
+    run: { command: "cargo check" }
+    cwd: sub
+  - id: summarize
+    title: 生成周报
+    run: { prompt: "整理本周变更" }
+  - id: bad-oneshot
+    title: 非法角色动作
+    run: { prompt: "只出文字", role: draft }
+"#,
+        )
+        .unwrap();
+        let WriteResult::ProjectAdded { project } = run_cmd(
+            &store,
+            &hooks,
+            "add",
+            Command::ProjectAdd {
+                path: pdir.to_string_lossy().into_owned(),
+                node: None,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected ProjectAdded");
+        };
+
+        // 1. ProjectPatrolNow ensures `patrol:<id>` lane, inserts running patrol, posts input, wakes lanes.
+        let wake = lanes.wake_handle();
+        let woke = wake.notified();
+        let res = run_cmd(
+            &store,
+            &hooks,
+            "patrol1",
+            Command::ProjectPatrolNow {
+                project: project.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, WriteResult::Done);
+        tokio::time::timeout(Duration::from_secs(1), woke)
+            .await
+            .expect("ProjectPatrolNow must wake lanes");
+
+        let patrol_lane = format!("patrol:{}", project.0);
+        let (view, input_text, lane_role): (ProjectView, String, String) = store
+            .read({
+                let pid = project.0.clone();
+                let lid = patrol_lane.clone();
+                move |c| {
+                    let view = views::project(c, &pid)?.unwrap();
+                    let input_text: String = c.query_row(
+                        "SELECT payload_json FROM inputs WHERE lane = ?1 AND kind = 'patrol'",
+                        [&lid],
+                        |r| r.get(0),
+                    )?;
+                    let lane_role: String =
+                        c.query_row("SELECT role FROM lanes WHERE id = ?1", [&lid], |r| r.get(0))?;
+                    Ok::<_, StoreError>((view, input_text, lane_role))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(view.patrol.status, PatrolStatus::Running);
+        assert_eq!(lane_role, "patrol");
+        assert!(input_text.contains("Ops Console"));
+        assert!(input_text.contains("关注线上延迟"));
+
+        // 2. ActionRun (command + cwd) creates `act:...` lane, posts input, wakes lanes, returns ActionStarted.
+        let woke = wake.notified();
+        let WriteResult::ActionStarted { lane: cmd_lane } = run_cmd(
+            &store,
+            &hooks,
+            "act1",
+            Command::ActionRun {
+                project: project.clone(),
+                action: ActionId("deploy-check".into()),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected ActionStarted");
+        };
+        tokio::time::timeout(Duration::from_secs(1), woke)
+            .await
+            .expect("ActionRun must wake lanes");
+        assert!(cmd_lane.0.starts_with("act:"));
+        let (thread, input_payload): (ThreadView, String) = store
+            .read({
+                let lid = cmd_lane.0.clone();
+                move |c| {
+                    let thread = views::thread(c, &lid)?.unwrap();
+                    let payload: String = c.query_row(
+                        "SELECT payload_json FROM inputs WHERE lane = ?1",
+                        [&lid],
+                        |r| r.get(0),
+                    )?;
+                    Ok::<_, StoreError>((thread, payload))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(thread.kind, ThreadKind::Action);
+        assert_eq!(thread.project_id.as_ref(), Some(&project));
+        assert!(thread.workdir.unwrap().path.ends_with("sub"));
+        assert!(input_payload.contains("cargo check"));
+
+        // 3. ActionRun (agent) works too; unknown action -> NotFound; one-shot role -> Forbidden.
+        let WriteResult::ActionStarted { lane: agent_lane } = run_cmd(
+            &store,
+            &hooks,
+            "act2",
+            Command::ActionRun {
+                project: project.clone(),
+                action: ActionId("summarize".into()),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected ActionStarted");
+        };
+        assert_ne!(cmd_lane, agent_lane);
+
+        let err = run_cmd(
+            &store,
+            &hooks,
+            "act_missing",
+            Command::ActionRun {
+                project: project.clone(),
+                action: ActionId("nope".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::NotFound);
+
+        let err = run_cmd(
+            &store,
+            &hooks,
+            "act_oneshot",
+            Command::ActionRun {
+                project: project.clone(),
+                action: ActionId("bad-oneshot".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Forbidden);
+    }
+
+    #[tokio::test]
+    async fn composite_hooks_routes_outbox_and_project_commands() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+        let lanes = Lanes::new(store.clone());
+        lanes.ensure_main().await.unwrap();
+        let outbox = Outbox::new(store.clone());
+        let hooks: Arc<dyn CommandHooks> = Arc::new(CompositeHooks::new(vec![
+            Arc::new(OutboxHooks::new(outbox.clone())),
+            Arc::new(ProjectHooks::new(lanes)),
+        ]));
+
+        // Project command goes through ProjectHooks.
+        let pdir = dir.path().join("comp");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let WriteResult::ProjectAdded { project } = run_cmd(
+            &store,
+            &hooks,
+            "c1",
+            Command::ProjectAdd {
+                path: pdir.to_string_lossy().into_owned(),
+                node: None,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected ProjectAdded");
+        };
+        assert!(project.0.starts_with("pj_"));
+
+        // Outbox command goes through OutboxHooks.
+        store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO names(kind, ref, display, updated_at) VALUES ('chat', 'oc_fake_comp', '组合测试群', 0)",
+                    [],
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+        let rec = outbox
+            .enqueue(SendRequest {
+                origin_lane: "console:main".into(),
+                origin_run: None,
+                origin: Origin {
+                    kind: OriginKind::Owner,
+                    label: "owner@desktop".into(),
+                },
+                project_id: Some(project.0.clone()),
+                outbound_id: None,
+                channel: ChannelKind::FeishuChat,
+                target_ref: "oc_fake_comp".into(),
+                identity: Identity::Owner,
+                confirm: true,
+                body: "测试组合钩子预检".into(),
+                meta: OutboxMeta::default(),
+                send_by: None,
+            })
+            .await
+            .unwrap();
+        let WriteResult::Preflight(pf) = run_cmd(
+            &store,
+            &hooks,
+            "c2",
+            Command::OutboxPreflight {
+                outbox: OutboxId(rec.outbox_id),
+                draft_version: 1,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected Preflight");
+        };
+        assert!(pf.ok);
+    }
+}

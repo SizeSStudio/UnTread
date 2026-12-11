@@ -683,6 +683,13 @@
       },
       "type": "array"
     },
+    "group": {
+      "description": "项目分组（可选；用于桌面端高并发分组折叠）。",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "name": {
       "type": "string"
     },

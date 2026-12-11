@@ -458,6 +458,37 @@ pub struct DeliveryError {
     pub action_hint: Option<String>,
 }
 
+/// 飞书结构化卡片的一个键值字段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FeishuCardField {
+    pub label: String,
+    pub value: String,
+}
+
+/// 飞书结构化卡片的动作按钮描述。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FeishuCardAction {
+    pub label: String,
+    #[serde(default)]
+    pub primary: bool,
+}
+
+/// 飞书结构化卡片元数据（仅飞书渠道使用，自动参与 `outbox_preimage_v2` 哈希锁）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct FeishuCardSpec {
+    pub header: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<FeishuCardField>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<FeishuCardAction>,
+}
+
 /// 外发的附加信息，和正文一起进 `content_hash`（`policy::outbox_preimage`）。
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
 pub struct OutboxMeta {
@@ -470,6 +501,9 @@ pub struct OutboxMeta {
     /// 回复哪条（群消息、邮件、评论）；内部定位，不显示给人。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
+    /// 飞书结构化卡片元数据（仅飞书渠道使用；`None` 时跳过序列化以保持既有哈希字节一致）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feishu_card: Option<FeishuCardSpec>,
 }
 
 /// 一条外发。`OutboxEdit` 在同一行原地升版：`draft_version` 加一、重算 `content_hash`、
@@ -690,6 +724,8 @@ pub struct SourceView {
 pub struct ProjectView {
     pub id: ProjectId,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub dirs: Vec<ProjectDirView>,
     pub config: ProjectConfigState,
     pub patrol: PatrolView,

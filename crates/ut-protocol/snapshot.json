@@ -1847,6 +1847,33 @@
           "type": "object"
         },
         {
+          "description": "发件箱内联 AI 改稿：由 `draft` 角色按指令改写正文，原地升版并清空既有批准与预检。",
+          "properties": {
+            "cmd": {
+              "const": "outbox_ai_revise",
+              "type": "string"
+            },
+            "draft_version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "instruction": {
+              "type": "string"
+            },
+            "outbox": {
+              "$ref": "#/$defs/OutboxId"
+            }
+          },
+          "required": [
+            "cmd",
+            "outbox",
+            "draft_version",
+            "instruction"
+          ],
+          "type": "object"
+        },
+        {
           "description": "允许手动重试的状态由 [`policy::outbox_retryable`] 唯一定义（`failed | expired | awaiting_auth | unknown`；\n`unknown` 绝不自动重发，仅允许用户核实卡片上「可能已发出」提示后手动重试）。\n客户端必须携带当前确认过的 `draft_version`；旧客户端不带（`None`）时主侧按拒绝处理。\n要确认的行只有当前版已获批才能重试（没批的过期行先改稿，开新卡）；`unknown` 的重试必须带\n`confirm_maybe_sent = true`（本人核实过「可能已发出」），缺省 `false` 时主侧拒绝。",
           "properties": {
             "cmd": {
@@ -1901,6 +1928,29 @@
           "required": [
             "cmd",
             "path"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "设置或清除项目分组（`group` 为 `None` 或空白串时清除分组）。",
+          "properties": {
+            "cmd": {
+              "const": "project_group_set",
+              "type": "string"
+            },
+            "group": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "project": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "cmd",
+            "project"
           ],
           "type": "object"
         },
@@ -3083,6 +3133,80 @@
         "version",
         "pinned",
         "probe"
+      ],
+      "type": "object"
+    },
+    "FeishuCardAction": {
+      "description": "飞书结构化卡片的动作按钮描述。",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "primary": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "label"
+      ],
+      "type": "object"
+    },
+    "FeishuCardField": {
+      "description": "飞书结构化卡片的一个键值字段。",
+      "properties": {
+        "label": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "label",
+        "value"
+      ],
+      "type": "object"
+    },
+    "FeishuCardSpec": {
+      "description": "飞书结构化卡片元数据（仅飞书渠道使用，自动参与 `outbox_preimage_v2` 哈希锁）。",
+      "properties": {
+        "actions": {
+          "items": {
+            "$ref": "#/$defs/FeishuCardAction"
+          },
+          "type": "array"
+        },
+        "fields": {
+          "items": {
+            "$ref": "#/$defs/FeishuCardField"
+          },
+          "type": "array"
+        },
+        "header": {
+          "type": "string"
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tone": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "header"
       ],
       "type": "object"
     },
@@ -4805,6 +4929,17 @@
           },
           "type": "array"
         },
+        "feishu_card": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FeishuCardSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "飞书结构化卡片元数据（仅飞书渠道使用；`None` 时跳过序列化以保持既有哈希字节一致）。"
+        },
         "reply_to": {
           "description": "回复哪条（群消息、邮件、评论）；内部定位，不显示给人。",
           "type": [
@@ -5355,6 +5490,13 @@
           },
           "type": "array"
         },
+        "group": {
+          "description": "项目分组（可选；用于桌面端高并发分组折叠）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "name": {
           "type": "string"
         },
@@ -5537,6 +5679,12 @@
             "$ref": "#/$defs/ProjectDirView"
           },
           "type": "array"
+        },
+        "group": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "id": {
           "$ref": "#/$defs/ProjectId"
@@ -8284,6 +8432,28 @@
           },
           "required": [
             "kind"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "draft_version": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "kind": {
+              "const": "outbox_revised",
+              "type": "string"
+            },
+            "outbox": {
+              "$ref": "#/$defs/OutboxId"
+            }
+          },
+          "required": [
+            "kind",
+            "outbox",
+            "draft_version"
           ],
           "type": "object"
         },

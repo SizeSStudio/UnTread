@@ -147,6 +147,16 @@ impl EnqueueOutboxRequest {
                 "subject and cc are only supported for email".into(),
             ));
         }
+        if self.meta.feishu_card.is_some()
+            && !matches!(
+                self.channel,
+                ChannelKind::FeishuChat | ChannelKind::FeishuDm
+            )
+        {
+            return Err(OutboxPortError::Invalid(
+                "feishu_card is only supported for Feishu channels".into(),
+            ));
+        }
         Ok(())
     }
 

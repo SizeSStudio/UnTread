@@ -800,3 +800,7 @@ ALTER TABLE reviews ADD COLUMN changed_json TEXT NOT NULL DEFAULT '[]';  -- Turn
 ALTER TABLE runs ADD COLUMN native_tools_open INTEGER NOT NULL DEFAULT 0;  -- 1 = agent 关不掉原生工具（agy、pi 跑轻活）
 CREATE TRIGGER cl_runs_tools AFTER UPDATE OF native_tools_open ON runs BEGIN
   INSERT INTO change_log(ts, entity, ref, op) VALUES (CAST(unixepoch('subsec') * 1000 AS INTEGER), 'run', NEW.id, 'upsert'); END;
+
+-- @migration 6：项目分组字段（桌面端高并发分组折叠，v0.30 S1）。
+PRAGMA user_version = 6;
+ALTER TABLE projects ADD COLUMN group_name TEXT;

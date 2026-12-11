@@ -41,7 +41,7 @@ use ut_protocol::api::policy::{outbox_preimage_v2, outbox_retryable};
 use ut_protocol::api::types::{LaneId, Origin, OriginKind, OutboundId, ProjectId, RunId};
 use ut_protocol::api::views::{
     ApprovalOption, ApprovalOptionKind, ApprovalStatus, ChannelKind, Identity, OutboxMeta,
-    OutboxStatus,
+    OutboxStatus, Preflight, PreflightCheck,
 };
 
 use crate::feishu::internal_id::{contains_internal_id, replace_internal_ids};
@@ -758,6 +758,29 @@ fn check_single_line(what: &str, text: &str) -> Result<(), OutboxError> {
     Ok(())
 }
 
+pub(crate) fn meta_contains_internal_id(meta: &OutboxMeta) -> bool {
+    if meta.subject.as_deref().is_some_and(contains_internal_id) {
+        return true;
+    }
+    if meta.cc.iter().any(|c| contains_internal_id(c)) {
+        return true;
+    }
+    if let Some(card) = &meta.feishu_card
+        && (contains_internal_id(&card.header)
+            || card.tag.as_deref().is_some_and(contains_internal_id)
+            || card.tone.as_deref().is_some_and(contains_internal_id)
+            || card.note.as_deref().is_some_and(contains_internal_id)
+            || card
+                .fields
+                .iter()
+                .any(|f| contains_internal_id(&f.label) || contains_internal_id(&f.value))
+            || card.actions.iter().any(|a| contains_internal_id(&a.label)))
+    {
+        return true;
+    }
+    false
+}
+
 fn validate_content(
     channel: ChannelKind,
     meta: &OutboxMeta,
@@ -770,6 +793,33 @@ fn validate_content(
         return Err(OutboxError::Invalid(
             "subject and cc are only supported for email".into(),
         ));
+    }
+    if let Some(card) = &meta.feishu_card {
+        if !matches!(channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm) {
+            return Err(OutboxError::Invalid(
+                "feishu_card is only supported for Feishu channels".into(),
+            ));
+        }
+        if card.header.trim().is_empty() {
+            return Err(OutboxError::Invalid("feishu_card.header is empty".into()));
+        }
+        check_text("feishu_card.header", &card.header)?;
+        if let Some(tag) = &card.tag {
+            check_text("feishu_card.tag", tag)?;
+        }
+        if let Some(tone) = &card.tone {
+            check_text("feishu_card.tone", tone)?;
+        }
+        if let Some(note) = &card.note {
+            check_text("feishu_card.note", note)?;
+        }
+        for field in &card.fields {
+            check_text("feishu_card.field.label", &field.label)?;
+            check_text("feishu_card.field.value", &field.value)?;
+        }
+        for action in &card.actions {
+            check_text("feishu_card.action.label", &action.label)?;
+        }
     }
     check_text("body", body)?;
     if let Some(s) = &meta.subject {
@@ -808,25 +858,30 @@ fn validate(req: &SendRequest) -> Result<(), OutboxError> {
     Ok(())
 }
 
-/// Row fields the decision and edit paths need.
-struct OutboxRow {
-    id: String,
-    origin_lane: String,
-    status: String,
-    identity: Identity,
-    channel: ChannelKind,
-    target_ref: String,
-    target_display: String,
-    meta: OutboxMeta,
-    draft_version: u32,
-    approval_id: Option<String>,
+/// Row fields the decision, preflight, and edit paths need.
+pub(crate) struct OutboxRow {
+    pub(crate) id: String,
+    pub(crate) origin_lane: String,
+    pub(crate) status: String,
+    pub(crate) identity: Identity,
+    pub(crate) channel: ChannelKind,
+    pub(crate) target_ref: String,
+    pub(crate) target_display: String,
+    pub(crate) body: String,
+    pub(crate) content_hash: String,
+    pub(crate) meta: OutboxMeta,
+    pub(crate) draft_version: u32,
+    pub(crate) approval_id: Option<String>,
 }
 
-fn load_outbox(tx: &rusqlite::Connection, id: &str) -> Result<Option<OutboxRow>, OutboxError> {
+pub(crate) fn load_outbox(
+    tx: &rusqlite::Connection,
+    id: &str,
+) -> Result<Option<OutboxRow>, OutboxError> {
     let row = tx
         .prepare_cached(
-            "SELECT id, origin_lane, status, identity, channel, target_ref, target_display, meta_json,
-                    draft_version, approval_id
+            "SELECT id, origin_lane, status, identity, channel, target_ref, target_display, body,
+                    content_hash, meta_json, draft_version, approval_id
              FROM outbox WHERE id = ?1",
         )?
         .query_row([id], |r| {
@@ -839,12 +894,27 @@ fn load_outbox(tx: &rusqlite::Connection, id: &str) -> Result<Option<OutboxRow>,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
                 r.get::<_, String>(7)?,
-                r.get::<_, u32>(8)?,
-                r.get::<_, Option<String>>(9)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+                r.get::<_, u32>(10)?,
+                r.get::<_, Option<String>>(11)?,
             ))
         })
         .optional()?;
-    let Some((id, lane, status, identity, channel, target_ref, target_display, meta, v, ap)) = row
+    let Some((
+        id,
+        lane,
+        status,
+        identity,
+        channel,
+        target_ref,
+        target_display,
+        body,
+        content_hash,
+        meta,
+        v,
+        ap,
+    )) = row
     else {
         return Ok(None);
     };
@@ -857,6 +927,8 @@ fn load_outbox(tx: &rusqlite::Connection, id: &str) -> Result<Option<OutboxRow>,
         channel: parse_tag(&channel).ok_or_else(|| bad("channel"))?,
         target_ref,
         target_display,
+        body,
+        content_hash,
         meta: serde_json::from_str(&meta)?,
         draft_version: v,
         approval_id: ap,
@@ -872,6 +944,10 @@ const EDITABLE: &[&str] = &[
     "expired",
 ];
 
+pub(crate) fn is_editable(status: &str) -> bool {
+    EDITABLE.contains(&status)
+}
+
 /// Result of an edit: the new version and the card that now has to approve it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Edited {
@@ -883,7 +959,7 @@ pub struct Edited {
 }
 
 /// Edit inside an existing write transaction.
-fn edit_in_tx(
+pub(crate) fn edit_in_tx(
     tx: &WriteTx<'_>,
     row: &OutboxRow,
     body: &str,
@@ -1670,4 +1746,79 @@ pub fn retry_in_tx(
         params![id, tag(&next), tx.now()],
     )?;
     Ok(next)
+}
+
+/// Deterministic preflight check on a single outbox draft version, persisted to `outbox.preflight_json`
+/// (which triggers `cl_outbox_u` → `change_log` `EntityKind::Outbox` upsert).
+pub(crate) fn preflight_in_tx(
+    tx: &WriteTx<'_>,
+    id: &str,
+    draft_version: u32,
+) -> Result<Preflight, OutboxError> {
+    let row = load_outbox(tx, id)?.ok_or_else(|| OutboxError::NotFound(id.to_owned()))?;
+    if row.draft_version != draft_version {
+        return Err(OutboxError::StaleVersion {
+            id: row.id,
+            current: row.draft_version,
+        });
+    }
+    let body_ok = !row.body.trim().is_empty();
+    let target_ok = !row.target_ref.trim().is_empty()
+        && !row.target_display.trim().is_empty()
+        && !contains_internal_id(&row.target_display);
+    let no_internal_ids_ok =
+        !contains_internal_id(&row.body) && !meta_contains_internal_id(&row.meta);
+    let mut checks = vec![
+        PreflightCheck {
+            name: "body_non_empty".to_owned(),
+            ok: body_ok,
+            detail: Some(if body_ok {
+                "正文非空".to_owned()
+            } else {
+                "正文为空".to_owned()
+            }),
+        },
+        PreflightCheck {
+            name: "target_valid".to_owned(),
+            ok: target_ok,
+            detail: Some(if target_ok {
+                format!("目标有效：{}", row.target_display)
+            } else {
+                "目标为空或包含内部 ID".to_owned()
+            }),
+        },
+        PreflightCheck {
+            name: "no_internal_ids".to_owned(),
+            ok: no_internal_ids_ok,
+            detail: Some(if no_internal_ids_ok {
+                "未发现内部 ID 泄漏".to_owned()
+            } else {
+                "内容包含内部 ID（ou_/oc_/om_）".to_owned()
+            }),
+        },
+    ];
+    if row.meta.feishu_card.is_some() {
+        let compat_ok = matches!(row.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm);
+        checks.push(PreflightCheck {
+            name: "channel_card_compat".to_owned(),
+            ok: compat_ok,
+            detail: Some(if compat_ok {
+                "飞书结构化卡片与当前飞书渠道兼容".to_owned()
+            } else {
+                "feishu_card 仅允许用于飞书群聊或飞书私聊渠道".to_owned()
+            }),
+        });
+    }
+    let ok = checks.iter().all(|c| c.ok);
+    let now = tx.now();
+    let preflight = Preflight {
+        ok,
+        at: now,
+        content_hash: row.content_hash,
+        checks,
+    };
+    let json = serde_json::to_string(&preflight)?;
+    tx.prepare_cached("UPDATE outbox SET preflight_json = ?2, updated_at = ?3 WHERE id = ?1")?
+        .execute(params![row.id, json, now])?;
+    Ok(preflight)
 }

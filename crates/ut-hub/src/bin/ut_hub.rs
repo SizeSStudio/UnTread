@@ -166,8 +166,8 @@ async fn main() -> ExitCode {
         opts,
     )
     .nodes(Arc::new(nodes.clone()))
-    // Approvals and outbox commands from clients go through the hub's one outbox (and wake its sender).
-    .hooks(core.api_hooks())
+    // Approvals, outbox, and project commands from clients go through the hub's one outbox and lanes.
+    .hooks(core.api_hooks_with_lanes(lanes.clone()))
     .build();
     nodes.attach(api.clone());
 

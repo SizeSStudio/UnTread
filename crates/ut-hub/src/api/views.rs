@@ -714,11 +714,12 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         Option<String>,
         Option<String>,
         String,
+        Option<String>,
     );
     let row: Option<ProjectRow> = c
         .prepare_cached(
             "SELECT id, name, node_id, root_path, config_path, config_hash, config_json, config_error,
-                    default_role
+                    default_role, group_name
              FROM projects WHERE id = ?1",
         )?
         .query_row([id], |r| {
@@ -732,13 +733,26 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
                 r.get(6)?,
                 r.get(7)?,
                 r.get(8)?,
+                r.get(9)?,
             ))
         })
         .optional()?;
-    let Some((id, name, node, root, cpath, chash, cjson, cerr, role)) = row else {
+    let Some((id, name, node, root, cpath, chash, cjson, cerr, role, group_name)) = row else {
         return Ok(None);
     };
     let file: Option<ProjectFile> = json(cjson);
+    let group = group_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            file.as_ref()
+                .and_then(|f| f.group.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
     let node_id = node.map(DeviceId);
     let mut dirs = vec![ProjectDirView {
         path: root.clone(),
@@ -792,6 +806,7 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
     Ok(Some(ProjectView {
         id: ProjectId(id),
         name,
+        group,
         dirs,
         config: ProjectConfigState {
             path: cpath,
