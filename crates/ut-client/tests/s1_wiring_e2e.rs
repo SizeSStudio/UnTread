@@ -995,22 +995,31 @@ async fn self_profile_only_reaches_full_origins_through_the_node_bridge() {
             "Full call: {call}"
         );
 
-        // Not Full: the same owner in a project thread (workbench).
+        // Not Full: the same owner in a project thread (workbench), created via live ProjectAdd.
         let proj_dir = stack.dir.path().join("node-home").join("proj");
         std::fs::create_dir_all(&proj_dir).expect("project dir");
-        let db = rusqlite::Connection::open(stack.ut_home.join("ut.db")).expect("hub db");
-        db.busy_timeout(Duration::from_secs(5))
-            .expect("busy timeout");
-        db.execute(
-            "INSERT INTO projects(id, slug, name, node_id, root_path, created_at, updated_at)
-             VALUES ('pj_e2e', 'e2e', 'e2e', ?1, ?2, 0, 0)",
-            rusqlite::params![node.0, proj_dir.to_string_lossy()],
-        )
-        .expect("seed project");
-        drop(db);
+        d.session
+            .send_command(ApiCommand::ProjectAdd {
+                path: proj_dir.to_string_lossy().into_owned(),
+                node: Some(node.clone()),
+            })
+            .expect("project add");
+        let mut project_id = None;
+        d.pump_until(Duration::from_secs(20), "the added project", |d| {
+            project_id = d
+                .session
+                .store
+                .projects
+                .values()
+                .find(|p| p.name == "proj")
+                .map(|p| p.id.clone());
+            project_id.is_some()
+        })
+        .await;
+        let project_id = project_id.expect("project id");
         d.session
             .send_command(ApiCommand::ThreadCreate {
-                project: Some(ut_protocol::api::types::ProjectId("pj_e2e".into())),
+                project: Some(project_id.clone()),
                 title: Some("workbench".into()),
                 role: None,
                 agent: None,
@@ -1024,7 +1033,7 @@ async fn self_profile_only_reaches_full_origins_through_the_node_bridge() {
                 .store
                 .threads
                 .iter()
-                .find(|(_, t)| t.project_id.as_ref().is_some_and(|p| p.0 == "pj_e2e"))
+                .find(|(_, t)| t.project_id.as_ref() == Some(&project_id))
                 .map(|(l, _)| l.clone());
             lane.is_some()
         })
@@ -1464,6 +1473,243 @@ async fn a_failed_warm_falls_back_to_a_cold_first_turn() {
         );
         print_timing(&stack, "cold-after-failed-warm", &run);
         eprintln!("E2E-NUMBERS open_ms={OPEN_MS} cold_first_turn_ms={cold_ms}");
+    })
+    .await;
+    if res.is_err() {
+        panic!("timed out\n{}", stack.dump());
+    }
+    for p in [stack.node.take(), stack.hub.take(), stack.relay.take()]
+        .into_iter()
+        .flatten()
+    {
+        p.stop().await;
+    }
+}
+
+/// Live Noise wiring over real `ut-relay` + `ut-hub` + `ut-node` (`fake-acp`):
+/// exercises `ProjectAdd` → `ProjectGroupSet` → `ThreadCreate` → `untread.send` MCP → `OutboxPreflight`
+/// end to end without any direct SQLite seeding, verifying `outbox_preimage_v2` hash lock parity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn project_add_group_set_and_outbox_preflight_over_live_noise() {
+    use ut_client::write_queue::WriteOutcome;
+    use ut_protocol::api::WriteResult;
+
+    let mut stack = boot(&Timing {
+        heartbeat_ms: 1_000,
+        lease_ms: 30_000,
+        takeover_ms: 45_000,
+    })
+    .await;
+    let res = tokio::time::timeout(Duration::from_secs(180), async {
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+        let mut d = pair_desktop(&stack, &key_store).await;
+        let turn = serde_json::json!([
+            {
+                "mcp": {
+                    "method": "tools/call",
+                    "params": {
+                        "name": "untread.send",
+                        "arguments": {
+                            "channel": "email",
+                            "target": "ut@localhost",
+                            "identity": "owner",
+                            "body": "周报已准备就绪，请审阅确认。",
+                            "meta": {
+                                "subject": "周报确认",
+                                "cc": []
+                            }
+                        }
+                    }
+                }
+            },
+            { "chunk": "<outbox-queued>" }
+        ]);
+        let node = start_node(&mut stack, &turn).await;
+        give_seat(&mut d, &node).await;
+
+        // 1. Live `ProjectAdd` over Noise (no direct ut.db seeding).
+        let proj_dir = stack.dir.path().join("node-home").join("harbor-live");
+        std::fs::create_dir_all(&proj_dir).expect("project dir");
+        d.session
+            .send_command(ApiCommand::ProjectAdd {
+                path: proj_dir.to_string_lossy().into_owned(),
+                node: Some(node.clone()),
+            })
+            .expect("project add");
+        let mut project_id = None;
+        d.pump_until(Duration::from_secs(20), "live ProjectAdd", |d| {
+            project_id = d
+                .session
+                .store
+                .projects
+                .values()
+                .find(|p| p.name == "harbor-live")
+                .map(|p| p.id.clone());
+            project_id.is_some()
+        })
+        .await;
+        let project_id = project_id.expect("project id");
+        assert_eq!(d.session.store.projects[&project_id].group, None);
+
+        // 2. Live `ProjectGroupSet` (set, clear, set) over Noise.
+        d.session
+            .send_command(ApiCommand::ProjectGroupSet {
+                project: project_id.clone(),
+                group: Some("  核心交付  ".to_owned()),
+            })
+            .expect("project group set");
+        d.pump_until(Duration::from_secs(20), "project group updated", |d| {
+            d.session
+                .store
+                .projects
+                .get(&project_id)
+                .and_then(|p| p.group.as_deref())
+                == Some("核心交付")
+        })
+        .await;
+
+        d.session
+            .send_command(ApiCommand::ProjectGroupSet {
+                project: project_id.clone(),
+                group: Some("   ".to_owned()),
+            })
+            .expect("project group clear");
+        d.pump_until(Duration::from_secs(20), "project group cleared", |d| {
+            d.session
+                .store
+                .projects
+                .get(&project_id)
+                .is_some_and(|p| p.group.is_none())
+        })
+        .await;
+
+        d.session
+            .send_command(ApiCommand::ProjectGroupSet {
+                project: project_id.clone(),
+                group: Some("基础设施".to_owned()),
+            })
+            .expect("project group re-set");
+        d.pump_until(Duration::from_secs(20), "project group re-set", |d| {
+            d.session
+                .store
+                .projects
+                .get(&project_id)
+                .and_then(|p| p.group.as_deref())
+                == Some("基础设施")
+        })
+        .await;
+
+        // 3. Create a thread under the live-added project and enqueue a real outbox item via MCP.
+        d.session
+            .send_command(ApiCommand::ThreadCreate {
+                project: Some(project_id.clone()),
+                title: Some("发件箱联调线程".into()),
+                role: None,
+                agent: None,
+                workdir: None,
+            })
+            .expect("thread create");
+        let mut lane = None;
+        d.pump_until(Duration::from_secs(20), "project thread created", |d| {
+            lane = d
+                .session
+                .store
+                .threads
+                .iter()
+                .find(|(_, t)| t.project_id.as_ref() == Some(&project_id))
+                .map(|(l, _)| l.clone());
+            lane.is_some()
+        })
+        .await;
+        let lane = lane.expect("lane");
+        let reply = lane_turn(&mut d, &lane, "draft weekly email", "<outbox-queued>").await;
+        assert!(
+            reply.contains("queued_unsent") && !reply.contains("fake_error"),
+            "untread.send must enqueue draft cleanly: {reply}"
+        );
+
+        let mut ob_id = None;
+        d.pump_until(Duration::from_secs(20), "outbox durable upsert", |d| {
+            ob_id = d
+                .session
+                .store
+                .outbox
+                .values()
+                .find(|o| o.project_id.as_ref() == Some(&project_id))
+                .map(|o| o.id.clone());
+            ob_id.is_some()
+        })
+        .await;
+        let ob_id = ob_id.expect("outbox id");
+        let ob = d.session.store.outbox[&ob_id].clone();
+        assert_eq!(ob.draft_version, 1);
+        assert!(
+            ob.approval_id.is_some(),
+            "owner email must create approval card"
+        );
+        let expected_v2 = ut_client::fake_hub::compute_outbox_hash(
+            ob.identity,
+            ob.channel,
+            &ob.target.display,
+            &ob.meta,
+            &ob.text,
+        );
+        assert_eq!(
+            ob.content_hash, expected_v2,
+            "live hub outbox content_hash must match client outbox_preimage_v2 hash"
+        );
+
+        // 4. Live `OutboxPreflight` over Noise returns `WriteResult::Preflight(ok=true)` and
+        //    persists the matching preflight onto the durable `OutboxView`.
+        let _ = d.session.take_write_outcomes();
+        let pf_op = d
+            .session
+            .send_command(ApiCommand::OutboxPreflight {
+                outbox: ob_id.clone(),
+                draft_version: ob.draft_version,
+            })
+            .expect("outbox preflight");
+        let mut preflight_reply = None;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            d.pump();
+            for outcome in d.session.take_write_outcomes() {
+                match outcome {
+                    WriteOutcome::Committed { op_id, ack, .. }
+                    | WriteOutcome::AckedPendingStream { op_id, ack, .. }
+                        if op_id == pf_op =>
+                    {
+                        if let WriteResult::Preflight(pf) = ack.result {
+                            preflight_reply = Some(pf);
+                        }
+                    }
+                    WriteOutcome::Failed { op_id, error, .. } if op_id == pf_op => {
+                        panic!("live OutboxPreflight failed: {error:?}");
+                    }
+                    _ => {}
+                }
+            }
+            if preflight_reply.is_some()
+                && d.session
+                    .store
+                    .outbox
+                    .get(&ob_id)
+                    .and_then(|o| o.preflight.as_ref())
+                    .is_some_and(|p| p.ok)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let pf = preflight_reply.expect("WriteResult::Preflight received");
+        assert!(pf.ok, "preflight must pass: {pf:?}");
+        assert_eq!(pf.content_hash, ob.content_hash);
+        assert!(
+            d.session.store.outbox[&ob_id]
+                .preflight
+                .as_ref()
+                .is_some_and(|p| p.ok && p.content_hash == ob.content_hash)
+        );
     })
     .await;
     if res.is_err() {

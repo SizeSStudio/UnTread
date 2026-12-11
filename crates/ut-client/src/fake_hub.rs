@@ -1,7 +1,7 @@
 //! In-memory `/api/v1` fake hub for `ut-client` tests and `ut-app` desktop/Headless development.
 //!
 //! Implements the exact `ut-protocol::api` wire contract (handshake, G5 hub_id verification,
-//! idempotent `client_op_id`, optimistic locking on `draft_version`, `outbox_preimage` hashing,
+//! idempotent `client_op_id`, optimistic locking on `draft_version`, `outbox_preimage_v2` hashing,
 //! streaming `Delta`/`Snapshot`, seat transitions) using strictly fictitious data.
 
 use std::collections::{BTreeMap, HashMap};
@@ -2342,32 +2342,94 @@ impl FakeHub {
                     }));
                 }
                 let ts = self.tick();
+                let target_ok = !ob.target.display.trim().is_empty()
+                    && !text_contains_internal_id(&ob.target.display);
                 let identity_ok = ob.status != OutboxStatus::AwaitingAuth;
+                let body_ok = !ob.text.trim().is_empty();
+                let no_internal_ids_ok = !text_contains_internal_id(&ob.text)
+                    && !outbox_meta_contains_internal_id(&ob.meta);
+                let expected_hash = compute_outbox_hash(
+                    ob.identity,
+                    ob.channel,
+                    &ob.target.display,
+                    &ob.meta,
+                    &ob.text,
+                );
+                let hash_ok = ob.content_hash == expected_hash;
+                let mut checks = vec![
+                    PreflightCheck {
+                        name: "target_resolved".to_owned(),
+                        ok: target_ok,
+                        detail: Some(if target_ok {
+                            format!("目标已解析：{}", ob.target.display)
+                        } else {
+                            "目标为空或包含内部 ID".to_owned()
+                        }),
+                    },
+                    PreflightCheck {
+                        name: "identity_ready".to_owned(),
+                        ok: identity_ok,
+                        detail: Some(if identity_ok {
+                            "发送凭证有效".to_owned()
+                        } else {
+                            "授权过期，需先续期".to_owned()
+                        }),
+                    },
+                    PreflightCheck {
+                        name: "body_non_empty".to_owned(),
+                        ok: body_ok,
+                        detail: Some(if body_ok {
+                            "正文非空".to_owned()
+                        } else {
+                            "正文为空".to_owned()
+                        }),
+                    },
+                    PreflightCheck {
+                        name: "no_internal_ids".to_owned(),
+                        ok: no_internal_ids_ok,
+                        detail: Some(if no_internal_ids_ok {
+                            "未发现内部 ID 泄漏".to_owned()
+                        } else {
+                            "内容包含未解析的内部 ID（ou_/oc_/om_）".to_owned()
+                        }),
+                    },
+                    PreflightCheck {
+                        name: "hash_locked".to_owned(),
+                        ok: hash_ok,
+                        detail: Some(if hash_ok {
+                            "outbox_preimage_v2 哈希锁校验一致".to_owned()
+                        } else {
+                            "草稿内容与哈希锁不一致".to_owned()
+                        }),
+                    },
+                ];
+                if let Some(card) = &ob.meta.feishu_card {
+                    let compat_ok =
+                        matches!(ob.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm)
+                            && !card.header.trim().is_empty();
+                    checks.push(PreflightCheck {
+                        name: "channel_card_compat".to_owned(),
+                        ok: compat_ok,
+                        detail: Some(
+                            if !matches!(
+                                ob.channel,
+                                ChannelKind::FeishuChat | ChannelKind::FeishuDm
+                            ) {
+                                "feishu_card 仅允许用于飞书群聊或飞书私聊渠道".to_owned()
+                            } else if card.header.trim().is_empty() {
+                                "飞书卡片标题不能为空".to_owned()
+                            } else {
+                                "飞书结构化卡片与当前渠道兼容".to_owned()
+                            },
+                        ),
+                    });
+                }
+                let ok = checks.iter().all(|c| c.ok);
                 let preflight = Preflight {
-                    ok: identity_ok && !ob.text.trim().is_empty(),
+                    ok,
                     at: ts,
                     content_hash: ob.content_hash.clone(),
-                    checks: vec![
-                        PreflightCheck {
-                            name: "target_resolved".to_owned(),
-                            ok: true,
-                            detail: Some(format!("目标已解析：{}", ob.target.display)),
-                        },
-                        PreflightCheck {
-                            name: "identity_ready".to_owned(),
-                            ok: identity_ok,
-                            detail: Some(if identity_ok {
-                                "发送凭证有效".to_owned()
-                            } else {
-                                "授权过期，需先续期".to_owned()
-                            }),
-                        },
-                        PreflightCheck {
-                            name: "content_safe".to_owned(),
-                            ok: !ob.text.trim().is_empty(),
-                            detail: Some("无内部 ID 与密钥泄漏".to_owned()),
-                        },
-                    ],
+                    checks,
                 };
                 if let Some(slot) = self.outbox.get_mut(&outbox) {
                     slot.preflight = Some(preflight.clone());
@@ -2384,13 +2446,27 @@ impl FakeHub {
                 draft_version,
                 instruction,
             } => {
-                let instruction = instruction.trim();
+                let instruction: String = instruction.trim().chars().take(500).collect();
                 if instruction.is_empty() {
                     return Err(api_err(ErrorCode::BadRequest, "改稿指令不能为空"));
                 }
                 let Some(ob) = self.outbox.get(&outbox).cloned() else {
                     return Err(api_err(ErrorCode::NotFound, "找不到该发件箱草稿"));
                 };
+                if matches!(
+                    ob.status,
+                    OutboxStatus::Sending
+                        | OutboxStatus::Sent
+                        | OutboxStatus::Rejected
+                        | OutboxStatus::Unknown
+                        | OutboxStatus::Invalidated
+                ) {
+                    return Err(Box::new(ApiError {
+                        code: ErrorCode::Conflict,
+                        message: format!("当前状态（{:?}）禁止 AI 改稿", ob.status),
+                        latest: Some(EntityView::Outbox(ob)),
+                    }));
+                }
                 if ob.draft_version != draft_version {
                     return Err(Box::new(ApiError {
                         code: ErrorCode::Conflict,
@@ -2401,10 +2477,20 @@ impl FakeHub {
                         latest: Some(EntityView::Outbox(ob)),
                     }));
                 }
+                let revised = revise_draft_text_deterministic(&ob.text, &instruction);
+                if revised.trim().is_empty() {
+                    return Err(api_err(ErrorCode::Unavailable, "AI 改稿返回了空正文"));
+                }
+                if text_contains_internal_id(&revised) {
+                    return Err(api_err(
+                        ErrorCode::Forbidden,
+                        "AI 改稿结果包含未解析的内部 ID（ou_/oc_/om_），已拒绝写入",
+                    ));
+                }
                 let ts = self.tick();
                 let mut updated = ob;
                 updated.draft_version += 1;
-                updated.text = format!("{}（已按指令改写：{}）", updated.text, instruction);
+                updated.text = revised;
                 updated.content_hash = compute_outbox_hash(
                     updated.identity,
                     updated.channel,
@@ -2413,13 +2499,27 @@ impl FakeHub {
                     &updated.text,
                 );
                 updated.preflight = None;
-                updated.status = OutboxStatus::QueuedUnsent;
+                if updated.confirm_required || updated.approval_id.is_some() {
+                    updated.status = OutboxStatus::QueuedUnsent;
+                }
                 updated.updated_at = ts;
                 let next_version = updated.draft_version;
+                let appr_id = updated.approval_id.clone();
                 self.outbox.insert(outbox.clone(), updated.clone());
                 events.push(self.emit_durable(Change::Upsert {
-                    data: Box::new(EntityView::Outbox(updated)),
+                    data: Box::new(EntityView::Outbox(updated.clone())),
                 }));
+                if let Some(aid) = appr_id
+                    && let Some(appr) = self.approvals.get_mut(&aid)
+                {
+                    appr.draft_version = updated.draft_version;
+                    appr.detail = updated.text;
+                    appr.status = ApprovalStatus::Pending;
+                    let appr_clone = appr.clone();
+                    events.push(self.emit_durable(Change::Upsert {
+                        data: Box::new(EntityView::Approval(appr_clone)),
+                    }));
+                }
                 events.extend(self.sync_waiting_events());
                 Ok((
                     WriteResult::OutboxRevised {
@@ -3052,7 +3152,23 @@ pub fn sign_challenge_with_seed(
     })
 }
 
-/// Computes `sha256(policy::outbox_preimage(...))` as lowercase hex.
+/// Computes `sha256(policy::outbox_preimage_v2(...))` as lowercase hex.
+pub fn compute_outbox_hash_v2(
+    identity: Identity,
+    channel: ChannelKind,
+    target_ref: &str,
+    target_display: &str,
+    meta: &OutboxMeta,
+    body: &str,
+) -> String {
+    let preimage =
+        policy::outbox_preimage_v2(identity, channel, target_ref, target_display, meta, body);
+    let digest = Sha256::digest(&preimage);
+    hex_lower(&digest)
+}
+
+/// Computes `sha256(policy::outbox_preimage_v2(...))` when `target_ref == target_display`
+/// (demo `FakeHub` and non-Feishu channels).
 pub fn compute_outbox_hash(
     identity: Identity,
     channel: ChannelKind,
@@ -3060,9 +3176,217 @@ pub fn compute_outbox_hash(
     meta: &OutboxMeta,
     body: &str,
 ) -> String {
-    let preimage = policy::outbox_preimage(identity, channel, target_ref, meta, body);
-    let digest = Sha256::digest(&preimage);
-    hex_lower(&digest)
+    compute_outbox_hash_v2(identity, channel, target_ref, target_ref, meta, body)
+}
+
+/// Returns `true` if `text` contains an unresolved Feishu internal ID token (`oc_`, `ou_`, `om_`,
+/// `on_`, `omt_`) at a word boundary (12 §6 acceptance 2).
+pub fn text_contains_internal_id(text: &str) -> bool {
+    const PREFIXES: [&str; 5] = ["oc_", "ou_", "om_", "on_", "omt_"];
+    let is_id_char = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let at_word_start = i == 0 || !text[..i].chars().next_back().is_some_and(is_id_char);
+        if at_word_start && let Some(p) = PREFIXES.iter().find(|p| text[i..].starts_with(**p)) {
+            let rest = &text[i + p.len()..];
+            let count = rest.chars().take_while(|c| is_id_char(*c)).count();
+            if count >= 3 {
+                return true;
+            }
+        }
+        i += text[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Returns `true` if any user-visible field of `meta` (subject, cc, or `feishu_card`) contains an
+/// unresolved Feishu internal ID.
+pub fn outbox_meta_contains_internal_id(meta: &OutboxMeta) -> bool {
+    if meta
+        .subject
+        .as_deref()
+        .is_some_and(text_contains_internal_id)
+    {
+        return true;
+    }
+    if meta.cc.iter().any(|c| text_contains_internal_id(c)) {
+        return true;
+    }
+    if let Some(card) = &meta.feishu_card {
+        if text_contains_internal_id(&card.header)
+            || card.tag.as_deref().is_some_and(text_contains_internal_id)
+            || card.tone.as_deref().is_some_and(text_contains_internal_id)
+            || card.note.as_deref().is_some_and(text_contains_internal_id)
+        {
+            return true;
+        }
+        if card
+            .fields
+            .iter()
+            .any(|f| text_contains_internal_id(&f.label) || text_contains_internal_id(&f.value))
+        {
+            return true;
+        }
+        if card
+            .actions
+            .iter()
+            .any(|a| text_contains_internal_id(&a.label))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn split_markdown_list_line(line: &str) -> Option<(&str, &str)> {
+    let trimmed_start = line.trim_start_matches([' ', '\t']);
+    let indent_len = line.len() - trimmed_start.len();
+    let bytes = trimmed_start.as_bytes();
+    if bytes.len() >= 2
+        && matches!(bytes[0], b'-' | b'*' | b'+')
+        && matches!(bytes[1], b' ' | b'\t')
+    {
+        let marker_end = indent_len + 2;
+        return Some((&line[..marker_end], &line[marker_end..]));
+    }
+    let digit_len = trimmed_start.bytes().take_while(u8::is_ascii_digit).count();
+    if digit_len > 0
+        && trimmed_start.as_bytes().get(digit_len) == Some(&b'.')
+        && matches!(
+            trimmed_start.as_bytes().get(digit_len + 1),
+            Some(b' ' | b'\t')
+        )
+    {
+        let marker_end = indent_len + digit_len + 2;
+        return Some((&line[..marker_end], &line[marker_end..]));
+    }
+    None
+}
+
+fn append_closing_clause(text: &str, clause: &str) -> String {
+    let trimmed = text.trim_end();
+    if trimmed.is_empty() {
+        return clause.to_owned();
+    }
+    let last_line = trimmed.rsplit('\n').next().unwrap_or("");
+    if split_markdown_list_line(last_line).is_some() {
+        return format!("{trimmed}\n\n{clause}");
+    }
+    let ends_punct = trimmed
+        .chars()
+        .next_back()
+        .is_some_and(|c| matches!(c, '。' | '！' | '？' | '；' | '…' | '）' | '》' | '」'));
+    if ends_punct {
+        format!("{trimmed}{clause}")
+    } else {
+        format!("{trimmed}。{clause}")
+    }
+}
+
+fn strip_short_parentheticals(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(open) = rest.find('（') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + '（'.len_utf8()..];
+        if let Some(close) = after_open.find('）') {
+            let inner = &after_open[..close];
+            if inner.chars().count() <= 40 {
+                rest = &after_open[close + '）'.len_utf8()..];
+                continue;
+            }
+        }
+        out.push('（');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Deterministic offline AI draft revision for `FakeHub` demo and headless tests, preserving
+/// Markdown list line breaks and paragraph structure.
+pub fn revise_draft_text_deterministic(text: &str, instruction: &str) -> String {
+    let mut revised = text.replace("\r\n", "\n");
+    let ins_lower = instruction.to_ascii_lowercase();
+    let mut applied = false;
+
+    if ["简短", "精简", "短一点", "压缩"]
+        .iter()
+        .any(|k| instruction.contains(k))
+    {
+        let mut lines = Vec::new();
+        for line in revised.split('\n') {
+            if line.trim().is_empty() {
+                lines.push(String::new());
+                continue;
+            }
+            if let Some((prefix, body)) = split_markdown_list_line(line) {
+                let compact = strip_short_parentheticals(body)
+                    .replace("，便于我们排期", "")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                lines.push(format!("{prefix}{}", compact.trim()));
+            } else {
+                let compact = strip_short_parentheticals(line)
+                    .replace("，便于我们排期", "")
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                lines.push(compact.trim().to_owned());
+            }
+        }
+        let joined = lines.join("\n");
+        let mut collapsed = String::with_capacity(joined.len());
+        let mut newline_run = 0usize;
+        for ch in joined.chars() {
+            if ch == '\n' {
+                newline_run += 1;
+                if newline_run <= 2 {
+                    collapsed.push(ch);
+                }
+            } else {
+                newline_run = 0;
+                collapsed.push(ch);
+            }
+        }
+        revised = collapsed;
+        applied = true;
+    }
+
+    if ["委婉", "缓和", "客气", "温和", "语气"]
+        .iter()
+        .any(|k| instruction.contains(k))
+    {
+        revised = revised
+            .replace("不走", "暂不考虑")
+            .replace("需按", "希望能按")
+            .replace("必须", "希望")
+            .replace("请确认回执", "烦请方便时确认回执");
+        if !revised.contains("随时") {
+            revised = append_closing_clause(&revised, "如有顾虑也欢迎随时沟通。");
+        }
+        applied = true;
+    }
+
+    if ["截止", "周五", "期限"]
+        .iter()
+        .any(|k| instruction.contains(k))
+        || ins_lower.contains("deadline")
+    {
+        if !revised.contains("周五") {
+            revised = append_closing_clause(&revised, "烦请周五 18:00 前答复，便于我们排期。");
+        }
+        applied = true;
+    }
+
+    if !applied {
+        let short_inst: String = instruction.chars().take(18).collect();
+        revised = append_closing_clause(&revised, &format!("（已按「{short_inst}」调整措辞）"));
+    }
+
+    revised.replace("。。", "。")
 }
 
 fn short_sha256(input: &str) -> String {
@@ -3502,5 +3826,190 @@ mod tests {
             HubFrame::Reply { reply, .. }
             if matches!(reply.as_ref(), Reply::Error(ApiError { code: ErrorCode::BadRequest, .. }))
         ));
+    }
+
+    #[test]
+    fn fake_hub_ai_revise_preserves_markdown_lists_updates_v2_hash_and_approval_version() {
+        use ut_protocol::api::views::{FeishuCardAction, FeishuCardField, FeishuCardSpec};
+
+        let mut hub = FakeHub::demo();
+        let ob_id = OutboxId::from("ob_harbor_team_1");
+        let appr_id = ApprovalId::from("ap_send_team");
+
+        // Replace body with a Markdown bullet list and a FeishuCardSpec on FeishuChat.
+        let list_body = "本周进展：\n- 排班冲突修复已完成\n- 单元测试全部通过";
+        let card = FeishuCardSpec {
+            header: "排班项目周报".to_owned(),
+            tag: Some("同步".to_owned()),
+            tone: Some("blue".to_owned()),
+            fields: vec![FeishuCardField {
+                label: "状态".to_owned(),
+                value: "正常".to_owned(),
+            }],
+            note: Some("详情见状态页".to_owned()),
+            actions: vec![FeishuCardAction {
+                label: "查看".to_owned(),
+                primary: true,
+            }],
+        };
+        {
+            let ob = hub.outbox.get_mut(&ob_id).unwrap();
+            ob.text = list_body.to_owned();
+            ob.meta.feishu_card = Some(card);
+            ob.content_hash = compute_outbox_hash_v2(
+                ob.identity,
+                ob.channel,
+                &ob.target.display,
+                &ob.target.display,
+                &ob.meta,
+                &ob.text,
+            );
+        }
+
+        // Preflight passes with valid v2 hash and Feishu channel compatibility.
+        let pf_frames = hub.handle_frame(ClientFrame::Write {
+            id: 50,
+            client_op_id: ClientOpId::from("op-pf-team"),
+            command: Command::OutboxPreflight {
+                outbox: ob_id.clone(),
+                draft_version: 1,
+            },
+        });
+        assert!(matches!(
+            &pf_frames[0],
+            HubFrame::Reply { reply, .. }
+            if matches!(
+                reply.as_ref(),
+                Reply::Written(WriteAck {
+                    result: WriteResult::Preflight(pf),
+                    ..
+                }) if pf.ok && pf.checks.iter().any(|c| c.name == "channel_card_compat" && c.ok)
+            )
+        ));
+
+        // AI revise with deadline instruction must preserve Markdown list line breaks, bump version,
+        // recompute outbox_preimage_v2 hash, clear preflight, and sync approval draft_version.
+        let rev_frames = hub.handle_frame(ClientFrame::Write {
+            id: 51,
+            client_op_id: ClientOpId::from("op-ai-rev-team"),
+            command: Command::OutboxAiRevise {
+                outbox: ob_id.clone(),
+                draft_version: 1,
+                instruction: "补上截止时间".to_owned(),
+            },
+        });
+        assert!(matches!(
+            &rev_frames[0],
+            HubFrame::Reply { reply, .. }
+            if matches!(
+                reply.as_ref(),
+                Reply::Written(WriteAck {
+                    result: WriteResult::OutboxRevised { draft_version: 2, .. },
+                    ..
+                })
+            )
+        ));
+        let updated = &hub.outbox[&ob_id];
+        assert_eq!(updated.draft_version, 2);
+        assert!(updated.preflight.is_none());
+        assert!(
+            updated
+                .text
+                .starts_with("本周进展：\n- 排班冲突修复已完成\n- 单元测试全部通过\n\n"),
+            "Markdown list newline structure must be preserved: {:?}",
+            updated.text
+        );
+        let expected_v2 = compute_outbox_hash_v2(
+            updated.identity,
+            updated.channel,
+            &updated.target.display,
+            &updated.target.display,
+            &updated.meta,
+            &updated.text,
+        );
+        assert_eq!(updated.content_hash, expected_v2);
+        assert_eq!(hub.approvals[&appr_id].draft_version, 2);
+        assert_eq!(hub.approvals[&appr_id].detail, updated.text);
+
+        // ProjectGroupSet updates and clears project.group cleanly.
+        let proj = ProjectId::from("proj-harbor-roster");
+        let grp_set = hub.handle_frame(ClientFrame::Write {
+            id: 52,
+            client_op_id: ClientOpId::from("op-group-set"),
+            command: Command::ProjectGroupSet {
+                project: proj.clone(),
+                group: Some("  核心交付  ".to_owned()),
+            },
+        });
+        assert!(matches!(
+            &grp_set[0],
+            HubFrame::Reply { reply, .. } if matches!(reply.as_ref(), Reply::Written(_))
+        ));
+        assert_eq!(hub.projects[&proj].group.as_deref(), Some("核心交付"));
+
+        let grp_clear = hub.handle_frame(ClientFrame::Write {
+            id: 53,
+            client_op_id: ClientOpId::from("op-group-clear"),
+            command: Command::ProjectGroupSet {
+                project: proj.clone(),
+                group: Some("   ".to_owned()),
+            },
+        });
+        assert!(matches!(
+            &grp_clear[0],
+            HubFrame::Reply { reply, .. } if matches!(reply.as_ref(), Reply::Written(_))
+        ));
+        assert_eq!(hub.projects[&proj].group, None);
+    }
+
+    #[test]
+    fn fake_hub_preflight_catches_internal_ids_tampered_hash_and_card_channel_mismatch() {
+        use ut_protocol::api::views::FeishuCardSpec;
+
+        let mut hub = FakeHub::demo();
+        let ob_id = OutboxId::from("ob_harbor_vendor_2"); // Email channel
+        {
+            let ob = hub.outbox.get_mut(&ob_id).unwrap();
+            ob.text = "请联系 ou_fake_alex 确认排班".to_owned();
+            ob.meta.feishu_card = Some(FeishuCardSpec {
+                header: "非法邮件卡片".to_owned(),
+                tag: None,
+                tone: None,
+                fields: Vec::new(),
+                note: None,
+                actions: Vec::new(),
+            });
+            // Keep old content_hash -> also fails hash_locked!
+        }
+        let frames = hub.handle_frame(ClientFrame::Write {
+            id: 60,
+            client_op_id: ClientOpId::from("op-pf-bad"),
+            command: Command::OutboxPreflight {
+                outbox: ob_id,
+                draft_version: 1,
+            },
+        });
+        let pf = match &frames[0] {
+            HubFrame::Reply { reply, .. } => match reply.as_ref() {
+                Reply::Written(WriteAck {
+                    result: WriteResult::Preflight(pf),
+                    ..
+                }) => pf.clone(),
+                other => panic!("unexpected reply: {other:?}"),
+            },
+            other => panic!("unexpected frame: {other:?}"),
+        };
+        assert!(!pf.ok);
+        assert!(
+            pf.checks
+                .iter()
+                .any(|c| c.name == "no_internal_ids" && !c.ok)
+        );
+        assert!(pf.checks.iter().any(|c| c.name == "hash_locked" && !c.ok));
+        assert!(
+            pf.checks
+                .iter()
+                .any(|c| c.name == "channel_card_compat" && !c.ok)
+        );
     }
 }
