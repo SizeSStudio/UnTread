@@ -11,6 +11,8 @@
 //! - [`PairingTask`]: pairing over the live link on a worker thread, polled from the UI.
 
 use std::collections::VecDeque;
+use std::io::Read as _;
+use std::path::Path;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
@@ -19,10 +21,14 @@ use tokio::sync::{mpsc, oneshot};
 use ut_protocol::PROTOCOL_VERSION;
 use ut_protocol::api::types::{HandshakeRefusal, HubId, RefusalReason};
 use ut_protocol::api::{ClientFrame, HubFrame};
+use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::connection::{FrameDecodeError, HubEndpoint};
+use crate::connection::{FrameDecodeError, HubEndpoint, HubProfile};
 use crate::keystore::DeviceKeyStore;
-use crate::pairing::{PairedDevice, PairingError, ParsedInviteLink, execute_pairing_with_timeout};
+use crate::pairing::{
+    PairedDevice, PairingError, ParsedInviteLink, execute_pairing_with_timeout, parse_invite_link,
+};
+use crate::profile_store::PairedProfileStore;
 use crate::session::{ClientSession, FakeHubTransport, HubTransport};
 use crate::transport::{NoiseWsTransport, TransportError, TransportTimeouts};
 
@@ -510,5 +516,313 @@ impl PairingTask {
     /// The outcome once pairing has finished; `None` while it runs.
     pub fn try_take(&self) -> Option<Result<PairedDevice, PairingError>> {
         self.rx.try_recv().ok()
+    }
+}
+
+const MAX_PAIR_LINK_FILE_BYTES: u64 = 4096;
+
+fn sanitize_parse_error(err: &PairingError) -> String {
+    match err {
+        PairingError::InvalidLink(_) => "配对链接格式无效".to_owned(),
+        PairingError::MissingSecret => "配对链接缺少 `#` 后的一次性配对密钥".to_owned(),
+        PairingError::MissingHubId => "配对链接缺少 `hub` 主标识".to_owned(),
+        PairingError::InvalidHubId(_) => {
+            "配对链接中的 `hub` 标识非法（期望 32 位小写十六进制）".to_owned()
+        }
+        PairingError::MissingEndpoint => "配对链接缺少 `relay` 或 `url` 连接地址".to_owned(),
+        PairingError::MissingHubPublicKey => "配对链接缺少必填的 `pub` 主静态公钥".to_owned(),
+        PairingError::InvalidHubPublicKey(_) => {
+            "配对链接中的主静态公钥无效（期望 32 字节 base64）".to_owned()
+        }
+        PairingError::Endpoint(_) => "配对链接中的连接地址不合法或不安全".to_owned(),
+        _ => "配对链接解析失败".to_owned(),
+    }
+}
+
+/// Reads a one-time pairing invite link from a restricted local file (`0600`, `<= 4 KiB`),
+/// completes live Noise NK pairing via [`PairingTask::start`], persists the resulting
+/// [`HubProfile`] to `profile_store`, and best-effort deletes the one-time link file.
+///
+/// Raw invite links and `#secret` fragments are held in `Zeroizing` memory and never appear
+/// in returned error strings or logs.
+pub fn pair_from_link_file(
+    path: &Path,
+    device_name: Option<String>,
+    profile_store: &PairedProfileStore,
+    key_store: &DeviceKeyStore,
+    timeout: Duration,
+) -> Result<HubProfile, String> {
+    let lmeta =
+        std::fs::symlink_metadata(path).map_err(|e| format!("无法读取配对链接文件信息：{e}"))?;
+    if lmeta.file_type().is_symlink() {
+        return Err("配对链接路径不能是符号链接".to_owned());
+    }
+    if !lmeta.file_type().is_file() {
+        return Err("配对链接路径必须是常规文件".to_owned());
+    }
+
+    let file = std::fs::File::open(path).map_err(|e| format!("无法打开配对链接文件：{e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("无法获取配对链接文件元数据：{e}"))?;
+    if !meta.is_file() {
+        return Err("配对链接路径必须是常规文件".to_owned());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.ino() != lmeta.ino() || meta.dev() != lmeta.dev() {
+            return Err("配对链接文件在读取期间发生变化，拒绝继续".to_owned());
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "配对链接文件权限过宽（当前 {:04o}），要求 0600（仅本用户可读写）",
+                mode & 0o777
+            ));
+        }
+    }
+
+    if meta.len() == 0 {
+        return Err("配对链接文件为空".to_owned());
+    }
+    if meta.len() > MAX_PAIR_LINK_FILE_BYTES {
+        return Err(format!(
+            "配对链接文件超过大小上限（最大 {MAX_PAIR_LINK_FILE_BYTES} 字节）"
+        ));
+    }
+
+    let mut raw_bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_PAIR_LINK_FILE_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|e| format!("读取配对链接文件失败：{e}"))?;
+    if raw_bytes.is_empty() {
+        return Err("配对链接文件为空".to_owned());
+    }
+    if raw_bytes.len() as u64 > MAX_PAIR_LINK_FILE_BYTES {
+        return Err(format!(
+            "配对链接文件超过大小上限（最大 {MAX_PAIR_LINK_FILE_BYTES} 字节）"
+        ));
+    }
+    let bytes = std::mem::take(&mut *raw_bytes);
+    let raw_link = match String::from_utf8(bytes) {
+        Ok(s) => Zeroizing::new(s),
+        Err(err) => {
+            let mut bad = err.into_bytes();
+            bad.zeroize();
+            return Err("配对链接文件包含无效的 UTF-8 字节".to_owned());
+        }
+    };
+    let trimmed = raw_link.trim();
+    if trimmed.is_empty() {
+        return Err("配对链接文件为空".to_owned());
+    }
+
+    let invite = parse_invite_link(trimmed).map_err(|err| sanitize_parse_error(&err))?;
+    drop(raw_link);
+
+    // Single worker thread so `PairingTask::start` (`spawn_blocking` + `handle.block_on` + spawned
+    // `io_task`) makes continuous progress without deadlocking a `current_thread` runtime.
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .map_err(|e| format!("创建配对运行时失败：{e}"))?;
+
+    let name = device_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("桌面设备")
+        .to_owned();
+    let platform = std::env::consts::OS.to_owned();
+
+    let task = PairingTask::start(
+        rt.handle(),
+        invite,
+        name,
+        platform,
+        key_store.clone(),
+        timeout,
+    );
+    let paired = task
+        .rx
+        .recv()
+        .map_err(|_| "配对后台任务意外中止".to_owned())?
+        .map_err(|err| err.to_string())?;
+
+    profile_store
+        .save(&paired.profile)
+        .map_err(|e| format!("保存配对配置失败：{e}"))?;
+    let _ = std::fs::remove_file(path);
+    Ok(paired.profile)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::KeystoreBackend;
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pair_from_link_file_rejects_permissive_mode_without_leaking_secret() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let profile_store = PairedProfileStore::new(dir.path().join("profile"));
+        let key_store =
+            DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("mock keystore");
+
+        let secret = "super-secret-token-0644-never-leak";
+        let link_path = dir.path().join("pair.link");
+        std::fs::write(
+            &link_path,
+            format!(
+                "untread://pair?hub=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&relay=ws://127.0.0.1:7840/v1/api&pub=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=#{secret}\n"
+            ),
+        )
+        .expect("write link file");
+        set_mode(&link_path, 0o644);
+
+        let err = pair_from_link_file(
+            &link_path,
+            None,
+            &profile_store,
+            &key_store,
+            Duration::from_secs(2),
+        )
+        .expect_err("0644 link file must be rejected");
+        assert!(
+            err.contains("0600"),
+            "expected 0600 requirement, got: {err}"
+        );
+        assert!(!err.contains(secret), "secret leaked in error: {err}");
+        assert!(link_path.exists(), "rejected file must not be deleted");
+        assert!(profile_store.load().is_none());
+
+        // Symlink pointing to a 0600 file must also be rejected without leaking secret.
+        set_mode(&link_path, 0o600);
+        let symlink_path = dir.path().join("pair-symlink.link");
+        std::os::unix::fs::symlink(&link_path, &symlink_path).expect("symlink");
+        let sym_err = pair_from_link_file(
+            &symlink_path,
+            None,
+            &profile_store,
+            &key_store,
+            Duration::from_secs(2),
+        )
+        .expect_err("symlink link file must be rejected");
+        assert!(
+            !sym_err.contains(secret),
+            "secret leaked in error: {sym_err}"
+        );
+    }
+
+    #[test]
+    fn pair_from_link_file_rejects_empty_oversized_and_malformed_files_without_leaking_secret() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let profile_store = PairedProfileStore::new(dir.path().join("profile"));
+        let key_store =
+            DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("mock keystore");
+
+        // 1. Empty and whitespace-only files.
+        let empty_path = dir.path().join("empty.link");
+        std::fs::write(&empty_path, "").expect("write empty");
+        #[cfg(unix)]
+        set_mode(&empty_path, 0o600);
+        let err = pair_from_link_file(
+            &empty_path,
+            None,
+            &profile_store,
+            &key_store,
+            Duration::from_secs(2),
+        )
+        .expect_err("empty file must fail");
+        assert!(err.contains("为空"), "expected empty error, got: {err}");
+
+        let blank_path = dir.path().join("blank.link");
+        std::fs::write(&blank_path, "   \n\t  ").expect("write blank");
+        #[cfg(unix)]
+        set_mode(&blank_path, 0o600);
+        let err = pair_from_link_file(
+            &blank_path,
+            None,
+            &profile_store,
+            &key_store,
+            Duration::from_secs(2),
+        )
+        .expect_err("whitespace-only file must fail");
+        assert!(err.contains("为空"), "expected empty error, got: {err}");
+
+        // 2. Oversized file (> 4 KiB) with secret sentinel.
+        let oversized_secret = "oversized-secret-sentinel-9999";
+        let oversized_path = dir.path().join("oversized.link");
+        let mut oversized = "a".repeat((MAX_PAIR_LINK_FILE_BYTES as usize) + 64);
+        oversized.push('#');
+        oversized.push_str(oversized_secret);
+        std::fs::write(&oversized_path, &oversized).expect("write oversized");
+        #[cfg(unix)]
+        set_mode(&oversized_path, 0o600);
+        let err = pair_from_link_file(
+            &oversized_path,
+            None,
+            &profile_store,
+            &key_store,
+            Duration::from_secs(2),
+        )
+        .expect_err("oversized file must fail");
+        assert!(err.contains("4096"), "expected 4096 limit, got: {err}");
+        assert!(
+            !err.contains(oversized_secret),
+            "secret leaked in oversized error: {err}"
+        );
+
+        // 3. Malformed invite links carrying `#secret` and sensitive query values.
+        let malformed_secret = "malformed-secret-sentinel-7777";
+        let malformed_path = dir.path().join("malformed.link");
+        std::fs::write(
+            &malformed_path,
+            format!(
+                "untread://pair?hub=not-hex-hub-value&relay=ws://evil.invalid/v1/api&pub=bad#{malformed_secret}"
+            ),
+        )
+        .expect("write malformed");
+        #[cfg(unix)]
+        set_mode(&malformed_path, 0o600);
+        let err = pair_from_link_file(
+            &malformed_path,
+            None,
+            &profile_store,
+            &key_store,
+            Duration::from_secs(2),
+        )
+        .expect_err("malformed invite must fail");
+        assert!(
+            !err.contains(malformed_secret),
+            "secret leaked in malformed error: {err}"
+        );
+        assert!(
+            !err.contains("not-hex-hub-value"),
+            "raw link content leaked in malformed error: {err}"
+        );
+
+        // 4. Directory path instead of a regular file.
+        let err = pair_from_link_file(
+            dir.path(),
+            None,
+            &profile_store,
+            &key_store,
+            Duration::from_secs(2),
+        )
+        .expect_err("directory path must fail");
+        assert!(
+            err.contains("常规文件"),
+            "expected regular file error, got: {err}"
+        );
     }
 }

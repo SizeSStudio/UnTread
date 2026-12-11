@@ -991,3 +991,65 @@ fn keychain_error_falls_back_cleanly_and_never_reports_false_demo_endpoint_error
     assert!(!dir.path().join("paired-hub.json").exists());
     assert!(store.load().is_none());
 }
+
+#[test]
+fn pair_from_link_file_pairs_live_saves_profile_and_removes_one_time_file() {
+    use ut_client::hub_link::pair_from_link_file;
+    use ut_client::profile_store::PairedProfileStore;
+
+    let rt = tokio::runtime::Runtime::new().expect("rt");
+    let dir = tempfile::TempDir::new().expect("dir");
+    let store = PairedProfileStore::new(dir.path().join("profile"));
+    let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+    let hub_kp = StaticKeypair::generate().expect("hub key");
+    let hub_id = derive_hub_id(hub_kp.public_key());
+    let secret = "cli-file-pair-secret-01";
+
+    let r = rt.block_on(responder_with(
+        hub_kp.clone(),
+        None,
+        move |f| {
+            f.active_invites.insert(
+                secret.to_owned(),
+                ut_protocol::api::types::DeviceRole::Client,
+            );
+        },
+        vec![],
+    ));
+    let pub_b64 = {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(hub_kp.public_key())
+    };
+    let mut link = url::Url::parse("untread://pair").expect("url");
+    link.query_pairs_mut()
+        .append_pair("hub", &hub_id.0)
+        .append_pair("relay", &format!("ws://{}/v1/api", r.addr))
+        .append_pair("pub", &pub_b64);
+
+    let link_file = dir.path().join("one-time.link");
+    std::fs::write(&link_file, format!("{link}#{secret}\n")).expect("write link file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&link_file, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600");
+    }
+
+    let profile = pair_from_link_file(
+        &link_file,
+        Some("CLI Mac".to_owned()),
+        &store,
+        &key_store,
+        Duration::from_secs(10),
+    )
+    .expect("pair_from_link_file must succeed");
+
+    assert_eq!(profile.hub_id, hub_id);
+    assert!(profile.device_id.is_some());
+    assert_eq!(store.load(), Some(profile));
+    assert!(key_store.load(&hub_id).is_ok());
+    assert!(
+        !link_file.exists(),
+        "one-time link file must be removed after successful pairing"
+    );
+}

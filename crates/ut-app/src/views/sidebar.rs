@@ -19,7 +19,10 @@ use ut_protocol::api::views::{
 use crate::store::AppStore;
 use crate::ui::{
     self,
-    controls::{clickable_row, ime_input_field, pill_badge, quiet_button, status_dot},
+    controls::{
+        clickable_row, ime_input_field, pill_badge, quiet_button, quiet_button_with_tooltip,
+        status_dot,
+    },
 };
 
 const THREAD_FOLD_LIMIT: usize = 4;
@@ -85,6 +88,16 @@ fn seat_dot_color(app: &ut_client::app_state::DesktopAppState) -> AdaptiveColor 
     ui::status_online_color()
 }
 
+fn active_thread_counts(app: &ut_client::app_state::DesktopAppState) -> (usize, usize) {
+    let active = app.running_and_review_threads();
+    let running = active
+        .iter()
+        .filter(|t| t.current_run.is_some() || t.status == ThreadStatus::Running)
+        .count();
+    let review = active.len().saturating_sub(running);
+    (running, review)
+}
+
 fn running_popover(store: AppStore) -> impl IntoElement {
     let threads = computed(move || {
         store.read(|app| {
@@ -120,7 +133,17 @@ fn running_popover(store: AppStore) -> impl IntoElement {
                         )
                         .child(
                             text(move || {
-                                SharedString::from(format!("{} 条", threads.with(Vec::len)))
+                                let (running, review) = threads.with(|list| {
+                                    let running = list
+                                        .iter()
+                                        .filter(|t| {
+                                            t.current_run.is_some()
+                                                || t.status == ThreadStatus::Running
+                                        })
+                                        .count();
+                                    (running, list.len().saturating_sub(running))
+                                });
+                                SharedString::from(format!("运行中 {running} · 待复核 {review}"))
                             })
                             .text_xs()
                             .text_color(ui::muted_fg),
@@ -537,7 +560,7 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
         })
     });
     let total_projects = computed(move || store.read(|app| app.session.store.projects.len()));
-    let running_count = computed(move || store.read(|app| app.running_and_review_threads().len()));
+    let active_counts = computed(move || store.read(active_thread_counts));
     let waiting_count = computed(move || store.read(|app| app.waiting_count()));
 
     view()
@@ -709,12 +732,21 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
-                                .child(quiet_button(
+                                .child(quiet_button_with_tooltip(
                                     "running-popover-btn",
                                     move || {
+                                        let (running, review) = active_counts.get();
+                                        let total = running + review;
+                                        if running == 0 && review > 0 {
+                                            SharedString::from(format!("● 待复核 {review}"))
+                                        } else {
+                                            SharedString::from(format!("● 运行中 {total}"))
+                                        }
+                                    },
+                                    move || {
+                                        let (running, review) = active_counts.get();
                                         SharedString::from(format!(
-                                            "● 运行中 {}",
-                                            running_count.get()
+                                            "运行中 {running} 条 · 待复核 {review} 条"
                                         ))
                                     },
                                     move || store.read(|app| app.running_popover_open),

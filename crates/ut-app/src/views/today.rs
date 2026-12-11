@@ -278,19 +278,24 @@ pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
                                 store.read(|app| {
                                     let waiting = app.waiting_count();
                                     let projects = app.session.store.projects.len();
-                                    let running = app
-                                        .session
-                                        .store
-                                        .threads
-                                        .values()
+                                    let active = app.running_and_review_threads();
+                                    let running = active
+                                        .iter()
                                         .filter(|t| {
                                             t.current_run.is_some()
                                                 || t.status == ThreadStatus::Running
                                         })
                                         .count();
-                                    SharedString::from(format!(
-                                        "{waiting} 件事等你定夺 · {projects} 个项目 · {running} 条线程运行中"
-                                    ))
+                                    let review = active.len().saturating_sub(running);
+                                    if review > 0 {
+                                        SharedString::from(format!(
+                                            "{waiting} 件事等你定夺 · {projects} 个项目 · {running} 条运行中 · {review} 条待复核"
+                                        ))
+                                    } else {
+                                        SharedString::from(format!(
+                                            "{waiting} 件事等你定夺 · {projects} 个项目 · {running} 条线程运行中"
+                                        ))
+                                    }
                                 })
                             })
                             .test_id("today-summary")

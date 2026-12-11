@@ -3,7 +3,7 @@
 //! Visual baseline (Direction A v8, 12 §5.1): quiet monochrome graphite surfaces, hairline borders,
 //! strict semantic color restraint, readable typography, low word count.
 
-use nsh_base::{button, input, theme};
+use nsh_base::{ButtonElement, button, input, theme, tooltip};
 use nsh_core::{
     element::{Composition, SubmitBehavior},
     prelude::*,
@@ -57,14 +57,13 @@ where
         )
 }
 
-/// Quiet unboxed ghost button for header actions, width presets, and secondary inspector triggers.
-pub fn quiet_button<L, A, D, P>(
+fn quiet_button_el<L, A, D, P>(
     test_id: &str,
     label: L,
     active: A,
     disabled: D,
     on_press: P,
-) -> impl IntoElement + use<L, A, D, P>
+) -> ButtonElement
 where
     L: IntoReactive<SharedString>,
     A: Fn() -> bool + 'static,
@@ -98,6 +97,51 @@ where
                     }
                 }),
         )
+}
+
+/// Quiet unboxed ghost button for header actions, width presets, and secondary inspector triggers.
+pub fn quiet_button<L, A, D, P>(
+    test_id: &str,
+    label: L,
+    active: A,
+    disabled: D,
+    on_press: P,
+) -> impl IntoElement + use<L, A, D, P>
+where
+    L: IntoReactive<SharedString>,
+    A: Fn() -> bool + 'static,
+    D: Fn() -> bool + 'static,
+    P: Fn() + 'static,
+{
+    quiet_button_el(test_id, label, active, disabled, on_press)
+}
+
+/// Quiet unboxed ghost button with a hover/focus tooltip hint.
+pub fn quiet_button_with_tooltip<L, T, A, D, P>(
+    test_id: &str,
+    label: L,
+    hint: T,
+    active: A,
+    disabled: D,
+    on_press: P,
+) -> impl IntoElement + use<L, T, A, D, P>
+where
+    L: IntoReactive<SharedString>,
+    T: IntoReactive<SharedString>,
+    A: Fn() -> bool + 'static,
+    D: Fn() -> bool + 'static,
+    P: Fn() + 'static,
+{
+    quiet_button_el(test_id, label, active, disabled, on_press).tooltip(
+        tooltip()
+            .px_2()
+            .py_1()
+            .rounded(move || theme().radius)
+            .border_1()
+            .border_color(move || theme().border)
+            .bg(move || theme().background)
+            .child(text(hint).text_xs().text_color(move || theme().foreground)),
+    )
 }
 
 /// Restrained red danger action button (e.g. outbox reject).

@@ -71,7 +71,7 @@ where
     dock_area()
         .layout(move || layout.get())
         .on_layout_change(move |next: &DockAreaLayout| layout.set(next.clone()))
-        .tab_bar_class("flex-row items-center h-8 px-2 gap-1 border-b border-border bg-sidebar")
+        .tab_bar_class("hidden")
         .handle_class("bg-border")
         .render_tab(|tab: &DockTab| {
             let label = tab_label(tab.panel.as_str());
