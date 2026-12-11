@@ -1,8 +1,9 @@
 //! UI-independent desktop workbench controller backed by [`ClientSession`] and `/api/v1` types
 //! (`docs/tech/12-rust-migration.md` §5.1).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read as _;
+use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,9 +15,9 @@ use ut_protocol::api::types::{
     HandshakeRefusal, HubId, ItemId, LaneId, OutboxId, ProjectId, RefusalReason, Seq, TsMs,
 };
 use ut_protocol::api::views::{
-    ApprovalStatus, ApprovalView, ChannelKind, ComponentState, EntityView, Identity, OutboxStatus,
-    OutboxView, PatrolStatus, ProjectView, ReviewVerdict, SeatPhase, SeatView, SeatWait,
-    ThreadStatus, ThreadView, WaitingKind, WaitingView,
+    ApprovalKind, ApprovalStatus, ApprovalView, ChannelKind, ComponentState, EntityView, Identity,
+    OutboxStatus, OutboxView, PatrolStatus, ProjectView, ReviewStatus, ReviewVerdict, SeatPhase,
+    SeatView, SeatWait, ThreadStatus, ThreadView, WaitingKind, WaitingView,
 };
 use ut_protocol::api::{Command, Decision, ErrorCode, HubFrame, WriteResult};
 use zeroize::{Zeroize, Zeroizing};
@@ -26,7 +27,10 @@ use crate::blob_spool::{
 };
 use crate::connection::ConnectionState;
 use crate::diff_parser::{ParsedFileDiff, parse_diff_payload};
-use crate::fake_hub::{DEMO_DEVICE_SEED, DEMO_HUB_ID, FakeHub};
+use crate::fake_hub::{
+    DEMO_DEVICE_SEED, DEMO_HUB_ID, FakeHub, compute_outbox_hash, outbox_meta_contains_internal_id,
+    text_contains_internal_id,
+};
 use crate::hub_link::DesktopTransport;
 use crate::keystore::{DeviceKeyStore, DeviceKeypair, KeystoreError};
 use crate::pairing::{PairingError, execute_pairing, parse_invite_link, unpair_hub};
@@ -42,6 +46,12 @@ pub const DEFAULT_OFFLINE_APPROVAL_TTL_MS: i64 = 10 * 60 * 1_000;
 /// Maximum number of 64 KiB `BlobPut` chunks transmitted within a single [`DesktopAppState::poll_events`]
 /// call so large uploads never monopolize a single UI event loop tick (Round 4 #1 / N7).
 pub const MAX_UPLOAD_CHUNKS_PER_POLL: usize = 4;
+
+/// Maximum local HTML artifact size (2 MiB) loaded directly into the right-hand `活页` WebView (D26).
+pub const MAX_HTML_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Group label assigned to projects without an explicit `project.group`.
+pub const UNGROUPED_PROJECT_LABEL: &str = "未分组";
 
 /// A failed message (upload or send failure) preserved as a standalone unsent item in its owning
 /// thread when the user has already switched threads or started typing a new message (Round 4 #3).
@@ -93,6 +103,8 @@ impl ProjectTab {
 /// Top-level route active in the desktop main pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopRoute {
+    /// Pure decision & cross-project overview board without a bottom chat composer (D26).
+    Today,
     /// Global main conversation (`console:main`).
     MainChat,
     /// Project workbench with its 4 operational tabs.
@@ -106,6 +118,100 @@ pub enum DesktopRoute {
     Seat,
     /// Pairing, identity keystore, connected devices, and G5 connection status.
     Pairing,
+}
+
+/// Width preset for the on-demand right-hand `活页` (Inspector) pane (D26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorWidth {
+    #[default]
+    Half,
+    TwoThirds,
+}
+
+/// Active thread artifact tab rendered inside the right-hand `活页` (Inspector) (D26).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadArtifactTab {
+    HtmlPreview {
+        path: String,
+        html: Option<String>,
+        error: Option<String>,
+    },
+    Diff,
+    Progress,
+}
+
+/// On-demand right-hand contextual `活页` (Inspector) target (D26).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectorState {
+    Outbox(OutboxId),
+    Approval(ApprovalId),
+    ThreadArtifact(ThreadArtifactTab),
+}
+
+/// Filter/grouping tab on the `今日` cross-project overview board (D26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TodayBoardTab {
+    #[default]
+    Attention,
+    All,
+    Grouped,
+}
+
+impl TodayBoardTab {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Attention => "需关注",
+            Self::All => "全部项目",
+            Self::Grouped => "按分组",
+        }
+    }
+
+    pub const fn test_id(self) -> &'static str {
+        match self {
+            Self::Attention => "today-tab-attention",
+            Self::All => "today-tab-all",
+            Self::Grouped => "today-tab-grouped",
+        }
+    }
+}
+
+/// Semantic tone for single-slot in-place toast notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastTone {
+    #[default]
+    Neutral,
+    Positive,
+    Pending,
+    Danger,
+}
+
+/// Single-slot in-place toast notice surfaced in the workbench chrome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastNotice {
+    pub id: u64,
+    pub text: String,
+    pub tone: ToastTone,
+}
+
+/// Navigation target returned by `⌘K` command palette search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteTarget {
+    Today,
+    MainChat,
+    Seat,
+    Project(ProjectId),
+    Thread(LaneId),
+    WaitingItem(String),
+}
+
+/// One searchable entry returned by [`DesktopAppState::command_palette_results`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteItem {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub category: &'static str,
+    pub target: PaletteTarget,
 }
 
 /// Filter buckets for the global `等你 N` queue.
@@ -191,7 +297,18 @@ enum PendingWriteAction {
         base_version: u32,
         submitted_text: String,
     },
-    PreflightOutbox,
+    PreflightOutbox {
+        outbox_id: OutboxId,
+        draft_version: u32,
+        auto_approve_after_preflight: Option<ApprovalId>,
+    },
+    AiReviseOutbox {
+        outbox_id: OutboxId,
+        base_version: u32,
+    },
+    SetProjectGroup {
+        group: Option<String>,
+    },
     RetryOutbox {
         outbox_id: OutboxId,
     },
@@ -208,6 +325,13 @@ enum PendingWriteAction {
 struct PendingSaveSync {
     expected_version: u32,
     submitted_text: String,
+    ack_seq: Seq,
+}
+
+/// Tracks an acknowledged `OutboxAiRevise` whose `Durable` event has not arrived yet (split batch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingAiReviseSync {
+    expected_version: u32,
     ack_seq: Seq,
 }
 
@@ -320,13 +444,45 @@ pub struct DesktopAppState {
     pub confirming_action: Option<(ProjectId, ActionId)>,
     /// Short factual feedback notice shown at top of workspace.
     pub notice: Option<String>,
+    /// On-demand right-hand `活页` (Inspector) state (D26, pure in-memory).
+    pub inspector: Option<InspectorState>,
+    /// Current width preset for the right-hand `活页` (Inspector).
+    pub inspector_width: InspectorWidth,
+    /// Dark monochrome graphite theme flag (pure in-memory, not persisted to `cache.json`).
+    pub theme_dark: bool,
+    /// Left sidebar keyword filter matching project name, group name, or thread title.
+    pub sidebar_filter: String,
+    /// When true, left sidebar retains only projects with active threads or pending items.
+    pub sidebar_active_only: bool,
+    /// Sidebar group headers currently collapsed.
+    pub collapsed_groups: BTreeSet<String>,
+    /// Projects independently expanded in the left sidebar tree.
+    pub expanded_projects: BTreeSet<ProjectId>,
+    /// Projects whose thread list is expanded beyond the default 4-thread fold threshold.
+    pub show_all_threads: BTreeSet<ProjectId>,
+    /// Whether the sidebar top running/review quick-jump popover is open.
+    pub running_popover_open: bool,
+    /// Active tab on the `今日` cross-project overview board.
+    pub today_board_tab: TodayBoardTab,
+    /// Whether the `⌘K` global command palette is open.
+    pub command_palette_open: bool,
+    /// Current search query inside the `⌘K` global command palette.
+    pub command_palette_query: String,
+    /// Single-slot in-place toast notice.
+    pub toast: Option<ToastNotice>,
+    /// Per-outbox inline AI revision instruction input buffers.
+    pub outbox_ai_instructions: BTreeMap<OutboxId, String>,
+    /// Outbox IDs currently awaiting an in-flight `OutboxAiRevise` write.
+    pub outbox_ai_pending: BTreeSet<OutboxId>,
     /// Per-lane draft attachments preserved in memory across thread switches (never in `cache.json`).
     draft_attachments: BTreeMap<LaneId, Vec<AttachmentMeta>>,
     /// Standalone failed unsent entries per lane (never mixed into a newer draft or another lane).
     failed_unsent_by_lane: BTreeMap<LaneId, Vec<FailedUnsentMessage>>,
     next_unsent_id: u64,
+    next_toast_id: u64,
     pending_actions: HashMap<ClientOpId, PendingWriteAction>,
     pending_save_syncs: BTreeMap<OutboxId, PendingSaveSync>,
+    pending_ai_revise_syncs: BTreeMap<OutboxId, PendingAiReviseSync>,
     active_uploads: Vec<PendingMessageUpload>,
 }
 
@@ -451,11 +607,28 @@ impl DesktopAppState {
             generated_invite_link: None,
             confirming_action: None,
             notice: None,
+            inspector: None,
+            inspector_width: InspectorWidth::Half,
+            theme_dark: false,
+            sidebar_filter: String::new(),
+            sidebar_active_only: false,
+            collapsed_groups: BTreeSet::new(),
+            expanded_projects: BTreeSet::new(),
+            show_all_threads: BTreeSet::new(),
+            running_popover_open: false,
+            today_board_tab: TodayBoardTab::Attention,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            toast: None,
+            outbox_ai_instructions: BTreeMap::new(),
+            outbox_ai_pending: BTreeSet::new(),
             draft_attachments: BTreeMap::new(),
             failed_unsent_by_lane: BTreeMap::new(),
             next_unsent_id: 1,
+            next_toast_id: 1,
             pending_actions: HashMap::new(),
             pending_save_syncs: BTreeMap::new(),
+            pending_ai_revise_syncs: BTreeMap::new(),
             active_uploads: Vec::new(),
         };
         app.hydrate_initial_views_from_session();
@@ -870,6 +1043,9 @@ impl DesktopAppState {
         if self.resolve_pending_save_syncs() {
             progressed = true;
         }
+        if self.resolve_pending_ai_revise_syncs() {
+            progressed = true;
+        }
         // Populate initial snapshots for brand-new outbox/approval entities without overwriting
         // already-viewed versions (so external Durable updates surface as stale conflicts!).
         for (id, ob) in &self.session.store.outbox {
@@ -912,6 +1088,13 @@ impl DesktopAppState {
         progressed || had_outcomes
     }
 
+    /// Opens the global `今日` decision & cross-project overview board (no bottom chat composer).
+    pub fn open_today(&mut self) {
+        self.save_active_draft();
+        self.confirming_action = None;
+        self.route = DesktopRoute::Today;
+    }
+
     /// Switches to the global `主对话` lane (`console:main`).
     pub fn open_main_chat(&mut self) {
         self.save_active_draft();
@@ -924,6 +1107,590 @@ impl DesktopAppState {
             .map(|t| t.id.clone())
             .unwrap_or_else(|| LaneId::from("console:main"));
         self.switch_active_lane(main_lane);
+    }
+
+    // ---------------------------------------------------------------- Right-hand `活页` (Inspector)
+
+    /// Opens an outbox draft in the right-hand `活页` inspector, initializing its draft buffer and
+    /// linked `viewed_approvals` snapshot if not yet tracked.
+    pub fn open_outbox_inspector(&mut self, id: OutboxId) {
+        if let Some(ob) = self.session.store.outbox.get(&id).cloned() {
+            self.outbox_drafts
+                .entry(id.clone())
+                .or_insert_with(|| OutboxDraftBuffer {
+                    base_version: ob.draft_version,
+                    base_text: ob.text.clone(),
+                    text: ob.text.clone(),
+                });
+            if let Some(aid) = ob.approval_id
+                && let Some(appr) = self.session.store.approvals.get(&aid)
+            {
+                self.viewed_approvals
+                    .entry(aid)
+                    .or_insert_with(|| ViewedApprovalSnapshot {
+                        version: appr.draft_version,
+                        detail: appr.detail.clone(),
+                    });
+            }
+        }
+        self.inspector = Some(InspectorState::Outbox(id));
+    }
+
+    /// Opens an approval card in the right-hand `活页` inspector, recording its `viewed_approvals`
+    /// snapshot (and linked outbox buffer when present).
+    pub fn open_approval_inspector(&mut self, id: ApprovalId) {
+        if let Some(appr) = self.session.store.approvals.get(&id).cloned() {
+            self.viewed_approvals
+                .entry(id.clone())
+                .or_insert_with(|| ViewedApprovalSnapshot {
+                    version: appr.draft_version,
+                    detail: appr.detail.clone(),
+                });
+            if let Some(ob_id) = appr.outbox_id
+                && let Some(ob) = self.session.store.outbox.get(&ob_id)
+            {
+                self.outbox_drafts
+                    .entry(ob_id)
+                    .or_insert_with(|| OutboxDraftBuffer {
+                        base_version: ob.draft_version,
+                        base_text: ob.text.clone(),
+                        text: ob.text.clone(),
+                    });
+            }
+        }
+        self.inspector = Some(InspectorState::Approval(id));
+    }
+
+    /// Safely reads a local standalone `.html`/`.htm` artifact (regular file, ≤ 2 MiB, no traversal,
+    /// no symlink target outside `.html`/`.htm`, no JS bridge injection) into the right-hand `活页`
+    /// inspector for `nsh_core::element::host::web_view_html` rendering (D26).
+    pub fn open_html_artifact_inspector(&mut self, path: String) {
+        let tab = match read_local_html_preview(&path) {
+            Ok(html) => ThreadArtifactTab::HtmlPreview {
+                path,
+                html: Some(html),
+                error: None,
+            },
+            Err(err) => {
+                self.push_toast(err.clone(), ToastTone::Danger);
+                ThreadArtifactTab::HtmlPreview {
+                    path,
+                    html: None,
+                    error: Some(err),
+                }
+            }
+        };
+        self.inspector = Some(InspectorState::ThreadArtifact(tab));
+    }
+
+    /// Opens the Diff tab inside the right-hand `活页` inspector (optionally focusing `file`).
+    pub fn open_diff_inspector(&mut self, file: Option<String>) {
+        self.open_diff_for_file(file);
+        self.inspector = Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Diff));
+    }
+
+    /// Opens the Progress tab inside the right-hand `活页` inspector.
+    pub fn open_progress_inspector(&mut self) {
+        self.show_progress = true;
+        let _ = self.session.load_progress(self.active_lane.clone());
+        self.inspector = Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress));
+    }
+
+    /// Closes the right-hand `活页` inspector.
+    pub fn close_inspector(&mut self) {
+        match self.inspector.take() {
+            Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Diff)) => {
+                self.show_diff = false;
+            }
+            Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress)) => {
+                self.show_progress = false;
+            }
+            _ => {}
+        }
+    }
+
+    /// Sets the right-hand `活页` inspector width preset (`Half` or `TwoThirds`).
+    pub fn set_inspector_width(&mut self, width: InspectorWidth) {
+        self.inspector_width = width;
+    }
+
+    // ---------------------------------------------------------------- High-concurrency UI & ⌘K
+
+    /// Toggles dark / light graphite theme (in-memory only).
+    pub fn toggle_theme(&mut self) {
+        self.theme_dark = !self.theme_dark;
+    }
+
+    /// Updates the left sidebar filter query (matches project name, group name, or thread title).
+    pub fn set_sidebar_filter(&mut self, filter: impl Into<String>) {
+        self.sidebar_filter = filter.into();
+    }
+
+    /// Toggles the left sidebar「仅看活跃」filter.
+    pub fn toggle_sidebar_active_only(&mut self) {
+        self.sidebar_active_only = !self.sidebar_active_only;
+    }
+
+    /// Collapses or expands a project group header in the left sidebar.
+    pub fn toggle_group_collapsed(&mut self, group: impl Into<String>) {
+        let group = group.into();
+        if !self.collapsed_groups.remove(&group) {
+            self.collapsed_groups.insert(group);
+        }
+    }
+
+    /// Independently toggles thread-tree expansion for a project in the left sidebar.
+    pub fn toggle_project_expanded(&mut self, project_id: ProjectId) {
+        if !self.expanded_projects.remove(&project_id) {
+            self.expanded_projects.insert(project_id);
+        }
+    }
+
+    /// Toggles showing all threads (> 4 fold threshold) under `project_id`.
+    pub fn toggle_show_all_threads(&mut self, project_id: ProjectId) {
+        if !self.show_all_threads.remove(&project_id) {
+            self.show_all_threads.insert(project_id);
+        }
+    }
+
+    /// Toggles the sidebar running/pending-review quick-jump popover.
+    pub fn toggle_running_popover(&mut self) {
+        self.running_popover_open = !self.running_popover_open;
+    }
+
+    /// Switches the active tab on the `今日` cross-project overview board.
+    pub fn set_today_board_tab(&mut self, tab: TodayBoardTab) {
+        self.today_board_tab = tab;
+    }
+
+    /// Opens the `⌘K` global command palette.
+    pub fn open_command_palette(&mut self) {
+        self.command_palette_open = true;
+    }
+
+    /// Closes the `⌘K` global command palette and clears its search query.
+    pub fn close_command_palette(&mut self) {
+        self.command_palette_open = false;
+        self.command_palette_query.clear();
+    }
+
+    /// Toggles the `⌘K` global command palette.
+    pub fn toggle_command_palette(&mut self) {
+        if self.command_palette_open {
+            self.close_command_palette();
+        } else {
+            self.open_command_palette();
+        }
+    }
+
+    /// Updates the `⌘K` global command palette search query.
+    pub fn set_command_palette_query(&mut self, query: impl Into<String>) {
+        self.command_palette_query = query.into();
+    }
+
+    /// Navigates to a selected `⌘K` command palette target and closes the palette.
+    pub fn select_palette_item(&mut self, target: PaletteTarget) {
+        self.close_command_palette();
+        match target {
+            PaletteTarget::Today => self.open_today(),
+            PaletteTarget::MainChat => self.open_main_chat(),
+            PaletteTarget::Seat => self.open_seat(),
+            PaletteTarget::Project(project_id) => {
+                self.open_project(project_id, ProjectTab::Threads);
+            }
+            PaletteTarget::Thread(lane) => self.select_thread(lane),
+            PaletteTarget::WaitingItem(waiting_id) => self.select_waiting_item(waiting_id),
+        }
+    }
+
+    /// Replaces the single-slot toast notice in place (also mirrors into `self.notice`).
+    pub fn push_toast(&mut self, text: impl Into<String>, tone: ToastTone) -> u64 {
+        let id = self.next_toast_id;
+        self.next_toast_id = self.next_toast_id.saturating_add(1);
+        let text = text.into();
+        self.notice = Some(text.clone());
+        self.toast = Some(ToastNotice { id, text, tone });
+        id
+    }
+
+    /// Dismisses the active toast notice.
+    pub fn dismiss_toast(&mut self) {
+        self.toast = None;
+    }
+
+    /// Projects grouped by `project.group` (empty/blank grouped under `"未分组"`, placed last),
+    /// filtered by `sidebar_filter` (case-insensitive match on project name, group name, or any
+    /// thread title in the project) and `sidebar_active_only` (running/review threads, pending
+    /// outbox, waiting items, or active patrol).
+    pub fn grouped_projects(&self) -> Vec<(String, Vec<&ProjectView>)> {
+        let query = self.sidebar_filter.trim().to_lowercase();
+        let mut named: BTreeMap<String, Vec<&ProjectView>> = BTreeMap::new();
+        let mut ungrouped: Vec<&ProjectView> = Vec::new();
+
+        for project in self.session.store.projects_sorted() {
+            if self.sidebar_active_only && !self.project_is_active(project) {
+                continue;
+            }
+            let group_label = normalized_group_label(project.group.as_deref());
+            if !query.is_empty() && !self.project_matches_filter(project, group_label, &query) {
+                continue;
+            }
+            if group_label == UNGROUPED_PROJECT_LABEL {
+                ungrouped.push(project);
+            } else {
+                named
+                    .entry(group_label.to_owned())
+                    .or_default()
+                    .push(project);
+            }
+        }
+
+        let mut result: Vec<(String, Vec<&ProjectView>)> = named.into_iter().collect();
+        if !ungrouped.is_empty() {
+            result.push((UNGROUPED_PROJECT_LABEL.to_owned(), ungrouped));
+        }
+        result
+    }
+
+    /// Projects displayed on the `今日` cross-project overview board, filtered and ordered by
+    /// `self.today_board_tab`.
+    pub fn today_board_projects(&self) -> Vec<&ProjectView> {
+        let mut list: Vec<&ProjectView> = match self.today_board_tab {
+            TodayBoardTab::Attention => self
+                .session
+                .store
+                .projects_sorted()
+                .into_iter()
+                .filter(|p| self.project_needs_attention(p))
+                .collect(),
+            TodayBoardTab::All | TodayBoardTab::Grouped => self.session.store.projects_sorted(),
+        };
+
+        match self.today_board_tab {
+            TodayBoardTab::Attention | TodayBoardTab::All => {
+                list.sort_by(|a, b| {
+                    self.project_attention_sort_key(b)
+                        .cmp(&self.project_attention_sort_key(a))
+                        .then_with(|| a.name.cmp(&b.name))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+            }
+            TodayBoardTab::Grouped => {
+                list.sort_by(|a, b| {
+                    let ga = normalized_group_label(a.group.as_deref());
+                    let gb = normalized_group_label(b.group.as_deref());
+                    let a_ungrouped = ga == UNGROUPED_PROJECT_LABEL;
+                    let b_ungrouped = gb == UNGROUPED_PROJECT_LABEL;
+                    a_ungrouped
+                        .cmp(&b_ungrouped)
+                        .then_with(|| ga.cmp(gb))
+                        .then_with(|| {
+                            self.project_attention_sort_key(b)
+                                .cmp(&self.project_attention_sort_key(a))
+                        })
+                        .then_with(|| a.name.cmp(&b.name))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+            }
+        }
+        list
+    }
+
+    /// All threads across the workspace that currently have an active run (`current_run.is_some()`
+    /// or `status == ThreadStatus::Running`) or a pending review (`ReviewView`), ordered with
+    /// running threads first then most recently active.
+    pub fn running_and_review_threads(&self) -> Vec<&ThreadView> {
+        let mut threads: Vec<&ThreadView> = self
+            .session
+            .store
+            .threads
+            .values()
+            .filter(|t| self.thread_is_running(t) || self.thread_has_pending_review(&t.id))
+            .collect();
+        threads.sort_by(|a, b| {
+            self.thread_is_running(b)
+                .cmp(&self.thread_is_running(a))
+                .then_with(|| {
+                    let ta = a.last_item_at.unwrap_or(a.created_at);
+                    let tb = b.last_item_at.unwrap_or(b.created_at);
+                    tb.cmp(&ta)
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        threads
+    }
+
+    /// Search results for the `⌘K` global command palette covering fixed routes (`今日`, `主对话`,
+    /// `席位与连接`), all projects, all threads, and all waiting items (`WaitingView`).
+    pub fn command_palette_results(&self) -> Vec<PaletteItem> {
+        let tokens: Vec<String> = self
+            .command_palette_query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let matches = |haystack: &str| -> bool {
+            if tokens.is_empty() {
+                return true;
+            }
+            let lower = haystack.to_lowercase();
+            tokens.iter().all(|tok| lower.contains(tok))
+        };
+
+        let mut out = Vec::new();
+
+        // 1. Fixed global entries.
+        let fixed = [
+            (
+                "route:today",
+                "今日",
+                format!("待定夺 {} 项 · 跨项目总览", self.waiting_count()),
+                PaletteTarget::Today,
+                "今日 today 总览 待定夺",
+            ),
+            (
+                "route:main_chat",
+                "主对话",
+                format_seat_badge(self.session.store.seat.as_ref()),
+                PaletteTarget::MainChat,
+                "主对话 main chat console:main 对话",
+            ),
+            (
+                "route:seat",
+                "席位与连接",
+                format!(
+                    "{} · {}",
+                    format_seat_badge(self.session.store.seat.as_ref()),
+                    self.connection_status_label()
+                ),
+                PaletteTarget::Seat,
+                "席位与连接 席位 节点 连接 配对 seat pairing",
+            ),
+        ];
+        for (id, title, subtitle, target, extra) in fixed {
+            let haystack = format!("{title} {subtitle} {extra}");
+            if matches(&haystack) {
+                out.push(PaletteItem {
+                    id: id.to_owned(),
+                    title: title.to_owned(),
+                    subtitle,
+                    category: "入口",
+                    target,
+                });
+            }
+        }
+
+        // 2. All projects.
+        for proj in self.session.store.projects_sorted() {
+            let group_label = normalized_group_label(proj.group.as_deref());
+            let subtitle = match &proj.patrol.summary {
+                Some(sum) if !sum.is_empty() => format!("{group_label} · {sum}"),
+                _ => group_label.to_owned(),
+            };
+            let haystack = format!("{} {} {} {}", proj.name, group_label, proj.id.0, subtitle);
+            if matches(&haystack) {
+                out.push(PaletteItem {
+                    id: format!("project:{}", proj.id.0),
+                    title: proj.name.clone(),
+                    subtitle,
+                    category: "项目",
+                    target: PaletteTarget::Project(proj.id.clone()),
+                });
+            }
+        }
+
+        // 3. All threads.
+        let mut threads: Vec<&ThreadView> = self.session.store.threads.values().collect();
+        threads.sort_by(|a, b| {
+            (a.status == ThreadStatus::Archived)
+                .cmp(&(b.status == ThreadStatus::Archived))
+                .then_with(|| b.pinned.cmp(&a.pinned))
+                .then_with(|| {
+                    let ta = a.last_item_at.unwrap_or(a.created_at);
+                    let tb = b.last_item_at.unwrap_or(b.created_at);
+                    tb.cmp(&ta)
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for thread in threads {
+            let title = thread.title.clone().unwrap_or_else(|| thread.id.0.clone());
+            let proj_name = thread
+                .project_id
+                .as_ref()
+                .and_then(|pid| self.session.store.projects.get(pid))
+                .map(|p| p.name.as_str())
+                .unwrap_or("全局");
+            let subtitle = format!("{} · {}", proj_name, format_thread_status(thread.status));
+            let haystack = format!("{title} {subtitle} {}", thread.id.0);
+            if matches(&haystack) {
+                out.push(PaletteItem {
+                    id: format!("thread:{}", thread.id.0),
+                    title,
+                    subtitle,
+                    category: "线程",
+                    target: PaletteTarget::Thread(thread.id.clone()),
+                });
+            }
+        }
+
+        // 4. All waiting items (`WaitingView`).
+        for waiting in self.session.store.waiting_sorted() {
+            let kind_label = format_waiting_kind(waiting.kind);
+            let proj_label = waiting
+                .project_id
+                .as_ref()
+                .and_then(|pid| self.session.store.projects.get(pid))
+                .map(|p| p.name.as_str());
+            let subtitle = match proj_label {
+                Some(name) => format!("{kind_label} · {name}"),
+                None => kind_label.to_owned(),
+            };
+            let haystack = format!("{} {subtitle} {}", waiting.title, waiting.id);
+            if matches(&haystack) {
+                out.push(PaletteItem {
+                    id: format!("waiting:{}", waiting.id),
+                    title: waiting.title.clone(),
+                    subtitle,
+                    category: "待定夺",
+                    target: PaletteTarget::WaitingItem(waiting.id.clone()),
+                });
+            }
+        }
+
+        out
+    }
+
+    fn thread_is_running(&self, thread: &ThreadView) -> bool {
+        thread.current_run.is_some() || thread.status == ThreadStatus::Running
+    }
+
+    fn thread_has_pending_review(&self, lane: &LaneId) -> bool {
+        let has_review =
+            self.session.store.reviews.values().any(|r| {
+                if &r.lane != lane {
+                    return false;
+                }
+                if matches!(
+                    r.status,
+                    ReviewStatus::Pending | ReviewStatus::Running | ReviewStatus::Paused
+                ) {
+                    return true;
+                }
+                if let Some(aid) = &r.approval_id
+                    && self
+                        .session
+                        .store
+                        .approvals
+                        .get(aid)
+                        .is_some_and(|a| a.status == ApprovalStatus::Pending)
+                {
+                    return true;
+                }
+                self.session.store.approvals.values().any(|a| {
+                    a.status == ApprovalStatus::Pending && a.review_id.as_ref() == Some(&r.id)
+                })
+            });
+        if has_review {
+            return true;
+        }
+        self.session.store.approvals.values().any(|a| {
+            &a.origin_lane == lane
+                && a.kind == ApprovalKind::Review
+                && a.status == ApprovalStatus::Pending
+        })
+    }
+
+    fn project_has_pending_outbox(&self, project: &ProjectView) -> bool {
+        project.outbox_pending > 0
+            || self
+                .session
+                .store
+                .outbox_for_project(&project.id)
+                .into_iter()
+                .any(|o| {
+                    matches!(
+                        o.status,
+                        OutboxStatus::QueuedUnsent
+                            | OutboxStatus::Approved
+                            | OutboxStatus::AwaitingAuth
+                            | OutboxStatus::Failed
+                            | OutboxStatus::Unknown
+                    )
+                })
+    }
+
+    fn project_running_or_review_count(&self, project_id: &ProjectId) -> usize {
+        self.session
+            .store
+            .threads_for_project(project_id)
+            .into_iter()
+            .filter(|t| self.thread_is_running(t) || self.thread_has_pending_review(&t.id))
+            .count()
+    }
+
+    fn project_is_active(&self, project: &ProjectView) -> bool {
+        self.project_running_or_review_count(&project.id) > 0
+            || self.project_has_pending_outbox(project)
+            || !self
+                .session
+                .store
+                .waiting_for_project(&project.id)
+                .is_empty()
+            || project.patrol.status == PatrolStatus::Running
+    }
+
+    fn project_needs_attention(&self, project: &ProjectView) -> bool {
+        self.project_is_active(project)
+            || project.patrol.status == PatrolStatus::Failed
+            || project.config.error.is_some()
+            || project
+                .patrol
+                .summary
+                .as_deref()
+                .is_some_and(summary_has_blocker_hint)
+    }
+
+    fn project_attention_sort_key(&self, project: &ProjectView) -> (u8, usize, u32, usize, u8) {
+        let has_error = u8::from(
+            project.patrol.status == PatrolStatus::Failed || project.config.error.is_some(),
+        );
+        let waiting_cnt = self.session.store.waiting_for_project(&project.id).len();
+        let active_threads = self.project_running_or_review_count(&project.id);
+        let blocker_hint = u8::from(
+            project
+                .patrol
+                .summary
+                .as_deref()
+                .is_some_and(summary_has_blocker_hint),
+        );
+        (
+            has_error,
+            waiting_cnt,
+            project.outbox_pending,
+            active_threads,
+            blocker_hint,
+        )
+    }
+
+    fn project_matches_filter(
+        &self,
+        project: &ProjectView,
+        group_label: &str,
+        query_lower: &str,
+    ) -> bool {
+        if project.name.to_lowercase().contains(query_lower)
+            || group_label.to_lowercase().contains(query_lower)
+        {
+            return true;
+        }
+        self.session
+            .store
+            .threads_for_project(&project.id)
+            .into_iter()
+            .any(|t| {
+                t.title
+                    .as_deref()
+                    .is_some_and(|title| title.to_lowercase().contains(query_lower))
+            })
     }
 
     /// Opens a project at a specific tab, preloading status or thread items as needed.
@@ -1284,10 +2051,20 @@ impl DesktopAppState {
 
     fn reset_per_hub_ui_state(&mut self) {
         self.open_threads.clear();
+        self.inspector = None;
         self.show_diff = false;
         self.selected_diff_file = None;
         self.show_progress = false;
         self.expanded_tools.clear();
+        self.sidebar_filter.clear();
+        self.sidebar_active_only = false;
+        self.collapsed_groups.clear();
+        self.expanded_projects.clear();
+        self.show_all_threads.clear();
+        self.running_popover_open = false;
+        self.command_palette_open = false;
+        self.command_palette_query.clear();
+        self.toast = None;
         self.composer = ComposerState::default();
         self.selected_waiting_id = None;
         self.approval_reply_drafts.clear();
@@ -1295,6 +2072,8 @@ impl DesktopAppState {
         self.viewed_approvals.clear();
         self.stale_approval_banners.clear();
         self.outbox_drafts.clear();
+        self.outbox_ai_instructions.clear();
+        self.outbox_ai_pending.clear();
         self.draft_attachments.clear();
         self.failed_unsent_by_lane.clear();
         self.conflict_notice = None;
@@ -1302,6 +2081,7 @@ impl DesktopAppState {
         self.confirming_action = None;
         self.pending_actions.clear();
         self.pending_save_syncs.clear();
+        self.pending_ai_revise_syncs.clear();
         self.active_uploads.clear();
     }
 
@@ -2227,18 +3007,396 @@ impl DesktopAppState {
             .write_queue
             .clear_failed_or_unknown_for_outbox(&outbox_id);
         match self.session.send_command(Command::OutboxPreflight {
-            outbox: outbox_id,
+            outbox: outbox_id.clone(),
             draft_version: base_version,
         }) {
             Ok(op_id) => {
-                self.pending_actions
-                    .insert(op_id, PendingWriteAction::PreflightOutbox);
+                self.pending_actions.insert(
+                    op_id,
+                    PendingWriteAction::PreflightOutbox {
+                        outbox_id,
+                        draft_version: base_version,
+                        auto_approve_after_preflight: None,
+                    },
+                );
                 self.poll_events();
             }
             Err(err) => {
-                self.notice = Some(err.to_string());
+                self.push_toast(err.to_string(), ToastTone::Danger);
             }
         }
+    }
+
+    /// Updates the inline AI revision instruction buffer for an outbox item.
+    pub fn set_outbox_ai_instruction(&mut self, id: OutboxId, text: String) {
+        self.outbox_ai_instructions.insert(id, text);
+    }
+
+    /// Requests inline AI draft revision (`Command::OutboxAiRevise`) on `id` at its viewed
+    /// `draft_version`.
+    ///
+    /// Never silently discards unsaved manual edits: if the local buffer has unsaved edits,
+    /// preserves both the manual draft and the AI instruction, prompts the user to save first,
+    /// and returns `false`.
+    pub fn revise_outbox_with_ai(&mut self, id: OutboxId, instruction: String) -> bool {
+        if self.is_unpaired() {
+            self.push_toast("本机已解除配对，请重新配对后再操作", ToastTone::Danger);
+            return false;
+        }
+        let trimmed = instruction.trim().to_owned();
+        self.outbox_ai_instructions.insert(id.clone(), instruction);
+        if trimmed.is_empty() {
+            self.push_toast("请输入 AI 改稿指令", ToastTone::Danger);
+            return false;
+        }
+        if self.outbox_ai_pending.contains(&id) {
+            self.push_toast("AI 正在改稿中，请稍候", ToastTone::Pending);
+            return false;
+        }
+        let Some(ob) = self.session.store.outbox.get(&id).cloned() else {
+            self.push_toast("找不到该发件箱草稿", ToastTone::Danger);
+            return false;
+        };
+        if matches!(
+            ob.status,
+            OutboxStatus::Sending
+                | OutboxStatus::Sent
+                | OutboxStatus::Rejected
+                | OutboxStatus::Unknown
+                | OutboxStatus::Invalidated
+        ) {
+            self.push_toast(
+                format!(
+                    "当前状态（{}）不支持 AI 改稿",
+                    format_outbox_status(ob.status)
+                ),
+                ToastTone::Danger,
+            );
+            return false;
+        }
+        if self.outbox_is_stale(&id) {
+            self.push_toast(
+                "草稿已被外部更新，请先「加载最新版」后再让 AI 改稿",
+                ToastTone::Danger,
+            );
+            return false;
+        }
+        if self.outbox_has_unsaved_edits(&id) {
+            self.push_toast(
+                "当前编辑框有未保存的手工改稿，请先「保存改稿」后再让 AI 改稿",
+                ToastTone::Danger,
+            );
+            return false;
+        }
+        let Some(base_version) = self.outbox_rendered_version(&id) else {
+            return false;
+        };
+        self.session
+            .write_queue
+            .clear_failed_or_unknown_for_outbox(&id);
+        self.outbox_ai_pending.insert(id.clone());
+        match self.session.send_command(Command::OutboxAiRevise {
+            outbox: id.clone(),
+            draft_version: base_version,
+            instruction: trimmed,
+        }) {
+            Ok(op_id) => {
+                self.pending_actions.insert(
+                    op_id.clone(),
+                    PendingWriteAction::AiReviseOutbox {
+                        outbox_id: id.clone(),
+                        base_version,
+                    },
+                );
+                self.push_toast("正在让 AI 改稿…", ToastTone::Pending);
+                self.poll_events();
+                let failed_now = self
+                    .session
+                    .write_queue
+                    .latest_failed_or_unknown_for_outbox(&id)
+                    .is_some_and(|e| e.op_id == op_id);
+                !failed_now
+            }
+            Err(err) => {
+                self.outbox_ai_pending.remove(&id);
+                self.push_toast(err.to_string(), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Sets or clears a project's sidebar group (`Command::ProjectGroupSet`) via `WriteQueue`.
+    pub fn set_project_group(&mut self, project: ProjectId, group: Option<String>) -> bool {
+        if self.is_unpaired() {
+            self.push_toast("本机已解除配对，请重新配对后再操作", ToastTone::Danger);
+            return false;
+        }
+        if !self.session.store.projects.contains_key(&project) {
+            self.push_toast("找不到目标项目", ToastTone::Danger);
+            return false;
+        }
+        let normalized = group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(48).collect::<String>());
+        match self.session.send_command(Command::ProjectGroupSet {
+            project: project.clone(),
+            group: normalized.clone(),
+        }) {
+            Ok(op_id) => {
+                self.pending_actions.insert(
+                    op_id.clone(),
+                    PendingWriteAction::SetProjectGroup { group: normalized },
+                );
+                self.poll_events();
+                // Entityless command errors are dequeued immediately and surface a Danger toast.
+                !self.toast.as_ref().is_some_and(|t| {
+                    t.tone == ToastTone::Danger && t.text.starts_with("设置项目分组失败")
+                })
+            }
+            Err(err) => {
+                self.push_toast(format!("设置项目分组失败：{err}"), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    /// Direction A v8 one-click preflight + hash-lock check + approve/send flow (D26):
+    /// 1. Ensures the local draft buffer matches the server version with no unsaved manual edits
+    ///    (if unsaved manual edits exist, saves them via `OutboxEdit` first and prompts before send).
+    /// 2. Verifies `policy::outbox_preimage_v2` content hash integrity and fast local safety guards
+    ///    (non-empty body, no unresolved `ou_`/`oc_`/`om_` IDs, `feishu_card` only on Feishu).
+    /// 3. If the current draft version already passed preflight for this `content_hash`, sends
+    ///    `Command::ApprovalDecide(Approve)` directly.
+    /// 4. Otherwise runs `Command::OutboxPreflight` with `auto_approve_after_preflight` so a clean
+    ///    dry-run automatically chains into `ApprovalDecide(Approve)` on one user click, while any
+    ///    failed check blocks sending and surfaces the failing items via toast.
+    pub fn one_click_send_outbox(&mut self, outbox_id: OutboxId) -> bool {
+        if self.is_unpaired() {
+            self.push_toast("本机已解除配对，请重新配对后再发送", ToastTone::Danger);
+            return false;
+        }
+        let Some(ob) = self.session.store.outbox.get(&outbox_id).cloned() else {
+            self.push_toast("找不到该发件箱草稿", ToastTone::Danger);
+            return false;
+        };
+        if ob.status != OutboxStatus::QueuedUnsent {
+            self.push_toast(
+                format!(
+                    "当前外发状态为「{}」，无法一键发送",
+                    format_outbox_status(ob.status)
+                ),
+                ToastTone::Danger,
+            );
+            return false;
+        }
+        if self.outbox_ai_pending.contains(&outbox_id) {
+            self.push_toast("AI 正在改稿中，请等改稿完成后再发出", ToastTone::Pending);
+            return false;
+        }
+        if self.pending_save_syncs.contains_key(&outbox_id)
+            || self.pending_ai_revise_syncs.contains_key(&outbox_id)
+        {
+            self.push_toast("草稿正在同步最新版本，请稍候再发出", ToastTone::Pending);
+            return false;
+        }
+        let Some(approval_id) = ob.approval_id.clone() else {
+            self.push_toast(
+                "该外发草稿没有待决审批卡，无法直接批准发出",
+                ToastTone::Danger,
+            );
+            return false;
+        };
+        if self.is_approval_busy(&approval_id) {
+            self.push_toast("该外发审批正在提交中，请勿重复点击", ToastTone::Pending);
+            return false;
+        }
+        if let Some(appr) = self.session.store.approvals.get(&approval_id) {
+            if appr.status != ApprovalStatus::Pending {
+                self.push_toast(
+                    format!(
+                        "该审批卡已处理（{}），无需重复发送",
+                        format_approval_status(appr.status)
+                    ),
+                    ToastTone::Neutral,
+                );
+                return false;
+            }
+            if self.approval_is_stale(&approval_id) {
+                self.push_toast(
+                    "审批草稿已被外部更新，请先确认最新版后再发出",
+                    ToastTone::Danger,
+                );
+                return false;
+            }
+        }
+        if self.outbox_is_stale(&outbox_id) {
+            self.push_toast(
+                "草稿已被外部更新，请先「加载最新版」核对后再发出",
+                ToastTone::Danger,
+            );
+            return false;
+        }
+        // Step 1: unsaved local edits -> save via OutboxEdit first and prompt for confirmation.
+        if self.outbox_has_unsaved_edits(&outbox_id) {
+            let draft_text = self.outbox_draft_text(&outbox_id);
+            if draft_text.trim().is_empty() {
+                self.push_toast("发件箱正文为空，已阻断保存与发出", ToastTone::Danger);
+                return false;
+            }
+            if text_contains_internal_id(&draft_text) {
+                self.push_toast(
+                    "检测到未解析的内部 ID（ou_/oc_/om_），已阻断保存与发出",
+                    ToastTone::Danger,
+                );
+                return false;
+            }
+            self.save_outbox_edit(outbox_id.clone());
+            if !self.outbox_has_unsaved_edits(&outbox_id)
+                || self.pending_save_syncs.contains_key(&outbox_id)
+            {
+                let ver = self
+                    .outbox_rendered_version(&outbox_id)
+                    .unwrap_or(ob.draft_version + 1);
+                self.push_toast(
+                    format!("已先保存手工改稿（v{ver}），请核对新哈希锁后再次点击发出"),
+                    ToastTone::Neutral,
+                );
+            }
+            return false;
+        }
+
+        // Step 2: fast local defensive checks + policy::outbox_preimage_v2 hash lock check.
+        if let Err(reason) = self.validate_outbox_before_send(&ob) {
+            self.push_toast(reason, ToastTone::Danger);
+            return false;
+        }
+
+        let rendered_version = self
+            .outbox_rendered_version(&outbox_id)
+            .unwrap_or(ob.draft_version);
+        if rendered_version != ob.draft_version {
+            self.push_toast(
+                "本地视图版本与服务端不一致，请先加载最新版后再发出",
+                ToastTone::Danger,
+            );
+            return false;
+        }
+
+        // Step 3: already preflighted and passed for this exact `content_hash` -> approve directly.
+        if ob
+            .preflight
+            .as_ref()
+            .is_some_and(|p| p.ok && p.content_hash == ob.content_hash)
+        {
+            self.decide_approval(
+                approval_id.clone(),
+                Decision::Approve { text: None },
+                Some(rendered_version),
+            );
+            return self.conflict_notice.is_none()
+                && (self.is_approval_busy(&approval_id)
+                    || self
+                        .session
+                        .store
+                        .outbox
+                        .get(&outbox_id)
+                        .is_some_and(|o| o.status != OutboxStatus::QueuedUnsent));
+        }
+
+        // Step 4: not preflighted yet -> run dry-run preflight and auto-chain ApprovalDecide on ok.
+        self.session
+            .write_queue
+            .clear_failed_or_unknown_for_outbox(&outbox_id);
+        let is_offline = !self.session.connection.state().is_connected();
+        let expires_at = Some(now_ms() + self.offline_approval_ttl_ms);
+        match self.session.send_command_with_expiry(
+            Command::OutboxPreflight {
+                outbox: outbox_id.clone(),
+                draft_version: rendered_version,
+            },
+            expires_at,
+        ) {
+            Ok(op_id) => {
+                self.pending_actions.insert(
+                    op_id.clone(),
+                    PendingWriteAction::PreflightOutbox {
+                        outbox_id: outbox_id.clone(),
+                        draft_version: rendered_version,
+                        auto_approve_after_preflight: Some(approval_id.clone()),
+                    },
+                );
+                if is_offline {
+                    self.push_toast(
+                        "当前离线，已排队预检与发送，待联网后校验发出（超时自动失效）",
+                        ToastTone::Pending,
+                    );
+                    true
+                } else {
+                    self.push_toast("正在执行发前预检与哈希锁校验…", ToastTone::Pending);
+                    self.poll_events();
+                    self.pending_actions.contains_key(&op_id)
+                        || self.is_approval_busy(&approval_id)
+                        || (self.conflict_notice.is_none()
+                            && self
+                                .session
+                                .store
+                                .outbox
+                                .get(&outbox_id)
+                                .is_some_and(|o| o.status != OutboxStatus::QueuedUnsent))
+                }
+            }
+            Err(err) => {
+                self.push_toast(err.to_string(), ToastTone::Danger);
+                false
+            }
+        }
+    }
+
+    fn validate_outbox_before_send(&self, ob: &OutboxView) -> Result<(), String> {
+        if ob.text.trim().is_empty() {
+            return Err("发件箱正文为空，已阻断发出".to_owned());
+        }
+        if ob.target.display.trim().is_empty() || text_contains_internal_id(&ob.target.display) {
+            return Err("发送目标为空或包含未解析的内部 ID，已阻断发出".to_owned());
+        }
+        if text_contains_internal_id(&ob.text) || outbox_meta_contains_internal_id(&ob.meta) {
+            return Err("检测到未解析的内部 ID（ou_/oc_/om_），已阻断发出".to_owned());
+        }
+        if let Some(card) = &ob.meta.feishu_card {
+            if !matches!(ob.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm) {
+                return Err("非飞书渠道不得包含 feishu_card 结构化卡片，已阻断发出".to_owned());
+            }
+            if card.header.trim().is_empty() {
+                return Err("飞书结构化卡片标题为空，已阻断发出".to_owned());
+            }
+        }
+        if !is_valid_sha256_hex(&ob.content_hash) {
+            return Err("草稿哈希锁格式非法，已阻断发出".to_owned());
+        }
+        // In demo mode (FakeHub) and for non-Feishu channels (where target_ref == target_display on
+        // ut-hub), verify the exact `policy::outbox_preimage_v2` hash locally. For live Feishu
+        // sends, `target_ref` (`oc_`/`ou_`) never leaves ut-hub by design (12 §6 acceptance 2), so
+        // the hub enforces v2 hash lock during `OutboxPreflight` + `ApprovalDecide` + `Sender`.
+        let can_verify_v2_locally = self.is_demo_mode
+            || !matches!(ob.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm);
+        if can_verify_v2_locally {
+            let expected = compute_outbox_hash(
+                ob.identity,
+                ob.channel,
+                &ob.target.display,
+                &ob.meta,
+                &ob.text,
+            );
+            if expected != ob.content_hash {
+                return Err(
+                    "草稿内容与 outbox_preimage_v2 哈希锁不一致，已阻断发出，请先刷新核对"
+                        .to_owned(),
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Approves an outbox card using the EXACT version displayed in its editor buffer.
@@ -2897,12 +4055,83 @@ impl DesktopAppState {
                             ack.seq,
                         );
                     }
-                    (Some(PendingWriteAction::PreflightOutbox), WriteResult::Preflight(pf)) => {
-                        self.notice = Some(if pf.ok {
-                            "预检通过，可批准发送".to_owned()
+                    (
+                        Some(PendingWriteAction::PreflightOutbox {
+                            outbox_id,
+                            draft_version,
+                            auto_approve_after_preflight,
+                        }),
+                        WriteResult::Preflight(pf),
+                    ) => {
+                        if pf.ok {
+                            if let Some(aid) = auto_approve_after_preflight {
+                                let store_matches =
+                                    self.session.store.outbox.get(&outbox_id).is_some_and(|o| {
+                                        o.draft_version == draft_version
+                                            && o.content_hash == pf.content_hash
+                                    });
+                                if !store_matches {
+                                    self.push_toast(
+                                        "预检返回时草稿版本或哈希锁已变化，已阻断发出，请重新核对",
+                                        ToastTone::Danger,
+                                    );
+                                } else if self.outbox_has_unsaved_edits(&outbox_id)
+                                    || self.outbox_is_stale(&outbox_id)
+                                {
+                                    self.push_toast(
+                                        "预检期间编辑框内容已改动，已取消自动发出",
+                                        ToastTone::Danger,
+                                    );
+                                } else {
+                                    self.decide_approval(
+                                        aid,
+                                        Decision::Approve { text: None },
+                                        Some(draft_version),
+                                    );
+                                }
+                            } else {
+                                self.push_toast("预检通过，可批准发送", ToastTone::Positive);
+                            }
+                        } else if auto_approve_after_preflight.is_some() {
+                            let reasons: Vec<String> = pf
+                                .checks
+                                .iter()
+                                .filter(|c| !c.ok)
+                                .map(|c| c.detail.clone().unwrap_or_else(|| c.name.clone()))
+                                .collect();
+                            let detail = if reasons.is_empty() {
+                                "请查看检查项".to_owned()
+                            } else {
+                                reasons.join("；")
+                            };
+                            self.push_toast(
+                                format!("预检未通过，已阻断发出：{detail}"),
+                                ToastTone::Danger,
+                            );
                         } else {
-                            "预检未通过，请查看下方检查项".to_owned()
-                        });
+                            self.push_toast("预检未通过，请查看下方检查项", ToastTone::Danger);
+                        }
+                    }
+                    (
+                        Some(PendingWriteAction::AiReviseOutbox {
+                            outbox_id,
+                            base_version,
+                        }),
+                        result,
+                    ) => {
+                        self.outbox_ai_pending.remove(&outbox_id);
+                        let expected_version = match result {
+                            WriteResult::OutboxRevised { draft_version, .. } => draft_version,
+                            _ => base_version + 1,
+                        };
+                        self.apply_ai_revised_outbox_sync(outbox_id, expected_version, ack.seq);
+                    }
+                    (Some(PendingWriteAction::SetProjectGroup { group }), _) => {
+                        let msg = match group {
+                            Some(g) => format!("项目分组已设为「{g}」"),
+                            None => format!("项目已移入「{UNGROUPED_PROJECT_LABEL}」"),
+                        };
+                        self.push_toast(msg, ToastTone::Positive);
                     }
                     (Some(PendingWriteAction::RetryOutbox { outbox_id }), _) => {
                         let status = self.session.store.outbox.get(&outbox_id).map(|o| o.status);
@@ -2927,11 +4156,14 @@ impl DesktopAppState {
                         self.stale_approval_banners.remove(&approval_id);
                         self.approval_reply_drafts.remove(&approval_id);
                         self.approval_reject_reasons.remove(&approval_id);
-                        self.notice = Some(if is_send_approve {
-                            "已批准，等待发送".to_owned()
-                        } else {
-                            "已处理该卡".to_owned()
-                        });
+                        self.push_toast(
+                            if is_send_approve {
+                                "已批准，等待发送"
+                            } else {
+                                "已处理该卡"
+                            },
+                            ToastTone::Positive,
+                        );
                     }
                     (
                         Some(PendingWriteAction::ShowInviteLink),
@@ -3073,6 +4305,64 @@ impl DesktopAppState {
                         self.notice = Some(error.message);
                     }
                 }
+                Some(PendingWriteAction::PreflightOutbox { .. }) => {
+                    if error.code == ErrorCode::Conflict
+                        && let Some(EntityView::Outbox(latest)) = error.latest
+                    {
+                        let ob_id = latest.id.clone();
+                        let existing = self.session.store.outbox.get(&ob_id);
+                        if should_apply_conflict_outbox(existing, &latest) {
+                            self.session.store.outbox.insert(ob_id.clone(), latest);
+                        }
+                        let v = self
+                            .session
+                            .store
+                            .outbox
+                            .get(&ob_id)
+                            .map(|o| o.draft_version)
+                            .unwrap_or(0);
+                        self.push_toast(
+                            format!("预检失败：草稿已被外部更新至 v{v}，请先加载最新版"),
+                            ToastTone::Danger,
+                        );
+                    } else {
+                        self.push_toast(format!("预检失败：{}", error.message), ToastTone::Danger);
+                    }
+                }
+                Some(PendingWriteAction::AiReviseOutbox { outbox_id, .. }) => {
+                    self.outbox_ai_pending.remove(&outbox_id);
+                    if error.code == ErrorCode::Conflict
+                        && let Some(EntityView::Outbox(latest)) = error.latest
+                    {
+                        let ob_id = latest.id.clone();
+                        let existing = self.session.store.outbox.get(&ob_id);
+                        if should_apply_conflict_outbox(existing, &latest) {
+                            self.session.store.outbox.insert(ob_id.clone(), latest);
+                        }
+                        let v = self
+                            .session
+                            .store
+                            .outbox
+                            .get(&ob_id)
+                            .map(|o| o.draft_version)
+                            .unwrap_or(0);
+                        self.push_toast(
+                            format!("AI 改稿冲突：草稿已被外部更新至 v{v}，请先加载最新版"),
+                            ToastTone::Danger,
+                        );
+                    } else {
+                        self.push_toast(
+                            format!("AI 改稿失败：{}", error.message),
+                            ToastTone::Danger,
+                        );
+                    }
+                }
+                Some(PendingWriteAction::SetProjectGroup { .. }) => {
+                    self.push_toast(
+                        format!("设置项目分组失败：{}", error.message),
+                        ToastTone::Danger,
+                    );
+                }
                 Some(PendingWriteAction::RemoveDevice) => {
                     self.notice = Some(format!("移除设备失败：{}", error.message));
                 }
@@ -3081,7 +4371,10 @@ impl DesktopAppState {
                 }
             },
             WriteOutcome::OutcomeUnknown { message, .. } => {
-                self.notice = Some(message);
+                if let Some(PendingWriteAction::AiReviseOutbox { outbox_id, .. }) = action {
+                    self.outbox_ai_pending.remove(&outbox_id);
+                }
+                self.push_toast(message, ToastTone::Danger);
             }
         }
     }
@@ -3184,6 +4477,94 @@ impl DesktopAppState {
                     sync.submitted_text,
                     sync.ack_seq,
                 );
+            }
+        }
+        true
+    }
+
+    fn apply_ai_revised_outbox_sync(
+        &mut self,
+        outbox_id: OutboxId,
+        expected_version: u32,
+        ack_seq: Seq,
+    ) {
+        let Some(ob) = self.session.store.outbox.get(&outbox_id).cloned() else {
+            return;
+        };
+        if ob.draft_version == expected_version {
+            self.pending_ai_revise_syncs.remove(&outbox_id);
+            self.outbox_drafts.insert(
+                outbox_id.clone(),
+                OutboxDraftBuffer {
+                    base_version: ob.draft_version,
+                    base_text: ob.text.clone(),
+                    text: ob.text.clone(),
+                },
+            );
+            self.outbox_ai_instructions.remove(&outbox_id);
+            if let Some(aid) = ob.approval_id
+                && let Some(appr) = self.session.store.approvals.get(&aid)
+                && appr.draft_version == expected_version
+            {
+                self.viewed_approvals.insert(
+                    aid.clone(),
+                    ViewedApprovalSnapshot {
+                        version: appr.draft_version,
+                        detail: appr.detail.clone(),
+                    },
+                );
+                self.stale_approval_banners.remove(&aid);
+            }
+            self.push_toast(
+                format!("AI 已完成改稿（v{expected_version}），请核对后发出"),
+                ToastTone::Positive,
+            );
+        } else if ob.draft_version < expected_version {
+            self.pending_ai_revise_syncs.insert(
+                outbox_id,
+                PendingAiReviseSync {
+                    expected_version,
+                    ack_seq,
+                },
+            );
+            self.push_toast("AI 改稿已完成，等待状态同步…", ToastTone::Pending);
+        } else {
+            self.pending_ai_revise_syncs.remove(&outbox_id);
+            self.push_toast(
+                format!(
+                    "草稿已被外部更新至 v{}，请先加载最新版核对",
+                    ob.draft_version
+                ),
+                ToastTone::Neutral,
+            );
+        }
+    }
+
+    fn resolve_pending_ai_revise_syncs(&mut self) -> bool {
+        if self.pending_ai_revise_syncs.is_empty() {
+            return false;
+        }
+        let store_seq = self.session.store.last_seq;
+        let ready_ids: Vec<OutboxId> = self
+            .pending_ai_revise_syncs
+            .iter()
+            .filter(|(ob_id, sync)| {
+                store_seq >= sync.ack_seq
+                    || self
+                        .session
+                        .store
+                        .outbox
+                        .get(*ob_id)
+                        .is_some_and(|o| o.draft_version >= sync.expected_version)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if ready_ids.is_empty() {
+            return false;
+        }
+        for ob_id in ready_ids {
+            if let Some(sync) = self.pending_ai_revise_syncs.remove(&ob_id) {
+                self.apply_ai_revised_outbox_sync(ob_id, sync.expected_version, sync.ack_seq);
             }
         }
         true
@@ -3353,6 +4734,132 @@ fn now_ms() -> TsMs {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn normalized_group_label(group: Option<&str>) -> &str {
+    group
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(UNGROUPED_PROJECT_LABEL)
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn summary_has_blocker_hint(summary: &str) -> bool {
+    let sanitized = summary
+        .replace("无卡点", "")
+        .replace("没有卡点", "")
+        .replace("暂无卡点", "")
+        .replace("0 个卡点", "")
+        .replace("0个卡点", "")
+        .replace("无阻塞", "")
+        .replace("没有阻塞", "")
+        .replace("暂无阻塞", "")
+        .replace("0 个阻塞", "")
+        .replace("0个阻塞", "");
+    let lower = sanitized.to_lowercase();
+    [
+        "卡点",
+        "阻塞",
+        "失败",
+        "报错",
+        "告警",
+        "异常",
+        "待拍板",
+        "blocker",
+        "failed",
+        "error",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn has_html_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+/// Safely loads a standalone local `.html` / `.htm` file for in-app right-hand `活页` WebView
+/// rendering (D26):
+/// - Rejects URL schemes, UNC/device paths, relative paths, control chars, and `..` traversal.
+/// - Requires `.html` / `.htm` extension on BOTH the raw path and canonicalized target (blocks
+///   symlinks pointing at sensitive config/key/db files).
+/// - Requires a regular file (`is_file()`) and caps reads at [`MAX_HTML_PREVIEW_BYTES`] (2 MiB).
+/// - Returns raw UTF-8 HTML verbatim with zero JS bridge injection.
+fn read_local_html_preview(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
+        return Err("HTML 路径非法（不能为空、以 `-` 开头或包含控制字符）".to_owned());
+    }
+    if platform::has_url_scheme(trimmed) || platform::is_rejected_unc_path(trimmed) {
+        return Err("仅允许预览本地常规 HTML 文件，不支持 URL 或网络共享路径".to_owned());
+    }
+    let raw_path = Path::new(trimmed);
+    if !raw_path.is_absolute() {
+        return Err(format!("本地 HTML 产物路径必须是绝对路径：{trimmed}"));
+    }
+    if raw_path
+        .components()
+        .any(|c| matches!(c, PathComponent::ParentDir))
+    {
+        return Err("路径包含越界父目录段（..），已拒绝读取".to_owned());
+    }
+    if !has_html_extension(raw_path) {
+        return Err("仅允许预览 .html / .htm 常规文件，已拒绝读取非 HTML 或敏感文件".to_owned());
+    }
+    let sym_meta = std::fs::symlink_metadata(raw_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("本地 HTML 文件不存在：{trimmed}")
+        } else {
+            format!("无法访问本地 HTML 文件：{err}")
+        }
+    })?;
+    if sym_meta.is_dir() {
+        return Err("目标路径是目录而非常规 HTML 文件，已拒绝读取".to_owned());
+    }
+
+    let canonical = std::fs::canonicalize(raw_path)
+        .map_err(|err| format!("无法解析本地 HTML 文件真实路径：{err}"))?;
+    let canonical_str = canonical.to_string_lossy();
+    if platform::is_rejected_unc_path(&canonical_str) {
+        return Err("解析后的目标位于网络共享路径，已拒绝读取".to_owned());
+    }
+    if !has_html_extension(&canonical) {
+        return Err("符号链接指向非 .html / .htm 文件，已拒绝读取敏感文件".to_owned());
+    }
+
+    let file =
+        std::fs::File::open(&canonical).map_err(|err| format!("无法打开 HTML 文件：{err}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("无法读取 HTML 文件元数据：{err}"))?;
+    if meta.is_dir() {
+        return Err("目标路径是目录而非常规 HTML 文件，已拒绝读取".to_owned());
+    }
+    if !meta.is_file() {
+        return Err("目标路径不是常规文件，已拒绝读取".to_owned());
+    }
+    if meta.len() > MAX_HTML_PREVIEW_BYTES {
+        return Err(format!(
+            "HTML 文件大小 {} 字节超过 2 MiB 预览上限，请改用系统浏览器打开",
+            meta.len()
+        ));
+    }
+
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_HTML_PREVIEW_BYTES as usize));
+    file.take(MAX_HTML_PREVIEW_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("读取 HTML 文件失败：{err}"))?;
+    if (buf.len() as u64) > MAX_HTML_PREVIEW_BYTES {
+        return Err("HTML 文件超过 2 MiB 预览上限，请改用系统浏览器打开".to_owned());
+    }
+    String::from_utf8(buf).map_err(|_| "HTML 文件不是有效的 UTF-8 编码，无法在活页预览".to_owned())
 }
 
 // ---------------------------------------------------------------- Plain factual display formatters
@@ -5688,5 +7195,741 @@ mod tests {
         assert_eq!(sign_calls.load(Ordering::SeqCst), 0);
         assert!(app.is_unpaired());
         assert!(!cache.cache_path(&hub_id).expect("path").exists());
+    }
+
+    // ---------------------------------------------------------------- Direction A v8 state machine tests
+
+    #[test]
+    fn today_route_and_inspector_lifecycle_syncs_buffers_and_widths() {
+        let mut app = DesktopAppState::new_connected_demo();
+        assert_eq!(app.route, DesktopRoute::MainChat);
+        assert!(app.inspector.is_none());
+        assert_eq!(app.inspector_width, InspectorWidth::Half);
+
+        app.open_today();
+        assert_eq!(app.route, DesktopRoute::Today);
+
+        // Existing routes remain intact.
+        app.open_waiting();
+        assert_eq!(app.route, DesktopRoute::Waiting);
+        app.open_seat();
+        assert_eq!(app.route, DesktopRoute::Seat);
+        app.open_pairing();
+        assert_eq!(app.route, DesktopRoute::Pairing);
+        app.open_today();
+        assert_eq!(app.route, DesktopRoute::Today);
+
+        // Clear cached buffers first to prove open_outbox_inspector & open_approval_inspector
+        // synchronously initialize `outbox_drafts` and `viewed_approvals`.
+        let ob_id = OutboxId::from("ob_harbor_vendor_2");
+        let appr_id = ApprovalId::from("ap_send_vendor");
+        app.outbox_drafts.clear();
+        app.viewed_approvals.clear();
+
+        app.open_outbox_inspector(ob_id.clone());
+        assert_eq!(app.inspector, Some(InspectorState::Outbox(ob_id.clone())));
+        assert_eq!(app.outbox_drafts[&ob_id].base_version, 1);
+        assert_eq!(app.viewed_approvals[&appr_id].version, 1);
+
+        let ask_id = ApprovalId::from("ap_ask_shift");
+        app.open_approval_inspector(ask_id.clone());
+        assert_eq!(
+            app.inspector,
+            Some(InspectorState::Approval(ask_id.clone()))
+        );
+        assert_eq!(app.viewed_approvals[&ask_id].version, 1);
+
+        app.set_inspector_width(InspectorWidth::TwoThirds);
+        assert_eq!(app.inspector_width, InspectorWidth::TwoThirds);
+
+        app.select_thread(LaneId::from("th_harbor_sched"));
+        app.open_diff_inspector(Some("src/scheduler/overnight.rs".to_owned()));
+        assert_eq!(
+            app.inspector,
+            Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Diff))
+        );
+        assert!(app.show_diff);
+        assert_eq!(
+            app.selected_diff_file.as_deref(),
+            Some("src/scheduler/overnight.rs")
+        );
+
+        app.open_progress_inspector();
+        assert_eq!(
+            app.inspector,
+            Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress))
+        );
+        assert!(app.show_progress);
+
+        app.close_inspector();
+        assert!(app.inspector.is_none());
+        assert!(!app.show_progress);
+    }
+
+    #[test]
+    fn html_artifact_inspector_reads_safe_html_and_rejects_traversal_non_html_dirs_and_oversize() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let mut app = DesktopAppState::new_connected_demo();
+
+        // 1. Valid .html regular file loads verbatim with zero JS bridge injection.
+        let valid_html_path = dir.path().join("report.html");
+        let body = "<!doctype html><html><body><h1>周报</h1></body></html>";
+        std::fs::write(&valid_html_path, body).expect("write html");
+        let valid_str = valid_html_path.to_string_lossy().into_owned();
+        app.open_html_artifact_inspector(valid_str.clone());
+        assert_eq!(
+            app.inspector,
+            Some(InspectorState::ThreadArtifact(
+                ThreadArtifactTab::HtmlPreview {
+                    path: valid_str,
+                    html: Some(body.to_owned()),
+                    error: None,
+                }
+            ))
+        );
+
+        // 2. Valid .HTM (uppercase extension) also works.
+        let htm_path = dir.path().join("brief.HTM");
+        std::fs::write(&htm_path, "<p>ok</p>").expect("write htm");
+        let htm_str = htm_path.to_string_lossy().into_owned();
+        app.open_html_artifact_inspector(htm_str);
+        assert!(matches!(
+            &app.inspector,
+            Some(InspectorState::ThreadArtifact(
+                ThreadArtifactTab::HtmlPreview {
+                    html: Some(h),
+                    error: None,
+                    ..
+                }
+            )) if h == "<p>ok</p>"
+        ));
+
+        // 3. Reject relative path, parent traversal (`..`), URL schemes, UNC paths.
+        for bad in [
+            "relative/report.html".to_owned(),
+            format!("{}/../report.html", dir.path().display()),
+            "https://example.com/report.html".to_owned(),
+            "javascript:alert(1)".to_owned(),
+            "//server/share/report.html".to_owned(),
+            "-flag.html".to_owned(),
+        ] {
+            app.open_html_artifact_inspector(bad);
+            assert!(matches!(
+                &app.inspector,
+                Some(InspectorState::ThreadArtifact(
+                    ThreadArtifactTab::HtmlPreview {
+                        html: None,
+                        error: Some(_),
+                        ..
+                    }
+                ))
+            ));
+        }
+
+        // 4. Reject non-HTML sensitive config file.
+        let secret_path = dir.path().join("secrets.env");
+        std::fs::write(&secret_path, "TOKEN=fake-secret").expect("write env");
+        app.open_html_artifact_inspector(secret_path.to_string_lossy().into_owned());
+        assert!(matches!(
+            &app.inspector,
+            Some(InspectorState::ThreadArtifact(
+                ThreadArtifactTab::HtmlPreview {
+                    html: None,
+                    error: Some(e),
+                    ..
+                }
+            )) if e.contains(".html")
+        ));
+
+        // 5. Reject directory even if named `.html`.
+        let html_dir = dir.path().join("folder.html");
+        std::fs::create_dir(&html_dir).expect("mkdir");
+        app.open_html_artifact_inspector(html_dir.to_string_lossy().into_owned());
+        assert!(matches!(
+            &app.inspector,
+            Some(InspectorState::ThreadArtifact(
+                ThreadArtifactTab::HtmlPreview {
+                    html: None,
+                    error: Some(e),
+                    ..
+                }
+            )) if e.contains("目录")
+        ));
+
+        // 6. Reject file exceeding 2 MiB limit.
+        let big_html = dir.path().join("huge.html");
+        let big_bytes = vec![b'a'; (MAX_HTML_PREVIEW_BYTES as usize) + 1];
+        std::fs::write(&big_html, &big_bytes).expect("write huge");
+        app.open_html_artifact_inspector(big_html.to_string_lossy().into_owned());
+        assert!(matches!(
+            &app.inspector,
+            Some(InspectorState::ThreadArtifact(
+                ThreadArtifactTab::HtmlPreview {
+                    html: None,
+                    error: Some(e),
+                    ..
+                }
+            )) if e.contains("2 MiB")
+        ));
+
+        // 7. Reject invalid UTF-8 .html file.
+        let bad_utf8 = dir.path().join("binary.html");
+        std::fs::write(&bad_utf8, [0xFFu8, 0xFE, 0x00, 0x01]).expect("write bin");
+        app.open_html_artifact_inspector(bad_utf8.to_string_lossy().into_owned());
+        assert!(matches!(
+            &app.inspector,
+            Some(InspectorState::ThreadArtifact(
+                ThreadArtifactTab::HtmlPreview {
+                    html: None,
+                    error: Some(e),
+                    ..
+                }
+            )) if e.contains("UTF-8")
+        ));
+
+        // 8. On Unix, reject a `.html` symlink pointing to a sensitive `.env` file!
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("sneaky.html");
+            std::os::unix::fs::symlink(&secret_path, &link_path).expect("symlink");
+            app.open_html_artifact_inspector(link_path.to_string_lossy().into_owned());
+            assert!(matches!(
+                &app.inspector,
+                Some(InspectorState::ThreadArtifact(
+                    ThreadArtifactTab::HtmlPreview {
+                        html: None,
+                        error: Some(e),
+                        ..
+                    }
+                )) if e.contains("符号链接") || e.contains("敏感")
+            ));
+        }
+    }
+
+    #[test]
+    fn high_concurrency_sidebar_today_board_running_popover_palette_and_toast() {
+        use ut_protocol::api::types::{Domain, RoleName, RunId};
+        use ut_protocol::api::views::{PatrolView, ProjectConfigState, ThreadKind};
+
+        let cache_dir = tempfile::TempDir::new().expect("tempdir");
+        let cache = HubCacheStore::new(cache_dir.path());
+        let mut app = DesktopAppState::new_connected_demo_with_cache(cache.clone());
+
+        // Add 10 extra projects (12 total) across multiple groups + blank group.
+        for i in 0..10 {
+            let pid = ProjectId(format!("proj-extra-{i:02}"));
+            let group = match i % 3 {
+                0 => Some("客户交付".to_owned()),
+                1 => Some("基础设施".to_owned()),
+                _ => Some("   ".to_owned()), // blank -> must bucket into "未分组"
+            };
+            let patrol_status = if i == 1 {
+                PatrolStatus::Failed
+            } else {
+                PatrolStatus::Ok
+            };
+            let summary = if i == 2 {
+                Some("卡点：等待上游接口文档".to_owned())
+            } else {
+                Some("本周无卡点".to_owned())
+            };
+            app.session.store.projects.insert(
+                pid.clone(),
+                ProjectView {
+                    id: pid.clone(),
+                    name: format!("扩展项目 {i:02}"),
+                    group,
+                    dirs: Vec::new(),
+                    config: ProjectConfigState {
+                        path: None,
+                        hash: None,
+                        error: None,
+                    },
+                    patrol: PatrolView {
+                        status: patrol_status,
+                        last_at: None,
+                        next_due_at: None,
+                        summary,
+                    },
+                    actions: Vec::new(),
+                    sources: Vec::new(),
+                    default_role: RoleName::Main,
+                    outbox_pending: 0,
+                },
+            );
+            if i == 0 {
+                // Active running thread under proj-extra-00 with searchable title.
+                let lid = LaneId::from("th_extra_running");
+                app.session.store.threads.insert(
+                    lid.clone(),
+                    ThreadView {
+                        id: lid,
+                        kind: ThreadKind::General,
+                        domain: Domain::Work,
+                        title: Some("排查支付回调超时".to_owned()),
+                        project_id: Some(pid),
+                        role: RoleName::Main,
+                        agent_override: None,
+                        status: ThreadStatus::Running,
+                        pinned: false,
+                        created_at: 1_765_000_000_000,
+                        last_item_at: Some(1_765_000_100_000),
+                        task_id: None,
+                        workdir: None,
+                        current_run: Some(RunId::from("run_live_1")),
+                        queued_inputs: 0,
+                    },
+                );
+            }
+        }
+
+        // Group `proj-harbor-roster` into "基础设施".
+        assert!(app.set_project_group(
+            ProjectId::from("proj-harbor-roster"),
+            Some("基础设施".to_owned())
+        ));
+
+        // 1. Grouping order: named groups sorted alphabetically, "未分组" always last.
+        let grouped = app.grouped_projects();
+        let group_names: Vec<&str> = grouped.iter().map(|(g, _)| g.as_str()).collect();
+        assert_eq!(
+            group_names,
+            vec!["基础设施", "客户交付", UNGROUPED_PROJECT_LABEL]
+        );
+        let total_grouped: usize = grouped.iter().map(|(_, ps)| ps.len()).sum();
+        assert_eq!(total_grouped, 12);
+
+        // 2. Sidebar keyword filter matches group name, project name, AND child thread title (case-insensitive).
+        app.set_sidebar_filter("支付回调");
+        let by_thread = app.grouped_projects();
+        assert_eq!(by_thread.len(), 1);
+        assert_eq!(by_thread[0].0, "客户交付");
+        assert_eq!(by_thread[0].1.len(), 1);
+        assert_eq!(by_thread[0].1[0].id, ProjectId::from("proj-extra-00"));
+
+        app.set_sidebar_filter("客户交付");
+        let by_group = app.grouped_projects();
+        assert_eq!(by_group.len(), 1);
+        assert_eq!(by_group[0].0, "客户交付");
+        assert_eq!(by_group[0].1.len(), 4);
+
+        // 3. `sidebar_active_only` retains only projects with running/review threads or pending outbox/waiting.
+        app.set_sidebar_filter("");
+        app.toggle_sidebar_active_only();
+        assert!(app.sidebar_active_only);
+        let active_ids: Vec<ProjectId> = app
+            .grouped_projects()
+            .into_iter()
+            .flat_map(|(_, ps)| ps)
+            .map(|p| p.id.clone())
+            .collect();
+        assert!(active_ids.contains(&ProjectId::from("proj-harbor-roster")));
+        assert!(active_ids.contains(&ProjectId::from("proj-extra-00")));
+        assert!(!active_ids.contains(&ProjectId::from("proj-ops-handbook")));
+        app.toggle_sidebar_active_only();
+
+        // 4. Independent UI toggles (theme, collapse, multi-project expand, >4 thread fold, popover).
+        assert!(!app.theme_dark);
+        app.toggle_theme();
+        assert!(app.theme_dark);
+        app.toggle_group_collapsed("客户交付");
+        assert!(app.collapsed_groups.contains("客户交付"));
+        app.toggle_group_collapsed("客户交付");
+        assert!(!app.collapsed_groups.contains("客户交付"));
+
+        app.toggle_project_expanded(ProjectId::from("proj-harbor-roster"));
+        app.toggle_project_expanded(ProjectId::from("proj-ops-handbook"));
+        assert_eq!(app.expanded_projects.len(), 2);
+
+        app.toggle_show_all_threads(ProjectId::from("proj-harbor-roster"));
+        assert!(
+            app.show_all_threads
+                .contains(&ProjectId::from("proj-harbor-roster"))
+        );
+
+        app.toggle_running_popover();
+        assert!(app.running_popover_open);
+
+        // 5. `today_board_projects`: Attention excludes "本周无卡点" idle projects, includes
+        //    pending outbox (`proj-harbor-roster`), running (`proj-extra-00`), failed patrol (`proj-extra-01`),
+        //    and blocker hint (`proj-extra-02`).
+        app.set_today_board_tab(TodayBoardTab::Attention);
+        let attention_ids: Vec<ProjectId> = app
+            .today_board_projects()
+            .into_iter()
+            .map(|p| p.id.clone())
+            .collect();
+        assert!(attention_ids.contains(&ProjectId::from("proj-harbor-roster")));
+        assert!(attention_ids.contains(&ProjectId::from("proj-extra-00")));
+        assert!(attention_ids.contains(&ProjectId::from("proj-extra-01")));
+        assert!(attention_ids.contains(&ProjectId::from("proj-extra-02")));
+        assert!(!attention_ids.contains(&ProjectId::from("proj-ops-handbook")));
+        assert!(!attention_ids.contains(&ProjectId::from("proj-extra-03")));
+
+        app.set_today_board_tab(TodayBoardTab::All);
+        assert_eq!(app.today_board_projects().len(), 12);
+        app.set_today_board_tab(TodayBoardTab::Grouped);
+        assert_eq!(app.today_board_projects().len(), 12);
+
+        // 6. `running_and_review_threads`: running thread comes first, followed by pending-review thread.
+        let active_threads = app.running_and_review_threads();
+        let active_lanes: Vec<&str> = active_threads.iter().map(|t| t.id.0.as_str()).collect();
+        assert_eq!(active_lanes, vec!["th_extra_running", "th_harbor_api"]);
+
+        // 7. `command_palette_results`: includes fixed entries (`今日`, `主对话`, `席位与连接`),
+        //    all projects, all threads, and all waiting items.
+        app.open_command_palette();
+        assert!(app.command_palette_open);
+        let all_palette = app.command_palette_results();
+        assert!(all_palette.iter().any(|p| p.title == "今日"));
+        assert!(all_palette.iter().any(|p| p.title == "主对话"));
+        assert!(all_palette.iter().any(|p| p.title == "席位与连接"));
+        assert!(all_palette.iter().any(|p| p.category == "项目"));
+        assert!(all_palette.iter().any(|p| p.category == "线程"));
+        assert!(all_palette.iter().any(|p| p.category == "待定夺"));
+
+        app.set_command_palette_query("支付回调");
+        let filtered_palette = app.command_palette_results();
+        assert_eq!(filtered_palette.len(), 1);
+        assert_eq!(
+            filtered_palette[0].target,
+            PaletteTarget::Thread(LaneId::from("th_extra_running"))
+        );
+        let target = filtered_palette[0].target.clone();
+        app.select_palette_item(target);
+        assert!(!app.command_palette_open);
+        assert!(app.command_palette_query.is_empty());
+        assert_eq!(app.active_lane, LaneId::from("th_extra_running"));
+
+        // 8. Single-slot in-place toast replacement & dismiss.
+        let id1 = app.push_toast("第一条提示", ToastTone::Neutral);
+        let id2 = app.push_toast("第二条替换提示", ToastTone::Positive);
+        assert!(id2 > id1);
+        assert_eq!(
+            app.toast,
+            Some(ToastNotice {
+                id: id2,
+                text: "第二条替换提示".to_owned(),
+                tone: ToastTone::Positive,
+            })
+        );
+        app.dismiss_toast();
+        assert!(app.toast.is_none());
+
+        // 9. Pure in-memory UI fields must NEVER pollute `cache.json` (`HubCacheSnapshot`).
+        app.session.persist_cache();
+        let hub_id = app.session.store.hub_id.clone();
+        let raw_cache = std::fs::read_to_string(cache.cache_path(&hub_id).expect("path"))
+            .expect("read cache.json");
+        for forbidden in [
+            "theme_dark",
+            "sidebar_filter",
+            "collapsed_groups",
+            "expanded_projects",
+            "command_palette",
+            "today_board_tab",
+            "inspector",
+        ] {
+            assert!(
+                !raw_cache.contains(forbidden),
+                "cache.json must stay clean of in-memory UI state `{forbidden}`"
+            );
+        }
+    }
+
+    #[test]
+    fn outbox_ai_revise_updates_buffer_version_approval_and_protects_unsaved_manual_edits() {
+        for split in [false, true] {
+            let mut app = DesktopAppState::new_connected_demo();
+            app.session
+                .transport
+                .expect_fake()
+                .set_split_reply_and_events(split);
+            let ob_id = OutboxId::from("ob_harbor_vendor_2");
+            let appr_id = ApprovalId::from("ap_send_vendor");
+
+            // 1. Unsaved manual edits MUST block AI revise without discarding manual text.
+            let manual_edit = "我手工改过的草稿内容，绝对不能丢失。".to_owned();
+            app.set_outbox_draft(ob_id.clone(), manual_edit.clone());
+            app.set_outbox_ai_instruction(ob_id.clone(), "语气更委婉一点".to_owned());
+            assert!(!app.revise_outbox_with_ai(ob_id.clone(), "语气更委婉一点".to_owned()));
+            assert_eq!(app.outbox_draft_text(&ob_id), manual_edit);
+            assert_eq!(
+                app.outbox_ai_instructions.get(&ob_id).map(String::as_str),
+                Some("语气更委婉一点")
+            );
+            assert!(!app.outbox_ai_pending.contains(&ob_id));
+            assert_eq!(app.session.store.outbox[&ob_id].draft_version, 1);
+            assert_eq!(app.toast.as_ref().map(|t| t.tone), Some(ToastTone::Danger));
+
+            // Save manual edit first -> moves to v2 cleanly.
+            app.save_outbox_edit(ob_id.clone());
+            flush_split_events(&mut app);
+            assert_eq!(app.session.store.outbox[&ob_id].draft_version, 2);
+            assert!(!app.outbox_has_unsaved_edits(&ob_id));
+
+            // 2. Empty instruction is rejected cleanly.
+            assert!(!app.revise_outbox_with_ai(ob_id.clone(), "   ".to_owned()));
+            assert!(!app.outbox_ai_pending.contains(&ob_id));
+
+            // 3. Deferred AI revise marks `outbox_ai_pending`, then updates draft buffer & approval on reply.
+            app.session.transport.expect_fake().set_deferred(true);
+            assert!(app.revise_outbox_with_ai(ob_id.clone(), "语气更委婉一点".to_owned()));
+            assert!(app.outbox_ai_pending.contains(&ob_id));
+            // Duplicate click while pending is ignored.
+            assert!(!app.revise_outbox_with_ai(ob_id.clone(), "再改一遍".to_owned()));
+
+            app.session.transport.expect_fake().deliver_all();
+            app.poll_events();
+            flush_split_events(&mut app);
+            assert!(!app.outbox_ai_pending.contains(&ob_id));
+            assert_eq!(app.session.store.outbox[&ob_id].draft_version, 3);
+            assert_eq!(app.outbox_drafts[&ob_id].base_version, 3);
+            assert_eq!(
+                app.outbox_draft_text(&ob_id),
+                app.session.store.outbox[&ob_id].text
+            );
+            assert!(
+                app.outbox_draft_text(&ob_id)
+                    .contains("我手工改过的草稿内容")
+            );
+            assert!(app.outbox_draft_text(&ob_id).contains("随时沟通"));
+            assert_eq!(app.viewed_approvals[&appr_id].version, 3);
+            assert!(!app.outbox_ai_instructions.contains_key(&ob_id));
+            assert_eq!(
+                app.toast.as_ref().map(|t| t.tone),
+                Some(ToastTone::Positive)
+            );
+        }
+    }
+
+    #[test]
+    fn project_group_set_updates_store_via_write_queue_and_clears_to_ungrouped() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let pid = ProjectId::from("proj-ops-handbook");
+        assert_eq!(app.session.store.projects[&pid].group, None);
+
+        // Deferred delivery verifies `ProjectGroupSet` flows through `WriteQueue`.
+        app.session.transport.expect_fake().set_deferred(true);
+        assert!(app.set_project_group(pid.clone(), Some("  知识运维  ".to_owned())));
+        assert_eq!(app.session.write_queue.active_count(), 1);
+        app.session.transport.expect_fake().deliver_all();
+        app.poll_events();
+        assert_eq!(app.session.write_queue.active_count(), 0);
+        assert_eq!(
+            app.session.store.projects[&pid].group.as_deref(),
+            Some("知识运维")
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|t| t.tone),
+            Some(ToastTone::Positive)
+        );
+        assert!(
+            app.grouped_projects()
+                .iter()
+                .any(|(g, ps)| { g == "知识运维" && ps.iter().any(|p| p.id == pid) })
+        );
+
+        // Clearing group returns project to "未分组".
+        app.session.transport.expect_fake().set_deferred(false);
+        assert!(app.set_project_group(pid.clone(), None));
+        assert_eq!(app.session.store.projects[&pid].group, None);
+        assert!(
+            app.grouped_projects()
+                .iter()
+                .any(|(g, ps)| { g == UNGROUPED_PROJECT_LABEL && ps.iter().any(|p| p.id == pid) })
+        );
+    }
+
+    #[test]
+    fn one_click_send_outbox_chains_preflight_and_approve_and_blocks_unsafe_or_failed_drafts() {
+        use ut_protocol::api::views::FeishuCardSpec;
+
+        // 1. Unpreflighted outbox -> one click chains OutboxPreflight -> ApprovalDecide(Approve)
+        //    in immediate, deferred, AND split-batch modes!
+        for (deferred, split) in [(false, false), (true, false), (true, true)] {
+            let mut app = DesktopAppState::new_connected_demo();
+            app.session
+                .transport
+                .expect_fake()
+                .set_split_reply_and_events(split);
+            app.session.transport.expect_fake().set_deferred(deferred);
+            let ob_id = OutboxId::from("ob_harbor_vendor_2");
+            let appr_id = ApprovalId::from("ap_send_vendor");
+            assert!(app.session.store.outbox[&ob_id].preflight.is_none());
+
+            assert!(app.one_click_send_outbox(ob_id.clone()));
+            if deferred {
+                // Step 1: deliver OutboxPreflight -> auto-chains ApprovalDecide.
+                assert_eq!(app.session.transport.expect_fake().deliver_all(), 1);
+                app.poll_events();
+                flush_split_events(&mut app);
+                // Step 2: deliver the chained ApprovalDecide.
+                assert_eq!(app.session.transport.expect_fake().deliver_all(), 1);
+                app.poll_events();
+                flush_split_events(&mut app);
+            }
+            assert!(
+                app.session.store.outbox[&ob_id]
+                    .preflight
+                    .as_ref()
+                    .is_some_and(|p| p.ok)
+            );
+            assert_eq!(
+                app.session.store.outbox[&ob_id].status,
+                OutboxStatus::Approved
+            );
+            assert_eq!(
+                app.session.store.approvals[&appr_id].status,
+                ApprovalStatus::Approved
+            );
+        }
+
+        // 2. Already-preflighted outbox -> approves directly without re-running preflight.
+        {
+            let mut app = DesktopAppState::new_connected_demo();
+            let ob_id = OutboxId::from("ob_harbor_team_1");
+            let appr_id = ApprovalId::from("ap_send_team");
+            app.run_outbox_preflight(ob_id.clone());
+            assert!(
+                app.session.store.outbox[&ob_id]
+                    .preflight
+                    .as_ref()
+                    .is_some_and(|p| p.ok)
+            );
+            app.session.transport.expect_fake().set_deferred(true);
+            assert!(app.one_click_send_outbox(ob_id.clone()));
+            // Exactly 1 outbound command (ApprovalDecide directly, no redundant OutboxPreflight).
+            assert_eq!(
+                app.session.transport.expect_fake().pending_outbound_count(),
+                1
+            );
+            app.session.transport.expect_fake().deliver_all();
+            app.poll_events();
+            assert_eq!(
+                app.session.store.outbox[&ob_id].status,
+                OutboxStatus::Approved
+            );
+            assert_eq!(
+                app.session.store.approvals[&appr_id].status,
+                ApprovalStatus::Approved
+            );
+        }
+
+        // 3. Unsaved manual edits -> saves via OutboxEdit first and stops to prompt review.
+        {
+            let mut app = DesktopAppState::new_connected_demo();
+            let ob_id = OutboxId::from("ob_harbor_vendor_2");
+            app.set_outbox_draft(ob_id.clone(), "手动修订后的邮件正文。".to_owned());
+            assert!(!app.one_click_send_outbox(ob_id.clone()));
+            assert_eq!(app.session.store.outbox[&ob_id].draft_version, 2);
+            assert_eq!(
+                app.session.store.outbox[&ob_id].status,
+                OutboxStatus::QueuedUnsent
+            );
+            assert!(!app.outbox_has_unsaved_edits(&ob_id));
+            // Clicking a second time now sends v2 cleanly!
+            assert!(app.one_click_send_outbox(ob_id.clone()));
+            assert_eq!(
+                app.session.store.outbox[&ob_id].status,
+                OutboxStatus::Approved
+            );
+        }
+
+        // 4. Local defensive blocks: hash mismatch, empty body, internal ID, non-Feishu feishu_card.
+        {
+            // 4a. Hash mismatch
+            let mut app = DesktopAppState::new_connected_demo();
+            let ob_id = OutboxId::from("ob_harbor_vendor_2");
+            app.session
+                .store
+                .outbox
+                .get_mut(&ob_id)
+                .unwrap()
+                .content_hash = "0".repeat(64);
+            assert!(!app.one_click_send_outbox(ob_id.clone()));
+            assert_eq!(
+                app.session.store.outbox[&ob_id].status,
+                OutboxStatus::QueuedUnsent
+            );
+            assert!(
+                app.toast
+                    .as_ref()
+                    .is_some_and(|t| t.tone == ToastTone::Danger && t.text.contains("哈希锁"))
+            );
+
+            // 4b. Unresolved internal ID (`ou_` / `oc_` / `om_`)
+            let mut app = DesktopAppState::new_connected_demo();
+            let ob_id = OutboxId::from("ob_harbor_team_1");
+            {
+                let ob = app.session.store.outbox.get_mut(&ob_id).unwrap();
+                ob.text = "请找 ou_fake_alex 确认".to_owned();
+                ob.content_hash = compute_outbox_hash(
+                    ob.identity,
+                    ob.channel,
+                    &ob.target.display,
+                    &ob.meta,
+                    &ob.text,
+                );
+            }
+            app.sync_outbox_to_latest(&ob_id);
+            assert!(!app.one_click_send_outbox(ob_id.clone()));
+            assert!(
+                app.toast
+                    .as_ref()
+                    .is_some_and(|t| t.tone == ToastTone::Danger && t.text.contains("内部 ID"))
+            );
+
+            // 4c. Non-Feishu channel with `feishu_card`
+            let mut app = DesktopAppState::new_connected_demo();
+            let ob_id = OutboxId::from("ob_harbor_vendor_2"); // Email
+            {
+                let ob = app.session.store.outbox.get_mut(&ob_id).unwrap();
+                ob.meta.feishu_card = Some(FeishuCardSpec {
+                    header: "不应发到邮件的卡片".to_owned(),
+                    tag: None,
+                    tone: None,
+                    fields: Vec::new(),
+                    note: None,
+                    actions: Vec::new(),
+                });
+                ob.content_hash = compute_outbox_hash(
+                    ob.identity,
+                    ob.channel,
+                    &ob.target.display,
+                    &ob.meta,
+                    &ob.text,
+                );
+            }
+            app.sync_outbox_to_latest(&ob_id);
+            assert!(!app.one_click_send_outbox(ob_id.clone()));
+            assert!(
+                app.toast
+                    .as_ref()
+                    .is_some_and(|t| t.tone == ToastTone::Danger && t.text.contains("feishu_card"))
+            );
+
+            // 4d. Server preflight returns `ok == false` -> blocks auto-approve and surfaces failed checks.
+            let mut app = DesktopAppState::new_connected_demo();
+            let ob_id = OutboxId::from("ob_harbor_vendor_2");
+            let appr_id = ApprovalId::from("ap_send_vendor");
+            // Corrupt hub-side hash (client store still holds valid v2 hash) so hub preflight fails.
+            app.session
+                .transport
+                .expect_fake()
+                .hub
+                .outbox
+                .get_mut(&ob_id)
+                .unwrap()
+                .content_hash = "f".repeat(64);
+            assert!(!app.one_click_send_outbox(ob_id.clone()));
+            assert_eq!(
+                app.session.store.approvals[&appr_id].status,
+                ApprovalStatus::Pending
+            );
+            assert!(app.toast.as_ref().is_some_and(|t| {
+                t.tone == ToastTone::Danger && t.text.contains("预检未通过，已阻断发出")
+            }));
+        }
     }
 }

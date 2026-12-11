@@ -6475,7 +6475,6 @@ dependencies = [
  "keyring-core",
  "pulldown-cmark",
  "rfd",
- "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.11.3",
