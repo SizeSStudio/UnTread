@@ -381,4 +381,67 @@ mod tests {
         );
         assert!(a.starts_with(b"ut-outbox/v2"));
     }
+
+    #[test]
+    fn outbox_preimage_v2_preserves_none_feishu_card_and_hashes_card_fields() {
+        use super::super::views::{FeishuCardAction, FeishuCardField, FeishuCardSpec};
+
+        let meta_default = OutboxMeta::default();
+        assert_eq!(
+            serde_json::to_string(&meta_default).unwrap(),
+            r#"{"cc":[]}"#
+        );
+        let base = outbox_preimage_v2(
+            Identity::Owner,
+            ChannelKind::FeishuChat,
+            "t1",
+            "项目群",
+            &meta_default,
+            "进度更新",
+        );
+
+        let card = FeishuCardSpec {
+            header: "本周进度".into(),
+            tag: Some("同步".into()),
+            tone: Some("blue".into()),
+            fields: vec![FeishuCardField {
+                label: "状态".into(),
+                value: "正常".into(),
+            }],
+            note: Some("详情见周报".into()),
+            actions: vec![FeishuCardAction {
+                label: "查看详情".into(),
+                primary: true,
+            }],
+        };
+        let with_card = OutboxMeta {
+            feishu_card: Some(card.clone()),
+            ..OutboxMeta::default()
+        };
+        let h_card = outbox_preimage_v2(
+            Identity::Owner,
+            ChannelKind::FeishuChat,
+            "t1",
+            "项目群",
+            &with_card,
+            "进度更新",
+        );
+        assert_ne!(base, h_card);
+
+        let mut modified_card = card;
+        modified_card.header = "下周计划".into();
+        let with_other_header = OutboxMeta {
+            feishu_card: Some(modified_card),
+            ..OutboxMeta::default()
+        };
+        let h_other = outbox_preimage_v2(
+            Identity::Owner,
+            ChannelKind::FeishuChat,
+            "t1",
+            "项目群",
+            &with_other_header,
+            "进度更新",
+        );
+        assert_ne!(h_card, h_other);
+    }
 }
