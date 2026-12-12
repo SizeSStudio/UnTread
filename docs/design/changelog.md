@@ -2,6 +2,12 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 修订 D24 与用户拍板开放 agent 制品能力（2026-12-12）
+同步 `docs/tech/12-rust-migration.md` 的 D24 与 §9.3 第 8 步：切换期间保留只读 `LegacyKbBridge` 和独立 append-only `migration capture queue`。旧 `kb.sqlite` 与 Vault 不成为 Rust 的写入目标，桥接返回带 `source=legacy_ts`、新鲜度、更新时间、迁移 epoch、scope 等 provenance，后续 `ut-kb-*` 幂等导入并做双读 parity 验收。
+
+- **用户明确拍板**：不通过沙箱化限制 agent 能力。桌面端 agent 产出的交互式 HTML 制品在无 preload、无 IPC、无密钥桥的 `<WebView>` 中保留完整交互与联网能力，不加限制性沙箱削弱能力。VPS/Mac 侧沿用 D18 用户确认的务实执行策略。
+- 该拍板不改变外发审批、密钥只写不读和个人域隔离三条底线。
+
 ### v0.30 桌面端工作台形态定版（D26）：Direction A v8 原型归档、一键发件箱、右侧活页 WebView 与 S1/Phase 2 边界（2026-12-11）
 更新 `docs/tech/12-rust-migration.md`（§0 新增 D26，同步 §5.1），归档已验收定版的 Direction A v8 交互原型至 `docs/brand/v030-prototypes/`（`index.html`、`dir-a.html`、`app.js`、`data.js`、`shared.css`）：
 - **视觉与导航**：锁定 Direction A v8（单色石墨底盘、0.5px 细线、克制语义色；全站去掉「私域 / 仅本人可见 / 仅本机」胶囊标签，隐私策略继续由后台能力边界静默守护）；`今日`（纯定夺与跨项目总览板，无底部输入框）与 `主对话`（独立侧栏入口）彻底分离；左栏单树面向 12+ 项目高并发（分组折叠、关键词/人名/线程筛选、仅看活跃、顶部运行中/待复核快跳、多项目独立展开、超 4 线程折叠）。

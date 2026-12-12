@@ -50,6 +50,7 @@ import {
 } from "../src/index.ts";
 import { cjkTokenize } from "../src/tokenize.ts";
 import type { AccessScope, KbConfig } from "../src/types.ts";
+import { parseMcpCliOptions, resolveMcpServerScope } from "../src/mcp.ts";
 
 const KB_CLI_PATH = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 
@@ -270,6 +271,33 @@ describe("1. Fail-closed KB scope isolation", () => {
       }
     } finally {
       db.close();
+    }
+  });
+
+  it("bridge mode requires an explicit valid scope and never defaults to owner", () => {
+    assert.deepEqual(parseMcpCliOptions(["--bridge-mode", "--scope", "work_only"]), {
+      bridgeMode: true,
+      scope: "work_only",
+    });
+    assert.deepEqual(parseMcpCliOptions(["--scope=non_sensitive"]), {
+      bridgeMode: false,
+      scope: "non_sensitive",
+    });
+    assert.throws(() => parseMcpCliOptions(["--scope", "owner-ish"]), /Invalid --scope/);
+    assert.throws(() => resolveMcpServerScope({ bridgeMode: true }), /requires an explicit/);
+    assert.equal(resolveMcpServerScope({ bridgeMode: true, explicitScope: "work_only" }), "work_only");
+
+    const prior = process.env.UNTREAD_KB_BRIDGE_STRICT;
+    const priorScope = process.env.UNTREAD_KB_SCOPE;
+    try {
+      process.env.UNTREAD_KB_BRIDGE_STRICT = "1";
+      process.env.UNTREAD_KB_SCOPE = "owner";
+      assert.throws(() => resolveMcpServerScope({}), /requires an explicit/);
+    } finally {
+      if (prior === undefined) delete process.env.UNTREAD_KB_BRIDGE_STRICT;
+      else process.env.UNTREAD_KB_BRIDGE_STRICT = prior;
+      if (priorScope === undefined) delete process.env.UNTREAD_KB_SCOPE;
+      else process.env.UNTREAD_KB_SCOPE = priorScope;
     }
   });
 

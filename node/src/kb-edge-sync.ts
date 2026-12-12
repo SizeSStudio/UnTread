@@ -128,6 +128,13 @@ interface SyncedStateRow {
   deleted: number;
 }
 
+type PendingSyncStatus = "captured" | "dead_letter";
+
+interface PendingStateRow extends SyncedStateRow {
+  batch_id: string;
+  status: PendingSyncStatus;
+}
+
 interface LocalArtifactRow {
   id: string;
   kind: string;
@@ -171,6 +178,21 @@ function initOutboxDb(outboxPath: string): DatabaseSync {
       mtime INTEGER NOT NULL DEFAULT 0,
       deleted INTEGER NOT NULL DEFAULT 0,
       updated_at INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS pending_state(
+      artifact_id TEXT NOT NULL,
+      mount_id TEXT NOT NULL,
+      content_sha256 TEXT NOT NULL DEFAULT '',
+      blob_sha256 TEXT NOT NULL DEFAULT '',
+      blob_key TEXT NOT NULL DEFAULT '',
+      vault_status TEXT NOT NULL DEFAULT 'none',
+      mtime INTEGER NOT NULL DEFAULT 0,
+      deleted INTEGER NOT NULL DEFAULT 0,
+      batch_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'captured',
+      updated_at INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (artifact_id, batch_id)
     );
 
     CREATE TABLE IF NOT EXISTS outbox_batches(
@@ -478,6 +500,13 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
         .prepare("SELECT artifact_id, mount_id, content_sha256, blob_sha256, blob_key, vault_status, mtime, deleted FROM synced_state")
         .all() as unknown as SyncedStateRow[];
       const prevById = new Map<string, SyncedStateRow>(prevRows.map((r) => [r.artifact_id, r]));
+      const pendingRows = outboxDb
+        .prepare("SELECT artifact_id, mount_id, content_sha256, blob_sha256, blob_key, vault_status, mtime, deleted, batch_id, status FROM pending_state ORDER BY updated_at DESC, rowid DESC")
+        .all() as unknown as PendingStateRow[];
+      const pendingById = new Map<string, PendingStateRow>();
+      for (const pending of pendingRows) {
+        if (!pendingById.has(pending.artifact_id)) pendingById.set(pending.artifact_id, pending);
+      }
 
       // Read local kb.sqlite strictly read-only (zero WAL pinning)
       const snapshot = withReadOnlyDb(opts.kbCfg.dbPath, (kbDb) => {
@@ -507,7 +536,7 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
         for (const a of localArts) {
           liveIds.add(a.id);
           const prev = prevById.get(a.id);
-          const changed =
+          const changedFromAcked =
             !prev ||
             prev.deleted === 1 ||
             prev.content_sha256 !== (a.content_sha256 || "") ||
@@ -515,7 +544,16 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
             prev.blob_key !== (a.blob_key || "") ||
             prev.vault_status !== (a.vault_status || "none") ||
             Number(prev.mtime) !== Number(a.mtime);
-          if (changed) changedArts.push(a);
+          const pending = pendingById.get(a.id);
+          const pendingMatches =
+            pending?.status === "captured" &&
+            pending.deleted === 0 &&
+            pending.content_sha256 === (a.content_sha256 || "") &&
+            pending.blob_sha256 === (a.blob_sha256 || "") &&
+            pending.blob_key === (a.blob_key || "") &&
+            pending.vault_status === (a.vault_status || "none") &&
+            Number(pending.mtime) === Number(a.mtime);
+          if (changedFromAcked && !pendingMatches) changedArts.push(a);
         }
 
         const selChunks = kbDb.prepare(
@@ -576,7 +614,28 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
         let originalBytes = Math.max(0, Math.round(Number(a.original_bytes) || 0));
 
         const resolvedBlob = resolveLocalBlobFile(a, vaultLocalDir);
-        if (resolvedBlob && a.blob_sha256) {
+        // Preserve blob metadata even when the source is temporarily absent. The authority must
+        // reject the batch and leave it dirty instead of accepting an index-only artifact.
+        const fallbackPath =
+          a.blob_encoding === "identity" &&
+          a.uri &&
+          !/^(?:https?|feishu|conversation|git|mailto):/i.test(a.uri)
+            ? a.uri.replace(/^file:\/\//i, "")
+            : null;
+        if (!resolvedBlob && fallbackPath && a.blob_key && a.blob_sha256 && a.vault_status === "stored") {
+          blobKey = a.blob_key;
+          blobSha256 = a.blob_sha256.toLowerCase();
+          payloadBytes = Math.max(0, Math.round(Number(a.original_bytes || a.bytes) || 0));
+          originalBytes = payloadBytes;
+          blobSourcesByKey.set(blobKey, {
+            blob_key: blobKey,
+            local_path: fallbackPath,
+            transfer_sha256: blobSha256,
+            original_sha256: blobSha256,
+            payload_bytes: payloadBytes,
+            payload_encoding: "identity",
+          });
+        } else if (resolvedBlob && a.blob_sha256) {
           try {
             const hashed = await streamSha256File(resolvedBlob.localPath);
             if (resolvedBlob.payloadEncoding === "identity" && hashed.sha256 !== a.blob_sha256.toLowerCase()) {
@@ -653,6 +712,8 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
       for (const prev of prevRows) {
         if (prev.deleted === 1) continue;
         if (snapshot.liveIds.has(prev.artifact_id)) continue;
+        const pending = pendingById.get(prev.artifact_id);
+        if (pending?.status === "captured" && pending.deleted === 1) continue;
         if (isForbiddenOnlineDeltaDelete({ artifact_id: prev.artifact_id, mount_id: prev.mount_id })) continue;
         deletes.push({ artifact_id: prev.artifact_id, mount_id: prev.mount_id });
         stateUpdates.push({
@@ -672,7 +733,12 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
       }
 
       // Partition into protocol-bounded batches (<= 100 upserts, <= 200 deletes) and persist atomically
-      const batches: { payload: KbPushDeltaReq; sources: Record<string, EdgeBlobSource> }[] = [];
+      const stateById = new Map(stateUpdates.map((state) => [state.artifact_id, state]));
+      const batches: {
+        payload: KbPushDeltaReq;
+        sources: Record<string, EdgeBlobSource>;
+        states: typeof stateUpdates;
+      }[] = [];
       for (let i = 0; i < upserts.length; i += maxUpsertsPerBatch) {
         const slice = upserts.slice(i, i + maxUpsertsPerBatch);
         const sources: Record<string, EdgeBlobSource> = {};
@@ -684,16 +750,29 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
         batches.push({
           payload: { batch_id: randomUUID(), upserts: slice, deletes: [] },
           sources,
+          states: slice.flatMap((u) => {
+            const state = stateById.get(u.artifact_id);
+            return state ? [state] : [];
+          }),
         });
       }
       for (let i = 0; i < deletes.length; i += EDGE_SYNC_MAX_DELETES_PER_BATCH) {
         const slice = deletes.slice(i, i + EDGE_SYNC_MAX_DELETES_PER_BATCH);
         if (batches.length > 0 && i === 0 && batches[batches.length - 1]!.payload.deletes.length === 0) {
-          batches[batches.length - 1]!.payload.deletes = slice;
+          const batch = batches[batches.length - 1]!;
+          batch.payload.deletes = slice;
+          batch.states.push(...slice.flatMap((d) => {
+            const state = stateById.get(d.artifact_id);
+            return state ? [state] : [];
+          }));
         } else {
           batches.push({
             payload: { batch_id: randomUUID(), upserts: [], deletes: slice },
             sources: {},
+            states: slice.flatMap((d) => {
+              const state = stateById.get(d.artifact_id);
+              return state ? [state] : [];
+            }),
           });
         }
       }
@@ -705,13 +784,10 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
           INSERT INTO outbox_batches(batch_id, payload_json, blob_sources_json, attempts, next_retry_at, last_error, created_at)
           VALUES (?, ?, ?, 0, 0, '', ?)
         `);
-        for (const b of batches) {
-          insBatch.run(b.payload.batch_id, JSON.stringify(b.payload), JSON.stringify(b.sources), ts);
-        }
-        const upsertState = outboxDb.prepare(`
-          INSERT INTO synced_state(artifact_id, mount_id, content_sha256, blob_sha256, blob_key, vault_status, mtime, deleted, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(artifact_id) DO UPDATE SET
+        const insPending = outboxDb.prepare(`
+          INSERT INTO pending_state(artifact_id, mount_id, content_sha256, blob_sha256, blob_key, vault_status, mtime, deleted, batch_id, status, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'captured', ?)
+          ON CONFLICT(artifact_id, batch_id) DO UPDATE SET
             mount_id = excluded.mount_id,
             content_sha256 = excluded.content_sha256,
             blob_sha256 = excluded.blob_sha256,
@@ -719,20 +795,25 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
             vault_status = excluded.vault_status,
             mtime = excluded.mtime,
             deleted = excluded.deleted,
+            status = 'captured',
             updated_at = excluded.updated_at
         `);
-        for (const st of stateUpdates) {
-          upsertState.run(
-            st.artifact_id,
-            st.mount_id,
-            st.content_sha256,
-            st.blob_sha256,
-            st.blob_key,
-            st.vault_status,
-            st.mtime,
-            st.deleted,
-            ts,
-          );
+        for (const b of batches) {
+          insBatch.run(b.payload.batch_id, JSON.stringify(b.payload), JSON.stringify(b.sources), ts);
+          for (const st of b.states) {
+            insPending.run(
+              st.artifact_id,
+              st.mount_id,
+              st.content_sha256,
+              st.blob_sha256,
+              st.blob_key,
+              st.vault_status,
+              st.mtime,
+              st.deleted,
+              b.payload.batch_id,
+              ts,
+            );
+          }
         }
         outboxDb.exec("COMMIT;");
       } catch (err) {
@@ -852,7 +933,45 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
             throw new EdgeSyncHttpError(503, "invalid_push_delta_res", "Invalid push-delta response", pushRes.body);
           }
 
-          outboxDb.prepare("DELETE FROM outbox_batches WHERE seq = ?").run(row.seq);
+          // Only an authority ack advances the durable baseline. Capture alone remains pending.
+          outboxDb.exec("BEGIN IMMEDIATE;");
+          try {
+            const pendingForBatch = outboxDb
+              .prepare("SELECT artifact_id, mount_id, content_sha256, blob_sha256, blob_key, vault_status, mtime, deleted FROM pending_state WHERE batch_id = ?")
+              .all(row.batch_id) as unknown as SyncedStateRow[];
+            const upsertState = outboxDb.prepare(`
+              INSERT INTO synced_state(artifact_id, mount_id, content_sha256, blob_sha256, blob_key, vault_status, mtime, deleted, updated_at)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT(artifact_id) DO UPDATE SET
+                mount_id = excluded.mount_id,
+                content_sha256 = excluded.content_sha256,
+                blob_sha256 = excluded.blob_sha256,
+                blob_key = excluded.blob_key,
+                vault_status = excluded.vault_status,
+                mtime = excluded.mtime,
+                deleted = excluded.deleted,
+                updated_at = excluded.updated_at
+            `);
+            for (const state of pendingForBatch) {
+              upsertState.run(
+                state.artifact_id,
+                state.mount_id,
+                state.content_sha256,
+                state.blob_sha256,
+                state.blob_key,
+                state.vault_status,
+                state.mtime,
+                state.deleted,
+                nowFn(),
+              );
+            }
+            outboxDb.prepare("DELETE FROM pending_state WHERE batch_id = ?").run(row.batch_id);
+            outboxDb.prepare("DELETE FROM outbox_batches WHERE seq = ?").run(row.seq);
+            outboxDb.exec("COMMIT;");
+          } catch (dbErr) {
+            try { outboxDb.exec("ROLLBACK;"); } catch { /* ignore */ }
+            throw dbErr;
+          }
           acked++;
           log("kb edge sync batch acked", {
             batch_id: row.batch_id,
@@ -891,6 +1010,8 @@ export function createKbEdgeSync(opts: KbEdgeSyncOpts): KbEdgeSync {
                   "INSERT INTO outbox_dead_letter(batch_id, payload_json, error_code, error_msg, failed_at) VALUES (?, ?, ?, ?, ?)",
                 )
                 .run(row.batch_id, row.payload_json, errCode, errMsg, nowFn());
+              // Keep the captured target dirty. A later capture after blob recovery must re-enqueue it.
+              outboxDb.prepare("UPDATE pending_state SET status = 'dead_letter', updated_at = ? WHERE batch_id = ?").run(nowFn(), row.batch_id);
               outboxDb.prepare("DELETE FROM outbox_batches WHERE seq = ?").run(row.seq);
               outboxDb.exec("COMMIT;");
             } catch (dbErr) {
