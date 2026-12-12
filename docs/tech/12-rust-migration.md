@@ -33,8 +33,9 @@
 | D21 | 节点上的 agent 一律走最宽模式（agy turbo + `--dangerously-skip-permissions`、Claude `bypassPermissions`、Codex 跳过审批和沙箱），不因操作和权限来问我；施工期的 agent 也一样（§3.1） | 尽量不被操作和权限询问打断 |
 | D22 | 轻活（分拣、代拟、承诺检测、六爻日运解读等）默认用 Claude（如 Haiku），经 `claude-agent-acp` 的 `_meta.claudeCode.options` 真正关工具（`tools: []`、`strictMcpConfig: true`、`settingSources: []`）。owner 仍可在 `roles.yaml` 把轻活指给 agy / Gemini 或 pi：这类 agent 关不掉原生工具，就**带着工具跑，不拒绝**；角色表和界面要标出「此角色原生工具未关」（§2.3） | 被注入的消息诱导读本机文件的风险知情接受（同 D3），不为一刀切卡死轻活选型 |
 | D23 | agy 回来后用**正常模式**复核兜底期改动（`base..head`），提示词要求不改任何东西；节点在复核前后比对 HEAD 和工作区（含未跟踪文件），有改动就在结果卡上写明「复核期间改了这些文件」，不判失败、不自动回滚（§4.2） | 信任模型（同 D18）；不需要只读模式，靠前后比对托底 |
-| D24 | 切换时知识库**接受停摆**：`--replace-ts` 停 TS 主后，KB 的在线采集、Mac 边缘出站队列、`⌘5` 工作台、`/api/v1/kb`·`/wiki` 一起停，直到 S3 用 Rust 接回；数据只读存档、不删不改（§9.3 第 8 步） | 先切过来，不为 KB 推迟切换，也不留一套 TS 并跑 |
+| D24 | 切换时知识库**不再完全停摆**：保留「不让两套系统同时成为权威写入器」以及停旧业务写入口和旧 `⌘5` 工作台的原则。Rust `ut-hub` 接入只读 `LegacyKbBridge`，由 Hub `policy.rs` 显式下发 `caller / origin / lane / scope ceiling`；桥返回必须携带 `source=legacy_ts`、`freshness`、`last_updated_at`、`migration_epoch`、`scope`，`memory_search` 不得冒充完整 KB。独立 append-only `migration capture queue` 不写回旧 `kb.sqlite`，持续记录切换期间的新文件、会话和来源变化，供后续 Rust `ut-kb-*`（`model/store/search/ingest/vault/sync/policy/curation/bridge/api`）幂等导入和双读 parity 验收（§9.3 第 8 步） | 不并行产生两套权威写入器，同时保住切换期间的增量和可验收性 |
 | D25 | 节点上的 agy 用我自己的完整 `~/.gemini` profile 跑（技能、MCP、已以我身份登录的 `lark-cli` 都在），不另开 profile、不拦命令。因此它技术上能用 `lark-cli … --as user` 以我名义直接发消息而不过审批卡，「以我名义外发一律走审批卡」对 agy 靠提示词和 `untread.send` 引导，不靠技术拦截；这类 run 一律标 `native_tools_open`（D22）。用户 2026-12-10 实测后亲自决定 | 和我日常在 Antigravity 里用的是同一个 agy、同一个登录；放宽是我做的决定，不由 agent 改回或扩大 |
+| D27 | **用户于 2026-12-12 明确拍板：不通过沙箱化限制 agent 能力**。桌面端 agent 产出的交互式 HTML 制品在无 preload、无 IPC、无密钥桥的 `<WebView>` 中保留完整交互与联网能力，不加限制性沙箱削弱能力；VPS/Mac 侧沿用 D18 用户确认的务实执行策略。该放宽不改变外发审批、密钥只写不读和个人域隔离三条底线。 | 以完整能力优先，限制不再替用户做决定 |
 | D26 | **桌面端工作台形态定版（2026-12-11，Direction A v8，原型归档 `docs/brand/v030-prototypes/`）**：① 视觉与信息架构锁定单色石墨底盘、0.5px 细线、克制语义色，全站去掉「私域 / 仅本人可见 / 仅本机」胶囊标签（隐私策略继续由后台能力边界静默守护）；② `今日`（纯定夺与跨项目总览板，无底部输入框）与 `主对话`（独立侧栏入口）彻底分离，左栏单树面向 12+ 项目高并发（分组折叠、关键词/人名/线程筛选、仅看活跃、顶部运行中/待复核快跳、多项目独立展开、超 4 线程折叠）；③ 发件箱取消滑动确认，采用**一次点击即完成哈希锁（`outbox_preimage_v2`）与干跑预检并直接发出**（失配或检出内部 ID 即阻断），支持内联「让 AI 帮我改稿」（走 `draft` 角色原地 `draft_version + 1` 并记 `outbox_revisions`）与仅限飞书渠道的结构化卡片预览（卡片元数据锁入哈希）；④ 项目页改为单列叙事档案（巡检现状判断 + 待批外发条 + 动作/派活开线程），所有证据、外发草稿、HTML 产物、图片与 Diff 统一在右侧按需展开的 **`活页`（Inspector）** 中查看；⑤ 看文件修订（更新原 D3 / §5.1）：桌面端右侧 `活页` 直接用 `nsh` 原生 `<WebView>`（`web_view_html`，无 JS 桥、无密钥访问）在应用内渲染 agent 产出的完整独立 HTML 产物，同时保留「在系统浏览器打开」按钮，UT 不向 agent 注入窄聊天小卡片提示词；⑥ 明确 **S1 vs S2/S3 边界**：完整 `人 × 事` KB 拓扑图谱、跨项目 7 日结构化事件账本/Sparkline 与「复盘 \| 六爻 \| 紫微 \| 八字」四视图原生 GUI 留在 S2/S3（不绑架 S1 首版交付；S1 保持复盘/卦象在 `主对话` 经 `lens_read` 对话交互）（§5.1） | 原型经实操验收定版：桌面高并发项目单树、单列叙事与右侧按需活页最克制顺手；S1 先闭环核心干活与定夺，重可视化留给 S2/S3 |
 
 **三条底线不动**（`CLAUDE.md`「底线」）：以我名义发给别人的消息一律过审批卡；密钥只写不读、不进 agent 上下文和环境变量；`self/`、出生信息、命盘只在我私聊和客户端整份给。§3 写怎么守。
@@ -327,7 +328,7 @@ TLA+ 留三套，在对应 crate 落成状态机测试（`proptest` / 交错测�
 5. 从飞书重读近 30 天※的消息，按 S1 期间比测定下的模型重分拣（§2.3）；花费上限默认 $30※，超了停下问我。
 6. 旧客户端失效；桌面端和节点按新流程配对。
 7. 回滚：停 `ut-hub`，起 TS 主开旧库即可（旧库没动过）；代价是切换期间新产生的记录不在旧库里。
-8. 知识库停摆（D24）：TS 主停后 KB 的在线采集、预览转换、`⌘5` 工作台和 `/api/v1/kb`·`/wiki` 一起停。`kb.sqlite`、原件库、Wiki 产物只读存档，不删不改；Mac 上的边缘出站队列定时器同时停掉，免得积压。期间 Mac 本地 `untread-kb` MCP 仍能检索旧库（不再更新）。S3 用 Rust 接回时从这份存档续上，保留现有的归类规则、同族归并、版本四态和原件无损这些设计结论。
+8. 知识库切换按 D24 运行：不让 TS 与 Rust 同时成为权威写入器，停旧业务写入口和旧 `⌘5` 工作台。Rust `ut-hub` 接入只读 `LegacyKbBridge`，由 `policy.rs` 显式下发 `caller / origin / lane / scope ceiling`，返回强制携带 `source=legacy_ts`、`freshness`、`last_updated_at`、`migration_epoch`、`scope`，不得让 `memory_search` 冒充完整 KB。旧 `kb.sqlite` 与 Vault 作为只读来源，另起独立 append-only `migration capture queue`，不写回旧库，持续记录切换期间的新文件、会话和来源变化。后续 Rust `ut-kb-*`（`model/store/search/ingest/vault/sync/policy/curation/bridge/api`）从队列幂等导入，并用双读 parity 验收。
 
 ---
 
