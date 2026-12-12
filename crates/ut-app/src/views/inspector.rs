@@ -31,7 +31,7 @@ use crate::ui::{
     },
     diff::code_diff_view,
     markdown::streaming_markdown_view,
-    webview::sandboxed_html_webview,
+    webview::html_artifact_webview,
 };
 use crate::views::waiting::approval_detail_card;
 
@@ -1248,7 +1248,7 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
                     .child(when(
                         move || html_content.with(Option::is_some),
                         move || {
-                            sandboxed_html_webview(move || html_content.get().unwrap_or_default())
+                            html_artifact_webview(move || html_content.get().unwrap_or_default())
                         },
                     ))
                     .child(when(

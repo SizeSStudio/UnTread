@@ -21,7 +21,7 @@ use crate::connection::{
     ConnectionError, ConnectionEvent, ConnectionMachine, ConnectionState, HubEndpoint, HubProfile,
 };
 use crate::fake_hub::{DEMO_DEVICE_SEED, FakeHub, sign_challenge_with_seed};
-use crate::store::{ClientStore, HubCacheStore};
+use crate::store::{ClientStore, HubCacheStore, PendingActionSnapshot};
 use crate::write_queue::{WriteOutcome, WriteQueue};
 
 /// Callback used to sign [`AuthChallenge`] frames with the device's Ed25519 private key. The second
@@ -273,6 +273,10 @@ pub struct ClientSession<T: HubTransport = FakeHubTransport> {
     blob_put_outcomes: Vec<BlobPutOutcome>,
     last_write_outcomes: Vec<WriteOutcome>,
     last_api_error: Option<ApiError>,
+    /// Last cache load/save failure. It is retained for the UI instead of being swallowed.
+    last_cache_error: Option<String>,
+    /// Pending UI intents restored from the cache for the app layer to validate and resume.
+    restored_pending_actions: Vec<PendingActionSnapshot>,
     cache_store: Option<HubCacheStore>,
     bootstrapped_since_poll: bool,
 }
@@ -291,7 +295,11 @@ impl ClientSession<FakeHubTransport> {
             },
             device_id: Some(DeviceId::from("dev-desktop-main")),
         };
-        Self::new(profile, default_desktop_version(), transport, None)
+        let mut session = Self::new(profile, default_desktop_version(), transport, None);
+        session.challenge_signer = Box::new(move |ch: &AuthChallenge, h: &[u8; 32]| {
+            sign_challenge_with_seed(DeviceId::from("dev-desktop-main"), &DEMO_DEVICE_SEED, h, ch)
+        });
+        session
     }
 }
 
@@ -314,14 +322,24 @@ impl<T: HubTransport> ClientSession<T> {
         let mut store = ClientStore::new(hub_id.clone());
         let mut write_queue = WriteQueue::new(hub_id.clone());
         let mut initial_cursor = None;
+        let mut last_cache_error = None;
+        let mut restored_pending_actions = Vec::new();
 
-        if let Some(cache) = &cache_store
-            && let Ok(Some(snap)) = cache.load(&hub_id)
-        {
-            let _ = store.restore_cache(&snap);
-            initial_cursor = Some(snap.last_seq);
-            write_queue = snap.write_queue;
-            write_queue.recover_after_load();
+        if let Some(cache) = &cache_store {
+            match cache.load(&hub_id) {
+                Ok(Some(snap)) => {
+                    if let Err(err) = store.restore_cache(&snap) {
+                        last_cache_error = Some(err.to_string());
+                    } else {
+                        initial_cursor = Some(snap.last_seq);
+                        write_queue = snap.write_queue;
+                        restored_pending_actions = snap.pending_actions;
+                        write_queue.recover_after_load();
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => last_cache_error = Some(err.to_string()),
+            }
         }
 
         let start_req_id = write_queue.next_safe_req_id();
@@ -331,10 +349,17 @@ impl<T: HubTransport> ClientSession<T> {
             initial_cursor,
             start_req_id,
         );
-        let challenge_signer: ChallengeSigner =
-            Box::new(move |ch: &AuthChallenge, h: &[u8; 32]| {
-                sign_challenge_with_seed(device_id.clone(), &DEMO_DEVICE_SEED, h, ch)
-            });
+        // Production construction starts fail-closed. Tests may use the in-memory fake hub, but
+        // the demo seed is never reachable from a production build of this constructor.
+        #[cfg(test)]
+        let challenge_signer: ChallengeSigner = Box::new(move |ch, h| {
+            sign_challenge_with_seed(device_id.clone(), &DEMO_DEVICE_SEED, h, ch)
+        });
+        #[cfg(not(test))]
+        let challenge_signer: ChallengeSigner = Box::new(move |_ch, _h| {
+            let _ = &device_id;
+            Err("本机未配对，拒绝使用演示设备密钥签名认证挑战".to_owned())
+        });
 
         Self {
             connection,
@@ -347,6 +372,8 @@ impl<T: HubTransport> ClientSession<T> {
             blob_put_outcomes: Vec::new(),
             last_write_outcomes: Vec::new(),
             last_api_error: None,
+            last_cache_error,
+            restored_pending_actions,
             cache_store,
             bootstrapped_since_poll: false,
         }
@@ -360,6 +387,36 @@ impl<T: HubTransport> ClientSession<T> {
     /// Returns the configured G5 cache store, if any.
     pub fn cache_store(&self) -> Option<&HubCacheStore> {
         self.cache_store.as_ref()
+    }
+
+    /// Returns the last cache load/save diagnostic, if one occurred.
+    pub fn last_cache_error(&self) -> Option<&str> {
+        self.last_cache_error.as_deref()
+    }
+
+    /// Takes and clears the cache diagnostic after the UI has displayed it.
+    pub fn take_cache_error(&mut self) -> Option<String> {
+        self.last_cache_error.take()
+    }
+
+    /// Returns pending UI intents restored from the durable snapshot.
+    pub fn restored_pending_actions(&self) -> &[PendingActionSnapshot] {
+        &self.restored_pending_actions
+    }
+
+    /// Takes pending UI intents restored from the durable snapshot.
+    pub fn take_restored_pending_actions(&mut self) -> Vec<PendingActionSnapshot> {
+        std::mem::take(&mut self.restored_pending_actions)
+    }
+
+    /// Replaces pending UI intents that should be included in the next cache snapshot.
+    pub fn set_pending_actions(&mut self, actions: Vec<PendingActionSnapshot>) {
+        self.restored_pending_actions = actions;
+    }
+
+    /// Drops restored intents after the app has validated or explicitly rejected them.
+    pub fn clear_restored_pending_actions(&mut self) {
+        self.restored_pending_actions.clear();
     }
 
     /// Begins a connection attempt by sending the initial `Hello` frame asynchronously.
@@ -689,15 +746,24 @@ impl<T: HubTransport> ClientSession<T> {
     /// Persists the G5-isolated cache snapshot if a [`HubCacheStore`] is configured.
     ///
     /// N9 / Round 4 #2: never persists after entering any terminal state (`Unpaired` or `Refused`).
-    pub fn persist_cache(&self) {
+    /// The atomic store preserves the previous snapshot, while failures remain observable through
+    /// [`Self::last_cache_error`].
+    pub fn persist_cache(&mut self) {
         if self.connection.state().is_terminal() {
             return;
         }
         if let Some(cache) = &self.cache_store {
-            let snap = self
-                .store
-                .export_cache(None, None, self.write_queue.clone());
-            let _ = cache.save(&snap);
+            let snap = self.store.export_cache_with_pending_actions(
+                None,
+                None,
+                self.write_queue.clone(),
+                self.restored_pending_actions.clone(),
+            );
+            if let Err(err) = cache.save(&snap) {
+                self.last_cache_error = Some(err.to_string());
+            } else {
+                self.last_cache_error = None;
+            }
         }
     }
 
@@ -925,6 +991,32 @@ mod tests {
     use ut_protocol::api::{Decision, ErrorCode, WriteAck, WriteResult};
 
     #[test]
+    fn production_constructor_does_not_use_demo_seed_signer() {
+        let profile = HubProfile {
+            hub_id: HubId::from(DEMO_HUB_ID),
+            label: "未配对测试".to_owned(),
+            kind: HubProfileKind::LocalSelfHosted,
+            endpoint: HubEndpoint::Loopback {
+                url: "ws://127.0.0.1:7840/v1/api".to_owned(),
+            },
+            device_id: Some(DeviceId::from("dev-desktop-main")),
+        };
+        let mut session = ClientSession::new(
+            profile,
+            default_desktop_version(),
+            FakeHubTransport::demo(),
+            None,
+        );
+        session.begin_connect().expect("hello can be queued");
+        let _ = session.poll_events();
+        assert!(matches!(
+            session.connection.state(),
+            ConnectionState::Refused(_) | ConnectionState::Handshaking { .. }
+        ));
+        assert!(session.last_api_error().is_none());
+    }
+
+    #[test]
     fn demo_session_bootstraps_loads_project_and_runs_action_end_to_end() {
         let mut session = ClientSession::demo_fake();
         let state = session.connect_and_bootstrap().expect("connect");
@@ -986,6 +1078,9 @@ mod tests {
             transport,
             Some(cache.clone()),
         );
+        session.set_challenge_signer(Box::new(|ch, h| {
+            sign_challenge_with_seed(DeviceId::from("dev-desktop-main"), &DEMO_DEVICE_SEED, h, ch)
+        }));
         session.connect_and_bootstrap().expect("connect");
         session.on_disconnected("network drop");
 
@@ -1040,6 +1135,9 @@ mod tests {
             FakeHubTransport::demo(),
             Some(cache.clone()),
         );
+        session1.set_challenge_signer(Box::new(|ch, h| {
+            sign_challenge_with_seed(DeviceId::from("dev-desktop-main"), &DEMO_DEVICE_SEED, h, ch)
+        }));
         session1.connect_and_bootstrap().expect("connect 1");
         session1.transport.set_deferred(true);
 
@@ -1063,6 +1161,9 @@ mod tests {
             FakeHubTransport::demo(),
             Some(cache),
         );
+        session2.set_challenge_signer(Box::new(|ch, h| {
+            sign_challenge_with_seed(DeviceId::from("dev-desktop-main"), &DEMO_DEVICE_SEED, h, ch)
+        }));
         assert_eq!(session2.write_queue.entries().len(), 1);
         assert_eq!(session2.write_queue.entries()[0].op_id, op1);
         assert!(matches!(

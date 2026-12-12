@@ -133,9 +133,8 @@ impl WriteQueue {
     /// Returns `true` for commands bound to a persistent entity card (`Approval` / `Outbox`) whose
     /// `Failed` / `OutcomeUnknown` status is shown on that card and dismissible by the user.
     ///
-    /// Commands without an owning entity card (patrol, thread create, project add, invite, device
-    /// remove, etc.) surface their error once via [`WriteOutcome::Failed`] and are dequeued
-    /// immediately so they never linger in `WriteQueue` or `cache.json` (Round 4 #5).
+    /// This classification remains useful to the UI, but recovery preserves every persisted
+    /// failure, including commands without an entity card, so a restart never erases a failed write.
     pub const fn has_entity_failure_surface(command: &Command) -> bool {
         matches!(
             command,
@@ -167,10 +166,8 @@ impl WriteQueue {
             }
         }
         self.last_req_id = self.last_req_id.max(max_req);
-        self.entries.retain(|e| {
-            !(matches!(e.status, QueuedWriteStatus::Failed { .. })
-                && !Self::has_entity_failure_surface(&e.command))
-        });
+        // Failed writes are user-visible recovery records. Keep even entityless failures after a
+        // restart; the caller can expose dismiss/retry actions instead of silently losing history.
         self.on_disconnect();
     }
 
@@ -269,10 +266,8 @@ impl WriteQueue {
                 }
             }
         }
-        self.entries.retain(|e| {
-            !(matches!(e.status, QueuedWriteStatus::Failed { .. })
-                && !Self::has_entity_failure_surface(&e.command))
-        });
+        // Failed operations remain available for explicit dismiss/retry, including commands that
+        // do not own a durable entity card. A restart must not erase their only failure record.
         expired
     }
 
@@ -413,6 +408,44 @@ impl WriteQueue {
                 ))
         });
         self.entries.len() != before
+    }
+
+    /// Marks a restored write as failed when its saved UI intent no longer matches the hub state.
+    pub fn invalidate(&mut self, op_id: &ClientOpId, message: impl Into<String>) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| &e.op_id == op_id) else {
+            return false;
+        };
+        if matches!(
+            entry.status,
+            QueuedWriteStatus::Pending | QueuedWriteStatus::InFlight { .. }
+        ) {
+            entry.status = QueuedWriteStatus::Failed {
+                error: Box::new(ApiError {
+                    code: ErrorCode::Conflict,
+                    message: message.into(),
+                    latest: None,
+                }),
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Requeues a failed or outcome-unknown write only after an explicit user retry.
+    pub fn retry_failed(&mut self, op_id: &ClientOpId) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|e| &e.op_id == op_id) else {
+            return false;
+        };
+        if matches!(
+            entry.status,
+            QueuedWriteStatus::Failed { .. } | QueuedWriteStatus::OutcomeUnknown { .. }
+        ) {
+            entry.status = QueuedWriteStatus::Pending;
+            true
+        } else {
+            false
+        }
     }
 
     /// Returns optimistic unconfirmed `ThreadSend` entries for `lane` so the thread UI shows
@@ -723,6 +756,34 @@ mod tests {
                 "entityless failed command must be dequeued immediately"
             );
         }
+    }
+
+    #[test]
+    fn recover_after_load_keeps_entityless_failed_write_visible() {
+        let mut q = WriteQueue::new(HubId::from("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        let op_id = q.enqueue(
+            Command::ThreadSend {
+                lane: LaneId::from("console:main"),
+                text: "重启前失败".to_owned(),
+                attachments: Vec::new(),
+            },
+            1_000,
+        );
+        // A persisted failure can come from a previous client version or an interrupted snapshot;
+        // construct that on-disk state directly because the current live reply path intentionally
+        // emits entityless failures and removes them from the active queue immediately.
+        q.entries[0].status = QueuedWriteStatus::Failed {
+            error: Box::new(ApiError {
+                code: ErrorCode::Unavailable,
+                message: "离线".to_owned(),
+                latest: None,
+            }),
+        };
+        let json = serde_json::to_string(&q).expect("serialize");
+        let mut restored: WriteQueue = serde_json::from_str(&json).expect("deserialize");
+        restored.recover_after_load();
+        assert!(restored.entries().iter().any(|entry| entry.op_id == op_id));
+        assert!(restored.dismiss_failed(&op_id));
     }
 
     #[test]

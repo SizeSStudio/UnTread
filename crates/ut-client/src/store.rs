@@ -10,7 +10,8 @@ use thiserror::Error;
 use ut_protocol::api::policy;
 use ut_protocol::api::stream::{Beat, Change, Delta, Durable, Snapshot};
 use ut_protocol::api::types::{
-    ApprovalId, DeviceId, HubId, ItemId, LaneId, OutboxId, ProjectId, ReviewId, RunId, Seq, TaskId,
+    ApprovalId, ClientOpId, DeviceId, HubId, ItemId, LaneId, OutboxId, ProjectId, ReviewId, RunId,
+    Seq, TaskId, TsMs,
 };
 use ut_protocol::api::views::{
     ApprovalStatus, ApprovalView, DeviceView, DiffPayload, EntityKind, EntityView, HubInfo,
@@ -58,6 +59,40 @@ pub struct HubCacheSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_thread_id: Option<LaneId>,
     pub write_queue: WriteQueue,
+    /// UI follow-ups for writes whose replies have not arrived yet. Kept in the cache so a
+    /// restart can explain or safely resume a one-click flow instead of silently losing intent.
+    #[serde(default)]
+    pub pending_actions: Vec<PendingActionSnapshot>,
+}
+
+/// Persisted intent attached to a queued write. The server remains authoritative: the client
+/// revalidates the current entity version, hash, and approval state before resuming it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingActionSnapshot {
+    pub op_id: String,
+    pub kind: PendingActionKind,
+    pub created_at: TsMs,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingActionKind {
+    OneClickSend {
+        outbox_id: OutboxId,
+        draft_version: u32,
+        content_hash: String,
+        approval_id: ApprovalId,
+    },
+    AutoApprove {
+        approval_id: ApprovalId,
+        draft_version: u32,
+    },
+}
+
+impl PendingActionSnapshot {
+    pub fn op_id(&self) -> ClientOpId {
+        ClientOpId(self.op_id.clone())
+    }
 }
 
 /// Errors loading or saving the G5 `hub_id`-isolated cache.
@@ -222,6 +257,22 @@ impl ClientStore {
         active_thread_id: Option<LaneId>,
         write_queue: WriteQueue,
     ) -> HubCacheSnapshot {
+        self.export_cache_with_pending_actions(
+            active_project_id,
+            active_thread_id,
+            write_queue,
+            Vec::new(),
+        )
+    }
+
+    /// Exports a cache snapshot including lightweight UI follow-up intents.
+    pub fn export_cache_with_pending_actions(
+        &self,
+        active_project_id: Option<ProjectId>,
+        active_thread_id: Option<LaneId>,
+        write_queue: WriteQueue,
+        pending_actions: Vec<PendingActionSnapshot>,
+    ) -> HubCacheSnapshot {
         HubCacheSnapshot {
             hub_id: self.hub_id.clone(),
             last_seq: self.last_seq,
@@ -229,6 +280,7 @@ impl ClientStore {
             active_project_id,
             active_thread_id,
             write_queue,
+            pending_actions,
         }
     }
 
@@ -987,6 +1039,7 @@ mod tests {
             write_queue: WriteQueue::new(hub_id.clone()),
             active_project_id: None,
             active_thread_id: None,
+            pending_actions: Vec::new(),
         };
         cache.save(&snap).expect("save cache");
         let root_mode = fs::metadata(cache.root()).unwrap().permissions().mode();
