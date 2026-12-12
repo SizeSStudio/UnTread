@@ -354,6 +354,41 @@ pub fn tick(
         }
         "active" => {
             backoff_reset(tx, &mut row, pref_id.as_ref(), now, cfg)?;
+            // E4: a real turn can mark the primary agent unavailable. Move to the fallback
+            // slot at the next safe boundary, using the same epoch-changing path as node loss.
+            if row.slot == AgentSlot::Primary
+                && row.holder.as_ref().is_some_and(|holder| {
+                    unavailable(tx, holder, &agents.primary.agent).unwrap_or(false)
+                })
+            {
+                if let Some(n) = pick(
+                    tx,
+                    facts,
+                    AgentSlot::Fallback,
+                    pref_id.as_ref(),
+                    None,
+                    agents,
+                )? {
+                    return handoff(
+                        tx,
+                        &row,
+                        Some((n, AgentSlot::Fallback)),
+                        "primary_down",
+                        false,
+                        agents,
+                        now,
+                    );
+                }
+                tx.execute(
+                    "UPDATE seat SET phase = 'blocked', blocked_on_json = ?1, updated_at = ?2
+                     WHERE role = 'main'",
+                    params![
+                        serde_json::json!([{"kind":"primary_agent"}]).to_string(),
+                        now
+                    ],
+                )?;
+                return Ok(Vec::new());
+            }
             // E5 → T5 (probe-only): holding `fallback` while some node can run agy → back to `primary`
             // at the turn boundary. Picked by rank, so when T4 would also fire this is the same target.
             if row.slot == AgentSlot::Fallback

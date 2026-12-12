@@ -275,6 +275,37 @@ pub struct WaitingCounts {
     pub awaiting_auth: u32,
 }
 
+/// Invalidates approvals that can no longer be answered by the session that created them.
+/// `attempt = None` is a terminal run lifecycle change. With an attempt it is a session replacement.
+pub(crate) fn invalidate_run_approvals(
+    tx: &WriteTx<'_>,
+    run_id: &str,
+    attempt: Option<u32>,
+    reason: &str,
+) -> rusqlite::Result<usize> {
+    let n = match attempt {
+        Some(attempt) => tx.execute(
+            "UPDATE approvals SET status = 'voided', decided_at = ?3
+             WHERE run_id = ?1 AND status = 'pending' AND forwarded = 0 AND attempt = ?2",
+            params![run_id, attempt, tx.now()],
+        )?,
+        None => tx.execute(
+            "UPDATE approvals SET status = 'voided', decided_at = ?2
+             WHERE run_id = ?1 AND status = 'pending' AND forwarded = 0",
+            params![run_id, tx.now()],
+        )?,
+    };
+    if n > 0 {
+        tracing::debug!(
+            run = run_id,
+            reason,
+            count = n,
+            "invalidated pending approvals"
+        );
+    }
+    Ok(n)
+}
+
 pub fn waiting_counts(conn: &rusqlite::Connection) -> rusqlite::Result<WaitingCounts> {
     let approvals: u32 = conn.query_row(
         "SELECT count(*) FROM approvals WHERE status = 'pending'",
@@ -1006,9 +1037,9 @@ pub(crate) fn edit_in_tx(
         let new_ap = ids::new_id("ap");
         tx.prepare_cached(
             "INSERT INTO approvals(id, kind, status, origin_lane, run_id, task_id, outbox_id, draft_version,
-                                   title, detail, options_json, trigger_msg_ref, created_at)
-             SELECT ?2, kind, 'pending', origin_lane, run_id, task_id, outbox_id, ?3, title, ?4, options_json,
-                    trigger_msg_ref, ?5
+                                   attempt, title, detail, options_json, trigger_msg_ref, created_at)
+             SELECT ?2, kind, 'pending', origin_lane, run_id, task_id, outbox_id, ?3,
+                    attempt, title, ?4, options_json, trigger_msg_ref, ?5
              FROM approvals WHERE id = ?1",
         )?
         .execute(params![
@@ -1287,9 +1318,10 @@ pub(crate) fn enqueue_in_tx(
     if confirm {
         let ap = ids::new_id("ap");
         tx.prepare_cached(
-            "INSERT INTO approvals(id, kind, status, origin_lane, run_id, outbox_id, draft_version, title, detail,
-                                   options_json, expires_at, trigger_msg_ref, created_at)
-             VALUES (?1, 'send', 'pending', ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO approvals(id, kind, status, origin_lane, run_id, outbox_id, draft_version, attempt,
+                                   title, detail, options_json, expires_at, trigger_msg_ref, created_at)
+             VALUES (?1, 'send', 'pending', ?2, ?3, ?4, 1,
+                     (SELECT attempt FROM runs WHERE id = ?3), ?5, ?6, ?7, ?8, ?9, ?10)",
         )?
         .execute(params![
             ap,
@@ -1427,7 +1459,8 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
     }
     let ap = tx
         .prepare_cached(
-            "SELECT kind, status, draft_version, outbox_id, origin_lane, detail, options_json
+            "SELECT kind, status, draft_version, outbox_id, origin_lane, detail, options_json,
+                    run_id, attempt
              FROM approvals WHERE id = ?1",
         )?
         .query_row([&click.approval_id], |r| {
@@ -1439,10 +1472,23 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
                 r.get::<_, String>(4)?,
                 r.get::<_, String>(5)?,
                 r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<u32>>(8)?,
             ))
         })
         .optional()?;
-    let Some((kind, status, version, outbox_id, origin_lane, detail, options_json)) = ap else {
+    let Some((
+        kind,
+        status,
+        version,
+        outbox_id,
+        origin_lane,
+        detail,
+        options_json,
+        run_id,
+        attempt,
+    )) = ap
+    else {
         return Ok((DecideOutcome::UnknownApproval, false));
     };
     let status: ApprovalStatus = parse_tag(&status).unwrap_or(ApprovalStatus::Voided);
@@ -1484,6 +1530,23 @@ fn decide_in_tx(tx: &WriteTx<'_>, click: &Click) -> Result<(DecideOutcome, bool)
     }
     if status != ApprovalStatus::Pending {
         return refuse(NotApplied::AlreadyDecided(status));
+    }
+    if let Some(run_id) = &run_id {
+        let valid: Option<(String, i64, i64, String)> = tx
+            .query_row(
+                "SELECT lane, attempt, COALESCE(epoch, -1), status FROM runs WHERE id = ?1",
+                [run_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        let valid = valid.is_some_and(|(lane, current_attempt, _epoch, lifecycle)| {
+            lane == origin_lane
+                && attempt == Some(current_attempt as u32)
+                && matches!(lifecycle.as_str(), "starting" | "running")
+        });
+        if !valid {
+            return refuse(NotApplied::AlreadyDecided(ApprovalStatus::Voided));
+        }
     }
     if click.draft_version != version {
         return refuse(NotApplied::StaleVersion { current: version });
@@ -1768,7 +1831,17 @@ pub(crate) fn preflight_in_tx(
         && !contains_internal_id(&row.target_display);
     let no_internal_ids_ok =
         !contains_internal_id(&row.body) && !meta_contains_internal_id(&row.meta);
+    let transport_ok = matches!(row.channel, ChannelKind::FeishuChat | ChannelKind::FeishuDm);
     let mut checks = vec![
+        PreflightCheck {
+            name: "transport_installed".to_owned(),
+            ok: transport_ok,
+            detail: Some(if transport_ok {
+                "飞书发送器已安装".into()
+            } else {
+                "该外部渠道尚未安装真实发送器，已阻断".into()
+            }),
+        },
         PreflightCheck {
             name: "body_non_empty".to_owned(),
             ok: body_ok,
