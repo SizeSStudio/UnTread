@@ -123,3 +123,67 @@
 | §7.3 | S22 |
 
 §6 的七条验收与场景：1 回复过的事不再提醒 → S11；2 不露内部 ID → S09、S12、S11；3 闲聊不立事 → S11；4 摘要只写发生的并附出处 → S05、S09、S11、S13；5 授权过期先续期 → S14；6 六爻/日运漏跑补跑 → S30；7 手机上只有飞书能批 → S16。
+
+## 8. v0.30 可执行回归实测（2026-12-13）
+
+这里的状态只描述仓库内可复现的自动部分，不把 owner 判据或真实外部服务伪装成 CI 通过：
+
+- `pass`：对应的自动断言已有测试，且本次实测通过；仍需 owner 判据的场景，owner 部分不因此自动通过。
+- `partial`：有确定的自动 seam 或复用已有测试，但场景仍有外部输入、跨客户端流程或 owner 判据。
+- `deferred-s2`：当前 v0.30 不做可重复的自动断言，留到 S2 的真机/外部源回归。
+
+### 8.1 本次实测命令
+
+```bash
+CARGO_TARGET_DIR=/Users/sizes-studio/.cache/ut-v030-target \
+  cargo test -p ut-hub --test regression_s01_s30
+# 7 passed, 0 failed
+
+CARGO_TARGET_DIR=/Users/sizes-studio/.cache/ut-v030-target \
+  cargo test -p ut-node --test regression_node_s01_s30
+# 3 passed, 0 failed
+```
+
+新增 target 不连线上、不连接作者机器上的 UT 进程；fixture 使用临时 Git/SQLite 目录和虚构数据。节点测试中的 `s29` 会确认 ACP 子进程在 fence 后退出；终端可能打印一次预期的 `kill: ... No such process`，不影响断言结果。
+
+### 8.2 S01–S30 实测矩阵
+
+| 场景 | 状态 | 自动断言 / 复用测试 | 未自动覆盖的部分 |
+|---|---|---|---|
+| S01 | partial | `rules_progress.rs::s4_3_rules_sync_only_touches_user_files_and_keeps_repo_git_status_clean`; `resilience_version.rs` 长任务测试 | 多文件真实交付和 owner 验收 |
+| S02 | partial | `acp_d21_oneshot.rs::agy_formal_patch_injects_antigravity_meta_and_widest_mode` | 只读勘察交给另一 agent 的完整流程 |
+| S03 | deferred-s2 | — | 真实 PR 评论、冲突解决和合并 |
+| S04 | partial | `resilience_version.rs::s4_1_no_capacity_auto_continues_in_same_session` | `/goal` 多里程碑和 owner 中途验收 |
+| S05 | deferred-s2 | — | 外部社区源、出处和调研质量的人判 |
+| S06 | deferred-s2 | — | 同类客户端实测与复用决策 |
+| S07 | deferred-s2 | — | 多链路真实网络测量 |
+| S08 | partial | `regression_node_s01_s30.rs::s23_s24_version_probe_rollback_and_stale_reconnect_reconcile_without_data_loss` 的版本报告 seam | 外发 HTML 的系统浏览器和 owner 文案判定 |
+| S09 | partial | `regression_s01_s30.rs::s12_s13_card_hash_locks_original_payload_and_uninstalled_channels_fail_closed` | 真实飞书文档、会议和督办结果 |
+| S10 | deferred-s2 | — | 合作条款内容、批注和战略建议的人判 |
+| S11 | pass | `boot/jobs` 路由测试；`api::views::waiting` 测试；现有 triage 测试 | 真实输入来源仍需 owner 真机回归 |
+| S12 | pass | `regression_s01_s30.rs::s12_s13_card_hash_locks_original_payload_and_uninstalled_channels_fail_closed` | 真实中英文回复措辞的人判 |
+| S13 | partial | 同上 hash 锁定和 fail-closed seam | 两位真实审阅者和邮件外部源 |
+| S14 | pass | `regression_s01_s30.rs::s14_outbox_sending_lease_recovery_is_explicit_unknown_not_an_automatic_resend`; `outbox/tests.rs::s14_auth_expired_renews_then_sends_exactly_once_via_lark_cli` | 真实授权服务 |
+| S15 | deferred-s2 | — | 常驻线程和多个真实 worker 的调度体验 |
+| S16 | partial | `regression_s01_s30.rs::s16_waiting_includes_deliveries_and_s30_jobs_keep_structured_domains`；waiting delivery 断言 | 手机端只有飞书时的真实批卡 |
+| S17 | pass | `regression_node_s01_s30.rs::s17_s18_s22_capacity_fallback_probe_and_resume_keep_session_truthful`; `resilience_version.rs::s4_1_no_capacity_auto_continues_in_same_session` | 真实模型服务容量 |
+| S18 | pass | `regression_node_s01_s30.rs::s17_s18_s22_capacity_fallback_probe_and_resume_keep_session_truthful`; `resilience_version.rs::s4_1_network_drop_respawns_resumes_and_completes` | 真实 DNS/TLS 链路 |
+| S19 | pass | `resilience_version.rs::s4_1_auth_expired_and_banned_escalate_immediately_naming_agent` | 真实供应商账户状态 |
+| S20 | pass | `rules_progress.rs::s4_7_agy_context_exhaustion_rolls_over_to_new_session_retaining_rules_and_progress` | 真实长上下文成本和 owner 质量判定 |
+| S21 | partial | 现有 fallback/rollover 测试覆盖 session 续接 seam | 手动交接文本质量和“绕圈太久”人判 |
+| S22 | pass | `regression_s01_s30.rs::s22_fallback_health_handoff_recovery_and_probe_state_are_deterministic`; `seat_fallback_snap.rs::s4_2_fallback_handoff_recovery_probe_and_readonly_base_head_review_card`; node 同名综合测试 | 真实 agent 接管后的产物质量 |
+| S23 | partial | `regression_node_s01_s30.rs::s23_s24_version_probe_rollback_and_stale_reconnect_reconcile_without_data_loss`; `resilience_version.rs::s4_4_and_s4_5_version_report_and_probe_before_switch_rollback` | fallback 路径不可用时的真实安装环境 |
+| S24 | partial | 版本、ProjectFile、StaleReport 和 reconnect 的现有 node e2e seam | “本机可见”需真实安装/重启验收 |
+| S25 | deferred-s2 | — | 打包、替换、重启和本机安装 |
+| S26 | partial | `rules_progress.rs::s4_3_rules_sync_only_touches_user_files_and_keeps_repo_git_status_clean` | 跨真实会话的长期规则体验 |
+| S27 | partial | `regression_s01_s30.rs::s27_legacy_kb_scopes_fail_closed_and_capture_is_idempotent_and_isolated` | 偏好呈现和 HTML 浏览器行为的人判 |
+| S28 | partial | 规则同步与审计 seam | 纠正整理成候选卡并由 owner 一键收下 |
+| S29 | pass | `regression_node_s01_s30.rs::s29_fence_cancels_acp_without_retry_or_late_events`; `acp_d21_oneshot.rs::d21_auto_allows_always_with_audit_log_and_no_card` | 真实权限工具集的完整覆盖 |
+| S30 | pass | `regression_s01_s30.rs::s16_waiting_includes_deliveries_and_s30_jobs_keep_structured_domains`; `timers/tests.rs::lane_timer_posts_once_per_due_and_catches_up_once`; `mcp/tests.rs::timer_run_with_owner_interjection_still_denies_self_profile` | 真实定时源和 owner 插话验收 |
+
+### 8.3 自动 target 与覆盖边界
+
+- Hub：`crates/ut-hub/tests/regression_s01_s30.rs`，7 个测试，覆盖席位健康/接管恢复、审批 session fence、结构化卡片 hash 锁定、未安装 transport fail-closed、sending lease → `unknown`、waiting deliveries、Legacy KB 只读 scope/capture、jobs 路由。
+- Node：`crates/ut-node/tests/regression_node_s01_s30.rs`，3 个测试，覆盖没容量同 session 续跑、fallback recommendation、recovery probe、版本 probe/rollback、stale reconnect、ACP fence/kill。
+- `ProjectFile`、`Version`、`Probes`、`StaleReport` 的 wire/reconnect 细节继续复用 `node_hub_e2e.rs` 的已有测试；没有把未执行的真机流程标成 `pass`。
+- 其余门禁仍按本文件第 2 节和 PR 检查执行；矩阵只有在 owner 真机结果填入第 2 节表格后，才能作为 S1 准出口径。
