@@ -1659,8 +1659,9 @@ async fn project_add_group_set_and_outbox_preflight_over_live_noise() {
             "live hub outbox content_hash must match client outbox_preimage_v2 hash"
         );
 
-        // 4. Live `OutboxPreflight` over Noise returns `WriteResult::Preflight(ok=true)` and
-        //    persists the matching preflight onto the durable `OutboxView`.
+        // 4. Live `OutboxPreflight` over Noise returns `WriteResult::Preflight` and persists it
+        //    onto the durable `OutboxView`. For `email`, `transport_installed` must fail closed
+        //    while content/target/internal-id checks pass and the v2 hash still matches.
         let _ = d.session.take_write_outcomes();
         let pf_op = d
             .session
@@ -1695,20 +1696,36 @@ async fn project_add_group_set_and_outbox_preflight_over_live_noise() {
                     .outbox
                     .get(&ob_id)
                     .and_then(|o| o.preflight.as_ref())
-                    .is_some_and(|p| p.ok)
+                    .is_some_and(|p| p.content_hash == ob.content_hash)
             {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         let pf = preflight_reply.expect("WriteResult::Preflight received");
-        assert!(pf.ok, "preflight must pass: {pf:?}");
+        assert!(
+            !pf.ok,
+            "email preflight must fail closed when email transport is not installed: {pf:?}"
+        );
+        assert!(
+            pf.checks
+                .iter()
+                .any(|c| c.name == "transport_installed" && !c.ok),
+            "email preflight must report transport_installed=false: {pf:?}"
+        );
+        assert!(
+            pf.checks
+                .iter()
+                .filter(|c| c.name != "transport_installed")
+                .all(|c| c.ok),
+            "content/target/internal-id checks must still pass: {pf:?}"
+        );
         assert_eq!(pf.content_hash, ob.content_hash);
         assert!(
             d.session.store.outbox[&ob_id]
                 .preflight
                 .as_ref()
-                .is_some_and(|p| p.ok && p.content_hash == ob.content_hash)
+                .is_some_and(|p| !p.ok && p.content_hash == ob.content_hash)
         );
     })
     .await;
