@@ -171,6 +171,18 @@ impl TriageAgent for NodeTriageAgent {
                 tracing::warn!(error = %e, "recording the triage run failed");
             }
             let reply = result.map_err(TriageError::Agent)?;
+            let digest_text = reply.output.clone();
+            if let Err(e) = self.lanes.store().write(move |tx| {
+                let now = tx.now();
+                tx.execute(
+                    "INSERT INTO deliveries(commit_sha, title, lane, task_id, components_json, status, created_at)
+                     VALUES (?1, ?2, ?3, NULL, ?4, 'pending', ?5)",
+                    params!["triage", "分拣摘要", TRIAGE_LANE, serde_json::json!({"owner":"triage","digest":digest_text}).to_string(), now],
+                )?;
+                Ok::<_, StoreError>(())
+            }).await {
+                tracing::warn!(error = %e, "triage delivery persistence failed");
+            }
             Some(reply.output)
                 .filter(|t| !t.trim().is_empty())
                 .ok_or_else(|| TriageError::Agent("triage call said nothing".into()))
@@ -332,6 +344,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((inputs, tokens), (0, 0));
+        let delivery: (String, String, String) = store
+            .read(|c| {
+                c.query_row(
+                    "SELECT title, lane, status FROM deliveries WHERE commit_sha = 'triage'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .map_err(StoreError::from)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            delivery,
+            ("分拣摘要".into(), TRIAGE_LANE.into(), "pending".into())
+        );
     }
 
     #[tokio::test]

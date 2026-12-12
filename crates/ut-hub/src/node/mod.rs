@@ -206,6 +206,8 @@ struct Inner {
     /// The `untread` MCP service (12 §3.2): node `McpCall`s go to it, and run tokens are signed by
     /// its authority so the service accepts them. Without it every call is refused.
     mcp: OnceLock<crate::mcp::UntreadMcp>,
+    /// Independent migration capture sink. It is optional so a queue failure never blocks hub writes.
+    capture: OnceLock<Arc<crate::kb::CaptureQueue>>,
     boot: TsMs,
     links: Mutex<HashMap<DeviceId, Link>>,
     /// Last heartbeat of nodes that dropped (E1 counts from it, not from the disconnect).
@@ -264,6 +266,7 @@ impl NodeHub {
                 opts,
                 api: OnceLock::new(),
                 mcp: OnceLock::new(),
+                capture: OnceLock::new(),
                 boot,
                 links: Mutex::default(),
                 last_seen: Mutex::default(),
@@ -379,6 +382,13 @@ impl NodeHub {
     /// Plugs in the `untread` MCP service, once. A second call is a wiring bug (two services would mean
     /// two outboxes or registries): it is refused loudly, and the first service stays. With a memory
     /// repo, every change to `rules.md` is pushed to the linked nodes as `RulesSync` (12 §4.3).
+    pub fn attach_capture(&self, capture: Arc<crate::kb::CaptureQueue>) {
+        if self.inner.capture.set(capture).is_err() {
+            tracing::error!("a second migration capture queue was attached; ignored (wiring bug)");
+            debug_assert!(false, "attach_capture called twice");
+        }
+    }
+
     pub fn attach_mcp(&self, mcp: crate::mcp::UntreadMcp) {
         let rules = mcp.memory().map(|m| m.subscribe_rules());
         if self.inner.mcp.set(mcp).is_err() {
@@ -419,6 +429,10 @@ impl NodeHub {
 
     pub(crate) fn mcp(&self) -> Option<&crate::mcp::UntreadMcp> {
         self.inner.mcp.get()
+    }
+
+    pub(crate) fn capture(&self) -> Option<Arc<crate::kb::CaptureQueue>> {
+        self.inner.capture.get().cloned()
     }
 
     /// Facts for the seat machine: paired seat nodes from the database, liveness from memory.

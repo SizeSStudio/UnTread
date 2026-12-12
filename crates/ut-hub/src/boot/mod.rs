@@ -245,6 +245,13 @@ impl Boot {
             self.registry.clone(),
         )
         .with_memory(core.memory.clone())
+        .with_legacy_kb(Arc::new({
+            let bridge = crate::kb::LegacyKbBridge::from_env_or(self.home.root());
+            match crate::kb::CaptureQueue::from_home(self.home.root()).and_then(|q| q.stats()) {
+                Ok(stats) => bridge.with_capture_pending(stats.pending),
+                Err(e) => { tracing::warn!(error = %e, "migration capture queue unavailable; continuing without capture backlog"); bridge }
+            }
+        }))
     }
 
     pub async fn start(&self, deps: Deps, core: &Core) -> Result<Services, BootError> {
