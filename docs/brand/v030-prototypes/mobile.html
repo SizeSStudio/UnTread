@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>UnTread v0.30 · Android S2 · 方案 A Mobile v1</title>
+  <link rel="stylesheet" href="mobile.css">
+</head>
+<body>
+  <!-- 舞台：桌面浏览器下居中机框，窄屏/裸屏下手机界面直接铺满 -->
+  <div class="stage" id="stage">
+    <div class="stage-caption" id="stage-caption">
+      <div class="cap-eyebrow">UnTread v0.30 · S2</div>
+      <div class="cap-title">Android 手机端</div>
+      <div class="cap-sub">方案 A Mobile v1<br>单手 3 秒定夺<br>随口派活 · 分享接单</div>
+      <div class="cap-note">原型 · 全部为虚构数据</div>
+    </div>
+
+    <div class="device-wrap" id="device-wrap">
+      <div class="device" id="device">
+        <div class="screen" id="screen">
+          <div class="statusbar" id="statusbar">
+            <span class="sb-time">15:32</span>
+            <span class="sb-cam" aria-hidden="true"></span>
+            <span class="sb-right">5G · FlClash · 86%<span class="sb-batt" aria-hidden="true"><i></i></span></span>
+          </div>
+          <div class="app" id="app">
+            <div class="tab-view" id="tab-view"></div>
+            <nav class="tabbar" id="tabbar" aria-label="主导航"></nav>
+            <div class="page-layer" id="page-layer"></div>
+            <div class="sheet-layer" id="sheet-layer"></div>
+            <div class="notif-layer" id="notif-layer"></div>
+            <div class="toast-slot" id="toast-slot" role="status" aria-live="polite"></div>
+          </div>
+          <div class="gesture" id="gesture" aria-hidden="true"><i></i></div>
+        </div>
+      </div>
+    </div>
+
+    <aside class="demo-bar" id="demo-bar" aria-label="演示控制（不属于手机界面）"></aside>
+  </div>
+
+  <script src="data.js"></script>
+  <script src="mobile.js"></script>
+</body>
+</html>
