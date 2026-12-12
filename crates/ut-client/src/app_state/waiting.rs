@@ -1,0 +1,699 @@
+use super::*;
+
+impl DesktopAppState {
+    pub(crate) fn advance_uploads(&mut self, chunk_budget: &mut usize) -> bool {
+        if self.active_uploads.is_empty() {
+            return false;
+        }
+        let mut progressed = false;
+
+        // Loop bounded by `chunk_budget` (`MAX_UPLOAD_CHUNKS_PER_POLL`) so no single `poll_events()`
+        // call can run an entire large attachment synchronously on the UI thread (Round 4 #1 / N7).
+        for _ in 0..=MAX_UPLOAD_CHUNKS_PER_POLL {
+            let mut step_did_work = false;
+            let outcomes = self.session.take_blob_put_outcomes();
+            if !outcomes.is_empty() {
+                step_did_work = true;
+            }
+
+            struct ReadyThreadUpload {
+                lane: LaneId,
+                text: String,
+                refs: Vec<BlobRef>,
+                attachments: Vec<AttachmentMeta>,
+                skipped_empty: usize,
+            }
+            struct FailedThreadUpload {
+                lane: LaneId,
+                text: String,
+                attachments: Vec<AttachmentMeta>,
+                error: String,
+            }
+
+            let mut ready_to_send: Vec<ReadyThreadUpload> = Vec::new();
+            let mut failed_uploads: Vec<FailedThreadUpload> = Vec::new();
+            let mut remaining = Vec::with_capacity(self.active_uploads.len());
+
+            for mut upload in std::mem::take(&mut self.active_uploads) {
+                let mut outcome_error: Option<String> = None;
+
+                // 1. Transition Spooling -> Streaming once background thread finishes.
+                if let UploadStage::Spooling { rx, .. } = &upload.stage {
+                    match rx.try_recv() {
+                        Ok(Ok(blobs)) => {
+                            upload.stage = UploadStage::Streaming {
+                                blobs,
+                                current_idx: 0,
+                                reader: None,
+                                awaiting_req_id: None,
+                                completed_refs: Vec::new(),
+                            };
+                            step_did_work = true;
+                        }
+                        Ok(Err(err)) => {
+                            outcome_error = Some(err);
+                            step_did_work = true;
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            outcome_error = Some("后台附件准备线程意外中止".to_owned());
+                            step_did_work = true;
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                }
+
+                // 2. Apply any matching BlobPutOutcome (using server-returned `blob` and `complete`).
+                if outcome_error.is_none()
+                    && let UploadStage::Streaming {
+                        current_idx,
+                        reader,
+                        awaiting_req_id,
+                        completed_refs,
+                        ..
+                    } = &mut upload.stage
+                    && let Some(req_id) = *awaiting_req_id
+                {
+                    for out in &outcomes {
+                        match out {
+                            BlobPutOutcome::Stored {
+                                req_id: id,
+                                blob,
+                                complete,
+                            } if *id == req_id => {
+                                *awaiting_req_id = None;
+                                if *complete {
+                                    completed_refs.push(blob.clone());
+                                    *current_idx += 1;
+                                    *reader = None;
+                                }
+                                step_did_work = true;
+                                break;
+                            }
+                            BlobPutOutcome::Failed { req_id: id, error } if *id == req_id => {
+                                *awaiting_req_id = None;
+                                outcome_error = Some(error.message.clone());
+                                step_did_work = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    let conn_state = self.session.connection.state();
+                    let connection_lost =
+                        matches!(conn_state, ConnectionState::Reconnecting { .. })
+                            || conn_state.is_terminal();
+                    if outcome_error.is_none() && awaiting_req_id.is_some() && connection_lost {
+                        *awaiting_req_id = None;
+                        outcome_error = Some("附件上传途中断开连接".to_owned());
+                        step_did_work = true;
+                    }
+                }
+
+                // 3. If idle in Streaming, either finalize ThreadSend or transmit next 64 KiB chunk
+                //    (respecting per-poll `chunk_budget` so UI ticks stay responsive).
+                let mut finished_refs: Option<Vec<BlobRef>> = None;
+                if outcome_error.is_none()
+                    && let UploadStage::Streaming {
+                        blobs,
+                        current_idx,
+                        reader,
+                        awaiting_req_id,
+                        completed_refs,
+                    } = &mut upload.stage
+                    && awaiting_req_id.is_none()
+                {
+                    if *current_idx >= blobs.len() {
+                        finished_refs = Some(std::mem::take(completed_refs));
+                        step_did_work = true;
+                    } else if *chunk_budget > 0 {
+                        let blob = &blobs[*current_idx];
+                        if reader.is_none() {
+                            match blob.open_reader() {
+                                Ok(r) => *reader = Some(r),
+                                Err(err) => {
+                                    outcome_error = Some(format!("打开临时附件分片失败：{err}"));
+                                }
+                            }
+                        }
+                        if outcome_error.is_none()
+                            && let Some(r) = reader.as_mut()
+                        {
+                            match r.next_chunk() {
+                                Ok(Some((offset, chunk))) => {
+                                    let encoded = BASE64.encode(&chunk);
+                                    match self.session.send_blob_chunk(
+                                        blob.sha256.clone(),
+                                        offset,
+                                        blob.total,
+                                        encoded,
+                                    ) {
+                                        Ok(req_id) => {
+                                            *awaiting_req_id = Some(req_id);
+                                            *chunk_budget = chunk_budget.saturating_sub(1);
+                                            step_did_work = true;
+                                        }
+                                        Err(err) => {
+                                            outcome_error = Some(err.to_string());
+                                        }
+                                    }
+                                }
+                                Ok(None) => {
+                                    outcome_error =
+                                        Some("附件已读完但主尚未确认 complete=true".to_owned());
+                                }
+                                Err(err) => {
+                                    outcome_error = Some(format!("读取附件分片失败：{err}"));
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if let Some(error) = outcome_error {
+                    failed_uploads.push(FailedThreadUpload {
+                        lane: upload.lane,
+                        text: upload.text,
+                        attachments: upload.attachments,
+                        error,
+                    });
+                } else if let Some(refs) = finished_refs {
+                    ready_to_send.push(ReadyThreadUpload {
+                        lane: upload.lane,
+                        text: upload.text,
+                        refs,
+                        attachments: upload.attachments,
+                        skipped_empty: upload.skipped_empty,
+                    });
+                } else {
+                    remaining.push(upload);
+                }
+            }
+            self.active_uploads = remaining;
+
+            for failed in failed_uploads {
+                self.handle_failed_submission(
+                    &failed.lane,
+                    failed.text,
+                    failed.attachments,
+                    "附件上传失败",
+                    failed.error,
+                );
+                step_did_work = true;
+            }
+            for ready in ready_to_send {
+                self.notice = None;
+                let _ = self.send_thread_message(
+                    ready.lane,
+                    ready.text,
+                    ready.refs,
+                    ready.attachments,
+                    ready.skipped_empty,
+                );
+                step_did_work = true;
+            }
+
+            if step_did_work {
+                progressed = true;
+                let n = self.session.drive_to_idle().unwrap_or(0);
+                if n == 0 && self.active_uploads.is_empty() {
+                    break;
+                }
+                if *chunk_budget == 0 {
+                    break;
+                }
+                if n == 0
+                    && self.active_uploads.iter().all(|u| {
+                        matches!(
+                            &u.stage,
+                            UploadStage::Spooling { .. }
+                                | UploadStage::Streaming {
+                                    awaiting_req_id: Some(_),
+                                    ..
+                                }
+                        )
+                    })
+                {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        progressed
+    }
+
+    pub(crate) fn handle_write_outcome(&mut self, outcome: WriteOutcome) {
+        let op_id = match &outcome {
+            WriteOutcome::Committed { op_id, .. }
+            | WriteOutcome::AckedPendingStream { op_id, .. }
+            | WriteOutcome::Failed { op_id, .. }
+            | WriteOutcome::OutcomeUnknown { op_id, .. } => op_id.clone(),
+        };
+        let action = self.pending_actions.remove(&op_id);
+        match outcome {
+            WriteOutcome::Committed { ack, .. } | WriteOutcome::AckedPendingStream { ack, .. } => {
+                match (action, ack.result) {
+                    (
+                        Some(PendingWriteAction::OpenCreatedThread),
+                        WriteResult::ThreadCreated { lane },
+                    ) => {
+                        self.select_thread(lane);
+                        self.notice = Some("已新建线程".to_owned());
+                    }
+                    (
+                        Some(PendingWriteAction::OpenActionThread),
+                        WriteResult::ActionStarted { lane },
+                    ) => {
+                        self.select_thread(lane);
+                        self.notice = Some("动作已运行，输出已打开".to_owned());
+                    }
+                    (
+                        Some(PendingWriteAction::OpenAddedProject),
+                        WriteResult::ProjectAdded { project },
+                    ) => {
+                        self.open_project(project, ProjectTab::Threads);
+                        self.notice = Some("已添加项目".to_owned());
+                    }
+                    (Some(PendingWriteAction::PatrolProject { project_id }), _) => {
+                        let _ = self.session.load_project_status(project_id);
+                        self.notice = Some("已完成巡检并刷新状态页".to_owned());
+                    }
+                    (Some(PendingWriteAction::SetThreadAgent { agent_id }), _) => {
+                        self.notice = Some(match agent_id {
+                            Some(id) => format!("当前线程已切换 agent 为 {id}"),
+                            None => "当前线程已恢复角色默认 agent".to_owned(),
+                        });
+                    }
+                    (Some(PendingWriteAction::StopRun), _) => {
+                        self.notice = Some("已发送停止指令".to_owned());
+                    }
+                    (Some(PendingWriteAction::ResumeRun), _) => {
+                        self.notice = Some("已继续当前线程".to_owned());
+                    }
+                    (
+                        Some(PendingWriteAction::SaveOutboxEdit {
+                            outbox_id,
+                            base_version,
+                            submitted_text,
+                        }),
+                        _,
+                    ) => {
+                        self.apply_saved_outbox_sync(
+                            outbox_id,
+                            base_version + 1,
+                            submitted_text,
+                            ack.seq,
+                        );
+                    }
+                    (
+                        Some(PendingWriteAction::PreflightOutbox {
+                            outbox_id,
+                            draft_version,
+                            auto_approve_after_preflight,
+                        }),
+                        WriteResult::Preflight(pf),
+                    ) => {
+                        if pf.ok {
+                            if let Some(aid) = auto_approve_after_preflight {
+                                let store_matches =
+                                    self.session.store.outbox.get(&outbox_id).is_some_and(|o| {
+                                        o.draft_version == draft_version
+                                            && o.content_hash == pf.content_hash
+                                    });
+                                if !store_matches {
+                                    self.push_toast(
+                                        "预检返回时草稿版本或哈希锁已变化，已阻断发出，请重新核对",
+                                        ToastTone::Danger,
+                                    );
+                                } else if self.outbox_has_unsaved_edits(&outbox_id)
+                                    || self.outbox_is_stale(&outbox_id)
+                                {
+                                    self.push_toast(
+                                        "预检期间编辑框内容已改动，已取消自动发出",
+                                        ToastTone::Danger,
+                                    );
+                                } else {
+                                    self.decide_approval(
+                                        aid,
+                                        Decision::Approve { text: None },
+                                        Some(draft_version),
+                                    );
+                                }
+                            } else {
+                                self.push_toast("预检通过，可批准发送", ToastTone::Positive);
+                            }
+                        } else if auto_approve_after_preflight.is_some() {
+                            let reasons: Vec<String> = pf
+                                .checks
+                                .iter()
+                                .filter(|c| !c.ok)
+                                .map(|c| c.detail.clone().unwrap_or_else(|| c.name.clone()))
+                                .collect();
+                            let detail = if reasons.is_empty() {
+                                "请查看检查项".to_owned()
+                            } else {
+                                reasons.join("；")
+                            };
+                            self.push_toast(
+                                format!("预检未通过，已阻断发出：{detail}"),
+                                ToastTone::Danger,
+                            );
+                        } else {
+                            self.push_toast("预检未通过，请查看下方检查项", ToastTone::Danger);
+                        }
+                    }
+                    (
+                        Some(PendingWriteAction::AiReviseOutbox {
+                            outbox_id,
+                            base_version,
+                        }),
+                        result,
+                    ) => {
+                        self.outbox_ai_pending.remove(&outbox_id);
+                        let expected_version = match result {
+                            WriteResult::OutboxRevised { draft_version, .. } => draft_version,
+                            _ => base_version + 1,
+                        };
+                        self.apply_ai_revised_outbox_sync(outbox_id, expected_version, ack.seq);
+                    }
+                    (Some(PendingWriteAction::SetProjectGroup { group }), _) => {
+                        let msg = match group {
+                            Some(g) => format!("项目分组已设为「{g}」"),
+                            None => format!("项目已移入「{UNGROUPED_PROJECT_LABEL}」"),
+                        };
+                        self.push_toast(msg, ToastTone::Positive);
+                    }
+                    (Some(PendingWriteAction::RetryOutbox { outbox_id }), _) => {
+                        let status = self.session.store.outbox.get(&outbox_id).map(|o| o.status);
+                        self.notice = Some(match status {
+                            Some(OutboxStatus::Sent) => "已发出".to_owned(),
+                            Some(OutboxStatus::Sending) => "已提交重试，发送中".to_owned(),
+                            Some(OutboxStatus::Failed) => "重试发送失败".to_owned(),
+                            Some(OutboxStatus::Unknown) => {
+                                "结果不明（unknown），请先核实对方是否收到".to_owned()
+                            }
+                            _ => "已提交重试，等待发送".to_owned(),
+                        });
+                    }
+                    (
+                        Some(PendingWriteAction::DecideApproval {
+                            approval_id,
+                            is_send_approve,
+                        }),
+                        _,
+                    ) => {
+                        self.conflict_notice = None;
+                        self.stale_approval_banners.remove(&approval_id);
+                        self.approval_reply_drafts.remove(&approval_id);
+                        self.approval_reject_reasons.remove(&approval_id);
+                        self.push_toast(
+                            if is_send_approve {
+                                "已批准，等待发送"
+                            } else {
+                                "已处理该卡"
+                            },
+                            ToastTone::Positive,
+                        );
+                    }
+                    (
+                        Some(PendingWriteAction::ShowInviteLink),
+                        WriteResult::Invite { link, .. },
+                    ) => {
+                        self.generated_invite_link = Some(link.clone());
+                        self.notice =
+                            Some("已生成一次性配对链接（10 分钟有效，用一次作废）".to_owned());
+                    }
+                    (
+                        Some(PendingWriteAction::ShowInviteLink),
+                        WriteResult::InviteAlreadyIssued { .. },
+                    ) => {
+                        self.notice = Some("该邀请已签发过，请重新生成".to_owned());
+                    }
+                    (Some(PendingWriteAction::RemoveDevice), _) => {
+                        self.notice = Some("已移除并吊销该设备".to_owned());
+                    }
+                    (Some(PendingWriteAction::SendMessage { .. }), _) => {}
+                    _ => {}
+                }
+            }
+            WriteOutcome::Failed { error, .. } => match action {
+                Some(PendingWriteAction::SendMessage {
+                    lane,
+                    text,
+                    attachments,
+                }) => {
+                    self.handle_failed_submission(
+                        &lane,
+                        text,
+                        attachments,
+                        "消息发送失败",
+                        error.message,
+                    );
+                }
+                Some(PendingWriteAction::PatrolProject { .. }) => {
+                    self.notice = Some(format!("巡检失败：{}", error.message));
+                }
+                Some(PendingWriteAction::SaveOutboxEdit { .. }) => {
+                    if error.code == ErrorCode::Conflict
+                        && let Some(EntityView::Outbox(latest)) = error.latest
+                    {
+                        let ob_id = latest.id.clone();
+                        let existing = self.session.store.outbox.get(&ob_id);
+                        if should_apply_conflict_outbox(existing, &latest) {
+                            self.session.store.outbox.insert(ob_id.clone(), latest);
+                        }
+                        let v = self
+                            .session
+                            .store
+                            .outbox
+                            .get(&ob_id)
+                            .map(|o| o.draft_version)
+                            .unwrap_or(0);
+                        self.notice = Some(format!(
+                            "草稿已被外部更新至 v{v}，未覆盖他人改动，请先加载最新版再编辑"
+                        ));
+                    } else {
+                        self.notice = Some(error.message);
+                    }
+                }
+                Some(PendingWriteAction::RetryOutbox { .. }) => {
+                    if error.code == ErrorCode::Conflict
+                        && let Some(EntityView::Outbox(latest)) = error.latest
+                    {
+                        let ob_id = latest.id.clone();
+                        let existing = self.session.store.outbox.get(&ob_id);
+                        if should_apply_conflict_outbox(existing, &latest) {
+                            self.session.store.outbox.insert(ob_id.clone(), latest);
+                        }
+                        let v = self
+                            .session
+                            .store
+                            .outbox
+                            .get(&ob_id)
+                            .map(|o| o.draft_version)
+                            .unwrap_or(0);
+                        self.notice = Some(format!(
+                            "无法重试发送：草稿已变更为 v{v} 或尚未获批，请先查看最新版"
+                        ));
+                    } else {
+                        self.notice = Some(error.message);
+                    }
+                }
+                Some(PendingWriteAction::DecideApproval { .. }) => {
+                    if error.code == ErrorCode::Conflict
+                        && let Some(EntityView::Approval(latest)) = error.latest
+                    {
+                        let aid = latest.id.clone();
+                        let existing = self.session.store.approvals.get(&aid);
+                        if should_apply_conflict_approval(existing, &latest) {
+                            self.session
+                                .store
+                                .approvals
+                                .insert(aid.clone(), latest.clone());
+                        }
+                        let effective = self
+                            .session
+                            .store
+                            .approvals
+                            .get(&aid)
+                            .cloned()
+                            .unwrap_or(latest);
+                        let status = effective.status;
+                        if status != ApprovalStatus::Pending {
+                            // N8: already decided elsewhere — do NOT treat as a draft-version drift.
+                            if self
+                                .conflict_notice
+                                .as_ref()
+                                .is_some_and(|c| c.approval_id == aid)
+                            {
+                                self.conflict_notice = None;
+                            }
+                            self.stale_approval_banners.remove(&aid);
+                            self.session
+                                .write_queue
+                                .clear_failed_or_unknown_for_approval(&aid);
+                            self.viewed_approvals.insert(
+                                aid,
+                                ViewedApprovalSnapshot {
+                                    version: effective.draft_version,
+                                    detail: effective.detail,
+                                },
+                            );
+                            self.notice = Some(format!(
+                                "该审批卡已在别处处理（当前状态：{}），无需重复操作",
+                                format_approval_status(status)
+                            ));
+                        } else {
+                            self.conflict_notice = Some(ConflictNotice {
+                                approval_id: aid,
+                                server_version: effective.draft_version,
+                                server_text: effective.detail,
+                            });
+                            self.notice = Some("草稿已被外部更新，请先确认最新版后再批".to_owned());
+                        }
+                    } else {
+                        self.notice = Some(error.message);
+                    }
+                }
+                Some(PendingWriteAction::PreflightOutbox { .. }) => {
+                    if error.code == ErrorCode::Conflict
+                        && let Some(EntityView::Outbox(latest)) = error.latest
+                    {
+                        let ob_id = latest.id.clone();
+                        let existing = self.session.store.outbox.get(&ob_id);
+                        if should_apply_conflict_outbox(existing, &latest) {
+                            self.session.store.outbox.insert(ob_id.clone(), latest);
+                        }
+                        let v = self
+                            .session
+                            .store
+                            .outbox
+                            .get(&ob_id)
+                            .map(|o| o.draft_version)
+                            .unwrap_or(0);
+                        self.push_toast(
+                            format!("预检失败：草稿已被外部更新至 v{v}，请先加载最新版"),
+                            ToastTone::Danger,
+                        );
+                    } else {
+                        self.push_toast(format!("预检失败：{}", error.message), ToastTone::Danger);
+                    }
+                }
+                Some(PendingWriteAction::AiReviseOutbox { outbox_id, .. }) => {
+                    self.outbox_ai_pending.remove(&outbox_id);
+                    if error.code == ErrorCode::Conflict
+                        && let Some(EntityView::Outbox(latest)) = error.latest
+                    {
+                        let ob_id = latest.id.clone();
+                        let existing = self.session.store.outbox.get(&ob_id);
+                        if should_apply_conflict_outbox(existing, &latest) {
+                            self.session.store.outbox.insert(ob_id.clone(), latest);
+                        }
+                        let v = self
+                            .session
+                            .store
+                            .outbox
+                            .get(&ob_id)
+                            .map(|o| o.draft_version)
+                            .unwrap_or(0);
+                        self.push_toast(
+                            format!("AI 改稿冲突：草稿已被外部更新至 v{v}，请先加载最新版"),
+                            ToastTone::Danger,
+                        );
+                    } else {
+                        self.push_toast(
+                            format!("AI 改稿失败：{}", error.message),
+                            ToastTone::Danger,
+                        );
+                    }
+                }
+                Some(PendingWriteAction::SetProjectGroup { .. }) => {
+                    self.push_toast(
+                        format!("设置项目分组失败：{}", error.message),
+                        ToastTone::Danger,
+                    );
+                }
+                Some(PendingWriteAction::RemoveDevice) => {
+                    self.notice = Some(format!("移除设备失败：{}", error.message));
+                }
+                _ => {
+                    self.notice = Some(error.message);
+                }
+            },
+            WriteOutcome::OutcomeUnknown { message, .. } => {
+                if let Some(PendingWriteAction::AiReviseOutbox { outbox_id, .. }) = action {
+                    self.outbox_ai_pending.remove(&outbox_id);
+                }
+                self.push_toast(message, ToastTone::Danger);
+            }
+        }
+    }
+
+    /// Reconciles an acknowledged `OutboxEdit` reply against `self.session.store` (N1 + N4):
+    /// - Syncs editor buffer & viewed approval snapshot ONLY when `store.draft_version == expected`
+    ///   AND `store.text == submitted_text`.
+    /// - When `store.draft_version < expected` (reply arrived before Durable in split mode),
+    ///   preserves the editor buffer and defers reconciliation until Durable catches up.
+    /// - When `store` already holds someone else's newer draft (e.g. v3), leaves the buffer intact
+    ///   so the stale-version banner triggers instead of adopting another user's draft.
+    pub(crate) fn apply_saved_outbox_sync(
+        &mut self,
+        outbox_id: OutboxId,
+        expected_version: u32,
+        submitted_text: String,
+        ack_seq: Seq,
+    ) {
+        let Some(ob) = self.session.store.outbox.get(&outbox_id).cloned() else {
+            return;
+        };
+        if ob.draft_version == expected_version && ob.text == submitted_text {
+            self.pending_save_syncs.remove(&outbox_id);
+            let next_text = self
+                .outbox_drafts
+                .get(&outbox_id)
+                .map(|b| b.text.clone())
+                .filter(|cur| cur != &submitted_text)
+                .unwrap_or_else(|| submitted_text.clone());
+            self.outbox_drafts.insert(
+                outbox_id,
+                OutboxDraftBuffer {
+                    base_version: expected_version,
+                    base_text: submitted_text.clone(),
+                    text: next_text,
+                },
+            );
+            if let Some(aid) = ob.approval_id
+                && let Some(appr) = self.session.store.approvals.get(&aid)
+                && appr.draft_version == expected_version
+                && appr.detail == submitted_text
+            {
+                self.viewed_approvals.insert(
+                    aid,
+                    ViewedApprovalSnapshot {
+                        version: appr.draft_version,
+                        detail: appr.detail.clone(),
+                    },
+                );
+            }
+            self.notice = Some("已保存改稿并重算哈希，请重新预检".to_owned());
+        } else if ob.draft_version < expected_version {
+            // N4: reply arrived ahead of Durable — keep editor buffer intact until Durable arrives!
+            self.pending_save_syncs.insert(
+                outbox_id,
+                PendingSaveSync {
+                    expected_version,
+                    submitted_text,
+                    ack_seq,
+                },
+            );
+            self.notice = Some("已保存改稿，等待状态同步…".to_owned());
+        } else {
+            // N1: someone else updated the draft (e.g. v3) — never adopt their draft as ours!
+            self.pending_save_syncs.remove(&outbox_id);
+            self.notice = Some(format!(
+                "草稿已被外部更新至 v{}，已保留你的编辑内容，请先查看最新版",
+                ob.draft_version
+            ));
+        }
+    }
+}

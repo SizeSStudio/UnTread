@@ -1,0 +1,868 @@
+//! UI-independent desktop workbench controller backed by [`ClientSession`] and `/api/v1` types
+//! (`docs/tech/12-rust-migration.md` §5.1).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Read as _;
+use std::path::{Component as PathComponent, Path, PathBuf};
+use std::sync::mpsc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use ut_protocol::api::project::{ActionNodeKeyword, ActionNodeSel};
+use ut_protocol::api::types::{
+    ActionId, AgentId, AgentSlot, AgentSpec, ApprovalId, BlobRef, ClientOpId, DeviceId, DeviceRole,
+    HandshakeRefusal, HubId, ItemId, LaneId, OutboxId, ProjectId, RefusalReason, Seq, TsMs,
+};
+use ut_protocol::api::views::{
+    ApprovalKind, ApprovalStatus, ApprovalView, ChannelKind, ComponentState, EntityView, Identity,
+    OutboxStatus, OutboxView, PatrolStatus, ProjectView, ReviewStatus, ReviewVerdict, SeatPhase,
+    SeatView, SeatWait, ThreadStatus, ThreadView, WaitingKind, WaitingView,
+};
+use ut_protocol::api::{Command, Decision, ErrorCode, HubFrame, WriteResult};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::blob_spool::{
+    ChunkReader, DEFAULT_MAX_ATTACHMENT_BYTES, SpoolWriter, SpooledBlob, UploadWakeup,
+};
+use crate::connection::ConnectionState;
+use crate::diff_parser::{ParsedFileDiff, parse_diff_payload};
+use crate::fake_hub::{
+    DEMO_DEVICE_SEED, DEMO_HUB_ID, FakeHub, compute_outbox_hash, outbox_meta_contains_internal_id,
+    text_contains_internal_id,
+};
+use crate::hub_link::DesktopTransport;
+use crate::keystore::{DeviceKeyStore, DeviceKeypair, KeystoreError};
+use crate::pairing::{PairingError, execute_pairing, parse_invite_link, unpair_hub};
+use crate::platform::{self, KeystoreBackend};
+use crate::session::{BlobPutOutcome, ClientSession, FakeHubTransport, default_desktop_version};
+use crate::store::{HubCacheStore, PendingActionKind, PendingActionSnapshot};
+use crate::workbench::{AttachmentMeta, ComposerState, DEMO_STREAM_CHUNKS, DiffViewMode};
+use crate::write_queue::{QueuedWriteStatus, WriteOutcome};
+
+/// Default TTL (10 minutes) for an approval clicked while offline before it expires without auto-send.
+pub const DEFAULT_OFFLINE_APPROVAL_TTL_MS: i64 = 10 * 60 * 1_000;
+
+/// Maximum number of 64 KiB `BlobPut` chunks transmitted within a single [`DesktopAppState::poll_events`]
+/// call so large uploads never monopolize a single UI event loop tick (Round 4 #1 / N7).
+pub const MAX_UPLOAD_CHUNKS_PER_POLL: usize = 4;
+
+/// Maximum local HTML artifact size (2 MiB) loaded directly into the right-hand `活页` WebView (D26).
+pub const MAX_HTML_PREVIEW_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Group label assigned to projects without an explicit `project.group`.
+pub const UNGROUPED_PROJECT_LABEL: &str = "未分组";
+
+/// A failed message (upload or send failure) preserved as a standalone unsent item in its owning
+/// thread when the user has already switched threads or started typing a new message (Round 4 #3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedUnsentMessage {
+    pub id: u64,
+    pub lane: LaneId,
+    pub text: String,
+    pub attachments: Vec<AttachmentMeta>,
+    pub error: String,
+}
+
+/// Second fictitious 32-char lowercase hex hub_id pre-registered in demo mode for hub-switch pairing tests.
+pub const DEMO_SECOND_HUB_ID: &str = "11111111111111111111111111111111";
+
+/// Loopback endpoint URL for the second fictitious demo hub.
+pub const DEMO_SECOND_HUB_URL: &str = "ws://127.0.0.1:7841/v1/api";
+
+/// Four project workbench tabs defined in 12 §5.1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectTab {
+    #[default]
+    Threads,
+    Status,
+    Outbox,
+    Actions,
+}
+
+impl ProjectTab {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Threads => "线程",
+            Self::Status => "状态",
+            Self::Outbox => "发件箱",
+            Self::Actions => "动作",
+        }
+    }
+
+    pub const fn test_id(self) -> &'static str {
+        match self {
+            Self::Threads => "tab-threads",
+            Self::Status => "tab-status",
+            Self::Outbox => "tab-outbox",
+            Self::Actions => "tab-actions",
+        }
+    }
+}
+
+/// Top-level route active in the desktop main pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopRoute {
+    /// Pure decision & cross-project overview board without a bottom chat composer (D26).
+    Today,
+    /// Global main conversation (`console:main`).
+    MainChat,
+    /// Project workbench with its 4 operational tabs.
+    Project {
+        project_id: ProjectId,
+        tab: ProjectTab,
+    },
+    /// Global waiting queue (`等你 N`).
+    Waiting,
+    /// Global seat & node status overview.
+    Seat,
+    /// Pairing, identity keystore, connected devices, and G5 connection status.
+    Pairing,
+}
+
+/// Width preset for the on-demand right-hand `活页` (Inspector) pane (D26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InspectorWidth {
+    #[default]
+    Half,
+    TwoThirds,
+}
+
+/// Active thread artifact tab rendered inside the right-hand `活页` (Inspector) (D26).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ThreadArtifactTab {
+    HtmlPreview {
+        path: String,
+        html: Option<String>,
+        error: Option<String>,
+    },
+    Diff,
+    Progress,
+}
+
+/// On-demand right-hand contextual `活页` (Inspector) target (D26).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectorState {
+    Outbox(OutboxId),
+    Approval(ApprovalId),
+    ThreadArtifact(ThreadArtifactTab),
+}
+
+/// Filter/grouping tab on the `今日` cross-project overview board (D26).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TodayBoardTab {
+    #[default]
+    Attention,
+    All,
+    Grouped,
+}
+
+impl TodayBoardTab {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Attention => "需关注",
+            Self::All => "全部项目",
+            Self::Grouped => "按分组",
+        }
+    }
+
+    pub const fn test_id(self) -> &'static str {
+        match self {
+            Self::Attention => "today-tab-attention",
+            Self::All => "today-tab-all",
+            Self::Grouped => "today-tab-grouped",
+        }
+    }
+}
+
+/// Semantic tone for single-slot in-place toast notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ToastTone {
+    #[default]
+    Neutral,
+    Positive,
+    Pending,
+    Danger,
+}
+
+/// Single-slot in-place toast notice surfaced in the workbench chrome.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToastNotice {
+    pub id: u64,
+    pub text: String,
+    pub tone: ToastTone,
+}
+
+/// Navigation target returned by `⌘K` command palette search.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteTarget {
+    Today,
+    MainChat,
+    Seat,
+    Project(ProjectId),
+    Thread(LaneId),
+    WaitingItem(String),
+}
+
+/// One searchable entry returned by [`DesktopAppState::command_palette_results`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteItem {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub category: &'static str,
+    pub target: PaletteTarget,
+}
+
+/// Filter buckets for the global `等你 N` queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaitingFilter {
+    #[default]
+    All,
+    ApprovalsAndOutbox,
+    AsksAndGlances,
+    ReviewsAndDeliveries,
+    SeatAndTasks,
+}
+
+impl WaitingFilter {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::ApprovalsAndOutbox => "审批与外发",
+            Self::AsksAndGlances => "询问与看一眼",
+            Self::ReviewsAndDeliveries => "复核与版本",
+            Self::SeatAndTasks => "席位与任务",
+        }
+    }
+
+    pub const fn test_id(self) -> &'static str {
+        match self {
+            Self::All => "waiting-filter-all",
+            Self::ApprovalsAndOutbox => "waiting-filter-approvals",
+            Self::AsksAndGlances => "waiting-filter-asks",
+            Self::ReviewsAndDeliveries => "waiting-filter-reviews",
+            Self::SeatAndTasks => "waiting-filter-seat",
+        }
+    }
+}
+
+/// Optimistic-lock conflict record surfaced when approving/editing a stale `draft_version`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConflictNotice {
+    pub approval_id: ApprovalId,
+    pub server_version: u32,
+    pub server_text: String,
+}
+
+/// Local outbox draft editor buffer pinned to the exact server `draft_version` the user viewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxDraftBuffer {
+    /// Exact server `draft_version` that this buffer was loaded from.
+    pub base_version: u32,
+    /// Server text at `base_version`.
+    pub base_text: String,
+    /// Current text displayed in the editor box.
+    pub text: String,
+}
+
+/// Exact `(draft_version, detail)` snapshot rendered on an approval card in `等你 N`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewedApprovalSnapshot {
+    pub version: u32,
+    pub detail: String,
+}
+
+/// Follow-up UI transition triggered asynchronously when a write command's reply arrives.
+#[derive(Debug, Clone)]
+enum PendingWriteAction {
+    OpenCreatedThread,
+    OpenActionThread,
+    OpenAddedProject,
+    PatrolProject {
+        project_id: ProjectId,
+    },
+    SendMessage {
+        lane: LaneId,
+        text: String,
+        attachments: Vec<AttachmentMeta>,
+    },
+    SetThreadAgent {
+        agent_id: Option<String>,
+    },
+    StopRun,
+    ResumeRun,
+    SaveOutboxEdit {
+        outbox_id: OutboxId,
+        base_version: u32,
+        submitted_text: String,
+    },
+    PreflightOutbox {
+        outbox_id: OutboxId,
+        draft_version: u32,
+        auto_approve_after_preflight: Option<ApprovalId>,
+    },
+    AiReviseOutbox {
+        outbox_id: OutboxId,
+        base_version: u32,
+    },
+    SetProjectGroup {
+        group: Option<String>,
+    },
+    RetryOutbox {
+        outbox_id: OutboxId,
+    },
+    DecideApproval {
+        approval_id: ApprovalId,
+        is_send_approve: bool,
+    },
+    ShowInviteLink,
+    RemoveDevice,
+}
+
+/// Tracks an acknowledged `OutboxEdit` whose `Durable` event has not arrived yet (N4 split batch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingSaveSync {
+    expected_version: u32,
+    submitted_text: String,
+    ack_seq: Seq,
+}
+
+/// Tracks an acknowledged `OutboxAiRevise` whose `Durable` event has not arrived yet (split batch).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingAiReviseSync {
+    expected_version: u32,
+    ack_seq: Seq,
+}
+
+enum AttachmentSource {
+    File(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+enum UploadStage {
+    Spooling {
+        rx: mpsc::Receiver<Result<Vec<SpooledBlob>, String>>,
+        wakeup: UploadWakeup,
+    },
+    Streaming {
+        blobs: Vec<SpooledBlob>,
+        current_idx: usize,
+        reader: Option<ChunkReader>,
+        awaiting_req_id: Option<u64>,
+        completed_refs: Vec<BlobRef>,
+    },
+}
+
+struct PendingMessageUpload {
+    lane: LaneId,
+    text: String,
+    attachments: Vec<AttachmentMeta>,
+    skipped_empty: usize,
+    stage: UploadStage,
+}
+
+/// Complete desktop application state (pure Rust, zero nsh dependency).
+pub struct DesktopAppState {
+    pub session: ClientSession<DesktopTransport>,
+    /// True when connected to the built-in in-memory `FakeHub` demo instead of a live hub.
+    pub is_demo_mode: bool,
+    /// When `true`, exposes debug/demo simulation controls (hidden from normal UI by default).
+    pub show_demo_controls: bool,
+    /// Device id of this local machine's paired node (used when adding local directories via `rfd`).
+    pub local_node_id: Option<DeviceId>,
+    /// Configurable per-attachment upload size limit in bytes (default: 16 MiB).
+    pub max_attachment_bytes: u64,
+    /// Configurable TTL (ms) for approval decisions before they expire unsent / unknown.
+    pub offline_approval_ttl_ms: i64,
+    /// Optional G5 `hub_id`-isolated filesystem cache shared across hub switches & unpair.
+    pub cache_store: Option<HubCacheStore>,
+    /// Registered demo hub endpoints keyed by URL so pairing opens a dedicated connection to the
+    /// invite's own endpoint instead of reusing the current session's transport.
+    pub hub_endpoints: BTreeMap<String, FakeHub>,
+    pub route: DesktopRoute,
+    pub active_lane: LaneId,
+    /// Open concurrent threads pinned in the multi-thread tab strip (12 §5.1).
+    pub open_threads: Vec<LaneId>,
+    /// Drives the session over a live link (drops, refusals, redials); `None` in demo mode.
+    pub reconnector: Option<crate::hub_link::Reconnector>,
+    /// Runs the live link's I/O (`None` in the pure demo and in tests that don't need it).
+    runtime: Option<std::sync::Arc<LiveRuntime>>,
+    /// Where the paired hub is remembered (#378); `None` = nothing is saved.
+    profile_store: Option<crate::profile_store::PairedProfileStore>,
+    /// The OS keychain for live hubs (#356); the demo keeps its in-memory store in `key_store`.
+    live_keys: Option<DeviceKeyStore>,
+    /// Error captured if opening the native/injected keychain failed at startup (never swallowed).
+    live_keys_error: Option<String>,
+    /// Hub id of a saved/colliding live hub whose startup failed or key already exists in `live_keys`,
+    /// remembered so `unpair_current_hub` can clear `paired-hub.json` + leftover keychain entry.
+    stale_saved_hub_id: Option<HubId>,
+    /// Pairing over the live link, in flight.
+    pairing: Option<crate::hub_link::PairingTask>,
+    /// Hub id targeted by the in-flight live pairing task (used to unblock `KeyAlreadyExists`).
+    pairing_target_hub_id: Option<HubId>,
+    /// Whether the right-side Diff inspector is currently open on the thread screen.
+    pub show_diff: bool,
+    /// Currently selected file path inside the Diff inspector.
+    pub selected_diff_file: Option<String>,
+    /// Whether the collapsible Progress record (`Query::Progress`) is open.
+    pub show_progress: bool,
+    /// Tool call items expanded to show full input/locations/diff action.
+    pub expanded_tools: HashSet<ItemId>,
+    /// Last HTML artifact handed off to the OS browser (never embedded in app).
+    pub last_opened_html: Option<String>,
+    pub diff_mode: DiffViewMode,
+    pub composer: ComposerState,
+    /// Active filter bucket in the `等你 N` view.
+    pub waiting_filter: WaitingFilter,
+    /// Currently selected `WaitingView.id` in the `等你 N` view.
+    pub selected_waiting_id: Option<String>,
+    /// Inline free-text reply drafts for `Ask` cards (keyed by `ApprovalId`).
+    pub approval_reply_drafts: BTreeMap<ApprovalId, String>,
+    /// Optional user-typed rejection reasons for `Send`/`Plan` cards (never hardcoded).
+    pub approval_reject_reasons: BTreeMap<ApprovalId, String>,
+    /// Exact rendered version & detail last viewed by the user on each approval card.
+    pub viewed_approvals: BTreeMap<ApprovalId, ViewedApprovalSnapshot>,
+    /// Exact version & detail pinned in the non-conflict stale banner when it first appeared
+    /// (Round 3 #8: prevents stale banner confirmation from silently acknowledging a newer v3).
+    pub stale_approval_banners: BTreeMap<ApprovalId, ViewedApprovalSnapshot>,
+    /// Inline draft editor buffers for `OutboxView` items pinned to their viewed `base_version`.
+    pub outbox_drafts: BTreeMap<OutboxId, OutboxDraftBuffer>,
+    /// Active optimistic-lock conflict waiting for explicit user acknowledgement.
+    pub conflict_notice: Option<ConflictNotice>,
+    /// Keychain store holding per-hub Ed25519 private keys (mock in tests/demo, native OS on desktop).
+    pub key_store: DeviceKeyStore,
+    /// Pairing link input buffer on the Pairing screen.
+    /// Holds the link's `#secret`: wiped on every change, clear and drop.
+    pub pairing_link_input: Zeroizing<String>,
+    /// Self-declared device name submitted during pairing.
+    pub pairing_device_name: String,
+    /// One-time invite link returned by `Command::PairInvite` (shown once, never persisted).
+    /// The one-time link (secret fragment included): zeroized when dropped.
+    pub generated_invite_link: Option<ut_protocol::api::types::SecretToken>,
+    /// Action waiting for explicit user confirmation (`action.confirm == true`).
+    pub confirming_action: Option<(ProjectId, ActionId)>,
+    /// Short factual feedback notice shown at top of workspace.
+    pub notice: Option<String>,
+    /// On-demand right-hand `活页` (Inspector) state (D26, pure in-memory).
+    pub inspector: Option<InspectorState>,
+    /// Current width preset for the right-hand `活页` (Inspector).
+    pub inspector_width: InspectorWidth,
+    /// Dark monochrome graphite theme flag (pure in-memory, not persisted to `cache.json`).
+    pub theme_dark: bool,
+    /// Left sidebar keyword filter matching project name, group name, or thread title.
+    pub sidebar_filter: String,
+    /// When true, left sidebar retains only projects with active threads or pending items.
+    pub sidebar_active_only: bool,
+    /// Sidebar group headers currently collapsed.
+    pub collapsed_groups: BTreeSet<String>,
+    /// Projects independently expanded in the left sidebar tree.
+    pub expanded_projects: BTreeSet<ProjectId>,
+    /// Projects whose thread list is expanded beyond the default 4-thread fold threshold.
+    pub show_all_threads: BTreeSet<ProjectId>,
+    /// Whether the sidebar top running/review quick-jump popover is open.
+    pub running_popover_open: bool,
+    /// Active tab on the `今日` cross-project overview board.
+    pub today_board_tab: TodayBoardTab,
+    /// Whether the `⌘K` global command palette is open.
+    pub command_palette_open: bool,
+    /// Current search query inside the `⌘K` global command palette.
+    pub command_palette_query: String,
+    /// Single-slot in-place toast notice.
+    pub toast: Option<ToastNotice>,
+    /// Per-outbox inline AI revision instruction input buffers.
+    pub outbox_ai_instructions: BTreeMap<OutboxId, String>,
+    /// Outbox IDs currently awaiting an in-flight `OutboxAiRevise` write.
+    pub outbox_ai_pending: BTreeSet<OutboxId>,
+    /// Per-lane draft attachments preserved in memory across thread switches (never in `cache.json`).
+    draft_attachments: BTreeMap<LaneId, Vec<AttachmentMeta>>,
+    /// Standalone failed unsent entries per lane (never mixed into a newer draft or another lane).
+    failed_unsent_by_lane: BTreeMap<LaneId, Vec<FailedUnsentMessage>>,
+    next_unsent_id: u64,
+    next_toast_id: u64,
+    pending_actions: HashMap<ClientOpId, PendingWriteAction>,
+    pending_save_syncs: BTreeMap<OutboxId, PendingSaveSync>,
+    pending_ai_revise_syncs: BTreeMap<OutboxId, PendingAiReviseSync>,
+    active_uploads: Vec<PendingMessageUpload>,
+}
+
+/// Live pairing over the network: invite exchange plus the hub's answer.
+const LIVE_PAIRING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The tokio runtime behind the live link. Shut down in the background on drop, so dropping the
+/// app state never blocks (or panics inside another runtime, as in async tests).
+pub struct LiveRuntime(Option<tokio::runtime::Runtime>);
+
+impl LiveRuntime {
+    fn new() -> Option<Self> {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("ut-hub-link")
+            .enable_all()
+            .build()
+            .ok()
+            .map(|rt| Self(Some(rt)))
+    }
+
+    fn handle(&self) -> tokio::runtime::Handle {
+        self.0
+            .as_ref()
+            .map(|rt| rt.handle().clone())
+            .expect("runtime present until drop")
+    }
+}
+
+impl Drop for LiveRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+mod approvals;
+mod outbox;
+mod persistence;
+mod waiting;
+mod workbench;
+
+fn now_ms() -> TsMs {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn normalized_group_label(group: Option<&str>) -> &str {
+    group
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(UNGROUPED_PROJECT_LABEL)
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn summary_has_blocker_hint(summary: &str) -> bool {
+    let sanitized = summary
+        .replace("无卡点", "")
+        .replace("没有卡点", "")
+        .replace("暂无卡点", "")
+        .replace("0 个卡点", "")
+        .replace("0个卡点", "")
+        .replace("无阻塞", "")
+        .replace("没有阻塞", "")
+        .replace("暂无阻塞", "")
+        .replace("0 个阻塞", "")
+        .replace("0个阻塞", "");
+    let lower = sanitized.to_lowercase();
+    [
+        "卡点",
+        "阻塞",
+        "失败",
+        "报错",
+        "告警",
+        "异常",
+        "待拍板",
+        "blocker",
+        "failed",
+        "error",
+    ]
+    .iter()
+    .any(|kw| lower.contains(kw))
+}
+
+fn has_html_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+/// Safely loads a standalone local `.html` / `.htm` file for in-app right-hand `活页` WebView
+/// rendering (D26):
+/// - Rejects URL schemes, UNC/device paths, relative paths, control chars, and `..` traversal.
+/// - Requires `.html` / `.htm` extension on BOTH the raw path and canonicalized target (blocks
+///   symlinks pointing at sensitive config/key/db files).
+/// - Requires a regular file (`is_file()`) and caps reads at [`MAX_HTML_PREVIEW_BYTES`] (2 MiB).
+/// - Returns raw UTF-8 HTML verbatim with zero JS bridge injection.
+fn read_local_html_preview(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.chars().any(char::is_control) {
+        return Err("HTML 路径非法（不能为空、以 `-` 开头或包含控制字符）".to_owned());
+    }
+    if platform::has_url_scheme(trimmed) || platform::is_rejected_unc_path(trimmed) {
+        return Err("仅允许预览本地常规 HTML 文件，不支持 URL 或网络共享路径".to_owned());
+    }
+    let raw_path = Path::new(trimmed);
+    if !raw_path.is_absolute() {
+        return Err(format!("本地 HTML 产物路径必须是绝对路径：{trimmed}"));
+    }
+    if raw_path
+        .components()
+        .any(|c| matches!(c, PathComponent::ParentDir))
+    {
+        return Err("路径包含越界父目录段（..），已拒绝读取".to_owned());
+    }
+    if !has_html_extension(raw_path) {
+        return Err("仅允许预览 .html / .htm 常规文件，已拒绝读取非 HTML 或敏感文件".to_owned());
+    }
+    let sym_meta = std::fs::symlink_metadata(raw_path).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            format!("本地 HTML 文件不存在：{trimmed}")
+        } else {
+            format!("无法访问本地 HTML 文件：{err}")
+        }
+    })?;
+    if sym_meta.is_dir() {
+        return Err("目标路径是目录而非常规 HTML 文件，已拒绝读取".to_owned());
+    }
+
+    let canonical = std::fs::canonicalize(raw_path)
+        .map_err(|err| format!("无法解析本地 HTML 文件真实路径：{err}"))?;
+    let canonical_str = canonical.to_string_lossy();
+    if platform::is_rejected_unc_path(&canonical_str) {
+        return Err("解析后的目标位于网络共享路径，已拒绝读取".to_owned());
+    }
+    if !has_html_extension(&canonical) {
+        return Err("符号链接指向非 .html / .htm 文件，已拒绝读取敏感文件".to_owned());
+    }
+
+    let file =
+        std::fs::File::open(&canonical).map_err(|err| format!("无法打开 HTML 文件：{err}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| format!("无法读取 HTML 文件元数据：{err}"))?;
+    if meta.is_dir() {
+        return Err("目标路径是目录而非常规 HTML 文件，已拒绝读取".to_owned());
+    }
+    if !meta.is_file() {
+        return Err("目标路径不是常规文件，已拒绝读取".to_owned());
+    }
+    if meta.len() > MAX_HTML_PREVIEW_BYTES {
+        return Err(format!(
+            "HTML 文件大小 {} 字节超过 2 MiB 预览上限，请改用系统浏览器打开",
+            meta.len()
+        ));
+    }
+
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(MAX_HTML_PREVIEW_BYTES as usize));
+    file.take(MAX_HTML_PREVIEW_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| format!("读取 HTML 文件失败：{err}"))?;
+    if (buf.len() as u64) > MAX_HTML_PREVIEW_BYTES {
+        return Err("HTML 文件超过 2 MiB 预览上限，请改用系统浏览器打开".to_owned());
+    }
+    String::from_utf8(buf).map_err(|_| "HTML 文件不是有效的 UTF-8 编码，无法在活页预览".to_owned())
+}
+
+// ---------------------------------------------------------------- Plain factual display formatters
+
+const fn outbox_is_final(status: OutboxStatus) -> bool {
+    matches!(
+        status,
+        OutboxStatus::Sent | OutboxStatus::Rejected | OutboxStatus::Invalidated
+    )
+}
+
+const fn outbox_status_rank(status: OutboxStatus) -> u8 {
+    match status {
+        OutboxStatus::QueuedUnsent => 0,
+        OutboxStatus::Approved => 1,
+        OutboxStatus::Sending => 2,
+        OutboxStatus::Failed
+        | OutboxStatus::AwaitingAuth
+        | OutboxStatus::Expired
+        | OutboxStatus::Unknown => 3,
+        OutboxStatus::Sent | OutboxStatus::Rejected | OutboxStatus::Invalidated => 4,
+    }
+}
+
+/// Returns `true` iff a `Conflict` reply's `latest` outbox view is strictly newer than `existing`
+/// by `draft_version`, or on the same `draft_version` advances lifecycle progression without ever
+/// regressing a terminal or later-attempt state (Round 4 #7).
+fn should_apply_conflict_outbox(existing: Option<&OutboxView>, latest: &OutboxView) -> bool {
+    let Some(cur) = existing else {
+        return true;
+    };
+    if latest.draft_version != cur.draft_version {
+        return latest.draft_version > cur.draft_version;
+    }
+    if outbox_is_final(cur.status) {
+        return false;
+    }
+    if outbox_is_final(latest.status) {
+        return true;
+    }
+    (latest.attempts, outbox_status_rank(latest.status))
+        > (cur.attempts, outbox_status_rank(cur.status))
+}
+
+const fn approval_status_rank(status: ApprovalStatus) -> u8 {
+    match status {
+        ApprovalStatus::Pending => 0,
+        ApprovalStatus::Approved
+        | ApprovalStatus::Rejected
+        | ApprovalStatus::Expired
+        | ApprovalStatus::Superseded
+        | ApprovalStatus::Invalidated
+        | ApprovalStatus::Voided => 1,
+    }
+}
+
+/// Returns `true` iff a `Conflict` reply's `latest` approval view is strictly newer than `existing`
+/// by `draft_version`, or on the same `draft_version` advances from `Pending` to a decided state
+/// (never regressing a decided approval back to `Pending`, Round 4 #7).
+fn should_apply_conflict_approval(existing: Option<&ApprovalView>, latest: &ApprovalView) -> bool {
+    let Some(cur) = existing else {
+        return true;
+    };
+    if latest.draft_version != cur.draft_version {
+        return latest.draft_version > cur.draft_version;
+    }
+    approval_status_rank(latest.status) > approval_status_rank(cur.status)
+}
+
+/// Short factual summary of the main agent seat for the persistent header/sidebar badge.
+pub fn format_seat_badge(seat: Option<&SeatView>) -> String {
+    let Some(s) = seat else {
+        return "席位未知".to_owned();
+    };
+    let host = s.holder_name.as_deref().unwrap_or("无节点");
+    let slot = match s.slot {
+        AgentSlot::Primary => "主",
+        AgentSlot::Fallback => "兜底",
+    };
+    match s.phase {
+        SeatPhase::Active => format!("{host} · {slot} {}", s.agent.agent),
+        SeatPhase::Draining => format!("{host} · 切换中"),
+        SeatPhase::Blocked => format!("{host} · 受阻"),
+        SeatPhase::Vacant => "无在线节点".to_owned(),
+    }
+}
+
+pub fn format_patrol_status(status: PatrolStatus) -> &'static str {
+    match status {
+        PatrolStatus::Never => "未巡检",
+        PatrolStatus::Running => "巡检中",
+        PatrolStatus::Ok => "正常",
+        PatrolStatus::Failed => "失败",
+    }
+}
+
+pub fn format_thread_status(status: ThreadStatus) -> &'static str {
+    match status {
+        ThreadStatus::Idle => "空闲",
+        ThreadStatus::Queued => "排队",
+        ThreadStatus::Running => "运行中",
+        ThreadStatus::Waiting => "等你",
+        ThreadStatus::Interrupted => "已中断",
+        ThreadStatus::Archived => "已归档",
+    }
+}
+
+pub fn format_action_node(sel: &ActionNodeSel) -> String {
+    match sel {
+        ActionNodeSel::Keyword(ActionNodeKeyword::Seat) => "跟随席位".to_owned(),
+        ActionNodeSel::Keyword(ActionNodeKeyword::Any) => "任一在线节点".to_owned(),
+        ActionNodeSel::Named(n) => format!("节点 {}", n.node),
+    }
+}
+
+pub fn format_channel(ch: ChannelKind) -> &'static str {
+    match ch {
+        ChannelKind::FeishuChat => "飞书群",
+        ChannelKind::FeishuDm => "飞书私聊",
+        ChannelKind::Email => "邮件",
+        ChannelKind::GithubComment => "GitHub 评论",
+        ChannelKind::GitlabComment => "GitLab 评论",
+    }
+}
+
+pub fn format_identity(id: Identity) -> &'static str {
+    match id {
+        Identity::Owner => "以我名义",
+        Identity::Bot => "机器人名义",
+    }
+}
+
+pub fn format_outbox_status(status: OutboxStatus) -> &'static str {
+    match status {
+        OutboxStatus::QueuedUnsent => "待确认",
+        OutboxStatus::Approved => "已批待发",
+        OutboxStatus::Rejected => "已拒绝",
+        OutboxStatus::Sending => "发送中",
+        OutboxStatus::Sent => "已发出",
+        OutboxStatus::Failed => "发送失败",
+        OutboxStatus::AwaitingAuth => "等待授权",
+        OutboxStatus::Expired => "已过期",
+        OutboxStatus::Unknown => "结果不明（可能已发出）",
+        OutboxStatus::Invalidated => "已失效",
+    }
+}
+
+pub fn format_waiting_kind(kind: WaitingKind) -> &'static str {
+    match kind {
+        WaitingKind::Approval => "审批",
+        WaitingKind::Glance => "看一眼",
+        WaitingKind::Ask => "问我",
+        WaitingKind::OutboxConfirm => "外发确认",
+        WaitingKind::AwaitingAuth => "等待授权",
+        WaitingKind::ReviewVerdict => "复核结论",
+        WaitingKind::NotInstalled => "还没装上",
+        WaitingKind::NeedsYou => "等你介入",
+        WaitingKind::SeatAlert => "席位告警",
+    }
+}
+
+pub fn format_seat_phase(phase: SeatPhase) -> &'static str {
+    match phase {
+        SeatPhase::Vacant => "空置",
+        SeatPhase::Active => "运行中",
+        SeatPhase::Draining => "切换中",
+        SeatPhase::Blocked => "受阻（只读）",
+    }
+}
+
+pub fn format_seat_wait(wait: SeatWait) -> &'static str {
+    match wait {
+        SeatWait::PreferredNode => "等 Mac",
+        SeatWait::PrimaryAgent => "等 agy",
+    }
+}
+
+pub fn format_component_state(state: ComponentState) -> &'static str {
+    match state {
+        ComponentState::Ok => "正常",
+        ComponentState::Degraded => "降级",
+        ComponentState::Down => "不可用",
+        ComponentState::Unknown => "未知",
+    }
+}
+
+pub fn format_review_verdict(verdict: Option<ReviewVerdict>) -> &'static str {
+    match verdict {
+        Some(ReviewVerdict::Ok) => "无问题",
+        Some(ReviewVerdict::Issues) => "发现问题",
+        None => "进行中",
+    }
+}
+
+pub fn format_approval_status(status: ApprovalStatus) -> &'static str {
+    match status {
+        ApprovalStatus::Pending => "待处理",
+        ApprovalStatus::Approved => "已批准",
+        ApprovalStatus::Rejected => "已拒绝",
+        ApprovalStatus::Expired => "已过期",
+        ApprovalStatus::Superseded => "已替代",
+        ApprovalStatus::Invalidated => "已失效",
+        ApprovalStatus::Voided => "已作废",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    include!("tests.rs");
+}
