@@ -214,7 +214,28 @@ pub(super) async fn handle(
         }
         NodeFrame::ProjectFile(p) => {
             let node = device.clone();
-            let _ = hub.store().write(move |tx| {
+            let source_node = node.0.clone();
+            let capture = hub.capture();
+            let capture_payload = serde_json::json!({
+                "root_path": p.root_path.clone(),
+                "config_path": p.config_path.clone(),
+                "hash": p.hash.clone(),
+                "has_text": p.text.is_some(),
+                "error": p.error.clone(),
+            });
+            let capture_id = format!(
+                "project-file:{}:{}:{}",
+                node.0,
+                capture_payload["root_path"]
+                    .as_str()
+                    .unwrap_or("unknown-project"),
+                capture_payload["hash"].as_str().unwrap_or("missing")
+            );
+            let source_identity = capture_payload["root_path"]
+                .as_str()
+                .unwrap_or("unknown-project")
+                .to_owned();
+            let result = hub.store().write(move |tx| {
                 let parsed = p.text.as_deref().map(crate::config::project::parse_project);
                 let (config_json, config_error, name, hash) = match parsed {
                     Some(Ok(parsed)) => (
@@ -240,10 +261,75 @@ pub(super) async fn handle(
                 }
                 Ok::<_, StoreError>(())
             }).await;
+            if let Err(e) = result {
+                tracing::warn!(error = %e, "project file update failed");
+            }
+            if let Some(capture) = capture {
+                let payload =
+                    serde_json::to_string(&capture_payload).unwrap_or_else(|_| "{}".into());
+                tokio::spawn(async move {
+                    let capture = tokio::task::spawn_blocking(move || {
+                        capture.append_payload(
+                            &capture_id,
+                            &source_identity,
+                            "project_file",
+                            &source_node,
+                            crate::store::now_ms(),
+                            "ut-hub-v030",
+                            "rust-v030",
+                            &payload,
+                        )
+                    })
+                    .await;
+                    match capture {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "project file migration capture failed");
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "project file migration capture task failed");
+                        }
+                    }
+                });
+            }
         }
         NodeFrame::EventsLost(l) => events_lost(hub, device, out, l).await,
         NodeFrame::Hello(_) | NodeFrame::Auth(_) | NodeFrame::Pair(_) => {}
     }
+}
+
+fn queue_capture(
+    hub: &NodeHub,
+    capture_id: String,
+    source_identity: String,
+    source_kind: &'static str,
+    source_node: String,
+    payload: serde_json::Value,
+) {
+    let Some(queue) = hub.capture() else {
+        return;
+    };
+    let payload = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".into());
+    tokio::spawn(async move {
+        let result = tokio::task::spawn_blocking(move || {
+            queue.append_payload(
+                &capture_id,
+                &source_identity,
+                source_kind,
+                &source_node,
+                crate::store::now_ms(),
+                "ut-hub-v030",
+                "rust-v030",
+                &payload,
+            )
+        })
+        .await;
+        match result {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => tracing::warn!(error = %e, "migration capture failed"),
+            Err(e) => tracing::warn!(error = %e, "migration capture task failed"),
+        }
+    });
 }
 
 fn stop_status(s: StopReason) -> RunStatus {
@@ -305,6 +391,7 @@ struct After {
     /// A chunk created (or found) this item's row: later chunks append in memory.
     row: Option<(String, i64)>,
     ended: bool,
+    patrol_finished: bool,
 }
 
 /// One timeline write for an agent item.
@@ -781,7 +868,7 @@ fn apply(
                 )?;
                 // A review task's run: verdict, changed files, card (D23).
                 super::review::on_turn_ended(tx, &ev.fence, *stop_reason, changed_during_review)?;
-                finish_patrol(tx, &ev.fence.run, *stop_reason, ev.ts)?;
+                after.patrol_finished = finish_patrol(tx, &ev.fence.run, *stop_reason, ev.ts)?;
                 after.ended = true;
             }
         }
@@ -831,7 +918,7 @@ fn finish_patrol(
     run: &RunId,
     stop: StopReason,
     ended_at: TsMs,
-) -> Result<(), LaneError> {
+) -> Result<bool, LaneError> {
     let row: Option<(i64, String, String)> = tx
         .query_row(
             "SELECT id, status, project_id FROM patrols WHERE run_id = ?1 ORDER BY id DESC LIMIT 1",
@@ -840,10 +927,10 @@ fn finish_patrol(
         )
         .optional()?;
     let Some((patrol, status, project)) = row else {
-        return Ok(());
+        return Ok(false);
     };
     if status != "running" {
-        return Ok(());
+        return Ok(false);
     }
     let (next, error) = match stop {
         StopReason::EndTurn | StopReason::MaxTokens | StopReason::Refusal => ("ok", None),
@@ -858,7 +945,7 @@ fn finish_patrol(
         params![run.0, next, page, error, ended_at, patrol],
     )?;
     tx.emit(EntityKind::Project, &project, ChangeOp::Upsert)?;
-    Ok(())
+    Ok(true)
 }
 
 fn is_chunk(e: &AgentEvent) -> Option<(&str, &str, bool)> {
@@ -1088,6 +1175,26 @@ async fn event(
                     lock(&hub.inner.chunks).insert(k, n);
                 }
                 api.publish_delta(d);
+            }
+            if after.ended {
+                queue_capture(
+                    hub,
+                    format!("session-turn:{}:{}", run.0, seq),
+                    format!("run:{}", run.0),
+                    "session_turn",
+                    device.0.clone(),
+                    serde_json::json!({"run_id": run.0, "event_seq": seq, "event": "turn_ended"}),
+                );
+            }
+            if after.patrol_finished {
+                queue_capture(
+                    hub,
+                    format!("patrol:{}", run.0),
+                    format!("run:{}", run.0),
+                    "patrol",
+                    device.0.clone(),
+                    serde_json::json!({"run_id": run.0, "completed": true}),
+                );
             }
             if after.ended {
                 lock(&hub.inner.runs).remove(&run);

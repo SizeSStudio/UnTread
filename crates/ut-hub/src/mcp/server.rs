@@ -42,6 +42,7 @@ use super::token::{
 };
 use super::tools;
 use crate::config::roles::RolesHandle;
+use crate::kb::{KbScope, LegacyKbBridge, evaluate_kb_scope};
 use crate::memory::{LONG_TERM_RULES_PATH, MemoryRepo, render_managed_block};
 use crate::store::{Store, StoreError};
 
@@ -56,6 +57,7 @@ pub struct UntreadMcp {
     outbox: Arc<dyn OutboxPort>,
     secrets: Arc<SecretRegistry>,
     memory: Option<Arc<MemoryRepo>>,
+    legacy_kb: Option<Arc<LegacyKbBridge>>,
 }
 
 impl std::fmt::Debug for UntreadMcp {
@@ -83,6 +85,7 @@ impl UntreadMcp {
             outbox,
             secrets,
             memory: None,
+            legacy_kb: None,
         }
     }
 
@@ -94,6 +97,11 @@ impl UntreadMcp {
 
     pub fn memory(&self) -> Option<&Arc<MemoryRepo>> {
         self.memory.as_ref()
+    }
+
+    pub fn with_legacy_kb(mut self, bridge: Arc<LegacyKbBridge>) -> Self {
+        self.legacy_kb = Some(bridge);
+        self
     }
 
     pub fn store(&self) -> &Store {
@@ -134,7 +142,11 @@ impl UntreadMcp {
         now_override_ms: Option<TsMs>,
     ) -> Result<Vec<Tool>, TokenError> {
         let verified = self.tokens.verify(token, now_override_ms).await?;
-        Ok(visible_tools(&verified).map(tool_definition).collect())
+        let mut tools: Vec<Tool> = visible_tools(&verified).map(tool_definition).collect();
+        if self.legacy_kb.is_some() && kb_ceiling(&verified).is_ok() {
+            tools.extend(KB_TOOL_NAMES.into_iter().map(tool_definition_kb));
+        }
+        Ok(tools)
     }
 
     /// Handles a `/node/v1` [`McpCall`] frame from the node `caller` (the authenticated device on
@@ -195,6 +207,9 @@ impl UntreadMcp {
                 .map_err(|_| e)?,
         };
         let tools: Vec<ToolSpec> = visible_tools(&run).map(ToolId::spec).collect();
+        // The node bridge's shared protocol schema is intentionally kept stable. KB names are
+        // accepted by dispatch and published through the direct rmcp session, while legacy nodes
+        // continue to parse every advertised item as `ut_protocol::mcp::McpTool`.
         serde_json::to_value(ToolsListResult { tools }).map_err(|e| e.to_string())
     }
 
@@ -228,6 +243,9 @@ impl UntreadMcp {
     ) -> Result<Value, String> {
         let run = self.verify_for(token, caller, now_override_ms).await?;
 
+        if let Some(kb_name) = kb_tool_name(raw_tool_name) {
+            return self.dispatch_kb(&run, kb_name, args).await;
+        }
         let Some(tool) = ToolId::from_name(raw_tool_name) else {
             return Err(format!("unknown tool: {raw_tool_name}"));
         };
@@ -384,6 +402,84 @@ impl UntreadMcp {
                     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
                 tools::exec_waiting_list(&self.store, run, &access, params.limit).await
             }
+        }
+    }
+
+    async fn dispatch_kb(
+        &self,
+        run: &VerifiedRun,
+        name: &str,
+        args: Value,
+    ) -> Result<Value, String> {
+        let ceiling = kb_ceiling(run)?;
+        let requested = KbScope::parse(args.get("scope").and_then(Value::as_str))?;
+        if !ceiling.allows(requested) {
+            return Err("denied: requested KB scope exceeds caller scope ceiling".into());
+        }
+        let Some(bridge) = &self.legacy_kb else {
+            return Ok(
+                json!({"provenance":{"source":"legacy_ts","freshness":"offline","last_updated_at":null,"migration_epoch":"rust-v030","scope":requested.as_str(),"capture_queue_pending":0},"offline":true,"reason":"legacy KB bridge is not configured"}),
+            );
+        };
+        let result = match name {
+            "kb_overview" => bridge.overview(requested),
+            "kb_browse" => bridge.browse(
+                requested,
+                args.get("entity_id").and_then(Value::as_str),
+                args.get("domain").and_then(Value::as_str),
+                args.get("kind").and_then(Value::as_str),
+                args.get("lifecycle").and_then(Value::as_str),
+                args.get("limit").and_then(Value::as_u64).unwrap_or(30) as u32,
+            ),
+            "kb_outline" => bridge.outline(
+                requested,
+                args.get("artifact_id")
+                    .and_then(Value::as_str)
+                    .ok_or("kb_outline requires artifact_id")?,
+            ),
+            "kb_read_chunk" => bridge.read_chunk(
+                requested,
+                args.get("artifact_id")
+                    .and_then(Value::as_str)
+                    .ok_or("kb_read_chunk requires artifact_id")?,
+                args.get("chunk_id").and_then(Value::as_i64),
+            ),
+            "kb_claims" => bridge.claims(
+                requested,
+                args.get("entity_id").and_then(Value::as_str),
+                args.get("artifact_id").and_then(Value::as_str),
+                args.get("limit").and_then(Value::as_u64).unwrap_or(120) as u32,
+            ),
+            "kb_search" => bridge.search(
+                requested,
+                args.get("query")
+                    .and_then(Value::as_str)
+                    .ok_or("kb_search requires query")?,
+                args.get("domain").and_then(Value::as_str),
+                args.get("limit").and_then(Value::as_u64).unwrap_or(8) as u32,
+                args.get("token_budget")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(4000) as u32,
+            ),
+            "kb_evidence_bundle" => bridge.evidence_bundle(
+                requested,
+                args.get("entity_id")
+                    .and_then(Value::as_str)
+                    .ok_or("kb_evidence_bundle requires entity_id")?,
+                args.get("max_docs").and_then(Value::as_u64).unwrap_or(16) as u32,
+            ),
+            _ => Err(format!("unknown KB tool: {name}")),
+        };
+        match result {
+            Ok(value) => Ok(value),
+            Err(reason)
+                if reason.starts_with("legacy KB offline:")
+                    || reason.contains("unable to open") =>
+            {
+                let status = bridge.status(requested);
+                Ok(json!({"offline": true, "reason": reason, "provenance": status.provenance}))
+            }
+            Err(reason) => Err(reason),
         }
     }
 
@@ -938,6 +1034,98 @@ fn visible_tools(run: &VerifiedRun) -> impl Iterator<Item = ToolId> + '_ {
     ToolId::ALL
         .into_iter()
         .filter(|&tool| evaluate_tool(run.origin_kind, run.self_scope, tool).is_allowed())
+}
+
+const KB_TOOL_NAMES: [&str; 7] = [
+    "kb_overview",
+    "kb_search",
+    "kb_browse",
+    "kb_outline",
+    "kb_read_chunk",
+    "kb_claims",
+    "kb_evidence_bundle",
+];
+
+fn kb_tool_name(raw: &str) -> Option<&'static str> {
+    let bare = raw.trim().strip_prefix("untread.").unwrap_or(raw.trim());
+    KB_TOOL_NAMES.iter().copied().find(|name| *name == bare)
+}
+
+fn kb_ceiling(run: &VerifiedRun) -> Result<KbScope, String> {
+    let origin = origin_to_str(run.origin_kind);
+    let self_scope = scope_to_str(run.self_scope);
+    let lane_domain = if matches!(origin, "job" | "system") {
+        "work"
+    } else {
+        "owner"
+    };
+    evaluate_kb_scope(origin, lane_domain, self_scope)
+}
+
+fn kb_schema(name: &str) -> Value {
+    let mut props = serde_json::Map::new();
+    props.insert(
+        "scope".into(),
+        json!({"type":"string","enum":["owner","non_sensitive","work_only"]}),
+    );
+    match name {
+        "kb_search" => {
+            props.insert("query".into(), json!({"type":"string"}));
+            props.insert("domain".into(), json!({"type":"string"}));
+            props.insert(
+                "limit".into(),
+                json!({"type":"integer","minimum":1,"maximum":50}),
+            );
+            props.insert("token_budget".into(), json!({"type":"integer","minimum":1}));
+        }
+        "kb_browse" => {
+            for key in ["entity_id", "domain", "kind", "lifecycle"] {
+                props.insert(key.into(), json!({"type":"string"}));
+            }
+            props.insert(
+                "limit".into(),
+                json!({"type":"integer","minimum":1,"maximum":100}),
+            );
+        }
+        "kb_outline" | "kb_read_chunk" => {
+            props.insert("artifact_id".into(), json!({"type":"string"}));
+            if name == "kb_read_chunk" {
+                props.insert("chunk_id".into(), json!({"type":"integer"}));
+            }
+        }
+        "kb_claims" => {
+            props.insert("entity_id".into(), json!({"type":"string"}));
+            props.insert("artifact_id".into(), json!({"type":"string"}));
+            props.insert(
+                "limit".into(),
+                json!({"type":"integer","minimum":1,"maximum":200}),
+            );
+        }
+        "kb_evidence_bundle" => {
+            props.insert("entity_id".into(), json!({"type":"string"}));
+            props.insert(
+                "max_docs".into(),
+                json!({"type":"integer","minimum":1,"maximum":50}),
+            );
+        }
+        _ => {}
+    }
+    json!({"type":"object","properties":props,"additionalProperties":false})
+}
+
+fn tool_definition_kb(name: &str) -> Tool {
+    let mut tool = Tool::new(
+        Cow::Owned(name.to_owned()),
+        Cow::Borrowed(
+            "Read-only legacy TypeScript KB query with provenance and scope enforcement.",
+        ),
+        Arc::new(match kb_schema(name) {
+            Value::Object(m) => m,
+            _ => Default::default(),
+        }),
+    );
+    tool.annotations = Some(ToolAnnotations::new().read_only(true));
+    tool
 }
 
 /// An [`rmcp::ServerHandler`] session bound to one run's [`SecretToken`].

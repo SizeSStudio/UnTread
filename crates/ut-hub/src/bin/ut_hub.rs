@@ -24,6 +24,7 @@ use std::sync::Arc;
 use ut_hub::api::{Api, ApiOptions, HubKeys, loopback, relay};
 use ut_hub::config::roles::{ROLES_POLL, watch_roles};
 use ut_hub::home::UtHome;
+use ut_hub::kb::CaptureQueue;
 use ut_hub::lane::{Dispatcher, DispatcherOptions, LaneSpec, Lanes};
 use ut_hub::node::{NodeHub, NodeOptions};
 use ut_hub::pair_link::{PairLinks, Step};
@@ -170,6 +171,12 @@ async fn main() -> ExitCode {
     .hooks(core.api_hooks_with_lanes(lanes.clone()))
     .build();
     nodes.attach(api.clone());
+    match CaptureQueue::from_home(home.root()) {
+        Ok(queue) => nodes.attach_capture(Arc::new(queue)),
+        Err(e) => {
+            tracing::warn!(error = %e, "migration capture queue unavailable; continuing without capture hooks")
+        }
+    }
 
     // The `untread` MCP service (12 §3.2): node bridges call it through the node link, run tokens are
     // signed by its key, and `agent-home` backs memory and the §4.3 managed rules.

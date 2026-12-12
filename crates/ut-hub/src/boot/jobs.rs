@@ -126,19 +126,20 @@ pub fn sync_jobs_in_tx(
         }
         let Ok(cron) = j.cron() else { continue };
         let id = format!("job:{name}");
+        let route = job_route(&j.what, j.lane.as_deref());
         let spec = TimerSpec {
             id: id.clone(),
             kind: TimerKind::Schedule,
-            lane: Some(LaneId(
-                j.lane.clone().unwrap_or_else(|| MAIN_LANE.to_owned()),
-            )),
+            lane: Some(LaneId(route.lane.clone())),
             project_id: None,
             cadence: Cadence::Cron(cron),
             first_due: None,
             payload: json!({
-                "text": j.text.clone().unwrap_or_else(|| format!("定时任务：{}", j.what)),
+                "text": route.text(j.text.clone().unwrap_or_else(|| format!("定时任务：{}", j.what))),
                 "label": format!("定时·{name}"),
                 "do": j.what,
+                "route": route.kind,
+                "context": route.context,
             }),
             created_by: "jobs.yaml".into(),
         };
@@ -156,6 +157,54 @@ pub fn sync_jobs_in_tx(
     Ok(keep.len())
 }
 
+struct JobRoute {
+    lane: String,
+    kind: &'static str,
+    context: serde_json::Value,
+}
+
+impl JobRoute {
+    fn text(&self, text: String) -> String {
+        if self.kind == "main" {
+            return text;
+        }
+        format!("{}\n结构化任务上下文：{}", text, self.context)
+    }
+}
+
+fn job_route(what: &str, explicit_lane: Option<&str>) -> JobRoute {
+    let normalized = what.trim().to_ascii_lowercase();
+    if normalized == "triage" || normalized == "triage_digest" {
+        return JobRoute {
+            lane: "task:triage".into(),
+            kind: "triage",
+            context: json!({"digest": true, "user_visible": true}),
+        };
+    }
+    if normalized == "patrol" || normalized.starts_with("patrol_") {
+        return JobRoute {
+            lane: explicit_lane.unwrap_or(MAIN_LANE).into(),
+            kind: "patrol",
+            context: json!({"project_patrol": true, "read_only": true}),
+        };
+    }
+    if matches!(
+        normalized.as_str(),
+        "morning_briefing" | "evening_wrap" | "weekly_review"
+    ) {
+        return JobRoute {
+            lane: explicit_lane.unwrap_or(MAIN_LANE).into(),
+            kind: "structured_review",
+            context: json!({"job": normalized, "include": ["tasks", "events", "open_matters"]}),
+        };
+    }
+    JobRoute {
+        lane: explicit_lane.unwrap_or(MAIN_LANE).into(),
+        kind: "main",
+        context: json!({"job": what}),
+    }
+}
+
 /// Lane-less schedule / followup timers: delivered to the main lane, like a job without `lane`.
 struct ToMainLane;
 
@@ -170,7 +219,10 @@ impl TimerHandler for ToMainLane {
             .unwrap_or_default()
             .to_owned();
         let ev = LaneEvent {
-            lane: LaneId(MAIN_LANE.to_owned()),
+            lane: t
+                .lane
+                .clone()
+                .unwrap_or_else(|| LaneId(MAIN_LANE.to_owned())),
             kind: InputKind::Timer,
             source: "timer".into(),
             source_msg_id: format!("{}:{}", t.id, t.due_at),
@@ -295,6 +347,17 @@ pub fn alert_sink(lanes: Lanes) -> impl Fn(TimerAlert) + Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn routes_production_job_domains_without_upgrading_unknown_jobs() {
+        assert_eq!(job_route("triage", None).lane, "task:triage");
+        assert_eq!(job_route("patrol", Some("patrol:project")).kind, "patrol");
+        assert_eq!(
+            job_route("morning_briefing", None).context["job"],
+            "morning_briefing"
+        );
+        assert_eq!(job_route("custom", None).lane, MAIN_LANE);
+    }
 
     #[test]
     fn ts_jobs_become_cron() {
