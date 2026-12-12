@@ -4,25 +4,240 @@
 //! - `ut pair-link [--node]`: asks the running hub for a pairing link; says which 0600 file it is in and
 //!   never prints the link (stdout ends up in logs and scrollback).
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 
+use serde::Serialize;
+use serde_json::json;
 use ut_hub::home::UtHome;
+use ut_hub::kb::{BridgeStatus, KbScope, LegacyKbBridge, NativeKbBridge};
 use ut_hub::store::rusqlite::{Connection, OpenFlags};
+use ut_kb::importer::{ImportReport, Importer};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("status") => status(),
+        Some("kb") => kb_command(&args[1..]),
         Some("pair-link") => pair_link(args.get(1).map(String::as_str)),
         Some("--version" | "-V") => {
             ut_hub::print_bootstrap_banner("ut");
             ExitCode::SUCCESS
         }
         _ => {
-            eprintln!("usage: ut status | ut pair-link [--node] | ut --version");
+            eprintln!(
+                "usage: ut status | ut kb status|import|parity ... | ut pair-link [--node] | ut --version"
+            );
             ExitCode::from(2)
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+struct KbStatusJson {
+    native: BridgeStatus,
+    legacy: BridgeStatus,
+    migration_capture: CaptureState,
+}
+
+#[derive(Debug, Serialize)]
+struct CaptureState {
+    path: String,
+    available: bool,
+    pending: u64,
+    total: u64,
+}
+
+fn kb_command(args: &[String]) -> ExitCode {
+    let Some(subcommand) = args.first().map(String::as_str) else {
+        eprintln!("usage: ut kb status|import|parity ...");
+        return ExitCode::from(2);
+    };
+    match subcommand {
+        "status" => kb_status(&args[1..]),
+        "import" => kb_import(&args[1..]),
+        "parity" => kb_parity(&args[1..]),
+        other => {
+            eprintln!("ut kb: unknown subcommand {other}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn flag_value(args: &[String], name: &str) -> Option<PathBuf> {
+    args.windows(2)
+        .find(|pair| pair[0] == name)
+        .map(|pair| PathBuf::from(&pair[1]))
+}
+
+fn has_flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|arg| arg == name)
+}
+
+fn kb_home(args: &[String]) -> Result<UtHome, String> {
+    flag_value(args, "--home")
+        .map(UtHome::new)
+        .or_else(UtHome::from_env)
+        .ok_or_else(|| "set UT_HOME (or HOME), or pass --home".into())
+}
+
+fn kb_status(args: &[String]) -> ExitCode {
+    let home = match kb_home(args) {
+        Ok(home) => home,
+        Err(e) => {
+            eprintln!("ut kb status: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let capture_path = home.root().join("migration-capture.sqlite");
+    let capture_stats = ut_hub::kb::read_capture_stats(&capture_path);
+    let capture_state = CaptureState {
+        path: capture_path.display().to_string(),
+        available: capture_stats.is_some(),
+        pending: capture_stats.as_ref().map_or(0, |s| s.pending),
+        total: capture_stats.as_ref().map_or(0, |s| s.total),
+    };
+    let native =
+        NativeKbBridge::from_env_or(home.root(), capture_state.pending).status(KbScope::Owner);
+    let legacy = LegacyKbBridge::from_env_or(home.root())
+        .with_capture_pending(capture_state.pending)
+        .status(KbScope::Owner);
+    let value = KbStatusJson {
+        native,
+        legacy,
+        migration_capture: capture_state,
+    };
+    if has_flag(args, "--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        print_status_text(&value);
+    }
+    ExitCode::SUCCESS
+}
+
+fn print_status_text(value: &KbStatusJson) {
+    let show = |name: &str, status: &BridgeStatus| {
+        println!(
+            "{name:<18} {} ({})",
+            if status.available {
+                "available"
+            } else {
+                "offline"
+            },
+            status.path
+        );
+        println!(
+            "  source={:?} freshness={:?} last_updated_at={:?} scope={} pending={}",
+            status.provenance.source,
+            status.provenance.freshness,
+            status.provenance.last_updated_at,
+            status.provenance.scope,
+            status.provenance.capture_queue_pending
+        );
+    };
+    show("native ut-kb", &value.native);
+    show("legacy bridge", &value.legacy);
+    println!(
+        "{:<18} available={} pending={} total={} ({})",
+        "migration capture",
+        value.migration_capture.available,
+        value.migration_capture.pending,
+        value.migration_capture.total,
+        value.migration_capture.path
+    );
+}
+
+fn kb_import(args: &[String]) -> ExitCode {
+    let home = match kb_home(args) {
+        Ok(home) => home,
+        Err(e) => {
+            eprintln!("ut kb import: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let Some(legacy_db) = flag_value(args, "--legacy-db") else {
+        eprintln!("ut kb import: --legacy-db is required");
+        return ExitCode::from(2);
+    };
+    let out = flag_value(args, "--out").unwrap_or_else(|| home.root().join("ut-kb.sqlite"));
+    let vault = flag_value(args, "--vault-dir");
+    let store = match ut_kb::Store::open(&out).or_else(|_| ut_kb::Store::create(&out)) {
+        Ok(store) => store,
+        Err(e) => return fail_code(format!("ut kb import: opening {}: {e}", out.display())),
+    };
+    let importer = Importer::default();
+    let mut reports = Vec::new();
+    match importer.import_legacy(&legacy_db, &store) {
+        Ok(report) => reports.push(report),
+        Err(e) => return fail_code(format!("ut kb import: legacy import failed: {e}")),
+    }
+    if let Some(capture) = flag_value(args, "--capture-db") {
+        match importer.import_capture_queue(&capture, &store) {
+            Ok(report) => reports.push(report),
+            Err(e) => return fail_code(format!("ut kb import: capture import failed: {e}")),
+        }
+    }
+    if let Some(vault) = vault {
+        let verified = match importer.verify_vault(&store, &vault) {
+            Ok(count) => count,
+            Err(e) => return fail_code(format!("ut kb import: vault verification failed: {e}")),
+        };
+        if let Some(report) = reports.first_mut() {
+            report.blobs_verified = verified;
+        }
+    }
+    print_json_reports(&reports);
+    ExitCode::SUCCESS
+}
+
+fn kb_parity(args: &[String]) -> ExitCode {
+    let home = match kb_home(args) {
+        Ok(home) => home,
+        Err(e) => return fail_code(format!("ut kb parity: {e}")),
+    };
+    let Some(legacy) = flag_value(args, "--legacy-db") else {
+        return fail_code("ut kb parity: --legacy-db is required".into());
+    };
+    let native_path =
+        flag_value(args, "--kb-db").unwrap_or_else(|| home.root().join("ut-kb.sqlite"));
+    let pool = match ut_kb::store::ReadPool::open(&native_path) {
+        Ok(pool) => pool,
+        Err(e) => return fail_code(format!("ut kb parity: native database: {e}")),
+    };
+    let vault = flag_value(args, "--vault-dir");
+    let report = match ut_kb::parity::compare_with_vault(&legacy, &pool, vault.as_deref()) {
+        Ok(report) => report,
+        Err(e) => return fail_code(format!("ut kb parity: {e}")),
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+    );
+    if report.counts_match
+        && report.lifecycle_match
+        && report.vault_hashes_match
+        && report.private_self_work_only_zero
+        && report.zero_hit_differences.is_empty()
+    {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn print_json_reports(reports: &[ImportReport]) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({"reports": reports})).unwrap_or_else(|_| "{}".into())
+    );
+}
+
+fn fail_code(message: String) -> ExitCode {
+    eprintln!("{message}");
+    ExitCode::FAILURE
 }
 
 fn pair_link(flag: Option<&str>) -> ExitCode {
@@ -134,6 +349,10 @@ fn print_live(home: &UtHome) {
             .join(", ")
     };
     println!("nodes    {nodes}");
+    println!(
+        "kb       {} (capture pending {})",
+        s.kb_engine, s.kb_capture_queue_pending
+    );
     println!(
         "services sender {}, cards {}, triage {}, card stream {}, agent-home {}",
         on(s.outbox_sender),

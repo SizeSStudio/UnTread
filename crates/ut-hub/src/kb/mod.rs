@@ -7,8 +7,10 @@ mod bridge;
 #[cfg(test)]
 mod bridge_tests;
 mod capture;
+mod router;
 
 pub use bridge::{
-    BridgeFreshness, BridgeStatus, KbScope, LegacyKbBridge, Provenance, evaluate_kb_scope,
+    BridgeFreshness, BridgeStatus, KbCounts, KbScope, LegacyKbBridge, Provenance, evaluate_kb_scope,
 };
 pub use capture::{CaptureEntry, CaptureQueue, CaptureStats};
+pub use router::{KbRouter, NativeKbBridge, capture_pending, read_capture_stats, router_from_home};

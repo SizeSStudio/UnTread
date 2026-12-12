@@ -396,19 +396,24 @@ pub fn browse(
     }
     sql.push_str(" ORDER BY mtime DESC LIMIT ?");
     let mut stmt = conn.prepare(&sql)?;
-    let mut args: Vec<&dyn rusqlite::ToSql> = Vec::new();
-    let vals: Vec<String> = [entity, domain, kind]
-        .iter()
-        .filter_map(|v| v.map(str::to_owned))
-        .collect();
-    for v in &vals {
-        args.push(v);
+    let mut owned_args: Vec<String> = Vec::new();
+    if let Some(value) = entity {
+        owned_args.push(value.to_owned());
     }
-    let lifecycle_value = lifecycle.map(|l| l.as_str().to_owned());
-    if let Some(l) = &lifecycle_value {
-        args.push(l);
+    if let Some(value) = domain {
+        owned_args.push(value.to_owned());
+    }
+    if let Some(value) = kind {
+        owned_args.push(value.to_owned());
+    }
+    if let Some(value) = lifecycle {
+        owned_args.push(value.as_str().to_owned());
     }
     let cap = limit.clamp(1, 100) as i64;
+    let mut args: Vec<&dyn rusqlite::ToSql> = owned_args
+        .iter()
+        .map(|value| value as &dyn rusqlite::ToSql)
+        .collect();
     args.push(&cap);
     let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
     let mut out = Vec::new();

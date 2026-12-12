@@ -16,6 +16,6 @@ pub use model::{
     AccessScope, Artifact, ArtifactVersion, Chunk, Claim, DocFamily, Entity, Event, Freshness,
     Lifecycle, Provenance, Sensitivity, View,
 };
-pub use parity::{ParityCounts, ParityError, ParityReport};
+pub use parity::{ParityCounts, ParityError, ParityReport, compare, compare_with_vault};
 pub use search::{ClaimRow, Completeness, Outline, Overview, SearchError, SearchHit, SearchResult};
 pub use store::{ReadPool, Store, StoreError};

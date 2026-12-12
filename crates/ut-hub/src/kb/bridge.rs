@@ -84,12 +84,22 @@ pub struct Provenance {
     pub capture_queue_pending: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct KbCounts {
+    pub entities: u64,
+    pub documents: u64,
+    pub chunks: u64,
+    pub events: u64,
+    pub claims: u64,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct BridgeStatus {
     pub available: bool,
     pub path: String,
     pub reason: Option<String>,
     pub provenance: Provenance,
+    pub counts: KbCounts,
 }
 
 #[derive(Debug, Clone)]
@@ -156,13 +166,50 @@ impl LegacyKbBridge {
                 "SELECT {column} FROM {table} WHERE {column} IS NOT NULL AND {column} != '' ORDER BY {column} DESC LIMIT 1"
             );
             if let Some(v) = conn
-                .query_row(&sql, [], |r| r.get::<_, String>(0))
+                .query_row(&sql, [], |r| r.get::<_, rusqlite::types::Value>(0))
                 .optional()?
             {
-                values.push(v);
+                let value = match v {
+                    rusqlite::types::Value::Integer(value) => value.to_string(),
+                    rusqlite::types::Value::Real(value) => value.to_string(),
+                    rusqlite::types::Value::Text(value) => value,
+                    _ => String::new(),
+                };
+                if !value.is_empty() {
+                    values.push(value);
+                }
             }
         }
         Ok(values.into_iter().max())
+    }
+
+    fn counts(&self, conn: &Connection, scope: KbScope) -> KbCounts {
+        let count = |sql: String| {
+            conn.query_row(&sql, [], |r| r.get::<_, i64>(0))
+                .unwrap_or(0) as u64
+        };
+        KbCounts {
+            entities: count(format!(
+                "SELECT count(*) FROM entities e WHERE {}",
+                Self::entity_scope_sql(scope, "e")
+            )),
+            documents: count(format!(
+                "SELECT count(*) FROM artifacts a WHERE {} AND a.lifecycle_status='canonical'",
+                Self::scoped_sql(scope, "a")
+            )),
+            chunks: count(format!(
+                "SELECT count(*) FROM chunks c JOIN artifacts a ON a.id=c.artifact_id WHERE {}",
+                Self::scoped_sql(scope, "a")
+            )),
+            events: count(format!(
+                "SELECT count(*) FROM events e WHERE {}",
+                Self::entity_scope_sql(scope, "e")
+            )),
+            claims: count(format!(
+                "SELECT count(*) FROM claims c WHERE {}",
+                Self::scoped_sql(scope, "c")
+            )),
+        }
     }
 
     fn provenance(
@@ -186,17 +233,19 @@ impl LegacyKbBridge {
             .open()
             .and_then(|c| Self::last_updated(&c).map(|l| (c, l)))
         {
-            Ok((_c, last)) => BridgeStatus {
+            Ok((conn, last)) => BridgeStatus {
                 available: true,
                 path: self.path.display().to_string(),
                 reason: None,
                 provenance: self.provenance(scope, BridgeFreshness::Live, last),
+                counts: self.counts(&conn, scope),
             },
             Err(e) => BridgeStatus {
                 available: false,
                 path: self.path.display().to_string(),
                 reason: Some(format!("legacy KB offline: {e}")),
                 provenance: self.provenance(scope, BridgeFreshness::Offline, None),
+                counts: Default::default(),
             },
         }
     }
