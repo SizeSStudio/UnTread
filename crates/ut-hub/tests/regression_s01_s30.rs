@@ -139,8 +139,8 @@ async fn s22_fallback_health_handoff_recovery_and_probe_state_are_deterministic(
         .await
         .unwrap();
     assert!(
-        fallback.iter().any(|o| matches!(o, SeatOut::Grant { node, grant } if node.0 == "node-vps" && grant.slot == AgentSlot::Fallback)),
-        "fallback transition output: {fallback:?}"
+        fallback.iter().any(|o| matches!(o, SeatOut::Grant { node, grant } if node.0 == "node-mac" && grant.slot == AgentSlot::Fallback)),
+        "same-node fallback transition output: {fallback:?}"
     );
     let state: (String, String, String) = db
         .read(|c| {
@@ -154,8 +154,44 @@ async fn s22_fallback_health_handoff_recovery_and_probe_state_are_deterministic(
         .unwrap();
     assert_eq!(
         state,
-        ("active".into(), "fallback".into(), "node-vps".into())
+        ("active".into(), "fallback".into(), "node-mac".into())
     );
+
+    // When both primary and fallback on Mac are unavailable, the seat hands off to VPS.
+    db.write(|tx| {
+        tx.execute("INSERT INTO agent_health(node_id, agent, state, since, last_probe_at, last_probe_ok, updated_at) VALUES ('node-mac','claude-agent-acp','unavailable',2,2,0,2)", [])?;
+        Ok::<_, StoreError>(())
+    }).await.unwrap();
+    let vps_takeover = db
+        .write({
+            let agents = agents.clone();
+            let cfg = cfg.clone();
+            let mac = mac.clone();
+            let vps = vps.clone();
+            move |tx| {
+                seat::tick(tx, 2_500, &[mac, vps], &agents, &cfg)
+                    .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
+            }
+        })
+        .await
+        .unwrap();
+    assert!(
+        vps_takeover
+            .iter()
+            .any(|o| matches!(o, SeatOut::Grant { node, .. } if node.0 == "node-vps")),
+        "cross-node VPS takeover output: {vps_takeover:?}"
+    );
+    let state_vps: (String, String) = db
+        .read(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT phase, holder_node FROM seat WHERE role='main'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(state_vps, ("active".into(), "node-vps".into()));
 
     db.write(|tx| {
         tx.execute("UPDATE agent_health SET state='ok', last_probe_ok=1, updated_at=3 WHERE node_id='node-mac' AND agent='agy'", [])?;
@@ -324,7 +360,7 @@ async fn s12_s13_card_hash_locks_original_payload_and_uninstalled_channels_fail_
             "must not enqueue",
             Identity::Owner,
             ChannelKind::Email,
-            "test@example.invalid",
+            "ut@localhost",
             bad_meta,
         ))
         .await
@@ -562,7 +598,7 @@ fn s16_waiting_includes_deliveries_and_s30_jobs_keep_structured_domains() {
     let db = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
     db.write_blocking(|tx| {
         tx.execute("INSERT INTO lanes(id,kind,domain,role,created_at) VALUES ('console:main','main','personal','main',1)", [])?;
-        tx.execute("INSERT INTO deliveries(title,commit_sha,status,created_at) VALUES ('Install fixture build','fixture-commit','pending',2)", [])?;
+        tx.execute("INSERT INTO deliveries(title,commit_sha,components_json,status,created_at) VALUES ('Install fixture build','fixture-commit','[\"hub\"]','pending',2)", [])?;
         Ok::<_, StoreError>(())
     }).unwrap();
     let waiting_rows = db
