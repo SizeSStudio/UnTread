@@ -562,6 +562,61 @@ async fn s4_1_no_capacity_reaches_fallback_past_fingerprint_threshold_and_total_
 }
 
 #[tokio::test]
+async fn s4_1_cancel_and_fence_kill_hung_acp_without_late_events() {
+    common::run_bounded("s4_1_cancel_and_fence_kill_hung_acp_without_late_events", async move {
+        for (fenced, label) in [(false, "cancel"), (true, "fence")] {
+            let dir = TempDir::new().unwrap();
+            let pid_marker = dir.path().join(format!("{label}.pid"));
+            let script = json!({
+                "pid_marker": pid_marker,
+                "turns": [[{"chunk": "before-stop"}, {"hang": true}]]
+            });
+            let patch = fake(AgentKind::Agy, script);
+            let spec = SessionSpec { cwd: dir.path().to_path_buf(), mcp_servers: vec![], persona: None };
+            let mut lane = Lane::connect(patch.clone(), dir.path()).await.unwrap();
+            lane.new_session(&spec).await.unwrap();
+            let policy = SharedPermissionPolicy::new(PermissionPolicy::AutoAllowAlways);
+            let control = TurnControl::new();
+            let signal = control.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                if fenced { signal.fence(); } else { signal.cancel(); }
+            });
+            let (result, events) = {
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let result = TurnSupervisor::new(fast_config())
+                    .run_turn_controlled(
+                        &mut lane, &spec, SessionMode::Widest, None, "go", None,
+                        &policy, Some(&tx), &Redactor::new(), &control, || patch.clone(), |_| {},
+                    ).await;
+                drop(tx);
+                let mut events = Vec::new();
+                while let Some(ev) = rx.recv().await { events.push(ev); }
+                (result, events)
+            };
+            assert!(matches!(events.as_slice(), [AgentEvent::MessageChunk { text, .. }] if text == "before-stop"));
+            if fenced {
+                assert!(matches!(result, SupervisedOutcome::Fenced { .. }));
+            } else {
+                assert!(matches!(result, SupervisedOutcome::Cancelled { .. }));
+            }
+            let pid: u32 = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Ok(s) = tokio::fs::read_to_string(&pid_marker).await {
+                        break s.trim().parse().unwrap();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let alive = std::process::Command::new("kill").args(["-0", &pid.to_string()]).status().map(|s| s.success()).unwrap_or(false);
+            assert!(!alive, "fake ACP child survived {label}");
+            lane.shutdown().await;
+        }
+    }).await;
+}
+
+#[tokio::test]
 async fn s4_1_supervisor_respects_cancel_fence_during_backoff_and_invokes_lane_replaced_hook() {
     common::run_bounded("s4_1_supervisor_respects_cancel_fence_during_backoff_and_invokes_lane_replaced_hook", async move {
     let dir = TempDir::new().unwrap();

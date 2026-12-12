@@ -38,8 +38,8 @@ done
 # 12 §9.2: code (releases/, current, state/) like the old /srv/data/sbot-app; UT_HOME like the old /srv/sbot.
 ROOT=/srv/data/ut-app; DATA=/srv/ut; ETC=/etc/ut; UNITS=/etc/systemd/system; BIN=/usr/local/bin
 TS_APP=/srv/data/ut-hub-app   # the TS deployer's app dir: its .lock is held while a TS deploy runs
-OUR_UNITS="ut-hub.service ut-relay.service ut-deploy.service ut-deploy.timer"
-TS_UNITS="$OUR_UNITS ut-node.service"   # the TS node runs on the server too; v0.30's node unit comes with ut-node
+OUR_UNITS="ut-hub.service ut-relay.service ut-node.service ut-deploy.service ut-deploy.timer"
+TS_UNITS="$OUR_UNITS"   # the TS node has the same unit name; v0.30 installs the Rust node in its place
 MANAGED='# managed-by: deploy/v030/install.sh'
 REQUIRED_BINS="ut ut-hub ut-relay ut-node ut-deploy"
 # How long to wait for a running TS deploy before giving up (seconds). Tests shorten it.
@@ -249,6 +249,7 @@ first_release() {
 
 enable_ours() {
   sc enable ut-hub.service
+  sc enable ut-node.service
   sc enable --now ut-deploy.timer
   if [ -f "$P$ETC/relay.yaml" ]; then sc enable --now ut-relay.service; else say "no $ETC/relay.yaml: ut-relay left off"; fi
 }

@@ -20,6 +20,7 @@
 ## unit（`systemd/`）
 - `ut-hub.service`：`/srv/data/ut-app/current/ut-hub`，`UT_HOME=/srv/ut`，`Type=exec`，`Restart=always`，`MemoryMax=1536M`（同 TS）。
 - `ut-relay.service`：`ut-relay` 账号，`/srv/data/ut-app/current/ut-relay --config /etc/ut/relay.yaml`，`InaccessiblePaths=/srv/ut`，可选。
+- `ut-node.service`：`ut` 账号，运行签名 release 中的 Rust `ut-node`，连接参数来自 root-only `/etc/ut/node.env`，`KillMode=control-group`，节点及其 ACP 子进程随升级、回滚一起托管。
 - `ut-deploy.service`（oneshot，root）+ `ut-deploy.timer`（开机 2 分钟后，之后每 5 分钟）：跑 `/srv/data/ut-app/current/ut-deploy --if-new`——跑的是当前版里的 deployer，所以它随发布自己升级，回滚时也跟着回。
 - 每个 unit 第一行是 `# managed-by: deploy/v030/install.sh`（`deploy.env` 也有），`install.sh` 和 `ut-deploy` 靠它区分 TS 的同名 unit。
 
@@ -84,4 +85,4 @@ sudo bash <checkout>/deploy/v030/install.sh --from ~/ut-dl
 - Ubuntu 22.04 自带 OpenSSL 3.0.2 下 `openssl pkeyutl -rawin` 验 Ed25519（`install.sh` 和 `publish` 都用；本机 OpenSSL 4.1 过）。
 - 第一次真发版（`RELEASE.md`）和第一次 `install.sh --replace-ts`，都要 owner 在场。
 - `/srv/data` 本身须 root 所有、他人不可写（`ut-deploy` 只查 `/srv/data/ut-app` 及以下；上一级能被别人改名替换就白查了）。装机时确认一次。
-- `ut-node` 的 unit 不在这里（节点那包定），`ut-deploy` 只发它的二进制；`--replace-ts` 只停用并备份 TS 的 `ut-node.service`。
+- `ut-node` 由本目录随 v0.30 Rust release 安装和托管。首次安装或切换时，先写 root-only `/etc/ut/node.env`，至少提供 `UT_NODE_RELAY`、`UT_NODE_HUB_KEY`、`UT_NODE_DEVICE_ID`、`UT_NODE_IDENTITY`，再执行安装器。`--replace-ts` 会停用并备份 TS 的 `ut-node.service`，成功后启用 Rust unit。回滚会按备份恢复 TS unit。Mac 节点使用 `deploy/macos/com.untread.rs.node.plist.in`，填入同一配对信息后由 launchd 管理。

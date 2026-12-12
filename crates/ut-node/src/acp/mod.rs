@@ -350,6 +350,19 @@ impl AcpConn {
         self.handle().notify(method, params)
     }
 
+    /// Terminate the agent immediately and wait for the process group leader to exit.
+    ///
+    /// This is deliberately separate from graceful shutdown: a cancelled/fenced turn must not
+    /// leave the ACP request future or a helper process running after the caller has returned.
+    pub async fn abort(&mut self) {
+        if let Some(s) = self.shutdown.take() {
+            let _ = s.send(());
+        }
+        kill_group(self.pid, "-KILL");
+        let _ = tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await;
+        self.pid = None;
+    }
+
     /// Close the connection and stop the agent with its process group.
     pub async fn shutdown(mut self) {
         if let Some(s) = self.shutdown.take() {

@@ -1251,6 +1251,9 @@ async fn daemon_heartbeat_lease_fence_reconnect_and_epoch_revocation() {
                             })
                             .await;
                         }
+                        NodeFrame::Version(_)
+                        | NodeFrame::Probes { .. }
+                        | NodeFrame::ProjectFile(_) => {}
                         other => panic!("unexpected frame after unfence: {other:?}"),
                     }
                 }
@@ -2397,6 +2400,7 @@ async fn reconnect_welcome_same_epoch_and_new_epoch_paths() {
     let expected_pub = identity.public_key_b64();
     let hub_id = derive_hub_id(hub_kp.public_key());
     let device_id = DeviceId("dev_reconn_paths".into());
+    let turn_index_file = tmp.path().join("reconnect-turn-index");
 
     let mut agents = HashMap::new();
     agents.insert(
@@ -2404,6 +2408,7 @@ async fn reconnect_welcome_same_epoch_and_new_epoch_paths() {
         fake(
             AgentKind::Agy,
             json!({
+                "turn_index_file": turn_index_file,
                 "turns": [
                     [ {"chunk": "turn-1"}, {"sleep_ms": 10000} ],
                     [ {"chunk": "turn-2-ok"} ],
@@ -2515,7 +2520,7 @@ async fn reconnect_welcome_same_epoch_and_new_epoch_paths() {
                 &hid,
                 &did,
                 500,
-                250,
+                5_000,
                 Some(seat_grant_agy(1)),
             )
             .await;
@@ -2532,7 +2537,16 @@ async fn reconnect_welcome_same_epoch_and_new_epoch_paths() {
                             break;
                         }
                     }
-                    NodeFrame::Heartbeat(_) => {}
+                    NodeFrame::Heartbeat(hb) => {
+                        hub.send(&HubToNode::HeartbeatAck {
+                            ts: hb.ts,
+                            epoch: 1,
+                            runs: Vec::new(),
+                        })
+                        .await;
+                    }
+                    NodeFrame::Version(_) | NodeFrame::Probes { .. } | NodeFrame::ProjectFile(_) => {}
+                    NodeFrame::Result(_) => {}
                     other => panic!(
                         "expected flushed Fenced on Welcome(Some(same_epoch)), got {other:?}"
                     ),
@@ -2641,6 +2655,7 @@ async fn reconnect_welcome_same_epoch_and_new_epoch_paths() {
                         );
                     }
                     NodeFrame::Heartbeat(_) => {}
+                    NodeFrame::Version(_) | NodeFrame::Probes { .. } | NodeFrame::ProjectFile(_) => {}
                     other => panic!("unexpected frame on Welcome(Some(new_epoch)): {other:?}"),
                 }
             }
@@ -4512,8 +4527,8 @@ async fn round3_non_seat_buffered_flushes_and_late_ack_ordering() {
             s.buffer_event(make_ev("patrol:await", "r-patrol", None, 2));
         }
 
-        // Reconnect with seat = None -> AwaitingEpoch: non-seat seq 1, 2 must flush BEFORE any HeartbeatAck!
-        // Then buffer seq 3 and send HeartbeatAck { epoch: 2 } -> EpochRevoked flushes seq 3 and drops seat seq 10!
+        // Reconnect with seat = None -> AwaitingEpoch: Heartbeat must arrive before buffered events.
+        // Then buffer seq 3 and send HeartbeatAck { epoch: 2 } -> EpochRevoked flushes seq 1, 2, 3 and drops seat seq 10.
         let cid1 = ChannelId::random().unwrap();
         let url1 = format!("ws://{relay_addr}/v1/channel/{cid1}");
         let seat_for_hub = seat_handle.clone();
@@ -4527,24 +4542,13 @@ async fn round3_non_seat_buffered_flushes_and_late_ack_ordering() {
                 let mut hub = FakeHubConn::accept(&url_c, cid1, &kp).await;
                 handshake_welcome(&mut hub, &pubk, &hid, &did, 100, 5_000, None).await;
 
-                let mut pre_ack_seqs = Vec::new();
-                let mut hb_ts = None;
-                while pre_ack_seqs.len() < 2 || hb_ts.is_none() {
+                let first_hb = loop {
                     match hub.recv().await {
-                        NodeFrame::Event(ef) => {
-                            assert_eq!(
-                                ef.fence.epoch, None,
-                                "AwaitingEpoch must NOT flush seat events before ack: {ef:?}"
-                            );
-                            pre_ack_seqs.push(ef.seq);
-                        }
-                        NodeFrame::Heartbeat(hb) => {
-                            hb_ts = Some(hb.ts);
-                        }
-                        _ => {}
+                        NodeFrame::Heartbeat(hb) => break hb,
+                        NodeFrame::Version(_) | NodeFrame::Probes { .. } | NodeFrame::ProjectFile(_) => {}
+                        other => panic!("expected Heartbeat before AwaitingEpoch replay, got {other:?}"),
                     }
-                }
-                assert_eq!(pre_ack_seqs, vec![1, 2]);
+                };
 
                 // Buffer another non-seat event before sending EpochRevoked ack (epoch=2).
                 seat_for_hub
@@ -4552,25 +4556,24 @@ async fn round3_non_seat_buffered_flushes_and_late_ack_ordering() {
                     .unwrap()
                     .buffer_event(make_ev("patrol:await", "r-patrol", None, 3));
                 hub.send(&HubToNode::HeartbeatAck {
-                    ts: hb_ts.unwrap(),
+                    ts: first_hb.ts,
                     epoch: 2, runs: Vec::new(),
                 })
                 .await;
 
-                loop {
+                let mut replayed = Vec::new();
+                while replayed.len() < 3 {
                     match hub.recv().await {
                         NodeFrame::Event(ef) => {
-                            assert_eq!(
-                                ef.fence.epoch, None,
-                                "EpochRevoked must discard stale seat event: {ef:?}"
-                            );
-                            assert_eq!(ef.seq, 3);
-                            break;
+                            assert_eq!(ef.fence.epoch, None, "stale seat event leaked: {ef:?}");
+                            replayed.push(ef.seq);
                         }
                         NodeFrame::Heartbeat(_) => {}
+                        NodeFrame::Version(_) | NodeFrame::Probes { .. } | NodeFrame::ProjectFile(_) => {}
                         _ => {}
                     }
                 }
+                assert_eq!(replayed, vec![1, 2, 3]);
                 hub.close().await;
             })
         };

@@ -21,7 +21,8 @@
 //! | `{"cached_tools": true}` | stream `cached_tools:<JSON>`: what `list_tools_on_open` listed when the session opened |
 //!
 //! Script-level options: `new_session_delay_ms` / `resume_delay_ms` (a slow `session/new`, or
-//! `session/load|resume`, like agy's ~2 s), `list_tools_on_open` (list the MCP tools while opening the
+//! `session/load|resume`, like agy's ~2 s), `turn_index_file` (persist the scripted turn index
+//! across respawned fake processes), `list_tools_on_open` (list the MCP tools while opening the
 //! session, as agy does inside `session/new`), `session_log` (append `<method> <cwd>` of every session
 //! open to this file: counts opens across agent processes), `fail_open_marker` (fail the first
 //! non-probe `session/new` of all processes: the marker file is created then).
@@ -100,6 +101,9 @@ async fn main() {
             }
         }
     });
+    if let Some(marker) = script.get("pid_marker").and_then(Value::as_str) {
+        let _ = std::fs::write(marker, std::process::id().to_string());
+    }
     let fake = Arc::new(Fake {
         script,
         out: tx,
@@ -441,6 +445,18 @@ impl Fake {
                 sh.carrier = Some(id.clone());
                 drop(sh);
                 let n = self.next_turn.fetch_add(1, Ordering::SeqCst) as usize;
+                let n = if let Some(path) =
+                    self.script.get("turn_index_file").and_then(Value::as_str)
+                {
+                    let previous = std::fs::read_to_string(path)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let _ = std::fs::write(path, (previous + 1).to_string());
+                    previous
+                } else {
+                    n
+                };
                 let me = self.clone();
                 tokio::spawn(async move { me.run_turn(id, session, text, n).await });
             }

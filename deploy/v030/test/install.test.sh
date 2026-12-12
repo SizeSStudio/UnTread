@@ -95,7 +95,7 @@ run --from "$rel" --replace-ts --sync-cmd "echo sync-ran >> '$FAKE_LOG'; touch '
 for u in ut-hub.service ut-relay.service ut-deploy.service ut-deploy.timer; do
   grep -q '^# managed-by: deploy/v030/install.sh' "$U/$u" || fail "$u is not ours after --replace-ts"
 done
-[ ! -e "$U/ut-node.service" ] || fail "TS ut-node.service left installed"
+grep -q '^# managed-by: deploy/v030/install.sh' "$U/ut-node.service" || fail "Rust ut-node.service was not installed"
 grep -q '^UT_DEPLOY_ROOT=/srv/data/ut-app$' "$P/etc/ut/deploy.env" || fail "deploy.env not replaced"
 [ "$(readlink "$P/usr/local/bin/ut")" = /srv/data/ut-app/current/ut ] || fail "ut CLI link"
 { [ ! -e "$P/usr/local/bin/sbot" ] && [ ! -L "$P/usr/local/bin/sbot" ]; } || fail "sbot link left behind"

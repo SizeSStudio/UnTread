@@ -60,7 +60,7 @@ impl Fixture {
         );
         cfg.arch = ARCH.into();
         cfg.as_root = false;
-        cfg.also_restart = vec!["ut-relay.service".into()];
+        cfg.also_restart = vec!["ut-relay.service".into(), "ut-node.service".into()];
         cfg.health_timeout = Duration::from_millis(1500);
         cfg.settle = Duration::from_millis(100);
         cfg.poll = Duration::from_millis(50);
@@ -93,10 +93,11 @@ impl Fixture {
     fn publish_with(&self, tag: &str, hub: &str, deployer: &str) -> PathBuf {
         let dir = self.src.join(tag);
         fs::create_dir_all(&dir).unwrap();
-        let files: [(&str, &str); 4] = [
+        let files: [(&str, &str); 5] = [
             ("ut-hub", hub),
             ("ut", "#!/bin/sh\necho cli\n"),
             ("ut-relay", "#!/bin/sh\nexec sleep 60\n"),
+            ("ut-node", "#!/bin/sh\nexec sleep 60\n"),
             ("ut-deploy", deployer),
         ];
         let mut names = vec!["VERSION".to_owned()];
@@ -332,12 +333,12 @@ fn download_verify_switch_timeout_rollback() {
     );
     assert_eq!(f.current().as_deref(), Some("ut-v0.30.0"));
     let rel = f.rel("ut-v0.30.0");
-    for bin in ["ut-hub", "ut", "ut-relay", "ut-deploy"] {
+    for bin in ["ut-hub", "ut", "ut-relay", "ut-node", "ut-deploy"] {
         let mode = fs::metadata(rel.join(bin)).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755, "{bin}");
     }
     assert!(!rel.join("ut-hub-otherarch-linux").exists() && !rel.join("otherarch").exists());
-    assert_eq!(svc.restarted, ["ut-relay.service"]);
+    assert_eq!(svc.restarted, ["ut-relay.service", "ut-node.service"]);
     assert!(f.log().contains(" ut-v0.30.0 ok prev=-"));
 
     // The hub writes its db while it runs.

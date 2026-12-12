@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- UnTread v0.30 Rust node LaunchAgent. Host-specific connection flags come from @UT_HOME@/node.env. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.untread.rs.node</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@UT_NODE@</string>
+    <string>run</string>
+    <string>--relay</string><string>@RELAY@</string>
+    <string>--hub-key</string><string>@HUB_KEY@</string>
+    <string>--device-id</string><string>@DEVICE_ID@</string>
+    <string>--identity</string><string>@UT_HOME@/node/device.key</string>
+    <string>--home</string><string>@USER_HOME@</string>
+    <string>--cache</string><string>@UT_HOME@/node/cache</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key><string>@USER_HOME@</string>
+    <key>UT_HOME</key><string>@UT_HOME@</string>
+    <key>RUST_LOG</key><string>info</string>
+    <key>LANG</key><string>en_US.UTF-8</string>
+  </dict>
+  <key>WorkingDirectory</key><string>@UT_HOME@</string>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>ThrottleInterval</key><integer>3</integer>
+  <key>ExitTimeOut</key><integer>30</integer>
+  <key>ProcessType</key><string>Interactive</string>
+  <key>StandardOutPath</key><string>@UT_HOME@/logs/rs-node.log</string>
+  <key>StandardErrorPath</key><string>@UT_HOME@/logs/rs-node.log</string>
+</dict>
+</plist>
