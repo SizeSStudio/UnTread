@@ -31,10 +31,15 @@
     typing: {},
     model: 'agy:carbon-high',
     obView: {},
+    obEdit: {},
+    keyboard: {},
     pf: {},
     blocked: {},
     sending: null,
     aiBusy: null,
+    demoFault: 'normal',
+    unknownConfirm: {},
+    conflictConfirm: {},
     revOpen: {},
     patrolBusy: {},
     share: null,
@@ -44,7 +49,8 @@
     stick: {},
     seq: 0,
     toastSeq: 0,
-    toastFn: null
+    toastFn: null,
+    sheetNotice: null
   };
 
   // 手机端精简标题与元信息：桌面端标题偏长，手机上一眼要能读完
@@ -59,7 +65,18 @@
     var m = ITEM_MOBILE[it.id];
     if (m) { it.mTitle = m.title; it.mMeta = m.meta; if (m.tag) it.tag = m.tag; }
   });
-  W.outbox.forEach(function (o) { o.revisions = []; });
+  function initOutboxState(o) {
+    o.revisions = o.revisions || [];
+    o.base_version = o.base_version == null ? o.version : o.base_version;
+    o.base_hash = o.base_hash || null;
+    o.draft_text = o.draft_text == null ? String(o.body || '') : o.draft_text;
+    o.dirty = !!o.dirty;
+    o.syncing = !!o.syncing;
+    o.conflict = o.conflict || null;
+    o.delivery_state = o.delivery_state || (o.status === 'sent' ? 'Sent' : 'QueuedUnsent');
+    return o;
+  }
+  W.outbox.forEach(initOutboxState);
 
   var GROUP_NAME = {};
   W.groups.forEach(function (g) { GROUP_NAME[g.id] = g.name; });
@@ -85,7 +102,18 @@
   function clip(s, n) { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n) + '…' : s; }
   function P(id) { return W.projects.find(function (p) { return p.id === id; }); }
   function TH(id) { return W.threads[id]; }
-  function OB(id) { return W.outbox.find(function (o) { return o.id === id; }); }
+  function OB(id) {
+    var ob = W.outbox.find(function (o) { return o.id === id; });
+    if (!ob) return null;
+    if (ob.delivery_state == null) ob.delivery_state = ob.status === 'sent' ? 'Sent' : 'QueuedUnsent';
+    if (ob.base_version == null) ob.base_version = ob.version || 1;
+    if (ob.draft_text == null) ob.draft_text = String(ob.body || '');
+    if (ob.dirty == null) ob.dirty = false;
+    if (ob.syncing == null) ob.syncing = false;
+    if (ob.conflict == null) ob.conflict = null;
+    if (ob.base_hash == null && typeof obHash === 'function') ob.base_hash = obHash(ob);
+    return ob;
+  }
   function PE(id) { return W.people[id]; }
   function threadsOf(pid) { return Object.keys(W.threads).map(TH).filter(function (t) { return t.projectId === pid; }); }
   function runningThreads() { return Object.keys(W.threads).map(TH).filter(function (t) { return t.status === 'running'; }); }
@@ -255,6 +283,13 @@
       String(ob.identity || ''), 'v' + ob.version, payload].join('|');
   }
   function obHash(ob) { return D.sha256Hex(preimage(ob)); }
+  W.outbox.forEach(function (o) { o.base_hash = obHash(o); });
+  function deliveryLabel(ob) {
+    return { QueuedUnsent: '排队未发', Preflight: '预检中', Sending: '发送中', Sent: '已发出', Unknown: '结果不明', Conflict: '版本冲突' }[ob.delivery_state] || '排队未发';
+  }
+  function deliveryTone(ob) {
+    return ob.delivery_state === 'Sent' ? 'green' : (ob.delivery_state === 'Conflict' || ob.delivery_state === 'Unknown' ? 'red' : 'amber');
+  }
   function payloadText(snap) {
     if (snap.format === 'card' && snap.card) {
       var f = (snap.card.fields || []).map(function (x) { return x[0] + '：' + x[1]; }).join('\n');
@@ -349,6 +384,24 @@
       else ob.body = genericText(mode, ob.body);
     }
   }
+  function saveOutboxVersion(ob, reason) {
+    if (!ob || ob.status === 'sent' || (!ob.dirty && ob.version === ob.base_version)) return false;
+    var prev = snapshot(ob);
+    var fromV = ob.version;
+    ob.syncing = true;
+    ob.version = fromV + 1;
+    ob.draft_text = String(ob.body || '');
+    ob.base_version = ob.version;
+    ob.base_hash = obHash(ob);
+    ob.dirty = false;
+    ob.syncing = false;
+    ob.conflict = null;
+    ob.delivery_state = 'QueuedUnsent';
+    ob.revisions.push({ from: fromV, to: ob.version, mode: 'manual', label: reason || '手工编辑', time: clock(), prev: prev, prevV: fromV });
+    S.pf[ob.id] = null; S.blocked[ob.id] = null;
+    S.bumpV = ob.id;
+    return true;
+  }
   function reviseOutbox(id, mode, instr, quiet) {
     var ob = OB(id); if (!ob || ob.status === 'sent') return;
     var prev = snapshot(ob);
@@ -358,6 +411,14 @@
       applyRewrite(ob, mode === 'short' ? 'soft' : 'short');
     }
     ob.version = fromV + 1;
+    ob.draft_text = String(ob.body || '');
+    ob.base_version = ob.version;
+    ob.base_hash = obHash(ob);
+    ob.dirty = false;
+    ob.edit_base = null;
+    ob.syncing = false;
+    ob.conflict = null;
+    ob.delivery_state = 'QueuedUnsent';
     ob.revisions.push({ from: fromV, to: ob.version, mode: mode, label: instr ? '「' + clip(instr, 16) + '」' : MODE_LABEL[mode], time: clock(), prev: prev, prevV: fromV });
     S.pf[id] = null; S.blocked[id] = null;
     S.revOpen[id + ':' + (ob.revisions.length - 1)] = true;
@@ -375,27 +436,26 @@
 
   function rowItem(it) {
     var tone = it.tone === 'red' ? 'red' : (it.tone === 'amber' ? 'amber' : 'ink');
-    var tag = '<div class="row-tag"><span class="dot sm ' + tone + '"></span><span class="' + (tone === 'red' ? 'tone-red' : (tone === 'amber' ? 'tone-amber' : '')) + '">' + esc(it.tag) + '</span></div>';
+    var tag = '<div class="row-tag"><span class="dot sm ' + tone + '"></span><span class="' + (tone === 'red' ? 'tone-red' : (tone === 'amber' ? 'tone-amber' : '')) + '">' + esc(it.tag) + '</span>' +
+      (it.kind === 'outbox' ? '<span class="row-badge vchip">' + esc((OB(it.outboxId) || {}).identity === 'bot' ? '机器人' : '我') + ' v' + ((OB(it.outboxId) || {}).version || 1) + '</span>' : '') + '</div>';
     var title = esc(it.mTitle || it.title);
     if (it.kind === 'event') {
       var ev = findEvent(it.projectId, it.eventId) || {};
       var resp = ev.response ? '<div class="row-resp"><span class="dot sm red"></span><span class="t-red">' + esc(ev.response.label.replace(' · ', ' ')) + '</span><span class="sep">·</span>指派 ' + personLink(ev.assignee) + '<span class="sep">·</span>盯办 ' + personLink(ev.watcher) + '</div>' : '';
       var w = PE(ev.watcher);
-      return '<div class="row pressable" role="button" data-act="event" data-pid="' + it.projectId + '" data-eid="' + it.eventId + '" data-item="' + it.id + '">' + tag +
-        '<div class="row-main"><div class="row-title">' + title + '</div><span class="row-chev">' + ic('chevR') + '</span></div>' +
-        '<div class="row-meta">' + esc(it.mMeta || it.meta) + '</div>' + resp +
+      return '<div class="row pressable">' + tag +
+        '<button class="row-hit" data-act="event" data-pid="' + it.projectId + '" data-eid="' + it.eventId + '" data-item="' + it.id + '"><div class="row-main"><div class="row-title">' + title + '</div><span class="row-chev">' + ic('chevR') + '</span></div>' +
+        '<div class="row-meta">' + esc(it.mMeta || it.meta) + '</div>' + resp + '</button>' +
         '<div class="row-acts"><button class="btn sm" data-act="remind" data-who="' + (ev.watcher || 'zhoumu') + '" data-pid="' + it.projectId + '" data-eid="' + it.eventId + '">' + ic('bell') + '提醒' + esc(w ? w.name : '盯办人') + '盯进</button>' +
         '<button class="btn sm pri" data-act="decide" data-pid="' + it.projectId + '" data-eid="' + it.eventId + '">拍板 · 今晚回退</button></div></div>';
     }
     if (it.kind === 'outbox') {
-      return '<div class="row pressable" role="button" data-act="ob" data-id="' + it.outboxId + '" data-item="' + it.id + '">' + tag +
-        '<div class="row-main"><div class="row-title">' + title + '</div><span class="row-chev">' + ic('chevR') + '</span></div>' +
-        '<div class="row-meta">' + esc(it.mMeta || it.meta) + '</div></div>';
+      return '<div class="row pressable">' + tag + '<button class="row-hit" data-act="ob" data-id="' + it.outboxId + '" data-item="' + it.id + '"><div class="row-main"><div class="row-title">' + title + '</div><span class="row-chev">' + ic('chevR') + '</span></div>' +
+        '<div class="row-meta">' + esc(it.mMeta || it.meta) + '</div></button></div>';
     }
     if (it.kind === 'rule') {
-      return '<div class="row pressable" role="button" data-act="rule" data-id="' + it.waitingId + '" data-item="' + it.id + '">' + tag +
-        '<div class="row-main"><div class="row-title">' + title + '</div><span class="row-chev">' + ic('chevR') + '</span></div>' +
-        '<div class="row-meta">' + esc(it.mMeta || it.meta) + '</div>' +
+      return '<div class="row pressable">' + tag + '<button class="row-hit" data-act="rule" data-id="' + it.waitingId + '" data-item="' + it.id + '"><div class="row-main"><div class="row-title">' + title + '</div><span class="row-chev">' + ic('chevR') + '</span></div>' +
+        '<div class="row-meta">' + esc(it.mMeta || it.meta) + '</div></button>' +
         '<div class="row-acts"><button class="btn sm pri" data-act="rule-yes" data-item="' + it.id + '">收进</button><button class="btn sm quiet" data-act="rule-no" data-item="' + it.id + '">忽略</button></div></div>';
     }
     return '';
@@ -403,8 +463,8 @@
   function rowDone(it) {
     var act = it.kind === 'outbox' ? 'ob' : (it.kind === 'event' ? 'event' : 'rule');
     var attrs = it.kind === 'outbox' ? 'data-id="' + it.outboxId + '"' : (it.kind === 'event' ? 'data-pid="' + it.projectId + '" data-eid="' + it.eventId + '"' : 'data-id="' + it.waitingId + '"');
-    return '<div class="row pressable is-done" role="button" data-act="' + act + '" ' + attrs + '><div class="row-tag"><span class="dot sm ' + (it.doneTone || 'green') + '"></span>' + esc(it.doneLabel || '已处理') + '</div>' +
-      '<div class="row-main"><div class="row-title">' + esc(it.mTitle || it.title) + '</div></div></div>';
+    return '<button class="row pressable is-done" data-act="' + act + '" ' + attrs + '><div class="row-tag"><span class="dot sm ' + (it.doneTone || 'green') + '"></span>' + esc(it.doneLabel || '已处理') + '</div>' +
+      '<div class="row-main"><div class="row-title">' + esc(it.mTitle || it.title) + '</div></div></button>';
   }
 
   function prowCompact(p) {
@@ -695,12 +755,13 @@
   }
 
   function viewHtml(tid, aid) {
-    var f = findArtifact(tid, aid); var a = f.a;
+    var f = findArtifact(tid, aid); if (!f) return '';
+    var a = f.a;
     return '<section class="scr"><header class="tb has-back lined"><button class="back-btn" data-act="back">' + ic('chevL') + '</button>' +
-      '<div class="tb-titles"><div class="tb-title sm mono" style="font-size:14px">' + esc(a.name) + '</div><div class="tb-sub">' + esc(a.title || '') + '</div></div>' +
-      '<div class="tb-actions"><button class="tb-text-btn" data-act="open-browser" data-tid="' + f.tid + '" data-aid="' + aid + '">' + ic('ext').replace('<svg', '<svg style="width:15px;height:15px"') + '系统浏览器</button></div></header>' +
-      '<div class="wv-meta">' + ic('lock') + '隔离 WebView · 无 JS 桥 · 无文件访问 · 按文件独立源</div>' +
-      '<iframe class="wv-frame" title="' + esc(a.name) + '" sandbox="allow-scripts" referrerpolicy="no-referrer" style="color-scheme:' + S.theme + '" srcdoc="' + esc(a.html) + '"></iframe></section>';
+      '<div class="tb-titles"><div class="tb-title sm mono" style="font-size:14px">' + esc(a.name) + '</div><div class="tb-sub">' + esc(a.title || '') + '</div></div></header>' +
+      '<div class="wv-meta">' + ic('globe') + 'S2 制品摘要 · 不在应用内渲染 HTML</div>' +
+      '<div class="scroll"><div class="artifact-summary"><h2>' + esc(a.title || a.name) + '</h2><p>' + esc(a.summary || '这是一个 HTML 制品。使用系统浏览器打开以查看完整内容。') + '</p>' +
+      '<button class="btn pri" data-act="open-browser" data-tid="' + f.tid + '" data-aid="' + aid + '">' + ic('ext') + '使用系统浏览器打开（ACTION_VIEW）</button></div></div></section>';
   }
 
   function viewDoc(tid, aid) {
@@ -808,8 +869,9 @@
 
   // ------------------------------------------------------------------ 抽屉
   function sheetHead(title, sub) {
+    var notice = S.sheetNotice ? '<div class="sheet-inline-status ' + esc(S.sheetNotice.tone || '') + '">' + esc(S.sheetNotice.text) + '</div>' : '';
     return '<div class="grab" data-grab><i></i></div><div class="sh-head"><div><div class="sh-title">' + title + '</div>' + (sub ? '<div class="sh-sub">' + sub + '</div>' : '') + '</div>' +
-      '<button class="icon-btn sh-close" data-act="close-sheet" aria-label="关闭">' + ic('x') + '</button></div>';
+      '<button class="icon-btn sh-close" data-act="close-sheet" aria-label="关闭">' + ic('x') + '</button></div>' + notice;
   }
 
   function fcard(card) {
@@ -830,7 +892,10 @@
     var eyebrow = '<div class="ob-eyebrow"><span class="idchip ' + (ob.identity === 'bot' ? 'bot' : '') + '">' + ic(ob.identity === 'bot' ? 'bot' : 'me') + (ob.identity === 'bot' ? '机器人' : '以我名义') + '</span>' +
       '<span>' + esc(ob.channel) + '</span><span class="vchip ' + (S.bumpV === id ? 'bumped' : '') + '">v' + ob.version + '</span>' +
       '<button class="icon-btn" style="margin:-8px -12px -8px auto" data-act="close-sheet" aria-label="关闭">' + ic('x') + '</button></div>';
-    var toolbar = '<div class="ob-toolbar"><span class="lbl">' + (view === 'card' ? '卡片预览' : '正文') + '</span>' +
+    var editMode = !!S.obEdit[id];
+    var keyboardMode = !!S.keyboard[id];
+    var toolbar = '<div class="ob-toolbar"><span class="lbl">' + (editMode ? '改稿态' : (view === 'card' ? '卡片预览' : '正文预览')) + '</span>' +
+      '<button class="btn sm quiet" data-act="ob-edit" data-id="' + id + '">' + (editMode ? '收起编辑' : '让 AI 改稿') + '</button>' +
       (fs ? '<div class="seg inline"><button class="' + (view === 'text' ? 'on' : '') + '" data-act="ob-view" data-id="' + id + '" data-v="text">纯文本</button><button class="' + (view === 'card' ? 'on' : '') + '" data-act="ob-view" data-id="' + id + '" data-v="card">飞书卡片</button></div>' : '') + '</div>';
     var meta = '';
     if (mail) {
@@ -839,14 +904,15 @@
         '<div><span>主题</span>Re: ' + esc(String(ob.channel).split(' · ')[1] || ob.title) + '</div></div>';
     }
     var content = view === 'card'
-      ? fcard(ob.card) + '<div class="fcard-edit">卡片标题、字段与按钮一并锁入哈希；改卡片内容请用下方「让 AI 改稿」。</div>'
-      : '<textarea class="ob-text" id="ob-text-' + id + '" data-bind="obbody" data-id="' + id + '" ' + (sent ? 'readonly' : '') + '>' + esc(ob.body) + '</textarea>';
+      ? '<div class="' + (!editMode ? 'outbox-preview-collapsed ' : '') + '">' + fcard(ob.card) + '</div><div class="fcard-edit">卡片标题、字段与按钮一并锁入哈希；改卡片内容请用下方「让 AI 改稿」。</div>'
+      : (editMode ? '<textarea class="ob-text" id="ob-text-' + id + '" data-bind="obbody" data-id="' + id + '" ' + (sent ? 'readonly' : '') + '>' + esc(ob.body) + '</textarea>' : '<div class="fcard ob-preview"><div class="fcard-head"><span class="fcard-h">正文预览</span><span class="fcard-tag">v' + ob.version + '</span></div><div class="ob-preview-text">' + esc(clip(ob.body, 240)) + '</div></div>');
 
     var busy = S.aiBusy === id;
-    // 改稿是手机端第一主角：钉在底部拇指区，不必先滚过整张卡片
-    var ai = sent || returned ? '' : '<div class="ai ai-dock"><div class="ai-chips">' + ['short', 'soft', 'due'].map(function (k) { return '<button class="chip sm" data-act="ai-chip" data-id="' + id + '" data-mode="' + k + '" ' + (busy ? 'disabled' : '') + '>' + MODE_LABEL[k] + '</button>'; }).join('') +
+    // 默认态只保留预览和一个改稿入口，改稿态将输入栏贴近抽屉底部
+    var ai = sent || returned || !editMode ? '' : '<div class="ai ai-dock ' + (keyboardMode ? 'keyboard-mode' : '') + '"><div class="ai-chips">' + ['short', 'soft', 'due'].map(function (k) { return '<button class="chip sm" data-act="ai-chip" data-id="' + id + '" data-mode="' + k + '" ' + (busy ? 'disabled' : '') + '>' + MODE_LABEL[k] + '</button>'; }).join('') +
       '<span class="ai-tag">draft · Haiku 5.5</span></div>' +
-      (busy ? '<div class="ai-busy"><span>改稿中 · v' + ob.version + ' → v' + (ob.version + 1) + '</span><span class="shimmer"></span></div>' : composerAi(id)) + '</div>';
+      (busy ? '<div class="ai-busy"><span>改稿中 · v' + ob.version + ' → v' + (ob.version + 1) + '</span><span class="shimmer"></span></div>' : composerAi(id)) +
+      '<button class="btn sm quiet" data-act="keyboard-toggle" data-id="' + id + '">模拟软键盘' + (keyboardMode ? '收起' : '弹起') + '</button></div>';
 
     var revs = ob.revisions.map(function (r, i) {
       var open = !!S.revOpen[id + ':' + i];
@@ -862,22 +928,30 @@
     var pfHtml = pf ? '<div class="pf">' + pf.checks.map(function (c) { return '<div class="pf-row ' + (c.ok ? 'ok' : 'bad') + '">' + ic(c.ok ? 'check' : 'x') + '<span>' + esc(c.t) + '</span></div>'; }).join('') + '</div>' : '';
     var alert = S.blocked[id] ? '<div class="ob-alert">' + ic('alert') + '<span>' + esc(S.blocked[id]) + '</span></div>' : '';
     var cites = (ob.cites || []).length ? '<div class="cites"><div class="block-label" style="margin-bottom:4px">依据</div><ul>' + ob.cites.map(function (c) { return '<li>' + esc(c) + '</li>'; }).join('') + '</ul></div>' : '';
+    var fault = S.demoFault;
+    var faultStatus = fault === 'vps' ? '<div class="sheet-inline-status amber">Mac 离线 · VPS 已接管当前席位，可继续发对话与审批。</div>' : (fault === 'offline' ? '<div class="sheet-inline-status amber">手机离线 · 该审批已排队，TTL 还剩 14 分钟。未发出。</div>' : (fault === 'unknown' ? '<div class="sheet-inline-status red">发送结果不明 · 可能已发出。重试前请先核实对方未收到。</div>' : (fault === 'conflict' ? '<div class="sheet-inline-status red">他端已更新 · 远端 v' + ((ob.version || 1) + 1) + ' 与本地 v' + ob.version + ' 冲突，确认最新版后才能预检。</div><div class="rev-diff">远端最新版：' + esc(ob.conflict && ob.conflict.remoteText || '远端已修改正文') + '<br><br>本地草稿：' + esc(ob.body) + '</div>' : '')));
+    var inlineNotice = S.sheetNotice ? '<div class="sheet-inline-status ' + esc(S.sheetNotice.tone || '') + '">' + esc(S.sheetNotice.text) + '</div>' : '';
 
     var h = obHash(ob);
     var sendLabel = ob.identity === 'bot' ? '以机器人名义发出' : '以我名义发出';
+    if (fault === 'conflict' && !ob.conflict) ob.conflict = { remoteVersion: ob.version + 1, remoteHash: h.slice(0, 12), remoteText: String(ob.body || '') + '（远端新增一句）' };
     var st = S.sending && S.sending.id === id ? S.sending.stage : null;
     var btn;
     if (sent) btn = '<button class="btn lg done" disabled>' + ic('check') + '已发出 · ' + esc(ob.sentAt) + '</button>';
     else if (returned) btn = '<button class="btn lg" disabled>已退回 draft 角色</button>';
+    else if (fault === 'offline') btn = '<button class="btn pri lg" data-act="ob-queue" data-id="' + id + '">排队未发 · TTL 14 分钟</button>';
+    else if (fault === 'unknown' || ob.delivery_state === 'Unknown') btn = '<button class="btn block-red lg" data-act="ob-unknown-confirm" data-id="' + id + '">我已核实对方未收到，允许重试</button>';
+    else if (fault === 'conflict' || ob.delivery_state === 'Conflict') btn = '<button class="btn block-red lg" data-act="ob-conflict-confirm" data-id="' + id + '">确认远端最新版并重新预检</button>';
     else if (st === 'hash') btn = '<button class="btn pri lg" disabled style="opacity:1">' + ic('lock') + '校验哈希锁…</button>';
     else if (st === 'pf') btn = '<button class="btn pri lg" disabled style="opacity:1">干跑预检…</button>';
     else if (st === 'ok') btn = '<button class="btn lg done">' + ic('check') + '已发出</button>';
     else btn = '<button class="btn pri lg" data-act="ob-send" data-id="' + id + '">↑ ' + sendLabel + '</button>';
     var pfState = pf ? (pf.ok ? '<span class="pfs ok">预检 ✓</span>' : '<span class="pfs bad">已阻断</span>') : '';
-    var foot = '<div class="sh-foot ob-foot">' + ai + '<div class="hash">' + ic('lock') + '<span>sha256</span><b id="ob-hash-' + id + '">' + h.slice(0, 12) + '…</b>' + '<span id="ob-pfs-' + id + '">' + pfState + '</span>' +
+    var stateSummary = '<span class="delivery-state">' + esc(deliveryLabel(ob)) + (ob.dirty ? ' · 未保存' : '') + '</span>';
+    var foot = '<div class="sh-foot ob-foot">' + ai + '<div class="hash">' + ic('lock') + '<span class="hash-summary"><span>v' + ob.version + ' · sha256 </span><b id="ob-hash-' + id + '">' + h.slice(0, 12) + '…</b> ' + stateSummary + '</span>' + '<span id="ob-pfs-' + id + '">' + pfState + '</span>' +
       (sent || returned ? '' : '<span class="acts"><button data-act="ob-preflight" data-id="' + id + '">预检</button><button data-act="ob-return" data-id="' + id + '">退回</button></span>') + '</div>' + btn + '</div>';
 
-    return head + '<div class="sh-body" data-sk="ob-' + id + '">' + eyebrow +
+    return head + inlineNotice + '<div class="sh-body" data-sk="ob-' + id + '">' + faultStatus + eyebrow +
       '<div class="ob-title">' + esc(ob.title) + '</div><div class="ob-target">发往 ' + esc(ob.target) + '</div>' +
       toolbar + meta + content + (revs ? '<div class="block-label" style="margin:18px 0 0">改稿记录 <span class="n">' + ob.revisions.length + '</span></div>' + revs : '') + pfHtml + alert + cites + '</div>' + foot;
   }
@@ -926,6 +1000,8 @@
 
   function sheetPerson(id) {
     var pe = PE(id);
+    var related = (pe.projects || []).map(function (pid) { var p = P(pid); return p ? '<button class="person-row" data-act="project" data-pid="' + pid + '"><span class="dot ' + (healthTone(p.health) || 'hollow') + '"></span><span class="person-copy"><span class="person-name">' + esc(p.name) + '</span><span class="person-meta">' + esc(p.summaryLine || p.healthLabel || '') + '</span></span><span class="chev">' + ic('chevR') + '</span></button>' : ''; }).join('');
+    var commitments = (pe.commitments || []).slice().sort(function (a, b) { var r = { overdue: 0, open: 1, done: 2 }; return r[a.status] - r[b.status]; }).slice(0, 4).map(function (c) { return '<div class="cm ' + c.status + '"><div class="cm-t">' + esc(c.text) + '</div><div class="cm-s ' + c.status + '">' + esc(c.status === 'overdue' ? '已超时' : (c.status === 'open' ? '进行中 · ' + c.due : '已完成')) + '</div></div>'; }).join('');
     var chain = pe.chain.map(function (k, i) {
       var c = PE(k); if (!c) return '';
       return (i ? '<span class="chain-link"></span>' : '') + '<button class="chain-node ' + (k === id ? 'me' : '') + '" data-act="person" data-id="' + k + '">' + esc(c.name) + '<span class="role">' + esc(c.role) + '</span></button>';
@@ -937,8 +1013,8 @@
     return '<div class="grab" data-grab><i></i></div><div class="sh-head"><div class="who"><span class="ava lg">' + esc(pe.name.slice(0, 1)) + '</span><div><div class="who-n">' + esc(pe.name) + '</div><div class="who-r">' + esc(pe.role + ' · ' + pe.team + ' · ' + pe.org) + '</div></div></div>' +
       '<button class="icon-btn sh-close" data-act="close-sheet" aria-label="关闭">' + ic('x') + '</button></div>' +
       '<div class="sh-body" data-sk="pe-' + id + '"><div class="sh-label">汇报链</div><div class="chain">' + chain + '</div>' +
-      '<div class="sh-label">人 × 事</div><div class="topo">' + topoSvg(pe) + '</div>' +
-      '<div class="sh-label">承诺与在办</div>' + (cms || '<div class="t-3" style="font-size:13px">暂无记录</div>') + '</div>' +
+      '<div class="sh-label">关联项目</div><div class="people-list">' + (related || '<div class="t-3" style="font-size:13px">暂无关联项目</div>') + '</div>' +
+      '<div class="sh-label">关键承诺</div><div class="commitment-summary">' + (commitments || '暂无进行中的承诺') + '</div></div>' +
       '<div class="sh-foot" style="display:flex;gap:8px"><button class="btn" style="flex:1;height:44px" data-act="draft-dm" data-id="' + id + '">' + ic('chat') + '起草私聊</button>' +
       '<button class="btn pri" style="flex:1;height:44px" data-act="remind" data-who="' + id + '" data-pid="' + (pe.projects[0] || '') + '">' + ic('bell') + '提醒' + esc(pe.name) + '盯进</button></div>';
   }
@@ -983,14 +1059,16 @@
 
   function sheetSeat() {
     var sd = W.seat;
+    var seatOffline = S.demoFault === 'vps';
     var rows = [
-      ['主席位', 'mac-live · agy 1.9.4 · 暖会话', '<span class="dot sm green"></span> 在线 · 12 ms', 'ok'],
+      ['主席位', seatOffline ? 'mac-live · agy 1.9.4 · 心跳中断' : 'mac-live · agy 1.9.4 · 暖会话', seatOffline ? '<span class="dot sm red"></span> 离线 · VPS 兜底' : '<span class="dot sm green"></span> 在线 · 12 ms', seatOffline ? 'warn' : 'ok'],
+      ...(seatOffline ? [['当前席位', 'VPS 兜底 · claude-agent-acp 0.4.2', '<span class="dot sm green"></span> 接管中 · 38 ms', 'ok']] : []),
       ['VPS 兜底', 'claude-agent-acp 0.4.2', '就绪 · 38 ms', ''],
       ['中继', 'ut-relay · Noise NK 端到端', '握手正常 · 0 重放', 'ok'],
       ['代理', 'FlClash · 规则模式', '兼容 · 中继走 443', 'ok'],
       ['本机', 'Pixel-Work · Android Keystore', '已配对 · epoch ' + sd.epoch, 'ok']
     ];
-    var demo = S.narrow ? '<div class="sh-label">演示触发（原型）</div><div class="tags"><button class="tag" data-act="demo-share">系统分享 ACTION_SEND</button><button class="tag" data-act="demo-deeplink">飞书卡片深链</button><button class="tag" data-act="demo-reset">重置演示</button></div>' : '';
+    var demo = '<div class="sh-label">演示容错态（原型）</div><div class="tags"><button class="tag" data-act="fault" data-f="vps">Mac 离线 / VPS 接管</button><button class="tag" data-act="fault" data-f="offline">手机离线 / 排队</button><button class="tag" data-act="fault" data-f="unknown">发送结果不明</button><button class="tag" data-act="fault" data-f="conflict">他端更新冲突</button><button class="tag" data-act="fault" data-f="normal">恢复正常</button></div>' + (S.narrow ? '<div class="tags"><button class="tag" data-act="demo-share">系统分享 ACTION_SEND</button><button class="tag" data-act="demo-deeplink">飞书卡片深链</button><button class="tag" data-act="demo-reset">重置演示</button></div>' : '');
     return sheetHead('席位与连接', 'Hub ' + esc(sd.hubId) + ' · ' + esc(sd.hubVersion)) +
       '<div class="sh-body">' + rows.map(function (r) {
         return '<div class="kvrow"><div><div class="k">' + r[0] + '</div><div class="v">' + esc(r[1]) + '</div></div><div class="r ' + r[3] + '" style="display:flex;align-items:center;gap:6px">' + r[2] + '</div></div>';
@@ -1281,6 +1359,7 @@
     if (!S.sheet) return;
     var wrap = $('#sheet-layer .sh-wrap:not(.leaving)');
     S.sheet = null;
+    S.sheetNotice = null;
     S.sending = null;
     if (wrap) {
       wrap.classList.add('leaving');
@@ -1304,6 +1383,13 @@
 
   // ------------------------------------------------------------------ Toast（单槽）
   function toast(text, tone, action) {
+    if (S.sheet) {
+      S.sheetNotice = { text: text, tone: tone || '' };
+      render();
+      clearTimeout(S.sheetNoticeT);
+      S.sheetNoticeT = setTimeout(function () { S.sheetNotice = null; render(); }, action ? 3800 : 2600);
+      return;
+    }
     var slot = $('#toast-slot');
     var id = ++S.toastSeq;
     S.toastFn = action ? action.fn : null;
@@ -1335,6 +1421,7 @@
         title: '提醒' + pe.name + '盯进' + (ev ? '：' + (ev.short || '现场卡点') : ''), format: 'text', versions: [], version: 1, status: 'queued_unsent', preflight: null,
         cites: ev ? [ev.source + ' ' + ev.time, '一键「提醒' + pe.name + '盯进」生成'] : ['人物拓扑 · ' + pe.name], createdAt: clock(), body: body, originalBody: body, revisions: []
       };
+      initOutboxState(ob);
       W.outbox.push(ob);
       var item = { id: 'ti-' + id, kind: 'outbox', outboxId: id, projectId: ob.projectId, tag: '待批外发 · 以我名义 · 飞书私聊', tone: 'amber', title: ob.title, mTitle: ob.title, mMeta: ((P(ob.projectId) || {}).name || '') + ' · 由一键提醒生成 · ' + clock(), status: 'pending' };
       var idx = W.todayItems.findIndex(function (i) { return i.eventId === eid; });
@@ -1360,10 +1447,19 @@
 
   function doSend(id) {
     var ob = OB(id); if (!ob || S.sending) return;
+    if (S.demoFault === 'offline') { ob.delivery_state = 'QueuedUnsent'; toast('手机离线 · 已排队，TTL 14 分钟 · 未发出', 'amber'); render(); return; }
+    if (S.demoFault === 'unknown' || ob.delivery_state === 'Unknown') { ob.delivery_state = 'Unknown'; render(); return; }
+    if (S.demoFault === 'conflict' || ob.delivery_state === 'Conflict') { ob.delivery_state = 'Conflict'; render(); return; }
+    if (ob.dirty || ob.version !== ob.base_version) {
+      saveOutboxVersion(ob, '发送前保存编辑');
+      render();
+      toast('已保存为 v' + ob.version + ' · 重新预检', 'amber');
+    }
+    ob.delivery_state = 'Preflight';
     S.sending = { id: id, stage: 'hash' }; S.blocked[id] = null; render();
     setTimeout(function () {
       if (!S.sheet || S.sheet.id !== id) { S.sending = null; return; }
-      S.sending.stage = 'pf'; render();
+      ob.delivery_state = 'Preflight'; S.sending.stage = 'pf'; render();
       setTimeout(function () {
         if (!S.sheet || S.sheet.id !== id) { S.sending = null; return; }
         var r = runPreflight(ob);
@@ -1371,16 +1467,15 @@
         if (!r.ok) {
           var bad = r.checks.find(function (c) { return !c.ok; });
           S.blocked[id] = '没有发出。' + bad.t + '——改掉后再发；哈希会随改动重算。';
-          S.sending = null; render();
+          ob.delivery_state = 'QueuedUnsent'; S.sending = null; render();
           var b = $('.sheet .sh-body'); if (b) b.scrollTop = b.scrollHeight;
           toast('已阻断 · 预检未通过', 'red');
           return;
         }
-        S.sending.stage = 'ok'; render();
+        ob.delivery_state = 'Sending'; S.sending.stage = 'ok'; render();
         setTimeout(function () {
-          ob.status = 'sent'; ob.sentAt = clock(); ob.sentHash = r.hash;
+          ob.status = 'sent'; ob.delivery_state = 'Sent'; ob.sentAt = clock(); ob.sentHash = r.hash; ob.base_hash = r.hash; ob.base_version = ob.version;
           markItems(function (it) { return it.outboxId === id; }, '已发出 · ' + ob.sentAt);
-          // 拍板草稿发出 = 对应的无对话事件已定夺
           markItems(function (it) {
             if (it.kind !== 'event') return false;
             var e = findEvent(it.projectId, it.eventId);
@@ -1559,6 +1654,7 @@
 
   function deepLink(id) {
     S.notif = null; renderNotif();
+    if (!OB(id)) { toast('事项已失效或无权查看', 'red'); return; }
     if (S.sheet) { var w = $('#sheet-layer .sh-wrap'); if (w) w.remove(); S.sheet = null; }
     S.tab = 'today'; S.stack = []; $('#page-layer').innerHTML = '';
     openSheet({ k: 'outbox', id: id });
@@ -1673,6 +1769,30 @@
     'attach': function () { toast('附件 · 相册 / 文件 / 拍照（原型不取真实文件）'); },
     'model': function () { openSheet({ k: 'model' }); },
     'set-model': function (d) { S.model = d.id; closeSheet(); toast('主对话模型 · ' + D.getModelPreset(d.id).label); },
+    'ob-edit': function (d) {
+      var ob = OB(d.id); if (!ob || ob.status === 'sent') return;
+      S.obEdit[d.id] = !S.obEdit[d.id];
+      if (S.obEdit[d.id]) ob.edit_base = snapshot(ob);
+      render();
+    },
+    'keyboard-toggle': function (d) { S.keyboard[d.id] = !S.keyboard[d.id]; render(); },
+    'fault': function (d) {
+      S.demoFault = d.f || 'normal';
+      var ob = S.sheet && S.sheet.k === 'outbox' ? OB(S.sheet.id) : null;
+      if (ob && S.demoFault === 'unknown') ob.delivery_state = 'Unknown';
+      if (ob && S.demoFault === 'conflict') ob.delivery_state = 'Conflict';
+      if (ob && S.demoFault === 'normal' && ob.delivery_state !== 'Sent') { ob.delivery_state = 'QueuedUnsent'; ob.conflict = null; }
+      render();
+    },
+    'ob-queue': function (d) { var ob = OB(d.id); if (ob) { ob.delivery_state = 'QueuedUnsent'; toast('已排队 · TTL 14 分钟 · 未发出', 'amber'); render(); } },
+    'ob-unknown-confirm': function (d) {
+      var ob = OB(d.id); if (!ob || !window.confirm('请确认你已核实对方未收到。这次发送结果可能已经成功。继续重试吗？')) return;
+      ob.delivery_state = 'QueuedUnsent'; S.demoFault = 'normal'; render(); toast('已确认未收到 · 可以重新预检', 'amber');
+    },
+    'ob-conflict-confirm': function (d) {
+      var ob = OB(d.id); if (!ob || !window.confirm('确认采用远端最新版，并丢弃冲突标记吗？')) return;
+      ob.version = (ob.conflict && ob.conflict.remoteVersion) || (ob.version + 1); ob.body = (ob.conflict && ob.conflict.remoteText) || ob.body; ob.draft_text = ob.body; ob.base_version = ob.version; ob.base_hash = obHash(ob); ob.dirty = false; ob.conflict = null; ob.delivery_state = 'QueuedUnsent'; S.demoFault = 'normal'; render(); toast('已确认远端最新版 · 请重新预检', 'amber');
+    },
     'ob-view': function (d) {
       var ob = OB(d.id); if (ob.status === 'sent') return;
       if (d.v === 'text' && ob.format === 'card') { ob.format = 'text'; ob.body = D.cardToPlain(ob.card); }
@@ -1694,7 +1814,12 @@
       toast('已撤回到 v' + ob.version + ' · 哈希已重算');
     },
     'ob-preflight': function (d) {
-      var r = runPreflight(OB(d.id)); S.pf[d.id] = r;
+      var ob = OB(d.id);
+      if (ob.dirty || ob.version !== ob.base_version) { saveOutboxVersion(ob, '预检前保存编辑'); }
+      if (ob.conflict || S.demoFault === 'conflict' || ob.delivery_state === 'Conflict') { toast('版本冲突 · 先确认远端最新版', 'red'); render(); return; }
+      if (S.demoFault === 'offline') { ob.delivery_state = 'QueuedUnsent'; toast('手机离线 · 只能排队，未发出', 'amber'); render(); return; }
+      ob.delivery_state = 'Preflight';
+      var r = runPreflight(ob); S.pf[d.id] = r;
       S.blocked[d.id] = r.ok ? null : '预检未通过：' + r.checks.find(function (c) { return !c.ok; }).t;
       render();
       var b = $('.sheet .sh-body'); if (b) b.scrollTo({ top: b.scrollHeight, behavior: 'smooth' });
@@ -1702,7 +1827,7 @@
     },
     'ob-send': function (d) { doSend(d.id); },
     'ob-return': function (d) {
-      var ob = OB(d.id); ob.status = 'returned';
+      var ob = OB(d.id); ob.status = 'returned'; ob.delivery_state = 'Conflict';
       markItems(function (it) { return it.outboxId === d.id; }, '已退回 draft 角色重写', 'ink');
       closeSheet();
       toast('已退回 · draft 角色会按依据重写');
@@ -1771,7 +1896,8 @@
     else if (b === 'sharenote') { S.share.note = t.value; }
     else if (b === 'obbody') {
       var ob = OB(t.getAttribute('data-id'));
-      ob.body = t.value; S.pf[ob.id] = null; S.blocked[ob.id] = null;
+      if (!ob.edit_base) ob.edit_base = snapshot(ob);
+      ob.body = t.value; ob.draft_text = t.value; ob.dirty = t.value !== payloadText(ob.edit_base); ob.delivery_state = 'QueuedUnsent'; S.pf[ob.id] = null; S.blocked[ob.id] = null;
       autoGrow(t);
       var hEl = document.getElementById('ob-hash-' + ob.id); if (hEl) hEl.textContent = obHash(ob).slice(0, 12) + '…';
       var pEl = document.getElementById('ob-pfs-' + ob.id); if (pEl) pEl.innerHTML = '<span class="pfs">已改 · 待预检</span>';
@@ -1840,6 +1966,8 @@
   // ------------------------------------------------------------------ 链接直达（也用于截图验收）：#tab=main&sheet=outbox:ob-hd-card&theme=dark
   function applyHash() {
     var h = (location.hash || '').replace(/^#/, '');
+    var custom = h.match(/^untread:\/\/item\/(.+)$/) || String(location.href).match(/untread:\/\/item\/([^#?]+)/);
+    if (custom) h = 'item=' + encodeURIComponent(custom[1]);
     if (!h) return;
     var q = {};
     h.split('&').forEach(function (kv) { var i = kv.indexOf('='); if (i > 0) q[kv.slice(0, i)] = decodeURIComponent(kv.slice(i + 1)); else if (kv) q[kv] = '1'; });
@@ -1850,7 +1978,7 @@
     if (q.thread) S.stack.push({ k: 'thread', tid: q.thread });
     if (q.diff) S.stack.push({ k: 'diff', tid: q.diff, fi: +(q.fi || 0) });
     if (q.html) { var hp = q.html.split(':'); S.stack.push({ k: 'html', tid: hp[0], aid: hp[1] }); }
-    if (q.item) { S.sheet = { k: 'outbox', id: q.item }; }
+    if (q.item) { if (OB(q.item)) S.sheet = { k: 'outbox', id: q.item }; else S.pendingDeepLink = q.item; }
     if (q.sheet) {
       var sp = q.sheet.split(':');
       if (sp[0] === 'share') { var x = SHARES[+(sp[1] || 0)]; S.shareIdx = +(sp[1] || 0) + 1; S.share = { idx: +(sp[1] || 0), dest: 'project', pid: x.suggest || 'huanan-wms', note: '' }; S.sheet = { k: 'share', id: sp[1] || '0' }; }
@@ -1867,5 +1995,6 @@
   applyHash();
   fit();
   render();
+  if (S.pendingDeepLink) { toast('事项已失效或无权查看', 'red'); S.pendingDeepLink = null; }
   setInterval(function () { $('#statusbar .sb-time').textContent = clock(); }, 20000);
 })();
