@@ -48,6 +48,10 @@ pub struct StatusFile {
     pub triage: bool,
     pub card_stream: bool,
     pub agent_home: bool,
+    #[serde(default)]
+    pub kb_engine: String,
+    #[serde(default)]
+    pub kb_capture_queue_pending: u64,
 }
 
 impl StatusFile {
@@ -206,6 +210,33 @@ async fn sample(src: &Sources, started_at: i64) -> StatusFile {
         triage,
         card_stream,
         agent_home,
+        kb_engine: kb_engine_name(&src.home),
+        kb_capture_queue_pending: crate::kb::capture_pending(
+            &src.home.root().join("migration-capture.sqlite"),
+        ),
+    }
+}
+
+fn kb_engine_name(home: &UtHome) -> String {
+    let native = std::env::var_os("UT_KB_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.root().join("ut-kb.sqlite"));
+    if crate::kb::NativeKbBridge::new(&native)
+        .status(crate::kb::KbScope::Owner)
+        .available
+    {
+        return "native_ut_kb".into();
+    }
+    let legacy = std::env::var_os("UT_LEGACY_KB_DB")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.root().join("legacy-kb").join("kb.sqlite"));
+    if crate::kb::LegacyKbBridge::new(&legacy)
+        .status(crate::kb::KbScope::Owner)
+        .available
+    {
+        "legacy_bridge".into()
+    } else {
+        "offline".into()
     }
 }
 

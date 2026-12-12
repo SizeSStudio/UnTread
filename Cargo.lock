@@ -6536,6 +6536,7 @@ dependencies = [
  "tracing-subscriber",
  "unicode-normalization",
  "url",
+ "ut-kb",
  "ut-protocol",
  "zeroize",
 ]

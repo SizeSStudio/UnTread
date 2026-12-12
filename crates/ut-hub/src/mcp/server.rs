@@ -42,7 +42,7 @@ use super::token::{
 };
 use super::tools;
 use crate::config::roles::RolesHandle;
-use crate::kb::{KbScope, LegacyKbBridge, evaluate_kb_scope};
+use crate::kb::{KbRouter, KbScope, LegacyKbBridge, evaluate_kb_scope};
 use crate::memory::{LONG_TERM_RULES_PATH, MemoryRepo, render_managed_block};
 use crate::store::{Store, StoreError};
 
@@ -57,7 +57,7 @@ pub struct UntreadMcp {
     outbox: Arc<dyn OutboxPort>,
     secrets: Arc<SecretRegistry>,
     memory: Option<Arc<MemoryRepo>>,
-    legacy_kb: Option<Arc<LegacyKbBridge>>,
+    kb: Option<Arc<KbRouter>>,
 }
 
 impl std::fmt::Debug for UntreadMcp {
@@ -85,7 +85,7 @@ impl UntreadMcp {
             outbox,
             secrets,
             memory: None,
-            legacy_kb: None,
+            kb: None,
         }
     }
 
@@ -100,7 +100,12 @@ impl UntreadMcp {
     }
 
     pub fn with_legacy_kb(mut self, bridge: Arc<LegacyKbBridge>) -> Self {
-        self.legacy_kb = Some(bridge);
+        self.kb = Some(Arc::new(KbRouter::new(None, Some((*bridge).clone()))));
+        self
+    }
+
+    pub fn with_kb(mut self, router: Arc<KbRouter>) -> Self {
+        self.kb = Some(router);
         self
     }
 
@@ -143,7 +148,7 @@ impl UntreadMcp {
     ) -> Result<Vec<Tool>, TokenError> {
         let verified = self.tokens.verify(token, now_override_ms).await?;
         let mut tools: Vec<Tool> = visible_tools(&verified).map(tool_definition).collect();
-        if self.legacy_kb.is_some() && kb_ceiling(&verified).is_ok() {
+        if self.kb.is_some() && kb_ceiling(&verified).is_ok() {
             tools.extend(KB_TOOL_NAMES.into_iter().map(tool_definition_kb));
         }
         Ok(tools)
@@ -416,71 +421,14 @@ impl UntreadMcp {
         if !ceiling.allows(requested) {
             return Err("denied: requested KB scope exceeds caller scope ceiling".into());
         }
-        let Some(bridge) = &self.legacy_kb else {
-            return Ok(
-                json!({"provenance":{"source":"legacy_ts","freshness":"offline","last_updated_at":null,"migration_epoch":"rust-v030","scope":requested.as_str(),"capture_queue_pending":0},"offline":true,"reason":"legacy KB bridge is not configured"}),
-            );
+        let Some(router) = &self.kb else {
+            return Ok(json!({
+                "offline": true,
+                "reason": "native ut-kb and legacy KB are unavailable",
+                "provenance": {"source":"offline","freshness":"offline","last_updated_at":null,"migration_epoch":"rust-v030","scope":requested.as_str(),"capture_queue_pending":0}
+            }));
         };
-        let result = match name {
-            "kb_overview" => bridge.overview(requested),
-            "kb_browse" => bridge.browse(
-                requested,
-                args.get("entity_id").and_then(Value::as_str),
-                args.get("domain").and_then(Value::as_str),
-                args.get("kind").and_then(Value::as_str),
-                args.get("lifecycle").and_then(Value::as_str),
-                args.get("limit").and_then(Value::as_u64).unwrap_or(30) as u32,
-            ),
-            "kb_outline" => bridge.outline(
-                requested,
-                args.get("artifact_id")
-                    .and_then(Value::as_str)
-                    .ok_or("kb_outline requires artifact_id")?,
-            ),
-            "kb_read_chunk" => bridge.read_chunk(
-                requested,
-                args.get("artifact_id")
-                    .and_then(Value::as_str)
-                    .ok_or("kb_read_chunk requires artifact_id")?,
-                args.get("chunk_id").and_then(Value::as_i64),
-            ),
-            "kb_claims" => bridge.claims(
-                requested,
-                args.get("entity_id").and_then(Value::as_str),
-                args.get("artifact_id").and_then(Value::as_str),
-                args.get("limit").and_then(Value::as_u64).unwrap_or(120) as u32,
-            ),
-            "kb_search" => bridge.search(
-                requested,
-                args.get("query")
-                    .and_then(Value::as_str)
-                    .ok_or("kb_search requires query")?,
-                args.get("domain").and_then(Value::as_str),
-                args.get("limit").and_then(Value::as_u64).unwrap_or(8) as u32,
-                args.get("token_budget")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(4000) as u32,
-            ),
-            "kb_evidence_bundle" => bridge.evidence_bundle(
-                requested,
-                args.get("entity_id")
-                    .and_then(Value::as_str)
-                    .ok_or("kb_evidence_bundle requires entity_id")?,
-                args.get("max_docs").and_then(Value::as_u64).unwrap_or(16) as u32,
-            ),
-            _ => Err(format!("unknown KB tool: {name}")),
-        };
-        match result {
-            Ok(value) => Ok(value),
-            Err(reason)
-                if reason.starts_with("legacy KB offline:")
-                    || reason.contains("unable to open") =>
-            {
-                let status = bridge.status(requested);
-                Ok(json!({"offline": true, "reason": reason, "provenance": status.provenance}))
-            }
-            Err(reason) => Err(reason),
-        }
+        router.call(requested, name, &args)
     }
 
     fn require_memory(&self) -> Result<&Arc<MemoryRepo>, String> {

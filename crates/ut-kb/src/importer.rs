@@ -4,6 +4,7 @@ use crate::store::{Store, StoreError, rebuild_fts};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -19,6 +20,10 @@ pub enum ImportError {
     Json(#[from] serde_json::Error),
     #[error("source database not found: {0}")]
     Missing(PathBuf),
+    #[error("invalid vault hash: {0}")]
+    InvalidVaultHash(String),
+    #[error("vault hash mismatch: expected {expected}, got {actual}")]
+    VaultHashMismatch { expected: String, actual: String },
 }
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct ImportReport {
@@ -33,6 +38,11 @@ pub struct ImportReport {
     pub relations: u64,
     pub blobs_verified: u64,
     pub overrides: u64,
+    pub captures: u64,
+    pub project_files: u64,
+    pub patrols: u64,
+    pub sessions: u64,
+    pub unknown_captures: u64,
     pub idempotent: bool,
 }
 #[derive(Debug, Clone)]
@@ -73,6 +83,45 @@ impl Importer {
         .map_err(ImportError::Store)?;
         Ok(report)
     }
+    pub fn verify_vault(
+        &self,
+        dest: &Store,
+        vault_dir: impl AsRef<Path>,
+    ) -> Result<u64, ImportError> {
+        let pool = dest.read_pool()?;
+        let conn = pool.connection()?;
+        let mut stmt =
+            conn.prepare("SELECT blob_sha256, domain FROM artifacts WHERE blob_sha256 != ''")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut verified = 0;
+        for row in rows {
+            let (hash, domain) = row?;
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(ImportError::InvalidVaultHash(hash));
+            }
+            let namespace = if domain == "study:personal" {
+                "personal"
+            } else {
+                "work"
+            };
+            let path = vault_dir
+                .as_ref()
+                .join(namespace)
+                .join(&hash[..2])
+                .join(&hash);
+            let bytes = std::fs::read(path)?;
+            let actual = hex::encode(Sha256::digest(bytes));
+            if actual != hash.to_lowercase() {
+                return Err(ImportError::VaultHashMismatch {
+                    expected: hash,
+                    actual,
+                });
+            }
+            verified += 1;
+        }
+        Ok(verified)
+    }
+
     pub fn import_capture_queue(
         &self,
         capture: impl AsRef<Path>,
@@ -92,19 +141,23 @@ impl Importer {
             idempotent: true,
             ..Default::default()
         };
+        let mut imported_ids = Vec::new();
         dest.transaction(|tx| {
             let mut st = src
-                .prepare("SELECT capture_id,payload_json FROM captures ORDER BY seq")
+                .prepare("SELECT capture_id,source_kind,payload_json FROM captures WHERE imported_at IS NULL ORDER BY seq")
                 .map_err(StoreError::from)?;
             let entries = st
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))
                 .map_err(StoreError::from)?;
             for entry in entries {
-                let (capture_id, payload) = entry.map_err(StoreError::from)?;
+                let (capture_id, source_kind, payload) = entry.map_err(StoreError::from)?;
                 let value: Value = serde_json::from_str(&payload)
                     .map_err(|error| StoreError::Invalid(error.to_string()))?;
-                self.import_payload(tx, &capture_id, &value, &mut report)
+                self.import_payload(tx, &capture_id, &source_kind, &value, &mut report)
                     .map_err(|error| StoreError::Invalid(error.to_string()))?;
+                report.captures += 1;
+                // Keep the queue row for marking after the destination transaction commits.
+                imported_ids.push(capture_id);
             }
             tx.execute(
                 "INSERT OR REPLACE INTO meta(key,value) VALUES('migration_epoch',?)",
@@ -113,6 +166,16 @@ impl Importer {
             Ok(())
         })
         .map_err(ImportError::Store)?;
+        // The queue is deliberately a separate database; update it only after the imported
+        // transaction commits so a failed import remains retryable.
+        if let Ok(queue) = Connection::open(path) {
+            for capture_id in imported_ids {
+                queue.execute(
+                    "UPDATE captures SET imported_at = unixepoch() WHERE capture_id = ? AND imported_at IS NULL",
+                    [&capture_id],
+                )?;
+            }
+        }
         Ok(report)
     }
     fn import_tables(
@@ -327,33 +390,58 @@ impl Importer {
         &self,
         tx: &rusqlite::Transaction<'_>,
         capture_id: &str,
+        source_kind: &str,
         value: &Value,
         r: &mut ImportReport,
     ) -> Result<(), ImportError> {
-        if let Some(obj) = value.as_object() {
+        let obj = value.as_object();
+        match source_kind {
+            "project_file" => {
+                r.project_files += 1;
+                if let Some(obj) = obj {
+                    // Project file captures are observations, not authority. Preserve a safe
+                    // entity breadcrumb only when the producer supplied all required fields.
+                    if let (Some(id), Some(name)) = (
+                        obj.get("root_path").and_then(Value::as_str),
+                        obj.get("name").and_then(Value::as_str),
+                    ) {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO entities(id,kind,domain,name,summary) VALUES(?,?,?,?,?)",
+                            params![format!("project:{id}"), "project", "work:project", name, ""],
+                        )?;
+                    }
+                }
+            }
+            "patrol" => r.patrols += 1,
+            "session" | "session_turn" => r.sessions += 1,
+            "" => {}
+            _ => r.unknown_captures += 1,
+        }
+        if let Some(obj) = obj {
+            // Also accept table-shaped payloads from older capture producers.
             for (table, rows) in obj {
-                if let Some(rows) = rows.as_array() {
-                    for row in rows {
-                        match table.as_str() {
-                            "entities" => {
-                                if let (Some(id), Some(kind), Some(domain), Some(name)) = (
-                                    row.get("id").and_then(Value::as_str),
-                                    row.get("kind").and_then(Value::as_str),
-                                    row.get("domain").and_then(Value::as_str),
-                                    row.get("name").and_then(Value::as_str),
-                                ) {
-                                    tx.execute("INSERT OR REPLACE INTO entities(id,kind,domain,name,summary) VALUES(?,?,?,?,?)",params![id,kind,domain,name,row.get("summary").and_then(Value::as_str).unwrap_or("")])?;
-                                    r.entities += 1;
-                                }
-                            }
-                            _ => {
-                                let _ = capture_id;
-                            }
-                        }
+                let Some(rows) = rows.as_array() else {
+                    continue;
+                };
+                for row in rows {
+                    if table == "entities"
+                        && let (Some(id), Some(kind), Some(domain), Some(name)) = (
+                            row.get("id").and_then(Value::as_str),
+                            row.get("kind").and_then(Value::as_str),
+                            row.get("domain").and_then(Value::as_str),
+                            row.get("name").and_then(Value::as_str),
+                        )
+                    {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO entities(id,kind,domain,name,summary) VALUES(?,?,?,?,?)",
+                            params![id, kind, domain, name, row.get("summary").and_then(Value::as_str).unwrap_or("")],
+                        )?;
+                        r.entities += 1;
                     }
                 }
             }
         }
+        let _ = capture_id;
         Ok(())
     }
 }

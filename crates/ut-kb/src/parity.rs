@@ -3,6 +3,7 @@
 use crate::store::{ReadPool, StoreError};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 use thiserror::Error;
 
@@ -65,6 +66,14 @@ pub fn compare(
     legacy_path: impl AsRef<Path>,
     native: &ReadPool,
 ) -> Result<ParityReport, ParityError> {
+    compare_with_vault(legacy_path, native, None)
+}
+
+pub fn compare_with_vault(
+    legacy_path: impl AsRef<Path>,
+    native: &ReadPool,
+    vault_dir: Option<&Path>,
+) -> Result<ParityReport, ParityError> {
     let legacy = open_legacy(legacy_path.as_ref())?;
     let native_conn = native.connection()?;
     let old = counts(&legacy, "chunks")?;
@@ -93,7 +102,8 @@ pub fn compare(
         legacy: old,
         native: new,
         lifecycle_match,
-        vault_hashes_match: compare_vault_hashes(&legacy, &native_conn)?,
+        vault_hashes_match: compare_vault_hashes(&legacy, &native_conn)?
+            && vault_dir.is_none_or(|dir| verify_vault_files(&native_conn, dir)),
         private_self_work_only_zero,
         zero_hit_differences: compare_zero_hit_queries(&legacy, &native_conn)?,
     })
@@ -111,6 +121,37 @@ fn compare_vault_hashes(legacy: &Connection, native: &Connection) -> Result<bool
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
     Ok(old_rows == new_rows)
+}
+
+fn verify_vault_files(native: &Connection, vault_dir: &Path) -> bool {
+    let mut stmt =
+        match native.prepare("SELECT blob_sha256, domain FROM artifacts WHERE blob_sha256 != ''") {
+            Ok(stmt) => stmt,
+            Err(_) => return false,
+        };
+    let rows = match stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
+        Ok(rows) => rows,
+        Err(_) => return false,
+    };
+    for row in rows.flatten() {
+        let (hash, domain) = row;
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+        let namespace = if domain == "study:personal" {
+            "personal"
+        } else {
+            "work"
+        };
+        let path = vault_dir.join(namespace).join(&hash[..2]).join(&hash);
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        if hex::encode(Sha256::digest(bytes)) != hash.to_lowercase() {
+            return false;
+        }
+    }
+    true
 }
 
 fn compare_zero_hit_queries(
