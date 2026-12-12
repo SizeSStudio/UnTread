@@ -2954,3 +2954,32 @@
             }));
         }
     }
+
+    #[test]
+    fn designme_queue_diff_sources_and_two_stage_escape_are_deterministic() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let groups = app.approval_queue_groups();
+        assert!(groups.iter().any(|g| g.id == "needs-you" && g.count > 0));
+        assert!(!groups.iter().any(|g| g.id == "done"));
+        assert!(!groups.iter().any(|g| g.count == 0));
+
+        let id = OutboxId::from("ob_harbor_vendor_2");
+        app.set_ai_hunks(id.clone(), "第一段\n\n旧第二段", "第一段\n\n新第二段");
+        assert_eq!(app.remaining_ai_hunks(&id), 1);
+        assert!(app.decide_ai_hunk(&id, 1, true));
+        assert_eq!(app.remaining_ai_hunks(&id), 0);
+        assert!(app.save_reviewed_ai_hunks(id.clone()));
+        assert!(app.outbox_has_unsaved_edits(&id) || app.session.store.outbox[&id].draft_version > 1);
+
+        let project = ProjectId::from("proj-harbor-roster");
+        assert!(app.source_stack_for_project(&project).len() >= 3);
+        app.set_source_filter(SourceFilter::Messages);
+        assert!(app.filtered_source_stack_for_project(&project).iter().all(|s| s.kind.contains("feishu") || s.kind.contains("chat")));
+
+        app.open_command_palette();
+        app.set_command_palette_query("项目");
+        assert!(app.escape_command_palette());
+        assert!(app.command_palette_open && app.command_palette_query.is_empty());
+        assert!(app.escape_command_palette());
+        assert!(!app.command_palette_open);
+    }

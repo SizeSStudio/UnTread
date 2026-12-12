@@ -47,6 +47,12 @@ impl DesktopAppState {
         };
         if ob.draft_version == expected_version {
             self.pending_ai_revise_syncs.remove(&outbox_id);
+            let before = self
+                .outbox_drafts
+                .get(&outbox_id)
+                .map(|draft| draft.base_text.clone())
+                .unwrap_or_default();
+            self.set_ai_hunks(outbox_id.clone(), &before, &ob.text);
             self.outbox_drafts.insert(
                 outbox_id.clone(),
                 OutboxDraftBuffer {

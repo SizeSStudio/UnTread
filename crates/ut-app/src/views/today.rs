@@ -6,8 +6,8 @@
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    DesktopAppState, InspectorState, ProjectTab, TodayBoardTab, UNGROUPED_PROJECT_LABEL,
-    format_channel, format_patrol_status, format_waiting_kind,
+    ApprovalQueueGroup, DesktopAppState, InspectorState, ProjectTab, TodayBoardTab,
+    UNGROUPED_PROJECT_LABEL, format_channel, format_patrol_status, format_waiting_kind,
 };
 use ut_protocol::api::types::{ApprovalId, OutboxId};
 use ut_protocol::api::views::{
@@ -246,6 +246,7 @@ pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
                 .collect::<Vec<_>>()
         })
     });
+    let queue_groups = computed(move || store.read(|app| app.approval_queue_groups()));
     let board_tab = computed(move || store.read(|app| app.today_board_tab));
     let board_projects = computed(move || {
         store.read(|app| {
@@ -303,7 +304,34 @@ pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
                             .text_color(ui::muted_fg),
                         ),
                 )
-                // 2. Decision queue (`待你定夺`)
+                // 2. Unified approval queue with empty groups hidden.
+                .child(
+                    view()
+                        .test_id("approval-queue-groups")
+                        .gap_2()
+                        .child(each(
+                            queue_groups,
+                            |g: &ApprovalQueueGroup| g.id,
+                            |g_sig, _| {
+                                view()
+                                    .test_id(g_sig.get_untracked().id)
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .px_3()
+                                    .py_2()
+                                    .border_b_1()
+                                    .border_color(ui::border_color)
+                                    .child(text(move || {
+                                        g_sig.with(|g| SharedString::from(g.title))
+                                    }).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(ui::fg))
+                                    .child(text(move || {
+                                        g_sig.with(|g| SharedString::from(format!("{}", g.count)))
+                                    }).text_xs().text_color(ui::muted_fg))
+                            },
+                        )),
+                )
+                // 3. Decision queue (`待你定夺`)
                 .child(
                     view()
                         .gap_3()

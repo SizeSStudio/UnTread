@@ -4,7 +4,8 @@
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    FailedUnsentMessage, InspectorState, ThreadArtifactTab, format_thread_status,
+    FailedUnsentMessage, InspectorState, SourceFilter, SourceStackItem, ThreadArtifactTab,
+    format_thread_status,
 };
 use ut_client::diff_parser::extract_html_paths;
 use ut_protocol::api::types::LaneId;
@@ -14,7 +15,10 @@ use crate::store::AppStore;
 use crate::ui::{
     self,
     composer::{ComposerCallbacks, chat_composer},
-    controls::{action_button, empty_state, pill_badge, quiet_button, section_label, status_dot},
+    controls::{
+        action_button, chip_button, empty_state, pill_badge, quiet_button, section_label,
+        status_dot,
+    },
     markdown::streaming_markdown_view,
 };
 use crate::views::waiting::thread_inline_waiting_strip;
@@ -523,6 +527,93 @@ fn failed_unsent_card(store: AppStore, entry: ReadSignal<FailedUnsentMessage>) -
         ))
 }
 
+pub(crate) fn source_stack_view(
+    store: AppStore,
+    items: Memo<Vec<SourceStackItem>>,
+    expanded: Memo<bool>,
+    filter: Memo<SourceFilter>,
+) -> impl IntoElement {
+    view()
+        .test_id("source-stack")
+        .gap_2()
+        .child(quiet_button(
+            "source-stack-toggle",
+            move || {
+                SharedString::from(format!(
+                    "{} 个来源 · KB / 消息 / 文件",
+                    items.with(Vec::len)
+                ))
+            },
+            move || expanded.get(),
+            || false,
+            move || store.toggle_source_stack(),
+        ))
+        .child(when(
+            move || expanded.get(),
+            move || {
+                view()
+                    .gap_2()
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap_1p5()
+                            .child(chip_button(
+                                "source-filter-all",
+                                SourceFilter::All.label(),
+                                move || filter.get() == SourceFilter::All,
+                                move || store.set_source_filter(SourceFilter::All),
+                            ))
+                            .child(chip_button(
+                                "source-filter-kb",
+                                SourceFilter::KnowledgeBase.label(),
+                                move || filter.get() == SourceFilter::KnowledgeBase,
+                                move || store.set_source_filter(SourceFilter::KnowledgeBase),
+                            ))
+                            .child(chip_button(
+                                "source-filter-messages",
+                                SourceFilter::Messages.label(),
+                                move || filter.get() == SourceFilter::Messages,
+                                move || store.set_source_filter(SourceFilter::Messages),
+                            ))
+                            .child(chip_button(
+                                "source-filter-files",
+                                SourceFilter::Files.label(),
+                                move || filter.get() == SourceFilter::Files,
+                                move || store.set_source_filter(SourceFilter::Files),
+                            )),
+                    )
+                    .child(each(
+                        items,
+                        |i: &SourceStackItem| i.id.clone(),
+                        |i_sig, _| {
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .border_b_1()
+                                .border_color(ui::border_color)
+                                .child(
+                                    text(move || {
+                                        i_sig.with(|i| {
+                                            SharedString::from(format!("{} · {}", i.title, i.kind))
+                                        })
+                                    })
+                                    .text_xs()
+                                    .text_color(ui::fg),
+                                )
+                                .child(
+                                    text(move || {
+                                        i_sig.with(|i| SharedString::from(i.detail.clone()))
+                                    })
+                                    .text_xs()
+                                    .text_color(ui::muted_fg),
+                                )
+                        },
+                    ))
+            },
+        ))
+}
+
 /// Shared centered editorial timeline + composer area rendered for both `主对话` and project threads.
 pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
     let items = computed(move || {
@@ -530,6 +621,10 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
     });
     let unsent_items =
         computed(move || store.read(|app| app.failed_unsent_for_lane(&app.active_lane).to_vec()));
+    let source_items =
+        computed(move || store.read(|app| app.filtered_source_stack_for_active_context()));
+    let source_expanded = computed(move || store.read(|app| app.source_stack_expanded));
+    let source_filter = computed(move || store.read(|app| app.source_filter));
 
     let callbacks = ComposerCallbacks {
         on_change: move |text: &str| {
@@ -610,6 +705,12 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                             unsent_items,
                             |e: &FailedUnsentMessage| e.id.to_string(),
                             move |entry, _| failed_unsent_card(store, entry),
+                        ))
+                        .child(source_stack_view(
+                            store,
+                            source_items,
+                            source_expanded,
+                            source_filter,
                         )),
                 ),
             ),

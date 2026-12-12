@@ -109,6 +109,9 @@ impl DesktopAppState {
             command_palette_query: String::new(),
             toast: None,
             outbox_ai_instructions: BTreeMap::new(),
+            outbox_ai_hunks: BTreeMap::new(),
+            source_stack_expanded: false,
+            source_filter: SourceFilter::All,
             outbox_ai_pending: BTreeSet::new(),
             draft_attachments: BTreeMap::new(),
             failed_unsent_by_lane: BTreeMap::new(),
@@ -769,6 +772,210 @@ impl DesktopAppState {
     pub fn close_command_palette(&mut self) {
         self.command_palette_open = false;
         self.command_palette_query.clear();
+    }
+
+    /// Handles the palette's two-stage Escape behavior. A non-empty query is cleared first.
+    pub fn escape_command_palette(&mut self) -> bool {
+        if !self.command_palette_open {
+            return false;
+        }
+        if !self.command_palette_query.is_empty() {
+            self.command_palette_query.clear();
+        } else {
+            self.close_command_palette();
+        }
+        true
+    }
+
+    pub fn toggle_source_stack(&mut self) {
+        self.source_stack_expanded = !self.source_stack_expanded;
+    }
+
+    pub fn set_source_filter(&mut self, filter: SourceFilter) {
+        self.source_filter = filter;
+    }
+
+    /// Returns the three approval queue groups. Empty groups are absent by construction.
+    pub fn approval_queue_groups(&self) -> Vec<ApprovalQueueGroup> {
+        let needs_you = self
+            .session
+            .store
+            .waiting_sorted()
+            .into_iter()
+            .filter(|w| {
+                matches!(
+                    w.kind,
+                    WaitingKind::Approval
+                        | WaitingKind::OutboxConfirm
+                        | WaitingKind::AwaitingAuth
+                        | WaitingKind::Ask
+                        | WaitingKind::Glance
+                        | WaitingKind::NeedsYou
+                        | WaitingKind::SeatAlert
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let failed_outbox = self
+            .session
+            .store
+            .outbox
+            .values()
+            .filter(|o| matches!(o.status, OutboxStatus::Failed | OutboxStatus::Unknown))
+            .map(|o| WaitingView {
+                id: format!("outbox-failed:{}", o.id),
+                kind: WaitingKind::NeedsYou,
+                title: format!("发送失败：{}", o.target.display),
+                target: ut_protocol::api::views::EntityRef {
+                    entity: ut_protocol::api::views::EntityKind::Outbox,
+                    id: o.id.0.clone(),
+                },
+                lane: Some(o.origin_lane.clone()),
+                project_id: o.project_id.clone(),
+                since: o.updated_at,
+                rank: 120,
+            });
+        let mut needs_you = needs_you;
+        needs_you.extend(failed_outbox);
+        let running = self
+            .session
+            .store
+            .threads
+            .values()
+            .filter(|t| self.thread_is_running(t))
+            .cloned()
+            .collect::<Vec<_>>();
+        let done = self
+            .session
+            .store
+            .outbox
+            .values()
+            .filter(|o| matches!(o.status, OutboxStatus::Sent | OutboxStatus::Rejected))
+            .cloned()
+            .collect::<Vec<_>>();
+        [
+            ("needs-you", "需要我决定", needs_you.len()),
+            ("running", "正在运行", running.len()),
+            ("done", "已完成", done.len()),
+        ]
+        .into_iter()
+        .filter(|(_, _, count)| *count > 0)
+        .map(|(id, title, count)| ApprovalQueueGroup { id, title, count })
+        .collect()
+    }
+
+    pub fn ai_hunks_for_outbox(&self, id: &OutboxId) -> &[DraftHunk] {
+        self.outbox_ai_hunks
+            .get(id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn remaining_ai_hunks(&self, id: &OutboxId) -> usize {
+        self.ai_hunks_for_outbox(id)
+            .iter()
+            .filter(|h| h.accepted.is_none())
+            .count()
+    }
+
+    pub fn set_ai_hunks(&mut self, id: OutboxId, before: &str, after: &str) {
+        self.outbox_ai_hunks
+            .insert(id, split_draft_hunks(before, after));
+    }
+
+    pub fn decide_ai_hunk(&mut self, id: &OutboxId, hunk_id: usize, accept: bool) -> bool {
+        let Some(hunks) = self.outbox_ai_hunks.get_mut(id) else {
+            return false;
+        };
+        let Some(hunk) = hunks.iter_mut().find(|h| h.id == hunk_id) else {
+            return false;
+        };
+        hunk.accepted = Some(accept);
+        true
+    }
+
+    pub fn decide_all_ai_hunks(&mut self, id: &OutboxId, accept: bool) -> bool {
+        let Some(hunks) = self.outbox_ai_hunks.get_mut(id) else {
+            return false;
+        };
+        for hunk in hunks {
+            hunk.accepted = Some(accept);
+        }
+        true
+    }
+
+    /// Applies reviewed hunks to the local editor, then uses the existing versioned save path.
+    pub fn save_reviewed_ai_hunks(&mut self, id: OutboxId) -> bool {
+        let Some(hunks) = self.outbox_ai_hunks.get(&id).cloned() else {
+            return false;
+        };
+        if hunks.iter().any(|h| h.accepted.is_none()) {
+            return false;
+        }
+        let text = hunks
+            .into_iter()
+            .map(|h| {
+                if h.accepted == Some(true) {
+                    h.after
+                } else {
+                    h.before
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        self.set_outbox_draft(id.clone(), text);
+        self.save_outbox_edit(id.clone());
+        self.outbox_ai_hunks.remove(&id);
+        true
+    }
+
+    pub fn source_stack_for_project(&self, project_id: &ProjectId) -> Vec<SourceStackItem> {
+        let mut items = Vec::new();
+        if let Some(page) = self.session.store.status_pages.get(project_id) {
+            for source in &page.sources_read {
+                items.push(source_read_stack_item(source));
+            }
+        }
+        if let Some(project) = self.session.store.projects.get(project_id) {
+            for source in &project.sources {
+                if !items
+                    .iter()
+                    .any(|item: &SourceStackItem| item.id == source.id.0)
+                {
+                    items.push(source_view_stack_item(source));
+                }
+            }
+        }
+        items
+    }
+
+    pub fn filtered_source_stack_for_project(
+        &self,
+        project_id: &ProjectId,
+    ) -> Vec<SourceStackItem> {
+        self.source_stack_for_project(project_id)
+            .into_iter()
+            .filter(|item| source_kind_matches(&item.kind, self.source_filter))
+            .collect()
+    }
+
+    pub fn filtered_source_stack_for_active_context(&self) -> Vec<SourceStackItem> {
+        if let Some(project_id) = self.active_project_id() {
+            return self.filtered_source_stack_for_project(&project_id);
+        }
+        let mut items = Vec::new();
+        for project in self.session.store.projects_sorted() {
+            for item in self.source_stack_for_project(&project.id) {
+                if source_kind_matches(&item.kind, self.source_filter)
+                    && !items
+                        .iter()
+                        .any(|existing: &SourceStackItem| existing.id == item.id)
+                {
+                    items.push(item);
+                }
+            }
+        }
+        items
     }
 
     /// Toggles the `⌘K` global command palette.
@@ -1618,6 +1825,9 @@ impl DesktopAppState {
         self.stale_approval_banners.clear();
         self.outbox_drafts.clear();
         self.outbox_ai_instructions.clear();
+        self.outbox_ai_hunks.clear();
+        self.source_stack_expanded = false;
+        self.source_filter = SourceFilter::All;
         self.outbox_ai_pending.clear();
         self.draft_attachments.clear();
         self.failed_unsent_by_lane.clear();

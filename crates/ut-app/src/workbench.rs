@@ -300,7 +300,7 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
                 )
             });
             if cmdk_open {
-                store.close_command_palette();
+                store.escape_command_palette();
             } else if pop_open {
                 store.toggle_running_popover();
             } else if insp_open {
