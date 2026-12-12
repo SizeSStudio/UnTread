@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use ut_protocol::api::views::{ChannelKind, Identity, OutboxMeta};
+use ut_protocol::api::views::{ChannelKind, FeishuCardSpec, Identity, OutboxMeta};
 
 use crate::feishu::openapi::{ApiCallError, BoxFut, OpenApi};
 
@@ -172,27 +172,75 @@ pub(crate) fn map_api_error(e: ApiCallError) -> SendError {
     }
 }
 
+pub(crate) fn feishu_card_payload(card: &FeishuCardSpec) -> Value {
+    let mut elements = vec![json!({
+        "tag": "markdown",
+        "content": card.header,
+    })];
+    if !card.fields.is_empty() {
+        elements.push(json!({
+            "tag": "div",
+            "fields": card.fields.iter().map(|field| json!({
+                "is_short": true,
+                "text": {"tag": "lark_md", "content": format!("**{}**\\n{}", field.label, field.value)},
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    if let Some(note) = &card.note {
+        elements.push(json!({
+            "tag": "note",
+            "elements": [{"tag": "plain_text", "content": note}],
+        }));
+    }
+    if !card.actions.is_empty() {
+        elements.push(json!({
+            "tag": "action",
+            "actions": card.actions.iter().map(|action| json!({
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": action.label},
+                "type": if action.primary { "primary" } else { "default" },
+            })).collect::<Vec<_>>(),
+        }));
+    }
+    json!({
+        "config": {"wide_screen_mode": true},
+        "header": {
+            "template": card.tone.as_deref().unwrap_or("blue"),
+            "title": {"tag": "plain_text", "content": card.header},
+            "subtitle": card.tag.as_deref().unwrap_or_default(),
+        },
+        "elements": elements,
+    })
+}
+
+fn feishu_content(meta: &OutboxMeta, body: &str) -> Result<(String, &'static str), SendError> {
+    match &meta.feishu_card {
+        Some(card) => Ok((feishu_card_payload(card).to_string(), "interactive")),
+        None => Ok((json!({ "text": body }).to_string(), "text")),
+    }
+}
+
 impl Transport for BotTransport {
     fn send<'a>(&'a self, msg: &'a OutboundMessage) -> BoxFut<'a, Result<String, SendError>> {
         Box::pin(async move {
-            let content = json!({ "text": msg.body }).to_string();
+            let (content, msg_type) = feishu_content(&msg.meta, &msg.body)?;
             // With `reply_to` the target is the replied message's chat; the outbox checked at enqueue that
             // it is `target_ref` (and locked it into the hash), so the card names where the reply lands.
             let (path, query, body) = match (&msg.meta.reply_to, msg.channel) {
                 (Some(reply_to), ChannelKind::FeishuChat | ChannelKind::FeishuDm) => (
                     format!("/im/v1/messages/{reply_to}/reply"),
                     vec![],
-                    json!({ "msg_type": "text", "content": content, "uuid": msg.idem_key }),
+                    json!({ "msg_type": msg_type, "content": content, "uuid": msg.idem_key }),
                 ),
                 (None, ChannelKind::FeishuChat) => (
                     "/im/v1/messages".to_owned(),
                     vec![("receive_id_type", "chat_id".to_owned())],
-                    json!({ "receive_id": msg.target_ref, "msg_type": "text", "content": content, "uuid": msg.idem_key }),
+                    json!({ "receive_id": msg.target_ref, "msg_type": msg_type, "content": content, "uuid": msg.idem_key }),
                 ),
                 (None, ChannelKind::FeishuDm) => (
                     "/im/v1/messages".to_owned(),
                     vec![("receive_id_type", "open_id".to_owned())],
-                    json!({ "receive_id": msg.target_ref, "msg_type": "text", "content": content, "uuid": msg.idem_key }),
+                    json!({ "receive_id": msg.target_ref, "msg_type": msg_type, "content": content, "uuid": msg.idem_key }),
                 ),
                 (_, other) => {
                     return Err(SendError::Permanent(format!(

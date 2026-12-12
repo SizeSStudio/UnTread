@@ -256,6 +256,13 @@ pub fn close_session(
              WHERE lane = ?1 AND attempt = ?2 AND closed_at IS NULL",
         )?
         .execute(params![lane, attempt, tx.now(), reason])?;
+    let run_ids: Vec<String> = tx
+        .prepare_cached("SELECT id FROM runs WHERE lane = ?1 AND attempt = ?2 AND status IN ('starting', 'running')")?
+        .query_map(params![lane, attempt], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for run_id in run_ids {
+        crate::outbox::invalidate_run_approvals(tx, &run_id, Some(attempt), "session_replaced")?;
+    }
     Ok(n == 1)
 }
 
@@ -327,6 +334,9 @@ pub fn end_run(tx: &WriteTx<'_>, run: &RunId, end: &RunEnd) -> Result<bool, Lane
     if n == 0 {
         return Ok(false);
     }
+    // A terminal lifecycle transition voids every unanswered card owned by this run. This is
+    // deliberately centralized here so normal completion, cancellation, fencing and recovery agree.
+    crate::outbox::invalidate_run_approvals(tx, &run.0, None, "run_ended")?;
     settle_inputs(tx, run, status, end.requeue)?;
     tx.prepare_cached(
         "UPDATE bridge_tokens SET revoked_at = ?2, revoke_reason = 'run_ended'

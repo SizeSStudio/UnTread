@@ -1224,6 +1224,35 @@ pub fn waiting(c: &Connection) -> rusqlite::Result<Vec<WaitingView>> {
             rank: 25,
         });
     }
+    let mut stmt = c.prepare_cached(
+        "SELECT id, title, lane, task_id, created_at FROM deliveries
+         WHERE status = 'pending' ORDER BY created_at",
+    )?;
+    for row in stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+            r.get::<_, i64>(4)?,
+        ))
+    })? {
+        let (id, title, lane, task, since) = row?;
+        out.push(WaitingView {
+            id: format!("delivery:{id}"),
+            kind: WaitingKind::NotInstalled,
+            title,
+            target: EntityRef {
+                entity: EntityKind::Waiting,
+                id: id.to_string(),
+            },
+            lane: lane.map(LaneId),
+            project_id: None,
+            since,
+            rank: 35,
+        });
+        let _ = task;
+    }
     let blocked: Option<i64> = c
         .prepare_cached("SELECT since FROM seat WHERE role = 'main' AND phase = 'blocked'")?
         .query_row([], |r| r.get(0))

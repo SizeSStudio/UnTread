@@ -18,8 +18,8 @@ impl ReadPool {
     pub(super) fn open(path: &Path, n: usize) -> Result<Self, StoreError> {
         let mut conns = Vec::with_capacity(n);
         for _ in 0..n {
-            // Read-write flags (not READ_ONLY): WAL readers may need to create the -shm mapping;
-            // `query_only` is what forbids writes.
+            // WAL readers may need to create the -shm mapping before the first checkpoint. Keep the
+            // OS handle writable and enforce read-only semantics with SQLite's query_only pragma.
             let conn = Connection::open_with_flags(
                 path,
                 OpenFlags::SQLITE_OPEN_READ_WRITE

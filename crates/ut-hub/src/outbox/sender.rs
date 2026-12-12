@@ -48,6 +48,8 @@ pub struct SenderConfig {
     pub max_auth_waits: u32,
     /// Rows claimed per pass.
     pub batch: usize,
+    /// How long a `sending` claim remains recoverable before it becomes `unknown`.
+    pub lease: Duration,
 }
 
 impl Default for SenderConfig {
@@ -59,6 +61,7 @@ impl Default for SenderConfig {
             auth_recheck: Duration::from_secs(10 * 60),
             max_auth_waits: 5,
             batch: 20,
+            lease: Duration::from_secs(5 * 60),
         }
     }
 }
@@ -151,6 +154,9 @@ impl Sender {
             warn!(error = %e, "outbox restart recovery failed");
         }
         loop {
+            if let Err(e) = self.watchdog().await {
+                warn!(error = %e, "outbox sending watchdog failed");
+            }
             if let Err(e) = self.pass().await {
                 warn!(error = %e, "outbox pass failed");
             }
@@ -159,6 +165,35 @@ impl Sender {
                 () = tokio::time::sleep(tick) => {}
             }
         }
+    }
+
+    /// Claims older than the lease are treated like a crashed sender. This runs every loop, not just at boot,
+    /// so a stalled sender cannot leave a row in `sending` forever.
+    async fn watchdog(&self) -> Result<usize, OutboxError> {
+        let cutoff = now_ms().saturating_sub(self.cfg.lease.as_millis() as i64);
+        let n = self.outbox.store().write(move |tx| {
+            let rows: Vec<(String, String, String, u32, u32)> = tx
+                .prepare("SELECT id, origin_lane, target_display, draft_version, retries FROM outbox
+                          WHERE status = 'sending' AND updated_at <= ?1")?
+                .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            for (id, lane, target, v, retries) in &rows {
+                tx.execute(
+                    "UPDATE outbox SET status = 'unknown', error_json = ?2, updated_at = ?3
+                     WHERE id = ?1 AND status = 'sending' AND updated_at <= ?4",
+                    params![id, json!({"reason":"send_lease_expired", "hint":"发送租约已过期，可能已发出；请到目标处确认后再恢复"}).to_string(), tx.now(), cutoff],
+                )?;
+                lane_event(tx, lane, &format!("{id}:v{v}:r{retries}:unknown:lease"), InputKind::Outbox,
+                    status_text(OutboxStatus::Unknown, target),
+                    json!({"outbox_id": id, "status":"unknown", "target":target, "reason":"send_lease_expired"}),
+                    wakes_agent(OutboxStatus::Unknown, None))?;
+            }
+            Ok::<_, OutboxError>(rows.len())
+        }).await?;
+        if n > 0 {
+            self.outbox.cards_changed();
+        }
+        Ok(n)
     }
 
     /// Rows left in `sending` by a crash → `unknown` (never resent automatically), with an event each.
@@ -409,9 +444,10 @@ impl Sender {
 
     async fn claim(&self, only: Option<Vec<String>>) -> Result<Vec<Claimed>, OutboxError> {
         let batch = self.cfg.batch as i64;
+        let lease_ms = self.cfg.lease.as_millis() as i64;
         self.outbox
             .store()
-            .write(move |tx| claim_in_tx(tx, batch, only.as_deref()))
+            .write(move |tx| claim_in_tx(tx, batch, lease_ms, only.as_deref()))
             .await
     }
 
@@ -463,6 +499,7 @@ impl Sender {
 fn claim_in_tx(
     tx: &WriteTx<'_>,
     batch: i64,
+    lease_ms: i64,
     only: Option<&[String]>,
 ) -> Result<Vec<Claimed>, OutboxError> {
     struct Row {
@@ -519,13 +556,40 @@ fn claim_in_tx(
         else {
             continue;
         };
+        if !matches!(
+            channel,
+            ut_protocol::api::views::ChannelKind::FeishuChat
+                | ut_protocol::api::views::ChannelKind::FeishuDm
+        ) {
+            let reason =
+                format!("channel {channel:?} has no installed transport; delivery is refused");
+            tx.execute(
+                "UPDATE outbox SET status = 'failed', error_json = ?2, updated_at = ?3
+                 WHERE id = ?1 AND status IN ('approved', 'queued_unsent')",
+                params![
+                    row.id,
+                    json!({"reason":"transport_not_installed", "hint": reason}).to_string(),
+                    tx.now()
+                ],
+            )?;
+            lane_event(
+                tx,
+                &row.lane,
+                &format!("{}:transport_not_installed", row.id),
+                InputKind::Outbox,
+                status_text(OutboxStatus::Failed, &row.display),
+                json!({"outbox_id": row.id, "status":"failed", "reason":"transport_not_installed"}),
+                true,
+            )?;
+            continue;
+        }
         // The guard is in the WHERE: a confirmed row only moves if its lock still matches its content.
         let n = tx.execute(
-            "UPDATE outbox SET status = 'sending', updated_at = ?2
+            "UPDATE outbox SET status = 'sending', error_json = ?3, updated_at = ?2
              WHERE id = ?1
                AND (status = 'approved' OR (status = 'queued_unsent' AND confirm_required = 0))
                AND (confirm_required = 0 OR (approval_id IS NOT NULL AND approved_hash = content_hash))",
-            params![row.id, tx.now()],
+            params![row.id, tx.now(), json!({"reason":"send_lease_active", "lease_until": tx.now() + lease_ms}).to_string()],
         )?;
         if n == 0 {
             continue;

@@ -249,6 +249,7 @@ impl Settings {
                 .map_or(d.auth_recheck, Duration::from_millis),
             max_auth_waits: o.max_auth_waits.unwrap_or(d.max_auth_waits),
             batch: o.batch.unwrap_or(d.batch).max(1),
+            lease: d.lease,
         }
     }
 

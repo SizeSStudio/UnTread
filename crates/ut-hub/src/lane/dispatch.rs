@@ -535,6 +535,14 @@ fn tick_lane(
         roles.snapshot_id,
         now,
     ])?;
+    // Patrol completion is written from the authoritative run row and its final assistant item;
+    // the lane payload keeps the patrol id/project id for this join.
+    if row.info.role == RoleName::Patrol {
+        tx.execute(
+            "UPDATE patrols SET run_id = ?2 WHERE id = json_extract((SELECT payload_json FROM inputs WHERE id = ?1), '$.data.patrol_id')",
+            params![batch[0].id, run.0],
+        )?;
+    }
     let mut take = tx.prepare_cached(
         "UPDATE inputs SET status = 'processing', run_id = ?2, interject_applied = NULL WHERE id = ?1",
     )?;

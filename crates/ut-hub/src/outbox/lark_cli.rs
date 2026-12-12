@@ -216,12 +216,22 @@ impl LarkCli {
         args.extend([
             "--as",
             "user",
-            "--text",
+            if msg.meta.feishu_card.is_some() {
+                "--content"
+            } else {
+                "--text"
+            },
             "-",
             "--idempotency-key",
             msg.idem_key.as_str(),
             "--json",
         ]);
+        if msg.meta.feishu_card.is_some() {
+            args.splice(
+                args.len() - 2..args.len() - 2,
+                ["--msg-type", "interactive"],
+            );
+        }
         Ok(args)
     }
 }
@@ -355,7 +365,14 @@ impl Transport for LarkCli {
                 ));
             }
             let args = Self::send_args(msg)?;
-            match self.run(&args, Some(&msg.body)).await {
+            let content = msg
+                .meta
+                .feishu_card
+                .as_ref()
+                .map(crate::outbox::transport::feishu_card_payload)
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| msg.body.clone());
+            match self.run(&args, Some(&content)).await {
                 Ok(out) => {
                     let v: Value = serde_json::from_str(&out).unwrap_or(Value::Null);
                     // Some CLI versions report API errors in a 0-exit JSON body.

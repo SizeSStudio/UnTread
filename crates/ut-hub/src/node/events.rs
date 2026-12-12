@@ -15,7 +15,9 @@
 use rusqlite::{OptionalExtension, params};
 use tokio::sync::mpsc;
 use ut_protocol::api::stream::Delta;
-use ut_protocol::api::types::{AgentProbe, DeviceId, ItemId, RunId, TsMs, VersionReport};
+use ut_protocol::api::types::{
+    AgentProbe, AgentSpec, DeviceId, ErrorClass, ItemId, RunId, TsMs, VersionReport,
+};
 use ut_protocol::api::views::{
     ApprovalOption, ApprovalOptionKind, EntityKind, RunStatus, ToolCallView,
 };
@@ -27,7 +29,7 @@ use ut_protocol::node::{
 use super::launch::{apply_stale, give_back, not_applied, store_err};
 use super::{EVENTS_LOST_MAX_SPAN, GAP_GIVE_UP_BEATS, NodeHub, Pending, lock, seat};
 use crate::lane::{
-    Accept, LaneError, RunEnd, StaleWhy, accept_event, check_fence, end_run, finish_run,
+    Accept, InputKind, LaneError, RunEnd, StaleWhy, accept_event, check_fence, end_run, finish_run,
     interject_result, set_session_ref, wire_str,
 };
 use crate::store::{ChangeOp, StoreError, WriteTx, ids, now_ms};
@@ -131,11 +133,28 @@ pub(super) async fn handle(
                         )
                         .optional()?
                         .flatten();
-                    let probes = merge_probes(old.as_deref(), agents);
+                    let probes = merge_probes(old.as_deref(), agents.clone());
                     tx.execute(
                         "UPDATE devices SET probes_json = ?2 WHERE id = ?1",
                         params![d.0, probes],
                     )?;
+                    for probe in &agents {
+                        tx.execute(
+                            "INSERT INTO agent_health(node_id, agent, state, since, last_probe_at, last_probe_ok, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?4)
+                             ON CONFLICT(node_id, agent) DO UPDATE SET state = excluded.state,
+                                since = CASE WHEN excluded.state = 'ok' THEN excluded.since ELSE agent_health.since END,
+                                last_probe_at = excluded.last_probe_at, last_probe_ok = excluded.last_probe_ok,
+                                updated_at = excluded.updated_at, retry_at = CASE WHEN excluded.state = 'ok' THEN NULL ELSE agent_health.retry_at END",
+                            params![
+                                d.0,
+                                probe.agent.0,
+                                if probe.ready { "ok" } else { "degraded" },
+                                tx.now(),
+                                probe.ready,
+                            ],
+                        )?;
+                    }
                     tx.emit(EntityKind::Node, &d.0, ChangeOp::Upsert)?;
                     Ok::<_, StoreError>(())
                 })
@@ -194,7 +213,33 @@ pub(super) async fn handle(
                 .await;
         }
         NodeFrame::ProjectFile(p) => {
-            tracing::debug!(node = %device, root = %p.root_path, "project file report (projects not wired yet)");
+            let node = device.clone();
+            let _ = hub.store().write(move |tx| {
+                let parsed = p.text.as_deref().map(crate::config::project::parse_project);
+                let (config_json, config_error, name, hash) = match parsed {
+                    Some(Ok(parsed)) => (
+                        Some(serde_json::to_string(&parsed.file)?), None, parsed.file.name, p.hash,
+                    ),
+                    Some(Err(error)) => (
+                        None,
+                        Some(serde_json::to_string(&error.issues()).unwrap_or_else(|_| "[]".into())),
+                        p.root_path.clone(),
+                        p.hash,
+                    ),
+                    None => (None, p.error.clone(), p.root_path.clone(), p.hash),
+                };
+                let updated = tx.execute(
+                    "UPDATE projects SET node_id = ?2, config_path = ?3, config_hash = ?4,
+                            config_json = ?5, config_error = ?6, name = COALESCE(NULLIF(?7, ''), name), updated_at = ?8
+                     WHERE root_path = ?1 AND archived_at IS NULL",
+                    params![p.root_path, node.0, p.config_path, hash, config_json, config_error, name, tx.now()],
+                )?;
+                if updated > 0 {
+                    let id: String = tx.query_row("SELECT id FROM projects WHERE root_path = ?1 AND archived_at IS NULL", [&p.root_path], |r| r.get(0))?;
+                    tx.emit(EntityKind::Project, &id, ChangeOp::Upsert)?;
+                }
+                Ok::<_, StoreError>(())
+            }).await;
         }
         NodeFrame::EventsLost(l) => events_lost(hub, device, out, l).await,
         NodeFrame::Hello(_) | NodeFrame::Auth(_) | NodeFrame::Pair(_) => {}
@@ -207,6 +252,31 @@ fn stop_status(s: StopReason) -> RunStatus {
         StopReason::Cancelled => RunStatus::Stopped,
         // `Fenced` is handled by `carry_over` before this is asked.
         StopReason::Error | StopReason::Fenced => RunStatus::Failed,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorMarker {
+    FallbackRecommended,
+    QuotaWait,
+    EscalateCard { immediate: bool },
+    Other,
+}
+
+fn parse_error_marker(message: &str) -> ErrorMarker {
+    if message.contains("[fallback_recommended]") {
+        ErrorMarker::FallbackRecommended
+    } else if message.contains("[quota_wait]") {
+        ErrorMarker::QuotaWait
+    } else if let Some(rest) = message.strip_prefix("[escalate_card ") {
+        ErrorMarker::EscalateCard {
+            immediate: rest
+                .split(']')
+                .next()
+                .is_some_and(|fields| fields.contains("immediate_fallback=true")),
+        }
+    } else {
+        ErrorMarker::Other
     }
 }
 
@@ -540,10 +610,98 @@ fn apply(
             class,
             fingerprint,
             message,
-            ..
+            retry_at,
         } => {
-            // The session supervisor (E4) consumes these; until then they are logged, not acted on.
-            tracing::info!(run = %ev.fence.run, ?class, fingerprint, message, "agent error");
+            tracing::warn!(run = %ev.fence.run, ?class, fingerprint, message, "agent error");
+            let marker = parse_error_marker(message);
+            let agent: AgentSpec = tx
+                .query_row(
+                    "SELECT agent_json FROM runs WHERE id = ?1",
+                    [&ev.fence.run.0],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok()
+                .and_then(|json| serde_json::from_str(&json).ok())
+                .unwrap_or(AgentSpec {
+                    agent: "agy".into(),
+                    model: None,
+                });
+            let unavailable = matches!(marker, ErrorMarker::FallbackRecommended)
+                || matches!(marker, ErrorMarker::EscalateCard { immediate: true })
+                || matches!(class, ErrorClass::Quota | ErrorClass::NoCapacity);
+            let health = if unavailable {
+                "unavailable"
+            } else {
+                "degraded"
+            };
+            tx.execute(
+                "INSERT INTO agent_health(node_id, agent, state, class, since, retry_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?5)
+                 ON CONFLICT(node_id, agent) DO UPDATE SET state = excluded.state, class = excluded.class,
+                    retry_at = excluded.retry_at, updated_at = excluded.updated_at",
+                params![
+                    device.0,
+                    agent.agent.0,
+                    health,
+                    wire_str(class),
+                    ev.ts,
+                    retry_at,
+                ],
+            )?;
+            tx.emit(EntityKind::Seat, "seat:main", ChangeOp::Upsert)?;
+            let reason = match marker {
+                ErrorMarker::FallbackRecommended => "fallback_recommended",
+                ErrorMarker::QuotaWait => "quota_wait",
+                ErrorMarker::EscalateCard { .. } => "escalate_card",
+                ErrorMarker::Other
+                    if matches!(class, ErrorClass::Quota | ErrorClass::NoCapacity) =>
+                {
+                    if *class == ErrorClass::Quota {
+                        "quota_wait"
+                    } else {
+                        "no_capacity"
+                    }
+                }
+                ErrorMarker::Other => "agent_error",
+            };
+            if matches!(marker, ErrorMarker::FallbackRecommended)
+                || matches!(marker, ErrorMarker::EscalateCard { immediate: true })
+            {
+                tx.execute(
+                    "UPDATE seat SET phase = 'active', blocked_on_json = '[]', updated_at = ?1 WHERE role = 'main'",
+                    [ev.ts],
+                )?;
+            } else if matches!(class, ErrorClass::Quota | ErrorClass::NoCapacity) {
+                tx.execute(
+                    "UPDATE seat SET phase = 'blocked', blocked_on_json = ?1, updated_at = ?2 WHERE role = 'main'",
+                    params![serde_json::json!([{"kind": reason, "retry_at": retry_at, "message": "上游暂不可用，等待恢复或接管"}]).to_string(), ev.ts],
+                )?;
+                tx.emit(EntityKind::Waiting, "seat:main", ChangeOp::Upsert)?;
+            }
+            if matches!(marker, ErrorMarker::EscalateCard { .. }) {
+                card(
+                    tx,
+                    ev,
+                    "ask",
+                    &format!("agent-error:{}", ev.seq),
+                    "需要你确认 agent 错误",
+                    message,
+                    &[ApprovalOption {
+                        id: "ack".into(),
+                        label: "知道了".into(),
+                        kind: ApprovalOptionKind::Ack,
+                    }],
+                )?;
+            }
+            crate::outbox::lane_event(
+                tx,
+                &ev.fence.lane.0,
+                &format!("{}:agent-error:{}", ev.fence.run.0, ev.seq),
+                InputKind::System,
+                format!("当前会话遇到 {reason}，已记录并暂停当前轮次。{}", retry_at.map(|t| format!("预计恢复时间：{t}")).unwrap_or_default()),
+                serde_json::json!({"run_id": ev.fence.run.0, "class": class, "fingerprint": fingerprint, "retry_at": retry_at, "marker": reason}),
+                true,
+            ).map_err(|e| LaneError::Store(crate::store::StoreError::Io(std::io::Error::other(e.to_string()))))?;
         }
         AgentEvent::Usage {
             input_tokens,
@@ -623,6 +781,7 @@ fn apply(
                 )?;
                 // A review task's run: verdict, changed files, card (D23).
                 super::review::on_turn_ended(tx, &ev.fence, *stop_reason, changed_during_review)?;
+                finish_patrol(tx, &ev.fence.run, *stop_reason, ev.ts)?;
                 after.ended = true;
             }
         }
@@ -664,6 +823,41 @@ fn card(
             tx.now()
         ],
     )?;
+    Ok(())
+}
+
+fn finish_patrol(
+    tx: &WriteTx<'_>,
+    run: &RunId,
+    stop: StopReason,
+    ended_at: TsMs,
+) -> Result<(), LaneError> {
+    let row: Option<(i64, String, String)> = tx
+        .query_row(
+            "SELECT id, status, project_id FROM patrols WHERE run_id = ?1 ORDER BY id DESC LIMIT 1",
+            [&run.0],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((patrol, status, project)) = row else {
+        return Ok(());
+    };
+    if status != "running" {
+        return Ok(());
+    }
+    let (next, error) = match stop {
+        StopReason::EndTurn | StopReason::MaxTokens | StopReason::Refusal => ("ok", None),
+        _ => ("failed", Some(format!("巡检 run ended with {:?}", stop))),
+    };
+    let page: Option<String> = tx.query_row(
+        "SELECT text FROM run_items WHERE run_id = ?1 AND kind = 'assistant' AND text IS NOT NULL ORDER BY id DESC LIMIT 1",
+        [&run.0], |r| r.get(0)).optional()?;
+    let page = page.unwrap_or_default();
+    tx.execute(
+        "UPDATE patrols SET status = ?2, page_md = ?3, sources_read_json = COALESCE((SELECT json_extract(payload_json, '$.data.sources_read') FROM inputs WHERE run_id = ?1 ORDER BY id LIMIT 1), '[]'), error = ?4, ended_at = ?5 WHERE id = ?6",
+        params![run.0, next, page, error, ended_at, patrol],
+    )?;
+    tx.emit(EntityKind::Project, &project, ChangeOp::Upsert)?;
     Ok(())
 }
 
