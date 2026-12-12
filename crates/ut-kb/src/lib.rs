@@ -1,0 +1,21 @@
+//! Native Rust KB core. The public modules are intentionally independent of hub and clients.
+
+#![deny(unsafe_code)]
+
+pub mod curation;
+pub mod importer;
+pub mod model;
+pub mod parity;
+pub mod policy;
+pub mod search;
+pub mod store;
+pub mod vault;
+
+pub use importer::{ImportError, ImportReport, Importer};
+pub use model::{
+    AccessScope, Artifact, ArtifactVersion, Chunk, Claim, DocFamily, Entity, Event, Freshness,
+    Lifecycle, Provenance, Sensitivity, View,
+};
+pub use parity::{ParityCounts, ParityError, ParityReport};
+pub use search::{ClaimRow, Completeness, Outline, Overview, SearchError, SearchHit, SearchResult};
+pub use store::{ReadPool, Store, StoreError};

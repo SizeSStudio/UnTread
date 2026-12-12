@@ -1,0 +1,198 @@
+//! SQLite storage with OS-level read-only connections and one serialized writer.
+
+use crate::search::cjk_tokens;
+use rusqlite::{Connection, OpenFlags, params};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("database path does not exist: {0}")]
+    Missing(PathBuf),
+    #[error("invalid database operation: {0}")]
+    Invalid(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct StoreOptions {
+    pub busy_timeout_ms: u64,
+}
+impl Default for StoreOptions {
+    fn default() -> Self {
+        Self {
+            busy_timeout_ms: 15_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ReadPool {
+    path: PathBuf,
+    opts: StoreOptions,
+}
+impl ReadPool {
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let path = path.into();
+        if !path.exists() {
+            return Err(StoreError::Missing(path));
+        }
+        Ok(Self {
+            path,
+            opts: StoreOptions::default(),
+        })
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn connection(&self) -> Result<Connection, StoreError> {
+        let conn = Connection::open_with_flags(
+            &self.path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(self.opts.busy_timeout_ms))?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        Ok(conn)
+    }
+    pub fn with_connection<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let conn = self.connection()?;
+        f(&conn)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    path: PathBuf,
+    writer: Arc<Mutex<Connection>>,
+}
+impl Store {
+    pub fn create(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let path = path.into();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        }
+        let conn = Connection::open(&path)?;
+        conn.busy_timeout(std::time::Duration::from_millis(15_000))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 15000;",
+        )?;
+        init_schema(&conn)?;
+        Ok(Self {
+            path,
+            writer: Arc::new(Mutex::new(conn)),
+        })
+    }
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
+        let path = path.into();
+        if !path.exists() {
+            return Err(StoreError::Missing(path));
+        }
+        Self::create(path)
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn read_pool(&self) -> Result<ReadPool, StoreError> {
+        ReadPool::open(self.path.clone())
+    }
+    pub fn transaction<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut conn = self
+            .writer
+            .lock()
+            .map_err(|_| StoreError::Invalid("writer mutex poisoned".into()))?;
+        let tx = conn.transaction()?;
+        let value = f(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+}
+
+pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let result = (|| {
+        conn.execute_batch("PRAGMA foreign_keys = ON;
+        CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS entities(id TEXT PRIMARY KEY, kind TEXT NOT NULL, domain TEXT NOT NULL, name TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', aliases_json TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, kind TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'repo_doc', domain TEXT NOT NULL, entity_id TEXT, mount_id TEXT NOT NULL DEFAULT '', uri TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', mtime INTEGER NOT NULL DEFAULT 0, sensitivity TEXT NOT NULL DEFAULT 'standard', doc_class TEXT NOT NULL DEFAULT 'research_ref', doc_class_confidence REAL NOT NULL DEFAULT 1.0, entity_confidence REAL NOT NULL DEFAULT 1.0, classification_source TEXT NOT NULL DEFAULT 'l2_rule', doc_family_id TEXT NOT NULL DEFAULT '', version_rank TEXT NOT NULL DEFAULT '{}', version_label TEXT NOT NULL DEFAULT '', lifecycle TEXT NOT NULL DEFAULT 'canonical', lifecycle_source TEXT NOT NULL DEFAULT 'auto', superseded_by TEXT, blob_key TEXT NOT NULL DEFAULT '', blob_sha256 TEXT NOT NULL DEFAULT '', vault_status TEXT NOT NULL DEFAULT 'none');
+        CREATE INDEX IF NOT EXISTS idx_artifacts_domain ON artifacts(domain); CREATE INDEX IF NOT EXISTS idx_artifacts_family ON artifacts(doc_family_id);
+        CREATE TABLE IF NOT EXISTS artifact_versions(id INTEGER PRIMARY KEY, artifact_id TEXT NOT NULL, version_no INTEGER NOT NULL, blob_key TEXT NOT NULL, blob_sha256 TEXT NOT NULL, mtime INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '', UNIQUE(artifact_id, blob_sha256));
+        CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, artifact_id TEXT NOT NULL, domain TEXT NOT NULL, entity_id TEXT, ordinal INTEGER NOT NULL DEFAULT 0, heading TEXT NOT NULL DEFAULT '', raw_text TEXT NOT NULL, est_tokens INTEGER NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS idx_chunks_artifact ON chunks(artifact_id);
+        CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(heading_tok, body_tok, content='');
+        CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, event_key TEXT UNIQUE, kind TEXT NOT NULL, domain TEXT NOT NULL, entity_id TEXT, ts TEXT NOT NULL, agent TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL, artifact_id TEXT, sensitivity TEXT NOT NULL DEFAULT 'standard');
+        CREATE TABLE IF NOT EXISTS claims(id INTEGER PRIMARY KEY, claim_key TEXT UNIQUE, domain TEXT NOT NULL, entity_id TEXT, topic TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active', superseded_by TEXT, source_artifact TEXT, doc_date TEXT NOT NULL DEFAULT '', confidence REAL NOT NULL DEFAULT 0.8, sensitivity TEXT NOT NULL DEFAULT 'standard');
+        CREATE TABLE IF NOT EXISTS views(id INTEGER PRIMARY KEY, view_key TEXT UNIQUE, domain TEXT NOT NULL, entity_id TEXT, observer TEXT NOT NULL, topic TEXT NOT NULL, text TEXT NOT NULL, source_artifact TEXT, sensitivity TEXT NOT NULL DEFAULT 'standard');
+        CREATE TABLE IF NOT EXISTS relations(src TEXT NOT NULL, dst TEXT NOT NULL, rel TEXT NOT NULL, weight REAL NOT NULL DEFAULT 1.0, PRIMARY KEY(src,dst,rel));
+        CREATE TABLE IF NOT EXISTS human_overrides(target_key TEXT PRIMARY KEY, target_kind TEXT NOT NULL, verdict TEXT NOT NULL, override_lifecycle TEXT, pin_canonical INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '');
+        CREATE TABLE IF NOT EXISTS freshness(id TEXT PRIMARY KEY, last_source_seen_at TEXT, last_ingested_at TEXT, last_successful_sync_at TEXT, last_indexed_at TEXT, stale_reason TEXT, migration_epoch TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS source_cursors(source_ref TEXT PRIMARY KEY, cursor TEXT NOT NULL, observed_at TEXT NOT NULL DEFAULT '');
+        INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version', '1');
+        ")?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e)
+        }
+    }
+}
+
+pub fn rebuild_fts(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO chunks_fts(chunks_fts) VALUES('delete-all')",
+        [],
+    )?;
+    let mut stmt = conn.prepare("SELECT id, heading, raw_text FROM chunks ORDER BY id")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (id, heading, text) = row?;
+        let heading_tokens = cjk_tokens(&heading).join(" ");
+        let body_tokens = cjk_tokens(&text).join(" ");
+        conn.execute(
+            "INSERT INTO chunks_fts(rowid,heading_tok,body_tok) VALUES(?,?,?)",
+            params![id, heading_tokens, body_tokens],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn readonly_pool_cannot_write() {
+        let d = tempfile::TempDir::new().unwrap();
+        let p = d.path().join("kb.sqlite");
+        let store = Store::create(&p).unwrap();
+        let pool = store.read_pool().unwrap();
+        let conn = pool.connection().unwrap();
+        assert_eq!(
+            conn.query_row("PRAGMA query_only", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(
+            conn.execute("INSERT INTO meta VALUES('x','y')", [])
+                .is_err()
+        );
+    }
+}
