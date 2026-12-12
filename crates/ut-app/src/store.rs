@@ -256,6 +256,32 @@ impl AppStore {
         });
     }
 
+    pub(crate) fn decide_ai_hunk(self, id: OutboxId, hunk_id: usize, accept: bool) {
+        self.mutate(|app| {
+            let _ = app.decide_ai_hunk(&id, hunk_id, accept);
+        });
+    }
+
+    pub(crate) fn decide_all_ai_hunks(self, id: OutboxId, accept: bool) {
+        self.mutate(|app| {
+            let _ = app.decide_all_ai_hunks(&id, accept);
+        });
+    }
+
+    pub(crate) fn save_reviewed_ai_hunks(self, id: OutboxId) {
+        self.mutate(|app| {
+            let _ = app.save_reviewed_ai_hunks(id);
+        });
+    }
+
+    pub(crate) fn toggle_source_stack(self) {
+        self.mutate(DesktopAppState::toggle_source_stack);
+    }
+
+    pub(crate) fn set_source_filter(self, filter: ut_client::app_state::SourceFilter) {
+        self.mutate(|app| app.set_source_filter(filter));
+    }
+
     // ---------------------------------------------------------------- ⌘K command palette & toast
 
     pub(crate) fn open_command_palette(self) {
@@ -264,6 +290,12 @@ impl AppStore {
 
     pub(crate) fn close_command_palette(self) {
         self.mutate(DesktopAppState::close_command_palette);
+    }
+
+    pub(crate) fn escape_command_palette(self) {
+        self.mutate(|app| {
+            app.escape_command_palette();
+        });
     }
 
     pub(crate) fn toggle_command_palette(self) {

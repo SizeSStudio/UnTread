@@ -113,6 +113,13 @@ fn main_chat_renders_and_submits_message_via_fake_hub() -> Result<(), String> {
     // Switch to independent `主对话` route.
     app.press("id:nav-main-chat")?;
     app.wait_for("text:/当前共 5 项等你/")?;
+    app.wait_for("id:source-stack")?;
+    app.wait_for("text:/4 个来源 · KB / 消息 / 文件/")?;
+    app.press("id:source-stack-toggle")?;
+    app.wait_for("id:source-filter-all")?;
+    app.press("id:source-filter-messages")?;
+    app.press("id:source-stack-toggle")?;
+    assert!(!app.screen().matches("id:source-filter-all")?);
     assert!(!app.screen().enabled("id:composer-send")?);
 
     app.type_text("id:composer-input", "帮我复核今天的排班状态")?;
@@ -676,6 +683,11 @@ fn today_route_opens_outbox_in_right_inspector_and_supports_ai_revise_and_one_cl
     app.press("id:outbox-ai-chip-short")?;
     app.wait_for("v3")?;
     app.wait_for("id:toast-banner")?;
+    app.wait_for("id:outbox-ai-diff")?;
+    app.wait_for("text:/剩余 1 处修改/")?;
+    app.press("id:outbox-ai-accept-all")?;
+    app.wait_for("text:/剩余 0 处修改/")?;
+    app.press("id:outbox-ai-save-reviewed")?;
 
     // 5. One-click send performs dry-run preflight + hash-lock verification + approve/send cleanly.
     app.press("id:outbox-one-click-send")?;
@@ -824,10 +836,14 @@ fn command_palette_and_theme_toggle_work() -> Result<(), String> {
     app.press("id:toggle-theme-btn")?;
     app.wait_for("夜间")?;
 
-    // 2. Open `⌘K` command palette via sidebar trigger, close with Esc button, reopen, filter, and jump to `主对话`.
+    // 2. Open `⌘K`; a non-empty query is cleared by the first Escape, and the second closes.
     app.press("id:open-cmdk-btn")?;
     app.wait_for("id:cmdk-overlay")?;
-    app.press("id:cmdk-close-btn")?;
+    app.type_text("id:cmdk-input", "主对话")?;
+    app.press_key("Escape")?;
+    assert!(app.screen().matches("id:cmdk-overlay")?);
+    assert_eq!(app.screen().input_text("id:cmdk-input")?, Some(""));
+    app.press_key("Escape")?;
     assert!(!app.screen().matches("id:cmdk-overlay")?);
 
     app.press("id:open-cmdk-btn")?;

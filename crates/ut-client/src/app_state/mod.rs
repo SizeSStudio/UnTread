@@ -17,7 +17,7 @@ use ut_protocol::api::types::{
 use ut_protocol::api::views::{
     ApprovalKind, ApprovalStatus, ApprovalView, ChannelKind, ComponentState, EntityView, Identity,
     OutboxStatus, OutboxView, PatrolStatus, ProjectView, ReviewStatus, ReviewVerdict, SeatPhase,
-    SeatView, SeatWait, ThreadStatus, ThreadView, WaitingKind, WaitingView,
+    SeatView, SeatWait, SourceRead, SourceView, ThreadStatus, ThreadView, WaitingKind, WaitingView,
 };
 use ut_protocol::api::{Command, Decision, ErrorCode, HubFrame, WriteResult};
 use zeroize::{Zeroize, Zeroizing};
@@ -255,6 +255,53 @@ pub struct ConflictNotice {
     pub server_text: String,
 }
 
+/// A paragraph-sized AI revision awaiting the user's explicit accept/reject decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftHunk {
+    pub id: usize,
+    pub before: String,
+    pub after: String,
+    pub accepted: Option<bool>,
+}
+
+/// Filter for compact source stacks shown below evidence and answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SourceFilter {
+    #[default]
+    All,
+    KnowledgeBase,
+    Messages,
+    Files,
+}
+
+impl SourceFilter {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::KnowledgeBase => "KB",
+            Self::Messages => "消息",
+            Self::Files => "文件",
+        }
+    }
+}
+
+/// One source entry rendered by a collapsed source stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceStackItem {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+/// One visible bucket in the unified approval and delivery queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalQueueGroup {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub count: usize,
+}
+
 /// Local outbox draft editor buffer pinned to the exact server `draft_version` the user viewed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboxDraftBuffer {
@@ -472,6 +519,11 @@ pub struct DesktopAppState {
     pub toast: Option<ToastNotice>,
     /// Per-outbox inline AI revision instruction input buffers.
     pub outbox_ai_instructions: BTreeMap<OutboxId, String>,
+    /// Paragraph-level AI revision hunks awaiting explicit user decisions.
+    pub outbox_ai_hunks: BTreeMap<OutboxId, Vec<DraftHunk>>,
+    /// Source stack expansion and type filter for evidence blocks.
+    pub source_stack_expanded: bool,
+    pub source_filter: SourceFilter,
     /// Outbox IDs currently awaiting an in-flight `OutboxAiRevise` write.
     pub outbox_ai_pending: BTreeSet<OutboxId>,
     /// Per-lane draft attachments preserved in memory across thread switches (never in `cache.json`).
@@ -726,6 +778,67 @@ fn should_apply_conflict_approval(existing: Option<&ApprovalView>, latest: &Appr
 }
 
 /// Short factual summary of the main agent seat for the persistent header/sidebar badge.
+fn source_kind_matches(kind: &str, filter: SourceFilter) -> bool {
+    match filter {
+        SourceFilter::All => true,
+        SourceFilter::KnowledgeBase => {
+            kind.contains("kb")
+                || kind.contains("github")
+                || kind.contains("gitlab")
+                || kind == "gh"
+                || kind.ends_with("-gh")
+        }
+        SourceFilter::Messages => {
+            kind.contains("message")
+                || kind.contains("feishu")
+                || kind.contains("chat")
+                || kind == "team"
+        }
+        SourceFilter::Files => {
+            kind.contains("file")
+                || kind.contains("email")
+                || kind.contains("path")
+                || kind.contains("vendor")
+        }
+    }
+}
+
+fn source_read_stack_item(source: &SourceRead) -> SourceStackItem {
+    SourceStackItem {
+        id: source.source.0.clone(),
+        title: source.display.clone(),
+        kind: source.source.0.clone(),
+        detail: format!("{} 条", source.items),
+    }
+}
+
+fn source_view_stack_item(source: &SourceView) -> SourceStackItem {
+    SourceStackItem {
+        id: source.id.0.clone(),
+        title: source.display.clone(),
+        kind: source.kind.clone(),
+        detail: "可打开查看".to_owned(),
+    }
+}
+
+fn split_draft_hunks(before: &str, after: &str) -> Vec<DraftHunk> {
+    let old = before.split("\n\n").collect::<Vec<_>>();
+    let new = after.split("\n\n").collect::<Vec<_>>();
+    let len = old.len().max(new.len());
+    (0..len)
+        .map(|id| {
+            let before = old.get(id).copied().unwrap_or("");
+            let after = new.get(id).copied().unwrap_or("");
+            DraftHunk {
+                id,
+                before: before.to_owned(),
+                after: after.to_owned(),
+                accepted: (before == after).then_some(false),
+            }
+        })
+        .collect()
+}
+
 pub fn format_seat_badge(seat: Option<&SeatView>) -> String {
     let Some(s) = seat else {
         return "席位未知".to_owned();

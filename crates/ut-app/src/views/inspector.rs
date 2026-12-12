@@ -297,6 +297,8 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                 .unwrap_or_default()
         })
     });
+    let hunk_id = outbox_id.clone();
+    let hunk_count = computed(move || store.read(|app| app.remaining_ai_hunks(&hunk_id)));
     let is_editable = move || {
         ob_memo.with(|opt| {
             opt.as_ref().is_some_and(|o| {
@@ -854,6 +856,41 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                 )),
                                         )
                                 }))
+                                // Paragraph-level AI review hunks
+                                .child(when(
+                                    {
+                                        let id = outbox_id.clone();
+                                        move || store.read(|app| !app.ai_hunks_for_outbox(&id).is_empty())
+                                    },
+                                    {
+                                        let view_id = outbox_id.clone();
+                                        move || {
+                                        let id = view_id.clone();
+                                        view()
+                                            .test_id("outbox-ai-diff")
+                                            .p_3()
+                                            .gap_2()
+                                            .border_1()
+                                            .border_color(ui::border_color)
+                                            .bg(ui::card_bg)
+                                            .child(view().flex_row().items_center().justify_between()
+                                                .child(text(move || SharedString::from(format!("剩余 {} 处修改", hunk_count.get()))).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(ui::fg))
+                                                .child(view().flex_row().gap_1p5()
+                                                    .child(quiet_button("outbox-ai-accept-all", "Accept all", || false, || false, { let id = id.clone(); move || store.decide_all_ai_hunks(id.clone(), true) }))
+                                                    .child(quiet_button("outbox-ai-reject-all", "Reject all", || false, || false, { let id = id.clone(); move || store.decide_all_ai_hunks(id.clone(), false) }))
+                                                    .child(action_button("outbox-ai-save-reviewed", "保存已审阅改稿", true, move || hunk_count.get() > 0, { let id = id.clone(); move || store.save_reviewed_ai_hunks(id.clone()) })))
+                                            )
+                                            .child(each(computed({ let list_id = id.clone(); move || store.read(|app| app.ai_hunks_for_outbox(&list_id).to_vec()) }), |h| h.id, move |h_sig, _| {
+                                                view().p_2().border_b_1().border_color(ui::border_color)
+                                                    .child(text(move || h_sig.with(|h| SharedString::from(format!("原文：{}", h.before)))).text_xs().text_color(ui::muted_fg))
+                                                    .child(text(move || h_sig.with(|h| SharedString::from(format!("改稿：{}", h.after)))).text_xs().text_color(ui::fg))
+                                                    .child(view().flex_row().gap_1p5()
+                                                        .child(quiet_button("ai-hunk-accept", "Accept", || false, || false, { let id = id.clone(); move || { let h = h_sig.get_untracked(); store.decide_ai_hunk(id.clone(), h.id, true) } }))
+                                                        .child(quiet_button("ai-hunk-reject", "Reject", || false, || false, { let id = id.clone(); move || { let h = h_sig.get_untracked(); store.decide_ai_hunk(id.clone(), h.id, false) } })))
+                                            }))
+                                        }
+                                    },
+                                ))
                                 // Preflight check chips
                                 .child(when(
                                     move || checks.with(|list| !list.is_empty()),
