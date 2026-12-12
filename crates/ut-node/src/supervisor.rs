@@ -146,6 +146,22 @@ impl TurnControl {
             _ = tokio::time::sleep(dur) => self.check(),
         }
     }
+
+    /// Wait until a running attempt must be terminated. The notification is armed before checking
+    /// the flags so a signal racing the first poll cannot be lost.
+    pub(crate) async fn wait_for_stop(&self) -> StopReason {
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if let Err(reason) = self.check() {
+            return reason;
+        }
+        notified.await;
+        match self.check() {
+            Err(reason) => reason,
+            Ok(()) => StopReason::Cancelled,
+        }
+    }
 }
 
 /// Metrics accumulated across all attempts of one supervised turn (counted into usage, 12 §4.1).
@@ -304,12 +320,13 @@ impl TurnSupervisor {
 
             metrics.attempts += 1;
             let mut out = lane
-                .prompt_streamed(
+                .prompt_streamed_controlled(
                     vec![ContentBlock::Text(TextContent::new(current_prompt.clone()))],
                     policy,
                     self.config.prompt_timeout,
                     event_tx,
                     redactor,
+                    Some(control),
                 )
                 .await;
 

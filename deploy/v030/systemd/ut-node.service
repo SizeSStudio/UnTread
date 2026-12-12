@@ -1,0 +1,53 @@
+# managed-by: deploy/v030/install.sh (v0.30; the TS unit of the same name lacks this line)
+# UnTread Rust node on the server. The node is a relay-connected execution seat and is upgraded with
+# the signed release under /srv/data/ut-app/current.
+[Unit]
+Description=UnTread node (v0.30 Rust)
+After=network-online.target ut-hub.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=ut
+Group=ut
+Environment=UT_HOME=/srv/ut
+Environment=HOME=/srv/ut
+Environment=LANG=C.UTF-8
+Environment=RUST_LOG=info
+WorkingDirectory=/srv/ut
+# Host-specific relay, hub key, device identity and agent flags belong in this root-owned environment file.
+EnvironmentFile=-/etc/ut/node.env
+ExecStart=/srv/data/ut-app/current/ut-node run --relay $UT_NODE_RELAY --hub-key $UT_NODE_HUB_KEY --device-id $UT_NODE_DEVICE_ID --identity $UT_NODE_IDENTITY
+Restart=always
+RestartSec=3
+StartLimitIntervalSec=0
+TimeoutStopSec=30
+KillMode=control-group
+MemoryMax=1536M
+TasksMax=512
+UMask=0077
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/ut
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

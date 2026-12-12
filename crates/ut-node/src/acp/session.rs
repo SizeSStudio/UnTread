@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 use ut_protocol::api::types::AgentCapabilities;
-use ut_protocol::node::{AgentEvent, SessionMode};
+use ut_protocol::node::{AgentEvent, SessionMode, StopReason};
 
 use super::patch::{AgentPatch, SessionCaps, ToolPolicy, WidestMode};
 use super::translate::TurnTranslator;
@@ -583,6 +583,21 @@ impl Lane {
         event_tx: Option<&mpsc::UnboundedSender<AgentEvent>>,
         redactor: &Redactor,
     ) -> TurnOutcome {
+        self.prompt_streamed_controlled(blocks, policy, timeout, event_tx, redactor, None)
+            .await
+    }
+
+    /// Prompt with an external cancellation/fence boundary. The boundary kills the ACP process
+    /// group and waits for its leader, rather than merely cancelling the Rust request future.
+    pub async fn prompt_streamed_controlled(
+        &mut self,
+        blocks: Vec<ContentBlock>,
+        policy: &SharedPermissionPolicy,
+        timeout: Duration,
+        event_tx: Option<&mpsc::UnboundedSender<AgentEvent>>,
+        redactor: &Redactor,
+        control: Option<&crate::supervisor::TurnControl>,
+    ) -> TurnOutcome {
         let req = PromptRequest::new(self.session_id.clone(), blocks);
         let started = Instant::now();
         let mut out = TurnOutcome::default();
@@ -595,6 +610,15 @@ impl Lane {
                 .await
         };
         tokio::pin!(fut);
+        let stop_fut = async {
+            if let Some(c) = control {
+                c.wait_for_stop().await
+            } else {
+                std::future::pending::<StopReason>().await
+            }
+        };
+        tokio::pin!(stop_fut);
+        let mut interrupted = None;
         // Per-turn steer channel installed under the mutex so steers racing turn-end never leak
         // into a subsequent turn.
         let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<SteerRequest>();
@@ -612,6 +636,13 @@ impl Lane {
                 break;
             }
             tokio::select! {
+                reason = &mut stop_fut, if control.is_some() => {
+                    interrupted = Some(reason);
+                    self.conn.abort().await;
+                    main = Some(Err(AcpError::new(None, "ACP prompt interrupted", None)));
+                    steers.abort_all();
+                    break;
+                }
                 r = &mut fut, if main.is_none() => {
                     if let Err(ref e) = r
                         && e.is_timeout
@@ -694,21 +725,25 @@ impl Lane {
                 )));
             }
         }
-        // Updates that raced the response.
-        while let Ok(Some(ev)) = tokio::time::timeout(DRAIN_QUIET, self.inbound.recv()).await {
-            self.on_inbound(
-                ev,
-                started,
-                policy.get(),
-                &mut out,
-                &mut translator,
-                event_tx,
-                redactor,
-            );
-        }
-        if let Some(tx) = event_tx {
-            for ev in translator.finish(redactor) {
-                let _ = tx.send(ev);
+        // A stopped attempt has no valid tail. The child was killed and any queued updates belong
+        // to the cancelled ACP request, so do not drain or translate them into late node events.
+        if interrupted.is_none() {
+            // Updates that raced the response.
+            while let Ok(Some(ev)) = tokio::time::timeout(DRAIN_QUIET, self.inbound.recv()).await {
+                self.on_inbound(
+                    ev,
+                    started,
+                    policy.get(),
+                    &mut out,
+                    &mut translator,
+                    event_tx,
+                    redactor,
+                );
+            }
+            if let Some(tx) = event_tx {
+                for ev in translator.finish(redactor) {
+                    let _ = tx.send(ev);
+                }
             }
         }
         out.elapsed = started.elapsed();
@@ -717,6 +752,18 @@ impl Lane {
             Some(Err(e)) => Err(e),
             None => Err(AcpError::transport("turn ended without a response")),
         };
+        if let Some(reason) = interrupted {
+            out.stop_reason = Some(
+                match reason {
+                    StopReason::Fenced => "fenced",
+                    StopReason::Cancelled => "cancelled",
+                    _ => "cancelled",
+                }
+                .to_string(),
+            );
+            out.error = None;
+            return out;
+        }
         match result {
             Ok(v) => {
                 // The last response to arrive speaks for the whole turn (agy: the steer's carries stop and usage).

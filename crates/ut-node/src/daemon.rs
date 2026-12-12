@@ -594,6 +594,22 @@ impl RuntimeInner {
         changed
     }
 
+    /// Return every watched project file, used after a relay resume because ProjectFile has no ack.
+    fn all_watched_projects(&self) -> Vec<ProjectFileReport> {
+        let mut roots: Vec<String> = self
+            .watched_projects
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .cloned()
+            .collect();
+        roots.sort();
+        roots
+            .into_iter()
+            .map(|root| read_project_file(&root))
+            .collect()
+    }
+
     fn next_command_seq(&self, lane_id: &LaneId) -> u64 {
         if let Some(ml) = self
             .lanes
@@ -3119,6 +3135,23 @@ impl NodeRuntime {
         Ok(())
     }
 
+    /// Re-send authoritative snapshots after a resumed connection. These frames have no cursor,
+    /// so journal and buffered event replay must complete before this method is called.
+    async fn send_reconciliation(&self, link: &mut RelayLink) -> Result<(), LinkError> {
+        for frame in [
+            self.inner.build_version_frame(),
+            NodeFrame::Probes {
+                agents: self.inner.probe_list(),
+            },
+        ] {
+            link.send_frame(&frame).await?;
+        }
+        for report in self.inner.all_watched_projects() {
+            link.send_frame(&NodeFrame::ProjectFile(report)).await?;
+        }
+        Ok(())
+    }
+
     /// Run the duplex `/node/v1` event loop on an authenticated [`RelayLink`] until closed or
     /// `shutdown_rx` signals stop.
     pub async fn run_loop(
@@ -3180,6 +3213,8 @@ impl NodeRuntime {
         // C: Act on every ReconnectOutcome variant (never drop!).
         // Flush surviving non-seat buffered events on Fresh/EpochChanged/AwaitingEpoch as well so
         // live post-reconnect events can never overtake older buffered events.
+        let mut reconcile_after_epoch = false;
+        let mut reconcile_after_ack = false;
         match reconnect_outcome {
             ReconnectOutcome::SameEpoch {
                 buffered_events, ..
@@ -3190,6 +3225,9 @@ impl NodeRuntime {
                 {
                     self.inner.clear_link_ephemeral_state();
                     return Err(e);
+                }
+                if !reconcile_after_epoch {
+                    reconcile_after_epoch = true;
                 }
             }
             ReconnectOutcome::EpochChanged {
@@ -3219,15 +3257,13 @@ impl NodeRuntime {
                         return Err(e);
                     }
                 }
+                if !reconcile_after_epoch {
+                    reconcile_after_epoch = true;
+                }
             }
             ReconnectOutcome::AwaitingEpoch { buffered_events } => {
-                if let Err(e) = self
-                    .flush_reconnect_buffered_events(link, buffered_events)
-                    .await
-                {
-                    self.inner.clear_link_ephemeral_state();
-                    return Err(e);
-                }
+                // Keep all buffered events behind the immediate Heartbeat. The Ack resolves
+                // whether the seat epoch survived before anything buffered can be released.
                 // Send an immediate Heartbeat so the hub replies with HeartbeatAck { epoch }
                 // and resolves whether our fenced lanes stay on the same epoch or get revoked.
                 let sessions = self.inner.live_sessions();
@@ -3244,6 +3280,14 @@ impl NodeRuntime {
                     self.inner.clear_link_ephemeral_state();
                     return Err(e);
                 }
+                // The first HeartbeatAck resolves the epoch before buffered events and snapshots
+                // can be sent.
+                self.inner
+                    .seat
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .requeue_buffered_events_front(buffered_events);
+                reconcile_after_ack = true;
             }
             ReconnectOutcome::Fresh { buffered_events } => {
                 if let Err(e) = self
@@ -3254,6 +3298,22 @@ impl NodeRuntime {
                     return Err(e);
                 }
             }
+        }
+
+        // Reconciliation frames have no cursor. For a resumed connection with an already known
+        // epoch, send them after journal/event replay. AwaitingEpoch defers them until the first
+        // HeartbeatAck resolves the epoch.
+        if reconcile_after_epoch
+            && !reconcile_after_ack
+            && let Err(e) = self.send_reconciliation(link).await
+        {
+            self.inner
+                .seat
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .on_disconnect();
+            self.inner.clear_link_ephemeral_state();
+            return Err(e);
         }
 
         // I & Q: Probe agents asynchronously right after connect and emit Probes + Version.
@@ -3477,6 +3537,32 @@ impl NodeRuntime {
                                                 break Err(e);
                                             }
                                         }
+                                    }
+                                    if reconcile_after_ack {
+                                        let mut to_flush = self.take_sendable_out_rx_events(&mut out_rx);
+                                        let buffered_events = self
+                                            .inner
+                                            .seat
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .take_buffered_events();
+                                        to_flush.extend(buffered_events);
+                                        if let Err(e) = self
+                                            .flush_buffered_events(link, to_flush, Some(&mut out_rx))
+                                            .await
+                                        {
+                                            drained_on_disconnect = true;
+                                            break Err(e);
+                                        }
+                                        if let Err(e) = self.send_reconciliation(link).await {
+                                            self.inner
+                                                .seat
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .on_disconnect();
+                                            break Err(e);
+                                        }
+                                        reconcile_after_ack = false;
                                     }
                                 }
                                 HubToNode::Command(cmd) => {
@@ -4033,7 +4119,7 @@ mod tests {
         let res = rt.handle_command(start).await;
         assert_eq!(res.id, "c1");
         assert!(
-            matches!(res.outcome, CommandOutcome::Rejected { .. }),
+            !matches!(res.outcome, CommandOutcome::Ok),
             "the new command must run, not replay the old answer: {:?}",
             res.outcome
         );

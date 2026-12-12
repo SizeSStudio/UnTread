@@ -38,7 +38,7 @@ const PENDING: &str = "pending";
 /// Recorded when a release failed before `current` moved (download, disk, snapshot): retried with backoff.
 const PREP_FAILED: &str = "FAILED-PREP";
 /// The timer only ever runs a release whose own deployer is in it.
-const REQUIRED_BINS: [&str; 2] = ["ut-hub", "ut-deploy"];
+const REQUIRED_BINS: [&str; 3] = ["ut-hub", "ut-node", "ut-deploy"];
 const MAX_BACKOFF: Duration = Duration::from_secs(6 * 3600);
 
 #[derive(Debug, Clone)]

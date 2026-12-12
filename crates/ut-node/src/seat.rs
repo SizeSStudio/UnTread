@@ -383,6 +383,11 @@ impl SeatController {
         fence_epoch: Option<Epoch>,
         now: Instant,
     ) -> Result<(), FenceError> {
+        // A transport outage fences only seat authority. Task and one-shot lanes have no lease or
+        // epoch, so they may keep producing into the local outbox and reconcile after reconnect.
+        if !is_seat_lane {
+            return Ok(());
+        }
         if !self.connected {
             return Err(FenceError::Disconnected);
         }
@@ -441,6 +446,11 @@ impl SeatController {
             }
             self.buffered_events.push_front(frame);
         }
+    }
+
+    /// Remove and return all buffered events in original order.
+    pub fn take_buffered_events(&mut self) -> Vec<AgentEventFrame> {
+        self.buffered_events.drain(..).collect()
     }
 
     /// Drain buffered events belonging to non-seat lanes (`fence.epoch == None`) in original order,
