@@ -37,6 +37,8 @@ pub struct ImportReport {
     pub views: u64,
     pub relations: u64,
     pub blobs_verified: u64,
+    #[serde(default)]
+    pub blobs_missing_local: u64,
     pub overrides: u64,
     pub captures: u64,
     pub project_files: u64,
@@ -45,6 +47,12 @@ pub struct ImportReport {
     pub unknown_captures: u64,
     pub idempotent: bool,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaultVerification {
+    pub verified: u64,
+    pub missing_local: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Importer {
     pub migration_epoch: String,
@@ -88,12 +96,33 @@ impl Importer {
         dest: &Store,
         vault_dir: impl AsRef<Path>,
     ) -> Result<u64, ImportError> {
+        Ok(self.verify_vault_report(dest, vault_dir)?.verified)
+    }
+
+    pub fn verify_vault_into_report(
+        &self,
+        dest: &Store,
+        vault_dir: impl AsRef<Path>,
+        report: &mut ImportReport,
+    ) -> Result<(), ImportError> {
+        let verification = self.verify_vault_report(dest, vault_dir)?;
+        report.blobs_verified = verification.verified;
+        report.blobs_missing_local = verification.missing_local;
+        Ok(())
+    }
+
+    pub fn verify_vault_report(
+        &self,
+        dest: &Store,
+        vault_dir: impl AsRef<Path>,
+    ) -> Result<VaultVerification, ImportError> {
         let pool = dest.read_pool()?;
         let conn = pool.connection()?;
         let mut stmt =
             conn.prepare("SELECT blob_sha256, domain FROM artifacts WHERE blob_sha256 != ''")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut verified = 0;
+        let mut missing_local = 0;
         for row in rows {
             let (hash, domain) = row?;
             if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -109,7 +138,15 @@ impl Importer {
                 .join(namespace)
                 .join(&hash[..2])
                 .join(&hash);
-            let bytes = std::fs::read(path)?;
+            let bytes = match std::fs::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // A Mac edge may not have the Vault object that remains on the VPS.
+                    missing_local += 1;
+                    continue;
+                }
+                Err(error) => return Err(error.into()),
+            };
             let actual = hex::encode(Sha256::digest(bytes));
             if actual != hash.to_lowercase() {
                 return Err(ImportError::VaultHashMismatch {
@@ -119,7 +156,10 @@ impl Importer {
             }
             verified += 1;
         }
-        Ok(verified)
+        Ok(VaultVerification {
+            verified,
+            missing_local,
+        })
     }
 
     pub fn import_capture_queue(

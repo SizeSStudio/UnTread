@@ -1,8 +1,10 @@
 use rusqlite::Connection;
+use sha2::{Digest, Sha256};
+use std::fs;
 use tempfile::TempDir;
 use ut_kb::importer::Importer;
-use ut_kb::parity::compare;
-use ut_kb::search::{browse, search};
+use ut_kb::parity::{compare, compare_with_vault};
+use ut_kb::search::{browse, evidence_bundle, search};
 use ut_kb::{AccessScope, Lifecycle, Store};
 
 fn legacy_db(dir: &TempDir) -> std::path::PathBuf {
@@ -22,15 +24,24 @@ fn legacy_db(dir: &TempDir) -> std::path::PathBuf {
          INSERT INTO entities VALUES('e-private','topic','study:personal','虚构私密','不可见','[]','2026-12-13');
          INSERT INTO artifacts VALUES('a-work','markdown','repo_doc','work:demo','e-work','mount','file:///work.md','工作方案','公开内容',10,'public_work','tech_spec',0.91,0.88,'l2_rule','family-1','{\"major\":1}','v1','canonical',NULL,'','','none');
          INSERT INTO artifacts VALUES('a-private','markdown','repo_doc','study:personal','e-private','mount','file:///private.md','私密方案','私密内容',11,'private_self','tech_spec',0.99,0.99,'l1_human','family-p','{\"major\":1}','v1','canonical',NULL,'','','none');
+         INSERT INTO artifacts VALUES('a-private-work','markdown','repo_doc','work:alpha','e-work','mount','file:///private-work.md','工作私密方案','工作域私密内容',12,'private_self','tech_spec',0.99,0.99,'l1_human','family-pw','{\"major\":1}','v1','canonical',NULL,'','','none');
          INSERT INTO chunks VALUES(1,'a-work','work:demo','e-work',0,'安全设计','知识库安全方案',4);
          INSERT INTO chunks VALUES(2,'a-private','study:personal','e-private',0,'私密','出生信息',3);
+         INSERT INTO chunks VALUES(3,'a-private-work','work:alpha','e-work',0,'工作私密','工作域私密内容',5);
          INSERT INTO chunks_fts(rowid,heading_tok,body_tok) VALUES(1,'安全 设计','知识 库 安全 方案');
          INSERT INTO chunks_fts(rowid,heading_tok,body_tok) VALUES(2,'私密','出生 信息');
+         INSERT INTO chunks_fts(rowid,heading_tok,body_tok) VALUES(3,'工作 私密','工作 域 私密 内容');
          INSERT INTO events VALUES(1,'event-1','decision','work:demo','e-work','2026-12-13','agent','采用安全方案','a-work','public_work');
          INSERT INTO claims VALUES(1,'claim-1','work:demo','e-work','安全','方案通过','active',NULL,'a-work','2026-12-13',0.93,'public_work');
          INSERT INTO views VALUES(1,'view-1','work:demo','e-work','reviewer','安全','可复核','a-work','public_work');
          INSERT INTO graph_edges VALUES('a-work','e-work','about',1.0);
          INSERT INTO human_overrides VALUES('doc:a-work','artifact','keep',NULL,0,'','2026-12-13');",
+    )
+    .unwrap();
+    let blob_hash = hex::encode(Sha256::digest(b"virtual vault blob"));
+    db.execute(
+        "UPDATE artifacts SET blob_sha256=? WHERE id='a-work'",
+        [&blob_hash],
     )
     .unwrap();
     path
@@ -48,8 +59,8 @@ fn import_is_idempotent_and_parity_counts_are_stable() {
         .import_legacy(&source, &destination)
         .unwrap();
     assert_eq!(first.entities, 2);
-    assert_eq!(first.artifacts, 2);
-    assert_eq!(first.chunks, 2);
+    assert_eq!(first.artifacts, 3);
+    assert_eq!(first.chunks, 3);
     assert_eq!(first.events, 1);
     assert_eq!(first.claims, 1);
     assert_eq!(first.views, 1);
@@ -59,6 +70,58 @@ fn import_is_idempotent_and_parity_counts_are_stable() {
     assert!(report.counts_match);
     assert!(report.lifecycle_match);
     assert!(report.private_self_work_only_zero);
+    let pool = destination.read_pool().unwrap();
+    assert!(
+        search(&pool, AccessScope::WorkOnly, "工作域私密", None, 10, 100)
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    assert!(
+        browse(&pool, AccessScope::WorkOnly, None, None, None, None, 10)
+            .unwrap()
+            .iter()
+            .all(|item| item.id != "a-private-work")
+    );
+    let bundle = evidence_bundle(&pool, AccessScope::WorkOnly, "e-work", 10).unwrap();
+    assert!(
+        bundle["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|doc| doc["artifact_id"] != "a-private-work")
+    );
+}
+
+#[test]
+fn vault_missing_is_reported_but_corruption_fails() {
+    let dir = TempDir::new().unwrap();
+    let source = legacy_db(&dir);
+    let destination = Store::create(dir.path().join("ut-kb.sqlite")).unwrap();
+    let _imported = Importer::default()
+        .import_legacy(&source, &destination)
+        .unwrap();
+    let vault = dir.path().join("vault");
+    let verification = Importer::default()
+        .verify_vault_report(&destination, &vault)
+        .unwrap();
+    assert_eq!(verification.verified, 0);
+    assert_eq!(verification.missing_local, 1);
+    let pool = destination.read_pool().unwrap();
+    let report = compare_with_vault(&source, &pool, Some(&vault)).unwrap();
+    assert!(report.vault_hashes_match);
+    assert_eq!(report.vault_blobs_verified_local, 0);
+    assert_eq!(report.vault_blobs_missing_local, 1);
+    let expected_hash = hex::encode(Sha256::digest(b"virtual vault blob"));
+    let hash_path = vault.join("work").join(&expected_hash[..2]);
+    fs::create_dir_all(&hash_path).unwrap();
+    fs::write(hash_path.join(&expected_hash), b"wrong bytes").unwrap();
+    let report = compare_with_vault(&source, &pool, Some(&vault)).unwrap();
+    assert!(!report.vault_hashes_match);
+    let error = Importer::default()
+        .verify_vault_report(&destination, &vault)
+        .unwrap_err();
+    assert!(error.to_string().contains("vault hash mismatch"));
 }
 
 #[test]

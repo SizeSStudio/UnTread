@@ -1,5 +1,7 @@
 //! Structural parity checks between a legacy TS database and native storage.
 
+use crate::model::AccessScope;
+use crate::search::{browse, evidence_bundle, search};
 use crate::store::{ReadPool, StoreError};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -13,6 +15,8 @@ pub enum ParityError {
     Sqlite(#[from] rusqlite::Error),
     #[error("store: {0}")]
     Store(#[from] StoreError),
+    #[error("search: {0}")]
+    Search(String),
     #[error("legacy database not found: {0}")]
     Missing(String),
 }
@@ -31,6 +35,10 @@ pub struct ParityReport {
     pub counts_match: bool,
     pub lifecycle_match: bool,
     pub vault_hashes_match: bool,
+    #[serde(default)]
+    pub vault_blobs_verified_local: u64,
+    #[serde(default)]
+    pub vault_blobs_missing_local: u64,
     pub private_self_work_only_zero: bool,
     pub zero_hit_differences: Vec<String>,
 }
@@ -92,18 +100,20 @@ pub fn compare_with_vault(
                 |r| r.get::<_, i64>(0),
             )
             .unwrap_or(-2);
-    let private_self_work_only_zero = native_conn.query_row(
-        "SELECT count(*) FROM artifacts WHERE domain LIKE 'work:%' AND sensitivity='private_self'",
-        [],
-        |r| r.get::<_, i64>(0),
-    )? == 0;
+    let private_self_work_only_zero = work_only_has_no_private_hits(native)?;
+    let vault_hashes_match = compare_vault_hashes(&legacy, &native_conn)?;
+    let (vault_blobs_verified_local, vault_blobs_missing_local, vault_files_match) = vault_dir
+        .map_or(Ok((0, 0, true)), |dir| {
+            verify_vault_files(&native_conn, dir)
+        })?;
     Ok(ParityReport {
         counts_match: old == new,
         legacy: old,
         native: new,
         lifecycle_match,
-        vault_hashes_match: compare_vault_hashes(&legacy, &native_conn)?
-            && vault_dir.is_none_or(|dir| verify_vault_files(&native_conn, dir)),
+        vault_hashes_match: vault_hashes_match && vault_files_match,
+        vault_blobs_verified_local,
+        vault_blobs_missing_local,
         private_self_work_only_zero,
         zero_hit_differences: compare_zero_hit_queries(&legacy, &native_conn)?,
     })
@@ -123,20 +133,19 @@ fn compare_vault_hashes(legacy: &Connection, native: &Connection) -> Result<bool
     Ok(old_rows == new_rows)
 }
 
-fn verify_vault_files(native: &Connection, vault_dir: &Path) -> bool {
+fn verify_vault_files(
+    native: &Connection,
+    vault_dir: &Path,
+) -> Result<(u64, u64, bool), rusqlite::Error> {
     let mut stmt =
-        match native.prepare("SELECT blob_sha256, domain FROM artifacts WHERE blob_sha256 != ''") {
-            Ok(stmt) => stmt,
-            Err(_) => return false,
-        };
-    let rows = match stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))) {
-        Ok(rows) => rows,
-        Err(_) => return false,
-    };
-    for row in rows.flatten() {
-        let (hash, domain) = row;
+        native.prepare("SELECT blob_sha256, domain FROM artifacts WHERE blob_sha256 != ''")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+    let mut verified = 0;
+    let mut missing = 0;
+    for row in rows {
+        let (hash, domain) = row?;
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return false;
+            return Ok((verified, missing, false));
         }
         let namespace = if domain == "study:personal" {
             "personal"
@@ -144,14 +153,77 @@ fn verify_vault_files(native: &Connection, vault_dir: &Path) -> bool {
             "work"
         };
         let path = vault_dir.join(namespace).join(&hash[..2]).join(&hash);
-        let Ok(bytes) = std::fs::read(path) else {
-            return false;
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                missing += 1;
+                continue;
+            }
+            Err(_) => return Ok((verified, missing, false)),
         };
         if hex::encode(Sha256::digest(bytes)) != hash.to_lowercase() {
-            return false;
+            return Ok((verified, missing, false));
+        }
+        verified += 1;
+    }
+    Ok((verified, missing, true))
+}
+
+fn work_only_has_no_private_hits(native: &ReadPool) -> Result<bool, ParityError> {
+    let conn = native.connection()?;
+    let private_ids = conn
+        .prepare("SELECT id FROM artifacts WHERE sensitivity='private_self'")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    let private = private_ids
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
+    let browsed = browse(native, AccessScope::WorkOnly, None, None, None, None, 100)
+        .map_err(|error| ParityError::Search(error.to_string()))?;
+    if browsed.iter().any(|item| private.contains(&item.id)) {
+        return Ok(false);
+    }
+    let mut terms = Vec::new();
+    let mut chunks = conn.prepare(
+        "SELECT heading,raw_text FROM chunks WHERE artifact_id IN (SELECT id FROM artifacts WHERE sensitivity='private_self')",
+    )?;
+    for row in chunks.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (heading, body) = row?;
+        terms.extend(crate::search::cjk_tokens(&format!("{heading} {body}")));
+    }
+    terms.sort();
+    terms.dedup();
+    for term in terms {
+        let hits = search(native, AccessScope::WorkOnly, &term, None, 100, 0)
+            .map_err(|error| ParityError::Search(error.to_string()))?;
+        if hits
+            .hits
+            .iter()
+            .any(|hit| private.contains(&hit.artifact_id))
+        {
+            return Ok(false);
         }
     }
-    true
+    let entities = conn
+        .prepare("SELECT id FROM entities")?
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for entity_id in entities {
+        let bundle = evidence_bundle(native, AccessScope::WorkOnly, &entity_id, 100)
+            .map_err(|error| ParityError::Search(error.to_string()))?;
+        if bundle["docs"].as_array().is_some_and(|docs| {
+            docs.iter().any(|doc| {
+                doc["artifact_id"]
+                    .as_str()
+                    .is_some_and(|id| private.contains(id))
+            })
+        }) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn compare_zero_hit_queries(
