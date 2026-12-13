@@ -56,6 +56,9 @@ sqlite3 :memory: '.read docs/tech/v030/schema.sql'
 ## `ut-project.yaml` 要点
 
 - 群和人只写显示名，主解析成内部 ID 存 `project_bindings`；重名时出卡让我选一次。理由：这份文件常在公开仓库里，ID 是实例数据。
+- `aliases`：内部代号、交付物编号前缀、简称（只写显示文字，校验拒 `oc_` 这类 ID）。`dirs[].branch`：在该目录开线程 / worktree 时的默认基线分支，`ThreadCreate` 没给 `branch` 时按工作目录匹配到的那项继承，显式给的优先。
+- 分拣归项（`events.project_id`）按序取第一个确定的：① 该群的 `project_bindings`；② 文件 `feishu_chat` 显示名唯一命中，顺手写绑定；③ 工作事件的摘要 / 引用消息 / 群名唯一命中某项目的 `aliases`（ASCII 代号按词边界，两个以上项目命中算不确定）；④ 同一次分拣调用里模型按对话内容填的 `project`，只认 `work` 事件、在用（未归档）项目的 id，编造 / 归档 / 个人事件一律不归。提示词里的项目目录只有名字、≤80 字简介和别名（内部 ID 抹掉），最多 40 个。归项后 emit `project`。
+- 项目时间线从知识库补历史：实体或域按 id / 名字 / slug / 目录名 / `aliases` 匹配；另外摘要里出现「够独特」的别名（纯 ASCII ≥ 4 字符、其他 ≥ 3 字符，ASCII 按词边界）也算，挂在泛实体或没有实体的历史事件因此能找回。范围不变：只 `work:*`、非 `private_self`、跳过主自己同步进去的。
 - 外发渠道按 `as` 区分：`as: owner` 没有 `confirm` 字段（写了就解析失败），底线 1 不能在文件里关掉；`as: bot` 的 `confirm` 默认 `true`，写 `false` 才直接发 ※；`as: bot` 的渠道是 `BotChannelSpec`，没有 `email`（Q13）。
 - `patrol` 的 `every` / `cron` 二选一，主加载时检查；一键动作 `run` 是 `{ command }` 或 `{ prompt, role? }`，`node` 只能是 `seat`、`any` 或指定节点，不能是 `hub`（12 §3.1：主账号下不跑命令和带工具的 agent）。要写发件箱的 agent 动作得用开会话的角色（`main`、`patrol`），`draft` 这类一次性调用没有 MCP。
 - 发件箱：所有外发先进 `outbox`（`queued_unsent`）。要人确认的（以我名义的全部、机器人名义且 `confirm: true` 的）都开一张 `approvals(kind = send)`：一条路径、一份审计。批准锁住 `content_hash`；发送器在同事务校验 `approved_hash = content_hash` 才发，改稿让旧批准失效。

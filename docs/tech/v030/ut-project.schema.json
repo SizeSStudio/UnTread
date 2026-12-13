@@ -311,6 +311,13 @@
     "DirSpec": {
       "additionalProperties": false,
       "properties": {
+        "branch": {
+          "description": "在这个目录开线程 / worktree 时默认基于的分支；空 = 由节点按仓库默认分支定。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "kind": {
           "$ref": "#/$defs/DirKind",
           "default": "repo"
@@ -672,6 +679,13 @@
       "default": [],
       "items": {
         "$ref": "#/$defs/ActionSpec"
+      },
+      "type": "array"
+    },
+    "aliases": {
+      "description": "别名：内部项目代号、交付物编号前缀、简称（如 `PRJ-9001`）。分拣按它把没绑群的消息归到项目，\n项目时间线按它从知识库里找历史事件。只写显示用的文字，不写 `oc_` 这类内部 ID。",
+      "items": {
+        "type": "string"
       },
       "type": "array"
     },

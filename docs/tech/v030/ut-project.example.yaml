@@ -3,9 +3,13 @@
 version: 1
 name: 港口排班助手
 slug: harbor-roster
+# 内部代号、交付物编号前缀、简称：分拣靠它把没绑群的消息归到这个项目，项目时间线靠它找知识库里的历史事件。
+aliases: [PRJ-9001, Dock-Alpha]
 
 dirs:
   - path: .
+    # 在这个目录开线程 / worktree 默认基于的分支。
+    branch: develop
   - path: ../harbor-roster-docs
     kind: docs
 

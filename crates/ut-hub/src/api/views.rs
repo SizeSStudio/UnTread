@@ -1080,21 +1080,25 @@ pub fn project_kb_keys(
     c: &Connection,
     project: &str,
 ) -> rusqlite::Result<Option<crate::kb::timeline::ProjectKeys>> {
-    let row: Option<(String, String, String)> = c
-        .prepare_cached("SELECT name, slug, root_path FROM projects WHERE id = ?1")?
-        .query_row([project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    let row: Option<(String, String, String, Option<String>)> = c
+        .prepare_cached("SELECT name, slug, root_path, config_json FROM projects WHERE id = ?1")?
+        .query_row([project], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
         .optional()?;
-    Ok(row.map(|(name, slug, root)| {
+    Ok(row.map(|(name, slug, root, config)| {
         let folder = std::path::Path::new(&root)
             .file_name()
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default();
-        crate::kb::timeline::ProjectKeys::new([
-            project,
-            name.as_str(),
-            slug.as_str(),
-            folder.as_str(),
-        ])
+        let aliases = config
+            .as_deref()
+            .map(crate::config::project::project_aliases)
+            .unwrap_or_default();
+        crate::kb::timeline::ProjectKeys::with_aliases(
+            [project, name.as_str(), slug.as_str(), folder.as_str()],
+            aliases.iter().map(String::as_str),
+        )
     }))
 }
 

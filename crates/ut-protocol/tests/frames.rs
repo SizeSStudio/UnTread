@@ -45,6 +45,23 @@ fn project_example_parses() {
 }
 
 #[test]
+fn project_aliases_and_dir_branch_are_optional() {
+    let f: ProjectFile =
+        serde_yaml_ng::from_str(&docs("ut-project.example.yaml")).expect("ut-project.example.yaml");
+    assert_eq!(f.aliases, vec!["PRJ-9001", "Dock-Alpha"]);
+    assert_eq!(f.dirs[0].branch.as_deref(), Some("develop"));
+    assert_eq!(f.dirs[1].branch, None);
+
+    // 老文件没有这两个字段照样解析，序列化时也不多出来。
+    let old: ProjectFile =
+        serde_yaml_ng::from_str("version: 1\nname: x\ndirs:\n  - path: .\n").unwrap();
+    assert!(old.aliases.is_empty() && old.dirs[0].branch.is_none());
+    let json = serde_json::to_value(&old).unwrap();
+    assert!(json.get("aliases").is_none());
+    assert!(json["dirs"][0].get("branch").is_none());
+}
+
+#[test]
 fn example_agent_actions_use_session_roles() {
     let f: ProjectFile =
         serde_yaml_ng::from_str(&docs("ut-project.example.yaml")).expect("ut-project.example.yaml");

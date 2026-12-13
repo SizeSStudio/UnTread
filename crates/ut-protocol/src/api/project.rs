@@ -66,6 +66,10 @@ pub struct ProjectFile {
     /// 项目分组（可选；用于桌面端高并发分组折叠）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// 别名：内部项目代号、交付物编号前缀、简称（如 `PRJ-9001`）。分拣按它把没绑群的消息归到项目，
+    /// 项目时间线按它从知识库里找历史事件。只写显示用的文字，不写 `oc_` 这类内部 ID。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     /// 项目包含的目录，相对这份文件；空 = 只有文件所在目录。
     #[serde(default)]
     pub dirs: Vec<DirSpec>,
@@ -96,6 +100,9 @@ pub struct DirSpec {
     pub path: String,
     #[serde(default)]
     pub kind: DirKind,
+    /// 在这个目录开线程 / worktree 时默认基于的分支；空 = 由节点按仓库默认分支定。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// 外部源。巡检读它们，事实留在源里，UT 不手工维护待办。

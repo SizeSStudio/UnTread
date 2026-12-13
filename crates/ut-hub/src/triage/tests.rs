@@ -2757,3 +2757,309 @@ async fn events_from_a_projects_chat_get_its_project_id() {
         .unwrap();
     assert_eq!(n, 2, "a chat the hub never saw stays unbound");
 }
+
+// ---- Project attribution: chat binding → chat name → alias → the model's reading ----
+
+const NEW_CHAT: &str = "oc_fake_new_vendor_chat";
+
+impl Rig {
+    async fn project(&self, id: &str, name: &str, config: serde_json::Value, archived: bool) {
+        let (id, name, cfg) = (id.to_owned(), name.to_owned(), config.to_string());
+        self.store
+            .write(move |tx| {
+                tx.execute(
+                    "INSERT INTO projects(id, slug, name, root_path, config_json, default_role, created_at,
+                                          updated_at, archived_at, summary)
+                     VALUES (?1, ?1, ?2, '/work/' || ?1, ?3, 'main', 1, 1, ?4,
+                             '负责码头排班；对接群 oc_fake_secret_chat，联系人 ou_fake_contact')",
+                    rusqlite::params![id, name, cfg, archived.then_some(5)],
+                )?;
+                upsert_name(tx, "chat", NEW_CHAT, "新供应商对接群", tx.now())?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+    }
+
+    fn event_projects(&self) -> Vec<(String, Option<String>)> {
+        self.store
+            .read_blocking(|c| {
+                let v = c
+                    .prepare("SELECT summary, project_id FROM events ORDER BY id")?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok::<_, StoreError>(v)
+            })
+            .unwrap()
+    }
+
+    fn project_changes(&self, id: &str) -> i64 {
+        let id = id.to_owned();
+        self.store
+            .read_blocking(move |c| {
+                Ok::<_, StoreError>(c.query_row(
+                    "SELECT COUNT(*) FROM change_log WHERE entity = 'project' AND ref = ?1",
+                    [&id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap()
+    }
+}
+
+fn some(s: &str) -> Option<String> {
+    Some(s.to_owned())
+}
+
+/// Tier 2 (the chat's display name in a project file) binds the chat, tier 1 reads the binding from
+/// then on; either beats what the model says, and the project is announced to live clients.
+#[tokio::test]
+async fn chat_binding_and_chat_name_beat_the_models_project() {
+    let r = rig().await;
+    r.project(
+        "pj_harbor",
+        "Harbor Roster",
+        json!({ "version": 1, "name": "Harbor Roster",
+                "sources": [{ "kind": "feishu_chat", "id": "team", "chat": "A 项目群" }] }),
+        false,
+    )
+    .await;
+    r.project(
+        "pj_dock",
+        "Dock Board",
+        json!({ "version": 1, "name": "Dock Board", "aliases": ["Dock-Alpha"] }),
+        false,
+    )
+    .await;
+    r.say(
+        "om_fake_t1",
+        GROUP,
+        ALEX,
+        T0,
+        "Dock-Alpha 的排班表周五前能定吗？",
+    )
+    .await;
+    let model = json!({ "events": [{ "msgs": [0], "kind": "ask", "level": "reply",
+        "summary": "Alex 问 Dock-Alpha 排班表周五前能否定", "domain": "work", "project": "pj_dock" }] });
+    r.triage(Scripted::fixed(model.clone()))
+        .run_once()
+        .await
+        .unwrap();
+    let bound: i64 = r
+        .store
+        .read_blocking(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT COUNT(*) FROM project_bindings WHERE project_id = 'pj_harbor' AND ref = ?1",
+                [GROUP],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(bound, 1, "tier 2 caches the chat as a binding");
+
+    r.say(
+        "om_fake_t2",
+        GROUP,
+        BAILEY,
+        T0 + 1000,
+        "Dock-Alpha 那边还缺两个人",
+    )
+    .await;
+    r.triage(Scripted::fixed(model)).run_once().await.unwrap();
+    let got: Vec<Option<String>> = r.event_projects().into_iter().map(|e| e.1).collect();
+    assert_eq!(got, vec![some("pj_harbor"), some("pj_harbor")]);
+    assert!(r.project_changes("pj_harbor") >= 2);
+    assert_eq!(r.project_changes("pj_dock"), 0);
+}
+
+/// Tier 3: an alias exactly one active project claims decides; an alias two projects claim is no
+/// answer and the model's reading (tier 4) decides; aliases never pull a personal event onto a project.
+#[tokio::test]
+async fn a_unique_alias_assigns_and_an_ambiguous_one_falls_through_to_the_model() {
+    let r = rig().await;
+    r.project(
+        "pj_harbor",
+        "Harbor Roster",
+        json!({ "version": 1, "name": "Harbor Roster", "aliases": ["PRJ-9001"] }),
+        false,
+    )
+    .await;
+    r.project(
+        "pj_dock",
+        "Dock Board",
+        json!({ "version": 1, "name": "Dock Board", "aliases": ["Dock-Alpha"] }),
+        false,
+    )
+    .await;
+    r.project(
+        "pj_crane",
+        "Crane Desk",
+        json!({ "version": 1, "name": "Crane Desk", "aliases": ["dock-alpha", "吊机台"] }),
+        false,
+    )
+    .await;
+    r.say(
+        "om_fake_a1",
+        NEW_CHAT,
+        ALEX,
+        T0,
+        "prj-9001 的验收单明天能签吗？",
+    )
+    .await;
+    r.say(
+        "om_fake_a2",
+        NEW_CHAT,
+        BAILEY,
+        T0 + 1000,
+        "Dock-Alpha 吊臂下周检修，要排人",
+    )
+    .await;
+    r.say(
+        "om_fake_a3",
+        NEW_CHAT,
+        ALEX,
+        T0 + 2000,
+        "PRJ-90011 是另一家的单子，你看下",
+    )
+    .await;
+    r.say(
+        "om_fake_a4",
+        NEW_CHAT,
+        BAILEY,
+        T0 + 3000,
+        "PRJ-9001 结束后我想请两天假",
+    )
+    .await;
+    let model = json!({ "events": [
+        { "msgs": [0], "kind": "ask", "level": "reply", "summary": "Alex 问验收单明天能否签", "domain": "work" },
+        { "msgs": [1], "kind": "ask", "level": "watch", "summary": "Bailey 说吊臂下周检修要排人",
+          "domain": "work", "project": "pj_crane" },
+        { "msgs": [2], "kind": "ask", "level": "watch", "summary": "Alex 让看另一家的单子",
+          "domain": "work", "project": null },
+        { "msgs": [3], "kind": "info", "level": "fyi", "summary": "Bailey 想请假", "domain": "personal" }
+    ]});
+    r.triage(Scripted::fixed(model)).run_once().await.unwrap();
+    let got: Vec<Option<String>> = r.event_projects().into_iter().map(|e| e.1).collect();
+    assert_eq!(got, vec![some("pj_harbor"), some("pj_crane"), None, None]);
+}
+
+/// Tier 4: with no binding and no alias, the model's project counts for work events naming an active
+/// project; invented ids, archived projects, non-string values and personal events get none. The
+/// catalog it read lists active projects by name with their aliases and no internal ids, and an id the
+/// model leaked into a summary becomes the name.
+#[tokio::test]
+async fn the_models_project_counts_only_for_work_and_live_projects() {
+    let r = rig().await;
+    r.project(
+        "pj_harbor",
+        "Harbor Roster",
+        json!({ "version": 1, "name": "Harbor Roster",
+                "aliases": ["PRJ-9001", "oc_0123456789abcdef"] }),
+        false,
+    )
+    .await;
+    r.project(
+        "pj_old",
+        "Old Quay",
+        json!({ "version": 1, "name": "Old Quay" }),
+        true,
+    )
+    .await;
+    for (i, text) in [
+        "夜班排班要按新规则重排",
+        "夜班的规则谁来定？",
+        "老码头那边的旧账",
+        "周末一起吃饭吗",
+        "排班系统又卡了",
+    ]
+    .iter()
+    .enumerate()
+    {
+        r.say(
+            &format!("om_fake_c{i}"),
+            NEW_CHAT,
+            ALEX,
+            T0 + i as i64 * 1000,
+            text,
+        )
+        .await;
+    }
+    let agent = Scripted::fixed(json!({ "events": [
+        { "msgs": [0], "kind": "ask", "level": "watch", "summary": "pj_harbor 夜班要重排",
+          "domain": "work", "project": "pj_harbor" },
+        { "msgs": [1], "kind": "ask", "level": "reply", "summary": "Alex 问夜班规则谁定",
+          "domain": "work", "project": "pj_invented" },
+        { "msgs": [2], "kind": "info", "level": "fyi", "summary": "Alex 提到老码头旧账",
+          "domain": "work", "project": "pj_old" },
+        { "msgs": [3], "kind": "ask", "level": "reply", "summary": "Alex 约周末吃饭",
+          "domain": "personal", "project": "pj_harbor" },
+        { "msgs": [4], "kind": "risk", "level": "watch", "summary": "Alex 说排班系统卡了",
+          "domain": "work", "project": 7 }
+    ]}));
+    r.triage(agent.clone()).run_once().await.unwrap();
+    assert_eq!(
+        r.event_projects(),
+        vec![
+            ("Harbor Roster 夜班要重排".to_owned(), some("pj_harbor")),
+            ("Alex 问夜班规则谁定".to_owned(), None),
+            ("Alex 提到老码头旧账".to_owned(), None),
+            ("Alex 约周末吃饭".to_owned(), None),
+            ("Alex 说排班系统卡了".to_owned(), None),
+        ]
+    );
+    assert_eq!(r.project_changes("pj_old"), 0);
+
+    let prompts = agent.prompts.lock().unwrap();
+    let p = &prompts[0];
+    assert!(p.contains("已知项目"), "{p}");
+    assert!(
+        p.contains("- pj_harbor：Harbor Roster（别名：PRJ-9001）"),
+        "{p}"
+    );
+    assert!(!p.contains("pj_old") && !p.contains("Old Quay"), "{p}");
+    assert!(!contains_internal_id(p), "{p}");
+}
+
+#[test]
+fn the_project_catalog_is_optional_in_the_prompt() {
+    let batch = vec![BatchMessage {
+        row: 1,
+        msg: ChatMsg {
+            msg_ref: "m1".into(),
+            chat_ref: "c1".into(),
+            sender_ref: "s1".into(),
+            ts: T0,
+            from_owner: false,
+            p2p: false,
+            parent_ref: None,
+            root_ref: None,
+            thread_ref: None,
+            mentions: vec![],
+            text: "排班表定了吗".into(),
+        },
+        chat: "A 项目群".into(),
+        sender: "Alex".into(),
+        text: "排班表定了吗".into(),
+        mentions_owner: false,
+        owner_replied_after: false,
+        context_only: false,
+    }];
+    let plain = build_prompt_with(&batch, &[], 480);
+    assert_eq!(build_prompt_full(&batch, &[], &[], 480), plain);
+    assert!(!plain.contains("已知项目") && !plain.contains("\"project\""));
+    let hint = TriageProjectHint {
+        id: "pj_harbor".into(),
+        name: "Harbor Roster".into(),
+        summary: Some("码头排班".into()),
+        aliases: vec!["PRJ-9001".into(), "Dock-Alpha".into()],
+    };
+    let full = build_prompt_full(&batch, &[], &[hint], 480);
+    assert!(full.starts_with(plain.split("\n消息：").next().unwrap()));
+    assert!(full.contains("- pj_harbor：Harbor Roster（别名：PRJ-9001、Dock-Alpha） — 码头排班"));
+    assert!(full.contains("绝不要编造 id"));
+    // Message lines are unchanged.
+    assert_eq!(
+        msg_lines(&full).collect::<Vec<_>>(),
+        msg_lines(&plain).collect::<Vec<_>>()
+    );
+}

@@ -62,6 +62,19 @@ pub fn validate_project(f: &ProjectFile) -> Result<Option<PatrolCadence>, Config
         if d.path.trim().is_empty() {
             issues.push("dirs: empty path".into());
         }
+        if let Some(b) = &d.branch
+            && b.trim().is_empty()
+        {
+            issues.push(format!("dirs `{}`: branch is empty", d.path));
+        }
+    }
+    // Aliases feed triage prompts and KB lookups; the file may be public, so display text only.
+    let mut seen_aliases = BTreeSet::new();
+    for a in &f.aliases {
+        check_display(&mut issues, "aliases", a);
+        if !a.trim().is_empty() && !seen_aliases.insert(a.trim().to_lowercase()) {
+            issues.push(format!("alias `{}` is listed twice", a.trim()));
+        }
     }
 
     // Sources: unique ids, remember kinds for cross-references.
@@ -245,6 +258,45 @@ fn check_display(issues: &mut Vec<String>, what: &str, name: &str) {
             "{what}: write the display name, not an internal id (this file may be public)"
         ));
     }
+}
+
+/// `aliases` of a stored project file (`projects.config_json`), trimmed, internal-id-shaped ones dropped
+/// (validation rejects them; rows written before that rule still must not leak one into a prompt).
+pub(crate) fn project_aliases(config_json: &str) -> Vec<String> {
+    serde_json::from_str::<ProjectFile>(config_json)
+        .map(|f| {
+            let mut out: Vec<String> = Vec::new();
+            for a in f.aliases {
+                let a = a.trim();
+                if !a.is_empty()
+                    && !looks_like_internal_id(a)
+                    && !out.iter().any(|o| o.eq_ignore_ascii_case(a))
+                {
+                    out.push(a.to_owned());
+                }
+            }
+            out
+        })
+        .unwrap_or_default()
+}
+
+/// Whether `text` mentions `alias`, case-insensitively. An alias that starts (ends) with an ASCII letter
+/// or digit must not sit right after (before) another one, so `port` does not hit `report` and `PRJ-9001`
+/// does not hit `PRJ-90011`; CJK has no word gaps, so a CJK edge matches anywhere.
+pub(crate) fn mentions_alias(text: &str, alias: &str) -> bool {
+    let alias = alias.trim().to_lowercase();
+    if alias.is_empty() {
+        return false;
+    }
+    let text = text.to_lowercase();
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let head_word = alias.chars().next().is_some_and(word);
+    let tail_word = alias.chars().next_back().is_some_and(word);
+    text.match_indices(alias.as_str()).any(|(i, m)| {
+        let before_ok = !head_word || !text[..i].chars().next_back().is_some_and(word);
+        let after_ok = !tail_word || !text[i + m.len()..].chars().next().is_some_and(word);
+        before_ok && after_ok
+    })
 }
 
 fn valid_slug(s: &str) -> bool {
@@ -433,6 +485,47 @@ outbound:
                 "missing `{w}` in {issues:#?}"
             );
         }
+    }
+
+    #[test]
+    fn aliases_and_dir_branch_rules() {
+        let ok = "version: 1\nname: x\naliases: [PRJ-9001, 码头甲]\ndirs:\n  - { path: ., branch: develop }\n";
+        let p = parse_project(ok).unwrap();
+        assert_eq!(p.file.aliases, vec!["PRJ-9001", "码头甲"]);
+        assert_eq!(p.file.dirs[0].branch.as_deref(), Some("develop"));
+
+        let bad = "version: 1\nname: x\naliases: [oc_0123456789abcdef, \"  \", PRJ-9001, prj-9001]\ndirs:\n  - { path: ., branch: \" \" }\n";
+        let issues = parse_project(bad).unwrap_err().issues();
+        for w in [
+            "aliases: write the display name",
+            "aliases: empty name",
+            "listed twice",
+            "branch is empty",
+        ] {
+            assert!(
+                issues.iter().any(|i| i.contains(w)),
+                "missing `{w}` in {issues:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_mentions_respect_ascii_word_edges() {
+        assert!(mentions_alias("Re: prj-9001 交付清单", "PRJ-9001"));
+        assert!(mentions_alias("（PRJ-9001）", "PRJ-9001"));
+        assert!(!mentions_alias("PRJ-90011 is another one", "PRJ-9001"));
+        assert!(!mentions_alias("weekly report", "port"));
+        assert!(mentions_alias("port 3 is closed", "port"));
+        assert!(mentions_alias("关于码头甲二期的排班", "码头甲"));
+        assert!(mentions_alias("Dock-Alpha码头", "dock-alpha"));
+        assert!(!mentions_alias("anything", "  "));
+        let cfg = serde_json::json!({
+            "version": 1, "name": "x",
+            "aliases": [" PRJ-9001 ", "prj-9001", "oc_0123456789abcdef", ""]
+        })
+        .to_string();
+        assert_eq!(project_aliases(&cfg), vec!["PRJ-9001"]);
+        assert!(project_aliases("not json").is_empty());
     }
 
     #[test]

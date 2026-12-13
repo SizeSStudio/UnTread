@@ -2,6 +2,12 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 项目归属四级判定、`aliases`、`dirs[].branch` 与知识库别名回溯（2026-12-14）
+更新 `tech/v030/README.md`「`ut-project.yaml` 要点」、`ut-project.schema.json` / 样例与协议快照（纯加法）。
+- **缘由**：合同号常常事先不知道，内部项目代号和交付物编号通常知道；新建的飞书群没绑定、也不提已登记的代号时，分拣也应按对话内容归到对的项目；知识库里挂在泛实体或无实体下的历史事件应能出现在项目时间线上。
+- `ProjectFile.aliases`、`DirSpec.branch` 新增可选字段；`ThreadCreate` 未给分支时继承匹配目录的 `branch`。
+- 分拣归项按「群绑定 → 群名 → 唯一别名 → 模型按内容判断（同一次调用，不加调用）」四级；第四级只认 `work` 事件和在用项目的真实 id。项目时间线按别名匹配知识库实体，并在仍限 `work:*`、非 `private_self` 的范围里按独特别名匹配摘要。
+
 ### v0.30 修订 D24 与用户拍板开放 agent 制品能力（2026-12-12）
 同步 `docs/tech/12-rust-migration.md` 的 D24 与 §9.3 第 8 步：切换期间保留只读 `LegacyKbBridge` 和独立 append-only `migration capture queue`。旧 `kb.sqlite` 与 Vault 不成为 Rust 的写入目标，桥接返回带 `source=legacy_ts`、新鲜度、更新时间、迁移 epoch、scope 等 provenance，后续 `ut-kb-*` 幂等导入并做双读 parity 验收。
 

@@ -51,12 +51,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
 use ut_protocol::api::types::RoleName;
+use ut_protocol::api::views::EntityKind;
 
+use crate::config::project::{mentions_alias, project_aliases};
 use crate::config::roles::{ResolvedRole, RolesHandle};
-use crate::feishu::internal_id::replace_internal_ids;
+use crate::feishu::internal_id::{contains_internal_id, replace_internal_ids};
 use crate::feishu::message::MENTION_ALL;
 use crate::feishu::openapi::BoxFut;
-use crate::store::{Store, StoreError, WriteTx};
+use crate::store::{ChangeOp, Store, StoreError, WriteTx};
 
 #[cfg(test)]
 mod tests;
@@ -192,7 +194,26 @@ pub struct ProposedEvent {
     pub domain: String,
     /// Raised by the code's floor, not by the model.
     pub floor: bool,
+    /// The project id the model read off the conversation (Tier 4 of [`write_results`]); only a hint,
+    /// checked against active projects before it is stored.
+    pub project: Option<String>,
 }
+
+/// One active project as the triage prompt sees it (Tier 4 attribution): display text only, no
+/// Feishu ids, a short summary, the file's `aliases`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriageProjectHint {
+    pub id: String,
+    pub name: String,
+    pub summary: Option<String>,
+    pub aliases: Vec<String>,
+}
+
+/// Projects listed in one prompt; the newest-touched first.
+pub const PROJECT_CATALOG_MAX: usize = 40;
+const PROJECT_SUMMARY_MAX: usize = 80;
+/// Aliases shorter than this identify nothing (Tier 3).
+const ALIAS_MIN_CHARS: usize = 2;
 
 #[derive(Debug, Deserialize)]
 struct RawOutput {
@@ -212,6 +233,9 @@ struct RawEvent {
     summary: String,
     #[serde(default)]
     domain: String,
+    /// Optional project id; any JSON (a number, an object) is ignored rather than failing the batch.
+    #[serde(default)]
+    project: Option<Value>,
 }
 
 const SUMMARY_MAX: usize = 200;
@@ -230,6 +254,18 @@ pub fn build_prompt(batch: &[BatchMessage], tz_offset_min: i32) -> String {
 
 /// [`build_prompt`] plus earlier events the owner has answered since, for the model to judge.
 pub fn build_prompt_with(batch: &[BatchMessage], reviews: &[Review], tz_offset_min: i32) -> String {
+    build_prompt_full(batch, reviews, &[], tz_offset_min)
+}
+
+/// [`build_prompt_with`] plus the active projects, so the model can say which one an event belongs to
+/// when nothing deterministic (chat binding, alias) does. With no projects it is exactly
+/// [`build_prompt_with`].
+pub fn build_prompt_full(
+    batch: &[BatchMessage],
+    reviews: &[Review],
+    projects: &[TriageProjectHint],
+    tz_offset_min: i32,
+) -> String {
     let mut p = String::from(
         "你在帮本人分拣新消息，挑出「本人会去追的事」。只输出一个 JSON 对象，不要别的文字。\n\
          规则：\n\
@@ -243,6 +279,22 @@ pub fn build_prompt_with(batch: &[BatchMessage], reviews: &[Review], tz_offset_m
          \"level\":\"fyi|watch|reply|decide\",\"summary\":\"…\",\"domain\":\"work|personal\"}],\
          \"settled\":[\"E编号\"…]}\n",
     );
+    if !projects.is_empty() {
+        p.push_str(
+            "\n已知项目（仅当对话内容明确属于某个项目时在事件里填 \"project\": \"<id>\"，             不确定或不属于任何项目填 null，绝不要编造 id；id 只放进 project 字段，不要写进 summary）：\n",
+        );
+        for h in projects {
+            let mut line = format!("- {}：{}", h.id, h.name);
+            if !h.aliases.is_empty() {
+                let _ = write!(line, "（别名：{}）", h.aliases.join("、"));
+            }
+            if let Some(s) = &h.summary {
+                let _ = write!(line, " — {s}");
+            }
+            p.push_str(&line);
+            p.push('\n');
+        }
+    }
     if !reviews.is_empty() {
         p.push_str(
             "\n已有事项（之前立的、本人后来回过）：只把确实已经了结的放进 settled；本人只是说「收到」「稍后」\
@@ -378,6 +430,13 @@ pub fn validate(
             summary: truncate_chars(summary.trim(), SUMMARY_MAX),
             domain,
             floor: false,
+            project: e
+                .project
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case("null"))
+                .map(str::to_owned),
         });
     }
     Ok(out)
@@ -472,6 +531,7 @@ pub fn propose(
                 summary: said(m),
                 domain: "work".into(),
                 floor: true,
+                project: None,
             });
         }
     }
@@ -528,6 +588,7 @@ pub fn give_up_event(i: usize, m: &BatchMessage) -> ProposedEvent {
         summary: said(m),
         domain: "work".into(),
         floor: true,
+        project: None,
     }
 }
 
@@ -1299,9 +1360,25 @@ impl Triage {
         report.reviewed = reviews.len();
         let needs_model =
             !reviews.is_empty() || batch.iter().any(|m| !m.msg.from_owner && !m.context_only);
+        // Tier 4 catalog: only when the model is called. A failed read only loses the hint.
+        let projects = if needs_model {
+            match self
+                .store
+                .read(|c| Ok::<_, TriageError>(load_project_hints(c)?))
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!(error = %e, "loading the project catalog for triage failed; triaging without it");
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let answer = if needs_model {
             let role = self.roles.current().resolve(RoleName::Triage);
-            let prompt = build_prompt_with(&batch, &reviews, self.cfg.tz_offset_min);
+            let prompt = build_prompt_full(&batch, &reviews, &projects, self.cfg.tz_offset_min);
             let call = tokio::time::timeout(self.cfg.agent_timeout, self.agent.run(&role, &prompt));
             match call.await {
                 Ok(Ok(a)) => Some(a),
@@ -1324,12 +1401,13 @@ impl Triage {
                 Ok::<_, TriageError>(v)
             })
             .await?;
-        let proposed = match propose(answer.as_deref(), &batch, &view, |id| {
+        let mut proposed = match propose(answer.as_deref(), &batch, &view, |id| {
             names.iter().find(|(r, _)| r == id).map(|(_, d)| d.clone())
         }) {
             Ok(p) => p,
             Err(e) => return Err(self.failed(e, &batch, &reviews).await),
         };
+        scrub_project_ids(&mut proposed, &projects);
         let settled = answer
             .as_deref()
             .map(|a| parse_settled(a, reviews.len()))
@@ -1524,6 +1602,151 @@ impl Triage {
     }
 }
 
+/// Active projects for the triage prompt (Tier 4): display name, a short summary and the file's
+/// aliases, internal ids scrubbed. Projects carry no `self/` or birth data, and nothing else is read.
+pub fn load_project_hints(c: &rusqlite::Connection) -> rusqlite::Result<Vec<TriageProjectHint>> {
+    let clean = |t: &str| {
+        replace_internal_ids(t, |_| None, "…")
+            .replace(['\n', '\r'], " ")
+            .trim()
+            .to_owned()
+    };
+    let mut stmt = c.prepare_cached(
+        "SELECT id, name, summary, config_json FROM projects
+         WHERE archived_at IS NULL ORDER BY updated_at DESC, id LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([PROJECT_CATALOG_MAX as i64], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, name, summary, config) = row?;
+        let name = clean(&name);
+        if name.is_empty() || contains_internal_id(&id) {
+            continue;
+        }
+        let summary = summary
+            .map(|s| truncate_chars(&clean(&s), PROJECT_SUMMARY_MAX))
+            .filter(|s| !s.is_empty());
+        let aliases = config
+            .as_deref()
+            .map(project_aliases)
+            .unwrap_or_default()
+            .iter()
+            .map(|a| clean(a))
+            .filter(|a| a.chars().count() >= ALIAS_MIN_CHARS)
+            .collect();
+        out.push(TriageProjectHint {
+            id,
+            name,
+            summary,
+            aliases,
+        });
+    }
+    Ok(out)
+}
+
+/// A project id the model wrote into a summary anyway becomes the project's name (ids are handles,
+/// not text a person reads).
+fn scrub_project_ids(proposed: &mut [(ProposedEvent, bool)], projects: &[TriageProjectHint]) {
+    for (e, _) in proposed.iter_mut() {
+        for h in projects {
+            if e.summary.contains(&h.id) {
+                e.summary = e.summary.replace(&h.id, &h.name);
+            }
+        }
+    }
+}
+
+fn active_project(tx: &WriteTx<'_>, id: &str) -> rusqlite::Result<bool> {
+    Ok(tx
+        .prepare_cached("SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NULL")?
+        .query_row([id], |_| Ok(()))
+        .optional()?
+        .is_some())
+}
+
+/// Tiers 1–3 of project attribution, cached for one [`write_results`] call.
+#[derive(Default)]
+struct ProjectResolver {
+    chats: HashMap<String, Option<String>>,
+    /// `(project id, aliases)` of active projects, loaded on first need.
+    aliases: Option<Vec<(String, Vec<String>)>>,
+}
+
+impl ProjectResolver {
+    /// Tier 1 is the chat's binding, tier 2 the one project whose file lists the chat's display name
+    /// (bound on the way, so the next pass is tier 1), both in
+    /// [`crate::config::bindings::project_for_chat`]. Tier 3, for work events: the one project whose
+    /// alias the summary, the cited messages or the chat name mention. Several projects claiming an
+    /// event is no answer: tier 4 (the model) decides.
+    fn deterministic(
+        &mut self,
+        tx: &WriteTx<'_>,
+        batch: &[BatchMessage],
+        e: &ProposedEvent,
+    ) -> rusqlite::Result<Option<String>> {
+        let first = &batch[e.msgs[0]];
+        let chat = match self.chats.get(&first.msg.chat_ref) {
+            Some(p) => p.clone(),
+            None => {
+                let p = crate::config::bindings::project_for_chat(tx, &first.msg.chat_ref)?;
+                self.chats.insert(first.msg.chat_ref.clone(), p.clone());
+                p
+            }
+        };
+        if chat.is_some() || e.domain != "work" {
+            return Ok(chat);
+        }
+        if self.aliases.is_none() {
+            self.aliases = Some(active_project_aliases(tx)?);
+        }
+        let aliases = self.aliases.as_deref().unwrap_or_default();
+        if aliases.is_empty() {
+            return Ok(None);
+        }
+        let mut text = format!("{}\n{}", e.summary, first.chat);
+        for i in &e.msgs {
+            text.push('\n');
+            text.push_str(&batch[*i].text);
+        }
+        let hits: Vec<&String> = aliases
+            .iter()
+            .filter(|(_, al)| al.iter().any(|a| mentions_alias(&text, a)))
+            .map(|(id, _)| id)
+            .collect();
+        Ok(match hits.as_slice() {
+            [one] => Some((*one).clone()),
+            _ => None,
+        })
+    }
+}
+
+fn active_project_aliases(tx: &WriteTx<'_>) -> rusqlite::Result<Vec<(String, Vec<String>)>> {
+    let rows: Vec<(String, String)> = tx
+        .prepare_cached(
+            "SELECT id, config_json FROM projects
+             WHERE archived_at IS NULL AND config_json IS NOT NULL",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, cfg)| {
+            let al: Vec<String> = project_aliases(&cfg)
+                .into_iter()
+                .filter(|a| a.chars().count() >= ALIAS_MIN_CHARS)
+                .collect();
+            (!al.is_empty()).then_some((id, al))
+        })
+        .collect())
+}
+
 fn write_results(
     tx: &WriteTx<'_>,
     batch: &[BatchMessage],
@@ -1533,17 +1756,17 @@ fn write_results(
     let now = tx.now();
     let (mut open, mut done) = (0, 0);
     let mut in_event: HashSet<usize> = HashSet::new();
-    // An event from a project's own chat lands on that project's timeline.
-    let mut chat_projects: HashMap<String, Option<String>> = HashMap::new();
+    let mut resolver = ProjectResolver::default();
+    let mut touched: BTreeSet<String> = BTreeSet::new();
     for (e, answered) in proposed {
         let first = &batch[e.msgs[0]];
-        let project_id = match chat_projects.get(&first.msg.chat_ref) {
-            Some(p) => p.clone(),
-            None => {
-                let p = crate::config::bindings::project_for_chat(tx, &first.msg.chat_ref)?;
-                chat_projects.insert(first.msg.chat_ref.clone(), p.clone());
-                p
-            }
+        let project_id = match resolver.deterministic(tx, batch, e)? {
+            Some(p) => Some(p),
+            // Tier 4: the model's reading of the conversation, for work only and only a live project.
+            None => match e.project.as_deref() {
+                Some(p) if e.domain == "work" && active_project(tx, p)? => Some(p.to_owned()),
+                _ => None,
+            },
         };
         let rows: Vec<i64> = e.msgs.iter().map(|i| batch[*i].row).collect();
         // Already answered: recorded for the ledger, never shown as something to chase.
@@ -1586,6 +1809,9 @@ fn write_results(
             continue;
         }
         let event_id = tx.last_insert_rowid();
+        if let Some(p) = &project_id {
+            touched.insert(p.clone());
+        }
         if *answered {
             done += 1;
         } else {
@@ -1598,6 +1824,10 @@ fn write_results(
             )?
             .execute(params![batch[*i].row, event_id])?;
         }
+    }
+    // Project activity and timelines refresh live on clients.
+    for p in &touched {
+        tx.emit(EntityKind::Project, p, ChangeOp::Upsert)?;
     }
     let mut skipped = 0;
     for (i, m) in batch.iter().enumerate() {
