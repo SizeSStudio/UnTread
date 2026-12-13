@@ -13,7 +13,7 @@ mail:
       domain: work
       # mailbox: me
       # max_fetch: 30
-      exclude_senders: [noreply@example.test, digest@example.test]
+      exclude_senders: [noreply@localhost, digest@localhost]
       # lark_cli_bin: /usr/local/bin/lark-cli
     - id: home
       kind: gmail

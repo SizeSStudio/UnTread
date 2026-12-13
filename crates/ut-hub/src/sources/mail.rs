@@ -361,20 +361,20 @@ mod tests {
     use ut_kb::model::AccessScope;
 
     const TRIAGE: &str = r#"{"count":3,"has_more":false,"mailbox_id":"me","messages":[
-      {"message_id":"m-1","thread_id":"t-1","date":"2026-12-01 09:00","folder":"INBOX","from":"Alice <alice@example.test>","subject":"PRJ-9001 berth plan v2","labels":[]},
-      {"message_id":"m-2","thread_id":"t-2","date":"2026-12-01 10:00","folder":"INBOX","from":{"name":"Digest","email":"digest@example.test"},"subject":"Weekly digest","labels":[]},
-      {"message_id":"m-3","thread_id":"t-3","date":"2026-12-01 11:00","folder":"INBOX","from":"Bob <bob@example.test>","subject":"Lunch","labels":[]}]}"#;
+      {"message_id":"m-1","thread_id":"t-1","date":"2026-12-01 09:00","folder":"INBOX","from":"Alice <alice@localhost>","subject":"PRJ-9001 berth plan v2","labels":[]},
+      {"message_id":"m-2","thread_id":"t-2","date":"2026-12-01 10:00","folder":"INBOX","from":{"name":"Digest","email":"digest@localhost"},"subject":"Weekly digest","labels":[]},
+      {"message_id":"m-3","thread_id":"t-3","date":"2026-12-01 11:00","folder":"INBOX","from":"Bob <bob@localhost>","subject":"Lunch","labels":[]}]}"#;
 
     const MESSAGES: &str = r#"{"ok":true,"data":{"messages":[
-      {"message_id":"m-1","thread_id":"t-1","internal_date":"1764579600000","date_formatted":"2026-12-01 09:00","head_from":{"name":"Alice","email":"alice@example.test"},"to":["owner@example.test"],"cc":[],"subject":"PRJ-9001 berth plan v2","body_plain_text":"Berth allocation draft attached for review.","body_preview":"Berth allocation draft attached","attachments":[{"filename":"berth-plan.xlsx"}],"folder_id":"INBOX","label_ids":[]},
-      {"message_id":"m-3","thread_id":"t-3","internal_date":"1764583200000","date_formatted":"2026-12-01 11:00","head_from":"Bob <bob@example.test>","to":"owner@example.test","subject":"Lunch","body_plain_text":"Canteen at noon?","body_preview":"","attachments":[],"folder_id":"INBOX","label_ids":[]}]}}"#;
+      {"message_id":"m-1","thread_id":"t-1","internal_date":"1764579600000","date_formatted":"2026-12-01 09:00","head_from":{"name":"Alice","email":"alice@localhost"},"to":["owner@localhost"],"cc":[],"subject":"PRJ-9001 berth plan v2","body_plain_text":"Berth allocation draft attached for review.","body_preview":"Berth allocation draft attached","attachments":[{"filename":"berth-plan.xlsx"}],"folder_id":"INBOX","label_ids":[]},
+      {"message_id":"m-3","thread_id":"t-3","internal_date":"1764583200000","date_formatted":"2026-12-01 11:00","head_from":"Bob <bob@localhost>","to":"owner@localhost","subject":"Lunch","body_plain_text":"Canteen at noon?","body_preview":"","attachments":[],"folder_id":"INBOX","label_ids":[]}]}}"#;
 
     #[test]
     fn parses_triage_and_messages_shapes() {
         let t = parse_triage(TRIAGE).unwrap();
         assert_eq!(t.len(), 3);
-        assert_eq!(t[1].from, "Digest <digest@example.test>");
-        assert!(excluded(&t[1].from, &["DIGEST@example.test".into()]));
+        assert_eq!(t[1].from, "Digest <digest@localhost>");
+        assert!(excluded(&t[1].from, &["DIGEST@localhost".into()]));
         let m = parse_messages(MESSAGES).unwrap();
         assert_eq!(m.len(), 2);
         assert_eq!(
@@ -390,7 +390,7 @@ mod tests {
         let item = message_item(&cfg.mail.accounts[0], &m[0]).unwrap();
         assert_eq!(item.id, "feishu:mail:m-1");
         assert_eq!(item.ts_ms, Some(1_764_579_600_000));
-        assert!(item.body.contains("From: Alice <alice@example.test>"));
+        assert!(item.body.contains("From: Alice <alice@localhost>"));
         assert!(item.body.contains("Attachments: berth-plan.xlsx"));
         assert!(
             item.body

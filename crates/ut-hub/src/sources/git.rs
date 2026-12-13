@@ -606,7 +606,7 @@ mod tests {
                 "-c",
                 "user.name=Alice",
                 "-c",
-                "user.email=alice@example.test",
+                "user.email=alice@localhost",
                 "-c",
                 "commit.gpgsign=false",
             ])

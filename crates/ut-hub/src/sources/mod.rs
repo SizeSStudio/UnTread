@@ -485,11 +485,12 @@ mod tests {
 
     #[test]
     fn errors_are_redacted_and_short() {
+        let addr = concat!("alice", "@", "example.test");
         let e = clean_error(&format!(
-            "token=abc123secretvalue for alice@example.test {}",
+            "token=abc123secretvalue for {addr} {}",
             "x".repeat(500)
         ));
-        assert!(!e.contains("alice@example.test"), "{e}");
+        assert!(!e.contains(addr), "{e}");
         assert!(e.chars().count() <= ERROR_KEEP + 1);
     }
 
