@@ -106,6 +106,7 @@ pub struct BridgeStatus {
 pub struct LegacyKbBridge {
     path: PathBuf,
     vault_dir: Option<PathBuf>,
+    home: Option<PathBuf>,
     migration_epoch: String,
     capture_queue_pending: u64,
 }
@@ -119,6 +120,7 @@ impl LegacyKbBridge {
         Self {
             path,
             vault_dir,
+            home: Some(home.to_path_buf()),
             migration_epoch: "rust-v030".into(),
             capture_queue_pending: 0,
         }
@@ -128,6 +130,7 @@ impl LegacyKbBridge {
         Self {
             path: path.into(),
             vault_dir: None,
+            home: None,
             migration_epoch: "rust-v030".into(),
             capture_queue_pending: 0,
         }
@@ -135,6 +138,10 @@ impl LegacyKbBridge {
 
     pub fn with_vault_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.vault_dir = Some(path.into());
+        self
+    }
+    pub fn with_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.home = Some(home.into());
         self
     }
     pub fn with_capture_pending(mut self, pending: u64) -> Self {
@@ -218,13 +225,18 @@ impl LegacyKbBridge {
         freshness: BridgeFreshness,
         last: Option<String>,
     ) -> Provenance {
+        let capture_queue_pending = self
+            .home
+            .as_deref()
+            .map(super::sync::count_pending_capture)
+            .unwrap_or(self.capture_queue_pending);
         Provenance {
             source: "legacy_ts",
             freshness,
             last_updated_at: last,
             migration_epoch: self.migration_epoch.clone(),
             scope: scope.as_str().into(),
-            capture_queue_pending: self.capture_queue_pending,
+            capture_queue_pending,
         }
     }
 

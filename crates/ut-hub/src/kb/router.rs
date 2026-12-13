@@ -15,6 +15,7 @@ use ut_kb::store::ReadPool;
 pub struct NativeKbBridge {
     path: PathBuf,
     vault_dir: Option<PathBuf>,
+    home: Option<PathBuf>,
     migration_epoch: String,
     capture_queue_pending: u64,
 }
@@ -23,6 +24,7 @@ pub struct NativeKbBridge {
 pub struct KbRouter {
     native: Option<Arc<NativeKbBridge>>,
     legacy: Option<Arc<LegacyKbBridge>>,
+    home: Option<PathBuf>,
 }
 
 impl NativeKbBridge {
@@ -32,6 +34,7 @@ impl NativeKbBridge {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join("ut-kb.sqlite")),
             vault_dir: std::env::var_os("UT_KB_VAULT").map(PathBuf::from),
+            home: Some(home.to_path_buf()),
             migration_epoch: "rust-v030".into(),
             capture_queue_pending,
         }
@@ -41,6 +44,7 @@ impl NativeKbBridge {
         Self {
             path: path.into(),
             vault_dir: None,
+            home: None,
             migration_epoch: "rust-v030".into(),
             capture_queue_pending: 0,
         }
@@ -48,6 +52,11 @@ impl NativeKbBridge {
 
     pub fn with_vault_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.vault_dir = Some(path.into());
+        self
+    }
+
+    pub fn with_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.home = Some(home.into());
         self
     }
 
@@ -130,13 +139,18 @@ impl NativeKbBridge {
         freshness: BridgeFreshness,
         last: Option<String>,
     ) -> Provenance {
+        let capture_queue_pending = self
+            .home
+            .as_deref()
+            .map(super::sync::count_pending_capture)
+            .unwrap_or(self.capture_queue_pending);
         Provenance {
             source: "ut_kb",
             freshness,
             last_updated_at: last,
             migration_epoch: self.migration_epoch.clone(),
             scope: scope.as_str().into(),
-            capture_queue_pending: self.capture_queue_pending,
+            capture_queue_pending,
         }
     }
 
@@ -282,7 +296,17 @@ impl KbRouter {
         Self {
             native: native.map(Arc::new),
             legacy: legacy.map(Arc::new),
+            home: None,
         }
+    }
+
+    pub fn with_home(mut self, home: impl Into<PathBuf>) -> Self {
+        self.home = Some(home.into());
+        self
+    }
+
+    pub fn home(&self) -> Option<&Path> {
+        self.home.as_deref()
     }
 
     pub fn with_native(mut self, bridge: NativeKbBridge) -> Self {
@@ -326,7 +350,11 @@ impl KbRouter {
                 last_updated_at: None,
                 migration_epoch: "rust-v030".into(),
                 scope: scope.as_str().into(),
-                capture_queue_pending: 0,
+                capture_queue_pending: self
+                    .home
+                    .as_deref()
+                    .map(super::sync::count_pending_capture)
+                    .unwrap_or(0),
             },
             counts: Default::default(),
         }
@@ -408,7 +436,11 @@ impl KbRouter {
                 "last_updated_at": null,
                 "migration_epoch": "rust-v030",
                 "scope": scope.as_str(),
-                "capture_queue_pending": 0
+                "capture_queue_pending": self
+                    .home
+                    .as_deref()
+                    .map(super::sync::count_pending_capture)
+                    .unwrap_or(0)
             }
         }))
     }
@@ -438,8 +470,8 @@ pub fn capture_pending(path: &Path) -> u64 {
 }
 
 pub fn router_from_home(home: &Path) -> KbRouter {
-    let capture = capture_pending(&home.join("migration-capture.sqlite"));
+    let capture = super::sync::count_pending_capture(home);
     let native = NativeKbBridge::from_env_or(home, capture);
     let legacy = LegacyKbBridge::from_env_or(home).with_capture_pending(capture);
-    KbRouter::new(Some(native), Some(legacy))
+    KbRouter::new(Some(native), Some(legacy)).with_home(home)
 }

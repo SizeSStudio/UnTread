@@ -211,9 +211,7 @@ async fn sample(src: &Sources, started_at: i64) -> StatusFile {
         card_stream,
         agent_home,
         kb_engine: kb_engine_name(&src.home),
-        kb_capture_queue_pending: crate::kb::capture_pending(
-            &src.home.root().join("migration-capture.sqlite"),
-        ),
+        kb_capture_queue_pending: crate::kb::count_pending_capture(src.home.root()),
     }
 }
 

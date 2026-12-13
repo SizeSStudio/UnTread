@@ -21,7 +21,11 @@ pub mod status;
 pub mod stream;
 pub mod triage;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::watch;
 
 use crate::api::Api;
 use crate::config::roles::RolesHandle;
@@ -124,6 +128,7 @@ pub struct Services {
     pub out: Option<FeishuOut>,
     /// `Err` = why Feishu is not running.
     pub feishu: Result<FeishuIn, FeishuOff>,
+    shutdown: watch::Sender<bool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     home: UtHome,
 }
@@ -147,6 +152,7 @@ impl Services {
     /// 4. every other task is stopped (drop).
     pub async fn shutdown(mut self, grace: std::time::Duration) {
         let deadline = tokio::time::Instant::now() + grace;
+        let _ = self.shutdown.send(true);
         // Status first: from now on the hub is going away, whatever else takes time.
         for t in &self.tasks {
             t.abort();
@@ -179,6 +185,7 @@ impl Services {
 
 impl Drop for Services {
     fn drop(&mut self) {
+        let _ = self.shutdown.send(true);
         for t in &self.tasks {
             t.abort();
         }
@@ -346,6 +353,22 @@ impl Boot {
         );
         tasks.push(timers.spawn_with_alerts(handlers, jobs::alert_sink(deps.lanes.clone())));
 
+        // Lightweight non-blocking incremental KB sync (capture drain + project_events).
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        if let Some(interval) = parse_kb_sync_secs(std::env::var("UT_KB_SYNC_SECS").ok().as_deref())
+        {
+            let home_root = self.home.root().to_path_buf();
+            let kb_db = native_kb_db_path(&home_root);
+            let initial_delay = KB_SYNC_INITIAL_DELAY.min(interval);
+            tasks.push(spawn_kb_sync_loop(
+                home_root,
+                kb_db,
+                initial_delay,
+                interval,
+                shutdown_rx,
+            ));
+        }
+
         // What only memory knows, for `ut status` (no secrets in it).
         let cards = out.as_ref().is_some_and(|o| o.cards.is_some());
         let feishu_on = feishu.is_ok();
@@ -368,8 +391,221 @@ impl Boot {
             outbox,
             out,
             feishu,
+            shutdown: shutdown_tx,
             tasks,
             home: self.home.clone(),
         })
+    }
+}
+
+const DEFAULT_KB_SYNC_SECS: u64 = 300;
+const KB_SYNC_INITIAL_DELAY: Duration = Duration::from_secs(15);
+
+fn parse_kb_sync_secs(raw: Option<&str>) -> Option<Duration> {
+    let trimmed = raw.map(str::trim).filter(|s| !s.is_empty());
+    let Some(val) = trimmed else {
+        return Some(Duration::from_secs(DEFAULT_KB_SYNC_SECS));
+    };
+    match val.parse::<u64>() {
+        Ok(0) => None,
+        Ok(secs) => Some(Duration::from_secs(secs)),
+        Err(_) => {
+            tracing::warn!(
+                value = val,
+                default_secs = DEFAULT_KB_SYNC_SECS,
+                "UT_KB_SYNC_SECS is invalid; falling back to default"
+            );
+            Some(Duration::from_secs(DEFAULT_KB_SYNC_SECS))
+        }
+    }
+}
+
+fn native_kb_db_path(home: &Path) -> PathBuf {
+    std::env::var_os("UT_KB_DB")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("ut-kb.sqlite"))
+}
+
+fn spawn_kb_sync_loop(
+    home: PathBuf,
+    kb_db: PathBuf,
+    initial_delay: Duration,
+    interval: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if *shutdown.borrow() {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(initial_delay) => {}
+            _ = shutdown.changed() => return,
+        }
+        loop {
+            if *shutdown.borrow() {
+                break;
+            }
+            if kb_db.is_file() {
+                let home_dir = home.clone();
+                let kb_path = kb_db.clone();
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let capture = crate::kb::drain_capture_into_kb(&home_dir, &kb_path);
+                    let events = crate::kb::sync_project_events_into_kb(&home_dir, &kb_path);
+                    (capture, events)
+                })
+                .await;
+                match outcome {
+                    Ok((capture_res, events_res)) => {
+                        let capture_drained = match capture_res {
+                            Ok(report) => report.drained,
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "background KB capture drain failed; continuing"
+                                );
+                                0
+                            }
+                        };
+                        let events_synced = match events_res {
+                            Ok(report) => report.synced,
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    "background KB project events sync failed; continuing"
+                                );
+                                0
+                            }
+                        };
+                        if capture_drained > 0 || events_synced > 0 {
+                            tracing::info!(
+                                capture_drained,
+                                events_synced,
+                                "background KB incremental sync complete"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "background KB sync blocking task failed; continuing"
+                        );
+                    }
+                }
+            }
+            tokio::select! {
+                () = tokio::time::sleep(interval) => {}
+                _ = shutdown.changed() => break,
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod kb_sync_tests {
+    use super::*;
+    use crate::kb::{CaptureQueue, count_pending_capture};
+    use crate::store::{Store as HubStore, StoreError as HubStoreError, StoreOptions};
+    use tempfile::TempDir;
+    use ut_kb::model::AccessScope;
+    use ut_kb::search;
+    use ut_kb::store::{ReadPool, Store as KbStore};
+
+    #[test]
+    fn parse_kb_sync_secs_defaults_disables_and_recovers() {
+        assert_eq!(parse_kb_sync_secs(None), Some(Duration::from_secs(300)));
+        assert_eq!(parse_kb_sync_secs(Some("")), Some(Duration::from_secs(300)));
+        assert_eq!(parse_kb_sync_secs(Some("0")), None);
+        assert_eq!(
+            parse_kb_sync_secs(Some("45")),
+            Some(Duration::from_secs(45))
+        );
+        assert_eq!(
+            parse_kb_sync_secs(Some("not-a-number")),
+            Some(Duration::from_secs(300))
+        );
+    }
+
+    #[tokio::test]
+    async fn background_kb_sync_skips_missing_kb_and_drains_when_present() {
+        let dir = TempDir::new().unwrap();
+        let kb_db = dir.path().join("ut-kb.sqlite");
+        let queue = CaptureQueue::from_home(dir.path()).unwrap();
+        queue
+            .append_payload(
+                "bg-cap-1",
+                "owner@desktop",
+                "project_event",
+                "hub",
+                1_765_000_000_000,
+                "v1",
+                "rust-v030",
+                r#"{"title":"后台同步检查","text":"定时增量导入正常工作"}"#,
+            )
+            .unwrap();
+
+        // 1. Without ut-kb.sqlite, background sync skips quietly and never creates it.
+        let (tx, rx) = watch::channel(false);
+        let handle = spawn_kb_sync_loop(
+            dir.path().to_path_buf(),
+            kb_db.clone(),
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            rx,
+        );
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let _ = tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!kb_db.exists());
+        assert_eq!(count_pending_capture(dir.path()), 1);
+
+        // 2. With ut-kb.sqlite and a project_event, background sync drains both and stops cleanly.
+        KbStore::create(&kb_db).unwrap();
+        let hub_store = HubStore::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+        hub_store
+            .write(|tx| {
+                tx.execute(
+                    "INSERT INTO project_events(id, project_id, category, title, summary, source, occurred_at, created_at)
+                     VALUES ('pe_bg_1', NULL, 'progress', '后台事件同步', '新进展已写入原生库', 'owner', 1765000001000, 1765000001000)",
+                    [],
+                )?;
+                Ok::<_, HubStoreError>(())
+            })
+            .await
+            .unwrap();
+
+        let (tx2, rx2) = watch::channel(false);
+        let handle2 = spawn_kb_sync_loop(
+            dir.path().to_path_buf(),
+            kb_db.clone(),
+            Duration::from_millis(10),
+            Duration::from_millis(25),
+            rx2,
+        );
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if count_pending_capture(dir.path()) == 0 {
+                let pool = ReadPool::open(&kb_db).unwrap();
+                let ev_hits =
+                    search::search(&pool, AccessScope::WorkOnly, "新进展已写入", None, 10, 0)
+                        .unwrap();
+                if !ev_hits.hits.is_empty() {
+                    break;
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for background KB sync"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let _ = tx2.send(true);
+        tokio::time::timeout(Duration::from_secs(2), handle2)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

@@ -224,6 +224,16 @@ fn kb_overview(api: &Api) -> Result<ut_protocol::api::views::KbOverviewView, QEr
     )?;
     let provenance = value.get("provenance").cloned().unwrap_or_default();
     let data = value.get("data").cloned().unwrap_or_default();
+    let capture_pending = api
+        .kb()
+        .and_then(|kb| kb.home())
+        .map(crate::kb::count_pending_capture)
+        .unwrap_or_else(|| {
+            provenance
+                .get("capture_queue_pending")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        });
     Ok(ut_protocol::api::views::KbOverviewView {
         engine: provenance
             .get("source")
@@ -253,10 +263,7 @@ fn kb_overview(api: &Api) -> Result<ut_protocol::api::views::KbOverviewView, QEr
         chunks: data.get("chunks").and_then(Value::as_u64).unwrap_or(0),
         events: data.get("events").and_then(Value::as_u64).unwrap_or(0),
         claims: data.get("claims").and_then(Value::as_u64).unwrap_or(0),
-        capture_pending: provenance
-            .get("capture_queue_pending")
-            .and_then(Value::as_u64)
-            .unwrap_or(0),
+        capture_pending,
     })
 }
 
@@ -372,4 +379,72 @@ fn bootstrap(
         nodes,
         roles: views::roles_view(c, roles)?,
     })
+}
+
+#[cfg(test)]
+mod kb_overview_tests {
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+    use ut_kb::store::Store as KbStore;
+    use ut_protocol::api::{Query, QueryResult, Reply};
+
+    use super::*;
+    use crate::api::{ApiOptions, HubKeys};
+    use crate::config::roles::{RoleTable, RolesHandle};
+    use crate::kb::{CaptureQueue, drain_capture_into_kb, router_from_home};
+    use crate::lane::Lanes;
+    use crate::store::{Store, StoreOptions};
+
+    #[tokio::test]
+    async fn kb_overview_tracks_undrained_capture_pending_live() {
+        let home = TempDir::new().unwrap();
+        let kb_db = home.path().join("ut-kb.sqlite");
+        KbStore::create(&kb_db).unwrap();
+        let queue = CaptureQueue::from_home(home.path()).unwrap();
+        queue
+            .append_payload(
+                "ov-cap-1",
+                "owner@desktop",
+                "project_event",
+                "hub",
+                1_765_000_000_000,
+                "v1",
+                "rust-v030",
+                r#"{"title":"概览计数测试","text":"未消费前计数应当非零"}"#,
+            )
+            .unwrap();
+
+        let store = Store::open(home.path().join("ut.db"), StoreOptions::default()).unwrap();
+        let api = Api::builder(
+            store.clone(),
+            Lanes::new(store),
+            RolesHandle::fixed(RoleTable::defaults()),
+            HubKeys::generate().unwrap(),
+            ApiOptions::new(home.path().join("blobs")),
+        )
+        .with_kb(Arc::new(router_from_home(home.path())))
+        .build();
+
+        let Reply::Ok {
+            result: QueryResult::KbOverview(before),
+        } = query(&api, Query::KbOverview).await
+        else {
+            panic!("expected KbOverview before drain");
+        };
+        assert_eq!(before.engine, "ut_kb");
+        assert_eq!(before.capture_pending, 1);
+
+        let drained = drain_capture_into_kb(home.path(), &kb_db).unwrap();
+        assert_eq!(drained.drained, 1);
+
+        let Reply::Ok {
+            result: QueryResult::KbOverview(after),
+        } = query(&api, Query::KbOverview).await
+        else {
+            panic!("expected KbOverview after drain");
+        };
+        assert_eq!(after.capture_pending, 0);
+        assert!(after.documents >= 1);
+    }
 }
