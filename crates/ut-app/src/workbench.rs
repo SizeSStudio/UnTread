@@ -2,12 +2,18 @@
 //! right-hand contextual `活页` (Inspector), `⌘K` command palette, and single-slot toast (12 §5.1, D26).
 
 use nsh_core::{element::desktop::current_window, keymap::When, prelude::*};
-use ut_client::app_state::{DesktopRoute, PaletteItem, ToastTone, format_seat_badge};
+use ut_client::app_state::{
+    DesktopRoute, KB_SEARCH_MIN_CHARS, PaletteItem, PaletteTarget, ToastTone, format_seat_badge,
+};
+use ut_protocol::api::views::KbHitView;
 
 use crate::store::AppStore;
 use crate::ui::{
     self,
-    controls::{clickable_row, empty_state, ime_input_field, pill_badge, quiet_button, status_dot},
+    controls::{
+        clickable_row, empty_state, eyebrow_text, ime_input_field, pill_badge, quiet_button,
+        section_label, status_dot,
+    },
     dock::{PANEL_MAIN, PANEL_SIDEBAR, initial_workbench_layout, workspace_dock},
     probe::{attach_probe_hooks, note_first_layout},
     tray::install_tray,
@@ -35,6 +41,7 @@ fn main_panel(store: AppStore) -> AnyElement {
     let inspector_open = computed(move || store.read(|app| app.inspector.is_some()));
 
     view()
+        .test_id("main-stage")
         .flex_1()
         .flex_row()
         .min_w(px(0.0))
@@ -76,8 +83,141 @@ fn main_panel(store: AppStore) -> AnyElement {
         .into_element()
 }
 
+/// Live `ut-kb` section of `⌘K` (read-only hits; selecting one opens it in the `活页`).
+fn kb_palette_section(store: AppStore) -> impl IntoElement {
+    let hits = computed(move || {
+        store.read(|app| {
+            app.kb_search_reply
+                .as_ref()
+                .map(|r| r.hits.clone())
+                .unwrap_or_default()
+        })
+    });
+    view()
+        .test_id("cmdk-kb-section")
+        .gap_0p5()
+        .pt_2()
+        .mt_1()
+        .border_t_1()
+        .border_color(ui::border_color)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_2p5()
+                .py_1()
+                .child(section_label("知识库"))
+                .child(eyebrow_text(move || {
+                    store.read(|app| {
+                        SharedString::from(match (&app.kb_search_reply, &app.kb_overview) {
+                            (Some(r), _) => format!("{} · {}", r.source, r.freshness),
+                            (None, Some(o)) => format!("{} · {}", o.engine, o.freshness),
+                            (None, None) => "ut-kb".to_owned(),
+                        })
+                    })
+                })),
+        )
+        .child(when(
+            move || store.read(|app| app.kb_search_loading),
+            || {
+                text("搜索知识库…")
+                    .test_id("cmdk-kb-loading")
+                    .px_2p5()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(ui::muted_fg)
+            },
+        ))
+        .child(when(
+            move || store.read(|app| app.kb_search_error.is_some()),
+            move || {
+                text(move || {
+                    store.read(|app| {
+                        SharedString::from(format!(
+                            "知识库搜索失败：{}",
+                            app.kb_search_error.clone().unwrap_or_default()
+                        ))
+                    })
+                })
+                .test_id("cmdk-kb-error")
+                .px_2p5()
+                .py_1p5()
+                .text_xs()
+                .text_color(ui::status_danger_color)
+            },
+        ))
+        .child(when(
+            move || {
+                store.read(|app| {
+                    app.kb_search_reply
+                        .as_ref()
+                        .is_some_and(|r| r.hits.is_empty())
+                })
+            },
+            || {
+                text("知识库无匹配")
+                    .test_id("cmdk-kb-empty")
+                    .px_2p5()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(ui::muted_fg)
+            },
+        ))
+        .child(each(
+            hits,
+            |h: &KbHitView| format!("{}#{}", h.artifact_id, h.heading),
+            move |hit, _| {
+                let tid = format!(
+                    "cmdk-kb-{}",
+                    sanitize_cmdk_id(&hit.get_untracked().artifact_id)
+                );
+                clickable_row(
+                    &tid,
+                    || false,
+                    move || store.select_palette_item(PaletteTarget::KbHit(hit.get_untracked())),
+                    view()
+                        .px_2p5()
+                        .py_2()
+                        .gap_0p5()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    text(move || hit.with(|h| SharedString::from(h.title.clone())))
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .number_of_lines(1)
+                                        .text_color(ui::fg),
+                                )
+                                .child(pill_badge(
+                                    move || hit.with(|h| SharedString::from(h.domain.clone())),
+                                    false,
+                                )),
+                        )
+                        .child(
+                            text(move || {
+                                hit.with(|h| {
+                                    SharedString::from(format!("§ {} · {}", h.heading, h.snippet))
+                                })
+                            })
+                            .text_xs()
+                            .number_of_lines(1)
+                            .text_color(ui::muted_fg),
+                        ),
+                )
+            },
+        ))
+}
+
 fn command_palette_overlay(store: AppStore) -> impl IntoElement {
     let results = computed(move || store.read(|app| app.command_palette_results()));
+    let kb_active = computed(move || {
+        store.read(|app| app.kb_search_query.chars().count() >= KB_SEARCH_MIN_CHARS)
+    });
 
     view()
         .test_id("cmdk-overlay")
@@ -109,14 +249,22 @@ fn command_palette_overlay(store: AppStore) -> impl IntoElement {
                         .border_color(ui::border_color)
                         .child(ime_input_field(
                             "cmdk-input",
-                            "搜索项目、线程、待定夺或入口…",
+                            "搜索项目、线程、待定夺，或知识库…",
                             || false,
                             move || store.read(|app| app.command_palette_query.clone()),
                             move |v| store.set_command_palette_query(v.to_owned()),
                             move |_| {
-                                if let Some(first) = results.with_untracked(|list| {
-                                    list.first().map(|item| item.target.clone())
-                                }) {
+                                let first = results
+                                    .with_untracked(|list| list.first().map(|i| i.target.clone()))
+                                    .or_else(|| {
+                                        store.read_untracked(|app| {
+                                            app.kb_search_reply
+                                                .as_ref()
+                                                .and_then(|r| r.hits.first().cloned())
+                                                .map(PaletteTarget::KbHit)
+                                        })
+                                    });
+                                if let Some(first) = first {
                                     store.select_palette_item(first);
                                 }
                             },
@@ -135,7 +283,7 @@ fn command_palette_overlay(store: AppStore) -> impl IntoElement {
                             .p_2()
                             .gap_0p5()
                             .child(when(
-                                move || results.with(Vec::is_empty),
+                                move || results.with(Vec::is_empty) && !kb_active.get(),
                                 || empty_state("没有匹配结果"),
                             ))
                             .child(each(
@@ -190,6 +338,10 @@ fn command_palette_overlay(store: AppStore) -> impl IntoElement {
                                             .child(pill_badge(category, false)),
                                     )
                                 },
+                            ))
+                            .child(when(
+                                move || kb_active.get(),
+                                move || kb_palette_section(store),
                             )),
                     ),
                 )
@@ -204,7 +356,7 @@ fn command_palette_overlay(store: AppStore) -> impl IntoElement {
                         .border_color(ui::border_color)
                         .bg(ui::card_bg)
                         .child(
-                            text("Enter 直达首项 · Esc 关闭")
+                            text("Enter 直达首项 · Esc 清空 / 关闭 · 输入 2 字起搜知识库")
                                 .text_xs()
                                 .text_color(ui::muted_fg),
                         )

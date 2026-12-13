@@ -1,24 +1,33 @@
-//! Global `今日` pure decision queue and cross-project overview board (12 §5.1, D26).
-//!
-//! Intentionally has NO bottom chat composer: focuses strictly on unilateral decision items
-//! (opening into the right-hand `活页` inspector without leaving `今日`) and a calm cross-project
-//! status board.
+//! `今日` editorial folio, faithful to Direction A v8 (`renderTodayHome`): one 840pt column with
+//! a hero header and four bands — `待你定夺` (the three-group approval queue, failed items first),
+//! `早报`, the `项目` board (`需关注 | 今日有动静 | 全部项目 | 按分组`, 7-day activity), and
+//! `未归项事件` with inline `归入项目`. Intentionally no chat composer; items open in the `活页`.
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    ApprovalQueueGroup, DesktopAppState, InspectorState, ProjectTab, TodayBoardTab,
-    UNGROUPED_PROJECT_LABEL, format_channel, format_patrol_status, format_waiting_kind,
+    ApprovalQueueGroup, DesktopAppState, InspectorState, ProjectMode, TodayProjectTab,
+    UNGROUPED_PROJECT_LABEL, civil_from_days, format_channel, format_clock, format_component_state,
+    format_day_label, format_event_category, format_outbox_status, format_thread_status,
+    format_waiting_kind, local_day,
 };
 use ut_protocol::api::types::{ApprovalId, OutboxId};
 use ut_protocol::api::views::{
-    EntityKind, OutboxStatus, PatrolStatus, ProjectView, ThreadStatus, WaitingKind, WaitingView,
+    ComponentState, EntityKind, OutboxStatus, OutboxView, PatrolStatus, ProjectEventView,
+    ProjectView, ThreadStatus, ThreadView, WaitingKind, WaitingView,
 };
 
 use crate::store::AppStore;
 use crate::ui::{
     self,
-    controls::{clickable_row, empty_state, pill_badge, quiet_button, status_dot, tab_button},
+    controls::{
+        accent_row, action_button, activity_strip, chip_button, clickable_row, eyebrow_text,
+        filter_pill, quiet_button, section_heading, status_dot,
+    },
 };
+
+const FOLIO_MAX_W: f32 = 840.0;
+/// Up to this many projects, `归入项目` shows one chip per project (one click); beyond, a toggle.
+const INLINE_ASSIGN_MAX_PROJECTS: usize = 3;
 
 fn sanitize_id(raw: &str) -> String {
     raw.chars()
@@ -32,7 +41,7 @@ fn sanitize_id(raw: &str) -> String {
         .collect()
 }
 
-fn waiting_dot_color(kind: WaitingKind) -> AdaptiveColor {
+fn waiting_accent(kind: WaitingKind) -> AdaptiveColor {
     match kind {
         WaitingKind::SeatAlert | WaitingKind::NeedsYou => ui::status_danger_color(),
         _ => ui::status_pending_color(),
@@ -63,14 +72,9 @@ fn open_waiting_in_inspector(store: AppStore, w: &WaitingView) {
         EntityKind::Approval => store.open_approval_inspector(ApprovalId(w.target.id.clone())),
         EntityKind::Outbox => store.open_outbox_inspector(OutboxId(w.target.id.clone())),
         EntityKind::Seat => store.open_seat(),
-        EntityKind::Project => {
-            if let Some(pid) = &w.project_id {
-                store.open_project(pid.clone(), ProjectTab::Status);
-            }
-        }
         _ => {
             if let Some(pid) = &w.project_id {
-                store.open_project(pid.clone(), ProjectTab::Status);
+                store.open_project(pid.clone(), ProjectMode::Dossier);
             } else {
                 store.select_waiting_item(w.id.clone());
             }
@@ -78,164 +82,388 @@ fn open_waiting_in_inspector(store: AppStore, w: &WaitingView) {
     }
 }
 
-fn project_board_dot(app: &DesktopAppState, p: &ProjectView) -> AdaptiveColor {
-    if p.patrol.status == PatrolStatus::Failed || p.config.error.is_some() {
-        return ui::status_danger_color();
-    }
-    if p.outbox_pending > 0 || !app.session.store.waiting_for_project(&p.id).is_empty() {
-        return ui::status_pending_color();
-    }
-    let has_running = app
+/// Failed / unknown outbox cards not already represented by a waiting item: surfaced first.
+fn failed_outbox(app: &DesktopAppState) -> Vec<OutboxView> {
+    let waiting = app.session.store.waiting_sorted();
+    let mut list: Vec<OutboxView> = app
         .session
         .store
-        .threads_for_project(&p.id)
-        .into_iter()
-        .any(|t| t.current_run.is_some() || t.status == ThreadStatus::Running);
-    if has_running || p.patrol.status == PatrolStatus::Running {
-        return ui::status_online_color();
-    }
-    ui::muted_fg()
+        .outbox
+        .values()
+        .filter(|o| matches!(o.status, OutboxStatus::Failed | OutboxStatus::Unknown))
+        .filter(|o| {
+            !waiting
+                .iter()
+                .any(|w| resolve_waiting_outbox(app, w).as_ref() == Some(&o.id))
+        })
+        .cloned()
+        .collect();
+    list.sort_by_key(|o| std::cmp::Reverse(o.updated_at));
+    list
 }
 
-fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl IntoElement {
-    let pid = proj.get_untracked().id;
-    let pid_dot = pid.clone();
-    let pid_counts = pid.clone();
-    let pid_press = pid.clone();
-    let row_id = format!("today-project-{}", pid.0);
+fn band(test_id: &str, head: impl IntoElement, body: impl IntoElement) -> impl IntoElement {
+    view().test_id(test_id).gap_3().child(head).child(body)
+}
 
-    clickable_row(
-        &row_id,
-        || false,
-        move || store.open_project(pid_press.clone(), ProjectTab::Status),
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .px_3()
-            .py_3()
-            .gap_4()
-            .border_b_1()
-            .border_color(ui::border_color)
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2p5()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .child(status_dot(move || {
-                        store.read(|app| {
-                            app.session
-                                .store
-                                .projects
-                                .get(&pid_dot)
-                                .map(|p| project_board_dot(app, p))
-                                .unwrap_or_else(ui::muted_fg)
+fn band_head(
+    title: &'static str,
+    count: Option<Memo<usize>>,
+    hint: impl IntoElement,
+) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .gap_2()
+        .pb_2()
+        .border_b_1()
+        .border_color(ui::border_color)
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(section_heading(title))
+                .child(when(
+                    move || count.is_some(),
+                    move || {
+                        eyebrow_text(move || {
+                            SharedString::from(count.map(|c| c.get()).unwrap_or(0).to_string())
                         })
-                    }))
-                    .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .gap_0p5()
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        text(move || {
-                                            proj.with(|p| SharedString::from(p.name.clone()))
-                                        })
-                                        .text_sm()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .number_of_lines(1)
-                                        .text_color(ui::fg),
-                                    )
-                                    .child(
-                                        text(move || {
-                                            proj.with(|p| {
-                                                let g = p
-                                                    .group
-                                                    .as_deref()
-                                                    .map(str::trim)
-                                                    .filter(|s| !s.is_empty())
-                                                    .unwrap_or(UNGROUPED_PROJECT_LABEL);
-                                                SharedString::from(g.to_owned())
-                                            })
-                                        })
-                                        .text_xs()
-                                        .text_color(ui::muted_fg),
-                                    ),
-                            )
-                            .child(
-                                text(move || {
-                                    proj.with(|p| {
-                                        let patrol = format_patrol_status(p.patrol.status);
-                                        match p.patrol.summary.as_deref() {
-                                            Some(sum) if !sum.is_empty() => {
-                                                SharedString::from(format!("巡检{patrol} · {sum}"))
-                                            }
-                                            _ => SharedString::from(format!("巡检{patrol}")),
-                                        }
-                                    })
+                    },
+                )),
+        )
+        .child(hint)
+}
+
+// ---------------------------------------------------------------- Hero header
+
+fn hero(store: AppStore) -> impl IntoElement {
+    view()
+        .gap_2()
+        .child(eyebrow_text(move || {
+            store.read(|app| {
+                SharedString::from(match &app.today_briefing {
+                    Some(b) => b.date_label.clone(),
+                    None => {
+                        let (y, m, d) = civil_from_days(app.timeline_today());
+                        format!("{y:04}-{m:02}-{d:02}")
+                    }
+                })
+            })
+        }))
+        .child(
+            text("今日")
+                .test_id("route-title")
+                .text_3xl()
+                .font_weight(FontWeight::BOLD)
+                .text_color(ui::fg),
+        )
+        .child(
+            text(move || {
+                store.read(|app| {
+                    let waiting = app.waiting_count();
+                    let projects = app.session.store.projects.len();
+                    let active = app.running_and_review_threads();
+                    let running = active
+                        .iter()
+                        .filter(|t| t.current_run.is_some() || t.status == ThreadStatus::Running)
+                        .count();
+                    let review = active.len().saturating_sub(running);
+                    SharedString::from(if review > 0 {
+                        format!(
+                            "{waiting} 件事等你定夺 · {projects} 个项目 · {running} 条运行中 · {review} 条待复核"
+                        )
+                    } else {
+                        format!(
+                            "{waiting} 件事等你定夺 · {projects} 个项目 · {running} 条线程运行中"
+                        )
+                    })
+                })
+            })
+            .test_id("today-summary")
+            .text_base()
+            .tabular_nums()
+            .text_color(ui::fg),
+        )
+        .child(
+            text(move || {
+                store.read(|app| {
+                    let attention = app.today_tab_count(TodayProjectTab::Attention).unwrap_or(0);
+                    let active = app.today_tab_count(TodayProjectTab::ActiveToday).unwrap_or(0);
+                    let mut parts = vec![format!("{attention} 个需关注，{active} 个今日有动静")];
+                    if let Some(status) = &app.session.store.hub_status {
+                        for c in &status.components {
+                            if matches!(c.state, ComponentState::Degraded | ComponentState::Down) {
+                                parts.push(format!(
+                                    "{} {}{}",
+                                    c.name,
+                                    format_component_state(c.state),
+                                    c.detail
+                                        .as_deref()
+                                        .map(|d| format!("（{d}）"))
+                                        .unwrap_or_default()
+                                ));
+                            }
+                        }
+                    }
+                    SharedString::from(parts.join(" · "))
+                })
+            })
+            .test_id("today-lede-soft")
+            .text_sm()
+            .tabular_nums()
+            .text_color(ui::muted_fg),
+        )
+}
+
+// ---------------------------------------------------------------- Band 1 · 待你定夺
+
+fn failed_outbox_row(store: AppStore, ob: ReadSignal<OutboxView>) -> impl IntoElement {
+    let id = ob.get_untracked().id;
+    let clean = sanitize_id(&id.0);
+    let id_open = id.clone();
+    let id_retry = id.clone();
+    let id_can = id.clone();
+    let id_dismiss = id.clone();
+    let id_has_dismiss = id.clone();
+    view()
+        .test_id(&format!("today-failed-{clean}"))
+        .flex_row()
+        .items_stretch()
+        .border_l(px(3.0))
+        .border_l_color(ui::status_danger_color)
+        .border_b_1()
+        .border_color(ui::border_color)
+        .child(
+            view()
+                .flex_1()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_4()
+                .py_3()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap_0p5()
+                        .child(
+                            text(move || {
+                                ob.with(|o| {
+                                    SharedString::from(format!("发送失败：{}", o.target.display))
                                 })
-                                .text_xs()
-                                .number_of_lines(1)
-                                .text_color(ui::muted_fg),
-                            ),
-                    ),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .child(
-                        text(move || {
-                            store.read(|app| {
-                                let pending_outbox = app
-                                    .session
-                                    .store
-                                    .outbox_for_project(&pid_counts)
-                                    .into_iter()
-                                    .filter(|o| {
-                                        matches!(
-                                            o.status,
-                                            OutboxStatus::QueuedUnsent
-                                                | OutboxStatus::AwaitingAuth
-                                                | OutboxStatus::Failed
-                                                | OutboxStatus::Unknown
-                                        )
-                                    })
-                                    .count();
-                                let waiting =
-                                    app.session.store.waiting_for_project(&pid_counts).len();
-                                let pending = pending_outbox.max(waiting);
-                                let running = app
-                                    .session
-                                    .store
-                                    .threads_for_project(&pid_counts)
-                                    .into_iter()
-                                    .filter(|t| {
-                                        t.current_run.is_some() || t.status == ThreadStatus::Running
-                                    })
-                                    .count();
-                                SharedString::from(format!("待批 {pending} · 运行 {running}"))
                             })
-                        })
-                        .text_xs()
-                        .text_color(ui::muted_fg),
-                    )
-                    .child(text("→").text_xs().text_color(ui::muted_fg)),
-            ),
-    )
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .number_of_lines(1)
+                            .text_color(ui::fg),
+                        )
+                        .child(
+                            text(move || {
+                                ob.with(|o| {
+                                    let reason = o
+                                        .error
+                                        .as_ref()
+                                        .map(|e| e.reason.clone())
+                                        .unwrap_or_default();
+                                    SharedString::from(format!(
+                                        "{} · {} · {reason}",
+                                        format_channel(o.channel),
+                                        format_outbox_status(o.status)
+                                    ))
+                                })
+                            })
+                            .text_xs()
+                            .number_of_lines(1)
+                            .text_color(ui::muted_fg),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(quiet_button(
+                            &format!("today-failed-open-{clean}"),
+                            "核对",
+                            || false,
+                            || false,
+                            move || store.open_outbox_inspector(id_open.clone()),
+                        ))
+                        .child(action_button(
+                            &format!("today-retry-{clean}"),
+                            "重试",
+                            true,
+                            move || !store.read(|app| app.can_retry_outbox(&id_can)),
+                            move || store.retry_outbox(id_retry.clone()),
+                        ))
+                        .child(when(
+                            move || {
+                                store.read(|app| {
+                                    app.failed_or_unknown_write_for_outbox(&id_has_dismiss)
+                                        .is_some()
+                                })
+                            },
+                            move || {
+                                let id_dismiss = id_dismiss.clone();
+                                quiet_button(
+                                    &format!("today-dismiss-{}", sanitize_id(&id_dismiss.0)),
+                                    "清除提示",
+                                    || false,
+                                    || false,
+                                    move || {
+                                        if let Some((op, _, _)) = store.read_untracked(|app| {
+                                            app.failed_or_unknown_write_for_outbox(&id_dismiss)
+                                        }) {
+                                            store.dismiss_failed_write(op);
+                                        }
+                                    },
+                                )
+                            },
+                        )),
+                ),
+        )
 }
 
-/// Renders the `今日` pure decision & cross-project overview route.
-pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
+fn waiting_row(store: AppStore, w_sig: ReadSignal<WaitingView>) -> impl IntoElement {
+    let w_init = w_sig.get_untracked();
+    let clean = sanitize_id(&w_init.id);
+    let row_tid = format!("today-waiting-{clean}");
+    let btn_tid = format!("today-action-{clean}");
+
+    let is_selected = computed(move || {
+        let w = w_sig.get();
+        store.read(|app| {
+            let Some(insp) = &app.inspector else {
+                return false;
+            };
+            if let Some(ob_id) = resolve_waiting_outbox(app, &w) {
+                return matches!(insp, InspectorState::Outbox(id) if id == &ob_id);
+            }
+            matches!(
+                (w.target.entity, insp),
+                (EntityKind::Approval, InspectorState::Approval(aid)) if aid.0 == w.target.id
+            )
+        })
+    });
+
+    view()
+        .test_id(&row_tid)
+        .flex_row()
+        .items_stretch()
+        .border_l(px(3.0))
+        .border_l_color(move || w_sig.with(|w| waiting_accent(w.kind)))
+        .border_b_1()
+        .border_color(ui::border_color)
+        .bg(move || {
+            if is_selected.get() {
+                ui::accent_bg()
+            } else {
+                ui::surface_bg()
+            }
+        })
+        .child(
+            view()
+                .flex_1()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_4()
+                .py_3()
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap_0p5()
+                        .child(
+                            text(move || w_sig.with(|w| SharedString::from(w.title.clone())))
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .number_of_lines(1)
+                                .text_color(ui::fg),
+                        )
+                        .child(
+                            text(move || {
+                                let w = w_sig.get();
+                                store.read(|app| {
+                                    let mut parts = vec![format_waiting_kind(w.kind).to_owned()];
+                                    if let Some(p) = w
+                                        .project_id
+                                        .as_ref()
+                                        .and_then(|pid| app.session.store.projects.get(pid))
+                                    {
+                                        parts.push(p.name.clone());
+                                    }
+                                    if let Some(ob) = resolve_waiting_outbox(app, &w)
+                                        .and_then(|id| app.session.store.outbox.get(&id))
+                                    {
+                                        parts.push(format!(
+                                            "{} → {}",
+                                            format_channel(ob.channel),
+                                            ob.target.display
+                                        ));
+                                    }
+                                    SharedString::from(parts.join(" · "))
+                                })
+                            })
+                            .text_xs()
+                            .number_of_lines(1)
+                            .text_color(ui::muted_fg),
+                        ),
+                )
+                .child(quiet_button(
+                    &btn_tid,
+                    move || {
+                        let w = w_sig.get();
+                        store.read(|app| {
+                            match resolve_waiting_outbox(app, &w)
+                                .and_then(|id| app.session.store.outbox.get(&id))
+                            {
+                                Some(ob) if ob.draft_version > 1 => {
+                                    SharedString::from(format!("核对 v{} →", ob.draft_version))
+                                }
+                                Some(_) => SharedString::from("核对并发出 →"),
+                                None => SharedString::from("处理 →"),
+                            }
+                        })
+                    },
+                    move || is_selected.get(),
+                    || false,
+                    move || {
+                        let w = w_sig.get_untracked();
+                        open_waiting_in_inspector(store, &w);
+                    },
+                )),
+        )
+}
+
+fn group_header(group: ReadSignal<ApprovalQueueGroup>) -> impl IntoElement {
+    view()
+        .test_id(group.get_untracked().id)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px_1()
+        .pt_2()
+        .pb_1()
+        .child(
+            text(move || group.with(|g| SharedString::from(g.title)))
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(ui::muted_fg),
+        )
+        .child(eyebrow_text(move || {
+            group.with(|g| SharedString::from(g.count.to_string()))
+        }))
+}
+
+fn decision_band(store: AppStore) -> impl IntoElement {
+    let show_done = signal(false);
     let waiting_items = computed(move || {
         store.read(|app| {
             app.session
@@ -246,9 +474,505 @@ pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
                 .collect::<Vec<_>>()
         })
     });
-    let queue_groups = computed(move || store.read(|app| app.approval_queue_groups()));
-    let board_tab = computed(move || store.read(|app| app.today_board_tab));
-    let board_projects = computed(move || {
+    let failed = computed(move || store.read(failed_outbox));
+    let groups = computed(move || store.read(|app| app.approval_queue_groups()));
+    let group = move |id: &'static str| {
+        computed(move || groups.with(|gs| gs.iter().find(|g| g.id == id).cloned()))
+    };
+    let needs_you = group("needs-you");
+    let running_group = group("running");
+    let done_group = group("done");
+    let running = computed(move || {
+        store.read(|app| {
+            app.running_and_review_threads()
+                .into_iter()
+                .filter(|t| t.current_run.is_some() || t.status == ThreadStatus::Running)
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let done = computed(move || {
+        store.read(|app| {
+            let mut list: Vec<OutboxView> = app
+                .session
+                .store
+                .outbox
+                .values()
+                .filter(|o| matches!(o.status, OutboxStatus::Sent | OutboxStatus::Rejected))
+                .cloned()
+                .collect();
+            list.sort_by_key(|o| std::cmp::Reverse(o.updated_at));
+            list
+        })
+    });
+    let total = computed(move || waiting_items.with(Vec::len) + failed.with(Vec::len));
+
+    let head = band_head(
+        "待你定夺",
+        Some(total),
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(eyebrow_text(
+                "点开在右侧活页核对，可让 AI 改稿，确认后亲手发出",
+            ))
+            .child(quiet_button(
+                "nav-waiting",
+                "分类队列",
+                || false,
+                || false,
+                move || store.open_waiting(),
+            )),
+    );
+
+    let body = view()
+        .test_id("approval-queue-groups")
+        .gap_1()
+        .child(when(
+            move || groups.with(Vec::is_empty),
+            || {
+                text("今日待定夺与待回事项已全部清空。")
+                    .test_id("today-decisions-empty")
+                    .text_sm()
+                    .text_color(ui::muted_fg)
+            },
+        ))
+        // Group 1 · 需要我决定: failed sends first, then waiting cards.
+        .child(each(
+            computed(move || needs_you.get().into_iter().collect::<Vec<_>>()),
+            |g: &ApprovalQueueGroup| g.id,
+            move |g, _| {
+                view().child(group_header(g)).child(
+                    view()
+                        .rounded(ui::radius)
+                        .border_1()
+                        .border_color(ui::border_color)
+                        .overflow_hidden()
+                        .child(each(
+                            failed,
+                            |o: &OutboxView| o.id.0.clone(),
+                            move |ob, _| failed_outbox_row(store, ob),
+                        ))
+                        .child(each(
+                            waiting_items,
+                            |w: &WaitingView| w.id.clone(),
+                            move |w, _| waiting_row(store, w),
+                        )),
+                )
+            },
+        ))
+        // Group 2 · 正在运行
+        .child(each(
+            computed(move || running_group.get().into_iter().collect::<Vec<_>>()),
+            |g: &ApprovalQueueGroup| g.id,
+            move |g, _| {
+                view().child(group_header(g)).child(each(
+                    running,
+                    |t: &ThreadView| t.id.0.clone(),
+                    move |t, _| {
+                        let lane = t.get_untracked().id;
+                        let tid = format!("today-running-{}", sanitize_id(&lane.0));
+                        clickable_row(
+                            &tid,
+                            || false,
+                            move || store.select_thread(lane.clone()),
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .child(status_dot(ui::status_online_color))
+                                .child(
+                                    text(move || {
+                                        t.with(|t| {
+                                            SharedString::from(format!(
+                                                "{} · {}",
+                                                t.title.clone().unwrap_or_else(|| t.id.0.clone()),
+                                                format_thread_status(t.status)
+                                            ))
+                                        })
+                                    })
+                                    .text_xs()
+                                    .number_of_lines(1)
+                                    .text_color(ui::fg),
+                                ),
+                        )
+                    },
+                ))
+            },
+        ))
+        // Group 3 · 已完成 (folded by default: calm)
+        .child(each(
+            computed(move || done_group.get().into_iter().collect::<Vec<_>>()),
+            |g: &ApprovalQueueGroup| g.id,
+            move |g, _| {
+                view()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(group_header(g))
+                            .child(quiet_button(
+                                "today-done-toggle",
+                                move || {
+                                    SharedString::from(if show_done.get() {
+                                        "收起"
+                                    } else {
+                                        "展开"
+                                    })
+                                },
+                                move || show_done.get(),
+                                || false,
+                                move || show_done.update(|v| *v = !*v),
+                            )),
+                    )
+                    .child(when(
+                        move || show_done.get(),
+                        move || {
+                            view().child(each(
+                                done,
+                                |o: &OutboxView| o.id.0.clone(),
+                                move |ob, _| {
+                                    let id = ob.get_untracked().id;
+                                    let tid = format!("today-done-{}", sanitize_id(&id.0));
+                                    clickable_row(
+                                        &tid,
+                                        || false,
+                                        move || store.open_outbox_inspector(id.clone()),
+                                        view().px_3().py_2().child(
+                                            text(move || {
+                                                ob.with(|o| {
+                                                    SharedString::from(format!(
+                                                        "{} · {} → {}",
+                                                        format_outbox_status(o.status),
+                                                        format_channel(o.channel),
+                                                        o.target.display
+                                                    ))
+                                                })
+                                            })
+                                            .text_xs()
+                                            .number_of_lines(1)
+                                            .text_color(ui::muted_fg),
+                                        ),
+                                    )
+                                },
+                            ))
+                        },
+                    ))
+            },
+        ));
+
+    band("today-band-decisions", head, body)
+}
+
+// ---------------------------------------------------------------- Band 2 · 早报
+
+fn briefing_band(store: AppStore) -> impl IntoElement {
+    let has_briefing = computed(move || store.read(|app| app.today_briefing.is_some()));
+    let refreshing = computed(move || store.read(|app| app.briefing_refreshing));
+    let head = band_head(
+        "早报",
+        None,
+        view()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(eyebrow_text(move || {
+                store.read(|app| {
+                    SharedString::from(
+                        app.today_briefing
+                            .as_ref()
+                            .map(|b| {
+                                format!(
+                                    "{} 生成 · {}",
+                                    format_clock(b.generated_at, app.timeline_utc_offset_minutes),
+                                    b.source_label
+                                )
+                            })
+                            .unwrap_or_default(),
+                    )
+                })
+            }))
+            .child(when(
+                move || {
+                    store.read(|app| {
+                        app.today_briefing
+                            .as_ref()
+                            .is_some_and(|b| b.must_reply_count > 0)
+                    })
+                },
+                move || {
+                    view()
+                        .test_id("briefing-must-reply")
+                        .px_2()
+                        .py_0p5()
+                        .rounded_full()
+                        .bg(ui::status_pending_soft)
+                        .child(
+                            text(move || {
+                                store.read(|app| {
+                                    SharedString::from(format!(
+                                        "需回复 {}",
+                                        app.today_briefing
+                                            .as_ref()
+                                            .map_or(0, |b| b.must_reply_count)
+                                    ))
+                                })
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .tabular_nums()
+                            .text_color(ui::status_pending_color),
+                        )
+                },
+            ))
+            .child(when(
+                move || has_briefing.get(),
+                move || {
+                    quiet_button(
+                        "briefing-refresh-btn",
+                        move || {
+                            SharedString::from(if refreshing.get() {
+                                "刷新中…"
+                            } else {
+                                "↻ 刷新早报"
+                            })
+                        },
+                        || false,
+                        move || refreshing.get() || store.read(|app| app.is_unpaired()),
+                        move || store.refresh_briefing(),
+                    )
+                },
+            )),
+    );
+
+    let body = view()
+        .gap_2()
+        .child(when(
+            move || has_briefing.get(),
+            move || {
+                view()
+                    .gap_2()
+                    .child(
+                        text(move || {
+                            store.read(|app| {
+                                SharedString::from(
+                                    app.today_briefing
+                                        .as_ref()
+                                        .map(|b| b.verdict.clone())
+                                        .unwrap_or_default(),
+                                )
+                            })
+                        })
+                        .test_id("briefing-verdict")
+                        .text_base()
+                        .line_height(px(26.0))
+                        .text_color(ui::fg),
+                    )
+                    .child(when(
+                        move || {
+                            store.read(|app| {
+                                app.today_briefing
+                                    .as_ref()
+                                    .and_then(|b| b.whisper.as_deref())
+                                    .is_some_and(|w| !w.trim().is_empty())
+                            })
+                        },
+                        move || {
+                            text(move || {
+                                store.read(|app| {
+                                    SharedString::from(
+                                        app.today_briefing
+                                            .as_ref()
+                                            .and_then(|b| b.whisper.clone())
+                                            .unwrap_or_default(),
+                                    )
+                                })
+                            })
+                            .test_id("briefing-whisper")
+                            .text_sm()
+                            .italic()
+                            .text_color(ui::muted_fg)
+                        },
+                    ))
+            },
+        ))
+        .child(when(
+            move || !has_briefing.get(),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        text(move || {
+                            store.read(|app| {
+                                SharedString::from(if app.folio_timeline_supported() {
+                                    "今天还没有早报。生成后会汇总卡点、待回和外发。"
+                                } else {
+                                    "当前主的协议版本还读不回早报内容；生成仍会在主上完成。"
+                                })
+                            })
+                        })
+                        .test_id("briefing-empty")
+                        .text_sm()
+                        .text_color(ui::muted_fg),
+                    )
+                    .child(action_button(
+                        "briefing-generate-btn",
+                        move || {
+                            SharedString::from(if refreshing.get() {
+                                "生成中…"
+                            } else {
+                                "生成早报"
+                            })
+                        },
+                        false,
+                        move || refreshing.get() || store.read(|app| app.is_unpaired()),
+                        move || store.refresh_briefing(),
+                    ))
+            },
+        ));
+
+    band("today-band-briefing", head, body)
+}
+
+// ---------------------------------------------------------------- Band 3 · 项目
+
+fn project_dot(app: &DesktopAppState, p: &ProjectView) -> AdaptiveColor {
+    if p.patrol.status == PatrolStatus::Failed || p.config.error.is_some() {
+        return ui::status_danger_color();
+    }
+    if app.project_needs_attention(p) {
+        return ui::status_pending_color();
+    }
+    ui::status_online_color()
+}
+
+fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl IntoElement {
+    let pid = proj.get_untracked().id;
+    let pid_dot = pid.clone();
+    let pid_line = pid.clone();
+    let pid_press = pid.clone();
+    let row_id = format!("today-project-{}", pid.0);
+    let spark_id = format!("today-spark-{}", pid.0);
+
+    clickable_row(
+        &row_id,
+        || false,
+        move || store.open_project(pid_press.clone(), ProjectMode::Dossier),
+        view()
+            .flex_row()
+            .items_center()
+            .gap_4()
+            .px_3()
+            .py_3()
+            .border_b_1()
+            .border_color(ui::border_color)
+            .child(
+                view()
+                    .w(px(200.0))
+                    .flex_shrink_0()
+                    .gap_0p5()
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                text(move || proj.with(|p| SharedString::from(p.name.clone())))
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .number_of_lines(1)
+                                    .text_color(ui::fg),
+                            )
+                            .child(status_dot(move || {
+                                store.read(|app| {
+                                    app.session
+                                        .store
+                                        .projects
+                                        .get(&pid_dot)
+                                        .map(|p| project_dot(app, p))
+                                        .unwrap_or_else(ui::muted_fg)
+                                })
+                            })),
+                    )
+                    .child(
+                        text(move || {
+                            proj.with(|p| {
+                                SharedString::from(
+                                    p.group
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(UNGROUPED_PROJECT_LABEL)
+                                        .to_owned(),
+                                )
+                            })
+                        })
+                        .text_xs()
+                        .text_color(ui::muted_fg),
+                    ),
+            )
+            .child(
+                text(move || {
+                    store.read(|app| {
+                        app.session
+                            .store
+                            .projects
+                            .get(&pid_line)
+                            .map(|p| SharedString::from(app.project_status_line(p)))
+                            .unwrap_or_default()
+                    })
+                })
+                .flex_1()
+                .min_w(px(0.0))
+                .text_xs()
+                .line_height(px(18.0))
+                .number_of_lines(2)
+                .text_color(ui::muted_fg),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .flex_shrink_0()
+                    .child(when(
+                        move || proj.with(|p| p.outbox_pending > 0),
+                        move || {
+                            view()
+                                .px_2()
+                                .py_0p5()
+                                .rounded_full()
+                                .bg(ui::status_pending_soft)
+                                .child(
+                                    text(move || {
+                                        proj.with(|p| {
+                                            SharedString::from(format!("待批 {}", p.outbox_pending))
+                                        })
+                                    })
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .tabular_nums()
+                                    .text_color(ui::status_pending_color),
+                                )
+                        },
+                    ))
+                    .child(activity_strip(&spark_id, move || {
+                        proj.with(|p| p.activity_7d.clone())
+                    })),
+            ),
+    )
+}
+
+fn project_band(store: AppStore) -> impl IntoElement {
+    let tab = computed(move || store.read(|app| app.today_board_tab));
+    let projects = computed(move || {
         store.read(|app| {
             app.today_board_projects()
                 .into_iter()
@@ -256,472 +980,303 @@ pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
                 .collect::<Vec<_>>()
         })
     });
+    let total = computed(move || store.read(|app| app.session.store.projects.len()));
+    let grouped = computed(move || {
+        let mut groups: Vec<(String, Vec<ProjectView>)> = Vec::new();
+        for p in projects.get() {
+            let label = p
+                .group
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(UNGROUPED_PROJECT_LABEL)
+                .to_owned();
+            match groups.last_mut() {
+                Some(last) if last.0 == label => last.1.push(p),
+                _ => groups.push((label, vec![p])),
+            }
+        }
+        groups
+    });
 
-    scroll().flex_1().bg(ui::surface_bg).child(
-        view().w_full().items_center().px_6().py_8().child(
-            view()
-                .w_full()
-                .max_w(px(840.0))
-                .gap_8()
-                // 1. Page header
-                .child(
-                    view()
-                        .gap_1p5()
-                        .child(
-                            text("今日")
-                                .test_id("route-title")
-                                .text_2xl()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(ui::fg),
-                        )
-                        .child(
-                            text(move || {
-                                store.read(|app| {
-                                    let waiting = app.waiting_count();
-                                    let projects = app.session.store.projects.len();
-                                    let active = app.running_and_review_threads();
-                                    let running = active
-                                        .iter()
-                                        .filter(|t| {
-                                            t.current_run.is_some()
-                                                || t.status == ThreadStatus::Running
-                                        })
-                                        .count();
-                                    let review = active.len().saturating_sub(running);
-                                    if review > 0 {
-                                        SharedString::from(format!(
-                                            "{waiting} 件事等你定夺 · {projects} 个项目 · {running} 条运行中 · {review} 条待复核"
-                                        ))
-                                    } else {
-                                        SharedString::from(format!(
-                                            "{waiting} 件事等你定夺 · {projects} 个项目 · {running} 条线程运行中"
-                                        ))
-                                    }
+    let head =
+        band_head(
+            "项目",
+            Some(total),
+            view().flex_row().items_center().gap_1p5().children(
+                TodayProjectTab::ALL.into_iter().map(move |t| {
+                    filter_pill(
+                        t.test_id(),
+                        move || {
+                            store.read(|app| {
+                                SharedString::from(match app.today_tab_count(t) {
+                                    Some(n) => format!("{} {n}", t.label()),
+                                    None => t.label().to_owned(),
                                 })
                             })
-                            .test_id("today-summary")
-                            .text_sm()
-                            .text_color(ui::muted_fg),
-                        ),
-                )
-                // 2. Unified approval queue with empty groups hidden.
-                .child(
-                    view()
-                        .test_id("approval-queue-groups")
-                        .gap_2()
-                        .child(each(
-                            queue_groups,
-                            |g: &ApprovalQueueGroup| g.id,
-                            |g_sig, _| {
+                        },
+                        move || tab.get() == t,
+                        move || store.set_today_board_tab(t),
+                    )
+                }),
+            ),
+        );
+
+    let body = view()
+        .child(when(
+            move || projects.with(Vec::is_empty),
+            move || {
+                text(move || {
+                    SharedString::from(match tab.get() {
+                        TodayProjectTab::Attention => "当前没有需要特别关注的项目。",
+                        TodayProjectTab::ActiveToday => "今天还没有项目有动静。",
+                        _ => "还没有项目。",
+                    })
+                })
+                .test_id("today-board-empty")
+                .text_sm()
+                .text_color(ui::muted_fg)
+            },
+        ))
+        .child(when(
+            move || projects.with(|l| !l.is_empty()) && tab.get() != TodayProjectTab::ByGroup,
+            move || {
+                view().child(each(
+                    projects,
+                    |p: &ProjectView| p.id.0.clone(),
+                    move |p, _| project_board_row(store, p),
+                ))
+            },
+        ))
+        .child(when(
+            move || projects.with(|l| !l.is_empty()) && tab.get() == TodayProjectTab::ByGroup,
+            move || {
+                view().gap_3().child(each(
+                    grouped,
+                    |(g, _): &(String, Vec<ProjectView>)| g.clone(),
+                    move |grp, _| {
+                        let name = grp.get_untracked().0;
+                        let items = computed(move || grp.with(|(_, ps)| ps.clone()));
+                        view()
+                            .child(
                                 view()
-                                    .test_id(g_sig.get_untracked().id)
                                     .flex_row()
                                     .items_center()
-                                    .justify_between()
-                                    .px_3()
-                                    .py_2()
-                                    .border_b_1()
-                                    .border_color(ui::border_color)
-                                    .child(text(move || {
-                                        g_sig.with(|g| SharedString::from(g.title))
-                                    }).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(ui::fg))
-                                    .child(text(move || {
-                                        g_sig.with(|g| SharedString::from(format!("{}", g.count)))
-                                    }).text_xs().text_color(ui::muted_fg))
-                            },
-                        )),
+                                    .gap_1p5()
+                                    .px_1()
+                                    .pt_2()
+                                    .child(
+                                        text(name)
+                                            .text_xs()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(ui::muted_fg),
+                                    )
+                                    .child(eyebrow_text(move || {
+                                        SharedString::from(items.with(Vec::len).to_string())
+                                    })),
+                            )
+                            .child(each(
+                                items,
+                                |p: &ProjectView| p.id.0.clone(),
+                                move |p, _| project_board_row(store, p),
+                            ))
+                    },
+                ))
+            },
+        ));
+
+    band("today-band-projects", head, body)
+}
+
+// ---------------------------------------------------------------- Band 4 · 未归项事件
+
+fn assign_chips(store: AppStore, event_id: String) -> impl IntoElement {
+    let projects = computed(move || {
+        store.read(|app| {
+            app.session
+                .store
+                .projects_sorted()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+    let clean = sanitize_id(&event_id);
+    let open = signal(false);
+    let inline = computed(move || projects.with(|p| p.len() <= INLINE_ASSIGN_MAX_PROJECTS));
+    let chips = move || {
+        let event_id = event_id.clone();
+        view().flex_row().flex_wrap().gap_1().child(each(
+            projects,
+            |p: &ProjectView| p.id.0.clone(),
+            move |p, _| {
+                let pid = p.get_untracked().id;
+                let ev = event_id.clone();
+                let tid = format!("misc-assign-{}-{}", sanitize_id(&ev), pid.0);
+                chip_button(
+                    &tid,
+                    move || p.with(|p| SharedString::from(format!("归入 {}", p.name))),
+                    move || store.read(|app| app.is_unpaired()),
+                    move || {
+                        open.set(false);
+                        store.assign_misc_event(ev.clone(), pid.clone());
+                    },
                 )
-                // 3. Decision queue (`待你定夺`)
-                .child(
-                    view()
-                        .gap_3()
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            text("待你定夺")
-                                                .text_base()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(ui::fg),
-                                        )
-                                        .child(pill_badge(
-                                            move || {
-                                                SharedString::from(format!(
-                                                    "{}",
-                                                    waiting_items.with(Vec::len)
-                                                ))
-                                            },
-                                            false,
-                                        )),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            text("点开在右侧活页核对，确认后发出")
-                                                .text_xs()
-                                                .text_color(ui::muted_fg),
-                                        )
-                                        .child(quiet_button(
-                                            "nav-waiting",
-                                            "分类队列",
-                                            || false,
-                                            || false,
-                                            move || store.open_waiting(),
-                                        )),
-                                ),
-                        )
-                        .child(when(
-                            move || waiting_items.with(Vec::is_empty),
-                            || {
-                                view()
-                                    .rounded(ui::radius)
-                                    .border_1()
-                                    .border_color(ui::border_color)
-                                    .bg(ui::card_bg)
-                                    .child(empty_state("全部处理完成"))
-                            },
-                        ))
-                        .child(when(
-                            move || waiting_items.with(|list| !list.is_empty()),
+            },
+        ))
+    };
+    let chips_inline = chips.clone();
+    view()
+        .flex_row()
+        .items_center()
+        .flex_wrap()
+        .justify_end()
+        .gap_1()
+        .child(when(move || inline.get(), chips_inline))
+        .child(when(
+            move || !inline.get(),
+            move || {
+                let chips = chips.clone();
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(quiet_button(
+                        &format!("misc-assign-toggle-{clean}"),
+                        "归入项目…",
+                        move || open.get(),
+                        || false,
+                        move || open.update(|v| *v = !*v),
+                    ))
+                    .child(when(move || open.get(), chips))
+            },
+        ))
+}
+
+fn misc_band(store: AppStore) -> impl IntoElement {
+    let events = computed(move || store.read(|app| app.unassigned_events.clone()));
+    let count = computed(move || events.with(Vec::len));
+    let head = band_head(
+        "未归项事件",
+        Some(count),
+        eyebrow_text("巡检没有强行归项，一键归入项目"),
+    );
+    let body = view()
+        .child(when(
+            move || events.with(Vec::is_empty),
+            move || {
+                text(move || {
+                    store.read(|app| {
+                        SharedString::from(if app.folio_timeline_supported() {
+                            "没有未归项事件。"
+                        } else {
+                            "当前主的协议版本还读不回未归项事件。"
+                        })
+                    })
+                })
+                .test_id("misc-empty")
+                .text_sm()
+                .text_color(ui::muted_fg)
+            },
+        ))
+        .child(each(
+            events,
+            |e: &ProjectEventView| e.id.clone(),
+            move |ev, _| {
+                let init = ev.get_untracked();
+                let clean = sanitize_id(&init.id);
+                let id_sel = init.id.clone();
+                view()
+                    .test_id(&format!("misc-row-{clean}"))
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .border_b_1()
+                    .border_color(ui::border_color)
+                    .child(
+                        view().flex_1().min_w(px(0.0)).child(accent_row(
+                            &format!("misc-event-{clean}"),
+                            move || ev.with(|e| ui::event_category_color(e.category)),
                             move || {
-                                view()
-                                    .rounded(ui::radius)
-                                    .border_1()
-                                    .border_color(ui::border_color)
-                                    .bg(ui::surface_bg)
-                                    .overflow_hidden()
-                                    .child(each(
-                                        waiting_items,
-                                        |w: &WaitingView| w.id.clone(),
-                                        move |w_sig, _| {
-                                            let w_init = w_sig.get_untracked();
-                                            let clean = sanitize_id(&w_init.id);
-                                            let row_tid = format!("today-waiting-{clean}");
-                                            let btn_tid = format!("today-action-{clean}");
-
-                                            let is_selected = computed(move || {
-                                                let w = w_sig.get();
-                                                store.read(|app| {
-                                                    let Some(insp) = &app.inspector else {
-                                                        return false;
-                                                    };
-                                                    if let Some(ob_id) =
-                                                        resolve_waiting_outbox(app, &w)
-                                                    {
-                                                        return matches!(
-                                                            insp,
-                                                            InspectorState::Outbox(id)
-                                                                if id == &ob_id
-                                                        );
-                                                    }
-                                                    matches!(
-                                                        (w.target.entity, insp),
-                                                        (
-                                                            EntityKind::Approval,
-                                                            InspectorState::Approval(aid)
-                                                        ) if aid.0 == w.target.id
-                                                    )
-                                                })
-                                            });
-
-                                            let cta_label = move || {
-                                                let w = w_sig.get();
-                                                store.read(|app| {
-                                                    if resolve_waiting_outbox(app, &w).is_some() {
-                                                        SharedString::from("核对并发出 →")
-                                                    } else {
-                                                        SharedString::from("处理 →")
-                                                    }
-                                                })
-                                            };
-
-                                            view()
-                                                .test_id(&row_tid)
-                                                .flex_row()
-                                                .items_center()
-                                                .justify_between()
-                                                .px_4()
-                                                .py_3()
-                                                .gap_3()
-                                                .border_b_1()
-                                                .border_color(ui::border_color)
-                                                .bg(move || {
-                                                    if is_selected.get() {
-                                                        ui::accent_bg()
-                                                    } else {
-                                                        ui::surface_bg()
-                                                    }
-                                                })
-                                                .child(
-                                                    view()
-                                                        .flex_row()
-                                                        .items_center()
-                                                        .gap_2p5()
-                                                        .flex_1()
-                                                        .min_w(px(0.0))
-                                                        .child(status_dot(move || {
-                                                            w_sig.with(|w| waiting_dot_color(w.kind))
-                                                        }))
-                                                        .child(
-                                                            view()
-                                                                .flex_1()
-                                                                .min_w(px(0.0))
-                                                                .gap_0p5()
-                                                                .child(
-                                                                    text(move || {
-                                                                        w_sig.with(|w| {
-                                                                            SharedString::from(
-                                                                                w.title.clone(),
-                                                                            )
-                                                                        })
-                                                                    })
-                                                                    .text_sm()
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .number_of_lines(1)
-                                                                    .text_color(ui::fg),
-                                                                )
-                                                                .child(
-                                                                    text(move || {
-                                                                        let w = w_sig.get();
-                                                                        store.read(|app| {
-                                                                            let kind =
-                                                                                format_waiting_kind(
-                                                                                    w.kind,
-                                                                                );
-                                                                            let proj = w
-                                                                                .project_id
-                                                                                .as_ref()
-                                                                                .and_then(|pid| {
-                                                                                    app.session
-                                                                                        .store
-                                                                                        .projects
-                                                                                        .get(pid)
-                                                                                })
-                                                                                .map(|p| {
-                                                                                    p.name.as_str()
-                                                                                });
-                                                                            let extra =
-                                                                                resolve_waiting_outbox(
-                                                                                    app, &w,
-                                                                                )
-                                                                                .and_then(|ob_id| {
-                                                                                    app.session
-                                                                                        .store
-                                                                                        .outbox
-                                                                                        .get(&ob_id)
-                                                                                })
-                                                                                .map(|ob| {
-                                                                                    format!(
-                                                                                        "{} → {}",
-                                                                                        format_channel(
-                                                                                            ob.channel
-                                                                                        ),
-                                                                                        ob.target
-                                                                                            .display
-                                                                                    )
-                                                                                });
-                                                                            let mut parts = vec![
-                                                                                kind.to_owned(),
-                                                                            ];
-                                                                            if let Some(p) = proj {
-                                                                                parts.push(
-                                                                                    p.to_owned(),
-                                                                                );
-                                                                            }
-                                                                            if let Some(e) = extra {
-                                                                                parts.push(e);
-                                                                            }
-                                                                            SharedString::from(
-                                                                                parts.join(" · "),
-                                                                            )
-                                                                        })
-                                                                    })
-                                                                    .text_xs()
-                                                                    .number_of_lines(1)
-                                                                    .text_color(ui::muted_fg),
-                                                                ),
-                                                        ),
-                                                )
-                                                .child(quiet_button(
-                                                    &btn_tid,
-                                                    cta_label,
-                                                    move || is_selected.get(),
-                                                    || false,
-                                                    move || {
-                                                        let w = w_sig.get_untracked();
-                                                        open_waiting_in_inspector(store, &w);
-                                                    },
-                                                ))
-                                        },
-                                    ))
+                                store.read(|app| {
+                                    matches!(&app.inspector, Some(InspectorState::Event(e)) if e.id == id_sel)
+                                })
                             },
-                        )),
-                )
-                // 3. Cross-project overview board (`项目总览`)
-                .child(
-                    view()
-                        .gap_3()
-                        .child(
+                            move || store.open_event_inspector(ev.get_untracked()),
                             view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .flex_wrap()
-                                .gap_2()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .px_3()
+                                .py_2p5()
+                                .gap_0p5()
                                 .child(
-                                    text("项目总览")
-                                        .text_base()
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                    text(move || ev.with(|e| SharedString::from(e.title.clone())))
+                                        .text_sm()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .number_of_lines(1)
                                         .text_color(ui::fg),
                                 )
                                 .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(tab_button(
-                                            "board-tab-attention",
-                                            TodayBoardTab::Attention.label(),
-                                            move || board_tab.get() == TodayBoardTab::Attention,
-                                            move || {
-                                                store.set_today_board_tab(TodayBoardTab::Attention)
-                                            },
+                                    text(move || ev.with(|e| SharedString::from(e.summary.clone())))
+                                        .text_xs()
+                                        .number_of_lines(1)
+                                        .text_color(ui::muted_fg),
+                                )
+                                .child(eyebrow_text(move || {
+                                    let (offset, today) = store.read(|app| {
+                                        (app.timeline_utc_offset_minutes, app.timeline_today())
+                                    });
+                                    ev.with(|e| {
+                                        SharedString::from(format!(
+                                            "{} · {} · {} {}",
+                                            format_event_category(e.category),
+                                            e.source,
+                                            format_day_label(local_day(e.occurred_at, offset), today),
+                                            format_clock(e.occurred_at, offset)
                                         ))
-                                        .child(tab_button(
-                                            "board-tab-all",
-                                            TodayBoardTab::All.label(),
-                                            move || board_tab.get() == TodayBoardTab::All,
-                                            move || store.set_today_board_tab(TodayBoardTab::All),
-                                        ))
-                                        .child(tab_button(
-                                            "board-tab-grouped",
-                                            TodayBoardTab::Grouped.label(),
-                                            move || board_tab.get() == TodayBoardTab::Grouped,
-                                            move || {
-                                                store.set_today_board_tab(TodayBoardTab::Grouped)
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(when(
-                            move || board_projects.with(Vec::is_empty),
-                            || {
-                                view()
-                                    .rounded(ui::radius)
-                                    .border_1()
-                                    .border_color(ui::border_color)
-                                    .bg(ui::card_bg)
-                                    .child(empty_state("当前没有需要特别关注的项目"))
-                            },
-                        ))
-                        .child(when(
-                            move || {
-                                board_projects.with(|list| !list.is_empty())
-                                    && board_tab.get() != TodayBoardTab::Grouped
-                            },
-                            move || {
-                                view()
-                                    .rounded(ui::radius)
-                                    .border_1()
-                                    .border_color(ui::border_color)
-                                    .bg(ui::surface_bg)
-                                    .overflow_hidden()
-                                    .child(each(
-                                        board_projects,
-                                        |p: &ProjectView| p.id.0.clone(),
-                                        move |proj, _| project_board_row(store, proj),
-                                    ))
-                            },
-                        ))
-                        .child(when(
-                            move || {
-                                board_projects.with(|list| !list.is_empty())
-                                    && board_tab.get() == TodayBoardTab::Grouped
-                            },
-                            move || {
-                                let grouped_board = computed(move || {
-                                    let list = board_projects.get();
-                                    let mut groups: Vec<(String, Vec<ProjectView>)> = Vec::new();
-                                    for p in list {
-                                        let label = p
-                                            .group
-                                            .as_deref()
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                            .unwrap_or(UNGROUPED_PROJECT_LABEL)
-                                            .to_owned();
-                                        if let Some(last) = groups.last_mut()
-                                            && last.0 == label
-                                        {
-                                            last.1.push(p);
-                                        } else {
-                                            groups.push((label, vec![p]));
-                                        }
-                                    }
-                                    groups
-                                });
-                                view().gap_3().child(each(
-                                    grouped_board,
-                                    |(g, _): &(String, Vec<ProjectView>)| g.clone(),
-                                    move |grp_sig, _| {
-                                        let g_name = grp_sig.get_untracked().0;
-                                        let items_sig =
-                                            computed(move || grp_sig.with(|(_, ps)| ps.clone()));
-                                        view()
-                                            .gap_1()
-                                            .child(
-                                                view()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap_1p5()
-                                                    .px_1()
-                                                    .child(
-                                                        text(g_name)
-                                                            .text_xs()
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(ui::muted_fg),
-                                                    )
-                                                    .child(
-                                                        text(move || {
-                                                            SharedString::from(format!(
-                                                                "{}",
-                                                                items_sig.with(Vec::len)
-                                                            ))
-                                                        })
-                                                        .text_xs()
-                                                        .text_color(ui::muted_fg),
-                                                    ),
-                                            )
-                                            .child(
-                                                view()
-                                                    .rounded(ui::radius)
-                                                    .border_1()
-                                                    .border_color(ui::border_color)
-                                                    .bg(ui::surface_bg)
-                                                    .overflow_hidden()
-                                                    .child(each(
-                                                        items_sig,
-                                                        |p: &ProjectView| p.id.0.clone(),
-                                                        move |proj, _| {
-                                                            project_board_row(store, proj)
-                                                        },
-                                                    )),
-                                            )
-                                    },
-                                ))
-                            },
+                                    })
+                                })),
                         )),
-                ),
+                    )
+                    .child(assign_chips(store, init.id.clone()))
+            },
+        ));
+    band("today-band-misc", head, body)
+}
+
+/// Renders the `今日` folio route.
+pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
+    scroll().flex_1().bg(ui::surface_bg).child(
+        view().w_full().items_center().px_6().pt_10().pb_12().child(
+            view()
+                .w_full()
+                .max_w(px(FOLIO_MAX_W))
+                .gap_10()
+                .child(hero(store))
+                .child(decision_band(store))
+                .child(briefing_band(store))
+                .child(project_band(store))
+                .child(misc_band(store))
+                .child(when(
+                    move || store.read(|app| app.kb_overview.is_some()),
+                    move || {
+                        eyebrow_text(move || {
+                            store.read(|app| {
+                                SharedString::from(
+                                    app.kb_overview
+                                        .as_ref()
+                                        .map(|o| {
+                                            format!(
+                                                "知识库 {} 篇文档 · {} · ⌘K 搜索",
+                                                o.documents, o.freshness
+                                            )
+                                        })
+                                        .unwrap_or_default(),
+                                )
+                            })
+                        })
+                    },
+                )),
         ),
     )
 }

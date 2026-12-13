@@ -1,25 +1,28 @@
 //! On-demand right-hand contextual `活页` (Inspector) pane (12 §5.1, D26).
 //!
-//! Three modes sharing a quiet hairline frame with `½` / `⅔` width presets and close button:
+//! Five modes sharing a quiet hairline frame with `½` (55%) / `⅔` (70%) width presets and close:
 //! 1. `InspectorState::Outbox(outbox_id)` — letter-sheet draft editor, Feishu structured card
 //!    preview, inline AI draft revision, live sha256 lock, and sticky bottom one-click send bar.
 //! 2. `InspectorState::Approval(approval_id)` — approval / ask / glance / review cards with full
 //!    optimistic-lock conflict & stale-banner protection.
 //! 3. `InspectorState::ThreadArtifact(tab)` — native sandboxed `<WebView>` HTML preview (with
 //!    system browser fallback), Split/Unified `DiffView`, and Progress record.
+//! 4. `InspectorState::Event(event)` — read-only evidence card for a timeline / unassigned event
+//!    (quote, source, jump to thread / outbox, follow up in a new thread).
+//! 5. `InspectorState::KbHit(hit)` — read-only quote card for a `⌘K` `ut-kb` search hit.
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    InspectorState, InspectorWidth, ThreadArtifactTab, format_channel, format_identity,
-    format_outbox_status,
+    InspectorState, InspectorWidthPreset, ThreadArtifactTab, civil_from_days, format_channel,
+    format_clock, format_event_category, format_identity, format_outbox_status, local_day,
 };
 use ut_client::diff_parser::ParsedFileDiff;
 use ut_client::workbench::DiffViewMode;
 use ut_protocol::api::Decision;
 use ut_protocol::api::types::{ApprovalId, OutboxId};
 use ut_protocol::api::views::{
-    ChannelKind, FeishuCardAction, FeishuCardField, FeishuCardSpec, Identity, OutboxStatus,
-    PreflightCheck,
+    ChannelKind, FeishuCardAction, FeishuCardField, FeishuCardSpec, Identity, KbHitView,
+    OutboxStatus, PreflightCheck, ProjectEventCategory, ProjectEventView, ProjectView,
 };
 
 use crate::store::AppStore;
@@ -1449,6 +1452,287 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
         ))
 }
 
+// ---------------------------------------------------------------- Mode 4: Event evidence card
+
+fn quote_callout(test_id: &str, quote: impl IntoReactive<SharedString>) -> impl IntoElement {
+    view()
+        .test_id(test_id)
+        .px_3()
+        .py_2p5()
+        .border_l(px(3.0))
+        .border_l_color(ui::border_color)
+        .bg(ui::card_bg)
+        .child(
+            text(quote)
+                .text_sm()
+                .italic()
+                .line_height(px(22.0))
+                .text_color(ui::fg),
+        )
+}
+
+fn event_inspector_body(store: AppStore, ev: ProjectEventView) -> impl IntoElement {
+    let event = signal(ev);
+    let projects = computed(move || {
+        store.read(|app| {
+            app.session
+                .store
+                .projects_sorted()
+                .into_iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+    });
+
+    scroll().flex_1().child(
+        view()
+            .test_id("inspector-event")
+            .p_5()
+            .gap_4()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(status_dot(move || {
+                        event.with(|e| ui::event_category_color(e.category))
+                    }))
+                    .child(
+                        text(move || {
+                            event.with(|e| SharedString::from(format_event_category(e.category)))
+                        })
+                        .test_id("inspector-event-category")
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || {
+                            if event.with(|e| e.category == ProjectEventCategory::Blocker) {
+                                ui::status_pending_color()
+                            } else {
+                                ui::fg()
+                            }
+                        }),
+                    )
+                    .child(
+                        text(move || {
+                            let (offset, project) = store.read(|app| {
+                                let project = event.with(|e| {
+                                    e.project_id
+                                        .as_ref()
+                                        .and_then(|pid| app.session.store.projects.get(pid))
+                                        .map(|p| p.name.clone())
+                                });
+                                (app.timeline_utc_offset_minutes, project)
+                            });
+                            event.with(|e| {
+                                let (y, m, d) = civil_from_days(local_day(e.occurred_at, offset));
+                                SharedString::from(format!(
+                                    "{y:04}-{m:02}-{d:02} {} · {}",
+                                    format_clock(e.occurred_at, offset),
+                                    project.unwrap_or_else(|| "未归项".to_owned())
+                                ))
+                            })
+                        })
+                        .text_xs()
+                        .tabular_nums()
+                        .text_color(ui::muted_fg),
+                    ),
+            )
+            .child(
+                text(move || event.with(|e| SharedString::from(e.title.clone())))
+                    .test_id("inspector-event-title")
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ui::fg),
+            )
+            .child(when(
+                move || event.with(|e| e.quote.as_deref().is_some_and(|q| !q.trim().is_empty())),
+                move || {
+                    quote_callout("inspector-event-quote", move || {
+                        event.with(|e| {
+                            SharedString::from(format!(
+                                "「{}」",
+                                e.quote.clone().unwrap_or_default()
+                            ))
+                        })
+                    })
+                },
+            ))
+            .child(
+                text(move || event.with(|e| SharedString::from(e.summary.clone())))
+                    .test_id("inspector-event-summary")
+                    .text_sm()
+                    .line_height(px(22.0))
+                    .text_color(ui::fg),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(section_label("出处"))
+                    .child(
+                        text(move || event.with(|e| SharedString::from(e.source.clone())))
+                            .test_id("inspector-event-source")
+                            .text_xs()
+                            .text_color(ui::muted_fg),
+                    ),
+            )
+            // Unassigned events can be filed straight from the evidence card.
+            .child(when(
+                move || event.with(|e| e.project_id.is_none()),
+                move || {
+                    view().gap_1p5().child(section_label("归入项目")).child(
+                        view().flex_row().flex_wrap().gap_1p5().child(each(
+                            projects,
+                            |p: &ProjectView| p.id.0.clone(),
+                            move |p_sig, _| {
+                                let pid = p_sig.get_untracked().id;
+                                let tid = format!("inspector-event-assign-{}", pid.0);
+                                chip_button(
+                                    &tid,
+                                    move || p_sig.with(|p| SharedString::from(p.name.clone())),
+                                    move || store.read(|app| app.is_unpaired()),
+                                    move || {
+                                        let ev_id = event.with_untracked(|e| e.id.clone());
+                                        store.assign_misc_event(ev_id, pid.clone());
+                                        event.update(|e| e.project_id = Some(pid.clone()));
+                                    },
+                                )
+                            },
+                        )),
+                    )
+                },
+            ))
+            .child(
+                view()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap_2()
+                    .pt_3()
+                    .border_t_1()
+                    .border_color(ui::border_color)
+                    .child(when(
+                        move || event.with(|e| e.thread_id.is_some()),
+                        move || {
+                            action_button(
+                                "inspector-event-jump-thread",
+                                "跳原线程",
+                                false,
+                                || false,
+                                move || {
+                                    if let Some(lane) =
+                                        event.with_untracked(|e| e.thread_id.clone())
+                                    {
+                                        store.select_thread(lane);
+                                    }
+                                },
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || event.with(|e| e.outbox_id.is_some()),
+                        move || {
+                            action_button(
+                                "inspector-event-open-outbox",
+                                "查看外发",
+                                false,
+                                || false,
+                                move || {
+                                    if let Some(ob) = event.with_untracked(|e| e.outbox_id.clone())
+                                    {
+                                        store.open_outbox_inspector(ob);
+                                    }
+                                },
+                            )
+                        },
+                    ))
+                    .child(when(
+                        move || event.with(|e| e.project_id.is_some()),
+                        move || {
+                            action_button(
+                                "inspector-event-follow-up",
+                                "开线程跟进",
+                                true,
+                                move || store.read(|app| app.is_unpaired()),
+                                move || store.follow_up_event(event.get_untracked()),
+                            )
+                        },
+                    )),
+            ),
+    )
+}
+
+// ---------------------------------------------------------------- Mode 5: KB hit quote card
+
+fn kb_hit_inspector_body(store: AppStore, hit: KbHitView) -> impl IntoElement {
+    let hit = signal(hit);
+    scroll().flex_1().child(
+        view()
+            .test_id("inspector-kb-hit")
+            .p_5()
+            .gap_4()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(pill_badge(
+                        move || hit.with(|h| SharedString::from(h.domain.clone())),
+                        false,
+                    ))
+                    .child(
+                        text(move || {
+                            hit.with(|h| {
+                                SharedString::from(format!("{} · 更新于 {}", h.kind, h.updated_at))
+                            })
+                        })
+                        .text_xs()
+                        .tabular_nums()
+                        .text_color(ui::muted_fg),
+                    ),
+            )
+            .child(
+                text(move || hit.with(|h| SharedString::from(h.title.clone())))
+                    .test_id("inspector-kb-title")
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ui::fg),
+            )
+            .child(when(
+                move || hit.with(|h| !h.heading.trim().is_empty()),
+                move || {
+                    text(move || hit.with(|h| SharedString::from(format!("§ {}", h.heading))))
+                        .test_id("inspector-kb-heading")
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(ui::fg)
+                },
+            ))
+            .child(quote_callout("inspector-kb-snippet", move || {
+                hit.with(|h| SharedString::from(h.snippet.clone()))
+            }))
+            .child(
+                text(move || {
+                    let engine = store.read(|app| {
+                        app.kb_search_reply
+                            .as_ref()
+                            .map(|r| format!("{} · {}", r.source, r.freshness))
+                            .or_else(|| {
+                                app.kb_overview
+                                    .as_ref()
+                                    .map(|o| format!("{} · {}", o.engine, o.freshness))
+                            })
+                            .unwrap_or_else(|| "ut-kb".to_owned())
+                    });
+                    hit.with(|h| SharedString::from(format!("只读 · {engine} · {}", h.artifact_id)))
+                })
+                .test_id("inspector-kb-provenance")
+                .text_xs()
+                .text_color(ui::muted_fg),
+            ),
+    )
+}
+
 // ---------------------------------------------------------------- Root Inspector Panel
 
 /// Renders the right-hand contextual `活页` pane when `app.inspector.is_some()`.
@@ -1469,13 +1753,24 @@ pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
     let is_artifact = computed(move || {
         store.read(|app| matches!(app.inspector, Some(InspectorState::ThreadArtifact(_))))
     });
+    let event_slot = computed(move || {
+        store.read(|app| match &app.inspector {
+            Some(InspectorState::Event(ev)) => vec![ev.clone()],
+            _ => Vec::new(),
+        })
+    });
+    let kb_slot = computed(move || {
+        store.read(|app| match &app.inspector {
+            Some(InspectorState::KbHit(hit)) => vec![hit.clone()],
+            _ => Vec::new(),
+        })
+    });
 
     view()
         .test_id("right-inspector")
-        .w(move || match width_preset.get() {
-            InspectorWidth::Half => px(460.0),
-            InspectorWidth::TwoThirds => px(640.0),
-        })
+        // Share of the stage, as the prototype's 55% / 70% presets.
+        .w(move || -> Length { relative(width_preset.get().fraction()).into() })
+        .flex_shrink_0()
         .min_w(px(360.0))
         .border_l_1()
         .border_color(ui::border_color)
@@ -1504,6 +1799,8 @@ pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
                             Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress)) => {
                                 SharedString::from("活页 · 进度")
                             }
+                            Some(InspectorState::Event(_)) => SharedString::from("事件原话与出处"),
+                            Some(InspectorState::KbHit(_)) => SharedString::from("知识库 · 只读"),
                             None => SharedString::from("活页"),
                         })
                     })
@@ -1517,20 +1814,31 @@ pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_1()
-                        .child(quiet_button(
-                            "inspector-width-half",
-                            "½",
-                            move || width_preset.get() == InspectorWidth::Half,
-                            || false,
-                            move || store.set_inspector_width(InspectorWidth::Half),
-                        ))
-                        .child(quiet_button(
-                            "inspector-width-wide",
-                            "⅔",
-                            move || width_preset.get() == InspectorWidth::TwoThirds,
-                            || false,
-                            move || store.set_inspector_width(InspectorWidth::TwoThirds),
-                        ))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .p(px(2.0))
+                                .gap(px(2.0))
+                                .rounded(ui::radius)
+                                .bg(ui::muted_bg)
+                                .child(quiet_button(
+                                    "inspector-width-half",
+                                    InspectorWidthPreset::Half.label(),
+                                    move || width_preset.get() == InspectorWidthPreset::Half,
+                                    || false,
+                                    move || store.set_inspector_width(InspectorWidthPreset::Half),
+                                ))
+                                .child(quiet_button(
+                                    "inspector-width-wide",
+                                    InspectorWidthPreset::TwoThirds.label(),
+                                    move || width_preset.get() == InspectorWidthPreset::TwoThirds,
+                                    || false,
+                                    move || {
+                                        store.set_inspector_width(InspectorWidthPreset::TwoThirds);
+                                    },
+                                )),
+                        )
                         .child(quiet_button(
                             "inspector-close-btn",
                             "×",
@@ -1562,5 +1870,17 @@ pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
         .child(when(
             move || is_artifact.get(),
             move || thread_artifact_inspector_body(store),
+        ))
+        // Mode 4: Event evidence (keyed by event id)
+        .child(each(
+            event_slot,
+            |ev: &ProjectEventView| ev.id.clone(),
+            move |ev_sig, _| event_inspector_body(store, ev_sig.get_untracked()),
+        ))
+        // Mode 5: KB hit (keyed by artifact id + heading)
+        .child(each(
+            kb_slot,
+            |hit: &KbHitView| format!("{}#{}", hit.artifact_id, hit.heading),
+            move |hit_sig, _| kb_hit_inspector_body(store, hit_sig.get_untracked()),
         ))
 }

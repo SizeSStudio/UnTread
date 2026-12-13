@@ -16,6 +16,9 @@ use nsh_base::theme;
 use nsh_core::prelude::*;
 
 /// Returns the app's root theme surface background token (Light `#FFFFFF` / Dark `#171717`).
+///
+/// Direction A v8 palette: paper canvas `#FAF9F7` (sidebar / cards), white folio `#FFFFFF`,
+/// graphite ink `#18181B`, stone `#71717A`, hairline `#E4E4E7`; amber and sage are the only hues.
 pub fn surface_bg() -> AdaptiveColor {
     theme().background
 }
@@ -70,14 +73,14 @@ pub fn radius() -> Points {
     theme().radius
 }
 
-/// Restrained emerald semantic color for online nodes and actively running threads.
+/// Sage semantic color: healthy projects, progress, online nodes, running threads.
 pub fn status_online_color() -> AdaptiveColor {
-    AdaptiveColor::rgb(0x3D9A66, 0x5DB585)
+    AdaptiveColor::rgb(0x15803D, 0x4ADE80)
 }
 
-/// Restrained amber semantic color for items needing user decision, pending review, or processing.
+/// Amber semantic color: pending outbox, blockers, items waiting on the user.
 pub fn status_pending_color() -> AdaptiveColor {
-    AdaptiveColor::rgb(0xC27A1E, 0xDDA057)
+    AdaptiveColor::rgb(0xD97706, 0xF59E0B)
 }
 
 /// Restrained red semantic color for blocked states, errors, and destructive actions.
@@ -98,6 +101,19 @@ pub fn status_pending_soft() -> AdaptiveColor {
 /// Soft background tint matching `status_danger_color`.
 pub fn status_danger_soft() -> AdaptiveColor {
     status_danger_color().opacity(0.10)
+}
+
+/// Dot / accent color of a timeline event category (amber blockers, sage progress, ink decisions).
+pub fn event_category_color(
+    category: ut_protocol::api::views::ProjectEventCategory,
+) -> AdaptiveColor {
+    use ut_protocol::api::views::ProjectEventCategory as C;
+    match category {
+        C::Blocker | C::Outbox => status_pending_color(),
+        C::Progress => status_online_color(),
+        C::Decision => fg(),
+        C::Patrol | C::Note | C::External | C::Other => muted_fg(),
+    }
 }
 
 /// Subtle translucent backdrop for modal overlays (`⌘K` command palette).

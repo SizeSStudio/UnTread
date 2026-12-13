@@ -271,7 +271,7 @@ impl DesktopAppState {
                         Some(PendingWriteAction::OpenAddedProject),
                         WriteResult::ProjectAdded { project },
                     ) => {
-                        self.open_project(project, ProjectTab::Threads);
+                        self.open_project(project, ProjectMode::Dossier);
                         self.notice = Some("已添加项目".to_owned());
                     }
                     (Some(PendingWriteAction::PatrolProject { project_id }), _) => {
@@ -433,6 +433,15 @@ impl DesktopAppState {
                         self.notice = Some("已移除并吊销该设备".to_owned());
                     }
                     (Some(PendingWriteAction::SendMessage { .. }), _) => {}
+                    (
+                        Some(
+                            action @ (PendingWriteAction::RefreshBriefing
+                            | PendingWriteAction::SaveProjectDefinition { .. }
+                            | PendingWriteAction::AddProjectNote { .. }
+                            | PendingWriteAction::AssignMiscEvent { .. }),
+                        ),
+                        _,
+                    ) => self.on_folio_write_committed(action),
                     _ => {}
                 }
             }
@@ -616,6 +625,7 @@ impl DesktopAppState {
                 Some(PendingWriteAction::RemoveDevice) => {
                     self.notice = Some(format!("移除设备失败：{}", error.message));
                 }
+                Some(action) if self.on_folio_write_failed(&action, &error.message) => {}
                 _ => {
                     self.notice = Some(error.message);
                 }
@@ -623,6 +633,8 @@ impl DesktopAppState {
             WriteOutcome::OutcomeUnknown { message, .. } => {
                 if let Some(PendingWriteAction::AiReviseOutbox { outbox_id, .. }) = action {
                     self.outbox_ai_pending.remove(&outbox_id);
+                } else if matches!(action, Some(PendingWriteAction::RefreshBriefing)) {
+                    self.briefing_refreshing = false;
                 }
                 self.push_toast(message, ToastTone::Danger);
             }

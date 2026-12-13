@@ -10,7 +10,7 @@
 //! - Persistent bottom seat & connection capsule
 
 use nsh_core::prelude::*;
-use ut_client::app_state::{DesktopRoute, ProjectTab, format_seat_badge};
+use ut_client::app_state::{DesktopRoute, ProjectMode, format_seat_badge};
 use ut_protocol::api::types::AgentSlot;
 use ut_protocol::api::views::{
     OutboxStatus, PatrolStatus, ProjectView, SeatPhase, ThreadStatus, ThreadView,
@@ -381,12 +381,12 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                             store.read(|app| {
                                 matches!(
                                     &app.route,
-                                    DesktopRoute::Project { project_id, tab }
-                                        if project_id == &pid_sel && *tab != ProjectTab::Threads
+                                    DesktopRoute::Project { project_id, mode }
+                                        if project_id == &pid_sel && *mode == ProjectMode::Dossier
                                 )
                             })
                         },
-                        move || store.open_project(pid_open.clone(), ProjectTab::Status),
+                        move || store.open_project(pid_open.clone(), ProjectMode::Dossier),
                         view()
                             .flex_row()
                             .items_center()
@@ -457,7 +457,7 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                             && matches!(
                                                 app.route,
                                                 DesktopRoute::Project {
-                                                    tab: ProjectTab::Threads,
+                                                    mode: ProjectMode::Thread,
                                                     ..
                                                 }
                                             )

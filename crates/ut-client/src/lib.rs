@@ -7,6 +7,7 @@ pub mod blob_spool;
 pub mod connection;
 pub mod diff_parser;
 pub mod fake_hub;
+mod fake_hub_folio;
 #[cfg(target_os = "windows")]
 mod ffi;
 pub mod hub_link;

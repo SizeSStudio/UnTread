@@ -256,6 +256,20 @@ impl DesktopTransport {
         }
     }
 
+    /// `true` for the in-process demo hub, whose replies never go through serde.
+    pub const fn is_in_process(&self) -> bool {
+        matches!(self, Self::Fake(_))
+    }
+
+    /// The in-memory demo hub's clock: the demo's fixed fictional timeline is anchored to it, not
+    /// to the host clock, so `今天` / `昨天` stay meaningful in demo mode.
+    pub fn fake_clock_ms(&self) -> Option<ut_protocol::api::types::TsMs> {
+        match self {
+            Self::Fake(f) => Some(f.hub.now_ms),
+            Self::Relay(_) | Self::Offline => None,
+        }
+    }
+
     /// See [`RelayHubTransport::take_unknown_refusal`].
     pub fn take_unknown_refusal(&mut self) -> Option<(String, String)> {
         match self {

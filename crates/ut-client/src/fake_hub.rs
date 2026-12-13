@@ -23,15 +23,15 @@ use ut_protocol::api::types::{
 };
 use ut_protocol::api::views::{
     ActionView, ApprovalKind, ApprovalOption, ApprovalOptionKind, ApprovalStatus, ApprovalView,
-    ApprovalsPage, ChannelKind, ComponentState, ComponentStatus, DeliveryError, DeviceView,
-    DiffFileStat, DiffPayload, EntityKind, EntityRef, EntityView, ExecSegment, FileLocation,
-    HubInfo, HubStatus, Identity, ItemKind, ItemStatus, NodeView, OutboxMeta, OutboxPage,
-    OutboxStatus, OutboxView, PatrolStatus, PatrolView, Preflight, PreflightCheck, ProgressView,
-    ProjectConfigState, ProjectDirView, ProjectStatusPage, ProjectView, ReviewStatus,
-    ReviewVerdict, ReviewView, ReviewsPage, RolesView, RunView, SeatPhase, SeatTarget, SeatView,
-    SeatWait, SourceRead, SourceView, TargetView, TaskStatus, TaskView, TasksPage, ThreadKind,
-    ThreadStatus, ThreadView, ThreadsPage, TimelineItem, ToolCallView, WaitingKind, WaitingView,
-    WorkdirView,
+    ApprovalsPage, BriefingView, ChannelKind, ComponentState, ComponentStatus, DeliveryError,
+    DeviceView, DiffFileStat, DiffPayload, EntityKind, EntityRef, EntityView, ExecSegment,
+    FileLocation, HubInfo, HubStatus, Identity, ItemKind, ItemStatus, KbHitView, NodeView,
+    OutboxMeta, OutboxPage, OutboxStatus, OutboxView, PatrolStatus, PatrolView, Preflight,
+    PreflightCheck, ProgressView, ProjectConfigState, ProjectDirView, ProjectEventCategory,
+    ProjectEventView, ProjectStatusPage, ProjectView, ReviewStatus, ReviewVerdict, ReviewView,
+    ReviewsPage, RolesView, RunView, SeatPhase, SeatTarget, SeatView, SeatWait, SourceRead,
+    SourceView, TargetView, TaskStatus, TaskView, TasksPage, ThreadKind, ThreadStatus, ThreadView,
+    ThreadsPage, TimelineItem, ToolCallView, WaitingKind, WaitingView, WorkdirView,
 };
 use ut_protocol::api::{
     ApiError, Bootstrap, ClientFrame, Command, Decision, ErrorCode, HubFrame, ItemsPage, Query,
@@ -100,6 +100,12 @@ pub struct FakeHub {
     pub nodes: BTreeMap<DeviceId, NodeView>,
     pub roles: RolesView,
     pub components: Vec<ComponentStatus>,
+    /// Project timelines and unassigned events (`project_id == None`), Direction A v8 folio.
+    pub project_events: Vec<ProjectEventView>,
+    /// Latest `今日` briefing (`None` = not generated yet).
+    pub briefing: Option<BriefingView>,
+    /// Read-only knowledge-base corpus answering `Query::KbSearch`.
+    pub kb_docs: Vec<KbHitView>,
     /// Valid one-time invite secrets (`secret -> role`).
     pub active_invites: HashMap<String, DeviceRole>,
     /// Revoked device ids rejected during auth.
@@ -1276,6 +1282,11 @@ impl FakeHub {
         let mut device_public_keys = HashMap::new();
         device_public_keys.insert(desktop_dev, demo_pub);
 
+        let project_events =
+            crate::fake_hub_folio::demo_project_events(base_ts, &proj_harbor, &proj_handbook);
+        let briefing = Some(crate::fake_hub_folio::demo_briefing(base_ts));
+        let kb_docs = crate::fake_hub_folio::demo_kb_docs();
+
         let mut hub = Self {
             hub_id,
             hub_static_pub: DEMO_HUB_STATIC_PUB,
@@ -1298,6 +1309,9 @@ impl FakeHub {
             nodes,
             roles,
             components,
+            project_events,
+            briefing,
+            kb_docs,
             active_invites,
             revoked_devices: Vec::new(),
             device_public_keys,
@@ -1902,36 +1916,48 @@ impl FakeHub {
                     result: QueryResult::ReviewGet(r),
                 },
             ),
-            Query::ProjectEvents {
-                project: _,
-                limit: _,
-            } => Reply::Ok {
-                result: QueryResult::ProjectEvents(Vec::new()),
-            },
+            Query::ProjectEvents { project, limit } => {
+                if let Some(pid) = &project
+                    && !self.projects.contains_key(pid)
+                {
+                    return not_found("找不到该项目");
+                }
+                let mut events: Vec<ProjectEventView> = self
+                    .project_events
+                    .iter()
+                    .filter(|e| e.project_id == project)
+                    .cloned()
+                    .collect();
+                // Same order as the hub: newest first.
+                events.sort_by(|a, b| {
+                    b.occurred_at
+                        .cmp(&a.occurred_at)
+                        .then_with(|| b.id.cmp(&a.id))
+                });
+                events.truncate(limit.map_or(100, |l| l as usize));
+                Reply::Ok {
+                    result: QueryResult::ProjectEvents(events),
+                }
+            }
             Query::TodayBriefing => Reply::Ok {
-                result: QueryResult::TodayBriefing(None),
+                result: QueryResult::TodayBriefing(self.briefing.clone()),
             },
             Query::KbOverview => Reply::Ok {
-                result: QueryResult::KbOverview(ut_protocol::api::views::KbOverviewView {
-                    engine: "offline".to_owned(),
-                    freshness: "offline".to_owned(),
-                    last_updated_at: None,
-                    entities: 0,
-                    documents: 0,
-                    chunks: 0,
-                    events: 0,
-                    claims: 0,
-                    capture_pending: 0,
-                    source: "offline".to_owned(),
-                }),
+                result: QueryResult::KbOverview(crate::fake_hub_folio::demo_kb_overview(
+                    self.kb_docs.len(),
+                )),
             },
-            Query::KbSearch { .. } => Reply::Ok {
-                result: QueryResult::KbSearch(ut_protocol::api::views::KbSearchReply {
-                    hits: Vec::new(),
-                    source: "offline".to_owned(),
-                    freshness: "offline".to_owned(),
-                    last_updated_at: None,
-                }),
+            Query::KbSearch {
+                query,
+                domain,
+                limit,
+            } => Reply::Ok {
+                result: QueryResult::KbSearch(crate::fake_hub_folio::search_kb_docs(
+                    &self.kb_docs,
+                    &query,
+                    domain.as_deref(),
+                    limit,
+                )),
             },
         }
     }
@@ -2851,19 +2877,89 @@ impl FakeHub {
                 }));
                 Ok((WriteResult::Done, None))
             }
-            Command::ProjectNoteAdd { project, .. } => {
+            Command::ProjectNoteAdd {
+                project,
+                text,
+                category,
+            } => {
+                let text = text.trim().to_owned();
+                if text.is_empty() {
+                    return Err(api_err(ErrorCode::BadRequest, "备注不能为空"));
+                }
                 if !self.projects.contains_key(&project) {
                     return Err(api_err(ErrorCode::NotFound, "找不到该项目"));
                 }
-                Ok((WriteResult::Done, None))
-            }
-            Command::MiscEventAssign { project, .. } => {
-                if !self.projects.contains_key(&project) {
-                    return Err(api_err(ErrorCode::NotFound, "找不到该项目"));
+                let id = format!("ev_note_{}", self.alloc_id());
+                let occurred_at = self.tick();
+                let title: String = text.lines().next().unwrap_or("").chars().take(40).collect();
+                self.project_events.push(ProjectEventView {
+                    id,
+                    project_id: Some(project.clone()),
+                    category,
+                    title,
+                    summary: text,
+                    source: "手记".to_owned(),
+                    occurred_at,
+                    thread_id: None,
+                    outbox_id: None,
+                    quote: None,
+                });
+                if let Some(proj) = self.projects.get_mut(&project) {
+                    if proj.activity_7d.is_empty() {
+                        proj.activity_7d = vec![0; 7];
+                    }
+                    if let Some(today) = proj.activity_7d.last_mut() {
+                        *today = today.saturating_add(1);
+                    }
+                    let cloned = proj.clone();
+                    events.push(self.emit_durable(Change::Upsert {
+                        data: Box::new(EntityView::Project(cloned)),
+                    }));
                 }
                 Ok((WriteResult::Done, None))
             }
-            Command::BriefingRefresh => Ok((WriteResult::Done, None)),
+            Command::MiscEventAssign { event_id, project } => {
+                if !self.projects.contains_key(&project) {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该项目"));
+                }
+                let Some(ev) = self
+                    .project_events
+                    .iter_mut()
+                    .find(|e| e.id == event_id && e.project_id.is_none())
+                else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该未归项事件"));
+                };
+                ev.project_id = Some(project);
+                Ok((WriteResult::Done, None))
+            }
+            Command::BriefingRefresh => {
+                let now = self.tick();
+                let open_blockers = self
+                    .project_events
+                    .iter()
+                    .filter(|e| {
+                        e.project_id.is_some() && e.category == ProjectEventCategory::Blocker
+                    })
+                    .count();
+                let must_reply = self
+                    .outbox
+                    .values()
+                    .filter(|o| o.status == OutboxStatus::QueuedUnsent)
+                    .count() as u32;
+                let date_label = self
+                    .briefing
+                    .as_ref()
+                    .map(|b| b.date_label.clone())
+                    .unwrap_or_else(|| "今日".to_owned());
+                self.briefing = Some(crate::fake_hub_folio::refreshed_briefing(
+                    now,
+                    date_label,
+                    self.waiting.len(),
+                    open_blockers,
+                    must_reply,
+                ));
+                Ok((WriteResult::Done, None))
+            }
             Command::BlobPut {
                 sha256,
                 offset,
