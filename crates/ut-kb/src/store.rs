@@ -121,7 +121,7 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
         conn.execute_batch("PRAGMA foreign_keys = ON;
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS entities(id TEXT PRIMARY KEY, kind TEXT NOT NULL, domain TEXT NOT NULL, name TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', aliases_json TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL DEFAULT '');
-        CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, kind TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'repo_doc', domain TEXT NOT NULL, entity_id TEXT, mount_id TEXT NOT NULL DEFAULT '', uri TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', mtime INTEGER NOT NULL DEFAULT 0, sensitivity TEXT NOT NULL DEFAULT 'standard', doc_class TEXT NOT NULL DEFAULT 'research_ref', doc_class_confidence REAL NOT NULL DEFAULT 1.0, entity_confidence REAL NOT NULL DEFAULT 1.0, classification_source TEXT NOT NULL DEFAULT 'l2_rule', doc_family_id TEXT NOT NULL DEFAULT '', version_rank TEXT NOT NULL DEFAULT '{}', version_label TEXT NOT NULL DEFAULT '', lifecycle TEXT NOT NULL DEFAULT 'canonical', lifecycle_source TEXT NOT NULL DEFAULT 'auto', superseded_by TEXT, blob_key TEXT NOT NULL DEFAULT '', blob_sha256 TEXT NOT NULL DEFAULT '', vault_status TEXT NOT NULL DEFAULT 'none');
+        CREATE TABLE IF NOT EXISTS artifacts(id TEXT PRIMARY KEY, kind TEXT NOT NULL, category TEXT NOT NULL DEFAULT 'repo_doc', domain TEXT NOT NULL, entity_id TEXT, mount_id TEXT NOT NULL DEFAULT '', uri TEXT NOT NULL, title TEXT NOT NULL, summary TEXT NOT NULL DEFAULT '', mtime INTEGER NOT NULL DEFAULT 0, source_size INTEGER NOT NULL DEFAULT 0, content_sha256 TEXT NOT NULL DEFAULT '', sensitivity TEXT NOT NULL DEFAULT 'standard', doc_class TEXT NOT NULL DEFAULT 'research_ref', doc_class_confidence REAL NOT NULL DEFAULT 1.0, entity_confidence REAL NOT NULL DEFAULT 1.0, classification_source TEXT NOT NULL DEFAULT 'l2_rule', doc_family_id TEXT NOT NULL DEFAULT '', version_rank TEXT NOT NULL DEFAULT '{}', version_label TEXT NOT NULL DEFAULT '', lifecycle TEXT NOT NULL DEFAULT 'canonical', lifecycle_source TEXT NOT NULL DEFAULT 'auto', superseded_by TEXT, blob_key TEXT NOT NULL DEFAULT '', blob_sha256 TEXT NOT NULL DEFAULT '', vault_status TEXT NOT NULL DEFAULT 'none');
         CREATE INDEX IF NOT EXISTS idx_artifacts_domain ON artifacts(domain); CREATE INDEX IF NOT EXISTS idx_artifacts_family ON artifacts(doc_family_id);
         CREATE TABLE IF NOT EXISTS artifact_versions(id INTEGER PRIMARY KEY, artifact_id TEXT NOT NULL, version_no INTEGER NOT NULL, blob_key TEXT NOT NULL, blob_sha256 TEXT NOT NULL, mtime INTEGER NOT NULL DEFAULT 0, title TEXT NOT NULL DEFAULT '', pinned INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT '', UNIQUE(artifact_id, blob_sha256));
         CREATE TABLE IF NOT EXISTS chunks(id INTEGER PRIMARY KEY, artifact_id TEXT NOT NULL, domain TEXT NOT NULL, entity_id TEXT, ordinal INTEGER NOT NULL DEFAULT 0, heading TEXT NOT NULL DEFAULT '', raw_text TEXT NOT NULL, est_tokens INTEGER NOT NULL DEFAULT 0);
@@ -135,7 +135,23 @@ pub fn init_schema(conn: &Connection) -> Result<(), StoreError> {
         CREATE TABLE IF NOT EXISTS freshness(id TEXT PRIMARY KEY, last_source_seen_at TEXT, last_ingested_at TEXT, last_successful_sync_at TEXT, last_indexed_at TEXT, stale_reason TEXT, migration_epoch TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS source_cursors(source_ref TEXT PRIMARY KEY, cursor TEXT NOT NULL, observed_at TEXT NOT NULL DEFAULT '');
         INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version', '1');
-        ")?;
+        " )?;
+        for (column, definition) in [
+            ("source_size", "INTEGER NOT NULL DEFAULT 0"),
+            ("content_sha256", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            let present: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('artifacts') WHERE name=?)",
+                [column],
+                |row| row.get(0),
+            )?;
+            if !present {
+                conn.execute(
+                    &format!("ALTER TABLE artifacts ADD COLUMN {column} {definition}"),
+                    [],
+                )?;
+            }
+        }
         Ok(())
     })();
     match result {
