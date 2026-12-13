@@ -554,6 +554,8 @@ async fn threads_blobs_and_unhandled_commands() {
                 role: None,
                 agent: None,
                 workdir: None,
+                branch: None,
+                worktree: None,
             },
         )
         .await,
@@ -592,6 +594,8 @@ async fn threads_blobs_and_unhandled_commands() {
                 role: Some(RoleName::Triage),
                 agent: None,
                 workdir: None,
+                branch: None,
+                worktree: None,
             },
         )
         .await,
@@ -1891,4 +1895,54 @@ async fn diff_query_folds_recorded_tool_diffs_for_the_lane() {
         .await,
     );
     assert_eq!(e.code, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn thread_create_propagates_worktree_and_default_dir_branch() {
+    let h = hub().await;
+    let (mut c, _, _) = ready(&h).await;
+
+    let cfg = serde_json::json!({
+        "version": 1,
+        "name": "Demo Repo",
+        "dirs": [{ "path": "/tmp/demo-repo", "kind": "repo", "branch": "refactor/next" }]
+    })
+    .to_string()
+    .replace('\'', "''");
+    exec(
+        &h.api,
+        format!(
+            "INSERT INTO projects(id, slug, name, root_path, config_json, default_role, created_at, updated_at)
+             VALUES ('pj_wt_demo', 'wt-demo', 'Demo Repo', '/tmp/demo-repo', '{cfg}', 'main', 1, 1);"
+        ),
+    )
+    .await;
+
+    let ack = written(
+        c.write(
+            "wt-1",
+            Command::ThreadCreate {
+                project: Some(ProjectId("pj_wt_demo".into())),
+                title: Some("Parallel refactor".into()),
+                role: None,
+                agent: None,
+                workdir: None,
+                branch: None,
+                worktree: Some(true),
+            },
+        )
+        .await,
+    );
+    let WriteResult::ThreadCreated { lane } = ack.result else {
+        panic!("expected ThreadCreated");
+    };
+    let Reply::Ok {
+        result: QueryResult::ThreadGet(t),
+    } = c.query(Query::ThreadGet { lane }).await
+    else {
+        panic!("expected ThreadGet");
+    };
+    let wd = t.workdir.expect("workdir");
+    assert!(wd.worktree);
+    assert_eq!(wd.branch.as_deref(), Some("refactor/next"));
 }

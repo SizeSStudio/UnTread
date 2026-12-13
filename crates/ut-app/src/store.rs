@@ -333,6 +333,13 @@ impl AppStore {
         self.mutate(|app| app.set_dossier_composer_mode(mode));
     }
 
+    pub(crate) fn toggle_dossier_spawn_worktree(self) {
+        self.mutate(|app| {
+            let next = !app.dossier_spawn_worktree;
+            app.set_dossier_spawn_worktree(next);
+        });
+    }
+
     pub(crate) fn open_event_inspector(self, event: ProjectEventView) {
         self.mutate(|app| app.open_event_inspector(event));
     }

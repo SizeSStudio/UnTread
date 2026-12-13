@@ -66,6 +66,9 @@ pub struct ProjectFile {
     /// 项目分组（可选；用于桌面端高并发分组折叠）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+    /// 项目代号、合同号、交付物关键词等别名（可选；用于飞书分拣自动归属项目）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
     /// 项目包含的目录，相对这份文件；空 = 只有文件所在目录。
     #[serde(default)]
     pub dirs: Vec<DirSpec>,
@@ -96,6 +99,9 @@ pub struct DirSpec {
     pub path: String,
     #[serde(default)]
     pub kind: DirKind,
+    /// 该代码目录的默认工作分支（可选；开 worktree 线程时默认从此分支切出）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// 外部源。巡检读它们，事实留在源里，UT 不手工维护待办。

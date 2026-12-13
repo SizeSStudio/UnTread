@@ -304,14 +304,16 @@ fn apply(
             role,
             agent,
             workdir,
+            branch,
+            worktree,
         } => {
-            let proj: Option<(Option<String>, String, String)> = match project {
+            let proj: Option<(Option<String>, String, String, Option<String>)> = match project {
                 Some(p) => Some(
                     tx.prepare_cached(
-                        "SELECT node_id, root_path, default_role FROM projects
+                        "SELECT node_id, root_path, default_role, config_json FROM projects
                          WHERE id = ?1 AND archived_at IS NULL",
                     )?
-                    .query_row([&p.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .query_row([&p.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                     .optional()?
                     .ok_or_else(|| err(ErrorCode::NotFound, "no such project"))?,
                 ),
@@ -327,6 +329,17 @@ fn apply(
             let path = workdir
                 .clone()
                 .or_else(|| proj.as_ref().map(|p| p.1.clone()));
+            let default_branch = proj.as_ref().and_then(|p| {
+                p.3.as_deref()
+                    .and_then(|raw| serde_json::from_str::<ut_protocol::api::project::ProjectFile>(raw).ok())
+                    .and_then(|cfg| cfg.dirs.into_iter().find_map(|d| d.branch))
+            });
+            let resolved_branch = branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or(default_branch);
             let mut spec = LaneSpec::new(
                 ids::new_thread_lane(),
                 ThreadKind::General,
@@ -345,8 +358,8 @@ fn apply(
                     .and_then(|p| p.0.clone())
                     .map(ut_protocol::api::types::DeviceId),
                 path,
-                branch: None,
-                worktree: false,
+                branch: resolved_branch,
+                worktree: worktree.unwrap_or(false),
             });
             spec.created_by_device = Some(ctx.device.clone());
             ensure_lane(tx, &spec)?;

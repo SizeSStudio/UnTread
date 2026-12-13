@@ -15,11 +15,14 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use serde_json::{Value, json};
 use ut_protocol::api::types::{LaneId, OriginKind, ProjectId, RunId};
-use ut_protocol::api::views::{EntityKind, EntityRef, ProgressView, WaitingKind, WaitingView};
+use ut_protocol::api::views::{
+    EntityKind, EntityRef, ProgressView, ProjectEventCategory, ProjectEventView, WaitingKind,
+    WaitingView,
+};
 
 use super::policy::ToolAccess;
 use super::token::{VerifiedRun, ensure_run_live};
-use crate::store::{Store, StoreError, fts, now_ms};
+use crate::store::{ChangeOp, Store, StoreError, fts, ids, now_ms};
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -655,4 +658,108 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         let cut: String = s.chars().take(max_chars).collect();
         format!("{cut}…")
     }
+}
+
+/// Appends a structured project timeline event (`decision`, `blocker`, `progress`, `note`, ...)
+/// to `project_events` for the explicit `project_id` or the current lane's bound project.
+pub(crate) async fn exec_project_event_add(
+    store: &Store,
+    run: &VerifiedRun,
+    args: ut_protocol::mcp::ProjectEventAddArgs,
+) -> Result<Value, String> {
+    let title = args.title.trim().to_owned();
+    if title.is_empty() {
+        return Err("project_event_add requires a non-empty title".to_owned());
+    }
+    let title: String = title.chars().take(240).collect();
+    let summary: String = args
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&title)
+        .chars()
+        .take(20_000)
+        .collect();
+    let quote: Option<String> = args
+        .quote
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(4_000).collect());
+    let category = args.category.unwrap_or(ProjectEventCategory::Note);
+    let category_wire = serde_json::to_value(category)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "note".to_owned());
+    let requested_project = args.project_id.map(|p| p.0);
+    let lane = run.lane.0.clone();
+    let run_live = run.clone();
+
+    let view = store
+        .write(move |tx| {
+            ensure_run_live(tx, &run_live)
+                .map_err(|e| ProgressError::Refused(format!("run no longer live: {e}")))?;
+
+            let pid = match requested_project {
+                Some(p) if !p.trim().is_empty() => p.trim().to_owned(),
+                _ => tx
+                    .prepare_cached("SELECT project_id FROM lanes WHERE id = ?1")?
+                    .query_row([&lane], |r| r.get::<_, Option<String>>(0))
+                    .optional()?
+                    .flatten()
+                    .ok_or_else(|| {
+                        ProgressError::Refused(
+                            "project_event_add requires project_id when the current lane is not bound to a project"
+                                .to_owned(),
+                        )
+                    })?,
+            };
+
+            let exists: bool = tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NULL)",
+                )?
+                .query_row([&pid], |r| r.get(0))?;
+            if !exists {
+                return Err(ProgressError::Refused(format!(
+                    "project `{pid}` does not exist or is archived"
+                )));
+            }
+
+            let id = ids::new_id("pe");
+            let now = tx.now();
+            tx.prepare_cached(
+                "INSERT INTO project_events(id, project_id, category, title, summary, source, thread_id, quote, occurred_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'agent', ?6, ?7, ?8, ?8)",
+            )?
+            .execute(params![
+                &id,
+                &pid,
+                &category_wire,
+                &title,
+                &summary,
+                &lane,
+                quote.as_deref(),
+                now,
+            ])?;
+            tx.emit(EntityKind::Project, &pid, ChangeOp::Upsert)?;
+
+            Ok::<_, ProgressError>(ProjectEventView {
+                id,
+                project_id: Some(ProjectId(pid)),
+                category,
+                title,
+                summary,
+                source: "agent".to_owned(),
+                occurred_at: now,
+                thread_id: Some(LaneId(lane)),
+                outbox_id: None,
+                quote,
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+
+    serde_json::to_value(view).map_err(|e| e.to_string())
 }

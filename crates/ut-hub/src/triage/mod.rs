@@ -50,13 +50,15 @@ use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tracing::{info, warn};
+use ut_protocol::api::project::{ProjectFile, SourceSpec};
 use ut_protocol::api::types::RoleName;
+use ut_protocol::api::views::EntityKind;
 
 use crate::config::roles::{ResolvedRole, RolesHandle};
 use crate::feishu::internal_id::replace_internal_ids;
 use crate::feishu::message::MENTION_ALL;
 use crate::feishu::openapi::BoxFut;
-use crate::store::{Store, StoreError, WriteTx};
+use crate::store::{ChangeOp, Store, StoreError, WriteTx};
 
 #[cfg(test)]
 mod tests;
@@ -1549,11 +1551,20 @@ fn write_results(
         } else {
             None
         };
+        let project_id = resolve_event_project(
+            tx,
+            &first.msg.chat_ref,
+            &first.chat,
+            &e.summary,
+            &e.msgs,
+            batch,
+            now,
+        )?;
         let n = tx
             .prepare_cached(
                 "INSERT INTO events(source, ref, chat_ref, actor_ref, kind, level, summary, domain, state, done_at,
-                                    done_by, msg_ids_json, reviewed_ref, created_at)
-                 VALUES ('feishu', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                    done_by, msg_ids_json, reviewed_ref, project_id, created_at)
+                 VALUES ('feishu', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(source, ref) DO NOTHING",
             )?
             .execute(params![
@@ -1569,12 +1580,16 @@ fn write_results(
                 answered.then_some("owner@feishu"),
                 serde_json::to_string(&rows).map_err(StoreError::from)?,
                 reviewed_ref,
+                project_id.as_deref(),
                 now,
             ])?;
         if n == 0 {
             continue;
         }
         let event_id = tx.last_insert_rowid();
+        if let Some(pid) = project_id.as_deref() {
+            tx.emit(EntityKind::Project, pid, ChangeOp::Upsert)?;
+        }
         if *answered {
             done += 1;
         } else {
@@ -1599,6 +1614,107 @@ fn write_results(
         }
     }
     Ok((open, done, skipped))
+}
+
+/// Deterministic three-tier project attribution for triaged Feishu events:
+/// 1. Exact `project_bindings(kind = 'chat', ref = chat_ref)` lookup for an active project.
+/// 2. Exact chat display name match against an active project's declared `feishu_chat` sources
+///    (and caches the resolved `(project_id, 'chat', display, chat_ref)` binding on hit).
+/// 3. Unique case-insensitive alias match (project codes / contract IDs / deliverable prefixes)
+///    in the event summary + cited messages; stays `None` on 0 or ambiguous multi-project hits.
+fn resolve_event_project(
+    tx: &WriteTx<'_>,
+    chat_ref: &str,
+    chat_display: &str,
+    summary: &str,
+    msg_indices: &[usize],
+    batch: &[BatchMessage],
+    now: i64,
+) -> Result<Option<String>, TriageError> {
+    let bound: Option<String> = tx
+        .prepare_cached(
+            "SELECT pb.project_id
+             FROM project_bindings pb
+             JOIN projects p ON p.id = pb.project_id
+             WHERE pb.kind = 'chat' AND pb.ref = ?1 AND p.archived_at IS NULL
+             ORDER BY pb.resolved_at DESC, pb.project_id ASC
+             LIMIT 1",
+        )?
+        .query_row([chat_ref], |r| r.get(0))
+        .optional()?;
+    if bound.is_some() {
+        return Ok(bound);
+    }
+
+    let mut stmt = tx.prepare_cached(
+        "SELECT id, config_json FROM projects
+         WHERE archived_at IS NULL AND config_json IS NOT NULL
+         ORDER BY id ASC",
+    )?;
+    let mut projects: Vec<(String, ProjectFile)> = Vec::new();
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, raw) = row?;
+        match serde_json::from_str::<ProjectFile>(&raw) {
+            Ok(f) => projects.push((id, f)),
+            Err(err) => warn!(project_id = %id, %err, "triage: skipping unreadable project config_json"),
+        }
+    }
+    drop(stmt);
+
+    let chat_name = chat_display.trim();
+    if !chat_name.is_empty() {
+        let mut source_hits: Vec<&str> = Vec::new();
+        for (pid, cfg) in &projects {
+            let matched = cfg.sources.iter().any(|s| match s {
+                SourceSpec::FeishuChat { chat, .. } => chat.trim() == chat_name,
+                _ => false,
+            });
+            if matched {
+                source_hits.push(pid.as_str());
+            }
+        }
+        if source_hits.len() == 1 {
+            let pid = source_hits[0].to_owned();
+            // Cache the binding so future triage passes hit tier-1 directly.
+            tx.prepare_cached(
+                "INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+                 VALUES (?1, 'chat', ?2, ?3, ?4)
+                 ON CONFLICT(project_id, kind, display) DO UPDATE
+                 SET ref = excluded.ref, resolved_at = excluded.resolved_at",
+            )?
+            .execute(params![&pid, chat_name, chat_ref, now])?;
+            return Ok(Some(pid));
+        }
+    }
+
+    let mut haystack = String::with_capacity(summary.len() + 256);
+    haystack.push_str(summary);
+    for &idx in msg_indices {
+        if let Some(m) = batch.get(idx) {
+            haystack.push('\n');
+            haystack.push_str(&m.text);
+        }
+    }
+    let haystack_lower = haystack.to_lowercase();
+    if haystack_lower.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let mut alias_hits: Vec<&str> = Vec::new();
+    for (pid, cfg) in &projects {
+        let matched = cfg.aliases.iter().any(|raw| {
+            let needle = raw.trim();
+            needle.chars().count() >= 2 && haystack_lower.contains(&needle.to_lowercase())
+        });
+        if matched {
+            alias_hits.push(pid.as_str());
+        }
+    }
+    if alias_hits.len() == 1 {
+        Ok(Some(alias_hits[0].to_owned()))
+    } else {
+        Ok(None)
+    }
 }
 
 /// What the owner reads: open events with their source, and which chats and people were read.

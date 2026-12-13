@@ -812,6 +812,8 @@ pub struct DesktopAppState {
     pub timeline_filter: ProjectTimelineFilter,
     /// Intent of the dossier's floating composer.
     pub dossier_composer_mode: DossierComposerMode,
+    /// When true, `SpawnThread` requests an isolated git worktree on the node.
+    pub dossier_spawn_worktree: bool,
     /// UTC offset used to bucket the timeline into calendar days. The hub sends instants only and
     /// the UI copy is zh-CN, so it defaults to UTC+8; a device setting can override it.
     pub timeline_utc_offset_minutes: i32,

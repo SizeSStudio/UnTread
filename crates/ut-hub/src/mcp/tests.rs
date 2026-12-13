@@ -1668,6 +1668,7 @@ async fn gitlab_host_enters_destination_hash_and_card_and_sources_match_channel(
         name: "Demo".into(),
         slug: None,
         group: None,
+        aliases: vec![],
         dirs: vec![],
         sources: vec![
             ut_protocol::api::project::SourceSpec::Github {
@@ -3063,6 +3064,7 @@ async fn gitlab_host_rejects_path_query_fragment_userinfo_whitespace_and_checks_
             name: "Demo".into(),
             slug: None,
             group: None,
+            aliases: vec![],
             dirs: vec![],
             sources: vec![ut_protocol::api::project::SourceSpec::Gitlab {
                 id: ut_protocol::api::types::SourceId("gl".into()),
@@ -3112,6 +3114,7 @@ async fn gitlab_host_rejects_path_query_fragment_userinfo_whitespace_and_checks_
             name: "Demo".into(),
             slug: None,
             group: None,
+            aliases: vec![],
             dirs: vec![],
             sources: vec![ut_protocol::api::project::SourceSpec::Gitlab {
                 id: ut_protocol::api::types::SourceId("gl".into()),
@@ -3160,6 +3163,7 @@ async fn gitlab_host_rejects_path_query_fragment_userinfo_whitespace_and_checks_
             name: "Demo".into(),
             slug: None,
             group: None,
+            aliases: vec![],
             dirs: vec![],
             sources: vec![ut_protocol::api::project::SourceSpec::Github {
                 id: ut_protocol::api::types::SourceId(sid.into()),
@@ -3324,4 +3328,72 @@ async fn warm_token_lists_only_while_its_session_is_current_and_calls_nothing() 
     )
     .await;
     assert!(!fx.call(&warm, "tools/list", json!({})).await.ok);
+}
+
+#[tokio::test]
+async fn project_event_add_records_decisions_for_owner_and_denies_other() {
+    let fx = TestFixture::new();
+    fx.sql(
+        "INSERT INTO projects(id, slug, name, root_path, default_role, created_at, updated_at)
+         VALUES ('pj_orbit', 'orbit', 'Orbit Demo', '/tmp/orbit', 'main', 1, 1)",
+        vec![],
+    )
+    .await;
+
+    // Owner on a project-bound workbench thread omits project_id -> defaults to the lane's project.
+    let tok_proj = fx
+        .issue("r_pe_owner", OriginKind::Owner, Venue::Workbench, None)
+        .await;
+    fx.sql(
+        "UPDATE lanes SET project_id = 'pj_orbit' WHERE id = (SELECT lane FROM runs WHERE id = 'r_pe_owner')",
+        vec![],
+    )
+    .await;
+    let res = fx
+        .call(
+            &tok_proj,
+            "project_event_add",
+            json!({
+                "category": "decision",
+                "title": "锁定接口冻结日期",
+                "summary": "全员对齐周五冻结 v1 接口字段",
+                "quote": "周五前不改契约"
+            }),
+        )
+        .await;
+    assert!(res.ok, "{res:?}");
+    assert_eq!(res.result["project_id"], "pj_orbit");
+    assert_eq!(res.result["category"], "decision");
+    assert_eq!(res.result["source"], "agent");
+
+    // External user is strictly denied.
+    let tok_other = fx
+        .issue("r_pe_other", OriginKind::Other, Venue::Group, None)
+        .await;
+    let denied = fx
+        .call(
+            &tok_other,
+            "project_event_add",
+            json!({
+                "project_id": "pj_orbit",
+                "category": "note",
+                "title": "unauthorized"
+            }),
+        )
+        .await;
+    assert!(!denied.ok, "other origin must not write project_events: {denied:?}");
+
+    let cnt: i64 = fx
+        .store
+        .read(|c| {
+            c.query_row(
+                "SELECT count(*) FROM project_events WHERE project_id = 'pj_orbit'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+        .await
+        .unwrap();
+    assert_eq!(cnt, 1);
 }

@@ -2670,3 +2670,122 @@ async fn m1_p2p_answer_after_polite_ack_triggers_review_and_settles() {
     assert_eq!(rep4.events_done, 1);
     assert_eq!(r.states(), ["done"]);
 }
+
+#[tokio::test]
+async fn triage_auto_attributes_project_via_binding_source_and_unique_alias() {
+    let r = rig().await;
+    // Seed two active fictional projects:
+    // - pj_alpha declares a Feishu chat source by display name + unique contract code `PRJ-9001`
+    // - pj_beta declares alias `BETA-CORE` + shared ambiguous alias `SHARED-CODE`
+    let alpha_cfg = serde_json::json!({
+        "version": 1,
+        "name": "Alpha Terminal",
+        "aliases": ["PRJ-9001", "SHARED-CODE"],
+        "sources": [{ "kind": "feishu_chat", "id": "chat-alpha", "chat": "Sprint Alpha" }]
+    })
+    .to_string();
+    let beta_cfg = serde_json::json!({
+        "version": 1,
+        "name": "Beta Hub",
+        "aliases": ["BETA-CORE", "SHARED-CODE"]
+    })
+    .to_string();
+    r.store
+        .write(move |tx| {
+            tx.execute(
+                "INSERT INTO projects(id, slug, name, root_path, config_json, default_role, created_at, updated_at)
+                 VALUES ('pj_alpha', 'alpha', 'Alpha Terminal', '/tmp/alpha', ?1, 'main', 1, 1),
+                        ('pj_beta',  'beta',  'Beta Hub',       '/tmp/beta',  ?2, 'main', 1, 1)",
+                rusqlite::params![alpha_cfg, beta_cfg],
+            )?;
+            tx.execute(
+                "INSERT INTO names(kind, ref, display, updated_at)
+                 VALUES ('chat', 'oc_fake_alpha_chat', 'Sprint Alpha', 1),
+                        ('chat', 'oc_fake_misc_chat',  'General Delivery', 1),
+                        ('chat', 'oc_fake_bound_chat', 'Bound Room', 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO project_bindings(project_id, kind, display, ref, resolved_at)
+                 VALUES ('pj_beta', 'chat', 'Bound Room', 'oc_fake_bound_chat', 1)",
+                [],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    // 1. Bound chat -> pj_beta directly via project_bindings.
+    r.say("om_fake_attr_1", "oc_fake_bound_chat", ALEX, T0, "请确认发版窗口")
+        .await;
+    // 2. Source display name match -> pj_alpha + caches project_bindings.
+    r.say("om_fake_attr_2", "oc_fake_alpha_chat", ALEX, T0 + 1_000, "本周评审稿已就绪")
+        .await;
+    // 3. Unbound chat with unique alias `PRJ-9001` -> pj_alpha.
+    r.say(
+        "om_fake_attr_3",
+        "oc_fake_misc_chat",
+        ALEX,
+        T0 + 2_000,
+        "PRJ-9001 的接口文档有两处待修改",
+    )
+    .await;
+    // 4. Unbound chat with ambiguous alias `SHARED-CODE` -> stays NULL (never guesses).
+    r.say(
+        "om_fake_attr_4",
+        "oc_fake_misc_chat",
+        ALEX,
+        T0 + 3_000,
+        "SHARED-CODE 的排期请核对",
+    )
+    .await;
+
+    let agent = Scripted::new(|p| {
+        let mut events = Vec::new();
+        for (idx, line) in msg_lines(p).enumerate() {
+            if line.contains("发版窗口") {
+                events.push(json!({ "msgs": [idx], "kind": "ask", "level": "reply", "summary": "确认发版窗口" }));
+            } else if line.contains("评审稿") {
+                events.push(json!({ "msgs": [idx], "kind": "progress", "level": "watch", "summary": "评审稿已就绪" }));
+            } else if line.contains("PRJ-9001") {
+                events.push(json!({ "msgs": [idx], "kind": "ask", "level": "reply", "summary": "PRJ-9001 接口文档待修改" }));
+            } else if line.contains("SHARED-CODE") {
+                events.push(json!({ "msgs": [idx], "kind": "ask", "level": "reply", "summary": "SHARED-CODE 排期核对" }));
+            }
+        }
+        json!({ "events": events }).to_string()
+    });
+    let rep = r.triage(agent).run_once().await.unwrap();
+    assert_eq!(rep.events_open, 4);
+
+    let (rows, cached_binding) = r
+        .store
+        .read(|c| {
+            let mut stmt =
+                c.prepare("SELECT ref, project_id FROM events ORDER BY ref ASC")?;
+            let rows: Vec<(String, Option<String>)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<_, _>>()?;
+            let cached: Option<String> = c
+                .query_row(
+                    "SELECT project_id FROM project_bindings WHERE kind = 'chat' AND ref = 'oc_fake_alpha_chat'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            Ok::<_, StoreError>((rows, cached))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        rows,
+        vec![
+            ("om_fake_attr_1".to_owned(), Some("pj_beta".to_owned())),
+            ("om_fake_attr_2".to_owned(), Some("pj_alpha".to_owned())),
+            ("om_fake_attr_3".to_owned(), Some("pj_alpha".to_owned())),
+            ("om_fake_attr_4".to_owned(), None),
+        ]
+    );
+    assert_eq!(cached_binding.as_deref(), Some("pj_alpha"));
+}

@@ -297,6 +297,12 @@ pub enum Command {
         /// 工作目录；空 = 项目第一个目录。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workdir: Option<String>,
+        /// 目标基准分支；空 = 取项目目录默认分支或当前 HEAD。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        /// 是否为该线程在节点侧创建独立 git worktree（默认 false）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worktree: Option<bool>,
     },
     /// 发消息。run 进行中按能力插话，插不进排到下一轮。
     /// 席位 `blocked` 时发往席位 lane 回 `unavailable`（主对话可读不可写）；`vacant` / `draining` 照收排队。

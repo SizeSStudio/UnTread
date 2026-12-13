@@ -58,9 +58,17 @@ pub fn validate_project(f: &ProjectFile) -> Result<Option<PatrolCadence>, Config
     {
         issues.push(format!("slug `{slug}`: use 1–64 of a-z, 0-9, `-`"));
     }
+    for a in &f.aliases {
+        check_display(&mut issues, "aliases", a);
+    }
     for d in &f.dirs {
         if d.path.trim().is_empty() {
             issues.push("dirs: empty path".into());
+        }
+        if let Some(br) = &d.branch
+            && (br.trim().is_empty() || br.chars().any(char::is_control))
+        {
+            issues.push(format!("dirs `{}`: invalid branch", d.path));
         }
     }
 

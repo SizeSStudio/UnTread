@@ -1335,6 +1335,8 @@ async fn self_profile_only_reaches_full_origins_through_the_node_bridge() {
                 role: None,
                 agent: None,
                 workdir: None,
+                branch: None,
+                worktree: None,
             })
             .expect("thread create");
         let mut lane = None;
@@ -1918,6 +1920,8 @@ async fn project_add_group_set_and_outbox_preflight_over_live_noise() {
                 role: None,
                 agent: None,
                 workdir: None,
+                branch: None,
+                worktree: None,
             })
             .expect("thread create");
         let mut lane = None;

@@ -2070,6 +2070,8 @@ impl FakeHub {
                 role,
                 agent,
                 workdir,
+                branch,
+                worktree,
             } => {
                 let lane = LaneId(format!("th_{}", self.alloc_id()));
                 let ts = self.tick();
@@ -2100,8 +2102,8 @@ impl FakeHub {
                     workdir: resolved_dir.map(|path| WorkdirView {
                         node: self.seat.holder.clone(),
                         path,
-                        branch: Some("main".to_owned()),
-                        worktree: true,
+                        branch: branch.or_else(|| Some("main".to_owned())),
+                        worktree: worktree.unwrap_or(true),
                     }),
                     current_run: None,
                     queued_inputs: 0,
@@ -3630,6 +3632,8 @@ mod tests {
             role: None,
             agent: None,
             workdir: None,
+            branch: None,
+            worktree: None,
         };
         let r1 = hub.handle_frame(ClientFrame::Write {
             id: 1,

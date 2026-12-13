@@ -311,6 +311,13 @@
     "DirSpec": {
       "additionalProperties": false,
       "properties": {
+        "branch": {
+          "description": "该代码目录的默认工作分支（可选；开 worktree 线程时默认从此分支切出）。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "kind": {
           "$ref": "#/$defs/DirKind",
           "default": "repo"
@@ -672,6 +679,13 @@
       "default": [],
       "items": {
         "$ref": "#/$defs/ActionSpec"
+      },
+      "type": "array"
+    },
+    "aliases": {
+      "description": "项目代号、合同号、交付物关键词等别名（可选；用于飞书分拣自动归属项目）。",
+      "items": {
+        "type": "string"
       },
       "type": "array"
     },

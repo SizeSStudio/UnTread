@@ -544,6 +544,10 @@ impl DesktopAppState {
         self.dossier_composer_mode = mode;
     }
 
+    pub fn set_dossier_spawn_worktree(&mut self, enabled: bool) {
+        self.dossier_spawn_worktree = enabled;
+    }
+
     /// Opens a timeline / unassigned event as a read-only evidence card in the `活页`.
     pub fn open_event_inspector(&mut self, event: ProjectEventView) {
         self.inspector = Some(InspectorState::Event(event));

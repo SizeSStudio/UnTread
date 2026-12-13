@@ -1211,6 +1211,32 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
             },
         ))
         .child(when(
+            move || {
+                mode.get() == DossierComposerMode::SpawnThread
+                    && store.read(|app| {
+                        app.active_project()
+                            .is_some_and(|p| !p.dirs.is_empty())
+                    })
+            },
+            move || {
+                let wt_on = computed(move || store.read(|app| app.dossier_spawn_worktree));
+                view()
+                    .flex_row()
+                    .items_center()
+                    .pl_1p5()
+                    .ml_0p5()
+                    .border_l_1()
+                    .border_color(ui::border_color)
+                    .child(quiet_button(
+                        "dossier-worktree-toggle",
+                        "独立 worktree",
+                        move || wt_on.get(),
+                        move || store.read(|app| app.is_unpaired()),
+                        move || store.toggle_dossier_spawn_worktree(),
+                    ))
+            },
+        ))
+        .child(when(
             move || matches!(mode.get(), DossierComposerMode::RecordNote { .. }),
             move || {
                 view()

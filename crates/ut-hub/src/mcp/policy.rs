@@ -159,8 +159,8 @@ pub fn evaluate_tool(origin: OriginKind, scope: SelfScope, tool: ToolId) -> Tool
             }
         },
 
-        // Own-lane progress writes and the role table carry no owner data.
-        ToolId::ProgressUpdate | ToolId::RolesList => match origin {
+        // Own-lane progress writes, project timeline writes, and the role table carry no owner self/ data.
+        ToolId::ProgressUpdate | ToolId::ProjectEventAdd | ToolId::RolesList => match origin {
             Owner | Job | System => ToolAccess::Full,
             Other => ToolAccess::Deny("this tool is not available in other users' sessions"),
         },

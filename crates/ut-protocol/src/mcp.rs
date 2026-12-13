@@ -13,7 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::api::types::{OutboundId, ProjectId, TsMs};
-use crate::api::views::{ChannelKind, Identity, OutboxMeta};
+use crate::api::views::{ChannelKind, Identity, OutboxMeta, ProjectEventCategory};
 use crate::node::ManagedRules;
 
 /// `McpCall.tool` 取这个值时，主回 [`ToolsListResult`]，不执行任何工具。
@@ -39,11 +39,12 @@ pub enum McpTool {
     MessagesSearch,
     WaitingList,
     RolesList,
+    ProjectEventAdd,
 }
 
 impl McpTool {
     /// 固定的列出顺序。
-    pub const ALL: [McpTool; 17] = [
+    pub const ALL: [McpTool; 18] = [
         Self::Whoami,
         Self::Send,
         Self::SelfProfile,
@@ -61,6 +62,7 @@ impl McpTool {
         Self::MessagesSearch,
         Self::WaitingList,
         Self::RolesList,
+        Self::ProjectEventAdd,
     ];
 
     /// `tools/list` 里公布的名字：不带前缀。服务器本身叫 `untread`，客户端按服务器名加命名空间
@@ -86,6 +88,7 @@ impl McpTool {
             Self::MessagesSearch => "messages_search",
             Self::WaitingList => "waiting_list",
             Self::RolesList => "roles_list",
+            Self::ProjectEventAdd => "project_event_add",
         }
     }
 
@@ -111,6 +114,7 @@ impl McpTool {
             "messages_search" => Some(Self::MessagesSearch),
             "waiting_list" => Some(Self::WaitingList),
             "roles_list" => Some(Self::RolesList),
+            "project_event_add" => Some(Self::ProjectEventAdd),
             _ => None,
         }
     }
@@ -131,6 +135,7 @@ impl McpTool {
                 | Self::MemoryWrite
                 | Self::RulesWrite
                 | Self::ProgressUpdate
+                | Self::ProjectEventAdd
         )
     }
 
@@ -181,6 +186,9 @@ impl McpTool {
                 "List items currently waiting on the owner (outside owner DM/client only this lane and work items)."
             }
             Self::RolesList => "Inspect the hub's resolved role -> agent table.",
+            Self::ProjectEventAdd => {
+                "Record a structured project timeline event (decision, blocker, progress, or note) in ut.db; defaults to the current lane's bound project."
+            }
         }
     }
 
@@ -202,6 +210,7 @@ impl McpTool {
             Self::EventsQuery => schema_of::<EventsQueryArgs>(),
             Self::MessagesSearch => schema_of::<MessagesSearchArgs>(),
             Self::WaitingList => schema_of::<WaitingListArgs>(),
+            Self::ProjectEventAdd => schema_of::<ProjectEventAddArgs>(),
         }
     }
 
@@ -352,6 +361,25 @@ pub struct MessagesSearchArgs {
 pub struct WaitingListArgs {
     #[serde(default)]
     pub limit: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectEventAddArgs {
+    /// Target project id. When omitted, uses the project bound to the current lane.
+    #[serde(default)]
+    pub project_id: Option<ProjectId>,
+    /// Event category (`decision`, `blocker`, `progress`, `note`, `patrol`, `external`, `outbox`, `other`). Defaults to `note`.
+    #[serde(default)]
+    pub category: Option<ProjectEventCategory>,
+    /// Short one-line headline shown in the project timeline and chips.
+    pub title: String,
+    /// Optional fuller detail; defaults to `title`.
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Optional verbatim evidence quote or source reference.
+    #[serde(default)]
+    pub quote: Option<String>,
 }
 
 // ---------------------------------------------------------------- §4.3 托管段

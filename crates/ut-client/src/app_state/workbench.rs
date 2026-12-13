@@ -118,6 +118,7 @@ impl DesktopAppState {
             kb_search_error: None,
             timeline_filter: ProjectTimelineFilter::All,
             dossier_composer_mode: DossierComposerMode::SpawnThread,
+            dossier_spawn_worktree: false,
             timeline_utc_offset_minutes: DEFAULT_TIMELINE_UTC_OFFSET_MINUTES,
             command_palette_open: false,
             command_palette_query: String::new(),
@@ -2045,6 +2046,7 @@ impl DesktopAppState {
         self.kb_overview = None;
         self.timeline_filter = ProjectTimelineFilter::All;
         self.dossier_composer_mode = DossierComposerMode::SpawnThread;
+        self.dossier_spawn_worktree = false;
         self.toast = None;
         self.composer = ComposerState::default();
         self.selected_waiting_id = None;
@@ -2079,6 +2081,8 @@ impl DesktopAppState {
             role: None,
             agent: None,
             workdir: None,
+            branch: None,
+            worktree: self.dossier_spawn_worktree.then_some(true),
         }) {
             self.pending_actions
                 .insert(op_id, PendingWriteAction::OpenCreatedThread);

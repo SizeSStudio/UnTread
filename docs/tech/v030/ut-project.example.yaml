@@ -3,9 +3,11 @@
 version: 1
 name: 港口排班助手
 slug: harbor-roster
+aliases: [PRJ-9001, ROSTER-V2]
 
 dirs:
   - path: .
+    branch: main
   - path: ../harbor-roster-docs
     kind: docs
 
