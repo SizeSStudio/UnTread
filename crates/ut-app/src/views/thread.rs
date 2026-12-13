@@ -755,8 +755,9 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
         ))
 }
 
-/// Complete project thread workspace: parallel thread strip, quiet toolbar (routing Diff & Progress
-/// into the unified right-hand `活页`), inline pending strip, and centered conversation stream.
+/// Project thread workspace under the `<项目> / <线程>` breadcrumb (which carries the title):
+/// parallel thread strip, quiet toolbar (routing Diff & Progress into the unified right-hand
+/// `活页`), inline pending strip, and centered conversation stream.
 pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
     let diff_open = computed(move || {
         store.read(|app| {
@@ -801,20 +802,6 @@ pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(
-                            text(move || {
-                                store.read(|app| {
-                                    app.active_thread()
-                                        .and_then(|t| t.title.clone())
-                                        .map(SharedString::from)
-                                        .unwrap_or_else(|| SharedString::from("未选择线程"))
-                                })
-                            })
-                            .test_id("active-thread-title")
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(ui::fg),
-                        )
                         .child(pill_badge(
                             move || {
                                 store.read(|app| {

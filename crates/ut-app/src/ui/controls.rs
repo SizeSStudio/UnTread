@@ -443,6 +443,152 @@ where
         .child(content)
 }
 
+/// Rounded filter pill (timeline filters, composer intent, note category): ink when selected,
+/// hairline-outlined stone otherwise.
+pub fn filter_pill<L, S, P>(
+    test_id: &str,
+    label: L,
+    selected: S,
+    on_press: P,
+) -> impl IntoElement + use<L, S, P>
+where
+    L: IntoReactive<SharedString>,
+    S: Fn() -> bool + 'static,
+    P: Fn() + 'static,
+{
+    let selected = computed(selected);
+    button()
+        .test_id(test_id)
+        .selected(selected)
+        .on_press(on_press)
+        .h_7()
+        .px_3()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_1()
+        .border_color(move || {
+            if selected.get() {
+                theme().primary
+            } else {
+                theme().border
+            }
+        })
+        .bg(move || {
+            if selected.get() {
+                theme().primary
+            } else {
+                theme().background
+            }
+        })
+        .hover(|s| s.opacity(0.88))
+        .active(|s| s.opacity(0.78))
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .tabular_nums()
+                .text_color(move || {
+                    if selected.get() {
+                        theme().primary_foreground
+                    } else {
+                        theme().muted_foreground
+                    }
+                }),
+        )
+}
+
+/// Editorial section heading (`待你定夺`, `现状判断`, `事件时间线` …).
+pub fn section_heading(label: impl IntoReactive<SharedString>) -> impl IntoElement {
+    text(label)
+        .text_base()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(move || theme().foreground)
+}
+
+/// Small stone eyebrow / meta line with tabular numerals (dates, counts, times).
+pub fn eyebrow_text(label: impl IntoReactive<SharedString>) -> impl IntoElement {
+    text(label)
+        .text_xs()
+        .tabular_nums()
+        .text_color(move || theme().muted_foreground)
+}
+
+/// Seven-day activity micro-bars (oldest first). Empty days show a hairline stub, today is ink.
+pub fn activity_strip<V>(test_id: &str, values: V) -> impl IntoElement + use<V>
+where
+    V: Fn() -> Vec<u16> + 'static,
+{
+    let values = computed(values);
+    view()
+        .test_id(test_id)
+        .flex_row()
+        .items_end()
+        .gap(px(3.0))
+        .h(px(18.0))
+        .flex_shrink_0()
+        .children((0..7usize).map(move |idx| {
+            let level = move || {
+                values.with(|v| {
+                    let max = v.iter().copied().max().unwrap_or(0).max(1);
+                    let n = v.get(idx).copied().unwrap_or(0);
+                    (n, max)
+                })
+            };
+            view()
+                .w(px(4.0))
+                .rounded(px(1.0))
+                .h(move || {
+                    let (n, max) = level();
+                    if n == 0 {
+                        px(2.0)
+                    } else {
+                        px(5.0 + 13.0 * f32::from(n) / f32::from(max))
+                    }
+                })
+                .bg(move || {
+                    let (n, _) = level();
+                    if n == 0 {
+                        theme().border
+                    } else if idx == 6 {
+                        theme().foreground
+                    } else {
+                        theme().muted_foreground
+                    }
+                })
+        }))
+}
+
+/// Clickable list row with a crisp left semantic accent bar (decision queue, pending outbox).
+pub fn accent_row<A, S, P, C>(
+    test_id: &str,
+    accent: A,
+    selected: S,
+    on_press: P,
+    content: C,
+) -> impl IntoElement + use<A, S, P, C>
+where
+    A: Fn() -> AdaptiveColor + 'static,
+    S: Fn() -> bool + 'static,
+    P: Fn() + 'static,
+    C: IntoElement,
+{
+    let selected = computed(selected);
+    button()
+        .test_id(test_id)
+        .selected(selected)
+        .on_press(on_press)
+        .w(relative(1.0))
+        .flex_row()
+        .items_stretch()
+        .border_l(px(3.0))
+        .border_l_color(accent)
+        .hover(|s| s.bg(move || theme().accent))
+        .style_when(selected, |s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.85))
+        .child(content)
+}
+
 /// Simple empty state block with concise factual text.
 pub fn empty_state(label: &'static str) -> impl IntoElement {
     view().p_6().items_center().justify_center().child(

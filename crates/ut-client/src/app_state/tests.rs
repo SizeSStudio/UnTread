@@ -12,7 +12,7 @@
             4,
             vec![1, 2, 3, 4],
         );
-        app.open_project(ProjectId::from("proj-harbor-roster"), ProjectTab::Threads);
+        app.open_project(ProjectId::from("proj-harbor-roster"), ProjectMode::Thread);
         assert!(app.composer.draft.is_empty());
         assert!(app.composer.attachments.is_empty());
 
@@ -28,7 +28,7 @@
         assert_eq!(app.composer.attachments.len(), 1);
         assert_eq!(app.composer.attachments[0].name, "main-note.png");
 
-        app.open_project(ProjectId::from("proj-harbor-roster"), ProjectTab::Threads);
+        app.open_project(ProjectId::from("proj-harbor-roster"), ProjectMode::Thread);
         assert_eq!(app.composer.draft, "项目线程草稿");
         assert_eq!(app.composer.attachments.len(), 1);
         assert_eq!(app.composer.attachments[0].name, "proj-spec.bin");
@@ -38,7 +38,7 @@
     fn confirm_action_waits_for_confirmation_before_creating_action_thread() {
         let mut app = DesktopAppState::new_connected_demo();
         let pid = ProjectId::from("proj-harbor-roster");
-        app.open_project(pid.clone(), ProjectTab::Actions);
+        app.open_project(pid.clone(), ProjectMode::Dossier);
 
         let before_threads = app.session.store.threads.len();
         app.request_action(pid.clone(), ActionId::from("sync-docs"));
@@ -52,7 +52,7 @@
             app.route,
             DesktopRoute::Project {
                 project_id: pid,
-                tab: ProjectTab::Threads
+                mode: ProjectMode::Thread
             }
         );
     }
@@ -61,7 +61,7 @@
     fn deferred_thread_create_navigates_when_late_reply_arrives() {
         let mut app = DesktopAppState::new_connected_demo();
         let pid = ProjectId::from("proj-harbor-roster");
-        app.open_project(pid, ProjectTab::Threads);
+        app.open_project(pid, ProjectMode::Thread);
         let original_lane = app.active_lane.clone();
 
         app.session.transport.expect_fake().set_deferred(true);
@@ -498,7 +498,7 @@
         assert_eq!(app.session.pending_blob_put_count(), 1);
 
         // User switches away to a project thread and types an unrelated draft there.
-        app.open_project(ProjectId::from("proj-harbor-roster"), ProjectTab::Threads);
+        app.open_project(ProjectId::from("proj-harbor-roster"), ProjectMode::Thread);
         let lane_b = app.active_lane.clone();
         assert_ne!(lane_a, lane_b);
         app.composer.set_draft("线程B的新输入");
@@ -2142,7 +2142,7 @@
         let mut app = DesktopAppState::new_connected_demo();
         assert_eq!(app.route, DesktopRoute::MainChat);
         assert!(app.inspector.is_none());
-        assert_eq!(app.inspector_width, InspectorWidth::Half);
+        assert_eq!(app.inspector_width, InspectorWidthPreset::Half);
 
         app.open_today();
         assert_eq!(app.route, DesktopRoute::Today);
@@ -2177,8 +2177,8 @@
         );
         assert_eq!(app.viewed_approvals[&ask_id].version, 1);
 
-        app.set_inspector_width(InspectorWidth::TwoThirds);
-        assert_eq!(app.inspector_width, InspectorWidth::TwoThirds);
+        app.set_inspector_width(InspectorWidthPreset::TwoThirds);
+        assert_eq!(app.inspector_width, InspectorWidthPreset::TwoThirds);
 
         app.select_thread(LaneId::from("th_harbor_sched"));
         app.open_diff_inspector(Some("src/scheduler/overnight.rs".to_owned()));
@@ -2493,7 +2493,7 @@
         // 5. `today_board_projects`: Attention excludes "本周无卡点" idle projects, includes
         //    pending outbox (`proj-harbor-roster`), running (`proj-extra-00`), failed patrol (`proj-extra-01`),
         //    and blocker hint (`proj-extra-02`).
-        app.set_today_board_tab(TodayBoardTab::Attention);
+        app.set_today_board_tab(TodayProjectTab::Attention);
         let attention_ids: Vec<ProjectId> = app
             .today_board_projects()
             .into_iter()
@@ -2506,9 +2506,9 @@
         assert!(!attention_ids.contains(&ProjectId::from("proj-ops-handbook")));
         assert!(!attention_ids.contains(&ProjectId::from("proj-extra-03")));
 
-        app.set_today_board_tab(TodayBoardTab::All);
+        app.set_today_board_tab(TodayProjectTab::All);
         assert_eq!(app.today_board_projects().len(), 12);
-        app.set_today_board_tab(TodayBoardTab::Grouped);
+        app.set_today_board_tab(TodayProjectTab::ByGroup);
         assert_eq!(app.today_board_projects().len(), 12);
 
         // 6. `running_and_review_threads`: running thread comes first, followed by pending-review thread.
@@ -2984,4 +2984,185 @@
         assert!(app.command_palette_open && app.command_palette_query.is_empty());
         assert!(app.escape_command_palette());
         assert!(!app.command_palette_open);
+    }
+
+    // ------------------------------------------------------------ Direction A v8 folio (PR #412 APIs)
+
+    #[test]
+    fn bootstrap_loads_briefing_unassigned_events_and_kb_overview() {
+        let app = DesktopAppState::new_connected_demo();
+        let briefing = app.today_briefing.as_ref().expect("demo briefing");
+        assert_eq!(briefing.must_reply_count, 2);
+        assert!(briefing.whisper.is_some());
+        assert_eq!(app.unassigned_events.len(), 2);
+        assert!(app.unassigned_events.iter().all(|e| e.project_id.is_none()));
+        // Newest first, as the hub orders them.
+        assert_eq!(app.unassigned_events[0].id, "ev_misc_supplier_call");
+        let kb = app.kb_overview.as_ref().expect("kb overview");
+        assert_eq!(kb.engine, "native_ut_kb");
+        assert!(kb.documents > 0);
+    }
+
+    #[test]
+    fn dossier_loads_timeline_groups_days_and_filters() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let pid = ProjectId::from("proj-harbor-roster");
+        app.open_project(pid.clone(), ProjectMode::Dossier);
+        assert_eq!(
+            app.route,
+            DesktopRoute::Project {
+                project_id: pid.clone(),
+                mode: ProjectMode::Dossier
+            }
+        );
+        assert_eq!(app.events_for_project(&pid).len(), 6);
+
+        let groups = app.timeline_day_groups(&pid);
+        let labels: Vec<&str> = groups.iter().map(|g| g.label.as_str()).collect();
+        assert_eq!(labels[0], "今天");
+        assert_eq!(labels[1], "昨天");
+        assert!(labels[2].starts_with("20") && labels[2].len() == 10, "{labels:?}");
+        assert_eq!(groups[0].events.len(), 3);
+
+        app.set_timeline_filter(ProjectTimelineFilter::Blockers);
+        let blockers: Vec<_> = app
+            .timeline_day_groups(&pid)
+            .into_iter()
+            .flat_map(|g| g.events)
+            .collect();
+        assert_eq!(blockers.len(), 1);
+        assert_eq!(blockers[0].category, ProjectEventCategory::Blocker);
+
+        app.set_timeline_filter(ProjectTimelineFilter::DecisionsAndProgress);
+        assert!(
+            app.timeline_day_groups(&pid)
+                .into_iter()
+                .flat_map(|g| g.events)
+                .all(|e| matches!(
+                    e.category,
+                    ProjectEventCategory::Decision | ProjectEventCategory::Progress
+                ))
+        );
+    }
+
+    #[test]
+    fn day_labels_and_civil_dates_are_correct() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(20_428), (2025, 12, 6));
+        assert_eq!(format_day_label(20_428, 20_428), "今天");
+        assert_eq!(format_day_label(20_427, 20_428), "昨天");
+        assert_eq!(format_day_label(20_426, 20_428), "2025-12-04");
+        // 2025-12-06T05:46:40Z is 13:46 at UTC+8.
+        assert_eq!(format_clock(1_765_000_000_000, 480), "13:46");
+        assert_eq!(local_day(1_765_000_000_000, 480), 20_428);
+    }
+
+    #[test]
+    fn project_definition_note_and_misc_assign_round_trip() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let pid = ProjectId::from("proj-ops-handbook");
+        app.open_project(pid.clone(), ProjectMode::Dossier);
+
+        assert!(app.save_project_definition(pid.clone(), "  新的项目定义：手册与发布。 ".to_owned()));
+        assert_eq!(
+            app.session.store.projects[&pid].summary.as_deref(),
+            Some("新的项目定义：手册与发布。")
+        );
+
+        let before = app.events_for_project(&pid).len();
+        let before_today = *app.session.store.projects[&pid].activity_7d.last().unwrap();
+        assert!(app.add_project_note(
+            pid.clone(),
+            "决定：手册改为双周巡检".to_owned(),
+            ProjectEventCategory::Decision
+        ));
+        let events = app.events_for_project(&pid);
+        assert_eq!(events.len(), before + 1);
+        assert_eq!(events[0].title, "决定：手册改为双周巡检");
+        assert_eq!(events[0].category, ProjectEventCategory::Decision);
+        assert_eq!(
+            *app.session.store.projects[&pid].activity_7d.last().unwrap(),
+            before_today + 1
+        );
+        assert!(!app.add_project_note(pid.clone(), "   ".to_owned(), ProjectEventCategory::Note));
+
+        assert!(app.assign_misc_event("ev_misc_badge_renewal".to_owned(), pid.clone()));
+        assert_eq!(app.unassigned_events.len(), 1);
+        assert!(
+            app.events_for_project(&pid)
+                .iter()
+                .any(|e| e.id == "ev_misc_badge_renewal")
+        );
+
+        // Unknown event surfaces a danger toast instead of failing silently.
+        app.assign_misc_event("ev_missing".to_owned(), pid);
+        poll_until_idle(&mut app);
+        assert!(app.toast.as_ref().is_some_and(|t| t.tone == ToastTone::Danger));
+    }
+
+    fn poll_until_idle(app: &mut DesktopAppState) {
+        for _ in 0..8 {
+            if !app.poll_events() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn briefing_refresh_regenerates_and_clears_flag() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let before = app.today_briefing.clone().expect("briefing");
+        assert!(app.refresh_briefing());
+        poll_until_idle(&mut app);
+        assert!(!app.briefing_refreshing);
+        let after = app.today_briefing.clone().expect("briefing");
+        assert!(after.generated_at > before.generated_at);
+        assert_ne!(after.verdict, before.verdict);
+        assert!(app.toast.as_ref().is_some_and(|t| t.text == "早报已刷新"));
+    }
+
+    #[test]
+    fn command_palette_searches_kb_and_opens_hit_in_inspector() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.open_command_palette();
+        app.set_command_palette_query("排");
+        assert!(app.kb_search_reply.is_none() && !app.kb_search_loading);
+
+        app.set_command_palette_query("排班 规则");
+        let reply = app.kb_search_reply.clone().expect("kb reply");
+        assert_eq!(reply.hits.len(), 1);
+        assert_eq!(reply.hits[0].artifact_id, "kb_doc_shift_rules");
+
+        let hit = reply.hits[0].clone();
+        app.select_palette_item(PaletteTarget::KbHit(hit.clone()));
+        assert!(!app.command_palette_open);
+        assert!(app.kb_search_reply.is_none());
+        assert_eq!(app.inspector, Some(InspectorState::KbHit(hit)));
+    }
+
+    #[test]
+    fn stale_kb_search_reply_is_dropped() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.session.transport.expect_fake().set_deferred(true);
+        app.set_command_palette_query("排班");
+        app.set_command_palette_query("值班");
+        assert!(app.kb_search_loading);
+        app.session.transport.expect_fake().set_deferred(false);
+        app.session.transport.expect_fake().deliver_all();
+        poll_until_idle(&mut app);
+        assert_eq!(app.kb_search_query, "值班");
+        let reply = app.kb_search_reply.as_ref().expect("reply");
+        assert!(reply.hits.iter().all(|h| h.artifact_id == "kb_doc_oncall_handover"));
+    }
+
+    #[test]
+    fn today_tabs_count_and_open_event_in_inspector() {
+        let mut app = DesktopAppState::new_connected_demo();
+        assert_eq!(app.today_tab_count(TodayProjectTab::All), Some(2));
+        assert_eq!(app.today_tab_count(TodayProjectTab::ByGroup), None);
+        assert_eq!(app.today_tab_count(TodayProjectTab::ActiveToday), Some(2));
+        let ev = app.unassigned_events[0].clone();
+        app.open_event_inspector(ev.clone());
+        assert_eq!(app.inspector, Some(InspectorState::Event(ev.clone())));
+        assert!(event_follow_up_prompt(&ev).contains("月底对账"));
     }

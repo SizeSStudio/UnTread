@@ -96,7 +96,7 @@ impl DesktopAppState {
             confirming_action: None,
             notice: None,
             inspector: None,
-            inspector_width: InspectorWidth::Half,
+            inspector_width: InspectorWidthPreset::Half,
             theme_dark: false,
             sidebar_filter: String::new(),
             sidebar_active_only: false,
@@ -104,7 +104,19 @@ impl DesktopAppState {
             expanded_projects: BTreeSet::new(),
             show_all_threads: BTreeSet::new(),
             running_popover_open: false,
-            today_board_tab: TodayBoardTab::Attention,
+            today_board_tab: TodayProjectTab::Attention,
+            today_briefing: None,
+            briefing_refreshing: false,
+            project_events: BTreeMap::new(),
+            unassigned_events: Vec::new(),
+            kb_overview: None,
+            kb_search_query: String::new(),
+            kb_search_reply: None,
+            kb_search_loading: false,
+            kb_search_error: None,
+            timeline_filter: ProjectTimelineFilter::All,
+            dossier_composer_mode: DossierComposerMode::SpawnThread,
+            timeline_utc_offset_minutes: DEFAULT_TIMELINE_UTC_OFFSET_MINUTES,
             command_palette_open: false,
             command_palette_query: String::new(),
             toast: None,
@@ -364,6 +376,7 @@ impl DesktopAppState {
         self.composer = ComposerState::default();
         self.composer.set_draft(restored_draft);
         self.restore_pending_action_intents();
+        self.refresh_folio_views();
     }
 
     /// Hydrates the active thread timeline and initial project views once a live `Bootstrap` lands
@@ -416,6 +429,10 @@ impl DesktopAppState {
                 .waiting_sorted()
                 .first()
                 .map(|w| w.id.clone());
+        }
+        self.refresh_folio_views();
+        if let DesktopRoute::Project { project_id, .. } = self.route.clone() {
+            self.load_project_events(project_id);
         }
     }
 
@@ -544,6 +561,9 @@ impl DesktopAppState {
             progressed = true;
         }
         if self.resolve_pending_ai_revise_syncs() {
+            progressed = true;
+        }
+        if self.ingest_view_replies() {
             progressed = true;
         }
         // Populate initial snapshots for brand-new outbox/approval entities without overwriting
@@ -710,7 +730,7 @@ impl DesktopAppState {
     }
 
     /// Sets the right-hand `活页` inspector width preset (`Half` or `TwoThirds`).
-    pub fn set_inspector_width(&mut self, width: InspectorWidth) {
+    pub fn set_inspector_width(&mut self, width: InspectorWidthPreset) {
         self.inspector_width = width;
     }
 
@@ -759,7 +779,7 @@ impl DesktopAppState {
     }
 
     /// Switches the active tab on the `今日` cross-project overview board.
-    pub fn set_today_board_tab(&mut self, tab: TodayBoardTab) {
+    pub fn set_today_board_tab(&mut self, tab: TodayProjectTab) {
         self.today_board_tab = tab;
     }
 
@@ -772,6 +792,7 @@ impl DesktopAppState {
     pub fn close_command_palette(&mut self) {
         self.command_palette_open = false;
         self.command_palette_query.clear();
+        self.clear_kb_search();
     }
 
     /// Handles the palette's two-stage Escape behavior. A non-empty query is cleared first.
@@ -781,6 +802,7 @@ impl DesktopAppState {
         }
         if !self.command_palette_query.is_empty() {
             self.command_palette_query.clear();
+            self.clear_kb_search();
         } else {
             self.close_command_palette();
         }
@@ -988,8 +1010,11 @@ impl DesktopAppState {
     }
 
     /// Updates the `⌘K` global command palette search query.
+    /// Updates the `⌘K` query and searches `ut-kb` live once it is long enough.
     pub fn set_command_palette_query(&mut self, query: impl Into<String>) {
         self.command_palette_query = query.into();
+        let q = self.command_palette_query.clone();
+        self.search_kb(&q, None, Some(8));
     }
 
     /// Navigates to a selected `⌘K` command palette target and closes the palette.
@@ -1000,10 +1025,11 @@ impl DesktopAppState {
             PaletteTarget::MainChat => self.open_main_chat(),
             PaletteTarget::Seat => self.open_seat(),
             PaletteTarget::Project(project_id) => {
-                self.open_project(project_id, ProjectTab::Threads);
+                self.open_project(project_id, ProjectMode::Dossier);
             }
             PaletteTarget::Thread(lane) => self.select_thread(lane),
             PaletteTarget::WaitingItem(waiting_id) => self.select_waiting_item(waiting_id),
+            PaletteTarget::KbHit(hit) => self.open_kb_hit_inspector(hit),
         }
     }
 
@@ -1100,48 +1126,9 @@ impl DesktopAppState {
         result
     }
 
-    /// Projects displayed on the `今日` cross-project overview board, filtered and ordered by
-    /// `self.today_board_tab`.
+    /// Projects displayed on the `今日` cross-project overview board for the active tab.
     pub fn today_board_projects(&self) -> Vec<&ProjectView> {
-        let mut list: Vec<&ProjectView> = match self.today_board_tab {
-            TodayBoardTab::Attention => self
-                .session
-                .store
-                .projects_sorted()
-                .into_iter()
-                .filter(|p| self.project_needs_attention(p))
-                .collect(),
-            TodayBoardTab::All | TodayBoardTab::Grouped => self.session.store.projects_sorted(),
-        };
-
-        match self.today_board_tab {
-            TodayBoardTab::Attention | TodayBoardTab::All => {
-                list.sort_by(|a, b| {
-                    self.project_attention_sort_key(b)
-                        .cmp(&self.project_attention_sort_key(a))
-                        .then_with(|| a.name.cmp(&b.name))
-                        .then_with(|| a.id.cmp(&b.id))
-                });
-            }
-            TodayBoardTab::Grouped => {
-                list.sort_by(|a, b| {
-                    let ga = normalized_group_label(a.group.as_deref());
-                    let gb = normalized_group_label(b.group.as_deref());
-                    let a_ungrouped = ga == UNGROUPED_PROJECT_LABEL;
-                    let b_ungrouped = gb == UNGROUPED_PROJECT_LABEL;
-                    a_ungrouped
-                        .cmp(&b_ungrouped)
-                        .then_with(|| ga.cmp(gb))
-                        .then_with(|| {
-                            self.project_attention_sort_key(b)
-                                .cmp(&self.project_attention_sort_key(a))
-                        })
-                        .then_with(|| a.name.cmp(&b.name))
-                        .then_with(|| a.id.cmp(&b.id))
-                });
-            }
-        }
-        list
+        self.today_tab_projects(self.today_board_tab)
     }
 
     /// All threads across the workspace that currently have an active run (`current_run.is_some()`
@@ -1386,7 +1373,7 @@ impl DesktopAppState {
             || project.patrol.status == PatrolStatus::Running
     }
 
-    pub(crate) fn project_needs_attention(&self, project: &ProjectView) -> bool {
+    pub fn project_needs_attention(&self, project: &ProjectView) -> bool {
         self.project_is_active(project)
             || project.patrol.status == PatrolStatus::Failed
             || project.config.error.is_some()
@@ -1444,49 +1431,58 @@ impl DesktopAppState {
             })
     }
 
-    /// Opens a project at a specific tab, preloading status or thread items as needed.
-    pub fn open_project(&mut self, project_id: ProjectId, tab: ProjectTab) {
+    /// Opens a project's dossier (status page + event timeline) or its thread workbench (the
+    /// active lane if it belongs to the project, else its first thread).
+    pub fn open_project(&mut self, project_id: ProjectId, mode: ProjectMode) {
         if !self.session.store.projects.contains_key(&project_id) {
             return;
         }
         self.save_active_draft();
         self.confirming_action = None;
-        self.route = DesktopRoute::Project {
-            project_id: project_id.clone(),
-            tab,
-        };
-        match tab {
-            ProjectTab::Threads => {
+        match mode {
+            ProjectMode::Thread => {
                 let belongs = self
                     .session
                     .store
                     .threads
                     .get(&self.active_lane)
                     .is_some_and(|t| t.project_id.as_ref() == Some(&project_id));
-                if !belongs
-                    && let Some(first) = self
-                        .session
-                        .store
-                        .threads_for_project(&project_id)
-                        .first()
-                        .map(|t| t.id.clone())
-                {
-                    self.switch_active_lane(first);
-                } else {
-                    let _ = self.session.load_thread(self.active_lane.clone());
+                let first = self
+                    .session
+                    .store
+                    .threads_for_project(&project_id)
+                    .first()
+                    .map(|t| t.id.clone());
+                if !belongs && first.is_none() {
+                    // Nothing to show in a thread workbench yet: stay on the dossier.
+                    return self.open_project(project_id, ProjectMode::Dossier);
+                }
+                self.route = DesktopRoute::Project {
+                    project_id,
+                    mode: ProjectMode::Thread,
+                };
+                match first {
+                    Some(first) if !belongs => self.switch_active_lane(first),
+                    _ => {
+                        let _ = self.session.load_thread(self.active_lane.clone());
+                    }
                 }
             }
-            ProjectTab::Status => {
-                let _ = self.session.load_project_status(project_id);
+            ProjectMode::Dossier => {
+                self.route = DesktopRoute::Project {
+                    project_id: project_id.clone(),
+                    mode: ProjectMode::Dossier,
+                };
+                let _ = self.session.load_project_status(project_id.clone());
+                self.load_project_events(project_id);
             }
-            ProjectTab::Outbox | ProjectTab::Actions => {}
         }
     }
 
-    /// Changes the active tab within the current project.
-    pub fn select_project_tab(&mut self, tab: ProjectTab) {
+    /// Switches the current project between its dossier and thread workbench.
+    pub fn set_project_mode(&mut self, mode: ProjectMode) {
         if let DesktopRoute::Project { project_id, .. } = self.route.clone() {
-            self.open_project(project_id, tab);
+            self.open_project(project_id, mode);
         }
     }
 
@@ -1498,9 +1494,11 @@ impl DesktopAppState {
         self.save_active_draft();
         self.confirming_action = None;
         if let Some(pid) = thread.project_id {
+            // As in the prototype's `jumpToThread`: reveal the thread in its project's tree.
+            self.expanded_projects.insert(pid.clone());
             self.route = DesktopRoute::Project {
                 project_id: pid,
-                tab: ProjectTab::Threads,
+                mode: ProjectMode::Thread,
             };
         } else {
             self.route = DesktopRoute::MainChat;
@@ -1816,6 +1814,14 @@ impl DesktopAppState {
         self.running_popover_open = false;
         self.command_palette_open = false;
         self.command_palette_query.clear();
+        self.clear_kb_search();
+        self.today_briefing = None;
+        self.briefing_refreshing = false;
+        self.project_events.clear();
+        self.unassigned_events.clear();
+        self.kb_overview = None;
+        self.timeline_filter = ProjectTimelineFilter::All;
+        self.dossier_composer_mode = DossierComposerMode::SpawnThread;
         self.toast = None;
         self.composer = ComposerState::default();
         self.selected_waiting_id = None;

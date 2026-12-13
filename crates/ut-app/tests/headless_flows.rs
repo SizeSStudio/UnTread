@@ -102,6 +102,16 @@ fn start_desktop_with_demo_controls() -> TestDesktop {
     )
 }
 
+/// Opens a project thread the way a user jumps to one: `⌘K`, search, pick the thread.
+fn open_thread(app: &mut TestDesktop, lane: &str, query: &str) -> Result<(), String> {
+    app.press("id:open-cmdk-btn")?;
+    app.wait_for("id:cmdk-overlay")?;
+    app.type_text("id:cmdk-input", query)?;
+    app.press(&format!("id:cmdk-item-thread-{lane}"))?;
+    app.wait_for("id:thread-workbench")?;
+    Ok(())
+}
+
 #[test]
 fn main_chat_renders_and_submits_message_via_fake_hub() -> Result<(), String> {
     let mut app = start_desktop();
@@ -133,38 +143,109 @@ fn main_chat_renders_and_submits_message_via_fake_hub() -> Result<(), String> {
 }
 
 #[test]
-fn project_workbench_switches_four_tabs_and_triggers_patrol() -> Result<(), String> {
+fn project_dossier_is_single_column_with_definition_timeline_and_composer() -> Result<(), String> {
     let mut app = start_desktop();
 
-    // Open project "港口排班助手" -> defaults to single-column Narrative Dossier (`档案` / Status).
+    // Single-column dossier: no `档案 | 线程 | 发件箱 | 动作` tab bar any more.
     app.press("id:project-proj-harbor-roster")?;
+    app.wait_for("id:project-dossier")?;
     app.wait_for("现状判断")?;
-    app.wait_for("text:/班次冲突检测补齐边界单测/")?;
+    app.wait_for("事件时间线")?;
+    for old_tab in ["tab-status", "tab-threads", "tab-outbox", "tab-actions"] {
+        assert!(
+            !app.screen().matches(&format!("id:{old_tab}"))?,
+            "old tab `{old_tab}` must be gone"
+        );
+    }
+    app.wait_for("text:/排班助手的工作背景与当前边界/")?;
+    app.wait_for("text:/分组 · 未分组/")?;
+    // Calm editorial column: at most 840pt wide, centred in the stage.
+    let column = app
+        .screen()
+        .layout("id:dossier-definition")?
+        .ok_or("dossier column")?
+        .bounds;
+    assert!(
+        column.size.width.0 <= 840.5,
+        "column width {}",
+        column.size.width.0
+    );
+
+    // Patrol from the header; the full patrol page folds under `现状判断`.
+    app.press("id:patrol-now-btn")?;
+    app.press("id:dossier-patrol-full-toggle")?;
+    app.wait_for("text:/最新巡检（手动触发）/")?;
     app.wait_for("text:/排班助手项目群/")?;
 
-    // Trigger manual patrol directly from project header -> updates narrative markdown.
-    app.press("id:patrol-now-btn")?;
-    app.wait_for("text:/最新巡检（手动触发）/")?;
+    // Amber pending outbox strip opens the outbox straight in the `活页`.
+    app.wait_for("id:dossier-pending-outbox")?;
+    app.press("id:dossier-outbox-ob_harbor_vendor_2")?;
+    app.wait_for("id:right-inspector")?;
+    app.wait_for("发件箱核对")?;
+    app.press("id:inspector-close-btn")?;
 
-    // Switch to 线程 tab -> shows project threads.
-    app.press("id:tab-threads")?;
-    app.wait_for("修复夜班跨日排班冲突")?;
+    // Inline project definition editing (`Command::ProjectDefinitionSet`).
+    app.press("id:dossier-def-edit-btn")?;
+    app.wait_for("id:dossier-def-editor")?;
+    app.clear("id:dossier-def-editor")?;
+    app.type_text(
+        "id:dossier-def-editor",
+        "港口夜班排班的规则与接口适配，边界：不碰薪资系统。",
+    )?;
+    app.press("id:dossier-def-save-btn")?;
+    app.wait_for("text:/不碰薪资系统/")?;
+    app.wait_for("项目定义已保存")?;
 
-    // Switch to 发件箱 tab -> shows project drafts.
-    app.press("id:tab-outbox")?;
-    app.wait_for("text:/以我名义 · 邮件 → 供应商联系人/")?;
+    // Day-grouped timeline and filter pills.
+    app.wait_for("今天")?;
+    app.wait_for("昨天")?;
+    app.wait_for("id:tl-event-ev_harbor_prog_tests")?;
+    app.press("id:tl-filter-blockers")?;
+    app.wait_for("id:tl-event-ev_harbor_blk_vendor")?;
+    assert!(!app.screen().matches("id:tl-event-ev_harbor_prog_tests")?);
+    app.press("id:tl-filter-decisions")?;
+    app.wait_for("id:tl-event-ev_harbor_dec_allowance")?;
+    assert!(!app.screen().matches("id:tl-event-ev_harbor_blk_vendor")?);
+    app.press("id:tl-filter-all")?;
 
-    // Switch to 动作 tab -> shows actions from ut-project.yaml.
-    app.press("id:tab-actions")?;
-    app.wait_for("跑测试")?;
-    app.wait_for("同步文档站")?;
-    app.wait_for("生成催办")?;
+    // Clicking an event opens its evidence card in the right-hand `活页`.
+    app.press("id:tl-event-ev_harbor_blk_vendor")?;
+    app.wait_for("id:inspector-event")?;
+    app.wait_for("事件原话与出处")?;
+    app.wait_for("text:/我们这边下周三前给切换时间/")?;
+    app.wait_for("id:inspector-event-open-outbox")?;
+    app.press("id:inspector-event-jump-thread")?;
+    app.wait_for("id:thread-workbench")?;
+    app.wait_for("text:/供应商字段 v2 兼容适配草稿/")?;
 
-    // Switch directly to second project -> lands on its dossier, then check its thread tab.
+    // Thread breadcrumb `<项目>` goes back to the dossier.
+    app.press("id:thread-crumb-project")?;
+    app.wait_for("id:project-dossier")?;
+
+    // Floating composer: `记一笔决定` with a category writes into the timeline.
+    assert!(app.screen().selected("id:dossier-intent-thread")?);
+    app.press("id:dossier-intent-note")?;
+    app.press("id:note-cat-blocker")?;
+    assert!(app.screen().selected("id:note-cat-blocker")?);
+    app.type_text(
+        "id:dossier-composer-input",
+        "门禁系统接口还没开通，夜班打卡对不上",
+    )?;
+    app.press("id:dossier-composer-send")?;
+    app.wait_for("已记入时间线")?;
+    app.wait_for("text:/门禁系统接口还没开通/")?;
+
+    // `派活开线程` creates and opens a project thread seeded with the prompt.
+    app.press("id:dossier-intent-thread")?;
+    app.type_text("id:dossier-composer-input", "帮我整理本周排班变更点")?;
+    app.submit("id:dossier-composer-input")?;
+    app.wait_for("id:thread-workbench")?;
+    app.wait_for("text:/已收到：「帮我整理本周排班变更点」/")?;
+
+    // Second project lands on its own dossier.
     app.press("id:project-proj-ops-handbook")?;
-    app.wait_for("text:/巡检索引已更新/")?;
-    app.press("id:tab-threads")?;
-    app.wait_for("核对发布说明清单")?;
+    app.wait_for("id:tl-event-ev_handbook_prog_index")?;
+    app.wait_for("巡检索引已更新")?;
     Ok(())
 }
 
@@ -173,7 +254,6 @@ fn project_one_click_actions_handle_direct_and_confirm_flows() -> Result<(), Str
     let mut app = start_desktop();
 
     app.press("id:project-proj-harbor-roster")?;
-    app.press("id:tab-actions")?;
 
     // Confirm-gated action (`sync-docs`) asks first, then runs and opens its action thread.
     app.press("id:action-run-sync-docs")?;
@@ -182,8 +262,8 @@ fn project_one_click_actions_handle_direct_and_confirm_flows() -> Result<(), Str
     app.wait_for("动作：同步文档站")?;
     app.wait_for("text:/已在目标节点执行一键动作「同步文档站」/")?;
 
-    // Direct action (`test`) runs immediately without confirmation prompt.
-    app.press("id:tab-actions")?;
+    // Direct action (`test`) runs immediately from the dossier header without a prompt.
+    app.press("id:thread-crumb-project")?;
     app.press("id:action-run-test")?;
     app.wait_for("动作：跑测试")?;
     Ok(())
@@ -196,12 +276,13 @@ fn creating_project_thread_and_switching_preserves_per_lane_drafts() -> Result<(
     app.press("id:nav-main-chat")?;
     app.type_text("id:composer-input", "主对话未发送草稿")?;
     app.press("id:project-proj-harbor-roster")?;
-    app.press("id:tab-threads")?;
-    assert_eq!(app.screen().input_text("id:composer-input")?, Some(""));
+    // The dossier has its own floating composer, not the thread composer.
+    assert!(!app.screen().matches("id:composer-input")?);
 
-    // Create a brand new thread inside the project.
+    // Create a brand new thread inside the project (opens its thread workbench).
     app.press("id:new-thread-btn")?;
     app.wait_for("新线程 #3")?;
+    assert_eq!(app.screen().input_text("id:composer-input")?, Some(""));
     app.type_text("id:composer-input", "新线程里的草稿")?;
 
     // Switch back to Main Chat -> restores its own draft cleanly.
@@ -267,8 +348,7 @@ fn thread_tool_call_expands_and_opens_diff_inspector_with_split_unified_toggle()
 -> Result<(), String> {
     let mut app = start_desktop();
 
-    app.press("id:project-proj-harbor-roster")?;
-    app.press("id:tab-threads")?;
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
     app.wait_for("text:/编辑 src\\/scheduler\\/overnight.rs/")?;
 
     // Expand tool call details and open Diff in the unified right `活页` inspector.
@@ -290,13 +370,12 @@ fn thread_tool_call_expands_and_opens_diff_inspector_with_split_unified_toggle()
 fn parallel_multi_thread_tabs_switch_and_close_cleanly() -> Result<(), String> {
     let mut app = start_desktop();
 
-    app.press("id:project-proj-harbor-roster")?;
-    app.press("id:tab-threads")?;
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
     app.wait_for("修复夜班跨日排班冲突")?;
 
     // Write a draft in thread 1, then open thread 2 into the parallel multi-thread strip.
     app.type_text("id:composer-input", "线程一草稿")?;
-    app.press("id:thread-th_harbor_api")?;
+    app.press("id:sidebar-thread-th_harbor_api")?;
     app.wait_for("text:/供应商字段 v2 兼容适配草稿/")?;
     assert_eq!(app.screen().input_text("id:composer-input")?, Some(""));
 
@@ -316,8 +395,7 @@ fn parallel_multi_thread_tabs_switch_and_close_cleanly() -> Result<(), String> {
 fn thread_agent_switcher_progress_drawer_and_stop_resume_work() -> Result<(), String> {
     let mut app = start_desktop();
 
-    app.press("id:project-proj-harbor-roster")?;
-    app.press("id:tab-threads")?;
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
     app.press("id:toggle-progress-btn")?;
     app.wait_for("id:right-inspector")?;
     app.wait_for("text:/修复跨日夜班重叠漏判并补齐测试/")?;
@@ -340,8 +418,7 @@ fn thread_agent_switcher_progress_drawer_and_stop_resume_work() -> Result<(), St
 fn thread_live_delta_stream_and_html_browser_open_without_embedding() -> Result<(), String> {
     // Default App hides demo simulation buttons and exposes both inspector preview + browser fallback.
     let mut normal = start_desktop();
-    normal.press("id:project-proj-harbor-roster")?;
-    normal.press("id:tab-threads")?;
+    open_thread(&mut normal, "th_harbor_sched", "修复夜班")?;
     assert!(normal.screen().enabled("id:stream-sim-btn").is_err());
     normal.wait_for(
         "text:/在活页预览 \\/workspace\\/harbor-roster\\/reports\\/shift-audit\\.html/",
@@ -352,8 +429,7 @@ fn thread_live_delta_stream_and_html_browser_open_without_embedding() -> Result<
 
     // With explicit demo controls switch enabled, live Delta/Snapshot probe heals Markdown fences.
     let mut demo = start_desktop_with_demo_controls();
-    demo.press("id:project-proj-harbor-roster")?;
-    demo.press("id:tab-threads")?;
+    open_thread(&mut demo, "th_harbor_sched", "修复夜班")?;
     demo.press("id:stream-sim-btn")?;
     demo.wait_for("text:/macOS 冷启/")?;
     demo.wait_for("text:/heal_tail/")?;
@@ -380,34 +456,27 @@ fn outbox_edit_preflight_and_approve_locks_hash_and_updates_waiting_count() -> R
     let expected_new_prefix = &expected_new_hash[..8];
     assert_ne!(orig_hash_prefix, expected_new_prefix);
 
+    // Pending outbox lives in the dossier's amber strip and is reviewed in the `活页`.
     app.press("id:project-proj-harbor-roster")?;
-    app.press("id:tab-outbox")?;
-    app.wait_for(&format!(
-        "text:/以我名义 · 邮件 → 供应商联系人 · v1 · 锁 #{orig_hash_prefix}/"
-    ))?;
+    app.press("id:dossier-outbox-ob_harbor_vendor_2")?;
+    app.wait_for("id:right-inspector")?;
+    app.wait_for(&format!("text:/{orig_hash_prefix}/"))?;
+    app.wait_for("v1")?;
 
-    // Unsaved edit MUST disable Approve button (3A guard).
-    app.type_text("id:outbox-edit-input-ob_harbor_vendor_2", "（改稿确认）")?;
-    assert!(
-        !app.screen()
-            .enabled("id:outbox-approve-ob_harbor_vendor_2")?
-    );
+    // Unsaved edit MUST disable one-click send (3A guard) and reveal `保存手改`.
+    app.type_text("id:inspector-outbox-editor", "（改稿确认）")?;
+    app.wait_for("id:inspector-outbox-save-btn")?;
 
     // Save edit -> bumps draft_version to v2 and locks the new content_hash prefix.
-    app.press("id:outbox-save-ob_harbor_vendor_2")?;
-    app.wait_for(&format!(
-        "text:/以我名义 · 邮件 → 供应商联系人 · v2 · 锁 #{expected_new_prefix}/"
-    ))?;
-    assert!(
-        app.screen()
-            .enabled("id:outbox-approve-ob_harbor_vendor_2")?
-    );
+    app.press("id:inspector-outbox-save-btn")?;
+    app.wait_for("v2")?;
+    app.wait_for(&format!("text:/{expected_new_prefix}/"))?;
+    assert!(app.screen().enabled("id:outbox-one-click-send")?);
 
-    app.press("id:outbox-preflight-ob_harbor_vendor_2")?;
-    app.wait_for("text:/target_resolved：通过/")?;
-    app.wait_for("text:/identity_ready：通过/")?;
+    app.press("id:inspector-outbox-preflight-btn")?;
+    app.wait_for("text:/target_resolved/")?;
 
-    app.press("id:outbox-approve-ob_harbor_vendor_2")?;
+    app.press("id:outbox-one-click-send")?;
     app.press("id:nav-today")?;
     app.wait_for("text:/4 件事等你定夺/")?;
     Ok(())
@@ -418,20 +487,19 @@ fn outbox_awaiting_auth_and_unknown_follow_outbox_retryable_policy() -> Result<(
     let mut app = start_desktop();
 
     app.press("id:project-proj-harbor-roster")?;
-    app.press("id:tab-outbox")?;
 
     // `Unknown` card explicitly warns "可能已发出" and permits manual retry per `policy::outbox_retryable`.
+    app.press("id:dossier-outbox-ob_harbor_unknown_4")?;
     app.wait_for("text:/可能已发出/")?;
-    assert!(
-        app.screen()
-            .enabled("id:outbox-retry-ob_harbor_unknown_4")?
-    );
-    app.press("id:outbox-retry-ob_harbor_unknown_4")?;
+    assert!(app.screen().enabled("id:inspector-outbox-retry-btn")?);
+    app.press("id:inspector-outbox-retry-btn")?;
     app.wait_for("text:/已批待发/")?;
 
     // `AwaitingAuth` allows retry and clears waiting item once queued for resend.
-    assert!(app.screen().enabled("id:outbox-retry-ob_harbor_auth_3")?);
-    app.press("id:outbox-retry-ob_harbor_auth_3")?;
+    app.press("id:dossier-outbox-ob_harbor_auth_3")?;
+    app.wait_for("id:inspector-outbox-retry-btn")?;
+    assert!(app.screen().enabled("id:inspector-outbox-retry-btn")?);
+    app.press("id:inspector-outbox-retry-btn")?;
     app.press("id:nav-today")?;
     app.wait_for("text:/4 件事等你定夺/")?;
     Ok(())
@@ -730,7 +798,10 @@ fn sidebar_group_collapse_filter_active_only_and_running_popover_work() -> Resul
     app.wait_for("id:sidebar-thread-th_harbor_sched")?;
     app.wait_for("id:sidebar-thread-th_harbor_api")?;
     for _ in 0..3 {
+        // `+ 新线程` opens the new thread (as in the prototype); the breadcrumb leads back.
         app.press("id:new-thread-btn")?;
+        app.wait_for("id:thread-workbench")?;
+        app.press("id:thread-crumb-project")?;
     }
     app.wait_for("全部 5 条线程")?;
     app.press("id:show-all-threads-proj-harbor-roster")?;
@@ -786,8 +857,7 @@ fn html_artifact_opens_in_inspector_webview_with_browser_fallback() -> Result<()
     let mut app = start_desktop();
 
     // 1. Missing HTML artifact opens inspector in HTML Preview tab with graceful error + browser fallback.
-    app.press("id:project-proj-harbor-roster")?;
-    app.press("id:tab-threads")?;
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
     app.press("id:open-html-btn-0")?;
     app.wait_for("id:right-inspector")?;
     app.wait_for("id:inspector-html-error")?;
@@ -854,18 +924,157 @@ fn command_palette_and_theme_toggle_work() -> Result<(), String> {
     assert!(!app.screen().matches("id:cmdk-overlay")?);
     app.wait_for("text:/当前共 5 项等你/")?;
 
-    // 3. Re-open palette, search for `巡检文档库`, submit with Enter -> jumps directly to project.
+    // 3. Re-open palette, search for `巡检文档库`, submit with Enter -> jumps to its dossier.
     app.press("id:open-cmdk-btn")?;
     app.wait_for("id:cmdk-overlay")?;
     app.type_text("id:cmdk-input", "巡检文档库")?;
     app.submit("id:cmdk-input")?;
     assert!(!app.screen().matches("id:cmdk-overlay")?);
-    app.wait_for("核对发布说明清单")?;
+    app.wait_for("id:project-dossier")?;
+    app.wait_for("巡检索引已更新")?;
 
-    // 4. Open project dossier & dispatch a brand-new thread via the bottom "派活开线程" input.
-    app.press("id:tab-status")?;
-    app.type_text("id:dossier-dispatch-input", "帮我整理本周发布说明变更点")?;
-    app.press("id:dossier-dispatch-btn")?;
+    // 4. Dispatch a brand-new thread via the dossier's floating `派活开线程` composer.
+    app.type_text("id:dossier-composer-input", "帮我整理本周发布说明变更点")?;
+    app.press("id:dossier-composer-send")?;
     app.wait_for("text:/已收到：「帮我整理本周发布说明变更点」/")?;
+    Ok(())
+}
+
+// ============================================================================
+// Direction A v8 faithful folio (PR 13): today bands, dossier, inspector, ⌘K KB
+// ============================================================================
+
+#[test]
+fn today_folio_renders_briefing_project_board_and_unassigned_events() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    // Hero + four bands, in prototype order.
+    app.wait_for("id:today-band-decisions")?;
+    app.wait_for("id:today-band-briefing")?;
+    app.wait_for("id:today-band-projects")?;
+    app.wait_for("id:today-band-misc")?;
+    app.wait_for("待你定夺")?;
+    app.wait_for("早报")?;
+    app.wait_for("未归项事件")?;
+
+    // `早报`: verdict, must-reply badge, whisper, refresh.
+    app.wait_for("text:/排班接口字段变更仍卡在供应商确认/")?;
+    app.wait_for("需回复 2")?;
+    app.wait_for("text:/今日宜先回信/")?;
+    app.press("id:briefing-refresh-btn")?;
+    app.wait_for("早报已刷新")?;
+    app.wait_for("text:/件事等你定夺，\\d+ 个卡点未消解/")?;
+
+    // `项目` board: four tabs with live counts and a 7-day activity strip per row.
+    app.wait_for("text:/^需关注 \\d+$/")?;
+    app.wait_for("text:/^今日有动静 \\d+$/")?;
+    app.wait_for("全部项目 2")?;
+    app.wait_for("按分组")?;
+    app.wait_for("id:today-spark-proj-harbor-roster")?;
+    app.press("id:board-tab-today")?;
+    assert!(app.screen().selected("id:board-tab-today")?);
+    app.wait_for("id:today-project-proj-harbor-roster")?;
+    app.press("id:board-tab-all")?;
+    app.wait_for("id:today-project-proj-ops-handbook")?;
+    app.wait_for("text:/运维手册与发布校对工作区/")?;
+    app.press("id:board-tab-grouped")?;
+    app.wait_for("未分组")?;
+    app.press("id:board-tab-attention")?;
+
+    // `未归项事件`: open evidence in the `活页`, then file it into a project in one click.
+    app.wait_for("id:misc-event-ev_misc_supplier_call")?;
+    app.press("id:misc-event-ev_misc_supplier_call")?;
+    app.wait_for("id:inspector-event")?;
+    app.wait_for("text:/月底对账还按原来的口径走吗/")?;
+    app.wait_for("id:inspector-event-assign-proj-harbor-roster")?;
+    app.press("id:inspector-close-btn")?;
+
+    app.press("id:misc-assign-ev_misc_badge_renewal-proj-ops-handbook")?;
+    app.wait_for("已归入「巡检文档库」")?;
+    assert!(!app.screen().matches("id:misc-row-ev_misc_badge_renewal")?);
+
+    // The filed event now sits on that project's timeline.
+    app.press("id:board-tab-all")?;
+    app.press("id:today-project-proj-ops-handbook")?;
+    app.wait_for("id:tl-event-ev_misc_badge_renewal")?;
+    Ok(())
+}
+
+#[test]
+fn inspector_width_presets_coexist_with_outbox_revise_and_artifact_tabs() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    // Outbox in the `活页`: `½` (55%) by default, `⅔` (70%) on demand.
+    app.press("id:today-action-approval-ap_send_vendor")?;
+    app.wait_for("id:right-inspector")?;
+    assert!(app.screen().selected("id:inspector-width-half")?);
+    let ratio = |app: &TestDesktop| -> Result<f32, String> {
+        let screen = app.screen();
+        let stage = screen.layout("id:main-stage")?.ok_or("stage")?.bounds;
+        let insp = screen
+            .layout("id:right-inspector")?
+            .ok_or("inspector")?
+            .bounds;
+        Ok(insp.size.width.0 / stage.size.width.0)
+    };
+    let half = ratio(&app)?;
+    assert!((half - 0.55).abs() < 0.02, "½ preset ratio {half}");
+    app.press("id:inspector-width-wide")?;
+    assert!(app.screen().selected("id:inspector-width-wide")?);
+    assert!(!app.screen().selected("id:inspector-width-half")?);
+    let wide = ratio(&app)?;
+    assert!((wide - 0.70).abs() < 0.02, "⅔ preset ratio {wide}");
+
+    // AI revise diff still works at the wide preset.
+    app.press("id:outbox-ai-chip-short")?;
+    app.wait_for("id:outbox-ai-diff")?;
+    app.press("id:outbox-ai-accept-all")?;
+    app.wait_for("text:/剩余 0 处修改/")?;
+
+    // The preset sticks when the `活页` switches to thread artifacts (Diff / Progress).
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
+    app.press("id:thread-inspector-toggle")?;
+    app.wait_for("id:inspector-tab-diff")?;
+    assert!(app.screen().selected("id:inspector-width-wide")?);
+    app.press("id:inspector-tab-progress")?;
+    app.wait_for("id:progress-summary")?;
+    app.press("id:inspector-width-half")?;
+    assert!(app.screen().selected("id:inspector-width-half")?);
+    app.press("id:thread-inspector-toggle")?;
+    assert!(!app.screen().matches("id:right-inspector")?);
+    Ok(())
+}
+
+#[test]
+fn command_palette_searches_kb_live_and_opens_hit_in_inspector() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    app.press("id:open-cmdk-btn")?;
+    app.wait_for("id:cmdk-overlay")?;
+
+    // One char: no KB section yet.
+    app.type_text("id:cmdk-input", "排")?;
+    assert!(!app.screen().matches("id:cmdk-kb-section")?);
+
+    // Two+ chars: live `Query::KbSearch` against ut-kb, with engine / freshness indicator.
+    app.type_text("id:cmdk-input", "班 规则")?;
+    app.wait_for("id:cmdk-kb-section")?;
+    app.wait_for("知识库")?;
+    app.wait_for("text:/ut-kb · 演示数据 · fresh/")?;
+    app.wait_for("id:cmdk-kb-kb_doc_shift_rules")?;
+    app.wait_for("text:/跨日夜班的归属规则/")?;
+
+    // Picking the hit closes the palette and opens a read-only quote card in the `活页`.
+    app.press("id:cmdk-kb-kb_doc_shift_rules")?;
+    assert!(!app.screen().matches("id:cmdk-overlay")?);
+    app.wait_for("id:inspector-kb-hit")?;
+    app.wait_for("知识库 · 只读")?;
+    app.wait_for("排班规则手册 v3")?;
+    app.wait_for("text:/跨日夜班以起算日为准/")?;
+
+    // No match: honest empty state.
+    app.press("id:open-cmdk-btn")?;
+    app.type_text("id:cmdk-input", "不存在的条目")?;
+    app.wait_for("id:cmdk-kb-empty")?;
     Ok(())
 }

@@ -13,7 +13,7 @@ use ut_protocol::api::types::{
 };
 use ut_protocol::api::views::{ApprovalStatus, EntityKind, EntityView, OutboxStatus};
 use ut_protocol::api::{
-    ApiError, ClientFrame, Command, ErrorCode, HubFrame, Query, Reply, WriteResult,
+    ApiError, ClientFrame, Command, ErrorCode, HubFrame, Query, QueryResult, Reply, WriteResult,
 };
 
 use crate::HubProfileKind;
@@ -260,6 +260,26 @@ pub enum SessionError {
     Refused(String),
 }
 
+/// A reply to a read-only view query that [`ClientStore`] does not cache (Direction A v8 folio:
+/// project events, today briefing, KB overview/search). The app layer drains these with
+/// [`ClientSession::take_view_replies`] and keeps them as UI view state, keyed by the query.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ViewReply {
+    Ok { query: Query, result: QueryResult },
+    Err { query: Query, error: ApiError },
+}
+
+/// `true` for queries whose replies go to [`ViewReply`] instead of the entity store.
+pub const fn is_view_query(query: &Query) -> bool {
+    matches!(
+        query,
+        Query::ProjectEvents { .. }
+            | Query::TodayBriefing
+            | Query::KbOverview
+            | Query::KbSearch { .. }
+    )
+}
+
 /// Stateful client session that owns connection lifecycle, idempotent writes, and synchronized store.
 pub struct ClientSession<T: HubTransport = FakeHubTransport> {
     pub connection: ConnectionMachine,
@@ -268,6 +288,8 @@ pub struct ClientSession<T: HubTransport = FakeHubTransport> {
     pub transport: T,
     challenge_signer: ChallengeSigner,
     pending_queries: HashMap<u64, Query>,
+    /// Replies to view queries not cached by the store, waiting for the app layer.
+    view_replies: Vec<ViewReply>,
     /// In-flight `BlobPut` chunks by request id, kept to re-send after a resume.
     pending_blob_puts: HashMap<u64, ClientFrame>,
     blob_put_outcomes: Vec<BlobPutOutcome>,
@@ -368,6 +390,7 @@ impl<T: HubTransport> ClientSession<T> {
             transport,
             challenge_signer,
             pending_queries: HashMap::new(),
+            view_replies: Vec::new(),
             pending_blob_puts: HashMap::new(),
             blob_put_outcomes: Vec::new(),
             last_write_outcomes: Vec::new(),
@@ -712,6 +735,7 @@ impl<T: HubTransport> ClientSession<T> {
     pub fn mark_unpaired(&mut self, reason: impl Into<String>) {
         let hub_id = self.store.hub_id.clone();
         self.pending_queries.clear();
+        self.view_replies.clear();
         self.pending_blob_puts.clear();
         self.blob_put_outcomes.clear();
         self.last_write_outcomes.clear();
@@ -726,6 +750,16 @@ impl<T: HubTransport> ClientSession<T> {
         if let Some(cache) = &self.cache_store {
             let _ = cache.remove(&hub_id);
         }
+    }
+
+    /// Takes view-query replies (events, briefing, KB) accumulated since the last call.
+    pub fn take_view_replies(&mut self) -> Vec<ViewReply> {
+        std::mem::take(&mut self.view_replies)
+    }
+
+    /// `true` while a view query matching `pred` is still awaiting its reply.
+    pub fn has_pending_query(&self, pred: impl Fn(&Query) -> bool) -> bool {
+        self.pending_queries.values().any(pred)
     }
 
     /// Takes write outcomes accumulated since the last call.
@@ -803,10 +837,16 @@ impl<T: HubTransport> ClientSession<T> {
                 ConnectionEvent::Reply { id, reply } => {
                     if let Some(query) = self.pending_queries.remove(&id) {
                         match *reply {
+                            Reply::Ok { result } if is_view_query(&query) => {
+                                self.view_replies.push(ViewReply::Ok { query, result });
+                            }
                             Reply::Ok { result } => {
                                 if let Err(err) = self.store.apply_query_result(&query, result) {
                                     return Err(SessionError::Api(err.to_string()));
                                 }
+                            }
+                            Reply::Error(err) if is_view_query(&query) => {
+                                self.view_replies.push(ViewReply::Err { query, error: err });
                             }
                             Reply::Error(err) => {
                                 self.last_api_error = Some(err);

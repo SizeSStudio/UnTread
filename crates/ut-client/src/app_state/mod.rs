@@ -15,9 +15,11 @@ use ut_protocol::api::types::{
     HandshakeRefusal, HubId, ItemId, LaneId, OutboxId, ProjectId, RefusalReason, Seq, TsMs,
 };
 use ut_protocol::api::views::{
-    ApprovalKind, ApprovalStatus, ApprovalView, ChannelKind, ComponentState, EntityView, Identity,
-    OutboxStatus, OutboxView, PatrolStatus, ProjectView, ReviewStatus, ReviewVerdict, SeatPhase,
-    SeatView, SeatWait, SourceRead, SourceView, ThreadStatus, ThreadView, WaitingKind, WaitingView,
+    ApprovalKind, ApprovalStatus, ApprovalView, BriefingView, ChannelKind, ComponentState,
+    EntityView, Identity, KbHitView, KbOverviewView, KbSearchReply, OutboxStatus, OutboxView,
+    PatrolStatus, ProjectEventCategory, ProjectEventView, ProjectView, ReviewStatus, ReviewVerdict,
+    SeatPhase, SeatView, SeatWait, SourceRead, SourceView, ThreadStatus, ThreadView, WaitingKind,
+    WaitingView,
 };
 use ut_protocol::api::{Command, Decision, ErrorCode, HubFrame, WriteResult};
 use zeroize::{Zeroize, Zeroizing};
@@ -39,6 +41,18 @@ use crate::session::{BlobPutOutcome, ClientSession, FakeHubTransport, default_de
 use crate::store::{HubCacheStore, PendingActionKind, PendingActionSnapshot};
 use crate::workbench::{AttachmentMeta, ComposerState, DEMO_STREAM_CHUNKS, DiffViewMode};
 use crate::write_queue::{QueuedWriteStatus, WriteOutcome};
+
+/// Default timeline day-bucketing offset (UTC+8, see `DesktopAppState::timeline_utc_offset_minutes`).
+pub const DEFAULT_TIMELINE_UTC_OFFSET_MINUTES: i32 = 8 * 60;
+
+/// Unassigned events loaded for the `今日` folio.
+pub const UNASSIGNED_EVENTS_LIMIT: u32 = 50;
+
+/// Events loaded per project dossier timeline.
+pub const PROJECT_EVENTS_LIMIT: u32 = 100;
+
+/// Minimum `⌘K` query length (in chars) before searching `ut-kb`.
+pub const KB_SEARCH_MIN_CHARS: usize = 2;
 
 /// Default TTL (10 minutes) for an approval clicked while offline before it expires without auto-send.
 pub const DEFAULT_OFFLINE_APPROVAL_TTL_MS: i64 = 10 * 60 * 1_000;
@@ -70,34 +84,13 @@ pub const DEMO_SECOND_HUB_ID: &str = "11111111111111111111111111111111";
 /// Loopback endpoint URL for the second fictitious demo hub.
 pub const DEMO_SECOND_HUB_URL: &str = "ws://127.0.0.1:7841/v1/api";
 
-/// Four project workbench tabs defined in 12 §5.1.
+/// What the project route shows (Direction A v8): the single-column narrative dossier, or the
+/// workbench of one of its threads. The old `档案 | 线程 | 发件箱 | 动作` tab bar is gone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ProjectTab {
+pub enum ProjectMode {
     #[default]
-    Threads,
-    Status,
-    Outbox,
-    Actions,
-}
-
-impl ProjectTab {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Threads => "线程",
-            Self::Status => "状态",
-            Self::Outbox => "发件箱",
-            Self::Actions => "动作",
-        }
-    }
-
-    pub const fn test_id(self) -> &'static str {
-        match self {
-            Self::Threads => "tab-threads",
-            Self::Status => "tab-status",
-            Self::Outbox => "tab-outbox",
-            Self::Actions => "tab-actions",
-        }
-    }
+    Dossier,
+    Thread,
 }
 
 /// Top-level route active in the desktop main pane.
@@ -107,10 +100,10 @@ pub enum DesktopRoute {
     Today,
     /// Global main conversation (`console:main`).
     MainChat,
-    /// Project workbench with its 4 operational tabs.
+    /// A project: its narrative dossier, or one of its threads.
     Project {
         project_id: ProjectId,
-        tab: ProjectTab,
+        mode: ProjectMode,
     },
     /// Global waiting queue (`等你 N`).
     Waiting,
@@ -120,12 +113,30 @@ pub enum DesktopRoute {
     Pairing,
 }
 
-/// Width preset for the on-demand right-hand `活页` (Inspector) pane (D26).
+/// Width preset for the on-demand right-hand `活页` (Inspector) pane: its share of the stage
+/// (`½` = 55%, `⅔` = 70%, as in the Direction A v8 prototype).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum InspectorWidth {
+pub enum InspectorWidthPreset {
     #[default]
     Half,
     TwoThirds,
+}
+
+impl InspectorWidthPreset {
+    /// Fraction of the stage (main column + inspector) taken by the inspector.
+    pub const fn fraction(self) -> f32 {
+        match self {
+            Self::Half => 0.55,
+            Self::TwoThirds => 0.70,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Half => "½",
+            Self::TwoThirds => "⅔",
+        }
+    }
 }
 
 /// Active thread artifact tab rendered inside the right-hand `活页` (Inspector) (D26).
@@ -146,33 +157,109 @@ pub enum InspectorState {
     Outbox(OutboxId),
     Approval(ApprovalId),
     ThreadArtifact(ThreadArtifactTab),
+    /// A project timeline (or unassigned) event, read-only evidence card.
+    Event(ProjectEventView),
+    /// A `⌘K` knowledge-base hit, read-only quote card.
+    KbHit(KbHitView),
 }
 
-/// Filter/grouping tab on the `今日` cross-project overview board (D26).
+/// Project board tab on the `今日` folio (Direction A v8: `需关注 | 今日有动静 | 全部项目 | 按分组`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum TodayBoardTab {
+pub enum TodayProjectTab {
     #[default]
     Attention,
+    ActiveToday,
     All,
-    Grouped,
+    ByGroup,
 }
 
-impl TodayBoardTab {
+impl TodayProjectTab {
+    pub const ALL: [Self; 4] = [Self::Attention, Self::ActiveToday, Self::All, Self::ByGroup];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Attention => "需关注",
+            Self::ActiveToday => "今日有动静",
             Self::All => "全部项目",
-            Self::Grouped => "按分组",
+            Self::ByGroup => "按分组",
         }
     }
 
     pub const fn test_id(self) -> &'static str {
         match self {
-            Self::Attention => "today-tab-attention",
-            Self::All => "today-tab-all",
-            Self::Grouped => "today-tab-grouped",
+            Self::Attention => "board-tab-attention",
+            Self::ActiveToday => "board-tab-today",
+            Self::All => "board-tab-all",
+            Self::ByGroup => "board-tab-grouped",
         }
     }
+}
+
+/// Filter pills on the dossier event timeline (`全部 | 卡点 | 决定与推进`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProjectTimelineFilter {
+    #[default]
+    All,
+    Blockers,
+    DecisionsAndProgress,
+}
+
+impl ProjectTimelineFilter {
+    pub const ALL: [Self; 3] = [Self::All, Self::Blockers, Self::DecisionsAndProgress];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Blockers => "卡点",
+            Self::DecisionsAndProgress => "决定与推进",
+        }
+    }
+
+    pub const fn test_id(self) -> &'static str {
+        match self {
+            Self::All => "tl-filter-all",
+            Self::Blockers => "tl-filter-blockers",
+            Self::DecisionsAndProgress => "tl-filter-decisions",
+        }
+    }
+
+    pub fn matches(self, category: ProjectEventCategory) -> bool {
+        match self {
+            Self::All => true,
+            Self::Blockers => category == ProjectEventCategory::Blocker,
+            Self::DecisionsAndProgress => matches!(
+                category,
+                ProjectEventCategory::Decision | ProjectEventCategory::Progress
+            ),
+        }
+    }
+}
+
+/// Intent of the dossier's bottom floating composer (`派活开线程` | `记一笔决定`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DossierComposerMode {
+    #[default]
+    SpawnThread,
+    RecordNote {
+        category: ProjectEventCategory,
+    },
+}
+
+/// Categories a user can pick when recording a note on the dossier timeline.
+pub const NOTE_CATEGORIES: [ProjectEventCategory; 4] = [
+    ProjectEventCategory::Decision,
+    ProjectEventCategory::Blocker,
+    ProjectEventCategory::Progress,
+    ProjectEventCategory::Note,
+];
+
+/// One calendar day of the dossier timeline (`今天` / `昨天` / `YYYY-MM-DD`), newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimelineDayGroup {
+    /// Days since the Unix epoch in the timeline's local offset (stable key).
+    pub day: i64,
+    pub label: String,
+    pub events: Vec<ProjectEventView>,
 }
 
 /// Semantic tone for single-slot in-place toast notifications.
@@ -202,6 +289,8 @@ pub enum PaletteTarget {
     Project(ProjectId),
     Thread(LaneId),
     WaitingItem(String),
+    /// A live `ut-kb` search hit, opened read-only in the `活页`.
+    KbHit(KbHitView),
 }
 
 /// One searchable entry returned by [`DesktopAppState::command_palette_results`].
@@ -356,6 +445,16 @@ enum PendingWriteAction {
     SetProjectGroup {
         group: Option<String>,
     },
+    RefreshBriefing,
+    SaveProjectDefinition {
+        project_id: ProjectId,
+    },
+    AddProjectNote {
+        project_id: ProjectId,
+    },
+    AssignMiscEvent {
+        project_id: ProjectId,
+    },
     RetryOutbox {
         outbox_id: OutboxId,
     },
@@ -494,7 +593,7 @@ pub struct DesktopAppState {
     /// On-demand right-hand `活页` (Inspector) state (D26, pure in-memory).
     pub inspector: Option<InspectorState>,
     /// Current width preset for the right-hand `活页` (Inspector).
-    pub inspector_width: InspectorWidth,
+    pub inspector_width: InspectorWidthPreset,
     /// Dark monochrome graphite theme flag (pure in-memory, not persisted to `cache.json`).
     pub theme_dark: bool,
     /// Left sidebar keyword filter matching project name, group name, or thread title.
@@ -510,7 +609,30 @@ pub struct DesktopAppState {
     /// Whether the sidebar top running/review quick-jump popover is open.
     pub running_popover_open: bool,
     /// Active tab on the `今日` cross-project overview board.
-    pub today_board_tab: TodayBoardTab,
+    pub today_board_tab: TodayProjectTab,
+    /// Latest `今日` briefing (`Query::TodayBriefing`); `None` until the hub has generated one.
+    pub today_briefing: Option<BriefingView>,
+    /// `true` while a `BriefingRefresh` is in flight.
+    pub briefing_refreshing: bool,
+    /// Dossier timelines (`Query::ProjectEvents { project: Some(..) }`), newest first.
+    pub project_events: BTreeMap<ProjectId, Vec<ProjectEventView>>,
+    /// Events the patrol did not assign to a project (`Query::ProjectEvents { project: None }`).
+    pub unassigned_events: Vec<ProjectEventView>,
+    /// Read-only knowledge-base overview (`Query::KbOverview`).
+    pub kb_overview: Option<KbOverviewView>,
+    /// Query last sent to `ut-kb` from `⌘K` (trimmed).
+    pub kb_search_query: String,
+    /// Reply for `kb_search_query`; stale replies for older queries are dropped.
+    pub kb_search_reply: Option<KbSearchReply>,
+    pub kb_search_loading: bool,
+    pub kb_search_error: Option<String>,
+    /// Active filter pill on the dossier timeline.
+    pub timeline_filter: ProjectTimelineFilter,
+    /// Intent of the dossier's floating composer.
+    pub dossier_composer_mode: DossierComposerMode,
+    /// UTC offset used to bucket the timeline into calendar days. The hub sends instants only and
+    /// the UI copy is zh-CN, so it defaults to UTC+8; a device setting can override it.
+    pub timeline_utc_offset_minutes: i32,
     /// Whether the `⌘K` global command palette is open.
     pub command_palette_open: bool,
     /// Current search query inside the `⌘K` global command palette.
@@ -573,6 +695,11 @@ impl Drop for LiveRuntime {
 }
 
 mod approvals;
+mod folio;
+pub use folio::{
+    civil_from_days, event_category_slug, event_follow_up_prompt, format_clock, format_day_label,
+    format_event_category, format_role_name, local_day,
+};
 mod outbox;
 mod persistence;
 mod waiting;

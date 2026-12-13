@@ -9,14 +9,16 @@ use std::task::{Context, Poll};
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    DesktopAppState, InspectorState, InspectorWidth, PaletteTarget, ProjectTab, ThreadArtifactTab,
-    TodayBoardTab, WaitingFilter,
+    DesktopAppState, DossierComposerMode, InspectorState, InspectorWidthPreset, PaletteTarget,
+    ProjectMode, ProjectTimelineFilter, ThreadArtifactTab, TodayProjectTab, WaitingFilter,
+    event_follow_up_prompt,
 };
 use ut_client::blob_spool::UploadWakeup;
 use ut_protocol::api::Decision;
 use ut_protocol::api::types::{
     ActionId, ApprovalId, ClientOpId, DeviceId, ItemId, LaneId, OutboxId, ProjectId,
 };
+use ut_protocol::api::views::{ProjectEventCategory, ProjectEventView};
 
 use crate::ui::controls::pick_directory_async;
 
@@ -149,12 +151,83 @@ impl AppStore {
         self.mutate(DesktopAppState::open_pairing);
     }
 
-    pub(crate) fn open_project(self, project_id: ProjectId, tab: ProjectTab) {
-        self.mutate(|app| app.open_project(project_id, tab));
+    pub(crate) fn open_project(self, project_id: ProjectId, mode: ProjectMode) {
+        self.mutate(|app| app.open_project(project_id, mode));
     }
 
-    pub(crate) fn select_project_tab(self, tab: ProjectTab) {
-        self.mutate(|app| app.select_project_tab(tab));
+    pub(crate) fn set_project_mode(self, mode: ProjectMode) {
+        self.mutate(|app| app.set_project_mode(mode));
+    }
+
+    // ---------------------------------------------------------------- Direction A v8 folio
+
+    pub(crate) fn refresh_briefing(self) {
+        self.mutate(|app| {
+            let _ = app.refresh_briefing();
+        });
+    }
+
+    pub(crate) fn save_project_definition(self, project_id: ProjectId, summary: String) {
+        self.mutate(|app| {
+            let _ = app.save_project_definition(project_id, summary);
+        });
+    }
+
+    pub(crate) fn add_project_note(
+        self,
+        project_id: ProjectId,
+        text: String,
+        category: ProjectEventCategory,
+    ) {
+        self.mutate(|app| {
+            let _ = app.add_project_note(project_id, text, category);
+        });
+    }
+
+    pub(crate) fn assign_misc_event(self, event_id: String, project_id: ProjectId) {
+        self.mutate(|app| {
+            let _ = app.assign_misc_event(event_id, project_id);
+        });
+    }
+
+    pub(crate) fn set_timeline_filter(self, filter: ProjectTimelineFilter) {
+        self.mutate(|app| app.set_timeline_filter(filter));
+    }
+
+    pub(crate) fn set_dossier_composer_mode(self, mode: DossierComposerMode) {
+        self.mutate(|app| app.set_dossier_composer_mode(mode));
+    }
+
+    pub(crate) fn open_event_inspector(self, event: ProjectEventView) {
+        self.mutate(|app| app.open_event_inspector(event));
+    }
+
+    /// Dossier composer submit: `派活开线程` spawns a thread, `记一笔决定` records a timeline note.
+    pub(crate) fn submit_dossier_composer(self, text: String) {
+        let trimmed = text.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (mode, project) =
+            self.read_untracked(|app| (app.dossier_composer_mode, app.active_project_id()));
+        let Some(project_id) = project else {
+            return;
+        };
+        match mode {
+            DossierComposerMode::SpawnThread => self.dispatch_project_thread(trimmed),
+            DossierComposerMode::RecordNote { category } => {
+                self.add_project_note(project_id, trimmed, category);
+            }
+        }
+    }
+
+    /// `开线程跟进`: opens the event's project and starts a thread seeded with the event context.
+    pub(crate) fn follow_up_event(self, event: ProjectEventView) {
+        let Some(project_id) = event.project_id.clone() else {
+            return;
+        };
+        self.open_project(project_id, ProjectMode::Dossier);
+        self.dispatch_project_thread(event_follow_up_prompt(&event));
     }
 
     pub(crate) fn select_thread(self, lane: LaneId) {
@@ -198,7 +271,7 @@ impl AppStore {
         self.mutate(DesktopAppState::toggle_running_popover);
     }
 
-    pub(crate) fn set_today_board_tab(self, tab: TodayBoardTab) {
+    pub(crate) fn set_today_board_tab(self, tab: TodayProjectTab) {
         self.mutate(|app| app.set_today_board_tab(tab));
     }
 
@@ -234,7 +307,7 @@ impl AppStore {
         self.mutate(DesktopAppState::close_inspector);
     }
 
-    pub(crate) fn set_inspector_width(self, width: InspectorWidth) {
+    pub(crate) fn set_inspector_width(self, width: InspectorWidthPreset) {
         self.mutate(|app| app.set_inspector_width(width));
     }
 
@@ -549,12 +622,6 @@ impl AppStore {
 
     pub(crate) fn sync_outbox_to_latest(self, id: OutboxId) {
         self.mutate(|app| app.sync_outbox_to_latest(&id));
-    }
-
-    pub(crate) fn approve_outbox(self, id: OutboxId) {
-        self.mutate(|app| {
-            let _ = app.approve_outbox(&id);
-        });
     }
 
     pub(crate) fn run_outbox_preflight(self, id: OutboxId) {
