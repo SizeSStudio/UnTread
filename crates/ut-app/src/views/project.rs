@@ -897,9 +897,7 @@ fn timeline_section(store: AppStore) -> impl IntoElement {
             move || {
                 text(move || {
                     store.read(|app| {
-                        SharedString::from(if !app.folio_timeline_supported() {
-                            "当前主的协议版本还读不回事件时间线。"
-                        } else if app.timeline_filter == ProjectTimelineFilter::All {
+                        SharedString::from(if app.timeline_filter == ProjectTimelineFilter::All {
                             "还没有事件。巡检、外发和你记下的决定都会出现在这里。"
                         } else {
                             "当前筛选条件下没有匹配事件。"

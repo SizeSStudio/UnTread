@@ -5,7 +5,13 @@ use std::path::PathBuf;
 use ut_protocol::api::project::{ActionRun, AgentRun, OutboundSpec, ProjectFile};
 use ut_protocol::api::roles::RolesFile;
 use ut_protocol::api::types::*;
-use ut_protocol::api::{ClientFrame, Command, Decision, HubFrame, Reply, WriteAck, WriteResult};
+use ut_protocol::api::views::{
+    BriefingView, KbOverviewView, KbSearchReply, ProjectEventCategory, ProjectEventView,
+    ProjectEventsReply, TodayBriefingReply,
+};
+use ut_protocol::api::{
+    ClientFrame, Command, Decision, HubFrame, QueryResult, Reply, WriteAck, WriteResult,
+};
 use ut_protocol::node::{
     AgentEvent, AgentEventFrame, BridgeGrant, Fence, NodeCmd, NodeCommand, NodeFrame, TurnInput,
 };
@@ -206,6 +212,75 @@ fn hub_reply_roundtrips() {
     };
     let s = serde_json::to_string(&frame).unwrap();
     assert_eq!(serde_json::from_str::<HubFrame>(&s).unwrap(), frame);
+}
+
+#[test]
+fn every_folio_query_result_roundtrips_through_internal_tags() {
+    let event = ProjectEventView {
+        id: "evt_1".into(),
+        project_id: Some(ProjectId::from("proj_1")),
+        category: ProjectEventCategory::Note,
+        title: "决定".into(),
+        summary: "保留这条备注".into(),
+        source: "user".into(),
+        occurred_at: 1_700_000_000_000,
+        thread_id: None,
+        outbox_id: None,
+        quote: Some("原话".into()),
+    };
+    let briefing = BriefingView {
+        date_label: "2026-12-13".into(),
+        generated_at: 1_700_000_000_000,
+        verdict: "继续推进".into(),
+        must_reply_count: 2,
+        source_label: "巡检".into(),
+        whisper: Some("留意卡点".into()),
+    };
+    let results = [
+        QueryResult::ProjectEvents(ProjectEventsReply { events: vec![] }),
+        QueryResult::ProjectEvents(ProjectEventsReply {
+            events: vec![event],
+        }),
+        QueryResult::TodayBriefing(TodayBriefingReply { briefing: None }),
+        QueryResult::TodayBriefing(TodayBriefingReply {
+            briefing: Some(briefing),
+        }),
+        QueryResult::KbOverview(KbOverviewView {
+            engine: "ut-kb".into(),
+            freshness: "fresh".into(),
+            last_updated_at: None,
+            entities: 1,
+            documents: 2,
+            chunks: 3,
+            events: 4,
+            claims: 5,
+            capture_pending: 0,
+            source: "local".into(),
+        }),
+        QueryResult::KbSearch(KbSearchReply {
+            hits: vec![],
+            source: "local".into(),
+            freshness: "fresh".into(),
+            last_updated_at: None,
+        }),
+    ];
+    for result in results {
+        let frame = HubFrame::Reply {
+            id: 9,
+            reply: Box::new(Reply::Ok {
+                result: result.clone(),
+            }),
+        };
+        let json = serde_json::to_value(&frame).expect("folio result must serialize");
+        assert!(json["reply"]["result"]["q"].is_string(), "{json}");
+        assert_eq!(serde_json::from_value::<HubFrame>(json).unwrap(), frame);
+
+        let encoded = serde_json::to_string(&result).expect("query result must serialize");
+        assert_eq!(
+            serde_json::from_str::<QueryResult>(&encoded).unwrap(),
+            result
+        );
+    }
 }
 
 #[test]

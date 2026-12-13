@@ -809,18 +809,10 @@ fn briefing_band(store: AppStore) -> impl IntoElement {
                     .justify_between()
                     .gap_3()
                     .child(
-                        text(move || {
-                            store.read(|app| {
-                                SharedString::from(if app.folio_timeline_supported() {
-                                    "今天还没有早报。生成后会汇总卡点、待回和外发。"
-                                } else {
-                                    "当前主的协议版本还读不回早报内容；生成仍会在主上完成。"
-                                })
-                            })
-                        })
-                        .test_id("briefing-empty")
-                        .text_sm()
-                        .text_color(ui::muted_fg),
+                        text("今天还没有早报。生成后会汇总卡点、待回和外发。")
+                            .test_id("briefing-empty")
+                            .text_sm()
+                            .text_color(ui::muted_fg),
                     )
                     .child(action_button(
                         "briefing-generate-btn",
@@ -1165,15 +1157,7 @@ fn misc_band(store: AppStore) -> impl IntoElement {
         .child(when(
             move || events.with(Vec::is_empty),
             move || {
-                text(move || {
-                    store.read(|app| {
-                        SharedString::from(if app.folio_timeline_supported() {
-                            "没有未归项事件。"
-                        } else {
-                            "当前主的协议版本还读不回未归项事件。"
-                        })
-                    })
-                })
+                text("没有未归项事件。")
                 .test_id("misc-empty")
                 .text_sm()
                 .text_color(ui::muted_fg)

@@ -229,8 +229,8 @@ pub enum QueryResult {
     TaskGet(TaskView),
     ReviewList(ReviewsPage),
     ReviewGet(ReviewView),
-    ProjectEvents(Vec<ProjectEventView>),
-    TodayBriefing(Option<BriefingView>),
+    ProjectEvents(ProjectEventsReply),
+    TodayBriefing(TodayBriefingReply),
     KbOverview(KbOverviewView),
     KbSearch(KbSearchReply),
 }

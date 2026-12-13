@@ -6,7 +6,8 @@ use serde_json::Value;
 use ut_protocol::api::types::DeviceId;
 use ut_protocol::api::views::NodeView;
 use ut_protocol::api::views::{
-    ApprovalStatus, ApprovalsPage, OutboxPage, ReviewsPage, TasksPage, ThreadsPage,
+    ApprovalStatus, ApprovalsPage, OutboxPage, ProjectEventsReply, ReviewsPage, TasksPage,
+    ThreadsPage, TodayBriefingReply,
 };
 use ut_protocol::api::{ApiError, Bootstrap, ErrorCode, ItemsPage, Query, QueryResult, Reply};
 
@@ -196,10 +197,14 @@ fn run(
         Query::ReviewGet { review } => QueryResult::ReviewGet(
             views::review(c, &review.0)?.ok_or_else(|| QErr::Api(Box::new(not_found("review"))))?,
         ),
-        Query::ProjectEvents { project, limit: l } => QueryResult::ProjectEvents(
-            views::project_events(c, project.as_ref().map(|p| p.0.as_str()), limit(l))?,
-        ),
-        Query::TodayBriefing => QueryResult::TodayBriefing(views::today_briefing(c)?),
+        Query::ProjectEvents { project, limit: l } => {
+            QueryResult::ProjectEvents(ProjectEventsReply {
+                events: views::project_events(c, project.as_ref().map(|p| p.0.as_str()), limit(l))?,
+            })
+        }
+        Query::TodayBriefing => QueryResult::TodayBriefing(TodayBriefingReply {
+            briefing: views::today_briefing(c)?,
+        }),
         Query::KbOverview => QueryResult::KbOverview(kb_overview(api)?),
         Query::KbSearch {
             query,
