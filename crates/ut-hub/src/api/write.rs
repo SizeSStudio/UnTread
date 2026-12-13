@@ -305,6 +305,54 @@ fn active_run(tx: &WriteTx<'_>, lane: &str) -> rusqlite::Result<Option<RunId>> {
         .map(|o| o.map(RunId))
 }
 
+/// `/`-separated, `.` and `..` folded, no trailing slash: enough to compare a project dir with a
+/// thread's workdir as text (the directory lives on a node, not here).
+fn norm_dir(p: &str) -> String {
+    let p = p.trim().replace('\\', "/");
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." if parts.last().is_some_and(|l| *l != "..") => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    let body = parts.join("/");
+    if p.starts_with('/') {
+        format!("/{body}")
+    } else {
+        body
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn norm_dir_for_tests(p: &str) -> String {
+    norm_dir(p)
+}
+
+/// The `branch` the project file sets on the `dirs` entry that is `workdir` (relative entries resolve
+/// against the project root).
+fn dir_default_branch(root: &str, config_json: &str, workdir: &str) -> Option<String> {
+    let file: ut_protocol::api::project::ProjectFile = serde_json::from_str(config_json).ok()?;
+    let want = norm_dir(workdir);
+    file.dirs.iter().find_map(|d| {
+        let b = d
+            .branch
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())?;
+        let path = d.path.trim();
+        let abs = if path.starts_with('/') || path.contains(':') {
+            path.to_owned()
+        } else {
+            format!("{root}/{path}")
+        };
+        (norm_dir(&abs) == want).then(|| b.to_owned())
+    })
+}
+
 fn apply(
     tx: &WriteTx<'_>,
     api: &Api,
@@ -322,13 +370,13 @@ fn apply(
             branch,
             worktree,
         } => {
-            let proj: Option<(Option<String>, String, String)> = match project {
+            let proj: Option<(Option<String>, String, String, Option<String>)> = match project {
                 Some(p) => Some(
                     tx.prepare_cached(
-                        "SELECT node_id, root_path, default_role FROM projects
+                        "SELECT node_id, root_path, default_role, config_json FROM projects
                          WHERE id = ?1 AND archived_at IS NULL",
                     )?
-                    .query_row([&p.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .query_row([&p.0], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
                     .optional()?
                     .ok_or_else(|| err(ErrorCode::NotFound, "no such project"))?,
                 ),
@@ -344,6 +392,16 @@ fn apply(
             let path = workdir
                 .clone()
                 .or_else(|| proj.as_ref().map(|p| p.1.clone()));
+            // No branch asked for: the project's `dirs[].branch` for that directory, if it sets one.
+            let branch = branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|b| !b.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let (_, root, _, config) = proj.as_ref()?;
+                    dir_default_branch(root, config.as_deref()?, path.as_deref()?)
+                });
             let mut spec = LaneSpec::new(
                 ids::new_thread_lane(),
                 ThreadKind::General,
@@ -362,11 +420,7 @@ fn apply(
                     .and_then(|p| p.0.clone())
                     .map(ut_protocol::api::types::DeviceId),
                 path,
-                branch: branch
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|b| !b.is_empty())
-                    .map(|b| b.chars().take(200).collect()),
+                branch: branch.as_deref().map(|b| b.chars().take(200).collect()),
                 worktree: *worktree,
             });
             if spec.workdir.is_none() && (*worktree || branch.is_some()) {

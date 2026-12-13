@@ -2116,3 +2116,84 @@ async fn thread_handoff_carries_a_summary_and_compact_needs_a_session() {
     );
     assert_eq!(e.code, ErrorCode::NotFound);
 }
+
+/// A project dir's `branch` is the default for threads opened on that dir; an explicit branch wins, and
+/// a dir that sets none (or another dir) gets none.
+#[tokio::test]
+async fn thread_create_inherits_the_project_dirs_default_branch() {
+    let h = hub().await;
+    let (mut c, _, _) = ready(&h).await;
+    let config = serde_json::json!({
+        "version": 1,
+        "name": "Harbor Roster",
+        "dirs": [
+            { "path": ".", "branch": "develop" },
+            { "path": "../harbor-docs", "kind": "docs" },
+            { "path": "./tools/../sync", "branch": "release/2" }
+        ]
+    })
+    .to_string();
+    exec(
+        &h.api,
+        format!(
+            "INSERT INTO projects(id, slug, name, root_path, config_json, default_role, created_at, updated_at)
+             VALUES ('pj_harbor', 'harbor', 'Harbor Roster', '/work/harbor', '{config}', 'main', 1, 1);"
+        ),
+    )
+    .await;
+    let mut n = 0;
+    let mut create = async |workdir: Option<&str>, branch: Option<&str>| {
+        n += 1;
+        let ack = written(
+            c.write(
+                &format!("b{n}"),
+                Command::ThreadCreate {
+                    project: Some(ProjectId("pj_harbor".into())),
+                    title: None,
+                    role: None,
+                    agent: None,
+                    workdir: workdir.map(Into::into),
+                    branch: branch.map(Into::into),
+                    worktree: true,
+                },
+            )
+            .await,
+        );
+        let WriteResult::ThreadCreated { lane } = ack.result else {
+            panic!("{ack:?}")
+        };
+        let Reply::Ok {
+            result: QueryResult::ThreadGet(t),
+        } = c.query(Query::ThreadGet { lane }).await
+        else {
+            panic!()
+        };
+        t.workdir.expect("workdir").branch
+    };
+    // Project root (no workdir given) → dirs[0].branch.
+    assert_eq!(create(None, None).await.as_deref(), Some("develop"));
+    // Blank counts as none.
+    assert_eq!(create(None, Some("  ")).await.as_deref(), Some("develop"));
+    // Explicit branch wins.
+    assert_eq!(
+        create(None, Some("feat/night-shift")).await.as_deref(),
+        Some("feat/night-shift")
+    );
+    // A relative dir with its own branch, matched after `.` / `..` folding.
+    assert_eq!(
+        create(Some("/work/harbor/sync/"), None).await.as_deref(),
+        Some("release/2")
+    );
+    // A dir with no branch, and a directory the file does not list: none.
+    assert_eq!(create(Some("/work/harbor-docs"), None).await, None);
+    assert_eq!(create(Some("/elsewhere"), None).await, None);
+}
+
+#[test]
+fn norm_dir_folds_dots_and_separators() {
+    use crate::api::write::norm_dir_for_tests as norm;
+    assert_eq!(norm("/work/harbor/./tools/../sync/"), "/work/harbor/sync");
+    assert_eq!(norm("/work/harbor/../harbor-docs"), "/work/harbor-docs");
+    assert_eq!(norm("C:\\work\\harbor\\"), "C:/work/harbor");
+    assert_eq!(norm("rel/./x"), "rel/x");
+}

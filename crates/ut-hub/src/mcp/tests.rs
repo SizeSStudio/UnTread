@@ -1668,6 +1668,7 @@ async fn gitlab_host_enters_destination_hash_and_card_and_sources_match_channel(
         name: "Demo".into(),
         slug: None,
         group: None,
+        aliases: vec![],
         dirs: vec![],
         sources: vec![
             ut_protocol::api::project::SourceSpec::Github {
@@ -3063,6 +3064,7 @@ async fn gitlab_host_rejects_path_query_fragment_userinfo_whitespace_and_checks_
             name: "Demo".into(),
             slug: None,
             group: None,
+            aliases: vec![],
             dirs: vec![],
             sources: vec![ut_protocol::api::project::SourceSpec::Gitlab {
                 id: ut_protocol::api::types::SourceId("gl".into()),
@@ -3112,6 +3114,7 @@ async fn gitlab_host_rejects_path_query_fragment_userinfo_whitespace_and_checks_
             name: "Demo".into(),
             slug: None,
             group: None,
+            aliases: vec![],
             dirs: vec![],
             sources: vec![ut_protocol::api::project::SourceSpec::Gitlab {
                 id: ut_protocol::api::types::SourceId("gl".into()),
@@ -3160,6 +3163,7 @@ async fn gitlab_host_rejects_path_query_fragment_userinfo_whitespace_and_checks_
             name: "Demo".into(),
             slug: None,
             group: None,
+            aliases: vec![],
             dirs: vec![],
             sources: vec![ut_protocol::api::project::SourceSpec::Github {
                 id: ut_protocol::api::types::SourceId(sid.into()),
