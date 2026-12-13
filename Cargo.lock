@@ -6545,6 +6545,7 @@ dependencies = [
 name = "ut-kb"
 version = "0.30.0"
 dependencies = [
+ "flate2",
  "hex",
  "rusqlite",
  "serde",

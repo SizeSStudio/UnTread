@@ -1,11 +1,20 @@
+use flate2::{Compression, write::GzEncoder};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::fs;
+use std::io::Write;
 use tempfile::TempDir;
 use ut_kb::importer::Importer;
 use ut_kb::parity::{compare, compare_with_vault};
 use ut_kb::search::{browse, evidence_bundle, search};
+use ut_kb::vault::FileBlobStore;
 use ut_kb::{AccessScope, Lifecycle, Store};
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(data).unwrap();
+    encoder.finish().unwrap()
+}
 
 fn legacy_db(dir: &TempDir) -> std::path::PathBuf {
     let path = dir.path().join("legacy.sqlite");
@@ -115,13 +124,93 @@ fn vault_missing_is_reported_but_corruption_fails() {
     let expected_hash = hex::encode(Sha256::digest(b"virtual vault blob"));
     let hash_path = vault.join("work").join(&expected_hash[..2]);
     fs::create_dir_all(&hash_path).unwrap();
-    fs::write(hash_path.join(&expected_hash), b"wrong bytes").unwrap();
+    let blob_path = hash_path.join(&expected_hash);
+    fs::write(&blob_path, b"virtual vault blob").unwrap();
+    let store = FileBlobStore::new(&vault);
+    assert_eq!(
+        store
+            .get(ut_kb::vault::VaultNamespace::Work, &expected_hash)
+            .unwrap(),
+        b"virtual vault blob"
+    );
+    assert_eq!(
+        Importer::default()
+            .verify_vault(&destination, &vault)
+            .unwrap(),
+        1
+    );
+    let report = compare_with_vault(&source, &pool, Some(&vault)).unwrap();
+    assert!(report.vault_hashes_match);
+    assert_eq!(report.vault_blobs_verified_local, 1);
+
+    fs::write(blob_path, b"wrong bytes").unwrap();
     let report = compare_with_vault(&source, &pool, Some(&vault)).unwrap();
     assert!(!report.vault_hashes_match);
     let error = Importer::default()
         .verify_vault_report(&destination, &vault)
         .unwrap_err();
     assert!(error.to_string().contains("vault hash mismatch"));
+}
+
+#[test]
+fn raw_and_gzip_vault_blobs_pass_import_and_parity() {
+    let dir = TempDir::new().unwrap();
+    let source = legacy_db(&dir);
+    let destination = Store::create(dir.path().join("ut-kb.sqlite")).unwrap();
+    Importer::default()
+        .import_legacy(&source, &destination)
+        .unwrap();
+    let plaintext = b"virtual vault blob";
+    let expected_hash = hex::encode(Sha256::digest(plaintext));
+    let vault = dir.path().join("vault");
+    let hash_path = vault.join("work").join(&expected_hash[..2]);
+    fs::create_dir_all(&hash_path).unwrap();
+    fs::write(hash_path.join(&expected_hash), gzip(plaintext)).unwrap();
+
+    let store = FileBlobStore::new(&vault);
+    assert_eq!(
+        store
+            .get(ut_kb::vault::VaultNamespace::Work, &expected_hash)
+            .unwrap(),
+        plaintext
+    );
+    let verification = Importer::default()
+        .verify_vault_report(&destination, &vault)
+        .unwrap();
+    assert_eq!(verification.verified, 1);
+    assert_eq!(verification.missing_local, 0);
+    let report =
+        compare_with_vault(&source, &destination.read_pool().unwrap(), Some(&vault)).unwrap();
+    assert!(report.vault_hashes_match);
+    assert_eq!(report.vault_blobs_verified_local, 1);
+    assert_eq!(report.vault_blobs_missing_local, 0);
+}
+
+#[test]
+fn corrupted_or_wrong_gzip_fails_import_and_parity_closed() {
+    for bytes in [gzip(b"wrong plaintext"), b"\x1f\x8bcorrupt".to_vec()] {
+        let dir = TempDir::new().unwrap();
+        let source = legacy_db(&dir);
+        let destination = Store::create(dir.path().join("ut-kb.sqlite")).unwrap();
+        Importer::default()
+            .import_legacy(&source, &destination)
+            .unwrap();
+        let expected_hash = hex::encode(Sha256::digest(b"virtual vault blob"));
+        let vault = dir.path().join("vault");
+        let hash_path = vault.join("work").join(&expected_hash[..2]);
+        fs::create_dir_all(&hash_path).unwrap();
+        fs::write(hash_path.join(&expected_hash), bytes).unwrap();
+
+        assert!(
+            Importer::default()
+                .verify_vault(&destination, &vault)
+                .is_err()
+        );
+        let report =
+            compare_with_vault(&source, &destination.read_pool().unwrap(), Some(&vault)).unwrap();
+        assert!(!report.vault_hashes_match);
+        assert_eq!(report.vault_blobs_verified_local, 0);
+    }
 }
 
 #[test]
