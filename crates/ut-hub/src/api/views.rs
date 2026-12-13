@@ -967,6 +967,98 @@ pub fn lane_tool_diff(c: &Connection, lane: &str) -> rusqlite::Result<DiffPayloa
     })
 }
 
+fn public_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let prefix = if i + 3 <= chars.len() {
+            chars[i..i + 3].iter().collect::<String>()
+        } else {
+            String::new()
+        };
+        if matches!(prefix.as_str(), "oc_" | "ou_" | "om_" | "pj_" | "pe_") {
+            out.push_str("相关事项");
+            i += 3;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '_' | '-'))
+            {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.trim().to_owned()
+}
+
+fn concise_title(text: &str) -> String {
+    let text = public_text(text);
+    let first = text
+        .char_indices()
+        .find(|(_, ch)| matches!(ch, '。' | '！' | '？' | '.' | '!' | '?' | '\n'))
+        .map_or(text.as_str(), |(i, _)| &text[..i]);
+    let mut chars: Vec<char> = first.trim().chars().take(48).collect();
+    if chars.len() == 48
+        && chars.last().is_some_and(|ch| ch.is_ascii_alphanumeric())
+        && first
+            .chars()
+            .nth(48)
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+        && let Some(boundary) = chars.iter().rposition(|ch| ch.is_whitespace())
+    {
+        chars.truncate(boundary);
+    }
+    let title: String = chars.into_iter().collect();
+    if title.is_empty() {
+        "未命名事项".into()
+    } else {
+        title
+    }
+}
+
+fn quote_if_distinct(raw: Option<String>, summary: &str, title: &str) -> Option<String> {
+    let quote = raw
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| public_text(&s))
+        .filter(|s| !s.is_empty());
+    quote.or_else(|| {
+        (summary != title && summary.chars().count() > title.chars().count())
+            .then(|| summary.to_owned())
+    })
+}
+
+fn public_source(source: &str, fallback: &str) -> String {
+    match source.to_ascii_lowercase().as_str() {
+        s if s.starts_with("feishu") => "feishu".into(),
+        s if s.starts_with("mail") || s.starts_with("email") => "email".into(),
+        s if s.starts_with("github") => "github".into(),
+        s if s.starts_with("gitlab") => "gitlab".into(),
+        "owner" => "owner".into(),
+        "patrol" => "patrol".into(),
+        "outbox" => "outbox".into(),
+        _ => fallback.into(),
+    }
+}
+
+fn message_quote(c: &Connection, msg_ids_json: &str) -> rusqlite::Result<Option<String>> {
+    let mut stmt = c.prepare_cached(
+        "SELECT text FROM messages
+         WHERE id IN (SELECT value FROM json_each(?1)) ORDER BY ts, id",
+    )?;
+    let texts: Vec<String> = stmt
+        .query_map([msg_ids_json], |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    let quote = texts
+        .into_iter()
+        .map(|text| public_text(&text))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok((!quote.is_empty()).then_some(quote))
+}
+
 pub fn project_events(
     c: &Connection,
     project: Option<&str>,
@@ -978,113 +1070,126 @@ pub fn project_events(
          FROM project_events WHERE (?1 IS NULL AND project_id IS NULL) OR project_id = ?1
          ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT ?2",
     )?;
-    out.extend(
-        stmt.query_map(params![project, i64::from(limit)], |r| {
-            Ok(ProjectEventView {
-                id: r.get(0)?,
-                project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
-                category: wire_parse(&r.get::<_, String>(2)?)
-                    .unwrap_or(ProjectEventCategory::Other),
-                title: r.get(3)?,
-                summary: r.get(4)?,
-                source: r.get(5)?,
-                occurred_at: r.get(6)?,
-                thread_id: r.get::<_, Option<String>>(7)?.map(LaneId),
-                outbox_id: r.get::<_, Option<String>>(8)?.map(OutboxId),
-                quote: r.get(9)?,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?,
-    );
+    for row in stmt.query_map(params![project, i64::from(limit)], |r| {
+        let raw_title: String = r.get(3)?;
+        let summary = public_text(&r.get::<_, String>(4)?);
+        let title = concise_title(if raw_title.trim().is_empty() {
+            &summary
+        } else {
+            &raw_title
+        });
+        let quote = quote_if_distinct(r.get(9)?, &summary, &title);
+        Ok(ProjectEventView {
+            id: r.get(0)?,
+            project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
+            category: wire_parse(&r.get::<_, String>(2)?).unwrap_or(ProjectEventCategory::Other),
+            title,
+            summary,
+            source: public_source(&r.get::<_, String>(5)?, "owner"),
+            occurred_at: r.get(6)?,
+            thread_id: r.get::<_, Option<String>>(7)?.map(LaneId),
+            outbox_id: r.get::<_, Option<String>>(8)?.map(OutboxId),
+            quote,
+        })
+    })? {
+        out.push(row?);
+    }
 
     // The legacy event ledger is also part of the project timeline; it is the source for
     // unassigned events until the owner assigns them.
     let mut stmt = c.prepare_cached(
-        "SELECT id, project_id, kind, summary, source, created_at FROM events
+        "SELECT id, project_id, kind, summary, source, msg_ids_json, created_at FROM events
          WHERE (?1 IS NULL AND project_id IS NULL) OR project_id = ?1
          ORDER BY created_at DESC LIMIT ?2",
     )?;
-    out.extend(
-        stmt.query_map(params![project, i64::from(limit)], |r| {
-            let kind: String = r.get(2)?;
-            let category = match kind.as_str() {
-                "decision" => ProjectEventCategory::Decision,
-                "progress" => ProjectEventCategory::Progress,
-                "risk" => ProjectEventCategory::Blocker,
-                "commitment" => ProjectEventCategory::Decision,
-                _ => ProjectEventCategory::External,
-            };
-            let id: i64 = r.get(0)?;
-            let summary: String = r.get(3)?;
-            Ok(ProjectEventView {
-                id: format!("event:{id}"),
-                project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
-                category,
-                title: summary.chars().take(120).collect(),
-                summary,
-                source: r.get(4)?,
-                occurred_at: r.get(5)?,
-                thread_id: None,
-                outbox_id: None,
-                quote: None,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?,
-    );
+    for row in stmt.query_map(params![project, i64::from(limit)], |r| {
+        let kind: String = r.get(2)?;
+        let category = match kind.as_str() {
+            "decision" => ProjectEventCategory::Decision,
+            "progress" => ProjectEventCategory::Progress,
+            "risk" => ProjectEventCategory::Blocker,
+            "commitment" => ProjectEventCategory::Decision,
+            _ => ProjectEventCategory::External,
+        };
+        let id: i64 = r.get(0)?;
+        let summary = public_text(&r.get::<_, String>(3)?);
+        let title = concise_title(&summary);
+        let quote = message_quote(c, &r.get::<_, String>(5)?)?;
+        Ok(ProjectEventView {
+            id: format!("event:{id}"),
+            project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
+            category,
+            title: title.clone(),
+            summary: summary.clone(),
+            source: public_source(&r.get::<_, String>(4)?, "feishu"),
+            occurred_at: r.get(6)?,
+            thread_id: None,
+            outbox_id: None,
+            quote: quote_if_distinct(quote, &summary, &title),
+        })
+    })? {
+        out.push(row?);
+    }
     let mut stmt = c.prepare_cached(
-        "SELECT id, project_id, target_display, status, updated_at FROM outbox
+        "SELECT id, project_id, target_display, status, body, updated_at FROM outbox
          WHERE (?1 IS NULL AND project_id IS NULL) OR project_id = ?1
          ORDER BY updated_at DESC LIMIT ?2",
     )?;
-    out.extend(
-        stmt.query_map(params![project, i64::from(limit)], |r| {
-            let id: String = r.get(0)?;
-            let target: String = r.get(2)?;
-            let status: String = r.get(3)?;
-            Ok(ProjectEventView {
-                id: format!("outbox:{id}"),
-                project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
-                category: ProjectEventCategory::Outbox,
-                title: format!("外发 · {target}"),
-                summary: format!("外发状态：{}", outbox_status_label(&status)),
-                source: "outbox".into(),
-                occurred_at: r.get(4)?,
-                thread_id: None,
-                outbox_id: Some(OutboxId(id)),
-                quote: None,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?,
-    );
+    for row in stmt.query_map(params![project, i64::from(limit)], |r| {
+        let id: String = r.get(0)?;
+        let target = public_text(&r.get::<_, String>(2)?);
+        let status: String = r.get(3)?;
+        let summary = format!("外发状态：{}", outbox_status_label(&status));
+        Ok(ProjectEventView {
+            id: format!("outbox:{id}"),
+            project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
+            category: ProjectEventCategory::Outbox,
+            title: concise_title(&format!("外发 · {target}")),
+            summary,
+            source: "outbox".into(),
+            occurred_at: r.get(5)?,
+            thread_id: None,
+            outbox_id: Some(OutboxId(id)),
+            quote: quote_if_distinct(r.get(4)?, "", ""),
+        })
+    })? {
+        out.push(row?);
+    }
     let mut stmt = c.prepare_cached(
-        "SELECT id, project_id, status, COALESCE(summary, ''), COALESCE(ended_at, started_at)
+        "SELECT id, project_id, status, COALESCE(summary, ''), page_md, error, COALESCE(ended_at, started_at)
          FROM patrols WHERE (?1 IS NULL AND project_id IS NULL) OR project_id = ?1
          ORDER BY started_at DESC LIMIT ?2",
     )?;
-    out.extend(
-        stmt.query_map(params![project, i64::from(limit)], |r| {
-            let id: i64 = r.get(0)?;
-            let status: String = r.get(2)?;
-            let summary: String = r.get(3)?;
-            Ok(ProjectEventView {
-                id: format!("patrol:{id}"),
-                project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
-                category: ProjectEventCategory::Patrol,
-                title: "项目巡检".into(),
-                summary: if summary.is_empty() {
-                    format!("巡检状态：{}", patrol_status_label(&status))
-                } else {
-                    summary
-                },
-                source: "patrol".into(),
-                occurred_at: r.get(4)?,
-                thread_id: None,
-                outbox_id: None,
-                quote: None,
-            })
-        })?
-        .collect::<Result<Vec<_>, _>>()?,
-    );
+    for row in stmt.query_map(params![project, i64::from(limit)], |r| {
+        let id: i64 = r.get(0)?;
+        let status: String = r.get(2)?;
+        let raw_summary: String = r.get(3)?;
+        let summary = if raw_summary.trim().is_empty() {
+            format!("巡检状态：{}", patrol_status_label(&status))
+        } else {
+            public_text(&raw_summary)
+        };
+        let title = concise_title(&summary);
+        let page_md: Option<String> = r.get(4)?;
+        let error: Option<String> = r.get(5)?;
+        let raw_quote = page_md
+            .filter(|body| body.chars().count() > summary.chars().count())
+            .or(error.filter(|body| !body.trim().is_empty()));
+        Ok(ProjectEventView {
+            id: format!("patrol:{id}"),
+            project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
+            category: ProjectEventCategory::Patrol,
+            title: title.clone(),
+            summary: summary.clone(),
+            source: "patrol".into(),
+            occurred_at: r.get(6)?,
+            thread_id: None,
+            outbox_id: None,
+            quote: quote_if_distinct(raw_quote, &summary, &title),
+        })
+    })? {
+        out.push(row?);
+    }
     out.sort_by(|a, b| {
         b.occurred_at
             .cmp(&a.occurred_at)
@@ -1094,53 +1199,256 @@ pub fn project_events(
     Ok(out)
 }
 
-pub fn today_briefing(c: &Connection) -> rusqlite::Result<Option<BriefingView>> {
-    if let Some(view) = c
-        .prepare_cached(
-            "SELECT date_label, generated_at, verdict, must_reply_count, source_label, whisper
-         FROM briefings ORDER BY generated_at DESC LIMIT 1",
-        )?
-        .query_row([], |r| {
-            Ok(BriefingView {
-                date_label: r.get(0)?,
-                generated_at: r.get(1)?,
-                verdict: r.get(2)?,
-                must_reply_count: r.get::<_, i64>(3)?.max(0) as u32,
-                source_label: r.get(4)?,
-                whisper: r.get(5)?,
-            })
-        })
-        .optional()?
+#[derive(Default)]
+struct BriefingFacts {
+    must_reply: u32,
+    waiting_projects: Vec<String>,
+    blockers: Vec<String>,
+    active_24h: Vec<(String, i64, Option<String>)>,
+    active_7d: Vec<(String, i64, Option<String>)>,
+    unassigned_events: u32,
+}
+
+fn distinct_names(names: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for name in names
+        .into_iter()
+        .map(|name| public_text(&name))
+        .filter(|name| !name.is_empty())
     {
-        return Ok(Some(sanitize_briefing(view)));
+        if !out.iter().any(|existing| existing == &name) {
+            out.push(name);
+        }
     }
+    out
+}
+
+fn quoted_names(names: &[String], max: usize) -> String {
+    let names = names
+        .iter()
+        .take(max)
+        .map(|name| format!("「{name}」"))
+        .collect::<Vec<_>>();
+    match names.as_slice() {
+        [] => "暂无具体项目".into(),
+        [one] => one.clone(),
+        _ => format!("{}等", names.join("、")),
+    }
+}
+
+fn latest_patrol_verdict(c: &Connection, project_id: &str) -> rusqlite::Result<Option<String>> {
+    c.prepare_cached(
+        "SELECT status, COALESCE(summary, error, '') FROM patrols
+         WHERE project_id = ?1 ORDER BY started_at DESC LIMIT 1",
+    )?
+    .query_row([project_id], |r| {
+        let status: String = r.get(0)?;
+        let detail: String = r.get(1)?;
+        let status = patrol_status_label(&status);
+        Ok(if detail.trim().is_empty() {
+            status.to_owned()
+        } else {
+            format!("{status}：{}", concise_title(&detail))
+        })
+    })
+    .optional()
+}
+
+fn briefing_facts(c: &Connection, now: i64) -> rusqlite::Result<BriefingFacts> {
     let must_reply: i64 = c.query_row(
         "SELECT
            (SELECT COUNT(*) FROM approvals WHERE status = 'pending')
-         + (SELECT COUNT(*) FROM outbox WHERE status = 'awaiting_auth')
+         + (SELECT COUNT(*) FROM outbox
+              WHERE status IN ('queued_unsent', 'awaiting_auth', 'failed', 'unknown')
+                AND (status <> 'queued_unsent' OR approval_id IS NULL))
          + (SELECT COUNT(*) FROM tasks WHERE status = 'needs_you')
          + (SELECT COUNT(*) FROM deliveries WHERE status = 'pending')",
         [],
         |r| r.get(0),
     )?;
-    let projects: i64 = c.query_row(
-        "SELECT COUNT(*) FROM projects WHERE archived_at IS NULL",
+    let mut waiting_projects = Vec::new();
+    let mut stmt = c.prepare_cached(
+        "SELECT p.name FROM approvals a
+         LEFT JOIN lanes l ON l.id = a.origin_lane
+         LEFT JOIN projects p ON p.id = l.project_id
+         WHERE a.status = 'pending'
+         UNION ALL
+         SELECT p.name FROM outbox o
+         LEFT JOIN projects p ON p.id = o.project_id
+         WHERE o.status IN ('queued_unsent', 'awaiting_auth', 'failed', 'unknown')
+         ORDER BY 1 LIMIT 8",
+    )?;
+    for row in stmt.query_map([], |r| r.get::<_, Option<String>>(0))? {
+        if let Some(name) = row? {
+            waiting_projects.push(name);
+        }
+    }
+
+    let mut blockers = Vec::new();
+    let mut stmt = c.prepare_cached(
+        "SELECT p.name, e.summary FROM events e
+         JOIN projects p ON p.id = e.project_id
+         WHERE e.state = 'open' AND e.kind IN ('risk', 'deadline')
+         ORDER BY e.created_at DESC LIMIT 4",
+    )?;
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (name, summary) = row?;
+        blockers.push(format!(
+            "{}：{}",
+            public_text(&name),
+            concise_title(&summary)
+        ));
+    }
+    let mut stmt = c.prepare_cached(
+        "SELECT p.name, COALESCE(pa.summary, pa.error, '巡检失败') FROM patrols pa
+         JOIN projects p ON p.id = pa.project_id
+         WHERE pa.status = 'failed'
+           AND pa.id = (SELECT p2.id FROM patrols p2 WHERE p2.project_id = pa.project_id ORDER BY p2.started_at DESC LIMIT 1)
+         ORDER BY pa.started_at DESC LIMIT 4",
+    )?;
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (name, summary) = row?;
+        blockers.push(format!(
+            "{}巡检失败：{}",
+            public_text(&name),
+            concise_title(&summary)
+        ));
+    }
+
+    let mut active_24h = Vec::new();
+    let mut active_7d = Vec::new();
+    let mut stmt = c.prepare_cached(
+        "SELECT p.id, p.name,
+           (SELECT COUNT(*) FROM project_events e WHERE e.project_id = p.id AND e.occurred_at >= ?1)
+         + (SELECT COUNT(*) FROM events e WHERE e.project_id = p.id AND e.created_at >= ?1)
+         + (SELECT COUNT(*) FROM patrols x WHERE x.project_id = p.id AND COALESCE(x.ended_at, x.started_at) >= ?1)
+         + (SELECT COUNT(*) FROM runs r JOIN lanes l ON l.id = r.lane WHERE l.project_id = p.id AND r.started_at >= ?1)
+         + (SELECT COUNT(*) FROM outbox o WHERE o.project_id = p.id AND o.created_at >= ?1),
+           (SELECT COUNT(*) FROM project_events e WHERE e.project_id = p.id AND e.occurred_at >= ?2)
+         + (SELECT COUNT(*) FROM events e WHERE e.project_id = p.id AND e.created_at >= ?2)
+         + (SELECT COUNT(*) FROM patrols x WHERE x.project_id = p.id AND COALESCE(x.ended_at, x.started_at) >= ?2)
+         + (SELECT COUNT(*) FROM runs r JOIN lanes l ON l.id = r.lane WHERE l.project_id = p.id AND r.started_at >= ?2)
+         + (SELECT COUNT(*) FROM outbox o WHERE o.project_id = p.id AND o.created_at >= ?2)
+         FROM projects p WHERE p.archived_at IS NULL ORDER BY 3 DESC, 4 DESC, p.name LIMIT 8",
+    )?;
+    let day = 86_400_000;
+    for row in stmt.query_map(params![now - day, now - 7 * day], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })? {
+        let (id, name, count_24h, count_7d) = row?;
+        let verdict = latest_patrol_verdict(c, &id)?;
+        if count_24h > 0 {
+            active_24h.push((name.clone(), count_24h, verdict.clone()));
+        }
+        if count_7d > 0 {
+            active_7d.push((name, count_7d, verdict));
+        }
+    }
+    let unassigned_events: i64 = c.query_row(
+        "SELECT COUNT(*) FROM events WHERE project_id IS NULL AND state = 'open'",
         [],
         |r| r.get(0),
     )?;
-    let generated_at = crate::store::now_ms();
-    Ok(Some(BriefingView {
+    Ok(BriefingFacts {
+        must_reply: must_reply.max(0) as u32,
+        waiting_projects: distinct_names(waiting_projects),
+        blockers,
+        active_24h,
+        active_7d,
+        unassigned_events: unassigned_events.max(0) as u32,
+    })
+}
+
+pub(crate) fn synthesize_briefing(
+    c: &Connection,
+    generated_at: i64,
+) -> rusqlite::Result<BriefingView> {
+    let facts = briefing_facts(c, generated_at)?;
+    let mut clauses = Vec::new();
+    if facts.must_reply > 0 {
+        clauses.push(format!(
+            "待你处理 {} 项审批、外发或任务，涉及{}",
+            facts.must_reply,
+            quoted_names(&facts.waiting_projects, 3)
+        ));
+    } else {
+        clauses.push("当前没有待你处理的审批或外发草稿".into());
+    }
+    if facts.blockers.is_empty() {
+        clauses.push("暂无开放阻塞或失败巡检".into());
+    } else {
+        clauses.push(format!(
+            "阻塞与巡检告警：{}",
+            facts
+                .blockers
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("；")
+        ));
+    }
+    if facts.active_24h.is_empty() && facts.active_7d.is_empty() {
+        clauses.push("近24小时与近7日暂无项目活动".into());
+    } else {
+        let today = facts
+            .active_24h
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .collect::<Vec<_>>();
+        let week = facts
+            .active_7d
+            .iter()
+            .map(|(name, _, _)| name.clone())
+            .collect::<Vec<_>>();
+        let mut activity = if today.is_empty() {
+            format!("近7日活跃项目有{}", quoted_names(&week, 3))
+        } else {
+            format!(
+                "近24小时{}有更新，近7日活跃项目包括{}",
+                quoted_names(&today, 3),
+                quoted_names(&week, 3)
+            )
+        };
+        if let Some((name, _, Some(verdict))) =
+            facts.active_24h.first().or_else(|| facts.active_7d.first())
+        {
+            activity.push_str(&format!(
+                "；{}最近巡检{}",
+                public_text(name),
+                public_text(verdict)
+            ));
+        }
+        clauses.push(activity);
+    }
+    if facts.unassigned_events > 0 {
+        clauses.push(format!(
+            "另有 {} 条外部群动态待归入项目",
+            facts.unassigned_events
+        ));
+    }
+    Ok(BriefingView {
         date_label: cn_date_label(generated_at),
         generated_at,
-        verdict: if must_reply == 0 {
-            format!("当前没有待你回复或拍板的事项，{projects} 个项目状态已汇总。")
-        } else {
-            format!("有 {must_reply} 项待你回复或拍板，优先处理待定夺事项。")
-        },
-        must_reply_count: must_reply.max(0) as u32,
+        verdict: clauses.join("；"),
+        must_reply_count: facts.must_reply,
         source_label: BRIEFING_LIVE_SOURCE.into(),
         whisper: None,
-    }))
+    })
+}
+
+pub fn today_briefing(c: &Connection) -> rusqlite::Result<Option<BriefingView>> {
+    // The persisted row is an audit trail. Re-synthesize on every read so stale rows and the old
+    // empty-state boilerplate cannot hide live approvals, patrols, or project activity.
+    Ok(Some(sanitize_briefing(synthesize_briefing(
+        c,
+        crate::store::now_ms(),
+    )?)))
 }
 
 fn source_view(s: &SourceSpec) -> SourceView {
@@ -1686,6 +1994,107 @@ mod folio_label_tests {
         assert_eq!(outbox_status_label("sent"), "已发出");
         assert_eq!(outbox_status_label("failed"), "发送失败");
         assert_eq!(patrol_status_label("running"), "进行中");
+    }
+
+    #[test]
+    fn briefing_synthesis_names_live_facts_without_internal_tokens() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE projects(id TEXT, name TEXT, archived_at INTEGER);
+             CREATE TABLE approvals(status TEXT, origin_lane TEXT);
+             CREATE TABLE lanes(id TEXT, project_id TEXT);
+             CREATE TABLE outbox(status TEXT, project_id TEXT, approval_id TEXT, created_at INTEGER);
+             CREATE TABLE tasks(status TEXT);
+             CREATE TABLE deliveries(status TEXT);
+             CREATE TABLE events(project_id TEXT, state TEXT, kind TEXT, summary TEXT, created_at INTEGER);
+             CREATE TABLE project_events(project_id TEXT, occurred_at INTEGER);
+             CREATE TABLE patrols(id INTEGER, project_id TEXT, status TEXT, summary TEXT, error TEXT, started_at INTEGER, ended_at INTEGER);
+             CREATE TABLE runs(lane TEXT, started_at INTEGER);",
+        )
+        .unwrap();
+        let now = crate::store::now_ms();
+        c.execute(
+            "INSERT INTO projects VALUES ('pj_live', '港口调度', NULL)",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO approvals VALUES ('pending', 'lane')", [])
+            .unwrap();
+        c.execute("INSERT INTO lanes VALUES ('lane', 'pj_live')", [])
+            .unwrap();
+        c.execute(
+            "INSERT INTO outbox VALUES ('queued_unsent', 'pj_live', NULL, ?1)",
+            [now],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO events VALUES ('pj_live', 'open', 'risk', '等待回滚窗口确认', ?1)",
+            [now],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO events VALUES (NULL, 'open', 'progress', '群里有一条待归项动态', ?1)",
+            [now],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO patrols VALUES (1, 'pj_live', 'failed', '巡检发现接口超时', NULL, ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        c.execute("INSERT INTO project_events VALUES ('pj_live', ?1)", [now])
+            .unwrap();
+
+        let briefing = synthesize_briefing(&c, now).unwrap();
+        assert_eq!(briefing.source_label, BRIEFING_LIVE_SOURCE);
+        assert_eq!(briefing.must_reply_count, 2);
+        assert!(briefing.verdict.contains("港口调度"));
+        assert!(briefing.verdict.contains("阻塞") || briefing.verdict.contains("巡检"));
+        assert!(briefing.verdict.contains("另有 1 条外部群动态待归入项目"));
+        assert!(!briefing.verdict.contains("pj_live"));
+        assert!(!briefing.verdict.contains("状态已汇总"));
+    }
+
+    #[test]
+    fn project_events_separate_headline_digest_and_raw_quote() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE project_events(id TEXT, project_id TEXT, category TEXT, title TEXT, summary TEXT, source TEXT, occurred_at INTEGER, created_at INTEGER, thread_id TEXT, outbox_id TEXT, quote TEXT);
+             CREATE TABLE events(id INTEGER, project_id TEXT, kind TEXT, summary TEXT, source TEXT, msg_ids_json TEXT, created_at INTEGER);
+             CREATE TABLE messages(id INTEGER, ts INTEGER, text TEXT);
+             CREATE TABLE outbox(id TEXT, project_id TEXT, target_display TEXT, status TEXT, body TEXT, updated_at INTEGER);
+             CREATE TABLE patrols(id INTEGER, project_id TEXT, status TEXT, summary TEXT, page_md TEXT, error TEXT, started_at INTEGER, ended_at INTEGER);",
+        )
+        .unwrap();
+        c.execute("INSERT INTO project_events VALUES ('pe_1', 'pj_1', 'progress', '接口超时。后续详情不应进入标题', '接口超时，正在切换备用链路并观察恢复情况', 'owner', 30, 30, NULL, NULL, NULL)", [])
+            .unwrap();
+        c.execute(
+            "INSERT INTO messages VALUES (1, 10, '群里原话：今晚先切备用链路，明早复盘。')",
+            [],
+        )
+        .unwrap();
+        c.execute("INSERT INTO events VALUES (1, 'pj_1', 'risk', '接口风险仍在观察', 'feishu', '[1]', 20)", [])
+            .unwrap();
+        c.execute("INSERT INTO patrols VALUES (2, 'pj_1', 'ok', '巡检通过', '# 巡检报告\\n\\n备用链路已验证，延迟恢复正常。', NULL, 40, 40)", [])
+            .unwrap();
+
+        let events = project_events(&c, Some("pj_1"), 10).unwrap();
+        let timeline = events.iter().find(|event| event.id == "pe_1").unwrap();
+        assert_eq!(timeline.title, "接口超时");
+        assert!(timeline.summary.contains("备用链路"));
+        assert!(timeline.quote.is_some());
+        assert!(timeline.quote.as_deref().unwrap().contains("备用链路"));
+        let ledger = events.iter().find(|event| event.id == "event:1").unwrap();
+        assert!(
+            ledger
+                .quote
+                .as_deref()
+                .unwrap()
+                .contains("今晚先切备用链路")
+        );
+        let patrol = events.iter().find(|event| event.id == "patrol:2").unwrap();
+        assert!(patrol.quote.as_deref().unwrap().contains("备用链路已验证"));
+        assert_eq!(patrol.source, "patrol");
     }
 
     #[test]
