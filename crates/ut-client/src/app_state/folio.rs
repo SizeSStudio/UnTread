@@ -59,6 +59,38 @@ pub const fn local_day(ts: TsMs, offset_minutes: i32) -> i64 {
     (ts + offset_minutes as i64 * 60_000).div_euclid(DAY_MS)
 }
 
+/// One line for a `roles.yaml` binding: `agent · model · @node`, as the seat modal lists them.
+pub fn format_role_binding(binding: &ut_protocol::api::roles::RoleBinding) -> String {
+    use ut_protocol::api::roles::AgentChoice;
+    let mut parts = vec![match &binding.agent {
+        AgentChoice::Fixed(id) => id.0.clone(),
+        AgentChoice::OtherThanProducer(o) => format!(
+            "与产出方不同：{}",
+            o.other_than_producer
+                .iter()
+                .map(|a| a.0.as_str())
+                .collect::<Vec<_>>()
+                .join(" / ")
+        ),
+    }];
+    if let Some(model) = binding.model.as_deref().filter(|m| !m.trim().is_empty()) {
+        parts.push(model.to_owned());
+    }
+    if let Some(node) = &binding.node {
+        let node = serde_json::to_value(node)
+            .ok()
+            .map(|v| match v {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+        if !node.is_empty() {
+            parts.push(format!("@{node}"));
+        }
+    }
+    parts.join(" · ")
+}
+
 /// `(year, month, day)` of a day index (Howard Hinnant's `civil_from_days`).
 pub const fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
@@ -259,6 +291,18 @@ impl DesktopAppState {
         }
         self.query_briefing();
         self.query_project_events(None);
+        // The `今日` board's `卡点` column reads each project's timeline: fetch the ones not loaded.
+        let unloaded: Vec<ProjectId> = self
+            .session
+            .store
+            .projects
+            .keys()
+            .filter(|pid| !self.project_events.contains_key(*pid))
+            .cloned()
+            .collect();
+        for pid in unloaded {
+            self.query_project_events(Some(pid));
+        }
         self.query_view(Query::KbOverview);
         self.ingest_view_replies();
     }

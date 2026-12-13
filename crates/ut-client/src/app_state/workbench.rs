@@ -104,6 +104,8 @@ impl DesktopAppState {
             expanded_projects: BTreeSet::new(),
             show_all_threads: BTreeSet::new(),
             running_popover_open: false,
+            seat_modal_open: false,
+            seat_modal_tab: SeatModalTab::default(),
             today_board_tab: TodayProjectTab::Attention,
             today_briefing: None,
             briefing_refreshing: false,
@@ -1615,6 +1617,125 @@ impl DesktopAppState {
         self.route = DesktopRoute::Waiting;
     }
 
+    /// Opens the centered `席位 · 配对 · 规则` modal on `tab`, over the current route.
+    pub fn open_seat_modal(&mut self, tab: SeatModalTab) {
+        self.running_popover_open = false;
+        self.command_palette_open = false;
+        self.seat_modal_tab = tab;
+        self.seat_modal_open = true;
+    }
+
+    /// Closes the `席位 · 配对 · 规则` modal; the route under it is untouched.
+    pub fn close_seat_modal(&mut self) {
+        self.seat_modal_open = false;
+    }
+
+    /// Switches the `席位 · 配对 · 规则` modal tab.
+    pub fn set_seat_modal_tab(&mut self, tab: SeatModalTab) {
+        self.seat_modal_tab = tab;
+    }
+
+    /// The active thread stopped mid-turn and can pick the turn back up (`Command::RunResume`):
+    /// interrupted by a restart, or its latest run was stopped / interrupted and nothing runs now.
+    pub fn can_resume_active_thread(&self) -> bool {
+        let Some(thread) = self.active_thread() else {
+            return false;
+        };
+        if thread.status == ThreadStatus::Interrupted {
+            return true;
+        }
+        if thread.current_run.is_some()
+            || matches!(thread.status, ThreadStatus::Running | ThreadStatus::Queued)
+        {
+            return false;
+        }
+        self.session
+            .store
+            .runs
+            .values()
+            .filter(|r| r.lane == thread.id)
+            .max_by_key(|r| r.started_at)
+            .is_some_and(|r| {
+                matches!(
+                    r.status,
+                    ut_protocol::api::views::RunStatus::Stopped
+                        | ut_protocol::api::views::RunStatus::Interrupted
+                )
+            })
+    }
+
+    /// Latest blocker on a project's timeline (newest first), for the `今日` board `卡点` column.
+    pub fn latest_blocker_for_project(&self, project_id: &ProjectId) -> Option<&ProjectEventView> {
+        self.events_for_project(project_id)
+            .iter()
+            .find(|e| e.category == ProjectEventCategory::Blocker)
+    }
+
+    /// Threads of a project with a run going.
+    pub fn running_threads_in_project(&self, project_id: &ProjectId) -> usize {
+        self.session
+            .store
+            .threads_for_project(project_id)
+            .into_iter()
+            .filter(|t| t.current_run.is_some() || t.status == ThreadStatus::Running)
+            .count()
+    }
+
+    /// Distinct named project groups, sorted (`未分组` is not one).
+    pub fn project_group_names(&self) -> Vec<String> {
+        let names: BTreeSet<String> = self
+            .session
+            .store
+            .projects
+            .values()
+            .filter_map(|p| p.group.as_deref().map(str::trim))
+            .filter(|g| !g.is_empty())
+            .map(str::to_owned)
+            .collect();
+        names.into_iter().collect()
+    }
+
+    /// Opens a project's bound directory in the OS file manager (Finder on macOS). Directories on
+    /// another machine do not exist here: say so instead of failing silently.
+    pub fn open_project_directory(&mut self, path: &str, spawn_os_process: bool) -> bool {
+        let dir = Path::new(path);
+        let target = match platform::validate_directory_target(dir) {
+            Ok(t) => t,
+            Err(err) => {
+                self.push_toast(err.to_string(), ToastTone::Danger);
+                return false;
+            }
+        };
+        if spawn_os_process && let Err(err) = platform::open_directory_in_file_manager(dir) {
+            self.push_toast(err.to_string(), ToastTone::Danger);
+            return false;
+        }
+        self.push_toast(
+            format!("已在文件管理器中打开：{target}"),
+            ToastTone::Positive,
+        );
+        true
+    }
+
+    /// Attaches files picked with the composer's `📎` (streamed from disk on send, never read here).
+    pub fn attach_local_files(&mut self, paths: Vec<PathBuf>) {
+        if self.is_unpaired() {
+            return;
+        }
+        for path in paths {
+            if !path.is_file() {
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment")
+                .to_owned();
+            let mime = platform::attachment_mime_for_path(&path).to_owned();
+            self.composer.add_attachment_from_path(name, mime, path);
+        }
+    }
+
     /// Opens the global seat status route.
     pub fn open_seat(&mut self) {
         self.save_active_draft();
@@ -2298,6 +2419,25 @@ impl DesktopAppState {
 
     /// Returns parsed per-file diffs for the active lane: the hub's `Query::Diff` reply when it has
     /// files, otherwise every tool-edit diff on the lane's timeline (oldest first, one entry per path).
+    /// Files the active lane changed, counted from the diff stats without parsing hunks (the
+    /// `活页` toggle's badge re-reads it on every event).
+    pub fn active_lane_changed_files(&self) -> usize {
+        if let Some(payload) = self.session.store.diffs_by_lane.get(&self.active_lane)
+            && !payload.files.is_empty()
+        {
+            return payload.files.len();
+        }
+        let paths: BTreeSet<&str> = self
+            .session
+            .store
+            .items_for_lane(&self.active_lane)
+            .iter()
+            .filter_map(|i| i.tool.as_ref().and_then(|t| t.diff.as_ref()))
+            .flat_map(|d| d.files.iter().map(|f| f.path.as_str()))
+            .collect();
+        paths.len()
+    }
+
     pub fn active_lane_diffs(&self) -> Vec<ParsedFileDiff> {
         if let Some(payload) = self.session.store.diffs_by_lane.get(&self.active_lane)
             && !(payload.files.is_empty() && payload.unified.as_deref().is_none_or(str::is_empty))
@@ -2370,10 +2510,15 @@ impl DesktopAppState {
 
     /// Switches the agent for the active thread only (`None` resets to role default).
     pub fn set_active_thread_agent(&mut self, agent_id: Option<&str>) {
-        let agent = agent_id.map(|id| AgentSpec {
+        self.set_active_thread_agent_spec(agent_id.map(|id| AgentSpec {
             agent: AgentId::from(id),
             model: None,
-        });
+        }));
+    }
+
+    /// Switches agent and model for the active thread only (`None` resets to role default).
+    pub fn set_active_thread_agent_spec(&mut self, agent: Option<AgentSpec>) {
+        let label = agent.as_ref().map(|a| agent_spec_label(Some(a)));
         match self.session.send_command(Command::ThreadSetAgent {
             lane: self.active_lane.clone(),
             agent,
@@ -2381,9 +2526,7 @@ impl DesktopAppState {
             Ok(op_id) => {
                 self.pending_actions.insert(
                     op_id,
-                    PendingWriteAction::SetThreadAgent {
-                        agent_id: agent_id.map(str::to_owned),
-                    },
+                    PendingWriteAction::SetThreadAgent { agent_id: label },
                 );
                 self.poll_events();
             }
@@ -2423,6 +2566,17 @@ impl DesktopAppState {
                 self.notice = Some(err.to_string());
             }
         }
+    }
+
+    /// Demo control: the active thread's turn is cut off, so `继续本轮` shows.
+    pub fn simulate_interrupted_turn_on_active_lane(&mut self) {
+        let Some(fake) = self.session.transport.fake_mut() else {
+            return;
+        };
+        let lane = self.active_lane.clone();
+        let frames = fake.hub.simulate_interrupted_turn(&lane);
+        fake.push_server_frames(frames);
+        let _ = self.poll_events();
     }
 
     /// Feeds simulated streaming `Delta`/`Snapshot` frames on the active lane through `FakeHub`.

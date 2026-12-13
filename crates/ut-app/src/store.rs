@@ -9,9 +9,10 @@ use std::task::{Context, Poll};
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    DesktopAppState, DossierComposerMode, InspectorState, InspectorWidthPreset, PaletteTarget,
-    ProjectMode, ProjectTimelineFilter, ThreadArtifactTab, TodayProjectTab, WaitingFilter,
-    event_follow_up_prompt,
+    DesktopAppState, DesktopRoute, DossierComposerMode, InspectorState, InspectorWidthPreset,
+    PaletteTarget, ProjectMode, ProjectTimelineFilter, SeatModalTab, ThreadArtifactTab,
+    TodayProjectTab, WaitingFilter, agent_spec_from_value, event_follow_up_prompt,
+    thread_title_from_prompt,
 };
 use ut_client::blob_spool::UploadWakeup;
 use ut_protocol::api::Decision;
@@ -20,7 +21,7 @@ use ut_protocol::api::types::{
 };
 use ut_protocol::api::views::{ProjectEventCategory, ProjectEventView};
 
-use crate::ui::controls::pick_directory_async;
+use crate::ui::controls::{pick_directory_async, pick_files_async};
 
 /// Yields once to the UI event loop between bounded upload chunk batches.
 #[derive(Default)]
@@ -54,6 +55,11 @@ pub(crate) struct AppStore {
     inner: Stored<DesktopAppState>,
     pending_dispatch: Stored<Option<PendingProjectDispatch>>,
     rev: Signal<u64>,
+    /// Set when something asks for the dossier composer's focus (`+ 新线程`, the sidebar `+`);
+    /// the composer takes it as it renders and clears it.
+    pub dossier_focus_request: Signal<bool>,
+    /// Bumped when the thread composer should get the focus back (after a submit, a lane switch).
+    pub composer_focus_tick: Signal<u64>,
 }
 
 impl AppStore {
@@ -74,6 +80,8 @@ impl AppStore {
             inner: stored(state),
             pending_dispatch: stored(None),
             rev: signal(0),
+            dossier_focus_request: signal(false),
+            composer_focus_tick: signal(0),
         }
     }
 
@@ -147,12 +155,139 @@ impl AppStore {
         self.mutate(DesktopAppState::open_seat);
     }
 
-    pub(crate) fn open_pairing(self) {
-        self.mutate(DesktopAppState::open_pairing);
-    }
-
     pub(crate) fn open_project(self, project_id: ProjectId, mode: ProjectMode) {
         self.mutate(|app| app.open_project(project_id, mode));
+    }
+
+    /// Sidebar project row: opens the dossier and reveals the project's threads (the chevron
+    /// alone toggles them without leaving the page).
+    pub(crate) fn open_project_from_sidebar(self, project_id: ProjectId) {
+        self.mutate(|app| {
+            if !app
+                .session
+                .store
+                .threads_for_project(&project_id)
+                .is_empty()
+            {
+                app.expanded_projects.insert(project_id.clone());
+            }
+            app.open_project(project_id, ProjectMode::Dossier);
+        });
+    }
+
+    /// `+ 新线程` / sidebar `+`: the dossier composer switches to `派活开线程` and takes the focus,
+    /// so the task is typed first and the thread is named after it.
+    pub(crate) fn start_thread_intent(self, project_id: Option<ProjectId>) {
+        self.mutate(|app| {
+            if let Some(pid) = project_id {
+                let on_dossier = matches!(
+                    &app.route,
+                    DesktopRoute::Project { project_id: cur, mode: ProjectMode::Dossier } if cur == &pid
+                );
+                if !on_dossier {
+                    app.open_project(pid, ProjectMode::Dossier);
+                }
+            }
+            app.set_dossier_composer_mode(DossierComposerMode::SpawnThread);
+        });
+        self.dossier_focus_request.set(true);
+    }
+
+    pub(crate) fn open_seat_modal(self, tab: SeatModalTab) {
+        self.mutate(|app| app.open_seat_modal(tab));
+    }
+
+    pub(crate) fn close_seat_modal(self) {
+        self.mutate(DesktopAppState::close_seat_modal);
+    }
+
+    pub(crate) fn set_seat_modal_tab(self, tab: SeatModalTab) {
+        self.mutate(|app| app.set_seat_modal_tab(tab));
+    }
+
+    /// Shows a bound project directory in Finder / the file manager.
+    pub(crate) fn open_project_directory(self, path: String) {
+        let spawn_os = crate::should_spawn_os_browser();
+        self.mutate(|app| {
+            let _ = app.open_project_directory(&path, spawn_os);
+        });
+    }
+
+    /// Composer `📎`: native multi-file picker; picked files stream from disk on send.
+    pub(crate) fn pick_attachments(self) {
+        self.owner.run(|| {
+            pick_files_async("添加附件", move |paths| {
+                self.mutate(|app| app.attach_local_files(paths));
+            });
+        });
+    }
+
+    /// `⌘\`: closes the `活页`, or opens what the current page has for it — the thread's Diff
+    /// (else Progress), the dossier's first pending draft (else its latest blocker), or the first
+    /// item waiting on me.
+    pub(crate) fn toggle_inspector_shortcut(self) {
+        enum Open {
+            Close,
+            Artifacts,
+            Outbox(OutboxId),
+            Event(ProjectEventView),
+            Waiting,
+            Nothing,
+        }
+        let what = self.read_untracked(|app| {
+            if app.inspector.is_some() {
+                return Open::Close;
+            }
+            match &app.route {
+                DesktopRoute::MainChat
+                | DesktopRoute::Project {
+                    mode: ProjectMode::Thread,
+                    ..
+                } => Open::Artifacts,
+                DesktopRoute::Project { project_id, .. } => {
+                    if let Some(ob) = app.pending_outbox_for_project(project_id).first() {
+                        Open::Outbox(ob.id.clone())
+                    } else if let Some(ev) = app.latest_blocker_for_project(project_id) {
+                        Open::Event(ev.clone())
+                    } else {
+                        Open::Artifacts
+                    }
+                }
+                DesktopRoute::Today | DesktopRoute::Waiting => {
+                    if app.session.store.waiting_sorted().is_empty() {
+                        Open::Nothing
+                    } else {
+                        Open::Waiting
+                    }
+                }
+                DesktopRoute::Seat | DesktopRoute::Pairing => Open::Nothing,
+            }
+        });
+        match what {
+            Open::Close => self.close_inspector(),
+            Open::Artifacts => {
+                if self.read_untracked(|app| app.active_lane_diffs().is_empty()) {
+                    self.open_progress_inspector();
+                } else {
+                    self.open_diff_inspector(None);
+                }
+            }
+            Open::Outbox(id) => self.open_outbox_inspector(id),
+            Open::Event(ev) => self.open_event_inspector(ev),
+            Open::Waiting => {
+                if let Some(w) = self.read_untracked(|app| {
+                    app.session
+                        .store
+                        .waiting_sorted()
+                        .into_iter()
+                        .next()
+                        .cloned()
+                }) {
+                    crate::views::today::open_waiting_in_inspector(self, &w);
+                }
+            }
+            Open::Nothing => {}
+        }
     }
 
     pub(crate) fn set_project_mode(self, mode: ProjectMode) {
@@ -410,22 +545,13 @@ impl AppStore {
 
     // ---------------------------------------------------------------- Threads, composer, uploads
 
-    pub(crate) fn create_project_thread(self) {
-        self.mutate(|app| {
-            let count = app.active_project_id().map_or(1, |pid| {
-                app.session.store.threads_for_project(&pid).len() + 1
-            });
-            let _ = app.create_thread_in_active_project(Some(format!("新线程 #{count}")));
-        });
-    }
-
     /// Creates a new thread in the active project and dispatches `prompt` as its opening message.
     pub(crate) fn dispatch_project_thread(self, prompt: String) {
         let trimmed = prompt.trim().to_owned();
         if trimmed.is_empty() {
             return;
         }
-        let title: String = trimmed.chars().take(24).collect();
+        let title = thread_title_from_prompt(&trimmed);
         let wakeup = self.mutate(|app| {
             let project_id = app.active_project_id()?;
             let prev_lane = app.active_lane.clone();
@@ -482,6 +608,7 @@ impl AppStore {
     }
 
     pub(crate) fn submit_composer(self) {
+        self.composer_focus_tick.update(|t| *t = t.wrapping_add(1));
         let wakeup = self.mutate(|app| {
             let _ = app.submit_composer();
             app.active_upload_wakeup()
@@ -529,10 +656,6 @@ impl AppStore {
         });
     }
 
-    pub(crate) fn close_open_thread(self, lane: LaneId) {
-        self.mutate(|app| app.close_open_thread(&lane));
-    }
-
     /// Toggles the Diff view inside the unified right-hand `活页` inspector.
     pub(crate) fn toggle_diff_panel(self) {
         self.mutate(|app| {
@@ -573,8 +696,10 @@ impl AppStore {
         self.mutate(|app| app.toggle_tool_expanded(&item_id));
     }
 
-    pub(crate) fn set_active_thread_agent(self, agent_id: Option<&'static str>) {
-        self.mutate(|app| app.set_active_thread_agent(agent_id));
+    /// Agent / model picker value (`default`, `agent`, `agent:model`).
+    pub(crate) fn set_active_thread_agent_value(self, value: &str) {
+        let spec = agent_spec_from_value(value);
+        self.mutate(|app| app.set_active_thread_agent_spec(spec));
     }
 
     pub(crate) fn stop_active_run(self) {
@@ -583,6 +708,10 @@ impl AppStore {
 
     pub(crate) fn resume_active_run(self) {
         self.mutate(DesktopAppState::resume_active_run);
+    }
+
+    pub(crate) fn simulate_interrupted_turn(self) {
+        self.mutate(DesktopAppState::simulate_interrupted_turn_on_active_lane);
     }
 
     pub(crate) fn simulate_live_stream(self) {

@@ -15,8 +15,9 @@ use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        action_button, empty_state, pill_badge, quiet_button, sidebar_row, tab_button, text_field,
+        action_button, empty_state, icon_button, pill_badge, sidebar_row, tab_button, text_field,
     },
+    icons::Icon,
     markdown::streaming_markdown_view,
 };
 
@@ -704,9 +705,10 @@ pub(crate) fn waiting_view(store: AppStore) -> impl IntoElement {
                         .text_xs()
                         .text_color(ui::muted_fg),
                     )
-                    .child(quiet_button(
+                    .child(icon_button(
                         "waiting-notice-dismiss",
-                        "×",
+                        Icon::Close,
+                        "关闭提示",
                         || false,
                         || false,
                         move || store.dismiss_notice(),

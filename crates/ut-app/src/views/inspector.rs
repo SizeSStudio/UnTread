@@ -31,10 +31,11 @@ use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        action_button, chip_button, danger_button, empty_state, ime_input_field, pill_badge,
-        quiet_button, section_label, status_dot, tab_button, text_field,
+        action_button, chip_button, danger_button, empty_state, icon_button, ime_input_field,
+        pill_badge, quiet_button, section_label, status_dot, tab_button, text_field,
     },
     diff::code_diff_view,
+    icons::Icon,
     markdown::streaming_markdown_view,
     webview::html_artifact_webview,
 };
@@ -1885,9 +1886,10 @@ pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
                                     },
                                 )),
                         )
-                        .child(quiet_button(
+                        .child(icon_button(
                             "inspector-close-btn",
-                            "×",
+                            Icon::Close,
+                            "收起活页（⌘\\）",
                             || false,
                             || false,
                             move || store.close_inspector(),

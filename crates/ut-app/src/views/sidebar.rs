@@ -1,16 +1,16 @@
 //! High-concurrency Direction A v8 single-tree left sidebar (12 §5.1, D26).
 //!
 //! Layout:
-//! - Brand header + light/dark appearance toggle
+//! - E3 mark + `UnTread`, sun / moon appearance toggle
 //! - `搜索 ⌘K` command palette trigger
 //! - Top-level nav (`今日` with pending count badge, `主对话`)
 //! - `项目 N` header + `● 运行中 M` quick-jump popover + `+` native folder picker
 //! - IME-safe keyword filter + `仅看活跃` toggle
 //! - Collapsible project groups with independently expandable 4-thread-capped project trees
-//! - Persistent bottom seat & connection capsule
+//! - Persistent bottom seat & connection capsule, opening the `席位 · 配对 · 规则` modal
 
 use nsh_core::prelude::*;
-use ut_client::app_state::{DesktopRoute, ProjectMode, format_seat_badge};
+use ut_client::app_state::{DesktopRoute, ProjectMode, SeatModalTab, format_seat_badge};
 use ut_protocol::api::types::AgentSlot;
 use ut_protocol::api::views::{
     OutboxStatus, PatrolStatus, ProjectView, SeatPhase, ThreadStatus, ThreadView,
@@ -20,9 +20,10 @@ use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        clickable_row, ime_input_field, pill_badge, quiet_button, quiet_button_with_tooltip,
-        status_dot,
+        clickable_row, icon_button, ime_input_field, pill_badge, quiet_button,
+        quiet_button_with_tooltip, status_dot,
     },
+    icons::{Icon, icon, logo},
 };
 
 const THREAD_FOLD_LIMIT: usize = 4;
@@ -273,6 +274,8 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
     let expand_btn_id = format!("project-expand-{}", pid.0);
     let proj_btn_id = format!("project-{}", pid.0);
     let more_btn_id = format!("show-all-threads-{}", pid.0);
+    let new_thread_btn_id = format!("project-new-thread-{}", pid.0);
+    let pid_new = pid.clone();
 
     let total_thread_count = computed(move || {
         store.read(|app| {
@@ -351,28 +354,35 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                 .flex_row()
                 .items_center()
                 .gap_0p5()
+                // The chevron alone folds the threads; the row opens the dossier.
                 .child(when(
                     move || total_thread_count.get() > 0,
                     move || {
                         let pt = pid_toggle.clone();
-                        quiet_button(
-                            &expand_btn_id,
-                            move || {
-                                if is_expanded.get() {
-                                    SharedString::from("▾")
-                                } else {
-                                    SharedString::from("▸")
-                                }
-                            },
-                            || false,
-                            || false,
-                            move || store.toggle_project_expanded(pt.clone()),
-                        )
+                        view()
+                            .test_id(&expand_btn_id)
+                            .role(AccessibilityRole::Button)
+                            .label("展开或折叠线程")
+                            .size(px(18.0))
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .hover(|s| s.bg(ui::accent_bg))
+                            .on_press(move || store.toggle_project_expanded(pt.clone()))
+                            .child(when(
+                                move || is_expanded.get(),
+                                || icon(Icon::ChevronDown, 11.0, ui::muted_fg),
+                            ))
+                            .child(when(
+                                move || !is_expanded.get(),
+                                || icon(Icon::ChevronRight, 11.0, ui::muted_fg),
+                            ))
                     },
                 ))
                 .child(when(
                     move || total_thread_count.get() == 0,
-                    || view().w(px(22.0)),
+                    || view().w(px(18.0)).flex_shrink_0(),
                 ))
                 .child(
                     view().flex_1().min_w(px(0.0)).child(clickable_row(
@@ -386,7 +396,7 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                 )
                             })
                         },
-                        move || store.open_project(pid_open.clone(), ProjectMode::Dossier),
+                        move || store.open_project_from_sidebar(pid_open.clone()),
                         view()
                             .flex_row()
                             .items_center()
@@ -429,7 +439,15 @@ fn project_tree_item(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                 },
                             )),
                     )),
-                ),
+                )
+                .child(icon_button(
+                    &new_thread_btn_id,
+                    Icon::Plus,
+                    "在此项目派活开线程",
+                    || false,
+                    move || store.read(|app| app.is_unpaired()),
+                    move || store.start_thread_intent(Some(pid_new.clone())),
+                )),
         )
         .child(when(
             move || is_expanded.get() && total_thread_count.get() > 0,
@@ -584,6 +602,7 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
+                                .child(logo(18.0))
                                 .child(
                                     text("UnTread")
                                         .text_base()
@@ -595,18 +614,32 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                     || pill_badge("演示", false),
                                 )),
                         )
-                        .child(quiet_button(
-                            "toggle-theme-btn",
+                        // Sun in the dark, moon in the light: the icon names where it goes.
+                        .child(when(
+                            move || store.read(|app| app.theme_dark),
                             move || {
-                                if store.read(|app| app.theme_dark) {
-                                    SharedString::from("日间")
-                                } else {
-                                    SharedString::from("夜间")
-                                }
+                                icon_button(
+                                    "toggle-theme-btn",
+                                    Icon::Sun,
+                                    "切换日间模式",
+                                    || false,
+                                    || false,
+                                    move || store.toggle_theme(),
+                                )
                             },
-                            || false,
-                            || false,
-                            move || store.toggle_theme(),
+                        ))
+                        .child(when(
+                            move || !store.read(|app| app.theme_dark),
+                            move || {
+                                icon_button(
+                                    "toggle-theme-btn",
+                                    Icon::Moon,
+                                    "切换夜间模式",
+                                    || false,
+                                    || false,
+                                    move || store.toggle_theme(),
+                                )
+                            },
                         )),
                 )
                 // 2. Search trigger bar (`搜索 ⌘K`)
@@ -624,7 +657,14 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                         .border_1()
                         .border_color(ui::border_color)
                         .bg(ui::surface_bg)
-                        .child(text("搜索").text_xs().text_color(ui::muted_fg))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_1p5()
+                                .child(icon(Icon::Search, 13.0, ui::muted_fg))
+                                .child(text("搜索").text_xs().text_color(ui::muted_fg)),
+                        )
                         .child(
                             text("⌘K")
                                 .text_xs()
@@ -651,10 +691,17 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                 .px_2p5()
                                 .py_1p5()
                                 .child(
-                                    text("今日")
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ui::fg),
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(icon(Icon::Today, 15.0, ui::muted_fg))
+                                        .child(
+                                            text("今日")
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ui::fg),
+                                        ),
                                 )
                                 .child(when(
                                     move || waiting_count.get() > 0,
@@ -690,10 +737,17 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                 .px_2p5()
                                 .py_1p5()
                                 .child(
-                                    text("主对话")
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(ui::fg),
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(icon(Icon::Chat, 15.0, ui::muted_fg))
+                                        .child(
+                                            text("主对话")
+                                                .text_sm()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ui::fg),
+                                        ),
                                 )
                                 .child(when(
                                     move || {
@@ -753,9 +807,10 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                     || false,
                                     move || store.toggle_running_popover(),
                                 ))
-                                .child(quiet_button(
+                                .child(icon_button(
                                     "add-project-btn",
-                                    "+",
+                                    Icon::Plus,
+                                    "添加项目目录",
                                     || false,
                                     || false,
                                     move || store.pick_and_add_project(),
@@ -836,17 +891,26 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                                         .flex_row()
                                                         .items_center()
                                                         .gap_1()
-                                                        .child(
-                                                            text(move || {
-                                                                if is_collapsed.get() {
-                                                                    "▸"
-                                                                } else {
-                                                                    "▾"
-                                                                }
-                                                            })
-                                                            .text_xs()
-                                                            .text_color(ui::muted_fg),
-                                                        )
+                                                        .child(when(
+                                                            move || is_collapsed.get(),
+                                                            || {
+                                                                icon(
+                                                                    Icon::ChevronRight,
+                                                                    10.0,
+                                                                    ui::muted_fg,
+                                                                )
+                                                            },
+                                                        ))
+                                                        .child(when(
+                                                            move || !is_collapsed.get(),
+                                                            || {
+                                                                icon(
+                                                                    Icon::ChevronDown,
+                                                                    10.0,
+                                                                    ui::muted_fg,
+                                                                )
+                                                            },
+                                                        ))
                                                         .child(
                                                             text(g_label)
                                                                 .text_xs()
@@ -892,8 +956,12 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                 .child(
                     view().flex_1().min_w(px(0.0)).child(clickable_row(
                         "nav-seat",
-                        move || store.read(|app| matches!(app.route, DesktopRoute::Seat)),
-                        move || store.open_seat(),
+                        move || {
+                            store.read(|app| {
+                                app.seat_modal_open && app.seat_modal_tab == SeatModalTab::Seat
+                            })
+                        },
+                        move || store.open_seat_modal(SeatModalTab::Seat),
                         view()
                             .flex_row()
                             .items_center()
@@ -934,9 +1002,13 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                 .child(quiet_button(
                     "nav-pairing",
                     "配对",
-                    move || store.read(|app| matches!(app.route, DesktopRoute::Pairing)),
+                    move || {
+                        store.read(|app| {
+                            app.seat_modal_open && app.seat_modal_tab == SeatModalTab::Pairing
+                        })
+                    },
                     || false,
-                    move || store.open_pairing(),
+                    move || store.open_seat_modal(SeatModalTab::Pairing),
                 )),
         )
         .into_element()

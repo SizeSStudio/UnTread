@@ -3,13 +3,242 @@
 //! Visual baseline (Direction A v8, 12 §5.1): quiet monochrome graphite surfaces, hairline borders,
 //! strict semantic color restraint, readable typography, low word count.
 
-use nsh_base::{ButtonElement, button, input, theme, tooltip};
+use nsh_base::{ButtonElement, SelectEntry, SelectItem, button, input, select, theme, tooltip};
 use nsh_core::{
-    element::{Composition, SubmitBehavior},
+    element::{Composition, IntoTooltip, SubmitBehavior},
     prelude::*,
 };
 
+use super::icons::{Icon, icon};
 use super::{status_danger_color, status_danger_soft};
+
+/// Quiet hover hint (`nsh_base::tooltip`) shared by icon buttons and the activity strip.
+pub fn hint_tooltip(hint: impl IntoReactive<SharedString>) -> impl IntoTooltip {
+    tooltip()
+        .px_2()
+        .py_1()
+        .rounded(move || theme().radius)
+        .border_1()
+        .border_color(move || theme().border)
+        .bg(move || theme().background)
+        .child(text(hint).text_xs().text_color(move || theme().foreground))
+}
+
+/// Square quiet icon button (v8 `icon-btn`) with a hover hint that doubles as its accessible name.
+pub fn icon_button<A, D, P>(
+    test_id: &str,
+    glyph: Icon,
+    hint: &'static str,
+    active: A,
+    disabled: D,
+    on_press: P,
+) -> impl IntoElement + use<A, D, P>
+where
+    A: Fn() -> bool + 'static,
+    D: Fn() -> bool + 'static,
+    P: Fn() + 'static,
+{
+    let active = computed(active);
+    button()
+        .test_id(test_id)
+        .accessibility_label(hint)
+        .selected(active)
+        .disabled(disabled)
+        .on_press(on_press)
+        .size(px(28.0))
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .hover(|s| s.bg(move || theme().accent))
+        .style_when(active, |s| s.bg(move || theme().accent))
+        .active(|s| s.opacity(0.78))
+        .disabled_style(|s| s.opacity(0.42))
+        .child(icon(glyph, 15.0, move || {
+            if active.get() {
+                theme().foreground
+            } else {
+                theme().muted_foreground
+            }
+        }))
+        .tooltip(hint_tooltip(hint))
+}
+
+/// Visual weight of an [`icon_label_button`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ButtonTone {
+    Quiet,
+    Danger,
+    Primary,
+}
+
+/// Compact icon + word button (`停止`, `插话`, `继续本轮`, `进度`, `Diff`); a non-empty `hint`
+/// shows on hover (shortcuts such as `⌘\\`).
+#[allow(clippy::too_many_arguments)]
+pub fn icon_label_button<L, A, D, P>(
+    test_id: &str,
+    glyph: Icon,
+    label: L,
+    hint: &'static str,
+    tone: ButtonTone,
+    active: A,
+    disabled: D,
+    on_press: P,
+) -> impl IntoElement + use<L, A, D, P>
+where
+    L: IntoReactive<SharedString>,
+    A: Fn() -> bool + 'static,
+    D: Fn() -> bool + 'static,
+    P: Fn() + 'static,
+{
+    let active = computed(active);
+    let ink = move || match tone {
+        ButtonTone::Danger => status_danger_color(),
+        ButtonTone::Primary => theme().primary_foreground,
+        ButtonTone::Quiet if active.get() => theme().foreground,
+        ButtonTone::Quiet => theme().muted_foreground,
+    };
+    button()
+        .test_id(test_id)
+        .selected(active)
+        .disabled(disabled)
+        .on_press(on_press)
+        .h(px(28.0))
+        .px_2()
+        .gap_1()
+        .flex_row()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .when(tone == ButtonTone::Primary, |v| {
+            v.px_3().bg(move || theme().primary)
+        })
+        .when(tone == ButtonTone::Danger, |v| {
+            v.hover(|s| s.bg(status_danger_soft))
+        })
+        .when(tone == ButtonTone::Quiet, |v| {
+            v.hover(|s| s.bg(move || theme().accent))
+                .style_when(active, |s| s.bg(move || theme().accent))
+        })
+        .active(|s| s.opacity(0.78))
+        .disabled_style(|s| s.opacity(0.42))
+        .child(icon(glyph, 14.0, ink))
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(ink),
+        )
+        .when(!hint.is_empty(), |b| b.tooltip(hint_tooltip(hint)))
+}
+
+/// One row of a [`menu_select`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuOption {
+    pub value: String,
+    pub title: String,
+    /// Section header the row sits under (adjacent rows of a group share one).
+    pub group: Option<String>,
+}
+
+impl MenuOption {
+    pub fn new(value: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            value: value.into(),
+            title: title.into(),
+            group: None,
+        }
+    }
+
+    pub fn group(mut self, group: impl Into<String>) -> Self {
+        self.group = Some(group.into());
+        self
+    }
+}
+
+/// Compact dropdown over `nsh_base::select` (v8 `quiet-select` / `model-pill`): a fixed-width
+/// trigger showing `label` and an up-down chevron; the list pops over the page with grouped,
+/// scrollable rows, so choosing never reflows the row it sits in. `value` marks the chosen row;
+/// action menus pass `|| None` and act in `on_choose`.
+#[allow(clippy::too_many_arguments)]
+pub fn menu_select<L, I, V, D, C>(
+    test_id: &str,
+    a11y_label: &'static str,
+    label: L,
+    width: f32,
+    items: I,
+    value: V,
+    disabled: D,
+    on_choose: C,
+) -> impl IntoElement + use<L, I, V, D, C>
+where
+    L: IntoReactive<SharedString>,
+    I: Fn() -> Vec<MenuOption> + 'static,
+    V: Fn() -> Option<String> + 'static,
+    D: Fn() -> bool + 'static,
+    C: Fn(&str) + 'static,
+{
+    let items = computed(move || {
+        items()
+            .into_iter()
+            .map(|o| {
+                let item = SelectItem::new(o.value, o.title);
+                match o.group {
+                    Some(g) => item.group(g),
+                    None => item,
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    let disabled = computed(disabled);
+    select()
+        .items(move || items.get())
+        .value(move || value().map(SharedString::from))
+        .disabled(move || disabled.get())
+        .accessibility_label(a11y_label)
+        .trigger(
+            view()
+                .test_id(test_id)
+                .w(px(width))
+                .h(px(28.0))
+                .px_2()
+                .gap_1()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(move || theme().border)
+                .bg(move || theme().background)
+                .hover(|s| s.bg(move || theme().accent))
+                .child(
+                    text(label)
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .number_of_lines(1)
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(icon(Icon::UpDown, 12.0, move || theme().muted_foreground)),
+        )
+        .popup_class("bg-background border border-border rounded-lg shadow-md p-1 min-w-48")
+        .list_class("max-h-80")
+        .item_class("rounded-md px-2.5 py-1.5 focus:bg-accent selected:bg-muted")
+        .group_class("px-2.5 pt-2 pb-1")
+        .render_item(|e: &SelectEntry| {
+            text(e.title.clone())
+                .text_xs()
+                .number_of_lines(1)
+                .text_color(move || theme().foreground)
+        })
+        .on_change(move |v: &Option<SharedString>| {
+            if let Some(v) = v {
+                on_choose(v);
+            }
+        })
+}
 
 /// Primary or subtle secondary action button wrapped once with Direction A v8 styling.
 pub fn action_button<L, D, P>(
@@ -132,16 +361,7 @@ where
     D: Fn() -> bool + 'static,
     P: Fn() + 'static,
 {
-    quiet_button_el(test_id, label, active, disabled, on_press).tooltip(
-        tooltip()
-            .px_2()
-            .py_1()
-            .rounded(move || theme().radius)
-            .border_1()
-            .border_color(move || theme().border)
-            .bg(move || theme().background)
-            .child(text(hint).text_xs().text_color(move || theme().foreground)),
-    )
+    quiet_button_el(test_id, label, active, disabled, on_press).tooltip(hint_tooltip(hint))
 }
 
 /// Restrained red danger action button (e.g. outbox reject).
@@ -196,7 +416,7 @@ where
         .px_2()
         .items_center()
         .justify_center()
-        .rounded_full()
+        .rounded(px(6.0))
         .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().background)
@@ -341,6 +561,35 @@ where
     V: IntoReactive<String>,
     F: Fn(&str) + 'static,
 {
+    text_input(test_id, placeholder, multiline, value, on_change)
+}
+
+/// [`text_field`] that takes the focus as it appears (`编辑` on the project definition).
+pub fn autofocus_text_field<V, F>(
+    test_id: &str,
+    placeholder: &'static str,
+    multiline: bool,
+    value: V,
+    on_change: F,
+) -> impl IntoElement + use<V, F>
+where
+    V: IntoReactive<String>,
+    F: Fn(&str) + 'static,
+{
+    text_input(test_id, placeholder, multiline, value, on_change).auto_focus(true)
+}
+
+fn text_input<V, F>(
+    test_id: &str,
+    placeholder: &'static str,
+    multiline: bool,
+    value: V,
+    on_change: F,
+) -> nsh_core::element::Input
+where
+    V: IntoReactive<String>,
+    F: Fn(&str) + 'static,
+{
     input()
         .test_id(test_id)
         .multiline(multiline)
@@ -375,6 +624,45 @@ pub fn ime_input_field<V, D, FC, FS>(
     on_change: FC,
     on_submit: FS,
 ) -> impl IntoElement + use<V, D, FC, FS>
+where
+    V: IntoReactive<String>,
+    D: Fn() -> bool + 'static,
+    FC: Fn(&str) + 'static,
+    FS: Fn(&str) + 'static,
+{
+    ime_input(test_id, placeholder, disabled, value, on_change, on_submit)
+}
+
+/// [`ime_input_field`] that takes the focus as it appears, with a ref for focusing it again
+/// (`⌘K`, `新建分组…`).
+pub fn focused_ime_input_field<V, D, FC, FS>(
+    test_id: &str,
+    placeholder: &'static str,
+    input_ref: ElementRef,
+    disabled: D,
+    value: V,
+    on_change: FC,
+    on_submit: FS,
+) -> impl IntoElement + use<V, D, FC, FS>
+where
+    V: IntoReactive<String>,
+    D: Fn() -> bool + 'static,
+    FC: Fn(&str) + 'static,
+    FS: Fn(&str) + 'static,
+{
+    ime_input(test_id, placeholder, disabled, value, on_change, on_submit)
+        .auto_focus(true)
+        .element_ref(&input_ref)
+}
+
+fn ime_input<V, D, FC, FS>(
+    test_id: &str,
+    placeholder: &'static str,
+    disabled: D,
+    value: V,
+    on_change: FC,
+    on_submit: FS,
+) -> nsh_core::element::Input
 where
     V: IntoReactive<String>,
     D: Fn() -> bool + 'static,
@@ -443,8 +731,31 @@ where
         .child(content)
 }
 
-/// Rounded filter pill (timeline filters, composer intent, note category): ink when selected,
-/// hairline-outlined stone otherwise.
+/// Pressable row with a hover hint (`在 Finder 中打开`), hint doubling as its accessible name.
+pub fn hinted_row<P, C>(
+    test_id: &str,
+    hint: &'static str,
+    on_press: P,
+    content: C,
+) -> impl IntoElement + use<P, C>
+where
+    P: Fn() + 'static,
+    C: IntoElement,
+{
+    button()
+        .test_id(test_id)
+        .accessibility_label(hint)
+        .on_press(on_press)
+        .rounded(px(6.0))
+        .hover(|s| s.opacity(0.8))
+        .active(|s| s.opacity(0.7))
+        .child(content)
+        .tooltip(hint_tooltip(hint))
+}
+
+/// Quiet segmented tab (Direction A v8 `.seg-tab`, `shared.css` 6px ghost tabs) for timeline
+/// filters, composer intents and board views: soft accent fill + ink when selected, transparent
+/// stone otherwise.
 pub fn filter_pill<L, S, P>(
     test_id: &str,
     label: L,
@@ -462,26 +773,26 @@ where
         .selected(selected)
         .on_press(on_press)
         .h_7()
-        .px_3()
+        .px_2p5()
         .items_center()
         .justify_center()
-        .rounded_full()
+        .rounded(px(6.0))
         .border_1()
         .border_color(move || {
             if selected.get() {
-                theme().primary
-            } else {
                 theme().border
+            } else {
+                AdaptiveColor::rgb(0x000000, 0x000000).opacity(0.0)
             }
         })
         .bg(move || {
             if selected.get() {
-                theme().primary
+                theme().accent
             } else {
-                theme().background
+                AdaptiveColor::rgb(0x000000, 0x000000).opacity(0.0)
             }
         })
-        .hover(|s| s.opacity(0.88))
+        .hover(|s| s.bg(move || theme().muted))
         .active(|s| s.opacity(0.78))
         .child(
             text(label)
@@ -490,7 +801,7 @@ where
                 .tabular_nums()
                 .text_color(move || {
                     if selected.get() {
-                        theme().primary_foreground
+                        theme().foreground
                     } else {
                         theme().muted_foreground
                     }
@@ -515,11 +826,16 @@ pub fn eyebrow_text(label: impl IntoReactive<SharedString>) -> impl IntoElement 
 }
 
 /// Seven-day activity micro-bars (oldest first). Empty days show a hairline stub, today is ink.
-pub fn activity_strip<V>(test_id: &str, values: V) -> impl IntoElement + use<V>
+/// Each bar carries a hover hint (`12-07 周一 · 3 条动态` / `无动静`, v8 `renderSparkline`);
+/// `today` is the local day index of the last bar.
+pub fn activity_strip<V, T>(test_id: &str, values: V, today: T) -> impl IntoElement + use<V, T>
 where
     V: Fn() -> Vec<u16> + 'static,
+    T: Fn() -> i64 + 'static,
 {
     let values = computed(values);
+    let today = computed(today);
+    let base = test_id.to_owned();
     view()
         .test_id(test_id)
         .flex_row()
@@ -535,28 +851,56 @@ where
                     (n, max)
                 })
             };
+            let hint = move || {
+                let day = today.get() - (6 - idx as i64);
+                let (n, _) = level();
+                SharedString::from(activity_day_hint(day, n))
+            };
+            // A 10pt-wide hit area so the hint is reachable; the bar itself stays 4pt.
             view()
-                .w(px(4.0))
-                .rounded(px(1.0))
-                .h(move || {
-                    let (n, max) = level();
-                    if n == 0 {
-                        px(2.0)
-                    } else {
-                        px(5.0 + 13.0 * f32::from(n) / f32::from(max))
-                    }
-                })
-                .bg(move || {
-                    let (n, _) = level();
-                    if n == 0 {
-                        theme().border
-                    } else if idx == 6 {
-                        theme().foreground
-                    } else {
-                        theme().muted_foreground
-                    }
-                })
+                .test_id(&format!("{base}-day-{idx}"))
+                .w(px(7.0))
+                .h(px(18.0))
+                .items_center()
+                .justify_end()
+                .label(hint)
+                .child(
+                    view()
+                        .w(px(4.0))
+                        .rounded(px(1.0))
+                        .h(move || {
+                            let (n, max) = level();
+                            if n == 0 {
+                                px(2.0)
+                            } else {
+                                px(5.0 + 13.0 * f32::from(n) / f32::from(max))
+                            }
+                        })
+                        .bg(move || {
+                            let (n, _) = level();
+                            if n == 0 {
+                                theme().border
+                            } else if idx == 6 {
+                                theme().foreground
+                            } else {
+                                theme().muted_foreground
+                            }
+                        }),
+                )
+                .tooltip(hint_tooltip(hint))
         }))
+}
+
+/// `12-07 周一 · 3 条动态` (or `· 无动静`) for one bar of the activity strip.
+pub fn activity_day_hint(day: i64, events: u16) -> String {
+    const WEEKDAYS: [&str; 7] = ["周四", "周五", "周六", "周日", "周一", "周二", "周三"];
+    let (_, m, d) = ut_client::app_state::civil_from_days(day);
+    let weekday = WEEKDAYS[day.rem_euclid(7) as usize];
+    if events == 0 {
+        format!("{m:02}-{d:02} {weekday} · 无动静")
+    } else {
+        format!("{m:02}-{d:02} {weekday} · {events} 条动态")
+    }
 }
 
 /// Clickable list row with a crisp left semantic accent bar (decision queue, pending outbox).
@@ -608,6 +952,22 @@ pub fn pick_directory_async(title: &'static str, on_picked: impl FnOnce(String) 
         .await;
         if let Ok(Some(path)) = picked {
             on_picked(path);
+        }
+    });
+}
+
+/// Native multi-file picker (`rfd`, main thread on macOS like [`pick_directory_async`]); nothing
+/// is delivered when the user cancels.
+pub fn pick_files_async(
+    title: &'static str,
+    on_picked: impl FnOnce(Vec<std::path::PathBuf>) + 'static,
+) {
+    spawn(async move {
+        let picked = run_on_main_thread(move || ut_client::platform::pick_files(title)).await;
+        if let Ok(paths) = picked
+            && !paths.is_empty()
+        {
+            on_picked(paths);
         }
     });
 }

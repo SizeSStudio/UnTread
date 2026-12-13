@@ -1,17 +1,13 @@
 //! Global `主对话` route (`console:main`, Direction A v8 quiet editorial layout).
 
 use nsh_core::prelude::*;
-use ut_client::app_state::InspectorState;
 
 use crate::store::AppStore;
-use crate::ui::{self, controls::quiet_button};
-use crate::views::thread::lane_conversation_view;
+use crate::ui;
+use crate::views::thread::{inspector_toggle_button, lane_conversation_view};
 
 /// Global `主对话` route (`console:main`).
 pub(crate) fn main_chat_view(store: AppStore) -> impl IntoElement {
-    let artifacts_open = computed(move || {
-        store.read(|app| matches!(app.inspector, Some(InspectorState::ThreadArtifact(_))))
-    });
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -22,7 +18,8 @@ pub(crate) fn main_chat_view(store: AppStore) -> impl IntoElement {
                 .items_center()
                 .justify_between()
                 .px_5()
-                .py_3()
+                .h(px(48.0))
+                .flex_shrink_0()
                 .border_b_1()
                 .border_color(ui::border_color)
                 .child(
@@ -44,22 +41,8 @@ pub(crate) fn main_chat_view(store: AppStore) -> impl IntoElement {
                         ),
                 )
                 // The seat already shows in the sidebar footer; here only the `活页` toggle, as on
-                // a project thread (Diff when the lane has edits, else Progress).
-                .child(quiet_button(
-                    "main-chat-inspector-toggle",
-                    "活页",
-                    move || artifacts_open.get(),
-                    || false,
-                    move || {
-                        if artifacts_open.get_untracked() {
-                            store.close_inspector();
-                        } else if store.read_untracked(|app| !app.active_lane_diffs().is_empty()) {
-                            store.open_diff_inspector(None);
-                        } else {
-                            store.open_progress_inspector();
-                        }
-                    },
-                )),
+                // a project thread (Diff when the lane has edits, else Progress; `⌘\`).
+                .child(inspector_toggle_button(store, "main-chat-inspector-toggle")),
         )
         .child(lane_conversation_view(store))
 }

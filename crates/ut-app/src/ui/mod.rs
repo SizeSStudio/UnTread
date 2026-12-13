@@ -7,6 +7,7 @@ pub mod composer;
 pub mod controls;
 pub mod diff;
 pub mod dock;
+pub mod icons;
 pub mod markdown;
 pub mod probe;
 pub mod tray;
