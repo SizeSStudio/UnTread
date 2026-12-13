@@ -1,6 +1,8 @@
 //! `ut` CLI.
 //! - `ut status`: read straight from `ut.db` (read-only, never migrates or creates it) plus the running hub's
 //!   `run/status.json` (Feishu, relay, nodes). Prints states, counts and names only, never a secret.
+//! - `ut sources status|sync [--only mail|git|plugins]`: external sources from `$UT_HOME/sources.yaml` —
+//!   what is configured and how each last ran, or one immediate sync pass. Never prints an env value.
 //! - `ut pair-link [--node]`: asks the running hub for a pairing link; says which 0600 file it is in and
 //!   never prints the link (stdout ends up in logs and scrollback).
 
@@ -23,6 +25,7 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("status") => status(),
         Some("kb") => kb_command(&args[1..]),
+        Some("sources") => sources_command(&args[1..]),
         Some("pair-link") => pair_link(args.get(1).map(String::as_str)),
         Some("--version" | "-V") => {
             ut_hub::print_bootstrap_banner("ut");
@@ -30,7 +33,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: ut status | ut kb status|import|ingest|parity ... | ut pair-link [--node] | ut --version"
+                "usage: ut status | ut kb status|import|ingest|parity ... | ut sources status|sync [--only mail|git|plugins] | ut pair-link [--node] | ut --version"
             );
             ExitCode::from(2)
         }
@@ -557,6 +560,11 @@ fn status() -> ExitCode {
             for (k, v) in lines {
                 println!("{k:<8} {v}");
             }
+            let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok();
+            println!(
+                "sources  {}",
+                ut_hub::boot::status::sources_line(home.root(), conn.as_ref())
+            );
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -708,4 +716,217 @@ fn outbox_line(c: &Connection) -> ut_hub::store::rusqlite::Result<String> {
     } else {
         parts.join(", ")
     })
+}
+
+fn sources_command(args: &[String]) -> ExitCode {
+    let usage = "usage: ut sources status [--home DIR] | ut sources sync [--only mail|git|plugins] [--home DIR] [--json]";
+    let Some(sub) = args.first().map(String::as_str) else {
+        eprintln!("{usage}");
+        return ExitCode::from(2);
+    };
+    if has_flag(args, "-h") || has_flag(args, "--help") {
+        println!("{usage}");
+        return ExitCode::SUCCESS;
+    }
+    let home = match kb_home(args) {
+        Ok(h) => h,
+        Err(e) => return fail_code(format!("ut sources: {e}")),
+    };
+    let cfg = match ut_hub::sources::SourcesConfig::load(home.root()) {
+        Ok(c) => c,
+        Err(e) => return fail_code(format!("ut sources: {e}")),
+    };
+    match sub {
+        "status" => sources_status(&home, cfg.as_ref()),
+        "sync" => {
+            let only = match flag_value(args, "--only") {
+                Some(o) => match o.to_string_lossy().parse::<ut_hub::sources::Only>() {
+                    Ok(o) => Some(o),
+                    Err(e) => return fail_code(format!("ut sources sync: {e}")),
+                },
+                None => None,
+            };
+            let Some(cfg) = cfg else {
+                println!(
+                    "no {} — every source is off (see docs/tech/v030/sources.example.yaml)",
+                    ut_hub::sources::SourcesConfig::path(home.root()).display()
+                );
+                return ExitCode::SUCCESS;
+            };
+            sources_sync(&home, &cfg, only, has_flag(args, "--json"))
+        }
+        other => {
+            eprintln!("ut sources: unknown subcommand {other}\n{usage}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn sources_status(home: &UtHome, cfg: Option<&ut_hub::sources::SourcesConfig>) -> ExitCode {
+    use ut_hub::sources::{
+        GIT_STATUS_KEY, SourceStatus, ago, mail_status_key, plugin_status_key, read_statuses,
+    };
+    let path = ut_hub::sources::SourcesConfig::path(home.root());
+    let Some(cfg) = cfg else {
+        println!(
+            "config   none ({} missing): every source off",
+            path.display()
+        );
+        return ExitCode::SUCCESS;
+    };
+    println!("config   {}", path.display());
+    let db = home.db();
+    let statuses = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .ok()
+        .and_then(|c| read_statuses(&c).ok())
+        .unwrap_or_default();
+    let now = ut_hub::store::now_ms();
+    let run = |key: &str| -> String {
+        match statuses.get(key) {
+            None => "not run yet".into(),
+            Some(s) => run_text(s, now),
+        }
+    };
+    fn run_text(s: &SourceStatus, now: i64) -> String {
+        let mut t = format!(
+            "last run {} ago, {}: fetched {}, added {}, updated {}, unchanged {}, skipped {}, timeline {} (total written {})",
+            ago(now - s.last_run_at),
+            if s.ok { "ok" } else { "FAILED" },
+            s.fetched,
+            s.added,
+            s.updated,
+            s.unchanged,
+            s.skipped,
+            s.project_events,
+            s.total_written
+        );
+        if let Some(e) = &s.error {
+            t.push_str(&format!("\n           error: {e}"));
+        }
+        if !s.ok
+            && let Some(ok) = s.last_ok_at
+        {
+            t.push_str(&format!("\n           last ok {} ago", ago(now - ok)));
+        }
+        t
+    }
+    let on = |b: bool| if b { "on" } else { "off" };
+    println!(
+        "mail     {} (every {} s, {} account(s))",
+        on(cfg.mail.enabled),
+        cfg.mail.interval_secs,
+        cfg.mail.accounts.len()
+    );
+    for a in &cfg.mail.accounts {
+        println!(
+            "  {:<14} {} · {} · mailbox {} · {}",
+            a.id,
+            a.kind.as_str(),
+            a.domain.as_str(),
+            a.mailbox(),
+            run(&mail_status_key(&a.id))
+        );
+    }
+    let g = &cfg.git;
+    println!(
+        "git      {} (every {} s, local repos {}, {} extra GitHub, {} extra GitLab, lookback {} d)",
+        on(g.enabled),
+        g.interval_secs,
+        on(g.scan_local_projects),
+        g.github_repos.len(),
+        g.gitlab_repos.len(),
+        g.lookback_days
+    );
+    if g.enabled {
+        println!("  {:<14} {}", "git", run(GIT_STATUS_KEY));
+    }
+    println!("plugins  {}", cfg.plugins.len());
+    for p in &cfg.plugins {
+        // Program name only; env shows key count, never values.
+        let program = p
+            .command
+            .first()
+            .map(|c| {
+                std::path::Path::new(c)
+                    .file_name()
+                    .map_or_else(|| c.clone(), |n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        println!(
+            "  {:<14} {} · {} · `{}` · every {} s · timeout {} s · env {} key(s) · {}",
+            p.id,
+            on(p.enabled),
+            p.domain.as_str(),
+            program,
+            p.interval_secs,
+            p.timeout_secs,
+            p.env.len(),
+            run(&plugin_status_key(&p.id))
+        );
+    }
+    for problem in cfg.problems() {
+        println!("problem  {problem}");
+    }
+    ExitCode::SUCCESS
+}
+
+fn sources_sync(
+    home: &UtHome,
+    cfg: &ut_hub::sources::SourcesConfig,
+    only: Option<ut_hub::sources::Only>,
+    json: bool,
+) -> ExitCode {
+    let lark_home = ut_hub::boot::Settings::load(home)
+        .map(|s| s.lark_cli_home())
+        .unwrap_or_else(|_| home.root().join("lark"));
+    let ctx = ut_hub::sources::SourcesContext::for_cli(home.root(), lark_home);
+    if ctx.hub.is_none() && !json {
+        println!("note: no ut.db yet; items go to the KB unattributed and no run state is kept");
+    }
+    for p in cfg.problems() {
+        eprintln!("sources.yaml: {p}");
+    }
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => return fail_code(format!("ut sources sync: runtime: {e}")),
+    };
+    let lines = rt.block_on(ut_hub::sources::sync_once(&ctx, cfg, only));
+    if json {
+        match serde_json::to_string_pretty(&lines) {
+            Ok(t) => println!("{t}"),
+            Err(e) => return fail_code(format!("ut sources sync: {e}")),
+        }
+    } else if lines.is_empty() {
+        println!("nothing enabled to sync");
+    } else {
+        println!(
+            "{:<20} {:<6} {:>7} {:>6} {:>7} {:>9} {:>7} {:>8}",
+            "source", "result", "fetched", "added", "updated", "unchanged", "skipped", "timeline"
+        );
+        for l in &lines {
+            let s = &l.status;
+            println!(
+                "{:<20} {:<6} {:>7} {:>6} {:>7} {:>9} {:>7} {:>8}",
+                l.source,
+                if s.ok { "ok" } else { "error" },
+                s.fetched,
+                s.added,
+                s.updated,
+                s.unchanged,
+                s.skipped,
+                s.project_events
+            );
+            if let Some(e) = &s.error {
+                println!("  error: {e}");
+            }
+        }
+    }
+    if lines.iter().all(|l| l.status.ok) {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }

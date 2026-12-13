@@ -16,6 +16,7 @@ pub mod node;
 pub mod outbox;
 pub mod pair_link;
 pub mod skills;
+pub mod sources;
 pub mod store;
 pub mod timers;
 pub mod triage;

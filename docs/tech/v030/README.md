@@ -9,7 +9,7 @@
 | 3 | 配置文件 schema + 虚构样例 | `roles.schema.json` + `roles.example.yaml`；`ut-project.schema.json` + `ut-project.example.yaml` |
 | 4 | 席位状态机 | `seat-state-machine.md` |
 
-之后补的：`ut-home.md`（主的 `UT_HOME` 布局），`node.md`（节点给 claude-agent-acp 的供应商环境、探针时机与时限）。
+之后补的：`ut-home.md`（主的 `UT_HOME` 布局），`node.md`（节点给 claude-agent-acp 的供应商环境、探针时机与时限），`sources.example.yaml`（外部源 `UT_HOME/sources.yaml` 虚构样例，Wave 6）。
 
 ## 怎么验证
 

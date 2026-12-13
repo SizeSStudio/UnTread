@@ -448,7 +448,9 @@ fn write_chunks(
     Ok(())
 }
 
-fn split_document(text: &str) -> Vec<(String, String)> {
+/// Splits a document into `(heading, body)` chunks the way every ingest path does (`#`–`###` headings,
+/// paragraphs packed to ~900 chars). Public so record writers outside this crate chunk identically.
+pub fn split_document(text: &str) -> Vec<(String, String)> {
     let mut sections = Vec::new();
     let mut heading = String::new();
     let mut body = String::new();
