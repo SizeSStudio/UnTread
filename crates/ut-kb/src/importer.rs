@@ -1,10 +1,10 @@
 //! Idempotent twelve-stage importer for legacy TS KB and migration captures.
 
 use crate::store::{Store, StoreError, rebuild_fts};
+use crate::vault::verify_blob_bytes;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -147,14 +147,21 @@ impl Importer {
                 }
                 Err(error) => return Err(error.into()),
             };
-            let actual = hex::encode(Sha256::digest(bytes));
-            if actual != hash.to_lowercase() {
-                return Err(ImportError::VaultHashMismatch {
-                    expected: hash,
-                    actual,
-                });
+            match verify_blob_bytes(&bytes, &hash) {
+                Ok(_) => verified += 1,
+                Err(crate::vault::VaultError::InvalidHash) => {
+                    return Err(ImportError::InvalidVaultHash(hash));
+                }
+                Err(crate::vault::VaultError::HashMismatch { expected, actual }) => {
+                    return Err(ImportError::VaultHashMismatch { expected, actual });
+                }
+                Err(error) => {
+                    return Err(ImportError::VaultHashMismatch {
+                        expected: hash,
+                        actual: error.to_string(),
+                    });
+                }
             }
-            verified += 1;
         }
         Ok(VaultVerification {
             verified,

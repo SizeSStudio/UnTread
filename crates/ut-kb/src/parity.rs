@@ -3,9 +3,9 @@
 use crate::model::AccessScope;
 use crate::search::{browse, evidence_bundle, search};
 use crate::store::{ReadPool, StoreError};
+use crate::vault::verify_blob_bytes;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::path::Path;
 use thiserror::Error;
 
@@ -161,7 +161,7 @@ fn verify_vault_files(
             }
             Err(_) => return Ok((verified, missing, false)),
         };
-        if hex::encode(Sha256::digest(bytes)) != hash.to_lowercase() {
+        if verify_blob_bytes(&bytes, &hash).is_err() {
             return Ok((verified, missing, false));
         }
         verified += 1;
