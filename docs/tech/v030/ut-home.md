@@ -13,6 +13,7 @@
 | `config/relay.token` | owner | 一行，0600 | 设了 `UT_RELAY_URL` 才读 |
 | `blobs/` | 主 | `blob:<sha256>` | 大载荷 |
 | `lark/` | owner | `lark-cli` 的 `HOME` | owner 身份外发的登录（默认位置，`config/hub.yaml` 可改） |
+| `sources.yaml` | owner | YAML，组和其他人不可写、属主 = 跑 `ut-hub` 的账号 | 外部源（Wave 6）：邮箱（`lark-cli`）、GitHub/GitLab（`gh`/`glab`）、项目本地仓库 `git log`、只读 NDJSON 插件；样例 `sources.example.yaml`。缺文件 = 全关、不告警；读坏只告警、外部源关，主照常起。运行状态在 `ut.db` 的 `kv`（`source.*`），`ut sources status|sync` 看/跑。条目只进 `ut-kb.sqlite` 的 artifacts/chunks/events，**从不写 `claims`**；`domain: personal` 的一律 `personal:*` + `private_self`，不归项目、不上时间线 |
 | `run/status.json` | 主 | JSON，0600 | `ut status` 读的运行状态（飞书、中继、节点、席位、发件箱），不含任何密钥 |
 | `pair-link`、`pair-link.request` | 主 / `ut` | 0600 | 配对链接，不打印 |
 

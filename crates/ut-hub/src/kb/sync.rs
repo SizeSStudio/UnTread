@@ -560,7 +560,7 @@ fn query_project_events(
     }
 }
 
-fn resolve_project_dirs(root_path: &str, config_json: Option<&str>) -> Vec<PathBuf> {
+pub(crate) fn resolve_project_dirs(root_path: &str, config_json: Option<&str>) -> Vec<PathBuf> {
     let root = PathBuf::from(root_path);
     let parsed: Option<ProjectFile> = config_json.and_then(|raw| serde_json::from_str(raw).ok());
     let mut dirs = Vec::new();

@@ -238,6 +238,19 @@ fn kb_engine_name(home: &UtHome) -> String {
     }
 }
 
+/// `ut status`'s `sources` line: `off` without `sources.yaml`, else what is configured, the newest run and
+/// how many sources are failing. `db` is a read-only `ut.db` connection (run state lives in `kv`).
+pub fn sources_line(home: &Path, db: Option<&rusqlite::Connection>) -> String {
+    let cfg = match crate::sources::SourcesConfig::load(home) {
+        Ok(c) => c,
+        Err(e) => return format!("error ({e})"),
+    };
+    let statuses = db
+        .and_then(|c| crate::sources::read_statuses(c).ok())
+        .unwrap_or_default();
+    crate::sources::status_summary(cfg.as_ref(), &statuses, now_ms())
+}
+
 pub fn spawn(src: Sources) -> tokio::task::JoinHandle<()> {
     let started_at = now_ms();
     tokio::spawn(async move {

@@ -191,6 +191,43 @@ pub fn rebuild_fts(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Adds one chunk to `chunks_fts` (rowid = `chunks.id`) without rebuilding the whole index.
+pub fn index_chunk_fts(
+    conn: &Connection,
+    id: i64,
+    heading: &str,
+    text: &str,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO chunks_fts(rowid,heading_tok,body_tok) VALUES(?,?,?)",
+        params![
+            id,
+            cjk_tokens(heading).join(" "),
+            cjk_tokens(text).join(" ")
+        ],
+    )?;
+    Ok(())
+}
+
+/// Removes one chunk from the contentless `chunks_fts`. FTS5 needs the exact tokens it indexed, so this
+/// re-tokenizes the stored `heading`/`raw_text` the same way [`index_chunk_fts`] and [`rebuild_fts`] do.
+pub fn unindex_chunk_fts(
+    conn: &Connection,
+    id: i64,
+    heading: &str,
+    text: &str,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO chunks_fts(chunks_fts,rowid,heading_tok,body_tok) VALUES('delete',?,?,?)",
+        params![
+            id,
+            cjk_tokens(heading).join(" "),
+            cjk_tokens(text).join(" ")
+        ],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -210,5 +247,39 @@ mod tests {
             conn.execute("INSERT INTO meta VALUES('x','y')", [])
                 .is_err()
         );
+    }
+    #[test]
+    fn incremental_fts_matches_rebuild() {
+        let d = tempfile::TempDir::new().unwrap();
+        let store = Store::create(d.path().join("kb.sqlite")).unwrap();
+        store
+            .transaction(|tx| {
+                tx.execute(
+                    "INSERT INTO chunks(id,artifact_id,domain,raw_text) VALUES(7,'a','work:x','harbor roster 排班')",
+                    [],
+                )?;
+                index_chunk_fts(tx, 7, "", "harbor roster 排班")?;
+                Ok(())
+            })
+            .unwrap();
+        let hits = |q: &str| -> i64 {
+            let conn = store.read_pool().unwrap().connection().unwrap();
+            conn.query_row(
+                "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ?",
+                [q],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(hits("\"roster\""), 1);
+        assert_eq!(hits("\"排班\""), 1);
+        store
+            .transaction(|tx| {
+                unindex_chunk_fts(tx, 7, "", "harbor roster 排班")?;
+                tx.execute("DELETE FROM chunks WHERE id=7", [])?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(hits("\"roster\""), 0);
     }
 }

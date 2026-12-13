@@ -2,6 +2,13 @@
 
 从新到旧。设计变了，同一个 PR 里改对应文件、`../DESIGN.md` 的索引和这里。旧条目照当时写的留着，不改口吻和编号；v0.26 之前的纯数字号查 `renumber-v026.md`。
 
+### v0.30 Wave 6 实时外部源：邮箱、Git 与只读 NDJSON 插件（2026-12-14）
+更新 `tech/v030/ut-home.md`（新增 `sources.yaml` 行）、`tech/v030/README.md`，新增 `tech/v030/sources.example.yaml`。协议与 `ut.db` 表结构不变（状态用 `kv`）。
+- **缘由**：工作信息散在邮箱、代码托管和各类内部系统里；收集优先，进知识库后才能被检索、上项目时间线、进早报。
+- `UT_HOME/sources.yaml`（可省）：邮箱账号（`lark_cli` 已实现，`imap`/`gmail` 先占位报「未实现」）、`gh`/`glab`/本地 `git log`、通用只读插件（命令每行一个 JSON，`id`/`title` 必填，游标存 `kv`）。每个源各自间隔、超时，失败只记状态，不拖别的源、不挡启动。
+- 统一写入口：artifact + chunks + FTS + events，幂等；工作条目按提示/标题/摘要唯一匹配在用项目（词边界），匹配上进 `work:project:<slug>`、挂 `ent:proj:<slug>`，邮件等标了的再进该项目 `project_events` 并推项目变更；匹配不上进 `work:main`。
+- 底线：`personal` 条目一律 `personal:*` + `private_self`，不归项目、不上时间线，`WorkOnly` 看不到；外部源从不写知识库 `claims`（防记忆洗白）；子进程清空环境只给声明的变量，插件 `env` 的值不进日志和状态。
+
 ### v0.30 项目归属四级判定、`aliases`、`dirs[].branch` 与知识库别名回溯（2026-12-14）
 更新 `tech/v030/README.md`「`ut-project.yaml` 要点」、`ut-project.schema.json` / 样例与协议快照（纯加法）。
 - **缘由**：合同号常常事先不知道，内部项目代号和交付物编号通常知道；新建的飞书群没绑定、也不提已登记的代号时，分拣也应按对话内容归到对的项目；知识库里挂在泛实体或无实体下的历史事件应能出现在项目时间线上。

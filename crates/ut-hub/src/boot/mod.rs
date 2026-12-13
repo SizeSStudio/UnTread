@@ -14,7 +14,7 @@ pub mod agent_home;
 pub mod feishu_in;
 pub mod feishu_out;
 pub mod jobs;
-mod private_file;
+pub(crate) mod private_file;
 pub mod secrets;
 pub mod settings;
 pub mod status;
@@ -367,6 +367,30 @@ impl Boot {
                 interval,
                 shutdown_rx,
             ));
+        }
+
+        // External sources (`sources.yaml`): mail, git, read-only plugins. Missing file = off, silently.
+        match crate::sources::SourcesConfig::load(self.home.root()) {
+            Ok(Some(cfg)) => {
+                for p in cfg.problems() {
+                    tracing::warn!("sources.yaml: {p}");
+                }
+                if cfg.any_enabled() {
+                    let ctx = crate::sources::SourcesContext::for_hub(
+                        self.home.root(),
+                        deps.store.clone(),
+                        settings.lark_cli_home(),
+                    );
+                    tasks.push(crate::sources::spawn_loop(
+                        ctx,
+                        cfg,
+                        shutdown_tx.subscribe(),
+                    ));
+                    tracing::info!("external sources on (sources.yaml)");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(error = %e, "sources.yaml not loaded; external sources off"),
         }
 
         // What only memory knows, for `ut status` (no secrets in it).
