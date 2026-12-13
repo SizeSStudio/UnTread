@@ -77,6 +77,7 @@ fn agent_of(role: &ResolvedRole) -> AgentSpec {
                 .unwrap_or_else(|| "agy".into()),
         },
         model: role.model.clone(),
+        thinking: None,
     }
 }
 

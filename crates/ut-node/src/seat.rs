@@ -870,6 +870,7 @@ mod tests {
             agent: AgentSpec {
                 agent: AgentId("agy".into()),
                 model: None,
+                thinking: None,
             },
             handoff: HandoffId(format!("ho-{epoch}")),
         }

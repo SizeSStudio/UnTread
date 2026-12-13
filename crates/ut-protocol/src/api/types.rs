@@ -151,6 +151,25 @@ pub struct AgentSpec {
     pub agent: AgentId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// 思考强度（`low`、`medium`、`high`、`xhigh`、`max` …），按 agent 上报的取值原样传；空 = agent 默认。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+}
+
+/// 节点从 agent 的 ACP `session/new` 读到的一个可选模型（`models.availableModels` + `configOptions`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AgentModelOption {
+    /// 传给 `session/set_model` 的 id。
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// 思考强度对应的 `configOptions` id（`thought_level`、`effort` …）；空 = 不支持调。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_config_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thinking_levels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_thinking: Option<String>,
 }
 
 /// 席位上跑的是主 agent 还是兜底 agent。
@@ -276,6 +295,9 @@ pub struct AgentProbe {
     /// 不可用时的原因，照原话显示。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// agent 报的可选模型和思考强度；旧节点或没探到时为空，客户端用内置候选兜底。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<AgentModelOption>,
 }
 
 /// 设备角色。`node` 批不了审批、答不了看一眼（§触6.7）。

@@ -326,12 +326,25 @@
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+        // The optimistic bubble shows at once (while chunks upload); count only hub entries.
+        let is_hub_user = |i: &&ut_protocol::api::views::TimelineItem| {
+            i.kind == ut_protocol::api::views::ItemKind::User
+                && !i.id.0.starts_with(crate::store::OPTIMISTIC_ITEM_PREFIX)
+        };
+        assert!(
+            app.session
+                .store
+                .items_for_lane(&LaneId::from("console:main"))
+                .iter()
+                .any(|i| i.id.0.starts_with(crate::store::OPTIMISTIC_ITEM_PREFIX)
+                    && i.text.as_deref().is_some_and(|t| t.starts_with("分片上传测试")))
+        );
         let user_count_before = app
             .session
             .store
             .items_for_lane(&LaneId::from("console:main"))
             .iter()
-            .filter(|i| i.kind == ut_protocol::api::views::ItemKind::User)
+            .filter(is_hub_user)
             .count();
 
         // Chunk 1 -> complete == false -> ThreadSend NOT sent yet.
@@ -343,7 +356,7 @@
                 .store
                 .items_for_lane(&LaneId::from("console:main"))
                 .iter()
-                .filter(|i| i.kind == ut_protocol::api::views::ItemKind::User)
+                .filter(is_hub_user)
                 .count(),
             user_count_before
         );
@@ -364,9 +377,17 @@
                 .store
                 .items_for_lane(&LaneId::from("console:main"))
                 .iter()
-                .filter(|i| i.kind == ut_protocol::api::views::ItemKind::User)
+                .filter(is_hub_user)
                 .count(),
             user_count_before + 1
+        );
+        assert!(
+            !app.session
+                .store
+                .items_for_lane(&LaneId::from("console:main"))
+                .iter()
+                .any(|i| i.id.0.starts_with(crate::store::OPTIMISTIC_ITEM_PREFIX)),
+            "the bubble is replaced by the hub's entry, not shown twice"
         );
     }
 
@@ -3452,4 +3473,117 @@
             app.active_thread().map(|t| t.status),
             Some(ThreadStatus::Running)
         );
+    }
+
+    fn user_msgs(app: &DesktopAppState, lane: &LaneId, text: &str) -> Vec<String> {
+        app.session
+            .store
+            .items_for_lane(lane)
+            .iter()
+            .filter(|i| {
+                i.kind == ut_protocol::api::views::ItemKind::User && i.text.as_deref() == Some(text)
+            })
+            .map(|i| i.id.0.clone())
+            .collect()
+    }
+
+    #[test]
+    fn submit_shows_the_owner_message_at_once_and_swaps_in_the_hub_entry() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let lane = app.active_lane.clone();
+        app.session.transport.expect_fake().set_deferred(true);
+        app.composer.set_draft("看得到我刚说的话吗");
+        app.submit_composer();
+        // Before the hub has answered anything, the message is already in the timeline.
+        let shown = user_msgs(&app, &lane, "看得到我刚说的话吗");
+        assert_eq!(shown.len(), 1, "{shown:?}");
+        assert!(shown[0].starts_with(crate::store::OPTIMISTIC_ITEM_PREFIX));
+
+        app.session.transport.expect_fake().deliver_all();
+        app.poll_events();
+        let shown = user_msgs(&app, &lane, "看得到我刚说的话吗");
+        assert_eq!(shown.len(), 1, "exactly one bubble after the hub entry lands: {shown:?}");
+        assert!(shown[0].starts_with("in:"), "{shown:?}");
+    }
+
+    #[test]
+    fn failed_send_removes_the_bubble_and_restores_the_composer() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let lane = app.active_lane.clone();
+        app.composer.set_draft("发不出去的消息");
+        // A message the composer can't send (attachment path missing) never leaves a stale bubble.
+        app.composer.attachments.push(crate::workbench::AttachmentMeta {
+            id: 99,
+            name: "gone.bin".into(),
+            mime: "application/octet-stream".into(),
+            size_bytes: 3,
+            bytes: Vec::new(),
+            path: Some(std::path::PathBuf::from("/nonexistent/ut-test/gone.bin")),
+        });
+        assert!(!app.submit_composer());
+        assert!(user_msgs(&app, &lane, "发不出去的消息").is_empty());
+        assert!(
+            !app.session
+                .store
+                .items_for_lane(&lane)
+                .iter()
+                .any(|i| i.id.0.starts_with(crate::store::OPTIMISTIC_ITEM_PREFIX))
+        );
+        assert_eq!(app.composer.draft, "发不出去的消息");
+    }
+
+    #[test]
+    fn model_and_thinking_pickers_save_one_agent_spec() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.set_active_thread_model_value("claude-agent-acp:claude-opus-5-5");
+        app.set_active_thread_thinking("max");
+        let spec = app.active_thread_agent_override().expect("override");
+        assert_eq!(spec.agent.0, "claude-agent-acp");
+        assert_eq!(spec.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(spec.thinking.as_deref(), Some("max"));
+        assert!(app.active_thread_thinking_levels().contains(&"max".to_owned()));
+
+        // agy has no `max`: switching model drops a level the new model doesn't take …
+        app.set_active_thread_model_value("agy:gemini-4-neon");
+        let spec = app.active_thread_agent_override().expect("override");
+        assert_eq!(spec.model.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(spec.thinking, None);
+        assert!(!app.active_thread_thinking_levels().contains(&"max".to_owned()));
+        // … and keeps one it does.
+        app.set_active_thread_thinking("high");
+        app.set_active_thread_model_value("agy:gemini-4-carbon");
+        let spec = app.active_thread_agent_override().expect("override");
+        assert_eq!(spec.thinking.as_deref(), Some("high"));
+
+        // Back to the agent's default strength, then to the role default.
+        app.set_active_thread_thinking(THINKING_DEFAULT);
+        assert_eq!(app.active_thread_agent_override().unwrap().thinking, None);
+        app.set_active_thread_model_value(AGENT_PRESET_DEFAULT);
+        assert_eq!(app.active_thread_agent_override(), None);
+    }
+
+    #[test]
+    fn sidebar_and_inspector_widths_clamp_and_presets_snap() {
+        let mut app = DesktopAppState::new_connected_demo();
+        assert_eq!(app.sidebar_width, SIDEBAR_DEFAULT_WIDTH);
+        app.set_sidebar_width(120.0);
+        assert_eq!(app.sidebar_width, SIDEBAR_MIN_WIDTH);
+        app.set_sidebar_width(900.0);
+        assert_eq!(app.sidebar_width, SIDEBAR_MAX_WIDTH);
+        app.toggle_sidebar();
+        assert!(app.sidebar_collapsed);
+        app.toggle_sidebar();
+        assert!(!app.sidebar_collapsed);
+        assert_eq!(app.sidebar_width, SIDEBAR_MAX_WIDTH, "reopens at its last width");
+
+        // Dragged `活页`: clamped to [320, 78% of the stage]; no preset shows selected.
+        app.set_inspector_custom_width(100.0, 1000.0);
+        assert_eq!(app.inspector_custom_width, Some(INSPECTOR_MIN_WIDTH));
+        app.set_inspector_custom_width(990.0, 1000.0);
+        assert_eq!(app.inspector_custom_width, Some(780.0));
+        assert!(!app.inspector_preset_selected(InspectorWidthPreset::Half));
+        // A preset snaps back.
+        app.set_inspector_width(InspectorWidthPreset::TwoThirds);
+        assert_eq!(app.inspector_custom_width, None);
+        assert!(app.inspector_preset_selected(InspectorWidthPreset::TwoThirds));
     }

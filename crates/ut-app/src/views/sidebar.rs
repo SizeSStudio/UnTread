@@ -614,33 +614,47 @@ pub(crate) fn sidebar_view(store: AppStore) -> AnyElement {
                                     || pill_badge("演示", false),
                                 )),
                         )
-                        // Sun in the dark, moon in the light: the icon names where it goes.
-                        .child(when(
-                            move || store.read(|app| app.theme_dark),
-                            move || {
-                                icon_button(
-                                    "toggle-theme-btn",
-                                    Icon::Sun,
-                                    "切换日间模式",
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_0p5()
+                                // Sun in the dark, moon in the light: the icon names where it goes.
+                                .child(when(
+                                    move || store.read(|app| app.theme_dark),
+                                    move || {
+                                        icon_button(
+                                            "toggle-theme-btn",
+                                            Icon::Sun,
+                                            "切换日间模式",
+                                            || false,
+                                            || false,
+                                            move || store.toggle_theme(),
+                                        )
+                                    },
+                                ))
+                                .child(when(
+                                    move || !store.read(|app| app.theme_dark),
+                                    move || {
+                                        icon_button(
+                                            "toggle-theme-btn",
+                                            Icon::Moon,
+                                            "切换夜间模式",
+                                            || false,
+                                            || false,
+                                            move || store.toggle_theme(),
+                                        )
+                                    },
+                                ))
+                                .child(icon_button(
+                                    "sidebar-collapse-btn",
+                                    Icon::Panel,
+                                    "收起侧边栏（⌘B）",
                                     || false,
                                     || false,
-                                    move || store.toggle_theme(),
-                                )
-                            },
-                        ))
-                        .child(when(
-                            move || !store.read(|app| app.theme_dark),
-                            move || {
-                                icon_button(
-                                    "toggle-theme-btn",
-                                    Icon::Moon,
-                                    "切换夜间模式",
-                                    || false,
-                                    || false,
-                                    move || store.toggle_theme(),
-                                )
-                            },
-                        )),
+                                    move || store.toggle_sidebar(),
+                                )),
+                        ),
                 )
                 // 2. Search trigger bar (`搜索 ⌘K`)
                 .child(clickable_row(

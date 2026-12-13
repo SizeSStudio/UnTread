@@ -533,7 +533,17 @@ impl TurnSupervisor {
                     if lane.closed.is_some() || err.class == ErrorClass::Network {
                         let old_sid = lane.session_id.clone();
                         let new_patch = make_reconnect_patch();
-                        match reconnect_lane(new_patch, &old_sid, spec, session_mode, model).await {
+                        let thinking = lane.thinking.clone();
+                        match reconnect_lane(
+                            new_patch,
+                            &old_sid,
+                            spec,
+                            session_mode,
+                            model,
+                            thinking.as_deref(),
+                        )
+                        .await
+                        {
                             Ok((reconnected, fresh)) => {
                                 started_fresh = fresh;
                                 if let Err(stop) = control.check() {
@@ -610,6 +620,7 @@ async fn reconnect_lane(
     spec: &SessionSpec,
     mode: SessionMode,
     model: Option<&str>,
+    thinking: Option<&str>,
 ) -> Result<(Lane, bool), AcpError> {
     let ro_enforced = patch.tool_policy == ToolPolicy::ReadOnly;
     let mut new_lane = Lane::connect(patch, &spec.cwd).await?;
@@ -639,6 +650,7 @@ async fn reconnect_lane(
         let _ = new_lane.apply_session_mode(mode).await;
     }
     let _ = new_lane.apply_model(model).await;
+    let _ = new_lane.apply_thinking(thinking).await;
     Ok((new_lane, started_fresh))
 }
 

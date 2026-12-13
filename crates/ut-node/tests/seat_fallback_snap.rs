@@ -109,6 +109,7 @@ async fn seat_lease_expiry_cancels_live_fake_acp_turn_and_epoch_change_emits_sta
             agent: AgentSpec {
                 agent: AgentId("agy".into()),
                 model: None,
+                thinking: None,
             },
             handoff: HandoffId("ho-5".into()),
         },
@@ -186,6 +187,7 @@ async fn seat_lease_expiry_cancels_live_fake_acp_turn_and_epoch_change_emits_sta
             agent: AgentSpec {
                 agent: AgentId("agy".into()),
                 model: None,
+                thinking: None,
             },
             handoff: HandoffId("ho-5".into()),
         }),

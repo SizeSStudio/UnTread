@@ -12,7 +12,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use ut_protocol::api::project::{ActionNodeKeyword, ActionNodeSel};
 use ut_protocol::api::types::{
     ActionId, AgentId, AgentSlot, AgentSpec, ApprovalId, BlobRef, ClientOpId, DeviceId, DeviceRole,
-    HandshakeRefusal, HubId, ItemId, LaneId, OutboxId, ProjectId, RefusalReason, Seq, TsMs,
+    HandshakeRefusal, HubId, InputId, ItemId, LaneId, OutboxId, ProjectId, RefusalReason, Seq,
+    TsMs,
 };
 use ut_protocol::api::views::{
     ApprovalKind, ApprovalStatus, ApprovalView, BriefingView, ChannelKind, ComponentState,
@@ -122,6 +123,20 @@ pub enum InspectorWidthPreset {
     TwoThirds,
 }
 
+/// Sidebar drag range and default (pt).
+pub const SIDEBAR_MIN_WIDTH: f32 = 200.0;
+pub const SIDEBAR_MAX_WIDTH: f32 = 440.0;
+pub const SIDEBAR_DEFAULT_WIDTH: f32 = 276.0;
+/// `活页` drag range: at least this many pt, at most this share of the stage.
+pub const INSPECTOR_MIN_WIDTH: f32 = 320.0;
+pub const INSPECTOR_MAX_FRACTION: f32 = 0.78;
+
+/// Clamps a dragged `活页` width to `[INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_FRACTION × stage]`.
+pub fn clamp_inspector_width(width: f32, stage_width: f32) -> f32 {
+    let max = (stage_width * INSPECTOR_MAX_FRACTION).max(INSPECTOR_MIN_WIDTH);
+    width.clamp(INSPECTOR_MIN_WIDTH, max)
+}
+
 impl InspectorWidthPreset {
     /// Fraction of the stage (main column + inspector) taken by the inspector.
     pub const fn fraction(self) -> f32 {
@@ -149,6 +164,8 @@ pub enum ThreadArtifactTab {
     },
     Diff,
     Progress,
+    /// `产物与文件`: the thread's artifacts, the project directory, and a preview (default tab).
+    Files,
 }
 
 /// On-demand right-hand contextual `活页` (Inspector) target (D26).
@@ -343,10 +360,16 @@ pub fn agent_spec_value(spec: Option<&AgentSpec>) -> String {
 pub fn agent_spec_label(spec: Option<&AgentSpec>) -> String {
     match spec {
         None => "默认".to_owned(),
-        Some(s) => match s.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-            Some(m) => format!("{} · {m}", s.agent.0),
-            None => s.agent.0.clone(),
-        },
+        Some(s) => {
+            let mut label = match s.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+                Some(m) => format!("{} · {m}", s.agent.0),
+                None => s.agent.0.clone(),
+            };
+            if let Some(t) = s.thinking.as_deref().filter(|t| !t.trim().is_empty()) {
+                label.push_str(&format!(" · 思考{}", thinking_label(t)));
+            }
+            label
+        }
     }
 }
 
@@ -363,6 +386,7 @@ pub fn agent_spec_from_value(value: &str) -> Option<AgentSpec> {
     Some(AgentSpec {
         agent: AgentId::from(agent),
         model,
+        thinking: None,
     })
 }
 
@@ -600,6 +624,8 @@ enum PendingWriteAction {
         lane: LaneId,
         text: String,
         attachments: Vec<AttachmentMeta>,
+        /// The bubble shown at send time; resolved to `in:<input>` on the receipt.
+        optimistic: Option<ItemId>,
     },
     SetThreadAgent {
         agent_id: Option<String>,
@@ -773,6 +799,14 @@ pub struct DesktopAppState {
     pub inspector: Option<InspectorState>,
     /// Current width preset for the right-hand `活页` (Inspector).
     pub inspector_width: InspectorWidthPreset,
+    /// `产物与文件` browser: root, directory, filter, preview.
+    pub artifact_browser: ArtifactBrowser,
+    /// Width (pt) the owner dragged the `活页` to; `None` = the preset's share of the stage.
+    pub inspector_custom_width: Option<f32>,
+    /// Left sidebar width (pt), dragged between [`SIDEBAR_MIN_WIDTH`] and [`SIDEBAR_MAX_WIDTH`].
+    pub sidebar_width: f32,
+    /// Sidebar folded to a thin rail (`⌘B`).
+    pub sidebar_collapsed: bool,
     /// Dark monochrome graphite theme flag (pure in-memory, not persisted to `cache.json`).
     pub theme_dark: bool,
     /// Left sidebar keyword filter matching project name, group name, or thread title.
@@ -837,6 +871,9 @@ pub struct DesktopAppState {
     /// Standalone failed unsent entries per lane (never mixed into a newer draft or another lane).
     failed_unsent_by_lane: BTreeMap<LaneId, Vec<FailedUnsentMessage>>,
     next_unsent_id: u64,
+    /// Optimistic owner bubbles still waiting for the hub: `(lane, sent text, item id)`.
+    optimistic_sends: Vec<(LaneId, String, ItemId)>,
+    next_optimistic_id: u64,
     next_toast_id: u64,
     pending_actions: HashMap<ClientOpId, PendingWriteAction>,
     pending_save_syncs: BTreeMap<OutboxId, PendingSaveSync>,
@@ -885,6 +922,16 @@ pub use folio::{
     event_headline, event_kind_label, format_clock, format_day_label, format_event_category,
     format_event_source, format_kb_engine, format_kb_freshness, format_kb_updated_at,
     format_role_binding, format_role_name, local_day,
+};
+mod artifacts;
+pub use artifacts::{
+    ArtifactBrowser, FileEntry, FileKind, FilePreview, HtmlViewport, PREVIEW_TEXT_LIMIT,
+    PreviewBody, extract_path_mentions, list_dir, read_preview, resolve_mention,
+};
+mod model_catalog;
+pub use model_catalog::{
+    AgentModelGroup, ModelChoice, THINKING_DEFAULT, agent_display_name, model_catalog,
+    thinking_label, thinking_levels_for,
 };
 mod outbox;
 mod persistence;

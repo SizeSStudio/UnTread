@@ -233,6 +233,42 @@ async fn agy_style_steer_keeps_the_turn_open() {
 }
 
 #[tokio::test]
+async fn session_reports_models_and_thinking_strength_applies() {
+    common::run_bounded(
+        "session_reports_models_and_thinking_strength_applies",
+        async move {
+            let mut l = lane(json!({ "turns": [] })).await;
+            // `AgentProbe.models` comes from the `session/new` result.
+            let models = l.model_options();
+            let ids: Vec<_> = models.iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(ids, ["fake-fast", "fake-deep"]);
+            assert_eq!(models[0].thinking_config_id.as_deref(), Some("effort"));
+            assert_eq!(models[0].thinking_levels, ["low", "medium", "high"]);
+            assert_eq!(models[0].default_thinking.as_deref(), Some("medium"));
+
+            // The session's own option id (`effort`) is used, and the lane remembers the level so a
+            // respawn re-applies it.
+            l.apply_thinking(Some("high"))
+                .await
+                .expect("apply_thinking");
+            assert_eq!(l.thinking.as_deref(), Some("high"));
+            let id = l.session_id.clone();
+            l.resume_session(&id, &spec()).await.expect("resume");
+            assert_eq!(
+                l.session_info["configOptions"][1]["currentValue"],
+                json!("high")
+            );
+
+            // No choice = agent default, and nothing is sent.
+            l.apply_thinking(None).await.expect("none");
+            assert_eq!(l.thinking, None);
+            l.shutdown().await;
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn load_replays_resume_reattaches_config_and_compact() {
     common::run_bounded(
         "load_replays_resume_reattaches_config_and_compact",

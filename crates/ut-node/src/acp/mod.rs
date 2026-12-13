@@ -7,6 +7,7 @@
 //! are never dropped by a typed decoder.
 
 pub mod errors;
+pub mod models;
 pub mod patch;
 pub mod provider_env;
 pub mod session;

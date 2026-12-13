@@ -190,6 +190,9 @@ pub struct Lane {
     pub context_size: Option<u64>,
     /// Slash commands from the latest `available_commands_update`.
     pub commands: Vec<String>,
+    /// Thinking strength last applied ([`Lane::apply_thinking`]); a respawned or rolled-over lane
+    /// re-applies it so a mid-turn reconnect keeps the owner's choice.
+    pub thinking: Option<String>,
     /// Active turn steer channel: `Some(tx)` only while a turn is running. Checking and enqueueing
     /// under this mutex guarantees a steer racing turn-end never lingers into the next turn.
     active_steer_tx: Arc<StdMutex<Option<mpsc::UnboundedSender<SteerRequest>>>>,
@@ -311,6 +314,7 @@ impl Lane {
             context_used: None,
             context_size: None,
             commands: vec![],
+            thinking: None,
             active_steer_tx: Arc::new(StdMutex::new(None)),
         })
     }
@@ -480,6 +484,37 @@ impl Lane {
             self.set_config_option("model", m).await?;
         }
         Ok(())
+    }
+
+    /// Apply a thinking-strength override (`AgentSpec.thinking`) via `session/set_config_option`.
+    ///
+    /// The option id comes from the session's `configOptions` ([`super::models::thinking_config_id`]).
+    /// An agent that rejects the value still runs the turn at its default strength: the choice is a
+    /// preference, so it is logged rather than failing the owner's message.
+    pub async fn apply_thinking(&mut self, thinking: Option<&str>) -> Result<(), AcpError> {
+        let Some(level) = thinking.map(str::trim).filter(|s| !s.is_empty()) else {
+            self.thinking = None;
+            return Ok(());
+        };
+        self.thinking = Some(level.to_string());
+        let agent = self.patch.kind.canonical_id();
+        let Some(config_id) = super::models::thinking_config_id(&self.session_info, agent) else {
+            tracing::warn!(
+                agent,
+                level,
+                "agent has no thinking-strength option; using its default"
+            );
+            return Ok(());
+        };
+        if let Err(e) = self.set_config_option(&config_id, level).await {
+            tracing::warn!(agent, level, config_id, error = %e, "agent rejected thinking strength; using its default");
+        }
+        Ok(())
+    }
+
+    /// Model + thinking options this session advertises (for `AgentProbe.models`).
+    pub fn model_options(&self) -> Vec<ut_protocol::api::types::AgentModelOption> {
+        super::models::parse_model_options(&self.session_info)
     }
 
     /// Capabilities reported by this connected agent for `/node/v1` `AgentProbe`.

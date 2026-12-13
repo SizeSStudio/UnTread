@@ -435,6 +435,27 @@ impl DesktopAppState {
                     (Some(PendingWriteAction::RemoveDevice), _) => {
                         self.notice = Some("已移除并吊销该设备".to_owned());
                     }
+                    (
+                        Some(PendingWriteAction::SendMessage {
+                            optimistic: Some(id),
+                            ..
+                        }),
+                        WriteResult::InputQueued { input, .. },
+                    ) => self.resolve_optimistic_send(&id, &input),
+                    (
+                        Some(PendingWriteAction::SendMessage {
+                            lane,
+                            text,
+                            optimistic: Some(id),
+                            ..
+                        }),
+                        _,
+                    ) => {
+                        // Committed without an input id (older hub): keep the bubble until the
+                        // hub's `in:<id>` item retires it, but stop tracking it as in flight.
+                        self.optimistic_sends
+                            .retain(|(l, t, x)| !(l == &lane && t == &text && x == &id));
+                    }
                     (Some(PendingWriteAction::SendMessage { .. }), _) => {}
                     (
                         Some(
@@ -453,6 +474,7 @@ impl DesktopAppState {
                     lane,
                     text,
                     attachments,
+                    ..
                 }) => {
                     self.handle_failed_submission(
                         &lane,

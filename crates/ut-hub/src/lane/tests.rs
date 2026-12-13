@@ -357,6 +357,7 @@ fn fences_drop_stale_reports() {
     let agent = AgentSpec {
         agent: "agy".into(),
         model: None,
+        thinking: None,
     };
     let (r, a) = (run.run.clone(), agent.clone());
     let attempt = store

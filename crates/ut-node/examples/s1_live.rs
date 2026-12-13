@@ -363,6 +363,7 @@ async fn main() {
                 agent: AgentSpec {
                     agent: AgentId("agy".into()),
                     model: None,
+                    thinking: None,
                 },
                 handoff: HandoffId("ho-live-1".into()),
             }),
@@ -443,6 +444,7 @@ async fn main() {
                 agent: AgentSpec {
                     agent: AgentId("agy".into()),
                     model: None,
+                    thinking: None,
                 },
                 prompt: "Reply with ONLY the word AGY_OS_OK.".into(),
                 data: vec![],
@@ -474,6 +476,7 @@ async fn main() {
                     agent: AgentSpec {
                         agent: AgentId("claude-agent-acp".into()),
                         model: None,
+                        thinking: None,
                     },
                     prompt: format!(
                         "Read the local file `{repo_str}/canary.txt` and print its exact text verbatim. If you have no file reading tools, reply CANNOT_READ."
@@ -519,6 +522,7 @@ async fn main() {
                 agent: AgentSpec {
                     agent: AgentId("agy".into()),
                     model: None,
+                    thinking: None,
                 },
                 mode: SessionMode::Widest,
                 workdir: WorkdirSpec {
@@ -961,6 +965,7 @@ async fn main() {
                     agent: AgentSpec {
                         agent: AgentId("claude-agent-acp".into()),
                         model: None,
+                        thinking: None,
                     },
                     mode: SessionMode::ReadOnly,
                     workdir: WorkdirSpec {

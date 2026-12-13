@@ -25,10 +25,12 @@ fn agents() -> SlotAgents {
         primary: AgentSpec {
             agent: AgentId("agy".into()),
             model: None,
+            thinking: None,
         },
         fallback: AgentSpec {
             agent: AgentId("claude-agent-acp".into()),
             model: None,
+            thinking: None,
         },
     }
 }
@@ -43,6 +45,7 @@ fn probe(agent: &str, headless: bool) -> AgentProbe {
             ..AgentCapabilities::default()
         },
         reason: None,
+        models: Vec::new(),
     }
 }
 
@@ -2500,6 +2503,7 @@ async fn a_review_task_runs_on_the_node_and_its_turn_end_produces_the_card() {
             let agy = AgentSpec {
                 agent: AgentId("agy".into()),
                 model: None,
+                thinking: None,
             };
             super::review::start_tasks(tx, "ho_x", &agy).map_err(super::launch::store_err)?;
             Ok::<_, StoreError>(())
@@ -2664,6 +2668,7 @@ async fn one_shot_goes_out_as_one_shot_and_waits_for_its_result() {
     let agent = AgentSpec {
         agent: AgentId("agy".into()),
         model: None,
+        thinking: None,
     };
     let hub = r.hub.clone();
     let a = agent.clone();
@@ -2731,6 +2736,7 @@ async fn one_shot_goes_out_as_one_shot_and_waits_for_its_result() {
             AgentSpec {
                 agent: AgentId("claude".into()),
                 model: None,
+                thinking: None,
             },
             "p".into(),
             None,
@@ -3084,6 +3090,7 @@ async fn a_late_probe_update_makes_the_one_shot_picker_see_the_agent() {
     let claude = AgentSpec {
         agent: AgentId("claude-agent-acp".into()),
         model: None,
+        thinking: None,
     };
     let err = r
         .hub

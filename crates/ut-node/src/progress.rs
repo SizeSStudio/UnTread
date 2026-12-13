@@ -395,6 +395,7 @@ where
         let _ = fresh.apply_session_mode(mode).await;
     }
     let _ = fresh.apply_model(model).await;
+    let _ = fresh.apply_thinking(lane.thinking.as_deref()).await;
     let new_session_id = fresh.session_id.clone();
 
     let old_lane = std::mem::replace(lane, fresh);

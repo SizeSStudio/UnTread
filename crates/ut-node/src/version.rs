@@ -124,6 +124,7 @@ async fn probe_inner(
             ready: false,
             capabilities,
             reason: Some(reason),
+            models: Vec::new(),
         };
 
     // For claude-agent-acp, verify Node >= 24 (Node 24 LTS recommended; Node 25+ warns and proceeds).
@@ -177,6 +178,8 @@ async fn probe_inner(
         lane.shutdown().await;
         return fail(version, capabilities, format!("session/new failed: {e}"));
     }
+    // What the owner can pick in the composer (model + thinking strength), as this agent reports it.
+    let models = lane.model_options();
 
     let out = lane
         .prompt_blocks(
@@ -201,7 +204,10 @@ async fn probe_inner(
                 &crate::agy_profile::stall_hint(agent_home.as_deref(), listed_commands).await,
             );
         }
-        return fail(version, capabilities, reason);
+        return AgentProbe {
+            models,
+            ..fail(version, capabilities, reason)
+        };
     }
 
     AgentProbe {
@@ -210,6 +216,7 @@ async fn probe_inner(
         ready: true,
         capabilities,
         reason: None,
+        models,
     }
 }
 

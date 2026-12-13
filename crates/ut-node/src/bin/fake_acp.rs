@@ -237,7 +237,13 @@ impl Fake {
                 { "id": "default", "name": "Default" }, { "id": "wide", "name": "Wide" } ] },
             "configOptions": [{ "id": "mode", "type": "select",
                 "currentValue": shared.config.get("mode").cloned().unwrap_or_else(|| "default".into()),
-                "options": [{ "value": "default" }, { "value": "wide" }] }],
+                "options": [{ "value": "default" }, { "value": "wide" }] },
+                { "id": "effort", "type": "select", "category": "thought_level",
+                "currentValue": shared.config.get("effort").cloned().unwrap_or_else(|| "medium".into()),
+                "options": [{ "value": "low", "name": "Low" }, { "value": "medium", "name": "Medium" },
+                            { "value": "high", "name": "High" }] }],
+            "models": { "currentModelId": "fake-fast", "availableModels": [
+                { "modelId": "fake-fast", "name": "Fake Fast" }, { "modelId": "fake-deep", "name": "Fake Deep" } ] },
         })
     }
 

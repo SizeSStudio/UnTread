@@ -60,10 +60,19 @@ pub fn post_in_tx(tx: &WriteTx<'_>, ev: &LaneEvent) -> Result<Posted, LaneError>
         ev.not_before,
         tx.now(),
     ])?;
+    let input = InputId(tx.last_insert_rowid().to_string());
+    // The `cl_inputs_i` trigger only logs `input`; the timeline renders `item in:<id>`
+    // (`views::item`), so without this a live client never sees what was just sent.
+    tx.emit(EntityKind::Item, &input_item_id(&input), ChangeOp::Upsert)?;
     Ok(Posted {
-        input: InputId(tx.last_insert_rowid().to_string()),
+        input,
         duplicate: false,
     })
+}
+
+/// Timeline id of an input row (`views::item` resolves the `in:` prefix against `inputs`).
+pub(crate) fn input_item_id(input: &InputId) -> String {
+    format!("in:{}", input.0)
 }
 
 /// A Feishu group mirror lane: kind `feishu`, id `feishu:chat:*` (its venue is `Group`).
@@ -89,6 +98,10 @@ pub fn withdraw_in_tx(tx: &WriteTx<'_>, input: &InputId) -> Result<bool, LaneErr
             "UPDATE inputs SET status = 'withdrawn' WHERE id = ?1 AND status = 'received'",
         )?
         .execute([id])?;
+    if n == 1 {
+        // The timeline entry turns `cancelled`; clients only learn that from an `item` change.
+        tx.emit(EntityKind::Item, &input_item_id(input), ChangeOp::Upsert)?;
+    }
     Ok(n == 1)
 }
 

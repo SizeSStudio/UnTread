@@ -458,15 +458,15 @@ fn thread_agent_switcher_progress_drawer_and_stop_resume_work() -> Result<(), St
     // Pick agent + model from the composer pill's grouped list, then back to the role default.
     app.press("id:composer-agent-select")?;
     app.wait_for("role:listbox")?;
-    app.press("role:option[claude-agent-acp · opus]")?;
-    app.wait_for("text:/当前线程已切换 agent 为 claude-agent-acp · opus/")?;
-    app.wait_for("id:composer-agent-select >> text:claude-agent-acp · opus")?;
-    app.wait_for("text:给 claude-agent-acp · opus 发消息，⌘V 粘贴截图…")?;
+    app.press("role:option[claude-agent-acp · 默认模型]")?;
+    app.wait_for("text:/当前线程已切换 agent 为 claude-agent-acp/")?;
+    app.wait_for("id:composer-agent-select >> text:claude-agent-acp · 默认模型")?;
+    app.wait_for("text:给 claude-agent-acp 发消息，⌘V 粘贴截图…")?;
     app.press("id:composer-agent-select")?;
     app.wait_for("role:listbox")?;
     app.press("role:option[默认（跟随角色）]")?;
     app.wait_for("text:/已恢复角色默认 agent/")?;
-    app.wait_for("id:composer-agent-select >> text:默认")?;
+    app.wait_for("id:composer-agent-select >> text:默认（跟随角色）")?;
     Ok(())
 }
 
@@ -1608,10 +1608,12 @@ fn cmd_backslash_toggles_the_inspector_on_every_page() -> Result<(), String> {
     app.press_key("mod+\\")?;
     assert!(!app.screen().matches("id:right-inspector")?);
 
-    // A thread: its Diff when it changed files.
+    // A thread: `产物与文件`, pointing at its Diff when it changed files.
     open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
     app.press_key("mod+\\")?;
-    app.wait_for("变更 Diff")?;
+    app.wait_for("id:files-tab")?;
+    app.press("id:files-open-diff-btn")?;
+    app.wait_for("id:diff-inspector-title")?;
     app.press_key("mod+\\")?;
     assert!(!app.screen().matches("id:right-inspector")?);
 
@@ -1620,5 +1622,255 @@ fn cmd_backslash_toggles_the_inspector_on_every_page() -> Result<(), String> {
     app.wait_for("id:project-dossier")?;
     app.press_key("mod+\\")?;
     app.wait_for("发件箱核对")?;
+    Ok(())
+}
+
+// ============================================================================
+// Live bugs 12-13: resizable panes, own messages, 产物与文件, model + thinking pickers
+// ============================================================================
+
+fn width_of(app: &TestDesktop, selector: &str) -> Result<f32, String> {
+    Ok(app
+        .screen()
+        .layout(selector)?
+        .ok_or_else(|| format!("{selector} not laid out"))?
+        .bounds
+        .size
+        .width
+        .0)
+}
+
+fn drag_x(app: &mut TestDesktop, selector: &str, dx: f32) -> Result<(), String> {
+    app.drag(
+        selector,
+        nsh_core::geometry::point(Points(dx), Points(0.0)),
+        nsh_testing::DragOptions::default(),
+    )
+}
+
+#[test]
+fn sidebar_and_inspector_dividers_resize_panes_and_presets_snap() -> Result<(), String> {
+    let mut app = start_desktop();
+    let sidebar = "id:sidebar-pane";
+    let near = |a: f32, b: f32| (a - b).abs() < 3.0;
+
+    // Sidebar: 276 by default, follows the drag, clamped to 200 … 440.
+    let w0 = width_of(&app, sidebar)?;
+    assert!(near(w0, 276.0), "default sidebar width {w0}");
+    drag_x(&mut app, "label:拖动调整侧边栏宽度", 80.0)?;
+    let w1 = width_of(&app, sidebar)?;
+    assert!(near(w1, 356.0), "dragged sidebar width {w1}");
+    drag_x(&mut app, "label:拖动调整侧边栏宽度", -400.0)?;
+    assert!(near(width_of(&app, sidebar)?, 200.0));
+    drag_x(&mut app, "label:拖动调整侧边栏宽度", 600.0)?;
+    assert!(near(width_of(&app, sidebar)?, 440.0));
+
+    // Collapse to the rail and back (at the last width).
+    app.press("id:sidebar-collapse-btn")?;
+    app.wait_for("id:sidebar-rail")?;
+    assert!(!app.screen().matches(sidebar)?);
+    app.press("id:sidebar-expand-btn")?;
+    app.wait_for(sidebar)?;
+    assert!(near(width_of(&app, sidebar)?, 440.0));
+
+    // `活页`: dragging its divider left widens it; neither preset shows selected; presets snap.
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
+    app.press("id:thread-inspector-toggle")?;
+    app.wait_for("id:right-inspector")?;
+    let i0 = width_of(&app, "id:right-inspector")?;
+    drag_x(&mut app, "label:拖动调整活页宽度", -60.0)?;
+    let i1 = width_of(&app, "id:right-inspector")?;
+    assert!(near(i1, i0 + 60.0), "dragged 活页 {i0} → {i1}");
+    assert!(!app.screen().selected("id:inspector-width-half")?);
+    assert!(!app.screen().selected("id:inspector-width-wide")?);
+    drag_x(&mut app, "label:拖动调整活页宽度", 2000.0)?;
+    assert!(near(width_of(&app, "id:right-inspector")?, 320.0));
+    app.press("id:inspector-width-wide")?;
+    assert!(app.screen().selected("id:inspector-width-wide")?);
+    let stage = width_of(&app, "id:main-stage")?;
+    let wide = width_of(&app, "id:right-inspector")? / stage;
+    assert!((wide - 0.70).abs() < 0.02, "⅔ snap ratio {wide}");
+    Ok(())
+}
+
+/// Test ids of the owner's message bubbles holding `text`.
+fn user_bubbles_with(app: &TestDesktop, text: &str) -> Result<Vec<String>, String> {
+    let screen = app.screen();
+    let ids: Vec<String> = screen
+        .layout_nodes()
+        .into_iter()
+        .filter_map(|n| n.test_id.map(|t| t.to_string()))
+        .filter(|t| t.starts_with("user-msg-"))
+        .collect();
+    let mut out = Vec::new();
+    for id in ids {
+        if screen.matches(&format!("id:{id} >> text:{text}"))? {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+#[test]
+fn my_message_shows_as_one_right_aligned_bubble_right_after_send() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.press("id:nav-main-chat")?;
+    let msg = "在这里面对话要看得到我说了啥";
+    app.type_text("id:composer-input", msg)?;
+    app.submit("id:composer-input")?;
+    app.wait_for(&format!("text:{msg}"))?;
+    let bubbles = user_bubbles_with(&app, msg)?;
+    assert_eq!(bubbles.len(), 1, "exactly one bubble: {bubbles:?}");
+    assert!(bubbles[0].starts_with("user-msg-in:"), "{bubbles:?}");
+
+    // Right-aligned: the bubble ends at the stream's right edge, well past its middle.
+    let screen = app.screen();
+    let bubble = screen
+        .layout(&format!("id:{}", bubbles[0]))?
+        .ok_or("bubble laid out")?
+        .bounds;
+    let stream = screen
+        .layout("id:conversation-scroll")?
+        .ok_or("stream laid out")?
+        .bounds;
+    let stream_mid = stream.origin.x.0 + stream.size.width.0 / 2.0;
+    assert!(
+        bubble.origin.x.0 > stream_mid - bubble.size.width.0,
+        "bubble starts right of centre-ish: {bubble:?} in {stream:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn files_tab_lists_thread_artifacts_browses_and_previews_by_kind() -> Result<(), String> {
+    let dir = tempfile::TempDir::new().expect("temp project dir");
+    let root = dir.path();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    std::fs::create_dir(root.join("node_modules")).unwrap();
+    std::fs::write(
+        root.join("report.html"),
+        "<!doctype html><html><body><h1>港口排班审计</h1></body></html>",
+    )
+    .unwrap();
+    std::fs::write(root.join("notes.md"), "# 交接说明\n\n- 夜班口径已确认").unwrap();
+    std::fs::write(root.join("main.rs"), "fn main() { println!(\"排班\"); }").unwrap();
+    std::fs::write(root.join("sub/deep.txt"), "子目录文件").unwrap();
+
+    let mut app = start_desktop();
+    app.press("id:nav-main-chat")?;
+    // The `活页` opens on `产物与文件` by default.
+    app.press("id:main-chat-inspector-toggle")?;
+    app.wait_for("id:files-tab")?;
+    assert!(app.screen().selected("id:inspector-tab-files")?);
+
+    // A message naming files: the thread's artifacts list them (newest mention first).
+    let report = root.join("report.html");
+    let notes = root.join("notes.md");
+    app.type_text(
+        "id:composer-input",
+        &format!("报告在 `{}`，说明见 {}", report.display(), notes.display()),
+    )?;
+    app.submit("id:composer-input")?;
+    app.wait_for("id:files-lane-artifacts")?;
+    app.wait_for("id:files-artifact-0 >> text:report.html")?;
+    app.wait_for("id:files-artifact-1 >> text:notes.md")?;
+
+    // HTML: live WebView with viewport presets.
+    app.press("id:files-artifact-0")?;
+    app.wait_for("id:file-preview")?;
+    app.wait_for("id:file-preview-name")?;
+    assert!(app.screen().shows("report.html"));
+    app.wait_for("id:inspector-html-webview")?;
+    app.press("id:file-html-viewport-mobile")?;
+    assert!(app.screen().selected("id:file-html-viewport-mobile")?);
+    let w = width_of(&app, "id:inspector-html-webview")?;
+    assert!((w - 390.0).abs() < 2.0, "390px viewport, got {w}");
+    app.press("id:file-preview-reveal")?;
+    app.wait_for("text:/已在文件管理器中显示/")?;
+    app.press("id:file-preview-back")?;
+
+    // Markdown renders.
+    app.press("id:files-artifact-1")?;
+    app.wait_for("id:file-preview-markdown")?;
+    app.wait_for("text:/夜班口径已确认/")?;
+    app.press("id:file-preview-back")?;
+
+    // Browse the folder holding the artifact: dirs first, noisy dirs skipped.
+    app.press("id:files-artifact-dir-0")?;
+    app.wait_for("id:files-entry-0 >> text:sub")?;
+    assert!(!app.screen().shows("node_modules"));
+    assert!(!app.screen().enabled("id:files-up-btn")?, "at the root");
+
+    // Into a sub-directory and back up, never above the root.
+    app.press("id:files-entry-0")?;
+    app.wait_for("id:files-entry-0 >> text:deep.txt")?;
+    app.wait_for("id:files-crumb-1")?;
+    assert!(app.screen().shows("sub"));
+    app.press("id:files-up-btn")?;
+    app.wait_for("id:files-entry-0 >> text:sub")?;
+    assert!(!app.screen().enabled("id:files-up-btn")?);
+
+    // Name filter, then a code preview that copies its text.
+    app.type_text("id:files-filter-input", "main")?;
+    app.wait_for("id:files-entry-0 >> text:main.rs")?;
+    assert!(!app.screen().matches("id:files-entry-1")?);
+    app.press("id:files-entry-0")?;
+    app.wait_for("id:file-preview-code")?;
+    app.wait_for("text:/println!/")?;
+    app.press("id:file-preview-copy")?;
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("fn main() { println!(\"排班\"); }")
+    );
+    app.press("id:file-preview-back")?;
+    app.wait_for("id:files-entry-0 >> text:main.rs")?;
+    Ok(())
+}
+
+#[test]
+fn dossier_header_has_a_files_toggle() -> Result<(), String> {
+    let mut app = start_desktop();
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
+    app.press("id:thread-crumb-project")?;
+    app.wait_for("id:project-dossier")?;
+    app.press("id:dossier-inspector-toggle")?;
+    app.wait_for("id:files-tab")?;
+    // The demo project's directory is on another machine: said so, not listed.
+    app.wait_for("id:files-remote-note")?;
+    app.press("id:dossier-inspector-toggle")?;
+    assert!(!app.screen().matches("id:right-inspector")?);
+    Ok(())
+}
+
+#[test]
+fn model_and_thinking_dropdowns_save_the_threads_agent_spec() -> Result<(), String> {
+    let mut app = start_desktop();
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
+    app.wait_for("id:composer-thinking-select >> text:思考 · 默认")?;
+
+    // A Claude Code model, then its strongest thinking level.
+    app.press("id:composer-agent-select")?;
+    app.wait_for("role:listbox")?;
+    app.wait_for("text:Antigravity (agy)")?;
+    app.wait_for("text:Claude Code (claude-agent-acp)")?;
+    app.press("role:option[Claude Haiku 5.5]")?;
+    app.wait_for("id:composer-agent-select >> text:Claude Haiku 5.5")?;
+    app.press("id:composer-thinking-select")?;
+    app.wait_for("role:listbox")?;
+    app.press("role:option[思考 · 极限]")?;
+    app.wait_for("id:composer-thinking-select >> text:思考 · 极限")?;
+    app.wait_for("text:/claude-agent-acp · claude-haiku-5-5 · 思考极限/")?;
+
+    // agy has no `极限`: switching to Gemini drops it back to the default, and its list lacks it.
+    app.press("id:composer-agent-select")?;
+    app.wait_for("role:listbox")?;
+    app.press("role:option[Gemini 4 Neon]")?;
+    app.wait_for("id:composer-agent-select >> text:Gemini 4 Neon")?;
+    app.wait_for("id:composer-thinking-select >> text:思考 · 默认")?;
+    app.press("id:composer-thinking-select")?;
+    app.wait_for("role:listbox")?;
+    assert!(!app.screen().matches("role:option[思考 · 极限]")?);
+    app.press("role:option[思考 · 超高]")?;
+    app.wait_for("id:composer-thinking-select >> text:思考 · 超高")?;
     Ok(())
 }
