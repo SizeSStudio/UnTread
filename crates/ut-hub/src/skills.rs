@@ -223,7 +223,10 @@ fn from_mcp_json(v: &Value, out: &mut Vec<McpServerSummary>, seen: &mut HashSet<
     let Some(map) = v.get("mcpServers").and_then(Value::as_object) else {
         return;
     };
-    for (name, entry) in map {
+    // Sort keys explicitly so order does not depend on workspace serde_json/preserve_order unification.
+    let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    for (name, entry) in entries {
         if !seen.insert(name.to_lowercase()) {
             continue;
         }
