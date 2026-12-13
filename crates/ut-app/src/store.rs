@@ -222,8 +222,15 @@ impl AppStore {
     }
 
     /// `开线程跟进`: opens the event's project and starts a thread seeded with the event context.
+    /// `开线程跟进`: a filed event opens a new thread in its project; an unassigned one seeds the
+    /// `主对话` draft with the event (the owner sends it, or files the event first).
     pub(crate) fn follow_up_event(self, event: ProjectEventView) {
         let Some(project_id) = event.project_id.clone() else {
+            self.mutate(|app| {
+                app.close_inspector();
+                app.open_main_chat();
+                app.composer.set_draft(event_follow_up_prompt(&event));
+            });
             return;
         };
         self.open_project(project_id, ProjectMode::Dossier);
@@ -383,8 +390,22 @@ impl AppStore {
         self.mutate(|app| app.select_palette_item(target));
     }
 
+    pub(crate) fn move_palette_selection(self, delta: isize) {
+        self.mutate(|app| app.move_palette_selection(delta));
+    }
+
+    pub(crate) fn activate_palette_selection(self) {
+        self.mutate(|app| {
+            app.activate_palette_selection();
+        });
+    }
+
     pub(crate) fn dismiss_toast(self) {
         self.mutate(DesktopAppState::dismiss_toast);
+    }
+
+    pub(crate) fn dismiss_notice(self) {
+        self.mutate(DesktopAppState::dismiss_notice);
     }
 
     // ---------------------------------------------------------------- Threads, composer, uploads

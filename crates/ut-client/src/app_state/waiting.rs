@@ -258,37 +258,40 @@ impl DesktopAppState {
                         WriteResult::ThreadCreated { lane },
                     ) => {
                         self.select_thread(lane);
-                        self.notice = Some("已新建线程".to_owned());
+                        self.push_toast("已新建线程", ToastTone::Positive);
                     }
                     (
                         Some(PendingWriteAction::OpenActionThread),
                         WriteResult::ActionStarted { lane },
                     ) => {
                         self.select_thread(lane);
-                        self.notice = Some("动作已运行，输出已打开".to_owned());
+                        self.push_toast("动作已运行，输出已打开", ToastTone::Positive);
                     }
                     (
                         Some(PendingWriteAction::OpenAddedProject),
                         WriteResult::ProjectAdded { project },
                     ) => {
                         self.open_project(project, ProjectMode::Dossier);
-                        self.notice = Some("已添加项目".to_owned());
+                        self.push_toast("已添加项目", ToastTone::Positive);
                     }
                     (Some(PendingWriteAction::PatrolProject { project_id }), _) => {
                         let _ = self.session.load_project_status(project_id);
-                        self.notice = Some("已完成巡检并刷新状态页".to_owned());
+                        self.push_toast("已完成巡检并刷新状态页", ToastTone::Positive);
                     }
                     (Some(PendingWriteAction::SetThreadAgent { agent_id }), _) => {
-                        self.notice = Some(match agent_id {
-                            Some(id) => format!("当前线程已切换 agent 为 {id}"),
-                            None => "当前线程已恢复角色默认 agent".to_owned(),
-                        });
+                        self.push_toast(
+                            match agent_id {
+                                Some(id) => format!("当前线程已切换 agent 为 {id}"),
+                                None => "当前线程已恢复角色默认 agent".to_owned(),
+                            },
+                            ToastTone::Positive,
+                        );
                     }
                     (Some(PendingWriteAction::StopRun), _) => {
-                        self.notice = Some("已发送停止指令".to_owned());
+                        self.push_toast("已发送停止指令", ToastTone::Positive);
                     }
                     (Some(PendingWriteAction::ResumeRun), _) => {
-                        self.notice = Some("已继续当前线程".to_owned());
+                        self.push_toast("已继续当前线程", ToastTone::Positive);
                     }
                     (
                         Some(PendingWriteAction::SaveOutboxEdit {
@@ -636,6 +639,9 @@ impl DesktopAppState {
                 } else if matches!(action, Some(PendingWriteAction::RefreshBriefing)) {
                     self.briefing_refreshing = false;
                 }
+                // An unknown outcome must be checked by hand: it stays in the notice bar until
+                // dismissed, not only in a toast that expires.
+                self.notice = Some(message.clone());
                 self.push_toast(message, ToastTone::Danger);
             }
         }

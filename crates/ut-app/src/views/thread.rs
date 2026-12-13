@@ -23,77 +23,101 @@ use crate::ui::{
 };
 use crate::views::waiting::thread_inline_waiting_strip;
 
+/// Tool titles and summaries carry raw agent paths (`../../../../src/x.rs`, `/Users/<me>/…`): show
+/// them relative, with the home directory as `~`.
+fn tidy_paths(raw: &str) -> String {
+    raw.split(' ')
+        .map(|tok| {
+            if !tok.contains('/') {
+                return tok.to_owned();
+            }
+            let mut t = tok;
+            while let Some(rest) = t.strip_prefix("../").or_else(|| t.strip_prefix("./")) {
+                t = rest;
+            }
+            for home in ["/Users/", "/home/"] {
+                if let Some(rest) = t.strip_prefix(home)
+                    && let Some((_, tail)) = rest.split_once('/')
+                {
+                    return format!("~/{tail}");
+                }
+            }
+            t.to_owned()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// One quiet line per tool call (`› 编辑 src/x.rs · 摘要 · 1 个文件 +3 -1  详情`); the raw payload
+/// unfolds under `详情`.
 fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl IntoElement {
     let item_id = item.get_untracked().id;
     let id_for_check = item_id.clone();
     let id_for_toggle = item_id.clone();
     let toggle_test_id = format!("tool-toggle-{}", item_id.0);
     let diff_test_id = format!("tool-open-diff-{}", item_id.0);
+    let row_test_id = format!("tool-row-{}", item_id.0);
     let is_expanded =
         computed(move || store.read(|app| app.expanded_tools.contains(&id_for_check)));
 
-    let stat_badge = move || {
+    let stat_text = move || {
         item.with(|i| {
-            let Some(tool) = &i.tool else {
+            let Some(diff) = i.tool.as_ref().and_then(|t| t.diff.as_ref()) else {
                 return SharedString::default();
             };
-            if let Some(diff) = &tool.diff {
-                let add: u32 = diff.files.iter().map(|f| f.added).sum();
-                let rem: u32 = diff.files.iter().map(|f| f.removed).sum();
-                SharedString::from(format!("{} 个文件 · +{add} -{rem}", diff.files.len()))
-            } else {
-                SharedString::from(tool.kind.clone().unwrap_or_else(|| "tool".to_owned()))
-            }
+            let add: u32 = diff.files.iter().map(|f| f.added).sum();
+            let rem: u32 = diff.files.iter().map(|f| f.removed).sum();
+            SharedString::from(format!("{} 个文件 +{add} -{rem}", diff.files.len()))
         })
     };
 
     view()
-        .gap_2()
+        .gap_1()
         .child(
             view()
+                .test_id(&row_test_id)
                 .flex_row()
                 .items_center()
-                .justify_between()
                 .gap_2()
+                .min_h(px(24.0))
+                .child(text("›").text_xs().text_color(ui::muted_fg))
                 .child(
                     text(move || {
                         item.with(|i| {
-                            let summary = i
-                                .tool
-                                .as_ref()
+                            let tool = i.tool.as_ref();
+                            let title = tool.map(|t| t.title.as_str()).unwrap_or("工具调用");
+                            let summary = tool
                                 .and_then(|t| {
                                     t.output_summary.as_deref().or(t.input_summary.as_deref())
                                 })
-                                .unwrap_or("执行完成");
-                            SharedString::from(summary.to_owned())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty() && *s != title.trim());
+                            SharedString::from(match summary {
+                                Some(sum) => format!("{} · {}", tidy_paths(title), tidy_paths(sum)),
+                                None => tidy_paths(title),
+                            })
                         })
                     })
                     .flex_1()
                     .min_w(px(0.0))
                     .text_xs()
                     .number_of_lines(1)
-                    .text_color(ui::fg),
+                    .text_color(ui::muted_fg),
                 )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .child(pill_badge(stat_badge, false))
-                        .child(quiet_button(
-                            &toggle_test_id,
-                            move || {
-                                if is_expanded.get() {
-                                    SharedString::from("收起")
-                                } else {
-                                    SharedString::from("详情")
-                                }
-                            },
-                            move || is_expanded.get(),
-                            || false,
-                            move || store.toggle_tool_expanded(id_for_toggle.clone()),
-                        )),
-                ),
+                .child(text(stat_text).text_xs().text_color(ui::muted_fg))
+                .child(quiet_button(
+                    &toggle_test_id,
+                    move || {
+                        if is_expanded.get() {
+                            SharedString::from("收起")
+                        } else {
+                            SharedString::from("详情")
+                        }
+                    },
+                    move || is_expanded.get(),
+                    || false,
+                    move || store.toggle_tool_expanded(id_for_toggle.clone()),
+                )),
         )
         .child(when(
             move || is_expanded.get(),
@@ -123,7 +147,7 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
                                     .as_ref()
                                     .and_then(|t| t.input_summary.as_deref())
                                     .unwrap_or("无参数摘要");
-                                SharedString::from(format!("输入：{input}"))
+                                SharedString::from(format!("输入：{}", tidy_paths(input)))
                             })
                         })
                         .text_xs()
@@ -139,8 +163,8 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
                                         t.locations
                                             .iter()
                                             .map(|l| match l.line {
-                                                Some(ln) => format!("{}:{ln}", l.path),
-                                                None => l.path.clone(),
+                                                Some(ln) => format!("{}:{ln}", tidy_paths(&l.path)),
+                                                None => tidy_paths(&l.path),
                                             })
                                             .collect()
                                     })
@@ -302,20 +326,46 @@ pub(crate) fn timeline_item_card(
 
     if kind == ItemKind::Tool {
         return view()
-            .py_2()
-            .px_3()
-            .gap_1p5()
-            .rounded(ui::radius)
-            .border_1()
-            .border_color(ui::border_color)
-            .bg(ui::card_bg)
-            .child(
-                text(header_label)
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(ui::muted_fg),
-            )
             .child(when(has_tool, move || tool_call_section(store, item)))
+            .into_element();
+    }
+
+    // Reasoning stays folded behind one muted line; unfolded it reads as a footnote, not as the
+    // answer (`text_xs`, muted ink).
+    if kind == ItemKind::Thought {
+        let open = signal(false);
+        let toggle_id = format!("thought-toggle-{}", item.get_untracked().id.0);
+        let body_id = format!("thought-body-{}", item.get_untracked().id.0);
+        return view()
+            .gap_1()
+            .child(
+                text(move || {
+                    SharedString::from(if open.get() {
+                        "▾ 思考过程"
+                    } else {
+                        "▸ 思考过程"
+                    })
+                })
+                .test_id(&toggle_id)
+                .role(AccessibilityRole::Button)
+                .label("展开或收起思考过程")
+                .on_press(move || open.update(|o| *o = !*o))
+                .text_xs()
+                .text_color(ui::muted_fg),
+            )
+            .child(when(
+                move || open.get(),
+                move || {
+                    text(move || {
+                        item.with(|i| SharedString::from(i.text.clone().unwrap_or_default()))
+                    })
+                    .test_id(&body_id)
+                    .pl_3()
+                    .text_xs()
+                    .line_height(px(18.0))
+                    .text_color(ui::muted_fg)
+                },
+            ))
             .into_element();
     }
 
@@ -665,8 +715,11 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
             move || store.read(|app| app.notice.is_some()),
             move || {
                 view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
                     .px_4()
-                    .py_1p5()
+                    .py_1()
                     .bg(ui::card_bg)
                     .border_b_1()
                     .border_color(ui::border_color)
@@ -677,9 +730,18 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                             })
                         })
                         .test_id("workspace-notice")
+                        .flex_1()
+                        .min_w(px(0.0))
                         .text_xs()
                         .text_color(ui::muted_fg),
                     )
+                    .child(quiet_button(
+                        "workspace-notice-dismiss",
+                        "×",
+                        || false,
+                        || false,
+                        move || store.dismiss_notice(),
+                    ))
             },
         ))
         .child(
@@ -927,4 +989,22 @@ pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
         )
         .child(thread_inline_waiting_strip(store))
         .child(lane_conversation_view(store))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tidy_paths;
+
+    #[test]
+    fn tool_paths_drop_relative_climbs_and_home_prefixes() {
+        assert_eq!(
+            tidy_paths("编辑 ../../../../src/scheduler/overnight.rs"),
+            "编辑 src/scheduler/overnight.rs"
+        );
+        assert_eq!(
+            tidy_paths("读取 /Users/demo/work/app/main.rs"),
+            "读取 ~/work/app/main.rs"
+        );
+        assert_eq!(tidy_paths("运行 cargo test"), "运行 cargo test");
+    }
 }

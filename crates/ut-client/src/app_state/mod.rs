@@ -262,6 +262,19 @@ pub struct TimelineDayGroup {
     pub events: Vec<ProjectEventView>,
 }
 
+/// What a project row signals on the `今日` board ([`DesktopAppState::project_signal`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectSignal {
+    /// Patrol failed or the project file does not parse.
+    Danger,
+    /// Something waits on me: approvals, pending outbox, a blocker in the patrol summary.
+    Attention,
+    /// A thread is running or awaiting review, or a patrol is under way.
+    Running,
+    /// Nothing to say: no dot.
+    Idle,
+}
+
 /// Semantic tone for single-slot in-place toast notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ToastTone {
@@ -272,12 +285,29 @@ pub enum ToastTone {
     Danger,
 }
 
+/// How long a transient toast stays up; failures linger longer so they can be read.
+pub const TOAST_TTL_MS: i64 = 2_800;
+/// How long a [`ToastTone::Danger`] toast stays up before it clears itself.
+pub const TOAST_DANGER_TTL_MS: i64 = 6_000;
+
+impl ToastTone {
+    /// Lifetime of a toast with this tone.
+    pub const fn ttl_ms(self) -> i64 {
+        match self {
+            Self::Danger => TOAST_DANGER_TTL_MS,
+            Self::Neutral | Self::Positive | Self::Pending => TOAST_TTL_MS,
+        }
+    }
+}
+
 /// Single-slot in-place toast notice surfaced in the workbench chrome.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastNotice {
     pub id: u64,
     pub text: String,
     pub tone: ToastTone,
+    /// Wall-clock ms after which the event pump clears it (`None` = stays until dismissed).
+    pub expires_at: Option<TsMs>,
 }
 
 /// Navigation target returned by `⌘K` command palette search.
@@ -453,6 +483,7 @@ enum PendingWriteAction {
         project_id: ProjectId,
     },
     AssignMiscEvent {
+        event_id: String,
         project_id: ProjectId,
     },
     RetryOutbox {
@@ -637,6 +668,8 @@ pub struct DesktopAppState {
     pub command_palette_open: bool,
     /// Current search query inside the `⌘K` global command palette.
     pub command_palette_query: String,
+    /// Keyboard-highlighted `⌘K` row: an index into [`DesktopAppState::palette_targets`].
+    pub command_palette_selected: usize,
     /// Single-slot in-place toast notice.
     pub toast: Option<ToastNotice>,
     /// Per-outbox inline AI revision instruction input buffers.
@@ -697,8 +730,10 @@ impl Drop for LiveRuntime {
 mod approvals;
 mod folio;
 pub use folio::{
-    civil_from_days, event_category_slug, event_follow_up_prompt, format_clock, format_day_label,
-    format_event_category, format_role_name, local_day,
+    civil_from_days, event_category_slug, event_distinct_summary, event_follow_up_prompt,
+    event_headline, event_kind_label, format_clock, format_day_label, format_event_category,
+    format_event_source, format_kb_engine, format_kb_freshness, format_kb_updated_at,
+    format_role_name, local_day,
 };
 mod outbox;
 mod persistence;

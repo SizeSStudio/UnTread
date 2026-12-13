@@ -547,6 +547,28 @@ impl FakeHub {
                     attachments: Vec::new(),
                 },
                 TimelineItem {
+                    id: ItemId::from("it_sched_1t"),
+                    lane: lane_harbor_sched.clone(),
+                    run_id: Some(RunId::from("run_sched_1")),
+                    kind: ItemKind::Thought,
+                    status: ItemStatus::Done,
+                    ts: base_ts - 230_000,
+                    ended_at: Some(base_ts - 228_000),
+                    author: Some(AgentSpec {
+                        agent: AgentId::from("agy"),
+                        model: None,
+                    }),
+                    text: Some(
+                        "先确认跨日班次的结束时间是否按次日折算，再比较与早班的重叠分钟数。"
+                            .to_owned(),
+                    ),
+                    truncated: false,
+                    tool: None,
+                    origin: None,
+                    input: None,
+                    attachments: Vec::new(),
+                },
+                TimelineItem {
                     id: ItemId::from("it_sched_2"),
                     lane: lane_harbor_sched.clone(),
                     run_id: Some(RunId::from("run_sched_1")),

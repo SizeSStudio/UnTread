@@ -1060,12 +1060,12 @@ fn command_palette_searches_kb_live_and_opens_hit_in_inspector() -> Result<(), S
     app.type_text("id:cmdk-input", "班 规则")?;
     app.wait_for("id:cmdk-kb-section")?;
     app.wait_for("知识库")?;
-    app.wait_for("text:/ut-kb · 演示数据 · fresh/")?;
-    app.wait_for("id:cmdk-kb-kb_doc_shift_rules")?;
+    app.wait_for("text:/演示数据 · 实时/")?;
+    app.wait_for("id:cmdk-kb-0-kb_doc_shift_rules")?;
     app.wait_for("text:/跨日夜班的归属规则/")?;
 
     // Picking the hit closes the palette and opens a read-only quote card in the `活页`.
-    app.press("id:cmdk-kb-kb_doc_shift_rules")?;
+    app.press("id:cmdk-kb-0-kb_doc_shift_rules")?;
     assert!(!app.screen().matches("id:cmdk-overlay")?);
     app.wait_for("id:inspector-kb-hit")?;
     app.wait_for("知识库 · 只读")?;
@@ -1076,5 +1076,196 @@ fn command_palette_searches_kb_live_and_opens_hit_in_inspector() -> Result<(), S
     app.press("id:open-cmdk-btn")?;
     app.type_text("id:cmdk-input", "不存在的条目")?;
     app.wait_for("id:cmdk-kb-empty")?;
+    Ok(())
+}
+
+// ============================================================================
+// EGM audit P0 / P1 closure (PR 17)
+// ============================================================================
+
+fn height_of(app: &TestDesktop, selector: &str) -> Result<f32, String> {
+    Ok(app
+        .screen()
+        .layout(selector)?
+        .ok_or_else(|| format!("{selector} not laid out"))?
+        .bounds
+        .size
+        .height
+        .0)
+}
+
+#[test]
+fn command_palette_rows_have_height_keyboard_nav_and_backdrop_dismiss() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    // P0-1: the result list has a definite height, so rows are really laid out (not 0 pt).
+    app.press("id:open-cmdk-btn")?;
+    app.wait_for("id:cmdk-overlay")?;
+    assert!(height_of(&app, "id:cmdk-results")? > 100.0);
+    assert!(height_of(&app, "id:cmdk-item-route-today")? > 0.0);
+    app.type_text("id:cmdk-input", "排班 规则")?;
+    app.wait_for("id:cmdk-kb-0-kb_doc_shift_rules")?;
+    assert!(height_of(&app, "id:cmdk-kb-0-kb_doc_shift_rules")? > 0.0);
+
+    // ↑ / ↓ move the highlight (wrapping); Enter opens the highlighted row.
+    app.clear("id:cmdk-input")?;
+    app.wait_for("id:cmdk-item-route-today")?;
+    assert!(app.screen().selected("id:cmdk-item-route-today")?);
+    app.press_key("down")?;
+    assert!(app.screen().selected("id:cmdk-item-route-main_chat")?);
+    assert!(!app.screen().selected("id:cmdk-item-route-today")?);
+    app.press_key("up")?;
+    app.press_key("up")?;
+    assert!(
+        !app.screen().selected("id:cmdk-item-route-today")?,
+        "↑ on the first row wraps to the last"
+    );
+    app.press_key("down")?;
+    app.press_key("down")?;
+    assert!(app.screen().selected("id:cmdk-item-route-main_chat")?);
+    app.submit("id:cmdk-input")?;
+    assert!(!app.screen().matches("id:cmdk-overlay")?);
+    app.wait_for("text:/当前共 5 项等你/")?;
+
+    // A press on the card stays in the palette; a press on the scrim outside closes it.
+    app.press("id:open-cmdk-btn")?;
+    app.wait_for("id:cmdk-overlay")?;
+    app.press("id:cmdk-card")?;
+    assert!(app.screen().matches("id:cmdk-overlay")?);
+    app.press_at(
+        "id:cmdk-backdrop",
+        nsh_engine::Point::new(Points(12.0), Points(12.0)),
+    )?;
+    assert!(!app.screen().matches("id:cmdk-overlay")?);
+    Ok(())
+}
+
+#[test]
+fn toast_sits_under_the_top_bar_clear_of_composers_and_expires() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.press("id:project-proj-harbor-roster")?;
+    app.wait_for("id:project-dossier")?;
+    app.press("id:patrol-now-btn")?;
+    app.wait_for("id:toast-banner")?;
+
+    // P0-4: top-right under the top bar, never over the bottom composer's send button.
+    let toast = app
+        .screen()
+        .layout("id:toast-banner")?
+        .ok_or("toast")?
+        .bounds;
+    assert!(
+        (toast.origin.y.0 - 56.0).abs() < 0.5,
+        "toast y {}",
+        toast.origin.y.0
+    );
+    let send = app
+        .screen()
+        .layout("id:dossier-composer-send")?
+        .ok_or("dossier send")?
+        .bounds;
+    assert!(
+        toast.origin.y.0 + toast.size.height.0 < send.origin.y.0,
+        "toast must stay above the composer"
+    );
+    // P1-3: a transient toast is not mirrored into a permanent notice bar.
+    assert!(!app.screen().matches("id:workspace-notice")?);
+
+    // It clears itself (2.8 s for a positive toast).
+    app.wait_for_gone("id:toast-banner", std::time::Duration::from_secs(6))?;
+    Ok(())
+}
+
+#[test]
+fn thread_stream_folds_thoughts_and_shows_quiet_tool_rows() -> Result<(), String> {
+    let mut app = start_desktop();
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
+
+    // P1-4: reasoning is folded behind one muted line by default.
+    app.wait_for("id:thought-toggle-it_sched_1t")?;
+    app.wait_for("▸ 思考过程")?;
+    assert!(!app.screen().matches("id:thought-body-it_sched_1t")?);
+    app.press("id:thought-toggle-it_sched_1t")?;
+    app.wait_for("id:thought-body-it_sched_1t")?;
+    app.wait_for("▾ 思考过程")?;
+
+    // Tool calls are one quiet line; the payload unfolds under `详情`.
+    let row = height_of(&app, "id:tool-row-it_sched_2")?;
+    assert!(row > 0.0 && row < 40.0, "tool row height {row}");
+    app.wait_for("text:/编辑 src\\/scheduler\\/overnight.rs · 已修改 2 个文件/")?;
+
+    // Centered composer capsule with a short placeholder.
+    let capsule = app
+        .screen()
+        .layout("id:composer-capsule")?
+        .ok_or("capsule")?
+        .bounds;
+    assert!(
+        capsule.size.width.0 <= 800.5,
+        "capsule {}",
+        capsule.size.width.0
+    );
+    Ok(())
+}
+
+#[test]
+fn main_chat_has_inspector_toggle_and_localized_ai_review() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.press("id:nav-main-chat")?;
+    app.press("id:main-chat-inspector-toggle")?;
+    app.wait_for("id:right-inspector")?;
+    assert!(app.screen().selected("id:main-chat-inspector-toggle")?);
+    app.press("id:main-chat-inspector-toggle")?;
+    assert!(!app.screen().matches("id:right-inspector")?);
+
+    // P1-1: AI revise review buttons read in Chinese.
+    app.press("id:nav-today")?;
+    app.press("id:today-action-approval-ap_send_vendor")?;
+    app.press("id:outbox-ai-chip-short")?;
+    app.wait_for("id:outbox-ai-diff")?;
+    app.wait_for("全部采纳")?;
+    app.wait_for("全部放弃")?;
+    assert!(!app.screen().texts().iter().any(|t| t.contains("Accept")));
+    Ok(())
+}
+
+#[test]
+fn event_inspector_assigns_only_after_commit_and_follows_up_unassigned() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    // P1-6: with the `活页` open, the board drops its status line column.
+    app.press("id:board-tab-all")?;
+    app.wait_for("id:today-status-line-proj-harbor-roster")?;
+    app.press("id:misc-event-ev_misc_supplier_call")?;
+    app.wait_for("id:inspector-event")?;
+    assert!(
+        !app.screen()
+            .matches("id:today-status-line-proj-harbor-roster")?
+    );
+
+    // P1-5: unassigned events can be followed up; the footer is drawn because it has an action.
+    app.wait_for("id:inspector-event-footer")?;
+    app.wait_for("就此开线程跟进")?;
+
+    // P0-2: chips disappear once the hub committed the assignment.
+    app.press("id:inspector-event-assign-proj-harbor-roster")?;
+    app.wait_for("已归入「港口排班助手」")?;
+    app.wait_for_gone(
+        "id:inspector-event-assign-proj-harbor-roster",
+        std::time::Duration::from_secs(5),
+    )?;
+    app.wait_for("开线程跟进")?;
+    app.press("id:inspector-close-btn")?;
+
+    // `就此开线程跟进` on an unassigned event seeds the `主对话` draft.
+    app.press("id:misc-event-ev_misc_badge_renewal")?;
+    app.press("id:inspector-event-follow-up")?;
+    app.wait_for("id:composer-input")?;
+    let draft = app
+        .screen()
+        .input_text("id:composer-input")?
+        .unwrap_or_default()
+        .to_owned();
+    assert!(draft.contains("门禁卡"), "draft: {draft}");
     Ok(())
 }

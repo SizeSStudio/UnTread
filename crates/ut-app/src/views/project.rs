@@ -13,9 +13,11 @@ use nsh_core::prelude::*;
 use ut_client::app_state::{
     DesktopAppState, DesktopRoute, DossierComposerMode, InspectorState, NOTE_CATEGORIES,
     ProjectMode, ProjectTimelineFilter, TimelineDayGroup, UNGROUPED_PROJECT_LABEL,
-    event_category_slug, format_channel, format_clock, format_event_category, format_identity,
-    format_outbox_status, format_patrol_status, format_role_name, format_thread_status,
+    event_category_slug, event_distinct_summary, event_headline, format_channel, format_clock,
+    format_event_category, format_event_source, format_identity, format_outbox_status,
+    format_patrol_status, format_role_name, format_thread_status,
 };
+use ut_protocol::api::types::RoleName;
 use ut_protocol::api::views::{
     ActionView, Identity, OutboxStatus, OutboxView, PatrolStatus, ProjectEventCategory,
     ProjectEventView, ProjectView,
@@ -400,21 +402,29 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                     ))
             },
         ))
-        .child(pill_badge(
-            move || {
+        // Quiet inline metadata (Direction A v8): the default `main` role goes unsaid.
+        .child(
+            text(move || {
                 store.read(|app| {
                     let Some(p) = app.active_project() else {
                         return SharedString::default();
                     };
                     let threads = app.session.store.threads_for_project(&p.id).len();
-                    SharedString::from(format!(
-                        "{threads} 条线程 · 默认角色 {}",
-                        format_role_name(p.default_role)
-                    ))
+                    SharedString::from(if p.default_role == RoleName::Main {
+                        format!("{threads} 条线程")
+                    } else {
+                        format!(
+                            "{threads} 条线程 · 默认角色 {}",
+                            format_role_name(p.default_role)
+                        )
+                    })
                 })
-            },
-            false,
-        ))
+            })
+            .test_id("dossier-meta-threads")
+            .text_xs()
+            .tabular_nums()
+            .text_color(ui::muted_fg),
+        )
         .child(each(
             computed(move || {
                 store.read(|app| {
@@ -733,6 +743,7 @@ fn verdict_section(store: AppStore) -> impl IntoElement {
             move || {
                 view()
                     .gap_2()
+                    .items_start()
                     .child(quiet_button(
                         "dossier-patrol-full-toggle",
                         move || {
@@ -815,19 +826,25 @@ fn timeline_event_row(store: AppStore, ev: ReadSignal<ProjectEventView>) -> impl
             .py_2p5()
             .gap_1()
             .child(
-                text(move || ev.with(|e| SharedString::from(e.title.clone())))
+                text(move || ev.with(|e| SharedString::from(event_headline(e))))
                     .text_sm()
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ui::fg),
             )
             .child(when(
-                move || ev.with(|e| !e.summary.trim().is_empty()),
+                move || ev.with(|e| event_distinct_summary(e).is_some()),
                 move || {
-                    text(move || ev.with(|e| SharedString::from(e.summary.clone())))
-                        .text_xs()
-                        .line_height(px(18.0))
-                        .number_of_lines(2)
-                        .text_color(ui::muted_fg)
+                    text(move || {
+                        ev.with(|e| {
+                            SharedString::from(
+                                event_distinct_summary(e).unwrap_or_default().to_owned(),
+                            )
+                        })
+                    })
+                    .text_xs()
+                    .line_height(px(18.0))
+                    .number_of_lines(2)
+                    .text_color(ui::muted_fg)
                 },
             ))
             .child(
@@ -839,11 +856,17 @@ fn timeline_event_row(store: AppStore, ev: ReadSignal<ProjectEventView>) -> impl
                     .child(eyebrow_text(move || {
                         let offset = store.read(|app| app.timeline_utc_offset_minutes);
                         ev.with(|e| {
-                            SharedString::from(format!(
-                                "· {} · {}",
-                                e.source,
-                                format_clock(e.occurred_at, offset)
-                            ))
+                            // The badge already names the category; add the source only when
+                            // it says something else (`巡检 · patrol` reads `巡检`).
+                            let source = format_event_source(&e.source);
+                            SharedString::from(
+                                if source.is_empty() || source == format_event_category(e.category)
+                                {
+                                    format!("· {}", format_clock(e.occurred_at, offset))
+                                } else {
+                                    format!("· {source} · {}", format_clock(e.occurred_at, offset))
+                                },
+                            )
                         })
                     })),
             ),

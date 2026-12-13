@@ -936,6 +936,147 @@ async fn folio_queries_roundtrip_over_live_noise() {
     }
 }
 
+/// EGM P0-2 / P0-3 against the real hub: the id `Query::ProjectEvents` returns for an unassigned
+/// ledger event (`event:<id>`) is exactly what `Command::MiscEventAssign` accepts, and the event then
+/// sits on the project's timeline; `Query::Diff` answers instead of failing `Unavailable`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unassigned_event_assign_and_diff_roundtrip_on_real_hub() {
+    let stack = boot(&Timing {
+        heartbeat_ms: 1_000,
+        lease_ms: 30_000,
+        takeover_ms: 45_000,
+    })
+    .await;
+    let res = tokio::time::timeout(Duration::from_secs(180), async {
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+        let mut d = pair_desktop(&stack, &key_store).await;
+
+        let project_dir = stack.dir.path().join("assign-wire-project");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+        let add_op = d
+            .session
+            .send_command(ApiCommand::ProjectAdd {
+                path: project_dir.to_string_lossy().into_owned(),
+                node: None,
+            })
+            .expect("project add");
+        d.wait_write(&add_op, "ProjectAdd").await;
+        let mut project_id = None;
+        d.pump_until(Duration::from_secs(20), "project view", |d| {
+            project_id = d
+                .session
+                .store
+                .projects
+                .values()
+                .find(|p| p.name == "assign-wire-project")
+                .map(|p| p.id.clone());
+            project_id.is_some()
+        })
+        .await;
+        let project_id = project_id.expect("project id");
+
+        // Triage writes unassigned ledger rows; stand in for it with the sqlite3 CLI (WAL, so the
+        // running hub keeps its own connection).
+        let db = stack.ut_home.join("ut.db");
+        let out = std::process::Command::new("sqlite3")
+            .arg(&db)
+            .arg(".timeout 10000")
+            .arg(
+                "INSERT INTO events(source, ref, kind, level, summary, domain, state, created_at)
+                 VALUES ('feishu', 'msg_e2e_assign', 'info', 'fyi', '供应商来电确认对账口径', 'work', 'open',
+                         CAST(strftime('%s','now') AS INTEGER) * 1000);",
+            )
+            .output()
+            .expect("sqlite3 CLI (needed to seed an unassigned ledger event)");
+        assert!(
+            out.status.success(),
+            "sqlite3 insert failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let QueryResult::ProjectEvents(unassigned) = d
+            .query_result(
+                Query::ProjectEvents {
+                    project: None,
+                    limit: Some(20),
+                },
+                "unassigned events",
+            )
+            .await
+        else {
+            panic!("wrong unassigned events result");
+        };
+        let event = unassigned
+            .events
+            .iter()
+            .find(|e| e.summary == "供应商来电确认对账口径")
+            .expect("seeded ledger event is listed as unassigned")
+            .clone();
+        assert!(event.id.starts_with("event:"), "id {}", event.id);
+        assert!(event.project_id.is_none());
+
+        let assign_op = d
+            .session
+            .send_command(ApiCommand::MiscEventAssign {
+                event_id: event.id.clone(),
+                project: project_id.clone(),
+            })
+            .expect("misc event assign");
+        d.wait_write(&assign_op, "MiscEventAssign").await;
+
+        let QueryResult::ProjectEvents(filed) = d
+            .query_result(
+                Query::ProjectEvents {
+                    project: Some(project_id.clone()),
+                    limit: Some(20),
+                },
+                "project events after assign",
+            )
+            .await
+        else {
+            panic!("wrong project events result");
+        };
+        assert!(
+            filed
+                .events
+                .iter()
+                .any(|e| e.id == event.id && e.project_id.as_ref() == Some(&project_id)),
+            "assigned event must move onto the project timeline: {:?}",
+            filed.events
+        );
+        let QueryResult::ProjectEvents(left) = d
+            .query_result(
+                Query::ProjectEvents {
+                    project: None,
+                    limit: Some(21),
+                },
+                "unassigned events after assign",
+            )
+            .await
+        else {
+            panic!("wrong unassigned events result");
+        };
+        assert!(left.events.iter().all(|e| e.id != event.id));
+
+        // P0-3: the diff query answers (empty without recorded tool edits) instead of erroring.
+        // Diff replies land in the entity store, not in the view replies.
+        let lane = LaneId(ut_protocol::api::policy::MAIN_LANE_ID.to_owned());
+        d.session.load_diff(lane.clone()).expect("diff query");
+        d.pump_until(Duration::from_secs(20), "diff reply", |d| {
+            if let Some(err) = d.session.last_api_error() {
+                panic!("Query::Diff failed on the real hub: {err:?}");
+            }
+            d.session.store.diffs_by_lane.contains_key(&lane)
+        })
+        .await;
+        assert!(d.session.store.diffs_by_lane[&lane].files.is_empty());
+    })
+    .await;
+    if let Err(error) = res {
+        panic!("assign wire test timed out: {error}\n{}", stack.dump());
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_restart_mcp_blob_and_no_event_loss() {
     let started = Instant::now();

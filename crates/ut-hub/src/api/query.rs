@@ -46,27 +46,17 @@ impl From<rusqlite::Error> for QErr {
 }
 
 pub(crate) async fn query(api: &Api, q: Query) -> Reply {
-    match q {
-        Query::BlobRead { blob, offset } => {
-            let dir = api.opts().blobs_dir.clone();
-            return match tokio::task::spawn_blocking(move || blobs::read_chunk(&dir, &blob, offset))
-                .await
-            {
-                Ok(Ok(chunk)) => Reply::Ok {
-                    result: QueryResult::BlobRead(chunk),
-                },
-                Ok(Err(e)) => Reply::Error(*e),
-                Err(e) => Reply::Error(internal(e)),
-            };
-        }
-        Query::Diff { .. } => {
-            // Needs the node that holds the workdir (`NodeCmd::GitDiff`); not wired in this build.
-            return Reply::Error(api_error(
-                ErrorCode::Unavailable,
-                "diff is computed on the node; not available yet",
-            ));
-        }
-        _ => {}
+    if let Query::BlobRead { blob, offset } = q {
+        let dir = api.opts().blobs_dir.clone();
+        return match tokio::task::spawn_blocking(move || blobs::read_chunk(&dir, &blob, offset))
+            .await
+        {
+            Ok(Ok(chunk)) => Reply::Ok {
+                result: QueryResult::BlobRead(chunk),
+            },
+            Ok(Err(e)) => Reply::Error(*e),
+            Err(e) => Reply::Error(internal(e)),
+        };
     }
     let roles = api.roles().current();
     let nodes = api.nodes().clone();
@@ -117,6 +107,14 @@ fn run(
             views::outbox(c, &outbox.0)?
                 .ok_or_else(|| QErr::Api(Box::new(not_found("outbox entry"))))?,
         ),
+        // The live workdir diff needs the node (`NodeCmd::GitDiff`); until that is wired, answer with
+        // the tool-edit diffs the hub recorded, so the `活页 · Diff` is never a hard error.
+        Query::Diff { lane } => {
+            if views::lane_kind(c, &lane.0)?.is_none() {
+                return Err(QErr::Api(Box::new(not_found("thread"))));
+            }
+            QueryResult::Diff(views::lane_tool_diff(c, &lane.0)?)
+        }
         Query::Progress { lane } => QueryResult::Progress(
             views::progress(c, &lane.0)?
                 .ok_or_else(|| QErr::Api(Box::new(not_found("progress"))))?,
@@ -212,7 +210,7 @@ fn run(
             limit: l,
         } => QueryResult::KbSearch(kb_search(api, &query, domain.as_deref(), limit(l))?),
         // Handled before the read transaction.
-        Query::BlobRead { .. } | Query::Diff { .. } => {
+        Query::BlobRead { .. } => {
             return Err(QErr::Api(Box::new(api_error(
                 ErrorCode::BadRequest,
                 "unexpected",

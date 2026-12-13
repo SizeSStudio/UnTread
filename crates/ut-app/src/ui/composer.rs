@@ -22,7 +22,8 @@ pub struct ComposerCallbacks<FChange, FCompose, FSubmit, FPaste, FRemove> {
     pub on_remove_attachment: FRemove,
 }
 
-/// Multiline composer bar with attachment chips, IME indicator, and submit button.
+/// Centered floating composer capsule (≤ 800 pt, matching the reading column) with attachment
+/// chips, IME indicator, and submit button.
 pub fn chat_composer<FChange, FCompose, FSubmit, FPaste, FRemove>(
     draft: impl Fn() -> String + Copy + 'static,
     composing: impl Fn() -> bool + Copy + 'static,
@@ -41,12 +42,19 @@ where
     let input_height = signal(44.0_f32);
     let attachments_memo = computed(attachments);
 
-    view()
-        .gap_2()
-        .p_3()
-        .border_t_1()
+    let capsule = view()
+        .test_id("composer-capsule")
+        .w_full()
+        .max_w(px(800.0))
+        .gap_1p5()
+        .pl_4()
+        .pr_2()
+        .py_1p5()
+        .rounded(px(22.0))
+        .border_1()
         .border_color(move || theme().border)
         .bg(move || theme().card)
+        .shadow_sm()
         .child(when(
             move || attachments_memo.with(|list| !list.is_empty()),
             move || {
@@ -85,7 +93,7 @@ where
         .child(
             view()
                 .flex_row()
-                .items_end()
+                .items_center()
                 .gap_2()
                 .child(
                     input()
@@ -95,7 +103,7 @@ where
                         .submit_behavior(SubmitBehavior::Submit)
                         .paste_behavior(PasteBehavior::Insert)
                         .value(draft)
-                        .placeholder("发消息（Enter 发送 · Shift+Enter 换行 · ⌘V 粘贴截图）")
+                        .placeholder("输入消息，⌘V 粘贴截图…")
                         .placeholder_color(|| color(theme().muted_foreground))
                         .caret_color(|| color(theme().primary))
                         .on_change(move |val: &str| (cb.on_change)(val))
@@ -139,21 +147,18 @@ where
                             }
                         })
                         .on_content_size_change(move |size: &Size<Points>| {
-                            input_height.set(size.height.0.clamp(38.0, 120.0));
+                            input_height.set(size.height.0.clamp(24.0, 120.0));
                         })
                         .flex_1()
                         .min_w(px(0.0))
                         .h(move || px(input_height.get() + 12.0))
-                        .px_3()
-                        .py_2()
-                        .text_base()
-                        .line_height(px(23.0))
-                        .rounded(move || theme().radius)
-                        .border_1()
-                        .border_color(move || theme().input)
-                        .bg(move || theme().background)
-                        .text_color(move || theme().foreground)
-                        .focus(|s| s.border_color(move || theme().ring)),
+                        .px_0p5()
+                        .py_1p5()
+                        .text_sm()
+                        .line_height(px(21.0))
+                        // Borderless inside the capsule: the capsule is the field.
+                        .bg(move || theme().card)
+                        .text_color(move || theme().foreground),
                 )
                 .child(action_button(
                     "composer-send",
@@ -168,5 +173,12 @@ where
                 .flex_row()
                 .justify_end()
                 .child(pill_badge("IME 组合中", true))
-        }))
+        }));
+    view()
+        .w_full()
+        .items_center()
+        .px_5()
+        .pt_2()
+        .pb_4()
+        .child(capsule)
 }
