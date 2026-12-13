@@ -2108,6 +2108,8 @@ impl DesktopAppState {
             role: None,
             agent: None,
             workdir: None,
+            branch: None,
+            worktree: false,
         }) {
             self.pending_actions
                 .insert(op_id, PendingWriteAction::OpenCreatedThread);

@@ -721,6 +721,8 @@ mod tests {
                 role: None,
                 agent: None,
                 workdir: None,
+                branch: None,
+                worktree: false,
             },
             Command::ProjectAdd {
                 path: "/tmp/demo".to_owned(),

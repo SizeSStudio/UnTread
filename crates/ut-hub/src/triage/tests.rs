@@ -2670,3 +2670,90 @@ async fn m1_p2p_answer_after_polite_ack_triggers_review_and_settles() {
     assert_eq!(rep4.events_done, 1);
     assert_eq!(r.states(), ["done"]);
 }
+
+/// An event from a chat the project file lists lands on that project: first sight binds the chat
+/// (`project_bindings`, from the name the hub knows), later events read the binding; a chat no
+/// project lists stays unassigned. A changed project file re-syncs its bindings.
+#[tokio::test]
+async fn events_from_a_projects_chat_get_its_project_id() {
+    let r = rig().await;
+    let other = "oc_fake_other_group";
+    let config = serde_json::json!({
+        "version": 1,
+        "name": "Harbor",
+        "sources": [{ "kind": "feishu_chat", "id": "team", "chat": "A 项目群" }]
+    })
+    .to_string();
+    r.store
+        .write(move |tx| {
+            let now = tx.now();
+            upsert_name(tx, "chat", other, "闲聊群", now)?;
+            tx.execute(
+                "INSERT INTO projects(id, slug, name, root_path, config_json, default_role, created_at, updated_at)
+                 VALUES ('pj_harbor', 'harbor', 'Harbor', '/work/harbor', ?1, 'main', 1, 1)",
+                [&config],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+    r.say("om_fake_p1", GROUP, ALEX, T0, "周五前能把排班表定下来吗？")
+        .await;
+    r.say("om_fake_p2", other, BAILEY, T0 + 1000, "明天几点开会？")
+        .await;
+    let agent = Scripted::fixed(json!({ "events": [
+        { "msgs": [0], "kind": "ask", "level": "reply", "summary": "Alex 问周五前能否定排班表" },
+        { "msgs": [1], "kind": "ask", "level": "reply", "summary": "Bailey 问明天开会时间" }
+    ]}));
+    r.triage(agent).run_once().await.unwrap();
+    let rows: Vec<(String, Option<String>)> = r
+        .store
+        .read_blocking(|c| {
+            let v = c
+                .prepare("SELECT chat_ref, project_id FROM events ORDER BY id")?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok::<_, StoreError>(v)
+        })
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (GROUP.to_owned(), Some("pj_harbor".to_owned())),
+            (other.to_owned(), None),
+        ]
+    );
+    let bound: (String, String) = r
+        .store
+        .read_blocking(|c| {
+            Ok::<_, StoreError>(c.query_row(
+                "SELECT display, ref FROM project_bindings WHERE project_id = 'pj_harbor' AND kind = 'chat'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(bound, ("A 项目群".to_owned(), GROUP.to_owned()));
+
+    // The project file now lists the other chat as well: syncing binds it too.
+    let n = r
+        .store
+        .write(|tx| {
+            tx.execute(
+                "UPDATE projects SET config_json = ?1 WHERE id = 'pj_harbor'",
+                [serde_json::json!({
+                    "version": 1, "name": "Harbor",
+                    "sources": [
+                        { "kind": "feishu_chat", "id": "team", "chat": "A 项目群" },
+                        { "kind": "feishu_chat", "id": "chat2", "chat": "闲聊群" },
+                        { "kind": "feishu_chat", "id": "ghost", "chat": "没见过的群" }
+                    ]
+                })
+                .to_string()],
+            )?;
+            Ok::<_, StoreError>(crate::config::bindings::sync_project(tx, "pj_harbor")?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(n, 2, "a chat the hub never saw stays unbound");
+}

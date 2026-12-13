@@ -1533,8 +1533,18 @@ fn write_results(
     let now = tx.now();
     let (mut open, mut done) = (0, 0);
     let mut in_event: HashSet<usize> = HashSet::new();
+    // An event from a project's own chat lands on that project's timeline.
+    let mut chat_projects: HashMap<String, Option<String>> = HashMap::new();
     for (e, answered) in proposed {
         let first = &batch[e.msgs[0]];
+        let project_id = match chat_projects.get(&first.msg.chat_ref) {
+            Some(p) => p.clone(),
+            None => {
+                let p = crate::config::bindings::project_for_chat(tx, &first.msg.chat_ref)?;
+                chat_projects.insert(first.msg.chat_ref.clone(), p.clone());
+                p
+            }
+        };
         let rows: Vec<i64> = e.msgs.iter().map(|i| batch[*i].row).collect();
         // Already answered: recorded for the ledger, never shown as something to chase.
         let state = if *answered { "done" } else { "open" };
@@ -1552,8 +1562,8 @@ fn write_results(
         let n = tx
             .prepare_cached(
                 "INSERT INTO events(source, ref, chat_ref, actor_ref, kind, level, summary, domain, state, done_at,
-                                    done_by, msg_ids_json, reviewed_ref, created_at)
-                 VALUES ('feishu', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                                    done_by, msg_ids_json, reviewed_ref, created_at, project_id)
+                 VALUES ('feishu', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
                  ON CONFLICT(source, ref) DO NOTHING",
             )?
             .execute(params![
@@ -1570,6 +1580,7 @@ fn write_results(
                 serde_json::to_string(&rows).map_err(StoreError::from)?,
                 reviewed_ref,
                 now,
+                project_id,
             ])?;
         if n == 0 {
             continue;

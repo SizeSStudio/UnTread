@@ -24,6 +24,9 @@ pub struct TurnTranslator {
     /// Last explicit turn usage seen in a `usage_update` (never derived from context `used`).
     /// Emitted once at turn end only if the `session/prompt` response carried no `usage`.
     fallback_usage: Option<(Option<u64>, Option<u64>, Option<f64>)>,
+    /// Last context occupancy / command list sent this turn: agents repeat them, the hub needs changes.
+    last_context: Option<(Option<u64>, Option<u64>)>,
+    last_commands: Option<Vec<String>>,
 }
 
 impl TurnTranslator {
@@ -171,6 +174,33 @@ impl TurnTranslator {
                 if input_tokens.is_some() || output_tokens.is_some() || cost_usd.is_some() {
                     self.fallback_usage = Some((input_tokens, output_tokens, cost_usd));
                 }
+                // Context occupancy goes up as its own `Usage` with only `used` / `size` set, so the
+                // hub never books it as spend.
+                let used = update.get("used").and_then(Value::as_u64);
+                let size = update.get("size").and_then(Value::as_u64);
+                if (used.is_some() || size.is_some()) && self.last_context != Some((used, size)) {
+                    self.last_context = Some((used, size));
+                    events.push(AgentEvent::Usage {
+                        input_tokens: None,
+                        output_tokens: None,
+                        cost_usd: None,
+                        used,
+                        size,
+                    });
+                }
+            }
+            "available_commands_update" => {
+                if let Some(list) = update.get("availableCommands").and_then(Value::as_array) {
+                    let commands: Vec<String> = list
+                        .iter()
+                        .filter_map(|c| c.get("name").and_then(Value::as_str))
+                        .map(str::to_string)
+                        .collect();
+                    if self.last_commands.as_ref() != Some(&commands) {
+                        self.last_commands = Some(commands.clone());
+                        events.push(AgentEvent::Commands { commands });
+                    }
+                }
             }
             _ => {}
         }
@@ -200,6 +230,8 @@ impl TurnTranslator {
             input_tokens,
             output_tokens,
             cost_usd,
+            used: None,
+            size: None,
         })
     }
 
@@ -442,12 +474,38 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
 
-        // 3. `usage_update` with only `used`/`size` must NOT fabricate `input_tokens`.
+        // 3. `usage_update` with only `used`/`size` must NOT fabricate `input_tokens`: it goes up as
+        // context occupancy only, once per change.
         let u = tr.translate(
             &json!({"sessionUpdate": "usage_update", "used": 9999, "size": 100000}),
             &r,
         );
-        assert!(u.is_empty());
+        assert_eq!(
+            u,
+            vec![AgentEvent::Usage {
+                input_tokens: None,
+                output_tokens: None,
+                cost_usd: None,
+                used: Some(9999),
+                size: Some(100000),
+            }]
+        );
         assert!(tr.take_fallback_usage().is_none());
+        let again = tr.translate(
+            &json!({"sessionUpdate": "usage_update", "used": 9999, "size": 100000}),
+            &r,
+        );
+        assert!(again.is_empty(), "unchanged occupancy is not re-sent");
+
+        // 4. `available_commands_update` → `Commands` (names only), once per change.
+        let upd = json!({"sessionUpdate": "available_commands_update",
+            "availableCommands": [{"name": "compact", "description": "x"}, {"name": "review"}]});
+        assert_eq!(
+            tr.translate(&upd, &r),
+            vec![AgentEvent::Commands {
+                commands: vec!["compact".into(), "review".into()]
+            }]
+        );
+        assert!(tr.translate(&upd, &r).is_empty());
     }
 }

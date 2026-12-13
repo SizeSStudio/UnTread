@@ -107,6 +107,14 @@ pub(crate) fn put_chunk(
     }
 }
 
+/// The blob is complete in the store (uploads only appear under their name once the digest matched).
+pub(crate) fn stored(dir: &Path, blob: &BlobRef) -> bool {
+    blob.0
+        .strip_prefix("blob:")
+        .filter(|s| valid_sha(s))
+        .is_some_and(|sha| final_path(dir, sha).is_file())
+}
+
 pub(crate) fn read_chunk(dir: &Path, blob: &BlobRef, offset: u64) -> Result<BlobChunk, BErr> {
     let Some(sha) = blob.0.strip_prefix("blob:").filter(|s| valid_sha(s)) else {
         return Err(bad("not a blob ref"));

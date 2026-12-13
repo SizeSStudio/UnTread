@@ -4,6 +4,7 @@
 
 pub mod acp;
 pub mod agy_profile;
+pub mod attachments;
 #[cfg(unix)]
 pub mod bridge;
 mod command_cache;

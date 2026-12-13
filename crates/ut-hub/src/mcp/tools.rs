@@ -656,3 +656,128 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
         format!("{cut}…")
     }
 }
+
+/// Categories an agent may record (the timeline's own kinds: outbox, patrol and external come from
+/// the hub itself).
+const PROJECT_EVENT_CATEGORIES: [&str; 6] = [
+    "decision",
+    "blocker",
+    "progress",
+    "milestone",
+    "note",
+    "other",
+];
+const PROJECT_EVENT_TITLE_MAX: usize = 200;
+const PROJECT_EVENT_TEXT_MAX: usize = 4000;
+
+/// Error inside the `project_event_add` write transaction.
+#[derive(Debug, thiserror::Error)]
+enum ProjectEventError {
+    #[error("{0}")]
+    Refused(String),
+    #[error("store: {0}")]
+    Store(#[from] StoreError),
+}
+
+impl From<rusqlite::Error> for ProjectEventError {
+    fn from(e: rusqlite::Error) -> Self {
+        Self::Store(StoreError::from(e))
+    }
+}
+
+fn clean_text(s: &str, max: usize) -> String {
+    super::redact::redact_patterns(s.trim())
+        .chars()
+        .take(max)
+        .collect()
+}
+
+/// `project_event_add`: one entry on a project's timeline (`project_events`, source `agent`), and a
+/// project change for subscribed clients. `Scoped` callers write only from a work-domain lane, and
+/// only to that lane's project when the lane belongs to one.
+pub(crate) async fn exec_project_event_add(
+    store: &Store,
+    run: &VerifiedRun,
+    access: &ToolAccess,
+    args: ut_protocol::mcp::ProjectEventAddArgs,
+) -> Result<Value, String> {
+    let category = args.category.trim().to_ascii_lowercase();
+    if !PROJECT_EVENT_CATEGORIES.contains(&category.as_str()) {
+        return Err(format!(
+            "invalid category `{}`: use one of {}",
+            args.category,
+            PROJECT_EVENT_CATEGORIES.join(", ")
+        ));
+    }
+    let title = clean_text(&args.title, PROJECT_EVENT_TITLE_MAX);
+    if title.is_empty() {
+        return Err("project_event_add requires a non-empty title".to_owned());
+    }
+    let summary = args
+        .summary
+        .as_deref()
+        .map(|s| clean_text(s, PROJECT_EVENT_TEXT_MAX))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| title.clone());
+    let quote = args
+        .quote
+        .as_deref()
+        .map(|s| clean_text(s, PROJECT_EVENT_TEXT_MAX))
+        .filter(|s| !s.is_empty());
+    let project = args.project_id.0.clone();
+    let scoped = *access != ToolAccess::Full;
+    let run_live = run.clone();
+    let lane = run.lane.0.clone();
+    let cat = category.clone();
+    let id = store
+        .write(move |tx| {
+            ensure_run_live(tx, &run_live)
+                .map_err(|e| ProjectEventError::Refused(format!("run no longer live: {e}")))?;
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NULL)",
+                [&project],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                return Err(ProjectEventError::Refused("unknown project".into()));
+            }
+            if scoped {
+                let (domain, lane_project): (String, Option<String>) = tx
+                    .query_row(
+                        "SELECT domain, project_id FROM lanes WHERE id = ?1",
+                        [&lane],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                    .unwrap_or_else(|| ("personal".into(), None));
+                if domain != "work" {
+                    return Err(ProjectEventError::Refused(
+                        "denied: only work-domain threads write project timelines outside owner DM/client".into(),
+                    ));
+                }
+                if lane_project.as_deref().is_some_and(|p| p != project) {
+                    return Err(ProjectEventError::Refused(
+                        "denied: this thread belongs to another project".into(),
+                    ));
+                }
+            }
+            let now = tx.now();
+            let occurred = args.occurred_at.filter(|t| *t > 0).unwrap_or(now);
+            let id = crate::store::ids::new_id("pe");
+            tx.execute(
+                "INSERT INTO project_events(id, project_id, category, title, summary, source, quote,
+                                            thread_id, occurred_at, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'agent', ?6, ?7, ?8, ?9)",
+                params![id, project, cat, title, summary, quote, lane, occurred, now],
+            )?;
+            tx.execute(
+                "UPDATE projects SET updated_at = ?2 WHERE id = ?1",
+                params![project, now],
+            )?;
+            tx.emit(EntityKind::Project, &project, crate::store::ChangeOp::Upsert)?;
+            Ok::<_, ProjectEventError>(id)
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(json!({ "id": id, "project_id": args.project_id, "category": category }))
+}

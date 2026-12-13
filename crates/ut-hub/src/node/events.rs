@@ -257,6 +257,8 @@ pub(super) async fn handle(
                 )?;
                 if updated > 0 {
                     let id: String = tx.query_row("SELECT id FROM projects WHERE root_path = ?1 AND archived_at IS NULL", [&p.root_path], |r| r.get(0))?;
+                    // The file's Feishu chats become the project's chat bindings.
+                    crate::config::bindings::sync_project(tx, &id)?;
                     tx.emit(EntityKind::Project, &id, ChangeOp::Upsert)?;
                 }
                 Ok::<_, StoreError>(())
@@ -795,18 +797,29 @@ fn apply(
             input_tokens,
             output_tokens,
             cost_usd,
+            used,
+            size,
         } => {
-            tx.execute(
-                "INSERT INTO usage(ts, run_id, lane, agent_json, input_tokens, output_tokens, cost_usd)
-                 SELECT ?1, id, lane, agent_json, ?2, ?3, ?4 FROM runs WHERE id = ?5",
-                params![
-                    ev.ts,
-                    input_tokens.map(|v| v as i64),
-                    output_tokens.map(|v| v as i64),
-                    cost_usd,
-                    ev.fence.run.0
-                ],
-            )?;
+            // Spend and context occupancy travel in one variant; only spend is booked as usage.
+            if input_tokens.is_some() || output_tokens.is_some() || cost_usd.is_some() {
+                tx.execute(
+                    "INSERT INTO usage(ts, run_id, lane, agent_json, input_tokens, output_tokens, cost_usd)
+                     SELECT ?1, id, lane, agent_json, ?2, ?3, ?4 FROM runs WHERE id = ?5",
+                    params![
+                        ev.ts,
+                        input_tokens.map(|v| v as i64),
+                        output_tokens.map(|v| v as i64),
+                        cost_usd,
+                        ev.fence.run.0
+                    ],
+                )?;
+            }
+            if used.is_some() || size.is_some() {
+                set_lane_context(tx, &ev.fence.lane.0, *used, *size, None)?;
+            }
+        }
+        AgentEvent::Commands { commands } => {
+            set_lane_context(tx, &ev.fence.lane.0, None, None, Some(commands.as_slice()))?;
         }
         AgentEvent::CommandOutput { text, exit_code } => {
             let body = match exit_code {
@@ -875,6 +888,32 @@ fn apply(
         }
     }
     Ok(Applied::Done(after))
+}
+
+/// Latest context occupancy / slash commands of a lane (`None` = keep what is there). Written only
+/// when it changes: the `cl_lanes_u` trigger turns every write into a thread change for clients.
+pub(crate) fn set_lane_context(
+    tx: &WriteTx<'_>,
+    lane: &str,
+    used: Option<u64>,
+    size: Option<u64>,
+    commands: Option<&[String]>,
+) -> rusqlite::Result<bool> {
+    let commands = commands.map(|c| serde_json::to_string(c).unwrap_or_else(|_| "[]".into()));
+    let used = used.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+    let size = size.map(|v| i64::try_from(v).unwrap_or(i64::MAX));
+    let n = tx
+        .prepare_cached(
+            "UPDATE lanes SET context_used = COALESCE(?2, context_used),
+                              context_size = COALESCE(?3, context_size),
+                              available_commands_json = COALESCE(?4, available_commands_json)
+             WHERE id = ?1
+               AND (context_used IS NOT COALESCE(?2, context_used)
+                    OR context_size IS NOT COALESCE(?3, context_size)
+                    OR available_commands_json IS NOT COALESCE(?4, available_commands_json))",
+        )?
+        .execute(params![lane, used, size, commands])?;
+    Ok(n > 0)
 }
 
 fn card(
@@ -1463,6 +1502,10 @@ async fn result(hub: &NodeHub, r: CommandResult) {
         super::warm::answered(hub, &pending.node, fence, &r.outcome).await;
         return;
     }
+    if let Pending::Compact { lane, .. } = &pending.what {
+        compacted(hub, lane, r.outcome).await;
+        return;
+    }
     let failed = match &r.outcome {
         CommandOutcome::Rejected { reason } => Some(format!("rejected: {reason}")),
         CommandOutcome::Failed { class, message } => Some(format!("failed ({class:?}): {message}")),
@@ -1494,6 +1537,34 @@ async fn result(hub: &NodeHub, r: CommandResult) {
         (Pending::Interject(req), Some(_)) => not_applied(hub, &req).await,
         (Pending::Other(what), Some(why)) => tracing::info!(what, why, "node command not done"),
         _ => {}
+    }
+}
+
+/// The node's answer to the owner's `/compact`: the context left goes onto the thread.
+async fn compacted(hub: &NodeHub, lane: &ut_protocol::api::types::LaneId, outcome: CommandOutcome) {
+    match outcome {
+        CommandOutcome::Compacted {
+            context_used,
+            context_size,
+            commands,
+            via,
+        } => {
+            tracing::info!(lane = %lane.0, ?via, ?context_used, "lane compacted");
+            let l = lane.0.clone();
+            let res = hub
+                .store()
+                .write(move |tx| {
+                    let commands = (!commands.is_empty()).then_some(commands);
+                    set_lane_context(tx, &l, context_used, context_size, commands.as_deref())
+                        .map_err(StoreError::from)
+                })
+                .await;
+            if let Err(e) = res {
+                tracing::warn!(lane = %lane.0, error = %e, "recording compaction failed");
+            }
+        }
+        CommandOutcome::Ok => tracing::info!(lane = %lane.0, "lane compacted (older node)"),
+        other => tracing::info!(lane = %lane.0, outcome = ?other, "compaction not done"),
     }
 }
 

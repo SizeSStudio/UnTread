@@ -25,14 +25,14 @@ use ut_protocol::api::views::{
     ActionView, ApprovalKind, ApprovalOption, ApprovalOptionKind, ApprovalStatus, ApprovalView,
     ApprovalsPage, BriefingView, ChannelKind, ComponentState, ComponentStatus, DeliveryError,
     DeviceView, DiffFileStat, DiffPayload, EntityKind, EntityRef, EntityView, ExecSegment,
-    FileLocation, HubInfo, HubStatus, Identity, ItemKind, ItemStatus, KbHitView, NodeView,
-    OutboxMeta, OutboxPage, OutboxStatus, OutboxView, PatrolStatus, PatrolView, Preflight,
-    PreflightCheck, ProgressView, ProjectConfigState, ProjectDirView, ProjectEventCategory,
-    ProjectEventView, ProjectEventsReply, ProjectStatusPage, ProjectView, ReviewStatus,
-    ReviewVerdict, ReviewView, ReviewsPage, RolesView, RunView, SeatPhase, SeatTarget, SeatView,
-    SeatWait, SourceRead, SourceView, TargetView, TaskStatus, TaskView, TasksPage, ThreadKind,
-    ThreadStatus, ThreadView, ThreadsPage, TimelineItem, TodayBriefingReply, ToolCallView,
-    WaitingKind, WaitingView, WorkdirView,
+    FileLocation, HubInfo, HubStatus, Identity, ItemKind, ItemStatus, KbHitView, McpServerSummary,
+    NodeView, OutboxMeta, OutboxPage, OutboxStatus, OutboxView, PatrolStatus, PatrolView,
+    Preflight, PreflightCheck, ProgressView, ProjectConfigState, ProjectDirView,
+    ProjectEventCategory, ProjectEventView, ProjectEventsReply, ProjectStatusPage, ProjectView,
+    ReviewStatus, ReviewVerdict, ReviewView, ReviewsPage, RolesView, RunView, SeatPhase,
+    SeatTarget, SeatView, SeatWait, SkillEntry, SkillsListReply, SourceRead, SourceView,
+    TargetView, TaskStatus, TaskView, TasksPage, ThreadKind, ThreadStatus, ThreadView, ThreadsPage,
+    TimelineItem, TodayBriefingReply, ToolCallView, WaitingKind, WaitingView, WorkdirView,
 };
 use ut_protocol::api::{
     ApiError, Bootstrap, ClientFrame, Command, Decision, ErrorCode, HubFrame, ItemsPage, Query,
@@ -361,6 +361,9 @@ impl FakeHub {
                 workdir: None,
                 current_run: None,
                 queued_inputs: 0,
+                context_used: None,
+                context_size: None,
+                available_commands: vec![],
             },
         );
         threads.insert(
@@ -386,6 +389,9 @@ impl FakeHub {
                 }),
                 current_run: None,
                 queued_inputs: 0,
+                context_used: None,
+                context_size: None,
+                available_commands: vec![],
             },
         );
         threads.insert(
@@ -415,6 +421,9 @@ impl FakeHub {
                 }),
                 current_run: None,
                 queued_inputs: 0,
+                context_used: None,
+                context_size: None,
+                available_commands: vec![],
             },
         );
         threads.insert(
@@ -440,6 +449,9 @@ impl FakeHub {
                 }),
                 current_run: None,
                 queued_inputs: 0,
+                context_used: None,
+                context_size: None,
+                available_commands: vec![],
             },
         );
 
@@ -2003,6 +2015,22 @@ impl FakeHub {
                     self.kb_docs.len(),
                 )),
             },
+            Query::SkillsList { .. } => Reply::Ok {
+                result: QueryResult::SkillsList(SkillsListReply {
+                    skills: vec![SkillEntry {
+                        name: "release-notes".to_owned(),
+                        description: "Drafts release notes from merged changes.".to_owned(),
+                        scope: "global".to_owned(),
+                        path: "/home/demo/.agents/skills/release-notes".to_owned(),
+                        source: Some("agents".to_owned()),
+                    }],
+                    mcp_servers: vec![McpServerSummary {
+                        name: "untread".to_owned(),
+                        transport: "bridge".to_owned(),
+                        enabled: true,
+                    }],
+                }),
+            },
             Query::KbSearch {
                 query,
                 domain,
@@ -2087,6 +2115,8 @@ impl FakeHub {
                 role,
                 agent,
                 workdir,
+                branch,
+                worktree,
             } => {
                 let lane = LaneId(format!("th_{}", self.alloc_id()));
                 let ts = self.tick();
@@ -2114,14 +2144,26 @@ impl FakeHub {
                     created_at: ts,
                     last_item_at: Some(ts),
                     task_id: None,
-                    workdir: resolved_dir.map(|path| WorkdirView {
-                        node: self.seat.holder.clone(),
-                        path,
-                        branch: Some("main".to_owned()),
-                        worktree: true,
+                    workdir: resolved_dir.map(|path| {
+                        // A requested branch is honoured as the hub does; otherwise the fake's demo default.
+                        let branch = branch
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|b| !b.is_empty())
+                            .map(str::to_owned);
+                        let requested = branch.is_some() || worktree;
+                        WorkdirView {
+                            node: self.seat.holder.clone(),
+                            path,
+                            worktree: if requested { worktree } else { true },
+                            branch: branch.or_else(|| (!requested).then(|| "main".to_owned())),
+                        }
                     }),
                     current_run: None,
                     queued_inputs: 0,
+                    context_used: None,
+                    context_size: None,
+                    available_commands: vec![],
                 };
                 self.threads.insert(lane.clone(), thread.clone());
                 self.items_by_lane.entry(lane.clone()).or_default();
@@ -2248,6 +2290,77 @@ impl FakeHub {
                     data: Box::new(EntityView::Thread(updated)),
                 }));
                 Ok((WriteResult::Done, None))
+            }
+            Command::ThreadCompact { lane, .. } => {
+                let Some(thread) = self.threads.get_mut(&lane) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到目标线程"));
+                };
+                if thread.current_run.is_some() {
+                    return Err(api_err(ErrorCode::Conflict, "这一轮还在跑，结束后再压缩"));
+                }
+                // The fake has a session for every idle thread: compaction leaves a tenth of the context.
+                thread.context_used = Some(thread.context_used.map_or(1_000, |u| u / 10));
+                let updated = thread.clone();
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Thread(updated)),
+                }));
+                Ok((WriteResult::Done, None))
+            }
+            Command::ThreadHandoff { lane, title } => {
+                let Some(src) = self.threads.get(&lane).cloned() else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到目标线程"));
+                };
+                let new_lane = LaneId(format!("th_{}", self.alloc_id()));
+                let ts = self.tick();
+                let base = src.title.clone().unwrap_or_else(|| "线程".to_owned());
+                let thread = ThreadView {
+                    id: new_lane.clone(),
+                    kind: ThreadKind::General,
+                    title: Some(
+                        title
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| format!("{base} · 交接")),
+                    ),
+                    status: ThreadStatus::Idle,
+                    pinned: false,
+                    created_at: ts,
+                    last_item_at: Some(ts),
+                    task_id: None,
+                    current_run: None,
+                    queued_inputs: 0,
+                    context_used: None,
+                    context_size: src.context_size,
+                    available_commands: Vec::new(),
+                    ..src
+                };
+                let item = TimelineItem {
+                    id: ItemId(format!("it_{}", self.alloc_id())),
+                    lane: new_lane.clone(),
+                    run_id: None,
+                    kind: ItemKind::Assistant,
+                    status: ItemStatus::Done,
+                    ts,
+                    ended_at: Some(ts),
+                    author: None,
+                    text: Some(format!("交接自「{base}」")),
+                    truncated: false,
+                    tool: None,
+                    origin: None,
+                    input: None,
+                    attachments: Vec::new(),
+                };
+                self.threads.insert(new_lane.clone(), thread.clone());
+                self.items_by_lane
+                    .entry(new_lane.clone())
+                    .or_default()
+                    .push(item.clone());
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Thread(thread)),
+                }));
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Item(item)),
+                }));
+                Ok((WriteResult::ThreadCreated { lane: new_lane }, None))
             }
             Command::ThreadSetAgent { lane, agent } => {
                 let Some(thread) = self.threads.get_mut(&lane) else {
@@ -2835,6 +2948,9 @@ impl FakeHub {
                     }),
                     current_run: None,
                     queued_inputs: 0,
+                    context_used: None,
+                    context_size: None,
+                    available_commands: vec![],
                 };
                 let item = TimelineItem {
                     id: ItemId(format!("it_{}", self.alloc_id())),
@@ -3637,6 +3753,93 @@ fn not_found(msg: &str) -> Reply {
 mod tests {
     use super::*;
 
+    fn reply_of(frames: &[HubFrame]) -> Reply {
+        frames
+            .iter()
+            .find_map(|f| match f {
+                HubFrame::Reply { reply, .. } => Some((**reply).clone()),
+                _ => None,
+            })
+            .expect("a reply")
+    }
+
+    #[test]
+    fn fake_hub_answers_wave5_compact_handoff_branch_and_skills() {
+        let mut hub = FakeHub::demo();
+        let lane = LaneId::from("th_harbor_api");
+        let compact = hub.handle_frame(ClientFrame::Write {
+            id: 1,
+            client_op_id: ClientOpId::from("op-w5-compact"),
+            command: Command::ThreadCompact {
+                lane: lane.clone(),
+                instructions: Some("keep decisions".into()),
+            },
+        });
+        assert!(matches!(reply_of(&compact), Reply::Written(_)));
+        assert!(hub.threads[&lane].context_used.is_some());
+
+        let handoff = hub.handle_frame(ClientFrame::Write {
+            id: 2,
+            client_op_id: ClientOpId::from("op-w5-handoff"),
+            command: Command::ThreadHandoff {
+                lane: lane.clone(),
+                title: None,
+            },
+        });
+        let Reply::Written(ack) = reply_of(&handoff) else {
+            panic!("handoff failed");
+        };
+        let WriteResult::ThreadCreated { lane: new_lane } = ack.result else {
+            panic!("{ack:?}");
+        };
+        let t = &hub.threads[&new_lane];
+        assert_eq!(t.title.as_deref(), Some("对接供应商字段变更 · 交接"));
+        assert_eq!(t.project_id, hub.threads[&lane].project_id);
+        assert_eq!(t.workdir, hub.threads[&lane].workdir);
+        assert!(
+            hub.items_by_lane[&new_lane][0]
+                .text
+                .as_deref()
+                .is_some_and(|x| x.starts_with("交接自"))
+        );
+
+        let created = hub.handle_frame(ClientFrame::Write {
+            id: 3,
+            client_op_id: ClientOpId::from("op-w5-branch"),
+            command: Command::ThreadCreate {
+                project: Some(ProjectId::from("proj-harbor-roster")),
+                title: None,
+                role: None,
+                agent: None,
+                workdir: None,
+                branch: Some("feat/demo".into()),
+                worktree: true,
+            },
+        });
+        let Reply::Written(ack) = reply_of(&created) else {
+            panic!("create failed");
+        };
+        let WriteResult::ThreadCreated { lane: b } = ack.result else {
+            panic!("{ack:?}");
+        };
+        let wd = hub.threads[&b].workdir.clone().expect("workdir");
+        assert_eq!(
+            (wd.branch.as_deref(), wd.worktree),
+            (Some("feat/demo"), true)
+        );
+
+        let skills = hub.handle_frame(ClientFrame::Query {
+            id: 4,
+            query: Query::SkillsList { project: None },
+        });
+        assert!(matches!(
+            reply_of(&skills),
+            Reply::Ok {
+                result: QueryResult::SkillsList(r)
+            } if !r.skills.is_empty() && r.mcp_servers.iter().any(|m| m.name == "untread")
+        ));
+    }
+
     #[test]
     fn fake_hub_enforces_idempotency_and_reused_client_op_id() {
         let mut hub = FakeHub::demo();
@@ -3647,6 +3850,8 @@ mod tests {
             role: None,
             agent: None,
             workdir: None,
+            branch: None,
+            worktree: false,
         };
         let r1 = hub.handle_frame(ClientFrame::Write {
             id: 1,

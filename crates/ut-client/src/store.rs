@@ -511,7 +511,8 @@ impl ClientStore {
             QueryResult::ProjectEvents(_)
             | QueryResult::TodayBriefing(_)
             | QueryResult::KbOverview(_)
-            | QueryResult::KbSearch(_) => {}
+            | QueryResult::KbSearch(_)
+            | QueryResult::SkillsList(_) => {}
         }
         Ok(())
     }

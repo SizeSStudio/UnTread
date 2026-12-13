@@ -290,6 +290,48 @@ impl TurnSupervisor {
         event_tx: Option<&mpsc::UnboundedSender<AgentEvent>>,
         redactor: &Redactor,
         control: &TurnControl,
+        make_reconnect_patch: F,
+        on_lane_replaced: H,
+    ) -> SupervisedOutcome
+    where
+        F: FnMut() -> AgentPatch,
+        H: FnMut(&Lane),
+    {
+        self.run_turn_controlled_with_blocks(
+            lane,
+            spec,
+            session_mode,
+            model,
+            initial_prompt,
+            Vec::new(),
+            fresh_session_context,
+            policy,
+            event_tx,
+            redactor,
+            control,
+            make_reconnect_patch,
+            on_lane_replaced,
+        )
+        .await
+    }
+
+    /// [`Self::run_turn_controlled`] with extra content blocks (attachment images) after the prompt
+    /// text. They go with the first attempt only: a retry sends「继续」into the same session, which
+    /// already has them, and the text still names every attachment by path.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn_controlled_with_blocks<F, H>(
+        &self,
+        lane: &mut Lane,
+        spec: &SessionSpec,
+        session_mode: SessionMode,
+        model: Option<&str>,
+        initial_prompt: &str,
+        initial_blocks: Vec<ContentBlock>,
+        fresh_session_context: Option<&str>,
+        policy: &SharedPermissionPolicy,
+        event_tx: Option<&mpsc::UnboundedSender<AgentEvent>>,
+        redactor: &Redactor,
+        control: &TurnControl,
         mut make_reconnect_patch: F,
         mut on_lane_replaced: H,
     ) -> SupervisedOutcome
@@ -297,6 +339,7 @@ impl TurnSupervisor {
         F: FnMut() -> AgentPatch,
         H: FnMut(&Lane),
     {
+        let mut initial_blocks = Some(initial_blocks);
         let agent_name = lane.patch.kind.canonical_id().to_string();
         let mut metrics = SupervisedMetrics::default();
         let mut no_capacity_since: Option<Instant> = None;
@@ -319,9 +362,11 @@ impl TurnSupervisor {
             }
 
             metrics.attempts += 1;
+            let mut blocks = vec![ContentBlock::Text(TextContent::new(current_prompt.clone()))];
+            blocks.extend(initial_blocks.take().unwrap_or_default());
             let mut out = lane
                 .prompt_streamed_controlled(
-                    vec![ContentBlock::Text(TextContent::new(current_prompt.clone()))],
+                    blocks,
                     policy,
                     self.config.prompt_timeout,
                     event_tx,

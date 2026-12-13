@@ -309,6 +309,11 @@ impl KbRouter {
         self.home.as_deref()
     }
 
+    /// The native `ut-kb.sqlite`, when this hub has one configured.
+    pub fn native_path(&self) -> Option<&Path> {
+        self.native.as_ref().map(|n| n.path())
+    }
+
     pub fn with_native(mut self, bridge: NativeKbBridge) -> Self {
         self.native = Some(Arc::new(bridge));
         self

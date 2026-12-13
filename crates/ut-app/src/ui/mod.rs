@@ -111,7 +111,7 @@ pub fn event_category_color(
     use ut_protocol::api::views::ProjectEventCategory as C;
     match category {
         C::Blocker | C::Outbox => status_pending_color(),
-        C::Progress => status_online_color(),
+        C::Progress | C::Milestone => status_online_color(),
         C::Decision => fg(),
         C::Patrol | C::Note | C::External | C::Other => muted_fg(),
     }

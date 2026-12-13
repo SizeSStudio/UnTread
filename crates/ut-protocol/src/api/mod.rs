@@ -207,6 +207,11 @@ pub enum Query {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
+    /// 本机可见的 skills（项目级 + 用户级）和已配置的 MCP 服务器（只给名字、传输、开关）。
+    SkillsList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectId>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -233,6 +238,7 @@ pub enum QueryResult {
     TodayBriefing(TodayBriefingReply),
     KbOverview(KbOverviewView),
     KbSearch(KbSearchReply),
+    SkillsList(SkillsListReply),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -297,6 +303,12 @@ pub enum Command {
         /// 工作目录；空 = 项目第一个目录。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workdir: Option<String>,
+        /// 这条线程自己的 git 分支（空 = 不切分支，用工作目录当前分支）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        branch: Option<String>,
+        /// 在节点上为这条线程开独立 worktree（同仓库并行不互相踩）。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        worktree: bool,
     },
     /// 发消息。run 进行中按能力插话，插不进排到下一轮。
     /// 席位 `blocked` 时发往席位 lane 回 `unavailable`（主对话可读不可写）；`vacant` / `draining` 照收排队。
@@ -320,6 +332,19 @@ pub enum Command {
         lane: LaneId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<AgentSpec>,
+    },
+    /// 压缩线程上下文（节点上活着的会话执行 ACP `session/compact` 或 `/compact`）；
+    /// 线程没有活会话回 `unavailable`。
+    ThreadCompact {
+        lane: LaneId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
+    /// 结构化交接（S21）：按代码拼的摘要开一条同项目、同目录、同 agent 的新线程，回 `thread_created`。
+    ThreadHandoff {
+        lane: LaneId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
     },
     /// 停这一轮（ACP `session/cancel`），线程留着能接着说。
     RunStop {

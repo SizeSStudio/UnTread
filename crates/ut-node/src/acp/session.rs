@@ -821,6 +821,8 @@ impl Lane {
                                 input_tokens,
                                 output_tokens,
                                 cost_usd,
+                                used: None,
+                                size: None,
                             });
                             emitted = true;
                         }

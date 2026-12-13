@@ -1,7 +1,7 @@
 //! Read-only queries. Each runs in one read transaction (consistent snapshot); `Bootstrap` reads its
 //! `seq` in the same snapshot so the client can subscribe from exactly there.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use ut_protocol::api::types::DeviceId;
 use ut_protocol::api::views::NodeView;
@@ -196,9 +196,18 @@ fn run(
             views::review(c, &review.0)?.ok_or_else(|| QErr::Api(Box::new(not_found("review"))))?,
         ),
         Query::ProjectEvents { project, limit: l } => {
-            QueryResult::ProjectEvents(ProjectEventsReply {
-                events: views::project_events(c, project.as_ref().map(|p| p.0.as_str()), limit(l))?,
-            })
+            let limit = limit(l);
+            let mut events =
+                views::project_events(c, project.as_ref().map(|p| p.0.as_str()), limit)?;
+            // A project's older history lives in the KB (work scope only); unassigned events don't.
+            if let Some(p) = &project
+                && let Some(kb_db) = api.kb().and_then(|k| k.native_path())
+                && let Some(keys) = views::project_kb_keys(c, &p.0)?
+            {
+                let kb = crate::kb::timeline::project_events(kb_db, &keys, limit);
+                views::merge_kb_events(&mut events, &p.0, kb, limit);
+            }
+            QueryResult::ProjectEvents(ProjectEventsReply { events })
         }
         Query::TodayBriefing => QueryResult::TodayBriefing(TodayBriefingReply {
             briefing: views::today_briefing(c)?,
@@ -209,6 +218,22 @@ fn run(
             domain,
             limit: l,
         } => QueryResult::KbSearch(kb_search(api, &query, domain.as_deref(), limit(l))?),
+        Query::SkillsList { project } => {
+            let root: Option<String> = match &project {
+                Some(p) => Some(
+                    c.prepare_cached("SELECT root_path FROM projects WHERE id = ?1")?
+                        .query_row([&p.0], |r| r.get(0))
+                        .optional()?
+                        .ok_or_else(|| QErr::Api(Box::new(not_found("project"))))?,
+                ),
+                None => None,
+            };
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            QueryResult::SkillsList(crate::skills::discover(
+                home.as_deref(),
+                root.as_deref().map(std::path::Path::new),
+            ))
+        }
         // Handled before the read transaction.
         Query::BlobRead { .. } => {
             return Err(QErr::Api(Box::new(api_error(
@@ -390,6 +415,8 @@ mod kb_overview_tests {
 
     use tempfile::TempDir;
     use ut_kb::store::Store as KbStore;
+    use ut_protocol::api::types::ProjectId;
+    use ut_protocol::api::views::ProjectEventCategory;
     use ut_protocol::api::{Query, QueryResult, Reply};
 
     use super::*;
@@ -449,5 +476,127 @@ mod kb_overview_tests {
         };
         assert_eq!(after.capture_pending, 0);
         assert!(after.documents >= 1);
+    }
+
+    /// A project's timeline federates its KB history, work scope only: a `private_self` row and a
+    /// personal-domain row filed under the same entity never show; an event the hub already has
+    /// (same time and title, or a KB copy of a hub event) shows once.
+    #[tokio::test]
+    async fn project_events_federate_work_kb_history_but_never_private_self() {
+        let home = TempDir::new().unwrap();
+        let kb_db = home.path().join("ut-kb.sqlite");
+        KbStore::create(&kb_db).unwrap();
+        {
+            let c = rusqlite::Connection::open(&kb_db).unwrap();
+            c.execute_batch(
+                "INSERT INTO entities(id, kind, domain, name, aliases_json)
+                   VALUES ('project:harbor-roster', 'project', 'work:project:harbor-roster', 'Harbor Roster', '[\"harbor\"]');
+                 INSERT INTO events(event_key, kind, domain, entity_id, ts, summary, sensitivity) VALUES
+                   ('legacy:1', 'decision', 'work:project:harbor-roster', 'project:harbor-roster',
+                    '2025-11-02T09:00:00Z', '决定排班表按周发布。', 'standard'),
+                   ('legacy:2', 'progress', 'work:harbor-roster', NULL,
+                    '1762300000000', '导出模块完成联调', 'standard'),
+                   ('legacy:3', 'note', 'work:project:harbor-roster', 'project:harbor-roster',
+                    '2025-11-03T09:00:00Z', 'PRIVATE-CANARY 本人作息记录', 'private_self'),
+                   ('legacy:4', 'note', 'personal:diary', 'project:harbor-roster',
+                    '2025-11-04T09:00:00Z', 'PERSONAL-CANARY 周末安排', 'standard'),
+                   ('legacy:5', 'decision', 'work:project:other-team', NULL,
+                    '2025-11-05T09:00:00Z', 'OTHER-CANARY 别的项目', 'standard'),
+                   ('hub:project_events:pe_hub', 'decision', 'work:project:harbor-roster', NULL,
+                    '2025-11-06T09:00:00Z', '确定周五发布窗口', 'standard'),
+                   ('legacy:6', 'decision', 'work:project:harbor-roster', NULL,
+                    '1762419600000', '确定周五发布窗口', 'standard');",
+            )
+            .unwrap();
+        }
+        let store = Store::open(home.path().join("ut.db"), StoreOptions::default()).unwrap();
+        store
+            .write(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO projects(id, slug, name, root_path, default_role, created_at, updated_at)
+                       VALUES ('pj_hr', 'harbor-roster', 'Harbor Roster', '/work/harbor-roster', 'main', 1, 1);
+                     INSERT INTO project_events(id, project_id, category, title, summary, source, occurred_at, created_at)
+                       VALUES ('pe_hub', 'pj_hr', 'decision', '确定周五发布窗口', '确定周五发布窗口', 'owner', 1762419600000, 1);",
+                )?;
+                Ok::<_, crate::store::StoreError>(())
+            })
+            .await
+            .unwrap();
+        let api = Api::builder(
+            store.clone(),
+            Lanes::new(store),
+            RolesHandle::fixed(RoleTable::defaults()),
+            HubKeys::generate().unwrap(),
+            ApiOptions::new(home.path().join("blobs")),
+        )
+        .with_kb(Arc::new(router_from_home(home.path())))
+        .build();
+
+        let Reply::Ok {
+            result: QueryResult::ProjectEvents(r),
+        } = query(
+            &api,
+            Query::ProjectEvents {
+                project: Some(ProjectId("pj_hr".into())),
+                limit: Some(20),
+            },
+        )
+        .await
+        else {
+            panic!("project events failed");
+        };
+        let wire = serde_json::to_string(&r).unwrap();
+        for canary in ["PRIVATE-CANARY", "PERSONAL-CANARY", "OTHER-CANARY"] {
+            assert!(!wire.contains(canary), "{canary} leaked: {wire}");
+        }
+        let got: Vec<(&str, &str)> = r
+            .events
+            .iter()
+            .map(|e| (e.id.as_str(), e.source.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("pe_hub", "owner"),
+                ("kb:legacy:2", "kb"),
+                ("kb:legacy:1", "kb"),
+            ],
+            "newest first, the hub's own event once"
+        );
+        assert_eq!(r.events[1].category, ProjectEventCategory::Progress);
+        assert_eq!(r.events[2].category, ProjectEventCategory::Decision);
+        assert_eq!(r.events[2].title, "决定排班表按周发布");
+
+        // `limit` counts the merged list.
+        let Reply::Ok {
+            result: QueryResult::ProjectEvents(one),
+        } = query(
+            &api,
+            Query::ProjectEvents {
+                project: Some(ProjectId("pj_hr".into())),
+                limit: Some(1),
+            },
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert_eq!(one.events.len(), 1);
+
+        // Unassigned events never pull KB history.
+        let Reply::Ok {
+            result: QueryResult::ProjectEvents(misc),
+        } = query(
+            &api,
+            Query::ProjectEvents {
+                project: None,
+                limit: Some(20),
+            },
+        )
+        .await
+        else {
+            panic!();
+        };
+        assert!(misc.events.iter().all(|e| !e.id.starts_with("kb:")));
     }
 }

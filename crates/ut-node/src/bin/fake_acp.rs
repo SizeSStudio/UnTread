@@ -19,6 +19,7 @@
 //! | `{"stop": "end_turn"}` | answer the prompt (default `end_turn` if the turn just runs out) |
 //! | `{"mcp": {"method": "tools/list", "params": {...}}}` | start the session's first stdio `mcpServers` entry like a real agent, `initialize`, send the request, stream `mcp:<method>:<result or error JSON>` |
 //! | `{"cached_tools": true}` | stream `cached_tools:<JSON>`: what `list_tools_on_open` listed when the session opened |
+//! | `{"prompt_blocks": true}` | stream `blocks:<JSON>`: each prompt block's `type`, `mimeType` and `text` (attachments) |
 //!
 //! Script-level options: `new_session_delay_ms` / `resume_delay_ms` (a slow `session/new`, or
 //! `session/load|resume`, like agy's ~2 s), `turn_index_file` (persist the scripted turn index
@@ -28,6 +29,7 @@
 //! non-probe `session/new` of all processes: the marker file is created then).
 //!
 //! Script flag `"no_commands": true` skips the `available_commands_update` after `session/new`.
+//! Script flag `"prompt_images": true` advertises `promptCapabilities.image`.
 //!
 //! A `session/prompt` that arrives during a turn is a steer: the turn streams `steer:<text>` at its next step.
 //! By default the steer request is answered with `end_turn` at that point. With `"steer_supersedes": true` the
@@ -281,7 +283,10 @@ impl Fake {
                     "protocolVersion": 1,
                     "agentCapabilities": {
                         "loadSession": true,
-                        "promptCapabilities": { "image": false, "embeddedContext": true },
+                        "promptCapabilities": {
+                            "image": self.script.get("prompt_images").and_then(Value::as_bool).unwrap_or(false),
+                            "embeddedContext": true,
+                        },
                         "sessionCapabilities": { "resume": {}, "close": {} },
                     },
                     "agentInfo": { "name": "fake-acp", "version": env!("CARGO_PKG_VERSION") },
@@ -464,7 +469,8 @@ impl Fake {
                     n
                 };
                 let me = self.clone();
-                tokio::spawn(async move { me.run_turn(id, session, text, n).await });
+                let blocks = params.get("prompt").cloned().unwrap_or(Value::Null);
+                tokio::spawn(async move { me.run_turn(id, session, text, blocks, n).await });
             }
             _ => self.send(fail(
                 &id,
@@ -475,7 +481,14 @@ impl Fake {
         }
     }
 
-    async fn run_turn(self: Arc<Self>, id: Value, session: String, text: String, n: usize) {
+    async fn run_turn(
+        self: Arc<Self>,
+        id: Value,
+        session: String,
+        text: String,
+        blocks: Value,
+        n: usize,
+    ) {
         let turns = self
             .script
             .get("turns")
@@ -498,6 +511,25 @@ impl Fake {
                 self.send(chunk(&session, "agent_message_chunk", t));
             } else if let Some(t) = step.get("thought").and_then(Value::as_str) {
                 self.send(chunk(&session, "agent_thought_chunk", t));
+            } else if step.get("prompt_blocks").is_some() {
+                let seen: Vec<Value> = blocks
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .map(|b| {
+                                json!({
+                                    "type": b.get("type"),
+                                    "mimeType": b.get("mimeType"),
+                                    "bytes": b.get("data").and_then(Value::as_str).map(str::len),
+                                    "text": b.get("text"),
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let t = format!("blocks:{}", Value::Array(seen));
+                said.push_str(&t);
+                self.send(chunk(&session, "agent_message_chunk", &t));
             } else if step.get("cached_tools").is_some() {
                 let listed = self.shared.lock().await.cached_tools.clone();
                 let t = format!("cached_tools:{}", listed.unwrap_or_else(|| "null".into()));
