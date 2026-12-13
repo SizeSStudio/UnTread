@@ -238,6 +238,77 @@ fn is_cjk_punctuation(c: char) -> bool {
     )
 }
 
+/// A run of a Markdown message: prose, or one fenced code block (for the copy header strip).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum MdSegment {
+    Prose(String),
+    Code {
+        /// Info string's first word (`rust`, `bash`), empty when none.
+        lang: String,
+        /// The block's body, without the fences.
+        code: String,
+        /// The whole fenced block as written (rendered as is, so highlighting stays).
+        block: String,
+    },
+}
+
+/// Splits `md` into prose and fenced code blocks, in order. An unclosed fence (still streaming)
+/// runs to the end and counts as code.
+pub fn split_fenced_code(md: &str) -> Vec<MdSegment> {
+    let mut out = Vec::new();
+    let mut prose = String::new();
+    let mut block = String::new();
+    let mut code = String::new();
+    let mut lang = String::new();
+    let mut fence: Option<(char, usize)> = None;
+    for segment in md.split_inclusive('\n') {
+        let line = segment.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_start();
+        match fence {
+            Some((fc, flen)) => {
+                block.push_str(segment);
+                if is_closing_fence(trimmed, fc, flen) {
+                    fence = None;
+                    out.push(MdSegment::Code {
+                        lang: std::mem::take(&mut lang),
+                        code: std::mem::take(&mut code).trim_end_matches('\n').to_owned(),
+                        block: std::mem::take(&mut block),
+                    });
+                } else {
+                    code.push_str(segment);
+                }
+            }
+            None => {
+                if let Some(opened) = parse_opening_fence(trimmed) {
+                    if !prose.trim().is_empty() {
+                        out.push(MdSegment::Prose(std::mem::take(&mut prose)));
+                    }
+                    prose.clear();
+                    fence = Some(opened);
+                    lang = trimmed[opened.1..]
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    block.push_str(segment);
+                } else {
+                    prose.push_str(segment);
+                }
+            }
+        }
+    }
+    if fence.is_some() {
+        out.push(MdSegment::Code {
+            lang,
+            code: code.trim_end_matches('\n').to_owned(),
+            block,
+        });
+    } else if !prose.trim().is_empty() {
+        out.push(MdSegment::Prose(prose));
+    }
+    out
+}
+
 fn parse_opening_fence(trimmed: &str) -> Option<(char, usize)> {
     let first = trimmed.chars().next()?;
     if first != '`' && first != '~' {
@@ -450,6 +521,32 @@ fn heal_unclosed_bold(out: &mut String) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fenced_code_splits_from_prose_in_order() {
+        let md = "先看这段：\n\n```rust title\nfn main() {}\n```\n\n然后运行\n\n~~~\nls\n";
+        let segs = split_fenced_code(md);
+        assert_eq!(segs.len(), 4);
+        assert_eq!(segs[0], MdSegment::Prose("先看这段：\n\n".to_owned()));
+        assert_eq!(
+            segs[1],
+            MdSegment::Code {
+                lang: "rust".to_owned(),
+                code: "fn main() {}".to_owned(),
+                block: "```rust title\nfn main() {}\n```\n".to_owned(),
+            }
+        );
+        assert_eq!(segs[2], MdSegment::Prose("\n然后运行\n\n".to_owned()));
+        // Unclosed (still streaming): code to the end.
+        assert!(
+            matches!(&segs[3], MdSegment::Code { lang, code, .. } if lang.is_empty() && code == "ls")
+        );
+        assert_eq!(
+            split_fenced_code("纯文字"),
+            [MdSegment::Prose("纯文字".to_owned())]
+        );
+        assert!(split_fenced_code("").is_empty());
+    }
+
     use super::*;
 
     #[test]

@@ -1,6 +1,7 @@
 //! Desktop business views (only import from `crate::ui` and `ut_client`, never `nsh_base`
 //! or `web_view_html` directly).
 
+pub(crate) mod assist;
 pub(crate) mod files;
 pub(crate) mod inspector;
 pub(crate) mod main_chat;

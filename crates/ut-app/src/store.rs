@@ -8,8 +8,9 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use nsh_core::prelude::*;
+use ut_client::app_state::composer_assist::{ComposerMention, SlashCandidate};
 use ut_client::app_state::{
-    DesktopAppState, DesktopRoute, DossierComposerMode, HtmlViewport, InspectorState,
+    AssistTarget, DesktopAppState, DesktopRoute, DossierComposerMode, HtmlViewport, InspectorState,
     InspectorWidthPreset, PaletteTarget, ProjectMode, ProjectTimelineFilter, SeatModalTab,
     ThreadArtifactTab, ToastTone, TodayProjectTab, WaitingFilter, event_follow_up_prompt,
     thread_title_from_prompt,
@@ -337,10 +338,10 @@ impl AppStore {
         self.mutate(|app| app.open_event_inspector(event));
     }
 
-    /// Dossier composer submit: `派活开线程` spawns a thread, `记一笔决定` records a timeline note.
-    pub(crate) fn submit_dossier_composer(self, text: String) {
-        let trimmed = text.trim().to_owned();
-        if trimmed.is_empty() {
+    /// Dossier composer submit: `派活开线程` spawns a thread (on the picked branch / in its own
+    /// worktree), `记一笔决定` records a timeline note. `Enter` on an open popover picks its row.
+    pub(crate) fn submit_dossier_composer(self) {
+        if self.confirm_assist_popover() {
             return;
         }
         let (mode, project) =
@@ -348,12 +349,34 @@ impl AppStore {
         let Some(project_id) = project else {
             return;
         };
+        let Some(text) = self.mutate(DesktopAppState::take_dossier_submission) else {
+            return;
+        };
         match mode {
-            DossierComposerMode::SpawnThread => self.dispatch_project_thread(trimmed),
+            DossierComposerMode::SpawnThread => {
+                let (branch, worktree) = self.mutate(DesktopAppState::take_dossier_thread_options);
+                self.dispatch_project_thread_with(text, branch, worktree);
+            }
             DossierComposerMode::RecordNote { category } => {
-                self.add_project_note(project_id, trimmed, category);
+                self.add_project_note(project_id, text, category);
             }
         }
+    }
+
+    pub(crate) fn set_dossier_draft(self, text: String) {
+        self.mutate(|app| app.set_dossier_draft(text));
+    }
+
+    pub(crate) fn set_dossier_composition(self, composing: bool) {
+        self.mutate(|app| app.set_dossier_composition(composing));
+    }
+
+    pub(crate) fn toggle_dossier_worktree(self) {
+        self.mutate(DesktopAppState::toggle_dossier_worktree);
+    }
+
+    pub(crate) fn set_dossier_branch(self, branch: Option<String>) {
+        self.mutate(|app| app.set_dossier_branch(branch));
     }
 
     /// `开线程跟进`: opens the event's project and starts a thread seeded with the event context.
@@ -561,6 +584,16 @@ impl AppStore {
 
     /// Creates a new thread in the active project and dispatches `prompt` as its opening message.
     pub(crate) fn dispatch_project_thread(self, prompt: String) {
+        self.dispatch_project_thread_with(prompt, None, false);
+    }
+
+    /// [`Self::dispatch_project_thread`] on `branch` / in an isolated worktree.
+    pub(crate) fn dispatch_project_thread_with(
+        self,
+        prompt: String,
+        branch: Option<String>,
+        worktree: bool,
+    ) {
         let trimmed = prompt.trim().to_owned();
         if trimmed.is_empty() {
             return;
@@ -569,7 +602,10 @@ impl AppStore {
         let wakeup = self.mutate(|app| {
             let project_id = app.active_project_id()?;
             let prev_lane = app.active_lane.clone();
-            if app.create_thread_in_active_project(Some(title)).is_some() {
+            if app
+                .create_thread_in_active_project_with(Some(title), branch, worktree)
+                .is_some()
+            {
                 app.composer.set_draft(trimmed.clone());
                 let _ = app.submit_composer();
                 return app.active_upload_wakeup();
@@ -619,6 +655,14 @@ impl AppStore {
                 }
             });
         });
+    }
+
+    /// `Enter` in the thread composer: picks the open popover's row, else sends.
+    pub(crate) fn submit_or_confirm(self) {
+        if self.confirm_assist_popover() {
+            return;
+        }
+        self.submit_composer();
     }
 
     pub(crate) fn submit_composer(self) {
@@ -734,6 +778,165 @@ impl AppStore {
 
     pub(crate) fn simulate_live_stream(self) {
         self.mutate(DesktopAppState::simulate_live_stream_on_active_lane);
+    }
+
+    // ---------------------------------------------------------------- `/` `@` popovers, context, skills
+
+    pub(crate) fn set_composer_draft(self, text: String) {
+        self.mutate(|app| {
+            if !app.is_unpaired() {
+                app.set_composer_draft(text);
+            }
+        });
+    }
+
+    /// `Enter` / `Tab` on an open `/` or `@` popover. `true` when a row was taken (never mid-IME).
+    pub(crate) fn confirm_assist_popover(self) -> bool {
+        let (slash, mention, composing) = self.read_untracked(|app| {
+            (
+                app.slash_popover_open(),
+                app.mention_popover_open(),
+                app.assist_composing(),
+            )
+        });
+        if composing || !(slash || mention) {
+            return false;
+        }
+        let wakeup = self.mutate(|app| {
+            if slash {
+                app.confirm_slash_selection();
+            } else {
+                app.confirm_mention_selection();
+            }
+            app.active_upload_wakeup()
+        });
+        self.drive_upload_pump(wakeup);
+        self.refocus_composer();
+        true
+    }
+
+    /// `↑` / `↓` on an open popover (ignored mid-IME).
+    pub(crate) fn move_assist_selection(self, delta: isize) {
+        self.mutate(|app| {
+            if !app.move_slash_selection(delta) {
+                app.move_mention_selection(delta);
+            }
+        });
+    }
+
+    pub(crate) fn apply_slash_candidate(self, cand: SlashCandidate) {
+        self.mutate(|app| app.apply_slash_candidate(&cand));
+        self.refocus_composer();
+    }
+
+    pub(crate) fn apply_mention_candidate(self, mention: ComposerMention) {
+        self.mutate(|app| app.apply_mention_candidate(mention));
+        self.refocus_composer();
+    }
+
+    pub(crate) fn toggle_slash_popover(self) {
+        self.mutate(DesktopAppState::toggle_slash_popover);
+        self.refocus_composer();
+    }
+
+    pub(crate) fn toggle_mention_popover(self) {
+        self.mutate(DesktopAppState::toggle_mention_popover);
+        self.refocus_composer();
+    }
+
+    pub(crate) fn remove_composer_mention(self, idx: usize) {
+        self.mutate(|app| app.remove_composer_mention(idx));
+    }
+
+    pub(crate) fn refresh_workspace_files(self) {
+        self.mutate(DesktopAppState::refresh_workspace_files);
+    }
+
+    /// `Esc` with a popover open: closes it. `true` when one was (never mid-IME).
+    pub(crate) fn dismiss_assist_popovers(self) -> bool {
+        let open = self.read_untracked(|app| {
+            !app.assist_composing()
+                && (app.slash_popover_open()
+                    || app.mention_popover_open()
+                    || app.context_popover_open())
+        });
+        open && self.mutate(DesktopAppState::dismiss_assist_popovers)
+    }
+
+    /// The visible composer takes the focus back (thread / `主对话`, or the dossier's).
+    fn refocus_composer(self) {
+        let dossier = self.read_untracked(|app| app.assist_target() == AssistTarget::Dossier);
+        if dossier {
+            self.dossier_focus_request.set(true);
+        } else {
+            self.composer_focus_tick.update(|t| *t = t.wrapping_add(1));
+        }
+    }
+
+    /// `活页` file row `@`: the file becomes a chip in the visible composer.
+    pub(crate) fn mention_file(self, path: String) {
+        self.mutate(|app| {
+            app.mention_file(&path);
+        });
+    }
+
+    pub(crate) fn toggle_context_popover(self) {
+        self.mutate(DesktopAppState::toggle_context_popover);
+    }
+
+    pub(crate) fn compact_active_thread(self) {
+        self.mutate(|app| {
+            app.compact_active_thread(None);
+        });
+    }
+
+    pub(crate) fn handoff_active_thread(self) {
+        self.mutate(|app| {
+            app.handoff_active_thread(None);
+        });
+    }
+
+    pub(crate) fn refresh_skills(self) {
+        self.mutate(DesktopAppState::refresh_skills);
+    }
+
+    pub(crate) fn set_skills_filter(self, filter: String) {
+        self.mutate(|app| app.set_skills_filter(filter));
+    }
+
+    /// `使用`: `/<name> ` into the visible composer, which takes the focus.
+    pub(crate) fn use_skill(self, name: String) {
+        self.mutate(|app| app.use_skill(&name));
+        self.refocus_composer();
+    }
+
+    /// Copies `text` and says so.
+    pub(crate) fn copy_text(self, text: String, what: &'static str) {
+        // The write happens either way; whether the system took it does not matter here.
+        drop(set_clipboard(text));
+        self.mutate(|app| {
+            app.push_toast(format!("已复制{what}"), ToastTone::Positive);
+        });
+    }
+
+    /// `目录 ▾ → 在 Finder 打开` (recorded without spawning under tests).
+    pub(crate) fn open_workdir_in_finder(self, path: String) {
+        self.open_project_directory(path);
+    }
+
+    /// `目录 ▾ → 在终端打开` (recorded without spawning under tests).
+    pub(crate) fn open_workdir_in_terminal(self, path: String) {
+        let spawn_os = crate::should_spawn_os_browser();
+        self.mutate(|app| {
+            app.open_directory_in_terminal(&path, spawn_os);
+        });
+    }
+
+    /// A file path in the chat or a tool call, opened in `活页 · 产物与文件`.
+    pub(crate) fn open_file_in_inspector(self, raw: String) {
+        self.mutate(|app| {
+            app.open_file_in_inspector(&raw);
+        });
     }
 
     // ---------------------------------------------------------------- 产物与文件

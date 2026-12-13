@@ -411,7 +411,7 @@ fn thread_workbench_has_one_header_and_controls_in_the_composer_bar() -> Result<
         "header {header:?}"
     );
     app.wait_for("id:thread-crumb-project")?;
-    app.wait_for("id:thread-branch-chip >> text:fix/overnight-shift · worktree")?;
+    app.wait_for("id:thread-branch-chip >> text:⎇ fix/overnight-shift · worktree")?;
     app.wait_for("id:thread-inspector-toggle >> text:/^活页 \\d+$/")?;
     // Idle: no stop, no `继续本轮`; the send button says `发送`.
     assert!(!app.screen().matches("id:thread-header-stop-btn")?);
@@ -1568,7 +1568,7 @@ fn seat_modal_floats_over_the_page_with_three_tabs() -> Result<(), String> {
     app.press("id:nav-seat")?;
     app.wait_for("id:seat-modal-overlay")?;
     app.wait_for("id:seat-modal-title")?;
-    app.wait_for("席位 · 配对 · 规则")?;
+    app.wait_for("席位 · 配对 · 规则 · 技能")?;
     assert!(app.screen().selected("id:seat-modal-tab-seat")?);
     app.wait_for("text:/当前在首选机器（Mac）/")?;
     assert!(app.screen().matches("id:project-dossier")?);
@@ -1872,5 +1872,282 @@ fn model_and_thinking_dropdowns_save_the_threads_agent_spec() -> Result<(), Stri
     assert!(!app.screen().matches("role:option[思考 · 极限]")?);
     app.press("role:option[思考 · 超高]")?;
     app.wait_for("id:composer-thinking-select >> text:思考 · 超高")?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- Wave 5 daily-driver workbench
+
+/// The first on-screen test id starting with `prefix` (ids carrying hub-made item ids).
+fn find_test_id(app: &TestDesktop, prefix: &str) -> Option<String> {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .filter_map(|n| n.test_id.map(|t| t.to_string()))
+        .find(|t| t.starts_with(prefix))
+}
+
+#[test]
+fn slash_popover_filters_navigates_ime_safely_and_runs_session_controls() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.press("id:nav-main-chat")?;
+    app.type_text("id:composer-input", "/")?;
+    app.wait_for("id:slash-popover")?;
+    app.wait_for("id:slash-popover >> text:会话控制")?;
+    app.wait_for("id:slash-popover >> text:我的技能")?;
+    app.wait_for("id:slash-item-weekly-report")?;
+    // A floating list with a real height (never collapsed to 0pt).
+    assert!(height_of(&app, "id:slash-popover")? > 120.0);
+    assert!(height_of(&app, "id:slash-popover-scroll")? > 100.0);
+    assert!(height_of(&app, "id:slash-item-compact")? > 20.0);
+
+    assert!(app.screen().selected("id:slash-item-compact")?);
+    app.press_key("down")?;
+    assert!(app.screen().selected("id:slash-item-handoff")?);
+    // Mid-IME the arrows belong to the IME.
+    app.compose("id:composer-input", "zhou")?;
+    app.press_key("down")?;
+    assert!(app.screen().selected("id:slash-item-handoff")?);
+    app.compose("id:composer-input", "")?;
+    app.press_key("up")?;
+    assert!(app.screen().selected("id:slash-item-compact")?);
+
+    // Esc closes it for this draft; typing on reopens it, filtered.
+    app.press_key("Escape")?;
+    assert!(!app.screen().matches("id:slash-popover")?);
+    app.type_text("id:composer-input", "wee")?;
+    app.wait_for("id:slash-item-weekly-report")?;
+    assert!(!app.screen().matches("id:slash-item-compact")?);
+    // Enter takes the row: the skill goes into the draft, nothing is sent.
+    app.submit("id:composer-input")?;
+    assert_eq!(
+        app.screen().input_text("id:composer-input")?,
+        Some("/weekly-report ")
+    );
+    assert!(!app.screen().matches("id:slash-popover")?);
+
+    // `/compact` runs and clears the draft.
+    app.clear("id:composer-input")?;
+    app.type_text("id:composer-input", "/comp")?;
+    app.wait_for("id:slash-item-compact")?;
+    app.submit("id:composer-input")?;
+    app.wait_for("已压缩上下文")?;
+    assert_eq!(app.screen().input_text("id:composer-input")?, Some(""));
+
+    // The bar's `/` button opens the whole list; a click inserts the skill.
+    app.press("id:composer-skills-btn")?;
+    app.wait_for("id:slash-popover")?;
+    app.press("id:slash-item-weekly-report")?;
+    assert_eq!(
+        app.screen().input_text("id:composer-input")?,
+        Some("/weekly-report ")
+    );
+    Ok(())
+}
+
+#[test]
+fn slash_popover_lists_agent_commands_and_hands_off_to_a_clean_thread() -> Result<(), String> {
+    let mut app = start_desktop();
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
+    app.type_text("id:composer-input", "/")?;
+    app.wait_for("id:slash-popover >> text:Agent 命令")?;
+    app.wait_for("id:slash-item-review")?;
+    app.wait_for("id:slash-item-init")?;
+    app.wait_for("id:slash-item-roster-audit >> text:项目")?;
+    // The agent's own `compact` folds into the built-in.
+    assert_eq!(app.screen().count("id:slash-item-compact")?, 1);
+
+    app.clear("id:composer-input")?;
+    app.type_text("id:composer-input", "/handoff")?;
+    app.submit("id:composer-input")?;
+    app.wait_for("已交接到干净新线程")?;
+    app.wait_for("id:thread-crumb-title")?;
+    app.wait_for("text:修复夜班跨日排班冲突 · 交接")?;
+    app.wait_for("text:/交接自「修复夜班跨日排班冲突」/")?;
+    Ok(())
+}
+
+#[test]
+fn context_meter_compacts_and_hands_off_from_the_composer_bar() -> Result<(), String> {
+    let mut app = start_desktop();
+    // Before the agent reports usage: a quiet `上下文`, still one click from compact / handoff.
+    app.press("id:nav-main-chat")?;
+    app.wait_for("id:composer-context-btn >> text:上下文")?;
+    app.press("id:composer-context-btn")?;
+    app.wait_for("id:context-popover")?;
+    app.wait_for("text:/等待本轮模型上报用量/")?;
+    app.wait_for("id:context-compact-btn")?;
+    app.press_key("Escape")?;
+    assert!(!app.screen().matches("id:context-popover")?);
+
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
+    app.wait_for("id:composer-context-btn >> text:ctx 84%")?;
+    app.press("id:composer-context-btn")?;
+    app.wait_for("id:context-popover")?;
+    assert!(height_of(&app, "id:context-popover")? > 40.0);
+    app.wait_for("id:context-detail")?;
+    app.wait_for("text:168k / 200k")?;
+    app.press("id:context-compact-btn")?;
+    app.wait_for("已压缩上下文")?;
+    app.wait_for("id:composer-context-btn >> text:ctx 8%")?;
+    assert!(!app.screen().matches("id:context-popover")?);
+
+    app.press("id:composer-context-btn")?;
+    app.press("id:context-handoff-btn")?;
+    app.wait_for("已交接到干净新线程")?;
+    app.wait_for("id:thread-crumb-title")?;
+    app.wait_for("text:修复夜班跨日排班冲突 · 交接")?;
+    Ok(())
+}
+
+#[test]
+fn mention_popover_and_files_tab_add_removable_chips_sent_as_references() -> Result<(), String> {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let report = dir.path().join("report.html");
+    std::fs::write(&report, "<!doctype html><p>夜班</p>").unwrap();
+
+    let mut app = start_desktop();
+    app.press("id:nav-main-chat")?;
+    // `@` from the bar: the popover opens with a real height even before anything matches.
+    app.press("id:composer-mention-btn")?;
+    app.wait_for("id:mention-popover")?;
+    assert_eq!(app.screen().input_text("id:composer-input")?, Some("@"));
+    assert!(height_of(&app, "id:mention-popover-scroll")? > 20.0);
+    // Two characters search the knowledge base.
+    app.type_text("id:composer-input", "排班")?;
+    app.wait_for("id:mention-popover >> text:知识库")?;
+    app.wait_for("id:mention-item-0")?;
+    assert!(height_of(&app, "id:mention-item-0")? > 20.0);
+    app.submit("id:composer-input")?;
+    app.wait_for("id:composer-mention-chip-0 >> text:/^KB · /")?;
+    assert_eq!(app.screen().input_text("id:composer-input")?, Some(""));
+    assert!(!app.screen().matches("id:mention-popover")?);
+    app.press("id:composer-mention-remove-0")?;
+    assert!(!app.screen().matches("id:composer-mention-chip-0")?);
+
+    // An address is not a mention.
+    app.type_text("id:composer-input", "mail ut@localhost")?;
+    assert!(!app.screen().matches("id:mention-popover")?);
+    app.clear("id:composer-input")?;
+
+    // A message naming a file: the `活页` lists it, and its `@` puts it in the composer.
+    app.type_text("id:composer-input", &format!("报告在 {}", report.display()))?;
+    app.submit("id:composer-input")?;
+    app.press("id:main-chat-inspector-toggle")?;
+    app.wait_for("id:files-artifact-0 >> text:report.html")?;
+    app.press("id:file-mention-artifact-0")?;
+    app.wait_for("text:/已引用 @.*report\\.html/")?;
+    app.wait_for("id:composer-mention-chip-0 >> text:/report\\.html$/")?;
+    // The agent's echo names the file too: one click opens it in the `活页`.
+    app.press("id:inspector-close-btn")?;
+    let chip = find_test_id(&app, "msg-file-").ok_or("a file chip under the reply")?;
+    app.press(&format!("id:{chip}"))?;
+    app.wait_for("id:file-preview")?;
+    app.wait_for("id:file-preview-name")?;
+    assert!(app.screen().shows("report.html"));
+
+    // Sending carries the reference ahead of the text and clears the chip.
+    app.type_text("id:composer-input", "看看这份")?;
+    app.submit("id:composer-input")?;
+    app.wait_for("text:/^@.*report\\.html\\n\\n看看这份$/")?;
+    assert!(!app.screen().matches("id:composer-mention-chip-0")?);
+    Ok(())
+}
+
+#[test]
+fn settings_skills_tab_lists_skills_and_mcp_and_inserts_into_the_composer() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.press("id:nav-main-chat")?;
+    app.press("id:nav-seat")?;
+    app.wait_for("id:seat-modal-overlay")?;
+    app.press("id:seat-modal-tab-skills")?;
+    assert!(app.screen().selected("id:seat-modal-tab-skills")?);
+    app.wait_for("id:seat-modal-skills")?;
+    app.wait_for("id:skills-modal-count >> text:3 个技能")?;
+    app.wait_for("id:skill-row-roster-audit >> text:项目")?;
+    app.wait_for("id:skill-row-weekly-report >> text:Claude")?;
+    app.wait_for("id:mcp-row-untread >> text:已启用")?;
+    app.wait_for("id:mcp-row-docs-search >> text:已停用")?;
+    app.press("id:skills-modal-refresh")?;
+
+    app.type_text("id:skills-modal-search", "周报")?;
+    app.wait_for("id:skill-row-weekly-report")?;
+    assert!(!app.screen().matches("id:skill-row-roster-audit")?);
+    app.press("id:skill-copy-weekly-report")?;
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("/home/demo/.claude/skills/weekly-report")
+    );
+    app.press("id:skill-use-weekly-report")?;
+    assert!(!app.screen().matches("id:seat-modal-overlay")?);
+    assert_eq!(
+        app.screen().input_text("id:composer-input")?,
+        Some("/weekly-report ")
+    );
+    Ok(())
+}
+
+#[test]
+fn dossier_worktree_toggle_branch_picker_and_slash_feed_thread_create() -> Result<(), String> {
+    let mut app = start_desktop();
+    app.press("id:project-proj-harbor-roster")?;
+    app.wait_for("id:project-dossier")?;
+    app.wait_for("id:dossier-branch-select >> text:当前分支")?;
+    assert!(!app.screen().selected("id:dossier-worktree-toggle")?);
+    app.press("id:dossier-worktree-toggle")?;
+    assert!(app.screen().selected("id:dossier-worktree-toggle")?);
+
+    // `/` here offers skills, not the thread's session controls.
+    app.press("id:composer-skills-btn")?;
+    app.wait_for("id:slash-popover")?;
+    assert!(height_of(&app, "id:slash-popover-scroll")? > 20.0);
+    assert!(!app.screen().matches("id:slash-item-compact")?);
+    app.press("id:slash-item-roster-audit")?;
+    assert_eq!(
+        app.screen().input_text("id:dossier-composer-input")?,
+        Some("/roster-audit ")
+    );
+    app.type_text("id:dossier-composer-input", "核对本周排班")?;
+    app.submit("id:dossier-composer-input")?;
+
+    // `ThreadCreate { worktree: true }`: the new thread works in its own worktree.
+    app.wait_for("id:thread-workbench")?;
+    app.wait_for("id:thread-branch-chip >> text:⎇ 独立 worktree")?;
+    app.wait_for("text:/已收到：「\\/roster-audit 核对本周排班」/")?;
+    // The demo directory lives on another machine: no `目录 ▾` menu for it.
+    assert!(!app.screen().matches("id:thread-workdir-menu")?);
+    // The toggle was for that one thread.
+    app.press("id:thread-crumb-project")?;
+    app.wait_for("id:project-dossier")?;
+    assert!(!app.screen().selected("id:dossier-worktree-toggle")?);
+    Ok(())
+}
+
+#[test]
+fn assistant_messages_and_code_blocks_copy_in_one_click() -> Result<(), String> {
+    let mut app = start_desktop_with_demo_controls();
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
+    app.press("id:stream-sim-btn")?;
+    app.wait_for("text:/heal_tail/")?;
+
+    let code = find_test_id(&app, "code-copy-").ok_or("a code block copy button")?;
+    let item = code
+        .strip_prefix("code-copy-")
+        .and_then(|rest| rest.rsplit_once('-'))
+        .map(|(item, _)| item.to_owned())
+        .ok_or("item id in the code copy id")?;
+    app.wait_for(&format!("id:code-block-{item}-1 >> text:rust"))?;
+    app.press(&format!("id:{code}"))?;
+    let copied = app.screen().clipboard().unwrap_or_default().to_owned();
+    assert!(copied.starts_with("pub fn heal_tail"), "{copied}");
+    assert!(!copied.contains("```"));
+    app.wait_for("已复制代码")?;
+
+    app.press(&format!("id:msg-copy-{item}"))?;
+    let whole = app.screen().clipboard().unwrap_or_default().to_owned();
+    assert!(
+        whole.contains("```rust") && whole.contains("macOS 冷启"),
+        "{whole}"
+    );
+    app.wait_for("已复制消息")?;
     Ok(())
 }

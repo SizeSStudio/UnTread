@@ -354,7 +354,11 @@ impl DesktopAppState {
             (Query::KbOverview, QueryResult::KbOverview(overview)) => {
                 self.kb_overview = Some(overview);
             }
+            (Query::SkillsList { project }, QueryResult::SkillsList(reply)) => {
+                self.apply_skills_reply(project, reply);
+            }
             (Query::KbSearch { query, .. }, QueryResult::KbSearch(reply)) => {
+                self.apply_mention_kb_reply(&query, &reply);
                 // Typing outruns the hub: only the reply for the current query is shown.
                 if query == self.kb_search_query {
                     self.kb_search_reply = Some(reply);
@@ -367,6 +371,11 @@ impl DesktopAppState {
     }
 
     fn apply_view_error(&mut self, query: &Query, message: String) {
+        if let Query::KbSearch { query: q, .. } = query
+            && *q == self.assist.mention_kb_query
+        {
+            self.assist.mention_kb_loading = false;
+        }
         match query {
             Query::TodayBriefing => {
                 if self.briefing_refreshing {
@@ -382,11 +391,15 @@ impl DesktopAppState {
             Query::ProjectEvents { .. } => {
                 self.push_toast(format!("事件时间线读取失败：{message}"), ToastTone::Danger);
             }
+            Query::SkillsList { project } => {
+                let project = project.clone();
+                self.apply_skills_error(project, &message);
+            }
             _ => {}
         }
     }
 
-    fn require_paired_for_write(&mut self) -> bool {
+    pub(crate) fn require_paired_for_write(&mut self) -> bool {
         if self.is_unpaired() {
             self.push_toast("本机已解除配对，请重新配对后再操作", ToastTone::Danger);
             return false;

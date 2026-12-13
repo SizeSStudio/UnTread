@@ -142,6 +142,7 @@ impl DesktopAppState {
             pending_save_syncs: BTreeMap::new(),
             pending_ai_revise_syncs: BTreeMap::new(),
             active_uploads: Vec::new(),
+            assist: ComposerAssistState::default(),
         };
         app.hydrate_initial_views_from_session();
         app
@@ -386,6 +387,9 @@ impl DesktopAppState {
         self.composer.set_draft(restored_draft);
         self.restore_pending_action_intents();
         self.refresh_folio_views();
+        if self.session.connection.state().is_connected() {
+            self.ensure_skills_loaded();
+        }
     }
 
     /// Hydrates the active thread timeline and initial project views once a live `Bootstrap` lands
@@ -443,6 +447,10 @@ impl DesktopAppState {
         if let DesktopRoute::Project { project_id, .. } = self.route.clone() {
             self.load_project_events(project_id);
         }
+        // A fresh link: re-read skills rather than trusting the offline fallback.
+        self.assist.skills.clear();
+        self.assist.skills_loading = false;
+        self.ensure_skills_loaded();
     }
 
     /// Returns standalone failed unsent messages preserved for `lane` (Round 4 #3).
@@ -1607,8 +1615,10 @@ impl DesktopAppState {
                 };
                 let _ = self.session.load_project_status(project_id.clone());
                 self.load_project_events(project_id);
+                self.ensure_dossier_branches();
             }
         }
+        self.ensure_skills_loaded();
     }
 
     /// Switches the current project between its dossier and thread workbench.
@@ -1636,6 +1646,7 @@ impl DesktopAppState {
             self.route = DesktopRoute::MainChat;
         }
         self.switch_active_lane(lane);
+        self.ensure_skills_loaded();
     }
 
     /// Opens the global `等你 N` route.
@@ -1651,6 +1662,9 @@ impl DesktopAppState {
         self.command_palette_open = false;
         self.seat_modal_tab = tab;
         self.seat_modal_open = true;
+        if tab == SeatModalTab::Skills {
+            self.refresh_skills();
+        }
     }
 
     /// Closes the `席位 · 配对 · 规则` modal; the route under it is untouched.
@@ -1661,6 +1675,9 @@ impl DesktopAppState {
     /// Switches the `席位 · 配对 · 规则` modal tab.
     pub fn set_seat_modal_tab(&mut self, tab: SeatModalTab) {
         self.seat_modal_tab = tab;
+        if tab == SeatModalTab::Skills {
+            self.refresh_skills();
+        }
     }
 
     /// The active thread stopped mid-turn and can pick the turn back up (`Command::RunResume`):
@@ -2096,30 +2113,12 @@ impl DesktopAppState {
         self.pending_save_syncs.clear();
         self.pending_ai_revise_syncs.clear();
         self.active_uploads.clear();
+        self.assist = ComposerAssistState::default();
     }
 
     /// Creates a new thread inside the currently active project and focuses it once confirmed.
     pub fn create_thread_in_active_project(&mut self, title: Option<String>) -> Option<LaneId> {
-        let project_id = self.active_project_id()?;
-        let prev_lane = self.active_lane.clone();
-        if let Ok(op_id) = self.session.send_command(Command::ThreadCreate {
-            project: Some(project_id),
-            title,
-            role: None,
-            agent: None,
-            workdir: None,
-            branch: None,
-            worktree: false,
-        }) {
-            self.pending_actions
-                .insert(op_id, PendingWriteAction::OpenCreatedThread);
-            self.poll_events();
-        }
-        if self.active_lane != prev_lane {
-            Some(self.active_lane.clone())
-        } else {
-            None
-        }
+        self.create_thread_in_active_project_with(title, None, false)
     }
 
     /// Submits the current composer draft and any attachments to `active_lane`.
@@ -2141,13 +2140,28 @@ impl DesktopAppState {
             self.notice = Some("席位受阻，当前线程只读".to_owned());
             return false;
         }
+        // `@` chips go out as reference lines ahead of the text.
+        let saved_mentions = self.take_mentions_into_draft();
         let Some(submission) = self.composer.take_submission() else {
+            if let Some((original, mentions)) = saved_mentions {
+                self.composer.set_draft(original);
+                self.assist.mentions = mentions;
+            }
             return false;
         };
         let lane = self.active_lane.clone();
         self.session.store.set_draft(lane.clone(), String::new());
         self.draft_attachments.remove(&lane);
-        self.submit_payload_to_lane(lane, submission.text, submission.attachments, true)
+        let sent = self.submit_payload_to_lane(
+            lane.clone(),
+            submission.text,
+            submission.attachments,
+            true,
+        );
+        if !sent && let Some(saved) = saved_mentions {
+            self.restore_mentions_after_failed_send(&lane, saved);
+        }
+        sent
     }
 
     pub(crate) fn submit_payload_to_lane(

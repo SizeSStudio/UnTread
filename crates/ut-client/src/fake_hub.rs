@@ -389,9 +389,14 @@ impl FakeHub {
                 }),
                 current_run: None,
                 queued_inputs: 0,
-                context_used: None,
-                context_size: None,
-                available_commands: vec![],
+                // A thread deep into its window, whose agent announced its own commands.
+                context_used: Some(168_000),
+                context_size: Some(200_000),
+                available_commands: vec![
+                    "review".to_owned(),
+                    "compact".to_owned(),
+                    "init".to_owned(),
+                ],
             },
         );
         threads.insert(
@@ -2017,18 +2022,41 @@ impl FakeHub {
             },
             Query::SkillsList { .. } => Reply::Ok {
                 result: QueryResult::SkillsList(SkillsListReply {
-                    skills: vec![SkillEntry {
-                        name: "release-notes".to_owned(),
-                        description: "Drafts release notes from merged changes.".to_owned(),
-                        scope: "global".to_owned(),
-                        path: "/home/demo/.agents/skills/release-notes".to_owned(),
-                        source: Some("agents".to_owned()),
-                    }],
-                    mcp_servers: vec![McpServerSummary {
-                        name: "untread".to_owned(),
-                        transport: "bridge".to_owned(),
-                        enabled: true,
-                    }],
+                    skills: vec![
+                        SkillEntry {
+                            name: "roster-audit".to_owned(),
+                            description: "核对排班表与考勤口径是否一致".to_owned(),
+                            scope: "project".to_owned(),
+                            path: "/workspace/harbor-roster/.claude/skills/roster-audit".to_owned(),
+                            source: Some("project".to_owned()),
+                        },
+                        SkillEntry {
+                            name: "release-notes".to_owned(),
+                            description: "Drafts release notes from merged changes.".to_owned(),
+                            scope: "global".to_owned(),
+                            path: "/home/demo/.agents/skills/release-notes".to_owned(),
+                            source: Some("agents".to_owned()),
+                        },
+                        SkillEntry {
+                            name: "weekly-report".to_owned(),
+                            description: "汇总本周进展写成周报草稿".to_owned(),
+                            scope: "global".to_owned(),
+                            path: "/home/demo/.claude/skills/weekly-report".to_owned(),
+                            source: Some("claude".to_owned()),
+                        },
+                    ],
+                    mcp_servers: vec![
+                        McpServerSummary {
+                            name: "untread".to_owned(),
+                            transport: "bridge".to_owned(),
+                            enabled: true,
+                        },
+                        McpServerSummary {
+                            name: "docs-search".to_owned(),
+                            transport: "http".to_owned(),
+                            enabled: false,
+                        },
+                    ],
                 }),
             },
             Query::KbSearch {

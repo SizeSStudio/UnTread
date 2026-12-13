@@ -277,6 +277,7 @@ pub const fn is_view_query(query: &Query) -> bool {
             | Query::TodayBriefing
             | Query::KbOverview
             | Query::KbSearch { .. }
+            | Query::SkillsList { .. }
     )
 }
 

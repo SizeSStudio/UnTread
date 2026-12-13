@@ -12,7 +12,7 @@ use crate::ui::{
     self,
     controls::{
         action_button, chip_button, empty_state, icon_button, pill_badge, quiet_button,
-        section_label, text_field,
+        quiet_button_with_tooltip, section_label, text_field,
     },
     icons::{Icon, icon},
     markdown::streaming_markdown_view,
@@ -66,6 +66,18 @@ fn entry_row(test_id: String, entry: FileEntry, on_press: impl Fn() + 'static) -
             move || pill_badge(entry.kind.badge(), false),
         ))
         .child(text(meta).text_xs().text_color(ui::muted_fg))
+}
+
+/// `@` on a file row: the file becomes a chip in the visible composer.
+fn mention_button(test_id: String, store: AppStore, path: String) -> impl IntoElement {
+    quiet_button_with_tooltip(
+        &test_id,
+        "@",
+        "引用到输入框",
+        || false,
+        move || store.read(|app| app.is_unpaired()),
+        move || store.mention_file(path.clone()),
+    )
 }
 
 /// The list side: thread artifacts, then the directory browser.
@@ -141,6 +153,7 @@ fn files_list(store: AppStore) -> impl IntoElement {
                             move |pair, _| {
                                 let (i, entry) = pair.get_untracked();
                                 let path = entry.path.clone();
+                                let entry_path = entry.path.clone();
                                 let open = path.clone();
                                 view()
                                     .flex_row()
@@ -151,6 +164,11 @@ fn files_list(store: AppStore) -> impl IntoElement {
                                         entry,
                                         move || store.open_file_preview(open.clone()),
                                     )))
+                                    .child(mention_button(
+                                        format!("file-mention-artifact-{i}"),
+                                        store,
+                                        entry_path.clone(),
+                                    ))
                                     .child(icon_button(
                                         &format!("files-artifact-dir-{i}"),
                                         Icon::Folder,
@@ -292,14 +310,33 @@ fn files_list(store: AppStore) -> impl IntoElement {
                             move |pair, _| {
                                 let (i, e) = pair.get_untracked();
                                 let path = e.path.clone();
+                                let mention_path = e.path.clone();
                                 let is_dir = e.is_dir;
-                                entry_row(format!("files-entry-{i}"), e, move || {
-                                    if is_dir {
-                                        store.browse_dir(path.clone());
-                                    } else {
-                                        store.open_file_preview(path.clone());
-                                    }
-                                })
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(view().flex_1().min_w(px(0.0)).child(entry_row(
+                                        format!("files-entry-{i}"),
+                                        e,
+                                        move || {
+                                            if is_dir {
+                                                store.browse_dir(path.clone());
+                                            } else {
+                                                store.open_file_preview(path.clone());
+                                            }
+                                        },
+                                    )))
+                                    .child(when(
+                                        move || !is_dir,
+                                        move || {
+                                            mention_button(
+                                                format!("file-mention-{i}"),
+                                                store,
+                                                mention_path.clone(),
+                                            )
+                                        },
+                                    ))
                             },
                         )))
                 },

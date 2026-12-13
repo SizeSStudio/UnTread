@@ -367,6 +367,7 @@ impl DesktopAppState {
         self.session
             .store
             .set_draft(self.active_lane.clone(), self.composer.draft.clone());
+        self.save_lane_mentions();
         if self.composer.attachments.is_empty() {
             self.draft_attachments.remove(&self.active_lane);
         } else {
@@ -396,6 +397,7 @@ impl DesktopAppState {
             .cloned()
             .unwrap_or_default();
         self.load_attachments_into_composer(restored_atts);
+        self.restore_lane_mentions(&lane);
         self.composer.set_composition(false, "");
         let _ = self.session.load_thread(lane.clone());
         let _ = self.session.load_diff(lane.clone());
