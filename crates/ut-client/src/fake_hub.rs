@@ -28,10 +28,11 @@ use ut_protocol::api::views::{
     FileLocation, HubInfo, HubStatus, Identity, ItemKind, ItemStatus, KbHitView, NodeView,
     OutboxMeta, OutboxPage, OutboxStatus, OutboxView, PatrolStatus, PatrolView, Preflight,
     PreflightCheck, ProgressView, ProjectConfigState, ProjectDirView, ProjectEventCategory,
-    ProjectEventView, ProjectStatusPage, ProjectView, ReviewStatus, ReviewVerdict, ReviewView,
-    ReviewsPage, RolesView, RunView, SeatPhase, SeatTarget, SeatView, SeatWait, SourceRead,
-    SourceView, TargetView, TaskStatus, TaskView, TasksPage, ThreadKind, ThreadStatus, ThreadView,
-    ThreadsPage, TimelineItem, ToolCallView, WaitingKind, WaitingView, WorkdirView,
+    ProjectEventView, ProjectEventsReply, ProjectStatusPage, ProjectView, ReviewStatus,
+    ReviewVerdict, ReviewView, ReviewsPage, RolesView, RunView, SeatPhase, SeatTarget, SeatView,
+    SeatWait, SourceRead, SourceView, TargetView, TaskStatus, TaskView, TasksPage, ThreadKind,
+    ThreadStatus, ThreadView, ThreadsPage, TimelineItem, TodayBriefingReply, ToolCallView,
+    WaitingKind, WaitingView, WorkdirView,
 };
 use ut_protocol::api::{
     ApiError, Bootstrap, ClientFrame, Command, Decision, ErrorCode, HubFrame, ItemsPage, Query,
@@ -1936,11 +1937,13 @@ impl FakeHub {
                 });
                 events.truncate(limit.map_or(100, |l| l as usize));
                 Reply::Ok {
-                    result: QueryResult::ProjectEvents(events),
+                    result: QueryResult::ProjectEvents(ProjectEventsReply { events }),
                 }
             }
             Query::TodayBriefing => Reply::Ok {
-                result: QueryResult::TodayBriefing(self.briefing.clone()),
+                result: QueryResult::TodayBriefing(TodayBriefingReply {
+                    briefing: self.briefing.clone(),
+                }),
             },
             Query::KbOverview => Reply::Ok {
                 result: QueryResult::KbOverview(crate::fake_hub_folio::demo_kb_overview(

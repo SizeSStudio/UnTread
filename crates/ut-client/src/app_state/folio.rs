@@ -124,33 +124,12 @@ impl DesktopAppState {
         local_day(self.timeline_now_ms(), self.timeline_utc_offset_minutes)
     }
 
-    /// `false` while the timeline / briefing replies cannot cross a real wire: `QueryResult` is
-    /// `#[serde(tag = "q")]`, and serde refuses to serialize a newtype holding a sequence
-    /// (`ProjectEvents(Vec<_>)`) or an `Option` (`TodayBriefing(Option<_>)`) under an internal
-    /// tag, so a live hub fails to encode the reply and drops the link. Only the in-process demo
-    /// hub (no serialization) answers them until ut-protocol wraps those payloads in structs.
-    /// `KbOverview` / `KbSearch` carry structs and are fine.
-    pub fn folio_timeline_supported(&self) -> bool {
-        self.session.transport.is_in_process()
-    }
-
     fn query_view(&mut self, query: Query) {
-        let wire_safe = matches!(query, Query::KbOverview | Query::KbSearch { .. });
-        if wire_safe || self.folio_timeline_supported() {
-            let _ = self.session.query(query);
-        }
+        let _ = self.session.query(query);
     }
 
     fn query_briefing(&mut self) {
-        if self.folio_timeline_supported() {
-            self.query_view(Query::TodayBriefing);
-        } else if self.briefing_refreshing {
-            self.briefing_refreshing = false;
-            self.push_toast(
-                "早报已重新生成，但当前协议版本读不回早报内容",
-                ToastTone::Pending,
-            );
-        }
+        self.query_view(Query::TodayBriefing);
     }
 
     fn query_project_events(&mut self, project: Option<ProjectId>) {
@@ -200,23 +179,23 @@ impl DesktopAppState {
 
     fn apply_view_result(&mut self, query: Query, result: QueryResult) {
         match (query, result) {
-            (Query::TodayBriefing, QueryResult::TodayBriefing(briefing)) => {
+            (Query::TodayBriefing, QueryResult::TodayBriefing(reply)) => {
                 if self.briefing_refreshing {
                     self.briefing_refreshing = false;
                     self.push_toast("早报已刷新", ToastTone::Positive);
                 }
-                self.today_briefing = briefing;
+                self.today_briefing = reply.briefing;
             }
-            (Query::ProjectEvents { project: None, .. }, QueryResult::ProjectEvents(events)) => {
-                self.unassigned_events = events;
+            (Query::ProjectEvents { project: None, .. }, QueryResult::ProjectEvents(reply)) => {
+                self.unassigned_events = reply.events;
             }
             (
                 Query::ProjectEvents {
                     project: Some(pid), ..
                 },
-                QueryResult::ProjectEvents(events),
+                QueryResult::ProjectEvents(reply),
             ) => {
-                self.project_events.insert(pid, events);
+                self.project_events.insert(pid, reply.events);
             }
             (Query::KbOverview, QueryResult::KbOverview(overview)) => {
                 self.kb_overview = Some(overview);

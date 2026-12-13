@@ -34,8 +34,9 @@ use ut_client::pairing::parse_invite_link;
 use ut_client::platform::KeystoreBackend;
 use ut_client::session::{ClientSession, default_desktop_version};
 use ut_client::transport::TransportTimeouts;
-use ut_protocol::api::Command as ApiCommand;
 use ut_protocol::api::types::{DeviceId, Epoch, LaneId, RunId};
+use ut_protocol::api::views::ProjectEventCategory;
+use ut_protocol::api::{Command as ApiCommand, Query, QueryResult};
 use ut_protocol::relay_deploy::spool::CHUNK_DATA_BYTES;
 
 const MAIN: &str = "console:main";
@@ -458,7 +459,7 @@ impl Desktop {
         &mut self,
         limit: Duration,
         what: &str,
-        mut done: impl FnMut(&Self) -> bool,
+        mut done: impl FnMut(&mut Self) -> bool,
     ) {
         let deadline = Instant::now() + limit;
         loop {
@@ -473,6 +474,45 @@ impl Desktop {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+    }
+
+    async fn query_result(&mut self, query: Query, what: &str) -> QueryResult {
+        self.session.query(query.clone()).expect("query");
+        let mut result = None;
+        self.pump_until(Duration::from_secs(20), what, |d| {
+            for reply in d.session.take_view_replies() {
+                if let ut_client::session::ViewReply::Ok {
+                    query: reply_query,
+                    result: reply_result,
+                } = reply
+                    && reply_query == query
+                {
+                    result = Some(reply_result);
+                }
+            }
+            result.is_some()
+        })
+        .await;
+        result.expect("query result")
+    }
+
+    async fn wait_write(&mut self, op_id: &ut_protocol::api::types::ClientOpId, what: &str) {
+        self.pump_until(Duration::from_secs(20), what, |d| {
+            for outcome in d.session.take_write_outcomes() {
+                match outcome {
+                    ut_client::write_queue::WriteOutcome::Committed { op_id: id, .. }
+                    | ut_client::write_queue::WriteOutcome::AckedPendingStream {
+                        op_id: id, ..
+                    } if &id == op_id => return true,
+                    ut_client::write_queue::WriteOutcome::Failed {
+                        op_id: id, error, ..
+                    } if &id == op_id => panic!("{what} failed: {error:?}"),
+                    _ => {}
+                }
+            }
+            false
+        })
+        .await;
     }
 
     fn seat_epoch(&self) -> Option<(Epoch, Option<DeviceId>)> {
@@ -765,6 +805,136 @@ fn assert_each_chunk_once(text: &str) {
 }
 
 // ------------------------------------------------------------------ tests
+
+/// Exercises the folio and KB query replies through the real relay + Noise + hub path. In
+/// particular, the two formerly unserializable internally-tagged `QueryResult` variants must make
+/// it back to this client without dropping the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn folio_queries_roundtrip_over_live_noise() {
+    let stack = boot(&Timing {
+        heartbeat_ms: 1_000,
+        lease_ms: 30_000,
+        takeover_ms: 45_000,
+    })
+    .await;
+    let res = tokio::time::timeout(Duration::from_secs(180), async {
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+        let mut d = pair_desktop(&stack, &key_store).await;
+
+        let project_dir = stack.dir.path().join("folio-wire-project");
+        std::fs::create_dir_all(&project_dir).expect("project dir");
+        let add_op = d
+            .session
+            .send_command(ApiCommand::ProjectAdd {
+                path: project_dir.to_string_lossy().into_owned(),
+                node: None,
+            })
+            .expect("project add");
+        d.wait_write(&add_op, "ProjectAdd").await;
+        let mut project_id = None;
+        d.pump_until(Duration::from_secs(20), "project view", |d| {
+            project_id = d
+                .session
+                .store
+                .projects
+                .values()
+                .find(|p| p.name == "folio-wire-project")
+                .map(|p| p.id.clone());
+            project_id.is_some()
+        })
+        .await;
+        let project_id = project_id.expect("project id");
+
+        let summary = "由真实 Noise 查询验证的项目摘要";
+        let definition_op = d
+            .session
+            .send_command(ApiCommand::ProjectDefinitionSet {
+                project: project_id.clone(),
+                summary: summary.into(),
+            })
+            .expect("project definition");
+        d.wait_write(&definition_op, "ProjectDefinitionSet").await;
+        d.pump_until(Duration::from_secs(20), "project summary", |d| {
+            d.session
+                .store
+                .projects
+                .get(&project_id)
+                .and_then(|p| p.summary.as_deref())
+                == Some(summary)
+        })
+        .await;
+
+        let note = "真实线路备注";
+        let note_op = d
+            .session
+            .send_command(ApiCommand::ProjectNoteAdd {
+                project: project_id.clone(),
+                text: note.into(),
+                category: ProjectEventCategory::Note,
+            })
+            .expect("project note");
+        d.wait_write(&note_op, "ProjectNoteAdd").await;
+
+        let briefing_op = d
+            .session
+            .send_command(ApiCommand::BriefingRefresh)
+            .expect("briefing refresh");
+        d.wait_write(&briefing_op, "BriefingRefresh").await;
+
+        let briefing = d.query_result(Query::TodayBriefing, "today briefing").await;
+        let QueryResult::TodayBriefing(reply) = briefing else {
+            panic!("wrong briefing result");
+        };
+        let briefing = reply.briefing.expect("non-empty briefing");
+        assert!(!briefing.verdict.is_empty());
+
+        let project_events = d
+            .query_result(
+                Query::ProjectEvents {
+                    project: Some(project_id.clone()),
+                    limit: Some(20),
+                },
+                "project events",
+            )
+            .await;
+        let QueryResult::ProjectEvents(reply) = project_events else {
+            panic!("wrong project events result");
+        };
+        assert!(reply.events.iter().any(|event| event.summary == note));
+
+        let unassigned = d
+            .query_result(
+                Query::ProjectEvents {
+                    project: None,
+                    limit: Some(20),
+                },
+                "unassigned events",
+            )
+            .await;
+        let QueryResult::ProjectEvents(reply) = unassigned else {
+            panic!("wrong unassigned events result");
+        };
+        assert!(reply.events.iter().all(|event| event.project_id.is_none()));
+
+        let overview = d.query_result(Query::KbOverview, "KB overview").await;
+        assert!(matches!(overview, QueryResult::KbOverview(_)));
+        let search = d
+            .query_result(
+                Query::KbSearch {
+                    query: "folio".into(),
+                    domain: None,
+                    limit: Some(10),
+                },
+                "KB search",
+            )
+            .await;
+        assert!(matches!(search, QueryResult::KbSearch(_)));
+    })
+    .await;
+    if let Err(error) = res {
+        panic!("folio wire test timed out: {error}\n{}", stack.dump());
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn relay_restart_mcp_blob_and_no_event_loss() {

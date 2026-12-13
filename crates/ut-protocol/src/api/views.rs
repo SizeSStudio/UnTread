@@ -777,6 +777,12 @@ pub struct ProjectEventView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectEventsReply {
+    #[serde(default)]
+    pub events: Vec<ProjectEventView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BriefingView {
     pub date_label: String,
     pub generated_at: TsMs,
@@ -785,6 +791,12 @@ pub struct BriefingView {
     pub source_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whisper: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TodayBriefingReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub briefing: Option<BriefingView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

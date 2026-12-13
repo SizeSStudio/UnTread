@@ -5792,6 +5792,18 @@
       ],
       "type": "object"
     },
+    "ProjectEventsReply": {
+      "properties": {
+        "events": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ProjectEventView"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "ProjectFile": {
       "additionalProperties": false,
       "description": "`ut-project.yaml` 的根。",
@@ -6796,9 +6808,7 @@
           "type": "object"
         },
         {
-          "items": {
-            "$ref": "#/$defs/ProjectEventView"
-          },
+          "$ref": "#/$defs/ProjectEventsReply",
           "properties": {
             "q": {
               "const": "project_events",
@@ -6811,14 +6821,7 @@
           "type": "object"
         },
         {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/BriefingView"
-            },
-            {
-              "type": "null"
-            }
-          ],
+          "$ref": "#/$defs/TodayBriefingReply",
           "properties": {
             "q": {
               "const": "today_briefing",
@@ -8458,6 +8461,21 @@
         "status",
         "ts"
       ],
+      "type": "object"
+    },
+    "TodayBriefingReply": {
+      "properties": {
+        "briefing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BriefingView"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
       "type": "object"
     },
     "ToolCallView": {
