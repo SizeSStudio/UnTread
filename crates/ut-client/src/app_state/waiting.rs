@@ -287,6 +287,17 @@ impl DesktopAppState {
                             ToastTone::Positive,
                         );
                     }
+                    (Some(PendingWriteAction::CompactThread), _) => {
+                        self.assist.compacting = false;
+                        self.push_toast("已压缩上下文", ToastTone::Positive);
+                    }
+                    (
+                        Some(PendingWriteAction::HandoffThread),
+                        WriteResult::ThreadCreated { lane },
+                    ) => {
+                        self.select_thread(lane);
+                        self.push_toast("已交接到干净新线程", ToastTone::Positive);
+                    }
                     (Some(PendingWriteAction::StopRun), _) => {
                         self.push_toast("已发送停止指令", ToastTone::Positive);
                     }
@@ -487,6 +498,12 @@ impl DesktopAppState {
                 Some(PendingWriteAction::PatrolProject { .. }) => {
                     self.notice = Some(format!("巡检失败：{}", error.message));
                 }
+                Some(PendingWriteAction::CompactThread) => {
+                    self.on_compact_failed(error.code, &error.message);
+                }
+                Some(PendingWriteAction::HandoffThread) => {
+                    self.push_toast(format!("交接失败：{}", error.message), ToastTone::Danger);
+                }
                 Some(PendingWriteAction::SaveOutboxEdit { .. }) => {
                     if error.code == ErrorCode::Conflict
                         && let Some(EntityView::Outbox(latest)) = error.latest
@@ -660,6 +677,8 @@ impl DesktopAppState {
                     self.outbox_ai_pending.remove(&outbox_id);
                 } else if matches!(action, Some(PendingWriteAction::RefreshBriefing)) {
                     self.briefing_refreshing = false;
+                } else if matches!(action, Some(PendingWriteAction::CompactThread)) {
+                    self.assist.compacting = false;
                 }
                 // An unknown outcome must be checked by hand: it stays in the notice bar until
                 // dismissed, not only in a toast that expires.

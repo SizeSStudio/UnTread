@@ -23,6 +23,7 @@ use crate::ui::{
     tray::install_tray,
 };
 use crate::views::{
+    assist::skills_panel,
     inspector::inspector_panel,
     main_chat::main_chat_view,
     pairing::{pairing_panel, pairing_view},
@@ -660,7 +661,7 @@ fn rules_panel(store: AppStore) -> impl IntoElement {
     )
 }
 
-/// Centered `席位 · 配对 · 规则` modal (Direction A v8 `renderSeatModal`) over a dimmed backdrop.
+/// Centered `席位 · 配对 · 规则 · 技能` modal (Direction A v8 `renderSeatModal`) over a dimmed backdrop.
 /// The route under it stays as it was; the backdrop, `×` and `Esc` close it.
 fn seat_modal_overlay(store: AppStore) -> impl IntoElement {
     let tab = computed(move || store.read(|app| app.seat_modal_tab));
@@ -714,7 +715,7 @@ fn seat_modal_overlay(store: AppStore) -> impl IntoElement {
                                 .items_center()
                                 .gap_3()
                                 .child(
-                                    text("席位 · 配对 · 规则")
+                                    text("席位 · 配对 · 规则 · 技能")
                                         .test_id("seat-modal-title")
                                         .text_sm()
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -755,6 +756,10 @@ fn seat_modal_overlay(store: AppStore) -> impl IntoElement {
                         .child(when(
                             move || tab.get() == SeatModalTab::Rules,
                             move || rules_panel(store),
+                        ))
+                        .child(when(
+                            move || tab.get() == SeatModalTab::Skills,
+                            move || skills_panel(store),
                         )),
                 ),
         )
@@ -877,6 +882,8 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
                 store.escape_command_palette();
             } else if modal_open {
                 store.close_seat_modal();
+            } else if store.dismiss_assist_popovers() {
+                // A composer popover (`/`, `@`, `ctx`) was open: that is all `Esc` does.
             } else if pop_open {
                 store.toggle_running_popover();
             } else if insp_open {

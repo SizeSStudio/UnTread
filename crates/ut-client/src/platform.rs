@@ -160,6 +160,43 @@ pub fn open_directory_in_file_manager(path: &Path) -> Result<(), BrowserOpenErro
     spawn_os_opener(&validated)
 }
 
+/// Opens a terminal window in a local directory (`open -a Terminal` on macOS, the desktop's
+/// `x-terminal-emulator` on Linux, a `cmd` window on Windows).
+pub fn open_directory_in_terminal(path: &Path) -> Result<(), BrowserOpenError> {
+    let validated = validate_directory_target(path)?;
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("/usr/bin/open");
+        c.args(["-a", "Terminal"]).arg(&validated);
+        c
+    };
+    #[cfg(target_os = "linux")]
+    let mut cmd = {
+        let mut c = command_with_resolved_path("x-terminal-emulator");
+        c.current_dir(&validated);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", "cmd"]).current_dir(&validated);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    return Err(BrowserOpenError::SpawnFailed(format!(
+        "当前平台不支持打开终端：{validated}"
+    )));
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| BrowserOpenError::SpawnFailed(e.to_string()))
+    }
+}
+
 /// Selects `path` in the OS file manager (`open -R` on macOS; the parent folder elsewhere).
 pub fn reveal_in_file_manager(path: &Path) -> Result<(), BrowserOpenError> {
     let display = path.display().to_string();

@@ -5,7 +5,11 @@
 
 use nsh_base::{MarkdownOptions, TextViewPart, TextViewParts, text_view, theme};
 use nsh_core::{element::StyleRefinement, prelude::*};
-use ut_client::markdown_stream::{heal_streaming_markdown, split_stable_and_tail};
+use ut_client::markdown_stream::{
+    MdSegment, heal_streaming_markdown, split_fenced_code, split_stable_and_tail,
+};
+
+use super::controls::quiet_button;
 
 fn chat_parts() -> TextViewParts {
     use TextViewPart as P;
@@ -95,6 +99,116 @@ pub fn streaming_markdown_view(
         .child(when(
             move || !stable_prefix.with(|s| s.is_empty()),
             move || single_text_view(move || Some(stable_prefix.get()), || false),
+        ))
+        .child(when(
+            move || !active_tail.with(|s| s.is_empty()),
+            move || single_text_view(move || Some(active_tail.get()), streaming),
+        ))
+}
+
+fn segment_key(i: usize, seg: &MdSegment) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    seg.hash(&mut h);
+    format!("{i}:{:x}", h.finish())
+}
+
+/// One fenced block: a quiet strip with its language and `复制`, then the block as written.
+fn code_block(
+    test_key: &str,
+    i: usize,
+    lang: String,
+    code: String,
+    block: String,
+    on_copy: impl Fn(String) + Copy + 'static,
+) -> impl IntoElement {
+    let label = if lang.is_empty() {
+        "代码".to_owned()
+    } else {
+        lang
+    };
+    let block = SharedString::from(block);
+    view()
+        .test_id(&format!("code-block-{test_key}-{i}"))
+        .gap_0p5()
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px_2()
+                .h(px(26.0))
+                .rounded(px(6.0))
+                .bg(move || theme().muted)
+                .child(
+                    text(label)
+                        .text_xs()
+                        .font_family("ui-monospace")
+                        .text_color(move || theme().muted_foreground),
+                )
+                .child(quiet_button(
+                    &format!("code-copy-{test_key}-{i}"),
+                    "复制",
+                    || false,
+                    || false,
+                    move || on_copy(code.clone()),
+                )),
+        )
+        .child(single_text_view(move || Some(block.clone()), || false))
+}
+
+/// [`streaming_markdown_view`] whose settled fenced code blocks get a language strip with a
+/// one-click `复制` (`code-copy-<key>-<n>`); the still-streaming tail renders as before.
+pub fn markdown_with_code_copy(
+    test_key: String,
+    raw_md: impl Fn() -> String + Copy + 'static,
+    streaming: impl Fn() -> bool + Copy + 'static,
+    on_copy: impl Fn(String) + Copy + 'static,
+) -> impl IntoElement {
+    provide_context(chat_parts());
+
+    let segments = computed(move || {
+        let raw = raw_md();
+        let settled = if streaming() {
+            split_stable_and_tail(&raw).0.to_owned()
+        } else {
+            raw
+        };
+        split_fenced_code(&heal_streaming_markdown(&settled))
+            .into_iter()
+            .enumerate()
+            .collect::<Vec<_>>()
+    });
+    let active_tail = computed(move || {
+        if !streaming() {
+            return SharedString::default();
+        }
+        let raw = raw_md();
+        let (_, tail) = split_stable_and_tail(&raw);
+        if tail.is_empty() {
+            SharedString::default()
+        } else {
+            SharedString::from(heal_streaming_markdown(tail))
+        }
+    });
+
+    view()
+        .gap_2()
+        .child(each(
+            segments,
+            |(i, seg): &(usize, MdSegment)| segment_key(*i, seg),
+            move |pair, _| {
+                let (i, seg) = pair.get_untracked();
+                match seg {
+                    MdSegment::Prose(md) => {
+                        let md = SharedString::from(md);
+                        single_text_view(move || Some(md.clone()), || false).into_element()
+                    }
+                    MdSegment::Code { lang, code, block } => {
+                        code_block(&test_key, i, lang, code, block, on_copy).into_element()
+                    }
+                }
+            },
         ))
         .child(when(
             move || !active_tail.with(|s| s.is_empty()),

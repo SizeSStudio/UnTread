@@ -339,7 +339,7 @@ pub fn resolve_mention(raw: &str, bases: &[PathBuf]) -> Option<PathBuf> {
 impl DesktopAppState {
     /// Local directories the active context is bound to: the active project's (or the active thread's
     /// project's) dirs and the thread's workdir, those that exist on this machine.
-    fn artifact_bases(&self) -> Vec<PathBuf> {
+    pub(crate) fn artifact_bases(&self) -> Vec<PathBuf> {
         let mut out: Vec<PathBuf> = Vec::new();
         let project = self.active_project().or_else(|| {
             self.active_thread()

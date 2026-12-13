@@ -1025,6 +1025,193 @@ async fn thread_send_shows_the_owner_message_live_and_after_reload() {
     }
 }
 
+/// Wave 5 (PR 22) against the real hub: `Query::SkillsList` sees the project's skills ahead of the
+/// user's, `ThreadCreate { branch, worktree: true }` keeps both on the thread, and `ThreadHandoff`
+/// opens a sibling thread (same directory and branch) whose first entry is the handoff note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn skills_list_branch_worktree_thread_and_handoff_roundtrip_on_real_hub() {
+    use ut_client::write_queue::WriteOutcome;
+    use ut_protocol::api::WriteResult;
+    use ut_protocol::api::types::ClientOpId;
+    use ut_protocol::api::views::ItemKind;
+
+    async fn created_lane(d: &mut Desktop, op: &ClientOpId, what: &str) -> LaneId {
+        let mut lane = None;
+        d.pump_until(Duration::from_secs(20), what, |d| {
+            for outcome in d.session.take_write_outcomes() {
+                match outcome {
+                    WriteOutcome::Committed { op_id, ack, .. }
+                    | WriteOutcome::AckedPendingStream { op_id, ack, .. }
+                        if &op_id == op =>
+                    {
+                        let WriteResult::ThreadCreated { lane: l } = ack.result else {
+                            panic!("{what}: unexpected result {:?}", ack.result);
+                        };
+                        lane = Some(l);
+                    }
+                    WriteOutcome::Failed { op_id, error, .. } if &op_id == op => {
+                        panic!("{what} failed: {error:?}")
+                    }
+                    _ => {}
+                }
+            }
+            lane.is_some()
+        })
+        .await;
+        lane.expect("created lane")
+    }
+
+    fn write_skill(dir: &Path, name: &str, description: &str) {
+        let d = dir.join(name);
+        std::fs::create_dir_all(&d).expect("skill dir");
+        std::fs::write(
+            d.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n\n# {name}\n"),
+        )
+        .expect("SKILL.md");
+    }
+
+    let stack = boot(&Timing {
+        heartbeat_ms: 1_000,
+        lease_ms: 30_000,
+        takeover_ms: 45_000,
+    })
+    .await;
+    let res = tokio::time::timeout(Duration::from_secs(180), async {
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+        let mut d = pair_desktop(&stack, &key_store).await;
+
+        // The hub's `$HOME` is the stack's temp dir: one user skill there, one in the project.
+        write_skill(
+            &stack.dir.path().join(".claude/skills"),
+            "e2e-weekly",
+            "汇总本周进展",
+        );
+        let proj_dir = stack.dir.path().join("wave5-project");
+        write_skill(
+            &proj_dir.join(".agents/skills"),
+            "e2e-audit",
+            "核对排班口径",
+        );
+        let add_op = d
+            .session
+            .send_command(ApiCommand::ProjectAdd {
+                path: proj_dir.to_string_lossy().into_owned(),
+                node: None,
+            })
+            .expect("project add");
+        d.wait_write(&add_op, "ProjectAdd").await;
+        let mut project_id = None;
+        d.pump_until(Duration::from_secs(20), "project view", |d| {
+            project_id = d
+                .session
+                .store
+                .projects
+                .values()
+                .find(|p| p.name == "wave5-project")
+                .map(|p| p.id.clone());
+            project_id.is_some()
+        })
+        .await;
+        let project_id = project_id.expect("project id");
+
+        // 1. `Query::SkillsList`: project skills first, then the user's.
+        let QueryResult::SkillsList(reply) = d
+            .query_result(
+                Query::SkillsList {
+                    project: Some(project_id.clone()),
+                },
+                "skills list",
+            )
+            .await
+        else {
+            panic!("wrong skills result");
+        };
+        let pos = |name: &str| reply.skills.iter().position(|s| s.name == name);
+        let audit = pos("e2e-audit").expect("project skill listed");
+        let weekly = pos("e2e-weekly").expect("user skill listed");
+        assert!(
+            audit < weekly,
+            "project skills come first: {:?}",
+            reply.skills
+        );
+        assert_eq!(reply.skills[audit].scope, "project");
+        assert_eq!(reply.skills[weekly].scope, "global");
+        assert_eq!(reply.skills[weekly].source.as_deref(), Some("claude"));
+        assert_eq!(reply.skills[weekly].description, "汇总本周进展");
+
+        // 2. `ThreadCreate { branch, worktree: true }` keeps both on the thread.
+        let op = d
+            .session
+            .send_command(ApiCommand::ThreadCreate {
+                project: Some(project_id.clone()),
+                title: Some("Wave 5 隔离线程".into()),
+                role: None,
+                agent: None,
+                workdir: None,
+                branch: Some("feat/wave5".into()),
+                worktree: true,
+            })
+            .expect("thread create");
+        let lane = created_lane(&mut d, &op, "ThreadCreate").await;
+        d.session
+            .query(Query::ThreadGet { lane: lane.clone() })
+            .expect("thread get");
+        d.pump_until(Duration::from_secs(20), "created thread view", |d| {
+            d.session.store.threads.contains_key(&lane)
+        })
+        .await;
+        let wd = d.session.store.threads[&lane]
+            .workdir
+            .clone()
+            .expect("workdir");
+        assert_eq!(
+            (wd.path.as_str(), wd.branch.as_deref(), wd.worktree),
+            (proj_dir.to_str().unwrap(), Some("feat/wave5"), true)
+        );
+
+        // 3. `ThreadHandoff`: a sibling thread in the same place, opening with the handoff note.
+        let op = d
+            .session
+            .send_command(ApiCommand::ThreadHandoff {
+                lane: lane.clone(),
+                title: None,
+            })
+            .expect("handoff");
+        let new_lane = created_lane(&mut d, &op, "ThreadHandoff").await;
+        assert_ne!(new_lane, lane);
+        d.session
+            .query(Query::ThreadGet {
+                lane: new_lane.clone(),
+            })
+            .expect("thread get");
+        d.session
+            .load_thread(new_lane.clone())
+            .expect("load thread");
+        d.pump_until(Duration::from_secs(20), "handoff note", |d| {
+            d.session.store.items_for_lane(&new_lane).iter().any(|i| {
+                i.kind == ItemKind::Assistant
+                    && i.text
+                        .as_deref()
+                        .is_some_and(|t| t.contains("交接自「Wave 5 隔离线程」"))
+            }) && d.session.store.threads.contains_key(&new_lane)
+        })
+        .await;
+        let sibling = &d.session.store.threads[&new_lane];
+        assert_eq!(sibling.title.as_deref(), Some("Wave 5 隔离线程 · 交接"));
+        assert_eq!(sibling.project_id.as_ref(), Some(&project_id));
+        let wd = sibling.workdir.clone().expect("workdir carried");
+        assert_eq!(
+            (wd.branch.as_deref(), wd.worktree),
+            (Some("feat/wave5"), true)
+        );
+    })
+    .await;
+    if let Err(error) = res {
+        panic!("wave 5 wire test timed out: {error}\n{}", stack.dump());
+    }
+}
+
 /// EGM P0-2 / P0-3 against the real hub: the id `Query::ProjectEvents` returns for an unassigned
 /// ledger event (`event:<id>`) is exactly what `Command::MiscEventAssign` accepts, and the event then
 /// sits on the project's timeline; `Query::Diff` answers instead of failing `Unavailable`.

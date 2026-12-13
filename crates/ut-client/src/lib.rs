@@ -10,6 +10,7 @@ pub mod fake_hub;
 mod fake_hub_folio;
 #[cfg(target_os = "windows")]
 mod ffi;
+pub mod git_local;
 pub mod hub_link;
 pub mod keystore;
 pub mod markdown_stream;

@@ -24,8 +24,9 @@ use crate::ui::{
         icon_label_button, menu_select, pill_badge, quiet_button, status_dot,
     },
     icons::{Icon, icon},
-    markdown::streaming_markdown_view,
+    markdown::markdown_with_code_copy,
 };
+use crate::views::assist::{assist_buttons, assist_popovers, context_button, mention_chips};
 use crate::views::waiting::thread_inline_waiting_strip;
 
 /// Tool titles and summaries carry raw agent paths (`../../../../src/x.rs`, `/Users/<me>/…`): show
@@ -64,6 +65,38 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
     let row_test_id = format!("tool-row-{}", item_id.0);
     let is_expanded =
         computed(move || store.read(|app| app.expanded_tools.contains(&id_for_check)));
+    let open_file_test_id = format!("tool-open-file-{}", item_id.0);
+    let file_chip_prefix = format!("tool-file-{}", item_id.0);
+    // Paths the tool touched that exist here, each opening in `活页 · 产物与文件`.
+    let local_files = computed(move || {
+        let raws: Vec<String> = item.with(|i| {
+            i.tool
+                .as_ref()
+                .map(|t| {
+                    let mut v: Vec<String> = t.locations.iter().map(|l| l.path.clone()).collect();
+                    if let Some(d) = &t.diff {
+                        v.extend(d.files.iter().map(|f| f.path.clone()));
+                    }
+                    v
+                })
+                .unwrap_or_default()
+        });
+        store.read(|app| {
+            let joined = raws.join(" ");
+            let mut found = app.local_file_mentions(&joined, 8);
+            // Bare names without an artifact extension still count when they resolve.
+            for raw in &raws {
+                if found.iter().all(|(r, _)| r != raw)
+                    && let Some(abs) = app.resolve_local_file(raw)
+                {
+                    found.push((raw.clone(), abs));
+                }
+            }
+            found.truncate(8);
+            found
+        })
+    });
+    let first_local = computed(move || local_files.with(|f| f.first().map(|(_, abs)| abs.clone())));
 
     let stat_text = move || {
         item.with(|i| {
@@ -110,6 +143,22 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
                     .text_color(ui::muted_fg),
                 )
                 .child(text(stat_text).text_xs().text_color(ui::muted_fg))
+                .child(when(
+                    move || first_local.with(Option::is_some),
+                    move || {
+                        quiet_button(
+                            &open_file_test_id,
+                            "打开文件",
+                            || false,
+                            || false,
+                            move || {
+                                if let Some(p) = first_local.get_untracked() {
+                                    store.open_file_in_inspector(p);
+                                }
+                            },
+                        )
+                    },
+                ))
                 .child(quiet_button(
                     &toggle_test_id,
                     move || {
@@ -136,6 +185,7 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
                 let has_diff =
                     item.with_untracked(|i| i.tool.as_ref().is_some_and(|t| t.diff.is_some()));
                 let diff_btn_id = diff_test_id.clone();
+                let chip_prefix = file_chip_prefix.clone();
 
                 view()
                     .p_3()
@@ -184,6 +234,25 @@ fn tool_call_section(store: AppStore, item: ReadSignal<TimelineItem>) -> impl In
                         .text_xs()
                         .text_color(ui::fg),
                     )
+                    .child(when(
+                        move || local_files.with(|f| !f.is_empty()),
+                        move || {
+                            let prefix = chip_prefix.clone();
+                            view().flex_row().flex_wrap().gap_1p5().child(each(
+                                local_files,
+                                |(raw, _): &(String, String)| raw.clone(),
+                                move |pair, idx| {
+                                    let (raw, abs) = pair.get_untracked();
+                                    chip_button(
+                                        &format!("{prefix}-{}", idx.get_untracked()),
+                                        tidy_paths(&raw),
+                                        || false,
+                                        move || store.open_file_in_inspector(abs.clone()),
+                                    )
+                                },
+                            ))
+                        },
+                    ))
                     .child(when(
                         move || has_diff,
                         move || {
@@ -411,6 +480,15 @@ pub(crate) fn timeline_item_card(
             .into_element();
     }
 
+    let item_key = item.get_untracked().id.0.clone();
+    let copy_id = format!("msg-copy-{item_key}");
+    let file_prefix = format!("msg-file-{item_key}");
+    let has_text = move || item.with(|i| i.text.as_ref().is_some_and(|t| !t.is_empty()));
+    // Files the message names that exist here: one click opens them in the `活页`.
+    let named_files = computed(move || {
+        let body = item.with(|i| i.text.clone().unwrap_or_default());
+        store.read(|app| app.local_file_mentions(&body, 6))
+    });
     view()
         .py_2()
         .gap_2()
@@ -432,16 +510,51 @@ pub(crate) fn timeline_item_card(
                         .gap_1()
                         .child(status_dot(ui::status_online_color))
                         .child(text("输出中").text_xs().text_color(ui::status_online_color))
-                })),
+                }))
+                .child(view().flex_1())
+                .child(when(
+                    move || has_text() && kind == ItemKind::Assistant,
+                    move || {
+                        quiet_button(
+                            &copy_id,
+                            "复制",
+                            || false,
+                            || false,
+                            move || {
+                                let body =
+                                    item.with_untracked(|i| i.text.clone().unwrap_or_default());
+                                store.copy_text(body, "消息");
+                            },
+                        )
+                    },
+                )),
         )
         .child(when(has_tool, move || tool_call_section(store, item)))
+        .child(when(has_text, move || {
+            markdown_with_code_copy(
+                item_key.clone(),
+                move || item.with(|i| i.text.clone().unwrap_or_default()),
+                is_streaming,
+                move |code: String| store.copy_text(code, "代码"),
+            )
+        }))
         .child(when(
-            move || item.with(|i| i.text.as_ref().is_some_and(|t| !t.is_empty())),
+            move || named_files.with(|f| !f.is_empty()),
             move || {
-                streaming_markdown_view(
-                    move || item.with(|i| i.text.clone().unwrap_or_default()),
-                    is_streaming,
-                )
+                let prefix = file_prefix.clone();
+                view().flex_row().flex_wrap().gap_1p5().child(each(
+                    named_files,
+                    |(raw, _): &(String, String)| raw.clone(),
+                    move |pair, idx| {
+                        let (raw, abs) = pair.get_untracked();
+                        chip_button(
+                            &format!("{prefix}-{}", idx.get_untracked()),
+                            tidy_paths(&raw),
+                            || false,
+                            move || store.open_file_in_inspector(abs.clone()),
+                        )
+                    },
+                ))
             },
         ))
         .child(when(
@@ -718,6 +831,8 @@ fn composer_left_bar(store: AppStore) -> impl IntoElement {
             unpaired,
             move || store.pick_attachments(),
         ))
+        .child(assist_buttons(store))
+        .child(context_button(store))
         .child(menu_select(
             "composer-agent-select",
             "本线程的模型",
@@ -873,7 +988,7 @@ fn composer_right_bar(store: AppStore, is_running: Memo<bool>) -> impl IntoEleme
             "Enter 发送 · Shift+Enter 换行",
             ButtonTone::Primary,
             || false,
-            move || !store.read(|app| app.can_send_active_lane() && app.composer.can_submit()),
+            move || !store.read(|app| app.can_send_active_lane() && app.composer_can_submit()),
             move || store.submit_composer(),
         ))
 }
@@ -947,14 +1062,7 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
     });
 
     let callbacks = ComposerCallbacks {
-        on_change: move |text: &str| {
-            let owned = text.to_owned();
-            store.mutate(|app| {
-                if !app.is_unpaired() {
-                    app.composer.set_draft(owned);
-                }
-            });
-        },
+        on_change: move |text: &str| store.set_composer_draft(text.to_owned()),
         on_composition: move |composing: bool, text: &str| {
             let owned = text.to_owned();
             store.mutate(|app| {
@@ -963,7 +1071,7 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                 }
             });
         },
-        on_submit: move || store.submit_composer(),
+        on_submit: move || store.submit_or_confirm(),
         on_paste_file: move |name: String, mime: String, size_bytes: u64, bytes: Vec<u8>| {
             store.mutate(|app| {
                 if !app.is_unpaired() {
@@ -1132,6 +1240,8 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
             },
         ))
         .child(chat_composer(
+            assist_popovers(store),
+            mention_chips(store),
             move || store.read(|app| app.composer.draft.clone()),
             move || store.read(|app| app.composer.composing),
             move || store.read(|app| app.is_unpaired()),

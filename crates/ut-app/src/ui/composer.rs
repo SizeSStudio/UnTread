@@ -170,9 +170,12 @@ where
     }
 }
 
-/// Thread composer: attachment chips, the auto-growing field, and the caller's bottom bar.
+/// Thread composer: attachment chips (plus the caller's `extra_chips`, e.g. `@` mentions), the
+/// auto-growing field, and the caller's bottom bar; `above` (popovers) sits right over the capsule.
 #[allow(clippy::too_many_arguments)]
 pub fn chat_composer<FChange, FCompose, FSubmit, FPaste, FRemove>(
+    above: impl IntoElement,
+    extra_chips: impl IntoElement,
     draft: impl Fn() -> String + Copy + 'static,
     composing: impl Fn() -> bool + Copy + 'static,
     input_disabled: impl Fn() -> bool + Copy + 'static,
@@ -193,6 +196,7 @@ where
     let attachments_memo = computed(attachments);
 
     let chips = view()
+        .child(extra_chips)
         .child(when(
             move || attachments_memo.with(|list| !list.is_empty()),
             move || {
@@ -214,6 +218,7 @@ where
                             .bg(move || theme().muted)
                             .child(
                                 text(move || att.with(AttachmentMeta::chip_label))
+                                    .test_id(&format!("composer-attachment-chip-{id}"))
                                     .text_xs()
                                     .text_color(move || theme().foreground),
                             )
@@ -262,6 +267,8 @@ where
         .px_5()
         .pt_2()
         .pb_4()
+        .gap_1p5()
+        .child(above)
         .child(glass_capsule(
             "composer-capsule",
             chips,

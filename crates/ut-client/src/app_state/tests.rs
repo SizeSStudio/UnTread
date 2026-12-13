@@ -3590,3 +3590,250 @@
         assert_eq!(app.inspector_custom_width, None);
         assert!(app.inspector_preset_selected(InspectorWidthPreset::TwoThirds));
     }
+
+    // ---------------------------------------------------------------- Wave 5 composer assists
+
+    fn last_user_text(app: &DesktopAppState, lane: &LaneId) -> Option<String> {
+        app.session
+            .store
+            .items_for_lane(lane)
+            .iter()
+            .rev()
+            .find(|i| i.kind == ut_protocol::api::views::ItemKind::User)
+            .and_then(|i| i.text.clone())
+    }
+
+    #[test]
+    fn slash_popover_inserts_skills_and_runs_session_controls_but_never_mid_ime() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.open_project(ProjectId::from("proj-harbor-roster"), ProjectMode::Thread);
+        app.select_thread(LaneId::from("th_harbor_sched"));
+        assert!(app.active_skills().is_some(), "skills load on project switch");
+
+        app.set_composer_draft("/".to_owned());
+        assert!(app.slash_popover_open());
+        let names: Vec<String> = app
+            .slash_popover_candidates()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        // Built-ins, the agent's own commands (its `compact` folded into the built-in), skills.
+        assert_eq!(
+            names,
+            [
+                "compact",
+                "handoff",
+                "new",
+                "stop",
+                "review",
+                "init",
+                "roster-audit",
+                "release-notes",
+                "weekly-report"
+            ]
+        );
+
+        // Mid-IME the keys stand down.
+        app.composer.set_composition(true, "zhou");
+        assert!(!app.move_slash_selection(1));
+        assert!(!app.confirm_slash_selection());
+        assert_eq!(app.slash_selected_index(), 0);
+        app.composer.set_composition(false, "");
+
+        app.set_composer_draft("/week".to_owned());
+        assert!(app.confirm_slash_selection());
+        assert_eq!(app.composer.draft, "/weekly-report ");
+        assert!(!app.slash_popover_open());
+
+        // `/compact` clears the draft and compacts (168k → a tenth).
+        app.set_composer_draft("/compact".to_owned());
+        assert!(app.confirm_slash_selection());
+        assert_eq!(app.composer.draft, "");
+        assert!(!app.assist.compacting);
+        assert_eq!(app.active_thread().and_then(|t| t.context_used), Some(16_800));
+        assert_eq!(app.toast.as_ref().map(|t| t.text.as_str()), Some("已压缩上下文"));
+
+        // `/handoff` opens the sibling thread with its handoff note.
+        let before = app.active_lane.clone();
+        app.set_composer_draft("/handoff".to_owned());
+        assert!(app.confirm_slash_selection());
+        assert_ne!(app.active_lane, before);
+        assert_eq!(
+            app.active_thread().and_then(|t| t.title.as_deref()),
+            Some("修复夜班跨日排班冲突 · 交接")
+        );
+        assert_eq!(
+            app.toast.as_ref().map(|t| t.text.as_str()),
+            Some("已交接到干净新线程")
+        );
+
+        // Esc closes it for this draft only; the button opens the full list over any text.
+        app.set_composer_draft("/re".to_owned());
+        assert!(app.dismiss_assist_popovers());
+        assert!(!app.slash_popover_open());
+        app.set_composer_draft("/rev".to_owned());
+        assert!(app.slash_popover_open());
+        app.set_composer_draft("请看看".to_owned());
+        app.toggle_slash_popover();
+        assert_eq!(app.slash_popover_query().as_deref(), Some(""));
+        let weekly = app
+            .slash_popover_candidates()
+            .into_iter()
+            .find(|c| c.name == "weekly-report")
+            .unwrap();
+        app.apply_slash_candidate(&weekly);
+        assert_eq!(app.composer.draft, "/weekly-report 请看看");
+    }
+
+    #[test]
+    fn mentions_scan_the_workspace_search_kb_and_go_out_as_reference_lines() {
+        let dir = TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("src/sched")).unwrap();
+        std::fs::create_dir_all(dir.path().join("node_modules/x")).unwrap();
+        std::fs::write(dir.path().join("src/sched/overnight.rs"), "fn x() {}").unwrap();
+        std::fs::write(dir.path().join("node_modules/x/over.js"), "x").unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+
+        let mut app = DesktopAppState::new_connected_demo();
+        let pid = app.add_project_directory(root.clone()).expect("project");
+        app.open_project(pid, ProjectMode::Dossier);
+        let lane = app
+            .create_thread_in_active_project(Some("引用测试".to_owned()))
+            .expect("thread");
+
+        // An address is not a mention.
+        app.set_composer_draft("mail ut@localhost".to_owned());
+        assert!(!app.mention_popover_open());
+
+        app.set_composer_draft("看看 @over".to_owned());
+        assert!(app.mention_popover_open());
+        let files = app.mention_popover_candidates();
+        assert_eq!(files.len(), 1, "node_modules is skipped: {files:?}");
+        assert_eq!(files[0].title, "overnight.rs");
+        app.composer.set_composition(true, "x");
+        assert!(!app.confirm_mention_selection());
+        app.composer.set_composition(false, "");
+        assert!(app.confirm_mention_selection());
+        assert_eq!(app.composer.draft, "看看 ");
+        assert_eq!(app.assist.mentions[0].chip_label(), "@src/sched/overnight.rs");
+
+        // Two chars search the knowledge base too.
+        app.set_composer_draft("看看 @排班".to_owned());
+        let kb = app
+            .mention_popover_candidates()
+            .into_iter()
+            .find(|c| c.section == composer_assist::MentionSection::Kb)
+            .expect("a KB hit");
+        app.apply_mention_candidate(kb.mention.clone());
+        assert_eq!(app.assist.mentions.len(), 2);
+        // Chips survive a lane switch.
+        app.open_main_chat();
+        assert!(app.assist.mentions.is_empty());
+        app.select_thread(lane.clone());
+        assert_eq!(app.assist.mentions.len(), 2);
+
+        assert!(app.submit_composer());
+        let sent = last_user_text(&app, &lane).expect("sent");
+        assert!(sent.starts_with("@src/sched/overnight.rs\n[参考 KB: "), "{sent}");
+        assert!(sent.ends_with("\n\n看看"), "{sent}");
+        assert!(app.assist.mentions.is_empty());
+
+        // Chips only (no text) still send.
+        app.mention_file(&format!("{root}/src/sched/overnight.rs"));
+        assert!(app.composer_can_submit());
+        assert!(app.submit_composer());
+        assert_eq!(
+            last_user_text(&app, &lane).as_deref(),
+            Some("@src/sched/overnight.rs")
+        );
+    }
+
+    #[test]
+    fn a_failed_send_puts_the_mention_chips_back() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.open_main_chat();
+        app.active_lane = LaneId::from("th_missing");
+        app.set_composer_draft("看这份".to_owned());
+        app.assist.mentions.push(composer_assist::ComposerMention::Kb {
+            artifact_id: "kb_demo".to_owned(),
+            title: "排班规则".to_owned(),
+        });
+        assert!(!app.submit_composer());
+        assert_eq!(app.composer.draft, "看这份");
+        assert_eq!(app.assist.mentions.len(), 1);
+    }
+
+    #[test]
+    fn dossier_spawn_carries_branch_and_worktree_into_thread_create() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.open_project(ProjectId::from("proj-harbor-roster"), ProjectMode::Dossier);
+        // The demo directory is on another machine: no branches, only `当前分支`.
+        assert_eq!(app.dossier_branches(), (None, Vec::new()));
+        app.toggle_dossier_worktree();
+        app.set_dossier_branch(Some("feat/isolated".to_owned()));
+        let (branch, worktree) = app.take_dossier_thread_options();
+        assert!(!app.assist.dossier_worktree, "reset once used");
+        let lane = app
+            .create_thread_in_active_project_with(Some("隔离".to_owned()), branch, worktree)
+            .expect("created");
+        let w = app.session.store.threads[&lane].workdir.clone().unwrap();
+        assert_eq!((w.branch.as_deref(), w.worktree), (Some("feat/isolated"), true));
+        assert_eq!(
+            app.active_thread_workdir_pill().as_deref(),
+            Some("⎇ feat/isolated · worktree")
+        );
+    }
+
+    #[test]
+    fn skills_cache_per_project_fall_back_locally_and_insert_from_settings() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.open_main_chat();
+        assert!(app.assist.skills.contains_key(&None));
+        app.open_project(ProjectId::from("proj-ops-handbook"), ProjectMode::Dossier);
+        assert!(
+            app.assist
+                .skills
+                .contains_key(&Some(ProjectId::from("proj-ops-handbook")))
+        );
+        app.open_seat_modal(SeatModalTab::Skills);
+        app.set_skills_filter("周报".to_owned());
+        let found: Vec<String> = app.filtered_skills().into_iter().map(|s| s.name).collect();
+        assert_eq!(found, ["weekly-report"]);
+        app.use_skill("weekly-report");
+        assert!(!app.seat_modal_open);
+        assert_eq!(app.assist.dossier_draft, "/weekly-report ");
+        assert!(!app.slash_popover_open(), "inserted, not reopened");
+
+        // A hub that cannot answer: the list comes from this machine and says so.
+        app.apply_skills_error(None, "unsupported");
+        assert!(app.assist.skills_error.as_deref().unwrap().contains("本机"));
+    }
+
+    #[test]
+    fn context_meter_and_openers_report_without_spawning() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.open_main_chat();
+        assert_eq!(app.active_context_meter().button_label(), "上下文");
+        app.select_thread(LaneId::from("th_harbor_sched"));
+        let m = app.active_context_meter();
+        assert_eq!((m.button_label(), m.detail()), ("ctx 84%".to_owned(), "168k / 200k".to_owned()));
+        assert_eq!(m.tone, composer_assist::ContextTone::Warn);
+        // The demo workdir lives elsewhere: no local directory menu.
+        assert_eq!(app.active_thread_local_workdir(), None);
+
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().to_string_lossy().into_owned();
+        assert!(app.open_directory_in_terminal(&p, false));
+        assert!(!app.open_directory_in_terminal(&format!("{p}/missing"), false));
+        std::fs::write(dir.path().join("notes.md"), "# x").unwrap();
+        assert!(app.open_file_in_inspector(&format!("{p}/notes.md")));
+        assert!(matches!(
+            app.inspector,
+            Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Files))
+        ));
+        assert!(!app.open_file_in_inspector("no/such/file.md"));
+        assert_eq!(
+            app.local_file_mentions(&format!("见 {p}/notes.md 和 /nope/x.md"), 5),
+            [(format!("{p}/notes.md"), format!("{p}/notes.md"))]
+        );
+    }

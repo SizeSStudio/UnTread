@@ -35,6 +35,7 @@ use crate::ui::{
     icons::{Icon, icon},
     markdown::streaming_markdown_view,
 };
+use crate::views::assist::{assist_buttons, assist_popovers, mention_chips};
 use crate::views::thread::{inspector_toggle_button, thread_workspace_view};
 
 /// Group picker values: an existing group, none, or "make a new one".
@@ -1180,19 +1181,14 @@ fn timeline_section(store: AppStore) -> impl IntoElement {
 
 // ---------------------------------------------------------------- Floating composer
 
+/// Branch picker value meaning "the directory's current branch".
+const BRANCH_CURRENT: &str = "__current__";
+
 fn dossier_composer(store: AppStore) -> impl IntoElement {
-    let draft = signal(String::new());
     let mode = computed(move || store.read(|app| app.dossier_composer_mode));
     let input_ref = element_ref();
-    let submit = move || {
-        let text = draft.get_untracked();
-        if text.trim().is_empty() {
-            return;
-        }
-        draft.set(String::new());
-        store.submit_dossier_composer(text);
-    };
-    // `+ 新线程` and the sidebar `+` ask for the focus; take it once this renders.
+    let submit = move || store.submit_dossier_composer();
+    // `+ 新线程`, the sidebar `+` and the popovers ask for the focus; take it once this renders.
     effect(move || {
         if store.dossier_focus_request.get() {
             store.dossier_focus_request.set(false);
@@ -1209,17 +1205,19 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
             }
             .to_owned()
         },
-        move || draft.get(),
+        move || store.read(|app| app.assist.dossier_draft.clone()),
         move || store.read(|app| app.is_unpaired()),
         input_ref,
-        move |v: &str| draft.set(v.to_owned()),
-        |_: bool, _: &str| {},
+        move |v: &str| store.set_dossier_draft(v.to_owned()),
+        move |composing: bool, _: &str| store.set_dossier_composition(composing),
         submit,
         |_: &PasteEvent| {},
     );
 
+    let spawn_mode = move || mode.get() == DossierComposerMode::SpawnThread;
     let left = view()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap_1()
         .child(filter_pill(
@@ -1270,7 +1268,71 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
                         )
                     }))
             },
-        ));
+        ))
+        // Where the spawned thread works: its own worktree, and which branch.
+        .child(when(spawn_mode, move || {
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .pl_1p5()
+                .ml_0p5()
+                .border_l_1()
+                .border_color(ui::border_color)
+                .child(filter_pill(
+                    "dossier-worktree-toggle",
+                    "独立 worktree",
+                    move || store.read(|app| app.assist.dossier_worktree),
+                    move || store.toggle_dossier_worktree(),
+                ))
+                .child(menu_select(
+                    "dossier-branch-select",
+                    "新线程的分支",
+                    move || {
+                        store.read(|app| {
+                            SharedString::from(match &app.assist.dossier_branch {
+                                Some(b) => format!("⎇ {b}"),
+                                None => "当前分支".to_owned(),
+                            })
+                        })
+                    },
+                    128.0,
+                    move || {
+                        store.read(|app| {
+                            let (current, branches) = app.dossier_branches();
+                            let mut out = vec![MenuOption::new(
+                                BRANCH_CURRENT,
+                                match current {
+                                    Some(c) => format!("当前分支（{c}）"),
+                                    None => "当前分支".to_owned(),
+                                },
+                            )];
+                            out.extend(
+                                branches
+                                    .into_iter()
+                                    .map(|b| MenuOption::new(b.clone(), b).group("本地分支")),
+                            );
+                            out
+                        })
+                    },
+                    move || {
+                        store.read(|app| {
+                            Some(
+                                app.assist
+                                    .dossier_branch
+                                    .clone()
+                                    .unwrap_or_else(|| BRANCH_CURRENT.to_owned()),
+                            )
+                        })
+                    },
+                    move || store.read(|app| app.is_unpaired()),
+                    move |v: &str| {
+                        store.set_dossier_branch((v != BRANCH_CURRENT).then(|| v.to_owned()));
+                    },
+                ))
+        }))
+        .child(view().w(px(1.0)).h(px(14.0)).mx_0p5().bg(ui::border_color))
+        .child(assist_buttons(store));
 
     let right = icon_label_button(
         "dossier-composer-send",
@@ -1284,7 +1346,13 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
         "Enter 发出 · Shift+Enter 换行",
         ButtonTone::Primary,
         || false,
-        move || store.read(|app| app.is_unpaired()) || draft.with(|s| s.trim().is_empty()),
+        move || {
+            store.read(|app| {
+                app.is_unpaired()
+                    || (app.assist.dossier_draft.trim().is_empty()
+                        && app.assist.dossier_mentions.is_empty())
+            })
+        },
         submit,
     );
 
@@ -1292,10 +1360,12 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
         .px_6()
         .pb_4()
         .pt_2()
+        .gap_1p5()
         .items_center()
+        .child(assist_popovers(store))
         .child(glass_capsule(
             "dossier-composer",
-            view(),
+            mention_chips(store),
             field,
             left,
             right,
@@ -1334,23 +1404,8 @@ fn project_dossier_view(store: AppStore) -> impl IntoElement {
 /// branch chip, then `停止` while a turn runs and the `活页` toggle. Agent, progress, Diff and send
 /// sit in the composer bar; the thread list is the sidebar.
 fn thread_workbench_view(store: AppStore) -> impl IntoElement {
-    let branch = computed(move || {
-        store.read(|app| {
-            app.active_thread()
-                .and_then(|t| t.workdir.as_ref())
-                .and_then(|w| {
-                    let br = w.branch.as_deref()?.trim();
-                    if br.is_empty() {
-                        return None;
-                    }
-                    Some(if w.worktree {
-                        format!("{br} · worktree")
-                    } else {
-                        br.to_owned()
-                    })
-                })
-        })
-    });
+    let branch = computed(move || store.read(DesktopAppState::active_thread_workdir_pill));
+    let local_workdir = computed(move || store.read(DesktopAppState::active_thread_local_workdir));
     let is_running = computed(move || {
         store.read(|app| {
             app.active_thread()
@@ -1433,6 +1488,37 @@ fn thread_workbench_view(store: AppStore) -> impl IntoElement {
                     || false,
                     move || store.read(|app| app.is_unpaired()),
                     move || store.stop_active_run(),
+                )
+            },
+        ))
+        .child(when(
+            move || local_workdir.with(Option::is_some),
+            move || {
+                menu_select(
+                    "thread-workdir-menu",
+                    "工作目录",
+                    "目录",
+                    68.0,
+                    || {
+                        vec![
+                            MenuOption::new("finder", "在 Finder 打开"),
+                            MenuOption::new("terminal", "在终端打开"),
+                            MenuOption::new("copy", "复制路径"),
+                        ]
+                    },
+                    || None,
+                    || false,
+                    move |v: &str| {
+                        let Some(path) = local_workdir.get_untracked() else {
+                            return;
+                        };
+                        match v {
+                            "finder" => store.open_workdir_in_finder(path),
+                            "terminal" => store.open_workdir_in_terminal(path),
+                            "copy" => store.copy_text(path, "路径"),
+                            _ => {}
+                        }
+                    },
                 )
             },
         ))

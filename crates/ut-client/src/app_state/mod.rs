@@ -19,8 +19,8 @@ use ut_protocol::api::views::{
     ApprovalKind, ApprovalStatus, ApprovalView, BriefingView, ChannelKind, ComponentState,
     EntityView, Identity, KbHitView, KbOverviewView, KbSearchReply, OutboxStatus, OutboxView,
     PatrolStatus, ProjectEventCategory, ProjectEventView, ProjectView, ReviewStatus, ReviewVerdict,
-    SeatPhase, SeatView, SeatWait, SourceRead, SourceView, ThreadStatus, ThreadView, WaitingKind,
-    WaitingView,
+    SeatPhase, SeatView, SeatWait, SkillEntry, SourceRead, SourceView, ThreadStatus, ThreadView,
+    WaitingKind, WaitingView,
 };
 use ut_protocol::api::{Command, Decision, ErrorCode, HubFrame, WriteResult};
 use zeroize::{Zeroize, Zeroizing};
@@ -252,23 +252,26 @@ impl ProjectTimelineFilter {
     }
 }
 
-/// Tab of the centered `席位 · 配对 · 规则` modal (Direction A v8 `renderSeatModal`).
+/// Tab of the centered `席位 · 配对 · 规则 · 技能` modal (Direction A v8 `renderSeatModal`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SeatModalTab {
     #[default]
     Seat,
     Pairing,
     Rules,
+    /// Local skills and configured MCP servers (`Query::SkillsList`).
+    Skills,
 }
 
 impl SeatModalTab {
-    pub const ALL: [Self; 3] = [Self::Seat, Self::Pairing, Self::Rules];
+    pub const ALL: [Self; 4] = [Self::Seat, Self::Pairing, Self::Rules, Self::Skills];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Seat => "席位与探针",
             Self::Pairing => "配对与设备",
             Self::Rules => "长期规则",
+            Self::Skills => "技能与 MCP",
         }
     }
 
@@ -277,6 +280,7 @@ impl SeatModalTab {
             Self::Seat => "seat-modal-tab-seat",
             Self::Pairing => "seat-modal-tab-pairing",
             Self::Rules => "seat-modal-tab-rules",
+            Self::Skills => "seat-modal-tab-skills",
         }
     }
 }
@@ -632,6 +636,8 @@ enum PendingWriteAction {
     },
     StopRun,
     ResumeRun,
+    CompactThread,
+    HandoffThread,
     SaveOutboxEdit {
         outbox_id: OutboxId,
         base_version: u32,
@@ -879,6 +885,8 @@ pub struct DesktopAppState {
     pending_save_syncs: BTreeMap<OutboxId, PendingSaveSync>,
     pending_ai_revise_syncs: BTreeMap<OutboxId, PendingAiReviseSync>,
     active_uploads: Vec<PendingMessageUpload>,
+    /// `/` and `@` popovers, mention chips, skills, context meter, dossier branch / worktree.
+    pub assist: ComposerAssistState,
 }
 
 /// Live pairing over the network: invite exchange plus the hub's answer.
@@ -916,6 +924,9 @@ impl Drop for LiveRuntime {
 }
 
 mod approvals;
+mod assist;
+pub use assist::{AssistTarget, ComposerAssistState, GitBranches, workdir_pill_label};
+pub mod composer_assist;
 mod folio;
 pub use folio::{
     civil_from_days, event_category_slug, event_distinct_summary, event_follow_up_prompt,
