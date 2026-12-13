@@ -43,6 +43,7 @@ fn probe(agent: &str, ready: bool, headless: bool) -> AgentProbe {
             ..Default::default()
         },
         reason: (!ready).then(|| "fixture unavailable".into()),
+        models: Vec::new(),
     }
 }
 
@@ -62,10 +63,12 @@ fn agents() -> SlotAgents {
         primary: AgentSpec {
             agent: AgentId("agy".into()),
             model: None,
+            thinking: None,
         },
         fallback: AgentSpec {
             agent: AgentId("claude-agent-acp".into()),
             model: None,
+            thinking: None,
         },
     }
 }

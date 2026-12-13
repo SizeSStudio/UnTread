@@ -17,7 +17,7 @@ use crate::ui::{
         clickable_row, empty_state, eyebrow_text, filter_pill, focused_ime_input_field,
         icon_button, pill_badge, quiet_button, section_label, status_dot,
     },
-    dock::{PANEL_MAIN, PANEL_SIDEBAR, initial_workbench_layout, workspace_dock},
+    dock::pane_divider,
     icons::Icon,
     probe::{attach_probe_hooks, note_first_layout},
     tray::install_tray,
@@ -48,6 +48,7 @@ fn sanitize_cmdk_id(raw: &str) -> String {
 fn main_panel(store: AppStore) -> AnyElement {
     let route = computed(move || store.read(|app| app.route.clone()));
     let inspector_open = computed(move || store.read(|app| app.inspector.is_some()));
+    let drag_from = stored(0.0_f32);
 
     view()
         .test_id("main-stage")
@@ -55,6 +56,11 @@ fn main_panel(store: AppStore) -> AnyElement {
         .flex_row()
         .min_w(px(0.0))
         .bg(ui::surface_bg)
+        .on_layout(move |b: &Bounds<Points>| {
+            if store.stage_width.get_untracked() != b.size.width.0 {
+                store.stage_width.set(b.size.width.0);
+            }
+        })
         .child(
             view()
                 .flex_1()
@@ -85,11 +91,83 @@ fn main_panel(store: AppStore) -> AnyElement {
                     move || project_workbench_view(store),
                 )),
         )
+        // `活页` divider: drag left to widen (320 pt … 78% of the stage); `½` / `⅔` snap back.
+        .child(when(
+            move || inspector_open.get(),
+            move || {
+                pane_divider(
+                    "inspector-resize-divider",
+                    "拖动调整活页宽度",
+                    move || {
+                        drag_from.replace(store.inspector_width_px.get_untracked());
+                    },
+                    move |dx| store.set_inspector_custom_width(drag_from.get() - dx),
+                )
+            },
+        ))
         .child(when(
             move || inspector_open.get(),
             move || inspector_panel(store),
         ))
         .into_element()
+}
+
+/// Left column: the sidebar at its dragged width with a divider on its edge, or a thin rail with
+/// the button that opens it again (`⌘B`).
+fn sidebar_column(store: AppStore) -> impl IntoElement {
+    let collapsed = computed(move || store.read(|app| app.sidebar_collapsed));
+    let drag_from = stored(0.0_f32);
+    view()
+        .flex_row()
+        .h_full()
+        .flex_shrink_0()
+        .child(when(
+            move || !collapsed.get(),
+            move || {
+                view()
+                    .test_id("sidebar-pane")
+                    .h_full()
+                    .w(move || px(store.read(|app| app.sidebar_width)))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(sidebar_view(store))
+            },
+        ))
+        .child(when(
+            move || !collapsed.get(),
+            move || {
+                pane_divider(
+                    "sidebar-resize-divider",
+                    "拖动调整侧边栏宽度",
+                    move || {
+                        drag_from.replace(store.read_untracked(|app| app.sidebar_width));
+                    },
+                    move |dx| store.set_sidebar_width(drag_from.get() + dx),
+                )
+            },
+        ))
+        .child(when(
+            move || collapsed.get(),
+            move || {
+                view()
+                    .test_id("sidebar-rail")
+                    .h_full()
+                    .w(px(40.0))
+                    .items_center()
+                    .pt_3()
+                    .bg(ui::sidebar_bg)
+                    .border_r_1()
+                    .border_color(ui::border_color)
+                    .child(icon_button(
+                        "sidebar-expand-btn",
+                        Icon::Panel,
+                        "展开侧边栏（⌘B）",
+                        || false,
+                        || false,
+                        move || store.toggle_sidebar(),
+                    ))
+            },
+        ))
 }
 
 /// `§ heading · snippet`, leaving the heading segment out when a hit has none.
@@ -748,7 +826,6 @@ const EVENT_PUMP_PERIOD: std::time::Duration = std::time::Duration::from_millis(
 /// Root workbench view mounted inside the desktop window.
 pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
     let store = AppStore::startup(show_demo_controls);
-    let dock_layout = signal(initial_workbench_layout());
     // The event pump (#356): inbound frames and write receipts, plus drops and redials on a live link.
     // Each run only drains channels, so it never blocks the UI thread. nsh tasks are detached: this
     // runs until the workbench (its owner) goes away.
@@ -762,6 +839,15 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
             ..Default::default()
         },
         move |_| store.toggle_command_palette(),
+    );
+    // `⌘B` (`Ctrl+B`): fold / open the sidebar.
+    on_key_with(
+        "mod+b",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| store.toggle_sidebar(),
     );
     // `⌘\` (`Ctrl+\`): the right-hand `活页`, as in the v8 prototype.
     on_key_with(
@@ -822,14 +908,14 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
         .bg(ui::surface_bg)
         .text_color(ui::fg)
         .on_layout(|_: &Bounds<Points>| note_first_layout())
-        .child(workspace_dock(
-            dock_layout,
-            move |panel_id| match panel_id {
-                PANEL_SIDEBAR => sidebar_view(store),
-                PANEL_MAIN => main_panel(store),
-                _ => view().flex_1().into_element(),
-            },
-        ))
+        .child(
+            view()
+                .flex_1()
+                .flex_row()
+                .min_h(px(0.0))
+                .child(sidebar_column(store))
+                .child(main_panel(store)),
+        )
         .child(when(
             move || store.read(|app| app.seat_modal_open),
             move || seat_modal_overlay(store),

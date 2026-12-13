@@ -160,6 +160,39 @@ pub fn open_directory_in_file_manager(path: &Path) -> Result<(), BrowserOpenErro
     spawn_os_opener(&validated)
 }
 
+/// Selects `path` in the OS file manager (`open -R` on macOS; the parent folder elsewhere).
+pub fn reveal_in_file_manager(path: &Path) -> Result<(), BrowserOpenError> {
+    let display = path.display().to_string();
+    let target = validate_opener_target(&display)?;
+    if has_url_scheme(target) || is_rejected_unc_path(target) {
+        return Err(BrowserOpenError::UnsafeUrl(target.to_owned()));
+    }
+    if !path.is_absolute() {
+        return Err(BrowserOpenError::NotAbsolutePath(display));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| BrowserOpenError::SpawnFailed(e.to_string()))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        open_directory_in_file_manager(dir)
+    }
+}
+
 /// Opens a validated external URL (`https://`, `http://`, `mailto:`) in the OS default browser.
 pub fn open_in_os_browser(url: &str) -> Result<(), BrowserOpenError> {
     let target = validate_opener_target(url)?;

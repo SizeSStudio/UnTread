@@ -233,6 +233,40 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
             move || store.read(|app| app.is_unpaired()),
             move || store.start_thread_intent(None),
         ))
+        // `活页` on the dossier: the project's files and artifacts.
+        .child(icon_label_button(
+            "dossier-inspector-toggle",
+            Icon::Panel,
+            "活页",
+            "浏览项目文件与产物（⌘\\ 收起）",
+            ButtonTone::Quiet,
+            move || {
+                store.read(|app| {
+                    matches!(
+                        app.inspector,
+                        Some(ut_client::app_state::InspectorState::ThreadArtifact(
+                            ut_client::app_state::ThreadArtifactTab::Files
+                        ))
+                    )
+                })
+            },
+            || false,
+            move || {
+                let open = store.read_untracked(|app| {
+                    matches!(
+                        app.inspector,
+                        Some(ut_client::app_state::InspectorState::ThreadArtifact(
+                            ut_client::app_state::ThreadArtifactTab::Files
+                        ))
+                    )
+                });
+                if open {
+                    store.close_inspector();
+                } else {
+                    store.open_files_inspector();
+                }
+            },
+        ))
         .child(when(
             move || store.read(|app| app.inspector.is_some()),
             move || {

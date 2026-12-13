@@ -378,6 +378,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
             agent: AgentSpec {
                 agent: AgentId("agy".into()),
                 model: None,
+                thinking: None,
             },
             handoff: HandoffId("ho-1".into()),
         };
@@ -478,6 +479,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
                 agent: AgentSpec {
                     agent: AgentId("agy".into()),
                     model: None,
+                    thinking: None,
                 },
             },
         }))
@@ -499,6 +501,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
                     agent: AgentSpec {
                         agent: AgentId(unrestricted_agent.into()),
                         model: None,
+                        thinking: None,
                     },
                     prompt: "triage".into(),
                     data: vec![],
@@ -528,6 +531,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
                 agent: AgentSpec {
                     agent: AgentId("claude-agent-acp".into()),
                     model: None,
+                    thinking: None,
                 },
                 prompt: "triage".into(),
                 data: vec![BlobRef("blob:0000".into())],
@@ -549,6 +553,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
                 agent: AgentSpec {
                     agent: AgentId("claude-agent-acp".into()),
                     model: None,
+                    thinking: None,
                 },
                 prompt: "triage".into(),
                 data: vec![blob_ref],
@@ -581,6 +586,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
                 agent: AgentSpec {
                     agent: AgentId("agy".into()),
                     model: None,
+                    thinking: None,
                 },
                 mode: SessionMode::ReadOnly,
                 workdir: WorkdirSpec {
@@ -663,6 +669,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
                 agent: AgentSpec {
                     agent: AgentId("agy".into()),
                     model: None,
+                    thinking: None,
                 },
                 mode: SessionMode::Widest,
                 workdir: WorkdirSpec {
@@ -1047,6 +1054,7 @@ async fn daemon_heartbeat_lease_fence_reconnect_and_epoch_revocation() {
                         agent: AgentSpec {
                             agent: AgentId("agy".into()),
                             model: None,
+                            thinking: None,
                         },
                         handoff: HandoffId("ho-lease".into()),
                     }),
@@ -1067,6 +1075,7 @@ async fn daemon_heartbeat_lease_fence_reconnect_and_epoch_revocation() {
                         agent: AgentSpec {
                             agent: AgentId("agy".into()),
                             model: None,
+                            thinking: None,
                         },
                         mode: SessionMode::Widest,
                         workdir: WorkdirSpec {
@@ -1353,6 +1362,7 @@ async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
                 agent: AgentSpec {
                     agent: AgentId("agy".into()),
                     model: None,
+                    thinking: None,
                 },
                 handoff: HandoffId("ho-steer".into()),
             }),
@@ -1373,6 +1383,7 @@ async fn daemon_mid_turn_interject_overlapping_prompt_rejection_and_cancel() {
                 agent: AgentSpec {
                     agent: AgentId("agy".into()),
                     model: None,
+                    thinking: None,
                 },
                 mode: SessionMode::Widest,
                 workdir: WorkdirSpec {
@@ -1945,6 +1956,7 @@ fn seat_grant_agy(epoch: u64) -> SeatGrant {
         agent: AgentSpec {
             agent: AgentId("agy".into()),
             model: None,
+            thinking: None,
         },
         handoff: HandoffId(format!("ho-{epoch}")),
     }
@@ -1971,6 +1983,7 @@ fn start_seat_session_cmd(
             agent: AgentSpec {
                 agent: AgentId("agy".into()),
                 model: None,
+                thinking: None,
             },
             mode: SessionMode::Widest,
             workdir: WorkdirSpec {
@@ -4000,6 +4013,7 @@ async fn d22_oneshot_d23_readonly_patrol_change_detection_and_run_command_harden
                     agent: AgentSpec {
                         agent: AgentId(ag.into()),
                         model: None,
+                        thinking: None,
                     },
                     prompt: "classify".into(),
                     data: vec![],
@@ -4028,6 +4042,7 @@ async fn d22_oneshot_d23_readonly_patrol_change_detection_and_run_command_harden
                 agent: AgentSpec {
                     agent: AgentId("claude-agent-acp".into()),
                     model: None,
+                    thinking: None,
                 },
                 prompt: "classify".into(),
                 data: vec![bref.clone()],
@@ -4069,6 +4084,7 @@ async fn d22_oneshot_d23_readonly_patrol_change_detection_and_run_command_harden
                 agent: AgentSpec {
                     agent: AgentId("agy".into()),
                     model: None,
+                    thinking: None,
                 },
                 mode: SessionMode::ReadOnly,
                 workdir: WorkdirSpec {
@@ -4349,6 +4365,7 @@ async fn round3_non_seat_buffered_flushes_and_late_ack_ordering() {
                         agent: AgentSpec {
                             agent: AgentId("agy".into()),
                             model: None,
+                            thinking: None,
                         },
                         mode: SessionMode::ReadOnly,
                         workdir: WorkdirSpec {
@@ -4860,6 +4877,7 @@ async fn round3_inline_ordering_release_rules_sync_and_fast_run_command_cancel()
                         agent: AgentSpec {
                             agent: AgentId("agy".into()),
                             model: None,
+                            thinking: None,
                         },
                         mode: SessionMode::Widest,
                         workdir: WorkdirSpec {
@@ -5252,6 +5270,7 @@ async fn round3_local_expect_hub_check_partial_blob_disconnect_and_mcp_fast_fail
                         agent: AgentSpec {
                             agent: AgentId("claude-agent-acp".into()),
                             model: None,
+                            thinking: None,
                         },
                         prompt: "read blob".into(),
                         data: vec![bref],
@@ -5425,6 +5444,7 @@ async fn scratch_lane_still_rolls_over_with_progress_injected() {
                         agent: AgentSpec {
                             agent: AgentId("agy".into()),
                             model: None,
+                            thinking: None,
                         },
                         handoff: HandoffId("ho-scratch".into()),
                     }),
@@ -5463,6 +5483,7 @@ async fn scratch_lane_still_rolls_over_with_progress_injected() {
                         agent: AgentSpec {
                             agent: AgentId("agy".into()),
                             model: None,
+                            thinking: None,
                         },
                         mode: SessionMode::Widest,
                         workdir: WorkdirSpec {
@@ -5700,6 +5721,7 @@ async fn non_seat_run_is_listed_in_every_heartbeat(
                 agent: AgentSpec {
                     agent: AgentId("agy".into()),
                     model: None,
+                    thinking: None,
                 },
                 mode,
                 workdir: WorkdirSpec {
@@ -5967,6 +5989,7 @@ async fn failed_probe_is_retried_and_reported_and_only_claude_gets_the_provider_
                             agent: AgentSpec {
                                 agent: AgentId(agent.into()),
                                 model: None,
+                                thinking: None,
                             },
                             prompt: "env".into(),
                             data: vec![],

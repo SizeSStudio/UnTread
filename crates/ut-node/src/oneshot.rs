@@ -108,6 +108,7 @@ pub async fn run_oneshot(
         if let Some(model) = req.agent.model.as_deref() {
             lane.apply_model(Some(model)).await?;
         }
+        lane.apply_thinking(req.agent.thinking.as_deref()).await?;
         Ok::<(), AcpError>(())
     }
     .await;

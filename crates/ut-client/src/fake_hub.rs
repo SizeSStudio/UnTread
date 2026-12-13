@@ -317,6 +317,7 @@ impl FakeHub {
                 agent: AgentSpec {
                     agent: AgentId::from("agy"),
                     model: None,
+                    thinking: None,
                 },
             },
         );
@@ -336,6 +337,7 @@ impl FakeHub {
                 agent: AgentSpec {
                     agent: AgentId::from("agy"),
                     model: None,
+                    thinking: None,
                 },
             },
         );
@@ -398,6 +400,7 @@ impl FakeHub {
                 agent_override: Some(AgentSpec {
                     agent: AgentId::from("claude-agent-acp"),
                     model: None,
+                    thinking: None,
                 }),
                 status: ThreadStatus::Idle,
                 pinned: false,
@@ -474,6 +477,7 @@ impl FakeHub {
                     author: Some(AgentSpec {
                         agent: AgentId::from("agy"),
                         model: None,
+                        thinking: None,
                     }),
                     text: Some(
                         "当前共 5 项等你：\n1. 1 封以你名义发给供应商联系人的确认邮件待批。\n2. 1 条机器人发往排班助手项目群的进度催办待确认。\n3. 1 条授权过期外发待重试。\n4. 1 个夜班口径问题等你回复。\n5. 1 份兜底期代码复核结论待确认。".to_owned(),
@@ -557,6 +561,7 @@ impl FakeHub {
                     author: Some(AgentSpec {
                         agent: AgentId::from("agy"),
                         model: None,
+                        thinking: None,
                     }),
                     text: Some(
                         "先确认跨日班次的结束时间是否按次日折算，再比较与早班的重叠分钟数。"
@@ -579,6 +584,7 @@ impl FakeHub {
                     author: Some(AgentSpec {
                         agent: AgentId::from("agy"),
                         model: None,
+                        thinking: None,
                     }),
                     text: None,
                     truncated: false,
@@ -608,6 +614,7 @@ impl FakeHub {
                     author: Some(AgentSpec {
                         agent: AgentId::from("agy"),
                         model: None,
+                        thinking: None,
                     }),
                     text: Some(
                         "已修复跨日重叠漏判，测试全部通过。明细导出见 `/workspace/harbor-roster/reports/shift-audit.html`（用系统浏览器打开）。".to_owned(),
@@ -634,6 +641,7 @@ impl FakeHub {
                 author: Some(AgentSpec {
                     agent: AgentId::from("claude-agent-acp"),
                     model: None,
+                    thinking: None,
                 }),
                 text: Some("已完成供应商字段 v2 兼容适配草稿，等待确认切换窗口。".to_owned()),
                 truncated: false,
@@ -657,6 +665,7 @@ impl FakeHub {
                 author: Some(AgentSpec {
                     agent: AgentId::from("agy"),
                     model: None,
+                    thinking: None,
                 }),
                 text: Some("已对照最新巡检日志核对 6 条发布说明，均与现状一致。".to_owned()),
                 truncated: false,
@@ -1058,6 +1067,7 @@ impl FakeHub {
                 agent: AgentSpec {
                     agent: AgentId::from("claude-agent-acp"),
                     model: None,
+                    thinking: None,
                 },
                 workdir: Some(WorkdirView {
                     node: Some(vps_node.clone()),
@@ -1069,6 +1079,7 @@ impl FakeHub {
                     agent: AgentSpec {
                         agent: AgentId::from("claude-agent-acp"),
                         model: None,
+                        thinking: None,
                     },
                     node: vps_node.clone(),
                     slot: AgentSlot::Fallback,
@@ -1161,6 +1172,7 @@ impl FakeHub {
                             headless: true,
                         },
                         reason: None,
+                        models: Vec::new(),
                     },
                     AgentProbe {
                         agent: AgentId::from("claude-agent-acp"),
@@ -1175,6 +1187,7 @@ impl FakeHub {
                             headless: true,
                         },
                         reason: None,
+                        models: Vec::new(),
                     },
                 ],
                 running_sessions: 1,
@@ -1203,6 +1216,7 @@ impl FakeHub {
                         headless: true,
                     },
                     reason: None,
+                    models: Vec::new(),
                 }],
                 running_sessions: 0,
                 warm_sessions: 1,
@@ -1221,6 +1235,7 @@ impl FakeHub {
             agent: AgentSpec {
                 agent: AgentId::from("agy"),
                 model: None,
+                thinking: None,
             },
             since: base_ts - 1_800_000,
             target: None,
@@ -1605,10 +1620,12 @@ impl FakeHub {
             AgentSlot::Primary => AgentSpec {
                 agent: AgentId::from("agy"),
                 model: None,
+                thinking: None,
             },
             AgentSlot::Fallback => AgentSpec {
                 agent: AgentId::from("claude-agent-acp"),
                 model: None,
+                thinking: None,
             },
         };
         if let Some((id, name, on_pref)) = holder {

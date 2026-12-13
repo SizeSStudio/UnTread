@@ -712,6 +712,7 @@ fn apply(
                 .unwrap_or(AgentSpec {
                     agent: "agy".into(),
                     model: None,
+                    thinking: None,
                 });
             let unavailable = matches!(marker, ErrorMarker::FallbackRecommended)
                 || matches!(marker, ErrorMarker::EscalateCard { immediate: true })

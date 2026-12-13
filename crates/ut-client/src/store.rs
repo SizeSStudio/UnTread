@@ -1,7 +1,7 @@
 //! UI-independent client data store, waiting aggregation, and G5 `hub_id`-isolated cache
 //! (`docs/tech/12-rust-migration.md` §5.1, §7.2 G5, `v030/README.md` Q7).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,7 +15,7 @@ use ut_protocol::api::types::{
 };
 use ut_protocol::api::views::{
     ApprovalStatus, ApprovalView, DeviceView, DiffPayload, EntityKind, EntityView, HubInfo,
-    HubStatus, InputView, ItemKind, ItemStatus, NodeView, OutboxView, ProgressView,
+    HubStatus, InputStatus, InputView, ItemKind, ItemStatus, NodeView, OutboxView, ProgressView,
     ProjectStatusPage, ProjectView, ReviewView, RolesView, RunView, SeatPhase, SeatView, TaskView,
     ThreadKind, ThreadView, TimelineItem, WaitingKind, WaitingView,
 };
@@ -218,7 +218,13 @@ pub struct ClientStore {
     /// Per-lane composer draft text isolated by `hub_id` (G5).
     pub drafts: BTreeMap<LaneId, String>,
     stream_chunk_seq: HashMap<ItemId, u32>,
+    /// `in:<id>` items built locally from an `input` preview or a resolved optimistic bubble;
+    /// the hub's own item for the same id replaces them.
+    input_fallbacks: HashSet<ItemId>,
 }
+
+/// Id prefix of a not-yet-acknowledged owner message ([`ClientStore::insert_optimistic_user_item`]).
+pub const OPTIMISTIC_ITEM_PREFIX: &str = "optimistic:";
 
 impl ClientStore {
     /// Creates an empty store bound to `hub_id`.
@@ -247,6 +253,7 @@ impl ClientStore {
             hub_status: None,
             drafts: BTreeMap::new(),
             stream_chunk_seq: HashMap::new(),
+            input_fallbacks: HashSet::new(),
         }
     }
 
@@ -518,6 +525,7 @@ impl ClientStore {
                 self.runs.insert(r.id.clone(), r);
             }
             EntityView::Input(i) => {
+                self.upsert_input_fallback_item(&i);
                 let list = self.inputs_by_lane.entry(i.lane.clone()).or_default();
                 if let Some(existing) = list.iter_mut().find(|x| x.id == i.id) {
                     *existing = i;
@@ -579,6 +587,7 @@ impl ClientStore {
             EntityKind::Item => {
                 let key = ItemId(id.to_owned());
                 self.stream_chunk_seq.remove(&key);
+                self.input_fallbacks.remove(&key);
                 for list in self.items_by_lane.values_mut() {
                     list.retain(|x| x.id != key);
                 }
@@ -618,7 +627,141 @@ impl ClientStore {
         }
     }
 
+    /// The timeline only renders `items_by_lane`, so an input must show up there even when the
+    /// hub's `item in:<id>` change has not arrived (older hub, or the `input` row came first). The
+    /// stand-in carries the truncated `preview`; the authoritative item (full text) replaces it and
+    /// is never downgraded by a later `input` status change.
+    fn upsert_input_fallback_item(&mut self, i: &InputView) {
+        let id = ItemId(format!("in:{}", i.id.0));
+        let authoritative = self
+            .items_by_lane
+            .get(&i.lane)
+            .and_then(|items| items.iter().find(|x| x.id == id))
+            .is_some_and(|x| !self.input_fallbacks.contains(&x.id));
+        if authoritative {
+            return;
+        }
+        self.input_fallbacks.insert(id.clone());
+        self.put_item(TimelineItem {
+            id,
+            lane: i.lane.clone(),
+            run_id: i.run_id.clone(),
+            kind: ItemKind::User,
+            status: match i.status {
+                InputStatus::Failed | InputStatus::Dropped => ItemStatus::Failed,
+                InputStatus::Withdrawn => ItemStatus::Cancelled,
+                _ => ItemStatus::Done,
+            },
+            ts: i.ts,
+            ended_at: None,
+            author: None,
+            text: Some(i.preview.clone()),
+            truncated: false,
+            tool: None,
+            origin: Some(i.origin.clone()),
+            input: Some(i.id.clone()),
+            attachments: Vec::new(),
+        });
+    }
+
+    /// Shows the owner's message in the timeline the moment it is sent (before the hub replies).
+    /// `local_id` is unique per client session; the bubble is replaced once the hub's `in:<id>`
+    /// item lands ([`Self::resolve_optimistic_user_item`]) or removed when the send fails.
+    pub fn insert_optimistic_user_item(
+        &mut self,
+        lane: &LaneId,
+        local_id: &str,
+        text: &str,
+        ts: TsMs,
+    ) -> ItemId {
+        let id = ItemId(format!("{OPTIMISTIC_ITEM_PREFIX}{local_id}"));
+        // Hub and client clocks differ; never sort the new bubble above what is already shown.
+        let newest = self
+            .items_by_lane
+            .get(lane)
+            .and_then(|items| items.iter().map(|x| x.ts).max())
+            .unwrap_or(ts);
+        self.put_item(TimelineItem {
+            id: id.clone(),
+            lane: lane.clone(),
+            run_id: None,
+            kind: ItemKind::User,
+            status: ItemStatus::Streaming,
+            ts: ts.max(newest),
+            ended_at: None,
+            author: None,
+            text: Some(text.to_owned()),
+            truncated: false,
+            tool: None,
+            origin: Some(ut_protocol::api::types::Origin {
+                kind: ut_protocol::api::types::OriginKind::Owner,
+                label: "owner@desktop".to_owned(),
+            }),
+            input: None,
+            attachments: Vec::new(),
+        });
+        id
+    }
+
+    /// Drops an optimistic bubble (send failed; the composer or「未发出」entry takes over).
+    pub fn remove_optimistic_user_item(&mut self, id: &ItemId) {
+        for list in self.items_by_lane.values_mut() {
+            list.retain(|x| &x.id != id);
+        }
+    }
+
+    /// The hub queued the message as `input`: the optimistic bubble becomes the `in:<input>` entry
+    /// (unless the authoritative item already arrived, in which case the bubble just goes).
+    pub fn resolve_optimistic_user_item(
+        &mut self,
+        id: &ItemId,
+        input: &ut_protocol::api::types::InputId,
+    ) {
+        let real = ItemId(format!("in:{}", input.0));
+        let Some(lane) = self
+            .items_by_lane
+            .iter()
+            .find(|(_, items)| items.iter().any(|x| &x.id == id))
+            .map(|(lane, _)| lane.clone())
+        else {
+            return;
+        };
+        let list = self.items_by_lane.entry(lane).or_default();
+        let has_real = list.iter().any(|x| x.id == real);
+        let Some(pos) = list.iter().position(|x| &x.id == id) else {
+            return;
+        };
+        if has_real {
+            list.remove(pos);
+            return;
+        }
+        let mut item = list.remove(pos);
+        item.id = real.clone();
+        item.input = Some(input.clone());
+        item.status = ItemStatus::Done;
+        self.input_fallbacks.insert(real);
+        self.put_item(item);
+    }
+
+    /// An item from the hub (stream, `ThreadItems`, `ItemGet`): authoritative over local stand-ins.
     fn upsert_timeline_item(&mut self, item: TimelineItem) {
+        if item.kind == ItemKind::User && item.id.0.starts_with("in:") {
+            self.input_fallbacks.remove(&item.id);
+            // The hub's entry can land before our write receipt: retire the matching optimistic
+            // bubble so the message is not shown twice.
+            if let Some(list) = self.items_by_lane.get_mut(&item.lane)
+                && let Some(pos) = list
+                    .iter()
+                    .position(|x| x.id.0.starts_with(OPTIMISTIC_ITEM_PREFIX) && x.text == item.text)
+            {
+                list.remove(pos);
+            }
+        }
+        self.put_item(item);
+    }
+
+    /// Inserts or merges `item` into its lane, keeping `(ts, id)` order.
+    fn put_item(&mut self, item: TimelineItem) {
         let lane = item.lane.clone();
         let list = self.items_by_lane.entry(lane).or_default();
         if let Some(existing) = list.iter_mut().find(|x| x.id == item.id) {
@@ -813,6 +956,138 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
     use ut_protocol::api::views::EntityRef;
+
+    fn durable_upsert(seq: Seq, view: EntityView) -> Durable {
+        Durable {
+            seq,
+            ts: 0,
+            change: Change::Upsert {
+                data: Box::new(view),
+            },
+        }
+    }
+
+    fn input_view(id: &str, lane: &str, preview: &str, status: InputStatus) -> InputView {
+        InputView {
+            id: ut_protocol::api::types::InputId(id.into()),
+            lane: LaneId(lane.into()),
+            origin: ut_protocol::api::types::Origin {
+                kind: ut_protocol::api::types::OriginKind::Owner,
+                label: "owner@desktop".into(),
+            },
+            status,
+            ts: 100,
+            preview: preview.into(),
+            interject_applied: None,
+            run_id: None,
+        }
+    }
+
+    fn user_item(id: &str, lane: &str, text: &str) -> TimelineItem {
+        TimelineItem {
+            id: ItemId(id.into()),
+            lane: LaneId(lane.into()),
+            run_id: None,
+            kind: ItemKind::User,
+            status: ItemStatus::Done,
+            ts: 100,
+            ended_at: None,
+            author: None,
+            text: Some(text.into()),
+            truncated: false,
+            tool: None,
+            origin: None,
+            input: Some(ut_protocol::api::types::InputId(
+                id.trim_start_matches("in:").into(),
+            )),
+            attachments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn input_entity_shows_in_timeline_and_full_item_replaces_it() {
+        let mut store = ClientStore::new(HubId::from("hub"));
+        let lane = LaneId("th_1".into());
+        // An `input` change alone (no `item` yet) still puts the message in the timeline.
+        store.apply_durable(durable_upsert(
+            1,
+            EntityView::Input(input_view(
+                "7",
+                "th_1",
+                "long message…",
+                InputStatus::Received,
+            )),
+        ));
+        let items = store.items_for_lane(&lane);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id.0, "in:7");
+        assert_eq!(items[0].kind, ItemKind::User);
+        assert_eq!(items[0].text.as_deref(), Some("long message…"));
+
+        // The hub's item (full text) replaces the preview stand-in …
+        let full = "long message with the whole untruncated body";
+        store.apply_durable(durable_upsert(
+            2,
+            EntityView::Item(user_item("in:7", "th_1", full)),
+        ));
+        assert_eq!(store.items_for_lane(&lane).len(), 1);
+        assert_eq!(store.items_for_lane(&lane)[0].text.as_deref(), Some(full));
+
+        // … and a later `input` status change never downgrades it back to the preview.
+        store.apply_durable(durable_upsert(
+            3,
+            EntityView::Input(input_view(
+                "7",
+                "th_1",
+                "long message…",
+                InputStatus::Processing,
+            )),
+        ));
+        assert_eq!(store.items_for_lane(&lane).len(), 1);
+        assert_eq!(store.items_for_lane(&lane)[0].text.as_deref(), Some(full));
+    }
+
+    #[test]
+    fn optimistic_bubble_is_retired_by_the_hub_item_or_resolved_by_receipt() {
+        let mut store = ClientStore::new(HubId::from("hub"));
+        let lane = LaneId("th_1".into());
+        // Hub item arrives before the receipt: the matching bubble goes, no duplicate.
+        let a = store.insert_optimistic_user_item(&lane, "1", "hello", 50);
+        assert_eq!(store.items_for_lane(&lane)[0].id, a);
+        assert_eq!(store.items_for_lane(&lane)[0].kind, ItemKind::User);
+        store.apply_durable(durable_upsert(
+            1,
+            EntityView::Item(user_item("in:1", "th_1", "hello")),
+        ));
+        let ids: Vec<_> = store
+            .items_for_lane(&lane)
+            .iter()
+            .map(|i| i.id.0.clone())
+            .collect();
+        assert_eq!(ids, ["in:1"]);
+        store.resolve_optimistic_user_item(&a, &ut_protocol::api::types::InputId("1".into()));
+        assert_eq!(store.items_for_lane(&lane).len(), 1);
+
+        // Receipt first: the bubble becomes `in:<id>` and the later hub item replaces it in place.
+        let b = store.insert_optimistic_user_item(&lane, "2", "second", 60);
+        store.resolve_optimistic_user_item(&b, &ut_protocol::api::types::InputId("2".into()));
+        let ids: Vec<_> = store
+            .items_for_lane(&lane)
+            .iter()
+            .map(|i| i.id.0.clone())
+            .collect();
+        assert_eq!(ids, ["in:1", "in:2"]);
+        store.apply_durable(durable_upsert(
+            2,
+            EntityView::Item(user_item("in:2", "th_1", "second")),
+        ));
+        assert_eq!(store.items_for_lane(&lane).len(), 2);
+
+        // Failed send: the bubble is removed.
+        let c = store.insert_optimistic_user_item(&lane, "3", "oops", 70);
+        store.remove_optimistic_user_item(&c);
+        assert_eq!(store.items_for_lane(&lane).len(), 2);
+    }
 
     fn sample_waiting(id: &str, kind: WaitingKind, rank: i32, since: i64) -> WaitingView {
         WaitingView {

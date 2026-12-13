@@ -137,6 +137,7 @@ mod tests {
             ready,
             capabilities: AgentCapabilities::default(),
             reason: (!ready).then(|| "down".into()),
+            models: Vec::new(),
         }
     }
 

@@ -594,6 +594,44 @@
       "description": "agent 的标识，节点探测上报的名字：`agy`、`claude-agent-acp`、`pi` …",
       "type": "string"
     },
+    "AgentModelOption": {
+      "description": "节点从 agent 的 ACP `session/new` 读到的一个可选模型（`models.availableModels` + `configOptions`）。",
+      "properties": {
+        "default_thinking": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "传给 `session/set_model` 的 id。",
+          "type": "string"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thinking_config_id": {
+          "description": "思考强度对应的 `configOptions` id（`thought_level`、`effort` …）；空 = 不支持调。",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thinking_levels": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
     "AgentProbe": {
       "description": "节点对一个 agent 的探测结果。",
       "properties": {
@@ -602,6 +640,13 @@
         },
         "capabilities": {
           "$ref": "#/$defs/AgentCapabilities"
+        },
+        "models": {
+          "description": "agent 报的可选模型和思考强度；旧节点或没探到时为空，客户端用内置候选兜底。",
+          "items": {
+            "$ref": "#/$defs/AgentModelOption"
+          },
+          "type": "array"
         },
         "ready": {
           "type": "boolean"
@@ -673,6 +718,13 @@
           "$ref": "#/$defs/AgentId"
         },
         "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "thinking": {
+          "description": "思考强度（`low`、`medium`、`high`、`xhigh`、`max` …），按 agent 上报的取值原样传；空 = agent 默认。",
           "type": [
             "string",
             "null"

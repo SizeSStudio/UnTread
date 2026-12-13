@@ -312,6 +312,20 @@ async fn pair_auth_write_replay_and_stream() {
     assert_eq!(ev.1.origin.kind, OriginKind::Owner);
     assert_eq!(ev.1.origin.label, "owner@desktop");
     assert!(ev.0 <= ack.seq);
+    // The same write also streams the timeline entry (`item in:<id>`, kind user, full text), so a
+    // live chat shows what was just sent without reloading the thread.
+    let item = loop {
+        if let Some(HubFrame::Durable(d)) = c.recv().await
+            && let Change::Upsert { data } = &d.change
+            && let EntityView::Item(it) = data.as_ref()
+        {
+            break it.clone();
+        }
+    };
+    assert_eq!(item.id.0, format!("in:{}", input.0));
+    assert_eq!(item.kind, ut_protocol::api::views::ItemKind::User);
+    assert_eq!(item.text.as_deref(), Some("hello"));
+    assert_eq!(item.input.as_ref(), Some(&input));
 
     // Same client_op_id + same content → same receipt; different content → client_op_reused.
     let again = written(c.write("op-1", send(crate::lane::MAIN_LANE, "hello")).await);

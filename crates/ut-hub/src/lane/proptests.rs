@@ -371,6 +371,7 @@ impl World {
                                 &AgentSpec {
                                     agent: "agy".into(),
                                     model: None,
+                                    thinking: None,
                                 },
                                 AgentSlot::Primary,
                                 "handoff",
@@ -939,7 +940,7 @@ proptest! {
                     let run = fence.run.clone();
                     let a = w.store.write_blocking(move |tx| {
                         open_session(tx, &run, &DeviceId("dev".into()),
-                            &AgentSpec { agent: "agy".into(), model: None }, AgentSlot::Primary, "handoff")
+                            &AgentSpec { agent: "agy".into(), model: None, thinking: None }, AgentSlot::Primary, "handoff")
                     }).unwrap();
                     opened += 1;
                     prop_assert_eq!(a, opened);

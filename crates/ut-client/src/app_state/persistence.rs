@@ -199,6 +199,7 @@ impl DesktopAppState {
         kind_label: &str,
         error: String,
     ) {
+        self.drop_optimistic_send(lane, &text);
         let same_lane = &self.active_lane == lane;
         let composer_empty = self.composer.draft.is_empty() && self.composer.attachments.is_empty();
         if same_lane && composer_empty {

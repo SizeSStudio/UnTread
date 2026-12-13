@@ -353,6 +353,7 @@ async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
         agent: AgentSpec {
             agent: AgentId("claude-agent-acp".into()),
             model: None,
+            thinking: None,
         },
         prompt: "triage this message".into(),
         data: vec![BlobRef("blob:msg1".into())],
@@ -396,6 +397,7 @@ async fn oneshot_disables_tools_uses_empty_tempdir_and_validates_json() {
         agent: AgentSpec {
             agent: AgentId("claude-agent-acp".into()),
             model: Some("fast-model".into()),
+            thinking: None,
         },
         prompt: "classify".into(),
         data: vec![],

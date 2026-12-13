@@ -201,6 +201,7 @@ async fn s23_s24_version_probe_rollback_and_stale_reconnect_reconcile_without_da
             agent: AgentSpec {
                 agent: AgentId("agy".into()),
                 model: None,
+                thinking: None,
             },
             handoff: HandoffId("handoff-4".into()),
         },

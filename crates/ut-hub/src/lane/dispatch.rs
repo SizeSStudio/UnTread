@@ -340,6 +340,7 @@ fn lane_agent(row: &LaneRow, roles: &RoleTable) -> AgentSpec {
                 .unwrap_or_else(|| "agy".into()),
         },
         model: resolved.model.clone(),
+        thinking: None,
     })
 }
 

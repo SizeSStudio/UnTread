@@ -9,9 +9,9 @@ use std::task::{Context, Poll};
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    DesktopAppState, DesktopRoute, DossierComposerMode, InspectorState, InspectorWidthPreset,
-    PaletteTarget, ProjectMode, ProjectTimelineFilter, SeatModalTab, ThreadArtifactTab,
-    TodayProjectTab, WaitingFilter, agent_spec_from_value, event_follow_up_prompt,
+    DesktopAppState, DesktopRoute, DossierComposerMode, HtmlViewport, InspectorState,
+    InspectorWidthPreset, PaletteTarget, ProjectMode, ProjectTimelineFilter, SeatModalTab,
+    ThreadArtifactTab, ToastTone, TodayProjectTab, WaitingFilter, event_follow_up_prompt,
     thread_title_from_prompt,
 };
 use ut_client::blob_spool::UploadWakeup;
@@ -60,6 +60,9 @@ pub(crate) struct AppStore {
     pub dossier_focus_request: Signal<bool>,
     /// Bumped when the thread composer should get the focus back (after a submit, a lane switch).
     pub composer_focus_tick: Signal<u64>,
+    /// Laid-out widths (pt) of the stage and the `活页`: where a divider drag starts from.
+    pub stage_width: Signal<f32>,
+    pub inspector_width_px: Signal<f32>,
 }
 
 impl AppStore {
@@ -82,6 +85,8 @@ impl AppStore {
             rev: signal(0),
             dossier_focus_request: signal(false),
             composer_focus_tick: signal(0),
+            stage_width: signal(0.0),
+            inspector_width_px: signal(0.0),
         }
     }
 
@@ -265,13 +270,8 @@ impl AppStore {
         });
         match what {
             Open::Close => self.close_inspector(),
-            Open::Artifacts => {
-                if self.read_untracked(|app| app.active_lane_diffs().is_empty()) {
-                    self.open_progress_inspector();
-                } else {
-                    self.open_diff_inspector(None);
-                }
-            }
+            // `产物与文件` is the `活页`'s default; it points at the Diff when files changed.
+            Open::Artifacts => self.open_files_inspector(),
             Open::Outbox(id) => self.open_outbox_inspector(id),
             Open::Event(ev) => self.open_event_inspector(ev),
             Open::Waiting => {
@@ -451,6 +451,20 @@ impl AppStore {
 
     pub(crate) fn set_inspector_width(self, width: InspectorWidthPreset) {
         self.mutate(|app| app.set_inspector_width(width));
+    }
+
+    /// `活页` divider dragged: `width` pt, clamped against the stage as laid out.
+    pub(crate) fn set_inspector_custom_width(self, width: f32) {
+        let stage = self.stage_width.get_untracked();
+        self.mutate(|app| app.set_inspector_custom_width(width, stage));
+    }
+
+    pub(crate) fn set_sidebar_width(self, width: f32) {
+        self.mutate(|app| app.set_sidebar_width(width));
+    }
+
+    pub(crate) fn toggle_sidebar(self) {
+        self.mutate(DesktopAppState::toggle_sidebar);
     }
 
     // ---------------------------------------------------------------- Outbox AI revise & one-click send
@@ -696,10 +710,14 @@ impl AppStore {
         self.mutate(|app| app.toggle_tool_expanded(&item_id));
     }
 
-    /// Agent / model picker value (`default`, `agent`, `agent:model`).
-    pub(crate) fn set_active_thread_agent_value(self, value: &str) {
-        let spec = agent_spec_from_value(value);
-        self.mutate(|app| app.set_active_thread_agent_spec(spec));
+    /// Model picker value (`default`, `agent`, `agent:model`); keeps a thinking level it accepts.
+    pub(crate) fn set_active_thread_model_value(self, value: &str) {
+        self.mutate(|app| app.set_active_thread_model_value(value));
+    }
+
+    /// Thinking picker value (`default` or a level).
+    pub(crate) fn set_active_thread_thinking(self, level: &str) {
+        self.mutate(|app| app.set_active_thread_thinking(level));
     }
 
     pub(crate) fn stop_active_run(self) {
@@ -716,6 +734,66 @@ impl AppStore {
 
     pub(crate) fn simulate_live_stream(self) {
         self.mutate(DesktopAppState::simulate_live_stream_on_active_lane);
+    }
+
+    // ---------------------------------------------------------------- 产物与文件
+
+    pub(crate) fn open_files_inspector(self) {
+        self.mutate(DesktopAppState::open_files_inspector);
+    }
+
+    pub(crate) fn open_file_preview(self, path: String) {
+        self.mutate(|app| app.open_file_preview(path));
+    }
+
+    pub(crate) fn close_file_preview(self) {
+        self.mutate(DesktopAppState::close_file_preview);
+    }
+
+    pub(crate) fn reload_file_preview(self) {
+        self.mutate(DesktopAppState::reload_file_preview);
+    }
+
+    pub(crate) fn browse_root(self, root: String) {
+        self.mutate(|app| app.browse_root(root));
+    }
+
+    pub(crate) fn browse_dir(self, dir: String) {
+        self.mutate(|app| app.browse_dir(dir));
+    }
+
+    pub(crate) fn browse_up(self) {
+        self.mutate(DesktopAppState::browse_up);
+    }
+
+    pub(crate) fn browse_containing_dir(self, file: String) {
+        self.mutate(|app| app.browse_containing_dir(&file));
+    }
+
+    pub(crate) fn refresh_file_listing(self) {
+        self.mutate(DesktopAppState::refresh_file_listing);
+    }
+
+    pub(crate) fn set_file_filter(self, filter: String) {
+        self.mutate(|app| app.set_file_filter(filter));
+    }
+
+    pub(crate) fn set_html_viewport(self, viewport: HtmlViewport) {
+        self.mutate(|app| app.set_html_viewport(viewport));
+    }
+
+    /// `在 Finder 中显示` (recorded without spawning under tests).
+    pub(crate) fn reveal_in_file_manager(self, path: String) {
+        let spawn_os = crate::should_spawn_os_browser();
+        self.mutate(|app| {
+            let _ = app.reveal_in_file_manager(&path, spawn_os);
+        });
+    }
+
+    pub(crate) fn notify_copied(self) {
+        self.mutate(|app| {
+            app.push_toast("已复制到剪贴板", ToastTone::Positive);
+        });
     }
 
     pub(crate) fn open_html_in_browser(self, path: String) {

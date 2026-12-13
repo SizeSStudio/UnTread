@@ -97,6 +97,10 @@ impl DesktopAppState {
             notice: None,
             inspector: None,
             inspector_width: InspectorWidthPreset::Half,
+            inspector_custom_width: None,
+            artifact_browser: ArtifactBrowser::default(),
+            sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+            sidebar_collapsed: false,
             theme_dark: false,
             sidebar_filter: String::new(),
             sidebar_active_only: false,
@@ -131,6 +135,8 @@ impl DesktopAppState {
             draft_attachments: BTreeMap::new(),
             failed_unsent_by_lane: BTreeMap::new(),
             next_unsent_id: 1,
+            optimistic_sends: Vec::new(),
+            next_optimistic_id: 1,
             next_toast_id: 1,
             pending_actions: HashMap::new(),
             pending_save_syncs: BTreeMap::new(),
@@ -733,9 +739,31 @@ impl DesktopAppState {
         }
     }
 
-    /// Sets the right-hand `活页` inspector width preset (`Half` or `TwoThirds`).
+    /// Sets the right-hand `活页` inspector width preset (`Half` or `TwoThirds`); a dragged width
+    /// gives way to the preset (the buttons snap).
     pub fn set_inspector_width(&mut self, width: InspectorWidthPreset) {
         self.inspector_width = width;
+        self.inspector_custom_width = None;
+    }
+
+    /// The `活页` was dragged to `width` pt on a stage `stage_width` pt wide.
+    pub fn set_inspector_custom_width(&mut self, width: f32, stage_width: f32) {
+        self.inspector_custom_width = Some(clamp_inspector_width(width, stage_width));
+    }
+
+    /// Which preset button shows as selected: none while a dragged width is in effect.
+    pub fn inspector_preset_selected(&self, preset: InspectorWidthPreset) -> bool {
+        self.inspector_custom_width.is_none() && self.inspector_width == preset
+    }
+
+    /// The sidebar was dragged to `width` pt.
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        self.sidebar_width = width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+    }
+
+    /// `⌘B` / the rail button: fold the sidebar to a rail, or open it at its last width.
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar_collapsed = !self.sidebar_collapsed;
     }
 
     // ---------------------------------------------------------------- High-concurrency UI & ⌘K
@@ -2025,6 +2053,7 @@ impl DesktopAppState {
     pub(crate) fn reset_per_hub_ui_state(&mut self) {
         self.open_threads.clear();
         self.inspector = None;
+        self.artifact_browser = ArtifactBrowser::default();
         self.show_diff = false;
         self.selected_diff_file = None;
         self.show_progress = false;
@@ -2189,6 +2218,9 @@ impl DesktopAppState {
             return false;
         }
 
+        // Show the message in the timeline at once; uploads can take a while before `ThreadSend`.
+        self.show_optimistic_send(&lane, &text, &attachments);
+
         if sources.is_empty() {
             return self.send_thread_message(lane, text, Vec::new(), attachments, skipped_empty);
         }
@@ -2243,6 +2275,7 @@ impl DesktopAppState {
         self.session
             .write_queue
             .clear_failed_or_unknown_for_lane(&lane);
+        let optimistic = Some(self.show_optimistic_send(&lane, &text, &restore_attachments));
         match self.session.send_command(Command::ThreadSend {
             lane: lane.clone(),
             text: text.clone(),
@@ -2255,6 +2288,7 @@ impl DesktopAppState {
                         lane,
                         text,
                         attachments: restore_attachments,
+                        optimistic,
                     },
                 );
                 if skipped_empty > 0 {
@@ -2279,6 +2313,58 @@ impl DesktopAppState {
                 false
             }
         }
+    }
+
+    /// The optimistic bubble for `(lane, text)`: reuses the one shown when an upload started,
+    /// otherwise inserts it now. Attachment names ride along in the text until the hub's entry
+    /// (with real blob refs) replaces the bubble.
+    pub(crate) fn show_optimistic_send(
+        &mut self,
+        lane: &LaneId,
+        text: &str,
+        attachments: &[AttachmentMeta],
+    ) -> ItemId {
+        if let Some((_, _, id)) = self
+            .optimistic_sends
+            .iter()
+            .find(|(l, t, _)| l == lane && t == text)
+        {
+            return id.clone();
+        }
+        let local = format!("{}", self.next_optimistic_id);
+        self.next_optimistic_id += 1;
+        let mut shown = text.to_owned();
+        for att in attachments {
+            if !shown.is_empty() {
+                shown.push('\n');
+            }
+            shown.push_str(&format!("📎 {}", att.name));
+        }
+        let id = self
+            .session
+            .store
+            .insert_optimistic_user_item(lane, &local, &shown, now_ms());
+        self.optimistic_sends
+            .push((lane.clone(), text.to_owned(), id.clone()));
+        id
+    }
+
+    /// The send for `(lane, text)` failed: its bubble goes (the composer or「未发出」takes over).
+    pub(crate) fn drop_optimistic_send(&mut self, lane: &LaneId, text: &str) {
+        if let Some(pos) = self
+            .optimistic_sends
+            .iter()
+            .position(|(l, t, _)| l == lane && t == text)
+        {
+            let (_, _, id) = self.optimistic_sends.remove(pos);
+            self.session.store.remove_optimistic_user_item(&id);
+        }
+    }
+
+    /// The hub queued the send as `input`: the bubble becomes that input's timeline entry.
+    pub(crate) fn resolve_optimistic_send(&mut self, id: &ItemId, input: &InputId) {
+        self.optimistic_sends.retain(|(_, _, x)| x != id);
+        self.session.store.resolve_optimistic_user_item(id, input);
     }
 
     /// Triggers a manual patrol run on `project_id` and refreshes its status page on success.
@@ -2513,6 +2599,7 @@ impl DesktopAppState {
         self.set_active_thread_agent_spec(agent_id.map(|id| AgentSpec {
             agent: AgentId::from(id),
             model: None,
+            thinking: None,
         }));
     }
 

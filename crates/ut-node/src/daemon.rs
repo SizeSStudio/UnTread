@@ -1658,6 +1658,21 @@ impl RuntimeInner {
                 reason: starting.abort_reason().into(),
             };
         }
+        // Every turn, warm lane or not: a changed strength in the thread's agent spec applies next turn.
+        if starting
+            .run_cancellable(lane.apply_thinking(start.agent.thinking.as_deref()))
+            .await
+            .is_none()
+        {
+            lane.shutdown().await;
+            stop_start_bridge(
+                #[cfg(unix)]
+                bridge_opt,
+            );
+            return CommandOutcome::Rejected {
+                reason: starting.abort_reason().into(),
+            };
+        }
 
         tracing::info!(
             lane = %start.fence.lane.0,
@@ -3903,6 +3918,7 @@ mod tests {
                     agent: AgentSpec {
                         agent: AgentId("agy".into()),
                         model: None,
+                        thinking: None,
                     },
                     handoff: HandoffId("ho-1".into()),
                 }),
@@ -4090,6 +4106,7 @@ mod tests {
                 agent: AgentSpec {
                     agent: AgentId("agy".into()),
                     model: None,
+                    thinking: None,
                 },
                 mode: SessionMode::Widest,
                 workdir: WorkdirSpec {

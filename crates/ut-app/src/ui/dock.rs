@@ -1,122 +1,72 @@
-//! `DockArea` wrapper over `nsh_base::dock` with stable `NodeId` invariants (12 §5.3 / #4808).
+//! Workbench split panes: `sidebar | stage` and `stage | 活页`, each split by a draggable divider.
+//!
+//! Was an `nsh_base::dock` area; its edge handle was a 1 pt line the owner could not find or grab,
+//! and the `活页` sat in a plain row with no handle at all (live 12-13). The panes are fixed rows now,
+//! and every divider is an `nsh_base` [`resize_handle`]: a 9 pt band straddling the boundary (the
+//! resize cursor over all of it), drawing a 1 pt hairline that lights up while hovered or dragged.
+//! The widths live in `DesktopAppState`, so they survive a route change and are unit-tested there.
 
-use nsh_base::{
-    dock::{
-        DockAreaLayout, DockLayout, DockNode, DockPanel, DockPlacement, DockRegion, DockTab,
-        dock_area,
-    },
-    theme,
-};
+use nsh_base::{ResizeHandleState, resize_handle};
 use nsh_core::prelude::*;
 
-/// Panel key for the left global & project navigation rail.
-pub const PANEL_SIDEBAR: &str = "sidebar";
-/// Panel key for the primary workbench / today / main chat / project / seat / inspector area.
-pub const PANEL_MAIN: &str = "main";
+use crate::ui;
 
-/// Builds the initial workbench dock layout where every `DockNode` carries a stable `NodeId`
-/// (enforced by converting `DockLayout` via `PaneTree::from_layout`).
-pub fn initial_workbench_layout() -> DockAreaLayout {
-    let center = DockLayout::tabs().panel(PANEL_MAIN);
-    let mut left = DockRegion::new(DockLayout::tabs().panel(PANEL_SIDEBAR));
-    left.size = Some(px(276.0));
-    left.open = Some(true);
-    left.collapsible = Some(true);
-
-    DockAreaLayout::new(center).with_dock(DockPlacement::Left, left)
-}
-
-/// Checks recursively that every `DockNode` in the layout has an explicit stable `NodeId`
-/// (guarding against upstream nsh #4808 layout churn).
-pub fn all_dock_nodes_have_stable_ids(layout: &DockAreaLayout) -> bool {
-    fn check_node(node: &DockNode) -> bool {
-        if node.id().is_none() {
-            return false;
-        }
-        match node {
-            DockNode::Split { children, .. } => children.iter().all(check_node),
-            DockNode::Tabs { .. } => true,
-        }
-    }
-
-    let left_ok = layout
-        .left
-        .as_ref()
-        .is_none_or(|region| check_node(&region.layout));
-    let right_ok = layout
-        .right
-        .as_ref()
-        .is_none_or(|region| check_node(&region.layout));
-    let bottom_ok = layout
-        .bottom
-        .as_ref()
-        .is_none_or(|region| check_node(&region.layout));
-
-    check_node(&layout.center) && left_ok && right_ok && bottom_ok
-}
-
-fn tab_label(panel: &str) -> &'static str {
-    match panel {
-        PANEL_SIDEBAR => "导航",
-        PANEL_MAIN => "工作台",
-        _ => "面板",
-    }
-}
-
-/// Controlled `DockArea` wrapper keeping node IDs stable across edits.
-pub fn workspace_dock<F>(layout: Signal<DockAreaLayout>, render_panel: F) -> impl IntoElement
-where
-    F: Fn(&str) -> AnyElement + 'static,
-{
-    dock_area()
-        .layout(move || layout.get())
-        .on_layout_change(move |next: &DockAreaLayout| layout.set(next.clone()))
-        .tab_bar_class("hidden")
-        .handle_class("bg-border")
-        .render_tab(|tab: &DockTab| {
-            let label = tab_label(tab.panel.as_str());
-            let active = tab.active;
-            view()
-                .test_id(&format!("dock-tab-{}", tab.panel))
-                .px_2p5()
-                .py_0p5()
-                .rounded_sm()
-                .when(active, |v| v.bg(move || theme().muted))
+/// A vertical divider between two panes: a zero-width slot at the boundary holding a straddling
+/// [`resize_handle`]. `on_move` gets the pointer's offset since the press (right is positive);
+/// `on_start` is the moment to remember the width the drag starts from.
+pub fn pane_divider(
+    test_id: &str,
+    label: &'static str,
+    on_start: impl Fn() + 'static,
+    on_move: impl Fn(f32) + 'static,
+) -> impl IntoElement {
+    let state = signal(ResizeHandleState::Idle);
+    let lit = move || state.get() != ResizeHandleState::Idle;
+    view()
+        .test_id(test_id)
+        .relative()
+        .w(px(0.0))
+        .h_full()
+        .flex_shrink_0()
+        // Above the panes on both sides: the band reaches 4 pt into each.
+        .z_index(5)
+        .child(
+            resize_handle()
+                .accessibility_label(label)
+                .on_drag_start(on_start)
+                .on_drag_move(move |by: &Points| on_move(by.0))
+                .on_state_change(move |s: &ResizeHandleState| state.set(*s))
                 .child(
-                    text(label)
-                        .text_xs()
-                        .font_weight(if active {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .text_color(move || {
-                            if active {
-                                theme().foreground
+                    view()
+                        .h_full()
+                        .w(move || px(if lit() { 2.0 } else { 1.0 }))
+                        .bg(move || {
+                            if lit() {
+                                ui::primary_bg()
                             } else {
-                                theme().muted_foreground
+                                ui::border_color()
                             }
                         }),
-                )
-        })
-        .render_panel(move |panel: &DockPanel| render_panel(panel.id.as_str()))
-        .render_empty(|_: &DockPlacement| {
-            view().flex_1().items_center().justify_center().child(
-                text("无面板")
-                    .text_xs()
-                    .text_color(move || theme().muted_foreground),
-            )
-        })
-        .flex_1()
+                ),
+        )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use ut_client::app_state::{
+        INSPECTOR_MIN_WIDTH, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH,
+        clamp_inspector_width,
+    };
 
     #[test]
-    fn initial_dock_layout_assigns_stable_ids_to_every_node() {
-        let layout = initial_workbench_layout();
-        assert!(all_dock_nodes_have_stable_ids(&layout));
+    fn pane_ranges_match_the_brief() {
+        assert_eq!(
+            (SIDEBAR_MIN_WIDTH, SIDEBAR_DEFAULT_WIDTH, SIDEBAR_MAX_WIDTH),
+            (200.0, 276.0, 440.0)
+        );
+        assert_eq!(clamp_inspector_width(10.0, 1000.0), INSPECTOR_MIN_WIDTH);
+        assert_eq!(clamp_inspector_width(2000.0, 1000.0), 780.0);
+        // A stage too narrow for the share still allows the minimum.
+        assert_eq!(clamp_inspector_width(500.0, 300.0), INSPECTOR_MIN_WIDTH);
     }
 }

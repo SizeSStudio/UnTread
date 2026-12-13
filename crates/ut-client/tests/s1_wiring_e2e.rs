@@ -448,6 +448,8 @@ async fn boot(t: &Timing) -> Stack {
 struct Desktop {
     session: ClientSession<RelayHubTransport>,
     rec: Reconnector,
+    profile: ut_client::connection::HubProfile,
+    dev: DeviceId,
 }
 
 impl Desktop {
@@ -603,20 +605,28 @@ async fn pair_desktop(stack: &Stack, key_store: &DeviceKeyStore) -> Desktop {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
+    connect_desktop(paired.profile.clone(), paired.device_id.clone(), key_store).await
+}
+
+/// A live desktop session for an already paired device (a client restart reuses this).
+async fn connect_desktop(
+    profile: ut_client::connection::HubProfile,
+    dev: DeviceId,
+    key_store: &DeviceKeyStore,
+) -> Desktop {
     let timeouts = TransportTimeouts {
         connect: Duration::from_secs(10),
         handshake: Duration::from_secs(10),
         beat: Duration::from_secs(60),
     };
-    let profile = paired.profile.clone();
     let t = RelayHubTransport::connect(&profile.endpoint, &profile.hub_id, timeouts)
         .await
         .expect("desktop connect");
     let mut session = ClientSession::new(profile.clone(), default_desktop_version(), t, None);
     let kp = key_store.load(&profile.hub_id).expect("device key");
-    let dev = paired.device_id.clone();
+    let signer_dev = dev.clone();
     session.set_challenge_signer(Box::new(move |ch, h| {
-        kp.sign_challenge(dev.clone(), h, ch)
+        kp.sign_challenge(signer_dev.clone(), h, ch)
             .map_err(|e| e.to_string())
     }));
     session.begin_connect().expect("hello");
@@ -626,7 +636,12 @@ async fn pair_desktop(stack: &Stack, key_store: &DeviceKeyStore) -> Desktop {
         profile.hub_id.clone(),
         timeouts,
     );
-    let mut d = Desktop { session, rec };
+    let mut d = Desktop {
+        session,
+        rec,
+        profile,
+        dev,
+    };
     d.pump_until(Duration::from_secs(20), "desktop connected", |d| {
         d.session.connection.state().is_connected()
     })
@@ -933,6 +948,80 @@ async fn folio_queries_roundtrip_over_live_noise() {
     .await;
     if let Err(error) = res {
         panic!("folio wire test timed out: {error}\n{}", stack.dump());
+    }
+}
+
+/// Live bug (owner could not see their own messages): on the real hub `ThreadSend` must stream the
+/// timeline entry (`item in:<id>`, kind `user`, full text) to a connected client without any
+/// `load_thread`, and a fresh client that reloads the thread must still see it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn thread_send_shows_the_owner_message_live_and_after_reload() {
+    use ut_protocol::api::views::ItemKind;
+    let stack = boot(&Timing {
+        heartbeat_ms: 1_000,
+        lease_ms: 30_000,
+        takeover_ms: 45_000,
+    })
+    .await;
+    let res = tokio::time::timeout(Duration::from_secs(120), async {
+        let key_store = DeviceKeyStore::new_mock(KeystoreBackend::MacOsKeychain).expect("ks");
+        let mut d = pair_desktop(&stack, &key_store).await;
+        let lane = LaneId::from(MAIN);
+        // Longer than an `input` preview, so only the real `item` (not the preview stand-in) passes.
+        let text = format!("在这里面对话要看得到我说了啥：{}", "完整正文".repeat(60));
+        let user_text = |d: &Desktop| -> Option<String> {
+            d.session
+                .store
+                .items_for_lane(&lane)
+                .iter()
+                .find(|i| i.kind == ItemKind::User && i.id.0.starts_with("in:"))
+                .and_then(|i| i.text.clone())
+        };
+        assert_eq!(user_text(&d), None, "fresh hub has no messages yet");
+
+        let op = d
+            .session
+            .send_command(ApiCommand::ThreadSend {
+                lane: lane.clone(),
+                text: text.clone(),
+                attachments: vec![],
+            })
+            .expect("send");
+        d.wait_write(&op, "ThreadSend").await;
+        // a) Live delta only: no `load_thread` anywhere before this.
+        d.pump_until(Duration::from_secs(20), "live user item", |d| {
+            user_text(d).as_deref() == Some(text.as_str())
+        })
+        .await;
+
+        // b) A restarted client (empty store) reloads the thread and still sees it in full.
+        let (profile, dev) = (d.profile.clone(), d.dev.clone());
+        drop(d);
+        let mut fresh = connect_desktop(profile, dev, &key_store).await;
+        fresh
+            .session
+            .load_thread(lane.clone())
+            .expect("load thread");
+        fresh
+            .pump_until(Duration::from_secs(20), "reloaded user item", |d| {
+                user_text(d).as_deref() == Some(text.as_str())
+            })
+            .await;
+        let users = fresh
+            .session
+            .store
+            .items_for_lane(&lane)
+            .iter()
+            .filter(|i| i.kind == ItemKind::User)
+            .count();
+        assert_eq!(users, 1, "the message shows exactly once");
+    })
+    .await;
+    if let Err(error) = res {
+        panic!(
+            "user message wire test timed out: {error}\n{}",
+            stack.dump()
+        );
     }
 }
 

@@ -4,12 +4,15 @@
 //! whose bar carries attach, the agent / model picker, `进度` / `Diff`, and stop / send.
 
 use nsh_core::{element::ScrollEvent, prelude::*};
+use ut_client::app_state::format_clock;
 use ut_client::app_state::{
-    AGENT_PRESETS, DesktopAppState, FailedUnsentMessage, InspectorState, SourceFilter,
-    SourceStackItem, ThreadArtifactTab, agent_spec_label, agent_spec_value,
+    AGENT_PRESET_DEFAULT, AgentModelGroup, DesktopAppState, FailedUnsentMessage, InspectorState,
+    SourceFilter, SourceStackItem, THINKING_DEFAULT, ThreadArtifactTab, agent_spec_label,
+    agent_spec_value, thinking_label,
 };
 use ut_client::diff_parser::extract_html_paths;
-use ut_protocol::api::types::{AgentSpec, LaneId};
+use ut_client::store::OPTIMISTIC_ITEM_PREFIX;
+use ut_protocol::api::types::{AgentSpec, LaneId, OriginKind};
 use ut_protocol::api::views::{ItemKind, ItemStatus, ThreadStatus, TimelineItem};
 
 use crate::store::AppStore;
@@ -282,17 +285,36 @@ pub(crate) fn timeline_item_card(
     };
 
     if kind == ItemKind::User {
+        // The owner's own message: right-aligned, warm tint, hairline border, clock under it.
+        // Never dropped; an optimistic one (not yet on the hub) says `发送中`.
+        let msg_id = format!("user-msg-{}", item.get_untracked().id.0);
+        let sending = move || item.with(|i| i.id.0.starts_with(OPTIMISTIC_ITEM_PREFIX));
+        let failed = move || item.with(|i| i.status == ItemStatus::Failed);
+        let clock = move || {
+            let offset = store.read(|app| app.timeline_utc_offset_minutes);
+            item.with(|i| {
+                let t = format_clock(i.ts, offset);
+                SharedString::from(match i.origin.as_ref() {
+                    Some(o) if o.kind != OriginKind::Owner => format!("{t} · {}", o.label),
+                    _ => t,
+                })
+            })
+        };
         return view()
             .w_full()
             .items_end()
+            .gap_1()
             .child(
                 view()
+                    .test_id(&msg_id)
                     .max_w(px(620.0))
                     .px_4()
                     .py_2p5()
                     .gap_1p5()
-                    .rounded(px(10.0))
-                    .bg(ui::muted_bg)
+                    .rounded(px(12.0))
+                    .border_1()
+                    .border_color(ui::border_color)
+                    .bg(ui::status_pending_soft)
                     .child(when(
                         move || item.with(|i| i.text.as_ref().is_some_and(|t| !t.is_empty())),
                         move || {
@@ -322,6 +344,20 @@ pub(crate) fn timeline_item_card(
                             )
                         },
                     )),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .pr_1()
+                    .child(when(sending, || {
+                        text("发送中…").text_xs().text_color(ui::muted_fg)
+                    }))
+                    .child(when(failed, || {
+                        text("未送达").text_xs().text_color(ui::status_danger_color)
+                    }))
+                    .child(text(clock).text_xs().text_color(ui::muted_fg)),
             )
             .into_element();
     }
@@ -591,16 +627,57 @@ pub(crate) fn source_stack_view(
 /// Distance from the bottom (pt) within which the stream counts as "at the latest message".
 const NEAR_BOTTOM_PT: f32 = 96.0;
 
-/// Agent / model picker rows: the presets, plus the thread's current override when it is none of
-/// them (set from elsewhere), so the pill never shows a value the list lacks.
-fn agent_menu_options(current: Option<&AgentSpec>) -> Vec<MenuOption> {
-    let mut options: Vec<MenuOption> = AGENT_PRESETS
-        .iter()
-        .map(|p| MenuOption::new(p.value, p.label).group(p.group))
-        .collect();
+/// Model picker rows: the role default, then each agent's models (live from the node's probe, or
+/// the built-in list until it reports), plus the thread's current choice when the list lacks it.
+fn agent_menu_options(catalog: &[AgentModelGroup], current: Option<&AgentSpec>) -> Vec<MenuOption> {
+    let mut options = vec![MenuOption::new(AGENT_PRESET_DEFAULT, "默认（跟随角色）").group("角色")];
+    for g in catalog {
+        options.push(
+            MenuOption::new(g.agent.0.clone(), format!("{} · 默认模型", g.agent.0))
+                .group(g.label.clone()),
+        );
+        for m in &g.models {
+            options.push(MenuOption::new(m.value(), m.label.clone()).group(g.label.clone()));
+        }
+    }
     let value = agent_spec_value(current);
     if !options.iter().any(|o| o.value == value) {
         options.push(MenuOption::new(value, agent_spec_label(current)).group("当前"));
+    }
+    options
+}
+
+/// The model pill: the chosen model's name (`默认（跟随角色）` when the role decides).
+fn model_pill_label(catalog: &[AgentModelGroup], current: Option<&AgentSpec>) -> String {
+    let Some(spec) = current else {
+        return "默认（跟随角色）".to_owned();
+    };
+    match spec.model.as_deref().filter(|m| !m.trim().is_empty()) {
+        Some(model) => catalog
+            .iter()
+            .find(|g| g.agent == spec.agent)
+            .and_then(|g| g.models.iter().find(|m| m.model == model))
+            .map_or_else(
+                || format!("{} · {model}", spec.agent.0),
+                |m| m.label.clone(),
+            ),
+        None => format!("{} · 默认模型", spec.agent.0),
+    }
+}
+
+/// Thinking picker rows: the agent's default, then the levels the chosen model takes.
+fn thinking_menu_options(levels: &[String], current: Option<&str>) -> Vec<MenuOption> {
+    let mut options = vec![MenuOption::new(THINKING_DEFAULT, "思考 · 默认")];
+    for l in levels {
+        options.push(MenuOption::new(
+            l.clone(),
+            format!("思考 · {}", thinking_label(l)),
+        ));
+    }
+    if let Some(c) = current
+        && !levels.iter().any(|l| l == c)
+    {
+        options.push(MenuOption::new(c, format!("思考 · {}", thinking_label(c))));
     }
     options
 }
@@ -625,10 +702,13 @@ fn composer_left_bar(store: AppStore) -> impl IntoElement {
         })
     });
     let unpaired = move || store.read(|app| app.is_unpaired());
+    // Wraps onto a second row in a narrow column (`活页` open) instead of sliding under `发送`.
     view()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap_1()
+        .flex_1()
         .min_w(px(0.0))
         .child(icon_button(
             "composer-attach-btn",
@@ -640,29 +720,69 @@ fn composer_left_bar(store: AppStore) -> impl IntoElement {
         ))
         .child(menu_select(
             "composer-agent-select",
-            "本线程的 agent 与模型",
+            "本线程的模型",
             move || {
                 store.read(|app| {
-                    SharedString::from(agent_spec_label(
-                        app.active_thread().and_then(|t| t.agent_override.as_ref()),
+                    SharedString::from(model_pill_label(
+                        &app.model_catalog(),
+                        app.active_thread_agent_override().as_ref(),
                     ))
                 })
             },
-            168.0,
+            156.0,
             move || {
                 store.read(|app| {
-                    agent_menu_options(app.active_thread().and_then(|t| t.agent_override.as_ref()))
+                    agent_menu_options(
+                        &app.model_catalog(),
+                        app.active_thread_agent_override().as_ref(),
+                    )
                 })
             },
             move || {
                 store.read(|app| {
                     Some(agent_spec_value(
-                        app.active_thread().and_then(|t| t.agent_override.as_ref()),
+                        app.active_thread_agent_override().as_ref(),
                     ))
                 })
             },
             move || store.read(|app| app.is_unpaired() || app.active_thread().is_none()),
-            move |v: &str| store.set_active_thread_agent_value(v),
+            move |v: &str| store.set_active_thread_model_value(v),
+        ))
+        .child(menu_select(
+            "composer-thinking-select",
+            "本线程的思考强度",
+            move || {
+                store.read(|app| {
+                    SharedString::from(
+                        match app.active_thread_agent_override().and_then(|s| s.thinking) {
+                            Some(t) => format!("思考 · {}", thinking_label(&t)),
+                            None => "思考 · 默认".to_owned(),
+                        },
+                    )
+                })
+            },
+            92.0,
+            move || {
+                store.read(|app| {
+                    thinking_menu_options(
+                        &app.active_thread_thinking_levels(),
+                        app.active_thread_agent_override()
+                            .and_then(|s| s.thinking)
+                            .as_deref(),
+                    )
+                })
+            },
+            move || {
+                store.read(|app| {
+                    Some(
+                        app.active_thread_agent_override()
+                            .and_then(|s| s.thinking)
+                            .unwrap_or_else(|| THINKING_DEFAULT.to_owned()),
+                    )
+                })
+            },
+            move || store.read(|app| app.is_unpaired() || app.active_thread().is_none()),
+            move |v: &str| store.set_active_thread_thinking(v),
         ))
         .child(view().w(px(1.0)).h(px(14.0)).mx_0p5().bg(ui::border_color))
         .child(icon_label_button(
@@ -1039,8 +1159,8 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
         ))
 }
 
-/// `活页` toggle for a conversation header (thread workbench and `主对话`): Diff when the lane
-/// changed files, else Progress; a quiet count of changed files; `⌘\` on hover.
+/// `活页` toggle for a conversation header (thread workbench and `主对话`): opens `产物与文件`
+/// (which points at the Diff when the lane changed files); a quiet count of changed files; `⌘\`.
 pub(crate) fn inspector_toggle_button(store: AppStore, test_id: &str) -> impl IntoElement {
     let artifacts_open = computed(move || {
         store.read(|app| matches!(app.inspector, Some(InspectorState::ThreadArtifact(_))))
@@ -1068,10 +1188,8 @@ pub(crate) fn inspector_toggle_button(store: AppStore, test_id: &str) -> impl In
             move || {
                 if artifacts_open.get_untracked() {
                     store.close_inspector();
-                } else if store.read_untracked(|app| app.active_lane_changed_files() > 0) {
-                    store.open_diff_inspector(None);
                 } else {
-                    store.open_progress_inspector();
+                    store.open_files_inspector();
                 }
             },
         ))

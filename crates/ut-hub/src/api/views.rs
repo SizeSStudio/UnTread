@@ -29,6 +29,7 @@ fn agent_or_unknown(s: &str) -> AgentSpec {
     serde_json::from_str(s).unwrap_or_else(|_| AgentSpec {
         agent: AgentId("unknown".into()),
         model: None,
+        thinking: None,
     })
 }
 
@@ -1530,6 +1531,7 @@ pub fn role_agent(roles: &RoleTable, role: RoleName) -> AgentSpec {
                 .unwrap_or_else(|| AgentId("agy".into())),
         },
         model: r.model,
+        thinking: None,
     }
 }
 

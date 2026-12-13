@@ -13,7 +13,7 @@
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    InspectorState, InspectorWidthPreset, ThreadArtifactTab, civil_from_days,
+    INSPECTOR_MIN_WIDTH, InspectorState, InspectorWidthPreset, ThreadArtifactTab, civil_from_days,
     event_distinct_summary, event_headline, format_channel, format_clock, format_event_category,
     format_event_source, format_identity, format_kb_engine, format_kb_freshness,
     format_kb_updated_at, format_outbox_status, local_day,
@@ -39,6 +39,7 @@ use crate::ui::{
     markdown::streaming_markdown_view,
     webview::html_artifact_webview,
 };
+use crate::views::files::files_tab_body;
 use crate::views::waiting::approval_detail_card;
 
 // ---------------------------------------------------------------- Mode 1: Outbox letter inspector
@@ -1196,6 +1197,12 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
                 .py_2()
                 .border_b_1()
                 .border_color(ui::border_color)
+                .child(tab_button(
+                    "inspector-tab-files",
+                    "产物与文件",
+                    move || matches!(active_tab.get(), Some(ThreadArtifactTab::Files)),
+                    move || store.open_files_inspector(),
+                ))
                 .child(when(
                     move || has_html_tab.get(),
                     move || {
@@ -1221,7 +1228,7 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
                 ))
                 .child(tab_button(
                     "inspector-tab-diff",
-                    "Diff",
+                    "变更 Diff",
                     move || matches!(active_tab.get(), Some(ThreadArtifactTab::Diff)),
                     move || store.open_diff_inspector(None),
                 ))
@@ -1232,6 +1239,11 @@ fn thread_artifact_inspector_body(store: AppStore) -> impl IntoElement {
                     move || store.open_progress_inspector(),
                 )),
         )
+        // 产物与文件 tab (default)
+        .child(when(
+            move || matches!(active_tab.get(), Some(ThreadArtifactTab::Files)),
+            move || files_tab_body(store),
+        ))
         // HTML Preview tab
         .child(when(
             move || {
@@ -1813,12 +1825,23 @@ pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
         })
     });
 
+    let custom_width = computed(move || store.read(|app| app.inspector_custom_width));
     view()
         .test_id("right-inspector")
-        // Share of the stage, as the prototype's 55% / 70% presets.
-        .w(move || -> Length { relative(width_preset.get().fraction()).into() })
+        // Share of the stage, as the prototype's 55% / 70% presets, or the width it was dragged to.
+        .w(move || -> Length {
+            match custom_width.get() {
+                Some(w) => px(w).into(),
+                None => relative(width_preset.get().fraction()).into(),
+            }
+        })
         .flex_shrink_0()
-        .min_w(px(360.0))
+        .min_w(px(INSPECTOR_MIN_WIDTH))
+        .on_layout(move |b: &Bounds<Points>| {
+            if store.inspector_width_px.get_untracked() != b.size.width.0 {
+                store.inspector_width_px.set(b.size.width.0);
+            }
+        })
         .border_l_1()
         .border_color(ui::border_color)
         .bg(ui::surface_bg)
@@ -1846,6 +1869,9 @@ pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
                             Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress)) => {
                                 SharedString::from("活页 · 进度")
                             }
+                            Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Files)) => {
+                                SharedString::from("活页 · 产物与文件")
+                            }
                             Some(InspectorState::Event(_)) => SharedString::from("事件原话与出处"),
                             Some(InspectorState::KbHit(_)) => SharedString::from("知识库 · 只读"),
                             None => SharedString::from("活页"),
@@ -1872,14 +1898,26 @@ pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
                                 .child(quiet_button(
                                     "inspector-width-half",
                                     InspectorWidthPreset::Half.label(),
-                                    move || width_preset.get() == InspectorWidthPreset::Half,
+                                    move || {
+                                        store.read(|app| {
+                                            app.inspector_preset_selected(
+                                                InspectorWidthPreset::Half,
+                                            )
+                                        })
+                                    },
                                     || false,
                                     move || store.set_inspector_width(InspectorWidthPreset::Half),
                                 ))
                                 .child(quiet_button(
                                     "inspector-width-wide",
                                     InspectorWidthPreset::TwoThirds.label(),
-                                    move || width_preset.get() == InspectorWidthPreset::TwoThirds,
+                                    move || {
+                                        store.read(|app| {
+                                            app.inspector_preset_selected(
+                                                InspectorWidthPreset::TwoThirds,
+                                            )
+                                        })
+                                    },
                                     || false,
                                     move || {
                                         store.set_inspector_width(InspectorWidthPreset::TwoThirds);
