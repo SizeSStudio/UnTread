@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 
 /// Stderr kept for an error summary.
-const STDERR_KEEP: u64 = 8 * 1024;
+const STDERR_KEEP: usize = 8 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct CmdSpec {
@@ -106,7 +106,7 @@ pub(crate) async fn run(spec: &CmdSpec) -> Result<CmdOutput, CmdError> {
             });
         }
     };
-    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take()) else {
+    let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         let _ = child.start_kill();
         return Err(CmdError::Spawn {
             program: spec.program.clone(),
@@ -114,11 +114,8 @@ pub(crate) async fn run(spec: &CmdSpec) -> Result<CmdOutput, CmdError> {
         });
     };
     let cap = spec.stdout_cap;
-    let outcome = tokio::time::timeout(
-        spec.timeout,
-        collect(&mut child, &mut stdout, &mut stderr, cap),
-    )
-    .await;
+    let outcome =
+        tokio::time::timeout(spec.timeout, collect(&mut child, stdout, stderr, cap)).await;
     match outcome {
         Ok(Ok((status, out, err))) => {
             let truncated = out.len() > cap;
@@ -158,37 +155,53 @@ pub(crate) async fn run(spec: &CmdSpec) -> Result<CmdOutput, CmdError> {
     }
 }
 
-/// Reads stdout (up to `cap + 1` bytes; one more kills the child) and stderr (first [`STDERR_KEEP`]
-/// bytes, the rest drained so the child never blocks on a full pipe), then reaps the child.
+/// Reads stdout (up to `cap + 1` bytes; one more drops both pipes and kills the child so a forked
+/// grandchild cannot keep stderr open until timeout) and stderr (first [`STDERR_KEEP`] bytes, the rest
+/// drained so the child never blocks on a full pipe), then reaps the child.
 async fn collect(
     child: &mut Child,
-    stdout: &mut (impl AsyncRead + Unpin),
-    stderr: &mut (impl AsyncRead + Unpin),
+    mut stdout: impl AsyncRead + Unpin,
+    mut stderr: impl AsyncRead + Unpin,
     cap: usize,
 ) -> std::io::Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-    let err_task = async {
-        let mut buf = Vec::new();
-        (&mut *stderr)
-            .take(STDERR_KEEP)
-            .read_to_end(&mut buf)
-            .await?;
-        tokio::io::copy(&mut *stderr, &mut tokio::io::sink()).await?;
-        Ok::<_, std::io::Error>(buf)
-    };
-    let out_task = async {
-        let mut buf = Vec::new();
-        (&mut *stdout)
-            .take(cap as u64 + 1)
-            .read_to_end(&mut buf)
-            .await?;
-        if buf.len() > cap {
-            // Over budget: stop the child instead of buffering more.
-            let _ = child.start_kill();
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let mut out_done = false;
+    let mut err_done = false;
+    let mut out_buf = [0u8; 8192];
+    let mut err_buf = [0u8; 4096];
+    let limit = cap.saturating_add(1);
+    while !out_done || !err_done {
+        tokio::select! {
+            res = stdout.read(&mut out_buf), if !out_done => {
+                let n = res?;
+                if n == 0 {
+                    out_done = true;
+                } else {
+                    let take = n.min(limit - out.len());
+                    out.extend_from_slice(&out_buf[..take]);
+                    if out.len() > cap {
+                        break;
+                    }
+                }
+            }
+            res = stderr.read(&mut err_buf), if !err_done => {
+                let n = res?;
+                if n == 0 {
+                    err_done = true;
+                } else if err.len() < STDERR_KEEP {
+                    let take = n.min(STDERR_KEEP - err.len());
+                    err.extend_from_slice(&err_buf[..take]);
+                }
+            }
         }
-        Ok::<_, std::io::Error>(buf)
-    };
-    let (out, err) = tokio::join!(out_task, err_task);
-    let (out, err) = (out?, err?);
+    }
+    // Close our pipe ends before reaping so any grandchild writing stdout gets SIGPIPE.
+    drop(stdout);
+    drop(stderr);
+    if out.len() > cap {
+        let _ = child.start_kill();
+    }
     let status = child.wait().await?;
     Ok((status, out, err))
 }
@@ -239,7 +252,7 @@ mod tests {
             .await,
             Err(CmdError::NotFound(_))
         ));
-        let mut spec = sh("yes ut-line", 10);
+        let mut spec = sh("yes ut-line; true", 10);
         spec.stdout_cap = 1000;
         let out = run(&spec).await.unwrap();
         assert!(out.truncated);
