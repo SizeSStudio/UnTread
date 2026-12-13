@@ -19,8 +19,8 @@ use ut_protocol::api::types::{
 };
 use ut_protocol::api::views::{RunStatus, WorkdirView};
 use ut_protocol::node::{
-    BridgeGrant, Fence, HeadState, Injection, NodeCmd, SeatGrant, SessionMode, StaleReport,
-    StartSession, TurnInput, WorkdirSpec,
+    BridgeGrant, Fence, HeadState, HubToNode, Injection, NodeCmd, SeatGrant, SessionMode,
+    StaleReport, StartSession, TurnInput, WorkdirSpec,
 };
 
 use super::{NodeHub, Pending, Placed, lock, seat};
@@ -260,6 +260,19 @@ pub(super) async fn start(hub: NodeHub, run: RunStart) {
         }
     };
     let new_session = matches!(cmd, NodeCmd::StartSession(_));
+    // Attachments go first, on the same ordered link, so the node has them when the command lands.
+    match push_attachments(&hub, &node, cmd_attachments(&cmd)).await {
+        Ok(()) => {}
+        Err(PushError::Unreachable) => {
+            give_back(&hub, &run.run, "node_unreachable").await;
+            return;
+        }
+        Err(PushError::Missing(why)) => {
+            tracing::warn!(run = %run.run, why, "attachment missing from the blob store; run failed");
+            fail_run(&hub, &run.run, &why).await;
+            return;
+        }
+    }
     lock(&hub.inner.runs).insert(run.run.clone(), Placed::new(node.clone(), fence, last_seq));
     lock(&hub.inner.starting).remove(&run.run);
     if !hub.send_cmd(&node, cmd, Pending::Run(run.run.clone())) {
@@ -674,20 +687,114 @@ pub(super) fn apply_stale(
 
 pub(super) async fn interject(hub: NodeHub, req: InterjectRequest) {
     let placed = lock(&hub.inner.runs).get(&req.fence.run).cloned();
-    let sent = placed.is_some_and(|p| {
-        hub.send_cmd(
-            &p.node,
-            NodeCmd::Prompt {
-                fence: req.fence.clone(),
-                input: joined(&req.inputs),
-                interject: true,
-                bridge: None,
-            },
-            Pending::Interject(req.clone()),
-        )
-    });
+    let input = joined(&req.inputs);
+    let sent = match placed {
+        Some(p) => {
+            push_attachments(&hub, &p.node, &input.attachments)
+                .await
+                .is_ok()
+                && hub.send_cmd(
+                    &p.node,
+                    NodeCmd::Prompt {
+                        fence: req.fence.clone(),
+                        input,
+                        interject: true,
+                        bridge: None,
+                    },
+                    Pending::Interject(req.clone()),
+                )
+        }
+        None => false,
+    };
     if !sent {
         not_applied(&hub, &req).await;
+    }
+}
+
+/// Why a turn's attachments could not be sent ahead of it.
+#[derive(Debug)]
+pub(super) enum PushError {
+    /// The node's link is gone or closed: try again later like any undelivered run.
+    Unreachable,
+    /// The blob is not (or no longer) in the hub's store: retrying can't help.
+    Missing(String),
+}
+
+fn cmd_attachments(cmd: &NodeCmd) -> &[ut_protocol::api::types::BlobRef] {
+    match cmd {
+        NodeCmd::StartSession(s) => &s.input.attachments,
+        NodeCmd::Prompt { input, .. } => &input.attachments,
+        _ => &[],
+    }
+}
+
+/// Streams each distinct blob in `blobs` from the hub store to `node` as `HubToNode::Blob` chunks
+/// (G3: one chunk per message), in order, before the command that names them. The node keeps
+/// unrequested chunks in `received_blobs`, where the turn picks them up.
+pub(super) async fn push_attachments(
+    hub: &NodeHub,
+    node: &DeviceId,
+    blobs: &[ut_protocol::api::types::BlobRef],
+) -> Result<(), PushError> {
+    if blobs.is_empty() {
+        return Ok(());
+    }
+    let Some(dir) = hub.api().map(|a| a.opts().blobs_dir.clone()) else {
+        return Err(PushError::Missing("this hub has no blob store".into()));
+    };
+    let out = lock(&hub.inner.links).get(node).map(|l| l.out.clone());
+    let Some(out) = out else {
+        return Err(PushError::Unreachable);
+    };
+    let mut sent: Vec<&ut_protocol::api::types::BlobRef> = Vec::new();
+    for blob in blobs {
+        if sent.contains(&blob) {
+            continue;
+        }
+        sent.push(blob);
+        let mut offset = 0;
+        loop {
+            let (d, b) = (dir.clone(), blob.clone());
+            let chunk =
+                tokio::task::spawn_blocking(move || crate::api::blobs::read_chunk(&d, &b, offset))
+                    .await
+                    .map_err(|e| PushError::Missing(format!("reading {blob}: {e}")))?
+                    .map_err(|e| PushError::Missing(format!("attachment {blob}: {}", e.message)))?;
+            let done = chunk.done;
+            offset = (chunk.offset + ut_protocol::STREAM_CHUNK_BYTES as u64).min(chunk.total);
+            out.send(HubToNode::Blob(chunk))
+                .await
+                .map_err(|_| PushError::Unreachable)?;
+            if done {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ends a run that can never be delivered (its attachment is gone): failed, inputs closed, and the
+/// reason on the run for the timeline.
+async fn fail_run(hub: &NodeHub, run: &RunId, why: &str) {
+    lock(&hub.inner.starting).remove(run);
+    lock(&hub.inner.runs).remove(run);
+    let (r, why) = (run.clone(), why.to_owned());
+    let res = hub
+        .store()
+        .write(move |tx| {
+            end_run(
+                tx,
+                &r,
+                &RunEnd {
+                    stop_reason: Some(why),
+                    ..RunEnd::new(RunStatus::Failed)
+                },
+            )
+            .map_err(store_err)
+        })
+        .await;
+    if let Err(e) = res {
+        tracing::warn!(run = %run, error = %e, "failing an undeliverable run failed");
     }
 }
 

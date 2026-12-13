@@ -402,6 +402,11 @@ impl UntreadMcp {
                 )
                 .await
             }
+            ToolId::ProjectEventAdd => {
+                let params: ut_protocol::mcp::ProjectEventAddArgs =
+                    serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;
+                tools::exec_project_event_add(&self.store, run, &access, params).await
+            }
             ToolId::WaitingList => {
                 let params: ut_protocol::mcp::WaitingListArgs =
                     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))?;

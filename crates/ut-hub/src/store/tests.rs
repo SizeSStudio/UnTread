@@ -343,6 +343,73 @@ fn version_one_database_gets_appended_migrations() {
     assert_eq!((version, index, failures), (SCHEMA_VERSION, 1, 2));
 }
 
+/// v7 → v8: a lane written before the migration keeps everything, reads with no context / commands,
+/// and a later context write shows up on the thread and in `change_log`.
+#[test]
+fn v7_to_v8_adds_lane_context_columns_without_touching_rows() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ut.db");
+    {
+        let c = Connection::open(&path).unwrap();
+        for sql in &schema::migrations()[..7] {
+            c.execute_batch(sql).unwrap();
+        }
+        assert_eq!(schema::user_version(&c).unwrap(), 7);
+        c.execute(
+            "INSERT INTO lanes(id, kind, domain, title, role, created_at)
+             VALUES ('th_old', 'general', 'work', 'Old thread', 'main', 100)",
+            [],
+        )
+        .unwrap();
+    }
+    const { assert!(SCHEMA_VERSION >= 8) };
+    let store = Store::open(&path, StoreOptions::default()).unwrap();
+    let before = store
+        .read_blocking(|c| {
+            Ok::<_, StoreError>((
+                schema::user_version(c)?,
+                crate::api::views::thread(c, "th_old")?.expect("thread"),
+            ))
+        })
+        .unwrap();
+    assert_eq!(before.0, SCHEMA_VERSION);
+    assert_eq!(before.1.title.as_deref(), Some("Old thread"));
+    assert_eq!((before.1.context_used, before.1.context_size), (None, None));
+    assert!(before.1.available_commands.is_empty());
+
+    let seq_before = store.current_seq();
+    store
+        .write_blocking(|tx| {
+            tx.execute(
+                "UPDATE lanes SET context_used = 1200, context_size = 200000,
+                                  available_commands_json = '[\"compact\",\"review\"]'
+                 WHERE id = 'th_old'",
+                [],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .unwrap();
+    let (after, emitted) = store
+        .read_blocking(move |c| {
+            Ok::<_, StoreError>((
+                crate::api::views::thread(c, "th_old")?.expect("thread"),
+                c.query_row(
+                    "SELECT count(*) FROM change_log WHERE entity = 'thread' AND ref = 'th_old' AND seq > ?1",
+                    [seq_before],
+                    |r| r.get::<_, i64>(0),
+                )?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(after.context_used, Some(1200));
+    assert_eq!(after.context_size, Some(200000));
+    assert_eq!(after.available_commands, vec!["compact", "review"]);
+    assert_eq!(
+        emitted, 1,
+        "a context change is a thread change for subscribers"
+    );
+}
+
 #[test]
 fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
     let dir = TempDir::new().unwrap();
@@ -361,7 +428,7 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
         )
         .unwrap();
     }
-    const { assert!(SCHEMA_VERSION == 7) };
+    const { assert!(SCHEMA_VERSION >= 7) };
     let store = Store::open(&path, StoreOptions::default()).unwrap();
     let (version, name, group_col, view_group): (u32, String, Option<String>, Option<String>) =
         store
@@ -375,7 +442,7 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
                 Ok::<_, StoreError>((schema::user_version(c)?, name, group_col, view.group))
             })
             .unwrap();
-    assert_eq!(version, 7);
+    assert_eq!(version, SCHEMA_VERSION);
     assert_eq!(name, "Old Project");
     assert_eq!(group_col, None);
     // Falls back to `file.group` when `projects.group_name` is NULL.
@@ -406,7 +473,7 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
 /// sha256 of each landed migration section (trailing whitespace trimmed, so appending the next marker
 /// after a blank line or not does not count as an edit). Landed sections never change: to alter the
 /// schema, append `-- @migration <n>` at the end of `schema.sql` and add its hash here.
-const FROZEN_SECTIONS: [&str; 7] = [
+const FROZEN_SECTIONS: [&str; 8] = [
     "6d1a88a9bcf011c1e48b65ab59eec6d479cb1763dd28962b527a4f6385d99049",
     "e24a91eb9be873c88232bb3a8533c73cffdff4d6e165b3e77791a1bc269ca3ad",
     // 3: outbox status/lock/fixed-column triggers + outbox.retries (#364, round 3).
@@ -419,6 +486,8 @@ const FROZEN_SECTIONS: [&str; 7] = [
     "6aa6151aed5c0e0cff5c97cab1e9c3a2e32115301acf1123d462547e314d2580",
     // 7: project definitions, project event timeline, and structured briefings.
     "f20ab19468f90451865a65125a9920cc29ba6ad8f0d59c9bcfd0a2f7945424f5",
+    // 8: lanes.context_used / context_size / available_commands_json (Wave 5).
+    "84904e700bea1d2b19381a18288eff80c3772810d6c83c05d2ee9c326045f7d8",
 ];
 
 fn section_hash(sql: &str) -> String {

@@ -130,6 +130,15 @@ pub struct ThreadView {
     /// 排着没被读到的输入数。
     #[serde(default)]
     pub queued_inputs: u32,
+    /// 上下文已用 token（agent 的 ACP `usage_update.used`；不报的 agent 为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_used: Option<u64>,
+    /// 上下文窗口上限（`usage_update.size`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_size: Option<u64>,
+    /// agent 最近一次公布的斜杠命令（`available_commands_update`，不带 `/`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_commands: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -754,6 +763,7 @@ pub enum ProjectEventCategory {
     Patrol,
     Note,
     External,
+    Milestone,
     #[serde(other)]
     Other,
 }
@@ -832,6 +842,38 @@ pub struct KbSearchReply {
     pub freshness: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_updated_at: Option<String>,
+}
+
+/// 一个本地 skill（`<dir>/SKILL.md`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SkillEntry {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// `project` 或 `global`。
+    pub scope: String,
+    /// `SKILL.md` 所在目录。
+    pub path: String,
+    /// 来自哪一处：`project`、`agents`、`claude`、`antigravity`、`codex`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// 一个已配置的 MCP 服务器。只有名字、传输和开关：不带地址、环境变量、令牌、请求头。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct McpServerSummary {
+    pub name: String,
+    /// `stdio`、`http`、`sse`、`bridge` ……
+    pub transport: String,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, JsonSchema)]
+pub struct SkillsListReply {
+    #[serde(default)]
+    pub skills: Vec<SkillEntry>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

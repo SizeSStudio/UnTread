@@ -39,11 +39,12 @@ pub enum McpTool {
     MessagesSearch,
     WaitingList,
     RolesList,
+    ProjectEventAdd,
 }
 
 impl McpTool {
     /// 固定的列出顺序。
-    pub const ALL: [McpTool; 17] = [
+    pub const ALL: [McpTool; 18] = [
         Self::Whoami,
         Self::Send,
         Self::SelfProfile,
@@ -61,6 +62,7 @@ impl McpTool {
         Self::MessagesSearch,
         Self::WaitingList,
         Self::RolesList,
+        Self::ProjectEventAdd,
     ];
 
     /// `tools/list` 里公布的名字：不带前缀。服务器本身叫 `untread`，客户端按服务器名加命名空间
@@ -86,6 +88,7 @@ impl McpTool {
             Self::MessagesSearch => "messages_search",
             Self::WaitingList => "waiting_list",
             Self::RolesList => "roles_list",
+            Self::ProjectEventAdd => "project_event_add",
         }
     }
 
@@ -111,6 +114,7 @@ impl McpTool {
             "messages_search" => Some(Self::MessagesSearch),
             "waiting_list" => Some(Self::WaitingList),
             "roles_list" => Some(Self::RolesList),
+            "project_event_add" => Some(Self::ProjectEventAdd),
             _ => None,
         }
     }
@@ -131,6 +135,7 @@ impl McpTool {
                 | Self::MemoryWrite
                 | Self::RulesWrite
                 | Self::ProgressUpdate
+                | Self::ProjectEventAdd
         )
     }
 
@@ -181,6 +186,9 @@ impl McpTool {
                 "List items currently waiting on the owner (outside owner DM/client only this lane and work items)."
             }
             Self::RolesList => "Inspect the hub's resolved role -> agent table.",
+            Self::ProjectEventAdd => {
+                "Record a project timeline event (decision, blocker, progress, milestone, note, other) on a work project."
+            }
         }
     }
 
@@ -202,6 +210,7 @@ impl McpTool {
             Self::EventsQuery => schema_of::<EventsQueryArgs>(),
             Self::MessagesSearch => schema_of::<MessagesSearchArgs>(),
             Self::WaitingList => schema_of::<WaitingListArgs>(),
+            Self::ProjectEventAdd => schema_of::<ProjectEventAddArgs>(),
         }
     }
 
@@ -314,6 +323,24 @@ pub struct ProgressUpdateArgs {
     pub next: String,
     #[serde(default)]
     pub constraints: String,
+}
+
+/// `project_event_add`：往一个工作项目的时间线记一条事件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectEventAddArgs {
+    pub project_id: ProjectId,
+    /// `decision`, `blocker`, `progress`, `milestone`, `note` or `other`.
+    pub category: String,
+    pub title: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    /// Verbatim source text, if any.
+    #[serde(default)]
+    pub quote: Option<String>,
+    /// Unix ms; defaults to now.
+    #[serde(default)]
+    pub occurred_at: Option<TsMs>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

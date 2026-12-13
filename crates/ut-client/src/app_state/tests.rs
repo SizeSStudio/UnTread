@@ -2439,6 +2439,9 @@
                         workdir: None,
                         current_run: Some(RunId::from("run_live_1")),
                         queued_inputs: 0,
+                        context_used: None,
+                        context_size: None,
+                        available_commands: vec![],
                     },
                 );
             }

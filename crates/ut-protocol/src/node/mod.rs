@@ -212,8 +212,12 @@ pub enum NodeCmd {
     Release {
         fence: Fence,
     },
+    /// 压缩会话上下文；回 `CommandOutcome::Compacted`（旧节点回 `Ok`）。
     Compact {
         fence: Fence,
+        /// 给 agent 的压缩说明（`session/compact.instructions` 或 `/compact <说明>`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
     },
     /// 一次性调用（轻活）：关原生工具、空临时目录、只给需要的数据。
     OneShot(OneShot),
@@ -576,6 +580,17 @@ pub enum AgentEvent {
         output_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cost_usd: Option<f64>,
+        /// 上下文已用 token（ACP `usage_update.used`，累计占用，不是本轮花费）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        used: Option<u64>,
+        /// 上下文窗口上限（`usage_update.size`）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<u64>,
+    },
+    /// agent 公布的斜杠命令（ACP `available_commands_update`），整份替换。
+    Commands {
+        #[serde(default)]
+        commands: Vec<String>,
     },
     /// 一轮结束。节点已提交本地快照 `refs/ut/snap/<lane>/<epoch>/<n>`（不推远端，§4.6）。
     TurnEnded {
@@ -653,6 +668,18 @@ pub enum CommandOutcome {
     RulesSynced {
         hash: String,
         files: Vec<RuleFileState>,
+    },
+    /// 回 `NodeCmd::Compact`：压缩后的上下文占用和命令表（会话不在一轮里，所以不走 `Event`）。
+    Compacted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_used: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context_size: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        commands: Vec<String>,
+        /// `session/compact`、`/compact` 或 `rollover`（开新会话接着做）。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        via: Option<String>,
     },
     /// 节点不认识这条命令（比它新的主发来的新变体）；主按「这台做不了」处理，不重发。
     Unsupported {

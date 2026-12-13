@@ -43,7 +43,8 @@ const THREAD_COLS: &str =
                                         AND CASE WHEN json_valid(i.payload_json) THEN json_extract(i.payload_json, '$.passive') END IS NOT 1),
     (SELECT COUNT(*) FROM approvals a WHERE a.origin_lane = l.id AND a.status = 'pending'
                                            AND a.kind IN ('glance', 'ask')),
-    (SELECT COUNT(*) FROM inputs i WHERE i.lane = l.id AND i.status = 'interrupted')";
+    (SELECT COUNT(*) FROM inputs i WHERE i.lane = l.id AND i.status = 'interrupted'),
+    l.context_used, l.context_size, l.available_commands_json";
 
 fn thread_row(r: &Row<'_>) -> rusqlite::Result<ThreadView> {
     let kind = wire_parse(&r.get::<_, String>(1)?).unwrap_or(ThreadKind::General);
@@ -81,6 +82,9 @@ fn thread_row(r: &Row<'_>) -> rusqlite::Result<ThreadView> {
         workdir: json(r.get(12)?),
         current_run: current_run.map(RunId),
         queued_inputs: queued.max(0) as u32,
+        context_used: r.get::<_, Option<i64>>(17)?.map(|v| v.max(0) as u64),
+        context_size: r.get::<_, Option<i64>>(18)?.map(|v| v.max(0) as u64),
+        available_commands: json(r.get(19)?).unwrap_or_default(),
     })
 }
 
@@ -115,7 +119,7 @@ pub fn threads(
     let mut stmt = c.prepare_cached(&sql)?;
     let rows = stmt.query_map(
         params![project, archived, bk, bid, i64::from(limit) + 1],
-        |r| Ok((thread_row(r)?, r.get::<_, i64>(17)?)),
+        |r| Ok((thread_row(r)?, r.get::<_, i64>(20)?)),
     )?;
     for row in rows {
         let (t, key) = row?;
@@ -1037,6 +1041,8 @@ fn public_source(source: &str, fallback: &str) -> String {
         s if s.starts_with("github") => "github".into(),
         s if s.starts_with("gitlab") => "gitlab".into(),
         "owner" => "owner".into(),
+        "agent" => "agent".into(),
+        "kb" => "kb".into(),
         "patrol" => "patrol".into(),
         "outbox" => "outbox".into(),
         _ => fallback.into(),
@@ -1058,6 +1064,91 @@ fn message_quote(c: &Connection, msg_ids_json: &str) -> rusqlite::Result<Option<
         .collect::<Vec<_>>()
         .join("\n");
     Ok((!quote.is_empty()).then_some(quote))
+}
+
+/// Title key for "same event": lowercase, no whitespace or punctuation.
+fn title_key(title: &str) -> String {
+    title
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// The names a project's KB history may be filed under: id, name, slug, folder name.
+pub fn project_kb_keys(
+    c: &Connection,
+    project: &str,
+) -> rusqlite::Result<Option<crate::kb::timeline::ProjectKeys>> {
+    let row: Option<(String, String, String)> = c
+        .prepare_cached("SELECT name, slug, root_path FROM projects WHERE id = ?1")?
+        .query_row([project], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .optional()?;
+    Ok(row.map(|(name, slug, root)| {
+        let folder = std::path::Path::new(&root)
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        crate::kb::timeline::ProjectKeys::new([
+            project,
+            name.as_str(),
+            slug.as_str(),
+            folder.as_str(),
+        ])
+    }))
+}
+
+/// Folds the project's KB history (already work-scoped by [`crate::kb::timeline`]) into its timeline:
+/// same redaction as every other row, skipping what the timeline already shows (same KB key, or the
+/// same time and title), newest first, `limit` in all.
+pub fn merge_kb_events(
+    events: &mut Vec<ProjectEventView>,
+    project: &str,
+    kb: Vec<crate::kb::timeline::KbEvent>,
+    limit: u32,
+) {
+    let mut seen: std::collections::HashSet<(i64, String)> = events
+        .iter()
+        .map(|e| (e.occurred_at, title_key(&e.title)))
+        .collect();
+    let ids: std::collections::HashSet<String> = events.iter().map(|e| e.id.clone()).collect();
+    for ev in kb {
+        let id = format!("kb:{}", ev.key);
+        let summary = public_text(&ev.summary);
+        if summary.is_empty() || ids.contains(&id) {
+            continue;
+        }
+        let title = concise_title(&summary);
+        if !seen.insert((ev.occurred_at, title_key(&title))) {
+            continue;
+        }
+        let category = match ev.kind.to_ascii_lowercase().as_str() {
+            "decision" | "commitment" => ProjectEventCategory::Decision,
+            "progress" => ProjectEventCategory::Progress,
+            "risk" | "blocker" => ProjectEventCategory::Blocker,
+            "milestone" | "release" => ProjectEventCategory::Milestone,
+            "note" => ProjectEventCategory::Note,
+            _ => ProjectEventCategory::External,
+        };
+        events.push(ProjectEventView {
+            id,
+            project_id: Some(ProjectId(project.to_owned())),
+            category,
+            quote: quote_if_distinct(None, &summary, &title),
+            title,
+            summary,
+            source: "kb".into(),
+            occurred_at: ev.occurred_at,
+            thread_id: None,
+            outbox_id: None,
+        });
+    }
+    events.sort_by(|a, b| {
+        b.occurred_at
+            .cmp(&a.occurred_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    events.truncate(limit as usize);
 }
 
 pub fn project_events(

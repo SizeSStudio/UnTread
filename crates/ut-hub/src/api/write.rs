@@ -14,7 +14,7 @@ use std::time::Duration;
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use ut_protocol::api::types::{
-    DeviceRole, Domain, LaneId, Origin, OriginKind, OutboxId, RoleName, RunId,
+    DeviceRole, Domain, LaneId, Origin, OriginKind, OutboxId, ProjectId, RoleName, RunId,
 };
 use ut_protocol::api::views::{
     ChannelKind, EntityKind, EntityView, RunStatus, SeatPhase, ThreadKind, WorkdirView,
@@ -42,7 +42,17 @@ const OUTBOX_AI_INSTRUCTION_MAX_CHARS: usize = 500;
 pub(crate) enum Effect {
     StopRun(RunId),
     Kick(ut_protocol::api::types::DeviceId),
+    /// The owner's `/compact`: sent to the node holding the lane's session after the commit.
+    Compact {
+        lane: LaneId,
+        instructions: Option<String>,
+    },
 }
+
+/// Longest compaction instruction passed to the agent (chars).
+const COMPACT_INSTRUCTIONS_MAX_CHARS: usize = 2000;
+/// Budget of the handoff summary written into the new thread (S21: code-assembled, not a model call).
+const HANDOFF_SUMMARY_BUDGET: usize = 4 * 1024;
 
 #[derive(Debug)]
 enum WErr {
@@ -247,6 +257,11 @@ async fn run_effects(api: &Api, effects: Vec<Effect>) {
                 }
             }
             Effect::Kick(device) => api.kick(&device),
+            Effect::Compact { lane, instructions } => {
+                if !api.nodes().compact_lane(&lane, instructions) {
+                    tracing::info!(lane = %lane.0, "compaction not sent: the session's node is gone");
+                }
+            }
         }
     }
 }
@@ -304,6 +319,8 @@ fn apply(
             role,
             agent,
             workdir,
+            branch,
+            worktree,
         } => {
             let proj: Option<(Option<String>, String, String)> = match project {
                 Some(p) => Some(
@@ -345,9 +362,19 @@ fn apply(
                     .and_then(|p| p.0.clone())
                     .map(ut_protocol::api::types::DeviceId),
                 path,
-                branch: None,
-                worktree: false,
+                branch: branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .map(|b| b.chars().take(200).collect()),
+                worktree: *worktree,
             });
+            if spec.workdir.is_none() && (*worktree || branch.is_some()) {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    "a branch or worktree needs a working directory (project or workdir)",
+                ));
+            }
             spec.created_by_device = Some(ctx.device.clone());
             ensure_lane(tx, &spec)?;
             if let Some(a) = agent {
@@ -367,6 +394,14 @@ fn apply(
             }
             if text.trim().is_empty() && attachments.is_empty() {
                 return Err(err(ErrorCode::BadRequest, "empty message"));
+            }
+            // Checked here, not when the run starts: a missing blob would only fail on every retry.
+            let blobs_dir = &api.opts().blobs_dir;
+            if let Some(missing) = attachments.iter().find(|b| !blobs::stored(blobs_dir, b)) {
+                return Err(err(
+                    ErrorCode::BadRequest,
+                    format!("attachment {missing} is not uploaded (BlobPut it first)"),
+                ));
             }
             if seat_lane {
                 let phase: Option<String> = tx
@@ -439,6 +474,43 @@ fn apply(
                     agent.as_ref().map(serde_json::to_string).transpose()?
                 ])?;
             WriteResult::Done
+        }
+        Command::ThreadCompact { lane, instructions } => {
+            let (kind, _) = lane_exists(tx, lane)?;
+            if kind == ThreadKind::Feishu {
+                return Err(err(
+                    ErrorCode::Forbidden,
+                    "Feishu mirrors have no agent session",
+                ));
+            }
+            if active_run(tx, &lane.0)?.is_some() {
+                return Err(err(ErrorCode::Conflict, "这一轮还在跑，结束后再压缩"));
+            }
+            match api.nodes().lane_session_busy(lane) {
+                None => {
+                    return Err(err(
+                        ErrorCode::Unavailable,
+                        "当前线程没有活跃会话，无法压缩",
+                    ));
+                }
+                Some(true) => {
+                    return Err(err(ErrorCode::Conflict, "这一轮还在跑，结束后再压缩"));
+                }
+                Some(false) => {}
+            }
+            effects.push(Effect::Compact {
+                lane: lane.clone(),
+                instructions: instructions
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|i| !i.is_empty())
+                    .map(|i| i.chars().take(COMPACT_INSTRUCTIONS_MAX_CHARS).collect()),
+            });
+            WriteResult::Done
+        }
+        Command::ThreadHandoff { lane, title } => {
+            let new_lane = handoff_in_tx(tx, ctx, lane, title.as_deref())?;
+            WriteResult::ThreadCreated { lane: new_lane }
         }
         Command::RunStop { lane } => {
             lane_exists(tx, lane)?;
@@ -603,6 +675,235 @@ fn apply(
             }
         },
     })
+}
+
+type HandoffSource = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
+/// S21 handoff: a sibling thread (same project, role, agent choice, workdir) whose first item is a
+/// code-assembled summary of the source thread, and which inherits the source's progress record so the
+/// first run's resume context carries the goal on.
+fn handoff_in_tx(
+    tx: &WriteTx<'_>,
+    ctx: &WriteCtx,
+    lane: &LaneId,
+    title: Option<&str>,
+) -> Result<LaneId, WErr> {
+    let src: Option<HandoffSource> = tx
+        .prepare_cached(
+            "SELECT kind, domain, title, project_id, role, agent_override_json, workdir_json
+             FROM lanes WHERE id = ?1",
+        )?
+        .query_row([&lane.0], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })
+        .optional()?;
+    let (kind, domain, old_title, project_id, role, agent_json, workdir_json) =
+        src.ok_or_else(|| err(ErrorCode::NotFound, format!("no such thread {lane}")))?;
+    let kind: ThreadKind = wire_parse(&kind).unwrap_or(ThreadKind::General);
+    if kind == ThreadKind::Feishu {
+        return Err(err(
+            ErrorCode::Forbidden,
+            "Feishu mirrors cannot be handed off",
+        ));
+    }
+    let role: RoleName = wire_parse(&role).unwrap_or(RoleName::Main);
+    if hub_only(role) || role_mode(role) == RoleMode::OneShot {
+        return Err(err(ErrorCode::Forbidden, "this role cannot hold a thread"));
+    }
+    let workdir: Option<WorkdirView> = workdir_json.and_then(|w| serde_json::from_str(&w).ok());
+    let base_title = old_title
+        .clone()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or_else(|| "线程".into());
+    let new_title: String = title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{base_title} · 交接"))
+        .chars()
+        .take(200)
+        .collect();
+
+    let summary = handoff_summary(tx, &lane.0, &base_title, workdir.as_ref())?;
+
+    // Main / task / action lanes hand off into an ordinary thread: the seat and task machinery stay
+    // with the source.
+    let mut spec = LaneSpec::new(
+        ids::new_thread_lane(),
+        ThreadKind::General,
+        wire_parse(&domain).unwrap_or(Domain::Work),
+        role,
+    );
+    spec.title = Some(new_title);
+    spec.project_id = project_id.map(ProjectId);
+    spec.workdir = workdir;
+    spec.created_by_device = Some(ctx.device.clone());
+    ensure_lane(tx, &spec)?;
+    if let Some(a) = agent_json {
+        tx.prepare_cached("UPDATE lanes SET agent_override_json = ?2 WHERE id = ?1")?
+            .execute(params![spec.id.0, a])?;
+    }
+    let now = tx.now();
+    tx.prepare_cached(
+        "INSERT INTO progress(lane, version, goal, done, next, constraints, run_id, updated_at)
+         SELECT ?2, 1, goal, done, next, constraints, NULL, ?3 FROM progress
+         WHERE lane = ?1 ORDER BY version DESC LIMIT 1",
+    )?
+    .execute(params![lane.0, spec.id.0, now])?;
+    tx.prepare_cached(
+        "INSERT INTO run_items(lane, run_id, node_item, kind, status, ts, ended_at, text)
+         VALUES (?1, NULL, 'handoff', 'assistant', 'done', ?2, ?2, ?3)",
+    )?
+    .execute(params![spec.id.0, now, summary])?;
+    tx.prepare_cached("UPDATE lanes SET last_item_at = ?2 WHERE id = ?1")?
+        .execute(params![spec.id.0, now])?;
+    Ok(spec.id)
+}
+
+fn clip(text: &str, max_chars: usize) -> String {
+    let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.chars().count() <= max_chars {
+        t
+    } else {
+        let mut s: String = t.chars().take(max_chars).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// The handoff text (S21): source, workdir, progress, the last exchanges and the files its tools
+/// edited, newest exchanges kept first when the budget runs out. Deterministic: no model call.
+fn handoff_summary(
+    tx: &WriteTx<'_>,
+    lane: &str,
+    title: &str,
+    workdir: Option<&WorkdirView>,
+) -> Result<String, WErr> {
+    let mut head = format!("交接自「{}」\n", clip(title, 80));
+    if let Some(w) = workdir {
+        head.push_str(&format!("目录：{}", w.path));
+        if let Some(b) = &w.branch {
+            head.push_str(&format!("（分支 {b}）"));
+        }
+        head.push('\n');
+    }
+    if let Some(p) = views::progress(tx, lane)? {
+        head.push_str("\n## 目标与进度\n");
+        for (label, v) in [
+            ("目标", &p.goal),
+            ("已完成", &p.done),
+            ("下一步", &p.next),
+            ("约束", &p.constraints),
+        ] {
+            if !v.trim().is_empty() {
+                head.push_str(&format!("{label}：{}\n", clip(v, 400)));
+            }
+        }
+    }
+
+    // Last exchanges: owner inputs and assistant replies, merged by time.
+    let mut turns: Vec<(i64, i64, String)> = Vec::new();
+    let mut stmt = tx.prepare_cached(
+        "SELECT ts, id, payload_json FROM inputs WHERE lane = ?1 AND kind = 'user'
+         ORDER BY ts DESC, id DESC LIMIT 8",
+    )?;
+    for row in stmt.query_map([lane], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })? {
+        let (ts, id, payload) = row?;
+        let text = serde_json::from_str::<serde_json::Value>(&payload)
+            .ok()
+            .and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_owned))
+            .unwrap_or_default();
+        if !text.trim().is_empty() {
+            turns.push((ts, id, format!("- 我：{}", clip(&text, 300))));
+        }
+    }
+    let mut stmt = tx.prepare_cached(
+        "SELECT ts, id, text FROM run_items WHERE lane = ?1 AND kind = 'assistant'
+           AND text IS NOT NULL AND text <> ''
+         ORDER BY ts DESC, id DESC LIMIT 8",
+    )?;
+    for row in stmt.query_map([lane], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })? {
+        let (ts, id, text) = row?;
+        turns.push((ts, id, format!("- 助手：{}", clip(&text, 300))));
+    }
+    turns.sort_by_key(|t| std::cmp::Reverse((t.0, t.1)));
+
+    let mut files: Vec<String> = Vec::new();
+    for f in views::lane_tool_diff(tx, lane)?.files {
+        if !files.contains(&f.path) {
+            files.push(f.path);
+        }
+    }
+    let files_block = if files.is_empty() {
+        String::new()
+    } else {
+        let shown = files.len().min(20);
+        let mut b = String::from("\n## 改过的文件\n");
+        for f in &files[..shown] {
+            b.push_str(&format!("- {}\n", clip(f, 160)));
+        }
+        if files.len() > shown {
+            b.push_str(&format!("- …另外 {} 个\n", files.len() - shown));
+        }
+        b
+    };
+
+    // Newest exchanges first into the budget, then printed oldest first.
+    let mut budget = HANDOFF_SUMMARY_BUDGET
+        .saturating_sub(head.len() + files_block.len() + "\n## 最近对话\n".len());
+    let mut kept: Vec<&str> = Vec::new();
+    for (_, _, line) in &turns {
+        if line.len() + 1 > budget {
+            break;
+        }
+        budget -= line.len() + 1;
+        kept.push(line);
+    }
+    let mut out = head;
+    if !kept.is_empty() {
+        out.push_str("\n## 最近对话\n");
+        for line in kept.iter().rev() {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str(&files_block);
+    if out.len() > HANDOFF_SUMMARY_BUDGET {
+        let mut cut = HANDOFF_SUMMARY_BUDGET;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+    }
+    Ok(out.trim_end().to_owned())
 }
 
 fn command_name(cmd: &Command) -> String {

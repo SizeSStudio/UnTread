@@ -19,6 +19,7 @@ pub const fn format_event_category(category: ProjectEventCategory) -> &'static s
         ProjectEventCategory::Patrol => "巡检",
         ProjectEventCategory::Note => "备注",
         ProjectEventCategory::External => "外部",
+        ProjectEventCategory::Milestone => "里程碑",
         ProjectEventCategory::Other => "动态",
     }
 }
@@ -50,6 +51,7 @@ pub const fn event_category_slug(category: ProjectEventCategory) -> &'static str
         ProjectEventCategory::Patrol => "patrol",
         ProjectEventCategory::Note => "note",
         ProjectEventCategory::External => "external",
+        ProjectEventCategory::Milestone => "milestone",
         ProjectEventCategory::Other => "other",
     }
 }

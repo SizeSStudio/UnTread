@@ -38,7 +38,7 @@ use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
 use ut_protocol::api::stream::Delta;
 use ut_protocol::api::types::{
-    AgentSpec, ClientOpId, Component, DeviceId, DeviceRole, RoleName, RunId, SecretToken,
+    AgentSpec, ClientOpId, Component, DeviceId, DeviceRole, LaneId, RoleName, RunId, SecretToken,
     VersionReport,
 };
 use ut_protocol::api::views::{ComponentState, ComponentStatus, EntityView, HubInfo, HubStatus};
@@ -89,6 +89,16 @@ pub trait NodeEntry: Send + Sync + 'static {
 
     /// The device was removed: drop its link now.
     fn kick(&self, _device: &DeviceId) {}
+
+    /// A node holds a live session for `lane`: `Some(busy)`; `None` = no session anywhere.
+    fn lane_session_busy(&self, _lane: &LaneId) -> Option<bool> {
+        None
+    }
+
+    /// Ask the node holding `lane`'s session to compact it. `false` = no session or the node is gone.
+    fn compact_lane(&self, _lane: &LaneId, _instructions: Option<String>) -> bool {
+        false
+    }
 
     /// Runs a light-role one-shot prompt on the best online node (used by `OutboxAiRevise`).
     fn one_shot(
@@ -502,6 +512,28 @@ impl Api {
 }
 
 /// 32 bytes from the OS CSPRNG (bridge tokens, invite secrets, nonces).
+/// A write as `device` without a client session (tests in other modules: the node link, MCP).
+#[cfg(test)]
+pub(crate) async fn write_as(
+    api: &Api,
+    device: &str,
+    op: &str,
+    cmd: ut_protocol::api::Command,
+) -> ut_protocol::api::Reply {
+    let ctx = WriteCtx {
+        device: DeviceId(device.into()),
+        client_op_id: ClientOpId(op.into()),
+        surface: "desktop".into(),
+    };
+    write::write(api, ctx, 1, cmd).await
+}
+
+/// A query without a client session (tests in other modules).
+#[cfg(test)]
+pub(crate) async fn query_as(api: &Api, q: ut_protocol::api::Query) -> ut_protocol::api::Reply {
+    query::query(api, q).await
+}
+
 pub(crate) fn random_secret() -> [u8; 32] {
     devices::random_bytes::<32>()
 }

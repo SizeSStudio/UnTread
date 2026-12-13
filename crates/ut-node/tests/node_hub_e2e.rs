@@ -6,8 +6,8 @@
 //! - Unknown future `HubToNode` variant is tolerated; unknown `NodeCmd` returns `Rejected`
 //! - `RulesSync` sent twice verifying idempotency, `ProjectWatch`, `Probe`, `OneShot` (refusing
 //!   `pi`/`agy`, accepting `claude-agent-acp` with `HubToNode::Blob` data payload & missing-blob
-//!   rejection), `StartSession(ReadOnly)` refusing `agy`, `Answer` & `TurnInput.attachments`
-//!   explicitly rejected
+//!   rejection), `StartSession(ReadOnly)` refusing `agy`, `Answer` rejected, a turn whose attachment
+//!   blob never arrived refused; attachments that did arrive reach the agent as files and ACP blocks
 //! - `StartSession` -> `Prompt` (rotating bridge token + rejecting overlapping non-interject
 //!   `Prompt` + unique snapshot seq) -> `RunCommand` -> `Compact` -> `Release` -> `SeatRevoke`
 //! - Short `heartbeat_ms`/`lease_ms` daemon-level tests: `Heartbeat` + `HeartbeatAck`, disconnect
@@ -728,7 +728,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
         }
 
         // 7. Follow-up Prompt(interject=false) rotates bridge token & produces distinct snapshot seq (O & S).
-        // First verify attachments are rejected (R).
+        // First: an attachment the hub never streamed refuses the turn (the hub retries with the blob).
         hub.send(&HubToNode::Command(NodeCommand {
             id: "cmd-prompt-attach".into(),
             cmd: NodeCmd::Prompt {
@@ -846,6 +846,7 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
                     attempt: 1,
                     epoch: Some(1),
                 },
+                instructions: None,
             },
         }))
         .await;
@@ -854,7 +855,10 @@ async fn node_v1_full_lifecycle_over_noise_relay_with_fake_acp() {
         while !saw_compact_ok {
             match hub.recv().await {
                 NodeFrame::Result(r) if r.id == "cmd-compact" => {
-                    assert!(matches!(r.outcome, CommandOutcome::Ok), "{r:?}");
+                    assert!(
+                        matches!(r.outcome, CommandOutcome::Compacted { .. }),
+                        "{r:?}"
+                    );
                     saw_compact_ok = true;
                 }
                 NodeFrame::Event(ef) => {
@@ -6057,6 +6061,330 @@ async fn failed_probe_is_retried_and_reported_and_only_claude_gets_the_provider_
                 .unwrap();
             let _ = shutdown_tx.send(());
             let _ = node_task.await;
+        },
+    )
+    .await;
+}
+
+/// Turn attachments end to end: blobs streamed ahead of `StartSession` and of a follow-up `Prompt`
+/// land as files under the session's attachment directory, reach the agent as a native image block
+/// (when its `initialize` takes images) plus path notes and inlined text, are referenced by path only
+/// for an agent without image support, and are gone once the session is released.
+#[tokio::test]
+async fn turn_attachments_reach_the_agent_as_files_and_acp_blocks() {
+    common::run_bounded(
+        "turn_attachments_reach_the_agent_as_files_and_acp_blocks",
+        async move {
+            let tmp = TempDir::new().unwrap();
+            let home = tmp.path().join("home");
+            let cache = tmp.path().join("cache");
+            let work = tmp.path().join("work");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&cache).unwrap();
+            std::fs::create_dir_all(&work).unwrap();
+
+            let (relay_addr, _relay_stop) = start_loopback_relay().await;
+            let hub_kp = StaticKeypair::generate().unwrap();
+            let cid = ChannelId::random().unwrap();
+            let url = format!("ws://{relay_addr}/v1/channel/{cid}");
+            let identity = NodeIdentity::load_or_create(&cache.join("node.key")).unwrap();
+            let expected_pub = identity.public_key_b64();
+            let hub_id = derive_hub_id(hub_kp.public_key());
+            let device_id = DeviceId("dev_node_attach".into());
+
+            let png1: Vec<u8> = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR-one".to_vec();
+            let png2: Vec<u8> = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR-two".to_vec();
+            let note: Vec<u8> = "notes: ship the demo build\n".as_bytes().to_vec();
+            let attach_root = cache.join("attachments").join("th_attach");
+
+            let start_cmd = |id: &str, lane: &str, agent: &str, run: &str, refs: Vec<BlobRef>| {
+                HubToNode::Command(NodeCommand {
+                    id: id.into(),
+                    cmd: NodeCmd::StartSession(Box::new(StartSession {
+                        fence: Fence {
+                            lane: LaneId(lane.into()),
+                            run: RunId(run.into()),
+                            attempt: 1,
+                            epoch: None,
+                        },
+                        role: RoleName::Main,
+                        agent: AgentSpec {
+                            agent: AgentId(agent.into()),
+                            model: None,
+                            thinking: None,
+                        },
+                        mode: SessionMode::Widest,
+                        workdir: WorkdirSpec {
+                            path: None,
+                            remote: None,
+                            branch: None,
+                            worktree: false,
+                        },
+                        resume: None,
+                        injection: Injection {
+                            system: "sys".into(),
+                            resume_context: None,
+                            progress: None,
+                        },
+                        bridge: BridgeGrant {
+                            token: SecretToken(format!("ut1.{run}.secret")),
+                            expires_at: 9_999_999_999_000,
+                        },
+                        input: TurnInput {
+                            text: "look at these".into(),
+                            attachments: refs,
+                            inputs: vec![],
+                        },
+                        headless: false,
+                    })),
+                })
+            };
+
+            let hub_url = url.clone();
+            let hub_id_c = hub_id.clone();
+            let dev_id_c = device_id.clone();
+            let hub_kp_task = hub_kp.clone();
+            let (png1_c, png2_c, note_c, root_c) = (
+                png1.clone(),
+                png2.clone(),
+                note.clone(),
+                attach_root.clone(),
+            );
+            let hub_task = tokio::spawn(async move {
+                let mut hub = FakeHubConn::accept(&hub_url, cid, &hub_kp_task).await;
+                handshake_welcome(
+                    &mut hub,
+                    &expected_pub,
+                    &hub_id_c,
+                    &dev_id_c,
+                    60_000,
+                    45_000,
+                    None,
+                )
+                .await;
+
+                // Collect one turn: the `blocks:` report, the commands seen, and the TurnEnded.
+                async fn turn(hub: &mut FakeHubConn, cmd_id: &str, lane: &str) -> (Value, bool) {
+                    let (mut report, mut ok, mut ended, mut commands) = (None, false, false, false);
+                    let mut said = String::new();
+                    while !(ok && ended) {
+                        match hub.recv().await {
+                            NodeFrame::Result(r) if r.id == cmd_id => {
+                                assert!(matches!(r.outcome, CommandOutcome::Ok), "{r:?}");
+                                ok = true;
+                            }
+                            NodeFrame::Event(ef) if ef.fence.lane.0 == lane => match ef.event {
+                                AgentEvent::MessageChunk { text, .. } => said.push_str(&text),
+                                AgentEvent::Commands { commands: c } => commands |= !c.is_empty(),
+                                AgentEvent::TurnEnded { .. } => ended = true,
+                                _ => {}
+                            },
+                            NodeFrame::Heartbeat(_)
+                            | NodeFrame::Probes { .. }
+                            | NodeFrame::Version(_) => {}
+                            other => panic!("unexpected frame during attachment turn: {other:?}"),
+                        }
+                        if report.is_none()
+                            && let Some(j) = said.strip_prefix("blocks:")
+                            && let Ok(v) = serde_json::from_str::<Value>(j)
+                        {
+                            report = Some(v);
+                        }
+                    }
+                    (report.expect("agent reported its prompt blocks"), commands)
+                }
+                fn texts(report: &Value) -> String {
+                    report
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+                fn images(report: &Value) -> Vec<String> {
+                    report
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|b| b["type"] == "image")
+                        .map(|b| b["mimeType"].as_str().unwrap().to_string())
+                        .collect()
+                }
+                fn noted_path(text: &str, tag: &str) -> std::path::PathBuf {
+                    let at = text
+                        .find(tag)
+                        .unwrap_or_else(|| panic!("no {tag} in {text}"))
+                        + tag.len();
+                    let rest = &text[at..];
+                    let end = rest.find([']', ' ']).unwrap();
+                    std::path::PathBuf::from(&rest[..end])
+                }
+
+                // StartSession with a PNG and a text file (the text one listed twice: sent once).
+                let (png1_ref, png1_chunk) = make_blob_chunk(&png1_c);
+                let (note_ref, note_chunk) = make_blob_chunk(&note_c);
+                hub.send(&HubToNode::Blob(png1_chunk)).await;
+                hub.send(&HubToNode::Blob(note_chunk.clone())).await;
+                hub.send(&start_cmd(
+                    "cmd-attach-start",
+                    "th_attach",
+                    "claude-agent-acp",
+                    "run-a1",
+                    vec![png1_ref, note_ref.clone(), note_ref.clone()],
+                ))
+                .await;
+                let (report, commands) = turn(&mut hub, "cmd-attach-start", "th_attach").await;
+                assert!(commands, "the session's slash commands go up with the turn");
+                assert_eq!(images(&report), vec!["image/png"]);
+                let t = texts(&report);
+                assert!(t.starts_with("look at these"), "{t}");
+                assert!(
+                    t.contains("notes: ship the demo build"),
+                    "text attachment inlined: {t}"
+                );
+                let img = noted_path(&t, "[附件图片: ");
+                let txt = noted_path(&t, "[附件文件: ");
+                assert!(
+                    img.starts_with(&root_c) && img.extension().unwrap() == "png",
+                    "{img:?}"
+                );
+                assert_eq!(std::fs::read(&img).unwrap(), png1_c);
+                assert_eq!(std::fs::read(&txt).unwrap(), note_c);
+                assert_eq!(
+                    t.matches("[附件文件: ").count(),
+                    1,
+                    "duplicate refs are one attachment"
+                );
+
+                // Follow-up Prompt with a new PNG and the text again.
+                let (png2_ref, png2_chunk) = make_blob_chunk(&png2_c);
+                hub.send(&HubToNode::Blob(png2_chunk)).await;
+                hub.send(&HubToNode::Blob(note_chunk)).await;
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-attach-prompt".into(),
+                    cmd: NodeCmd::Prompt {
+                        fence: Fence {
+                            lane: LaneId("th_attach".into()),
+                            run: RunId("run-a2".into()),
+                            attempt: 1,
+                            epoch: None,
+                        },
+                        input: TurnInput {
+                            text: "and this one".into(),
+                            attachments: vec![png2_ref, note_ref],
+                            inputs: vec![],
+                        },
+                        interject: false,
+                        bridge: Some(BridgeGrant {
+                            token: SecretToken("ut1.run-a2.secret".into()),
+                            expires_at: 9_999_999_999_000,
+                        }),
+                    },
+                }))
+                .await;
+                let (report2, _) = turn(&mut hub, "cmd-attach-prompt", "th_attach").await;
+                assert_eq!(images(&report2), vec!["image/png"]);
+                let t2 = texts(&report2);
+                let img2 = noted_path(&t2, "[附件图片: ");
+                assert_ne!(img2, img, "each turn's files get their own names");
+                assert_eq!(std::fs::read(&img2).unwrap(), png2_c);
+                assert!(
+                    img.exists(),
+                    "earlier turns' files stay while the session lives"
+                );
+
+                // An agent without image support gets the image by path and size only.
+                let (png_ref, png_chunk) = make_blob_chunk(&png1_c);
+                hub.send(&HubToNode::Blob(png_chunk)).await;
+                hub.send(&start_cmd(
+                    "cmd-noimg",
+                    "th_noimg",
+                    "agy",
+                    "run-n1",
+                    vec![png_ref],
+                ))
+                .await;
+                let (report3, _) = turn(&mut hub, "cmd-noimg", "th_noimg").await;
+                assert!(images(&report3).is_empty());
+                assert!(texts(&report3).contains(&format!("({} bytes)]", png1_c.len())));
+
+                // Released: the session's attachment files go with it.
+                hub.send(&HubToNode::Command(NodeCommand {
+                    id: "cmd-attach-release".into(),
+                    cmd: NodeCmd::Release {
+                        fence: Fence {
+                            lane: LaneId("th_attach".into()),
+                            run: RunId("run-a2".into()),
+                            attempt: 1,
+                            epoch: None,
+                        },
+                    },
+                }))
+                .await;
+                let res = next_result(&mut hub).await;
+                assert!(matches!(res.outcome, CommandOutcome::Ok), "{res:?}");
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while root_c.exists() && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                assert!(
+                    !root_c.exists(),
+                    "attachment files removed with the session"
+                );
+            });
+
+            let mut agents = HashMap::new();
+            agents.insert(
+                AgentId("claude-agent-acp".into()),
+                fake(
+                    AgentKind::ClaudeAgentAcp,
+                    json!({ "prompt_images": true, "turns": [[ {"prompt_blocks": true} ]] }),
+                ),
+            );
+            agents.insert(
+                AgentId("agy".into()),
+                fake(
+                    AgentKind::Agy,
+                    json!({ "turns": [[ {"prompt_blocks": true} ]] }),
+                ),
+            );
+            let mut runtime = NodeRuntime::new(NodeConfig {
+                platform: "macos".into(),
+                home_dir: home,
+                cache_dir: cache,
+                node_exe: PathBuf::from(env!("CARGO_BIN_EXE_ut-node")),
+                expect_hub: Some(hub_id),
+                headless: false,
+                agents,
+                supervisor: SupervisorConfig::default(),
+                rollover: RolloverConfig::default(),
+                run_command_timeout: DEFAULT_RUN_COMMAND_TIMEOUT,
+                run_command_max_output_bytes: DEFAULT_RUN_COMMAND_MAX_OUTPUT_BYTES,
+                probe_on_connect: false,
+                probe: ut_node::probes::ProbeOptions::default(),
+            });
+            let hello = runtime.build_hello(false).await;
+            let mut link = RelayLink::connect(&url, cid, hub_kp.public_key())
+                .await
+                .unwrap();
+            let welcome = link
+                .authenticate(hello, device_id, &identity)
+                .await
+                .unwrap();
+            let (shutdown_tx, shutdown_rx) = oneshot::channel();
+            let node_task = tokio::spawn(async move {
+                let _ = runtime.run_loop(&mut link, welcome, shutdown_rx).await;
+                runtime.shutdown_all().await;
+                link.close().await;
+            });
+            tokio::time::timeout(Duration::from_secs(30), hub_task)
+                .await
+                .expect("hub task timed out")
+                .unwrap();
+            let _ = shutdown_tx.send(());
+            let _ = node_task.await;
+            let _ = work;
         },
     )
     .await;

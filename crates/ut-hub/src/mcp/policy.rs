@@ -178,6 +178,16 @@ pub fn evaluate_tool(origin: OriginKind, scope: SelfScope, tool: ToolId) -> Tool
             }
         }
 
+        // Project timeline writes: owner in DM/client may write any project; everyone else only from a
+        // work-domain lane, and only that lane's own project when it has one (`exec_project_event_add`).
+        ToolId::ProjectEventAdd => match (origin, scope) {
+            (Owner, Full) => ToolAccess::Full,
+            (Owner, Item) | (Job | System, Full | Item) => ToolAccess::Scoped,
+            (Other, _) | (_, NoSelf) => {
+                ToolAccess::Deny("project_event_add is not available in other users' sessions")
+            }
+        },
+
         // Events query: Owner+Full sees all domains; Owner+Item / Job / System see `work` domain only.
         ToolId::EventsQuery => match (origin, scope) {
             (Owner, Full) => ToolAccess::Full,

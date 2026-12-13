@@ -236,6 +236,13 @@ impl Redactor {
             AgentEvent::Error { message, .. } => {
                 *message = self.redact(message);
             }
+            // Slash command names are agent-defined identifiers, but run them through anyway: a
+            // misbehaving agent must not get a secret into `lanes.available_commands_json`.
+            AgentEvent::Commands { commands } => {
+                for c in commands {
+                    *c = self.redact(c);
+                }
+            }
             AgentEvent::SessionStarted { .. }
             | AgentEvent::InterjectResult { .. }
             | AgentEvent::Usage { .. }

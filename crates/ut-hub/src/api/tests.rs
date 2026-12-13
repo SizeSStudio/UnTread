@@ -568,6 +568,8 @@ async fn threads_blobs_and_unhandled_commands() {
                 role: None,
                 agent: None,
                 workdir: None,
+                branch: None,
+                worktree: false,
             },
         )
         .await,
@@ -606,6 +608,8 @@ async fn threads_blobs_and_unhandled_commands() {
                 role: Some(RoleName::Triage),
                 agent: None,
                 workdir: None,
+                branch: None,
+                worktree: false,
             },
         )
         .await,
@@ -1901,6 +1905,212 @@ async fn diff_query_folds_recorded_tool_diffs_for_the_lane() {
     let e = error(
         c.query(Query::Diff {
             lane: LaneId("no_such_lane".into()),
+        })
+        .await,
+    );
+    assert_eq!(e.code, ErrorCode::NotFound);
+}
+
+/// S21 handoff: a sibling thread in the same project / workdir / agent choice, opened with a
+/// code-assembled summary of the source (progress, recent exchanges, edited files) as its first item
+/// and the source's progress carried over; compaction without a live session says so.
+#[tokio::test]
+async fn thread_handoff_carries_a_summary_and_compact_needs_a_session() {
+    let h = hub().await;
+    let (mut c, _, _) = ready(&h).await;
+    exec(
+        &h.api,
+        "INSERT INTO projects(id, slug, name, root_path, default_role, created_at, updated_at)
+         VALUES ('pj_demo', 'demo', 'Demo', '/work/demo', 'main', 1, 1);"
+            .into(),
+    )
+    .await;
+    let ack = written(
+        c.write(
+            "h1",
+            Command::ThreadCreate {
+                project: Some(ProjectId("pj_demo".into())),
+                title: Some("Release prep".into()),
+                role: None,
+                agent: Some(AgentSpec {
+                    agent: AgentId("claude-agent-acp".into()),
+                    model: None,
+                    thinking: None,
+                }),
+                workdir: None,
+                branch: Some("feat/release".into()),
+                worktree: true,
+            },
+        )
+        .await,
+    );
+    let WriteResult::ThreadCreated { lane } = ack.result else {
+        panic!("{ack:?}")
+    };
+    let l = lane.0.clone();
+    let tool = serde_json::json!({
+        "title": "edit", "kind": "edit",
+        "diff": { "files": [{ "path": "src/release.rs", "added": 3, "removed": 1 }] }
+    })
+    .to_string();
+    exec(
+        &h.api,
+        format!(
+            "INSERT INTO inputs(lane, kind, source, source_msg_id, origin_kind, origin_label, payload_json, status, ts)
+             VALUES ('{l}', 'user', 'console', 'x:1', 'owner', 'owner@desktop', '{{\"text\":\"bump the version and tag it\"}}', 'done', 10);
+             INSERT INTO run_items(lane, kind, status, ts, text) VALUES ('{l}', 'assistant', 'done', 20, 'Bumped to 1.4.0; tag pending review.');
+             INSERT INTO run_items(lane, kind, status, ts, tool_json) VALUES ('{l}', 'tool', 'done', 21, '{tool}');
+             INSERT INTO progress(lane, version, goal, done, next, constraints, updated_at)
+             VALUES ('{l}', 1, 'Ship 1.4.0', 'version bumped', 'tag after review', '', 22);"
+        ),
+    )
+    .await;
+
+    let ack = written(
+        c.write(
+            "h2",
+            Command::ThreadHandoff {
+                lane: lane.clone(),
+                title: None,
+            },
+        )
+        .await,
+    );
+    let WriteResult::ThreadCreated { lane: new_lane } = ack.result else {
+        panic!("{ack:?}")
+    };
+    assert_ne!(new_lane, lane);
+    let Reply::Ok {
+        result: QueryResult::ThreadGet(t),
+    } = c
+        .query(Query::ThreadGet {
+            lane: new_lane.clone(),
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(t.title.as_deref(), Some("Release prep · 交接"));
+    assert_eq!(t.project_id, Some(ProjectId("pj_demo".into())));
+    assert_eq!(
+        t.agent_override.map(|a| a.agent.0).as_deref(),
+        Some("claude-agent-acp")
+    );
+    let wd = t.workdir.expect("workdir carried");
+    assert_eq!(
+        (wd.path.as_str(), wd.branch.as_deref(), wd.worktree),
+        ("/work/demo", Some("feat/release"), true)
+    );
+    let Reply::Ok {
+        result: QueryResult::ThreadItems(page),
+    } = c
+        .query(Query::ThreadItems {
+            lane: new_lane.clone(),
+            before: None,
+            limit: None,
+        })
+        .await
+    else {
+        panic!()
+    };
+    assert_eq!(page.items.len(), 1);
+    let item = &page.items[0];
+    assert_eq!(item.kind, ut_protocol::api::views::ItemKind::Assistant);
+    let text = item.text.as_deref().unwrap_or_default();
+    for want in [
+        "交接自「Release prep」",
+        "目录：/work/demo（分支 feat/release）",
+        "目标：Ship 1.4.0",
+        "- 我：bump the version and tag it",
+        "- 助手：Bumped to 1.4.0",
+        "- src/release.rs",
+    ] {
+        assert!(text.contains(want), "missing {want:?} in:\n{text}");
+    }
+    assert!(
+        text.find("- 我：").unwrap() < text.find("- 助手：").unwrap(),
+        "oldest first"
+    );
+    assert!(text.len() <= 4096);
+    let Reply::Ok {
+        result: QueryResult::Progress(p),
+    } = c.query(Query::Progress { lane: new_lane }).await
+    else {
+        panic!("progress not carried over")
+    };
+    assert_eq!(p.goal, "Ship 1.4.0");
+
+    // A custom title wins; an unknown source thread is NotFound.
+    let ack = written(
+        c.write(
+            "h3",
+            Command::ThreadHandoff {
+                lane: lane.clone(),
+                title: Some("Tagging".into()),
+            },
+        )
+        .await,
+    );
+    assert!(matches!(ack.result, WriteResult::ThreadCreated { .. }));
+    let e = error(
+        c.write(
+            "h4",
+            Command::ThreadHandoff {
+                lane: LaneId("th_missing".into()),
+                title: None,
+            },
+        )
+        .await,
+    );
+    assert_eq!(e.code, ErrorCode::NotFound);
+
+    // No node holds a session for it: compaction is unavailable, with the reason.
+    let e = error(
+        c.write(
+            "h5",
+            Command::ThreadCompact {
+                lane,
+                instructions: None,
+            },
+        )
+        .await,
+    );
+    assert_eq!(e.code, ErrorCode::Unavailable);
+    assert!(e.message.contains("没有活跃会话"), "{}", e.message);
+
+    // A branch without any working directory is refused.
+    let e = error(
+        c.write(
+            "h6",
+            Command::ThreadCreate {
+                project: None,
+                title: None,
+                role: None,
+                agent: None,
+                workdir: None,
+                branch: Some("feat/x".into()),
+                worktree: false,
+            },
+        )
+        .await,
+    );
+    assert_eq!(e.code, ErrorCode::BadRequest);
+
+    // Skills: always lists the hub's own MCP server, never anything secret-shaped.
+    let Reply::Ok {
+        result: QueryResult::SkillsList(s),
+    } = c.query(Query::SkillsList { project: None }).await
+    else {
+        panic!("skills list failed")
+    };
+    assert!(
+        s.mcp_servers
+            .iter()
+            .any(|m| m.name == "untread" && m.enabled)
+    );
+    let e = error(
+        c.query(Query::SkillsList {
+            project: Some(ProjectId("pj_none".into())),
         })
         .await,
     );

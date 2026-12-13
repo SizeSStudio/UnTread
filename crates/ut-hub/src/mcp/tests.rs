@@ -585,24 +585,24 @@ async fn timer_run_with_owner_interjection_still_denies_self_profile() {
 /// Hand-written expectation table (review #17): NOT derived from `evaluate_tool`.
 /// Columns follow `ToolId::ALL`: whoami send self_profile self_read self_write self_list
 /// memory_read memory_write memory_search rules_read rules_write progress_update progress_get
-/// events_query messages_search waiting_list roles_list. F = full, S = scoped, D = denied.
+/// events_query messages_search waiting_list roles_list project_event_add. F = full, S = scoped, D = denied.
 const MATRIX: [(OriginKind, Venue, &str); 16] = [
-    (OriginKind::Owner, Venue::Client, "FFFFFFFFFFFFFFFFF"),
-    (OriginKind::Owner, Venue::Dm, "FFFFFFFFFFFFFFFFF"),
-    (OriginKind::Owner, Venue::Group, "FFDSDSSSSFDFSSSSF"),
-    (OriginKind::Owner, Venue::Workbench, "FFDSDSSSSFDFSSSSF"),
-    (OriginKind::Job, Venue::Client, "FFDDDSSSSFDFSSSSF"),
-    (OriginKind::Job, Venue::Dm, "FFDDDSSSSFDFSSSSF"),
-    (OriginKind::Job, Venue::Group, "FFDDDSSSSFDFSSSSF"),
-    (OriginKind::Job, Venue::Workbench, "FFDDDSSSSFDFSSSSF"),
-    (OriginKind::System, Venue::Client, "FFDDDSSSSFDFSSSSF"),
-    (OriginKind::System, Venue::Dm, "FFDDDSSSSFDFSSSSF"),
-    (OriginKind::System, Venue::Group, "FFDDDSSSSFDFSSSSF"),
-    (OriginKind::System, Venue::Workbench, "FFDDDSSSSFDFSSSSF"),
-    (OriginKind::Other, Venue::Client, "FDDDDDDDDDDDDDDDD"),
-    (OriginKind::Other, Venue::Dm, "FDDDDDDDDDDDDDDDD"),
-    (OriginKind::Other, Venue::Group, "FDDDDDDDDDDDDDDDD"),
-    (OriginKind::Other, Venue::Workbench, "FDDDDDDDDDDDDDDDD"),
+    (OriginKind::Owner, Venue::Client, "FFFFFFFFFFFFFFFFFF"),
+    (OriginKind::Owner, Venue::Dm, "FFFFFFFFFFFFFFFFFF"),
+    (OriginKind::Owner, Venue::Group, "FFDSDSSSSFDFSSSSFS"),
+    (OriginKind::Owner, Venue::Workbench, "FFDSDSSSSFDFSSSSFS"),
+    (OriginKind::Job, Venue::Client, "FFDDDSSSSFDFSSSSFS"),
+    (OriginKind::Job, Venue::Dm, "FFDDDSSSSFDFSSSSFS"),
+    (OriginKind::Job, Venue::Group, "FFDDDSSSSFDFSSSSFS"),
+    (OriginKind::Job, Venue::Workbench, "FFDDDSSSSFDFSSSSFS"),
+    (OriginKind::System, Venue::Client, "FFDDDSSSSFDFSSSSFS"),
+    (OriginKind::System, Venue::Dm, "FFDDDSSSSFDFSSSSFS"),
+    (OriginKind::System, Venue::Group, "FFDDDSSSSFDFSSSSFS"),
+    (OriginKind::System, Venue::Workbench, "FFDDDSSSSFDFSSSSFS"),
+    (OriginKind::Other, Venue::Client, "FDDDDDDDDDDDDDDDDD"),
+    (OriginKind::Other, Venue::Dm, "FDDDDDDDDDDDDDDDDD"),
+    (OriginKind::Other, Venue::Group, "FDDDDDDDDDDDDDDDDD"),
+    (OriginKind::Other, Venue::Workbench, "FDDDDDDDDDDDDDDDDD"),
 ];
 
 #[tokio::test]
@@ -3324,4 +3324,141 @@ async fn warm_token_lists_only_while_its_session_is_current_and_calls_nothing() 
     )
     .await;
     assert!(!fx.call(&warm, "tools/list", json!({})).await.ok);
+}
+
+/// `project_event_add`: an agent's timeline entry lands in `project_events` (source `agent`, its
+/// thread linked), shows in the project's timeline at once and marks the project changed. A scoped
+/// run writes only its own project from a work thread; categories and projects are checked.
+#[tokio::test]
+async fn project_event_add_persists_and_shows_on_the_timeline() {
+    let fx = TestFixture::new();
+    fx.sql(
+        "INSERT INTO projects(id, slug, name, root_path, created_at, updated_at) VALUES
+           ('pj_demo', 'demo', 'Demo', '/x', 0, 0),
+           ('pj_other', 'other', 'Other', '/y', 0, 0)",
+        Vec::new(),
+    )
+    .await;
+    let job = issue_in_demo_project(&fx, "r_pe_job", OriginKind::Job).await;
+    let before = fx
+        .count("SELECT COALESCE(MAX(seq), 0) FROM change_log")
+        .await;
+    let res = fx
+        .call(
+            &job,
+            "untread.project_event_add",
+            json!({
+                "project_id": "pj_demo",
+                "category": "Milestone",
+                "title": "Beta build shipped to testers",
+                "summary": "Beta build shipped; feedback form is open.",
+                "quote": "beta is out",
+                "occurred_at": 1765000000000i64
+            }),
+        )
+        .await;
+    assert!(res.ok, "{res:?}");
+    assert_eq!(res.result["project_id"], "pj_demo");
+    assert_eq!(res.result["category"], "milestone");
+    let id = res.result["id"].as_str().unwrap().to_owned();
+    assert!(id.starts_with("pe_"), "{id}");
+
+    let events = fx
+        .store
+        .read(|c| {
+            crate::api::views::project_events(c, Some("pj_demo"), 10).map_err(StoreError::from)
+        })
+        .await
+        .unwrap();
+    let ev = events.iter().find(|e| e.id == id).expect("on the timeline");
+    assert_eq!(
+        ev.category,
+        ut_protocol::api::views::ProjectEventCategory::Milestone
+    );
+    assert_eq!(ev.source, "agent");
+    assert_eq!(ev.title, "Beta build shipped to testers");
+    assert_eq!(ev.occurred_at, 1_765_000_000_000);
+    assert_eq!(
+        ev.thread_id.as_ref().map(|l| l.0.as_str()),
+        Some("th_p_r_pe_job")
+    );
+    assert_eq!(ev.quote.as_deref(), Some("beta is out"));
+    assert!(
+        fx.count("SELECT COUNT(*) FROM change_log WHERE entity = 'project' AND ref = 'pj_demo'")
+            .await
+            >= 1
+    );
+    assert!(
+        fx.count("SELECT COALESCE(MAX(seq), 0) FROM change_log")
+            .await
+            > before
+    );
+
+    // Checked: category, project, and (scoped) the thread's own project.
+    let bad = fx
+        .call(
+            &job,
+            "project_event_add",
+            json!({ "project_id": "pj_demo", "category": "gossip", "title": "x" }),
+        )
+        .await;
+    assert!(!bad.ok);
+    assert!(
+        bad.result.to_string().contains("invalid category"),
+        "{bad:?}"
+    );
+    let unknown = fx
+        .call(
+            &job,
+            "project_event_add",
+            json!({ "project_id": "pj_nope", "category": "note", "title": "x" }),
+        )
+        .await;
+    assert!(!unknown.ok);
+    assert!(
+        unknown.result.to_string().contains("unknown project"),
+        "{unknown:?}"
+    );
+    let foreign = fx
+        .call(
+            &job,
+            "project_event_add",
+            json!({ "project_id": "pj_other", "category": "note", "title": "x" }),
+        )
+        .await;
+    assert!(!foreign.ok);
+    assert!(foreign.result.to_string().contains("denied"), "{foreign:?}");
+
+    // A job on a personal thread can't write work timelines; the owner in the client can.
+    let personal = fx
+        .issue("r_pe_personal", OriginKind::Job, Venue::Client, None)
+        .await;
+    let denied = fx
+        .call(
+            &personal,
+            "project_event_add",
+            json!({ "project_id": "pj_demo", "category": "note", "title": "x" }),
+        )
+        .await;
+    assert!(!denied.ok);
+    assert!(
+        denied.result.to_string().contains("work-domain"),
+        "{denied:?}"
+    );
+    let owner = fx
+        .issue("r_pe_owner", OriginKind::Owner, Venue::Client, None)
+        .await;
+    let ok = fx
+        .call(
+            &owner,
+            "project_event_add",
+            json!({ "project_id": "pj_other", "category": "decision", "title": "Pick the vendor" }),
+        )
+        .await;
+    assert!(ok.ok, "{ok:?}");
+    assert_eq!(
+        fx.count("SELECT COUNT(*) FROM project_events WHERE source = 'agent'")
+            .await,
+        2
+    );
 }

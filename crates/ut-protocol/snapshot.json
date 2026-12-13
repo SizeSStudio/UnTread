@@ -485,6 +485,44 @@
                 "integer",
                 "null"
               ]
+            },
+            "size": {
+              "description": "上下文窗口上限（`usage_update.size`）。",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "used": {
+              "description": "上下文已用 token（ACP `usage_update.used`，累计占用，不是本轮花费）。",
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "ev"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "agent 公布的斜杠命令（ACP `available_commands_update`），整份替换。",
+          "properties": {
+            "commands": {
+              "default": [],
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "ev": {
+              "const": "commands",
+              "type": "string"
             }
           },
           "required": [
@@ -1660,6 +1698,13 @@
                 }
               ]
             },
+            "branch": {
+              "description": "这条线程自己的 git 分支（空 = 不切分支，用工作目录当前分支）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "cmd": {
               "const": "thread_create",
               "type": "string"
@@ -1696,6 +1741,10 @@
                 "string",
                 "null"
               ]
+            },
+            "worktree": {
+              "description": "在节点上为这条线程开独立 worktree（同仓库并行不互相踩）。",
+              "type": "boolean"
             }
           },
           "required": [
@@ -1784,6 +1833,52 @@
             },
             "lane": {
               "$ref": "#/$defs/LaneId"
+            }
+          },
+          "required": [
+            "cmd",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "压缩线程上下文（节点上活着的会话执行 ACP `session/compact` 或 `/compact`）；\n线程没有活会话回 `unavailable`。",
+          "properties": {
+            "cmd": {
+              "const": "thread_compact",
+              "type": "string"
+            },
+            "instructions": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            }
+          },
+          "required": [
+            "cmd",
+            "lane"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "结构化交接（S21）：按代码拼的摘要开一条同项目、同目录、同 agent 的新线程，回 `thread_created`。",
+          "properties": {
+            "cmd": {
+              "const": "thread_handoff",
+              "type": "string"
+            },
+            "lane": {
+              "$ref": "#/$defs/LaneId"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -2436,6 +2531,48 @@
             "status",
             "hash",
             "files"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "回 `NodeCmd::Compact`：压缩后的上下文占用和命令表（会话不在一轮里，所以不走 `Event`）。",
+          "properties": {
+            "commands": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "context_size": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "context_used": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "status": {
+              "const": "compacted",
+              "type": "string"
+            },
+            "via": {
+              "description": "`session/compact`、`/compact` 或 `rollover`（开新会话接着做）。",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "status"
           ],
           "type": "object"
         },
@@ -4271,6 +4408,27 @@
       ],
       "type": "object"
     },
+    "McpServerSummary": {
+      "description": "一个已配置的 MCP 服务器。只有名字、传输和开关：不带地址、环境变量、令牌、请求头。",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "transport": {
+          "description": "`stdio`、`http`、`sse`、`bridge` ……",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "transport",
+        "enabled"
+      ],
+      "type": "object"
+    },
     "NamedNode": {
       "additionalProperties": false,
       "description": "指定一台节点，按配对时起的名字。",
@@ -4408,6 +4566,7 @@
           "type": "object"
         },
         {
+          "description": "压缩会话上下文；回 `CommandOutcome::Compacted`（旧节点回 `Ok`）。",
           "properties": {
             "cmd": {
               "const": "compact",
@@ -4415,6 +4574,13 @@
             },
             "fence": {
               "$ref": "#/$defs/Fence"
+            },
+            "instructions": {
+              "description": "给 agent 的压缩说明（`session/compact.instructions` 或 `/compact <说明>`）。",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -5772,6 +5938,7 @@
         "patrol",
         "note",
         "external",
+        "milestone",
         "other"
       ],
       "type": "string"
@@ -6633,6 +6800,29 @@
             "query"
           ],
           "type": "object"
+        },
+        {
+          "description": "本机可见的 skills（项目级 + 用户级）和已配置的 MCP 服务器（只给名字、传输、开关）。",
+          "properties": {
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "q": {
+              "const": "skills_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -6903,6 +7093,19 @@
           "properties": {
             "q": {
               "const": "kb_search",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SkillsListReply",
+          "properties": {
+            "q": {
+              "const": "skills_list",
               "type": "string"
             }
           },
@@ -7684,6 +7887,58 @@
         }
       ]
     },
+    "SkillEntry": {
+      "description": "一个本地 skill（`<dir>/SKILL.md`）。",
+      "properties": {
+        "description": {
+          "default": "",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "path": {
+          "description": "`SKILL.md` 所在目录。",
+          "type": "string"
+        },
+        "scope": {
+          "description": "`project` 或 `global`。",
+          "type": "string"
+        },
+        "source": {
+          "description": "来自哪一处：`project`、`agents`、`claude`、`antigravity`、`codex`。",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "scope",
+        "path"
+      ],
+      "type": "object"
+    },
+    "SkillsListReply": {
+      "properties": {
+        "mcp_servers": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/McpServerSummary"
+          },
+          "type": "array"
+        },
+        "skills": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SkillEntry"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
     "Snapshot": {
       "description": "运行中条目的全文快照；`chunk_seq` = 已含几段。",
       "properties": {
@@ -8293,6 +8548,31 @@
             }
           ],
           "description": "我当场换的 agent，只对这条线程生效。"
+        },
+        "available_commands": {
+          "description": "agent 最近一次公布的斜杠命令（`available_commands_update`，不带 `/`）。",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "context_size": {
+          "description": "上下文窗口上限（`usage_update.size`）。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "context_used": {
+          "description": "上下文已用 token（agent 的 ACP `usage_update.used`；不报的 agent 为空）。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
         },
         "created_at": {
           "format": "int64",

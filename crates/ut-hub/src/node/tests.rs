@@ -3476,3 +3476,267 @@ async fn an_unanswered_warm_does_not_hold_the_first_run() {
     assert!(at.elapsed() < Duration::from_secs(3), "{:?}", at.elapsed());
     assert_eq!(start.fence.attempt, warm.fence.attempt + 1);
 }
+
+/// Wave 5 end to end through `/api/v1` writes and the node link:
+/// - `ThreadCreate { branch, worktree }` lands on the thread and in `StartSession.workdir`;
+/// - a turn's attachments stream to the node as `HubToNode::Blob` before the command naming them;
+/// - context occupancy and slash commands from the node show on the thread, spend is still booked;
+/// - `ThreadCompact` is refused mid-turn, then reaches the node's session and records its answer.
+#[tokio::test(flavor = "multi_thread")]
+async fn thread_branch_attachments_context_and_compact_reach_the_node() {
+    use base64::Engine as _;
+    use ut_protocol::api::{Command, ErrorCode, Query, QueryResult, Reply, WriteResult};
+
+    let r = rig_with(NodeOptions {
+        ack_ms: 10_000,
+        ..fast()
+    })
+    .await;
+    let mut node = connect(&r.hub, None);
+    node.granted().await;
+    let api = r.hub.api().unwrap().clone();
+    let write = |op: &'static str, cmd: Command| {
+        let api = api.clone();
+        async move { crate::api::write_as(&api, "dev_mac", op, cmd).await }
+    };
+    let thread = |lane: LaneId| {
+        let api = api.clone();
+        async move {
+            match crate::api::query_as(&api, Query::ThreadGet { lane }).await {
+                Reply::Ok {
+                    result: QueryResult::ThreadGet(t),
+                } => t,
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+
+    let Reply::Written(ack) = write(
+        "w5-create",
+        Command::ThreadCreate {
+            project: None,
+            title: Some("Branch work".into()),
+            role: None,
+            agent: None,
+            workdir: Some("/work/demo".into()),
+            branch: Some("  feat/demo ".into()),
+            worktree: true,
+        },
+    )
+    .await
+    else {
+        panic!("create failed");
+    };
+    let WriteResult::ThreadCreated { lane } = ack.result else {
+        panic!("{ack:?}");
+    };
+    let wd = thread(lane.clone()).await.workdir.expect("workdir");
+    assert_eq!(
+        (wd.path.as_str(), wd.branch.as_deref(), wd.worktree),
+        ("/work/demo", Some("feat/demo"), true)
+    );
+
+    // Upload a small PNG, then send it with the message.
+    let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR-w5".to_vec();
+    let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&png));
+    let blob = BlobRef(format!("blob:{sha}"));
+    assert!(matches!(
+        write(
+            "w5-blob",
+            Command::BlobPut {
+                sha256: sha.clone(),
+                offset: 0,
+                total: png.len() as u64,
+                data: base64::engine::general_purpose::STANDARD.encode(&png),
+            },
+        )
+        .await,
+        Reply::Written(_)
+    ));
+    // A blob the hub never got is refused at send time, not on every delivery retry.
+    let Reply::Error(e) = write(
+        "w5-send-missing",
+        Command::ThreadSend {
+            lane: lane.clone(),
+            text: "x".into(),
+            attachments: vec![BlobRef(format!("blob:{}", "0".repeat(64)))],
+        },
+    )
+    .await
+    else {
+        panic!("missing blob accepted");
+    };
+    assert_eq!(e.code, ErrorCode::BadRequest);
+    assert!(matches!(
+        write(
+            "w5-send",
+            Command::ThreadSend {
+                lane: lane.clone(),
+                text: "see screenshot".into(),
+                attachments: vec![blob.clone(), blob.clone()],
+            },
+        )
+        .await,
+        Reply::Written(_)
+    ));
+
+    // The blob arrives (once) before the StartSession that names it.
+    let mut chunks = Vec::new();
+    let (cmd_id, start) = loop {
+        match node.next().await {
+            HubToNode::Blob(c) => chunks.push(c),
+            HubToNode::Command(c) => {
+                if let NodeCmd::StartSession(s) = c.cmd {
+                    break (c.id, *s);
+                }
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(chunks.len(), 1, "a blob named twice is streamed once");
+    assert_eq!(chunks[0].blob, blob);
+    assert!(chunks[0].done);
+    assert_eq!(
+        base64::engine::general_purpose::STANDARD
+            .decode(&chunks[0].data)
+            .unwrap(),
+        png
+    );
+    assert_eq!(start.fence.lane, lane);
+    assert_eq!(start.input.attachments, vec![blob.clone(), blob.clone()]);
+    assert_eq!(start.workdir.branch.as_deref(), Some("feat/demo"));
+    assert!(start.workdir.worktree);
+    assert_eq!(start.workdir.path.as_deref(), Some("/work/demo"));
+    node.send(NodeFrame::Result(CommandResult {
+        id: cmd_id,
+        outcome: CommandOutcome::Ok,
+    }))
+    .await;
+
+    // Mid-turn: occupancy and commands show on the thread; compaction is refused while it runs.
+    node.event(
+        &start.fence,
+        1,
+        AgentEvent::Usage {
+            input_tokens: None,
+            output_tokens: None,
+            cost_usd: None,
+            used: Some(91_000),
+            size: Some(200_000),
+        },
+    )
+    .await;
+    node.event(
+        &start.fence,
+        2,
+        AgentEvent::Commands {
+            commands: vec!["compact".into(), "review".into()],
+        },
+    )
+    .await;
+    node.event(
+        &start.fence,
+        3,
+        AgentEvent::Usage {
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            cost_usd: None,
+            used: None,
+            size: None,
+        },
+    )
+    .await;
+    let l = lane.0.clone();
+    eventually(
+        &r.store,
+        &format!("SELECT COUNT(*) FROM lanes WHERE id = '{l}' AND context_used = 91000"),
+        1,
+    )
+    .await;
+    eventually(
+        &r.store,
+        &format!("SELECT COUNT(*) FROM usage WHERE lane = '{l}' AND input_tokens = 10"),
+        1,
+    )
+    .await;
+    let rows: i64 = val(
+        &r.store,
+        format!("SELECT COUNT(*) FROM usage WHERE lane = '{l}'"),
+    )
+    .await;
+    assert_eq!(rows, 1, "occupancy alone is not booked as spend");
+    let t = thread(lane.clone()).await;
+    assert_eq!(
+        (t.context_used, t.context_size),
+        (Some(91_000), Some(200_000))
+    );
+    assert_eq!(t.available_commands, vec!["compact", "review"]);
+    node.beat(vec![session(&start.fence, true)]).await;
+    let Reply::Error(e) = write(
+        "w5-compact-busy",
+        Command::ThreadCompact {
+            lane: lane.clone(),
+            instructions: None,
+        },
+    )
+    .await
+    else {
+        panic!("compaction mid-turn accepted");
+    };
+    assert_eq!(e.code, ErrorCode::Conflict);
+
+    // Turn over, session idle: the compaction goes to the node's session with the instructions.
+    node.event(&start.fence, 4, turn_end_ev()).await;
+    eventually(
+        &r.store,
+        &format!("SELECT COUNT(*) FROM runs WHERE lane = '{l}' AND status = 'done'"),
+        1,
+    )
+    .await;
+    node.beat(vec![session(&start.fence, false)]).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(matches!(
+        write(
+            "w5-compact",
+            Command::ThreadCompact {
+                lane: lane.clone(),
+                instructions: Some("  keep the decisions ".into()),
+            },
+        )
+        .await,
+        Reply::Written(_)
+    ));
+    let (cid, fence, instructions) = loop {
+        let c = node.command().await;
+        if let NodeCmd::Compact {
+            fence,
+            instructions,
+        } = c.cmd
+        {
+            break (c.id, fence, instructions);
+        }
+    };
+    assert_eq!(fence, start.fence);
+    assert_eq!(instructions.as_deref(), Some("keep the decisions"));
+    node.send(NodeFrame::Result(CommandResult {
+        id: cid,
+        outcome: CommandOutcome::Compacted {
+            context_used: Some(12_000),
+            context_size: Some(200_000),
+            commands: vec![],
+            via: Some("session/compact".into()),
+        },
+    }))
+    .await;
+    eventually(
+        &r.store,
+        &format!("SELECT COUNT(*) FROM lanes WHERE id = '{l}' AND context_used = 12000"),
+        1,
+    )
+    .await;
+    assert_eq!(
+        thread(lane.clone()).await.available_commands,
+        vec!["compact", "review"],
+        "an empty command list in the answer keeps the known one"
+    );
+}

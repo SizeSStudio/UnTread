@@ -9,6 +9,7 @@ mod bridge_tests;
 mod capture;
 mod router;
 pub mod sync;
+pub mod timeline;
 
 pub use bridge::{
     BridgeFreshness, BridgeStatus, KbCounts, KbScope, LegacyKbBridge, Provenance, evaluate_kb_scope,

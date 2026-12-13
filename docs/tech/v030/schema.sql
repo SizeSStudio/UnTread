@@ -833,3 +833,13 @@ CREATE TABLE briefings (
   whisper           TEXT
 ) STRICT;
 CREATE INDEX briefings_generated ON briefings(generated_at DESC);
+
+-- @migration 8：线程上下文占用与 agent 斜杠命令（节点 `AgentEvent::Usage.used/size`、`Commands`，
+-- 和 `Compact` 的回执），给工作台显示上下文条和 `/` 命令表。只记最新一份，不留历史。
+PRAGMA user_version = 8;
+ALTER TABLE lanes ADD COLUMN context_used INTEGER;           -- 上下文已用 token
+ALTER TABLE lanes ADD COLUMN context_size INTEGER;           -- 上下文窗口上限
+ALTER TABLE lanes ADD COLUMN available_commands_json TEXT;   -- JSON 数组：命令名（不带 /）
+DROP TRIGGER cl_lanes_u;
+CREATE TRIGGER cl_lanes_u AFTER UPDATE OF kind, domain, title, project_id, role, agent_override_json, workdir_json, task_id, pinned, archived, context_used, context_size, available_commands_json ON lanes BEGIN
+  INSERT INTO change_log(ts, entity, ref, op) VALUES (CAST(unixepoch('subsec') * 1000 AS INTEGER), 'thread', NEW.id, 'upsert'); END;

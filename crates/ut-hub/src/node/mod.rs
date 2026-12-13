@@ -180,7 +180,16 @@ enum Pending {
     },
     /// `WarmSession` for this (placeholder) fence ([`warm`]).
     Warm(Fence),
+    /// The owner's `/compact` on this lane; answered by `CommandOutcome::Compacted`. Compaction can
+    /// take minutes, so it has its own deadline instead of `ack_ms`.
+    Compact {
+        lane: LaneId,
+        deadline: TsMs,
+    },
 }
+
+/// How long the hub keeps waiting for a `Compact` answer (the node's own compaction budget is 3 min).
+const COMPACT_WAIT_MS: TsMs = 5 * 60_000;
 
 #[derive(Debug, Clone)]
 struct PendingCmd {
@@ -354,6 +363,17 @@ impl NodeHub {
             return false;
         }
         true
+    }
+
+    /// The connected node holding a session for `lane` (from its last heartbeat) and that session.
+    fn lane_session(&self, lane: &LaneId) -> Option<(DeviceId, LiveSession)> {
+        lock(&self.inner.links).iter().find_map(|(dev, l)| {
+            l.sessions
+                .iter()
+                .filter(|s| &s.fence.lane == lane && !s.warm)
+                .max_by_key(|s| s.fence.attempt)
+                .map(|s| (dev.clone(), s.clone()))
+        })
     }
 
     fn online(&self, node: &DeviceId) -> bool {
@@ -568,7 +588,9 @@ impl NodeHub {
                 .iter()
                 .filter(|(_, p)| match &p.what {
                     // A one-shot runs a whole agent turn; its caller sets how long it waits.
-                    Pending::OneShot { deadline, .. } => now > *deadline,
+                    Pending::OneShot { deadline, .. } | Pending::Compact { deadline, .. } => {
+                        now > *deadline
+                    }
                     _ => now - p.sent_at > ack_ms,
                 })
                 .map(|(id, _)| id.clone())
@@ -587,6 +609,9 @@ impl NodeHub {
                 Pending::Interject(req) => launch::not_applied(self, &req).await,
                 Pending::Warm(fence) => warm::lost(self, &fence).await,
                 Pending::Other(_) => {}
+                Pending::Compact { lane, .. } => {
+                    tracing::info!(lane = %lane.0, "node never answered a compaction");
+                }
                 // Dropping the waiter tells the caller.
                 Pending::OneShot { call_id, .. } => {
                     lock(&self.inner.one_shots).remove(&call_id);
@@ -1018,6 +1043,27 @@ impl NodeEntry for NodeHub {
             ),
             None => false,
         }
+    }
+
+    fn lane_session_busy(&self, lane: &LaneId) -> Option<bool> {
+        self.lane_session(lane).map(|(_, s)| s.busy || s.waiting)
+    }
+
+    fn compact_lane(&self, lane: &LaneId, instructions: Option<String>) -> bool {
+        let Some((node, session)) = self.lane_session(lane) else {
+            return false;
+        };
+        self.send_cmd(
+            &node,
+            NodeCmd::Compact {
+                fence: session.fence,
+                instructions,
+            },
+            Pending::Compact {
+                lane: lane.clone(),
+                deadline: now_ms() + COMPACT_WAIT_MS,
+            },
+        )
     }
 
     fn kick(&self, device: &DeviceId) {

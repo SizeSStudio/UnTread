@@ -42,6 +42,7 @@ use crate::acp::patch::AgentPatch;
 use crate::acp::session::{
     Lane, LaneHandle, PermissionPolicy, SessionSpec, SharedPermissionPolicy,
 };
+use crate::attachments::{AttachmentDir, build_prompt, image_capable};
 #[cfg(unix)]
 use crate::bridge::{ForwardedMcpCall, HubMcpBridge};
 use crate::command_cache::CommandCache;
@@ -67,6 +68,7 @@ use crate::seat::{
 };
 use crate::supervisor::{SupervisedOutcome, SupervisorConfig, TurnControl, TurnSupervisor};
 use crate::version::{ExternalPinStore, build_version_report, probe_acp_agent};
+use agent_client_protocol::v1::schema::ContentBlock;
 
 /// Maximum size of a `ut-project.yaml` file accepted by `ProjectWatch` (1 MiB, per `ut-protocol`).
 const MAX_PROJECT_FILE_BYTES: u64 = 1024 * 1024;
@@ -164,9 +166,29 @@ struct ManagedLane {
     /// `SessionStarted` of a warm session, held back until a run is bound: a warm session has no run
     /// on the hub, so an event under its placeholder fence would be dropped as stale (and stop it).
     pending_started: Arc<StdMutex<Option<(String, bool)>>>,
+    /// Where this session's turn attachments are written; removed with the session.
+    attachments: AttachmentDir,
+    /// The agent's `initialize` said it takes image content blocks.
+    prompt_images: bool,
 }
 
 impl ManagedLane {
+    /// Attachment notes (and image blocks) for one turn's prompt.
+    fn turn_prompt(
+        &self,
+        text: &str,
+        blobs: Vec<Vec<u8>>,
+    ) -> Result<(String, Vec<ContentBlock>), String> {
+        if blobs.is_empty() {
+            return Ok((text.to_string(), Vec::new()));
+        }
+        let files = self
+            .attachments
+            .materialize(blobs)
+            .map_err(|e| format!("write attachments: {e}"))?;
+        Ok(build_prompt(text, &files, self.prompt_images))
+    }
+
     fn current_handle(&self) -> LaneHandle {
         self.handle
             .read()
@@ -1182,7 +1204,10 @@ impl RuntimeInner {
                     interject,
                     bridge,
                 } => self.cmd_prompt(fence, input, interject, bridge).await,
-                NodeCmd::Compact { fence } => self.cmd_compact(fence).await,
+                NodeCmd::Compact {
+                    fence,
+                    instructions,
+                } => self.cmd_compact(fence, instructions).await,
                 NodeCmd::OneShot(req) => self.cmd_oneshot(req).await,
                 NodeCmd::Probe { agent } => {
                     if !self.config.agents.contains_key(&agent.agent) {
@@ -1243,6 +1268,41 @@ impl RuntimeInner {
                     .unwrap_or(CommandOutcome::Ok),
             },
         }
+    }
+
+    /// Takes the turn's attachment blobs (sent ahead of the command as `HubToNode::Blob`) out of
+    /// `received_blobs`, in order, once each. All or nothing: a missing one refuses the turn and the
+    /// hub sends them again with its retry.
+    async fn take_attachments(&self, refs: &[BlobRef]) -> Result<Vec<Vec<u8>>, String> {
+        if refs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut unique: Vec<&BlobRef> = Vec::with_capacity(refs.len());
+        for r in refs {
+            if !unique.contains(&r) {
+                unique.push(r);
+            }
+        }
+        let files: Vec<NamedTempFile> = {
+            let mut map = self
+                .received_blobs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(missing) = unique.iter().find(|r| !map.contains_key(**r)) {
+                return Err(format!("missing attachment blob `{missing}`"));
+            }
+            unique.iter().filter_map(|r| map.remove(*r)).collect()
+        };
+        let mut out = Vec::with_capacity(files.len());
+        for f in files {
+            out.push(
+                tokio::fs::read(f.path())
+                    .await
+                    .map_err(|e| format!("read attachment blob: {e}"))?,
+            );
+            // `f` drops here and deletes its temp file.
+        }
+        Ok(out)
     }
 
     async fn cmd_oneshot(&self, req: ut_protocol::node::OneShot) -> CommandOutcome {
@@ -1344,6 +1404,11 @@ impl RuntimeInner {
             warm,
             "timing: start_session received"
         );
+        // Taken first, so any refusal below drops them; the hub streams them again with a retry.
+        let attachment_blobs = match self.take_attachments(&start.input.attachments).await {
+            Ok(b) => b,
+            Err(reason) => return CommandOutcome::Rejected { reason },
+        };
         if starting.is_aborted() {
             return CommandOutcome::Rejected {
                 reason: starting.abort_reason().into(),
@@ -1352,11 +1417,6 @@ impl RuntimeInner {
         if self.draining.load(Ordering::SeqCst) {
             return CommandOutcome::Rejected {
                 reason: "node is draining".into(),
-            };
-        }
-        if !start.input.attachments.is_empty() {
-            return CommandOutcome::Rejected {
-                reason: "TurnInput.attachments are not supported on this node".into(),
             };
         }
         let is_seat = start.fence.epoch.is_some();
@@ -1699,6 +1759,7 @@ impl RuntimeInner {
         let lane_handle = lane.handle();
         let child_pid = lane.pid().unwrap_or(0);
         let session_ref = lane.session_id.clone();
+        let prompt_images = image_capable(&lane.init);
 
         // A scratch cwd is not a project: no seat repo, no snapshots, no HEAD reports for it.
         let scratch = is_scratch_dir(&self.config.cache_dir, &cwd);
@@ -1744,6 +1805,8 @@ impl RuntimeInner {
             progress: Arc::new(StdMutex::new(seeded_progress)),
             warm: Arc::new(AtomicBool::new(warm)),
             pending_started: Arc::new(StdMutex::new(warm.then(|| (session_ref.clone(), resumed)))),
+            attachments: AttachmentDir::new(&self.config.cache_dir, &start.fence.lane.0),
+            prompt_images,
         });
 
         let register_err: Option<String> = {
@@ -1826,10 +1889,32 @@ impl RuntimeInner {
             },
         });
 
+        let (prompt_text, blocks) = match ml.turn_prompt(&start.input.text, attachment_blobs) {
+            Ok(p) => p,
+            Err(message) => {
+                // Registered already: unregister and stop it so no idle half-started lane is left.
+                self.lanes
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&start.fence.lane);
+                if is_seat {
+                    self.seat
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove_lane(&start.fence.lane);
+                }
+                ml.shutdown_lane().await;
+                return CommandOutcome::Failed {
+                    class: ProtoErrorClass::Other,
+                    message,
+                };
+            }
+        };
         self.spawn_turn_on_lane(
             ml.clone(),
             start.fence,
-            start.input.text,
+            prompt_text,
+            blocks,
             None,
             redactor,
             received,
@@ -1848,14 +1933,14 @@ impl RuntimeInner {
         bridge: Option<ut_protocol::node::BridgeGrant>,
     ) -> CommandOutcome {
         let received = Instant::now();
+        // Taken first, so every refusal below also drops this turn's streamed blobs.
+        let attachment_blobs = match self.take_attachments(&input.attachments).await {
+            Ok(b) => b,
+            Err(reason) => return CommandOutcome::Rejected { reason },
+        };
         if self.draining.load(Ordering::SeqCst) {
             return CommandOutcome::Rejected {
                 reason: "node is draining".into(),
-            };
-        }
-        if !input.attachments.is_empty() {
-            return CommandOutcome::Rejected {
-                reason: "TurnInput.attachments are not supported on this node".into(),
             };
         }
         let ml = self
@@ -1874,7 +1959,14 @@ impl RuntimeInner {
             // A & S: Non-blocking steer dispatch (does NOT wait for turn completion on agy),
             // and never rotates the active run's bridge token (12 §3.2).
             let handle = ml.current_handle();
-            let applied = handle.send_steer(&input.text).await.is_ok();
+            // A steer is text only: attachments ride along as paths the agent can open.
+            let applied = match ml.turn_prompt(&input.text, attachment_blobs) {
+                Ok((text, _)) => handle.send_steer(&text).await.is_ok(),
+                Err(e) => {
+                    tracing::warn!(lane = %fence.lane.0, error = %e, "interject attachments not written");
+                    false
+                }
+            };
             let input_id = input
                 .inputs
                 .first()
@@ -1952,11 +2044,37 @@ impl RuntimeInner {
             ml.turn_seq.fetch_add(1, Ordering::SeqCst);
         }
 
-        self.spawn_turn_on_lane(ml, fence, input.text, pending_token, redactor, received);
+        let (prompt_text, blocks) = match ml.turn_prompt(&input.text, attachment_blobs) {
+            Ok(p) => p,
+            Err(message) => {
+                ml.turn_running.store(false, Ordering::SeqCst);
+                return CommandOutcome::Failed {
+                    class: ProtoErrorClass::Other,
+                    message,
+                };
+            }
+        };
+        self.spawn_turn_on_lane(
+            ml,
+            fence,
+            prompt_text,
+            blocks,
+            pending_token,
+            redactor,
+            received,
+        );
         CommandOutcome::Ok
     }
 
-    async fn cmd_compact(self: &Arc<Self>, fence: Fence) -> CommandOutcome {
+    /// `NodeCmd::Compact`: the owner's `/compact`. With `instructions` the agent's own compaction
+    /// (`session/compact` or its `/compact` command) is tried first; without, or when that fails, the
+    /// §4.7 path compacts or rolls over to a fresh session. Answers with the context left afterwards
+    /// (the session is idle, so this can't be an `Event` of a run the hub already closed).
+    async fn cmd_compact(
+        self: &Arc<Self>,
+        fence: Fence,
+        instructions: Option<String>,
+    ) -> CommandOutcome {
         let ml = self
             .lanes
             .lock()
@@ -1994,11 +2112,24 @@ impl RuntimeInner {
             };
         };
 
+        let instructions = instructions
+            .map(|i| i.trim().to_string())
+            .filter(|i| !i.is_empty());
+        if let Some(text) = instructions.as_deref()
+            && let Ok(v) = lane.compact(Some(text)).await
+        {
+            let via = v
+                .get("via")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            return compacted_outcome(lane, via);
+        }
+
         let me = self.clone();
         let ml_hook = ml.clone();
         let lane_id = fence.lane.clone();
         let fence_hook = fence.clone();
-        match rollover_or_compact_with_hook(
+        let res = rollover_or_compact_with_hook(
             lane,
             &ml.base_injection,
             &ml.spec,
@@ -2014,9 +2145,20 @@ impl RuntimeInner {
                 me.on_lane_swapped(&ml_hook, &lane_id, &fence_hook, new_lane);
             },
         )
-        .await
-        {
-            Ok(_) => CommandOutcome::Ok,
+        .await;
+        match res {
+            Ok(outcome) => {
+                let via = match outcome {
+                    crate::progress::RolloverOutcome::NotNeeded => None,
+                    crate::progress::RolloverOutcome::CompactedAndReinjected { .. } => {
+                        Some("session/compact".to_string())
+                    }
+                    crate::progress::RolloverOutcome::RolledOverToNewSession { .. } => {
+                        Some("rollover".to_string())
+                    }
+                };
+                compacted_outcome(lane, via)
+            }
             Err(e) => CommandOutcome::Failed {
                 class: e.class.to_protocol(),
                 message: e.message,
@@ -2273,11 +2415,13 @@ impl RuntimeInner {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_turn_on_lane(
         self: &Arc<Self>,
         ml: Arc<ManagedLane>,
         fence: Fence,
         prompt_text: String,
+        prompt_blocks: Vec<ContentBlock>,
         pending_bridge_token: Option<SecretToken>,
         redactor: Redactor,
         received: Instant,
@@ -2360,6 +2504,24 @@ impl RuntimeInner {
             }
 
             let outcome = if let Some(lane) = lane_guard.as_mut() {
+                // What the session already knows (from `session/new` or a compaction between turns)
+                // goes up first; changes during the turn follow from the translator.
+                if lane.context_used.is_some() || lane.context_size.is_some() {
+                    let _ = ev_tx.send(AgentEvent::Usage {
+                        input_tokens: None,
+                        output_tokens: None,
+                        cost_usd: None,
+                        used: lane.context_used,
+                        size: lane.context_size,
+                    });
+                }
+                if !lane.commands.is_empty() {
+                    let mut ev = AgentEvent::Commands {
+                        commands: lane.commands.clone(),
+                    };
+                    redactor.redact_event(&mut ev);
+                    let _ = ev_tx.send(ev);
+                }
                 let fresh_ctx = ml
                     .progress
                     .lock()
@@ -2380,12 +2542,13 @@ impl RuntimeInner {
                 );
                 Some(
                     supervisor
-                        .run_turn_controlled(
+                        .run_turn_controlled_with_blocks(
                             lane,
                             &ml.spec,
                             ml.mode,
                             ml.model.as_deref(),
                             &prompt_text,
+                            prompt_blocks,
                             fresh_ctx.as_deref(),
                             &ml.policy,
                             Some(&ev_tx),
@@ -2777,6 +2940,16 @@ impl RuntimeInner {
     }
 }
 
+/// What `Compact` answers: the session's context after compaction and its current slash commands.
+fn compacted_outcome(lane: &Lane, via: Option<String>) -> CommandOutcome {
+    CommandOutcome::Compacted {
+        context_used: lane.context_used,
+        context_size: lane.context_size,
+        commands: lane.commands.clone(),
+        via,
+    }
+}
+
 /// Cloneable closure for reading a lane's live child OS PID while `run_loop` is running.
 pub type LanePidLookup = Arc<dyn Fn(&LaneId) -> Option<u32> + Send + Sync>;
 
@@ -2798,6 +2971,8 @@ impl NodeRuntime {
         if blobs_dir.exists() {
             let _ = std::fs::remove_dir_all(&blobs_dir);
         }
+        // And attachment files of sessions a crashed process never dropped.
+        let _ = std::fs::remove_dir_all(config.cache_dir.join("attachments"));
         sweep_scratch_dirs(&config.cache_dir);
         let pins_path = config.cache_dir.join("external-pins.json");
         let pins = ExternalPinStore::load(&pins_path).unwrap_or_default();

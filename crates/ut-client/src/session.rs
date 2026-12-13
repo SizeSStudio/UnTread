@@ -1259,6 +1259,8 @@ mod tests {
                 role: None,
                 agent: None,
                 workdir: None,
+                branch: None,
+                worktree: false,
             })
             .expect("send deferred");
         // No synchronous reply has arrived yet.
