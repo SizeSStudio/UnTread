@@ -887,6 +887,14 @@ pub struct DesktopAppState {
     active_uploads: Vec<PendingMessageUpload>,
     /// `/` and `@` popovers, mention chips, skills, context meter, dossier branch / worktree.
     pub assist: ComposerAssistState,
+    /// Background OS-keychain lookup on live startup so a Keychain prompt never freezes Frame 1.
+    pending_key_load: Option<PendingKeyLoad>,
+}
+
+struct PendingKeyLoad {
+    hub_id: HubId,
+    device: DeviceId,
+    rx: mpsc::Receiver<Result<DeviceKeypair, String>>,
 }
 
 /// Live pairing over the network: invite exchange plus the hub's answer.

@@ -105,7 +105,8 @@ pub fn agent_display_name(agent: &str) -> String {
 
 /// Chinese label of a thinking level (`high` → `高`); unknown levels show as reported.
 pub fn thinking_label(level: &str) -> String {
-    match level {
+    match level.to_ascii_lowercase().as_str() {
+        "default" => "默认",
         "none" | "off" => "关闭",
         "minimal" => "极低",
         "low" => "低",
@@ -113,22 +114,144 @@ pub fn thinking_label(level: &str) -> String {
         "high" => "高",
         "xhigh" => "超高",
         "max" => "极限",
-        other => other,
+        _ => level,
     }
     .to_owned()
 }
 
-fn from_reported(agent: &AgentId, options: &[AgentModelOption]) -> Vec<ModelChoice> {
-    options
+const CANONICAL_LEVELS: [&str; 8] = [
+    "off", "none", "minimal", "low", "medium", "high", "xhigh", "max",
+];
+
+fn level_rank(level: &str) -> usize {
+    CANONICAL_LEVELS
         .iter()
-        .map(|o| ModelChoice {
+        .position(|&l| l.eq_ignore_ascii_case(level))
+        .unwrap_or(CANONICAL_LEVELS.len())
+}
+
+fn split_thinking_suffix(id: &str) -> Option<(&str, &str)> {
+    let (base, suffix) = id.rsplit_once('-')?;
+    if base.is_empty() {
+        return None;
+    }
+    let canonical = CANONICAL_LEVELS
+        .iter()
+        .copied()
+        .find(|l| l.eq_ignore_ascii_case(suffix))?;
+    Some((base, canonical))
+}
+
+fn strip_level_from_label(label: &str, level: &str) -> String {
+    let trimmed = label.trim();
+    if let Some(open) = trimmed.rfind(" (")
+        && let Some(inner) = trimmed[open + 2..].strip_suffix(')')
+        && inner.eq_ignore_ascii_case(level)
+    {
+        return trimmed[..open].trim_end().to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn clean_levels(levels: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in levels {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(THINKING_DEFAULT) {
+            continue;
+        }
+        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_owned());
+        }
+    }
+    out
+}
+
+fn localize_model_label(id: &str, raw_label: Option<&str>) -> String {
+    if id.eq_ignore_ascii_case("default") {
+        return "默认模型（推荐）".to_owned();
+    }
+    raw_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(id)
+        .to_owned()
+}
+
+fn from_reported(agent: &AgentId, options: &[AgentModelOption]) -> Vec<ModelChoice> {
+    let mut variant_counts: std::collections::HashMap<&str, usize> =
+        std::collections::HashMap::new();
+    for o in options {
+        if let Some((base, _)) = split_thinking_suffix(&o.id) {
+            *variant_counts.entry(base).or_insert(0) += 1;
+        }
+    }
+
+    let mut out: Vec<ModelChoice> = Vec::new();
+    let mut base_index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+
+    for o in options {
+        if let Some((base, level)) = split_thinking_suffix(&o.id) {
+            let has_siblings = variant_counts.get(base).copied().unwrap_or(0) >= 2;
+            let label_has_level = o
+                .label
+                .as_deref()
+                .is_some_and(|l| strip_level_from_label(l, level) != l.trim());
+            if has_siblings || label_has_level {
+                let clean_label = o
+                    .label
+                    .as_deref()
+                    .map(|l| strip_level_from_label(l, level))
+                    .unwrap_or_else(|| base.to_owned());
+                if let Some(&idx) = base_index.get(base) {
+                    if !out[idx].thinking_levels.iter().any(|l| l == level) {
+                        out[idx].thinking_levels.push(level.to_owned());
+                    }
+                } else {
+                    base_index.insert(base.to_owned(), out.len());
+                    out.push(ModelChoice {
+                        agent: agent.clone(),
+                        model: base.to_owned(),
+                        label: clean_label,
+                        thinking_levels: vec![level.to_owned()],
+                        default_thinking: o
+                            .default_thinking
+                            .clone()
+                            .filter(|d| !d.eq_ignore_ascii_case(THINKING_DEFAULT)),
+                    });
+                }
+                continue;
+            }
+        }
+        out.push(ModelChoice {
             agent: agent.clone(),
             model: o.id.clone(),
-            label: o.label.clone().unwrap_or_else(|| o.id.clone()),
-            thinking_levels: o.thinking_levels.clone(),
-            default_thinking: o.default_thinking.clone(),
-        })
-        .collect()
+            label: localize_model_label(&o.id, o.label.as_deref()),
+            thinking_levels: clean_levels(&o.thinking_levels),
+            default_thinking: o
+                .default_thinking
+                .clone()
+                .filter(|d| !d.eq_ignore_ascii_case(THINKING_DEFAULT)),
+        });
+    }
+
+    for m in &mut out {
+        if base_index.contains_key(&m.model) {
+            m.thinking_levels
+                .sort_by(|a, b| level_rank(a).cmp(&level_rank(b)).then_with(|| a.cmp(b)));
+            if let Some(def) = &m.default_thinking
+                && !m.thinking_levels.iter().any(|l| l == def)
+            {
+                m.default_thinking = ["high", "medium", "low"]
+                    .iter()
+                    .find(|&&l| m.thinking_levels.iter().any(|x| x == l))
+                    .map(|&l| l.to_owned())
+                    .or_else(|| m.thinking_levels.first().cloned());
+            }
+        }
+    }
+
+    out
 }
 
 fn fallback(agent: &str) -> Option<Vec<ModelChoice>> {
@@ -376,8 +499,104 @@ mod tests {
 
     #[test]
     fn thinking_labels_are_chinese() {
+        assert_eq!(thinking_label("default"), "默认");
         assert_eq!(thinking_label("xhigh"), "超高");
         assert_eq!(thinking_label("max"), "极限");
         assert_eq!(thinking_label("turbo"), "turbo");
+    }
+
+    #[test]
+    fn client_collapses_legacy_suffixed_models_and_strips_default_level() {
+        let mut store = ClientStore::new(HubId::from("hub"));
+        store.nodes.insert(
+            DeviceId::from("node-1"),
+            node(vec![
+                AgentProbe {
+                    agent: AgentId::from("agy"),
+                    version: Some("1.5.30".into()),
+                    ready: true,
+                    capabilities: AgentCapabilities::default(),
+                    reason: None,
+                    models: vec![
+                        AgentModelOption {
+                            id: "gemini-4-neon-high".into(),
+                            label: Some("Gemini 4 Neon (High)".into()),
+                            thinking_config_id: Some("thought_level".into()),
+                            thinking_levels: vec!["low".into(), "high".into(), "xhigh".into()],
+                            default_thinking: Some("high".into()),
+                        },
+                        AgentModelOption {
+                            id: "gemini-4-neon-xhigh".into(),
+                            label: Some("Gemini 4 Neon (XHigh)".into()),
+                            thinking_config_id: Some("thought_level".into()),
+                            thinking_levels: vec!["low".into(), "high".into(), "xhigh".into()],
+                            default_thinking: Some("high".into()),
+                        },
+                        AgentModelOption {
+                            id: "gemini-4-carbon-low".into(),
+                            label: Some("Gemini 4 Carbon (Low)".into()),
+                            thinking_config_id: Some("thought_level".into()),
+                            thinking_levels: vec!["low".into(), "high".into(), "xhigh".into()],
+                            default_thinking: Some("high".into()),
+                        },
+                        AgentModelOption {
+                            id: "gemini-4-carbon-high".into(),
+                            label: Some("Gemini 4 Carbon (High)".into()),
+                            thinking_config_id: Some("thought_level".into()),
+                            thinking_levels: vec!["low".into(), "high".into(), "xhigh".into()],
+                            default_thinking: Some("high".into()),
+                        },
+                    ],
+                },
+                AgentProbe {
+                    agent: AgentId::from("claude-agent-acp"),
+                    version: Some("0.115.1".into()),
+                    ready: true,
+                    capabilities: AgentCapabilities::default(),
+                    reason: None,
+                    models: vec![
+                        AgentModelOption {
+                            id: "default".into(),
+                            label: Some("Default (recommended)".into()),
+                            thinking_config_id: Some("effort".into()),
+                            thinking_levels: vec![
+                                "default".into(),
+                                "low".into(),
+                                "high".into(),
+                                "max".into(),
+                            ],
+                            default_thinking: Some("high".into()),
+                        },
+                        AgentModelOption {
+                            id: "opus".into(),
+                            label: Some("Opus 5.5".into()),
+                            thinking_config_id: Some("effort".into()),
+                            thinking_levels: vec![
+                                "default".into(),
+                                "low".into(),
+                                "high".into(),
+                                "max".into(),
+                            ],
+                            default_thinking: Some("high".into()),
+                        },
+                    ],
+                },
+            ]),
+        );
+        let cat = model_catalog(&store);
+        let agy = cat.iter().find(|g| g.agent.0 == "agy").unwrap();
+        assert_eq!(agy.models.len(), 2);
+        assert_eq!(agy.models[0].model, "gemini-4-neon");
+        assert_eq!(agy.models[0].label, "Gemini 4 Neon");
+        assert_eq!(agy.models[0].thinking_levels, ["high", "xhigh"]);
+        assert_eq!(agy.models[1].model, "gemini-4-carbon");
+        assert_eq!(agy.models[1].thinking_levels, ["low", "high"]);
+
+        let claude = cat
+            .iter()
+            .find(|g| g.agent.0 == "claude-agent-acp")
+            .unwrap();
+        assert_eq!(claude.models[0].label, "默认模型（推荐）");
+        assert_eq!(claude.models[1].thinking_levels, ["low", "high", "max"]);
     }
 }

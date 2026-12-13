@@ -782,12 +782,16 @@ fn model_pill_label(catalog: &[AgentModelGroup], current: Option<&AgentSpec>) ->
 fn thinking_menu_options(levels: &[String], current: Option<&str>) -> Vec<MenuOption> {
     let mut options = vec![MenuOption::new(THINKING_DEFAULT, "思考 · 默认")];
     for l in levels {
+        if l.eq_ignore_ascii_case(THINKING_DEFAULT) {
+            continue;
+        }
         options.push(MenuOption::new(
             l.clone(),
             format!("思考 · {}", thinking_label(l)),
         ));
     }
     if let Some(c) = current
+        && !c.eq_ignore_ascii_case(THINKING_DEFAULT)
         && !levels.iter().any(|l| l == c)
     {
         options.push(MenuOption::new(c, format!("思考 · {}", thinking_label(c))));

@@ -143,6 +143,7 @@ impl DesktopAppState {
             pending_ai_revise_syncs: BTreeMap::new(),
             active_uploads: Vec::new(),
             assist: ComposerAssistState::default(),
+            pending_key_load: None,
         };
         app.hydrate_initial_views_from_session();
         app
@@ -202,9 +203,6 @@ impl DesktopAppState {
                 Some(err) => format!("系统钥匙串不可用（{err}）"),
                 None => "系统钥匙串不可用".to_owned(),
             })?;
-        let kp = keys
-            .load(&profile.hub_id)
-            .map_err(|e| format!("钥匙串里没有这台主的设备私钥（{e}），请重新配对"))?;
         let device = profile
             .device_id
             .clone()
@@ -225,23 +223,82 @@ impl DesktopAppState {
             DesktopTransport::Offline,
             cache.clone(),
         );
-        session.set_challenge_signer(Box::new(move |ch, h| {
-            kp.sign_challenge(device.clone(), h, ch)
-                .map_err(|e| e.to_string())
-        }));
         let mut rec = crate::hub_link::Reconnector::new(
             rt.handle(),
             profile.endpoint,
-            profile.hub_id,
+            profile.hub_id.clone(),
             crate::transport::TransportTimeouts::default(),
         );
-        rec.dial_now();
+        let async_load = if keys.is_mock() {
+            let kp = keys
+                .load(&profile.hub_id)
+                .map_err(|e| format!("钥匙串里没有这台主的设备私钥（{e}），请重新配对"))?;
+            session.set_challenge_signer(Box::new(move |ch, h| {
+                kp.sign_challenge(device.clone(), h, ch)
+                    .map_err(|e| e.to_string())
+            }));
+            rec.dial_now();
+            None
+        } else {
+            // Real OS keychains (macOS SecKeychain) may show an authorization dialog; load off
+            // the UI thread so Frame 1 renders immediately from cache instead of hanging white.
+            let (tx, rx) = mpsc::channel();
+            let keys_bg = keys.clone();
+            let hub_bg = profile.hub_id.clone();
+            rt.handle().spawn_blocking(move || {
+                let res = keys_bg
+                    .load(&hub_bg)
+                    .map_err(|e| format!("钥匙串里没有这台主的设备私钥（{e}），请重新配对"));
+                let _ = tx.send(res);
+            });
+            Some(PendingKeyLoad {
+                hub_id: profile.hub_id,
+                device,
+                rx,
+            })
+        };
         self.cache_store = cache;
         self.key_store = keys;
         self.stale_saved_hub_id = None;
         self.hub_endpoints.clear();
         self.attach_live(session, rec);
+        self.pending_key_load = async_load;
         Ok(())
+    }
+
+    /// Completes an async OS-keychain lookup started by [`Self::go_live`].
+    fn take_pending_key_load(&mut self) -> bool {
+        let Some(pending) = &self.pending_key_load else {
+            return false;
+        };
+        let outcome = match pending.rx.try_recv() {
+            Ok(res) => res,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("钥匙串后台读取意外中止，请重新配对".to_owned())
+            }
+        };
+        let PendingKeyLoad { hub_id, device, .. } = self.pending_key_load.take().unwrap();
+        match outcome {
+            Ok(kp) => {
+                self.session.set_challenge_signer(Box::new(move |ch, h| {
+                    kp.sign_challenge(device.clone(), h, ch)
+                        .map_err(|e| e.to_string())
+                }));
+                if let Some(rec) = &mut self.reconnector {
+                    rec.dial_now();
+                }
+            }
+            Err(e) => {
+                self.is_demo_mode = true;
+                self.reconnector = None;
+                self.stale_saved_hub_id = Some(hub_id);
+                let msg = format!("已保存的主无法使用：{e}");
+                self.notice = Some(msg.clone());
+                self.push_toast(msg, ToastTone::Danger);
+            }
+        }
+        true
     }
 
     /// `true` while a live pairing is in flight.
@@ -526,6 +583,7 @@ impl DesktopAppState {
         self.session.persist_cache();
         self.session = session;
         self.reconnector = Some(reconnector);
+        self.pending_key_load = None;
         self.is_demo_mode = false;
         self.show_demo_controls = false;
         self.reset_per_hub_ui_state();
@@ -542,7 +600,8 @@ impl DesktopAppState {
     pub fn poll_events(&mut self) -> bool {
         let mut chunk_budget = MAX_UPLOAD_CHUNKS_PER_POLL;
         let paired = self.take_pairing_result();
-        let mut progressed = self.advance_uploads(&mut chunk_budget) || paired;
+        let key_loaded = self.take_pending_key_load();
+        let mut progressed = self.advance_uploads(&mut chunk_budget) || paired || key_loaded;
         let frames = match &mut self.reconnector {
             // Live: a transport error is a drop (writes back to Pending, backoff, redial), not lost.
             Some(r) => match r.pump(&mut self.session) {
