@@ -193,6 +193,9 @@ pub struct Lane {
     /// Thinking strength last applied ([`Lane::apply_thinking`]); a respawned or rolled-over lane
     /// re-applies it so a mid-turn reconnect keeps the owner's choice.
     pub thinking: Option<String>,
+    /// Base model id last requested via [`Lane::apply_model`], used to resolve suffixed model
+    /// variants (`gemini-4-neon` + `xhigh` → `gemini-4-neon-xhigh`) when thinking changes.
+    pub requested_model: Option<String>,
     /// Active turn steer channel: `Some(tx)` only while a turn is running. Checking and enqueueing
     /// under this mutex guarantees a steer racing turn-end never lingers into the next turn.
     active_steer_tx: Arc<StdMutex<Option<mpsc::UnboundedSender<SteerRequest>>>>,
@@ -315,6 +318,7 @@ impl Lane {
             context_size: None,
             commands: vec![],
             thinking: None,
+            requested_model: None,
             active_steer_tx: Arc::new(StdMutex::new(None)),
         })
     }
@@ -480,24 +484,43 @@ impl Lane {
 
     /// Apply an explicit model override via `session/set_config_option("model", ...)` if provided.
     pub async fn apply_model(&mut self, model: Option<&str>) -> Result<(), AcpError> {
-        if let Some(m) = model.filter(|s| !s.trim().is_empty()) {
-            self.set_config_option("model", m).await?;
+        let trimmed = model.map(str::trim).filter(|s| !s.is_empty());
+        self.requested_model = trimmed.map(str::to_owned);
+        if let Some(m) = trimmed {
+            let resolved = super::models::resolve_model_for_session(
+                &self.session_info,
+                m,
+                self.thinking.as_deref(),
+            );
+            self.set_config_option("model", &resolved).await?;
         }
         Ok(())
     }
 
     /// Apply a thinking-strength override (`AgentSpec.thinking`) via `session/set_config_option`.
     ///
-    /// The option id comes from the session's `configOptions` ([`super::models::thinking_config_id`]).
-    /// An agent that rejects the value still runs the turn at its default strength: the choice is a
-    /// preference, so it is logged rather than failing the owner's message.
+    /// For agents whose `availableModels` encode thinking strength in the model id (e.g. `agy`'s
+    /// `gemini-4-neon-xhigh`), also updates the resolved model id so the turn actually runs at the
+    /// chosen level. An agent that rejects the value still runs at its default strength.
     pub async fn apply_thinking(&mut self, thinking: Option<&str>) -> Result<(), AcpError> {
-        let Some(level) = thinking.map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(level) = thinking
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+        else {
             self.thinking = None;
             return Ok(());
         };
         self.thinking = Some(level.to_string());
         let agent = self.patch.kind.canonical_id();
+        if let Some(base) = self.requested_model.clone() {
+            let resolved =
+                super::models::resolve_model_for_session(&self.session_info, &base, Some(level));
+            if resolved != base
+                && let Err(e) = self.set_config_option("model", &resolved).await
+            {
+                tracing::warn!(agent, level, resolved, error = %e, "agent rejected resolved suffixed model; keeping current model");
+            }
+        }
         let Some(config_id) = super::models::thinking_config_id(&self.session_info, agent) else {
             tracing::warn!(
                 agent,
