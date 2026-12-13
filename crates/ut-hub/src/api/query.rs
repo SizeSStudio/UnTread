@@ -2,6 +2,7 @@
 //! `seq` in the same snapshot so the client can subscribe from exactly there.
 
 use rusqlite::Connection;
+use serde_json::Value;
 use ut_protocol::api::types::DeviceId;
 use ut_protocol::api::views::NodeView;
 use ut_protocol::api::views::{
@@ -195,6 +196,16 @@ fn run(
         Query::ReviewGet { review } => QueryResult::ReviewGet(
             views::review(c, &review.0)?.ok_or_else(|| QErr::Api(Box::new(not_found("review"))))?,
         ),
+        Query::ProjectEvents { project, limit: l } => QueryResult::ProjectEvents(
+            views::project_events(c, project.as_ref().map(|p| p.0.as_str()), limit(l))?,
+        ),
+        Query::TodayBriefing => QueryResult::TodayBriefing(views::today_briefing(c)?),
+        Query::KbOverview => QueryResult::KbOverview(kb_overview(api)?),
+        Query::KbSearch {
+            query,
+            domain,
+            limit: l,
+        } => QueryResult::KbSearch(kb_search(api, &query, domain.as_deref(), limit(l))?),
         // Handled before the read transaction.
         Query::BlobRead { .. } | Query::Diff { .. } => {
             return Err(QErr::Api(Box::new(api_error(
@@ -202,6 +213,128 @@ fn run(
                 "unexpected",
             ))));
         }
+    })
+}
+
+fn kb_overview(api: &Api) -> Result<ut_protocol::api::views::KbOverviewView, QErr> {
+    let value = api.kb().map_or_else(
+        || Ok(serde_json::json!({"offline": true, "provenance": {"source": "offline", "freshness": "offline", "last_updated_at": null, "capture_queue_pending": 0}, "data": {}})),
+        |kb| kb.call(crate::kb::KbScope::Owner, "kb_overview", &Value::Object(Default::default()))
+            .map_err(|e| QErr::Api(Box::new(api_error(ErrorCode::Unavailable, e)))),
+    )?;
+    let provenance = value.get("provenance").cloned().unwrap_or_default();
+    let data = value.get("data").cloned().unwrap_or_default();
+    Ok(ut_protocol::api::views::KbOverviewView {
+        engine: provenance
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("offline")
+            .to_owned(),
+        source: provenance
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("offline")
+            .to_owned(),
+        freshness: provenance
+            .get("freshness")
+            .and_then(Value::as_str)
+            .unwrap_or("offline")
+            .to_owned(),
+        last_updated_at: provenance
+            .get("last_updated_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        entities: data.get("entities").and_then(Value::as_u64).unwrap_or(0),
+        documents: data
+            .get("documents")
+            .or_else(|| data.get("artifacts"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        chunks: data.get("chunks").and_then(Value::as_u64).unwrap_or(0),
+        events: data.get("events").and_then(Value::as_u64).unwrap_or(0),
+        claims: data.get("claims").and_then(Value::as_u64).unwrap_or(0),
+        capture_pending: provenance
+            .get("capture_queue_pending")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    })
+}
+
+fn kb_search(
+    api: &Api,
+    query: &str,
+    domain: Option<&str>,
+    limit: u32,
+) -> Result<ut_protocol::api::views::KbSearchReply, QErr> {
+    let args = serde_json::json!({"query": query, "domain": domain, "limit": limit});
+    let value = api.kb().map_or_else(
+        || Ok(serde_json::json!({"offline": true, "provenance": {"source": "offline", "freshness": "offline", "last_updated_at": null}, "data": {"hits": []}})),
+        |kb| kb.call(crate::kb::KbScope::Owner, "kb_search", &args)
+            .map_err(|e| QErr::Api(Box::new(api_error(ErrorCode::Unavailable, e)))),
+    )?;
+    let provenance = value.get("provenance").cloned().unwrap_or_default();
+    let data = value.get("data").cloned().unwrap_or_default();
+    let hits = data
+        .get("hits")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|hit| ut_protocol::api::views::KbHitView {
+            artifact_id: hit
+                .get("artifact_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
+            title: hit
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
+            kind: hit
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
+            domain: hit
+                .get("domain")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
+            heading: hit
+                .get("heading")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
+            snippet: hit
+                .get("snippet")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .into(),
+            updated_at: hit
+                .get("updated_at")
+                .and_then(Value::as_str)
+                .or_else(|| provenance.get("last_updated_at").and_then(Value::as_str))
+                .unwrap_or_default()
+                .into(),
+        })
+        .collect();
+    Ok(ut_protocol::api::views::KbSearchReply {
+        hits,
+        source: provenance
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("offline")
+            .into(),
+        freshness: provenance
+            .get("freshness")
+            .and_then(Value::as_str)
+            .unwrap_or("offline")
+            .into(),
+        last_updated_at: provenance
+            .get("last_updated_at")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     })
 }
 

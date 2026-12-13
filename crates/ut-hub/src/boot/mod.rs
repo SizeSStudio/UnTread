@@ -87,9 +87,20 @@ impl Core {
     /// Same as [`Self::api_hooks`], wired with the hub's [`Lanes`] handle so `ProjectPatrolNow`
     /// and `ActionRun` also call `lanes.wake()` immediately after commit.
     pub fn api_hooks_with_lanes(&self, lanes: Lanes) -> Arc<dyn crate::api::CommandHooks> {
+        self.api_hooks_with_lanes_and_capture(lanes, None)
+    }
+
+    pub fn api_hooks_with_lanes_and_capture(
+        &self,
+        lanes: Lanes,
+        capture: Option<Arc<crate::kb::CaptureQueue>>,
+    ) -> Arc<dyn crate::api::CommandHooks> {
+        let project_hooks = crate::config::hooks::ProjectHooks::new(lanes);
+        let project_hooks =
+            capture.map_or(project_hooks.clone(), |q| project_hooks.with_capture(q));
         Arc::new(crate::api::CompositeHooks::new(vec![
             Arc::new(crate::outbox::OutboxHooks::new(self.outbox.clone())),
-            Arc::new(crate::config::hooks::ProjectHooks::new(lanes)),
+            Arc::new(project_hooks),
         ]))
     }
 }

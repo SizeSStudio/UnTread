@@ -804,3 +804,32 @@ CREATE TRIGGER cl_runs_tools AFTER UPDATE OF native_tools_open ON runs BEGIN
 -- @migration 6：项目分组字段（桌面端高并发分组折叠，v0.30 S1）。
 PRAGMA user_version = 6;
 ALTER TABLE projects ADD COLUMN group_name TEXT;
+
+-- @migration 7：Direction A v8 项目定义、项目事件时间线与结构化早报。
+PRAGMA user_version = 7;
+ALTER TABLE projects ADD COLUMN summary TEXT;
+CREATE TABLE project_events (
+  id           TEXT PRIMARY KEY,
+  project_id   TEXT,
+  category     TEXT NOT NULL,
+  title        TEXT NOT NULL,
+  summary      TEXT NOT NULL,
+  source       TEXT NOT NULL,
+  quote        TEXT,
+  thread_id    TEXT,
+  outbox_id    TEXT,
+  occurred_at  INTEGER NOT NULL,
+  created_at   INTEGER NOT NULL
+) STRICT;
+CREATE INDEX project_events_project_time ON project_events(project_id, occurred_at DESC);
+CREATE INDEX project_events_time ON project_events(occurred_at DESC);
+CREATE TABLE briefings (
+  id                INTEGER PRIMARY KEY AUTOINCREMENT,
+  date_label        TEXT NOT NULL,
+  generated_at      INTEGER NOT NULL,
+  verdict           TEXT NOT NULL,
+  must_reply_count  INTEGER NOT NULL,
+  source_label      TEXT NOT NULL,
+  whisper           TEXT
+) STRICT;
+CREATE INDEX briefings_generated ON briefings(generated_at DESC);

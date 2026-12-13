@@ -46,6 +46,7 @@ use ut_protocol::api::{ApiError, Command, ErrorCode, WriteResult};
 use ut_protocol::node::{HubToNode, NodeFrame, NodeHello};
 
 use crate::config::roles::RolesHandle;
+use crate::kb::KbRouter;
 use crate::lane::Lanes;
 use crate::node::{OneShotError, OneShotReply};
 use crate::store::{Store, StoreError, WriteTx};
@@ -235,6 +236,7 @@ struct Inner {
     opts: ApiOptions,
     nodes: Arc<dyn NodeEntry>,
     hooks: Arc<dyn CommandHooks>,
+    kb: Option<Arc<KbRouter>>,
     deltas: broadcast::Sender<Delta>,
     kicks: broadcast::Sender<DeviceId>,
     relay: AtomicU8,
@@ -263,6 +265,7 @@ pub struct ApiBuilder {
     opts: ApiOptions,
     nodes: Arc<dyn NodeEntry>,
     hooks: Arc<dyn CommandHooks>,
+    kb: Option<Arc<KbRouter>>,
 }
 
 impl ApiBuilder {
@@ -273,6 +276,11 @@ impl ApiBuilder {
 
     pub fn hooks(mut self, hooks: Arc<dyn CommandHooks>) -> Self {
         self.hooks = hooks;
+        self
+    }
+
+    pub fn with_kb(mut self, kb: Arc<KbRouter>) -> Self {
+        self.kb = Some(kb);
         self
     }
 
@@ -294,6 +302,7 @@ impl ApiBuilder {
                 opts: self.opts,
                 nodes: self.nodes,
                 hooks: self.hooks,
+                kb: self.kb,
                 deltas,
                 kicks,
                 relay: AtomicU8::new(LinkState::Off as u8),
@@ -335,6 +344,7 @@ impl Api {
             opts,
             nodes: Arc::new(NoNodes),
             hooks: Arc::new(NoHooks),
+            kb: None,
         }
     }
 
@@ -424,6 +434,10 @@ impl Api {
 
     pub(crate) fn opts(&self) -> &ApiOptions {
         &self.inner.opts
+    }
+
+    pub(crate) fn kb(&self) -> Option<&Arc<KbRouter>> {
+        self.inner.kb.as_ref()
     }
 
     pub(crate) fn set_relay_state(&self, s: LinkState, detail: Option<String>) {

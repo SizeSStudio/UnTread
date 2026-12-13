@@ -501,6 +501,10 @@ impl ClientStore {
                 self.reviews.insert(r.id.clone(), r);
             }
             QueryResult::BlobRead(_) => {}
+            QueryResult::ProjectEvents(_)
+            | QueryResult::TodayBriefing(_)
+            | QueryResult::KbOverview(_)
+            | QueryResult::KbSearch(_) => {}
         }
         Ok(())
     }
