@@ -837,22 +837,134 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
     }))
 }
 
+/// Owner's civil calendar offset (UTC+8): day buckets and briefing labels follow the owner's day,
+/// not rolling 24 h windows.
+pub const OWNER_UTC_OFFSET_MS: i64 = 8 * 3_600_000;
+
+/// Days since the Unix epoch on the owner's (UTC+8) calendar.
+pub fn owner_day(ts_ms: i64) -> i64 {
+    (ts_ms + OWNER_UTC_OFFSET_MS).div_euclid(86_400_000)
+}
+
+/// `(year, month, day)` for days since the Unix epoch (Howard Hinnant's `civil_from_days`).
+pub fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    (y, m, d)
+}
+
+/// Briefing eyebrow date in the owner's calendar, e.g. `12 月 13 日 · 周日`.
+pub fn cn_date_label(ts_ms: i64) -> String {
+    const WEEKDAYS: [&str; 7] = ["周四", "周五", "周六", "周日", "周一", "周二", "周三"];
+    let day = owner_day(ts_ms);
+    let (_, m, d) = civil_from_days(day);
+    format!("{m} 月 {d} 日 · {}", WEEKDAYS[day.rem_euclid(7) as usize])
+}
+
+/// Natural source label for briefings computed from the hub's live tables.
+pub const BRIEFING_LIVE_SOURCE: &str = "实时汇总";
+
+/// Older hubs stored internal tokens (`day-<n>`, `hub live state`) in `briefings`; show them as words.
+fn sanitize_briefing(mut view: BriefingView) -> BriefingView {
+    if view.date_label.trim().is_empty() || view.date_label.starts_with("day-") {
+        view.date_label = cn_date_label(view.generated_at);
+    }
+    if view.source_label.trim().is_empty() || view.source_label == "hub live state" {
+        view.source_label = BRIEFING_LIVE_SOURCE.to_owned();
+    }
+    view
+}
+
+/// Chinese label for an outbox status slug (wire values stay unchanged); same words the desktop
+/// uses for `OutboxStatus`, so one state never has two names.
+pub fn outbox_status_label(status: &str) -> &str {
+    match status {
+        "queued_unsent" => "待确认",
+        "approved" => "已批待发",
+        "rejected" => "已拒绝",
+        "sending" => "发送中",
+        "sent" => "已发出",
+        "failed" => "发送失败",
+        "awaiting_auth" => "等待授权",
+        "expired" => "已过期",
+        "unknown" => "结果不明",
+        "invalidated" => "已失效",
+        other => other,
+    }
+}
+
+/// Chinese label for a patrol status slug.
+pub fn patrol_status_label(status: &str) -> &str {
+    match status {
+        "running" => "进行中",
+        "ok" => "已完成",
+        "failed" => "失败",
+        "skipped" => "已跳过",
+        other => other,
+    }
+}
+
+/// Per-day activity for the last 7 owner-calendar days (oldest first, today last): timeline events,
+/// triaged ledger events, patrols, runs and outbox drafts.
 fn project_activity_7d(c: &Connection, project: &str) -> rusqlite::Result<Vec<u16>> {
-    let now = crate::store::now_ms();
-    let start = now - 6 * 86_400_000;
+    let today = owner_day(crate::store::now_ms());
+    let first_day = today - 6;
+    let start = first_day * 86_400_000 - OWNER_UTC_OFFSET_MS;
     let mut counts = [0u16; 7];
     let mut stmt = c.prepare_cached(
         "SELECT occurred_at FROM project_events WHERE project_id = ?1 AND occurred_at >= ?2
+         UNION ALL SELECT created_at FROM events WHERE project_id = ?1 AND created_at >= ?2
+         UNION ALL SELECT COALESCE(ended_at, started_at) FROM patrols
+           WHERE project_id = ?1 AND COALESCE(ended_at, started_at) >= ?2
          UNION ALL SELECT started_at FROM runs r JOIN lanes l ON l.id = r.lane
            WHERE l.project_id = ?1 AND started_at >= ?2
          UNION ALL SELECT created_at FROM outbox WHERE project_id = ?1 AND created_at >= ?2",
     )?;
     for row in stmt.query_map(params![project, start], |r| r.get::<_, i64>(0))? {
-        let ts = row?;
-        let day = ((ts - start) / 86_400_000).clamp(0, 6) as usize;
-        counts[day] = counts[day].saturating_add(1);
+        let idx = owner_day(row?) - first_day;
+        if (0..7).contains(&idx) {
+            counts[idx as usize] = counts[idx as usize].saturating_add(1);
+        }
     }
     Ok(counts.into())
+}
+
+/// Every tool-edit diff recorded on a lane's run items, oldest first, folded into one payload. The
+/// live workdir diff needs the node (`NodeCmd::GitDiff`); this is what the hub itself knows.
+pub fn lane_tool_diff(c: &Connection, lane: &str) -> rusqlite::Result<DiffPayload> {
+    let mut files: Vec<DiffFileStat> = Vec::new();
+    let mut unified: Vec<String> = Vec::new();
+    let mut complete = true;
+    let mut stmt = c.prepare_cached(
+        "SELECT tool_json FROM run_items WHERE lane = ?1 AND tool_json IS NOT NULL
+         ORDER BY ts, id",
+    )?;
+    for row in stmt.query_map([lane], |r| r.get::<_, Option<String>>(0))? {
+        let Some(tool) = json::<ToolCallView>(row?) else {
+            continue;
+        };
+        let Some(diff) = tool.diff else { continue };
+        if diff.files.is_empty() && diff.unified.as_deref().is_none_or(str::is_empty) {
+            continue;
+        }
+        files.extend(diff.files);
+        match diff.unified {
+            Some(u) if !u.is_empty() => unified.push(u),
+            _ => complete = false,
+        }
+    }
+    Ok(DiffPayload {
+        files,
+        unified: (complete && !unified.is_empty()).then(|| unified.join("\n")),
+        blob: None,
+    })
 }
 
 pub fn project_events(
@@ -934,7 +1046,7 @@ pub fn project_events(
                 project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
                 category: ProjectEventCategory::Outbox,
                 title: format!("外发 · {target}"),
-                summary: format!("外发状态：{status}"),
+                summary: format!("外发状态：{}", outbox_status_label(&status)),
                 source: "outbox".into(),
                 occurred_at: r.get(4)?,
                 thread_id: None,
@@ -960,7 +1072,7 @@ pub fn project_events(
                 category: ProjectEventCategory::Patrol,
                 title: "项目巡检".into(),
                 summary: if summary.is_empty() {
-                    format!("巡检状态：{status}")
+                    format!("巡检状态：{}", patrol_status_label(&status))
                 } else {
                     summary
                 },
@@ -1000,7 +1112,7 @@ pub fn today_briefing(c: &Connection) -> rusqlite::Result<Option<BriefingView>> 
         })
         .optional()?
     {
-        return Ok(Some(view));
+        return Ok(Some(sanitize_briefing(view)));
     }
     let must_reply: i64 = c.query_row(
         "SELECT
@@ -1018,7 +1130,7 @@ pub fn today_briefing(c: &Connection) -> rusqlite::Result<Option<BriefingView>> 
     )?;
     let generated_at = crate::store::now_ms();
     Ok(Some(BriefingView {
-        date_label: format!("day-{}", generated_at.div_euclid(86_400_000)),
+        date_label: cn_date_label(generated_at),
         generated_at,
         verdict: if must_reply == 0 {
             format!("当前没有待你回复或拍板的事项，{projects} 个项目状态已汇总。")
@@ -1026,7 +1138,7 @@ pub fn today_briefing(c: &Connection) -> rusqlite::Result<Option<BriefingView>> 
             format!("有 {must_reply} 项待你回复或拍板，优先处理待定夺事项。")
         },
         must_reply_count: must_reply.max(0) as u32,
-        source_label: "hub live state".into(),
+        source_label: BRIEFING_LIVE_SOURCE.into(),
         whisper: None,
     }))
 }
@@ -1537,4 +1649,72 @@ pub fn lane_kind(
                 (k, r, is_seat_lane(k, r))
             })
         })
+}
+
+#[cfg(test)]
+mod folio_label_tests {
+    use super::*;
+
+    #[test]
+    fn civil_dates_and_weekdays_in_owner_calendar() {
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
+        // 2026-12-13 00:30 in UTC+8 is still 12-12 in UTC.
+        let ts = 1_765_557_000_000 + 365 * 86_400_000;
+        assert_eq!(cn_date_label(ts), "12 月 13 日 · 周日");
+        assert_eq!(cn_date_label(0), "1 月 1 日 · 周四");
+    }
+
+    #[test]
+    fn legacy_briefing_tokens_are_sanitized_on_read() {
+        let v = sanitize_briefing(BriefingView {
+            date_label: "day-20800".into(),
+            generated_at: 0,
+            verdict: "x".into(),
+            must_reply_count: 0,
+            source_label: "hub live state".into(),
+            whisper: None,
+        });
+        assert_eq!(v.date_label, "1 月 1 日 · 周四");
+        assert_eq!(v.source_label, BRIEFING_LIVE_SOURCE);
+    }
+
+    #[test]
+    fn status_slugs_read_as_words() {
+        assert_eq!(outbox_status_label("queued_unsent"), "待确认");
+        assert_eq!(outbox_status_label("sent"), "已发出");
+        assert_eq!(outbox_status_label("failed"), "发送失败");
+        assert_eq!(patrol_status_label("running"), "进行中");
+    }
+
+    #[test]
+    fn activity_buckets_follow_owner_days_and_count_ledger_and_patrols() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE project_events(project_id TEXT, occurred_at INTEGER);
+             CREATE TABLE events(project_id TEXT, created_at INTEGER);
+             CREATE TABLE patrols(project_id TEXT, started_at INTEGER, ended_at INTEGER);
+             CREATE TABLE runs(lane TEXT, started_at INTEGER);
+             CREATE TABLE lanes(id TEXT, project_id TEXT);
+             CREATE TABLE outbox(project_id TEXT, created_at INTEGER);",
+        )
+        .unwrap();
+        let now = crate::store::now_ms();
+        let today_start = owner_day(now) * 86_400_000 - OWNER_UTC_OFFSET_MS;
+        c.execute("INSERT INTO events VALUES ('p', ?1)", [today_start + 1_000])
+            .unwrap();
+        c.execute(
+            "INSERT INTO patrols VALUES ('p', ?1, NULL)",
+            [today_start - 1_000],
+        )
+        .unwrap();
+        let days = project_activity_7d(&c, "p").unwrap();
+        assert_eq!(days.len(), 7);
+        assert_eq!(days[6], 1, "ledger event today: {days:?}");
+        assert_eq!(
+            days[5], 1,
+            "patrol just before owner midnight is yesterday: {days:?}"
+        );
+    }
 }

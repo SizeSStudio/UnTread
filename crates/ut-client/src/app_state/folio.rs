@@ -92,6 +92,114 @@ pub fn format_clock(ts: TsMs, offset_minutes: i32) -> String {
     format!("{:02}:{:02}", mins / 60, mins % 60)
 }
 
+/// Words for an event source slug (wire values stay as they are).
+pub fn format_event_source(source: &str) -> &str {
+    match source.trim() {
+        "feishu" | "feishu_chat" | "lark" => "飞书",
+        "patrol" => "巡检",
+        "outbox" => "外发",
+        "owner" | "owner@desktop" | "desktop" => "我记录",
+        "mail" | "email" | "email_label" => "邮件",
+        "thread" | "lane" => "线程",
+        "github" => "GitHub",
+        "gitlab" => "GitLab",
+        "kb" | "ut_kb" => "知识库",
+        other => other,
+    }
+}
+
+/// `类别 · 来源` for an event row, with the source left out when it only repeats the category
+/// (`巡检 · patrol` reads `巡检`).
+pub fn event_kind_label(event: &ProjectEventView) -> String {
+    let category = format_event_category(event.category);
+    let source = format_event_source(&event.source);
+    if source.is_empty() || source == category {
+        category.to_owned()
+    } else {
+        format!("{category} · {source}")
+    }
+}
+
+/// Headline of an event. Ledger events carry `title = summary[..120]`; when the title only
+/// restates the summary's start, use the summary's first clause so the two never read twice.
+pub fn event_headline(event: &ProjectEventView) -> String {
+    const MAX: usize = 40;
+    let title = event.title.trim();
+    let summary = event.summary.trim();
+    let restates = !title.is_empty() && summary.starts_with(title.trim_end_matches('…'));
+    if !restates {
+        return title.to_owned();
+    }
+    let clause: String = title
+        .split_inclusive(['，', '。', '；', '！', '？', ',', ';', '!', '?'])
+        .next()
+        .unwrap_or(title)
+        .trim_end_matches(['，', '。', '；', ',', ';'])
+        .to_owned();
+    if clause.chars().count() > MAX {
+        let cut: String = clause.chars().take(MAX).collect();
+        format!("{cut}…")
+    } else {
+        clause
+    }
+}
+
+/// The summary worth showing under [`event_headline`]: `None` when it would only repeat it.
+pub fn event_distinct_summary(event: &ProjectEventView) -> Option<&str> {
+    let summary = event.summary.trim();
+    (!summary.is_empty() && summary != event_headline(event).trim()).then_some(summary)
+}
+
+/// Words for a KB engine id (`ut_kb` → `本地知识库`).
+pub fn format_kb_engine(engine: &str) -> &str {
+    match engine {
+        "ut_kb" | "ut-kb" => "本地知识库",
+        "legacy_ts" => "历史知识库",
+        other => other,
+    }
+}
+
+/// Words for a KB freshness tag (`live` → `实时`).
+pub fn format_kb_freshness(freshness: &str) -> &str {
+    match freshness {
+        "live" | "fresh" => "实时",
+        "offline" => "离线",
+        "stale" => "待同步",
+        other => other,
+    }
+}
+
+/// A KB `updated_at` (epoch ms/s or ISO-8601) as `YYYY-MM-DD HH:MM` in UTC+8; other text as is.
+pub fn format_kb_updated_at(raw: &str) -> String {
+    const OWNER_OFFSET_MIN: i32 = 8 * 60;
+    let raw = raw.trim();
+    let fmt = |ms: TsMs| {
+        let (y, m, d) = civil_from_days(local_day(ms, OWNER_OFFSET_MIN));
+        format!(
+            "{y:04}-{m:02}-{d:02} {}",
+            format_clock(ms, OWNER_OFFSET_MIN)
+        )
+    };
+    if let Ok(n) = raw.parse::<i64>() {
+        // Seconds until year 2286, milliseconds after.
+        return fmt(if n < 10_000_000_000 { n * 1_000 } else { n });
+    }
+    // `YYYY-MM-DDTHH:MM[:SS…][Z|±HH:MM]`: show date and minute, dropping seconds and zone noise.
+    let b = raw.as_bytes();
+    if b.len() >= 16
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && (b[10] == b'T' || b[10] == b' ')
+        && b[13] == b':'
+    {
+        return format!("{} {}", &raw[..10], &raw[11..16]);
+    }
+    if b.len() == 10 && b[4] == b'-' && b[7] == b'-' {
+        return raw.to_owned();
+    }
+    raw.to_owned()
+}
+
 /// Opening prompt for a thread spawned from a timeline event (`开线程跟进`).
 pub fn event_follow_up_prompt(event: &ProjectEventView) -> String {
     let mut prompt = format!(
@@ -103,7 +211,7 @@ pub fn event_follow_up_prompt(event: &ProjectEventView) -> String {
     if let Some(quote) = event.quote.as_deref().filter(|q| !q.trim().is_empty()) {
         prompt.push_str(&format!("\n原话：{quote}"));
     }
-    prompt.push_str(&format!("\n来源：{}", event.source));
+    prompt.push_str(&format!("\n来源：{}", format_event_source(&event.source)));
     prompt
 }
 
@@ -332,10 +440,13 @@ impl DesktopAppState {
         }
         self.send_folio_command(
             Command::MiscEventAssign {
-                event_id,
+                event_id: event_id.clone(),
                 project: project_id.clone(),
             },
-            PendingWriteAction::AssignMiscEvent { project_id },
+            PendingWriteAction::AssignMiscEvent {
+                event_id,
+                project_id,
+            },
             "归入项目失败",
         )
     }
@@ -550,7 +661,18 @@ impl DesktopAppState {
                 self.query_project_events(Some(project_id));
                 self.push_toast("已记入时间线", ToastTone::Positive);
             }
-            PendingWriteAction::AssignMiscEvent { project_id } => {
+            PendingWriteAction::AssignMiscEvent {
+                event_id,
+                project_id,
+            } => {
+                // Only a committed write moves the event: the `活页` card and the unassigned list
+                // follow the hub, never an optimistic guess.
+                if let Some(InspectorState::Event(ev)) = &mut self.inspector
+                    && ev.id == event_id
+                {
+                    ev.project_id = Some(project_id.clone());
+                }
+                self.unassigned_events.retain(|e| e.id != event_id);
                 self.query_project_events(None);
                 let name = self
                     .session

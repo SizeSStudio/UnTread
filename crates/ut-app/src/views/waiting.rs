@@ -14,7 +14,9 @@ use ut_protocol::api::views::{
 use crate::store::AppStore;
 use crate::ui::{
     self,
-    controls::{action_button, empty_state, pill_badge, sidebar_row, tab_button, text_field},
+    controls::{
+        action_button, empty_state, pill_badge, quiet_button, sidebar_row, tab_button, text_field,
+    },
     markdown::streaming_markdown_view,
 };
 
@@ -682,8 +684,11 @@ pub(crate) fn waiting_view(store: AppStore) -> impl IntoElement {
             move || store.read(|app| app.notice.is_some()),
             move || {
                 view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
                     .px_5()
-                    .py_2()
+                    .py_1p5()
                     .bg(ui::card_bg)
                     .border_b_1()
                     .border_color(ui::border_color)
@@ -694,9 +699,18 @@ pub(crate) fn waiting_view(store: AppStore) -> impl IntoElement {
                             })
                         })
                         .test_id("waiting-notice")
+                        .flex_1()
+                        .min_w(px(0.0))
                         .text_xs()
                         .text_color(ui::muted_fg),
                     )
+                    .child(quiet_button(
+                        "waiting-notice-dismiss",
+                        "×",
+                        || false,
+                        || false,
+                        move || store.dismiss_notice(),
+                    ))
             },
         ))
         .child(

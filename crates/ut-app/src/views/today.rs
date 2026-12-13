@@ -5,15 +5,16 @@
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    ApprovalQueueGroup, DesktopAppState, InspectorState, ProjectMode, TodayProjectTab,
-    UNGROUPED_PROJECT_LABEL, civil_from_days, format_channel, format_clock, format_component_state,
-    format_day_label, format_event_category, format_outbox_status, format_thread_status,
+    ApprovalQueueGroup, DesktopAppState, InspectorState, ProjectMode, ProjectSignal,
+    TodayProjectTab, UNGROUPED_PROJECT_LABEL, civil_from_days, event_distinct_summary,
+    event_headline, event_kind_label, format_channel, format_clock, format_component_state,
+    format_day_label, format_kb_freshness, format_outbox_status, format_thread_status,
     format_waiting_kind, local_day,
 };
 use ut_protocol::api::types::{ApprovalId, OutboxId};
 use ut_protocol::api::views::{
-    ComponentState, EntityKind, OutboxStatus, OutboxView, PatrolStatus, ProjectEventView,
-    ProjectView, ThreadStatus, ThreadView, WaitingKind, WaitingView,
+    ComponentState, EntityKind, OutboxStatus, OutboxView, ProjectEventView, ProjectView,
+    ThreadStatus, ThreadView, WaitingKind, WaitingView,
 };
 
 use crate::store::AppStore;
@@ -26,6 +27,32 @@ use crate::ui::{
 };
 
 const FOLIO_MAX_W: f32 = 840.0;
+
+/// `12 月 13 日 · 周日` for a local day index.
+fn cn_day_label(day: i64) -> String {
+    const WEEKDAYS: [&str; 7] = ["周四", "周五", "周六", "周日", "周一", "周二", "周三"];
+    let (_, m, d) = civil_from_days(day);
+    format!("{m} 月 {d} 日 · {}", WEEKDAYS[day.rem_euclid(7) as usize])
+}
+
+/// Briefing eyebrow date; older hubs stored an internal `day-<n>` token instead of words.
+fn briefing_date_label(app: &DesktopAppState) -> String {
+    match &app.today_briefing {
+        Some(b) if !b.date_label.trim().is_empty() && !b.date_label.starts_with("day-") => {
+            b.date_label.clone()
+        }
+        Some(b) => cn_day_label(local_day(b.generated_at, app.timeline_utc_offset_minutes)),
+        None => cn_day_label(app.timeline_today()),
+    }
+}
+
+/// Briefing source in words; older hubs sent `hub live state`.
+fn briefing_source_label(raw: &str) -> &str {
+    match raw.trim() {
+        "hub live state" | "" => "实时汇总",
+        other => other,
+    }
+}
 /// Up to this many projects, `归入项目` shows one chip per project (one click); beyond, a toggle.
 const INLINE_ASSIGN_MAX_PROJECTS: usize = 3;
 
@@ -144,15 +171,7 @@ fn hero(store: AppStore) -> impl IntoElement {
     view()
         .gap_2()
         .child(eyebrow_text(move || {
-            store.read(|app| {
-                SharedString::from(match &app.today_briefing {
-                    Some(b) => b.date_label.clone(),
-                    None => {
-                        let (y, m, d) = civil_from_days(app.timeline_today());
-                        format!("{y:04}-{m:02}-{d:02}")
-                    }
-                })
-            })
+            store.read(|app| SharedString::from(briefing_date_label(app)))
         }))
         .child(
             text("今日")
@@ -689,7 +708,7 @@ fn briefing_band(store: AppStore) -> impl IntoElement {
                                 format!(
                                     "{} 生成 · {}",
                                     format_clock(b.generated_at, app.timeline_utc_offset_minutes),
-                                    b.source_label
+                                    briefing_source_label(&b.source_label)
                                 )
                             })
                             .unwrap_or_default(),
@@ -835,14 +854,14 @@ fn briefing_band(store: AppStore) -> impl IntoElement {
 
 // ---------------------------------------------------------------- Band 3 · 项目
 
-fn project_dot(app: &DesktopAppState, p: &ProjectView) -> AdaptiveColor {
-    if p.patrol.status == PatrolStatus::Failed || p.config.error.is_some() {
-        return ui::status_danger_color();
+/// Only projects with something to say get a dot: red failure, amber waiting on me, green running.
+fn project_dot(app: &DesktopAppState, p: &ProjectView) -> Option<AdaptiveColor> {
+    match app.project_signal(p) {
+        ProjectSignal::Danger => Some(ui::status_danger_color()),
+        ProjectSignal::Attention => Some(ui::status_pending_color()),
+        ProjectSignal::Running => Some(ui::status_online_color()),
+        ProjectSignal::Idle => None,
     }
-    if app.project_needs_attention(p) {
-        return ui::status_pending_color();
-    }
-    ui::status_online_color()
 }
 
 fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl IntoElement {
@@ -852,6 +871,19 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
     let pid_press = pid.clone();
     let row_id = format!("today-project-{}", pid.0);
     let spark_id = format!("today-spark-{}", pid.0);
+
+    let dot = computed(move || {
+        store.read(|app| {
+            app.session
+                .store
+                .projects
+                .get(&pid_dot)
+                .and_then(|p| project_dot(app, p))
+        })
+    });
+    let dot_id = format!("today-dot-{}", pid.0);
+    // With the `活页` open the board is narrow: drop the status line and let the name shrink.
+    let narrow = computed(move || store.read(|app| app.inspector.is_some()));
 
     clickable_row(
         &row_id,
@@ -869,6 +901,8 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                 view()
                     .w(px(200.0))
                     .flex_shrink_0()
+                    .min_w(px(120.0))
+                    .style_when(narrow, |s| s.flex_1().flex_shrink(1.0))
                     .gap_0p5()
                     .child(
                         view()
@@ -877,21 +911,21 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                             .gap_1p5()
                             .child(
                                 text(move || proj.with(|p| SharedString::from(p.name.clone())))
+                                    .flex_shrink(1.0)
+                                    .min_w(px(0.0))
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .number_of_lines(1)
                                     .text_color(ui::fg),
                             )
-                            .child(status_dot(move || {
-                                store.read(|app| {
-                                    app.session
-                                        .store
-                                        .projects
-                                        .get(&pid_dot)
-                                        .map(|p| project_dot(app, p))
-                                        .unwrap_or_else(ui::muted_fg)
-                                })
-                            })),
+                            .child(when(
+                                move || dot.with(Option::is_some),
+                                move || {
+                                    view().test_id(&dot_id).child(status_dot(move || {
+                                        dot.get().unwrap_or_else(ui::muted_fg)
+                                    }))
+                                },
+                            )),
                     )
                     .child(
                         text(move || {
@@ -906,28 +940,35 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                 )
                             })
                         })
+                        .number_of_lines(1)
                         .text_xs()
                         .text_color(ui::muted_fg),
                     ),
             )
-            .child(
-                text(move || {
-                    store.read(|app| {
-                        app.session
-                            .store
-                            .projects
-                            .get(&pid_line)
-                            .map(|p| SharedString::from(app.project_status_line(p)))
-                            .unwrap_or_default()
+            .child(when(
+                move || !narrow.get(),
+                move || {
+                    let pid_line = pid_line.clone();
+                    let line_id = format!("today-status-line-{}", pid_line.0);
+                    text(move || {
+                        store.read(|app| {
+                            app.session
+                                .store
+                                .projects
+                                .get(&pid_line)
+                                .map(|p| SharedString::from(app.project_status_line(p)))
+                                .unwrap_or_default()
+                        })
                     })
-                })
-                .flex_1()
-                .min_w(px(0.0))
-                .text_xs()
-                .line_height(px(18.0))
-                .number_of_lines(2)
-                .text_color(ui::muted_fg),
-            )
+                    .test_id(&line_id)
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .text_xs()
+                    .line_height(px(18.0))
+                    .number_of_lines(2)
+                    .text_color(ui::muted_fg)
+                },
+            ))
             .child(
                 view()
                     .flex_row()
@@ -1194,27 +1235,37 @@ fn misc_band(store: AppStore) -> impl IntoElement {
                                 .py_2p5()
                                 .gap_0p5()
                                 .child(
-                                    text(move || ev.with(|e| SharedString::from(e.title.clone())))
+                                    text(move || ev.with(|e| SharedString::from(event_headline(e))))
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
                                         .number_of_lines(1)
                                         .text_color(ui::fg),
                                 )
-                                .child(
-                                    text(move || ev.with(|e| SharedString::from(e.summary.clone())))
+                                .child(when(
+                                    move || ev.with(|e| event_distinct_summary(e).is_some()),
+                                    move || {
+                                        text(move || {
+                                            ev.with(|e| {
+                                                SharedString::from(
+                                                    event_distinct_summary(e)
+                                                        .unwrap_or_default()
+                                                        .to_owned(),
+                                                )
+                                            })
+                                        })
                                         .text_xs()
                                         .number_of_lines(1)
-                                        .text_color(ui::muted_fg),
-                                )
+                                        .text_color(ui::muted_fg)
+                                    },
+                                ))
                                 .child(eyebrow_text(move || {
                                     let (offset, today) = store.read(|app| {
                                         (app.timeline_utc_offset_minutes, app.timeline_today())
                                     });
                                     ev.with(|e| {
                                         SharedString::from(format!(
-                                            "{} · {} · {} {}",
-                                            format_event_category(e.category),
-                                            e.source,
+                                            "{} · {} {}",
+                                            event_kind_label(e),
                                             format_day_label(local_day(e.occurred_at, offset), today),
                                             format_clock(e.occurred_at, offset)
                                         ))
@@ -1252,7 +1303,8 @@ pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
                                         .map(|o| {
                                             format!(
                                                 "知识库 {} 篇文档 · {} · ⌘K 搜索",
-                                                o.documents, o.freshness
+                                                o.documents,
+                                                format_kb_freshness(&o.freshness)
                                             )
                                         })
                                         .unwrap_or_default(),

@@ -119,6 +119,7 @@ impl DesktopAppState {
             timeline_utc_offset_minutes: DEFAULT_TIMELINE_UTC_OFFSET_MINUTES,
             command_palette_open: false,
             command_palette_query: String::new(),
+            command_palette_selected: 0,
             toast: None,
             outbox_ai_instructions: BTreeMap::new(),
             outbox_ai_hunks: BTreeMap::new(),
@@ -605,7 +606,8 @@ impl DesktopAppState {
         if progressed || had_outcomes {
             self.ensure_waiting_selection();
         }
-        progressed || had_outcomes
+        let toast_expired = self.expire_toast_at(now_ms());
+        progressed || had_outcomes || toast_expired
     }
 
     /// Opens the global `今日` decision & cross-project overview board (no bottom chat composer).
@@ -792,7 +794,54 @@ impl DesktopAppState {
     pub fn close_command_palette(&mut self) {
         self.command_palette_open = false;
         self.command_palette_query.clear();
+        self.command_palette_selected = 0;
         self.clear_kb_search();
+    }
+
+    /// Every `⌘K` row in display order: navigation results, then knowledge-base hits once the
+    /// query is long enough to search.
+    pub fn palette_targets(&self) -> Vec<PaletteTarget> {
+        let mut out: Vec<PaletteTarget> = self
+            .command_palette_results()
+            .into_iter()
+            .map(|i| i.target)
+            .collect();
+        if self.command_palette_query.trim().chars().count() >= KB_SEARCH_MIN_CHARS
+            && let Some(reply) = &self.kb_search_reply
+        {
+            out.extend(reply.hits.iter().cloned().map(PaletteTarget::KbHit));
+        }
+        out
+    }
+
+    /// The highlighted `⌘K` row, clamped to what is listed now.
+    pub fn palette_selected_index(&self) -> Option<usize> {
+        let n = self.palette_targets().len();
+        (n > 0).then(|| self.command_palette_selected.min(n - 1))
+    }
+
+    /// Moves the `⌘K` highlight by `delta` rows, wrapping at both ends.
+    pub fn move_palette_selection(&mut self, delta: isize) {
+        let n = self.palette_targets().len();
+        if n == 0 {
+            self.command_palette_selected = 0;
+            return;
+        }
+        let cur = self.command_palette_selected.min(n - 1) as isize;
+        self.command_palette_selected = (cur + delta).rem_euclid(n as isize) as usize;
+    }
+
+    /// Opens the highlighted `⌘K` row (`Enter`). Returns `false` when nothing is listed.
+    pub fn activate_palette_selection(&mut self) -> bool {
+        let targets = self.palette_targets();
+        let Some(target) = self
+            .palette_selected_index()
+            .and_then(|i| targets.into_iter().nth(i))
+        else {
+            return false;
+        };
+        self.select_palette_item(target);
+        true
     }
 
     /// Handles the palette's two-stage Escape behavior. A non-empty query is cleared first.
@@ -802,6 +851,7 @@ impl DesktopAppState {
         }
         if !self.command_palette_query.is_empty() {
             self.command_palette_query.clear();
+            self.command_palette_selected = 0;
             self.clear_kb_search();
         } else {
             self.close_command_palette();
@@ -1013,6 +1063,7 @@ impl DesktopAppState {
     /// Updates the `⌘K` query and searches `ut-kb` live once it is long enough.
     pub fn set_command_palette_query(&mut self, query: impl Into<String>) {
         self.command_palette_query = query.into();
+        self.command_palette_selected = 0;
         let q = self.command_palette_query.clone();
         self.search_kb(&q, None, Some(8));
     }
@@ -1077,19 +1128,42 @@ impl DesktopAppState {
         self.session.set_pending_actions(actions);
     }
 
-    /// Replaces the single-slot toast notice in place (also mirrors into `self.notice`).
+    /// Replaces the single-slot toast notice in place. Toasts are transient (they expire on their
+    /// own, see [`ToastTone::ttl_ms`]); they never write the persistent `notice` bar, which is kept for
+    /// connection, keystore and auth state that must stay visible until resolved.
     pub fn push_toast(&mut self, text: impl Into<String>, tone: ToastTone) -> u64 {
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
-        let text = text.into();
-        self.notice = Some(text.clone());
-        self.toast = Some(ToastNotice { id, text, tone });
+        self.toast = Some(ToastNotice {
+            id,
+            text: text.into(),
+            tone,
+            expires_at: Some(now_ms() + tone.ttl_ms()),
+        });
         id
     }
 
     /// Dismisses the active toast notice.
     pub fn dismiss_toast(&mut self) {
         self.toast = None;
+    }
+
+    /// Clears the toast once `now` passes its expiry. Returns `true` if it was cleared.
+    pub fn expire_toast_at(&mut self, now: TsMs) -> bool {
+        if self
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.expires_at.is_some_and(|at| now >= at))
+        {
+            self.toast = None;
+            return true;
+        }
+        false
+    }
+
+    /// Dismisses the persistent workspace notice bar.
+    pub fn dismiss_notice(&mut self) {
+        self.notice = None;
     }
 
     /// Projects grouped by `project.group` (empty/blank grouped under `"未分组"`, placed last),
@@ -1371,6 +1445,34 @@ impl DesktopAppState {
                 .waiting_for_project(&project.id)
                 .is_empty()
             || project.patrol.status == PatrolStatus::Running
+    }
+
+    /// The one status signal a project row shows (Direction A v8 colour restraint: idle projects
+    /// get no dot at all).
+    pub fn project_signal(&self, project: &ProjectView) -> ProjectSignal {
+        if project.patrol.status == PatrolStatus::Failed || project.config.error.is_some() {
+            return ProjectSignal::Danger;
+        }
+        if self.project_has_pending_outbox(project)
+            || !self
+                .session
+                .store
+                .waiting_for_project(&project.id)
+                .is_empty()
+            || project
+                .patrol
+                .summary
+                .as_deref()
+                .is_some_and(summary_has_blocker_hint)
+        {
+            return ProjectSignal::Attention;
+        }
+        if self.project_running_or_review_count(&project.id) > 0
+            || project.patrol.status == PatrolStatus::Running
+        {
+            return ProjectSignal::Running;
+        }
+        ProjectSignal::Idle
     }
 
     pub fn project_needs_attention(&self, project: &ProjectView) -> bool {
@@ -2194,14 +2296,50 @@ impl DesktopAppState {
         self.selected_diff_file = Some(path);
     }
 
-    /// Returns parsed per-file diffs for the active lane.
+    /// Returns parsed per-file diffs for the active lane: the hub's `Query::Diff` reply when it has
+    /// files, otherwise every tool-edit diff on the lane's timeline (oldest first, one entry per path).
     pub fn active_lane_diffs(&self) -> Vec<ParsedFileDiff> {
-        self.session
+        if let Some(payload) = self.session.store.diffs_by_lane.get(&self.active_lane)
+            && !(payload.files.is_empty() && payload.unified.as_deref().is_none_or(str::is_empty))
+        {
+            return parse_diff_payload(payload);
+        }
+        let mut items: Vec<&ut_protocol::api::views::TimelineItem> = self
+            .session
             .store
-            .diffs_by_lane
-            .get(&self.active_lane)
-            .map(parse_diff_payload)
-            .unwrap_or_default()
+            .items_for_lane(&self.active_lane)
+            .iter()
+            .filter(|i| i.tool.as_ref().is_some_and(|t| t.diff.is_some()))
+            .collect();
+        items.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
+        let mut out: Vec<ParsedFileDiff> = Vec::new();
+        for item in items {
+            let Some(diff) = item.tool.as_ref().and_then(|t| t.diff.as_ref()) else {
+                continue;
+            };
+            for file in parse_diff_payload(diff) {
+                // Repeated edits of one file fold into one picker entry.
+                match out.iter_mut().find(|f| f.path == file.path) {
+                    Some(prev) => {
+                        for (acc, add) in [
+                            (&mut prev.old_text, &file.old_text),
+                            (&mut prev.new_text, &file.new_text),
+                        ] {
+                            if !add.is_empty() {
+                                if !acc.is_empty() {
+                                    acc.push_str("\n…\n");
+                                }
+                                acc.push_str(add);
+                            }
+                        }
+                        prev.added = prev.added.saturating_add(file.added);
+                        prev.removed = prev.removed.saturating_add(file.removed);
+                    }
+                    None => out.push(file),
+                }
+            }
+        }
+        out
     }
 
     /// Returns the currently selected parsed file diff for `DiffView`.

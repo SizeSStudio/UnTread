@@ -2,6 +2,7 @@
 //!
 //! All nsh components go through `ui` (thin wrappers, stable ids); state lives in `ut_client`.
 
+mod ffi;
 mod store;
 pub mod ui;
 mod views;

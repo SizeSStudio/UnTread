@@ -13,8 +13,10 @@
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    InspectorState, InspectorWidthPreset, ThreadArtifactTab, civil_from_days, format_channel,
-    format_clock, format_event_category, format_identity, format_outbox_status, local_day,
+    InspectorState, InspectorWidthPreset, ThreadArtifactTab, civil_from_days,
+    event_distinct_summary, event_headline, format_channel, format_clock, format_event_category,
+    format_event_source, format_identity, format_kb_engine, format_kb_freshness,
+    format_kb_updated_at, format_outbox_status, local_day,
 };
 use ut_client::diff_parser::ParsedFileDiff;
 use ut_client::workbench::DiffViewMode;
@@ -879,8 +881,8 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                             .child(view().flex_row().items_center().justify_between()
                                                 .child(text(move || SharedString::from(format!("剩余 {} 处修改", hunk_count.get()))).text_xs().font_weight(FontWeight::SEMIBOLD).text_color(ui::fg))
                                                 .child(view().flex_row().gap_1p5()
-                                                    .child(quiet_button("outbox-ai-accept-all", "Accept all", || false, || false, { let id = id.clone(); move || store.decide_all_ai_hunks(id.clone(), true) }))
-                                                    .child(quiet_button("outbox-ai-reject-all", "Reject all", || false, || false, { let id = id.clone(); move || store.decide_all_ai_hunks(id.clone(), false) }))
+                                                    .child(quiet_button("outbox-ai-accept-all", "全部采纳", || false, || false, { let id = id.clone(); move || store.decide_all_ai_hunks(id.clone(), true) }))
+                                                    .child(quiet_button("outbox-ai-reject-all", "全部放弃", || false, || false, { let id = id.clone(); move || store.decide_all_ai_hunks(id.clone(), false) }))
                                                     .child(action_button("outbox-ai-save-reviewed", "保存已审阅改稿", true, move || hunk_count.get() > 0, { let id = id.clone(); move || store.save_reviewed_ai_hunks(id.clone()) })))
                                             )
                                             .child(each(computed({ let list_id = id.clone(); move || store.read(|app| app.ai_hunks_for_outbox(&list_id).to_vec()) }), |h| h.id, move |h_sig, _| {
@@ -888,8 +890,8 @@ fn outbox_inspector_body(store: AppStore, outbox_id: OutboxId) -> impl IntoEleme
                                                     .child(text(move || h_sig.with(|h| SharedString::from(format!("原文：{}", h.before)))).text_xs().text_color(ui::muted_fg))
                                                     .child(text(move || h_sig.with(|h| SharedString::from(format!("改稿：{}", h.after)))).text_xs().text_color(ui::fg))
                                                     .child(view().flex_row().gap_1p5()
-                                                        .child(quiet_button("ai-hunk-accept", "Accept", || false, || false, { let id = id.clone(); move || { let h = h_sig.get_untracked(); store.decide_ai_hunk(id.clone(), h.id, true) } }))
-                                                        .child(quiet_button("ai-hunk-reject", "Reject", || false, || false, { let id = id.clone(); move || { let h = h_sig.get_untracked(); store.decide_ai_hunk(id.clone(), h.id, false) } })))
+                                                        .child(quiet_button("ai-hunk-accept", "采纳", || false, || false, { let id = id.clone(); move || { let h = h_sig.get_untracked(); store.decide_ai_hunk(id.clone(), h.id, true) } }))
+                                                        .child(quiet_button("ai-hunk-reject", "放弃", || false, || false, { let id = id.clone(); move || { let h = h_sig.get_untracked(); store.decide_ai_hunk(id.clone(), h.id, false) } })))
                                             }))
                                         }
                                     },
@@ -1471,8 +1473,9 @@ fn quote_callout(test_id: &str, quote: impl IntoReactive<SharedString>) -> impl 
         )
 }
 
-fn event_inspector_body(store: AppStore, ev: ProjectEventView) -> impl IntoElement {
-    let event = signal(ev);
+/// `event` follows `app.inspector`: an assignment shows only after the hub committed it, so a
+/// failed write leaves the `归入项目` chips in place.
+fn event_inspector_body(store: AppStore, event: ReadSignal<ProjectEventView>) -> impl IntoElement {
     let projects = computed(move || {
         store.read(|app| {
             app.session
@@ -1538,7 +1541,7 @@ fn event_inspector_body(store: AppStore, ev: ProjectEventView) -> impl IntoEleme
                     ),
             )
             .child(
-                text(move || event.with(|e| SharedString::from(e.title.clone())))
+                text(move || event.with(|e| SharedString::from(event_headline(e))))
                     .test_id("inspector-event-title")
                     .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1557,13 +1560,22 @@ fn event_inspector_body(store: AppStore, ev: ProjectEventView) -> impl IntoEleme
                     })
                 },
             ))
-            .child(
-                text(move || event.with(|e| SharedString::from(e.summary.clone())))
+            .child(when(
+                move || event.with(|e| event_distinct_summary(e).is_some()),
+                move || {
+                    text(move || {
+                        event.with(|e| {
+                            SharedString::from(
+                                event_distinct_summary(e).unwrap_or_default().to_owned(),
+                            )
+                        })
+                    })
                     .test_id("inspector-event-summary")
                     .text_sm()
                     .line_height(px(22.0))
-                    .text_color(ui::fg),
-            )
+                    .text_color(ui::fg)
+                },
+            ))
             .child(
                 view()
                     .flex_row()
@@ -1571,10 +1583,14 @@ fn event_inspector_body(store: AppStore, ev: ProjectEventView) -> impl IntoEleme
                     .gap_1p5()
                     .child(section_label("出处"))
                     .child(
-                        text(move || event.with(|e| SharedString::from(e.source.clone())))
-                            .test_id("inspector-event-source")
-                            .text_xs()
-                            .text_color(ui::muted_fg),
+                        text(move || {
+                            event.with(|e| {
+                                SharedString::from(format_event_source(&e.source).to_owned())
+                            })
+                        })
+                        .test_id("inspector-event-source")
+                        .text_xs()
+                        .text_color(ui::muted_fg),
                     ),
             )
             // Unassigned events can be filed straight from the evidence card.
@@ -1595,7 +1611,6 @@ fn event_inspector_body(store: AppStore, ev: ProjectEventView) -> impl IntoEleme
                                     move || {
                                         let ev_id = event.with_untracked(|e| e.id.clone());
                                         store.assign_misc_event(ev_id, pid.clone());
-                                        event.update(|e| e.project_id = Some(pid.clone()));
                                     },
                                 )
                             },
@@ -1603,62 +1618,79 @@ fn event_inspector_body(store: AppStore, ev: ProjectEventView) -> impl IntoEleme
                     )
                 },
             ))
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_2()
-                    .pt_3()
-                    .border_t_1()
-                    .border_color(ui::border_color)
-                    .child(when(
-                        move || event.with(|e| e.thread_id.is_some()),
-                        move || {
-                            action_button(
-                                "inspector-event-jump-thread",
-                                "跳原线程",
-                                false,
-                                || false,
-                                move || {
-                                    if let Some(lane) =
-                                        event.with_untracked(|e| e.thread_id.clone())
-                                    {
-                                        store.select_thread(lane);
-                                    }
-                                },
-                            )
-                        },
-                    ))
-                    .child(when(
-                        move || event.with(|e| e.outbox_id.is_some()),
-                        move || {
-                            action_button(
-                                "inspector-event-open-outbox",
-                                "查看外发",
-                                false,
-                                || false,
-                                move || {
-                                    if let Some(ob) = event.with_untracked(|e| e.outbox_id.clone())
-                                    {
-                                        store.open_outbox_inspector(ob);
-                                    }
-                                },
-                            )
-                        },
-                    ))
-                    .child(when(
-                        move || event.with(|e| e.project_id.is_some()),
-                        move || {
-                            action_button(
-                                "inspector-event-follow-up",
-                                "开线程跟进",
-                                true,
-                                move || store.read(|app| app.is_unpaired()),
-                                move || store.follow_up_event(event.get_untracked()),
-                            )
-                        },
-                    )),
-            ),
+            // Footer only when it has an action, so no orphan divider is drawn.
+            .child(when(
+                move || {
+                    event.with(|e| e.thread_id.is_some() || e.outbox_id.is_some())
+                        || store.read(|app| !app.is_unpaired())
+                },
+                move || {
+                    view()
+                        .test_id("inspector-event-footer")
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(ui::border_color)
+                        .child(when(
+                            move || event.with(|e| e.thread_id.is_some()),
+                            move || {
+                                action_button(
+                                    "inspector-event-jump-thread",
+                                    "跳原线程",
+                                    false,
+                                    || false,
+                                    move || {
+                                        if let Some(lane) =
+                                            event.with_untracked(|e| e.thread_id.clone())
+                                        {
+                                            store.select_thread(lane);
+                                        }
+                                    },
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || event.with(|e| e.outbox_id.is_some()),
+                            move || {
+                                action_button(
+                                    "inspector-event-open-outbox",
+                                    "查看外发",
+                                    false,
+                                    || false,
+                                    move || {
+                                        if let Some(ob) =
+                                            event.with_untracked(|e| e.outbox_id.clone())
+                                        {
+                                            store.open_outbox_inspector(ob);
+                                        }
+                                    },
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || store.read(|app| !app.is_unpaired()),
+                            move || {
+                                action_button(
+                                    "inspector-event-follow-up",
+                                    move || {
+                                        SharedString::from(
+                                            if event.with(|e| e.project_id.is_some()) {
+                                                "开线程跟进"
+                                            } else {
+                                                "就此开线程跟进"
+                                            },
+                                        )
+                                    },
+                                    true,
+                                    || false,
+                                    move || store.follow_up_event(event.get_untracked()),
+                                )
+                            },
+                        ))
+                },
+            )),
     )
 }
 
@@ -1683,7 +1715,11 @@ fn kb_hit_inspector_body(store: AppStore, hit: KbHitView) -> impl IntoElement {
                     .child(
                         text(move || {
                             hit.with(|h| {
-                                SharedString::from(format!("{} · 更新于 {}", h.kind, h.updated_at))
+                                SharedString::from(format!(
+                                    "{} · 更新于 {}",
+                                    h.kind,
+                                    format_kb_updated_at(&h.updated_at)
+                                ))
                             })
                         })
                         .text_xs()
@@ -1716,13 +1752,23 @@ fn kb_hit_inspector_body(store: AppStore, hit: KbHitView) -> impl IntoElement {
                     let engine = store.read(|app| {
                         app.kb_search_reply
                             .as_ref()
-                            .map(|r| format!("{} · {}", r.source, r.freshness))
-                            .or_else(|| {
-                                app.kb_overview
-                                    .as_ref()
-                                    .map(|o| format!("{} · {}", o.engine, o.freshness))
+                            .map(|r| {
+                                format!(
+                                    "{} · {}",
+                                    format_kb_engine(&r.source),
+                                    format_kb_freshness(&r.freshness)
+                                )
                             })
-                            .unwrap_or_else(|| "ut-kb".to_owned())
+                            .or_else(|| {
+                                app.kb_overview.as_ref().map(|o| {
+                                    format!(
+                                        "{} · {}",
+                                        format_kb_engine(&o.engine),
+                                        format_kb_freshness(&o.freshness)
+                                    )
+                                })
+                            })
+                            .unwrap_or_else(|| "本地知识库".to_owned())
                     });
                     hit.with(|h| SharedString::from(format!("只读 · {engine} · {}", h.artifact_id)))
                 })
@@ -1875,7 +1921,7 @@ pub(crate) fn inspector_panel(store: AppStore) -> impl IntoElement {
         .child(each(
             event_slot,
             |ev: &ProjectEventView| ev.id.clone(),
-            move |ev_sig, _| event_inspector_body(store, ev_sig.get_untracked()),
+            move |ev_sig, _| event_inspector_body(store, ev_sig),
         ))
         // Mode 5: KB hit (keyed by artifact id + heading)
         .child(each(

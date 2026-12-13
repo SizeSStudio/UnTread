@@ -3,7 +3,8 @@
 
 use nsh_core::{element::desktop::current_window, keymap::When, prelude::*};
 use ut_client::app_state::{
-    DesktopRoute, KB_SEARCH_MIN_CHARS, PaletteItem, PaletteTarget, ToastTone, format_seat_badge,
+    DesktopRoute, KB_SEARCH_MIN_CHARS, PaletteItem, PaletteTarget, ToastTone, format_kb_engine,
+    format_kb_freshness, format_seat_badge,
 };
 use ut_protocol::api::views::KbHitView;
 
@@ -83,16 +84,39 @@ fn main_panel(store: AppStore) -> AnyElement {
         .into_element()
 }
 
+/// `§ heading · snippet`, leaving the heading segment out when a hit has none.
+fn kb_hit_detail(heading: &str, snippet: &str) -> String {
+    match heading.trim() {
+        "" => snippet.to_owned(),
+        h => format!("§ {h} · {snippet}"),
+    }
+}
+
+/// Plain-language engine / freshness pill for the `⌘K` KB section.
+fn kb_provenance_label(engine: &str, freshness: &str) -> String {
+    format!(
+        "{} · {}",
+        format_kb_engine(engine),
+        format_kb_freshness(freshness)
+    )
+}
+
+/// Fixed height of the `⌘K` result list. The card is auto-height, so a `flex_1` list inside it
+/// resolves to 0 pt (flex-basis 0, no definite parent height): the list needs a definite height.
+const CMDK_RESULTS_HEIGHT: f32 = 340.0;
+
 /// Live `ut-kb` section of `⌘K` (read-only hits; selecting one opens it in the `活页`).
 fn kb_palette_section(store: AppStore) -> impl IntoElement {
+    // Several chunks of one document can share `(artifact_id, heading)`: key rows by position too.
     let hits = computed(move || {
         store.read(|app| {
             app.kb_search_reply
                 .as_ref()
-                .map(|r| r.hits.clone())
+                .map(|r| r.hits.iter().cloned().enumerate().collect::<Vec<_>>())
                 .unwrap_or_default()
         })
     });
+    let nav_len = computed(move || store.read(|app| app.command_palette_results().len()));
     view()
         .test_id("cmdk-kb-section")
         .gap_0p5()
@@ -111,9 +135,9 @@ fn kb_palette_section(store: AppStore) -> impl IntoElement {
                 .child(eyebrow_text(move || {
                     store.read(|app| {
                         SharedString::from(match (&app.kb_search_reply, &app.kb_overview) {
-                            (Some(r), _) => format!("{} · {}", r.source, r.freshness),
-                            (None, Some(o)) => format!("{} · {}", o.engine, o.freshness),
-                            (None, None) => "ut-kb".to_owned(),
+                            (Some(r), _) => kb_provenance_label(&r.source, &r.freshness),
+                            (None, Some(o)) => kb_provenance_label(&o.engine, &o.freshness),
+                            (None, None) => "本地知识库".to_owned(),
                         })
                     })
                 })),
@@ -166,16 +190,16 @@ fn kb_palette_section(store: AppStore) -> impl IntoElement {
         ))
         .child(each(
             hits,
-            |h: &KbHitView| format!("{}#{}", h.artifact_id, h.heading),
-            move |hit, _| {
-                let tid = format!(
-                    "cmdk-kb-{}",
-                    sanitize_cmdk_id(&hit.get_untracked().artifact_id)
-                );
+            |(idx, h): &(usize, KbHitView)| (*idx, h.artifact_id.clone(), h.heading.clone()),
+            move |row, _| {
+                let (idx, init) = row.get_untracked();
+                let tid = format!("cmdk-kb-{idx}-{}", sanitize_cmdk_id(&init.artifact_id));
                 clickable_row(
                     &tid,
-                    || false,
-                    move || store.select_palette_item(PaletteTarget::KbHit(hit.get_untracked())),
+                    move || {
+                        store.read(|app| app.palette_selected_index()) == Some(nav_len.get() + idx)
+                    },
+                    move || store.select_palette_item(PaletteTarget::KbHit(row.get_untracked().1)),
                     view()
                         .px_2p5()
                         .py_2()
@@ -187,21 +211,25 @@ fn kb_palette_section(store: AppStore) -> impl IntoElement {
                                 .justify_between()
                                 .gap_3()
                                 .child(
-                                    text(move || hit.with(|h| SharedString::from(h.title.clone())))
-                                        .text_sm()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .number_of_lines(1)
-                                        .text_color(ui::fg),
+                                    text(move || {
+                                        row.with(|(_, h)| SharedString::from(h.title.clone()))
+                                    })
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .number_of_lines(1)
+                                    .text_color(ui::fg),
                                 )
                                 .child(pill_badge(
-                                    move || hit.with(|h| SharedString::from(h.domain.clone())),
+                                    move || row.with(|(_, h)| SharedString::from(h.domain.clone())),
                                     false,
                                 )),
                         )
                         .child(
                             text(move || {
-                                hit.with(|h| {
-                                    SharedString::from(format!("§ {} · {}", h.heading, h.snippet))
+                                row.with(|(_, h)| {
+                                    SharedString::from(kb_hit_detail(&h.heading, &h.snippet))
                                 })
                             })
                             .text_xs()
@@ -218,26 +246,50 @@ fn command_palette_overlay(store: AppStore) -> impl IntoElement {
     let kb_active = computed(move || {
         store.read(|app| app.kb_search_query.chars().count() >= KB_SEARCH_MIN_CHARS)
     });
+    // Bound only while the palette is mounted, so arrows keep moving carets everywhere else.
+    for (key, delta) in [("up", -1_isize), ("down", 1)] {
+        on_key_with(
+            key,
+            KeyOptions {
+                when: When::Always,
+                repeat: true,
+                ..Default::default()
+            },
+            move |_| store.move_palette_selection(delta),
+        );
+    }
 
     view()
         .test_id("cmdk-overlay")
         .absolute()
         .inset(px(0.0))
         .z_index(40)
-        .bg(ui::backdrop_color)
         .items_center()
         .pt(px(88.0))
         .px_4()
+        // The scrim is a sibling under the card, so a press on the card never reaches it.
         .child(
             view()
+                .test_id("cmdk-backdrop")
+                .absolute()
+                .inset(px(0.0))
+                .bg(ui::backdrop_color)
+                .role(AccessibilityRole::Button)
+                .label("关闭命令面板")
+                .on_press(move || store.close_command_palette()),
+        )
+        .child(
+            view()
+                .test_id("cmdk-card")
                 .w_full()
                 .max_w(px(560.0))
-                .max_h(px(460.0))
                 .rounded(px(10.0))
                 .border_1()
                 .border_color(ui::border_color)
                 .bg(ui::surface_bg)
                 .overflow_hidden()
+                // Swallow presses on the card's own padding so they never fall through.
+                .on_press(|| {})
                 .child(
                     view()
                         .flex_row()
@@ -253,21 +305,7 @@ fn command_palette_overlay(store: AppStore) -> impl IntoElement {
                             || false,
                             move || store.read(|app| app.command_palette_query.clone()),
                             move |v| store.set_command_palette_query(v.to_owned()),
-                            move |_| {
-                                let first = results
-                                    .with_untracked(|list| list.first().map(|i| i.target.clone()))
-                                    .or_else(|| {
-                                        store.read_untracked(|app| {
-                                            app.kb_search_reply
-                                                .as_ref()
-                                                .and_then(|r| r.hits.first().cloned())
-                                                .map(PaletteTarget::KbHit)
-                                        })
-                                    });
-                                if let Some(first) = first {
-                                    store.select_palette_item(first);
-                                }
-                            },
+                            move |_| store.activate_palette_selection(),
                         ))
                         .child(quiet_button(
                             "cmdk-close-btn",
@@ -278,72 +316,83 @@ fn command_palette_overlay(store: AppStore) -> impl IntoElement {
                         )),
                 )
                 .child(
-                    scroll().flex_1().child(
-                        view()
-                            .p_2()
-                            .gap_0p5()
-                            .child(when(
-                                move || results.with(Vec::is_empty) && !kb_active.get(),
-                                || empty_state("没有匹配结果"),
-                            ))
-                            .child(each(
-                                results,
-                                |item: &PaletteItem| item.id.clone(),
-                                move |item_sig, _| {
-                                    let item_init = item_sig.get_untracked();
-                                    let tid =
-                                        format!("cmdk-item-{}", sanitize_cmdk_id(&item_init.id));
-                                    let target = item_init.target;
-                                    let category = item_init.category;
-                                    clickable_row(
-                                        &tid,
-                                        || false,
-                                        move || store.select_palette_item(target.clone()),
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .justify_between()
-                                            .px_2p5()
-                                            .py_2()
-                                            .gap_3()
-                                            .child(
-                                                view()
-                                                    .flex_1()
-                                                    .min_w(px(0.0))
-                                                    .gap_0p5()
-                                                    .child(
-                                                        text(move || {
-                                                            item_sig.with(|i| {
-                                                                SharedString::from(i.title.clone())
+                    scroll()
+                        .test_id("cmdk-results")
+                        .h(px(CMDK_RESULTS_HEIGHT))
+                        .flex_shrink_0()
+                        .child(
+                            view()
+                                .p_2()
+                                .gap_0p5()
+                                .child(when(
+                                    move || results.with(Vec::is_empty) && !kb_active.get(),
+                                    || empty_state("没有匹配结果"),
+                                ))
+                                .child(each(
+                                    results,
+                                    |item: &PaletteItem| item.id.clone(),
+                                    move |item_sig, idx| {
+                                        let item_init = item_sig.get_untracked();
+                                        let tid = format!(
+                                            "cmdk-item-{}",
+                                            sanitize_cmdk_id(&item_init.id)
+                                        );
+                                        let target = item_init.target;
+                                        let category = item_init.category;
+                                        clickable_row(
+                                            &tid,
+                                            move || {
+                                                store.read(|app| app.palette_selected_index())
+                                                    == Some(idx.get())
+                                            },
+                                            move || store.select_palette_item(target.clone()),
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .justify_between()
+                                                .px_2p5()
+                                                .py_2()
+                                                .gap_3()
+                                                .child(
+                                                    view()
+                                                        .flex_1()
+                                                        .min_w(px(0.0))
+                                                        .gap_0p5()
+                                                        .child(
+                                                            text(move || {
+                                                                item_sig.with(|i| {
+                                                                    SharedString::from(
+                                                                        i.title.clone(),
+                                                                    )
+                                                                })
                                                             })
-                                                        })
-                                                        .text_sm()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .number_of_lines(1)
-                                                        .text_color(ui::fg),
-                                                    )
-                                                    .child(
-                                                        text(move || {
-                                                            item_sig.with(|i| {
-                                                                SharedString::from(
-                                                                    i.subtitle.clone(),
-                                                                )
+                                                            .text_sm()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .number_of_lines(1)
+                                                            .text_color(ui::fg),
+                                                        )
+                                                        .child(
+                                                            text(move || {
+                                                                item_sig.with(|i| {
+                                                                    SharedString::from(
+                                                                        i.subtitle.clone(),
+                                                                    )
+                                                                })
                                                             })
-                                                        })
-                                                        .text_xs()
-                                                        .number_of_lines(1)
-                                                        .text_color(ui::muted_fg),
-                                                    ),
-                                            )
-                                            .child(pill_badge(category, false)),
-                                    )
-                                },
-                            ))
-                            .child(when(
-                                move || kb_active.get(),
-                                move || kb_palette_section(store),
-                            )),
-                    ),
+                                                            .text_xs()
+                                                            .number_of_lines(1)
+                                                            .text_color(ui::muted_fg),
+                                                        ),
+                                                )
+                                                .child(pill_badge(category, false)),
+                                        )
+                                    },
+                                ))
+                                .child(when(
+                                    move || kb_active.get(),
+                                    move || kb_palette_section(store),
+                                )),
+                        ),
                 )
                 .child(
                     view()
@@ -356,22 +405,25 @@ fn command_palette_overlay(store: AppStore) -> impl IntoElement {
                         .border_color(ui::border_color)
                         .bg(ui::card_bg)
                         .child(
-                            text("Enter 直达首项 · Esc 清空 / 关闭 · 输入 2 字起搜知识库")
+                            text("↑↓ 选择 · Enter 打开 · Esc 清空 / 关闭 · 输入 2 字起搜知识库")
                                 .text_xs()
                                 .text_color(ui::muted_fg),
-                        )
-                        .child(text("UnTread").text_xs().text_color(ui::muted_fg)),
+                        ),
                 ),
         )
 }
 
+/// Floating single-slot toast. It sits just under the top bar, clear of every bottom composer and
+/// sticky footer (dossier `开线程跟进`, outbox send), and clears itself (`ToastNotice::expires_at`).
 fn toast_overlay(store: AppStore) -> impl IntoElement {
     view()
         .test_id("toast-banner")
         .absolute()
-        .bottom(px(16.0))
+        .top(px(TOAST_TOP))
         .right(px(16.0))
         .z_index(50)
+        // Presses go through the toast to what is under it; only its `×` takes them.
+        .pointer_events(nsh_core::PointerEvents::BoxNone)
         .max_w(px(420.0))
         .flex_row()
         .items_center()
@@ -402,6 +454,7 @@ fn toast_overlay(store: AppStore) -> impl IntoElement {
                 })
             })
             .test_id("toast-text")
+            .pointer_events(nsh_core::PointerEvents::None)
             .flex_1()
             .min_w(px(0.0))
             .text_xs()
@@ -415,6 +468,9 @@ fn toast_overlay(store: AppStore) -> impl IntoElement {
             move || store.dismiss_toast(),
         ))
 }
+
+/// Toast offset from the window top: just below the 48 pt top bar.
+pub(crate) const TOAST_TOP: f32 = 56.0;
 
 /// How often the UI drains the hub link.
 const EVENT_PUMP_PERIOD: std::time::Duration = std::time::Duration::from_millis(50);

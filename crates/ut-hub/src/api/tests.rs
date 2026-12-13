@@ -1831,3 +1831,64 @@ async fn outbox_ai_revise_idempotent_replay_concurrent_conflict_and_offline_unav
     assert_eq!(after_leak.draft_version, 3);
     assert_eq!(after_leak.text, "本人手动改成 v3");
 }
+
+/// `Query::Diff` answers with the tool-edit diffs the hub recorded instead of a hard `Unavailable`.
+#[tokio::test]
+async fn diff_query_folds_recorded_tool_diffs_for_the_lane() {
+    let h = hub().await;
+    let (mut c, _, _) = ready(&h).await;
+    let lane = crate::lane::MAIN_LANE;
+
+    let Reply::Ok {
+        result: QueryResult::Diff(empty),
+    } = c
+        .query(Query::Diff {
+            lane: LaneId(lane.into()),
+        })
+        .await
+    else {
+        panic!("diff on a lane without edits must be an empty payload");
+    };
+    assert!(empty.files.is_empty());
+
+    let tool = serde_json::json!({
+        "title": "编辑 src/shift.rs",
+        "kind": "edit",
+        "diff": {
+            "files": [{ "path": "src/shift.rs", "added": 1, "removed": 1 }],
+            "unified": "--- a/src/shift.rs\n+++ b/src/shift.rs\n@@ -1 +1 @@\n-old\n+new\n"
+        }
+    })
+    .to_string()
+    .replace('\'', "''");
+    exec(
+        &h.api,
+        format!(
+            "INSERT INTO run_items(lane, kind, status, ts, tool_json)
+             VALUES ('{lane}', 'tool', 'done', 1, '{tool}'),
+                    ('{lane}', 'tool', 'done', 2, '{{\"title\":\"读文件\",\"kind\":\"read\"}}');"
+        ),
+    )
+    .await;
+    let Reply::Ok {
+        result: QueryResult::Diff(diff),
+    } = c
+        .query(Query::Diff {
+            lane: LaneId(lane.into()),
+        })
+        .await
+    else {
+        panic!("diff query failed");
+    };
+    assert_eq!(diff.files.len(), 1);
+    assert_eq!(diff.files[0].path, "src/shift.rs");
+    assert!(diff.unified.as_deref().is_some_and(|u| u.contains("+new")));
+
+    let e = error(
+        c.query(Query::Diff {
+            lane: LaneId("no_such_lane".into()),
+        })
+        .await,
+    );
+    assert_eq!(e.code, ErrorCode::NotFound);
+}

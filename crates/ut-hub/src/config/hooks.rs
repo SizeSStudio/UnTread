@@ -239,16 +239,32 @@ fn misc_event_assign_in_tx(
     if !project_exists {
         return Err(not_found("no such project"));
     }
-    let changed = tx
-        .prepare_cached("UPDATE events SET project_id = ?2 WHERE id = ?1 AND project_id IS NULL")
-        .map_err(internal_err)?
-        .execute(params![
-            event_id
-                .parse::<i64>()
-                .map_err(|_| bad_request("invalid event id"))?,
-            project.0
-        ])
-        .map_err(internal_err)?;
+    // `Query::ProjectEvents` hands out `event:<id>` for ledger rows and `pe_…` ids for timeline rows;
+    // accept exactly what it returned (and a bare ledger id from older clients).
+    let ledger_id = event_id
+        .strip_prefix("event:")
+        .unwrap_or(event_id)
+        .parse::<i64>()
+        .ok();
+    let changed = match ledger_id {
+        Some(id) => tx
+            .prepare_cached(
+                "UPDATE events SET project_id = ?2 WHERE id = ?1 AND project_id IS NULL",
+            )
+            .map_err(internal_err)?
+            .execute(params![id, project.0])
+            .map_err(internal_err)?,
+        None if event_id.starts_with("event:") => {
+            return Err(bad_request("invalid event id"));
+        }
+        None => tx
+            .prepare_cached(
+                "UPDATE project_events SET project_id = ?2 WHERE id = ?1 AND project_id IS NULL",
+            )
+            .map_err(internal_err)?
+            .execute(params![event_id, project.0])
+            .map_err(internal_err)?,
+    };
     if changed == 0 {
         return Err(not_found("no such unassigned event"));
     }
@@ -280,13 +296,19 @@ fn briefing_refresh_in_tx(tx: &WriteTx<'_>) -> Result<WriteResult, Box<ApiError>
     } else {
         format!("有 {must_reply} 项待你回复或拍板，优先处理待定夺事项。")
     };
-    let date_label = format!("day-{}", now.div_euclid(86_400_000));
+    let date_label = crate::api::views::cn_date_label(now);
     tx.prepare_cached(
         "INSERT INTO briefings(date_label, generated_at, verdict, must_reply_count, source_label)
-         VALUES (?1, ?2, ?3, ?4, 'hub live state')",
+         VALUES (?1, ?2, ?3, ?4, ?5)",
     )
     .map_err(internal_err)?
-    .execute(params![date_label, now, verdict, must_reply])
+    .execute(params![
+        date_label,
+        now,
+        verdict,
+        must_reply,
+        crate::api::views::BRIEFING_LIVE_SOURCE
+    ])
     .map_err(internal_err)?;
     let _ = projects;
     Ok(WriteResult::Done)
@@ -1218,5 +1240,118 @@ actions:
             panic!("expected Preflight");
         };
         assert!(pf.ok);
+    }
+
+    /// The id `Query::ProjectEvents` hands out is exactly what `MiscEventAssign` accepts, for both
+    /// ledger rows (`event:<id>`) and timeline rows (`pe_…`); unknown ids are `NotFound`.
+    #[tokio::test]
+    async fn misc_event_assign_accepts_ids_returned_by_project_events() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+        let hooks: Arc<dyn CommandHooks> = Arc::new(ProjectHooks::new(Lanes::new(store.clone())));
+        let project_dir = dir.path().join("dock");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        let WriteResult::ProjectAdded { project } = run_cmd(
+            &store,
+            &hooks,
+            "add",
+            Command::ProjectAdd {
+                path: project_dir.to_string_lossy().into_owned(),
+                node: None,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected ProjectAdded");
+        };
+        store
+            .write(|tx| {
+                tx.execute_batch(
+                    "INSERT INTO events(source, ref, kind, level, summary, domain, state, created_at)
+                     VALUES ('feishu', 'msg_demo_1', 'info', 'fyi', '供应商来电确认对账口径', 'work', 'open', 1765000000000);
+                     INSERT INTO project_events(id, project_id, category, title, summary, source, occurred_at, created_at)
+                     VALUES ('pe_demo_1', NULL, 'external', '外部来函', '外部来函：周五前回复', 'mail', 1765000001000, 1765000001000);",
+                )?;
+                Ok::<_, StoreError>(())
+            })
+            .await
+            .unwrap();
+        let unassigned = store
+            .read(|c| Ok::<_, StoreError>(views::project_events(c, None, 20)?))
+            .await
+            .unwrap();
+        let ids: Vec<String> = unassigned.iter().map(|e| e.id.clone()).collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert!(ids.iter().any(|i| i.starts_with("event:")), "{ids:?}");
+        assert!(ids.contains(&"pe_demo_1".to_owned()), "{ids:?}");
+
+        for (n, id) in ids.iter().enumerate() {
+            run_cmd(
+                &store,
+                &hooks,
+                &format!("assign{n}"),
+                Command::MiscEventAssign {
+                    event_id: id.clone(),
+                    project: project.clone(),
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("assign {id}: {e:?}"));
+        }
+        let (left, filed) = store
+            .read({
+                let pid = project.0.clone();
+                move |c| {
+                    Ok::<_, StoreError>((
+                        views::project_events(c, None, 20)?,
+                        views::project_events(c, Some(&pid), 20)?,
+                    ))
+                }
+            })
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        for id in &ids {
+            assert!(filed.iter().any(|e| &e.id == id), "{id} not filed");
+        }
+
+        // Already filed, unknown, or malformed: honest errors, never a silent success.
+        for (n, bad) in [ids[0].as_str(), "event:999999", "pe_missing", "event:abc"]
+            .into_iter()
+            .enumerate()
+        {
+            let err = run_cmd(
+                &store,
+                &hooks,
+                &format!("bad{n}"),
+                Command::MiscEventAssign {
+                    event_id: bad.to_owned(),
+                    project: project.clone(),
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err.code, ErrorCode::NotFound | ErrorCode::BadRequest),
+                "{bad}: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn briefing_refresh_writes_a_chinese_date_and_source() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+        let hooks: Arc<dyn CommandHooks> = Arc::new(ProjectHooks::new(Lanes::new(store.clone())));
+        run_cmd(&store, &hooks, "brief", Command::BriefingRefresh)
+            .await
+            .unwrap();
+        let b = store
+            .read(|c| Ok::<_, StoreError>(views::today_briefing(c)?.unwrap()))
+            .await
+            .unwrap();
+        assert!(!b.date_label.starts_with("day-"), "{}", b.date_label);
+        assert!(b.date_label.contains(" 月 ") && b.date_label.contains("周"));
+        assert_eq!(b.source_label, "实时汇总");
     }
 }

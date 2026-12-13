@@ -128,6 +128,8 @@ pub fn apply_color_scheme(dark: bool) {
     } else {
         Appearance::Light
     });
+    // The native window frame (titlebar) follows too, not only the content.
+    crate::ffi::sync_native_appearance(dark);
 }
 
 #[cfg(test)]

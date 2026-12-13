@@ -2551,8 +2551,20 @@
                 id: id2,
                 text: "第二条替换提示".to_owned(),
                 tone: ToastTone::Positive,
+                expires_at: app.toast.as_ref().and_then(|t| t.expires_at),
             })
         );
+        // Toasts are transient: they never leak into the persistent notice bar, and expire.
+        assert!(app.notice.as_deref() != Some("第二条替换提示"));
+        let at = app.toast.as_ref().and_then(|t| t.expires_at).expect("ttl");
+        assert!(!app.expire_toast_at(at - 1));
+        assert!(app.toast.is_some());
+        assert!(app.expire_toast_at(at));
+        assert!(app.toast.is_none());
+        app.push_toast("失败提示", ToastTone::Danger);
+        let danger = app.toast.as_ref().and_then(|t| t.expires_at).expect("ttl");
+        assert!(!app.expire_toast_at(danger - TOAST_DANGER_TTL_MS + TOAST_TTL_MS));
+        assert!(app.toast.is_some());
         app.dismiss_toast();
         assert!(app.toast.is_none());
 
@@ -3165,4 +3177,188 @@
         app.open_event_inspector(ev.clone());
         assert_eq!(app.inspector, Some(InspectorState::Event(ev.clone())));
         assert!(event_follow_up_prompt(&ev).contains("月底对账"));
+    }
+
+    #[test]
+    fn palette_keyboard_selection_wraps_and_enter_opens_highlighted_row() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.open_command_palette();
+        app.set_command_palette_query("排班 规则");
+        poll_until_idle(&mut app);
+        let targets = app.palette_targets();
+        assert!(
+            targets.iter().any(|t| matches!(t, PaletteTarget::KbHit(_))),
+            "KB hits join the keyboard order: {targets:?}"
+        );
+        let n = targets.len();
+        assert_eq!(app.palette_selected_index(), Some(0));
+        app.move_palette_selection(-1);
+        assert_eq!(app.palette_selected_index(), Some(n - 1), "↑ wraps to last");
+        app.move_palette_selection(1);
+        assert_eq!(app.palette_selected_index(), Some(0), "↓ wraps to first");
+
+        // A new query resets the highlight; Enter opens the highlighted row.
+        app.set_command_palette_query("主对话");
+        assert_eq!(app.command_palette_selected, 0);
+        let first = app.palette_targets()[0].clone();
+        assert_eq!(first, PaletteTarget::MainChat);
+        assert!(app.activate_palette_selection());
+        assert!(!app.command_palette_open);
+        assert_eq!(app.route, DesktopRoute::MainChat);
+
+        app.open_command_palette();
+        app.set_command_palette_query("绝对不存在的条目zz");
+        poll_until_idle(&mut app);
+        assert!(app.palette_targets().is_empty());
+        assert!(!app.activate_palette_selection());
+    }
+
+    #[test]
+    fn active_lane_diffs_fall_back_to_tool_edit_diffs_on_the_timeline() {
+        use ut_protocol::api::views::{
+            DiffFileStat, DiffPayload, ItemKind, ItemStatus, TimelineItem, ToolCallView,
+        };
+        let mut app = DesktopAppState::new_connected_demo();
+        let lane = LaneId::from("th_diff_fallback");
+        app.active_lane = lane.clone();
+        assert!(app.active_lane_diffs().is_empty());
+        let edit = |id: &str, ts: i64, unified: &str| TimelineItem {
+            id: ItemId(id.into()),
+            lane: lane.clone(),
+            run_id: None,
+            kind: ItemKind::Tool,
+            status: ItemStatus::Done,
+            ts,
+            ended_at: None,
+            author: None,
+            text: None,
+            truncated: false,
+            tool: Some(ToolCallView {
+                title: "编辑".into(),
+                kind: Some("edit".into()),
+                input_summary: None,
+                output_summary: None,
+                locations: Vec::new(),
+                diff: Some(DiffPayload {
+                    files: vec![DiffFileStat {
+                        path: "src/shift.rs".into(),
+                        added: 1,
+                        removed: 1,
+                    }],
+                    unified: Some(unified.into()),
+                    blob: None,
+                }),
+            }),
+            origin: None,
+            input: None,
+            attachments: Vec::new(),
+        };
+        app.session.store.items_by_lane.insert(
+            lane.clone(),
+            vec![
+                edit("2", 2, "+++ b/src/shift.rs\n-b\n+c\n"),
+                edit("1", 1, "+++ b/src/shift.rs\n-a\n+b\n"),
+            ],
+        );
+        let diffs = app.active_lane_diffs();
+        assert_eq!(diffs.len(), 1, "one entry per path: {diffs:?}");
+        assert_eq!(diffs[0].path, "src/shift.rs");
+        assert_eq!((diffs[0].added, diffs[0].removed), (2, 2));
+        assert!(diffs[0].new_text.starts_with('b') && diffs[0].new_text.ends_with('c'));
+
+        // A non-empty hub `Query::Diff` reply wins.
+        app.session.store.diffs_by_lane.insert(
+            lane,
+            DiffPayload {
+                files: vec![DiffFileStat {
+                    path: "README.md".into(),
+                    added: 3,
+                    removed: 0,
+                }],
+                unified: None,
+                blob: None,
+            },
+        );
+        assert_eq!(app.active_lane_diffs()[0].path, "README.md");
+    }
+
+    #[test]
+    fn event_labels_read_as_words_and_never_repeat() {
+        let mut ev = ProjectEventView {
+            id: "event:7".into(),
+            project_id: None,
+            category: ProjectEventCategory::Patrol,
+            title: "项目巡检".into(),
+            summary: "巡检状态：进行中".into(),
+            source: "patrol".into(),
+            occurred_at: 0,
+            thread_id: None,
+            outbox_id: None,
+            quote: None,
+        };
+        assert_eq!(event_kind_label(&ev), "巡检", "no `巡检 · patrol`");
+        ev.source = "feishu".into();
+        assert_eq!(event_kind_label(&ev), "巡检 · 飞书");
+        assert_eq!(format_event_source("outbox"), "外发");
+        assert_eq!(format_event_source("owner"), "我记录");
+        assert_eq!(format_event_source("email"), "邮件");
+
+        // Ledger events: title is the summary's prefix → headline is its first clause, and the
+        // summary is shown once.
+        ev.title = "供应商来电确认对账口径，月底前需要回复".into();
+        ev.summary = "供应商来电确认对账口径，月底前需要回复".into();
+        assert_eq!(event_headline(&ev), "供应商来电确认对账口径");
+        assert_eq!(event_distinct_summary(&ev), Some(ev.summary.as_str()));
+        ev.title = "门禁卡续期".into();
+        ev.summary = "门禁卡续期".into();
+        assert_eq!(event_headline(&ev), "门禁卡续期");
+        assert_eq!(event_distinct_summary(&ev), None, "identical text renders once");
+        ev.title = "排班评审改期".into();
+        ev.summary = "周四上午评审新版排班规则".into();
+        assert_eq!(event_headline(&ev), "排班评审改期");
+        assert_eq!(event_distinct_summary(&ev), Some("周四上午评审新版排班规则"));
+    }
+
+    #[test]
+    fn kb_provenance_reads_as_words() {
+        assert_eq!(format_kb_engine("ut_kb"), "本地知识库");
+        assert_eq!(format_kb_engine("legacy_ts"), "历史知识库");
+        assert_eq!(format_kb_freshness("live"), "实时");
+        assert_eq!(format_kb_freshness("offline"), "离线");
+        assert_eq!(format_kb_updated_at("2026-12-13T09:30:12.123Z"), "2026-12-13 09:30");
+        // 2026-12-13 00:30 UTC+8, as epoch ms and as epoch seconds.
+        assert_eq!(format_kb_updated_at("1797093000000"), "2026-12-13 00:30");
+        assert_eq!(format_kb_updated_at("1797093000"), "2026-12-13 00:30");
+        assert_eq!(format_kb_updated_at("昨天"), "昨天");
+    }
+
+    #[test]
+    fn project_signal_keeps_idle_projects_dotless() {
+        let app = DesktopAppState::new_connected_demo();
+        let signals: Vec<ProjectSignal> = app
+            .session
+            .store
+            .projects
+            .values()
+            .map(|p| app.project_signal(p))
+            .collect();
+        assert!(!signals.is_empty());
+        let harbor = app
+            .session
+            .store
+            .projects
+            .values()
+            .find(|p| p.id.0 == "proj-harbor-roster")
+            .expect("demo project");
+        // Pending outbox drafts wait on me: amber, not green.
+        assert_eq!(app.project_signal(harbor), ProjectSignal::Attention);
+        let mut idle = harbor.clone();
+        idle.id = ProjectId::from("proj-idle-demo");
+        idle.outbox_pending = 0;
+        idle.patrol.summary = None;
+        idle.patrol.status = PatrolStatus::Ok;
+        idle.config.error = None;
+        assert_eq!(app.project_signal(&idle), ProjectSignal::Idle);
+        idle.patrol.status = PatrolStatus::Failed;
+        assert_eq!(app.project_signal(&idle), ProjectSignal::Danger);
     }
