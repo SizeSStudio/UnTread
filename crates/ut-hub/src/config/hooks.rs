@@ -275,42 +275,21 @@ fn misc_event_assign_in_tx(
 
 fn briefing_refresh_in_tx(tx: &WriteTx<'_>) -> Result<WriteResult, Box<ApiError>> {
     let now = tx.now();
-    let must_reply: i64 = tx
-        .prepare_cached(
-            "SELECT
-               (SELECT COUNT(*) FROM approvals WHERE status = 'pending')
-             + (SELECT COUNT(*) FROM outbox WHERE status = 'awaiting_auth')
-             + (SELECT COUNT(*) FROM tasks WHERE status = 'needs_you')
-             + (SELECT COUNT(*) FROM deliveries WHERE status = 'pending')",
-        )
-        .map_err(internal_err)?
-        .query_row([], |r| r.get(0))
-        .map_err(internal_err)?;
-    let projects: i64 = tx
-        .prepare_cached("SELECT COUNT(*) FROM projects WHERE archived_at IS NULL")
-        .map_err(internal_err)?
-        .query_row([], |r| r.get(0))
-        .map_err(internal_err)?;
-    let verdict = if must_reply == 0 {
-        format!("当前没有待你回复或拍板的事项，{projects} 个项目状态已汇总。")
-    } else {
-        format!("有 {must_reply} 项待你回复或拍板，优先处理待定夺事项。")
-    };
-    let date_label = crate::api::views::cn_date_label(now);
+    let briefing = crate::api::views::synthesize_briefing(tx, now).map_err(internal_err)?;
     tx.prepare_cached(
-        "INSERT INTO briefings(date_label, generated_at, verdict, must_reply_count, source_label)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO briefings(date_label, generated_at, verdict, must_reply_count, source_label, whisper)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )
     .map_err(internal_err)?
     .execute(params![
-        date_label,
-        now,
-        verdict,
-        must_reply,
-        crate::api::views::BRIEFING_LIVE_SOURCE
+        briefing.date_label,
+        briefing.generated_at,
+        briefing.verdict,
+        briefing.must_reply_count,
+        briefing.source_label,
+        briefing.whisper,
     ])
     .map_err(internal_err)?;
-    let _ = projects;
     Ok(WriteResult::Done)
 }
 
