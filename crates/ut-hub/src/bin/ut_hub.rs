@@ -159,6 +159,17 @@ async fn main() -> ExitCode {
             .clone()
             .unwrap_or_else(|| format!("ws://{loopback_addr}/v1/api")),
     );
+    let capture = match CaptureQueue::from_home(home.root()) {
+        Ok(queue) => {
+            let queue = Arc::new(queue);
+            nodes.attach_capture(queue.clone());
+            Some(queue)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "migration capture queue unavailable; continuing without capture hooks");
+            None
+        }
+    };
     let api = Api::builder(
         store.clone(),
         lanes.clone(),
@@ -168,15 +179,10 @@ async fn main() -> ExitCode {
     )
     .nodes(Arc::new(nodes.clone()))
     // Approvals, outbox, and project commands from clients go through the hub's one outbox and lanes.
-    .hooks(core.api_hooks_with_lanes(lanes.clone()))
+    .hooks(core.api_hooks_with_lanes_and_capture(lanes.clone(), capture))
+    .with_kb(Arc::new(ut_hub::kb::router_from_home(home.root())))
     .build();
     nodes.attach(api.clone());
-    match CaptureQueue::from_home(home.root()) {
-        Ok(queue) => nodes.attach_capture(Arc::new(queue)),
-        Err(e) => {
-            tracing::warn!(error = %e, "migration capture queue unavailable; continuing without capture hooks")
-        }
-    }
 
     // The `untread` MCP service (12 §3.2): node bridges call it through the node link, run tokens are
     // signed by its key, and `agent-home` backs memory and the §4.3 managed rules.

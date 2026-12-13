@@ -2393,6 +2393,8 @@
                     sources: Vec::new(),
                     default_role: RoleName::Main,
                     outbox_pending: 0,
+                    summary: None,
+                    activity_7d: Vec::new(),
                 },
             );
             if i == 0 {

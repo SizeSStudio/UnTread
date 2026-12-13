@@ -1234,6 +1234,42 @@
       ],
       "type": "object"
     },
+    "BriefingView": {
+      "properties": {
+        "date_label": {
+          "type": "string"
+        },
+        "generated_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "must_reply_count": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "source_label": {
+          "type": "string"
+        },
+        "verdict": {
+          "type": "string"
+        },
+        "whisper": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "date_label",
+        "generated_at",
+        "verdict",
+        "must_reply_count",
+        "source_label"
+      ],
+      "type": "object"
+    },
     "Change": {
       "oneOf": [
         {
@@ -2108,6 +2144,86 @@
             "offset",
             "total",
             "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Set the user-maintained project definition.",
+          "properties": {
+            "cmd": {
+              "const": "project_definition_set",
+              "type": "string"
+            },
+            "project": {
+              "$ref": "#/$defs/ProjectId"
+            },
+            "summary": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "project",
+            "summary"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Add a user-authored project timeline note.",
+          "properties": {
+            "category": {
+              "$ref": "#/$defs/ProjectEventCategory"
+            },
+            "cmd": {
+              "const": "project_note_add",
+              "type": "string"
+            },
+            "project": {
+              "$ref": "#/$defs/ProjectId"
+            },
+            "text": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd",
+            "project",
+            "text",
+            "category"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Assign an unassigned event to a project.",
+          "properties": {
+            "cmd": {
+              "const": "misc_event_assign",
+              "type": "string"
+            },
+            "event_id": {
+              "type": "string"
+            },
+            "project": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "cmd",
+            "event_id",
+            "project"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Regenerate and persist the current briefing.",
+          "properties": {
+            "cmd": {
+              "const": "briefing_refresh",
+              "type": "string"
+            }
+          },
+          "required": [
+            "cmd"
           ],
           "type": "object"
         }
@@ -3889,6 +4005,130 @@
       ],
       "type": "object"
     },
+    "KbHitView": {
+      "properties": {
+        "artifact_id": {
+          "type": "string"
+        },
+        "domain": {
+          "type": "string"
+        },
+        "heading": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "snippet": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "updated_at": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "title",
+        "kind",
+        "domain",
+        "heading",
+        "snippet",
+        "updated_at"
+      ],
+      "type": "object"
+    },
+    "KbOverviewView": {
+      "properties": {
+        "capture_pending": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "chunks": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "claims": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "documents": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "engine": {
+          "type": "string"
+        },
+        "entities": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "events": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "freshness": {
+          "type": "string"
+        },
+        "last_updated_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "engine",
+        "freshness",
+        "entities",
+        "documents",
+        "chunks",
+        "events",
+        "claims",
+        "capture_pending",
+        "source"
+      ],
+      "type": "object"
+    },
+    "KbSearchReply": {
+      "properties": {
+        "freshness": {
+          "type": "string"
+        },
+        "hits": {
+          "items": {
+            "$ref": "#/$defs/KbHitView"
+          },
+          "type": "array"
+        },
+        "last_updated_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "hits",
+        "source",
+        "freshness"
+      ],
+      "type": "object"
+    },
     "LaneId": {
       "description": "lane = 线程。`console:main`、`th_…`、`task:t12`、`feishu:dm:owner`。",
       "type": "string"
@@ -5471,6 +5711,87 @@
       ],
       "type": "object"
     },
+    "ProjectEventCategory": {
+      "enum": [
+        "blocker",
+        "decision",
+        "progress",
+        "outbox",
+        "patrol",
+        "note",
+        "external",
+        "other"
+      ],
+      "type": "string"
+    },
+    "ProjectEventView": {
+      "properties": {
+        "category": {
+          "$ref": "#/$defs/ProjectEventCategory"
+        },
+        "id": {
+          "type": "string"
+        },
+        "occurred_at": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "outbox_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OutboxId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "project_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProjectId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "quote": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "thread_id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/LaneId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "category",
+        "title",
+        "summary",
+        "source",
+        "occurred_at"
+      ],
+      "type": "object"
+    },
     "ProjectFile": {
       "additionalProperties": false,
       "description": "`ut-project.yaml` 的根。",
@@ -5668,6 +5989,16 @@
           },
           "type": "array"
         },
+        "activity_7d": {
+          "description": "Event activity counts for the seven most recent days, oldest first.",
+          "items": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "type": "array"
+        },
         "config": {
           "$ref": "#/$defs/ProjectConfigState"
         },
@@ -5707,6 +6038,13 @@
             "$ref": "#/$defs/SourceView"
           },
           "type": "array"
+        },
+        "summary": {
+          "description": "User-maintained project definition/background.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -6143,6 +6481,94 @@
             "review"
           ],
           "type": "object"
+        },
+        {
+          "description": "Project event timeline. `None` selects events not assigned to a project.",
+          "properties": {
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "project": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ProjectId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "q": {
+              "const": "project_events",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Latest generated or on-demand today briefing.",
+          "properties": {
+            "q": {
+              "const": "today_briefing",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Read-only knowledge-base overview.",
+          "properties": {
+            "q": {
+              "const": "kb_overview",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "Read-only knowledge-base search.",
+          "properties": {
+            "domain": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "limit": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "q": {
+              "const": "kb_search",
+              "type": "string"
+            },
+            "query": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "q",
+            "query"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -6361,6 +6787,67 @@
           "properties": {
             "q": {
               "const": "review_get",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "items": {
+            "$ref": "#/$defs/ProjectEventView"
+          },
+          "properties": {
+            "q": {
+              "const": "project_events",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BriefingView"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "properties": {
+            "q": {
+              "const": "today_briefing",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/KbOverviewView",
+          "properties": {
+            "q": {
+              "const": "kb_overview",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/KbSearchReply",
+          "properties": {
+            "q": {
+              "const": "kb_search",
               "type": "string"
             }
           },

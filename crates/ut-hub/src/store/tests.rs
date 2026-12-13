@@ -361,7 +361,7 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
         )
         .unwrap();
     }
-    const { assert!(SCHEMA_VERSION == 6) };
+    const { assert!(SCHEMA_VERSION == 7) };
     let store = Store::open(&path, StoreOptions::default()).unwrap();
     let (version, name, group_col, view_group): (u32, String, Option<String>, Option<String>) =
         store
@@ -375,7 +375,7 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
                 Ok::<_, StoreError>((schema::user_version(c)?, name, group_col, view.group))
             })
             .unwrap();
-    assert_eq!(version, 6);
+    assert_eq!(version, 7);
     assert_eq!(name, "Old Project");
     assert_eq!(group_col, None);
     // Falls back to `file.group` when `projects.group_name` is NULL.
@@ -406,7 +406,7 @@ fn v5_to_v6_migration_is_lossless_and_adds_projects_group_name() {
 /// sha256 of each landed migration section (trailing whitespace trimmed, so appending the next marker
 /// after a blank line or not does not count as an edit). Landed sections never change: to alter the
 /// schema, append `-- @migration <n>` at the end of `schema.sql` and add its hash here.
-const FROZEN_SECTIONS: [&str; 6] = [
+const FROZEN_SECTIONS: [&str; 7] = [
     "6d1a88a9bcf011c1e48b65ab59eec6d479cb1763dd28962b527a4f6385d99049",
     "e24a91eb9be873c88232bb3a8533c73cffdff4d6e165b3e77791a1bc269ca3ad",
     // 3: outbox status/lock/fixed-column triggers + outbox.retries (#364, round 3).
@@ -417,6 +417,8 @@ const FROZEN_SECTIONS: [&str; 6] = [
     "a8e11bd7b081f2886c87153cd4c78a4cfaaafd33fe2cbde5d1b13a04622d81c6",
     // 6: projects.group_name (v0.30 S1 project grouping).
     "6aa6151aed5c0e0cff5c97cab1e9c3a2e32115301acf1123d462547e314d2580",
+    // 7: project definitions, project event timeline, and structured briefings.
+    "f20ab19468f90451865a65125a9920cc29ba6ad8f0d59c9bcfd0a2f7945424f5",
 ];
 
 fn section_hash(sql: &str) -> String {

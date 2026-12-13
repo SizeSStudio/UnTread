@@ -5,6 +5,7 @@
 //! [`Lanes::wake`] (in addition to `change_log`'s seq watch).
 
 use std::path::Path;
+use std::sync::Arc;
 
 use rusqlite::{OptionalExtension, params};
 use serde_json::json;
@@ -12,7 +13,7 @@ use ut_protocol::api::project::{ActionNodeSel, ActionRun, ProjectFile};
 use ut_protocol::api::types::{
     ActionId, DeviceId, Domain, LaneId, Origin, OriginKind, ProjectId, RoleName,
 };
-use ut_protocol::api::views::{EntityKind, ThreadKind, WorkdirView};
+use ut_protocol::api::views::{EntityKind, ProjectEventCategory, ThreadKind, WorkdirView};
 use ut_protocol::api::{ApiError, Command, ErrorCode, WriteResult};
 
 use super::project::{parse_project, slug_from_name};
@@ -33,11 +34,20 @@ const MAX_GROUP_CHARS: usize = 48;
 #[derive(Clone, Default)]
 pub struct ProjectHooks {
     lanes: Option<Lanes>,
+    capture: Option<Arc<crate::kb::CaptureQueue>>,
 }
 
 impl ProjectHooks {
     pub fn new(lanes: Lanes) -> Self {
-        Self { lanes: Some(lanes) }
+        Self {
+            lanes: Some(lanes),
+            capture: None,
+        }
+    }
+
+    pub fn with_capture(mut self, capture: Arc<crate::kb::CaptureQueue>) -> Self {
+        self.capture = Some(capture);
+        self
     }
 }
 
@@ -54,6 +64,18 @@ impl CommandHooks for ProjectHooks {
                 project_group_set_in_tx(tx, project, group.as_deref())
             }
             Command::ProjectPatrolNow { project } => project_patrol_now_in_tx(tx, ctx, project),
+            Command::ProjectDefinitionSet { project, summary } => {
+                project_definition_set_in_tx(tx, project, summary)
+            }
+            Command::ProjectNoteAdd {
+                project,
+                text,
+                category,
+            } => project_note_add_in_tx(tx, project, text, *category, self.capture.clone()),
+            Command::MiscEventAssign { event_id, project } => {
+                misc_event_assign_in_tx(tx, event_id, project)
+            }
+            Command::BriefingRefresh => briefing_refresh_in_tx(tx),
             Command::ActionRun { project, action } => action_run_in_tx(tx, ctx, project, action),
             _ => return None,
         };
@@ -103,6 +125,171 @@ fn normalize_group(group: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(MAX_GROUP_CHARS).collect())
+}
+
+fn project_definition_set_in_tx(
+    tx: &WriteTx<'_>,
+    project: &ProjectId,
+    summary: &str,
+) -> Result<WriteResult, Box<ApiError>> {
+    let exists: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NULL)",
+        )
+        .map_err(internal_err)?
+        .query_row([&project.0], |r| r.get(0))
+        .map_err(internal_err)?;
+    if !exists {
+        return Err(not_found("no such project"));
+    }
+    tx.prepare_cached("UPDATE projects SET summary = ?2, updated_at = ?3 WHERE id = ?1")
+        .map_err(internal_err)?
+        .execute(params![
+            project.0,
+            summary.chars().take(20_000).collect::<String>(),
+            tx.now()
+        ])
+        .map_err(internal_err)?;
+    tx.emit(EntityKind::Project, &project.0, ChangeOp::Upsert)
+        .map_err(internal_err)?;
+    Ok(WriteResult::Done)
+}
+
+fn project_note_add_in_tx(
+    tx: &WriteTx<'_>,
+    project: &ProjectId,
+    text: &str,
+    category: ProjectEventCategory,
+    capture: Option<Arc<crate::kb::CaptureQueue>>,
+) -> Result<WriteResult, Box<ApiError>> {
+    let exists: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NULL)",
+        )
+        .map_err(internal_err)?
+        .query_row([&project.0], |r| r.get(0))
+        .map_err(internal_err)?;
+    if !exists {
+        return Err(not_found("no such project"));
+    }
+    let now = tx.now();
+    let id = ids::new_id("pe");
+    let category = serde_json::to_value(category)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "note".into());
+    let text: String = text.chars().take(20_000).collect();
+    tx.prepare_cached(
+        "INSERT INTO project_events(id, project_id, category, title, summary, source, occurred_at, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'owner', ?6, ?6)",
+    )
+    .map_err(internal_err)?
+    .execute(params![
+        id.clone(),
+        project.0,
+        category.clone(),
+        text.clone(),
+        text.clone(),
+        now
+    ])
+    .map_err(internal_err)?;
+    tx.emit(EntityKind::Project, &project.0, ChangeOp::Upsert)
+        .map_err(internal_err)?;
+    if let Some(capture) = capture {
+        let payload = serde_json::json!({
+            "kind": "project_note",
+            "project_id": project.0,
+            "category": category,
+            "text": text,
+            "occurred_at": now,
+        })
+        .to_string();
+        let capture_id = format!("project-note:{id}");
+        // The capture queue is a migration aid. Keep its disk I/O off the hub writer path.
+        std::thread::spawn(move || {
+            if let Err(error) = capture.append_payload(
+                &capture_id,
+                "owner@desktop",
+                "project_event",
+                "hub",
+                now,
+                "project-event-v1",
+                "rust-v030",
+                &payload,
+            ) {
+                tracing::warn!(%error, "project note migration capture failed");
+            }
+        });
+    }
+    Ok(WriteResult::Done)
+}
+
+fn misc_event_assign_in_tx(
+    tx: &WriteTx<'_>,
+    event_id: &str,
+    project: &ProjectId,
+) -> Result<WriteResult, Box<ApiError>> {
+    let project_exists: bool = tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1 AND archived_at IS NULL)",
+        )
+        .map_err(internal_err)?
+        .query_row([&project.0], |r| r.get(0))
+        .map_err(internal_err)?;
+    if !project_exists {
+        return Err(not_found("no such project"));
+    }
+    let changed = tx
+        .prepare_cached("UPDATE events SET project_id = ?2 WHERE id = ?1 AND project_id IS NULL")
+        .map_err(internal_err)?
+        .execute(params![
+            event_id
+                .parse::<i64>()
+                .map_err(|_| bad_request("invalid event id"))?,
+            project.0
+        ])
+        .map_err(internal_err)?;
+    if changed == 0 {
+        return Err(not_found("no such unassigned event"));
+    }
+    tx.emit(EntityKind::Project, &project.0, ChangeOp::Upsert)
+        .map_err(internal_err)?;
+    Ok(WriteResult::Done)
+}
+
+fn briefing_refresh_in_tx(tx: &WriteTx<'_>) -> Result<WriteResult, Box<ApiError>> {
+    let now = tx.now();
+    let must_reply: i64 = tx
+        .prepare_cached(
+            "SELECT
+               (SELECT COUNT(*) FROM approvals WHERE status = 'pending')
+             + (SELECT COUNT(*) FROM outbox WHERE status = 'awaiting_auth')
+             + (SELECT COUNT(*) FROM tasks WHERE status = 'needs_you')
+             + (SELECT COUNT(*) FROM deliveries WHERE status = 'pending')",
+        )
+        .map_err(internal_err)?
+        .query_row([], |r| r.get(0))
+        .map_err(internal_err)?;
+    let projects: i64 = tx
+        .prepare_cached("SELECT COUNT(*) FROM projects WHERE archived_at IS NULL")
+        .map_err(internal_err)?
+        .query_row([], |r| r.get(0))
+        .map_err(internal_err)?;
+    let verdict = if must_reply == 0 {
+        format!("当前没有待你回复或拍板的事项，{projects} 个项目状态已汇总。")
+    } else {
+        format!("有 {must_reply} 项待你回复或拍板，优先处理待定夺事项。")
+    };
+    let date_label = format!("day-{}", now.div_euclid(86_400_000));
+    tx.prepare_cached(
+        "INSERT INTO briefings(date_label, generated_at, verdict, must_reply_count, source_label)
+         VALUES (?1, ?2, ?3, ?4, 'hub live state')",
+    )
+    .map_err(internal_err)?
+    .execute(params![date_label, now, verdict, must_reply])
+    .map_err(internal_err)?;
+    let _ = projects;
+    Ok(WriteResult::Done)
 }
 
 fn basename_from_path(path: &str) -> String {

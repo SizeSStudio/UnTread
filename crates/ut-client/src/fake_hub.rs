@@ -226,6 +226,8 @@ impl FakeHub {
                 ],
                 default_role: RoleName::Main,
                 outbox_pending: 3,
+                summary: Some("排班助手的工作背景与当前边界。".to_owned()),
+                activity_7d: vec![1, 2, 1, 0, 3, 2, 4],
             },
         );
         projects.insert(
@@ -263,6 +265,8 @@ impl FakeHub {
                 }],
                 default_role: RoleName::Main,
                 outbox_pending: 0,
+                summary: Some("运维手册与发布校对工作区。".to_owned()),
+                activity_7d: vec![0, 1, 0, 2, 1, 0, 1],
             },
         );
 
@@ -1898,6 +1902,37 @@ impl FakeHub {
                     result: QueryResult::ReviewGet(r),
                 },
             ),
+            Query::ProjectEvents {
+                project: _,
+                limit: _,
+            } => Reply::Ok {
+                result: QueryResult::ProjectEvents(Vec::new()),
+            },
+            Query::TodayBriefing => Reply::Ok {
+                result: QueryResult::TodayBriefing(None),
+            },
+            Query::KbOverview => Reply::Ok {
+                result: QueryResult::KbOverview(ut_protocol::api::views::KbOverviewView {
+                    engine: "offline".to_owned(),
+                    freshness: "offline".to_owned(),
+                    last_updated_at: None,
+                    entities: 0,
+                    documents: 0,
+                    chunks: 0,
+                    events: 0,
+                    claims: 0,
+                    capture_pending: 0,
+                    source: "offline".to_owned(),
+                }),
+            },
+            Query::KbSearch { .. } => Reply::Ok {
+                result: QueryResult::KbSearch(ut_protocol::api::views::KbSearchReply {
+                    hits: Vec::new(),
+                    source: "offline".to_owned(),
+                    freshness: "offline".to_owned(),
+                    last_updated_at: None,
+                }),
+            },
         }
     }
 
@@ -2626,6 +2661,8 @@ impl FakeHub {
                     sources: Vec::new(),
                     default_role: RoleName::Main,
                     outbox_pending: 0,
+                    summary: None,
+                    activity_7d: Vec::new(),
                 };
                 self.projects.insert(id.clone(), project.clone());
                 events.push(self.emit_durable(Change::Upsert {
@@ -2803,6 +2840,30 @@ impl FakeHub {
                 }));
                 Ok((WriteResult::Done, None))
             }
+            Command::ProjectDefinitionSet { project, summary } => {
+                let Some(proj) = self.projects.get_mut(&project) else {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该项目"));
+                };
+                proj.summary = Some(summary);
+                let cloned = proj.clone();
+                events.push(self.emit_durable(Change::Upsert {
+                    data: Box::new(EntityView::Project(cloned)),
+                }));
+                Ok((WriteResult::Done, None))
+            }
+            Command::ProjectNoteAdd { project, .. } => {
+                if !self.projects.contains_key(&project) {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该项目"));
+                }
+                Ok((WriteResult::Done, None))
+            }
+            Command::MiscEventAssign { project, .. } => {
+                if !self.projects.contains_key(&project) {
+                    return Err(api_err(ErrorCode::NotFound, "找不到该项目"));
+                }
+                Ok((WriteResult::Done, None))
+            }
+            Command::BriefingRefresh => Ok((WriteResult::Done, None)),
             Command::BlobPut {
                 sha256,
                 offset,

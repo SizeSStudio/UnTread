@@ -736,6 +736,90 @@ pub struct ProjectView {
     pub default_role: RoleName,
     #[serde(default)]
     pub outbox_pending: u32,
+    /// User-maintained project definition/background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    /// Event activity counts for the seven most recent days, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activity_7d: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectEventCategory {
+    Blocker,
+    Decision,
+    Progress,
+    Outbox,
+    Patrol,
+    Note,
+    External,
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectEventView {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
+    pub category: ProjectEventCategory,
+    pub title: String,
+    pub summary: String,
+    pub source: String,
+    pub occurred_at: TsMs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<LaneId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox_id: Option<OutboxId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct BriefingView {
+    pub date_label: String,
+    pub generated_at: TsMs,
+    pub verdict: String,
+    pub must_reply_count: u32,
+    pub source_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whisper: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KbOverviewView {
+    pub engine: String,
+    pub freshness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_updated_at: Option<String>,
+    pub entities: u64,
+    pub documents: u64,
+    pub chunks: u64,
+    pub events: u64,
+    pub claims: u64,
+    pub capture_pending: u64,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KbHitView {
+    pub artifact_id: String,
+    pub title: String,
+    pub kind: String,
+    pub domain: String,
+    pub heading: String,
+    pub snippet: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct KbSearchReply {
+    pub hits: Vec<KbHitView>,
+    pub source: String,
+    pub freshness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_updated_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

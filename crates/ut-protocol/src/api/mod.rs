@@ -188,6 +188,25 @@ pub enum Query {
     ReviewGet {
         review: ReviewId,
     },
+    /// Project event timeline. `None` selects events not assigned to a project.
+    ProjectEvents {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<ProjectId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    /// Latest generated or on-demand today briefing.
+    TodayBriefing,
+    /// Read-only knowledge-base overview.
+    KbOverview,
+    /// Read-only knowledge-base search.
+    KbSearch {
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        domain: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -210,6 +229,10 @@ pub enum QueryResult {
     TaskGet(TaskView),
     ReviewList(ReviewsPage),
     ReviewGet(ReviewView),
+    ProjectEvents(Vec<ProjectEventView>),
+    TodayBriefing(Option<BriefingView>),
+    KbOverview(KbOverviewView),
+    KbSearch(KbSearchReply),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -396,6 +419,24 @@ pub enum Command {
         total: u64,
         data: String,
     },
+    /// Set the user-maintained project definition.
+    ProjectDefinitionSet {
+        project: ProjectId,
+        summary: String,
+    },
+    /// Add a user-authored project timeline note.
+    ProjectNoteAdd {
+        project: ProjectId,
+        text: String,
+        category: ProjectEventCategory,
+    },
+    /// Assign an unassigned event to a project.
+    MiscEventAssign {
+        event_id: String,
+        project: ProjectId,
+    },
+    /// Regenerate and persist the current briefing.
+    BriefingRefresh,
 }
 
 /// 对一张卡的回答。卡上给了哪些选项，就只能答哪些。

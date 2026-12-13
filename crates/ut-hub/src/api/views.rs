@@ -715,11 +715,12 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         Option<String>,
         String,
         Option<String>,
+        Option<String>,
     );
     let row: Option<ProjectRow> = c
         .prepare_cached(
             "SELECT id, name, node_id, root_path, config_path, config_hash, config_json, config_error,
-                    default_role, group_name
+                    default_role, group_name, summary
              FROM projects WHERE id = ?1",
         )?
         .query_row([id], |r| {
@@ -734,10 +735,12 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
                 r.get(7)?,
                 r.get(8)?,
                 r.get(9)?,
+                r.get(10)?,
             ))
         })
         .optional()?;
-    let Some((id, name, node, root, cpath, chash, cjson, cerr, role, group_name)) = row else {
+    let Some((id, name, node, root, cpath, chash, cjson, cerr, role, group_name, summary)) = row
+    else {
         return Ok(None);
     };
     let file: Option<ProjectFile> = json(cjson);
@@ -803,6 +806,7 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
             "SELECT COUNT(*) FROM outbox WHERE project_id = ?1 AND status IN {OUTBOX_OPEN}"
         ))?
         .query_row([&id], |r| r.get(0))?;
+    let activity_7d = project_activity_7d(c, &id)?;
     Ok(Some(ProjectView {
         id: ProjectId(id),
         name,
@@ -828,6 +832,202 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         sources,
         default_role: wire_parse(&role).unwrap_or(RoleName::Main),
         outbox_pending: outbox_pending.max(0) as u32,
+        summary,
+        activity_7d,
+    }))
+}
+
+fn project_activity_7d(c: &Connection, project: &str) -> rusqlite::Result<Vec<u16>> {
+    let now = crate::store::now_ms();
+    let start = now - 6 * 86_400_000;
+    let mut counts = [0u16; 7];
+    let mut stmt = c.prepare_cached(
+        "SELECT occurred_at FROM project_events WHERE project_id = ?1 AND occurred_at >= ?2
+         UNION ALL SELECT started_at FROM runs r JOIN lanes l ON l.id = r.lane
+           WHERE l.project_id = ?1 AND started_at >= ?2
+         UNION ALL SELECT created_at FROM outbox WHERE project_id = ?1 AND created_at >= ?2",
+    )?;
+    for row in stmt.query_map(params![project, start], |r| r.get::<_, i64>(0))? {
+        let ts = row?;
+        let day = ((ts - start) / 86_400_000).clamp(0, 6) as usize;
+        counts[day] = counts[day].saturating_add(1);
+    }
+    Ok(counts.into())
+}
+
+pub fn project_events(
+    c: &Connection,
+    project: Option<&str>,
+    limit: u32,
+) -> rusqlite::Result<Vec<ProjectEventView>> {
+    let mut out = Vec::new();
+    let mut stmt = c.prepare_cached(
+        "SELECT id, project_id, category, title, summary, source, occurred_at, thread_id, outbox_id, quote
+         FROM project_events WHERE (?1 IS NULL AND project_id IS NULL) OR project_id = ?1
+         ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT ?2",
+    )?;
+    out.extend(
+        stmt.query_map(params![project, i64::from(limit)], |r| {
+            Ok(ProjectEventView {
+                id: r.get(0)?,
+                project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
+                category: wire_parse(&r.get::<_, String>(2)?)
+                    .unwrap_or(ProjectEventCategory::Other),
+                title: r.get(3)?,
+                summary: r.get(4)?,
+                source: r.get(5)?,
+                occurred_at: r.get(6)?,
+                thread_id: r.get::<_, Option<String>>(7)?.map(LaneId),
+                outbox_id: r.get::<_, Option<String>>(8)?.map(OutboxId),
+                quote: r.get(9)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?,
+    );
+
+    // The legacy event ledger is also part of the project timeline; it is the source for
+    // unassigned events until the owner assigns them.
+    let mut stmt = c.prepare_cached(
+        "SELECT id, project_id, kind, summary, source, created_at FROM events
+         WHERE (?1 IS NULL AND project_id IS NULL) OR project_id = ?1
+         ORDER BY created_at DESC LIMIT ?2",
+    )?;
+    out.extend(
+        stmt.query_map(params![project, i64::from(limit)], |r| {
+            let kind: String = r.get(2)?;
+            let category = match kind.as_str() {
+                "decision" => ProjectEventCategory::Decision,
+                "progress" => ProjectEventCategory::Progress,
+                "risk" => ProjectEventCategory::Blocker,
+                "commitment" => ProjectEventCategory::Decision,
+                _ => ProjectEventCategory::External,
+            };
+            let id: i64 = r.get(0)?;
+            let summary: String = r.get(3)?;
+            Ok(ProjectEventView {
+                id: format!("event:{id}"),
+                project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
+                category,
+                title: summary.chars().take(120).collect(),
+                summary,
+                source: r.get(4)?,
+                occurred_at: r.get(5)?,
+                thread_id: None,
+                outbox_id: None,
+                quote: None,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?,
+    );
+    let mut stmt = c.prepare_cached(
+        "SELECT id, project_id, target_display, status, updated_at FROM outbox
+         WHERE (?1 IS NULL AND project_id IS NULL) OR project_id = ?1
+         ORDER BY updated_at DESC LIMIT ?2",
+    )?;
+    out.extend(
+        stmt.query_map(params![project, i64::from(limit)], |r| {
+            let id: String = r.get(0)?;
+            let target: String = r.get(2)?;
+            let status: String = r.get(3)?;
+            Ok(ProjectEventView {
+                id: format!("outbox:{id}"),
+                project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
+                category: ProjectEventCategory::Outbox,
+                title: format!("外发 · {target}"),
+                summary: format!("外发状态：{status}"),
+                source: "outbox".into(),
+                occurred_at: r.get(4)?,
+                thread_id: None,
+                outbox_id: Some(OutboxId(id)),
+                quote: None,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?,
+    );
+    let mut stmt = c.prepare_cached(
+        "SELECT id, project_id, status, COALESCE(summary, ''), COALESCE(ended_at, started_at)
+         FROM patrols WHERE (?1 IS NULL AND project_id IS NULL) OR project_id = ?1
+         ORDER BY started_at DESC LIMIT ?2",
+    )?;
+    out.extend(
+        stmt.query_map(params![project, i64::from(limit)], |r| {
+            let id: i64 = r.get(0)?;
+            let status: String = r.get(2)?;
+            let summary: String = r.get(3)?;
+            Ok(ProjectEventView {
+                id: format!("patrol:{id}"),
+                project_id: r.get::<_, Option<String>>(1)?.map(ProjectId),
+                category: ProjectEventCategory::Patrol,
+                title: "项目巡检".into(),
+                summary: if summary.is_empty() {
+                    format!("巡检状态：{status}")
+                } else {
+                    summary
+                },
+                source: "patrol".into(),
+                occurred_at: r.get(4)?,
+                thread_id: None,
+                outbox_id: None,
+                quote: None,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?,
+    );
+    out.sort_by(|a, b| {
+        b.occurred_at
+            .cmp(&a.occurred_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    out.truncate(limit as usize);
+    Ok(out)
+}
+
+pub fn today_briefing(c: &Connection) -> rusqlite::Result<Option<BriefingView>> {
+    if let Some(view) = c
+        .prepare_cached(
+            "SELECT date_label, generated_at, verdict, must_reply_count, source_label, whisper
+         FROM briefings ORDER BY generated_at DESC LIMIT 1",
+        )?
+        .query_row([], |r| {
+            Ok(BriefingView {
+                date_label: r.get(0)?,
+                generated_at: r.get(1)?,
+                verdict: r.get(2)?,
+                must_reply_count: r.get::<_, i64>(3)?.max(0) as u32,
+                source_label: r.get(4)?,
+                whisper: r.get(5)?,
+            })
+        })
+        .optional()?
+    {
+        return Ok(Some(view));
+    }
+    let must_reply: i64 = c.query_row(
+        "SELECT
+           (SELECT COUNT(*) FROM approvals WHERE status = 'pending')
+         + (SELECT COUNT(*) FROM outbox WHERE status = 'awaiting_auth')
+         + (SELECT COUNT(*) FROM tasks WHERE status = 'needs_you')
+         + (SELECT COUNT(*) FROM deliveries WHERE status = 'pending')",
+        [],
+        |r| r.get(0),
+    )?;
+    let projects: i64 = c.query_row(
+        "SELECT COUNT(*) FROM projects WHERE archived_at IS NULL",
+        [],
+        |r| r.get(0),
+    )?;
+    let generated_at = crate::store::now_ms();
+    Ok(Some(BriefingView {
+        date_label: format!("day-{}", generated_at.div_euclid(86_400_000)),
+        generated_at,
+        verdict: if must_reply == 0 {
+            format!("当前没有待你回复或拍板的事项，{projects} 个项目状态已汇总。")
+        } else {
+            format!("有 {must_reply} 项待你回复或拍板，优先处理待定夺事项。")
+        },
+        must_reply_count: must_reply.max(0) as u32,
+        source_label: "hub live state".into(),
+        whisper: None,
     }))
 }
 
