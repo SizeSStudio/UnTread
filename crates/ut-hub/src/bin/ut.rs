@@ -10,9 +10,13 @@ use std::process::ExitCode;
 use serde::Serialize;
 use serde_json::json;
 use ut_hub::home::UtHome;
-use ut_hub::kb::{BridgeStatus, KbScope, LegacyKbBridge, NativeKbBridge};
+use ut_hub::kb::{
+    BridgeStatus, CaptureDrainReport, EventsSyncReport, KbScope, LegacyKbBridge, NativeKbBridge,
+    ProjectsIngestSummary,
+};
 use ut_hub::store::rusqlite::{Connection, OpenFlags};
 use ut_kb::importer::{ImportReport, Importer};
+use ut_kb::ingest::IngestReport;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -26,7 +30,7 @@ fn main() -> ExitCode {
         }
         _ => {
             eprintln!(
-                "usage: ut status | ut kb status|import|parity ... | ut pair-link [--node] | ut --version"
+                "usage: ut status | ut kb status|import|ingest|parity ... | ut pair-link [--node] | ut --version"
             );
             ExitCode::from(2)
         }
@@ -50,12 +54,13 @@ struct CaptureState {
 
 fn kb_command(args: &[String]) -> ExitCode {
     let Some(subcommand) = args.first().map(String::as_str) else {
-        eprintln!("usage: ut kb status|import|parity ...");
+        eprintln!("usage: ut kb status|import|ingest|parity ...");
         return ExitCode::from(2);
     };
     match subcommand {
         "status" => kb_status(&args[1..]),
         "import" => kb_import(&args[1..]),
+        "ingest" => kb_ingest(&args[1..]),
         "parity" => kb_parity(&args[1..]),
         other => {
             eprintln!("ut kb: unknown subcommand {other}");
@@ -91,10 +96,11 @@ fn kb_status(args: &[String]) -> ExitCode {
     };
     let capture_path = home.root().join("migration-capture.sqlite");
     let capture_stats = ut_hub::kb::read_capture_stats(&capture_path);
+    let pending = ut_hub::kb::count_pending_capture(home.root());
     let capture_state = CaptureState {
         path: capture_path.display().to_string(),
         available: capture_stats.is_some(),
-        pending: capture_stats.as_ref().map_or(0, |s| s.pending),
+        pending,
         total: capture_stats.as_ref().map_or(0, |s| s.total),
     };
     let native =
@@ -193,6 +199,265 @@ fn kb_import(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[derive(Debug, Default)]
+struct IngestArgs {
+    home: Option<PathBuf>,
+    kb_db: Option<PathBuf>,
+    dir: Option<PathBuf>,
+    domain: Option<String>,
+    mount_id: Option<String>,
+    projects: bool,
+    drain_capture: bool,
+    sync_events: bool,
+    json: bool,
+    help: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct DirIngestJson {
+    dir: String,
+    domain: String,
+    mount_id: String,
+    report: IngestReport,
+}
+
+#[derive(Debug, Serialize)]
+struct KbIngestJson {
+    kb_db: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    directory: Option<DirIngestJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capture: Option<CaptureDrainReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    events: Option<EventsSyncReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    projects: Option<ProjectsIngestSummary>,
+}
+
+const KB_INGEST_USAGE: &str = "usage: ut kb ingest [--home <dir>] [--kb-db <path>] \
+[--dir <path> [--domain <domain>] [--mount-id <id>]] \
+[--projects] [--drain-capture] [--sync-events] [--json]";
+
+fn parse_ingest_args(args: &[String]) -> Result<IngestArgs, String> {
+    let mut parsed = IngestArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let next_val = |flag: &str, idx: &mut usize| -> Result<String, String> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("ut kb ingest: {flag} requires a value"))
+        };
+        match arg {
+            "--home" => parsed.home = Some(PathBuf::from(next_val("--home", &mut i)?)),
+            "--kb-db" => parsed.kb_db = Some(PathBuf::from(next_val("--kb-db", &mut i)?)),
+            "--dir" => parsed.dir = Some(PathBuf::from(next_val("--dir", &mut i)?)),
+            "--domain" => parsed.domain = Some(next_val("--domain", &mut i)?),
+            "--mount-id" => parsed.mount_id = Some(next_val("--mount-id", &mut i)?),
+            "--projects" => parsed.projects = true,
+            "--drain-capture" => parsed.drain_capture = true,
+            "--sync-events" => parsed.sync_events = true,
+            "--json" => parsed.json = true,
+            "-h" | "--help" => {
+                parsed.help = true;
+                return Ok(parsed);
+            }
+            other => return Err(format!("ut kb ingest: unknown option `{other}`")),
+        }
+        i += 1;
+    }
+    if (parsed.domain.is_some() || parsed.mount_id.is_some()) && parsed.dir.is_none() {
+        return Err("ut kb ingest: --domain and --mount-id require --dir".into());
+    }
+    if parsed.dir.is_none() && !parsed.projects && !parsed.drain_capture && !parsed.sync_events {
+        parsed.drain_capture = true;
+        parsed.sync_events = true;
+        parsed.projects = true;
+    }
+    Ok(parsed)
+}
+
+fn kb_ingest(args: &[String]) -> ExitCode {
+    let opts = match parse_ingest_args(args) {
+        Ok(opts) if opts.help => {
+            println!("{KB_INGEST_USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(opts) => opts,
+        Err(e) => {
+            eprintln!("{e}\n{KB_INGEST_USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let needs_home =
+        opts.projects || opts.drain_capture || opts.sync_events || opts.kb_db.is_none();
+    let home = if needs_home {
+        match opts.home.clone().map(UtHome::new).or_else(UtHome::from_env) {
+            Some(home) => Some(home),
+            None => {
+                return fail_code("ut kb ingest: set UT_HOME (or HOME), or pass --home".into());
+            }
+        }
+    } else {
+        opts.home.clone().map(UtHome::new)
+    };
+
+    let kb_db = if let Some(path) = opts.kb_db.clone() {
+        path
+    } else if opts.home.is_none()
+        && let Some(env_db) = std::env::var_os("UT_KB_DB").filter(|v| !v.is_empty())
+    {
+        PathBuf::from(env_db)
+    } else {
+        home.as_ref()
+            .expect("home resolved when --kb-db omitted")
+            .root()
+            .join("ut-kb.sqlite")
+    };
+
+    let mut output = KbIngestJson {
+        kb_db: kb_db.display().to_string(),
+        directory: None,
+        capture: None,
+        events: None,
+        projects: None,
+    };
+
+    if let Some(dir) = opts.dir.as_deref() {
+        let domain = opts.domain.as_deref().unwrap_or("work:local");
+        let mount_id = opts
+            .mount_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| ut_hub::kb::derive_mount_id(dir));
+        match ut_hub::kb::ingest_directory(&kb_db, dir, domain, opts.mount_id.as_deref()) {
+            Ok(report) => {
+                output.directory = Some(DirIngestJson {
+                    dir: dir.display().to_string(),
+                    domain: domain.to_owned(),
+                    mount_id,
+                    report,
+                });
+            }
+            Err(e) => return fail_code(format!("ut kb ingest: directory ingest failed: {e}")),
+        }
+    }
+
+    if opts.drain_capture {
+        let root = home.as_ref().expect("home resolved").root();
+        match ut_hub::kb::drain_capture_into_kb(root, &kb_db) {
+            Ok(report) => output.capture = Some(report),
+            Err(e) => return fail_code(format!("ut kb ingest: capture drain failed: {e}")),
+        }
+    }
+
+    if opts.sync_events {
+        let root = home.as_ref().expect("home resolved").root();
+        match ut_hub::kb::sync_project_events_into_kb(root, &kb_db) {
+            Ok(report) => output.events = Some(report),
+            Err(e) => return fail_code(format!("ut kb ingest: project events sync failed: {e}")),
+        }
+    }
+
+    if opts.projects {
+        let root = home.as_ref().expect("home resolved").root();
+        match ut_hub::kb::ingest_configured_projects(root, &kb_db) {
+            Ok(summary) => output.projects = Some(summary),
+            Err(e) => return fail_code(format!("ut kb ingest: projects ingest failed: {e}")),
+        }
+    }
+
+    if opts.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        print_ingest_text(&output);
+    }
+
+    let has_errors = output
+        .directory
+        .as_ref()
+        .is_some_and(|d| d.report.errors > 0)
+        || output
+            .projects
+            .as_ref()
+            .is_some_and(|p| p.totals.errors > 0);
+    if has_errors {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn print_ingest_text(output: &KbIngestJson) {
+    println!("{:<10} {}", "kb_db", output.kb_db);
+    if let Some(dir) = &output.directory {
+        println!(
+            "{:<10} {} (domain={} mount={}): scanned={} added={} updated={} unchanged={} retired={} chunks={} errors={}",
+            "dir",
+            dir.dir,
+            dir.domain,
+            dir.mount_id,
+            dir.report.scanned,
+            dir.report.added,
+            dir.report.updated,
+            dir.report.unchanged,
+            dir.report.retired,
+            dir.report.chunks_written,
+            dir.report.errors,
+        );
+    }
+    if let Some(cap) = &output.capture {
+        println!(
+            "{:<10} drained={} added={} updated={} unchanged={} private_self={} chunks={} cursor={}->{}",
+            "capture",
+            cap.drained,
+            cap.added,
+            cap.updated,
+            cap.unchanged,
+            cap.private_self,
+            cap.chunks_written,
+            cap.cursor_before,
+            cap.cursor_after,
+        );
+    }
+    if let Some(ev) = &output.events {
+        println!(
+            "{:<10} synced={} added={} updated={} unchanged={} chunks={} cursor={}->{}",
+            "events",
+            ev.synced,
+            ev.added,
+            ev.updated,
+            ev.unchanged,
+            ev.chunks_written,
+            ev.cursor_before,
+            ev.cursor_after,
+        );
+    }
+    if let Some(proj) = &output.projects {
+        println!(
+            "{:<10} projects={} dirs={} skipped_missing={} scanned={} added={} updated={} unchanged={} retired={} chunks={} errors={}",
+            "projects",
+            proj.projects_scanned,
+            proj.dirs_ingested,
+            proj.dirs_skipped_missing,
+            proj.totals.scanned,
+            proj.totals.added,
+            proj.totals.updated,
+            proj.totals.unchanged,
+            proj.totals.retired,
+            proj.totals.chunks_written,
+            proj.totals.errors,
+        );
+    }
+}
+
 fn kb_parity(args: &[String]) -> ExitCode {
     let home = match kb_home(args) {
         Ok(home) => home,
@@ -212,10 +477,14 @@ fn kb_parity(args: &[String]) -> ExitCode {
         Ok(report) => report,
         Err(e) => return fail_code(format!("ut kb parity: {e}")),
     };
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
-    );
+    if has_flag(args, "--json") {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+        );
+    } else {
+        println!("{}", ut_hub::kb::format_parity_text(&report));
+    }
     if report.counts_match
         && report.lifecycle_match
         && report.vault_hashes_match
