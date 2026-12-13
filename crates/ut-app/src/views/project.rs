@@ -3,36 +3,44 @@
 //! - **Dossier**: one calm 840pt column — `项目定义` (editable), `现状判断` with the amber pending
 //!   outbox strip, the day-grouped `事件时间线` with `全部 | 卡点 | 决定与推进` pills, and a floating
 //!   composer whose intent is `派活开线程` or `记一笔决定`.
-//! - **Thread workbench**: `<项目> / <线程>` breadcrumb back to the dossier, a `活页` toggle, then the
-//!   thread stream with its source stack and composer.
+//! - **Thread workbench**: one 48pt `<项目> / <线程>` header (branch chip, `停止`, `活页`), then the
+//!   thread stream and the composer whose bar carries the thread's controls.
 //!
 //! The old `档案 | 线程 | 发件箱 | 动作` tab bar is gone: outbox review lives in the `活页`, actions
 //! in a compact header strip, and threads in the sidebar.
 
-use nsh_core::prelude::*;
+use nsh_core::{element::PasteEvent, keymap::When, prelude::*};
 use ut_client::app_state::{
     DesktopAppState, DesktopRoute, DossierComposerMode, InspectorState, NOTE_CATEGORIES,
     ProjectMode, ProjectTimelineFilter, TimelineDayGroup, UNGROUPED_PROJECT_LABEL,
     event_category_slug, event_distinct_summary, event_headline, format_channel, format_clock,
     format_event_category, format_event_source, format_identity, format_outbox_status,
-    format_patrol_status, format_role_name, format_thread_status,
+    format_patrol_status, format_role_name, progress_sync_prompt,
 };
 use ut_protocol::api::types::RoleName;
 use ut_protocol::api::views::{
     ActionView, Identity, OutboxStatus, OutboxView, PatrolStatus, ProjectEventCategory,
-    ProjectEventView, ProjectView,
+    ProjectEventView, ProjectView, ThreadStatus,
 };
 
 use crate::store::AppStore;
 use crate::ui::{
     self,
+    composer::{glass_capsule, multiline_field},
     controls::{
-        accent_row, action_button, chip_button, clickable_row, eyebrow_text, filter_pill,
-        ime_input_field, pill_badge, quiet_button, section_heading, status_dot, text_field,
+        ButtonTone, MenuOption, accent_row, action_button, autofocus_text_field, chip_button,
+        clickable_row, eyebrow_text, filter_pill, focused_ime_input_field, hinted_row, icon_button,
+        icon_label_button, menu_select, pill_badge, quiet_button, section_heading, status_dot,
     },
+    icons::{Icon, icon},
     markdown::streaming_markdown_view,
 };
-use crate::views::thread::thread_workspace_view;
+use crate::views::thread::{inspector_toggle_button, thread_workspace_view};
+
+/// Group picker values: an existing group, none, or "make a new one".
+const GROUP_VALUE_PREFIX: &str = "group:";
+const GROUP_VALUE_NONE: &str = "none";
+const GROUP_VALUE_NEW: &str = "new";
 
 const FOLIO_MAX_W: f32 = 840.0;
 
@@ -65,13 +73,14 @@ fn group_label(p: &ProjectView) -> String {
 /// Header bar shared by dossier and thread workbench (`dir-a-header`).
 fn header_bar(left: impl IntoElement, right: impl IntoElement) -> impl IntoElement {
     view()
+        .test_id("route-header")
         .flex_row()
         .items_center()
         .justify_between()
-        .flex_wrap()
         .gap_3()
         .px_5()
         .h(px(48.0))
+        .flex_shrink_0()
         .border_b_1()
         .border_color(ui::border_color)
         .bg(ui::surface_bg)
@@ -170,17 +179,20 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
             move |act, _| {
                 let act_id = act.get_untracked().id;
                 let btn_id = format!("action-run-{}", act_id.0);
-                quiet_button(
+                icon_label_button(
                     &btn_id,
+                    Icon::Play,
                     move || {
                         act.with(|a| {
                             SharedString::from(if a.confirm {
-                                format!("▶ {}…", a.title)
+                                format!("{}…", a.title)
                             } else {
-                                format!("▶ {}", a.title)
+                                a.title.clone()
                             })
                         })
                     },
+                    "",
+                    ButtonTone::Quiet,
                     || false,
                     move || store.read(|app| app.is_unpaired()),
                     move || {
@@ -195,9 +207,12 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
             move || actions.with(|a| !a.is_empty()),
             || view().w(px(1.0)).h(px(16.0)).mx_1().bg(ui::border_color),
         ))
-        .child(quiet_button(
+        .child(icon_label_button(
             "patrol-now-btn",
-            "↻ 巡检",
+            Icon::Refresh,
+            "巡检",
+            "读一遍各来源，更新现状判断",
+            ButtonTone::Quiet,
             || false,
             move || store.read(|app| app.is_unpaired()),
             move || {
@@ -206,12 +221,17 @@ fn dossier_header(store: AppStore) -> impl IntoElement {
                 }
             },
         ))
-        .child(quiet_button(
+        // Not a blank thread: the composer below switches to `派活开线程` and takes the focus,
+        // and the thread is named after the task typed there.
+        .child(icon_label_button(
             "new-thread-btn",
-            "+ 新线程",
+            Icon::Plus,
+            "新线程",
+            "先写要派的活，发出时开线程",
+            ButtonTone::Quiet,
             || false,
             move || store.read(|app| app.is_unpaired()),
-            move || store.create_project_thread(),
+            move || store.start_thread_intent(None),
         ))
         .child(when(
             move || store.read(|app| app.inspector.is_some()),
@@ -337,39 +357,74 @@ fn definition_section(store: AppStore) -> impl IntoElement {
         .items_center()
         .flex_wrap()
         .gap_1p5()
-        .child(when(
-            move || !editing_group.get(),
+        .child(menu_select(
+            "project-group-select",
+            "项目分组",
             move || {
-                chip_button(
-                    "project-group-toggle-btn",
-                    move || {
-                        store.read(|app| {
-                            SharedString::from(format!(
-                                "分组 · {}",
-                                app.active_project().map(group_label).unwrap_or_default()
-                            ))
+                store.read(|app| {
+                    SharedString::from(format!(
+                        "分组 · {}",
+                        app.active_project().map(group_label).unwrap_or_default()
+                    ))
+                })
+            },
+            148.0,
+            move || {
+                store.read(|app| {
+                    let mut options: Vec<MenuOption> = app
+                        .project_group_names()
+                        .into_iter()
+                        .map(|g| {
+                            MenuOption::new(format!("{GROUP_VALUE_PREFIX}{g}"), g).group("分组")
                         })
-                    },
-                    || false,
-                    move || {
-                        let cur = store.read_untracked(|app| {
-                            app.active_project()
-                                .and_then(|p| p.group.clone())
-                                .unwrap_or_default()
-                        });
-                        group_draft.set(cur);
-                        editing_group.set(true);
-                    },
-                )
+                        .collect();
+                    options.push(
+                        MenuOption::new(GROUP_VALUE_NONE, UNGROUPED_PROJECT_LABEL).group("分组"),
+                    );
+                    options.push(MenuOption::new(GROUP_VALUE_NEW, "新建分组…").group("新建"));
+                    options
+                })
+            },
+            move || {
+                store.read(|app| {
+                    Some(
+                        match app
+                            .active_project()
+                            .and_then(|p| p.group.as_deref())
+                            .map(str::trim)
+                            .filter(|g| !g.is_empty())
+                        {
+                            Some(g) => format!("{GROUP_VALUE_PREFIX}{g}"),
+                            None => GROUP_VALUE_NONE.to_owned(),
+                        },
+                    )
+                })
+            },
+            move || store.read(|app| app.is_unpaired()),
+            move |v: &str| {
+                let Some(pid) = store.read_untracked(|app| app.active_project_id()) else {
+                    return;
+                };
+                if v == GROUP_VALUE_NEW {
+                    group_draft.set(String::new());
+                    editing_group.set(true);
+                } else if v == GROUP_VALUE_NONE {
+                    store.set_project_group(pid, None);
+                } else if let Some(g) = v.strip_prefix(GROUP_VALUE_PREFIX) {
+                    store.set_project_group(pid, Some(g.to_owned()));
+                }
             },
         ))
         .child(when(
             move || editing_group.get(),
             move || {
+                let group_ref = element_ref();
                 let commit = move |v: String| {
-                    if let Some(pid) = store.read_untracked(|app| app.active_project_id()) {
-                        let trimmed = v.trim().to_owned();
-                        store.set_project_group(pid, (!trimmed.is_empty()).then_some(trimmed));
+                    let trimmed = v.trim().to_owned();
+                    if !trimmed.is_empty()
+                        && let Some(pid) = store.read_untracked(|app| app.active_project_id())
+                    {
+                        store.set_project_group(pid, Some(trimmed));
                     }
                     editing_group.set(false);
                 };
@@ -378,9 +433,10 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                     .items_center()
                     .gap_1()
                     .w(px(240.0))
-                    .child(ime_input_field(
+                    .child(focused_ime_input_field(
                         "project-group-input",
-                        "分组名（留空移入未分组）",
+                        "新分组名",
+                        group_ref,
                         || false,
                         move || group_draft.get(),
                         move |v| group_draft.set(v.to_owned()),
@@ -393,9 +449,10 @@ fn definition_section(store: AppStore) -> impl IntoElement {
                         || false,
                         move || commit(group_draft.get_untracked()),
                     ))
-                    .child(quiet_button(
+                    .child(icon_button(
                         "project-group-cancel-btn",
-                        "×",
+                        Icon::Close,
+                        "取消",
                         || false,
                         || false,
                         move || editing_group.set(false),
@@ -425,15 +482,29 @@ fn definition_section(store: AppStore) -> impl IntoElement {
             .tabular_nums()
             .text_color(ui::muted_fg),
         )
+        // Bound directories open in Finder; read sources stay plain labels.
+        .child(each(
+            computed(move || {
+                store.read(|app| {
+                    app.active_project()
+                        .map(|p| p.dirs.iter().map(|d| d.path.clone()).collect::<Vec<_>>())
+                        .unwrap_or_default()
+                })
+            }),
+            |s: &String| s.clone(),
+            move |dir, idx| {
+                let tid = format!("dossier-dir-{}", idx.get_untracked());
+                dir_chip(store, &tid, dir)
+            },
+        ))
         .child(each(
             computed(move || {
                 store.read(|app| {
                     app.active_project()
                         .map(|p| {
-                            p.dirs
+                            p.sources
                                 .iter()
-                                .map(|d| d.path.clone())
-                                .chain(p.sources.iter().map(|s| s.display.clone()))
+                                .map(|s| s.display.clone())
                                 .collect::<Vec<_>>()
                         })
                         .unwrap_or_default()
@@ -473,11 +544,20 @@ fn definition_section(store: AppStore) -> impl IntoElement {
         .child(when(
             move || editing.get(),
             move || {
+                // Bound only while editing: Esc leaves the edit without saving.
+                on_key_with(
+                    "escape",
+                    KeyOptions {
+                        when: When::Always,
+                        ..Default::default()
+                    },
+                    move |_| editing.set(false),
+                );
                 view()
                     .gap_2()
-                    .child(text_field(
+                    .child(autofocus_text_field(
                         "dossier-def-editor",
-                        "背景、目标与边界…",
+                        "背景、目标与边界…（Esc 取消）",
                         true,
                         move || draft.get(),
                         move |v| draft.set(v.to_owned()),
@@ -638,6 +718,100 @@ fn pending_outbox_strip(store: AppStore) -> impl IntoElement {
     )
 }
 
+/// v8's quiet one-click strip under `现状判断` when nothing waits for approval: opens a thread
+/// that drafts today's progress sync. The draft lands in `待批`; nothing goes out unapproved.
+fn quick_sync_strip(store: AppStore) -> impl IntoElement {
+    let show = computed(move || {
+        store.read(|app| {
+            app.active_project_id()
+                .is_some_and(|pid| app.pending_outbox_for_project(&pid).is_empty())
+        })
+    });
+    when(
+        move || show.get(),
+        move || {
+            clickable_row(
+                "dossier-quick-sync",
+                || false,
+                move || {
+                    let Some(name) =
+                        store.read_untracked(|app| app.active_project().map(|p| p.name.clone()))
+                    else {
+                        return;
+                    };
+                    if store.read_untracked(|app| app.is_unpaired()) {
+                        return;
+                    }
+                    store.dispatch_project_thread(progress_sync_prompt(&name));
+                },
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px_3()
+                    .py_2p5()
+                    .rounded(ui::radius)
+                    .border_1()
+                    .border_color(ui::border_color)
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(icon(Icon::Send, 14.0, ui::muted_fg))
+                            .child(
+                                text(move || {
+                                    store.read(|app| {
+                                        SharedString::from(format!(
+                                            "起草「{}」今日进展同步",
+                                            app.active_project()
+                                                .map(|p| p.name.as_str())
+                                                .unwrap_or("项目")
+                                        ))
+                                    })
+                                })
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ui::fg),
+                            ),
+                    )
+                    .child(eyebrow_text("一键动作 · 入待批")),
+            )
+        },
+    )
+}
+
+/// A bound directory: press shows it in Finder (or the platform's file manager).
+fn dir_chip(store: AppStore, test_id: &str, dir: ReadSignal<String>) -> impl IntoElement + use<> {
+    hinted_row(
+        test_id,
+        "在 Finder 中打开",
+        move || store.open_project_directory(dir.get_untracked()),
+        view()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_0p5()
+            .rounded(px(6.0))
+            .bg(ui::muted_bg)
+            .child(icon(Icon::Folder, 12.0, ui::muted_fg))
+            .child(
+                text(move || SharedString::from(dir.get()))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .number_of_lines(1)
+                    .text_color(ui::muted_fg),
+            ),
+    )
+}
+
 fn verdict_section(store: AppStore) -> impl IntoElement {
     let show_full = signal(false);
     let verdict = computed(move || {
@@ -738,6 +912,7 @@ fn verdict_section(store: AppStore) -> impl IntoElement {
             },
         ))
         .child(pending_outbox_strip(store))
+        .child(quick_sync_strip(store))
         .child(when(
             move || has_page.get(),
             move || {
@@ -974,6 +1149,7 @@ fn timeline_section(store: AppStore) -> impl IntoElement {
 fn dossier_composer(store: AppStore) -> impl IntoElement {
     let draft = signal(String::new());
     let mode = computed(move || store.read(|app| app.dossier_composer_mode));
+    let input_ref = element_ref();
     let submit = move || {
         let text = draft.get_untracked();
         if text.trim().is_empty() {
@@ -982,129 +1158,114 @@ fn dossier_composer(store: AppStore) -> impl IntoElement {
         draft.set(String::new());
         store.submit_dossier_composer(text);
     };
+    // `+ 新线程` and the sidebar `+` ask for the focus; take it once this renders.
+    effect(move || {
+        if store.dossier_focus_request.get() {
+            store.dossier_focus_request.set(false);
+            nsh_core::element::after_render(move || input_ref.focus());
+        }
+    });
 
-    view().px_6().pb_4().pt_2().items_center().child(
-        view()
-            .test_id("dossier-composer")
-            .w_full()
-            .max_w(px(FOLIO_MAX_W))
-            .gap_2()
-            .p_2p5()
-            .rounded(px(12.0))
-            .border_1()
-            .border_color(ui::border_color)
-            .bg(ui::surface_bg)
-            .child(ime_input_field(
-                "dossier-composer-input",
-                "问进展，或派活开一条新线程；切到「记一笔决定」写进时间线…",
-                move || store.read(|app| app.is_unpaired()),
-                move || draft.get(),
-                move |v| draft.set(v.to_owned()),
-                move |_| submit(),
-            ))
-            .child(
+    let field = multiline_field(
+        "dossier-composer-input",
+        move || {
+            match mode.get() {
+                DossierComposerMode::SpawnThread => "问进展，或派活开一条新线程…",
+                DossierComposerMode::RecordNote { .. } => "记一笔今天的决定，会写进时间线…",
+            }
+            .to_owned()
+        },
+        move || draft.get(),
+        move || store.read(|app| app.is_unpaired()),
+        input_ref,
+        move |v: &str| draft.set(v.to_owned()),
+        |_: bool, _: &str| {},
+        submit,
+        |_: &PasteEvent| {},
+    );
+
+    let left = view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(filter_pill(
+            "dossier-intent-thread",
+            "派活开线程",
+            move || mode.get() == DossierComposerMode::SpawnThread,
+            move || {
+                store.set_dossier_composer_mode(DossierComposerMode::SpawnThread);
+                input_ref.focus();
+            },
+        ))
+        .child(filter_pill(
+            "dossier-intent-note",
+            "记一笔决定",
+            move || matches!(mode.get(), DossierComposerMode::RecordNote { .. }),
+            move || {
+                if !matches!(mode.get_untracked(), DossierComposerMode::RecordNote { .. }) {
+                    store.set_dossier_composer_mode(DossierComposerMode::RecordNote {
+                        category: ProjectEventCategory::Decision,
+                    });
+                }
+                input_ref.focus();
+            },
+        ))
+        .child(when(
+            move || matches!(mode.get(), DossierComposerMode::RecordNote { .. }),
+            move || {
                 view()
                     .flex_row()
                     .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .child(filter_pill(
-                                "dossier-intent-thread",
-                                "派活开线程",
-                                move || mode.get() == DossierComposerMode::SpawnThread,
-                                move || {
-                                    store.set_dossier_composer_mode(
-                                        DossierComposerMode::SpawnThread,
-                                    );
-                                },
-                            ))
-                            .child(filter_pill(
-                                "dossier-intent-note",
-                                "记一笔决定",
-                                move || {
-                                    matches!(mode.get(), DossierComposerMode::RecordNote { .. })
-                                },
-                                move || {
-                                    if !matches!(
-                                        mode.get_untracked(),
-                                        DossierComposerMode::RecordNote { .. }
-                                    ) {
-                                        store.set_dossier_composer_mode(
-                                            DossierComposerMode::RecordNote {
-                                                category: ProjectEventCategory::Decision,
-                                            },
-                                        );
-                                    }
-                                },
-                            ))
-                            .child(when(
-                                move || {
-                                    matches!(mode.get(), DossierComposerMode::RecordNote { .. })
-                                },
-                                move || {
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1()
-                                        .pl_2()
-                                        .border_l_1()
-                                        .border_color(ui::border_color)
-                                        .children(NOTE_CATEGORIES.into_iter().map(move |c| {
-                                            let tid =
-                                                format!("note-cat-{}", event_category_slug(c));
-                                            quiet_button(
-                                                &tid,
-                                                format_event_category(c),
-                                                move || {
-                                                    mode.get()
-                                                        == DossierComposerMode::RecordNote {
-                                                            category: c,
-                                                        }
-                                                },
-                                                || false,
-                                                move || {
-                                                    store.set_dossier_composer_mode(
-                                                        DossierComposerMode::RecordNote {
-                                                            category: c,
-                                                        },
-                                                    );
-                                                },
-                                            )
-                                        }))
-                                },
-                            )),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(eyebrow_text("↵"))
-                            .child(action_button(
-                                "dossier-composer-send",
-                                move || {
-                                    SharedString::from(match mode.get() {
-                                        DossierComposerMode::SpawnThread => "开线程跟进",
-                                        DossierComposerMode::RecordNote { .. } => "记入时间线",
-                                    })
-                                },
-                                true,
-                                move || {
-                                    store.read(|app| app.is_unpaired())
-                                        || draft.with(|s| s.trim().is_empty())
-                                },
-                                submit,
-                            )),
-                    ),
-            ),
-    )
+                    .gap_0p5()
+                    .pl_1p5()
+                    .ml_0p5()
+                    .border_l_1()
+                    .border_color(ui::border_color)
+                    .children(NOTE_CATEGORIES.into_iter().map(move |c| {
+                        let tid = format!("note-cat-{}", event_category_slug(c));
+                        quiet_button(
+                            &tid,
+                            format_event_category(c),
+                            move || mode.get() == DossierComposerMode::RecordNote { category: c },
+                            || false,
+                            move || {
+                                store.set_dossier_composer_mode(DossierComposerMode::RecordNote {
+                                    category: c,
+                                });
+                            },
+                        )
+                    }))
+            },
+        ));
+
+    let right = icon_label_button(
+        "dossier-composer-send",
+        Icon::Send,
+        move || {
+            SharedString::from(match mode.get() {
+                DossierComposerMode::SpawnThread => "开线程跟进",
+                DossierComposerMode::RecordNote { .. } => "记入时间线",
+            })
+        },
+        "Enter 发出 · Shift+Enter 换行",
+        ButtonTone::Primary,
+        || false,
+        move || store.read(|app| app.is_unpaired()) || draft.with(|s| s.trim().is_empty()),
+        submit,
+    );
+
+    view()
+        .px_6()
+        .pb_4()
+        .pt_2()
+        .items_center()
+        .child(glass_capsule(
+            "dossier-composer",
+            view(),
+            field,
+            left,
+            right,
+        ))
 }
 
 // ---------------------------------------------------------------- Dossier
@@ -1135,15 +1296,38 @@ fn project_dossier_view(store: AppStore) -> impl IntoElement {
 
 // ---------------------------------------------------------------- Thread workbench
 
+/// The thread's one 48pt header (v8 `renderThreadWorkbench`): `<项目> / <线程>` with a quiet
+/// branch chip, then `停止` while a turn runs and the `活页` toggle. Agent, progress, Diff and send
+/// sit in the composer bar; the thread list is the sidebar.
 fn thread_workbench_view(store: AppStore) -> impl IntoElement {
-    // `活页` here means this thread's artifacts (Diff / Progress / HTML).
-    let artifacts_open = computed(move || {
-        store.read(|app| matches!(app.inspector, Some(InspectorState::ThreadArtifact(_))))
+    let branch = computed(move || {
+        store.read(|app| {
+            app.active_thread()
+                .and_then(|t| t.workdir.as_ref())
+                .and_then(|w| {
+                    let br = w.branch.as_deref()?.trim();
+                    if br.is_empty() {
+                        return None;
+                    }
+                    Some(if w.worktree {
+                        format!("{br} · worktree")
+                    } else {
+                        br.to_owned()
+                    })
+                })
+        })
+    });
+    let is_running = computed(move || {
+        store.read(|app| {
+            app.active_thread()
+                .is_some_and(|t| t.current_run.is_some() || t.status == ThreadStatus::Running)
+        })
     });
     let left = view()
         .flex_row()
         .items_center()
         .gap_2()
+        .flex_1()
         .min_w(px(0.0))
         .child(quiet_button(
             "thread-crumb-project",
@@ -1172,35 +1356,53 @@ fn thread_workbench_view(store: AppStore) -> impl IntoElement {
                 })
             })
             .test_id("thread-crumb-title")
+            .flex_shrink(1.0)
+            .min_w(px(0.0))
             .text_sm()
             .font_weight(FontWeight::SEMIBOLD)
             .number_of_lines(1)
             .text_color(ui::fg),
         )
-        .child(eyebrow_text(move || {
-            store.read(|app| {
-                SharedString::from(
-                    app.active_thread()
-                        .map(|t| format_thread_status(t.status).to_owned())
-                        .unwrap_or_default(),
+        .child(when(
+            move || branch.with(Option::is_some),
+            move || {
+                view()
+                    .test_id("thread-branch-chip")
+                    .flex_shrink_0()
+                    .px_1p5()
+                    .py_0p5()
+                    .rounded(px(5.0))
+                    .bg(ui::muted_bg)
+                    .child(
+                        text(move || SharedString::from(branch.get().unwrap_or_default()))
+                            .text_xs()
+                            .font_family("ui-monospace")
+                            .number_of_lines(1)
+                            .text_color(ui::muted_fg),
+                    )
+            },
+        ));
+    let right = view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_shrink_0()
+        .child(when(
+            move || is_running.get(),
+            move || {
+                icon_label_button(
+                    "thread-header-stop-btn",
+                    Icon::Stop,
+                    "停止",
+                    "停止本轮",
+                    ButtonTone::Danger,
+                    || false,
+                    move || store.read(|app| app.is_unpaired()),
+                    move || store.stop_active_run(),
                 )
-            })
-        }));
-    let right = quiet_button(
-        "thread-inspector-toggle",
-        "活页",
-        move || artifacts_open.get(),
-        || false,
-        move || {
-            if artifacts_open.get_untracked() {
-                store.close_inspector();
-            } else if store.read_untracked(|app| !app.active_lane_diffs().is_empty()) {
-                store.open_diff_inspector(None);
-            } else {
-                store.open_progress_inspector();
-            }
-        },
-    );
+            },
+        ))
+        .child(inspector_toggle_button(store, "thread-inspector-toggle"));
     view()
         .test_id("thread-workbench")
         .flex_1()

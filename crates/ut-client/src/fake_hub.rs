@@ -1674,6 +1674,20 @@ impl FakeHub {
         out
     }
 
+    /// Marks `lane`'s turn as cut off by a hub restart (`ThreadStatus::Interrupted`), as a demo
+    /// of the `继续本轮` path.
+    pub fn simulate_interrupted_turn(&mut self, lane: &LaneId) -> Vec<HubFrame> {
+        let Some(thread) = self.threads.get_mut(lane) else {
+            return Vec::new();
+        };
+        thread.status = ThreadStatus::Interrupted;
+        thread.current_run = None;
+        let updated = thread.clone();
+        vec![self.emit_durable(Change::Upsert {
+            data: Box::new(EntityView::Thread(updated)),
+        })]
+    }
+
     /// Emits a sequence of streaming `Delta` frames and a final `Done` durable `Item` on `lane`.
     pub fn emit_simulated_stream(&mut self, lane: &LaneId, chunks: &[&str]) -> Vec<HubFrame> {
         let run_id = RunId(format!("run_{}", self.alloc_id()));

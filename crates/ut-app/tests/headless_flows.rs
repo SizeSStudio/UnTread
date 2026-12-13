@@ -279,9 +279,22 @@ fn creating_project_thread_and_switching_preserves_per_lane_drafts() -> Result<(
     // The dossier has its own floating composer, not the thread composer.
     assert!(!app.screen().matches("id:composer-input")?);
 
-    // Create a brand new thread inside the project (opens its thread workbench).
+    // `+ 新线程` creates nothing yet: the dossier composer switches to `派活开线程` and takes the
+    // focus, so the task is typed first.
+    app.clear_commands();
     app.press("id:new-thread-btn")?;
-    app.wait_for("新线程 #3")?;
+    assert!(app.screen().matches("id:project-dossier")?);
+    assert!(app.screen().selected("id:dossier-intent-thread")?);
+    assert!(focus_sent(&app, "id:dossier-composer-input")?);
+    assert!(!app.screen().shows("新线程 #3"));
+
+    // Sending names the thread after the task and sends it as the first message.
+    app.type_text("id:dossier-composer-input", "排查夜班导出格式回归")?;
+    app.submit("id:dossier-composer-input")?;
+    app.wait_for("id:thread-workbench")?;
+    app.wait_for("id:thread-crumb-title")?;
+    app.wait_for("text:排查夜班导出格式回归")?;
+    app.wait_for("text:/已收到：「排查夜班导出格式回归」/")?;
     assert_eq!(app.screen().input_text("id:composer-input")?, Some(""));
     app.type_text("id:composer-input", "新线程里的草稿")?;
 
@@ -367,27 +380,69 @@ fn thread_tool_call_expands_and_opens_diff_inspector_with_split_unified_toggle()
 }
 
 #[test]
-fn parallel_multi_thread_tabs_switch_and_close_cleanly() -> Result<(), String> {
+fn thread_workbench_has_one_header_and_controls_in_the_composer_bar() -> Result<(), String> {
     let mut app = start_desktop();
 
     open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
     app.wait_for("修复夜班跨日排班冲突")?;
 
-    // Write a draft in thread 1, then open thread 2 into the parallel multi-thread strip.
+    // No stacked legacy bars: no parallel-thread tabs, no raw agent / run toolbar.
+    for gone in [
+        "open-tab-th_harbor_sched",
+        "close-tab-th_harbor_sched",
+        "agent-opt-default",
+        "agent-opt-claude",
+        "run-toggle-btn",
+    ] {
+        assert!(
+            !app.screen().matches(&format!("id:{gone}"))?,
+            "`{gone}` must be gone"
+        );
+    }
+    assert!(!app.screen().shows("并行线程"));
+    // One 48pt header: `<项目> / <线程>`, the branch chip, `活页` (with its changed-file count).
+    let header = app
+        .screen()
+        .layout("id:route-header")?
+        .ok_or("thread header")?
+        .bounds;
+    assert!(
+        (header.size.height.0 - 48.0).abs() < 1.0,
+        "header {header:?}"
+    );
+    app.wait_for("id:thread-crumb-project")?;
+    app.wait_for("id:thread-branch-chip >> text:fix/overnight-shift · worktree")?;
+    app.wait_for("id:thread-inspector-toggle >> text:/^活页 \\d+$/")?;
+    // Idle: no stop, no `继续本轮`; the send button says `发送`.
+    assert!(!app.screen().matches("id:thread-header-stop-btn")?);
+    assert!(!app.screen().matches("id:stop-run-btn")?);
+    assert!(!app.screen().matches("id:resume-run-btn")?);
+    // The composer bar carries attach, the agent / model picker, `进度`, `Diff` and send.
+    for id in [
+        "composer-attach-btn",
+        "composer-agent-select",
+        "toggle-progress-btn",
+        "toggle-diff-panel-btn",
+        "composer-send",
+    ] {
+        app.wait_for(&format!("id:composer-capsule-bar >> id:{id}"))?;
+    }
+    app.wait_for("id:composer-send >> text:发送")?;
+
+    // Switching threads from the sidebar keeps each thread's draft.
     app.type_text("id:composer-input", "线程一草稿")?;
     app.press("id:sidebar-thread-th_harbor_api")?;
     app.wait_for("text:/供应商字段 v2 兼容适配草稿/")?;
     assert_eq!(app.screen().input_text("id:composer-input")?, Some(""));
-
-    // Switch back and forth via the top parallel multi-thread tabs -> draft is preserved.
-    app.press("id:open-tab-th_harbor_sched")?;
+    app.press("id:sidebar-thread-th_harbor_sched")?;
     assert_eq!(
         app.screen().input_text("id:composer-input")?,
         Some("线程一草稿")
     );
-    app.press("id:open-tab-th_harbor_api")?;
-    app.wait_for("text:/供应商字段 v2 兼容适配草稿/")?;
-    app.press("id:close-tab-th_harbor_api")?;
+
+    // The project crumb leads back to the dossier.
+    app.press("id:thread-crumb-project")?;
+    app.wait_for("id:project-dossier")?;
     Ok(())
 }
 
@@ -400,17 +455,42 @@ fn thread_agent_switcher_progress_drawer_and_stop_resume_work() -> Result<(), St
     app.wait_for("id:right-inspector")?;
     app.wait_for("text:/修复跨日夜班重叠漏判并补齐测试/")?;
 
-    // Switch per-thread agent to Claude and back to default.
-    app.press("id:agent-opt-claude")?;
-    app.wait_for("text:/claude-agent-acp/")?;
-    app.press("id:agent-opt-default")?;
+    // Pick agent + model from the composer pill's grouped list, then back to the role default.
+    app.press("id:composer-agent-select")?;
+    app.wait_for("role:listbox")?;
+    app.press("role:option[claude-agent-acp · opus]")?;
+    app.wait_for("text:/当前线程已切换 agent 为 claude-agent-acp · opus/")?;
+    app.wait_for("id:composer-agent-select >> text:claude-agent-acp · opus")?;
+    app.wait_for("text:给 claude-agent-acp · opus 发消息，⌘V 粘贴截图…")?;
+    app.press("id:composer-agent-select")?;
+    app.wait_for("role:listbox")?;
+    app.press("role:option[默认（跟随角色）]")?;
     app.wait_for("text:/已恢复角色默认 agent/")?;
+    app.wait_for("id:composer-agent-select >> text:默认")?;
+    Ok(())
+}
 
-    // Resume then Stop run on this thread.
-    app.press("id:run-toggle-btn")?;
-    app.wait_for("停止")?;
-    app.press("id:run-toggle-btn")?;
-    app.wait_for("继续")?;
+#[test]
+fn cut_off_turn_offers_resume_then_stop_and_interject_while_running() -> Result<(), String> {
+    let mut app = start_desktop_with_demo_controls();
+
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
+    assert!(!app.screen().matches("id:resume-run-btn")?);
+    app.press("id:interrupt-sim-btn")?;
+    app.wait_for("id:resume-run-btn >> text:继续本轮")?;
+
+    // Resumed: `停止` shows in the header and the bar, and send turns into `插话`.
+    app.press("id:resume-run-btn")?;
+    app.wait_for("id:stop-run-btn")?;
+    app.wait_for("id:thread-header-stop-btn")?;
+    app.wait_for("id:composer-send >> text:插话")?;
+    app.wait_for("text:正在执行本轮，输入可直接插话…")?;
+    assert!(!app.screen().matches("id:resume-run-btn")?);
+
+    app.press("id:stop-run-btn")?;
+    app.wait_for_gone("id:stop-run-btn", std::time::Duration::from_secs(5))?;
+    app.wait_for("id:composer-send >> text:发送")?;
+    assert!(!app.screen().matches("id:thread-header-stop-btn")?);
     Ok(())
 }
 
@@ -776,11 +856,18 @@ fn today_route_opens_outbox_in_right_inspector_and_supports_ai_revise_and_one_cl
 
 #[test]
 fn sidebar_group_collapse_filter_active_only_and_running_popover_work() -> Result<(), String> {
-    let mut app = start_desktop();
+    let mut app = start_desktop_with_demo_controls();
 
-    // 1. Assign a custom group (`核心工程`) to `港口排班助手` so sidebar shows 2 distinct groups.
+    // 1. Assign a custom group (`核心工程`) to `港口排班助手` so sidebar shows 2 distinct groups:
+    //    the group picker is a dropdown; only `新建分组…` asks for a name, focused.
     app.press("id:project-proj-harbor-roster")?;
-    app.press("id:project-group-toggle-btn")?;
+    assert!(!app.screen().matches("id:project-group-input")?);
+    app.press("id:project-group-select")?;
+    app.wait_for("role:listbox")?;
+    app.wait_for("role:option[未分组]")?;
+    app.clear_commands();
+    app.press("role:option[新建分组…]")?;
+    app.wait_for("id:project-group-input")?;
     app.type_text("id:project-group-input", "核心工程")?;
     app.press("id:project-group-save-btn")?;
     app.wait_for("id:group-toggle-核心工程")?;
@@ -792,14 +879,18 @@ fn sidebar_group_collapse_filter_active_only_and_running_popover_work() -> Resul
     app.press("id:group-toggle-核心工程")?;
     app.wait_for("id:project-proj-harbor-roster")?;
 
-    // 3. Expand project tree independently -> lists threads directly under the project,
-    //    and exceeding 4 threads folds cleanly behind `全部 N 条线程`.
-    app.press("id:project-expand-proj-harbor-roster")?;
+    // 3. Opening the project already revealed its threads under it; exceeding 4 threads folds
+    //    cleanly behind `全部 N 条线程`.
     app.wait_for("id:sidebar-thread-th_harbor_sched")?;
     app.wait_for("id:sidebar-thread-th_harbor_api")?;
-    for _ in 0..3 {
-        // `+ 新线程` opens the new thread (as in the prototype); the breadcrumb leads back.
+    for n in 0..3 {
+        // `+ 新线程` focuses the dossier composer; the typed task opens the thread.
         app.press("id:new-thread-btn")?;
+        app.type_text(
+            "id:dossier-composer-input",
+            &format!("补一条排班回归用例 {n}"),
+        )?;
+        app.submit("id:dossier-composer-input")?;
         app.wait_for("id:thread-workbench")?;
         app.press("id:thread-crumb-project")?;
     }
@@ -836,16 +927,20 @@ fn sidebar_group_collapse_filter_active_only_and_running_popover_work() -> Resul
     // 7. Starting a run on the review thread itself transitions to `review == 0, running == 1`
     //    (`● 运行中 1` in sidebar and `1 条线程运行中` on `今日`); starting another thread while
     //    `th_harbor_api` is back in review shows `● 运行中 2` and `1 条运行中 · 1 条待复核`.
-    app.press("id:run-toggle-btn")?;
+    app.press("id:interrupt-sim-btn")?;
+    app.press("id:resume-run-btn")?;
     app.wait_for("● 运行中 1")?;
     app.press("id:nav-today")?;
     app.wait_for("text:/5 件事等你定夺 · 2 个项目 · 1 条线程运行中/")?;
+    // The board names it next to the group.
+    app.wait_for("id:today-running-proj-harbor-roster >> text:运行中 1")?;
 
     app.press("id:sidebar-thread-th_harbor_api")?;
-    app.press("id:run-toggle-btn")?;
+    app.press("id:stop-run-btn")?;
     app.wait_for("● 待复核 1")?;
     app.press("id:sidebar-thread-th_harbor_sched")?;
-    app.press("id:run-toggle-btn")?;
+    app.press("id:interrupt-sim-btn")?;
+    app.press("id:resume-run-btn")?;
     app.wait_for("● 运行中 2")?;
     app.press("id:nav-today")?;
     app.wait_for("text:/5 件事等你定夺 · 2 个项目 · 1 条运行中 · 1 条待复核/")?;
@@ -899,16 +994,24 @@ fn html_artifact_opens_in_inspector_webview_with_browser_fallback() -> Result<()
 fn command_palette_and_theme_toggle_work() -> Result<(), String> {
     let mut app = start_desktop();
 
-    // 1. Light/Dark toggle flips button label (`夜间` -> `日间` -> `夜间`) cleanly.
-    app.wait_for("夜间")?;
+    // 1. Light/Dark: a moon in the light, a sun in the dark; the mark stays in both.
+    app.wait_for("id:brand-logo")?;
+    app.wait_for("label:切换夜间模式")?;
     app.press("id:toggle-theme-btn")?;
-    app.wait_for("日间")?;
+    app.wait_for("label:切换日间模式")?;
+    app.wait_for("id:brand-logo")?;
     app.press("id:toggle-theme-btn")?;
-    app.wait_for("夜间")?;
+    app.wait_for("label:切换夜间模式")?;
 
-    // 2. Open `⌘K`; a non-empty query is cleared by the first Escape, and the second closes.
+    // 2. Open `⌘K` (typing goes straight into the focused field); a non-empty query is cleared
+    //    by the first Escape, and the second closes.
+    app.clear_commands();
     app.press("id:open-cmdk-btn")?;
     app.wait_for("id:cmdk-overlay")?;
+    assert!(
+        focus_sent(&app, "id:cmdk-input")?,
+        "⌘K must focus its field"
+    );
     app.type_text("id:cmdk-input", "主对话")?;
     app.press_key("Escape")?;
     assert!(app.screen().matches("id:cmdk-overlay")?);
@@ -989,7 +1092,22 @@ fn today_folio_renders_briefing_project_board_and_unassigned_events() -> Result<
     app.wait_for("id:inspector-event-assign-proj-harbor-roster")?;
     app.press("id:inspector-close-btn")?;
 
-    app.press("id:misc-assign-ev_misc_badge_renewal-proj-ops-handbook")?;
+    // `归入项目…` is one compact dropdown per row, never a row of per-project chips.
+    assert!(
+        !app.screen()
+            .matches("id:misc-assign-ev_misc_badge_renewal-proj-ops-handbook")?
+    );
+    let trigger = app
+        .screen()
+        .layout("id:misc-assign-ev_misc_badge_renewal")?
+        .ok_or("assign trigger")?
+        .bounds;
+    assert!(trigger.size.width.0 <= 120.0, "trigger {trigger:?}");
+    let row_before = height_of(&app, "id:misc-row-ev_misc_badge_renewal")?;
+    app.press("id:misc-assign-ev_misc_badge_renewal")?;
+    app.wait_for("role:listbox")?;
+    assert!((height_of(&app, "id:misc-row-ev_misc_badge_renewal")? - row_before).abs() < 0.5);
+    app.press("role:option[巡检文档库]")?;
     app.wait_for("已归入「巡检文档库」")?;
     assert!(!app.screen().matches("id:misc-row-ev_misc_badge_renewal")?);
 
@@ -1183,11 +1301,10 @@ fn thread_stream_folds_thoughts_and_shows_quiet_tool_rows() -> Result<(), String
 
     // P1-4: reasoning is folded behind one muted line by default.
     app.wait_for("id:thought-toggle-it_sched_1t")?;
-    app.wait_for("▸ 思考过程")?;
+    app.wait_for("id:thought-toggle-it_sched_1t >> text:思考过程")?;
     assert!(!app.screen().matches("id:thought-body-it_sched_1t")?);
     app.press("id:thought-toggle-it_sched_1t")?;
     app.wait_for("id:thought-body-it_sched_1t")?;
-    app.wait_for("▾ 思考过程")?;
 
     // Tool calls are one quiet line; the payload unfolds under `详情`.
     let row = height_of(&app, "id:tool-row-it_sched_2")?;
@@ -1267,5 +1384,241 @@ fn event_inspector_assigns_only_after_commit_and_follows_up_unassigned() -> Resu
         .unwrap_or_default()
         .to_owned();
     assert!(draft.contains("门禁卡"), "draft: {draft}");
+    Ok(())
+}
+
+/// Whether a `focus()` reached the view `selector` names since the last `clear_commands`.
+fn focus_sent(app: &TestDesktop, selector: &str) -> Result<bool, String> {
+    let id = app.screen().id(selector)?;
+    Ok(app
+        .screen()
+        .commands()
+        .iter()
+        .any(|(node, cmd)| *node == id && matches!(cmd, Command::Focus)))
+}
+
+/// The offset the last scroll command sent to `selector` went to, since the last `clear_commands`
+/// (the core resolves `scroll_to_end` into a `ScrollTo` once the content is laid out).
+fn last_scroll_y(app: &TestDesktop, selector: &str) -> Result<Option<f32>, String> {
+    let id = app.screen().id(selector)?;
+    Ok(app
+        .screen()
+        .commands()
+        .iter()
+        .rev()
+        .find_map(|(node, cmd)| match cmd {
+            Command::ScrollTo { y, .. } if *node == id => Some(y.0),
+            _ => None,
+        }))
+}
+
+// ============================================================================
+// v8 interaction overhaul (PR 18)
+// ============================================================================
+
+#[test]
+fn conversation_opens_at_the_latest_message_and_offers_jump_back() -> Result<(), String> {
+    let mut app = start_desktop();
+    // A short window, so a thread's stream overflows and "the end" is below the top.
+    app.set_viewport(nsh_engine::Size::new(Points(1360.0), Points(400.0)))?;
+
+    // Opening `主对话` scrolls to its end (its few messages may all fit).
+    app.clear_commands();
+    app.press("id:nav-main-chat")?;
+    app.wait_for("id:conversation-scroll")?;
+    assert!(last_scroll_y(&app, "id:conversation-scroll")?.is_some());
+
+    // A thread opens at its latest message, not at the oldest.
+    app.clear_commands();
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
+    let end = last_scroll_y(&app, "id:conversation-scroll")?.ok_or("no scroll on open")?;
+    assert!(
+        end > 96.0,
+        "thread opened at y={end}, not at the latest message"
+    );
+    assert!(!app.screen().matches("id:jump-to-latest-btn")?);
+
+    // Scrolled up, the quiet `回到最新` pill shows and brings the stream back.
+    app.scroll("id:conversation-scroll", Points(-end))?;
+    app.wait_for("id:jump-to-latest-btn")?;
+    app.clear_commands();
+    app.press("id:jump-to-latest-btn")?;
+    let y = last_scroll_y(&app, "id:conversation-scroll")?.ok_or("no scroll on jump")?;
+    assert!(y > 96.0, "jumped to y={y}");
+    app.wait_for_gone("id:jump-to-latest-btn", std::time::Duration::from_secs(5))?;
+
+    // Sending follows the new message down.
+    app.clear_commands();
+    app.type_text("id:composer-input", "补一条跨月夜班用例")?;
+    app.submit("id:composer-input")?;
+    app.wait_for("text:/已收到：「补一条跨月夜班用例」/")?;
+    let y = last_scroll_y(&app, "id:conversation-scroll")?.ok_or("no scroll on send")?;
+    assert!(y >= end, "after send y={y} < {end}");
+    Ok(())
+}
+
+#[test]
+fn today_starts_at_the_top_with_board_head_blockers_and_day_hints() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    // Entering `今日` scrolls to the hero, every time.
+    app.press("id:nav-main-chat")?;
+    app.clear_commands();
+    app.press("id:nav-today")?;
+    app.wait_for("id:today-scroll")?;
+    assert_eq!(last_scroll_y(&app, "id:today-scroll")?, Some(0.0));
+
+    // Board column header, the `卡点` column, and per-day hints on the 7-day strip.
+    app.wait_for("id:today-board-head")?;
+    app.wait_for("id:today-board-head >> text:项目 · 分组")?;
+    app.wait_for("id:today-board-head-blocker")?;
+    app.wait_for("id:today-board-head >> text:近 7 天")?;
+    app.press("id:board-tab-all")?;
+    app.wait_for("id:today-blocker-proj-harbor-roster >> text:排班接口字段变更待供应商确认")?;
+    app.wait_for("id:today-project-proj-ops-handbook >> text:无卡点")?;
+    app.wait_for("id:today-spark-proj-harbor-roster-day-6")?;
+    for day in 0..7 {
+        let sel = format!("id:today-spark-proj-harbor-roster-day-{day}");
+        let a11y = app.screen().accessibility(Some(&sel))?.ok_or("day bar")?;
+        let label = a11y.label.unwrap_or_default();
+        assert!(
+            label.contains(" · ") && (label.ends_with("条动态") || label.ends_with("无动静")),
+            "day {day}: {label}"
+        );
+    }
+
+    // A blocker opens its evidence in the `活页`, not the dossier.
+    app.press("id:today-blocker-proj-harbor-roster")?;
+    app.wait_for("id:inspector-event")?;
+    assert!(!app.screen().matches("id:project-dossier")?);
+    // The narrow board drops `现状` and `卡点`.
+    assert!(!app.screen().matches("id:today-board-head-blocker")?);
+    Ok(())
+}
+
+#[test]
+fn dossier_quick_sync_multiline_composer_and_definition_focus() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    // With drafts pending there is no quick-sync strip; a calm project gets one.
+    app.press("id:project-proj-harbor-roster")?;
+    app.wait_for("id:dossier-pending-outbox")?;
+    assert!(!app.screen().matches("id:dossier-quick-sync")?);
+    app.press("id:project-proj-ops-handbook")?;
+    app.wait_for("id:dossier-quick-sync >> text:起草「巡检文档库」今日进展同步")?;
+    app.wait_for("一键动作 · 入待批")?;
+
+    // The composer is a multiline glass composer whose hint follows the intent.
+    app.wait_for("text:问进展，或派活开一条新线程…")?;
+    app.press("id:dossier-intent-note")?;
+    app.wait_for("text:记一笔今天的决定，会写进时间线…")?;
+    app.press("id:dossier-intent-thread")?;
+    app.type_text("id:dossier-composer-input", "第一行\n第二行")?;
+    assert_eq!(
+        app.screen().input_text("id:dossier-composer-input")?,
+        Some("第一行\n第二行")
+    );
+    app.clear("id:dossier-composer-input")?;
+
+    // `编辑` focuses the definition editor; Esc leaves without saving.
+    app.press("id:dossier-def-edit-btn")?;
+    app.wait_for("id:dossier-def-editor")?;
+    app.type_text("id:dossier-def-editor", "不该保存的改动")?;
+    app.press_key("Escape")?;
+    app.wait_for_gone("id:dossier-def-editor", std::time::Duration::from_secs(5))?;
+    assert!(!app.screen().shows("不该保存的改动"));
+
+    // One click drafts the sync in a new thread (the draft then waits for approval).
+    app.press("id:dossier-quick-sync")?;
+    app.wait_for("id:thread-workbench")?;
+    app.wait_for("text:/已收到：「起草「巡检文档库」今日进展同步/")?;
+    Ok(())
+}
+
+#[test]
+fn sidebar_row_opens_and_expands_and_plus_starts_a_thread_intent() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    // A project row opens its dossier and shows its threads; the chevron alone folds them.
+    assert!(!app.screen().matches("id:sidebar-thread-th_harbor_sched")?);
+    app.press("id:project-proj-harbor-roster")?;
+    app.wait_for("id:project-dossier")?;
+    app.wait_for("id:sidebar-thread-th_harbor_sched")?;
+    app.press("id:project-expand-proj-harbor-roster")?;
+    assert!(!app.screen().matches("id:sidebar-thread-th_harbor_sched")?);
+    assert!(app.screen().matches("id:project-dossier")?);
+
+    // `+` on another project: its dossier, `派活开线程`, composer focused.
+    app.wait_for("label:在此项目派活开线程")?;
+    app.clear_commands();
+    app.press("id:project-new-thread-proj-ops-handbook")?;
+    app.wait_for("id:dossier-quick-sync")?;
+    assert!(app.screen().selected("id:dossier-intent-thread")?);
+    assert!(focus_sent(&app, "id:dossier-composer-input")?);
+    Ok(())
+}
+
+#[test]
+fn seat_modal_floats_over_the_page_with_three_tabs() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    // The page under the modal stays as it is.
+    app.press("id:project-proj-harbor-roster")?;
+    app.wait_for("id:project-dossier")?;
+    app.press("id:nav-seat")?;
+    app.wait_for("id:seat-modal-overlay")?;
+    app.wait_for("id:seat-modal-title")?;
+    app.wait_for("席位 · 配对 · 规则")?;
+    assert!(app.screen().selected("id:seat-modal-tab-seat")?);
+    app.wait_for("text:/当前在首选机器（Mac）/")?;
+    assert!(app.screen().matches("id:project-dossier")?);
+
+    // Tabs: pairing & devices, then the long-lived role rules.
+    app.press("id:seat-modal-tab-pairing")?;
+    app.wait_for("id:pair-invite-btn")?;
+    app.press("id:seat-modal-tab-rules")?;
+    app.wait_for("id:seat-modal-rules")?;
+    app.wait_for("id:rule-role-main")?;
+
+    // Esc closes; the dossier is still there.
+    app.press_key("Escape")?;
+    assert!(!app.screen().matches("id:seat-modal-overlay")?);
+    assert!(app.screen().matches("id:project-dossier")?);
+
+    // `配对` opens the same modal on its tab; the backdrop closes it.
+    app.press("id:nav-pairing")?;
+    app.wait_for("id:seat-modal-overlay")?;
+    assert!(app.screen().selected("id:seat-modal-tab-pairing")?);
+    app.press_at(
+        "id:seat-modal-backdrop",
+        nsh_engine::Point::new(Points(12.0), Points(12.0)),
+    )?;
+    assert!(!app.screen().matches("id:seat-modal-overlay")?);
+    assert!(app.screen().matches("id:project-dossier")?);
+    Ok(())
+}
+
+#[test]
+fn cmd_backslash_toggles_the_inspector_on_every_page() -> Result<(), String> {
+    let mut app = start_desktop();
+
+    // `今日`: the first item waiting on me.
+    app.press_key("mod+\\")?;
+    app.wait_for("id:right-inspector")?;
+    app.press_key("mod+\\")?;
+    assert!(!app.screen().matches("id:right-inspector")?);
+
+    // A thread: its Diff when it changed files.
+    open_thread(&mut app, "th_harbor_sched", "修复夜班")?;
+    app.press_key("mod+\\")?;
+    app.wait_for("变更 Diff")?;
+    app.press_key("mod+\\")?;
+    assert!(!app.screen().matches("id:right-inspector")?);
+
+    // A dossier: its first pending draft.
+    app.press("id:thread-crumb-project")?;
+    app.wait_for("id:project-dossier")?;
+    app.press_key("mod+\\")?;
+    app.wait_for("发件箱核对")?;
     Ok(())
 }

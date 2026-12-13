@@ -3362,3 +3362,94 @@
         idle.patrol.status = PatrolStatus::Failed;
         assert_eq!(app.project_signal(&idle), ProjectSignal::Danger);
     }
+
+    #[test]
+    fn seat_modal_floats_over_the_route_and_keeps_it() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.open_project(ProjectId::from("proj-harbor-roster"), ProjectMode::Dossier);
+        let route = app.route.clone();
+        app.open_seat_modal(SeatModalTab::Pairing);
+        assert!(app.seat_modal_open);
+        assert_eq!(app.seat_modal_tab, SeatModalTab::Pairing);
+        assert_eq!(app.route, route);
+        app.set_seat_modal_tab(SeatModalTab::Rules);
+        assert_eq!(app.seat_modal_tab, SeatModalTab::Rules);
+        app.close_seat_modal();
+        assert!(!app.seat_modal_open);
+        assert_eq!(app.route, route);
+    }
+
+    #[test]
+    fn agent_picker_values_round_trip_and_presets_are_unique() {
+        let mut seen = BTreeSet::new();
+        for preset in AGENT_PRESETS {
+            assert!(seen.insert(preset.value), "duplicate {}", preset.value);
+            let spec = agent_spec_from_value(preset.value);
+            assert_eq!(spec.as_ref().map(|s| s.agent.0.as_str()), preset.agent);
+            assert_eq!(spec.as_ref().and_then(|s| s.model.as_deref()), preset.model);
+            assert_eq!(agent_spec_value(spec.as_ref()), preset.value);
+        }
+        assert_eq!(agent_spec_label(None), "默认");
+        let opus = agent_spec_from_value("claude-agent-acp:opus");
+        assert_eq!(agent_spec_label(opus.as_ref()), "claude-agent-acp · opus");
+    }
+
+    #[test]
+    fn thread_agent_spec_switch_reaches_the_hub_with_its_model() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.select_thread(LaneId::from("th_harbor_sched"));
+        app.set_active_thread_agent_spec(agent_spec_from_value("claude-agent-acp:opus"));
+        let toast = app.toast.as_ref().map(|t| t.text.clone()).unwrap_or_default();
+        assert!(toast.contains("claude-agent-acp · opus"), "toast: {toast}");
+    }
+
+    #[test]
+    fn dispatched_thread_titles_take_the_first_line_and_ellipsize() {
+        assert_eq!(thread_title_from_prompt("  修复夜班\n第二行"), "修复夜班");
+        let long = "一".repeat(40);
+        let title = thread_title_from_prompt(&long);
+        assert_eq!(title.chars().count(), 29);
+        assert!(title.ends_with('…'));
+        assert!(progress_sync_prompt("港口").contains("待批"));
+    }
+
+    #[test]
+    fn project_directories_must_exist_locally_before_opening() {
+        let mut app = DesktopAppState::new_connected_demo();
+        let dir = TempDir::new().expect("temp dir");
+        let path = dir.path().display().to_string();
+        assert!(app.open_project_directory(&path, false));
+        assert!(!app.open_project_directory("/definitely/not/here/ut-demo", false));
+        let toast = app.toast.as_ref().map(|t| t.text.clone()).unwrap_or_default();
+        assert!(toast.contains("本机没有这个目录"), "toast: {toast}");
+        assert!(!app.open_project_directory("relative/dir", false));
+    }
+
+    #[test]
+    fn board_reads_latest_blocker_and_group_names() {
+        let app = DesktopAppState::new_connected_demo();
+        let groups = app.project_group_names();
+        assert!(groups.iter().all(|g| !g.trim().is_empty()));
+        let has_blocker = app
+            .session
+            .store
+            .projects
+            .keys()
+            .any(|pid| app.latest_blocker_for_project(pid).is_some());
+        assert!(has_blocker, "demo timelines carry at least one blocker");
+    }
+
+    #[test]
+    fn resume_shows_only_for_a_cut_off_turn() {
+        let mut app = DesktopAppState::new_connected_demo();
+        app.select_thread(LaneId::from("th_harbor_sched"));
+        assert!(!app.can_resume_active_thread(), "idle threads have nothing to resume");
+        app.simulate_interrupted_turn_on_active_lane();
+        assert!(app.can_resume_active_thread());
+        app.resume_active_run();
+        assert!(!app.can_resume_active_thread(), "running again");
+        assert_eq!(
+            app.active_thread().map(|t| t.status),
+            Some(ThreadStatus::Running)
+        );
+    }

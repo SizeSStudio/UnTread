@@ -3,25 +3,33 @@
 
 use nsh_core::{element::desktop::current_window, keymap::When, prelude::*};
 use ut_client::app_state::{
-    DesktopRoute, KB_SEARCH_MIN_CHARS, PaletteItem, PaletteTarget, ToastTone, format_kb_engine,
-    format_kb_freshness, format_seat_badge,
+    DesktopRoute, KB_SEARCH_MIN_CHARS, PaletteItem, PaletteTarget, SeatModalTab, ToastTone,
+    format_kb_engine, format_kb_freshness, format_role_binding, format_role_name,
+    format_seat_badge,
 };
+use ut_protocol::api::types::RoleName;
 use ut_protocol::api::views::KbHitView;
 
 use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        clickable_row, empty_state, eyebrow_text, ime_input_field, pill_badge, quiet_button,
-        section_label, status_dot,
+        clickable_row, empty_state, eyebrow_text, filter_pill, focused_ime_input_field,
+        icon_button, pill_badge, quiet_button, section_label, status_dot,
     },
     dock::{PANEL_MAIN, PANEL_SIDEBAR, initial_workbench_layout, workspace_dock},
+    icons::Icon,
     probe::{attach_probe_hooks, note_first_layout},
     tray::install_tray,
 };
 use crate::views::{
-    inspector::inspector_panel, main_chat::main_chat_view, pairing::pairing_view,
-    project::project_workbench_view, seat::seat_view, sidebar::sidebar_view, today::today_view,
+    inspector::inspector_panel,
+    main_chat::main_chat_view,
+    pairing::{pairing_panel, pairing_view},
+    project::project_workbench_view,
+    seat::{seat_panel, seat_view},
+    sidebar::sidebar_view,
+    today::today_view,
     waiting::waiting_view,
 };
 
@@ -246,6 +254,9 @@ fn command_palette_overlay(store: AppStore) -> impl IntoElement {
     let kb_active = computed(move || {
         store.read(|app| app.kb_search_query.chars().count() >= KB_SEARCH_MIN_CHARS)
     });
+    // Mounted exactly when the palette opens: type straight away, no click into the field.
+    let cmdk_ref = element_ref();
+    nsh_core::element::after_render(move || cmdk_ref.focus());
     // Bound only while the palette is mounted, so arrows keep moving carets everywhere else.
     for (key, delta) in [("up", -1_isize), ("down", 1)] {
         on_key_with(
@@ -299,9 +310,10 @@ fn command_palette_overlay(store: AppStore) -> impl IntoElement {
                         .py_2p5()
                         .border_b_1()
                         .border_color(ui::border_color)
-                        .child(ime_input_field(
+                        .child(focused_ime_input_field(
                             "cmdk-input",
                             "搜索项目、线程、待定夺，或知识库…",
+                            cmdk_ref,
                             || false,
                             move || store.read(|app| app.command_palette_query.clone()),
                             move |v| store.set_command_palette_query(v.to_owned()),
@@ -413,6 +425,263 @@ fn command_palette_overlay(store: AppStore) -> impl IntoElement {
         )
 }
 
+/// `长期规则` tab: the hub's `roles.yaml` snapshot — which agent each role runs on, and the
+/// light roles that still carry native tools (D22).
+fn rules_panel(store: AppStore) -> impl IntoElement {
+    let roles = computed(move || {
+        store.read(|app| {
+            app.session
+                .store
+                .roles
+                .as_ref()
+                .map(|r| {
+                    r.roles
+                        .iter()
+                        .map(|(name, b)| {
+                            (
+                                *name,
+                                format_role_binding(b),
+                                b.note.clone().unwrap_or_default(),
+                                r.native_tools_open.contains(name),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+    });
+    let errors = computed(move || {
+        store.read(|app| {
+            app.session
+                .store
+                .roles
+                .as_ref()
+                .map(|r| r.errors.clone())
+                .unwrap_or_default()
+        })
+    });
+    scroll().test_id("seat-modal-rules").flex_1().child(
+        view()
+            .px_5()
+            .py_4()
+            .gap_3()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .child(section_label("roles.yaml 角色映射"))
+                    .child(eyebrow_text(move || {
+                        store.read(|app| {
+                            SharedString::from(
+                                app.session
+                                    .store
+                                    .roles
+                                    .as_ref()
+                                    .map(|r| format!("快照 {}", r.snapshot_id))
+                                    .unwrap_or_else(|| "主还没报来角色快照".to_owned()),
+                            )
+                        })
+                    })),
+            )
+            .child(when(
+                move || errors.with(|e| !e.is_empty()),
+                move || {
+                    view()
+                        .p_3()
+                        .gap_1()
+                        .rounded(ui::radius)
+                        .bg(ui::status_danger_soft)
+                        .child(
+                            text("规则文件有错，仍沿用上一份快照：")
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ui::status_danger_color),
+                        )
+                        .child(each(
+                            errors,
+                            |e: &String| e.clone(),
+                            |e, _| {
+                                text(move || SharedString::from(e.get()))
+                                    .text_xs()
+                                    .text_color(ui::status_danger_color)
+                            },
+                        ))
+                },
+            ))
+            .child(when(
+                move || roles.with(Vec::is_empty),
+                || empty_state("暂无角色映射"),
+            ))
+            .child(each(
+                roles,
+                |(name, ..): &(RoleName, String, String, bool)| format_role_name(*name).to_owned(),
+                |row, _| {
+                    let name = format_role_name(row.get_untracked().0);
+                    view()
+                        .test_id(&format!("rule-role-{name}"))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .py_2()
+                        .border_b_1()
+                        .border_color(ui::border_color)
+                        .child(
+                            view()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .gap_0p5()
+                                .child(
+                                    text(name)
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_family("ui-monospace")
+                                        .text_color(ui::fg),
+                                )
+                                .child(when(
+                                    move || row.with(|r| !r.2.is_empty()),
+                                    move || {
+                                        text(move || row.with(|r| SharedString::from(r.2.clone())))
+                                            .text_xs()
+                                            .number_of_lines(1)
+                                            .text_color(ui::muted_fg)
+                                    },
+                                )),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .flex_shrink_0()
+                                .child(
+                                    text(move || row.with(|r| SharedString::from(r.1.clone())))
+                                        .text_xs()
+                                        .font_family("ui-monospace")
+                                        .text_color(ui::muted_fg),
+                                )
+                                .child(when(
+                                    move || row.with(|r| r.3),
+                                    || {
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(status_dot(ui::status_pending_color))
+                                            .child(
+                                                text("原生工具未关")
+                                                    .text_xs()
+                                                    .text_color(ui::status_pending_color),
+                                            )
+                                    },
+                                )),
+                        )
+                },
+            )),
+    )
+}
+
+/// Centered `席位 · 配对 · 规则` modal (Direction A v8 `renderSeatModal`) over a dimmed backdrop.
+/// The route under it stays as it was; the backdrop, `×` and `Esc` close it.
+fn seat_modal_overlay(store: AppStore) -> impl IntoElement {
+    let tab = computed(move || store.read(|app| app.seat_modal_tab));
+    view()
+        .test_id("seat-modal-overlay")
+        .absolute()
+        .inset(px(0.0))
+        .z_index(45)
+        .items_center()
+        .justify_center()
+        .px_6()
+        .py_8()
+        .child(
+            view()
+                .test_id("seat-modal-backdrop")
+                .absolute()
+                .inset(px(0.0))
+                .bg(ui::backdrop_color)
+                .role(AccessibilityRole::Button)
+                .label("关闭席位面板")
+                .on_press(move || store.close_seat_modal()),
+        )
+        .child(
+            view()
+                .test_id("seat-modal-card")
+                .w_full()
+                .max_w(px(760.0))
+                .h(px(600.0))
+                .max_h(relative(1.0))
+                .rounded(px(12.0))
+                .border_1()
+                .border_color(ui::border_color)
+                .bg(ui::surface_bg)
+                .shadow_lg()
+                .overflow_hidden()
+                .on_press(|| {})
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .px_4()
+                        .h(px(48.0))
+                        .flex_shrink_0()
+                        .border_b_1()
+                        .border_color(ui::border_color)
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_3()
+                                .child(
+                                    text("席位 · 配对 · 规则")
+                                        .test_id("seat-modal-title")
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(ui::fg),
+                                )
+                                .child(view().flex_row().items_center().gap_1().children(
+                                    SeatModalTab::ALL.into_iter().map(move |t| {
+                                        filter_pill(
+                                            t.test_id(),
+                                            t.label(),
+                                            move || tab.get() == t,
+                                            move || store.set_seat_modal_tab(t),
+                                        )
+                                    }),
+                                )),
+                        )
+                        .child(icon_button(
+                            "seat-modal-close-btn",
+                            Icon::Close,
+                            "关闭（Esc）",
+                            || false,
+                            || false,
+                            move || store.close_seat_modal(),
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .child(when(
+                            move || tab.get() == SeatModalTab::Seat,
+                            move || seat_panel(store, true),
+                        ))
+                        .child(when(
+                            move || tab.get() == SeatModalTab::Pairing,
+                            move || pairing_panel(store, true),
+                        ))
+                        .child(when(
+                            move || tab.get() == SeatModalTab::Rules,
+                            move || rules_panel(store),
+                        )),
+                ),
+        )
+}
+
 /// Floating single-slot toast. It sits just under the top bar, clear of every bottom composer and
 /// sticky footer (dossier `开线程跟进`, outbox send), and clears itself (`ToastNotice::expires_at`).
 fn toast_overlay(store: AppStore) -> impl IntoElement {
@@ -460,9 +729,10 @@ fn toast_overlay(store: AppStore) -> impl IntoElement {
             .text_xs()
             .text_color(ui::fg),
         )
-        .child(quiet_button(
+        .child(icon_button(
             "toast-dismiss-btn",
-            "×",
+            Icon::Close,
+            "关闭提示",
             || false,
             || false,
             move || store.dismiss_toast(),
@@ -493,6 +763,15 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
         },
         move |_| store.toggle_command_palette(),
     );
+    // `⌘\` (`Ctrl+\`): the right-hand `活页`, as in the v8 prototype.
+    on_key_with(
+        "mod+\\",
+        KeyOptions {
+            when: When::Always,
+            ..Default::default()
+        },
+        move |_| store.toggle_inspector_shortcut(),
+    );
     on_key_with(
         "escape",
         KeyOptions {
@@ -500,15 +779,18 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
             ..Default::default()
         },
         move |_| {
-            let (cmdk_open, pop_open, insp_open) = store.read_untracked(|app| {
+            let (cmdk_open, modal_open, pop_open, insp_open) = store.read_untracked(|app| {
                 (
                     app.command_palette_open,
+                    app.seat_modal_open,
                     app.running_popover_open,
                     app.inspector.is_some(),
                 )
             });
             if cmdk_open {
                 store.escape_command_palette();
+            } else if modal_open {
+                store.close_seat_modal();
             } else if pop_open {
                 store.toggle_running_popover();
             } else if insp_open {
@@ -547,6 +829,10 @@ pub(crate) fn workbench(show_demo_controls: bool) -> impl IntoElement {
                 PANEL_MAIN => main_panel(store),
                 _ => view().flex_1().into_element(),
             },
+        ))
+        .child(when(
+            move || store.read(|app| app.seat_modal_open),
+            move || seat_modal_overlay(store),
         ))
         .child(when(
             move || store.read(|app| app.command_palette_open),

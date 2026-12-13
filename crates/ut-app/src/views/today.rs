@@ -5,13 +5,13 @@
 
 use nsh_core::prelude::*;
 use ut_client::app_state::{
-    ApprovalQueueGroup, DesktopAppState, InspectorState, ProjectMode, ProjectSignal,
+    ApprovalQueueGroup, DesktopAppState, InspectorState, ProjectMode, ProjectSignal, SeatModalTab,
     TodayProjectTab, UNGROUPED_PROJECT_LABEL, civil_from_days, event_distinct_summary,
     event_headline, event_kind_label, format_channel, format_clock, format_component_state,
     format_day_label, format_kb_freshness, format_outbox_status, format_thread_status,
     format_waiting_kind, local_day,
 };
-use ut_protocol::api::types::{ApprovalId, OutboxId};
+use ut_protocol::api::types::{ApprovalId, OutboxId, ProjectId};
 use ut_protocol::api::views::{
     ComponentState, EntityKind, OutboxStatus, OutboxView, ProjectEventView, ProjectView,
     ThreadStatus, ThreadView, WaitingKind, WaitingView,
@@ -21,9 +21,11 @@ use crate::store::AppStore;
 use crate::ui::{
     self,
     controls::{
-        accent_row, action_button, activity_strip, chip_button, clickable_row, eyebrow_text,
-        filter_pill, quiet_button, section_heading, status_dot,
+        ButtonTone, MenuOption, accent_row, action_button, activity_strip, clickable_row,
+        eyebrow_text, filter_pill, icon_label_button, menu_select, quiet_button, section_heading,
+        status_dot,
     },
+    icons::Icon,
 };
 
 const FOLIO_MAX_W: f32 = 840.0;
@@ -53,9 +55,6 @@ fn briefing_source_label(raw: &str) -> &str {
         other => other,
     }
 }
-/// Up to this many projects, `归入项目` shows one chip per project (one click); beyond, a toggle.
-const INLINE_ASSIGN_MAX_PROJECTS: usize = 3;
-
 fn sanitize_id(raw: &str) -> String {
     raw.chars()
         .map(|c| {
@@ -89,7 +88,7 @@ fn resolve_waiting_outbox(app: &DesktopAppState, w: &WaitingView) -> Option<Outb
     }
 }
 
-fn open_waiting_in_inspector(store: AppStore, w: &WaitingView) {
+pub(crate) fn open_waiting_in_inspector(store: AppStore, w: &WaitingView) {
     let resolved_outbox = store.read_untracked(|app| resolve_waiting_outbox(app, w));
     if let Some(ob_id) = resolved_outbox {
         store.open_outbox_inspector(ob_id);
@@ -98,7 +97,7 @@ fn open_waiting_in_inspector(store: AppStore, w: &WaitingView) {
     match w.target.entity {
         EntityKind::Approval => store.open_approval_inspector(ApprovalId(w.target.id.clone())),
         EntityKind::Outbox => store.open_outbox_inspector(OutboxId(w.target.id.clone())),
-        EntityKind::Seat => store.open_seat(),
+        EntityKind::Seat => store.open_seat_modal(SeatModalTab::Seat),
         _ => {
             if let Some(pid) = &w.project_id {
                 store.open_project(pid.clone(), ProjectMode::Dossier);
@@ -751,15 +750,18 @@ fn briefing_band(store: AppStore) -> impl IntoElement {
             .child(when(
                 move || has_briefing.get(),
                 move || {
-                    quiet_button(
+                    icon_label_button(
                         "briefing-refresh-btn",
+                        Icon::Refresh,
                         move || {
                             SharedString::from(if refreshing.get() {
                                 "刷新中…"
                             } else {
-                                "↻ 刷新早报"
+                                "刷新早报"
                             })
                         },
+                        "",
+                        ButtonTone::Quiet,
                         || false,
                         move || refreshing.get() || store.read(|app| app.is_unpaired()),
                         move || store.refresh_briefing(),
@@ -864,13 +866,71 @@ fn project_dot(app: &DesktopAppState, p: &ProjectView) -> Option<AdaptiveColor> 
     }
 }
 
+/// Board column widths (v8 `.pb-row`): project · group, status line (flex), blocker, 7 days.
+const BOARD_NAME_W: f32 = 200.0;
+const BOARD_BLOCKER_W: f32 = 196.0;
+const BOARD_SPARK_W: f32 = 64.0;
+
+/// Quiet column header above the board (`项目 · 分组 | 现状 | 卡点 | 近 7 天`); `现状` and `卡点`
+/// drop out while the `活页` narrows the board, as their cells do.
+fn board_head(store: AppStore) -> impl IntoElement {
+    let narrow = computed(move || store.read(|app| app.inspector.is_some()));
+    let head = |label: &'static str| {
+        text(label)
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(ui::muted_fg)
+    };
+    view()
+        .test_id("today-board-head")
+        .flex_row()
+        .items_center()
+        .gap_4()
+        .px_3()
+        .py_1p5()
+        .border_b_1()
+        .border_color(ui::border_color)
+        .child(
+            view()
+                .w(px(BOARD_NAME_W))
+                .flex_shrink_0()
+                .style_when(narrow, |s| s.flex_1().flex_shrink(1.0))
+                .child(head("项目 · 分组")),
+        )
+        .child(when(
+            move || !narrow.get(),
+            move || view().flex_1().min_w(px(0.0)).child(head("现状")),
+        ))
+        .child(when(
+            move || !narrow.get(),
+            move || {
+                view()
+                    .test_id("today-board-head-blocker")
+                    .w(px(BOARD_BLOCKER_W))
+                    .flex_shrink_0()
+                    .child(head("卡点"))
+            },
+        ))
+        .child(
+            view()
+                .w(px(BOARD_SPARK_W))
+                .flex_shrink_0()
+                .items_end()
+                .child(head("近 7 天")),
+        )
+}
+
 fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl IntoElement {
     let pid = proj.get_untracked().id;
     let pid_dot = pid.clone();
     let pid_line = pid.clone();
     let pid_press = pid.clone();
+    let pid_run = pid.clone();
+    let pid_blk = pid.clone();
     let row_id = format!("today-project-{}", pid.0);
     let spark_id = format!("today-spark-{}", pid.0);
+    let blocker_id = format!("today-blocker-{}", pid.0);
+    let running_id = format!("today-running-{}", pid.0);
 
     let dot = computed(move || {
         store.read(|app| {
@@ -881,8 +941,11 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                 .and_then(|p| project_dot(app, p))
         })
     });
+    let running = computed(move || store.read(|app| app.running_threads_in_project(&pid_run)));
+    let blocker =
+        computed(move || store.read(|app| app.latest_blocker_for_project(&pid_blk).cloned()));
     let dot_id = format!("today-dot-{}", pid.0);
-    // With the `活页` open the board is narrow: drop the status line and let the name shrink.
+    // With the `活页` open the board is narrow: drop the status line and blocker, shrink the name.
     let narrow = computed(move || store.read(|app| app.inspector.is_some()));
 
     clickable_row(
@@ -899,7 +962,7 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
             .border_color(ui::border_color)
             .child(
                 view()
-                    .w(px(200.0))
+                    .w(px(BOARD_NAME_W))
                     .flex_shrink_0()
                     .min_w(px(120.0))
                     .style_when(narrow, |s| s.flex_1().flex_shrink(1.0))
@@ -928,21 +991,53 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                             )),
                     )
                     .child(
-                        text(move || {
-                            proj.with(|p| {
-                                SharedString::from(
-                                    p.group
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or(UNGROUPED_PROJECT_LABEL)
-                                        .to_owned(),
-                                )
-                            })
-                        })
-                        .number_of_lines(1)
-                        .text_xs()
-                        .text_color(ui::muted_fg),
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                text(move || {
+                                    proj.with(|p| {
+                                        SharedString::from(
+                                            p.group
+                                                .as_deref()
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .unwrap_or(UNGROUPED_PROJECT_LABEL)
+                                                .to_owned(),
+                                        )
+                                    })
+                                })
+                                .flex_shrink(1.0)
+                                .min_w(px(0.0))
+                                .number_of_lines(1)
+                                .text_xs()
+                                .text_color(ui::muted_fg),
+                            )
+                            .child(when(
+                                move || running.get() > 0,
+                                move || {
+                                    view()
+                                        .test_id(&running_id)
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .flex_shrink_0()
+                                        .child(text("·").text_xs().text_color(ui::muted_fg))
+                                        .child(status_dot(ui::status_online_color))
+                                        .child(
+                                            text(move || {
+                                                SharedString::from(format!(
+                                                    "运行中 {}",
+                                                    running.get()
+                                                ))
+                                            })
+                                            .text_xs()
+                                            .tabular_nums()
+                                            .text_color(ui::status_online_color),
+                                        )
+                                },
+                            )),
                     ),
             )
             .child(when(
@@ -969,19 +1064,73 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                     .text_color(ui::muted_fg)
                 },
             ))
+            .child(when(
+                move || !narrow.get(),
+                move || {
+                    let blocker_id = blocker_id.clone();
+                    view()
+                        .w(px(BOARD_BLOCKER_W))
+                        .flex_shrink_0()
+                        .child(when(
+                            move || blocker.with(Option::is_some),
+                            move || {
+                                // Straight to the evidence in the `活页`, not into the dossier.
+                                view()
+                                    .test_id(&blocker_id)
+                                    .role(AccessibilityRole::Button)
+                                    .label("在活页看卡点")
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_1p5()
+                                    .py_1()
+                                    .rounded(px(6.0))
+                                    .hover(|s| s.bg(ui::status_pending_soft))
+                                    .on_press(move || {
+                                        if let Some(ev) = blocker.get_untracked() {
+                                            store.open_event_inspector(ev);
+                                        }
+                                    })
+                                    .child(status_dot(ui::status_pending_color))
+                                    .child(
+                                        text(move || {
+                                            blocker.with(|b| {
+                                                SharedString::from(
+                                                    b.as_ref()
+                                                        .map(event_headline)
+                                                        .unwrap_or_default(),
+                                                )
+                                            })
+                                        })
+                                        .flex_1()
+                                        .min_w(px(0.0))
+                                        .number_of_lines(1)
+                                        .text_xs()
+                                        .text_color(ui::fg),
+                                    )
+                            },
+                        ))
+                        .child(when(
+                            move || blocker.with(Option::is_none),
+                            || text("无卡点").px_1p5().text_xs().text_color(ui::muted_fg),
+                        ))
+                },
+            ))
             .child(
                 view()
+                    .w(px(BOARD_SPARK_W))
+                    .flex_shrink_0()
                     .flex_row()
                     .items_center()
-                    .gap_3()
-                    .flex_shrink_0()
+                    .justify_end()
+                    .gap_2()
                     .child(when(
                         move || proj.with(|p| p.outbox_pending > 0),
                         move || {
                             view()
-                                .px_2()
+                                .px_1p5()
                                 .py_0p5()
-                                .rounded_full()
+                                .rounded(px(6.0))
                                 .bg(ui::status_pending_soft)
                                 .child(
                                     text(move || {
@@ -996,9 +1145,11 @@ fn project_board_row(store: AppStore, proj: ReadSignal<ProjectView>) -> impl Int
                                 )
                         },
                     ))
-                    .child(activity_strip(&spark_id, move || {
-                        proj.with(|p| p.activity_7d.clone())
-                    })),
+                    .child(activity_strip(
+                        &spark_id,
+                        move || proj.with(|p| p.activity_7d.clone()),
+                        move || store.read(|app| app.timeline_today()),
+                    )),
             ),
     )
 }
@@ -1072,6 +1223,10 @@ fn project_band(store: AppStore) -> impl IntoElement {
             },
         ))
         .child(when(
+            move || projects.with(|l| !l.is_empty()),
+            move || board_head(store),
+        ))
+        .child(when(
             move || projects.with(|l| !l.is_empty()) && tab.get() != TodayProjectTab::ByGroup,
             move || {
                 view().child(each(
@@ -1123,67 +1278,31 @@ fn project_band(store: AppStore) -> impl IntoElement {
 
 // ---------------------------------------------------------------- Band 4 · 未归项事件
 
-fn assign_chips(store: AppStore, event_id: String) -> impl IntoElement {
-    let projects = computed(move || {
-        store.read(|app| {
-            app.session
-                .store
-                .projects_sorted()
-                .into_iter()
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    });
+/// `归入项目…`: a fixed-width dropdown grouped by project group (v8 `renderMiscSelects`). The list
+/// pops over the page, so the row never grows however many projects there are; one choice files it.
+fn assign_menu(store: AppStore, event_id: String) -> impl IntoElement {
     let clean = sanitize_id(&event_id);
-    let open = signal(false);
-    let inline = computed(move || projects.with(|p| p.len() <= INLINE_ASSIGN_MAX_PROJECTS));
-    let chips = move || {
-        let event_id = event_id.clone();
-        view().flex_row().flex_wrap().gap_1().child(each(
-            projects,
-            |p: &ProjectView| p.id.0.clone(),
-            move |p, _| {
-                let pid = p.get_untracked().id;
-                let ev = event_id.clone();
-                let tid = format!("misc-assign-{}-{}", sanitize_id(&ev), pid.0);
-                chip_button(
-                    &tid,
-                    move || p.with(|p| SharedString::from(format!("归入 {}", p.name))),
-                    move || store.read(|app| app.is_unpaired()),
-                    move || {
-                        open.set(false);
-                        store.assign_misc_event(ev.clone(), pid.clone());
-                    },
-                )
-            },
-        ))
-    };
-    let chips_inline = chips.clone();
-    view()
-        .flex_row()
-        .items_center()
-        .flex_wrap()
-        .justify_end()
-        .gap_1()
-        .child(when(move || inline.get(), chips_inline))
-        .child(when(
-            move || !inline.get(),
-            move || {
-                let chips = chips.clone();
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .child(quiet_button(
-                        &format!("misc-assign-toggle-{clean}"),
-                        "归入项目…",
-                        move || open.get(),
-                        || false,
-                        move || open.update(|v| *v = !*v),
-                    ))
-                    .child(when(move || open.get(), chips))
-            },
-        ))
+    menu_select(
+        &format!("misc-assign-{clean}"),
+        "归入项目",
+        "归入项目…",
+        116.0,
+        move || {
+            store.read(|app| {
+                app.grouped_projects()
+                    .into_iter()
+                    .flat_map(|(group, list)| {
+                        list.into_iter().map(move |p| {
+                            MenuOption::new(p.id.0.clone(), p.name.clone()).group(group.clone())
+                        })
+                    })
+                    .collect()
+            })
+        },
+        || None,
+        move || store.read(|app| app.is_unpaired()),
+        move |pid: &str| store.assign_misc_event(event_id.clone(), ProjectId::from(pid)),
+    )
 }
 
 fn misc_band(store: AppStore) -> impl IntoElement {
@@ -1273,46 +1392,55 @@ fn misc_band(store: AppStore) -> impl IntoElement {
                                 })),
                         )),
                     )
-                    .child(assign_chips(store, init.id.clone()))
+                    .child(view().flex_shrink_0().pr_1().child(assign_menu(store, init.id.clone())))
             },
         ));
     band("today-band-misc", head, body)
 }
 
 /// Renders the `今日` folio route.
+///
+/// Entering `今日` always starts at the hero header, never part-way down the last visit's scroll.
 pub(crate) fn today_view(store: AppStore) -> impl IntoElement {
-    scroll().flex_1().bg(ui::surface_bg).child(
-        view().w_full().items_center().px_6().pt_10().pb_12().child(
-            view()
-                .w_full()
-                .max_w(px(FOLIO_MAX_W))
-                .gap_10()
-                .child(hero(store))
-                .child(decision_band(store))
-                .child(briefing_band(store))
-                .child(project_band(store))
-                .child(misc_band(store))
-                .child(when(
-                    move || store.read(|app| app.kb_overview.is_some()),
-                    move || {
-                        eyebrow_text(move || {
-                            store.read(|app| {
-                                SharedString::from(
-                                    app.kb_overview
-                                        .as_ref()
-                                        .map(|o| {
-                                            format!(
-                                                "知识库 {} 篇文档 · {} · ⌘K 搜索",
-                                                o.documents,
-                                                format_kb_freshness(&o.freshness)
-                                            )
-                                        })
-                                        .unwrap_or_default(),
-                                )
+    let scroll_ref = element_ref();
+    nsh_core::element::after_render(move || scroll_ref.scroll_to_offset(px(0.0), false));
+    scroll()
+        .test_id("today-scroll")
+        .element_ref(&scroll_ref)
+        .flex_1()
+        .bg(ui::surface_bg)
+        .child(
+            view().w_full().items_center().px_6().pt_10().pb_12().child(
+                view()
+                    .w_full()
+                    .max_w(px(FOLIO_MAX_W))
+                    .gap_10()
+                    .child(hero(store))
+                    .child(decision_band(store))
+                    .child(briefing_band(store))
+                    .child(project_band(store))
+                    .child(misc_band(store))
+                    .child(when(
+                        move || store.read(|app| app.kb_overview.is_some()),
+                        move || {
+                            eyebrow_text(move || {
+                                store.read(|app| {
+                                    SharedString::from(
+                                        app.kb_overview
+                                            .as_ref()
+                                            .map(|o| {
+                                                format!(
+                                                    "知识库 {} 篇文档 · {} · ⌘K 搜索",
+                                                    o.documents,
+                                                    format_kb_freshness(&o.freshness)
+                                                )
+                                            })
+                                            .unwrap_or_default(),
+                                    )
+                                })
                             })
-                        })
-                    },
-                )),
-        ),
-    )
+                        },
+                    )),
+            ),
+        )
 }

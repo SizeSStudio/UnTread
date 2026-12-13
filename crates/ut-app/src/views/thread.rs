@@ -1,14 +1,15 @@
-//! Quiet editorial thread workspace: parallel multi-thread strip, live streaming Markdown,
-//! collapsible tool traces opening Diff in the right-hand `活页`, D26 native `<WebView>` HTML
-//! preview with OS-browser fallback, agent switcher, stop/resume, and composer (12 §5.1, D26).
+//! Quiet editorial thread workspace (Direction A v8 `renderThreadWorkbench`): the stream opens at
+//! the latest message, live Markdown, collapsible tool traces opening Diff in the right-hand
+//! `活页`, D26 native `<WebView>` HTML preview with OS-browser fallback, and the floating composer
+//! whose bar carries attach, the agent / model picker, `进度` / `Diff`, and stop / send.
 
-use nsh_core::prelude::*;
+use nsh_core::{element::ScrollEvent, prelude::*};
 use ut_client::app_state::{
-    FailedUnsentMessage, InspectorState, SourceFilter, SourceStackItem, ThreadArtifactTab,
-    format_thread_status,
+    AGENT_PRESETS, DesktopAppState, FailedUnsentMessage, InspectorState, SourceFilter,
+    SourceStackItem, ThreadArtifactTab, agent_spec_label, agent_spec_value,
 };
 use ut_client::diff_parser::extract_html_paths;
-use ut_protocol::api::types::LaneId;
+use ut_protocol::api::types::{AgentSpec, LaneId};
 use ut_protocol::api::views::{ItemKind, ItemStatus, ThreadStatus, TimelineItem};
 
 use crate::store::AppStore;
@@ -16,9 +17,10 @@ use crate::ui::{
     self,
     composer::{ComposerCallbacks, chat_composer},
     controls::{
-        action_button, chip_button, empty_state, pill_badge, quiet_button, section_label,
-        status_dot,
+        ButtonTone, MenuOption, action_button, chip_button, empty_state, icon_button,
+        icon_label_button, menu_select, pill_badge, quiet_button, status_dot,
     },
+    icons::{Icon, icon},
     markdown::streaming_markdown_view,
 };
 use crate::views::waiting::thread_inline_waiting_strip;
@@ -339,19 +341,23 @@ pub(crate) fn timeline_item_card(
         return view()
             .gap_1()
             .child(
-                text(move || {
-                    SharedString::from(if open.get() {
-                        "▾ 思考过程"
-                    } else {
-                        "▸ 思考过程"
-                    })
-                })
-                .test_id(&toggle_id)
-                .role(AccessibilityRole::Button)
-                .label("展开或收起思考过程")
-                .on_press(move || open.update(|o| *o = !*o))
-                .text_xs()
-                .text_color(ui::muted_fg),
+                view()
+                    .test_id(&toggle_id)
+                    .role(AccessibilityRole::Button)
+                    .label("展开或收起思考过程")
+                    .on_press(move || open.update(|o| *o = !*o))
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .child(when(
+                        move || open.get(),
+                        || icon(Icon::ChevronDown, 11.0, ui::muted_fg),
+                    ))
+                    .child(when(
+                        move || !open.get(),
+                        || icon(Icon::ChevronRight, 11.0, ui::muted_fg),
+                    ))
+                    .child(text("思考过程").text_xs().text_color(ui::muted_fg)),
             )
             .child(when(
                 move || open.get(),
@@ -417,88 +423,6 @@ pub(crate) fn timeline_item_card(
         ))
         .child(html_artifacts_bar(store, item))
         .into_element()
-}
-
-/// Parallel multi-thread strip allowing instant switching across concurrent threads.
-fn open_threads_strip(store: AppStore) -> impl IntoElement {
-    let open = computed(move || store.read(|app| app.open_threads.clone()));
-
-    when(
-        move || open.with(|list| !list.is_empty()),
-        move || {
-            view()
-                .flex_row()
-                .items_center()
-                .flex_wrap()
-                .gap_1p5()
-                .px_4()
-                .py_1p5()
-                .border_b_1()
-                .border_color(ui::border_color)
-                .bg(ui::card_bg)
-                .child(section_label("并行线程"))
-                .child(each(
-                    open,
-                    |id: &LaneId| id.0.clone(),
-                    move |lane_sig, _| {
-                        let lane = lane_sig.get_untracked();
-                        let lane_sel = lane.clone();
-                        let lane_press = lane.clone();
-                        let lane_close = lane.clone();
-                        let lane_title = lane.clone();
-                        let tab_id = format!("open-tab-{}", lane.0);
-                        let close_id = format!("close-tab-{}", lane.0);
-                        let active =
-                            computed(move || store.read(|app| app.active_lane == lane_sel));
-
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .py_0p5()
-                            .rounded(ui::radius)
-                            .border_1()
-                            .border_color(ui::border_color)
-                            .bg(move || {
-                                if active.get() {
-                                    ui::surface_bg()
-                                } else {
-                                    ui::card_bg()
-                                }
-                            })
-                            .child(
-                                text(move || {
-                                    store.read(|app| {
-                                        app.session
-                                            .store
-                                            .threads
-                                            .get(&lane_title)
-                                            .and_then(|t| t.title.clone())
-                                            .map(SharedString::from)
-                                            .unwrap_or_else(|| {
-                                                SharedString::from(lane_title.0.clone())
-                                            })
-                                    })
-                                })
-                                .test_id(&tab_id)
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(ui::fg)
-                                .on_press(move || store.select_thread(lane_press.clone())),
-                            )
-                            .child(
-                                text("×")
-                                    .test_id(&close_id)
-                                    .text_xs()
-                                    .px_1()
-                                    .text_color(ui::muted_fg)
-                                    .on_press(move || store.close_open_thread(lane_close.clone())),
-                            )
-                    },
-                ))
-        },
-    )
 }
 
 fn failed_unsent_card(store: AppStore, entry: ReadSignal<FailedUnsentMessage>) -> impl IntoElement {
@@ -664,7 +588,180 @@ pub(crate) fn source_stack_view(
         ))
 }
 
+/// Distance from the bottom (pt) within which the stream counts as "at the latest message".
+const NEAR_BOTTOM_PT: f32 = 96.0;
+
+/// Agent / model picker rows: the presets, plus the thread's current override when it is none of
+/// them (set from elsewhere), so the pill never shows a value the list lacks.
+fn agent_menu_options(current: Option<&AgentSpec>) -> Vec<MenuOption> {
+    let mut options: Vec<MenuOption> = AGENT_PRESETS
+        .iter()
+        .map(|p| MenuOption::new(p.value, p.label).group(p.group))
+        .collect();
+    let value = agent_spec_value(current);
+    if !options.iter().any(|o| o.value == value) {
+        options.push(MenuOption::new(value, agent_spec_label(current)).group("当前"));
+    }
+    options
+}
+
+/// Bottom bar, left: attach, agent / model picker, `进度`, `Diff`, and `继续本轮` only when a turn
+/// was cut off (v8 `renderFloatingComposer`).
+fn composer_left_bar(store: AppStore) -> impl IntoElement {
+    let progress_open = computed(move || {
+        store.read(|app| {
+            matches!(
+                app.inspector,
+                Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress))
+            )
+        })
+    });
+    let diff_open = computed(move || {
+        store.read(|app| {
+            matches!(
+                app.inspector,
+                Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Diff))
+            )
+        })
+    });
+    let unpaired = move || store.read(|app| app.is_unpaired());
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .min_w(px(0.0))
+        .child(icon_button(
+            "composer-attach-btn",
+            Icon::Clip,
+            "添加文件，或 ⌘V 粘贴截图",
+            || false,
+            unpaired,
+            move || store.pick_attachments(),
+        ))
+        .child(menu_select(
+            "composer-agent-select",
+            "本线程的 agent 与模型",
+            move || {
+                store.read(|app| {
+                    SharedString::from(agent_spec_label(
+                        app.active_thread().and_then(|t| t.agent_override.as_ref()),
+                    ))
+                })
+            },
+            168.0,
+            move || {
+                store.read(|app| {
+                    agent_menu_options(app.active_thread().and_then(|t| t.agent_override.as_ref()))
+                })
+            },
+            move || {
+                store.read(|app| {
+                    Some(agent_spec_value(
+                        app.active_thread().and_then(|t| t.agent_override.as_ref()),
+                    ))
+                })
+            },
+            move || store.read(|app| app.is_unpaired() || app.active_thread().is_none()),
+            move |v: &str| store.set_active_thread_agent_value(v),
+        ))
+        .child(view().w(px(1.0)).h(px(14.0)).mx_0p5().bg(ui::border_color))
+        .child(icon_label_button(
+            "toggle-progress-btn",
+            Icon::Pulse,
+            "进度",
+            "",
+            ButtonTone::Quiet,
+            move || progress_open.get(),
+            || false,
+            move || store.toggle_progress(),
+        ))
+        .child(icon_label_button(
+            "toggle-diff-panel-btn",
+            Icon::Panel,
+            "Diff",
+            "",
+            ButtonTone::Quiet,
+            move || diff_open.get(),
+            || false,
+            move || store.toggle_diff_panel(),
+        ))
+        .child(when(
+            move || store.read(|app| app.can_resume_active_thread()),
+            move || {
+                icon_label_button(
+                    "resume-run-btn",
+                    Icon::Play,
+                    "继续本轮",
+                    "",
+                    ButtonTone::Quiet,
+                    || false,
+                    move || store.read(|app| app.is_unpaired()),
+                    move || store.resume_active_run(),
+                )
+            },
+        ))
+        .child(when(
+            move || store.read(|app| app.show_demo_controls),
+            move || {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_0p5()
+                    .child(quiet_button(
+                        "stream-sim-btn",
+                        "流式探针",
+                        || false,
+                        || false,
+                        move || store.simulate_live_stream(),
+                    ))
+                    .child(quiet_button(
+                        "interrupt-sim-btn",
+                        "模拟中断",
+                        || false,
+                        || false,
+                        move || store.simulate_interrupted_turn(),
+                    ))
+            },
+        ))
+}
+
+/// Bottom bar, right: `停止` + `插话` while a turn runs, else `发送` (Enter; Shift+Enter newline).
+fn composer_right_bar(store: AppStore, is_running: Memo<bool>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .child(when(
+            move || is_running.get(),
+            move || {
+                icon_label_button(
+                    "stop-run-btn",
+                    Icon::Stop,
+                    "停止",
+                    "停止本轮",
+                    ButtonTone::Danger,
+                    || false,
+                    move || store.read(|app| app.is_unpaired()),
+                    move || store.stop_active_run(),
+                )
+            },
+        ))
+        .child(icon_label_button(
+            "composer-send",
+            Icon::Send,
+            move || SharedString::from(if is_running.get() { "插话" } else { "发送" }),
+            "Enter 发送 · Shift+Enter 换行",
+            ButtonTone::Primary,
+            || false,
+            move || !store.read(|app| app.can_send_active_lane() && app.composer.can_submit()),
+            move || store.submit_composer(),
+        ))
+}
+
 /// Shared centered editorial timeline + composer area rendered for both `主对话` and project threads.
+///
+/// The stream opens at the latest message and follows new output while the reader is near the
+/// bottom; scrolled up, it stays put and a quiet `↓ 回到最新` pill brings it back.
 pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
     let items = computed(move || {
         store.read(|app| app.session.store.items_for_lane(&app.active_lane).to_vec())
@@ -675,6 +772,59 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
         computed(move || store.read(|app| app.filtered_source_stack_for_active_context()));
     let source_expanded = computed(move || store.read(|app| app.source_stack_expanded));
     let source_filter = computed(move || store.read(|app| app.source_filter));
+    let is_running = computed(move || {
+        store.read(|app| {
+            app.active_thread()
+                .is_some_and(|t| t.current_run.is_some() || t.status == ThreadStatus::Running)
+        })
+    });
+
+    // ---- Auto-scroll: open at the bottom, follow while near it.
+    let scroll_ref = element_ref();
+    let input_ref = element_ref();
+    let near_bottom = signal(true);
+    let lane_key = computed(move || store.read(|app| app.active_lane.clone()));
+    let tail_key = computed(move || {
+        items.with(|list| {
+            (
+                list.len(),
+                list.last()
+                    .map(|i| i.text.as_ref().map_or(0, String::len))
+                    .unwrap_or(0),
+                unsent_items.with(Vec::len),
+            )
+        })
+    });
+    let seen_lane = stored(None::<LaneId>);
+    let seen_submit = stored(store.composer_focus_tick.get_untracked());
+    effect(move || {
+        let lane = lane_key.get();
+        let _ = tail_key.get();
+        let submit = store.composer_focus_tick.get();
+        let lane_changed = seen_lane.with(|seen| {
+            let changed = seen.as_ref() != Some(&lane);
+            *seen = Some(lane);
+            changed
+        });
+        let submitted = seen_submit.with(|seen| {
+            let changed = *seen != submit;
+            *seen = submit;
+            changed
+        });
+        if lane_changed || submitted {
+            near_bottom.set(true);
+        }
+        if lane_changed || submitted || near_bottom.get_untracked() {
+            // After this commit renders, so the ref names the mounted scroll view and the end
+            // includes the new rows.
+            nsh_core::element::after_render(move || {
+                scroll_ref.scroll_to_end(false);
+                if lane_changed || submitted {
+                    input_ref.focus();
+                }
+            });
+        }
+    });
 
     let callbacks = ComposerCallbacks {
         on_change: move |text: &str| {
@@ -707,6 +857,84 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
         },
     };
 
+    let stream = scroll()
+        .test_id("conversation-scroll")
+        .element_ref(&scroll_ref)
+        .flex_1()
+        .on_scroll(move |e: &ScrollEvent| {
+            let gap = e.content_size.height.0 - (e.offset.y.0 + e.size.height.0);
+            let near = gap <= NEAR_BOTTOM_PT;
+            if near != near_bottom.get_untracked() {
+                near_bottom.set(near);
+            }
+        })
+        .child(
+            view().w_full().items_center().px_5().py_5().child(
+                view()
+                    .w_full()
+                    .max_w(px(800.0))
+                    .gap_4()
+                    .child(when(
+                        move || {
+                            items.with(|list| list.is_empty())
+                                && unsent_items.with(|list| list.is_empty())
+                        },
+                        || empty_state("暂无消息，直接发一句开始"),
+                    ))
+                    .child(each(
+                        items,
+                        |it: &TimelineItem| it.id.0.clone(),
+                        move |it, _| timeline_item_card(store, it),
+                    ))
+                    .child(each(
+                        unsent_items,
+                        |e: &FailedUnsentMessage| e.id.to_string(),
+                        move |entry, _| failed_unsent_card(store, entry),
+                    ))
+                    .child(source_stack_view(
+                        store,
+                        source_items,
+                        source_expanded,
+                        source_filter,
+                    )),
+            ),
+        );
+
+    let jump_pill = when(
+        move || !near_bottom.get() && items.with(|l| !l.is_empty()),
+        move || {
+            view()
+                .absolute()
+                .bottom(px(12.0))
+                .left(px(0.0))
+                .right(px(0.0))
+                .items_center()
+                .pointer_events(nsh_core::PointerEvents::BoxNone)
+                .child(
+                    view()
+                        .test_id("jump-to-latest-btn")
+                        .role(AccessibilityRole::Button)
+                        .label("回到最新")
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .px_3()
+                        .h(px(28.0))
+                        .rounded(px(14.0))
+                        .border_1()
+                        .border_color(ui::border_color)
+                        .bg(ui::surface_bg)
+                        .shadow_sm()
+                        .on_press(move || {
+                            near_bottom.set(true);
+                            scroll_ref.scroll_to_end(true);
+                        })
+                        .child(icon(Icon::ChevronDown, 13.0, ui::muted_fg))
+                        .child(text("回到最新").text_xs().text_color(ui::muted_fg)),
+                )
+        },
+    );
+
     view()
         .flex_1()
         .min_w(px(0.0))
@@ -735,9 +963,10 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
                         .text_xs()
                         .text_color(ui::muted_fg),
                     )
-                    .child(quiet_button(
+                    .child(icon_button(
                         "workspace-notice-dismiss",
-                        "×",
+                        Icon::Close,
+                        "关闭提示",
                         || false,
                         || false,
                         move || store.dismiss_notice(),
@@ -745,37 +974,12 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
             },
         ))
         .child(
-            scroll().flex_1().child(
-                view().w_full().items_center().px_5().py_5().child(
-                    view()
-                        .w_full()
-                        .max_w(px(800.0))
-                        .gap_4()
-                        .child(when(
-                            move || {
-                                items.with(|list| list.is_empty())
-                                    && unsent_items.with(|list| list.is_empty())
-                            },
-                            || empty_state("暂无消息，直接发一句开始"),
-                        ))
-                        .child(each(
-                            items,
-                            |it: &TimelineItem| it.id.0.clone(),
-                            move |it, _| timeline_item_card(store, it),
-                        ))
-                        .child(each(
-                            unsent_items,
-                            |e: &FailedUnsentMessage| e.id.to_string(),
-                            move |entry, _| failed_unsent_card(store, entry),
-                        ))
-                        .child(source_stack_view(
-                            store,
-                            source_items,
-                            source_expanded,
-                            source_filter,
-                        )),
-                ),
-            ),
+            view()
+                .flex_1()
+                .min_h(px(0.0))
+                .relative()
+                .child(stream)
+                .child(jump_pill),
         )
         .child(when(
             move || store.read(|app| !app.can_send_active_lane()),
@@ -811,182 +1015,74 @@ pub(crate) fn lane_conversation_view(store: AppStore) -> impl IntoElement {
             move || store.read(|app| app.composer.draft.clone()),
             move || store.read(|app| app.composer.composing),
             move || store.read(|app| app.is_unpaired()),
-            move || store.read(|app| app.can_send_active_lane() && app.composer.can_submit()),
             move || store.read(|app| app.composer.attachments.clone()),
+            move || {
+                store.read(|app| {
+                    let running = app.active_thread().is_some_and(|t| {
+                        t.current_run.is_some() || t.status == ThreadStatus::Running
+                    });
+                    if running {
+                        return "正在执行本轮，输入可直接插话…".to_owned();
+                    }
+                    match app.active_thread().and_then(|t| t.agent_override.as_ref()) {
+                        Some(spec) => {
+                            format!("给 {} 发消息，⌘V 粘贴截图…", agent_spec_label(Some(spec)))
+                        }
+                        None => "输入消息，⌘V 粘贴截图…".to_owned(),
+                    }
+                })
+            },
+            input_ref,
+            composer_left_bar(store),
+            composer_right_bar(store, is_running),
             callbacks,
         ))
 }
 
-/// Project thread workspace under the `<项目> / <线程>` breadcrumb (which carries the title):
-/// parallel thread strip, quiet toolbar (routing Diff & Progress into the unified right-hand
-/// `活页`), inline pending strip, and centered conversation stream.
-pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
-    let diff_open = computed(move || {
-        store.read(|app| {
-            matches!(
-                app.inspector,
-                Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Diff))
-            )
-        })
+/// `活页` toggle for a conversation header (thread workbench and `主对话`): Diff when the lane
+/// changed files, else Progress; a quiet count of changed files; `⌘\` on hover.
+pub(crate) fn inspector_toggle_button(store: AppStore, test_id: &str) -> impl IntoElement {
+    let artifacts_open = computed(move || {
+        store.read(|app| matches!(app.inspector, Some(InspectorState::ThreadArtifact(_))))
     });
-    let progress_open = computed(move || {
-        store.read(|app| {
-            matches!(
-                app.inspector,
-                Some(InspectorState::ThreadArtifact(ThreadArtifactTab::Progress))
-            )
-        })
-    });
-    let is_running = computed(move || {
-        store.read(|app| {
-            app.active_thread()
-                .is_some_and(|t| t.status == ThreadStatus::Running)
-        })
-    });
+    let changed = computed(move || store.read(DesktopAppState::active_lane_changed_files));
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(icon_label_button(
+            test_id,
+            Icon::Panel,
+            move || {
+                let n = changed.get();
+                SharedString::from(if n > 0 {
+                    format!("活页 {n}")
+                } else {
+                    "活页".to_owned()
+                })
+            },
+            "⌘\\ 展开 / 收起活页",
+            ButtonTone::Quiet,
+            move || artifacts_open.get(),
+            || false,
+            move || {
+                if artifacts_open.get_untracked() {
+                    store.close_inspector();
+                } else if store.read_untracked(|app| app.active_lane_changed_files() > 0) {
+                    store.open_diff_inspector(None);
+                } else {
+                    store.open_progress_inspector();
+                }
+            },
+        ))
+}
 
+/// Project thread body under the single `<项目> / <线程>` header (`renderThreadWorkbench`): the
+/// inline pending strip and the conversation; thread controls live in the composer bar.
+pub(crate) fn thread_workspace_view(store: AppStore) -> impl IntoElement {
     view()
         .flex_1()
         .min_w(px(0.0))
-        .child(open_threads_strip(store))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .px_4()
-                .py_2()
-                .gap_2()
-                .border_b_1()
-                .border_color(ui::border_color)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(pill_badge(
-                            move || {
-                                store.read(|app| {
-                                    let Some(t) = app.active_thread() else {
-                                        return SharedString::default();
-                                    };
-                                    let status = format_thread_status(t.status);
-                                    let agent = t
-                                        .agent_override
-                                        .as_ref()
-                                        .map(|a| a.agent.0.as_str())
-                                        .unwrap_or("默认");
-                                    SharedString::from(format!("{status} · {agent}"))
-                                })
-                            },
-                            false,
-                        ))
-                        .child(when(
-                            move || {
-                                store.read(|app| {
-                                    app.active_thread()
-                                        .and_then(|t| t.workdir.as_ref())
-                                        .and_then(|w| w.branch.as_ref())
-                                        .is_some()
-                                })
-                            },
-                            move || {
-                                pill_badge(
-                                    move || {
-                                        store.read(|app| {
-                                            app.active_thread()
-                                                .and_then(|t| t.workdir.as_ref())
-                                                .map(|w| {
-                                                    let br = w.branch.as_deref().unwrap_or("HEAD");
-                                                    if w.worktree {
-                                                        SharedString::from(format!(
-                                                            "{br} · worktree"
-                                                        ))
-                                                    } else {
-                                                        SharedString::from(br.to_owned())
-                                                    }
-                                                })
-                                                .unwrap_or_default()
-                                        })
-                                    },
-                                    false,
-                                )
-                            },
-                        )),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .flex_wrap()
-                        .gap_1p5()
-                        .child(quiet_button(
-                            "agent-opt-default",
-                            "默认",
-                            || false,
-                            move || store.read(|app| app.is_unpaired()),
-                            move || store.set_active_thread_agent(None),
-                        ))
-                        .child(quiet_button(
-                            "agent-opt-claude",
-                            "切 Claude",
-                            || false,
-                            move || store.read(|app| app.is_unpaired()),
-                            move || store.set_active_thread_agent(Some("claude-agent-acp")),
-                        ))
-                        .child(quiet_button(
-                            "run-toggle-btn",
-                            move || {
-                                if is_running.get() {
-                                    SharedString::from("停止")
-                                } else {
-                                    SharedString::from("继续")
-                                }
-                            },
-                            move || is_running.get(),
-                            move || store.read(|app| app.is_unpaired()),
-                            move || {
-                                if is_running.get() {
-                                    store.stop_active_run();
-                                } else {
-                                    store.resume_active_run();
-                                }
-                            },
-                        ))
-                        .child(quiet_button(
-                            "toggle-progress-btn",
-                            "进度",
-                            move || progress_open.get(),
-                            || false,
-                            move || store.toggle_progress(),
-                        ))
-                        .child(quiet_button(
-                            "toggle-diff-panel-btn",
-                            move || {
-                                if diff_open.get() {
-                                    SharedString::from("收起 Diff")
-                                } else {
-                                    SharedString::from("Diff")
-                                }
-                            },
-                            move || diff_open.get(),
-                            || false,
-                            move || store.toggle_diff_panel(),
-                        ))
-                        .child(when(
-                            move || store.read(|app| app.show_demo_controls),
-                            move || {
-                                quiet_button(
-                                    "stream-sim-btn",
-                                    "流式探针",
-                                    || false,
-                                    || false,
-                                    move || store.simulate_live_stream(),
-                                )
-                            },
-                        )),
-                ),
-        )
         .child(thread_inline_waiting_strip(store))
         .child(lane_conversation_view(store))
 }

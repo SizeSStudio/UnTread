@@ -48,6 +48,8 @@ pub enum BrowserOpenError {
     FileNotFound(String),
     #[error("调起系统浏览器失败：{0}")]
     SpawnFailed(String),
+    #[error("本机没有这个目录（可能在另一台机器上）：{0}")]
+    DirectoryNotFound(String),
 }
 
 /// Returns `true` if `raw` carries a URL scheme (`scheme:...`) or `://`, excluding Windows
@@ -135,6 +137,29 @@ pub fn validate_html_file_target(path: &Path) -> Result<String, BrowserOpenError
     Ok(target.to_owned())
 }
 
+/// Validates a project directory before showing it in the OS file manager: an absolute local path
+/// (no URL scheme, no UNC share) of an existing directory.
+pub fn validate_directory_target(path: &Path) -> Result<String, BrowserOpenError> {
+    let display = path.display().to_string();
+    let target = validate_opener_target(&display)?;
+    if has_url_scheme(target) || is_rejected_unc_path(target) {
+        return Err(BrowserOpenError::UnsafeUrl(target.to_owned()));
+    }
+    if !path.is_absolute() {
+        return Err(BrowserOpenError::NotAbsolutePath(display));
+    }
+    if !path.is_dir() {
+        return Err(BrowserOpenError::DirectoryNotFound(display));
+    }
+    Ok(target.to_owned())
+}
+
+/// Shows a local directory in the OS file manager (Finder, Explorer, the desktop's default).
+pub fn open_directory_in_file_manager(path: &Path) -> Result<(), BrowserOpenError> {
+    let validated = validate_directory_target(path)?;
+    spawn_os_opener(&validated)
+}
+
 /// Opens a validated external URL (`https://`, `http://`, `mailto:`) in the OS default browser.
 pub fn open_in_os_browser(url: &str) -> Result<(), BrowserOpenError> {
     let target = validate_opener_target(url)?;
@@ -199,6 +224,39 @@ fn spawn_os_opener(target: &str) -> Result<(), BrowserOpenError> {
 /// On macOS, callers must invoke this on the main thread (e.g. via `nsh_core::prelude::run_on_main_thread`).
 pub fn pick_directory(title: &str) -> Option<PathBuf> {
     rfd::FileDialog::new().set_title(title).pick_folder()
+}
+
+/// Opens the native OS multi-file picker via `rfd` (composer `📎`); same main-thread rule as
+/// [`pick_directory`].
+pub fn pick_files(title: &str) -> Vec<PathBuf> {
+    rfd::FileDialog::new()
+        .set_title(title)
+        .pick_files()
+        .unwrap_or_default()
+}
+
+/// MIME type of a picked attachment, from its extension (the hub re-checks what it stores).
+pub fn attachment_mime_for_path(path: &Path) -> &'static str {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "heic" => "image/heic",
+        "pdf" => "application/pdf",
+        "txt" | "log" => "text/plain",
+        "md" | "markdown" => "text/markdown",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "html" | "htm" => "text/html",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
 }
 
 /// Result of the G4 login-shell `$PATH` probe.

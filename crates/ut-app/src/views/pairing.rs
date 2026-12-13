@@ -13,6 +13,11 @@ use crate::ui::{
 
 /// Renders the Pairing, Keychain & Devices management page.
 pub(crate) fn pairing_view(store: AppStore) -> impl IntoElement {
+    pairing_panel(store, false)
+}
+
+/// The page body; `embedded` drops the page title for the `席位 · 配对 · 规则` modal's tab.
+pub(crate) fn pairing_panel(store: AppStore, embedded: bool) -> impl IntoElement {
     let devices = computed(move || {
         store.read(|app| {
             app.session
@@ -26,7 +31,12 @@ pub(crate) fn pairing_view(store: AppStore) -> impl IntoElement {
     let hotkey_label = GlobalHotkeySpec::default_toggle().label;
 
     scroll().flex_1().bg(ui::surface_bg).child(
-        view().w_full().items_center().px_6().py_6().child(
+        view()
+            .w_full()
+            .items_center()
+            .px(move || if embedded { px(20.0) } else { px(24.0) })
+            .py(move || if embedded { px(16.0) } else { px(24.0) })
+            .child(
             view()
                 .w_full()
                 .max_w(px(840.0))
@@ -38,13 +48,25 @@ pub(crate) fn pairing_view(store: AppStore) -> impl IntoElement {
                     .justify_between()
                     .flex_wrap()
                     .gap_2()
-                    .child(
-                        text("配对 · 钥匙串 · 连接")
-                            .test_id("route-title")
-                            .text_xl()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(ui::fg),
-                    )
+                    .child(when(
+
+                        move || !embedded,
+
+                        || {
+
+                            text("配对 · 钥匙串 · 连接")
+
+                                .test_id("route-title")
+
+                                .text_xl()
+
+                                .font_weight(FontWeight::BOLD)
+
+                                .text_color(ui::fg)
+
+                        },
+
+                    ))
                     .child(pill_badge(
                         move || SharedString::from(store.read(|app| app.connection_status_label())),
                         true,

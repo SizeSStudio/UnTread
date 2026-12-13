@@ -235,6 +235,154 @@ impl ProjectTimelineFilter {
     }
 }
 
+/// Tab of the centered `席位 · 配对 · 规则` modal (Direction A v8 `renderSeatModal`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SeatModalTab {
+    #[default]
+    Seat,
+    Pairing,
+    Rules,
+}
+
+impl SeatModalTab {
+    pub const ALL: [Self; 3] = [Self::Seat, Self::Pairing, Self::Rules];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Seat => "席位与探针",
+            Self::Pairing => "配对与设备",
+            Self::Rules => "长期规则",
+        }
+    }
+
+    pub const fn test_id(self) -> &'static str {
+        match self {
+            Self::Seat => "seat-modal-tab-seat",
+            Self::Pairing => "seat-modal-tab-pairing",
+            Self::Rules => "seat-modal-tab-rules",
+        }
+    }
+}
+
+/// One entry of the composer's agent / model picker. `agent: None` follows the role default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentPreset {
+    /// Stable picker value.
+    pub value: &'static str,
+    /// Picker section.
+    pub group: &'static str,
+    /// Row title.
+    pub label: &'static str,
+    pub agent: Option<&'static str>,
+    /// Passed to the agent as is; `None` keeps the agent's own default.
+    pub model: Option<&'static str>,
+}
+
+/// Picker value of the role-default entry.
+pub const AGENT_PRESET_DEFAULT: &str = "default";
+
+/// Agent / model presets for one thread (`Command::ThreadSetAgent`). Only names the agents accept
+/// as they are (Claude Code's model aliases); agy keeps its own model choice.
+pub const AGENT_PRESETS: [AgentPreset; 6] = [
+    AgentPreset {
+        value: AGENT_PRESET_DEFAULT,
+        group: "角色",
+        label: "默认（跟随角色）",
+        agent: None,
+        model: None,
+    },
+    AgentPreset {
+        value: "agy",
+        group: "agy",
+        label: "agy",
+        agent: Some("agy"),
+        model: None,
+    },
+    AgentPreset {
+        value: "claude-agent-acp",
+        group: "Claude Code",
+        label: "claude-agent-acp",
+        agent: Some("claude-agent-acp"),
+        model: None,
+    },
+    AgentPreset {
+        value: "claude-agent-acp:opus",
+        group: "Claude Code",
+        label: "claude-agent-acp · opus",
+        agent: Some("claude-agent-acp"),
+        model: Some("opus"),
+    },
+    AgentPreset {
+        value: "claude-agent-acp:sonnet",
+        group: "Claude Code",
+        label: "claude-agent-acp · sonnet",
+        agent: Some("claude-agent-acp"),
+        model: Some("sonnet"),
+    },
+    AgentPreset {
+        value: "claude-agent-acp:haiku",
+        group: "Claude Code",
+        label: "claude-agent-acp · haiku",
+        agent: Some("claude-agent-acp"),
+        model: Some("haiku"),
+    },
+];
+
+/// Picker value for an agent override: `agent` or `agent:model`.
+pub fn agent_spec_value(spec: Option<&AgentSpec>) -> String {
+    match spec {
+        None => AGENT_PRESET_DEFAULT.to_owned(),
+        Some(s) => match s.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            Some(m) => format!("{}:{m}", s.agent.0),
+            None => s.agent.0.clone(),
+        },
+    }
+}
+
+/// Short pill label for an agent override (`默认` when the role decides).
+pub fn agent_spec_label(spec: Option<&AgentSpec>) -> String {
+    match spec {
+        None => "默认".to_owned(),
+        Some(s) => match s.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            Some(m) => format!("{} · {m}", s.agent.0),
+            None => s.agent.0.clone(),
+        },
+    }
+}
+
+/// Parses a picker value back into an override (`None` = role default).
+pub fn agent_spec_from_value(value: &str) -> Option<AgentSpec> {
+    let value = value.trim();
+    if value.is_empty() || value == AGENT_PRESET_DEFAULT {
+        return None;
+    }
+    let (agent, model) = match value.split_once(':') {
+        Some((a, m)) => (a, Some(m.to_owned()).filter(|m| !m.is_empty())),
+        None => (value, None),
+    };
+    Some(AgentSpec {
+        agent: AgentId::from(agent),
+        model,
+    })
+}
+
+/// One-click `今日进展同步` prompt from the dossier: drafts only, the send goes through approval.
+pub fn progress_sync_prompt(project_name: &str) -> String {
+    format!(
+        "起草「{project_name}」今日进展同步：汇总今天的推进、决定与卡点，写成一条待批的同步草稿，不要直接发出。"
+    )
+}
+
+/// Title for a thread dispatched from a prompt: its first line, at most 28 chars.
+pub fn thread_title_from_prompt(prompt: &str) -> String {
+    let line = prompt.trim().lines().next().unwrap_or("").trim();
+    let mut title: String = line.chars().take(28).collect();
+    if line.chars().count() > 28 {
+        title.push('…');
+    }
+    title
+}
+
 /// Intent of the dossier's bottom floating composer (`派活开线程` | `记一笔决定`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DossierComposerMode {
@@ -639,6 +787,9 @@ pub struct DesktopAppState {
     pub show_all_threads: BTreeSet<ProjectId>,
     /// Whether the sidebar top running/review quick-jump popover is open.
     pub running_popover_open: bool,
+    /// The centered `席位 · 配对 · 规则` modal floats over the current route (which stays put).
+    pub seat_modal_open: bool,
+    pub seat_modal_tab: SeatModalTab,
     /// Active tab on the `今日` cross-project overview board.
     pub today_board_tab: TodayProjectTab,
     /// Latest `今日` briefing (`Query::TodayBriefing`); `None` until the hub has generated one.
@@ -733,7 +884,7 @@ pub use folio::{
     civil_from_days, event_category_slug, event_distinct_summary, event_follow_up_prompt,
     event_headline, event_kind_label, format_clock, format_day_label, format_event_category,
     format_event_source, format_kb_engine, format_kb_freshness, format_kb_updated_at,
-    format_role_name, local_day,
+    format_role_binding, format_role_name, local_day,
 };
 mod outbox;
 mod persistence;
