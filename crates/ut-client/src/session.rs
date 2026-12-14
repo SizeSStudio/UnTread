@@ -278,6 +278,9 @@ pub const fn is_view_query(query: &Query) -> bool {
             | Query::KbOverview
             | Query::KbSearch { .. }
             | Query::SkillsList { .. }
+            | Query::ProjectList { .. }
+            | Query::SourcesStatus
+            | Query::HubDiagnostics
     )
 }
 
@@ -300,6 +303,10 @@ pub struct ClientSession<T: HubTransport = FakeHubTransport> {
     last_cache_error: Option<String>,
     /// Pending UI intents restored from the cache for the app layer to validate and resume.
     restored_pending_actions: Vec<PendingActionSnapshot>,
+    /// Last active `(project_id, thread_id)` persisted for Peak-End seamless restart restore.
+    cached_active_project_id: Option<ProjectId>,
+    cached_active_thread_id: Option<LaneId>,
+    restored_active_location: Option<(Option<ProjectId>, Option<LaneId>)>,
     cache_store: Option<HubCacheStore>,
     bootstrapped_since_poll: bool,
 }
@@ -347,6 +354,8 @@ impl<T: HubTransport> ClientSession<T> {
         let mut initial_cursor = None;
         let mut last_cache_error = None;
         let mut restored_pending_actions = Vec::new();
+        let mut cached_active_project_id = None;
+        let mut cached_active_thread_id = None;
 
         if let Some(cache) = &cache_store {
             match cache.load(&hub_id) {
@@ -357,6 +366,8 @@ impl<T: HubTransport> ClientSession<T> {
                         initial_cursor = Some(snap.last_seq);
                         write_queue = snap.write_queue;
                         restored_pending_actions = snap.pending_actions;
+                        cached_active_project_id = snap.active_project_id;
+                        cached_active_thread_id = snap.active_thread_id;
                         write_queue.recover_after_load();
                     }
                 }
@@ -364,6 +375,15 @@ impl<T: HubTransport> ClientSession<T> {
                 Err(err) => last_cache_error = Some(err.to_string()),
             }
         }
+        let restored_active_location =
+            if cached_active_project_id.is_some() || cached_active_thread_id.is_some() {
+                Some((
+                    cached_active_project_id.clone(),
+                    cached_active_thread_id.clone(),
+                ))
+            } else {
+                None
+            };
 
         let start_req_id = write_queue.next_safe_req_id();
         let connection = ConnectionMachine::new_with_start_req_id(
@@ -398,6 +418,9 @@ impl<T: HubTransport> ClientSession<T> {
             last_api_error: None,
             last_cache_error,
             restored_pending_actions,
+            cached_active_project_id,
+            cached_active_thread_id,
+            restored_active_location,
             cache_store,
             bootstrapped_since_poll: false,
         }
@@ -520,6 +543,40 @@ impl<T: HubTransport> ClientSession<T> {
         })
     }
 
+    /// Loads archived projects (`Query::ProjectList { archived: true }`).
+    pub fn load_archived_projects(&mut self) -> Result<(), SessionError> {
+        self.query(Query::ProjectList { archived: true })
+    }
+
+    /// Loads configured external source statuses (`Query::SourcesStatus`).
+    pub fn load_sources_status(&mut self) -> Result<(), SessionError> {
+        self.query(Query::SourcesStatus)
+    }
+
+    /// Loads non-secret hub diagnostics (`Query::HubDiagnostics`).
+    pub fn load_hub_diagnostics(&mut self) -> Result<(), SessionError> {
+        self.query(Query::HubDiagnostics)
+    }
+
+    /// Takes the `(active_project_id, active_thread_id)` restored from `cache.json` once.
+    pub fn take_restored_active_location(&mut self) -> Option<(Option<ProjectId>, Option<LaneId>)> {
+        self.restored_active_location.take()
+    }
+
+    /// Records the user's current active project & thread for seamless restart restoration and saves.
+    pub fn set_cached_active_location(
+        &mut self,
+        project: Option<ProjectId>,
+        thread: Option<LaneId>,
+    ) {
+        if self.cached_active_project_id == project && self.cached_active_thread_id == thread {
+            return;
+        }
+        self.cached_active_project_id = project;
+        self.cached_active_thread_id = thread;
+        self.persist_cache();
+    }
+
     /// Enqueues a write command with a stable `ClientOpId`, sends if connected, and pumps any
     /// immediately available frames without assuming a synchronous reply.
     pub fn send_command(&mut self, command: Command) -> Result<ClientOpId, SessionError> {
@@ -539,8 +596,24 @@ impl<T: HubTransport> ClientSession<T> {
             .write_queue
             .enqueue_with_expiry(command, now_ms(), expires_at);
         if self.connection.state().is_connected() {
-            self.flush_writes()?;
-            let _ = self.drive_to_idle()?;
+            // A transport drop racing right before or during a write is recoverable: the command
+            // is already durably enqueued in `write_queue`, and the next `reconnector.pump()` will
+            // observe the closed transport, revert `InFlight` to `Pending`, redial, and replay it.
+            match self.flush_writes() {
+                Ok(()) => {
+                    if let Err(err) = self.drive_to_idle()
+                        && !matches!(err, SessionError::Transport(_))
+                    {
+                        self.persist_cache();
+                        return Err(err);
+                    }
+                }
+                Err(SessionError::Transport(_)) => {}
+                Err(err) => {
+                    self.persist_cache();
+                    return Err(err);
+                }
+            }
         }
         self.persist_cache();
         Ok(op_id)
@@ -802,8 +875,8 @@ impl<T: HubTransport> ClientSession<T> {
         }
         if let Some(cache) = &self.cache_store {
             let snap = self.store.export_cache_with_pending_actions(
-                None,
-                None,
+                self.cached_active_project_id.clone(),
+                self.cached_active_thread_id.clone(),
                 self.write_queue.clone(),
                 self.restored_pending_actions.clone(),
             );

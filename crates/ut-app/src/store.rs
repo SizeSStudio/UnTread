@@ -12,9 +12,10 @@ use ut_client::app_state::composer_assist::{ComposerMention, SlashCandidate};
 use ut_client::app_state::{
     AssistTarget, DesktopAppState, DesktopRoute, DossierComposerMode, HtmlViewport, InspectorState,
     InspectorWidthPreset, PaletteTarget, ProjectMode, ProjectTimelineFilter, SeatModalTab,
-    ThreadArtifactTab, ToastTone, TodayProjectTab, WaitingFilter, event_follow_up_prompt,
-    thread_title_from_prompt,
+    SettingsSection, ThreadArtifactTab, ToastTone, TodayProjectTab, WaitingFilter,
+    event_follow_up_prompt, thread_title_from_prompt,
 };
+use ut_client::preferences::{FontScale, NotificationMode, SendShortcut, ThemeMode};
 use ut_client::blob_spool::UploadWakeup;
 use ut_protocol::api::Decision;
 use ut_protocol::api::types::{
@@ -280,7 +281,10 @@ impl AppStore {
                         Open::Waiting
                     }
                 }
-                DesktopRoute::Seat | DesktopRoute::Pairing => Open::Nothing,
+                DesktopRoute::Seat
+                | DesktopRoute::Pairing
+                | DesktopRoute::Settings(_)
+                | DesktopRoute::Knowledge => Open::Nothing,
             }
         });
         match what {
@@ -460,9 +464,151 @@ impl AppStore {
     pub(crate) fn toggle_theme(self) {
         let dark = self.mutate(|app| {
             app.toggle_theme();
+            let next = if app.theme_dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            };
+            app.set_theme_mode(next);
             app.theme_dark
         });
         crate::ui::apply_color_scheme(dark);
+    }
+
+    // ---------------------------------------------------------------- Settings, Preferences, Archive & Knowledge
+
+    #[allow(dead_code)]
+    pub(crate) fn open_settings(self, section: SettingsSection) {
+        self.mutate(|app| app.open_settings(section));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn close_settings(self) {
+        self.mutate(DesktopAppState::close_settings);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn toggle_settings(self) {
+        self.mutate(DesktopAppState::toggle_settings);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_settings_section(self, section: SettingsSection) {
+        self.mutate(|app| app.set_settings_section(section));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_settings_search(self, query: String) {
+        self.mutate(|app| app.set_settings_search(query));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_theme_mode(self, mode: ThemeMode) {
+        let dark_opt = self.mutate(|app| {
+            app.set_theme_mode(mode);
+            match mode {
+                ThemeMode::Dark => Some(true),
+                ThemeMode::Light => Some(false),
+                ThemeMode::System => None,
+            }
+        });
+        if let Some(dark) = dark_opt {
+            crate::ui::apply_color_scheme(dark);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_font_scale(self, scale: FontScale) {
+        self.mutate(|app| app.set_font_scale(scale));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_send_shortcut(self, shortcut: SendShortcut) {
+        self.mutate(|app| app.set_send_shortcut(shortcut));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_notification_mode(self, mode: NotificationMode) {
+        self.mutate(|app| app.set_notification_mode(mode));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_restore_last_route(self, enabled: bool) {
+        self.mutate(|app| app.set_restore_last_route(enabled));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_auto_open_inspector(self, enabled: bool) {
+        self.mutate(|app| app.set_auto_open_inspector(enabled));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_show_code_files_default(self, enabled: bool) {
+        self.mutate(|app| app.set_show_code_files_default(enabled));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_default_agent_preference(self, value: Option<String>) {
+        self.mutate(|app| app.set_default_agent_preference(value));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_default_thinking_preference(self, value: Option<String>) {
+        self.mutate(|app| app.set_default_thinking_preference(value));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_timeline_utc_offset_preference(self, offset_minutes: Option<i32>) {
+        self.mutate(|app| app.set_timeline_utc_offset_preference(offset_minutes));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn restore_default_preferences(self) {
+        self.mutate(DesktopAppState::restore_default_preferences);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn refresh_sources_status(self) {
+        self.mutate(DesktopAppState::refresh_sources_status);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn sync_sources_now(self, only: Option<String>) {
+        self.mutate(|app| {
+            let _ = app.sync_sources_now(only);
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn refresh_hub_diagnostics(self) {
+        self.mutate(DesktopAppState::refresh_hub_diagnostics);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn refresh_archived_items(self) {
+        self.mutate(DesktopAppState::refresh_archived_items);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn archive_project(self, project: ProjectId, archived: bool) {
+        self.mutate(|app| {
+            let _ = app.archive_project(project, archived);
+        });
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn open_knowledge(self) {
+        self.mutate(DesktopAppState::open_knowledge);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_knowledge_query(self, query: String) {
+        self.mutate(|app| app.set_knowledge_query(query));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_kb_domain_filter(self, domain: Option<String>) {
+        self.mutate(|app| app.set_kb_domain_filter(domain));
     }
 
     // ---------------------------------------------------------------- High-concurrency sidebar & Today board

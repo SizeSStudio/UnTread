@@ -721,11 +721,12 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         String,
         Option<String>,
         Option<String>,
+        Option<i64>,
     );
     let row: Option<ProjectRow> = c
         .prepare_cached(
             "SELECT id, name, node_id, root_path, config_path, config_hash, config_json, config_error,
-                    default_role, group_name, summary
+                    default_role, group_name, summary, archived_at
              FROM projects WHERE id = ?1",
         )?
         .query_row([id], |r| {
@@ -741,10 +742,24 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
                 r.get(8)?,
                 r.get(9)?,
                 r.get(10)?,
+                r.get(11)?,
             ))
         })
         .optional()?;
-    let Some((id, name, node, root, cpath, chash, cjson, cerr, role, group_name, summary)) = row
+    let Some((
+        id,
+        name,
+        node,
+        root,
+        cpath,
+        chash,
+        cjson,
+        cerr,
+        role,
+        group_name,
+        summary,
+        archived_at,
+    )) = row
     else {
         return Ok(None);
     };
@@ -841,6 +856,7 @@ pub fn project(c: &Connection, id: &str) -> rusqlite::Result<Option<ProjectView>
         outbox_pending: outbox_pending.max(0) as u32,
         summary,
         activity_7d,
+        archived: archived_at.is_some(),
     }))
 }
 
@@ -1160,12 +1176,13 @@ pub fn merge_kb_events(
         if !seen.insert((ev.occurred_at, title_key(&title))) {
             continue;
         }
+        // Historical KB `risk` / `blocker` entries are archival context, not live open blockers in
+        // `ut.db`; keep them as `Note` so old KB entries cannot pin a project in "需关注" forever.
         let category = match ev.kind.to_ascii_lowercase().as_str() {
             "decision" | "commitment" => ProjectEventCategory::Decision,
             "progress" => ProjectEventCategory::Progress,
-            "risk" | "blocker" => ProjectEventCategory::Blocker,
+            "risk" | "blocker" | "note" => ProjectEventCategory::Note,
             "milestone" | "release" => ProjectEventCategory::Milestone,
-            "note" => ProjectEventCategory::Note,
             _ => ProjectEventCategory::External,
         };
         let source = match ev.kind.to_ascii_lowercase().as_str() {
@@ -1239,7 +1256,8 @@ pub fn project_events(
         "SELECT id, project_id, category, title, summary, source, occurred_at, thread_id, outbox_id,
                 quote, source_path, source_url
          FROM project_events
-         WHERE ((?1 IS NULL AND project_id IS NULL AND dismissed_at IS NULL) OR project_id = ?1)
+         WHERE dismissed_at IS NULL
+           AND ((?1 IS NULL AND project_id IS NULL) OR project_id = ?1)
            AND lower(source) <> 'sdlc_item'
          ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT ?2",
     )?;
@@ -1282,7 +1300,7 @@ pub fn project_events(
     // deduplicated against both `WaitingKind::MailDeadline` (for `project = None`) and their
     // canonical `project_events` row (`pe_src_*`) so one email never renders twice.
     let mut stmt = c.prepare_cached(
-        "SELECT id, project_id, kind, summary, source, msg_ids_json, created_at, level, meta_json
+        "SELECT id, project_id, kind, summary, source, msg_ids_json, created_at, level, meta_json, state
          FROM events
          WHERE (?1 IS NULL AND project_id IS NULL AND state IN ('open', 'seen')) OR project_id = ?1
          ORDER BY created_at DESC LIMIT ?2",
@@ -1297,6 +1315,7 @@ pub fn project_events(
         let created_at: i64 = r.get(6)?;
         let level: String = r.get(7)?;
         let meta_raw: Option<String> = r.get(8)?;
+        let state: String = r.get(9)?;
         Ok((
             id,
             project_id,
@@ -1307,10 +1326,21 @@ pub fn project_events(
             created_at,
             level,
             meta_raw,
+            state,
         ))
     })? {
-        let (id, project_id, kind, raw_summary, raw_source, msg_ids_json, created_at, level, meta_raw) =
-            row?;
+        let (
+            id,
+            project_id,
+            kind,
+            raw_summary,
+            raw_source,
+            msg_ids_json,
+            created_at,
+            level,
+            meta_raw,
+            state,
+        ) = row?;
         if raw_source == "email" {
             if project.is_none() && matches!(level.as_str(), "reply" | "decide") {
                 continue;
@@ -1332,10 +1362,14 @@ pub fn project_events(
                 }
             }
         }
+        // Resolved or dropped risk events are historical records, not active blockers.
+        let is_open_event = matches!(state.as_str(), "open" | "seen");
         let category = match kind.as_str() {
             "decision" => ProjectEventCategory::Decision,
             "progress" => ProjectEventCategory::Progress,
-            "risk" => ProjectEventCategory::Blocker,
+            "risk" if is_open_event => ProjectEventCategory::Blocker,
+            "risk" if state == "done" => ProjectEventCategory::Progress,
+            "risk" => ProjectEventCategory::Note,
             "commitment" => ProjectEventCategory::Decision,
             _ => ProjectEventCategory::External,
         };
@@ -1704,8 +1738,17 @@ fn source_view(s: &SourceSpec) -> SourceView {
 }
 
 pub fn projects(c: &Connection) -> rusqlite::Result<Vec<ProjectView>> {
+    projects_by_archived(c, false)
+}
+
+pub fn projects_by_archived(c: &Connection, archived: bool) -> rusqlite::Result<Vec<ProjectView>> {
+    let sql = if archived {
+        "SELECT id FROM projects WHERE archived_at IS NOT NULL ORDER BY archived_at DESC, name"
+    } else {
+        "SELECT id FROM projects WHERE archived_at IS NULL ORDER BY name"
+    };
     let ids: Vec<String> = c
-        .prepare_cached("SELECT id FROM projects WHERE archived_at IS NULL ORDER BY name")?
+        .prepare_cached(sql)?
         .query_map([], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     let mut out = Vec::with_capacity(ids.len());

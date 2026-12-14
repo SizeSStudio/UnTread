@@ -317,6 +317,50 @@ impl DesktopAppState {
                     (Some(PendingWriteAction::ResumeRun), _) => {
                         self.push_toast("已继续当前线程", ToastTone::Positive);
                     }
+                    (
+                        Some(PendingWriteAction::ArchiveProject {
+                            project_id,
+                            archived,
+                        }),
+                        _,
+                    ) => {
+                        if archived {
+                            self.session.store.projects.remove(&project_id);
+                            if self.active_project_id().as_ref() == Some(&project_id) {
+                                self.open_today();
+                            }
+                            self.push_toast("已归档项目（可在设置「已归档」中恢复）", ToastTone::Positive);
+                        } else {
+                            self.archived_projects.retain(|p| p.id != project_id);
+                            self.push_toast("已恢复项目到侧栏", ToastTone::Positive);
+                        }
+                        if matches!(self.route, DesktopRoute::Settings(SettingsSection::Archived)) {
+                            self.refresh_archived_items();
+                        }
+                    }
+                    (Some(PendingWriteAction::SyncSources), WriteResult::SourcesSynced(reply)) => {
+                        self.sources_syncing = false;
+                        let failing = reply
+                            .sources
+                            .iter()
+                            .filter(|s| s.enabled && s.last_run_at.is_some() && !s.ok)
+                            .count();
+                        let written_now: u64 = reply.sources.iter().map(|s| s.added + s.updated).sum();
+                        self.apply_sources_status_reply(reply);
+                        if failing > 0 {
+                            self.push_toast(
+                                format!("外部数据源同步完成，其中 {failing} 项存在异常"),
+                                ToastTone::Pending,
+                            );
+                        } else if written_now > 0 {
+                            self.push_toast(
+                                format!("外部数据源同步完成，新增/更新 {written_now} 条记录"),
+                                ToastTone::Positive,
+                            );
+                        } else {
+                            self.push_toast("外部数据源已是最新", ToastTone::Positive);
+                        }
+                    }
                     (Some(PendingWriteAction::ArchiveThread { lane, archived }), _) => {
                         if archived {
                             self.open_threads.retain(|id| id != &lane);
@@ -782,6 +826,24 @@ impl DesktopAppState {
                         ToastTone::Danger,
                     );
                 }
+                Some(PendingWriteAction::ArchiveProject { archived, .. }) => {
+                    self.push_toast(
+                        format!(
+                            "{}失败：{}",
+                            if archived { "归档项目" } else { "恢复项目" },
+                            error.message
+                        ),
+                        ToastTone::Danger,
+                    );
+                }
+                Some(PendingWriteAction::SyncSources) => {
+                    self.sources_syncing = false;
+                    self.sources_error = Some(error.message.clone());
+                    self.push_toast(
+                        format!("数据源同步失败：{}", error.message),
+                        ToastTone::Danger,
+                    );
+                }
                 Some(PendingWriteAction::ArchiveThread { archived, .. }) => {
                     self.push_toast(
                         format!(
@@ -807,6 +869,8 @@ impl DesktopAppState {
             WriteOutcome::OutcomeUnknown { message, .. } => {
                 if let Some(PendingWriteAction::AiReviseOutbox { outbox_id, .. }) = action {
                     self.outbox_ai_pending.remove(&outbox_id);
+                } else if matches!(action, Some(PendingWriteAction::SyncSources)) {
+                    self.sources_syncing = false;
                 } else if matches!(action, Some(PendingWriteAction::RefreshBriefing)) {
                     self.briefing_refreshing = false;
                 } else if matches!(action, Some(PendingWriteAction::CompactThread)) {

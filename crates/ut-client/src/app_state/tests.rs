@@ -2417,6 +2417,7 @@
                     outbox_pending: 0,
                     summary: None,
                     activity_7d: Vec::new(),
+                    archived: false,
                 },
             );
             if i == 0 {

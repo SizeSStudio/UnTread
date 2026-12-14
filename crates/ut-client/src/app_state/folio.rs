@@ -374,6 +374,15 @@ impl DesktopAppState {
                     self.kb_search_error = None;
                 }
             }
+            (Query::ProjectList { archived: true }, QueryResult::ProjectList(page)) => {
+                self.apply_archived_projects_reply(page.projects);
+            }
+            (Query::SourcesStatus, QueryResult::SourcesStatus(reply)) => {
+                self.apply_sources_status_reply(reply);
+            }
+            (Query::HubDiagnostics, QueryResult::HubDiagnostics(diag)) => {
+                self.apply_hub_diagnostics_reply(diag);
+            }
             _ => {}
         }
     }
@@ -402,6 +411,16 @@ impl DesktopAppState {
             Query::SkillsList { project } => {
                 let project = project.clone();
                 self.apply_skills_error(project, &message);
+            }
+            Query::SourcesStatus => {
+                self.sources_loading = false;
+                self.sources_error = Some(message);
+            }
+            Query::HubDiagnostics => {
+                self.diagnostics_loading = false;
+            }
+            Query::ProjectList { archived: true } => {
+                self.archived_loading = false;
             }
             _ => {}
         }

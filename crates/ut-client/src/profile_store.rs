@@ -61,6 +61,11 @@ impl PairedProfileStore {
         self.dir.join("cache")
     }
 
+    /// Device-local non-secret preferences store next to `paired-hub.json`.
+    pub fn preferences_store(&self) -> crate::preferences::PreferencesStore {
+        crate::preferences::PreferencesStore::new(self.dir.clone())
+    }
+
     /// The saved profile; `None` if there is none or it doesn't parse (treated as unpaired).
     pub fn load(&self) -> Option<HubProfile> {
         let raw = std::fs::read(self.dir.join(FILE)).ok()?;

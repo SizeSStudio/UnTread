@@ -2587,6 +2587,46 @@
             "name"
           ],
           "type": "object"
+        },
+        {
+          "description": "归档或恢复归档项目（`archived = true` 隐藏于侧栏，可在设置「已归档」恢复）。",
+          "properties": {
+            "archived": {
+              "type": "boolean"
+            },
+            "cmd": {
+              "const": "project_archive",
+              "type": "string"
+            },
+            "project": {
+              "$ref": "#/$defs/ProjectId"
+            }
+          },
+          "required": [
+            "cmd",
+            "project",
+            "archived"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "立即触发一次外部数据源同步（`only` 可选：`mail` | `git` | `plugins`）。",
+          "properties": {
+            "cmd": {
+              "const": "sources_sync",
+              "type": "string"
+            },
+            "only": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "cmd"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -3635,6 +3675,108 @@
       ],
       "type": "object"
     },
+    "ExternalSourceStatusView": {
+      "description": "单个外部数据源（邮件、Git、插件）的最近同步健康状态（不含密钥与原始邮箱）。",
+      "properties": {
+        "added": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "enabled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "fetched": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "id": {
+          "description": "稳定标识（`mail:<id>`、`git`、`plugin:<id>`）。",
+          "type": "string"
+        },
+        "interval_secs": {
+          "description": "配置的同步间隔（秒）。",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "数据源类型（`mail`、`git`、`plugin`）。",
+          "type": "string"
+        },
+        "label": {
+          "description": "展示名（人可读，不含密钥或内部 ID）。",
+          "type": "string"
+        },
+        "last_ok_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "last_run_at": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "ok": {
+          "default": false,
+          "type": "boolean"
+        },
+        "project_events": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "skipped": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "total_written": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "unchanged": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "updated": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "id",
+        "kind",
+        "label"
+      ],
+      "type": "object"
+    },
     "ExternalVersion": {
       "description": "外部 CLI 的锁定版本与实测状态。",
       "properties": {
@@ -3859,6 +4001,82 @@
       },
       "required": [
         "ts"
+      ],
+      "type": "object"
+    },
+    "HubDiagnosticsView": {
+      "description": "`Query::HubDiagnostics`：供设置页「诊断与关于」展示的非敏感运行摘要。",
+      "properties": {
+        "active_tz": {
+          "default": "",
+          "type": "string"
+        },
+        "db_size_bytes": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "feishu_state": {
+          "default": "",
+          "type": "string"
+        },
+        "home_display": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "hub_version": {
+          "type": "string"
+        },
+        "kb_engine": {
+          "default": "",
+          "type": "string"
+        },
+        "kb_size_bytes": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "protocol_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "relay_state": {
+          "default": "",
+          "type": "string"
+        },
+        "schema_version": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sources_enabled": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "sources_failing": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "uptime_secs": {
+          "default": 0,
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "hub_version",
+        "protocol_version",
+        "schema_version"
       ],
       "type": "object"
     },
@@ -6616,6 +6834,10 @@
           },
           "type": "array"
         },
+        "archived": {
+          "description": "Whether this project has been archived (hidden from the active sidebar; restorable in Settings).",
+          "type": "boolean"
+        },
         "automations": {
           "items": {
             "$ref": "#/$defs/ProjectAutomationView"
@@ -6677,6 +6899,21 @@
         "config",
         "patrol",
         "default_role"
+      ],
+      "type": "object"
+    },
+    "ProjectsPage": {
+      "description": "项目列表查询页（含归档视图）。",
+      "properties": {
+        "projects": {
+          "items": {
+            "$ref": "#/$defs/ProjectView"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "projects"
       ],
       "type": "object"
     },
@@ -7215,6 +7452,49 @@
             "q"
           ],
           "type": "object"
+        },
+        {
+          "description": "项目列表（`archived = true` 时返回已归档项目，供设置页「已归档」恢复）。",
+          "properties": {
+            "archived": {
+              "default": false,
+              "type": "boolean"
+            },
+            "q": {
+              "const": "project_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "外部数据源（邮件、Git、插件）的配置与最近同步状态。",
+          "properties": {
+            "q": {
+              "const": "sources_status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "非敏感主端诊断摘要（版本、运行时长、库体积、时区、数据源概览）。",
+          "properties": {
+            "q": {
+              "const": "hub_diagnostics",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -7498,6 +7778,45 @@
           "properties": {
             "q": {
               "const": "skills_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/ProjectsPage",
+          "properties": {
+            "q": {
+              "const": "project_list",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SourcesStatusReply",
+          "properties": {
+            "q": {
+              "const": "sources_status",
+              "type": "string"
+            }
+          },
+          "required": [
+            "q"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/HubDiagnosticsView",
+          "properties": {
+            "q": {
+              "const": "hub_diagnostics",
               "type": "string"
             }
           },
@@ -8574,6 +8893,29 @@
         "kind",
         "display"
       ],
+      "type": "object"
+    },
+    "SourcesStatusReply": {
+      "description": "`Query::SourcesStatus` 与 `Command::SourcesSync` 的返回体。",
+      "properties": {
+        "config_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "configured": {
+          "default": false,
+          "type": "boolean"
+        },
+        "sources": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ExternalSourceStatusView"
+          },
+          "type": "array"
+        }
+      },
       "type": "object"
     },
     "StaleReport": {
@@ -9813,6 +10155,20 @@
             "kind",
             "blob",
             "complete"
+          ],
+          "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SourcesStatusReply",
+          "description": "`Command::SourcesSync` 完成后的最新数据源状态快照。",
+          "properties": {
+            "kind": {
+              "const": "sources_synced",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
           ],
           "type": "object"
         }

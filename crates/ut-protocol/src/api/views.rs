@@ -799,6 +799,9 @@ pub struct ProjectView {
     /// Event activity counts for the seven most recent days, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub activity_7d: Vec<u16>,
+    /// Whether this project has been archived (hidden from the active sidebar; restorable in Settings).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1198,4 +1201,87 @@ pub struct ReviewsPage {
     pub reviews: Vec<ReviewView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<String>,
+}
+
+/// 项目列表查询页（含归档视图）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectsPage {
+    pub projects: Vec<ProjectView>,
+}
+
+/// 单个外部数据源（邮件、Git、插件）的最近同步健康状态（不含密钥与原始邮箱）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalSourceStatusView {
+    /// 稳定标识（`mail:<id>`、`git`、`plugin:<id>`）。
+    pub id: String,
+    /// 数据源类型（`mail`、`git`、`plugin`）。
+    pub kind: String,
+    /// 展示名（人可读，不含密钥或内部 ID）。
+    pub label: String,
+    /// 配置的同步间隔（秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_secs: Option<u64>,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at: Option<TsMs>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok_at: Option<TsMs>,
+    #[serde(default)]
+    pub fetched: u64,
+    #[serde(default)]
+    pub added: u64,
+    #[serde(default)]
+    pub updated: u64,
+    #[serde(default)]
+    pub unchanged: u64,
+    #[serde(default)]
+    pub skipped: u64,
+    #[serde(default)]
+    pub project_events: u64,
+    #[serde(default)]
+    pub total_written: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// `Query::SourcesStatus` 与 `Command::SourcesSync` 的返回体。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SourcesStatusReply {
+    #[serde(default)]
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_error: Option<String>,
+    #[serde(default)]
+    pub sources: Vec<ExternalSourceStatusView>,
+}
+
+/// `Query::HubDiagnostics`：供设置页「诊断与关于」展示的非敏感运行摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HubDiagnosticsView {
+    pub hub_version: String,
+    pub protocol_version: u32,
+    pub schema_version: u32,
+    #[serde(default)]
+    pub uptime_secs: u64,
+    #[serde(default)]
+    pub active_tz: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_display: Option<String>,
+    #[serde(default)]
+    pub db_size_bytes: u64,
+    #[serde(default)]
+    pub kb_size_bytes: u64,
+    #[serde(default)]
+    pub kb_engine: String,
+    #[serde(default)]
+    pub sources_enabled: u32,
+    #[serde(default)]
+    pub sources_failing: u32,
+    #[serde(default)]
+    pub relay_state: String,
+    #[serde(default)]
+    pub feishu_state: String,
 }

@@ -1120,12 +1120,12 @@ pub(crate) fn mobile_shell_with_store(store: AppStore) -> impl IntoElement {
                     active_tab.set(MobileTab::MainChat);
                 }
             }
-            DesktopRoute::Pairing | DesktopRoute::Seat => {
+            DesktopRoute::Pairing | DesktopRoute::Seat | DesktopRoute::Settings(_) => {
                 if active_tab.get_untracked() != MobileTab::Connect {
                     active_tab.set(MobileTab::Connect);
                 }
             }
-            DesktopRoute::Today | DesktopRoute::Waiting => {}
+            DesktopRoute::Today | DesktopRoute::Waiting | DesktopRoute::Knowledge => {}
         }
     });
 

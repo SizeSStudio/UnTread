@@ -17,10 +17,10 @@ use ut_protocol::api::types::{
 };
 use ut_protocol::api::views::{
     ApprovalKind, ApprovalStatus, ApprovalView, BriefingView, ChannelKind, ComponentState,
-    EntityView, Identity, KbHitView, KbOverviewView, KbSearchReply, OutboxStatus, OutboxView,
-    PatrolStatus, ProjectEventCategory, ProjectEventView, ProjectStatusSnapshot, ProjectView,
-    ReviewStatus, ReviewVerdict,
-    SeatPhase, SeatView, SeatWait, SkillEntry, SourceRead, SourceView, ThreadKind, ThreadStatus,
+    EntityView, HubDiagnosticsView, Identity, KbHitView, KbOverviewView, KbSearchReply,
+    OutboxStatus, OutboxView, PatrolStatus, ProjectEventCategory, ProjectEventView,
+    ProjectStatusSnapshot, ProjectView, ReviewStatus, ReviewVerdict, SeatPhase, SeatView,
+    SeatWait, SkillEntry, SourceRead, SourceView, SourcesStatusReply, ThreadKind, ThreadStatus,
     ThreadView, WaitingKind, WaitingView,
 };
 use ut_protocol::api::{Command, Decision, ErrorCode, HubFrame, WriteResult};
@@ -126,6 +126,10 @@ pub enum DesktopRoute {
     Seat,
     /// Pairing, identity keystore, connected devices, and G5 connection status.
     Pairing,
+    /// Dedicated T3 Code-style Settings workspace.
+    Settings(SettingsSection),
+    /// S3 read-only Knowledge Base Explorer (`ut-kb`).
+    Knowledge,
 }
 
 /// Width preset for the on-demand right-hand `活页` (Inspector) pane: its share of the stage
@@ -711,6 +715,11 @@ enum PendingWriteAction {
     },
     ShowInviteLink,
     RemoveDevice,
+    ArchiveProject {
+        project_id: ProjectId,
+        archived: bool,
+    },
+    SyncSources,
 }
 
 /// Tracks an acknowledged `OutboxEdit` whose `Durable` event has not arrived yet (N4 split batch).
@@ -929,6 +938,30 @@ pub struct DesktopAppState {
     pub assist: ComposerAssistState,
     /// Background OS-keychain lookup on live startup so a Keychain prompt never freezes Frame 1.
     pending_key_load: Option<PendingKeyLoad>,
+    /// Device-local non-secret preferences (`preferences.json`).
+    pub preferences: crate::preferences::UserPreferences,
+    preferences_store: Option<crate::preferences::PreferencesStore>,
+    /// Active category in `DesktopRoute::Settings`.
+    pub settings_section: SettingsSection,
+    /// Live search query inside the Settings sidebar.
+    pub settings_search: String,
+    /// Route to return to when closing Settings (`Esc` / `⌘,`).
+    pub route_before_settings: Option<DesktopRoute>,
+    /// Latest `Query::SourcesStatus` / `Command::SourcesSync` snapshot.
+    pub sources_status: Option<SourcesStatusReply>,
+    pub sources_loading: bool,
+    pub sources_syncing: bool,
+    pub sources_error: Option<String>,
+    /// Latest `Query::HubDiagnostics` snapshot.
+    pub hub_diagnostics: Option<HubDiagnosticsView>,
+    pub diagnostics_loading: bool,
+    /// Archived projects loaded for Settings -> 已归档.
+    pub archived_projects: Vec<ProjectView>,
+    pub archived_loading: bool,
+    /// Active domain filter in the S3 Knowledge Base Explorer (`None` = all domains).
+    pub kb_domain_filter: Option<String>,
+    /// Set once the user navigates explicitly after startup so late Bootstrap does not jump them.
+    pub(crate) user_navigated_since_startup: bool,
 }
 
 struct PendingKeyLoad {
@@ -994,7 +1027,12 @@ pub use model_catalog::{
     thinking_label, thinking_levels_for,
 };
 mod outbox;
+pub use outbox::outbox_mentions_attachment;
 mod persistence;
+mod settings;
+pub use settings::{
+    DESKTOP_SHORTCUTS, KB_DOMAIN_FILTERS, SettingsGroup, SettingsSection, ShortcutItem,
+};
 mod waiting;
 mod workbench;
 

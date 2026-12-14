@@ -116,6 +116,9 @@ impl CommandHooks for ProjectHooks {
                 automation_id,
                 enabled,
             } => project_automation_toggle_in_tx(tx, project, automation_id, *enabled),
+            Command::ProjectArchive { project, archived } => {
+                project_archive_in_tx(tx, project, *archived)
+            }
             _ => return None,
         };
         Some(r)
@@ -172,6 +175,41 @@ fn normalize_group(group: Option<&str>) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(MAX_GROUP_CHARS).collect())
+}
+
+fn project_archive_in_tx(
+    tx: &WriteTx<'_>,
+    project: &ProjectId,
+    archived: bool,
+) -> Result<WriteResult, Box<ApiError>> {
+    let exists: Option<Option<i64>> = tx
+        .prepare_cached("SELECT archived_at FROM projects WHERE id = ?1")
+        .map_err(internal_err)?
+        .query_row([&project.0], |r| r.get(0))
+        .optional()
+        .map_err(internal_err)?;
+    let Some(prev_archived) = exists else {
+        return Err(not_found("no such project"));
+    };
+    let now = tx.now();
+    if archived {
+        let ts = prev_archived.unwrap_or(now);
+        tx.prepare_cached("UPDATE projects SET archived_at = ?2, updated_at = ?3 WHERE id = ?1")
+            .map_err(internal_err)?
+            .execute(params![project.0, ts, now])
+            .map_err(internal_err)?;
+        // Active sidebar lists exclude archived projects; emit Delete so live clients remove it cleanly.
+        tx.emit(EntityKind::Project, &project.0, ChangeOp::Delete)
+            .map_err(internal_err)?;
+    } else {
+        tx.prepare_cached("UPDATE projects SET archived_at = NULL, updated_at = ?2 WHERE id = ?1")
+            .map_err(internal_err)?
+            .execute(params![project.0, now])
+            .map_err(internal_err)?;
+        tx.emit(EntityKind::Project, &project.0, ChangeOp::Upsert)
+            .map_err(internal_err)?;
+    }
+    Ok(WriteResult::Done)
 }
 
 fn project_definition_set_in_tx(

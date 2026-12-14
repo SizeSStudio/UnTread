@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::tungstenite::Message;
 use ut_protocol::api::stream::Change;
 use ut_protocol::api::types::*;
-use ut_protocol::api::views::{EntityView, ThreadStatus};
+use ut_protocol::api::views::{EntityView, ProjectEventCategory, ThreadStatus};
 use ut_protocol::api::*;
 use ut_protocol::frame::{ChannelId, Envelope, EnvelopeKind, SecureChannel};
 use ut_protocol::noise::NoiseHandshake;
@@ -2366,4 +2366,214 @@ async fn thread_archive_unarchive_guards_and_send_auto_unarchive() {
         panic!()
     };
     assert_ne!(reopened.status, ThreadStatus::Archived);
+}
+
+#[tokio::test]
+async fn project_archive_roundtrip_and_resolved_risks_never_stick_as_blocker() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path().join("ut.db"), StoreOptions::default()).unwrap();
+    let lanes = Lanes::new(store.clone());
+    lanes.ensure(LaneSpec::main()).await.unwrap();
+    let mut opts = ApiOptions::new(dir.path().join("blobs"));
+    opts.invite_url = Some("ws://127.0.0.1:7840/v1/api".into());
+    opts.home_dir = Some(dir.path().to_path_buf());
+    opts.active_tz = Some("Asia/Shanghai".into());
+    let api = Api::builder(
+        store.clone(),
+        lanes.clone(),
+        RolesHandle::fixed(RoleTable::defaults()),
+        HubKeys::generate().unwrap(),
+        opts,
+    )
+    .hooks(Arc::new(crate::config::hooks::ProjectHooks::new(lanes)))
+    .build();
+    let (addr, _srv) = loopback::serve(api.clone(), "127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
+    let h = Hub {
+        _dir: dir,
+        api,
+        addr,
+    };
+    let (mut c, _, _) = ready(&h).await;
+
+    let proj_dir = h._dir.path().join("harbor");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let WriteResult::ProjectAdded { project } = written(
+        c.write(
+            "add-proj",
+            Command::ProjectAdd {
+                path: proj_dir.display().to_string(),
+                node: None,
+                name: Some("Harbor Ops".into()),
+                group: Some("Work".into()),
+                summary: None,
+            },
+        )
+        .await,
+    )
+    .result
+    else {
+        panic!("expected ProjectAdded");
+    };
+
+    // Seed: (1) a dismissed blocker in project_events, (2) a resolved risk in events,
+    // (3) an open risk in events.
+    let pid = project.0.clone();
+    store
+        .write(move |tx| {
+            let now = tx.now();
+            tx.execute(
+                "INSERT INTO project_events(id, project_id, category, title, summary, source, occurred_at, created_at, dismissed_at)
+                 VALUES ('pe_dismissed', ?1, 'blocker', '已忽略卡点', '不应再出现', 'owner', ?2, ?2, ?2)",
+                rusqlite::params![pid, now],
+            )?;
+            tx.execute(
+                "INSERT INTO events(kind, level, state, domain, project_id, summary, source, ref, msg_ids_json, created_at)
+                 VALUES ('risk', 'decide', 'done', 'work', ?1, '已解决风险', 'email', 'mail:resolved', '[]', ?2)",
+                rusqlite::params![pid, now - 1_000],
+            )?;
+            tx.execute(
+                "INSERT INTO events(kind, level, state, domain, project_id, summary, source, ref, msg_ids_json, created_at)
+                 VALUES ('risk', 'decide', 'open', 'work', ?1, '仍在跟进风险', 'email', 'mail:open', '[]', ?2)",
+                rusqlite::params![pid, now],
+            )?;
+            Ok::<_, StoreError>(())
+        })
+        .await
+        .unwrap();
+
+    let Reply::Ok {
+        result: QueryResult::ProjectEvents(ev_reply),
+    } = c
+        .query(Query::ProjectEvents {
+            project: Some(project.clone()),
+            limit: Some(20),
+        })
+        .await
+    else {
+        panic!("expected ProjectEvents");
+    };
+    assert!(
+        !ev_reply.events.iter().any(|e| e.id == "pe_dismissed"),
+        "dismissed project_events must stay hidden"
+    );
+    let done_ev = ev_reply
+        .events
+        .iter()
+        .find(|e| e.summary.contains("已解决风险"))
+        .expect("resolved event should still be listed as history");
+    assert_eq!(done_ev.category, ProjectEventCategory::Progress);
+    let open_ev = ev_reply
+        .events
+        .iter()
+        .find(|e| e.summary.contains("仍在跟进风险"))
+        .expect("open risk should remain visible");
+    assert_eq!(open_ev.category, ProjectEventCategory::Blocker);
+
+    // Historical KB risk events map to Note, never Blocker.
+    let mut kb_merged = Vec::new();
+    super::views::merge_kb_events(
+        &mut kb_merged,
+        &project.0,
+        vec![crate::kb::timeline::KbEvent {
+            key: "old_risk_1".into(),
+            kind: "risk".into(),
+            title: "历史风险".into(),
+            summary: "去年的风险记录".into(),
+            quote: None,
+            occurred_at: 1_700_000_000_000,
+            source_path: None,
+            source_url: None,
+        }],
+        10,
+    );
+    assert_eq!(kb_merged.len(), 1);
+    assert_eq!(kb_merged[0].category, ProjectEventCategory::Note);
+
+    // Archive project -> disappears from Bootstrap active list, appears in archived ProjectList.
+    written(
+        c.write(
+            "arch-proj",
+            Command::ProjectArchive {
+                project: project.clone(),
+                archived: true,
+            },
+        )
+        .await,
+    );
+    let Reply::Ok {
+        result: QueryResult::Bootstrap(boot),
+    } = c.query(Query::Bootstrap).await
+    else {
+        panic!("expected Bootstrap");
+    };
+    assert!(!boot.projects.iter().any(|p| p.id == project));
+
+    let Reply::Ok {
+        result: QueryResult::ProjectList(archived_page),
+    } = c.query(Query::ProjectList { archived: true }).await
+    else {
+        panic!("expected ProjectList");
+    };
+    assert!(
+        archived_page
+            .projects
+            .iter()
+            .any(|p| p.id == project && p.archived)
+    );
+
+    // Unarchive restores it to Bootstrap active list.
+    written(
+        c.write(
+            "unarch-proj",
+            Command::ProjectArchive {
+                project: project.clone(),
+                archived: false,
+            },
+        )
+        .await,
+    );
+    let Reply::Ok {
+        result: QueryResult::Bootstrap(boot2),
+    } = c.query(Query::Bootstrap).await
+    else {
+        panic!("expected Bootstrap");
+    };
+    assert!(
+        boot2
+            .projects
+            .iter()
+            .any(|p| p.id == project && !p.archived)
+    );
+
+    // SourcesStatus, SourcesSync, HubDiagnostics all answer cleanly without secrets.
+    let Reply::Ok {
+        result: QueryResult::SourcesStatus(src_status),
+    } = c.query(Query::SourcesStatus).await
+    else {
+        panic!("expected SourcesStatus");
+    };
+    assert!(!src_status.configured);
+    assert!(src_status.sources.is_empty());
+
+    let WriteResult::SourcesSynced(synced) = written(
+        c.write("sync-sources", Command::SourcesSync { only: None })
+            .await,
+    )
+    .result
+    else {
+        panic!("expected SourcesSynced");
+    };
+    assert!(!synced.configured);
+
+    let Reply::Ok {
+        result: QueryResult::HubDiagnostics(diag),
+    } = c.query(Query::HubDiagnostics).await
+    else {
+        panic!("expected HubDiagnostics");
+    };
+    assert_eq!(diag.schema_version, crate::store::SCHEMA_VERSION);
+    assert_eq!(diag.active_tz, "Asia/Shanghai");
+    assert!(diag.db_size_bytes > 0);
 }

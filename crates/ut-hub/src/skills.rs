@@ -10,9 +10,93 @@
 use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::Value;
 use ut_protocol::api::views::{McpServerSummary, SkillEntry, SkillsListReply};
+
+/// macOS TCC-protected directories under `$HOME` whose symlinks must not be followed by a
+/// background `launchd` service unless explicitly opted in (`UT_ALLOW_TCC_SKILLS=1`), because
+/// `stat()`/`open()` on them can trigger repeated macOS permission prompts or hang in `__open()`.
+const MACOS_TCC_DIRS: &[&str] = &[
+    "Documents",
+    "Desktop",
+    "Downloads",
+    "Pictures",
+    "Movies",
+    "Music",
+    "Library/Mobile Documents",
+];
+
+fn allow_tcc_skills() -> bool {
+    std::env::var("UT_ALLOW_TCC_SKILLS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+/// Checks whether a symlink target resolves inside a macOS TCC-protected user folder without
+/// touching the filesystem target (no `stat`/`open`/`canonicalize` syscall).
+pub(crate) fn is_tcc_protected_target(target: &Path, home: Option<&Path>) -> bool {
+    let Some(home) = home else {
+        return false;
+    };
+    let Ok(rel) = target.strip_prefix(home) else {
+        return false;
+    };
+    MACOS_TCC_DIRS.iter().any(|dir| rel.starts_with(dir))
+}
+
+fn resolve_symlink_lexically(link_path: &Path, raw_target: PathBuf) -> PathBuf {
+    let base = if raw_target.is_absolute() {
+        raw_target
+    } else {
+        link_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(raw_target)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in base.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
+fn should_skip_tcc_symlink(entry_path: &Path, home: Option<&Path>) -> bool {
+    if !cfg!(target_os = "macos") || allow_tcc_skills() {
+        return false;
+    }
+    let Ok(meta) = std::fs::symlink_metadata(entry_path) else {
+        return false;
+    };
+    if !meta.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(raw_target) = std::fs::read_link(entry_path) else {
+        return false;
+    };
+    let resolved = resolve_symlink_lexically(entry_path, raw_target);
+    if is_tcc_protected_target(&resolved, home) {
+        static WARNED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+        let set = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+        if let Ok(mut guard) = set.lock()
+            && guard.insert(entry_path.to_path_buf())
+        {
+            tracing::warn!(
+                symlink = %entry_path.display(),
+                "skipping skill symlink pointing into a macOS TCC-protected folder (set UT_ALLOW_TCC_SKILLS=1 to opt in)"
+            );
+        }
+        return true;
+    }
+    false
+}
 
 /// At most this many skills are listed.
 pub const MAX_SKILLS: usize = 256;
@@ -57,7 +141,9 @@ pub fn discover(home: Option<&Path>, project: Option<&Path>) -> SkillsListReply 
         let mut dirs: Vec<PathBuf> = rd
             .filter_map(Result::ok)
             .map(|e| e.path())
-            // Follows a symlinked skill dir (common for shared skill packs), one level only.
+            // Skip macOS TCC-protected symlink targets before calling `is_dir()` (`stat`).
+            .filter(|p| !should_skip_tcc_symlink(p, home))
+            // Follows safe symlinked skill dirs (common for shared skill packs), one level only.
             .filter(|p| p.is_dir())
             .collect();
         dirs.sort();
@@ -476,5 +562,35 @@ mod tests {
             );
         }
         assert_eq!(discover(Some(home.path()), None).skills.len(), MAX_SKILLS);
+    }
+
+    #[test]
+    fn tcc_protected_target_detection_matches_macos_user_folders() {
+        let home = Path::new("/Users/alice");
+        assert!(is_tcc_protected_target(
+            Path::new("/Users/alice/Documents/Personal/skills/foo"),
+            Some(home)
+        ));
+        assert!(is_tcc_protected_target(
+            Path::new("/Users/alice/Desktop/skill"),
+            Some(home)
+        ));
+        assert!(is_tcc_protected_target(
+            Path::new("/Users/alice/Library/Mobile Documents/com~apple~CloudDocs/skill"),
+            Some(home)
+        ));
+        assert!(!is_tcc_protected_target(
+            Path::new("/Users/alice/.agents/skills/local"),
+            Some(home)
+        ));
+        assert!(!is_tcc_protected_target(
+            Path::new("/Users/alice/Workspace/repo/.agents/skills/foo"),
+            Some(home)
+        ));
+        let rel = resolve_symlink_lexically(
+            Path::new("/Users/alice/.agents/skills/my-skill"),
+            PathBuf::from("../../Documents/skills/my-skill"),
+        );
+        assert!(is_tcc_protected_target(&rel, Some(home)));
     }
 }

@@ -164,26 +164,33 @@ pub struct Sources {
     pub flags: [bool; 5],
 }
 
-async fn sample(src: &Sources, started_at: i64) -> StatusFile {
-    let devices: Vec<(String, String)> = src
-        .store
-        .read(|c| {
-            let mut st = c.prepare(
-                "SELECT id, name FROM devices WHERE role = 'node' AND removed_at IS NULL ORDER BY name",
-            )?;
-            Ok::<_, StoreError>(
-                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?,
-            )
-        })
-        .await
-        .unwrap_or_default();
-    let nodes = devices
-        .into_iter()
+/// Bound how long status sampling waits on SQLite so a saturated read pool can never freeze
+/// `run/status.json` heartbeats.
+const STATUS_DB_READ_TIMEOUT: Duration = Duration::from_millis(800);
+
+async fn sample(
+    src: &Sources,
+    started_at: i64,
+    cached_devices: &mut Vec<(String, String)>,
+) -> StatusFile {
+    let read_fut = src.store.read(|c| {
+        let mut st = c.prepare(
+            "SELECT id, name FROM devices WHERE role = 'node' AND removed_at IS NULL ORDER BY name",
+        )?;
+        Ok::<_, StoreError>(
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?,
+        )
+    });
+    if let Ok(Ok(fresh)) = tokio::time::timeout(STATUS_DB_READ_TIMEOUT, read_fut).await {
+        *cached_devices = fresh;
+    }
+    let nodes = cached_devices
+        .iter()
         .map(|(id, name)| {
-            let live = src.nodes.live(&DeviceId(id));
+            let live = src.nodes.live(&DeviceId(id.clone()));
             NodeStatus {
-                name,
+                name: name.clone(),
                 online: live.online,
                 running_sessions: live.running_sessions,
                 warm_sessions: live.warm_sessions,
@@ -197,12 +204,14 @@ async fn sample(src: &Sources, started_at: i64) -> StatusFile {
         card_stream,
         agent_home,
     ] = src.flags;
+    let feishu = feishu_text(src.feishu.as_ref().map(|rx| *rx.borrow()).map_err(|o| *o));
+    src.api.set_feishu_state(&feishu);
     StatusFile {
         pid: std::process::id(),
         version: env!("CARGO_PKG_VERSION").into(),
         started_at,
         updated_at: now_ms(),
-        feishu: feishu_text(src.feishu.as_ref().map(|rx| *rx.borrow()).map_err(|o| *o)),
+        feishu,
         relay: relay_text(src.api.relay_state()),
         nodes,
         outbox_sender,
@@ -257,8 +266,9 @@ pub fn spawn(src: Sources) -> tokio::task::JoinHandle<()> {
         let file = path(&src.home);
         let mut warned = false;
         let mut feishu_rx = src.feishu.as_ref().ok().cloned();
+        let mut cached_devices: Vec<(String, String)> = Vec::new();
         loop {
-            let s = sample(&src, started_at).await;
+            let s = sample(&src, started_at, &mut cached_devices).await;
             let f = file.clone();
             match tokio::task::spawn_blocking(move || write(&f, &s)).await {
                 Ok(Ok(())) => warned = false,

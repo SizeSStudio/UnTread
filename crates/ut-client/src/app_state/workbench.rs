@@ -150,6 +150,21 @@ impl DesktopAppState {
             active_uploads: Vec::new(),
             assist: ComposerAssistState::default(),
             pending_key_load: None,
+            preferences: crate::preferences::UserPreferences::default(),
+            preferences_store: None,
+            settings_section: SettingsSection::default(),
+            settings_search: String::new(),
+            route_before_settings: None,
+            sources_status: None,
+            sources_loading: false,
+            sources_syncing: false,
+            sources_error: None,
+            hub_diagnostics: None,
+            diagnostics_loading: false,
+            archived_projects: Vec::new(),
+            archived_loading: false,
+            kb_domain_filter: None,
+            user_navigated_since_startup: false,
         };
         app.hydrate_initial_views_from_session();
         app
@@ -182,6 +197,12 @@ impl DesktopAppState {
             }
         }
         let saved = store.as_ref().and_then(|s| s.load());
+        if let Some(s) = &store {
+            let pstore = s.preferences_store();
+            app.preferences = pstore.load();
+            app.preferences_store = Some(pstore);
+            app.apply_preferences_to_runtime();
+        }
         app.profile_store = store;
         // A saved hub that can't be used falls back cleanly to demo/unpaired mode, remembers
         // `stale_saved_hub_id` so unpair can clear both paired-hub.json and any leftover key,
@@ -631,6 +652,7 @@ impl DesktopAppState {
         if self.reconnector.is_some() && self.session.take_bootstrapped() {
             self.hydrate_views_after_bootstrap();
             self.restore_pending_action_intents();
+            self.maybe_restore_last_route_after_bootstrap();
             progressed = true;
         }
         if self.advance_uploads(&mut chunk_budget) {
@@ -701,6 +723,10 @@ impl DesktopAppState {
         self.save_active_draft();
         self.confirming_action = None;
         self.route = DesktopRoute::Today;
+        if self.session.connection.state().is_connected() {
+            self.user_navigated_since_startup = true;
+            self.session.set_cached_active_location(None, None);
+        }
     }
 
     /// Switches to the global `主对话` lane (`console:main`).
@@ -708,13 +734,15 @@ impl DesktopAppState {
         self.save_active_draft();
         self.confirming_action = None;
         self.route = DesktopRoute::MainChat;
+        self.user_navigated_since_startup = true;
         let main_lane = self
             .session
             .store
             .main_thread()
             .map(|t| t.id.clone())
             .unwrap_or_else(|| LaneId::from("console:main"));
-        self.switch_active_lane(main_lane);
+        self.switch_active_lane(main_lane.clone());
+        self.session.set_cached_active_location(None, Some(main_lane));
     }
 
     // ---------------------------------------------------------------- Right-hand `活页` (Inspector)
@@ -1351,6 +1379,8 @@ impl DesktopAppState {
             | DesktopRoute::Waiting
             | DesktopRoute::Seat
             | DesktopRoute::Pairing
+            | DesktopRoute::Settings(_)
+            | DesktopRoute::Knowledge
             | DesktopRoute::Project {
                 mode: ProjectMode::Dossier,
                 ..
@@ -1797,6 +1827,7 @@ impl DesktopAppState {
                 .store
                 .waiting_for_project(&project.id)
                 .is_empty()
+            || self.project_has_active_blocker_event(&project.id)
             || project
                 .patrol
                 .summary
@@ -1813,8 +1844,52 @@ impl DesktopAppState {
         ProjectSignal::Idle
     }
 
+    /// Returns `true` when `project` has any live, non-dismissed `Blocker` event in its timeline.
+    pub fn project_has_active_blocker_event(&self, project_id: &ProjectId) -> bool {
+        self.project_events
+            .get(project_id)
+            .is_some_and(|events| {
+                events
+                    .iter()
+                    .any(|ev| ev.category == ProjectEventCategory::Blocker)
+            })
+    }
+
+    /// Unified project health verdict shared across Today, Sidebar, and Project Dossier so
+    /// `"需关注"` never disagrees between screens.
+    pub fn project_health_label(&self, project: &ProjectView) -> (&'static str, ProjectSignal) {
+        if project.patrol.status == PatrolStatus::Failed || project.config.error.is_some() {
+            return ("配置或巡检异常", ProjectSignal::Danger);
+        }
+        if self.project_has_pending_outbox(project)
+            || !self
+                .session
+                .store
+                .waiting_for_project(&project.id)
+                .is_empty()
+            || self.project_has_active_blocker_event(&project.id)
+            || project
+                .patrol
+                .summary
+                .as_deref()
+                .is_some_and(summary_has_blocker_hint)
+        {
+            return ("需关注", ProjectSignal::Attention);
+        }
+        if self.project_running_or_review_count(&project.id) > 0
+            || project.patrol.status == PatrolStatus::Running
+        {
+            return ("进行中", ProjectSignal::Running);
+        }
+        if project.patrol.status == PatrolStatus::Never {
+            return ("待巡检", ProjectSignal::Idle);
+        }
+        ("正常", ProjectSignal::Idle)
+    }
+
     pub fn project_needs_attention(&self, project: &ProjectView) -> bool {
         self.project_is_active(project)
+            || self.project_has_active_blocker_event(&project.id)
             || project.patrol.status == PatrolStatus::Failed
             || project.config.error.is_some()
             || project
@@ -1879,6 +1954,7 @@ impl DesktopAppState {
         }
         self.save_active_draft();
         self.confirming_action = None;
+        self.user_navigated_since_startup = true;
         match mode {
             ProjectMode::Thread => {
                 let belongs = self
@@ -1898,7 +1974,7 @@ impl DesktopAppState {
                     return self.open_project(project_id, ProjectMode::Dossier);
                 }
                 self.route = DesktopRoute::Project {
-                    project_id,
+                    project_id: project_id.clone(),
                     mode: ProjectMode::Thread,
                 };
                 match first {
@@ -1907,12 +1983,16 @@ impl DesktopAppState {
                         let _ = self.session.load_thread(self.active_lane.clone());
                     }
                 }
+                self.session
+                    .set_cached_active_location(Some(project_id), Some(self.active_lane.clone()));
             }
             ProjectMode::Dossier => {
                 self.route = DesktopRoute::Project {
                     project_id: project_id.clone(),
                     mode: ProjectMode::Dossier,
                 };
+                self.session
+                    .set_cached_active_location(Some(project_id.clone()), None);
                 let _ = self.session.load_project_status(project_id.clone());
                 if self.session.connection.state().is_connected() {
                     let _ = self.session.load_archived_threads(Some(project_id.clone()));
@@ -1938,6 +2018,8 @@ impl DesktopAppState {
         };
         self.save_active_draft();
         self.confirming_action = None;
+        self.user_navigated_since_startup = true;
+        let cached_project = thread.project_id.clone();
         if let Some(pid) = thread.project_id {
             // As in the prototype's `jumpToThread`: reveal the thread in its project's tree.
             self.expanded_projects.insert(pid.clone());
@@ -1948,7 +2030,9 @@ impl DesktopAppState {
         } else {
             self.route = DesktopRoute::MainChat;
         }
-        self.switch_active_lane(lane);
+        self.switch_active_lane(lane.clone());
+        self.session
+            .set_cached_active_location(cached_project, Some(lane));
         self.ensure_skills_loaded();
     }
 
